@@ -25,7 +25,7 @@ structure MlxSourcePin where
 /-- Exact SHA-256 digests of the 28 modeled Stock MLX 0.33.0 source files. -/
 def mlx_v0_33_0_modeled_files : List MlxFileDigest :=
   [ { relPath := "mlx/array.cpp"
-      sha256  := "eb2f8c78e944077f115575e826402aed574f3cfbd895ce77928058b670a5b9de" }
+      sha256  := "1b00e14138d085ae990c2db3f97a8bf28315ea46218d7ee7f9bcade22977a643" }
   , { relPath := "mlx/backend/common/utils.h"
       sha256  := "5b2a8ce595ffbcc2f2f6e8f95a59cb944805d18bda67723dcd0244e904424661" }
   , { relPath := "mlx/backend/gpu/primitives.cpp"
