@@ -22,7 +22,7 @@ structure MlxSourcePin where
   files       : List MlxFileDigest
   deriving DecidableEq, Repr
 
-/-- Exact SHA-256 digests of the 24 modeled Stock MLX 0.33.0 source files. -/
+/-- Exact SHA-256 digests of the 28 modeled Stock MLX 0.33.0 source files. -/
 def mlx_v0_33_0_modeled_files : List MlxFileDigest :=
   [ { relPath := "mlx/array.cpp"
       sha256  := "eb2f8c78e944077f115575e826402aed574f3cfbd895ce77928058b670a5b9de" }
@@ -40,10 +40,14 @@ def mlx_v0_33_0_modeled_files : List MlxFileDigest :=
       sha256  := "a2fac3c3bffd7f0ae026236148ae1b569509c4031de1811250a948fb4f8753ca" }
   , { relPath := "mlx/backend/metal/kernels/gemv.h"
       sha256  := "4d72d35da3662554fe46c869691d188c407c56ffd62d3876a6df046ad014a551" }
+  , { relPath := "mlx/backend/metal/kernels/dot.h"
+      sha256  := "24ca982ca5558e43100be7d6dc08722b512b06461c8460d14134eb78f52431ba" }
   , { relPath := "mlx/backend/metal/kernels/quantized.h"
       sha256  := "3bcdd29bb52f35d1a3cbc6caebda990ba3033e5448e3e7ccb5e25c028ba4cbea" }
   , { relPath := "mlx/backend/metal/kernels/quantized_nax.h"
       sha256  := "749123cc2105b7d347b34f1cf7c2437635fd986a49f5610e42fc2a9e657f1017" }
+  , { relPath := "mlx/backend/metal/kernels/steel/gemm/gemm_nax.h"
+      sha256  := "8f8d11f3c29e30dbfcaa6799963edd5fb71b81f912c4f3494e294d3002e3d337" }
   , { relPath := "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h"
       sha256  := "522427d40a251eb5d4bd5055d255d8eab7aa545ae6b97133027de388174870ba" }
   , { relPath := "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_splitk_nax.h"
@@ -52,6 +56,8 @@ def mlx_v0_33_0_modeled_files : List MlxFileDigest :=
       sha256  := "2ada2a7ea548f6c4b0e7962b4a2f163e8a212620ecc46e078a06647df12b0635" }
   , { relPath := "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused_nax.h"
       sha256  := "149ffe9006edd26daf8c1379ced976f39d929c2cf7cdb57d075be24fc1779765" }
+  , { relPath := "mlx/backend/metal/kernels/steel/attn/nax.h"
+      sha256  := "fb10bcae44095e9fed5c81213d03527dd5fe5ac11be11ec7784bd357c6f317ec" }
   , { relPath := "mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h"
       sha256  := "4c8d4c7b8126cfcf24e4c0867fc2213c3f66fef78849acc2372a07795f864baf" }
   , { relPath := "mlx/backend/metal/kernels/sdpa_vector.h"
@@ -72,6 +78,8 @@ def mlx_v0_33_0_modeled_files : List MlxFileDigest :=
       sha256  := "a24eaa4b610224d5f296c0a8b7a1317561b569f70c11c4b95c4aea8f484370a9" }
   , { relPath := "mlx/backend/metal/kernels/utils.h"
       sha256  := "e40473c36e2f2e7ba250b29e8dbbe3c150ce207379e57a2818e916b343e9f2cf" }
+  , { relPath := "mlx/backend/metal/kernels/bf16_math.h"
+      sha256  := "1f374f8380f756eb89acf6a847741cb8fecbe642945e159fb6208d804cc06496" }
   ]
 
 /-- Primary pinned Stock MLX target (`v0.32.4-160-g266a9bd01`, `MLX_VERSION 0.33.0`). -/
@@ -94,11 +102,11 @@ def Mlx_v0_33_0_6f36d7e7 : MlxSourcePin :=
 abbrev PinnedTo (_pin : MlxSourcePin) (P : Prop) : Prop := P
 
 theorem pin_266a9bd01_file_count :
-    Mlx_v0_33_0_266a9bd01.files.length = 24 := by
+    Mlx_v0_33_0_266a9bd01.files.length = 28 := by
   decide
 
 theorem pin_6f36d7e7_file_count :
-    Mlx_v0_33_0_6f36d7e7.files.length = 24 := by
+    Mlx_v0_33_0_6f36d7e7.files.length = 28 := by
   decide
 
 theorem pin_digests_64_hex_chars :

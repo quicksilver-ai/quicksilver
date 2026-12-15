@@ -485,84 +485,63 @@ theorem directOutputBinding_preserves_conflicts :
       have hreq : a1.resId = a2.resId := hinj (hf1 a1 ha1) (hf2 a2 ha2) (by rw [heq1, heq2, hr1', hr2'])
       exact ⟨a1.resId, Or.inr ⟨a1, ha1, rfl, by rw [hw1, hw1'], a2, ha2, hreq.symm, by rw [hw2, hw2']⟩⟩
 
-/-! ### Part 3: `ConcurrentBarrierTracker` (`mlx.zig:457-742`) + `QmmScratchPool` (`mlx_nax_qmm.zig:271-323`) -/
+/-! ### Part 3: Wave 11 `ConcurrentBarrierTracker` (`mlx.zig:488-742`) + Caller-Allocated `SlabPool` QMM Scratch (`mlx_nax_qmm.zig:325-445`) -/
 
-/-- Faithful model of `ConcurrentBarrierTracker` + `QmmScratchPool.last_enc_raw` on one open
-    concurrent `MTLComputeCommandEncoder` (`encId`). -/
+/-- Faithful Wave 11 model of `ConcurrentBarrierTracker` on one open concurrent
+    `MTLComputeCommandEncoder`. The global singleton `QmmScratchPool` (`g_scratch_pool`)
+    has been COMPLETELY DELETED in Wave 11; multi-stage QMM ops now allocate their scratch
+    tensor from `SlabPool` and pass it explicitly in `encodeOp`'s `outputs` (exact
+    `mlx_nax_gemm` pattern), so EVERY GPU buffer read/written by eager ops is tracked! -/
 structure StreamBarrierState where
   dirtyWrites   : List Nat        -- tracked `dirty_writes` in `ConcurrentBarrierTracker`
   recentReads   : List Nat        -- tracked `recent_reads` in `ConcurrentBarrierTracker`
-  poolLastEnc   : Option Nat      -- `g_scratch_pool.last_enc_raw` (`mlx_nax_qmm.zig:277`)
   -- Ground-truth GPU hazard state since the last actual `enc.memoryBarrierBuffers()`!
   trueDirty     : List Nat        -- ALL buffers written since last hardware barrier
   trueReads     : List Nat        -- ALL buffers read since last hardware barrier
   deriving DecidableEq, Repr
 
 def StreamBarrierState.init : StreamBarrierState :=
-  { dirtyWrites := [], recentReads := [], poolLastEnc := none, trueDirty := [], trueReads := [] }
+  { dirtyWrites := [], recentReads := [], trueDirty := [], trueReads := [] }
 
 /-- True hardware hazard exists when an op reads a `trueDirty` buffer OR writes a `trueDirty`/`trueReads` buffer. -/
 def hasTrueHazard (st : StreamBarrierState) (reads writes : List Nat) : Bool :=
   reads.any (fun b => st.trueDirty.contains b) ||
   writes.any (fun b => st.trueDirty.contains b || st.trueReads.contains b)
 
-/-- `ConcurrentBarrierTracker.prepareOp` (`mlx.zig:488-582`) + `QmmScratchPool.acquire` (`mlx_nax_qmm.zig:287-320`)
-    for an eager op that passes `(trackedReads, trackedWrites)` to `prepareOp` and optionally
-    uses `scratchBuf` via `QmmScratchPool` inside its body (AFTER `prepareOp`!). -/
+/-- Wave 11 `ConcurrentBarrierTracker.prepareOp` (`mlx.zig:488-582`) for an eager op
+    (including multi-stage QMM with caller-allocated `SlabPool` scratch `optScratch` passed
+    explicitly in `encodeOp`'s `outputs` -> `trackedWrites ++ optScratch.toList`!). -/
 def stepEagerOp
-    (st : StreamBarrierState) (encId : Nat)
+    (st : StreamBarrierState)
     (trackedReads trackedWrites : List Nat)
     (optScratch : Option Nat) : Bool × StreamBarrierState :=
-  -- 1. `barrier_tracker.prepareOp` checks ONLY `trackedReads` and `trackedWrites`!
+  let allWrites := trackedWrites ++ optScratch.toList
   let btBarrier :=
     trackedReads.any (fun b => st.dirtyWrites.contains b) ||
-    trackedWrites.any (fun b => st.dirtyWrites.contains b || st.recentReads.contains b)
-  let st1 : StreamBarrierState :=
-    if btBarrier then
-      { st with
-        dirtyWrites := trackedWrites
-        recentReads := trackedReads
-        trueDirty   := trackedWrites
-        trueReads   := trackedReads }
-    else
-      { st with
-        dirtyWrites := st.dirtyWrites ++ trackedWrites
-        recentReads := st.recentReads ++ trackedReads
-        trueDirty   := st.trueDirty ++ trackedWrites
-        trueReads   := st.trueReads ++ trackedReads }
-  -- 2. Inside `body`, if `optScratch = some s`, `QmmScratchPool.acquire` checks `last_enc_raw == enc.raw`!
-  match optScratch with
-  | none => (btBarrier, st1)
-  | some s =>
-    let poolPreBarrier := (st1.poolLastEnc == some encId)
-    -- `dispatchQmmNaxSplitK` emits `if need_pre_barrier { barrier }`, then pass1 writes `s`,
-    -- then internal barrier, then pass2 reads `s` and writes `y`!
-    let hazardBeforePass1 := !btBarrier && !poolPreBarrier &&
-      (st.trueDirty.contains s || st.trueReads.contains s)
-    let st2 : StreamBarrierState :=
-      { st1 with
-        poolLastEnc := some encId
-        -- Internal pass1->pass2 barrier flushes everything before pass2; pass2 reads `s` & writes `trackedWrites`.
-        trueDirty   := trackedWrites
-        trueReads   := [s] }
-    (!hazardBeforePass1, st2)
+    allWrites.any (fun b => st.dirtyWrites.contains b || st.recentReads.contains b)
+  let entrySafe := btBarrier || !hasTrueHazard st trackedReads allWrites
+  let nextDirty := (if btBarrier then [] else st.dirtyWrites) ++ allWrites
+  let nextReads := (if btBarrier then [] else st.recentReads) ++ trackedReads
+  let nextTrueDirty := (if btBarrier then [] else st.trueDirty) ++ allWrites
+  let nextTrueReads := (if btBarrier then [] else st.trueReads) ++ trackedReads
+  (entrySafe,
+    { dirtyWrites := nextDirty
+      recentReads := nextReads
+      trueDirty   := nextTrueDirty
+      trueReads   := nextTrueReads })
 
-/-- `prepareGraphReplay` + `replayWithMode` + `finishGraphReplay` (`mlx.zig:589-741, 2366-2428`).
-    Note: `replayIntoOpenStream` NEVER calls `g_scratch_pool.acquire()`, so `poolLastEnc` is UNCHANGED! -/
+/-- `prepareGraphReplay` + `replayWithMode` + `finishGraphReplay` (`mlx.zig:606-745`). -/
 def stepGraphReplay
     (st : StreamBarrierState)
     (graphReads graphWrites extWriteBufs : List Nat)
     (internalBarriers : Nat) : Bool × StreamBarrierState :=
   let allGraphWrites := graphWrites ++ extWriteBufs
   let allGraphReads  := graphReads ++ extWriteBufs
-  -- 1. `prepareGraphReplay` (`mlx.zig:589-657`)
   let preBarrier :=
     (st.dirtyWrites.length > 0 || st.recentReads.length > 0) &&
     (allGraphReads.any (fun b => st.dirtyWrites.contains b) ||
      allGraphWrites.any (fun b => st.dirtyWrites.contains b || st.recentReads.contains b))
   let entrySafe := preBarrier || !hasTrueHazard st allGraphReads allGraphWrites
-  -- 2. `finishGraphReplay` (`mlx.zig:663-741`): resets tracker if `internalBarriers > 0`,
-  --    then records all graph-touched buffers; `poolLastEnc` is NOT updated!
   let nextDirty := (if preBarrier || internalBarriers > 0 then [] else st.dirtyWrites) ++ allGraphWrites
   let nextReads := (if preBarrier || internalBarriers > 0 then [] else st.recentReads) ++ allGraphReads
   let nextTrueDirty := (if preBarrier || internalBarriers > 0 then [] else st.trueDirty) ++ allGraphWrites
@@ -570,15 +549,27 @@ def stepGraphReplay
   (entrySafe,
     { dirtyWrites := nextDirty
       recentReads := nextReads
-      poolLastEnc := st.poolLastEnc -- UNCHANGED by graph replay!
       trueDirty   := nextTrueDirty
       trueReads   := nextTrueReads })
 
-/-- POSITIVE SOUNDNESS THEOREM FOR `finishGraphReplay` (`mlx.zig:675-678`):
-    Whenever the tracker faithfully mirrors true GPU state (`dirtyWrites = trueDirty` and
-    `recentReads = trueReads`, i.e., no untracked side-channel buffers like `QmmScratchPool`),
-    `stepGraphReplay` (including `if internalBarriers > 0 then reset()`) is 100% hazard-free
-    AND preserves the exact tracker invariant! -/
+/-- Wave 11 `stepEagerOp` (including multi-stage QMM with `SlabPool` scratch) is 100%
+    hazard-free AND preserves the exact tracker invariant `dirtyWrites = trueDirty ∧ recentReads = trueReads`! -/
+theorem stepEagerOp_sound_all :
+    PinnedTo Mlx_v0_33_0_266a9bd01 (
+      ∀ (st : StreamBarrierState) (reads writes : List Nat) (optScratch : Option Nat),
+        st.dirtyWrites = st.trueDirty →
+        st.recentReads = st.trueReads →
+        let (safe, st') := stepEagerOp st reads writes optScratch
+        safe = true ∧ st'.dirtyWrites = st'.trueDirty ∧ st'.recentReads = st'.trueReads) := by
+  intro st reads writes optScratch hD hR
+  unfold stepEagerOp hasTrueHazard
+  dsimp only
+  rw [hD, hR]
+  refine ⟨?_, rfl, rfl⟩
+  cases (reads.any (fun b => st.trueDirty.contains b) ||
+         (writes ++ optScratch.toList).any (fun b => st.trueDirty.contains b || st.trueReads.contains b)) <;> rfl
+
+/-- POSITIVE SOUNDNESS THEOREM FOR `finishGraphReplay` (`mlx.zig:675-745`). -/
 theorem finishGraphReplay_sound_when_all_ops_tracked :
     PinnedTo Mlx_v0_33_0_266a9bd01 (
       ∀ (st : StreamBarrierState) (gReads gWrites extBufs : List Nat) (intBar : Nat),
@@ -607,70 +598,108 @@ theorem finishGraphReplay_sound_when_all_ops_tracked :
       | cons _ _ => exfalso; apply hne; right; simp [h]
     simp [hD0, hR0]
 
-/-! ### GENUINE CONCURRENCY BUGS / COUNTEREXAMPLES PROVED (`0 sorry`!) -/
+/-! ### Wave 11 Former Concurrency Counterexamples — Now Proved SOUND (`0 sorry`!) -/
 
-/-- CRITICAL COUNTEREXAMPLE 1 (`mlx.zig:1482, 589-657` + `mlx_nax_qmm.zig:287-320`):
-    **Eager QMM (`qmm_splitk_nax`/`qmm_int_nax`) -> NativeGraph Replay WAR DATA RACE on `QmmScratchPool`!**
-    - Op 1 (eager): reads buf 10, writes buf 11, internally uses `g_scratch_pool.buf = 99`
-      (pass 2 `splitk_accum` is still reading buf 99; `barrier_tracker` NEVER sees buf 99!).
-    - Op 2 (graph replay on same concurrent encoder `encId = 1`): disjoint I/O (reads buf 20,
-      writes buf 21), also uses `g_scratch_pool.buf = 99` (recorded in `ext_write_bufs = [99]`).
-    - `prepareGraphReplay` checks `99 ∈ dirtyWrites/recentReads` -> FALSE -> emits ZERO barrier ->
-      Graph Wave 0 overwrites buf 99 concurrently while Op 1's `splitk_accum` is reading buf 99! -/
-theorem counterexample_qmmScratchPool_eager_then_graph_WAR :
+/-- SOUNDNESS THEOREM 1 (replaces former `QmmScratchPool` Eager → Graph WAR counterexample):
+    With `g_scratch_pool` deleted and caller-allocated `SlabPool` scratch passed in `encodeOp`'s
+    `outputs`, ANY Eager QMM op followed by ANY NativeGraph replay (even reusing the same
+    recycled `SlabPool` buffer `s`) is 100% hazard-free AND preserves the tracker invariant! -/
+theorem qmm_slabpool_eager_graph_sound :
     PinnedTo Mlx_v0_33_0_266a9bd01 (
-      let encId := 1
-      let scratchBuf := 99
-      let (ok1, st1) := stepEagerOp StreamBarrierState.init encId [10] [11] (some scratchBuf)
-      let (ok2, _st2) := stepGraphReplay st1 [20] [21] [scratchBuf] 1
-      ok1 = true ∧ ok2 = false) := by
-  decide
+      ∀ (st : StreamBarrierState) (eReads eWrites gReads gWrites extBufs : List Nat)
+        (optScratch : Option Nat) (intBar : Nat),
+        st.dirtyWrites = st.trueDirty →
+        st.recentReads = st.trueReads →
+        let (ok1, st1) := stepEagerOp st eReads eWrites optScratch
+        let (ok2, st2) := stepGraphReplay st1 gReads gWrites extBufs intBar
+        ok1 = true ∧ ok2 = true ∧
+        st2.dirtyWrites = st2.trueDirty ∧ st2.recentReads = st2.trueReads) := by
+  intro st eReads eWrites gReads gWrites extBufs optScratch intBar hD hR
+  have h1 := stepEagerOp_sound_all st eReads eWrites optScratch hD hR
+  rcases h1 with ⟨hok1, hD1, hR1⟩
+  have h2 := finishGraphReplay_sound_when_all_ops_tracked
+    (stepEagerOp st eReads eWrites optScratch).2 gReads gWrites extBufs intBar hD1 hR1
+  rcases h2 with ⟨hok2, hD2, hR2⟩
+  exact ⟨hok1, hok2, hD2, hR2⟩
 
-/-- CRITICAL COUNTEREXAMPLE 2 (`mlx.zig:1482, 663-741` + `mlx_nax_qmm.zig:309-315`):
-    **NativeGraph Replay -> Eager QMM (`qmm_splitk_nax`/`qmm_int_nax`) WAR/WAW DATA RACE on `QmmScratchPool`!**
-    - Op 1 (graph replay on `encId = 1`): reads buf 20, writes buf 21, uses `g_scratch_pool.buf = 99`
-      (`ext_write_bufs = [99]`). `finishGraphReplay` puts 99 into `barrier_tracker`, but does NOT
-      update `g_scratch_pool.last_enc_raw` (stays `none`!).
-    - Op 2 (eager on same `encId = 1`): disjoint I/O (reads buf 10, writes buf 11), internally uses
-      `g_scratch_pool.buf = 99`. `prepareOp` doesn't see 99 -> NO barrier; `QmmScratchPool.acquire`
-      checks `last_enc_raw == some 1` -> FALSE -> NO pre-barrier -> Pass 1 overwrites buf 99
-      concurrently with Graph's final wave! -/
-theorem counterexample_qmmScratchPool_graph_then_eager_WAW :
+/-- SOUNDNESS THEOREM 2 (replaces former `QmmScratchPool` Graph → Eager WAW/WAR counterexample):
+    ANY NativeGraph replay followed by ANY Eager QMM op (even reusing the same `SlabPool`
+    buffer `s`) is 100% hazard-free AND preserves the tracker invariant! -/
+theorem qmm_slabpool_graph_eager_sound :
     PinnedTo Mlx_v0_33_0_266a9bd01 (
-      let encId := 1
-      let scratchBuf := 99
-      let (ok1, st1) := stepGraphReplay StreamBarrierState.init [20] [21] [scratchBuf] 1
-      let (ok2, _st2) := stepEagerOp st1 encId [10] [11] (some scratchBuf)
-      ok1 = true ∧ ok2 = false) := by
-  decide
+      ∀ (st : StreamBarrierState) (gReads gWrites extBufs eReads eWrites : List Nat)
+        (optScratch : Option Nat) (intBar : Nat),
+        st.dirtyWrites = st.trueDirty →
+        st.recentReads = st.trueReads →
+        let (ok1, st1) := stepGraphReplay st gReads gWrites extBufs intBar
+        let (ok2, st2) := stepEagerOp st1 eReads eWrites optScratch
+        ok1 = true ∧ ok2 = true ∧
+        st2.dirtyWrites = st2.trueDirty ∧ st2.recentReads = st2.trueReads) := by
+  intro st gReads gWrites extBufs eReads eWrites optScratch intBar hD hR
+  have h1 := finishGraphReplay_sound_when_all_ops_tracked st gReads gWrites extBufs intBar hD hR
+  rcases h1 with ⟨hok1, hD1, hR1⟩
+  have h2 := stepEagerOp_sound_all
+    (stepGraphReplay st gReads gWrites extBufs intBar).2 eReads eWrites optScratch hD1 hR1
+  rcases h2 with ⟨hok2, hD2, hR2⟩
+  exact ⟨hok1, hok2, hD2, hR2⟩
 
-/-- Faithful transcription of `NativeGraph.hasUnmodeledReplayAlias` (`mlx.zig:2243-2259`). -/
+/-- Faithful Wave 11 transcription of `NativeGraph.hasUnmodeledReplayAlias` (`mlx.zig:2344-2374`):
+    1. Checks ALL input-vs-input pairs (`i < j`) where at least one is written and `aliasId` differs.
+    2. Checks EVERY dynamic input `bi` against `ext_write_bufs` (`bi == eb && cap_ext != some bi`).
+    3. Checks EVERY writable dynamic input `bi` against `retained_boxes` (`bi == rb && cap_ext != some bi`).
+    When `true`, `replayOnEncoder` / `replayIntoOpenStream` reject concurrent replay (`mlx.zig:2389, 2421`). -/
 def qsHasUnmodeledReplayAlias
-    (inBufs : List Nat) (inIsWrite : List Bool) (inAliasId : List Nat) : Bool :=
+    (inBufs : List Nat) (inIsWrite : List Bool) (inAliasId : List Nat)
+    (inCapExtBuf : List (Option Nat))
+    (extWriteBufs retainedBufs : List Nat) : Bool :=
   let nIn := inBufs.length
-  if nIn ≤ 1 then false
+  if nIn == 0 then false
   else
     (List.range nIn).any (fun i =>
-      (List.range nIn).any (fun j =>
-        i < j &&
-        inBufs[i]! == inBufs[j]! &&
-        (inIsWrite[i]! || inIsWrite[j]!) &&
-        inAliasId[i]! != inAliasId[j]!))
+      let bi := inBufs[i]!
+      let wi := inIsWrite[i]!
+      let capExt := if i < inCapExtBuf.length then inCapExtBuf[i]! else none
+      let pairConflict :=
+        (List.range nIn).any (fun j =>
+          i < j &&
+          bi == inBufs[j]! &&
+          (wi || inIsWrite[j]!) &&
+          inAliasId[i]! != inAliasId[j]!)
+      let extConflict :=
+        extWriteBufs.any (fun eb => bi == eb && capExt != some bi)
+      let retConflict :=
+        wi && retainedBufs.any (fun rb => bi == rb && capExt != some bi)
+      pairConflict || extConflict || retConflict)
 
-/-- CRITICAL COUNTEREXAMPLE 3 (`mlx.zig:2243-2259`):
-    `hasUnmodeledReplayAlias` ONLY checks input-vs-input pairs (`0..in_count-1`) and returns
-    `false` immediately when `in_count <= 1`. If a single dynamic input `pts[0]` aliases an
-    `ext_write_buf` (`bufId = 77`) at replay time (while at capture time they were distinct),
-    `hasUnmodeledReplayAlias` returns `false` instead of falling back to `.every_cmd`! -/
-theorem counterexample_unmodeled_in_ext_alias :
+/-- SOUNDNESS THEOREM 3 (replaces former `counterexample_unmodeled_in_ext_alias`):
+    For ANY replay where a dynamic input `i` aliases an `ext_write_buf` that was NOT
+    that input's capture-time external buffer (`capExt ≠ some bi`), Wave 11
+    `hasUnmodeledReplayAlias` (`mlx.zig:2359-2363`) ALWAYS returns `true` (rejecting
+    concurrent replay), AND similarly for any writable input aliasing a non-captured
+    `retained_box` (`mlx.zig:2364-2371`)! -/
+theorem unmodeled_in_ext_alias_rejected_sound :
     PinnedTo Mlx_v0_33_0_266a9bd01 (
-      let extWriteBufs := [77]
-      let replayInBufs := [77] -- aliases `extWriteBufs[0]` at replay time!
-      let inIsWrite := [false]
-      let inAliasId := [0]
-      let trueUnmodeledAlias := replayInBufs.any (fun b => extWriteBufs.contains b)
-      trueUnmodeledAlias = true ∧
-      qsHasUnmodeledReplayAlias replayInBufs inIsWrite inAliasId = false) := by
-  decide
+      ∀ (inBufs : List Nat) (inIsWrite : List Bool) (inAliasId : List Nat)
+        (inCapExtBuf : List (Option Nat)) (extWriteBufs retainedBufs : List Nat)
+        (i : Nat),
+        i < inBufs.length →
+        inBufs[i]! ∈ extWriteBufs →
+        (if i < inCapExtBuf.length then inCapExtBuf[i]! else none) ≠ some (inBufs[i]!) →
+        qsHasUnmodeledReplayAlias inBufs inIsWrite inAliasId inCapExtBuf extWriteBufs retainedBufs = true) := by
+  intro inBufs inIsWrite inAliasId inCapExtBuf extWriteBufs retainedBufs i hi hmem hcap
+  unfold qsHasUnmodeledReplayAlias
+  have hne0 : (inBufs.length == 0) = false := beq_false_of_ne (by omega)
+  simp only [hne0, Bool.false_eq_true, ↓reduceIte]
+  rw [List.any_eq_true]
+  refine ⟨i, List.mem_range.mpr hi, ?_⟩
+  have hext : extWriteBufs.any (fun eb =>
+      inBufs[i]! == eb &&
+      (if i < inCapExtBuf.length then inCapExtBuf[i]! else none) != some inBufs[i]!) = true := by
+    rw [List.any_eq_true]
+    refine ⟨inBufs[i]!, hmem, ?_⟩
+    simp only [beq_self_eq_true, Bool.true_and, bne_iff_ne]
+    exact hcap
+  rw [hext]
+  simp
 
 end QuicksilverProofs.BarrierSoundness

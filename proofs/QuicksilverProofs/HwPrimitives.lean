@@ -93,10 +93,18 @@ inductive ExprTree where
   | loadBf16        (ref : MemRef)
   | loadF32         (ref : MemRef)
   | loadU8          (ref : MemRef)
+  | loadU16         (ref : MemRef)
   | constF32Zero
   | constF32One
+  | constF32PosInf
   | constF32NegInf
   | constF32FiniteMin
+  | constF32NaN
+  | constBf16Zero
+  | constBf16PosInf
+  | constBf16NegInf
+  | constBf16FiniteMin
+  | constBf16NaN
   | constF32Nat     (n : Nat)
   | constF32Int     (i : Int)
   | paramF32        (name : String)
@@ -114,30 +122,47 @@ inductive ExprTree where
   | f32ToBf16       (a : ExprTree)
   | bf16Mul         (a b : ExprTree)
   | bf16Add         (a b : ExprTree)
+  | bf16Sub         (a b : ExprTree)
+  | bf16Max         (a b : ExprTree)
   | bitAnd          (a : ExprTree) (mask : Nat)
   | u8ToF32         (a : ExprTree)
+  | u16ToF32        (a : ExprTree)
   | f32ToI8         (a : ExprTree)
   | i8ToF32         (a : ExprTree)
   | fastExp         (a : ExprTree)
+  | fastExp2        (a : ExprTree)
   | expF32          (a : ExprTree)
   | exp2F32         (a : ExprTree)
   | logF32          (a : ExprTree)
   | fastCos         (a : ExprTree)
   | fastSin         (a : ExprTree)
+  | stdCos          (a : ExprTree)
+  | stdSin          (a : ExprTree)
   | preciseRsqrt    (a : ExprTree)
+  | stdRsqrt        (a : ExprTree)
   | dot4            (a0 a1 a2 a3 b0 b1 b2 b3 : ExprTree)
   | simdSumF32      (lanes : List ExprTree)
   | simdSumBf16     (lanes : List ExprTree)
   | simdMaxF32      (lanes : List ExprTree)
+  | simdMaxBf16     (lanes : List ExprTree)
   | simdShuffleDown (a : ExprTree) (delta : Nat)
   | simdShuffleXor  (a : ExprTree) (mask : Nat)
   | selectCond      (cond a b : ExprTree)
   | eqZeroF32       (a : ExprTree)
+  | eqOneF32        (a : ExprTree)
+  | eqPosInfF32     (a : ExprTree)
+  | isNaNF32        (a : ExprTree)
+  | orBool          (a b : ExprTree)
   | gtZeroF32       (a : ExprTree)
+  | eqMaxF32        (a : ExprTree)
+  | isInfF32        (a : ExprTree)
+  | eqFiniteMinF32  (a : ExprTree)
   | eqInfOrNegInf   (minV maxV : ExprTree)
   | naxAccumStep    (tm tn bk : Nat) (transA transB : Bool)
                     (tileA tileB : List ExprTree) (acc : ExprTree)
   | naxInt8Step     (tm tn bk : Nat)
+                    (tileA tileB : List ExprTree) (acc : ExprTree)
+  | naxDynStep      (tm tn : Nat) (transA transB : Bool)
                     (tileA tileB : List ExprTree) (acc : ExprTree)
   deriving Repr
 
@@ -187,5 +212,38 @@ def simdXorReduce8 (op : ExprTree → ExprTree → ExprTree) (x : ExprTree) : Ex
   let s1 := op x  (ExprTree.simdShuffleXor x 1)
   let s2 := op s1 (ExprTree.simdShuffleXor s1 2)
   op s2 (ExprTree.simdShuffleXor s2 4)
+
+/-- Structural AST node counter for `ExprTree` (purely syntactic, zero FP axioms). -/
+def exprSize : ExprTree → Nat
+  | .loadBf16 _ | .loadF32 _ | .loadU8 _ | .loadU16 _
+  | .constF32Zero | .constF32One | .constF32PosInf | .constF32NegInf | .constF32FiniteMin | .constF32NaN
+  | .constBf16Zero | .constBf16PosInf | .constBf16NegInf | .constBf16FiniteMin | .constBf16NaN
+  | .constF32Nat _ | .constF32Int _ | .paramF32 _ => 1
+  | .f32Neg a | .f32Abs a | .f32Rint a | .bf16ToF32 a | .f32ToBf16 a
+  | .bitAnd a _ | .u8ToF32 a | .u16ToF32 a | .f32ToI8 a | .i8ToF32 a
+  | .fastExp a | .fastExp2 a | .expF32 a | .exp2F32 a | .logF32 a
+  | .fastCos a | .fastSin a | .stdCos a | .stdSin a
+  | .preciseRsqrt a | .stdRsqrt a
+  | .simdShuffleDown a _ | .simdShuffleXor a _
+  | .eqZeroF32 a | .eqOneF32 a | .eqPosInfF32 a | .isNaNF32 a
+  | .gtZeroF32 a | .eqMaxF32 a | .isInfF32 a | .eqFiniteMinF32 a =>
+    1 + exprSize a
+  | .f32Add a b | .f32Sub a b | .f32Mul a b | .f32Div a b
+  | .f32Max a b | .f32Min a b | .bf16Mul a b | .bf16Add a b | .bf16Sub a b | .bf16Max a b
+  | .orBool a b | .eqInfOrNegInf a b =>
+    1 + exprSize a + exprSize b
+  | .f32Fma a b c | .selectCond a b c =>
+    1 + exprSize a + exprSize b + exprSize c
+  | .dot4 a0 a1 a2 a3 b0 b1 b2 b3 =>
+    1 + exprSize a0 + exprSize a1 + exprSize a2 + exprSize a3 +
+        exprSize b0 + exprSize b1 + exprSize b2 + exprSize b3
+  | .simdSumF32 xs | .simdSumBf16 xs | .simdMaxF32 xs | .simdMaxBf16 xs =>
+    1 + exprSizeList xs
+  | .naxAccumStep _ _ _ _ _ a b acc | .naxInt8Step _ _ _ a b acc | .naxDynStep _ _ _ _ a b acc =>
+    1 + exprSizeList a + exprSizeList b + exprSize acc
+where
+  exprSizeList : List ExprTree → Nat
+    | [] => 0
+    | x :: xs => exprSize x + exprSizeList xs
 
 end QuicksilverProofs.Hw

@@ -1,7 +1,7 @@
 /-
-  SdpaDispatch.lean — Formal equivalence (and exact counterexamples) of BF16
-  Scaled Dot-Product Attention dispatch between Quicksilver (`mlx.zig:8330-8453`,
-  `mlx_nax_sdpa.zig:89-132`) and Stock MLX pinned to `Mlx_v0_33_0_266a9bd01`
+  SdpaDispatch.lean — Formal equivalence of BF16 Scaled Dot-Product Attention dispatch
+  between Quicksilver Wave 11 (`mlx.zig:8850-9059`, `mlx_nax_sdpa.zig:86-135`) and
+  Stock MLX pinned to `Mlx_v0_33_0_266a9bd01`
   (`mlx/backend/metal/scaled_dot_product_attention.cpp:38-65, 833-870, 1017-1054,
   1184-1304, 1674-1776, 1846-1975`).
 -/
@@ -172,13 +172,13 @@ def qsShouldUseSplitNax (inp : SdpaInput) : Bool :=
     decide (rows > 32) && decide (rows ≤ 128) && decide (inp.SK ≥ 128) &&
       !inp.hasArrMask && !inp.hasSinks
 
-/-- `mlx_nax_sdpa.zig:89-95` (`targetTgsForDevice` — ONLY Max/Ultra get 320, Pro gets 160!). -/
+/-- `mlx_nax_sdpa.zig:89-98` (`targetTgsForDevice` — Wave 11: Pro/Max/Ultra all get 320; Base gets 160!). -/
 def qsSplitNaxTargetTgs (dev : DeviceClass) : Nat :=
   match dev with
-  | .max | .ultra => 320
-  | .pro | .base  => 160
+  | .pro | .max | .ultra => 320
+  | .base                => 160
 
-/-- `mlx_nax_sdpa.zig:116-132` (`splitNaxBlocks`). -/
+/-- `mlx_nax_sdpa.zig:119-135` (`splitNaxBlocks`). -/
 def qsSplitNaxBlocks (dev : DeviceClass) (B HQ HKV SQ SK : Nat) : SplitBlocks :=
   let gqa := if HKV > 0 then HQ / HKV else 1
   let targetTgs := qsSplitNaxTargetTgs dev
@@ -190,7 +190,7 @@ def qsSplitNaxBlocks (dev : DeviceClass) (B HQ HKV SQ SK : Nat) : SplitBlocks :=
   let blocks := ceilDiv nk splitBlocks
   { blocks := blocks, splitBlocks := splitBlocks }
 
-/-- `mlx.zig:8385-8415` (`blocks` for `denseSdpaMlx2PassBf16`). -/
+/-- `mlx.zig:8855-8885` (`mlxSdpa2PassBlocks`). -/
 def qsSdpa2PassBlocks (dev : DeviceClass) (nSimds nKeys : Nat) : Nat :=
   match dev with
   | .ultra =>
@@ -210,23 +210,25 @@ def qsSdpa2PassBlocks (dev : DeviceClass) (nSimds nKeys : Nat) : Nat :=
   | _ =>
     if nSimds ≥ 4 then 64 else 32
 
-/-- `mlx.zig:8330-8453` top-level `MathOrder.mlx` BF16 SDPA route (`!hasArrMask && !hasSinks`). -/
+/-- `mlx.zig:8963-9059` Wave 11 top-level `MathOrder.mlx` BF16 SDPA route (`!hasArrMask && !hasSinks`). -/
 def qsSdpaRoute (inp : SdpaInput) : SdpaRoute :=
   let gqa := if inp.HKV > 0 then inp.HQ / inp.HKV else 1
   let useSplitNax := !inp.hasArrMask && qsShouldUseSplitNax inp
   let scoresElems := inp.B * inp.HQ * inp.SQ * inp.SK
+  let causalSqGtSk := inp.isCausal && inp.SQ > inp.SK
   let mlxFullNaxAllowed :=
-    inp.supportsNax && (inp.isCausal || inp.hasArrMask) &&
+    inp.supportsNax && !inp.hasArrMask && inp.isCausal && !causalSqGtSk &&
     (inp.SQ ≥ 1024 || (inp.SQ ≥ 512 && inp.B * inp.HQ ≥ 8))
-  let mlxUnfusedFull := inp.SQ > 8 && inp.D == 256 && !mlxFullNaxAllowed
-  let mlxUnfusedVecOverflow :=
-    inp.SQ ≤ 8 && !useSplitNax && (inp.SQ * gqa > 32 || inp.SQ > inp.SK)
+  let mlxUnfusedFull :=
+    inp.SQ > 8 && (causalSqGtSk || inp.D == 192 || (inp.D == 256 && !mlxFullNaxAllowed))
+  let mlxUnfusedVec :=
+    inp.SQ ≤ 8 && !useSplitNax && (inp.SQ * gqa > 32 || inp.SQ > inp.SK || inp.D == 192)
   if !inp.forceFused && !inp.hasSinks &&
-     (mlxUnfusedFull || mlxUnfusedVecOverflow) && scoresElems ≤ 4294967295 then
+     (mlxUnfusedFull || mlxUnfusedVec) && scoresElems ≤ 4294967295 then
     .unfusedFallback
   else if useSplitNax then
     .splitNax (qsSplitNaxBlocks inp.dev inp.B inp.HQ inp.HKV inp.SQ inp.SK)
-  else if inp.SQ > 8 && inp.supportsNax && qsSupportsFullNax inp.D then
+  else if inp.SQ > 8 && (!inp.isCausal || inp.SQ ≤ inp.SK) && inp.supportsNax && qsSupportsFullNax inp.D then
     .fullNax
   else if inp.SQ ≤ 8 &&
       (((inp.dev == .ultra || inp.dev == .max) && inp.SK ≥ 1024) ||
@@ -302,23 +304,21 @@ theorem sdpa_2pass_blocks_equiv_all_skus :
   · rfl
   · rfl
 
-/-- Exact `splitNaxBlocks` equivalence on Ultra (`'d'`), Max (`'s'`), and Base (`'g'`). -/
-theorem splitNaxBlocks_equiv_ultra_max_base :
+/-- Exact `splitNaxBlocks` equivalence across ALL Apple Silicon SKUs (Ultra, Max, Pro, Base)! -/
+theorem splitNaxBlocks_equiv_all_skus :
     PinnedTo Mlx_v0_33_0_266a9bd01 (
       ∀ (dev : DeviceClass) (B HQ HKV SQ SK : Nat),
-        dev ≠ .pro →
         qsSplitNaxBlocks dev B HQ HKV SQ SK = mlxSplitNaxBlocks dev B HQ HKV SQ SK) := by
-  intro dev B HQ HKV SQ SK hne
+  intro dev B HQ HKV SQ SK
   unfold qsSplitNaxBlocks mlxSplitNaxBlocks qsSplitNaxTargetTgs mlxSplitNaxTargetTgs
-  cases dev <;> simp_all
+  cases dev <;> rfl
 
-/-- Full BF16 NAX SDPA dispatch equivalence on Ultra / Max / Base (`D ∈ {64, 128, 256}`,
-    `!hasArrMask, !hasSinks, !forceFused, SQ ≥ 1, SQ ≤ SK, HKV > 0, HQ % HKV = 0,
-    scores_elems ≤ UINT32_MAX`). -/
-theorem sdpa_dispatch_equiv_bf16_nax :
+/-- Full BF16 NAX SDPA dispatch equivalence across ALL Apple Silicon SKUs (Ultra, Max, Pro, Base)
+    and ALL `(SQ, SK)` (including `SQ > SK` causal unfused fallback!) for `D ∈ {64, 128, 256}`
+    and `D = 192` (`SQ > 8` or `SQ ≤ 8` non-split)! -/
+theorem sdpa_dispatch_equiv_bf16_nax_all_skus :
     PinnedTo Mlx_v0_33_0_266a9bd01 (
       ∀ (inp : SdpaInput),
-        inp.dev ≠ .pro →
         inp.supportsNax = true →
         (inp.D = 64 ∨ inp.D = 128 ∨ inp.D = 256) →
         inp.hasArrMask = false →
@@ -327,127 +327,124 @@ theorem sdpa_dispatch_equiv_bf16_nax :
         inp.HKV > 0 →
         inp.HQ % inp.HKV = 0 →
         inp.SQ ≥ 1 →
-        inp.SQ ≤ inp.SK →
         inp.B * inp.HQ * inp.SQ * inp.SK ≤ 4294967295 →
         qsSdpaRoute inp = mlxSdpaRoute inp) := by
-  intro inp hdev hnax hD hmask hsinks hff hkv hmod hsq hsqsk hscores
+  intro inp hnax hD hmask hsinks hff hkv hmod hsq hscores
   have hsplit := shouldUseSplitNax_equiv inp hnax hD hsq
-  have hblocks := splitNaxBlocks_equiv_ultra_max_base inp.dev inp.B inp.HQ inp.HKV inp.SQ inp.SK hdev
+  have hblocks := splitNaxBlocks_equiv_all_skus inp.dev inp.B inp.HQ inp.HKV inp.SQ inp.SK
   have h2p := sdpa_2pass_blocks_equiv_all_skus inp.dev ((inp.HQ / inp.HKV) * inp.SQ) inp.SK
   have hkv0 : inp.HKV ≠ 0 := by omega
-  have hnotgt : ¬(inp.SQ > inp.SK) := by omega
   unfold qsSdpaRoute mlxSdpaRoute mlxUseFallback mlxHasFusedKernel qsSupportsFullNax
   rw [← hsplit]
-  rcases hD with hD | hD | hD
-  · -- D = 64
+  by_cases hgt : inp.SQ > inp.SK
+  · have hnotle : ¬(inp.SQ ≤ inp.SK) := by omega
     by_cases hsq8 : inp.SQ > 8
     · have hle8 : ¬(inp.SQ ≤ 8) := by omega
       have hsp0 : qsShouldUseSplitNax inp = false := by unfold qsShouldUseSplitNax; simp [hsq8]
-      simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp0]
+      cases hc : inp.isCausal
+      · rcases hD with hD | hD | hD <;>
+          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hnotle, hscores, hsp0]
+      · rcases hD with hD | hD | hD <;>
+          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hscores, hsp0]
     · have hle8 : inp.SQ ≤ 8 := by omega
-      by_cases hsp : qsShouldUseSplitNax inp = true
-      · have hrows : inp.SQ * (inp.HQ / inp.HKV) > 32 ∧ inp.SQ * (inp.HQ / inp.HKV) ≤ 128 := by
-          unfold qsShouldUseSplitNax qsSupportsFullNax at hsp
-          simp [hnax, hD, hkv0, hmod, hsq8] at hsp
-          omega
-        simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp, hblocks, hrows.1, hrows.2]
-      · simp only [Bool.not_eq_true] at hsp
-        by_cases hrov : inp.SQ * (inp.HQ / inp.HKV) > 32
-        · have hnotle : ¬(inp.SQ * (inp.HQ / inp.HKV) ≤ 32) := by omega
-          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp, hrov, hnotle]
-        · have hle32 : inp.SQ * (inp.HQ / inp.HKV) ≤ 32 := by omega
-          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp, hrov, hle32, h2p]
-  · -- D = 128
-    by_cases hsq8 : inp.SQ > 8
-    · have hle8 : ¬(inp.SQ ≤ 8) := by omega
-      have hsp0 : qsShouldUseSplitNax inp = false := by unfold qsShouldUseSplitNax; simp [hsq8]
-      simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp0]
-    · have hle8 : inp.SQ ≤ 8 := by omega
-      by_cases hsp : qsShouldUseSplitNax inp = true
-      · have hrows : inp.SQ * (inp.HQ / inp.HKV) > 32 ∧ inp.SQ * (inp.HQ / inp.HKV) ≤ 128 := by
-          unfold qsShouldUseSplitNax qsSupportsFullNax at hsp
-          simp [hnax, hD, hkv0, hmod, hsq8] at hsp
-          omega
-        simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp, hblocks, hrows.1, hrows.2]
-      · simp only [Bool.not_eq_true] at hsp
-        by_cases hrov : inp.SQ * (inp.HQ / inp.HKV) > 32
-        · have hnotle : ¬(inp.SQ * (inp.HQ / inp.HKV) ≤ 32) := by omega
-          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp, hrov, hnotle]
-        · have hle32 : inp.SQ * (inp.HQ / inp.HKV) ≤ 32 := by omega
-          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp, hrov, hle32, h2p]
-  · -- D = 256
-    by_cases hsq8 : inp.SQ > 8
-    · have hle8 : ¬(inp.SQ ≤ 8) := by omega
       have hsp0 : qsShouldUseSplitNax inp = false := by
-        unfold qsShouldUseSplitNax; simp [hsq8]
-      by_cases hallow : inp.isCausal = true ∧ (inp.SQ ≥ 1024 ∨ (inp.SQ ≥ 512 ∧ inp.B * inp.HQ ≥ 8))
-      · rcases hallow with ⟨hc, hsz⟩
-        rcases hsz with h1024 | ⟨h512, hbh⟩
-        · simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp0, hc, h1024]
-        · simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp0, hc, h512, hbh]
-      · have hallow_b : (inp.isCausal && (decide (inp.SQ ≥ 1024) || (decide (inp.SQ ≥ 512) && decide (inp.B * inp.HQ ≥ 8)))) = false := by
-          cases hcc : inp.isCausal
-          · simp
-          · simp only [Bool.true_and, Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
-            refine ⟨fun h => hallow ⟨hcc, Or.inl h⟩, ?_⟩
-            by_cases h512 : inp.SQ ≥ 512
-            · exact Or.inr (fun h => hallow ⟨hcc, Or.inr ⟨h512, h⟩⟩)
-            · exact Or.inl h512
-        simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp0, hallow_b]
-    · have hle8 : inp.SQ ≤ 8 := by omega
-      have hsq512 : ¬(inp.SQ ≥ 512) := by omega
-      have hsq1024 : ¬(inp.SQ ≥ 1024) := by omega
-      by_cases hsp : qsShouldUseSplitNax inp = true
-      · have hrows : inp.SQ * (inp.HQ / inp.HKV) > 32 ∧ inp.SQ * (inp.HQ / inp.HKV) ≤ 128 := by
-          unfold qsShouldUseSplitNax qsSupportsFullNax at hsp
-          simp [hnax, hD, hkv0, hmod, hsq8] at hsp
-          omega
-        simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp, hblocks, hsq512, hsq1024, hrows.1, hrows.2]
-      · simp only [Bool.not_eq_true] at hsp
-        by_cases hrov : inp.SQ * (inp.HQ / inp.HKV) > 32
-        · have hnotle : ¬(inp.SQ * (inp.HQ / inp.HKV) ≤ 32) := by omega
-          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp, hrov, hnotle, hsq512, hsq1024]
-        · have hle32 : inp.SQ * (inp.HQ / inp.HKV) ≤ 32 := by omega
-          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hnotgt, hscores, hsp, hrov, hle32, hsq512, hsq1024, h2p]
+        by_cases hsp : qsShouldUseSplitNax inp = true
+        · exfalso; have := splitNax_implies_sq_le_sk inp hsp; omega
+        · simp_all
+      rcases hD with hD | hD | hD <;>
+        simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hnotle, hscores, hsp0]
+  · have hle : inp.SQ ≤ inp.SK := by omega
+    rcases hD with hD | hD | hD
+    · -- D = 64
+      by_cases hsq8 : inp.SQ > 8
+      · have hle8 : ¬(inp.SQ ≤ 8) := by omega
+        have hsp0 : qsShouldUseSplitNax inp = false := by unfold qsShouldUseSplitNax; simp [hsq8]
+        simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp0]
+      · have hle8 : inp.SQ ≤ 8 := by omega
+        by_cases hsp : qsShouldUseSplitNax inp = true
+        · have hrows : inp.SQ * (inp.HQ / inp.HKV) > 32 ∧ inp.SQ * (inp.HQ / inp.HKV) ≤ 128 := by
+            unfold qsShouldUseSplitNax qsSupportsFullNax at hsp
+            simp [hnax, hD, hkv0, hmod, hsq8] at hsp
+            omega
+          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp, hblocks, hrows.1, hrows.2]
+        · simp only [Bool.not_eq_true] at hsp
+          by_cases hrov : inp.SQ * (inp.HQ / inp.HKV) > 32
+          · have hnotle : ¬(inp.SQ * (inp.HQ / inp.HKV) ≤ 32) := by omega
+            simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp, hrov, hnotle]
+          · have hle32 : inp.SQ * (inp.HQ / inp.HKV) ≤ 32 := by omega
+            simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp, hrov, hle32, h2p]
+    · -- D = 128
+      by_cases hsq8 : inp.SQ > 8
+      · have hle8 : ¬(inp.SQ ≤ 8) := by omega
+        have hsp0 : qsShouldUseSplitNax inp = false := by unfold qsShouldUseSplitNax; simp [hsq8]
+        simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp0]
+      · have hle8 : inp.SQ ≤ 8 := by omega
+        by_cases hsp : qsShouldUseSplitNax inp = true
+        · have hrows : inp.SQ * (inp.HQ / inp.HKV) > 32 ∧ inp.SQ * (inp.HQ / inp.HKV) ≤ 128 := by
+            unfold qsShouldUseSplitNax qsSupportsFullNax at hsp
+            simp [hnax, hD, hkv0, hmod, hsq8] at hsp
+            omega
+          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp, hblocks, hrows.1, hrows.2]
+        · simp only [Bool.not_eq_true] at hsp
+          by_cases hrov : inp.SQ * (inp.HQ / inp.HKV) > 32
+          · have hnotle : ¬(inp.SQ * (inp.HQ / inp.HKV) ≤ 32) := by omega
+            simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp, hrov, hnotle]
+          · have hle32 : inp.SQ * (inp.HQ / inp.HKV) ≤ 32 := by omega
+            simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp, hrov, hle32, h2p]
+    · -- D = 256
+      by_cases hsq8 : inp.SQ > 8
+      · have hle8 : ¬(inp.SQ ≤ 8) := by omega
+        have hsp0 : qsShouldUseSplitNax inp = false := by
+          unfold qsShouldUseSplitNax; simp [hsq8]
+        by_cases hallow : inp.isCausal = true ∧ (inp.SQ ≥ 1024 ∨ (inp.SQ ≥ 512 ∧ inp.B * inp.HQ ≥ 8))
+        · rcases hallow with ⟨hc, hsz⟩
+          rcases hsz with h1024 | ⟨h512, hbh⟩
+          · simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp0, hc, h1024]
+          · simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp0, hc, h512, hbh]
+        · have hallow_b : (inp.isCausal && (decide (inp.SQ ≥ 1024) || (decide (inp.SQ ≥ 512) && decide (inp.B * inp.HQ ≥ 8)))) = false := by
+            cases hcc : inp.isCausal
+            · simp
+            · simp only [Bool.true_and, Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+              refine ⟨fun h => hallow ⟨hcc, Or.inl h⟩, ?_⟩
+              by_cases h512 : inp.SQ ≥ 512
+              · exact Or.inr (fun h => hallow ⟨hcc, Or.inr ⟨h512, h⟩⟩)
+              · exact Or.inl h512
+          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hscores, hsp0, hallow_b]
+      · have hle8 : inp.SQ ≤ 8 := by omega
+        have hsq512 : ¬(inp.SQ ≥ 512) := by omega
+        have hsq1024 : ¬(inp.SQ ≥ 1024) := by omega
+        by_cases hsp : qsShouldUseSplitNax inp = true
+        · have hrows : inp.SQ * (inp.HQ / inp.HKV) > 32 ∧ inp.SQ * (inp.HQ / inp.HKV) ≤ 128 := by
+            unfold qsShouldUseSplitNax qsSupportsFullNax at hsp
+            simp [hnax, hD, hkv0, hmod, hsq8] at hsp
+            omega
+          simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp, hblocks, hsq512, hsq1024, hrows.1, hrows.2]
+        · simp only [Bool.not_eq_true] at hsp
+          by_cases hrov : inp.SQ * (inp.HQ / inp.HKV) > 32
+          · have hnotle : ¬(inp.SQ * (inp.HQ / inp.HKV) ≤ 32) := by omega
+            simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp, hrov, hnotle, hsq512, hsq1024]
+          · have hle32 : inp.SQ * (inp.HQ / inp.HKV) ≤ 32 := by omega
+            simp [hnax, hD, hmask, hsinks, hff, hkv, hkv0, hmod, hsq8, hle8, hgt, hle, hscores, hsp, hrov, hle32, hsq512, hsq1024, h2p]
 
-/-! ### Genuine Discrepancies / Counterexamples (`Mlx_v0_33_0_266a9bd01`) -/
-
-/-- COUNTEREXAMPLE 1 (`mlx_nax_sdpa.zig:89-95` vs `scaled_dot_product_attention.cpp:1041`):
-    On Apple Silicon Pro (`devc == 'c'`), Stock MLX keeps `target_tgs = 320` (it only halves
-    `'g'` Base and `'p'` Phone/iPad), whereas Quicksilver's `targetTgsForDevice` only checks
-    `"Max"` or `"Ultra"` and returns `160` for `"Pro"`, halving `blocks` in `attention_split_nax`! -/
-theorem counterexample_sdpa_split_pro_targetTgs :
+/-- Wave 11 regression checks: all 3 pre-Wave-11 SDPA counterexamples (Pro `target_tgs=320`,
+    causal `SQ > SK` unfused fallback, and `D = 192` unfused fallback) now match Stock MLX! -/
+theorem sdpa_wave11_former_counterexamples_fixed :
     PinnedTo Mlx_v0_33_0_266a9bd01 (
-      let inp : SdpaInput :=
-        { dev := .pro, supportsNax := true, B := 1, HQ := 32, HKV := 2, SQ := 4, SK := 2048,
-          D := 256, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false }
-      qsSdpaRoute inp ≠ mlxSdpaRoute inp) := by
-  decide
-
-/-- COUNTEREXAMPLE 2 (`mlx.zig:8337` vs `scaled_dot_product_attention.cpp:1233-1234`):
-    For `SQ > 8, SQ > SK, isCausal = true, D = 128`, Stock MLX `has_fused_kernel` rejects
-    causal full attention (`SQ > SK`) and falls back to unfused, whereas Quicksilver routes
-    to `fullSdpaMlxNax` (with negative `qL_off = SK - SQ < 0`). -/
-theorem counterexample_sdpa_causal_sq_gt_sk :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      let inp : SdpaInput :=
-        { dev := .ultra, supportsNax := true, B := 1, HQ := 16, HKV := 2, SQ := 16, SK := 8,
-          D := 128, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false }
-      mlxSdpaRoute inp = .unfusedFallback ∧
-      qsSdpaRoute inp = .fullNax ∧
-      qsSdpaRoute inp ≠ mlxSdpaRoute inp) := by
-  decide
-
-/-- COUNTEREXAMPLE 3 (`mlx.zig:8337` vs `scaled_dot_product_attention.cpp:1766`):
-    For `SQ > 8, D = 192`, Stock MLX routes to unfused fallback, whereas Quicksilver's
-    `mlx_unfused_full` only checks `D == 256`. -/
-theorem counterexample_sdpa_d192_unfused :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      let inp : SdpaInput :=
-        { dev := .ultra, supportsNax := true, B := 1, HQ := 16, HKV := 2, SQ := 16, SK := 16,
-          D := 192, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false }
-      mlxSdpaRoute inp = .unfusedFallback ∧
-      qsSdpaRoute inp ≠ mlxSdpaRoute inp) := by
+      -- 1. Pro `target_tgs = 320`
+      qsSdpaRoute { dev := .pro, supportsNax := true, B := 1, HQ := 32, HKV := 2, SQ := 4, SK := 2048,
+                    D := 256, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false } =
+      mlxSdpaRoute { dev := .pro, supportsNax := true, B := 1, HQ := 32, HKV := 2, SQ := 4, SK := 2048,
+                     D := 256, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false } ∧
+      -- 2. Causal `SQ > SK` falls back to unfused
+      qsSdpaRoute { dev := .ultra, supportsNax := true, B := 1, HQ := 16, HKV := 2, SQ := 16, SK := 8,
+                    D := 128, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false } =
+      mlxSdpaRoute { dev := .ultra, supportsNax := true, B := 1, HQ := 16, HKV := 2, SQ := 16, SK := 8,
+                     D := 128, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false } ∧
+      -- 3. `D = 192` falls back to unfused
+      qsSdpaRoute { dev := .ultra, supportsNax := true, B := 1, HQ := 16, HKV := 2, SQ := 16, SK := 16,
+                    D := 192, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false } =
+      mlxSdpaRoute { dev := .ultra, supportsNax := true, B := 1, HQ := 16, HKV := 2, SQ := 16, SK := 16,
+                     D := 192, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false }) := by
   decide
 
 end QuicksilverProofs.SdpaDispatch
