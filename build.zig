@@ -302,4 +302,13 @@ pub fn build(b: *std.Build) void {
         bstep.dependOn(&binstall.step);
         backends_step.dependOn(&binstall.step);
     }
+
+    // Standalone Lean 4 formal verification checks (`zig build proofs`) + combined gate (`zig build check`).
+    const proofs_cmd = b.addSystemCommand(&.{ "bash", "proofs/check.sh" });
+    const proofs_step = b.step("proofs", "Run Lean 4 formal equivalence & barrier soundness checks (0 sorry, optional MLX_SRC pin)");
+    proofs_step.dependOn(&proofs_cmd.step);
+
+    const check_step = b.step("check", "Run both headless Zig unit tests (`test`) and Lean 4 formal proofs (`proofs`)");
+    check_step.dependOn(test_step);
+    check_step.dependOn(proofs_step);
 }
