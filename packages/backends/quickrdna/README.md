@@ -7,6 +7,18 @@ This standalone Quickpack project adapts [Plasm at 0a5e0404](https://github.com/
 | rdna4 | gfx1201 | quickrdna4 | QS_BACKEND_RDNA4_HSA |
 | rdna35 | gfx1151 | quickrdna35 | QS_BACKEND_RDNA35 |
 
+## Add to an existing project
+
+With qpk on PATH, run these commands from a project containing quickpack.yaml. Run `qpk init` first in an empty directory. Set ep to rdna4 for gfx1201 or rdna35 for gfx1151.
+
+```sh
+ep=rdna4
+qpk add "backend:$ep"
+qpk resolve "quick$ep" --endpoint "$ep"
+```
+
+The CLI writes a pinned Plasm dependency and four editable patch sources in `quickrdna-adapter/`. Commit that directory with quickpack.yaml and quickpack.lock. Review those files before following the approval and build steps below. Use `--no-install` on add to prepare the files offline. After editing them, run `qpk install --endpoint "$ep"` to keep your changes. Repeating add rejects modified adapter files. Explicitly versioned `backend:rdna4@ref` selects the legacy Quicksilver repository target. To change Plasm revisions, edit the generated dependency's rev and review the patches against that revision.
+
 ## Install
 
 Use x86-64 Linux with qpk on PATH, Git, Bash, Python 3, NASM, a C compiler, binutils and coreutils. For gfx1151 install LLVM 23 for translation and LLVM 20 for native assembly, both with AMDGPU support and LLD. Choose the endpoint before running these commands.

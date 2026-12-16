@@ -343,6 +343,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    qpk_mod.addAnonymousImport("quickrdna", .{
+        .root_source_file = b.path("packages/backends/quickrdna/bundle.zig"),
+    });
     qpk_mod.addAnonymousImport("quickpack_skill", .{
         .root_source_file = b.path("packages/quickpack/skills/quickpack/SKILL.md"),
     });

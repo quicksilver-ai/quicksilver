@@ -21,6 +21,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | Command | Purpose |
 | --- | --- |
 | `qpk init [name]` | Initialize `quickpack.yaml` (with commented `entrypoints:` template) and `.quickpack/{backends,plugins,bin}/` |
+| `qpk add backend:<rdna4\|rdna35>` | Add the pinned Plasm adapter. Review and commit quickrdna-adapter/ with the manifest and lock. Use the matching endpoint for approval and installation. |
 | `qpk add backend:<metal\|cuda\|rdna4\|hip>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`; generic `backend:rdna` is rejected) |
 | `qpk add hf://<org>/<repo>[//subdir][@rev][#sha256=<hex>]` | Add Hugging Face model weights (prefer Safetensors / GGUF ONLY) |
 | `qpk add github:<owner>/<repo>[//subdir][@ref\|^range] [--subdir <p>] [--version <r>]` | Add a GitHub kernel plugin, backend, or monorepo subdir (supports SemVer ranges & sparse-checkout) |
@@ -30,7 +31,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk install [name\|spec...] [--endpoint <ep>]` / `qpk i` | Fetch dependencies into `.quickpack/` (honoring pinned `quickpack.lock`, sparse-checkout + paranoid scan on subdirs), run audited build, and write deterministic YAML `quickpack.lock` |
 | `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` (or `qpk update quicksilver` for runtime) |
 | `qpk list` / `qpk ls` / `qpk status` | List entrypoints, dependencies (including `subdir`, SemVer `version` range, and locked version/commit), and scripts |
-| `qpk resolve [dep] [--endpoint <metal\|cuda\|rdna4\|hip\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
+| `qpk resolve [dep] [--endpoint <metal\|cuda\|rdna4\|rdna35\|hip\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
 | `qpk scan [path]` | **MANDATORY**: Run the built-in paranoid static supply-chain scanner over `.quickpack/` or a target path |
 | `qpk verify` | Verify every file in `.quickpack/` against `quickpack.lock` SHA-256 digests |
 | `qpk run <script> [-- args...]` | Run a `scripts:` entry with `pre<script>`/`post<script>` hooks and `.quickpack` + endpoint env injected |

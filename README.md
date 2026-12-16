@@ -19,11 +19,11 @@ See [NEON’s Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, exec
 
 ## Modular GPU Backend Extensions (`packages/backends/`)
 
-Use `qpk add backend:<metal|cuda|rdna4|hip>` to install backend shared libraries into `.quickpack/backends/`:
+Use `qpk add backend:<metal|cuda|rdna4|rdna35|hip>` to add a backend. Approved builds install shared libraries into `.quickpack/backends/`.
 
 - **`quickmetal`** (`libquickmetal.dylib`, live): Apple Metal 3.2 and Metal 4.x Neural Accelerator (NAX) Metal Performance Primitives (MPP), `MTLSharedEvent`, and tiled BF16/quantized GEMMs.
 - **`quickcuda`** (`libquickcuda.{so,dylib}`, VTable stub): NVIDIA CUDA Driver API and NVIDIA Runtime Compilation (NVRTC) contract stub.
-- **`quickrdna4`** (`libquickrdna4.{so,dylib}`, VTable stub): Direct AMD RDNA 4 (`gfx1200`/`gfx1201`) `/dev/kfd` HSA-AQL and HSACO contract stub.
+- [**QuickRDNA**](packages/backends/quickrdna/README.md) builds Plasm KFD plugins on x86-64 Linux for gfx1201 (`quickrdna4`) and gfx1151 (`quickrdna35`). The older Zig build target remains a stub. Hardware parity is unverified.
 - **`quickhip`** (`libquickhip.{so,dylib}`, VTable stub): AMD ROCm/HIP and hipRTC contract stub.
 
 ## Companion Packages (`packages/`)

@@ -17,7 +17,40 @@ cd "$work/project"
 cmp "$root/include/quicksilver_backend.h" quicksilver_backend.h
 for ep in ${RDNA_TARGETS:-rdna4 rdna35}; do
   name=quick$ep
+  # Confirm the standalone directory still installs without generated files.
+  cd "$work/project"
   "$qpk" install --endpoint "$ep"
+  "$qpk" verify
+  # Start with only the CLI. No Quicksilver checkout in the consumer.
+  mkdir "$work/$ep"
+  cd "$work/$ep"
+  "$qpk" init consumer
+  cp quickpack.yaml initial
+  if "$qpk" add "backend:$ep" --endpoint cpu; then exit 1; fi
+  if GIT_ALLOW_PROTOCOL=none "$qpk" add "backend:$ep"; then exit 1; fi
+  cmp initial quickpack.yaml
+  test ! -e quickrdna-adapter
+  mkdir outside
+  ln -s outside quickrdna-adapter
+  if "$qpk" add "backend:$ep" --no-install; then exit 1; fi
+  test -z "$(ls -A outside)"
+  rm quickrdna-adapter
+  "$qpk" add "backend:$ep" --no-install
+  grep -Fq ROCm/plasm quickpack.yaml
+  for file in plugin.c build.sh exports.map quicksilver_backend.h; do
+    cmp "quickrdna-adapter/$file" "$work/project/$file"
+  done
+  cp quickpack.yaml before
+  echo edited >>quickrdna-adapter/plugin.c
+  if "$qpk" add "backend:$ep" --no-install; then exit 1; fi
+  cmp before quickpack.yaml
+  grep -qx edited quickrdna-adapter/plugin.c
+  cp "$work/project/plugin.c" quickrdna-adapter/
+  if [[ $ep == rdna4 ]]; then
+    "$qpk" add "backend:$ep"
+  else
+    "$qpk" install "backend:$ep"
+  fi
   pkg=$("$qpk" path "$name")
   grep -Fq 0a5e0404a11459947e997007fc6a9b57749ad80d quickpack.lock
   test -f "$pkg/LICENSE"
@@ -51,7 +84,7 @@ for ep in ${RDNA_TARGETS:-rdna4 rdna35}; do
     "$qpk" verify
     cmp "$pkg/lib$name.so" ".quickpack/backends/lib$name.so"
     (cd "$pkg/kernels" && sha256sum --quiet -c SHA256SUMS)
-    cc -std=c11 -Wall -Werror -I. probe.c -ldl -o probe
+    cc -std=c11 -Wall -Werror -Iquickrdna-adapter "$work/project/probe.c" -ldl -o probe
     args=()
     if [[ ${RUN_RDNA_GPU:-0} == 1 ]]; then args+=("$pkg/kernels/k_copy_f32.bin"); fi
     ./probe ".quickpack/backends/lib$name.so" "$name" "${args[@]}"
