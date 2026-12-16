@@ -44,3 +44,14 @@ BUILD_RDNA=1 RDNA_TARGETS=rdna35 RUN_RDNA_GPU=1 bash scripts/test-quickrdna.sh
 ```
 
 Use rdna4 for gfx1201. The copy probe covers a single kernel. Numerical validation of Qwen4 requires separate model tests on each GPU.
+
+## Plan from a device profile
+
+On x86-64 Linux, Quickdevice advertises rdna35 ahead of hip for KFD target 110501. To replay that selection from this project directory in a Quicksilver checkout, run
+
+```sh
+QPK_DEVICE_FILE="$PWD/../../quickdevice/src/fixtures/gfx1151.yaml" \
+  qpk resolve quickrdna35 --recipe ../../../recipes/rdna35-gfx1151.yaml
+```
+
+A saved profile lets another machine inspect the selection. The native build and execution requirements still apply.

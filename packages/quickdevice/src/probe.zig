@@ -923,6 +923,25 @@ pub fn gfxTargetVersionToFamilyAlloc(allocator: Allocator, version: u32) ![]u8 {
     return std.fmt.allocPrint(allocator, "gfx{d}{x}{x}", .{ major, minor, step });
 }
 
+/// Derive endpoints from the selected KFD node, independently of PCI catalog data.
+pub fn applyKfdTarget(allocator: Allocator, profile: *DeviceProfile, version: u32) !void {
+    const fam = try gfxTargetVersionToFamilyAlloc(allocator, version);
+    defer allocator.free(fam);
+    try profile.setGpuFamily(allocator, fam);
+    if (std.mem.startsWith(u8, fam, "gfx12")) {
+        try profile.addEndpoint(allocator, "rdna4");
+        try profile.addFeature(allocator, "rdna4");
+        try profile.addFeature(allocator, "wmma_bf16");
+        try profile.addFeature(allocator, "wmma_fp8");
+        try profile.addFeature(allocator, "wave32");
+    } else if (version == 110501 and profile.arch == .x86_64) {
+        try profile.addEndpoint(allocator, "rdna35");
+        try profile.addFeature(allocator, "rdna35");
+        try profile.addFeature(allocator, "wave32");
+    }
+    try profile.addEndpoint(allocator, "hip");
+}
+
 fn parseHexU16(raw: []const u8) ?u16 {
     var s = std.mem.trim(u8, raw, " \t\r\n");
     if (std.mem.startsWith(u8, s, "0x") or std.mem.startsWith(u8, s, "0X")) {
@@ -1035,22 +1054,12 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
     }
     if (best_node) |kfd| {
         profile.vendor = .amd;
-        const fam = try gfxTargetVersionToFamilyAlloc(allocator, kfd.gfx_target_version);
-        defer allocator.free(fam);
-        try profile.setGpuFamily(allocator, fam);
+        try applyKfdTarget(allocator, profile, kfd.gfx_target_version);
         const cus = kfd.computeUnits();
         if (cus > 0) profile.gpu_cores = cus;
         if (kfd.lds_size_in_kb > 0) profile.shared_mem_kb = kfd.lds_size_in_kb;
         profile.max_threads_per_group = 1024;
         profile.provenance.max_threads_per_group = .derived;
-        if (std.mem.startsWith(u8, fam, "gfx12")) {
-            try profile.addEndpoint(allocator, "rdna4");
-            try profile.addFeature(allocator, "rdna4");
-            try profile.addFeature(allocator, "wmma_bf16");
-            try profile.addFeature(allocator, "wmma_fp8");
-            try profile.addFeature(allocator, "wave32");
-        }
-        try profile.addEndpoint(allocator, "hip");
     }
 
     // 3. Apply PCI vendor / NVIDIA driver enrichment.
