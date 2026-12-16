@@ -15,6 +15,8 @@
 #define KIND QS_BACKEND_RDNA35
 #define TARGET 110501
 extern long kfd_queue_start(void);
+extern unsigned gfx_ver;
+static int started;
 #elif GFX == 1201
 #define NAME "quickrdna4"
 #define KIND QS_BACKEND_RDNA4_HSA
@@ -112,7 +114,7 @@ static int init(QsBackendDeviceInfo *info,void **out) {
         args_page=kfd_alloc(4096,coherent);
         if(!args_page) rc=fail("kernarg allocation failed");
 #if GFX == 1151
-        else if(kfd_queue_start()!=0) rc=fail("gfx1151 queue startup failed");
+        else if(gfx_ver!=TARGET) rc=fail("Plasm selected a different GPU");
 #endif
         if(rc) kfd_fini();
         else {
@@ -300,6 +302,15 @@ static int commit(void *raw){
             else if(value(o->event)<o->tick){c->bad=1;return fail("unmet event dependency");}
         }else{
             pthread_mutex_lock(&queue);
+#if GFX == 1151
+            // Strix Halo needs large model allocations before queue creation.
+            if(!started) started=kfd_queue_start()==0 ? 1 : -1;
+            if(started<0){
+                pthread_mutex_unlock(&queue);
+                c->bad=1;
+                return fail("gfx1151 queue startup failed");
+            }
+#endif
             memcpy(args_page,o->args,MAX_ARGS);
             long result=kfd_dispatch(o->kernel->ptr,args_page,o->grid,o->block,o->lds);
             pthread_mutex_unlock(&queue);

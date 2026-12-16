@@ -6,11 +6,12 @@
 #include <string.h>
 #include <stdint.h>
 extern int qs_backend_plugin_init(const QsBackendVTable **, uint32_t *);
-static unsigned calls;
+static unsigned calls, starts;
+unsigned gfx_ver=110501;
 static unsigned char pool[1<<20] __attribute__((aligned(4096)));
 static size_t cursor;
 long kfd_init(void) {return 0;}
-long kfd_queue_start(void) {return 0;}
+long kfd_queue_start(void) {++starts;return 0;}
 void kfd_fini(void) {}
 void *kfd_alloc(size_t n,unsigned flags) {
     (void)flags;
@@ -58,9 +59,10 @@ int main(void){
     v->enc_end(enc);
     v->buffer_release(src.raw);v->kernel_release(k.raw);
     assert(!v->cmd_signal_event(cmd,ev,2));
-    assert(!calls);
+    assert(!calls && !starts);
     QsBackendTiming t;
     assert(!v->cmd_commit_and_wait(cmd,&t));
+    assert(starts==(GFX==1151));
     assert(calls==2 && v->event_value(ev)==2 && t.end_s>=t.start_s);
     assert(!v->copy_d2h(s,(void*)result,16,dst.raw,0));
     assert(!memcmp(vals,result,16));
