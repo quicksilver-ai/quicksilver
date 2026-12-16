@@ -27,6 +27,7 @@ typedef enum QsBackendKind {
     QS_BACKEND_CUDA = 1,
     QS_BACKEND_HIP = 2,
     QS_BACKEND_RDNA4_HSA = 3,
+    QS_BACKEND_RDNA35 = 4,
 } QsBackendKind;
 #endif
 
@@ -51,6 +52,7 @@ typedef enum QsKernelLang {
     QS_LANG_PTX = 2,
     QS_LANG_HIP_C = 3,
     QS_LANG_HSACO = 4,
+    QS_LANG_PLASM = 5,
 } QsKernelLang;
 
 typedef struct QsBackendDeviceInfo {
