@@ -53,3 +53,7 @@ Ship a compatibility matrix, upgrade and rollback guide, adapter author guide an
 The flat installation layout and cycle handling are described in the [graph guide](QUICKPACK-GRAPH.md). Run a full install when migrating legacy locks. An offline install verifies the current project store. Keep the manifest, recipe files and patch sources under version control to reproduce an older generation.
 
 See the [Lean verification plan and pilot results](LEAN-VERIFICATION.md).
+
+## Native Plasm adapters
+
+Use [QuickRDNA](../packages/backends/quickrdna/README.md) for the pinned gfx1201 and gfx1151 builds. The standalone package includes the ABI header, build patches, offline replay instructions and hardware probe.

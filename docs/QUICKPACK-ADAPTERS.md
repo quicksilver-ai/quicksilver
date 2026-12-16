@@ -74,3 +74,7 @@ overrides:
 ```
 
 Use your repository and a published tag. Choose one selector. `tag` resolves an exact Git tag, `rev` specifies a Git revision and `version` selects a SemVer range. Verify the planned repository with `qpk recipe inspect alternate.yaml --endpoint metal`. Run `qpk install --recipe alternate.yaml --endpoint metal` and inspect the commit in quickpack.lock. Repeat the same options for offline or frozen replay. Later matching recipes take precedence. The source manifest stays unchanged.
+
+## Native Plasm adapters
+
+Use [QuickRDNA](../packages/backends/quickrdna/README.md) for the pinned gfx1201 and gfx1151 builds. The standalone package includes the ABI header, build patches, offline replay instructions and hardware probe.
