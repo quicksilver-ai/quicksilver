@@ -96,3 +96,23 @@ Use [QuickRDNA](../packages/backends/quickrdna/README.md) for the pinned gfx1201
 Each installed backend or kernel library needs a unique filename within its loader directory. Quickpack rebuilds the flat copies in .quickpack/backends and .quickpack/plugins from the packages retained by the transaction. Two providers for the same filename cause RuntimeLibraryConflict and leave the previous installation active.
 
 The verify command, cached offline installs and rollback compare runtime copies with the locked package files. Missing, extra, modified or symlinked libraries fail validation. Reinstall from trusted inputs to rebuild these copies. Removing a dependency also removes its runtime copies once no other package needs it.
+## QuickMetal installation
+
+On Apple Silicon with Zig 0.17.1 and Xcode available, start in an empty directory with qpk on PATH.
+
+```sh
+qpk init consumer
+qpk add backend:metal
+qpk resolve quickmetal --endpoint metal
+# Review the selected source and build command before granting permission.
+qpk approve quickmetal --endpoint metal
+qpk install --endpoint metal --allow-builds
+qpk verify
+qpk install --endpoint metal --allow-builds --offline
+```
+
+The shorthand selects [Quicksilver 19ced5e](https://github.com/quicksilver-ai/quicksilver/commit/19ced5edd7dd655f4aa33b7bbeadd1a8863790a9) and keeps the root Zig build, Metal shader precompiler, runtime, headers, MLX notices and QuickMetal package. An explicit revision must provide this layout and license metadata. The loader copy at `.quickpack/backends/libquickmetal.dylib` is checked against the locked package during verification, offline replay and rollback.
+
+In the Quicksilver root, use `qpk install quickmetal --endpoint metal`, then approve and run `qpk install quickmetal --endpoint metal --allow-builds` to build only this backend. The offline command above checks a complete consumer project.
+
+Run `bash scripts/test-qpk-metal.sh` from the checkout after building qpk to exercise both installation paths. The consumer probe dispatches a kernel through the installed plugin, removes the backend, rolls back and repeats the dispatch. An optional first argument names a Git mirror containing the pinned commit.
