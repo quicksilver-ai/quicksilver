@@ -21,6 +21,7 @@ pub const arena = @import("arena.zig");
 pub const encoder = @import("encoder.zig");
 pub const custom_kernel = @import("custom_kernel.zig");
 pub const ops = @import("ops.zig");
+pub const llm = @import("llm.zig");
 pub const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
 pub const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
 pub const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
@@ -28,6 +29,7 @@ pub const replay = @import("replay.zig");
 pub const weights = @import("weights.zig");
 pub const SafetensorsFile = weights.SafetensorsFile;
 pub const ShardedSafetensors = weights.ShardedSafetensors;
+pub const AlignedWeightArena = weights.AlignedWeightArena;
 
 pub const BackendKind = backend.BackendKind;
 pub const BackendRegistry = backend.registry;
