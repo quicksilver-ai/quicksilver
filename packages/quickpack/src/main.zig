@@ -34,8 +34,8 @@ const USAGE =
     \\                                           Add backend/weight/kernel/model/lib/asset & install
     \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
     \\      backend:<rdna4|rdna35>                 Pinned Plasm adapter, editable in quickrdna-adapter/
-    \\      backend:<metal|cuda|hip>[@ref|^range]
-    \\                                           Quicksilver GPU engine backend extension (quickmetal/quickcuda/quickrdna4/quickhip)
+    \\      backend:<metal|cuda>[@ref|^range]
+    \\                                           Quicksilver GPU engine backend extension (quickmetal/quickcuda)
     \\      hf://org/model[//subdir][@rev]       Hugging Face repo (weights)
     \\      github:owner/repo[//subdir][@ref|^range]
     \\                                           GitHub repo, monorepo subdir & SemVer range/tag (kernels/libs/backends)
@@ -93,9 +93,6 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\#     library: zig-out/lib/libmyplugin.dylib
     \\#     symbol: qs_plugin_init_metal
     \\#     build: zig build -Doptimize=ReleaseFast
-    \\#   rdna4:
-    \\#     library: zig-out/lib/libmyplugin_rdna4.so
-    \\#     symbol: qs_plugin_init_rdna4
     \\
 ;
 
@@ -234,7 +231,7 @@ fn cmdAdd(
     args: []const []const u8,
 ) !void {
     if (args.len == 0) {
-        std.debug.print("qpk add: missing package spec (e.g. backend:rdna4, hf://org/model@main, or github:owner/repo@v1)\n", .{});
+        std.debug.print("qpk add: missing package spec (e.g. backend:metal, hf://org/model@main, or github:owner/repo@v1)\n", .{});
         return error.InvalidArgs;
     }
     const spec_str = args[0];
@@ -526,6 +523,11 @@ fn cmdInstallWithMode(
     var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
+    // A direct approval should resolve just that root and its dependencies.
+    // Transitive approvals still need the full graph to locate their slot.
+    if (request) |r| {
+        if (m.findDepConst(r.name) != null) try filter_names.append(allocator, r.name);
+    }
     for (filter_names.items) |name| {
         const dep = m.findDepConst(name) orelse {
             std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
