@@ -9,6 +9,11 @@ external=false
 write_evidence=false
 evidence_path="$root/docs/evidence/qpk-adapters.json"
 mlx_sha=f988e354617dee7682d27f78a4eb4d4155428f89
+# The mlx-serve example lives only in recipes/adapters; the root manifest must not drift from it.
+if grep -Eq 'mlx_serve_primitives|ddalcu/mlx-serve' "$root/quickpack.yaml"; then
+  echo "Root quickpack.yaml must not duplicate the recipes/adapters mlx-serve example" >&2
+  exit 1
+fi
 case ${1:-} in
   --checkout)
     if [[ $# == 3 ]]; then
