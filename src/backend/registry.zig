@@ -106,7 +106,7 @@ pub const QsBackendVTable = extern struct {
 
 pub const QsBackendPluginInitFn = *const fn (*?*const QsBackendVTable, *u32) callconv(.c) c_int;
 
-const NUM_KINDS = 4;
+const NUM_KINDS = 5;
 
 var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_discover_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -331,6 +331,7 @@ const g_dyn_vtables = [NUM_KINDS]VTable{
     makeDynamicVTable(.cuda),
     makeDynamicVTable(.hip),
     makeDynamicVTable(.rdna4_hsa),
+    makeDynamicVTable(.rdna35),
 };
 
 /// Build a C ABI `QsBackendVTable` exporter from any Zig `hal.VTable` (used by all 4
@@ -596,7 +597,7 @@ pub fn discoverBackends() usize {
 /// Returns `true` if `name` matches one of the recognized modular backend extension library filenames
 /// (`libquickmetal`, `libquickcuda`, `libquickrdna4`, `libquickhip`, with or without `lib` prefix,
 /// or `libquicksilver_backend_<metal|cuda|rdna4|hip>`) for the given shared-library `suffix` (`.dylib` or `.so`).
-/// Explicitly rejects generic `libquickrdna.{dylib,so}` so only RDNA 4 (`quickrdna4`) extensions are discovered.
+/// Explicitly rejects generic `libquickrdna.{dylib,so}` so the ISA family must be explicit.
 pub fn isBackendLibFilename(name: []const u8, suffix: []const u8) bool {
     if (!std.mem.endsWith(u8, name, suffix)) return false;
     const stem = name[0 .. name.len - suffix.len];
@@ -605,6 +606,8 @@ pub fn isBackendLibFilename(name: []const u8, suffix: []const u8) bool {
         "quickmetal",
         "libquickcuda",
         "quickcuda",
+        "libquickrdna35",
+        "quickrdna35",
         "libquickrdna4",
         "quickrdna4",
         "libquickhip",
@@ -612,6 +615,7 @@ pub fn isBackendLibFilename(name: []const u8, suffix: []const u8) bool {
         "libquicksilver_backend_metal",
         "libquicksilver_backend_cuda",
         "libquicksilver_backend_rdna4",
+        "libquicksilver_backend_rdna35",
         "libquicksilver_backend_hip",
     };
     for (valid_stems) |s| {

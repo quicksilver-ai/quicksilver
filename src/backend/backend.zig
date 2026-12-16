@@ -17,6 +17,7 @@ pub const BackendKind = enum(u8) {
     metal = 0,
     cuda = 1,
     hip = 2,
+    rdna35 = 4, // Plasm gfx1151 (Strix Halo)
     rdna4_hsa = 3, // Direct AMD RDNA 4 (GFX12: gfx1200/gfx1201) over /dev/kfd HSA AQL queues + HSACO
 
     pub fn endpointName(self: BackendKind) []const u8 {
@@ -25,6 +26,7 @@ pub const BackendKind = enum(u8) {
             .cuda => "cuda",
             .hip => "hip",
             .rdna4_hsa => "rdna4",
+            .rdna35 => "rdna35",
         };
     }
 
@@ -34,6 +36,7 @@ pub const BackendKind = enum(u8) {
         if (std.mem.eql(u8, name, "metal")) return .metal;
         if (std.mem.eql(u8, name, "cuda")) return .cuda;
         if (std.mem.eql(u8, name, "hip")) return .hip;
+        if (std.mem.eql(u8, name, "rdna35")) return .rdna35;
         if (std.mem.eql(u8, name, "rdna4") or std.mem.eql(u8, name, "rdna4_hsa")) return .rdna4_hsa;
         return null;
     }
@@ -63,6 +66,7 @@ pub const KernelLanguage = enum(u8) {
     ptx = 2,
     hip_c = 3,
     hsaco = 4,
+    plasm = 5,
 };
 
 /// Multi-target kernel bundle allowing a single high-level op to ship native shader/kernel
@@ -72,6 +76,8 @@ pub const KernelBundle = struct {
     msl_source: ?[]const u8 = null,
     cuda_source: ?[]const u8 = null,
     hip_source: ?[]const u8 = null,
+    plasm_gfx1151: ?[]const u8 = null,
+    plasm_gfx1201: ?[]const u8 = null,
     hsaco_binary: ?[]const u8 = null,
     math_mode: MathMode = .fast,
 
@@ -80,7 +86,8 @@ pub const KernelBundle = struct {
             .metal => if (self.msl_source) |s| .{ .lang = .msl, .src = s } else null,
             .cuda => if (self.cuda_source) |s| .{ .lang = .cuda_c, .src = s } else null,
             .hip => if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
-            .rdna4_hsa => if (self.hsaco_binary) |b| .{ .lang = .hsaco, .src = b } else if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
+            .rdna35 => if (self.plasm_gfx1151) |b| .{ .lang = .plasm, .src = b } else null,
+            .rdna4_hsa => if (self.plasm_gfx1201) |blob| .{ .lang = .plasm, .src = blob } else if (self.hsaco_binary) |b| .{ .lang = .hsaco, .src = b } else if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
         };
     }
 };
@@ -220,6 +227,7 @@ pub fn defaultVTable() *const VTable {
     }
     if (registry.lookupRegistered(.cuda)) |vt| return vt;
     if (registry.lookupRegistered(.rdna4_hsa)) |vt| return vt;
+    if (registry.lookupRegistered(.rdna35)) |vt| return vt;
     if (registry.lookupRegistered(.hip)) |vt| return vt;
     return &cuda.vtable;
 }
@@ -231,5 +239,19 @@ pub fn getVTable(kind: BackendKind) *const VTable {
         .cuda => &cuda.vtable,
         .hip => &hip.vtable,
         .rdna4_hsa => &rdna4_hsa.vtable,
+        .rdna35 => &unloaded_rdna35,
     };
 }
+
+// Plugin-only backend. Until discovery, report unavailable through the
+// same fail-closed callbacks as the unloaded gfx1201 backend.
+const unloaded_rdna35 = blk: {
+    var vt = rdna4_hsa.vtable;
+    vt.kind = .rdna35;
+    vt.lastError = struct {
+        fn message() []const u8 {
+            return "Load libquickrdna35.so for gfx1151";
+        }
+    }.message;
+    break :blk vt;
+};
