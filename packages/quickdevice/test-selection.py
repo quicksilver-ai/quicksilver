@@ -1,8 +1,8 @@
 import json, subprocess
 cli = './zig-out/bin/quickdevice'
 recipes = ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml',
-           '../../recipes/rdna4-gfx1201.yaml', '../../recipes/m5-ultra-512.yaml']
-for fixture, expected in [('apple10', 1), ('apple9', 0), ('gfx1201', 2), ('unknown', None)]:
+           '../../recipes/rdna4-gfx1201.yaml', '../../recipes/m5-ultra-512.yaml', '../../recipes/rdna35-gfx1151.yaml']
+for fixture, expected in [('apple10', 1), ('apple9', 0), ('gfx1201', 2), ('gfx1151', 4), ('unknown', None)]:
     args = ['--file', f'src/fixtures/{fixture}.yaml', '--json']
     profile = json.loads(subprocess.check_output([cli, 'show', *args]))
     assert profile['provenance']['device_id'] == 'declared'

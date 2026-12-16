@@ -602,3 +602,23 @@ test "Q2 DRM preference is independent of directory enumeration" {
         try testing.expectEqual(@as(u32, 1), card);
     }
 }
+
+test "KFD reserves the Strix Halo endpoint for gfx1151 on x86_64" {
+    const a = testing.allocator;
+    for ([_]u32{ 110501, 110500, 120001 }) |version| {
+        var p: qd.DeviceProfile = .{ .arch = .x86_64 };
+        defer p.deinit(a);
+        try qd.probe.applyKfdTarget(a, &p, version);
+        try testing.expectEqual(version == 110501, p.hasEndpoint("rdna35"));
+        try testing.expectEqual(version == 120001, p.hasEndpoint("rdna4"));
+        try testing.expect(p.hasEndpoint("hip"));
+        if (version == 110501) {
+            try testing.expectEqualStrings("gfx1151", p.gpu_family);
+            try testing.expectEqualStrings("rdna35", p.endpoints[0]);
+        }
+    }
+    var arm: qd.DeviceProfile = .{ .arch = .arm64 };
+    defer arm.deinit(a);
+    try qd.probe.applyKfdTarget(a, &arm, 110501);
+    try testing.expect(!arm.hasEndpoint("rdna35"));
+}

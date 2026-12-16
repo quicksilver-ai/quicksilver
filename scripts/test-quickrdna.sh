@@ -28,6 +28,10 @@ for ep in ${RDNA_TARGETS:-rdna4 rdna35}; do
   arch=gfx1201
   if [[ $ep == rdna35 ]]; then
     arch=gfx1151
+    QPK_DEVICE_FILE="$root/packages/quickdevice/src/fixtures/gfx1151.yaml" \
+      "$qpk" resolve "$name" --recipe "$root/recipes/rdna35-gfx1151.yaml" >profile-plan 2>&1 || { cat profile-plan; exit 1; }
+    grep -Fxq "endpoint: rdna35" profile-plan
+    grep -Fq "libquickrdna35.so" profile-plan
     test -f "$pkg/arch/gfx1151/translate/build_kernels.sh"
     test -f "$pkg/arch/gfx1151/engines/qwen4ctx/build_prefill.sh"
   fi

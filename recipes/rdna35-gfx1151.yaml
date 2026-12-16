@@ -1,0 +1,15 @@
+recipe:
+  name: rdna35-gfx1151
+  version: 1
+target:
+  vendor: amd
+  os: linux
+  arch: x86_64
+  endpoint: rdna35
+  gpu_family: gfx1151
+  required_features: [rdna35, wave32]
+env:
+  QUICKSILVER_BACKEND: rdna35
+  ROCM_TARGET_GFX: gfx1151
+settings:
+  wave_size: "32"

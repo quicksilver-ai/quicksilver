@@ -1,0 +1,9 @@
+schema_version: 1
+device_id: amd-strix-halo
+os: linux
+arch: x86_64
+vendor: amd
+gpu_family: gfx1151
+endpoints: [rdna35, hip, cpu]
+features: [rdna35, wave32]
+unified_memory: true
