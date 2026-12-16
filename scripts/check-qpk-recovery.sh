@@ -3,7 +3,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-zig build-exe -lc --dep quickpack_skill -Mroot=packages/quickpack/src/fault_cli.zig \
-    -Mquickpack_skill=packages/quickpack/skills/quickpack/SKILL.md -femit-bin="$tmp/qpk-test"
+zig build-exe -lc --dep quickpack_skill --dep quickdevice_matcher \
+    -Mroot=packages/quickpack/src/fault_cli.zig \
+    -Mquickpack_skill=packages/quickpack/skills/quickpack/SKILL.md \
+    -Mquickdevice_matcher=packages/quickdevice/src/matcher.zig \
+    -femit-bin="$tmp/qpk-test"
 bash scripts/test-qpk-recovery.sh "$tmp/qpk-test"
 bash scripts/test-qpk-runtime.sh "$tmp/qpk-test"

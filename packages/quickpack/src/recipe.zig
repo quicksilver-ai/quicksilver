@@ -10,25 +10,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const qd_matcher = @import("quickdevice_matcher");
 const yaml = @import("yaml.zig");
 const manifest = @import("manifest.zig");
 const adapter = @import("adapter.zig");
 const semver = @import("semver.zig");
 
 const Allocator = std.mem.Allocator;
-
-fn normalizeArch(a: []const u8) []const u8 {
-    if (std.ascii.eqlIgnoreCase(a, "aarch64") or std.ascii.eqlIgnoreCase(a, "arm64")) return "arm64";
-    if (std.ascii.eqlIgnoreCase(a, "amd64") or std.ascii.eqlIgnoreCase(a, "x86_64") or std.ascii.eqlIgnoreCase(a, "x64")) return "x86_64";
-    return a;
-}
-
-fn normalizeOs(o: []const u8) []const u8 {
-    if (std.ascii.eqlIgnoreCase(o, "darwin") or std.ascii.eqlIgnoreCase(o, "macos") or std.ascii.eqlIgnoreCase(o, "osx")) return "macos";
-    if (std.ascii.eqlIgnoreCase(o, "linux")) return "linux";
-    if (std.ascii.eqlIgnoreCase(o, "windows") or std.ascii.eqlIgnoreCase(o, "win32")) return "windows";
-    return o;
-}
 
 fn hostDefaultArch() ?[]const u8 {
     return switch (builtin.cpu.arch) {
@@ -48,7 +36,7 @@ fn hostDefaultOs() ?[]const u8 {
 }
 
 pub const ProfileOverrides = std.StringArrayHashMapUnmanaged([]u8);
-pub const profile_schema_version: u32 = 1;
+pub const profile_schema_version: u32 = qd_matcher.CURRENT_SCHEMA_VERSION;
 
 pub const HostProbe = struct {
     schema_version: u32 = profile_schema_version,
@@ -236,13 +224,23 @@ fn parseNonNegU64(v: *const yaml.Value) ?u64 {
     }
 }
 
-fn known(value: []const u8) bool {
-    return value.len != 0 and !std.ascii.eqlIgnoreCase(value, "unknown");
+fn parseNonNegU32(v: *const yaml.Value) ?u32 {
+    const n = parseNonNegU64(v) orelse return null;
+    if (n > std.math.maxInt(u32)) return null;
+    const out: u32 = @intCast(n);
+    return out;
+}
+
+fn optNonZeroU32(v: ?u64) ?u32 {
+    const n = v orelse return null;
+    if (n == 0) return null;
+    const clamped: u32 = @intCast(@min(n, std.math.maxInt(u32)));
+    return clamped;
 }
 
 fn observe(a: Allocator, slot: *?[]u8, raw: []const u8) !void {
     const value = std.mem.trim(u8, raw, " \t\r\n");
-    if (!known(value)) return;
+    if (!qd_matcher.isKnown(value)) return;
     if (slot.*) |prior| {
         if (!std.mem.eql(u8, prior, value)) return error.ConflictingDeviceProfile;
     } else slot.* = try a.dupe(u8, value);
@@ -268,11 +266,11 @@ fn ingestDeviceMap(a: Allocator, m: *const yaml.Map, out: *OwnedHostProbe, prefe
         if (m.get(field)) |raw| {
             const v = raw.asString() orelse return error.InvalidDeviceProfile;
             const canonical = if (std.mem.eql(u8, field, "arch"))
-                normalizeArch(v)
+                qd_matcher.normalizeArch(v)
             else if (std.mem.eql(u8, field, "os"))
-                normalizeOs(v)
-            else if (std.mem.eql(u8, field, "vendor") and std.ascii.eqlIgnoreCase(v, "ati"))
-                "amd"
+                qd_matcher.normalizeOs(v)
+            else if (std.mem.eql(u8, field, "vendor"))
+                qd_matcher.normalizeVendor(v)
             else
                 v;
             try observe(a, &@field(out, field), canonical);
@@ -397,7 +395,7 @@ pub fn parseDeviceProfileYaml(
         if (next.device_id orelse next.chip) |id| try setOptDup(allocator, &next.device, id);
     }
     if (preferred) |ep| {
-        if (!manifest.isSafeEndpointName(ep) or !known(ep)) return error.InvalidEndpoint;
+        if (!manifest.isSafeEndpointName(ep) or !qd_matcher.isKnown(ep)) return error.InvalidEndpoint;
         if (next.endpoints.items.len == 0) try appendConstUnique(allocator, &next.endpoints, ep);
     }
     if (allow_endpoint_override and next.endpoints.items.len != 0) {
@@ -407,14 +405,14 @@ pub fn parseDeviceProfileYaml(
     }
     var supported = next.endpoints.items.len == 0;
     for (next.endpoints.items) |ep| {
-        if (!manifest.isSafeEndpointName(ep) or !known(ep)) return error.InvalidDeviceProfile;
+        if (!manifest.isSafeEndpointName(ep) or !qd_matcher.isKnown(ep)) return error.InvalidDeviceProfile;
         if (std.ascii.eqlIgnoreCase(ep, "default")) return error.InvalidDeviceProfile;
-        if (endpointMatchesOne(ep, next.endpoint)) supported = true;
+        if (qd_matcher.endpointMatchesPrefix(ep, next.endpoint)) supported = true;
     }
     if (!supported) return error.IncompatibleDeviceEndpoint;
     if (preferred) |requested| {
         for (next.endpoints.items) |ep| {
-            if (endpointMatchesOne(ep, requested)) break;
+            if (qd_matcher.endpointMatchesPrefix(ep, requested)) break;
         } else return error.ConflictingDeviceProfile;
     }
     out.deinit(allocator);
@@ -525,244 +523,47 @@ pub fn detectHostProbeWithIoAlloc(
     return out;
 }
 
-/// Case-insensitive glob matcher (`*` matches any sequence, `?` matches one character).
-pub fn globMatchIgnoreCase(pattern: []const u8, text: []const u8) bool {
-    var pi: usize = 0;
-    var ti: usize = 0;
-    var star_pi: ?usize = null;
-    var star_ti: usize = 0;
-    while (ti < text.len) {
-        if (pi < pattern.len and (pattern[pi] == '?' or std.ascii.toLower(pattern[pi]) == std.ascii.toLower(text[ti]))) {
-            pi += 1;
-            ti += 1;
-        } else if (pi < pattern.len and pattern[pi] == '*') {
-            star_pi = pi;
-            pi += 1;
-            star_ti = ti;
-        } else if (star_pi) |sp| {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while (pi < pattern.len and pattern[pi] == '*') pi += 1;
-    return pi == pattern.len;
+pub const globMatchIgnoreCase = qd_matcher.globMatchIgnoreCase;
+pub const TargetSpec = qd_matcher.TargetSpec;
+pub const MatchResult = qd_matcher.MatchResult;
+
+pub fn matchTargetSpec(spec: *const TargetSpec, probe: HostProbe) MatchResult {
+    const ep_buf = [1][]const u8{probe.endpoint};
+    const active_eps: []const []const u8 = if ((probe.profile_path != null and probe.endpoints.len == 0) or
+        !qd_matcher.isKnown(probe.endpoint) or
+        std.ascii.eqlIgnoreCase(probe.endpoint, "default"))
+        &.{}
+    else
+        &ep_buf;
+
+    const view: qd_matcher.MatchProfile = .{
+        .schema_version = probe.schema_version,
+        .runtime_abi = probe.runtime_abi orelse "",
+        .driver_version = probe.driver_version orelse "",
+        .device_id = probe.device_id orelse "",
+        .device_alias = probe.device orelse "",
+        .chip = probe.chip orelse "",
+        .vendor = probe.vendor orelse "",
+        .arch = probe.arch orelse "",
+        .os = probe.os orelse "",
+        .gpu_family = probe.gpu_family orelse "",
+        .endpoints = active_eps,
+        .vram_gb = optNonZeroU32(probe.memory_gib),
+        .gpu_cores = optNonZeroU32(probe.gpu_cores),
+        .unified_memory = probe.unified_memory,
+        .features = probe.features,
+        .tags = probe.tags,
+    };
+    return qd_matcher.matchProfile(&view, spec);
 }
 
-fn endpointMatchesOne(pattern: []const u8, candidate: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(pattern, "default") or std.ascii.eqlIgnoreCase(pattern, candidate)) return true;
-    if (candidate.len > pattern.len and
-        std.ascii.eqlIgnoreCase(candidate[0..pattern.len], pattern) and
-        candidate[pattern.len] == '-')
-    {
-        return true;
-    }
-    return false;
+pub fn targetMatches(spec: *const TargetSpec, probe: HostProbe) bool {
+    return matchTargetSpec(spec, probe).matched;
 }
 
-fn anyGlobMatchesAnyValue(patterns: []const []u8, values: []const ?[]const u8) bool {
-    for (patterns) |pat| {
-        for (values) |val_opt| {
-            if (val_opt) |val| {
-                if (known(val) and globMatchIgnoreCase(pat, val)) return true;
-            }
-        }
-    }
-    return false;
+pub fn targetMismatchReason(spec: *const TargetSpec, probe: HostProbe) ?[]const u8 {
+    return matchTargetSpec(spec, probe).mismatch_predicate;
 }
-
-fn driverParts(raw: []const u8) ?[4]u32 {
-    var parts: [4]u32 = @splat(0);
-    var it = std.mem.splitScalar(u8, raw, '.');
-    var i: usize = 0;
-    while (it.next()) |part| : (i += 1) {
-        if (i >= parts.len or part.len == 0) return null;
-        for (part) |c| if (!std.ascii.isDigit(c)) return null;
-        parts[i] = std.fmt.parseInt(u32, part, 10) catch return null;
-    }
-    return parts;
-}
-
-fn driverAtLeast(actual: []const u8, minimum: []const u8) bool {
-    const a = if (std.mem.lastIndexOfScalar(u8, actual, ' ')) |i| i + 1 else 0;
-    const m = if (std.mem.lastIndexOfScalar(u8, minimum, ' ')) |i| i + 1 else 0;
-    if (m != 0 and !std.ascii.eqlIgnoreCase(actual[0..a], minimum[0..m])) return false;
-    const have = driverParts(actual[a..]) orelse return false;
-    const need = driverParts(minimum[m..]) orelse return false;
-    for (have, need) |x, y| {
-        if (x != y) return x > y;
-    }
-    return true;
-}
-
-pub const TargetSpec = struct {
-    runtime_abi: ?[]u8 = null,
-    driver_version: ?[]u8 = null,
-    min_driver_version: ?[]u8 = null,
-    device_id: ?[]u8 = null,
-    endpoints: std.ArrayListUnmanaged([]u8) = .empty,
-    devices: std.ArrayListUnmanaged([]u8) = .empty,
-    chips: std.ArrayListUnmanaged([]u8) = .empty,
-    vendors: std.ArrayListUnmanaged([]u8) = .empty,
-    arches: std.ArrayListUnmanaged([]u8) = .empty,
-    oses: std.ArrayListUnmanaged([]u8) = .empty,
-    gpu_families: std.ArrayListUnmanaged([]u8) = .empty,
-    min_memory_gib: ?u64 = null,
-    max_memory_gib: ?u64 = null,
-    min_gpu_cores: ?u64 = null,
-    unified_memory: ?bool = null,
-    features: std.ArrayListUnmanaged([]u8) = .empty,
-    tags: std.ArrayListUnmanaged([]u8) = .empty,
-
-    pub fn deinit(self: *TargetSpec, a: Allocator) void {
-        inline for (.{ "runtime_abi", "driver_version", "min_driver_version", "device_id" }) |key| {
-            if (@field(self, key)) |v| a.free(v);
-        }
-        for (self.endpoints.items) |s| a.free(s);
-        self.endpoints.deinit(a);
-        for (self.devices.items) |s| a.free(s);
-        self.devices.deinit(a);
-        for (self.chips.items) |s| a.free(s);
-        self.chips.deinit(a);
-        for (self.vendors.items) |s| a.free(s);
-        self.vendors.deinit(a);
-        for (self.arches.items) |s| a.free(s);
-        self.arches.deinit(a);
-        for (self.oses.items) |s| a.free(s);
-        self.oses.deinit(a);
-        for (self.gpu_families.items) |s| a.free(s);
-        self.gpu_families.deinit(a);
-        for (self.features.items) |s| a.free(s);
-        self.features.deinit(a);
-        for (self.tags.items) |s| a.free(s);
-        self.tags.deinit(a);
-    }
-
-    pub fn matches(self: *const TargetSpec, probe: HostProbe) bool {
-        return self.mismatchReason(probe) == null;
-    }
-
-    /// First failing predicate, in stable order. Never borrows from a temporary YAML document.
-    pub fn mismatchReason(self: *const TargetSpec, probe: HostProbe) ?[]const u8 {
-        if (probe.schema_version != profile_schema_version) return "schema_version";
-        if (self.endpoints.items.len > 0) {
-            if (probe.profile_path != null and probe.endpoints.len == 0) return "endpoint";
-            if (!known(probe.endpoint) or std.mem.eql(u8, probe.endpoint, "default")) return "endpoint";
-            for (self.endpoints.items) |ep| {
-                if (endpointMatchesOne(ep, probe.endpoint)) break;
-            } else return "endpoint";
-        }
-        if (self.runtime_abi) |required| {
-            const abi = probe.runtime_abi orelse return "runtime_abi";
-            if (!known(abi) or !std.mem.eql(u8, abi, required)) return "runtime_abi";
-        }
-        if (self.driver_version) |required| {
-            const driver = probe.driver_version orelse return "driver_version";
-            if (!known(driver) or !std.mem.eql(u8, driver, required)) return "driver_version";
-        }
-        if (self.min_driver_version) |minimum| {
-            if (!driverAtLeast(probe.driver_version orelse return "min_driver_version", minimum))
-                return "min_driver_version";
-        }
-        if (self.device_id) |pattern| {
-            const id = probe.device_id orelse return "device_id";
-            if (!known(id) or !globMatchIgnoreCase(pattern, id)) return "device_id";
-        }
-        if (self.devices.items.len > 0) {
-            const vals = [_]?[]const u8{ probe.device_id, probe.device, probe.chip };
-            if (!anyGlobMatchesAnyValue(self.devices.items, &vals)) return "devices";
-        }
-
-        if (self.chips.items.len > 0) {
-            const vals = [_]?[]const u8{ probe.chip };
-            if (!anyGlobMatchesAnyValue(self.chips.items, &vals)) return "chip";
-        }
-
-        if (self.vendors.items.len > 0) {
-            const vals = [_]?[]const u8{probe.vendor};
-            if (!anyGlobMatchesAnyValue(self.vendors.items, &vals)) return "vendor";
-        }
-
-        if (self.arches.items.len > 0) {
-            const norm_probe: ?[]const u8 = if (probe.arch) |ar| normalizeArch(ar) else null;
-            var ok = false;
-            for (self.arches.items) |pat| {
-                if (norm_probe) |np| {
-                    if (known(np) and globMatchIgnoreCase(normalizeArch(pat), np)) {
-                        ok = true;
-                        break;
-                    }
-                }
-            }
-            if (!ok) return "arch";
-        }
-
-        if (self.oses.items.len > 0) {
-            const norm_probe: ?[]const u8 = if (probe.os) |os_s| normalizeOs(os_s) else null;
-            var ok = false;
-            for (self.oses.items) |pat| {
-                if (norm_probe) |np| {
-                    if (known(np) and globMatchIgnoreCase(normalizeOs(pat), np)) {
-                        ok = true;
-                        break;
-                    }
-                }
-            }
-            if (!ok) return "os";
-        }
-
-        if (self.gpu_families.items.len > 0) {
-            const vals = [_]?[]const u8{probe.gpu_family};
-            if (!anyGlobMatchesAnyValue(self.gpu_families.items, &vals)) return "gpu_family";
-        }
-
-        if (self.min_memory_gib) |min_mem| {
-            const mem = probe.memory_gib orelse return "min_vram_gb";
-            if (mem == 0 or mem < min_mem) return "min_vram_gb";
-        }
-
-        if (self.max_memory_gib) |max_mem| {
-            const mem = probe.memory_gib orelse return "max_vram_gb";
-            if (mem == 0 or mem > max_mem) return "max_vram_gb";
-        }
-
-        if (self.min_gpu_cores) |min_cores| {
-            const cores = probe.gpu_cores orelse return "min_gpu_cores";
-            if (cores == 0 or cores < min_cores) return "min_gpu_cores";
-        }
-
-        if (self.unified_memory) |req_um| {
-            const um = probe.unified_memory orelse return "unified_memory";
-            if (um != req_um) return "unified_memory";
-        }
-
-        for (self.features.items) |req_feat| {
-            var found = false;
-            for (probe.features) |pf| {
-                if (known(pf) and globMatchIgnoreCase(req_feat, pf)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return "required_features";
-        }
-
-        for (self.tags.items) |req_tag| {
-            var found = false;
-            for (probe.tags) |pt| {
-                if (known(pt) and globMatchIgnoreCase(req_tag, pt)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return "required_tags";
-        }
-
-        return null;
-    }
-};
 
 pub const DepOverride = struct {
     name: []u8,
@@ -830,6 +631,12 @@ fn isSafeEnvVal(s: []const u8) bool {
 fn setOptDup(a: Allocator, slot: *?[]u8, val: []const u8) Allocator.Error!void {
     const dup = try a.dupe(u8, val);
     if (slot.*) |old| a.free(old);
+    slot.* = dup;
+}
+
+fn setOptConstDup(a: Allocator, slot: *?[]const u8, val: []const u8) Allocator.Error!void {
+    const dup = try qd_matcher.profile.dupStr(a, val);
+    if (slot.*) |old| qd_matcher.profile.freeStr(a, old);
     slot.* = dup;
 }
 
@@ -1008,12 +815,12 @@ fn parseTargetStringOrList(
     allocator: Allocator,
     tm: *const yaml.Map,
     keys: []const []const u8,
-    out: *std.ArrayListUnmanaged([]u8),
+    out: *[]const []const u8,
     validate_endpoint: bool,
 ) !void {
     for (keys) |key| {
         const val = tm.get(key) orelse continue;
-        if (out.items.len != 0) return error.InvalidRecipe;
+        if (out.len != 0) return error.InvalidRecipe;
         if (val.asList()) |items| {
             if (items.len == 0) return error.InvalidRecipe;
         }
@@ -1022,18 +829,14 @@ fn parseTargetStringOrList(
             .string => |s| {
                 if (s.len == 0 or s.len > 128) return error.InvalidRecipe;
                 if (validate_endpoint and !manifest.isSafeEndpointName(s)) return error.InvalidEndpoint;
-                const d = try allocator.dupe(u8, s);
-                errdefer allocator.free(d);
-                try out.append(allocator, d);
+                try qd_matcher.appendPattern(allocator, out, s);
             },
             .list => |arr| {
                 for (arr.items) |item| {
                     const s = item.asString() orelse return error.InvalidRecipe;
                     if (s.len == 0 or s.len > 128) return error.InvalidRecipe;
                     if (validate_endpoint and !manifest.isSafeEndpointName(s)) return error.InvalidEndpoint;
-                    const d = try allocator.dupe(u8, s);
-                    errdefer allocator.free(d);
-                    try out.append(allocator, d);
+                    try qd_matcher.appendPattern(allocator, out, s);
                 }
             },
             else => return error.InvalidRecipe,
@@ -1051,6 +854,18 @@ pub const Recipe = struct {
     env: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     settings: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     overrides: std.ArrayListUnmanaged(DepOverride) = .empty,
+
+    pub fn matchTarget(self: *const Recipe, probe: HostProbe) MatchResult {
+        return matchTargetSpec(&self.target, probe);
+    }
+
+    pub fn matches(self: *const Recipe, probe: HostProbe) bool {
+        return self.matchTarget(probe).matched;
+    }
+
+    pub fn mismatchReason(self: *const Recipe, probe: HostProbe) ?[]const u8 {
+        return self.matchTarget(probe).mismatch_predicate;
+    }
 
     pub fn deinit(self: *Recipe) void {
         const a = self.allocator;
@@ -1137,35 +952,35 @@ pub const Recipe = struct {
             inline for (.{ "runtime_abi", "driver_version", "min_driver_version", "device_id" }) |field| {
                 if (tm.get(field)) |v| {
                     const raw = v.asString() orelse return error.InvalidRecipe;
-                    if (!known(raw)) return error.InvalidRecipe;
-                    try setOptDup(allocator, &@field(r.target, field), raw);
+                    if (!qd_matcher.isKnown(raw)) return error.InvalidRecipe;
+                    try setOptConstDup(allocator, &@field(r.target, field), raw);
                 }
             }
             if (tm.get("min_memory_gib") != null and tm.get("min_vram_gb") != null) return error.InvalidRecipe;
             if (tm.get("max_memory_gib") != null and tm.get("max_vram_gb") != null) return error.InvalidRecipe;
-            try parseTargetStringOrList(allocator, tm, &.{ "endpoints", "endpoint", "endpoints_any" }, &r.target.endpoints, true);
-            try parseTargetStringOrList(allocator, tm, &.{ "devices", "devices_any", "device" }, &r.target.devices, false);
-            try parseTargetStringOrList(allocator, tm, &.{ "chip", "chips" }, &r.target.chips, false);
-            try parseTargetStringOrList(allocator, tm, &.{ "vendor", "vendors" }, &r.target.vendors, false);
-            try parseTargetStringOrList(allocator, tm, &.{ "arch", "arches" }, &r.target.arches, false);
-            try parseTargetStringOrList(allocator, tm, &.{ "os", "oses" }, &r.target.oses, false);
-            try parseTargetStringOrList(allocator, tm, &.{ "gpu_family", "gpu_families" }, &r.target.gpu_families, false);
-            try parseTargetStringOrList(allocator, tm, &.{ "features", "required_features" }, &r.target.features, false);
-            try parseTargetStringOrList(allocator, tm, &.{ "tags", "required_tags" }, &r.target.tags, false);
+            try parseTargetStringOrList(allocator, tm, &.{ "endpoints", "endpoint", "endpoints_any" }, &r.target.endpoints_any, true);
+            try parseTargetStringOrList(allocator, tm, &.{ "devices", "devices_any", "device" }, &r.target.devices_any, false);
+            try parseTargetStringOrList(allocator, tm, &.{ "chip", "chips" }, &r.target.chips_any, false);
+            try parseTargetStringOrList(allocator, tm, &.{ "vendor", "vendors" }, &r.target.vendors_any, false);
+            try parseTargetStringOrList(allocator, tm, &.{ "arch", "arches" }, &r.target.arches_any, false);
+            try parseTargetStringOrList(allocator, tm, &.{ "os", "oses" }, &r.target.oses_any, false);
+            try parseTargetStringOrList(allocator, tm, &.{ "gpu_family", "gpu_families" }, &r.target.gpu_families_any, false);
+            try parseTargetStringOrList(allocator, tm, &.{ "features", "required_features" }, &r.target.required_features, false);
+            try parseTargetStringOrList(allocator, tm, &.{ "tags", "required_tags" }, &r.target.required_tags, false);
 
             if (tm.get("min_memory_gib") orelse tm.get("min_vram_gb")) |mv| {
                 if (!mv.isNull()) {
-                    r.target.min_memory_gib = parseNonNegU64(mv) orelse return error.InvalidRecipe;
+                    r.target.min_vram_gb = parseNonNegU32(mv) orelse return error.InvalidRecipe;
                 }
             }
             if (tm.get("max_memory_gib") orelse tm.get("max_vram_gb")) |mv| {
                 if (!mv.isNull()) {
-                    r.target.max_memory_gib = parseNonNegU64(mv) orelse return error.InvalidRecipe;
+                    r.target.max_vram_gb = parseNonNegU32(mv) orelse return error.InvalidRecipe;
                 }
             }
             if (tm.get("min_gpu_cores")) |gv| {
                 if (!gv.isNull()) {
-                    r.target.min_gpu_cores = parseNonNegU64(gv) orelse return error.InvalidRecipe;
+                    r.target.min_gpu_cores = parseNonNegU32(gv) orelse return error.InvalidRecipe;
                 }
             }
             if (tm.get("unified_memory")) |uv| {
@@ -1402,7 +1217,7 @@ fn appendPatchUnique(a: Allocator, dst: *std.ArrayListUnmanaged(manifest.PatchRe
     try dst.append(a, cloned);
 }
 
-/// Applies one external `Recipe` onto an in-memory `Manifest` if `r.target.matches(probe)` holds.
+/// Applies one external `Recipe` onto an in-memory `Manifest` if `r.matches(probe)` holds.
 /// Never modifies `quickpack.yaml` on disk. Returns `true` if applied, `false` if skipped.
 pub fn applyRecipeToManifest(
     allocator: Allocator,
@@ -1412,7 +1227,7 @@ pub fn applyRecipeToManifest(
     out_applied: *AppliedRecipes,
 ) !bool {
     try out_applied.applyProfile(probe);
-    if (r.target.mismatchReason(probe)) |predicate| {
+    if (r.mismatchReason(probe)) |predicate| {
         std.debug.print("qpk: skipping recipe '{s}' (target mismatch: {s} for endpoint={s}, device={s})\n", .{
             r.name,
             predicate,
@@ -1426,7 +1241,7 @@ pub fn applyRecipeToManifest(
     var routing = r.env.iterator();
     while (routing.next()) |kv| {
         if (isEndpointOverride(kv.key_ptr.*) and !std.mem.eql(u8, kv.value_ptr.*, probe.endpoint) and
-            !endpointMatchesOne(kv.value_ptr.*, probe.endpoint)) return error.ConflictingDeviceEndpoint;
+            !qd_matcher.endpointMatchesPrefix(kv.value_ptr.*, probe.endpoint)) return error.ConflictingDeviceEndpoint;
     }
     // Reject two different replacement sources before applying any recipe mutations.
     for (r.overrides.items, 0..) |*ov, i| {

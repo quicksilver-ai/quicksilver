@@ -13,6 +13,7 @@ const license = @import("license.zig");
 const patcher = @import("patcher.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
+const qd_matcher = @import("quickdevice_matcher");
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
     const sample =
@@ -2091,38 +2092,38 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     defer r_m5u.deinit();
 
     // Matches applegpu_g17d and m5-ultra with 512 GiB & 80 cores.
-    try std.testing.expect(r_m5u.target.matches(.{
+    try std.testing.expect(r_m5u.matches(.{
         .endpoint = "metal",
         .device = "applegpu_g17d",
         .memory_gib = 512,
         .gpu_cores = 80,
     }));
-    try std.testing.expect(r_m5u.target.matches(.{
+    try std.testing.expect(r_m5u.matches(.{
         .endpoint = "metal",
         .device = "m5-ultra",
         .memory_gib = 512,
         .gpu_cores = 80,
     }));
     // Skips gfx1201, wrong endpoint, insufficient memory, or insufficient GPU cores.
-    try std.testing.expect(!r_m5u.target.matches(.{
+    try std.testing.expect(!r_m5u.matches(.{
         .endpoint = "metal",
         .device = "gfx1201",
         .memory_gib = 512,
         .gpu_cores = 80,
     }));
-    try std.testing.expect(!r_m5u.target.matches(.{
+    try std.testing.expect(!r_m5u.matches(.{
         .endpoint = "rdna4",
         .device = "applegpu_g17d",
         .memory_gib = 512,
         .gpu_cores = 80,
     }));
-    try std.testing.expect(!r_m5u.target.matches(.{
+    try std.testing.expect(!r_m5u.matches(.{
         .endpoint = "metal",
         .device = "applegpu_g17d",
         .memory_gib = 128,
         .gpu_cores = 80,
     }));
-    try std.testing.expect(!r_m5u.target.matches(.{
+    try std.testing.expect(!r_m5u.matches(.{
         .endpoint = "metal",
         .device = "applegpu_g17d",
         .memory_gib = 512,
@@ -2185,7 +2186,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     ;
     var r_cap = try recipe.Recipe.parseFromYaml(alloc, cap_recipe_yaml, null);
     defer r_cap.deinit();
-    try std.testing.expect(r_cap.target.matches(probe.asProbe()));
+    try std.testing.expect(r_cap.matches(probe.asProbe()));
 
     // Missing required feature (`fp8`) -> skipped!
     const fp8_recipe_yaml =
@@ -2198,7 +2199,109 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     ;
     var r_fp8 = try recipe.Recipe.parseFromYaml(alloc, fp8_recipe_yaml, null);
     defer r_fp8.deinit();
-    try std.testing.expect(!r_fp8.target.matches(probe.asProbe()));
+    try std.testing.expect(!r_fp8.matches(probe.asProbe()));
+}
+
+test "quickpack.recipe: shared quickdevice matcher owns TargetSpec with fixture x recipe parity" {
+    comptime {
+        std.debug.assert(recipe.TargetSpec == qd_matcher.TargetSpec);
+    }
+    const alloc = std.testing.allocator;
+    const cwd = std.Io.Dir.cwd();
+
+    const FixtureCase = struct {
+        path: []const u8,
+        explicit_endpoint: ?[]const u8 = null,
+    };
+    const fixtures = [_]FixtureCase{
+        .{ .path = "packages/quickdevice/src/fixtures/apple10.yaml" },
+        .{ .path = "packages/quickdevice/src/fixtures/apple9.yaml" },
+        .{ .path = "packages/quickdevice/src/fixtures/gfx1201.yaml", .explicit_endpoint = "rdna4" },
+        .{ .path = "packages/quickdevice/src/fixtures/unknown.yaml" },
+    };
+    const recipe_paths = [_][]const u8{
+        "packages/quickdevice/recipes/apple-metal.yaml",
+        "packages/quickdevice/recipes/apple-nax.yaml",
+        "recipes/rdna4-gfx1201.yaml",
+        "recipes/m5-ultra-512.yaml",
+    };
+
+    for (fixtures) |fx| {
+        const fx_bytes = try cwd.readFileAlloc(std.testing.io, fx.path, alloc, .limited(256 * 1024));
+        defer alloc.free(fx_bytes);
+        var qd_prof = try qd_matcher.yaml.parseProfileYaml(alloc, fx_bytes);
+        defer qd_prof.deinit(alloc);
+        var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, fx.explicit_endpoint, fx.path, null);
+        defer probe.deinit(alloc);
+
+        for (recipe_paths) |rp| {
+            const rec_bytes = try cwd.readFileAlloc(std.testing.io, rp, alloc, .limited(256 * 1024));
+            defer alloc.free(rec_bytes);
+            var qd_spec = try qd_matcher.parseTargetSpecFromYaml(alloc, rec_bytes);
+            defer qd_spec.deinit(alloc);
+            var r = try recipe.Recipe.parseFromYamlWithIo(alloc, std.testing.io, rec_bytes, rp);
+            defer r.deinit();
+
+            const qd_res = qd_matcher.match(&qd_prof, &qd_spec);
+            const qpk_res = r.matchTarget(probe.asProbe());
+            try std.testing.expectEqual(qd_res.matched, qpk_res.matched);
+            try std.testing.expectEqual(qd_res.specificity_score, qpk_res.specificity_score);
+            if (qd_res.mismatch_predicate) |expected_pred| {
+                try std.testing.expectEqualStrings(expected_pred, qpk_res.mismatch_predicate.?);
+            } else {
+                try std.testing.expect(qpk_res.mismatch_predicate == null);
+            }
+        }
+    }
+
+    // Driver floor, ABI, and unknown-device glob parity between quickdevice.matcher and qpk.
+    const gfx_bytes = try cwd.readFileAlloc(std.testing.io, "packages/quickdevice/src/fixtures/gfx1201.yaml", alloc, .limited(256 * 1024));
+    defer alloc.free(gfx_bytes);
+    var gfx_prof = try qd_matcher.yaml.parseProfileYaml(alloc, gfx_bytes);
+    defer gfx_prof.deinit(alloc);
+    var gfx_probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, "rdna4", "packages/quickdevice/src/fixtures/gfx1201.yaml", null);
+    defer gfx_probe.deinit(alloc);
+
+    const inline_cases = [_]struct { yaml: []const u8, matched: bool, pred: ?[]const u8 }{
+        .{ .yaml = "target:\n  runtime_abi: qs-1\n  min_driver_version: \"ROCm 6.9\"\n  unified_memory: false\n", .matched = true, .pred = null },
+        .{ .yaml = "target:\n  runtime_abi: qs-2\n", .matched = false, .pred = "runtime_abi" },
+        .{ .yaml = "target:\n  min_driver_version: \"ROCm 6.11\"\n", .matched = false, .pred = "min_driver_version" },
+    };
+    for (inline_cases) |ic| {
+        var qd_spec = try qd_matcher.parseTargetSpecFromYaml(alloc, ic.yaml);
+        defer qd_spec.deinit(alloc);
+        var r = try recipe.Recipe.parseFromYaml(alloc, ic.yaml, null);
+        defer r.deinit();
+
+        const qd_res = qd_matcher.match(&gfx_prof, &qd_spec);
+        const qpk_res = r.matchTarget(gfx_probe.asProbe());
+        try std.testing.expectEqual(ic.matched, qd_res.matched);
+        try std.testing.expectEqual(ic.matched, qpk_res.matched);
+        if (ic.pred) |p| {
+            try std.testing.expectEqualStrings(p, qd_res.mismatch_predicate.?);
+            try std.testing.expectEqualStrings(p, qpk_res.mismatch_predicate.?);
+        } else {
+            try std.testing.expect(qd_res.mismatch_predicate == null);
+            try std.testing.expect(qpk_res.mismatch_predicate == null);
+        }
+    }
+
+    const unk_bytes = try cwd.readFileAlloc(std.testing.io, "packages/quickdevice/src/fixtures/unknown.yaml", alloc, .limited(256 * 1024));
+    defer alloc.free(unk_bytes);
+    var unk_prof = try qd_matcher.yaml.parseProfileYaml(alloc, unk_bytes);
+    defer unk_prof.deinit(alloc);
+    var unk_probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "packages/quickdevice/src/fixtures/unknown.yaml", null);
+    defer unk_probe.deinit(alloc);
+
+    const glob_yaml = "target:\n  device_id: \"*\"\n";
+    var qd_glob = try qd_matcher.parseTargetSpecFromYaml(alloc, glob_yaml);
+    defer qd_glob.deinit(alloc);
+    var r_glob = try recipe.Recipe.parseFromYaml(alloc, glob_yaml, null);
+    defer r_glob.deinit();
+    try std.testing.expect(!qd_matcher.match(&unk_prof, &qd_glob).matched);
+    try std.testing.expect(!r_glob.matches(unk_probe.asProbe()));
+    try std.testing.expectEqualStrings("device_id", qd_matcher.match(&unk_prof, &qd_glob).mismatch_predicate.?);
+    try std.testing.expectEqualStrings("device_id", r_glob.mismatchReason(unk_probe.asProbe()).?);
 }
 
 test "quickpack.recipe: ordered overrides mutate in-memory manifest without touching quickpack.yaml" {

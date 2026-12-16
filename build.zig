@@ -171,6 +171,12 @@ pub fn build(b: *std.Build) void {
         qdev_mod.linkFramework("Metal", .{});
         qdev_mod.linkFramework("Foundation", .{});
     }
+    // Pure-Zig predicate matcher shared with `qpk` (zero libc / Metal / ObjC dependency).
+    const qdev_matcher_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/matcher.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickquant + quickpack + quickstream + quickengine + quickdevice.
     const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickquant, quickpack, quickstream, quickengine, and quickdevice");
@@ -241,12 +247,15 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "quickdevice_matcher", .module = qdev_matcher_mod }},
     });
     const qpk_tests = b.addTest(.{
         .name = "quickpack-test",
         .root_module = qpk_test_mod,
     });
-    test_step.dependOn(&b.addRunArtifact(qpk_tests).step);
+    const run_qpk_tests = b.addRunArtifact(qpk_tests);
+    test_step.dependOn(&run_qpk_tests.step);
+    b.step("quickpack-test", "Run headless CPU unit tests for quickpack").dependOn(&run_qpk_tests.step);
 
     const qst_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickstream/src/tests.zig"),
@@ -350,6 +359,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "quickdevice_matcher", .module = qdev_matcher_mod }},
     });
     qpk_mod.addAnonymousImport("quickpack_skill", .{
         .root_source_file = b.path("packages/quickpack/skills/quickpack/SKILL.md"),

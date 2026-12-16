@@ -982,8 +982,8 @@ fn cmdRecipe(
 
     var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map);
     defer probe.deinit(allocator);
-    const matched = r.target.matches(probe.asProbe());
-    if (r.target.mismatchReason(probe.asProbe())) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
+    const match_res = r.matchTarget(probe.asProbe());
+    if (match_res.mismatch_predicate) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
 
     std.debug.print("Recipe: {s}@{s} ({s})\n", .{ r.name, r.version, recipe_path });
     if (r.description) |desc| std.debug.print("Description: {s}\n", .{desc});
@@ -1001,20 +1001,30 @@ fn cmdRecipe(
     printStrSlice("probe.tags", probe.tags.items);
 
     std.debug.print("Target predicates:\n", .{});
-    printMutStrSlice("endpoints", r.target.endpoints.items);
-    printMutStrSlice("devices", r.target.devices.items);
-    printMutStrSlice("chips", r.target.chips.items);
-    printMutStrSlice("vendors", r.target.vendors.items);
-    printMutStrSlice("arches", r.target.arches.items);
-    printMutStrSlice("oses", r.target.oses.items);
-    printMutStrSlice("gpu_families", r.target.gpu_families.items);
-    if (r.target.min_memory_gib) |mv| std.debug.print("  min_vram_gb: {d}\n", .{mv});
-    if (r.target.max_memory_gib) |mv| std.debug.print("  max_vram_gb: {d}\n", .{mv});
+    if (r.target.device_id) |d| std.debug.print("  device_id: {s}\n", .{d});
+    if (r.target.runtime_abi) |a| std.debug.print("  runtime_abi: {s}\n", .{a});
+    if (r.target.driver_version) |d| std.debug.print("  driver_version: {s}\n", .{d});
+    if (r.target.min_driver_version) |d| std.debug.print("  min_driver_version: {s}\n", .{d});
+    if (r.target.endpoint) |e| std.debug.print("  endpoint: {s}\n", .{e});
+    printStrSlice("endpoints", r.target.endpoints_any);
+    printStrSlice("devices", r.target.devices_any);
+    if (r.target.chip) |c| std.debug.print("  chip: {s}\n", .{c});
+    printStrSlice("chips", r.target.chips_any);
+    if (r.target.vendor) |v| std.debug.print("  vendor: {s}\n", .{v.asString()});
+    printStrSlice("vendors", r.target.vendors_any);
+    if (r.target.arch) |a| std.debug.print("  arch: {s}\n", .{a.asString()});
+    printStrSlice("arches", r.target.arches_any);
+    if (r.target.os) |o| std.debug.print("  os: {s}\n", .{o.asString()});
+    printStrSlice("oses", r.target.oses_any);
+    if (r.target.gpu_family) |gf| std.debug.print("  gpu_family: {s}\n", .{gf});
+    printStrSlice("gpu_families", r.target.gpu_families_any);
+    if (r.target.min_vram_gb) |mv| std.debug.print("  min_vram_gb: {d}\n", .{mv});
+    if (r.target.max_vram_gb) |mv| std.debug.print("  max_vram_gb: {d}\n", .{mv});
     if (r.target.min_gpu_cores) |gc| std.debug.print("  min_gpu_cores: {d}\n", .{gc});
     if (r.target.unified_memory) |um| std.debug.print("  unified_memory: {s}\n", .{if (um) "true" else "false"});
-    printMutStrSlice("features", r.target.features.items);
-    printMutStrSlice("tags", r.target.tags.items);
-    std.debug.print("Matches current host: {s}\n", .{if (matched) "YES" else "NO"});
+    printStrSlice("features", r.target.required_features);
+    printStrSlice("tags", r.target.required_tags);
+    std.debug.print("Matches current host: {s}\n", .{if (match_res.matched) "YES" else "NO"});
 
     if (r.env.count() > 0) {
         std.debug.print("Env ({d}):\n", .{r.env.count()});
