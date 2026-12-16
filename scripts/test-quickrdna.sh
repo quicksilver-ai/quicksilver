@@ -14,7 +14,7 @@ if [[ $# -gt 0 ]]; then
 fi
 cp -R "$root/packages/backends/quickrdna" "$work/project"
 cd "$work/project"
-cp "$root/include/quicksilver_backend.h" .
+cmp "$root/include/quicksilver_backend.h" quicksilver_backend.h
 for ep in ${RDNA_TARGETS:-rdna4 rdna35}; do
   name=quick$ep
   "$qpk" install --endpoint "$ep"
