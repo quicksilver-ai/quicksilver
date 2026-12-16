@@ -84,10 +84,25 @@ for ep in ${RDNA_TARGETS:-rdna4 rdna35}; do
     "$qpk" verify
     cmp "$pkg/lib$name.so" ".quickpack/backends/lib$name.so"
     (cd "$pkg/kernels" && sha256sum --quiet -c SHA256SUMS)
-    cc -std=c11 -Wall -Werror -Iquickrdna-adapter "$work/project/probe.c" -ldl -o probe
-    args=()
-    if [[ ${RUN_RDNA_GPU:-0} == 1 ]]; then args+=("$pkg/kernels/k_copy_f32.bin"); fi
-    ./probe ".quickpack/backends/lib$name.so" "$name" "${args[@]}"
+    cc -std=c11 -Wall -Werror -Iquickrdna-adapter "$work/project/probe.c" -ldl -lm -o probe
+    blobs=("$pkg/kernels/k_copy_f32.bin" "$pkg/kernels/k_add_shexp.bin")
+    cc -std=c11 -Wall -Werror -shared -fPIC -pthread -DGFX="${arch#gfx}" -DQS_KFD_TEST \
+      quickrdna-adapter/plugin.c "$work/project/probe_mock.c" -lm -o mock.so
+    echo "CPU dispatch fixture using installed descriptors ($arch)"
+    ./probe ./mock.so "$name" "${blobs[@]}"
+    for failure in nan stride overrun; do
+      if QS_PROBE_FAULT=$failure ./probe ./mock.so "$name" "${blobs[@]}" >fault.log 2>&1; then
+        echo "Missed $failure" >&2
+        exit 1
+      fi
+      grep -E '^batch [14] index [0-9]+ expected ' fault.log
+    done
+    if [[ ${RUN_RDNA_GPU:-0} == 1 ]]; then
+      echo "KFD hardware execution ($arch)"
+      ./probe ".quickpack/backends/lib$name.so" "$name" "${blobs[@]}"
+    else
+      ./probe ".quickpack/backends/lib$name.so" "$name"
+    fi
     QS_TEST_RDNA_PLUGIN="$PWD/.quickpack/backends/lib$name.so" QS_TEST_RDNA_ENDPOINT="$ep" \
       zig test "$root/src/quickrdna_test.zig" -lc
   fi
