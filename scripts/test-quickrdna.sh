@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Run both backend selections in a disposable project. Optional bare upstream
+# object store as first argument. Otherwise fetch the exact GitHub commit.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+qpk=${QPK:-$root/zig-out/bin/qpk}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export QUICKPACK_HOME="$work/home" GIT_TERMINAL_PROMPT=0
+if [[ $# -gt 0 ]]; then
+  export GIT_CONFIG_COUNT=1 GIT_ALLOW_PROTOCOL=file
+  export GIT_CONFIG_KEY_0="url.file://$(cd "$1" && pwd).insteadOf"
+  export GIT_CONFIG_VALUE_0=https://github.com/ROCm/plasm.git
+fi
+cp -R "$root/packages/backends/quickrdna" "$work/project"
+cd "$work/project"
+cp "$root/include/quicksilver_backend.h" .
+for ep in ${RDNA_TARGETS:-rdna4 rdna35}; do
+  name=quick$ep
+  "$qpk" install --endpoint "$ep"
+  pkg=$("$qpk" path "$name")
+  grep -Fq 0a5e0404a11459947e997007fc6a9b57749ad80d quickpack.lock
+  test -f "$pkg/LICENSE"
+  test -f "$pkg/toolchain/isa/rdna4_gfx12.inc"
+  test -f "$pkg/arch/gfx1201/engines/qwen4/kernels/k_copy_f32.asm"
+  test ! -d "$pkg/arch/gfx1250"
+  test ! -d "$pkg/arch/gfx950"
+  arch=gfx1201
+  if [[ $ep == rdna35 ]]; then
+    arch=gfx1151
+    test -f "$pkg/arch/gfx1151/translate/build_kernels.sh"
+    test -f "$pkg/arch/gfx1151/engines/qwen4ctx/build_prefill.sh"
+  fi
+  for fn in init alloc enqueue kick sync dispatch fini; do
+    grep -qx "global kfd_$fn" "$pkg/arch/$arch/runtime/kfd.asm"
+  done
+  "$qpk" verify
+  "$qpk" install --offline --endpoint "$ep"
+  "$qpk" resolve "$name" --endpoint "$ep" >plan 2>&1
+  cat plan
+  grep -Fq "lib$name.so" plan
+  grep -Fq qs_backend_plugin_init plan
+  if [[ ${BUILD_RDNA:-0} == 1 ]]; then
+    "$qpk" approve "$name" --endpoint "$ep"
+    "$qpk" install --allow-builds --endpoint "$ep"
+    "$qpk" install --offline --allow-builds --endpoint "$ep"
+    "$qpk" verify
+    cmp "$pkg/lib$name.so" ".quickpack/backends/lib$name.so"
+    (cd "$pkg/kernels" && sha256sum --quiet -c SHA256SUMS)
+    cc -std=c11 -Wall -Werror -I. probe.c -ldl -o probe
+    args=()
+    if [[ ${RUN_RDNA_GPU:-0} == 1 ]]; then args+=("$pkg/kernels/k_copy_f32.bin"); fi
+    ./probe ".quickpack/backends/lib$name.so" "$name" "${args[@]}"
+  fi
+done

@@ -1,0 +1,55 @@
+package:
+  name: quickrdna
+  version: 0.1.0
+  license: Apache-2.0
+backends:
+  quickrdna4:
+    source: github
+    repo: ROCm/plasm
+    rev: "0a5e0404a11459947e997007fc6a9b57749ad80d"
+    endpoints: [rdna4]
+    files: [arch/gfx1201, toolchain/isa/rdna4_gfx12.inc, tools/prof/plasm_prof.inc, serving/serving_consts.inc, serving/scheduler_consts.inc]
+    patches:
+      - replace: build.sh
+        path: build.sh
+      - replace: plugin.c
+        path: plugin.c
+      - replace: exports.map
+        path: exports.map
+      - replace: quicksilver_backend.h
+        path: quicksilver_backend.h
+    adapter:
+      kind: raw_asset
+      include: arch/gfx1201/runtime
+      entrypoints:
+        rdna4:
+          library: libquickrdna4.so
+          symbol: qs_backend_plugin_init
+          arch: gfx1201
+          target: x86_64-linux-gnu
+          build: bash build.sh gfx1201
+  quickrdna35:
+    source: github
+    repo: ROCm/plasm
+    rev: "0a5e0404a11459947e997007fc6a9b57749ad80d"
+    endpoints: [rdna35]
+    files: [arch/gfx1201, arch/gfx1151/runtime, arch/gfx1151/engines, arch/gfx1151/translate, arch/gfx1151/tools/mkblob.py, arch/gfx1151/tools/build_qwen4.sh, arch/gfx1151/tests/qwen4ctx/kd_check.py, toolchain/isa/rdna4_gfx12.inc, tools/prof/plasm_prof.inc, serving/serving_consts.inc, serving/scheduler_consts.inc]
+    patches:
+      - replace: build.sh
+        path: build.sh
+      - replace: plugin.c
+        path: plugin.c
+      - replace: exports.map
+        path: exports.map
+      - replace: quicksilver_backend.h
+        path: quicksilver_backend.h
+    adapter:
+      kind: raw_asset
+      include: arch/gfx1151/runtime
+      entrypoints:
+        rdna35:
+          library: libquickrdna35.so
+          symbol: qs_backend_plugin_init
+          arch: gfx1151
+          target: x86_64-linux-gnu
+          build: bash build.sh gfx1151
