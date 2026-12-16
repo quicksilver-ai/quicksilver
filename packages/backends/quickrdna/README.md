@@ -9,7 +9,7 @@ This standalone Quickpack project adapts [Plasm at 0a5e0404](https://github.com/
 
 ## Install
 
-Use x86-64 Linux with qpk on PATH, Git, Bash, Python 3, NASM, a C compiler, binutils and coreutils. For gfx1151 install LLVM 23 with AMDGPU support and LLD. Choose the endpoint before running these commands.
+Use x86-64 Linux with qpk on PATH, Git, Bash, Python 3, NASM, a C compiler, binutils and coreutils. For gfx1151 install LLVM 23 for translation and LLVM 20 for native assembly, both with AMDGPU support and LLD. Choose the endpoint before running these commands.
 
 ```sh
 ep=rdna35
