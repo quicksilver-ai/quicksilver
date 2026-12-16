@@ -521,6 +521,7 @@ fn cmdInstallWithMode(
         const expected = try lf.fingerprint(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs);
         switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, expected, offline)) {
             .warm => {
+                try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
                 return;
             },
@@ -871,6 +872,7 @@ fn cmdVerify(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8)
         std.debug.print(")\n", .{});
         ok += 1;
     }
+    try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
 }
 

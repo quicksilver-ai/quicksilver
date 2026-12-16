@@ -2,6 +2,8 @@ name: QuickRDNA
 on:
   pull_request:
     paths:
+      - 'packages/quickpack/src/fetcher.zig'
+      - 'packages/quickpack/src/main.zig'
       - 'packages/backends/quickrdna/**'
       - 'scripts/test-quickrdna.sh'
       - 'src/quickrdna_test.zig'

@@ -132,9 +132,53 @@ YAML
 "$qpk" install --endpoint cpu --allow-builds
 cmp ".quickpack/backends/example/libexample.$suffix" ".quickpack/backends/libexample.$suffix"
 cp quickpack.lock native.lock
+cp quickpack.yaml native.yaml
+"$qpk" install --endpoint cpu --allow-builds --offline
+printf broken > ".quickpack/backends/libexample.$suffix"
+if "$qpk" install --endpoint cpu --allow-builds --offline >log 2>&1; then exit 1; fi
+grep HashMismatch log
+cp ".quickpack/backends/example/libexample.$suffix" ".quickpack/backends/libexample.$suffix"
 sed "s| -o libexample.$suffix| -o libexample.$suffix \\&\\& cp libexample.$suffix undeclared|" quickpack.yaml >other
 mv other quickpack.yaml
 "$qpk" approve example --endpoint cpu
 if "$qpk" install --endpoint cpu --allow-builds >log 2>&1; then exit 1; fi
 grep 'undeclared.*unexpected-native-binary' log
 cmp native.lock quickpack.lock
+
+# Runtime copies are separate files, outside the locked package tree.
+wired=".quickpack/backends/libexample.$suffix"
+original=".quickpack/backends/example/libexample.$suffix"
+printf broken > "$wired"
+if "$qpk" verify >log 2>&1; then exit 1; fi
+grep HashMismatch log
+rm "$wired"
+ln -s "example/libexample.$suffix" "$wired"
+if "$qpk" verify >log 2>&1; then exit 1; fi
+rm "$wired"
+if "$qpk" verify >log 2>&1; then exit 1; fi
+cp "$original" "$wired"
+cp "$original" ".quickpack/backends/libextra.$suffix"
+if "$qpk" verify >log 2>&1; then exit 1; fi
+rm ".quickpack/backends/libextra.$suffix"
+"$qpk" verify
+cp native.yaml quickpack.yaml
+"$qpk" remove example
+test ! -e "$wired"
+"$qpk" verify
+saved=".qpk-history/$(cat .quickpack/.qpk-previous)/store/backends"
+printf broken > "$saved/libexample.$suffix"
+if "$qpk" rollback >log 2>&1; then exit 1; fi
+grep HashMismatch log
+test ! -e "$wired"
+cp "$saved/example/libexample.$suffix" "$saved/libexample.$suffix"
+"$qpk" rollback
+cmp "$original" "$wired"
+# Two packages cannot silently overwrite the same runtime library.
+cp native.yaml quickpack.yaml
+cp -R nested second
+sed -n '/^  example:/,$p' native.yaml | sed 's/^  example:/  other:/;s/path: nested/path: second/' >>quickpack.yaml
+"$qpk" approve other --endpoint cpu
+if "$qpk" install --endpoint cpu --allow-builds >log 2>&1; then exit 1; fi
+grep RuntimeLibraryConflict log
+cmp native.lock quickpack.lock
+cmp "$original" "$wired"
