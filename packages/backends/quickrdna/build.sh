@@ -17,6 +17,9 @@ from pathlib import Path
 import sys
 src = Path(sys.argv[1]).read_text()
 if "gfx1151" in sys.argv[1]:
+    # NASM cannot encode RIP-relative addressing with an index.
+    assert src.count("[props_buf+rax]") == 1
+    src = src.replace("mov byte [props_buf+rax],0", "lea rcx,[rel props_buf]\n    mov byte [rcx+rax],0")
     start = src.index(".fail:", src.index("\nkfd_queue_start:"))
     end = src.index("\n; ---", start)
     assert "exit_group" in src[start:end]
