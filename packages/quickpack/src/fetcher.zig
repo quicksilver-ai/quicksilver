@@ -329,12 +329,27 @@ pub fn validateSubdirContained(
 
 /// Runs the paranoid static supply-chain security scanner over `target_path` and fails closed on any HIGH finding.
 pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
+    return scanPackage(allocator, target_path, dep_name, null);
+}
+
+// A native entrypoint is expected only after its approved build. All
+// pre-build scans and every other binary still use the strict policy.
+fn scanPackage(allocator: Allocator, target_path: []const u8, dep_name: []const u8, built_library: ?[]const u8) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.SecurityScanFailed,
     };
     defer rep.deinit();
 
+    if (built_library) |expected| {
+        for (rep.findings.items) |f| {
+            if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary") and
+                std.mem.eql(u8, f.path, expected)) {
+                rep.high_count -= 1;
+                break;
+            }
+        }
+    }
     if (rep.high_count > 0) {
         for (rep.findings.items) |f| {
             if (f.severity == .high) {
@@ -1342,7 +1357,19 @@ pub fn installDepWithOptions(
 
     if (ran_build or wrote_adapter_files) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-        try runParanoidScan(allocator, install_rel, dep.name);
+        var built_library: ?[]u8 = null;
+        defer if (built_library) |path| allocator.free(path);
+        if (ran_build and options.enforce_approval and dep.kind == .backend) {
+            const entry = dep.resolveEntrypoint(active_endpoint) orelse
+                if (effective_pkg_manifest) |pm| pm.resolveEntrypoint(active_endpoint) else null;
+            if (entry) |ep| {
+                const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+                if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
+                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, ep.library });
+                }
+            }
+        }
+        try scanPackage(allocator, install_rel, dep.name, built_library);
     }
     // Auto-wire compiled `.dylib` / `.so` shared libraries:
     // - `kind: kernel`  -> `<store_root>/plugins/` (`QUICKSILVER_PLUGIN_PATH`)

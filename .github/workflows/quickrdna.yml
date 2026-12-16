@@ -35,6 +35,6 @@ jobs:
       - name: Assemble gfx1201 kernels and load plugin
         run: BUILD_RDNA=1 RDNA_TARGETS=rdna4 bash scripts/test-quickrdna.sh
       - name: Install LLVM for Strix Halo
-        run: sudo apt-get install -y llvm-20 lld-20
+        run: sudo apt-get install -y llvm-20 lld-20 || sudo apt-get install -y llvm-21 lld-21
       - name: Translate and assemble gfx1151 kernels and load plugin
         run: BUILD_RDNA=1 RDNA_TARGETS=rdna35 bash scripts/test-quickrdna.sh

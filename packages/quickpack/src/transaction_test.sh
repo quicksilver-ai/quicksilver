@@ -105,3 +105,36 @@ test "$(cat .quickpack/libs/isolated/marker)" = scoped
 cp quickpack.lock scoped.lock
 if PATH="$PATH:$work" "$qpk" install --allow-builds; then exit 1; fi
 cmp scoped.lock quickpack.lock
+
+# A declared, approved backend can produce its native library. An extra
+# executable from that very same command must still be rejected.
+case "$(uname)" in
+    Darwin) suffix=dylib; link=-dynamiclib ;;
+    Linux) suffix=so; link=-shared ;;
+esac
+printf 'int fixture(void) { return 1; }\n' > nested/fixture.c
+cat >quickpack.yaml <<YAML
+package:
+  name: native
+backends:
+  example:
+    source: path
+    path: nested
+    adapter:
+      kind: raw_asset
+      entrypoints:
+        cpu:
+          library: libexample.$suffix
+          symbol: fixture
+          build: "cc -fPIC $link fixture.c -o libexample.$suffix"
+YAML
+"$qpk" approve example --endpoint cpu
+"$qpk" install --endpoint cpu --allow-builds
+cmp ".quickpack/backends/example/libexample.$suffix" ".quickpack/backends/libexample.$suffix"
+cp quickpack.lock native.lock
+sed "s| -o libexample.$suffix| -o libexample.$suffix \\&\\& cp libexample.$suffix undeclared|" quickpack.yaml >other
+mv other quickpack.yaml
+"$qpk" approve example --endpoint cpu
+if "$qpk" install --endpoint cpu --allow-builds >log 2>&1; then exit 1; fi
+grep 'undeclared.*unexpected-native-binary' log
+cmp native.lock quickpack.lock
