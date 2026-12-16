@@ -50,6 +50,8 @@ else
   ctx=arch/gfx1151/engines/qwen4ctx
   bash "$tr/build_kernels.sh" -o "$TMPDIR/isa" "$tr/lists/qwen4_mtp3.txt" "$tr/lists/qwen4_other.txt"
   cp "$TMPDIR/isa/bin/"*.bin "$out/"
+  # Native sources use the pre-true16 VGPR spelling for half conversions.
+  if [[ -x /usr/lib/llvm-20/bin/llvm-mc ]]; then export LLVM=/usr/lib/llvm-20/bin; fi
   OUT="$TMPDIR/qsa" bash "$ctx/build_qsa.sh"
   OUT="$TMPDIR/prefill" bash "$ctx/build_prefill.sh"
   bash "$ctx/pf_gemm/build_pf.sh"
