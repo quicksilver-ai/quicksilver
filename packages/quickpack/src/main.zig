@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const yaml = @import("yaml.zig");
+const bundled = @import("builtin_adapter.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runner = @import("runner.zig");
@@ -32,6 +33,7 @@ const USAGE =
     \\  qpk add <spec> [--name <n>] [--kind <k>] [--subdir <p>] [--version <range>] [--sha256 <hex>] [--build <cmd>] [--endpoint <ep>] [--no-install]
     \\                                           Add backend/weight/kernel/model/lib/asset & install
     \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
+    \\      backend:<rdna4|rdna35>                 Pinned Plasm adapter, editable in quickrdna-adapter/
     \\      backend:<metal|cuda>[@ref|^range]
     \\                                           Quicksilver GPU engine backend extension (quickmetal/quickcuda)
     \\      hf://org/model[//subdir][@rev]       Hugging Face repo (weights)
@@ -55,7 +57,7 @@ const USAGE =
     \\                                           Install dependencies with an external device recipe applied (alias for `qpk install --recipe <file>`)
     \\  qpk adapt <dir> [--name <n>] [--kind <k>] [--overlay <file>] [--write]
     \\                                           Inspect a non-Quicksilver repo (Cargo/CMake/Zig/Make/HF) & print/write its synthesized quickpack.yaml
-    \\  qpk resolve [dep] [--endpoint <metal|cuda|cpu>] [--device <dev>] [--recipe <file>...]
+    \\  qpk resolve [dep] [--endpoint <metal|cuda|rdna4|rdna35|hip|cpu>] [--device <dev>] [--recipe <file>...]
     \\                                           Resolve per-endpoint module entrypoint (library, symbol, build)
     \\  qpk verify [--recipe <file>...] [--device <dev>]
     \\                                           Verify every installed file & locked patch in .quickpack/ against quickpack.lock
@@ -81,7 +83,7 @@ const USAGE =
 
 const INIT_ENTRYPOINTS_COMMENT =
     \\
-    \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
+    \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|rdna4|rdna35|hip|cpu>]`):
     \\# entrypoints:
     \\#   default:
     \\#     library: zig-out/lib/libmyplugin.dylib
@@ -102,7 +104,7 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     defer allocator.free(text);
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
-            std.debug.print("qpk: AMD backends are excluded from this release\n", .{});
+            std.debug.print("qpk: generic 'backend:rdna' is not supported; use 'backend:rdna4' or 'backend:rdna35'\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected)\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidVersion) {
@@ -287,9 +289,15 @@ fn cmdAdd(
     var m = try readManifest(allocator, io);
     defer m.deinit();
 
-    var dep = manifest.parseShorthandSpec(allocator, spec_str, explicit_name, explicit_kind) catch |err| {
+    const native = bundled.endpoint(spec_str);
+    if (native) |ep| {
+        if (explicit_subdir != null or explicit_version != null or explicit_build != null) return error.InvalidArgs;
+        if (!std.mem.eql(u8, ep, explicit_ep orelse ep)) return error.IncompatibleDeviceEndpoint;
+        explicit_ep = ep;
+    }
+    var dep = bundled.dependency(allocator, spec_str, explicit_name, explicit_kind) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
-            std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
+            std.debug.print("qpk add: generic 'backend:rdna' is not supported; use 'backend:rdna4' or 'backend:rdna35'\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk add: invalid monorepo subdir in '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{spec_str});
         } else if (err == error.InvalidVersion) {
@@ -340,6 +348,8 @@ fn cmdAdd(
     try m.deps.append(allocator, dep);
     dep_owned = false;
     const install_args: []const []const u8 = if (explicit_ep) |ep| &.{ "--endpoint", ep, dep_name } else &.{dep_name};
+    const created = native != null and try bundled.materialize(allocator, io);
+    errdefer if (created) bundled.rollback(allocator, io);
     try saveAndInstall(allocator, io, env_map, &m, if (no_install) null else install_args);
     std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 
@@ -486,8 +496,14 @@ fn cmdInstallWithMode(
     if (inline_specs.items.len > 0) {
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(allocator);
+        var native = false;
         for (inline_specs.items) |spec| {
-            var dep = try manifest.parseShorthandSpec(allocator, spec, null, null);
+            if (bundled.endpoint(spec)) |ep| {
+                if (!std.mem.eql(u8, ep, explicit_ep orelse ep)) return error.IncompatibleDeviceEndpoint;
+                explicit_ep = ep;
+                native = true;
+            }
+            var dep = try bundled.dependency(allocator, spec, null, null);
             errdefer dep.deinit(allocator);
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
@@ -499,6 +515,8 @@ fn cmdInstallWithMode(
         for (cli_recipes.items) |recipe_path| try filter_names.appendSlice(allocator, &.{ "--recipe", recipe_path });
         if (allow_builds) try filter_names.append(allocator, "--allow-builds");
         if (no_build) try filter_names.append(allocator, "--no-build");
+        const created = native and try bundled.materialize(allocator, io);
+        errdefer if (created) bundled.rollback(allocator, io);
         return saveAndInstall(allocator, io, env_map, &m, filter_names.items);
     }
 
