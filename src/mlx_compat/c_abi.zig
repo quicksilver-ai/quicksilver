@@ -29,6 +29,7 @@ export fn qs_ext_init_backend(backend_kind: c_int) callconv(.c) c_int {
         1 => .cuda,
         2 => .hip,
         3 => .rdna4_hsa,
+        4 => .rdna35,
         else => return -1,
     };
     mlx.initBackend(kind) catch return -1;
@@ -192,6 +193,7 @@ export fn qs_ext_load_plugin_for_backend(
         1 => .cuda,
         2 => .hip,
         3 => .rdna4_hsa,
+        4 => .rdna35,
         else => return -1,
     };
     ext.globalRegistry().loadPluginForBackend(std.mem.span(p), kind) catch return -1;

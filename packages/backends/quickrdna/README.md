@@ -1,0 +1,46 @@
+# QuickRDNA
+
+This standalone Quickpack project adapts [Plasm at 0a5e0404](https://github.com/ROCm/plasm/tree/0a5e0404a11459947e997007fc6a9b57749ad80d) to the Quicksilver backend ABI. Copy this directory into an empty workspace. Keep one target per workspace. Use the matching Quicksilver host with the new backend registry. The older quickrdna4 Zig wrapper is a stub and shares the RDNA4 filename.
+
+| Endpoint | GPU | Package | Host selection |
+| --- | --- | --- | --- |
+| rdna4 | gfx1201 | quickrdna4 | QS_BACKEND_RDNA4_HSA |
+| rdna35 | gfx1151 | quickrdna35 | QS_BACKEND_RDNA35 |
+
+## Install
+
+Use x86-64 Linux with qpk on PATH, Git, Bash, Python 3, NASM, a C compiler, binutils and coreutils. For gfx1151 install LLVM 23 for translation and LLVM 20 for native assembly, both with AMDGPU support and LLD. Choose the endpoint before running these commands.
+
+```sh
+ep=rdna35
+name=quick$ep
+qpk install --endpoint "$ep"
+qpk resolve "$name" --endpoint "$ep"
+# Review the pinned sources and local build patches before approving.
+qpk approve "$name" --endpoint "$ep"
+qpk install --allow-builds --endpoint "$ep"
+qpk verify
+pkg=$(qpk path "$name")
+(cd "$pkg/kernels" && sha256sum --quiet -c SHA256SUMS)
+export QUICKRDNA_LIBRARY="$PWD/.quickpack/backends/lib$name.so"
+```
+
+Pass the absolute library path to qs_backend_load, check its result, then call qs_ext_init_backend with the table value. Load the matching kernel bytes from the installed kernels directory using QS_LANG_PLASM. The files contain a Plasm descriptor and code at offset 256. The host selects plasm_gfx1151 or plasm_gfx1201 in a KernelBundle. Respect each kernel's packed argument order, launch geometry and memory requirements.
+
+## Scope and checks
+
+The build checks the pinned Qwen4 Makefile kernel list and every emitted descriptor. The gfx1151 build translates the Qwen4 list and adds QSA and prefill kernels. Plasm uses one process-global KFD device and queue. Use one device lifetime per process. The adapter supports one-dimensional launches, synchronous submission, and completed event dependencies. Graph callbacks are optional and absent. An inventory check cannot establish model parity.
+
+From the Quicksilver checkout with Zig 0.17.1 and zig-out/bin/qpk built, run the disposable install, offline replay and loader checks with
+
+```sh
+BUILD_RDNA=1 bash scripts/test-quickrdna.sh
+```
+
+On the matching GPU with access to KFD and the render node, exercise a 1,024-word copy and compare every output word with
+
+```sh
+BUILD_RDNA=1 RDNA_TARGETS=rdna35 RUN_RDNA_GPU=1 bash scripts/test-quickrdna.sh
+```
+
+Use rdna4 for gfx1201. The copy probe covers a single kernel. Numerical validation of Qwen4 requires separate model tests on each GPU.

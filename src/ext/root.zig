@@ -44,6 +44,7 @@ pub const QS_BACKEND_MASK_METAL = plugin_registry.QS_BACKEND_MASK_METAL;
 pub const QS_BACKEND_MASK_CUDA = plugin_registry.QS_BACKEND_MASK_CUDA;
 pub const QS_BACKEND_MASK_HIP = plugin_registry.QS_BACKEND_MASK_HIP;
 pub const QS_BACKEND_MASK_RDNA4 = plugin_registry.QS_BACKEND_MASK_RDNA4;
+pub const QS_BACKEND_MASK_RDNA35 = plugin_registry.QS_BACKEND_MASK_RDNA35;
 pub const QS_BACKEND_MASK_ALL = plugin_registry.QS_BACKEND_MASK_ALL;
 pub const QS_OP_FLAG_DETERMINISTIC = plugin_registry.QS_OP_FLAG_DETERMINISTIC;
 pub const QS_OP_FLAG_INPLACE = plugin_registry.QS_OP_FLAG_INPLACE;

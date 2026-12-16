@@ -40,7 +40,8 @@ pub const QS_BACKEND_MASK_METAL: u32 = 1 << @intFromEnum(backend.BackendKind.met
 pub const QS_BACKEND_MASK_CUDA: u32 = 1 << @intFromEnum(backend.BackendKind.cuda);
 pub const QS_BACKEND_MASK_HIP: u32 = 1 << @intFromEnum(backend.BackendKind.hip);
 pub const QS_BACKEND_MASK_RDNA4: u32 = 1 << @intFromEnum(backend.BackendKind.rdna4_hsa);
-pub const QS_BACKEND_MASK_ALL: u32 = QS_BACKEND_MASK_METAL | QS_BACKEND_MASK_CUDA | QS_BACKEND_MASK_HIP | QS_BACKEND_MASK_RDNA4;
+pub const QS_BACKEND_MASK_RDNA35: u32 = 1 << @intFromEnum(backend.BackendKind.rdna35);
+pub const QS_BACKEND_MASK_ALL: u32 = QS_BACKEND_MASK_METAL | QS_BACKEND_MASK_CUDA | QS_BACKEND_MASK_HIP | QS_BACKEND_MASK_RDNA4 | QS_BACKEND_MASK_RDNA35;
 
 pub const DEFAULT_INIT_SYMBOL: [:0]const u8 = "qs_plugin_init";
 pub const DEFAULT_SHUTDOWN_SYMBOL: [:0]const u8 = "qs_plugin_shutdown";
@@ -52,6 +53,7 @@ pub fn initSymbolForBackend(kind: backend.BackendKind) [:0]const u8 {
         .cuda => "qs_plugin_init_cuda",
         .hip => "qs_plugin_init_hip",
         .rdna4_hsa => "qs_plugin_init_rdna4",
+        .rdna35 => "qs_plugin_init_rdna35",
     };
 }
 
@@ -62,6 +64,7 @@ pub fn shutdownSymbolForBackend(kind: backend.BackendKind) [:0]const u8 {
         .cuda => "qs_plugin_shutdown_cuda",
         .hip => "qs_plugin_shutdown_hip",
         .rdna4_hsa => "qs_plugin_shutdown_rdna4",
+        .rdna35 => "qs_plugin_shutdown_rdna35",
     };
 }
 

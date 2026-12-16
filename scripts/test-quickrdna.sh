@@ -14,7 +14,7 @@ if [[ $# -gt 0 ]]; then
 fi
 cp -R "$root/packages/backends/quickrdna" "$work/project"
 cd "$work/project"
-cp "$root/include/quicksilver_backend.h" .
+cmp "$root/include/quicksilver_backend.h" quicksilver_backend.h
 for ep in ${RDNA_TARGETS:-rdna4 rdna35}; do
   name=quick$ep
   "$qpk" install --endpoint "$ep"
@@ -51,5 +51,7 @@ for ep in ${RDNA_TARGETS:-rdna4 rdna35}; do
     args=()
     if [[ ${RUN_RDNA_GPU:-0} == 1 ]]; then args+=("$pkg/kernels/k_copy_f32.bin"); fi
     ./probe ".quickpack/backends/lib$name.so" "$name" "${args[@]}"
+    QS_TEST_RDNA_PLUGIN="$PWD/.quickpack/backends/lib$name.so" QS_TEST_RDNA_ENDPOINT="$ep" \
+      zig test "$root/src/quickrdna_test.zig" -lc
   fi
 done
