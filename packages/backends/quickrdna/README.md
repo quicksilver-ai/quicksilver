@@ -49,13 +49,13 @@ From the Quicksilver checkout with Zig 0.17.1 and zig-out/bin/qpk built, run the
 BUILD_RDNA=1 bash scripts/test-quickrdna.sh
 ```
 
-On the matching GPU with access to KFD and the render node, exercise a 1,024-word copy and compare every output word with
+On the matching GPU with access to KFD and the render node, exercise an exact 1,024-word copy, followed by ordered copy and gated expert addition for batches of one and four with
 
 ```sh
 BUILD_RDNA=1 RDNA_TARGETS=rdna35 RUN_RDNA_GPU=1 bash scripts/test-quickrdna.sh
 ```
 
-Use rdna4 for gfx1201. The copy probe covers a single kernel. Numerical validation of Qwen4 requires separate model tests on each GPU.
+Use rdna4 for gfx1201. The probe checks every output against a double-precision reference with absolute tolerance 0.00001 for gated addition. It checks the unused tail and standalone copy exactly. CPU CI uses the installed descriptors and a simulated dispatcher, including deliberate nonfinite values, incorrect results and tail corruption. Only the explicit hardware run executes GPU instructions. Full Qwen4 numerical validation requires separate model tests on each GPU.
 
 ## Plan from a device profile
 
