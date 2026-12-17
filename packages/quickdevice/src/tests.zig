@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qd = @import("quickdevice");
+const cabi_error = @import("cabi_error");
 
 const testing = std.testing;
 
@@ -1957,4 +1958,351 @@ test "devmatch rev 3 property: sealed forest root-path uniqueness & permutation 
             allow_mask ^= 0x55;
         }
     }
+}
+
+// ── Shared C-ABI Last-Error Contract (Audit + Per-Export Tests) ─────────────
+
+const c_env = struct {
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+};
+
+fn lastErrSlice() []const u8 {
+    return std.mem.span(qd.c_abi.qs_device_last_error());
+}
+
+fn seedStaleError() void {
+    qd.c_abi.Err.set("pre-seeded stale error");
+}
+
+test "c_abi: auditExports enforces cabi_error wrapper and infallible allowlist on every quickdevice export" {
+    const report = try cabi_error.auditExports(testing.allocator, @embedFile("c_abi.zig"), .{
+        .slot_ident = "Err",
+        .getter_name = "qs_device_last_error",
+        .expected_exports = &qd.c_abi.exported_symbols,
+        .infallible_exports = &qd.c_abi.infallible_symbols,
+        .forbid_at_export = true,
+    });
+    try testing.expectEqual(qd.c_abi.exported_symbols.len, report.export_count);
+    try testing.expect(report.getter_found);
+}
+
+test "c_abi last_error: qs_device_last_error reads without clearing and isolates threads" {
+    qd.c_abi.Err.clear();
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    try testing.expect(qd.c_abi.qs_device_load_yaml(null, 0) == null);
+    const first = lastErrSlice();
+    try testing.expect(first.len > 0);
+    // Repeated reads must never clear the error.
+    try testing.expectEqualStrings(first, lastErrSlice());
+
+    // A second thread's calls must not mutate or clear this thread's error.
+    const Worker = struct {
+        fn run() void {
+            std.debug.assert(std.mem.span(qd.c_abi.qs_device_last_error()).len == 0);
+            _ = qd.c_abi.qs_device_has_feature(null, null, 0);
+            std.debug.assert(std.mem.span(qd.c_abi.qs_device_last_error()).len > 0);
+            _ = qd.c_abi.qs_device_abi_version();
+            std.debug.assert(std.mem.span(qd.c_abi.qs_device_last_error()).len == 0);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Worker.run, .{});
+    t.join();
+    try testing.expectEqualStrings(first, lastErrSlice());
+    qd.c_abi.Err.clear();
+}
+
+test "c_abi last_error: qs_device_abi_version clears stale error on entry" {
+    seedStaleError();
+    try testing.expectEqual(qd.c_abi.ABI_VERSION, qd.c_abi.qs_device_abi_version());
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_probe clears on success and sets error on failure" {
+    seedStaleError();
+    const h = qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL | qd.c_abi.PROBE_NO_OVERLAY) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    // Trigger a deterministic overlay failure without calling Metal.
+    const prev_env = std.c.getenv("QUICKDEVICE_FILE");
+    var prev_copy: ?[:0]u8 = null;
+    if (prev_env) |p| prev_copy = try testing.allocator.dupeSentinel(u8, std.mem.span(p), 0);
+    defer {
+        if (prev_copy) |pc| {
+            _ = c_env.setenv("QUICKDEVICE_FILE", pc.ptr, 1);
+            testing.allocator.free(pc);
+        } else {
+            _ = c_env.unsetenv("QUICKDEVICE_FILE");
+        }
+    }
+    try testing.expectEqual(@as(c_int, 0), c_env.setenv("QUICKDEVICE_FILE", ".zig-cache/nonexistent-qd-probe-overlay.yaml", 1));
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_probe") != null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "FileNotFound") != null);
+}
+
+test "c_abi last_error: qs_device_load_yaml clears on success and sets error on every failure" {
+    seedStaleError();
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_load_yaml(null, 10) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_yaml") != null);
+
+    try testing.expect(qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, 0) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty") != null);
+
+    const bad = "schema_version: 999\n";
+    try testing.expect(qd.c_abi.qs_device_load_yaml(bad.ptr, bad.len) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_yaml") != null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty") == null);
+}
+
+test "c_abi last_error: qs_device_load_file clears on success and sets error on every failure" {
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "good.yaml", .data = M5_ULTRA_YAML });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.yaml", .data = "schema_version: 999\n" });
+
+    const good_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/good.yaml", .{&tmp.sub_path}, 0);
+    defer a.free(good_path);
+    const bad_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/bad.yaml", .{&tmp.sub_path}, 0);
+    defer a.free(bad_path);
+    const missing_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/missing.yaml", .{&tmp.sub_path}, 0);
+    defer a.free(missing_path);
+
+    seedStaleError();
+    const h = qd.c_abi.qs_device_load_file(good_path.ptr) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free(h);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_load_file(null) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null path") != null);
+
+    try testing.expect(qd.c_abi.qs_device_load_file("") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty path") != null);
+
+    try testing.expect(qd.c_abi.qs_device_load_file(missing_path.ptr) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "read failed") != null);
+
+    try testing.expect(qd.c_abi.qs_device_load_file(bad_path.ptr) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "parse failed") != null);
+}
+
+test "c_abi last_error: qs_device_free clears stale error on null and valid handles" {
+    seedStaleError();
+    qd.c_abi.qs_device_free(null);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    seedStaleError();
+    qd.c_abi.qs_device_free(h);
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_to_yaml clears on success and sets error on null handle" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    var out_len: usize = 123;
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_to_yaml(null, &out_len) == null);
+    try testing.expectEqual(@as(usize, 0), out_len);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_to_yaml") != null);
+
+    seedStaleError();
+    const s = qd.c_abi.qs_device_to_yaml(h, &out_len) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free_string(s);
+    try testing.expect(out_len > 0);
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_to_json clears on success and sets error on null handle" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    var out_len: usize = 123;
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_to_json(null, &out_len) == null);
+    try testing.expectEqual(@as(usize, 0), out_len);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_to_json") != null);
+
+    seedStaleError();
+    const s = qd.c_abi.qs_device_to_json(h, &out_len) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free_string(s);
+    try testing.expect(out_len > 0);
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_free_string clears stale error on null and valid strings" {
+    seedStaleError();
+    qd.c_abi.qs_device_free_string(null);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+    const s = qd.c_abi.qs_device_to_json(h, null) orelse return error.TestUnexpectedResult;
+    seedStaleError();
+    qd.c_abi.qs_device_free_string(s);
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_has_feature clears on 0/1 and sets error on invalid args" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(null, "bf16", 4));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_feature") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(h, null, 4));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null feature") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(h, "bf16", 0));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty feature") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_feature(h, "bf16", 4));
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_feature(h, "nope", 4));
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_has_endpoint clears on 0/1 and sets error on invalid args" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(null, "metal", 5));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_endpoint") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(h, null, 5));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null endpoint") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(h, "metal", 0));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty endpoint") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(h, "metal", 5));
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_endpoint(h, "cuda", 4));
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_has_tag clears on 0/1 and sets error on invalid args" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(null, "prod", 4));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_tag") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(h, null, 4));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null tag") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(h, "prod", 0));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty tag") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_tag(h, "studio", 6));
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_tag(h, "missing-tag", 11));
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_get_summary clears on success and sets error on invalid args" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    var sum: qd.c_abi.QsDeviceSummary = .{};
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_get_summary(null, &sum));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null handle") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_get_summary(h, null));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null output") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_get_summary(h, &sum));
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_match_yaml clears on match/mismatch and sets error on failures" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    const match_yaml = "vendor: apple\n";
+    const mismatch_yaml = "vendor: nvidia\n";
+    var res: qd.c_abi.QsDeviceMatchResult = .{};
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(null, match_yaml.ptr, match_yaml.len, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null handle") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, null, 1, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null recipe") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, match_yaml.len, null));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null output") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, 0, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty recipe") != null);
+
+    const bad_recipe = "min_vram_gb: not-a-number\n";
+    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, bad_recipe.ptr, bad_recipe.len, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, match_yaml.len, &res));
+    try testing.expectEqual(@as(u8, 1), res.matched);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, mismatch_yaml.ptr, mismatch_yaml.len, &res));
+    try testing.expectEqual(@as(u8, 0), res.matched);
+    try testing.expectEqualStrings("", lastErrSlice());
 }
