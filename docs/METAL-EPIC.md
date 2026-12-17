@@ -2,6 +2,18 @@
 
 [Roadmap](EPIC.md) · [Execution design](METAL-DESIGN.md) · [Historical baselines](DESIGN.md)
 
+## Gate evidence status
+
+Device verification claims in this epic are withdrawn as gate evidence (rows C32, C33, C35, C45 in #239): there is no GPU CI runner. The specs below remain silent on evidence status; they are qualification targets, narrowed as unverified, not passes.
+
+```text
+code obligations proved: 0 of N
+model theorems: M (not code)
+device: unverified, no GPU runner
+```
+
+`N` and `M` come from the generated verdict ledger (`verdict.yml`) on each run; the placeholders are not static counts. Zero code obligations are recorded `proved` until node accounting lands.
+
 **Outcome** Run Qwen4 on stock mlx-serve with direct Metal execution, bounded memory and repeatable outputs. Metal owns execution safety even when the caller bypasses Quickpack. The original four phases below retain their exact gates. The following work governs promotion of the corresponding paths. These are proposed gates, with no claim of completion.
 
 ## Qwen4 port and fallback scope
@@ -53,7 +65,7 @@ Report B=16 client wall throughput as generated tokens divided by elapsed time f
 ## Original migration plan for Quicksilver (`davidtai/quicksilver`) — Direct Apple Metal Compute Runtime
 
 > [!IMPORTANT]
-> **Standing Guardrail**: Keep `ddalcu/mlx-serve#1785` **OPEN** throughout Phases 1–3. Only retire `#1785` once Phase 3 (`Quicksilver` 40-layer trunk decode + DFlash2) passes 0-ULP bit-for-bit parity, repeat determinism (`identical=yes`), and matches/beats `#1785` live throughput on **`qualification-host-1`** running **100% stock, unpatched `mlx-serve`**.
+> **Standing Guardrail**: Keep `ddalcu/mlx-serve#1785` **OPEN** throughout Phases 1–3. Only retire `#1785` once Phase 3 (`Quicksilver` 40-layer trunk decode + DFlash2) passes the parity, repeat determinism (`identical=yes`), and matches/beats `#1785` live throughput gates on **`qualification-host-1`** running **100% stock, unpatched `mlx-serve`**. These gates are qualification targets and narrowed as unverified: `device: unverified, no GPU runner`.
 
 ---
 
@@ -138,7 +150,7 @@ Every ABI requirement has been verified against the live `CommunityServe/plugins
   - **Foundation MSL Ops** (`src/metal/qs_prelude.h`, `src/metal/qs_ops.metal`):
     - `qs_embed_take` (bf16/f16/f32 gather `[V, H]` by `ids [M]`)
     - `qs_embed_take_tile` (fused gather + replicate `hc_count` streams `[M, H] -> [M, hc*H]` for Qwen4 Seg 0)
-    - `qs_rms_norm` (FP32 accumulation RMSNorm bf16/f16/f32, 0-ULP deterministic)
+    - `qs_rms_norm` (FP32 accumulation RMSNorm bf16/f16/f32; determinism target narrowed/unverified: `device: unverified, no GPU runner`)
     - `qs_bf16_gemm` (small-M/small-N BF16×BF16^T tiled simdgroup/NAX GEMV+GEMM for DFlash2 conv/selector projections)
     - `qs_q4_g64_gemm` (deterministic affine Q4-G64 GEMV for `M<=16` + tiled GEMM for `M>16`)
     - `qs_strided_slice_copy` (`[B, Q, H]` -> `[B, E_d, H]` draft-row extractor)
@@ -147,7 +159,7 @@ Every ABI requirement has been verified against the live `CommunityServe/plugins
     - `qs_dense_sdpa` (deterministic causal/tree dense GQA SDPA for short-context `< 2048` QSA)
   - **Verification Gate (Remote `qualification-host-1` ONLY)**:
     - Headless `zig build test` (all CPU/metadata/signature-gen/arena tests pass without GPU).
-    - Remote GPU `zig build gpu-test` on `qualification-host-1`: compiles & executes both `qs_ops.metal` AND a real NAX `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) kernel under Metal 4.0, verifying **0-ULP / bit-exact** outputs and repeated determinism (`identical=yes`).
+    - GPU `zig build gpu-test` target (narrowed/unverified: `device: unverified, no GPU runner`): compiles & executes both `qs_ops.metal` AND a real NAX `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) kernel under Metal 4.0, comparing outputs and repeated determinism (`identical=yes`). This is a qualification target, not a pass; the max-error oracles lack a NaN guard and device claims are withdrawn as gate evidence (rows C32, C33, C35, C45 in #239).
 
 ---
 
@@ -163,7 +175,7 @@ Every ABI requirement has been verified against the live `CommunityServe/plugins
   - All 9 existing custom Metal kernels (`dyn_conv_v2`, `dyn_conv_finish_rmsnorm_v2`, `qkv_norm_rope[_batch]`, `attn_{sp,part,pool,merge}`, `swiglu`, `tnx_q2_g64_nax*` + `rerank`, `greedy_select[_fork]_batch`, `gather_taps5`, `ring_write_batch`) dispatch verbatim via `qs.CustomKernel` inside the **same `QsEncoder`**!
   - Contiguous slices (`kv_buf`, LM head chunking) become **0-LOC byte-offset subviews**!
 - **Acceptance Gate (Remote `qualification-host-1`)**:
-  - `gpu-test` DFlash2 parity (`B=1` & `B=64`): **0-ULP / exact candidate token match** vs MLX reference.
+  - `gpu-test` DFlash2 parity target (`B=1` & `B=64`), narrowed/unverified (`device: unverified, no GPU runner`): candidate tokens compared with the MLX reference.
   - CPU submission time `< 0.05 ms` per draft round (vs `~1.8–4.0 ms` in stock MLX).
   - Zero regression on live `B=1` and `B=64` decode.
 
@@ -182,7 +194,7 @@ Every ABI requirement has been verified against the live `CommunityServe/plugins
 - **Async CPU/GPU Overlap**:
   - Uses `HostGpu.event_metal` (`MTLSharedEvent`) on stock `mlx-serve` for zero-CPU-stall boundary handoff with tokenizer/sampler, and preserves our pipelined `N -> N+1` round overlap (drafting/verifying in 1 continuous CB with zero CPU drain bubbles!).
 - **Acceptance Gate (Remote `qualification-host-1`, 100% Stock Unpatched `mlx-serve`)**:
-  - **0-ULP / bit-exact logits** on 257-token & 8,192-token prompt dumps (`identical=yes` across repeats).
+  - Logit comparison target on 257-token & 8,192-token prompt dumps (`identical=yes` across repeats), narrowed/unverified (`device: unverified, no GPU runner`).
   - **Bit-for-bit identical greedy decode `text_sha256`** vs `#1785` across `p01/p14/p21`, `simple_web`, Hard TUI, and Website.
   - **Live Speed Parity / Win on Stock `mlx-serve`**:
     - `B=64` Website: **`>= 5,049 tok/s`**
@@ -202,7 +214,7 @@ Every ABI requirement has been verified against the live `CommunityServe/plugins
   - Own persistent weight tensors (`mmap` safetensors -> 16 KB page-aligned zero-copy `QsBuffer`), KV pools (`GROUP_KV_POOL`), GDN conv/state pools, and DFlash2 ring pools directly in `Quicksilver` (no MLX buffer cache fragmentation at `512K–1M` context!).
   - Keep a tiny 1-tensor zero-copy `mlx_array_new_data_managed_payload` adapter ONLY at the `mlx-serve` plugin ABI boundary (returning logits/token IDs to stock `mlx-serve`'s sampler).
 - **Acceptance Gate (Remote `qualification-host-1`)**:
-  - Full `1K → 1M` prefill sweep matches or beats `#1785` (`>= 20,409 tok/s` @ `16K`, `>= 12,764 tok/s` @ `1M`) with equal or lower peak memory (`<= 170.1 GB` @ `1M`), 0-ULP logits match, and `identical=yes` repeat determinism.
+  - Full `1K → 1M` prefill sweep target: matches or beats `#1785` (`>= 20,409 tok/s` @ `16K`, `>= 12,764 tok/s` @ `1M`) with equal or lower peak memory (`<= 170.1 GB` @ `1M`), logits match, and `identical=yes` repeat determinism. Narrowed/unverified: `device: unverified, no GPU runner`.
 
 ---
 

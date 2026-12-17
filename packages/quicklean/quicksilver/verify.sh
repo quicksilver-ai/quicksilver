@@ -78,7 +78,7 @@ if bad:
     for b in bad:
         print("  " + b, file=sys.stderr)
     sys.exit(1)
-print(f"AUDIT PASSED: 0 sorry, 0 admit, 0 custom axiom across {len(files)} Lean modules.")
+print(f"AUDIT exit 0 (not a verdict): 0 sorry, 0 admit, 0 custom axiom across {len(files)} Lean modules.")
 PY
 
 python3 qpk-mutations.py "$LAKE_BIN"
@@ -92,4 +92,4 @@ else
   echo "==> [quicklean] Skipping MLX SHA-256 pin check (set MLX_SRC=/path/to/mlx to enable)"
 fi
 
-echo "==> [quicklean] ALL LEAN 4 CHECKS PASSED"
+echo "==> [quicklean] LEAN 4 CHECKS exit 0 (not a verdict)"
