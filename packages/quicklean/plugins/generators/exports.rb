@@ -4,150 +4,156 @@ module QuickLean
   module Generators
     module Exports
       TOOL_NAME = 'vl0-exports'.freeze
-      HEADER_GLOBS = ['include/quicksilver.h', 'include/quicksilver_backend.h', 'include/quicksilver_ext.h'].freeze
-      C_ABI = 'src/mlx_compat/c_abi.zig'.freeze
-      EXPORTS_ZIG = 'src/mlx_compat/exports.zig'.freeze
-      MLX_IMPL_GLOB = 'src/mlx_compat/*.zig'.freeze
-      METAL_API = 'docs/METAL-API.tsv'.freeze
+      DEFAULT_LIB_CANDIDATES = %w[zig-out/lib/libquicksilver.dylib zig-out/lib/libquicksilver.so].freeze
 
-      HEADER_PROTO_RE = /^(?!\s*(?:typedef|#|extern|static|struct|enum|union|\/\/|\/\*))[ \t]*[A-Za-z_][\w \t\*]*?\b([A-Za-z_]\w*)\s*\([^;]*\)\s*;/m.freeze
-      ZIG_EXPORT_RE = /^[ \t]*(?:pub[ \t]+)?export[ \t]+fn[ \t]+([A-Za-z_]\w*)/.freeze
-      PUB_EXPORT_RE = /^[ \t]*pub[ \t]+export[ \t]+fn[ \t]+([A-Za-z_]\w*)/.freeze
-      NAME_LITERAL_RE = /^[ \t]*"([A-Za-z_]\w*)"[ \t]*,?[ \t]*$/.freeze
+      def self.default_library(root)
+        DEFAULT_LIB_CANDIDATES.map { |rel| File.join(root, rel) }.find { |p| File.file?(p) }
+      end
 
-      def self.header_prototypes(text)
-        found = {}
-        text.scan(HEADER_PROTO_RE) do
-          m = Regexp.last_match
-          name = m[1]
-          next if %w[if while for switch return sizeof].include?(name)
-          line_start = m.begin(0)
-          line_end = text.index(';', m.end(0) - 1)
-          line_end = line_end ? line_end + 1 : text.length
-          found[name] = text[line_start...line_end]
+      # Real binary parser: `nm -gU` (macOS) / `nm -D` (ELF) for the external
+      # symbol list, `otool -tV` / `objdump -d` for the normalized function body.
+      def self.inspect_library(path)
+        return [nil, nil] unless File.file?(path)
+        nm = QuickLean::Generators.which('nm')
+        return [nil, nil] unless nm
+        out, _err, code, = QuickLean::Generators.run_capture(['nm', '-gU', path])
+        if code != 0
+          out, _err, code, = QuickLean::Generators.run_capture(['nm', '-D', path])
         end
-        found
-      end
-
-      def self.zig_exports(text)
-        found = {}
-        text.scan(ZIG_EXPORT_RE) do
-          m = Regexp.last_match
-          found[m[1]] = decl_from_line(text, m.begin(0))
+        return [nil, nil] unless code == 0
+        syms = out.split("\n").map do |line|
+          m = line.match(/\A[0-9a-fA-F]+\s+([Tt])\s+(\S+)\s*\z/)
+          m ? m[2] : nil
+        end.compact.uniq
+        return [nil, nil] if syms.empty?
+        bodies = disassemble(path)
+        records = syms.map do |sym|
+          body = bodies[sym]
+          if body.nil?
+            suffix = ".#{sym.sub(/\A_+/, '')}"
+            match = bodies.find { |k, _| k.end_with?(suffix) }
+            body = match[1] if match
+          end
+          { name: sym.sub(/\A_+/, ''), raw: sym, source: body || sym }
         end
-        found
+        records = records.reject { |r| r[:name].empty? || r[:name].start_with?('__mh_', '_dso_handle') }
+        records = records.reject { |r| r[:name] == 'dso_handle' || r[:name] == 'mh_dylib_header' }
+        [records, 'nm']
       end
 
-      def self.pub_exports(text)
-        found = {}
-        text.scan(PUB_EXPORT_RE) do
-          m = Regexp.last_match
-          found[m[1]] = decl_from_line(text, m.begin(0))
+      def self.disassemble(path)
+        otool = QuickLean::Generators.which('otool')
+        out = nil
+        if otool
+          o, _e, c, = QuickLean::Generators.run_capture([otool, '-tV', path])
+          out = o if c == 0
         end
-        found
-      end
-
-      def self.decl_from_line(text, line_start)
-        brace = text.index('{', line_start)
-        semi = text.index(';', line_start)
-        return text[line_start..semi].to_s if semi && (brace.nil? || semi < brace)
-        brace ||= line_start
-        slice = QuickLean::Generators.brace_slice(text, brace)
-        return text[line_start].to_s unless slice
-        text[line_start...line_start + slice.length]
-      end
-
-      def self.exports_zig_names(text)
-        names = []
-        text.scan(NAME_LITERAL_RE) do
-          names << Regexp.last_match(1)
+        if out.nil?
+          objdump = QuickLean::Generators.which('objdump')
+          if objdump
+            o, _e, c, = QuickLean::Generators.run_capture([objdump, '-d', path])
+            out = o if c == 0
+          end
         end
-        names
+        return {} unless out
+        bodies = {}
+        current = nil
+        lines = []
+        out.split("\n").each do |line|
+          if (m = line.match(/\A(_[A-Za-z_.$][\w.$]*):\s*\z/))
+            bodies[current] = lines.join("\n") if current
+            current = m[1]
+            lines = []
+          elsif line =~ /\A[0-9a-fA-F]+\t/
+            next unless current
+            rest = line.sub(/\A[0-9a-fA-F]+\t/, '')
+            mnem = rest.split(/\s+/, 2).first.to_s
+            # Addresses of branch targets and literal pools shift when another
+            # symbol changes size; normalize them so one edit changes one unit.
+            rest = rest.gsub(/0x[0-9a-fA-F]+/, 'ADDR') if mnem =~ /\A(?:b|b\.\w+|bl|bl\w*|cbz|cbnz|tbz|tbnz|adrp)\z/
+            lines << rest
+          end
+        end
+        bodies[current] = lines.join("\n") if current
+        bodies
       end
 
-      def self.metal_api_rows(root)
-        rel = File.join(root, METAL_API)
-        return [] unless File.file?(rel)
-        lines = QuickLean::Generators.read_text(rel).split("\n")
-        header = lines.first.to_s.sub(/\A﻿/, '')
-        cols = header.split("\t")
-        return [] unless cols.first == 'symbol'
-        lines[1..-1].to_a.reject { |l| l.strip.empty? }.map { |l| l }
+      def self.normalize_inspector_result(res)
+        return nil unless res.is_a?(Array) && res.size >= 1
+        raw = res[0]
+        return nil unless raw.is_a?(Array)
+        records = []
+        raw.each do |entry|
+          if entry.is_a?(Hash) && entry[:name].is_a?(String)
+            records << { name: entry[:name], raw: "_#{entry[:name]}", source: entry[:source].to_s }
+            next
+          end
+          # Accept [address, 'T', '_symbol'], ['_symbol', ...], or
+          # ['qs_symbol']. A string entry that is not a symbol token (e.g. a
+          # tool name) is not an export.
+          tokens = entry.is_a?(Array) ? entry.flatten : [entry]
+          candidates = []
+          tokens.each do |tok|
+            next unless tok.is_a?(String)
+            tok.split(/\s+/).each do |t|
+              t = t.strip
+              next if t.empty? || t =~ /\A[0-9a-fA-F]+\z/
+              next if %w[T t U u D d S s B b C c W w].include?(t)
+              next if %w[nm otool objdump metal-objdump llvm-objdump].include?(t)
+              candidates << t if t =~ /\A_?[A-Za-z_]\w*\z/
+            end
+          end
+          name = candidates.find { |c| c =~ /\A_?(?:qs_|mlx_)/ } || candidates.first
+          next if name.nil?
+          clean = name.sub(/\A_+/, '')
+          next if clean.empty? || clean == 'dso_handle' || clean == 'mh_dylib_header'
+          records << { name: clean, raw: name, source: name }
+        end
+        records.uniq { |r| r[:name] }
       end
 
-      def self.extract(root)
+      def self.extract(root, library: nil, inspector: nil, lib_path: nil, library_path: nil)
         tool = QuickLean::Generators.tool(TOOL_NAME)
-        obligations = []
-        HEADER_GLOBS.each do |rel|
-          path = File.join(root, rel)
-          next unless File.file?(path)
-          text = QuickLean::Generators.read_text(path)
-          header_prototypes(text).each do |name, decl|
-            obligations << QuickLean::Generators.obligation(
-              id: "exports:header:#{rel}:#{name}",
-              unit: "#{rel}:#{name}",
-              source: decl,
-              claim: "C ABI header #{rel} declares #{name}",
-              required: true,
-              tool: tool
-            )
-          end
+        explicit = library || lib_path || library_path
+        lib = explicit.nil? ? default_library(root) : explicit.to_s
+        if lib.nil? || lib.empty? || (!inspector && !File.file?(lib))
+          res = QuickLean::Generators.empty_result(TOOL_NAME, 'unverified: no built library')
+          res['library'] = {
+            'path' => lib ? QuickLean::Generators.relative(root, lib) : nil,
+            'status' => 'unverified',
+            'reason' => 'no built library'
+          }
+          return res
         end
-        c_abi = File.join(root, C_ABI)
-        if File.file?(c_abi)
-          text = QuickLean::Generators.read_text(c_abi)
-          zig_exports(text).each do |name, decl|
-            obligations << QuickLean::Generators.obligation(
-              id: "exports:zig:#{C_ABI}:#{name}",
-              unit: "#{C_ABI}:#{name}",
-              source: decl,
-              claim: "Zig C ABI exports #{name} in #{C_ABI}",
-              required: true,
-              tool: tool
-            )
-          end
+        res = inspector ? inspector.call(lib) : inspect_library(lib)
+        records = normalize_inspector_result(res)
+        if records.nil? || records.empty?
+          e = QuickLean::Generators.empty_result(TOOL_NAME, 'unverified: no built library')
+          e['library'] = {
+            'path' => QuickLean::Generators.relative(root, lib),
+            'status' => 'unverified',
+            'reason' => 'no exported symbols parsed from the built library'
+          }
+          return e
         end
-        QuickLean::Generators.glob(root, MLX_IMPL_GLOB).each do |rel|
-          next if rel == C_ABI
-          text = QuickLean::Generators.read_text(File.join(root, rel))
-          pub_exports(text).each do |name, decl|
-            obligations << QuickLean::Generators.obligation(
-              id: "exports:zig:#{rel}:#{name}",
-              unit: "#{rel}:#{name}",
-              source: decl,
-              claim: "Zig module exports #{name} in #{rel}",
-              required: true,
-              tool: tool
-            )
-          end
-        end
-        exports_zig = File.join(root, EXPORTS_ZIG)
-        if File.file?(exports_zig)
-          text = QuickLean::Generators.read_text(exports_zig)
-          exports_zig_names(text).each do |name|
-            obligations << QuickLean::Generators.obligation(
-              id: "exports:manifest:#{EXPORTS_ZIG}:#{name}",
-              unit: "#{EXPORTS_ZIG}:#{name}",
-              source: "\"#{name}\",",
-              claim: "MLX ABI manifest lists #{name}",
-              required: true,
-              tool: tool
-            )
-          end
-        end
-        metal_api_rows(root).each do |line|
-          sym = line.split("\t").first.to_s
-          next if sym.empty?
-          obligations << QuickLean::Generators.obligation(
-            id: "exports:metal_api:#{METAL_API}:#{sym}",
-            unit: "#{METAL_API}:#{sym}",
-            source: line,
-            claim: "METAL-API inventory row for #{sym} matches the hashed row",
+        obligations = records.map do |r|
+          QuickLean::Generators.obligation(
+            id: "exports:#{r[:name]}",
+            unit: r[:name],
+            source: r[:source],
+            claim: "Built library exports #{r[:name]} with the hashed symbol body",
             required: true,
             tool: tool
           )
         end
-        QuickLean::Generators.result(TOOL_NAME, obligations)
+        result = QuickLean::Generators.result(TOOL_NAME, obligations)
+        result['library'] = {
+          'path' => QuickLean::Generators.relative(root, lib),
+          'status' => 'inspected',
+          'tool' => (res.is_a?(Array) && res[1].is_a?(String) ? res[1] : 'inspector'),
+          'reason' => ''
+        }
+        result
       end
     end
   end

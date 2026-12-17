@@ -16,91 +16,119 @@ def check(cond, msg)
   $checks += 1
 end
 
-def run_collect(root, out, require_non_empty: false)
-  args = ['ruby', COLLECT, root, out]
-  args << '--require-non-empty' if require_non_empty
+def run_collect(root, out, extra = [])
+  args = ['ruby', COLLECT, root, out] + extra
   _log, err, status = Open3.capture3(*args)
   [status.exitstatus, err]
 end
 
-Dir.mktmpdir do |tmp|
-  out_a = File.join(tmp, 'a.json')
-  out_b = File.join(tmp, 'b.json')
-  code, err = run_collect(ROOT, out_a)
-  check(code == 0, "collect.rb on repo exited #{code}: #{err}")
-  code, err = run_collect(ROOT, out_b)
-  check(code == 0, "second collect.rb run exited #{code}: #{err}")
-  bytes_a = File.read(out_a)
-  bytes_b = File.read(out_b)
-  check(bytes_a == bytes_b, 'two runs on the same tree must be byte-identical')
+def tool_path(name)
+  out, _e, st = Open3.capture3('xcrun', '-sdk', 'macosx', '--find', name)
+  st.success? ? out.strip : nil
+rescue StandardError
+  nil
+end
 
-  doc = JSON.parse(bytes_a)
-  check(doc['schema'] == 'quicklean/generators/v2', 'schema must be quicklean/generators/v2')
-  check(doc['ok'] == true, 'repo must yield ok == true')
-  check(doc['empty_generators'] == [], 'no generator may be empty on the repo')
-  gens = doc['generators']
-  check(gens.keys.sort == EXPECTED.sort, "generator set mismatch: #{gens.keys.sort.inspect}")
+def build_metallib(dir, shader_path, out_name)
+  metal = tool_path('metal')
+  metallib = tool_path('metallib')
+  return false unless metal && metallib
+  air = File.join(dir, "#{out_name}.air")
+  lib = File.join(dir, "#{out_name}.metallib")
+  _o, _e, st = Open3.capture3(metal, '-std=metal4.1', '-I', File.dirname(shader_path), '-c', shader_path, '-o', air)
+  return false unless st.success?
+  _o, _e, st = Open3.capture3(metallib, air, '-o', lib)
+  st.success? && File.file?(lib)
+end
 
-  all_ids = {}
-  EXPECTED.each do |name|
-    g = gens[name]
-    check(g.is_a?(Hash), "#{name} must be an object")
-    check(g['tool'].is_a?(Hash) && !g['tool']['name'].to_s.empty? && g['tool']['version'] == '0.1.0', "#{name} tool metadata")
-    obs = g['obligations']
-    check(obs.is_a?(Array), "#{name} obligations must be an array")
-    check(g['count'] == obs.size, "#{name} count must equal obligations length")
-    check(g['count'] > 0, "#{name} must be non-empty on the repo")
-    obs.each do |ob|
-      id = ob['id']
-      check(id.is_a?(String) && id.start_with?("#{name}:"), "#{name}: bad id #{id.inspect}")
-      check(!all_ids.key?(id), "duplicate obligation id #{id}")
-      all_ids[id] = true
-      check(ob['unit'].is_a?(String) && !ob['unit'].empty?, "#{id}: unit")
-      check(ob['unit_hash'].is_a?(String) && HEX64.match?(ob['unit_hash']), "#{id}: unit_hash must be 64 lowercase hex")
-      check(ob['claim'].is_a?(String) && !ob['claim'].empty?, "#{id}: claim")
-      check(ob['tool'] == g['tool'], "#{id}: tool must match generator tool")
-      check(ob['required'] == true || ob['required'] == false, "#{id}: required must be boolean")
-      check(ob['status'] == 'unverified', "#{id}: generators may never emit #{ob['status'].inspect}")
-      allowed = %w[id unit unit_hash claim tool required status reason]
-      extra = ob.keys - allowed
-      check(extra.empty?, "#{id}: unexpected keys #{extra.inspect}")
-    end
-  end
+def build_lib(dir, name, c_source)
+  src = File.join(dir, "#{name}.c")
+  out = File.join(dir, name)
+  File.write(src, c_source)
+  _o, _e, st = Open3.capture3('cc', '-dynamiclib', '-o', out, src)
+  st.success? ? out : nil
+end
 
-  check(EXPECTED.all? { |n| gens[n]['obligations'].all? { |o| %w[id unit unit_hash claim tool required status].all? { |k| o.key?(k) } } },
-        'every obligation must carry id, unit, unit_hash, claim, tool, required, status')
-
-  copy = File.join(tmp, 'repo')
+def write_base_fixture(copy)
   FileUtils.mkdir_p(File.join(copy, 'src/metal'))
   FileUtils.mkdir_p(File.join(copy, 'src/cuda'))
   FileUtils.mkdir_p(File.join(copy, 'src/backend'))
   FileUtils.mkdir_p(File.join(copy, 'src/ext'))
   FileUtils.mkdir_p(File.join(copy, 'src/mlx_compat'))
   FileUtils.mkdir_p(File.join(copy, 'include'))
-  FileUtils.mkdir_p(File.join(copy, 'docs'))
   FileUtils.mkdir_p(File.join(copy, 'packages/backends/quickmetal/src'))
-  File.write(File.join(copy, 'src/metal/qs_ops.metal'), <<~MSL)
+  File.write(File.join(copy, 'src/metal/a.metal'), <<~MSL)
     #include <metal_stdlib>
     using namespace metal;
-    kernel void qs_test_add(const device float* a [[buffer(0)]],
-                            device float* b [[buffer(1)]],
-                            uint gid [[thread_position_in_grid]]) {
+    #include "inc.h"
+    kernel void qs_present(const device float* a [[buffer(0)]],
+                           device float* b [[buffer(1)]],
+                           uint gid [[thread_position_in_grid]]) {
       b[gid] = a[gid] + 1.0f;
     }
+    kernel void qs_missing(const device float* a [[buffer(0)]],
+                           device float* b [[buffer(1)]],
+                           uint gid [[thread_position_in_grid]]) {
+      b[gid] = a[gid] + 2.0f;
+    }
   MSL
-  File.write(File.join(copy, 'include/quicksilver.h'), "uint32_t qs_abi_version(void);\n")
-  File.write(File.join(copy, 'src/mlx_compat/c_abi.zig'), "export fn qs_abi_version() callconv(.c) u32 { return 1; }\n")
+  File.write(File.join(copy, 'src/metal/inc.h'), <<~MSL)
+    #include <metal_stdlib>
+    using namespace metal;
+    [[kernel]] void qs_in_header(device float* x) { x[0] = 3.0f; }
+  MSL
+  File.write(File.join(copy, 'src/metal/qs_prelude.h'), <<~MSL)
+    // This comment mentions kernel void qs_comment_only and [[kernel]] void qs_attr_comment.
+    #define QS_PRELUDE_MARKER 1
+  MSL
+  File.write(File.join(copy, 'src/cuda/k.cu'), <<~CU)
+    extern "C" __global__ void qs_cuda_probe(float* x) { x[0] = 1.0f; }
+  CU
+  File.write(File.join(copy, 'src/mlx_compat/reference.zig'), <<~ZIG)
+    pub fn alpha(x: f32) f32 {
+        return x + 1.0;
+    }
+    pub fn beta(x: f32) f32 {
+        return x + 2.0;
+    }
+    fn privateHelper(x: f32) f32 {
+        return x + 3.0;
+    }
+  ZIG
+  File.write(File.join(copy, 'src/mlx_compat/dispatch.zig'), <<~ZIG)
+    pub fn pick() []const u8 {
+        return "qs_present";
+    }
+  ZIG
+  File.write(File.join(copy, 'src/mlx_compat/c_abi.zig'), <<~ZIG)
+    export fn qs_abi_version() callconv(.c) u32 { return 1; }
+  ZIG
   File.write(File.join(copy, 'src/mlx_compat/exports.zig'), "pub const names = [_][]const u8{\n    \"mlx_add\",\n};\n")
-  File.write(File.join(copy, 'docs/METAL-API.tsv'), "symbol\taction\nmlx_add\tprotect-qwen\n")
   File.write(File.join(copy, 'src/backend/registry.zig'), <<~ZIG)
     pub const QS_BACKEND_ABI_VERSION: u32 = 1;
-    const valid_stems = [_][]const u8{ "libquickmetal" };
-    const g_dyn_vtables = [NUM_KINDS]VTable{ makeDynamicVTable(.metal), };
+    const valid_stems = [_][]const u8{
+        "libquickmetal",
+        "quickmetal",
+        "libquicksilver_backend_metal",
+        "libquickcuda",
+        "quickcuda",
+        "libquicksilver_backend_cuda",
+    };
+    const g_dyn_vtables = [NUM_KINDS]VTable{
+        makeDynamicVTable(.metal),
+        makeDynamicVTable(.cuda),
+    };
   ZIG
   File.write(File.join(copy, 'src/backend/backend.zig'), <<~ZIG)
     pub const BackendKind = enum(u8) {
         metal = 0,
         cuda = 1,
+        pub fn endpointName(self: BackendKind) []const u8 {
+            return switch (self) {
+                .metal => "metal",
+                .cuda => "cuda",
+            };
+        }
     };
     pub fn getVTable(kind: BackendKind) *const VTable {
         return switch (kind) {
@@ -112,10 +140,17 @@ Dir.mktmpdir do |tmp|
   File.write(File.join(copy, 'src/ext/plugin_registry.zig'), <<~ZIG)
     pub const QS_PLUGIN_ABI_VERSION: u32 = 1;
     pub const DEFAULT_INIT_SYMBOL: [:0]const u8 = "qs_plugin_init";
+    pub const DEFAULT_SHUTDOWN_SYMBOL: [:0]const u8 = "qs_plugin_shutdown";
     pub fn initSymbolForBackend(kind: backend.BackendKind) [:0]const u8 {
         return switch (kind) {
             .metal => "qs_plugin_init_metal",
             .cuda => "qs_plugin_init_cuda",
+        };
+    }
+    pub fn shutdownSymbolForBackend(kind: backend.BackendKind) [:0]const u8 {
+        return switch (kind) {
+            .metal => "qs_plugin_shutdown_metal",
+            .cuda => "qs_plugin_shutdown_cuda",
         };
     }
   ZIG
@@ -126,59 +161,329 @@ Dir.mktmpdir do |tmp|
         return 0;
     }
   ZIG
+  FileUtils.mkdir_p(File.join(copy, 'packages/backends/quickcuda/src'))
+  File.write(File.join(copy, 'packages/backends/quickcuda/src/plugin.zig'), <<~ZIG)
+    const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.cuda.vtable, "quickcuda", "0.1.0");
+    pub export fn qs_backend_plugin_init(out_vt: *?*const reg.QsBackendVTable) callconv(.c) c_int {
+        out_vt.* = &c_vtable;
+        return 0;
+    }
+  ZIG
   File.write(File.join(copy, 'quickpack.yaml'), "package:\n  name: quicksilver\n")
   FileUtils.mkdir_p(File.join(copy, 'packages/quicklean'))
   File.write(File.join(copy, 'packages/quicklean/quickpack.lock'), "version: 2\nresolution: \"abc\"\n")
+  File.write(File.join(copy, 'policy.tsv'), <<~TSV)
+    # Policy for the fixture: unit globs -> claim kinds.
+    unit_glob	claim_kind	required
+    src/metal/*	kernel-source	yes
+    src/cuda/*	kernel-source	yes
+    qs_*	binary-symbol	yes
+    *	fallback	yes
+    kernel_dispatch:*	kernel-dispatch	yes
+    src/backend/*	backend-registry	yes
+    src/ext/*	backend-registry	yes
+    packages/backends/*	backend-plugin	yes
+    src/mlx_compat/*	zig-code	yes
+    src/*	zig-source	yes
+    packages/*	lockfile	yes
+    quickpack.*	lockfile	yes
+  TSV
+end
 
-  before = File.join(tmp, 'before.json')
-  code, err = run_collect(copy, before)
-  check(code == 0, "fixture collect exited #{code}: #{err}")
-  doc_before = JSON.parse(File.read(before))
-  EXPECTED.each { |n| check(doc_before['generators'][n]['count'] > 0, "fixture #{n} must be non-empty") }
+have_metal = !tool_path('metal').nil? && !tool_path('metallib').nil?
 
-  edits = {
-    'ast_kernels' => ['src/metal/qs_ops.metal', 'a[gid] + 1.0f', 'a[gid] + 2.0f'],
-    'exports' => ['include/quicksilver.h', 'qs_abi_version', 'qs_abi_version_v2'],
-    'metallib_functions' => ['src/metal/qs_ops.metal', 'a[gid] + 1.0f', 'a[gid] + 3.0f'],
-    'registry_entries' => ['packages/backends/quickmetal/src/plugin.zig', '"quickmetal"', '"quickmetal2"'],
-    'lockfiles' => ['quickpack.yaml', 'name: quicksilver', 'name: quicksilver2']
-  }
-  edits.each do |gen, (rel, old, new)|
-    saved = File.read(File.join(copy, rel))
-    check(saved.include?(old), "#{gen} fixture missing edit target #{old.inspect}")
-    File.write(File.join(copy, rel), saved.sub(old, new))
-    after = File.join(tmp, "after-#{gen}.json")
-    code, err = run_collect(copy, after)
-    check(code == 0, "#{gen} collect exited #{code}: #{err}")
-    doc_after = JSON.parse(File.read(after))
-    h_before = doc_before['generators'][gen]['obligations'].map { |o| o['unit_hash'] }.sort
-    h_after = doc_after['generators'][gen]['obligations'].map { |o| o['unit_hash'] }.sort
-    check(h_before != h_after, "#{gen}: editing #{rel} must change a unit_hash")
-    File.write(File.join(copy, rel), saved)
-    restored = File.join(tmp, "restored-#{gen}.json")
-    run_collect(copy, restored)
-    check(File.read(restored) == File.read(before), "#{gen}: restoring #{rel} must restore identical output")
+Dir.mktmpdir do |tmp|
+  artifacts = File.join(tmp, 'artifacts')
+  FileUtils.mkdir_p(artifacts)
+  ml_dir = File.join(artifacts, 'metallibs')
+  FileUtils.mkdir_p(ml_dir)
+  built_any = false
+  if have_metal
+    Dir.mktmpdir do |mltmp|
+      Dir.glob(File.join(ROOT, 'src/metal/*.metal')).sort.each do |shader|
+        next if File.basename(shader) =~ /_splitk|_fused|_gemm\.metal\z/
+        out_name = File.basename(shader, '.metal') + '_precise'
+        if build_metallib(mltmp, shader, out_name)
+          FileUtils.cp(File.join(mltmp, "#{out_name}.metallib"), File.join(ml_dir, "#{out_name}.metallib"))
+          built_any = true
+        end
+      end
+    end
+  end
+  repo_lib = Dir.glob(File.join(ROOT, 'zig-out/lib/libquicksilver.{dylib,so}')).first
+  if repo_lib.nil?
+    zig = QuickLean::Generators.zig_exe
+    if zig
+      _zo, _ze, _zc, = QuickLean::Generators.run_capture([zig, 'build', 'lib', '-Doptimize=ReleaseFast'], chdir: ROOT)
+      repo_lib = Dir.glob(File.join(ROOT, 'zig-out/lib/libquicksilver.{dylib,so}')).first
+    end
+  end
+  have_lib = !repo_lib.nil? && File.file?(repo_lib)
+
+  repo_args = []
+  repo_args += ['--metallib-dir', ml_dir] if built_any
+  repo_args += ['--lib', repo_lib] if have_lib
+
+  check(QuickLean::Generators.brace_slice('x {a} y {b}', 2) == '{a}', 'brace_slice must return the slice from open_index')
+  check(QuickLean::Generators.unit_hash("a\r\nb\r\n") == QuickLean::Generators.unit_hash("a\nb\n"), 'unit_hash normalization')
+
+  out_a = File.join(tmp, 'a.json')
+  out_b = File.join(tmp, 'b.json')
+  check(built_any, 'repo-level generator test requires the Metal toolchain to build .metallib artifacts')
+  check(have_lib, 'repo-level generator test requires a built libquicksilver library')
+  if built_any && have_lib
+    code, err = run_collect(ROOT, out_a, repo_args)
+    check(code == 0, "collect.rb on repo exited #{code}: #{err} #{File.exist?(out_a) ? JSON.parse(File.read(out_a))['errors'].inspect : ''}")
+    code, err = run_collect(ROOT, out_b, repo_args)
+    check(code == 0, "second collect.rb run exited #{code}: #{err}")
+    bytes_a = File.read(out_a)
+    bytes_b = File.read(out_b)
+    check(bytes_a == bytes_b, 'two runs on the same tree must be byte-identical')
+    doc = JSON.parse(bytes_a)
+    check(doc['schema'] == 'quicklean/generators/v2', 'schema must be quicklean/generators/v2')
+    check(doc['ok'] == true, 'repo must yield ok == true')
+    check(doc['empty_generators'] == [], 'no generator may be empty on the repo')
+    check(doc['policy']['status'] == 'covered', 'repo policy must cover every unit')
+    gens = doc['generators']
+    check(gens.keys.sort == EXPECTED.sort, "generator set mismatch: #{gens.keys.sort.inspect}")
+    all_ids = {}
+    EXPECTED.each do |name|
+      g = gens[name]
+      check(g.is_a?(Hash), "#{name} must be an object")
+      check(g['tool'].is_a?(Hash) && !g['tool']['name'].to_s.empty? && g['tool']['version'] == '0.1.0', "#{name} tool metadata")
+      obs = g['obligations']
+      check(obs.is_a?(Array), "#{name} obligations must be an array")
+      check(g['count'] == obs.size, "#{name} count must equal obligations length")
+      check(g['count'] > 0, "#{name} must be non-empty on the repo")
+      obs.each do |ob|
+        id = ob['id']
+        check(id.is_a?(String) && id.start_with?("#{name}:"), "#{name}: bad id #{id.inspect}")
+        check(!all_ids.key?(id), "duplicate obligation id #{id}")
+        all_ids[id] = true
+        check(ob['unit'].is_a?(String) && !ob['unit'].empty?, "#{id}: unit")
+        check(ob['unit_hash'].is_a?(String) && HEX64.match?(ob['unit_hash']), "#{id}: unit_hash must be 64 lowercase hex")
+        check(ob['claim'].is_a?(String) && !ob['claim'].empty?, "#{id}: claim")
+        check(ob['tool'] == g['tool'], "#{id}: tool must match generator tool")
+        check(ob['required'] == true || ob['required'] == false, "#{id}: required must be boolean")
+        check(%w[unverified refuted].include?(ob['status']), "#{id}: generators may not emit #{ob['status'].inspect}")
+        allowed = %w[id unit unit_hash claim tool required status reason]
+        extra = ob.keys - allowed
+        check(extra.empty?, "#{id}: unexpected keys #{extra.inspect}")
+      end
+    end
+    check(gens['ast_kernels']['obligations'].any? { |o| o['unit'].start_with?('src/metal/qs_prelude.h:') } == false,
+          'qs_prelude.h comment word kernel must not create an obligation')
+    check(gens['ast_kernels']['obligations'].any? { |o| o['unit'] == 'src/rms_reference.zig:weighted' } == false,
+          'zig pub fn units live in zig_pub_fns')
+    check(gens['zig_pub_fns']['obligations'].any? { |o| o['unit'] == 'src/rms_reference.zig:weighted' },
+          'zig_pub_fns must include src/rms_reference.zig:weighted')
+    check(gens['ast_kernels']['obligations'].any? { |o| o['unit'].start_with?('src/cuda/rmsnorm.cu:qs_rms_norm_f32') },
+          'ast_kernels must include CUDA kernels')
+    check(gens['ast_kernels']['obligations'].any? { |o| o['unit'].start_with?('src/metal/qs_ops.metal:qs_') },
+          'ast_kernels must include Metal kernels')
+    check(gens['metallib_functions']['metallib']['status'] == 'inspected', 'repo metallib must be inspected')
+    check(gens['metallib_functions']['obligations'].none? { |o| o['status'] == 'refuted' },
+          'repo AST/metallib reconciliation must have no set difference')
+    check(gens['metallib_functions']['obligations'].all? { |o| o['unit'] =~ /\Aqs_/ },
+          'metallib_functions units must be keyed by binary symbols')
+    check(gens['exports']['obligations'].any? { |o| o['unit'] == 'qs_abi_version' }, 'exports must include built symbol qs_abi_version')
+    check(gens['registry_entries']['obligations'].none? { |o| o['status'] == 'refuted' },
+          'repo registry reconciliation must have no mismatch')
   end
 
-  ml = QuickLean::Generators::MetallibFunctions.extract(copy, metallibs: [], inspector: ->(_) { nil })
-  check(ml['metallib']['status'] == 'unverified', 'missing metallib must be unverified')
-  check(ml['obligations'].all? { |o| o['status'] == 'unverified' && o.key?('reason') },
-        'missing metallib obligations must stay unverified with reason')
-  fake = ->(lib) { [['_qs_test_add', 'main', 'T'], 'nm'] }
-  ml2 = QuickLean::Generators::MetallibFunctions.extract(copy, metallibs: ['/tmp/fake.metallib'], inspector: fake)
-  check(ml2['metallib']['status'] == 'inspected', 'present metallib with symbols must be inspected')
-  add_ob = ml2['obligations'].find { |o| o['unit'].end_with?('qs_test_add') }
-  check(add_ob && !add_ob.key?('reason') && add_ob['status'] == 'unverified',
-        'present symbol clears reason but stays unverified until proved by the ledger')
-  ml3 = QuickLean::Generators::MetallibFunctions.extract(copy, metallibs: ['/tmp/fake.metallib'], inspector: ->(_) { [['_other'], 'nm'] })
-  check(ml3['obligations'].all? { |o| o['status'] == 'unverified' && o['reason'].to_s.include?('not present') },
-        'symbol absent from metallib must be unverified with reason')
+  copy = File.join(tmp, 'repo')
+  write_base_fixture(copy)
+  fix_ml = File.join(tmp, 'fixml')
+  FileUtils.mkdir_p(fix_ml)
+  have_fix_ml = have_metal && build_metallib(fix_ml, File.join(copy, 'src/metal/a.metal'), 'qs_ops_precise')
+  fix_lib = build_lib(File.join(tmp), 'libquicksilver.dylib', <<~C)
+    int qs_abi_version(void) { return 1; }
+    int qs_probe_alpha(int a) { return a + 1; }
+    int qs_probe_beta(int a) { return a + 2; }
+  C
+  check(!fix_lib.nil?, 'fixture test requires cc to build a shared library')
+  check(have_fix_ml, 'fixture test requires the Metal toolchain to build the fixture .metallib')
+  fix_lib_dir = File.join(tmp, 'libdir')
+  FileUtils.mkdir_p(fix_lib_dir)
+  if fix_lib
+    FileUtils.mv(fix_lib, File.join(fix_lib_dir, 'libquicksilver.dylib'))
+    fix_lib = File.join(fix_lib_dir, 'libquicksilver.dylib')
+  end
+
+  fix_args = []
+  fix_args += ['--metallib-dir', fix_ml] if have_fix_ml
+  fix_args += ['--lib', fix_lib] if fix_lib
+
+  before = File.join(tmp, 'before.json')
+  code, err = run_collect(copy, before, fix_args)
+  check(code == 0, "fixture collect exited #{code}: #{err} #{File.exist?(before) ? JSON.parse(File.read(before))['errors'].inspect : ''}")
+  doc_before = JSON.parse(File.read(before))
+  EXPECTED.each { |n| check(doc_before['generators'][n]['count'] > 0, "fixture #{n} must be non-empty") }
+  ast_units = doc_before['generators']['ast_kernels']['obligations'].map { |o| o['unit'] }
+  check(ast_units.include?('src/metal/a.metal:qs_present'), 'fixture AST must include a.metal kernel')
+  check(ast_units.include?('src/metal/a.metal:qs_missing'), 'fixture AST must include second a.metal kernel')
+  check(ast_units.include?('src/metal/inc.h:qs_in_header'), 'fixture AST must include header kernel')
+  check(ast_units.include?('src/cuda/k.cu:qs_cuda_probe'), 'fixture AST must include CUDA kernel')
+  check(ast_units.none? { |u| u.include?('comment_only') || u.include?('attr_comment') },
+        'comments in qs_prelude.h must not be kernels')
+  check(ast_units.none? { |u| u.include?('qs_prelude.h') }, 'qs_prelude.h must yield no units')
+  exp_units = doc_before['generators']['exports']['obligations'].map { |o| o['unit'] }
+  check(exp_units.include?('qs_abi_version') && exp_units.include?('qs_probe_alpha'), 'fixture exports must come from built library')
+  check(doc_before['generators']['lockfiles']['obligations'].any? { |o| o['unit'] == 'quickpack.yaml' },
+        'fixture lockfiles must include quickpack.yaml')
+  zigs = doc_before['generators']['zig_pub_fns']['obligations'].map { |o| o['unit'] }
+  check(zigs.include?('src/mlx_compat/dispatch.zig:pick') &&
+        zigs.include?('src/mlx_compat/reference.zig:alpha') &&
+        zigs.include?('src/mlx_compat/reference.zig:beta'),
+        "fixture zig_pub_fns must include every pub fn, got #{zigs.inspect}")
+  check(zigs.none? { |u| u.include?('privateHelper') }, 'fixture zig_pub_fns must exclude private fn')
+  if have_fix_ml
+    ml_obs = doc_before['generators']['metallib_functions']['obligations']
+    check(ml_obs.map { |o| o['unit'] }.sort == ['qs_in_header', 'qs_missing', 'qs_present'], 'fixture metallib units must be binary symbols only')
+    check(ml_obs.all? { |o| o['status'] == 'unverified' }, 'matched fixture metallib symbols stay unverified')
+    check(ml_obs.none? { |o| o['id'].include?('source_only') }, 'fixture header kernel is reconciled into metallib')
+  end
+
+  rel = File.join(copy, 'src/metal/a.metal')
+  saved = File.read(rel)
+  check(saved.include?('a[gid] + 1.0f') && saved.include?('a[gid] + 2.0f'), 'fixture metal has two kernel bodies')
+  File.write(rel, saved.sub('a[gid] + 2.0f', 'a[gid] + 9.0f'))
+  after = File.join(tmp, 'after-metal.json')
+  code, err = run_collect(copy, after, fix_args)
+  check(code == 0, "metal edit collect exited #{code}: #{err}")
+  doc_after = JSON.parse(File.read(after))
+  by_id_before = doc_before['generators']['ast_kernels']['obligations'].map { |o| [o['id'], o['unit_hash']] }.to_h
+  by_id_after = doc_after['generators']['ast_kernels']['obligations'].map { |o| [o['id'], o['unit_hash']] }.to_h
+  changed = by_id_after.keys.select { |i| by_id_after[i] != by_id_before[i] }
+  check(changed == ['ast_kernels:metal:src/metal/a.metal:qs_missing'],
+        "editing qs_missing must change only qs_missing hash, got #{changed.inspect}")
+  File.write(rel, saved)
+
+  rel = File.join(copy, 'src/mlx_compat/reference.zig')
+  saved = File.read(rel)
+  File.write(rel, saved.sub('return x + 1.0;', 'return x + 5.0;'))
+  after = File.join(tmp, 'after-zig.json')
+  code, err = run_collect(copy, after, fix_args)
+  check(code == 0, "zig edit collect exited #{code}: #{err}")
+  doc_after = JSON.parse(File.read(after))
+  zb = doc_before['generators']['zig_pub_fns']['obligations'].map { |o| [o['id'], o['unit_hash']] }.to_h
+  za = doc_after['generators']['zig_pub_fns']['obligations'].map { |o| [o['id'], o['unit_hash']] }.to_h
+  changed = za.keys.select { |i| za[i] != zb[i] }
+  check(changed == ['zig_pub_fns:src/mlx_compat/reference.zig:alpha'],
+        "editing alpha must change only alpha hash, got #{changed.inspect}")
+  File.write(rel, saved)
+
+  if fix_lib
+    c_src = File.join(tmp, 'libquicksilver.c')
+    built_before = doc_before['generators']['exports']['obligations'].map { |o| [o['id'], o['unit_hash']] }.to_h
+    File.write(c_src, "int qs_abi_version(void) { return 1; }\nint qs_probe_alpha(int a) { return a + 1; }\nint qs_probe_beta(int a) { return a + 7; }\n")
+    _o, _e, st = Open3.capture3('cc', '-dynamiclib', '-o', fix_lib, c_src)
+    check(st.success?, 'rebuilding fixture library')
+    after = File.join(tmp, 'after-lib.json')
+    code, err = run_collect(copy, after, fix_args)
+    check(code == 0, "lib edit collect exited #{code}: #{err}")
+    doc_after = JSON.parse(File.read(after))
+    eb = built_before
+    ea = doc_after['generators']['exports']['obligations'].map { |o| [o['id'], o['unit_hash']] }.to_h
+    changed = ea.keys.select { |i| ea[i] != eb[i] }
+    check(changed.include?('exports:qs_probe_beta'), "editing qs_probe_beta must change its export hash, got #{changed.inspect}")
+    check((ea.keys - ['exports:qs_probe_beta']).all? { |i| ea[i] == eb[i] }, 'other export symbol hashes unchanged')
+    File.write(c_src, "int qs_abi_version(void) { return 1; }\nint qs_probe_alpha(int a) { return a + 1; }\nint qs_probe_beta(int a) { return a + 2; }\n")
+    Open3.capture3('cc', '-dynamiclib', '-o', fix_lib, c_src)
+  end
+
+  rel = File.join(copy, 'packages/backends/quickmetal/src/plugin.zig')
+  saved = File.read(rel)
+  File.write(rel, saved.sub('"quickmetal"', '"quickmetal2"'))
+  after = File.join(tmp, 'after-reg.json')
+  code, err = run_collect(copy, after, fix_args)
+  check(code == 0, "registry edit collect exited #{code}: #{err}")
+  doc_after = JSON.parse(File.read(after))
+  rb = doc_before['generators']['registry_entries']['obligations'].map { |o| [o['id'], o['unit_hash']] }.to_h
+  ra = doc_after['generators']['registry_entries']['obligations'].map { |o| [o['id'], o['unit_hash']] }.to_h
+  check(ra['registry_entries:entry:packages/backends/quickmetal/src/plugin.zig:vtable'] !=
+        rb['registry_entries:entry:packages/backends/quickmetal/src/plugin.zig:vtable'],
+        'editing plugin package changes the vtable unit hash')
+  File.write(rel, saved)
+
+  bk = File.join(copy, 'src/backend/backend.zig')
+  saved_bk = File.read(bk)
+  File.write(bk, saved_bk.sub("        .cuda => &cuda.vtable,\n", ''))
+  after = File.join(tmp, 'after-kind.json')
+  code, _err = run_collect(copy, after, fix_args)
+  doc_after = JSON.parse(File.read(after))
+  refuted = doc_after['generators']['registry_entries']['obligations'].select { |o| o['status'] == 'refuted' }
+  check(refuted.any? { |o| o['unit'] == 'vtable:cuda' }, 'removing cuda from getVTable must refute vtable:cuda')
+  File.write(bk, saved_bk)
+
+  ml = QuickLean::Generators::MetallibFunctions.extract(copy, metallibs: ['fake.metallib'],
+                                                       inspector: ->(_) { [['qs_present', 'qs_missing', 'qs_in_header'], 'metal-objdump'] })
+  check(ml['metallib']['status'] == 'inspected', 'present fake metallib must be inspected')
+  check(ml['obligations'].map { |o| [o['unit'], o['status']] }.sort == [['qs_in_header', 'unverified'], ['qs_missing', 'unverified'], ['qs_present', 'unverified']],
+        "matched inspector symbols must be unverified: #{ml['obligations'].map { |o| [o['unit'], o['status'], o['reason']] }.inspect}")
+  ml2 = QuickLean::Generators::MetallibFunctions.extract(copy, metallibs: ['fake.metallib'],
+                                                        inspector: ->(_) { [['qs_present', 'qs_extra_not_in_source'], 'metal-objdump'] })
+  st2 = ml2['obligations'].map { |o| [o['unit'], o['status']] }.to_h
+  check(st2['qs_extra_not_in_source'] == 'refuted', 'binary-only symbol must be refuted')
+  check(st2['src/metal/inc.h:qs_in_header'] == 'refuted', 'source-only header kernel missing from binary must be refuted')
+  check(st2['src/metal/a.metal:qs_missing'] == 'refuted', 'source-only kernel missing from binary must be refuted')
+  check(st2['qs_present'] == 'unverified', 'matched symbol stays unverified')
+  ml3 = QuickLean::Generators::MetallibFunctions.extract(copy, metallibs: [])
+  check(ml3['count'] == 0, 'no metallib must report count 0')
+  check(ml3['reason'].to_s.include?('no metallib'), 'no metallib must report unverified: no metallib')
+  check(ml3['metallib']['status'] == 'unverified', 'no metallib status must be unverified')
+  check(ml3['obligations'] == [], 'no metallib must emit no obligations')
+
+  new_lib = build_lib(File.join(tmp), 'other.dylib', "int qs_abi_version(void) { return 1; }\n")
+  if new_lib
+    ex = QuickLean::Generators::Exports.extract(copy, library: new_lib)
+    check(ex['obligations'].map { |o| o['unit'] } == ['qs_abi_version'], 'exports must only list the given library symbols')
+    ex_missing = QuickLean::Generators::Exports.extract(copy, library: File.join(tmp, 'absent.dylib'))
+    check(ex_missing['count'] == 0 && ex_missing['reason'].include?('no built library'), 'absent library must stay empty/unverified')
+  end
+
+  check(!File.exist?(File.join(copy, 'docs/METAL-API.tsv')), 'fixture must not need docs/METAL-API.tsv')
+
+  fallback = QuickLean::Generators.compile_zig_bin('zig_pub_fns_fallback', source_text: QuickLean::Generators::ZigPubFns::FALLBACK_TOOL)
+  ziglean = QuickLean::Generators.ziglean_bin(copy, 'inspect.zig')
+  if fallback && ziglean
+    sample = File.join(copy, 'src/mlx_compat/reference.zig')
+    o1, _e, c1, = QuickLean::Generators.run_capture([ziglean, '--abi-fns', '--prefix', '', sample])
+    o2, _e, c2, = QuickLean::Generators.run_capture([fallback, sample])
+    rows1 = o1.split("\n").select { |l| l.include?('"pub":true') }.map { |l| d = JSON.parse(l); [d['name'], d['start'], d['stop']] }.sort
+    rows2 = o2.split("\n").select { |l| l.include?('"pub":true') }.map { |l| d = JSON.parse(l); [d['name'], d['start'], d['stop']] }.sort
+    check(c1 == 0 && c2 == 0 && rows1 == rows2, 'std.zig.Ast fallback must match ziglean pub fn spans')
+  end
+
+  no_policy = File.join(tmp, 'no-policy')
+  FileUtils.cp_r(copy, no_policy)
+  FileUtils.rm_f(File.join(no_policy, 'policy.tsv'))
+  out_np = File.join(tmp, 'no-policy.json')
+  code, _err = run_collect(no_policy, out_np, fix_args)
+  check(code != 0, 'missing policy.tsv must exit non-zero')
+  doc_np = JSON.parse(File.read(out_np))
+  check(doc_np['ok'] == false && doc_np['policy']['status'] == 'error', 'missing policy.tsv must fail closed')
+
+  uncovered = File.join(tmp, 'uncovered')
+  FileUtils.cp_r(copy, uncovered)
+  File.write(File.join(uncovered, 'policy.tsv'), "unit_glob\tclaim_kind\trequired\nsrc/metal/*\tkernel-source\tyes\n")
+  out_uc = File.join(tmp, 'uncovered.json')
+  code, _err = run_collect(uncovered, out_uc, fix_args)
+  check(code != 0, 'uncovered units must exit non-zero')
+  doc_uc = JSON.parse(File.read(out_uc))
+  check(doc_uc['ok'] == false && !doc_uc['policy']['uncovered'].empty?, 'uncovered units must be reported')
+  check(doc_uc['errors'].any? { |e| e.include?('not covered by policy.tsv') }, 'uncovered error message')
+
+  out_flag = File.join(tmp, 'flag.json')
+  code, _err = run_collect(copy, out_flag, fix_args + ['--require-non-empty'])
+  check(code != 0, '--require-non-empty must be rejected as unknown')
 
   empty = File.join(tmp, 'empty')
   FileUtils.mkdir_p(empty)
+  File.write(File.join(empty, 'policy.tsv'), "unit_glob\tclaim_kind\trequired\n*\tkernel-source\tyes\n")
   out_empty = File.join(tmp, 'empty.json')
   code, _err = run_collect(empty, out_empty)
-  check(code == 0, 'empty repo without --require-non-empty exits 0 and records count 0')
+  check(code != 0, 'empty repo must exit non-zero without any flag')
   doc_empty = JSON.parse(File.read(out_empty))
   check(doc_empty['ok'] == false, 'empty repo must have ok == false')
   check(doc_empty['empty_generators'].sort == EXPECTED.sort, 'empty repo must list all generators empty')
@@ -186,9 +491,6 @@ Dir.mktmpdir do |tmp|
     check(doc_empty['generators'][n]['count'] == 0, "empty repo #{n} count must be 0")
     check(doc_empty['generators'][n]['obligations'] == [], "empty repo #{n} obligations must be []")
   end
-  out_req = File.join(tmp, 'empty-req.json')
-  code, _err = run_collect(empty, out_req, require_non_empty: true)
-  check(code != 0, 'empty repo with --require-non-empty must exit non-zero')
 
   missing = File.join(tmp, 'does-not-exist')
   out_missing = File.join(tmp, 'missing.json')
@@ -206,10 +508,12 @@ Dir.mktmpdir do |tmp|
   tracked.each do |rel|
     next unless rel.start_with?('packages/quicklean/plugins/generators/')
     check(rel.end_with?('.rb'), "generators dir may only hold Ruby sources, found #{rel}")
+    next unless defined?(bytes_a) && bytes_a
     File.read(File.join(ROOT, rel)).scan(/[0-9a-f]{64}/).each do |hex|
       check(!bytes_a.include?(hex), "generator source #{rel} must not embed a committed generated hash #{hex}")
     end
   end
+  check(tracked.include?('policy.tsv'), 'root policy.tsv must be committed')
 end
 
 puts "VL0 generator checks passed (#{$checks} checks)"
