@@ -1,7 +1,7 @@
 //! One borrowed weight matrix. Callers supply one row of scratch space.
 const std = @import("std");
 const fmt = @import("formats.zig");
-const gguf = @import("gguf.zig");
+const gguf = @import("quickformats").gguf;
 const qs = @import("quicksilver");
 
 pub const WeightPlan = struct {

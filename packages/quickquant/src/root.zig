@@ -3,8 +3,7 @@
 //!
 //! Modules:
 //! - `formats`: All 27 major LLM weight quantization formats + universal any-to-any `repackRow`
-//! - `hadamard`: Exact orthonormal Fast Walsh-Hadamard Transform (`fwht`, `fwht256`)
-//! - `gguf`: Zero-copy `mmap` GGUF v2/v3 reader + aligned GGUF v3 binary writer
+//! - `hadamard` / `gguf` (re-exported from `quickformats`): FWHT and GGUF v2/v3 container
 //! - `safetensors_writer`: Deterministic Safetensors v1 streaming writer
 //! - `calibrate`: Running activation statistics & damped Hessian `H = X^T X` Cholesky inverse
 //! - `gptq`: Block-wise Optimal Brain Quantization (GPTQ) with `act_order` & HINT WHT support
@@ -14,9 +13,10 @@
 //! - `bit_alloc`: Sensitivity-driven per-layer marginal-utility bit-budget allocator
 //! - `converter`: End-to-end Safetensors/GGUF model inspector, planner & converter
 
-pub const hadamard = @import("hadamard.zig");
+const qf = @import("quickformats");
+pub const hadamard = qf.hadamard;
 pub const formats = @import("formats.zig");
-pub const gguf = @import("gguf.zig");
+pub const gguf = qf.gguf;
 pub const safetensors_writer = @import("safetensors_writer.zig");
 pub const calibrate = @import("calibrate.zig");
 pub const gptq = @import("gptq.zig");

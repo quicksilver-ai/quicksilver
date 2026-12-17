@@ -76,6 +76,7 @@ jobs:
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
           ./zig-out/bin/qpk skill print | head -n 5
           ./zig-out/bin/qpk scan src/
+          ./zig-out/bin/qpk scan packages/quickformats
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4)
           (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
           zig build qquant -Doptimize=ReleaseFast

@@ -122,6 +122,11 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickengine
     version: "^0.1.0"
+  quickformats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickformats
+    version: "^0.1.0"
   quicklean:
     source: path
     path: packages/quicklean
