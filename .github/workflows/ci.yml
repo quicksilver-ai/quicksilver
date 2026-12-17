@@ -71,6 +71,9 @@ jobs:
           bash scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
           clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
           python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
+          python3 scripts/abi/test-check-model.py -v
+          clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
+          python3 scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
 
       - name: Quickdevice tests and native package smoke
         run: |
