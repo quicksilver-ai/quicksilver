@@ -931,6 +931,16 @@ pub const Recipe = struct {
             if (parsed.fallback) |fb| {
                 r.fallback = try allocator.dupe(u8, fb);
             }
+        } else {
+            // No `target:` block: still validate/parse a declared `fallback:` rather than
+            // silently dropping it.
+            const fb_val = root_map.get("fallback") orelse meta_map.get("fallback");
+            if (fb_val) |fv| {
+                const raw = fv.asString() orelse return error.InvalidRecipe;
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len == 0 or trimmed.len != raw.len) return error.InvalidRecipe;
+                r.fallback = try allocator.dupe(u8, raw);
+            }
         }
 
         if (root_map.get("env")) |ev| {
@@ -1223,7 +1233,10 @@ pub fn applyRecipeChain(
 
     // Report skipped recipes sorted by name so output never depends on CLI order.
     var skipped = std.ArrayListUnmanaged([]const u8).empty;
-    defer skipped.deinit(allocator);
+    defer {
+        for (skipped.items) |s| allocator.free(s);
+        skipped.deinit(allocator);
+    }
     for (recipes, 0..) |r, i| {
         var in_chain = false;
         for (chain_idx) |ci| {
@@ -1239,9 +1252,6 @@ pub fn applyRecipeChain(
         });
         errdefer allocator.free(line);
         try skipped.append(allocator, line);
-    }
-    defer {
-        for (skipped.items) |s| allocator.free(s);
     }
     std.mem.sort([]const u8, skipped.items, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {

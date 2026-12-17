@@ -2529,7 +2529,7 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
     ;
     var r_nax = try recipe.Recipe.parseFromYaml(alloc, nax_recipe_yaml, null);
     defer r_nax.deinit();
-    try std.testing.expect(!r_nax.target.matches(probe.asProbe()));
+    try std.testing.expect(!recipe.targetMatches(&r_nax.target, probe.asProbe()));
 
     // A profile passed explicitly via --device must not carry overlay-only elevation keys.
     try std.testing.expectError(error.InvalidDeviceProfile, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "quickdevice.yaml", &env));
