@@ -89,12 +89,20 @@ pub fn createModule(
         .optimize = optimize,
         .link_libc = true,
     });
+    const cabi_error_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/quickdevice/src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const mod = b.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+        .imports = &.{
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     mod.addIncludePath(dep.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -118,6 +126,13 @@ pub fn build(b: *std.Build) void {
         "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS when xcrun metal is available)",
     ) orelse (target.result.os.tag == .macos);
 
+    // Pure-Zig (std-only, zero libc/Metal) shared C-ABI last-error module (quickdevice + ext).
+    const cabi_error_mod = b.addModule("cabi_error", .{
+        .root_source_file = b.path("packages/quickdevice/src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Leaf format library: `quickformats` (pure std-only; zero dependency on `quicksilver`).
     const qf_mod = b.addModule("quickformats", .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
@@ -131,7 +146,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+        .imports = &.{
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     attachMetal(b, qs_mod, target);
     attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
@@ -189,6 +207,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "cabi_error", .module = cabi_error_mod }},
     });
     qdev_mod.addIncludePath(b.path("packages/quickdevice/src/c"));
     if (target.result.os.tag == .macos) {
@@ -328,6 +347,10 @@ pub fn build(b: *std.Build) void {
     qe_test_step.dependOn(&b.addRunArtifact(qe_tests).step);
     test_step.dependOn(qe_test_step);
 
+    const cabi_error_unit_tests = b.addTest(.{
+        .name = "cabi-error-unit-test",
+        .root_module = cabi_error_mod,
+    });
     const devmatch_unit_tests = b.addTest(.{
         .name = "devmatch-unit-test",
         .root_module = devmatch_mod,
@@ -341,13 +364,17 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickdevice", .module = qdev_mod }},
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     const qdev_tests = b.addTest(.{
         .name = "quickdevice-test",
         .root_module = qdev_test_mod,
     });
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
+    qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
@@ -400,6 +427,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });

@@ -25,6 +25,13 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Pure-Zig (std-only, zero libc/Metal) shared C-ABI last-error module (quickdevice + ext).
+    const cabi_error_mod = b.addModule("cabi_error", .{
+        .root_source_file = b.path("src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Pure-Zig (std-only, zero libc/Metal) unified device matcher module.
     const devmatch_mod = b.addModule("devmatch", .{
         .root_source_file = b.path("src/devmatch.zig"),
@@ -37,6 +44,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "cabi_error", .module = cabi_error_mod }},
     });
     attachMetal(b, qd_mod, target);
 
@@ -95,13 +103,22 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickdevice", .module = qd_mod }},
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qd_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     const suite_tests = b.addTest(.{
         .name = "quickdevice-test",
         .root_module = suite_mod,
     });
     const run_suite_tests = b.addRunArtifact(suite_tests);
+
+    const cabi_error_tests = b.addTest(.{
+        .name = "cabi-error-unit-test",
+        .root_module = cabi_error_mod,
+    });
+    const run_cabi_error_tests = b.addRunArtifact(cabi_error_tests);
 
     const devmatch_tests = b.addTest(.{
         .name = "devmatch-unit-test",
@@ -110,6 +127,7 @@ pub fn build(b: *std.Build) void {
     const run_devmatch_tests = b.addRunArtifact(devmatch_tests);
 
     const test_step = b.step("test", "Run headless CPU unit tests for quickdevice");
+    test_step.dependOn(&run_cabi_error_tests.step);
     test_step.dependOn(&run_devmatch_tests.step);
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_suite_tests.step);

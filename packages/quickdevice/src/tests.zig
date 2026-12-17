@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qd = @import("quickdevice");
+const cabi_error = @import("cabi_error");
 
 const testing = std.testing;
 
@@ -462,9 +463,9 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var summary: qd.c_abi.QsDeviceSummary = .{};
     try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_get_summary(handle, &summary));
     try testing.expectEqual(@as(u32, 40), summary.size);
-    try testing.expectEqual(@as(u8, @intFromEnum(qd.Vendor.apple)), summary.vendor);
-    try testing.expectEqual(@as(u8, @intFromEnum(qd.Arch.arm64)), summary.arch);
-    try testing.expectEqual(@as(u8, @intFromEnum(qd.Os.macos)), summary.os);
+    try testing.expectEqual(@as(u8, @backingInt(qd.Vendor.apple)), summary.vendor);
+    try testing.expectEqual(@as(u8, @backingInt(qd.Arch.arm64)), summary.arch);
+    try testing.expectEqual(@as(u8, @backingInt(qd.Os.macos)), summary.os);
     try testing.expectEqual(@as(u8, 1), summary.unified_memory);
     try testing.expectEqual(@as(u32, 80), summary.gpu_cores);
     try testing.expectEqual(@as(u32, 512), summary.vram_gb);
@@ -549,8 +550,8 @@ test "Q2 schema and missing observations fail closed" {
     var replay = try qd.parseProfileYaml(a, text);
     defer replay.deinit(a);
     for ([_]qd.TargetSpec{
-        .{ .max_vram_gb = 64 }, .{ .min_gpu_cores = 0 }, .{ .unified_memory = false },
-        .{ .endpoint = "*" }, .{ .runtime_abi = "qs-1" }, .{ .min_driver_version = "1" },
+        .{ .max_vram_gb = 64 }, .{ .min_gpu_cores = 0 },    .{ .unified_memory = false },
+        .{ .endpoint = "*" },   .{ .runtime_abi = "qs-1" }, .{ .min_driver_version = "1" },
     }) |spec| {
         try testing.expect(!qd.match(&replay, &spec).matched);
     }
@@ -1379,22 +1380,87 @@ test "devmatch rev 3 unknown field fails closed for every matchable field" {
 
     const Case = struct { field: []const u8, dev: dm.MatchProfile, target: dm.Target };
     const cases = [_]Case{
-        .{ .field = "vendor", .dev = blk: { var d = full_dev; d.vendor = .unknown; break :blk d; }, .target = .{ .vendor = .apple } },
-        .{ .field = "device_id", .dev = blk: { var d = full_dev; d.device_id = ""; break :blk d; }, .target = .{ .device_id = "apple-m5-ultra" } },
-        .{ .field = "chip", .dev = blk: { var d = full_dev; d.chip = ""; break :blk d; }, .target = .{ .chip = "Apple M5 Ultra" } },
-        .{ .field = "gpu_family", .dev = blk: { var d = full_dev; d.gpu_family = ""; break :blk d; }, .target = .{ .gpu_family = "apple10" } },
-        .{ .field = "memory_gb", .dev = blk: { var d = full_dev; d.memory_gb = null; break :blk d; }, .target = .{ .memory_gb = 512 } },
-        .{ .field = "gpu_cores", .dev = blk: { var d = full_dev; d.gpu_cores = null; break :blk d; }, .target = .{ .gpu_cores = 80 } },
-        .{ .field = "cpu_cores", .dev = blk: { var d = full_dev; d.cpu_cores = null; break :blk d; }, .target = .{ .cpu_cores = 32 } },
-        .{ .field = "shared_mem_kb", .dev = blk: { var d = full_dev; d.shared_mem_kb = null; break :blk d; }, .target = .{ .shared_mem_kb = 32 } },
-        .{ .field = "os", .dev = blk: { var d = full_dev; d.os = .unknown; break :blk d; }, .target = .{ .os = .macos } },
-        .{ .field = "arch", .dev = blk: { var d = full_dev; d.arch = .unknown; break :blk d; }, .target = .{ .arch = .arm64 } },
-        .{ .field = "endpoint", .dev = blk: { var d = full_dev; d.endpoint = ""; d.endpoints = &.{}; break :blk d; }, .target = .{ .endpoint = "metal" } },
-        .{ .field = "runtime_abi", .dev = blk: { var d = full_dev; d.runtime_abi = ""; break :blk d; }, .target = .{ .runtime_abi = "qs-1" } },
-        .{ .field = "driver_version", .dev = blk: { var d = full_dev; d.driver_version = ""; break :blk d; }, .target = .{ .driver_version = "Metal 4.1" } },
-        .{ .field = "unified_memory", .dev = blk: { var d = full_dev; d.unified_memory = null; break :blk d; }, .target = .{ .unified_memory = true } },
-        .{ .field = "features", .dev = blk: { var d = full_dev; d.features = &.{}; break :blk d; }, .target = .{ .features = &.{"nax_int8"} } },
-        .{ .field = "tags", .dev = blk: { var d = full_dev; d.tags = &.{}; break :blk d; }, .target = .{ .tags = &.{"workstation"} } },
+        .{ .field = "vendor", .dev = blk: {
+            var d = full_dev;
+            d.vendor = .unknown;
+            break :blk d;
+        }, .target = .{ .vendor = .apple } },
+        .{ .field = "device_id", .dev = blk: {
+            var d = full_dev;
+            d.device_id = "";
+            break :blk d;
+        }, .target = .{ .device_id = "apple-m5-ultra" } },
+        .{ .field = "chip", .dev = blk: {
+            var d = full_dev;
+            d.chip = "";
+            break :blk d;
+        }, .target = .{ .chip = "Apple M5 Ultra" } },
+        .{ .field = "gpu_family", .dev = blk: {
+            var d = full_dev;
+            d.gpu_family = "";
+            break :blk d;
+        }, .target = .{ .gpu_family = "apple10" } },
+        .{ .field = "memory_gb", .dev = blk: {
+            var d = full_dev;
+            d.memory_gb = null;
+            break :blk d;
+        }, .target = .{ .memory_gb = 512 } },
+        .{ .field = "gpu_cores", .dev = blk: {
+            var d = full_dev;
+            d.gpu_cores = null;
+            break :blk d;
+        }, .target = .{ .gpu_cores = 80 } },
+        .{ .field = "cpu_cores", .dev = blk: {
+            var d = full_dev;
+            d.cpu_cores = null;
+            break :blk d;
+        }, .target = .{ .cpu_cores = 32 } },
+        .{ .field = "shared_mem_kb", .dev = blk: {
+            var d = full_dev;
+            d.shared_mem_kb = null;
+            break :blk d;
+        }, .target = .{ .shared_mem_kb = 32 } },
+        .{ .field = "os", .dev = blk: {
+            var d = full_dev;
+            d.os = .unknown;
+            break :blk d;
+        }, .target = .{ .os = .macos } },
+        .{ .field = "arch", .dev = blk: {
+            var d = full_dev;
+            d.arch = .unknown;
+            break :blk d;
+        }, .target = .{ .arch = .arm64 } },
+        .{ .field = "endpoint", .dev = blk: {
+            var d = full_dev;
+            d.endpoint = "";
+            d.endpoints = &.{};
+            break :blk d;
+        }, .target = .{ .endpoint = "metal" } },
+        .{ .field = "runtime_abi", .dev = blk: {
+            var d = full_dev;
+            d.runtime_abi = "";
+            break :blk d;
+        }, .target = .{ .runtime_abi = "qs-1" } },
+        .{ .field = "driver_version", .dev = blk: {
+            var d = full_dev;
+            d.driver_version = "";
+            break :blk d;
+        }, .target = .{ .driver_version = "Metal 4.1" } },
+        .{ .field = "unified_memory", .dev = blk: {
+            var d = full_dev;
+            d.unified_memory = null;
+            break :blk d;
+        }, .target = .{ .unified_memory = true } },
+        .{ .field = "features", .dev = blk: {
+            var d = full_dev;
+            d.features = &.{};
+            break :blk d;
+        }, .target = .{ .features = &.{"nax_int8"} } },
+        .{ .field = "tags", .dev = blk: {
+            var d = full_dev;
+            d.tags = &.{};
+            break :blk d;
+        }, .target = .{ .tags = &.{"workstation"} } },
     };
     for (cases) |c| {
         const res = dm.accepts(&c.dev, &c.target);
@@ -1635,27 +1701,83 @@ fn assignTargetField(t: *qd.devmatch.Target, field: EnumField, val: u1) void {
 fn assignDeviceField(d: *qd.devmatch.MatchProfile, field: EnumField, val: u2) void {
     // 0 = value 0, 1 = value 1, 2 = unknown.
     switch (field) {
-        .vendor => d.vendor = switch (val) { 0 => .apple, 1 => .amd, else => .unknown },
-        .device_id => d.device_id = switch (val) { 0 => "dev-0", 1 => "dev-1", else => "" },
-        .chip => d.chip = switch (val) { 0 => "Apple M5 Ultra", 1 => "Radeon RX 9070", else => "" },
-        .gpu_family => d.gpu_family = switch (val) { 0 => "apple10", 1 => "gfx1201", else => "" },
-        .memory_gb => d.memory_gb = switch (val) { 0 => 16, 1 => 512, else => null },
-        .gpu_cores => d.gpu_cores = switch (val) { 0 => 64, 1 => 80, else => null },
-        .cpu_cores => d.cpu_cores = switch (val) { 0 => 16, 1 => 32, else => null },
-        .shared_mem_kb => d.shared_mem_kb = switch (val) { 0 => 32, 1 => 64, else => null },
-        .os => d.os = switch (val) { 0 => .macos, 1 => .linux, else => .unknown },
-        .arch => d.arch = switch (val) { 0 => .arm64, 1 => .x86_64, else => .unknown },
-        .endpoint => d.endpoint = switch (val) { 0 => "metal", 1 => "rdna4", else => "" },
-        .runtime_abi => d.runtime_abi = switch (val) { 0 => "qs-1", 1 => "qs-2", else => "" },
-        .driver_version => d.driver_version = switch (val) { 0 => "Metal 4.1", 1 => "ROCm 6.10", else => "" },
-        .unified_memory => d.unified_memory = switch (val) { 0 => false, 1 => true, else => null },
+        .vendor => d.vendor = switch (val) {
+            0 => .apple,
+            1 => .amd,
+            else => .unknown,
+        },
+        .device_id => d.device_id = switch (val) {
+            0 => "dev-0",
+            1 => "dev-1",
+            else => "",
+        },
+        .chip => d.chip = switch (val) {
+            0 => "Apple M5 Ultra",
+            1 => "Radeon RX 9070",
+            else => "",
+        },
+        .gpu_family => d.gpu_family = switch (val) {
+            0 => "apple10",
+            1 => "gfx1201",
+            else => "",
+        },
+        .memory_gb => d.memory_gb = switch (val) {
+            0 => 16,
+            1 => 512,
+            else => null,
+        },
+        .gpu_cores => d.gpu_cores = switch (val) {
+            0 => 64,
+            1 => 80,
+            else => null,
+        },
+        .cpu_cores => d.cpu_cores = switch (val) {
+            0 => 16,
+            1 => 32,
+            else => null,
+        },
+        .shared_mem_kb => d.shared_mem_kb = switch (val) {
+            0 => 32,
+            1 => 64,
+            else => null,
+        },
+        .os => d.os = switch (val) {
+            0 => .macos,
+            1 => .linux,
+            else => .unknown,
+        },
+        .arch => d.arch = switch (val) {
+            0 => .arm64,
+            1 => .x86_64,
+            else => .unknown,
+        },
+        .endpoint => d.endpoint = switch (val) {
+            0 => "metal",
+            1 => "rdna4",
+            else => "",
+        },
+        .runtime_abi => d.runtime_abi = switch (val) {
+            0 => "qs-1",
+            1 => "qs-2",
+            else => "",
+        },
+        .driver_version => d.driver_version = switch (val) {
+            0 => "Metal 4.1",
+            1 => "ROCm 6.10",
+            else => "",
+        },
+        .unified_memory => d.unified_memory = switch (val) {
+            0 => false,
+            1 => true,
+            else => null,
+        },
     }
 }
 
 fn pickDistinctFields(rng: std.Random, comptime k: usize) [k]EnumField {
     var all = [_]EnumField{
-        .vendor, .device_id, .chip, .gpu_family, .memory_gb, .gpu_cores, .cpu_cores,
-        .shared_mem_kb, .os, .arch, .endpoint, .runtime_abi, .driver_version, .unified_memory,
+        .vendor,        .device_id, .chip, .gpu_family, .memory_gb,   .gpu_cores,      .cpu_cores,
+        .shared_mem_kb, .os,        .arch, .endpoint,   .runtime_abi, .driver_version, .unified_memory,
     };
     rng.shuffle(EnumField, &all);
     return all[0..k].*;
@@ -1957,4 +2079,350 @@ test "devmatch rev 3 property: sealed forest root-path uniqueness & permutation 
             allow_mask ^= 0x55;
         }
     }
+}
+
+// ── Shared C-ABI Last-Error Contract (Audit + Per-Export Tests) ─────────────
+
+const c_env = struct {
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+};
+
+fn lastErrSlice() []const u8 {
+    return std.mem.span(qd.c_abi.qs_device_last_error());
+}
+
+fn seedStaleError() void {
+    qd.c_abi.Err.set("pre-seeded stale error");
+}
+
+test "c_abi: auditExports enforces cabi_error wrapper on every quickdevice export" {
+    const report = try cabi_error.auditExports(testing.allocator, @embedFile("c_abi.zig"), .{
+        .slot_ident = "Err",
+        .getter_name = "qs_device_last_error",
+        .expected_exports = &qd.c_abi.exported_symbols,
+        .forbid_at_export = true,
+    });
+    try testing.expectEqual(qd.c_abi.exported_symbols.len, report.export_count);
+    try testing.expect(report.getter_found);
+}
+
+test "c_abi last_error: qs_device_last_error reads without clearing and isolates threads" {
+    qd.c_abi.Err.clear();
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    try testing.expect(qd.c_abi.qs_device_load_yaml(null, 0) == null);
+    const first = lastErrSlice();
+    try testing.expect(first.len > 0);
+    // Repeated reads must never clear the error.
+    try testing.expectEqualStrings(first, lastErrSlice());
+
+    // A second thread's calls must not mutate or clear this thread's error.
+    const Worker = struct {
+        fn run() void {
+            std.debug.assert(std.mem.span(qd.c_abi.qs_device_last_error()).len == 0);
+            _ = qd.c_abi.qs_device_has_feature(null, null, 0);
+            std.debug.assert(std.mem.span(qd.c_abi.qs_device_last_error()).len > 0);
+            _ = qd.c_abi.qs_device_abi_version();
+            std.debug.assert(std.mem.span(qd.c_abi.qs_device_last_error()).len == 0);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Worker.run, .{});
+    t.join();
+    try testing.expectEqualStrings(first, lastErrSlice());
+    qd.c_abi.Err.clear();
+}
+
+test "c_abi last_error: qs_device_abi_version clears stale error on entry" {
+    seedStaleError();
+    try testing.expectEqual(qd.c_abi.ABI_VERSION, qd.c_abi.qs_device_abi_version());
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_probe clears on success and sets error on failure" {
+    seedStaleError();
+    const h = qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL | qd.c_abi.PROBE_NO_OVERLAY) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    // Trigger a deterministic overlay failure without calling Metal.
+    const prev_env = std.c.getenv("QUICKDEVICE_FILE");
+    var prev_copy: ?[:0]u8 = null;
+    if (prev_env) |p| prev_copy = try testing.allocator.dupeSentinel(u8, std.mem.span(p), 0);
+    defer {
+        if (prev_copy) |pc| {
+            _ = c_env.setenv("QUICKDEVICE_FILE", pc.ptr, 1);
+            testing.allocator.free(pc);
+        } else {
+            _ = c_env.unsetenv("QUICKDEVICE_FILE");
+        }
+    }
+    try testing.expectEqual(@as(c_int, 0), c_env.setenv("QUICKDEVICE_FILE", ".zig-cache/nonexistent-qd-probe-overlay.yaml", 1));
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_probe") != null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "FileNotFound") != null);
+}
+
+test "c_abi last_error: qs_device_load_yaml clears on success and sets error on every failure" {
+    seedStaleError();
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_load_yaml(null, 10) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_yaml") != null);
+
+    try testing.expect(qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, 0) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty") != null);
+
+    const bad = "schema_version: 999\n";
+    try testing.expect(qd.c_abi.qs_device_load_yaml(bad.ptr, bad.len) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_yaml") != null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty") == null);
+}
+
+test "c_abi last_error: qs_device_load_file clears on success and sets error on every failure" {
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "good.yaml", .data = M5_ULTRA_YAML });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.yaml", .data = "schema_version: 999\n" });
+
+    const good_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/good.yaml", .{&tmp.sub_path}, 0);
+    defer a.free(good_path);
+    const bad_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/bad.yaml", .{&tmp.sub_path}, 0);
+    defer a.free(bad_path);
+    const missing_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/missing.yaml", .{&tmp.sub_path}, 0);
+    defer a.free(missing_path);
+
+    seedStaleError();
+    const h = qd.c_abi.qs_device_load_file(good_path.ptr) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free(h);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_load_file(null) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null path") != null);
+
+    try testing.expect(qd.c_abi.qs_device_load_file("") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty path") != null);
+
+    try testing.expect(qd.c_abi.qs_device_load_file(missing_path.ptr) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "read failed") != null);
+
+    try testing.expect(qd.c_abi.qs_device_load_file(bad_path.ptr) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "parse failed") != null);
+}
+
+test "c_abi last_error: qs_device_free clears stale error on null and valid handles" {
+    seedStaleError();
+    qd.c_abi.qs_device_free(null);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    seedStaleError();
+    qd.c_abi.qs_device_free(h);
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_to_yaml clears on success and sets error on null handle" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    var out_len: usize = 123;
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_to_yaml(null, &out_len) == null);
+    try testing.expectEqual(@as(usize, 0), out_len);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_to_yaml") != null);
+
+    seedStaleError();
+    const s = qd.c_abi.qs_device_to_yaml(h, &out_len) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free_string(s);
+    try testing.expect(out_len > 0);
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_to_json clears on success and sets error on null handle" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    var out_len: usize = 123;
+    seedStaleError();
+    try testing.expect(qd.c_abi.qs_device_to_json(null, &out_len) == null);
+    try testing.expectEqual(@as(usize, 0), out_len);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_to_json") != null);
+
+    seedStaleError();
+    const s = qd.c_abi.qs_device_to_json(h, &out_len) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free_string(s);
+    try testing.expect(out_len > 0);
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_free_string clears stale error on null and valid strings" {
+    seedStaleError();
+    qd.c_abi.qs_device_free_string(null);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+    const s = qd.c_abi.qs_device_to_json(h, null) orelse return error.TestUnexpectedResult;
+    seedStaleError();
+    qd.c_abi.qs_device_free_string(s);
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_has_feature clears on 0/1 and sets error on invalid args" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(null, "bf16", 4));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_feature") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(h, null, 4));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null feature") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(h, "bf16", 0));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty feature") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_feature(h, "bf16", 4));
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_feature(h, "nope", 4));
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_has_endpoint clears on 0/1 and sets error on invalid args" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(null, "metal", 5));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_endpoint") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(h, null, 5));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null endpoint") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(h, "metal", 0));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty endpoint") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(h, "metal", 5));
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_endpoint(h, "cuda", 4));
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_has_tag clears on 0/1 and sets error on invalid args" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(null, "prod", 4));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_tag") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(h, null, 4));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null tag") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(h, "prod", 0));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty tag") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_tag(h, "studio", 6));
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_tag(h, "missing-tag", 11));
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_get_summary clears on success and sets error on invalid args" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    var sum: qd.c_abi.QsDeviceSummary = .{};
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_get_summary(null, &sum));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null handle") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_get_summary(h, null));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null output") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_get_summary(h, &sum));
+    try testing.expectEqualStrings("", lastErrSlice());
+}
+
+test "c_abi last_error: qs_device_match_yaml clears on match/mismatch and sets error on failures" {
+    const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
+        return error.TestUnexpectedResult;
+    };
+    defer qd.c_abi.qs_device_free(h);
+
+    const match_yaml = "vendor: apple\n";
+    const mismatch_yaml = "vendor: nvidia\n";
+    var res: qd.c_abi.QsDeviceMatchResult = .{};
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(null, match_yaml.ptr, match_yaml.len, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null handle") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, null, 1, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null recipe") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, match_yaml.len, null));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null output") != null);
+
+    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, 0, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty recipe") != null);
+
+    const bad_recipe = "min_vram_gb: not-a-number\n";
+    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, bad_recipe.ptr, bad_recipe.len, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, match_yaml.len, &res));
+    try testing.expectEqual(@as(u8, 1), res.matched);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, mismatch_yaml.ptr, mismatch_yaml.len, &res));
+    try testing.expectEqual(@as(u8, 0), res.matched);
+    try testing.expectEqualStrings("", lastErrSlice());
 }
