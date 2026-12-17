@@ -29,6 +29,11 @@ echo "==> [quicklean] Building Lean 4 verification suite ($("$LAKE_BIN" --versio
 "$LAKE_BIN" build
 if [[ -n ${QL_OUTPUT:-} ]]; then
   "$LAKE_BIN" env lean Audit.lean | tee "$QL_OUTPUT/audit.log"
+  if [[ -n ${QL_AUDIT_OUT:-} ]]; then
+    cp "$QL_OUTPUT/audit.log" "$QL_AUDIT_OUT"
+  fi
+elif [[ -n ${QL_AUDIT_OUT:-} ]]; then
+  "$LAKE_BIN" env lean Audit.lean | tee "$QL_AUDIT_OUT"
 else
   "$LAKE_BIN" env lean Audit.lean
 fi

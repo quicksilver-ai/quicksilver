@@ -90,7 +90,18 @@ run_cmd do
                `QuicksilverProofs.SchedulerTrace.vertical_slice_reset_recovery_accepted,
                `QuicksilverProofs.SchedulerTrace.vertical_slice_overflow_rejected,
                `QuicksilverProofs.SchedulerTrace.vertical_slice_double_commit_rejected,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_stale_ticket_rejected]
+               `QuicksilverProofs.SchedulerTrace.vertical_slice_stale_ticket_rejected,
+               `QuicksilverProofs.AbiContract.abi_managed_payload_equiv,
+               `QuicksilverProofs.AbiContract.managed_init_inv,
+               `QuicksilverProofs.AbiContract.managed_step_preserves_inv,
+               `QuicksilverProofs.AbiContract.managed_replay_preserves_inv,
+               `QuicksilverProofs.AbiContract.managed_no_double_free,
+               `QuicksilverProofs.AbiContract.managed_no_use_after_free,
+               `QuicksilverProofs.AbiContract.managed_dtor_once_at_zero,
+               `QuicksilverProofs.AbiContract.managed_smoke_trace_accepted,
+               `QuicksilverProofs.AbiContract.managed_double_release_rejected,
+               `QuicksilverProofs.AbiContract.managed_read_after_free_rejected,
+               `QuicksilverProofs.AbiContract.managed_leaked_trace_not_terminal]
   if (← IO.getEnv "QL_INPUT").isSome && (← IO.getEnv "MLX_SRC").getD "" != "" then
     required := `QuicksilverProofs.MathOrder.stock_rms_order :: required
   for name in required do
@@ -108,4 +119,11 @@ run_cmd do
       for ax in ← collectAxioms name do
         unless allowed.contains ax do throwError "{name} depends on forbidden axiom {ax}"
   if count == 0 then throwError "empty proof audit"
+  let pairedAbi : List (String × Name) := [
+    ("mlx_array_new_data_managed_payload", `QuicksilverProofs.AbiContract.abi_managed_payload_equiv)
+  ]
+  for (sym, thm) in pairedAbi do
+    unless (env.find? thm).any (fun c => c.isTheorem) do
+      throwError "missing paired ABI theorem {thm}"
+    IO.println s!"QUICKLEAN_PAIRED {sym} abi {thm}"
   logInfo m!"Audited {count} declarations in QuicksilverProofs"

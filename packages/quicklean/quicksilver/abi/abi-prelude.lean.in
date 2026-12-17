@@ -1,0 +1,23 @@
+namespace QuicksilverProofs.AbiContract
+
+inductive CallConv where
+  | c
+  | other
+  deriving Repr, DecidableEq
+
+inductive AbiType where
+  | void
+  | bool
+  | int (bits : Nat) (signed : Bool)
+  | float (bits : Nat)
+  | named (tag : String)
+  | ptr (isConst : Bool) (nullable : Bool) (many : Bool) (pointee : AbiType)
+  | fnPtr (nullable : Bool) (cc : CallConv) (ret : AbiType) (params : List AbiType)
+  deriving Repr
+
+structure AbiSig where
+  name : String
+  cc : CallConv
+  ret : AbiType
+  params : List AbiType
+  deriving Repr

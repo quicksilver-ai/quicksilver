@@ -18,5 +18,6 @@ import QuicksilverProofs.Protocols
 import QuicksilverProofs.SchedulerProtocol
 import QuicksilverProofs.SchedulerTrace
 import QuicksilverProofs.MathOrder
+import QuicksilverProofs.AbiContract
 
 import QuicksilverProofs.Quickpack

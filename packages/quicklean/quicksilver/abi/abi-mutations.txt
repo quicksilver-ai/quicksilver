@@ -1,0 +1,6 @@
+c|void (*dtor)(void*)|int (*dtor)(void*)|abi_managed_payload_equiv
+c|const int* shape|int* shape|abi_managed_payload_equiv
+zig|shape: ?[*]const c_int|shape: ?[*]c_int|abi_managed_payload_equiv
+zig|dtor: ?*const fn (?*anyopaque) callconv(.c) void|dtor: ?*const fn (?*anyopaque) callconv(.c) c_int|abi_managed_payload_equiv
+zig|dtor: ?*const fn (?*anyopaque) callconv(.c) void|dtor: ?*const fn (?*anyopaque) void|abi_managed_payload_equiv
+zig|data: ?*anyopaque|data: *anyopaque|abi_managed_payload_equiv

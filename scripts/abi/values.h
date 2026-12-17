@@ -1,6 +1,8 @@
 #pragma once
 #include <mlx/c/mlx.h>
 #include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include <string.h>
 #include <stdint.h>
@@ -68,6 +70,13 @@ static void value_checks(void) {
     int destroyed=0;
     mlx_array raw=mlx_array_new_data_managed(&destroyed,(int[]){1},1,MLX_INT32,released);
     assert(raw.ctx && destroyed==0 && mlx_array_free(raw)==0 && destroyed==1);
+    const char *trace_path = getenv("QS_ABI_TRACE");
+    FILE *trace = NULL;
+    if (trace_path && trace_path[0]) {
+        trace = fopen(trace_path, "w");
+        assert(trace != NULL);
+        fprintf(trace, "op\thandle\tsrc\tdtor_calls\n");
+    }
     int calls = 0;
     float data[] = {2.5f, 8.f};
     int shape[] = {2};
@@ -75,10 +84,18 @@ static void value_checks(void) {
         data, shape, 1, MLX_FLOAT32, &calls, released);
     assert(a.ctx && mlx_array_size(a) == 2 && mlx_array_ndim(a) == 1 && mlx_array_shape(a)[0] == 2);
     assert(mlx_array_nbytes(a) == sizeof data);
+    if (trace) fprintf(trace, "create\t1\t0\t%d\n", calls);
     mlx_array b = mlx_array_new();
     assert(mlx_array_set(&b, a) == 0);
+    if (trace) fprintf(trace, "retain\t2\t1\t%d\n", calls);
     assert(mlx_array_free(a) == 0 && calls == 0);
+    if (trace) fprintf(trace, "release\t1\t0\t%d\n", calls);
     assert(mlx_array_data_float32(b)[1] == 8.f);
+    if (trace) fprintf(trace, "read\t2\t0\t%d\n", calls);
     assert(mlx_array_free(b) == 0 && calls == 1);
+    if (trace) {
+        fprintf(trace, "release\t2\t0\t%d\n", calls);
+        assert(fclose(trace) == 0);
+    }
 
 }

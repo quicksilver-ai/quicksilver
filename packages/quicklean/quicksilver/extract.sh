@@ -39,6 +39,11 @@ for file in GeneratedAlias.lean GeneratedMathOrder.lean; do
     fi
 done
 echo "Zig and Metal AST extraction passed"
+if [[ -n ${MLX_C_SRC:-} ]]; then
+    bash abi/extract-abi.sh "$mode"
+elif [[ "$mode" == --test ]]; then
+    echo "Skipping C/Zig ABI extraction (set MLX_C_SRC)" >&2
+fi
 [[ "$mode" == --test ]] || exit 0
 
 lake=${LAKE_BIN:-$(command -v lake || echo "$HOME/.elan/bin/lake")}

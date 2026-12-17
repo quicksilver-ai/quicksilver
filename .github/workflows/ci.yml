@@ -170,6 +170,6 @@ jobs:
           cp -R packages/quicklean/plugins "$isolated/"
           (cd "$isolated" && ruby plugins/test.rb)
           bash packages/quicklean/coverage/test.sh
-          MLX_C_SRC="$RUNNER_TEMP/mlx-c" QWEN4_PLUGIN_SRC="$RUNNER_TEMP/qwen4-plugin" QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quicklean/quicksilver/abi/generate-coverage.sh --check
-          ./zig-out/bin/qpk run quicklean
+          MLX_C_SRC="$RUNNER_TEMP/mlx-c" QL_AUDIT_OUT="$RUNNER_TEMP/audit.log" ./zig-out/bin/qpk run quicklean
+          QL_AUDIT_LOG="$RUNNER_TEMP/audit.log" MLX_C_SRC="$RUNNER_TEMP/mlx-c" QWEN4_PLUGIN_SRC="$RUNNER_TEMP/qwen4-plugin" QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quicklean/quicksilver/abi/generate-coverage.sh --check
           ./zig-out/bin/qpk verify

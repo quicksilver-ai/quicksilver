@@ -10,7 +10,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 clang -std=c11 -Wall -Werror -I"$headers" scripts/mlx-abi-smoke.c \
   -Lzig-out/lib -lquicksilver -Wl,-rpath,"$PWD/zig-out/lib" -o "$tmp/smoke"
-"$tmp/smoke"
+QS_ABI_TRACE="$tmp/managed-trace.tsv" "$tmp/smoke"
+diff -u packages/quicklean/quicksilver/fixtures/abi-managed-payload-trace.tsv "$tmp/managed-trace.tsv"
 echo 'C consumer passed'
 clang -std=c11 -I"$headers" -Xclang -ast-dump=json -fsyntax-only scripts/mlx-abi-smoke.c > "$tmp/ast"
 nm -gU zig-out/lib/libquicksilver.dylib > "$tmp/nm"
