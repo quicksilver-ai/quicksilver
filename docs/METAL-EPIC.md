@@ -112,7 +112,7 @@ flowchart LR
 
 ## 2. Verified Technical Foundation (From Codebase Scout)
 
-Every ABI requirement has been verified against the live `CommunityServe/plugins` + `mlx-serve` + `turbonax` codebases:
+Every ABI requirement below is a source-reading observation against the `CommunityServe/plugins` + `mlx-serve` + `turbonax` codebases, narrowed as unverified (`device: unverified, no GPU runner`) until device tests run in CI:
 
 1. **Zig `0.17.1` + Objective-C ARC + Metal in CI (`macos-26`)**:
    - Proven precedent in `plugins/turboexl3_glm53f/build.zig:40-44`: compiles `.m` with `-O2 -fobjc-arc -Wall -Wextra` + `linkFramework("Metal", .{})` + `linkFramework("Foundation", .{})`.
@@ -195,7 +195,7 @@ Every ABI requirement has been verified against the live `CommunityServe/plugins
   - Uses `HostGpu.event_metal` (`MTLSharedEvent`) on stock `mlx-serve` for zero-CPU-stall boundary handoff with tokenizer/sampler, and preserves our pipelined `N -> N+1` round overlap (drafting/verifying in 1 continuous CB with zero CPU drain bubbles!).
 - **Acceptance Gate (Remote `qualification-host-1`, 100% Stock Unpatched `mlx-serve`)**:
   - Logit comparison target on 257-token & 8,192-token prompt dumps (`identical=yes` across repeats), narrowed/unverified (`device: unverified, no GPU runner`).
-  - **Bit-for-bit identical greedy decode `text_sha256`** vs `#1785` across `p01/p14/p21`, `simple_web`, Hard TUI, and Website.
+  - Greedy decode `text_sha256` comparison target vs `#1785` across `p01/p14/p21`, `simple_web`, Hard TUI, and Website, narrowed/unverified (`device: unverified, no GPU runner`).
   - **Live Speed Parity / Win on Stock `mlx-serve`**:
     - `B=64` Website: **`>= 5,049 tok/s`**
     - `B=64` Hard TUI: **`>= 3,140 tok/s`**

@@ -10,7 +10,7 @@ model theorems: M (not code)
 device: unverified, no GPU runner
 ```
 
-- `N` is generated on each run by `.github/workflows/verdict.yml` via `packages/quicklean/plugins/generators/collect.rb` and folded into `verdict-ledger.json`. Zero code obligations are recorded `proved` until node accounting lands (VL-C1, #242).
+- `N` is not generated yet (#239): `.github/workflows/verdict.yml` folds the generated obligation set into `verdict-ledger.json` on each run once the generators land. Zero code obligations are recorded `proved` until node accounting lands (VL-C1, #242).
 - `M` is derived from the Lean environment once `@[model]` attributes land (VL-B, #241). The hand-written model families below are narrowed models, not code proofs.
 - There is no GPU CI runner. Device checks listed in historical sections are withdrawn as gate evidence; missing device evidence is `unverified`, never a pass.
 
@@ -66,7 +66,7 @@ dispatch equivalence nor reduction order follows from this comparison.
 
 ### Narrowed models and withdrawn device claims
 
-The following Lean modules are narrowed hand-written models, not code proofs (rows L30, L31, L34–L38, L57 in #239): `BarrierSoundness`, `MlxVersion`, `HomologousKernels`, `Layout`, `MatmulDispatch`, `QmmDispatch`, `SdpaDispatch`, and `KvLedger` (not on main). A source change can leave the model compiling while the code changes, so these theorems are withdrawn as gate evidence until they are re-proved against whole-unit generated terms. The device-check column below and the differential results in the next section are withdrawn as gate evidence because there is no GPU CI runner (rows C08, C09, C13, C16, C32, C33, C35, C45, X08, X25, R28 in #239): `device: unverified, no GPU runner`. The rows remain as qualification targets, not passes.
+The following Lean modules are narrowed hand-written models, not code proofs (rows L30, L31, L34–L38, L57 in #239): `BarrierSoundness`, `MlxVersion`, `HomologousKernels`, `Layout`, `MatmulDispatch`, `QmmDispatch`, `SdpaDispatch`, and `KvLedger` (not on main). A source change can leave the model compiling while the code changes, so these theorems are withdrawn as gate evidence until they are re-proved against whole-unit generated terms. The device-check column below and the differential results in the next section are withdrawn as gate evidence because there is no GPU CI runner (rows C08, C09, C13, C16, C32, C33, C35, C45, X08, X25 in #239): `device: unverified, no GPU runner`. The rows remain as qualification targets, not passes. Row R28 separately limits `qpk scan`: it is a heuristic text and pattern scanner, not a completeness guarantee, and exit 0 is not a security verdict.
 
 | Native paths | Lean evidence | Qualification target (device: unverified, no GPU runner; withdrawn as gate evidence) |
 |---|---|---|
