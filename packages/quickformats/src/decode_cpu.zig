@@ -76,14 +76,17 @@ pub const WeightPlan = struct {
         for (try self.unpack(row, scratch), dst) |v, *b| b.* = float_fp8.f32ToBf16(v);
     }
 
-    /// Symmetric groups with zero point 0 and nearest-even codes in [-127,127].
+    /// Symmetric groups (`group_size > 0`) or per-row (`group_size == 0`, 1 scale)
+    /// with zero point 0 and nearest-even codes in [-127,127].
     pub fn int8(self: WeightPlan, row: usize, dst: []i8, group_size: usize, scales: []f32, scratch: []f32) !void {
-        if (dst.len != self.width or group_size == 0 or scales.len != (self.width - 1) / group_size + 1) return error.InvalidShape;
+        const eff_group: usize = if (group_size == 0) self.width else group_size;
+        const expected_scales = (self.width - 1) / eff_group + 1;
+        if (dst.len != self.width or scales.len != expected_scales) return error.InvalidShape;
         const values = try self.unpack(row, scratch);
         for (values) |v| if (!std.math.isFinite(v)) return error.NonFinite;
         for (scales, 0..) |*scale, g| {
-            const start = g * group_size;
-            const group = values[start..][0..@min(group_size, self.width - start)];
+            const start = g * eff_group;
+            const group = values[start..][0..@min(eff_group, self.width - start)];
             var peak: f32 = 0;
             for (group) |v| peak = @max(peak, @abs(v));
             scale.* = if (peak == 0) 1 else @max(peak / 127, std.math.floatTrueMin(f32));

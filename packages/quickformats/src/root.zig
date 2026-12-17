@@ -11,6 +11,10 @@
 //! - `containers/manifest`: per-tensor override manifests and `ple_ngram_table.json`
 //! - `codecs`: Canonical scalar BF16/FP8/FP6/FP4 helpers, all 27 CPU reference block/row codecs, and scalar grids
 //! - `decode_cpu`: Borrowed weight row decoder to BF16 and symmetric grouped INT8
+//! - `descriptor`: Backend-neutral `WeightDescriptor`, `ExpertCollectionDescriptor`, `Encoding`, and `Diagnostic`
+//! - `contract`: Backend-neutral decode contract and `resolveExecutionPlan`
+//! - `detect`: Mixed-format per-tensor detection across GGUF and single/sharded Safetensors
+//! - `collections`: MoE routed expert-collection grouping and intra-collection uniformity validation
 
 pub const registry = @import("registry.zig");
 pub const hadamard = @import("transforms/hadamard.zig");
@@ -20,6 +24,10 @@ pub const config_json = @import("containers/config_json.zig");
 pub const manifest = @import("containers/manifest.zig");
 pub const codecs = @import("codecs/root.zig");
 pub const decode_cpu = @import("decode_cpu.zig");
+pub const descriptor = @import("descriptor.zig");
+pub const contract = @import("contract.zig");
+pub const detect = @import("detect.zig");
+pub const collections = @import("collections.zig");
 pub const grid = codecs.grid;
 
 pub const containers = struct {
@@ -146,3 +154,46 @@ pub const quantizeRow = codecs.row_codec.quantizeRow;
 pub const dequantizeRow = codecs.row_codec.dequantizeRow;
 pub const repackRowWithScratch = codecs.row_codec.repackRowWithScratch;
 pub const WeightPlan = decode_cpu.WeightPlan;
+
+pub const Diagnostic = descriptor.Diagnostic;
+pub const FormatId = descriptor.FormatId;
+pub const StorageLayout = descriptor.StorageLayout;
+pub const Orientation = descriptor.Orientation;
+pub const ScaleLayout = descriptor.ScaleLayout;
+pub const ScalarDType = descriptor.ScalarDType;
+pub const ZeroPointKind = descriptor.ZeroPointKind;
+pub const TransformKind = descriptor.TransformKind;
+pub const PackOrder = descriptor.PackOrder;
+pub const AuxRole = descriptor.AuxRole;
+pub const ScaleContract = descriptor.ScaleContract;
+pub const Encoding = descriptor.Encoding;
+pub const TensorSliceRef = descriptor.TensorSliceRef;
+pub const StorageRefs = descriptor.StorageRefs;
+pub const Int8Policy = descriptor.Int8Policy;
+pub const WeightDescriptor = descriptor.WeightDescriptor;
+pub const ExpertCollectionStorage = descriptor.ExpertCollectionStorage;
+pub const ExpertCollectionDescriptor = descriptor.ExpertCollectionDescriptor;
+
+pub const BackendKind = contract.BackendKind;
+pub const OpKind = contract.OpKind;
+pub const MathOrder = contract.MathOrder;
+pub const OutputPolicy = contract.OutputPolicy;
+pub const MathPolicy = contract.MathPolicy;
+pub const DecodeForm = contract.DecodeForm;
+pub const DirectKernelKind = contract.DirectKernelKind;
+pub const DecodePlan = contract.DecodePlan;
+pub const ExecutionPlan = contract.ExecutionPlan;
+pub const CapabilitySet = contract.CapabilitySet;
+pub const resolveExecutionPlan = contract.resolveExecutionPlan;
+pub const isValidInt8GroupSize = contract.isValidInt8GroupSize;
+pub const int8ScalesPerRow = contract.int8ScalesPerRow;
+
+pub const ShardView = detect.ShardView;
+pub const DetectTensorResult = detect.DetectTensorResult;
+pub const DetectCheckpointResult = detect.DetectCheckpointResult;
+pub const detectGgufTensor = detect.detectGgufTensor;
+pub const detectGguf = detect.detectGguf;
+pub const detectSafetensors = detect.detectSafetensors;
+
+pub const GroupCollectionsResult = collections.GroupCollectionsResult;
+pub const groupExpertCollections = collections.groupExpertCollections;

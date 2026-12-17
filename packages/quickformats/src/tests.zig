@@ -288,4 +288,443 @@ test "quickformats.decode_cpu: detect GGUF Q4_0 and raw dtype tags" {
     try st.bf16(1, out[0..2], &scratch);
     try std.testing.expectEqualSlices(u16, &.{ 0x3f80, 0x4000 }, out[0..2]);
     try std.testing.expectError(error.AmbiguousFormat, qf.WeightPlan.fromDTypeTag("U8", 2, &.{ 1, 2 }));
+
+    // Per-row symmetric INT8 (`group_size == 0`, 1 scale).
+    const row_vals = [_]f32{ 127.0, -63.5, 0.0, 0.5 };
+    const row_plan = try qf.WeightPlan.init(.f32_le, 4, std.mem.sliceAsBytes(&row_vals));
+    var r_codes: [4]i8 = undefined;
+    var r_scales: [1]f32 = undefined;
+    try row_plan.int8(0, &r_codes, 0, &r_scales, scratch[0..4]);
+    try std.testing.expectEqual(@as(f32, 1.0), r_scales[0]);
+    try std.testing.expectEqualSlices(i8, &.{ 127, -64, 0, 0 }, &r_codes);
+}
+
+test "quickformats.contract: ExecutionPlan, rotated INT8 guard, zero-copy INT8, and precision-sensitive guard" {
+    const base_ref: qf.TensorSliceRef = .{
+        .name = "w",
+        .byte_offset = 0,
+        .byte_len = 64 * 128,
+        .storage_dtype = .int8,
+        .storage_shape = .{ 64, 128, 0, 0, 0, 0, 0, 0 },
+        .storage_ndim = 2,
+    };
+    const scale_ref: qf.TensorSliceRef = .{
+        .name = "w.scales",
+        .byte_offset = 64 * 128,
+        .byte_len = 64 * 4,
+        .storage_dtype = .float32,
+        .storage_shape = .{ 64, 0, 0, 0, 0, 0, 0, 0 },
+        .storage_ndim = 1,
+    };
+    const refs: qf.StorageRefs = .{ .data = base_ref, .scales = scale_ref };
+
+    // 1. Exact unrotated symmetric INT8 matches zero-copy passthrough.
+    const sym_int8: qf.WeightDescriptor = .{
+        .name = "layer.0.proj.weight",
+        .encoding = .{
+            .format = .int8_sym,
+            .storage_layout = .split_companion,
+            .orientation = .row_major_nk,
+            .group_axis = 1,
+            .group_size = 0,
+            .scale_contract = .{ .layout = .per_row, .dtype = .f32, .symmetric = true, .axis = 1, .group_size = 0 },
+            .transform = .none,
+        },
+        .logical_shape = .{ 64, 128, 0, 0, 0, 0, 0, 0 },
+        .logical_ndim = 2,
+        .storage_refs = refs,
+        .total_bytes = refs.totalBytes(),
+    };
+    try std.testing.expect(sym_int8.validate() == null);
+    try std.testing.expect(sym_int8.isExactInt8Match(.{ .group_size = 0 }));
+    try std.testing.expect(!sym_int8.isExactInt8Match(.{ .group_size = 64 }));
+    try std.testing.expectEqual(@as(?u64, 64), sym_int8.outputWidth());
+    try std.testing.expectEqual(@as(?u64, 128), sym_int8.inFeatures());
+
+    var metal_caps = qf.CapabilitySet.forBackend(.metal);
+    metal_caps.supports_scaled_int8_sym = true;
+    const plan_direct = qf.resolveExecutionPlan(sym_int8, .metal, .linear, .{
+        .output_policy = .require_int8_sym,
+        .int8_policy = .{ .group_size = 0 },
+    }, metal_caps);
+    try std.testing.expectEqual(qf.ExecutionPlan{ .direct_packed = .scaled_int8_sym }, plan_direct);
+
+    // Without direct INT8 kernel, exact INT8 match still marks zero_copy_passthrough = true.
+    const plan_zc = qf.resolveExecutionPlan(sym_int8, .metal, .linear, .{
+        .output_policy = .require_int8_sym,
+        .int8_policy = .{ .group_size = 0 },
+    }, qf.CapabilitySet.forBackend(.metal));
+    try std.testing.expect(plan_zc == .decoded_int8 and plan_zc.decoded_int8.zero_copy_passthrough);
+
+    // 2. Rotated HINT8 MUST NEVER route to direct generic scaled_int8_sym!
+    const hint8: qf.WeightDescriptor = .{
+        .name = "layer.0.hint.weight",
+        .encoding = .{
+            .format = .hint8_h256,
+            .storage_layout = .split_companion,
+            .orientation = .row_major_nk,
+            .group_axis = 1,
+            .group_size = 256,
+            .scale_contract = .{ .layout = .per_group, .dtype = .f32, .symmetric = true, .axis = 1, .group_size = 256 },
+            .transform = .wht256,
+        },
+        .logical_shape = .{ 64, 256, 0, 0, 0, 0, 0, 0 },
+        .logical_ndim = 2,
+        .storage_refs = refs,
+        .total_bytes = refs.totalBytes(),
+    };
+    const plan_hint = qf.resolveExecutionPlan(hint8, .metal, .linear, .{ .output_policy = .prefer_direct_packed }, metal_caps);
+    try std.testing.expect(plan_hint == .decoded_bf16);
+
+    // 3. Precision-sensitive tensor refuses silent INT8 requantization.
+    var router_bf16 = sym_int8;
+    router_bf16.name = "model.layers.0.mlp.gate.weight";
+    router_bf16.encoding = .{ .format = .bf16, .storage_layout = .dense, .precision_sensitive = true };
+    router_bf16.storage_refs = .{ .data = .{
+        .name = "model.layers.0.mlp.gate.weight",
+        .byte_offset = 0,
+        .byte_len = 64 * 128 * 2,
+        .storage_dtype = .bfloat16,
+        .storage_shape = .{ 64, 128, 0, 0, 0, 0, 0, 0 },
+        .storage_ndim = 2,
+    } };
+    router_bf16.total_bytes = router_bf16.storage_refs.totalBytes();
+    const plan_sens = qf.resolveExecutionPlan(router_bf16, .metal, .linear, .{
+        .output_policy = .require_int8_sym,
+        .int8_policy = .{ .group_size = 64, .allow_precision_sensitive = false },
+    }, metal_caps);
+    try std.testing.expect(plan_sens == .unsupported);
+    try std.testing.expectEqualStrings("encoding.precision_sensitive", plan_sens.unsupported.field);
+
+    // 4. Unsupported math_order fails loudly with diagnostic.
+    const plan_rdna = qf.resolveExecutionPlan(router_bf16, .rdna4_hsa, .linear, .{
+        .math_order = .mlx,
+    }, qf.CapabilitySet.forBackend(.rdna4_hsa));
+    try std.testing.expect(plan_rdna == .unsupported);
+    try std.testing.expectEqualStrings("math_policy.math_order", plan_rdna.unsupported.field);
+}
+
+test "quickformats.detect: GGUF mixed formats, logical [N, K] shape, and unsupported type diagnostic" {
+    const a = std.testing.allocator;
+    var gw = qf.GgufWriter.init(a);
+    defer gw.deinit();
+
+    var norm_bytes: [128]u8 = @splat(0);
+    var q4k_bytes: [4 * 144]u8 = @splat(0);
+    var q41_bytes: [20]u8 = @splat(0);
+    try gw.addTensor(.{ .name = "blk.0.attn_norm.weight", .dims = &.{32}, .ggml_type = .f32, .data = &norm_bytes });
+    try gw.addTensor(.{ .name = "blk.0.attn_q.weight", .dims = &.{ 256, 4 }, .ggml_type = .q4_k, .data = &q4k_bytes });
+    try gw.addTensor(.{ .name = "blk.0.legacy.weight", .dims = &.{ 32, 1 }, .ggml_type = .q4_1, .data = &q41_bytes });
+
+    const raw = try gw.toBytes(a);
+    defer a.free(raw);
+    var gf = try qf.GgufFile.parseBuffer(a, raw);
+    defer gf.deinit();
+
+    var res = try qf.detectGguf(a, &gf);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 2), res.weights.len);
+    try std.testing.expectEqual(@as(usize, 1), res.diagnostics.len);
+    try std.testing.expectEqualStrings("blk.0.legacy.weight", res.diagnostics[0].tensor_name);
+    try std.testing.expectEqualStrings("ggml_type", res.diagnostics[0].field);
+
+    // Check logical [N, K] conversion for blk.0.attn_q.weight (GGUF dims {256, 4} -> logical [4, 256]).
+    var found_q = false;
+    for (res.weights) |w| {
+        if (std.mem.eql(u8, w.name, "blk.0.attn_q.weight")) {
+            found_q = true;
+            try std.testing.expectEqual(qf.FormatId.gguf_q4_k, w.encoding.format);
+            try std.testing.expectEqual([2]u64{ 4, 256 }, w.logicalShape2D().?);
+            try std.testing.expect(!w.encoding.precision_sensitive);
+        } else if (std.mem.eql(u8, w.name, "blk.0.attn_norm.weight")) {
+            try std.testing.expectEqual(qf.FormatId.f32, w.encoding.format);
+            try std.testing.expect(w.encoding.precision_sensitive);
+        }
+    }
+    try std.testing.expect(found_q);
+}
+
+test "quickformats.detect: sharded Safetensors mixed MLX overrides, cross-shard companions, no-guessing, and manifest anti-contradiction" {
+    const a = std.testing.allocator;
+
+    // Shard 0: primary weights (mixed MLX Q4, MLX Q8 override, dense BF16 unquantized override, raw ambiguous U8).
+    const hdr0_json =
+        \\{
+        \\  "model.layers.0.attn.q_proj.weight": {"dtype":"U32","shape":[4,16],"data_offsets":[0,256]},
+        \\  "model.layers.0.mlp.down_proj.weight": {"dtype":"U32","shape":[4,32],"data_offsets":[256,768]},
+        \\  "model.layers.0.mlp.gate.weight": {"dtype":"BF16","shape":[8,128],"data_offsets":[768,2816]},
+        \\  "model.layers.0.input_layernorm.weight": {"dtype":"BF16","shape":[128],"data_offsets":[2816,3072]}
+        \\}
+    ;
+    // Shard 1: cross-shard .scales and .biases companions.
+    const hdr1_json =
+        \\{
+        \\  "model.layers.0.attn.q_proj.scales": {"dtype":"BF16","shape":[4,2],"data_offsets":[0,16]},
+        \\  "model.layers.0.attn.q_proj.biases": {"dtype":"BF16","shape":[4,2],"data_offsets":[16,32]},
+        \\  "model.layers.0.mlp.down_proj.scales": {"dtype":"BF16","shape":[4,2],"data_offsets":[32,48]},
+        \\  "model.layers.0.mlp.down_proj.biases": {"dtype":"BF16","shape":[4,2],"data_offsets":[48,64]}
+        \\}
+    ;
+    var h0 = try qf.parseHeaderJson(a, hdr0_json, 4096);
+    defer h0.deinit();
+    var h1 = try qf.parseHeaderJson(a, hdr1_json, 4096);
+    defer h1.deinit();
+
+    const cfg_json =
+        \\{
+        \\  "quantization": {
+        \\    "bits": 4,
+        \\    "group_size": 64,
+        \\    "mode": "affine",
+        \\    "model.layers.0.mlp.down_proj": {"bits": 8, "group_size": 64},
+        \\    "model.layers.0.mlp.gate": false
+        \\  }
+        \\}
+    ;
+    var cfg = try qf.config_json.Config.parse(a, cfg_json);
+    defer cfg.deinit();
+
+    const shards = [_]qf.ShardView{
+        .{ .shard_idx = 0, .header = &h0 },
+        .{ .shard_idx = 1, .header = &h1 },
+    };
+    var res = try qf.detectSafetensors(a, &shards, &cfg, null);
+    defer res.deinit();
+    try std.testing.expect(res.isOk());
+    try std.testing.expectEqual(@as(usize, 4), res.weights.len);
+
+    for (res.weights) |w| {
+        if (std.mem.eql(u8, w.name, "model.layers.0.attn.q_proj.weight")) {
+            try std.testing.expectEqual(qf.FormatId.mlx_q4_g64, w.encoding.format);
+            try std.testing.expectEqual([2]u64{ 4, 128 }, w.logicalShape2D().?);
+            try std.testing.expectEqual(@as(u32, 1), w.storage_refs.scales.?.shard_idx);
+            try std.testing.expectEqual(@as(u32, 1), w.storage_refs.biases_or_zeros.?.shard_idx);
+            try std.testing.expectEqual(@as(u64, 256 + 16 + 16), w.total_bytes);
+        } else if (std.mem.eql(u8, w.name, "model.layers.0.mlp.down_proj.weight")) {
+            try std.testing.expectEqual(qf.FormatId.mlx_q8_g64, w.encoding.format);
+            try std.testing.expectEqual([2]u64{ 4, 128 }, w.logicalShape2D().?);
+        } else if (std.mem.eql(u8, w.name, "model.layers.0.mlp.gate.weight")) {
+            try std.testing.expectEqual(qf.FormatId.bf16, w.encoding.format);
+            try std.testing.expect(w.encoding.precision_sensitive);
+        }
+    }
+
+    // Strict no-guessing: raw U8 / I8 without config or manifest MUST fail closed.
+    const amb_json =
+        \\{
+        \\  "mystery.weight": {"dtype":"U8","shape":[4,64],"data_offsets":[0,256]},
+        \\  "i8_no_meta.weight": {"dtype":"I8","shape":[4,64],"data_offsets":[256,512]},
+        \\  "i8_no_meta.scales": {"dtype":"F32","shape":[4],"data_offsets":[512,528]}
+        \\}
+    ;
+    var h_amb = try qf.parseHeaderJson(a, amb_json, 1024);
+    defer h_amb.deinit();
+    var res_amb = try qf.detectSafetensors(a, &.{.{ .shard_idx = 0, .header = &h_amb }}, null, null);
+    defer res_amb.deinit();
+    try std.testing.expect(!res_amb.isOk());
+    try std.testing.expectEqual(@as(usize, 2), res_amb.diagnostics.len);
+
+    // Valid manifest resolves exact symmetric INT8 (zero-copy eligible) + contradictory manifest fails!
+    const ok_manifest_json =
+        \\{
+        \\  "version": 1,
+        \\  "tensors": {
+        \\    "i8_no_meta.weight": {"format":"int8_sym","group_size":0,"scales":"i8_no_meta.scales"}
+        \\  }
+        \\}
+    ;
+    var om_ok = try qf.manifest.parseOverrides(a, ok_manifest_json);
+    defer om_ok.deinit();
+    var res_ok = try qf.detectSafetensors(a, &.{.{ .shard_idx = 0, .header = &h_amb }}, null, &om_ok);
+    defer res_ok.deinit();
+    try std.testing.expectEqual(@as(usize, 1), res_ok.weights.len);
+    try std.testing.expect(res_ok.weights[0].isExactInt8Match(.{ .group_size = 0 }));
+
+    // Contradictory manifest: claims bf16 on I8 tensor AND wrong scale count -> must fail with diagnostics.
+    const bad_manifest_json =
+        \\{
+        \\  "version": 1,
+        \\  "tensors": {
+        \\    "mystery.weight": {"format":"bf16","storage":"raw_dense"},
+        \\    "i8_no_meta.weight": {"format":"int8_sym","group_size":32,"scales":"i8_no_meta.scales"}
+        \\  }
+        \\}
+    ;
+    var om_bad = try qf.manifest.parseOverrides(a, bad_manifest_json);
+    defer om_bad.deinit();
+    var res_bad = try qf.detectSafetensors(a, &.{.{ .shard_idx = 0, .header = &h_amb }}, null, &om_bad);
+    defer res_bad.deinit();
+    try std.testing.expect(!res_bad.isOk());
+    try std.testing.expectEqual(@as(usize, 2), res_bad.diagnostics.len);
+}
+
+test "quickformats.collections: stacked & per-expert grouping, shared-expert separation, cross-collection mixing, and mismatch diagnostics" {
+    const a = std.testing.allocator;
+
+    const makeWeight = struct {
+        fn build(name: []const u8, fmt: qf.FormatId, shape: []const u64, group_size: u32) qf.WeightDescriptor {
+            var s: [qf.descriptor.MAX_DIMS]u64 = @splat(0);
+            var elems: u64 = 1;
+            for (shape, 0..) |d, i| {
+                s[i] = d;
+                elems *= d;
+            }
+            const ref: qf.TensorSliceRef = .{
+                .name = name,
+                .byte_offset = 0,
+                .byte_len = elems * 2,
+                .storage_dtype = .bfloat16,
+                .storage_shape = s,
+                .storage_ndim = @intCast(shape.len),
+            };
+            const refs: qf.StorageRefs = .{ .data = ref };
+            return .{
+                .name = name,
+                .encoding = .{
+                    .format = fmt,
+                    .storage_layout = if (fmt.isDenseFloat()) .dense else .block_interleaved,
+                    .group_size = group_size,
+                },
+                .logical_shape = s,
+                .logical_ndim = @intCast(shape.len),
+                .storage_refs = refs,
+                .total_bytes = refs.totalBytes(),
+            };
+        }
+    }.build;
+
+    // Valid mixed-collection MoE layer:
+    // - Stacked 3D experts (layer 12 gate_up_proj, E=4)
+    // - Per-expert 2D experts (layer 13 gate_proj in mlx_q4_g64; layer 13 down_proj in mlx_q8_g64)
+    // - Shared expert stays in standalone_weights!
+    const valid_weights = [_]qf.WeightDescriptor{
+        makeWeight("model.layers.12.mlp.experts.gate_up_proj.weight", .bf16, &.{ 4, 64, 128 }, 0),
+        makeWeight("model.layers.13.mlp.experts.0.gate_proj.weight", .mlx_q4_g64, &.{ 64, 128 }, 64),
+        makeWeight("model.layers.13.mlp.experts.1.gate_proj.weight", .mlx_q4_g64, &.{ 64, 128 }, 64),
+        makeWeight("model.layers.13.mlp.experts.0.down_proj.weight", .mlx_q8_g64, &.{ 128, 64 }, 64),
+        makeWeight("model.layers.13.mlp.experts.1.down_proj.weight", .mlx_q8_g64, &.{ 128, 64 }, 64),
+        makeWeight("model.layers.13.mlp.shared_expert.gate_proj.weight", .bf16, &.{ 64, 128 }, 0),
+    };
+    var gres = try qf.groupExpertCollections(a, &valid_weights);
+    defer gres.deinit();
+    try std.testing.expect(gres.isOk());
+    try std.testing.expectEqual(@as(usize, 3), gres.collections.len);
+    try std.testing.expectEqual(@as(usize, 1), gres.standalone_weights.len);
+    try std.testing.expectEqualStrings("model.layers.13.mlp.shared_expert.gate_proj.weight", gres.standalone_weights[0].name);
+
+    // Mismatched format inside one collection MUST fail naming the offending expert tensor!
+    const bad_fmt = [_]qf.WeightDescriptor{
+        makeWeight("model.layers.13.mlp.experts.0.gate_proj.weight", .mlx_q4_g64, &.{ 64, 128 }, 64),
+        makeWeight("model.layers.13.mlp.experts.1.gate_proj.weight", .mlx_q8_g64, &.{ 64, 128 }, 64),
+    };
+    var b_fmt = try qf.groupExpertCollections(a, &bad_fmt);
+    defer b_fmt.deinit();
+    try std.testing.expect(!b_fmt.isOk());
+    try std.testing.expectEqualStrings("model.layers.13.mlp.experts.1.gate_proj.weight", b_fmt.diagnostics[0].tensor_name);
+    try std.testing.expectEqualStrings("encoding.format", b_fmt.diagnostics[0].field);
+
+    // Mismatched shape inside one collection MUST fail naming the offending expert tensor!
+    const bad_shape = [_]qf.WeightDescriptor{
+        makeWeight("model.layers.13.mlp.experts.0.gate_proj.weight", .mlx_q4_g64, &.{ 64, 128 }, 64),
+        makeWeight("model.layers.13.mlp.experts.1.gate_proj.weight", .mlx_q4_g64, &.{ 32, 128 }, 64),
+    };
+    var b_shape = try qf.groupExpertCollections(a, &bad_shape);
+    defer b_shape.deinit();
+    try std.testing.expect(!b_shape.isOk());
+    try std.testing.expectEqualStrings("model.layers.13.mlp.experts.1.gate_proj.weight", b_shape.diagnostics[0].tensor_name);
+    try std.testing.expectEqualStrings("logical_shape", b_shape.diagnostics[0].field);
+
+    // Missing expert index gap (0, 2) MUST fail naming the tensor after the gap!
+    const bad_gap = [_]qf.WeightDescriptor{
+        makeWeight("model.layers.13.mlp.experts.0.gate_proj.weight", .mlx_q4_g64, &.{ 64, 128 }, 64),
+        makeWeight("model.layers.13.mlp.experts.2.gate_proj.weight", .mlx_q4_g64, &.{ 64, 128 }, 64),
+    };
+    var b_gap = try qf.groupExpertCollections(a, &bad_gap);
+    defer b_gap.deinit();
+    try std.testing.expect(!b_gap.isOk());
+    try std.testing.expectEqualStrings("model.layers.13.mlp.experts.2.gate_proj.weight", b_gap.diagnostics[0].tensor_name);
+    try std.testing.expectEqualStrings("expert_index", b_gap.diagnostics[0].field);
+}
+
+test "quickformats.detect: FP8 2D blocks, compressed-tensors INT8, HINT8 WHT, and legacy HINT refusal" {
+    const a = std.testing.allocator;
+
+    // 1. FP8 32x32 ue8m0 block detection + missing/wrong scale rejection.
+    const fp8_hdr_json =
+        \\{
+        \\  "layer.0.proj.weight": {"dtype":"F8_E4M3","shape":[64,64],"data_offsets":[0,4096]},
+        \\  "layer.0.proj.weight_scale_inv": {"dtype":"U8","shape":[2,2],"data_offsets":[4096,4100]}
+        \\}
+    ;
+    var fp8_hdr = try qf.parseHeaderJson(a, fp8_hdr_json, 4200);
+    defer fp8_hdr.deinit();
+    var fp8_cfg = try qf.config_json.Config.parse(a,
+        \\{"quantization_config":{"quant_method":"fp8","weight_block_size":[32,32],"scale_fmt":"ue8m0"}}
+    );
+    defer fp8_cfg.deinit();
+    var fp8_res = try qf.detectSafetensors(a, &.{.{ .shard_idx = 0, .header = &fp8_hdr }}, &fp8_cfg, null);
+    defer fp8_res.deinit();
+    try std.testing.expect(fp8_res.isOk());
+    try std.testing.expectEqual(@as(usize, 1), fp8_res.weights.len);
+    try std.testing.expectEqual(qf.FormatId.fp8_e4m3, fp8_res.weights[0].encoding.format);
+    try std.testing.expectEqual(@as(u32, 32), fp8_res.weights[0].encoding.block_m);
+    try std.testing.expectEqual(@as(u32, 32), fp8_res.weights[0].encoding.group_size);
+    try std.testing.expectEqual(qf.ScalarDType.e8m0, fp8_res.weights[0].encoding.scale_contract.dtype);
+
+    // Wrong scale_fmt (expects F32, header has U8) -> fails cleanly.
+    var fp8_f32_cfg = try qf.config_json.Config.parse(a,
+        \\{"quantization_config":{"quant_method":"fp8","weight_block_size":[32,32],"scale_fmt":"f32"}}
+    );
+    defer fp8_f32_cfg.deinit();
+    var fp8_bad = try qf.detectSafetensors(a, &.{.{ .shard_idx = 0, .header = &fp8_hdr }}, &fp8_f32_cfg, null);
+    defer fp8_bad.deinit();
+    try std.testing.expect(!fp8_bad.isOk());
+    try std.testing.expectEqualStrings("scales.dtype", fp8_bad.diagnostics[0].field);
+
+    // 2. Compressed-tensors symmetric INT8 -> exact zero-copy INT8 match.
+    const ct_hdr_json =
+        \\{
+        \\  "layer.0.lin.weight": {"dtype":"I8","shape":[8,64],"data_offsets":[0,512]},
+        \\  "layer.0.lin.weight_scale": {"dtype":"F32","shape":[8],"data_offsets":[512,544]}
+        \\}
+    ;
+    var ct_hdr = try qf.parseHeaderJson(a, ct_hdr_json, 1024);
+    defer ct_hdr.deinit();
+    var ct_cfg = try qf.config_json.Config.parse(a,
+        \\{"quantization_config":{"quant_method":"compressed-tensors","config_groups":{"g0":{"weights":{"type":"int","num_bits":8,"symmetric":true,"strategy":"channel"}}}}}
+    );
+    defer ct_cfg.deinit();
+    var ct_res = try qf.detectSafetensors(a, &.{.{ .shard_idx = 0, .header = &ct_hdr }}, &ct_cfg, null);
+    defer ct_res.deinit();
+    try std.testing.expect(ct_res.isOk());
+    try std.testing.expect(ct_res.weights[0].isExactInt8Match(.{ .group_size = 0 }));
+
+    // 3. HINT8 sets transform = .wht256 (never int8_sym) and legacy L4G16B is explicitly refused.
+    const hint_hdr_json =
+        \\{
+        \\  "layer.0.proj.weight": {"dtype":"I8","shape":[4,256],"data_offsets":[0,1024]},
+        \\  "layer.0.proj.scales": {"dtype":"F32","shape":[4,1],"data_offsets":[1024,1040]}
+        \\}
+    ;
+    var hint_hdr = try qf.parseHeaderJson(a, hint_hdr_json, 2048);
+    defer hint_hdr.deinit();
+    var hint_cfg = try qf.config_json.Config.parse(a,
+        \\{"hint8_quant":{"format":"I8-H256-B256F","block_size":256,"hadamard":256}}
+    );
+    defer hint_cfg.deinit();
+    var hint_res = try qf.detectSafetensors(a, &.{.{ .shard_idx = 0, .header = &hint_hdr }}, &hint_cfg, null);
+    defer hint_res.deinit();
+    try std.testing.expect(hint_res.isOk());
+    try std.testing.expectEqual(qf.FormatId.hint8_h256, hint_res.weights[0].encoding.format);
+    try std.testing.expectEqual(qf.TransformKind.wht256, hint_res.weights[0].encoding.transform);
+    try std.testing.expect(!hint_res.weights[0].isExactInt8Match(.{ .group_size = 256 }));
+
+    var bad_hint_cfg = try qf.config_json.Config.parse(a,
+        \\{"hint4l_quant":{"expert_format":"L4G16B","block_size":256}}
+    );
+    defer bad_hint_cfg.deinit();
+    var bad_hint_res = try qf.detectSafetensors(a, &.{.{ .shard_idx = 0, .header = &hint_hdr }}, &bad_hint_cfg, null);
+    defer bad_hint_res.deinit();
+    try std.testing.expect(!bad_hint_res.isOk());
+    try std.testing.expectEqualStrings("config.hint4l_quant.expert_format", bad_hint_res.diagnostics[0].field);
 }
