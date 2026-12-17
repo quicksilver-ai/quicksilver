@@ -26,6 +26,13 @@ pub const YamlError = error{
     OutOfMemory,
 };
 
+/// A project-local overlay (`./quickdevice.yaml`, origin `.project`) may not add unprobed
+/// hardware capabilities or forge hardware identity. Only operator-controlled origins
+/// (`.user`, `.environment`, `.explicit`) may declare capability or identity fields.
+pub const UntrustedOverlayElevation = error{UntrustedOverlayElevation};
+
+pub const OverlayError = YamlError || UntrustedOverlayElevation;
+
 /// Explicit overlay parsed from a user-declared `quickdevice.yaml` / `~/.quickdevice/device.yaml`.
 /// Every field tracks whether it was explicitly declared so `mergeDeclared` knows whether to
 /// override the probed baseline (including explicit `false` or `0` or empty lists).
@@ -52,10 +59,12 @@ pub const ProfileOverlay = struct {
     endpoints_set: bool = false,
     endpoints: []const []const u8 = &.{},
     add_endpoints: []const []const u8 = &.{},
+    remove_endpoints: []const []const u8 = &.{},
 
     features_set: bool = false,
     features: []const []const u8 = &.{},
     add_features: []const []const u8 = &.{},
+    remove_features: []const []const u8 = &.{},
 
     tags_set: bool = false,
     tags: []const []const u8 = &.{},
@@ -74,8 +83,10 @@ pub const ProfileOverlay = struct {
         if (self.os_version) |s| prof.freeStr(allocator, s);
         prof.freeStrList(allocator, self.endpoints);
         prof.freeStrList(allocator, self.add_endpoints);
+        prof.freeStrList(allocator, self.remove_endpoints);
         prof.freeStrList(allocator, self.features);
         prof.freeStrList(allocator, self.add_features);
+        prof.freeStrList(allocator, self.remove_features);
         prof.freeStrList(allocator, self.tags);
         prof.freeStrList(allocator, self.add_tags);
         prof.freeKvList(allocator, self.overrides);
@@ -317,8 +328,10 @@ const Section = enum {
     none,
     endpoints,
     add_endpoints,
+    remove_endpoints,
     features,
     add_features,
+    remove_features,
     tags,
     add_tags,
     overrides,
@@ -419,7 +432,7 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
 
         if (section != .none) {
             switch (section) {
-                .endpoints, .add_endpoints, .features, .add_features, .tags, .add_tags => {
+                .endpoints, .add_endpoints, .remove_endpoints, .features, .add_features, .remove_features, .tags, .add_tags => {
                     if (!std.mem.startsWith(u8, trimmed, "-")) return YamlError.InvalidYaml;
                     const item_raw = std.mem.trim(u8, trimmed[1..], " \t");
                     const item = try unquoteScalarAlloc(allocator, item_raw);
@@ -427,8 +440,10 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
                     switch (section) {
                         .endpoints => try appendToListField(allocator, &ov.endpoints, item),
                         .add_endpoints => try appendToListField(allocator, &ov.add_endpoints, item),
+                        .remove_endpoints => try appendToListField(allocator, &ov.remove_endpoints, item),
                         .features => try appendToListField(allocator, &ov.features, item),
                         .add_features => try appendToListField(allocator, &ov.add_features, item),
+                        .remove_features => try appendToListField(allocator, &ov.remove_features, item),
                         .tags => try appendToListField(allocator, &ov.tags, item),
                         .add_tags => try appendToListField(allocator, &ov.add_tags, item),
                         else => unreachable,
@@ -547,6 +562,32 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
                 defer allocator.free(u);
                 try appendToListField(allocator, &ov.add_endpoints, u);
             }
+        } else if (std.mem.eql(u8, key, "remove_endpoints")) {
+            if (val_raw.len == 0) {
+                section = .remove_endpoints;
+                section_indent = indent;
+            } else if (val_raw[0] == '[') {
+                const items = try parseFlowListAlloc(allocator, val_raw);
+                defer prof.freeStrList(allocator, items);
+                for (items) |it| try appendToListField(allocator, &ov.remove_endpoints, it);
+            } else {
+                const u = try unquoteScalarAlloc(allocator, val_raw);
+                defer allocator.free(u);
+                try appendToListField(allocator, &ov.remove_endpoints, u);
+            }
+        } else if (std.mem.eql(u8, key, "remove_features")) {
+            if (val_raw.len == 0) {
+                section = .remove_features;
+                section_indent = indent;
+            } else if (val_raw[0] == '[') {
+                const items = try parseFlowListAlloc(allocator, val_raw);
+                defer prof.freeStrList(allocator, items);
+                for (items) |it| try appendToListField(allocator, &ov.remove_features, it);
+            } else {
+                const u = try unquoteScalarAlloc(allocator, val_raw);
+                defer allocator.free(u);
+                try appendToListField(allocator, &ov.remove_features, u);
+            }
         } else if (std.mem.eql(u8, key, "features")) {
             ov.features_set = true;
             prof.freeStrList(allocator, ov.features);
@@ -621,7 +662,7 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
 }
 
 /// Parses a standalone `quickdevice.yaml` document directly into a `DeviceProfile`.
-pub fn parseProfileYaml(allocator: Allocator, text: []const u8) YamlError!DeviceProfile {
+pub fn parseProfileYaml(allocator: Allocator, text: []const u8) OverlayError!DeviceProfile {
     var ov = try parseOverlayYaml(allocator, text);
     defer ov.deinit(allocator);
     const empty_base: DeviceProfile = .{};
@@ -635,12 +676,39 @@ pub fn mergeDeclared(
     allocator: Allocator,
     probed: *const DeviceProfile,
     declared: *const ProfileOverlay,
-) !DeviceProfile {
+) OverlayError!DeviceProfile {
     return mergeFrom(allocator, probed, declared, .declared);
 }
 
-pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *const ProfileOverlay, source: prof.Origin) !DeviceProfile {
+/// True when a project-local overlay attempts to add unprobed hardware capabilities, change
+/// hardware capacity/identity, or forge matching-predicate labels. A project overlay may only
+/// narrow the probed profile (`remove_features`, `remove_endpoints`, or a replacement list
+/// whose every entry is already probed) and set non-capability display fields such as `name`.
+fn projectOverlayElevates(probed: *const DeviceProfile, ov: *const ProfileOverlay) bool {
+    if (ov.device_id != null or ov.chip != null or ov.vendor != null or ov.arch != null or ov.os != null or
+        ov.gpu_family != null or ov.gpu_cores != null or ov.cpu_cores != null or ov.vram_gb != null or
+        ov.unified_memory != null or ov.memory_bandwidth_gbs != null or ov.shared_mem_kb != null or
+        ov.max_threads_per_group != null or ov.driver_version != null or ov.os_version != null or
+        ov.runtime_abi != null)
+    {
+        return true;
+    }
+    if (ov.add_endpoints.len > 0 or ov.add_features.len > 0 or ov.add_tags.len > 0) return true;
+    for (ov.endpoints) |ep| {
+        if (!probed.hasEndpoint(ep)) return true;
+    }
+    for (ov.features) |f| {
+        if (!probed.hasFeature(f)) return true;
+    }
+    for (ov.tags) |t| {
+        if (!probed.hasTag(t)) return true;
+    }
+    return false;
+}
+
+pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *const ProfileOverlay, source: prof.Origin) OverlayError!DeviceProfile {
     if (probed.schema_version != prof.CURRENT_SCHEMA_VERSION or (declared.schema_version orelse probed.schema_version) != prof.CURRENT_SCHEMA_VERSION) return YamlError.InvalidValue;
+    if (source == .project and projectOverlayElevates(probed, declared)) return error.UntrustedOverlayElevation;
     var merged = try probed.clone(allocator);
     merged.source = source;
     defer merged.source = .declared;
@@ -677,12 +745,14 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
         for (declared.endpoints) |ep| try merged.addEndpoint(allocator, ep);
     }
     for (declared.add_endpoints) |ep| try merged.addEndpoint(allocator, ep);
+    for (declared.remove_endpoints) |ep| try merged.removeEndpoint(allocator, ep);
 
     if (declared.features_set) {
         try merged.replaceFeatures(allocator, &.{});
         for (declared.features) |f| try merged.addFeature(allocator, f);
     }
     for (declared.add_features) |f| try merged.addFeature(allocator, f);
+    for (declared.remove_features) |f| try merged.removeFeature(allocator, f);
 
     if (declared.tags_set) {
         try merged.replaceTags(allocator, &.{});
@@ -694,8 +764,11 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
         try merged.setOverride(allocator, kv.key, kv.value);
     }
 
-    if (merged.name.len > 0 or merged.device_id.len > 0 or merged.chip.len > 0) {
-        try merged.normalizeIdentity(allocator);
+    // A project overlay may set a display name but may never derive a device identity from it.
+    if (source != .project) {
+        if (merged.name.len > 0 or merged.device_id.len > 0 or merged.chip.len > 0) {
+            try merged.normalizeIdentity(allocator);
+        }
     }
     return merged;
 }
@@ -705,7 +778,7 @@ pub fn mergeDeclaredYaml(
     allocator: Allocator,
     probed: *const DeviceProfile,
     overlay_yaml: []const u8,
-) YamlError!DeviceProfile {
+) OverlayError!DeviceProfile {
     var ov = try parseOverlayYaml(allocator, overlay_yaml);
     defer ov.deinit(allocator);
     return mergeDeclared(allocator, probed, &ov);

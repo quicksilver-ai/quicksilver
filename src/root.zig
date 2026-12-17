@@ -37,6 +37,9 @@ pub const BackendKind = backend.BackendKind;
 pub const BackendRegistry = backend.registry;
 pub const loadBackendPlugin = backend.registry.loadBackendPlugin;
 pub const discoverBackends = backend.registry.discoverBackends;
+pub const discoverBackendsChecked = backend.registry.discoverBackendsChecked;
+pub const discoveryFailureCount = backend.registry.discoveryFailureCount;
+pub const lastDiscoveryError = backend.registry.lastDiscoveryError;
 pub const registerBackendVTable = backend.registry.registerVTable;
 pub const MatrixAccel = backend.MatrixAccel;
 pub const MemoryDomain = backend.MemoryDomain;
@@ -84,7 +87,8 @@ pub const Context = struct {
     wraps: WrapCache,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
-        return initBackend(allocator, backend.defaultVTable().kind);
+        const vt = try backend.defaultVTableChecked();
+        return initBackend(allocator, vt.kind);
     }
 
     pub fn initBackend(allocator: std.mem.Allocator, kind: BackendKind) Error!Context {

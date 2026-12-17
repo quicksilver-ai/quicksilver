@@ -378,6 +378,18 @@ pub const DeviceProfile = struct {
         self.tags_origins.appendAssumeCapacity(self.source);
     }
 
+    /// Removes `endpoint` (case-insensitive) from the endpoint list and its origin entry.
+    pub fn removeEndpoint(self: *DeviceProfile, allocator: Allocator, endpoint: []const u8) !void {
+        if (!self.hasEndpoint(endpoint)) return;
+        try removeListItem(allocator, &self.endpoints, &self.endpoints_origins, endpoint);
+    }
+
+    /// Removes `feature` (case-insensitive) from the feature list and its origin entry.
+    pub fn removeFeature(self: *DeviceProfile, allocator: Allocator, feature: []const u8) !void {
+        if (!self.hasFeature(feature)) return;
+        try removeListItem(allocator, &self.features, &self.features_origins, feature);
+    }
+
     pub fn replaceEndpoints(self: *DeviceProfile, allocator: Allocator, items: []const []const u8) !void {
         const cloned = try cloneStrList(allocator, items);
         freeStrList(allocator, self.endpoints);
@@ -462,6 +474,29 @@ pub const DeviceProfile = struct {
         }
     }
 };
+
+fn removeListItem(
+    allocator: Allocator,
+    list: *[]const []const u8,
+    origins: *std.ArrayListUnmanaged(Origin),
+    needle: []const u8,
+) !void {
+    var found: ?usize = null;
+    for (list.*, 0..) |item, idx| {
+        if (std.ascii.eqlIgnoreCase(item, needle)) {
+            found = idx;
+            break;
+        }
+    }
+    const idx = found orelse return;
+    const next = try allocator.alloc([]const u8, list.*.len - 1);
+    @memcpy(next[0..idx], list.*[0..idx]);
+    @memcpy(next[idx..], list.*[idx + 1 ..]);
+    freeStr(allocator, list.*[idx]);
+    allocator.free(list.*);
+    list.* = next;
+    if (idx < origins.items.len) _ = origins.orderedRemove(idx);
+}
 
 fn appendStrItem(
     allocator: Allocator,

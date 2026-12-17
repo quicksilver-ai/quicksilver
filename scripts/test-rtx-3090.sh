@@ -38,7 +38,7 @@ scripts:
 YAML
 for mode in "${modes[@]}"; do
   "./$mode" 2>&1 |tee "$mode.generic"
-  "$qpk" run --endpoint cuda --recipe "$root/recipes/rtx-3090.yaml" "$mode" 2>&1 |tee "$mode.tuned"
+  "$qpk" run --endpoint cuda --device "$tmp/quickdevice.yaml" --recipe "$root/recipes/rtx-3090.yaml" "$mode" 2>&1 |tee "$mode.tuned"
   grep -q 'threads=256$' "$mode.generic"
   grep -q 'threads=32$' "$mode.tuned"
 done

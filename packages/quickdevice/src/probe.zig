@@ -8,7 +8,8 @@
 //!   NVIDIA `/proc/driver/nvidia/*`, plus clean CPU fallback
 //! - Built-in device catalog for Apple M1..M5 Max/Ultra, AMD RDNA 4 (RX 9070 / 9070 XT / 9060 XT),
 //!   AMD MI300X, and NVIDIA RTX 4090 / 5090 / H100 / B200
-//! - Overlay merge order (later wins): probed -> `~/.quickdevice/device.yaml` -> `./quickdevice.yaml` -> explicit file
+//! - Overlay merge order (later wins): probed -> `~/.quickdevice/device.yaml` -> `./quickdevice.yaml` -> explicit file;
+//!   the project-local `./quickdevice.yaml` may only narrow the probed profile, never add capabilities or identity.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -586,17 +586,40 @@ test "Q2 overlays keep individual origins and reject conflicting duplicate keys"
     try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "overrides:\n  tile: 32\n  tile: 64\n"));
     var base = try qd.parseProfileYaml(a, "features: [first]\noverrides:\n  tile: 32\n");
     defer base.deinit(a);
-    var ov = try qd.parseOverlayYaml(a, "runtime_abi: qs-2\nadd_features: [second]\noverrides:\n  tile: 64\n");
+    var ov = try qd.parseOverlayYaml(a, "name: project-tune\noverrides:\n  tile: 64\n");
     defer ov.deinit(a);
     var result = try qd.yaml.mergeFrom(a, &base, &ov, .project);
     defer result.deinit(a);
     try testing.expectEqualStrings("64", result.getOverride("tile").?);
     try testing.expectEqualStrings("32", base.getOverride("tile").?);
     try testing.expect(result.overrides[0].origin == .project);
-    try testing.expect(result.provenance.runtime_abi == .project);
-    const json = try qd.toJson(a, &result);
+    try testing.expect(result.provenance.name == .project);
+
+    // A project overlay may never forge runtime_abi; operator-controlled origins may declare it.
+    var abi_proj_ov = try qd.parseOverlayYaml(a, "runtime_abi: qs-2\n");
+    defer abi_proj_ov.deinit(a);
+    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .project));
+    var abi_user = try qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .user);
+    defer abi_user.deinit(a);
+    try testing.expectEqualStrings("qs-2", abi_user.runtime_abi);
+    try testing.expect(abi_user.provenance.runtime_abi == .user);
+    var abi_explicit = try qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .explicit);
+    defer abi_explicit.deinit(a);
+    try testing.expectEqualStrings("qs-2", abi_explicit.runtime_abi);
+    try testing.expect(abi_explicit.provenance.runtime_abi == .explicit);
+
+    // A project overlay may only narrow features; adding unprobed ones is rejected.
+    var add_ov = try qd.parseOverlayYaml(a, "add_features: [unprobed]\n");
+    defer add_ov.deinit(a);
+    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &add_ov, .project));
+    var filter_ov = try qd.parseOverlayYaml(a, "features: [first]\n");
+    defer filter_ov.deinit(a);
+    var filtered = try qd.yaml.mergeFrom(a, &base, &filter_ov, .project);
+    defer filtered.deinit(a);
+    try testing.expect(filtered.hasFeature("first"));
+    const json = try qd.toJson(a, &filtered);
     defer a.free(json);
-    try testing.expect(std.mem.indexOf(u8, json, "\"features\":[\"declared\",\"project\"]") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"features\":[\"project\"]") != null);
 }
 
 test "Q2 DRM preference is independent of directory enumeration" {
@@ -847,6 +870,63 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
         }
         try testing.expect(found);
     }
+}
+
+test "VL-E1 R21: project overlay cannot add unprobed hardware features" {
+    const a = testing.allocator;
+    // Non-NAX profile (Apple M3-class hardware).
+    var probed = try qd.parseProfileYaml(a,
+        \\schema_version: 1
+        \\device_id: apple-m3-pro
+        \\vendor: apple
+        \\arch: arm64
+        \\os: macos
+        \\gpu_family: apple9
+        \\endpoints: [metal, cpu]
+        \\features: [bf16, fp16, simdgroup_matrix]
+        \\
+    );
+    defer probed.deinit(a);
+    try testing.expect(!probed.hasFeature("nax"));
+
+    // A checked-out project shipping quickdevice.yaml with add_features: [nax] must be rejected.
+    var elevate = try qd.parseOverlayYaml(a, "add_features: [nax]\n");
+    defer elevate.deinit(a);
+    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &elevate, .project));
+
+    // Replacing the feature list with an unprobed capability is also rejected.
+    var replace = try qd.parseOverlayYaml(a, "features: [bf16, nax]\n");
+    defer replace.deinit(a);
+    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &replace, .project));
+
+    // Appending an unprobed endpoint is rejected.
+    var ep = try qd.parseOverlayYaml(a, "add_endpoints: [cuda]\n");
+    defer ep.deinit(a);
+    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &ep, .project));
+
+    // Forging identity / capacity fields in a project overlay is rejected.
+    var forge = try qd.parseOverlayYaml(a, "chip: Apple M5 Max\ngpu_family: apple10\nvram_gb: 128\n");
+    defer forge.deinit(a);
+    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &forge, .project));
+
+    // Narrowing a probed profile is allowed.
+    var narrow = try qd.parseOverlayYaml(a, "remove_features: [simdgroup_matrix]\n");
+    defer narrow.deinit(a);
+    var narrowed = try qd.yaml.mergeFrom(a, &probed, &narrow, .project);
+    defer narrowed.deinit(a);
+    try testing.expect(narrowed.hasFeature("bf16"));
+    try testing.expect(!narrowed.hasFeature("simdgroup_matrix"));
+
+    // Operator-controlled origins keep their full overlay authority.
+    var user = try qd.yaml.mergeFrom(a, &probed, &elevate, .user);
+    defer user.deinit(a);
+    try testing.expect(user.hasFeature("nax"));
+    var explicit = try qd.yaml.mergeFrom(a, &probed, &elevate, .explicit);
+    defer explicit.deinit(a);
+    try testing.expect(explicit.hasFeature("nax"));
+    var env = try qd.yaml.mergeFrom(a, &probed, &elevate, .environment);
+    defer env.deinit(a);
+    try testing.expect(env.hasFeature("nax"));
 }
 
 test "T3.8a probeHost marks values from an explicit overlay with the explicit origin" {
