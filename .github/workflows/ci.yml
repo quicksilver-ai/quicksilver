@@ -34,6 +34,11 @@ jobs:
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
 
+      - name: Verify pinned ScanCode Toolkit 33.0.0 install
+        run: |
+          set -euo pipefail
+          bash .github/scripts/install-scancode.sh "$RUNNER_TEMP/scancode-ci-smoke"
+
       - name: License check (root LICENSE and Apache-2.0 in every package manifest)
         run: bash scripts/check-license.sh
 
@@ -155,6 +160,11 @@ jobs:
           git -C "$RUNNER_TEMP/qwen4-plugin" sparse-checkout set --cone plugins/qwen4_hint8
           git -C "$RUNNER_TEMP/qwen4-plugin" fetch --depth 1 origin 14cc232bc1b02387c3b3c9760f0a538486e45145
           git -C "$RUNNER_TEMP/qwen4-plugin" checkout --detach FETCH_HEAD
+
+      - name: Verify pinned ScanCode Toolkit 33.0.0 install
+        run: |
+          set -euo pipefail
+          bash .github/scripts/install-scancode.sh "$RUNNER_TEMP/scancode-ci-smoke"
 
       - name: Run Lean 4 formal verification & MLX SHA-256 pin checks
         env:
