@@ -252,8 +252,8 @@ pub fn build(b: *std.Build) void {
     attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
 
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
-    // `quickbatch` (continuous batching + radix prefix KV cache), `quickformats` (weight-format
-    // transforms & containers), and `quickquant` (27-format quant suite, depends on `quickformats`).
+    // `quickbatch` (continuous batching + radix prefix KV cache), and `quickquant`
+    // (calibration/search/converter suite, depends on `quickformats`).
     const qd_mod = b.addModule("quickdraft", .{
         .root_source_file = b.path("packages/quickdraft/src/root.zig"),
         .target = target,

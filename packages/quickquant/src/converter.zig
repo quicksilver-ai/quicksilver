@@ -3,8 +3,9 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const formats = @import("formats.zig");
-const gguf = @import("quickformats").gguf;
+const qf = @import("quickformats");
+const gguf = qf.gguf;
+const eval_metrics = @import("metrics.zig");
 const st_writer = @import("safetensors_writer.zig");
 const recipes = @import("recipes.zig");
 
@@ -17,7 +18,7 @@ pub const InspectSummary = struct {
     quantizable_2d_params: u64 = 0,
     kept_non2d_bytes: u64 = 0,
 
-    pub fn estimateBytes(self: InspectSummary, fmt: formats.QuantFormat) u64 {
+    pub fn estimateBytes(self: InspectSummary, fmt: qf.QuantFormat) u64 {
         const bs: u64 = @intCast(fmt.blockSize());
         const bb: u64 = @intCast(fmt.blockBytes());
         const blocks = (self.quantizable_2d_params +| (bs - 1)) / bs;
@@ -97,11 +98,11 @@ pub fn buildRecipePlan(
 
 /// Packed quantized matrix in ANY `QuantFormat` alongside round-trip error metrics.
 pub const QuantizedMatrix = struct {
-    format: formats.QuantFormat,
+    format: qf.QuantFormat,
     rows: usize,
     cols: usize,
     data: []u8,
-    metrics: formats.ErrorMetrics,
+    metrics: eval_metrics.ErrorMetrics,
 
     pub fn deinit(self: *QuantizedMatrix, a: Allocator) void {
         a.free(self.data);
@@ -114,13 +115,13 @@ pub fn quantizeBf16Matrix(
     src_bf16: []const u16,
     rows: usize,
     cols: usize,
-    fmt: formats.QuantFormat,
+    fmt: qf.QuantFormat,
 ) !QuantizedMatrix {
     const total_elems = std.math.mul(usize, rows, cols) catch return error.InvalidShape;
     if (rows == 0 or cols == 0 or (cols % fmt.blockSize()) != 0) return error.InvalidShape;
     if (src_bf16.len < total_elems) return error.InvalidShape;
 
-    const row_bytes = try formats.serializedBytes(fmt, cols);
+    const row_bytes = try qf.serializedBytes(fmt, cols);
     const total_bytes = std.math.mul(usize, rows, row_bytes) catch return error.InvalidShape;
     const out = try allocator.alloc(u8, total_bytes);
     errdefer allocator.free(out);
@@ -138,11 +139,11 @@ pub fn quantizeBf16Matrix(
 
     for (0..rows) |r| {
         const src_row = src_bf16[r * cols .. (r + 1) * cols];
-        for (0..cols) |c| row_src[c] = qs.bf16ToF32(src_row[c]);
+        for (0..cols) |c| row_src[c] = qf.bf16ToF32(src_row[c]);
 
         const dst_slice = out[r * row_bytes .. (r + 1) * row_bytes];
-        _ = try formats.quantizeRow(fmt, row_src, dst_slice);
-        try formats.dequantizeRow(fmt, dst_slice, row_deq);
+        _ = try qf.quantizeRow(fmt, row_src, dst_slice);
+        try qf.dequantizeRow(fmt, dst_slice, row_deq);
 
         for (0..cols) |c| {
             const rv: f64 = row_src[c];
@@ -178,7 +179,7 @@ pub const QuantizedQ4Matrix = struct {
     weights_u32: []u32,
     scales_bf16: []u16,
     biases_bf16: []u16,
-    metrics: formats.ErrorMetrics,
+    metrics: eval_metrics.ErrorMetrics,
 
     pub fn deinit(self: *QuantizedQ4Matrix, a: Allocator) void {
         a.free(self.weights_u32);
@@ -193,19 +194,11 @@ pub fn quantizeBf16MatrixQ4G64(
     n_rows: usize,
     k_cols: usize,
 ) !QuantizedQ4Matrix {
-    if (n_rows == 0 or k_cols == 0 or (k_cols % 64) != 0) return error.InvalidShape;
-    const total_elems = std.math.mul(usize, n_rows, k_cols) catch return error.InvalidShape;
-    if (src_bf16.len < total_elems) return error.InvalidShape;
+    var packed_q4 = try qf.packBf16MatrixQ4G64(allocator, src_bf16, n_rows, k_cols);
+    errdefer packed_q4.deinit(allocator);
 
-    const groups_per_row = k_cols / 64;
-    const total_groups = std.math.mul(usize, n_rows, groups_per_row) catch return error.InvalidShape;
-    const w_words = std.math.mul(usize, total_groups, 8) catch return error.InvalidShape;
-    const w_out = try allocator.alloc(u32, w_words);
-    errdefer allocator.free(w_out);
-    const s_out = try allocator.alloc(u16, total_groups);
-    errdefer allocator.free(s_out);
-    const b_out = try allocator.alloc(u16, total_groups);
-    errdefer allocator.free(b_out);
+    const total_elems = n_rows * k_cols;
+    const total_groups = total_elems / 64;
 
     var mse_sum: f64 = 0.0;
     var sig_sum: f64 = 0.0;
@@ -214,17 +207,16 @@ pub fn quantizeBf16MatrixQ4G64(
     var max_err: f64 = 0.0;
 
     for (0..total_groups) |g| {
-        var blk_f32: [64]f32 = undefined;
-        for (0..64) |k| blk_f32[k] = qs.bf16ToF32(src_bf16[g * 64 + k]);
-        const q = formats.quantizeAffineQ4G64(&blk_f32);
-        @memcpy(w_out[g * 8 .. (g + 1) * 8], &q.packed_u32);
-        s_out[g] = q.scale_bf16;
-        b_out[g] = q.bias_bf16;
-
+        var blk: qf.AffineQ4Block = .{
+            .packed_u32 = undefined,
+            .scale_bf16 = packed_q4.scales_bf16[g],
+            .bias_bf16 = packed_q4.biases_bf16[g],
+        };
+        @memcpy(&blk.packed_u32, packed_q4.weights_u32[g * 8 .. (g + 1) * 8]);
         var deq: [64]f32 = undefined;
-        formats.dequantizeAffineQ4G64(q, &deq);
+        qf.dequantizeAffineQ4G64(blk, &deq);
         for (0..64) |k| {
-            const r: f64 = blk_f32[k];
+            const r: f64 = qf.bf16ToF32(src_bf16[g * 64 + k]);
             const a: f64 = deq[k];
             const d = r - a;
             if (@abs(d) > max_err) max_err = @abs(d);
@@ -237,9 +229,9 @@ pub fn quantizeBf16MatrixQ4G64(
     const n_tot: f64 = @floatFromInt(total_elems);
     const denom = @sqrt(sig_sum * app_sum);
     return .{
-        .weights_u32 = w_out,
-        .scales_bf16 = s_out,
-        .biases_bf16 = b_out,
+        .weights_u32 = packed_q4.weights_u32,
+        .scales_bf16 = packed_q4.scales_bf16,
+        .biases_bf16 = packed_q4.biases_bf16,
         .metrics = .{
             .rmse = @sqrt(mse_sum / n_tot),
             .max_abs = max_err,
@@ -260,54 +252,16 @@ pub const ConvertReport = struct {
 };
 
 fn decodeFloatTensorToF32(allocator: Allocator, dtype: qs.DType, raw: []const u8, elems: usize) ![]f32 {
+    const float_dt: qf.FloatDType = switch (dtype) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        else => return error.InvalidDType,
+    };
     const out = try allocator.alloc(f32, elems);
     errdefer allocator.free(out);
-    switch (dtype) {
-        .bfloat16 => {
-            const need = std.math.mul(usize, elems, 2) catch return error.InvalidShape;
-            if (raw.len < need) return error.InvalidShape;
-            for (0..elems) |i| {
-                const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
-                out[i] = qs.bf16ToF32(bits);
-            }
-        },
-        .float16 => {
-            const need = std.math.mul(usize, elems, 2) catch return error.InvalidShape;
-            if (raw.len < need) return error.InvalidShape;
-            for (0..elems) |i| {
-                const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
-                const h: f16 = @bitCast(bits);
-                out[i] = @floatCast(h);
-            }
-        },
-        .float32 => {
-            const need = std.math.mul(usize, elems, 4) catch return error.InvalidShape;
-            if (raw.len < need) return error.InvalidShape;
-            for (0..elems) |i| {
-                const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
-                out[i] = @bitCast(bits);
-            }
-        },
-        else => return error.InvalidDType,
-    }
+    try qf.decodeFloatBytesToF32(float_dt, raw, out);
     return out;
-}
-
-fn dtypeToSafetensorsStr(dt: qs.DType) ?[]const u8 {
-    return switch (dt) {
-        .bfloat16 => "BF16",
-        .float16 => "F16",
-        .float32 => "F32",
-        .int32 => "I32",
-        .uint32 => "U32",
-        .int8 => "I8",
-        .uint8 => "U8",
-        .int16 => "I16",
-        .uint16 => "U16",
-        .int64 => "I64",
-        .uint64 => "U64",
-        .bool_ => "BOOL",
-    };
 }
 
 /// Convert a mapped `SafetensorsFile` into a quantized GGUF v3 binary buffer using `target_fmt`
@@ -317,7 +271,7 @@ fn dtypeToSafetensorsStr(dt: qs.DType) ?[]const u8 {
 pub fn convertSafetensorsToGgufBytes(
     allocator: Allocator,
     st: *const qs.SafetensorsFile,
-    target_fmt: formats.QuantFormat,
+    target_fmt: qf.QuantFormat,
     model_name: []const u8,
 ) !struct { bytes: []u8, report: ConvertReport } {
     const target_ggml = gguf.GgmlType.fromQuantFormat(target_fmt) orelse return error.InvalidDType;
@@ -372,7 +326,7 @@ pub fn convertSafetensorsToGgufBytes(
             const f32_vals = try decodeFloatTensorToF32(allocator, dt, raw, elems);
             defer allocator.free(f32_vals);
             const rows: usize = @intCast(m.shape[0]);
-            const row_bytes = try formats.serializedBytes(target_fmt, cols);
+            const row_bytes = try qf.serializedBytes(target_fmt, cols);
             const packed_len = std.math.mul(usize, rows, row_bytes) catch return error.InvalidShape;
             const packed_buf = try allocator.alloc(u8, packed_len);
             errdefer allocator.free(packed_buf);
@@ -382,10 +336,10 @@ pub fn convertSafetensorsToGgufBytes(
             for (0..rows) |r| {
                 const sr = f32_vals[r * cols .. (r + 1) * cols];
                 const dr = packed_buf[r * row_bytes .. (r + 1) * row_bytes];
-                _ = try formats.quantizeRow(target_fmt, sr, dr);
+                _ = try qf.quantizeRow(target_fmt, sr, dr);
                 if (r == 0) {
-                    try formats.dequantizeRow(target_fmt, dr, deq_row);
-                    const em = formats.computeErrorMetrics(sr, deq_row);
+                    try qf.dequantizeRow(target_fmt, dr, deq_row);
+                    const em = eval_metrics.computeErrorMetrics(sr, deq_row);
                     if (std.math.isFinite(em.snr_db) and em.snr_db < 900.0) {
                         snr_sum += em.snr_db;
                         snr_cnt += 1;
@@ -434,7 +388,7 @@ pub fn convertSafetensorsBytes(
     allocator: Allocator,
     st: *const qs.SafetensorsFile,
     recipe: ?recipes.QuantRecipe,
-    override_fmt: ?formats.QuantFormat,
+    override_fmt: ?qf.QuantFormat,
 ) !struct { bytes: []u8, report: ConvertReport } {
     var sw = st_writer.SafetensorsWriter.init(allocator);
     defer sw.deinit();
@@ -466,7 +420,7 @@ pub fn convertSafetensorsBytes(
         }
 
         const is_float = (dt == .bfloat16 or dt == .float16 or dt == .float32);
-        const chosen_fmt: formats.QuantFormat = if (override_fmt) |f|
+        const chosen_fmt: qf.QuantFormat = if (override_fmt) |f|
             f
         else if (recipe) |r|
             recipes.resolveTensorFormat(r, m.name, m.ndim, if (m.ndim > 0) shape_u[m.ndim - 1] else 0).format
@@ -482,7 +436,7 @@ pub fn convertSafetensorsBytes(
             defer allocator.free(f32_vals);
             const rows = shape_u[0];
             const cols = shape_u[1];
-            const row_bytes = try formats.serializedBytes(chosen_fmt, cols);
+            const row_bytes = try qf.serializedBytes(chosen_fmt, cols);
             const packed_len = std.math.mul(usize, rows, row_bytes) catch return error.InvalidShape;
             const packed_buf = try allocator.alloc(u8, packed_len);
             errdefer allocator.free(packed_buf);
@@ -491,10 +445,10 @@ pub fn convertSafetensorsBytes(
             for (0..rows) |r| {
                 const sr = f32_vals[r * cols .. (r + 1) * cols];
                 const dr = packed_buf[r * row_bytes .. (r + 1) * row_bytes];
-                _ = try formats.quantizeRow(chosen_fmt, sr, dr);
+                _ = try qf.quantizeRow(chosen_fmt, sr, dr);
                 if (r == 0) {
-                    try formats.dequantizeRow(chosen_fmt, dr, deq_row);
-                    const em = formats.computeErrorMetrics(sr, deq_row);
+                    try qf.dequantizeRow(chosen_fmt, dr, deq_row);
+                    const em = eval_metrics.computeErrorMetrics(sr, deq_row);
                     if (std.math.isFinite(em.snr_db) and em.snr_db < 900.0) {
                         snr_sum += em.snr_db;
                         snr_cnt += 1;
@@ -508,7 +462,7 @@ pub fn convertSafetensorsBytes(
             rep.tensors_converted += 1;
             rep.dst_bytes +|= packed_buf.len;
         } else {
-            const dt_s = dtypeToSafetensorsStr(dt) orelse return error.InvalidDType;
+            const dt_s = qf.safetensorsDTypeName(@tagName(dt)) orelse return error.InvalidDType;
             try sw.addTensor(m.name, dt_s, shape_u[0..m.ndim], raw);
             rep.tensors_copied += 1;
             rep.dst_bytes +|= raw.len;

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const qs_metal_c = @import("qs_metal_c");
+const qf = @import("quickformats");
 
 pub const MAX_DIMS: usize = 8;
 pub const MAX_METAL_BUFFERS: u32 = @intCast(qs_metal_c.QS_METAL_MAX_BUFFERS);
@@ -352,21 +353,11 @@ pub const Tensor = struct {
     }
 };
 
-/// Exact IEEE-754 RNE float32 -> bfloat16 (uint16 bit representation).
-pub inline fn f32ToBf16(x: f32) u16 {
-    const bits: u32 = @bitCast(x);
-    // Preserve NaN.
-    if ((bits & 0x7fffffff) > 0x7f800000) {
-        return @intCast((bits >> 16) | 0x0040);
-    }
-    const rounding_bias: u32 = 0x7fff + ((bits >> 16) & 1);
-    return @intCast((bits +% rounding_bias) >> 16);
-}
+/// Exact IEEE-754 RNE float32 -> bfloat16 (canonical implementation in `quickformats`).
+pub const f32ToBf16 = qf.f32ToBf16;
 
-/// Exact bfloat16 (uint16) -> float32.
-pub inline fn bf16ToF32(bits: u16) f32 {
-    return @bitCast(@as(u32, bits) << 16);
-}
+/// Exact bfloat16 (uint16) -> float32 (canonical implementation in `quickformats`).
+pub const bf16ToF32 = qf.bf16ToF32;
 
 pub inline fn alignUp(val: usize, alignment: usize) usize {
     return (val + alignment - 1) & ~(alignment - 1);
