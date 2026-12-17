@@ -362,7 +362,7 @@ cmp legacy.lock quickpack.lock
 mkdir "$work/verify_gates"
 cd "$work/verify_gates"
 reject "$qpk" verify
-printf 'version: 2\npackages: {}\n' > quickpack.lock
+printf 'version: 2\nresolution: null\npackages: {}\n' > quickpack.lock
 reject "$qpk" verify
 if grep -Fq "all 0 package(s) verified" log; then
     echo "empty lockfile reported 0 packages verified" >&2
@@ -418,6 +418,9 @@ cp quickpack.lock valid.lock
 sed 's/sha256-tree-v2:/sha256-tree-v9:/g' valid.lock > quickpack.lock
 reject "$qpk" verify
 grep -q UnsupportedDigestAlgorithm log
+grep -Fq 'rm quickpack.lock && qpk install' log
+rm quickpack.lock && "$qpk" install --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device dev-a
 sed 's/sha256-tree-v2://g' valid.lock > quickpack.lock
 reject "$qpk" verify
 grep -q LegacyDigest log

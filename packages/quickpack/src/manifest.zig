@@ -1585,6 +1585,10 @@ pub fn parseTreeDigest(raw: []const u8) error{ UnsupportedDigestAlgorithm, Inval
             if (!validDigest(hex)) return error.InvalidLockfile;
             return .{ .algo = .v1_legacy, .hex = hex };
         }
+        std.debug.print(
+            "qpk: unsupported tree digest algorithm '{s}'; run `rm quickpack.lock && qpk install` to refresh to {s}\n",
+            .{ algo, TREE_DIGEST_ALGO },
+        );
         return error.UnsupportedDigestAlgorithm;
     }
     if (!validDigest(raw)) return error.InvalidLockfile;

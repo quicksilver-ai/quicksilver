@@ -3138,11 +3138,23 @@ test "quickpack.fetcher: sha256Path covers symlinks, nested .git, file modes, de
     try cwd.deleteTree(io, lib_dir);
     try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
 
-    // 3. File mode change (0644 -> 0755) MUST change tree digest (R23).
+    // 3. File mode change (0644 -> 0755) and directory mode change (0755 -> 0700) MUST change tree digest (R23).
     try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(data_path.ptr, 0o755));
     const h_exec = try fetcher.sha256Path(alloc, pkg);
     try std.testing.expect(!std.mem.eql(u8, &h_base, &h_exec));
     try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(data_path.ptr, 0o644));
+    try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
+
+    const mode_dir = try std.fmt.allocPrintSentinel(alloc, "{s}/subdir", .{pkg}, 0);
+    defer alloc.free(mode_dir);
+    try cwd.createDirPath(io, mode_dir);
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(mode_dir.ptr, 0o755));
+    const h_dir_755 = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(mode_dir.ptr, 0o700));
+    const h_dir_700 = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_dir_755, &h_dir_700));
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(mode_dir.ptr, 0o755));
+    try cwd.deleteTree(io, mode_dir);
     try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
 
     // 4. Unreadable directory or file MUST fail closed with FetchError.IoFailed (R23).
@@ -3164,7 +3176,34 @@ test "quickpack.fetcher: sha256Path covers symlinks, nested .git, file modes, de
     try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(locked_dir.ptr, 0o755));
     try cwd.deleteTree(io, locked_dir);
 
-    // 5. Depth > 64 MUST fail closed with FetchError.PathEscape (R23).
+    // 5. `readdir` error MUST fail closed instead of truncating the tree (R23):
+    // both a real kernel EBADF on an invalidated DIR stream and mid-walk `sha256Path`.
+    const dir_c = struct {
+        extern "c" fn rewinddir(dir: *std.c.DIR) void;
+    };
+    const pkg_z = try alloc.dupeSentinel(u8, pkg, 0);
+    defer alloc.free(pkg_z);
+    const raw_dir_fd = try std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        pkg_z.ptr,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
+    const raw_dir = std.c.fdopendir(raw_dir_fd) orelse {
+        _ = std.c.close(raw_dir_fd);
+        return error.TestUnexpectedResult;
+    };
+    defer _ = std.c.closedir(raw_dir);
+    _ = std.c.close(raw_dir_fd);
+    dir_c.rewinddir(raw_dir);
+    try std.testing.expectError(fetcher.FetchError.IoFailed, fetcher.readDirEntry(raw_dir));
+
+    fetcher.test_fail_readdir = true;
+    defer fetcher.test_fail_readdir = false;
+    try std.testing.expectError(fetcher.FetchError.IoFailed, fetcher.sha256Path(alloc, pkg));
+    fetcher.test_fail_readdir = false;
+
+    // 6. Depth > 64 MUST fail closed with FetchError.PathEscape (R23).
     const deep = try std.fmt.allocPrint(alloc, "{s}/deep", .{root});
     defer alloc.free(deep);
     try cwd.createDirPath(io, deep);

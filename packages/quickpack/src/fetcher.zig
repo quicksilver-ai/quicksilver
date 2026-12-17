@@ -176,10 +176,24 @@ fn sha256RegularFileNoFollowZ(path_z: [*:0]const u8) FetchError![64]u8 {
     return formatHex32(digest);
 }
 
+pub var test_fail_readdir: bool = false;
+
+pub fn readDirEntry(dir: *std.c.DIR) FetchError!?*std.c.dirent {
+    const err_ptr = std.c._errno();
+    if (builtin.is_test and test_fail_readdir) {
+        err_ptr.* = @intFromEnum(std.c.E.IO);
+        return FetchError.IoFailed;
+    }
+    err_ptr.* = 0;
+    const ent = std.c.readdir(dir);
+    if (ent == null and err_ptr.* != 0) return FetchError.IoFailed;
+    return ent;
+}
+
 /// Computes a deterministic fail-closed SHA-256 tree digest over a file, symlink,
-/// or directory. Covers all regular files (with POSIX permission bits), symlinks
-/// (target bytes, never followed), directories (including nested `.git`), and
-/// fails closed on unreadable files/dirs, depth > 64, or special files.
+/// or directory. Covers all regular files and directories (with POSIX permission
+/// bits), symlinks (target bytes, never followed), nested `.git`, and fails closed
+/// on unreadable files/dirs, `readdir` errors, depth > 64, or special files.
 pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
@@ -244,8 +258,13 @@ pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
                 h.update("\n");
             },
             .dir => {
+                const norm_mode: u32 = entry.mode & 0o7757;
+                var mbuf: [16]u8 = undefined;
+                const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("D\x00");
                 h.update(entry.rel);
+                h.update("\x00");
+                h.update(mstr);
                 h.update("\n");
             },
         }
@@ -281,7 +300,7 @@ fn collectTreeEntriesRec(
     };
     defer _ = std.c.closedir(dir);
 
-    while (std.c.readdir(dir)) |ent| {
+    while (try readDirEntry(dir)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         const child_rel = if (rel_prefix.len == 0)
@@ -338,7 +357,7 @@ fn collectFilesRec(
     };
     defer _ = std.c.closedir(dir);
 
-    while (std.c.readdir(dir)) |ent| {
+    while (try readDirEntry(dir)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         const child_rel = if (rel_prefix.len == 0)
@@ -648,9 +667,11 @@ pub fn extractSubdirClean(
     try runCmd(io, &.{ "cp", "-R", "-P", "--", src_sub, install_rel }, .inherit);
 
     // Never leave any nested `.git` directory inside an extracted subdir install.
-    const nested_git = try std.fmt.allocPrint(allocator, "{s}/.git", .{install_rel});
+    const nested_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
     defer allocator.free(nested_git);
-    cwd.deleteTree(io, nested_git) catch {};
+    if (lstatModeZ(nested_git.ptr) != null) {
+        cwd.deleteTree(io, nested_git) catch return FetchError.IoFailed;
+    }
 
     // Always preserve monorepo root `LICENSE` & `NOTICE` attribution files when not shipped in subdir.
     license.preserveMonorepoAttribution(allocator, io, staging_root, install_rel) catch return FetchError.IoFailed;
@@ -989,9 +1010,11 @@ fn cloneAndCheckoutGitInStaging(
 
     // Strip checkout `.git` metadata so installed packages are deterministic and
     // cannot retain hooks or config; any `.git` added later breaks `sha256Path`.
-    const top_git = try std.fmt.allocPrint(allocator, "{s}/.git", .{install_rel});
+    const top_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
     defer allocator.free(top_git);
-    cwd.deleteTree(io, top_git) catch {};
+    if (lstatModeZ(top_git.ptr) != null) {
+        cwd.deleteTree(io, top_git) catch return FetchError.IoFailed;
+    }
 
     try runParanoidScan(allocator, install_rel, dep_name);
     return .{ .commit_sha = commit_dup, .pre_digest = null };
@@ -2746,7 +2769,8 @@ pub fn installTransactional(
         const slot_lock = try childPath(a, slot, "lock");
         try activation.writeFileDurable(a, io, slot_lock, bytes);
         const hash = try sha256Path(allocator, live);
-        try activation.writeFileDurable(a, io, try childPath(a, slot, "digest"), &hash);
+        const versioned_hash = try manifest.formatTreeDigestV2(a, &hash);
+        try activation.writeFileDurable(a, io, try childPath(a, slot, "digest"), versioned_hash);
         prior_lock_path = slot_lock;
     }
     try checkpoint("crash:staged");
@@ -2784,8 +2808,9 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
         lstatFileTypeZ(stage.ptr) != std.c.S.IFDIR) return error.PathEscape;
     const bytes = readSmall(a, io, try childPath(a, slot, "lock")) catch return error.NoPreviousInstallation;
     const digest = try readSmall(a, io, try childPath(a, slot, "digest"));
+    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), id);
     const actual = try sha256Path(allocator, stage);
-    if (!std.mem.eql(u8, digest, &actual)) return error.HashMismatch;
+    if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
     const lf = try manifest.Lockfile.parseFromYaml(a, bytes);
     try verifyGeneration(allocator, stage, &lf);
     try runtimeLibraries(allocator, stage, &lf, null);
