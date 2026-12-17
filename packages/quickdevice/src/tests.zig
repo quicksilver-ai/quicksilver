@@ -3294,34 +3294,49 @@ test "Q1 (#296 D33/D34): out-of-tree probe hooks fill missing fields, reject con
     try testing.expectEqual(@as(u32, 32), detected.wave_size);
 
     // Live C probe with conflicting hook returns NULL AND populates qs_device_last_error() with field name.
-    const ConflictCHook = struct {
-        fn cb(report: *qd.c_abi.QsDeviceProbeReport, _: ?*anyopaque) callconv(.c) c_int {
-            const fake = "Forged GPU 9999";
-            @memcpy(report.chip[0..fake.len], fake);
-            return 0;
-        }
-    };
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_register_probe_hook(&ConflictCHook.cb, null));
-    try testing.expect(qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL | qd.c_abi.PROBE_NO_CUDA | qd.c_abi.PROBE_NO_OVERLAY) == null);
-    try testing.expect(std.mem.indexOf(u8, std.mem.span(qd.c_abi.qs_device_last_error()), "chip") != null);
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_unregister_probe_hook(&ConflictCHook.cb, null));
+    // On hosts without a `/proc/cpuinfo` model name (e.g. Linux ARM64), SeedChipHook ensures
+    // `chip` is already populated before the conflicting hook runs; on macOS and Linux x86_64
+    // `chip` is already `.host` so SeedChipHook is a no-op.
+    {
+        const SeedChipHook = struct {
+            fn run(alloc: std.mem.Allocator, prof: *qd.DeviceProfile, _: ?*anyopaque) anyerror!void {
+                if (prof.provenance.chip == .missing) {
+                    try prof.setChip(alloc, "Seeded Host Chip");
+                }
+            }
+        };
+        try qd.registerProbeHook(&SeedChipHook.run, null);
+        defer _ = qd.unregisterProbeHook(&SeedChipHook.run, null);
 
-    // Survivors 5 & 6 + n09, n12, n13: clear last error before EACH assertion so stale text cannot mask a missing error.
-    const ZigConflictHook = struct {
-        fn run(alloc: std.mem.Allocator, prof: *qd.DeviceProfile, _: ?*anyopaque) anyerror!void {
-            try prof.setChip(alloc, "Tampered Zig Chip");
-        }
-    };
-    qd.profile.clearLastError();
-    try qd.registerProbeHook(&ZigConflictHook.run, null);
-    try testing.expectError(qd.PluginError.PluginFieldConflict, qd.probeHost(a, .{
-        .query_metal = false,
-        .query_cuda = false,
-        .load_overlays = false,
-        .run_probe_hooks = true,
-    }));
-    try testing.expect(std.mem.indexOf(u8, qd.profile.getLastError(), "chip") != null);
-    try testing.expect(qd.unregisterProbeHook(&ZigConflictHook.run, null));
+        const ConflictCHook = struct {
+            fn cb(report: *qd.c_abi.QsDeviceProbeReport, _: ?*anyopaque) callconv(.c) c_int {
+                const fake = "Forged GPU 9999";
+                @memcpy(report.chip[0..fake.len], fake);
+                return 0;
+            }
+        };
+        try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_register_probe_hook(&ConflictCHook.cb, null));
+        try testing.expect(qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL | qd.c_abi.PROBE_NO_CUDA | qd.c_abi.PROBE_NO_OVERLAY) == null);
+        try testing.expect(std.mem.indexOf(u8, std.mem.span(qd.c_abi.qs_device_last_error()), "chip") != null);
+        try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_unregister_probe_hook(&ConflictCHook.cb, null));
+
+        // Survivors 5 & 6 + n09, n12, n13: clear last error before EACH assertion so stale text cannot mask a missing error.
+        const ZigConflictHook = struct {
+            fn run(alloc: std.mem.Allocator, prof: *qd.DeviceProfile, _: ?*anyopaque) anyerror!void {
+                try prof.setChip(alloc, "Tampered Zig Chip");
+            }
+        };
+        qd.profile.clearLastError();
+        try qd.registerProbeHook(&ZigConflictHook.run, null);
+        try testing.expectError(qd.PluginError.PluginFieldConflict, qd.probeHost(a, .{
+            .query_metal = false,
+            .query_cuda = false,
+            .load_overlays = false,
+            .run_probe_hooks = true,
+        }));
+        try testing.expect(std.mem.indexOf(u8, qd.profile.getLastError(), "chip") != null);
+        try testing.expect(qd.unregisterProbeHook(&ZigConflictHook.run, null));
+    }
 
     const ZigRawNaxHook = struct {
         fn run(alloc: std.mem.Allocator, prof: *qd.DeviceProfile, _: ?*anyopaque) anyerror!void {
