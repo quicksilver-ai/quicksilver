@@ -3531,3 +3531,111 @@ test "kernel_lang: quickkernel RMSNorm BF16 & F32 Metal GPU correctness vs CPU r
         }
     }
 }
+
+test "kernel_lang: Clang C++ portable RMSNorm BF16 & F32 Metal GPU correctness (zero AST translator)" {
+    const allocator = std.testing.allocator;
+    const kl = qs.kernel_lang;
+    const msl = try kl.assembleCppRmsNormMsl(allocator);
+    defer allocator.free(msl);
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 8 * 1024 * 1024);
+    defer arena.deinit();
+
+    var pipe_bf16 = try ctx.dev.compileKernel(.msl, msl, "qs_cpp_rms_norm_bf16", .precise);
+    defer pipe_bf16.deinit();
+    var pipe_f32 = try ctx.dev.compileKernel(.msl, msl, "qs_cpp_rms_norm_f32", .precise);
+    defer pipe_f32.deinit();
+
+    // Exact BF16 cast-order distinction (`0x3f67`, not `0x3f66`).
+    {
+        const gx = try arena.allocTensor(&.{ 1, 1 }, .bfloat16);
+        const gw = try arena.allocTensor(&.{1}, .bfloat16);
+        const gy = try arena.allocTensor(&.{ 1, 1 }, .bfloat16);
+        gx.hostSlice(u16).?[0] = qs.f32ToBf16(3.0);
+        gw.hostSlice(u16).?[0] = qs.f32ToBf16(1.5);
+        gy.hostSlice(u16).?[0] = 0;
+
+        const params = kl.RmsNormParams{ .rows = 1, .width = 1, .epsilon = 16.0, .weighted = 1 };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pipe_bf16);
+        try enc.setTensor(gx, 0);
+        try enc.setTensor(gw, 1);
+        try enc.setTensor(gy, 2);
+        try enc.setValue(kl.RmsNormParams, &params, 3);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u16, 0x3f67), gy.hostSlice(u16).?[0]);
+    }
+
+    var rng: u64 = 0x209b_77cc_2468_ace0;
+    const widths = [_]u32{ 1, 7, 31, 32, 33, 128, 257, 1024 };
+    const rows: u32 = 4;
+    for (widths) |width| {
+        const width_i: i32 = @intCast(width);
+        const rows_i: i32 = @intCast(rows);
+        const tg_threads: u32 = if (width <= 32) 32 else if (width <= 128) 128 else 256;
+        for ([_]u32{ 1, 0 }) |weighted| {
+            arena.reset();
+            const gx = try arena.allocTensor(&.{ rows_i, width_i }, .bfloat16);
+            const gw = try arena.allocTensor(&.{width_i}, .bfloat16);
+            const gy = try arena.allocTensor(&.{ rows_i, width_i }, .bfloat16);
+            const x_s = gx.hostSlice(u16).?;
+            const w_s = gw.hostSlice(u16).?;
+            for (x_s) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            for (w_s) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+            @memset(gy.hostSlice(u16).?, 0);
+
+            const params = kl.RmsNormParams{ .rows = rows, .width = width, .epsilon = 1e-5, .weighted = weighted };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pipe_bf16);
+            try enc.setTensor(gx, 0);
+            try enc.setTensor(if (weighted != 0) gw else gx, 1);
+            try enc.setTensor(gy, 2);
+            try enc.setValue(kl.RmsNormParams, &params, 3);
+            try enc.dispatchThreadgroups(.{ rows, 1, 1 }, .{ tg_threads, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const ref = try allocator.alloc(u16, rows * width);
+            defer allocator.free(ref);
+            kl.rmsNormBf16CpuRef(x_s, if (weighted != 0) w_s else null, ref, rows, width, 1e-5);
+            for (ref, gy.hostSlice(u16).?) |r_bits, g_bits| {
+                const diff = @abs(qs.bf16ToF32(r_bits) - qs.bf16ToF32(g_bits));
+                try std.testing.expect(diff <= @max(@as(f32, 2e-2), 0.01 * @abs(qs.bf16ToF32(r_bits))));
+            }
+
+            const fx = try arena.allocTensor(&.{ rows_i, width_i }, .float32);
+            const fw = try arena.allocTensor(&.{width_i}, .float32);
+            const fy = try arena.allocTensor(&.{ rows_i, width_i }, .float32);
+            const fx_s = fx.hostSlice(f32).?;
+            const fw_s = fw.hostSlice(f32).?;
+            for (fx_s) |*v| v.* = randUniform(&rng, -2.0, 2.0);
+            for (fw_s) |*v| v.* = randUniform(&rng, 0.5, 1.5);
+            @memset(fy.hostSlice(f32).?, 0);
+
+            var fcb = try ctx.beginCommandBuffer(true);
+            var fenc = try fcb.beginCompute();
+            fenc.setPipeline(pipe_f32);
+            try fenc.setTensor(fx, 0);
+            try fenc.setTensor(if (weighted != 0) fw else fx, 1);
+            try fenc.setTensor(fy, 2);
+            try fenc.setValue(kl.RmsNormParams, &params, 3);
+            try fenc.dispatchThreadgroups(.{ rows, 1, 1 }, .{ tg_threads, 1, 1 });
+            fenc.end();
+            _ = try fcb.commitAndWait();
+
+            const fref = try allocator.alloc(f32, rows * width);
+            defer allocator.free(fref);
+            kl.rmsNormF32CpuRef(fx_s, if (weighted != 0) fw_s else null, fref, rows, width, 1e-5);
+            for (fref, fy.hostSlice(f32).?) |rv, gv| {
+                try std.testing.expect(@abs(rv - gv) <= 2e-5 + 2e-5 * @abs(rv));
+            }
+        }
+    }
+}

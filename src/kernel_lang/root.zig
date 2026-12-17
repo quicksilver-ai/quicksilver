@@ -7,9 +7,26 @@ const hal = @import("../backend/backend.zig");
 pub const qk = @import("qk.zig");
 pub const msl_emitter = @import("msl_emitter.zig");
 pub const validators = @import("validators.zig");
+pub const llvmlean = @import("llvmlean/extract.zig");
 pub const artifacts = @import("quickkernel_artifacts");
 
 pub const RMSNORM_ZIG_SOURCE: [:0]const u8 = @embedFile("kernels/rmsnorm.zig");
+pub const CPP_KERNEL_HEADER: []const u8 = @embedFile("cpp/qs_kernel.h");
+pub const CPP_RMSNORM_SOURCE: []const u8 = @embedFile("cpp/rmsnorm.qk.hpp");
+
+/// Assemble a standalone Metal MSL string for the single-source Clang C++ RMSNorm kernel
+/// by inlining `qs_kernel.h` in place of `#include "qs_kernel.h"`. Zero AST translator needed.
+pub fn assembleCppRmsNormMsl(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const marker = "#include \"qs_kernel.h\"";
+    const idx = std.mem.indexOf(u8, CPP_RMSNORM_SOURCE, marker) orelse {
+        return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ CPP_KERNEL_HEADER, CPP_RMSNORM_SOURCE });
+    };
+    return std.fmt.allocPrint(allocator, "{s}{s}\n{s}", .{
+        CPP_RMSNORM_SOURCE[0..idx],
+        CPP_KERNEL_HEADER,
+        CPP_RMSNORM_SOURCE[idx + marker.len ..],
+    });
+}
 
 pub const RmsNormParams = extern struct {
     rows: u32,

@@ -867,3 +867,90 @@ test "kernel_lang: quickkernel RMSNorm multi-backend emit, validators, and HAL b
     kl.rmsNormBf16CpuRef(&x, &w, &out, 1, 1, 16.0);
     try std.testing.expectEqual(@as(u16, 0x3f67), out[0]);
 }
+
+test "kernel_lang: Clang C++ portable RMSNorm PTX + llvmlean (#215) extraction, fast-math rejection, and mutation failure" {
+    const allocator = std.testing.allocator;
+    const kl = qs.kernel_lang;
+
+    // 1. Validate live Zig-bundled Clang 22 PTX compiled from single-source C++ RMSNorm (no CUDA SDK).
+    const cpp_entries = [_][]const u8{ "qs_cpp_rms_norm_f32", "qs_cpp_rms_norm_bf16" };
+    try kl.validators.validatePtx(kl.artifacts.cpp_rmsnorm_sm86_ptx, .{
+        .entry_names = &cpp_entries,
+        .min_target = ".target sm_86",
+        .forbid_fma_contraction = true,
+    });
+
+    // 2. Assemble standalone Metal MSL via header inlining (zero AST translator).
+    const cpp_msl = try kl.assembleCppRmsNormMsl(allocator);
+    defer allocator.free(cpp_msl);
+    try std.testing.expect(std.mem.indexOf(u8, cpp_msl, "QS_KERNEL qs_cpp_rms_norm_bf16(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp_msl, "#include <metal_stdlib>") != null);
+
+    // 3. llvmlean (#215): extract ordered Lean Arithmetic terms from live Clang-emitted LLVM IR (.ll).
+    var diag: kl.llvmlean.Diagnostic = .{};
+    var res = try kl.llvmlean.extractRmsNormToLean(
+        allocator,
+        kl.artifacts.cpp_rmsnorm_sm86_ll,
+        "qs_cpp_rms_norm_bf16",
+        .precise,
+        &diag,
+    );
+    defer res.deinit(allocator);
+    try std.testing.expectEqualStrings("(op.rsqrt (op.add (op.div total width) eps))", res.terms[0].lean_expr);
+    try std.testing.expectEqualStrings("(op.mul w (op.T (op.mul x inv)))", res.terms[1].lean_expr);
+    try std.testing.expect(res.terms[0].loc.line > 0);
+    try std.testing.expect(res.terms[1].loc.line > 0);
+    try std.testing.expect(std.mem.indexOf(u8, res.terms[1].loc.file, "rmsnorm.qk.hpp") != null);
+
+    // 4. Negative check: reject instruction-level fast-math flags (`contract`, `reassoc`, `fast`, `afn`, `arcp`).
+    const fmf_ir =
+        \\define void @mut_rms(float %w, float %x, float %inv) {
+        \\  %s = fmul contract float %x, %inv, !dbg !10
+        \\  ret void
+        \\}
+        \\!10 = !DILocation(line: 42, column: 9, scope: !11)
+        \\!11 = distinct !DISubprogram(name: "mut_rms", file: !12)
+        \\!12 = !DIFile(filename: "mut.cpp", directory: ".")
+        \\
+    ;
+    var fmf_diag: kl.llvmlean.Diagnostic = .{};
+    try std.testing.expectError(
+        kl.llvmlean.ExtractError.FastMathFlagForbidden,
+        kl.llvmlean.auditFunctionFastMath(allocator, fmf_ir, "mut_rms", .precise, &fmf_diag),
+    );
+    try std.testing.expectEqualStrings("contract", fmf_diag.flag);
+    try std.testing.expectEqual(@as(u32, 42), fmf_diag.loc.line);
+    try std.testing.expectEqualStrings("mut.cpp", fmf_diag.loc.file);
+
+    // 5. Negative check: reject function-level `"unsafe-fp-math"="true"` (as emitted by Mojo Metal AIR).
+    const air_unsafe_ir =
+        \\define void @mojo_rms() #1 {
+        \\  ret void
+        \\}
+        \\attributes #1 = { "unsafe-fp-math"="true" "metal.kernel"="true" }
+        \\
+    ;
+    var attr_diag: kl.llvmlean.Diagnostic = .{};
+    try std.testing.expectError(
+        kl.llvmlean.ExtractError.UnsafeFpAttrForbidden,
+        kl.llvmlean.auditFunctionFastMath(allocator, air_unsafe_ir, "mojo_rms", .precise, &attr_diag),
+    );
+    try std.testing.expectEqualStrings("\"unsafe-fp-math\"=\"true\"", attr_diag.flag);
+
+    // 6. Negative check: cast-order mutation (omitting intermediate BF16 cast) yields a non-matching term.
+    const cast_mut_ir =
+        \\define void @mut_cast(float %total, float %width, float %eps, float %w, float %x, float %inv) {
+        \\  %d = fdiv float %total, %width
+        \\  %a = fadd float %d, %eps
+        \\  %r = call float @__qs_rsqrt_precise(float %a)
+        \\  %xi = fmul float %x, %inv
+        \\  %out = fmul float %w, %xi
+        \\  ret void
+        \\}
+        \\
+    ;
+    var mut_res = try kl.llvmlean.extractRmsNormToLean(allocator, cast_mut_ir, "mut_cast", .precise, null);
+    defer mut_res.deinit(allocator);
+    try std.testing.expectEqualStrings("(op.mul w (op.mul x inv))", mut_res.terms[1].lean_expr);
+    try std.testing.expect(!std.mem.eql(u8, mut_res.terms[1].lean_expr, "(op.mul w (op.T (op.mul x inv)))"));
+}
