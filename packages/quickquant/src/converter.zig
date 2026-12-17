@@ -26,6 +26,11 @@ pub const InspectSummary = struct {
     }
 };
 
+fn isFloatDType(dt: ?qs.DType) bool {
+    const d = dt orelse return false;
+    return d == .bfloat16 or d == .float16 or d == .float32;
+}
+
 /// Inspects a mapped `SafetensorsFile` and estimates model footprints across all `quickquant` formats.
 pub fn inspectSafetensors(st: *const qs.SafetensorsFile) InspectSummary {
     var sum: InspectSummary = .{};
@@ -37,7 +42,7 @@ pub fn inspectSafetensors(st: *const qs.SafetensorsFile) InspectSummary {
         const nb: u64 = @intCast(m.data_end - m.data_start);
         sum.total_params +|= elems;
         sum.current_bytes +|= nb;
-        if (m.ndim == 2 and (m.dtype == .bfloat16 or m.dtype == .float32 or m.dtype == .float16) and m.shape[1] >= 256) {
+        if (m.ndim == 2 and isFloatDType(m.dtype) and m.shape[1] >= 256) {
             sum.quantizable_2d_params +|= elems;
         } else {
             sum.kept_non2d_bytes +|= nb;
@@ -57,11 +62,12 @@ pub fn buildRecipePlan(
 
     var it = st.entries.valueIterator();
     while (it.next()) |m| {
+        if (m.dtype == null) return error.UnsupportedDType;
         var elems: u64 = 1;
         for (0..m.ndim) |i| elems *|= @intCast(m.shape[i]);
         const last_dim: usize = if (m.ndim > 0) @intCast(m.shape[m.ndim - 1]) else 0;
         const src_bytes: u64 = @intCast(m.data_end - m.data_start);
-        const is_float_wt = (m.dtype == .bfloat16 or m.dtype == .float16 or m.dtype == .float32);
+        const is_float_wt = isFloatDType(m.dtype);
         const dec = if (is_float_wt)
             recipes.resolveTensorFormat(recipe, m.name, m.ndim, last_dim)
         else
@@ -346,6 +352,7 @@ pub fn convertSafetensorsToGgufBytes(
 
     for (names.items) |tname| {
         const m = st.getMeta(tname) orelse continue;
+        const dt = m.dtype orelse return error.UnsupportedDType;
         const raw = st.getBytes(tname) orelse continue;
         rep.src_bytes +|= raw.len;
 
@@ -358,10 +365,10 @@ pub fn convertSafetensorsToGgufBytes(
         for (0..m.ndim) |i| gdims[i] = @intCast(m.shape[m.ndim - 1 - i]);
         const cols: usize = @intCast(gdims[0]);
 
-        const is_float = (m.dtype == .bfloat16 or m.dtype == .float16 or m.dtype == .float32);
+        const is_float = (dt == .bfloat16 or dt == .float16 or dt == .float32);
         const can_quant = is_float and m.ndim == 2 and m.shape[0] > 0 and cols > 0 and (cols % target_fmt.blockSize()) == 0;
         if (can_quant) {
-            const f32_vals = try decodeFloatTensorToF32(allocator, m.dtype, raw, elems);
+            const f32_vals = try decodeFloatTensorToF32(allocator, dt, raw, elems);
             defer allocator.free(f32_vals);
             const rows: usize = @intCast(m.shape[0]);
             const row_bytes = try formats.serializedBytes(target_fmt, cols);
@@ -395,7 +402,7 @@ pub fn convertSafetensorsToGgufBytes(
             rep.tensors_converted += 1;
             rep.dst_bytes +|= packed_buf.len;
         } else if (is_float) {
-            const keep_ggml: gguf.GgmlType = switch (m.dtype) {
+            const keep_ggml: gguf.GgmlType = switch (dt) {
                 .float32 => .f32,
                 .float16 => .f16,
                 .bfloat16 => .bf16,
@@ -445,6 +452,7 @@ pub fn convertSafetensorsBytes(
 
     var it = st.entries.valueIterator();
     while (it.next()) |m| {
+        const dt = m.dtype orelse return error.UnsupportedDType;
         const raw = st.getBytes(m.name) orelse continue;
         rep.src_bytes +|= raw.len;
         var shape_u: [qs.types.MAX_DIMS]usize = @splat(0);
@@ -454,7 +462,7 @@ pub fn convertSafetensorsBytes(
             elems = std.math.mul(usize, elems, shape_u[i]) catch return error.InvalidShape;
         }
 
-        const is_float = (m.dtype == .bfloat16 or m.dtype == .float16 or m.dtype == .float32);
+        const is_float = (dt == .bfloat16 or dt == .float16 or dt == .float32);
         const chosen_fmt: formats.QuantFormat = if (override_fmt) |f|
             f
         else if (recipe) |r|
@@ -467,7 +475,7 @@ pub fn convertSafetensorsBytes(
             (shape_u[1] % chosen_fmt.blockSize()) == 0;
 
         if (do_quant) {
-            const f32_vals = try decodeFloatTensorToF32(allocator, m.dtype, raw, elems);
+            const f32_vals = try decodeFloatTensorToF32(allocator, dt, raw, elems);
             defer allocator.free(f32_vals);
             const rows = shape_u[0];
             const cols = shape_u[1];
@@ -497,7 +505,7 @@ pub fn convertSafetensorsBytes(
             rep.tensors_converted += 1;
             rep.dst_bytes +|= packed_buf.len;
         } else {
-            const dt_s = dtypeToSafetensorsStr(m.dtype) orelse return error.InvalidDType;
+            const dt_s = dtypeToSafetensorsStr(dt) orelse return error.InvalidDType;
             try sw.addTensor(m.name, dt_s, shape_u[0..m.ndim], raw);
             rep.tensors_copied += 1;
             rep.dst_bytes +|= raw.len;

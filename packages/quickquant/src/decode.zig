@@ -32,7 +32,8 @@ pub const WeightPlan = struct {
     pub fn fromSafetensors(file: *const qs.SafetensorsFile, name: []const u8) !WeightPlan {
         const m = file.getMeta(name) orelse return error.MissingTensor;
         if (m.ndim == 0) return error.InvalidShape;
-        const layout: Layout = switch (m.dtype) {
+        const dt = m.dtype orelse return error.UnsupportedDType;
+        const layout: Layout = switch (dt) {
             .float32 => .f32_le,
             .float16 => .{ .blocks = .fp16 },
             .bfloat16 => .{ .blocks = .bf16 },
