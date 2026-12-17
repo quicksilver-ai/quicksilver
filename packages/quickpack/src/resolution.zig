@@ -94,6 +94,7 @@ pub fn preflight(
     }
     var replay: Replay = .warm;
     for (lf.entries.items) |*e| {
+        const expected_hex = try manifest.requireTreeDigestV2(e.sha256, e.name);
         const path = try std.fmt.allocPrint(lf.allocator, "{s}/{s}/{s}", .{ manifest.STORE_DIR, e.kind.storeSubdir(), e.name });
         defer lf.allocator.free(path);
         if (!std.mem.eql(u8, path, e.install_path)) return error.InvalidLockfile;
@@ -109,7 +110,7 @@ pub fn preflight(
         _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
             if (err != error.FileNotFound) return err;
             if (offline) {
-                std.debug.print("qpk: unavailable object sha256={s} for ", .{e.sha256});
+                std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
                 try report(lf, e, m.name);
                 std.debug.print("\n", .{});
                 return error.StoreMiss;
@@ -118,7 +119,7 @@ pub fn preflight(
             continue;
         };
         const got = try fetcher.sha256Path(lf.allocator, path);
-        if (!std.ascii.eqlIgnoreCase(&got, e.sha256)) return error.HashMismatch;
+        if (!std.ascii.eqlIgnoreCase(&got, expected_hex)) return error.HashMismatch;
     }
     return replay;
 }
