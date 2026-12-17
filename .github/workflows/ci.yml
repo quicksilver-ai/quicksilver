@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+
 jobs:
   route:
     uses: ./.github/workflows/darkbloom-route.yml
@@ -26,13 +30,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Zig 0.17.1
+      - name: Install Zig 0.17.1 and verify Metal frontend
         run: |
           ZIG_VER="0.17.1"
           curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-macos-${ZIG_VER}.tar.xz" -o zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
 
       - name: Static checks (zero @cImport)
         run: |
@@ -74,7 +81,9 @@ jobs:
           bash scripts/test-qpk-projects.sh
           bash scripts/check-qpk-recovery.sh
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
-          ./zig-out/bin/qpk skill print | head -n 5
+          skill_out=$(./zig-out/bin/qpk skill print)
+          test -n "$skill_out"
+          printf '%s\n' "$skill_out" | sed -n '1,5p'
           ./zig-out/bin/qpk scan src/
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4)
           (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
