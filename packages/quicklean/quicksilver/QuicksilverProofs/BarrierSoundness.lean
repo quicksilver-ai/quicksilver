@@ -644,11 +644,11 @@ theorem qmm_slabpool_graph_eager_sound :
   rcases h2 with ⟨hok2, hD2, hR2⟩
   exact ⟨hok1, hok2, hD2, hR2⟩
 
-/-- Faithful Wave 11 transcription of `NativeGraph.hasUnmodeledReplayAlias` (`mlx.zig:2344-2374`):
+/-- Faithful Wave 11 transcription of `NativeGraph.hasUnmodeledReplayAlias` (`mlx.zig:3578-3608`):
     1. Checks ALL input-vs-input pairs (`i < j`) where at least one is written and `aliasId` differs.
     2. Checks EVERY dynamic input `bi` against `ext_write_bufs` (`bi == eb && cap_ext != some bi`).
     3. Checks EVERY writable dynamic input `bi` against `retained_boxes` (`bi == rb && cap_ext != some bi`).
-    When `true`, `replayOnEncoder` / `replayIntoOpenStream` reject concurrent replay (`mlx.zig:2389, 2421`). -/
+    When `true`, `replayOnEncoder` / `replayIntoOpenStream` / `replaySubmit` reject concurrent replay (`mlx.zig:3623, 3660, 3940`). -/
 def qsHasUnmodeledReplayAlias
     (inBufs : List Nat) (inIsWrite : List Bool) (inAliasId : List Nat)
     (inCapExtBuf : List (Option Nat))
@@ -675,9 +675,9 @@ def qsHasUnmodeledReplayAlias
 /-- SOUNDNESS THEOREM 3 (replaces former `counterexample_unmodeled_in_ext_alias`):
     For ANY replay where a dynamic input `i` aliases an `ext_write_buf` that was NOT
     that input's capture-time external buffer (`capExt ≠ some bi`), Wave 11
-    `hasUnmodeledReplayAlias` (`mlx.zig:2359-2363`) ALWAYS returns `true` (rejecting
+    `hasUnmodeledReplayAlias` (`mlx.zig:3593-3597`) ALWAYS returns `true` (rejecting
     concurrent replay), AND similarly for any writable input aliasing a non-captured
-    `retained_box` (`mlx.zig:2364-2371`)! -/
+    `retained_box` (`mlx.zig:3599-3605`)! -/
 @[model "barrier.unmodeled_in_ext_alias_rejected_sound"]
 theorem unmodeled_in_ext_alias_rejected_sound :
     ∀ (inBufs : List Nat) (inIsWrite : List Bool) (inAliasId : List Nat)

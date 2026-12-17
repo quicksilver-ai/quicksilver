@@ -90,7 +90,7 @@ def Mlx_v0_33_0_266a9bd01 : MlxSourcePin :=
     gitDescribe := "v0.32.4-160-g266a9bd01"
     files       := mlx_v0_33_0_modeled_files }
 
-/-- Reference pin (`v0.32.5-28-g6f36d7e7e`, `MLX_VERSION 0.33.0`, byte-identical across all 24 modeled files). -/
+/-- Reference pin (`v0.32.5-28-g6f36d7e7e`, `MLX_VERSION 0.33.0`, byte-identical across all 28 modeled files). -/
 def Mlx_v0_33_0_6f36d7e7 : MlxSourcePin :=
   { name        := "mlx-0.33.0-6f36d7e7"
     semver      := "0.33.0"

@@ -171,12 +171,10 @@ The separate file check matched 28 of 28 Stock MLX 0.33.0 digests.
 - **Homologous Kernel AST Equivalence (`HomologousKernels.lean`)**: Independent line-by-line `mlx*` vs `qs*` non-associative `ExprTree` models (zero `f = f := rfl` tautologies) across all 16+ Scalar/SIMD and NAX kernel families, including Wave 11 `dot_product`, `GEMVKernel` (all `K`, exact `load_safe` tail), `qs_rms_norm_mlx_f32`, `qs_log1p` (F32 & BF16), and `qs_logaddexp` (F32 & BF16). *4 former active-path discrepancies fixed & proved; remaining honest edge/non-MLX diffs retained as explicit counterexamples.*
 - **Concurrent Graph Barrier & Replay Soundness (`BarrierSoundness.lean`)**: Wave-scheduling RAW/WAR/WAW soundness (`wave(i) < wave(j)`), `compactGraphArena` liveness safety, Direct Output Binding conflict preservation, `SlabPool`-tracked QMM scratch soundness (global singleton `QmmScratchPool` deleted), and `hasUnmodeledReplayAlias` rejection of unmodeled dynamic-input / `ext_write_bufs` / writable-`retained_boxes` aliases. *All 3 former Wave 10 concurrency bugs fixed & proved sound.*
 
-### 2. Model assumptions and measured M5 Ultra cases
+### 2. Model assumptions and hardware checks
 - **Hardware Instruction Semantics (`HwPrimitives.lean`)**: IEEE-754 binary32 / BF16 rounding, `simd_sum`, `simd_max`, `simd_shuffle_down`, `fast::exp`, `precise::rsqrt`, and Apple M5 NAX `matmul2d` cooperative tensor instructions are modeled as uninterpreted opaque functions (`evalExpr`) with zero algebraic axioms.
 - **Faithfulness of Transcription & Metal Compiler Codegen**: The correspondence between C++/Zig/MSL source text and Lean models, Metal shader compilation flags (`MTLMathModeSafe` / `.precise`), and host-device ABI struct layouts (`comptime` `@sizeOf`/`@offsetOf` checks) are outside Lean's TCB.
-- **Silicon Proof-of-Execution**: Verified directly on 80-core Apple M5 Ultra hardware by:
-  1. `mlx_0ulp_oracle_test.zig` (strict 0-ULP per-op Metal kernel parity oracle against Stock MLX `0.33.0`), and
-  2. End-to-end Qwen4 512-token Greedy generation across **4/4 prompts (`WEB`, `P01`, `P14`, `P21`) passing 100% BIT-FOR-BIT `EXACT = True`** vs Stock MLX `0.33.0` (`PG=1, OV=1`), 100% bit-for-bit repeat determinism (`R1 == R2`), and `-22.4 GB` peak memory reduction (`54.7 GB` vs Stock `77.1 GB`).
+- **Hardware checks outside the Lean gate**: The Lean gate does not run GPU tests. Device checks live in `src/gpu_tests.zig` (for example `zig build gpu-test -Dqs-filter="RMSNorm paired"` for the BF16 RMSNorm rounding-order case) and in [the Qwen4 port verification](../../docs/QWEN4-PORT.md), which records a 2026-12-15 P01 run on qualification-host-1 with 17,725 prompt tokens and 1,024 generated tokens matching stock MLX generated text. Earlier Wave 11 oracle, 512-token multi-prompt and peak-memory figures are not checked in and are not claimed by this gate.
 
 ## Module Overview
 
