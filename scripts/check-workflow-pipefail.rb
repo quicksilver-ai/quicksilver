@@ -1,11 +1,12 @@
 #!/usr/bin/env ruby
-# Fail-closed pipeline checker for VL-D C04: every workflow shell is exactly
-# "bash -eo pipefail {0}" and every uses: is an exact allowlist entry.
+# Fail-closed pipeline checker for VL-D C04: every run: step's effective shell is
+# exactly "bash -eo pipefail {0}" and every uses: is an exact allowlist entry.
 # Reads only what the runner loads: real *.yml/*.yaml files in <arg>/workflows.
 
 require "yaml"
 
 ALLOWED_SHELL = "bash -eo pipefail {0}".freeze
+RUNNER_DEFAULT = "bash -e {0}".freeze
 ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact)@[0-9a-f]{40}\z/
 ALLOWED_DEFAULTS_KEYS = ["run"].freeze
 ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
@@ -65,11 +66,6 @@ def expression_key_errors(file, obj, path, errs, seen = {})
   end
 end
 
-def check_shell(file, key_path, value, errs)
-  return if value.is_a?(String) && value == ALLOWED_SHELL
-  errs << "#{file}: #{key_path}: must equal #{ALLOWED_SHELL.inspect} (got #{value.inspect})"
-end
-
 def check_uses(file, key_path, value, level, names, errs)
   unless value.is_a?(String)
     errs << "#{file}: #{key_path}.uses: must be a string (got #{value.inspect})"
@@ -90,27 +86,63 @@ def check_mapping_keys(file, key_path, value, allowed, errs)
   end
 end
 
-def check_defaults(file, key_path, defaults, require_shell, errs)
+# Validates a defaults block's shape and returns its run mapping
+# (nil when the block or its run key is absent).
+def run_mapping(file, key_path, defaults, errs)
   unless defaults.is_a?(Hash)
     errs << "#{file}: #{key_path}: must be a mapping"
-    return
+    return nil
   end
   check_mapping_keys(file, key_path, defaults, ALLOWED_DEFAULTS_KEYS, errs)
-  unless defaults.key?("run")
-    errs << "#{file}: #{key_path}.run.shell: must equal #{ALLOWED_SHELL.inspect} (got nil)" if require_shell
-    return
-  end
+  return nil unless defaults.key?("run")
   run = defaults["run"]
   unless run.is_a?(Hash)
     errs << "#{file}: #{key_path}.run: must be a mapping"
-    return
+    return nil
   end
   check_mapping_keys(file, "#{key_path}.run", run, ALLOWED_RUN_KEYS, errs)
-  if run.key?("shell")
-    check_shell(file, "#{key_path}.run.shell", run["shell"], errs)
-  elsif require_shell
-    errs << "#{file}: #{key_path}.run.shell: must equal #{ALLOWED_SHELL.inspect} (got nil)"
+  run
+end
+
+# Resolves the shell for one token order. Each defaults token with a run
+# mapping replaces the whole run dictionary; a run mapping without shell
+# yields the runner default, not the other level's shell.
+def resolve_shell(step, run_tokens)
+  if step.key?("shell")
+    shell = step["shell"]
+    return [shell, "step shell"] unless shell.is_a?(String) && shell.empty?
+    return [RUNNER_DEFAULT, "runner default (empty step shell)"]
   end
+  value = RUNNER_DEFAULT
+  source = "runner default"
+  run_tokens.each do |run, path|
+    next if run.nil?
+    if run.key?("shell") && !(run["shell"].is_a?(String) && run["shell"].empty?)
+      value = run["shell"]
+      source = "#{path}.shell"
+    else
+      value = RUNNER_DEFAULT
+      source = "runner default (#{path} has no shell)"
+    end
+  end
+  [value, source]
+end
+
+# Effective shell for a run: step must equal ALLOWED_SHELL under both token
+# orders (workflow then job, and job then workflow).
+def effective_shell(step, job_run, wf_run, job_path)
+  orders = [
+    [[wf_run, "defaults.run"], [job_run, "#{job_path}.defaults.run"]],
+    [[job_run, "#{job_path}.defaults.run"], [wf_run, "defaults.run"]],
+  ]
+  orders.map { |tokens| resolve_shell(step, tokens) }
+end
+
+def check_step_shell(file, key_path, step, job_run, wf_run, job_path, errs)
+  results = effective_shell(step, job_run, wf_run, job_path)
+  return if results.all? { |value, _| value.is_a?(String) && value == ALLOWED_SHELL }
+  got = results.map { |value, source| "#{value.inspect} via #{source}" }.join(" | ")
+  errs << "#{file}: #{key_path}.shell: effective shell must equal #{ALLOWED_SHELL.inspect} (got #{got})"
 end
 
 def check_workflow(file, doc, names, errs)
@@ -120,11 +152,9 @@ def check_workflow(file, doc, names, errs)
   end
   expression_key_errors(file, doc, "", errs)
 
-  if !doc.key?("defaults")
-    errs << "#{file}: defaults.run.shell: must equal #{ALLOWED_SHELL.inspect} (got nil)"
-  else
-    check_defaults(file, "defaults", doc["defaults"], true, errs)
-  end
+  wf_run = if doc.key?("defaults")
+             run_mapping(file, "defaults", doc["defaults"], errs)
+           end
 
   jobs = doc["jobs"]
   unless jobs.is_a?(Hash)
@@ -137,7 +167,7 @@ def check_workflow(file, doc, names, errs)
       errs << "#{file}: #{jp}: must be a mapping"
       next
     end
-    check_defaults(file, "#{jp}.defaults", job["defaults"], false, errs) if job.key?("defaults")
+    job_run = job.key?("defaults") ? run_mapping(file, "#{jp}.defaults", job["defaults"], errs) : nil
     if job.key?("uses")
       check_uses(file, jp, job["uses"], :job, names, errs)
     end
@@ -155,7 +185,11 @@ def check_workflow(file, doc, names, errs)
         label = step["name"] || step["id"] || "index #{idx}"
         sp = "#{jp}.steps[#{label}]"
         check_uses(file, sp, step["uses"], :step, names, errs) if step.key?("uses")
-        check_shell(file, "#{sp}.shell", step["shell"], errs) if step.key?("shell")
+        if step.key?("run")
+          check_step_shell(file, sp, step, job_run, wf_run, jp, errs)
+        elsif step.key?("shell")
+          errs << "#{file}: #{sp}.shell: shell on a step without run"
+        end
       end
     elsif !job.key?("uses")
       errs << "#{file}: #{jp}.steps: missing steps list"
@@ -173,8 +207,19 @@ end
 errors = entry_errs.dup
 names.each do |name|
   path = File.join(dir, "workflows", name)
+  text = File.read(path)
   begin
-    doc = YAML.safe_load(File.read(path), aliases: true)
+    stream = Psych.parse_stream(text, filename: path)
+  rescue StandardError => e
+    errors << "#{path}: YAML parse error: #{e.message}"
+    next
+  end
+  if stream.children.length != 1
+    errors << "#{path}: must contain exactly one YAML document (got #{stream.children.length})"
+    next
+  end
+  begin
+    doc = YAML.safe_load(text, aliases: true, filename: path)
   rescue StandardError => e
     errors << "#{path}: YAML parse error: #{e.message}"
     next

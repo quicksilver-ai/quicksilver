@@ -60,7 +60,7 @@ jobs:
       - run: echo ok | tee out.log
 YAML
 expect_fail_msg "C04b missing defaults.run.shell rejected" "$TMP/missing-default" \
-  "$TMP/missing-default/workflows/bad.yml: defaults.run.shell: must equal"
+  "$TMP/missing-default/workflows/bad.yml: jobs.build.steps[index 0].shell: effective shell must equal"
 
 # Step shell "bash" is refused because it is not the allowed string; the runner itself
 # runs an explicit bash with pipefail. Refusing it is policy.
@@ -99,7 +99,7 @@ jobs:
       - run: echo ok
 YAML
 expect_fail_msg "C04d job shell override without pipefail rejected" "$TMP/bad-job-shell" \
-  "$TMP/bad-job-shell/workflows/job-override.yml: jobs.build.defaults.run.shell:"
+  "$TMP/bad-job-shell/workflows/job-override.yml: jobs.build.steps[index 0].shell: effective shell must equal"
 
 mkdir -p "$TMP/bad-local-step/workflows"
 cat > "$TMP/bad-local-step/workflows/w.yml" <<'YAML'
@@ -132,7 +132,7 @@ jobs:
       - run: echo ok
 YAML
 expect_fail_msg "C04j +o pipefail negation rejected" "$TMP/bad-plus-pipefail" \
-  "$TMP/bad-plus-pipefail/workflows/neg.yml: defaults.run.shell:"
+  "$TMP/bad-plus-pipefail/workflows/neg.yml: jobs.build.steps[index 0].shell: effective shell must equal"
 
 mkdir -p "$TMP/bad-plus-e/workflows"
 cat > "$TMP/bad-plus-e/workflows/neg.yml" <<'YAML'
@@ -166,7 +166,7 @@ jobs:
       - run: echo ok
 YAML
 expect_fail_msg "C04l shell string differing from the allowlist rejected" "$TMP/bad-reenabled" \
-  "$TMP/bad-reenabled/workflows/ok.yml: defaults.run.shell:"
+  "$TMP/bad-reenabled/workflows/ok.yml: jobs.build.steps[index 0].shell: effective shell must equal"
 
 mkdir -p "$TMP/bad-local-uses/workflows"
 cat > "$TMP/bad-local-uses/workflows/outside.yml" <<'YAML'
@@ -536,7 +536,7 @@ jobs:
         run: false | true
 YAML
 expect_fail_msg "R06 matrix-expanded job shell refused" "$TMP/r06/github" \
-  "$TMP/r06/github/workflows/w.yml: jobs.build.defaults.run.shell: must equal"
+  "$TMP/r06/github/workflows/w.yml: jobs.build.steps[Matrix shell step].shell: effective shell must equal"
 
 mkdir -p "$TMP/r07/github/workflows"
 cat > "$TMP/r07/github/workflows/w.yml" <<'YAML'
@@ -554,7 +554,7 @@ jobs:
         run: false | true
 YAML
 expect_fail_msg "R07 repo path shell refused" "$TMP/r07/github" \
-  "$TMP/r07/github/workflows/w.yml: jobs.build.steps[Repo path bash].shell: must equal"
+  "$TMP/r07/github/workflows/w.yml: jobs.build.steps[Repo path bash].shell: effective shell must equal"
 
 mkdir -p "$TMP/r08/github/workflows"
 cat > "$TMP/r08/github/workflows/w.yml" <<'YAML'
@@ -689,7 +689,7 @@ jobs:
         run: false | true
 YAML
 expect_fail_msg "R12 hidden workflow file checked" "$TMP/r12/github" \
-  "$TMP/r12/github/workflows/.h.yml: defaults.run.shell: must equal"
+  "$TMP/r12/github/workflows/.h.yml: jobs.build.steps[Hidden step].shell: effective shell must equal"
 
 mkdir -p "$TMP/r13/github/workflows" "$TMP/r13/github/actions" "$TMP/r13/outside"
 cat > "$TMP/r13/outside/action.yml" <<'YAML'
@@ -789,7 +789,7 @@ jobs:
         run: false | true
 YAML
 expect_fail_msg "N1 shell -c trick refused" "$TMP/n1/github" \
-  "$TMP/n1/github/workflows/w.yml: defaults.run.shell:"
+  "$TMP/n1/github/workflows/w.yml: jobs.build.steps[Shell c trick].shell: effective shell must equal"
 
 mkdir -p "$TMP/n2/github/workflows"
 cat > "$TMP/n2/github/workflows/w.yml" <<'YAML'
@@ -810,6 +810,209 @@ jobs:
 YAML
 expect_fail_msg "N2 docker:// step refused" "$TMP/n2/github" \
   "$TMP/n2/github/workflows/w.yml: jobs.build.steps[Docker step].uses: not an allowlisted uses"
+
+mkdir -p "$TMP/t-shell-no-run/workflows"
+cat > "$TMP/t-shell-no-run/workflows/w.yml" <<'YAML'
+name: ShellNoRun
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Shell only step
+        shell: bash -eo pipefail {0}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+YAML
+expect_fail_msg "T15 shell on a step without run fails" "$TMP/t-shell-no-run" \
+  "$TMP/t-shell-no-run/workflows/w.yml: jobs.build.steps[Shell only step].shell: shell on a step without run"
+
+mkdir -p "$TMP/t-uses-suffix/workflows"
+cat > "$TMP/t-uses-suffix/workflows/w.yml" <<'YAML'
+name: UsesSuffix
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Long sha
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af6772620
+      - name: Suffix text
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262-x
+YAML
+expect_fail_msg "T16 uses with extra characters after the sha fails (long)" "$TMP/t-uses-suffix" \
+  "$TMP/t-uses-suffix/workflows/w.yml: jobs.build.steps[Long sha].uses: not an allowlisted uses"
+expect_fail_msg "T16 uses with extra characters after the sha fails (suffix)" "$TMP/t-uses-suffix" \
+  "$TMP/t-uses-suffix/workflows/w.yml: jobs.build.steps[Suffix text].uses: not an allowlisted uses"
+
+# rev 2.2: 48 combinations of step shell (ok/bad/absent), job defaults.run and
+# workflow defaults.run (absent/ok/bad/no-shell).
+mkdir -p "$TMP/combos"
+combo_pass=0
+combo_fail=0
+for step_state in ok bad absent; do
+  for job_state in absent ok bad no-shell; do
+    for wf_state in absent ok bad no-shell; do
+      d="$TMP/combos/$step_state-$job_state-$wf_state/workflows"
+      mkdir -p "$d"
+      f="$d/w.yml"
+      {
+        printf 'name: Combo\non: push\n'
+        case "$wf_state" in
+          absent) ;;
+          ok) printf 'defaults:\n  run:\n    shell: bash -eo pipefail {0}\n' ;;
+          bad) printf 'defaults:\n  run:\n    shell: sh {0}\n' ;;
+          no-shell) printf 'defaults:\n  run:\n    working-directory: sub\n' ;;
+        esac
+        printf 'jobs:\n  build:\n    runs-on: ubuntu-24.04\n'
+        case "$job_state" in
+          absent) ;;
+          ok) printf '    defaults:\n      run:\n        shell: bash -eo pipefail {0}\n' ;;
+          bad) printf '    defaults:\n      run:\n        shell: sh {0}\n' ;;
+          no-shell) printf '    defaults:\n      run:\n        working-directory: sub\n' ;;
+        esac
+        printf '    steps:\n      - name: Step\n'
+        case "$step_state" in
+          ok) printf '        shell: bash -eo pipefail {0}\n' ;;
+          bad) printf '        shell: sh {0}\n' ;;
+          absent) ;;
+        esac
+        printf '        run: echo ok\n'
+      } > "$f"
+      expect_pass_row=0
+      if [ "$step_state" = "ok" ]; then
+        expect_pass_row=1
+      elif [ "$step_state" = "absent" ]; then
+        if [ "$job_state" != "bad" ] && [ "$job_state" != "no-shell" ] \
+           && [ "$wf_state" != "bad" ] && [ "$wf_state" != "no-shell" ] \
+           && ! { [ "$job_state" = "absent" ] && [ "$wf_state" = "absent" ]; }; then
+          expect_pass_row=1
+        fi
+      fi
+      rc=0
+      out=$(ruby "$CHECKER" "$TMP/combos/$step_state-$job_state-$wf_state" 2>&1) || rc=$?
+      if [ "$expect_pass_row" -eq 1 ]; then
+        if [ "$rc" -eq 0 ]; then
+          combo_pass=$((combo_pass + 1))
+        else
+          combo_fail=$((combo_fail + 1))
+          echo "FAIL combo $step_state/$job_state/$wf_state expected PASS got: $out" >&2
+        fi
+      else
+        if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -Fq "FAIL: $f: jobs.build.steps[Step].shell: effective shell must equal"; then
+          combo_pass=$((combo_pass + 1))
+        else
+          combo_fail=$((combo_fail + 1))
+          echo "FAIL combo $step_state/$job_state/$wf_state expected FAIL got rc=$rc: $out" >&2
+        fi
+      fi
+    done
+  done
+done
+if [ "$combo_fail" -eq 0 ] && [ "$combo_pass" -eq 48 ]; then
+  pass "E1 48 step/job/workflow shell combinations (19 pass, 29 fail)"
+else
+  fail "E1 48 step/job/workflow shell combinations" "passed=$combo_pass failed=$combo_fail"
+fi
+
+mkdir -p "$TMP/p1/workflows"
+cat > "$TMP/p1/workflows/w.yml" <<'YAML'
+name: P1
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: sub
+    steps:
+      - run: false | true
+YAML
+expect_fail_msg "P1 job defaults.run without shell fails" "$TMP/p1" \
+  "$TMP/p1/workflows/w.yml: jobs.build.steps[index 0].shell: effective shell must equal"
+
+mkdir -p "$TMP/p2/workflows"
+cat > "$TMP/p2/workflows/w.yml" <<'YAML'
+name: P2 safe
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+---
+name: P2 unsafe
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - shell: sh
+        run: false | true
+YAML
+expect_fail_msg "P2 multi-document workflow fails" "$TMP/p2" \
+  "$TMP/p2/workflows/w.yml: must contain exactly one YAML document"
+
+mkdir -p "$TMP/p4/workflows"
+cat > "$TMP/p4/workflows/w.yml" <<'YAML'
+name: P4
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: ""
+    steps:
+      - run: false | true
+YAML
+expect_fail_msg "P4 empty job shell fails" "$TMP/p4" \
+  "$TMP/p4/workflows/w.yml: jobs.build.steps[index 0].shell: effective shell must equal"
+
+mkdir -p "$TMP/p5/workflows"
+cat > "$TMP/p5/workflows/w.yml" <<'YAML'
+name: P5
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - shell: ""
+        run: false | true
+YAML
+expect_fail_msg "P5 empty step shell fails" "$TMP/p5" \
+  "$TMP/p5/workflows/w.yml: jobs.build.steps[index 0].shell: effective shell must equal"
+
+mkdir -p "$TMP/p6/workflows"
+cat > "$TMP/p6/workflows/w.yml" <<'YAML'
+name: P6
+on: push
+defaults: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: false | true
+YAML
+expect_fail_msg "P6 empty workflow defaults fails" "$TMP/p6" \
+  "$TMP/p6/workflows/w.yml: jobs.build.steps[index 0].shell: effective shell must equal"
 
 cat > "$TMP/qpk-panic" <<'SH'
 #!/bin/sh
