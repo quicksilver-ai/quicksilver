@@ -78,7 +78,7 @@ pub fn preflight(
 ) !Replay {
     const locked = lf.resolution orelse {
         if (lf.legacy_v1) {
-            std.debug.print("qpk: run a full qpk install to migrate the v1 lock\n", .{});
+            std.debug.print("qpk: run qpk lock to migrate the v1 lock\n", .{});
             return error.LegacyLockfile;
         }
         std.debug.print("qpk: lock has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{});

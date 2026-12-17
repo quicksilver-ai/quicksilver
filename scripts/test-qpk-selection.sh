@@ -111,7 +111,14 @@ YAML
 parent a '^1.0.0'
 parent b '<1.5.0'
 "$qpk" init diamond
-"$qpk" install ./a ./b
+if "$qpk" install ./a ./b >log 2>&1; then
+  echo "ERROR: qpk install resolved unpinned transitive SemVer ranges without qpk lock" >&2
+  exit 1
+fi
+grep -q UnpinnedDependency log
+"$qpk" add ./a --no-install
+"$qpk" add ./b --no-install
+"$qpk" lock
 left=$("$qpk" path selected --from a)
 test "$left" = "$("$qpk" path selected --from b)"
 git -C ../upstream show HEAD^:src/core/file.zig | cmp - "$left/src/core/file.zig"
@@ -119,7 +126,7 @@ cp quickpack.lock original
 "$qpk" install
 cmp original quickpack.lock
 parent c '^2.0.0'
-"$qpk" install ./c
+"$qpk" add ./c
 test "$left" != "$("$qpk" path selected --from c)"
 "$qpk" install --offline
 # Re-resolve all three together without pins. The incompatible branch

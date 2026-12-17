@@ -69,9 +69,6 @@ pub const InstallOptions = struct {
     /// once into immutable commit SHAs + `sha256-tree-v2` digests in `quickpack.lock`.
     /// Direct fetches and `qpk install` default to `false` (require immutable pins or a valid lock).
     allow_resolution: bool = false,
-    /// True only during a full non-frozen migration from a legacy v1 lockfile (which still requires
-    /// full commit SHAs on remote entries).
-    allow_legacy_v1: bool = false,
     /// Base URL for Hugging Face API/file fetches (overrideable only by unit tests for loopback fixtures).
     hf_api_base: []const u8 = "https://huggingface.co",
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
@@ -899,15 +896,10 @@ fn canHonorPinnedLock(
     dep: *const manifest.DepSpec,
     git_url: []const u8,
     lock: *const manifest.LockEntry,
-    allow_legacy_v1: bool,
 ) bool {
     if (lock.source != dep.source) return false;
     if (!optStrEql(lock.subdir, dep.subdir)) return false;
-    if (allow_legacy_v1) {
-        manifest.validateLockedCommit(lock) catch return false;
-    } else {
-        _ = manifest.validateLockedPin(lock) catch return false;
-    }
+    _ = manifest.validateLockedPin(lock) catch return false;
     const commit = lock.commit orelse return false;
     const expected = std.fmt.allocPrint(allocator, "git+{s}{s}{s}@{s}", .{
         git_url, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
@@ -926,15 +918,10 @@ fn canHonorPinnedHfLock(
     dep: *const manifest.DepSpec,
     repo: []const u8,
     lock: *const manifest.LockEntry,
-    allow_legacy_v1: bool,
 ) bool {
     if (lock.source != .hf) return false;
     if (!optStrEql(lock.subdir, dep.subdir)) return false;
-    if (allow_legacy_v1) {
-        manifest.validateLockedCommit(lock) catch return false;
-    } else {
-        _ = manifest.validateLockedPin(lock) catch return false;
-    }
+    _ = manifest.validateLockedPin(lock) catch return false;
     const commit = lock.commit orelse return false;
     const expected = std.fmt.allocPrint(allocator, "hf://{s}{s}{s}@{s}", .{
         repo, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
@@ -1211,11 +1198,7 @@ pub fn installDepWithOptions(
     // to a manifest ref like `rev: main` after lock time.
     if (!options.allow_update and !options.allow_resolution) {
         if (options.pinned_lock) |pin| {
-            if (options.allow_legacy_v1) {
-                try manifest.validateLockedCommit(pin);
-            } else {
-                _ = try manifest.validateLockedPin(pin);
-            }
+            _ = try manifest.validateLockedPin(pin);
         }
     }
 
@@ -1345,7 +1328,7 @@ pub fn installDepWithOptions(
                 // Honor pinned lockfile when still satisfying the manifest range
                 // (and no extra diamond intersection constraints are requested), unless `allow_update` (`qpk update`).
                 if (!options.allow_update and options.extra_version_ranges.len == 0 and options.pinned_lock != null and
-                    canHonorPinnedLock(allocator, dep, git_url, options.pinned_lock.?, options.allow_legacy_v1))
+                    canHonorPinnedLock(allocator, dep, git_url, options.pinned_lock.?))
                 {
                     const pin = options.pinned_lock.?;
                     target_ref = pin.commit.?;
@@ -1416,7 +1399,7 @@ pub fn installDepWithOptions(
 
             if (dep.version == null and !options.allow_update) {
                 if (options.pinned_lock) |pin| {
-                    if (canHonorPinnedLock(allocator, dep, git_url, pin, options.allow_legacy_v1)) {
+                    if (canHonorPinnedLock(allocator, dep, git_url, pin)) {
                         target_ref = pin.commit.?;
                         honored_pin = true;
                     }
@@ -1463,7 +1446,7 @@ pub fn installDepWithOptions(
             var honored_pin = false;
             if (!options.allow_update) {
                 if (options.pinned_lock) |pin| {
-                    if (canHonorPinnedHfLock(allocator, dep, repo, pin, options.allow_legacy_v1)) {
+                    if (canHonorPinnedHfLock(allocator, dep, repo, pin)) {
                         rev = pin.commit.?;
                         honored_pin = true;
                     }
@@ -2222,7 +2205,6 @@ const GraphResolver = struct {
             .peer_ranges = peers.items,
             .allow_update = self.options.allow_update,
             .allow_resolution = self.options.allow_resolution,
-            .allow_legacy_v1 = self.options.allow_legacy_v1,
             .expected_fingerprint = self.options.expected_fingerprint,
             .hf_api_base = self.options.hf_api_base,
             .store_root = self.options.store_root,
@@ -2823,7 +2805,7 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
     }
 }
 
-fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
+pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
     for (lf.entries.items) |e| {
         const expected_hex = try manifest.validateLockedPin(&e);
         const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ root, e.kind.storeSubdir(), e.name });

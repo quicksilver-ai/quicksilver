@@ -3810,6 +3810,51 @@ test "quickpack.approval: R26 runtimeDigest binds commit SHA, repo, and version"
     try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_ver));
 }
 
+test "quickpack.fetcher: verifyGeneration enforces full commit SHA via validateLockedPin" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store);
+    const pkg_dir = try std.fmt.allocPrint(alloc, "{s}/libs/remote_dep", .{store});
+    defer alloc.free(pkg_dir);
+
+    try std.Io.Dir.cwd().createDirPath(io, pkg_dir);
+    const data_path = try std.fmt.allocPrint(alloc, "{s}/data.txt", .{pkg_dir});
+    defer alloc.free(data_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = data_path, .data = "hello\n" });
+    const raw_hex = try fetcher.sha256Path(alloc, pkg_dir);
+    const v2_digest = try manifest.formatTreeDigestV2(alloc, &raw_hex);
+    defer alloc.free(v2_digest);
+
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    try lf.entries.append(alloc, .{
+        .name = try alloc.dupe(u8, "remote_dep"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = try alloc.dupe(u8, "git+https://github.com/org/remote_dep.git@main"),
+        .sha256 = try alloc.dupe(u8, v2_digest),
+        .install_path = try alloc.dupe(u8, ".quickpack/libs/remote_dep"),
+        .commit = null,
+    });
+
+    // Missing commit on remote entry MUST fail closed even when sha256-tree-v2 matches on disk.
+    try std.testing.expectError(error.UnpinnedLockEntry, fetcher.verifyGeneration(alloc, store, &lf));
+
+    // Branch name instead of full commit SHA MUST also fail closed.
+    lf.entries.items[0].commit = try alloc.dupe(u8, "main");
+    try std.testing.expectError(error.UnpinnedLockEntry, fetcher.verifyGeneration(alloc, store, &lf));
+
+    // Full 40-hex commit SHA passes generation verification.
+    alloc.free(lf.entries.items[0].commit.?);
+    lf.entries.items[0].commit = try alloc.dupe(u8, "0123456789abcdef0123456789abcdef01234567");
+    try fetcher.verifyGeneration(alloc, store, &lf);
+}
+
 test {
     std.testing.refAllDecls(yaml);
     std.testing.refAllDecls(scanner);

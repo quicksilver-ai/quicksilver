@@ -49,12 +49,12 @@ const USAGE =
     \\                                           Resolve manifest branches, tags & SemVer ranges once into immutable commit SHAs + digests in quickpack.lock
     \\  qpk install | i [name|spec...] [--frozen] [--offline] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
     \\                                           Install dependencies into .quickpack/ (honoring quickpack.lock & recipes) & write quickpack.lock
-    \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
+    \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--no-build]
     \\                                           Re-resolve highest satisfying SemVer tags (or `qpk update quicksilver`) & refresh quickpack.lock
     \\  qpk recipe inspect <file> [--endpoint <ep>] [--device <dev>]
     \\                                           Inspect an external device recipe, its target predicates, overrides, patches & host match
-    \\  qpk recipe apply <file> [--endpoint <ep>] [--device <dev>] [--no-build]
-    \\                                           Install dependencies with an external device recipe applied (alias for `qpk install --recipe <file>`)
+    \\  qpk recipe apply <file> [--endpoint <ep>] [--device <dev>] [--allow-builds | --no-build]
+    \\                                           Install dependencies with an external device recipe applied from quickpack.lock (alias for `qpk install --recipe <file>`)
     \\  qpk adapt <dir> [--name <n>] [--kind <k>] [--overlay <file>] [--write]
     \\                                           Inspect a non-Quicksilver repo (Cargo/CMake/Zig/Make/HF) & print/write its synthesized quickpack.yaml
     \\  qpk resolve [dep] [--endpoint <metal|cuda|cpu>] [--device <dev>] [--recipe <file>...]
@@ -344,7 +344,7 @@ fn cmdAdd(
     try m.deps.append(allocator, dep);
     dep_owned = false;
     const install_args: []const []const u8 = if (explicit_ep) |ep| &.{ "--endpoint", ep, dep_name } else &.{dep_name};
-    try saveAndInstall(allocator, io, env_map, &m, if (no_install) null else install_args);
+    try saveAndInstall(allocator, io, env_map, &m, if (no_install) null else install_args, .resolve_add);
     std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 
 }
@@ -355,6 +355,7 @@ fn saveAndInstall(
     env_map: *const std.process.Environ.Map,
     m: *const manifest.Manifest,
     args: ?[]const []const u8,
+    mode: InstallMode,
 ) !void {
     const before = try std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(before);
@@ -371,7 +372,7 @@ fn saveAndInstall(
             }
         } else |_| {}
     }
-    if (args) |install_args| try cmdInstallWithMode(allocator, io, env_map, install_args, .resolve_add);
+    if (args) |install_args| try cmdInstallWithMode(allocator, io, env_map, install_args, mode);
 }
 
 fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
@@ -489,7 +490,11 @@ fn cmdInstallWithMode(
     }
 
     if (allow_builds and no_build) return error.InvalidArgs;
-    if (mode == .lock and (allow_builds or frozen or offline or inline_specs.items.len != 0 or request != null)) return error.InvalidArgs;
+    if (allow_resolution and allow_builds) {
+        std.debug.print("qpk: --allow-builds cannot be used with resolving commands (lock, add, update); lock first, then run `qpk install --allow-builds`\n", .{});
+        return error.InvalidArgs;
+    }
+    if (mode == .lock and (frozen or offline or inline_specs.items.len != 0 or request != null)) return error.InvalidArgs;
     if (request != null and (allow_builds or frozen or offline or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
     const locked_mode = frozen or offline;
     if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
@@ -498,7 +503,10 @@ fn cmdInstallWithMode(
     defer if (reader_lease) |*rl| rl.deinit();
     var lf = try resolution.load(allocator, io, locked_mode or allow_update);
     defer lf.deinit();
-    const allow_legacy_v1 = lf.legacy_v1 and !locked_mode and mode == .install and filter_names.items.len == 0;
+    if (lf.legacy_v1 and mode == .install) {
+        std.debug.print("qpk: legacy v1 lockfile cannot be used with install; run `qpk lock` to migrate the v1 lock\n", .{});
+        return error.LegacyLockfile;
+    }
     const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
 
     var m = try readManifest(allocator, io);
@@ -521,7 +529,7 @@ fn cmdInstallWithMode(
         for (cli_recipes.items) |recipe_path| try filter_names.appendSlice(allocator, &.{ "--recipe", recipe_path });
         if (allow_builds) try filter_names.append(allocator, "--allow-builds");
         if (no_build) try filter_names.append(allocator, "--no-build");
-        return saveAndInstall(allocator, io, env_map, &m, filter_names.items);
+        return saveAndInstall(allocator, io, env_map, &m, filter_names.items, mode);
     }
 
     var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
@@ -588,7 +596,6 @@ fn cmdInstallWithMode(
         .{
             .allow_update = allow_update,
             .allow_resolution = allow_resolution,
-            .allow_legacy_v1 = allow_legacy_v1,
             .run_builds = allow_builds,
             .request = if (request) |*r| r else null,
             .device = rc.probe.device,
@@ -1028,7 +1035,7 @@ fn cmdRecipe(
         try fwd.append(allocator, "--recipe");
         try fwd.append(allocator, recipe_file);
         for (args[2..]) |a| try fwd.append(allocator, a);
-        try cmdInstallWithMode(allocator, io, env_map, fwd.items, .resolve_add);
+        try cmdInstallWithMode(allocator, io, env_map, fwd.items, .install);
         return;
     }
     if (!std.mem.eql(u8, sub, "inspect")) {

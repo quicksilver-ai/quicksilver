@@ -1618,7 +1618,7 @@ pub fn parseTreeDigest(raw: []const u8) error{ UnsupportedDigestAlgorithm, Inval
             return .{ .algo = .v1_legacy, .hex = hex };
         }
         std.debug.print(
-            "qpk: unsupported tree digest algorithm '{s}'; run `rm quickpack.lock && qpk install` to refresh to {s}\n",
+            "qpk: unsupported tree digest algorithm '{s}'; run `rm quickpack.lock && qpk lock` to refresh to {s}\n",
             .{ algo, TREE_DIGEST_ALGO },
         );
         return error.UnsupportedDigestAlgorithm;
@@ -1635,7 +1635,7 @@ pub fn requireTreeDigestV2(raw: []const u8, pkg_name: []const u8) error{ LegacyD
     const td = try parseTreeDigest(raw);
     if (td.algo != .sha256_tree_v2) {
         std.debug.print(
-            "qpk: legacy v1 tree digest for '{s}'; run `qpk install` to refresh quickpack.lock to {s}\n",
+            "qpk: legacy v1 tree digest for '{s}'; run `qpk lock` to refresh quickpack.lock to {s}\n",
             .{ pkg_name, TREE_DIGEST_ALGO },
         );
         return error.LegacyDigest;
