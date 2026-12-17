@@ -411,6 +411,13 @@ pub fn build(b: *std.Build) void {
     const lib_step = b.step("lib", "Build libquicksilver.dylib (C ABI: qs_ext_* + optional drop-in mlx_*)");
     lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
 
+    const c_abi_tests = b.addTest(.{
+        .name = "quicksilver-c-abi-test",
+        .filters = filters,
+        .root_module = c_abi_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(c_abi_tests).step);
+
     // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`).
     const qpk_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickpack/src/main.zig"),
