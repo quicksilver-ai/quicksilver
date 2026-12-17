@@ -1602,6 +1602,23 @@ test "native llm: backend-neutral CPU reference oracle (llm_ref)" {
     try ref.attention(&aq, &ak, &av, &ao, 1, 1, 1, 1, 2, 2, .{ .scale = 0.5, .causal = true, .causal_offset = 0 });
     try std.testing.expectEqual(bf(2.0), ao[0]);
 
+    // attention: SK > 256 keys must not overflow the fixed 256-entry score buffer.
+    {
+        const q1 = [_]u16{ bf(1.0), bf(0.0) };
+        var k300: [300 * 2]u16 = undefined;
+        var v300: [300 * 2]u16 = undefined;
+        for (0..300) |i| {
+            k300[i * 2] = bf(1.0);
+            k300[i * 2 + 1] = bf(0.0);
+            v300[i * 2] = bf(@floatFromInt(i + 1));
+            v300[i * 2 + 1] = bf(0.0);
+        }
+        var out300: [2]u16 = undefined;
+        try ref.attention(&q1, &k300, &v300, &out300, 1, 1, 1, 1, 300, 2, .{ .scale = 0.5, .causal = false });
+        // Equal scores -> uniform softmax over 300 keys -> mean value (1 + 300) / 2 = 150.5.
+        try std.testing.expectEqual(bf(150.5), out300[0]);
+    }
+
     // pagedGqaAttention: page_size 2, one page, seq_len 2.
     const pk = [_]u16{ bf(1), bf(0), bf(1), bf(0) };
     const pv = [_]u16{ bf(2), bf(2), bf(4), bf(4) };
