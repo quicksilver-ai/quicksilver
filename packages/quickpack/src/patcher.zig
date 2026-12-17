@@ -362,6 +362,42 @@ fn applySingleFilePatch(allocator: Allocator, io: std.Io, pkg_dir: []const u8, f
         defer allocator.free(full_z);
         const ftype = lstatFileTypeZ(full_z.ptr) orelse return PatchError.PatchContextMismatch;
         if (ftype != std.c.S.IFREG) return PatchError.PatchTargetEscape;
+        const orig_buf = cwd.readFileAlloc(io, full, allocator, .limited(32 * 1024 * 1024)) catch return PatchError.IoFailed;
+        defer allocator.free(orig_buf);
+        var split = try splitLinesBorrow(allocator, orig_buf);
+        defer split.lines.deinit(allocator);
+        const orig_lines = split.lines.items;
+        var src_idx: usize = 0;
+        for (fp.hunks.items) |*h| {
+            const target_start: usize = if (h.header.old_count == 0)
+                h.header.old_start
+            else blk_s: {
+                if (h.header.old_start == 0) return PatchError.InvalidPatchFormat;
+                break :blk_s h.header.old_start - 1;
+            };
+            if (target_start != src_idx or target_start > orig_lines.len) {
+                return PatchError.PatchContextMismatch;
+            }
+            for (h.ops.items) |op| {
+                switch (op) {
+                    .ctx => |expected| {
+                        if (src_idx >= orig_lines.len or !std.mem.eql(u8, orig_lines[src_idx], expected)) {
+                            return PatchError.PatchContextMismatch;
+                        }
+                        src_idx += 1;
+                    },
+                    .del => |expected| {
+                        if (src_idx >= orig_lines.len or !std.mem.eql(u8, orig_lines[src_idx], expected)) {
+                            return PatchError.PatchContextMismatch;
+                        }
+                        src_idx += 1;
+                    },
+                    .add => return PatchError.InvalidPatchFormat,
+                }
+            }
+        }
+        // The deletion must account for every line in the file. An empty file has none.
+        if (src_idx != orig_lines.len) return PatchError.PatchContextMismatch;
         cwd.deleteFile(io, full) catch return PatchError.IoFailed;
         return;
     }
