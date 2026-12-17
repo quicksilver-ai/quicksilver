@@ -844,11 +844,15 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af6772620
       - name: Suffix text
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262-x
+      - name: Newline after sha
+        uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262\nextra"
 YAML
 expect_fail_msg "T16 uses with extra characters after the sha fails (long)" "$TMP/t-uses-suffix" \
   "$TMP/t-uses-suffix/workflows/w.yml: jobs.build.steps[Long sha].uses: not an allowlisted uses"
 expect_fail_msg "T16 uses with extra characters after the sha fails (suffix)" "$TMP/t-uses-suffix" \
   "$TMP/t-uses-suffix/workflows/w.yml: jobs.build.steps[Suffix text].uses: not an allowlisted uses"
+expect_fail_msg "T16 uses with newline after the sha fails" "$TMP/t-uses-suffix" \
+  "$TMP/t-uses-suffix/workflows/w.yml: jobs.build.steps[Newline after sha].uses: not an allowlisted uses"
 
 # rev 2.2: 48 combinations of step shell (ok/bad/absent), job defaults.run and
 # workflow defaults.run (absent/ok/bad/no-shell).
@@ -963,6 +967,11 @@ jobs:
 YAML
 expect_fail_msg "P2 multi-document workflow fails" "$TMP/p2" \
   "$TMP/p2/workflows/w.yml: must contain exactly one YAML document"
+
+mkdir -p "$TMP/p2-empty/workflows"
+: > "$TMP/p2-empty/workflows/w.yml"
+expect_fail_msg "P2 empty workflow file fails" "$TMP/p2-empty" \
+  "$TMP/p2-empty/workflows/w.yml: must contain exactly one YAML document"
 
 mkdir -p "$TMP/p4/workflows"
 cat > "$TMP/p4/workflows/w.yml" <<'YAML'
