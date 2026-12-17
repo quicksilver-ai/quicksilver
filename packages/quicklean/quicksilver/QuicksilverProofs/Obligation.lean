@@ -3,11 +3,15 @@
   `@[model "id"]` plus claim-defeq, hash-verified audit checking (Epic #238, VL-B #241).
 
   Root-cause invariants:
-  1. Both `obligationExt` and `modelExt` are strictly `private` so downstream modules
-     cannot add entries without the attribute.
+  1. Both `obligationExt` and `modelExt` are `private` (blocking normal safe references),
+     and `auditLedger` is the actual trust boundary: even if an entry is forged via
+     `unsafe evalConst` + `addEntry`, `auditLedger` re-checks EVERY entry from scratch
+     against its claim-generated proposition, hashes, mutual exclusion, and core
+     assumptions, refuting any forged entry unless it genuinely proves its claim.
   2. No syntax vacuity denylist, no `"Generated*"` module-name heuristic, and no hand list:
      - Every obligation's exact proposition is GENERATED from its `ObligationClaim`
-       (`equiv`, `diverges`, or generator-emitted `spec`) over the unit definitions.
+       (`equiv`, `diverges`, or generator-emitted `spec`) over the unit definitions
+       (refusing degenerate same-definition claims `equiv d d` / `diverges d d`).
      - The discharging theorem's type must be definitionally equal (`Meta.isDefEq` at
        `.reducible` transparency so unit `def`s stay opaque) to that generated proposition.
        Any tautology (`threads 1 ≤ threads 1`, `threads 1 = threads 1 ∨ False`,
@@ -15,10 +19,13 @@
   3. Provenance & hash binding:
      - `auditLedger` compares each ledger obligation's `unitHash` (strict 64-hex SHA-256)
        against the same-run generator record (`GeneratedUnit`) for `req.unit`, verifies
-       every unit definition in `claim` is emitted by that generator and matches its
-       recomputed Lean-environment term hash (`computeDefHash`), and requires
-       `wholeUnit = true` on both ledger and generator (partial/legacy terms MUST record
-       `unverified`, never `proved`).
+       every unit definition in `claim` appears in `gen.termHashes` matching `computeDefHash`,
+       and requires `wholeUnit = true` on both ledger and generator (partial/legacy terms
+       MUST record `unverified`, never `proved`).
+     - Note: `termHashes` is a 64-bit structural Lean `Expr` fingerprint (`mixHash`) that
+       detects `.olean`/Lean-term drift relative to the same-run Lean audit input; it is
+       NOT cryptographically tied to the extractor's AST/IR SHA-256 `unitHash` (source-to-Lean
+       binding comes from regenerating terms in the same CI run and replaying via `lean4checker`).
   4. Audit-time re-check:
      - Re-verifies every registered `@[obligation]` and `@[model]` entry across all
        imported modules (theorem-only, core assumptions only, mutual exclusion, and
@@ -136,8 +143,9 @@ def isValidSha256 (s : String) : Bool :=
   s.length == 64 && s.toList.all fun c =>
     ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
 
-/-- Deterministic Lean-environment fingerprint of a `.defnInfo`'s type and value.
-    Used to bind the compiled Lean definition in `env` to the same-run generator record. -/
+/-- Deterministic 64-bit structural Lean `Expr` fingerprint of a `.defnInfo`'s level params,
+    type, and value (`mixHash`). Detects `.olean`/Lean-term drift relative to the same-run
+    audit input; NOT cryptographically tied to the extractor's SHA-256 `unitHash`. -/
 def computeDefHash (env : Environment) (defName : Name) : Option UInt64 :=
   match env.find? defName with
   | some (.defnInfo d) =>
@@ -163,6 +171,8 @@ def generateClaimProp (claim : ObligationClaim) : MetaM (Except String (List Nam
   let env ← getEnv
   match claim with
   | .equiv lhsDef rhsDef =>
+    if lhsDef == rhsDef then
+      return .error s!"degenerate equiv claim: lhs and rhs are the same definition '{lhsDef}'"
     let some (.defnInfo lhsInfo) := env.find? lhsDef
       | return .error s!"lhs unit definition '{lhsDef}' missing from environment"
     let some (.defnInfo rhsInfo) := env.find? rhsDef
@@ -179,6 +189,8 @@ def generateClaimProp (claim : ObligationClaim) : MetaM (Except String (List Nam
       Meta.mkForallFVars xs eqExpr
     return .ok (lhsInfo.levelParams, prop)
   | .diverges lhsDef rhsDef =>
+    if lhsDef == rhsDef then
+      return .error s!"degenerate diverges claim: lhs and rhs are the same definition '{lhsDef}'"
     let some (.defnInfo lhsInfo) := env.find? lhsDef
       | return .error s!"lhs unit definition '{lhsDef}' missing from environment"
     let some (.defnInfo rhsInfo) := env.find? rhsDef

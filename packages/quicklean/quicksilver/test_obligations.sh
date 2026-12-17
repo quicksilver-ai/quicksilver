@@ -40,7 +40,9 @@ expect_fail() {
   echo "REJECTED AS EXPECTED: $name"
 }
 
-# 1. Must-not-compile forge probes with positive control proving harness compiles cleanly.
+# 1. Safe references to private extensions fail to compile, AND an entry forged via
+#    unsafe evalConst + addEntry is still re-checked and refuted by auditLedger unless
+#    it genuinely proves its claim without forbidden assumptions.
 expect_pass forge_probe_control <<'EOF'
 import Lean
 import QuicksilverProofs.Obligation
@@ -51,7 +53,7 @@ open Lean in
 run_cmd modifyEnv fun env => env
 EOF
 
-expect_fail forge_probe_obligationExt 'Unknown identifier `QuicksilverProofs.Obligation.obligationExt.addEntry`' <<'EOF'
+expect_fail forge_probe_safe_obligationExt 'Unknown identifier `QuicksilverProofs.Obligation.obligationExt.addEntry`' <<'EOF'
 import Lean
 import QuicksilverProofs.Obligation
 
@@ -63,7 +65,7 @@ run_cmd do
   modifyEnv fun env => QuicksilverProofs.Obligation.obligationExt.addEntry env entry
 EOF
 
-expect_fail forge_probe_modelExt 'Unknown identifier `QuicksilverProofs.Obligation.modelExt.addEntry`' <<'EOF'
+expect_fail forge_probe_safe_modelExt 'Unknown identifier `QuicksilverProofs.Obligation.modelExt.addEntry`' <<'EOF'
 import Lean
 import QuicksilverProofs.Obligation
 
@@ -73,6 +75,75 @@ open Lean in
 run_cmd do
   let entry : QuicksilverProofs.Obligation.ModelEntry := { id := "forged.model", thmName := ``forged_model }
   modifyEnv fun env => QuicksilverProofs.Obligation.modelExt.addEntry env entry
+EOF
+
+expect_pass forge_probe_evalConst_refuted <<'EOF'
+import Lean
+import QuicksilverProofs.Obligation
+import QuicksilverProofs.GeneratedMathOrder
+
+open Lean
+open QuicksilverProofs.Obligation
+open QuicksilverProofs.MathOrder
+
+def forgeRefThreads (w : Nat) : Nat :=
+  if w ≤ 6656 then (w + 255) / 256 * 32 else 1024
+
+theorem forged_true : True := trivial
+
+unsafe def injectForgedEntryImpl (entry : ObligationEntry) : CoreM Unit := do
+  let env ← getEnv
+  let privName := (((Name.mkStr3 "_private" "QuicksilverProofs" "Obligation").num 0).str "QuicksilverProofs").str "Obligation" |>.str "obligationExt"
+  let ext ← ofExcept <| env.evalConst
+    (SimplePersistentEnvExtension ObligationEntry (Array ObligationEntry)) (← getOptions) privName
+  modifyEnv fun e => ext.addEntry e entry
+
+@[implemented_by injectForgedEntryImpl]
+opaque injectForgedEntry (entry : ObligationEntry) : CoreM Unit
+
+run_cmd do
+  Elab.Command.liftCoreM <| injectForgedEntry { id := "forged.eval_const", thmName := ``forged_true }
+  let env ← getEnv
+  unless (getObligations env).any (fun e => e.id == "forged.eval_const") do
+    throwError "expected forged entry to be present before audit"
+  let hOf (n : Name) : UInt64 := (computeDefHash env n).getD 0
+  let sha := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  let generated : Array GeneratedUnit := #[
+    { unit := "dispatchInference", unitHash := sha, wholeUnit := true,
+      termHashes := #[(``threads, hOf ``threads), (``forgeRefThreads, hOf ``forgeRefThreads)] }
+  ]
+  let ledger : Array LedgerObligation := #[
+    { id := "forged.eval_const", unit := "dispatchInference", unitHash := sha,
+      claim := .equiv ``threads ``forgeRefThreads, wholeUnit := true }
+  ]
+  let report ← Elab.Command.liftTermElabM (auditLedger ledger generated)
+  match report.obligations.find? (fun r => r.id == "forged.eval_const") with
+  | some { status := .refuted _, .. } => pure ()
+  | other => throwError "forged evalConst entry must be refuted by auditLedger, got {repr other}"
+EOF
+
+expect_fail forge_probe_evalConst_non_theorem "is not a theorem" <<'EOF'
+import Lean
+import QuicksilverProofs.Obligation
+
+open Lean
+open QuicksilverProofs.Obligation
+
+def forgedNotATheorem : Nat := 42
+
+unsafe def injectForgedDefImpl (entry : ObligationEntry) : CoreM Unit := do
+  let env ← getEnv
+  let privName := (((Name.mkStr3 "_private" "QuicksilverProofs" "Obligation").num 0).str "QuicksilverProofs").str "Obligation" |>.str "obligationExt"
+  let ext ← ofExcept <| env.evalConst
+    (SimplePersistentEnvExtension ObligationEntry (Array ObligationEntry)) (← getOptions) privName
+  modifyEnv fun e => ext.addEntry e entry
+
+@[implemented_by injectForgedDefImpl]
+opaque injectForgedDef (entry : ObligationEntry) : CoreM Unit
+
+run_cmd do
+  Elab.Command.liftCoreM <| injectForgedDef { id := "forged.non_thm", thmName := ``forgedNotATheorem }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[])
 EOF
 
 # 2. Exact claim defeq, tautology refutation, unitHash/termHash verification, and wholeUnit gate.
@@ -106,6 +177,9 @@ theorem taut_imp_true : threads 1 = 0 → True := fun _ => trivial
 
 @[obligation "taut.self_eq"]
 theorem taut_self_eq (w : Nat) : threads w = threads w := rfl
+
+@[obligation "taut.same_def_claim"]
+theorem taut_same_def_claim (w : Nat) : threads w = threads w := rfl
 
 @[obligation "taut.l04_trivial"]
 theorem taut_l04 : QuicksilverProofs.HomologyLib.HomologyProved
@@ -177,6 +251,8 @@ run_cmd do
     { id := "taut.or_false", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
     { id := "taut.imp_true", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
     { id := "taut.self_eq", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
+    { id := "taut.same_def_claim", unit := "dispatchInference", unitHash := shaA,
+      claim := .equiv ``threads ``threads, wholeUnit := true },
     { id := "taut.l04_trivial", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
     { id := "taut.phantom_def", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
     { id := "threads.equiv_whole", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
@@ -197,9 +273,9 @@ run_cmd do
     | some r => r.status
     | none => .refuted "missing"
 
-  for id in #["taut.le", "taut.or_false", "taut.imp_true", "taut.self_eq", "taut.l04_trivial",
-              "taut.phantom_def", "threads.equiv_bad_hash", "threads.equiv_invalid_hash",
-              "threads.equiv_tampered_term"] do
+  for id in #["taut.le", "taut.or_false", "taut.imp_true", "taut.self_eq", "taut.same_def_claim",
+              "taut.l04_trivial", "taut.phantom_def", "threads.equiv_bad_hash",
+              "threads.equiv_invalid_hash", "threads.equiv_tampered_term"] do
     match statusOf id with
     | .refuted _ => pure ()
     | other => throwError "expected {id} to be refuted, got {repr other}"
