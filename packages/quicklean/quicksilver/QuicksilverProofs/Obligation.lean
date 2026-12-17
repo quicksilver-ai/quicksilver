@@ -1,31 +1,46 @@
 /-
   Obligation.lean — Private persistent Lean 4 attributes `@[obligation "id"]` and
-  `@[model "id"]` plus claim-defeq, hash-verified audit checking (Epic #238, VL-B #241).
+  `@[model "id"]` plus claim-defeq, hash-verified audit checking (Epic #238, VL-B #241, #298).
 
   Root-cause invariants:
   1. Both `obligationExt` and `modelExt` are `private` (blocking normal safe references),
      and `auditLedger` is the actual trust boundary: even if an entry is forged via
      `unsafe evalConst` + `addEntry`, `auditLedger` re-checks EVERY entry from scratch
      against its claim-generated proposition, hashes, mutual exclusion, and core
-     assumptions, refuting any forged entry unless it genuinely proves its claim.
+     assumptions, rejecting any forged entry unless it genuinely proves its claim.
   2. No syntax vacuity denylist, no `"Generated*"` module-name heuristic, and no hand list:
      - Every obligation's exact proposition is GENERATED from its `ObligationClaim`
-       (`equiv`, `diverges`, or generator-emitted `spec`) over the unit definitions
-       (refusing degenerate same-definition claims `equiv d d` / `diverges d d`).
+       (`equiv`, `diverges`, generator-emitted `spec`, or `#298` `irEquiv` using
+       `Llvmlean.Equiv.PairEquivClaim` / `Llvmlean.Equiv.PairRefuteClaim`) over the unit
+       definitions (refusing degenerate same-definition claims).
      - The discharging theorem's type must be definitionally equal (`Meta.isDefEq` at
        `.reducible` transparency so unit `def`s stay opaque) to that generated proposition.
        Any tautology (`threads 1 ≤ threads 1`, `threads 1 = threads 1 ∨ False`,
-       `threads 1 = 0 → True`, `lhs = lhs`, `True`) is automatically refuted.
-  3. Provenance & hash binding:
+       `threads 1 = 0 → True`, `lhs = lhs`, `True`) is automatically rejected.
+  3. Provenance, hash binding, and outcome separation:
      - `auditLedger` compares each ledger obligation's `unitHash` (strict 64-hex SHA-256)
        against the same-run generator record (`GeneratedUnit`) for `req.unit`, verifies
        every unit definition in `claim` appears in `gen.termHashes` matching `computeDefHash`,
        and requires `wholeUnit = true` on both ledger and generator (partial/legacy terms
        MUST record `unverified`, never `proved`).
-     - Note: `termHashes` is a 64-bit structural Lean `Expr` fingerprint (`mixHash`) that
-       detects `.olean`/Lean-term drift relative to the same-run Lean audit input; it is
-       NOT cryptographically tied to the extractor's AST/IR SHA-256 `unitHash` (source-to-Lean
-       binding comes from regenerating terms in the same CI run and replaying via `lean4checker`).
+     - For `irEquiv` (`#298` step 4), `auditLedger` enforces strict separation between:
+       (a) **Hard audit errors (`throwError`):** stale or mismatched `unitHash`/`qsIrHash`/`mlxIrHash`,
+           missing or malformed hashes, `termHashes` mismatch, degenerate `qs == mlx`, or a
+           mistyped/forged equivalence theorem. These NEVER produce `status = refuted` (so a
+           routine IR edit requiring re-check can never be mistaken for "kernels differ").
+       (b) **Kernel-checked counterexample refutation (`status = refuted`, `refutationScope = some "reference_model"`):**
+           produced ONLY when a real `@[obligation]` witness theorem compiles in `env`, matches
+           `Llvmlean.Equiv.PairRefuteClaim` up to reducible defeq, passes core-assumption checks
+           (zero `native_decide`), matches same-run hashes, has `ref:`-prefixed `rhoId`, and has
+           `wholeUnit = true`. A missing, uncompiled, wrong-type, or bad-`rhoId` witness stays
+           `unverified` (`refutationScope = none`).
+     - Trust boundary (explicit): `termHashes` is a 64-bit structural Lean `Expr` fingerprint
+       (`mixHash`) that detects `.olean`/Lean-term drift relative to the same-run audit input;
+       it is NOT cryptographically tied to the extractor's SHA-256 `unitHash`. Likewise,
+       `qsIrHash`, `mlxIrHash`, `leanFileSha256`, and `outTermHashes` are generator claims
+       compared only between ledger and generator — nothing inside Lean binds `qsDef`/`mlxDef`
+       to the `.ll` IR bytes whose SHA-256 is `qsIrHash`/`mlxIrHash` (source/IR-to-Lean binding
+       is enforced by same-run regeneration, `lean4checker` replay, and `#298` step 5 audit checks).
   4. Audit-time re-check:
      - Re-verifies every registered `@[obligation]` and `@[model]` entry across all
        imported modules (theorem-only, core assumptions only, mutual exclusion, and
@@ -37,6 +52,43 @@ import Lean
 namespace QuicksilverProofs.Obligation
 
 open Lean
+
+/-- Fixed Lean name of the `#298` step 4 equivalence proposition (`Llvmlean/Equiv.lean`). -/
+def pairEquivClaimName : Name := `Llvmlean.Equiv.PairEquivClaim
+
+/-- Fixed Lean name of the `#298` step 4 reference-model refutation proposition. -/
+def pairRefuteClaimName : Name := `Llvmlean.Equiv.PairRefuteClaim
+
+/-- Structured output-cell coordinates for an `unverified` first-difference diagnostic. -/
+structure FirstDiffCell where
+  buf : String
+  idx : Nat
+  deriving Inhabited, Repr, BEq
+
+/-- Structured per-side IR location for an `unverified` first-difference diagnostic. -/
+structure FirstDiffSide where
+  head : String
+  fn : String
+  block : String
+  inst : Nat
+  ssa : String
+  dbg : Option String := none
+  deriving Inhabited, Repr, BEq
+
+/-- Structured first-difference diagnostic attached to an `unverified` `ir_equiv` record. -/
+structure FirstDiff where
+  cell : FirstDiffCell
+  path : Array Nat
+  qs : FirstDiffSide
+  mlx : FirstDiffSide
+  deriving Inhabited, Repr, BEq
+
+/-- Reference-model refutation metadata for an `ir_equiv` counterexample witness (`#298`). -/
+structure IrRefutation where
+  rhoId : String
+  rhoDef : Name
+  witnessDef : Name
+  deriving Inhabited, Repr, BEq
 
 /-- Metadata recorded by `@[obligation "id"]` on a theorem. -/
 structure ObligationEntry where
@@ -61,13 +113,23 @@ inductive ObligationClaim where
   /-- Exact specification proposition definition emitted by the trusted claim generator
       for the listed `unitDefs`. -/
   | spec (specPropDef : Name) (unitDefs : Array Name)
+  /-- Automated LLVM IR equivalence claim (`#298` step 4):
+      `Llvmlean.Equiv.PairEquivClaim qsDef mlxDef launchRelDef caseDef`, or when
+      `refutation? = some ref`, `Llvmlean.Equiv.PairRefuteClaim ref.rhoDef qsDef mlxDef launchRelDef caseDef ref.witnessDef`. -/
+  | irEquiv (qsDef mlxDef launchRelDef caseDef : Name) (refutation? : Option IrRefutation := none)
   deriving Inhabited, Repr, BEq
 
-/-- Return all unit definition names referenced by `claim`. -/
+/-- True iff `claim` is an `irEquiv` claim. -/
+def ObligationClaim.isIrEquiv : ObligationClaim → Bool
+  | .irEquiv _ _ _ _ _ => true
+  | _ => false
+
+/-- Return the base unit definition names referenced by `claim` (checked before witness lookup). -/
 def ObligationClaim.referencedDefs : ObligationClaim → Array Name
   | .equiv lhs rhs => #[lhs, rhs]
   | .diverges lhs rhs => #[lhs, rhs]
   | .spec propDef unitDefs => #[propDef] ++ unitDefs
+  | .irEquiv qsDef mlxDef launchRelDef caseDef _ => #[qsDef, mlxDef, launchRelDef, caseDef]
 
 /-- Same-run generator output record for one extracted unit (from extractor / receipt v2 fold). -/
 structure GeneratedUnit where
@@ -75,6 +137,13 @@ structure GeneratedUnit where
   unitHash : String
   wholeUnit : Bool
   termHashes : Array (Name × UInt64)
+  qsIrHash : Option String := none
+  mlxIrHash : Option String := none
+  leanFileSha256 : Option String := none
+  outTermHashes : Option (String × String) := none
+  firstDiffReason : Option String := none
+  firstDiff : Option FirstDiff := none
+  searchSummaryFile : Option String := none
   deriving Inhabited, Repr, BEq
 
 /-- External code obligation supplied by the verdict ledger (never hand-listed in Lean). -/
@@ -84,6 +153,8 @@ structure LedgerObligation where
   unitHash : String
   claim : ObligationClaim
   wholeUnit : Bool
+  qsIrHash : Option String := none
+  mlxIrHash : Option String := none
   deriving Inhabited, Repr, BEq
 
 /-- Audit verdict for one ledger obligation. -/
@@ -100,6 +171,15 @@ structure ObligationAuditResult where
   unitHash : String
   thmName : Option Name
   status : ObligationStatus
+  qsIrHash : Option String := none
+  mlxIrHash : Option String := none
+  refutationScope : Option String := none
+  witnessDef : Option Name := none
+  axioms : Array Name := #[]
+  leanFileSha256 : Option String := none
+  outTermHashes : Option (String × String) := none
+  firstDiff : Option FirstDiff := none
+  searchSummaryFile : Option String := none
   deriving Inhabited, Repr, BEq
 
 /-- Full environment-derived audit report over a ledger obligation list. -/
@@ -165,6 +245,26 @@ private def checkTheoremAssumptions (thmName : Name) : MetaM Unit := do
     unless allowedCoreAssumptions.contains ax do
       throwError "theorem '{thmName}' depends on forbidden assumption '{ax}'"
 
+private def requireMonoDef (env : Environment) (role : String) (n : Name) : Except String Unit := do
+  match env.find? n with
+  | some (.defnInfo d) =>
+    if !d.levelParams.isEmpty then
+      .error s!"{role} definition '{n}' must not be universe-polymorphic"
+    else
+      .ok ()
+  | _ => .error s!"{role} definition '{n}' missing from environment"
+
+private def checkPropWellTyped (label : String) (prop : Expr) : MetaM (Except String Unit) := do
+  try
+    let ty ← Meta.inferType prop
+    if ← Meta.withTransparency .reducible (Meta.isDefEq ty (mkSort Level.zero)) then
+      return .ok ()
+    else
+      return .error s!"{label} application does not have type Prop"
+  catch e =>
+    let msg ← e.toMessageData.toString
+    return .error s!"{label} application is ill-typed: {msg}"
+
 /-- Generate the exact Lean `Prop` required by `claim` from the definitions in `env`.
     Returns `(levelParams, expectedProp)`. -/
 def generateClaimProp (claim : ObligationClaim) : MetaM (Except String (List Name × Expr)) := do
@@ -215,15 +315,64 @@ def generateClaimProp (claim : ObligationClaim) : MetaM (Except String (List Nam
     unless ← Meta.withTransparency .reducible (Meta.isDefEq propInfo.type (mkSort Level.zero)) do
       return .error s!"claim specification '{propDef}' does not have type Prop"
     return .ok (propInfo.levelParams, propInfo.value)
+  | .irEquiv qsDef mlxDef launchRelDef caseDef none =>
+    if qsDef == mlxDef then
+      return .error s!"degenerate ir_equiv claim: qs and mlx are the same definition '{qsDef}'"
+    if let .error msg := requireMonoDef env "PairEquivClaim" pairEquivClaimName then
+      return .error msg
+    if let .error msg := requireMonoDef env "qs" qsDef then return .error msg
+    if let .error msg := requireMonoDef env "mlx" mlxDef then return .error msg
+    if let .error msg := requireMonoDef env "launch_rel" launchRelDef then return .error msg
+    if let .error msg := requireMonoDef env "case" caseDef then return .error msg
+    let prop := mkApp4 (mkConst pairEquivClaimName)
+      (mkConst qsDef) (mkConst mlxDef) (mkConst launchRelDef) (mkConst caseDef)
+    match ← checkPropWellTyped "PairEquivClaim" prop with
+    | .error msg => return .error msg
+    | .ok () => return .ok ([], prop)
+  | .irEquiv qsDef mlxDef launchRelDef caseDef (some ref) =>
+    if qsDef == mlxDef then
+      return .error s!"degenerate ir_equiv refutation claim: qs and mlx are the same definition '{qsDef}'"
+    if ref.rhoId.isEmpty || !ref.rhoId.startsWith "ref:" then
+      return .error s!"invalid reference-model rho_id '{ref.rhoId}' (expected prefix 'ref:')"
+    if let .error msg := requireMonoDef env "PairRefuteClaim" pairRefuteClaimName then
+      return .error msg
+    if let .error msg := requireMonoDef env "rho" ref.rhoDef then return .error msg
+    if let .error msg := requireMonoDef env "qs" qsDef then return .error msg
+    if let .error msg := requireMonoDef env "mlx" mlxDef then return .error msg
+    if let .error msg := requireMonoDef env "launch_rel" launchRelDef then return .error msg
+    if let .error msg := requireMonoDef env "case" caseDef then return .error msg
+    if let .error msg := requireMonoDef env "witness" ref.witnessDef then return .error msg
+    let prop := mkAppN (mkConst pairRefuteClaimName)
+      #[mkConst ref.rhoDef, mkConst qsDef, mkConst mlxDef,
+        mkConst launchRelDef, mkConst caseDef, mkConst ref.witnessDef]
+    match ← checkPropWellTyped "PairRefuteClaim" prop with
+    | .error msg => return .error msg
+    | .ok () => return .ok ([], prop)
+
+private def checkDefsTermHashes (env : Environment) (gen : GeneratedUnit) (defs : Array Name) :
+    Option String := Id.run do
+  for dep in defs do
+    match gen.termHashes.find? (fun p => p.1 == dep) with
+    | none =>
+      return some s!"definition '{dep}' not emitted by same-run generator for unit '{gen.unit}'"
+    | some (_, expectedTermHash) =>
+      match computeDefHash env dep with
+      | none =>
+        return some s!"definition '{dep}' missing from Lean environment"
+      | some actualTermHash =>
+        if actualTermHash != expectedTermHash then
+          return some s!"term hash mismatch for '{dep}': compiled env differs from same-run generator"
+  return none
 
 /-- Audit-time re-verification of EVERY `@[obligation]` and `@[model]` entry in the
     merged environment against:
-    - `ledger`: the external verdict-ledger obligations (including exact `claim` and `unitHash`);
+    - `ledger`: the external verdict-ledger obligations (including exact `claim` and hashes);
     - `generated`: the same-run generator outputs (`unit`, `unitHash`, `wholeUnit`, `termHashes`).
 
-    Throws an error on any global environment integrity violation (duplicate IDs across
-    non-importing modules, model/obligation collision, non-theorem entry, forbidden assumption,
-    or duplicate ledger/generator records). -/
+    Throws a hard audit error on any global environment integrity violation (duplicate IDs,
+    model/obligation collision, non-theorem entry, forbidden assumption, duplicate ledger/generator
+    records) AND on any `irEquiv` integrity or stale-hash error (so `irEquiv` `status = refuted`
+    exclusively denotes a kernel-checked reference-model counterexample witness). -/
 def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUnit) :
     MetaM AuditReport := do
   let env ← getEnv
@@ -274,70 +423,131 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
   -- 4. Evaluate each ledger obligation via hash verification + exact claim defeq.
   let mut results : Array ObligationAuditResult := #[]
   for req in ledger do
+    let isIr := req.claim.isIrEquiv
+
     -- 4a. Verify unitHash against same-run generator output.
     unless isValidSha256 req.unitHash do
+      let msg := s!"invalid unit_hash format '{req.unitHash}' (expected 64-hex SHA-256)"
+      if isIr then
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): {msg}"
       results := results.push {
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
-        status := .refuted s!"invalid unit_hash format '{req.unitHash}' (expected 64-hex SHA-256)"
+        qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+        status := .refuted msg
       }
       continue
     let some gen := generated.find? (fun g => g.unit == req.unit)
       | do
         results := results.push {
           id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
+          qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
           status := .unverified s!"unit '{req.unit}' absent from same-run generator output"
         }
         continue
     unless isValidSha256 gen.unitHash && req.unitHash == gen.unitHash do
+      let msg := s!"unit_hash mismatch for '{req.unit}': ledger '{req.unitHash}' != generator '{gen.unitHash}'"
+      if isIr then
+        throwError "STALE HASH / RE-CHECK REQUIRED ({req.id}): {msg}"
       results := results.push {
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
-        status := .refuted s!"unit_hash mismatch for '{req.unit}': ledger '{req.unitHash}' != generator '{gen.unitHash}'"
+        qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+        status := .refuted msg
       }
       continue
 
-    -- 4b. Verify every definition referenced by the claim is in the same-run generator output
-    --     and matches its recomputed Lean-environment term hash.
-    let mut hashErr : Option String := none
-    for dep in req.claim.referencedDefs do
-      match gen.termHashes.find? (fun p => p.1 == dep) with
-      | none =>
-        hashErr := some s!"definition '{dep}' not emitted by same-run generator for unit '{req.unit}'"
-        break
-      | some (_, expectedTermHash) =>
-        match computeDefHash env dep with
-        | none =>
-          hashErr := some s!"definition '{dep}' missing from Lean environment"
-          break
-        | some actualTermHash =>
-          if actualTermHash != expectedTermHash then
-            hashErr := some s!"term hash mismatch for '{dep}': compiled env differs from same-run generator"
-            break
-    if let some msg := hashErr then
+    -- 4a'. For `irEquiv` claims, require matching 64-hex qs_ir_hash and mlx_ir_hash on both sides
+    --      and valid optional artifact SHA-256 digests. Failures throw hard audit errors (never `refuted`).
+    if isIr then
+      match req.qsIrHash, req.mlxIrHash, gen.qsIrHash, gen.mlxIrHash with
+      | some rq, some rm, some gq, some gm =>
+        if !isValidSha256 rq || !isValidSha256 gq then
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): invalid qs_ir_hash format for '{req.unit}' (expected 64-hex SHA-256)"
+        if !isValidSha256 rm || !isValidSha256 gm then
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): invalid mlx_ir_hash format for '{req.unit}' (expected 64-hex SHA-256)"
+        if rq != gq then
+          throwError "STALE HASH / RE-CHECK REQUIRED ({req.id}): qs_ir_hash mismatch for '{req.unit}': ledger '{rq}' != generator '{gq}'"
+        if rm != gm then
+          throwError "STALE HASH / RE-CHECK REQUIRED ({req.id}): mlx_ir_hash mismatch for '{req.unit}': ledger '{rm}' != generator '{gm}'"
+        if gen.leanFileSha256.any (!isValidSha256 ·) then
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): invalid lean_file_sha256 format for '{req.unit}'"
+        if gen.outTermHashes.any (fun (qoh, moh) => !isValidSha256 qoh || !isValidSha256 moh) then
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): invalid out_term_hashes format for '{req.unit}'"
+      | _, _, _, _ =>
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): ir_equiv obligation requires qs_ir_hash and mlx_ir_hash on both ledger and generator"
+
+    -- 4b. Verify every base unit definition referenced by the claim is in the same-run generator
+    --     output and matches its recomputed Lean-environment term hash.
+    if let some msg := checkDefsTermHashes env gen req.claim.referencedDefs then
+      if isIr then
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): {msg}"
       results := results.push {
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
+        qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+        leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
         status := .refuted msg
       }
       continue
 
     -- 4c. Look up discharging @[obligation] theorem (models never discharge code).
+    let irRef? : Option IrRefutation :=
+      match req.claim with
+      | .irEquiv _ _ _ _ ref? => ref?
+      | _ => none
+
     match obs.find? (fun e => e.id == req.id) with
     | none =>
+      let defaultReason :=
+        match irRef? with
+        | some _ =>
+          gen.firstDiffReason.getD "no compiled @[obligation] refutation witness theorem for id"
+        | none =>
+          gen.firstDiffReason.getD "no @[obligation] theorem for id (models never discharge code)"
       results := results.push {
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
-        status := .unverified "no @[obligation] theorem for id (models never discharge code)"
+        qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+        leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+        firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+        status := .unverified defaultReason
       }
     | some e =>
       let some info := env.find? e.thmName
         | throwError "obligation '{e.id}' theorem '{e.thmName}' vanished from environment"
 
+      -- For kernel-checked counterexample witnesses, verify rhoDef & witnessDef term hashes too;
+      -- any failure keeps the row `unverified` (a false/broken witness never becomes `refuted`).
+      if let some ref := irRef? then
+        if let some msg := checkDefsTermHashes env gen #[ref.rhoDef, ref.witnessDef] then
+          results := results.push {
+            id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+            qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+            leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+            firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+            status := .unverified s!"refutation witness hash check failed: {msg}"
+          }
+          continue
+
       -- 4d. Generate exact required proposition from the claim and check definitional equality
       --     at `.reducible` transparency (unit `def`s remain opaque; zero syntax denylists).
       match ← generateClaimProp req.claim with
       | .error msg =>
-        results := results.push {
-          id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
-          status := .refuted msg
-        }
+        if let some _ := irRef? then
+          results := results.push {
+            id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+            qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+            leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+            firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+            status := .unverified s!"invalid refutation claim: {msg}"
+          }
+        else if isIr then
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): {msg}"
+        else
+          results := results.push {
+            id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+            qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+            leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+            firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+            status := .refuted msg
+          }
       | .ok (expectedLvls, expectedProp) =>
         let lvlsOk := info.levelParams == expectedLvls
         let typeOk ←
@@ -346,8 +556,22 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
           else
             pure false
         unless typeOk do
+          if let some _ := irRef? then
+            results := results.push {
+              id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+              qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+              leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+              firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+              status := .unverified s!"refutation theorem '{e.thmName}' type is not definitionally equal to PairRefuteClaim for '{req.id}'"
+            }
+            continue
+          if isIr then
+            throwError "AUDIT INTEGRITY ERROR ({req.id}): theorem '{e.thmName}' type is not definitionally equal to PairEquivClaim for '{req.id}'"
           results := results.push {
             id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+            qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+            leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+            firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
             status := .refuted s!"theorem '{e.thmName}' type is not definitionally equal to generated claim for '{req.id}'"
           }
           continue
@@ -356,14 +580,33 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
         if !req.wholeUnit || !gen.wholeUnit then
           results := results.push {
             id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+            qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+            leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+            firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
             status := .unverified "partial/legacy extraction (whole-unit node accounting required)"
           }
           continue
 
-        results := results.push {
-          id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
-          status := .proved
-        }
+        let usedAssumptions ← collectAxioms e.thmName
+        match irRef? with
+        | some ref =>
+          results := results.push {
+            id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+            qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+            refutationScope := some "reference_model"
+            witnessDef := some ref.witnessDef
+            axioms := usedAssumptions
+            leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+            status := .refuted ref.rhoId
+          }
+        | none =>
+          results := results.push {
+            id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+            qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+            axioms := usedAssumptions
+            leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+            status := .proved
+          }
 
   return { obligations := results, models := mods }
 
