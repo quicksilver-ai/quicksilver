@@ -8,6 +8,9 @@ run_cmd do
   let mut count : Nat := 0
   let mut required := [`QuicksilverProofs.Layout.expertRowBound,
                `QuicksilverProofs.Layout.kvAppendBound,
+               `QuicksilverProofs.Layout.pagedSlotBound,
+               `QuicksilverProofs.Layout.pagedLogicalToPhysicalBound,
+               `QuicksilverProofs.Layout.slidingWindowBound,
                `QuicksilverProofs.MathOrder.threefry_schedule,
                `QuicksilverProofs.MathOrder.counter_pair,
                `QuicksilverProofs.MathOrder.rms_order,

@@ -22,6 +22,8 @@ pub const KvPoolConfig = struct {
     dtype: DType = .bfloat16,
 };
 
+pub const unowned_page: u32 = std.math.maxInt(u32);
+
 pub const KvPool = struct {
     allocator: std.mem.Allocator,
     cfg: KvPoolConfig,
@@ -29,6 +31,7 @@ pub const KvPool = struct {
     v_bufs: []Buffer,
     free_stack: []u32,
     in_use: []bool,
+    page_owners: []u32,
     free_top: usize,
 
     pub fn init(allocator: std.mem.Allocator, dev: device.Device, cfg: KvPoolConfig) Error!KvPool {
@@ -70,7 +73,10 @@ pub const KvPool = struct {
         const free_stack = allocator.alloc(u32, cfg.num_pages) catch return Error.OutOfMemory;
         errdefer allocator.free(free_stack);
         const in_use = allocator.alloc(bool, cfg.num_pages) catch return Error.OutOfMemory;
+        errdefer allocator.free(in_use);
         @memset(in_use, false);
+        const page_owners = allocator.alloc(u32, cfg.num_pages) catch return Error.OutOfMemory;
+        @memset(page_owners, unowned_page);
         // Push pages in reverse so pop() hands out 0, 1, 2, ... sequentially.
         for (0..cfg.num_pages) |i| {
             free_stack[i] = @intCast(cfg.num_pages - 1 - i);
@@ -83,6 +89,7 @@ pub const KvPool = struct {
             .v_bufs = v_bufs,
             .free_stack = free_stack,
             .in_use = in_use,
+            .page_owners = page_owners,
             .free_top = cfg.num_pages,
         };
     }
@@ -94,6 +101,7 @@ pub const KvPool = struct {
         self.allocator.free(self.v_bufs);
         self.allocator.free(self.free_stack);
         self.allocator.free(self.in_use);
+        self.allocator.free(self.page_owners);
     }
 
     pub fn freePageCount(self: KvPool) usize {
@@ -105,12 +113,27 @@ pub const KvPool = struct {
         return self.in_use[page_id];
     }
 
-    pub fn allocPage(self: *KvPool) Error!u32 {
+    pub fn pageOwner(self: KvPool, page_id: u32) u32 {
+        if (page_id >= self.cfg.num_pages) return unowned_page;
+        return self.page_owners[page_id];
+    }
+
+    pub fn pageOwners(self: KvPool) []const u32 {
+        return self.page_owners;
+    }
+
+    pub fn allocPageForSlot(self: *KvPool, slot_id: u32) Error!u32 {
+        if (slot_id == unowned_page) return Error.InvalidShape;
         if (self.free_top == 0) return Error.ArenaOutOfMemory;
         self.free_top -= 1;
         const id = self.free_stack[self.free_top];
         self.in_use[id] = true;
+        self.page_owners[id] = slot_id;
         return id;
+    }
+
+    pub fn allocPage(self: *KvPool) Error!u32 {
+        return self.allocPageForSlot(0);
     }
 
     /// Runtime-checked page release: rejects out-of-range IDs and double-frees cleanly
@@ -120,6 +143,7 @@ pub const KvPool = struct {
         if (!self.in_use[page_id]) return Error.UnsupportedOperation;
         if (self.free_top >= self.cfg.num_pages) return Error.UnsupportedOperation;
         self.in_use[page_id] = false;
+        self.page_owners[page_id] = unowned_page;
         self.free_stack[self.free_top] = page_id;
         self.free_top += 1;
     }

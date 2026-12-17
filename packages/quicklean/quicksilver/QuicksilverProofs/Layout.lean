@@ -219,4 +219,30 @@ theorem kvAppendBound (capacity used count : Nat) (hu : used ≤ capacity)
     (hc : count ≤ capacity - used) : used + count ≤ capacity := by
   omega
 
+-- Paged KV physical slot addressing: any valid (phys_page, page_off) lands within total_slots.
+theorem pagedSlotBound (num_pages page_size phys_page page_off : Nat)
+    (hp : phys_page < num_pages) (ho : page_off < page_size) :
+    phys_page * page_size + page_off < num_pages * page_size := by
+  have h1 : (phys_page + 1) * page_size ≤ num_pages * page_size :=
+    Nat.mul_le_mul_right page_size hp
+  have h2 : phys_page * page_size + page_off < (phys_page + 1) * page_size := by
+    rw [Nat.add_mul, Nat.one_mul]
+    omega
+  omega
+
+-- Paged KV logical-to-physical lookup: any logical position within allocated pages indexes a valid page & offset.
+theorem pagedLogicalToPhysicalBound (logical_pages page_size pos : Nat)
+    (hps : 0 < page_size) (hpos : pos < logical_pages * page_size) :
+    pos / page_size < logical_pages ∧ pos % page_size < page_size := by
+  constructor
+  · exact (Nat.div_lt_iff_lt_mul hps).mpr hpos
+  · exact Nat.mod_lt pos hps
+
+-- Sliding-window attention bounds: [min_k, max_k) stays within [0, seq_len] and has width ≤ window when window > 0.
+theorem slidingWindowBound (seq_len max_k window : Nat) (hmax : max_k ≤ seq_len) :
+    let min_k := if window > 0 ∧ max_k > window then max_k - window else 0
+    min_k ≤ max_k ∧ max_k ≤ seq_len ∧ (window > 0 → max_k - min_k ≤ window) := by
+  dsimp only
+  split <;> omega
+
 end QuicksilverProofs.Layout

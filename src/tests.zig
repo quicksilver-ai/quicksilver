@@ -810,3 +810,82 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
     try std.testing.expect(!einfos[6].has_shape); // Q in string literal ignored
     try std.testing.expect(!einfos[6].has_strides); // Q_strides in header helper ignored
 }
+
+test "native llm: paged KV validation rejects stale slots, bad ownership, aliasing, OOB and duplicate writes" {
+    const llm = qs.llm;
+    var dummy_k: u8 = 0;
+    var dummy_v: u8 = 0;
+    var dummy_in: u8 = 0;
+    const k_cache = try qs.Tensor.initContiguous(&dummy_k, 0, null, &.{ 4, 4, 2, 64 }, .bfloat16);
+    const v_cache = try qs.Tensor.initContiguous(&dummy_v, 0, null, &.{ 4, 4, 2, 64 }, .bfloat16);
+    const owners = [_]u32{ 1, 2, 1, llm.PagedKVCache.unowned_page };
+    const cache: llm.PagedKVCache = .{ .key = k_cache, .value = v_cache, .page_owners = &owners };
+    try cache.validate();
+
+    // Overlapping key/value buffers and wrong owners length must fail.
+    try std.testing.expectError(error.InvalidShape, (llm.PagedKVCache{ .key = k_cache, .value = k_cache }).validate());
+    try std.testing.expectError(error.InvalidShape, (llm.PagedKVCache{ .key = k_cache, .value = v_cache, .page_owners = owners[0..2] }).validate());
+
+    const k_in = try qs.Tensor.initContiguous(&dummy_in, 0, null, &.{ 2, 2, 2, 64 }, .bfloat16);
+    const v_in = try qs.Tensor.initContiguous(&dummy_in, 4096, null, &.{ 2, 2, 2, 64 }, .bfloat16);
+    const seqs_ok = [_]llm.PagedSequence{
+        .{ .slot_id = 1, .generation = 3, .expected_generation = 3, .pages = &.{ 0, 2 }, .len = 2 },
+        .{ .slot_id = 2, .generation = 1, .expected_generation = 1, .pages = &.{1}, .len = 2 },
+    };
+    var out_next: [2]llm.PagedSequence = undefined;
+    try llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, null, &out_next);
+
+    // 1. Stale slot generation mismatch.
+    var bad_gen = seqs_ok;
+    bad_gen[0].generation = 2;
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &bad_gen, k_in, v_in, null, &out_next));
+
+    // 2. Unowned page or page owned by another slot.
+    var bad_owner = seqs_ok;
+    bad_owner[1].pages = &.{3}; // unowned
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &bad_owner, k_in, v_in, null, &out_next));
+    bad_owner[1].pages = &.{0}; // owned by slot 1
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &bad_owner, k_in, v_in, null, &out_next));
+
+    // 3. Out-of-bounds physical page ID.
+    var bad_pid = seqs_ok;
+    bad_pid[1].pages = &.{4};
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &bad_pid, k_in, v_in, null, &out_next));
+
+    // 4. Duplicate physical page within one sequence or across sequences (even without page_owners).
+    const cache_no_owners: llm.PagedKVCache = .{ .key = k_cache, .value = v_cache };
+    var dup_in_seq = seqs_ok;
+    dup_in_seq[0].pages = &.{ 0, 0 };
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache_no_owners, &dup_in_seq, k_in, v_in, null, &out_next));
+    var dup_across = seqs_ok;
+    dup_across[1].pages = &.{2};
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache_no_owners, &dup_across, k_in, v_in, null, &out_next));
+
+    // 5. Capacity overflow (sequential) and OOB explicit position.
+    var full_seq = seqs_ok;
+    full_seq[1].len = 3; // capacity is 1*4 = 4, appending 2 overflows
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &full_seq, k_in, v_in, null, &out_next));
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 2, 3, 2, 4 }, &out_next));
+
+    // 6. Overlapping duplicate target write position in the same step.
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 5, 5, 2, 3 }, &out_next));
+    // Distinct valid positions pass.
+    try llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 6, 2, 3, 0 }, &out_next);
+
+    // 7. Input buffer overlapping cache buffer rejected.
+    const k_alias = try qs.Tensor.initContiguous(&dummy_k, 0, null, &.{ 2, 2, 2, 64 }, .bfloat16);
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_alias, v_in, null, &out_next));
+
+    // 8. Paged attention validation: softcap < 0, NaN, causal SQ > len, and valid GQA batch.
+    const q = try qs.Tensor.initContiguous(&dummy_in, 8192, null, &.{ 2, 2, 4, 64 }, .bfloat16);
+    try std.testing.expectEqual(@as(usize, 2), try llm.validatePagedAttention(q, cache, &seqs_ok, .{ .scale = 0.125, .window_size = 2, .softcap = 30.0 }));
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAttention(q, cache, &seqs_ok, .{ .scale = 0.125, .softcap = -1.0 }));
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAttention(q, cache, &seqs_ok, .{ .scale = 0.125, .softcap = std.math.nan(f32) }));
+    var short_seq = seqs_ok;
+    short_seq[1].len = 1; // SQ=2 > len=1 under causal
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAttention(q, cache, &short_seq, .{ .scale = 0.125, .causal = true }));
+    try std.testing.expectEqual(@as(usize, 2), try llm.validatePagedAttention(q, cache, &short_seq, .{ .scale = 0.125, .causal = false }));
+
+    // 9. Metal preflight allows f32 RoPE alongside bf16.
+    try std.testing.expect(llm.firstUnsupported(.metal, .fast_lossless, &.{.{ .op = .rope, .dtype = .float32 }}) == null);
+}
