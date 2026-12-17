@@ -113,6 +113,15 @@ theorem leak : False := sorry
 def e : String := "-/"
 '
 
+# Interpolated string whose interpolation contains a nested string with "/-":
+# a parser that ignores interpolation closes the outer string at the nested
+# opening quote and lets "/-" open a block comment that hides sorry.
+expect_detect interpolated_nested_comment "sorry" \
+'def m : String := s!"{if true then "/-" else ""}"
+theorem leak : False := sorry
+def e : String := "-/"
+'
+
 # Raw string literal with hash delimiters containing quotes and "/-".
 # The odd quote before "/-" closes a parser that mis-reads the raw string.
 expect_detect raw_string "sorry" \
