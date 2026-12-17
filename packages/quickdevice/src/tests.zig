@@ -873,726 +873,625 @@ test "T3.8a probeHost marks values from an explicit overlay with the explicit or
     if (prof.arch != .unknown) try testing.expect(prof.provenance.arch == .host);
 }
 
-// ── devmatch Unified Partial-Order Matcher Tests (#275 / #276) ───────────────
+// ── devmatch Exact-Match & Fallback-Chain Tests (#275 rev 3 / #276) ─────────
 
-test "devmatch parse refuses wildcards, devices_any, conflicting forms, empty sets, bad bounds, and unmarked empty" {
+test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values, and bad counts" {
     const a = testing.allocator;
     const dm = qd.devmatch;
 
-    // M14: bare `*`, `?`, interior `*`, multiple `*`, empty string, unknown, default endpoint.
-    const invalid_patterns = [_][]const u8{
+    // Globs (`*`, `?`) and `default` endpoint are refused everywhere.
+    const wildcard_cases = [_][]const u8{
         "target:\n  device_id: \"*\"\n",
+        "target:\n  gpu_family: \"apple10*\"\n",
         "target:\n  gpu_family: \"apple1?\"\n",
+        "target:\n  chip: \"Apple M5 Ultra*\"\n",
         "target:\n  chip: \"Apple*M5\"\n",
-        "target:\n  chip: \"Apple M5**\"\n",
-        "target:\n  chip: \"\"\n",
-        "target:\n  chip: unknown\n",
         "target:\n  endpoint: \"*\"\n",
         "target:\n  endpoint: \"rdna4*\"\n",
-        "target:\n  endpoint: \"rdna?\"\n",
         "target:\n  endpoint: default\n",
-        "target:\n  endpoint: unknown\n",
         "target:\n  required_features: [\"nax*\"]\n",
         "target:\n  required_tags: [\"tier?\"]\n",
         "target:\n  runtime_abi: \"qs-*\"\n",
+        "target:\n  driver_version: \"ROCm 6.*\"\n",
     };
-    for (invalid_patterns) |doc| {
-        try testing.expectError(error.InvalidPattern, dm.parseTargetYaml(a, doc));
+    for (wildcard_cases) |doc| {
+        try testing.expectError(error.WildcardNotAllowed, dm.parseTargetYaml(a, doc));
     }
 
-    // `devices` / `devices_any` refused (cross-field disjunction).
-    try testing.expectError(error.UnsupportedPredicate, dm.parseTargetYaml(a, "target:\n  devices: [m5]\n"));
-    try testing.expectError(error.UnsupportedPredicate, dm.parseTargetYaml(a, "target:\n  devices_any: [m5]\n"));
-    try testing.expectError(error.UnsupportedPredicate, dm.parseTargetYaml(a, "target:\n  device: m5\n"));
-
-    // Both singular and `*_any` in one file refused.
-    const conflicting = [_][]const u8{
-        "target:\n  chip: Apple M5\n  chips_any: [Apple M4]\n",
-        "target:\n  vendor: apple\n  vendors: [amd]\n",
-        "target:\n  arch: arm64\n  arches_any: [x86_64]\n",
-        "target:\n  os: macos\n  oses: [linux]\n",
-        "target:\n  backend: metal\n  backends_any: [cuda]\n",
-        "target:\n  gpu_family: apple10\n  gpu_families: [apple9]\n",
-        "target:\n  endpoint: metal\n  endpoints_any: [cuda]\n",
-        "target:\n  device_id: m5\n  device_ids: [m4]\n",
-        "target:\n  wave_size: 32\n  min_wave_size: 16\n",
-        "target:\n  shared_mem_kb: 32\n  max_shared_mem_kb: 64\n",
-        "target:\n  driver_version: ROCm 6.10\n  min_driver_version: CUDA 6.9\n",
+    // All `min_*` and `max_*` range keys are refused.
+    const range_cases = [_][]const u8{
+        "target:\n  min_vram_gb: 256\n",
+        "target:\n  max_vram_gb: 64\n",
+        "target:\n  min_memory_gib: 16\n",
+        "target:\n  max_memory_gib: 512\n",
+        "target:\n  min_gpu_cores: 64\n",
+        "target:\n  max_gpu_cores: 80\n",
+        "target:\n  min_driver_version: ROCm 6.9\n",
+        "target:\n  max_driver_version: ROCm 6.11\n",
+        "target:\n  min_wave_size: 32\n",
+        "target:\n  max_shared_mem_kb: 64\n",
     };
-    for (conflicting) |doc| {
-        try testing.expectError(error.ConflictingConstraint, dm.parseTargetYaml(a, doc));
+    for (range_cases) |doc| {
+        try testing.expectError(error.RangeNotAllowed, dm.parseTargetYaml(a, doc));
     }
 
-    // Empty flow sets and empty block sets refused.
-    const empty_sets = [_][]const u8{
-        "target:\n  chips_any: []\n",
-        "target:\n  vendors_any: []\n",
+    // `devices_any` and plural disjunction lists are refused.
+    const disjunction_cases = [_][]const u8{
+        "target:\n  devices_any: [m5]\n",
+        "target:\n  devices: [m5]\n",
+        "target:\n  device: m5\n",
+        "target:\n  chips_any: [Apple M5]\n",
+        "target:\n  vendors: [apple, amd]\n",
+        "target:\n  endpoints_any: [metal, cuda]\n",
+        "target:\n  gpu_families_any: [gfx1200, gfx1201]\n",
+    };
+    for (disjunction_cases) |doc| {
+        try testing.expectError(error.UnsupportedPredicate, dm.parseTargetYaml(a, doc));
+    }
+
+    // Empty values, unknown values, empty lists, empty targets, and zero counts are refused.
+    const empty_cases = [_][]const u8{
+        "target:\n  chip: \"\"\n",
+        "target:\n  chip: unknown\n",
+        "target:\n  endpoint: unknown\n",
+        "target:\n  fallback: \"\"\n  vendor: apple\n",
         "target:\n  required_features: []\n",
         "target:\n  required_tags:\n  vendor: apple\n",
-        "target:\n  endpoints_any:\n",
     };
-    for (empty_sets) |doc| {
-        try testing.expectError(error.EmptyConstraint, dm.parseTargetYaml(a, doc));
+    for (empty_cases) |doc| {
+        try testing.expectError(error.EmptyValue, dm.parseTargetYaml(a, doc));
     }
+    try testing.expectError(error.EmptyTarget, dm.parseTargetYaml(a, "target: {}\n"));
+    try testing.expectError(error.EmptyTarget, dm.parseTargetYaml(a, "target:\n  fallback: apple-metal\n"));
 
-    // Inverted numeric and driver bounds refused (`min > max`).
-    const bad_intervals = [_][]const u8{
-        "target:\n  min_vram_gb: 256\n  max_vram_gb: 64\n",
-        "target:\n  min_gpu_cores: 80\n  max_gpu_cores: 40\n",
-        "target:\n  min_shared_mem_kb: 64\n  max_shared_mem_kb: 32\n",
-        "target:\n  min_wave_size: 64\n  max_wave_size: 32\n",
-        "target:\n  min_driver_version: ROCm 6.11\n  max_driver_version: ROCm 6.9\n",
-        "target:\n  driver_version: ROCm 6.10\n  min_driver_version: ROCm 6.11\n",
-    };
-    for (bad_intervals) |doc| {
-        try testing.expectError(error.InvalidInterval, dm.parseTargetYaml(a, doc));
-    }
-
-    // Bad driver syntax refused at parse time.
     for ([_][]const u8{
-        "target:\n  min_driver_version: \"6.x\"\n",
-        "target:\n  min_driver_version: \"6..2\"\n",
-        "target:\n  driver_version: unknown\n",
+        "target:\n  memory_gb: 0\n",
+        "target:\n  gpu_cores: 0\n",
+        "target:\n  cpu_cores: 0\n",
+        "target:\n  shared_mem_kb: 0\n",
+        "target:\n  wave_size: 0\n",
     }) |doc| {
-        try testing.expectError(error.InvalidDriverVersion, dm.parseTargetYaml(a, doc));
+        try testing.expectError(error.InvalidCount, dm.parseTargetYaml(a, doc));
     }
 
-    // Unknown predicate keys and bad enums refused.
+    // Duplicate keys, unknown keys, and unknown enums are refused.
+    try testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "target:\n  memory_gb: 512\n  vram_gb: 512\n"));
     try testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  runtime_abii: qs-1\n"));
     try testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  vendor: unknown\n"));
     try testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  backend: vulkan\n"));
 
-    // Empty predicate requires `fallback: true`.
-    try testing.expectError(error.FallbackRequired, dm.parseTargetYaml(a, "target: {}\n"));
-    try testing.expectError(error.FallbackRequired, dm.parseTargetYaml(a, "target:\n  fallback: false\n"));
-    var fb = try dm.parseTargetYaml(a, "target:\n  fallback: true\n");
-    defer fb.deinit(a);
-    try testing.expect(fb.isEmpty());
-    try testing.expect(fb.fallback);
-    try testing.expectEqual(@as(u8, 0), fb.tier());
+    // Single-source memory_gb rounding rule (half-up to nearest GiB).
+    try testing.expectEqual(@as(u32, 0), dm.bytesToMemoryGb(0));
+    try testing.expectEqual(@as(u32, 16), dm.bytesToMemoryGb(16 * 1024 * 1024 * 1024));
+    try testing.expectEqual(@as(u32, 512), dm.bytesToMemoryGb(512 * 1024 * 1024 * 1024));
+    try testing.expectEqual(@as(u32, 1), dm.bytesToMemoryGb(512 * 1024 * 1024));
+    try testing.expectEqual(@as(u32, 0), dm.bytesToMemoryGb(512 * 1024 * 1024 - 1));
 }
 
-test "devmatch M16 resolveDeviceEndpoint and single active endpoint semantics" {
-    const a = testing.allocator;
+test "devmatch rev 3 seal enforces rules 1, 2, 3 and names both entries on failure" {
     const dm = qd.devmatch;
+    var conflict: dm.SealConflict = undefined;
 
-    var apple10_prof = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
-    defer apple10_prof.deinit(a);
-    const apple10 = dm.MatchProfile.fromDeviceProfile(&apple10_prof);
-
-    // Primary endpoint comes from `endpoints[0]` (`metal`), never `cpu` in `endpoints[2]`.
-    try testing.expectEqualStrings("metal", dm.resolveDeviceEndpoint(null, &apple10));
-    try testing.expectEqualStrings("cpu", dm.resolveDeviceEndpoint("cpu", &apple10));
-
-    var cpu_pred = try dm.parseTargetYaml(a, "target:\n  endpoint: cpu\n");
-    defer cpu_pred.deinit(a);
-    try testing.expect(!dm.accepts(&apple10, &cpu_pred).matched);
-    try testing.expect(dm.acceptsWithEndpoint(&apple10, "cpu", &cpu_pred).matched);
-
-    // `-` hierarchy for endpoints: `rdna4` accepts `rdna4` and `rdna4-gfx1201`, not `rdna40`.
-    var rdna4_pred = try dm.parseTargetYaml(a, "target:\n  endpoint: rdna4\n");
-    defer rdna4_pred.deinit(a);
-    var rdna4_sub_pred = try dm.parseTargetYaml(a, "target:\n  endpoint: rdna4-gfx1201\n");
-    defer rdna4_sub_pred.deinit(a);
-
-    try testing.expect(dm.contains(&rdna4_pred, &rdna4_sub_pred));
-    try testing.expect(!dm.contains(&rdna4_sub_pred, &rdna4_pred));
-    try testing.expect(dm.strictlyInside(&rdna4_sub_pred, &rdna4_pred));
-
-    const dev_sub: dm.MatchProfile = .{ .endpoint = "rdna4-gfx1201" };
-    const dev_other: dm.MatchProfile = .{ .endpoint = "rdna40" };
-    try testing.expect(dm.accepts(&dev_sub, &rdna4_pred).matched);
-    try testing.expect(!dm.accepts(&dev_other, &rdna4_pred).matched);
-}
-
-test "devmatch M13 unedited apple-nax vs m5-ultra-512 refused at seal; edited set selects m5-ultra-512" {
-    const a = testing.allocator;
-    const dm = qd.devmatch;
-
-    // Unedited apple-nax (tier 2) and unedited m5-ultra-512 (tier 2, incomparable features + vram)
-    // must be refused at seal time, naming both conflicting candidates.
-    var unedited_nax = try dm.parseTargetYaml(a,
-        \\target:
-        \\  vendor: apple
-        \\  os: macos
-        \\  arch: arm64
-        \\  endpoint: metal
-        \\  gpu_family: apple10
-        \\  required_features:
-        \\    - metal4
-        \\    - nax_int8
-        \\    - nax_bf16
-        \\
-    );
-    defer unedited_nax.deinit(a);
-
-    var unedited_m5 = try dm.parseTargetYaml(a,
-        \\target:
-        \\  vendor: apple
-        \\  arch: arm64
-        \\  os: macos
-        \\  endpoint: metal
-        \\  gpu_family: apple10*
-        \\  min_vram_gb: 256
-        \\  min_gpu_cores: 64
-        \\  unified_memory: true
-        \\  required_features:
-        \\    - metal4
-        \\    - nax_int8
-        \\
-    );
-    defer unedited_m5.deinit(a);
-
-    var conflict: dm.TieConflict = undefined;
-    const unedited_cands = [_]dm.Candidate{
-        .{ .predicate = unedited_nax, .name = "apple-nax" },
-        .{ .predicate = unedited_m5, .name = "m5-ultra-512" },
-    };
-    try testing.expectError(error.AmbiguousTie, dm.seal(&unedited_cands, &conflict));
+    // Duplicate entry name refused.
+    try testing.expectError(error.DuplicateEntry, dm.seal(&.{
+        .{ .name = "dup", .target = .{ .vendor = .apple } },
+        .{ .name = "dup", .target = .{ .vendor = .amd } },
+    }, &conflict));
+    try testing.expectEqual(dm.ConflictKind.duplicate_entry, conflict.kind);
     try testing.expectEqual(@as(usize, 0), conflict.first_index);
-    try testing.expectEqual(@as(usize, 1), conflict.second_index);
+    try testing.expectEqual(@as(?usize, 1), conflict.second_index);
+
+    // Rule 1: missing fallback refused, naming both child and missing parent.
+    try testing.expectError(error.MissingFallback, dm.seal(&.{
+        .{ .name = "apple-nax", .fallback = "apple-metal", .target = .{ .vendor = .apple } },
+    }, &conflict));
+    try testing.expectEqual(dm.ConflictKind.missing_fallback, conflict.kind);
+    try testing.expectEqualStrings("apple-nax", conflict.first_name);
+    try testing.expectEqualStrings("apple-metal", conflict.second_name);
+
+    // Rule 1: self-cycle and 3-node cycle refused.
+    try testing.expectError(error.FallbackCycle, dm.seal(&.{
+        .{ .name = "self", .fallback = "self", .target = .{ .vendor = .apple } },
+    }, &conflict));
+    try testing.expectEqual(dm.ConflictKind.fallback_cycle, conflict.kind);
+
+    try testing.expectError(error.FallbackCycle, dm.seal(&.{
+        .{ .name = "a", .fallback = "b", .target = .{ .vendor = .apple } },
+        .{ .name = "b", .fallback = "c", .target = .{ .vendor = .apple } },
+        .{ .name = "c", .fallback = "a", .target = .{ .vendor = .apple } },
+    }, &conflict));
+    try testing.expectEqual(dm.ConflictKind.fallback_cycle, conflict.kind);
+
+    // Rule 2: child missing parent's feature or scalar field refused, naming offending field.
+    try testing.expectError(error.ChildViolatesParent, dm.seal(&.{
+        .{
+            .name = "apple-metal",
+            .target = .{ .vendor = .apple, .os = .macos, .features = &.{"simdgroup_matrix"} },
+        },
+        .{
+            .name = "apple-nax",
+            .fallback = "apple-metal",
+            .target = .{ .vendor = .apple, .os = .macos, .gpu_family = "apple10", .features = &.{"nax_int8"} },
+        },
+    }, &conflict));
+    try testing.expectEqual(dm.ConflictKind.child_violates_parent, conflict.kind);
+    try testing.expectEqualStrings("apple-nax", conflict.first_name);
+    try testing.expectEqualStrings("apple-metal", conflict.second_name);
+    try testing.expectEqualStrings("features", conflict.field.?);
+
+    try testing.expectError(error.ChildViolatesParent, dm.seal(&.{
+        .{ .name = "parent", .target = .{ .vendor = .apple, .gpu_family = "apple10" } },
+        .{ .name = "child", .fallback = "parent", .target = .{ .vendor = .apple, .gpu_family = "apple9" } },
+    }, &conflict));
+    try testing.expectEqualStrings("gpu_family", conflict.field.?);
+
+    // Rule 3: two off-chain entries that can match the same device are refused, naming both.
+    try testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
+        .{
+            .name = "apple-nax",
+            .target = .{ .vendor = .apple, .gpu_family = "apple10", .features = &.{ "metal4", "nax_int8", "nax_bf16" } },
+        },
+        .{
+            .name = "m5-ultra-512",
+            .target = .{ .vendor = .apple, .gpu_family = "apple10", .memory_gb = 512, .gpu_cores = 80 },
+        },
+    }, &conflict));
+    try testing.expectEqual(dm.ConflictKind.ambiguous_off_chain, conflict.kind);
     try testing.expectEqualStrings("apple-nax", conflict.first_name);
     try testing.expectEqualStrings("m5-ultra-512", conflict.second_name);
-    try testing.expectEqual(@as(u8, 2), conflict.tier);
 
-    // Edited recipe set (per #275 section 4) seals cleanly and ranks deterministically.
-    var apple_metal = try dm.parseTargetYaml(a,
+    // Off-chain `os: linux` vs `arch: x86_64` agree (no shared pinned field differs) -> refused.
+    try testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
+        .{ .name = "linux-only", .target = .{ .os = .linux } },
+        .{ .name = "x64-only", .target = .{ .arch = .x86_64 } },
+    }, &conflict));
+    try testing.expectEqual(dm.ConflictKind.ambiguous_off_chain, conflict.kind);
+
+    // Siblings differing on a pinned scalar field (`gfx1201` vs `gfx1200`) seal cleanly.
+    const rdna_sealed = try dm.seal(&.{
+        .{ .name = "rdna4-gfx1201", .target = .{ .vendor = .amd, .gpu_family = "gfx1201", .memory_gb = 16 } },
+        .{ .name = "rdna4-gfx1200", .target = .{ .vendor = .amd, .gpu_family = "gfx1200", .memory_gb = 16 } },
+    }, null);
+    try testing.expectEqual(@as(usize, 2), rdna_sealed.entries.len);
+}
+
+test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 ati alias, and selectFiltered" {
+    const a = testing.allocator;
+    const dm = qd.devmatch;
+
+    // Parse full YAML recipes matching #275 rev 3 section 3.
+    var p_metal = try dm.parseTargetYaml(a,
+        \\recipe:
+        \\  name: apple-metal
+        \\  version: 1
         \\target:
         \\  vendor: apple
         \\  os: macos
         \\  arch: arm64
         \\  endpoint: metal
-        \\  required_features:
-        \\    - simdgroup_matrix
+        \\  required_features: [simdgroup_matrix]
         \\
     );
-    defer apple_metal.deinit(a);
+    defer p_metal.deinit(a);
 
-    var apple_nax = try dm.parseTargetYaml(a,
+    var p_nax = try dm.parseTargetYaml(a,
+        \\recipe:
+        \\  name: apple-nax
+        \\  version: 1
         \\target:
+        \\  fallback: apple-metal
         \\  vendor: apple
         \\  os: macos
         \\  arch: arm64
         \\  endpoint: metal
         \\  gpu_family: apple10
-        \\  required_features:
-        \\    - metal4
-        \\    - nax_int8
-        \\    - nax_bf16
-        \\    - simdgroup_matrix
+        \\  required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
         \\
     );
-    defer apple_nax.deinit(a);
+    defer p_nax.deinit(a);
 
-    var m5_ultra = try dm.parseTargetYaml(a,
+    var p_m5 = try dm.parseTargetYaml(a,
+        \\recipe:
+        \\  name: m5-ultra-512
+        \\  version: 1
         \\target:
+        \\  fallback: apple-nax
         \\  vendor: apple
-        \\  arch: arm64
         \\  os: macos
+        \\  arch: arm64
         \\  endpoint: metal
-        \\  chip: "Apple M5 Ultra*"
+        \\  chip: "Apple M5 Ultra"
         \\  gpu_family: apple10
-        \\  min_vram_gb: 256
-        \\  min_gpu_cores: 64
+        \\  memory_gb: 512
+        \\  gpu_cores: 80
         \\  unified_memory: true
-        \\  required_features:
-        \\    - metal4
-        \\    - nax_int8
-        \\    - nax_bf16
-        \\    - simdgroup_matrix
+        \\  required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
         \\
     );
-    defer m5_ultra.deinit(a);
+    defer p_m5.deinit(a);
 
-    var rdna4 = try dm.parseTargetYaml(a,
+    var p_gfx1201 = try dm.parseTargetYaml(a,
+        \\recipe:
+        \\  name: rdna4-gfx1201
+        \\  version: 1
         \\target:
         \\  vendor: amd
         \\  os: linux
-        \\  arch: x86_64
         \\  endpoint: rdna4
-        \\  gpu_family: gfx120*
-        \\  min_vram_gb: 16
-        \\  required_features:
-        \\    - wmma_bf16
+        \\  gpu_family: gfx1201
+        \\  memory_gb: 16
+        \\  required_features: [wmma_bf16]
         \\
     );
-    defer rdna4.deinit(a);
+    defer p_gfx1201.deinit(a);
 
-    // Verify strict nesting chain: m5_ultra (tier 3) ⊂ apple_nax (tier 2) ⊂ apple_metal (tier 1).
-    try testing.expect(dm.strictlyInside(&apple_nax, &apple_metal));
-    try testing.expect(dm.strictlyInside(&m5_ultra, &apple_nax));
-    try testing.expect(dm.outranks(&m5_ultra, &apple_nax));
-    try testing.expect(dm.outranks(&apple_nax, &apple_metal));
-    try testing.expect(dm.outranks(&m5_ultra, &apple_metal));
+    var p_gfx1200 = try dm.parseTargetYaml(a,
+        \\recipe:
+        \\  name: rdna4-gfx1200
+        \\  version: 1
+        \\target:
+        \\  vendor: amd
+        \\  os: linux
+        \\  endpoint: rdna4
+        \\  gpu_family: gfx1200
+        \\  memory_gb: 16
+        \\  required_features: [wmma_bf16]
+        \\
+    );
+    defer p_gfx1200.deinit(a);
 
-    const cands = [_]dm.Candidate{
-        .{ .predicate = apple_metal, .name = "apple-metal" },
-        .{ .predicate = apple_nax, .name = "apple-nax" },
-        .{ .predicate = m5_ultra, .name = "m5-ultra-512" },
-        .{ .predicate = rdna4, .name = "rdna4-gfx1201" },
+    const entries = [_]dm.Entry{
+        .{ .name = p_m5.name.?, .fallback = p_m5.fallback, .target = p_m5.target },
+        .{ .name = p_gfx1201.name.?, .fallback = p_gfx1201.fallback, .target = p_gfx1201.target },
+        .{ .name = p_metal.name.?, .fallback = p_metal.fallback, .target = p_metal.target },
+        .{ .name = p_gfx1200.name.?, .fallback = p_gfx1200.fallback, .target = p_gfx1200.target },
+        .{ .name = p_nax.name.?, .fallback = p_nax.fallback, .target = p_nax.target },
     };
-    const sealed = try dm.seal(&cands, null);
+    const sealed = try dm.seal(&entries, null);
 
-    const m5_dev: dm.MatchProfile = .{
+    // 1. M5 Ultra 512 -> m5-ultra-512, chain [apple-metal, apple-nax, m5-ultra-512] regardless of input order.
+    const m5_ultra: dm.MatchProfile = .{
         .vendor = .apple,
         .os = .macos,
         .arch = .arm64,
         .chip = "Apple M5 Ultra",
         .gpu_family = "apple10",
         .endpoints = &.{ "metal", "metal4", "cpu" },
-        .vram_gb = 512,
+        .memory_gb = 512,
         .gpu_cores = 80,
         .unified_memory = true,
         .features = &.{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" },
     };
-    try testing.expectEqual(@as(?usize, 2), dm.select(sealed, &m5_dev));
+    try testing.expectEqual(@as(?usize, 0), dm.select(sealed, &m5_ultra));
+    const m5_chain = try dm.chain(a, sealed, &m5_ultra);
+    defer a.free(m5_chain);
+    try testing.expectEqualSlices(usize, &.{ 2, 4, 0 }, m5_chain);
 
-    // M20: chain is least-specific-first regardless of input order, ending with select(device).
-    const order = try dm.chain(a, sealed, &m5_dev);
-    defer a.free(order);
-    try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, order);
-
-    // Reverse input order produces the exact same canonical chain (by candidate name).
-    const rev_cands = [_]dm.Candidate{
-        .{ .predicate = rdna4, .name = "rdna4-gfx1201" },
-        .{ .predicate = m5_ultra, .name = "m5-ultra-512" },
-        .{ .predicate = apple_nax, .name = "apple-nax" },
-        .{ .predicate = apple_metal, .name = "apple-metal" },
-    };
-    const rev_sealed = try dm.seal(&rev_cands, null);
-    const rev_order = try dm.chain(a, rev_sealed, &m5_dev);
-    defer a.free(rev_order);
-    try testing.expectEqual(@as(usize, 3), rev_order.len);
-    try testing.expectEqualStrings("apple-metal", rev_cands[rev_order[0]].name);
-    try testing.expectEqualStrings("apple-nax", rev_cands[rev_order[1]].name);
-    try testing.expectEqualStrings("m5-ultra-512", rev_cands[rev_order[2]].name);
-    try testing.expectEqual(rev_order[2], dm.select(rev_sealed, &m5_dev).?);
-}
-
-test "devmatch M15 containment tie rules and M06/M08 Step 2 readiness" {
-    const dm = qd.devmatch;
-
-    // M15: `Apple M5 Max*` strictly inside `Apple M5*`, order-independent.
-    const m5_any: dm.Predicate = .{ .chip = &.{dm.StringPattern.prefix("Apple M5")} };
-    const m5_max: dm.Predicate = .{ .chip = &.{dm.StringPattern.prefix("Apple M5 Max")} };
-    try testing.expect(dm.strictlyInside(&m5_max, &m5_any));
-
-    const dev_m5_max: dm.MatchProfile = .{ .chip = "Apple M5 Max" };
-    const s1 = try dm.seal(&.{
-        .{ .predicate = m5_any, .name = "m5" },
-        .{ .predicate = m5_max, .name = "m5-max" },
-    }, null);
-    try testing.expectEqual(@as(?usize, 1), dm.select(s1, &dev_m5_max));
-    const s2 = try dm.seal(&.{
-        .{ .predicate = m5_max, .name = "m5-max" },
-        .{ .predicate = m5_any, .name = "m5" },
-    }, null);
-    try testing.expectEqual(@as(?usize, 0), dm.select(s2, &dev_m5_max));
-
-    // Identical and incomparable overlapping pairs at same tier with equal priority are refused at seal.
-    var conflict: dm.TieConflict = undefined;
-    try testing.expectError(error.AmbiguousTie, dm.seal(&.{
-        .{ .predicate = m5_any, .name = "dup-a" },
-        .{ .predicate = m5_any, .name = "dup-b" },
-    }, &conflict));
-    try testing.expectEqualStrings("dup-a", conflict.first_name);
-    try testing.expectEqualStrings("dup-b", conflict.second_name);
-
-    const only_linux: dm.Predicate = .{ .os = dm.OsSet.one(.linux) };
-    const only_x64: dm.Predicate = .{ .arch = dm.ArchSet.one(.x86_64) };
-    try testing.expectError(error.AmbiguousTie, dm.seal(&.{
-        .{ .predicate = only_linux, .name = "linux" },
-        .{ .predicate = only_x64, .name = "x86_64" },
-    }, &conflict));
-    try testing.expectEqual(@as(u8, 0), conflict.tier);
-
-    // M06: A (tier 3, strictly inside B), B (tier 3), C (tier 2) -> A wins across all permutations;
-    // selectWithRunnerUp returns A then B.
-    const cand_a: dm.Candidate = .{
-        .predicate = .{
-            .chip = &.{dm.StringPattern.prefix("Apple M5 Max")},
-            .vram_gb = dm.Interval.atLeast(64),
-            .backend = dm.BackendSet.one(.metal),
-            .shared_mem_kb = dm.Interval.atLeast(32),
-            .wave_size = dm.Interval.exact(32),
-        },
-        .name = "A",
-    };
-    const cand_b: dm.Candidate = .{
-        .predicate = .{
-            .chip = &.{dm.StringPattern.prefix("Apple M5")},
-            .vram_gb = dm.Interval.atLeast(32),
-            .backend = dm.BackendSet.one(.metal),
-        },
-        .name = "B",
-    };
-    const cand_c: dm.Candidate = .{
-        .predicate = .{
-            .gpu_family = &.{dm.StringPattern.exact("apple10")},
-            .backend = dm.BackendSet.one(.metal),
-        },
-        .priority = 100, // higher priority at lower tier MUST NOT beat tier 3
-        .name = "C",
-    };
-    const cand_fb: dm.Candidate = .{
-        .predicate = .{ .fallback = true },
-        .priority = 999,
-        .name = "fallback",
-    };
-
-    const dev_m06: dm.MatchProfile = .{
+    // 2. M5 Max / generic apple10 -> apple-nax, chain [apple-metal, apple-nax].
+    const m5_max: dm.MatchProfile = .{
         .vendor = .apple,
+        .os = .macos,
+        .arch = .arm64,
         .chip = "Apple M5 Max",
         .gpu_family = "apple10",
-        .backend = .metal,
-        .vram_gb = 128,
-        .shared_mem_kb = 32,
-        .wave_size = 32,
+        .endpoints = &.{ "metal", "metal4", "cpu" },
+        .memory_gb = 128,
+        .gpu_cores = 40,
+        .unified_memory = true,
+        .features = &.{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" },
     };
-    const m06_sealed = try dm.seal(&.{ cand_fb, cand_c, cand_b, cand_a }, null);
-    const res = dm.selectWithRunnerUp(m06_sealed, &dev_m06, null);
-    try testing.expectEqual(@as(?usize, 3), res.winner);
-    try testing.expectEqual(@as(?usize, 2), res.runner_up);
+    try testing.expectEqual(@as(?usize, 4), dm.select(sealed, &m5_max));
+    const max_chain = try dm.chain(a, sealed, &m5_max);
+    defer a.free(max_chain);
+    try testing.expectEqualSlices(usize, &.{ 2, 4 }, max_chain);
 
-    // Unknown wave_size (null) never satisfies a constrained wave_size interval.
-    var dev_no_wave = dev_m06;
-    dev_no_wave.wave_size = null;
-    try testing.expect(!dm.accepts(&dev_no_wave, &cand_a.predicate).matched);
-    try testing.expectEqual(@as(?usize, 2), dm.select(m06_sealed, &dev_no_wave));
-
-    // Pinned candidate wins over higher-tier unpinned candidates; priority and contract_minor break same-frontier ties.
-    const pinned_fb: dm.Candidate = .{
-        .predicate = .{ .fallback = true },
-        .pinned = true,
-        .name = "pinned-fallback",
+    // 3. M4 (apple9) -> apple-metal, chain [apple-metal].
+    const m4: dm.MatchProfile = .{
+        .vendor = .apple,
+        .os = .macos,
+        .arch = .arm64,
+        .chip = "Apple M4",
+        .gpu_family = "apple9",
+        .endpoints = &.{ "metal", "cpu" },
+        .memory_gb = 24,
+        .gpu_cores = 10,
+        .unified_memory = true,
+        .features = &.{"simdgroup_matrix"},
     };
-    const pinned_sealed = try dm.seal(&.{ cand_a, pinned_fb }, null);
-    try testing.expectEqual(@as(?usize, 1), dm.select(pinned_sealed, &dev_m06));
+    try testing.expectEqual(@as(?usize, 2), dm.select(sealed, &m4));
 
-    // M08: vendor alias `ati` normalizes to `.amd`.
-    try testing.expectEqual(qd.Vendor.amd, qd.Vendor.parse("ati").?);
+    // 4. gfx1201 (with `ati` vendor alias normalized via Vendor.parse) -> rdna4-gfx1201.
+    const gfx1201: dm.MatchProfile = .{
+        .vendor = qd.Vendor.parse("ati").?,
+        .os = .linux,
+        .arch = .x86_64,
+        .gpu_family = "gfx1201",
+        .endpoints = &.{ "rdna4", "hip", "cpu" },
+        .memory_gb = 16,
+        .features = &.{"wmma_bf16"},
+    };
+    try testing.expectEqual(qd.Vendor.amd, gfx1201.vendor);
+    try testing.expectEqual(@as(?usize, 1), dm.select(sealed, &gfx1201));
+
+    // 5. unknown hardware -> null, and formatSummary names detected profile.
+    var unk_prof = try qd.parseProfileYaml(a, @embedFile("fixtures/unknown.yaml"));
+    defer unk_prof.deinit(a);
+    const unk = dm.MatchProfile.fromDeviceProfile(&unk_prof);
+    try testing.expectEqual(@as(?usize, null), dm.select(sealed, &unk));
+    const summary = try unk.formatSummary(a);
+    defer a.free(summary);
+    try testing.expect(std.mem.indexOf(u8, summary, "vendor=unknown") != null);
+
+    // M16: endpoint `cpu` misses apple10 (`endpoints: [metal, metal4, cpu]`), matches with `--endpoint cpu`.
+    const cpu_target: dm.Target = .{ .endpoint = "cpu" };
+    try testing.expectEqualStrings("metal", dm.resolveDeviceEndpoint(null, &m5_max));
+    try testing.expect(!dm.accepts(&m5_max, &cpu_target).matched);
+    try testing.expect(dm.acceptsWithEndpoint(&m5_max, "cpu", &cpu_target).matched);
+
+    // selectFiltered: vetoed deepest entry falls back to its parent cleanly (Step 2 #231 model).
+    const FilterCtx = struct {
+        veto_m5: bool,
+        veto_nax: bool,
+        fn allow(ctx: @This(), idx: usize) bool {
+            if (idx == 0 and ctx.veto_m5) return false;
+            if (idx == 4 and ctx.veto_nax) return false;
+            return true;
+        }
+    };
+    try testing.expectEqual(
+        @as(?usize, 4),
+        dm.selectFiltered(sealed, &m5_ultra, null, FilterCtx{ .veto_m5 = true, .veto_nax = false }, FilterCtx.allow),
+    );
+    try testing.expectEqual(
+        @as(?usize, 2),
+        dm.selectFiltered(sealed, &m5_ultra, null, FilterCtx{ .veto_m5 = true, .veto_nax = true }, FilterCtx.allow),
+    );
 }
 
-// ── Seeded 10,000-Case Property Test (#275 §6) ───────────────────────────────
+// ── Seeded Property Tests (#275 rev 3 §5) ────────────────────────────────────
 
-const PropScratch = struct {
-    const dev_id_pats = [_]qd.devmatch.StringPattern{
-        qd.devmatch.StringPattern.exact("apple-m5-ultra"),
-        qd.devmatch.StringPattern.prefix("apple-m5"),
-        qd.devmatch.StringPattern.exact("amd-gfx1201"),
-        qd.devmatch.StringPattern.prefix("amd-gfx12"),
-    };
-    const chip_pats = [_]qd.devmatch.StringPattern{
-        qd.devmatch.StringPattern.exact("Apple M5 Ultra"),
-        qd.devmatch.StringPattern.prefix("Apple M5"),
-        qd.devmatch.StringPattern.prefix("Apple M"),
-        qd.devmatch.StringPattern.exact("Radeon RX 9070"),
-    };
-    const fam_pats = [_]qd.devmatch.StringPattern{
-        qd.devmatch.StringPattern.exact("apple10"),
-        qd.devmatch.StringPattern.prefix("apple"),
-        qd.devmatch.StringPattern.exact("gfx1201"),
-        qd.devmatch.StringPattern.prefix("gfx120"),
-    };
-    const endpoints = [_][]const u8{ "metal", "rdna4", "rdna4-gfx1201", "cuda", "cpu" };
-    const abis = [_][]const u8{ "qs-1", "qs-2" };
-    const drivers = [_][]const u8{ "ROCm 6.9", "ROCm 6.10", "ROCm 6.11", "Metal 4.0", "Metal 4.1", "6.10" };
-    const feats = [_][]const u8{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix", "wmma_bf16" };
-    const tags = [_][]const u8{ "tier1", "workstation", "discrete" };
-
-    const dev_ids = [_][]const u8{ "", "apple-m5-ultra", "apple-m5-max", "amd-gfx1201", "amd-gfx1200", "other" };
-    const chips = [_][]const u8{ "", "Apple M5 Ultra", "Apple M5 Max", "Apple M4", "Radeon RX 9070", "UnknownChip" };
-    const fams = [_][]const u8{ "", "apple10", "apple9", "gfx1201", "gfx1200", "sm_89" };
-    const dev_eps = [_][]const u8{ "", "metal", "rdna4", "rdna4-gfx1201", "rdna40", "cuda", "cpu" };
-    const dev_abis = [_][]const u8{ "", "qs-1", "qs-2", "qs-3" };
-    const dev_drivers = [_][]const u8{ "", "ROCm 6.8", "ROCm 6.9", "ROCm 6.10", "ROCm 6.12", "Metal 4.1", "6.10", "bad" };
-
-    fn randPredicate(
-        rng: std.Random,
-        pat_buf: *[12]qd.devmatch.StringPattern,
-        str_buf: *[12][]const u8,
-    ) qd.devmatch.Predicate {
-        const dm = qd.devmatch;
-        var p: dm.Predicate = .{};
-        var pb: usize = 0;
-        var sb: usize = 0;
-
-        // Low probability per field so predicates overlap frequently and exercise rich partial orders.
-        if (rng.uintLessThan(u8, 6) == 0) {
-            const count: usize = 1 + rng.uintLessThan(usize, 2);
-            const start = pb;
-            for (0..count) |_| {
-                pat_buf[pb] = dev_id_pats[rng.uintLessThan(usize, dev_id_pats.len)];
-                pb += 1;
-            }
-            p.device_id = pat_buf[start..pb];
-        }
-        if (rng.uintLessThan(u8, 5) == 0) {
-            const count: usize = 1 + rng.uintLessThan(usize, 2);
-            const start = pb;
-            for (0..count) |_| {
-                pat_buf[pb] = chip_pats[rng.uintLessThan(usize, chip_pats.len)];
-                pb += 1;
-            }
-            p.chip = pat_buf[start..pb];
-        }
-        if (rng.uintLessThan(u8, 4) == 0) {
-            const count: usize = 1 + rng.uintLessThan(usize, 2);
-            const start = pb;
-            for (0..count) |_| {
-                pat_buf[pb] = fam_pats[rng.uintLessThan(usize, fam_pats.len)];
-                pb += 1;
-            }
-            p.gpu_family = pat_buf[start..pb];
-        }
-        if (rng.uintLessThan(u8, 3) == 0) {
-            p.vendor.mask = 1 + rng.uintLessThan(u8, 15); // non-empty subset of 4 vendors
-        }
-        if (rng.uintLessThan(u8, 4) == 0) {
-            p.arch.mask = 1 + rng.uintLessThan(u8, 3);
-        }
-        if (rng.uintLessThan(u8, 4) == 0) {
-            p.os.mask = 1 + rng.uintLessThan(u8, 7);
-        }
-        if (rng.uintLessThan(u8, 4) == 0) {
-            p.backend.mask = 1 + rng.uintLessThan(u8, 31);
-        }
-        if (rng.uintLessThan(u8, 4) == 0) {
-            const count: usize = 1 + rng.uintLessThan(usize, 2);
-            const start = sb;
-            for (0..count) |_| {
-                str_buf[sb] = endpoints[rng.uintLessThan(usize, endpoints.len)];
-                sb += 1;
-            }
-            p.endpoint = str_buf[start..sb];
-        }
-        if (rng.uintLessThan(u8, 6) == 0) {
-            p.runtime_abi = abis[rng.uintLessThan(usize, abis.len)];
-        }
-        if (rng.uintLessThan(u8, 5) == 0) {
-            const raw = drivers[rng.uintLessThan(usize, drivers.len)];
-            p.driver = switch (rng.uintLessThan(u8, 3)) {
-                0 => dm.DriverRange.exact(raw) catch unreachable,
-                1 => dm.DriverRange.atLeast(raw) catch unreachable,
-                else => dm.DriverRange.atMost(raw) catch unreachable,
-            };
-        }
-        if (rng.uintLessThan(u8, 4) == 0) {
-            const vals = [_]u32{ 16, 32, 64, 128, 256, 512 };
-            const a_v = vals[rng.uintLessThan(usize, vals.len)];
-            const b_v = vals[rng.uintLessThan(usize, vals.len)];
-            p.vram_gb = switch (rng.uintLessThan(u8, 3)) {
-                0 => dm.Interval.atLeast(a_v),
-                1 => dm.Interval.atMost(b_v),
-                else => dm.Interval.between(@min(a_v, b_v), @max(a_v, b_v)),
-            };
-        }
-        if (rng.uintLessThan(u8, 5) == 0) {
-            const vals = [_]u32{ 16, 32, 64 };
-            const v = vals[rng.uintLessThan(usize, vals.len)];
-            p.wave_size = if (rng.boolean()) dm.Interval.exact(v) else dm.Interval.atLeast(v);
-        }
-        if (rng.uintLessThan(u8, 5) == 0) {
-            p.unified_memory = rng.boolean();
-        }
-        if (rng.uintLessThan(u8, 3) == 0) {
-            const count: usize = 1 + rng.uintLessThan(usize, 2);
-            const start = sb;
-            for (0..count) |_| {
-                str_buf[sb] = feats[rng.uintLessThan(usize, feats.len)];
-                sb += 1;
-            }
-            p.features = str_buf[start..sb];
-        }
-        if (rng.uintLessThan(u8, 5) == 0) {
-            const start = sb;
-            str_buf[sb] = tags[rng.uintLessThan(usize, tags.len)];
-            sb += 1;
-            p.tags = str_buf[start..sb];
-        }
-        if (p.isEmpty()) p.fallback = true;
-        return p;
-    }
-
-    fn randDevice(
-        rng: std.Random,
-        feat_buf: *[5][]const u8,
-        tag_buf: *[3][]const u8,
-    ) qd.devmatch.MatchProfile {
-        var f_len: usize = 0;
-        for (feats) |f| {
-            if (rng.boolean()) {
-                feat_buf[f_len] = f;
-                f_len += 1;
-            }
-        }
-        var t_len: usize = 0;
-        for (tags) |t| {
-            if (rng.boolean()) {
-                tag_buf[t_len] = t;
-                t_len += 1;
-            }
-        }
-        const vrams = [_]?u32{ null, 16, 32, 64, 128, 256, 512 };
-        const waves = [_]?u32{ null, 16, 32, 64 };
-        const ums = [_]?bool{ null, false, true };
-        return .{
-            .device_id = dev_ids[rng.uintLessThan(usize, dev_ids.len)],
-            .chip = chips[rng.uintLessThan(usize, chips.len)],
-            .gpu_family = fams[rng.uintLessThan(usize, fams.len)],
-            .vendor = @enumFromInt(rng.uintLessThan(u8, 5)),
-            .arch = @enumFromInt(rng.uintLessThan(u8, 3)),
-            .os = @enumFromInt(rng.uintLessThan(u8, 4)),
-            .backend = @enumFromInt(rng.uintLessThan(u8, 6)),
-            .endpoint = dev_eps[rng.uintLessThan(usize, dev_eps.len)],
-            .runtime_abi = dev_abis[rng.uintLessThan(usize, dev_abis.len)],
-            .driver_version = dev_drivers[rng.uintLessThan(usize, dev_drivers.len)],
-            .vram_gb = vrams[rng.uintLessThan(usize, vrams.len)],
-            .gpu_cores = vrams[rng.uintLessThan(usize, vrams.len)],
-            .shared_mem_kb = waves[rng.uintLessThan(usize, waves.len)],
-            .wave_size = waves[rng.uintLessThan(usize, waves.len)],
-            .unified_memory = ums[rng.uintLessThan(usize, ums.len)],
-            .features = feat_buf[0..f_len],
-            .tags = tag_buf[0..t_len],
-        };
-    }
-};
-
-test "devmatch seeded 10000-case property test (containment, partial order, seal, permutation invariance)" {
+test "devmatch rev 3 property: rule 3 exactness over enumerated domain (10000 pairs)" {
     const dm = qd.devmatch;
-    var prng = std.Random.DefaultPrng.init(0x5153_4445_564D_4154);
+    var prng = std.Random.DefaultPrng.init(0x5153_5245_5633_0001);
     const rng = prng.random();
 
-    const N_CANDS = 6;
-    const N_DEVS = 4;
+    const vendors = [_]qd.Vendor{ .apple, .amd };
+    const fams = [_][]const u8{ "apple10", "gfx1201" };
+    const mems = [_]u32{ 16, 512 };
+    const oses = [_]qd.Os{ .macos, .linux };
+    const eps = [_][]const u8{ "metal", "rdna4" };
+    const all_feats = [_][]const u8{ "f1", "f2" };
+
+    const randTarget = struct {
+        fn gen(r: std.Random) dm.Target {
+            return .{
+                .vendor = if (r.boolean()) vendors[r.uintLessThan(usize, vendors.len)] else null,
+                .gpu_family = if (r.boolean()) fams[r.uintLessThan(usize, fams.len)] else null,
+                .memory_gb = if (r.boolean()) mems[r.uintLessThan(usize, mems.len)] else null,
+                .os = if (r.boolean()) oses[r.uintLessThan(usize, oses.len)] else null,
+                .endpoint = if (r.boolean()) eps[r.uintLessThan(usize, eps.len)] else null,
+                .features = switch (r.uintLessThan(u8, 4)) {
+                    0 => &.{},
+                    1 => all_feats[0..1],
+                    2 => all_feats[1..2],
+                    else => all_feats[0..2],
+                },
+            };
+        }
+    }.gen;
 
     var trial: usize = 0;
     while (trial < 10_000) : (trial += 1) {
-        var pat_bufs: [N_CANDS][12]dm.StringPattern = undefined;
-        var str_bufs: [N_CANDS][12][]const u8 = undefined;
-        var cands: [N_CANDS]dm.Candidate = undefined;
-        var sealed_len: usize = 0;
+        const a_t = randTarget(rng);
+        const b_t = randTarget(rng);
+        const pair = [_]dm.Entry{
+            .{ .name = "a", .target = a_t },
+            .{ .name = "b", .target = b_t },
+        };
 
-        for (0..N_CANDS) |k| {
-            const pred = PropScratch.randPredicate(rng, &pat_bufs[k], &str_bufs[k]);
-            try pred.validate();
-
-            // Irreflexivity of `outranks` and reflexivity of `contains`/`overlaps`.
-            try testing.expect(!dm.outranks(&pred, &pred));
-            try testing.expect(dm.contains(&pred, &pred));
-            try testing.expect(dm.overlaps(&pred, &pred));
-
-            cands[sealed_len] = .{
-                .predicate = pred,
-                .priority = rng.intRangeAtMost(i32, 0, 2),
-                .contract_minor = rng.uintLessThan(u16, 2),
-                .pinned = rng.uintLessThan(u8, 8) == 0,
-                .name = "c",
-            };
-            // Only keep candidate if the growing set stays sealed.
-            if (dm.seal(cands[0 .. sealed_len + 1], null)) |_| {
-                sealed_len += 1;
-            } else |err| {
-                try testing.expectEqual(error.AmbiguousTie, err);
-            }
-        }
-
-        const active = cands[0..sealed_len];
-        const sealed = try dm.seal(active, null);
-
-        // Check partial-order axioms across all pairs & triples.
-        for (active, 0..) |*a, i| {
-            for (active, 0..) |*b, j| {
-                if (dm.contains(&b.predicate, &a.predicate)) {
-                    // Containment never contradicts identity tier.
-                    try testing.expect(a.predicate.tier() >= b.predicate.tier());
-                }
-                if (dm.outranks(&a.predicate, &b.predicate)) {
-                    try testing.expect(!dm.outranks(&b.predicate, &a.predicate));
-                    for (active) |*c| {
-                        if (dm.outranks(&b.predicate, &c.predicate)) {
-                            try testing.expect(dm.outranks(&a.predicate, &c.predicate));
+        // Enumerate all 32 devices in the finite product space (with all features present).
+        var witness_exists = false;
+        for (vendors) |v| {
+            for (fams) |fam| {
+                for (mems) |mem| {
+                    for (oses) |o| {
+                        for (eps) |ep| {
+                            const dev: dm.MatchProfile = .{
+                                .vendor = v,
+                                .gpu_family = fam,
+                                .memory_gb = mem,
+                                .os = o,
+                                .endpoint = ep,
+                                .features = &all_feats,
+                            };
+                            if (dm.accepts(&dev, &a_t).matched and dm.accepts(&dev, &b_t).matched) {
+                                witness_exists = true;
+                            }
                         }
                     }
                 }
-                _ = i;
-                _ = j;
             }
         }
 
-        // Build a random permutation of `active`.
-        var perm: [N_CANDS]usize = undefined;
-        var perm_cands: [N_CANDS]dm.Candidate = undefined;
-        for (0..sealed_len) |i| perm[i] = i;
-        rng.shuffle(usize, perm[0..sealed_len]);
-        for (0..sealed_len) |i| perm_cands[i] = active[perm[i]];
-        const perm_sealed = try dm.seal(perm_cands[0..sealed_len], null);
+        if (dm.seal(&pair, null)) |_| {
+            try testing.expect(!witness_exists);
+        } else |err| {
+            try testing.expectEqual(error.AmbiguousOffChain, err);
+            try testing.expect(witness_exists);
+        }
+    }
+}
 
-        // Test against N_DEVS random devices per trial (40,000 device evaluations total).
-        for (0..N_DEVS) |_| {
-            var feat_buf: [5][]const u8 = undefined;
-            var tag_buf: [3][]const u8 = undefined;
-            const dev = PropScratch.randDevice(rng, &feat_buf, &tag_buf);
+test "devmatch rev 3 property: sealed forest root-path uniqueness & permutation invariance (10000 cases)" {
+    const dm = qd.devmatch;
+    var prng = std.Random.DefaultPrng.init(0x5153_5245_5633_0002);
+    const rng = prng.random();
 
-            var acc: [N_CANDS]bool = undefined;
-            for (active, 0..) |*c, i| {
-                acc[i] = dm.accepts(&dev, &c.predicate).matched;
-            }
+    const names = [_][]const u8{ "e0", "e1", "e2", "e3", "e4", "e5" };
+    const vendors = [_]qd.Vendor{ .apple, .amd, .nvidia };
+    const fams = [_][]const u8{ "apple10", "apple9", "gfx1201", "gfx1200" };
+    const chips = [_][]const u8{ "Apple M5 Ultra", "Apple M5 Max", "Apple M4", "RX 9070" };
+    const mems = [_]u32{ 16, 128, 512 };
+    const feats = [_][]const u8{ "f0", "f1", "f2" };
 
-            // Containment & overlap soundness against `accepts`.
-            for (active, 0..) |*a, i| {
-                for (active, 0..) |*b, j| {
-                    if (dm.contains(&b.predicate, &a.predicate) and acc[i]) {
-                        try testing.expect(acc[j]);
-                    }
-                    if (acc[i] and acc[j]) {
-                        try testing.expect(dm.overlaps(&a.predicate, &b.predicate));
-                    }
+    var trial: usize = 0;
+    while (trial < 10_000) : (trial += 1) {
+        var entries: [names.len]dm.Entry = undefined;
+        var feat_storage: [names.len][3][]const u8 = undefined;
+        var count: usize = 0;
+
+        for (0..names.len) |k| {
+            var target: dm.Target = .{};
+            var fb: ?[]const u8 = null;
+            var f_len: usize = 0;
+
+            if (count > 0 and rng.uintLessThan(u8, 3) != 0) {
+                const parent_idx = rng.uintLessThan(usize, count);
+                fb = entries[parent_idx].name;
+                target = entries[parent_idx].target;
+                for (entries[parent_idx].target.features) |pf| {
+                    feat_storage[count][f_len] = pf;
+                    f_len += 1;
                 }
             }
 
-            const winner = dm.select(sealed, &dev);
-            const perm_winner = dm.select(perm_sealed, &dev);
-
-            // Permutation invariance of `select`.
-            if (winner) |w| {
-                try testing.expect(acc[w]);
-                try testing.expect(perm_winner != null);
-                try testing.expectEqual(w, perm[perm_winner.?]);
-
-                // Maximality: no accepting candidate with the same pinned status outranks winner.
-                const any_pinned = active[w].pinned;
-                for (active, 0..) |*other, j| {
-                    if (!acc[j]) continue;
-                    if (any_pinned and !other.pinned) continue;
-                    if (!any_pinned) try testing.expect(!other.pinned);
-                    try testing.expect(!dm.outranks(&other.predicate, &active[w].predicate));
-                }
-            } else {
-                try testing.expect(perm_winner == null);
-                for (acc[0..sealed_len]) |ok| try testing.expect(!ok);
+            // Refine additional exact fields not yet pinned by parent.
+            if (target.vendor == null and rng.boolean()) {
+                target.vendor = vendors[rng.uintLessThan(usize, vendors.len)];
             }
+            if (target.gpu_family == null and rng.boolean()) {
+                target.gpu_family = fams[rng.uintLessThan(usize, fams.len)];
+            }
+            if (target.chip == null and rng.uintLessThan(u8, 3) == 0) {
+                target.chip = chips[rng.uintLessThan(usize, chips.len)];
+            }
+            if (target.memory_gb == null and rng.uintLessThan(u8, 3) == 0) {
+                target.memory_gb = mems[rng.uintLessThan(usize, mems.len)];
+            }
+            if (rng.boolean()) {
+                const f = feats[rng.uintLessThan(usize, feats.len)];
+                var dup = false;
+                for (feat_storage[count][0..f_len]) |ef| {
+                    if (std.mem.eql(u8, ef, f)) dup = true;
+                }
+                if (!dup) {
+                    feat_storage[count][f_len] = f;
+                    f_len += 1;
+                }
+            }
+            target.features = feat_storage[count][0..f_len];
 
-            // Chain invariants: topological in `≻`, ends with `select`, permutation-invariant.
-            var out1: [N_CANDS]usize = undefined;
-            var scr1: [N_CANDS]usize = undefined;
-            var out2: [N_CANDS]usize = undefined;
-            var scr2: [N_CANDS]usize = undefined;
-            const ch1 = try dm.chainBuf(sealed, &dev, null, &out1, &scr1);
-            const ch2 = try dm.chainBuf(perm_sealed, &dev, null, &out2, &scr2);
+            entries[count] = .{
+                .name = names[k],
+                .fallback = fb,
+                .target = target,
+            };
+            if (dm.seal(entries[0 .. count + 1], null)) |_| {
+                count += 1;
+            } else |err| {
+                try testing.expectEqual(error.AmbiguousOffChain, err);
+            }
+        }
 
+        const active = entries[0..count];
+        const sealed = try dm.seal(active, null);
+
+        // Random permutation of sealed set.
+        var perm: [names.len]usize = undefined;
+        var perm_entries: [names.len]dm.Entry = undefined;
+        for (0..count) |i| perm[i] = i;
+        rng.shuffle(usize, perm[0..count]);
+        for (0..count) |i| perm_entries[i] = active[perm[i]];
+        const perm_sealed = try dm.seal(perm_entries[0..count], null);
+
+        // Random filter mask per original entry index.
+        var allow_mask: u8 = rng.int(u8);
+
+        for (0..3) |_| {
+            var dev_feats: [3][]const u8 = undefined;
+            var df_len: usize = 0;
+            for (feats) |f| {
+                if (rng.boolean()) {
+                    dev_feats[df_len] = f;
+                    df_len += 1;
+                }
+            }
+            const dev: dm.MatchProfile = .{
+                .vendor = if (rng.uintLessThan(u8, 5) == 0) .unknown else vendors[rng.uintLessThan(usize, vendors.len)],
+                .gpu_family = if (rng.uintLessThan(u8, 5) == 0) "" else fams[rng.uintLessThan(usize, fams.len)],
+                .chip = if (rng.uintLessThan(u8, 4) == 0) "" else chips[rng.uintLessThan(usize, chips.len)],
+                .memory_gb = if (rng.uintLessThan(u8, 4) == 0) null else mems[rng.uintLessThan(usize, mems.len)],
+                .features = dev_feats[0..df_len],
+            };
+
+            var buf1: [names.len]usize = undefined;
+            var buf2: [names.len]usize = undefined;
+            const ch1 = try dm.chainBuf(sealed, &dev, null, &buf1);
+            const ch2 = try dm.chainBuf(perm_sealed, &dev, null, &buf2);
+
+            // Permutation invariance of chain and select.
             try testing.expectEqual(ch1.len, ch2.len);
-            if (ch1.len > 0) {
-                try testing.expectEqual(winner.?, ch1[ch1.len - 1]);
+            for (ch1, 0..) |idx, pos| {
+                try testing.expectEqual(idx, perm[ch2[pos]]);
             }
-            for (ch1, 0..) |idx_a, pos_a| {
-                try testing.expectEqual(idx_a, perm[ch2[pos_a]]);
-                for (ch1[pos_a + 1 ..]) |idx_b| {
-                    if (active[idx_a].pinned == active[idx_b].pinned) {
-                        try testing.expect(!dm.outranks(&active[idx_a].predicate, &active[idx_b].predicate));
+
+            const w1 = dm.select(sealed, &dev);
+            const w2 = dm.select(perm_sealed, &dev);
+            if (ch1.len == 0) {
+                try testing.expectEqual(@as(?usize, null), w1);
+                try testing.expectEqual(@as(?usize, null), w2);
+                for (active) |*e| try testing.expect(!dm.accepts(&dev, &e.target).matched);
+            } else {
+                try testing.expectEqual(ch1[ch1.len - 1], w1.?);
+                try testing.expectEqual(w1.?, perm[w2.?]);
+
+                // Every matching entry in the entire set MUST lie on `ch1`, and every entry on `ch1` MUST match.
+                var match_count: usize = 0;
+                for (active, 0..) |*e, idx| {
+                    const ok = dm.accepts(&dev, &e.target).matched;
+                    var in_chain = false;
+                    for (ch1) |cidx| {
+                        if (cidx == idx) in_chain = true;
                     }
+                    try testing.expectEqual(in_chain, ok);
+                    if (ok) match_count += 1;
+                }
+                try testing.expectEqual(ch1.len, match_count);
+
+                // Root-to-winner parent links are contiguous.
+                try testing.expectEqual(@as(?usize, null), sealed.parentOf(ch1[0]));
+                for (1..ch1.len) |pos| {
+                    try testing.expectEqual(@as(?usize, ch1[pos - 1]), sealed.parentOf(ch1[pos]));
                 }
             }
+
+            // selectFiltered returns the deepest allowed ancestor on ch1, permutation-invariant.
+            const OrigFilter = struct {
+                mask: u8,
+                fn ok(ctx: @This(), idx: usize) bool {
+                    return ((ctx.mask >> @intCast(idx)) & 1) != 0;
+                }
+            };
+            const PermFilter = struct {
+                mask: u8,
+                map: []const usize,
+                fn ok(ctx: @This(), idx: usize) bool {
+                    return ((ctx.mask >> @intCast(ctx.map[idx])) & 1) != 0;
+                }
+            };
+            const f1 = dm.selectFiltered(sealed, &dev, null, OrigFilter{ .mask = allow_mask }, OrigFilter.ok);
+            const f2 = dm.selectFiltered(perm_sealed, &dev, null, PermFilter{ .mask = allow_mask, .map = perm[0..count] }, PermFilter.ok);
+            var expected_f: ?usize = null;
+            for (ch1) |idx| {
+                if (((allow_mask >> @intCast(idx)) & 1) != 0) expected_f = idx;
+            }
+            try testing.expectEqual(expected_f, f1);
+            if (expected_f) |ef| {
+                try testing.expectEqual(ef, perm[f2.?]);
+            } else {
+                try testing.expectEqual(@as(?usize, null), f2);
+            }
+            allow_mask ^= 0x55;
         }
     }
 }
