@@ -2205,6 +2205,149 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     );
 }
 
+test "quickpack.license: post-adapter tree check (shim + synthesized manifest), lock license, and adapted notices" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // 1. Clean CMake upstream with no license metadata of its own: only the copied shim
+    //    carries `SPDX-License-Identifier: Apache-2.0` post-adapter.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_apache");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/adapted_apache/CMakeLists.txt",
+        .data = "project(adapted_apache VERSION 1.0.0)\nadd_library(adapted_apache SHARED a.cpp)\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adapted_apache/a.cpp", .data = "int qs_plugin_init() { return 0; }\n" });
+    try tmp.dir.createDirPath(std.testing.io, "shims");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "shims/apache_shim.c",
+        .data = "// SPDX-License-Identifier: Apache-2.0\nint qs_shim_apache(void) { return 0; }\n",
+    });
+
+    // 2. Clean MIT CMake upstream paired with a shim carrying a denied GPL SPDX header.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/shim_gpl");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/shim_gpl/LICENSE",
+        .data = "MIT License\nCopyright (c) 2026 Shim GPL Author\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/shim_gpl/CMakeLists.txt",
+        .data = "project(shim_gpl VERSION 1.0.0)\nadd_library(shim_gpl SHARED a.cpp)\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/shim_gpl/a.cpp", .data = "int qs_plugin_init() { return 0; }\n" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "shims/gpl_shim.c",
+        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint qs_shim_gpl(void) { return 0; }\n",
+    });
+
+    // 3. Upstream with no license metadata at all -> synthesized `.quickpack-adapted.yaml` cannot
+    //    supply one; post-adapter check fails closed on the missing SPDX.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_missing");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/adapted_missing/CMakeLists.txt",
+        .data = "project(adapted_missing VERSION 1.0.0)\nadd_library(adapted_missing SHARED a.cpp)\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adapted_missing/a.cpp", .data = "int qs_plugin_init() { return 0; }\n" });
+
+    // 4. Native Cargo crate declaring a denied license; the synthesized `.quickpack-adapted.yaml`
+    //    copies `package.license: GPL-3.0` and the post-adapter check reads it.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/cargo_gpl/src");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/cargo_gpl/Cargo.toml",
+        .data = "[package]\nname = \"cargo_gpl\"\nversion = \"0.1.0\"\nlicense = \"GPL-3.0\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/cargo_gpl/src/lib.rs", .data = "pub fn noop() {}\n" });
+
+    const app_yaml = try std.fmt.allocPrint(alloc,
+        "package:\n  name: adapted-license-app\n  version: 0.1.0\n" ++
+            "libs:\n" ++
+            "  adapted_apache:\n    source: path\n    path: {s}/pkgs/adapted_apache\n" ++
+            "    adapter:\n      kind: overlay\n      language: c\n      shim: {s}/shims/apache_shim.c\n" ++
+            "  shim_gpl:\n    source: path\n    path: {s}/pkgs/shim_gpl\n" ++
+            "    adapter:\n      kind: overlay\n      language: c\n      shim: {s}/shims/gpl_shim.c\n" ++
+            "  adapted_missing:\n    source: path\n    path: {s}/pkgs/adapted_missing\n" ++
+            "  cargo_gpl:\n    source: path\n    path: {s}/pkgs/cargo_gpl\n",
+        .{ root, root, root, root, root, root },
+    );
+    defer alloc.free(app_yaml);
+    var m = try manifest.Manifest.parseFromYaml(alloc, app_yaml);
+    defer m.deinit();
+
+    const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store);
+
+    // Shim-introduced denied SPDX fails closed.
+    try std.testing.expectError(
+        fetcher.FetchError.LicenseCheckFailed,
+        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("shim_gpl").?, "metal", .{
+            .store_root = store,
+            .run_builds = false,
+        }),
+    );
+
+    // Missing SPDX post-adapter fails closed.
+    try std.testing.expectError(
+        fetcher.FetchError.LicenseCheckFailed,
+        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("adapted_missing").?, "metal", .{
+            .store_root = store,
+            .run_builds = false,
+        }),
+    );
+
+    // Denied SPDX in the synthesized `.quickpack-adapted.yaml` fails closed.
+    try std.testing.expectError(
+        fetcher.FetchError.LicenseCheckFailed,
+        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("cargo_gpl").?, "metal", .{
+            .store_root = store,
+            .run_builds = false,
+        }),
+    );
+
+    // A synthesized `.quickpack-adapted.yaml` that declares a denied `package.license` is
+    // read by the post-adapter check even when the upstream LICENSE is permissive.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_manifest_gpl");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/adapted_manifest_gpl/LICENSE",
+        .data = "MIT License\nCopyright (c) 2026 Manifest GPL Author\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/adapted_manifest_gpl/.quickpack-adapted.yaml",
+        .data = "package:\n  name: adapted_manifest_gpl\n  version: 1.0.0\n  license: GPL-3.0\n",
+    });
+    const manifest_gpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/adapted_manifest_gpl", .{root});
+    defer alloc.free(manifest_gpl_dir);
+    try std.testing.expectError(
+        fetcher.FetchError.LicenseCheckFailed,
+        fetcher.runLicenseCheck(alloc, std.testing.io, manifest_gpl_dir, "adapted_manifest_gpl", .lib, null),
+    );
+
+    // Adapter-provided shim SPDX licenses the package; lock `license:` reflects the post-adapter tree.
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    const n = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{"adapted_apache"}, "metal", .{
+        .store_root = store,
+        .run_builds = false,
+    });
+    try std.testing.expectEqual(@as(usize, 1), n);
+    const le = lf.findEntry("adapted_apache").?;
+    try std.testing.expectEqualStrings("overlay", le.adapter.?);
+    try std.testing.expectEqualStrings("Apache-2.0", le.license.?);
+    const shim_installed = try std.fmt.allocPrint(alloc, "{s}/.quickpack-shim/apache_shim.c", .{le.install_path});
+    defer alloc.free(shim_installed);
+    _ = try std.Io.Dir.cwd().statFile(std.testing.io, shim_installed, .{});
+    const lock_yaml = try lf.serialize(alloc);
+    defer alloc.free(lock_yaml);
+    try std.testing.expect(std.mem.indexOf(u8, lock_yaml, "license: Apache-2.0\n") != null);
+
+    // `THIRD_PARTY_NOTICES.md` includes the adapted package with its post-adapter license.
+    const notices_md = try lf.generateNotices(alloc, std.testing.io, m.name, m.version);
+    defer alloc.free(notices_md);
+    try std.testing.expect(std.mem.indexOf(u8, notices_md, "adapted_apache") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notices_md, "| `adapted_apache` | `1.0.0` | `Apache-2.0` | direct |") != null);
+}
+
 test "quickpack.recipe: device target matching, quickdevice.yaml capability schema & skipping" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

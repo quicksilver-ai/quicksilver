@@ -748,24 +748,27 @@ pub fn checkPackageLicense(
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     if (clean_dir.len == 0) return report;
 
-    // 1. Check `quickpack.yaml` (`package.license`).
-    const qpk_path = try std.fmt.allocPrint(allocator, "{s}/quickpack.yaml", .{clean_dir});
-    defer allocator.free(qpk_path);
-    if (readRegularPrefixAlloc(allocator, qpk_path, 256 * 1024)) |qtxt| {
-        defer allocator.free(qtxt);
-        if (yaml.parse(allocator, qtxt)) |doc_val| {
-            var doc = doc_val;
-            defer doc.deinit();
-            if (doc.asMap()) |rm| {
-                const pkg_m = rm.getMap("package") orelse rm;
-                if (pkg_m.getString("license")) |lic| {
-                    const trimmed = std.mem.trim(u8, lic, " \t");
-                    if (trimmed.len > 0) {
-                        try report.addFinding(qpk_path, trimmed, false);
+    // 1. Check `quickpack.yaml` and synthesized `.quickpack-adapted.yaml` (`package.license`),
+    //    so adapted packages are judged on their post-adapter manifest too.
+    for ([_][]const u8{ "quickpack.yaml", ".quickpack-adapted.yaml" }) |manifest_name| {
+        const qpk_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, manifest_name });
+        defer allocator.free(qpk_path);
+        if (readRegularPrefixAlloc(allocator, qpk_path, 256 * 1024)) |qtxt| {
+            defer allocator.free(qtxt);
+            if (yaml.parse(allocator, qtxt)) |doc_val| {
+                var doc = doc_val;
+                defer doc.deinit();
+                if (doc.asMap()) |rm| {
+                    const pkg_m = rm.getMap("package") orelse rm;
+                    if (pkg_m.getString("license")) |lic| {
+                        const trimmed = std.mem.trim(u8, lic, " \t");
+                        if (trimmed.len > 0) {
+                            try report.addFinding(qpk_path, trimmed, false);
+                        }
                     }
                 }
-            }
-        } else |_| {}
+            } else |_| {}
+        }
     }
 
     // 2. Scan top-level directory for `LICENSE*`, `COPYING*`, `UNLICENSE*`, `NOTICE*`, and ecosystem manifests.
