@@ -184,3 +184,131 @@ if "$qpk" install --endpoint cpu --allow-builds >log 2>&1; then exit 1; fi
 grep RuntimeLibraryConflict log
 cmp native.lock quickpack.lock
 cmp "$original" "$wired"
+
+# R27: `qpk scan` anchors store native binaries to quickpack.lock and never
+# calls a zero-finding run clean.
+"$qpk" scan >scan.log 2>&1
+grep -F 'no known pattern' scan.log
+if grep -Fq 'clean' scan.log; then cat scan.log; exit 1; fi
+cp "$wired" saved-wired
+printf '\177ELF\002\001\001\000' > "$wired"
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'unexpected-native-binary' scan.log
+cp saved-wired "$wired"
+cp "$original" saved-original
+printf '\177ELF\002\001\001\000' > "$original"
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lock-hash-mismatch' scan.log
+grep 'unexpected-native-binary' scan.log
+cp saved-original "$original"
+cp "$original" ".quickpack/backends/libextra.$suffix"
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'unexpected-native-binary' scan.log
+rm ".quickpack/backends/libextra.$suffix"
+"$qpk" scan >scan.log 2>&1
+
+# R29: the license pass over `.quickpack` fails closed on a missing, empty or
+# corrupt lock and still checks package directories the lock does not list.
+mkdir -p .quickpack/libs/gplpkg
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > .quickpack/libs/gplpkg/COPYING
+rm quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" != 0
+grep 'lockfile-missing' scan.log
+grep 'license-compliance' scan.log
+printf 'version: 2\nresolution: null\npackages: {}\n' > quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lockfile-empty' scan.log
+grep 'license-compliance' scan.log
+printf 'version: 2\npackages: {\n' > quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lockfile-invalid' scan.log
+cp native.lock quickpack.lock
+rm -rf .quickpack/libs/gplpkg
+"$qpk" scan >scan.log 2>&1
+
+# A plain folder scan (e.g. `qpk scan src/`) runs the security scan only; the
+# license check runs on package roots, not arbitrary source folders.
+mkdir -p plain
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > plain/COPYING
+echo 'int x;' > plain/source.c
+"$qpk" scan plain >scan.log 2>&1
+if grep -Fq 'license-compliance' scan.log; then cat scan.log; exit 1; fi
+
+# Dot-name directories in the store are still license-checked even when the
+# lock does not list them.
+mkdir -p .quickpack/libs/.hidden
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > .quickpack/libs/.hidden/COPYING
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'license-compliance' scan.log
+grep '\.hidden/COPYING' scan.log
+rm -rf .quickpack/libs/.hidden
+
+# .quickpack/plugins holds flat wired libraries only: a subdirectory there is
+# unexpected (HIGH) and gets the license check too.
+mkdir -p .quickpack/plugins/hiddenplugin
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > .quickpack/plugins/hiddenplugin/COPYING
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'unexpected-plugin-dir' scan.log
+grep 'license-compliance' scan.log
+rm -rf .quickpack/plugins/hiddenplugin
+
+# The store scan is recognised by canonical realpath, so an absolute path to
+# the store runs the same lock anchoring and license pass.
+"$qpk" scan "$PWD/.quickpack" >scan.log 2>&1
+mkdir -p .quickpack/libs/gplpkg
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > .quickpack/libs/gplpkg/COPYING
+rc=0
+"$qpk" scan "$PWD/.quickpack" >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'license-compliance' scan.log
+rm -rf .quickpack/libs/gplpkg
+"$qpk" scan "$PWD/.quickpack" >scan.log 2>&1
+
+# M8: tampering a non-binary file in a locked package leaves the binary itself
+# untouched, yet the package is no longer anchored, so the binary is HIGH.
+cp .quickpack/backends/example/fixture.c saved-fixture-c
+echo '/* tampered */' >> .quickpack/backends/example/fixture.c
+cmp "$original" "$wired"
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lock-hash-mismatch' scan.log
+grep 'unexpected-native-binary' scan.log
+cp saved-fixture-c .quickpack/backends/example/fixture.c
+"$qpk" scan >scan.log 2>&1
+
+# A remote lock entry with a valid tree digest on disk but no full commit SHA
+# is unpinned: qpk scan fails closed and does not anchor its binary.
+sed 's/^    source: path$/    source: github/' native.lock > unpinned.lock
+cp unpinned.lock quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lock-pin-unpinned' scan.log
+grep 'unexpected-native-binary' scan.log
+awk '{print} /^    resolved: path:nested$/{print "    commit: main"}' unpinned.lock > branch.lock
+grep -q '^    commit: main$' branch.lock
+cp branch.lock quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lock-pin-unpinned' scan.log
+grep 'unexpected-native-binary' scan.log
+cp native.lock quickpack.lock
+"$qpk" scan >scan.log 2>&1
