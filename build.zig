@@ -368,13 +368,77 @@ pub fn build(b: *std.Build) void {
     qf_containers_test_step.dependOn(&b.addRunArtifact(qf_containers_tests).step);
     test_step.dependOn(qf_containers_test_step);
 
+    // Kernel Groups (#221) & Zero-Overhead Fusion (#223) shared portable C++14 kernel header.
+    const kg_ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
+    kg_ptx_cmd.setName("quickgroup-common-smoke-ptx");
+    kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2", "-fno-fast-math", "-ffp-contract=off", "-fdenormal-fp-math=ieee", "-DQS_REQUIRE_PRECISE=1", "-Wno-unused-command-line-argument", "-S", "-I" });
+    kg_ptx_cmd.addDirectoryArg(b.path("packages/groups/common/include"));
+    kg_ptx_cmd.addFileArg(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"));
+    kg_ptx_cmd.addArg("-o");
+    const kg_ptx_out = kg_ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
+
+    const kg_common_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    kg_common_mod.addAnonymousImport("qs_kernel.h", .{ .root_source_file = b.path("packages/groups/common/include/qs_kernel.h") });
+    kg_common_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
+    kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
+
+    const kg_common_tests = b.addTest(.{
+        .name = "quickgroup-common-test",
+        .filters = filters,
+        .root_module = kg_common_mod,
+    });
+    const run_kg_common = b.addRunArtifact(kg_common_tests);
+
+    const w64_precise_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libcpp = true,
+    });
+    w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
+    w64_precise_mod.addCSourceFile(.{
+        .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
+        .flags = &.{ "-std=c++14", "-DQS_REQUIRE_PRECISE=1" },
+    });
+    const run_w64_precise = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-wave64-precise-test",
+        .root_module = w64_precise_mod,
+    }));
+
+    const w64_fast_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libcpp = true,
+    });
+    w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
+    w64_fast_mod.addCSourceFile(.{
+        .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
+        .flags = &.{ "-std=c++14", "-DQS_FAST_MATH=1" },
+    });
+    const run_w64_fast = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-wave64-fast-test",
+        .root_module = w64_fast_mod,
+    }));
+
+    const kg_common_step = b.step("quickgroup-common-test", "Run quickgroup-common header, PTX emit, and Wave64 harness tests");
+    kg_common_step.dependOn(&run_kg_common.step);
+    kg_common_step.dependOn(&run_w64_precise.step);
+    kg_common_step.dependOn(&run_w64_fast.step);
+    test_step.dependOn(kg_common_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+        },
     });
     const gpu_tests = b.addTest(.{
         .filters = filters,

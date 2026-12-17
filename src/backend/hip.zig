@@ -5,7 +5,8 @@
 //!   - Stream       -> `hipStream_t` (`hipStreamCreateWithFlags(..., hipStreamNonBlocking)`)
 //!   - Buffer       -> `hipDeviceptr_t` (`hipMalloc` for `.device_local`, `hipHostMalloc` / SVM zero-copy
 //!                     for `.unified_shared` on AMD APUs like Ryzen AI Max / Strix Halo!)
-//!   - Kernel       -> `hipModule_t` + `hipFunction_t` compiled via `hiprtcCompileProgram` -> HSACO cache
+//!   - Kernel       -> AOT-compiled HSACO only (runtime `hiprtc` source compilation is unsupported
+//!                     and explicitly refused by `preflightCompile` / `vtable.kernelCompile`)
 //!   - Event        -> `hipEvent_t` (`hipStreamWaitEvent` / `hipEventRecord`)
 //!   - Encoder      -> `hipStream_t` launch staging (`hipModuleLaunchKernel`)
 //!   - ReplayGraph  -> Native `hipGraph_t` + `hipGraphExec_t` (`hipGraphLaunch` + `hipGraphExecKernelNodeSetParams`)
@@ -17,6 +18,14 @@ const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
+
+/// HIP runtime source compilation (`hip_c` / `hiprtc`) is not implemented yet: AMD kernels
+/// must be AOT-compiled with Clang (`-ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee
+/// -DQS_REQUIRE_PRECISE=1`) into audited HSACO binaries. Preflight refuses runtime HIP compile.
+pub fn preflightCompile(lang: hal.KernelLanguage) Error!void {
+    _ = lang;
+    return Error.UnsupportedOperation;
+}
 
 fn unimplDevice(_: *hal.DeviceInfo) Error!*anyopaque {
     return Error.UnsupportedOperation;
@@ -40,7 +49,8 @@ fn unimplCopyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!vo
 fn unimplCopyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {
     return Error.UnsupportedOperation;
 }
-fn unimplCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: MathMode) Error!hal.CompiledKernel {
+fn unimplCompile(_: *anyopaque, lang: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: MathMode) Error!hal.CompiledKernel {
+    try preflightCompile(lang);
     return Error.UnsupportedOperation;
 }
 fn unimplEvent(_: *anyopaque) Error!*anyopaque {
