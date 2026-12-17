@@ -5,10 +5,11 @@ executables and collects their undefined external symbols. Every `mlx_*`
 symbol the binary needs must be in Quicksilver's native export list. The
 default export list is `docs/MLX-COVERAGE.tsv` (`quicksilver_export ==
 "native"`); `--exports-lib` reads the defined `mlx_*` exports of a compiled
-library instead. Dynamic-loader symbols (`dlopen`, `dlsym`, `dlvsym`) fail
-closed because they resolve symbols by name at runtime. Missing tools, missing
-inputs, source files, unreadable objects, and binaries with no `mlx_*` symbols
-also fail closed as `unverified`.
+library instead. Dynamic-loader symbols `dlopen`, `dlsym`, `dlvsym` and the
+macOS `dyld`/`CFBundle` lookup entrypoints fail closed because they resolve
+symbols by name at runtime. Missing tools, missing inputs, source files,
+unreadable objects, and binaries with no `mlx_*` symbols also fail closed as
+`unverified`.
 """
 from pathlib import Path
 import argparse
@@ -18,7 +19,15 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 COVERAGE_TSV = ROOT / 'docs' / 'MLX-COVERAGE.tsv'
-DYNAMIC_LOADERS = {'dlopen', 'dlsym', 'dlvsym'}
+DYNAMIC_LOADERS = {
+    'dlopen', 'dlsym', 'dlvsym',
+    'dlopen_preflight',
+    'NSAddImage', 'NSLookupSymbolInImage', 'NSAddressOfSymbol',
+    'NSCreateObjectFileImageFromFile', 'NSLinkModule',
+    'NSLookupSymbolInModule',
+    'CFBundleGetFunctionPointerForName',
+    'CFBundleGetFunctionPointersForNames',
+}
 SOURCE_SUFFIXES = {
     '.zig', '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.m', '.mm',
     '.swift', '.s', '.txt', '.md',

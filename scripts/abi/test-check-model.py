@@ -30,7 +30,7 @@ def find_c_compiler():
     for candidate in (shutil.which('clang'), shutil.which('cc'), '/usr/bin/clang'):
         if candidate:
             return candidate
-    raise unittest.SkipTest('no clang/cc compiler found')
+    raise RuntimeError('no clang/cc compiler found')
 
 
 def links(candidate):
@@ -252,7 +252,7 @@ class CheckModelBinary(unittest.TestCase):
     def test_executable_is_checked(self):
         linker = find_linking_cc()
         if not linker:
-            self.skipTest('no C compiler can link executables here')
+            self.fail('no C compiler can link executables')
         src = self.write('main.c', (
             'extern int mlx_unexported_exe(int);\n'
             'int main(void) { return mlx_unexported_exe(1); }\n'
@@ -263,10 +263,28 @@ class CheckModelBinary(unittest.TestCase):
             capture_output=True, text=True,
         )
         if result.returncode != 0:
-            self.skipTest(f'cannot link executable with dynamic lookup: {result.stderr[-200:]}')
+            self.fail(f'cannot link executable with dynamic lookup: {result.stderr[-200:]}')
         check = run_check(exe)
         self.assertNotEqual(check.returncode, 0, check.stdout + check.stderr)
         self.assertIn('missing native mlx_unexported_exe', check.stderr)
+
+    def test_macos_dyld_lookup_fails_closed(self):
+        # NSLookupSymbolInImage from <mach-o/dyld.h> (declared directly so the
+        # object compiles with any C compiler) resolves symbols by name like
+        # dlsym and must fail closed alongside an exported mlx_* call.
+        obj = self.compile_c_obj('ns_lookup', (
+            'extern int mlx_add(int);\n'
+            'extern void *NSLookupSymbolInImage(const void *, const char *, unsigned int);\n'
+            'int use(const void *image, int x) {\n'
+            '    return NSLookupSymbolInImage(image, "_mlx_add", 0) != 0 && mlx_add(x) > 0;\n'
+            '}\n'
+        ))
+        result = run_check(obj)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('unverified:', result.stderr)
+        self.assertIn('dynamic symbol lookup', result.stderr)
+        self.assertIn('NSLookupSymbolInImage', result.stderr)
+        self.assertNotIn('mlx symbols exported', result.stdout)
 
 
 if __name__ == '__main__':
