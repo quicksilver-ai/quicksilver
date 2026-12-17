@@ -225,15 +225,31 @@ def looks_like_local(spec):
     )
 
 
+URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
 def repo_base(repo):
     if not isinstance(repo, str):
         return ""
     r = repo.strip()
     lower = r.lower()
-    for prefix in ("https://github.com/", "http://github.com/", "github.com/", "git@github.com:"):
-        if lower.startswith(prefix):
-            r = r[len(prefix):]
-            break
+    if URL_SCHEME_RE.match(r):
+        # scheme://[userinfo@]host[:port]/path
+        rest = r.split("://", 1)[1]
+        slash = rest.find("/")
+        if slash < 0:
+            return ""
+        host_port = rest[:slash]
+        if "@" in host_port:
+            host_port = host_port.rsplit("@", 1)[1]
+        host = host_port.split(":", 1)[0].lower()
+        if host != "github.com":
+            return ""
+        r = rest[slash + 1:]
+    elif lower.startswith("git@github.com:"):
+        r = r[len("git@github.com:"):]
+    elif lower.startswith("github.com/"):
+        r = r[len("github.com/"):]
     if "//" in r:
         r = r.split("//", 1)[0]
     if r.endswith(".git"):
@@ -284,11 +300,31 @@ def check_shorthand(spec):
             errors.append("sibling dependency uses floating ref '%s'" % ref_eff.strip())
         return errors
     if s.startswith("git+") or s.startswith("git:"):
-        if "github.com/" + SIBLING_REPO in s.lower():
-            if "@" in s:
-                ref = s.rsplit("@", 1)[1]
-            else:
-                ref = "HEAD"
+        rest = s[4:]
+        if "://" in rest:
+            si = rest.index("://")
+            slash = rest.find("/", si + 3)
+            path_start = slash if slash >= 0 else len(rest)
+        elif rest.startswith("git@"):
+            colon = rest.find(":", 4)
+            path_start = colon if colon >= 0 else len(rest)
+        else:
+            path_start = None
+        at = -1
+        if path_start is not None and path_start < len(rest):
+            local_at = rest.find("@", path_start)
+            # Match the last '@' after the path start, as the manifest parser does.
+            while local_at >= 0:
+                at = local_at
+                local_at = rest.find("@", local_at + 1)
+        before_ref = rest[:at] if at >= 0 else rest
+        base = before_ref
+        if path_start is not None:
+            ds = base.find("//", path_start)
+            if ds >= 0:
+                base = base[:ds]
+        if is_sibling_repo(base):
+            ref = rest[at + 1:] if at >= 0 else "HEAD"
             if is_floating_ref(ref):
                 errors.append("sibling dependency uses floating ref '%s'" % ref.strip())
         return errors
