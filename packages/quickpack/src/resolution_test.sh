@@ -357,3 +357,70 @@ mv .qpk-history old-history
 test quickpack.lock -ef lock-inode
 cmp legacy.lock quickpack.lock
 "$qpk" verify
+
+# R22: empty or missing lock must fail `qpk verify`, and `--device`/`--endpoint` must be enforced.
+mkdir "$work/verify_gates"
+cd "$work/verify_gates"
+reject "$qpk" verify
+printf 'version: 2\npackages: {}\n' > quickpack.lock
+reject "$qpk" verify
+if grep -Fq "all 0 package(s) verified" log; then
+    echo "empty lockfile reported 0 packages verified" >&2
+    exit 1
+fi
+reject "$qpk" verify --device m5
+if grep -Fq "all 0 package(s) verified" log; then
+    echo "empty lockfile with --device reported 0 packages verified" >&2
+    exit 1
+fi
+
+mkdir upstream
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+echo payload > upstream/data
+cat > quickpack.yaml <<'YAML'
+package:
+  name: vgate
+  version: 0.1.0
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+rm quickpack.lock
+"$qpk" install --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device dev-a
+reject "$qpk" verify --endpoint cpu --device dev-b
+grep -q ResolutionDrift log
+
+# R23: nested .git, planted symlink, and mode change inside installed package fail verify and frozen preflight.
+mkdir -p .quickpack/libs/fixture/vendor/.git/hooks
+printf '#!/bin/sh\necho tampered\n' > .quickpack/libs/fixture/vendor/.git/hooks/post-checkout
+reject "$qpk" verify
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+rm -rf .quickpack/libs/fixture/vendor
+"$qpk" verify --endpoint cpu --device dev-a
+
+mkdir -p .quickpack/libs/fixture/lib
+ln -s /tmp/evil.dylib .quickpack/libs/fixture/lib/libx.dylib
+reject "$qpk" verify
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+rm -rf .quickpack/libs/fixture/lib
+"$qpk" verify --endpoint cpu --device dev-a
+
+chmod +x .quickpack/libs/fixture/data
+reject "$qpk" verify
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+chmod -x .quickpack/libs/fixture/data
+"$qpk" verify --endpoint cpu --device dev-a
+
+# R23: versioned digest algorithm — unknown algorithm and legacy bare v1 digest fail closed.
+cp quickpack.lock valid.lock
+sed 's/sha256-tree-v2:/sha256-tree-v9:/g' valid.lock > quickpack.lock
+reject "$qpk" verify
+grep -q UnsupportedDigestAlgorithm log
+sed 's/sha256-tree-v2://g' valid.lock > quickpack.lock
+reject "$qpk" verify
+grep -q LegacyDigest log
+grep -q 'qpk install' log
+cp valid.lock quickpack.lock
+"$qpk" verify --endpoint cpu --device dev-a

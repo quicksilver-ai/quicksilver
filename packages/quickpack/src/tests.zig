@@ -1338,7 +1338,7 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
     try std.testing.expectEqualStrings("pkg_c", le_b.required_by.items[1]);
     // Verify transitive package SHA-256 matches installed directory bit-for-bit.
     const got_b_sha = try fetcher.sha256Path(alloc, le_b.install_path);
-    try std.testing.expectEqualStrings(le_b.sha256, &got_b_sha);
+    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_b.sha256, le_b.name), &got_b_sha);
 
     // Deterministic YAML lockfile round-trip with `transitive` and `required_by`.
     const lock_yaml1 = try lf1.serialize(alloc);
@@ -1717,7 +1717,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
 
     // Verify lockfile `adapter:` round-trip and bit-for-bit SHA-256 verification.
     const got_rust_sha = try fetcher.sha256Path(alloc, le_rust.install_path);
-    try std.testing.expectEqualStrings(le_rust.sha256, &got_rust_sha);
+    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_rust.sha256, le_rust.name), &got_rust_sha);
     const lf_txt1 = try lf.serialize(alloc);
     defer alloc.free(lf_txt1);
     try std.testing.expect(std.mem.indexOf(u8, lf_txt1, "adapter: cargo\n") != null);
@@ -2733,9 +2733,10 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
 
     // Post-patch SHA-256 differs from unpatched upstream and matches installed tree bit-for-bit!
     const le = lf.findEntry("turbonax").?;
-    try std.testing.expect(!std.mem.eql(u8, &pre_patch_sha, le.sha256));
+    const le_hex = try manifest.requireTreeDigestV2(le.sha256, le.name);
+    try std.testing.expect(!std.mem.eql(u8, &pre_patch_sha, le_hex));
     const post_sha = try fetcher.sha256Path(alloc, le.install_path);
-    try std.testing.expectEqualStrings(&post_sha, le.sha256);
+    try std.testing.expectEqualStrings(&post_sha, le_hex);
     try std.testing.expectEqualStrings("m5-ultra-512gb", le.recipe.?);
     try std.testing.expectEqual(@as(usize, 2), le.patches.items.len);
 
@@ -3081,6 +3082,101 @@ test "quickpack.activation: durable fsync ordering, monotonic epoch, and verifie
     const epoch_e = try cwd.readFileAlloc(io, hist_epoch, alloc, .limited(64));
     defer alloc.free(epoch_e);
     try std.testing.expectEqualStrings("broken\n", epoch_e);
+}
+
+test "quickpack.fetcher: sha256Path covers symlinks, nested .git, file modes, depth limit, and unreadable entries" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const posix_c = struct {
+        extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+        extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    const pkg = try std.fmt.allocPrint(alloc, "{s}/pkg", .{root});
+    defer alloc.free(pkg);
+    try cwd.createDirPath(io, pkg);
+    const data_path = try std.fmt.allocPrintSentinel(alloc, "{s}/data.txt", .{pkg}, 0);
+    defer alloc.free(data_path);
+    try cwd.writeFile(io, .{ .sub_path = data_path, .data = "hello\n" });
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(data_path.ptr, 0o644));
+
+    const h_base = try fetcher.sha256Path(alloc, pkg);
+
+    // 1. Nested `.git/hooks/post-checkout` MUST change tree digest (R23).
+    const nested_hooks = try std.fmt.allocPrint(alloc, "{s}/vendor/.git/hooks", .{pkg});
+    defer alloc.free(nested_hooks);
+    try cwd.createDirPath(io, nested_hooks);
+    const hook_file = try std.fmt.allocPrint(alloc, "{s}/post-checkout", .{nested_hooks});
+    defer alloc.free(hook_file);
+    try cwd.writeFile(io, .{ .sub_path = hook_file, .data = "#!/bin/sh\necho pwn\n" });
+    const h_nested_git = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_base, &h_nested_git));
+    const vendor_dir = try std.fmt.allocPrint(alloc, "{s}/vendor", .{pkg});
+    defer alloc.free(vendor_dir);
+    try cwd.deleteTree(io, vendor_dir);
+    try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
+
+    // 2. Planted symlink MUST change tree digest, and changing its target MUST change it again (R23).
+    const lib_dir = try std.fmt.allocPrint(alloc, "{s}/lib", .{pkg});
+    defer alloc.free(lib_dir);
+    try cwd.createDirPath(io, lib_dir);
+    const link_path = try std.fmt.allocPrintSentinel(alloc, "{s}/libx.dylib", .{lib_dir}, 0);
+    defer alloc.free(link_path);
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.symlink("/tmp/evil-a.dylib", link_path.ptr));
+    const h_link_a = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_base, &h_link_a));
+    try cwd.deleteFile(io, link_path);
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.symlink("/tmp/evil-b.dylib", link_path.ptr));
+    const h_link_b = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_link_a, &h_link_b));
+    try cwd.deleteTree(io, lib_dir);
+    try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
+
+    // 3. File mode change (0644 -> 0755) MUST change tree digest (R23).
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(data_path.ptr, 0o755));
+    const h_exec = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_base, &h_exec));
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(data_path.ptr, 0o644));
+    try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
+
+    // 4. Unreadable directory or file MUST fail closed with FetchError.IoFailed (R23).
+    const locked_dir = try std.fmt.allocPrintSentinel(alloc, "{s}/locked", .{pkg}, 0);
+    defer alloc.free(locked_dir);
+    try cwd.createDirPath(io, locked_dir);
+    const locked_file = try std.fmt.allocPrintSentinel(alloc, "{s}/secret.txt", .{locked_dir}, 0);
+    defer alloc.free(locked_file);
+    try cwd.writeFile(io, .{ .sub_path = locked_file, .data = "secret\n" });
+
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(locked_file.ptr, 0o000));
+    defer _ = posix_c.chmod(locked_file.ptr, 0o644);
+    try std.testing.expectError(fetcher.FetchError.IoFailed, fetcher.sha256Path(alloc, pkg));
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(locked_file.ptr, 0o644));
+
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(locked_dir.ptr, 0o000));
+    defer _ = posix_c.chmod(locked_dir.ptr, 0o755);
+    try std.testing.expectError(fetcher.FetchError.IoFailed, fetcher.sha256Path(alloc, pkg));
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(locked_dir.ptr, 0o755));
+    try cwd.deleteTree(io, locked_dir);
+
+    // 5. Depth > 64 MUST fail closed with FetchError.PathEscape (R23).
+    const deep = try std.fmt.allocPrint(alloc, "{s}/deep", .{root});
+    defer alloc.free(deep);
+    try cwd.createDirPath(io, deep);
+    var cur = try alloc.dupe(u8, deep);
+    defer alloc.free(cur);
+    for (0..66) |_| {
+        const next = try std.fmt.allocPrint(alloc, "{s}/d", .{cur});
+        alloc.free(cur);
+        cur = next;
+    }
+    try cwd.createDirPath(io, cur);
+    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.sha256Path(alloc, deep));
 }
 
 test {

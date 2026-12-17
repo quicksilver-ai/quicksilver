@@ -841,29 +841,82 @@ fn cmdResolve(
     try std.Io.File.stdout().writeStreamingAll(io, out);
 }
 
-fn cmdVerify(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    // Accept --recipe / --device cleanly for CLI symmetry across subcommands.
+fn cmdVerify(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    args: []const []const u8,
+) !void {
+    var explicit_ep: ?[]const u8 = null;
+    var explicit_dev: ?[]const u8 = null;
+    var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer cli_recipes.deinit(allocator);
+
     var ai: usize = 0;
     while (ai < args.len) : (ai += 1) {
         const arg = args[ai];
-        if (std.mem.eql(u8, arg, "--recipe") or std.mem.eql(u8, arg, "--device")) {
+        if (std.mem.eql(u8, arg, "--recipe")) {
             if (ai + 1 >= args.len) return error.InvalidArgs;
             ai += 1;
-        } else if (std.mem.startsWith(u8, arg, "--recipe=") or std.mem.startsWith(u8, arg, "--device=")) {
-            continue;
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("qpk verify: unknown option '{s}'\n", .{arg});
+            try cli_recipes.append(allocator, args[ai]);
+        } else if (std.mem.startsWith(u8, arg, "--recipe=")) {
+            try cli_recipes.append(allocator, arg["--recipe=".len..]);
+        } else if (std.mem.eql(u8, arg, "--device")) {
+            if (ai + 1 >= args.len) return error.InvalidArgs;
+            ai += 1;
+            explicit_dev = args[ai];
+        } else if (std.mem.startsWith(u8, arg, "--device=")) {
+            explicit_dev = arg["--device=".len..];
+        } else if (std.mem.eql(u8, arg, "--endpoint")) {
+            if (ai + 1 >= args.len) return error.InvalidArgs;
+            ai += 1;
+            explicit_ep = args[ai];
+        } else if (std.mem.startsWith(u8, arg, "--endpoint=")) {
+            explicit_ep = arg["--endpoint=".len..];
+        } else {
+            std.debug.print("qpk verify: unknown option or argument '{s}'\n", .{arg});
             return error.InvalidArgs;
         }
     }
 
-    const text = std.Io.Dir.cwd().readFileAlloc(io, manifest.LOCK_FILE, allocator, .limited(4 * 1024 * 1024)) catch {
-        std.debug.print("qpk verify: '{s}' not found (run `qpk install` first)\n", .{manifest.LOCK_FILE});
-        return error.LockfileNotFound;
-    };
-    defer allocator.free(text);
-    var lf = try manifest.Lockfile.parseFromYaml(allocator, text);
+    const resolution = @import("resolution.zig");
+    var lf = try resolution.load(allocator, io, true);
     defer lf.deinit();
+
+    if (lf.entries.items.len == 0) {
+        std.debug.print("qpk verify: FAIL '{s}' has no locked packages\n", .{manifest.LOCK_FILE});
+        return error.EmptyLockfile;
+    }
+
+    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0) {
+        var m = try readManifest(allocator, io);
+        defer m.deinit();
+        var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
+        defer rc.deinit(allocator);
+        const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
+        const locked = lf.resolution orelse {
+            std.debug.print("qpk verify: FAIL '{s}' has no resolution fingerprint to verify target/recipes against\n", .{manifest.LOCK_FILE});
+            return error.LegacyLockfile;
+        };
+        var matched = false;
+        for ([_]bool{ false, true }) |builds| {
+            for ([_]bool{ true, false }) |sort_lists| {
+                const candidate = try lf.fingerprintOrder(&m, rc.probe.endpoint, rc.probe.device, builds, inputs, sort_lists);
+                if (std.mem.eql(u8, &locked, &candidate)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) break;
+        }
+        if (!matched) {
+            std.debug.print("qpk verify: FAIL resolution drift for endpoint={s}, device={s}\n", .{
+                rc.probe.endpoint,
+                rc.probe.device orelse "<none>",
+            });
+            return error.ResolutionDrift;
+        }
+    }
 
     var ok: usize = 0;
     for (lf.entries.items) |*e| {
@@ -871,8 +924,9 @@ fn cmdVerify(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8)
             std.debug.print("qpk verify: FAIL {s}: unsafe install_path '{s}'\n", .{ e.name, e.install_path });
             return error.InvalidPath;
         }
+        const expected_hex = try manifest.requireTreeDigestV2(e.sha256, e.name);
         const got = try fetcher.sha256Path(allocator, e.install_path);
-        if (!std.ascii.eqlIgnoreCase(e.sha256, &got)) {
+        if (!std.ascii.eqlIgnoreCase(expected_hex, &got)) {
             std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, e.install_path, e.sha256, got });
             return error.HashMismatch;
         }
@@ -894,7 +948,7 @@ fn cmdVerify(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8)
         std.debug.print("qpk verify: OK   {s}{s} ({s}", .{
             e.name,
             if (e.transitive) " [transitive]" else "",
-            e.sha256[0..@min(e.sha256.len, 16)],
+            expected_hex[0..@min(expected_hex.len, 16)],
         });
         if (e.recipe) |rn| std.debug.print(", recipe={s}", .{rn});
         if (e.patches.items.len > 0) std.debug.print(", patches={d}", .{e.patches.items.len});
@@ -1649,7 +1703,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "verify")) {
-        try cmdVerify(gpa, io, rest);
+        try cmdVerify(gpa, io, init.environ_map, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "licenses")) {
