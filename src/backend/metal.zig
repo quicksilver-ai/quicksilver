@@ -182,6 +182,17 @@ pub fn precompiledLibraryCount() usize {
     return if (n > 0) @intCast(n) else 0;
 }
 
+/// Look up raw build-time AOT `.metallib` bytes by shader filename (e.g. `"qs_ops.metal"`).
+pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
+    if (comptime !is_macos) return null;
+    for (precompiled_metallibs.entries) |entry| {
+        if (entry.metallib.len > 0 and std.mem.eql(u8, entry.name, name)) {
+            return entry.metallib;
+        }
+    }
+    return null;
+}
+
 fn deviceInitDefault(out_info: *hal.DeviceInfo) Error!*anyopaque {
     registerPrecompiledLibraries();
     const raw = c.qs_device_default() orelse return Error.NoMetalDevice;

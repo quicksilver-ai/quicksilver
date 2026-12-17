@@ -3889,3 +3889,87 @@ test "gpu: KernelBundle preflight and metallib loader reject missing/empty/preci
     };
     try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(corrupt_metallib));
 }
+
+test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verifies output on Metal" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") orelse {
+        return error.MissingPrecompiledMetallib;
+    };
+    try std.testing.expect(std.mem.startsWith(u8, metallib, "MTLB"));
+
+    // Valid metallib with a non-existent entry name must fail cleanly.
+    const missing_fn_bundle: qs.KernelBundle = .{
+        .fn_name_z = "qs_no_such_kernel_xyz",
+        .metallib_binary = metallib,
+        .math_mode = .fast,
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(missing_fn_bundle));
+
+    // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = "qs_embed_take_f32",
+        .metallib_binary = metallib,
+        .math_mode = .fast,
+    };
+    var pipe = try ctx.dev.compileBundle(bundle);
+    defer pipe.deinit();
+
+    const EmbedParams = extern struct {
+        M: u32,
+        H: u32,
+        V: u32,
+        tile_copies: u32,
+    };
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    const v_rows: usize = 4;
+    const h_cols: usize = 8;
+    const m_ids: usize = 3;
+    const table = try arena.allocTensor(&.{ @intCast(v_rows), @intCast(h_cols) }, .float32);
+    const ids = try arena.allocTensor(&.{@intCast(m_ids)}, .int32);
+    const out = try arena.allocTensor(&.{ @intCast(m_ids), @intCast(h_cols) }, .float32);
+
+    const table_s = table.hostSlice(f32).?;
+    for (0..v_rows) |r| {
+        for (0..h_cols) |c| {
+            table_s[r * h_cols + c] = @as(f32, @floatFromInt(r)) * 10.0 + @as(f32, @floatFromInt(c)) + 0.5;
+        }
+    }
+    const ids_s = ids.hostSlice(i32).?;
+    ids_s[0] = 2;
+    ids_s[1] = -1; // wraps to V - 1 = 3
+    ids_s[2] = 0;
+    @memset(out.hostSlice(f32).?, -999.0);
+
+    const params: EmbedParams = .{
+        .M = @intCast(m_ids),
+        .H = @intCast(h_cols),
+        .V = @intCast(v_rows),
+        .tile_copies = 1,
+    };
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    enc.setPipeline(pipe);
+    try enc.setTensorReadOnly(table, 0);
+    try enc.setTensorReadOnly(ids, 1);
+    try enc.setTensor(out, 2);
+    try enc.setValue(EmbedParams, &params, 3);
+    try enc.dispatchThreads(.{ @intCast(h_cols), @intCast(m_ids), 1 }, .{ @intCast(h_cols), @intCast(m_ids), 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const expected_rows = [_]usize{ 2, 3, 0 };
+    const out_s = out.hostSlice(f32).?;
+    for (expected_rows, 0..) |src_row, m| {
+        for (0..h_cols) |c| {
+            const expected = table_s[src_row * h_cols + c];
+            const got = out_s[m * h_cols + c];
+            try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got)));
+        }
+    }
+}
