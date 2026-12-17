@@ -138,6 +138,21 @@ journal_path = gens_dir/'journal.json'
 def tool_link_target(tool):
     return os.path.join(gens_dir_name, 'current', tool)
 
+def sync_fd(fd):
+    if platform.system() == 'Darwin' and hasattr(fcntl, 'F_FULLFSYNC'):
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError as exc:
+            unsupported = tuple(
+                getattr(errno, name)
+                for name in ('EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOTTY')
+                if hasattr(errno, name)
+            )
+            if exc.errno not in unsupported:
+                raise
+    os.fsync(fd)
+
 def fsync_path(path, is_dir=False):
     flags = os.O_RDONLY
     if is_dir and hasattr(os, 'O_DIRECTORY'):
@@ -147,7 +162,7 @@ def fsync_path(path, is_dir=False):
     except OSError:
         return
     try:
-        os.fsync(fd)
+        sync_fd(fd)
     except OSError as exc:
         if exc.errno not in (errno.EINVAL, errno.EROFS, errno.EOPNOTSUPP, errno.EBADF):
             raise
@@ -161,7 +176,7 @@ def write_json_atomic(path, payload):
             json.dump(payload, out, sort_keys=True)
             out.write('\n')
             out.flush()
-            os.fsync(out.fileno())
+            sync_fd(out.fileno())
         os.replace(tmp, path)
         fsync_path(path.parent, is_dir=True)
     except BaseException:
@@ -175,7 +190,7 @@ def copy_file_durable(src, dst):
         with open(src, 'rb') as fin, open(tmp, 'wb') as fout:
             shutil.copyfileobj(fin, fout)
             fout.flush()
-            os.fsync(fout.fileno())
+            sync_fd(fout.fileno())
         os.chmod(tmp, os.stat(src).st_mode & 0o777)
         os.replace(tmp, dst)
     except BaseException:
