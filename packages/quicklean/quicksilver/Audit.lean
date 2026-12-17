@@ -90,7 +90,24 @@ run_cmd do
                `QuicksilverProofs.SchedulerTrace.vertical_slice_reset_recovery_accepted,
                `QuicksilverProofs.SchedulerTrace.vertical_slice_overflow_rejected,
                `QuicksilverProofs.SchedulerTrace.vertical_slice_double_commit_rejected,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_stale_ticket_rejected]
+               `QuicksilverProofs.SchedulerTrace.vertical_slice_stale_ticket_rejected,
+               `QuicksilverProofs.HomologyLib.foldl_append,
+               `QuicksilverProofs.HomologyLib.foldl_congr_step,
+               `QuicksilverProofs.HomologyLib.foldl_congr,
+               `QuicksilverProofs.HomologyLib.foldl_map_eq,
+               `QuicksilverProofs.HomologyLib.map_foldl_range_congr,
+               `QuicksilverProofs.HomologyLib.simdSumF32_range_congr,
+               `QuicksilverProofs.HomologyLib.simdMaxF32_range_congr,
+               `QuicksilverProofs.HomologyLib.flatMap_range_mul,
+               `QuicksilverProofs.HomologyLib.chunkedStridedRange_eq_stridedRange,
+               `QuicksilverProofs.HomologyLib.stridedRange_foldl_eq_chunked,
+               `QuicksilverProofs.HomologyLib.range_map_stride_eq_stridedRange,
+               `QuicksilverProofs.HomologyLib.range_map_stride32_eq_stridedRange,
+               `QuicksilverProofs.HomologyLib.stridedRange_singleton,
+               `QuicksilverProofs.HomologyLib.expr_ne_of_size_ne,
+               `QuicksilverProofs.HomologyLib.hk_equiv_shape_self_test,
+               `QuicksilverProofs.HomologyLib.hk_equiv_chunked_self_test,
+               `QuicksilverProofs.HomologyLib.hk_counterexample_shape_self_test]
   if (← IO.getEnv "QL_INPUT").isSome && (← IO.getEnv "MLX_SRC").getD "" != "" then
     required := `QuicksilverProofs.MathOrder.stock_rms_order :: required
   for name in required do
@@ -107,5 +124,14 @@ run_cmd do
       count := count + 1
       for ax in ← collectAxioms name do
         unless allowed.contains ax do throwError "{name} depends on forbidden axiom {ax}"
+      if !(`QuicksilverProofs.HomologyLib).isPrefixOf name then
+        match info.type.getAppFn, info.type.getAppArgs with
+        | .const ``QuicksilverProofs.HomologyLib.HomologyProved _,
+            #[_, .lit (.strVal qs), .lit (.strVal mlx), _] =>
+          IO.println s!"QUICKLEAN_HOMOLOGY {qs} {mlx} proved {name}"
+        | .const ``QuicksilverProofs.HomologyLib.HomologyCounterexample _,
+            #[_, .lit (.strVal qs), .lit (.strVal mlx), _] =>
+          IO.println s!"QUICKLEAN_HOMOLOGY {qs} {mlx} differs-by-design {name}"
+        | _, _ => pure ()
   if count == 0 then throwError "empty proof audit"
   logInfo m!"Audited {count} declarations in QuicksilverProofs"
