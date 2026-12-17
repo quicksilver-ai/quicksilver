@@ -4,6 +4,7 @@
   (and reference mirror `Mlx_v0_33_0_6f36d7e7`).
 -/
 
+import QuicksilverProofs.Obligation
 import QuicksilverProofs.MlxVersion
 import QuicksilverProofs.HwPrimitives
 import QuicksilverProofs.HomologyLib
@@ -21,3 +22,4 @@ import QuicksilverProofs.SchedulerTrace
 import QuicksilverProofs.MathOrder
 
 import QuicksilverProofs.Quickpack
+import QuicksilverProofs.ObligationBindings
