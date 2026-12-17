@@ -37,9 +37,9 @@ fi
 echo "==> [quicklean] Building Lean 4 verification suite ($("$LAKE_BIN" --version | head -n 1))"
 "$LAKE_BIN" build
 if [[ -n ${QL_OUTPUT:-} ]]; then
-  "$LAKE_BIN" env lean Audit.lean | tee "$QL_OUTPUT/audit.log"
+  echo "code obligations: unverified (no generated obligation ledger; Lean build only, not a verdict)" | tee "$QL_OUTPUT/audit.log"
 else
-  "$LAKE_BIN" env lean Audit.lean
+  echo "code obligations: unverified (no generated obligation ledger; Lean build only, not a verdict)"
 fi
 
 echo "==> [quicklean] Auditing for zero sorry / admit / custom axiom"
