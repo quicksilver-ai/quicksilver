@@ -1,5 +1,0 @@
-# Negative trace: repeated signal value 1 on second commit -> rejected at event 3 (signalMismatch).
-acquire	0	1	0	1	none
-commit	0	1	0	1	none
-acquire	1	1	1	2	none
-commit	1	1	1	1	none

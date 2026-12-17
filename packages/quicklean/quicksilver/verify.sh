@@ -90,8 +90,6 @@ if bad:
 print(f"AUDIT exit 0 (not a verdict): 0 sorry, 0 admit, 0 custom axiom across {len(files)} Lean modules.")
 PY
 
-python3 qpk-mutations.py "$LAKE_BIN"
-
 echo "==> [quicklean] Verifying 28 Stock MLX 0.33.0 SHA-256 pins against $MLX_ROOT"
 python3 verify_mlx_pin.py --mlx-root "$MLX_ROOT"
 (cd "$MLX_ROOT" && shasum -a 256 -c "$DIR/ast/stock.sha256")
