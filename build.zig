@@ -291,7 +291,9 @@ pub fn build(b: *std.Build) void {
         .name = "quickpack-test",
         .root_module = qpk_test_mod,
     });
-    test_step.dependOn(&b.addRunArtifact(qpk_tests).step);
+    const run_qpk = b.addRunArtifact(qpk_tests);
+    test_step.dependOn(&run_qpk.step);
+    b.step("quickpack-test", "Run Quickpack headless tests").dependOn(&run_qpk.step);
 
     const qst_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickstream/src/tests.zig"),
