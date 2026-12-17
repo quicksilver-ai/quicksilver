@@ -3935,11 +3935,23 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     defer alloc.free(rel_link);
     try std.testing.expectError(
         fetcher.FetchError.PathEscape,
-        fetcher.writeFileNoFollow(alloc, io, rel_link, "# Third-Party Software Notices\n"),
+        fetcher.writeFileNoFollow(alloc, rel_link, "# Third-Party Software Notices\n"),
     );
     const secret_after = try tmp.dir.readFileAlloc(io, "outside/secret.txt", alloc, .limited(4096));
     defer alloc.free(secret_after);
     try std.testing.expectEqualStrings("EXTERNAL-SECRET\n", secret_after);
+
+    // 1b. Dangling symlink at the target path: refuse and do not create the outside target.
+    const dangling_link = try std.fmt.allocPrintSentinel(alloc, "{s}/DANGLING.md", .{root}, 0);
+    defer alloc.free(dangling_link);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("outside/dangling_target.md", dangling_link.ptr));
+    const dangling_path = try std.fmt.allocPrint(alloc, "{s}/DANGLING.md", .{root});
+    defer alloc.free(dangling_path);
+    try std.testing.expectError(
+        fetcher.FetchError.PathEscape,
+        fetcher.writeFileNoFollow(alloc, dangling_path, "x\n"),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside/dangling_target.md", .{}));
 
     // 2. Symlinked parent directory component: write must fail closed and not create the file
     //    inside the external directory.
@@ -3950,7 +3962,7 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     defer alloc.free(via_dir_link);
     try std.testing.expectError(
         fetcher.FetchError.PathEscape,
-        fetcher.writeFileNoFollow(alloc, io, via_dir_link, "# Third-Party Software Notices\n"),
+        fetcher.writeFileNoFollow(alloc, via_dir_link, "# Third-Party Software Notices\n"),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside/notices.md", .{}));
 
@@ -3958,19 +3970,51 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     try tmp.dir.createDirPath(io, "is_a_dir");
     const dir_target = try std.fmt.allocPrint(alloc, "{s}/is_a_dir", .{root});
     defer alloc.free(dir_target);
-    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, io, dir_target, "x"));
+    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, dir_target, "x"));
+
+    // 3b. FIFO at the target path: refused immediately (fstatat classifies non-regular) and never opened.
+    const c_fifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const fifo_path_z = try std.fmt.allocPrintSentinel(alloc, "{s}/trap.fifo", .{root}, 0);
+    defer alloc.free(fifo_path_z);
+    try std.testing.expectEqual(@as(c_int, 0), c_fifo.mkfifo(fifo_path_z.ptr, 0o600));
+    const fifo_path = try std.fmt.allocPrint(alloc, "{s}/trap.fifo", .{root});
+    defer alloc.free(fifo_path);
+    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, fifo_path, "x"));
 
     // 4. Parent component '..' is refused.
-    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, io, "sub/../x.md", "x"));
+    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, "sub/../x.md", "x"));
 
     // 5. Regular file is written normally (and overwritten in place).
     const ok_path = try std.fmt.allocPrint(alloc, "{s}/notices.md", .{root});
     defer alloc.free(ok_path);
-    try fetcher.writeFileNoFollow(alloc, io, ok_path, "first\n");
-    try fetcher.writeFileNoFollow(alloc, io, ok_path, "second\n");
+    try fetcher.writeFileNoFollow(alloc, ok_path, "first\n");
+    try fetcher.writeFileNoFollow(alloc, ok_path, "second\n");
     const got = try tmp.dir.readFileAlloc(io, "notices.md", alloc, .limited(4096));
     defer alloc.free(got);
     try std.testing.expectEqualStrings("second\n", got);
+
+    // 6. Absolute path under the temp tree: parent is opened normally (so macOS `/var` and
+    //    `/tmp` OS symlinks resolve), while a symlink at the final target is still refused.
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const abs_ok = try std.fmt.allocPrint(alloc, "{s}/{s}/abs_notices.md", .{ cwd, root });
+    defer alloc.free(abs_ok);
+    try fetcher.writeFileNoFollow(alloc, abs_ok, "abs-regular\n");
+    const abs_ok_read = try tmp.dir.readFileAlloc(io, "abs_notices.md", alloc, .limited(4096));
+    defer alloc.free(abs_ok_read);
+    try std.testing.expectEqualStrings("abs-regular\n", abs_ok_read);
+
+    const abs_link_target = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}/ABS_LINK.md", .{ cwd, root }, 0);
+    defer alloc.free(abs_link_target);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("outside/secret.txt", abs_link_target.ptr));
+    const abs_link = try std.fmt.allocPrint(alloc, "{s}/{s}/ABS_LINK.md", .{ cwd, root });
+    defer alloc.free(abs_link);
+    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, abs_link, "x\n"));
+    const abs_secret_after = try tmp.dir.readFileAlloc(io, "outside/secret.txt", alloc, .limited(4096));
+    defer alloc.free(abs_secret_after);
+    try std.testing.expectEqualStrings("EXTERNAL-SECRET\n", abs_secret_after);
 }
 
 test {

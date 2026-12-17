@@ -629,12 +629,16 @@ fn fstatFdFileType(fd: std.posix.fd_t) ?u32 {
 }
 
 /// Writes `data` to `path` without following symlinks at the target path or in any parent
-/// directory component. Every parent component is classified with `lstat` (`SYMLINK_NOFOLLOW`)
-/// and opened `O_DIRECTORY | O_NOFOLLOW` relative to the previous component's fd; the final
-/// file is opened `O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC` and verified regular
-/// via `fstat`. Any symlinked component or non-regular target fails closed with `PathEscape`.
-pub fn writeFileNoFollow(allocator: Allocator, io: std.Io, path: []const u8, data: []const u8) FetchError!void {
-    _ = io;
+/// directory component. For relative paths every parent component is classified with `lstat`
+/// (`SYMLINK_NOFOLLOW`) and opened `O_DIRECTORY | O_NOFOLLOW` relative to the previous
+/// component's fd, so any symlinked parent fails closed with `PathEscape`. For absolute paths
+/// (`..` still refused) the parent directory is opened normally, so OS symlinks such as macOS
+/// `/var -> private/var` and `/tmp -> private/tmp` resolve. In both cases the final file is
+/// checked with `fstatat(SYMLINK_NOFOLLOW)`, opened
+/// `O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, and verified regular
+/// via `fstat`. Any symlinked parent (relative), symlink target, or non-regular target fails
+/// closed with `PathEscape`.
+pub fn writeFileNoFollow(allocator: Allocator, path: []const u8, data: []const u8) FetchError!void {
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return FetchError.PathEscape;
     const abs = path[0] == '/';
     const body = if (abs) path[1..] else path;
@@ -653,17 +657,19 @@ pub fn writeFileNoFollow(allocator: Allocator, io: std.Io, path: []const u8, dat
     };
 
     if (abs) {
-        const root_z = try allocator.dupeSentinel(u8, "/", 0);
-        defer allocator.free(root_z);
-        cur_fd = std.posix.openatZ(std.posix.AT.FDCWD, root_z.ptr, .{
+        // Open the parent directory through the OS resolver so absolute paths under macOS
+        // `/var` or `/tmp` (which are OS symlinks) work. `..` is already refused above.
+        const parent_slice = if (last_slash) |end| path[0 .. end + 1] else "/";
+        const parent_z = try allocator.dupeSentinel(u8, parent_slice, 0);
+        defer allocator.free(parent_z);
+        const dir_fd = std.posix.openatZ(std.posix.AT.FDCWD, parent_z.ptr, .{
             .ACCMODE = .RDONLY,
             .DIRECTORY = true,
             .CLOEXEC = true,
         }, 0) catch return FetchError.IoFailed;
+        cur_fd = dir_fd;
         owned = true;
-    }
-
-    if (last_slash) |end| {
+    } else if (last_slash) |end| {
         var it = std.mem.splitScalar(u8, body[0..end], '/');
         while (it.next()) |seg| {
             if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
@@ -694,14 +700,16 @@ pub fn writeFileNoFollow(allocator: Allocator, io: std.Io, path: []const u8, dat
     if (fstatatFileTypeZ(cur_fd, name_z.ptr)) |name_type| {
         if (name_type != std.c.S.IFREG) return FetchError.PathEscape;
     }
+    // NONBLOCK keeps a FIFO swapped in after the fstatat check from blocking the open.
     const fd = std.posix.openatZ(cur_fd, name_z.ptr, .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .TRUNC = true,
         .NOFOLLOW = true,
+        .NONBLOCK = true,
         .CLOEXEC = true,
     }, 0o666) catch |err| switch (err) {
-        error.SymLinkLoop, error.IsDir => return FetchError.PathEscape,
+        error.SymLinkLoop, error.IsDir, error.NoDevice => return FetchError.PathEscape,
         else => return FetchError.IoFailed,
     };
     defer _ = std.c.close(fd);
@@ -712,7 +720,10 @@ pub fn writeFileNoFollow(allocator: Allocator, io: std.Io, path: []const u8, dat
     var written: usize = 0;
     while (written < data.len) {
         const n = std.c.write(fd, data.ptr + written, data.len - written);
-        if (n < 0) return FetchError.IoFailed;
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return FetchError.IoFailed;
+        }
         if (n == 0) return FetchError.IoFailed;
         written += @intCast(n);
     }

@@ -107,4 +107,63 @@ YAML
 rm -f THIRD_PARTY_NOTICES.md
 "$qpk" notices --write >/dev/null 2>&1
 grep -q '^# Third-Party Software Notices' THIRD_PARTY_NOTICES.md
+
+# 7. Dangling symlink at the target path is refused and its outside target is not created.
+printf 'EXTERNAL-SECRET-5\n' > "$work/outside/outside5.md"
+ln -s "$work/outside/dangling_target.md" dangling_link.md
+expect_refused "notices --write (dangling symlink target)" "$qpk" notices --write dangling_link.md
+if [ -e "$work/outside/dangling_target.md" ]; then
+    echo "FAIL: dangling symlink target was created outside" >&2
+    exit 1
+fi
+
+# 8. FIFO at the target path is refused without hanging.
+if mkfifo trap.fifo; then
+    expect_refused "notices --write (FIFO target)" "$qpk" notices --write trap.fifo
+    rm -f trap.fifo
+fi
+
+# 9. Absolute paths under $work (on macOS $TMPDIR is /var/folders/..., where /var is an OS
+#    symlink): a regular output succeeds while a symlink target is refused.
+"$qpk" notices --write "$work/abs_regular.md" >/dev/null 2>&1
+grep -q '^# Third-Party Software Notices' "$work/abs_regular.md"
+ln -s "$work/outside/outside5.md" "$work/abs_symlink.md"
+expect_refused "notices --write (absolute symlink target)" "$qpk" notices --write "$work/abs_symlink.md"
+expect_unchanged "$work/outside/outside5.md" 'EXTERNAL-SECRET-5'
+
+# 10. Absolute `publish --tag` (invoked with an absolute package dir):
+#     refuses a symlinked notices file without tagging, succeeds when regular.
+mkdir -p "$work/pubabs"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/pubabs/LICENSE"
+echo 'x' > "$work/pubabs/src.c"
+cat > "$work/pubabs/quickpack.yaml" <<'YAML'
+package:
+  name: pubabs
+  version: 1.0.0
+  kind: lib
+  license: MIT
+YAML
+(
+    cd "$work/pubabs"
+    git init -q .
+    git config user.email test@example.invalid
+    git config user.name Test
+    git add -A
+    git commit -q -m init
+)
+printf 'EXTERNAL-SECRET-6\n' > "$work/outside/outside6.md"
+ln -s "$work/outside/outside6.md" "$work/pubabs/THIRD_PARTY_NOTICES.md"
+expect_refused "publish absolute path --tag (symlink target)" "$qpk" publish "$work/pubabs" --tag
+expect_unchanged "$work/outside/outside6.md" 'EXTERNAL-SECRET-6'
+if git -C "$work/pubabs" tag -l | grep -q .; then
+    echo "FAIL: absolute publish created a tag after refusing the notices write" >&2
+    exit 1
+fi
+rm -f "$work/pubabs/THIRD_PARTY_NOTICES.md"
+"$qpk" publish "$work/pubabs" --tag >/dev/null 2>&1
+grep -q '^# Third-Party Software Notices' "$work/pubabs/THIRD_PARTY_NOTICES.md"
+if ! git -C "$work/pubabs" tag -l | grep -q .; then
+    echo "FAIL: absolute publish created no tag for a regular notices file" >&2
+    exit 1
+fi
 echo "test-qpk-notices-symlink: ok"
