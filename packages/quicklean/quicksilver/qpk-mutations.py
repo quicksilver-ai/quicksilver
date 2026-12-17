@@ -1,12 +1,16 @@
 """Require each weakened policy to fail in its named theorem, after a green baseline."""
-from pathlib import Path
-import subprocess
+import argparse
+import json
 import re
-import tempfile
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
-source = (Path(__file__).parent / "QuicksilverProofs/Quickpack.lean").read_text()
-cases = [
+HERE = Path(__file__).resolve().parent
+QUERY = HERE / "QpkMutationsQuery.lean"
+
+CASES = [
     ("untouched_pin", "slot ∈ selectedClosure", "True"),
     ("shared_pin", "slot ∉ retainedClosure", "True"),
     ("unknown_rejected", "observation == some true", "observation != some false"),
@@ -38,33 +42,74 @@ cases = [
     ("rejected_keeps_roots", "(reject : allowed bad = false)", "(reject : True)"),
 ]
 
-covered = {theorem for theorem, _, _ in cases}
-declared = set(re.findall(r"^theorem (\S+) ", source, re.M))
-uncovered = sorted(declared - covered)
-if uncovered:
-    sys.exit(f"Uncovered theorem: {', '.join(uncovered)}")
 
-with tempfile.TemporaryDirectory() as directory:
-    path = Path(directory) / "Mutant.lean"
+def run_query(lake, source):
+    """Return {theorem: (start_line, end_line)} from the Lean environment."""
+    cmd = [lake, "env", "lean", "--run", str(QUERY), "spans"]
+    if source is not None:
+        cmd += ["--source", str(source)]
+    result = subprocess.run(
+        cmd, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if result.returncode:
+        sys.exit(result.stdout)
+    ranges = {}
+    for line in result.stdout.splitlines():
+        m = re.match(r"^THM (\S+) (\d+) (\d+)$", line)
+        if m:
+            ranges[m[1]] = (int(m[2]), int(m[3]))
+    if not ranges:
+        sys.exit("No theorems reported by the Lean environment query")
+    return ranges
 
-    def check(code):
-        path.write_text(code)
-        return subprocess.run([sys.argv[1], "env", "lean", str(path)],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
-    baseline = check(source)
-    if baseline.returncode:
-        sys.exit(baseline.stdout)
-    for theorem, old, new in cases:
-        if old not in source:
-            sys.exit(f"Missing mutation site: {old}")
-        mutated = source.replace(old, new, 1)
-        lines = mutated.splitlines()
-        start = next(i for i, s in enumerate(lines, 1) if s.startswith("theorem " + theorem + " "))
-        end = next(i for i, s in enumerate(lines, 1)
-                   if i > start and s.startswith(("theorem ", "structure ", "end ", "def ")))
-        result = check(mutated)
-        err = re.search(r"Mutant\.lean:(\d+):\d+: error", result.stdout)
-        if result.returncode != 1 or not err or not start <= int(err[1]) < end:
-            sys.exit(f"Expected rejection by {theorem} for {old}\n{result.stdout}")
-        print(f"Rejected by {theorem}: {old} -> {new}")
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("lake", help="path to the lake binary")
+    parser.add_argument("--source", type=Path,
+                        help="elaborate this file instead of importing the compiled Quickpack module")
+    parser.add_argument("--cases", type=Path, help="JSON list of [theorem, old, new] cases")
+    args = parser.parse_args()
+
+    default_source = HERE / "QuicksilverProofs/Quickpack.lean"
+    source_path = args.source.resolve() if args.source else default_source
+    source = source_path.read_text()
+    cases = [tuple(case) for case in json.loads(args.cases.read_text())] if args.cases else CASES
+
+    if not cases:
+        sys.exit("Empty mutation set")
+    ranges = run_query(args.lake, args.source.resolve() if args.source else None)
+    for theorem, _, _ in cases:
+        if theorem not in ranges:
+            sys.exit(f"Mutation case references unknown theorem: {theorem}")
+    uncovered = sorted(set(ranges) - {theorem for theorem, _, _ in cases})
+    if uncovered:
+        sys.exit(f"Uncovered theorem: {', '.join(uncovered)}")
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "Mutant.lean"
+
+        def check(code):
+            path.write_text(code)
+            return subprocess.run([args.lake, "env", "lean", str(path)],
+                                  cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        baseline = check(source)
+        if baseline.returncode:
+            sys.exit(baseline.stdout)
+        for theorem, old, new in cases:
+            if old not in source:
+                sys.exit(f"Missing mutation site: {old}")
+            mutated = source.replace(old, new, 1)
+            if len(mutated.splitlines()) != len(source.splitlines()):
+                sys.exit(f"Mutation changes line numbering: {old}")
+            result = check(mutated)
+            errors = [int(n) for n in re.findall(r"Mutant\.lean:(\d+):\d+: error", result.stdout)]
+            start, end = ranges[theorem]
+            if result.returncode != 1 or not errors or not start <= errors[0] <= end:
+                sys.exit(f"Expected rejection by {theorem} (lines {start}-{end}) for {old}\n{result.stdout}")
+            print(f"Rejected by {theorem}: {old} -> {new}")
+
+
+if __name__ == "__main__":
+    main()

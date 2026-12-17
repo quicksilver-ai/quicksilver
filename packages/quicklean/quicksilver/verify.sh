@@ -91,6 +91,7 @@ print(f"AUDIT exit 0 (not a verdict): 0 sorry, 0 admit, 0 custom axiom across {l
 PY
 
 python3 qpk-mutations.py "$LAKE_BIN"
+python3 test_qpk_mutations.py "$LAKE_BIN"
 
 echo "==> [quicklean] Verifying 28 Stock MLX 0.33.0 SHA-256 pins against $MLX_ROOT"
 python3 verify_mlx_pin.py --mlx-root "$MLX_ROOT"
