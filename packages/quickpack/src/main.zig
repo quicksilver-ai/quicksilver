@@ -1257,7 +1257,7 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
         const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
         const notices_md = try lf.generateNotices(allocator, io, proj_name, proj_ver);
         defer allocator.free(notices_md);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = notices_path, .data = notices_md });
+        try fetcher.writeFileNoFollow(allocator, io, notices_path, notices_md);
         std.debug.print("qpk licenses: wrote attribution notices to '{s}'\n", .{notices_path});
     }
 
@@ -1301,7 +1301,7 @@ fn cmdNotices(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     defer allocator.free(notices_md);
 
     if (write_file) {
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = notices_md });
+        try fetcher.writeFileNoFollow(allocator, io, out_path, notices_md);
         std.debug.print("qpk notices: wrote '{s}' ({d} package(s))\n", .{ out_path, lf.entries.items.len });
     } else {
         try std.Io.File.stdout().writeStreamingAll(io, notices_md);
@@ -1445,7 +1445,7 @@ fn cmdPublish(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     }
 
     // Write attribution notices BEFORE creating the annotated git tag!
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = notices_dest, .data = notices_md });
+    try fetcher.writeFileNoFollow(allocator, io, notices_dest, notices_md);
     std.debug.print("qpk publish: wrote '{s}'\n", .{notices_dest});
 
     const tag_msg = try std.fmt.allocPrint(allocator, "Release {s}", .{git_tag});

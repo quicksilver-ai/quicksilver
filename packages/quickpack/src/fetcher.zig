@@ -596,6 +596,128 @@ fn pruneEmptyDir(allocator: Allocator, path: []const u8) void {
     _ = c_sys.rmdir(path_z.ptr);
 }
 
+fn fstatatFileTypeZ(dir_fd: std.posix.fd_t, path_z: [*:0]const u8) ?u32 {
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            dir_fd,
+            path_z,
+            std.os.linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true },
+            &stx,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        return stx.mode & std.c.S.IFMT;
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstatat(dir_fd, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return null;
+        return @as(u32, @intCast(st.mode)) & std.c.S.IFMT;
+    }
+}
+
+fn fstatFdFileType(fd: std.posix.fd_t) ?u32 {
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx);
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        return stx.mode & std.c.S.IFMT;
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return null;
+        return @as(u32, @intCast(st.mode)) & std.c.S.IFMT;
+    }
+}
+
+/// Writes `data` to `path` without following symlinks at the target path or in any parent
+/// directory component. Every parent component is classified with `lstat` (`SYMLINK_NOFOLLOW`)
+/// and opened `O_DIRECTORY | O_NOFOLLOW` relative to the previous component's fd; the final
+/// file is opened `O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC` and verified regular
+/// via `fstat`. Any symlinked component or non-regular target fails closed with `PathEscape`.
+pub fn writeFileNoFollow(allocator: Allocator, io: std.Io, path: []const u8, data: []const u8) FetchError!void {
+    _ = io;
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return FetchError.PathEscape;
+    const abs = path[0] == '/';
+    const body = if (abs) path[1..] else path;
+    const last_slash = std.mem.lastIndexOfScalar(u8, body, '/');
+    const name = if (last_slash) |i| body[i + 1 ..] else body;
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return FetchError.PathEscape;
+    var all_segs = std.mem.splitScalar(u8, body, '/');
+    while (all_segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return FetchError.PathEscape;
+    }
+
+    var cur_fd: std.posix.fd_t = std.posix.AT.FDCWD;
+    var owned = false;
+    defer if (owned) {
+        _ = std.c.close(cur_fd);
+    };
+
+    if (abs) {
+        const root_z = try allocator.dupeSentinel(u8, "/", 0);
+        defer allocator.free(root_z);
+        cur_fd = std.posix.openatZ(std.posix.AT.FDCWD, root_z.ptr, .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+            .CLOEXEC = true,
+        }, 0) catch return FetchError.IoFailed;
+        owned = true;
+    }
+
+    if (last_slash) |end| {
+        var it = std.mem.splitScalar(u8, body[0..end], '/');
+        while (it.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            const seg_z = try allocator.dupeSentinel(u8, seg, 0);
+            defer allocator.free(seg_z);
+            // Classify without following first so symlinked parents fail closed with PathEscape
+            // on every OS (Linux reports ENOTDIR for NOFOLLOW|DIRECTORY).
+            const seg_type = fstatatFileTypeZ(cur_fd, seg_z.ptr) orelse return FetchError.IoFailed;
+            if (seg_type == std.c.S.IFLNK) return FetchError.PathEscape;
+            if (seg_type != std.c.S.IFDIR) return FetchError.IoFailed;
+            const next_fd = std.posix.openatZ(cur_fd, seg_z.ptr, .{
+                .ACCMODE = .RDONLY,
+                .DIRECTORY = true,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
+            }, 0) catch |err| switch (err) {
+                error.SymLinkLoop, error.NotDir => return FetchError.PathEscape,
+                else => return FetchError.IoFailed,
+            };
+            if (owned) _ = std.c.close(cur_fd);
+            cur_fd = next_fd;
+            owned = true;
+        }
+    }
+
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+    if (fstatatFileTypeZ(cur_fd, name_z.ptr)) |name_type| {
+        if (name_type != std.c.S.IFREG) return FetchError.PathEscape;
+    }
+    const fd = std.posix.openatZ(cur_fd, name_z.ptr, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0o666) catch |err| switch (err) {
+        error.SymLinkLoop, error.IsDir => return FetchError.PathEscape,
+        else => return FetchError.IoFailed,
+    };
+    defer _ = std.c.close(fd);
+
+    const fd_type = fstatFdFileType(fd) orelse return FetchError.IoFailed;
+    if (fd_type != std.c.S.IFREG) return FetchError.PathEscape;
+
+    var written: usize = 0;
+    while (written < data.len) {
+        const n = std.c.write(fd, data.ptr + written, data.len - written);
+        if (n < 0) return FetchError.IoFailed;
+        if (n == 0) return FetchError.IoFailed;
+        written += @intCast(n);
+    }
+}
+
 pub fn makeUniqueStagingDirIn(
     allocator: Allocator,
     io: std.Io,

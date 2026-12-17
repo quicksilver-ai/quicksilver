@@ -3916,6 +3916,63 @@ test "quickpack.fetcher: verifyGeneration enforces full commit SHA via validateL
     try fetcher.verifyGeneration(alloc, store, &lf);
 }
 
+test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked parent dir, and non-regular files" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.txt", .data = "EXTERNAL-SECRET\n" });
+
+    // 1. Direct symlink at the target path: write must fail closed and leave the target intact.
+    const link_path = try std.fmt.allocPrintSentinel(alloc, "{s}/THIRD_PARTY_NOTICES.md", .{root}, 0);
+    defer alloc.free(link_path);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("outside/secret.txt", link_path.ptr));
+    const rel_link = try std.fmt.allocPrint(alloc, "{s}/THIRD_PARTY_NOTICES.md", .{root});
+    defer alloc.free(rel_link);
+    try std.testing.expectError(
+        fetcher.FetchError.PathEscape,
+        fetcher.writeFileNoFollow(alloc, io, rel_link, "# Third-Party Software Notices\n"),
+    );
+    const secret_after = try tmp.dir.readFileAlloc(io, "outside/secret.txt", alloc, .limited(4096));
+    defer alloc.free(secret_after);
+    try std.testing.expectEqualStrings("EXTERNAL-SECRET\n", secret_after);
+
+    // 2. Symlinked parent directory component: write must fail closed and not create the file
+    //    inside the external directory.
+    const dir_link = try std.fmt.allocPrintSentinel(alloc, "{s}/outlink", .{root}, 0);
+    defer alloc.free(dir_link);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("outside", dir_link.ptr));
+    const via_dir_link = try std.fmt.allocPrint(alloc, "{s}/outlink/notices.md", .{root});
+    defer alloc.free(via_dir_link);
+    try std.testing.expectError(
+        fetcher.FetchError.PathEscape,
+        fetcher.writeFileNoFollow(alloc, io, via_dir_link, "# Third-Party Software Notices\n"),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside/notices.md", .{}));
+
+    // 3. Target path is a directory or special file: fail closed.
+    try tmp.dir.createDirPath(io, "is_a_dir");
+    const dir_target = try std.fmt.allocPrint(alloc, "{s}/is_a_dir", .{root});
+    defer alloc.free(dir_target);
+    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, io, dir_target, "x"));
+
+    // 4. Parent component '..' is refused.
+    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, io, "sub/../x.md", "x"));
+
+    // 5. Regular file is written normally (and overwritten in place).
+    const ok_path = try std.fmt.allocPrint(alloc, "{s}/notices.md", .{root});
+    defer alloc.free(ok_path);
+    try fetcher.writeFileNoFollow(alloc, io, ok_path, "first\n");
+    try fetcher.writeFileNoFollow(alloc, io, ok_path, "second\n");
+    const got = try tmp.dir.readFileAlloc(io, "notices.md", alloc, .limited(4096));
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("second\n", got);
+}
+
 test {
     std.testing.refAllDecls(yaml);
     std.testing.refAllDecls(scanner);
