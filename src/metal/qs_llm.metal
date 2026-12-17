@@ -750,3 +750,201 @@ kernel void qs_llm_combine_bf16(
     }
     out[size_t(gid.y) * dims[2] + gid.x] = bfloat16_t(sum);
 }
+
+// ---------------------------------------------------------------------------
+// 8. Per-Token Position RoPE (`qs_llm_rope_positions_bf16`, `_f32`)
+//    Applies RoPE with explicit per-token `positions [B, S]` (or `[S]` when `pos_sb == 0`).
+//    Supports both `[B, H, S, D]` and `[B, S, H, D]` via explicit strides (`stride_d == 1`).
+//    Uses exact `exp2(i * inv_freq_scale)` matching `qs_rope_bf16` / `qs_rope_f32`.
+// ---------------------------------------------------------------------------
+struct QsRopePositionsParams {
+    uint B;
+    uint H;
+    uint S;
+    uint D;
+    uint dims;
+    uint traditional;
+    float scale;
+    float inv_freq_scale;
+    ulong x_sb;
+    ulong x_sh;
+    ulong x_ss;
+    ulong o_sb;
+    ulong o_sh;
+    ulong o_ss;
+    ulong pos_sb;
+};
+
+kernel void qs_llm_rope_positions_bf16(
+    const device bfloat16_t* x   [[buffer(0)]],
+    const device int* positions  [[buffer(1)]],
+    device bfloat16_t* out       [[buffer(2)]],
+    constant QsRopePositionsParams& p [[buffer(3)]],
+    uint3 gid                    [[thread_position_in_grid]]) {
+    const uint d_idx = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh) return;
+    const uint half_d = p.dims >> 1;
+    const uint total_work = half_d + (p.D - p.dims);
+    if (d_idx >= total_work) return;
+
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device bfloat16_t* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device bfloat16_t* dst = out + (size_t(b) * size_t(p.o_sb) + size_t(h) * size_t(p.o_sh) + size_t(s) * size_t(p.o_ss));
+
+    if (d_idx < half_d) {
+        const float pos = float(positions[size_t(b) * size_t(p.pos_sb) + size_t(s)]) * p.scale;
+        const float th = pos * metal::exp2(float(d_idx) * p.inv_freq_scale);
+        const float c = metal::cos(th);
+        const float sn = metal::sin(th);
+        const uint d0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
+        const uint d1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_d);
+        const float x0 = float(src[d0]);
+        const float x1 = float(src[d1]);
+        dst[d0] = bfloat16_t(x0 * c - x1 * sn);
+        dst[d1] = bfloat16_t(x0 * sn + x1 * c);
+    } else {
+        const uint d = p.dims + (d_idx - half_d);
+        dst[d] = src[d];
+    }
+}
+
+kernel void qs_llm_rope_positions_f32(
+    const device float* x        [[buffer(0)]],
+    const device int* positions  [[buffer(1)]],
+    device float* out            [[buffer(2)]],
+    constant QsRopePositionsParams& p [[buffer(3)]],
+    uint3 gid                    [[thread_position_in_grid]]) {
+    const uint d_idx = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh) return;
+    const uint half_d = p.dims >> 1;
+    const uint total_work = half_d + (p.D - p.dims);
+    if (d_idx >= total_work) return;
+
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device float* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device float* dst = out + (size_t(b) * size_t(p.o_sb) + size_t(h) * size_t(p.o_sh) + size_t(s) * size_t(p.o_ss));
+
+    if (d_idx < half_d) {
+        const float pos = float(positions[size_t(b) * size_t(p.pos_sb) + size_t(s)]) * p.scale;
+        const float th = pos * metal::exp2(float(d_idx) * p.inv_freq_scale);
+        const float c = metal::cos(th);
+        const float sn = metal::sin(th);
+        const uint d0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
+        const uint d1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_d);
+        const float x0 = src[d0];
+        const float x1 = src[d1];
+        dst[d0] = x0 * c - x1 * sn;
+        dst[d1] = x0 * sn + x1 * c;
+    } else {
+        const uint d = p.dims + (d_idx - half_d);
+        dst[d] = src[d];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Dense GQA Attention with Causal, Sliding-Window, and Softcap (`qs_llm_dense_gqa_attn_bf16`)
+//    Q [B, HQ, SQ, D], strided K/V [B, HKV, SK, D] -> O [B, HQ, SQ, D], D <= 256.
+//    Matches `qs_llm_paged_gqa_attn_bf16` online-softmax math exactly.
+// ---------------------------------------------------------------------------
+struct QsDenseAttnParams {
+    uint B;
+    uint HQ;
+    uint HKV;
+    uint SQ;
+    uint SK;
+    uint D;
+    uint causal_offset;
+    uint is_causal;
+    uint window_size;
+    float scale;
+    float softcap;
+    uint _pad;
+    ulong k_sb;
+    ulong k_sh;
+    ulong k_ss;
+    ulong v_sb;
+    ulong v_sh;
+    ulong v_ss;
+};
+
+kernel void qs_llm_dense_gqa_attn_bf16(
+    const device bfloat16_t* Q       [[buffer(0)]],
+    const device bfloat16_t* K       [[buffer(1)]],
+    const device bfloat16_t* V       [[buffer(2)]],
+    device bfloat16_t* O             [[buffer(3)]],
+    constant QsDenseAttnParams& p    [[buffer(4)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]) {
+    const uint sq = tgid.x;
+    const uint hq = tgid.y;
+    const uint b = tgid.z;
+    if (sq >= p.SQ || hq >= p.HQ || b >= p.B) return;
+
+    const uint D = p.D;
+    const uint n_elem = (D + 31u) >> 5;
+    const uint gqa = p.HQ / p.HKV;
+    const uint hkv = hq / gqa;
+
+    const uint q_pos = p.causal_offset + sq;
+    const uint max_k = (p.is_causal != 0u) ? min(p.SK, q_pos + 1u) : p.SK;
+    const uint min_k = (p.window_size > 0u && max_k > p.window_size) ? (max_k - p.window_size) : 0u;
+
+    const device bfloat16_t* q_ptr = Q + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
+    device bfloat16_t* o_ptr = O + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
+    const device bfloat16_t* k_base = K + size_t(b) * size_t(p.k_sb) + size_t(hkv) * size_t(p.k_sh);
+    const device bfloat16_t* v_base = V + size_t(b) * size_t(p.v_sb) + size_t(hkv) * size_t(p.v_sh);
+
+    float q_reg[8];
+    float acc[8];
+    for (uint i = 0; i < n_elem; ++i) {
+        const uint d = i * 32u + lane;
+        q_reg[i] = (d < D) ? float(q_ptr[d]) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m_max = 0.0f;
+    float l_sum = 0.0f;
+    bool first = true;
+
+    for (uint k = min_k; k < max_k; ++k) {
+        const device bfloat16_t* kp = k_base + size_t(k) * size_t(p.k_ss);
+        const device bfloat16_t* vp = v_base + size_t(k) * size_t(p.v_ss);
+
+        float dot = 0.0f;
+        for (uint i = 0; i < n_elem; ++i) {
+            const uint d = i * 32u + lane;
+            const float kv = (d < D) ? float(kp[d]) : 0.0f;
+            dot = metal::fma(q_reg[i], kv, dot);
+        }
+        dot = simd_sum(dot) * p.scale;
+        if (p.softcap > 0.0f) {
+            dot = p.softcap * metal::tanh(metal::clamp(dot / p.softcap, -15.0f, 15.0f));
+        }
+
+        const float m_new = first ? dot : metal::max(m_max, dot);
+        const float alpha = first ? 0.0f : metal::exp(m_max - m_new);
+        const float w_k = metal::exp(dot - m_new);
+        l_sum = l_sum * alpha + w_k;
+        for (uint i = 0; i < n_elem; ++i) {
+            const uint d = i * 32u + lane;
+            const float vv = (d < D) ? float(vp[d]) : 0.0f;
+            acc[i] = metal::fma(w_k, vv, acc[i] * alpha);
+        }
+        m_max = m_new;
+        first = false;
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (uint i = 0; i < n_elem; ++i) {
+        const uint d = i * 32u + lane;
+        if (d < D) o_ptr[d] = bfloat16_t(acc[i] * inv_l);
+    }
+}

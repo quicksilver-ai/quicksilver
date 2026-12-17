@@ -8,6 +8,8 @@ const Tensor = qs.Tensor;
 const Error = qs.Error;
 
 pub const Weight = fused.QuantWeight;
+pub const RopeLayout = fused.RopeLayoutKind;
+pub const RopePositions = fused.RopePositionsConfig;
 pub const Activation = enum { silu, gelu };
 pub const Op = enum { gather, rms_norm, linear, gated, add, rope, attention, append_kv, top_k, grouped_linear, combine, recurrent, cast };
 
@@ -337,6 +339,21 @@ pub const Step = struct {
         return out;
     }
 
+    /// Apply RoPE with explicit per-token `positions` (`[S]` or `[B, S]` int32).
+    pub fn ropePositions(self: *Step, x: Tensor, positions: Tensor, config: RopePositions) Error!Tensor {
+        try self.check(.rope, x);
+        try dense(positions);
+        if (positions.dtype != .int32) return error.InvalidDType;
+        if (!std.math.isFinite(config.base) or config.base <= 0 or !std.math.isFinite(config.scale)) return error.InvalidShape;
+        if (x.ndim < 2 or x.ndim > 4) return error.InvalidShape;
+        const d: u32 = @intCast(x.shape[x.ndim - 1]);
+        if (config.dims > d or (config.dims & 1) != 0) return error.InvalidShape;
+        const out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
+        errdefer self.phase = .failed;
+        try fused.ropePositions(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, positions, out, config);
+        return out;
+    }
+
     /// The caller publishes the returned length only after successful completion.
     pub fn appendKV(self: *Step, cache: KV, k: Tensor, v: Tensor) Error!KV {
         try self.check(.append_kv, k);
@@ -356,12 +373,19 @@ pub const Step = struct {
     }
 
     /// Attend to the visible prefix only, retaining physical capacity strides.
+    /// Supports causal masking, sliding window (`window_size > 0`; requires `causal` or `SQ == 1`),
+    /// and logit softcap (`softcap > 0`).
     pub fn attention(self: *Step, q: Tensor, cache: KV, config: Attention) Error!Tensor {
         try self.check(.attention, q);
         try cache.validate();
-        if (q.ndim != 4 or cache.len == 0 or !std.math.isFinite(config.scale)) return error.InvalidShape;
+        if (q.ndim != 4 or cache.len == 0 or !std.math.isFinite(config.scale) or
+            !std.math.isFinite(config.softcap) or config.softcap < 0)
+        {
+            return error.InvalidShape;
+        }
         const rows: u32 = @intCast(q.shape[2]);
         if (config.causal and rows > cache.len) return error.InvalidShape;
+        if (!config.causal and config.window_size > 0 and rows > 1) return error.InvalidShape;
         const offset = if (config.causal) cache.len - rows else 0;
         var k = cache.key;
         var v = cache.value;
@@ -369,7 +393,17 @@ pub const Step = struct {
         v.shape[2] = @intCast(cache.len);
         const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
         errdefer self.phase = .failed;
-        try ops.sdpa(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, config.scale, config.causal, offset);
+        if (config.window_size == 0 and config.softcap == 0.0) {
+            try ops.sdpa(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, config.scale, config.causal, offset);
+        } else {
+            try fused.denseGqaAttention(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, .{
+                .scale = config.scale,
+                .is_causal = config.causal,
+                .causal_offset = offset,
+                .window_size = config.window_size,
+                .softcap = config.softcap,
+            });
+        }
         return out;
     }
 
@@ -436,7 +470,12 @@ pub const Step = struct {
 };
 
 pub const Rope = struct { dims: u32, offset: i32, traditional: bool = false, base: f32 = 10000, scale: f32 = 1 };
-pub const Attention = struct { scale: f32, causal: bool = true };
+pub const Attention = struct {
+    scale: f32,
+    causal: bool = true,
+    window_size: u32 = 0,
+    softcap: f32 = 0.0,
+};
 pub const Routes = struct { ids: Tensor, weights: Tensor };
 
 fn overlap(a: Tensor, b: Tensor) bool {
