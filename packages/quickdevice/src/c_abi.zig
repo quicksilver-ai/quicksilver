@@ -486,6 +486,13 @@ pub const exported_symbols = [_][]const u8{
     "qs_device_match_yaml",
 };
 
+/// Explicit allowlist of strictly infallible / void exports permitted to use `Err.callValue`.
+pub const infallible_symbols = [_][]const u8{
+    "qs_device_abi_version",
+    "qs_device_free",
+    "qs_device_free_string",
+};
+
 /// Ensures every `export fn` symbol is referenced and emitted into `libquickdevice`.
 pub fn forceExports() void {
     inline for (exported_symbols) |sym_name| {

@@ -463,9 +463,9 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var summary: qd.c_abi.QsDeviceSummary = .{};
     try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_get_summary(handle, &summary));
     try testing.expectEqual(@as(u32, 40), summary.size);
-    try testing.expectEqual(@as(u8, @backingInt(qd.Vendor.apple)), summary.vendor);
-    try testing.expectEqual(@as(u8, @backingInt(qd.Arch.arm64)), summary.arch);
-    try testing.expectEqual(@as(u8, @backingInt(qd.Os.macos)), summary.os);
+    try testing.expectEqual(@as(u8, @intFromEnum(qd.Vendor.apple)), summary.vendor);
+    try testing.expectEqual(@as(u8, @intFromEnum(qd.Arch.arm64)), summary.arch);
+    try testing.expectEqual(@as(u8, @intFromEnum(qd.Os.macos)), summary.os);
     try testing.expectEqual(@as(u8, 1), summary.unified_memory);
     try testing.expectEqual(@as(u32, 80), summary.gpu_cores);
     try testing.expectEqual(@as(u32, 512), summary.vram_gb);
@@ -550,8 +550,8 @@ test "Q2 schema and missing observations fail closed" {
     var replay = try qd.parseProfileYaml(a, text);
     defer replay.deinit(a);
     for ([_]qd.TargetSpec{
-        .{ .max_vram_gb = 64 }, .{ .min_gpu_cores = 0 },    .{ .unified_memory = false },
-        .{ .endpoint = "*" },   .{ .runtime_abi = "qs-1" }, .{ .min_driver_version = "1" },
+        .{ .max_vram_gb = 64 }, .{ .min_gpu_cores = 0 }, .{ .unified_memory = false },
+        .{ .endpoint = "*" }, .{ .runtime_abi = "qs-1" }, .{ .min_driver_version = "1" },
     }) |spec| {
         try testing.expect(!qd.match(&replay, &spec).matched);
     }
@@ -1380,87 +1380,22 @@ test "devmatch rev 3 unknown field fails closed for every matchable field" {
 
     const Case = struct { field: []const u8, dev: dm.MatchProfile, target: dm.Target };
     const cases = [_]Case{
-        .{ .field = "vendor", .dev = blk: {
-            var d = full_dev;
-            d.vendor = .unknown;
-            break :blk d;
-        }, .target = .{ .vendor = .apple } },
-        .{ .field = "device_id", .dev = blk: {
-            var d = full_dev;
-            d.device_id = "";
-            break :blk d;
-        }, .target = .{ .device_id = "apple-m5-ultra" } },
-        .{ .field = "chip", .dev = blk: {
-            var d = full_dev;
-            d.chip = "";
-            break :blk d;
-        }, .target = .{ .chip = "Apple M5 Ultra" } },
-        .{ .field = "gpu_family", .dev = blk: {
-            var d = full_dev;
-            d.gpu_family = "";
-            break :blk d;
-        }, .target = .{ .gpu_family = "apple10" } },
-        .{ .field = "memory_gb", .dev = blk: {
-            var d = full_dev;
-            d.memory_gb = null;
-            break :blk d;
-        }, .target = .{ .memory_gb = 512 } },
-        .{ .field = "gpu_cores", .dev = blk: {
-            var d = full_dev;
-            d.gpu_cores = null;
-            break :blk d;
-        }, .target = .{ .gpu_cores = 80 } },
-        .{ .field = "cpu_cores", .dev = blk: {
-            var d = full_dev;
-            d.cpu_cores = null;
-            break :blk d;
-        }, .target = .{ .cpu_cores = 32 } },
-        .{ .field = "shared_mem_kb", .dev = blk: {
-            var d = full_dev;
-            d.shared_mem_kb = null;
-            break :blk d;
-        }, .target = .{ .shared_mem_kb = 32 } },
-        .{ .field = "os", .dev = blk: {
-            var d = full_dev;
-            d.os = .unknown;
-            break :blk d;
-        }, .target = .{ .os = .macos } },
-        .{ .field = "arch", .dev = blk: {
-            var d = full_dev;
-            d.arch = .unknown;
-            break :blk d;
-        }, .target = .{ .arch = .arm64 } },
-        .{ .field = "endpoint", .dev = blk: {
-            var d = full_dev;
-            d.endpoint = "";
-            d.endpoints = &.{};
-            break :blk d;
-        }, .target = .{ .endpoint = "metal" } },
-        .{ .field = "runtime_abi", .dev = blk: {
-            var d = full_dev;
-            d.runtime_abi = "";
-            break :blk d;
-        }, .target = .{ .runtime_abi = "qs-1" } },
-        .{ .field = "driver_version", .dev = blk: {
-            var d = full_dev;
-            d.driver_version = "";
-            break :blk d;
-        }, .target = .{ .driver_version = "Metal 4.1" } },
-        .{ .field = "unified_memory", .dev = blk: {
-            var d = full_dev;
-            d.unified_memory = null;
-            break :blk d;
-        }, .target = .{ .unified_memory = true } },
-        .{ .field = "features", .dev = blk: {
-            var d = full_dev;
-            d.features = &.{};
-            break :blk d;
-        }, .target = .{ .features = &.{"nax_int8"} } },
-        .{ .field = "tags", .dev = blk: {
-            var d = full_dev;
-            d.tags = &.{};
-            break :blk d;
-        }, .target = .{ .tags = &.{"workstation"} } },
+        .{ .field = "vendor", .dev = blk: { var d = full_dev; d.vendor = .unknown; break :blk d; }, .target = .{ .vendor = .apple } },
+        .{ .field = "device_id", .dev = blk: { var d = full_dev; d.device_id = ""; break :blk d; }, .target = .{ .device_id = "apple-m5-ultra" } },
+        .{ .field = "chip", .dev = blk: { var d = full_dev; d.chip = ""; break :blk d; }, .target = .{ .chip = "Apple M5 Ultra" } },
+        .{ .field = "gpu_family", .dev = blk: { var d = full_dev; d.gpu_family = ""; break :blk d; }, .target = .{ .gpu_family = "apple10" } },
+        .{ .field = "memory_gb", .dev = blk: { var d = full_dev; d.memory_gb = null; break :blk d; }, .target = .{ .memory_gb = 512 } },
+        .{ .field = "gpu_cores", .dev = blk: { var d = full_dev; d.gpu_cores = null; break :blk d; }, .target = .{ .gpu_cores = 80 } },
+        .{ .field = "cpu_cores", .dev = blk: { var d = full_dev; d.cpu_cores = null; break :blk d; }, .target = .{ .cpu_cores = 32 } },
+        .{ .field = "shared_mem_kb", .dev = blk: { var d = full_dev; d.shared_mem_kb = null; break :blk d; }, .target = .{ .shared_mem_kb = 32 } },
+        .{ .field = "os", .dev = blk: { var d = full_dev; d.os = .unknown; break :blk d; }, .target = .{ .os = .macos } },
+        .{ .field = "arch", .dev = blk: { var d = full_dev; d.arch = .unknown; break :blk d; }, .target = .{ .arch = .arm64 } },
+        .{ .field = "endpoint", .dev = blk: { var d = full_dev; d.endpoint = ""; d.endpoints = &.{}; break :blk d; }, .target = .{ .endpoint = "metal" } },
+        .{ .field = "runtime_abi", .dev = blk: { var d = full_dev; d.runtime_abi = ""; break :blk d; }, .target = .{ .runtime_abi = "qs-1" } },
+        .{ .field = "driver_version", .dev = blk: { var d = full_dev; d.driver_version = ""; break :blk d; }, .target = .{ .driver_version = "Metal 4.1" } },
+        .{ .field = "unified_memory", .dev = blk: { var d = full_dev; d.unified_memory = null; break :blk d; }, .target = .{ .unified_memory = true } },
+        .{ .field = "features", .dev = blk: { var d = full_dev; d.features = &.{}; break :blk d; }, .target = .{ .features = &.{"nax_int8"} } },
+        .{ .field = "tags", .dev = blk: { var d = full_dev; d.tags = &.{}; break :blk d; }, .target = .{ .tags = &.{"workstation"} } },
     };
     for (cases) |c| {
         const res = dm.accepts(&c.dev, &c.target);
@@ -1701,83 +1636,27 @@ fn assignTargetField(t: *qd.devmatch.Target, field: EnumField, val: u1) void {
 fn assignDeviceField(d: *qd.devmatch.MatchProfile, field: EnumField, val: u2) void {
     // 0 = value 0, 1 = value 1, 2 = unknown.
     switch (field) {
-        .vendor => d.vendor = switch (val) {
-            0 => .apple,
-            1 => .amd,
-            else => .unknown,
-        },
-        .device_id => d.device_id = switch (val) {
-            0 => "dev-0",
-            1 => "dev-1",
-            else => "",
-        },
-        .chip => d.chip = switch (val) {
-            0 => "Apple M5 Ultra",
-            1 => "Radeon RX 9070",
-            else => "",
-        },
-        .gpu_family => d.gpu_family = switch (val) {
-            0 => "apple10",
-            1 => "gfx1201",
-            else => "",
-        },
-        .memory_gb => d.memory_gb = switch (val) {
-            0 => 16,
-            1 => 512,
-            else => null,
-        },
-        .gpu_cores => d.gpu_cores = switch (val) {
-            0 => 64,
-            1 => 80,
-            else => null,
-        },
-        .cpu_cores => d.cpu_cores = switch (val) {
-            0 => 16,
-            1 => 32,
-            else => null,
-        },
-        .shared_mem_kb => d.shared_mem_kb = switch (val) {
-            0 => 32,
-            1 => 64,
-            else => null,
-        },
-        .os => d.os = switch (val) {
-            0 => .macos,
-            1 => .linux,
-            else => .unknown,
-        },
-        .arch => d.arch = switch (val) {
-            0 => .arm64,
-            1 => .x86_64,
-            else => .unknown,
-        },
-        .endpoint => d.endpoint = switch (val) {
-            0 => "metal",
-            1 => "rdna4",
-            else => "",
-        },
-        .runtime_abi => d.runtime_abi = switch (val) {
-            0 => "qs-1",
-            1 => "qs-2",
-            else => "",
-        },
-        .driver_version => d.driver_version = switch (val) {
-            0 => "Metal 4.1",
-            1 => "ROCm 6.10",
-            else => "",
-        },
-        .unified_memory => d.unified_memory = switch (val) {
-            0 => false,
-            1 => true,
-            else => null,
-        },
+        .vendor => d.vendor = switch (val) { 0 => .apple, 1 => .amd, else => .unknown },
+        .device_id => d.device_id = switch (val) { 0 => "dev-0", 1 => "dev-1", else => "" },
+        .chip => d.chip = switch (val) { 0 => "Apple M5 Ultra", 1 => "Radeon RX 9070", else => "" },
+        .gpu_family => d.gpu_family = switch (val) { 0 => "apple10", 1 => "gfx1201", else => "" },
+        .memory_gb => d.memory_gb = switch (val) { 0 => 16, 1 => 512, else => null },
+        .gpu_cores => d.gpu_cores = switch (val) { 0 => 64, 1 => 80, else => null },
+        .cpu_cores => d.cpu_cores = switch (val) { 0 => 16, 1 => 32, else => null },
+        .shared_mem_kb => d.shared_mem_kb = switch (val) { 0 => 32, 1 => 64, else => null },
+        .os => d.os = switch (val) { 0 => .macos, 1 => .linux, else => .unknown },
+        .arch => d.arch = switch (val) { 0 => .arm64, 1 => .x86_64, else => .unknown },
+        .endpoint => d.endpoint = switch (val) { 0 => "metal", 1 => "rdna4", else => "" },
+        .runtime_abi => d.runtime_abi = switch (val) { 0 => "qs-1", 1 => "qs-2", else => "" },
+        .driver_version => d.driver_version = switch (val) { 0 => "Metal 4.1", 1 => "ROCm 6.10", else => "" },
+        .unified_memory => d.unified_memory = switch (val) { 0 => false, 1 => true, else => null },
     }
 }
 
 fn pickDistinctFields(rng: std.Random, comptime k: usize) [k]EnumField {
     var all = [_]EnumField{
-        .vendor,        .device_id, .chip, .gpu_family, .memory_gb,   .gpu_cores,      .cpu_cores,
-        .shared_mem_kb, .os,        .arch, .endpoint,   .runtime_abi, .driver_version, .unified_memory,
+        .vendor, .device_id, .chip, .gpu_family, .memory_gb, .gpu_cores, .cpu_cores,
+        .shared_mem_kb, .os, .arch, .endpoint, .runtime_abi, .driver_version, .unified_memory,
     };
     rng.shuffle(EnumField, &all);
     return all[0..k].*;
@@ -2096,11 +1975,12 @@ fn seedStaleError() void {
     qd.c_abi.Err.set("pre-seeded stale error");
 }
 
-test "c_abi: auditExports enforces cabi_error wrapper on every quickdevice export" {
+test "c_abi: auditExports enforces cabi_error wrapper and infallible allowlist on every quickdevice export" {
     const report = try cabi_error.auditExports(testing.allocator, @embedFile("c_abi.zig"), .{
         .slot_ident = "Err",
         .getter_name = "qs_device_last_error",
         .expected_exports = &qd.c_abi.exported_symbols,
+        .infallible_exports = &qd.c_abi.infallible_symbols,
         .forbid_at_export = true,
     });
     try testing.expectEqual(qd.c_abi.exported_symbols.len, report.export_count);

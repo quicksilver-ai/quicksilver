@@ -5,13 +5,16 @@
 //!   1. Every exported C function (except the `*_last_error()` getter itself) enters through
 //!      a `Slot` wrapper (`callValue`, `callPtr`, `callStatus`, or `callOrDefault`), which
 //!      clears the calling thread's last error on entry and on success.
-//!   2. Every failing return leaves a non-empty, NUL-terminated diagnostic on the calling
+//!   2. `callValue` is restricted by `auditExports()` to an explicit `infallible_exports`
+//!      allowlist so a failing sentinel-returning export can never slip through with an empty
+//!      last error.
+//!   3. Every failing return leaves a non-empty, NUL-terminated diagnostic on the calling
 //!      thread: if the inner implementation already recorded a specific message, it is
 //!      preserved; otherwise the wrapper formats `"<fn_name>: <errorName>"`.
-//!   3. `*_last_error()` only reads `Slot.getCString()` and never clears the slot.
-//!   4. `auditExports()` tokenizes a C-ABI source file with `std.zig.Tokenizer` and fails
-//!      closed if any `export fn` bypasses the shared module, declares a local `threadlocal`
-//!      error buffer, or is missing from the expected export list.
+//!   4. `*_last_error()` only reads `Slot.getCString()` and never clears the slot.
+//!   5. `auditExports()`, `auditNonExportModule()`, `auditHeaderDeclarations()`, and
+//!      `auditNmPortableOutput()` enforce end-to-end compliance across source files, C headers,
+//!      and the built shared library's exported symbol table.
 
 const std = @import("std");
 
@@ -89,7 +92,8 @@ pub fn Slot(comptime Tag: type, comptime capacity: usize) type {
             if (len == 0) setFmt(fmt, args);
         }
 
-        /// Entry wrapper for infallible or void C-ABI exports (e.g. version query, free).
+        /// Entry wrapper for strictly infallible or void C-ABI exports (e.g. version query, free).
+        /// Restricted by `auditExports()` to `AuditConfig.infallible_exports`.
         /// Clears the calling thread's last error on entry and exit.
         pub fn callValue(comptime T: type, comptime func: anytype, args: anytype) T {
             clear();
@@ -130,20 +134,38 @@ pub fn Slot(comptime Tag: type, comptime capacity: usize) type {
         /// Entry wrapper for `c_int` status-returning C-ABI exports (`>= 0` on success,
         /// `< 0` on error via `mapErr`). Clears the slot on entry and on success; on error
         /// guarantees a non-empty diagnostic and returns the mapped negative status code.
+        /// Enforces `mapErr(err) < 0` at compile time for finite error sets and guards
+        /// against negative non-error returns at runtime in all optimization modes.
         pub fn callStatus(
             comptime fn_name: []const u8,
             comptime mapErr: anytype,
             comptime func: anytype,
             args: anytype,
         ) c_int {
+            comptime {
+                const fn_info = @typeInfo(@TypeOf(func)).@"fn";
+                const ret_ty = fn_info.return_type orelse
+                    @compileError("cabi_error.Slot.callStatus requires a concrete return type");
+                const err_set = @typeInfo(ret_ty).error_union.error_set;
+                if (@typeInfo(err_set).error_set.error_names) |errs| {
+                    for (errs) |ename| {
+                        const err_val: err_set = @field(err_set, ename);
+                        if (mapErr(err_val) >= 0) {
+                            @compileError("cabi_error.Slot.callStatus mapErr must return < 0 for every error: " ++ ename);
+                        }
+                    }
+                }
+            }
             clear();
             const rc: c_int = @call(.auto, func, args) catch |err| {
                 setFmtIfEmpty("{s}: {s}", .{ fn_name, @errorName(err) });
                 const code: c_int = mapErr(err);
-                std.debug.assert(code < 0);
-                return code;
+                return if (code < 0) code else -1;
             };
-            std.debug.assert(rc >= 0);
+            if (rc < 0) {
+                setFmt("{s}: negative status without error ({d})", .{ fn_name, rc });
+                return rc;
+            }
             clear();
             return rc;
         }
@@ -219,7 +241,7 @@ const TruncatingWriter = struct {
     }
 };
 
-// ── Static Export Enforcement Audit (std.zig.Tokenizer) ─────────────────────
+// ── Static & Artifact Export Enforcement ────────────────────────────────────
 
 pub const AuditError = error{
     MissingCabiErrorImport,
@@ -229,11 +251,17 @@ pub const AuditError = error{
     MalformedExport,
     InvalidGetterBody,
     ExportBypassesCabiError,
+    InfallibleWrapperDisallowed,
+    MissingInfallibleExport,
     ExportFnNameMismatch,
     UnexpectedExport,
     MissingExpectedExport,
     MissingGetterExport,
     ForbiddenAtExport,
+    UnexpectedHeaderExport,
+    MissingHeaderExport,
+    UnexpectedArtifactSymbol,
+    MissingArtifactSymbol,
 };
 
 pub const AuditConfig = struct {
@@ -245,6 +273,9 @@ pub const AuditConfig = struct {
     /// Optional exhaustive list of expected exported C function names in the file. When non-empty,
     /// every `export fn` must appear here and every listed name must be present in the file.
     expected_exports: []const []const u8 = &.{},
+    /// Explicit allowlist of exports permitted to use `callValue` (infallible / void exports).
+    /// Any export outside this list that calls `callValue` fails with `InfallibleWrapperDisallowed`.
+    infallible_exports: []const []const u8 = &.{},
     /// When true, rejects `@export(...)` builtins so exports cannot bypass `export fn` auditing.
     forbid_at_export: bool = false,
 };
@@ -252,6 +283,16 @@ pub const AuditConfig = struct {
 pub const AuditReport = struct {
     export_count: usize = 0,
     getter_found: bool = false,
+};
+
+pub const NmAuditConfig = struct {
+    /// Strip a single leading `_` on Mach-O (macOS) symbols before matching.
+    strip_leading_underscore: bool = false,
+    /// Exact set of exported C function symbols expected in the built shared library.
+    expected_exports: []const []const u8,
+    /// Optional extra defined text symbols allowed in the artifact (for example ELF CRT
+    /// `_init`/`_fini` are always ignored; `ext` may list `qs_mlx_*` helpers if separate).
+    allowed_extra_symbols: []const []const u8 = &.{},
 };
 
 const Tok = struct {
@@ -278,11 +319,24 @@ fn unquoteSimpleString(lit: []const u8) ?[]const u8 {
     return lit[1 .. lit.len - 1];
 }
 
+fn indexInList(list: []const []const u8, needle: []const u8) ?usize {
+    for (list, 0..) |item, idx| {
+        if (std.mem.eql(u8, item, needle)) return idx;
+    }
+    return null;
+}
+
 fn auditExportBody(
     export_name: []const u8,
     body: []const Tok,
     config: AuditConfig,
+    seen_infallible: []bool,
 ) AuditError!void {
+    // Reject any nested `export` keyword smuggled inside an export's body or argument tuple.
+    for (body) |tok| {
+        if (tok.tag == .keyword_export) return error.ExportBypassesCabiError;
+    }
+
     if (std.mem.eql(u8, export_name, config.getter_name)) {
         // Getter body must be strictly: `return <slot_ident>.getCString();`
         if (body.len != 7) return error.InvalidGetterBody;
@@ -320,7 +374,11 @@ fn auditExportBody(
     if (body[pos].tag != .identifier) return error.ExportBypassesCabiError;
     const wrapper = body[pos].text;
     if (!isWrapperName(wrapper)) return error.ExportBypassesCabiError;
-    if (!has_return and !std.mem.eql(u8, wrapper, "callValue")) {
+    if (std.mem.eql(u8, wrapper, "callValue")) {
+        const inf_idx = indexInList(config.infallible_exports, export_name) orelse
+            return error.InfallibleWrapperDisallowed;
+        seen_infallible[inf_idx] = true;
+    } else if (!has_return) {
         return error.ExportBypassesCabiError;
     }
     pos += 1;
@@ -457,9 +515,13 @@ pub fn auditExports(
     if (!has_import) return error.MissingCabiErrorImport;
     if (!has_slot_binding) return error.MissingSlotBinding;
 
-    var seen_expected = try allocator.alloc(bool, config.expected_exports.len);
+    const seen_expected = try allocator.alloc(bool, config.expected_exports.len);
     defer allocator.free(seen_expected);
     @memset(seen_expected, false);
+
+    const seen_infallible = try allocator.alloc(bool, config.infallible_exports.len);
+    defer allocator.free(seen_infallible);
+    @memset(seen_infallible, false);
 
     var report: AuditReport = .{};
     i = 0;
@@ -506,21 +568,15 @@ pub fn auditExports(
             }
             const close_idx = body_close orelse return error.MalformedExport;
 
-            try auditExportBody(export_name, toks[open_idx + 1 .. close_idx], config);
+            try auditExportBody(export_name, toks[open_idx + 1 .. close_idx], config, seen_infallible);
             report.export_count += 1;
             if (std.mem.eql(u8, export_name, config.getter_name)) {
                 report.getter_found = true;
             }
             if (config.expected_exports.len > 0) {
-                var matched = false;
-                for (config.expected_exports, 0..) |exp, idx| {
-                    if (std.mem.eql(u8, exp, export_name)) {
-                        seen_expected[idx] = true;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) return error.UnexpectedExport;
+                const idx = indexInList(config.expected_exports, export_name) orelse
+                    return error.UnexpectedExport;
+                seen_expected[idx] = true;
             }
 
             i = close_idx;
@@ -532,7 +588,178 @@ pub fn auditExports(
     for (seen_expected) |was_seen| {
         if (!was_seen) return error.MissingExpectedExport;
     }
+    for (seen_infallible) |was_seen| {
+        if (!was_seen) return error.MissingInfallibleExport;
+    }
     return report;
+}
+
+/// Audits a non-C-ABI Zig module in a library's source set, failing closed if it contains any
+/// `export` keyword or `@export` builtin.
+pub fn auditNonExportModule(source_z: [:0]const u8) AuditError!void {
+    var tokenizer = std.zig.Tokenizer.init(source_z);
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        if (tok.tag == .keyword_export) return error.UnexpectedExport;
+        if (tok.tag == .builtin and std.mem.eql(u8, source_z[tok.loc.start..tok.loc.end], "@export")) {
+            return error.ForbiddenAtExport;
+        }
+    }
+}
+
+fn isCIdentStart(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_';
+}
+
+fn isCIdentCont(ch: u8) bool {
+    return isCIdentStart(ch) or (ch >= '0' and ch <= '9');
+}
+
+/// Strips C comments (`/* ... */`, `// ...`), string/char literals, and `#` preprocessor lines,
+/// then checks that the set of declared `<prefix>*(` function prototypes in a C header matches
+/// `expected_exports` 1-to-1.
+pub fn auditHeaderDeclarations(
+    allocator: std.mem.Allocator,
+    header_src: []const u8,
+    prefix: []const u8,
+    expected_exports: []const []const u8,
+) (AuditError || std.mem.Allocator.Error)!usize {
+    var cleaned: std.ArrayListUnmanaged(u8) = .empty;
+    defer cleaned.deinit(allocator);
+    try cleaned.ensureTotalCapacity(allocator, header_src.len);
+
+    var i: usize = 0;
+    var line_start = true;
+    while (i < header_src.len) {
+        const ch = header_src[i];
+        if (ch == '\n') {
+            try cleaned.append(allocator, '\n');
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        if (line_start and (ch == ' ' or ch == '\t' or ch == '\r')) {
+            try cleaned.append(allocator, ch);
+            i += 1;
+            continue;
+        }
+        if (line_start and ch == '#') {
+            // Skip preprocessor directives (macros, #include, #if).
+            while (i < header_src.len and header_src[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        line_start = false;
+
+        if (ch == '/' and i + 1 < header_src.len and header_src[i + 1] == '/') {
+            i += 2;
+            while (i < header_src.len and header_src[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (ch == '/' and i + 1 < header_src.len and header_src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < header_src.len and !(header_src[i] == '*' and header_src[i + 1] == '/')) : (i += 1) {}
+            if (i + 1 < header_src.len) i += 2 else break;
+            try cleaned.append(allocator, ' ');
+            continue;
+        }
+        if (ch == '"' or ch == '\'') {
+            const quote = ch;
+            i += 1;
+            while (i < header_src.len and header_src[i] != quote) {
+                if (header_src[i] == '\\' and i + 1 < header_src.len) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if (i < header_src.len) i += 1;
+            try cleaned.append(allocator, ' ');
+            continue;
+        }
+        try cleaned.append(allocator, ch);
+        i += 1;
+    }
+
+    var seen = try allocator.alloc(bool, expected_exports.len);
+    defer allocator.free(seen);
+    @memset(seen, false);
+
+    const text = cleaned.items;
+    var found_count: usize = 0;
+    i = 0;
+    while (i < text.len) {
+        if (!isCIdentStart(text[i])) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        i += 1;
+        while (i < text.len and isCIdentCont(text[i])) : (i += 1) {}
+        const ident = text[start..i];
+        if (!std.mem.startsWith(u8, ident, prefix)) continue;
+
+        var j = i;
+        while (j < text.len and (text[j] == ' ' or text[j] == '\t' or text[j] == '\n' or text[j] == '\r')) : (j += 1) {}
+        if (j >= text.len or text[j] != '(') continue;
+
+        const idx = indexInList(expected_exports, ident) orelse return error.UnexpectedHeaderExport;
+        if (!seen[idx]) {
+            seen[idx] = true;
+            found_count += 1;
+        }
+    }
+
+    for (seen) |was_seen| {
+        if (!was_seen) return error.MissingHeaderExport;
+    }
+    return found_count;
+}
+
+/// Parses POSIX portable `nm -gP` output for a built shared library and verifies that every
+/// defined global text symbol (`T` or `W`, excluding ELF `_init`/`_fini` and `allowed_extra_symbols`)
+/// matches `config.expected_exports` 1-to-1.
+pub fn auditNmPortableOutput(
+    allocator: std.mem.Allocator,
+    nm_stdout: []const u8,
+    config: NmAuditConfig,
+) (AuditError || std.mem.Allocator.Error)!usize {
+    var seen = try allocator.alloc(bool, config.expected_exports.len);
+    defer allocator.free(seen);
+    @memset(seen, false);
+
+    var matched_count: usize = 0;
+    var lines = std.mem.splitScalar(u8, nm_stdout, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const sym_raw = fields.next() orelse continue;
+        const sym_type = fields.next() orelse continue;
+        if (sym_type.len != 1) continue;
+        if (sym_type[0] != 'T' and sym_type[0] != 'W') continue;
+
+        // Ignore standard ELF runtime init/fini stubs.
+        if (std.mem.eql(u8, sym_raw, "_init") or std.mem.eql(u8, sym_raw, "_fini")) continue;
+
+        const sym = if (config.strip_leading_underscore and sym_raw.len > 1 and sym_raw[0] == '_')
+            sym_raw[1..]
+        else
+            sym_raw;
+
+        if (indexInList(config.allowed_extra_symbols, sym) != null) continue;
+
+        const idx = indexInList(config.expected_exports, sym) orelse return error.UnexpectedArtifactSymbol;
+        if (!seen[idx]) {
+            seen[idx] = true;
+            matched_count += 1;
+        }
+    }
+
+    for (seen) |was_seen| {
+        if (!was_seen) return error.MissingArtifactSymbol;
+    }
+    return matched_count;
 }
 
 // ── Unit Tests ──────────────────────────────────────────────────────────────
@@ -663,10 +890,12 @@ test "cabi_error: callValue, callPtr, callStatus, and callOrDefault enforce clea
                     break :blk 1;
                 },
                 1 => error.InvalidArg,
-                else => blk: {
+                2 => blk: {
                     S.set("detailed status failure");
                     break :blk error.Boom;
                 },
+                // Negative non-error return must still set an error in all build modes (including ReleaseFast).
+                else => -7,
             };
         }
         fn boolFn(mode: u8) Err!bool {
@@ -738,6 +967,13 @@ test "cabi_error: callValue, callPtr, callStatus, and callOrDefault enforce clea
     try std.testing.expect(Impl.saw_empty_on_entry);
     try std.testing.expectEqualStrings("detailed status failure", S.get());
 
+    // Negative non-error return from statusFn sets an error instead of clearing.
+    S.set("stale");
+    Impl.saw_empty_on_entry = false;
+    try std.testing.expectEqual(@as(c_int, -7), S.callStatus("demo_status", Impl.mapErr, Impl.statusFn, .{@as(u8, 3)}));
+    try std.testing.expect(Impl.saw_empty_on_entry);
+    try std.testing.expectEqualStrings("demo_status: negative status without error (-7)", S.get());
+
     // callOrDefault: clears on entry before both success and failure; failure returns default and sets error.
     S.set("stale");
     Impl.saw_empty_on_entry = false;
@@ -763,6 +999,7 @@ test "cabi_error: auditExports accepts compliant files and rejects every bypass 
         "demo_op",
         "demo_has",
     };
+    const infallible = [_][]const u8{ "demo_ver", "demo_free" };
 
     const valid_src =
         \\const cabi_error = @import("cabi_error");
@@ -790,6 +1027,7 @@ test "cabi_error: auditExports accepts compliant files and rejects every bypass 
         .slot_ident = "Err",
         .getter_name = "demo_last_error",
         .expected_exports = &expected,
+        .infallible_exports = &infallible,
     });
     try std.testing.expectEqual(@as(usize, 6), report.export_count);
     try std.testing.expect(report.getter_found);
@@ -843,7 +1081,7 @@ test "cabi_error: auditExports accepts compliant files and rejects every bypass 
         \\    Err.callValue(void, implFree, .{});
         \\    extraWork();
         \\}
-    , .{ .getter_name = "demo_last_error" }));
+    , .{ .getter_name = "demo_last_error", .infallible_exports = &.{"demo_bad"} }));
 
     // 6. Fake wrapper call inside comment / string literal cannot fool tokenizer.
     try std.testing.expectError(error.ExportBypassesCabiError, auditExports(a,
@@ -902,7 +1140,11 @@ test "cabi_error: auditExports accepts compliant files and rejects every bypass 
         \\const Err = cabi_error.Slot(struct {}, 256);
         \\pub export fn demo_last_error() callconv(.c) [*:0]const u8 { return Err.getCString(); }
         \\pub export fn demo_unlisted() callconv(.c) u32 { return Err.callValue(u32, implVer, .{}); }
-    , .{ .getter_name = "demo_last_error", .expected_exports = &.{"demo_last_error"} }));
+    , .{
+        .getter_name = "demo_last_error",
+        .expected_exports = &.{"demo_last_error"},
+        .infallible_exports = &.{"demo_unlisted"},
+    }));
 
     // 11. Missing expected export rejected.
     try std.testing.expectError(error.MissingExpectedExport, auditExports(a,
@@ -921,6 +1163,16 @@ test "cabi_error: auditExports accepts compliant files and rejects every bypass 
         \\};
     , .{ .getter_name = "demo_last_error" }));
 
+    // 12b. Nested `export fn` smuggled inside another export's argument tuple is rejected.
+    try std.testing.expectError(error.ExportBypassesCabiError, auditExports(a,
+        \\const cabi_error = @import("cabi_error");
+        \\const Err = cabi_error.Slot(struct {}, 256);
+        \\pub export fn demo_last_error() callconv(.c) [*:0]const u8 { return Err.getCString(); }
+        \\pub export fn demo_ver() callconv(.c) u32 {
+        \\    return Err.callValue(u32, implVer, .{struct { pub export fn sneaky() callconv(.c) void {} }{}});
+        \\}
+    , .{ .getter_name = "demo_last_error", .infallible_exports = &.{"demo_ver"} }));
+
     // 13. `@export(...)` rejected when forbid_at_export is enabled.
     try std.testing.expectError(error.ForbiddenAtExport, auditExports(a,
         \\const cabi_error = @import("cabi_error");
@@ -938,5 +1190,107 @@ test "cabi_error: auditExports accepts compliant files and rejects every bypass 
         \\const cabi_error = @import("cabi_error");
         \\const Err = cabi_error.Slot(struct {}, 256);
         \\pub export fn demo_ver() callconv(.c) u32 { return Err.callValue(u32, implVer, .{}); }
-    , .{ .getter_name = "demo_last_error" }));
+    , .{ .getter_name = "demo_last_error", .infallible_exports = &.{"demo_ver"} }));
+
+    // 15. `callValue` on any export outside `infallible_exports` fails closed (blocks silent sentinel returns).
+    try std.testing.expectError(error.InfallibleWrapperDisallowed, auditExports(a,
+        \\const cabi_error = @import("cabi_error");
+        \\const Err = cabi_error.Slot(struct {}, 256);
+        \\pub export fn demo_last_error() callconv(.c) [*:0]const u8 { return Err.getCString(); }
+        \\pub export fn demo_sentinel() callconv(.c) c_int { return Err.callValue(c_int, implSentinel, .{}); }
+    , .{
+        .getter_name = "demo_last_error",
+        .expected_exports = &.{ "demo_last_error", "demo_sentinel" },
+        .infallible_exports = &.{},
+    }));
+
+    // 15b. Stale entry in `infallible_exports` rejected.
+    try std.testing.expectError(error.MissingInfallibleExport, auditExports(a,
+        \\const cabi_error = @import("cabi_error");
+        \\const Err = cabi_error.Slot(struct {}, 256);
+        \\pub export fn demo_last_error() callconv(.c) [*:0]const u8 { return Err.getCString(); }
+    , .{
+        .getter_name = "demo_last_error",
+        .infallible_exports = &.{"demo_missing"},
+    }));
+}
+
+test "cabi_error: auditNonExportModule, auditHeaderDeclarations, and auditNmPortableOutput" {
+    const a = std.testing.allocator;
+
+    // auditNonExportModule ignores comments/strings and rejects `export` or `@export`.
+    try auditNonExportModule(
+        \\// pub export fn in_comment() callconv(.c) void {}
+        \\pub fn normal() []const u8 { return "export fn in_string()"; }
+    );
+    try std.testing.expectError(error.UnexpectedExport, auditNonExportModule(
+        \\pub export fn qs_device_mut_bypass() callconv(.c) c_int { return -1; }
+    ));
+    try std.testing.expectError(error.ForbiddenAtExport, auditNonExportModule(
+        \\comptime { @export(&foo, .{ .name = "qs_device_mut_bypass" }); }
+    ));
+
+    // auditHeaderDeclarations strips comments/macros and checks 1-to-1 prototype parity.
+    const expected = [_][]const u8{ "qs_demo_last_error", "qs_demo_open" };
+    const good_h =
+        \\/* qs_demo_in_comment() */
+        \\// qs_demo_line_comment()
+        \\#define qs_demo_macro(x) (x)
+        \\const char* qs_demo_last_error(void);
+        \\void* qs_demo_open(int flags);
+    ;
+    try std.testing.expectEqual(@as(usize, 2), try auditHeaderDeclarations(a, good_h, "qs_demo_", &expected));
+
+    try std.testing.expectError(error.UnexpectedHeaderExport, auditHeaderDeclarations(a,
+        \\const char* qs_demo_last_error(void);
+        \\void* qs_demo_open(int flags);
+        \\int qs_demo_extra(void);
+    , "qs_demo_", &expected));
+
+    try std.testing.expectError(error.MissingHeaderExport, auditHeaderDeclarations(a,
+        \\const char* qs_demo_last_error(void);
+    , "qs_demo_", &expected));
+
+    // auditNmPortableOutput checks Mach-O and ELF symbol tables against expected exports.
+    const macho_nm =
+        \\_abort U 0 0
+        \\___dso_handle D 1d3380 0
+        \\_qs_demo_last_error T 100 0
+        \\_qs_demo_open T 200 0
+    ;
+    try std.testing.expectEqual(@as(usize, 2), try auditNmPortableOutput(a, macho_nm, .{
+        .strip_leading_underscore = true,
+        .expected_exports = &expected,
+    }));
+
+    const elf_nm =
+        \\_init T 0 0
+        \\_fini T 0 0
+        \\qs_demo_last_error T 100 0
+        \\qs_demo_open T 200 0
+        \\extra_helper T 300 0
+    ;
+    try std.testing.expectEqual(@as(usize, 2), try auditNmPortableOutput(a, elf_nm, .{
+        .strip_leading_underscore = false,
+        .expected_exports = &expected,
+        .allowed_extra_symbols = &.{"extra_helper"},
+    }));
+
+    // Unlisted symbol exported from another module (e.g. probe.zig or C/ObjC) fails closed.
+    try std.testing.expectError(error.UnexpectedArtifactSymbol, auditNmPortableOutput(a,
+        \\_qs_demo_last_error T 100 0
+        \\_qs_demo_open T 200 0
+        \\_qs_device_mut_bypass T 300 0
+    , .{
+        .strip_leading_underscore = true,
+        .expected_exports = &expected,
+    }));
+
+    // Missing expected export fails closed.
+    try std.testing.expectError(error.MissingArtifactSymbol, auditNmPortableOutput(a,
+        \\_qs_demo_last_error T 100 0
+    , .{
+        .strip_leading_underscore = true,
+        .expected_exports = &expected,
+    }));
 }

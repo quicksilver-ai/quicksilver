@@ -499,6 +499,27 @@ pub fn build(b: *std.Build) void {
     qdev_lib_step.dependOn(&b.addInstallArtifact(qdev_lib, .{}).step);
     qdev_lib_step.dependOn(&b.addInstallFile(b.path("packages/quickdevice/include/quickdevice.h"), "include/quickdevice.h").step);
 
+    const qdev_cabi_audit_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/cabi_audit_tool.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
+    });
+    const qdev_cabi_audit_exe = b.addExecutable(.{
+        .name = "quickdevice-cabi-audit",
+        .root_module = qdev_cabi_audit_mod,
+    });
+    const run_qdev_cabi_audit = b.addRunArtifact(qdev_cabi_audit_exe);
+    run_qdev_cabi_audit.addArtifactArg(qdev_lib);
+    run_qdev_cabi_audit.addFileArg(b.path("packages/quickdevice/src/c_abi.zig"));
+    run_qdev_cabi_audit.addFileArg(b.path("packages/quickdevice/include/quickdevice.h"));
+    run_qdev_cabi_audit.addDirectoryArg(b.path("packages/quickdevice/src"));
+    qdev_test_step.dependOn(&run_qdev_cabi_audit.step);
+
     // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build quick<metal|cuda|rdna4|hip>`).
     // Each builds a standalone shared library (`libquick<name>.{dylib,so}`) installed by `qpk`
     // into `.quickpack/backends/` and dynamically discovered via `QUICKSILVER_BACKEND_PATH`.
