@@ -19,6 +19,10 @@ pub fn lastError() []const u8 {
     return hal.registry.lastDiscoveryError();
 }
 
+pub fn lastErrorSeq() u64 {
+    return if (hal.defaultVTable().kind == .metal) hal.metal.lastErrorSeq() else 0;
+}
+
 pub fn lastErrorFor(vt: *const hal.VTable) []const u8 {
     return vt.lastError();
 }

@@ -80,8 +80,10 @@ public enum QuicksilverRuntime {
         }
     }
 
-    /// Shut down the active backend, then deinit the global plugin registry.
+    /// Shut down the active backend, then shut down the global plugin registry.
     /// Throws while readers (for example a live op invocation) are still using the registry.
+    /// Once shutdown succeeds, the global registry remains permanently closed for the rest
+    /// of the process lifetime; subsequent registry calls and repeated `shutdown()` throw.
     public static func shutdown() throws {
         let rc = qs_ext_shutdown()
         guard rc == 0 else {

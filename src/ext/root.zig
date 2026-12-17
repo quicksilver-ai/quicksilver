@@ -58,10 +58,11 @@ pub const resolveEndpointCandidates = plugin_registry.resolveEndpointCandidates;
 pub const freeEndpointCandidates = plugin_registry.freeEndpointCandidates;
 pub const globalRegistry = plugin_registry.globalRegistry;
 pub const shutdownGlobalRegistry = plugin_registry.shutdownGlobalRegistry;
+pub const resetGlobalRegistryForTest = plugin_registry.resetGlobalRegistryForTest;
 pub const lastRegistryError = plugin_registry.lastRegistryError;
 pub const clearLastRegistryError = plugin_registry.clearLastRegistryError;
 pub const setLastRegistryErrorMsg = plugin_registry.setLastRegistryErrorMsg;
-pub const lastRegistryErrorBackendHash = plugin_registry.lastRegistryErrorBackendHash;
+pub const lastRegistryErrorBackendSeq = plugin_registry.lastRegistryErrorBackendSeq;
 
 pub const BackendKind = backend.BackendKind;
 pub const MatrixAccel = backend.MatrixAccel;
@@ -91,5 +92,6 @@ pub const GpuTiming = encoder.GpuTiming;
 pub const ReplayGraph = replay.ReplayGraph;
 
 pub const lastError = device.lastError;
+pub const lastErrorSeq = device.lastErrorSeq;
 pub const f32ToBf16 = types.f32ToBf16;
 pub const bf16ToF32 = types.bf16ToF32;

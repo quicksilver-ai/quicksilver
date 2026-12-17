@@ -3,11 +3,6 @@ import XCTest
 @testable import Quicksilver
 
 final class QuicksilverTests: XCTestCase {
-    override func tearDownWithError() throws {
-        try QuicksilverRuntime.shutdown()
-        try super.tearDownWithError()
-    }
-
     func testStructABISizes() {
         XCTAssertEqual(MemoryLayout<QsTensorView>.size, 136)
         XCTAssertEqual(MemoryLayout<QsOpContext>.size, 96)
@@ -72,7 +67,7 @@ final class QuicksilverTests: XCTestCase {
         XCTAssertThrowsError(try PluginRegistry.loadPlugins(inDirectory: "/nonexistent/plugin-dir"))
     }
 
-    func testPluginRegistryFreeze() throws {
+    func testZ_PluginRegistryFreezeAndPermanentShutdown() throws {
         XCTAssertEqual(PluginRegistry.opCount, 0)
         try PluginRegistry.freeze()
         // Freezing again is a no-op success.
@@ -82,5 +77,13 @@ final class QuicksilverTests: XCTestCase {
         // After freeze, loading plugins is refused.
         XCTAssertThrowsError(try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib"))
         XCTAssertThrowsError(try PluginRegistry.loadPlugins(inDirectory: "/nonexistent/plugin-dir"))
+
+        // Shutdown leaves the global registry permanently closed for the rest of the process (7b).
+        try QuicksilverRuntime.shutdown()
+        XCTAssertThrowsError(try QuicksilverRuntime.shutdown())
+        XCTAssertThrowsError(try PluginRegistry.freeze())
+        XCTAssertThrowsError(try PluginRegistry.listOps())
+        XCTAssertThrowsError(try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib"))
+        XCTAssertFalse(PluginRegistry.hasOp("swift.test.missing"))
     }
 }

@@ -32,22 +32,26 @@ const RTLD_NOW: c_int = 0x2;
 const RTLD_LOCAL: c_int = if (builtin.os.tag == .macos) 0x4 else 0x0;
 const RTLD_NOLOAD: c_int = if (builtin.os.tag == .macos) 0x10 else 0x4;
 
+extern "c" fn fork() std.c.pid_t;
+extern "c" fn _exit(status: c_int) noreturn;
+
+fn childExitedCleanly(status: c_int) bool {
+    const ustatus: u32 = @bitCast(status);
+    return std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0;
+}
+
 fn dylibSuffix() []const u8 {
     return if (builtin.os.tag == .macos) ".dylib" else ".so";
 }
 
-fn compileSharedC(
+fn compileSharedCWithFilename(
     allocator: std.mem.Allocator,
     tmp: *std.testing.TmpDir,
     root: []const u8,
-    stem: []const u8,
+    src_rel: []const u8,
+    out_rel: []const u8,
     c_src: []const u8,
 ) ![:0]u8 {
-    const src_rel = try std.fmt.allocPrint(allocator, "{s}.c", .{stem});
-    defer allocator.free(src_rel);
-    const out_rel = try std.fmt.allocPrint(allocator, "lib{s}{s}", .{ stem, dylibSuffix() });
-    defer allocator.free(out_rel);
-
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = src_rel, .data = c_src });
 
     const src_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, src_rel });
@@ -69,6 +73,63 @@ fn compileSharedC(
         return error.CompileFailed;
     }
     return out_path;
+}
+
+fn compileSharedC(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    root: []const u8,
+    stem: []const u8,
+    c_src: []const u8,
+) ![:0]u8 {
+    const src_rel = try std.fmt.allocPrint(allocator, "{s}.c", .{stem});
+    defer allocator.free(src_rel);
+    const out_rel = try std.fmt.allocPrint(allocator, "lib{s}{s}", .{ stem, dylibSuffix() });
+    defer allocator.free(out_rel);
+    return compileSharedCWithFilename(allocator, tmp, root, src_rel, out_rel, c_src);
+}
+
+test "registry_lifecycle: deinit panics if called before shutdown or on globalRegistry" {
+    // Run before any multithreaded test spawns threads so fork() is safe even under TSan.
+    // 1. Calling deinit() on a heap Registry without a prior successful shutdown() must panic.
+    {
+        const pid = fork();
+        try std.testing.expect(pid >= 0);
+        if (pid == 0) {
+            const devnull = std.c.open("/dev/null", .{ .ACCMODE = .WRONLY }, @as(std.c.mode_t, 0));
+            if (devnull >= 0) {
+                _ = std.c.dup2(devnull, 2);
+                _ = std.c.close(devnull);
+            }
+            const r = ext.Registry.create(std.heap.c_allocator) catch _exit(0);
+            r.deinit();
+            _exit(0);
+        }
+        var status: c_int = 0;
+        const waited = std.c.waitpid(pid, &status, 0);
+        try std.testing.expectEqual(pid, waited);
+        try std.testing.expect(!childExitedCleanly(status));
+    }
+
+    // 2. Calling deinit() on globalRegistry() must panic even after shutdown().
+    {
+        const pid = fork();
+        try std.testing.expect(pid >= 0);
+        if (pid == 0) {
+            const devnull = std.c.open("/dev/null", .{ .ACCMODE = .WRONLY }, @as(std.c.mode_t, 0));
+            if (devnull >= 0) {
+                _ = std.c.dup2(devnull, 2);
+                _ = std.c.close(devnull);
+            }
+            ext.shutdownGlobalRegistry() catch _exit(0);
+            ext.globalRegistry().deinit();
+            _exit(0);
+        }
+        var status: c_int = 0;
+        const waited = std.c.waitpid(pid, &status, 0);
+        try std.testing.expectEqual(pid, waited);
+        try std.testing.expect(!childExitedCleanly(status));
+    }
 }
 
 test "registry_lifecycle: phase discipline, override refusal, duplicate refusal, and unregister_op stub" {
@@ -238,6 +299,7 @@ test "registry_lifecycle: P21 userdata holds, conflicting deinit refused, LIFO, 
 
     const reg = try ext.Registry.create(std.testing.allocator);
     defer reg.deinit();
+    errdefer if (!reg.isClosed()) reg.shutdown() catch {};
 
     var log: OrderLog = .{};
     var st_a: StateA = .{ .log = &log, .reg = reg };
@@ -394,8 +456,10 @@ test "registry_lifecycle: P21 rollback of failed load does not free userdata hel
     // Survivor op lives in `reg_survivor`, while `reg_loader` attempts the failing plugin load.
     const reg_survivor = try ext.Registry.create(allocator);
     defer reg_survivor.deinit();
+    errdefer if (!reg_survivor.isClosed()) reg_survivor.shutdown() catch {};
     const reg_loader = try ext.Registry.create(allocator);
     defer reg_loader.deinit();
+    errdefer if (!reg_loader.isClosed()) reg_loader.shutdown() catch {};
 
     try reg_survivor.registerOp(.{
         .abi_version = ext.QS_PLUGIN_ABI_VERSION,
@@ -428,41 +492,55 @@ test "registry_lifecycle: P21 rollback of failed load does not free userdata hel
     try std.testing.expectEqual(@as(usize, 1), shared.deinit_calls);
 }
 
-test "registry_lifecycle: Rev 4 P21 null-userdata distinct deinits and no-deinit borrower holds" {
+test "registry_lifecycle: Rev 4 P21 + 7c null-userdata refusal and no-deinit borrower holds" {
     const allocator = std.testing.allocator;
 
     const NullUd = struct {
         var d1_calls: usize = 0;
-        var d2_calls: usize = 0;
+        var invoke_calls: usize = 0;
         fn d1(_: ?*anyopaque) callconv(.c) void {
             d1_calls += 1;
         }
-        fn d2(_: ?*anyopaque) callconv(.c) void {
-            d2_calls += 1;
-        }
         fn invoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            invoke_calls += 1;
             return 0;
         }
     };
     NullUd.d1_calls = 0;
-    NullUd.d2_calls = 0;
+    NullUd.invoke_calls = 0;
 
-    // 1. Two distinct deinit functions with null userdata must NOT collide on key 0,
-    //    while two ops sharing the same (d1, null) run d1 once.
+    // 1. Rev 4 addendum 7c: registerOp with deinit != null and userdata == null is refused
+    //    (InvalidShape); ops with userdata == null and deinit == null succeed and are untracked.
     {
         const r = try ext.Registry.create(allocator);
         defer r.deinit();
-        try r.registerOp(.{
+        errdefer if (!r.isClosed()) r.shutdown() catch {};
+        try std.testing.expectError(qs.Error.InvalidShape, r.registerOp(.{
             .abi_version = ext.QS_PLUGIN_ABI_VERSION,
             .backends_mask = ext.QS_BACKEND_MASK_ALL,
             .min_inputs = 0,
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "nullud.a1",
+            .name = "nullud.bad_deinit",
             .userdata = null,
             .invoke = NullUd.invoke,
             .deinit = NullUd.d1,
+        }));
+        try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "null userdata") != null);
+        try std.testing.expect(!r.hasOp("nullud.bad_deinit"));
+
+        try r.registerOp(.{
+            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+            .backends_mask = ext.QS_BACKEND_MASK_ALL,
+            .min_inputs = 0,
+            .max_inputs = 0,
+            .num_outputs = 0,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+            .name = "nullud.ok1",
+            .userdata = null,
+            .invoke = NullUd.invoke,
+            .deinit = null,
         });
         try r.registerOp(.{
             .abi_version = ext.QS_PLUGIN_ABI_VERSION,
@@ -471,26 +549,18 @@ test "registry_lifecycle: Rev 4 P21 null-userdata distinct deinits and no-deinit
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "nullud.a2",
+            .name = "nullud.ok2",
             .userdata = null,
             .invoke = NullUd.invoke,
-            .deinit = NullUd.d1,
+            .deinit = null,
         });
-        try r.registerOp(.{
-            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
-            .backends_mask = ext.QS_BACKEND_MASK_ALL,
-            .min_inputs = 0,
-            .max_inputs = 0,
-            .num_outputs = 0,
-            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "nullud.b",
-            .userdata = null,
-            .invoke = NullUd.invoke,
-            .deinit = NullUd.d2,
-        });
+        try r.freeze();
+        var ctx: ext.QsOpContext = .{ .abi_version = ext.QS_PLUGIN_ABI_VERSION, .backend_kind = 0 };
+        try r.invokeOp("nullud.ok1", &ctx);
+        try r.invokeOp("nullud.ok2", &ctx);
+        try std.testing.expectEqual(@as(usize, 2), NullUd.invoke_calls);
         try r.shutdown();
-        try std.testing.expectEqual(@as(usize, 1), NullUd.d1_calls);
-        try std.testing.expectEqual(@as(usize, 1), NullUd.d2_calls);
+        try std.testing.expectEqual(@as(usize, 0), NullUd.d1_calls);
     }
 
     // 2. Rev 4 P21: (D, U) in reg1 + (null, U) borrower in reg2.
@@ -514,8 +584,10 @@ test "registry_lifecycle: Rev 4 P21 null-userdata distinct deinits and no-deinit
         var x: SharedState = .{};
         const r1 = try ext.Registry.create(allocator);
         defer r1.deinit();
+        errdefer if (!r1.isClosed()) r1.shutdown() catch {};
         const r2 = try ext.Registry.create(allocator);
         defer r2.deinit();
+        errdefer if (!r2.isClosed()) r2.shutdown() catch {};
 
         try r1.registerOp(.{
             .abi_version = ext.QS_PLUGIN_ABI_VERSION,
@@ -559,8 +631,10 @@ test "registry_lifecycle: Rev 4 P21 null-userdata distinct deinits and no-deinit
         var y: SharedState = .{};
         const r1 = try ext.Registry.create(allocator);
         defer r1.deinit();
+        errdefer if (!r1.isClosed()) r1.shutdown() catch {};
         const r2 = try ext.Registry.create(allocator);
         defer r2.deinit();
+        errdefer if (!r2.isClosed()) r2.shutdown() catch {};
 
         try r1.registerOp(.{
             .abi_version = ext.QS_PLUGIN_ABI_VERSION,
@@ -628,8 +702,10 @@ test "registry_lifecycle: Rev 4 P21 null-userdata distinct deinits and no-deinit
         var z: SharedState = .{};
         const r_surv = try ext.Registry.create(allocator);
         defer r_surv.deinit();
+        errdefer if (!r_surv.isClosed()) r_surv.shutdown() catch {};
         const r_load = try ext.Registry.create(allocator);
         defer r_load.deinit();
+        errdefer if (!r_load.isClosed()) r_load.shutdown() catch {};
 
         try r_surv.registerOp(.{
             .abi_version = ext.QS_PLUGIN_ABI_VERSION,
@@ -717,6 +793,7 @@ test "registry_lifecycle: Rev 4 saved *host survives init return, stack overwrit
 
     const reg = try ext.Registry.create(allocator);
     defer reg.deinit();
+    errdefer if (!reg.isClosed()) reg.shutdown() catch {};
 
     try reg.loadPlugin(saved_path);
 
@@ -762,6 +839,7 @@ test "registry_lifecycle: P29 listOpNames copies bytes into caller buffer, retur
 
     const reg = try ext.Registry.create(std.testing.allocator);
     defer reg.deinit();
+    errdefer if (!reg.isClosed()) reg.shutdown() catch {};
 
     try reg.registerOp(.{
         .abi_version = ext.QS_PLUGIN_ABI_VERSION,
@@ -976,6 +1054,7 @@ test "registry_lifecycle: fake plugin dylib counters, init host callbacks, dedup
 
     const reg = try ext.Registry.create(allocator);
     defer reg.deinit();
+    errdefer if (!reg.isClosed()) reg.shutdown() catch {};
 
     // 1. Bad init rolls back both ops (with deduped deinit == 1) and does NOT call shutdown.
     try std.testing.expectError(qs.Error.PluginOpFailed, reg.loadPlugin(bad_init_path));
@@ -1227,6 +1306,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration and P03 RT
 
     const reg_a = try ext.Registry.create(allocator);
     defer reg_a.deinit();
+    errdefer if (!reg_a.isClosed()) reg_a.shutdown() catch {};
     const reg_b = try ext.Registry.create(allocator);
     defer {
         reg_b.shutdown() catch unreachable;
@@ -1473,6 +1553,69 @@ test "registry_lifecycle: P38 write-once backend plugin slot returns AlreadyLoad
     try std.testing.expectEqualStrings("fake_hip_first", qs.BackendRegistry.loadedBackendName(.hip).?);
 }
 
+test "registry_lifecycle: scanBackendDir loads backend extensions in lexicographical order" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+
+    try tmp.dir.createDirPath(std.testing.io, "backend_sort");
+    const scan_dir = try std.fmt.allocPrint(allocator, "{s}/backend_sort", .{root});
+    defer allocator.free(scan_dir);
+
+    const second_src =
+        \\#include <stddef.h>
+        \\#include "quicksilver_backend.h"
+        \\static const char* dummy_err(void) { return ""; }
+        \\static QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_RDNA4_HSA,
+        \\    .name = "fake_rdna4_second",
+        \\    .version = "0.2.0",
+        \\    .last_error = dummy_err,
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const first_src =
+        \\#include <stddef.h>
+        \\#include "quicksilver_backend.h"
+        \\static const char* dummy_err(void) { return ""; }
+        \\static QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_RDNA4_HSA,
+        \\    .name = "fake_rdna4_first",
+        \\    .version = "0.1.0",
+        \\    .last_error = dummy_err,
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+
+    // Write `quickrdna4` FIRST on disk, then `libquickrdna4` SECOND; lexicographical order
+    // ("libquickrdna4" < "quickrdna4") must load `fake_rdna4_first` and skip `fake_rdna4_second`.
+    const second_out = try std.fmt.allocPrint(allocator, "backend_sort/quickrdna4{s}", .{dylibSuffix()});
+    defer allocator.free(second_out);
+    const first_out = try std.fmt.allocPrint(allocator, "backend_sort/libquickrdna4{s}", .{dylibSuffix()});
+    defer allocator.free(first_out);
+
+    const p2 = try compileSharedCWithFilename(allocator, &tmp, root, "rdna4_second.c", second_out, second_src);
+    defer allocator.free(p2);
+    const p1 = try compileSharedCWithFilename(allocator, &tmp, root, "rdna4_first.c", first_out, first_src);
+    defer allocator.free(p1);
+
+    const loaded = qs.BackendRegistry.scanBackendDirForTest(scan_dir);
+    try std.testing.expectEqual(@as(usize, 1), loaded);
+    try std.testing.expectEqualStrings("fake_rdna4_first", qs.BackendRegistry.loadedBackendName(.rdna4_hsa).?);
+}
+
 test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
     const Race = struct {
         reg: *ext.Registry,
@@ -1600,12 +1743,21 @@ test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
         try std.testing.expect(state.list_ok.load(.acquire) > 0);
     }
 
-    // Part B: Serialized globalRegistry() reset race across rounds (the ONLY test using globalRegistry()).
+    // Part B (Rev 4 addendum 7b): Serialized globalRegistry() test (the ONLY test using
+    // globalRegistry()). Verifies permanent Closed after shutdownGlobalRegistry() and uses the
+    // test-only resetGlobalRegistryForTest() hook between rounds.
     {
-        try ext.shutdownGlobalRegistry();
-        defer ext.shutdownGlobalRegistry() catch unreachable;
-
         const g = ext.globalRegistry();
+        if (g.isClosed()) {
+            ext.resetGlobalRegistryForTest();
+        }
+        defer {
+            if (!g.isClosed()) {
+                ext.shutdownGlobalRegistry() catch unreachable;
+            }
+            ext.resetGlobalRegistryForTest();
+        }
+
         var counter: std.atomic.Value(usize) = .init(0);
 
         for (0..8) |_| {
@@ -1650,8 +1802,30 @@ test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
             }
 
             try std.testing.expectEqual(@as(usize, 0), state.unexpected_err.load(.acquire));
-            try std.testing.expectEqual(ext.RegistryPhase.building, g.phase());
+            // Rev 4 addendum 7b: globalRegistry() stays permanently Closed after shutdown.
+            try std.testing.expect(g.isClosed());
             try std.testing.expectEqual(@as(usize, 0), g.opCount());
+            try std.testing.expect(!g.hasOp("race.op"));
+            try std.testing.expectError(qs.Error.Closed, ext.shutdownGlobalRegistry());
+            try std.testing.expectError(qs.Error.Closed, g.freeze());
+            try std.testing.expectError(qs.Error.Closed, g.registerOp(.{
+                .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+                .backends_mask = ext.QS_BACKEND_MASK_ALL,
+                .min_inputs = 0,
+                .max_inputs = 0,
+                .num_outputs = 0,
+                .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+                .name = "race.after_close",
+                .invoke = Race.opInvoke,
+            }));
+            var lbuf: [32]u8 = undefined;
+            var lcnt: usize = 0;
+            try std.testing.expectError(qs.Error.Closed, g.listOpNames(&lbuf, &lcnt));
+
+            // Explicit test-only reset between serialized rounds.
+            ext.resetGlobalRegistryForTest();
+            try std.testing.expect(!g.isClosed());
+            try std.testing.expectEqual(ext.RegistryPhase.building, g.phase());
         }
     }
 }

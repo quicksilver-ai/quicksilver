@@ -124,11 +124,14 @@ def init_backend(kind: BackendKind | int) -> None:
 
 
 def shutdown() -> None:
-    """Tear down the active runtime backend and deinit the global plugin registry.
+    """Tear down the active runtime backend and shut down the global plugin registry.
 
     Holds ``PluginRegistry._ops_lock`` across the native call and dict clear so a concurrent
-    ``register_op`` lands strictly after the clear (P19). Raises ``QuicksilverError`` while
+    ``register_op`` is serialized against shutdown (P19). Raises ``QuicksilverError`` while
     readers (for example a live ``invoke_op`` callback) are active without clearing the dict.
+    Once shutdown succeeds, the global registry remains permanently closed for the rest of
+    the process lifetime; subsequent registry calls and repeated ``shutdown()`` raise
+    ``QuicksilverError``.
     """
     with PluginRegistry._ops_lock:
         rc = int(get_lib().qs_ext_shutdown())

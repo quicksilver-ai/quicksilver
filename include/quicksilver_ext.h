@@ -58,7 +58,9 @@ typedef enum QsMathOrder {
 // Select active backend before first op (`QS_BACKEND_METAL`, `QS_BACKEND_CUDA`, `QS_BACKEND_HIP`, `QS_BACKEND_RDNA4_HSA`).
 int qs_ext_init_backend(int backend_kind);
 // Shut down the active backend, then shut down the global registry. Returns 0 on success; -1 while
-// readers are still live (the registry stays frozen and the call may be retried).
+// readers are still live (the registry stays frozen and the call may be retried) or if already
+// shut down. On success, the global registry stays permanently Closed; subsequent calls return
+// error / false.
 int qs_ext_shutdown(void);
 const char* qs_ext_last_error(void);
 
@@ -113,6 +115,11 @@ typedef struct QsPluginInfo {
 struct QsOpContext;
 struct QsHostApi;
 
+// Op teardown callback (`QsOpDesc.deinit`):
+// - Runs once per distinct non-null `userdata` across all registries when the last op referencing
+//   that `userdata` shuts down or rolls back (including ops registered with `deinit == NULL`).
+// - Registering a different non-null `deinit` for an already-held `userdata` is refused.
+// - Registering `deinit != NULL` with `userdata == NULL` is refused (`InvalidShape`).
 typedef int (*QsOpInvokeFn)(struct QsOpContext* ctx, void* userdata);
 typedef void (*QsOpDeinitFn)(void* userdata);
 

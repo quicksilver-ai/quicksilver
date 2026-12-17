@@ -66,7 +66,7 @@ export fn qs_ext_last_error() callconv(.c) [*:0]const u8 {
     const reg_err = ext.lastRegistryError();
     const s = ext.lastError();
     if (reg_err.len > 0) {
-        if (s.len > 0 and std.hash.Wyhash.hash(0, s) != ext.lastRegistryErrorBackendHash()) {
+        if (ext.lastErrorSeq() != ext.lastRegistryErrorBackendSeq() and s.len > 0) {
             ext.clearLastRegistryError();
             return @ptrCast(s.ptr);
         }
