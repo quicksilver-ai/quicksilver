@@ -152,7 +152,15 @@ theorem replayTrace_sound (trace : List TraceRecord) (st' : State)
   have hwf := replayTraceAux_preserves_wellFormed trace 0 State.init st' init_wellFormed h
   exact ⟨hwf, strictlyDecreasing_unique st'.emittedSignals hwf.signalsDecreasing, hwf.timelineBounded⟩
 
-/-! ### L3 Vertical Slice Traces (`docs/LEAN-EPIC.md`) -/
+/-! ### L3 Vertical Slice Traces (`docs/LEAN-EPIC.md`)
+
+The trace literals below and their `vertical_slice_*` theorems are pure unit
+tests of `replayTrace` on hand-written inputs. They are NOT the fixture check:
+the on-disk traces under `fixtures/scheduler-traces/` are parsed and replayed
+by `CheckSchedulerTraces.lean` (run by `test_scheduler_traces.sh`), so an edit
+to a fixture file fails that checker instead of passing against a stale
+literal here. Theorem names are kept unchanged because `Audit.lean` lists them
+until the gate switches to environment-derived obligations. -/
 
 /-- Corrected trace with two acquisitions before the first commit: slot 0 is
     explicitly aborted before slot 1 acquires and commits, followed by an
