@@ -6,7 +6,7 @@
 //!   - Static 256-byte-aligned bump scratch `Arena` (`mark` / `restore` / `reset`)
 //!   - Zero-allocation `ReplayGraph` with automatic `Encoder` capture & patchable I/O slots
 //!   - GPU timeline `Event` (`MTLSharedEvent` / `CUevent` / `hipEvent_t`) with external pointer bridge
-//!   - 16 KB zero-copy `WrapCache` (`wrapTensor`, `wrapReadOnlyInline`, draining `invalidateRange`)
+//!   - page-aligned zero-copy `WrapCache` (`wrapTensor`, `wrapReadOnlyInline`, draining `invalidateRange`)
 //!   - Multi-target `KernelBundle` (`.msl`, `.cuda_c`, `.hip_c`, `.hsaco`) & `PipelineCache`
 //!   - Deterministic fused LLM ops (`embedTakeTile`, row-invariant `q4G64Gemm`, `stridedSliceCopy`,
 //!     causal GQA `denseSdpa`, `fillAny`, `cast`, `sigmoid`, `tileBf16`, `copyStrided`)

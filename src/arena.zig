@@ -19,19 +19,21 @@ pub const ArenaMark = struct {
 
 pub const Arena = struct {
     buf: buffer.Buffer,
-    /// Effective page size used to round the backing capacity (invalid inputs fall back to host).
+    /// Page size used to round the backing capacity (from the device profile; 16 KiB legacy default).
     page_size: usize = types.APPLE_PAGE_SIZE,
     offset: usize = 0,
     high_water: usize = 0,
 
-    /// Allocate a scratch arena whose backing buffer is rounded up to the runtime host page size.
+    /// Legacy constructor: rounds capacity up to `types.APPLE_PAGE_SIZE` until the device profile
+    /// page size is threaded through.
     pub fn init(dev: device.Device, capacity_bytes: usize) Error!Arena {
-        return initWithPageSize(dev, capacity_bytes, types.hostPageSize());
+        return initWithPageSize(dev, capacity_bytes, types.APPLE_PAGE_SIZE, types.MIN_PAGE_SIZE);
     }
 
-    /// Allocate a scratch arena whose backing buffer is rounded up to `max(validPageSize(page_size), ARENA_ALIGN)`.
-    pub fn initWithPageSize(dev: device.Device, capacity_bytes: usize, page_size: usize) Error!Arena {
-        const ps = @max(types.validPageSize(page_size), ARENA_ALIGN);
+    /// Allocate a scratch arena whose backing buffer is rounded up to `max(page_size, ARENA_ALIGN)`.
+    /// `page_size` is validated fail-closed against `min_page_size` (`Error.InvalidShape`).
+    pub fn initWithPageSize(dev: device.Device, capacity_bytes: usize, page_size: usize, min_page_size: usize) Error!Arena {
+        const ps = @max(try types.validatePageSize(page_size, min_page_size), ARENA_ALIGN);
         const cap = types.alignUp(@max(capacity_bytes, ps), ps);
         const buf = try buffer.Buffer.alloc(dev, cap);
         return .{ .buf = buf, .page_size = ps };

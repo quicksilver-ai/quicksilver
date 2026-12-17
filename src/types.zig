@@ -7,21 +7,18 @@ pub const MAX_METAL_BUFFERS: u32 = 31;
 pub const MAX_INLINE_BYTES: usize = 4096;
 pub const APPLE_PAGE_SIZE: usize = 16384;
 pub const MIN_PAGE_SIZE: usize = 4096;
+pub const MAX_PAGE_SIZE: usize = 65536;
 
-/// Runtime host virtual-memory page size normalized to a power of two `>= MIN_PAGE_SIZE`
-/// (4 KiB on x86_64, 16 KiB on Apple Silicon, 64 KiB on some arm64 hosts).
-pub fn hostPageSize() usize {
-    const ps = std.heap.pageSize();
-    if (ps < MIN_PAGE_SIZE) return MIN_PAGE_SIZE;
-    if (!std.math.isPowerOfTwo(ps)) return std.math.floorPowerOfTwo(usize, ps);
-    return ps;
-}
-
-/// Returns `ps` when it is a valid power-of-two page size `>= MIN_PAGE_SIZE`,
-/// otherwise falls back to `hostPageSize()`.
-pub fn validPageSize(ps: usize) usize {
-    if (ps < MIN_PAGE_SIZE or !std.math.isPowerOfTwo(ps)) return hostPageSize();
-    return ps;
+/// Fail-closed page-size validation. `page_size` must be a power of two within
+/// `[MIN_PAGE_SIZE, MAX_PAGE_SIZE]` and at least `min_page_size` (the host/profile floor,
+/// clamped up to `MIN_PAGE_SIZE`). Invalid sizes return `Error.InvalidShape`; nothing is
+/// silently replaced. Page size is owned by device/profile data, never probed here.
+pub fn validatePageSize(page_size: usize, min_page_size: usize) Error!usize {
+    if (page_size < MIN_PAGE_SIZE or page_size > MAX_PAGE_SIZE) return Error.InvalidShape;
+    if (!std.math.isPowerOfTwo(page_size)) return Error.InvalidShape;
+    const floor = if (min_page_size < MIN_PAGE_SIZE) MIN_PAGE_SIZE else min_page_size;
+    if (page_size < floor) return Error.InvalidShape;
+    return page_size;
 }
 
 pub const Error = error{

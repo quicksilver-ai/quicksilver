@@ -83,7 +83,7 @@ pub const Buffer = struct {
     }
 
     /// Create a one-shot (non-cached) page-aligned zero-copy wrapper over an external host pointer,
-    /// using the runtime host page size (`types.hostPageSize()`).
+    /// using the legacy 16 KiB `APPLE_PAGE_SIZE` until device profile page size is threaded through.
     /// Lifetime contract: both `view.mtl_buf` (released via `Buffer.releaseRaw(dev.vt, view.mtl_buf)`)
     /// AND the underlying host pages `data_ptr[0..nbytes]` MUST remain alive until GPU completion
     /// (`cb.wait()` / `cb.commitAndWait()`) — especially for `unretained = true` command buffers which
@@ -94,17 +94,19 @@ pub const Buffer = struct {
         data_ptr: *const anyopaque,
         nbytes: usize,
     ) Error!WrappedView {
-        return wrapExternalNoCopyWithPageSize(dev, data_ptr, nbytes, types.hostPageSize());
+        return wrapExternalNoCopyWithPageSize(dev, data_ptr, nbytes, types.APPLE_PAGE_SIZE);
     }
 
-    /// Same as `wrapExternalNoCopy` with an explicit page size (4 KiB / 16 KiB / 64 KiB).
+    /// Same as `wrapExternalNoCopy` with an explicit, validated page size (4 KiB / 16 KiB / 64 KiB).
+    /// Invalid page sizes fail closed with `Error.InvalidShape`.
     pub fn wrapExternalNoCopyWithPageSize(
         dev: device.Device,
         data_ptr: *const anyopaque,
         nbytes: usize,
         page_size: usize,
     ) Error!WrappedView {
-        const bounds = WrapCache.computePageBoundsFor(@intFromPtr(data_ptr), nbytes, page_size);
+        const ps = try types.validatePageSize(page_size, types.MIN_PAGE_SIZE);
+        const bounds = WrapCache.computePageBoundsFor(@intFromPtr(data_ptr), nbytes, ps);
         const wrapped = try dev.vt.bufferWrapHostNoCopy(
             dev.raw,
             @ptrFromInt(bounds.base),
@@ -125,12 +127,16 @@ pub const WrappedView = struct {
 };
 
 /// Thread-safe zero-copy cache wrapping external unified-memory allocations (e.g., MLX weight tensors,
-/// KV pools, mmap safetensors tables) into page-aligned backend buffers (runtime host page size by
-/// default; 16 KiB on Apple Silicon).
+/// KV pools, mmap safetensors tables) into page-aligned backend buffers. Page size comes from the
+/// caller (device profile); the legacy no-argument constructors keep the 16 KiB constant.
 pub const WrapCache = struct {
     allocator: std.mem.Allocator,
     vt: *const hal.VTable,
+    /// Page size used to align no-copy wrap bounds (from the device profile; 16 KiB legacy default).
     page_size: usize = types.APPLE_PAGE_SIZE,
+    /// Host VM page granularity the profile reported. Used by weight chunking to reserve one wrap
+    /// page of slack when the host page is smaller than `page_size`.
+    host_page_size: usize = types.APPLE_PAGE_SIZE,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(WrapKey, *anyopaque) = .{},
 
@@ -138,22 +144,29 @@ pub const WrapCache = struct {
         return initWithVTable(allocator, hal.defaultVTable());
     }
 
+    /// Legacy constructor: keeps `types.APPLE_PAGE_SIZE` for both wrap and host page sizes until
+    /// the device profile page size is wired through.
     pub fn initWithVTable(allocator: std.mem.Allocator, vt: *const hal.VTable) WrapCache {
-        return initWithVTableAndPageSize(allocator, vt, types.hostPageSize());
+        return .{
+            .allocator = allocator,
+            .vt = vt,
+            .page_size = types.APPLE_PAGE_SIZE,
+            .host_page_size = types.APPLE_PAGE_SIZE,
+        };
     }
 
-    /// Initialize with an explicit page size; invalid values (non-power-of-two or `< 4096`)
-    /// fall back to `types.hostPageSize()`.
+    /// Initialize with explicit page sizes from profile data. Both must be powers of two in
+    /// `[MIN_PAGE_SIZE, MAX_PAGE_SIZE]` and `page_size >= host_page_size`; invalid values fail
+    /// closed with `Error.InvalidShape` (nothing is silently replaced).
     pub fn initWithVTableAndPageSize(
         allocator: std.mem.Allocator,
         vt: *const hal.VTable,
         page_size: usize,
-    ) WrapCache {
-        return .{
-            .allocator = allocator,
-            .vt = vt,
-            .page_size = types.validPageSize(page_size),
-        };
+        host_page_size: usize,
+    ) Error!WrapCache {
+        const host_ps = try types.validatePageSize(host_page_size, types.MIN_PAGE_SIZE);
+        const ps = try types.validatePageSize(page_size, host_ps);
+        return .{ .allocator = allocator, .vt = vt, .page_size = ps, .host_page_size = host_ps };
     }
 
     pub fn deinit(self: *WrapCache) void {
@@ -174,9 +187,9 @@ pub const WrapCache = struct {
         return computePageBoundsFor(ptr_addr, nbytes, types.APPLE_PAGE_SIZE);
     }
 
-    /// Page-aligned wrap bounds for an explicit page size (normalized via `types.validPageSize`).
+    /// Page-aligned wrap bounds for an explicit, already-validated page size.
     pub fn computePageBoundsFor(ptr_addr: usize, nbytes: usize, page_size: usize) PageBounds {
-        const ps = types.validPageSize(page_size);
+        const ps = page_size;
         const base = types.alignDown(ptr_addr, ps);
         const off = ptr_addr - base;
         const end = types.alignUp(ptr_addr + @max(nbytes, 1), ps);
