@@ -22,4 +22,3 @@ import QuicksilverProofs.SchedulerTrace
 import QuicksilverProofs.MathOrder
 
 import QuicksilverProofs.Quickpack
-import QuicksilverProofs.ObligationBindings

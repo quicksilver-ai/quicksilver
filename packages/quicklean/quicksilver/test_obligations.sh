@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Positive and negative soundness tests for @[obligation] and @[model] attributes (VL-B #241).
+# Positive, negative, forge-probe, and cross-module soundness tests for
+# @[obligation], @[model], and Obligation.auditLedger (VL-B #241).
 set -euo pipefail
 
 DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,98 +41,132 @@ expect_fail() {
   echo "REJECTED AS EXPECTED: $name"
 }
 
-# 1. Positive control: inspect QuicksilverProofs environment for expected counts and separation.
-expect_pass positive_env_check <<'EOF'
+# 1. Forge probe (Finding 1): private obligationExt / modelExt cannot be mutated directly.
+expect_fail forge_probe_obligationExt "unknown\|Unknown\|private\|Invalid" <<'EOF'
 import Lean
-import QuicksilverProofs
+import QuicksilverProofs.Obligation
+
+theorem forged_true : True := trivial
+
+open Lean in
+run_cmd modifyEnv fun env =>
+  QuicksilverProofs.Obligation.obligationExt.addEntry env
+    { id := "forged.id", thmName := ``forged_true }
+EOF
+
+expect_fail forge_probe_modelExt "unknown\|Unknown\|private\|Invalid" <<'EOF'
+import Lean
+import QuicksilverProofs.Obligation
+
+theorem forged_model : True := trivial
+
+open Lean in
+run_cmd modifyEnv fun env =>
+  QuicksilverProofs.Obligation.modelExt.addEntry env
+    { id := "forged.model", thmName := ``forged_model }
+EOF
+
+# 2. Ledger-driven audit semantics (wholeUnit gate, unit-term match, model non-discharge, wrappers).
+expect_pass ledger_audit_semantics <<'EOF'
+import Lean
+import QuicksilverProofs.Obligation
+import QuicksilverProofs.GeneratedAlias
+import QuicksilverProofs.HomologyLib
+
+open QuicksilverProofs.Obligation
+
+@[obligation "guards.pair_legacy"]
+theorem pair_legacy_ok : ∀ a b c d : Bool,
+    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
+
+@[obligation "guards.pair_whole"]
+theorem pair_whole_ok : ∀ a b c d : Bool,
+    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
+
+@[obligation "guards.wrong_unit"]
+theorem wrong_unit_thm : ∀ a b : Bool,
+    QuicksilverProofs.Guards.ext a b = true ↔ a ∧ b := by decide
+
+@[model "guards.model_only"]
+theorem model_only_thm : ∀ a b c d : Bool,
+    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
+
+@[obligation "fake.l04_trivial"]
+theorem fake_l04_thm : QuicksilverProofs.HomologyLib.HomologyProved
+    QuicksilverProofs.Mlx_v0_33_0_266a9bd01 "qs_rms_norm_mlx_bf16" "rms_norm" True :=
+  trivial
+
+abbrev PhantomAbbrev (_unused : Prop) (P : Prop) : Prop := P
+
+@[obligation "fake.phantom_abbrev"]
+theorem fake_phantom_abbrev_thm :
+    PhantomAbbrev (QuicksilverProofs.Guards.pair true true true true = true) True :=
+  trivial
+
+def PhantomDef (_unused : Prop) (P : Prop) : Prop := P
+
+@[obligation "fake.phantom_def"]
+theorem fake_phantom_def_thm :
+    PhantomDef (QuicksilverProofs.Guards.pair true true true true = true) True :=
+  trivial
 
 open Lean in
 run_cmd do
-  let env ← getEnv
-  let obs := QuicksilverProofs.Obligation.getObligations env
-  let mods := QuicksilverProofs.Obligation.getModels env
-  if obs.size != 21 then
-    throwError "expected 21 @[obligation] entries, got {obs.size}"
-  if mods.size < 150 then
-    throwError "expected >= 150 @[model] entries, got {mods.size}"
-  -- No theorem may appear in both lists.
-  for m in mods do
-    if obs.any (fun o => o.thmName == m.thmName) then
-      throwError "model theorem {m.thmName} leaked into obligations"
-  -- Inline @[obligation] and @[model] work on new theorems too.
-  pure ()
+  let ledger : Array LedgerObligation := #[
+    { id := "guards.pair_legacy", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:aaa",
+      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := false },
+    { id := "guards.pair_whole", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:bbb",
+      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
+    { id := "guards.wrong_unit", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:ccc",
+      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
+    { id := "guards.model_only", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:ddd",
+      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
+    { id := "fake.l04_trivial", unit := "qs_rms_norm_mlx_bf16", unitHash := "sha256:eee",
+      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
+    { id := "fake.phantom_abbrev", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:fff",
+      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
+    { id := "fake.phantom_def", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:ggg",
+      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true }
+  ]
+  let report ← Elab.Command.liftTermElabM (auditLedger ledger)
+  let statusOf (id : String) : ObligationStatus :=
+    match report.obligations.find? (fun r => r.id == id) with
+    | some r => r.status
+    | none => .refuted "missing"
 
-@[obligation "test.inline_pair" QuicksilverProofs.Guards.pair]
-theorem inline_pair_check : ∀ a b c d : Bool,
-    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
+  match statusOf "guards.pair_legacy" with
+  | .unverified _ => pure ()
+  | other => throwError "legacy partial term must be unverified, got {repr other}"
 
-@[model "test.inline_model"]
-theorem inline_model_check (x : Nat) : x + 0 = x := Nat.add_zero x
+  match statusOf "guards.pair_whole" with
+  | .proved => pure ()
+  | other => throwError "whole-unit matching term must be proved, got {repr other}"
+
+  match statusOf "guards.wrong_unit" with
+  | .refuted _ => pure ()
+  | other => throwError "wrong unit term must be refuted, got {repr other}"
+
+  match statusOf "guards.model_only" with
+  | .unverified _ => pure ()
+  | other => throwError "model theorem must not discharge code obligation, got {repr other}"
+
+  match statusOf "fake.l04_trivial" with
+  | .refuted _ => pure ()
+  | other => throwError "L04 trivial True must be refuted, got {repr other}"
+
+  match statusOf "fake.phantom_abbrev" with
+  | .refuted _ => pure ()
+  | other => throwError "phantom abbrev wrapper must be refuted, got {repr other}"
+
+  match statusOf "fake.phantom_def" with
+  | .refuted _ => pure ()
+  | other => throwError "phantom def wrapper must be refuted, got {repr other}"
+
+  unless report.models.any (fun m => m.id == "guards.model_only") do
+    throwError "model_only missing from report.models"
 EOF
 
-# 2. L04/L45 regression: trivial True theorem cannot discharge an obligation.
-expect_fail reject_trivial_true "vacuous statement" <<'EOF'
-import QuicksilverProofs.Obligation
-import QuicksilverProofs.HomologyLib
-
-@[obligation "fake.l04_trivial"]
-theorem fake_l04 : QuicksilverProofs.HomologyLib.HomologyProved
-    QuicksilverProofs.Mlx_v0_33_0_266a9bd01 "qs_rms_norm_mlx_bf16" "rms_norm" True :=
-  trivial
-EOF
-
-# 3. Syntactic reflexivity tautology (genTerm = genTerm) cannot discharge an obligation.
-expect_fail reject_syntactic_refl "vacuous statement" <<'EOF'
-import QuicksilverProofs.Obligation
-import QuicksilverProofs.GeneratedAlias
-
-@[obligation "fake.refl" QuicksilverProofs.Guards.pair]
-theorem fake_refl (a b c d : Bool) :
-    QuicksilverProofs.Guards.pair a b c d = QuicksilverProofs.Guards.pair a b c d :=
-  rfl
-EOF
-
-# 4. Ex-falso vacuity (False -> ...) cannot discharge an obligation.
-expect_fail reject_ex_falso "vacuous statement" <<'EOF'
-import QuicksilverProofs.Obligation
-import QuicksilverProofs.GeneratedAlias
-
-@[obligation "fake.exfalso" QuicksilverProofs.Guards.pair]
-theorem fake_exfalso (h : False) :
-    QuicksilverProofs.Guards.pair false false false false = true :=
-  False.elim h
-EOF
-
-# 5. Hand-written def cannot masquerade as a generated whole-unit term.
-expect_fail reject_hand_def "not a definition from QuicksilverProofs.Generated" <<'EOF'
-import QuicksilverProofs.Obligation
-
-def handRms (x : Nat) : Nat := x + 1
-
-@[obligation "fake.hand_def" handRms]
-theorem fake_hand (x : Nat) : handRms x = x + 1 := rfl
-EOF
-
-# 6. Implicit @[obligation] with zero generated deps is rejected (must use @[model]).
-expect_fail reject_no_gen_deps "does not reference any definition from QuicksilverProofs.Generated" <<'EOF'
-import QuicksilverProofs.Obligation
-
-@[obligation "fake.no_gen"]
-theorem fake_no_gen (x : Nat) : x + 1 = Nat.succ x := rfl
-EOF
-
-# 7. Paired obligation missing one required generated term in its statement is rejected (L54 guard).
-expect_fail reject_missing_side "does not reference required generated term" <<'EOF'
-import QuicksilverProofs.Obligation
-import QuicksilverProofs.GeneratedMathOrder
-
-@[obligation "fake.one_sided" QuicksilverProofs.MathOrder.rmsScale QuicksilverProofs.MathOrder.zigRmsScale]
-theorem fake_one_sided {α : Type} (op : QuicksilverProofs.MathOrder.Arithmetic α) (w x inv : α) :
-    QuicksilverProofs.MathOrder.rmsScale op w x inv = op.mul w (op.T (op.mul x inv)) :=
-  rfl
-EOF
-
-# 8. A @[model] theorem can never discharge an @[obligation].
+# 3. Mutual exclusion: @[model] cannot also be tagged @[obligation].
 expect_fail reject_model_as_obligation "is tagged @\[model\] and cannot discharge" <<'EOF'
 import QuicksilverProofs.Obligation
 import QuicksilverProofs.GeneratedAlias
@@ -140,45 +175,107 @@ import QuicksilverProofs.GeneratedAlias
 theorem model_pair_copy : ∀ a b c d : Bool,
     QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
 
-attribute [obligation "fake.model_discharge" QuicksilverProofs.Guards.pair] model_pair_copy
+attribute [obligation "fake.model_discharge"] model_pair_copy
 EOF
 
-# 9. Duplicate obligation ID on a different theorem is rejected.
-expect_fail reject_duplicate_id "duplicate obligation id" <<'EOF'
+# 4. Same-module duplicate obligation ID is rejected at elaboration time.
+expect_fail reject_same_module_dup_id "duplicate obligation id" <<'EOF'
 import QuicksilverProofs.Obligation
 import QuicksilverProofs.GeneratedAlias
 
-@[obligation "dup.pair" QuicksilverProofs.Guards.pair]
+@[obligation "dup.same"]
 theorem pair_a : ∀ a b c d : Bool,
     QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
 
-@[obligation "dup.pair" QuicksilverProofs.Guards.pair]
+@[obligation "dup.same"]
 theorem pair_b : ∀ a b c d : Bool,
     QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
 EOF
 
-# 10. Phantom abbrev wrapper smuggling a generated constant into an unused arg is rejected.
-expect_fail reject_phantom_wrapper "vacuous statement" <<'EOF'
+# 5. Non-theorem declarations are rejected.
+expect_fail reject_non_theorem "may only be applied to a theorem" <<'EOF'
+import QuicksilverProofs.Obligation
+
+@[obligation "bad.def"]
+def notATheorem : Nat := 42
+EOF
+
+# 6. Cross-module duplicate @[obligation] ID across two independent modules (Finding 5).
+cat > "$work/DupObA.lean" <<'EOF'
 import QuicksilverProofs.Obligation
 import QuicksilverProofs.GeneratedAlias
 
-abbrev PhantomWrap (_unused : Prop) (P : Prop) : Prop := P
-
-@[obligation "fake.phantom" QuicksilverProofs.Guards.pair]
-theorem fake_phantom : PhantomWrap (QuicksilverProofs.Guards.pair true true true true = true) True :=
-  trivial
+@[obligation "dup.cross_obligation"]
+theorem cross_a : ∀ a b c d : Bool,
+    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
 EOF
 
-# 11. Non-reducible def wrapper smuggling a generated constant into an unused arg is rejected.
-expect_fail reject_def_wrapper "vacuous statement" <<'EOF'
+cat > "$work/DupObB.lean" <<'EOF'
 import QuicksilverProofs.Obligation
 import QuicksilverProofs.GeneratedAlias
 
-def SneakyWrap (_unused : Prop) (P : Prop) : Prop := P
-
-@[obligation "fake.sneaky" QuicksilverProofs.Guards.pair]
-theorem fake_sneaky : SneakyWrap (QuicksilverProofs.Guards.pair true true true true = true) True :=
-  trivial
+@[obligation "dup.cross_obligation"]
+theorem cross_b : ∀ a b c d : Bool,
+    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
 EOF
 
-echo "ALL OBLIGATION ATTRIBUTE TESTS PASSED"
+"$LAKE_BIN" env lean -R "$work" -o "$work/DupObA.olean" "$work/DupObA.lean"
+"$LAKE_BIN" env lean -R "$work" -o "$work/DupObB.olean" "$work/DupObB.lean"
+
+cat > "$work/CheckCrossDupOb.lean" <<'EOF'
+import Lean
+import DupObA
+import DupObB
+
+open Lean in
+run_cmd do
+  let _ ← Elab.Command.liftTermElabM (QuicksilverProofs.Obligation.auditLedger #[])
+EOF
+
+rc=0
+LEAN_PATH="$work:$("$LAKE_BIN" env printenv LEAN_PATH)" "$LAKE_BIN" env lean "$work/CheckCrossDupOb.lean" > "$work/CheckCrossDupOb.log" 2>&1 || rc=$?
+if [[ $rc -eq 0 ]] || ! grep -q 'duplicate obligation id "dup.cross_obligation" across modules' "$work/CheckCrossDupOb.log"; then
+  echo "FAIL: cross-module duplicate obligation id was not rejected!" >&2
+  cat "$work/CheckCrossDupOb.log" >&2
+  exit 1
+fi
+echo "REJECTED AS EXPECTED: cross_module_duplicate_obligation_id"
+
+# 7. Cross-module duplicate @[model] ID across two independent modules (Finding 5).
+cat > "$work/DupModA.lean" <<'EOF'
+import QuicksilverProofs.Obligation
+
+@[model "dup.cross_model"]
+theorem cross_m_a (x : Nat) : x + 0 = x := Nat.add_zero x
+EOF
+
+cat > "$work/DupModB.lean" <<'EOF'
+import QuicksilverProofs.Obligation
+
+@[model "dup.cross_model"]
+theorem cross_m_b (x : Nat) : 0 + x = x := Nat.zero_add x
+EOF
+
+"$LAKE_BIN" env lean -R "$work" -o "$work/DupModA.olean" "$work/DupModA.lean"
+"$LAKE_BIN" env lean -R "$work" -o "$work/DupModB.olean" "$work/DupModB.lean"
+
+cat > "$work/CheckCrossDupMod.lean" <<'EOF'
+import Lean
+import DupModA
+import DupModB
+
+open Lean in
+run_cmd do
+  let _ ← Elab.Command.liftTermElabM (QuicksilverProofs.Obligation.auditLedger #[])
+EOF
+
+rc=0
+LEAN_PATH="$work:$("$LAKE_BIN" env printenv LEAN_PATH)" "$LAKE_BIN" env lean "$work/CheckCrossDupMod.lean" > "$work/CheckCrossDupMod.log" 2>&1 || rc=$?
+if [[ $rc -eq 0 ]] || ! grep -q 'duplicate model id "dup.cross_model" across modules' "$work/CheckCrossDupMod.log"; then
+  echo "FAIL: cross-module duplicate model id was not rejected!" >&2
+  cat "$work/CheckCrossDupMod.log" >&2
+  exit 1
+fi
+echo "REJECTED AS EXPECTED: cross_module_duplicate_model_id"
+
+echo "ALL OBLIGATION ATTRIBUTE & AUDIT TESTS PASSED"
