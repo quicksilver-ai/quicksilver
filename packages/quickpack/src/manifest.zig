@@ -1573,6 +1573,20 @@ pub fn validDigest(value: []const u8) bool {
     return true;
 }
 
+pub fn isFullCommitSha(value: []const u8) bool {
+    if (value.len != 40) return false;
+    for (value) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+pub fn validContentPin(value: []const u8) bool {
+    if (validDigest(value)) return true;
+    if (std.mem.startsWith(u8, value, TREE_DIGEST_PREFIX)) {
+        return validDigest(value[TREE_DIGEST_PREFIX.len..]);
+    }
+    return false;
+}
+
 pub fn parseTreeDigest(raw: []const u8) error{ UnsupportedDigestAlgorithm, InvalidLockfile }!TreeDigest {
     if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
         const algo = raw[0..colon];

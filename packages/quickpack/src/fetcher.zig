@@ -47,6 +47,7 @@ pub const FetchError = error{
     PatchFailed,
     CommandFailed,
     HashMismatch,
+    UnpinnedDependency,
     UnsupportedArchive,
     UnsupportedEndpoint,
     ArchiveTooLarge,
@@ -1077,6 +1078,44 @@ pub fn installDep(
 /// Installs one dependency into `<store_root>/<kind>/<name>` with optional lockfile pinning / update controls.
 /// Enforces path/argument safety, containment + paranoid security scan, and verifies `dep.sha256`
 /// BEFORE executing any build command or wiring plugins.
+/// Enforces that every non-path dependency has an explicit immutable pin before fetching or building (R24).
+pub fn requireContentPin(dep: *const manifest.DepSpec) FetchError!void {
+    switch (dep.source) {
+        .path => return,
+        .url => {
+            const expected = dep.sha256 orelse "";
+            if (!manifest.validDigest(expected)) {
+                std.debug.print("qpk: direct download '{s}' requires a 64-digit publisher SHA-256 via --sha256 or #sha256=\n", .{dep.name});
+                return FetchError.HashMismatch;
+            }
+        },
+        .hf => {
+            if (dep.sha256) |s| {
+                if (!manifest.validContentPin(s)) {
+                    std.debug.print("qpk: Hugging Face dependency '{s}' has invalid sha256 '{s}' (expected 64-digit SHA-256)\n", .{ dep.name, s });
+                    return FetchError.HashMismatch;
+                }
+                return;
+            }
+            if (dep.rev) |r| {
+                if (manifest.isFullCommitSha(r)) return;
+                std.debug.print("qpk: Hugging Face dependency '{s}' uses floating rev '{s}' without sha256; pin a 40-character commit rev or 64-digit sha256\n", .{ dep.name, r });
+                return FetchError.UnpinnedDependency;
+            }
+            std.debug.print("qpk: Hugging Face dependency '{s}' has no commit rev or sha256; pin a 40-character commit rev or 64-digit sha256\n", .{dep.name});
+            return FetchError.UnpinnedDependency;
+        },
+        .github, .git => {
+            if (dep.sha256) |s| {
+                if (!manifest.validContentPin(s)) {
+                    std.debug.print("qpk: git dependency '{s}' has invalid sha256 '{s}' (expected 64-digit SHA-256)\n", .{ dep.name, s });
+                    return FetchError.HashMismatch;
+                }
+            }
+        },
+    }
+}
+
 pub fn installDepWithOptions(
     allocator: Allocator,
     io: std.Io,
@@ -1099,6 +1138,8 @@ pub fn installDepWithOptions(
             }
         }
     }
+    try requireContentPin(dep);
+
     const cwd = std.Io.Dir.cwd();
     const store_root = std.mem.trimEnd(u8, options.store_root, "/");
     if (store_root.len == 0) return FetchError.IoFailed;
@@ -1393,9 +1434,26 @@ pub fn installDepWithOptions(
                 if (auth_hdr) |ah| try dl_args.appendSlice(allocator, &.{ "-H", ah });
                 try dl_args.appendSlice(allocator, &.{ "--", dl_url });
                 try runCmd(io, dl_args.items, .inherit);
+
+                if (item.object.get("lfs")) |lfs_val| {
+                    if (lfs_val == .object) {
+                        if (lfs_val.object.get("oid")) |oid_val| {
+                            if (oid_val == .string and manifest.validDigest(oid_val.string)) {
+                                const got_file = try sha256File(allocator, out_path);
+                                if (!std.ascii.eqlIgnoreCase(oid_val.string, &got_file)) {
+                                    std.debug.print("qpk: Hugging Face LFS SHA-256 mismatch for '{s}' ({s}): expected {s}, got {s}\n", .{ dep.name, rel_dest, oid_val.string, got_file });
+                                    return FetchError.HashMismatch;
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if (dep.subdir != null and matched_files == 0) {
-                return FetchError.SubdirNotFound;
+            if (matched_files == 0) {
+                return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
+            }
+            if (manifest.isFullCommitSha(rev)) {
+                resolved_commit = try allocator.dupe(u8, rev);
             }
             if (dep.subdir) |sd| {
                 try runParanoidScan(allocator, install_rel, dep.name);

@@ -1591,10 +1591,10 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         try runtime_mod.useVersion(allocator, io, args[1]);
         return;
     }
-    if (std.mem.eql(u8, sub, "install") or std.mem.eql(u8, sub, "update")) {
-        var approved = false;
+    if (std.mem.eql(u8, sub, "approve")) {
         var ver: []const u8 = "main";
         var repo: []const u8 = manifest.DEFAULT_QS_REPO;
+        var commit_sha: ?[]const u8 = null;
         var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
         defer if (m_opt) |*m| m.deinit();
         if (m_opt) |m| {
@@ -1605,25 +1605,76 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         }
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--repo") and i + 1 < args.len) {
+            if (std.mem.eql(u8, args[i], "--repo")) {
+                if (i + 1 >= args.len) return error.InvalidArgs;
                 i += 1;
                 repo = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--repo=")) {
+                repo = args[i]["--repo=".len..];
+            } else if (std.mem.eql(u8, args[i], "--commit")) {
+                if (i + 1 >= args.len) return error.InvalidArgs;
+                i += 1;
+                commit_sha = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--commit=")) {
+                commit_sha = args[i]["--commit=".len..];
+            } else if (args[i].len > 0 and args[i][0] == '-') {
+                return error.InvalidArgs;
+            } else {
+                ver = args[i];
+            }
+        }
+        const sha = commit_sha orelse {
+            std.debug.print("qpk runtime approve: --commit <40-char-sha> is required\n", .{});
+            return error.InvalidCommitPin;
+        };
+        try runtime_mod.approveVersion(allocator, io, ver, repo, sha);
+        return;
+    }
+    if (std.mem.eql(u8, sub, "install") or std.mem.eql(u8, sub, "update")) {
+        var approved = false;
+        var ver: []const u8 = "main";
+        var repo: []const u8 = manifest.DEFAULT_QS_REPO;
+        var expected_commit: ?[]const u8 = null;
+        var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
+        defer if (m_opt) |*m| m.deinit();
+        if (m_opt) |m| {
+            if (m.toolchain) |tc| {
+                ver = tc.quicksilver;
+                repo = tc.repo;
+            }
+        }
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--repo")) {
+                if (i + 1 >= args.len) return error.InvalidArgs;
+                i += 1;
+                repo = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--repo=")) {
+                repo = args[i]["--repo=".len..];
+            } else if (std.mem.eql(u8, args[i], "--commit")) {
+                if (i + 1 >= args.len) return error.InvalidArgs;
+                i += 1;
+                expected_commit = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--commit=")) {
+                expected_commit = args[i]["--commit=".len..];
             } else if (std.mem.eql(u8, args[i], "--allow-builds")) {
                 approved = true;
+            } else if (args[i].len > 0 and args[i][0] == '-') {
+                return error.InvalidArgs;
             } else {
                 ver = args[i];
             }
         }
         if (!approved) {
-            std.debug.print("Runtime compilation requires --allow-builds after source review.\n", .{});
+            std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});
             return error.BuildApprovalRequired;
         }
-        const installed_dir = try runtime_mod.installVersion(allocator, io, ver, repo);
+        const installed_dir = try runtime_mod.installVersion(allocator, io, ver, repo, expected_commit);
         allocator.free(installed_dir);
         try runtime_mod.useVersion(allocator, io, ver);
         return;
     }
-    std.debug.print("qpk runtime: unknown subcommand '{s}' (expected install|use|update|list|which|rollback)\n", .{sub});
+    std.debug.print("qpk runtime: unknown subcommand '{s}' (expected approve|install|use|update|list|which|rollback)\n", .{sub});
     return error.InvalidArgs;
 }
 
@@ -1704,8 +1755,11 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "update")) {
         if (rest.len > 0 and std.mem.eql(u8, rest[0], "quicksilver")) {
-            if (rest.len != 2 or !std.mem.eql(u8, rest[1], "--allow-builds")) return error.BuildApprovalRequired;
-            try cmdRuntime(gpa, io, &.{"update", "--allow-builds"});
+            const forwarded = try gpa.alloc([]const u8, rest.len);
+            defer gpa.free(forwarded);
+            forwarded[0] = "update";
+            @memcpy(forwarded[1..], rest[1..]);
+            try cmdRuntime(gpa, io, forwarded);
             return;
         }
         try cmdInstallWithMode(gpa, io, init.environ_map, rest, true);

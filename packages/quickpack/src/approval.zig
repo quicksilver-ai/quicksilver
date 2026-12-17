@@ -47,6 +47,21 @@ pub fn digest(project: []const u8, name: []const u8, command: []const u8, source
     return std.fmt.bytesToHex(raw, .lower);
 }
 
+/// Computes a machine-local permit token binding a Quicksilver runtime build to an exact
+/// 40-character commit SHA, repository URL, target version label, and active toolchain PATH.
+pub fn runtimeDigest(repo_url: []const u8, version: []const u8, commit_sha: []const u8) [64]u8 {
+    var lower_commit: [40]u8 = undefined;
+    const n = @min(commit_sha.len, lower_commit.len);
+    for (0..n) |i| lower_commit[i] = std.ascii.toLower(commit_sha[i]);
+    var hash = Sha.init(.{});
+    for ([_][]const u8{ "qpk-runtime-v1", buildPath(), repo_url, version, lower_commit[0..n] }) |v| {
+        field(&hash, v);
+    }
+    var raw: [32]u8 = undefined;
+    hash.final(&raw);
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
 pub fn check(a: Allocator, io: std.Io, token: [64]u8, grant: bool) !void {
     const home = try @import("runtime.zig").quickpackHome(a);
     defer a.free(home);

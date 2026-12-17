@@ -3281,6 +3281,177 @@ test "quickpack.activation: reader lease shares project, pins store across relea
     try std.testing.expectEqual(@as(usize, 1), state.recovered);
 }
 
+test "quickpack.fetcher: R24 requires immutable commit or sha256 pins for non-path deps" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const commit40 = "0123456789abcdef0123456789abcdef01234567";
+    const sha64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // 1. Unpinned hf dep (no rev, no sha256) fails closed BEFORE fetching.
+    {
+        var m = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\  license: MIT
+            \\weights:
+            \\  unpinned:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\
+        );
+        defer m.deinit();
+        try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(&m.deps.items[0]));
+        try std.testing.expectError(
+            fetcher.FetchError.UnpinnedDependency,
+            fetcher.installDepWithOptions(alloc, io, &m.deps.items[0], "metal", .{}),
+        );
+    }
+
+    // 2. Floating hf rev (`main`) without sha256 fails closed.
+    {
+        var m = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\weights:
+            \\  floating:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    rev: main
+            \\
+        );
+        defer m.deinit();
+        try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(&m.deps.items[0]));
+    }
+
+    // 3. Invalid hf sha256 fails with HashMismatch.
+    {
+        var m = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\weights:
+            \\  bad_sha:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    sha256: deadbeef
+            \\
+        );
+        defer m.deinit();
+        try std.testing.expectError(fetcher.FetchError.HashMismatch, fetcher.requireContentPin(&m.deps.items[0]));
+    }
+
+    // 4. Pinned hf deps (40-hex commit SHA, 64-hex sha256, or sha256-tree-v2) pass pin check.
+    {
+        const pinned_yaml = try std.fmt.allocPrint(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\weights:
+            \\  by_commit:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    rev: {s}
+            \\  by_sha:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    sha256: {s}
+            \\  by_tree_sha:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    sha256: {s}{s}
+            \\
+        , .{ commit40, sha64, manifest.TREE_DIGEST_PREFIX, sha64 });
+        defer alloc.free(pinned_yaml);
+        var m = try manifest.Manifest.parseFromYaml(alloc, pinned_yaml);
+        defer m.deinit();
+        for (m.deps.items) |*d| try fetcher.requireContentPin(d);
+    }
+
+    // 5. Direct url without sha256 and git with malformed sha256 fail closed with HashMismatch.
+    {
+        var m = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\libs:
+            \\  unpinned_url:
+            \\    source: url
+            \\    url: https://example.invalid/a.tar.gz
+            \\  bad_git_sha:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    rev: main
+            \\    sha256: not-a-sha
+            \\
+        );
+        defer m.deinit();
+        for (m.deps.items) |*d| {
+            try std.testing.expectError(fetcher.FetchError.HashMismatch, fetcher.requireContentPin(d));
+        }
+    }
+
+    // 6. GitHub deps with SemVer version, exact tag, 40-hex commit, or local path pass pin check.
+    {
+        const ok_yaml = try std.fmt.allocPrint(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\libs:
+            \\  by_ver:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    version: "^1.0.0"
+            \\  by_tag:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    tag: v1.0.0
+            \\  by_commit:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    rev: {s}
+            \\  local_pkg:
+            \\    source: path
+            \\    path: packages/local
+            \\
+        , .{commit40});
+        defer alloc.free(ok_yaml);
+        var m = try manifest.Manifest.parseFromYaml(alloc, ok_yaml);
+        defer m.deinit();
+        for (m.deps.items) |*d| try fetcher.requireContentPin(d);
+    }
+}
+
+test "quickpack.approval: R26 runtimeDigest binds commit SHA, repo, and version" {
+    const approval = @import("approval.zig");
+    const commit_a = "1111111111111111111111111111111111111111";
+    const commit_a_upper = "1111111111111111111111111111111111111111";
+    const commit_b = "2222222222222222222222222222222222222222";
+    const commit_hex_lo = "abcdef0123456789abcdef0123456789abcdef01";
+    const commit_hex_hi = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+
+    try std.testing.expect(manifest.isFullCommitSha(commit_a));
+    try std.testing.expect(manifest.isFullCommitSha(commit_hex_hi));
+    try std.testing.expect(!manifest.isFullCommitSha("main"));
+    try std.testing.expect(!manifest.isFullCommitSha("111111111111111111111111111111111111111"));
+    try std.testing.expect(!manifest.isFullCommitSha("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+
+    const tok_a = approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_a);
+    const tok_a2 = approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_a_upper);
+    const tok_b = approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_b);
+    const tok_repo = approval.runtimeDigest("https://github.com/other/quicksilver.git", "main", commit_a);
+    const tok_ver = approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "latest", commit_a);
+    const tok_lo = approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_hex_lo);
+    const tok_hi = approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_hex_hi);
+
+    try std.testing.expectEqualStrings(&tok_a, &tok_a2);
+    try std.testing.expectEqualStrings(&tok_lo, &tok_hi);
+    try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_b));
+    try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_repo));
+    try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_ver));
+}
+
 test {
     std.testing.refAllDecls(yaml);
     std.testing.refAllDecls(scanner);
