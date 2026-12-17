@@ -363,6 +363,15 @@ pub inline fn alignUp(val: usize, alignment: usize) usize {
     return (val + alignment - 1) & ~(alignment - 1);
 }
 
+/// Overflow-checked `alignUp`. Returns `null` when `alignment` is not a positive power of two
+/// or when rounding `val` up to `alignment` would overflow `usize`.
+pub inline fn alignUpChecked(val: usize, alignment: usize) ?usize {
+    if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return null;
+    const sum = @addWithOverflow(val, alignment - 1);
+    if (sum[1] != 0) return null;
+    return sum[0] & ~(alignment - 1);
+}
+
 pub inline fn alignDown(val: usize, alignment: usize) usize {
     return val & ~(alignment - 1);
 }
