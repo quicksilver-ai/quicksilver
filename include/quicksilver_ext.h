@@ -57,7 +57,7 @@ typedef enum QsMathOrder {
 
 // Select active backend before first op (`QS_BACKEND_METAL`, `QS_BACKEND_CUDA`, `QS_BACKEND_HIP`, `QS_BACKEND_RDNA4_HSA`).
 int qs_ext_init_backend(int backend_kind);
-// Shut down the active backend, then deinit the global registry. Returns 0 on success; -1 while
+// Shut down the active backend, then shut down the global registry. Returns 0 on success; -1 while
 // readers are still live (the registry stays frozen and the call may be retried).
 int qs_ext_shutdown(void);
 const char* qs_ext_last_error(void);
@@ -156,7 +156,10 @@ typedef struct QsOpContext {
 } QsOpContext;
 
 // Entry symbols implemented by external `.dylib` / `.so` plugins loaded via `qs_ext_load_plugin`.
-// Note: `host` is call-scoped; copy `*host` by value if the plugin needs to retain it after init.
+// `host->registry` points to the registry itself (valid until the registry is destroyed; forever
+// for the global registry). Plugins may copy `*host` by value and call it after `init` under
+// normal phase rules (calls after `shutdown` return error / false); plugins must not call `*host`
+// after their `qs_plugin_shutdown` returns.
 typedef int (*QsPluginInitFn)(const QsHostApi* host, QsPluginInfo* out_info);
 typedef void (*QsPluginShutdownFn)(void);
 

@@ -735,6 +735,10 @@ pub fn isBackendLibFilename(name: []const u8, suffix: []const u8) bool {
     return backendKindForLibFilename(name, suffix) != null;
 }
 
+fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
 fn scanBackendDir(dir_path: []const u8) usize {
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -744,11 +748,33 @@ fn scanBackendDir(dir_path: []const u8) usize {
     const dir = std.c.opendir(@ptrCast(&path_buf)) orelse return 0;
     defer _ = std.c.closedir(dir);
 
-    var count: usize = 0;
+    const allocator = std.heap.c_allocator;
+    var names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+
     while (std.c.readdir(dir)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
-        const expected_kind = backendKindForLibFilename(name, suffix) orelse continue;
+        if (!isBackendLibFilename(name, suffix)) continue;
         if (dir_path.len + 1 + name.len >= path_buf.len) continue;
+        const dup = allocator.dupe(u8, name) catch {
+            std.log.warn("backend discovery out of memory while scanning '{s}'", .{dir_path});
+            break;
+        };
+        names.append(allocator, dup) catch {
+            allocator.free(dup);
+            std.log.warn("backend discovery out of memory while scanning '{s}'", .{dir_path});
+            break;
+        };
+    }
+
+    std.mem.sort([]u8, names.items, {}, lessThanBackendName);
+
+    var count: usize = 0;
+    for (names.items) |name| {
+        const expected_kind = backendKindForLibFilename(name, suffix) orelse continue;
         @memcpy(path_buf[0..dir_path.len], dir_path);
         path_buf[dir_path.len] = '/';
         @memcpy(path_buf[dir_path.len + 1 .. dir_path.len + 1 + name.len], name);
@@ -758,7 +784,11 @@ fn scanBackendDir(dir_path: []const u8) usize {
             _ = loaded_kind;
             count += 1;
         } else |err| {
-            recordLoadFailure(expected_kind, full_z, err);
+            if (err == Error.AlreadyLoaded) {
+                std.log.warn("backend discovery skipped '{s}': {t}", .{ full_z, err });
+            } else {
+                recordLoadFailure(expected_kind, full_z, err);
+            }
         }
     }
     return count;

@@ -269,7 +269,7 @@ class PluginRegistry:
     """Interface to the global Quicksilver dynamic plugin and custom-op registry."""
 
     _ops_lock: threading.Lock = threading.Lock()
-    _registered_ops: dict[str, OpDesc] = {}
+    _registered_ops: dict[bytes, OpDesc] = {}
 
     @classmethod
     def load_plugin(cls, path: str | os.PathLike[str]) -> None:
@@ -379,9 +379,10 @@ class PluginRegistry:
         return int(get_lib().qs_ext_op_count())
 
     @classmethod
-    def has_op(cls, name: str) -> bool:
+    def has_op(cls, name: str | bytes) -> bool:
         """Return True if a custom op named ``name`` is registered."""
-        return bool(get_lib().qs_ext_has_op(name.encode("utf-8")))
+        raw_name = bytes(name) if isinstance(name, (bytes, bytearray)) else name.encode("utf-8")
+        return bool(get_lib().qs_ext_has_op(raw_name))
 
     @classmethod
     def list_ops(cls) -> list[str]:
@@ -433,20 +434,21 @@ class PluginRegistry:
                 "Python custom ops must register with deinit=None; PluginRegistry owns callback lifetime"
             )
         raw_name = desc.name
-        op_name = raw_name.decode("utf-8", errors="replace") if raw_name else None
+        op_key = bytes(raw_name) if raw_name is not None else None
         with cls._ops_lock:
             rc = int(get_lib().qs_ext_register_op(ctypes.byref(desc)))
             if rc != 0:
                 detail = last_error()
                 suffix = f": {detail}" if detail else ""
                 raise QuicksilverError(f"Failed to register op (rc={rc}){suffix}")
-            if op_name is not None:
-                cls._registered_ops[op_name] = desc
+            if op_key is not None:
+                cls._registered_ops[op_key] = desc
 
     @classmethod
-    def invoke_op(cls, name: str, ctx: OpContext) -> None:
+    def invoke_op(cls, name: str | bytes, ctx: OpContext) -> None:
         """Invoke a registered custom op by name."""
-        rc = int(get_lib().qs_ext_invoke_op(name.encode("utf-8"), ctypes.byref(ctx)))
+        raw_name = bytes(name) if isinstance(name, (bytes, bytearray)) else name.encode("utf-8")
+        rc = int(get_lib().qs_ext_invoke_op(raw_name, ctypes.byref(ctx)))
         if rc != 0:
             detail = last_error()
             suffix = f": {detail}" if detail else ""

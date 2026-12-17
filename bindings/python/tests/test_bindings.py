@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import os
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -109,7 +113,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             abi_version=qs.QS_PLUGIN_ABI_VERSION,
             backend_kind=int(qs.BackendKind.METAL),
         )
-        # While building, invoke is refused; freeze commits the registry for invocation.
         with self.assertRaises(qs.QuicksilverError):
             reg.invoke_op("py.test.noop", ctx)
         self.assertEqual(invoked["count"], 0)
@@ -119,10 +122,8 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         self.assertEqual(invoked["count"], 1)
         self.assertEqual(invoked["backend_kind"], int(qs.BackendKind.METAL))
 
-        # After freeze, registration is refused.
         with self.assertRaises(qs.QuicksilverError):
             reg.register_op(desc)
-        # An op name cannot be overridden: flag bit (1 << 3) is forbidden.
         override_desc = qs.OpDesc(
             abi_version=qs.QS_PLUGIN_ABI_VERSION,
             backends_mask=qs.QS_BACKEND_MASK_ALL,
@@ -183,7 +184,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
 
         _register_ephemeral()
         gc.collect()
-        self.assertIn("py.test.gc_safe", qs.PluginRegistry._registered_ops)
+        self.assertIn(b"py.test.gc_safe", qs.PluginRegistry._registered_ops)
 
         qs.PluginRegistry.freeze()
         ctx = qs.OpContext(
@@ -195,11 +196,11 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
 
         # A successful shutdown frees the registry and clears the retained descriptors.
         qs.shutdown()
-        self.assertNotIn("py.test.gc_safe", qs.PluginRegistry._registered_ops)
+        self.assertNotIn(b"py.test.gc_safe", qs.PluginRegistry._registered_ops)
 
         # The registry is back in building, so a fresh registration succeeds again.
         _register_ephemeral()
-        self.assertIn("py.test.gc_safe", qs.PluginRegistry._registered_ops)
+        self.assertIn(b"py.test.gc_safe", qs.PluginRegistry._registered_ops)
         qs.shutdown()
         self.assertEqual(qs.PluginRegistry._registered_ops, {})
 
@@ -214,7 +215,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                 result["raised"] = True
                 result["detail"] = str(exc)
             with qs.PluginRegistry._ops_lock:
-                result["ops_intact"] = "py.test.reentrant_shutdown" in qs.PluginRegistry._registered_ops
+                result["ops_intact"] = b"py.test.reentrant_shutdown" in qs.PluginRegistry._registered_ops
             return 0
 
         desc = qs.OpDesc(
@@ -238,7 +239,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
 
         self.assertTrue(result["raised"], result["detail"])
         self.assertTrue(result["ops_intact"])
-        self.assertIn("py.test.reentrant_shutdown", qs.PluginRegistry._registered_ops)
+        self.assertIn(b"py.test.reentrant_shutdown", qs.PluginRegistry._registered_ops)
 
         # Once the invocation returned, no reader pins the registry and shutdown succeeds.
         qs.shutdown()
@@ -378,7 +379,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             surviving = qs.PluginRegistry.list_ops()
             with qs.PluginRegistry._ops_lock:
                 retained = set(qs.PluginRegistry._registered_ops.keys())
-            self.assertEqual(set(surviving), retained)
+            self.assertEqual({s.encode("utf-8") for s in surviving}, retained)
 
             qs.PluginRegistry.freeze()
             ctx = qs.OpContext(
@@ -391,6 +392,212 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
 
             qs.shutdown()
             self.assertEqual(qs.PluginRegistry._registered_ops, {})
+
+    def test_register_op_racing_shutdown_deterministic(self) -> None:
+        @qs.OpInvokeFn
+        def _seed_invoke(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
+            return 0
+
+        seed_desc = qs.OpDesc(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backends_mask=qs.QS_BACKEND_MASK_ALL,
+            min_inputs=0,
+            max_inputs=1,
+            num_outputs=0,
+            flags=qs.QS_OP_FLAG_DETERMINISTIC,
+            name=b"py.test.det_seed",
+            userdata=None,
+            invoke=_seed_invoke,
+        )
+        qs.PluginRegistry.register_op(seed_desc)
+
+        real_get_lib = qs.get_lib
+        real_lib = real_get_lib()
+        native_shutdown_done = threading.Event()
+        allow_shutdown_return = threading.Event()
+        reg_started = threading.Event()
+        reg_finished = threading.Event()
+        invoked = {"n": 0}
+        errors: list[BaseException] = []
+
+        class _HookLib:
+            def __getattr__(self, item: str) -> object:
+                return getattr(real_lib, item)
+
+            def qs_ext_shutdown(self) -> int:
+                rc = int(real_lib.qs_ext_shutdown())
+                native_shutdown_done.set()
+                allow_shutdown_return.wait(timeout=5.0)
+                return rc
+
+        hook_lib = _HookLib()
+        qs.get_lib = lambda: hook_lib  # type: ignore[assignment]
+        try:
+            def _do_shutdown() -> None:
+                try:
+                    qs.shutdown()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _do_register() -> None:
+                try:
+                    @qs.OpInvokeFn
+                    def _surv_cb(
+                        _ctx_ptr: ctypes.POINTER(qs.OpContext),
+                        _userdata: int,
+                    ) -> int:
+                        invoked["n"] += 1
+                        return 0
+
+                    desc = qs.OpDesc(
+                        abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                        backends_mask=qs.QS_BACKEND_MASK_ALL,
+                        min_inputs=0,
+                        max_inputs=1,
+                        num_outputs=0,
+                        flags=qs.QS_OP_FLAG_DETERMINISTIC,
+                        name=b"py.test.det_survivor",
+                        userdata=None,
+                        invoke=_surv_cb,
+                    )
+                    reg_started.set()
+                    qs.PluginRegistry.register_op(desc)
+                    reg_finished.set()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t_shut = threading.Thread(target=_do_shutdown)
+            t_reg = threading.Thread(target=_do_register)
+            t_shut.start()
+            self.assertTrue(native_shutdown_done.wait(timeout=5.0))
+
+            t_reg.start()
+            self.assertTrue(reg_started.wait(timeout=5.0))
+            # With `_ops_lock` held across both `shutdown()` and `register_op()`, the registrar
+            # must stay blocked until `shutdown()` finishes clearing `_registered_ops`.
+            self.assertFalse(reg_finished.wait(timeout=0.03))
+
+            allow_shutdown_return.set()
+            t_shut.join(timeout=5.0)
+            t_reg.join(timeout=5.0)
+        finally:
+            allow_shutdown_return.set()
+            qs.get_lib = real_get_lib  # type: ignore[assignment]
+
+        self.assertEqual(errors, [])
+        self.assertTrue(reg_finished.is_set())
+        gc.collect()
+        self.assertEqual(qs.PluginRegistry.list_ops(), ["py.test.det_survivor"])
+        self.assertIn(b"py.test.det_survivor", qs.PluginRegistry._registered_ops)
+
+        qs.PluginRegistry.freeze()
+        ctx = qs.OpContext(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backend_kind=int(qs.BackendKind.METAL),
+        )
+        qs.PluginRegistry.invoke_op("py.test.det_survivor", ctx)
+        self.assertEqual(invoked["n"], 1)
+
+    def test_python_register_op_distinct_non_utf8_bytes_retained(self) -> None:
+        calls = {"ff": 0, "fe": 0}
+
+        def _register_pair() -> None:
+            @qs.OpInvokeFn
+            def _cb_ff(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
+                calls["ff"] += 1
+                return 0
+
+            @qs.OpInvokeFn
+            def _cb_fe(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
+                calls["fe"] += 1
+                return 0
+
+            for raw_name, cb in ((b"py.probe.\xff", _cb_ff), (b"py.probe.\xfe", _cb_fe)):
+                desc = qs.OpDesc(
+                    abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                    backends_mask=qs.QS_BACKEND_MASK_ALL,
+                    min_inputs=0,
+                    max_inputs=1,
+                    num_outputs=0,
+                    flags=qs.QS_OP_FLAG_DETERMINISTIC,
+                    name=raw_name,
+                    userdata=None,
+                    invoke=cb,
+                )
+                qs.PluginRegistry.register_op(desc)
+
+        _register_pair()
+        gc.collect()
+        self.assertEqual(qs.PluginRegistry.op_count(), 2)
+        self.assertEqual(len(qs.PluginRegistry._registered_ops), 2)
+        self.assertIn(b"py.probe.\xff", qs.PluginRegistry._registered_ops)
+        self.assertIn(b"py.probe.\xfe", qs.PluginRegistry._registered_ops)
+
+        qs.PluginRegistry.freeze()
+        ctx = qs.OpContext(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backend_kind=int(qs.BackendKind.METAL),
+        )
+        qs.PluginRegistry.invoke_op(b"py.probe.\xff", ctx)
+        qs.PluginRegistry.invoke_op(b"py.probe.\xfe", ctx)
+        self.assertEqual(calls, {"ff": 1, "fe": 1})
+
+    def test_list_ops_returns_error_on_closed_during_shutdown(self) -> None:
+        suffix = ".dylib" if sys.platform == "darwin" else ".so"
+        include_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..", "include")
+        )
+        c_src = """
+#include <stddef.h>
+#include "quicksilver_ext.h"
+typedef int (*ListOpsFn)(char*, size_t, size_t*, size_t*);
+static ListOpsFn g_list_fn = NULL;
+static int g_closed_rc = 99;
+void qs_set_list_fn(ListOpsFn fn) { g_list_fn = fn; g_closed_rc = 99; }
+int qs_closed_list_rc(void) { return g_closed_rc; }
+int qs_plugin_init(const QsHostApi* host, QsPluginInfo* info) {
+    (void)host;
+    info->abi_version = QS_PLUGIN_ABI_VERSION;
+    info->name = "closed_list_probe";
+    return 0;
+}
+void qs_plugin_shutdown(void) {
+    if (g_list_fn) {
+        size_t cnt = 0, req = 0;
+        g_closed_rc = g_list_fn(NULL, 0, &cnt, &req);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_path = os.path.join(tmpdir, "closed_list_probe.c")
+            out_path = os.path.join(tmpdir, f"libclosed_list_probe{suffix}")
+            with open(src_path, "w", encoding="utf-8") as fh:
+                fh.write(c_src)
+            subprocess.run(
+                ["cc", "-shared", "-fPIC", "-O2", f"-I{include_dir}", src_path, "-o", out_path],
+                check=True,
+                capture_output=True,
+            )
+
+            plug = ctypes.CDLL(out_path)
+            plug.qs_set_list_fn.argtypes = [ctypes.c_void_p]
+            plug.qs_set_list_fn.restype = None
+            plug.qs_closed_list_rc.argtypes = []
+            plug.qs_closed_list_rc.restype = ctypes.c_int
+
+            list_fn_addr = ctypes.cast(qs.get_lib().qs_ext_list_ops, ctypes.c_void_p).value
+            plug.qs_set_list_fn(list_fn_addr)
+
+            qs.PluginRegistry.load_plugin(out_path)
+            qs.PluginRegistry.freeze()
+            qs.shutdown()
+
+            self.assertEqual(int(plug.qs_closed_list_rc()), -1)
+
+    def test_null_arg_registry_call_sets_error(self) -> None:
+        rc = int(qs.get_lib().qs_ext_register_op(None))
+        self.assertEqual(rc, -1)
+        self.assertIn("null descriptor", qs.last_error())
 
     def test_python_register_op_rejects_deinit_callback(self) -> None:
         @qs.OpInvokeFn

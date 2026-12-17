@@ -152,8 +152,31 @@ if re.search(r"\bpub\s+fn\s+(?:enterReader|leaveReader|enterFrozenReader)\b", co
     errors.append(f"{reg_path}: enterReader/leaveReader/enterFrozenReader must remain private")
 
 backend_code = strip_comments(backend_reg_path.read_text(encoding="utf-8"))
-if "Error.AlreadyLoaded" not in backend_code:
-    errors.append(f"{backend_reg_path}: missing write-once `Error.AlreadyLoaded` guard on g_c_vtables")
+backend_fns: dict[str, tuple[int, str]] = {}
+for m in fn_header_re.finditer(backend_code):
+    fn_name = m.group(1)
+    brace_pos = backend_code.find("{", m.end())
+    if brace_pos == -1:
+        continue
+    depth = 0
+    end_pos = brace_pos
+    for idx in range(brace_pos, len(backend_code)):
+        ch = backend_code[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_pos = idx + 1
+                break
+    backend_fns[fn_name] = (backend_code[: m.start()].count("\n") + 1, backend_code[brace_pos:end_pos])
+
+if "loadBackendPlugin" not in backend_fns:
+    errors.append(f"{backend_reg_path}: missing `fn loadBackendPlugin`")
+else:
+    lb_line, lb_body = backend_fns["loadBackendPlugin"]
+    if "Error.AlreadyLoaded" not in lb_body:
+        errors.append(f"{backend_reg_path}:{lb_line}: loadBackendPlugin missing write-once `Error.AlreadyLoaded` guard on g_c_vtables")
 
 if errors:
     for e in errors:

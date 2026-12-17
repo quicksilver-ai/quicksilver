@@ -30,6 +30,7 @@ extern "c" fn dlclose(handle: ?*anyopaque) c_int;
 
 const RTLD_NOW: c_int = 0x2;
 const RTLD_LOCAL: c_int = if (builtin.os.tag == .macos) 0x4 else 0x0;
+const RTLD_NOLOAD: c_int = if (builtin.os.tag == .macos) 0x10 else 0x4;
 
 fn dylibSuffix() []const u8 {
     return if (builtin.os.tag == .macos) ".dylib" else ".so";
@@ -427,6 +428,331 @@ test "registry_lifecycle: P21 rollback of failed load does not free userdata hel
     try std.testing.expectEqual(@as(usize, 1), shared.deinit_calls);
 }
 
+test "registry_lifecycle: Rev 4 P21 null-userdata distinct deinits and no-deinit borrower holds" {
+    const allocator = std.testing.allocator;
+
+    const NullUd = struct {
+        var d1_calls: usize = 0;
+        var d2_calls: usize = 0;
+        fn d1(_: ?*anyopaque) callconv(.c) void {
+            d1_calls += 1;
+        }
+        fn d2(_: ?*anyopaque) callconv(.c) void {
+            d2_calls += 1;
+        }
+        fn invoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+    NullUd.d1_calls = 0;
+    NullUd.d2_calls = 0;
+
+    // 1. Two distinct deinit functions with null userdata must NOT collide on key 0,
+    //    while two ops sharing the same (d1, null) run d1 once.
+    {
+        const r = try ext.Registry.create(allocator);
+        defer r.deinit();
+        try r.registerOp(.{
+            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+            .backends_mask = ext.QS_BACKEND_MASK_ALL,
+            .min_inputs = 0,
+            .max_inputs = 0,
+            .num_outputs = 0,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+            .name = "nullud.a1",
+            .userdata = null,
+            .invoke = NullUd.invoke,
+            .deinit = NullUd.d1,
+        });
+        try r.registerOp(.{
+            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+            .backends_mask = ext.QS_BACKEND_MASK_ALL,
+            .min_inputs = 0,
+            .max_inputs = 0,
+            .num_outputs = 0,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+            .name = "nullud.a2",
+            .userdata = null,
+            .invoke = NullUd.invoke,
+            .deinit = NullUd.d1,
+        });
+        try r.registerOp(.{
+            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+            .backends_mask = ext.QS_BACKEND_MASK_ALL,
+            .min_inputs = 0,
+            .max_inputs = 0,
+            .num_outputs = 0,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+            .name = "nullud.b",
+            .userdata = null,
+            .invoke = NullUd.invoke,
+            .deinit = NullUd.d2,
+        });
+        try r.shutdown();
+        try std.testing.expectEqual(@as(usize, 1), NullUd.d1_calls);
+        try std.testing.expectEqual(@as(usize, 1), NullUd.d2_calls);
+    }
+
+    // 2. Rev 4 P21: (D, U) in reg1 + (null, U) borrower in reg2.
+    //    reg1.shutdown() MUST NOT run D(U) while reg2 still holds U; reg2.shutdown() runs D(U) once.
+    const SharedState = struct {
+        deinit_calls: usize = 0,
+        invoke_calls: usize = 0,
+        fn deinitFn(ud: ?*anyopaque) callconv(.c) void {
+            const s: *@This() = @ptrCast(@alignCast(ud.?));
+            s.deinit_calls += 1;
+        }
+        fn invokeFn(_: *ext.QsOpContext, ud: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(ud.?));
+            s.invoke_calls += 1;
+            return 0;
+        }
+    };
+
+    // Order A: (D, &x) registered first, (null, &x) registered second; owner shuts down first.
+    {
+        var x: SharedState = .{};
+        const r1 = try ext.Registry.create(allocator);
+        defer r1.deinit();
+        const r2 = try ext.Registry.create(allocator);
+        defer r2.deinit();
+
+        try r1.registerOp(.{
+            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+            .backends_mask = ext.QS_BACKEND_MASK_ALL,
+            .min_inputs = 0,
+            .max_inputs = 0,
+            .num_outputs = 0,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+            .name = "borrow.owner",
+            .userdata = @ptrCast(&x),
+            .invoke = SharedState.invokeFn,
+            .deinit = SharedState.deinitFn,
+        });
+        try r2.registerOp(.{
+            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+            .backends_mask = ext.QS_BACKEND_MASK_ALL,
+            .min_inputs = 0,
+            .max_inputs = 0,
+            .num_outputs = 0,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+            .name = "borrow.reader",
+            .userdata = @ptrCast(&x),
+            .invoke = SharedState.invokeFn,
+            .deinit = null,
+        });
+        try r2.freeze();
+
+        try r1.shutdown();
+        try std.testing.expectEqual(@as(usize, 0), x.deinit_calls);
+
+        var ctx: ext.QsOpContext = .{ .abi_version = ext.QS_PLUGIN_ABI_VERSION, .backend_kind = 0 };
+        try r2.invokeOp("borrow.reader", &ctx);
+        try std.testing.expectEqual(@as(usize, 1), x.invoke_calls);
+
+        try r2.shutdown();
+        try std.testing.expectEqual(@as(usize, 1), x.deinit_calls);
+    }
+
+    // Order B: (null, &y) registered first, (D, &y) registered second; D's registry shuts down first.
+    {
+        var y: SharedState = .{};
+        const r1 = try ext.Registry.create(allocator);
+        defer r1.deinit();
+        const r2 = try ext.Registry.create(allocator);
+        defer r2.deinit();
+
+        try r1.registerOp(.{
+            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+            .backends_mask = ext.QS_BACKEND_MASK_ALL,
+            .min_inputs = 0,
+            .max_inputs = 0,
+            .num_outputs = 0,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+            .name = "borrow_rev.reader",
+            .userdata = @ptrCast(&y),
+            .invoke = SharedState.invokeFn,
+            .deinit = null,
+        });
+        try r2.registerOp(.{
+            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+            .backends_mask = ext.QS_BACKEND_MASK_ALL,
+            .min_inputs = 0,
+            .max_inputs = 0,
+            .num_outputs = 0,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+            .name = "borrow_rev.owner",
+            .userdata = @ptrCast(&y),
+            .invoke = SharedState.invokeFn,
+            .deinit = SharedState.deinitFn,
+        });
+
+        try r2.shutdown();
+        try std.testing.expectEqual(@as(usize, 0), y.deinit_calls);
+        try r1.shutdown();
+        try std.testing.expectEqual(@as(usize, 1), y.deinit_calls);
+    }
+
+    // Order C: failed plugin load registers (D, &z) while survivor holds (null, &z); rollback must
+    // not run D(&z) until survivor shuts down.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        defer allocator.free(root);
+
+        const fail_src =
+            \\#include <stddef.h>
+            \\#include "quicksilver_ext.h"
+            \\static QsOpDeinitFn g_dfn = NULL;
+            \\static void* g_ud = NULL;
+            \\void qs_set_borrow_fail(QsOpDeinitFn fn, void* ud) { g_dfn = fn; g_ud = ud; }
+            \\static int inv(QsOpContext* c, void* u) { (void)c; (void)u; return 0; }
+            \\int qs_plugin_init(const QsHostApi* host, QsPluginInfo* info) {
+            \\    QsOpDesc d = {0};
+            \\    d.abi_version = QS_PLUGIN_ABI_VERSION;
+            \\    d.backends_mask = QS_BACKEND_MASK_ALL;
+            \\    d.flags = QS_OP_FLAG_DETERMINISTIC;
+            \\    d.name = "borrow_fail.op";
+            \\    d.userdata = g_ud;
+            \\    d.invoke = inv;
+            \\    d.deinit = g_dfn;
+            \\    if (host->register_op(host->registry, &d) != 0) return -2;
+            \\    info->abi_version = QS_PLUGIN_ABI_VERSION;
+            \\    return -1;
+            \\}
+        ;
+        const fail_path = try compileSharedC(allocator, &tmp, root, "fake_borrow_fail_p21", fail_src);
+        defer allocator.free(fail_path);
+
+        var z: SharedState = .{};
+        const r_surv = try ext.Registry.create(allocator);
+        defer r_surv.deinit();
+        const r_load = try ext.Registry.create(allocator);
+        defer r_load.deinit();
+
+        try r_surv.registerOp(.{
+            .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+            .backends_mask = ext.QS_BACKEND_MASK_ALL,
+            .min_inputs = 0,
+            .max_inputs = 0,
+            .num_outputs = 0,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+            .name = "borrow_fail.survivor_no_deinit",
+            .userdata = @ptrCast(&z),
+            .invoke = SharedState.invokeFn,
+            .deinit = null,
+        });
+
+        const h = dlopen(fail_path.ptr, RTLD_NOW | RTLD_LOCAL).?;
+        const SetFn = *const fn (ext.plugin_registry.QsOpDeinitFn, ?*anyopaque) callconv(.c) void;
+        const setBorrow: SetFn = @ptrCast(@alignCast(dlsym(h, "qs_set_borrow_fail").?));
+        setBorrow(SharedState.deinitFn, @ptrCast(&z));
+
+        try std.testing.expectError(qs.Error.PluginOpFailed, r_load.loadPlugin(fail_path));
+        try std.testing.expectEqual(@as(usize, 0), z.deinit_calls);
+
+        try r_load.shutdown();
+        try std.testing.expectEqual(@as(usize, 0), z.deinit_calls);
+
+        try r_surv.shutdown();
+        try std.testing.expectEqual(@as(usize, 1), z.deinit_calls);
+    }
+}
+
+test "registry_lifecycle: Rev 4 saved *host survives init return, stack overwrite, freeze, and shutdown" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+
+    const saved_host_src =
+        \\#include <stddef.h>
+        \\#include <stdbool.h>
+        \\#include "quicksilver_ext.h"
+        \\static QsHostApi g_saved_host;
+        \\static int g_invokes = 0;
+        \\static int saved_invoke(QsOpContext* ctx, void* ud) {
+        \\    (void)ctx; (void)ud;
+        \\    g_invokes += 1;
+        \\    return 0;
+        \\}
+        \\int qs_plugin_init(const QsHostApi* host, QsPluginInfo* info) {
+        \\    g_saved_host = *host;
+        \\    QsOpDesc d = {0};
+        \\    d.abi_version = QS_PLUGIN_ABI_VERSION;
+        \\    d.backends_mask = QS_BACKEND_MASK_ALL;
+        \\    d.flags = QS_OP_FLAG_DETERMINISTIC;
+        \\    d.name = "saved_host.op";
+        \\    d.invoke = saved_invoke;
+        \\    if (host->register_op(host->registry, &d) != 0) return -1;
+        \\    info->abi_version = QS_PLUGIN_ABI_VERSION;
+        \\    info->name = "saved_host_plugin";
+        \\    return 0;
+        \\}
+        \\bool qs_saved_has(const char* name) {
+        \\    return g_saved_host.has_op(g_saved_host.registry, name);
+        \\}
+        \\int qs_saved_invoke(void) {
+        \\    QsOpContext ctx = {0};
+        \\    ctx.abi_version = QS_PLUGIN_ABI_VERSION;
+        \\    ctx.backend_kind = 0;
+        \\    return g_saved_host.invoke_op(g_saved_host.registry, "saved_host.op", &ctx);
+        \\}
+        \\int qs_saved_register_late(void) {
+        \\    QsOpDesc d = {0};
+        \\    d.abi_version = QS_PLUGIN_ABI_VERSION;
+        \\    d.backends_mask = QS_BACKEND_MASK_ALL;
+        \\    d.flags = QS_OP_FLAG_DETERMINISTIC;
+        \\    d.name = "saved_host.late";
+        \\    d.invoke = saved_invoke;
+        \\    return g_saved_host.register_op(g_saved_host.registry, &d);
+        \\}
+        \\int qs_saved_invoke_count(void) { return g_invokes; }
+    ;
+
+    const saved_path = try compileSharedC(allocator, &tmp, root, "fake_saved_host_plugin", saved_host_src);
+    defer allocator.free(saved_path);
+
+    const reg = try ext.Registry.create(allocator);
+    defer reg.deinit();
+
+    try reg.loadPlugin(saved_path);
+
+    // Explicitly clobber the current stack region below our frame so any dangling pointer to
+    // `loadPluginLocked`'s stack frame would immediately corrupt or crash.
+    const StackClobber = struct {
+        noinline fn overwrite() u8 {
+            var junk: [16384]u8 = @splat(0xCC);
+            std.mem.doNotOptimizeAway(&junk);
+            return junk[junk.len - 1];
+        }
+    };
+    _ = StackClobber.overwrite();
+
+    const h = dlopen(saved_path.ptr, RTLD_NOW | RTLD_LOCAL).?;
+    const savedHas: *const fn ([*:0]const u8) callconv(.c) bool = @ptrCast(@alignCast(dlsym(h, "qs_saved_has").?));
+    const savedInvoke: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(dlsym(h, "qs_saved_invoke").?));
+    const savedRegLate: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(dlsym(h, "qs_saved_register_late").?));
+    const savedCount: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(dlsym(h, "qs_saved_invoke_count").?));
+
+    // After init returns (still building): has_op works, invoke_op fails (NotFrozen).
+    try std.testing.expect(savedHas("saved_host.op"));
+    try std.testing.expectEqual(@as(c_int, -1), savedInvoke());
+
+    // After freeze: invoke_op runs through saved *host; register_op fails (Frozen).
+    try reg.freeze();
+    try std.testing.expectEqual(@as(c_int, 0), savedInvoke());
+    try std.testing.expectEqual(@as(c_int, 1), savedCount());
+    try std.testing.expectEqual(@as(c_int, -1), savedRegLate());
+
+    // After shutdown (before deinit): saved *host safely sees Closed (has_op == false, invoke == -1).
+    try reg.shutdown();
+    try std.testing.expect(!savedHas("saved_host.op"));
+    try std.testing.expectEqual(@as(c_int, -1), savedInvoke());
+}
+
 test "registry_lifecycle: P29 listOpNames copies bytes into caller buffer, returns Closed after shutdown" {
     const Dummy = struct {
         fn invoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
@@ -684,8 +1010,8 @@ test "registry_lifecycle: fake plugin dylib counters, init host callbacks, dedup
     try std.testing.expectEqual(@as(c_int, 0), getGood().deinit_calls);
     try std.testing.expectEqual(@as(c_int, 0), getGood().shutdown_calls);
 
-    // Duplicate load into the same registry is refused and error names the plugin path.
-    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.loadPlugin(good_path));
+    // Duplicate load into the same registry is refused with AlreadyLoaded and names the plugin path.
+    try std.testing.expectError(qs.Error.AlreadyLoaded, reg.loadPlugin(good_path));
     try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "fake_good_plugin") != null);
 
     // Loading the same plugin image into a second registry while reg owns it returns WrongRegistry
@@ -714,7 +1040,7 @@ test "registry_lifecycle: fake plugin dylib counters, init host callbacks, dedup
     try std.testing.expectEqual(@as(c_int, 1), getGood().shutdown_calls);
 }
 
-test "registry_lifecycle: Rev 3 plugin init reentrancy (same reg register ok, freeze/nested load Loading, other WrongRegistry)" {
+test "registry_lifecycle: Rev 4 plugin init reentrancy (same reg register ok, freeze/nested load Loading, exempt cross-reg WrongRegistry)" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -732,16 +1058,24 @@ test "registry_lifecycle: Rev 3 plugin init reentrancy (same reg register ok, fr
         \\static NestedLoadFn g_nested_load = NULL;
         \\static void* g_own_reg = NULL;
         \\static void* g_other_reg = NULL;
+        \\static const QsHostApi* g_other_host = NULL;
+        \\static QsOpInvokeFn g_exempt_invoke = NULL;
         \\static int g_own_rc = -99;
-        \\static int g_other_rc = -99;
+        \\static int g_other_direct_rc = -99;
+        \\static int g_other_host_rc = -99;
         \\static int g_freeze_rc = -99;
         \\static int g_nested_rc = -99;
-        \\void qs_test_wire_reentrant(HookFn rfn, FreezeFn ffn, NestedLoadFn nfn, void* own, void* other) {
+        \\void qs_test_wire_reentrant(
+        \\    HookFn rfn, FreezeFn ffn, NestedLoadFn nfn,
+        \\    void* own, void* other, const QsHostApi* other_host, QsOpInvokeFn exempt_inv
+        \\) {
         \\    g_direct_reg = rfn; g_freeze = ffn; g_nested_load = nfn;
         \\    g_own_reg = own; g_other_reg = other;
+        \\    g_other_host = other_host; g_exempt_invoke = exempt_inv;
         \\}
-        \\void qs_test_reentrant_results(int* own, int* other, int* frz, int* nst) {
-        \\    *own = g_own_rc; *other = g_other_rc; *frz = g_freeze_rc; *nst = g_nested_rc;
+        \\void qs_test_reentrant_results(int* own, int* other_direct, int* other_host, int* frz, int* nst) {
+        \\    *own = g_own_rc; *other_direct = g_other_direct_rc;
+        \\    *other_host = g_other_host_rc; *frz = g_freeze_rc; *nst = g_nested_rc;
         \\}
         \\static int inv(QsOpContext* ctx, void* ud) { (void)ctx; (void)ud; return 0; }
         \\int qs_plugin_init(const QsHostApi* host, QsPluginInfo* info) {
@@ -754,12 +1088,17 @@ test "registry_lifecycle: Rev 3 plugin init reentrancy (same reg register ok, fr
         \\    d.invoke = inv;
         \\    // 1. Direct registerOp on the loading registry routes through tls_load (no build_mu deadlock).
         \\    g_own_rc = g_direct_reg(g_own_reg, &d);
-        \\    // 2. Direct registerOp on a DIFFERENT registry returns WrongRegistry.
-        \\    d.name = "reent.other_reg";
-        \\    g_other_rc = g_direct_reg(g_other_reg, &d);
-        \\    // 3. freeze() on the loading registry returns Loading.
+        \\    // 2. Direct registerOp on a DIFFERENT registry using an EXEMPT host function pointer
+        \\    //    isolates the tls_load cross-registry check (image claim cannot fire on exempt code).
+        \\    d.name = "reent.other_reg_direct";
+        \\    d.invoke = g_exempt_invoke;
+        \\    g_other_direct_rc = g_direct_reg(g_other_reg, &d);
+        \\    // 3. host->register_op targeting a DIFFERENT registry using an EXEMPT host function pointer.
+        \\    d.name = "reent.other_reg_host";
+        \\    g_other_host_rc = g_other_host->register_op(g_other_host->registry, &d);
+        \\    // 4. freeze() on the loading registry returns Loading.
         \\    g_freeze_rc = g_freeze(g_own_reg);
-        \\    // 4. Nested loadPlugin on the loading registry returns Loading.
+        \\    // 5. Nested loadPlugin on the loading registry returns Loading.
         \\    g_nested_rc = g_nested_load(g_own_reg);
         \\    info->abi_version = QS_PLUGIN_ABI_VERSION;
         \\    info->name = "reentrant_plugin";
@@ -771,6 +1110,9 @@ test "registry_lifecycle: Rev 3 plugin init reentrancy (same reg register ok, fr
     defer allocator.free(reent_path);
 
     const Bridge = struct {
+        fn exemptInvoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
         fn directRegister(reg_raw: ?*anyopaque, desc: ?*const ext.QsOpDesc) callconv(.c) c_int {
             const r: *ext.Registry = @ptrCast(@alignCast(reg_raw.?));
             if (r.registerOp(desc.?.*)) |_| return 0 else |err| return switch (err) {
@@ -799,34 +1141,53 @@ test "registry_lifecycle: Rev 3 plugin init reentrancy (same reg register ok, fr
         reg_other.shutdown() catch unreachable;
         reg_other.deinit();
     }
+    const other_host = reg_other.hostApi();
 
     const h = dlopen(reent_path.ptr, RTLD_NOW | RTLD_LOCAL).?;
     const HookFn = *const fn (?*anyopaque, ?*const ext.QsOpDesc) callconv(.c) c_int;
     const FreezeFn = *const fn (?*anyopaque) callconv(.c) c_int;
     const NestedFn = *const fn (?*anyopaque) callconv(.c) c_int;
-    const wire: *const fn (HookFn, FreezeFn, NestedFn, ?*anyopaque, ?*anyopaque) callconv(.c) void =
-        @ptrCast(@alignCast(dlsym(h, "qs_test_wire_reentrant").?));
-    const results: *const fn (*c_int, *c_int, *c_int, *c_int) callconv(.c) void =
+    const wire: *const fn (
+        HookFn,
+        FreezeFn,
+        NestedFn,
+        ?*anyopaque,
+        ?*anyopaque,
+        *const ext.QsHostApi,
+        ext.plugin_registry.QsOpInvokeFn,
+    ) callconv(.c) void = @ptrCast(@alignCast(dlsym(h, "qs_test_wire_reentrant").?));
+    const results: *const fn (*c_int, *c_int, *c_int, *c_int, *c_int) callconv(.c) void =
         @ptrCast(@alignCast(dlsym(h, "qs_test_reentrant_results").?));
 
-    wire(Bridge.directRegister, Bridge.directFreeze, Bridge.directNestedLoad, @ptrCast(reg_own), @ptrCast(reg_other));
+    wire(
+        Bridge.directRegister,
+        Bridge.directFreeze,
+        Bridge.directNestedLoad,
+        @ptrCast(reg_own),
+        @ptrCast(reg_other),
+        &other_host,
+        Bridge.exemptInvoke,
+    );
     try reg_own.loadPlugin(reent_path);
 
     var own_rc: c_int = 0;
-    var other_rc: c_int = 0;
+    var other_direct_rc: c_int = 0;
+    var other_host_rc: c_int = 0;
     var freeze_rc: c_int = 0;
     var nested_rc: c_int = 0;
-    results(&own_rc, &other_rc, &freeze_rc, &nested_rc);
+    results(&own_rc, &other_direct_rc, &other_host_rc, &freeze_rc, &nested_rc);
 
     try std.testing.expectEqual(@as(c_int, 0), own_rc);
-    try std.testing.expectEqual(@as(c_int, 101), other_rc); // WrongRegistry
+    try std.testing.expectEqual(@as(c_int, 101), other_direct_rc); // WrongRegistry via tls_load
+    try std.testing.expectEqual(@as(c_int, -1), other_host_rc); // WrongRegistry via host->register_op
     try std.testing.expectEqual(@as(c_int, 102), freeze_rc); // Loading
     try std.testing.expectEqual(@as(c_int, 102), nested_rc); // Loading
     try std.testing.expect(reg_own.hasOp("reent.via_direct_api"));
-    try std.testing.expect(!reg_other.hasOp("reent.other_reg"));
+    try std.testing.expect(!reg_other.hasOp("reent.other_reg_direct"));
+    try std.testing.expect(!reg_other.hasOp("reent.other_reg_host"));
 }
 
-test "registry_lifecycle: Rev 3 exclusive image claim at registration and P03 RTLD_NOLOAD survives host dlclose" {
+test "registry_lifecycle: Rev 4 exclusive image claim at registration and P03 RTLD_NOLOAD survives host dlclose" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -885,10 +1246,24 @@ test "registry_lifecycle: Rev 3 exclusive image claim at registration and P03 RT
         .invoke = invoke_fn,
     });
 
-    // reg_b cannot loadPlugin OR registerOp from the same image while reg_a owns it.
-    try std.testing.expectError(qs.Error.WrongRegistry, reg_b.loadPlugin(foreign_path));
-    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "fake_foreign_claim") != null);
+    // P03: Host closes its own dlopen handle BEFORE any registry ever calls dlopen(foreign_path).
+    // If reg_a did not take an RTLD_NOLOAD reference, the image unmaps here and the RTLD_NOLOAD
+    // probe below returns null!
+    try std.testing.expectEqual(@as(c_int, 0), dlclose(h));
+    const still_mapped = dlopen(foreign_path.ptr, RTLD_NOLOAD | RTLD_LOCAL);
+    try std.testing.expect(still_mapped != null);
+    _ = dlclose(still_mapped.?);
 
+    // Code remains mapped and invocable through reg_a after host dlclose.
+    try reg_a.freeze();
+    var ctx: ext.QsOpContext = .{
+        .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+        .backend_kind = 0,
+    };
+    try reg_a.invokeOp("foreign.direct_op", &ctx);
+    try std.testing.expectEqual(@as(c_int, 1), get_calls());
+
+    // reg_b cannot registerOp OR loadPlugin from the same image while reg_a owns it.
     try std.testing.expectError(qs.Error.WrongRegistry, reg_b.registerOp(.{
         .abi_version = ext.QS_PLUGIN_ABI_VERSION,
         .backends_mask = ext.QS_BACKEND_MASK_ALL,
@@ -898,16 +1273,8 @@ test "registry_lifecycle: Rev 3 exclusive image claim at registration and P03 RT
     }));
     try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "fake_foreign_claim") != null);
 
-    // P03: Host closes its own dlopen handle; reg_a's permanent RTLD_NOLOAD pin keeps code mapped.
-    _ = dlclose(h);
-
-    try reg_a.freeze();
-    var ctx: ext.QsOpContext = .{
-        .abi_version = ext.QS_PLUGIN_ABI_VERSION,
-        .backend_kind = 0,
-    };
-    try reg_a.invokeOp("foreign.direct_op", &ctx);
-    try std.testing.expectEqual(@as(c_int, 1), get_calls());
+    try std.testing.expectError(qs.Error.WrongRegistry, reg_b.loadPlugin(foreign_path));
+    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "fake_foreign_claim") != null);
 
     // Once reg_a shuts down and releases its image claim, reg_b can load the plugin cleanly.
     try reg_a.shutdown();

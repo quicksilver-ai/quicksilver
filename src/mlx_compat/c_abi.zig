@@ -64,8 +64,14 @@ export fn qs_ext_shutdown() callconv(.c) c_int {
 
 export fn qs_ext_last_error() callconv(.c) [*:0]const u8 {
     const reg_err = ext.lastRegistryError();
-    if (reg_err.len > 0) return reg_err.ptr;
     const s = ext.lastError();
+    if (reg_err.len > 0) {
+        if (s.len > 0 and std.hash.Wyhash.hash(0, s) != ext.lastRegistryErrorBackendHash()) {
+            ext.clearLastRegistryError();
+            return @ptrCast(s.ptr);
+        }
+        return reg_err.ptr;
+    }
     if (s.len == 0) return "";
     return @ptrCast(s.ptr);
 }
@@ -138,7 +144,10 @@ export fn qs_ext_graph_cmd_count(raw: ?*anyopaque) callconv(.c) usize {
 // ── Dynamic Plugin & Custom Op Registry C ABI ────────────────────────────────
 
 export fn qs_ext_register_op(desc: ?*const ext.QsOpDesc) callconv(.c) c_int {
-    const d = desc orelse return -1;
+    const d = desc orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_register_op: null descriptor");
+        return -1;
+    };
     ext.globalRegistry().registerOp(d.*) catch return -1;
     return 0;
 }
@@ -154,8 +163,14 @@ export fn qs_ext_has_op(name: ?[*:0]const u8) callconv(.c) bool {
 }
 
 export fn qs_ext_invoke_op(name: ?[*:0]const u8, ctx: ?*ext.QsOpContext) callconv(.c) c_int {
-    const nm = name orelse return -1;
-    const c = ctx orelse return -1;
+    const nm = name orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_invoke_op: null op name");
+        return -1;
+    };
+    const c = ctx orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_invoke_op: null context");
+        return -1;
+    };
     ext.globalRegistry().invokeOp(std.mem.span(nm), c) catch return -1;
     return 0;
 }
@@ -182,7 +197,10 @@ export fn qs_ext_op_count() callconv(.c) usize {
 }
 
 export fn qs_ext_load_plugin(path: ?[*:0]const u8) callconv(.c) c_int {
-    const p = path orelse return -1;
+    const p = path orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_load_plugin: null path");
+        return -1;
+    };
     ext.globalRegistry().loadPlugin(std.mem.span(p)) catch return -1;
     return 0;
 }
@@ -192,8 +210,14 @@ export fn qs_ext_load_plugin_entrypoint(
     init_symbol: ?[*:0]const u8,
     shutdown_symbol: ?[*:0]const u8,
 ) callconv(.c) c_int {
-    const p = path orelse return -1;
-    const init_sym = init_symbol orelse return -1;
+    const p = path orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_load_plugin_entrypoint: null path");
+        return -1;
+    };
+    const init_sym = init_symbol orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_load_plugin_entrypoint: null init_symbol");
+        return -1;
+    };
     const shut_sym: ?[:0]const u8 = if (shutdown_symbol) |s| std.mem.span(s) else null;
     ext.globalRegistry().loadPluginWithEntrypoint(
         std.mem.span(p),
@@ -207,13 +231,19 @@ export fn qs_ext_load_plugin_for_backend(
     path: ?[*:0]const u8,
     backend_kind: c_int,
 ) callconv(.c) c_int {
-    const p = path orelse return -1;
+    const p = path orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_load_plugin_for_backend: null path");
+        return -1;
+    };
     const kind: ext.BackendKind = switch (backend_kind) {
         0 => .metal,
         1 => .cuda,
         2 => .hip,
         3 => .rdna4_hsa,
-        else => return -1,
+        else => {
+            ext.setLastRegistryErrorMsg("qs_ext_load_plugin_for_backend: invalid backend kind");
+            return -1;
+        },
     };
     ext.globalRegistry().loadPluginForBackend(std.mem.span(p), kind) catch return -1;
     return 0;
@@ -223,14 +253,21 @@ export fn qs_ext_load_plugin_for_endpoint(
     path: ?[*:0]const u8,
     endpoint: ?[*:0]const u8,
 ) callconv(.c) c_int {
-    const p = path orelse return -1;
-    const ep = endpoint orelse return -1;
+    const p = path orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_load_plugin_for_endpoint: null path");
+        return -1;
+    };
+    const ep = endpoint orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_load_plugin_for_endpoint: null endpoint");
+        return -1;
+    };
     ext.globalRegistry().loadPluginForEndpoint(std.mem.span(p), std.mem.span(ep)) catch return -1;
     return 0;
 }
 
 export fn qs_ext_load_plugins_dir(dir_path: ?[*:0]const u8, out_loaded: ?*usize) callconv(.c) c_int {
     const dp = dir_path orelse {
+        ext.setLastRegistryErrorMsg("qs_ext_load_plugins_dir: null directory path");
         if (out_loaded) |cnt| cnt.* = 0;
         return -1;
     };
