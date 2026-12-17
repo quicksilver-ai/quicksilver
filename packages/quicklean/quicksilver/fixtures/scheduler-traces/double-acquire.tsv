@@ -1,0 +1,3 @@
+# Negative trace: two acquisitions before first commit without abort -> rejected at event 1 (recordingAlreadyActive).
+acquire	0	1	0	1	none
+acquire	1	1	0	1	none
