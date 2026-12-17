@@ -59,6 +59,10 @@ on:
         description: JSON object mapping every lane to its runs-on value.
         value: ${{ jobs.select.outputs.routes }}
 
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
 jobs:
   select:
     name: Select Runners
@@ -69,7 +73,6 @@ jobs:
     steps:
       - name: Choose a Darkbloom or fallback runner for each lane
         id: route
-        shell: bash
         env:
           LANES: ${{ inputs.lanes }}
           MAX_ATTEMPTS: ${{ inputs.max-attempts }}

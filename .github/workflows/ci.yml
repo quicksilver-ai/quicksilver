@@ -11,7 +11,7 @@ permissions:
 
 defaults:
   run:
-    shell: bash --noprofile --norc -eo pipefail {0}
+    shell: bash -eo pipefail {0}
 
 jobs:
   route:
@@ -30,23 +30,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Zig 0.17.1 and verify Metal frontend
+      - name: Install Zig 0.17.1
         run: |
           ZIG_VER="0.17.1"
           curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-macos-${ZIG_VER}.tar.xz" -o zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
-          if ! xcrun -sdk macosx metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
 
-      - name: Static checks (zero @cImport)
+      - name: Static checks (zero @cImport, workflow pipefail)
         run: |
           if grep -rn "@cImport(" src/ packages/ build.zig; then
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi
+          ruby scripts/check-workflow-pipefail.rb
+          bash scripts/test-vl-d-c04.sh
 
       - name: Headless unit tests (`zig build test`)
         run: zig build test

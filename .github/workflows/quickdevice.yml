@@ -7,7 +7,7 @@ permissions:
   contents: read
 defaults:
   run:
-    shell: bash --noprofile --norc -eo pipefail {0}
+    shell: bash -eo pipefail {0}
 jobs:
   quickdevice:
     strategy:

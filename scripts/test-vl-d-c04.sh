@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Regression tests for VL-D C04 + workflow-wide pipefail checker (#248).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CHECKER="$ROOT/scripts/check-workflow-pipefail.rb"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/vl-d-c04.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+pass() { echo "PASS $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL $1: $2" >&2; FAIL=$((FAIL + 1)); }
+
+# 1. Current repo workflows pass.
+if out=$(ruby "$CHECKER" "$ROOT/.github/workflows" 2>&1); then
+  pass "C04a current .github/workflows pass pipefail check ($out)"
+else
+  fail "C04a current .github/workflows pass pipefail check" "$out"
+fi
+
+# 2. Missing top-level defaults.run.shell (matches pre-fix main workflows) fails closed.
+mkdir -p "$TMP/missing-default"
+cat > "$TMP/missing-default/bad.yml" <<'YAML'
+name: Bad
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok | tee out.log
+YAML
+if out=$(ruby "$CHECKER" "$TMP/missing-default" 2>&1); then
+  fail "C04b missing defaults.run.shell must fail" "unexpected pass: $out"
+else
+  pass "C04b missing defaults.run.shell rejected"
+fi
+
+# 3. Step shell override without -o pipefail fails closed.
+mkdir -p "$TMP/bad-step-shell"
+cat > "$TMP/bad-step-shell/override.yml" <<'YAML'
+name: BadStepShell
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Unsafe override
+        shell: bash
+        run: echo ok | head -n 1
+YAML
+if out=$(ruby "$CHECKER" "$TMP/bad-step-shell" 2>&1); then
+  fail "C04c step shell override without pipefail must fail" "unexpected pass: $out"
+else
+  pass "C04c step shell override without pipefail rejected"
+fi
+
+# 4. Job defaults.run.shell override without -o pipefail fails closed.
+mkdir -p "$TMP/bad-job-shell"
+cat > "$TMP/bad-job-shell/job-override.yml" <<'YAML'
+name: BadJobShell
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash -e {0}
+    steps:
+      - run: echo ok
+YAML
+if out=$(ruby "$CHECKER" "$TMP/bad-job-shell" 2>&1); then
+  fail "C04d job shell override without pipefail must fail" "unexpected pass: $out"
+else
+  pass "C04d job shell override without pipefail rejected"
+fi
+
+# 5. C04 qpk skill print smoke: old pipeline masks panic; new snippet fails closed and handles 100 lines.
+cat > "$TMP/qpk-panic" <<'SH'
+#!/bin/sh
+echo "panic: simulated failure" >&2
+exit 101
+SH
+cat > "$TMP/qpk-empty" <<'SH'
+#!/bin/sh
+exit 0
+SH
+cat > "$TMP/qpk-ok" <<'SH'
+#!/bin/sh
+i=1
+while [ "$i" -le 100 ]; do
+  echo "line $i"
+  i=$((i + 1))
+done
+SH
+chmod 755 "$TMP/qpk-panic" "$TMP/qpk-empty" "$TMP/qpk-ok"
+
+if bash -e -c '"$1" skill print | head -n 5 >/dev/null' _ "$TMP/qpk-panic" 2>/dev/null; then
+  pass "C04e old bash -e + head -n 5 masks qpk panic (bug reproduced)"
+else
+  fail "C04e old bash -e + head -n 5" "expected old pattern to mask panic"
+fi
+
+if bash -eo pipefail -c 'skill_out=$("$1" skill print); test -n "$skill_out"; printf "%s\n" "$skill_out" | sed -n "1,5p" >/dev/null' _ "$TMP/qpk-panic" 2>/dev/null; then
+  fail "C04f new snippet must reject panicking qpk" "unexpected exit 0"
+else
+  pass "C04f new snippet rejects panicking qpk"
+fi
+
+if bash -eo pipefail -c 'skill_out=$("$1" skill print); test -n "$skill_out"; printf "%s\n" "$skill_out" | sed -n "1,5p" >/dev/null' _ "$TMP/qpk-empty" 2>/dev/null; then
+  fail "C04g new snippet must reject empty stdout" "unexpected exit 0"
+else
+  pass "C04g new snippet rejects empty stdout"
+fi
+
+if lines=$(bash -eo pipefail -c 'skill_out=$("$1" skill print); test -n "$skill_out"; printf "%s\n" "$skill_out" | sed -n "1,5p"' _ "$TMP/qpk-ok") && [ "$(printf '%s\n' "$lines" | wc -l | tr -d ' ')" = "5" ]; then
+  pass "C04h new snippet passes 100-line stdout with 0 SIGPIPE"
+else
+  fail "C04h new snippet on 100-line stdout" "failed or wrong line count"
+fi
+
+echo "VL-D C04 checks: ${PASS} passed, ${FAIL} failed"
+[ "$FAIL" -eq 0 ]
