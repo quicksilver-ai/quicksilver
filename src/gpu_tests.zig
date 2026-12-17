@@ -456,7 +456,7 @@ test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)"
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!ctx.dev.info.supportsNax()) {
-        std.debug.print("[quicksilver] Skipping NAX MPP test (Metal 4.0 / Apple9+ unavailable)\n", .{});
+        std.debug.print("[quicksilver] Skipping NAX MPP test (macOS 26.2+ / Apple GPU gen 17+ unavailable)\n", .{});
         return;
     }
 
@@ -4431,5 +4431,31 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
             try std.testing.expectEqual(@as(u32, @bitCast(exp_max)), @as(u32, @bitCast(maxs[r])));
             try std.testing.expectEqual(@as(u32, @bitCast(exp_sum)), @as(u32, @bitCast(sums[r])));
         }
+    }
+}
+
+test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const name = ctx.dev.info.name();
+    // Match "Apple M1".."Apple M4" at end-of-string or followed by space (so "M10" never matches "M1").
+    const pre_nax_prefixes = [_][]const u8{ "Apple M1", "Apple M2", "Apple M3", "Apple M4" };
+    var is_pre_nax = false;
+    for (pre_nax_prefixes) |prefix| {
+        if (std.mem.indexOf(u8, name, prefix)) |pos| {
+            const after = pos + prefix.len;
+            if (after == name.len or name[after] == ' ') {
+                is_pre_nax = true;
+                break;
+            }
+        }
+    }
+    if (is_pre_nax) {
+        try std.testing.expect(!ctx.dev.info.supportsNax());
+    }
+    if (ctx.dev.info.supportsNax()) {
+        try std.testing.expect(ctx.dev.info.apiMajor() >= 4);
+        try std.testing.expectEqual(qs.backend.MatrixAccel.apple_nax, ctx.dev.info.matrix_accel);
     }
 }

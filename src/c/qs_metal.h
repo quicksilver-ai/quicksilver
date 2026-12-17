@@ -22,7 +22,7 @@ typedef struct QsDeviceInfo {
     uint32_t max_threads_per_threadgroup;
     uint32_t language_version; // major << 16 | minor
     uint8_t has_unified_memory;
-    uint8_t supports_nax;      // macOS 26+ (Metal 4.0) + Apple GPU family 9/10+ (MPP / NAX)
+    uint8_t supports_nax;      // macOS 26.2+ and observed MTLDevice.architecture.name gen >= 17 (>= 18 for 'p')
 } QsDeviceInfo;
 
 enum {
@@ -32,6 +32,7 @@ enum {
 };
 
 QS_HIDDEN const char* qs_metal_last_error(void);
+QS_HIDDEN uint8_t qs_metal_nax_eligible(uint8_t is_macos_26_2_plus, const char* arch_name);
 
 QS_HIDDEN void* qs_device_default(void);
 QS_HIDDEN void qs_device_release(void* dev);
