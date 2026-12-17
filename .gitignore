@@ -7,6 +7,6 @@ docs/review-*/
 __pycache__/
 *.pyc
 .build/
-/quicklean-coverage/
+/quickproof-coverage/
 .quickpack/
 .qpk-history/

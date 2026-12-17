@@ -525,12 +525,12 @@ pub fn build(b: *std.Build) void {
         backends_step.dependOn(&binstall.step);
     }
 
-    // Standalone Lean 4 formal verification checks (`zig build quicklean`) + combined gate (`zig build check`).
-    const quicklean_cmd = b.addSystemCommand(&.{ "bash", "packages/quicklean/check.sh" });
-    const quicklean_step = b.step("quicklean", "Run Lean 4 formal equivalence & barrier soundness checks (0 sorry, optional MLX_SRC pin)");
-    quicklean_step.dependOn(&quicklean_cmd.step);
+    // Standalone Lean 4 formal verification checks (`zig build quickproof`) + combined gate (`zig build check`).
+    const quickproof_cmd = b.addSystemCommand(&.{ "bash", "packages/quickproof/check.sh" });
+    const quickproof_step = b.step("quickproof", "Run Lean 4 formal equivalence & barrier soundness checks (0 sorry, optional MLX_SRC pin)");
+    quickproof_step.dependOn(&quickproof_cmd.step);
 
-    const check_step = b.step("check", "Run both headless Zig unit tests (`test`) and Lean 4 formal proofs (`quicklean`)");
+    const check_step = b.step("check", "Run both headless Zig unit tests (`test`) and Lean 4 formal proofs (`quickproof`)");
     check_step.dependOn(test_step);
-    check_step.dependOn(quicklean_step);
+    check_step.dependOn(quickproof_step);
 }
