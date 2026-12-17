@@ -245,3 +245,50 @@ printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > plain/COPYING
 echo 'int x;' > plain/source.c
 "$qpk" scan plain >scan.log 2>&1
 if grep -Fq 'license-compliance' scan.log; then cat scan.log; exit 1; fi
+
+# Dot-name directories in the store are still license-checked even when the
+# lock does not list them.
+mkdir -p .quickpack/libs/.hidden
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > .quickpack/libs/.hidden/COPYING
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'license-compliance' scan.log
+grep '\.hidden/COPYING' scan.log
+rm -rf .quickpack/libs/.hidden
+
+# .quickpack/plugins holds flat wired libraries only: a subdirectory there is
+# unexpected (HIGH) and gets the license check too.
+mkdir -p .quickpack/plugins/hiddenplugin
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > .quickpack/plugins/hiddenplugin/COPYING
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'unexpected-plugin-dir' scan.log
+grep 'license-compliance' scan.log
+rm -rf .quickpack/plugins/hiddenplugin
+
+# The store scan is recognised by canonical realpath, so an absolute path to
+# the store runs the same lock anchoring and license pass.
+"$qpk" scan "$PWD/.quickpack" >scan.log 2>&1
+mkdir -p .quickpack/libs/gplpkg
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > .quickpack/libs/gplpkg/COPYING
+rc=0
+"$qpk" scan "$PWD/.quickpack" >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'license-compliance' scan.log
+rm -rf .quickpack/libs/gplpkg
+"$qpk" scan "$PWD/.quickpack" >scan.log 2>&1
+
+# M8: tampering a non-binary file in a locked package leaves the binary itself
+# untouched, yet the package is no longer anchored, so the binary is HIGH.
+cp .quickpack/backends/example/fixture.c saved-fixture-c
+echo '/* tampered */' >> .quickpack/backends/example/fixture.c
+cmp "$original" "$wired"
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lock-hash-mismatch' scan.log
+grep 'unexpected-native-binary' scan.log
+cp saved-fixture-c .quickpack/backends/example/fixture.c
+"$qpk" scan >scan.log 2>&1

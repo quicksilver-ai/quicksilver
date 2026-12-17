@@ -61,7 +61,7 @@ const USAGE =
     \\                                           Resolve per-endpoint module entrypoint (library, symbol, build)
     \\  qpk verify [--recipe <file>...] [--device <dev>]
     \\                                           Verify every installed file & locked patch in .quickpack/ against quickpack.lock
-    \\  qpk scan [path...]                       Paranoid static supply-chain security scan (default: .quickpack; the store scan also runs the package license check)
+    \\  qpk scan [path...]                       Paranoid static supply-chain security scan (default: .quickpack). The .quickpack store scan also checks locked native binaries and package licenses; any explicit path outside the store root runs the security scan only
     \\  qpk licenses [--write-notices [path]]    Audit SPDX licenses & attribution across all installed packages
     \\  qpk notices [--write [path]]             Generate deterministic THIRD_PARTY_NOTICES.md attribution bundle
     \\  qpk publish [dir] [--version <x.y.z> | --bump <patch|minor|major>] [--notices <path>] [--dry-run] [--tag]
@@ -1724,10 +1724,28 @@ fn countFinding(severity: scanner.Severity, total: *ScanTotals) void {
     }
 }
 
-fn isStoreScanTarget(target: []const u8) bool {
-    var t = std.mem.trimEnd(u8, target, "/");
-    while (std.mem.startsWith(u8, t, "./")) t = t[2..];
-    return std.mem.eql(u8, t, manifest.STORE_DIR);
+const c_scan_sys = struct {
+    extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
+    extern "c" fn free(ptr: ?*anyopaque) void;
+};
+
+fn realpathDupe(gpa: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const path_z = gpa.dupeSentinel(u8, path, 0) catch return null;
+    defer gpa.free(path_z);
+    const resolved = c_scan_sys.realpath(path_z.ptr, null) orelse return null;
+    defer c_scan_sys.free(@ptrCast(resolved));
+    return gpa.dupe(u8, std.mem.span(resolved)) catch null;
+}
+
+// Compare canonical realpaths so `qpk scan .quickpack`, `qpk scan "$PWD/.quickpack"`
+// and a symlinked path to the store all get the store scan (lock anchoring and
+// package license pass).
+fn isStoreScanTarget(gpa: std.mem.Allocator, target: []const u8) bool {
+    const real_target = realpathDupe(gpa, target) orelse return false;
+    defer gpa.free(real_target);
+    const real_store = realpathDupe(gpa, manifest.STORE_DIR) orelse return false;
+    defer gpa.free(real_store);
+    return std.mem.eql(u8, real_target, real_store);
 }
 
 fn depKindForSection(seg: []const u8) ?manifest.DepKind {
@@ -1920,13 +1938,44 @@ fn scanStoreLicenses(
                 break;
             };
             const entry = entry_opt orelse break;
-            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            if (entry.name.len == 0 or std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
             const child = try std.fmt.allocPrint(scratch, "{s}/{s}/{s}", .{ manifest.STORE_DIR, kind.sectionPrefix(), entry.name });
             const st = std.Io.Dir.cwd().statFile(io, child, .{ .follow_symlinks = false }) catch {
                 total.had_error = true;
                 continue;
             };
             if (st.kind != .directory) continue;
+            try appendUniqueDir(gpa, &dirs, child);
+        }
+    }
+    // `.quickpack/plugins` holds flat wired kernel libraries only; any
+    // subdirectory there is unexpected and still gets the license check.
+    const plugins_path = try std.fmt.allocPrint(scratch, "{s}/plugins", .{manifest.STORE_DIR});
+    var pdir_opt: ?std.Io.Dir = null;
+    if (std.Io.Dir.cwd().openDir(io, plugins_path, .{ .iterate = true })) |d| {
+        pdir_opt = d;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => total.had_error = true,
+    }
+    if (pdir_opt) |*pdir| {
+        defer pdir.close(io);
+        var pit = pdir.iterate();
+        while (true) {
+            const entry_opt = pit.next(io) catch {
+                total.had_error = true;
+                break;
+            };
+            const entry = entry_opt orelse break;
+            if (entry.name.len == 0 or std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+            const child = try std.fmt.allocPrint(scratch, "{s}/plugins/{s}", .{ manifest.STORE_DIR, entry.name });
+            const st = std.Io.Dir.cwd().statFile(io, child, .{ .follow_symlinks = false }) catch {
+                total.had_error = true;
+                continue;
+            };
+            if (st.kind != .directory) continue;
+            reportScanHigh("unexpected-plugin-dir", child, "plugins/ holds flat wired libraries only; subdirectory is unexpected");
+            total.high += 1;
             try appendUniqueDir(gpa, &dirs, child);
         }
     }
@@ -2158,7 +2207,7 @@ pub fn main(init: std.process.Init) !void {
 
         var total = ScanTotals{};
         for (targets) |target| {
-            if (isStoreScanTarget(target)) {
+            if (isStoreScanTarget(gpa, target)) {
                 try scanStoreTarget(gpa, io, target, policy_opt, &total);
             } else {
                 try scanGenericTarget(gpa, target, &total);
