@@ -369,6 +369,8 @@ fn applySingleFilePatch(allocator: Allocator, io: std.Io, pkg_dir: []const u8, f
         const orig_lines = split.lines.items;
         var src_idx: usize = 0;
         for (fp.hunks.items) |*h| {
+            // A file-deletion hunk removes every line: it cannot keep context or add lines.
+            if (h.header.new_count != 0) return PatchError.InvalidPatchFormat;
             const target_start: usize = if (h.header.old_count == 0)
                 h.header.old_start
             else blk_s: {
@@ -380,12 +382,7 @@ fn applySingleFilePatch(allocator: Allocator, io: std.Io, pkg_dir: []const u8, f
             }
             for (h.ops.items) |op| {
                 switch (op) {
-                    .ctx => |expected| {
-                        if (src_idx >= orig_lines.len or !std.mem.eql(u8, orig_lines[src_idx], expected)) {
-                            return PatchError.PatchContextMismatch;
-                        }
-                        src_idx += 1;
-                    },
+                    .ctx => return PatchError.InvalidPatchFormat,
                     .del => |expected| {
                         if (src_idx >= orig_lines.len or !std.mem.eql(u8, orig_lines[src_idx], expected)) {
                             return PatchError.PatchContextMismatch;

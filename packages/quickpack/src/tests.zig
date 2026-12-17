@@ -4014,3 +4014,53 @@ test "quickpack.patcher: deletion hunks verify file content and reject partial d
         tmp.dir.access(std.testing.io, "empty/src/zero.txt", .{}),
     );
 }
+
+test "quickpack.patcher: deletion hunk with context or new-count rejects instead of deleting" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(std.testing.io, "ctxdel/src");
+    try tmp.dir.createDirPath(std.testing.io, "newcount/src");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ctxdel/src/value.txt", .data = "keep me\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "newcount/src/value.txt", .data = "keep me\n" });
+
+    const ctxdel_dir = try std.fmt.allocPrint(alloc, "{s}/ctxdel", .{root});
+    defer alloc.free(ctxdel_dir);
+    const newcount_dir = try std.fmt.allocPrint(alloc, "{s}/newcount", .{root});
+    defer alloc.free(newcount_dir);
+
+    // A deletion hunk that keeps a context line (new_count == 1) must not delete the file.
+    const ctx_hunk =
+        \\--- a/src/value.txt
+        \\+++ /dev/null
+        \\@@ -1 +1 @@
+        \\ keep me
+        \\
+    ;
+    try std.testing.expectError(
+        patcher.PatchError.InvalidPatchFormat,
+        patcher.applyUnifiedDiffText(alloc, std.testing.io, ctxdel_dir, ctx_hunk),
+    );
+    const kept = try tmp.dir.readFileAlloc(std.testing.io, "ctxdel/src/value.txt", alloc, .limited(4096));
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("keep me\n", kept);
+
+    // A deletion hunk whose header claims a new-side line must be rejected even with only deletions.
+    const new_count_hunk =
+        \\--- a/src/value.txt
+        \\+++ /dev/null
+        \\@@ -1,1 +1,1 @@
+        \\-keep me
+        \\
+    ;
+    try std.testing.expectError(
+        patcher.PatchError.InvalidPatchFormat,
+        patcher.applyUnifiedDiffText(alloc, std.testing.io, newcount_dir, new_count_hunk),
+    );
+    const still_kept = try tmp.dir.readFileAlloc(std.testing.io, "newcount/src/value.txt", alloc, .limited(4096));
+    defer alloc.free(still_kept);
+    try std.testing.expectEqualStrings("keep me\n", still_kept);
+}
