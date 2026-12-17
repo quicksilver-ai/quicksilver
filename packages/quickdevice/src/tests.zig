@@ -658,6 +658,23 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     try testing.expect(std.mem.startsWith(u8, expected_apple_name, "unnamed-"));
     try testing.expect(expected_apple_name.len == "unnamed-".len + 8);
 
+    // n03: the ABI names unnamed entries with the same derived `unnamed-<8 hex>`, so a second
+    // document declaring that exact name is refused as DuplicateEntry carrying the derived name.
+    const same_name_doc = try std.fmt.allocPrint(testing.allocator, "recipe:\n  name: {s}\ntarget:\n  vendor: apple\n", .{expected_apple_name});
+    defer testing.allocator.free(same_name_doc);
+    const dn_docs = [_][*]const u8{ unnamed_apple.ptr, same_name_doc.ptr };
+    const dn_lens = [_]usize{ unnamed_apple.len, same_name_doc.len };
+    var dn_idx: usize = 0;
+    var dn_reason: ?[*:0]u8 = null;
+    try testing.expectEqual(
+        @as(c_int, @intFromEnum(qd.c_abi.Status.invalid_arg)),
+        qd.c_abi.qs_device_select_yaml(handle, &dn_docs, &dn_lens, dn_docs.len, &dn_idx, &dn_reason),
+    );
+    const dn_text = std.mem.span(dn_reason.?);
+    defer qd.c_abi.qs_device_free_string(dn_reason);
+    try testing.expect(std.mem.indexOf(u8, dn_text, "DuplicateEntry") != null);
+    try testing.expect(std.mem.indexOf(u8, dn_text, expected_apple_name) != null);
+
     // Headless C ABI probe (NO_METAL | NO_OVERLAY).
     const probed_h = qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL | qd.c_abi.PROBE_NO_OVERLAY).?;
     defer qd.c_abi.qs_device_free(probed_h);
@@ -2808,6 +2825,20 @@ test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabi
     try testing.expectEqualStrings("top-level-right-parent", nested_fb.fallback.?);
     // Two direct `recipe.name` keys remain refused.
     try testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\n  name: b\ntarget:\n  vendor: apple\n"));
+
+    // r03: a 4-space `recipe:` block reads `name` and `fallback` at its own child indent
+    // (kills a hard-coded 2-space recipe indent).
+    var four_space = try dm.parseTargetYaml(a,
+        \\recipe:
+        \\    name: four-space-kid
+        \\    fallback: four-space-parent
+        \\target:
+        \\    vendor: apple
+        \\
+    );
+    defer four_space.deinit(a);
+    try testing.expectEqualStrings("four-space-kid", four_space.name.?);
+    try testing.expectEqualStrings("four-space-parent", four_space.fallback.?);
 }
 
 test "M19/M08: shared exact-match language and vendor alias normalization" {
