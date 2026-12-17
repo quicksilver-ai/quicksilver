@@ -45,11 +45,9 @@ CASES = [
 
 def run_query(lake, source):
     """Return {theorem: (start_line, end_line)} from the Lean environment."""
-    cmd = [lake, "env", "lean", "--run", str(QUERY), "spans"]
-    if source is not None:
-        cmd += ["--source", str(source)]
     result = subprocess.run(
-        cmd, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        [lake, "env", "lean", "--run", str(QUERY), "spans", "--source", str(source)],
+        cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     if result.returncode:
         sys.exit(result.stdout)
@@ -71,14 +69,13 @@ def main():
     parser.add_argument("--cases", type=Path, help="JSON list of [theorem, old, new] cases")
     args = parser.parse_args()
 
-    default_source = HERE / "QuicksilverProofs/Quickpack.lean"
-    source_path = args.source.resolve() if args.source else default_source
+    source_path = args.source.resolve() if args.source else HERE / "QuicksilverProofs/Quickpack.lean"
     source = source_path.read_text()
     cases = [tuple(case) for case in json.loads(args.cases.read_text())] if args.cases else CASES
 
     if not cases:
         sys.exit("Empty mutation set")
-    ranges = run_query(args.lake, args.source.resolve() if args.source else None)
+    ranges = run_query(args.lake, source_path)
     for theorem, _, _ in cases:
         if theorem not in ranges:
             sys.exit(f"Mutation case references unknown theorem: {theorem}")
@@ -106,7 +103,14 @@ def main():
             result = check(mutated)
             errors = [int(n) for n in re.findall(r"Mutant\.lean:(\d+):\d+: error", result.stdout)]
             start, end = ranges[theorem]
-            if result.returncode != 1 or not errors or not start <= errors[0] <= end:
+            named = [line for line in errors if start <= line <= end]
+            # Every error must sit inside a declared theorem's range, and the
+            # named theorem must be among the rejected theorems. Mutations to
+            # shared definitions cascade into dependent theorems too, so
+            # errors outside the named theorem are allowed there, never stray.
+            stray = [line for line in errors
+                     if not any(s <= line <= e for s, e in ranges.values())]
+            if result.returncode != 1 or not errors or not named or stray:
                 sys.exit(f"Expected rejection by {theorem} (lines {start}-{end}) for {old}\n{result.stdout}")
             print(f"Rejected by {theorem}: {old} -> {new}")
 

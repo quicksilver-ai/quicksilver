@@ -1,15 +1,16 @@
 r"""Regression tests for qpk-mutations.py (verdict-ledger row L16).
 
 Each scenario must fail closed:
-  1. A theorem with multiline binders and a `private` theorem (uncovered) fail
-     the gate. The old regex-based scraping (`^theorem (\S+) `) missed both
-     when binders were on the next line or the declaration was private, and
-     passed.
+  1. A theorem with multiline binders, a `private` theorem, a theorem in a
+     nested namespace and a dotted theorem name, all uncovered, fail the gate.
+     The old regex scraping (`^theorem (\S+) `) missed the multiline-binder
+     and private theorems and passed the copy.
   2. An empty mutation set fails.
   3. A mutation whose error lands outside the named theorem fails.
 """
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -50,25 +51,34 @@ def main():
 
     cases = qpk_mutations.CASES
 
-    # 1. Multiline-binder theorem added to a copy of Quickpack.lean must be
-    #    reported as uncovered.
+    # 1. Multiline binders, a `private` theorem, a nested namespace and a
+    #    dotted name. All must be reported as uncovered.
     with tempfile.TemporaryDirectory() as directory:
-        copy = Path(directory) / "QuickpackWithMultiline.lean"
+        copy = Path(directory) / "QuickpackWithExtra.lean"
         text = SOURCE.read_text()
         marker = "end QuicksilverProofs.Quickpack"
         if marker not in text:
             sys.exit("Quickpack.lean end marker not found")
-        copy.write_text(text.replace(
-            marker,
+        extra = (
             "theorem new_policy\n  (x : Nat) : x = x := rfl\n\n"
-            "private theorem hidden_policy (x : Nat) : x = x := rfl\n\n" + marker,
-            1,
-        ))
+            "private theorem hidden_policy (x : Nat) : x = x := rfl\n\n"
+            "namespace Inner\n\ntheorem inner_hidden (x : Nat) : x = x := rfl\n\nend Inner\n\n"
+            "theorem Deep.dotted_hidden (x : Nat) : x = x := rfl\n\n"
+        )
+        copy.write_text(text.replace(marker, extra + marker, 1))
+
+        # The old regex inventory missed the multiline-binder and private
+        # theorems; this is why the old gate passed this copy.
+        old_declared = set(re.findall(r"^theorem (\S+) ", copy.read_text(), re.M))
+        for missed in ("new_policy", "hidden_policy"):
+            if missed in old_declared:
+                sys.exit(f"old regex unexpectedly matched {missed}")
+
         result = run(lake, copy, cases)
         expect_failure(
             result,
-            "Uncovered theorem: hidden_policy, new_policy",
-            "multiline-binder and private theorems uncovered",
+            "Uncovered theorem: Deep.dotted_hidden, Inner.inner_hidden, hidden_policy, new_policy",
+            "multiline, private, nested-namespace and dotted theorems uncovered",
         )
 
     # 2. An empty mutation set fails before touching Lean.
