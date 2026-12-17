@@ -331,12 +331,17 @@ pub fn build(b: *std.Build) void {
         .name = "quickengine-unit-test",
         .root_module = qe_mod,
     });
+    const qe_build_opts = b.addOptions();
+    qe_build_opts.addOptionPath("quickengine_header", b.path("packages/quickengine/include/quickengine.h"));
     const qe_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickengine/src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickengine", .module = qe_mod }},
+        .imports = &.{
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "build_options", .module = qe_build_opts.createModule() },
+        },
     });
     const qe_tests = b.addTest(.{
         .name = "quickengine-test",
@@ -351,6 +356,31 @@ pub fn build(b: *std.Build) void {
         .name = "cabi-error-unit-test",
         .root_module = cabi_error_mod,
     });
+    const qe_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickengine/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+    });
+    const qe_tsan_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickengine/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "quickengine", .module = qe_tsan_mod },
+            .{ .name = "build_options", .module = qe_build_opts.createModule() },
+        },
+    });
+    const qe_tsan_tests = b.addTest(.{
+        .name = "quickengine-registry-tsan-test",
+        .root_module = qe_tsan_test_mod,
+    });
+    const qe_tsan_step = b.step("quickengine-tsan-test", "Run quickengine ModelRegistry lifecycle tests under ThreadSanitizer");
+    qe_tsan_step.dependOn(&b.addRunArtifact(qe_tsan_tests).step);
+
     const devmatch_unit_tests = b.addTest(.{
         .name = "devmatch-unit-test",
         .root_module = devmatch_mod,
