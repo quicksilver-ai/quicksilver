@@ -2450,26 +2450,122 @@ fn isMonthToken(tok: []const u8) bool {
     return false;
 }
 
-fn isTarDateToken(tok: []const u8) bool {
-    if (isMonthToken(tok)) return true;
+fn isIsoDateToken(tok: []const u8) bool {
     return tok.len == 10 and tok[4] == '-' and tok[7] == '-' and
         std.ascii.isDigit(tok[0]) and std.ascii.isDigit(tok[1]) and std.ascii.isDigit(tok[2]) and
         std.ascii.isDigit(tok[3]) and std.ascii.isDigit(tok[5]) and std.ascii.isDigit(tok[6]) and
         std.ascii.isDigit(tok[8]) and std.ascii.isDigit(tok[9]);
 }
 
-fn parseTarSize(line: []const u8) ?u64 {
-    var it = std.mem.tokenizeAny(u8, line, " \t\r");
-    var prev: ?[]const u8 = null;
+fn isClockToken(tok: []const u8) bool {
+    return tok.len == 5 and tok[2] == ':' and
+        std.ascii.isDigit(tok[0]) and std.ascii.isDigit(tok[1]) and
+        std.ascii.isDigit(tok[3]) and std.ascii.isDigit(tok[4]);
+}
+
+fn isYearToken(tok: []const u8) bool {
+    if (tok.len != 4) return false;
+    for (tok) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+fn isDayToken(tok: []const u8) bool {
+    const day = parseDecimal(tok) orelse return false;
+    return day >= 1 and day <= 31;
+}
+
+/// Parses the size column from the tokens immediately preceding the member `name` anchor.
+/// Anchoring on the known name from `tar -tf` (rather than scanning for the first date-like
+/// token) keeps owner/group names that look like months, dates, or whole listing lines from
+/// spoofing the size. Supports BSD tar (`<size> <Mon> <day> <HH:MM|YYYY> <name>[ -> target]`)
+/// and GNU tar (`<size> <YYYY-MM-DD> <HH:MM> <name>[ -> target]`).
+fn parseTarSizePrefix(prefix: []const u8) ?u64 {
+    var it = std.mem.tokenizeAny(u8, prefix, " \t");
+    var last: [4][]const u8 = .{ "", "", "", "" };
     while (it.next()) |tok| {
-        if (isTarDateToken(tok)) {
-            if (prev) |candidate| {
-                if (parseDecimal(candidate)) |value| return value;
-            }
-        }
-        prev = tok;
+        last[0] = last[1];
+        last[1] = last[2];
+        last[2] = last[3];
+        last[3] = tok;
+    }
+    // GNU: <...> <size> <YYYY-MM-DD> <HH:MM>
+    if (isIsoDateToken(last[2]) and isClockToken(last[3])) return parseDecimal(last[1]);
+    // BSD: <...> <size> <Mon> <day> <HH:MM|YYYY>
+    if (isMonthToken(last[1]) and isDayToken(last[2]) and
+        (isClockToken(last[3]) or isYearToken(last[3])))
+    {
+        return parseDecimal(last[0]);
     }
     return null;
+}
+
+const TarSizeMatch = union(enum) {
+    found: u64,
+    not_found,
+    ambiguous,
+};
+
+fn parseTarSizeWithName(line: []const u8, name: []const u8, link: bool) TarSizeMatch {
+    std.debug.assert(name.len > 0);
+    if (link) {
+        // Symlink lines carry " -> target" after the name. Both owner/group names and the
+        // target are arbitrary and may imitate "<size> <date> <name> -> ...", so collect every
+        // occurrence that parses as a size column and fail closed on ambiguity.
+        var result: ?u64 = null;
+        var search: usize = 0;
+        while (std.mem.indexOfPos(u8, line, search, name)) |idx| {
+            if (idx > 0 and line[idx - 1] == ' ' and std.mem.startsWith(u8, line[idx + name.len ..], " -> ")) {
+                if (parseTarSizePrefix(line[0..idx])) |size| {
+                    if (result != null) return .ambiguous;
+                    result = size;
+                }
+            }
+            search = idx + 1;
+        }
+        return if (result) |size| .{ .found = size } else .not_found;
+    }
+    // Regular file and directory lines end with the name (optional trailing spaces/CR).
+    const idx = std.mem.lastIndexOf(u8, line, name) orelse return .not_found;
+    const suffix = std.mem.trimEnd(u8, line[idx + name.len ..], " \t\r");
+    if (suffix.len != 0 or idx == 0 or line[idx - 1] != ' ') return .not_found;
+    return if (parseTarSizePrefix(line[0..idx])) |size| .{ .found = size } else .not_found;
+}
+
+fn parseTarSize(line: []const u8, raw_name: []const u8) ?u64 {
+    const link = line[0] == 'l';
+    switch (parseTarSizeWithName(line, raw_name, link)) {
+        .found => |size| return size,
+        .ambiguous => return null,
+        .not_found => {},
+    }
+    var name = raw_name;
+    while (std.mem.startsWith(u8, name, "./")) name = name[2..];
+    name = std.mem.trimEnd(u8, name, "/");
+    if (name.len == 0 or std.mem.eql(u8, name, ".")) {
+        // The archive root "./" or "." is printed by BSD tar as a directory line ending in
+        // "./" (or "."), which may lack a trailing space before the name. Anchor on the
+        // stripped root name; only directory lines can omit the space, since the root's size
+        // is always 0 and never contributes to the budget.
+        if (line[0] != 'd') return null;
+        const trimmed = std.mem.trimEnd(u8, line, " \t\r");
+        const last_space = std.mem.lastIndexOfAny(u8, trimmed, " \t") orelse return null;
+        return parseTarSizePrefix(trimmed[0..last_space]);
+    }
+    switch (parseTarSizeWithName(line, name, link)) {
+        .found => |size| return size,
+        .ambiguous => return null,
+        .not_found => {},
+    }
+    // Basename anchoring is only a fallback for regular-file/directory listings; a symlink
+    // target can contain any "<size> <date> <basename> -> ..." text and must stay strict.
+    if (link) return null;
+    const slash = std.mem.lastIndexOfScalar(u8, name, '/') orelse return null;
+    return switch (parseTarSizeWithName(line, name[slash + 1 ..], false)) {
+        .found => |size| size,
+        else => null,
+    };
 }
 
 fn parseZipSize(line: []const u8) ?u64 {
@@ -2494,15 +2590,16 @@ fn validateMembersWithLimits(a: Allocator, names: []const u8, listing: []const u
         const kind = line[0];
         if (kind != '-' and kind != 'd' and kind != 'l' and !(zip and kind == '?')) return error.PathEscape;
         if (zip and kind == 'l') return error.PathEscape;
+        const raw_name = paths.next() orelse return error.PathEscape;
         const size = if (zip)
             (parseZipSize(line) orelse return error.PathEscape)
         else
-            (parseTarSize(line) orelse return error.PathEscape);
+            (parseTarSize(line, raw_name) orelse return error.PathEscape);
         entry_count += 1;
         if (entry_count > limits.max_entries) return error.ArchiveTooLarge;
         total_bytes = std.math.add(u64, total_bytes, size) catch return error.ArchiveTooLarge;
         if (total_bytes > limits.max_uncompressed_bytes) return error.ArchiveTooLarge;
-        var name = paths.next() orelse return error.PathEscape;
+        var name = raw_name;
         while (std.mem.startsWith(u8, name, "./")) name = name[2..];
         name = std.mem.trimEnd(u8, name, "/");
         if (kind == 'd' and (name.len == 0 or std.mem.eql(u8, name, "."))) continue;
@@ -2570,6 +2667,100 @@ test "Q3 archive default limits admit large repositories and cap bombs" {
         "-rw-r--r-- 0 0 18446744073709551615 2026-12-16 10:00 a\n" ++
         "-rw-r--r-- 0 0 1 2026-12-16 10:00 b\n";
     try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\na\nb\n", wrap, false, .{ .max_entries = 10, .max_uncompressed_bytes = std.math.maxInt(u64) }));
+}
+
+test "Q3 archive tar size parse anchors before member name and resists date-like owner/group" {
+    const a = std.testing.allocator;
+
+    // BSD tar listing: separate uid/user/group columns. A month-looking user or group (and
+    // adversarial user/group pairs that imitate month day / date time) must not spoof the size.
+    const bsd_jan =
+        "drwxr-xr-x  0 Jan    Jan         0 Dec 31  1969 pkg/\n" ++
+        "-rw-r--r--  0 Jan    Jan        12 Dec 31  1969 pkg/LICENSE\n" ++
+        "-rw-r--r--  0 Jan    Jan       200 Dec 31  1969 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/\npkg/LICENSE\npkg/big.bin\n", bsd_jan, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+    try validateMembersWithLimits(a, "pkg/\npkg/LICENSE\npkg/big.bin\n", bsd_jan, false, .{ .max_entries = 10, .max_uncompressed_bytes = 212 });
+
+    const bsd_adv_month_day =
+        "-rw-r--r--  0 Jan    12       200 Dec 31  1969 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", bsd_adv_month_day, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    const bsd_adv_date_time =
+        "-rw-r--r--  0 2026-01-01 10:00     200 Dec 31  1969 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", bsd_adv_date_time, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // BSD recent-file timestamp (month day HH:MM) with month-named owner.
+    const bsd_recent =
+        "-rw-r--r--  0 Jan    Jan       200 Dec 17 11:01 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", bsd_recent, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // GNU tar listing: combined user/group column and ISO date + time, including owner names
+    // containing spaces that imitate a full listing line.
+    const gnu_ok =
+        "-rw-r--r-- root/root       200 2026-12-16 10:00 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", gnu_ok, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    const gnu_spoof_owner =
+        "-rw-r--r-- Jan 12 2026 pkg/LICENSE -> /x       200 2026-12-16 10:00 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", gnu_spoof_owner, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // Member names containing spaces still anchor at the real name suffix.
+    const bsd_space_name =
+        "-rw-r--r--  0 Jan    Jan       200 Dec 17 11:01 pkg/big file.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big file.bin\n", bsd_space_name, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // A "./"-prefixed name from `tar -tf` matches the listing's stripped name.
+    const bsd_dot_slash =
+        "-rw-r--r--  0 Jan    Jan       200 Dec 31  1969 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "./pkg/big.bin\n", bsd_dot_slash, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // Symlink lines carry " -> target" after the name. The target is arbitrary; an occurrence
+    // of the name inside the target (even one followed by " -> " with a fake timestamp/size)
+    // must not be chosen over the real name column.
+    const bsd_symlink_spoof_target =
+        "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 pkg/link -> 0 Jan Jan 0 Dec 31 1969 pkg/link\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/link\n", bsd_symlink_spoof_target, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    const gnu_symlink =
+        "lrwxrwxrwx root/root       0 2026-12-16 10:00 pkg/link -> target\n";
+    try validateMembersWithLimits(a, "pkg/link\n", gnu_symlink, false, .{ .max_entries = 10, .max_uncompressed_bytes = 0 });
+
+    // A symlink target containing the name preceded by '/' (not a column boundary).
+    const bsd_symlink_repeat_target =
+        "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 pkg/link -> other/pkg/link\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/link\n", bsd_symlink_repeat_target, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // A symlink target that itself contains a parseable "<size> <Mon> <day> <year> <name> -> "
+    // is ambiguous and rejected fail-closed.
+    try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/link\n", "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 pkg/link -> 0 Jan 1 2026 pkg/link -> x\n", false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // Ambiguity on the full path must not fall through to the basename fallback, which would
+    // otherwise match only the target-internal "<size> <date> link -> x" text and return 0.
+    try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/link\n", "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 pkg/link -> 0 Jan 1 2026 pkg/link -> 0 Jan 1 2026 link -> x\n", false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // A symlink whose full path is not found must not fall through to the basename fallback
+    // either (e.g. a listing name that differs from the stripped raw name).
+    try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/link\n", "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 other/link -> 0 Jan 1 2026 link -> x\n", false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // A symlink line with no " -> " target is rejected.
+    try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/link\n", "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 pkg/link\n", false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // Malformed listing lines (missing timestamp, non-numeric size, implausible trailing token)
+    // are rejected instead of admitting an unparsed size.
+    const malformed_lines = [_][]const u8{
+        "-rw-r--r-- 0 0 4 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 abc Dec 31 1969 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 4 Dec 31 20 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 4 2026-12-16 10:00 extra pkg/big.bin\n",
+        "-rw-r--r-- 0 0 4 Dec 0 1969 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 4 Dec 32 1969 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 4 2026-12-16 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 4 2026-12-16 1:2 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 4 2026-12-16 10:0 pkg/big.bin\n",
+    };
+    for (malformed_lines) |bad| {
+        try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/big.bin\n", bad, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+    }
 }
 
 test "Q3 manifest limits override parse, serialize, and reject invalid values" {
