@@ -93,12 +93,14 @@ Quicksilver separates general tensor operations from fused LLM operations. Both 
 3. **Native LLM interface (`qs.llm`, `src/llm.zig`):**
    - Defines the engine-facing contract of the [native LLM interface v1 specification](specs/native-llm-v1.md). The contract is backend-neutral and targets Metal, CUDA and RDNA.
    - `Step` borrows a `Context` and a scratch `Arena`, records operations into one command buffer, and exposes `begin`, `submit`, `wait` and `deinit`.
-   - `Step` operations: `gather`, `rmsNorm`, `linear`, `gated`, `add`, `cast`, `rope`, `appendKV`, `attention`, `topK`, `groupedLinear`, `combine` and `recurrent`. Each one validates its inputs and calls an `ops` or `ext.llm` function.
-   - Types and checks: `Weight` (alias of `QuantWeight`), `KV`, `Rope`, `Attention`, `Routes`, `Op`, `Requirement`, `Activation`, `outputWidth` and `firstUnsupported`.
-   - Current constraints: all operations run on Metal, mostly in BF16. On CUDA, `firstUnsupported` accepts only `rmsNorm` (BF16, F32) and `gated` (BF16) under `fast_lossless` order. HIP and RDNA 4 HSA accept none. The specification lists the v1 parts that are still missing.
+   - `Step` operations: `gather`, `rmsNorm`, `linear`, `gated`, `add`, `cast`, `rope`, `appendKV`, `attention`, `topK`, `groupedLinear`, `combine` and `recurrent`, plus the zero-copy `Step.view` and `Step.slice`. Each operation validates its inputs and calls an `ops` or `ext.llm` function.
+   - Types and checks: `Weight` (alias of `QuantWeight`), `KV`, `Rope`, `Attention`, `Routes`, `Op`, `Activation`, `outputWidth`, `preflight` with `Requirement`, `PreflightError`, `PreflightReason`, `Shape` and `StateMode`, the compatibility wrapper `firstUnsupported`, and the module-level `view` and `slice`.
+   - CPU reference: `qs.llm_ref` (`src/llm_ref.zig`) is the pure-CPU oracle for every operation; the Metal parity tests in `src/gpu_tests.zig` compare against it.
+   - Current constraints: all operations run on Metal, mostly in BF16. On CUDA, `preflight` accepts only `rmsNorm` (BF16, F32) and `gated` (BF16) under `fast_lossless` order. HIP and RDNA 4 HSA accept none. The specification lists the v1 parts that are still missing.
 
 4. **Serving Extensions (`src/ext/`):**
    - `KvPool` (`src/ext/kv_pool.zig`): manages paged KV cache blocks.
+   - `quicksilver.kv.Ledger` (`src/kv/ledger.zig`): single-owner host ledger for sequence handles, page refs and pins, copy-on-write plans and execution leases; see `docs/specs/kv-ownership.md`. Not yet wired into `KvPool` or `Scheduler`.
    - `DoubleBufferedScheduler` (`src/ext/scheduler.zig`): overlaps CPU and GPU decode steps.
    - `PluginRegistry` (`src/ext/plugin_registry.zig`): loads external custom-op shared libraries (`qs_ext_*`).
 

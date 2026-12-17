@@ -13,7 +13,7 @@ The contract is the [native LLM interface v1 specification](specs/native-llm-v1.
 - [ ] Run the same engine source with generic and tuned recipes. Compare shape, logits and greedy tokens on each qualified backend.
   - Status: missing. No engine source runs under both a generic and a tuned recipe.
 - [ ] Reject unsupported operators before allocating persistent state. Test context reuse, cancellation and teardown.
-  - Status: partial. `qs.llm.firstUnsupported` checks operation and dtype only. The "native llm:" tests in `src/gpu_tests.zig` cover step cancellation, arena rewind and phase errors on Metal.
+  - Status: partial. `qs.llm.preflight` (`src/llm.zig`) validates each requirement and returns the first structured `PreflightError` with layer, operation, reason, backend and a static detail. It covers operation, dtype, math order, weight format, state mode and maximum shape, and is tested in `src/tests.zig`. The "native llm:" tests in `src/gpu_tests.zig` cover step cancellation, arena rewind and phase errors on Metal. Layout checks beyond `max_shape` stay at call time.
 
 ## Evidence
 
