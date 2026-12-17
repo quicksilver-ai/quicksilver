@@ -108,8 +108,10 @@ run_cmd do
                `QuicksilverProofs.HomologyLib.hk_equiv_shape_self_test,
                `QuicksilverProofs.HomologyLib.hk_equiv_chunked_self_test,
                `QuicksilverProofs.HomologyLib.hk_counterexample_shape_self_test]
-  if (← IO.getEnv "QL_INPUT").isSome && (← IO.getEnv "MLX_SRC").getD "" != "" then
+  if (← IO.getEnv "QL_INPUT").isSome then
     required := `QuicksilverProofs.MathOrder.stock_rms_order :: required
+  else
+    IO.eprintln "INCOMPLETE: QL_INPUT unset — stock_rms_order (upstream MLX comparison) unverified"
   for name in required do
     unless (env.find? name).any (fun c => c.isTheorem) do
       throwError "missing theorem {name}"

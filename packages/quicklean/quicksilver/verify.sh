@@ -6,6 +6,12 @@ set -euo pipefail
 DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
+MLX_ROOT="${1:-${MLX_SRC:-}}"
+if [ -z "$MLX_ROOT" ] || [ ! -d "$MLX_ROOT" ]; then
+  echo "INCOMPLETE: MLX_SRC must point to the pinned Stock MLX 0.33.0 checkout (SHA-256 and commit pin check unverified)" >&2
+  exit 1
+fi
+
 if [[ -n ${QL_INPUT:-} ]]; then
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
@@ -83,13 +89,12 @@ PY
 
 python3 qpk-mutations.py "$LAKE_BIN"
 
-MLX_ROOT="${1:-${MLX_SRC:-}}"
-if [ -n "$MLX_ROOT" ]; then
-  echo "==> [quicklean] Verifying 28 Stock MLX 0.33.0 SHA-256 pins against $MLX_ROOT"
-  python3 verify_mlx_pin.py --mlx-root "$MLX_ROOT"
-  (cd "$MLX_ROOT" && shasum -a 256 -c "$DIR/ast/stock.sha256")
-else
-  echo "==> [quicklean] Skipping MLX SHA-256 pin check (set MLX_SRC=/path/to/mlx to enable)"
-fi
+echo "==> [quicklean] Verifying 28 Stock MLX 0.33.0 SHA-256 pins against $MLX_ROOT"
+python3 verify_mlx_pin.py --mlx-root "$MLX_ROOT"
+(cd "$MLX_ROOT" && shasum -a 256 -c "$DIR/ast/stock.sha256")
 
-echo "==> [quicklean] ALL LEAN 4 CHECKS PASSED"
+if [[ -n ${QL_INPUT:-} ]]; then
+  echo "==> [quicklean] ALL LEAN 4 CHECKS PASSED"
+else
+  echo "INCOMPLETE: QL_INPUT unset — Lean proofs and MLX pins checked against committed artifacts only (extraction and stock_rms_order unverified)" >&2
+fi
