@@ -1,0 +1,240 @@
+{
+  "mlx/backend/metal/kernels/unary_ops.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/binary_ops.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/ternary_ops.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/copy.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/arange.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/dot.h": {
+    "std": "3.2",
+    "preludes": []
+  },
+  "mlx/backend/metal/kernels/gemv.h": {
+    "std": "3.2",
+    "preludes": []
+  },
+  "mlx/backend/metal/kernels/quantized.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm.h\"",
+      "#include \"mlx/backend/metal/kernels/quantized_utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/quantized_nax.h": {
+    "std": "4.0",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/nax.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/loader.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/fp_quantized.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm.h\"",
+      "#include \"mlx/backend/metal/kernels/quantized_utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/sdpa_vector.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/softmax.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_common>",
+      "#include <metal_simdgroup>",
+      "using namespace metal;",
+      "#include \"mlx/backend/metal/kernels/defines.h\"",
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/scan.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_math>",
+      "#include <metal_simdgroup>",
+      "#include \"mlx/backend/metal/kernels/defines.h\"",
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/sort.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/gated_delta_update.h": {
+    "std": "3.2",
+    "preludes": []
+  },
+  "mlx/backend/metal/kernels/reduction/reduce_row.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_atomic>",
+      "#include <metal_simdgroup>",
+      "#include \"mlx/backend/metal/kernels/defines.h\"",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/atomic.h\"",
+      "#include \"mlx/backend/metal/kernels/reduction/ops.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/indexing/gather.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "using namespace metal;",
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/indexing/gather_axis.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "using namespace metal;",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/indexing/indexing.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/indexing/scatter_axis.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "using namespace metal;",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/atomic.h\"",
+      "#include \"mlx/backend/metal/kernels/indexing/indexing.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h": {
+    "std": "4.0",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm_nax.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_splitk_nax.h": {
+    "std": "4.0",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm_nax.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_splitk.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused_nax.h": {
+    "std": "4.0",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm_nax.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_gather.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_segmented.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_masked.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include <metal_stdlib>",
+      "#include \"mlx/backend/metal/kernels/utils.h\"",
+      "#include \"mlx/backend/metal/kernels/steel/gemm/gemm.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h": {
+    "std": "4.0",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h": {
+    "std": "3.2",
+    "preludes": [
+      "#include \"mlx/backend/metal/kernels/utils.h\""
+    ]
+  },
+  "mlx/backend/metal/kernels/rms_norm.metal": {
+    "std": "3.2",
+    "preludes": []
+  },
+  "mlx/backend/metal/kernels/layer_norm.metal": {
+    "std": "3.2",
+    "preludes": []
+  },
+  "mlx/backend/metal/kernels/rope.metal": {
+    "std": "3.2",
+    "preludes": []
+  },
+  "mlx/backend/metal/kernels/arg_reduce.metal": {
+    "std": "3.2",
+    "preludes": []
+  },
+  "mlx/backend/metal/kernels/random.metal": {
+    "std": "3.2",
+    "preludes": []
+  },
+  "mlx/backend/metal/kernels/conv.metal": {
+    "std": "3.2",
+    "preludes": []
+  }
+}

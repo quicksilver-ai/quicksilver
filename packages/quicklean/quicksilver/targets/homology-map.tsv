@@ -1,0 +1,533 @@
+qs_file	qs_kernel	qs_op	qs_helper	family	mlx_file	mlx_kernel	template_instantiation	kind	notes
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=0:exp]	0	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Exp	Exp::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=0
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=1:log]	1	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Log	Log::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=1
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=2:log1p]	2	qs_apply_unary_f,qs_log1p	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Log1p	Log1p::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=2
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=3:tanh]	3	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Tanh	Tanh::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=3
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=4:abs]	4	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Abs	Abs::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=4
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=5:sqrt]	5	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sqrt	Sqrt::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=5
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=6:rsqrt]	6	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Rsqrt	Rsqrt::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=6
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=7:sign]	7	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sign	Sign::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=7
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=8:neg]	8	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Negative	Negative::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=8
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=9:cos]	9	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Cos	Cos::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=9
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=10:sin]	10	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sin	Sin::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=10
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=11:square]	11	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Square	Square::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=11
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=12:floor]	12	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Floor	Floor::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=12
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=13:ceil]	13	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Ceil	Ceil::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=13
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=14:round]	14	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Round	Round::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=14
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=16:log2]	16	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Log2	Log2::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=16
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=17:sigmoid]	17	qs_apply_unary_f,qs_safe_sigmoid	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sigmoid	Sigmoid::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=17
+src/metal/qs_elem_ops.metal	qs_unary_bf16[op=18:erf]	18	qs_apply_unary_f,qs_erf	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Erf	Erf::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=18
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=0:exp]	0	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Exp	Exp::operator()<float>	homologous	qs_elem_ops switch op=0
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=1:log]	1	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Log	Log::operator()<float>	homologous	qs_elem_ops switch op=1
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=2:log1p]	2	qs_apply_unary_f,qs_log1p	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Log1p	Log1p::operator()<float>	homologous	qs_elem_ops switch op=2
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=3:tanh]	3	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Tanh	Tanh::operator()<float>	homologous	qs_elem_ops switch op=3
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=4:abs]	4	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Abs	Abs::operator()<float>	homologous	qs_elem_ops switch op=4
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=5:sqrt]	5	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sqrt	Sqrt::operator()<float>	homologous	qs_elem_ops switch op=5
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=6:rsqrt]	6	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Rsqrt	Rsqrt::operator()<float>	homologous	qs_elem_ops switch op=6
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=7:sign]	7	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sign	Sign::operator()<float>	homologous	qs_elem_ops switch op=7
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=8:neg]	8	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Negative	Negative::operator()<float>	homologous	qs_elem_ops switch op=8
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=9:cos]	9	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Cos	Cos::operator()<float>	homologous	qs_elem_ops switch op=9
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=10:sin]	10	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sin	Sin::operator()<float>	homologous	qs_elem_ops switch op=10
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=11:square]	11	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Square	Square::operator()<float>	homologous	qs_elem_ops switch op=11
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=12:floor]	12	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Floor	Floor::operator()<float>	homologous	qs_elem_ops switch op=12
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=13:ceil]	13	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Ceil	Ceil::operator()<float>	homologous	qs_elem_ops switch op=13
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=14:round]	14	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Round	Round::operator()<float>	homologous	qs_elem_ops switch op=14
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=16:log2]	16	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Log2	Log2::operator()<float>	homologous	qs_elem_ops switch op=16
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=17:sigmoid]	17	qs_apply_unary_f,qs_safe_sigmoid	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sigmoid	Sigmoid::operator()<float>	homologous	qs_elem_ops switch op=17
+src/metal/qs_elem_ops.metal	qs_unary_f32[op=18:erf]	18	qs_apply_unary_f,qs_erf	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Erf	Erf::operator()<float>	homologous	qs_elem_ops switch op=18
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=0:exp]	0	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Exp	Exp::operator()<half>	homologous	qs_elem_ops switch op=0
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=1:log]	1	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Log	Log::operator()<half>	homologous	qs_elem_ops switch op=1
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=2:log1p]	2	qs_apply_unary_f,qs_log1p	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Log1p	Log1p::operator()<half>	homologous	qs_elem_ops switch op=2
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=3:tanh]	3	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Tanh	Tanh::operator()<half>	homologous	qs_elem_ops switch op=3
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=4:abs]	4	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Abs	Abs::operator()<half>	homologous	qs_elem_ops switch op=4
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=5:sqrt]	5	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sqrt	Sqrt::operator()<half>	homologous	qs_elem_ops switch op=5
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=6:rsqrt]	6	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Rsqrt	Rsqrt::operator()<half>	homologous	qs_elem_ops switch op=6
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=7:sign]	7	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sign	Sign::operator()<half>	homologous	qs_elem_ops switch op=7
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=8:neg]	8	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Negative	Negative::operator()<half>	homologous	qs_elem_ops switch op=8
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=9:cos]	9	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Cos	Cos::operator()<half>	homologous	qs_elem_ops switch op=9
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=10:sin]	10	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sin	Sin::operator()<half>	homologous	qs_elem_ops switch op=10
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=11:square]	11	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Square	Square::operator()<half>	homologous	qs_elem_ops switch op=11
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=12:floor]	12	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Floor	Floor::operator()<half>	homologous	qs_elem_ops switch op=12
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=13:ceil]	13	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Ceil	Ceil::operator()<half>	homologous	qs_elem_ops switch op=13
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=14:round]	14	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Round	Round::operator()<half>	homologous	qs_elem_ops switch op=14
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=16:log2]	16	qs_apply_unary_f	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Log2	Log2::operator()<half>	homologous	qs_elem_ops switch op=16
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=17:sigmoid]	17	qs_apply_unary_f,qs_safe_sigmoid	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sigmoid	Sigmoid::operator()<half>	homologous	qs_elem_ops switch op=17
+src/metal/qs_elem_ops.metal	qs_unary_f16[op=18:erf]	18	qs_apply_unary_f,qs_erf	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Erf	Erf::operator()<half>	homologous	qs_elem_ops switch op=18
+src/metal/qs_elem_ops.metal	qs_unary_i32[op=4:abs]	4	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Abs	Abs::operator()<int32_t>	homologous	qs_elem_ops int unary
+src/metal/qs_elem_ops.metal	qs_unary_i32[op=7:sign]	7	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sign	Sign::operator()<int32_t>	homologous	qs_elem_ops int unary
+src/metal/qs_elem_ops.metal	qs_unary_i32[op=8:neg]	8	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Negative	Negative::operator()<int32_t>	homologous	qs_elem_ops int unary
+src/metal/qs_elem_ops.metal	qs_unary_i32[op=11:square]	11	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Square	Square::operator()<int32_t>	homologous	qs_elem_ops int unary
+src/metal/qs_elem_ops.metal	qs_unary_u32[op=7:sign]	7	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sign	Sign::operator()<uint32_t>	homologous	qs_elem_ops uint unary
+src/metal/qs_elem_ops.metal	qs_unary_u32[op=8:neg]	8	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Negative	Negative::operator()<uint32_t>	homologous	qs_elem_ops uint unary
+src/metal/qs_elem_ops.metal	qs_unary_u32[op=11:square]	11	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Square	Square::operator()<uint32_t>	homologous	qs_elem_ops uint unary
+src/metal/qs_elem_ops.metal	qs_unary_bool	15	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	LogicalNot	LogicalNot::operator()<bool>	homologous	qs_elem_ops bool unary
+src/metal/qs_elem_ops.metal	qs_isfinite_bf16	-	-	elem_unary	-	-	-	non-homologous	MLX composes isfinite in ops.cpp (no single Metal kernel)
+src/metal/qs_elem_ops.metal	qs_isfinite_f32	-	-	elem_unary	-	-	-	non-homologous	MLX composes isfinite in ops.cpp (no single Metal kernel)
+src/metal/qs_elem_ops.metal	qs_isfinite_f16	-	-	elem_unary	-	-	-	non-homologous	MLX composes isfinite in ops.cpp (no single Metal kernel)
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=0:add]	0	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=0
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=1:sub]	1	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Subtract	Subtract::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=1
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=2:mul]	2	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Multiply	Multiply::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=2
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=3:div]	3	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Divide	Divide::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=3
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=4:floor_div]	4	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	FloorDivide::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=4
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=5:maximum]	5	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	Maximum::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=5
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=6:minimum]	6	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	Minimum::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=7:logaddexp]	7	qs_logaddexp_bf16,qs_log1p_bf16	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LogAddExp	LogAddExp::operator()<bfloat16_t>	homologous	qs_elem_ops binary_ops.h:129-141
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=8:pow]	8	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Power	Power::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=8
+src/metal/qs_elem_ops.metal	qs_bin_bf16[op=9:remainder]	9	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Remainder	Remainder::operator()<bfloat16_t>	homologous	qs_elem_ops switch op=9
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=0:add]	0	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 switch op=0
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=1:sub]	1	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Subtract	Subtract::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 switch op=1
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=2:mul]	2	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Multiply	Multiply::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 switch op=2
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=3:div]	3	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Divide	Divide::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 switch op=3
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=4:floor_div]	4	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	FloorDivide::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 switch op=4
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=5:maximum]	5	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	Maximum::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 switch op=5
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=6:minimum]	6	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	Minimum::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=7:logaddexp]	7	qs_logaddexp_bf16,qs_log1p_bf16	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LogAddExp	LogAddExp::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 binary_ops.h:129-141
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=8:pow]	8	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Power	Power::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 switch op=8
+src/metal/qs_elem_ops.metal	qs_bin_bf16_bcast_v8[op=9:remainder]	9	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Remainder	Remainder::operator()<bfloat16_t>	homologous	qs_elem_ops vec8 switch op=9
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=0:add]	0	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<float>	homologous	qs_elem_ops switch op=0
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=1:sub]	1	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Subtract	Subtract::operator()<float>	homologous	qs_elem_ops switch op=1
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=2:mul]	2	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Multiply	Multiply::operator()<float>	homologous	qs_elem_ops switch op=2
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=3:div]	3	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Divide	Divide::operator()<float>	homologous	qs_elem_ops switch op=3
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=4:floor_div]	4	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	FloorDivide::operator()<float>	homologous	qs_elem_ops switch op=4
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=5:maximum]	5	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	Maximum::operator()<float>	homologous	qs_elem_ops switch op=5
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=6:minimum]	6	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	Minimum::operator()<float>	homologous	qs_elem_ops switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=7:logaddexp]	7	qs_apply_bin_f,qs_logaddexp,qs_log1p	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LogAddExp	LogAddExp::operator()<float>	homologous	qs_elem_ops binary_ops.h:129-141
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=8:pow]	8	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Power	Power::operator()<float>	homologous	qs_elem_ops switch op=8
+src/metal/qs_elem_ops.metal	qs_bin_f32[op=9:remainder]	9	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Remainder	Remainder::operator()<float>	homologous	qs_elem_ops switch op=9
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=0:add]	0	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<half>	homologous	qs_elem_ops switch op=0
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=1:sub]	1	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Subtract	Subtract::operator()<half>	homologous	qs_elem_ops switch op=1
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=2:mul]	2	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Multiply	Multiply::operator()<half>	homologous	qs_elem_ops switch op=2
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=3:div]	3	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Divide	Divide::operator()<half>	homologous	qs_elem_ops switch op=3
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=4:floor_div]	4	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	FloorDivide::operator()<half>	homologous	qs_elem_ops switch op=4
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=5:maximum]	5	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	Maximum::operator()<half>	homologous	qs_elem_ops switch op=5
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=6:minimum]	6	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	Minimum::operator()<half>	homologous	qs_elem_ops switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=7:logaddexp]	7	qs_apply_bin_f,qs_logaddexp,qs_log1p	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LogAddExp	LogAddExp::operator()<half>	homologous	qs_elem_ops binary_ops.h:129-141
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=8:pow]	8	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Power	Power::operator()<half>	homologous	qs_elem_ops switch op=8
+src/metal/qs_elem_ops.metal	qs_bin_f16[op=9:remainder]	9	qs_apply_bin_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Remainder	Remainder::operator()<half>	homologous	qs_elem_ops switch op=9
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=0:add]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<int32_t>	homologous	qs_elem_ops int switch op=0
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=1:sub]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Subtract	Subtract::operator()<int32_t>	homologous	qs_elem_ops int switch op=1
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=2:mul]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Multiply	Multiply::operator()<int32_t>	homologous	qs_elem_ops int switch op=2
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=3:div]	3	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Divide	Divide::operator()<int32_t>	homologous	qs_elem_ops int switch op=3
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=4:floor_div]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	FloorDivide::operator()<int32_t>	homologous	qs_elem_ops int switch op=4
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=5:maximum]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	Maximum::operator()<int32_t>	homologous	qs_elem_ops int switch op=5
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=6:minimum]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	Minimum::operator()<int32_t>	homologous	qs_elem_ops int switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=9:remainder]	9	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Remainder	Remainder::operator()<int32_t>	homologous	qs_elem_ops int switch op=9
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=10:bit_and]	10	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseAnd	BitwiseAnd::operator()<int32_t>	homologous	qs_elem_ops int switch op=10
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=11:bit_xor]	11	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseXor	BitwiseXor::operator()<int32_t>	homologous	qs_elem_ops int switch op=11
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=12:lshift]	12	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LeftShift	LeftShift::operator()<int32_t>	homologous	qs_elem_ops int switch op=12
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=13:rshift]	13	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	RightShift	RightShift::operator()<int32_t>	homologous	qs_elem_ops int switch op=13
+src/metal/qs_elem_ops.metal	qs_bin_i32[op=14:bit_or]	14	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseOr	BitwiseOr::operator()<int32_t>	homologous	qs_elem_ops int switch op=14
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=0:add]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=0
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=1:sub]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Subtract	Subtract::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=1
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=2:mul]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Multiply	Multiply::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=2
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=3:div]	3	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Divide	Divide::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=3
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=4:floor_div]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	FloorDivide::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=4
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=5:maximum]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	Maximum::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=5
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=6:minimum]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	Minimum::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=9:remainder]	9	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Remainder	Remainder::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=9
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=10:bit_and]	10	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseAnd	BitwiseAnd::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=10
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=11:bit_xor]	11	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseXor	BitwiseXor::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=11
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=12:lshift]	12	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LeftShift	LeftShift::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=12
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=13:rshift]	13	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	RightShift	RightShift::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=13
+src/metal/qs_elem_ops.metal	qs_bin_u32[op=14:bit_or]	14	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseOr	BitwiseOr::operator()<uint32_t>	homologous	qs_elem_ops uint switch op=14
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=0:add]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=0
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=1:sub]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Subtract	Subtract::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=1
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=2:mul]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Multiply	Multiply::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=2
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=3:div]	3	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Divide	Divide::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=3
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=4:floor_div]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	FloorDivide::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=4
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=5:maximum]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	Maximum::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=5
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=6:minimum]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	Minimum::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=10:bit_and]	10	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseAnd	BitwiseAnd::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=10
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=11:bit_xor]	11	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseXor	BitwiseXor::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=11
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=12:lshift]	12	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LeftShift	LeftShift::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=12
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=13:rshift]	13	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	RightShift	RightShift::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=13
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=14:bit_or]	14	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseOr	BitwiseOr::operator()<int64_t>	homologous	qs_elem_ops i64 switch op=14
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=0:add]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=0
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=1:sub]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Subtract	Subtract::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=1
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=2:mul]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Multiply	Multiply::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=2
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=3:div]	3	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Divide	Divide::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=3
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=4:floor_div]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	FloorDivide::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=4
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=5:maximum]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	Maximum::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=5
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=6:minimum]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	Minimum::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=10:bit_and]	10	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseAnd	BitwiseAnd::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=10
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=11:bit_xor]	11	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseXor	BitwiseXor::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=11
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=12:lshift]	12	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LeftShift	LeftShift::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=12
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=13:rshift]	13	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	RightShift	RightShift::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=13
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=14:bit_or]	14	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseOr	BitwiseOr::operator()<uint64_t>	homologous	qs_elem_ops u64 switch op=14
+src/metal/qs_elem_ops.metal	qs_cmp_bf16[op=0:eq]	0	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Equal	Equal::operator()<bfloat16_t>	homologous	qs_elem_ops cmp switch op=0
+src/metal/qs_elem_ops.metal	qs_cmp_bf16[op=1:gt]	1	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Greater	Greater::operator()<bfloat16_t>	homologous	qs_elem_ops cmp switch op=1
+src/metal/qs_elem_ops.metal	qs_cmp_bf16[op=2:ge]	2	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	GreaterEqual	GreaterEqual::operator()<bfloat16_t>	homologous	qs_elem_ops cmp switch op=2
+src/metal/qs_elem_ops.metal	qs_cmp_bf16[op=3:lt]	3	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Less	Less::operator()<bfloat16_t>	homologous	qs_elem_ops cmp switch op=3
+src/metal/qs_elem_ops.metal	qs_cmp_bf16[op=4:le]	4	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LessEqual	LessEqual::operator()<bfloat16_t>	homologous	qs_elem_ops cmp switch op=4
+src/metal/qs_elem_ops.metal	qs_cmp_bf16[op=5:ne]	5	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NotEqual	NotEqual::operator()<bfloat16_t>	homologous	qs_elem_ops cmp switch op=5
+src/metal/qs_elem_ops.metal	qs_cmp_bf16[op=6:nan_eq]	6	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NaNEqual	NaNEqual::operator()<bfloat16_t>	homologous	qs_elem_ops cmp switch op=6
+src/metal/qs_elem_ops.metal	qs_cmp_f32[op=0:eq]	0	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Equal	Equal::operator()<float>	homologous	qs_elem_ops cmp switch op=0
+src/metal/qs_elem_ops.metal	qs_cmp_f32[op=1:gt]	1	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Greater	Greater::operator()<float>	homologous	qs_elem_ops cmp switch op=1
+src/metal/qs_elem_ops.metal	qs_cmp_f32[op=2:ge]	2	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	GreaterEqual	GreaterEqual::operator()<float>	homologous	qs_elem_ops cmp switch op=2
+src/metal/qs_elem_ops.metal	qs_cmp_f32[op=3:lt]	3	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Less	Less::operator()<float>	homologous	qs_elem_ops cmp switch op=3
+src/metal/qs_elem_ops.metal	qs_cmp_f32[op=4:le]	4	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LessEqual	LessEqual::operator()<float>	homologous	qs_elem_ops cmp switch op=4
+src/metal/qs_elem_ops.metal	qs_cmp_f32[op=5:ne]	5	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NotEqual	NotEqual::operator()<float>	homologous	qs_elem_ops cmp switch op=5
+src/metal/qs_elem_ops.metal	qs_cmp_f32[op=6:nan_eq]	6	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NaNEqual	NaNEqual::operator()<float>	homologous	qs_elem_ops cmp switch op=6
+src/metal/qs_elem_ops.metal	qs_cmp_f16[op=0:eq]	0	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Equal	Equal::operator()<half>	homologous	qs_elem_ops cmp switch op=0
+src/metal/qs_elem_ops.metal	qs_cmp_f16[op=1:gt]	1	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Greater	Greater::operator()<half>	homologous	qs_elem_ops cmp switch op=1
+src/metal/qs_elem_ops.metal	qs_cmp_f16[op=2:ge]	2	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	GreaterEqual	GreaterEqual::operator()<half>	homologous	qs_elem_ops cmp switch op=2
+src/metal/qs_elem_ops.metal	qs_cmp_f16[op=3:lt]	3	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Less	Less::operator()<half>	homologous	qs_elem_ops cmp switch op=3
+src/metal/qs_elem_ops.metal	qs_cmp_f16[op=4:le]	4	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LessEqual	LessEqual::operator()<half>	homologous	qs_elem_ops cmp switch op=4
+src/metal/qs_elem_ops.metal	qs_cmp_f16[op=5:ne]	5	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NotEqual	NotEqual::operator()<half>	homologous	qs_elem_ops cmp switch op=5
+src/metal/qs_elem_ops.metal	qs_cmp_f16[op=6:nan_eq]	6	qs_apply_cmp_f	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NaNEqual	NaNEqual::operator()<half>	homologous	qs_elem_ops cmp switch op=6
+src/metal/qs_elem_ops.metal	qs_cmp_i32[op=0:eq]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Equal	Equal::operator()<int32_t>	homologous	qs_elem_ops i32 cmp op=0
+src/metal/qs_elem_ops.metal	qs_cmp_i32[op=1:gt]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Greater	Greater::operator()<int32_t>	homologous	qs_elem_ops i32 cmp op=1
+src/metal/qs_elem_ops.metal	qs_cmp_i32[op=2:ge]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	GreaterEqual	GreaterEqual::operator()<int32_t>	homologous	qs_elem_ops i32 cmp op=2
+src/metal/qs_elem_ops.metal	qs_cmp_i32[op=3:lt]	3	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Less	Less::operator()<int32_t>	homologous	qs_elem_ops i32 cmp op=3
+src/metal/qs_elem_ops.metal	qs_cmp_i32[op=4:le]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LessEqual	LessEqual::operator()<int32_t>	homologous	qs_elem_ops i32 cmp op=4
+src/metal/qs_elem_ops.metal	qs_cmp_i32[op=5:ne]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NotEqual	NotEqual::operator()<int32_t>	homologous	qs_elem_ops i32 cmp op=5
+src/metal/qs_elem_ops.metal	qs_cmp_i32[op=6:nan_eq]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NaNEqual	NaNEqual::operator()<int32_t>	homologous	qs_elem_ops i32 cmp op=6
+src/metal/qs_elem_ops.metal	qs_cmp_u32[op=0:eq]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Equal	Equal::operator()<uint32_t>	homologous	qs_elem_ops u32 cmp op=0
+src/metal/qs_elem_ops.metal	qs_cmp_u32[op=1:gt]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Greater	Greater::operator()<uint32_t>	homologous	qs_elem_ops u32 cmp op=1
+src/metal/qs_elem_ops.metal	qs_cmp_u32[op=2:ge]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	GreaterEqual	GreaterEqual::operator()<uint32_t>	homologous	qs_elem_ops u32 cmp op=2
+src/metal/qs_elem_ops.metal	qs_cmp_u32[op=3:lt]	3	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Less	Less::operator()<uint32_t>	homologous	qs_elem_ops u32 cmp op=3
+src/metal/qs_elem_ops.metal	qs_cmp_u32[op=4:le]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LessEqual	LessEqual::operator()<uint32_t>	homologous	qs_elem_ops u32 cmp op=4
+src/metal/qs_elem_ops.metal	qs_cmp_u32[op=5:ne]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NotEqual	NotEqual::operator()<uint32_t>	homologous	qs_elem_ops u32 cmp op=5
+src/metal/qs_elem_ops.metal	qs_cmp_u32[op=6:nan_eq]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NaNEqual	NaNEqual::operator()<uint32_t>	homologous	qs_elem_ops u32 cmp op=6
+src/metal/qs_elem_ops.metal	qs_cmp_i64[op=0:eq]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Equal	Equal::operator()<int64_t>	homologous	qs_elem_ops i64 cmp op=0
+src/metal/qs_elem_ops.metal	qs_cmp_i64[op=1:gt]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Greater	Greater::operator()<int64_t>	homologous	qs_elem_ops i64 cmp op=1
+src/metal/qs_elem_ops.metal	qs_cmp_i64[op=2:ge]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	GreaterEqual	GreaterEqual::operator()<int64_t>	homologous	qs_elem_ops i64 cmp op=2
+src/metal/qs_elem_ops.metal	qs_cmp_i64[op=3:lt]	3	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Less	Less::operator()<int64_t>	homologous	qs_elem_ops i64 cmp op=3
+src/metal/qs_elem_ops.metal	qs_cmp_i64[op=4:le]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LessEqual	LessEqual::operator()<int64_t>	homologous	qs_elem_ops i64 cmp op=4
+src/metal/qs_elem_ops.metal	qs_cmp_i64[op=5:ne]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NotEqual	NotEqual::operator()<int64_t>	homologous	qs_elem_ops i64 cmp op=5
+src/metal/qs_elem_ops.metal	qs_cmp_i64[op=6:nan_eq]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NaNEqual	NaNEqual::operator()<int64_t>	homologous	qs_elem_ops i64 cmp op=6
+src/metal/qs_elem_ops.metal	qs_cmp_u64[op=0:eq]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Equal	Equal::operator()<uint64_t>	homologous	qs_elem_ops u64 cmp op=0
+src/metal/qs_elem_ops.metal	qs_cmp_u64[op=1:gt]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Greater	Greater::operator()<uint64_t>	homologous	qs_elem_ops u64 cmp op=1
+src/metal/qs_elem_ops.metal	qs_cmp_u64[op=2:ge]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	GreaterEqual	GreaterEqual::operator()<uint64_t>	homologous	qs_elem_ops u64 cmp op=2
+src/metal/qs_elem_ops.metal	qs_cmp_u64[op=3:lt]	3	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Less	Less::operator()<uint64_t>	homologous	qs_elem_ops u64 cmp op=3
+src/metal/qs_elem_ops.metal	qs_cmp_u64[op=4:le]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LessEqual	LessEqual::operator()<uint64_t>	homologous	qs_elem_ops u64 cmp op=4
+src/metal/qs_elem_ops.metal	qs_cmp_u64[op=5:ne]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NotEqual	NotEqual::operator()<uint64_t>	homologous	qs_elem_ops u64 cmp op=5
+src/metal/qs_elem_ops.metal	qs_cmp_u64[op=6:nan_eq]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NaNEqual	NaNEqual::operator()<uint64_t>	homologous	qs_elem_ops u64 cmp op=6
+src/metal/qs_elem_ops.metal	qs_cmp_u8[op=0:eq]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Equal	Equal::operator()<uint8_t>	homologous	qs_elem_ops u8 cmp op=0
+src/metal/qs_elem_ops.metal	qs_cmp_u8[op=1:gt]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Greater	Greater::operator()<uint8_t>	homologous	qs_elem_ops u8 cmp op=1
+src/metal/qs_elem_ops.metal	qs_cmp_u8[op=2:ge]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	GreaterEqual	GreaterEqual::operator()<uint8_t>	homologous	qs_elem_ops u8 cmp op=2
+src/metal/qs_elem_ops.metal	qs_cmp_u8[op=3:lt]	3	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Less	Less::operator()<uint8_t>	homologous	qs_elem_ops u8 cmp op=3
+src/metal/qs_elem_ops.metal	qs_cmp_u8[op=4:le]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LessEqual	LessEqual::operator()<uint8_t>	homologous	qs_elem_ops u8 cmp op=4
+src/metal/qs_elem_ops.metal	qs_cmp_u8[op=5:ne]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NotEqual	NotEqual::operator()<uint8_t>	homologous	qs_elem_ops u8 cmp op=5
+src/metal/qs_elem_ops.metal	qs_cmp_u8[op=6:nan_eq]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	NaNEqual	NaNEqual::operator()<uint8_t>	homologous	qs_elem_ops u8 cmp op=6
+src/metal/qs_elem_ops.metal	qs_logical_bool[op=0:and]	0	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LogicalAnd	LogicalAnd::operator()<bool>	homologous	qs_elem_ops logical bool
+src/metal/qs_elem_ops.metal	qs_logical_bool[op=1:or]	1	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LogicalOr	LogicalOr::operator()<bool>	homologous	qs_elem_ops logical bool
+src/metal/qs_elem_ops.metal	qs_logical_bool[op=2:xor]	2	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseXor	BitwiseXor::operator()<bool>	homologous	qs_elem_ops logical bool
+src/metal/qs_elem_ops.metal	qs_where_u8	-	-	elem_binary	mlx/backend/metal/kernels/ternary_ops.h	Select	Select::operator()<uint8_t>	homologous	broadcasting where u8
+src/metal/qs_elem_ops.metal	qs_where_u16	-	-	elem_binary	mlx/backend/metal/kernels/ternary_ops.h	Select	Select::operator()<uint16_t>	homologous	broadcasting where u16
+src/metal/qs_elem_ops.metal	qs_where_u32	-	-	elem_binary	mlx/backend/metal/kernels/ternary_ops.h	Select	Select::operator()<uint32_t>	homologous	broadcasting where u32
+src/metal/qs_elem_ops.metal	qs_where_u64	-	-	elem_binary	mlx/backend/metal/kernels/ternary_ops.h	Select	Select::operator()<uint64_t>	homologous	broadcasting where u64
+src/metal/qs_elem_ops.metal	qs_cast_any	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<T, U>	homologous	universal strided cast
+src/metal/qs_elem_ops.metal	qs_arange_f32	-	-	copy_layout	mlx/backend/metal/kernels/arange.h	arange	arange<float>	homologous	arange f32
+src/metal/qs_elem_ops.metal	qs_arange_bf16	-	-	copy_layout	mlx/backend/metal/kernels/arange.h	arange	arange<bfloat16_t>	homologous	arange bf16
+src/metal/qs_elem_ops.metal	qs_arange_f16	-	-	copy_layout	mlx/backend/metal/kernels/arange.h	arange	arange<half>	homologous	arange f16
+src/metal/qs_elem_ops.metal	qs_arange_i32	-	-	copy_layout	mlx/backend/metal/kernels/arange.h	arange	arange<int32_t>	homologous	arange i32
+src/metal/qs_elem_ops.metal	qs_arange_u32	-	-	copy_layout	mlx/backend/metal/kernels/arange.h	arange	arange<uint32_t>	homologous	arange u32
+src/metal/qs_elem_ops.metal	qs_fill_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<uint8_t, uint8_t>	homologous	scalar fill u8
+src/metal/qs_elem_ops.metal	qs_fill_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<uint16_t, uint16_t>	homologous	scalar fill u16
+src/metal/qs_elem_ops.metal	qs_fill_u64	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<uint64_t, uint64_t>	homologous	scalar fill u64
+src/metal/qs_elem_ops.metal	qs_fill_u128x4	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<uint32_t, uint32_t, 4>	homologous	vectorized fill 128-bit
+src/metal/qs_elem_ops.metal	qs_copy_strided_u64	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint64_t, uint64_t>	homologous	strided copy u64
+src/metal/qs_elem_ops.metal	qs_pad_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint8_t, uint8_t>	homologous	constant pad u8
+src/metal/qs_elem_ops.metal	qs_pad_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint16_t, uint16_t>	homologous	constant pad u16
+src/metal/qs_elem_ops.metal	qs_pad_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint32_t, uint32_t>	homologous	constant pad u32
+src/metal/qs_elem_ops.metal	qs_pad_u64	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint64_t, uint64_t>	homologous	constant pad u64
+src/metal/qs_elem_ops.metal	qs_elem_slice_update_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint8_t, uint8_t>	homologous	slice update u8
+src/metal/qs_elem_ops.metal	qs_elem_slice_update_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint16_t, uint16_t>	homologous	slice update u16
+src/metal/qs_elem_ops.metal	qs_elem_slice_update_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint32_t, uint32_t>	homologous	slice update u32
+src/metal/qs_elem_ops.metal	qs_elem_slice_update_u64	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint64_t, uint64_t>	homologous	slice update u64
+src/metal/qs_elem_ops.metal	qs_dyn_slice_update_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg_dynamic	copy_gg_dynamic<uint8_t, uint8_t>	homologous	dynamic slice update u8
+src/metal/qs_elem_ops.metal	qs_dyn_slice_update_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg_dynamic	copy_gg_dynamic<uint16_t, uint16_t>	homologous	dynamic slice update u16
+src/metal/qs_elem_ops.metal	qs_dyn_slice_update_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg_dynamic	copy_gg_dynamic<uint32_t, uint32_t>	homologous	dynamic slice update u32
+src/metal/qs_elem_ops.metal	qs_dyn_slice_update_u64	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg_dynamic	copy_gg_dynamic<uint64_t, uint64_t>	homologous	dynamic slice update u64
+src/metal/qs_elem_ops.metal	qs_copy_into_slice_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint8_t, uint8_t>	homologous	copy into slice u8
+src/metal/qs_elem_ops.metal	qs_copy_into_slice_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint16_t, uint16_t>	homologous	copy into slice u16
+src/metal/qs_elem_ops.metal	qs_copy_into_slice_u16x4	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint16_t, uint16_t, 4>	homologous	copy into slice u16x4
+src/metal/qs_elem_ops.metal	qs_copy_into_slice_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint32_t, uint32_t>	homologous	copy into slice u32
+src/metal/qs_elem_ops.metal	qs_copy_into_slice_u64	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint64_t, uint64_t>	homologous	copy into slice u64
+src/metal/qs_elem_ops.metal	qs_tile_general_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint8_t, uint8_t>	homologous	general tile u8
+src/metal/qs_elem_ops.metal	qs_tile_general_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint16_t, uint16_t>	homologous	general tile u16
+src/metal/qs_elem_ops.metal	qs_tile_general_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint32_t, uint32_t>	homologous	general tile u32
+src/metal/qs_elem_ops.metal	qs_tile_general_u64	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint64_t, uint64_t>	homologous	general tile u64
+src/metal/qs_elem_ops.metal	qs_tile_vec16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint32_t, uint32_t, 4>	homologous	vec16 tile
+src/metal/qs_elem_ops.metal	qs_elem_reduce_axis_f32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<float, float, Sum<float>>	homologous	axis reduction f32
+src/metal/qs_elem_ops.metal	qs_elem_reduce_axis_bf16	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<bfloat16_t, bfloat16_t, Sum<bfloat16_t>>	homologous	axis reduction bf16
+src/metal/qs_elem_ops.metal	qs_elem_reduce_axis_i32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<int32_t, int32_t, Sum<int32_t>>	homologous	axis reduction i32
+src/metal/qs_elem_ops.metal	qs_reduce_axis_bool	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<bool, bool, And<bool>>	homologous	axis reduction bool
+src/metal/qs_elem_ops.metal	qs_reduce_axis_u32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<uint32_t, uint32_t, Sum<uint32_t>>	homologous	axis reduction u32
+src/metal/qs_elem_ops.metal	qs_reduce_axis_i64	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<int64_t, int64_t, Sum<int64_t>>	homologous	axis reduction i64
+src/metal/qs_elem_ops.metal	qs_reduce_axis_u64	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<uint64_t, uint64_t, Sum<uint64_t>>	homologous	axis reduction u64
+src/metal/qs_elem_ops.metal	qs_argmax_axis_f32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/arg_reduce.metal	arg_reduce_general	arg_reduce_general<float, ArgMax<float>>	homologous	argmax/argmin f32
+src/metal/qs_elem_ops.metal	qs_argmax_axis_bf16	-	-	reduce_scan_sort	mlx/backend/metal/kernels/arg_reduce.metal	arg_reduce_general	arg_reduce_general<bfloat16_t, ArgMax<bfloat16_t>>	homologous	argmax/argmin bf16
+src/metal/qs_elem_ops.metal	qs_argmax_axis_i32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/arg_reduce.metal	arg_reduce_general	arg_reduce_general<int32_t, ArgMax<int32_t>>	homologous	argmax/argmin i32
+src/metal/qs_elem_ops.metal	qs_elem_softmax_axis_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_looped	softmax_looped<float, float>	homologous	axis softmax f32
+src/metal/qs_elem_ops.metal	qs_elem_softmax_axis_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_looped	softmax_looped<bfloat16_t, float>	homologous	axis softmax bf16
+src/metal/qs_elem_ops.metal	qs_cum_axis_f32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/scan.h	contiguous_scan	contiguous_scan<float, float, CumSum<float>, 4, true, false>	homologous	cumsum/cummax f32
+src/metal/qs_elem_ops.metal	qs_cum_axis_bf16	-	-	reduce_scan_sort	mlx/backend/metal/kernels/scan.h	contiguous_scan	contiguous_scan<bfloat16_t, bfloat16_t, CumSum<bfloat16_t>, 4, true, false>	homologous	cumsum/cummax bf16
+src/metal/qs_elem_ops.metal	qs_cum_axis_i32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/scan.h	contiguous_scan	contiguous_scan<int32_t, int32_t, CumSum<int32_t>, 4, true, false>	homologous	cumsum/cummax i32
+src/metal/qs_elem_ops.metal	qs_take_axis_u8	-	-	indexing	mlx/backend/metal/kernels/indexing/gather.h	gather_impl	gather_impl<uint8_t, uint32_t, 1, 1, int64_t>	homologous	take axis u8
+src/metal/qs_elem_ops.metal	qs_take_axis_u16	-	-	indexing	mlx/backend/metal/kernels/indexing/gather.h	gather_impl	gather_impl<uint16_t, uint32_t, 1, 1, int64_t>	homologous	take axis u16
+src/metal/qs_elem_ops.metal	qs_take_axis_u32	-	-	indexing	mlx/backend/metal/kernels/indexing/gather.h	gather_impl	gather_impl<uint32_t, uint32_t, 1, 1, int64_t>	homologous	take axis u32
+src/metal/qs_elem_ops.metal	qs_take_axis_u64	-	-	indexing	mlx/backend/metal/kernels/indexing/gather.h	gather_impl	gather_impl<uint64_t, uint32_t, 1, 1, int64_t>	homologous	take axis u64
+src/metal/qs_elem_ops.metal	qs_take_along_u8	-	-	indexing	mlx/backend/metal/kernels/indexing/gather_axis.h	gather_axis	gather_axis<uint8_t, uint32_t, int64_t, true, true>	homologous	take_along_axis u8
+src/metal/qs_elem_ops.metal	qs_take_along_u16	-	-	indexing	mlx/backend/metal/kernels/indexing/gather_axis.h	gather_axis	gather_axis<uint16_t, uint32_t, int64_t, true, true>	homologous	take_along_axis u16
+src/metal/qs_elem_ops.metal	qs_take_along_u32	-	-	indexing	mlx/backend/metal/kernels/indexing/gather_axis.h	gather_axis	gather_axis<uint32_t, uint32_t, int64_t, true, true>	homologous	take_along_axis u32
+src/metal/qs_elem_ops.metal	qs_take_along_u64	-	-	indexing	mlx/backend/metal/kernels/indexing/gather_axis.h	gather_axis	gather_axis<uint64_t, uint32_t, int64_t, true, true>	homologous	take_along_axis u64
+src/metal/qs_elem_ops.metal	qs_put_along_u8	-	-	indexing	mlx/backend/metal/kernels/indexing/scatter_axis.h	scatter_axis	scatter_axis<uint8_t, uint32_t, int64_t, Assign, true, true>	homologous	put_along_axis u8
+src/metal/qs_elem_ops.metal	qs_put_along_u16	-	-	indexing	mlx/backend/metal/kernels/indexing/scatter_axis.h	scatter_axis	scatter_axis<uint16_t, uint32_t, int64_t, Assign, true, true>	homologous	put_along_axis u16
+src/metal/qs_elem_ops.metal	qs_put_along_u32	-	-	indexing	mlx/backend/metal/kernels/indexing/scatter_axis.h	scatter_axis	scatter_axis<uint32_t, uint32_t, int64_t, Assign, true, true>	homologous	put_along_axis u32
+src/metal/qs_elem_ops.metal	qs_scatter_add_f32	-	-	indexing	mlx/backend/metal/kernels/indexing/scatter_axis.h	scatter_axis	scatter_axis<float, uint32_t, int64_t, Sum, true, true>	homologous	scatter_add f32
+src/metal/qs_elem_ops.metal	qs_scatter_add_bf16	-	-	indexing	mlx/backend/metal/kernels/indexing/scatter_axis.h	scatter_axis	scatter_axis<bfloat16_t, uint32_t, int64_t, Sum, true, true>	homologous	scatter_add bf16
+src/metal/qs_elem_ops.metal	qs_scatter_add_i32	-	-	indexing	mlx/backend/metal/kernels/indexing/scatter_axis.h	scatter_axis	scatter_axis<int32_t, uint32_t, int64_t, Sum, true, true>	homologous	scatter_add i32
+src/metal/qs_elem_ops.metal	qs_argsort_small	-	-	reduce_scan_sort	mlx/backend/metal/kernels/sort.h	KernelMergeSort	KernelMergeSort<float, uint32_t, true>	homologous	single-TG bitonic sort/argsort
+src/metal/qs_elem_ops.metal	qs_bitonic_init	-	-	reduce_scan_sort	mlx/backend/metal/kernels/sort.h	KernelMultiBlockMergeSort	KernelMultiBlockMergeSort<float, uint32_t, true>	homologous	multi-stage sort init
+src/metal/qs_elem_ops.metal	qs_bitonic_step_global	-	-	reduce_scan_sort	mlx/backend/metal/kernels/sort.h	KernelMultiBlockMergeSort	KernelMultiBlockMergeSort<float, uint32_t, true>	homologous	multi-stage sort global step
+src/metal/qs_elem_ops.metal	qs_bitonic_local_block	-	-	reduce_scan_sort	mlx/backend/metal/kernels/sort.h	KernelMultiBlockMergeSort	KernelMultiBlockMergeSort<float, uint32_t, true>	homologous	multi-stage sort local block
+src/metal/qs_elem_ops.metal	qs_bitonic_extract	-	-	reduce_scan_sort	mlx/backend/metal/kernels/sort.h	KernelMultiBlockMergeSort	KernelMultiBlockMergeSort<float, uint32_t, true>	homologous	multi-stage sort extract
+src/metal/qs_elem_ops.metal	qs_quantize_affine_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_quantize	affine_quantize<bfloat16_t, 64, 4>	homologous	quantized.h:2946 affine_quantize
+src/metal/qs_elem_ops.metal	qs_quantize_affine_f32	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_quantize	affine_quantize<float, 64, 4>	homologous	quantized.h:2946 affine_quantize
+src/metal/qs_elem_ops.metal	qs_dequantize_affine_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_dequantize	affine_dequantize<bfloat16_t, 64, 4>	homologous	quantized.h:3060 affine_dequantize
+src/metal/qs_elem_ops.metal	qs_dequantize_affine_f32	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_dequantize	affine_dequantize<float, 64, 4>	homologous	quantized.h:3060 affine_dequantize
+src/metal/qs_elem_ops.metal	qs_threefry_gen	-	-	reduce_scan_sort	mlx/backend/metal/kernels/random.metal	rbitsc	rbitsc	homologous	Threefry 2x32 PRNG
+src/metal/qs_elem_ops.metal	qs_random_categorical	-	-	reduce_scan_sort	-	-	-	non-homologous	MLX composes categorical in random.cpp (no single Metal kernel)
+src/metal/qs_elem_ops.metal	qs_elem_rope_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rope.metal	rope	rope<bfloat16_t, false, true>	homologous	general RoPE bf16
+src/metal/qs_elem_ops.metal	qs_elem_rope_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rope.metal	rope	rope<float, false, true>	homologous	general RoPE f32
+src/metal/qs_elem_ops.metal	qs_conv1d_bf16	-	-	conv_gdn	mlx/backend/metal/kernels/conv.metal	depthwise_conv_1d	depthwise_conv_1d<bfloat16_t>	homologous	conv1d NLC bf16
+src/metal/qs_elem_ops.metal	qs_conv1d_f32	-	-	conv_gdn	mlx/backend/metal/kernels/conv.metal	depthwise_conv_1d	depthwise_conv_1d<float>	homologous	conv1d NLC f32
+src/metal/qs_elem_ops.metal	qs_matmul_gen_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<bfloat16_t, 64, 64, 16, 2, 2, false, false>	homologous	general matmul bf16
+src/metal/qs_elem_ops.metal	qs_matmul_gen_f32	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<float, 64, 64, 16, 2, 2, false, false>	homologous	general matmul f32
+src/metal/qs_elem_ops.metal	qs_matmul_gen_f16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<half, 64, 64, 16, 2, 2, false, false>	homologous	general matmul f16
+src/metal/qs_elem_ops.metal	qs_gather_mm_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_gather.h	gather_mm	gather_mm<bfloat16_t, 64, 64, 16, 2, 2, false, false>	homologous	gather_mm bf16
+src/metal/qs_elem_ops.metal	qs_gather_qmm_affine_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_gather_qmm_t	affine_gather_qmm_t<bfloat16_t, 64, 4, true>	homologous	gather_qmm affine bf16
+src/metal/qs_elem_ops.metal	qs_qmm_affine_gen_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmm_t	affine_qmm_t<bfloat16_t, 64, 4, true>	homologous	general affine qmm bf16
+src/metal/qs_elem_ops.metal	qs_sdpa_masked_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector	sdpa_vector<bfloat16_t, 128, 128>	homologous	masked vector SDPA bf16
+src/metal/qs_elem_ops.metal	qs_sdpa_masked_f32	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector	sdpa_vector<float, 128, 128>	homologous	masked vector SDPA f32
+src/metal/qs_elem_ops.metal	qs_sdpa_masked_mlx_bf16	-	qs_sdpa_masked_mlx	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector	sdpa_vector<bfloat16_t, 128, 128>	homologous	sdpa_vector.h:26-211
+src/metal/qs_elem_ops.metal	qs_sdpa_masked_mlx_f32	-	qs_sdpa_masked_mlx	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector	sdpa_vector<float, 128, 128>	homologous	sdpa_vector.h:26-211
+src/metal/qs_elem_ops.metal	qs_sdpa_masked_mlx_2pass_1_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector_2pass_1	sdpa_vector_2pass_1<bfloat16_t, 128, 128>	homologous	sdpa_vector.h:215-470
+src/metal/qs_elem_ops.metal	qs_sdpa_masked_mlx_2pass_2_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector_2pass_2	sdpa_vector_2pass_2<bfloat16_t, 128>	homologous	sdpa_vector.h:614-687
+src/metal/qs_elem_ops.metal	qs_encode_fp8	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/unary_ops.h	ToFP8	ToFP8::operator()<float>	homologous	FP8 E4M3 encode
+src/metal/qs_elem_ops.metal	qs_decode_fp8	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/unary_ops.h	FromFP8	FromFP8::operator()<uint8_t>	homologous	FP8 E4M3 decode
+src/metal/qs_elem_ops.metal	qs_gated_delta	-	-	conv_gdn	mlx/backend/metal/kernels/gated_delta_update.h	gated_delta_seq	gated_delta_seq<float, float, float>	homologous	gated delta recurrence
+src/metal/qs_elem_ops.metal	qs_ln_f32	-	qs_ln_row	norm_rope_softmax	mlx/backend/metal/kernels/layer_norm.metal	layer_norm_looped	layer_norm_looped<float>	homologous	layer_norm f32
+src/metal/qs_elem_ops.metal	qs_ln_f16	-	qs_ln_row	norm_rope_softmax	mlx/backend/metal/kernels/layer_norm.metal	layer_norm_looped	layer_norm_looped<half>	homologous	layer_norm f16
+src/metal/qs_elem_ops.metal	qs_ln_bf16	-	qs_ln_row	norm_rope_softmax	mlx/backend/metal/kernels/layer_norm.metal	layer_norm_looped	layer_norm_looped<bfloat16_t>	homologous	layer_norm bf16
+src/metal/qs_elem_ops.metal	qs_interval_mm	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_segmented.h	segmented_mm	segmented_mm<float, 64, 64, 16, 2, 2, false, false>	homologous	segmented matmul
+src/metal/qs_elem_ops.metal	qs_mask_mm	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_masked.h	block_masked_gemm	block_masked_gemm<float, 64, 64, 16, 2, 2, false, false>	homologous	block masked matmul
+src/metal/qs_elem_ops.metal	qs_qq_groups	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/fp_quantized.h	fp_quantize_dequantize	fp_quantize_dequantize<float, 32, 4>	homologous	FP4/FP8 group quantize/dequantize
+src/metal/qs_elem_ops.metal	qs_qq_dot	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/fp_quantized.h	fp_qmm_t	fp_qmm_t<float, 32, 4, true>	homologous	FP quantized dot/mm
+src/metal/qs_llm.metal	qs_llm_rmsnorm_residual_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native fused residual+RMSNorm decode kernel
+src/metal/qs_llm.metal	qs_llm_fused_gate_up_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native fused SiLU(gate)*up kernel
+src/metal/qs_llm.metal	qs_llm_rope_paged_kv_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native fused QK-RMSNorm+RoPE+paged-KV append kernel
+src/metal/qs_llm.metal	qs_llm_paged_gqa_attn_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native paged GQA decode attention kernel
+src/metal/qs_llm.metal	qs_llm_moe_route_topk_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native fused MoE softmax/sigmoid top-k router (f32 weights)
+src/metal/qs_llm.metal	qs_llm_moe_route_topk_bf16_out_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native fused MoE softmax/sigmoid top-k router (bf16 weights)
+src/metal/qs_llm.metal	qs_llm_greedy_argmax_bf16	-	-	reduce_scan_sort	mlx/backend/metal/kernels/arg_reduce.metal	arg_reduce_general	arg_reduce_general<bfloat16_t, ArgMax<bfloat16_t>>	homologous	LLM greedy decode argmax bf16
+src/metal/qs_llm.metal	qs_llm_greedy_argmax_f32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/arg_reduce.metal	arg_reduce_general	arg_reduce_general<float, ArgMax<float>>	homologous	LLM greedy decode argmax f32
+src/metal/qs_llm.metal	qs_llm_gdn_step_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native single-step Gated DeltaNet recurrent decode kernel
+src/metal/qs_llm.metal	qs_llm_combine_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native MoE weighted expert output combine kernel
+src/metal/qs_mlx_nax_gemm_thin.metal	qs_mlx_gemm_thin_nax_nn_sn1_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h	gemm_thin_nax	gemm_thin_nax<bfloat, 2, 2, 1, 1, 4, false>	homologous	steel_gemm_thin_nax.h NN sn1 general
+src/metal/qs_mlx_nax_gemm_thin.metal	qs_mlx_gemm_thin_nax_nt_sn1_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h	gemm_thin_nax	gemm_thin_nax<bfloat, 2, 2, 1, 1, 4, true>	homologous	steel_gemm_thin_nax.h NT sn1 general
+src/metal/qs_mlx_nax_gemm_thin.metal	qs_mlx_gemm_thin_nax_nn_sn2_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h	gemm_thin_nax	gemm_thin_nax<bfloat, 2, 2, 1, 2, 2, false>	homologous	steel_gemm_thin_nax.h NN sn2 general
+src/metal/qs_mlx_nax_gemm_thin.metal	qs_mlx_gemm_thin_nax_nt_sn2_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h	gemm_thin_nax	gemm_thin_nax<bfloat, 2, 2, 1, 2, 2, true>	homologous	steel_gemm_thin_nax.h NT sn2 general
+src/metal/qs_mlx_nax_gemm_thin.metal	qs_mlx_gemm_thin_nax_nn_sn1_ank_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h	gemm_thin_nax	gemm_thin_nax<bfloat, 2, 2, 1, 1, 4, false>	homologous	steel_gemm_thin_nax.h NN sn1 aligned_nk
+src/metal/qs_mlx_nax_gemm_thin.metal	qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h	gemm_thin_nax	gemm_thin_nax<bfloat, 2, 2, 1, 1, 4, true>	homologous	steel_gemm_thin_nax.h NT sn1 aligned_nk
+src/metal/qs_mlx_nax_gemm_thin.metal	qs_mlx_gemm_thin_nax_nn_sn2_ank_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h	gemm_thin_nax	gemm_thin_nax<bfloat, 2, 2, 1, 2, 2, false>	homologous	steel_gemm_thin_nax.h NN sn2 aligned_nk
+src/metal/qs_mlx_nax_gemm_thin.metal	qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h	gemm_thin_nax	gemm_thin_nax<bfloat, 2, 2, 1, 2, 2, true>	homologous	steel_gemm_thin_nax.h NT sn2 aligned_nk
+src/metal/qs_mlx_nax_gemm_splitk.metal	qs_mlx_gemm_splitk_nax_impl	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_splitk_nax.h	gemm_splitk_nax	gemm_splitk_nax<bfloat, float, BM, BN, BK, WM, WN, false, TB>	homologous	steel_gemm_splitk_nax.h (32 comptime configs in mlx_nax_gemm.zig)
+src/metal/qs_mlx_nax_gemm_fused.metal	qs_mlx_gemm_fused_nax_impl	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused_nax.h	gemm	gemm<bfloat, BM, BN, BK, WM, WN, false, TB, float>	homologous	steel_gemm_fused_nax.h (40 comptime configs in mlx_nax_gemm.zig)
+src/mlx_nax_gemm.zig	qs_mlx_gemm_splitk_accum_bf16_f32	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_splitk.h	gemm_splitk_accum	gemm_splitk_accum<float, bfloat16_t>	homologous	steel_gemm_splitk.h:172 split-K reduction
+src/metal/qs_mlx_nax_qmm.metal	qs_mlx_bf16_copy	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_v	copy_v<bfloat16_t, bfloat16_t>	homologous	contiguous bf16 copy
+src/metal/qs_mlx_nax_qmm.metal	qs_mlx_qmm_splitk_accum_bf16_f32	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_splitk.h	gemm_splitk_accum	gemm_splitk_accum<float, bfloat16_t>	homologous	steel_gemm_splitk.h:172 qmm split-K reduction
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_wide_vec_nv2_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 4, 2>	homologous	quantized.h:1867 affine_qmv_wide q4 nv2
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_wide_vec_nv3_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 4, 3>	homologous	quantized.h:1867 affine_qmv_wide q4 nv3
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_wide_vec_nv4_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 4, 4>	homologous	quantized.h:1867 affine_qmv_wide q4 nv4
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_wide_vec_nv5_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 4, 5>	homologous	quantized.h:1867 affine_qmv_wide q4 nv5
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_wide_vec_nv6_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 4, 6>	homologous	quantized.h:1867 affine_qmv_wide q4 nv6
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_wide_vec_nv7_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 4, 7>	homologous	quantized.h:1867 affine_qmv_wide q4 nv7
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_wide_vec_nv8_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 4, 8>	homologous	quantized.h:1867 affine_qmv_wide q4 nv8
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_wide_u32_nv8_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 4, 8>	homologous	quantized.h:1867 affine_qmv_wide q4 u32 nv8
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_fast_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_fast	affine_qmv_fast<bfloat16_t, 64, 2>	homologous	quantized.h:1750 affine_qmv_fast q2
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_wide_nv2_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 2, 2>	homologous	quantized.h:1867 affine_qmv_wide q2 nv2
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_wide_nv3_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 2, 3>	homologous	quantized.h:1867 affine_qmv_wide q2 nv3
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_wide_nv4_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 2, 4>	homologous	quantized.h:1867 affine_qmv_wide q2 nv4
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_wide_nv5_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 2, 5>	homologous	quantized.h:1867 affine_qmv_wide q2 nv5
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_wide_nv6_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 2, 6>	homologous	quantized.h:1867 affine_qmv_wide q2 nv6
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_wide_nv7_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 2, 7>	homologous	quantized.h:1867 affine_qmv_wide q2 nv7
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_wide_nv8_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 2, 8>	homologous	quantized.h:1867 affine_qmv_wide q2 nv8
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_wide_u16_nv8_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 2, 8>	homologous	quantized.h:1867 affine_qmv_wide q2 u16 nv8
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_fast_bf16@qs_mlx_nax_qmm	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_fast	affine_qmv_fast<bfloat16_t, 64, 4>	homologous	quantized.h:1750 affine_qmv_fast q4 (nax_qmm library)
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_general_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv	affine_qmv<bfloat16_t, 64, 4>	homologous	quantized.h:1809 affine_qmv q4
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_general_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv	affine_qmv<bfloat16_t, 64, 2>	homologous	quantized.h:1809 affine_qmv q2
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_quad_d64_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_quad	affine_qmv_quad<bfloat16_t, 64, 4, 64>	homologous	quantized.h:1691 affine_qmv_quad q4 d64
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmv_quad_d128_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_quad	affine_qmv_quad<bfloat16_t, 64, 4, 128>	homologous	quantized.h:1691 affine_qmv_quad q4 d128
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_quad_d64_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_quad	affine_qmv_quad<bfloat16_t, 64, 2, 64>	homologous	quantized.h:1691 affine_qmv_quad q2 d64
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmv_quad_d128_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_quad	affine_qmv_quad<bfloat16_t, 64, 2, 128>	homologous	quantized.h:1691 affine_qmv_quad q2 d128
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_quantize_rows_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_quantize_rows	affine_quantize_rows<bfloat16_t, 64, 4>	homologous	quantized_nax.h:2295 affine_quantize_rows
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmm_t_nax_staged_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 4, true>	homologous	quantized_nax.h:1577 staged q4
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmm_t_nax_staged_splitk_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax_splitk	affine_qmm_t_nax_splitk<bfloat, 64, 4, true>	homologous	quantized_nax.h:1645 staged splitk q4
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmm_t_nax_staged_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 2, true>	homologous	quantized_nax.h:1577 staged q2
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmm_t_nax_staged_splitk_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax_splitk	affine_qmm_t_nax_splitk<bfloat, 64, 2, true>	homologous	quantized_nax.h:1645 staged splitk q2
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmm_t_nax_tgp_bm32_aln0_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 4, false, 32>	homologous	quantized_nax.h:1577 tgp q4 bm32 unaligned
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmm_t_nax_tgp_bm64_aln0_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 4, false, 64>	homologous	quantized_nax.h:1577 tgp q4 bm64 unaligned
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmm_t_nax_tgp_bm32_aln1_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 4, true, 32>	homologous	quantized_nax.h:1577 tgp q4 bm32 aligned
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmm_t_nax_tgp_bm64_aln1_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 4, true, 64>	homologous	quantized_nax.h:1577 tgp q4 bm64 aligned
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmm_t_nax_tgp_bm32_aln0_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 2, false, 32>	homologous	quantized_nax.h:1577 tgp q2 bm32 unaligned
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmm_t_nax_tgp_bm64_aln0_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 2, false, 64>	homologous	quantized_nax.h:1577 tgp q2 bm64 unaligned
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmm_t_nax_tgp_bm32_aln1_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 2, true, 32>	homologous	quantized_nax.h:1577 tgp q2 bm32 aligned
+src/metal/qs_mlx_nax_qmm.metal	qs_q2_g64_mlx_qmm_t_nax_tgp_bm64_aln1_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat, 64, 2, true, 64>	homologous	quantized_nax.h:1577 tgp q2 bm64 aligned
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmm_t_int_nax_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_int_nax	affine_qmm_t_int_nax<bfloat, 64, 4, true>	homologous	quantized_nax.h:2706 int8 NAX qmm q4
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_int_nax	affine_qmm_t_int_nax<bfloat, 64, 4, true, 128, 8>	homologous	quantized_nax.h:2706 int8 NAX qmm q4 bm128
+src/metal/qs_mlx_nax_qmm.metal	qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_int_nax_splitk	affine_qmm_t_int_nax_splitk<bfloat, 64, 4, true>	homologous	quantized_nax.h:2744 int8 NAX splitk qmm q4
+src/metal/qs_mlx_nax_sdpa.metal	qs_mlx_attn_nax_dsplit_bf16_d256	-	-	sdpa_attn	mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h	attention_nax_dsplit	attention_nax_dsplit<bfloat16_t, 64, 32, 256, 4, 2, float>	homologous	steel_attention_nax.h:578 d256
+src/metal/qs_mlx_nax_sdpa.metal	qs_mlx_attn_nax_bf16_d128	-	-	sdpa_attn	mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h	attention_nax	attention_nax<bfloat16_t, 64, 32, 128, 128, 4, 1, float>	homologous	steel_attention_nax.h:87 d128
+src/metal/qs_mlx_nax_sdpa.metal	qs_mlx_attn_nax_bf16_d64	-	-	sdpa_attn	mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h	attention_nax	attention_nax<bfloat16_t, 64, 32, 64, 64, 4, 1, float>	homologous	steel_attention_nax.h:87 d64
+src/metal/qs_mlx_nax_sdpa.metal	qs_mlx_attn_split_nax_bf16_d256	-	-	sdpa_attn	mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h	attention_split_nax	attention_split_nax<bfloat16_t, 32, 256, 2, float>	homologous	steel_attention_nax.h:1059 split d256
+src/metal/qs_mlx_nax_sdpa.metal	qs_mlx_attn_split_nax_bf16_d128	-	-	sdpa_attn	mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h	attention_split_nax	attention_split_nax<bfloat16_t, 32, 128, 1, float>	homologous	steel_attention_nax.h:1059 split d128
+src/metal/qs_mlx_nax_sdpa.metal	qs_mlx_attn_split_nax_bf16_d64	-	-	sdpa_attn	mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h	attention_split_nax	attention_split_nax<bfloat16_t, 32, 64, 1, float>	homologous	steel_attention_nax.h:1059 split d64
+src/metal/qs_mlx_nax_sdpa.metal	qs_mlx_sdpa_split_reduce_bf16_d256	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_split_reduce	sdpa_split_reduce<bfloat16_t, 256>	homologous	sdpa_vector.h:690 split reduce d256
+src/metal/qs_mlx_nax_sdpa.metal	qs_mlx_sdpa_split_reduce_bf16_d128	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_split_reduce	sdpa_split_reduce<bfloat16_t, 128>	homologous	sdpa_vector.h:690 split reduce d128
+src/metal/qs_mlx_nax_sdpa.metal	qs_mlx_sdpa_split_reduce_bf16_d64	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_split_reduce	sdpa_split_reduce<bfloat16_t, 64>	homologous	sdpa_vector.h:690 split reduce d64
+src/metal/qs_nax_ops.metal	qs_bf16_gemm_nt_nax	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused_nax.h	gemm	gemm<bfloat16_t, 64, 64, 32, 2, 2, false, true, float>	homologous	NAX bf16 GEMM NT
+src/metal/qs_nax_ops.metal	qs_q4_g64_gemm_nax_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat16_t, 64, 4, true>	homologous	NAX q4 g64 GEMM
+src/metal/qs_nax_ops.metal	qs_q4_g64_gemm_nax_smallm_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmm_t_nax	affine_qmm_t_nax<bfloat16_t, 64, 4, false>	homologous	NAX q4 g64 small-M GEMM
+src/metal/qs_nax_ops.metal	qs_bf16_gemm_nn_nax	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused_nax.h	gemm	gemm<bfloat16_t, 64, 64, 32, 2, 2, false, false, float>	homologous	NAX bf16 GEMM NN
+src/metal/qs_nax_ops.metal	qs_flash_sdpa_prefill_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h	attention_nax	attention_nax<bfloat16_t, 64, 32, 128, 128, 4, 1, float>	homologous	NAX flash SDPA prefill
+src/metal/qs_nax_ops.metal	qs_q4_g64_mlx_qmv_nax_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmv_nax	affine_qmv_nax<bfloat16_t, 64, 4>	homologous	quantized_nax.h:2140 affine_qmv_nax
+src/metal/qs_nax_ops.metal	qs_q4_g64_mlx_qmv_nax_m8_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized_nax.h	affine_qmv_nax	affine_qmv_nax<bfloat16_t, 64, 4>	homologous	quantized_nax.h:2140 affine_qmv_nax m8
+src/metal/qs_ops.metal	qs_embed_take_bf16	-	-	indexing	mlx/backend/metal/kernels/indexing/gather.h	gather_impl	gather_impl<bfloat16_t, uint32_t, 1, 1, int64_t>	homologous	embedding gather bf16
+src/metal/qs_ops.metal	qs_embed_take_f32	-	-	indexing	mlx/backend/metal/kernels/indexing/gather.h	gather_impl	gather_impl<float, uint32_t, 1, 1, int64_t>	homologous	embedding gather f32
+src/metal/qs_ops.metal	qs_take_axis_vec16_bf16	-	-	indexing	mlx/backend/metal/kernels/indexing/gather.h	gather_impl	gather_impl<bfloat16_t, uint32_t, 1, 1, int64_t>	homologous	vec16 take_axis bf16
+src/metal/qs_ops.metal	qs_rms_norm_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rms_norm.metal	rms_single_row	rms_single_row<bfloat16_t, bfloat16_t>	homologous	rms_norm bf16
+src/metal/qs_ops.metal	qs_rms_norm_mlx_bf16[path=single_row_aligned]	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rms_norm.metal	rms_single_row	rms_single_row<bfloat16_t, 4>	homologous	rms_norm.metal:13-81 exact MLX bf16 aligned single-row
+src/metal/qs_ops.metal	qs_rms_norm_mlx_bf16[path=looped]	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rms_norm.metal	rms_looped	rms_looped<bfloat16_t, 4>	homologous	rms_norm.metal:83-157 exact MLX bf16 looped
+src/metal/qs_ops.metal	qs_rms_norm_mlx_bf16[path=single_row_tail]	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rms_norm.metal	rms_single_row	rms_single_row<bfloat16_t, 4>	homologous	rms_norm.metal:37-42 single-row unaligned tail zero-pad divergence
+src/metal/qs_ops.metal	qs_rms_norm_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rms_norm.metal	rms_single_row	rms_single_row<float, 4>	homologous	rms_norm f32
+src/metal/qs_ops.metal	qs_rms_norm_mlx_f32[path=single_row_aligned]	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rms_norm.metal	rms_single_row	rms_single_row<float, 4>	homologous	rms_norm.metal:13-81 exact MLX f32 aligned single-row
+src/metal/qs_ops.metal	qs_rms_norm_mlx_f32[path=looped]	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rms_norm.metal	rms_looped	rms_looped<float, 4>	homologous	rms_norm.metal:83-157 exact MLX f32 looped
+src/metal/qs_ops.metal	qs_bf16_gemm_nt	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<bfloat16_t, 64, 64, 16, 2, 2, false, true>	homologous	bf16 GEMM NT
+src/metal/qs_ops.metal	qs_bf16_gemm_nt_bm8	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<bfloat16_t, 8, 64, 16, 1, 2, false, true>	homologous	bf16 GEMM NT bm8
+src/metal/qs_ops.metal	qs_bf16_gemm_nt_small_n_bm8	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<bfloat16_t, 8, 32, 16, 1, 1, false, true>	homologous	bf16 GEMM NT small-N bm8
+src/metal/qs_ops.metal	qs_bf16_gemm_nn	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<bfloat16_t, 64, 64, 16, 2, 2, false, false>	homologous	bf16 GEMM NN
+src/metal/qs_ops.metal	qs_bf16_gemm_nn_bm8	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<bfloat16_t, 8, 64, 16, 1, 2, false, false>	homologous	bf16 GEMM NN bm8
+src/metal/qs_ops.metal	qs_bf16_gemm_nn_small_n_bm8	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<bfloat16_t, 8, 32, 16, 1, 1, false, false>	homologous	bf16 GEMM NN small-N bm8
+src/metal/qs_ops.metal	qs_bf16_gemv_n1	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv	gemv<bfloat16_t, 1, 8, 1, 32, 1, 4>	homologous	bf16 GEMV n=1
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_nt_m1_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv	gemv<bfloat16_t, 1, 8, 1, 32, 1, 4>	homologous	gemv.h:29-248 NT m=1
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_nt_kl32_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 5, 32>	homologous	gemv.h:782-965 NT kl32
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_nt_kl16_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 5, 16>	homologous	gemv.h:782-965 NT kl16
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_nn_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_t	gemv_t<bfloat16_t, 1, 8, 8, 4, 4, 4>	homologous	gemv.h:254-436 NN
+src/metal/qs_ops.metal	qs_bf16_mlx_dot_product_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/dot.h	dot_product	dot_product<bfloat16_t, 32, 512, 16>	homologous	dot.h:14-68 single-block/multi-block dot
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_wide_nv2_kl16_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 2, 16>	homologous	gemv.h:902 wide nv2 kl16
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_wide_nv3_kl16_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 3, 16>	homologous	gemv.h:902 wide nv3 kl16
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_wide_nv4_kl16_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 4, 16>	homologous	gemv.h:902 wide nv4 kl16
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_wide_nv5_kl16_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 5, 16>	homologous	gemv.h:902 wide nv5 kl16
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_wide_nv2_kl32_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 2, 32>	homologous	gemv.h:902 wide nv2 kl32
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_wide_nv3_kl32_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 3, 32>	homologous	gemv.h:902 wide nv3 kl32
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_wide_nv4_kl32_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 4, 32>	homologous	gemv.h:902 wide nv4 kl32
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_wide_nv5_kl32_bf16	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_wide	gemv_wide<bfloat16_t, 5, 32>	homologous	gemv.h:902 wide nv5 kl32
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv	gemv<bfloat16_t, 1, 8, 1, 32, 4, 4>	homologous	gemv.h:452 bm1 bn8 sm1 sn32 tm4 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv	gemv<bfloat16_t, 1, 8, 1, 32, 1, 4>	homologous	gemv.h:452 bm1 bn8 sm1 sn32 tm1 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv	gemv<bfloat16_t, 1, 1, 8, 4, 4, 4>	homologous	gemv.h:452 bm1 bn1 sm8 sn4 tm4 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv	gemv<bfloat16_t, 1, 1, 8, 4, 1, 4>	homologous	gemv.h:452 bm1 bn1 sm8 sn4 tm1 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm1_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv	gemv<bfloat16_t, 4, 1, 1, 32, 1, 4>	homologous	gemv.h:452 bm4 bn1 sm1 sn32 tm1 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv	gemv<bfloat16_t, 4, 1, 1, 32, 4, 4>	homologous	gemv.h:452 bm4 bn1 sm1 sn32 tm4 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv	gemv<bfloat16_t, 8, 1, 1, 32, 4, 4>	homologous	gemv.h:452 bm8 bn1 sm1 sn32 tm4 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_t	gemv_t<bfloat16_t, 1, 2, 8, 4, 4, 1>	homologous	gemv.h:618 t bm1 bn2 sm8 sn4 tm4 tn1
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_t	gemv_t<bfloat16_t, 1, 2, 8, 4, 4, 4>	homologous	gemv.h:618 t bm1 bn2 sm8 sn4 tm4 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_t	gemv_t<bfloat16_t, 1, 4, 8, 4, 4, 4>	homologous	gemv.h:618 t bm1 bn4 sm8 sn4 tm4 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_t	gemv_t<bfloat16_t, 1, 8, 8, 4, 4, 4>	homologous	gemv.h:618 t bm1 bn8 sm8 sn4 tm4 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_t	gemv_t<bfloat16_t, 1, 16, 8, 4, 4, 4>	homologous	gemv.h:618 t bm1 bn16 sm8 sn4 tm4 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_t	gemv_t<bfloat16_t, 1, 16, 4, 8, 4, 4>	homologous	gemv.h:618 t bm1 bn16 sm4 sn8 tm4 tn4
+src/metal/qs_ops.metal	qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4	-	-	gemv_dot	mlx/backend/metal/kernels/gemv.h	gemv_t	gemv_t<bfloat16_t, 4, 2, 8, 4, 4, 4>	homologous	gemv.h:618 t bm4 bn2 sm8 sn4 tm4 tn4
+src/metal/qs_ops.metal	qs_q4_g64_gemm_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmm_t	affine_qmm_t<bfloat16_t, 64, 4, true>	homologous	q4 g64 gemm bf16
+src/metal/qs_ops.metal	qs_q4_g64_gemm_bm4_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmm_t	affine_qmm_t<bfloat16_t, 64, 4, true>	homologous	q4 g64 gemm bm4 bf16
+src/metal/qs_ops.metal	qs_q4_g64_gemm_bm8_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmm_t	affine_qmm_t<bfloat16_t, 64, 4, true>	homologous	q4 g64 gemm bm8 bf16
+src/metal/qs_ops.metal	qs_q4_g64_mlx_qmv_fast_bf16@qs_ops	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_fast	affine_qmv_fast<bfloat16_t, 64, 4>	homologous	quantized.h:1750 affine_qmv_fast q4 (ops library)
+src/metal/qs_ops.metal	qs_q4_g64_mlx_qmv_wide_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmv_wide	affine_qmv_wide<bfloat16_t, 64, 4, 8>	homologous	quantized.h:1867 affine_qmv_wide q4
+src/metal/qs_ops.metal	qs_q2_g64_gemm_bm4_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmm_t	affine_qmm_t<bfloat16_t, 64, 2, true>	homologous	q2 g64 gemm bm4 bf16
+src/metal/qs_ops.metal	qs_q2_g64_gemm_bm8_bf16	-	-	quant_qmv_qmm	mlx/backend/metal/kernels/quantized.h	affine_qmm_t	affine_qmm_t<bfloat16_t, 64, 2, true>	homologous	q2 g64 gemm bm8 bf16
+src/metal/qs_ops.metal	qs_strided_slice_copy_bf16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<bfloat16_t, bfloat16_t>	homologous	strided slice copy bf16
+src/metal/qs_ops.metal	qs_concat2_bf16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<bfloat16_t, bfloat16_t>	homologous	concat2 bf16
+src/metal/qs_ops.metal	qs_concat2_f32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<float, float>	homologous	concat2 f32
+src/metal/qs_ops.metal	qs_elemwise_bf16	-	qs_ops_safe_sigmoid	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<bfloat16_t>	homologous	contiguous elemwise add/mul/silu_mul bf16
+src/metal/qs_ops.metal	qs_elemwise_bf16_v8	-	qs_ops_safe_sigmoid	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<bfloat16_t>	homologous	vec8 contiguous elemwise add/mul/silu_mul bf16
+src/metal/qs_ops.metal	qs_fill_bf16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<bfloat16_t, bfloat16_t>	homologous	scalar fill bf16
+src/metal/qs_ops.metal	qs_fill_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<uint32_t, uint32_t>	homologous	scalar fill u32
+src/metal/qs_ops.metal	qs_fill_f32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<float, float>	homologous	scalar fill f32
+src/metal/qs_ops.metal	qs_fill_bf16_vec8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<bfloat16_t, bfloat16_t, 8>	homologous	vec8 fill bf16
+src/metal/qs_ops.metal	qs_fill_u32_vec4	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<uint32_t, uint32_t, 4>	homologous	vec4 fill u32
+src/metal/qs_ops.metal	qs_fill_u32_vec16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<uint32_t, uint32_t, 4>	homologous	vec16 fill u32
+src/metal/qs_ops.metal	qs_fill_f32_vec4	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_s	copy_s<float, float, 4>	homologous	vec4 fill f32
+src/metal/qs_ops.metal	qs_cast_bf16_to_f32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_v	copy_v<bfloat16_t, float>	homologous	cast bf16 to f32
+src/metal/qs_ops.metal	qs_cast_f32_to_bf16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_v	copy_v<float, bfloat16_t>	homologous	cast f32 to bf16
+src/metal/qs_ops.metal	qs_sigmoid_bf16	-	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sigmoid	Sigmoid::operator()<bfloat16_t>	homologous	sigmoid bf16
+src/metal/qs_ops.metal	qs_sigmoid_mlx_bf16	-	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sigmoid	Sigmoid::operator()<bfloat16_t>	homologous	exact MLX sigmoid bf16
+src/metal/qs_ops.metal	qs_sigmoid_f32	-	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sigmoid	Sigmoid::operator()<float>	homologous	sigmoid f32
+src/metal/qs_ops.metal	qs_sigmoid_mlx_f32	-	-	elem_unary	mlx/backend/metal/kernels/unary_ops.h	Sigmoid	Sigmoid::operator()<float>	homologous	exact MLX sigmoid f32
+src/metal/qs_ops.metal	qs_tile_bf16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<bfloat16_t, bfloat16_t>	homologous	tile bf16
+src/metal/qs_ops.metal	qs_copy_strided_bf16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<bfloat16_t, bfloat16_t>	homologous	strided copy bf16
+src/metal/qs_ops.metal	qs_copy_strided_f32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<float, float>	homologous	strided copy f32
+src/metal/qs_ops.metal	qs_copy_strided_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint16_t, uint16_t>	homologous	strided copy u16
+src/metal/qs_ops.metal	qs_copy_strided_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint32_t, uint32_t>	homologous	strided copy u32
+src/metal/qs_ops.metal	qs_copy_strided_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint8_t, uint8_t>	homologous	strided copy u8
+src/metal/qs_ops.metal	qs_concat2_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint16_t, uint16_t>	homologous	concat2 u16
+src/metal/qs_ops.metal	qs_concat2_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint32_t, uint32_t>	homologous	concat2 u32
+src/metal/qs_ops.metal	qs_cast_u32_to_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_v	copy_v<uint32_t, uint32_t>	homologous	cast u32 to u32
+src/metal/qs_ops.metal	qs_cast_i32_to_f32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_v	copy_v<int32_t, float>	homologous	cast i32 to f32
+src/metal/qs_ops.metal	qs_cast_f32_to_i32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_v	copy_v<float, int32_t>	homologous	cast f32 to i32
+src/metal/qs_ops.metal	qs_cast_i32_to_bf16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_v	copy_v<int32_t, bfloat16_t>	homologous	cast i32 to bf16
+src/metal/qs_ops.metal	qs_cast_bf16_to_i32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_v	copy_v<bfloat16_t, int32_t>	homologous	cast bf16 to i32
+src/metal/qs_ops.metal	qs_elemwise_bcast_bf16	-	qs_apply_elem	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<bfloat16_t>	homologous	broadcast elemwise bf16
+src/metal/qs_ops.metal	qs_elemwise_bcast_f32	-	qs_apply_elem	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Add	Add::operator()<float>	homologous	broadcast elemwise f32
+src/metal/qs_ops.metal	qs_dense_sdpa_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector	sdpa_vector<bfloat16_t, 128, 128>	homologous	dense GQA SDPA bf16
+src/metal/qs_ops.metal	qs_dense_sdpa_mlx_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector	sdpa_vector<bfloat16_t, 128, 128>	homologous	sdpa_vector.h:26-211 exact MLX bf16
+src/metal/qs_ops.metal	qs_dense_sdpa_mlx_2pass_1_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector_2pass_1	sdpa_vector_2pass_1<bfloat16_t, 128, 128>	homologous	sdpa_vector.h:215-470 exact MLX 2pass 1
+src/metal/qs_ops.metal	qs_dense_sdpa_mlx_2pass_2_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector_2pass_2	sdpa_vector_2pass_2<bfloat16_t, 128>	homologous	sdpa_vector.h:614-687 exact MLX 2pass 2
+src/metal/qs_ops.metal	qs_dense_sdpa_splitk_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector_2pass_1	sdpa_vector_2pass_1<bfloat16_t, 128, 128>	homologous	dense SDPA split-K pass 1
+src/metal/qs_ops.metal	qs_dense_sdpa_merge_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/sdpa_vector.h	sdpa_vector_2pass_2	sdpa_vector_2pass_2<bfloat16_t, 128>	homologous	dense SDPA split-K merge
+src/metal/qs_ops.metal	qs_bf16_gemm_nn_tiled	-	-	gemm_nax	mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h	gemm	gemm<bfloat16_t, 64, 64, 16, 2, 2, false, false>	homologous	tiled bf16 GEMM NN
+src/metal/qs_ops.metal	qs_rope_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rope.metal	rope	rope<bfloat16_t, false, true>	homologous	RoPE bf16
+src/metal/qs_ops.metal	qs_rope_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rope.metal	rope	rope<float, false, true>	homologous	RoPE f32
+src/metal/qs_ops.metal	qs_rope_dynamic_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rope.metal	rope	rope<bfloat16_t, false, true>	homologous	dynamic-offset RoPE bf16
+src/metal/qs_ops.metal	qs_rope_dynamic_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rope.metal	rope	rope<float, false, true>	homologous	dynamic-offset RoPE f32
+src/metal/qs_ops.metal	qs_rope_mlx_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rope.metal	rope	rope<bfloat16_t, false, true>	homologous	rope.metal:85-182 exact MLX bf16
+src/metal/qs_ops.metal	qs_rope_dynamic_mlx_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/rope.metal	rope	rope<bfloat16_t, false, true>	homologous	rope.metal:85-182 exact MLX dynamic bf16
+src/metal/qs_ops.metal	qs_reduce_axis_small_bf16	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_small	row_reduce_small<bfloat16_t, bfloat16_t, Sum<bfloat16_t>>	homologous	small row reduce bf16
+src/metal/qs_ops.metal	qs_reduce_axis_small_bf16_to_f32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_small	row_reduce_small<bfloat16_t, float, Sum<float>>	homologous	small row reduce bf16->f32
+src/metal/qs_ops.metal	qs_reduce_axis_small_f32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_small	row_reduce_small<float, float, Sum<float>>	homologous	small row reduce f32
+src/metal/qs_ops.metal	qs_reduce_axis_small_i32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_small	row_reduce_small<int32_t, int32_t, Sum<int32_t>>	homologous	small row reduce i32
+src/metal/qs_ops.metal	qs_reduce_axis_bf16	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<bfloat16_t, bfloat16_t, Sum<bfloat16_t>>	homologous	row reduce bf16
+src/metal/qs_ops.metal	qs_reduce_axis_mlx_small_bf16	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_small	row_reduce_small<bfloat16_t, bfloat16_t, Sum<bfloat16_t>>	homologous	reduce_row.h:199 exact MLX small bf16
+src/metal/qs_ops.metal	qs_reduce_axis_mlx_row_bf16	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<bfloat16_t, bfloat16_t, Sum<bfloat16_t>>	homologous	reduce_row.h:314 exact MLX row bf16
+src/metal/qs_ops.metal	qs_reduce_axis_bf16_to_f32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<bfloat16_t, float, Sum<float>>	homologous	row reduce bf16->f32
+src/metal/qs_ops.metal	qs_reduce_axis_f32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<float, float, Sum<float>>	homologous	row reduce f32
+src/metal/qs_ops.metal	qs_reduce_axis_i32	-	-	reduce_scan_sort	mlx/backend/metal/kernels/reduction/reduce_row.h	row_reduce_looped	row_reduce_looped<int32_t, int32_t, Sum<int32_t>>	homologous	row reduce i32
+src/metal/qs_ops.metal	qs_softmax_axis_small_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_single_row	softmax_single_row<bfloat16_t, bfloat16_t>	homologous	small softmax bf16
+src/metal/qs_ops.metal	qs_softmax_axis_small_bf16_to_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_single_row	softmax_single_row<bfloat16_t, float>	homologous	small softmax bf16->f32
+src/metal/qs_ops.metal	qs_softmax_axis_small_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_single_row	softmax_single_row<float, float>	homologous	small softmax f32
+src/metal/qs_ops.metal	qs_softmax_axis_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_looped	softmax_looped<bfloat16_t, bfloat16_t>	homologous	softmax bf16
+src/metal/qs_ops.metal	qs_softmax_axis_bf16_to_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_looped	softmax_looped<bfloat16_t, float>	homologous	softmax bf16->f32
+src/metal/qs_ops.metal	qs_softmax_axis_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_looped	softmax_looped<float, float>	homologous	softmax f32
+src/metal/qs_ops.metal	qs_softmax_mlx_precise_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_single_row	softmax_single_row<bfloat16_t, float>	homologous	softmax.h:11-180 exact MLX precise bf16
+src/metal/qs_ops.metal	qs_softmax_mlx_precise_f32	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_single_row	softmax_single_row<float, float>	homologous	softmax.h:11-180 exact MLX precise f32
+src/metal/qs_ops.metal	qs_softmax_mlx_bf16	-	-	norm_rope_softmax	mlx/backend/metal/kernels/softmax.h	softmax_single_row	softmax_single_row<bfloat16_t, bfloat16_t>	homologous	softmax.h:11-180 exact MLX non-precise bf16
+src/metal/qs_ops.metal	qs_slice_update_vec16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint32_t, uint32_t, 4>	homologous	vec16 slice update
+src/metal/qs_ops.metal	qs_slice_update_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint8_t, uint8_t>	homologous	slice update u8
+src/metal/qs_ops.metal	qs_slice_update_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint16_t, uint16_t>	homologous	slice update u16
+src/metal/qs_ops.metal	qs_slice_update_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint32_t, uint32_t>	homologous	slice update u32
+src/metal/qs_ops.metal	qs_kv_append_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native in-place KV cache append kernel
+src/metal/qs_ops.metal	qs_kv_append_pair_bf16	-	-	llm_fused	-	-	-	non-homologous	Quicksilver-native fused K+V cache append kernel
+src/metal/qs_ops.metal	qs_concat2_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint8_t, uint8_t>	homologous	concat2 u8
+src/metal/qs_ops.metal	qs_concat2_vec16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint32_t, uint32_t, 4>	homologous	concat2 vec16
+src/metal/qs_ops.metal	qs_concat_place_u8	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint8_t, uint8_t>	homologous	concat place u8
+src/metal/qs_ops.metal	qs_concat_place_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint16_t, uint16_t>	homologous	concat place u16
+src/metal/qs_ops.metal	qs_concat_place_u32	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint32_t, uint32_t>	homologous	concat place u32
+src/metal/qs_ops.metal	qs_concat_place_vec16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_gg	copy_gg<uint32_t, uint32_t, 4>	homologous	concat place vec16
+src/metal/qs_ops.metal	qs_copy_strided_2d_bf16x4	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g_nd2	copy_g_nd2<bfloat16_t, bfloat16_t>	homologous	strided 2D copy bf16x4
+src/metal/qs_ops.metal	qs_copy_strided_nd_bf16x4	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<bfloat16_t, bfloat16_t>	homologous	strided ND copy bf16x4
+src/metal/qs_ops.metal	qs_copy_strided_2d_vec16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g_nd2	copy_g_nd2<uint32_t, uint32_t>	homologous	strided 2D copy vec16
+src/metal/qs_ops.metal	qs_copy_strided_nd_vec16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g	copy_g<uint32_t, uint32_t>	homologous	strided ND copy vec16
+src/metal/qs_ops.metal	qs_transpose_tiled_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g_nd2	copy_g_nd2<uint16_t, uint16_t>	homologous	tiled 2D transpose u16
+src/metal/qs_ops.metal	qs_copy_strided_2d_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g_nd2	copy_g_nd2<uint16_t, uint16_t>	homologous	strided 2D copy u16
+src/metal/qs_ops.metal	qs_copy_strided_3d_u16	-	-	copy_layout	mlx/backend/metal/kernels/copy.h	copy_g_nd3	copy_g_nd3<uint16_t, uint16_t>	homologous	strided 3D copy u16
+src/metal/qs_ops.metal	qs_flash_sdpa_prefill_portable_bf16	-	-	sdpa_attn	mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h	attention	attention<bfloat16_t, 64, 32, 128, 4, 1, float>	homologous	portable flash SDPA prefill bf16

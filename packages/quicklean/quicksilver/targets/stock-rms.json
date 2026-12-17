@@ -6,7 +6,7 @@
     { "ty": "T", "field": "T" }
   ],
   "calls": [
-    { "name": "rsqrt", "arity": 1, "field": "rsqrt" }
+    { "name": "metal::precise::rsqrt", "arity": 1, "field": "rsqrt" }
   ],
   "declarations": [
     {

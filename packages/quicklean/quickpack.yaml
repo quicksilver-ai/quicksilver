@@ -26,7 +26,7 @@ libs:
   metalean:
     source: github
     repo: davidtai/metalean
-    rev: 66bd6f2bb2b0c986cdca07e0d7283c2ff0c31f0c
+    rev: e4742d4292e4e711e4f5163ba61fd58b4720ec8b
   clanglean:
     source: github
     repo: davidtai/clanglean
