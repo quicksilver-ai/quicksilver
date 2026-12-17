@@ -208,88 +208,133 @@ pub fn outputWidth(w: Weight, k: i32) Error!i32 {
     }
 }
 
-pub const Step = struct {
-    const Private = struct {
-        cmd: qs.CommandBuffer,
-        leases: std.ArrayListUnmanaged(kv_pool_mod.BoundLeaseRecord) = .empty,
-        submitted_ever: bool = false,
-        step_token: u64,
-    };
+const OpaqueStep = opaque {};
 
+/// File-private execution state owned solely by `Step`. Keeps `cmd` and bound KV lease
+/// records unreachable outside `src/llm.zig` (`D01`/`P03`).
+const StepImpl = struct {
+    cmd: qs.CommandBuffer,
+    leases: std.ArrayListUnmanaged(*kv_pool_mod.OpaqueLease) = .empty,
+    submitted_ever: bool = false,
+    step_token: u64,
+
+    fn asOpaque(self: *StepImpl) *OpaqueStep {
+        return @ptrCast(self);
+    }
+
+    fn fromOpaque(ptr: *OpaqueStep) *StepImpl {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn fromOpaqueConst(ptr: *const OpaqueStep) *const StepImpl {
+        return @ptrCast(@alignCast(ptr));
+    }
+};
+
+pub const Step = struct {
     ctx: *qs.Context,
     scratch: *qs.Arena,
     mark: qs.ArenaMark,
     enc: qs.Encoder,
     phase: enum { recording, submitted, complete, failed, closed } = .recording,
-    _priv: Private,
+    _state: ?*OpaqueStep,
+
+    fn statePtr(self: *Step) ?*StepImpl {
+        const ptr = self._state orelse return null;
+        return StepImpl.fromOpaque(ptr);
+    }
+
+    fn stateConstPtr(self: *const Step) ?*const StepImpl {
+        const ptr = self._state orelse return null;
+        return StepImpl.fromOpaqueConst(ptr);
+    }
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
+        const st = ctx.allocator.create(StepImpl) catch return error.OutOfMemory;
+        errdefer ctx.allocator.destroy(st);
         var cmd = try ctx.beginCommandBuffer(false);
         errdefer cmd.release();
         const enc = try cmd.beginCompute();
         const token = g_next_step_token.fetchAdd(1, .monotonic) + 1;
+        st.* = .{
+            .cmd = cmd,
+            .step_token = token,
+        };
         return .{
             .ctx = ctx,
             .scratch = scratch,
             .mark = scratch.mark(),
             .enc = enc,
-            ._priv = .{
-                .cmd = cmd,
-                .step_token = token,
-            },
+            ._state = st.asOpaque(),
         };
     }
 
-    fn completeAllLeases(self: *Step, outcome: kv_ledger.LeaseOutcome) void {
-        for (self._priv.leases.items) |*rec| {
-            rec.completeAndRelease(outcome);
+    fn completeAllLeases(st: *StepImpl, outcome: kv_ledger.LeaseOutcome) void {
+        if (outcome == .cancelled) {
+            // Cancel newest-first so multiple binds on the same sequence within one
+            // unsubmitted Step roll back cleanly in LIFO tail order.
+            var i: usize = st.leases.items.len;
+            while (i > 0) {
+                i -= 1;
+                kv_pool_mod.step_internal.completeAndDestroy(st.leases.items[i], .cancelled);
+            }
+        } else {
+            for (st.leases.items) |rec| {
+                kv_pool_mod.step_internal.completeAndDestroy(rec, outcome);
+            }
         }
+        st.leases.clearRetainingCapacity();
     }
 
-    fn resolveLease(self: *const Step, lease: KvLease) KvError!*const kv_pool_mod.BoundLeaseRecord {
-        if (lease.step_token != self._priv.step_token) return kv_ledger.Error.InvalidLease;
-        if (lease.lease_index >= self._priv.leases.items.len) return kv_ledger.Error.InvalidLease;
-        const rec = &self._priv.leases.items[lease.lease_index];
-        if (rec.completed or rec.lease_id != lease.lease_id or rec.pool != lease.pool) {
+    fn resolveLease(self: *const Step, lease: KvLease) KvError!*const kv_pool_mod.OpaqueLease {
+        const st = self.stateConstPtr() orelse return kv_ledger.Error.InvalidLease;
+        if (lease.step_token != st.step_token) return kv_ledger.Error.InvalidLease;
+        if (lease.lease_index >= st.leases.items.len) return kv_ledger.Error.InvalidLease;
+        const rec = st.leases.items[lease.lease_index];
+        const meta = kv_pool_mod.step_internal.leaseMeta(rec);
+        if (meta.completed or meta.lease_id != lease.lease_id or meta.pool_opaque != lease.pool_opaque) {
             return kv_ledger.Error.InvalidLease;
         }
         return rec;
     }
 
     /// Two-phase all-or-nothing KV bind:
-    /// - Phase 1 validates handles and queue affinity, binds the lease in `pool.ledger`, allocates
-    ///   dedicated lease-owned GPU table memory (`S09`), and populates tables without encoding.
+    /// - Phase 1 validates handles and queue affinity, binds the lease in `pool`'s ledger, and
+    ///   allocates/stages dedicated lease-owned GPU table memory (`S09`) with zero GPU work.
     ///   Any error in Phase 1 rolls back cleanly and keeps the step `.recording`.
-    /// - Phase 2 encodes any copy-on-write page copies across all layers. Any error in Phase 2
-    ///   transitions the step to `.failed`.
+    /// - Phase 2 uploads non-host-mapped tables (if any) and encodes copy-on-write page copies
+    ///   across all layers. Any error in Phase 2 transitions the step to `.failed`, and `Step.deinit`
+    ///   cancels and releases the lease exactly once.
     pub fn bindKv(self: *Step, pool: *KvPool, items: []const kv_ledger.BindItem) KvError!KvLease {
         if (self.phase != .recording) return Error.EncoderBeginFailed;
+        const st = self.statePtr() orelse return Error.EncoderBeginFailed;
         if (items.len == 0) return kv_ledger.Error.InvalidArgument;
 
-        // Phase 1: reserve list capacity + bind ledger + populate lease-owned GPU tables (zero encode).
-        self._priv.leases.ensureUnusedCapacity(self.ctx.allocator, 1) catch return Error.OutOfMemory;
-        var rec = try pool.bindPhase1(self.ctx.dev, self.ctx.queue, items, .{});
-        errdefer rec.completeAndRelease(.cancelled);
+        // Phase 1: reserve list capacity + bind ledger + prepare lease-owned GPU tables (zero GPU work).
+        st.leases.ensureUnusedCapacity(self.ctx.allocator, 1) catch return Error.OutOfMemory;
+        const lease_rec = try kv_pool_mod.step_internal.bindPhase1(pool, self.ctx.dev, self.ctx.queue, items, .{});
 
-        const lease_index: u32 = @intCast(self._priv.leases.items.len);
-        self._priv.leases.appendAssumeCapacity(rec);
-        const stored = &self._priv.leases.items[lease_index];
+        // Transfer sole ownership of `lease_rec` into `st.leases` immediately (cannot fail after
+        // `ensureUnusedCapacity`), so Phase 2 errors are cleaned up exactly once in `Step.deinit`.
+        const lease_index: u32 = @intCast(st.leases.items.len);
+        st.leases.appendAssumeCapacity(lease_rec);
 
-        // Phase 2: encode copy-on-write prefix copies; any error marks Step `.failed`.
-        pool.encodePhase2Cow(&self.ctx.pipelines, &self.enc, stored) catch |err| {
+        // Phase 2: upload staged tables (discrete VRAM) and encode COW prefix copies.
+        kv_pool_mod.step_internal.encodePhase2(lease_rec, self.ctx.queue, &self.ctx.pipelines, &self.enc) catch |err| {
             self.phase = .failed;
             return err;
         };
 
+        const meta = kv_pool_mod.step_internal.leaseMeta(lease_rec);
         return .{
             .lease_index = lease_index,
-            .lease_id = stored.lease_id,
-            .pool = pool,
-            .step_token = self._priv.step_token,
-            .batch_size = stored.batch_size,
-            .total_appends = stored.total_appends,
-            .max_pages = stored.max_pages,
+            .lease_id = meta.lease_id,
+            .pool_opaque = meta.pool_opaque,
+            .step_token = st.step_token,
+            .batch_size = meta.batch_size,
+            .total_appends = meta.total_appends,
+            .max_pages = meta.max_pages,
         };
     }
 
@@ -301,7 +346,7 @@ pub const Step = struct {
         try dense(k);
         try dense(v);
         errdefer self.phase = .failed;
-        try rec.pool.encodePagedAppend(&self.ctx.pipelines, &self.enc, rec, layer, k, v);
+        try kv_pool_mod.step_internal.encodePagedAppend(rec, &self.ctx.pipelines, &self.enc, layer, k, v);
     }
 
     /// Fused QK-RMSNorm + RoPE + paged KV append for `layer`.
@@ -319,20 +364,21 @@ pub const Step = struct {
     ) KvError!Tensor {
         if (self.phase != .recording) return Error.EncoderBeginFailed;
         const rec = try self.resolveLease(lease);
-        if (rec.total_appends == 0) return Error.InvalidShape;
+        const meta = kv_pool_mod.step_internal.leaseMeta(rec);
+        if (meta.total_appends == 0) return Error.InvalidShape;
         try dense(qkv);
         if (q_norm_w) |qw| try dense(qw);
         if (k_norm_w) |kw| try dense(kw);
         if (positions) |pos| try dense(pos);
         const q_out = try self.scratch.allocTensor(
-            &.{ @intCast(rec.total_appends), @intCast(cfg.hq), @intCast(cfg.head_dim) },
+            &.{ @intCast(meta.total_appends), @intCast(cfg.hq), @intCast(cfg.head_dim) },
             .bfloat16,
         );
         errdefer self.phase = .failed;
-        try rec.pool.encodeRopePagedAppend(
+        try kv_pool_mod.step_internal.encodeRopePagedAppend(
+            rec,
             &self.ctx.pipelines,
             &self.enc,
-            rec,
             layer,
             qkv,
             q_norm_w,
@@ -358,93 +404,112 @@ pub const Step = struct {
         try dense(q);
         const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
         errdefer self.phase = .failed;
-        try rec.pool.encodePagedAttention(&self.ctx.pipelines, &self.enc, rec, layer, q, out, cfg);
+        try kv_pool_mod.step_internal.encodePagedAttention(rec, &self.ctx.pipelines, &self.enc, layer, q, out, cfg);
         return out;
     }
 
     /// Submit once. This step remains the owner of the completion handle and all bound KV leases.
     pub fn submit(self: *Step) Error!void {
         if (self.phase != .recording) return error.CommandBufferCommitFailed;
+        const st = self.statePtr() orelse return error.CommandBufferCommitFailed;
         self.enc.end();
         errdefer self.phase = .failed;
-        try self._priv.cmd.commitAsync();
-        self._priv.submitted_ever = true;
+        try st.cmd.commitAsync();
+        st.submitted_ever = true;
         self.phase = .submitted;
     }
 
-    /// Internal submission hook for `DoubleBufferedScheduler`: encodes optional timeline wait/signal
-    /// events, commits asynchronously, and marks this step `.submitted`.
-    pub fn submitForScheduler(
+    /// Atomically encodes timeline wait/signal events, commits asynchronously, and transfers
+    /// ownership of the submitted `Step` (and all bound KV leases) to `DoubleBufferedScheduler`.
+    /// Marks the caller's source `Step` closed so `defer step.deinit()` keeps all pins alive
+    /// until `DoubleBufferedScheduler.waitSlot()` calls `wait()`.
+    pub fn submitAndTransferToScheduler(
         self: *Step,
         wait_event: ?qs.Event,
         wait_value: u64,
         signal_event: qs.Event,
         signal_value: u64,
-    ) Error!void {
+    ) Error!Step {
         if (self.phase != .recording) return error.CommandBufferCommitFailed;
-        if (self._priv.cmd.raw == null) return error.CommandBufferCommitFailed;
+        const st = self.statePtr() orelse return error.CommandBufferCommitFailed;
+        if (st.cmd.raw == null) return error.CommandBufferCommitFailed;
         self.enc.end();
         errdefer self.phase = .failed;
         if (wait_event) |wev| {
             if (wait_value > 0) {
-                try self._priv.cmd.waitSharedEvent(wev, wait_value);
+                try st.cmd.waitSharedEvent(wev, wait_value);
             }
         }
-        try self._priv.cmd.signalSharedEvent(signal_event, signal_value);
-        try self._priv.cmd.commitAsync();
-        self._priv.submitted_ever = true;
+        try st.cmd.signalSharedEvent(signal_event, signal_value);
+        try st.cmd.commitAsync();
+        st.submitted_ever = true;
         self.phase = .submitted;
-    }
 
-    /// Marks the source `Step` value as moved into `DoubleBufferedScheduler` so calling `deinit()`
-    /// on the caller's stack copy is a no-op and preserves all KV pins until `waitSlot()` runs.
-    pub fn markMovedToScheduler(self: *Step) void {
-        self._priv.leases = .empty;
-        self._priv.cmd.raw = null;
+        const moved = self.*;
+        self._state = null;
         self.enc.raw = null;
         self.phase = .closed;
+        return moved;
     }
 
-    /// Test-only hook simulating an unqueryable command buffer (e.g., lost handle after submit)
+    /// Test-only hook simulating an unqueryable command buffer (lost handle after submit)
     /// to verify fail-safe pin retention.
     pub fn dropCommandHandleForTest(self: *Step) void {
-        self._priv.cmd.raw = null;
+        if (!@import("builtin").is_test) @compileError("dropCommandHandleForTest is test-only");
+        if (self.statePtr()) |st| {
+            st.cmd.raw = null;
+        }
     }
 
     pub fn wait(self: *Step) Error!qs.GpuTiming {
         if (self.phase != .submitted) return error.CommandBufferExecutionFailed;
+        const st = self.statePtr() orelse return error.CommandBufferExecutionFailed;
         // A Step that cannot query its command buffer MUST keep its KV pins (fail safe).
-        if (self._priv.cmd.raw == null) {
+        if (st.cmd.raw == null) {
             self.phase = .failed;
             return error.CommandBufferExecutionFailed;
         }
-        const timing = self._priv.cmd.wait() catch |err| {
+        const timing = st.cmd.wait() catch |err| {
             self.phase = .failed;
             // CommandBufferExecutionFailed means the GPU command buffer finished with an error
             // status, so the GPU is done accessing pages and leases complete as `.failed` (`D02`).
             // Any other error means command buffer completion could not be queried: keep pins.
             if (err == error.CommandBufferExecutionFailed) {
-                self.completeAllLeases(.failed);
+                completeAllLeases(st, .failed);
             }
             return err;
         };
-        self.completeAllLeases(.ok);
+        completeAllLeases(st, .ok);
         self.phase = .complete;
         return timing;
     }
 
-    /// Cancels unsubmitted work. A submitted step drains before arena reuse and completes leases.
+    /// Cancels unsubmitted work (newest-first). A submitted step drains before arena reuse and
+    /// completes leases; an unqueryable submitted step preserves KV pins fail-safe.
     pub fn deinit(self: *Step) void {
         if (self.phase == .closed) return;
+        const st = self.statePtr() orelse {
+            self.phase = .closed;
+            return;
+        };
         if (self.phase == .submitted) {
             if (self.wait()) |_| {} else |_| {}
         }
-        if (!self._priv.submitted_ever) {
-            self.completeAllLeases(.cancelled);
+        if (!st.submitted_ever) {
+            completeAllLeases(st, .cancelled);
+        } else if (st.leases.items.len > 0) {
+            // Submitted step could not query command buffer completion: keep ledger pins & GPU
+            // table buffers alive fail-safe, releasing only host wrapper structs.
+            for (st.leases.items) |rec| {
+                kv_pool_mod.step_internal.abandonKeepPins(rec);
+            }
+            st.leases.clearRetainingCapacity();
         }
-        self._priv.leases.deinit(self.ctx.allocator);
+        st.leases.deinit(self.ctx.allocator);
         self.enc.end();
-        self._priv.cmd.release();
+        st.cmd.release();
+        self.ctx.allocator.destroy(st);
+        self._state = null;
         self.scratch.restore(self.mark);
         self.phase = .closed;
     }
@@ -548,42 +613,6 @@ pub const Step = struct {
         return out;
     }
 
-    /// The caller publishes the returned length only after successful completion.
-    pub fn appendKV(self: *Step, cache: KV, k: Tensor, v: Tensor) Error!KV {
-        try self.check(.append_kv, k);
-        try same(k, v);
-        try cache.validate();
-        if (k.ndim != 4 or k.shape[0] != cache.key.shape[0] or k.shape[1] != cache.key.shape[1] or k.shape[3] != cache.key.shape[3]) return error.InvalidShape;
-        const count: u32 = @intCast(k.shape[2]);
-        if (count > @as(u32, @intCast(cache.key.shape[2])) - cache.len) return error.InvalidShape;
-        for ([_]Tensor{ k, v }) |src| {
-            if (overlap(src, cache.key) or overlap(src, cache.value)) return error.InvalidShape;
-        }
-        errdefer self.phase = .failed;
-        try ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, k, v, cache.key, cache.value, cache.len);
-        var next = cache;
-        next.len += count;
-        return next;
-    }
-
-    /// Attend to the visible prefix only, retaining physical capacity strides.
-    pub fn attention(self: *Step, q: Tensor, cache: KV, config: Attention) Error!Tensor {
-        try self.check(.attention, q);
-        try cache.validate();
-        if (q.ndim != 4 or cache.len == 0 or !std.math.isFinite(config.scale)) return error.InvalidShape;
-        const rows: u32 = @intCast(q.shape[2]);
-        if (config.causal and rows > cache.len) return error.InvalidShape;
-        const offset = if (config.causal) cache.len - rows else 0;
-        var k = cache.key;
-        var v = cache.value;
-        k.shape[2] = @intCast(cache.len);
-        v.shape[2] = @intCast(cache.len);
-        const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
-        errdefer self.phase = .failed;
-        try ops.sdpa(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, config.scale, config.causal, offset);
-        return out;
-    }
-
     /// [tokens, K] or [tokens, routes, K] times a bank of expert weights.
     /// ids are token-major expert indices returned by topK for that bank.
     pub fn groupedLinear(self: *Step, x: Tensor, bank: Weight, ids: Tensor) Error!Tensor {
@@ -647,23 +676,9 @@ pub const Step = struct {
 };
 
 pub const Rope = struct { dims: u32, offset: i32, traditional: bool = false, base: f32 = 10000, scale: f32 = 1 };
-pub const Attention = struct { scale: f32, causal: bool = true };
 pub const Routes = struct { ids: Tensor, weights: Tensor };
 
 fn overlap(a: Tensor, b: Tensor) bool {
     if (a.mtl_buf == null or a.mtl_buf != b.mtl_buf) return false;
     return a.byte_offset < b.byte_offset +| b.nbytes() and b.byte_offset < a.byte_offset +| a.nbytes();
 }
-
-/// Caller-owned contiguous [batch, kv_heads, capacity, head_dim] buffers.
-pub const KV = struct {
-    key: Tensor,
-    value: Tensor,
-    len: u32 = 0,
-    fn validate(self: KV) Error!void {
-        try same(self.key, self.value);
-        if (self.key.dtype != .bfloat16) return error.InvalidDType;
-        if (self.key.ndim != 4 or self.len > self.key.shape[2]) return error.InvalidShape;
-        if (self.key.mtl_buf == null or self.value.mtl_buf == null or overlap(self.key, self.value)) return error.InvalidShape;
-    }
-};

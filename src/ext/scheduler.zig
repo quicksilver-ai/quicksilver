@@ -180,15 +180,14 @@ pub const DoubleBufferedScheduler = struct {
         if (ticket.signal_value != self.committed_timeline + 1 or ticket.signal_value != self.slot_signal[ticket.slot]) {
             return Error.UnsupportedOperation;
         }
-        try step.submitForScheduler(
+        const moved = try step.submitAndTransferToScheduler(
             if (ticket.wait_value > 0) ticket.event else null,
             ticket.wait_value,
             ticket.event,
             ticket.signal_value,
         );
         self.recording_slot = null;
-        self.inflight[ticket.slot] = step.*;
-        step.markMovedToScheduler();
+        self.inflight[ticket.slot] = moved;
         self.committed_timeline = ticket.signal_value;
         self.emitTrace(.{
             .op = .commit,

@@ -2444,45 +2444,71 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
     try std.testing.expectEqual(17, scratch.used());
 }
 
-test "native llm: append, cancel and attend over a bounded KV prefix" {
+test "native llm: append, cancel and attend over a bounded contiguous KV pool" {
+    const kv = qs.kv;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var data = try ctx.createArena(65536);
     defer data.deinit();
     var scratch = try ctx.createArena(65536);
     defer scratch.deinit();
-    const k = try data.allocTensor(&.{ 1, 1, 1, 64 }, .bfloat16);
-    const v = try data.allocTensor(k.shapeSlice(), .bfloat16);
-    const cache_k = try data.allocTensor(&.{ 1, 1, 3, 64 }, .bfloat16);
-    const cache_v = try data.allocTensor(cache_k.shapeSlice(), .bfloat16);
+
+    var ledger = try kv.Ledger.init(std.testing.allocator, .{
+        .max_slots = 1,
+        .num_pages = 1,
+        .page_size = 3,
+        .contiguous_mode = true,
+    });
+    defer ledger.deinit();
+    var pool = try kv.KvPool.init(std.testing.allocator, ctx.dev, ctx.queue, &ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = 1,
+        .head_dim = 64,
+    });
+    defer pool.deinit();
+
+    const h = try pool.open();
+    const k = try data.allocTensor(&.{ 1, 1, 64 }, .bfloat16);
+    const v = try data.allocTensor(&.{ 1, 1, 64 }, .bfloat16);
+    const q_in = try data.allocTensor(&.{ 1, 1, 1, 64 }, .bfloat16);
     @memset(k.hostSlice(u16).?, 0);
     @memset(v.hostSlice(u16).?, qs.f32ToBf16(2));
-    @memset(cache_k.hostSlice(u16).?, 0);
-    @memset(cache_v.hostSlice(u16).?, qs.f32ToBf16(100));
-    var kv: qs.llm.KV = .{ .key = cache_k, .value = cache_v };
+    @memset(q_in.hostSlice(u16).?, 0);
+
+    // Unsubmitted step cancels cleanly and leaves seqLen == 0 (C02).
     {
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
-        _ = try step.appendKV(kv, k, v);
+        const lease = try step.bindKv(&pool, &.{.{ .seq = h, .append = 1, .tokens = &[_]i32{10} }});
+        try step.pagedAppend(lease, 0, k, v);
+        try std.testing.expectEqual(@as(u32, 0), try pool.seqLen(h));
     }
-    try std.testing.expectEqual(qs.f32ToBf16(100), cache_v.hostSlice(u16).?[0]);
+    try std.testing.expectEqual(@as(u32, 0), try pool.seqLen(h));
+
     for ([_]f32{ 2, 4, 6 }, 0..) |val, i| {
         @memset(v.hostSlice(u16).?, qs.f32ToBf16(val));
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
-        const next = try step.appendKV(kv, k, v);
-        const q = try step.rope(k, .{ .dims = 64, .offset = @intCast(i) });
-        const y = try step.attention(q, next, .{ .scale = 0.125 });
+        const tok: [1]i32 = .{@intCast(100 + i)};
+        const lease = try step.bindKv(&pool, &.{.{ .seq = h, .append = 1, .tokens = &tok }});
+        try step.pagedAppend(lease, 0, k, v);
+        const q = try step.rope(q_in, .{ .dims = 64, .offset = @intCast(i) });
+        const y = try step.pagedAttention(lease, 0, q, .{ .scale = 0.125, .is_causal = true });
         try step.submit();
+        // Before wait, committed seqLen has not yet advanced past i (C02).
         _ = try step.wait();
-        kv = next;
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), try pool.seqLen(h));
         for (y.hostSlice(u16).?) |b| try std.testing.expectEqual(qs.f32ToBf16((val + 2) / 2), b);
     }
+
+    // Exceeding contiguous capacity (3) is rejected in Phase 1 with zero dispatches encoded.
     var step = try qs.llm.Step.begin(&ctx, &scratch);
     defer step.deinit();
-    try std.testing.expectError(error.InvalidShape, step.appendKV(kv, k, v));
-    try std.testing.expectError(error.InvalidShape, step.appendKV(.{ .key = cache_k, .value = cache_k }, k, v));
-    try std.testing.expectEqual(0, step.enc.dispatch_count);
+    try std.testing.expectError(kv.Error.SequenceTooLong, step.bindKv(&pool, &.{.{ .seq = h, .append = 1, .tokens = &[_]i32{200} }}));
+    try std.testing.expectEqual(@as(u32, 0), step.enc.dispatch_count);
+
+    _ = try pool.end(h, 0, null);
+    try pool.close();
 }
 
 test "native llm: gather, cast, route and update caller-owned recurrent state" {
@@ -3813,20 +3839,26 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         try std.testing.expect(!std.mem.eql(u16, ref_a, ref_b));
 
         // Step 1 uses weight handle A.
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
-        const y_a = try step.linear(x, wa);
-        try step.submit();
-        _ = try step.wait();
-        // Q4-G64 dequant is exact in FP32; the kernel splits K across 8 lanes and reduces with a
-        // butterfly sum while the reference sums serially: allow 2 BF16 ULP.
-        for (ref_a, y_a.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        {
+            var step = try qs.llm.Step.begin(&ctx, &scratch);
+            defer step.deinit();
+            const y_a = try step.linear(x, wa);
+            try step.submit();
+            _ = try step.wait();
+            // Q4-G64 dequant is exact in FP32; the kernel splits K across 8 lanes and reduces with a
+            // butterfly sum while the reference sums serially: allow 2 BF16 ULP.
+            for (ref_a, y_a.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        }
 
         // Rebinding a weight handle between steps: the same step path given handle B yields B's result.
-        var step2 = try qs.llm.Step.begin(&ctx, &scratch);
-        const y_b = try step2.linear(x, wb);
-        try step2.submit();
-        _ = try step2.wait();
-        for (ref_b, y_b.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        {
+            var step2 = try qs.llm.Step.begin(&ctx, &scratch);
+            defer step2.deinit();
+            const y_b = try step2.linear(x, wb);
+            try step2.submit();
+            _ = try step2.wait();
+            for (ref_b, y_b.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        }
 
         // Failed-step recovery: double submit rejected on a submitted step, scratch released on deinit,
         // and the next step still matches the oracle.
@@ -3840,11 +3872,14 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         bad.deinit();
         try std.testing.expectEqual(mark_before.offset, scratch.mark().offset);
 
-        var step3 = try qs.llm.Step.begin(&ctx, &scratch);
-        const y_a2 = try step3.linear(x, wa);
-        try step3.submit();
-        _ = try step3.wait();
-        for (ref_a, y_a2.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        {
+            var step3 = try qs.llm.Step.begin(&ctx, &scratch);
+            defer step3.deinit();
+            const y_a2 = try step3.linear(x, wa);
+            try step3.submit();
+            _ = try step3.wait();
+            for (ref_a, y_a2.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        }
     }
 }
 
@@ -4005,7 +4040,11 @@ test "gpu: kv.lane_a S03/S04/S05/S09 isolation, rewind bit-identity, and interle
     }
     try std.testing.expectEqualSlices(u16, &fresh_out_bits, &rew_out_bits);
 
-    // S09: two interleaved Steps on ONE shared arena (lease-owned table memory!) match solo runs bit for bit.
+    // S09: Prove KV tables live in lease-owned memory (NOT in the Step's scratch arena).
+    // 1. Bind a Step on `scratch_s09` and verify 0 bytes of `scratch_s09` are consumed by `bindKv`.
+    // 2. Encode `pagedAppend` reading inputs from persistent `arena`, then POISON EVERY BYTE of
+    //    `scratch_s09` with 0xFF BEFORE submitting `step_s09`. If `slot_mapping` had lived in
+    //    `scratch_s09`, 0xFFFFFFFF (-1) would skip all writes and attention would read garbage!
     const h_b = try pool.open();
     var solo_b_bits: [HQ * D]u16 = undefined;
     {
@@ -4017,6 +4056,36 @@ test "gpu: kv.lane_a S03/S04/S05/S09 isolation, rewind bit-identity, and interle
         try s.submit();
         _ = try s.wait();
         @memcpy(&solo_b_bits, o.hostSlice(u16).?);
+    }
+
+    const h_s09 = try pool.open();
+    {
+        var scratch_s09 = try ctx.createArena(65536);
+        defer scratch_s09.deinit();
+
+        var step_s09 = try qs.llm.Step.begin(&ctx, &scratch_s09);
+        defer step_s09.deinit();
+        const mark_before = scratch_s09.mark();
+        const l_s09 = try step_s09.bindKv(&pool, &.{.{ .seq = h_s09, .append = 2, .tokens = &[_]i32{ 70, 71 } }});
+        try std.testing.expectEqual(mark_before.offset, scratch_s09.mark().offset);
+        try step_s09.pagedAppend(l_s09, 0, k_draft, v_draft);
+
+        // Reset and clobber every byte of `scratch_s09` before submitting `step_s09`.
+        scratch_s09.reset();
+        @memset(scratch_s09.buf.bytes().?, 0xFF);
+
+        try step_s09.submit();
+        _ = try step_s09.wait();
+    }
+    // Verify h_s09 received the exact KV writes despite `scratch_s09` being wiped to 0xFF before submit!
+    {
+        var s = try qs.llm.Step.begin(&ctx, &arena);
+        defer s.deinit();
+        const l = try s.bindKv(&pool, &.{.{ .seq = h_s09, .append = 0 }});
+        const o = try s.pagedAttention(l, 0, q1, .{ .scale = 0.25, .is_causal = true });
+        try s.submit();
+        _ = try s.wait();
+        try std.testing.expectEqualSlices(u16, &solo_b_bits, o.hostSlice(u16).?);
     }
 
     // Interleave step_a (attending h_fresh) and step_b (attending h_b) on the SAME `arena`!
@@ -4039,6 +4108,7 @@ test "gpu: kv.lane_a S03/S04/S05/S09 isolation, rewind bit-identity, and interle
     try std.testing.expectEqualSlices(u16, &solo_b_bits, out_b.hostSlice(u16).?);
     try std.testing.expect(!std.mem.eql(u16, &fresh_out_bits, &solo_b_bits));
 
+    _ = try pool.end(h_s09, 0, null);
     _ = try pool.end(h_fresh, 0, null);
     _ = try pool.end(h_b, 0, null);
     try pool.close();
