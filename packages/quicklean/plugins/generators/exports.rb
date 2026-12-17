@@ -4,11 +4,6 @@ module QuickLean
   module Generators
     module Exports
       TOOL_NAME = 'vl0-exports'.freeze
-      DEFAULT_LIB_CANDIDATES = %w[zig-out/lib/libquicksilver.dylib zig-out/lib/libquicksilver.so].freeze
-
-      def self.default_library(root)
-        DEFAULT_LIB_CANDIDATES.map { |rel| File.join(root, rel) }.find { |p| File.file?(p) }
-      end
 
       # Real binary parser: `nm -gU` (macOS) / `nm -D` (ELF) for the external
       # symbol list, `otool -tV` / `objdump -d` for the normalized function body.
@@ -28,13 +23,14 @@ module QuickLean
         return [nil, nil] if syms.empty?
         bodies = disassemble(path)
         records = syms.map do |sym|
-          body = bodies[sym]
+          clean = sym.sub(/\A_+/, '')
+          body = bodies[sym] || bodies[clean]
           if body.nil?
-            suffix = ".#{sym.sub(/\A_+/, '')}"
+            suffix = ".#{clean}"
             match = bodies.find { |k, _| k.end_with?(suffix) }
             body = match[1] if match
           end
-          { name: sym.sub(/\A_+/, ''), raw: sym, source: body || sym }
+          { name: clean, raw: sym, source: body || sym }
         end
         records = records.reject { |r| r[:name].empty? || r[:name].start_with?('__mh_', '_dso_handle') }
         records = records.reject { |r| r[:name] == 'dso_handle' || r[:name] == 'mh_dylib_header' }
@@ -56,26 +52,51 @@ module QuickLean
           end
         end
         return {} unless out
+        parse_disassembly(out)
+      end
+
+      # Parses macOS `otool -tV` (`_sym:` labels + `<hex>\t...` instruction lines)
+      # and Linux `objdump -d` (`<hex> <sym>:` labels + `  <hex>:\t...` lines).
+      def self.parse_disassembly(out)
         bodies = {}
         current = nil
         lines = []
-        out.split("\n").each do |line|
-          if (m = line.match(/\A(_[A-Za-z_.$][\w.$]*):\s*\z/))
+        out.to_s.split("\n").each do |line|
+          label = nil
+          if (m = line.match(/\A\s*([0-9a-fA-F]+)\s+<([^>]+)>:\s*\z/))
+            label = m[2]
+          elsif (m = line.match(/\A(_?[A-Za-z_.$][\w.$]*):\s*\z/))
+            label = m[1]
+          end
+          if label
             bodies[current] = lines.join("\n") if current
-            current = m[1]
+            current = label.sub(/\A_+/, '')
             lines = []
-          elsif line =~ /\A[0-9a-fA-F]+\t/
+          elsif (m = line.match(/\A\s*[0-9a-fA-F]+:\t(.*)\z/))
             next unless current
-            rest = line.sub(/\A[0-9a-fA-F]+\t/, '')
-            mnem = rest.split(/\s+/, 2).first.to_s
-            # Addresses of branch targets and literal pools shift when another
-            # symbol changes size; normalize them so one edit changes one unit.
-            rest = rest.gsub(/0x[0-9a-fA-F]+/, 'ADDR') if mnem =~ /\A(?:b|b\.\w+|bl|bl\w*|cbz|cbnz|tbz|tbnz|adrp)\z/
+            rest = m[1]
+            # objdump separates encoded bytes from disassembly with a tab.
+            rest = rest.split("\t", 2).last.to_s.strip if rest.include?("\t")
+            rest = normalize_instruction(rest)
             lines << rest
+          elsif (m = line.match(/\A[0-9a-fA-F]+\t(.*)\z/))
+            next unless current
+            lines << normalize_instruction(m[1])
           end
         end
         bodies[current] = lines.join("\n") if current
         bodies
+      end
+
+      def self.normalize_instruction(rest)
+        rest = rest.to_s.strip.gsub(/\s+/, ' ')
+        mnem = rest.split(' ', 2).first.to_s
+        # Addresses of branch targets and literal pools shift when another
+        # symbol changes size; normalize them so one edit changes one unit.
+        if mnem =~ /\A(?:b|b\.\w+|bl|bl\w*|cbz|cbnz|tbz|tbnz|adrp|jmp|j[a-z]{1,4}|call\w*)\z/
+          rest = rest.gsub(/0x[0-9a-fA-F]+/, 'ADDR').gsub(/\b[0-9a-fA-F]+\s+</, 'ADDR <')
+        end
+        rest
       end
 
       def self.normalize_inspector_result(res)
@@ -115,7 +136,7 @@ module QuickLean
       def self.extract(root, library: nil, inspector: nil, lib_path: nil, library_path: nil)
         tool = QuickLean::Generators.tool(TOOL_NAME)
         explicit = library || lib_path || library_path
-        lib = explicit.nil? ? default_library(root) : explicit.to_s
+        lib = explicit.nil? ? nil : explicit.to_s
         if lib.nil? || lib.empty? || (!inspector && !File.file?(lib))
           res = QuickLean::Generators.empty_result(TOOL_NAME, 'unverified: no built library')
           res['library'] = {

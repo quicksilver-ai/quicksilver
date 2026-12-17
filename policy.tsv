@@ -3,7 +3,15 @@
 # Columns: unit_glob	claim_kind	required (yes|no)
 unit_glob	claim_kind	required
 qs_*	binary-symbol	yes
+mlx_*	binary-symbol	yes
 kernel_dispatch:*	kernel-dispatch	yes
+vtable:*	backend-registry	yes
+dyn:*	backend-registry	yes
+init_symbol:*	backend-plugin	yes
+shutdown_symbol:*	backend-plugin	yes
+endpoint:*	backend-registry	yes
+stem:*	backend-plugin	yes
+plugin:*	backend-plugin	yes
 src/metal/*	kernel-source	yes
 src/cuda/*	kernel-source	yes
 src/backend/*	backend-registry	yes

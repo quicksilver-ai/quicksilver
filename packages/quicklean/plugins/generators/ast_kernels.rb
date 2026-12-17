@@ -108,42 +108,218 @@ module QuickLean
         names.empty? ? nil : names
       end
 
-      def self.parse_metalean_metal(root, dump, filter_path, input, rel_for_missing)
-        if dump
-          out, err, code, = QuickLean::Generators.run_capture(
-            ['bash', dump, '--std', METAL_STD, '--prefix', 'qs_', '--filter', filter_path,
-             '-I', File.join(root, 'src/metal'), input],
-            chdir: root
-          )
-        else
-          raw, err, code, = QuickLean::Generators.run_capture(
-            ['xcrun', '-sdk', 'macosx', 'metal', "-std=metal#{METAL_STD}",
-             '-I', File.join(root, 'src/metal'),
-             '-fsyntax-only', '-Xclang', '-ast-dump=json',
-             '-Xclang', '-ast-dump-filter', '-Xclang', 'qs_', input],
-            chdir: root
-          )
-          if code == 0
-            out, err, status = Open3.capture3('jq', '-c', '-f', filter_path, stdin_data: raw)
-            code = status.exitstatus
-          else
-            out = ''
+      def self.canonical_ast_node(node)
+        kids = node['inner'].is_a?(Array) ? node['inner'] : []
+        {
+          'kind' => node['kind'] || '',
+          'op' => node['opcode'] || '',
+          'name' => (node.dig('referencedDecl', 'name') || node['name'] || ''),
+          'ty' => (node.dig('type', 'qualType') || ''),
+          'value' => (node.key?('value') ? node['value'].to_s : ''),
+          'cast' => node['castKind'] || '',
+          'children' => kids.select { |c| c.is_a?(Hash) && c['isImplicit'] != true }.map { |c| canonical_ast_node(c) }
+        }
+      end
+
+      def self.raw_loc_file(loc)
+        return nil unless loc.is_a?(Hash)
+        [loc, loc['expansionLoc'], loc['spellingLoc']].compact.each do |l|
+          return l['file'] if l.is_a?(Hash) && l['file'].is_a?(String)
+        end
+        nil
+      end
+
+      def self.raw_loc_included_from(loc)
+        return nil unless loc.is_a?(Hash)
+        [loc, loc['expansionLoc'], loc['spellingLoc']].compact.each do |l|
+          next unless l.is_a?(Hash) && l['includedFrom'].is_a?(Hash)
+          f = l['includedFrom']['file']
+          return f if f.is_a?(String)
+        end
+        nil
+      end
+
+      def self.raw_loc_line(loc)
+        return 0 unless loc.is_a?(Hash)
+        [loc, loc['expansionLoc'], loc['spellingLoc']].compact.each do |l|
+          return l['line'].to_i if l.is_a?(Hash) && l['line']
+        end
+        0
+      end
+
+      def self.raw_rel(root, root_exp, node, rel_for_missing, include_map)
+        f = raw_loc_file(node['loc'])
+        if f
+          abs = File.expand_path(f)
+          return QuickLean::Generators.relative(root, f) if abs.start_with?(root_exp + File::SEPARATOR)
+        end
+        inc = raw_loc_included_from(node['loc'])
+        cands = inc ? include_map[inc] : nil
+        if cands && !cands.empty?
+          in_root = cands.map { |p| File.expand_path(p) }.select { |p| p.start_with?(root_exp + File::SEPARATOR) }.uniq
+          return QuickLean::Generators.relative(root, in_root.first) if in_root.size == 1
+          default_abs = File.expand_path(File.join(root, rel_for_missing))
+          return rel_for_missing if in_root.include?(default_abs)
+          name = (node['name'] || node['mangledName']).to_s
+          matching = in_root.select { |p| File.file?(p) && QuickLean::Generators.read_text(p).include?(name) }
+          return QuickLean::Generators.relative(root, matching.first) unless matching.empty?
+        end
+        rel_for_missing
+      end
+
+      # Parses the full compiler AST JSON with Ruby, avoiding jq's parse-depth limit
+      # on large shaders (e.g. the qmm shader AST). File attribution uses direct
+      # loc.file when present and the TranslationUnit ImportDecl map for headers.
+      def self.parse_raw_metal(root, input, rel_for_missing)
+        raw, err, code, = QuickLean::Generators.run_capture(
+          ['xcrun', '-sdk', 'macosx', 'metal', "-std=metal#{METAL_STD}",
+           '-I', File.join(root, 'src/metal'),
+           '-fsyntax-only', '-Xclang', '-ast-dump=json', input],
+          chdir: root
+        )
+        return [:error, "xcrun metal failed for #{rel_for_missing}: #{err.to_s.lines.first.to_s.strip}"] unless code == 0
+        parse_json_ast_entries(root, raw, rel_for_missing, 'MetalKernelAttr', mangled: true)
+      end
+
+      def self.parse_json_ast_entries(root, raw, rel_for_missing, attr_kind, mangled: false)
+        doc = JSON.parse(raw, max_nesting: false)
+        root_exp = File.expand_path(root)
+        include_map = {}
+        if doc.is_a?(Hash) && doc['inner'].is_a?(Array)
+          doc['inner'].each do |c|
+            next unless c.is_a?(Hash) && c['kind'] == 'ImportDecl'
+            loc = c['loc']
+            next unless loc.is_a?(Hash)
+            f = loc['file']
+            inc = loc['includedFrom'].is_a?(Hash) ? loc['includedFrom']['file'] : nil
+            next unless f.is_a?(String) && inc.is_a?(String)
+            (include_map[inc] ||= []) << f
           end
         end
-        return [:error, "metalean failed for #{rel_for_missing}: #{err.to_s.lines.first.to_s.strip}"] unless code == 0
         entries = []
-        out.split("\n").each do |line|
-          next if line.strip.empty?
-          doc = JSON.parse(line)
-          name = doc['name'].to_s
-          next if name.empty?
-          file = doc['file']
-          rel = file ? QuickLean::Generators.relative(root, file) : rel_for_missing
-          ast = doc['ast']
-          source = JSON.generate(ast)
-          entries << { name: name, rel: rel, line: doc['line'].to_i, source: source }
+        walk = lambda do |node|
+          return unless node.is_a?(Hash)
+          kids = node['inner'].is_a?(Array) ? node['inner'] : []
+          if node['kind'] == 'FunctionDecl' && kids.any? { |c| c.is_a?(Hash) && c['kind'] == attr_kind }
+            name = mangled ? node['mangledName'].to_s : node['name'].to_s
+            unless name.empty?
+              ast = {
+                'kind' => 'FunctionDecl',
+                'name' => (node['name'] || '').to_s,
+                'mangled' => (node['mangledName'] || node['name'] || '').to_s,
+                'ty' => (node.dig('type', 'qualType') || '').to_s,
+                'children' => kids.select { |c| c.is_a?(Hash) && c['isImplicit'] != true }.map { |c| canonical_ast_node(c) }
+              }
+              entries << {
+                name: name,
+                rel: raw_rel(root, root_exp, node, rel_for_missing, include_map),
+                line: raw_loc_line(node['loc']),
+                source: JSON.generate(ast)
+              }
+            end
+          end
+          kids.each { |c| walk.call(c) }
         end
+        walk.call(doc)
         [:ok, entries]
+      rescue JSON::ParserError => e
+        [:error, "AST parse failed for #{rel_for_missing}: #{e.message}"]
+      end
+
+      def self.metal_has_local_include?(path)
+        return false unless File.file?(path)
+        QuickLean::Generators.read_text(path).lines.any? { |l| l =~ /\A\s*#\s*include\s*"/ }
+      end
+
+      # Kernel declaration names from the compiler text AST; used to pick a
+      # covering clang -ast-dump-filter prefix with no name-prefix assumption.
+      def self.text_ast_kernel_names(root, input)
+        raw, err, code, = QuickLean::Generators.run_capture(
+          ['xcrun', '-sdk', 'macosx', 'metal', "-std=metal#{METAL_STD}",
+           '-I', File.join(root, 'src/metal'),
+           '-fsyntax-only', '-Xclang', '-ast-dump', input],
+          chdir: root
+        )
+        return [:error, "xcrun metal failed for #{File.basename(input)}: #{err.to_s.lines.first.to_s.strip}"] unless code == 0
+        lines = raw.lines
+        expected = []
+        all = []
+        i = 0
+        while i < lines.size
+          line = lines[i]
+          if line =~ /\A[|\s`\-]*FunctionDecl\b/
+            depth = line.index(/[A-Za-z]/) || 0
+            j = i + 1
+            block = [line]
+            while j < lines.size && (lines[j].index(/[A-Za-z]/) || 0) > depth
+              block << lines[j]
+              j += 1
+            end
+            if block.any? { |b| b.include?('MetalKernelAttr') }
+              fn_name = line.sub(/\A[|\s`\-]*/, '').split(" '", 2).first.to_s.split(/\s+/).last
+              fn_name = nil unless fn_name && fn_name =~ /\A[A-Za-z_]\w*\z/
+              host = block.map { |b| b[/MetalHostNameAttr.*"([^"]+)"/, 1] }.compact.first
+              is_template = block.any? { |b| b.include?('TemplateArgument') }
+              all << fn_name if fn_name
+              all << host if host
+              if host
+                expected << host
+              elsif fn_name && !is_template
+                expected << fn_name
+              end
+            end
+            i = j
+            next
+          end
+          i += 1
+        end
+        [:ok, { expected: expected.uniq, all: all.uniq, text_bytes: raw.bytesize }]
+      end
+
+      def self.common_prefix(strings)
+        return '' if strings.empty?
+        prefix = strings.first.dup
+        strings.each do |s|
+          prefix = prefix[0, prefix.length - 1] while !prefix.empty? && !s.start_with?(prefix)
+        end
+        prefix
+      end
+
+      def self.parse_metalean_metal(root, dump, filter_path, input, rel_for_missing, force_raw: false)
+        return parse_raw_metal(root, input, rel_for_missing) if force_raw || dump.nil?
+        meta_status, meta = text_ast_kernel_names(root, input)
+        return [meta_status, meta] if meta_status == :error
+        return [:ok, []] if meta[:all].empty?
+        prefix = common_prefix(meta[:all])
+        if prefix.empty?
+          status, res = parse_raw_metal(root, input, rel_for_missing)
+          return [status, res] if status == :ok
+          return [:error, "metal AST failed for #{rel_for_missing}"]
+        end
+        out, err, code, = QuickLean::Generators.run_capture(
+          ['bash', dump, '--std', METAL_STD, '--prefix', prefix, '--filter', filter_path,
+           '-I', File.join(root, 'src/metal'), input],
+          chdir: root
+        )
+        if code == 0
+          entries = []
+          out.split("\n").each do |line|
+            next if line.strip.empty?
+            doc = JSON.parse(line)
+            name = doc['name'].to_s
+            next if name.empty?
+            file = doc['file']
+            rel = file ? QuickLean::Generators.relative(root, file) : rel_for_missing
+            ast = doc['ast']
+            entries << { name: name, rel: rel, line: doc['line'].to_i, source: JSON.generate(ast) }
+          end
+          return [:ok, entries]
+        end
+        # jq hits its parse-depth limit on large ASTs. Parse the same
+        # compiler JSON AST with Ruby instead.
+        status, res = parse_raw_metal(root, input, rel_for_missing)
+        return [status, res] if status == :ok
+        return [:error, "metalean failed for #{rel_for_missing}: #{err.to_s.lines.first.to_s.strip}"]
       end
 
       def self.source_digest(root)
@@ -175,10 +351,10 @@ module QuickLean
         return [:ok, []] if shaders.empty? && headers.empty?
 
         return [:unavailable, 'unverified: Metal toolchain unavailable'] unless QuickLean::Generators.which('xcrun')
-        return [:unavailable, 'unverified: jq unavailable'] unless QuickLean::Generators.which('jq')
         lib = QuickLean::Generators.tool_lib(root, 'metalean')
         dump = lib && File.join(lib, 'dump.sh')
         dump = nil unless dump && File.file?(dump)
+        return [:unavailable, 'unverified: jq unavailable'] unless dump || QuickLean::Generators.which('jq')
 
         entries = []
         Dir.mktmpdir('vl0-metal-') do |tmp|
@@ -187,11 +363,12 @@ module QuickLean
           common = File.join(root, 'src/metal/qs_mlx_nax_gemm.metal')
           shaders.each do |rel|
             path = File.join(root, rel)
-            status, res = parse_metalean_metal(root, dump, filter_path, path, rel)
+            force_raw = metal_has_local_include?(path)
+            status, res = parse_metalean_metal(root, dump, filter_path, path, rel, force_raw: force_raw)
             if status == :error && File.file?(common)
               wrapper = File.join(tmp, "wrap_#{File.basename(rel)}")
               File.write(wrapper, %(#include "#{common}"\n#include "#{path}"\n))
-              status, res = parse_metalean_metal(root, dump, filter_path, wrapper, rel)
+              status, res = parse_metalean_metal(root, dump, filter_path, wrapper, rel, force_raw: metal_has_local_include?(path))
             end
             return [:error, res] if status == :error
             entries.concat(res)
@@ -200,7 +377,7 @@ module QuickLean
             path = File.join(root, rel)
             wrapper = File.join(tmp, "hdr_#{File.basename(rel, '.*')}.metal")
             File.write(wrapper, %(#include <metal_stdlib>\nusing namespace metal;\n#include "#{path}"\n))
-            status, res = parse_metalean_metal(root, dump, filter_path, wrapper, rel)
+            status, res = parse_metalean_metal(root, dump, filter_path, wrapper, rel, force_raw: true)
             return [:error, res] if status == :error
             entries.concat(res)
           end
@@ -215,10 +392,10 @@ module QuickLean
         return [:ok, []] if files.empty?
         clangxx = QuickLean::Generators.which('clang++') || QuickLean::Generators.which('clang')
         return [:unavailable, 'unverified: clang++ unavailable'] unless clangxx
-        return [:unavailable, 'unverified: jq unavailable'] unless QuickLean::Generators.which('jq')
         lib = QuickLean::Generators.tool_lib(root, 'clanglean')
         dump = lib && File.join(lib, 'dump.sh')
         dump = nil unless dump && File.file?(dump)
+        return [:unavailable, 'unverified: jq unavailable'] unless dump || QuickLean::Generators.which('jq')
 
         entries = []
         Dir.mktmpdir('vl0-cuda-') do |tmp|
@@ -232,15 +409,14 @@ module QuickLean
             File.write(wrapper, %(#include "#{prelude}"\n#include "#{path}"\n))
             if dump
               out, err, code, = QuickLean::Generators.run_capture(
-                ['bash', dump, '--lang', 'cpp', '--std', 'c++17', '--prefix', 'qs_',
+                ['bash', dump, '--lang', 'cpp', '--std', 'c++17',
                  '--filter', filter_path, wrapper],
                 chdir: root
               )
             else
               raw, err, code, = QuickLean::Generators.run_capture(
-                [clangxx, '-x', 'cuda', '--cuda-host-only', '-nocudainc', '-nocudalib',
-                 '-std=c++17', '-fsyntax-only', '-Xclang', '-ast-dump=json',
-                 '-Xclang', '-ast-dump-filter', '-Xclang', 'qs_', wrapper],
+                [clangxx, '-x', 'c++', '-std=c++17', '-fsyntax-only',
+                 '-Xclang', '-ast-dump=json', wrapper],
                 chdir: root
               )
               if code == 0
@@ -248,6 +424,19 @@ module QuickLean
                 code = status.exitstatus
               else
                 out = ''
+              end
+            end
+            if code != 0 && dump
+              raw, err, code, = QuickLean::Generators.run_capture(
+                [clangxx, '-x', 'c++', '-std=c++17', '-fsyntax-only',
+                 '-Xclang', '-ast-dump=json', wrapper],
+                chdir: root
+              )
+              if code == 0
+                docs = parse_json_ast_entries(root, raw, rel, 'AnnotateAttr', mangled: false)
+                return [:error, docs[1]] if docs[0] == :error
+                entries.concat(docs[1])
+                next
               end
             end
             return [:error, "clang AST failed for #{rel}: #{err.to_s.lines.first.to_s.strip}"] unless code == 0

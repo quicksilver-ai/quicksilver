@@ -2,6 +2,7 @@ require 'json'
 require 'tmpdir'
 require 'fileutils'
 require 'open3'
+require 'rbconfig'
 require_relative 'common'
 require_relative 'collect'
 
@@ -76,6 +77,7 @@ def write_base_fixture(copy)
     #include <metal_stdlib>
     using namespace metal;
     [[kernel]] void qs_in_header(device float* x) { x[0] = 3.0f; }
+    [[kernel]] void custom_entry(device float* x) { x[0] = 4.0f; }
   MSL
   File.write(File.join(copy, 'src/metal/qs_prelude.h'), <<~MSL)
     // This comment mentions kernel void qs_comment_only and [[kernel]] void qs_attr_comment.
@@ -83,6 +85,7 @@ def write_base_fixture(copy)
   MSL
   File.write(File.join(copy, 'src/cuda/k.cu'), <<~CU)
     extern "C" __global__ void qs_cuda_probe(float* x) { x[0] = 1.0f; }
+    extern "C" __global__ void custom_cuda(float* x) { x[0] = 2.0f; }
   CU
   File.write(File.join(copy, 'src/mlx_compat/reference.zig'), <<~ZIG)
     pub fn alpha(x: f32) f32 {
@@ -178,8 +181,16 @@ def write_base_fixture(copy)
     src/metal/*	kernel-source	yes
     src/cuda/*	kernel-source	yes
     qs_*	binary-symbol	yes
+    mlx_*	binary-symbol	yes
     *	fallback	yes
     kernel_dispatch:*	kernel-dispatch	yes
+    vtable:*	backend-registry	yes
+    dyn:*	backend-registry	yes
+    init_symbol:*	backend-plugin	yes
+    shutdown_symbol:*	backend-plugin	yes
+    endpoint:*	backend-registry	yes
+    stem:*	backend-plugin	yes
+    plugin:*	backend-plugin	yes
     src/backend/*	backend-registry	yes
     src/ext/*	backend-registry	yes
     packages/backends/*	backend-plugin	yes
@@ -287,8 +298,13 @@ Dir.mktmpdir do |tmp|
     check(gens['metallib_functions']['obligations'].all? { |o| o['unit'] =~ /\Aqs_/ },
           'metallib_functions units must be keyed by binary symbols')
     check(gens['exports']['obligations'].any? { |o| o['unit'] == 'qs_abi_version' }, 'exports must include built symbol qs_abi_version')
-    check(gens['registry_entries']['obligations'].none? { |o| o['status'] == 'refuted' },
-          'repo registry reconciliation must have no mismatch')
+    refuted_reg = gens['registry_entries']['obligations'].select { |o| o['status'] == 'refuted' }.map { |o| o['unit'] }.sort
+    check(refuted_reg == ['kernel_dispatch:src/mlx_nax_gemm.zig:qs_mlx_gemm_splitk_accum_bf16_f32'],
+          "repo registry must report only the real inline MSL kernel as refuted, got #{refuted_reg.inspect}")
+    check(gens['registry_entries']['obligations'].any? { |o| o['unit'] == 'kernel_dispatch:src/mlx_compat/mlx.zig:qs_ln_f32' },
+          'real qs_ln_ kernels must not be suppressed')
+    check(gens['ast_kernels']['obligations'].any? { |o| o['unit'] == 'src/metal/qs_mlx_nax_qmm.metal:qs_mlx_qmm_splitk_accum_bf16_f32' },
+          'inline named MSL kernel in qmm must be in AST')
   end
 
   copy = File.join(tmp, 'repo')
@@ -323,7 +339,10 @@ Dir.mktmpdir do |tmp|
   check(ast_units.include?('src/metal/a.metal:qs_present'), 'fixture AST must include a.metal kernel')
   check(ast_units.include?('src/metal/a.metal:qs_missing'), 'fixture AST must include second a.metal kernel')
   check(ast_units.include?('src/metal/inc.h:qs_in_header'), 'fixture AST must include header kernel')
+  check(ast_units.include?('src/metal/inc.h:custom_entry'),
+        'fixture AST must include non-qs_ kernel in a header')
   check(ast_units.include?('src/cuda/k.cu:qs_cuda_probe'), 'fixture AST must include CUDA kernel')
+  check(ast_units.include?('src/cuda/k.cu:custom_cuda'), 'fixture AST must include non-qs_ CUDA kernel')
   check(ast_units.none? { |u| u.include?('comment_only') || u.include?('attr_comment') },
         'comments in qs_prelude.h must not be kernels')
   check(ast_units.none? { |u| u.include?('qs_prelude.h') }, 'qs_prelude.h must yield no units')
@@ -339,7 +358,7 @@ Dir.mktmpdir do |tmp|
   check(zigs.none? { |u| u.include?('privateHelper') }, 'fixture zig_pub_fns must exclude private fn')
   if have_fix_ml
     ml_obs = doc_before['generators']['metallib_functions']['obligations']
-    check(ml_obs.map { |o| o['unit'] }.sort == ['qs_in_header', 'qs_missing', 'qs_present'], 'fixture metallib units must be binary symbols only')
+    check(ml_obs.map { |o| o['unit'] }.sort == ['custom_entry', 'qs_in_header', 'qs_missing', 'qs_present'], 'fixture metallib units must be binary symbols only')
     check(ml_obs.all? { |o| o['status'] == 'unverified' }, 'matched fixture metallib symbols stay unverified')
     check(ml_obs.none? { |o| o['id'].include?('source_only') }, 'fixture header kernel is reconciled into metallib')
   end
@@ -417,15 +436,16 @@ Dir.mktmpdir do |tmp|
   File.write(bk, saved_bk)
 
   ml = QuickLean::Generators::MetallibFunctions.extract(copy, metallibs: ['fake.metallib'],
-                                                       inspector: ->(_) { [['qs_present', 'qs_missing', 'qs_in_header'], 'metal-objdump'] })
+                                                       inspector: ->(_) { [['qs_present', 'qs_missing', 'qs_in_header', 'custom_entry'], 'metal-objdump'] })
   check(ml['metallib']['status'] == 'inspected', 'present fake metallib must be inspected')
-  check(ml['obligations'].map { |o| [o['unit'], o['status']] }.sort == [['qs_in_header', 'unverified'], ['qs_missing', 'unverified'], ['qs_present', 'unverified']],
+  check(ml['obligations'].map { |o| [o['unit'], o['status']] }.sort == [['custom_entry', 'unverified'], ['qs_in_header', 'unverified'], ['qs_missing', 'unverified'], ['qs_present', 'unverified']],
         "matched inspector symbols must be unverified: #{ml['obligations'].map { |o| [o['unit'], o['status'], o['reason']] }.inspect}")
   ml2 = QuickLean::Generators::MetallibFunctions.extract(copy, metallibs: ['fake.metallib'],
                                                         inspector: ->(_) { [['qs_present', 'qs_extra_not_in_source'], 'metal-objdump'] })
   st2 = ml2['obligations'].map { |o| [o['unit'], o['status']] }.to_h
   check(st2['qs_extra_not_in_source'] == 'refuted', 'binary-only symbol must be refuted')
   check(st2['src/metal/inc.h:qs_in_header'] == 'refuted', 'source-only header kernel missing from binary must be refuted')
+  check(st2['src/metal/inc.h:custom_entry'] == 'refuted', 'source-only non-qs_ header kernel missing from binary must be refuted')
   check(st2['src/metal/a.metal:qs_missing'] == 'refuted', 'source-only kernel missing from binary must be refuted')
   check(st2['qs_present'] == 'unverified', 'matched symbol stays unverified')
   ml3 = QuickLean::Generators::MetallibFunctions.extract(copy, metallibs: [])
@@ -434,12 +454,54 @@ Dir.mktmpdir do |tmp|
   check(ml3['metallib']['status'] == 'unverified', 'no metallib status must be unverified')
   check(ml3['obligations'] == [], 'no metallib must emit no obligations')
 
-  new_lib = build_lib(File.join(tmp), 'other.dylib', "int qs_abi_version(void) { return 1; }\n")
+  new_lib = build_lib(File.join(tmp), 'other.dylib', "int qs_abi_version(void) { return 1; }\nint mlx_abs(int x) { return x; }\n")
   if new_lib
     ex = QuickLean::Generators::Exports.extract(copy, library: new_lib)
-    check(ex['obligations'].map { |o| o['unit'] } == ['qs_abi_version'], 'exports must only list the given library symbols')
+    check(ex['obligations'].map { |o| o['unit'] }.sort == ['mlx_abs', 'qs_abi_version'], 'exports must only list the given library symbols')
     ex_missing = QuickLean::Generators::Exports.extract(copy, library: File.join(tmp, 'absent.dylib'))
     check(ex_missing['count'] == 0 && ex_missing['reason'].include?('no built library'), 'absent library must stay empty/unverified')
+    ex_omitted = QuickLean::Generators::Exports.extract(copy)
+    check(ex_omitted['count'] == 0 && ex_omitted['reason'].include?('no built library'),
+          'omitted --lib must not fall back to zig-out/lib')
+    check(ex_omitted['library']['status'] == 'unverified' && ex_omitted['library']['path'].nil?,
+          'omitted --lib library metadata must be unverified with no path')
+    if have_lib
+      ex_repo_omitted = QuickLean::Generators::Exports.extract(ROOT)
+      check(ex_repo_omitted['count'] == 0 && ex_repo_omitted['reason'].include?('no built library'),
+            'omitted --lib must not pick zig-out/lib even when the repo library exists')
+    end
+  end
+
+  linux_dis = <<~OBJ
+    0000000000000000 <qs_probe_add>:
+       0:\t55                   \tpush   %rbp
+       1:\t48 89 e5             \tmov    %rsp,%rbp
+       7:\te8 00 00 00 00       \tcall   20 <qs_probe_beta>
+   0000000000000020 <qs_probe_beta>:
+      20:\t8d 47 01             \tlea    0x1(%rdi),%eax
+      23:\tc3                   \tret
+  OBJ
+  bodies = QuickLean::Generators::Exports.parse_disassembly(linux_dis)
+  check(bodies.keys.sort == ['qs_probe_add', 'qs_probe_beta'], "objdump -d parser must extract symbol bodies: #{bodies.keys.inspect}")
+  check(bodies['qs_probe_add'].lines.any? { |l| l.include?('push %rbp') }, 'objdump instruction text must be parsed')
+  check(bodies['qs_probe_add'].lines.any? { |l| l.include?('call ADDR <qs_probe_beta>') }, 'objdump branch target must be normalized')
+  check(bodies['qs_probe_beta'].include?('ret'), 'objdump second symbol body must be parsed')
+  otool_dis = "qs_probe_add:\n0000000000000000\t8b 07\tmov (%rdi), %eax\n"
+  otool_bodies = QuickLean::Generators::Exports.parse_disassembly(otool_dis)
+  check(otool_bodies['qs_probe_add'].include?('mov (%rdi), %eax'), 'otool condition still parses')
+
+  policy_rows, policy_errors = QuickLean::Generators::Policy.parse(copy)
+  check(policy_errors.empty?, 'fixture policy must parse')
+  policy_units = ['mlx_abs', 'vtable:cuda', 'dyn:metal', 'init_symbol:cuda', 'shutdown_symbol:cuda',
+                  'endpoint:cuda', 'stem:libquickcuda', 'plugin:cuda']
+  policy_units.each do |unit|
+    check(!QuickLean::Generators::Policy.match(policy_rows, unit).empty?, "fixture policy must cover #{unit}")
+  end
+  root_rows, root_errors = QuickLean::Generators::Policy.parse(ROOT)
+  check(root_errors.empty?, 'root policy must parse')
+  ['mlx_abs', 'vtable:cuda', 'dyn:cuda', 'init_symbol:cuda', 'shutdown_symbol:cuda',
+   'endpoint:cuda', 'stem:libquickcuda', 'plugin:cuda'].each do |unit|
+    check(!QuickLean::Generators::Policy.match(root_rows, unit).empty?, "root policy must cover #{unit}")
   end
 
   check(!File.exist?(File.join(copy, 'docs/METAL-API.tsv')), 'fixture must not need docs/METAL-API.tsv')
@@ -454,6 +516,37 @@ Dir.mktmpdir do |tmp|
     rows2 = o2.split("\n").select { |l| l.include?('"pub":true') }.map { |l| d = JSON.parse(l); [d['name'], d['start'], d['stop']] }.sort
     check(c1 == 0 && c2 == 0 && rows1 == rows2, 'std.zig.Ast fallback must match ziglean pub fn spans')
   end
+
+  no_ziglean_env = { 'QUICKLEAN_DISABLE_PACKED_TOOLS' => 'ziglean', 'ZIGLEAN' => '' }
+  if QuickLean::Generators.zig_exe
+    script = "require 'json'; require #{File.join(__dir__, 'zig_pub_fns').inspect}; " \
+             "puts JSON.generate(QuickLean::Generators::ZigPubFns.extract(#{copy.inspect}))"
+    out_z, err_z, st_z = Open3.capture3(no_ziglean_env, RbConfig.ruby, '-e', script)
+    doc_z = st_z.success? ? JSON.parse(out_z) : {}
+    z_units = (doc_z['obligations'] || []).map { |o| o['unit'] }
+    check(st_z.success?, "fallback zig_pub_fns failed without ziglean: #{err_z} #{st_z.exitstatus}")
+    check(z_units.include?('src/mlx_compat/reference.zig:alpha') &&
+          z_units.include?('src/mlx_compat/reference.zig:beta') &&
+          !z_units.any? { |u| u.include?('privateHelper') },
+          "fallback FALLBACK_TOOL must emit pub fns when ziglean is absent: #{z_units.inspect}")
+    # Also exercise the full repo-level collect with ziglean disabled.
+    out_nz = File.join(tmp, 'no-ziglean.json')
+    env_nz = { 'QUICKLEAN_DISABLE_PACKED_TOOLS' => 'ziglean', 'ZIGLEAN' => '' }
+    _lz, err_nz, st_nz = Open3.capture3(env_nz, RbConfig.ruby, COLLECT, ROOT, out_nz, *repo_args)
+    doc_nz = st_nz.success? ? JSON.parse(File.read(out_nz)) : {}
+    check(st_nz.success?, "collect without ziglean exited #{st_nz.exitstatus}: #{err_nz}")
+    check(doc_nz.dig('generators', 'zig_pub_fns', 'count').to_i > 0,
+          'collect without ziglean must still run zig_pub_fns fallback')
+  end
+  script_cuda = "require 'json'; require #{File.join(__dir__, 'ast_kernels').inspect}; " \
+                "st, res = QuickLean::Generators::AstKernels.cuda_entries(#{copy.inspect}); " \
+                "puts JSON.generate([st, st == :ok ? res.map { |e| [e[:rel], e[:name]] } : res])"
+  cuda_fb_env = { 'QUICKLEAN_DISABLE_PACKED_TOOLS' => '1', 'ZIGLEAN' => '', 'METALEAN' => '', 'CLANGLEAN' => '' }
+  out_c, err_c, st_c = Open3.capture3(cuda_fb_env, RbConfig.ruby, '-e', script_cuda)
+  cuda_fb = st_c.success? ? JSON.parse(out_c) : nil
+  check(st_c.success? && cuda_fb && cuda_fb[0] == 'ok' &&
+        cuda_fb[1].include?(['src/cuda/k.cu', 'custom_cuda']),
+        "clang++ -x c++ fallback must find non-qs_ CUDA kernel without clanglean: #{out_c} #{err_c}")
 
   no_policy = File.join(tmp, 'no-policy')
   FileUtils.cp_r(copy, no_policy)

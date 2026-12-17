@@ -12,6 +12,9 @@ module QuickLean
       FALLBACK_TOOL = <<~'ZIG'.freeze
         const std = @import("std");
         const Ast = std.zig.Ast;
+        fn eq(a: []const u8, b: []const u8) bool {
+            return std.mem.eql(u8, a, b);
+        }
         fn collapseWs(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
             var out: std.ArrayList(u8) = .empty;
             var in_ws = true;
@@ -41,7 +44,15 @@ module QuickLean
             var buffer: [65536]u8 = undefined;
             var stream = std.Io.File.stdout().writer(init.io, &buffer);
             const out = &stream.interface;
-            for (args[1..]) |path| {
+            var arg_start: usize = 1;
+            while (arg_start < args.len and std.mem.startsWith(u8, args[arg_start], "--")) {
+                if (eq(args[arg_start], "--prefix")) {
+                    arg_start += 2;
+                } else {
+                    arg_start += 1;
+                }
+            }
+            for (args[arg_start..]) |path| {
                 const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(128 * 1024 * 1024));
                 const source = try a.dupeSentinel(u8, bytes, 0);
                 const tree = try Ast.parse(a, source, .{});
@@ -79,7 +90,7 @@ module QuickLean
         bin = QuickLean::Generators.ziglean_bin(root, 'inspect.zig')
         return [bin, '--abi-fns', '--prefix', ''] if bin
         fb = QuickLean::Generators.compile_zig_bin('zig_pub_fns_fallback', source_text: FALLBACK_TOOL)
-        return [fb, '--abi-fns', '--prefix', ''] if fb
+        return [fb] if fb
         nil
       end
 

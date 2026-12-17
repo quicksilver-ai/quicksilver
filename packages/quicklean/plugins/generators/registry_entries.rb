@@ -20,10 +20,10 @@ module QuickLean
         'src/metal/*.zig'
       ].freeze
       NON_KERNEL_PREFIXES = %w[
-        qs_plugin_ qs_backend_plugin_ qs_ext_ qs_ln_ qs_engine_
+        qs_plugin_ qs_backend_plugin_ qs_ext_ qs_engine_
       ].freeze
       NON_KERNEL_NAMES = %w[
-        qs_abi_version qs_version_string qs_engine_v1 qs_mlx_gemm_splitk_accum_bf16_f32
+        qs_abi_version qs_version_string qs_engine_v1
       ].freeze
 
       def self.unquote(text)

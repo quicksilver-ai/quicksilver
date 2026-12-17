@@ -152,14 +152,25 @@ module QuickLean
       @zig_exe = ENV['ZIG'] && File.executable?(ENV['ZIG']) ? ENV['ZIG'] : which('zig')
     end
 
+    # `QUICKLEAN_DISABLE_PACKED_TOOLS` unset/0 uses packed tools; "1"/"all"
+    # disables all; a comma-separated list disables named tools (e.g. ziglean).
+    def self.packed_tool_disabled?(name)
+      flag = ENV['QUICKLEAN_DISABLE_PACKED_TOOLS'].to_s.strip
+      return false if flag.empty? || flag == '0'
+      return true if %w[1 all true].include?(flag)
+      flag.split(',').map(&:strip).include?(name)
+    end
+
     def self.tool_lib(root, name)
       env_key = name.upcase
       candidates = []
-      candidates << ENV[env_key] if ENV[env_key] && File.directory?(ENV[env_key])
-      candidates << File.join(root, '.quickpack', 'libs', name)
-      candidates << File.join(root, '.quickpack', 'vl0-deps', name)
-      candidates << File.join(GENERATOR_ROOT, '.quickpack', 'libs', name)
-      candidates << File.join(GENERATOR_ROOT, '.quickpack', 'vl0-deps', name)
+      candidates << ENV[env_key] if ENV[env_key] && !ENV[env_key].empty? && File.directory?(ENV[env_key])
+      unless packed_tool_disabled?(name)
+        candidates << File.join(root, '.quickpack', 'libs', name)
+        candidates << File.join(root, '.quickpack', 'vl0-deps', name)
+        candidates << File.join(GENERATOR_ROOT, '.quickpack', 'libs', name)
+        candidates << File.join(GENERATOR_ROOT, '.quickpack', 'vl0-deps', name)
+      end
       candidates.find { |d| File.directory?(d) }
     end
 
@@ -253,7 +264,6 @@ module QuickLean
           end
           r[:text] = bytes.byteslice(r[:start], r[:stop] - r[:start]).to_s
         end
-        by_rel.each_value { |rs| rs.each { |r| r[:text] = r[:text].to_s } }
       end
       { rows: by_rel }
     end
