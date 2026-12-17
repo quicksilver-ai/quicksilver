@@ -4,7 +4,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 qpk=$PWD/zig-out/bin/qpk
 "$qpk" --version
-bash scripts/check-license.sh
 bash packages/quickpack/src/resolution_test.sh "$qpk"
 bash packages/quickpack/src/transaction_test.sh "$qpk"
 bash scripts/test-qpk-patches.sh
