@@ -384,7 +384,10 @@ fn ingestDeviceMap(a: Allocator, m: *const yaml.Map, out: *OwnedHostProbe, prefe
             out.unified_memory = value;
         }
     }
-    if (m.get("features") orelse m.get("capabilities")) |fv| {
+    // `capabilities:` is refused by `quickdevice` profile parsing; refuse it here too so both
+    // tools accept and refuse the same profile YAML.
+    if (m.get("capabilities") != null) return error.InvalidDeviceProfile;
+    if (m.get("features")) |fv| {
         if (fv.* != .map or fv.asMap().?.get("features") == null)
             try parseStringListOrMapInto(a, fv, &out.features);
     }
@@ -412,7 +415,7 @@ fn isEndpointOverride(key: []const u8) bool {
 }
 
 /// Parses a `quickdevice.yaml` capability profile (supports both flat top-level fields and
-/// nested `device:`, `host:`, `hardware:`, `gpu:`, `memory:`, `capabilities:` sections).
+/// nested `device:`, `host:`, `hardware:`, `gpu:`, `memory:` sections).
 pub fn parseDeviceProfileYaml(
     allocator: Allocator,
     text: []const u8,
@@ -430,7 +433,7 @@ pub fn parseDeviceProfileYaml(
     var preferred: ?[]u8 = null;
     defer if (preferred) |ep| allocator.free(ep);
     try ingestDeviceMap(allocator, root_map, &next, &preferred);
-    const sub_sections = [_][]const u8{ "host", "hardware", "device", "gpu", "memory", "capabilities" };
+    const sub_sections = [_][]const u8{ "host", "hardware", "device", "gpu", "memory" };
     for (sub_sections) |sec| {
         if (root_map.getMap(sec)) |sm| try ingestDeviceMap(allocator, sm, &next, &preferred);
     }
@@ -883,19 +886,35 @@ pub const Recipe = struct {
         const root_map = doc.asMap() orelse return error.InvalidRecipe;
 
         const meta_map = root_map.getMap("recipe") orelse root_map;
-        const raw_name = meta_map.getString("name") orelse "unnamed-recipe";
-        if (!manifest.isSafeName(raw_name)) return error.InvalidName;
-        const raw_ver = meta_map.getString("version") orelse "0.1.0";
 
-        var r: Recipe = blk_r: {
-            const n_d = try allocator.dupe(u8, raw_name);
-            errdefer allocator.free(n_d);
-            const v_d = try allocator.dupe(u8, raw_ver);
-            break :blk_r .{
-                .allocator = allocator,
-                .name = n_d,
-                .version = v_d,
+        // Recipe name, `fallback:`, and target predicates are owned by `devmatch`. Target-less
+        // recipes (`recipe:`/`env:` and no `target:`/`match:`) are refused with the same rule as
+        // `quickdevice check`.
+        var parsed = devmatch.parseTargetYaml(allocator, text) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.RangeNotAllowed => error.RangeNotAllowed,
+                error.WildcardNotAllowed => error.WildcardNotAllowed,
+                error.UnsupportedPredicate => error.UnknownTargetPredicate,
+                error.UnknownPredicateKey => error.UnknownTargetPredicate,
+                error.InvalidName => error.InvalidName,
+                error.MissingTarget => error.MissingTarget,
+                error.EmptyTarget, error.DuplicateConstraint, error.InvalidEnumValue, error.InvalidCount, error.EmptyValue => error.InvalidRecipe,
+                else => error.InvalidRecipe,
             };
+        };
+        defer parsed.deinit(allocator);
+        const resolved_name = try devmatch.resolveEntryName(allocator, &parsed, text);
+        const raw_ver = meta_map.getString("version") orelse "0.1.0";
+        const v_d = allocator.dupe(u8, raw_ver) catch |err| {
+            allocator.free(resolved_name);
+            return err;
+        };
+
+        var r: Recipe = .{
+            .allocator = allocator,
+            .name = resolved_name,
+            .version = v_d,
         };
         errdefer r.deinit();
 
@@ -906,41 +925,10 @@ pub const Recipe = struct {
             r.source_path = try allocator.dupe(u8, sp);
         }
 
-        if (root_map.get("target") != null and root_map.get("match") != null) return error.InvalidRecipe;
-        const has_target = (root_map.get("target") orelse root_map.get("match")) != null;
-        if (has_target) {
-            // Single exact-match predicate language owned by `devmatch`.
-            var parsed = devmatch.parseTargetYaml(allocator, text) catch |err| {
-                return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.RangeNotAllowed => error.RangeNotAllowed,
-                    error.WildcardNotAllowed => error.WildcardNotAllowed,
-                    error.UnsupportedPredicate => error.UnknownTargetPredicate,
-                    error.UnknownPredicateKey => error.UnknownTargetPredicate,
-                    error.EmptyTarget => error.InvalidRecipe,
-                    error.DuplicateConstraint => error.InvalidRecipe,
-                    error.InvalidEnumValue => error.InvalidRecipe,
-                    error.InvalidCount => error.InvalidRecipe,
-                    error.EmptyValue => error.InvalidRecipe,
-                    else => error.InvalidRecipe,
-                };
-            };
-            defer parsed.deinit(allocator);
-            r.target = parsed.target;
-            parsed.target = .{};
-            if (parsed.fallback) |fb| {
-                r.fallback = try allocator.dupe(u8, fb);
-            }
-        } else {
-            // No `target:` block: still validate/parse a declared `fallback:` rather than
-            // silently dropping it.
-            const fb_val = root_map.get("fallback") orelse meta_map.get("fallback");
-            if (fb_val) |fv| {
-                const raw = fv.asString() orelse return error.InvalidRecipe;
-                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-                if (trimmed.len == 0 or trimmed.len != raw.len) return error.InvalidRecipe;
-                r.fallback = try allocator.dupe(u8, raw);
-            }
+        r.target = parsed.target;
+        parsed.target = .{};
+        if (parsed.fallback) |fb| {
+            r.fallback = try allocator.dupe(u8, fb);
         }
 
         if (root_map.get("env")) |ev| {
@@ -1192,6 +1180,44 @@ pub fn applyRecipeToManifest(
     return applyMatchedRecipe(allocator, m, r, probe, out_applied);
 }
 
+/// Builds the skipped-recipe diagnostic lines for a sealed set, sorted by line text so
+/// output never depends on CLI/`QPK_RECIPES` input order.
+pub fn skippedRecipeLines(
+    allocator: Allocator,
+    recipes: []const *const Recipe,
+    chain_idx: []const usize,
+    probe: HostProbe,
+) ![][]u8 {
+    const view = probeToMatchProfile(probe);
+    var skipped = std.ArrayListUnmanaged([]u8).empty;
+    errdefer {
+        for (skipped.items) |s| allocator.free(s);
+        skipped.deinit(allocator);
+    }
+    for (recipes, 0..) |r, i| {
+        var in_chain = false;
+        for (chain_idx) |ci| {
+            if (ci == i) in_chain = true;
+        }
+        if (in_chain) continue;
+        const outcome = devmatch.accepts(&view, &r.target);
+        const line = try std.fmt.allocPrint(allocator, "qpk: skipping recipe '{s}' (target mismatch: {s} for endpoint={s}, device={s})", .{
+            r.name,
+            outcome.mismatch_predicate orelse "mismatch",
+            probe.endpoint,
+            probe.device orelse "<none>",
+        });
+        errdefer allocator.free(line);
+        try skipped.append(allocator, line);
+    }
+    std.mem.sort([]u8, skipped.items, {}, struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    return skipped.toOwnedSlice(allocator);
+}
+
 /// Seals all loaded external recipes as one fallback-chain set and applies the matching
 /// chain root-to-winner (least specific first), ignoring CLI/`QPK_RECIPES` input order.
 /// Returns the applied recipe names in the order they were applied.
@@ -1231,34 +1257,12 @@ pub fn applyRecipeChain(
     const chain_idx = try devmatch.chain(allocator, sealed, &view);
     defer allocator.free(chain_idx);
 
-    // Report skipped recipes sorted by name so output never depends on CLI order.
-    var skipped = std.ArrayListUnmanaged([]const u8).empty;
+    const skipped = try skippedRecipeLines(allocator, recipes, chain_idx, probe);
     defer {
-        for (skipped.items) |s| allocator.free(s);
-        skipped.deinit(allocator);
+        for (skipped) |line| allocator.free(line);
+        allocator.free(skipped);
     }
-    for (recipes, 0..) |r, i| {
-        var in_chain = false;
-        for (chain_idx) |ci| {
-            if (ci == i) in_chain = true;
-        }
-        if (in_chain) continue;
-        const outcome = devmatch.accepts(&view, &r.target);
-        const line = try std.fmt.allocPrint(allocator, "qpk: skipping recipe '{s}' (target mismatch: {s} for endpoint={s}, device={s})", .{
-            r.name,
-            outcome.mismatch_predicate orelse "mismatch",
-            probe.endpoint,
-            probe.device orelse "<none>",
-        });
-        errdefer allocator.free(line);
-        try skipped.append(allocator, line);
-    }
-    std.mem.sort([]const u8, skipped.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
-    for (skipped.items) |line| std.debug.print("{s}\n", .{line});
+    for (skipped) |line| std.debug.print("{s}\n", .{line});
 
     const applied_order = try allocator.alloc(usize, chain_idx.len);
     errdefer allocator.free(applied_order);

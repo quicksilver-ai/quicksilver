@@ -557,16 +557,26 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
         \\  gpu_cores: 80
         \\
     ;
-    const sel_docs = [_][*]const u8{ sel_leaf.ptr, sel_root.ptr, sel_child.ptr };
-    const sel_lens = [_]usize{ sel_leaf.len, sel_root.len, sel_child.len };
-    var sel_idx: usize = 0;
-    var sel_reason: ?[*:0]u8 = null;
-    try testing.expectEqual(
-        @as(c_int, 0),
-        qd.c_abi.qs_device_select_yaml(handle, &sel_docs, &sel_lens, sel_docs.len, &sel_idx, &sel_reason),
-    );
-    try testing.expectEqual(@as(usize, 0), sel_idx);
-    try testing.expect(sel_reason == null);
+    // M17: the deepest winner is selected for every input permutation, including when it is
+    // not first (kills first-match selectors).
+    const sel_src = [_][]const u8{ sel_root, sel_child, sel_leaf };
+    const sel_perms = [_][3]usize{
+        .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 },
+        .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 },
+    };
+    for (sel_perms) |perm| {
+        const sel_docs = [_][*]const u8{ sel_src[perm[0]].ptr, sel_src[perm[1]].ptr, sel_src[perm[2]].ptr };
+        const sel_lens = [_]usize{ sel_src[perm[0]].len, sel_src[perm[1]].len, sel_src[perm[2]].len };
+        var sel_idx: usize = 0;
+        var sel_reason: ?[*:0]u8 = null;
+        try testing.expectEqual(
+            @as(c_int, 0),
+            qd.c_abi.qs_device_select_yaml(handle, &sel_docs, &sel_lens, sel_docs.len, &sel_idx, &sel_reason),
+        );
+        try testing.expect(sel_reason == null);
+        const leaf_pos: usize = if (perm[0] == 2) 0 else if (perm[1] == 2) 1 else 2;
+        try testing.expectEqual(leaf_pos, sel_idx);
+    }
 
     // No match: index is SIZE_MAX and the reason names the detected profile.
     const nomatch_doc =
@@ -617,6 +627,36 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     defer qd.c_abi.qs_device_free_string(cf_reason);
     try testing.expect(std.mem.indexOf(u8, cf_text, "AmbiguousOffChain") != null);
     try testing.expect(std.mem.indexOf(u8, cf_text, "seal AmbiguousOffChain: a conflicts with b") != null);
+
+    // Unnamed recipes get the same content-derived `unnamed-<8 hex>` name as the other tools.
+    const unnamed_apple =
+        \\target:
+        \\  vendor: apple
+        \\  endpoint: metal
+        \\
+    ;
+    const unnamed_amd =
+        \\target:
+        \\  vendor: amd
+        \\  endpoint: metal
+        \\
+    ;
+    const un_docs = [_][*]const u8{ unnamed_amd.ptr, unnamed_apple.ptr };
+    const un_lens = [_]usize{ unnamed_amd.len, unnamed_apple.len };
+    var un_idx: usize = 0;
+    var un_reason: ?[*:0]u8 = null;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        qd.c_abi.qs_device_select_yaml(handle, &un_docs, &un_lens, un_docs.len, &un_idx, &un_reason),
+    );
+    try testing.expectEqual(@as(usize, 1), un_idx);
+    try testing.expect(un_reason == null);
+    var p_apple = try qd.devmatch.parseTargetYaml(testing.allocator, unnamed_apple);
+    defer p_apple.deinit(testing.allocator);
+    const expected_apple_name = try qd.devmatch.resolveEntryName(testing.allocator, &p_apple, unnamed_apple);
+    defer testing.allocator.free(expected_apple_name);
+    try testing.expect(std.mem.startsWith(u8, expected_apple_name, "unnamed-"));
+    try testing.expect(expected_apple_name.len == "unnamed-".len + 8);
 
     // Headless C ABI probe (NO_METAL | NO_OVERLAY).
     const probed_h = qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL | qd.c_abi.PROBE_NO_OVERLAY).?;
@@ -2682,6 +2722,92 @@ test "M14/M15/M16: globs refused, exact endpoint misses sibling endpoint, seal r
     try testing.expect(dm.acceptsWithEndpoint(&view, "cpu", &cpu_target).matched);
     // Exact endpoint match: `metal4` is in the list but only `metal` (endpoints[0]) is active.
     try testing.expect(!dm.accepts(&view, &.{ .endpoint = "metal4" }).matched);
+}
+
+test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabilities refusal" {
+    const a = testing.allocator;
+    const dm = qd.devmatch;
+
+    // M13-M21: a target-less recipe is refused; a standalone target document remains valid.
+    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: no-target\nenv:\n  TILE: \"16\"\n"));
+    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "env:\n  TILE: \"16\"\n"));
+    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: no-target\n  fallback: base\n"));
+    var standalone = try dm.parseTargetYaml(a, "vendor: apple\nendpoint: metal\n");
+    defer standalone.deinit(a);
+    try testing.expect(standalone.name == null);
+
+    // Single naming rule: top-level `name:` equals `recipe.name`, and invalid or duplicate
+    // names are refused.
+    var top = try dm.parseTargetYaml(a, "name: nroot\ntarget:\n  vendor: apple\n");
+    defer top.deinit(a);
+    try testing.expectEqualStrings("nroot", top.name.?);
+    try testing.expectError(error.InvalidName, dm.parseTargetYaml(a, "recipe:\n  name: \"bad name\"\ntarget:\n  vendor: apple\n"));
+    try testing.expectError(error.WildcardNotAllowed, dm.parseTargetYaml(a, "recipe:\n  name: \"*\"\ntarget:\n  vendor: apple\n"));
+    try testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\nname: b\ntarget:\n  vendor: apple\n"));
+
+    // Unnamed recipes derive a deterministic, content-distinct, non-colliding `unnamed-<hex>`
+    // name (two unnamed recipes differing on vendor no longer collide as `unnamed-recipe`).
+    const doc_a = "target:\n  vendor: apple\n";
+    const doc_b = "target:\n  vendor: amd\n";
+    var pa = try dm.parseTargetYaml(a, doc_a);
+    defer pa.deinit(a);
+    var pb = try dm.parseTargetYaml(a, doc_b);
+    defer pb.deinit(a);
+    const na = try dm.resolveEntryName(a, &pa, doc_a);
+    defer a.free(na);
+    const nb = try dm.resolveEntryName(a, &pb, doc_b);
+    defer a.free(nb);
+    try testing.expect(std.mem.startsWith(u8, na, "unnamed-"));
+    try testing.expect(na.len == "unnamed-".len + 8);
+    try testing.expect(!std.mem.eql(u8, na, nb));
+    const na2 = try dm.resolveEntryName(a, &pa, doc_a);
+    defer a.free(na2);
+    try testing.expectEqualStrings(na, na2);
+
+    // `capabilities:` is refused as a profile key by quickdevice and qpk alike.
+    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities: [nax_int8]\n"));
+    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities: {nax_int8: true}\n"));
+    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities:\n  nax_int8: true\n"));
+
+    // Only direct children of `recipe:` declare its name/fallback; nested keys under
+    // `recipe:` (e.g. `env:` or `metadata:`) never leak into the recipe metadata.
+    var nested_env = try dm.parseTargetYaml(a,
+        \\recipe:
+        \\  name: outer-recipe
+        \\  env:
+        \\    name: leaked-nested
+        \\target:
+        \\  vendor: apple
+        \\
+    );
+    defer nested_env.deinit(a);
+    try testing.expectEqualStrings("outer-recipe", nested_env.name.?);
+    var nested_before = try dm.parseTargetYaml(a,
+        \\recipe:
+        \\  metadata:
+        \\    name: hijacked
+        \\  name: outer-recipe
+        \\target:
+        \\  vendor: apple
+        \\
+    );
+    defer nested_before.deinit(a);
+    try testing.expectEqualStrings("outer-recipe", nested_before.name.?);
+    var nested_fb = try dm.parseTargetYaml(a,
+        \\recipe:
+        \\  name: child
+        \\  metadata:
+        \\    fallback: nested-wrong-parent
+        \\  fallback: top-level-right-parent
+        \\target:
+        \\  vendor: apple
+        \\
+    );
+    defer nested_fb.deinit(a);
+    try testing.expectEqualStrings("child", nested_fb.name.?);
+    try testing.expectEqualStrings("top-level-right-parent", nested_fb.fallback.?);
+    // Two direct `recipe.name` keys remain refused.
+    try testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\n  name: b\ntarget:\n  vendor: apple\n"));
 }
 
 test "M19/M08: shared exact-match language and vendor alias normalization" {

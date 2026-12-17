@@ -49,6 +49,8 @@ pub const ParseError = yaml.YamlError || ValidateError || error{
     DuplicateConstraint,
     UnknownPredicateKey,
     EmptyTarget,
+    MissingTarget,
+    InvalidName,
 };
 
 pub const SealError = ValidateError || error{
@@ -100,6 +102,32 @@ fn validateCount(val: ?u32) ValidateError!void {
     if (val) |v| {
         if (v == 0) return error.InvalidCount;
     }
+}
+
+/// Single recipe-name rule shared by `quickdevice check`, `qpk`, and `qs_device_select_yaml`:
+/// non-empty, no surrounding whitespace, no wildcards, `<= 128` chars, and identifier-safe
+/// `[A-Za-z0-9_.-]` with no leading `-` and no `..`.
+pub fn validateRecipeName(raw: []const u8) ParseError!void {
+    try validateExactValue(raw);
+    if (raw.len > 128) return error.InvalidName;
+    if (raw[0] == '-' or std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) return error.InvalidName;
+    if (std.mem.indexOf(u8, raw, "..") != null) return error.InvalidName;
+    for (raw) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return error.InvalidName;
+    }
+}
+
+/// Single entry-name rule for a parsed recipe: the declared name (`recipe.name` or top-level
+/// `name:`) when present, else a content-derived `unnamed-<8 hex>` from the recipe YAML text.
+/// The fallback depends only on the document bytes, so every tool derives the same
+/// non-colliding name regardless of file path or argument order.
+pub fn resolveEntryName(allocator: Allocator, parsed: *const ParsedTarget, yaml_text: []const u8) Allocator.Error![]u8 {
+    if (parsed.name) |n| return allocator.dupe(u8, n);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(yaml_text, &digest, .{});
+    const short: [4]u8 = digest[0..4].*;
+    const hex = std.fmt.bytesToHex(short, .lower);
+    return std.fmt.allocPrint(allocator, "unnamed-{s}", .{hex[0..]});
 }
 
 fn tokenListHas(tokens: []const []const u8, want: []const u8) bool {
@@ -920,6 +948,7 @@ const TargetListField = enum {
 };
 
 const SeenFields = struct {
+    name: bool = false,
     fallback: bool = false,
     vendor: bool = false,
     device_id: bool = false,
@@ -1009,6 +1038,7 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
 
     var has_target_section = false;
     var empty_inline_target = false;
+    var has_recipe_section = false;
     {
         var scan_it = std.mem.splitScalar(u8, body, '\n');
         while (scan_it.next()) |raw_line| {
@@ -1026,15 +1056,23 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
                             has_target_section = true;
                             if (std.mem.eql(u8, v, "{}")) empty_inline_target = true;
                         }
+                    } else if ((std.mem.eql(u8, k, "recipe") or std.mem.eql(u8, k, "env") or
+                        std.mem.eql(u8, k, "settings") or std.mem.eql(u8, k, "overrides")) and v.len == 0)
+                    {
+                        has_recipe_section = true;
                     }
                 }
             }
         }
     }
     if (empty_inline_target) return error.EmptyTarget;
+    // A recipe document (`recipe:`/`env:`/`settings:`/`overrides:` at top level) must carry an
+    // explicit `target:`/`match:` section. Target-less recipes are refused by every tool.
+    if (has_recipe_section and !has_target_section) return error.MissingTarget;
 
     var seen: SeenFields = .{};
     var in_recipe = false;
+    var recipe_indent: ?usize = null;
     var in_target = !has_target_section;
     var target_indent: ?usize = if (has_target_section) null else 0;
     var list_field: TargetListField = .none;
@@ -1067,6 +1105,15 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
                         target_indent = null;
                     } else if (std.mem.eql(u8, k, "recipe") and v.len == 0) {
                         in_recipe = true;
+                        recipe_indent = null;
+                    } else if (std.mem.eql(u8, k, "name")) {
+                        if (seen.name) return error.DuplicateConstraint;
+                        seen.name = true;
+                        if (v.len == 0) return error.EmptyValue;
+                        const u = try yaml.unquoteScalarAlloc(allocator, v);
+                        defer allocator.free(u);
+                        try validateRecipeName(u);
+                        out.name = try profile.dupStr(allocator, u);
                     } else if (std.mem.eql(u8, k, "fallback")) {
                         if (seen.fallback) return error.DuplicateConstraint;
                         seen.fallback = true;
@@ -1080,15 +1127,20 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
                 continue;
             }
             if (in_recipe) {
+                // Only direct children of `recipe:` (indent == recipe_indent) declare its
+                // `name`/`fallback`; deeper nested keys (e.g. `metadata:`) are ignored.
+                if (recipe_indent == null) recipe_indent = indent;
+                if (indent != recipe_indent.?) continue;
                 if (yaml.findKeyColon(trimmed)) |cidx| {
                     const k = std.mem.trim(u8, trimmed[0..cidx], " \t");
                     const v = std.mem.trim(u8, trimmed[cidx + 1 ..], " \t");
                     if (std.mem.eql(u8, k, "name")) {
+                        if (seen.name) return error.DuplicateConstraint;
+                        seen.name = true;
                         if (v.len == 0) return error.EmptyValue;
                         const u = try yaml.unquoteScalarAlloc(allocator, v);
                         defer allocator.free(u);
-                        try validateExactValue(u);
-                        if (out.name) |old| profile.freeStr(allocator, old);
+                        try validateRecipeName(u);
                         out.name = try profile.dupStr(allocator, u);
                     } else if (std.mem.eql(u8, k, "fallback")) {
                         if (seen.fallback) return error.DuplicateConstraint;

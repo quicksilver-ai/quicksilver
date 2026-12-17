@@ -13,6 +13,7 @@ const license = @import("license.zig");
 const patcher = @import("patcher.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
+const devmatch = @import("devmatch");
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
     const sample =
@@ -2465,6 +2466,73 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     defer r_cap.deinit();
     try std.testing.expect(recipe.targetMatches(&r_cap.target, probe.asProbe()));
 
+    // M13-M21 parity: target-less recipes are refused by qpk exactly as by `quickdevice check`.
+    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: no-target
+        \\env:
+        \\  TILE: "16"
+        \\
+    , null));
+    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc, "env:\n  TILE: \"16\"\n", null));
+    // Duplicate fallback on a target-less recipe is refused too (never silently dropped).
+    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: no-target
+        \\  fallback: base
+        \\
+    , null));
+
+    // M13-M21 parity: a `capabilities:` key is refused in qpk profiles just like quickdevice.
+    try std.testing.expectError(error.InvalidDeviceProfile, recipe.parseDeviceProfileYaml(alloc,
+        \\schema_version: 1
+        \\vendor: apple
+        \\endpoints: [metal]
+        \\capabilities: [nax_int8]
+        \\
+    , &probe, true));
+    try std.testing.expectError(error.InvalidDeviceProfile, recipe.parseDeviceProfileYaml(alloc,
+        \\schema_version: 1
+        \\vendor: apple
+        \\endpoints: [metal]
+        \\capabilities:
+        \\  nax_int8: true
+        \\
+    , &probe, true));
+
+    // Single naming rule: top-level `name:` and `recipe.name` resolve identically; unnamed
+    // recipes get the content-derived `unnamed-<hex>` name instead of a shared constant.
+    var r_top = try recipe.Recipe.parseFromYaml(alloc, "name: nroot\ntarget:\n  vendor: apple\n", null);
+    defer r_top.deinit();
+    try std.testing.expectEqualStrings("nroot", r_top.name);
+    try std.testing.expectError(error.InvalidName, recipe.Recipe.parseFromYaml(alloc, "recipe:\n  name: \"bad name\"\ntarget:\n  vendor: apple\n", null));
+    const unnamed_a = "target:\n  vendor: apple\n";
+    const unnamed_b = "target:\n  vendor: amd\n";
+    var r_ua = try recipe.Recipe.parseFromYaml(alloc, unnamed_a, "a.yaml");
+    defer r_ua.deinit();
+    var r_ub = try recipe.Recipe.parseFromYaml(alloc, unnamed_b, "b.yaml");
+    defer r_ub.deinit();
+    try std.testing.expect(std.mem.startsWith(u8, r_ua.name, "unnamed-"));
+    try std.testing.expect(r_ua.name.len == "unnamed-".len + 8);
+    try std.testing.expect(!std.mem.eql(u8, r_ua.name, r_ub.name));
+
+    // Nested `name:`/`fallback:` keys under `recipe:` never leak into the recipe metadata.
+    var r_nested = try recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: outer-recipe
+        \\  env:
+        \\    name: leaked-nested
+        \\  metadata:
+        \\    fallback: nested-wrong-parent
+        \\  fallback: top-level-right-parent
+        \\target:
+        \\  vendor: apple
+        \\
+    , null);
+    defer r_nested.deinit();
+    try std.testing.expectEqualStrings("outer-recipe", r_nested.name);
+    try std.testing.expectEqualStrings("top-level-right-parent", r_nested.fallback.?);
+
     // Missing required feature (`fp8`) -> skipped!
     const fp8_recipe_yaml =
         \\recipe:
@@ -2622,6 +2690,15 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
         \\      version: "^9.0.0"
         \\
     ;
+    const r_skip2_yaml =
+        \\recipe:
+        \\  name: a-cuda-only
+        \\  version: 0.1.0
+        \\target:
+        \\  endpoint: cuda
+        \\  vendor: nvidia
+        \\
+    ;
 
     var r1 = try recipe.Recipe.parseFromYaml(alloc, r1_yaml, null);
     defer r1.deinit();
@@ -2629,6 +2706,8 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
     defer r2.deinit();
     var r_skip = try recipe.Recipe.parseFromYaml(alloc, r_skip_yaml, null);
     defer r_skip.deinit();
+    var r_skip2 = try recipe.Recipe.parseFromYaml(alloc, r_skip2_yaml, null);
+    defer r_skip2.deinit();
 
     var applied = recipe.AppliedRecipes.init(alloc);
     defer applied.deinit();
@@ -2639,23 +2718,55 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
         .gpu_cores = 80,
     };
 
-    // Sealed chain applies root-to-winner regardless of input order.
-    for ([_][]const *const recipe.Recipe{
-        &.{ &r_skip, &r2, &r1 },
-        &.{ &r1, &r2, &r_skip },
-        &.{ &r2, &r_skip, &r1 },
-    }) |order| {
+    // Sealed set applies root-to-winner regardless of input order; skipped-recipe lines are
+    // sorted identically regardless of CLI order (all 6 permutations of {skip, skip2, tuned}).
+    const perm_sets = [_][4]*const recipe.Recipe{
+        .{ &r_skip, &r_skip2, &r2, &r1 },
+        .{ &r_skip, &r2, &r_skip2, &r1 },
+        .{ &r_skip2, &r_skip, &r2, &r1 },
+        .{ &r_skip2, &r2, &r_skip, &r1 },
+        .{ &r2, &r_skip, &r_skip2, &r1 },
+        .{ &r2, &r_skip2, &r_skip, &r1 },
+    };
+    var first_skipped: ?[][]u8 = null;
+    defer if (first_skipped) |lines| {
+        for (lines) |line| alloc.free(line);
+        alloc.free(lines);
+    };
+    for (perm_sets) |order_arr| {
+        const order: []const *const recipe.Recipe = &order_arr;
         var trial_manifest = try manifest.Manifest.parseFromYaml(alloc, base_yaml);
         defer trial_manifest.deinit();
         var trial_applied = recipe.AppliedRecipes.init(alloc);
         defer trial_applied.deinit();
         const applied_order = try recipe.applyRecipeChain(alloc, &trial_manifest, order, probe, &trial_applied);
         defer alloc.free(applied_order);
-        // Root then winner, skipping rdna4-only.
+        // Root then winner, skipping rdna4-only and a-cuda-only.
         try std.testing.expectEqual(@as(usize, 2), applied_order.len);
         try std.testing.expectEqualStrings("m5u-base", order[applied_order[0]].name);
         try std.testing.expectEqualStrings("m5u-tuned", order[applied_order[1]].name);
         try std.testing.expectEqual(@as(usize, 2), trial_applied.applied_names.items.len);
+
+        // Build the sealed set in the same order as `order` so chain indices address `order`.
+        var trial_entries: [4]devmatch.Entry = undefined;
+        for (order, 0..) |r, k| {
+            trial_entries[k] = .{ .name = r.name, .fallback = r.fallback, .target = r.target };
+        }
+        const trial_sealed = try devmatch.seal(&trial_entries, null);
+        const trial_chain = try devmatch.chain(alloc, trial_sealed, &recipe.probeToMatchProfile(probe));
+        defer alloc.free(trial_chain);
+        const skipped_lines = try recipe.skippedRecipeLines(alloc, order, trial_chain, probe);
+        try std.testing.expectEqual(@as(usize, 2), skipped_lines.len);
+        // Sorted by line text, so `a-cuda-only` precedes `rdna4-only` for every CLI order.
+        try std.testing.expect(std.mem.indexOf(u8, skipped_lines[0], "a-cuda-only") != null);
+        try std.testing.expect(std.mem.indexOf(u8, skipped_lines[1], "rdna4-only") != null);
+        if (first_skipped) |lines| {
+            for (lines, 0..) |prev, k| try std.testing.expectEqualStrings(prev, skipped_lines[k]);
+            for (skipped_lines) |line| alloc.free(line);
+            alloc.free(skipped_lines);
+        } else {
+            first_skipped = skipped_lines;
+        }
     }
 
     const applied_order = try recipe.applyRecipeChain(alloc, &m, &.{ &r_skip, &r2, &r1 }, probe, &applied);

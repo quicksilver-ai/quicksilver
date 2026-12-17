@@ -184,7 +184,11 @@ fn collectAndApplyRecipes(
         for (loaded.items) |*r| try refs.append(allocator, r);
 
         const order = recipe.applyRecipeChain(allocator, m, refs.items, probe.asProbe(), &applied) catch |err| {
-            std.debug.print("qpk: recipe set could not be sealed: {s}\n", .{@errorName(err)});
+            switch (err) {
+                // `applyRecipeChain` already reports the seal conflict for these.
+                error.EmptyEntryName, error.DuplicateEntry, error.MissingFallback, error.FallbackCycle, error.ChildViolatesParent, error.AmbiguousOffChain, error.WildcardNotAllowed, error.EmptyValue, error.InvalidEnumValue, error.InvalidCount => {},
+                else => std.debug.print("qpk: recipe apply failed: {s}\n", .{@errorName(err)}),
+            }
             return err;
         };
         defer allocator.free(order);

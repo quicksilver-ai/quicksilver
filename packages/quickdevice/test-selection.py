@@ -51,6 +51,54 @@ with tempfile.TemporaryDirectory() as work:
                              '--recipe', path('glob.yaml')], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert result.returncode == 1, result
 
+    # M15: two off-chain recipes that can accept the same device are refused with exit 1
+    # naming both (kills a check that ignores seal errors).
+    with open(path('agree-a.yaml'), 'w') as f:
+        f.write('recipe:\n  name: agree-a\ntarget:\n  vendor: apple\n  os: macos\n')
+    with open(path('agree-b.yaml'), 'w') as f:
+        f.write('recipe:\n  name: agree-b\ntarget:\n  vendor: apple\n  arch: arm64\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('agree-a.yaml'), '--recipe', path('agree-b.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1, result
+    err = result.stderr.decode()
+    assert 'AmbiguousOffChain' in err and 'agree-a' in err and 'agree-b' in err, err
+
+    # M16: `check --endpoint cpu` on apple10 (endpoints [metal, metal4, cpu]) is a no match
+    # (kills a check that ignores --endpoint).
+    with open(path('metal-only.yaml'), 'w') as f:
+        f.write('recipe:\n  name: metal-only\ntarget:\n  endpoint: metal\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--endpoint', 'cpu', '--recipe', path('metal-only.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 2, result
+    assert b'no recipe matches detected profile' in result.stderr, result.stderr
+    assert b'endpoint=cpu' in result.stderr, result.stderr
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--endpoint', 'cpu', '--json', '--recipe', path('metal-only.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 2, result
+    decision = json.loads(result.stdout)
+    assert decision['matched'] is False and decision['mismatch_reason'] == 'endpoint mismatch', decision
+
+    # A target-less recipe is refused with exit 1.
+    with open(path('targetless.yaml'), 'w') as f:
+        f.write('recipe:\n  name: targetless\nenv:\n  TILE: "16"\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('targetless.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1 and b'MissingTarget' in result.stderr, result.stderr
+
+    # A `capabilities:` profile key is refused for list, flow-map and block-map forms.
+    for body in ('vendor: apple\nendpoints: [metal]\ncapabilities: [nax_int8]\n',
+                 'vendor: apple\nendpoints: [metal]\ncapabilities: {nax_int8: true}\n',
+                 'vendor: apple\nendpoints: [metal]\ncapabilities:\n  nax_int8: true\n'):
+        with open(path('cap-profile.yaml'), 'w') as f:
+            f.write('schema_version: 1\n' + body)
+        result = subprocess.run([cli, 'show', '--file', path('cap-profile.yaml')],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert result.returncode == 1 and b'InvalidValue' in result.stderr, result.stderr
+
     init_args = ['init', '--out', 'profile.yaml', '--no-metal']
     init = subprocess.run([cli, *init_args], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert init.returncode == 0, init

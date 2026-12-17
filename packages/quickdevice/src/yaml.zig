@@ -652,6 +652,10 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
             } else {
                 return YamlError.InvalidYaml;
             }
+        } else if (std.mem.eql(u8, key, "capabilities")) {
+            // `capabilities:` is not a profile key: features are declared with `features:`.
+            // Refused here and by `qpk` so both tools accept and refuse the same profile YAML.
+            return YamlError.InvalidValue;
         } else {
             // Forward-compatible: ignore unknown scalar/section keys only if scalar;
             // reject malformed syntax via colon check above.

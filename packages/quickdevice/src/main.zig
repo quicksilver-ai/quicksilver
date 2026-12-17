@@ -243,6 +243,11 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer allocator.free(parsed);
     var filled: usize = 0;
     defer for (parsed[0..filled]) |*p| p.deinit(allocator);
+    var entry_names = try allocator.alloc([]u8, paths.items.len);
+    defer {
+        for (entry_names[0..filled]) |n| allocator.free(n);
+        allocator.free(entry_names);
+    }
     for (paths.items, 0..) |rpath, idx| {
         const recipe_text = std.Io.Dir.cwd().readFileAlloc(io, rpath, allocator, .limited(2 * 1024 * 1024)) catch {
             std.debug.print("quickdevice check: failed to read recipe '{s}'\n", .{rpath});
@@ -254,6 +259,11 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             std.debug.print("quickdevice check: failed to parse recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
             std.process.exit(1);
         };
+        const name = qd.devmatch.resolveEntryName(allocator, &parsed[idx], recipe_text) catch {
+            std.debug.print("quickdevice check: out of memory resolving recipe name\n", .{});
+            std.process.exit(1);
+        };
+        entry_names[idx] = name;
         filled += 1;
     }
 
@@ -261,7 +271,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer allocator.free(entries);
     for (parsed, 0..) |p, idx| {
         entries[idx] = .{
-            .name = p.name orelse paths.items[idx],
+            .name = entry_names[idx],
             .fallback = p.fallback,
             .target = p.target,
         };
@@ -309,7 +319,8 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (multiple and as_json) try writeStdout(io, "]\n");
 
     if (winner == null) {
-        const summary = try view.formatSummary(allocator);
+        const effective_view = view.withEndpoint(explicit_endpoint);
+        const summary = try effective_view.formatSummary(allocator);
         defer allocator.free(summary);
         std.debug.print("quickdevice check: no recipe matches detected profile: {s}\n", .{summary});
         std.process.exit(2);
