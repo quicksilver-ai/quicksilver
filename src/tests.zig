@@ -1101,3 +1101,259 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
     }
 }
+
+test "native llm: backend-neutral CPU reference oracle (llm_ref)" {
+    const ref = qs.llm_ref;
+    const bf = qs.f32ToBf16;
+
+    // rmsNorm (bf16, weighted): sum of squares 18 over H=2, eps 16 -> inv 1/sqrt(9+16) = 0.2.
+    const x = [_]u16{ bf(3.0), bf(3.0) };
+    const w1 = [_]u16{ bf(1.5), bf(1.5) };
+    var norm_out: [2]u16 = undefined;
+    try ref.rmsNorm(u16, &x, &w1, &norm_out, 1, 2, 16.0);
+    const inv = @as(f32, 1.0) / @sqrt(@as(f32, 9.0) + 16.0);
+    try std.testing.expectEqual(bf(3.0 * inv * 1.5), norm_out[0]);
+    try std.testing.expectEqual(bf(3.0 * inv * 1.5), norm_out[1]);
+    try std.testing.expectError(error.InvalidShape, ref.rmsNorm(u16, &x, null, &norm_out, 1, 0, 1e-5));
+    try std.testing.expectError(error.InvalidShape, ref.rmsNorm(u16, &x, &w1, &norm_out, 1, 2, -1.0));
+
+    // rmsNormResidual: x_out = bf16(x + residual), normed uses the rounded x_out.
+    var x_out: [1]u16 = undefined;
+    var normed: [1]u16 = undefined;
+    try ref.rmsNormResidual(&[_]u16{bf(1.0)}, &[_]u16{bf(-1.0)}, null, &x_out, &normed, 1, 1, 1e-5);
+    try std.testing.expectEqual(@as(u16, 0), x_out[0]);
+    try std.testing.expectEqual(@as(u16, 0), normed[0]);
+
+    // gated: SwiGLU and GeGLU (clamped tanh approximation).
+    const pair = [_]u16{ bf(1.0), bf(0.0), bf(2.0), bf(3.0) };
+    var act_out: [2]u16 = undefined;
+    try ref.gated(&pair, &act_out, 1, 2, .silu);
+    const sig = 1.0 / (1.0 + @exp(-1.0));
+    try std.testing.expectEqual(bf(1.0 * sig * 2.0), act_out[0]);
+    const g2 = @as(f32, 0.0);
+    const c2 = std.math.clamp(0.7978845608 * (g2 + 0.044715 * g2 * g2 * g2), -15.0, 15.0);
+    try std.testing.expectEqual(bf(0.5 * g2 * (1.0 + std.math.tanh(c2)) * 3.0), act_out[1]);
+    try std.testing.expectError(error.InvalidShape, ref.gated(&pair, &act_out, 2, 2, .silu));
+
+    // add / cast (RNE, truncation toward zero).
+    var add_out: [2]u16 = undefined;
+    try ref.add(&[_]u16{ bf(1.5), bf(-2.0) }, &[_]u16{ bf(0.25), bf(0.5) }, &add_out);
+    try std.testing.expectEqual(bf(1.75), add_out[0]);
+    try std.testing.expectEqual(bf(-1.5), add_out[1]);
+    var f32_out: [2]f32 = undefined;
+    try ref.cast(u16, f32, &add_out, &f32_out);
+    try std.testing.expectEqual(@as(f32, 1.75), f32_out[0]);
+    var bf_out: [2]u16 = undefined;
+    try ref.cast(f32, u16, &[_]f32{ 1.0 / 3.0, -0.0 }, &bf_out);
+    try std.testing.expectEqual(bf(1.0 / 3.0), bf_out[0]);
+    try std.testing.expectEqual(bf(-0.0), bf_out[1]);
+    var i32_out: [2]i32 = undefined;
+    try ref.cast(f32, i32, &[_]f32{ 2.9, -2.9 }, &i32_out);
+    try std.testing.expectEqualSlices(i32, &.{ 2, -2 }, &i32_out);
+    try ref.cast(i32, f32, &[_]i32{ -3, 7 }, &f32_out);
+    try std.testing.expectEqualSlices(f32, &.{ -3.0, 7.0 }, &f32_out);
+    try ref.cast(u16, i32, &[_]u16{bf(4.0)}, i32_out[0..1]);
+    try std.testing.expectEqual(@as(i32, 4), i32_out[0]);
+
+    // gather: negative indices wrap, out-of-range maps to row 0.
+    const table = [_]u16{ bf(10), bf(11), bf(20), bf(21) };
+    var gather_out: [6]u16 = undefined;
+    try ref.gather(u16, &table, &[_]i32{ 1, -1, 5 }, &gather_out, 2, 2);
+    try std.testing.expectEqualSlices(u16, &.{ bf(20), bf(21), bf(20), bf(21), bf(10), bf(11) }, &gather_out);
+
+    // linearBf16Nt / linearBf16Nn.
+    const lx = [_]u16{ bf(1.0), bf(2.0) };
+    var ly: [2]u16 = undefined;
+    try ref.linearBf16Nt(&lx, &[_]u16{ bf(1), bf(2), bf(3), bf(4) }, &ly, 1, 2, 2);
+    try std.testing.expectEqualSlices(u16, &.{ bf(5.0), bf(11.0) }, &ly);
+    try ref.linearBf16Nn(&lx, &[_]u16{ bf(1), bf(3), bf(2), bf(4) }, &ly, 1, 2, 2);
+    try std.testing.expectEqualSlices(u16, &.{ bf(5.0), bf(11.0) }, &ly);
+    try std.testing.expectError(error.InvalidShape, ref.linearBf16Nt(&lx, &[_]u16{bf(1)}, &ly, 1, 2, 2));
+
+    // linearQ4G64: group 64, unsigned nibbles little-endian; value = q*scale+bias.
+    var codes: [8]u32 = undefined;
+    for (&codes, 0..) |*c, wi| {
+        var word: u32 = 0;
+        for (0..8) |ni| {
+            const kk = wi * 8 + ni;
+            const q: u32 = @intCast(kk % 16);
+            word |= q << @intCast(ni * 4);
+        }
+        c.* = word;
+    }
+    const scales = [_]u16{bf(0.5)};
+    const biases = [_]u16{bf(1.0)};
+    var qx: [64]u16 = undefined;
+    for (&qx) |*v| v.* = bf(1.0);
+    var qy: [1]u16 = undefined;
+    try ref.linearQ4G64(&qx, &codes, &scales, &biases, &qy, 1, 1, 64);
+    var expect_acc: f32 = 0.0;
+    for (0..64) |kk| expect_acc = @mulAdd(f32, 1.0, @as(f32, @floatFromInt(kk % 16)) * 0.5 + 1.0, expect_acc);
+    try std.testing.expectEqual(bf(expect_acc), qy[0]);
+    try std.testing.expectError(error.InvalidShape, ref.linearQ4G64(&qx, &codes, &scales, &biases, &qy, 1, 1, 32));
+
+    // quantLinear dispatch matches the direct calls.
+    var qy2: [1]u16 = undefined;
+    try ref.quantLinear(&qx, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &scales, .biases = &biases }, &qy2, 1, 1, 64);
+    try std.testing.expectEqual(qy[0], qy2[0]);
+    try ref.quantLinear(&lx, .{ .format = .bf16_nt, .weight = &[_]u16{ bf(1), bf(2), bf(3), bf(4) } }, &ly, 1, 2, 2);
+    try std.testing.expectEqualSlices(u16, &.{ bf(5.0), bf(11.0) }, &ly);
+
+    // rope: traditional pair (2i, 2i+1) at pos 0 is identity; offset 1 rotates pair 0.
+    var rope_out: [4]u16 = undefined;
+    const rx = [_]u16{ bf(1), bf(0), bf(0), bf(1) };
+    try ref.rope(u16, &rx, &rope_out, 1, 1, 1, 4, .{ .dims = 4, .offset = 0, .traditional = true });
+    try std.testing.expectEqualSlices(u16, &rx, &rope_out);
+    try ref.rope(u16, &rx, &rope_out, 1, 1, 1, 4, .{ .dims = 4, .offset = 1, .traditional = true });
+    const th0 = @exp2(@as(f32, 0.0) * (-2.0 * 2.0 / 4.0));
+    try std.testing.expectEqual(bf(@cos(th0)), rope_out[0]);
+    try std.testing.expectEqual(bf(@sin(th0)), rope_out[1]);
+    try std.testing.expectError(error.InvalidShape, ref.rope(u16, &rx, &rope_out, 1, 1, 1, 4, .{ .dims = 3 }));
+
+    // appendKV copies the new rows at the active length.
+    var kcache = [_]u16{ bf(9), bf(9), bf(9), bf(9), bf(0), bf(0), bf(0), bf(0) };
+    try ref.appendKV(&[_]u16{ bf(1), bf(2) }, &kcache, 1, 1, 1, 2, 2, 0);
+    try std.testing.expectEqualSlices(u16, &.{ bf(1), bf(2), bf(9), bf(9), bf(0), bf(0), bf(0), bf(0) }, &kcache);
+    try ref.appendKV(&[_]u16{ bf(3), bf(4) }, &kcache, 1, 1, 1, 2, 2, 1);
+    try std.testing.expectEqualSlices(u16, &.{ bf(1), bf(2), bf(3), bf(4), bf(0), bf(0), bf(0), bf(0) }, &kcache);
+    try std.testing.expectError(error.InvalidShape, ref.appendKV(&[_]u16{ bf(1), bf(2) }, &kcache, 1, 1, 1, 2, 2, 2));
+
+    // attention: single query against 2 keys, scale 0.5; causal attends only key 0.
+    const aq = [_]u16{ bf(1.0), bf(1.0) };
+    const ak = [_]u16{ bf(1.0), bf(0.0), bf(1.0), bf(0.0) };
+    const av = [_]u16{ bf(2.0), bf(2.0), bf(4.0), bf(4.0) };
+    var ao: [2]u16 = undefined;
+    try ref.attention(&aq, &ak, &av, &ao, 1, 1, 1, 1, 2, 2, .{ .scale = 0.5, .causal = false });
+    try std.testing.expectEqual(bf(3.0), ao[0]);
+    try std.testing.expectEqual(bf(3.0), ao[1]);
+    try ref.attention(&aq, &ak, &av, &ao, 1, 1, 1, 1, 2, 2, .{ .scale = 0.5, .causal = true, .causal_offset = 0 });
+    try std.testing.expectEqual(bf(2.0), ao[0]);
+
+    // pagedGqaAttention: page_size 2, one page, seq_len 2.
+    const pk = [_]u16{ bf(1), bf(0), bf(1), bf(0) };
+    const pv = [_]u16{ bf(2), bf(2), bf(4), bf(4) };
+    var po: [2]u16 = undefined;
+    try ref.pagedGqaAttention(&aq, &pk, &pv, &[_]i32{0}, &[_]i32{2}, &po, 1, 1, 1, 1, 2, 1, 1, .{ .page_size = 2, .scale = 0.5, .is_causal = false });
+    try std.testing.expectEqual(bf(3.0), po[0]);
+    try std.testing.expectEqual(bf(3.0), po[1]);
+
+    // ropePagedKvAppend: qkv [1, (1 + 2*1) * 2] with no norm, positions 0, slot 0.
+    const qkv = [_]u16{ bf(1), bf(0), bf(3), bf(0), bf(5), bf(0) };
+    var q_out: [2]u16 = undefined;
+    var rk: [2]u16 = undefined;
+    var rv: [2]u16 = undefined;
+    try ref.ropePagedKvAppend(&qkv, null, null, &[_]i32{0}, &[_]i32{0}, &q_out, &rk, &rv, 1, 1, .{ .hq = 1, .hkv = 1, .head_dim = 2, .rope_dims = 2 });
+    try std.testing.expectEqual(bf(1.0), q_out[0]);
+    try std.testing.expectEqual(bf(3.0), rk[0]);
+    try std.testing.expectEqual(bf(5.0), rv[0]);
+    try std.testing.expectError(error.InvalidShape, ref.ropePagedKvAppend(&qkv, qx[0..2], null, &[_]i32{0}, &[_]i32{0}, &q_out, &rk, &rv, 1, 1, .{ .hq = 1, .hkv = 1, .head_dim = 2, .rope_dims = 2 }));
+
+    // greedyArgmax: lowest-index tie break.
+    var g_ids: [2]i32 = undefined;
+    var g_vals: [2]f32 = undefined;
+    try ref.greedyArgmax(u16, &[_]u16{ bf(1), bf(2), bf(2), bf(0) }, &g_ids, &g_vals, 2, 2);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 0 }, &g_ids);
+    try std.testing.expectEqual(@as(f32, 2.0), g_vals[0]);
+
+    // moeRouteTopK: softmax renorm, lowest-index tie break; sigmoid+bias.
+    var m_ids: [2]i32 = undefined;
+    var m_w: [2]f32 = undefined;
+    try ref.moeRouteTopK(&[_]u16{ bf(1), bf(1), bf(0) }, null, &m_ids, &m_w, 1, 3, .{ .top_k = 2, .renorm = true, .route_scale = 1.0 });
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, &m_ids);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), m_w[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), m_w[1], 1e-5);
+    try ref.moeRouteTopK(&[_]u16{ bf(0), bf(0) }, &[_]f32{ 0.0, 2.0 }, &m_ids, m_w[0..1], 1, 2, .{ .top_k = 1, .use_sigmoid = true, .route_scale = 2.0 });
+    try std.testing.expectEqual(@as(i32, 1), m_ids[0]);
+    // K=1 renorm: w_sum = p = 0.5, scale = route_scale / 0.5 = 4, weight = 0.5 * 4 = 2.
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), m_w[0], 1e-4);
+    try std.testing.expectError(error.InvalidShape, ref.moeRouteTopK(&[_]u16{ bf(1), bf(0) }, null, &m_ids, m_w[0..1], 1, 2, .{ .top_k = 3 }));
+    var m_wb: [2]u16 = undefined;
+    try std.testing.expectError(error.InvalidDType, ref.moeRouteTopKBf16Weights(&[_]u16{ bf(1), bf(0) }, null, &m_ids, &m_wb, 1, 2, .{ .top_k = 1, .use_sigmoid = true }));
+    try ref.moeRouteTopKBf16Weights(&[_]u16{ bf(1), bf(1) }, null, &m_ids, &m_wb, 1, 2, .{ .top_k = 2, .renorm = true });
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, &m_ids);
+    try std.testing.expectEqual(bf(0.5), m_wb[0]);
+
+    // combine: weighted sum in route order.
+    var comb_out: [2]u16 = undefined;
+    try ref.combine(&[_]u16{ bf(1), bf(2), bf(3), bf(4) }, &[_]f32{ 0.25, 0.75 }, &comb_out, 1, 2, 2);
+    try std.testing.expectEqual(bf(2.5), comb_out[0]);
+    try std.testing.expectEqual(bf(3.5), comb_out[1]);
+
+    // gdnStep: decay 1, beta 1, state 0, v=2 -> pred 0, delta 2, state = k*2, out = state.q.
+    const gq = [_]u16{bf(1.0)};
+    const gk = [_]u16{bf(3.0)};
+    const gv = [_]u16{bf(2.0)};
+    var gstate = [_]f32{0.0};
+    var gout: [1]u16 = undefined;
+    try ref.gdnStep(&gq, &gk, &gv, &[_]f32{1.0}, &[_]f32{1.0}, &gstate, &gout, 1, 1, 1, 1);
+    try std.testing.expectEqual(@as(f32, 6.0), gstate[0]);
+    try std.testing.expectEqual(bf(6.0), gout[0]);
+
+    // groupedLinear: routes {1, 0} select experts in token-major order.
+    const gx = [_]u16{ bf(1), bf(2) };
+    const gb = [_]u16{ bf(1), bf(0), bf(0), bf(1), bf(2), bf(0), bf(0), bf(2) };
+    var gwd: [4]u16 = undefined;
+    try ref.groupedLinear(&gx, .{ .format = .bf16_nt, .weight = &gb }, &[_]i32{ 1, 0 }, &gwd, 1, 2, 2, 2, null);
+    try std.testing.expectEqualSlices(u16, &.{ bf(2.0), bf(4.0), bf(1.0), bf(2.0) }, &gwd);
+}
+
+test "native llm: view, slice and structured preflight errors" {
+    const llm = qs.llm;
+    var base: qs.Tensor = .{
+        .mtl_buf = @ptrFromInt(0x1000),
+        .dtype = .bfloat16,
+        .ndim = 3,
+        .shape = .{ 2, 4, 8, 0, 0, 0, 0, 0 },
+        .strides = .{ 32, 8, 1, 0, 0, 0, 0, 0 },
+    };
+    const v = try llm.view(base, &.{ 8, 8 });
+    try std.testing.expectEqual(@as(u8, 2), v.ndim);
+    try std.testing.expectEqualSlices(i32, &.{ 8, 8 }, v.shapeSlice());
+    try std.testing.expectEqual(@as(usize, 0), v.byte_offset);
+    try std.testing.expectError(error.InvalidShape, llm.view(base, &.{ 3, 21 }));
+    try std.testing.expectError(error.InvalidShape, llm.view(base, &.{}));
+    const sl = try llm.slice(base, 1, 1);
+    try std.testing.expectEqual(@as(i32, 1), sl.shape[0]);
+    try std.testing.expectEqual(@as(usize, 32 * 2), sl.byte_offset);
+    try std.testing.expectError(error.InvalidShape, llm.slice(base, 3, 1));
+
+    // Non-contiguous strided view splits within a stride block but rejects cross-boundary merges.
+    base.strides = .{ 40, 10, 1, 0, 0, 0, 0, 0 };
+    const split = try llm.view(base, &.{ 2, 4, 4, 2 });
+    try std.testing.expectEqualSlices(i64, &.{ 40, 10, 2, 1 }, split.stridesSlice());
+    const merged = try llm.view(base, &.{ 8, 8 });
+    try std.testing.expectEqualSlices(i64, &.{ 10, 1 }, merged.stridesSlice());
+    try std.testing.expectError(error.InvalidShape, llm.view(base, &.{ 2, 32 }));
+
+    // Structured preflight.
+    const shape_ok = try llm.Shape.from(&.{ 4, 64 });
+    try std.testing.expectEqualSlices(i32, &.{ 4, 64 }, shape_ok.slice());
+    try std.testing.expectError(error.InvalidShape, llm.Shape.from(&.{ 4, 0 }));
+    try std.testing.expect(llm.preflight(.metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .rope, .dtype = .float32 },
+        .{ .op = .linear, .weight_format = .q4_g64_affine, .max_shape = shape_ok },
+    }) == null);
+    const cuda_err = llm.preflight(.cuda, .fast_lossless, &.{
+        .{ .layer = 2, .op = .rms_norm, .dtype = .float32 },
+        .{ .layer = 3, .op = .linear, .weight_format = .bf16_nt },
+    }).?;
+    try std.testing.expectEqual(@as(u32, 3), cuda_err.layer);
+    try std.testing.expectEqual(llm.Op.linear, cuda_err.op);
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_op, cuda_err.reason);
+    try std.testing.expectEqual(qs.BackendKind.cuda, cuda_err.backend);
+    const rdna_err = llm.preflight(.rdna4_hsa, .fast_lossless, &.{.{ .op = .rms_norm }}).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_backend, rdna_err.reason);
+    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, rdna_err.backend);
+    const dt_err = llm.preflight(.metal, .fast_lossless, &.{.{ .layer = 1, .op = .linear, .dtype = .float16 }}).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, dt_err.reason);
+    const wf_err = llm.preflight(.metal, .fast_lossless, &.{.{ .op = .add, .weight_format = .q4_g64_affine }}).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_weight_format, wf_err.reason);
+    const st_err = llm.preflight(.metal, .fast_lossless, &.{.{ .op = .linear, .state_mode = .recurrent }}).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, st_err.reason);
+    const mo_err = llm.preflight(.cuda, .mlx, &.{.{ .op = .rms_norm }}).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, mo_err.reason);
+    const too_big = try llm.Shape.from(&.{ 65536, 65536 });
+    const sh_err = llm.preflight(.metal, .fast_lossless, &.{.{ .op = .linear, .max_shape = too_big }}).?;
+    try std.testing.expectEqual(llm.PreflightReason.shape_exceeds_limit, sh_err.reason);
+    try std.testing.expectEqual(@as(?usize, 1), llm.firstUnsupported(.cuda, .fast_lossless, &.{ .{ .op = .rms_norm, .dtype = .float32 }, .{ .op = .linear } }));
+}
