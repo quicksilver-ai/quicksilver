@@ -77,8 +77,12 @@ pub fn preflight(
     offline: bool,
 ) !Replay {
     const locked = lf.resolution orelse {
-        std.debug.print("qpk: run a full qpk install to migrate the v1 lock\n", .{});
-        return error.LegacyLockfile;
+        if (lf.legacy_v1) {
+            std.debug.print("qpk: run a full qpk install to migrate the v1 lock\n", .{});
+            return error.LegacyLockfile;
+        }
+        std.debug.print("qpk: lock has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{});
+        return error.IncompleteResolution;
     };
     if (!std.mem.eql(u8, &locked, &expected)) return error.ResolutionDrift;
     // A filtered update may have materialized only a subset of the roots.
