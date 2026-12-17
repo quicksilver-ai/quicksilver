@@ -34,6 +34,7 @@ pub const Error = error{
     PluginOpFailed,
     Frozen,
     NotFrozen,
+    Loading,
     Busy,
     Closed,
     WrongRegistry,

@@ -47,7 +47,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         qs.load_lib()
 
     def tearDown(self) -> None:
-        # Every test must leave the runtime in a state that shuts down cleanly.
         qs.shutdown()
 
     def test_version_and_abi(self) -> None:
@@ -275,7 +274,13 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         def _reader() -> None:
             try:
                 while not stop.is_set():
-                    seen = qs.PluginRegistry.list_ops()
+                    try:
+                        seen = qs.PluginRegistry.list_ops()
+                    except qs.QuicksilverError:
+                        # list_ops returns -1 (Closed) if it observes shutdown mid-flight.
+                        with observed_lock:
+                            observed["calls"] += 1
+                        continue
                     seen_set = set(seen)
                     if seen_set - expected:
                         raise AssertionError(f"unexpected op name: {seen_set - expected!r}")
@@ -305,6 +310,121 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
 
         self.assertEqual(errors, [])
         self.assertGreater(observed["calls"], 0)
+
+    def test_register_op_racing_shutdown(self) -> None:
+        # Rev 3 P19: `_ops_lock` serializes `register_op`, `freeze`, and `shutdown` across
+        # both the native call and `_registered_ops` so no surviving op loses its callback thunk.
+        for round_idx in range(6):
+            invoked = {"n": 0}
+            invoked_lock = threading.Lock()
+            errors: list[BaseException] = []
+            start_barrier = threading.Barrier(5)
+
+            def _registrar(tid: int) -> None:
+                try:
+                    start_barrier.wait()
+                    for j in range(12):
+                        op_name = f"py.test.reg_race.r{round_idx}.t{tid}.n{j}"
+
+                        @qs.OpInvokeFn
+                        def _cb(
+                            _ctx_ptr: ctypes.POINTER(qs.OpContext),
+                            _userdata: int,
+                        ) -> int:
+                            with invoked_lock:
+                                invoked["n"] += 1
+                            return 0
+
+                        desc = qs.OpDesc(
+                            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                            backends_mask=qs.QS_BACKEND_MASK_ALL,
+                            min_inputs=0,
+                            max_inputs=1,
+                            num_outputs=0,
+                            flags=qs.QS_OP_FLAG_DETERMINISTIC,
+                            name=op_name.encode("utf-8"),
+                            userdata=None,
+                            invoke=_cb,
+                        )
+                        try:
+                            qs.PluginRegistry.register_op(desc)
+                        except qs.QuicksilverError:
+                            pass
+                except BaseException as exc:  # pragma: no cover - failure path
+                    errors.append(exc)
+
+            def _closer() -> None:
+                try:
+                    start_barrier.wait()
+                    for _ in range(4):
+                        try:
+                            qs.shutdown()
+                        except qs.QuicksilverError:
+                            pass
+                        time.sleep(0.0005)
+                except BaseException as exc:  # pragma: no cover - failure path
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_registrar, args=(i,)) for i in range(4)]
+            threads.append(threading.Thread(target=_closer))
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(errors, [])
+            gc.collect()
+
+            surviving = qs.PluginRegistry.list_ops()
+            with qs.PluginRegistry._ops_lock:
+                retained = set(qs.PluginRegistry._registered_ops.keys())
+            self.assertEqual(set(surviving), retained)
+
+            qs.PluginRegistry.freeze()
+            ctx = qs.OpContext(
+                abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                backend_kind=int(qs.BackendKind.METAL),
+            )
+            for name in surviving:
+                qs.PluginRegistry.invoke_op(name, ctx)
+            self.assertEqual(invoked["n"], len(surviving))
+
+            qs.shutdown()
+            self.assertEqual(qs.PluginRegistry._registered_ops, {})
+
+    def test_python_register_op_rejects_deinit_callback(self) -> None:
+        @qs.OpInvokeFn
+        def _invoke(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
+            return 0
+
+        @qs.OpDeinitFn
+        def _deinit(_userdata: int) -> None:
+            return None
+
+        desc = qs.OpDesc(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backends_mask=qs.QS_BACKEND_MASK_ALL,
+            min_inputs=0,
+            max_inputs=1,
+            num_outputs=0,
+            flags=qs.QS_OP_FLAG_DETERMINISTIC,
+            name=b"py.test.nonnull_deinit",
+            userdata=None,
+            invoke=_invoke,
+            deinit=_deinit,
+        )
+        with self.assertRaises(qs.QuicksilverError):
+            qs.PluginRegistry.register_op(desc)
+        self.assertFalse(qs.PluginRegistry.has_op("py.test.nonnull_deinit"))
+
+    def test_stale_registry_error_cleared_by_non_registry_call(self) -> None:
+        with self.assertRaises(qs.QuicksilverError):
+            qs.PluginRegistry.load_plugin("/nonexistent/quicksilver/stale_marker_xyz.dylib")
+        self.assertIn("stale_marker_xyz", qs.last_error())
+
+        with self.assertRaises(qs.QuicksilverError):
+            qs.init_backend(999)
+        self.assertNotIn("stale_marker_xyz", qs.last_error())
 
     def test_error_handling(self) -> None:
         with self.assertRaises(qs.QuicksilverError):

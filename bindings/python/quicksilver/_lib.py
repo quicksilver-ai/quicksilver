@@ -233,8 +233,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_char_p,
         ctypes.c_size_t,
         ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
     ]
-    lib.qs_ext_list_ops.restype = ctypes.c_size_t
+    lib.qs_ext_list_ops.restype = ctypes.c_int
 
     lib.qs_ext_op_count.argtypes = []
     lib.qs_ext_op_count.restype = ctypes.c_size_t

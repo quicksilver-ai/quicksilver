@@ -1,25 +1,28 @@
-//! `quicksilver.ext.Registry` — Dynamic Plugin & Custom Op Registry.
-//!
-//! Enables third-party kernel libraries (e.g. custom quantization packs, custom attention/SSM
-//! kernels, or C/Swift/Python extensions) to register custom ops either:
-//!   1. **In-process** via `Registry.registerOp` / `qs_ext_register_op`, or
-//!   2. **Dynamically at runtime** via `dlopen` (`Registry.loadPlugin` / `qs_ext_load_plugin`
-//!      or directory scan via `QUICKSILVER_PLUGIN_PATH`).
+//! `quicksilver.ext.Registry` — Dynamic Plugin & Custom Op Registry (Rev 3 lifecycle).
 //!
 //! Lifecycle & concurrency invariants:
 //! - Heap-owned identity (`Registry.create(allocator)` -> `*Registry`, plus static `globalRegistry()`).
+//!   `shutdown()` is fallible: it frees contents only and leaves `CLOSED_BIT` set so late racing
+//!   readers observe `Error.Closed` without UAF. Infallible `deinit()` frees the struct after
+//!   `shutdown()` succeeded and all threads that can reach the registry have joined.
 //! - Explicit one-way phase (`building -> frozen`): `registerOp` and `loadPlugin*` run only while
 //!   `building` (`Error.Frozen` after `freeze()`); `invokeOp` runs only while `frozen`
 //!   (`Error.NotFrozen` while `building`) with zero mutex acquisition on the hot path.
-//! - Killable reader counter (`readers: u64`, bit 63 = `CLOSED_BIT`): every entry point enters via
-//!   CAS while `CLOSED_BIT` is clear and exits via `fetchSub`. `deinit()` CASes `0 -> CLOSED_BIT`
-//!   and returns `Error.Busy` without freeing anything if any reader is live.
-//! - Single teardown owner: only `deinit()` frees registry-owned op/plugin state post-build,
-//!   deduplicating `(deinit_fn, userdata)` pairs, invoking plugin `shutdown` in LIFO order with no
-//!   lock held, and NEVER calling `dlclose`.
-//! - Process-wide `dladdr` image ownership table under `g_lib_mu` (lock order `build_mu -> mu -> g_lib_mu`):
-//!   registering or loading code from an image owned by another registry returns `Error.WrongRegistry`
-//!   from any thread.
+//! - Plugin-init reentrancy: the loader holds `build_mu` across `init` and binds thread-local
+//!   `tls_load` to the loading `Registry`. Host-API and C-ABI registrations from `init` on that
+//!   registry route through `tls_load` (taking only `mu`); another registry returns `WrongRegistry`,
+//!   and `freeze()` or nested load from `init` returns `Error.Loading`.
+//! - Killable reader counter (`readers: u64`, bit 63 = `CLOSED_BIT`): every post-build entry point
+//!   enters via CAS while `CLOSED_BIT` is clear and leaves via `fetchSub`. `shutdown()` CASes
+//!   `0 -> CLOSED_BIT`, returning `Error.Busy` without freeing anything if any reader is live.
+//! - Process-wide userdata holds (`g_userdata_holds` under `g_lib_mu`, P21): maps `userdata ->
+//!   (deinit_fn, holds)`. Same userdata with a different `deinit_fn` is refused; rollback and
+//!   `shutdown()` drop holds and invoke `deinit_fn(userdata)` outside all locks only when holds hit 0.
+//! - Exclusive image claims (`g_lib_images` under `g_lib_mu`, P26/P03): `dladdr` runs at both load
+//!   and registration; every non-host/non-libquicksilver image is exclusively claimed by the first
+//!   registry that loads or registers code from it (foreign images pinned via `RTLD_NOLOAD`), and
+//!   other registries get `Error.WrongRegistry` from any thread. Mapped images are never unloaded.
+//! - Lock order: `build_mu -> mu -> g_lib_mu`. Forked children must not use the registry.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -300,6 +303,8 @@ const OpEntry = struct {
     invoke: QsOpInvokeFn,
     deinit: ?QsOpDeinitFn,
     owner_image_base: usize = 0,
+    invoke_image_base: usize = 0,
+    deinit_image_base: usize = 0,
 };
 
 const LoadedPlugin = struct {
@@ -334,20 +339,35 @@ const DlInfo = extern struct {
     dli_saddr: ?*anyopaque = null,
 };
 
-extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
+extern "c" fn dlopen(path: ?[*:0]const u8, mode: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn dladdr(addr: ?*const anyopaque, info: *DlInfo) c_int;
+const dyld_get_image_header = if (builtin.os.tag == .macos)
+    struct {
+        extern "c" fn _dyld_get_image_header(image_index: u32) ?*const anyopaque;
+    }._dyld_get_image_header
+else
+    struct {
+        fn stub(_: u32) ?*const anyopaque {
+            return null;
+        }
+    }.stub;
 
 const RTLD_NOW: c_int = 0x2;
 const RTLD_LOCAL: c_int = if (builtin.os.tag == .macos) 0x4 else 0x0;
 const RTLD_NOLOAD: c_int = if (builtin.os.tag == .macos) 0x10 else 0x4;
+
+// Thread-local active plugin-load context (set across `init_fn`, bound to the loading registry).
+threadlocal var tls_load: ?*LoadContext = null;
 
 // ── Thread-Local Registry Error Detail ───────────────────────────────────────
 
 threadlocal var tls_last_error_buf: [1024]u8 = @splat(0);
 threadlocal var tls_last_error_len: usize = 0;
 
-fn clearLastRegistryError() void {
+/// Clears the calling thread's recorded registry error (used by C ABI entry points so a stale
+/// registry message never masks a newer backend error).
+pub fn clearLastRegistryError() void {
     tls_last_error_len = 0;
     tls_last_error_buf[0] = 0;
 }
@@ -368,35 +388,126 @@ pub fn lastRegistryError() [:0]const u8 {
     return tls_last_error_buf[0..tls_last_error_len :0];
 }
 
-// ── Process-Wide Loaded Image Ownership Table (`g_lib_mu`) ───────────────────
+// ── Process-Wide Image Claims & Userdata Hold Counts (`g_lib_mu`) ────────────
 // Lock order: `build_mu -> mu -> g_lib_mu`.
 
-var g_lib_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_lib_images: std.AutoHashMapUnmanaged(usize, *Registry) = .empty;
+const ImageClaim = struct {
+    owner: *Registry,
+    holds: usize,
+    loaded_plugin: bool,
+};
 
-fn claimLoadedImage(reg: *Registry, image_base: usize) Error!void {
+const UserdataHold = struct {
+    deinit_fn: QsOpDeinitFn,
+    holds: usize,
+};
+
+const ResolvedCodeImage = struct {
+    image_base: usize = 0,
+    fname: ?[*:0]const u8 = null,
+};
+
+var g_lib_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_lib_images: std.AutoHashMapUnmanaged(usize, ImageClaim) = .empty;
+var g_userdata_holds: std.AutoHashMapUnmanaged(usize, UserdataHold) = .empty;
+var g_exempt_init_done: bool = false;
+var g_self_image_base: usize = 0;
+var g_main_image_base: usize = 0;
+
+fn selfImageAnchor() void {}
+
+fn ensureExemptImagesLocked() void {
+    if (g_exempt_init_done) return;
+    g_exempt_init_done = true;
+
+    var self_info: DlInfo = .{};
+    if (dladdr(@ptrCast(&selfImageAnchor), &self_info) != 0) {
+        if (self_info.dli_fbase) |fb| {
+            g_self_image_base = @intFromPtr(fb);
+        }
+    }
+
+    if (builtin.os.tag == .macos) {
+        if (dyld_get_image_header(0)) |hdr| {
+            g_main_image_base = @intFromPtr(hdr);
+        }
+    } else {
+        if (dlopen(null, RTLD_NOW)) |main_h| {
+            if (dlsym(main_h, "main")) |main_sym| {
+                var main_info: DlInfo = .{};
+                if (dladdr(main_sym, &main_info) != 0) {
+                    if (main_info.dli_fbase) |fb| {
+                        g_main_image_base = @intFromPtr(fb);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn isExemptImageLocked(image_base: usize) bool {
+    ensureExemptImagesLocked();
+    return image_base == 0 or image_base == g_self_image_base or image_base == g_main_image_base;
+}
+
+fn resolveCodeImage(code_ptr: *const anyopaque) ResolvedCodeImage {
+    var dl_info: DlInfo = .{};
+    if (dladdr(code_ptr, &dl_info) == 0) return .{};
+    const fb = dl_info.dli_fbase orelse return .{};
+    return .{
+        .image_base = @intFromPtr(fb),
+        .fname = dl_info.dli_fname,
+    };
+}
+
+fn claimLoadedImage(reg: *Registry, image_base: usize, path: []const u8) Error!void {
     _ = std.c.pthread_mutex_lock(&g_lib_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_lib_mu);
 
-    if (g_lib_images.get(image_base)) |owner| {
-        if (owner != reg) {
-            setLastRegistryErrorFmt("plugin image 0x{x} is already owned by another registry", .{image_base});
+    if (g_lib_images.getPtr(image_base)) |claim| {
+        if (claim.owner != reg) {
+            setLastRegistryErrorFmt(
+                "failed to load plugin '{s}': image 0x{x} is already owned by another registry",
+                .{ path, image_base },
+            );
             return Error.WrongRegistry;
         }
-        setLastRegistryErrorFmt("plugin image 0x{x} is already loaded in this registry", .{image_base});
-        return Error.UnsupportedOperation;
+        if (claim.loaded_plugin) {
+            setLastRegistryErrorFmt(
+                "failed to load plugin '{s}': already loaded in this registry",
+                .{path},
+            );
+            return Error.UnsupportedOperation;
+        }
+        claim.loaded_plugin = true;
+        claim.holds += 1;
+        return;
     }
-    g_lib_images.put(std.heap.c_allocator, image_base, reg) catch return Error.OutOfMemory;
+
+    g_lib_images.put(std.heap.c_allocator, image_base, .{
+        .owner = reg,
+        .holds = 1,
+        .loaded_plugin = true,
+    }) catch return Error.OutOfMemory;
+}
+
+fn releaseImageHoldLocked(reg: *Registry, image_base: usize, clear_loaded_plugin: bool) void {
+    if (image_base == 0) return;
+    if (g_lib_images.getPtr(image_base)) |claim| {
+        if (claim.owner != reg) return;
+        if (clear_loaded_plugin) claim.loaded_plugin = false;
+        if (claim.holds > 1) {
+            claim.holds -= 1;
+        } else {
+            _ = g_lib_images.remove(image_base);
+        }
+    }
 }
 
 fn unclaimLoadedImage(reg: *Registry, image_base: usize) void {
     _ = std.c.pthread_mutex_lock(&g_lib_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_lib_mu);
-    if (g_lib_images.get(image_base)) |owner| {
-        if (owner == reg) {
-            _ = g_lib_images.remove(image_base);
-        }
-    }
+    releaseImageHoldLocked(reg, image_base, true);
 }
 
 fn releaseAllImagesOwnedBy(reg: *Registry) void {
@@ -406,7 +517,7 @@ fn releaseAllImagesOwnedBy(reg: *Registry) void {
         var found: ?usize = null;
         var it = g_lib_images.iterator();
         while (it.next()) |ent| {
-            if (ent.value_ptr.* == reg) {
+            if (ent.value_ptr.owner == reg) {
                 found = ent.key_ptr.*;
                 break;
             }
@@ -414,6 +525,149 @@ fn releaseAllImagesOwnedBy(reg: *Registry) void {
         const key = found orelse break;
         _ = g_lib_images.remove(key);
     }
+}
+
+const OpClaimResult = struct {
+    invoke_claimed_base: usize = 0,
+    deinit_claimed_base: usize = 0,
+    pin_invoke_fname: ?[*:0]const u8 = null,
+    pin_deinit_fname: ?[*:0]const u8 = null,
+};
+
+/// Atomically verifies and claims non-exempt code images (`invoke` + optional `deinit`) and
+/// acquires the process-wide `(userdata -> deinit_fn, holds)` hold under `g_lib_mu`.
+/// Either all checks & claims succeed or zero global state is modified.
+fn acquireOpClaimsAndUserdata(
+    reg: *Registry,
+    invoke_img: ResolvedCodeImage,
+    deinit_img: ResolvedCodeImage,
+    deinit_fn: ?QsOpDeinitFn,
+    userdata: ?*anyopaque,
+) Error!OpClaimResult {
+    var res: OpClaimResult = .{};
+    {
+        _ = std.c.pthread_mutex_lock(&g_lib_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_lib_mu);
+
+        const inv_claim_base: usize = if (!isExemptImageLocked(invoke_img.image_base)) invoke_img.image_base else 0;
+        const dei_claim_base: usize = if (!isExemptImageLocked(deinit_img.image_base)) deinit_img.image_base else 0;
+
+        // 1. Validate image ownership for both code pointers before mutating anything.
+        if (inv_claim_base != 0) {
+            if (g_lib_images.get(inv_claim_base)) |c| {
+                if (c.owner != reg) {
+                    const img_name: []const u8 = if (invoke_img.fname) |f| std.mem.span(f) else "<unknown>";
+                    setLastRegistryErrorFmt(
+                        "invoke code pointer belongs to image '{s}' (0x{x}) owned by another registry",
+                        .{ img_name, inv_claim_base },
+                    );
+                    return Error.WrongRegistry;
+                }
+            }
+        }
+        if (dei_claim_base != 0) {
+            if (g_lib_images.get(dei_claim_base)) |c| {
+                if (c.owner != reg) {
+                    const img_name: []const u8 = if (deinit_img.fname) |f| std.mem.span(f) else "<unknown>";
+                    setLastRegistryErrorFmt(
+                        "deinit code pointer belongs to image '{s}' (0x{x}) owned by another registry",
+                        .{ img_name, dei_claim_base },
+                    );
+                    return Error.WrongRegistry;
+                }
+            }
+        }
+
+        // 2. Validate userdata -> deinit_fn uniqueness before mutating anything.
+        const ud_key: usize = @intFromPtr(userdata);
+        if (deinit_fn) |dfn| {
+            if (g_userdata_holds.get(ud_key)) |existing| {
+                if (existing.deinit_fn != dfn) {
+                    setLastRegistryErrorFmt(
+                        "userdata 0x{x} is already registered with a different deinit function",
+                        .{ud_key},
+                    );
+                    return Error.UnsupportedOperation;
+                }
+            }
+        }
+
+        // 3. Pre-reserve hash map capacity so mutations below cannot partially fail on OOM.
+        g_lib_images.ensureUnusedCapacity(std.heap.c_allocator, 2) catch return Error.OutOfMemory;
+        if (deinit_fn != null) {
+            g_userdata_holds.ensureUnusedCapacity(std.heap.c_allocator, 1) catch return Error.OutOfMemory;
+        }
+
+        // 4. Commit image claims (and note newly-claimed foreign images for permanent RTLD_NOLOAD pin).
+        if (inv_claim_base != 0) {
+            if (g_lib_images.getPtr(inv_claim_base)) |c| {
+                c.holds += 1;
+            } else {
+                g_lib_images.putAssumeCapacity(inv_claim_base, .{
+                    .owner = reg,
+                    .holds = 1,
+                    .loaded_plugin = false,
+                });
+                res.pin_invoke_fname = invoke_img.fname;
+            }
+            res.invoke_claimed_base = inv_claim_base;
+        }
+        if (dei_claim_base != 0) {
+            if (g_lib_images.getPtr(dei_claim_base)) |c| {
+                c.holds += 1;
+            } else {
+                g_lib_images.putAssumeCapacity(dei_claim_base, .{
+                    .owner = reg,
+                    .holds = 1,
+                    .loaded_plugin = false,
+                });
+                res.pin_deinit_fname = deinit_img.fname;
+            }
+            res.deinit_claimed_base = dei_claim_base;
+        }
+
+        // 5. Commit userdata hold.
+        if (deinit_fn) |dfn| {
+            if (g_userdata_holds.getPtr(ud_key)) |existing| {
+                existing.holds += 1;
+            } else {
+                g_userdata_holds.putAssumeCapacity(ud_key, .{
+                    .deinit_fn = dfn,
+                    .holds = 1,
+                });
+            }
+        }
+    }
+
+    // Pin newly-claimed foreign images outside `g_lib_mu` so a host dlclose cannot unmap them (P03).
+    if (res.pin_invoke_fname) |fname| {
+        _ = dlopen(fname, RTLD_NOLOAD | RTLD_LOCAL);
+    }
+    if (res.pin_deinit_fname) |fname| {
+        if (res.deinit_claimed_base != res.invoke_claimed_base) {
+            _ = dlopen(fname, RTLD_NOLOAD | RTLD_LOCAL);
+        }
+    }
+    return res;
+}
+
+/// Drops one process-wide hold for `(deinit_fn, userdata)`. Returns `deinit_fn` ONLY when the
+/// global hold count reaches 0 so the caller runs `deinit_fn(userdata)` outside all locks.
+fn releaseUserdataHold(deinit_fn: ?QsOpDeinitFn, userdata: ?*anyopaque) ?QsOpDeinitFn {
+    const dfn = deinit_fn orelse return null;
+    const ud_key: usize = @intFromPtr(userdata);
+
+    _ = std.c.pthread_mutex_lock(&g_lib_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_lib_mu);
+
+    const existing = g_userdata_holds.getPtr(ud_key) orelse return null;
+    std.debug.assert(existing.deinit_fn == dfn);
+    if (existing.holds > 1) {
+        existing.holds -= 1;
+        return null;
+    }
+    _ = g_userdata_holds.remove(ud_key);
+    return dfn;
 }
 
 fn lessThanString(_: void, a: []u8, b: []u8) bool {
@@ -436,7 +690,9 @@ pub const Registry = struct {
     default_host_ctx: LoadContext = undefined,
     require_deterministic: bool = false,
 
-    /// Heap-allocates a new `Registry` in `.building` phase. Caller releases with `try reg.deinit()`.
+    /// Heap-allocates a new `Registry` in `.building` phase.
+    /// Caller tears down contents with `try reg.shutdown()` and frees the struct with infallible
+    /// `reg.deinit()` after `shutdown()` succeeded and all threads that can reach `reg` have joined.
     pub fn create(allocator: Allocator) Error!*Registry {
         const reg = allocator.create(Registry) catch return Error.OutOfMemory;
         reg.* = .{
@@ -461,14 +717,12 @@ pub const Registry = struct {
         return self.readers.load(.acquire) & ~CLOSED_BIT;
     }
 
-    /// Returns `true` if `deinit()` has claimed `CLOSED_BIT`.
+    /// Returns `true` if `shutdown()` has claimed `CLOSED_BIT`.
     pub fn isClosed(self: *const Registry) bool {
         return (self.readers.load(.acquire) & CLOSED_BIT) != 0;
     }
 
-    /// Enters a reader section by CAS-incrementing `readers` while `CLOSED_BIT` is clear.
-    /// Fails with `Error.Closed` once `deinit()` has closed the registry.
-    pub fn enterReader(self: *Registry) Error!void {
+    fn enterReader(self: *Registry) Error!void {
         var cur = self.readers.load(.monotonic);
         while (true) {
             if ((cur & CLOSED_BIT) != 0) return Error.Closed;
@@ -481,15 +735,12 @@ pub const Registry = struct {
         }
     }
 
-    /// Leaves a reader section previously entered with `enterReader()` or `enterFrozenReader()`.
-    pub fn leaveReader(self: *Registry) void {
+    fn leaveReader(self: *Registry) void {
         const prev = self.readers.fetchSub(1, .acq_rel);
         std.debug.assert((prev & ~CLOSED_BIT) > 0);
     }
 
-    /// Enters a reader section and verifies `phase == .frozen`.
-    /// Returns `Error.Closed` if closed or `Error.NotFrozen` while still `.building`.
-    pub fn enterFrozenReader(self: *Registry) Error!void {
+    fn enterFrozenReader(self: *Registry) Error!void {
         try self.enterReader();
         if (self.phase_state.load(.acquire) != .frozen) {
             self.leaveReader();
@@ -499,9 +750,16 @@ pub const Registry = struct {
     }
 
     /// Transitions the registry one-way from `.building` to `.frozen` under `build_mu`.
+    /// Returns `Error.Loading` if called from inside a plugin's `init` callback on `self`.
     /// Idempotent if already `.frozen`.
     pub fn freeze(self: *Registry) Error!void {
         clearLastRegistryError();
+        if (tls_load) |lctx| {
+            if (lctx.reg == self) {
+                setLastRegistryErrorFmt("cannot freeze registry while a plugin init is in progress", .{});
+                return Error.Loading;
+            }
+        }
         try self.enterReader();
         defer self.leaveReader();
 
@@ -510,38 +768,35 @@ pub const Registry = struct {
         self.phase_state.store(.frozen, .release);
     }
 
-    /// Sole owner of post-build teardown and deallocation.
+    /// Fallible content teardown and deallocation (matches `qs_ext_shutdown`).
     /// CASes `readers` from `0` to `CLOSED_BIT`; if any reader or build call is live, returns
-    /// `Error.Busy` without modifying or freeing any state.
-    /// On success: invokes deduplicated `(deinit_fn, userdata)` callbacks (LIFO) and plugin
-    /// `shutdown` callbacks (LIFO) with no lock held, tears down `kernel_state`, releases image
-    /// ownership records, frees all owned memory without ever calling `dlclose`, and destroys
-    /// heap instances (or resets the static global registry back to `.building`).
-    pub fn deinit(self: *Registry) Error!void {
+    /// `Error.Busy` without modifying or freeing any state. If already closed, returns `Error.Closed`.
+    /// On success: drops process-wide userdata holds (running `deinit_fn(userdata)` outside locks
+    /// only when a hold reaches 0), runs plugin `shutdown` callbacks LIFO outside locks, tears down
+    /// `kernel_state`, releases image claims, and frees all owned content containers without ever
+    /// unloading mapped images.
+    /// For heap registries, leaves `CLOSED_BIT` set and keeps `self` intact so late racing readers
+    /// receive `Error.Closed`; call infallible `deinit()` after all threads that can reach `self`
+    /// have joined.
+    /// For `globalRegistry()`, resets back to `.building` with `readers = 0`.
+    pub fn shutdown(self: *Registry) Error!void {
         clearLastRegistryError();
-        if (self.readers.cmpxchgStrong(0, CLOSED_BIT, .acq_rel, .acquire) != null) {
-            setLastRegistryErrorFmt("registry is busy: active readers prevent deinit", .{});
+        if (self.readers.cmpxchgStrong(0, CLOSED_BIT, .acq_rel, .acquire)) |observed| {
+            if ((observed & CLOSED_BIT) != 0) {
+                setLastRegistryErrorFmt("registry is already closed", .{});
+                return Error.Closed;
+            }
+            setLastRegistryErrorFmt("registry is busy: active readers prevent shutdown", .{});
             return Error.Busy;
         }
 
-        // 1. Run deduplicated (deinit_fn, userdata) callbacks in LIFO order with no lock held.
+        // 1. Drop userdata holds in LIFO order; run `deinit_fn(userdata)` outside locks at zero.
         const values = self.ops.values();
         var op_idx: usize = values.len;
         while (op_idx > 0) {
             op_idx -= 1;
-            const dfn = values[op_idx].deinit orelse continue;
-            const ud = values[op_idx].userdata;
-            var already_called = false;
-            var prev_idx: usize = values.len;
-            while (prev_idx > op_idx + 1) {
-                prev_idx -= 1;
-                if (values[prev_idx].deinit == dfn and values[prev_idx].userdata == ud) {
-                    already_called = true;
-                    break;
-                }
-            }
-            if (!already_called) {
-                dfn(ud);
+            if (releaseUserdataHold(values[op_idx].deinit, values[op_idx].userdata)) |dfn| {
+                dfn(values[op_idx].userdata);
             }
         }
 
@@ -557,7 +812,7 @@ pub const Registry = struct {
         // 3. Tear down private Step-2 kernel-group state.
         self.kernel_state.deinit(self.allocator);
 
-        // 4. Release process-wide image ownership entries belonging to this registry.
+        // 4. Release process-wide image ownership claims belonging to this registry.
         releaseAllImagesOwnedBy(self);
 
         // 5. Free op entries, plugin metadata, and containers. Never unload mapped images.
@@ -578,52 +833,22 @@ pub const Registry = struct {
         self.plugins.deinit(self.allocator);
         self.plugins = .empty;
 
-        // 6. Destroy heap instances; reset static global registry back to `.building`.
+        // 6. Global registry resets to `.building`; heap registries remain CLOSED until `deinit()`.
         if (self.is_global) {
             self.require_deterministic = false;
             self.phase_state.store(.building, .release);
             self.readers.store(0, .release);
-        } else {
-            _ = std.c.pthread_mutex_destroy(&self.mu);
-            _ = std.c.pthread_mutex_destroy(&self.build_mu);
-            self.allocator.destroy(self);
         }
     }
 
-    /// Checks `dladdr(code_ptr)` against the process-wide image ownership table under `g_lib_mu`.
-    /// Returns `Error.WrongRegistry` if the image belongs to another registry.
-    /// If `pin_foreign_noload` is true and the image is unclaimed, pins it via `RTLD_NOLOAD`.
-    pub fn verifyOrClaimCodeImage(
-        self: *Registry,
-        code_ptr: *const anyopaque,
-        pin_foreign_noload: bool,
-    ) Error!void {
-        var dl_info: DlInfo = .{};
-        if (dladdr(code_ptr, &dl_info) == 0) return;
-        const fbase = dl_info.dli_fbase orelse return;
-        const image_base = @intFromPtr(fbase);
-
-        var owned = false;
-        {
-            _ = std.c.pthread_mutex_lock(&g_lib_mu);
-            defer _ = std.c.pthread_mutex_unlock(&g_lib_mu);
-            if (g_lib_images.get(image_base)) |owner| {
-                if (owner != self) {
-                    setLastRegistryErrorFmt(
-                        "code pointer belongs to image 0x{x} owned by another registry",
-                        .{image_base},
-                    );
-                    return Error.WrongRegistry;
-                }
-                owned = true;
-            }
-        }
-
-        if (!owned and pin_foreign_noload) {
-            if (dl_info.dli_fname) |fname| {
-                _ = dlopen(fname, RTLD_NOLOAD | RTLD_LOCAL);
-            }
-        }
+    /// Infallibly frees a heap-allocated `Registry` struct after `shutdown()` has succeeded and
+    /// all threads that can reach `self` have joined. Must not be called on `globalRegistry()`.
+    pub fn deinit(self: *Registry) void {
+        std.debug.assert(!self.is_global);
+        std.debug.assert(self.readers.load(.acquire) == CLOSED_BIT);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+        _ = std.c.pthread_mutex_destroy(&self.build_mu);
+        self.allocator.destroy(self);
     }
 
     fn hostApiForContext(ctx: *LoadContext) QsHostApi {
@@ -642,10 +867,19 @@ pub const Registry = struct {
     }
 
     /// Registers a custom op while the registry is `.building`.
-    /// Returns `Error.Frozen` after `freeze()`, `Error.UnsupportedOperation` on duplicate names or
-    /// the forbidden override flag bit, and `Error.WrongRegistry` for code owned by another registry.
+    /// When called re-entrantly from a plugin's `init` on the loading thread (`tls_load != null`):
+    /// - Same registry routes through `tls_load` (taking only `mu` -> `g_lib_mu`, no `build_mu` hang).
+    /// - Different registry returns `Error.WrongRegistry`.
     pub fn registerOp(self: *Registry, desc: QsOpDesc) Error!void {
         clearLastRegistryError();
+        if (tls_load) |lctx| {
+            if (lctx.reg != self) {
+                setLastRegistryErrorFmt("cannot register op into a different registry from plugin init", .{});
+                return Error.WrongRegistry;
+            }
+            return self.registerOpWithOwnerLocked(desc, lctx.image_base);
+        }
+
         try self.enterReader();
         defer self.leaveReader();
 
@@ -674,10 +908,8 @@ pub const Registry = struct {
         if (name_slice.len == 0 or name_slice.len > 256) return Error.InvalidShape;
         if (desc.min_inputs > desc.max_inputs) return Error.InvalidShape;
 
-        try self.verifyOrClaimCodeImage(@ptrCast(invoke_fn), false);
-        if (desc.deinit) |dfn| {
-            try self.verifyOrClaimCodeImage(@ptrCast(dfn), false);
-        }
+        const invoke_img = resolveCodeImage(@ptrCast(invoke_fn));
+        const deinit_img: ResolvedCodeImage = if (desc.deinit) |dfn| resolveCodeImage(@ptrCast(dfn)) else .{};
 
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -697,6 +929,10 @@ pub const Registry = struct {
 
         const name_z = self.allocator.dupeSentinel(u8, name_slice, 0) catch return Error.OutOfMemory;
         errdefer self.allocator.free(name_z);
+        self.ops.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+
+        const claims = try acquireOpClaimsAndUserdata(self, invoke_img, deinit_img, desc.deinit, desc.userdata);
+
         const entry: OpEntry = .{
             .name_z = name_z,
             .backends_mask = desc.backends_mask,
@@ -708,8 +944,10 @@ pub const Registry = struct {
             .invoke = invoke_fn,
             .deinit = desc.deinit,
             .owner_image_base = owner_image_base,
+            .invoke_image_base = claims.invoke_claimed_base,
+            .deinit_image_base = claims.deinit_claimed_base,
         };
-        self.ops.put(self.allocator, name_z, entry) catch return Error.OutOfMemory;
+        self.ops.putAssumeCapacity(name_z, entry);
     }
 
     pub fn hasOp(self: *Registry, name: []const u8) bool {
@@ -766,9 +1004,13 @@ pub const Registry = struct {
     /// - Sets `out_count.*` (when non-null) to the number of complete names copied when `out_buf.len > 0`,
     ///   or the total number of registered ops when `out_buf.len == 0`.
     /// - Returns the total number of bytes required to hold all op names (including trailing NUL bytes).
-    /// - Returns `Error.Closed` if `deinit()` has closed the registry.
+    /// - Returns `Error.Closed` if `shutdown()` has closed the registry.
     pub fn listOpNames(self: *Registry, out_buf: []u8, out_count: ?*usize) Error!usize {
-        try self.enterReader();
+        clearLastRegistryError();
+        self.enterReader() catch |err| {
+            setLastRegistryErrorFmt("cannot list ops: registry is closed", .{});
+            return err;
+        };
         defer self.leaveReader();
 
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -955,6 +1197,12 @@ pub const Registry = struct {
         candidates: []const LookupCandidate,
     ) Error!void {
         clearLastRegistryError();
+        if (tls_load) |lctx| {
+            if (lctx.reg == self) {
+                setLastRegistryErrorFmt("cannot recursively load plugin '{s}' during init", .{path});
+                return Error.Loading;
+            }
+        }
         try self.enterReader();
         defer self.leaveReader();
 
@@ -969,6 +1217,9 @@ pub const Registry = struct {
     }
 
     /// Build-phase-only rollback for a failed `loadPluginLocked` call (requires `build_mu` held).
+    /// Drops process-wide userdata holds (running `deinit_fn(userdata)` outside locks ONLY when
+    /// global holds reach 0, so pairs held by any surviving op are never freed), releases op image
+    /// holds, runs `shutdown_fn` if `init` succeeded, and releases the load's image claim.
     fn rollbackFailedLoadLocked(
         self: *Registry,
         image_base: usize,
@@ -989,19 +1240,6 @@ pub const Registry = struct {
                 while (idx > 0) {
                     idx -= 1;
                     if (values[idx].owner_image_base == image_base) {
-                        const target_dfn = values[idx].deinit;
-                        const target_ud = values[idx].userdata;
-                        if (target_dfn) |dfn| {
-                            // Deduplicate (deinit_fn, userdata) across remaining ops of this rollback.
-                            for (0..idx) |j| {
-                                if (values[j].owner_image_base == image_base and
-                                    values[j].deinit == dfn and
-                                    values[j].userdata == target_ud)
-                                {
-                                    values[j].deinit = null;
-                                }
-                            }
-                        }
                         popped = values[idx];
                         self.ops.orderedRemoveAt(idx);
                         break;
@@ -1009,7 +1247,15 @@ pub const Registry = struct {
                 }
             }
             const ent = popped orelse break;
-            if (ent.deinit) |dfn| dfn(ent.userdata);
+            if (releaseUserdataHold(ent.deinit, ent.userdata)) |dfn| {
+                dfn(ent.userdata);
+            }
+            {
+                _ = std.c.pthread_mutex_lock(&g_lib_mu);
+                defer _ = std.c.pthread_mutex_unlock(&g_lib_mu);
+                releaseImageHoldLocked(self, ent.invoke_image_base, false);
+                releaseImageHoldLocked(self, ent.deinit_image_base, false);
+            }
             self.allocator.free(ent.name_z);
         }
 
@@ -1057,7 +1303,7 @@ pub const Registry = struct {
         }
         const image_base = @intFromPtr(dl_info.dli_fbase.?);
 
-        try claimLoadedImage(self, image_base);
+        try claimLoadedImage(self, image_base, path);
         var claimed_image = true;
 
         var shutdown_fn: ?QsPluginShutdownFn = null;
@@ -1082,7 +1328,11 @@ pub const Registry = struct {
         var init_succeeded = false;
         errdefer self.rollbackFailedLoadLocked(image_base, claimed_image, init_succeeded, shutdown_fn);
 
+        const prev_tls_load = tls_load;
+        tls_load = &load_ctx;
         const init_rc = init_fn(&host, &info);
+        tls_load = prev_tls_load;
+
         if (init_rc != 0) {
             setLastRegistryErrorFmt("failed to load plugin '{s}': init returned {d}", .{ path, init_rc });
             return Error.PluginOpFailed;
@@ -1180,6 +1430,12 @@ pub const Registry = struct {
     /// Fails loudly on any broken plugin with the failing path recorded in `lastRegistryError()`.
     pub fn loadPluginsFromDir(self: *Registry, dir_path: []const u8) Error!usize {
         clearLastRegistryError();
+        if (tls_load) |lctx| {
+            if (lctx.reg == self) {
+                setLastRegistryErrorFmt("cannot recursively load plugins from '{s}' during init", .{dir_path});
+                return Error.Loading;
+            }
+        }
         try self.enterReader();
         defer self.leaveReader();
 
@@ -1197,6 +1453,12 @@ pub const Registry = struct {
     /// Returns `0` when the env var is unset or empty; fails loudly if any listed directory or plugin fails.
     pub fn loadFromEnv(self: *Registry) Error!usize {
         clearLastRegistryError();
+        if (tls_load) |lctx| {
+            if (lctx.reg == self) {
+                setLastRegistryErrorFmt("cannot recursively load plugins from environment during init", .{});
+                return Error.Loading;
+            }
+        }
         try self.enterReader();
         defer self.leaveReader();
 
@@ -1246,7 +1508,7 @@ pub fn globalRegistry() *Registry {
     return &g_reg.?;
 }
 
-/// Tears down the global registry via `deinit()`, returning `Error.Busy` if any reader is live.
+/// Tears down the global registry via `shutdown()`, returning `Error.Busy` if any reader is live.
 /// On success resets the global registry back to `.building` without destroying its mutexes.
 pub fn shutdownGlobalRegistry() Error!void {
     const reg_ptr: ?*Registry = blk: {
@@ -1255,7 +1517,7 @@ pub fn shutdownGlobalRegistry() Error!void {
         break :blk if (g_reg != null) &g_reg.? else null;
     };
     if (reg_ptr) |r| {
-        try r.deinit();
+        try r.shutdown();
     }
 }
 
@@ -1264,6 +1526,14 @@ pub fn shutdownGlobalRegistry() Error!void {
 fn hostRegisterOp(registry: ?*anyopaque, desc: ?*const QsOpDesc) callconv(.c) c_int {
     const load_ctx: *LoadContext = @ptrCast(@alignCast(registry orelse return -1));
     const d = desc orelse return -1;
+    if (tls_load) |active| {
+        if (active.reg != load_ctx.reg) {
+            setLastRegistryErrorFmt("host register_op targeted a different registry during plugin init", .{});
+            return -1;
+        }
+        load_ctx.reg.registerOpWithOwnerLocked(d.*, active.image_base) catch return -1;
+        return 0;
+    }
     if (load_ctx.holding_build_mu) {
         load_ctx.reg.enterReader() catch return -1;
         defer load_ctx.reg.leaveReader();
@@ -1352,7 +1622,10 @@ test "plugin_registry: invokeOp rejects null pointers with non-zero counts" {
         }
     };
     const reg = try Registry.create(std.testing.allocator);
-    defer reg.deinit() catch unreachable;
+    defer {
+        reg.shutdown() catch unreachable;
+        reg.deinit();
+    }
 
     try reg.registerOp(.{
         .abi_version = QS_PLUGIN_ABI_VERSION,

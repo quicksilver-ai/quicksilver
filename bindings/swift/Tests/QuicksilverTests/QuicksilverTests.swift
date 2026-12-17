@@ -42,10 +42,10 @@ final class QuicksilverTests: XCTestCase {
         XCTAssertNil(graph.rawHandle)
     }
 
-    func testPluginRegistryQueriesAndErrors() {
+    func testPluginRegistryQueriesAndErrors() throws {
         XCTAssertEqual(PluginRegistry.pluginCount, 0)
         XCTAssertEqual(PluginRegistry.opCount, 0)
-        XCTAssertEqual(PluginRegistry.listOps(), [])
+        XCTAssertEqual(try PluginRegistry.listOps(), [])
         XCTAssertFalse(PluginRegistry.hasOp("swift.test.missing"))
 
         XCTAssertThrowsError(try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib"))
@@ -78,7 +78,7 @@ final class QuicksilverTests: XCTestCase {
         // Freezing again is a no-op success.
         try PluginRegistry.freeze()
         XCTAssertEqual(PluginRegistry.pluginCount, 0)
-        XCTAssertEqual(PluginRegistry.listOps(), [])
+        XCTAssertEqual(try PluginRegistry.listOps(), [])
         // After freeze, loading plugins is refused.
         XCTAssertThrowsError(try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib"))
         XCTAssertThrowsError(try PluginRegistry.loadPlugins(inDirectory: "/nonexistent/plugin-dir"))

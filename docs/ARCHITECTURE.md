@@ -90,7 +90,7 @@ Quicksilver separates general tensor operations from fused LLM operations. Today
 3. **Serving Extensions (`src/ext/`):**
    - `KvPool` (`src/ext/kv_pool.zig`): manages paged KV cache blocks.
    - `DoubleBufferedScheduler` (`src/ext/scheduler.zig`): overlaps CPU and GPU decode steps.
-   - `PluginRegistry` (`src/ext/plugin_registry.zig`): loads external custom-op shared libraries (`qs_ext_*`).
+   - `Registry` / `PluginRegistry` (`src/ext/plugin_registry.zig`): phase-disciplined custom-op and dynamic plugin registry (`build -> freeze -> shutdown` + `deinit`, `qs_ext_*`).
 
 ---
 
@@ -113,7 +113,7 @@ This command builds `zig-out/lib/libquicksilver.dylib` on macOS or `zig-out/lib/
 1. **Always-Exported Quicksilver C ABI (32 symbols, `include/quicksilver.h`):**
    - Version metadata: `qs_abi_version`, `qs_version_string` (`QUICKSILVER_ABI_VERSION = 2`).
    - Backend loader (`include/quicksilver_backend.h`): `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded`, `qs_backend_name`.
-   - Runtime and extensions (`include/quicksilver_ext.h`): `qs_ext_init_backend`, `qs_ext_shutdown` (returns 0, or -1 while readers are live), `qs_ext_last_error`, `qs_ext_set_math_order`, `qs_ext_get_math_order`, `qs_ext_arena_*`, `qs_ext_graph_*`, `qs_ext_register_op`, `qs_ext_freeze`, `qs_ext_invoke_op`, `qs_ext_list_ops` (copies names into a caller buffer), `qs_ext_load_plugin*`, `qs_ext_load_plugins_dir`, `qs_ext_load_plugins_env`. Ops cannot be unregistered, overridden, or unloaded; only `qs_ext_shutdown` frees the registry.
+   - Runtime and extensions (`include/quicksilver_ext.h`): `qs_ext_init_backend`, `qs_ext_shutdown` (returns 0, or -1 while readers are live), `qs_ext_last_error`, `qs_ext_set_math_order`, `qs_ext_get_math_order`, `qs_ext_arena_*`, `qs_ext_graph_*`, `qs_ext_register_op`, `qs_ext_freeze`, `qs_ext_invoke_op`, `qs_ext_list_ops` (returns 0/-1 and copies names into a caller buffer), `qs_ext_load_plugin*`, `qs_ext_load_plugins_dir`, `qs_ext_load_plugins_env`. Ops cannot be unregistered, overridden, or unloaded; only `Registry.shutdown` / `qs_ext_shutdown` tears down registry contents and infallible `Registry.deinit` frees a heap registry struct after threads join.
    - `DType` note: `QS_DTYPE_BFLOAT16` equals `11` in `include/quicksilver_ext.h`, while `mlx_dtype` assigns `12` to `bfloat16`. The compatibility layer maps between them automatically.
 
 2. **Partial `mlx-c` C ABI (`-Dexport-mlx-abi=true`):**

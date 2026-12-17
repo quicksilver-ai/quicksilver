@@ -24,6 +24,7 @@ export fn qs_version_string() callconv(.c) [*:0]const u8 {
 // ── Always-Exported `qs_ext_*` C ABI ─────────────────────────────────────────
 
 export fn qs_ext_init_backend(backend_kind: c_int) callconv(.c) c_int {
+    ext.clearLastRegistryError();
     const kind: ext.BackendKind = switch (backend_kind) {
         0 => .metal,
         1 => .cuda,
@@ -36,10 +37,12 @@ export fn qs_ext_init_backend(backend_kind: c_int) callconv(.c) c_int {
 }
 
 export fn qs_backend_load(path_z: ?[*:0]const u8) callconv(.c) c_int {
+    ext.clearLastRegistryError();
     return qs.BackendRegistry.cBackendLoad(path_z);
 }
 
 export fn qs_backend_discover() callconv(.c) c_int {
+    ext.clearLastRegistryError();
     return qs.BackendRegistry.cBackendDiscover();
 }
 
@@ -52,7 +55,7 @@ export fn qs_backend_name(kind_u: u8) callconv(.c) ?[*:0]const u8 {
 }
 
 export fn qs_ext_shutdown() callconv(.c) c_int {
-    // mlx goes down first so no stream pin survives into registry deinit; on Busy mlx stays down
+    // mlx goes down first so no stream pin survives into registry shutdown; on Busy mlx stays down
     // and the registry stays frozen, so the caller may retry.
     mlx.shutdown();
     ext.shutdownGlobalRegistry() catch return -1;
@@ -68,6 +71,7 @@ export fn qs_ext_last_error() callconv(.c) [*:0]const u8 {
 }
 
 export fn qs_ext_set_math_order(math_order: c_int) callconv(.c) c_int {
+    ext.clearLastRegistryError();
     switch (math_order) {
         -1 => qs.types.setMathOrder(null),
         0 => qs.types.setMathOrder(.fast_lossless),
@@ -82,6 +86,7 @@ export fn qs_ext_get_math_order() callconv(.c) c_int {
 }
 
 export fn qs_ext_arena_create(capacity_bytes: usize) callconv(.c) ?*anyopaque {
+    ext.clearLastRegistryError();
     const ctx = mlx.getContext() catch return null;
     const a = std.heap.c_allocator.create(ext.Arena) catch return null;
     a.* = ctx.createArena(capacity_bytes) catch {
@@ -113,6 +118,7 @@ export fn qs_ext_arena_high_water(raw: ?*anyopaque) callconv(.c) usize {
 }
 
 export fn qs_ext_graph_create() callconv(.c) ?*anyopaque {
+    ext.clearLastRegistryError();
     const g = std.heap.c_allocator.create(ext.ReplayGraph) catch return null;
     g.* = ext.ReplayGraph.init(std.heap.c_allocator);
     return @ptrCast(g);
@@ -154,13 +160,21 @@ export fn qs_ext_invoke_op(name: ?[*:0]const u8, ctx: ?*ext.QsOpContext) callcon
     return 0;
 }
 
-export fn qs_ext_list_ops(out_buf: ?[*]u8, buf_cap: usize, out_count: ?*usize) callconv(.c) usize {
+export fn qs_ext_list_ops(
+    out_buf: ?[*]u8,
+    buf_cap: usize,
+    out_count: ?*usize,
+    out_required_bytes: ?*usize,
+) callconv(.c) c_int {
     const reg = ext.globalRegistry();
     const buf: []u8 = if (out_buf == null or buf_cap == 0) &.{} else out_buf.?[0..buf_cap];
-    return reg.listOpNames(buf, out_count) catch {
+    const req = reg.listOpNames(buf, out_count) catch {
         if (out_count) |cnt| cnt.* = 0;
-        return 0;
+        if (out_required_bytes) |r| r.* = 0;
+        return -1;
     };
+    if (out_required_bytes) |r| r.* = req;
+    return 0;
 }
 
 export fn qs_ext_op_count() callconv(.c) usize {

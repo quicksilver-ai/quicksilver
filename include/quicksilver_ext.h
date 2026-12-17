@@ -168,9 +168,10 @@ int qs_ext_freeze(void);
 bool qs_ext_has_op(const char* name);
 int qs_ext_invoke_op(const char* name, QsOpContext* ctx);
 // Copy NUL-terminated op names back-to-back into `out_buf` (`buf_cap` bytes).
-// Writes the number of names written to `out_count` (0 when nothing fits or on error) and returns
-// the total bytes required including NULs. Pass `out_buf == NULL` or `buf_cap == 0` to size.
-size_t qs_ext_list_ops(char* out_buf, size_t buf_cap, size_t* out_count);
+// Writes the number of names written (or total count when `out_buf == NULL` / `buf_cap == 0`)
+// to `out_count`, and the total required byte length (including NULs) to `out_required_bytes`.
+// Returns 0 on success, or -1 on error (e.g. registry closed/shutting down).
+int qs_ext_list_ops(char* out_buf, size_t buf_cap, size_t* out_count, size_t* out_required_bytes);
 size_t qs_ext_op_count(void);
 
 // Dynamic plugin discovery & lifecycle (`.dylib` on macOS, `.so` on Linux).

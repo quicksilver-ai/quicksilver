@@ -316,14 +316,21 @@ public enum PluginRegistry {
     }
 
     /// Returns the list of all currently registered custom op names.
-    public static func listOps() -> [String] {
-        var loaded = 0
-        var required = Int(qs_ext_list_ops(nil, 0, &loaded))
+    public static func listOps() throws -> [String] {
+        var total = 0
+        var required = 0
+        guard qs_ext_list_ops(nil, 0, &total, &required) == 0 else {
+            throw QuicksilverError.invalidState("Failed to list ops: \(QuicksilverRuntime.lastError)")
+        }
         while required > 0 {
             var buf = [CChar](repeating: 0, count: required)
             var count = 0
-            let needed = buf.withUnsafeMutableBufferPointer { ptr -> Int in
-                Int(qs_ext_list_ops(ptr.baseAddress, ptr.count, &count))
+            var needed = 0
+            let rc = buf.withUnsafeMutableBufferPointer { ptr -> Int32 in
+                qs_ext_list_ops(ptr.baseAddress, ptr.count, &count, &needed)
+            }
+            guard rc == 0 else {
+                throw QuicksilverError.invalidState("Failed to list ops: \(QuicksilverRuntime.lastError)")
             }
             if needed == 0 {
                 return []

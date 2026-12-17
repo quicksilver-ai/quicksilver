@@ -59,6 +59,7 @@ pub const freeEndpointCandidates = plugin_registry.freeEndpointCandidates;
 pub const globalRegistry = plugin_registry.globalRegistry;
 pub const shutdownGlobalRegistry = plugin_registry.shutdownGlobalRegistry;
 pub const lastRegistryError = plugin_registry.lastRegistryError;
+pub const clearLastRegistryError = plugin_registry.clearLastRegistryError;
 
 pub const BackendKind = backend.BackendKind;
 pub const MatrixAccel = backend.MatrixAccel;

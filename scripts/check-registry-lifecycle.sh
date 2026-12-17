@@ -90,8 +90,12 @@ for m in fn_header_re.finditer(code):
     start_line = code[: m.start()].count("\n") + 1
     fn_bodies[fn_name] = (start_line, code[brace_pos:end_pos])
 
+if "shutdown" not in fn_bodies:
+    errors.append(f"{reg_path}: missing `fn shutdown`")
 if "deinit" not in fn_bodies:
     errors.append(f"{reg_path}: missing `fn deinit`")
+if "destroy" in fn_bodies:
+    errors.append(f"{reg_path}: `fn destroy` must be named `deinit`")
 if "rollbackFailedLoadLocked" not in fn_bodies:
     errors.append(f"{reg_path}: missing `fn rollbackFailedLoadLocked`")
 else:
@@ -101,12 +105,16 @@ else:
             f"{reg_path}:{rb_line}: rollbackFailedLoadLocked must assert phase == .building"
         )
 
-# Verify teardown / deallocation of registry-owned structures is strictly confined.
-only_in_deinit = [
+# Verify teardown / deallocation of registry-owned structures is strictly confined
+# to `shutdown()` (contents) and `deinit()` (struct).
+only_in_shutdown = [
     (r"\bself\.ops\.deinit\s*\(", "self.ops.deinit"),
     (r"\bself\.plugins\.deinit\s*\(", "self.plugins.deinit"),
-    (r"\bself\.allocator\.destroy\s*\(\s*self\s*\)", "self.allocator.destroy(self)"),
     (r"\bself\.allocator\.free\s*\(\s*p\.(?:path|name|version|vendor|endpoint|entry_symbol)\s*\)", "LoadedPlugin field free"),
+]
+
+only_in_deinit = [
+    (r"\bself\.allocator\.destroy\s*\(\s*self\s*\)", "self.allocator.destroy(self)"),
 ]
 
 only_in_rollback = [
@@ -116,6 +124,11 @@ only_in_rollback = [
 name_z_free_re = re.compile(r"\bself\.allocator\.free\s*\(\s*(?:ent\.)?name_z\s*\)")
 
 for fn_name, (start_line, body) in fn_bodies.items():
+    for pat, label in only_in_shutdown:
+        if fn_name != "shutdown" and re.search(pat, body):
+            errors.append(
+                f"{reg_path}:{start_line}: `{label}` is only allowed inside `shutdown`, found in `{fn_name}`"
+            )
     for pat, label in only_in_deinit:
         if fn_name != "deinit" and re.search(pat, body):
             errors.append(
@@ -127,13 +140,16 @@ for fn_name, (start_line, body) in fn_bodies.items():
                 f"{reg_path}:{start_line}: `{label}` is only allowed inside `rollbackFailedLoadLocked`, found in `{fn_name}`"
             )
     if name_z_free_re.search(body) and fn_name not in {
-        "deinit",
+        "shutdown",
         "rollbackFailedLoadLocked",
         "registerOpWithOwnerLocked",
     }:
         errors.append(
-            f"{reg_path}:{start_line}: freeing op `name_z` is only allowed in `deinit` / build rollback / OOM errdefer, found in `{fn_name}`"
+            f"{reg_path}:{start_line}: freeing op `name_z` is only allowed in `shutdown` / build rollback / OOM errdefer, found in `{fn_name}`"
         )
+
+if re.search(r"\bpub\s+fn\s+(?:enterReader|leaveReader|enterFrozenReader)\b", code):
+    errors.append(f"{reg_path}: enterReader/leaveReader/enterFrozenReader must remain private")
 
 backend_code = strip_comments(backend_reg_path.read_text(encoding="utf-8"))
 if "Error.AlreadyLoaded" not in backend_code:
@@ -144,5 +160,5 @@ if errors:
         print(f"ERROR: {e}", file=sys.stderr)
     sys.exit(1)
 
-print("OK: registry lifecycle static invariants passed (single-deinit free, zero dlclose, zero catch-swallow, write-once backend slots).")
+print("OK: registry lifecycle static invariants passed (shutdown+deinit-only free, zero dlclose, zero catch-swallow, write-once backend slots).")
 PY

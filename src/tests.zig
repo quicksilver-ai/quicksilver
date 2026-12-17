@@ -278,9 +278,10 @@ test "backend.rdna4_hsa: strict GFX12 ISA guard accepts RDNA 4 and rejects RDNA 
     try std.testing.expect(!rdna4.isSupportedRdna4Isa("GFX1201"));
 }
 
-test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/backend/determinism guards, deinit" {
+test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/backend/determinism guards, shutdown+deinit" {
     const ext = qs.ext;
     const reg = try ext.Registry.create(std.testing.allocator);
+    defer reg.deinit();
 
     const State = struct {
         calls: usize = 0,
@@ -477,8 +478,8 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     try std.testing.expectEqual(@as(?u16, 3), outs[0].patch_id);
     try std.testing.expectEqual(@as(usize, 128), outs[0].patch_rel_offset);
 
-    // Deinit runs each distinct (deinit fn, userdata) once.
-    try reg.deinit();
+    // Shutdown runs each distinct (deinit fn, userdata) once.
+    try reg.shutdown();
     try std.testing.expectEqual(@as(usize, 1), st.deinit_calls);
 }
 
@@ -550,7 +551,10 @@ test "ext.plugin_registry: per-backend and hierarchical endpoint symbol resoluti
 
     // Headless loader guard paths (invalid args / nonexistent library).
     const reg = try ext.Registry.create(allocator);
-    defer reg.deinit() catch unreachable;
+    defer {
+        reg.shutdown() catch unreachable;
+        reg.deinit();
+    }
     var inspect_buf: [64]u8 = undefined;
     try std.testing.expectEqual(@as(?[]const u8, null), reg.pluginEndpoint(0, &inspect_buf));
     try std.testing.expectEqual(@as(?[]const u8, null), reg.pluginEntrySymbol(0, &inspect_buf));

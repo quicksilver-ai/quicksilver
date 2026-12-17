@@ -126,15 +126,16 @@ def init_backend(kind: BackendKind | int) -> None:
 def shutdown() -> None:
     """Tear down the active runtime backend and deinit the global plugin registry.
 
-    Raises ``QuicksilverError`` while readers (for example a live ``invoke_op`` callback) are
-    still using the registry; ``_registered_ops`` is cleared only after a successful shutdown.
+    Holds ``PluginRegistry._ops_lock`` across the native call and dict clear so a concurrent
+    ``register_op`` lands strictly after the clear (P19). Raises ``QuicksilverError`` while
+    readers (for example a live ``invoke_op`` callback) are active without clearing the dict.
     """
-    rc = int(get_lib().qs_ext_shutdown())
-    if rc != 0:
-        detail = last_error()
-        suffix = f": {detail}" if detail else ""
-        raise QuicksilverError(f"Failed to shut down Quicksilver runtime (rc={rc}){suffix}")
     with PluginRegistry._ops_lock:
+        rc = int(get_lib().qs_ext_shutdown())
+        if rc != 0:
+            detail = last_error()
+            suffix = f": {detail}" if detail else ""
+            raise QuicksilverError(f"Failed to shut down Quicksilver runtime (rc={rc}){suffix}")
         PluginRegistry._registered_ops.clear()
 
 
@@ -387,42 +388,59 @@ class PluginRegistry:
         """Return the list of all registered custom op names."""
         lib = get_lib()
         count = ctypes.c_size_t(0)
-        required = int(lib.qs_ext_list_ops(None, 0, ctypes.byref(count)))
-        while required > 0:
-            buf = ctypes.create_string_buffer(required)
+        required = ctypes.c_size_t(0)
+        rc = int(lib.qs_ext_list_ops(None, 0, ctypes.byref(count), ctypes.byref(required)))
+        if rc != 0:
+            detail = last_error()
+            suffix = f": {detail}" if detail else ""
+            raise QuicksilverError(f"Failed to list ops (rc={rc}){suffix}")
+        cap = int(required.value)
+        while cap > 0:
+            buf = ctypes.create_string_buffer(cap)
             written = ctypes.c_size_t(0)
-            needed = int(lib.qs_ext_list_ops(buf, required, ctypes.byref(written)))
-            if needed == 0:
+            needed = ctypes.c_size_t(0)
+            rc = int(lib.qs_ext_list_ops(buf, cap, ctypes.byref(written), ctypes.byref(needed)))
+            if rc != 0:
+                detail = last_error()
+                suffix = f": {detail}" if detail else ""
+                raise QuicksilverError(f"Failed to list ops (rc={rc}){suffix}")
+            req_bytes = int(needed.value)
+            if req_bytes == 0:
                 return []
-            if needed <= required:
-                raw = buf.raw[:needed]
+            if req_bytes <= cap:
+                raw = buf.raw[:req_bytes]
                 parts = raw.split(b"\0")[: written.value]
                 return [part.decode("utf-8", errors="replace") for part in parts]
             # Names were added between the sizing call and the copy; retry with the larger size.
-            required = needed
+            cap = req_bytes
         return []
 
     @classmethod
     def freeze(cls) -> None:
         """Freeze the global registry, committing all registered ops for invocation."""
-        rc = int(get_lib().qs_ext_freeze())
-        if rc != 0:
-            detail = last_error()
-            suffix = f": {detail}" if detail else ""
-            raise QuicksilverError(f"Failed to freeze plugin registry (rc={rc}){suffix}")
+        with cls._ops_lock:
+            rc = int(get_lib().qs_ext_freeze())
+            if rc != 0:
+                detail = last_error()
+                suffix = f": {detail}" if detail else ""
+                raise QuicksilverError(f"Failed to freeze plugin registry (rc={rc}){suffix}")
 
     @classmethod
     def register_op(cls, desc: OpDesc) -> None:
-        """Register an in-process custom op descriptor."""
+        """Register an in-process custom op descriptor (Python ops must use ``deinit=None``)."""
+        if bool(desc.deinit):
+            raise QuicksilverError(
+                "Python custom ops must register with deinit=None; PluginRegistry owns callback lifetime"
+            )
         raw_name = desc.name
         op_name = raw_name.decode("utf-8", errors="replace") if raw_name else None
-        rc = int(get_lib().qs_ext_register_op(ctypes.byref(desc)))
-        if rc != 0:
-            detail = last_error()
-            suffix = f": {detail}" if detail else ""
-            raise QuicksilverError(f"Failed to register op (rc={rc}){suffix}")
-        if op_name is not None:
-            with cls._ops_lock:
+        with cls._ops_lock:
+            rc = int(get_lib().qs_ext_register_op(ctypes.byref(desc)))
+            if rc != 0:
+                detail = last_error()
+                suffix = f": {detail}" if detail else ""
+                raise QuicksilverError(f"Failed to register op (rc={rc}){suffix}")
+            if op_name is not None:
                 cls._registered_ops[op_name] = desc
 
     @classmethod
