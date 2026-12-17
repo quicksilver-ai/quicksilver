@@ -2337,3 +2337,416 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         }
     }
 }
+
+test "types: hostPageSize, validPageSize, and APPLE_PAGE_SIZE compatibility" {
+    try std.testing.expectEqual(@as(usize, 16384), qs.types.APPLE_PAGE_SIZE);
+    const hps = qs.types.hostPageSize();
+    try std.testing.expect(hps >= qs.types.MIN_PAGE_SIZE);
+    try std.testing.expect(std.math.isPowerOfTwo(hps));
+
+    // Valid page sizes pass through unchanged.
+    try std.testing.expectEqual(@as(usize, 4096), qs.types.validPageSize(4096));
+    try std.testing.expectEqual(@as(usize, 16384), qs.types.validPageSize(16384));
+    try std.testing.expectEqual(@as(usize, 65536), qs.types.validPageSize(65536));
+
+    // Invalid page sizes (too small or non-power-of-two) fall back to the host page size.
+    try std.testing.expectEqual(hps, qs.types.validPageSize(0));
+    try std.testing.expectEqual(hps, qs.types.validPageSize(2048));
+    try std.testing.expectEqual(hps, qs.types.validPageSize(3000));
+    try std.testing.expectEqual(hps, qs.types.validPageSize(12288));
+}
+
+test "buffer: WrapCache page bounds across 4 KiB, 16 KiB, and 64 KiB page sizes" {
+    // 4 KiB: 0x10003f00 crosses into 0x10004000; 512 bytes end at 0x10004100 -> 0x10005000.
+    const b4 = qs.WrapCache.computePageBoundsFor(0x10003f00, 512, 4096);
+    try std.testing.expectEqual(@as(usize, 0x10003000), b4.base);
+    try std.testing.expectEqual(@as(usize, 0xf00), b4.off);
+    try std.testing.expectEqual(@as(usize, 8192), b4.len);
+
+    // 16 KiB matches the legacy computePageBounds result.
+    const b16 = qs.WrapCache.computePageBoundsFor(0x10003f00, 512, 16384);
+    const legacy = qs.WrapCache.computePageBounds(0x10003f00, 512);
+    try std.testing.expectEqual(legacy.base, b16.base);
+    try std.testing.expectEqual(legacy.off, b16.off);
+    try std.testing.expectEqual(legacy.len, b16.len);
+    try std.testing.expectEqual(@as(usize, 0x10000000), b16.base);
+    try std.testing.expectEqual(@as(usize, 0x3f00), b16.off);
+    try std.testing.expectEqual(@as(usize, 32768), b16.len);
+
+    // 64 KiB: base aligns down to 0x10000000 and end rounds up to 0x10010000.
+    const b64 = qs.WrapCache.computePageBoundsFor(0x10003f00, 512, 65536);
+    try std.testing.expectEqual(@as(usize, 0x10000000), b64.base);
+    try std.testing.expectEqual(@as(usize, 0x3f00), b64.off);
+    try std.testing.expectEqual(@as(usize, 65536), b64.len);
+
+    // Exact page start with zero bytes still wraps one page.
+    const bz = qs.WrapCache.computePageBoundsFor(0x20000000, 0, 4096);
+    try std.testing.expectEqual(@as(usize, 0x20000000), bz.base);
+    try std.testing.expectEqual(@as(usize, 0), bz.off);
+    try std.testing.expectEqual(@as(usize, 4096), bz.len);
+
+    // Invalid page size falls back to hostPageSize().
+    const hps = qs.types.hostPageSize();
+    const bi = qs.WrapCache.computePageBoundsFor(0x10003000, 1, 3000);
+    const bh = qs.WrapCache.computePageBoundsFor(0x10003000, 1, hps);
+    try std.testing.expectEqual(bh.base, bi.base);
+    try std.testing.expectEqual(bh.len, bi.len);
+}
+
+test "buffer: WrapCache instance page_size drives wrapExternal bounds and caching" {
+    const alloc = std.testing.allocator;
+    const hal = qs.backend;
+
+    const Mock = struct {
+        var last_len: usize = 0;
+        var last_ptr: usize = 0;
+        var wraps: usize = 0;
+        var releases: usize = 0;
+        fn wrap(_: *anyopaque, aligned_ptr: *anyopaque, aligned_len: usize) qs.Error!*anyopaque {
+            last_ptr = @intFromPtr(aligned_ptr);
+            last_len = aligned_len;
+            wraps += 1;
+            return aligned_ptr;
+        }
+        fn release(_: *anyopaque) void {
+            releases += 1;
+        }
+    };
+    Mock.wraps = 0;
+    Mock.releases = 0;
+
+    var vt: hal.VTable = undefined;
+    vt = hal.metal.vtable;
+    vt.bufferWrapHostNoCopy = Mock.wrap;
+    vt.bufferRelease = Mock.release;
+
+    var dummy: u8 = 0;
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&dummy),
+        .info = .{ .backend = .metal, .has_unified_memory = true },
+    };
+
+    var wraps4 = qs.WrapCache.initWithVTableAndPageSize(alloc, &vt, 4096);
+    defer wraps4.deinit();
+    try std.testing.expectEqual(@as(usize, 4096), wraps4.page_size);
+
+    const ptr: *const anyopaque = @ptrFromInt(0x10003f00);
+    const view = try wraps4.wrapExternal(dev, ptr, 512);
+    try std.testing.expectEqual(@as(usize, 0x10003000), Mock.last_ptr);
+    try std.testing.expectEqual(@as(usize, 8192), Mock.last_len);
+    try std.testing.expectEqual(@as(usize, 0xf00), view.byte_offset);
+    try std.testing.expectEqual(@as(usize, 1), Mock.wraps);
+
+    // Second wrap hits the cache under the same page-size key.
+    const view2 = try wraps4.wrapExternal(dev, ptr, 512);
+    try std.testing.expectEqual(view.mtl_buf, view2.mtl_buf);
+    try std.testing.expectEqual(@as(usize, 1), Mock.wraps);
+    try std.testing.expect(wraps4.lookupExternal(ptr, 512) != null);
+
+    // 64 KiB instance computes different bounds for the same pointer.
+    var wraps64 = qs.WrapCache.initWithVTableAndPageSize(alloc, &vt, 65536);
+    defer wraps64.deinit();
+    _ = try wraps64.wrapExternal(dev, ptr, 512);
+    try std.testing.expectEqual(@as(usize, 0x10000000), Mock.last_ptr);
+    try std.testing.expectEqual(@as(usize, 65536), Mock.last_len);
+
+    // Invalid page size normalizes to hostPageSize().
+    var wraps_bad = qs.WrapCache.initWithVTableAndPageSize(alloc, &vt, 1024);
+    defer wraps_bad.deinit();
+    try std.testing.expectEqual(qs.types.hostPageSize(), wraps_bad.page_size);
+}
+
+test "arena: initWithPageSize rounds capacity across 4 KiB, 16 KiB, and 64 KiB" {
+    const hal = qs.backend;
+    const Mock = struct {
+        fn bufferAlloc(_: *anyopaque, length: usize, domain: hal.MemoryDomain) qs.Error!hal.RawBuffer {
+            const b = std.testing.allocator.create([1]u8) catch return qs.Error.OutOfMemory;
+            b.* = .{0};
+            return .{ .raw = @ptrCast(b), .host_ptr = b, .len = length, .domain = domain };
+        }
+        fn bufferRelease(raw: *anyopaque) void {
+            const b: *[1]u8 = @ptrCast(@alignCast(raw));
+            std.testing.allocator.destroy(b);
+        }
+    };
+    var vt: hal.VTable = undefined;
+    vt = hal.metal.vtable;
+    vt.bufferAlloc = Mock.bufferAlloc;
+    vt.bufferRelease = Mock.bufferRelease;
+    var dummy: u8 = 0;
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{} };
+
+    const cases = [_]struct { ps: usize, req: usize, want: usize }{
+        .{ .ps = 4096, .req = 1000, .want = 4096 },
+        .{ .ps = 16384, .req = 1000, .want = 16384 },
+        .{ .ps = 65536, .req = 1000, .want = 65536 },
+        .{ .ps = 4096, .req = 10000, .want = 12288 },
+        .{ .ps = 16384, .req = 40000, .want = 49152 },
+        .{ .ps = 65536, .req = 70000, .want = 131072 },
+    };
+    for (cases) |c| {
+        var arena = try qs.Arena.initWithPageSize(dev, c.req, c.ps);
+        try std.testing.expectEqual(c.want, arena.capacity());
+        try std.testing.expectEqual(c.ps, arena.page_size);
+        // Allocation stays 256-byte aligned and fails closed past capacity.
+        const slice = try arena.allocBytes(100);
+        try std.testing.expectEqual(@as(usize, 0), slice.byte_offset);
+        try std.testing.expectError(qs.Error.ArenaOutOfMemory, arena.allocBytes(c.want));
+        arena.deinit();
+    }
+
+    // init() delegates to hostPageSize().
+    var host_arena = try qs.Arena.init(dev, 1);
+    try std.testing.expectEqual(qs.types.hostPageSize(), host_arena.capacity());
+    try std.testing.expectEqual(qs.types.hostPageSize(), host_arena.page_size);
+    host_arena.deinit();
+
+    // Invalid page size falls back to hostPageSize(), clamped to at least ARENA_ALIGN.
+    var bad = try qs.Arena.initWithPageSize(dev, 1, 1024);
+    try std.testing.expectEqual(@max(qs.types.hostPageSize(), qs.arena.ARENA_ALIGN), bad.capacity());
+    bad.deinit();
+}
+
+test "weights: shardChunkLimitFor across 4 KiB, 16 KiB, and 64 KiB page sizes" {
+    const hps = qs.types.hostPageSize();
+    // Unlimited device memory never chunks.
+    try std.testing.expectEqual(std.math.maxInt(usize), qs.weights.shardChunkLimitFor(0, 4096));
+    try std.testing.expectEqual(std.math.maxInt(usize), qs.weights.shardChunkLimitFor(0, 16384));
+    try std.testing.expectEqual(std.math.maxInt(usize), qs.weights.shardChunkLimitFor(0, 65536));
+
+    for ([_]usize{ 4096, 16384, 65536 }) |ps| {
+        // A max smaller than one page still returns one page.
+        try std.testing.expectEqual(ps, qs.weights.shardChunkLimitFor(1, ps));
+
+        // Whole-page multiples: when the live host page is smaller than ps, one page of
+        // slack is reserved so page-rounded wraps never exceed max_buffer_bytes.
+        const slack: usize = if (hps < ps) ps else 0;
+        try std.testing.expectEqual(8 * ps - slack, qs.weights.shardChunkLimitFor(8 * ps, ps));
+        try std.testing.expectEqual(5 * ps - slack, qs.weights.shardChunkLimitFor(5 * ps + 123, ps));
+
+        // Invalid page size normalizes to hostPageSize().
+        try std.testing.expectEqual(
+            qs.weights.shardChunkLimitFor(8 * hps, hps),
+            qs.weights.shardChunkLimitFor(8 * hps, 12345),
+        );
+    }
+}
+
+test "weights: AlignedWeightArena page size drives slab rounding across 4 KiB, 16 KiB, and 64 KiB" {
+    const alloc = std.testing.allocator;
+    const hal = qs.backend;
+    const MockBuf = struct {
+        bytes: []align(128) u8,
+    };
+    const Mock = struct {
+        fn bufferAlloc(_: *anyopaque, length: usize, domain: hal.MemoryDomain) qs.Error!hal.RawBuffer {
+            const b = alloc.create(MockBuf) catch return qs.Error.OutOfMemory;
+            errdefer alloc.destroy(b);
+            b.bytes = alloc.alignedAlloc(u8, .fromByteUnits(128), length) catch return qs.Error.OutOfMemory;
+            @memset(b.bytes, 0);
+            return .{ .raw = @ptrCast(b), .host_ptr = b.bytes.ptr, .len = length, .domain = domain };
+        }
+        fn bufferRelease(raw: *anyopaque) void {
+            const b: *MockBuf = @ptrCast(@alignCast(raw));
+            alloc.free(b.bytes);
+            alloc.destroy(b);
+        }
+    };
+    var vt: hal.VTable = undefined;
+    vt = hal.metal.vtable;
+    vt.bufferAlloc = Mock.bufferAlloc;
+    vt.bufferRelease = Mock.bufferRelease;
+    var dummy: u8 = 0;
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{ .backend = .metal, .has_unified_memory = true } };
+
+    const payload = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    for ([_]usize{ 4096, 16384, 65536 }) |ps| {
+        var arena = qs.AlignedWeightArena.initWithPageSize(alloc, ps);
+        defer arena.deinit();
+        try std.testing.expectEqual(ps, arena.page_size);
+        // Force the minimum slab length so the rounded payload size drives the allocation.
+        arena.next_slab_bytes = 1;
+        arena.max_slab_bytes = 1;
+        const t = try arena.copyAligned(dev, &payload, &.{4}, .bfloat16, null, null);
+        try std.testing.expectEqual(@as(usize, 0), t.byte_offset);
+        try std.testing.expectEqual(@as(usize, 1), arena.slabs.items.len);
+        try std.testing.expectEqual(ps, arena.slabs.items[0].buf.len);
+
+        // A payload one byte over the page rolls to a new 2-page slab.
+        const big = try alloc.alloc(u8, ps + 1);
+        defer alloc.free(big);
+        @memset(big, 7);
+        const t2 = try arena.copyAligned(dev, big, &.{@intCast(ps + 1)}, .int8, null, null);
+        try std.testing.expectEqual(@as(usize, 0), t2.byte_offset);
+        try std.testing.expectEqual(@as(usize, 2), arena.slabs.items.len);
+        try std.testing.expectEqual(2 * ps, arena.slabs.items[1].buf.len);
+        try std.testing.expect(t2.mtl_buf != t.mtl_buf);
+    }
+
+    // init() defaults to hostPageSize().
+    const default_arena = qs.AlignedWeightArena.init(alloc);
+    try std.testing.expectEqual(qs.types.hostPageSize(), default_arena.page_size);
+
+    // Invalid page size falls back to hostPageSize().
+    const bad_arena = qs.AlignedWeightArena.initWithPageSize(alloc, 3000);
+    try std.testing.expectEqual(qs.types.hostPageSize(), bad_arena.page_size);
+}
+
+test "weights: checkMemoryBudget admission passes, refuses, and formats diagnostics" {
+    // Unlimited budget (0) always fits.
+    var diag: qs.weights.MemoryAdmission = .{};
+    try qs.weights.checkMemoryBudget(@as(u64, 1) << 40, 0, &diag);
+    try std.testing.expect(diag.fits());
+    try std.testing.expectEqual(@as(u64, 0), diag.deficitBytes());
+    try std.testing.expectEqual(@as(u64, 1) << 40, diag.required_bytes);
+    try std.testing.expectEqual(@as(u64, 0), diag.budget_bytes);
+
+    // Exact fit passes.
+    try qs.weights.checkMemoryBudget(1000, 1000, &diag);
+    try std.testing.expect(diag.fits());
+    try std.testing.expectEqual(@as(u64, 0), diag.deficitBytes());
+
+    // Over budget fails closed with exact required/budget/deficit bytes.
+    diag = .{};
+    try std.testing.expectError(
+        qs.Error.MemoryBudgetExceeded,
+        qs.weights.checkMemoryBudget(1200, 1000, &diag),
+    );
+    try std.testing.expect(!diag.fits());
+    try std.testing.expectEqual(@as(u64, 1200), diag.required_bytes);
+    try std.testing.expectEqual(@as(u64, 1000), diag.budget_bytes);
+    try std.testing.expectEqual(@as(u64, 200), diag.deficitBytes());
+    var fmt_buf: [192]u8 = undefined;
+    const text = diag.formatDiagnostic(&fmt_buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "required_bytes=1200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "budget_bytes=1000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "deficit_bytes=200") != null);
+
+    // null out_diag is accepted.
+    try std.testing.expectError(
+        qs.Error.MemoryBudgetExceeded,
+        qs.weights.checkMemoryBudget(5, 4, null),
+    );
+}
+
+test "weights: SafetensorsFile.openWithBudget and ShardedSafetensors.openDirWithBudget" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    const hdr_a =
+        \\{"layer0.w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}
+    ;
+    const pay_a = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const hdr_b =
+        \\{"layer1.w":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}
+    ;
+    const pay_b = [_]u8{ 9, 10, 11, 12, 13, 14, 15, 16 };
+
+    const buf_a = try buildSafetensorsBytes(alloc, hdr_a, &pay_a);
+    defer alloc.free(buf_a);
+    const buf_b = try buildSafetensorsBytes(alloc, hdr_b, &pay_b);
+    defer alloc.free(buf_b);
+
+    // ── Single file ──
+    try tmp.dir.createDirPath(std.testing.io, "single");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "single/model.safetensors", .data = buf_a });
+    const single_path = try std.fmt.allocPrint(alloc, "{s}/single/model.safetensors", .{root});
+    defer alloc.free(single_path);
+
+    // Exact-fit budget passes and reports exact required bytes.
+    var diag: qs.weights.MemoryAdmission = .{};
+    var sf = try qs.weights.SafetensorsFile.openWithBudget(alloc, single_path, buf_a.len, &diag);
+    defer sf.deinit(null);
+    try std.testing.expect(diag.fits());
+    try std.testing.expectEqual(@as(u64, buf_a.len), diag.required_bytes);
+    try std.testing.expectEqual(@as(u64, buf_a.len), diag.budget_bytes);
+    try std.testing.expectEqualSlices(u8, &pay_a, sf.getBytes("layer0.w").?);
+
+    // One byte short fails closed before mmap with exact diagnostic.
+    diag = .{};
+    try std.testing.expectError(
+        qs.Error.MemoryBudgetExceeded,
+        qs.weights.SafetensorsFile.openWithBudget(alloc, single_path, buf_a.len - 1, &diag),
+    );
+    try std.testing.expect(!diag.fits());
+    try std.testing.expectEqual(@as(u64, buf_a.len), diag.required_bytes);
+    try std.testing.expectEqual(@as(u64, buf_a.len - 1), diag.budget_bytes);
+    try std.testing.expectEqual(@as(u64, 1), diag.deficitBytes());
+
+    // Unlimited budget (0) and legacy open() still work.
+    var sf_unlimited = try qs.weights.SafetensorsFile.openWithBudget(alloc, single_path, 0, null);
+    defer sf_unlimited.deinit(null);
+    try std.testing.expectEqual(@as(usize, 1), sf_unlimited.tensorCount());
+    var sf_legacy = try qs.weights.SafetensorsFile.open(alloc, single_path);
+    defer sf_legacy.deinit(null);
+    try std.testing.expectEqual(@as(usize, 1), sf_legacy.tensorCount());
+
+    // ── Single-file directory (model.safetensors fallback) ──
+    const single_dir = try std.fmt.allocPrint(alloc, "{s}/single", .{root});
+    defer alloc.free(single_dir);
+    diag = .{};
+    try std.testing.expectError(
+        qs.Error.MemoryBudgetExceeded,
+        qs.weights.ShardedSafetensors.openDirWithBudget(alloc, single_dir, buf_a.len - 1, &diag),
+    );
+    try std.testing.expectEqual(@as(u64, buf_a.len), diag.required_bytes);
+    try std.testing.expectEqual(@as(u64, buf_a.len - 1), diag.budget_bytes);
+    var m_single = try qs.weights.ShardedSafetensors.openDirWithBudget(alloc, single_dir, buf_a.len, &diag);
+    defer m_single.deinit();
+    try std.testing.expect(diag.fits());
+    try std.testing.expectEqual(@as(u64, buf_a.len), diag.required_bytes);
+    try std.testing.expectEqualSlices(u8, &pay_a, m_single.getBytes("layer0.w").?);
+
+    // ── Sharded directory (index.json) ──
+    try tmp.dir.createDirPath(std.testing.io, "sharded");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sharded/model-00001-of-00002.safetensors", .data = buf_a });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sharded/model-00002-of-00002.safetensors", .data = buf_b });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sharded/model.safetensors.index.json",
+        .data =
+        \\{"weight_map":{"layer0.w":"model-00001-of-00002.safetensors","layer1.w":"model-00002-of-00002.safetensors"}}
+        ,
+    });
+    const sharded_dir = try std.fmt.allocPrint(alloc, "{s}/sharded", .{root});
+    defer alloc.free(sharded_dir);
+    const total: u64 = @intCast(buf_a.len + buf_b.len);
+
+    // Exact-fit budget passes and sums every shard's fstat size.
+    diag = .{};
+    var m_sharded = try qs.weights.ShardedSafetensors.openDirWithBudget(alloc, sharded_dir, total, &diag);
+    defer m_sharded.deinit();
+    try std.testing.expect(diag.fits());
+    try std.testing.expectEqual(total, diag.required_bytes);
+    try std.testing.expectEqual(total, diag.budget_bytes);
+    try std.testing.expectEqual(@as(usize, 2), m_sharded.shardCount());
+    try std.testing.expectEqualSlices(u8, &pay_b, m_sharded.getBytes("layer1.w").?);
+
+    // One byte short refuses before mapping any shard: exact (required, budget) and zero leaks.
+    diag = .{};
+    try std.testing.expectError(
+        qs.Error.MemoryBudgetExceeded,
+        qs.weights.ShardedSafetensors.openDirWithBudget(alloc, sharded_dir, total - 1, &diag),
+    );
+    try std.testing.expect(!diag.fits());
+    try std.testing.expectEqual(total, diag.required_bytes);
+    try std.testing.expectEqual(total - 1, diag.budget_bytes);
+    try std.testing.expectEqual(@as(u64, 1), diag.deficitBytes());
+
+    // Legacy openDir() (budget 0) is unchanged.
+    var m_legacy = try qs.weights.ShardedSafetensors.openDir(alloc, sharded_dir);
+    defer m_legacy.deinit();
+    try std.testing.expectEqual(@as(usize, 2), m_legacy.count());
+}
+
+fn buildSafetensorsBytes(alloc: std.mem.Allocator, header_json: []const u8, payload: []const u8) ![]u8 {
+    const total = 8 + header_json.len + payload.len;
+    const buf = try alloc.alloc(u8, total);
+    std.mem.writeInt(u64, buf[0..8], header_json.len, .little);
+    @memcpy(buf[8 .. 8 + header_json.len], header_json);
+    @memcpy(buf[8 + header_json.len .. total], payload);
+    return buf;
+}

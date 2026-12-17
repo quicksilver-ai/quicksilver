@@ -6,6 +6,23 @@ pub const MAX_DIMS: usize = 8;
 pub const MAX_METAL_BUFFERS: u32 = 31;
 pub const MAX_INLINE_BYTES: usize = 4096;
 pub const APPLE_PAGE_SIZE: usize = 16384;
+pub const MIN_PAGE_SIZE: usize = 4096;
+
+/// Runtime host virtual-memory page size normalized to a power of two `>= MIN_PAGE_SIZE`
+/// (4 KiB on x86_64, 16 KiB on Apple Silicon, 64 KiB on some arm64 hosts).
+pub fn hostPageSize() usize {
+    const ps = std.heap.pageSize();
+    if (ps < MIN_PAGE_SIZE) return MIN_PAGE_SIZE;
+    if (!std.math.isPowerOfTwo(ps)) return std.math.floorPowerOfTwo(usize, ps);
+    return ps;
+}
+
+/// Returns `ps` when it is a valid power-of-two page size `>= MIN_PAGE_SIZE`,
+/// otherwise falls back to `hostPageSize()`.
+pub fn validPageSize(ps: usize) usize {
+    if (ps < MIN_PAGE_SIZE or !std.math.isPowerOfTwo(ps)) return hostPageSize();
+    return ps;
+}
 
 pub const Error = error{
     NoMetalDevice,
@@ -32,6 +49,7 @@ pub const Error = error{
     PluginLoadFailed,
     PluginAbiMismatch,
     PluginOpFailed,
+    MemoryBudgetExceeded,
     OutOfMemory,
 };
 
