@@ -181,6 +181,50 @@ pub const QS_OP_FLAG_INPLACE: u32 = 1 << 1;
 pub const QS_OP_FLAG_REPLAYABLE: u32 = 1 << 2;
 pub const QS_OP_FLAG_ALLOW_OVERRIDE: u32 = 1 << 3;
 
+pub const QS_MATH_MODE_FAST: u8 = 1 << 0;
+pub const QS_MATH_MODE_PRECISE: u8 = 1 << 1;
+pub const QS_MATH_MODE_RELAXED: u8 = 1 << 2;
+
+pub const QsFusedStepDesc = extern struct {
+    op_id: [*:0]const u8,
+    contract_major: u16 = 1,
+    _pad: [6]u8 = @splat(0),
+};
+
+/// First-class Kernel Groups (#221) / Fusion (#223) registration metadata for plugins.
+/// Allows third-party plugins (e.g. `turbonax`, `turboexl3`) to declare contracts, device
+/// matches, replaced atomic sequences, resource profiles, math modes, and incumbent status
+/// identically to built-in kernel groups.
+pub const QsKernelMeta = extern struct {
+    abi_version: u32 = QS_PLUGIN_ABI_VERSION,
+    contract_major: u16 = 1,
+    contract_minor: u16 = 0,
+    priority: i32 = kernel_groups.PRIORITY_GENERIC,
+    /// Explicit bitmask of `QS_MATH_MODE_*`; 0 derives from `QS_OP_FLAG_DETERMINISTIC`.
+    math_modes_mask: u8 = 0,
+    /// `0` = `preserved_exact`, `1` = `elided_fp32`.
+    intermediate_rounding: u8 = 0,
+    /// Non-zero marks an existing hand-tuned incumbent protected by #223's replace-only-after-A/B rule.
+    is_incumbent: u8 = 0,
+    /// Optional explicit built math mode (`0` = unset, `1` = fast, `2` = precise, `3` = relaxed).
+    built_math_mode: u8 = 0,
+    source_group: ?[*:0]const u8 = null,
+    variant_id: ?[*:0]const u8 = null,
+    vendor: ?[*:0]const u8 = null,
+    chip: ?[*:0]const u8 = null,
+    gpu_family: ?[*:0]const u8 = null,
+    wave_size: u32 = 0,
+    min_shared_mem_kb: u32 = 0,
+    required_features: ?[*]const [*:0]const u8 = null,
+    num_required_features: usize = 0,
+    replaces_steps: ?[*]const QsFusedStepDesc = null,
+    num_replaces_steps: usize = 0,
+    registers_per_thread: u16 = 0,
+    occupancy_pct: u8 = 100,
+    _pad0: u8 = 0,
+    spill_bytes: u32 = 0,
+};
+
 /// C-ABI tensor descriptor passed across plugin boundaries (zero heap allocation).
 pub const QsTensorView = extern struct {
     mtl_buf: ?*anyopaque = null,
@@ -259,6 +303,7 @@ pub const QsHostApi = extern struct {
     unregister_op: *const fn (registry: ?*anyopaque, name: ?[*:0]const u8) callconv(.c) c_int,
     has_op: *const fn (registry: ?*anyopaque, name: ?[*:0]const u8) callconv(.c) bool,
     invoke_op: *const fn (registry: ?*anyopaque, name: ?[*:0]const u8, ctx: ?*QsOpContext) callconv(.c) c_int,
+    register_kernel_op: ?*const fn (registry: ?*anyopaque, desc: ?*const QsOpDesc, meta: ?*const QsKernelMeta) callconv(.c) c_int = null,
 };
 
 pub const QsOpContext = extern struct {
@@ -365,7 +410,7 @@ pub const PluginRegistry = struct {
     }
 
     pub fn deinit(self: *PluginRegistry) void {
-        self.unloadAll();
+        self.tryUnloadAll() catch {};
         self.kernels.deinit();
         self.in_flight_handles.deinit(self.allocator);
         _ = std.c.pthread_mutex_destroy(&self.mu);
@@ -384,47 +429,26 @@ pub const PluginRegistry = struct {
         self: *PluginRegistry,
         allocator: Allocator,
         target: kernel_groups.DeviceTarget,
-        recipe_overrides: []const kernel_groups.RecipeOverride,
+        policy: kernel_groups.RecipePolicy,
         requirements: []const kernel_groups.OpRequirement,
         out_diag: ?*kernel_groups.ResolveDiagnostic,
     ) Error!kernel_groups.DispatchTable {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        return self.kernels.resolve(allocator, target, recipe_overrides, requirements, out_diag);
+        return self.kernels.resolve(allocator, target, policy, requirements, out_diag);
     }
 
-    /// Safe unload that refuses to `dlclose` plugins while any `DispatchTable` holds live references.
+    /// Single unified unload path: refuses while any `DispatchTable` holds live references,
+    /// purges all plugin entries from `self.kernels`, drains in-flight invocations, runs
+    /// `deinit`/`shutdown`, and calls `dlclose` in LIFO order.
     pub fn tryUnloadAll(self: *PluginRegistry) Error!void {
-        if (self.kernels.hasLiveTables()) return Error.UnsupportedOperation;
-        self.unloadAll();
-    }
-
-    fn removeInFlightHandleLocked(self: *PluginRegistry, handle: *anyopaque) void {
-        for (self.in_flight_handles.items, 0..) |h, i| {
-            if (h == handle) {
-                _ = self.in_flight_handles.swapRemove(i);
-                return;
-            }
-        }
-    }
-
-    fn waitForActiveInvocations(self: *PluginRegistry) void {
-        // Wait until all OTHER threads finish `invokeOp` on THIS registry before running `deinit` / `dlclose`.
-        // Counts only our own thread's recursive depth on `self` (immune to cross-registry false positives).
-        const self_depth = tlsDepthFor(self);
-        while (self.active_invocations.load(.acquire) > self_depth) {
-            _ = sched_yield();
-        }
-    }
-
-    /// Unregister all ops (running `deinit` hooks) and shut down / `dlclose` all plugins in LIFO order.
-    /// Detaches state under `self.mu`, unlocks, waits for in-flight invocations, then runs callbacks.
-    pub fn unloadAll(self: *PluginRegistry) void {
         var detached_ops: std.StringHashMapUnmanaged(OpEntry) = .empty;
         var detached_plugins: std.ArrayListUnmanaged(LoadedPlugin) = .empty;
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (self.kernels.hasLiveTables()) return Error.UnsupportedOperation;
+            try self.kernels.removeAllPluginEntries();
             detached_ops = self.ops;
             self.ops = .empty;
             detached_plugins = self.plugins;
@@ -454,6 +478,29 @@ pub const PluginRegistry = struct {
             self.allocator.free(p.entry_symbol);
         }
         detached_plugins.deinit(self.allocator);
+    }
+
+    /// Convenience void wrapper over `tryUnloadAll()` (refuses to `dlclose` while tables are live).
+    pub fn unloadAll(self: *PluginRegistry) void {
+        self.tryUnloadAll() catch return;
+    }
+
+    fn removeInFlightHandleLocked(self: *PluginRegistry, handle: *anyopaque) void {
+        for (self.in_flight_handles.items, 0..) |h, i| {
+            if (h == handle) {
+                _ = self.in_flight_handles.swapRemove(i);
+                return;
+            }
+        }
+    }
+
+    fn waitForActiveInvocations(self: *PluginRegistry) void {
+        // Wait until all OTHER threads finish `invokeOp` on THIS registry before running `deinit` / `dlclose`.
+        // Counts only our own thread's recursive depth on `self` (immune to cross-registry false positives).
+        const self_depth = tlsDepthFor(self);
+        while (self.active_invocations.load(.acquire) > self_depth) {
+            _ = sched_yield();
+        }
     }
 
     /// Remove and deinit all ops tagged with `owner_handle` (used for clean rollback on failed `loadPlugin`).
@@ -496,16 +543,78 @@ pub const PluginRegistry = struct {
             .unregister_op = &hostUnregisterOp,
             .has_op = &hostHasOp,
             .invoke_op = &hostInvokeOp,
+            .register_kernel_op = &hostRegisterKernelOp,
         };
     }
 
     pub fn registerOp(self: *PluginRegistry, desc: QsOpDesc) Error!void {
-        if (desc.abi_version != QS_PLUGIN_ABI_VERSION) return Error.UnsupportedOperation;
+        const allow_override = (desc.flags & QS_OP_FLAG_ALLOW_OVERRIDE) != 0;
+        return self.registerOpWithMeta(desc, .{
+            .priority = if (allow_override) kernel_groups.PRIORITY_FUSED_OVERRIDE else kernel_groups.PRIORITY_GENERIC,
+        });
+    }
+
+    /// Register a plugin op with first-class Kernel Groups / Fusion metadata (contract version,
+    /// `source_group`, `variant_id`, `DeviceMatch`, `replaces`, `resources`, `math_modes`, `is_incumbent`).
+    pub fn registerOpWithMeta(self: *PluginRegistry, desc: QsOpDesc, meta: QsKernelMeta) Error!void {
+        if (desc.abi_version != QS_PLUGIN_ABI_VERSION or meta.abi_version != QS_PLUGIN_ABI_VERSION) {
+            return Error.UnsupportedOperation;
+        }
         const name_ptr = desc.name orelse return Error.InvalidShape;
         const invoke_fn = desc.invoke orelse return Error.InvalidShape;
         const name_slice = std.mem.span(name_ptr);
         if (name_slice.len == 0 or name_slice.len > 256) return Error.InvalidShape;
         if (desc.min_inputs > desc.max_inputs) return Error.InvalidShape;
+        if (meta.num_required_features > 0 and meta.required_features == null) return Error.InvalidShape;
+        if (meta.num_replaces_steps > 0 and meta.replaces_steps == null) return Error.InvalidShape;
+
+        const rounding: kernel_groups.IntermediateRounding = switch (meta.intermediate_rounding) {
+            0 => .preserved_exact,
+            1 => .elided_fp32,
+            else => return Error.InvalidShape,
+        };
+        const built_mm: ?types.MathMode = switch (meta.built_math_mode) {
+            0 => null,
+            1 => .fast,
+            2 => .precise,
+            3 => .relaxed,
+            else => return Error.InvalidShape,
+        };
+
+        var feat_buf: [16][]const u8 = undefined;
+        if (meta.num_required_features > feat_buf.len) return Error.InvalidShape;
+        for (0..meta.num_required_features) |fi| {
+            feat_buf[fi] = std.mem.span(meta.required_features.?[fi]);
+        }
+
+        var step_buf: [16]kernel_groups.FusedStepRef = undefined;
+        if (meta.num_replaces_steps > step_buf.len) return Error.InvalidShape;
+        for (0..meta.num_replaces_steps) |si| {
+            const s = meta.replaces_steps.?[si];
+            step_buf[si] = .{
+                .op_id = std.mem.span(s.op_id),
+                .contract_major = s.contract_major,
+            };
+        }
+
+        const allow_override = (desc.flags & QS_OP_FLAG_ALLOW_OVERRIDE) != 0;
+        const is_det = (desc.flags & QS_OP_FLAG_DETERMINISTIC) != 0;
+        const math_modes: kernel_groups.MathModeMask = if (meta.math_modes_mask != 0) .{
+            .fast = (meta.math_modes_mask & QS_MATH_MODE_FAST) != 0,
+            .precise = (meta.math_modes_mask & QS_MATH_MODE_PRECISE) != 0,
+            .relaxed = (meta.math_modes_mask & QS_MATH_MODE_RELAXED) != 0,
+        } else .{
+            .fast = true,
+            .precise = is_det,
+            .relaxed = true,
+        };
+
+        const src_group = if (meta.source_group) |sg| std.mem.span(sg) else "plugin";
+        const var_id = if (meta.variant_id) |vi| std.mem.span(vi) else if (allow_override) "plugin-override" else "plugin-default";
+        if (src_group.len == 0 or var_id.len == 0) return Error.InvalidShape;
+        for (step_buf[0..meta.num_replaces_steps]) |st| {
+            if (st.op_id.len == 0) return Error.InvalidShape;
+        }
 
         var old_deinit: ?QsOpDeinitFn = null;
         var old_userdata: ?*anyopaque = null;
@@ -514,13 +623,61 @@ pub const PluginRegistry = struct {
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
             if (self.kernels.isSealed()) return Error.UnsupportedOperation;
-            if (self.require_deterministic and (desc.flags & QS_OP_FLAG_DETERMINISTIC) == 0) {
+            if (self.require_deterministic and !is_det) {
                 return Error.UnsupportedOperation;
             }
 
-            const allow_override = (desc.flags & QS_OP_FLAG_ALLOW_OVERRIDE) != 0;
+            const replacing = self.ops.contains(name_slice);
+            if (replacing and !allow_override) return Error.UnsupportedOperation;
+
+            // Purge any prior plugin entries for `name_slice` across ALL backends before inserting
+            // the replacement so no stale entry can ever point to freed `old_userdata`.
+            if (replacing) {
+                try self.kernels.removePluginOp(name_slice);
+            }
+
+            const all_backends = [_]backend.BackendKind{ .metal, .cuda, .hip, .rdna4_hsa };
+            for (all_backends) |bk| {
+                const bit: u32 = @as(u32, 1) << @as(u5, @intCast(@intFromEnum(bk)));
+                if ((desc.backends_mask & bit) == 0) continue;
+                self.kernels.register(.{
+                    .op_id = name_slice,
+                    .contract = .{ .major = meta.contract_major, .minor = meta.contract_minor },
+                    .backend = bk,
+                    .variant_id = var_id,
+                    .source_group = src_group,
+                    .device_match = .{
+                        .vendor = if (meta.vendor) |v| std.mem.span(v) else null,
+                        .chip = if (meta.chip) |c| std.mem.span(c) else null,
+                        .gpu_family = if (meta.gpu_family) |f| std.mem.span(f) else null,
+                        .wave_size = if (meta.wave_size > 0) meta.wave_size else null,
+                        .min_shared_mem_kb = if (meta.min_shared_mem_kb > 0) meta.min_shared_mem_kb else null,
+                        .required_features = feat_buf[0..meta.num_required_features],
+                    },
+                    .priority = meta.priority,
+                    .is_incumbent = meta.is_incumbent != 0,
+                    .replaces = if (meta.num_replaces_steps > 0) .{
+                        .steps = step_buf[0..meta.num_replaces_steps],
+                        .intermediate_rounding = rounding,
+                    } else null,
+                    .resources = .{
+                        .registers_per_thread = meta.registers_per_thread,
+                        .spill_bytes = meta.spill_bytes,
+                        .occupancy_pct = meta.occupancy_pct,
+                    },
+                    .built_math_mode = built_mm,
+                    .supported_math_modes = math_modes,
+                    .invoke = @ptrCast(invoke_fn),
+                    .userdata = desc.userdata,
+                    .owner_handle = tls_loading_handle,
+                    .from_plugin_op = true,
+                }) catch |err| {
+                    self.kernels.removePluginOp(name_slice) catch {};
+                    return err;
+                };
+            }
+
             if (self.ops.getPtr(name_slice)) |existing| {
-                if (!allow_override) return Error.UnsupportedOperation;
                 old_deinit = existing.deinit;
                 old_userdata = existing.userdata;
                 existing.backends_mask = desc.backends_mask;
@@ -533,7 +690,10 @@ pub const PluginRegistry = struct {
                 existing.deinit = desc.deinit;
                 existing.owner_handle = tls_loading_handle;
             } else {
-                const name_z = self.allocator.dupeSentinel(u8, name_slice, 0) catch return Error.OutOfMemory;
+                const name_z = self.allocator.dupeSentinel(u8, name_slice, 0) catch {
+                    self.kernels.removePluginOp(name_slice) catch {};
+                    return Error.OutOfMemory;
+                };
                 errdefer self.allocator.free(name_z);
                 const entry: OpEntry = .{
                     .name_z = name_z,
@@ -547,32 +707,10 @@ pub const PluginRegistry = struct {
                     .deinit = desc.deinit,
                     .owner_handle = tls_loading_handle,
                 };
-                self.ops.put(self.allocator, name_z, entry) catch return Error.OutOfMemory;
-            }
-
-            // Route plugin registration into the unified KernelRegistry so plugin overrides
-            // compete in the exact same ranking as built-in kernel groups.
-            const all_backends = [_]backend.BackendKind{ .metal, .cuda, .hip, .rdna4_hsa };
-            const is_det = (desc.flags & QS_OP_FLAG_DETERMINISTIC) != 0;
-            for (all_backends) |bk| {
-                const bit: u32 = @as(u32, 1) << @as(u5, @intCast(@intFromEnum(bk)));
-                if ((desc.backends_mask & bit) == 0) continue;
-                try self.kernels.registerOrReplace(.{
-                    .op_id = name_slice,
-                    .contract = .{ .major = 1, .minor = 0 },
-                    .backend = bk,
-                    .variant_id = if (allow_override) "plugin-override" else "plugin-default",
-                    .source_group = "plugin",
-                    .priority = if (allow_override) kernel_groups.PRIORITY_FUSED_OVERRIDE else kernel_groups.PRIORITY_GENERIC,
-                    .supported_math_modes = .{
-                        .fast = true,
-                        .precise = is_det,
-                        .relaxed = true,
-                    },
-                    .invoke = @ptrCast(invoke_fn),
-                    .userdata = desc.userdata,
-                    .owner_handle = tls_loading_handle,
-                });
+                self.ops.put(self.allocator, name_z, entry) catch {
+                    self.kernels.removePluginOp(name_slice) catch {};
+                    return Error.OutOfMemory;
+                };
             }
         }
         if (old_deinit) |dfn| {
@@ -589,7 +727,7 @@ pub const PluginRegistry = struct {
             if (self.kernels.hasLiveTables()) return false;
             const kv = self.ops.fetchRemove(name) orelse return false;
             removed = kv.value;
-            self.kernels.removeByGroup(name, "plugin") catch {};
+            self.kernels.removePluginOp(name) catch {};
         }
         self.waitForActiveInvocations();
         if (removed.deinit) |dfn| dfn(removed.userdata);
@@ -993,6 +1131,14 @@ fn hostRegisterOp(registry: ?*anyopaque, desc: ?*const QsOpDesc) callconv(.c) c_
     const reg: *PluginRegistry = @ptrCast(@alignCast(registry orelse return -1));
     const d = desc orelse return -1;
     reg.registerOp(d.*) catch return -1;
+    return 0;
+}
+
+fn hostRegisterKernelOp(registry: ?*anyopaque, desc: ?*const QsOpDesc, meta: ?*const QsKernelMeta) callconv(.c) c_int {
+    const reg: *PluginRegistry = @ptrCast(@alignCast(registry orelse return -1));
+    const d = desc orelse return -1;
+    const m = meta orelse return -1;
+    reg.registerOpWithMeta(d.*, m.*) catch return -1;
     return 0;
 }
 

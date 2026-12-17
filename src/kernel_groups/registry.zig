@@ -2,21 +2,22 @@
 //! `quicksilver.kernel_groups` — Unified Kernel Group Override Registry & Load-Time DispatchTable (#221, #223).
 //!
 //! Single-threaded load phase -> `resolve()` seals the registry -> immutable read-only `DispatchTable`.
+//! When the last live `DispatchTable` deinits, the registry unseals cleanly.
 //! Built-in kernel groups, #223 fused template instantiations, and third-party plugins loaded through
-//! `PluginRegistry` (`qs_plugin_init` / `QS_OP_FLAG_ALLOW_OVERRIDE`) all register into this one
-//! registry and compete in one deterministic ranking.
+//! `PluginRegistry` (`qs_plugin_init` / `registerOpWithMeta`) all register into this one registry
+//! and compete in one deterministic, registration-order-invariant ranking.
 //!
 //! Core invariants:
 //! 1. Keyed by `(op_id, contract_version, backend, device_match)`.
-//! 2. Subsumption-based specificity ranking (literal char counts + tiered predicates; `chip="*"`
-//!    never beats `{vendor, gpu_family}` and feature counts never beat exact family).
-//! 3. Unknown host `wave_size` (`null`) never matches a wave-specific variant.
-//! 4. Selection happens **once at load time** into a read-only integer-indexed `DispatchTable`
-//!    (zero locks, hashing, allocations, or `getenv` on the token hot path).
-//! 5. All descriptor strings are deep-copied into registry-owned arena memory; registry seals on
-//!    `resolve()`; `active_tables` refcount pins loaded plugins until every `DispatchTable` deinits.
-//! 6. Fused `replaces` steps, contract majors, `elided_fp32` vs `.precise`, `math_mode` preflight,
-//!    resource spill/occupancy gates (#223), and ambiguous ties are all checked and fail loudly.
+//! 2. Ranking order: `(recipe_pin, subsumption_specificity, priority, contract_minor)`.
+//!    Incomparable device matches fall through to priority (never an arbitrary lexicographic tie-break).
+//!    Unique Condorcet winner is required; exact ties or cycles fail loudly as `ambiguous_tie`.
+//! 3. Replace-only-after-A/B (#223): when an incumbent exists for `(op_id, target)`, non-incumbent
+//!    challengers cannot displace it without a recorded `.at_least_as_fast` `AbVerdict` with
+//!    non-empty `evidence_ref` in the device recipe (or an explicit recipe pin for A/B testing).
+//! 4. Unknown host `wave_size` (`null`) never matches a wave-specific variant.
+//! 5. Math-mode mismatch on the winning candidate fails preflight loudly (never silently falls back).
+//! 6. Hot-path lookups (`DispatchTable.get(handle)`) perform a single array index (zero locks/allocs/env).
 
 const std = @import("std");
 const types = @import("../types.zig");
@@ -33,6 +34,11 @@ pub const PRIORITY_FUSED_OVERRIDE: i32 = 500;
 pub const ContractVersion = struct {
     major: u16 = 1,
     minor: u16 = 0,
+};
+
+pub const MathOrder = enum(u8) {
+    fast_lossless = 0,
+    mlx = 1,
 };
 
 pub const MathModeMask = packed struct(u8) {
@@ -166,11 +172,8 @@ fn literalCharCount(pattern: []const u8) u16 {
     return n;
 }
 
-/// Structured, non-additive specificity tuple:
-/// Tier 1: chip (exact > more literal chars > wildcard-only/null)
-/// Tier 2: gpu_family (exact > more literal chars > wildcard-only/null)
-/// Tier 3: vendor
-/// Tier 4: wave_size, min_shared_mem_kb, required_features count
+/// Descriptive specificity metadata exposed on `ResolvedEntry`.
+/// Ranking itself uses pure logical subsumption (`DeviceMatch.compareSpecificity`).
 pub const Specificity = struct {
     chip_exact: u1 = 0,
     chip_literals: u16 = 0,
@@ -180,17 +183,6 @@ pub const Specificity = struct {
     has_wave: u1 = 0,
     min_shared_mem_kb: u32 = 0,
     feature_count: u16 = 0,
-
-    pub fn cmp(a: Specificity, b: Specificity) std.math.Order {
-        if (a.chip_exact != b.chip_exact) return std.math.order(a.chip_exact, b.chip_exact);
-        if (a.chip_literals != b.chip_literals) return std.math.order(a.chip_literals, b.chip_literals);
-        if (a.family_exact != b.family_exact) return std.math.order(a.family_exact, b.family_exact);
-        if (a.family_literals != b.family_literals) return std.math.order(a.family_literals, b.family_literals);
-        if (a.has_vendor != b.has_vendor) return std.math.order(a.has_vendor, b.has_vendor);
-        if (a.has_wave != b.has_wave) return std.math.order(a.has_wave, b.has_wave);
-        if (a.min_shared_mem_kb != b.min_shared_mem_kb) return std.math.order(a.min_shared_mem_kb, b.min_shared_mem_kb);
-        return std.math.order(a.feature_count, b.feature_count);
-    }
 };
 
 fn patternRefines(more_specific: ?[]const u8, less_specific: ?[]const u8) bool {
@@ -283,12 +275,16 @@ pub const DeviceMatch = struct {
         return true;
     }
 
-    pub fn compareSpecificity(a: DeviceMatch, spec_a: Specificity, b: DeviceMatch, spec_b: Specificity) std.math.Order {
+    /// Pure logical subsumption comparison:
+    /// - `.gt` if `a` strictly refines `b`
+    /// - `.lt` if `b` strictly refines `a`
+    /// - `.eq` if equivalent OR incomparable (falling through to priority/minor/ambiguous_tie)
+    pub fn compareSpecificity(a: DeviceMatch, b: DeviceMatch) std.math.Order {
         const a_ref_b = a.refines(b);
         const b_ref_a = b.refines(a);
         if (a_ref_b and !b_ref_a) return .gt;
         if (b_ref_a and !a_ref_b) return .lt;
-        return Specificity.cmp(spec_a, spec_b);
+        return .eq;
     }
 };
 
@@ -339,8 +335,54 @@ pub const LaunchTable = struct {
     }
 };
 
-/// Optional #229 SlotDecl/HookDecl legality callback invoked at resolve/recording time.
-pub const FusionLegalityFn = *const fn (req_math_mode: types.MathMode) bool;
+/// Context passed to a `#229` SlotDecl/HookDecl/LoaderDecl fusion legality checker at resolve time.
+pub const FusionCheckContext = struct {
+    math_mode: types.MathMode,
+    math_order: MathOrder,
+    aligned_to_block: bool,
+    target: DeviceTarget,
+};
+
+pub const FusionCheckResult = union(enum) {
+    ok,
+    rejected: []const u8,
+};
+
+/// Structured `#229` SlotDecl/HookDecl legality hook invoked at resolve/recording time.
+pub const FusionLegalityFn = *const fn (ctx: FusionCheckContext) FusionCheckResult;
+
+/// Paired A/B hardware qualification verdict status (#223 replace-only-after-A/B rule).
+pub const AbVerdictStatus = enum(u8) {
+    unverified = 0,
+    slower = 1,
+    at_least_as_fast = 2,
+};
+
+/// Recorded paired A/B benchmark verdict stored in device recipes (`recipes/*.yaml`) so every
+/// incumbent displacement is code-reviewed alongside its hardware evidence reference.
+pub const AbVerdict = struct {
+    op_id: []const u8,
+    /// Device class glob (e.g. `"apple10*"`, `"sm86*"`, `"gfx1201"`) matched against
+    /// `target.gpu_family` or `target.chip`.
+    device_class: []const u8,
+    candidate_group: []const u8,
+    candidate_variant: []const u8,
+    status: AbVerdictStatus = .unverified,
+    /// Required non-empty reference to the paired A/B hardware qualification run.
+    evidence_ref: []const u8 = "",
+
+    pub fn provesWinFor(self: AbVerdict, impl: ImplDescriptor, target: DeviceTarget) bool {
+        if (self.status != .at_least_as_fast) return false;
+        if (self.evidence_ref.len == 0) return false;
+        if (self.device_class.len == 0) return false;
+        if (!std.mem.eql(u8, self.op_id, impl.op_id)) return false;
+        if (!std.mem.eql(u8, self.candidate_group, impl.source_group)) return false;
+        if (!std.mem.eql(u8, self.candidate_variant, impl.variant_id)) return false;
+        const family_match = target.gpu_family.len > 0 and globMatchIgnoreCase(self.device_class, target.gpu_family);
+        const chip_match = target.chip.len > 0 and globMatchIgnoreCase(self.device_class, target.chip);
+        return family_match or chip_match;
+    }
+};
 
 /// Registration descriptor for a kernel group variant, fused override, or plugin op.
 pub const ImplDescriptor = struct {
@@ -351,18 +393,26 @@ pub const ImplDescriptor = struct {
     source_group: []const u8,
     device_match: DeviceMatch = .{},
     priority: i32 = PRIORITY_GENERIC,
+    /// True for an existing hand-tuned kernel or family override protected by #223's
+    /// replace-only-after-A/B rule: challengers cannot displace it without a recorded `AbVerdict`.
+    is_incumbent: bool = false,
     replaces: ?FusedPatternSpec = null,
     fusion_legality_fn: ?FusionLegalityFn = null,
     resources: ResourceProfile = .{},
     launch_table: ?LaunchTable = null,
+    /// Built math mode of a precompiled artifact (aligned with #224 `PrebuiltKernel.math_mode`).
+    /// Checked during preflight on the winning candidate; mismatch fails loudly.
+    built_math_mode: ?types.MathMode = null,
     /// Fail-closed for `invoke`-only entries: must explicitly declare supported math modes.
-    /// For `bundle`-backed entries, `bundle.math_mode` is also verified against `OpRequirement.math_mode`.
     supported_math_modes: MathModeMask = .{},
     bundle: ?hal.KernelBundle = null,
     invoke: ?*const anyopaque = null,
     userdata: ?*anyopaque = null,
     /// Owning `dlopen` handle when registered via `PluginRegistry.loadPlugin` (null for built-ins).
     owner_handle: ?*anyopaque = null,
+    /// Internal tag set when registered through `PluginRegistry.registerOp*` so override/unload
+    /// purges stale entries cleanly across all backends.
+    from_plugin_op: bool = false,
 };
 
 /// Recipe-level explicit group or variant pin (`recipes/*.yaml`, #23).
@@ -383,10 +433,18 @@ pub const RecipeOverride = struct {
     }
 };
 
+/// Device recipe policy inputs passed into `KernelRegistry.resolve()`.
+pub const RecipePolicy = struct {
+    overrides: []const RecipeOverride = &.{},
+    ab_verdicts: []const AbVerdict = &.{},
+};
+
 pub const OpRequirement = struct {
     op_id: []const u8,
     contract: ContractVersion = .{},
     math_mode: types.MathMode = .precise,
+    math_order: MathOrder = .fast_lossless,
+    aligned_to_block: bool = false,
     required: bool = true,
     resource_gate: ResourceGate = .{},
 };
@@ -398,7 +456,9 @@ pub const ResolvedEntry = struct {
     impl: ImplDescriptor,
     specificity: Specificity,
     recipe_pinned: bool,
-    /// Non-null when this entry won over a lower-ranked same-op implementation.
+    /// Non-null when this challenger displaced an incumbent via a recorded `AbVerdict`.
+    ab_evidence_ref: ?[]const u8 = null,
+    /// Non-null when this entry won over a lower-ranked same-op implementation (true runner-up).
     overridden_group: ?[]const u8 = null,
     overridden_variant: ?[]const u8 = null,
     /// Non-null on an atomic entry when an active fused entry in this table replaces it.
@@ -429,39 +489,52 @@ pub const ResolveDiagnostic = struct {
     first_variant: []const u8 = "",
     second_group: []const u8 = "",
     second_variant: []const u8 = "",
+    reason: []const u8 = "",
 };
 
 const CandidateRank = struct {
     recipe_pin: u1,
     match: DeviceMatch,
-    spec: Specificity,
     priority: i32,
     minor: u16,
 
+    /// Spec ranking order: (recipe_pin, subsumption_specificity, priority, contract_minor).
     fn cmp(a: CandidateRank, b: CandidateRank) std.math.Order {
         if (a.recipe_pin != b.recipe_pin) return std.math.order(a.recipe_pin, b.recipe_pin);
-        if (a.priority != b.priority) return std.math.order(a.priority, b.priority);
-        const sc = DeviceMatch.compareSpecificity(a.match, a.spec, b.match, b.spec);
+        const sc = DeviceMatch.compareSpecificity(a.match, b.match);
         if (sc != .eq) return sc;
+        if (a.priority != b.priority) return std.math.order(a.priority, b.priority);
         return std.math.order(a.minor, b.minor);
     }
 };
 
+const RankedCandidate = struct {
+    impl_idx: usize,
+    spec: Specificity,
+    rank: CandidateRank,
+    ab_evidence_ref: ?[]const u8 = null,
+};
+
 /// Immutable, read-only, integer-indexed dispatch table resolved once at load time.
 /// Hot-path lookups (`get(handle)`) perform a single array index with zero locks or allocations.
-/// Holds an active table pin on its owning `KernelRegistry` until `deinit()`.
+/// Holds an active table pin on its owning `KernelRegistry` until `deinit()` (idempotent).
 pub const DispatchTable = struct {
     allocator: Allocator,
-    owner: *KernelRegistry,
+    owner: ?*KernelRegistry,
     target: DeviceTarget,
     entries: []const ?ResolvedEntry,
 
     pub fn deinit(self: *DispatchTable) void {
-        if (self.entries.len > 0) {
-            self.allocator.free(@constCast(self.entries));
-            self.entries = &.{};
+        if (self.owner) |owner| {
+            self.owner = null;
+            if (self.entries.len > 0) {
+                self.allocator.free(@constCast(self.entries));
+                self.entries = &.{};
+            }
+            if (owner.active_tables.fetchSub(1, .acq_rel) == 1) {
+                owner.sealed.store(false, .release);
+            }
         }
-        _ = self.owner.active_tables.fetchSub(1, .acq_rel);
     }
 
     pub inline fn get(self: *const DispatchTable, handle: OpHandle) ?*const ResolvedEntry {
@@ -494,6 +567,9 @@ pub const DispatchTable = struct {
                     if (entry.recipe_pinned) " [recipe-pin]" else "",
                 },
             );
+            if (entry.ab_evidence_ref) |ev| {
+                try writer.print(" [ab-verified: {s}]", .{ev});
+            }
             if (entry.overridden_group) |og| {
                 try writer.print(" (overrides same-op {s}/{s})", .{ og, entry.overridden_variant orelse "" });
             }
@@ -513,19 +589,73 @@ pub const DispatchTable = struct {
     }
 };
 
-fn preflightBundle(bundle: hal.KernelBundle, kind: BackendKind, req_math_mode: types.MathMode) Error!void {
-    if (bundle.math_mode != req_math_mode) return Error.PipelineCompileFailed;
-    const art = bundle.sourceFor(kind) orelse return Error.UnsupportedOperation;
-    if (art.src.len == 0) return Error.PipelineCompileFailed;
+const PreflightOutcome = union(enum) {
+    ok,
+    failed: struct { err: Error, kind: ResolveFailureKind, reason: []const u8 },
+};
+
+fn preflightImpl(impl: ImplDescriptor, kind: BackendKind, req_math_mode: types.MathMode) PreflightOutcome {
+    // 1. Check built math mode of precompiled artifact first (aligned with #224).
+    if (impl.built_math_mode) |built| {
+        if (built != req_math_mode) {
+            return .{ .failed = .{
+                .err = Error.PipelineCompileFailed,
+                .kind = .math_mode_mismatch,
+                .reason = "prebuilt artifact math_mode does not match requested math_mode",
+            } };
+        }
+    }
+    // 2. Check KernelBundle artifact presence, non-emptiness, and math_mode.
+    if (impl.bundle) |bundle| {
+        if (bundle.math_mode != req_math_mode) {
+            return .{ .failed = .{
+                .err = Error.PipelineCompileFailed,
+                .kind = .math_mode_mismatch,
+                .reason = "KernelBundle math_mode does not match requested math_mode",
+            } };
+        }
+        if (!impl.supported_math_modes.isEmpty() and !impl.supported_math_modes.supports(req_math_mode)) {
+            return .{ .failed = .{
+                .err = Error.PipelineCompileFailed,
+                .kind = .math_mode_mismatch,
+                .reason = "bundle descriptor does not support requested math_mode",
+            } };
+        }
+        const art = bundle.sourceFor(kind) orelse {
+            return .{ .failed = .{
+                .err = Error.UnsupportedOperation,
+                .kind = .preflight_failed,
+                .reason = "KernelBundle has no artifact for active backend",
+            } };
+        };
+        if (art.src.len == 0) {
+            return .{ .failed = .{
+                .err = Error.PipelineCompileFailed,
+                .kind = .preflight_failed,
+                .reason = "KernelBundle artifact for active backend is empty",
+            } };
+        }
+        return .ok;
+    }
+    // 3. `invoke`-only entries MUST explicitly declare support for `req_math_mode` (fail-closed).
+    if (!impl.supported_math_modes.supports(req_math_mode)) {
+        return .{ .failed = .{
+            .err = Error.PipelineCompileFailed,
+            .kind = .math_mode_mismatch,
+            .reason = "invoke-only implementation does not declare support for requested math_mode",
+        } };
+    }
+    return .ok;
 }
 
 /// Single-threaded load-phase registry. Calls to `resolve()` seal the registry against
-/// subsequent registrations and increment `active_tables` to pin plugin lifetime.
+/// subsequent registrations and increment `active_tables` to pin plugin lifetime; freeing
+/// the last `DispatchTable` unseals the registry automatically.
 pub const KernelRegistry = struct {
     allocator: Allocator,
     arena: std.heap.ArenaAllocator,
     impls: std.ArrayListUnmanaged(ImplDescriptor) = .empty,
-    sealed: bool = false,
+    sealed: std.atomic.Value(bool) = .init(false),
     active_tables: std.atomic.Value(usize) = .init(0),
 
     pub fn init(allocator: Allocator) KernelRegistry {
@@ -545,11 +675,11 @@ pub const KernelRegistry = struct {
     }
 
     pub fn isSealed(self: *const KernelRegistry) bool {
-        return self.sealed;
+        return self.sealed.load(.acquire);
     }
 
     pub fn seal(self: *KernelRegistry) void {
-        self.sealed = true;
+        self.sealed.store(true, .release);
     }
 
     pub fn hasLiveTables(self: *const KernelRegistry) bool {
@@ -602,7 +732,7 @@ pub const KernelRegistry = struct {
     /// Fails if the registry is sealed, if required fields/payload/replaces steps are invalid,
     /// or if `(op_id, contract.major, backend, source_group, variant_id)` is already registered.
     pub fn register(self: *KernelRegistry, desc: ImplDescriptor) Error!void {
-        if (self.sealed) return Error.UnsupportedOperation;
+        if (self.isSealed()) return Error.UnsupportedOperation;
         if (desc.op_id.len == 0 or desc.variant_id.len == 0 or desc.source_group.len == 0) {
             return Error.InvalidShape;
         }
@@ -629,32 +759,14 @@ pub const KernelRegistry = struct {
         self.impls.append(self.allocator, owned) catch return Error.OutOfMemory;
     }
 
-    /// Replace or insert an implementation descriptor with the same key (used by `PluginRegistry`
-    /// when a plugin registers with `QS_OP_FLAG_ALLOW_OVERRIDE` during the load phase).
-    pub fn registerOrReplace(self: *KernelRegistry, desc: ImplDescriptor) Error!void {
-        if (self.sealed) return Error.UnsupportedOperation;
-        for (self.impls.items, 0..) |existing, i| {
-            if (existing.backend == desc.backend and
-                existing.contract.major == desc.contract.major and
-                std.mem.eql(u8, existing.op_id, desc.op_id) and
-                std.mem.eql(u8, existing.source_group, desc.source_group) and
-                std.mem.eql(u8, existing.variant_id, desc.variant_id))
-            {
-                self.impls.items[i] = try self.dupeDescriptor(desc);
-                return;
-            }
-        }
-        try self.register(desc);
-    }
-
-    /// Remove descriptors by `op_id` and `source_group` during unsealed load phase.
-    /// Refuses removal if sealed or any `DispatchTable` is live.
-    pub fn removeByGroup(self: *KernelRegistry, op_id: []const u8, source_group: []const u8) Error!void {
-        if (self.sealed or self.hasLiveTables()) return Error.UnsupportedOperation;
+    /// Remove all entries created by `PluginRegistry.registerOp*` for `op_id` across ALL backends.
+    /// Ensures overriding or unregistering a plugin op leaves zero stale entries with freed userdata.
+    pub fn removePluginOp(self: *KernelRegistry, op_id: []const u8) Error!void {
+        if (self.isSealed() or self.hasLiveTables()) return Error.UnsupportedOperation;
         var i: usize = 0;
         while (i < self.impls.items.len) {
             const it = self.impls.items[i];
-            if (std.mem.eql(u8, it.op_id, op_id) and std.mem.eql(u8, it.source_group, source_group)) {
+            if (it.from_plugin_op and std.mem.eql(u8, it.op_id, op_id)) {
                 _ = self.impls.swapRemove(i);
             } else {
                 i += 1;
@@ -675,23 +787,78 @@ pub const KernelRegistry = struct {
         }
     }
 
-    fn implSupportsMathMode(impl: ImplDescriptor, mode: types.MathMode) bool {
-        if (impl.bundle) |b| {
-            if (b.math_mode != mode) return false;
-            if (!impl.supported_math_modes.isEmpty() and !impl.supported_math_modes.supports(mode)) return false;
-            return true;
+    /// Purge every plugin-registered or dynamically-loaded entry across all ops and backends.
+    /// Refuses while any `DispatchTable` is live.
+    pub fn removeAllPluginEntries(self: *KernelRegistry) Error!void {
+        if (self.hasLiveTables()) return Error.UnsupportedOperation;
+        var i: usize = 0;
+        while (i < self.impls.items.len) {
+            const it = self.impls.items[i];
+            if (it.from_plugin_op or it.owner_handle != null) {
+                _ = self.impls.swapRemove(i);
+            } else {
+                i += 1;
+            }
         }
-        // `invoke`-only entries MUST explicitly declare supported math modes (fail-closed).
-        return impl.supported_math_modes.supports(mode);
     }
 
-    fn hasRegisteredAtomic(self: *const KernelRegistry, op_id: []const u8, major: u16, backend: BackendKind) bool {
+    fn hasMatchingAtomic(self: *const KernelRegistry, op_id: []const u8, major: u16, target: DeviceTarget) bool {
         for (self.impls.items) |impl| {
-            if (impl.backend == backend and impl.contract.major == major and std.mem.eql(u8, impl.op_id, op_id)) {
+            if (impl.backend == target.backend and
+                impl.contract.major == major and
+                std.mem.eql(u8, impl.op_id, op_id) and
+                impl.device_match.evaluate(target) != null)
+            {
                 return true;
             }
         }
         return false;
+    }
+
+    fn validateFusedSteps(
+        self: *const KernelRegistry,
+        rep: FusedPatternSpec,
+        requirements: []const OpRequirement,
+        target: DeviceTarget,
+    ) ?[]const u8 {
+        var prev_req_idx: ?usize = null;
+        for (rep.steps) |step| {
+            var saw_any_for_op = false;
+            var saw_matching_major = false;
+            var found_in_order: ?usize = null;
+
+            for (requirements, 0..) |other_req, r_idx| {
+                if (!std.mem.eql(u8, other_req.op_id, step.op_id)) continue;
+                saw_any_for_op = true;
+                if (other_req.contract.major != step.contract_major) continue;
+                saw_matching_major = true;
+                if (prev_req_idx == null or r_idx > prev_req_idx.?) {
+                    found_in_order = r_idx;
+                    break;
+                }
+            }
+
+            if (saw_any_for_op) {
+                if (!saw_matching_major) return step.op_id;
+                const matched_idx = found_in_order orelse return step.op_id;
+                if (!self.hasMatchingAtomic(step.op_id, step.contract_major, target)) {
+                    return step.op_id;
+                }
+                prev_req_idx = matched_idx;
+            } else {
+                if (!self.hasMatchingAtomic(step.op_id, step.contract_major, target)) {
+                    return step.op_id;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn findAbEvidence(verdicts: []const AbVerdict, impl: ImplDescriptor, target: DeviceTarget) ?[]const u8 {
+        for (verdicts) |v| {
+            if (v.provesWinFor(impl, target)) return v.evidence_ref;
+        }
+        return null;
     }
 
     /// Resolve all required operations once at load time into a read-only `DispatchTable`.
@@ -700,7 +867,7 @@ pub const KernelRegistry = struct {
         self: *KernelRegistry,
         allocator: Allocator,
         target: DeviceTarget,
-        recipe_overrides: []const RecipeOverride,
+        policy: RecipePolicy,
         requirements: []const OpRequirement,
         out_diag: ?*ResolveDiagnostic,
     ) Error!DispatchTable {
@@ -708,16 +875,16 @@ pub const KernelRegistry = struct {
         errdefer allocator.free(entries);
         @memset(entries, null);
 
+        var cands: std.ArrayListUnmanaged(RankedCandidate) = .empty;
+        defer cands.deinit(allocator);
+
         for (requirements, 0..) |req, idx| {
-            var best_idx: ?usize = null;
-            var best_rank: CandidateRank = undefined;
-            var runner_up_idx: ?usize = null;
-            var tied_idx: ?usize = null;
+            cands.clearRetainingCapacity();
 
             var vetoed_count: u32 = 0;
             var saw_major_mismatch = false;
             var saw_minor_unsatisfied = false;
-            var saw_math_mode_mismatch = false;
+            var has_incumbent = false;
 
             for (self.impls.items, 0..) |impl, i| {
                 if (impl.backend != target.backend) continue;
@@ -733,77 +900,53 @@ pub const KernelRegistry = struct {
                     saw_minor_unsatisfied = true;
                     continue;
                 }
-                if (!implSupportsMathMode(impl, req.math_mode)) {
-                    saw_math_mode_mismatch = true;
-                    continue;
-                }
                 if (!req.resource_gate.allows(impl.resources)) {
                     vetoed_count += 1;
                     continue;
                 }
 
                 var pinned: u1 = 0;
-                for (recipe_overrides) |ov| {
+                for (policy.overrides) |ov| {
                     if (ov.matchesImpl(impl)) {
                         pinned = 1;
                         break;
                     }
                 }
-                const rank: CandidateRank = .{
-                    .recipe_pin = pinned,
-                    .match = impl.device_match,
-                    .spec = spec,
-                    .priority = impl.priority,
-                    .minor = impl.contract.minor,
-                };
+                const ev = findAbEvidence(policy.ab_verdicts, impl, target);
+                if (impl.is_incumbent) has_incumbent = true;
 
-                if (best_idx == null) {
-                    best_idx = i;
-                    best_rank = rank;
-                    tied_idx = null;
-                } else {
-                    switch (CandidateRank.cmp(rank, best_rank)) {
-                        .gt => {
-                            runner_up_idx = best_idx;
-                            best_idx = i;
-                            best_rank = rank;
-                            tied_idx = null;
-                        },
-                        .eq => {
-                            tied_idx = i;
-                        },
-                        .lt => {
-                            if (runner_up_idx == null) runner_up_idx = i;
-                        },
+                cands.append(allocator, .{
+                    .impl_idx = i,
+                    .spec = spec,
+                    .rank = .{
+                        .recipe_pin = pinned,
+                        .match = impl.device_match,
+                        .priority = impl.priority,
+                        .minor = impl.contract.minor,
+                    },
+                    .ab_evidence_ref = ev,
+                }) catch return Error.OutOfMemory;
+            }
+
+            // Replace-only-after-A/B (#223): when an incumbent exists for (op_id, target),
+            // withhold non-incumbent challengers lacking a recorded `.at_least_as_fast` verdict
+            // (unless explicitly recipe-pinned for A/B qualification).
+            if (has_incumbent) {
+                var w: usize = 0;
+                for (cands.items) |cand| {
+                    const impl = self.impls.items[cand.impl_idx];
+                    if (impl.is_incumbent or cand.rank.recipe_pin == 1 or cand.ab_evidence_ref != null) {
+                        cands.items[w] = cand;
+                        w += 1;
                     }
                 }
+                cands.items.len = w;
             }
 
-            if (tied_idx) |ti| {
-                const a = self.impls.items[best_idx.?];
-                const b = self.impls.items[ti];
-                if (out_diag) |d| {
-                    d.* = .{
-                        .kind = .ambiguous_tie,
-                        .op_id = req.op_id,
-                        .contract = req.contract,
-                        .backend = target.backend,
-                        .gpu_family = target.gpu_family,
-                        .first_group = a.source_group,
-                        .first_variant = a.variant_id,
-                        .second_group = b.source_group,
-                        .second_variant = b.variant_id,
-                    };
-                }
-                return Error.UnsupportedOperation;
-            }
-
-            const winner_i = best_idx orelse {
+            if (cands.items.len == 0) {
                 if (!req.required) continue;
                 const kind: ResolveFailureKind = if (vetoed_count > 0)
                     .all_candidates_vetoed_by_resources
-                else if (saw_math_mode_mismatch)
-                    .math_mode_mismatch
                 else if (saw_minor_unsatisfied)
                     .contract_minor_unsatisfied
                 else if (saw_major_mismatch)
@@ -820,50 +963,149 @@ pub const KernelRegistry = struct {
                         .vetoed_count = vetoed_count,
                     };
                 }
-                return if (kind == .math_mode_mismatch) Error.PipelineCompileFailed else Error.UnsupportedOperation;
-            };
-
-            const winner = self.impls.items[winner_i];
-
-            // Preflight bundle artifact & math_mode.
-            if (winner.bundle) |bundle| {
-                preflightBundle(bundle, target.backend, req.math_mode) catch |err| {
-                    if (out_diag) |d| {
-                        d.* = .{
-                            .kind = .preflight_failed,
-                            .op_id = req.op_id,
-                            .contract = req.contract,
-                            .backend = target.backend,
-                            .gpu_family = target.gpu_family,
-                            .first_group = winner.source_group,
-                            .first_variant = winner.variant_id,
-                        };
-                    }
-                    return err;
-                };
+                return Error.UnsupportedOperation;
             }
 
-            // Link #229 SlotDecl/HookDecl legality check if provided.
-            if (winner.fusion_legality_fn) |legality_fn| {
-                if (!legality_fn(req.math_mode)) {
-                    if (out_diag) |d| {
-                        d.* = .{
-                            .kind = .fusion_declaration_mismatch,
-                            .op_id = req.op_id,
-                            .contract = req.contract,
-                            .backend = target.backend,
-                            .gpu_family = target.gpu_family,
-                            .first_group = winner.source_group,
-                            .first_variant = winner.variant_id,
-                        };
+            // Registration-order-invariant Condorcet winner selection: a candidate wins ONLY if
+            // it strictly beats EVERY other eligible candidate under `(pin, subsumption, prio, minor)`.
+            var winner_pos: ?usize = null;
+            for (cands.items, 0..) |cand_a, a_pos| {
+                var beats_all = true;
+                for (cands.items, 0..) |cand_b, b_pos| {
+                    if (a_pos == b_pos) continue;
+                    if (CandidateRank.cmp(cand_a.rank, cand_b.rank) != .gt) {
+                        beats_all = false;
+                        break;
                     }
-                    return Error.UnsupportedOperation;
+                }
+                if (beats_all) {
+                    winner_pos = a_pos;
+                    break;
                 }
             }
 
-            // Validate fused `replaces` rounding vs math_mode and step contract majors.
+            const w_pos = winner_pos orelse {
+                // Find two distinct maximal (or conflicting) candidates for diagnostic reporting.
+                var first_c: usize = 0;
+                var second_c: usize = 1;
+                var found_first = false;
+                for (cands.items, 0..) |cand_a, a_pos| {
+                    var beaten = false;
+                    for (cands.items, 0..) |cand_b, b_pos| {
+                        if (a_pos == b_pos) continue;
+                        if (CandidateRank.cmp(cand_b.rank, cand_a.rank) == .gt) {
+                            beaten = true;
+                            break;
+                        }
+                    }
+                    if (!beaten) {
+                        if (!found_first) {
+                            first_c = a_pos;
+                            found_first = true;
+                        } else {
+                            second_c = a_pos;
+                            break;
+                        }
+                    }
+                }
+                const a = self.impls.items[cands.items[first_c].impl_idx];
+                const b = self.impls.items[cands.items[second_c].impl_idx];
+                if (out_diag) |d| {
+                    d.* = .{
+                        .kind = .ambiguous_tie,
+                        .op_id = req.op_id,
+                        .contract = req.contract,
+                        .backend = target.backend,
+                        .gpu_family = target.gpu_family,
+                        .first_group = a.source_group,
+                        .first_variant = a.variant_id,
+                        .second_group = b.source_group,
+                        .second_variant = b.variant_id,
+                        .reason = "no unique top candidate (ambiguous tie or incomparable matches)",
+                    };
+                }
+                return Error.UnsupportedOperation;
+            };
+
+            // True runner-up: highest-ranked candidate among all eligible losers (`pos != w_pos`).
+            var runner_up_impl_idx: ?usize = null;
+            if (cands.items.len > 1) {
+                var ru_pos: ?usize = null;
+                for (cands.items, 0..) |cand_a, a_pos| {
+                    if (a_pos == w_pos) continue;
+                    var beaten_by_loser = false;
+                    for (cands.items, 0..) |cand_b, b_pos| {
+                        if (b_pos == w_pos or b_pos == a_pos) continue;
+                        if (CandidateRank.cmp(cand_b.rank, cand_a.rank) == .gt) {
+                            beaten_by_loser = true;
+                            break;
+                        }
+                    }
+                    if (!beaten_by_loser) {
+                        ru_pos = a_pos;
+                        break;
+                    }
+                }
+                if (ru_pos) |rp| runner_up_impl_idx = cands.items[rp].impl_idx;
+            }
+
+            const w_cand = cands.items[w_pos];
+            const winner = self.impls.items[w_cand.impl_idx];
+
+            // Preflight winning candidate (built math_mode + KernelBundle artifact).
+            // Required ops fail loudly; optional ops fall back cleanly to null.
+            switch (preflightImpl(winner, target.backend, req.math_mode)) {
+                .ok => {},
+                .failed => |f| {
+                    if (!req.required) continue;
+                    if (out_diag) |d| {
+                        d.* = .{
+                            .kind = f.kind,
+                            .op_id = req.op_id,
+                            .contract = req.contract,
+                            .backend = target.backend,
+                            .gpu_family = target.gpu_family,
+                            .first_group = winner.source_group,
+                            .first_variant = winner.variant_id,
+                            .reason = f.reason,
+                        };
+                    }
+                    return f.err;
+                },
+            }
+
+            // Link #229 SlotDecl/HookDecl/LoaderDecl structured legality check if provided.
+            if (winner.fusion_legality_fn) |legality_fn| {
+                switch (legality_fn(.{
+                    .math_mode = req.math_mode,
+                    .math_order = req.math_order,
+                    .aligned_to_block = req.aligned_to_block,
+                    .target = target,
+                })) {
+                    .ok => {},
+                    .rejected => |reason| {
+                        if (!req.required) continue;
+                        if (out_diag) |d| {
+                            d.* = .{
+                                .kind = .fusion_declaration_mismatch,
+                                .op_id = req.op_id,
+                                .contract = req.contract,
+                                .backend = target.backend,
+                                .gpu_family = target.gpu_family,
+                                .first_group = winner.source_group,
+                                .first_variant = winner.variant_id,
+                                .reason = reason,
+                            };
+                        }
+                        return Error.UnsupportedOperation;
+                    },
+                }
+            }
+
+            // Validate fused `replaces` rounding vs math_mode, device-matching atomics, and step order.
             if (winner.replaces) |rep| {
                 if (req.math_mode == .precise and rep.intermediate_rounding == .elided_fp32) {
+                    if (!req.required) continue;
                     if (out_diag) |d| {
                         d.* = .{
                             .kind = .fused_rounding_incompatible,
@@ -873,69 +1115,64 @@ pub const KernelRegistry = struct {
                             .gpu_family = target.gpu_family,
                             .first_group = winner.source_group,
                             .first_variant = winner.variant_id,
+                            .reason = "elided_fp32 intermediate rounding is forbidden in precise mode",
                         };
                     }
                     return Error.PipelineCompileFailed;
                 }
-                for (rep.steps) |step| {
-                    var matched_req = false;
-                    var saw_req_wrong_major = false;
-                    for (requirements) |other_req| {
-                        if (std.mem.eql(u8, other_req.op_id, step.op_id)) {
-                            if (other_req.contract.major == step.contract_major) {
-                                matched_req = true;
-                            } else {
-                                saw_req_wrong_major = true;
-                            }
-                        }
+                if (self.validateFusedSteps(rep, requirements, target)) |bad_step_op| {
+                    if (!req.required) continue;
+                    if (out_diag) |d| {
+                        d.* = .{
+                            .kind = .fused_replaces_mismatch,
+                            .op_id = req.op_id,
+                            .contract = req.contract,
+                            .backend = target.backend,
+                            .gpu_family = target.gpu_family,
+                            .first_group = winner.source_group,
+                            .first_variant = winner.variant_id,
+                            .second_group = bad_step_op,
+                            .reason = "fused replaces step missing device-matching atomic, major mismatch, or wrong step order",
+                        };
                     }
-                    if (saw_req_wrong_major or (!matched_req and !self.hasRegisteredAtomic(step.op_id, step.contract_major, target.backend))) {
-                        if (out_diag) |d| {
-                            d.* = .{
-                                .kind = .fused_replaces_mismatch,
-                                .op_id = req.op_id,
-                                .contract = req.contract,
-                                .backend = target.backend,
-                                .gpu_family = target.gpu_family,
-                                .first_group = winner.source_group,
-                                .first_variant = winner.variant_id,
-                                .second_group = step.op_id,
-                            };
-                        }
-                        return Error.UnsupportedOperation;
-                    }
+                    return Error.UnsupportedOperation;
                 }
             }
 
             entries[idx] = .{
                 .handle = @intCast(idx),
                 .impl = winner,
-                .specificity = best_rank.spec,
-                .recipe_pinned = best_rank.recipe_pin == 1,
-                .overridden_group = if (runner_up_idx) |ri| self.impls.items[ri].source_group else null,
-                .overridden_variant = if (runner_up_idx) |ri| self.impls.items[ri].variant_id else null,
+                .specificity = w_cand.spec,
+                .recipe_pinned = w_cand.rank.recipe_pin == 1,
+                .ab_evidence_ref = if (has_incumbent and !winner.is_incumbent) w_cand.ab_evidence_ref else null,
+                .overridden_group = if (runner_up_impl_idx) |ri| self.impls.items[ri].source_group else null,
+                .overridden_variant = if (runner_up_impl_idx) |ri| self.impls.items[ri].variant_id else null,
             };
         }
 
-        // Second pass: mark atomic entries superseded by an active fused entry in this table.
+        // Second pass: mark atomic entries superseded in order by an active fused entry in this table.
         for (entries) |maybe_fused| {
             const fused = maybe_fused orelse continue;
             const rep = fused.impl.replaces orelse continue;
+            var prev_atomic_idx: ?usize = null;
             for (rep.steps) |step| {
-                for (entries) |*maybe_atomic| {
+                for (entries, 0..) |*maybe_atomic, a_idx| {
+                    if (prev_atomic_idx != null and a_idx <= prev_atomic_idx.?) continue;
                     if (maybe_atomic.*) |*atomic| {
                         if (atomic.handle != fused.handle and
                             atomic.impl.contract.major == step.contract_major and
                             std.mem.eql(u8, atomic.impl.op_id, step.op_id))
                         {
                             atomic.replaced_by = fused.handle;
+                            prev_atomic_idx = a_idx;
+                            break;
                         }
                     }
                 }
             }
         }
 
-        self.sealed = true;
+        self.sealed.store(true, .release);
         _ = self.active_tables.fetchAdd(1, .acq_rel);
         return .{
             .allocator = allocator,
