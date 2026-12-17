@@ -305,6 +305,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "devmatch", .module = devmatch_mod }},
     });
     const qpk_tests = b.addTest(.{
         .name = "quickpack-test",
@@ -516,6 +517,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "devmatch", .module = devmatch_mod }},
     });
     qpk_mod.addAnonymousImport("quickpack_skill", .{
         .root_source_file = b.path("packages/quickpack/skills/quickpack/SKILL.md"),

@@ -22,7 +22,7 @@
 extern "C" {
 #endif
 
-#define QS_DEVICE_ABI_VERSION 1u
+#define QS_DEVICE_ABI_VERSION 2u
 
 /* Probe flags for `qs_device_probe(flags)` */
 #define QS_DEVICE_PROBE_DEFAULT    0u
@@ -79,7 +79,7 @@ typedef struct QsDeviceSummary {
 
 typedef struct QsDeviceMatchResult {
     uint32_t    size;               /* sizeof(QsDeviceMatchResult) */
-    uint32_t    specificity_score;
+    uint32_t    specificity_score;  /* deprecated: always 0; rank via qs_device_select_yaml() */
     uint8_t     matched;            /* 1 if matched, 0 otherwise */
     uint8_t     reserved[7];
     const char* mismatch_reason;    /* static NUL-terminated reason or NULL */
@@ -130,7 +130,9 @@ int qs_device_has_tag(const QsDeviceHandle* handle, const char* tag_ptr, size_t 
 /* Populate a POD summary struct for fast FFI inspection without parsing YAML/JSON. */
 int qs_device_get_summary(const QsDeviceHandle* handle, QsDeviceSummary* out_summary);
 
-/* Match a profile against a recipe YAML (or target-spec YAML).
+/* Match a profile against a single recipe YAML (or target-spec YAML) using exact match on
+ * detected values. `specificity_score` is always 0 (deprecated); to choose among recipes use
+ * qs_device_select_yaml().
  * Returns QS_DEVICE_OK (0) on successful evaluation (check out_result->matched),
  * or a negative QsDeviceStatus code on invalid args / parse error.
  */
@@ -139,6 +141,27 @@ int qs_device_match_yaml(
     const char* recipe_yaml_ptr,
     size_t recipe_yaml_len,
     QsDeviceMatchResult* out_result
+);
+
+/* Seal and select among `n` recipe YAML documents using the exact-match fallback chain.
+ * Each recipe document may declare `fallback: <recipe-name>`.
+ * - On a match: returns QS_DEVICE_OK, sets *out_index to the winning recipe index and
+ *   sets *out_reason to NULL.
+ * - On no match: returns QS_DEVICE_OK, sets *out_index to SIZE_MAX and sets *out_reason to a
+ *   heap-allocated NUL-terminated summary of the detected profile (free with
+ *   qs_device_free_string()).
+ * - On a seal conflict (missing fallback, cycle, child violating parent, ambiguous off-chain
+ *   entries) returns QS_DEVICE_ERR_INVALID_ARG and sets *out_reason (free with
+ *   qs_device_free_string()) naming both conflicting entries.
+ * `out_reason` may be NULL when the caller does not need diagnostics.
+ */
+int qs_device_select_yaml(
+    const QsDeviceHandle* handle,
+    const char* const* recipes,
+    const size_t* recipe_lens,
+    size_t n,
+    size_t* out_index,
+    char** out_reason
 );
 
 /* ── Compile-Time 64-Bit ABI Layout Guards ─────────────────────────────────── */

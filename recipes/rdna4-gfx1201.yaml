@@ -1,14 +1,14 @@
 recipe:
   name: rdna4-gfx1201
   version: 1
-  description: "AMD RDNA 4 (gfx1200/gfx1201) recipe override pulling ROCm/plasm via package adapter"
+  description: "AMD RDNA 4 (gfx1201) recipe override pulling ROCm/plasm via package adapter"
 
 target:
   vendor: amd
   os: linux
   endpoint: rdna4
-  gpu_family: "gfx120*"
-  min_vram_gb: 16
+  gpu_family: gfx1201
+  memory_gb: 16
   required_features:
     - wmma_bf16
 
