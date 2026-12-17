@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const cabi_error = @import("cabi_error");
 
 const Allocator = std.mem.Allocator;
 
@@ -103,7 +104,176 @@ pub const Os = enum(u8) {
     }
 };
 
-pub const Origin = enum { missing, host, metal, catalog, derived, declared, user, project, environment, explicit };
+pub const Origin = enum {
+    missing,
+    host,
+    metal,
+    cuda,
+    kfd,
+    plugin,
+    catalog,
+    derived,
+    declared,
+    user,
+    project,
+    environment,
+    explicit,
+};
+
+pub const SkuTier = enum(u8) {
+    unknown = 0,
+    base = 1,
+    pro = 2,
+    max = 3,
+    ultra = 4,
+
+    pub fn asString(self: SkuTier) []const u8 {
+        return switch (self) {
+            .unknown => "unknown",
+            .base => "base",
+            .pro => "pro",
+            .max => "max",
+            .ultra => "ultra",
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?SkuTier {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(s, "unknown")) return .unknown;
+        if (std.ascii.eqlIgnoreCase(s, "base")) return .base;
+        if (std.ascii.eqlIgnoreCase(s, "pro")) return .pro;
+        if (std.ascii.eqlIgnoreCase(s, "max")) return .max;
+        if (std.ascii.eqlIgnoreCase(s, "ultra")) return .ultra;
+        return null;
+    }
+
+    /// Infer Apple Silicon SKU tier from a marketing chip string (most-specific first).
+    pub fn inferFromChip(chip: []const u8) SkuTier {
+        if (chip.len == 0) return .unknown;
+        if (containsWordIgnoreCase(chip, "ultra")) return .ultra;
+        if (containsWordIgnoreCase(chip, "max")) return .max;
+        if (containsWordIgnoreCase(chip, "pro")) return .pro;
+        if (containsAppleMSeries(chip)) return .base;
+        return .unknown;
+    }
+};
+
+fn isAsciiWordChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch);
+}
+
+fn containsWordIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
+            const left_ok = (i == 0) or !isAsciiWordChar(haystack[i - 1]);
+            const right_ok = (i + needle.len == haystack.len) or !isAsciiWordChar(haystack[i + needle.len]);
+            if (left_ok and right_ok) return true;
+        }
+    }
+    return false;
+}
+
+fn containsAppleMSeries(chip: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < chip.len) : (i += 1) {
+        if (chip[i] == 'M' or chip[i] == 'm') {
+            const left_ok = (i == 0) or !isAsciiWordChar(chip[i - 1]);
+            const next = chip[i + 1];
+            const right_ok = (i + 2 == chip.len) or !isAsciiWordChar(chip[i + 2]);
+            if (left_ok and next >= '1' and next <= '9' and right_ok) return true;
+        }
+    }
+    return false;
+}
+
+pub const ParsedJoinKey = union(enum) {
+    none,
+    metal_registry_id: u64,
+    pci_bus_id: []const u8,
+    drm_render_minor: u32,
+    ordinal: u32,
+};
+
+pub fn parseJoinKey(raw: []const u8) ParsedJoinKey {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return .none;
+    if (std.mem.startsWith(u8, s, "metal:")) {
+        var hex = s["metal:".len..];
+        if (std.mem.startsWith(u8, hex, "0x") or std.mem.startsWith(u8, hex, "0X")) {
+            hex = hex[2..];
+        }
+        const id = std.fmt.parseInt(u64, hex, 16) catch return .none;
+        return .{ .metal_registry_id = id };
+    }
+    if (std.mem.startsWith(u8, s, "pci:")) {
+        const bus = s["pci:".len..];
+        if (bus.len == 0) return .none;
+        return .{ .pci_bus_id = bus };
+    }
+    if (std.mem.startsWith(u8, s, "drm_render:")) {
+        const minor = std.fmt.parseInt(u32, s["drm_render:".len..], 10) catch return .none;
+        return .{ .drm_render_minor = minor };
+    }
+    if (std.mem.startsWith(u8, s, "ordinal:")) {
+        const ord = std.fmt.parseInt(u32, s["ordinal:".len..], 10) catch return .none;
+        return .{ .ordinal = ord };
+    }
+    return .none;
+}
+
+pub const FeatureError = error{
+    UnverifiedHardwareFeature,
+    OutOfMemory,
+};
+
+/// Shared tag for the single `quickdevice` `cabi_error.Slot` thread-local diagnostic buffer.
+pub const ErrorSlotTag = struct {};
+pub const Err = cabi_error.Slot(ErrorSlotTag, 1024);
+
+pub fn clearLastError() void {
+    Err.clear();
+}
+
+pub fn setLastError(comptime fmt: []const u8, args: anytype) void {
+    Err.setFmt(fmt, args);
+}
+
+pub fn getLastError() []const u8 {
+    return Err.get();
+}
+
+pub fn getLastErrorZ() [*:0]const u8 {
+    return Err.getCString();
+}
+
+/// Returns true for NAX capability features (`nax`, `nax_*`).
+pub fn isNaxFeature(feature: []const u8) bool {
+    const s = std.mem.trim(u8, feature, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(s, "nax")) return true;
+    return s.len >= 4 and std.ascii.eqlIgnoreCase(s[0..4], "nax_");
+}
+
+/// Returns true for hardware-gated Apple/Metal4 features that only the live Metal probe
+/// (or a validated standalone declared replay fixture) may carry (#296 D09 single owner).
+pub fn isHardwareGatedFeature(feature: []const u8) bool {
+    const s = std.mem.trim(u8, feature, " \t\r\n");
+    return isNaxFeature(s) or std.ascii.eqlIgnoreCase(s, "metal4");
+}
+
+/// Returns true for hardware-gated endpoints (`metal4`) using the same single-owner rule.
+pub fn isHardwareGatedEndpoint(endpoint: []const u8) bool {
+    const s = std.mem.trim(u8, endpoint, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(s, "metal4");
+}
+
+/// Extracts the numeric Apple GPU family from `"apple<N>"` (e.g. `"apple10"` -> `10`), or `0`.
+pub fn appleFamilyNumber(gpu_family: []const u8) u32 {
+    const s = std.mem.trim(u8, gpu_family, " \t\r\n");
+    if (s.len <= 5 or !std.ascii.eqlIgnoreCase(s[0..5], "apple")) return 0;
+    return std.fmt.parseInt(u32, s[5..], 10) catch 0;
+}
 
 pub const Provenance = struct {
     name: Origin = .missing,
@@ -113,13 +283,26 @@ pub const Provenance = struct {
     arch: Origin = .missing,
     os: Origin = .missing,
     gpu_family: Origin = .missing,
+    gpu_arch: Origin = .missing,
+    sku_tier: Origin = .missing,
+    is_virtual: Origin = .missing,
     gpu_cores: Origin = .missing,
     cpu_cores: Origin = .missing,
     vram_gb: Origin = .missing,
+    max_buffer_bytes: Origin = .missing,
+    recommended_working_set_bytes: Origin = .missing,
     unified_memory: Origin = .missing,
     memory_bandwidth_gbs: Origin = .missing,
     shared_mem_kb: Origin = .missing,
+    shared_mem_per_block_bytes: Origin = .missing,
     max_threads_per_group: Origin = .missing,
+    wave_size: Origin = .missing,
+    page_size: Origin = .missing,
+    api_version: Origin = .missing,
+    compute_capability_major: Origin = .missing,
+    compute_capability_minor: Origin = .missing,
+    compile_target: Origin = .missing,
+    device_join_key: Origin = .missing,
     driver_version: Origin = .missing,
     runtime_abi: Origin = .missing,
     os_version: Origin = .missing,
@@ -199,7 +382,8 @@ pub fn cloneKvList(allocator: Allocator, list: []const KeyValue) ![]const KeyVal
 pub const DeviceProfile = struct {
     schema_version: u32 = CURRENT_SCHEMA_VERSION,
     provenance: Provenance = .{},
-    source: Origin = .declared,
+    source: Origin = .missing,
+    standalone_declared_load: bool = false,
     runtime_abi: []const u8 = "",
     name: []const u8 = "",
     device_id: []const u8 = "",
@@ -208,15 +392,28 @@ pub const DeviceProfile = struct {
     arch: Arch = .unknown,
     os: Os = .unknown,
     gpu_family: []const u8 = "",
+    gpu_arch: []const u8 = "",
+    sku_tier: SkuTier = .unknown,
+    is_virtual: bool = false,
     endpoints_origins: std.ArrayListUnmanaged(Origin) = .empty,
     endpoints: []const []const u8 = &.{},
     gpu_cores: u32 = 0,
     cpu_cores: u32 = 0,
     vram_gb: u32 = 0,
+    max_buffer_bytes: u64 = 0,
+    recommended_working_set_bytes: u64 = 0,
     unified_memory: bool = false,
     memory_bandwidth_gbs: u32 = 0,
     shared_mem_kb: u32 = 0,
+    shared_mem_per_block_bytes: u32 = 0,
     max_threads_per_group: u32 = 0,
+    wave_size: u32 = 0,
+    page_size: u32 = 0,
+    api_version: u32 = 0,
+    compute_capability_major: u16 = 0,
+    compute_capability_minor: u16 = 0,
+    compile_target: []const u8 = "",
+    device_join_key: []const u8 = "",
     driver_version: []const u8 = "",
     os_version: []const u8 = "",
     features_origins: std.ArrayListUnmanaged(Origin) = .empty,
@@ -231,6 +428,9 @@ pub const DeviceProfile = struct {
         freeStr(allocator, self.device_id);
         freeStr(allocator, self.chip);
         freeStr(allocator, self.gpu_family);
+        freeStr(allocator, self.gpu_arch);
+        freeStr(allocator, self.compile_target);
+        freeStr(allocator, self.device_join_key);
         self.endpoints_origins.deinit(allocator);
         freeStrList(allocator, self.endpoints);
         freeStr(allocator, self.driver_version);
@@ -251,13 +451,23 @@ pub const DeviceProfile = struct {
             .vendor = self.vendor,
             .arch = self.arch,
             .os = self.os,
+            .sku_tier = self.sku_tier,
+            .is_virtual = self.is_virtual,
             .gpu_cores = self.gpu_cores,
             .cpu_cores = self.cpu_cores,
             .vram_gb = self.vram_gb,
+            .max_buffer_bytes = self.max_buffer_bytes,
+            .recommended_working_set_bytes = self.recommended_working_set_bytes,
             .unified_memory = self.unified_memory,
             .memory_bandwidth_gbs = self.memory_bandwidth_gbs,
             .shared_mem_kb = self.shared_mem_kb,
+            .shared_mem_per_block_bytes = self.shared_mem_per_block_bytes,
             .max_threads_per_group = self.max_threads_per_group,
+            .wave_size = self.wave_size,
+            .page_size = self.page_size,
+            .api_version = self.api_version,
+            .compute_capability_major = self.compute_capability_major,
+            .compute_capability_minor = self.compute_capability_minor,
         };
         errdefer copy.deinit(allocator);
 
@@ -266,6 +476,9 @@ pub const DeviceProfile = struct {
         copy.device_id = try dupStr(allocator, self.device_id);
         copy.chip = try dupStr(allocator, self.chip);
         copy.gpu_family = try dupStr(allocator, self.gpu_family);
+        copy.gpu_arch = try dupStr(allocator, self.gpu_arch);
+        copy.compile_target = try dupStr(allocator, self.compile_target);
+        copy.device_join_key = try dupStr(allocator, self.device_join_key);
         try copy.endpoints_origins.appendSlice(allocator, self.endpoints_origins.items);
         copy.endpoints = try cloneStrList(allocator, self.endpoints);
         copy.driver_version = try dupStr(allocator, self.driver_version);
@@ -276,6 +489,30 @@ pub const DeviceProfile = struct {
         copy.tags = try cloneStrList(allocator, self.tags);
         copy.overrides = try cloneKvList(allocator, self.overrides);
         return copy;
+    }
+
+    pub fn apiMajor(self: *const DeviceProfile) u16 {
+        return @intCast(self.api_version >> 16);
+    }
+
+    pub fn apiMinor(self: *const DeviceProfile) u16 {
+        return @intCast(self.api_version & 0xffff);
+    }
+
+    pub fn effectiveSharedMemPerBlockBytes(self: *const DeviceProfile) u32 {
+        if (self.shared_mem_per_block_bytes > 0) return self.shared_mem_per_block_bytes;
+        return self.shared_mem_kb *| 1024;
+    }
+
+    pub fn effectivePageSize(self: *const DeviceProfile) usize {
+        if (self.page_size >= 4096 and std.math.isPowerOfTwo(self.page_size)) {
+            return self.page_size;
+        }
+        return std.heap.pageSize();
+    }
+
+    pub fn parsedJoinKey(self: *const DeviceProfile) ParsedJoinKey {
+        return parseJoinKey(self.device_join_key);
     }
 
     pub fn hasEndpoint(self: *const DeviceProfile, endpoint: []const u8) bool {
@@ -292,6 +529,135 @@ pub const DeviceProfile = struct {
             if (std.ascii.eqlIgnoreCase(feat, feature)) return true;
         }
         return false;
+    }
+
+    /// Returns true if no identity, vendor, family, endpoint, or feature has been populated yet.
+    pub fn isEmptyBaseline(self: *const DeviceProfile) bool {
+        return self.device_id.len == 0 and self.chip.len == 0 and self.name.len == 0 and
+            self.vendor == .unknown and self.gpu_family.len == 0 and
+            self.endpoints.len == 0 and self.features.len == 0;
+    }
+
+    /// Enables standalone declared-file loading ONLY when this profile is an empty baseline.
+    /// Any attempt to enable standalone mode on an already-probed/populated profile is ignored.
+    pub fn beginStandaloneDeclared(self: *DeviceProfile) bool {
+        if (!self.isEmptyBaseline()) return false;
+        self.standalone_declared_load = true;
+        self.source = .declared;
+        return true;
+    }
+
+    /// Finalizes standalone declared-file loading: disables standalone mode, resets default source
+    /// to `.missing` (fail-closed), and validates Rule C hardware feature consistency.
+    pub fn finishStandaloneDeclared(self: *DeviceProfile) error{UnverifiedHardwareFeature}!void {
+        self.standalone_declared_load = false;
+        self.source = .missing;
+        try self.validateDeclaredHardwareFeatures();
+    }
+
+    pub fn observedFeatureOrigin(self: *const DeviceProfile, feature: []const u8) ?Origin {
+        if (feature.len == 0) return null;
+        for (self.features, 0..) |feat, idx| {
+            if (!std.ascii.eqlIgnoreCase(feat, feature)) continue;
+            if (idx >= self.features_origins.items.len) return null;
+            const orig = self.features_origins.items[idx];
+            return switch (orig) {
+                .metal, .cuda, .kfd => orig,
+                else => null,
+            };
+        }
+        return null;
+    }
+
+    pub fn observedEndpointOrigin(self: *const DeviceProfile, endpoint: []const u8) ?Origin {
+        if (endpoint.len == 0) return null;
+        for (self.endpoints, 0..) |ep, idx| {
+            if (!std.ascii.eqlIgnoreCase(ep, endpoint)) continue;
+            if (idx >= self.endpoints_origins.items.len) return null;
+            const orig = self.endpoints_origins.items[idx];
+            return switch (orig) {
+                .metal, .cuda, .kfd => orig,
+                else => null,
+            };
+        }
+        return null;
+    }
+
+    /// Returns true ONLY when `feature` is present AND backed by a live hardware observation
+    /// (`.metal`, `.cuda`, or `.kfd`) — never `.declared`, `.catalog`, `.plugin`, or overlays.
+    /// Runtime execution gates (e.g. NAX kernel dispatch) MUST use this predicate (#296 D09).
+    pub fn hasObservedFeature(self: *const DeviceProfile, feature: []const u8) bool {
+        return self.observedFeatureOrigin(feature) != null;
+    }
+
+    /// True ONLY when NAX was hardware-observed by the live Metal probe on Apple10+ with Metal 4.
+    pub fn supportsNaxObserved(self: *const DeviceProfile) bool {
+        return self.vendor == .apple and
+            appleFamilyNumber(self.gpu_family) >= 10 and
+            self.apiMajor() >= 4 and
+            self.hasObservedFeature("metal4") and
+            (self.hasObservedFeature("nax_bf16") or self.hasObservedFeature("nax_int8"));
+    }
+
+    /// Validates that any `nax_*` or `metal4` claim on a standalone declared profile is
+    /// internally consistent (Apple vendor, family >= 10, and `metal4` present for `nax_*`).
+    pub fn validateDeclaredHardwareFeatures(self: *const DeviceProfile) error{UnverifiedHardwareFeature}!void {
+        var has_nax = false;
+        var has_metal4 = false;
+        for (self.features) |item| {
+            if (isNaxFeature(item)) has_nax = true;
+            if (std.ascii.eqlIgnoreCase(item, "metal4")) has_metal4 = true;
+        }
+        if ((has_metal4 or self.hasEndpoint("metal4")) and self.vendor != .apple) {
+            setLastError("unverified hardware feature 'metal4' requires vendor apple", .{});
+            return error.UnverifiedHardwareFeature;
+        }
+        if (has_nax) {
+            if (self.vendor != .apple or appleFamilyNumber(self.gpu_family) < 10 or !has_metal4) {
+                setLastError("unverified hardware feature 'nax_*' requires vendor apple, apple10+, and metal4", .{});
+                return error.UnverifiedHardwareFeature;
+            }
+        }
+    }
+
+    fn checkFeatureOriginAllowed(self: *const DeviceProfile, trimmed: []const u8) error{UnverifiedHardwareFeature}!void {
+        if (!isHardwareGatedFeature(trimmed)) return;
+        if (self.observedFeatureOrigin(trimmed) != null) return;
+        if (self.source == .metal) {
+            if (std.ascii.eqlIgnoreCase(trimmed, "metal4")) {
+                if (self.vendor != .apple or self.apiMajor() < 4) {
+                    setLastError("unverified hardware feature '{s}' requires Apple Metal 4+", .{trimmed});
+                    return error.UnverifiedHardwareFeature;
+                }
+                return;
+            }
+            // Rule B: live Metal probe may add nax_* ONLY on Apple10+ with observed Metal 4.
+            if (self.vendor != .apple or appleFamilyNumber(self.gpu_family) < 10 or
+                self.apiMajor() < 4 or !self.hasObservedFeature("metal4"))
+            {
+                setLastError("unverified hardware feature '{s}' requires Apple10+ with observed Metal 4", .{trimmed});
+                return error.UnverifiedHardwareFeature;
+            }
+            return;
+        }
+        if (self.standalone_declared_load and self.source == .declared) return;
+        setLastError("unverified hardware feature '{s}' refused from origin '{s}'", .{ trimmed, @tagName(self.source) });
+        return error.UnverifiedHardwareFeature;
+    }
+
+    fn checkEndpointOriginAllowed(self: *const DeviceProfile, trimmed: []const u8) error{UnverifiedHardwareFeature}!void {
+        if (!isHardwareGatedEndpoint(trimmed)) return;
+        if (self.observedEndpointOrigin(trimmed) != null) return;
+        if (self.source == .metal) {
+            if (self.vendor != .apple or self.apiMajor() < 4) {
+                setLastError("unverified hardware endpoint '{s}' requires Apple Metal 4+", .{trimmed});
+                return error.UnverifiedHardwareFeature;
+            }
+            return;
+        }
+        if (self.standalone_declared_load and self.source == .declared) return;
+        setLastError("unverified hardware endpoint '{s}' refused from origin '{s}'", .{ trimmed, @tagName(self.source) });
+        return error.UnverifiedHardwareFeature;
     }
 
     pub fn hasTag(self: *const DeviceProfile, tag: []const u8) bool {
@@ -337,6 +703,27 @@ pub const DeviceProfile = struct {
         self.provenance.gpu_family = self.source;
     }
 
+    pub fn setGpuArch(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
+        const dup = try dupStr(allocator, val);
+        freeStr(allocator, self.gpu_arch);
+        self.gpu_arch = dup;
+        self.provenance.gpu_arch = self.source;
+    }
+
+    pub fn setCompileTarget(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
+        const dup = try dupStr(allocator, val);
+        freeStr(allocator, self.compile_target);
+        self.compile_target = dup;
+        self.provenance.compile_target = self.source;
+    }
+
+    pub fn setDeviceJoinKey(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
+        const dup = try dupStr(allocator, val);
+        freeStr(allocator, self.device_join_key);
+        self.device_join_key = dup;
+        self.provenance.device_join_key = self.source;
+    }
+
     pub fn setDriverVersion(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
         const dup = try dupStr(allocator, val);
         freeStr(allocator, self.driver_version);
@@ -351,18 +738,22 @@ pub const DeviceProfile = struct {
         self.provenance.os_version = self.source;
     }
 
-    pub fn addEndpoint(self: *DeviceProfile, allocator: Allocator, endpoint: []const u8) !void {
+    pub fn addEndpoint(self: *DeviceProfile, allocator: Allocator, endpoint: []const u8) FeatureError!void {
         const trimmed = std.mem.trim(u8, endpoint, " \t\r\n");
-        if (trimmed.len == 0 or self.hasEndpoint(trimmed)) return;
+        if (trimmed.len == 0) return;
+        try self.checkEndpointOriginAllowed(trimmed);
+        if (self.hasEndpoint(trimmed)) return;
         try self.endpoints_origins.ensureTotalCapacity(allocator, self.endpoints.len + 1);
         while (self.endpoints_origins.items.len < self.endpoints.len) self.endpoints_origins.appendAssumeCapacity(.missing);
         self.endpoints = try appendStrItem(allocator, self.endpoints, trimmed);
         self.endpoints_origins.appendAssumeCapacity(self.source);
     }
 
-    pub fn addFeature(self: *DeviceProfile, allocator: Allocator, feature: []const u8) !void {
+    pub fn addFeature(self: *DeviceProfile, allocator: Allocator, feature: []const u8) FeatureError!void {
         const trimmed = std.mem.trim(u8, feature, " \t\r\n");
-        if (trimmed.len == 0 or self.hasFeature(trimmed)) return;
+        if (trimmed.len == 0) return;
+        try self.checkFeatureOriginAllowed(trimmed);
+        if (self.hasFeature(trimmed)) return;
         try self.features_origins.ensureTotalCapacity(allocator, self.features.len + 1);
         while (self.features_origins.items.len < self.features.len) self.features_origins.appendAssumeCapacity(.missing);
         self.features = try appendStrItem(allocator, self.features, trimmed);
@@ -390,22 +781,76 @@ pub const DeviceProfile = struct {
         try removeListItem(allocator, &self.features, &self.features_origins, feature);
     }
 
-    pub fn replaceEndpoints(self: *DeviceProfile, allocator: Allocator, items: []const []const u8) !void {
-        const cloned = try cloneStrList(allocator, items);
+    pub fn replaceEndpoints(self: *DeviceProfile, allocator: Allocator, items: []const []const u8) FeatureError!void {
+        var new_items: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer {
+            for (new_items.items) |it| freeStr(allocator, it);
+            new_items.deinit(allocator);
+        }
+        var new_origins: std.ArrayListUnmanaged(Origin) = .empty;
+        errdefer new_origins.deinit(allocator);
+
+        for (items) |item| {
+            const trimmed = std.mem.trim(u8, item, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            var dup_found = false;
+            for (new_items.items) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing, trimmed)) {
+                    dup_found = true;
+                    break;
+                }
+            }
+            if (dup_found) continue;
+            const obs = self.observedEndpointOrigin(trimmed);
+            if (obs == null) try self.checkEndpointOriginAllowed(trimmed);
+            try new_items.ensureUnusedCapacity(allocator, 1);
+            try new_origins.ensureUnusedCapacity(allocator, 1);
+            const d = try dupStr(allocator, trimmed);
+            new_items.appendAssumeCapacity(d);
+            new_origins.appendAssumeCapacity(obs orelse self.source);
+        }
+
+        const owned = try new_items.toOwnedSlice(allocator);
         freeStrList(allocator, self.endpoints);
-        self.endpoints = cloned;
-        self.endpoints_origins.clearRetainingCapacity();
-        try self.endpoints_origins.ensureTotalCapacity(allocator, items.len);
-        for (items) |_| self.endpoints_origins.appendAssumeCapacity(self.source);
+        self.endpoints = owned;
+        self.endpoints_origins.deinit(allocator);
+        self.endpoints_origins = new_origins;
     }
 
-    pub fn replaceFeatures(self: *DeviceProfile, allocator: Allocator, items: []const []const u8) !void {
-        const cloned = try cloneStrList(allocator, items);
+    pub fn replaceFeatures(self: *DeviceProfile, allocator: Allocator, items: []const []const u8) FeatureError!void {
+        var new_items: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer {
+            for (new_items.items) |it| freeStr(allocator, it);
+            new_items.deinit(allocator);
+        }
+        var new_origins: std.ArrayListUnmanaged(Origin) = .empty;
+        errdefer new_origins.deinit(allocator);
+
+        for (items) |item| {
+            const trimmed = std.mem.trim(u8, item, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            var dup_found = false;
+            for (new_items.items) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing, trimmed)) {
+                    dup_found = true;
+                    break;
+                }
+            }
+            if (dup_found) continue;
+            const obs = self.observedFeatureOrigin(trimmed);
+            if (obs == null) try self.checkFeatureOriginAllowed(trimmed);
+            try new_items.ensureUnusedCapacity(allocator, 1);
+            try new_origins.ensureUnusedCapacity(allocator, 1);
+            const d = try dupStr(allocator, trimmed);
+            new_items.appendAssumeCapacity(d);
+            new_origins.appendAssumeCapacity(obs orelse self.source);
+        }
+
+        const owned = try new_items.toOwnedSlice(allocator);
         freeStrList(allocator, self.features);
-        self.features = cloned;
-        self.features_origins.clearRetainingCapacity();
-        try self.features_origins.ensureTotalCapacity(allocator, items.len);
-        for (items) |_| self.features_origins.appendAssumeCapacity(self.source);
+        self.features = owned;
+        self.features_origins.deinit(allocator);
+        self.features_origins = new_origins;
     }
 
     pub fn replaceTags(self: *DeviceProfile, allocator: Allocator, items: []const []const u8) !void {

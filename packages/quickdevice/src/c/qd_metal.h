@@ -23,16 +23,20 @@ extern "C" {
 
 typedef struct QdMetalInfo {
     char name[128];
+    char architecture[64];     /* MTLDevice.architecture.name (macOS 14+), empty if unavailable */
+    uint64_t registry_id;
     uint64_t max_buffer_length;
     uint64_t recommended_working_set_size;
     uint32_t max_threadgroup_memory_length;
     uint32_t max_threads_per_threadgroup;
+    uint32_t wave_size;
     uint32_t language_version; /* major << 16 | minor */
     uint32_t apple_family;     /* 7..10, or 0 if non-Apple/unknown */
     uint8_t has_unified_memory;
     uint8_t supports_nax;
     uint8_t supports_metal4;
     uint8_t supports_bfloat;
+    uint8_t is_virtual;
 } QdMetalInfo;
 
 /* Returns 0 on success, -1 if no Metal device is available or invalid arg. */
