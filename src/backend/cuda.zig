@@ -185,10 +185,47 @@ const Kernel = struct {
     }
 };
 fn kernelRelease(p: H) void { release(as(Kernel,p)); }
+fn loadPtxModule(d: *Device, ptx: [*:0]const u8, name: [:0]const u8) Error!hal.CompiledKernel {
+    const failed = error.PipelineCompileFailed;
+    try d.push();
+    defer d.pop();
+    var module: H = undefined;
+    try check(d.cu.cuModuleLoadData(&module, ptx), "cuModuleLoadData", failed);
+    errdefer _ = d.cu.cuModuleUnload(module);
+    var function: H = undefined;
+    try check(d.cu.cuModuleGetFunction(&function, module, name.ptr), "cuModuleGetFunction", error.FunctionNotFound);
+    var max_threads: c_int = 0;
+    try check(d.cu.cuFuncGetAttribute(&max_threads, 0, function), "cuFuncGetAttribute", failed);
+    const k = try alloc.create(Kernel);
+    errdefer alloc.destroy(k);
+    k.* = .{ .d = d, .module = module, .function = function };
+    // The driver reads exactly the declared argument sizes from kernelParams.
+    // Reject missing or undersized bindings before handing it host pointers.
+    var size: usize = 0;
+    while (true) {
+        var offset: usize = 0;
+        const status = d.cu.cuFuncGetParamInfo(function, k.argc, &offset, &size);
+        if (status == 1) break; // CUDA_ERROR_INVALID_VALUE at end of parameter list
+        try check(status, "cuFuncGetParamInfo", failed);
+        if (k.argc == slots) return error.BufferSlotOverflow;
+        k.sizes[k.argc] = size;
+        k.argc += 1;
+    }
+    retain(d);
+    return .{ .raw = k, .max_threads_per_block = @intCast(max_threads), .warp_size = d.warp };
+}
+
 fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u8, mode: types.MathMode) Error!hal.CompiledKernel {
+    const d = as(Device, p);
+    if (lang == .ptx) {
+        if (mode == .precise) return error.PipelineCompileFailed;
+        if (source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.PipelineCompileFailed;
+        const ptx_z = try alloc.dupeSentinel(u8, source, 0);
+        defer alloc.free(ptx_z);
+        return loadPtxModule(d, ptx_z.ptr, name);
+    }
     if (lang != .cuda_c) return error.UnsupportedOperation;
     if (std.mem.indexOfScalar(u8,source,0) != null) return error.PipelineCompileFailed;
-    const d = as(Device,p);
     const lib = try api.open(&.{"libnvrtc.so.12","libnvrtc.so.13","libnvrtc.so"});
     defer api.close(lib);
     const rtc = try api.bind(api.Compiler,lib);
@@ -213,31 +250,7 @@ fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u
     const ptx = try alloc.alloc(u8,size);
     defer alloc.free(ptx);
     try check(rtc.nvrtcGetPTX(prog,ptx.ptr),"nvrtcGetPTX",failed);
-    try d.push();
-    defer d.pop();
-    var module: H = undefined;
-    try check(d.cu.cuModuleLoadData(&module,ptx.ptr),"cuModuleLoadData",failed);
-    errdefer _ = d.cu.cuModuleUnload(module);
-    var function: H = undefined;
-    try check(d.cu.cuModuleGetFunction(&function,module,name.ptr),"cuModuleGetFunction",error.FunctionNotFound);
-    var max_threads: c_int = 0;
-    try check(d.cu.cuFuncGetAttribute(&max_threads,0,function),"cuFuncGetAttribute",failed);
-    const k = try alloc.create(Kernel);
-    errdefer alloc.destroy(k);
-    k.* = .{.d=d,.module=module,.function=function};
-    // The driver reads exactly the declared argument sizes from kernelParams.
-    // Reject missing or undersized bindings before handing it host pointers.
-    while (true) {
-        var offset: usize = 0;
-        const status = d.cu.cuFuncGetParamInfo(function,k.argc,&offset,&size);
-        if (status == 1) break; // CUDA_ERROR_INVALID_VALUE at end of parameter list
-        try check(status,"cuFuncGetParamInfo",failed);
-        if (k.argc == slots) return error.BufferSlotOverflow;
-        k.sizes[k.argc] = size;
-        k.argc += 1;
-    }
-    retain(d);
-    return .{.raw=k,.max_threads_per_block=@intCast(max_threads),.warp_size=d.warp};
+    return loadPtxModule(d, @ptrCast(ptx.ptr), name);
 }
 
 // CPU-observable timeline for SlabPool. A single producer stream owns each

@@ -3854,3 +3854,38 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         for (ref_a, y_a2.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
     }
 }
+
+test "gpu: KernelBundle preflight and metallib loader reject missing/empty/precise/corrupt binaries cleanly" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const missing_metal: qs.KernelBundle = .{
+        .fn_name_z = "k_cuda_only",
+        .ptx_source = ".version 8.0\n",
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, ctx.dev.compileBundle(missing_metal));
+
+    const empty_metallib: qs.KernelBundle = .{
+        .fn_name_z = "k_empty_metallib",
+        .metallib_binary = "",
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(empty_metallib));
+
+    // Prebuilt metallib math mode is unknown: `.precise` is unconditionally refused.
+    const precise_metallib: qs.KernelBundle = .{
+        .fn_name_z = "k_precise_metallib",
+        .metallib_binary = "MTLB_UNKNOWN",
+        .math_mode = .precise,
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(precise_metallib));
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.dev.compileKernel(.metallib, "MTLB_UNKNOWN", "k_precise_metallib", .precise),
+    );
+
+    const corrupt_metallib: qs.KernelBundle = .{
+        .fn_name_z = "k_corrupt_metallib",
+        .metallib_binary = "NOT_A_VALID_MTLB_BINARY_PAYLOAD",
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(corrupt_metallib));
+}
