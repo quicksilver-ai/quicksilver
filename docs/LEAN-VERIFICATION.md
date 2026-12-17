@@ -1,4 +1,4 @@
-# Lean verification for Metal and Quickpack
+# Lean verification for Metal kernels
 
 ## Verdict ledger status
 
@@ -16,9 +16,9 @@ device: unverified, no GPU runner
 
 ## Checked evidence
 
-The [root](../packages/quicklean/quicksilver/QuicksilverProofs.lean) imports twelve modules directly, plus the generated alias and math-order definitions. [CI](../.github/workflows/ci.yml) configures a pinned MLX checkout and [check.sh](../packages/quicklean/check.sh) builds the library, scans source text and, when `MLX_SRC` is set, checks the original 28 upstream digests and ten math-order digests. Its exit status is not a verdict. [PinnedTo](../packages/quicklean/quicksilver/QuicksilverProofs/MlxVersion.lean#L102) reduces to the proposition. Hashes establish source identity. Linking that source to the Lean semantics remains a separate obligation.
+The [root](../packages/quicklean/quicksilver/QuicksilverProofs.lean) imports ten kernel, dispatch, homology, and obligation modules directly, plus the generated alias and math-order definitions. [CI](../.github/workflows/ci.yml) configures a pinned MLX checkout and [check.sh](../packages/quicklean/check.sh) builds the library, scans source text and, when `MLX_SRC` is set, checks the original 28 upstream digests and ten math-order digests. Its exit status is not a verdict. Hashes establish source identity; linking that source to Lean semantics via automated LLVM IR translation is tracked in #298.
 
-[Replay alias detection](../src/mlx_compat/mlx.zig#L2382) handles input pairs, external writers and retained buffers. The [existing theorem](../packages/quicklean/quicksilver/QuicksilverProofs/BarrierSoundness.lean#L680) requires external writer membership. [ReplayValidity](../packages/quicklean/quicksilver/QuicksilverProofs/ReplayValidity.lean) adds the retained-buffer and pair cases. The model uses numeric identities while Zig skips null handles. Array lengths, optional identities and traversal remain separate proof obligations.
+The non-kernel hand-written Lean models (`Quickpack`, `Protocols`, `ReplayValidity`, `BarrierSoundness`, `Layout`, `SchedulerProtocol`, `SchedulerTrace`) and `qpk-mutations.py` have been retired; scheduler trace fixtures (`corrected.tsv`, `reset-recovery.tsv`) remain only as Zig test fixtures read by `src/tests.zig`.
 
 ## Running the gate
 
@@ -29,11 +29,8 @@ Under the remote build queue, build Quickpack with `zig build qpk`, install the 
 | [Generator](../packages/quicklean/quicksilver/extract.sh) | Source span hash and restricted translation of three Boolean guards. A changed source with stale output was rejected |
 | [Guard contract](../packages/quicklean/quicksilver/QuicksilverProofs/GuardContract.lean) | Independent exhaustive truth tables for generated predicates |
 | [Mutation test](../packages/quicklean/quicksilver/extract.sh) | Passing control and three rejected guard mutations and eleven rejected arithmetic mutations at the expected theorem |
-| [Audit](../packages/quicklean/quicksilver/Audit.lean) | Counts declarations in the QuicksilverProofs namespace (including compiler-generated declarations) at run time; the count is not a verdict. Only propext, Classical.choice and Quot.sound allowed. Injected custom axiom rejected |
-| [Protocols](../packages/quicklean/quicksilver/QuicksilverProofs/Protocols.lean) | Abstract state transitions, package invariants and exhaustive two-nibble round trip |
+| [Audit](../packages/quicklean/quicksilver/Audit.lean) | Audits the QuicksilverProofs environment for custom/forbidden axioms (`propext`, `Classical.choice`, `Quot.sound` only); the verdict ledger (#238/#241) is the sole source of `proved` code-obligation verdicts |
 | Source pins | The 28 original and 10 math-order digests matched MLX commit 266a9bd0145351e3c5f95b8341a576ca1d61f1b9 |
-
-The initial two-nibble bv_decide proof introduced a native axiom on this toolchain. The audit rejected it. The integrated theorem uses `decide +kernel` over the finite input space.
 
 ## Next obligations
 
@@ -66,7 +63,7 @@ dispatch equivalence nor reduction order follows from this comparison.
 
 ### Narrowed models and withdrawn device claims
 
-The following Lean modules are narrowed hand-written models, not code proofs (rows L30, L31, L34–L38, L57 in #239): `BarrierSoundness`, `MlxVersion`, `HomologousKernels`, `Layout`, `MatmulDispatch`, `QmmDispatch`, `SdpaDispatch`, and `KvLedger` (not on main). A source change can leave the model compiling while the code changes, so these theorems are withdrawn as gate evidence until they are re-proved against whole-unit generated terms. The device-check column below and the differential results in the next section are withdrawn as gate evidence because there is no GPU CI runner (rows C08, C09, C13, C16, C32, C33, C35, C45, X08, X25 in #239): `device: unverified, no GPU runner`. The rows remain as qualification targets, not passes. Row R28 separately limits `qpk scan`: it is a heuristic text and pattern scanner, not a completeness guarantee, and exit 0 is not a security verdict.
+The remaining hand-written kernel and dispatch Lean modules are narrowed models, not code proofs (rows L31, L34–L38 in #239): `MlxVersion`, `HomologousKernels`, `MatmulDispatch`, `QmmDispatch`, and `SdpaDispatch` (together with `HwPrimitives` and `HomologyLib`, which support `HomologousKernels`). They will be retired as each homologous MLX/Quicksilver kernel pair gets an automated LLVM IR equivalence proof (#298). A source change can leave a hand-written model compiling while the code changes, so these theorems are withdrawn as gate evidence. The device-check column below and the differential results in the next section are withdrawn as gate evidence because there is no GPU CI runner (rows C08, C09, C13, C16, C32, C33, C35, C45, X08, X25 in #239): `device: unverified, no GPU runner`. The rows remain as qualification targets, not passes. Row R28 separately limits `qpk scan`: it is a heuristic text and pattern scanner, not a completeness guarantee, and exit 0 is not a security verdict.
 
 | Native paths | Lean evidence | Qualification target (device: unverified, no GPU runner; withdrawn as gate evidence) |
 |---|---|---|

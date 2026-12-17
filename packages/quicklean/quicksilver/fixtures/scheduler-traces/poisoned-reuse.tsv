@@ -1,6 +1,0 @@
-# Negative trace: acquiring after failed GPU completion without resetTimeline -> rejected at event 4 (timelinePoisoned).
-acquire	0	1	0	1	none
-commit	0	1	0	1	none
-complete	0	1	0	1	failed
-retire	0	1	0	1	failed
-acquire	1	1	1	2	none

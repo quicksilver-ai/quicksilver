@@ -30,7 +30,7 @@ for doc in "$lean_doc" "$metal_doc"; do
   check_absent "$doc" 'verifying **0-ULP'
 done
 check_present "$lean_doc" 'Narrowed models and withdrawn device claims'
-for model in BarrierSoundness MlxVersion HomologousKernels Layout MatmulDispatch QmmDispatch SdpaDispatch KvLedger; do
+for model in MlxVersion HomologousKernels MatmulDispatch QmmDispatch SdpaDispatch; do
   check_present "$lean_doc" "$model"
 done
 check_present "$lean_doc" 'not generated yet (#239)'

@@ -418,8 +418,8 @@ import QuicksilverProofs
 open Lean in
 run_cmd do
   let report ← Elab.Command.liftTermElabM (QuicksilverProofs.Obligation.auditLedger #[] #[])
-  if report.models.size < 99 then
-    throwError "expected >= 99 inline @[model] theorems in QuicksilverProofs, got {report.models.size}"
+  if report.models.size < 57 then
+    throwError "expected >= 57 inline @[model] theorems in QuicksilverProofs, got {report.models.size}"
 EOF
 
 echo "ALL OBLIGATION ATTRIBUTE & CLAIM-DEFEQ AUDIT TESTS PASSED"
