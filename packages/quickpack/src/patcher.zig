@@ -201,6 +201,7 @@ const HunkOp = union(enum) {
 const Hunk = struct {
     header: HunkHeader,
     ops: std.ArrayListUnmanaged(HunkOp) = .empty,
+    no_trailing_newline_old: bool = false,
     no_trailing_newline_new: bool = false,
 
     fn deinit(self: *Hunk, a: Allocator) void {
@@ -291,14 +292,22 @@ fn parseUnifiedDiff(allocator: Allocator, diff_text: []const u8) PatchError!std.
 
             var old_seen: usize = 0;
             var new_seen: usize = 0;
-            var last_was_add = false;
+            var last_op: enum { none, ctx, del, add } = .none;
             while (old_seen < hdr.old_count or new_seen < hdr.new_count) {
                 if (i >= raw_lines.items.len) return PatchError.InvalidPatchFormat;
                 const hline = raw_lines.items[i];
                 i += 1;
 
                 if (std.mem.startsWith(u8, hline, "\\ No newline at end of file")) {
-                    if (last_was_add) hunk.no_trailing_newline_new = true;
+                    switch (last_op) {
+                        .add => hunk.no_trailing_newline_new = true,
+                        .del => hunk.no_trailing_newline_old = true,
+                        .ctx => {
+                            hunk.no_trailing_newline_old = true;
+                            hunk.no_trailing_newline_new = true;
+                        },
+                        .none => {},
+                    }
                     continue;
                 }
                 if (hline.len == 0) {
@@ -306,27 +315,35 @@ fn parseUnifiedDiff(allocator: Allocator, diff_text: []const u8) PatchError!std.
                     try hunk.ops.append(allocator, .{ .ctx = "" });
                     old_seen += 1;
                     new_seen += 1;
-                    last_was_add = false;
+                    last_op = .ctx;
                 } else if (hline[0] == ' ') {
                     try hunk.ops.append(allocator, .{ .ctx = hline[1..] });
                     old_seen += 1;
                     new_seen += 1;
-                    last_was_add = false;
+                    last_op = .ctx;
                 } else if (hline[0] == '-') {
                     try hunk.ops.append(allocator, .{ .del = hline[1..] });
                     old_seen += 1;
-                    last_was_add = false;
+                    last_op = .del;
                 } else if (hline[0] == '+') {
                     try hunk.ops.append(allocator, .{ .add = hline[1..] });
                     new_seen += 1;
-                    last_was_add = true;
+                    last_op = .add;
                 } else {
                     return PatchError.InvalidPatchFormat;
                 }
             }
             // Handle trailing `\ No newline at end of file` immediately following the last hunk line.
             if (i < raw_lines.items.len and std.mem.startsWith(u8, raw_lines.items[i], "\\ No newline at end of file")) {
-                if (last_was_add) hunk.no_trailing_newline_new = true;
+                switch (last_op) {
+                    .add => hunk.no_trailing_newline_new = true,
+                    .del => hunk.no_trailing_newline_old = true,
+                    .ctx => {
+                        hunk.no_trailing_newline_old = true;
+                        hunk.no_trailing_newline_new = true;
+                    },
+                    .none => {},
+                }
                 i += 1;
             }
             if (old_seen != hdr.old_count or new_seen != hdr.new_count) {
@@ -391,7 +408,8 @@ fn applySingleFilePatch(allocator: Allocator, io: std.Io, pkg_dir: []const u8, f
     defer out_lines.deinit(allocator);
 
     var src_idx: usize = 0;
-    var suppress_trailing_nl = false;
+    var old_no_trailing_nl = false;
+    var new_no_trailing_nl = false;
 
     for (fp.hunks.items) |*h| {
         const target_start: usize = if (h.header.old_count == 0)
@@ -427,7 +445,8 @@ fn applySingleFilePatch(allocator: Allocator, io: std.Io, pkg_dir: []const u8, f
                 },
             }
         }
-        if (h.no_trailing_newline_new) suppress_trailing_nl = true;
+        if (h.no_trailing_newline_old) old_no_trailing_nl = true;
+        if (h.no_trailing_newline_new) new_no_trailing_nl = true;
     }
 
     while (src_idx < orig_lines.len) : (src_idx += 1) {
@@ -441,7 +460,12 @@ fn applySingleFilePatch(allocator: Allocator, io: std.Io, pkg_dir: []const u8, f
         if (idx > 0) w.writeByte('\n') catch return PatchError.OutOfMemory;
         w.writeAll(ol) catch return PatchError.OutOfMemory;
     }
-    const want_trailing_nl = out_lines.items.len > 0 and !suppress_trailing_nl and (fp.old_path == null or split.had_trailing_nl or orig_lines.len == 0);
+    const orig_ended_with_nl = fp.old_path == null or split.had_trailing_nl or orig_lines.len == 0;
+    // A no-newline marker on the new side means the new final line is unterminated. A marker
+    // only on the old side means the unterminated old final line was removed or replaced, so
+    // the new output ends with a newline (matching patch(1)).
+    const new_ended_with_nl = if (new_no_trailing_nl) false else if (old_no_trailing_nl) true else orig_ended_with_nl;
+    const want_trailing_nl = out_lines.items.len > 0 and new_ended_with_nl;
     if (want_trailing_nl) {
         w.writeByte('\n') catch return PatchError.OutOfMemory;
     }
