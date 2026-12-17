@@ -116,3 +116,125 @@ expect_failure
 case_name=wrong-toolchain
 ZIG=/usr/bin/false expect_failure --from-source
 install_staged --from-source
+
+# Restore the valid binary archive (unsafe-archive test above replaced it) before crash tests.
+cp "zig-out/packages/$name" "$release/$name"
+sign_release
+
+# Crash-safe atomic pair activation and recovery tests.
+run_expect_crash() {
+  local status=0
+  "$@" || status=$?
+  if [[ $status -ne 99 ]]; then
+    echo "expected crash exit 99 for $case_name, got $status" >&2
+    exit 1
+  fi
+}
+
+case_name=fault-hook-without-release-dir
+if QPK_INSTALL_FAULT=between_tool_renames scripts/install-qpk.sh --version "$version"; then
+  echo "unexpected success: $case_name" >&2; exit 1
+fi
+case_name=invalid-fault-hook
+if QPK_INSTALL_FAULT=bogus install_staged; then
+  echo "unexpected success: $case_name" >&2; exit 1
+fi
+
+# 1. Crash between tool renames during legacy regular-file upgrade must never expose a mixed pair.
+legacy_dir="$work/legacy bin with spaces"
+mkdir -p "$legacy_dir"
+for tool in qpk quickdevice; do
+  cp "$work/$tool" "$legacy_dir/$tool"
+done
+case_name=crash-between-tool-renames-legacy-recover
+QPK_INSTALL_DIR="$legacy_dir" QPK_INSTALL_FAULT=between_tool_renames run_expect_crash install_staged
+test -f "$legacy_dir/.qpk-generations/journal.json"
+for tool in qpk quickdevice; do cmp "$work/$tool" "$legacy_dir/$tool"; done
+QPK_INSTALL_DIR="$legacy_dir" scripts/install-qpk.sh --recover
+test ! -e "$legacy_dir/.qpk-generations/journal.json"
+for tool in qpk quickdevice; do cmp "$work/$tool" "$legacy_dir/$tool"; done
+
+case_name=crash-between-tool-renames-legacy-reinstall
+QPK_INSTALL_DIR="$legacy_dir" QPK_INSTALL_FAULT=between_tool_renames run_expect_crash install_staged
+for tool in qpk quickdevice; do cmp "$work/$tool" "$legacy_dir/$tool"; done
+QPK_INSTALL_DIR="$legacy_dir" install_staged
+test ! -e "$legacy_dir/.qpk-generations/journal.json"
+"$legacy_dir/qpk" --version 2>&1 | grep -Fq "qpk $version"
+"$legacy_dir/quickdevice" --version 2>&1 | grep -Fq "quickdevice $device"
+
+# 2. Steady-state crash before and after the atomic current-generation swap.
+gen_before=$(readlink "$legacy_dir/.qpk-generations/current")
+case_name=crash-before-current-swap
+QPK_INSTALL_DIR="$legacy_dir" QPK_INSTALL_FAULT=before_current_swap run_expect_crash install_staged
+test -f "$legacy_dir/.qpk-generations/journal.json"
+test "$(readlink "$legacy_dir/.qpk-generations/current")" = "$gen_before"
+QPK_INSTALL_DIR="$legacy_dir" scripts/install-qpk.sh --recover
+test ! -e "$legacy_dir/.qpk-generations/journal.json"
+test "$(readlink "$legacy_dir/.qpk-generations/current")" = "$gen_before"
+test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
+
+case_name=crash-after-current-swap
+QPK_INSTALL_DIR="$legacy_dir" QPK_INSTALL_FAULT=after_current_swap run_expect_crash install_staged
+test -f "$legacy_dir/.qpk-generations/journal.json"
+gen_after=$(readlink "$legacy_dir/.qpk-generations/current")
+test "$gen_after" != "$gen_before"
+QPK_INSTALL_DIR="$legacy_dir" scripts/install-qpk.sh --recover
+test ! -e "$legacy_dir/.qpk-generations/journal.json"
+test "$(readlink "$legacy_dir/.qpk-generations/current")" = "$gen_after"
+test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
+"$legacy_dir/qpk" --version 2>&1 | grep -Fq "qpk $version"
+"$legacy_dir/quickdevice" --version 2>&1 | grep -Fq "quickdevice $device"
+
+# 3. Crash between tool links on a fresh install directory leaves no runnable partial pair.
+fresh_dir="$work/fresh bin with spaces"
+mkdir -p "$fresh_dir"
+case_name=crash-between-tool-renames-fresh
+QPK_INSTALL_DIR="$fresh_dir" QPK_INSTALL_FAULT=between_tool_renames run_expect_crash install_staged
+test ! -e "$fresh_dir/qpk"
+test ! -e "$fresh_dir/quickdevice"
+QPK_INSTALL_DIR="$fresh_dir" scripts/install-qpk.sh --recover
+test ! -L "$fresh_dir/qpk"
+test ! -L "$fresh_dir/quickdevice"
+test ! -e "$fresh_dir/.qpk-generations/journal.json"
+QPK_INSTALL_DIR="$fresh_dir" install_staged
+"$fresh_dir/qpk" --version 2>&1 | grep -Fq "qpk $version"
+"$fresh_dir/quickdevice" --version 2>&1 | grep -Fq "quickdevice $device"
+
+# 4. Concurrent writers serialize under .qpk-install.lock and leave one complete generation.
+lock_ready="$work/lock-ready"
+lock_release="$work/lock-release"
+python3 - "$legacy_dir/.qpk-install.lock" "$lock_ready" "$lock_release" <<'PY' &
+import fcntl, sys, time
+from pathlib import Path
+lock_path, ready_path, release_path = map(Path, sys.argv[1:4])
+with lock_path.open('a') as fh:
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    ready_path.write_text('locked')
+    deadline = time.monotonic() + 10.0
+    while not release_path.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+PY
+holder_pid=$!
+for _ in $(seq 1 100); do
+  [[ -f "$lock_ready" ]] && break
+  sleep 0.02
+done
+test -f "$lock_ready"
+QPK_INSTALL_DIR="$legacy_dir" install_staged &
+blocked_pid=$!
+sleep 0.2
+kill -0 "$blocked_pid"
+touch "$lock_release"
+wait "$holder_pid"
+wait "$blocked_pid"
+
+QPK_INSTALL_DIR="$legacy_dir" install_staged &
+w1=$!
+QPK_INSTALL_DIR="$legacy_dir" install_staged &
+w2=$!
+wait "$w1"
+wait "$w2"
+test ! -e "$legacy_dir/.qpk-generations/journal.json"
+test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
+"$legacy_dir/qpk" --version 2>&1 | grep -Fq "qpk $version"
+"$legacy_dir/quickdevice" --version 2>&1 | grep -Fq "quickdevice $device"
