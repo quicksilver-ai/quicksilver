@@ -109,7 +109,7 @@ git_fx "$repo" init -q -b main
 git_fx "$repo" add .
 git_fx "$repo" commit -qm 'initial packages'
 head_sha=$(git_fx "$repo" rev-parse HEAD)
-out=$(bash "$script" --root "$repo" --skip-publish-check)
+out=$(QPK="$qpk" bash "$script" --root "$repo")
 grep -Fq "would create quicksilver@0.1.0 -> $head_sha" <<<"$out"
 grep -Fq "would create quickbatch@0.1.0 -> $head_sha" <<<"$out"
 grep -Fq "would create quickmetal@0.1.0 -> $head_sha" <<<"$out"
@@ -121,7 +121,7 @@ mirror=$work/mirror.git
 git_bare "$mirror" init -q --bare
 git_fx "$repo" push -q "$mirror" main:refs/heads/main
 git_bare "$mirror" symbolic-ref HEAD refs/heads/main
-out=$(bash "$script" --apply --root "$repo" --repo "$mirror" --skip-publish-check)
+out=$(QPK="$qpk" bash "$script" --apply --root "$repo" --repo "$mirror")
 grep -Fq "created annotated tag quicksilver@0.1.0 -> $head_sha" <<<"$out"
 for tag in quicksilver@0.1.0 quickbatch@0.1.0 quickmetal@0.1.0; do
   test "$(git_bare "$mirror" cat-file -t "refs/tags/$tag")" = tag
@@ -133,7 +133,7 @@ test -z "$(git_fx "$repo" tag -l)"
 test -z "$(git_bare "$mirror" for-each-ref --format='%(refname)' refs/remotes)"
 echo 'apply on bare mirror passed'
 
-out=$(bash "$script" --apply --root "$repo" --repo "$mirror" --skip-publish-check)
+out=$(QPK="$qpk" bash "$script" --apply --root "$repo" --repo "$mirror")
 grep -Fq 'skip quicksilver@0.1.0 (already points at HEAD)' <<<"$out"
 grep -Fq 'all 3 package tag(s) already point at HEAD; nothing to push' <<<"$out"
 echo 'idempotency passed'
@@ -146,7 +146,7 @@ git_fx "$repo" commit -qm 'bump quickbatch'
 git_fx "$repo" push -q "$mirror" next:refs/heads/main
 new_sha=$(git_fx "$repo" rev-parse HEAD)
 git_bare "$mirror" tag -a 'quickbatch@0.2.0' -m 'Release quickbatch@0.2.0' "$new_sha"
-if out=$(bash "$script" --apply --root "$repo" --repo "$mirror" --skip-publish-check 2>&1); then
+if out=$(QPK="$qpk" bash "$script" --apply --root "$repo" --repo "$mirror" 2>&1); then
   echo 'expected fail-closed on shifted tags' >&2
   exit 1
 fi
@@ -154,7 +154,7 @@ grep -Fq "tag quicksilver@0.1.0 already exists at $head_sha, not HEAD $new_sha" 
 test "$(git_bare "$mirror" rev-parse 'quickbatch@0.2.0^{commit}')" = "$new_sha"
 test "$(git_bare "$mirror" rev-parse 'quickmetal@0.1.0^{commit}')" = "$head_sha"
 test -z "$(git_bare "$mirror" tag -l 'quickmetal@0.2.0')"
-if out=$(bash "$script" --root "$repo" --repo "$mirror" --skip-publish-check 2>&1); then
+if out=$(QPK="$qpk" bash "$script" --root "$repo" --repo "$mirror" 2>&1); then
   echo 'expected dry-run fail-closed on shifted tags' >&2
   exit 1
 fi
@@ -166,18 +166,16 @@ cp -R "$base" "$plain"
 git_fx "$plain" init -q -b main
 git_fx "$plain" add .
 git_fx "$plain" commit -qm 'plain'
-out=$(bash "$script" --apply --root "$plain" --skip-publish-check)
+out=$(QPK="$qpk" bash "$script" --apply --root "$plain")
 grep -Fq 'created annotated tag quickbatch@0.1.0' <<<"$out"
 test "$(git_fx "$plain" cat-file -t 'refs/tags/quickbatch@0.1.0')" = tag
 echo 'default repo apply passed'
 
-if [[ -x "$qpk" ]]; then
-  out=$(QPK="$qpk" bash "$script" --root "$plain" --dry-run)
-  grep -Fq 'publish-check quicksilver@0.1.0: ok' <<<"$out"
-  grep -Fq 'publish-check quickbatch@0.1.0: ok' <<<"$out"
-  grep -Fq 'publish-check quickmetal@0.1.0: ok' <<<"$out"
-  grep -Fq 'all 3 package tag(s) already point at HEAD; nothing to push' <<<"$out"
-fi
+out=$(QPK="$qpk" bash "$script" --root "$plain" --dry-run)
+grep -Fq 'publish-check quicksilver@0.1.0: ok' <<<"$out"
+grep -Fq 'publish-check quickbatch@0.1.0: ok' <<<"$out"
+grep -Fq 'publish-check quickmetal@0.1.0: ok' <<<"$out"
+grep -Fq 'all 3 package tag(s) already point at HEAD; nothing to push' <<<"$out"
 failing_qpk=$work/failing-qpk
 printf '#!/bin/sh\nexit 3\n' > "$failing_qpk"
 chmod 755 "$failing_qpk"
@@ -195,6 +193,26 @@ if out=$(env -u QPK PATH="$nobin" /bin/bash "$script" --root "$plain" 2>&1); the
   exit 1
 fi
 grep -Fq 'qpk executable not found' <<<"$out"
+
+# --skip-publish-check must never silently pass.
+if out=$(bash "$script" --apply --root "$plain" --skip-publish-check 2>&1); then
+  echo 'expected --apply --skip-publish-check to be refused' >&2
+  exit 1
+fi
+grep -Fq -e '--skip-publish-check is refused with --apply' <<<"$out"
+if out=$(bash "$script" --root "$plain" --skip-publish-check 2>&1); then
+  echo 'expected unverified dry-run to exit non-zero' >&2
+  exit 1
+fi
+grep -Fq 'publish check skipped; result is unverified' <<<"$out"
+grep -Fq 'dry-run result is unverified' <<<"$out"
+out=$(bash "$script" --root "$plain" --skip-publish-check --allow-skip-publish-check-for-tests 2>&1)
+grep -Fq 'publish check skipped; result is unverified' <<<"$out"
+grep -Fq 'all 3 package tag(s) already point at HEAD; nothing to push' <<<"$out"
+if out=$(bash "$script" --check --root "$plain" --skip-publish-check 2>&1); then
+  echo 'expected --check --skip-publish-check to be rejected' >&2
+  exit 1
+fi
 echo 'publish gate passed'
 
 echo 'tag-qpk-packages tests passed'

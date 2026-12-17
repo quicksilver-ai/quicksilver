@@ -2,8 +2,13 @@
 # Discover, validate and tag every Quickpack package manifest.
 #
 #   scripts/tag-qpk-packages.sh --check [--root <dir>]
-#   scripts/tag-qpk-packages.sh [--dry-run] [--root <dir>] [--repo <git_dir>] [--skip-publish-check]
-#   scripts/tag-qpk-packages.sh --apply [--root <dir>] [--repo <git_dir>] [--skip-publish-check]
+#   scripts/tag-qpk-packages.sh [--dry-run] [--root <dir>] [--repo <git_dir>]
+#   scripts/tag-qpk-packages.sh --apply [--root <dir>] [--repo <git_dir>]
+#
+# The qpk publish --dry-run security and license check always runs before tags are
+# planned or created. `--skip-publish-check` is refused with `--apply`; in dry-run
+# it prints that the result is unverified and exits non-zero unless the explicit
+# test-only `--allow-skip-publish-check-for-tests` flag is also set.
 #
 # Tags are `<name>@<version>` for every package, including the root package.
 # The script never pushes tags; it prints the exact `git push origin <tags...>`
@@ -447,12 +452,20 @@ def main():
     parser.add_argument("--root", type=Path)
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--skip-publish-check", action="store_true")
+    parser.add_argument("--allow-skip-publish-check-for-tests", action="store_true")
     args = parser.parse_args(sys.argv[2:])
     default_root = Path(sys.argv[1]).resolve()
     if args.check and (args.apply or args.dry_run):
         parser.error("--check cannot be combined with --apply or --dry-run")
     if args.apply and args.dry_run:
         parser.error("--apply and --dry-run are mutually exclusive")
+    if args.allow_skip_publish_check_for_tests and not args.skip_publish_check:
+        parser.error("--allow-skip-publish-check-for-tests requires --skip-publish-check")
+    if args.skip_publish_check and args.apply:
+        print("error: --skip-publish-check is refused with --apply: the publish security and license check must pass before tagging", file=sys.stderr)
+        return 1
+    if args.skip_publish_check and args.check:
+        parser.error("--skip-publish-check cannot be combined with --check")
     root = (args.root if args.root is not None else default_root).resolve()
     if not root.is_dir():
         print("error: root directory not found: %s" % root, file=sys.stderr)
@@ -494,10 +507,12 @@ def main():
         return 0
 
     apply = args.apply
+    if args.skip_publish_check:
+        print("warning: publish check skipped; result is unverified", file=sys.stderr)
     if not args.skip_publish_check:
         qpk = resolve_qpk(root)
         if not qpk:
-            print("error: qpk executable not found (set QPK or build zig-out/bin/qpk, or use --skip-publish-check)", file=sys.stderr)
+            print("error: qpk executable not found (set QPK or build zig-out/bin/qpk)", file=sys.stderr)
             return 1
         for p in packages:
             try:
@@ -587,6 +602,9 @@ def main():
         print("git push origin " + " ".join(shlex.quote(t) for t in to_push))
     else:
         print("all %d package tag(s) already point at HEAD; nothing to push" % len(packages))
+    if args.skip_publish_check and not args.allow_skip_publish_check_for_tests:
+        print("error: publish check was skipped; dry-run result is unverified (pass --allow-skip-publish-check-for-tests only in tests)", file=sys.stderr)
+        return 1
     return 0
 
 
