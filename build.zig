@@ -156,6 +156,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    // Pure-Zig (std-only, zero libc/Metal) unified device matcher module shared across
+    // quickdevice, quickpack, and core runtime registries.
+    const devmatch_mod = b.addModule("devmatch", .{
+        .root_source_file = b.path("packages/quickdevice/src/devmatch.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const qdev_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("packages/quickdevice/src/root.zig"),
         .target = target,
@@ -281,6 +289,10 @@ pub fn build(b: *std.Build) void {
     qe_test_step.dependOn(&b.addRunArtifact(qe_tests).step);
     test_step.dependOn(qe_test_step);
 
+    const devmatch_unit_tests = b.addTest(.{
+        .name = "devmatch-unit-test",
+        .root_module = devmatch_mod,
+    });
     const qdev_unit_tests = b.addTest(.{
         .name = "quickdevice-unit-test",
         .root_module = qdev_mod,
@@ -297,6 +309,7 @@ pub fn build(b: *std.Build) void {
         .root_module = qdev_test_mod,
     });
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
+    qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
     test_step.dependOn(qdev_test_step);
