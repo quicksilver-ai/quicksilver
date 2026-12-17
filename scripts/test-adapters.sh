@@ -515,6 +515,28 @@ test ! -e .quickpack/libs/rdna_only
 "$qpk" install --endpoint rdna4 --no-build
 test -f .quickpack/libs/rdna_only/data
 
+# A project `licenses:` policy denies adaptation of an otherwise-permissive package.
+if ! "$external"; then
+  mkdir "$tmp/adapt-deny"
+  cd "$tmp/adapt-deny"
+  mkdir -p upstream
+  printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+  echo 'pub const denied = true;' > upstream/lib.zig
+  cat > quickpack.yaml <<'YAML'
+package:
+  name: adapter-policy
+  version: 0.1.0
+  license: MIT
+licenses:
+  deny: [MIT]
+YAML
+  rc=0
+  "$qpk" adapt upstream --name denied_dep >deny.log 2>&1 || rc=$?
+  test "$rc" -ne 0 || { cat deny.log; exit 1; }
+  grep -Fq 'LICENSE BLOCKED' deny.log || { cat deny.log; exit 1; }
+  test ! -e upstream/.quickpack-adapted.yaml
+fi
+
 
 # Only execute the reviewed, installed primitive when explicitly requested.
 if [[ ${RUN_METAL_GPU:-0} == 1 ]]; then
