@@ -240,8 +240,7 @@ theorem range_map_stride_eq_stridedRange (q step lane : Nat)
   unfold stridedRange
   cases q with
   | zero =>
-    have hge : decide (lane ≥ step * 0) = true := decide_eq_true (by omega)
-    simp [hge]
+    simp
   | succ m =>
     have hstep0 : (step == 0) = false := beq_false_of_ne (by omega)
     have hlt : lane < step * (m + 1) := by
@@ -253,13 +252,7 @@ theorem range_map_stride_eq_stridedRange (q step lane : Nat)
       have hcomm : step * (m + 1) = (m + 1) * step := Nat.mul_comm _ _
       have hnum : step * (m + 1) - lane + step - 1 = (step - 1 - lane) + (m + 1) * step := by omega
       rw [hnum, Nat.add_mul_div_right (step - 1 - lane) (m + 1) hstep]
-      have hzero : (step - 1 - lane) / step = 0 := by
-        have hdm := Nat.div_add_mod (step - 1 - lane) step
-        by_cases h0 : (step - 1 - lane) / step = 0
-        · exact h0
-        · have h1 : 1 ≤ (step - 1 - lane) / step := by omega
-          have hmul := Nat.mul_le_mul_left step h1
-          omega
+      have hzero : (step - 1 - lane) / step = 0 := Nat.div_eq_of_lt (by omega)
       rw [hzero]
       omega
     rw [hcnt]
@@ -281,16 +274,11 @@ theorem stridedRange_singleton (start step limit : Nat)
   have hge : decide (start ≥ limit) = false := decide_eq_false (by omega)
   simp only [hstep0, hge, Bool.false_or, Bool.false_eq_true, ↓reduceIte]
   have hcnt : (limit - start + step - 1) / step = 1 := by
-    have hdm := Nat.div_add_mod (limit - start + step - 1) step
-    have hmod := Nat.mod_lt (limit - start + step - 1) hstep
-    by_cases h0 : (limit - start + step - 1) / step = 0
-    · rw [h0] at hdm
-      simp at hdm
-      omega
-    · by_cases h2 : 2 ≤ (limit - start + step - 1) / step
-      · have hmul := Nat.mul_le_mul_left step h2
-        omega
-      · omega
+    have hnum : limit - start + step - 1 = (limit - start - 1) + 1 * step := by
+      rw [Nat.one_mul]; omega
+    rw [hnum, Nat.add_mul_div_right (limit - start - 1) 1 hstep]
+    have hzero : (limit - start - 1) / step = 0 := Nat.div_eq_of_lt (by omega)
+    omega
   rw [hcnt]
   simp
 
@@ -302,11 +290,11 @@ theorem expr_ne_of_size_ne {a b : ExprTree} (h : exprSize a ≠ exprSize b) : a 
 /-- Close a generated homologous-kernel equivalence proof when both sides match
     syntactically or after normalizing `chunkedStridedRange` to `stridedRange`. -/
 macro "hk_equiv" : tactic =>
-  `(tactic| (intros; first | rfl | (simp only [chunkedStridedRange_eq_stridedRange]; rfl)))
+  `(tactic| (dsimp only [HomologyProved, PinnedTo]; intros; first | rfl | (simp only [chunkedStridedRange_eq_stridedRange]; try rfl)))
 
 /-- Close a concrete `ExprTree` divergence proof by comparing `exprSize`. -/
 macro "hk_counterexample_size" : tactic =>
-  `(tactic| (apply expr_ne_of_size_ne; decide))
+  `(tactic| (dsimp only [HomologyCounterexample, PinnedTo]; apply expr_ne_of_size_ne; decide))
 
 /-! ### Self-Tests for Generated Theorem Shapes & Tactics -/
 

@@ -117,6 +117,21 @@ run_cmd do
       for ref in info.type.getUsedConstants do
         if ref.getPrefix == name.getPrefix then
           IO.println s!"QUICKLEAN_LINK {ref} {name}"
+  let parseHomology? (ty : Expr) : Option (String × String × String) :=
+    match ty.getAppFn, ty.getAppArgs with
+    | .const ``QuicksilverProofs.HomologyLib.HomologyProved _,
+        #[_, .lit (.strVal qs), .lit (.strVal mlx), _] =>
+      some (qs, mlx, "proved")
+    | .const ``QuicksilverProofs.HomologyLib.HomologyCounterexample _,
+        #[_, .lit (.strVal qs), .lit (.strVal mlx), _] =>
+      some (qs, mlx, "differs-by-design")
+    | _, _ => none
+  if let some info := env.find? `QuicksilverProofs.HomologyLib.hk_equiv_shape_self_test then
+    unless parseHomology? info.type == some ("qs_self_test", "mlx_self_test", "proved") do
+      throwError "HomologyProved marker extraction self-test failed"
+  if let some info := env.find? `QuicksilverProofs.HomologyLib.hk_counterexample_shape_self_test then
+    unless parseHomology? info.type == some ("qs_diff_self_test", "mlx_diff_self_test", "differs-by-design") do
+      throwError "HomologyCounterexample marker extraction self-test failed"
   for (name, info) in env.constants do
     if !(`QuicksilverProofs).isPrefixOf name then continue
     if let .axiomInfo _ := info then throwError "custom axiom {name}"
@@ -125,13 +140,7 @@ run_cmd do
       for ax in ← collectAxioms name do
         unless allowed.contains ax do throwError "{name} depends on forbidden axiom {ax}"
       if !(`QuicksilverProofs.HomologyLib).isPrefixOf name then
-        match info.type.getAppFn, info.type.getAppArgs with
-        | .const ``QuicksilverProofs.HomologyLib.HomologyProved _,
-            #[_, .lit (.strVal qs), .lit (.strVal mlx), _] =>
-          IO.println s!"QUICKLEAN_HOMOLOGY {qs} {mlx} proved {name}"
-        | .const ``QuicksilverProofs.HomologyLib.HomologyCounterexample _,
-            #[_, .lit (.strVal qs), .lit (.strVal mlx), _] =>
-          IO.println s!"QUICKLEAN_HOMOLOGY {qs} {mlx} differs-by-design {name}"
-        | _, _ => pure ()
+        if let some (qs, mlx, status) := parseHomology? info.type then
+          IO.println s!"QUICKLEAN_HOMOLOGY {qs} {mlx} {status} {name}"
   if count == 0 then throwError "empty proof audit"
   logInfo m!"Audited {count} declarations in QuicksilverProofs"
