@@ -2572,6 +2572,69 @@ test "Q3 archive default limits admit large repositories and cap bombs" {
     try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\na\nb\n", wrap, false, .{ .max_entries = 10, .max_uncompressed_bytes = std.math.maxInt(u64) }));
 }
 
+test "Q3 archive tar size parse anchors before member name and resists date-like owner/group" {
+    const a = std.testing.allocator;
+
+    // BSD tar listing: separate uid/user/group columns. A month-looking user or group (and
+    // adversarial user/group pairs that imitate month day / date time) must not spoof the size.
+    const bsd_jan =
+        "drwxr-xr-x  0 Jan    Jan         0 Dec 31  1969 pkg/\n" ++
+        "-rw-r--r--  0 Jan    Jan        12 Dec 31  1969 pkg/LICENSE\n" ++
+        "-rw-r--r--  0 Jan    Jan       200 Dec 31  1969 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/\npkg/LICENSE\npkg/big.bin\n", bsd_jan, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+    try validateMembersWithLimits(a, "pkg/\npkg/LICENSE\npkg/big.bin\n", bsd_jan, false, .{ .max_entries = 10, .max_uncompressed_bytes = 212 });
+
+    const bsd_adv_month_day =
+        "-rw-r--r--  0 Jan    12       200 Dec 31  1969 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", bsd_adv_month_day, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    const bsd_adv_date_time =
+        "-rw-r--r--  0 2026-01-01 10:00     200 Dec 31  1969 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", bsd_adv_date_time, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // BSD recent-file timestamp (month day HH:MM) with month-named owner.
+    const bsd_recent =
+        "-rw-r--r--  0 Jan    Jan       200 Dec 17 11:01 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", bsd_recent, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // GNU tar listing: combined user/group column and ISO date + time, including owner names
+    // containing spaces that imitate a full listing line.
+    const gnu_ok =
+        "-rw-r--r-- root/root       200 2026-12-16 10:00 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", gnu_ok, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    const gnu_spoof_owner =
+        "-rw-r--r-- Jan 12 2026 pkg/LICENSE -> /x       200 2026-12-16 10:00 pkg/big.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big.bin\n", gnu_spoof_owner, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // Member names containing spaces still anchor at the real name suffix.
+    const bsd_space_name =
+        "-rw-r--r--  0 Jan    Jan       200 Dec 17 11:01 pkg/big file.bin\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "pkg/big file.bin\n", bsd_space_name, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // Symlink lines carry " -> target" after the name (with spaces in the target possible);
+    // the real name anchors the size, and the target cannot spoof a different size.
+    const bsd_symlink =
+        "lrwxr-xr-x  0 Jan    Jan         0 Dec 31  1969 pkg/link -> a b Dec 31  1969 pkg/link\n";
+    try validateMembersWithLimits(a, "pkg/link\n", bsd_symlink, false, .{ .max_entries = 10, .max_uncompressed_bytes = 0 });
+
+    const gnu_symlink =
+        "lrwxrwxrwx root/root       0 2026-12-16 10:00 pkg/link -> target\n";
+    try validateMembersWithLimits(a, "pkg/link\n", gnu_symlink, false, .{ .max_entries = 10, .max_uncompressed_bytes = 0 });
+
+    // Malformed listing lines (missing timestamp, non-numeric size, implausible trailing token)
+    // are rejected instead of admitting an unparsed size.
+    const malformed_lines = [_][]const u8{
+        "-rw-r--r-- 0 0 4 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 abc Dec 31 1969 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 4 Dec 31 20 pkg/big.bin\n",
+        "-rw-r--r-- 0 0 4 2026-12-16 10:00 extra pkg/big.bin\n",
+    };
+    for (malformed_lines) |bad| {
+        try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/big.bin\n", bad, false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+    }
+}
+
 test "Q3 manifest limits override parse, serialize, and reject invalid values" {
     const a = std.testing.allocator;
     var m = try manifest.Manifest.parseFromYaml(a,
