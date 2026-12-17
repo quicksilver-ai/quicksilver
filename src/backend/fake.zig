@@ -5,12 +5,16 @@
 //! entries applied with `applyCatalogEntry`); `FakeConfig` holds only fake-only knobs (page
 //! size, allocation budget, fault toggles, commit holding).
 //!
-//! Each preset follows the contract of the real backend it stands in for (wrap support,
-//! memory domains, kernel languages, timeline rules, optional hooks). Handles are
-//! generation-tagged and table-allocated: a double release or a use after release is recorded
-//! as a violation and refused with a deterministic error.
+//! Metal and CUDA presets mirror the contract of the shipped backend they stand in for (wrap
+//! support, memory domains, kernel languages, timeline rules, optional hooks); a drift-guard test
+//! compares their optional hooks against `qs.backend.metal.vtable` / `qs.backend.cuda.vtable`.
+//! HIP and RDNA4 presets are provisional assumptions for the backends in `#310` (no shipped
+//! backend exists behind them yet). Handles are generation-tagged and table-allocated: a double
+//! release, a use after release or an invalid handle is recorded as a violation and refused with
+//! a deterministic error; `deinit` panics in tests while any leak or violation remains.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const qd = @import("quickdevice");
 const types = qs.types;
@@ -21,8 +25,8 @@ const MathMode = types.MathMode;
 const apple10_yaml = @embedFile("fixture_apple10_yaml");
 const gfx1201_yaml = @embedFile("fixture_gfx1201_yaml");
 
-/// Provisional GB10 profile mirroring the quickdevice fixture shape; GB10/Strix Halo entries
-/// land in quickdevice with the capability consolidation change.
+/// Provisional GB10 profile owned by the fake until quickdevice ships a GB10 entry (#321).
+/// Only keys `quickdevice.parseProfileYaml` parses are present.
 const provisional_gb10_yaml =
     \\schema_version: 1
     \\name: nvidia-gb10
@@ -36,24 +40,17 @@ const provisional_gb10_yaml =
     \\gpu_cores: 48
     \\cpu_cores: 20
     \\vram_gb: 128
-    \\max_buffer_bytes: 137438953472
-    \\recommended_working_set_bytes: 120259084288
     \\unified_memory: true
     \\memory_bandwidth_gbs: 273
     \\shared_mem_kb: 48
-    \\shared_mem_per_block_bytes: 49152
     \\max_threads_per_group: 1024
-    \\wave_size: 32
-    \\page_size: 4096
-    \\compute_capability_major: 12
-    \\compute_capability_minor: 1
-    \\compile_target: compute_121
-    \\device_join_key: "ordinal:0"
     \\driver_version: "CUDA 13.0"
     \\runtime_abi: qs-1
     \\features: [fp4, fp8, bf16, fp16, int8, tma, tensor_cores, flash_attn]
 ;
 
+/// Provisional Strix Halo (gfx1151) profile owned by the fake until quickdevice ships a
+/// gfx1151 entry (#321). Only keys `quickdevice.parseProfileYaml` parses are present.
 const provisional_gfx1151_yaml =
     \\schema_version: 1
     \\name: amd-strix-halo-gfx1151
@@ -67,16 +64,10 @@ const provisional_gfx1151_yaml =
     \\gpu_cores: 40
     \\cpu_cores: 32
     \\vram_gb: 128
-    \\max_buffer_bytes: 137438953472
-    \\recommended_working_set_bytes: 120259084288
     \\unified_memory: true
     \\memory_bandwidth_gbs: 256
     \\shared_mem_kb: 64
-    \\shared_mem_per_block_bytes: 65536
     \\max_threads_per_group: 1024
-    \\wave_size: 32
-    \\page_size: 4096
-    \\compile_target: gfx1151
     \\driver_version: "ROCm 6.4"
     \\runtime_abi: qs-1
     \\features: [rdna35, wmma_bf16, bf16, fp16, int8, wave32, flash_attn]
@@ -93,10 +84,10 @@ pub const PageSize = enum(u32) {
 };
 
 /// Where a preset's device facts come from. `yaml` is parsed by `quickdevice.parseProfileYaml`;
-/// `catalog_chip` selects a `quickdevice` catalog entry to fill missing fields.
+/// `catalog_id` is an exact `quickdevice` catalog `device_id` used to fill missing fields.
 pub const ProfileSource = struct {
     yaml: ?[]const u8 = null,
-    catalog_chip: ?[]const u8 = null,
+    catalog_id: ?[]const u8 = null,
     /// Driver version used when the parsed profile carries none (catalog-only entries).
     driver_version: ?[]const u8 = null,
     /// True while quickdevice does not yet ship a catalog/fixture entry for this device.
@@ -117,9 +108,9 @@ pub const Preset = enum {
         return switch (self) {
             .metal_m5 => .{ .yaml = apple10_yaml },
             .cuda_gb10 => .{ .yaml = provisional_gb10_yaml, .provisional = true },
-            .cuda_discrete => .{ .catalog_chip = "RTX 5090", .driver_version = "CUDA 13.0" },
+            .cuda_discrete => .{ .catalog_id = "nvidia-rtx-5090", .driver_version = "CUDA 13.0" },
             .rdna_strix_halo => .{ .yaml = provisional_gfx1151_yaml, .provisional = true },
-            .rdna4_discrete => .{ .yaml = gfx1201_yaml },
+            .rdna4_discrete => .{ .yaml = gfx1201_yaml, .catalog_id = "amd-rx-9070-xt-rdna4" },
         };
     }
 
@@ -149,7 +140,7 @@ pub const FakeConfig = struct {
 const TimelineMode = enum { deferred, single_producer_value_checked };
 
 /// Behavioural contract of the real backend each preset stands in for.
-const Contract = struct {
+pub const Contract = struct {
     wrap: bool,
     langs: []const hal.KernelLanguage,
     host_pinned: bool,
@@ -162,9 +153,15 @@ const Contract = struct {
     /// Whether a `device_local` allocation exposes `host_ptr` on a unified-memory device.
     device_local_host_visible: bool = false,
     timeline: TimelineMode,
+    /// True for HIP and RDNA4: provisional assumptions for `#310`, not parity with a shipped backend.
+    provisional: bool = false,
+    /// Mirror `cuda.zig` `setShared`: any shared-memory slot other than 0 is refused.
+    shared_mem_slot_zero: bool = false,
+    /// Mirror `metal.zig` `bufferAlloc`: a zero-length request allocates this many bytes (0 = refused).
+    zero_alloc_len: usize = 0,
 };
 
-fn contractFor(kind: hal.BackendKind) Contract {
+pub fn contractFor(kind: hal.BackendKind) Contract {
     return switch (kind) {
         .metal => .{
             .wrap = true,
@@ -177,6 +174,9 @@ fn contractFor(kind: hal.BackendKind) Contract {
             .metal_like = true,
             .device_local_host_visible = true,
             .timeline = .deferred,
+            .provisional = false,
+            .shared_mem_slot_zero = false,
+            .zero_alloc_len = 16,
         },
         .cuda => .{
             .wrap = false,
@@ -189,7 +189,11 @@ fn contractFor(kind: hal.BackendKind) Contract {
             .metal_like = false,
             .device_local_host_visible = false,
             .timeline = .single_producer_value_checked,
+            .provisional = false,
+            .shared_mem_slot_zero = true,
+            .zero_alloc_len = 0,
         },
+        // Provisional assumptions for the HIP backend (#310); no shipped backend yet.
         .hip => .{
             .wrap = true,
             .langs = &[_]hal.KernelLanguage{.hip_c},
@@ -201,7 +205,11 @@ fn contractFor(kind: hal.BackendKind) Contract {
             .metal_like = false,
             .device_local_host_visible = true,
             .timeline = .single_producer_value_checked,
+            .provisional = true,
+            .shared_mem_slot_zero = true,
+            .zero_alloc_len = 0,
         },
+        // Provisional assumptions for the direct RDNA4 HSA backend (#310); no shipped backend yet.
         .rdna4_hsa => .{
             .wrap = false,
             .langs = &[_]hal.KernelLanguage{.hsaco},
@@ -213,6 +221,9 @@ fn contractFor(kind: hal.BackendKind) Contract {
             .metal_like = false,
             .device_local_host_visible = false,
             .timeline = .single_producer_value_checked,
+            .provisional = true,
+            .shared_mem_slot_zero = true,
+            .zero_alloc_len = 0,
         },
     };
 }
@@ -288,7 +299,7 @@ pub const CommandRecord = struct {
     waits: usize,
 };
 
-pub const ViolationKind = enum { double_release, use_after_release };
+pub const ViolationKind = enum { double_release, use_after_release, invalid_handle, registry_full };
 
 pub const Violation = struct {
     kind: ViolationKind,
@@ -435,11 +446,25 @@ var g_last_error_len: usize = 0;
 var g_active_device: ?*FakeDevice = null;
 var g_next_serial: std.atomic.Value(u32) = .init(1);
 var g_devices: [32]?*FakeDevice = @splat(null);
+/// Violations recorded when no owning device could be resolved from the handle (wrong tag,
+/// unknown serial, or registry overflow). Folded into `FakeDevice.isClean()` and `destroy`.
+var g_orphan_violations: usize = 0;
 
 fn setGlobalError(msg: []const u8) void {
     const n = @min(msg.len, g_last_error_buf.len);
     @memcpy(g_last_error_buf[0..n], msg[0..n]);
     g_last_error_len = n;
+}
+
+fn recordOrphanViolation(kind: ViolationKind, what: []const u8) void {
+    g_orphan_violations += 1;
+    var buf: [128]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "violation: {s} ({s})", .{ @tagName(kind), what }) catch "violation";
+    setGlobalError(s);
+}
+
+pub fn orphanViolationCount() usize {
+    return g_orphan_violations;
 }
 
 fn deviceBySerial(serial: u32) ?*FakeDevice {
@@ -451,7 +476,7 @@ fn deviceBySerial(serial: u32) ?*FakeDevice {
     return null;
 }
 
-fn registerDevice(self: *FakeDevice) void {
+fn registerDevice(self: *FakeDevice) Error!void {
     for (g_devices) |ent| {
         if (ent == self) return;
     }
@@ -461,6 +486,8 @@ fn registerDevice(self: *FakeDevice) void {
             return;
         }
     }
+    self.recordViolation(.registry_full, "device registry");
+    return Error.OutOfMemory;
 }
 
 /// Device state. The VTable's `*anyopaque` device handle points here.
@@ -494,6 +521,10 @@ pub const FakeDevice = struct {
 
     bytes_allocated: usize = 0,
     bytes_allocated_max: usize = 0,
+    /// Commands disposed through `disposeCmd` (commit/wait or release paths).
+    disposed_cmds: usize = 0,
+    /// Set when this device failed to register because `g_devices` was full.
+    registry_failed: bool = false,
 
     alloc_budget_bytes: ?usize = null,
     hold_commits: bool = false,
@@ -522,7 +553,7 @@ pub const FakeDevice = struct {
         var profile = try buildProfile(allocator, config);
         errdefer profile.deinit(allocator);
         const backend = deriveBackend(&profile) orelse return Error.UnsupportedOperation;
-        const entry = findCatalogEntry(&profile, config.source.catalog_chip);
+        const entry = findCatalogEntry(&profile, config.source.catalog_id);
         const vram_gb: u64 = if (profile.vram_gb > 0) profile.vram_gb else if (entry) |e| e.default_vram_gb else 0;
         const info = deviceInfoFrom(&profile, vram_gb, backend);
         const serial = g_next_serial.fetchAdd(1, .monotonic);
@@ -545,8 +576,11 @@ pub const FakeDevice = struct {
         return fake_dev;
     }
 
-    fn register(self: *FakeDevice) void {
-        registerDevice(self);
+    fn register(self: *FakeDevice) Error!void {
+        registerDevice(self) catch |err| {
+            self.registry_failed = true;
+            return err;
+        };
     }
 
     pub fn initPreset(allocator: std.mem.Allocator, preset: Preset) Error!FakeDevice {
@@ -560,7 +594,8 @@ pub const FakeDevice = struct {
         const self = allocator.create(FakeDevice) catch return Error.OutOfMemory;
         errdefer allocator.destroy(self);
         self.* = try init(allocator, config);
-        self.activate();
+        errdefer self.deinitUnchecked();
+        try self.activate();
         return self;
     }
 
@@ -568,13 +603,26 @@ pub const FakeDevice = struct {
         return create(allocator, preset.config());
     }
 
+    /// Release the device heap slot. In tests, panics when the device is not clean (leaked
+    /// objects, lifetime violations, failed registration) so negative tests cannot discard a
+    /// violation silently. Clean up and `clearViolations()` first.
     pub fn destroy(self: *FakeDevice) void {
+        if (builtin.is_test and !self.isClean()) {
+            @panic("FakeDevice destroyed with leaks or lifetime violations");
+        }
         const allocator = self.allocator;
         self.deinit();
         allocator.destroy(self);
     }
 
     pub fn deinit(self: *FakeDevice) void {
+        if (builtin.is_test and !self.isClean()) {
+            @panic("FakeDevice deinit with leaks or lifetime violations");
+        }
+        self.deinitUnchecked();
+    }
+
+    fn deinitUnchecked(self: *FakeDevice) void {
         if (g_active_device == self) g_active_device = null;
         for (&g_devices) |*ent| {
             if (ent.* == self) ent.* = null;
@@ -598,7 +646,8 @@ pub const FakeDevice = struct {
         self.profile.deinit(self.allocator);
     }
 
-    /// True when every allocated object was released and no lifetime violation was recorded.
+    /// True when every allocated object was released and no lifetime violation was recorded
+    /// (device-local or orphaned).
     pub fn isClean(self: *const FakeDevice) bool {
         return self.buffer_tbl.live == 0 and
             self.kernel_tbl.live == 0 and
@@ -606,11 +655,15 @@ pub const FakeDevice = struct {
             self.event_tbl.live == 0 and
             self.cmd_tbl.live == 0 and
             self.graph_tbl.live == 0 and
-            self.violations.items.len == 0;
+            self.violations.items.len == 0 and
+            !self.registry_failed and
+            g_orphan_violations == 0;
     }
 
     pub fn clearViolations(self: *FakeDevice) void {
         self.violations.clearRetainingCapacity();
+        self.registry_failed = false;
+        g_orphan_violations = 0;
     }
 
     pub fn setLastError(self: *FakeDevice, comptime fmt: []const u8, args: anytype) void {
@@ -624,9 +677,10 @@ pub const FakeDevice = struct {
     }
 
     /// Register this device for handle resolution and make it the one returned by
-    /// `vt.deviceInitDefault` (unregistered by `deinit`).
-    pub fn activate(self: *FakeDevice) void {
-        self.register();
+    /// `vt.deviceInitDefault` (unregistered by `deinit`). Fails when the global registry
+    /// (`g_devices`, 32 slots) is full; the caller's device is not dropped silently.
+    pub fn activate(self: *FakeDevice) Error!void {
+        try self.register();
         g_active_device = self;
     }
 
@@ -647,8 +701,17 @@ pub const FakeDevice = struct {
     fn eventPtr(self: *FakeDevice, raw: *anyopaque) Error!*EventObj {
         switch (self.event_tbl.lookup(self.serial, raw)) {
             .found => |o| return o,
-            .cross_device => return Error.UnsupportedOperation,
-            .wrong_kind => return Error.InvalidShape,
+            .cross_device => {
+                if (deviceBySerial(rawSerial(@intFromPtr(raw))) == null) {
+                    recordOrphanViolation(.invalid_handle, "event");
+                    return Error.InvalidShape;
+                }
+                return Error.UnsupportedOperation;
+            },
+            .wrong_kind => {
+                self.recordViolation(.invalid_handle, "event");
+                return Error.InvalidShape;
+            },
             .stale, .invalid => {
                 self.recordViolation(.use_after_release, "event");
                 return Error.InvalidShape;
@@ -659,8 +722,17 @@ pub const FakeDevice = struct {
     fn kernelPtr(self: *FakeDevice, raw: *anyopaque) Error!*KernelObj {
         switch (self.kernel_tbl.lookup(self.serial, raw)) {
             .found => |o| return o,
-            .cross_device => return Error.UnsupportedOperation,
-            .wrong_kind => return Error.InvalidShape,
+            .cross_device => {
+                if (deviceBySerial(rawSerial(@intFromPtr(raw))) == null) {
+                    recordOrphanViolation(.invalid_handle, "kernel");
+                    return Error.InvalidShape;
+                }
+                return Error.UnsupportedOperation;
+            },
+            .wrong_kind => {
+                self.recordViolation(.invalid_handle, "kernel");
+                return Error.InvalidShape;
+            },
             .stale, .invalid => {
                 self.recordViolation(.use_after_release, "kernel");
                 return Error.InvalidShape;
@@ -671,8 +743,17 @@ pub const FakeDevice = struct {
     fn bufferPtr(self: *FakeDevice, raw: *anyopaque) Error!*BufferObj {
         switch (self.buffer_tbl.lookup(self.serial, raw)) {
             .found => |o| return o,
-            .cross_device => return Error.UnsupportedOperation,
-            .wrong_kind => return Error.InvalidShape,
+            .cross_device => {
+                if (deviceBySerial(rawSerial(@intFromPtr(raw))) == null) {
+                    recordOrphanViolation(.invalid_handle, "buffer");
+                    return Error.InvalidShape;
+                }
+                return Error.UnsupportedOperation;
+            },
+            .wrong_kind => {
+                self.recordViolation(.invalid_handle, "buffer");
+                return Error.InvalidShape;
+            },
             .stale, .invalid => {
                 self.recordViolation(.use_after_release, "buffer");
                 return Error.InvalidShape;
@@ -698,7 +779,8 @@ pub const FakeDevice = struct {
 
     pub fn vtable(self: *FakeDevice) hal.VTable {
         // Register at the caller's current address (a FakeDevice may have been returned by value).
-        self.register();
+        // Registry overflow is recorded as a violation on the device and in orphan state.
+        self.register() catch {};
         g_active_device = self;
         return .{
             .kind = self.info.backend,
@@ -799,19 +881,21 @@ pub const FakeDevice = struct {
 };
 
 // ── Profile helpers (quickdevice is the single source of capability facts) ──
+// TEMPORARY pending `#305` (H1): `deriveBackend`, `deriveApiVersion`, `deriveWarpSize`,
+// `deriveSharedMemBlock`, `deriveMatrixAccel`, `deviceInfoFrom` and `profileInfo` fill
+// `DeviceInfo` from `quickdevice` profiles until H1's `DeviceProfile`/backend hooks own it.
 
-fn findCatalogEntry(profile: *const qd.DeviceProfile, chip_hint: ?[]const u8) ?*const qd.CatalogEntry {
-    if (chip_hint) |c| {
-        if (qd.probe.lookupCatalogByChip(c)) |e| return e;
-    }
-    if (profile.chip.len > 0) {
-        if (qd.probe.lookupCatalogByChip(profile.chip)) |e| return e;
-    }
-    if (profile.device_id.len > 0) {
-        if (qd.probe.lookupCatalogByChip(profile.device_id)) |e| return e;
-    }
-    if (profile.gpu_family.len > 0) {
-        if (qd.probe.lookupCatalogByGfxFamily(profile.gpu_family)) |e| return e;
+/// Exact-match lookup over `qd.probe.CATALOG` by `device_id` (no substring or family rule).
+fn findCatalogEntry(profile: *const qd.DeviceProfile, id_hint: ?[]const u8) ?*const qd.CatalogEntry {
+    if (id_hint) |id| return catalogById(id);
+    if (profile.device_id.len > 0) return catalogById(profile.device_id);
+    return null;
+}
+
+fn catalogById(id: []const u8) ?*const qd.CatalogEntry {
+    if (id.len == 0) return null;
+    for (&qd.probe.CATALOG) |*entry| {
+        if (std.mem.eql(u8, entry.device_id, id)) return entry;
     }
     return null;
 }
@@ -825,7 +909,11 @@ fn buildProfile(allocator: std.mem.Allocator, config: FakeConfig) Error!qd.Devic
     else
         .{};
     errdefer profile.deinit(allocator);
-    if (findCatalogEntry(&profile, config.source.catalog_chip)) |entry| {
+    if (config.source.catalog_id) |id| {
+        // An explicit catalog id must resolve exactly; an unknown id is a preset bug.
+        const entry = catalogById(id) orelse return Error.InvalidShape;
+        qd.probe.applyCatalogEntry(allocator, &profile, entry) catch return Error.OutOfMemory;
+    } else if (findCatalogEntry(&profile, null)) |entry| {
         qd.probe.applyCatalogEntry(allocator, &profile, entry) catch return Error.OutOfMemory;
     }
     if (profile.driver_version.len == 0) {
@@ -844,6 +932,16 @@ fn deriveBackend(profile: *const qd.DeviceProfile) ?hal.BackendKind {
     return null;
 }
 
+// These fields do not exist on `qd.DeviceProfile` yet (quickdevice `#321`). Fail the build the
+// moment quickdevice adds any of them so the fallback below is replaced with the real field.
+comptime {
+    for (.{ "api_version", "wave_size", "shared_mem_per_block_bytes", "max_buffer_bytes", "recommended_working_set_bytes" }) |field| {
+        if (@hasField(qd.DeviceProfile, field)) {
+            @compileError("quickdevice DeviceProfile now has field '" ++ field ++ "'; adopt it in fake.zig and drop the fallback");
+        }
+    }
+}
+
 fn apiVersionFromDriver(driver: []const u8) u32 {
     var it = std.mem.tokenizeAny(u8, driver, " \t");
     _ = it.next() orelse return 0;
@@ -855,24 +953,15 @@ fn apiVersionFromDriver(driver: []const u8) u32 {
 }
 
 fn deriveApiVersion(profile: *const qd.DeviceProfile) u32 {
-    if (comptime @hasField(qd.DeviceProfile, "api_version")) {
-        if (profile.api_version != 0) return profile.api_version;
-    }
     return apiVersionFromDriver(profile.driver_version);
 }
 
 fn deriveWarpSize(profile: *const qd.DeviceProfile) u32 {
-    if (comptime @hasField(qd.DeviceProfile, "wave_size")) {
-        if (profile.wave_size != 0) return profile.wave_size;
-    }
     if (profile.hasFeature("wave64")) return 64;
     return 32;
 }
 
 fn deriveSharedMemBlock(profile: *const qd.DeviceProfile) u32 {
-    if (comptime @hasField(qd.DeviceProfile, "shared_mem_per_block_bytes")) {
-        if (profile.shared_mem_per_block_bytes > 0) return profile.shared_mem_per_block_bytes;
-    }
     return profile.shared_mem_kb *| 1024;
 }
 
@@ -884,15 +973,11 @@ fn deriveMatrixAccel(profile: *const qd.DeviceProfile) hal.MatrixAccel {
     return .none;
 }
 
+/// TEMPORARY pending `#305` (H1): derives `DeviceInfo` from the `quickdevice` profile until H1's
+/// `DeviceProfile` exposes buffer/working-set limits and the real backends populate `DeviceInfo`.
 fn deviceInfoFrom(profile: *const qd.DeviceProfile, vram_gb: u64, backend: hal.BackendKind) hal.DeviceInfo {
-    var max_b: u64 = 0;
-    var rec: u64 = 0;
-    if (comptime @hasField(qd.DeviceProfile, "max_buffer_bytes")) {
-        max_b = profile.max_buffer_bytes;
-        rec = profile.recommended_working_set_bytes;
-    }
-    if (max_b == 0) max_b = vram_gb *| (1024 * 1024 * 1024);
-    if (rec == 0) rec = max_b - (max_b / 8);
+    const max_b: u64 = vram_gb *| (1024 * 1024 * 1024);
+    const rec: u64 = max_b - (max_b / 8);
     var info: hal.DeviceInfo = .{
         .backend = backend,
         .max_buffer_bytes = max_b,
@@ -916,7 +1001,7 @@ pub fn profileInfo(allocator: std.mem.Allocator, config: FakeConfig) Error!hal.D
     var profile = try buildProfile(allocator, config);
     defer profile.deinit(allocator);
     const backend = deriveBackend(&profile) orelse return Error.UnsupportedOperation;
-    const entry = findCatalogEntry(&profile, config.source.catalog_chip);
+    const entry = findCatalogEntry(&profile, config.source.catalog_id);
     const vram_gb: u64 = if (profile.vram_gb > 0) profile.vram_gb else if (entry) |e| e.default_vram_gb else 0;
     return deviceInfoFrom(&profile, vram_gb, backend);
 }
@@ -943,9 +1028,18 @@ const StreamResolved = struct { dev: *FakeDevice, s: *StreamObj };
 
 fn resolveStream(stream_raw: *anyopaque) Error!StreamResolved {
     const h = @intFromPtr(stream_raw);
-    if (h == 0) return Error.InvalidShape;
-    if (rawTag(h) != TAG_STREAM) return Error.UnsupportedOperation;
-    const d = deviceBySerial(rawSerial(h)) orelse return Error.InvalidShape;
+    if (h == 0) {
+        recordOrphanViolation(.invalid_handle, "stream");
+        return Error.InvalidShape;
+    }
+    if (rawTag(h) != TAG_STREAM) {
+        recordOrphanViolation(.invalid_handle, "stream");
+        return Error.UnsupportedOperation;
+    }
+    const d = deviceBySerial(rawSerial(h)) orelse {
+        recordOrphanViolation(.invalid_handle, "stream");
+        return Error.InvalidShape;
+    };
     switch (d.stream_tbl.lookup(d.serial, stream_raw)) {
         .found => |o| return .{ .dev = d, .s = o },
         .cross_device => return Error.UnsupportedOperation,
@@ -960,9 +1054,18 @@ const CmdResolved = struct { dev: *FakeDevice, cmd: *CmdObj };
 
 fn resolveCmd(cmd_raw: *anyopaque) Error!CmdResolved {
     const h = @intFromPtr(cmd_raw);
-    if (h == 0) return Error.InvalidShape;
-    if (rawTag(h) != TAG_CMD) return Error.UnsupportedOperation;
-    const d = deviceBySerial(rawSerial(h)) orelse return Error.InvalidShape;
+    if (h == 0) {
+        recordOrphanViolation(.invalid_handle, "command");
+        return Error.InvalidShape;
+    }
+    if (rawTag(h) != TAG_CMD) {
+        recordOrphanViolation(.invalid_handle, "command");
+        return Error.UnsupportedOperation;
+    }
+    const d = deviceBySerial(rawSerial(h)) orelse {
+        recordOrphanViolation(.invalid_handle, "command");
+        return Error.InvalidShape;
+    };
     switch (d.cmd_tbl.lookup(d.serial, cmd_raw)) {
         .found => |o| return .{ .dev = d, .cmd = o },
         .cross_device => return Error.UnsupportedOperation,
@@ -991,11 +1094,11 @@ fn streamCreate(dev_raw: *anyopaque) Error!*anyopaque {
 fn streamRelease(stream_raw: *anyopaque) void {
     const h = @intFromPtr(stream_raw);
     if (h == 0 or rawTag(h) != TAG_STREAM) {
-        setGlobalError("streamRelease: invalid handle");
+        recordOrphanViolation(.invalid_handle, "stream");
         return;
     }
     const d = deviceBySerial(rawSerial(h)) orelse {
-        setGlobalError("streamRelease: unknown device");
+        recordOrphanViolation(.invalid_handle, "stream");
         return;
     };
     switch (d.stream_tbl.release(d.serial, stream_raw)) {
@@ -1010,17 +1113,20 @@ fn streamRelease(stream_raw: *anyopaque) void {
 fn bufferAlloc(dev_raw: *anyopaque, len: usize, domain_req: hal.MemoryDomain) Error!hal.RawBuffer {
     const self = dev(dev_raw);
     if (self.takeFault(&self.fail_next_alloc)) |e| return e;
-    if (len == 0) return Error.InvalidShape;
+    const actual_len: usize = if (len == 0) blk: {
+        if (self.contract.zero_alloc_len == 0) return Error.InvalidShape;
+        break :blk self.contract.zero_alloc_len;
+    } else len;
     if (!self.contract.host_pinned and domain_req == .host_pinned) {
         self.setLastError("bufferAlloc: host_pinned is unsupported on {s}", .{@tagName(self.info.backend)});
         return Error.UnsupportedOperation;
     }
-    if (len > self.info.max_buffer_bytes) {
-        self.setLastError("bufferAlloc: {d} exceeds max_buffer_bytes {d}", .{ len, self.info.max_buffer_bytes });
+    if (actual_len > self.info.max_buffer_bytes) {
+        self.setLastError("bufferAlloc: {d} exceeds max_buffer_bytes {d}", .{ actual_len, self.info.max_buffer_bytes });
         return Error.BufferAllocFailed;
     }
     const page = self.config.page_size.bytes();
-    const alloc_len = types.alignUp(len, page);
+    const alloc_len = types.alignUp(actual_len, page);
     if (self.alloc_budget_bytes) |budget| {
         if (self.bytes_allocated + alloc_len > budget) {
             self.setLastError("bufferAlloc: {d} page-rounded bytes would exceed budget {d}", .{ alloc_len, budget });
@@ -1040,7 +1146,7 @@ fn bufferAlloc(dev_raw: *anyopaque, len: usize, domain_req: hal.MemoryDomain) Er
     };
     obj.* = .{
         .backing = backing,
-        .len = len,
+        .len = actual_len,
         .alloc_len = alloc_len,
         .owned = true,
         .domain = domain,
@@ -1057,7 +1163,7 @@ fn bufferAlloc(dev_raw: *anyopaque, len: usize, domain_req: hal.MemoryDomain) Er
     return .{
         .raw = handle,
         .host_ptr = if (host_visible) backing else null,
-        .len = len,
+        .len = actual_len,
         .domain = domain,
     };
 }
@@ -1094,29 +1200,39 @@ fn bufferWrapHostNoCopy(dev_raw: *anyopaque, aligned_ptr: *anyopaque, aligned_le
 
 fn bufferRetain(buf_raw: *anyopaque) ?*anyopaque {
     const h = @intFromPtr(buf_raw);
-    if (h == 0 or rawTag(h) != TAG_BUFFER) return null;
-    const d = deviceBySerial(rawSerial(h)) orelse return null;
+    if (h == 0 or rawTag(h) != TAG_BUFFER) {
+        recordOrphanViolation(.invalid_handle, "buffer");
+        return null;
+    }
+    const d = deviceBySerial(rawSerial(h)) orelse {
+        recordOrphanViolation(.invalid_handle, "buffer");
+        return null;
+    };
     switch (d.buffer_tbl.lookup(d.serial, buf_raw)) {
         .found => |obj| {
             obj.refs += 1;
             return buf_raw;
         },
+        .wrong_kind => {
+            d.recordViolation(.invalid_handle, "buffer");
+            return null;
+        },
         .stale, .invalid => {
             d.recordViolation(.use_after_release, "buffer");
             return null;
         },
-        else => return null,
+        .cross_device => return null,
     }
 }
 
 fn bufferRelease(buf_raw: *anyopaque) void {
     const h = @intFromPtr(buf_raw);
     if (h == 0 or rawTag(h) != TAG_BUFFER) {
-        setGlobalError("bufferRelease: invalid handle");
+        recordOrphanViolation(.invalid_handle, "buffer");
         return;
     }
     const d = deviceBySerial(rawSerial(h)) orelse {
-        setGlobalError("bufferRelease: unknown device");
+        recordOrphanViolation(.invalid_handle, "buffer");
         return;
     };
     switch (d.buffer_tbl.lookup(d.serial, buf_raw)) {
@@ -1136,7 +1252,8 @@ fn bufferRelease(buf_raw: *anyopaque) void {
                 .use_after_release => d.recordViolation(.use_after_release, "buffer"),
             }
         },
-        .cross_device, .wrong_kind => d.recordViolation(.use_after_release, "buffer"),
+        .wrong_kind => d.recordViolation(.invalid_handle, "buffer"),
+        .cross_device => d.recordViolation(.use_after_release, "buffer"),
         .stale, .invalid => {
             switch (d.buffer_tbl.release(d.serial, buf_raw)) {
                 .double_release => d.recordViolation(.double_release, "buffer"),
@@ -1231,11 +1348,11 @@ fn kernelCompile(
 fn kernelRelease(handle_raw: *anyopaque) void {
     const h = @intFromPtr(handle_raw);
     if (h == 0 or rawTag(h) != TAG_KERNEL) {
-        setGlobalError("kernelRelease: invalid handle");
+        recordOrphanViolation(.invalid_handle, "kernel");
         return;
     }
     const d = deviceBySerial(rawSerial(h)) orelse {
-        setGlobalError("kernelRelease: unknown device");
+        recordOrphanViolation(.invalid_handle, "kernel");
         return;
     };
     switch (d.kernel_tbl.release(d.serial, handle_raw)) {
@@ -1261,11 +1378,11 @@ fn eventCreate(dev_raw: *anyopaque) Error!*anyopaque {
 fn eventRelease(ev_raw: *anyopaque) void {
     const h = @intFromPtr(ev_raw);
     if (h == 0 or rawTag(h) != TAG_EVENT) {
-        setGlobalError("eventRelease: invalid handle");
+        recordOrphanViolation(.invalid_handle, "event");
         return;
     }
     const d = deviceBySerial(rawSerial(h)) orelse {
-        setGlobalError("eventRelease: unknown device");
+        recordOrphanViolation(.invalid_handle, "event");
         return;
     };
     switch (d.event_tbl.release(d.serial, ev_raw)) {
@@ -1277,26 +1394,36 @@ fn eventRelease(ev_raw: *anyopaque) void {
 
 fn eventValue(ev_raw: *anyopaque) u64 {
     const h = @intFromPtr(ev_raw);
-    if (h == 0 or rawTag(h) != TAG_EVENT) return 0;
-    const d = deviceBySerial(rawSerial(h)) orelse return 0;
+    if (h == 0 or rawTag(h) != TAG_EVENT) {
+        recordOrphanViolation(.invalid_handle, "event");
+        return 0;
+    }
+    const d = deviceBySerial(rawSerial(h)) orelse {
+        recordOrphanViolation(.invalid_handle, "event");
+        return 0;
+    };
     switch (d.event_tbl.lookup(d.serial, ev_raw)) {
         .found => |ev| return ev.value,
+        .wrong_kind => {
+            d.recordViolation(.invalid_handle, "event");
+            return 0;
+        },
         .stale, .invalid => {
             d.recordViolation(.use_after_release, "event");
             return 0;
         },
-        else => return 0,
+        .cross_device => return 0,
     }
 }
 
 fn eventSignalCpu(ev_raw: *anyopaque, value: u64) void {
     const h = @intFromPtr(ev_raw);
     if (h == 0 or rawTag(h) != TAG_EVENT) {
-        setGlobalError("eventSignalCpu: invalid handle");
+        recordOrphanViolation(.invalid_handle, "event");
         return;
     }
     const d = deviceBySerial(rawSerial(h)) orelse {
-        setGlobalError("eventSignalCpu: unknown device");
+        recordOrphanViolation(.invalid_handle, "event");
         return;
     };
     switch (d.event_tbl.lookup(d.serial, ev_raw)) {
@@ -1309,8 +1436,9 @@ fn eventSignalCpu(ev_raw: *anyopaque, value: u64) void {
                 .stream_id = 0,
             }) catch {};
         },
+        .wrong_kind => d.recordViolation(.invalid_handle, "event"),
         .stale, .invalid => d.recordViolation(.use_after_release, "event"),
-        else => {},
+        .cross_device => {},
     }
 }
 
@@ -1440,12 +1568,16 @@ fn encSetBytes(enc_raw: *anyopaque, _: *const anyopaque, len: usize, slot: u32) 
     }
 }
 
-fn encSetSharedMem(enc_raw: *anyopaque, len: usize, _: u32) void {
+fn encSetSharedMem(enc_raw: *anyopaque, len: usize, slot: u32) void {
     const cres = resolveCmd(enc_raw) catch return;
     const self = cres.dev;
     const cmd = cres.cmd;
     if (!cmd.encoding or cmd.committed) {
         cmd.failed = cmd.failed orelse Error.EncoderBeginFailed;
+        return;
+    }
+    if (self.contract.shared_mem_slot_zero and slot != 0) {
+        cmd.failed = cmd.failed orelse Error.UnsupportedOperation;
         return;
     }
     if (len > self.info.shared_mem_per_block_bytes) {
@@ -1636,6 +1768,7 @@ fn disposeCmd(self: *FakeDevice, cmd: *CmdObj) void {
     cmd.waits.deinit(self.allocator);
     cmd.signals.deinit(self.allocator);
     self.allocator.destroy(cmd);
+    self.disposed_cmds += 1;
 }
 
 fn cmdCommitAsync(cmd_raw: *anyopaque) Error!void {
@@ -1690,11 +1823,11 @@ fn cmdCommitAndWait(cmd_raw: *anyopaque) Error!hal.Timing {
 fn cmdRelease(cmd_raw: *anyopaque) void {
     const h = @intFromPtr(cmd_raw);
     if (h == 0 or rawTag(h) != TAG_CMD) {
-        setGlobalError("cmdRelease: invalid handle");
+        recordOrphanViolation(.invalid_handle, "command");
         return;
     }
     const d = deviceBySerial(rawSerial(h)) orelse {
-        setGlobalError("cmdRelease: unknown device");
+        recordOrphanViolation(.invalid_handle, "command");
         return;
     };
     switch (d.cmd_tbl.release(d.serial, cmd_raw)) {
@@ -1716,7 +1849,13 @@ fn graphLaunch(stream_raw: *anyopaque, native_graph: *anyopaque, patch_tensors: 
 
 fn graphRelease(native_graph: *anyopaque) void {
     const h = @intFromPtr(native_graph);
-    if (h == 0 or rawTag(h) != TAG_GRAPH) return;
-    const d = deviceBySerial(rawSerial(h)) orelse return;
+    if (h == 0 or rawTag(h) != TAG_GRAPH) {
+        recordOrphanViolation(.invalid_handle, "graph");
+        return;
+    }
+    const d = deviceBySerial(rawSerial(h)) orelse {
+        recordOrphanViolation(.invalid_handle, "graph");
+        return;
+    };
     d.releaseGraph(native_graph);
 }

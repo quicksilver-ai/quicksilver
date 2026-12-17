@@ -3,6 +3,7 @@
 //! directly by this test module and is never exported from `src/root.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const qd = @import("quickdevice");
 const fake = @import("fake.zig");
@@ -16,6 +17,13 @@ fn makeDev(preset: fake.Preset) !*fake.FakeDevice {
 
 fn makeDevCfg(cfg: fake.FakeConfig) !*fake.FakeDevice {
     return fake.FakeDevice.create(std.testing.allocator, cfg);
+}
+
+fn catalogById(id: []const u8) *const qd.CatalogEntry {
+    for (&qd.probe.CATALOG) |*entry| {
+        if (std.mem.eql(u8, entry.device_id, id)) return entry;
+    }
+    unreachable;
 }
 
 test "fake: not exported from the public library root" {
@@ -47,7 +55,7 @@ test "fake: presets derive DeviceInfo from quickdevice fixtures and catalog entr
         try std.testing.expectEqual(@as(u32, 1024), d.info.max_threads_per_block);
         try std.testing.expectEqualStrings("apple-m5", d.info.name());
         // Memory size comes from the quickdevice catalog entry (Apple M5 default_vram_gb).
-        const entry = qd.probe.lookupCatalogByChip("Apple M5").?;
+        const entry = catalogById("apple-m5");
         try std.testing.expectEqual(@as(u64, @as(u64, entry.default_vram_gb) * 1024 * 1024 * 1024), d.info.max_buffer_bytes);
         try std.testing.expectEqual(fake.PageSize.p16k, d.config.page_size);
     }
@@ -78,9 +86,10 @@ test "fake: presets derive DeviceInfo from quickdevice fixtures and catalog entr
     {
         const d = try makeDev(.cuda_discrete);
         defer d.destroy();
-        const entry = qd.probe.lookupCatalogByChip("RTX 5090").?;
+        const entry = catalogById("nvidia-rtx-5090");
         try std.testing.expectEqual(hal.BackendKind.cuda, d.info.backend);
-        try std.testing.expectEqualStrings("sm_100", d.profile.gpu_family);
+        try std.testing.expectEqualStrings(entry.gpu_family, d.profile.gpu_family);
+        try std.testing.expectEqualStrings(entry.device_id, d.profile.device_id);
         try std.testing.expectEqual(entry.unified_memory, d.info.has_unified_memory);
         try std.testing.expectEqual(entry.shared_mem_kb * 1024, d.info.shared_mem_per_block_bytes);
         try std.testing.expectEqual(entry.max_threads_per_group, d.info.max_threads_per_block);
@@ -115,6 +124,121 @@ test "fake: presets derive DeviceInfo from quickdevice fixtures and catalog entr
         try std.testing.expectEqual(@as(u16, 4), sh.info.apiMinor());
         try std.testing.expectEqual(@as(u32, 64 * 1024), sh.info.shared_mem_per_block_bytes);
         try std.testing.expectEqual(@as(u32, 32), sh.info.warp_size);
+    }
+}
+
+test "fake: catalog lookup is exact and provisional presets own their inputs until quickdevice lands entries" {
+    // Fail as soon as quickdevice ships an sm_121 or gfx1151 catalog entry, forcing removal
+    // of the fake-owned provisional YAML presets.
+    for (&qd.probe.CATALOG) |entry| {
+        try std.testing.expect(!std.mem.eql(u8, entry.gpu_family, "sm_121"));
+        try std.testing.expect(!std.mem.eql(u8, entry.gpu_family, "gfx1151"));
+    }
+
+    // No unparsed (dead) keys in the provisional YAMLs: every key must be one
+    // parseProfileYaml understands.
+    const parsed_keys = [_][]const u8{
+        "schema_version",       "name",            "device_id",             "chip",
+        "vendor",               "arch",            "os",                    "gpu_family",
+        "gpu_cores",            "cpu_cores",       "vram_gb",               "unified_memory",
+        "memory_bandwidth_gbs", "shared_mem_kb",   "max_threads_per_group", "runtime_abi",
+        "driver_version",       "os_version",      "endpoints",             "add_endpoints",
+        "remove_endpoints",     "remove_features", "features",              "add_features",
+        "tags",                 "add_tags",        "overrides",
+    };
+    for ([_]fake.Preset{ .cuda_gb10, .rdna_strix_halo }) |preset| {
+        const yaml = preset.source().yaml.?;
+        var lines = std.mem.tokenizeScalar(u8, yaml, '\n');
+        while (lines.next()) |line_raw| {
+            const line = std.mem.trim(u8, line_raw, " \t\r");
+            if (line.len == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.TestUnexpectedResult;
+            const key = line[0..colon];
+            var known = false;
+            for (parsed_keys) |k| {
+                if (std.mem.eql(u8, key, k)) {
+                    known = true;
+                    break;
+                }
+            }
+            try std.testing.expect(known);
+        }
+    }
+
+    // GB10/Strix Halo profile fields all survive parsing (no dropped keys).
+    {
+        const gb = try makeDev(.cuda_gb10);
+        defer gb.destroy();
+        try std.testing.expectEqual(@as(u32, 48), gb.profile.gpu_cores);
+        try std.testing.expectEqual(@as(u32, 20), gb.profile.cpu_cores);
+        try std.testing.expectEqual(@as(u32, 273), gb.profile.memory_bandwidth_gbs);
+        try std.testing.expectEqual(@as(u32, 48), gb.profile.shared_mem_kb);
+        try std.testing.expectEqual(@as(u32, 1024), gb.profile.max_threads_per_group);
+        try std.testing.expectEqualStrings("qs-1", gb.profile.runtime_abi);
+    }
+
+    // Exact device_id lookup: a chip display string is not a catalog id and fails loudly.
+    {
+        const bad = fake.FakeConfig{ .source = .{ .catalog_id = "RTX 5090" } };
+        try std.testing.expectError(Error.InvalidShape, fake.FakeDevice.create(std.testing.allocator, bad));
+
+        const good = fake.FakeConfig{ .source = .{ .catalog_id = "nvidia-rtx-5090", .driver_version = "CUDA 13.0" } };
+        const d = try makeDevCfg(good);
+        defer d.destroy();
+        const entry = catalogById("nvidia-rtx-5090");
+        try std.testing.expectEqualStrings(entry.device_id, d.profile.device_id);
+        try std.testing.expectEqual(hal.BackendKind.cuda, d.info.backend);
+        try std.testing.expectEqual(@as(u64, @as(u64, entry.default_vram_gb) * 1024 * 1024 * 1024), d.info.max_buffer_bytes);
+    }
+}
+
+test "fake: contract drift guard against shipped Metal and CUDA backends" {
+    // CUDA: optional hook null-ness matches qs.backend.cuda.vtable exactly.
+    {
+        const d = try makeDev(.cuda_discrete);
+        defer d.destroy();
+        const fvt = d.vtable();
+        const rvt = &qs.backend.cuda.vtable;
+        try std.testing.expectEqual(rvt.cmdBeginComputeConcurrent == null, fvt.cmdBeginComputeConcurrent == null);
+        try std.testing.expectEqual(rvt.encSetBuffers == null, fvt.encSetBuffers == null);
+        try std.testing.expectEqual(rvt.encReplayBatch == null, fvt.encReplayBatch == null);
+        try std.testing.expectEqual(rvt.graphInstantiate == null, fvt.graphInstantiate == null);
+        try std.testing.expectEqual(rvt.graphLaunch == null, fvt.graphLaunch == null);
+        try std.testing.expectEqual(rvt.graphRelease == null, fvt.graphRelease == null);
+        // bufferWrapHostNoCopy error matches the real CUDA backend (both UnsupportedOperation).
+        try std.testing.expectError(Error.UnsupportedOperation, rvt.bufferWrapHostNoCopy(@ptrFromInt(0x10), @ptrFromInt(0x10000), 0x10000));
+        try std.testing.expectError(Error.UnsupportedOperation, fvt.bufferWrapHostNoCopy(@ptrCast(d), @ptrFromInt(0x10000), 0x10000));
+        // Contract provisional flags: Metal and CUDA mirror shipped backends; HIP and RDNA4 are provisional (#310).
+        try std.testing.expectEqual(rvt.kind, fvt.kind);
+        try std.testing.expect(!d.contract.provisional);
+        try std.testing.expect(!fake.contractFor(.metal).provisional);
+        try std.testing.expect(!fake.contractFor(.cuda).provisional);
+        try std.testing.expect(fake.contractFor(.hip).provisional);
+        try std.testing.expect(fake.contractFor(.rdna4_hsa).provisional);
+    }
+    // HIP and RDNA4 presets carry the provisional flag.
+    {
+        const sh = try makeDev(.rdna_strix_halo);
+        defer sh.destroy();
+        try std.testing.expect(sh.contract.provisional);
+        const r4 = try makeDev(.rdna4_discrete);
+        defer r4.destroy();
+        try std.testing.expect(r4.contract.provisional);
+    }
+    // Metal: optional hook null-ness matches the shipped Metal vtable on macOS.
+    if (builtin.os.tag == .macos) {
+        const d = try makeDev(.metal_m5);
+        defer d.destroy();
+        const fvt = d.vtable();
+        const rvt = &qs.backend.metal.vtable;
+        try std.testing.expectEqual(rvt.cmdBeginComputeConcurrent == null, fvt.cmdBeginComputeConcurrent == null);
+        try std.testing.expectEqual(rvt.encSetBuffers == null, fvt.encSetBuffers == null);
+        try std.testing.expectEqual(rvt.encReplayBatch == null, fvt.encReplayBatch == null);
+        try std.testing.expectEqual(rvt.graphInstantiate == null, fvt.graphInstantiate == null);
+        try std.testing.expectEqual(rvt.graphLaunch == null, fvt.graphLaunch == null);
+        try std.testing.expectEqual(rvt.graphRelease == null, fvt.graphRelease == null);
+        try std.testing.expectEqual(rvt.kind, fvt.kind);
+        try std.testing.expect(!d.contract.provisional);
     }
 }
 
@@ -245,7 +369,15 @@ test "fake: buffer alloc, memory domains, copy semantics and bounds" {
             var big4: [4]u8 = undefined;
             try std.testing.expectError(Error.InvalidShape, buf.copyToHost(stream, &big4, 254));
             try std.testing.expectError(Error.InvalidShape, buf.copyFromHost(stream, 300, ""));
-            try std.testing.expectError(Error.InvalidShape, qs.Buffer.alloc(dev, 0));
+            if (preset == .metal_m5) {
+                // Mirror metal.zig bufferAlloc: len == 0 allocates 16 bytes.
+                const z = try vt.bufferAlloc(dev.raw, 0, .unified_shared);
+                try std.testing.expectEqual(@as(usize, 16), z.len);
+                try std.testing.expect(z.host_ptr != null);
+                vt.bufferRelease(z.raw);
+            } else {
+                try std.testing.expectError(Error.InvalidShape, qs.Buffer.alloc(dev, 0));
+            }
         }
         try std.testing.expectEqual(@as(usize, 5), d.copies.items.len);
         try std.testing.expect(d.isClean());
@@ -311,6 +443,174 @@ test "fake: refcount release and leak reporting (isClean false on leak)" {
     vt.cmdRelease(leak_cmd);
     vt.eventRelease(leak_ev);
     vt.streamRelease(stream);
+    try std.testing.expect(d.isClean());
+}
+
+test "fake: shared memory slot != 0 is refused on CUDA fakes (matches cuda.zig setShared)" {
+    const d = try makeDev(.cuda_discrete);
+    defer d.destroy();
+    const vt = d.vtable();
+    const dev_raw: *anyopaque = @ptrCast(d);
+    {
+        const stream = try vt.streamCreate(dev_raw);
+        defer vt.streamRelease(stream);
+        const cmd = try vt.cmdBegin(stream, false);
+        const enc = try vt.cmdBeginCompute(cmd);
+        vt.encSetSharedMem(enc, 64, 1); // slot != 0 -> UnsupportedOperation
+        vt.encEnd(enc);
+        try std.testing.expectError(Error.UnsupportedOperation, vt.cmdCommitAsync(cmd));
+        vt.cmdRelease(cmd);
+
+        // slot 0 within the limit is accepted.
+        const cmd2 = try vt.cmdBegin(stream, false);
+        const enc2 = try vt.cmdBeginCompute(cmd2);
+        vt.encSetSharedMem(enc2, 64, 0);
+        vt.encEnd(enc2);
+        try vt.cmdCommitAsync(cmd2);
+        _ = try vt.cmdWait(cmd2);
+    }
+    try std.testing.expect(d.isClean());
+
+    // Metal accepts any slot index (no slot != 0 restriction).
+    const m = try makeDev(.metal_m5);
+    defer m.destroy();
+    const mvt = m.vtable();
+    const mraw: *anyopaque = @ptrCast(m);
+    {
+        const stream = try mvt.streamCreate(mraw);
+        defer mvt.streamRelease(stream);
+        const cmd = try mvt.cmdBegin(stream, false);
+        const enc = try mvt.cmdBeginCompute(cmd);
+        mvt.encSetSharedMem(enc, 64, 1);
+        mvt.encEnd(enc);
+        try mvt.cmdCommitAsync(cmd);
+        _ = try mvt.cmdWait(cmd);
+    }
+    try std.testing.expect(m.isClean());
+}
+
+test "fake: slot reuse aliasing - stale handle never touches the new object" {
+    const d = try makeDev(.cuda_gb10);
+    defer d.destroy();
+    const vt = d.vtable();
+    const dev_raw: *anyopaque = @ptrCast(d);
+    {
+        const stream = try vt.streamCreate(dev_raw);
+        defer vt.streamRelease(stream);
+
+        // Alloc A, release A, then alloc B: B must reuse the same table slot with a bumped gen.
+        const a = try vt.bufferAlloc(dev_raw, 64, .device_local);
+        const a_handle = @intFromPtr(a.raw);
+        const a_idx = a_handle & 0xFFFFF;
+        const a_gen: u16 = @intCast((a_handle >> 48) & 0xFFFF);
+        vt.bufferRelease(a.raw);
+        try std.testing.expectEqual(@as(usize, 0), d.buffer_tbl.live);
+
+        const b = try vt.bufferAlloc(dev_raw, 64, .device_local);
+        const b_handle = @intFromPtr(b.raw);
+        const b_idx = b_handle & 0xFFFFF;
+        const b_gen: u16 = @intCast((b_handle >> 48) & 0xFFFF);
+        try std.testing.expectEqual(a_idx, b_idx);
+        try std.testing.expect(b_gen != a_gen);
+        try vt.copyH2D(stream, b.raw, 0, "new!");
+        try std.testing.expectEqual(@as(usize, 1), d.buffer_tbl.live);
+        try std.testing.expectEqual(@as(usize, 0), d.violations.items.len);
+        try std.testing.expect(fake.orphanViolationCount() == 0);
+
+        // Error-returning call with stale A: refused and records a violation, B untouched.
+        try std.testing.expectError(Error.InvalidShape, vt.copyH2D(stream, a.raw, 0, "oops"));
+        try std.testing.expectEqual(@as(usize, 1), d.violations.items.len);
+        try std.testing.expectEqual(fake.ViolationKind.use_after_release, d.violations.items[0].kind);
+        var out: [4]u8 = undefined;
+        try vt.copyD2H(stream, &out, b.raw, 0);
+        try std.testing.expectEqualStrings("new!", &out);
+        try std.testing.expect(!d.isClean());
+        d.clearViolations();
+        try std.testing.expectEqual(@as(usize, 0), d.violations.items.len);
+
+        // encoder setBuffer with stale A: marks command failed, violation recorded.
+        {
+            const cmd = try vt.cmdBegin(stream, false);
+            defer vt.cmdRelease(cmd);
+            const enc = try vt.cmdBeginCompute(cmd);
+            vt.encSetBuffer(enc, a.raw, 0, 0);
+            vt.encEnd(enc);
+            try std.testing.expectEqual(@as(usize, 1), d.violations.items.len);
+            try std.testing.expectEqual(fake.ViolationKind.use_after_release, d.violations.items[0].kind);
+            try std.testing.expectError(Error.InvalidShape, vt.cmdCommitAsync(cmd));
+        }
+        d.clearViolations();
+        try std.testing.expectEqual(@as(usize, 0), d.violations.items.len);
+
+        // Void release of stale A: records a violation and must not release B.
+        vt.bufferRelease(a.raw);
+        try std.testing.expectEqual(@as(usize, 1), d.violations.items.len);
+        try std.testing.expectEqual(fake.ViolationKind.double_release, d.violations.items[0].kind);
+        try std.testing.expectEqual(@as(usize, 1), d.buffer_tbl.live);
+        try vt.copyD2H(stream, &out, b.raw, 0);
+        try std.testing.expectEqualStrings("new!", &out);
+        d.clearViolations();
+        vt.bufferRelease(b.raw);
+        try std.testing.expectEqual(@as(usize, 0), d.buffer_tbl.live);
+    }
+    try std.testing.expect(d.isClean());
+}
+
+test "fake: wrong-tag and unknown-device handles record violations; registry overflow fails loudly" {
+    const d = try makeDev(.cuda_gb10);
+    defer d.destroy();
+    const vt = d.vtable();
+    const dev_raw: *anyopaque = @ptrCast(d);
+    {
+        const stream = try vt.streamCreate(dev_raw);
+        defer vt.streamRelease(stream);
+        const ev = try vt.eventCreate(dev_raw);
+        defer vt.eventRelease(ev);
+
+        // Wrong tag (event handle used where a buffer is expected) -> invalid_handle violation.
+        try std.testing.expectError(Error.InvalidShape, vt.copyH2D(stream, ev, 0, "ab"));
+        try std.testing.expectEqual(fake.ViolationKind.invalid_handle, d.violations.items[d.violations.items.len - 1].kind);
+        try std.testing.expect(!d.isClean());
+        d.clearViolations();
+
+        // Unknown-device handle: valid tag and slot index, serial with no registered device.
+        // (Tag must match the table's tag so lookup does not report cross_device first.)
+        const unknown_buf: *anyopaque = @ptrFromInt((0x1) | (@as(usize, 1) << 20) | (0x7FFFF << 28) | (@as(usize, 1) << 48));
+        try std.testing.expectError(Error.InvalidShape, vt.copyH2D(stream, unknown_buf, 0, "ab"));
+        try std.testing.expect(fake.orphanViolationCount() > 0);
+        try std.testing.expect(!d.isClean());
+        d.clearViolations();
+
+        // resolveCmd / resolveStream invalid handles in setters and release paths.
+        vt.streamRelease(@ptrFromInt(0x42));
+        try std.testing.expect(fake.orphanViolationCount() > 0);
+        d.clearViolations();
+        vt.cmdRelease(unknown_buf);
+        try std.testing.expect(fake.orphanViolationCount() > 0);
+        d.clearViolations();
+        const cmd = try vt.cmdBegin(stream, false);
+        const enc = try vt.cmdBeginCompute(cmd);
+        const bad_enc: *anyopaque = @ptrFromInt(0x4);
+        vt.encSetBuffer(bad_enc, ev, 0, 0);
+        try std.testing.expect(fake.orphanViolationCount() > 0);
+        vt.encEnd(enc);
+        vt.cmdRelease(cmd);
+        d.clearViolations();
+    }
+    try std.testing.expect(d.isClean());
+
+    // Registry overflow: fill g_devices (32 slots), the 33rd device fails loudly.
+    var extra: [32]?*fake.FakeDevice = @splat(null);
+    defer for (&extra) |*e| {
+        if (e.*) |x| x.destroy();
+    };
+    // d occupies 1 slot; add up to 31 more, then the next must fail.
+    var created: usize = 0;
+    while (created < 31) : (created += 1) {
+        extra[created] = fake.FakeDevice.createPreset(std.testing.allocator, .cuda_discrete) catch break;
+    }
+    try std.testing.expectEqual(@as(usize, 31), created);
+    try std.testing.expectError(Error.OutOfMemory, fake.FakeDevice.createPreset(std.testing.allocator, .cuda_discrete));
     try std.testing.expect(d.isClean());
 }
 
@@ -777,8 +1077,10 @@ test "fake: uncommitted cmdWait disposes the command (matches real CUDA)" {
         const stream = try vt.streamCreate(dev_raw);
         defer vt.streamRelease(stream);
         const cmd = try vt.cmdBegin(stream, false);
+        const disposed_before = d.disposed_cmds;
         try std.testing.expectError(Error.CommandBufferExecutionFailed, vt.cmdWait(cmd));
         try std.testing.expectEqual(@as(usize, 0), d.cmd_tbl.live);
+        try std.testing.expectEqual(disposed_before + 1, d.disposed_cmds);
     }
     try std.testing.expect(d.isClean());
 }
