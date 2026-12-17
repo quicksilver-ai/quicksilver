@@ -1,0 +1,32 @@
+# Allowlist for scripts/check-device-queries.sh (#304, #296 step 3).
+# Columns (TSV): section, audit_id, file, rule[,rule], regex, rationale
+# An entry permits only its listed rule(s) on source lines matching its regex,
+# so one allowlisted site never hides another rule on the same line.
+#
+# OPEN: the 7 permanently audited #296 OPEN sites only. Everything else that
+# queries device capabilities must move into packages/quickdevice.
+OPEN	D02	src/c/qs_metal.m	metal-device-handle	MTLCreateSystemDefaultDevice	#296 D02: create and use the Metal device handle
+OPEN	D12	src/c/qs_metal.m	metal-pipeline-limits	maxTotalThreadsPerThreadgroup|threadExecutionWidth	#296 D12: compiled pipeline launch limits returned by Metal compile
+OPEN	D26	src/backend/cuda.zig	cuda-kernel-query	cuFuncGetAttribute	#296 D26: compiled kernel max threads returned by CUDA compile
+OPEN	D35	src/device.zig	device-init-vtable	vt\.deviceInitDefault\(&info\)	#296 D35: device handle open fills DeviceInfo until profile is passed in
+OPEN	D36	src/device.zig	compiled-kernel-limits, pipeline-launch-limit	ck\.(max_threads_per_block|warp_size)	#296 D36: compiled kernel launch limits copied to Pipeline
+OPEN	D60	src/mlx_compat/mlx.zig	backend-kind-check	\.info\.backend\s*(==|!=)\s*\.(metal|cuda)	#296 D60: opened backend kind check for backend-specific API calls
+OPEN	D60	src/root.zig	backend-kind-check	\.info\.backend\s*(==|!=)\s*\.(metal|cuda)	#296 D60: opened backend kind check for backend-specific API calls
+OPEN	D60	src/pool.zig	backend-kind-check	\.info\.backend\s*(==|!=)\s*\.(metal|cuda)	#296 D60: opened backend kind check for backend-specific API calls
+OPEN	D61	src/encoder.zig	pipeline-launch-limit	pso\.max_tg_threads	#296 D61: per-pipeline launch dims
+OPEN	D61	src/replay.zig	pipeline-launch-limit	\.pso\.max_tg_threads	#296 D61: per-pipeline launch dims
+OPEN	D61	src/mlx_nax_gemm.zig	pipeline-launch-limit	accum_pso\.max_tg_threads	#296 D61: per-pipeline launch dims
+OPEN	D61	src/mlx_nax_qmm.zig	pipeline-launch-limit	accum_pso\.max_tg_threads	#296 D61: per-pipeline launch dims
+# TEMP_HOLD_Q2B: temporary allowlist while #303 (step 2b) is held by the
+# perf session. Remove this section when #303 merges.
+TEMP_HOLD_Q2B	D40	src/mlx_compat/mlx.zig	device-info-capability-field	ctx\.dev\.info\.has_unified_memory	#303 D40: staging ring buffer path
+TEMP_HOLD_Q2B	D41	src/mlx_compat/mlx.zig	metal-arch-string	tmp_arch	#303 D41: MLX device info answered from backend probe (architecture)
+TEMP_HOLD_Q2B	D41	src/mlx_compat/mlx.zig	device-info-capability-field	b\.max_buffer_length	#303 D41: MLX device info max_buffer_length from DeviceInfo
+TEMP_HOLD_Q2B	D42	src/mlx_compat/mlx.zig	metal-arch-string	deviceArchName\(&buf\)|startsWith\(u8, arch, "applegpu"\)	#303 D42: virtual GPU arch-string check
+TEMP_HOLD_Q2B	D43	src/mlx_compat/mlx.zig	metal-capability	pub fn maxBufferLength|pub fn maxRecommendedWorkingSet	#303 D43: MLX memory API query wrappers
+TEMP_HOLD_Q2B	D43	src/mlx_compat/mlx.zig	device-info-capability-field	b\.max_recommended_working_set_size|b\.max_threadgroup_memory_length|std\.math\.cast\(usize, ctx\.dev\.info\.(max_buffer_bytes|recommended_working_set_bytes)\)	#303 D43: MLX memory API values read from DeviceInfo
+TEMP_HOLD_Q2B	D44	src/mlx_compat/mlx.zig	nax-capability-gate	use_mlx_nax	#303 D44: MLX NAX matmul route
+TEMP_HOLD_Q2B	D45	src/mlx_compat/mlx.zig	nax-capability-gate	rt_b\.ctx\.dev\.info\.supportsNax	#303 D45: matmulFusedBatched NAX route
+TEMP_HOLD_Q2B	D46	src/mlx_compat/mlx.zig	chip-sku-heuristic	indexOf\(u8, dev_nm, "(?:Ultra|Max)"	#303 D46: SDPA 2-pass on/off and block count
+TEMP_HOLD_Q2B	D47	src/mlx_compat/mlx.zig	nax-capability-gate	mlx_full_nax_allowed|root\.mlx_nax_sdpa\.supportsFullNax	#303 D47: SDPA full-NAX route
+TEMP_HOLD_Q2B	D48	src/mlx_compat/mlx.zig	nax-capability-gate, backend-kind-check	out\.\* = ctx\.dev\.info\.backend == \.metal and ctx\.dev\.info\.supportsNax	#303 D48: MLX NAX capability answer

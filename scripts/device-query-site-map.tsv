@@ -1,0 +1,85 @@
+# Static mapping of every #296 audit site outside packages/quickdevice to the
+# guard rule that catches it (or "none" when no lexical rule applies), so Q3
+# coverage can be cross-checked against the 73-site audit table in #296.
+# Columns (TSV): audit_id<TAB>file<TAB>rule_or_none<TAB>status
+# status: forbidden_unlisted until its Q1/Q2 change merges; it is then added to
+# the OPEN or TEMP_HOLD_Q2B allowlist only when #296 keeps it as an OPEN site.
+D01	src/c/qs_metal.m	none	@available macOS->MSL version is a language-version query, not a named API
+D02	src/c/qs_metal.m	metal-device-handle	OPEN: allowlisted
+D03	src/c/qs_metal.m	none	d.name device marketing name (no direct rule; covered through chip-sku-heuristic uses)
+D04	src/c/qs_metal.m	metal-capability	forbidden_unlisted
+D05	src/c/qs_metal.m	metal-capability	forbidden_unlisted
+D06	src/c/qs_metal.m	metal-capability	forbidden_unlisted
+D07	src/c/qs_metal.m	metal-capability	forbidden_unlisted
+D08	src/c/qs_metal.m	metal-capability	forbidden_unlisted
+D09	src/c/qs_metal.m	metal-capability	forbidden_unlisted
+D10	src/c/qs_metal.m	metal-arch-string	forbidden_unlisted
+D11	src/c/qs_metal.m	none	d.name hashed into PSO disk-cache key (no named API)
+D12	src/c/qs_metal.m	metal-pipeline-limits	OPEN: allowlisted
+D13	src/backend/metal.zig	quickdevice-metal-probe	forbidden_unlisted
+D14	src/backend/metal.zig	metal-arch-string	forbidden_unlisted
+D15	src/backend/backend.zig	nax-capability-gate	forbidden_unlisted
+D16	src/backend/backend.zig	none	defaultVTable macOS->metal else registration order
+D17	src/backend/cuda.zig	cuda-driver-query	forbidden_unlisted
+D18	src/backend/cuda.zig	cuda-driver-query	forbidden_unlisted
+D19	src/backend/cuda.zig	cuda-driver-query	forbidden_unlisted
+D20	src/backend/cuda.zig	cuda-driver-query	forbidden_unlisted
+D21	src/backend/cuda.zig	cuda-driver-query	forbidden_unlisted
+D22	src/backend/cuda.zig	cuda-driver-query	forbidden_unlisted
+D23	src/backend/cuda.zig	cuda-driver-query	forbidden_unlisted
+D24	src/backend/cuda.zig	cuda-driver-query	forbidden_unlisted
+D25	src/backend/cuda.zig	cuda-driver-query	forbidden_unlisted
+D26	src/backend/cuda.zig	cuda-kernel-query	OPEN: allowlisted
+D27	src/cuda/tuning.zig	chip-name-rtx3090	forbidden_unlisted
+D28	src/backend/rdna4_hsa.zig	none	DEFAULT_MCPU hardcoded gfx1201 (no named API)
+D29	src/backend/rdna4_hsa.zig	none	WAVE_SIZE hardcoded 32 (no named API)
+D30	src/backend/rdna4_hsa.zig	none	LDS_BYTES_PER_CU hardcoded 64 KiB (no named API)
+D31	packages/backends/quickrdna4/src/plugin.zig	rdna-isa-probe	forbidden_unlisted
+D33	src/backend/registry.zig	none	QsBackendDeviceInfo plugin capability report struct (no named API)
+D34	src/backend/registry.zig	none	QsBackendDeviceInfo export to C plugins (no named API)
+D35	src/device.zig	device-init-vtable	OPEN: allowlisted
+D36	src/device.zig	compiled-kernel-limits	OPEN: allowlisted
+D36	src/backend/registry.zig	compiled-kernel-limits	forbidden_unlisted: plugin ABI carries the same compiled-kernel limits
+D37	src/buffer.zig	device-info-capability-field	forbidden_unlisted
+D38	src/weights.zig	device-info-capability-field	forbidden_unlisted
+D39	src/weights.zig	device-info-capability-field	forbidden_unlisted
+D40	src/mlx_compat/mlx.zig	device-info-capability-field	TEMP_HOLD_Q2B: allowlisted
+D41	src/mlx_compat/mlx.zig	metal-arch-string	TEMP_HOLD_Q2B: allowlisted
+D42	src/mlx_compat/mlx.zig	metal-arch-string	TEMP_HOLD_Q2B: allowlisted
+D43	src/mlx_compat/mlx.zig	metal-capability	TEMP_HOLD_Q2B: allowlisted
+D44	src/mlx_compat/mlx.zig	nax-capability-gate	TEMP_HOLD_Q2B: allowlisted
+D45	src/mlx_compat/mlx.zig	nax-capability-gate	TEMP_HOLD_Q2B: allowlisted
+D46	src/mlx_compat/mlx.zig	chip-sku-heuristic	TEMP_HOLD_Q2B: allowlisted
+D47	src/mlx_compat/mlx.zig	nax-capability-gate	TEMP_HOLD_Q2B: allowlisted
+D48	src/mlx_compat/mlx.zig	nax-capability-gate	TEMP_HOLD_Q2B: allowlisted
+D49	src/mlx_nax_gemm.zig	chip-sku-heuristic	forbidden_unlisted
+D50	src/mlx_nax_gemm.zig	nax-capability-gate	forbidden_unlisted
+D51	src/mlx_nax_qmm.zig	chip-sku-heuristic	forbidden_unlisted
+D52	src/mlx_nax_qmm.zig	none	GPU core count class->80/40/20/10 + QS_GPU_CORES override (no named API)
+D53	src/mlx_nax_qmm.zig	nax-capability-gate	forbidden_unlisted
+D54	src/mlx_nax_sdpa.zig	chip-sku-heuristic	forbidden_unlisted
+D55	src/mlx_nax_sdpa.zig	nax-capability-gate	forbidden_unlisted
+D56	src/ops.zig	nax-capability-gate	forbidden_unlisted
+D57	src/ops.zig	nax-capability-gate	forbidden_unlisted
+D58	src/root.zig	metal-arch-string	forbidden_unlisted
+D59	src/ext/plugin_registry.zig	none	plugin backends_mask vs opened backend kind (no named API)
+D60	src/root.zig	backend-kind-check	OPEN: allowlisted
+D60	src/pool.zig	backend-kind-check	OPEN: allowlisted
+D60	src/mlx_compat/mlx.zig	backend-kind-check	OPEN: allowlisted
+D61	src/encoder.zig	pipeline-launch-limit	OPEN: allowlisted
+D61	src/replay.zig	pipeline-launch-limit	OPEN: allowlisted
+D61	src/mlx_nax_gemm.zig	pipeline-launch-limit	OPEN: allowlisted
+D61	src/mlx_nax_qmm.zig	pipeline-launch-limit	OPEN: allowlisted
+D62	packages/quickpack/src/recipe.zig	none	HostProbe own device record (no named API)
+D63	packages/quickpack/src/recipe.zig	none	hostDefaultArch/Os from builtin (no named API)
+D64	packages/quickpack/src/recipe.zig	none	QPK_DEVICE_FILE/QUICKDEVICE_FILE/quickdevice.yaml/env overlay loader (no named API)
+D65	packages/quickpack/src/manifest.zig	default-host-endpoint	forbidden_unlisted
+D66	packages/quickpack/src/recipe.zig	none	TargetSpec.matches/mismatchReason/applyRecipeToManifest (no named API)
+D67	packages/backends/quickcuda/smoke.py	cuda-driver-query	test-only (smoke.py skipped by guard)
+P01	src/kernel_groups/registry.zig	none	not on main yet (PR #231): DeviceTarget.fromDeviceInfo duplicate record
+P02	src/kernel_groups/registry.zig	none	not on main yet (PR #231): DeviceMatch match and Specificity rank
+P03	src/kernel_groups/registry.zig	none	not on main yet (PR #231): AbVerdict.provesWinFor device_class glob
+P04	src/kernel_groups/registry.zig	none	not on main yet (PR #231): KernelRegistry.resolve over DeviceTarget
+P05	src/ext/plugin_registry.zig	none	not on main yet (PR #231): plugin variant matching fields
+Q01	packages/quickquant/src/recipes.zig	none	quant recipe by name only; no device matching
+L01	packages/quicklean/quicksilver/QuicksilverProofs/MatmulDispatch.lean	none	proof model inputs only; follows sku_tier/nax rename
