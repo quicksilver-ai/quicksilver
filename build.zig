@@ -83,11 +83,18 @@ pub fn createModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
+    const qf_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const mod = b.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
     });
     mod.addIncludePath(dep.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -111,17 +118,27 @@ pub fn build(b: *std.Build) void {
         "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS when xcrun metal is available)",
     ) orelse (target.result.os.tag == .macos);
 
+    // Leaf format library: `quickformats` (pure std-only; zero dependency on `quicksilver`).
+    const qf_mod = b.addModule("quickformats", .{
+        .root_source_file = b.path("packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
     const qs_mod = b.addModule("quicksilver", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
     });
     attachMetal(b, qs_mod, target);
     attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
 
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
-    // `quickbatch` (continuous batching + radix prefix KV cache), and `quickquant` (27-format quant suite).
+    // `quickbatch` (continuous batching + radix prefix KV cache), `quickformats` (weight-format
+    // transforms & containers), and `quickquant` (27-format quant suite, depends on `quickformats`).
     const qd_mod = b.addModule("quickdraft", .{
         .root_source_file = b.path("packages/quickdraft/src/root.zig"),
         .target = target,
@@ -141,7 +158,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
     });
     const qst_mod = b.addModule("quickstream", .{
         .root_source_file = b.path("packages/quickstream/src/root.zig"),
@@ -156,6 +176,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    // Pure-Zig (std-only, zero libc/Metal) unified device matcher module shared across
+    // quickdevice, quickpack, and core runtime registries.
+    const devmatch_mod = b.addModule("devmatch", .{
+        .root_source_file = b.path("packages/quickdevice/src/devmatch.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const qdev_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("packages/quickdevice/src/root.zig"),
         .target = target,
@@ -172,8 +200,8 @@ pub fn build(b: *std.Build) void {
         qdev_mod.linkFramework("Foundation", .{});
     }
 
-    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickquant + quickpack + quickstream + quickengine + quickdevice.
-    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickquant, quickpack, quickstream, quickengine, and quickdevice");
+    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickformats + quickquant + quickpack + quickstream + quickengine + quickdevice.
+    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickformats, quickquant, quickpack, quickstream, quickengine, and quickdevice");
     const cpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -217,6 +245,22 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(qb_tests).step);
 
+    const qf_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickformats/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+    });
+    const qf_tests = b.addTest(.{
+        .name = "quickformats-test",
+        .filters = filters,
+        .root_module = qf_test_mod,
+    });
+    const run_formats = b.addRunArtifact(qf_tests);
+    test_step.dependOn(&run_formats.step);
+    b.step("quickformats-test", "Run Quickformats headless tests").dependOn(&run_formats.step);
+
     const qq_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickquant/src/tests.zig"),
         .target = target,
@@ -224,6 +268,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "quickquant", .module = qq_mod },
         },
     });
@@ -281,6 +326,10 @@ pub fn build(b: *std.Build) void {
     qe_test_step.dependOn(&b.addRunArtifact(qe_tests).step);
     test_step.dependOn(qe_test_step);
 
+    const devmatch_unit_tests = b.addTest(.{
+        .name = "devmatch-unit-test",
+        .root_module = devmatch_mod,
+    });
     const qdev_unit_tests = b.addTest(.{
         .name = "quickdevice-unit-test",
         .root_module = qdev_mod,
@@ -297,9 +346,25 @@ pub fn build(b: *std.Build) void {
         .root_module = qdev_test_mod,
     });
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
+    qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
     test_step.dependOn(qdev_test_step);
+
+    const qf_containers_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickformats/src/containers_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+    });
+    const qf_containers_tests = b.addTest(.{
+        .name = "quickformats-containers-test",
+        .root_module = qf_containers_test_mod,
+    });
+    const qf_containers_test_step = b.step("quickformats-containers-test", "Run headless container and config parser tests for quickformats");
+    qf_containers_test_step.dependOn(&b.addRunArtifact(qf_containers_tests).step);
+    test_step.dependOn(qf_containers_test_step);
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
@@ -369,6 +434,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "quickquant", .module = qq_mod },
         },
     });

@@ -2,6 +2,7 @@
 //! edges even for diamonds and cycles.
 const std = @import("std");
 const manifest = @import("manifest.zig");
+const fetcher = @import("fetcher.zig");
 
 fn matches(slot: []const u8, name: []const u8) bool {
     return std.mem.eql(u8, slot, name) or
@@ -12,6 +13,8 @@ pub fn run(a: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []co
     const tree = std.mem.eql(u8, cmd, "tree");
     const path = std.mem.eql(u8, cmd, "path");
     if ((tree and args.len != 0) or (!tree and args.len != 1 and !(path and args.len == 3 and std.mem.eql(u8, args[1], "--from")))) return error.InvalidArgs;
+    var lease = try fetcher.openReaderLease(a, io);
+    defer lease.deinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, manifest.LOCK_FILE, a, .limited(4 * 1024 * 1024));
     defer a.free(bytes);
     var lf = try manifest.Lockfile.parseFromYaml(a, bytes);

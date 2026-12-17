@@ -122,6 +122,11 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickengine
     version: "^0.1.0"
+  quickformats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickformats
+    version: "^0.1.0"
   quicklean:
     source: path
     path: packages/quicklean
@@ -140,18 +145,6 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickstream
     version: "^0.1.0"
-  mlx_serve_primitives:
-    source: github
-    repo: ddalcu/mlx-serve
-    rev: main
-    subdir: src
-    endpoints: [metal, cuda, rdna4, hip, cpu]
-    adapter:
-      kind: zig_pkg
-      language: zig
-      include: src
-      env:
-        MLX_SERVE_QWEN4_ZERO_MLX: "1"
 
 kernels:
   turbonax:

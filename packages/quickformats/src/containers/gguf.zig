@@ -1,4 +1,4 @@
-//! Zero-copy GGUF v2 & v3 binary reader (`mmap` / buffer) and GGUF v3 writer for `quick-quant`.
+//! Zero-copy GGUF v2 & v3 binary reader (`mmap` / buffer) and GGUF v3 writer.
 //!
 //! Implements the exact llama.cpp GGUF binary specification:
 //! - Magic `0x46554747` (`"GGUF"` little-endian), versions 2 & 3
@@ -8,7 +8,7 @@
 //! - Exact alignment padding (default 32 bytes) between header and tensor payloads and between tensors
 
 const std = @import("std");
-const formats = @import("formats.zig");
+const registry = @import("../registry.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -108,8 +108,8 @@ pub const GgmlType = enum(u32) {
         };
     }
 
-    /// Convert to `quick-quant`'s `QuantFormat` if supported.
-    pub fn toQuantFormat(self: GgmlType) ?formats.QuantFormat {
+    /// Convert to `QuantFormat` if supported.
+    pub fn toQuantFormat(self: GgmlType) ?registry.QuantFormat {
         return switch (self) {
             .f16 => .fp16,
             .bf16 => .bf16,
@@ -124,8 +124,8 @@ pub const GgmlType = enum(u32) {
         };
     }
 
-    /// Convert from `quick-quant`'s `QuantFormat` if representable in GGUF.
-    pub fn fromQuantFormat(fmt: formats.QuantFormat) ?GgmlType {
+    /// Convert from `QuantFormat` if representable in GGUF.
+    pub fn fromQuantFormat(fmt: registry.QuantFormat) ?GgmlType {
         return switch (fmt) {
             .fp16 => .f16,
             .bf16 => .bf16,

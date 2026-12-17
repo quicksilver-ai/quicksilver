@@ -80,8 +80,9 @@ class Inputs(unittest.TestCase):
         self.assertFalse((self.project/".quickpack/libs/math").exists())
         self.assertTrue((self.project/".quickpack/libs/second").is_dir())
         self.call("install", "--offline")
-        self.call("remove", "second")
         self.call("verify")
+        self.call("remove", "second")
+        self.call("verify", reject=True)
         self.call("install", "--offline")
 
     def test_batch(self):

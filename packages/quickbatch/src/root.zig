@@ -18,6 +18,11 @@ pub const slot_pool = @import("slot_pool.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const c_abi = @import("c_abi.zig");
 
+// Ensure C ABI compile-time layout assertions and exports are always included when importing `quickbatch`.
+comptime {
+    _ = c_abi;
+}
+
 // Radix prefix cache exports.
 pub const RadixPrefixCache = radix_cache.RadixPrefixCache;
 pub const PrefixMatch = radix_cache.PrefixMatch;

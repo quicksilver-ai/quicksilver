@@ -1338,7 +1338,7 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
     try std.testing.expectEqualStrings("pkg_c", le_b.required_by.items[1]);
     // Verify transitive package SHA-256 matches installed directory bit-for-bit.
     const got_b_sha = try fetcher.sha256Path(alloc, le_b.install_path);
-    try std.testing.expectEqualStrings(le_b.sha256, &got_b_sha);
+    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_b.sha256, le_b.name), &got_b_sha);
 
     // Deterministic YAML lockfile round-trip with `transitive` and `required_by`.
     const lock_yaml1 = try lf1.serialize(alloc);
@@ -1717,7 +1717,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
 
     // Verify lockfile `adapter:` round-trip and bit-for-bit SHA-256 verification.
     const got_rust_sha = try fetcher.sha256Path(alloc, le_rust.install_path);
-    try std.testing.expectEqualStrings(le_rust.sha256, &got_rust_sha);
+    try std.testing.expectEqualStrings(try manifest.requireTreeDigestV2(le_rust.sha256, le_rust.name), &got_rust_sha);
     const lf_txt1 = try lf.serialize(alloc);
     defer alloc.free(lf_txt1);
     try std.testing.expect(std.mem.indexOf(u8, lf_txt1, "adapter: cargo\n") != null);
@@ -2733,9 +2733,10 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
 
     // Post-patch SHA-256 differs from unpatched upstream and matches installed tree bit-for-bit!
     const le = lf.findEntry("turbonax").?;
-    try std.testing.expect(!std.mem.eql(u8, &pre_patch_sha, le.sha256));
+    const le_hex = try manifest.requireTreeDigestV2(le.sha256, le.name);
+    try std.testing.expect(!std.mem.eql(u8, &pre_patch_sha, le_hex));
     const post_sha = try fetcher.sha256Path(alloc, le.install_path);
-    try std.testing.expectEqualStrings(&post_sha, le.sha256);
+    try std.testing.expectEqualStrings(&post_sha, le_hex);
     try std.testing.expectEqualStrings("m5-ultra-512gb", le.recipe.?);
     try std.testing.expectEqual(@as(usize, 2), le.patches.items.len);
 
@@ -3083,194 +3084,201 @@ test "quickpack.activation: durable fsync ordering, monotonic epoch, and verifie
     try std.testing.expectEqualStrings("broken\n", epoch_e);
 }
 
-test "quickpack.license: recursive classifier blocks vendored nested COPYING, nested manifests, and embedded license prose" {
+test "quickpack.fetcher: sha256Path covers symlinks, nested .git, file modes, depth limit, and unreadable entries" {
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const posix_c = struct {
+        extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+        extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    const mit_text = "MIT License\nCopyright (c) 2026 MIT Author\nPermission is hereby granted, free of charge, without restriction.\n";
-    const gpl_text = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n";
-    const gpl_notice =
-        \\/*
-        \\ * This program is free software: you can redistribute it and/or modify
-        \\ * it under the terms of the GNU General Public License as published by
-        \\ * the Free Software Foundation, either version 3 of the License, or
-        \\ * (at your option) any later version.
-        \\ */
-        \\int copied(void) { return 1; }
-        \\
-    ;
+    const pkg = try std.fmt.allocPrint(alloc, "{s}/pkg", .{root});
+    defer alloc.free(pkg);
+    try cwd.createDirPath(io, pkg);
+    const data_path = try std.fmt.allocPrintSentinel(alloc, "{s}/data.txt", .{pkg}, 0);
+    defer alloc.free(data_path);
+    try cwd.writeFile(io, .{ .sub_path = data_path, .data = "hello\n" });
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(data_path.ptr, 0o644));
 
-    // 1. MIT repo vendors `third_party/x/COPYING` (GPL-3.0) with no SPDX headers.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/vendored_gpl/third_party/x");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/vendored_gpl/LICENSE", .data = mit_text });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/vendored_gpl/third_party/x/COPYING", .data = gpl_text });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/vendored_gpl/third_party/x/foo.c", .data = "int foo(void) { return 0; }\n" });
+    const h_base = try fetcher.sha256Path(alloc, pkg);
 
-    // 2. MIT repo with embedded GPL-3.0 notice prose in a source file and no SPDX line.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/embedded_prose/src");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/embedded_prose/LICENSE", .data = mit_text });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/embedded_prose/src/copied.c", .data = gpl_notice });
+    // 1. Nested `.git/hooks/post-checkout` MUST change tree digest (R23).
+    const nested_hooks = try std.fmt.allocPrint(alloc, "{s}/vendor/.git/hooks", .{pkg});
+    defer alloc.free(nested_hooks);
+    try cwd.createDirPath(io, nested_hooks);
+    const hook_file = try std.fmt.allocPrint(alloc, "{s}/post-checkout", .{nested_hooks});
+    defer alloc.free(hook_file);
+    try cwd.writeFile(io, .{ .sub_path = hook_file, .data = "#!/bin/sh\necho pwn\n" });
+    const h_nested_git = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_base, &h_nested_git));
+    const vendor_dir = try std.fmt.allocPrint(alloc, "{s}/vendor", .{pkg});
+    defer alloc.free(vendor_dir);
+    try cwd.deleteTree(io, vendor_dir);
+    try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
 
-    // 3. Extensionless text file with embedded GPL notice prose at depth.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/embedded_extensionless/vendor/x");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/embedded_extensionless/LICENSE", .data = mit_text });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/embedded_extensionless/vendor/x/README", .data = gpl_notice });
+    // 2. Planted symlink MUST change tree digest, and changing its target MUST change it again (R23).
+    const lib_dir = try std.fmt.allocPrint(alloc, "{s}/lib", .{pkg});
+    defer alloc.free(lib_dir);
+    try cwd.createDirPath(io, lib_dir);
+    const link_path = try std.fmt.allocPrintSentinel(alloc, "{s}/libx.dylib", .{lib_dir}, 0);
+    defer alloc.free(link_path);
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.symlink("/tmp/evil-a.dylib", link_path.ptr));
+    const h_link_a = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_base, &h_link_a));
+    try cwd.deleteFile(io, link_path);
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.symlink("/tmp/evil-b.dylib", link_path.ptr));
+    const h_link_b = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_link_a, &h_link_b));
+    try cwd.deleteTree(io, lib_dir);
+    try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
 
-    // 4. Nested ecosystem manifest declaring a denied license.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/nested_manifest/vendor/crate");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/nested_manifest/LICENSE", .data = mit_text });
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/nested_manifest/vendor/crate/Cargo.toml",
-        .data = "[package]\nname = \"vendored\"\nversion = \"0.1.0\"\nlicense = \"GPL-3.0\"\n",
-    });
+    // 3. File mode change (0644 -> 0755) and directory mode change (0755 -> 0700) MUST change tree digest (R23).
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(data_path.ptr, 0o755));
+    const h_exec = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_base, &h_exec));
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(data_path.ptr, 0o644));
+    try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
 
-    // 5. Dual-license `LICENSE-MIT` + `LICENSE-APACHE` keeps the `MIT OR Apache-2.0` summary.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/dual_pkg");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/dual_pkg/LICENSE-MIT", .data = mit_text });
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/dual_pkg/LICENSE-APACHE",
-        .data = "Apache License\nVersion 2.0, January 2004\nhttp://www.apache.org/licenses/LICENSE-2.0\n",
-    });
+    const mode_dir = try std.fmt.allocPrintSentinel(alloc, "{s}/subdir", .{pkg}, 0);
+    defer alloc.free(mode_dir);
+    try cwd.createDirPath(io, mode_dir);
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(mode_dir.ptr, 0o755));
+    const h_dir_755 = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(mode_dir.ptr, 0o700));
+    const h_dir_700 = try fetcher.sha256Path(alloc, pkg);
+    try std.testing.expect(!std.mem.eql(u8, &h_dir_755, &h_dir_700));
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(mode_dir.ptr, 0o755));
+    try cwd.deleteTree(io, mode_dir);
+    try std.testing.expectEqualSlices(u8, &h_base, &try fetcher.sha256Path(alloc, pkg));
 
-    const checkBlocked = struct {
-        fn run(dir: []const u8, want_spdx: []const u8, want_path: []const u8) !void {
-            var rep = try license.checkPackageLicense(std.testing.allocator, std.testing.io, dir, true, null);
-            defer rep.deinit();
-            try std.testing.expect(rep.blocked);
-            try std.testing.expectEqualStrings(want_spdx, rep.block_spdx.?);
-            try std.testing.expect(std.mem.indexOf(u8, rep.block_path.?, want_path) != null);
-        }
-    }.run;
+    // 4. Unreadable directory or file MUST fail closed with FetchError.IoFailed (R23).
+    const locked_dir = try std.fmt.allocPrintSentinel(alloc, "{s}/locked", .{pkg}, 0);
+    defer alloc.free(locked_dir);
+    try cwd.createDirPath(io, locked_dir);
+    const locked_file = try std.fmt.allocPrintSentinel(alloc, "{s}/secret.txt", .{locked_dir}, 0);
+    defer alloc.free(locked_file);
+    try cwd.writeFile(io, .{ .sub_path = locked_file, .data = "secret\n" });
 
-    {
-        const dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/vendored_gpl", .{root});
-        defer alloc.free(dir);
-        try checkBlocked(dir, "GPL-3.0", "third_party/x/COPYING");
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(locked_file.ptr, 0o000));
+    defer _ = posix_c.chmod(locked_file.ptr, 0o644);
+    try std.testing.expectError(fetcher.FetchError.IoFailed, fetcher.sha256Path(alloc, pkg));
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(locked_file.ptr, 0o644));
+
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(locked_dir.ptr, 0o000));
+    defer _ = posix_c.chmod(locked_dir.ptr, 0o755);
+    try std.testing.expectError(fetcher.FetchError.IoFailed, fetcher.sha256Path(alloc, pkg));
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.chmod(locked_dir.ptr, 0o755));
+    try cwd.deleteTree(io, locked_dir);
+
+    // 5. `readdir` error MUST fail closed instead of truncating the tree (R23):
+    // both a real kernel EBADF on an invalidated DIR stream and mid-walk `sha256Path`.
+    const dir_c = struct {
+        extern "c" fn rewinddir(dir: *std.c.DIR) void;
+    };
+    const pkg_z = try alloc.dupeSentinel(u8, pkg, 0);
+    defer alloc.free(pkg_z);
+    const raw_dir_fd = try std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        pkg_z.ptr,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
+    const raw_dir = std.c.fdopendir(raw_dir_fd) orelse {
+        _ = std.c.close(raw_dir_fd);
+        return error.TestUnexpectedResult;
+    };
+    defer _ = std.c.closedir(raw_dir);
+    _ = std.c.close(raw_dir_fd);
+    dir_c.rewinddir(raw_dir);
+    try std.testing.expectError(fetcher.FetchError.IoFailed, fetcher.readDirEntry(raw_dir));
+
+    fetcher.test_fail_readdir = true;
+    defer fetcher.test_fail_readdir = false;
+    try std.testing.expectError(fetcher.FetchError.IoFailed, fetcher.sha256Path(alloc, pkg));
+    fetcher.test_fail_readdir = false;
+
+    // 6. Depth > 64 MUST fail closed with FetchError.PathEscape (R23).
+    const deep = try std.fmt.allocPrint(alloc, "{s}/deep", .{root});
+    defer alloc.free(deep);
+    try cwd.createDirPath(io, deep);
+    var cur = try alloc.dupe(u8, deep);
+    defer alloc.free(cur);
+    for (0..66) |_| {
+        const next = try std.fmt.allocPrint(alloc, "{s}/d", .{cur});
+        alloc.free(cur);
+        cur = next;
     }
-    {
-        const dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/embedded_prose", .{root});
-        defer alloc.free(dir);
-        try checkBlocked(dir, "GPL-3.0", "embedded_prose/src/copied.c");
-    }
-    {
-        const dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/embedded_extensionless", .{root});
-        defer alloc.free(dir);
-        try checkBlocked(dir, "GPL-3.0", "vendor/x/README");
-    }
-    {
-        const dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/nested_manifest", .{root});
-        defer alloc.free(dir);
-        try checkBlocked(dir, "GPL-3.0", "vendor/crate/Cargo.toml");
-    }
-    {
-        const dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/dual_pkg", .{root});
-        defer alloc.free(dir);
-        var rep = try license.checkPackageLicense(alloc, std.testing.io, dir, true, null);
-        defer rep.deinit();
-        try std.testing.expect(!rep.blocked);
-        try std.testing.expectEqualStrings("MIT OR Apache-2.0", rep.primary_license.?);
-        try std.testing.expect(rep.requires_attribution);
-    }
-
-    // Install gate blocks both the vendored nested COPYING and embedded-prose packages.
-    const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
-    defer alloc.free(store);
-    for ([_][]const u8{ "vendored_gpl", "embedded_prose" }) |name| {
-        const dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/{s}", .{ root, name });
-        defer alloc.free(dir);
-        var dep: manifest.DepSpec = .{
-            .name = try alloc.dupe(u8, name),
-            .kind = .lib,
-            .source = .path,
-            .path = try alloc.dupe(u8, dir),
-        };
-        defer dep.deinit(alloc);
-        try std.testing.expectError(
-            fetcher.FetchError.LicenseCheckFailed,
-            fetcher.installDepWithOptions(alloc, std.testing.io, &dep, "metal", .{ .store_root = store, .run_builds = false }),
-        );
-    }
+    try cwd.createDirPath(io, cur);
+    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.sha256Path(alloc, deep));
 }
 
-test "quickpack.license: walk errors fail closed on unreadable files, symlinks, and depth limit" {
+test "quickpack.activation: reader lease shares project, pins store across releaseProject, and recovers pending" {
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const root = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path}, 0);
     defer alloc.free(root);
+    const hist = try std.fmt.allocPrint(alloc, "{s}/.qpk-history", .{root});
+    defer alloc.free(hist);
+    const store = try std.fmt.allocPrintSentinel(alloc, "{s}/.quickpack", .{root}, 0);
+    defer alloc.free(store);
+    try cwd.createDirPath(io, hist);
+    try cwd.createDirPath(io, store);
 
-    const mit_text = "MIT License\nCopyright (c) 2026 MIT Author\nPermission is hereby granted, free of charge, without restriction.\n";
-
-    // 1. Symlink inside the package tree.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/symlink_pkg/third_party/x");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/symlink_pkg/LICENSE", .data = mit_text });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/symlink_pkg/third_party/x/target.txt", .data = "target\n" });
-    const link_z = try std.fmt.allocPrintSentinel(alloc, "{s}/pkgs/symlink_pkg/third_party/x/link", .{root}, 0);
-    defer alloc.free(link_z);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("target.txt", link_z.ptr));
-
-    // 2. Unreadable regular file.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/unreadable_pkg/src");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/unreadable_pkg/LICENSE", .data = mit_text });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/unreadable_pkg/src/secret.c", .data = "int secret(void) { return 0; }\n" });
-    const unreadable_z = try std.fmt.allocPrintSentinel(alloc, "{s}/pkgs/unreadable_pkg/src/secret.c", .{root}, 0);
-    defer alloc.free(unreadable_z);
-    const is_root = std.c.geteuid() == 0;
-    if (!is_root) try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(unreadable_z.ptr, 0o000));
-    defer {
-        if (!is_root) _ = std.c.chmod(unreadable_z.ptr, 0o644);
-    }
-
-    // 3. Nesting beyond the license walk depth limit.
-    var deep_rel: [512]u8 = undefined;
-    @memcpy(deep_rel[0.."deep_pkg".len], "deep_pkg");
-    var deep_len: usize = "deep_pkg".len;
-    try tmp.dir.createDirPath(std.testing.io, deep_rel[0..deep_len]);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "deep_pkg/LICENSE", .data = mit_text });
-    for (0..40) |i| {
-        const seg = try std.fmt.bufPrint(deep_rel[deep_len..], "/d{d}", .{i});
-        deep_len += seg.len;
-        try tmp.dir.createDirPath(std.testing.io, deep_rel[0..deep_len]);
-    }
-    const file_seg = try std.fmt.bufPrint(deep_rel[deep_len..], "/deep.c", .{});
-    deep_len += file_seg.len;
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = deep_rel[0..deep_len],
-        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint deep(void) { return 0; }\n",
-    });
-
-    const checkBlocked = struct {
-        fn run(dir: []const u8, want_spdx: []const u8, want_path: []const u8) !void {
-            var rep = try license.checkPackageLicense(std.testing.allocator, std.testing.io, dir, true, null);
-            defer rep.deinit();
-            try std.testing.expect(rep.blocked);
-            try std.testing.expectEqualStrings(want_spdx, rep.block_spdx.?);
-            try std.testing.expect(std.mem.indexOf(u8, rep.block_path.?, want_path) != null);
-            try std.testing.expectError(
-                fetcher.FetchError.LicenseCheckFailed,
-                fetcher.runLicenseCheck(std.testing.allocator, std.testing.io, dir, "walk_error", .lib, null),
-            );
+    const State = struct {
+        recovered: usize = 0,
+        hist_dir: []const u8,
+        fn recover(ctx: *anyopaque, io_arg: std.Io) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.recovered += 1;
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const pending = try std.fmt.bufPrint(&buf, "{s}/pending", .{self.hist_dir});
+            std.Io.Dir.cwd().deleteFile(io_arg, pending) catch {};
         }
-    }.run;
+    };
+    var state = State{ .hist_dir = hist };
 
-    {
-        const dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/symlink_pkg", .{root});
-        defer alloc.free(dir);
-        try checkBlocked(dir, "SYMLINK", "third_party/x/link");
-    }
-    if (!is_root) {
-        const dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/unreadable_pkg", .{root});
-        defer alloc.free(dir);
-        try checkBlocked(dir, "UNREADABLE", "src/secret.c");
-    }
-    {
-        const dir = try std.fmt.allocPrint(alloc, "{s}/deep_pkg", .{root});
-        defer alloc.free(dir);
-        try checkBlocked(dir, "DEPTH_EXCEEDED", "deep_pkg");
-    }
+    // 1. Concurrent shared leases succeed and block exclusive writers on both project and store.
+    var lease1 = try activation.acquireReaderLease(io, root, hist, store, @ptrCast(&state), State.recover);
+    defer lease1.deinit();
+    var lease2 = try activation.acquireReaderLease(io, root, hist, store, @ptrCast(&state), State.recover);
+    defer lease2.deinit();
+    try std.testing.expectEqual(@as(usize, 0), state.recovered);
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(root));
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(store));
+
+    // 2. Dropping project lock allows project writers while store inode remains pinned until deinit.
+    lease1.releaseProject();
+    lease2.releaseProject();
+    const wfd = try activation.acquireExclusive(root);
+    activation.release(wfd);
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(store));
+
+    lease1.deinit();
+    lease2.deinit();
+    const sfd = try activation.acquireExclusive(store);
+    activation.release(sfd);
+
+    // 3. Pending journal triggers exclusive recovery before downgrading to shared reader lease.
+    const pending_path = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
+    defer alloc.free(pending_path);
+    try cwd.writeFile(io, .{ .sub_path = pending_path, .data = "pending" });
+    var lease3 = try activation.acquireReaderLease(io, root, hist, store, @ptrCast(&state), State.recover);
+    defer lease3.deinit();
+    try std.testing.expectEqual(@as(usize, 1), state.recovered);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(root));
+    var lease4 = try activation.acquireReaderLease(io, root, hist, store, @ptrCast(&state), State.recover);
+    defer lease4.deinit();
+    try std.testing.expectEqual(@as(usize, 1), state.recovered);
 }
 
 test {

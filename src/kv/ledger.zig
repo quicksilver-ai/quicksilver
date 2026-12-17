@@ -1,0 +1,1313 @@
+//! `quicksilver.kv.Ledger` — Single Host Owner of KV-Cache Validity.
+//!
+//! Pure host state machine (zero GPU dependencies) borrowed by `KvPool`, `Scheduler`,
+//! `RadixPrefixCache`, and C-ABI executors. Owns:
+//! - `SeqHandle` (`slot: u32`, `generation: u32`, packed `u64`; retires at `maxInt(u32)`, never wraps)
+//! - Per-sequence committed `len`, `pending_len`, open leases in bind order, page list, and token history `[0, len)`
+//! - Per-page reference count (`refs`, `radix_refs`), GPU `pins`, lifecycle (`free`/`held`/`draining`),
+//!   and committed full-page token records for verified prefix reuse
+//! - Copy-on-write decisions when appending into a shared (`refs > 1`) page
+//! - Execution leases (`LeaseId: u64`, monotonic, never reused, idempotent completion) owning derived
+//!   `block_tables`, `slot_mapping`, `seq_lens`, and `cow_copies`
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const Allocator = std.mem.Allocator;
+
+pub const LeaseId = u64;
+pub const invalid_lease: LeaseId = 0;
+
+pub const Error = error{
+    InvalidConfig,
+    InvalidArgument,
+    StaleHandle,
+    InvalidState,
+    ActiveLease,
+    InvalidLease,
+    PoolExhausted,
+    OutOfPages,
+    InvalidRewind,
+    DuplicateSequence,
+    SequenceTooLong,
+    TokenMismatch,
+    InvalidPage,
+    WrongQueue,
+    WrongThread,
+    OutOfMemory,
+};
+
+/// Single sequence identity shared across ledger, engine, scheduler, and C ABIs.
+/// `generation == 0` is always invalid; once a slot reaches `maxInt(u32)` and ends,
+/// it is permanently retired rather than wrapped.
+pub const SeqHandle = packed struct(u64) {
+    slot: u32,
+    generation: u32,
+
+    pub const invalid: SeqHandle = .{ .slot = std.math.maxInt(u32), .generation = 0 };
+
+    pub fn toU64(self: SeqHandle) u64 {
+        return @bitCast(self);
+    }
+
+    pub fn fromU64(raw: u64) SeqHandle {
+        return @bitCast(raw);
+    }
+
+    pub fn eql(a: SeqHandle, b: SeqHandle) bool {
+        return a.toU64() == b.toU64();
+    }
+
+    pub fn isValid(self: SeqHandle) bool {
+        return self.generation != 0;
+    }
+};
+
+pub const SeqState = enum(u8) {
+    free = 0,
+    live = 1,
+    failed = 2,
+    ending = 3,
+    retired = 4,
+};
+
+pub const PageState = enum(u8) {
+    free = 0,
+    held = 1,
+    draining = 2,
+};
+
+pub const LeaseOutcome = enum(u8) {
+    ok = 0,
+    failed = 1,
+    cancelled = 2,
+};
+
+pub const LedgerConfig = struct {
+    max_slots: u32,
+    num_pages: u32,
+    page_size: u32,
+    bytes_per_page: u64 = 4096,
+    /// Contiguous pool mode: each sequence holds at most one page (`page_size == capacity`).
+    contiguous_mode: bool = false,
+    /// Enforce single-owner thread access on every mutation (debug/safe check + `WrongThread` error).
+    enforce_owner_thread: bool = true,
+};
+
+pub const BindItem = struct {
+    seq: SeqHandle,
+    append: u32 = 0,
+    tokens: []const i32 = &.{},
+};
+
+pub const BindOptions = struct {
+    /// Minimum `max_pages` width for `block_tables` (pads trailing columns with `-1`, used by replay).
+    pad_max_pages: u32 = 0,
+    /// Optional hard upper bound on per-sequence pages (refuses with `SequenceTooLong` if exceeded).
+    max_pages_limit: ?u32 = null,
+};
+
+/// Read-only Phase-1 resource plan returned by `Ledger.planBind` (shared by `bind` and external planners).
+pub const BindPlan = struct {
+    /// Total fresh physical pages required (`tail_pages + cow_count`).
+    new_pages: u32,
+    /// Number of copy-on-write page splits required for shared mid-page writes.
+    cow_count: u32,
+    /// Total tokens appended across all items in the batch.
+    total_appends: u32,
+    /// Maximum logical page count across all items in the batch.
+    max_pages: u32,
+    /// Effective `block_tables` column width (`max(max_pages, opts.pad_max_pages)`).
+    table_max_pages: u32,
+    /// Upper bound on distinct pinned pages for this lease.
+    max_pinned_bound: u32,
+    /// True iff `new_pages <= free_pages` right now.
+    fits_free_pages: bool,
+};
+
+pub const CowCopy = struct {
+    src_page: u32,
+    dst_page: u32,
+    /// Number of leading valid tokens `[0, copy_tokens)` to copy on GPU before appending.
+    copy_tokens: u32,
+};
+
+pub const LeaseSeqEntry = struct {
+    seq: SeqHandle,
+    start_pos: u32,
+    append: u32,
+    effective_len: u32,
+    slot_mapping_offset: u32,
+    num_pages: u32,
+};
+
+/// Read-only view into lease-owned dispatch tables and copy-on-write plan.
+/// Valid until the lease completes via `Ledger.complete`.
+pub const LeaseView = struct {
+    id: LeaseId,
+    max_pages: u32,
+    entries: []const LeaseSeqEntry,
+    /// Row-major `[entries.len, max_pages]` physical page IDs, padded with `-1`.
+    block_tables: []const i32,
+    /// Flat physical slot indices (`page_id * page_size + offset`) for all appended tokens in entry order.
+    slot_mapping: []const i32,
+    /// Per-sequence effective readable lengths `[entries.len]` (`start_pos + append`).
+    seq_lens: []const i32,
+    /// Copy-on-write GPU copies to encode before appending into any formerly shared page.
+    cow_copies: []const CowCopy,
+    /// Distinct physical pages pinned by this lease.
+    pinned_pages: []const u32,
+};
+
+pub const RewindResult = struct {
+    new_len: u32,
+    rewound_tokens: u32,
+    freed_pages: u32,
+};
+
+pub const EndResult = struct {
+    donated_pages: u32,
+    donated_tokens: u32,
+    /// True if the sequence transitioned directly to `free` (or `retired`);
+    /// false if open leases keep it in `ending` until the last lease completes.
+    finalized: bool,
+};
+
+pub const LedgerStats = extern struct {
+    max_slots: u32 = 0,
+    live_slots: u32 = 0,
+    failed_slots: u32 = 0,
+    ending_slots: u32 = 0,
+    retired_slots: u32 = 0,
+    num_pages: u32 = 0,
+    free_pages: u32 = 0,
+    draining_pages: u32 = 0,
+    pinned_pages: u32 = 0,
+    radix_pages: u32 = 0,
+    active_leases: u32 = 0,
+    page_size: u32 = 0,
+    bytes_per_page: u64 = 0,
+};
+
+const PendingStatus = enum(u8) {
+    open = 0,
+    ok = 1,
+    failed = 2,
+    cancelled = 3,
+};
+
+const PendingCowUndo = struct {
+    page_idx: u32,
+    src_page: u32,
+    dst_page: u32,
+};
+
+const PendingLease = struct {
+    lease_id: LeaseId,
+    start_pos: u32,
+    append: u32,
+    old_page_count: u32,
+    tokens: []i32,
+    cow_undo: ?PendingCowUndo = null,
+    status: PendingStatus = .open,
+};
+
+const SeqRecord = struct {
+    slot: u32,
+    generation: u32 = 1,
+    state: SeqState = .free,
+    /// Committed KV length (advances strictly in bind order on `.ok` lease completion).
+    len: u32 = 0,
+    /// Committed length plus all active open appends in bind order.
+    pending_len: u32 = 0,
+    /// Physical pages currently owned/referenced by this sequence (each holds 1 ref in `Ledger.pages`).
+    pages: std.ArrayListUnmanaged(u32) = .empty,
+    /// Committed token IDs for `[0, len)`. Invariant: `tokens.items.len == len`.
+    tokens: std.ArrayListUnmanaged(i32) = .empty,
+    /// Open leases touching this sequence, in strict bind order.
+    open_leases: std.ArrayListUnmanaged(PendingLease) = .empty,
+
+    fn deinit(self: *SeqRecord, allocator: Allocator) void {
+        for (self.open_leases.items) |p| {
+            if (p.tokens.len > 0) allocator.free(p.tokens);
+        }
+        self.open_leases.deinit(allocator);
+        self.pages.deinit(allocator);
+        self.tokens.deinit(allocator);
+    }
+};
+
+const PageRecord = struct {
+    state: PageState = .free,
+    refs: u32 = 0,
+    radix_refs: u32 = 0,
+    pins: u32 = 0,
+    /// Exact ledger tokens for a full committed page (`len == page_size`), kept while `refs > 0`.
+    committed_tokens: ?[]i32 = null,
+};
+
+const LeaseRecord = struct {
+    id: LeaseId,
+    max_pages: u32,
+    entries: []LeaseSeqEntry,
+    block_tables: []i32,
+    slot_mapping: []i32,
+    seq_lens: []i32,
+    cow_copies: []CowCopy,
+    pinned_pages: []u32,
+    pinned_len: usize,
+
+    fn deinit(self: *LeaseRecord, allocator: Allocator) void {
+        allocator.free(self.entries);
+        allocator.free(self.block_tables);
+        allocator.free(self.slot_mapping);
+        allocator.free(self.seq_lens);
+        allocator.free(self.cow_copies);
+        allocator.free(self.pinned_pages);
+    }
+};
+
+const AtomicSnapshot = struct {
+    live_slots: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    failed_slots: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    ending_slots: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    retired_slots: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    free_pages: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    draining_pages: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    pinned_pages: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    radix_pages: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    active_leases: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+};
+
+fn ceilDiv(a: u32, b: u32) u32 {
+    if (a == 0) return 0;
+    return @intCast((@as(u64, a) + @as(u64, b) - 1) / @as(u64, b));
+}
+
+pub const Ledger = struct {
+    allocator: Allocator,
+    cfg: LedgerConfig,
+    /// Current owner thread (`null` only during an explicit owner-initiated handoff).
+    owner_thread: ?std.Thread.Id,
+    queue_bound: bool = false,
+    bound_queue_id: u64 = 0,
+    closed: bool = false,
+
+    slots: []SeqRecord,
+    free_slots: []u32,
+    free_slot_top: usize,
+
+    pages: []PageRecord,
+    free_pages: []u32,
+    free_page_top: usize,
+
+    next_lease_id: LeaseId = 1,
+    active_leases: std.ArrayListUnmanaged(LeaseRecord) = .empty,
+
+    // Maintained counters for O(1) stats & atomic snapshots.
+    live_slots: u32 = 0,
+    failed_slots: u32 = 0,
+    ending_slots: u32 = 0,
+    retired_slots: u32 = 0,
+    draining_pages: u32 = 0,
+    pinned_pages: u32 = 0,
+    radix_pages: u32 = 0,
+    atomic_stats: AtomicSnapshot = .{},
+
+    pub fn init(allocator: Allocator, cfg: LedgerConfig) Error!Ledger {
+        if (cfg.max_slots == 0 or cfg.num_pages == 0 or cfg.page_size == 0 or cfg.bytes_per_page == 0) {
+            return Error.InvalidConfig;
+        }
+        if (cfg.num_pages > std.math.maxInt(i32) or cfg.page_size > std.math.maxInt(i32)) {
+            return Error.InvalidConfig;
+        }
+        const total_slots = std.math.mul(u64, cfg.num_pages, cfg.page_size) catch return Error.InvalidConfig;
+        if (total_slots > std.math.maxInt(i32)) return Error.InvalidConfig;
+
+        const slots = allocator.alloc(SeqRecord, cfg.max_slots) catch return Error.OutOfMemory;
+        errdefer allocator.free(slots);
+        const free_slots = allocator.alloc(u32, cfg.max_slots) catch return Error.OutOfMemory;
+        errdefer allocator.free(free_slots);
+        const pages = allocator.alloc(PageRecord, cfg.num_pages) catch return Error.OutOfMemory;
+        errdefer allocator.free(pages);
+        const free_pages = allocator.alloc(u32, cfg.num_pages) catch return Error.OutOfMemory;
+
+        for (0..cfg.max_slots) |i| {
+            slots[i] = .{ .slot = @intCast(i) };
+            free_slots[i] = @intCast(cfg.max_slots - 1 - i);
+        }
+        for (0..cfg.num_pages) |i| {
+            pages[i] = .{};
+            free_pages[i] = @intCast(cfg.num_pages - 1 - i);
+        }
+
+        var self: Ledger = .{
+            .allocator = allocator,
+            .cfg = cfg,
+            .owner_thread = std.Thread.getCurrentId(),
+            .slots = slots,
+            .free_slots = free_slots,
+            .free_slot_top = cfg.max_slots,
+            .pages = pages,
+            .free_pages = free_pages,
+            .free_page_top = cfg.num_pages,
+        };
+        self.publishAtomicStats();
+        return self;
+    }
+
+    pub fn deinit(self: *Ledger) void {
+        std.debug.assert(self.active_leases.items.len == 0);
+        for (self.active_leases.items) |*l| l.deinit(self.allocator);
+        self.active_leases.deinit(self.allocator);
+        for (self.slots) |*s| s.deinit(self.allocator);
+        for (self.pages) |*p| {
+            if (p.committed_tokens) |toks| self.allocator.free(toks);
+        }
+        self.allocator.free(self.slots);
+        self.allocator.free(self.free_slots);
+        self.allocator.free(self.pages);
+        self.allocator.free(self.free_pages);
+    }
+
+    pub fn config(self: *const Ledger) LedgerConfig {
+        return self.cfg;
+    }
+
+    /// Check owner-thread discipline on mutating operations (T01).
+    pub fn checkOwnerThread(self: *const Ledger) Error!void {
+        if (!self.cfg.enforce_owner_thread) return;
+        const owner = self.owner_thread orelse return Error.WrongThread;
+        if (std.Thread.getCurrentId() != owner) return Error.WrongThread;
+    }
+
+    /// Release ownership from the current owner thread so a dedicated worker thread can claim it
+    /// via `claimOwnerThread()`. Callable ONLY by the current owner while zero leases are active.
+    pub fn releaseOwnerForHandoff(self: *Ledger) Error!void {
+        try self.checkOwnerThread();
+        if (self.active_leases.items.len != 0) return Error.ActiveLease;
+        self.owner_thread = null;
+    }
+
+    /// Claim ownership on a target worker thread after the previous owner called
+    /// `releaseOwnerForHandoff()`. Refuses with `WrongThread` if the ledger already has an owner.
+    /// Concurrency requirement: the caller MUST establish a happens-before ordering between
+    /// `releaseOwnerForHandoff()` on the old owner thread and `claimOwnerThread()` on the new
+    /// owner thread (for example via thread spawn, join, channel, or mutex/atomic handoff).
+    pub fn claimOwnerThread(self: *Ledger) Error!void {
+        if (self.owner_thread != null) return Error.WrongThread;
+        if (self.active_leases.items.len != 0) return Error.ActiveLease;
+        self.owner_thread = std.Thread.getCurrentId();
+    }
+
+    /// Bind this ledger to a single GPU queue (`queue_id != 0`, S11 / review finding 3).
+    /// Idempotent for the same `queue_id`; refuses a different queue.
+    /// Note: the first successful `bind(queue_id, ...)` also binds the ledger to `queue_id` automatically.
+    pub fn bindQueue(self: *Ledger, queue_id: u64) Error!void {
+        try self.checkOwnerThread();
+        if (self.closed) return Error.InvalidState;
+        if (queue_id == 0) return Error.InvalidArgument;
+        if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
+        self.queue_bound = true;
+        self.bound_queue_id = queue_id;
+    }
+
+    /// Close the ledger. Refuses while any lease is still active (P08).
+    pub fn close(self: *Ledger) Error!void {
+        try self.checkOwnerThread();
+        if (self.active_leases.items.len != 0) return Error.ActiveLease;
+        self.closed = true;
+    }
+
+    /// Open a new sequence (`free -> live`).
+    pub fn open(self: *Ledger) Error!SeqHandle {
+        try self.checkOwnerThread();
+        if (self.closed) return Error.InvalidState;
+        if (self.free_slot_top == 0) return Error.PoolExhausted;
+
+        const slot_idx = self.free_slots[self.free_slot_top - 1];
+        const seq = &self.slots[slot_idx];
+        std.debug.assert(seq.state == .free and seq.generation != 0);
+        self.free_slot_top -= 1;
+
+        seq.state = .live;
+        seq.len = 0;
+        seq.pending_len = 0;
+        seq.pages.clearRetainingCapacity();
+        seq.tokens.clearRetainingCapacity();
+        std.debug.assert(seq.open_leases.items.len == 0);
+        self.live_slots += 1;
+        self.publishAtomicStats();
+
+        return .{ .slot = slot_idx, .generation = seq.generation };
+    }
+
+    /// Pure read-only Phase-1 validator and resource planner shared by `bind` and external schedulers.
+    /// Allocates nothing and mutates nothing. Accepts empty `item.tokens` for dry-run planning or
+    /// `item.tokens.len == item.append`; returns `fits_free_pages = false` instead of `OutOfPages`.
+    /// When `out_needs_cow` is provided (`len >= items.len`), populates each item's copy-on-write
+    /// decision so `bind` never recomputes it.
+    pub fn planBind(
+        self: *const Ledger,
+        items: []const BindItem,
+        opts: BindOptions,
+        out_needs_cow: ?[]bool,
+    ) Error!BindPlan {
+        if (self.closed) return Error.InvalidState;
+        if (items.len == 0 or items.len > std.math.maxInt(i32)) return Error.InvalidArgument;
+        if (out_needs_cow) |dst| {
+            if (dst.len < items.len) return Error.InvalidArgument;
+        }
+
+        const ps = self.cfg.page_size;
+        var total_new_pages: u64 = 0;
+        var total_cow: u64 = 0;
+        var total_appends: u64 = 0;
+        var batch_max_pages: u32 = 0;
+        var max_pinned_bound: u64 = 0;
+
+        for (items, 0..) |item, i| {
+            const seq = try self.resolveLiveSeqConst(item.seq);
+            for (0..i) |prev| {
+                if (items[prev].seq.eql(item.seq)) return Error.DuplicateSequence;
+            }
+            if (item.tokens.len != 0 and item.tokens.len != item.append) return Error.InvalidArgument;
+
+            const start_pos: u32 = seq.pending_len;
+            const end_pos_u64 = std.math.add(u64, start_pos, item.append) catch return Error.SequenceTooLong;
+            if (end_pos_u64 > std.math.maxInt(i32)) return Error.SequenceTooLong;
+            const end_pos: u32 = @intCast(end_pos_u64);
+
+            if (self.cfg.contiguous_mode and end_pos > ps) return Error.SequenceTooLong;
+
+            const needed_pages: u32 = ceilDiv(end_pos, ps);
+            if (opts.max_pages_limit) |limit| {
+                if (needed_pages > limit) return Error.SequenceTooLong;
+            }
+            const old_pages: u32 = @intCast(seq.pages.items.len);
+            std.debug.assert(needed_pages >= old_pages);
+
+            var cow_for_item: u32 = 0;
+            if (item.append > 0 and (start_pos % ps) != 0) {
+                const boundary_idx: usize = start_pos / ps;
+                std.debug.assert(boundary_idx < seq.pages.items.len);
+                const boundary_pid = seq.pages.items[boundary_idx];
+                if (self.pages[boundary_pid].refs > 1) {
+                    cow_for_item = 1;
+                }
+            }
+            if (out_needs_cow) |dst| dst[i] = (cow_for_item != 0);
+
+            total_cow += cow_for_item;
+            total_new_pages += cow_for_item + (needed_pages - old_pages);
+            total_appends = std.math.add(u64, total_appends, item.append) catch return Error.SequenceTooLong;
+            if (total_appends > std.math.maxInt(i32)) return Error.SequenceTooLong;
+            if (needed_pages > batch_max_pages) batch_max_pages = needed_pages;
+            max_pinned_bound += @as(u64, needed_pages) + cow_for_item;
+        }
+
+        const table_max_pages: u32 = @max(batch_max_pages, opts.pad_max_pages);
+        const bt_elems = std.math.mul(usize, items.len, table_max_pages) catch return Error.InvalidArgument;
+        if (bt_elems > std.math.maxInt(i32)) return Error.InvalidArgument;
+        if (total_new_pages > std.math.maxInt(u32) or total_cow > std.math.maxInt(u32) or max_pinned_bound > std.math.maxInt(u32)) {
+            return Error.SequenceTooLong;
+        }
+
+        return .{
+            .new_pages = @intCast(total_new_pages),
+            .cow_count = @intCast(total_cow),
+            .total_appends = @intCast(total_appends),
+            .max_pages = batch_max_pages,
+            .table_max_pages = table_max_pages,
+            .max_pinned_bound = @intCast(max_pinned_bound),
+            .fits_free_pages = total_new_pages <= self.free_page_top,
+        };
+    }
+
+    /// Phase-1 all-or-nothing lease bind: validates handles and queue (`queue_id != 0`; auto-binds
+    /// to `queue_id` on the first successful bind and refuses any different queue afterwards),
+    /// computes copy-on-write decisions via `planBind`, allocates required pages and lease-owned
+    /// tables, and pins every referenced page. Any error leaves the ledger completely unchanged.
+    pub fn bind(
+        self: *Ledger,
+        queue_id: u64,
+        items: []const BindItem,
+        opts: BindOptions,
+    ) Error!LeaseId {
+        try self.checkOwnerThread();
+        if (self.closed) return Error.InvalidState;
+        if (queue_id == 0) return Error.InvalidArgument;
+        if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
+        if (self.next_lease_id == std.math.maxInt(LeaseId)) return Error.InvalidLease;
+        if (items.len == 0 or items.len > std.math.maxInt(i32)) return Error.InvalidArgument;
+
+        // ── Step A: Pure read-only validation and resource budgeting (zero mutations) ──
+        const needs_cow = self.allocator.alloc(bool, items.len) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(needs_cow);
+
+        const plan = try self.planBind(items, opts, needs_cow);
+        for (items) |item| {
+            if (item.tokens.len != item.append) return Error.InvalidArgument;
+        }
+        if (!plan.fits_free_pages) return Error.OutOfPages;
+
+        const ps = self.cfg.page_size;
+        const total_cow: usize = plan.cow_count;
+        const total_appends: usize = plan.total_appends;
+        const table_max_pages: u32 = plan.table_max_pages;
+        const bt_elems: usize = items.len * @as(usize, table_max_pages);
+        const max_pinned_bound: usize = plan.max_pinned_bound;
+
+        // ── Step B: Pre-allocate ALL lease tables & reserve sequence capacities (zero state mutations) ──
+        const entries = self.allocator.alloc(LeaseSeqEntry, items.len) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(entries);
+        const block_tables = self.allocator.alloc(i32, bt_elems) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(block_tables);
+        const slot_mapping = self.allocator.alloc(i32, total_appends) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(slot_mapping);
+        const seq_lens = self.allocator.alloc(i32, items.len) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(seq_lens);
+        const cow_copies = self.allocator.alloc(CowCopy, total_cow) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(cow_copies);
+        const pinned_scratch = self.allocator.alloc(u32, max_pinned_bound) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(pinned_scratch);
+
+        const staged_tokens = self.allocator.alloc([]i32, items.len) catch return Error.OutOfMemory;
+        var staged_count: usize = 0;
+        errdefer {
+            for (0..staged_count) |k| {
+                if (staged_tokens[k].len > 0) self.allocator.free(staged_tokens[k]);
+            }
+            self.allocator.free(staged_tokens);
+        }
+
+        for (items, 0..) |item, i| {
+            const seq = &self.slots[item.seq.slot];
+            const start_pos: u32 = seq.pending_len;
+            const end_pos: u32 = start_pos + item.append;
+            const needed_pages: u32 = ceilDiv(end_pos, ps);
+            seq.pages.ensureTotalCapacity(self.allocator, needed_pages) catch return Error.OutOfMemory;
+            seq.tokens.ensureTotalCapacity(self.allocator, end_pos) catch return Error.OutOfMemory;
+            seq.open_leases.ensureTotalCapacity(self.allocator, seq.open_leases.items.len + 1) catch return Error.OutOfMemory;
+            if (item.append > 0) {
+                staged_tokens[i] = self.allocator.dupe(i32, item.tokens) catch return Error.OutOfMemory;
+            } else {
+                staged_tokens[i] = &.{};
+            }
+            staged_count = i + 1;
+        }
+        self.active_leases.ensureTotalCapacity(self.allocator, self.active_leases.items.len + 1) catch return Error.OutOfMemory;
+
+        // ── Step C: Infallible state commit ──
+        @memset(block_tables, -1);
+        const lease_id = self.next_lease_id;
+        var cow_cursor: usize = 0;
+        var slot_cursor: u32 = 0;
+        var pinned_len: usize = 0;
+
+        for (items, 0..) |item, i| {
+            const seq = &self.slots[item.seq.slot];
+            const start_pos: u32 = seq.pending_len;
+            const end_pos: u32 = start_pos + item.append;
+            const old_pages: u32 = @intCast(seq.pages.items.len);
+            const needed_pages: u32 = ceilDiv(end_pos, ps);
+
+            var cow_undo: ?PendingCowUndo = null;
+            if (item.append > 0 and (start_pos % ps) != 0) {
+                const boundary_idx: u32 = start_pos / ps;
+                const src_pid = seq.pages.items[boundary_idx];
+                if (needs_cow[i]) {
+                    const dst_pid = self.popFreePageAssumeAvailable();
+                    self.pages[dst_pid] = .{ .state = .held, .refs = 1, .radix_refs = 0, .pins = 0, .committed_tokens = null };
+                    // Pin src before dropping seq's ref so src stays alive (held/draining) during GPU COW copy.
+                    pinned_len = self.pinPageUnique(src_pid, pinned_scratch, pinned_len);
+                    self.decrementPageRef(src_pid);
+                    seq.pages.items[boundary_idx] = dst_pid;
+                    cow_copies[cow_cursor] = .{
+                        .src_page = src_pid,
+                        .dst_page = dst_pid,
+                        .copy_tokens = start_pos % ps,
+                    };
+                    cow_cursor += 1;
+                    cow_undo = .{ .page_idx = boundary_idx, .src_page = src_pid, .dst_page = dst_pid };
+                } else {
+                    // Private partial page being extended: clear any stale committed-token flag.
+                    if (self.pages[src_pid].committed_tokens) |toks| {
+                        self.allocator.free(toks);
+                        self.pages[src_pid].committed_tokens = null;
+                    }
+                }
+            }
+
+            var p_idx: u32 = old_pages;
+            while (p_idx < needed_pages) : (p_idx += 1) {
+                const pid = self.popFreePageAssumeAvailable();
+                self.pages[pid] = .{ .state = .held, .refs = 1, .radix_refs = 0, .pins = 0, .committed_tokens = null };
+                seq.pages.appendAssumeCapacity(pid);
+            }
+
+            for (seq.pages.items[0..needed_pages], 0..) |pid, col| {
+                block_tables[i * table_max_pages + col] = @intCast(pid);
+                pinned_len = self.pinPageUnique(pid, pinned_scratch, pinned_len);
+            }
+
+            const map_off = slot_cursor;
+            for (0..item.append) |t| {
+                const pos: u32 = start_pos + @as(u32, @intCast(t));
+                const pid = seq.pages.items[pos / ps];
+                const phys_slot: u32 = pid * ps + (pos % ps);
+                slot_mapping[slot_cursor] = @intCast(phys_slot);
+                slot_cursor += 1;
+            }
+
+            seq_lens[i] = @intCast(end_pos);
+            entries[i] = .{
+                .seq = item.seq,
+                .start_pos = start_pos,
+                .append = item.append,
+                .effective_len = end_pos,
+                .slot_mapping_offset = map_off,
+                .num_pages = needed_pages,
+            };
+            seq.open_leases.appendAssumeCapacity(.{
+                .lease_id = lease_id,
+                .start_pos = start_pos,
+                .append = item.append,
+                .old_page_count = old_pages,
+                .tokens = staged_tokens[i],
+                .cow_undo = cow_undo,
+                .status = .open,
+            });
+            seq.pending_len = end_pos;
+        }
+        // Ownership of individual staged_tokens[i] moved into seq.open_leases; free outer slices only.
+        std.debug.assert(cow_cursor == total_cow);
+        self.allocator.free(needs_cow);
+        self.allocator.free(staged_tokens);
+
+        self.active_leases.appendAssumeCapacity(.{
+            .id = lease_id,
+            .max_pages = table_max_pages,
+            .entries = entries,
+            .block_tables = block_tables,
+            .slot_mapping = slot_mapping,
+            .seq_lens = seq_lens,
+            .cow_copies = cow_copies,
+            .pinned_pages = pinned_scratch,
+            .pinned_len = pinned_len,
+        });
+        // Lock ledger to `queue_id` on the first successful bind (infallible commit).
+        self.queue_bound = true;
+        self.bound_queue_id = queue_id;
+        self.next_lease_id += 1;
+        self.publishAtomicStats();
+        return lease_id;
+    }
+
+    /// Borrow read-only dispatch tables and COW plan for an active lease.
+    pub fn leaseView(self: *const Ledger, lease_id: LeaseId) ?LeaseView {
+        for (self.active_leases.items) |*l| {
+            if (l.id == lease_id) {
+                return .{
+                    .id = l.id,
+                    .max_pages = l.max_pages,
+                    .entries = l.entries,
+                    .block_tables = l.block_tables,
+                    .slot_mapping = l.slot_mapping,
+                    .seq_lens = l.seq_lens,
+                    .cow_copies = l.cow_copies,
+                    .pinned_pages = l.pinned_pages[0..l.pinned_len],
+                };
+            }
+        }
+        return null;
+    }
+
+    /// Complete a lease. Idempotent per `lease_id` (re-completing an already completed
+    /// `1 <= lease_id < next_lease_id` is a no-op).
+    /// Advances each sequence's committed `len` strictly over a contiguous run of `.ok`
+    /// completions in bind order (D02). Any writing lease that completes `.failed` transitions
+    /// the sequence to `.failed` so subsequent leases add nothing to `len`.
+    pub fn complete(self: *Ledger, lease_id: LeaseId, outcome: LeaseOutcome) Error!void {
+        try self.checkOwnerThread();
+        if (lease_id == invalid_lease or lease_id >= self.next_lease_id) return Error.InvalidLease;
+
+        var found_idx: ?usize = null;
+        for (self.active_leases.items, 0..) |*l, idx| {
+            if (l.id == lease_id) {
+                found_idx = idx;
+                break;
+            }
+        }
+        const lease_idx = found_idx orelse return; // Already completed: idempotent no-op.
+        var lease = self.active_leases.orderedRemove(lease_idx);
+        defer lease.deinit(self.allocator);
+
+        // Process sequence-side lease completions BEFORE dropping pins so unsubmitted
+        // COW cancellations can restore `src_page` while it is still guaranteed pinned.
+        for (lease.entries) |entry| {
+            const seq = &self.slots[entry.seq.slot];
+            // Locate this lease in seq.open_leases.
+            var p_idx: ?usize = null;
+            for (seq.open_leases.items, 0..) |p, idx| {
+                if (p.lease_id == lease_id) {
+                    p_idx = idx;
+                    break;
+                }
+            }
+            if (p_idx) |idx| {
+                const is_tail = (idx + 1 == seq.open_leases.items.len);
+                if (outcome == .cancelled and is_tail and seq.state == .live) {
+                    // Clean rollback of an unsubmitted trailing step: restore COW & release tail pages.
+                    const pend = seq.open_leases.pop().?;
+                    if (pend.tokens.len > 0) self.allocator.free(pend.tokens);
+                    while (seq.pages.items.len > pend.old_page_count) {
+                        const tail_pid = seq.pages.pop().?;
+                        self.decrementPageRef(tail_pid);
+                    }
+                    if (pend.cow_undo) |undo| {
+                        std.debug.assert(seq.pages.items[undo.page_idx] == undo.dst_page);
+                        self.incrementPageRef(undo.src_page);
+                        seq.pages.items[undo.page_idx] = undo.src_page;
+                        self.decrementPageRef(undo.dst_page);
+                    }
+                    seq.pending_len = pend.start_pos;
+                } else {
+                    seq.open_leases.items[idx].status = switch (outcome) {
+                        .ok => .ok,
+                        .failed => .failed,
+                        .cancelled => .cancelled,
+                    };
+                    if (entry.append > 0 and outcome != .ok and seq.state == .live) {
+                        self.transitionLiveToFailed(seq);
+                    }
+                }
+                self.drainSeqHead(seq);
+                if (seq.state == .ending and seq.open_leases.items.len == 0) {
+                    self.finalizeEndingSeq(seq);
+                }
+            }
+        }
+
+        // Release every pin held by this lease; draining pages with pins == 0 return to free_pages.
+        for (lease.pinned_pages[0..lease.pinned_len]) |pid| {
+            self.unpinPage(pid);
+        }
+        self.publishAtomicStats();
+    }
+
+    /// Shrink-only rewind of a live sequence (also serves speculative reject and restore, S05).
+    /// Refuses while any open lease exists on the sequence.
+    pub fn rewind(self: *Ledger, handle: SeqHandle, target_len: u32) Error!RewindResult {
+        try self.checkOwnerThread();
+        if (self.closed) return Error.InvalidState;
+        const seq = try self.resolveLiveSeq(handle);
+        if (seq.open_leases.items.len != 0) return Error.ActiveLease;
+        if (target_len > seq.len) return Error.InvalidRewind;
+
+        const old_len = seq.len;
+        const needed_pages = ceilDiv(target_len, self.cfg.page_size);
+        var freed_pages: u32 = 0;
+        while (seq.pages.items.len > needed_pages) {
+            const pid = seq.pages.pop().?;
+            const was_free = self.free_page_top;
+            self.decrementPageRef(pid);
+            if (self.free_page_top > was_free) freed_pages += 1;
+        }
+        if (needed_pages > 0 and (target_len % self.cfg.page_size) != 0) {
+            const tail_pid = seq.pages.items[needed_pages - 1];
+            if (self.pages[tail_pid].refs == 1) {
+                if (self.pages[tail_pid].committed_tokens) |toks| {
+                    self.allocator.free(toks);
+                    self.pages[tail_pid].committed_tokens = null;
+                }
+            }
+        }
+        seq.len = target_len;
+        seq.pending_len = target_len;
+        seq.tokens.shrinkRetainingCapacity(target_len);
+        self.publishAtomicStats();
+
+        return .{
+            .new_len = target_len,
+            .rewound_tokens = old_len - target_len,
+            .freed_pages = freed_pages,
+        };
+    }
+
+    /// Attach full committed pages to a fresh sequence (`len == 0`, no open leases).
+    /// Compares EVERY position's `request_tokens` against the ledger's committed tokens for each
+    /// candidate page and stops at the first mismatch (E07). Returns attached token count.
+    pub fn attachPrefix(
+        self: *Ledger,
+        handle: SeqHandle,
+        page_ids: []const u32,
+        request_tokens: []const i32,
+    ) Error!u32 {
+        try self.checkOwnerThread();
+        if (self.closed) return Error.InvalidState;
+        const seq = try self.resolveLiveSeq(handle);
+        if (seq.open_leases.items.len != 0) return Error.ActiveLease;
+        if (seq.len != 0 or seq.pages.items.len != 0) return Error.InvalidState;
+
+        const ps = self.cfg.page_size;
+        const max_candidate_pages = @min(page_ids.len, request_tokens.len / ps);
+        if (self.cfg.contiguous_mode and max_candidate_pages > 1) return Error.SequenceTooLong;
+        if (max_candidate_pages == 0) return 0;
+
+        // Validate candidate pages and find longest token-verified prefix before mutating anything.
+        var match_pages: usize = 0;
+        for (page_ids[0..max_candidate_pages], 0..) |pid, i| {
+            if (pid >= self.cfg.num_pages) return Error.InvalidPage;
+            const page = &self.pages[pid];
+            if (page.state != .held or page.refs == 0) return Error.InvalidPage;
+            const ledger_toks = page.committed_tokens orelse return Error.InvalidPage;
+            if (ledger_toks.len != ps) return Error.InvalidPage;
+            // Disallow aliasing the same physical page twice in one sequence.
+            for (0..i) |prev| {
+                if (page_ids[prev] == pid) return Error.InvalidPage;
+            }
+            const req_slice = request_tokens[i * ps .. (i + 1) * ps];
+            if (!std.mem.eql(i32, ledger_toks, req_slice)) break;
+            match_pages = i + 1;
+        }
+        if (match_pages == 0) return 0;
+
+        const matched_tokens_u64 = std.math.mul(u64, match_pages, ps) catch return Error.SequenceTooLong;
+        if (matched_tokens_u64 > std.math.maxInt(i32)) return Error.SequenceTooLong;
+        const matched_tokens: u32 = @intCast(matched_tokens_u64);
+
+        seq.pages.ensureTotalCapacity(self.allocator, match_pages) catch return Error.OutOfMemory;
+        seq.tokens.ensureTotalCapacity(self.allocator, matched_tokens) catch return Error.OutOfMemory;
+
+        for (page_ids[0..match_pages]) |pid| {
+            self.incrementPageRef(pid);
+            seq.pages.appendAssumeCapacity(pid);
+            seq.tokens.appendSliceAssumeCapacity(self.pages[pid].committed_tokens.?);
+        }
+        seq.len = matched_tokens;
+        seq.pending_len = matched_tokens;
+        self.publishAtomicStats();
+        return matched_tokens;
+    }
+
+    /// Retain radix references on full committed pages under `min(max_tokens, seq.len)` for a live
+    /// sequence with no open leases (B03, B11). Writes retained page IDs into `out_pages` and returns count.
+    pub fn retainCommittedPages(
+        self: *Ledger,
+        handle: SeqHandle,
+        max_tokens: u32,
+        out_pages: []u32,
+    ) Error!u32 {
+        try self.checkOwnerThread();
+        if (self.closed) return Error.InvalidState;
+        const seq = try self.resolveLiveSeq(handle);
+        if (seq.open_leases.items.len != 0) return Error.ActiveLease;
+        const n = try self.donateFullPagesInternal(seq, max_tokens, out_pages);
+        self.publishAtomicStats();
+        return n;
+    }
+
+    /// Retain an additional radix reference on an already committed, held page (B11).
+    pub fn retainRadixPage(self: *Ledger, page_id: u32) Error!void {
+        try self.checkOwnerThread();
+        if (self.closed) return Error.InvalidState;
+        if (page_id >= self.cfg.num_pages) return Error.InvalidPage;
+        const p = &self.pages[page_id];
+        if (p.state != .held or p.refs == 0 or p.committed_tokens == null) return Error.InvalidPage;
+        p.refs += 1;
+        if (p.radix_refs == 0) self.radix_pages += 1;
+        p.radix_refs += 1;
+        self.publishAtomicStats();
+    }
+
+    /// Release one radix reference on `page_id` (B11). If `refs == 0` and `pins > 0`, the page
+    /// enters `.draining` until the in-flight lease completes; otherwise it returns to `free_pages`.
+    pub fn releaseRadixPage(self: *Ledger, page_id: u32) Error!void {
+        try self.checkOwnerThread();
+        if (page_id >= self.cfg.num_pages) return Error.InvalidPage;
+        const p = &self.pages[page_id];
+        if (p.radix_refs == 0 or p.refs == 0) return Error.InvalidPage;
+        p.radix_refs -= 1;
+        if (p.radix_refs == 0) self.radix_pages -= 1;
+        self.decrementPageRef(page_id);
+        self.publishAtomicStats();
+    }
+
+    /// End a sequence (`live, failed -> ending`, and `ending -> free`/`retired` once its last open
+    /// lease completes, bumping generation).
+    /// When `keep_len > 0`: donates full committed pages under `min(keep_len, len)` as radix-referenced
+    /// pages into `out_donated_pages` (requires `.live`, zero open leases, and non-null `out_donated_pages`).
+    /// When `keep_len == 0`: also valid while open leases are in flight (B07 cancel mid-step); pages
+    /// transition to `.draining` until the in-flight leases complete.
+    pub fn end(
+        self: *Ledger,
+        handle: SeqHandle,
+        keep_len: u32,
+        out_donated_pages: ?[]u32,
+    ) Error!EndResult {
+        try self.checkOwnerThread();
+        const seq = try self.resolveLiveOrFailedSeq(handle);
+
+        var donated_pages: u32 = 0;
+        if (keep_len > 0) {
+            if (seq.state != .live) return Error.InvalidState;
+            if (seq.open_leases.items.len != 0) return Error.ActiveLease;
+            const dst = out_donated_pages orelse return Error.InvalidArgument;
+            donated_pages = try self.donateFullPagesInternal(seq, keep_len, dst);
+        }
+
+        // Transition live/failed -> ending.
+        if (seq.state == .live) {
+            self.live_slots -= 1;
+        } else {
+            self.failed_slots -= 1;
+        }
+        seq.state = .ending;
+        self.ending_slots += 1;
+
+        // Release sequence page refs immediately; any pinned page enters `.draining` until completion.
+        while (seq.pages.items.len > 0) {
+            const pid = seq.pages.pop().?;
+            self.decrementPageRef(pid);
+        }
+
+        const finalized = seq.open_leases.items.len == 0;
+        if (finalized) {
+            self.finalizeEndingSeq(seq);
+        }
+        self.publishAtomicStats();
+
+        return .{
+            .donated_pages = donated_pages,
+            .donated_tokens = donated_pages * self.cfg.page_size,
+            .finalized = finalized,
+        };
+    }
+
+    // ── Read-Only Inspection ─────────────────────────────────────────────────
+
+    pub fn seqState(self: *const Ledger, handle: SeqHandle) Error!SeqState {
+        const seq = try self.resolveAnyHandle(handle);
+        return seq.state;
+    }
+
+    pub fn seqLen(self: *const Ledger, handle: SeqHandle) Error!u32 {
+        const seq = try self.resolveAnyHandle(handle);
+        return seq.len;
+    }
+
+    pub fn seqPendingLen(self: *const Ledger, handle: SeqHandle) Error!u32 {
+        const seq = try self.resolveAnyHandle(handle);
+        return seq.pending_len;
+    }
+
+    pub fn seqOpenLeaseCount(self: *const Ledger, handle: SeqHandle) Error!u32 {
+        const seq = try self.resolveAnyHandle(handle);
+        return @intCast(seq.open_leases.items.len);
+    }
+
+    /// Borrow committed token IDs for `[0, len)`.
+    /// Invalidated by any subsequent mutating call (`bind`, `complete`, `rewind`, `attachPrefix`, `end`).
+    pub fn seqTokens(self: *const Ledger, handle: SeqHandle) Error![]const i32 {
+        const seq = try self.resolveAnyHandle(handle);
+        return seq.tokens.items;
+    }
+
+    /// Borrow the sequence's current physical page list.
+    /// Invalidated by any subsequent mutating call (`bind`, `complete`, `rewind`, `attachPrefix`, `end`).
+    pub fn seqPages(self: *const Ledger, handle: SeqHandle) Error![]const u32 {
+        const seq = try self.resolveAnyHandle(handle);
+        return seq.pages.items;
+    }
+
+    pub fn pageState(self: *const Ledger, page_id: u32) Error!PageState {
+        if (page_id >= self.cfg.num_pages) return Error.InvalidPage;
+        return self.pages[page_id].state;
+    }
+
+    pub fn pageRefs(self: *const Ledger, page_id: u32) Error!u32 {
+        if (page_id >= self.cfg.num_pages) return Error.InvalidPage;
+        return self.pages[page_id].refs;
+    }
+
+    pub fn pageRadixRefs(self: *const Ledger, page_id: u32) Error!u32 {
+        if (page_id >= self.cfg.num_pages) return Error.InvalidPage;
+        return self.pages[page_id].radix_refs;
+    }
+
+    pub fn pagePins(self: *const Ledger, page_id: u32) Error!u32 {
+        if (page_id >= self.cfg.num_pages) return Error.InvalidPage;
+        return self.pages[page_id].pins;
+    }
+
+    pub fn pageCommittedTokens(self: *const Ledger, page_id: u32) ?[]const i32 {
+        if (page_id >= self.cfg.num_pages) return null;
+        return self.pages[page_id].committed_tokens;
+    }
+
+    pub fn activeLeaseCount(self: *const Ledger) u32 {
+        return @intCast(self.active_leases.items.len);
+    }
+
+    pub fn stats(self: *const Ledger) LedgerStats {
+        return .{
+            .max_slots = self.cfg.max_slots,
+            .live_slots = self.live_slots,
+            .failed_slots = self.failed_slots,
+            .ending_slots = self.ending_slots,
+            .retired_slots = self.retired_slots,
+            .num_pages = self.cfg.num_pages,
+            .free_pages = @intCast(self.free_page_top),
+            .draining_pages = self.draining_pages,
+            .pinned_pages = self.pinned_pages,
+            .radix_pages = self.radix_pages,
+            .active_leases = @intCast(self.active_leases.items.len),
+            .page_size = self.cfg.page_size,
+            .bytes_per_page = self.cfg.bytes_per_page,
+        };
+    }
+
+    /// Lock-free atomic snapshot safe to call from ANY thread (T01).
+    pub fn statsAtomic(self: *const Ledger) LedgerStats {
+        return .{
+            .max_slots = self.cfg.max_slots,
+            .live_slots = self.atomic_stats.live_slots.load(.acquire),
+            .failed_slots = self.atomic_stats.failed_slots.load(.acquire),
+            .ending_slots = self.atomic_stats.ending_slots.load(.acquire),
+            .retired_slots = self.atomic_stats.retired_slots.load(.acquire),
+            .num_pages = self.cfg.num_pages,
+            .free_pages = self.atomic_stats.free_pages.load(.acquire),
+            .draining_pages = self.atomic_stats.draining_pages.load(.acquire),
+            .pinned_pages = self.atomic_stats.pinned_pages.load(.acquire),
+            .radix_pages = self.atomic_stats.radix_pages.load(.acquire),
+            .active_leases = self.atomic_stats.active_leases.load(.acquire),
+            .page_size = self.cfg.page_size,
+            .bytes_per_page = self.cfg.bytes_per_page,
+        };
+    }
+
+    /// Test-only helper to exercise generation retirement at `maxInt(u32)` without 2^32 cycles.
+    pub fn setSlotGenerationForTest(self: *Ledger, handle: SeqHandle, generation: u32) Error!SeqHandle {
+        if (!builtin.is_test) @compileError("setSlotGenerationForTest is only available in tests");
+        if (generation == 0) return Error.InvalidArgument;
+        const seq = try self.resolveLiveSeq(handle);
+        if (seq.open_leases.items.len != 0) return Error.ActiveLease;
+        seq.generation = generation;
+        return .{ .slot = seq.slot, .generation = generation };
+    }
+
+    /// Test-only helper to exercise lease-id exhaustion (`maxInt(u64)`) without 2^64 binds.
+    pub fn setNextLeaseIdForTest(self: *Ledger, next_id: LeaseId) Error!void {
+        if (!builtin.is_test) @compileError("setNextLeaseIdForTest is only available in tests");
+        if (next_id == invalid_lease) return Error.InvalidArgument;
+        try self.checkOwnerThread();
+        self.next_lease_id = next_id;
+    }
+
+    // ── Internal Helpers ─────────────────────────────────────────────────────
+
+    fn resolveAnyHandle(self: *const Ledger, handle: SeqHandle) Error!*const SeqRecord {
+        if (!handle.isValid() or handle.slot >= self.cfg.max_slots) return Error.StaleHandle;
+        const seq = &self.slots[handle.slot];
+        if (seq.generation != handle.generation) return Error.StaleHandle;
+        if (seq.state == .free or seq.state == .retired) return Error.StaleHandle;
+        return seq;
+    }
+
+    fn resolveLiveSeqConst(self: *const Ledger, handle: SeqHandle) Error!*const SeqRecord {
+        if (!handle.isValid() or handle.slot >= self.cfg.max_slots) return Error.StaleHandle;
+        const seq = &self.slots[handle.slot];
+        if (seq.generation != handle.generation) return Error.StaleHandle;
+        return switch (seq.state) {
+            .live => seq,
+            .free, .retired => Error.StaleHandle,
+            .failed, .ending => Error.InvalidState,
+        };
+    }
+
+    fn resolveLiveSeq(self: *Ledger, handle: SeqHandle) Error!*SeqRecord {
+        if (!handle.isValid() or handle.slot >= self.cfg.max_slots) return Error.StaleHandle;
+        const seq = &self.slots[handle.slot];
+        if (seq.generation != handle.generation) return Error.StaleHandle;
+        return switch (seq.state) {
+            .live => seq,
+            .free, .retired => Error.StaleHandle,
+            .failed, .ending => Error.InvalidState,
+        };
+    }
+
+    fn resolveLiveOrFailedSeq(self: *Ledger, handle: SeqHandle) Error!*SeqRecord {
+        if (!handle.isValid() or handle.slot >= self.cfg.max_slots) return Error.StaleHandle;
+        const seq = &self.slots[handle.slot];
+        if (seq.generation != handle.generation) return Error.StaleHandle;
+        return switch (seq.state) {
+            .live, .failed => seq,
+            .free, .retired => Error.StaleHandle,
+            .ending => Error.InvalidState,
+        };
+    }
+
+    fn donateFullPagesInternal(self: *Ledger, seq: *const SeqRecord, keep_len: u32, out_pages: []u32) Error!u32 {
+        const ps = self.cfg.page_size;
+        const usable = @min(keep_len, seq.len);
+        const full_pages = @min(usable / ps, @as(u32, @intCast(out_pages.len)));
+        if (full_pages == 0) return 0;
+
+        // Phase 1: allocate any missing committed_tokens slices upfront (all-or-nothing on OOM).
+        const staged = self.allocator.alloc(?[]i32, full_pages) catch return Error.OutOfMemory;
+        var staged_count: usize = 0;
+        errdefer {
+            for (0..staged_count) |k| {
+                if (staged[k]) |toks| self.allocator.free(toks);
+            }
+            self.allocator.free(staged);
+        }
+        for (0..full_pages) |i| {
+            const pid = seq.pages.items[i];
+            const tok_slice = seq.tokens.items[i * ps .. (i + 1) * ps];
+            if (self.pages[pid].committed_tokens) |existing| {
+                std.debug.assert(std.mem.eql(i32, existing, tok_slice));
+                staged[i] = null;
+            } else {
+                staged[i] = self.allocator.dupe(i32, tok_slice) catch return Error.OutOfMemory;
+            }
+            staged_count = i + 1;
+        }
+
+        // Phase 2: install newly duplicated token slices and retain radix refs (infallible).
+        for (0..full_pages) |i| {
+            const pid = seq.pages.items[i];
+            const p = &self.pages[pid];
+            if (staged[i]) |toks| p.committed_tokens = toks;
+            p.refs += 1;
+            if (p.radix_refs == 0) self.radix_pages += 1;
+            p.radix_refs += 1;
+            out_pages[i] = pid;
+        }
+        self.allocator.free(staged);
+        return full_pages;
+    }
+
+    fn popFreePageAssumeAvailable(self: *Ledger) u32 {
+        std.debug.assert(self.free_page_top > 0);
+        self.free_page_top -= 1;
+        const pid = self.free_pages[self.free_page_top];
+        std.debug.assert(self.pages[pid].state == .free and self.pages[pid].refs == 0 and self.pages[pid].pins == 0);
+        return pid;
+    }
+
+    fn pinPageUnique(self: *Ledger, pid: u32, pinned_buf: []u32, pinned_len: usize) usize {
+        for (pinned_buf[0..pinned_len]) |existing| {
+            if (existing == pid) return pinned_len;
+        }
+        pinned_buf[pinned_len] = pid;
+        const p = &self.pages[pid];
+        if (p.pins == 0) self.pinned_pages += 1;
+        p.pins += 1;
+        return pinned_len + 1;
+    }
+
+    fn unpinPage(self: *Ledger, pid: u32) void {
+        const p = &self.pages[pid];
+        std.debug.assert(p.pins > 0);
+        p.pins -= 1;
+        if (p.pins == 0) {
+            self.pinned_pages -= 1;
+            if (p.refs == 0 and p.state == .draining) {
+                self.draining_pages -= 1;
+                self.recyclePageToFree(pid);
+            }
+        }
+    }
+
+    fn incrementPageRef(self: *Ledger, pid: u32) void {
+        const p = &self.pages[pid];
+        std.debug.assert(p.state == .held or p.state == .draining);
+        if (p.state == .draining) {
+            self.draining_pages -= 1;
+            p.state = .held;
+        }
+        p.refs += 1;
+    }
+
+    fn decrementPageRef(self: *Ledger, pid: u32) void {
+        const p = &self.pages[pid];
+        std.debug.assert(p.refs > 0);
+        p.refs -= 1;
+        if (p.refs == 0) {
+            if (p.pins > 0) {
+                if (p.state != .draining) {
+                    p.state = .draining;
+                    self.draining_pages += 1;
+                }
+            } else {
+                self.recyclePageToFree(pid);
+            }
+        }
+    }
+
+    fn recyclePageToFree(self: *Ledger, pid: u32) void {
+        const p = &self.pages[pid];
+        std.debug.assert(p.refs == 0 and p.radix_refs == 0 and p.pins == 0);
+        if (p.committed_tokens) |toks| {
+            self.allocator.free(toks);
+            p.committed_tokens = null;
+        }
+        p.state = .free;
+        std.debug.assert(self.free_page_top < self.cfg.num_pages);
+        self.free_pages[self.free_page_top] = pid;
+        self.free_page_top += 1;
+    }
+
+    fn transitionLiveToFailed(self: *Ledger, seq: *SeqRecord) void {
+        std.debug.assert(seq.state == .live);
+        self.live_slots -= 1;
+        seq.state = .failed;
+        self.failed_slots += 1;
+    }
+
+    fn drainSeqHead(self: *Ledger, seq: *SeqRecord) void {
+        while (seq.open_leases.items.len > 0 and seq.open_leases.items[0].status != .open) {
+            const head = seq.open_leases.orderedRemove(0);
+            defer if (head.tokens.len > 0) self.allocator.free(head.tokens);
+            if (head.status == .ok and seq.state == .live) {
+                seq.len += head.append;
+                if (head.tokens.len > 0) {
+                    seq.tokens.appendSliceAssumeCapacity(head.tokens);
+                }
+                std.debug.assert(seq.tokens.items.len == seq.len);
+            }
+        }
+    }
+
+    fn finalizeEndingSeq(self: *Ledger, seq: *SeqRecord) void {
+        std.debug.assert(seq.state == .ending and seq.open_leases.items.len == 0 and seq.pages.items.len == 0);
+        self.ending_slots -= 1;
+        seq.len = 0;
+        seq.pending_len = 0;
+        seq.tokens.clearRetainingCapacity();
+
+        if (seq.generation == std.math.maxInt(u32)) {
+            seq.state = .retired;
+            self.retired_slots += 1;
+        } else {
+            seq.generation += 1;
+            seq.state = .free;
+            self.free_slots[self.free_slot_top] = seq.slot;
+            self.free_slot_top += 1;
+        }
+    }
+
+    fn publishAtomicStats(self: *Ledger) void {
+        self.atomic_stats.live_slots.store(self.live_slots, .release);
+        self.atomic_stats.failed_slots.store(self.failed_slots, .release);
+        self.atomic_stats.ending_slots.store(self.ending_slots, .release);
+        self.atomic_stats.retired_slots.store(self.retired_slots, .release);
+        self.atomic_stats.free_pages.store(@intCast(self.free_page_top), .release);
+        self.atomic_stats.draining_pages.store(self.draining_pages, .release);
+        self.atomic_stats.pinned_pages.store(self.pinned_pages, .release);
+        self.atomic_stats.radix_pages.store(self.radix_pages, .release);
+        self.atomic_stats.active_leases.store(@intCast(self.active_leases.items.len), .release);
+    }
+};

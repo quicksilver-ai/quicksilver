@@ -15,8 +15,9 @@ fn capture(a: std.mem.Allocator, io: std.Io, name: []const u8, target: []const u
     const source = try std.fs.path.join(a, &.{ entry.install_path, target });
     defer a.free(source);
     try patcher.validateTargetContained(a, ".", source);
+    const expected_hex = try manifest.requireTreeDigestV2(entry.sha256, entry.name);
     const hash = try fetcher.sha256Path(a, entry.install_path);
-    if (!std.ascii.eqlIgnoreCase(entry.sha256, &hash)) return error.ModifiedInstallation;
+    if (!std.ascii.eqlIgnoreCase(expected_hex, &hash)) return error.ModifiedInstallation;
     const content = try cwd.readFileAlloc(io, source, a, .limited(16 * 1024 * 1024));
     defer a.free(content);
     try cwd.createDirPath(io, path[0..std.mem.lastIndexOfScalar(u8, path, '/').?]);

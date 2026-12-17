@@ -1,6 +1,8 @@
 import QuicksilverProofs.BarrierSoundness
+import QuicksilverProofs.Obligation
 namespace QuicksilverProofs.BarrierSoundness
 
+@[model "replay_validity.retained_write_rejected"]
 theorem retained_write_rejected (bs : List Nat) (ws : List Bool) (ids : List Nat)
     (caps : List (Option Nat)) (ext kept : List Nat) (i : Nat)
     (hi : i < bs.length) (hw : ws[i]! = true) (hm : bs[i]! ∈ kept)
@@ -16,6 +18,7 @@ theorem retained_write_rejected (bs : List Nat) (ws : List Bool) (ids : List Nat
   simp only [Bool.or_eq_true]
   exact Or.inr (Bool.and_eq_true_iff.mpr ⟨hw, h⟩)
 
+@[model "replay_validity.pair_write_rejected"]
 theorem pair_write_rejected (bs : List Nat) (ws : List Bool) (ids : List Nat)
     (caps : List (Option Nat)) (ext kept : List Nat) (i j : Nat)
     (hij : i < j) (hj : j < bs.length) (hb : bs[i]! = bs[j]!)

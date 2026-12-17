@@ -41,6 +41,7 @@
 -/
 
 import QuicksilverProofs.MlxVersion
+import QuicksilverProofs.Obligation
 
 namespace QuicksilverProofs.BarrierSoundness
 
@@ -361,12 +362,12 @@ private theorem runSchedLoop_sound (st : SchedState) (cmds : List CmdSpec)
     For EVERY `i < j` with a RAW, WAR, or WAW conflict on ANY tracked resource
     (`cap_raw` alloc, `patch_tensor`, or `ext_buf`), `scheduleConcurrentGraphWithPatchBufs`
     strictly orders `wave(i) < wave(j)` (ZERO same-wave hazards!). -/
+@[model "barrier.schedule_raw_war_waw_sound"]
 theorem schedule_raw_war_waw_sound :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (cmds : List CmdSpec) (i j : Nat) (hij : i < j) (hj : j < cmds.length),
+    ∀ (cmds : List CmdSpec) (i j : Nat) (hij : i < j) (hj : j < cmds.length),
         hasConflict (cmds[i]'(Nat.lt_trans hij hj)) (cmds[j]'hj) →
         (scheduleWaves cmds)[i]'(by unfold scheduleWaves; rw [runSchedLoop_len]; exact Nat.lt_trans hij hj) <
-        (scheduleWaves cmds)[j]'(by unfold scheduleWaves; rw [runSchedLoop_len]; exact hj)) := by
+        (scheduleWaves cmds)[j]'(by unfold scheduleWaves; rw [runSchedLoop_len]; exact hj) := by
   intro cmds i j hij hj hconf
   exact runSchedLoop_sound SchedState.init cmds i j hij hj hconf
 
@@ -374,13 +375,13 @@ theorem schedule_raw_war_waw_sound :
     When commands are sorted in non-decreasing wave order (`w_0 ≤ w_1 ≤ ... ≤ w_{n-1}`)
     and `barrier_before[k] = (k > 0 ∧ w_k > w_{k-1})`, any two commands `a < b` with
     `w_a < w_b` are separated by at least one `memoryBarrierBuffers()` (`∃ k, a < k ≤ b ∧ barrier_before[k]`). -/
+@[model "barrier.sorted_wave_barrier_sound"]
 theorem sorted_wave_barrier_sound :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (waves : List Nat) (a b : Nat) (hab : a < b) (hb : b < waves.length),
+    ∀ (waves : List Nat) (a b : Nat) (hab : a < b) (hb : b < waves.length),
         (∀ p q (hp : p < waves.length) (hq : q < waves.length), p ≤ q → waves[p]'hp ≤ waves[q]'hq) →
         waves[a]'(Nat.lt_trans hab hb) < waves[b]'hb →
         ∃ (k : Nat) (hk : k < waves.length),
-          a < k ∧ k ≤ b ∧ waves[k - 1]'(by omega) < waves[k]'hk) := by
+          a < k ∧ k ≤ b ∧ waves[k - 1]'(by omega) < waves[k]'hk := by
   intro waves a b hab hb hsorted hlt
   -- Induction on `d = b - a`
   suffices ∀ d, ∀ a b (hab : a < b) (hb : b < waves.length),
@@ -416,11 +417,11 @@ theorem sorted_wave_barrier_sound :
 /-- `compactGraphArena` (`replay.zig:565`) expires block `a` before placing block `b` ONLY when
     `a.lastWave < b.firstWave` (strict `<`). Therefore two allocations whose liveness intervals
     share any wave `w` are NEVER expired against each other, so first-fit places them disjointly! -/
+@[model "barrier.compact_live_intervals_never_expired"]
 theorem compact_live_intervals_never_expired :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (firstA lastA firstB lastB w : Nat),
+    ∀ (firstA lastA firstB lastB w : Nat),
         firstA ≤ w → w ≤ lastA → firstB ≤ w → w ≤ lastB →
-        ¬(lastA < firstB) ∧ ¬(lastB < firstA)) := by
+        ¬(lastA < firstB) ∧ ¬(lastB < firstA) := by
   intro firstA lastA firstB lastB w h1 h2 h3 h4
   omega
 
@@ -431,12 +432,12 @@ def remapRes (ai freshRes : Nat) (c : CmdSpec) : CmdSpec :=
   { c with accesses := c.accesses.map (fun a =>
       if a.resId == ai then { a with resId := freshRes } else a) }
 
+@[model "barrier.directOutputBinding_preserves_conflicts"]
 theorem directOutputBinding_preserves_conflicts :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (c1 c2 : CmdSpec) (ai freshRes : Nat),
+    ∀ (c1 c2 : CmdSpec) (ai freshRes : Nat),
         (∀ a ∈ c1.accesses, a.resId ≠ freshRes) →
         (∀ a ∈ c2.accesses, a.resId ≠ freshRes) →
-        (hasConflict c1 c2 ↔ hasConflict (remapRes ai freshRes c1) (remapRes ai freshRes c2))) := by
+        (hasConflict c1 c2 ↔ hasConflict (remapRes ai freshRes c1) (remapRes ai freshRes c2)) := by
   intro c1 c2 ai freshRes hf1 hf2
   constructor
   · intro ⟨r, hr⟩
@@ -554,13 +555,13 @@ def stepGraphReplay
 
 /-- Wave 11 `stepEagerOp` (including multi-stage QMM with `SlabPool` scratch) is 100%
     hazard-free AND preserves the exact tracker invariant `dirtyWrites = trueDirty ∧ recentReads = trueReads`! -/
+@[model "barrier.stepEagerOp_sound_all"]
 theorem stepEagerOp_sound_all :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (st : StreamBarrierState) (reads writes : List Nat) (optScratch : Option Nat),
+    ∀ (st : StreamBarrierState) (reads writes : List Nat) (optScratch : Option Nat),
         st.dirtyWrites = st.trueDirty →
         st.recentReads = st.trueReads →
         let (safe, st') := stepEagerOp st reads writes optScratch
-        safe = true ∧ st'.dirtyWrites = st'.trueDirty ∧ st'.recentReads = st'.trueReads) := by
+        safe = true ∧ st'.dirtyWrites = st'.trueDirty ∧ st'.recentReads = st'.trueReads := by
   intro st reads writes optScratch hD hR
   unfold stepEagerOp hasTrueHazard
   dsimp only
@@ -570,13 +571,13 @@ theorem stepEagerOp_sound_all :
          (writes ++ optScratch.toList).any (fun b => st.trueDirty.contains b || st.trueReads.contains b)) <;> rfl
 
 /-- POSITIVE SOUNDNESS THEOREM FOR `finishGraphReplay` (`mlx.zig:675-745`). -/
+@[model "barrier.finishGraphReplay_sound_when_all_ops_tracked"]
 theorem finishGraphReplay_sound_when_all_ops_tracked :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (st : StreamBarrierState) (gReads gWrites extBufs : List Nat) (intBar : Nat),
+    ∀ (st : StreamBarrierState) (gReads gWrites extBufs : List Nat) (intBar : Nat),
         st.dirtyWrites = st.trueDirty →
         st.recentReads = st.trueReads →
         let (safe, st') := stepGraphReplay st gReads gWrites extBufs intBar
-        safe = true ∧ st'.dirtyWrites = st'.trueDirty ∧ st'.recentReads = st'.trueReads) := by
+        safe = true ∧ st'.dirtyWrites = st'.trueDirty ∧ st'.recentReads = st'.trueReads := by
   intro st gReads gWrites extBufs intBar hD hR
   unfold stepGraphReplay hasTrueHazard
   dsimp only
@@ -604,16 +605,16 @@ theorem finishGraphReplay_sound_when_all_ops_tracked :
     With `g_scratch_pool` deleted and caller-allocated `SlabPool` scratch passed in `encodeOp`'s
     `outputs`, ANY Eager QMM op followed by ANY NativeGraph replay (even reusing the same
     recycled `SlabPool` buffer `s`) is 100% hazard-free AND preserves the tracker invariant! -/
+@[model "barrier.qmm_slabpool_eager_graph_sound"]
 theorem qmm_slabpool_eager_graph_sound :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (st : StreamBarrierState) (eReads eWrites gReads gWrites extBufs : List Nat)
+    ∀ (st : StreamBarrierState) (eReads eWrites gReads gWrites extBufs : List Nat)
         (optScratch : Option Nat) (intBar : Nat),
         st.dirtyWrites = st.trueDirty →
         st.recentReads = st.trueReads →
         let (ok1, st1) := stepEagerOp st eReads eWrites optScratch
         let (ok2, st2) := stepGraphReplay st1 gReads gWrites extBufs intBar
         ok1 = true ∧ ok2 = true ∧
-        st2.dirtyWrites = st2.trueDirty ∧ st2.recentReads = st2.trueReads) := by
+        st2.dirtyWrites = st2.trueDirty ∧ st2.recentReads = st2.trueReads := by
   intro st eReads eWrites gReads gWrites extBufs optScratch intBar hD hR
   have h1 := stepEagerOp_sound_all st eReads eWrites optScratch hD hR
   rcases h1 with ⟨hok1, hD1, hR1⟩
@@ -625,16 +626,16 @@ theorem qmm_slabpool_eager_graph_sound :
 /-- SOUNDNESS THEOREM 2 (replaces former `QmmScratchPool` Graph → Eager WAW/WAR counterexample):
     ANY NativeGraph replay followed by ANY Eager QMM op (even reusing the same `SlabPool`
     buffer `s`) is 100% hazard-free AND preserves the tracker invariant! -/
+@[model "barrier.qmm_slabpool_graph_eager_sound"]
 theorem qmm_slabpool_graph_eager_sound :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (st : StreamBarrierState) (gReads gWrites extBufs eReads eWrites : List Nat)
+    ∀ (st : StreamBarrierState) (gReads gWrites extBufs eReads eWrites : List Nat)
         (optScratch : Option Nat) (intBar : Nat),
         st.dirtyWrites = st.trueDirty →
         st.recentReads = st.trueReads →
         let (ok1, st1) := stepGraphReplay st gReads gWrites extBufs intBar
         let (ok2, st2) := stepEagerOp st1 eReads eWrites optScratch
         ok1 = true ∧ ok2 = true ∧
-        st2.dirtyWrites = st2.trueDirty ∧ st2.recentReads = st2.trueReads) := by
+        st2.dirtyWrites = st2.trueDirty ∧ st2.recentReads = st2.trueReads := by
   intro st gReads gWrites extBufs eReads eWrites optScratch intBar hD hR
   have h1 := finishGraphReplay_sound_when_all_ops_tracked st gReads gWrites extBufs intBar hD hR
   rcases h1 with ⟨hok1, hD1, hR1⟩
@@ -677,15 +678,15 @@ def qsHasUnmodeledReplayAlias
     `hasUnmodeledReplayAlias` (`mlx.zig:2359-2363`) ALWAYS returns `true` (rejecting
     concurrent replay), AND similarly for any writable input aliasing a non-captured
     `retained_box` (`mlx.zig:2364-2371`)! -/
+@[model "barrier.unmodeled_in_ext_alias_rejected_sound"]
 theorem unmodeled_in_ext_alias_rejected_sound :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (inBufs : List Nat) (inIsWrite : List Bool) (inAliasId : List Nat)
+    ∀ (inBufs : List Nat) (inIsWrite : List Bool) (inAliasId : List Nat)
         (inCapExtBuf : List (Option Nat)) (extWriteBufs retainedBufs : List Nat)
         (i : Nat),
         i < inBufs.length →
         inBufs[i]! ∈ extWriteBufs →
         (if i < inCapExtBuf.length then inCapExtBuf[i]! else none) ≠ some (inBufs[i]!) →
-        qsHasUnmodeledReplayAlias inBufs inIsWrite inAliasId inCapExtBuf extWriteBufs retainedBufs = true) := by
+        qsHasUnmodeledReplayAlias inBufs inIsWrite inAliasId inCapExtBuf extWriteBufs retainedBufs = true := by
   intro inBufs inIsWrite inAliasId inCapExtBuf extWriteBufs retainedBufs i hi hmem hcap
   unfold qsHasUnmodeledReplayAlias
   have hne0 : (inBufs.length == 0) = false := beq_false_of_ne (by omega)

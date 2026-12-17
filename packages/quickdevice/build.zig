@@ -25,6 +25,13 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Pure-Zig (std-only, zero libc/Metal) unified device matcher module.
+    const devmatch_mod = b.addModule("devmatch", .{
+        .root_source_file = b.path("src/devmatch.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const qd_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -96,7 +103,14 @@ pub fn build(b: *std.Build) void {
     });
     const run_suite_tests = b.addRunArtifact(suite_tests);
 
+    const devmatch_tests = b.addTest(.{
+        .name = "devmatch-unit-test",
+        .root_module = devmatch_mod,
+    });
+    const run_devmatch_tests = b.addRunArtifact(devmatch_tests);
+
     const test_step = b.step("test", "Run headless CPU unit tests for quickdevice");
+    test_step.dependOn(&run_devmatch_tests.step);
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_suite_tests.step);
 }
