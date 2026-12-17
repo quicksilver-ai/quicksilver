@@ -962,6 +962,17 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{} };
     const alloc = std.testing.allocator;
+    var mock_ctx: qs.Context = .{
+        .allocator = alloc,
+        .dev = dev,
+        .queue = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3100) },
+        .pipelines = qs.PipelineCache.init(alloc),
+        .wraps = qs.WrapCache.initWithVTable(alloc, &Mock.vtable),
+    };
+    defer {
+        mock_ctx.wraps.deinit();
+        mock_ctx.pipelines.deinit();
+    }
 
     // 1. Corrected L3 vertical slice: acquire -> double-acquire rejected -> abort -> acquire ->
     //    commit -> overlapped acquire -> commit -> wait/retire both slots.
@@ -997,19 +1008,22 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectEqual(@as(u64, 1), t1.signal_value);
 
         // Stale aborted ticket t0 MUST be rejected.
-        var cb_stale: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4001) };
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &cb_stale));
-        try std.testing.expect(cb_stale.raw != null);
+        var step_stale = try qs.llm.Step.begin(&mock_ctx, t1.arena);
+        defer step_stale.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &step_stale));
+        try std.testing.expectEqual(@TypeOf(step_stale.phase).recording, step_stale.phase);
 
         // Commit slot 1 -> committed_timeline advances to 1.
-        var cb1: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4002) };
-        try sched.submitAsync(t1, &cb1);
-        try std.testing.expect(cb1.raw == null);
+        var step1 = try qs.llm.Step.begin(&mock_ctx, t1.arena);
+        defer step1.deinit();
+        try sched.submitAsync(t1, &step1);
+        try std.testing.expectEqual(@TypeOf(step1.phase).closed, step1.phase);
         try std.testing.expectEqual(@as(u64, 1), sched.committed_timeline);
 
         // Double commit of t1 MUST be rejected.
-        var cb_dup: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4003) };
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t1, &cb_dup));
+        var step_dup = try qs.llm.Step.begin(&mock_ctx, t1.arena);
+        defer step_dup.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t1, &step_dup));
 
         // Overlapped acquisition on slot 0 while slot 1 is still in flight.
         const t2 = try sched.beginRound();
@@ -1021,12 +1035,14 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         // Forged repeated signal_value=1 MUST be rejected.
         var forged = t2;
         forged.signal_value = 1;
-        var cb_forged: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4004) };
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(forged, &cb_forged));
+        var step_forged = try qs.llm.Step.begin(&mock_ctx, t2.arena);
+        defer step_forged.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(forged, &step_forged));
 
         // Commit slot 0 -> committed_timeline advances to 2.
-        var cb2: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4005) };
-        try sched.submitAsync(t2, &cb2);
+        var step2 = try qs.llm.Step.begin(&mock_ctx, t2.arena);
+        defer step2.deinit();
+        try sched.submitAsync(t2, &step2);
         try std.testing.expectEqual(@as(u64, 2), sched.committed_timeline);
 
         // Reset while in-flight MUST be rejected.
@@ -1062,8 +1078,9 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
         const old_ev_raw = sched.event.raw;
         const t0 = try sched.beginRound();
-        var cb0: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4010) };
-        try sched.submitAsync(t0, &cb0);
+        var step0 = try qs.llm.Step.begin(&mock_ctx, t0.arena);
+        defer step0.deinit();
+        try sched.submitAsync(t0, &step0);
 
         Mock.fail_wait = true;
         defer Mock.fail_wait = false;
@@ -1078,8 +1095,9 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expect(sched.event.raw != old_ev_raw);
 
         const t1 = try sched.beginRound();
-        var cb1: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4011) };
-        try sched.submitAsync(t1, &cb1);
+        var step1 = try qs.llm.Step.begin(&mock_ctx, t1.arena);
+        defer step1.deinit();
+        try sched.submitAsync(t1, &step1);
 
         const expected_recovery =
             "acquire\t0\t1\t0\t1\tnone\n" ++
@@ -2271,4 +2289,272 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
             _ = try oom_l.end(hs, 0, null);
         }
     }
+}
+
+test "kv.lane_a X01-X05: raw KV kernels, views, manual page allocators, and Step.cmd are private or deleted" {
+    comptime {
+        std.debug.assert(!@hasDecl(qs.ext.llm, "ropePagedKvAppend"));
+        std.debug.assert(!@hasDecl(qs.ext.llm, "pagedGqaAttention"));
+        std.debug.assert(!@hasDecl(qs.ext.llm, "pagedKvAppend"));
+        std.debug.assert(!@hasDecl(qs.ext.KvPool, "kTensor"));
+        std.debug.assert(!@hasDecl(qs.ext.KvPool, "vTensor"));
+        std.debug.assert(!@hasDecl(qs.ext.KvPool, "kFlatTensor"));
+        std.debug.assert(!@hasDecl(qs.ext.KvPool, "vFlatTensor"));
+        std.debug.assert(!@hasDecl(qs.ext.KvPool, "allocPage"));
+        std.debug.assert(!@hasDecl(qs.ext.KvPool, "freePage"));
+        std.debug.assert(!@hasDecl(qs.ext.KvPool, "unpin"));
+        std.debug.assert(!@hasDecl(qs.ext, "PagedKVCache"));
+        std.debug.assert(!@hasDecl(qs.ext, "PagedSequence"));
+        std.debug.assert(!@hasDecl(qs.kv, "kernels"));
+        std.debug.assert(!@hasField(qs.llm.Step, "cmd"));
+    }
+}
+
+test "kv.lane_a P08/P11/S11/D01/D02: KvPool + Step bindKv, queue affinity, scheduler pin retention, and fail-safe pins" {
+    const kv = qs.kv;
+    const alloc = std.testing.allocator;
+
+    const Mock = struct {
+        var fail_wait: bool = false;
+        var next_buf_id: usize = 0x5000;
+        fn devInit(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrFromInt(0x100);
+        }
+        fn noopRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x200);
+        }
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            next_buf_id += 0x100;
+            return .{ .raw = @ptrFromInt(next_buf_id), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return @ptrFromInt(0x300);
+        }
+        fn bufRetain(b: *anyopaque) ?*anyopaque {
+            return b;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 256, .warp_size = 32 };
+        }
+        fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x500);
+        }
+        fn evVal(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evSig(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrFromInt(0x600);
+        }
+        fn cmdEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBegComp(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x700);
+        }
+        fn encKernel(_: *anyopaque, _: *anyopaque) void {}
+        fn encBuf(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSm(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBar(_: *anyopaque) void {}
+        fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdCommit(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
+            return .{};
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = devInit,
+            .deviceRelease = noopRelease,
+            .streamCreate = streamCreate,
+            .streamRelease = noopRelease,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = bufWrap,
+            .bufferRetain = bufRetain,
+            .bufferRelease = noopRelease,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernelCompile,
+            .kernelRelease = noopRelease,
+            .eventCreate = evCreate,
+            .eventRelease = noopRelease,
+            .eventValue = evVal,
+            .eventSignalCpu = evSig,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdEv,
+            .cmdSignalEvent = cmdEv,
+            .cmdBeginCompute = cmdBegComp,
+            .encSetKernel = encKernel,
+            .encSetBuffer = encBuf,
+            .encSetBytes = encBytes,
+            .encSetSharedMem = encSm,
+            .encBarrier = encBar,
+            .encLaunchBlocks = encLaunch,
+            .encLaunchThreads = encLaunch,
+            .encEnd = noopRelease,
+            .cmdCommitAsync = cmdCommit,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdWait,
+            .cmdRelease = noopRelease,
+            .lastError = lastErr,
+        };
+    };
+
+    Mock.fail_wait = false;
+    const dev: qs.Device = .{ .vt = &Mock.vt, .raw = @ptrFromInt(0x100), .info = .{} };
+    var ctx1: qs.Context = .{
+        .allocator = alloc,
+        .dev = dev,
+        .queue = .{ .vt = &Mock.vt, .raw = @ptrFromInt(0x201) },
+        .pipelines = qs.PipelineCache.init(alloc),
+        .wraps = qs.WrapCache.initWithVTable(alloc, &Mock.vt),
+    };
+    defer {
+        ctx1.wraps.deinit();
+        ctx1.pipelines.deinit();
+    }
+    var ctx2: qs.Context = .{
+        .allocator = alloc,
+        .dev = dev,
+        .queue = .{ .vt = &Mock.vt, .raw = @ptrFromInt(0x202) },
+        .pipelines = qs.PipelineCache.init(alloc),
+        .wraps = qs.WrapCache.initWithVTable(alloc, &Mock.vt),
+    };
+    defer {
+        ctx2.wraps.deinit();
+        ctx2.pipelines.deinit();
+    }
+
+    var ledger = try kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 4,
+        .page_size = 4,
+    });
+    defer ledger.deinit();
+
+    var pool = try kv.KvPool.init(alloc, ctx1.dev, ctx1.queue, &ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+    defer sched.deinit();
+
+    const h = try pool.open();
+
+    // S11: binding a pool from a different Context/queue is refused with WrongQueue.
+    {
+        var bad_arena = try ctx2.createArena(4096);
+        defer bad_arena.deinit();
+        var bad_step = try qs.llm.Step.begin(&ctx2, &bad_arena);
+        defer bad_step.deinit();
+        try std.testing.expectError(kv.Error.WrongQueue, bad_step.bindKv(&pool, &.{.{ .seq = h, .append = 1, .tokens = &[_]i32{10} }}));
+        try std.testing.expectEqual(@TypeOf(bad_step.phase).recording, bad_step.phase);
+    }
+
+    // D01: submitAsync + immediate step.deinit() MUST keep pins alive until sched.waitSlot().
+    {
+        const t = try sched.beginRound();
+        var step = try qs.llm.Step.begin(&ctx1, t.arena);
+        const lease = try step.bindKv(&pool, &.{.{ .seq = h, .append = 2, .tokens = &[_]i32{ 11, 12 } }});
+        try std.testing.expectEqual(@as(u32, 1), lease.batchSize());
+        try std.testing.expectEqual(@as(u32, 2), lease.totalAppends());
+
+        // P08: pool.close() refuses while lease is active.
+        try std.testing.expectError(kv.Error.ActiveLease, pool.close());
+
+        try sched.submitAsync(t, &step);
+        step.deinit(); // caller deinit after move must be a no-op keeping pins!
+
+        try std.testing.expectEqual(@as(usize, 1), ledger.activeLeaseCount());
+        try std.testing.expectError(kv.Error.ActiveLease, pool.close());
+
+        _ = try sched.waitSlot(t.slot);
+        try std.testing.expectEqual(@as(usize, 0), ledger.activeLeaseCount());
+        try std.testing.expectEqual(@as(u32, 2), try pool.seqLen(h));
+    }
+
+    // Phase 1 rollback: OutOfPages leaves Step `.recording` and 0 active leases.
+    {
+        var arena = try ctx1.createArena(4096);
+        defer arena.deinit();
+        var step = try qs.llm.Step.begin(&ctx1, &arena);
+        defer step.deinit();
+        const too_many: [20]i32 = @splat(1);
+        try std.testing.expectError(kv.Error.OutOfPages, step.bindKv(&pool, &.{.{ .seq = h, .append = 20, .tokens = &too_many }}));
+        try std.testing.expectEqual(@TypeOf(step.phase).recording, step.phase);
+        try std.testing.expectEqual(@as(usize, 0), ledger.activeLeaseCount());
+    }
+
+    // D02: Step N fails GPU wait -> sequence transitions to `.failed`; Step N+1 OK adds nothing to len.
+    {
+        var arena_a = try ctx1.createArena(4096);
+        defer arena_a.deinit();
+        var arena_b = try ctx1.createArena(4096);
+        defer arena_b.deinit();
+
+        var step_n = try qs.llm.Step.begin(&ctx1, &arena_a);
+        defer step_n.deinit();
+        var step_n1 = try qs.llm.Step.begin(&ctx1, &arena_b);
+        defer step_n1.deinit();
+
+        _ = try step_n.bindKv(&pool, &.{.{ .seq = h, .append = 1, .tokens = &[_]i32{21} }});
+        _ = try step_n1.bindKv(&pool, &.{.{ .seq = h, .append = 1, .tokens = &[_]i32{22} }});
+        try step_n.submit();
+        try step_n1.submit();
+
+        // N+1 completes OK first, then N fails -> len remains at 2 (start of N) and seq is `.failed`.
+        _ = try step_n1.wait();
+        try std.testing.expectEqual(@as(u32, 2), try pool.seqLen(h));
+
+        Mock.fail_wait = true;
+        defer Mock.fail_wait = false;
+        try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, step_n.wait());
+        try std.testing.expectEqual(kv.SeqState.failed, try ledger.seqState(h));
+        try std.testing.expectEqual(@as(u32, 2), try pool.seqLen(h));
+    }
+
+    // End failed handle -> stale handle refused (P11), then pool.close() succeeds.
+    _ = try pool.end(h, 0, null);
+    {
+        var arena = try ctx1.createArena(4096);
+        defer arena.deinit();
+        var step = try qs.llm.Step.begin(&ctx1, &arena);
+        defer step.deinit();
+        try std.testing.expectError(kv.Error.StaleHandle, step.bindKv(&pool, &.{.{ .seq = h, .append = 1, .tokens = &[_]i32{99} }}));
+    }
+
+    // Unqueryable command handle after submit keeps KV pins (fail-safe).
+    {
+        var l2 = try kv.Ledger.init(alloc, .{ .max_slots = 2, .num_pages = 2, .page_size = 4 });
+        defer l2.deinit();
+        var p2 = try kv.KvPool.init(alloc, ctx1.dev, ctx1.queue, &l2, .{ .num_layers = 1, .num_kv_heads = 2, .head_dim = 16 });
+        defer p2.deinit();
+        const h2 = try p2.open();
+
+        var arena = try ctx1.createArena(4096);
+        defer arena.deinit();
+        var step = try qs.llm.Step.begin(&ctx1, &arena);
+        const unq_lease = try step.bindKv(&p2, &.{.{ .seq = h2, .append = 1, .tokens = &[_]i32{7} }});
+        try step.submit();
+        step.dropCommandHandleForTest();
+        try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, step.wait());
+        step.deinit();
+        // Pins remain held because the command buffer could not be queried!
+        try std.testing.expectEqual(@as(usize, 1), l2.activeLeaseCount());
+        try std.testing.expectError(kv.Error.ActiveLease, p2.close());
+        // Clean up the intentionally retained lease for leak-free test teardown.
+        try l2.complete(unq_lease.id(), .failed);
+        try p2.close();
+    }
+
+    try pool.close();
 }

@@ -4,8 +4,20 @@ const std = @import("std");
 const qs = @import("root.zig");
 const ops = qs.ops;
 const fused = qs.ext.llm;
+const kv_pool_mod = @import("kv/pool.zig");
+const kv_ledger = @import("kv/ledger.zig");
 const Tensor = qs.Tensor;
 const Error = qs.Error;
+
+pub const KvPool = kv_pool_mod.KvPool;
+pub const KvPoolConfig = kv_pool_mod.KvPoolConfig;
+pub const KvLease = kv_pool_mod.KvLease;
+pub const KvError = kv_pool_mod.KvError;
+pub const RopeConfig = kv_pool_mod.RopeConfig;
+pub const PagedAttnConfig = kv_pool_mod.PagedAttnConfig;
+pub const BindItem = kv_ledger.BindItem;
+
+var g_next_step_token: std.atomic.Value(u64) = .init(0);
 
 pub const Weight = fused.QuantWeight;
 pub const Activation = enum { silu, gelu };
@@ -197,43 +209,242 @@ pub fn outputWidth(w: Weight, k: i32) Error!i32 {
 }
 
 pub const Step = struct {
+    const Private = struct {
+        cmd: qs.CommandBuffer,
+        leases: std.ArrayListUnmanaged(kv_pool_mod.BoundLeaseRecord) = .empty,
+        submitted_ever: bool = false,
+        step_token: u64,
+    };
+
     ctx: *qs.Context,
     scratch: *qs.Arena,
     mark: qs.ArenaMark,
-    cmd: qs.CommandBuffer,
     enc: qs.Encoder,
     phase: enum { recording, submitted, complete, failed, closed } = .recording,
+    _priv: Private,
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
         var cmd = try ctx.beginCommandBuffer(false);
         errdefer cmd.release();
-        return .{ .ctx = ctx, .scratch = scratch, .mark = scratch.mark(), .cmd = cmd, .enc = try cmd.beginCompute() };
+        const enc = try cmd.beginCompute();
+        const token = g_next_step_token.fetchAdd(1, .monotonic) + 1;
+        return .{
+            .ctx = ctx,
+            .scratch = scratch,
+            .mark = scratch.mark(),
+            .enc = enc,
+            ._priv = .{
+                .cmd = cmd,
+                .step_token = token,
+            },
+        };
     }
 
-    /// Submit once. This step remains the owner of the completion handle.
+    fn completeAllLeases(self: *Step, outcome: kv_ledger.LeaseOutcome) void {
+        for (self._priv.leases.items) |*rec| {
+            rec.completeAndRelease(outcome);
+        }
+    }
+
+    fn resolveLease(self: *const Step, lease: KvLease) KvError!*const kv_pool_mod.BoundLeaseRecord {
+        if (lease.step_token != self._priv.step_token) return kv_ledger.Error.InvalidLease;
+        if (lease.lease_index >= self._priv.leases.items.len) return kv_ledger.Error.InvalidLease;
+        const rec = &self._priv.leases.items[lease.lease_index];
+        if (rec.completed or rec.lease_id != lease.lease_id or rec.pool != lease.pool) {
+            return kv_ledger.Error.InvalidLease;
+        }
+        return rec;
+    }
+
+    /// Two-phase all-or-nothing KV bind:
+    /// - Phase 1 validates handles and queue affinity, binds the lease in `pool.ledger`, allocates
+    ///   dedicated lease-owned GPU table memory (`S09`), and populates tables without encoding.
+    ///   Any error in Phase 1 rolls back cleanly and keeps the step `.recording`.
+    /// - Phase 2 encodes any copy-on-write page copies across all layers. Any error in Phase 2
+    ///   transitions the step to `.failed`.
+    pub fn bindKv(self: *Step, pool: *KvPool, items: []const kv_ledger.BindItem) KvError!KvLease {
+        if (self.phase != .recording) return Error.EncoderBeginFailed;
+        if (items.len == 0) return kv_ledger.Error.InvalidArgument;
+
+        // Phase 1: reserve list capacity + bind ledger + populate lease-owned GPU tables (zero encode).
+        self._priv.leases.ensureUnusedCapacity(self.ctx.allocator, 1) catch return Error.OutOfMemory;
+        var rec = try pool.bindPhase1(self.ctx.dev, self.ctx.queue, items, .{});
+        errdefer rec.completeAndRelease(.cancelled);
+
+        const lease_index: u32 = @intCast(self._priv.leases.items.len);
+        self._priv.leases.appendAssumeCapacity(rec);
+        const stored = &self._priv.leases.items[lease_index];
+
+        // Phase 2: encode copy-on-write prefix copies; any error marks Step `.failed`.
+        pool.encodePhase2Cow(&self.ctx.pipelines, &self.enc, stored) catch |err| {
+            self.phase = .failed;
+            return err;
+        };
+
+        return .{
+            .lease_index = lease_index,
+            .lease_id = stored.lease_id,
+            .pool = pool,
+            .step_token = self._priv.step_token,
+            .batch_size = stored.batch_size,
+            .total_appends = stored.total_appends,
+            .max_pages = stored.max_pages,
+        };
+    }
+
+    /// Appends `k` and `v` (`[M, HKV, D]` BF16, `M == lease.totalAppends()`) into `layer` using
+    /// only the lease's slot mapping and pool-private buffers.
+    pub fn pagedAppend(self: *Step, lease: KvLease, layer: u32, k: Tensor, v: Tensor) KvError!void {
+        if (self.phase != .recording) return Error.EncoderBeginFailed;
+        const rec = try self.resolveLease(lease);
+        try dense(k);
+        try dense(v);
+        errdefer self.phase = .failed;
+        try rec.pool.encodePagedAppend(&self.ctx.pipelines, &self.enc, rec, layer, k, v);
+    }
+
+    /// Fused QK-RMSNorm + RoPE + paged KV append for `layer`.
+    /// When `positions` is `null`, uses the lease-derived logical positions (`start_pos + offset`).
+    /// Returns rotated queries `q_out [M, cfg.hq, cfg.head_dim]` allocated from `self.scratch`.
+    pub fn ropePagedAppend(
+        self: *Step,
+        lease: KvLease,
+        layer: u32,
+        qkv: Tensor,
+        q_norm_w: ?Tensor,
+        k_norm_w: ?Tensor,
+        positions: ?Tensor,
+        cfg: RopeConfig,
+    ) KvError!Tensor {
+        if (self.phase != .recording) return Error.EncoderBeginFailed;
+        const rec = try self.resolveLease(lease);
+        if (rec.total_appends == 0) return Error.InvalidShape;
+        try dense(qkv);
+        if (q_norm_w) |qw| try dense(qw);
+        if (k_norm_w) |kw| try dense(kw);
+        if (positions) |pos| try dense(pos);
+        const q_out = try self.scratch.allocTensor(
+            &.{ @intCast(rec.total_appends), @intCast(cfg.hq), @intCast(cfg.head_dim) },
+            .bfloat16,
+        );
+        errdefer self.phase = .failed;
+        try rec.pool.encodeRopePagedAppend(
+            &self.ctx.pipelines,
+            &self.enc,
+            rec,
+            layer,
+            qkv,
+            q_norm_w,
+            k_norm_w,
+            positions,
+            q_out,
+            cfg,
+        );
+        return q_out;
+    }
+
+    /// Deterministic paged GQA attention for `layer` reading only the sequences and lengths
+    /// governed by `lease`. Returns `out [B, SQ, HQ, D]` allocated from `self.scratch`.
+    pub fn pagedAttention(
+        self: *Step,
+        lease: KvLease,
+        layer: u32,
+        q: Tensor,
+        cfg: PagedAttnConfig,
+    ) KvError!Tensor {
+        if (self.phase != .recording) return Error.EncoderBeginFailed;
+        const rec = try self.resolveLease(lease);
+        try dense(q);
+        const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
+        errdefer self.phase = .failed;
+        try rec.pool.encodePagedAttention(&self.ctx.pipelines, &self.enc, rec, layer, q, out, cfg);
+        return out;
+    }
+
+    /// Submit once. This step remains the owner of the completion handle and all bound KV leases.
     pub fn submit(self: *Step) Error!void {
         if (self.phase != .recording) return error.CommandBufferCommitFailed;
         self.enc.end();
         errdefer self.phase = .failed;
-        try self.cmd.commitAsync();
+        try self._priv.cmd.commitAsync();
+        self._priv.submitted_ever = true;
         self.phase = .submitted;
+    }
+
+    /// Internal submission hook for `DoubleBufferedScheduler`: encodes optional timeline wait/signal
+    /// events, commits asynchronously, and marks this step `.submitted`.
+    pub fn submitForScheduler(
+        self: *Step,
+        wait_event: ?qs.Event,
+        wait_value: u64,
+        signal_event: qs.Event,
+        signal_value: u64,
+    ) Error!void {
+        if (self.phase != .recording) return error.CommandBufferCommitFailed;
+        if (self._priv.cmd.raw == null) return error.CommandBufferCommitFailed;
+        self.enc.end();
+        errdefer self.phase = .failed;
+        if (wait_event) |wev| {
+            if (wait_value > 0) {
+                try self._priv.cmd.waitSharedEvent(wev, wait_value);
+            }
+        }
+        try self._priv.cmd.signalSharedEvent(signal_event, signal_value);
+        try self._priv.cmd.commitAsync();
+        self._priv.submitted_ever = true;
+        self.phase = .submitted;
+    }
+
+    /// Marks the source `Step` value as moved into `DoubleBufferedScheduler` so calling `deinit()`
+    /// on the caller's stack copy is a no-op and preserves all KV pins until `waitSlot()` runs.
+    pub fn markMovedToScheduler(self: *Step) void {
+        self._priv.leases = .empty;
+        self._priv.cmd.raw = null;
+        self.enc.raw = null;
+        self.phase = .closed;
+    }
+
+    /// Test-only hook simulating an unqueryable command buffer (e.g., lost handle after submit)
+    /// to verify fail-safe pin retention.
+    pub fn dropCommandHandleForTest(self: *Step) void {
+        self._priv.cmd.raw = null;
     }
 
     pub fn wait(self: *Step) Error!qs.GpuTiming {
         if (self.phase != .submitted) return error.CommandBufferExecutionFailed;
-        errdefer self.phase = .failed;
-        const timing = try self.cmd.wait();
+        // A Step that cannot query its command buffer MUST keep its KV pins (fail safe).
+        if (self._priv.cmd.raw == null) {
+            self.phase = .failed;
+            return error.CommandBufferExecutionFailed;
+        }
+        const timing = self._priv.cmd.wait() catch |err| {
+            self.phase = .failed;
+            // CommandBufferExecutionFailed means the GPU command buffer finished with an error
+            // status, so the GPU is done accessing pages and leases complete as `.failed` (`D02`).
+            // Any other error means command buffer completion could not be queried: keep pins.
+            if (err == error.CommandBufferExecutionFailed) {
+                self.completeAllLeases(.failed);
+            }
+            return err;
+        };
+        self.completeAllLeases(.ok);
         self.phase = .complete;
         return timing;
     }
 
-    /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
+    /// Cancels unsubmitted work. A submitted step drains before arena reuse and completes leases.
     pub fn deinit(self: *Step) void {
         if (self.phase == .closed) return;
-        if (self.phase == .submitted) _ = self.wait() catch {};
+        if (self.phase == .submitted) {
+            if (self.wait()) |_| {} else |_| {}
+        }
+        if (!self._priv.submitted_ever) {
+            self.completeAllLeases(.cancelled);
+        }
+        self._priv.leases.deinit(self.ctx.allocator);
         self.enc.end();
-        self.cmd.release();
+        self._priv.cmd.release();
         self.scratch.restore(self.mark);
         self.phase = .closed;
     }

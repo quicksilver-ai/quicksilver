@@ -750,3 +750,87 @@ kernel void qs_llm_combine_bf16(
     }
     out[size_t(gid.y) * dims[2] + gid.x] = bfloat16_t(sum);
 }
+
+// ---------------------------------------------------------------------------
+// 9. Paged KV Copy-on-Write Prefix Copy (`qs_llm_kv_copy_page_bf16`)
+//    Copies [0, copy_tokens) of physical `src_page` into `dst_page` for both K and V.
+//    Grid: (HKV, copy_tokens, 1) threadgroups of (32, 1, 1).
+// ---------------------------------------------------------------------------
+struct QsKvCopyPageParams {
+    uint src_page;
+    uint dst_page;
+    uint copy_tokens;
+    uint page_size;
+    uint HKV;
+    uint D;
+    uint num_pages;
+    uint _pad;
+};
+
+kernel void qs_llm_kv_copy_page_bf16(
+    device bfloat16_t* k_cache       [[buffer(0)]],
+    device bfloat16_t* v_cache       [[buffer(1)]],
+    constant QsKvCopyPageParams& p   [[buffer(2)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]) {
+    const uint hkv = tgid.x;
+    const uint tok = tgid.y;
+    if (hkv >= p.HKV || tok >= p.copy_tokens || tok >= p.page_size) return;
+    if (p.src_page >= p.num_pages || p.dst_page >= p.num_pages) return;
+
+    const size_t src_slot = size_t(p.src_page) * size_t(p.page_size) + size_t(tok);
+    const size_t dst_slot = size_t(p.dst_page) * size_t(p.page_size) + size_t(tok);
+    const size_t src_off = (src_slot * size_t(p.HKV) + size_t(hkv)) * size_t(p.D);
+    const size_t dst_off = (dst_slot * size_t(p.HKV) + size_t(hkv)) * size_t(p.D);
+
+    device bfloat16_t* ks = k_cache + src_off;
+    device bfloat16_t* kd = k_cache + dst_off;
+    device bfloat16_t* vs = v_cache + src_off;
+    device bfloat16_t* vd = v_cache + dst_off;
+    for (uint d = lane; d < p.D; d += 32u) {
+        kd[d] = ks[d];
+        vd[d] = vs[d];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Direct Paged KV Append without RoPE (`qs_llm_paged_kv_append_bf16`)
+//     Inputs: k_in [M, HKV, D] bf16, v_in [M, HKV, D] bf16, slot_mapping [M] int32.
+//     Writes into k_cache / v_cache [total_slots, HKV, D] bf16 at `slot_mapping[m]`.
+//     Grid: (HKV, M, 1) threadgroups of (32, 1, 1).
+// ---------------------------------------------------------------------------
+struct QsPagedKvAppendParams {
+    uint M;
+    uint HKV;
+    uint D;
+    uint total_slots;
+};
+
+kernel void qs_llm_paged_kv_append_bf16(
+    const device bfloat16_t* k_in        [[buffer(0)]],
+    const device bfloat16_t* v_in        [[buffer(1)]],
+    const device int* slot_mapping       [[buffer(2)]],
+    device bfloat16_t* k_cache           [[buffer(3)]],
+    device bfloat16_t* v_cache           [[buffer(4)]],
+    constant QsPagedKvAppendParams& p    [[buffer(5)]],
+    uint2 tgid                           [[threadgroup_position_in_grid]],
+    uint lane                            [[thread_index_in_simdgroup]]) {
+    const uint hkv = tgid.x;
+    const uint m = tgid.y;
+    if (hkv >= p.HKV || m >= p.M) return;
+
+    const int slot = slot_mapping[m];
+    if (slot < 0 || uint(slot) >= p.total_slots) return;
+
+    const size_t src_off = (size_t(m) * size_t(p.HKV) + size_t(hkv)) * size_t(p.D);
+    const size_t dst_off = (size_t(slot) * size_t(p.HKV) + size_t(hkv)) * size_t(p.D);
+
+    const device bfloat16_t* ks = k_in + src_off;
+    const device bfloat16_t* vs = v_in + src_off;
+    device bfloat16_t* kd = k_cache + dst_off;
+    device bfloat16_t* vd = v_cache + dst_off;
+    for (uint d = lane; d < p.D; d += 32u) {
+        kd[d] = ks[d];
+        vd[d] = vs[d];
+    }
+}
