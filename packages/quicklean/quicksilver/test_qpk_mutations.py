@@ -7,6 +7,9 @@ Each scenario must fail closed:
      and private theorems and passed the copy.
   2. An empty mutation set fails.
   3. A mutation whose error lands outside the named theorem fails.
+  4. A cascade into another theorem passes only when that theorem is listed in
+     the case's allowed cascade list; an unlisted cascade fails closed, and an
+     allowed list naming an unknown theorem fails closed.
 """
 import importlib.util
 import json
@@ -104,6 +107,36 @@ def main():
         ]
         result = run(lake, synthetic, wrong)
         expect_failure(result, "Expected rejection by alpha", "error outside named theorem")
+
+    # 4. A mutation to a shared definition breaks both dependent theorems. It
+    #    passes only when the other theorem is listed as an allowed cascade for
+    #    that case; unlisted, it fails closed.
+    with tempfile.TemporaryDirectory() as directory:
+        cascade = Path(directory) / "Cascade.lean"
+        cascade.write_text(
+            "import Std\n\n"
+            "namespace QuicksilverProofs.Quickpack\n\n"
+            "def shared (x : Nat) : Bool := decide (x = 0)\n\n"
+            "theorem gamma (x : Nat) : shared x = true ↔ x = 0 := by\n"
+            "  simp [shared]\n\n"
+            "theorem delta (x : Nat) : shared x = true → x = 0 := by\n"
+            "  intro h\n"
+            "  simpa [shared] using h\n\n"
+            "end QuicksilverProofs.Quickpack\n"
+        )
+        delta_case = ("delta", "shared x = true → x = 0", "shared x = true → x = 1")
+        gamma_case = ("gamma", "decide (x = 0)", "decide (x = 1)")
+
+        result = run(lake, cascade, [delta_case, gamma_case])
+        expect_failure(result, "unlisted cascade", "unlisted cascade fails closed")
+
+        result = run(lake, cascade, [delta_case, gamma_case + (["delta"],)])
+        if result.returncode != 0:
+            sys.exit(f"listed cascade rejected:\n{result.stdout}")
+        print("OK listed cascade accepted")
+
+        result = run(lake, cascade, [delta_case, gamma_case + (["missing_theorem"],)])
+        expect_failure(result, "unknown allowed cascade: missing_theorem", "unknown allowed cascade")
 
 
 if __name__ == "__main__":
