@@ -1,148 +1,164 @@
 import Lean
 import QuicksilverProofs
 
-open Lean in
+open Lean
+open QuicksilverProofs.Obligation
+
+private def parseDottedName (s : String) : Except String Name := do
+  if s.isEmpty then throw "empty Lean name"
+  let parts := s.splitOn "."
+  if parts.any String.isEmpty then throw s!"invalid Lean name '{s}'"
+  return parts.foldl Name.str Name.anonymous
+
+private def getStrField (j : Json) (k : String) : Except String String := do
+  let v ← j.getObjVal? k
+  v.getStr?
+
+private def getBoolField (j : Json) (k : String) : Except String Bool := do
+  let v ← j.getObjVal? k
+  v.getBool?
+
+private def parseClaimJson (j : Json) : Except String ObligationClaim := do
+  let kind ← getStrField j "kind"
+  match kind with
+  | "equiv" =>
+    let lhs ← parseDottedName (← getStrField j "lhs")
+    let rhs ← parseDottedName (← getStrField j "rhs")
+    return .equiv lhs rhs
+  | "diverges" =>
+    let lhs ← parseDottedName (← getStrField j "lhs")
+    let rhs ← parseDottedName (← getStrField j "rhs")
+    return .diverges lhs rhs
+  | "spec" =>
+    let prop ← parseDottedName (← getStrField j "prop")
+    let defsJson ← j.getObjVal? "unit_defs"
+    let defsArr ← defsJson.getArr?
+    let mut unitDefs : Array Name := #[]
+    for d in defsArr do
+      unitDefs := unitDefs.push (← parseDottedName (← d.getStr?))
+    return .spec prop unitDefs
+  | other => throw s!"unsupported claim kind '{other}'"
+
+private def parseLedgerJson (raw : String) : Except String (Array LedgerObligation) := do
+  let json ← Json.parse raw
+  let arr ← json.getArr?
+  if arr.isEmpty then throw "INCOMPLETE: QL_LEDGER obligation list is empty"
+  let mut out : Array LedgerObligation := #[]
+  for item in arr do
+    let id ← getStrField item "id"
+    let unit ← getStrField item "unit"
+    let unitHash ← getStrField item "unit_hash"
+    let wholeUnit ← getBoolField item "whole_unit"
+    let claimJson ← item.getObjVal? "claim"
+    let claim ← parseClaimJson claimJson
+    out := out.push { id, unit, unitHash, claim, wholeUnit }
+  return out
+
+private def parseGeneratedJson (raw : String) : Except String (Array GeneratedUnit) := do
+  let json ← Json.parse raw
+  let arr ← json.getArr?
+  if arr.isEmpty then throw "INCOMPLETE: QL_GENERATED unit list is empty"
+  let mut out : Array GeneratedUnit := #[]
+  for item in arr do
+    let unit ← getStrField item "unit"
+    let unitHash ← getStrField item "unit_hash"
+    let wholeUnit ← getBoolField item "whole_unit"
+    let thObj ← (← item.getObjVal? "term_hashes").getObj?
+    let mut termHashes : Array (Name × UInt64) := #[]
+    for (k, v) in thObj.toArray do
+      let defName ← parseDottedName k
+      let s ← v.getStr?
+      let some n := s.toNat?
+        | throw s!"invalid uint64 term hash '{s}' for '{k}'"
+      termHashes := termHashes.push (defName, UInt64.ofNat n)
+    if termHashes.isEmpty then
+      throw s!"INCOMPLETE: QL_GENERATED unit '{unit}' has empty term_hashes"
+    out := out.push { unit, unitHash, wholeUnit, termHashes }
+  return out
+
+private def emitMutationTarget (thmName : Name) : CoreM Unit := do
+  match ← Lean.findDeclarationRanges? thmName with
+  | some ranges =>
+    let s := ranges.range.pos.line
+    let e := ranges.range.endPos.line
+    if s == 0 || e < s then
+      throwError "invalid declaration range ({s}, {e}) for theorem '{thmName}'"
+    IO.println s!"QUICKLEAN_MUTATION_TARGET {thmName} {s} {e}"
+  | none =>
+    throwError "missing declaration range for theorem '{thmName}'"
+
 run_cmd do
   let env ← getEnv
   let allowed := [`propext, `Classical.choice, `Quot.sound]
-  let mut count : Nat := 0
-  let mut required := [`QuicksilverProofs.Layout.expertRowBound,
-               `QuicksilverProofs.Layout.kvAppendBound,
-               `QuicksilverProofs.MathOrder.threefry_schedule,
-               `QuicksilverProofs.MathOrder.counter_pair,
-               `QuicksilverProofs.MathOrder.rms_order,
-               `QuicksilverProofs.MathOrder.rope_order,
-               `QuicksilverProofs.MathOrder.softmax_order,
-               `QuicksilverProofs.MathOrder.attention_order,
-               `QuicksilverProofs.MathOrder.gemv_order,
-               `QuicksilverProofs.MathOrder.qmm_order,
-               `QuicksilverProofs.MathOrder.layer_order,
-               `QuicksilverProofs.MathOrder.gated_order,
-               `QuicksilverProofs.MathOrder.fp8_nearest_even,
-               `QuicksilverProofs.MathOrder.thread_count,
-               `QuicksilverProofs.MathOrder.variance_order,
-               `QuicksilverProofs.MathOrder.segment_order,
-               `QuicksilverProofs.MathOrder.masked_order,
-               `QuicksilverProofs.MathOrder.quant_order,
-               `QuicksilverProofs.MathOrder.dense_decode_order,
-               `QuicksilverProofs.Guards.pair_correct,
-               `QuicksilverProofs.Guards.ext_correct,
-               `QuicksilverProofs.Guards.kept_correct,
-               `QuicksilverProofs.BarrierSoundness.retained_write_rejected,
-               `QuicksilverProofs.BarrierSoundness.pair_write_rejected,
-               `QuicksilverProofs.BarrierSoundness.unmodeled_in_ext_alias_rejected_sound,
-               `QuicksilverProofs.Quickpack.canonical_twice,
-               `QuicksilverProofs.Quickpack.untouched_pin,
-               `QuicksilverProofs.Quickpack.shared_pin,
-               `QuicksilverProofs.Quickpack.frozen_preserves,
-               `QuicksilverProofs.Quickpack.offline_plan,
-               `QuicksilverProofs.Quickpack.frozen_invalid,
-               `QuicksilverProofs.Quickpack.unknown_rejected,
-               `QuicksilverProofs.Quickpack.first_wins,
-               `QuicksilverProofs.Quickpack.winner_sound,
-               `QuicksilverProofs.Quickpack.override_last,
-               `QuicksilverProofs.Quickpack.override_miss,
-               `QuicksilverProofs.Quickpack.exact_source,
-               `QuicksilverProofs.Quickpack.range_sound,
-               `QuicksilverProofs.Quickpack.release_exists,
-               `QuicksilverProofs.Quickpack.highest_compatible,
-               `QuicksilverProofs.Quickpack.sharing_exact,
-               `QuicksilverProofs.Quickpack.rejected_keeps_roots,
-               `QuicksilverProofs.Quickpack.offline_exact,
-               `QuicksilverProofs.Quickpack.patch_revokes,
-               `QuicksilverProofs.Quickpack.interrupted,
-               `QuicksilverProofs.Quickpack.switched,
-               `QuicksilverProofs.Quickpack.stale_after_rollback,
-               `QuicksilverProofs.Quickpack.protected_survive,
-               `QuicksilverProofs.Protocols.frozen_preserves,
-               `QuicksilverProofs.Protocols.leases_survive,
-               `QuicksilverProofs.Protocols.incomplete_preserves,
-               `QuicksilverProofs.Protocols.build_requires_exact_approval,
-               `QuicksilverProofs.Protocols.signals_increase,
-               `QuicksilverProofs.Protocols.retire_after_completion,
-               `QuicksilverProofs.Protocols.abort_preserves,
-               `QuicksilverProofs.Protocols.activation_safe,
-               `QuicksilverProofs.Protocols.no_double_commit,
-               `QuicksilverProofs.Protocols.nibble_roundtrip,
-               `QuicksilverProofs.SchedulerProtocol.init_wellFormed,
-               `QuicksilverProofs.SchedulerProtocol.step_preserves_wellFormed,
-               `QuicksilverProofs.SchedulerProtocol.replay_preserves_wellFormed,
-               `QuicksilverProofs.SchedulerProtocol.strictlyDecreasing_unique,
-               `QuicksilverProofs.SchedulerProtocol.trace_signals_unique,
-               `QuicksilverProofs.SchedulerProtocol.trace_timeline_bounded,
-               `QuicksilverProofs.SchedulerProtocol.poisoned_blocks_acquire,
-               `QuicksilverProofs.SchedulerProtocol.no_two_simultaneous_recordings,
-               `QuicksilverProofs.SchedulerProtocol.overflow_blocks_acquire,
-               `QuicksilverProofs.SchedulerProtocol.no_double_commit_inflight,
-               `QuicksilverProofs.SchedulerProtocol.commit_advances_timeline,
-               `QuicksilverProofs.SchedulerProtocol.abort_preserves_timeline,
-               `QuicksilverProofs.SchedulerProtocol.retire_requires_terminal,
-               `QuicksilverProofs.SchedulerProtocol.failure_poisons_timeline,
-               `QuicksilverProofs.SchedulerProtocol.reset_requires_all_idle,
-               `QuicksilverProofs.SchedulerTrace.stepRecord_preserves_wellFormed,
-               `QuicksilverProofs.SchedulerTrace.replayTraceAux_preserves_wellFormed,
-               `QuicksilverProofs.SchedulerTrace.replayTrace_sound,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_corrected_accepted,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_double_acquire_rejected,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_repeated_signal_rejected,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_premature_retire_rejected,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_poisoned_reuse_rejected,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_reset_recovery_accepted,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_overflow_rejected,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_double_commit_rejected,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_stale_ticket_rejected,
-               `QuicksilverProofs.HomologyLib.foldl_append,
-               `QuicksilverProofs.HomologyLib.foldl_congr_step,
-               `QuicksilverProofs.HomologyLib.foldl_congr,
-               `QuicksilverProofs.HomologyLib.foldl_map_eq,
-               `QuicksilverProofs.HomologyLib.map_foldl_range_congr,
-               `QuicksilverProofs.HomologyLib.simdSumF32_range_congr,
-               `QuicksilverProofs.HomologyLib.simdMaxF32_range_congr,
-               `QuicksilverProofs.HomologyLib.flatMap_range_mul,
-               `QuicksilverProofs.HomologyLib.chunkedStridedRange_eq_stridedRange,
-               `QuicksilverProofs.HomologyLib.stridedRange_foldl_eq_chunked,
-               `QuicksilverProofs.HomologyLib.range_map_stride_eq_stridedRange,
-               `QuicksilverProofs.HomologyLib.range_map_stride32_eq_stridedRange,
-               `QuicksilverProofs.HomologyLib.stridedRange_singleton,
-               `QuicksilverProofs.HomologyLib.expr_ne_of_size_ne,
-               `QuicksilverProofs.HomologyLib.hk_equiv_shape_self_test,
-               `QuicksilverProofs.HomologyLib.hk_equiv_chunked_self_test,
-               `QuicksilverProofs.HomologyLib.hk_counterexample_shape_self_test]
+
+  -- Preserve L03: require QL_INPUT and freshly extracted stock_rms_order.
   if (← IO.getEnv "QL_INPUT").isSome then
-    required := `QuicksilverProofs.MathOrder.stock_rms_order :: required
+    let stockName := `QuicksilverProofs.MathOrder.stock_rms_order
+    unless (env.find? stockName).any (fun c => c.isTheorem) do
+      throwError "missing theorem {stockName}"
   else
     throwError "INCOMPLETE: QL_INPUT unset — stock_rms_order (upstream MLX comparison) unverified"
-  for name in required do
-    unless (env.find? name).any (fun c => c.isTheorem) do
-      throwError "missing theorem {name}"
-    if let some info := env.find? name then
-      for ref in info.type.getUsedConstants do
-        if ref.getPrefix == name.getPrefix then
-          IO.println s!"QUICKLEAN_LINK {ref} {name}"
-  let parseHomology? (ty : Expr) : Option (String × String × String) :=
-    match ty.getAppFn, ty.getAppArgs with
-    | .const ``QuicksilverProofs.HomologyLib.HomologyProved _,
-        #[_, .lit (.strVal qs), .lit (.strVal mlx), _] =>
-      some (qs, mlx, "proved")
-    | .const ``QuicksilverProofs.HomologyLib.HomologyCounterexample _,
-        #[_, .lit (.strVal qs), .lit (.strVal mlx), _] =>
-      some (qs, mlx, "differs-by-design")
-    | _, _ => none
-  if let some info := env.find? `QuicksilverProofs.HomologyLib.hk_equiv_shape_self_test then
-    unless parseHomology? info.type == some ("qs_self_test", "mlx_self_test", "proved") do
-      throwError "HomologyProved marker extraction self-test failed"
-  if let some info := env.find? `QuicksilverProofs.HomologyLib.hk_counterexample_shape_self_test then
-    unless parseHomology? info.type == some ("qs_diff_self_test", "mlx_diff_self_test", "differs-by-design") do
-      throwError "HomologyCounterexample marker extraction self-test failed"
+
+  -- Environment-wide soundness audit & QUICKLEAN_LINK derivation (no hand list, no string markers).
+  let mut thmCount : Nat := 0
   for (name, info) in env.constants do
     if !(`QuicksilverProofs).isPrefixOf name then continue
     if let .axiomInfo _ := info then throwError "custom axiom {name}"
     if let .thmInfo _ := info then
-      count := count + 1
+      thmCount := thmCount + 1
       for ax in ← collectAxioms name do
         unless allowed.contains ax do throwError "{name} depends on forbidden axiom {ax}"
-      if !(`QuicksilverProofs.HomologyLib).isPrefixOf name then
-        if let some (qs, mlx, status) := parseHomology? info.type then
-          IO.println s!"QUICKLEAN_HOMOLOGY {qs} {mlx} {status} {name}"
-  if count == 0 then throwError "empty proof audit"
-  logInfo m!"Audited {count} declarations in QuicksilverProofs"
+      if !name.isInternal then
+        for ref in info.type.getUsedConstants do
+          if ref.getPrefix == name.getPrefix then
+            IO.println s!"QUICKLEAN_LINK {ref} {name}"
+  if thmCount == 0 then
+    throwError "INCOMPLETE: zero QuicksilverProofs theorems found in environment"
+
+  -- Strict ledger-driven obligation & model audit (no bypass flags; fails closed on unset/empty/unverified/refuted).
+  let ledgerPath? := (← IO.getEnv "QL_LEDGER").filter (!·.isEmpty)
+  let genPath? := (← IO.getEnv "QL_GENERATED").filter (!·.isEmpty)
+  let (ledgerPath, genPath) ← match ledgerPath?, genPath? with
+    | some lp, some gp => pure (lp, gp)
+    | _, _ =>
+      throwError "INCOMPLETE: QL_LEDGER and QL_GENERATED must both be set (code obligations unverified)"
+
+  let ledgerRaw ← IO.FS.readFile ledgerPath
+  let genRaw ← IO.FS.readFile genPath
+  let ledger ← match parseLedgerJson ledgerRaw with
+    | .ok v => pure v
+    | .error e => throwError "QL_LEDGER parse error: {e}"
+  let generated ← match parseGeneratedJson genRaw with
+    | .ok v => pure v
+    | .error e => throwError "QL_GENERATED parse error: {e}"
+  let report ← Elab.Command.liftTermElabM (auditLedger ledger generated)
+  if report.obligations.isEmpty then
+    throwError "INCOMPLETE: obligation set is empty (0 of 0)"
+
+  let mut provedCount : Nat := 0
+  let mut unverifiedCount : Nat := 0
+  let mut refutedCount : Nat := 0
+  for r in report.obligations do
+    let thmStr := match r.thmName with | some n => n.toString | none => "-"
+    match r.status with
+    | .proved =>
+      let some n := r.thmName
+        | throwError "internal error: obligation '{r.id}' marked proved without theorem name"
+      provedCount := provedCount + 1
+      IO.println s!"QUICKLEAN_OBLIGATION {r.id} {r.unit} {r.unitHash} proved {thmStr}"
+      Elab.Command.liftCoreM (emitMutationTarget n)
+    | .unverified reason =>
+      unverifiedCount := unverifiedCount + 1
+      IO.println s!"QUICKLEAN_OBLIGATION {r.id} {r.unit} {r.unitHash} unverified {thmStr} {reason}"
+    | .refuted reason =>
+      refutedCount := refutedCount + 1
+      IO.println s!"QUICKLEAN_OBLIGATION {r.id} {r.unit} {r.unitHash} refuted {thmStr} {reason}"
+  for m in report.models do
+    IO.println s!"QUICKLEAN_MODEL {m.id} {m.thmName}"
+    Elab.Command.liftCoreM (emitMutationTarget m.thmName)
+  IO.println s!"code obligations proved: {provedCount} of {report.obligations.size}"
+  IO.println s!"model theorems: {report.models.size} (not code)"
+  if refutedCount > 0 then
+    throwError "REFUTED: {refutedCount} obligation(s) failed claim or hash check ({provedCount} of {report.obligations.size} proved, {unverifiedCount} unverified)"
+  if unverifiedCount > 0 || provedCount != report.obligations.size then
+    throwError "INCOMPLETE: {unverifiedCount} obligation(s) unverified ({provedCount} of {report.obligations.size} proved)"
