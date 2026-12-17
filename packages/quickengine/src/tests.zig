@@ -16,6 +16,7 @@ const testing = std.testing;
 
 const MockSlot = struct {
     in_use: bool = false,
+    gen: u32 = 1,
     tokens: [512]u32 = @splat(0),
     len: u32 = 0,
     logits: [MockModel.vocab_size]f32 = @splat(0),
@@ -29,9 +30,10 @@ const MockModel = struct {
     slots: [max_slots]MockSlot = @splat(.{}),
     verify_logits: [runtime.max_draft_cap + 1][vocab_size]f32 = undefined,
 
-    // Prefix cache (single saved sequence for testing cache hits & trim)
+    // Prefix cache (single saved sequence for testing cache hits, key-based restore & trim)
     cached_prefix: [512]u32 = @splat(0),
     cached_len: u32 = 0,
+    cached_key: u64 = 0,
     cache_bytes: std.atomic.Value(u64) = .init(4096),
 
     // Configuration knobs
@@ -42,6 +44,17 @@ const MockModel = struct {
     draft_mismatch_pos: u32 = 2, // intentionally mismatch at draft index 2 to exercise rewind_slot
     cycle_mod: u32 = 0, // if > 0, next token cycles mod `cycle_mod` (for repetition-loop test)
 
+    // Thread-ownership & v2 handle verification (asserted in tests)
+    owner_tid: std.Thread.Id = undefined,
+    cross_thread_violations: std.atomic.Value(u32) = .init(0),
+    stale_handle_violations: std.atomic.Value(u32) = .init(0),
+    trim_calls: std.atomic.Value(u32) = .init(0),
+    trim_on_owner_calls: std.atomic.Value(u32) = .init(0),
+    last_free_keep_len: std.atomic.Value(u32) = .init(0),
+    last_free_slot_len: std.atomic.Value(u32) = .init(0),
+    last_free_cache_key: std.atomic.Value(u64) = .init(0),
+    high_gen_handles_seen: std.atomic.Value(u32) = .init(0),
+
     // Telemetry counters
     prefill_calls: std.atomic.Value(u32) = .init(0),
     decode_calls: std.atomic.Value(u32) = .init(0),
@@ -49,6 +62,37 @@ const MockModel = struct {
     draft_calls: std.atomic.Value(u32) = .init(0),
     verify_calls: std.atomic.Value(u32) = .init(0),
     rewind_calls: std.atomic.Value(u32) = .init(0),
+
+    // Last opened model pointer (for single-threaded test inspection before close)
+    var last_opened: std.atomic.Value(?*MockModel) = .init(null);
+    var last_close_on_owner: std.atomic.Value(bool) = .init(false);
+    var last_total_cross_thread: std.atomic.Value(u32) = .init(0);
+
+    fn checkOwnerThread(self: *MockModel) void {
+        if (std.Thread.getCurrentId() != self.owner_tid) {
+            _ = self.cross_thread_violations.fetchAdd(1, .monotonic);
+        }
+    }
+
+    fn makeHandle(idx: usize, gen: u32) u64 {
+        return (@as(u64, gen) << 32) | @as(u64, @intCast(idx));
+    }
+
+    fn resolveSlot(self: *MockModel, seq: u64) ?*MockSlot {
+        const idx: u32 = @truncate(seq);
+        const gen: u32 = @truncate(seq >> 32);
+        if (gen > 0) _ = self.high_gen_handles_seen.fetchAdd(1, .monotonic);
+        if (idx >= max_slots) {
+            _ = self.stale_handle_violations.fetchAdd(1, .monotonic);
+            return null;
+        }
+        const slot = &self.slots[idx];
+        if (!slot.in_use or slot.gen != gen) {
+            _ = self.stale_handle_violations.fetchAdd(1, .monotonic);
+            return null;
+        }
+        return slot;
+    }
 
     fn fillLogits(self: *const MockModel, prev_tok: u32, out: *[vocab_size]f32) void {
         const primary: u32 = if (self.cycle_mod > 0)
@@ -103,6 +147,7 @@ const MockModel = struct {
             return null;
         };
         m.* = .{};
+        m.owner_tid = std.Thread.getCurrentId();
         m.context_window = if (o.context > 0) o.context else 256;
         const dir = abi.items(u8, o.model_dir);
         if (std.mem.eql(u8, dir, "mock://loop")) {
@@ -110,7 +155,13 @@ const MockModel = struct {
             m.max_draft_tokens = 0;
         } else if (std.mem.eql(u8, dir, "mock://nodraft")) {
             m.max_draft_tokens = 0;
+        } else if (std.mem.eql(u8, dir, "mock://e07")) {
+            m.max_draft_tokens = 4;
+            m.draft_mismatch_pos = std.math.maxInt(u32); // accept all 4 drafts
         }
+        last_close_on_owner.store(false, .release);
+        last_total_cross_thread.store(0, .release);
+        last_opened.store(m, .release);
 
         out_info.* = .{
             .name = abi.Str.of("mock-qwen"),
@@ -131,6 +182,12 @@ const MockModel = struct {
 
     fn close(raw: *anyopaque) callconv(.c) void {
         const m = cast(raw);
+        m.checkOwnerThread();
+        last_close_on_owner.store(std.Thread.getCurrentId() == m.owner_tid, .release);
+        last_total_cross_thread.store(m.cross_thread_violations.load(.monotonic), .release);
+        if (last_opened.load(.acquire) == m) {
+            last_opened.store(null, .release);
+        }
         std.heap.smp_allocator.destroy(m);
     }
 
@@ -139,10 +196,11 @@ const MockModel = struct {
         _: u64,
         prompt: abi.Span(u32),
         hint: *const abi.CacheHint,
-        out_slot: *u32,
+        out_slot: *u64,
         out_cached: *u32,
     ) callconv(.c) abi.Verdict {
         const m = cast(raw);
+        m.checkOwnerThread();
         const p = abi.items(u32, prompt);
         for (&m.slots, 0..) |*slot, i| {
             if (!slot.in_use) {
@@ -150,15 +208,24 @@ const MockModel = struct {
                 slot.len = 0;
                 var cached: u32 = 0;
                 if (!hint.cold and m.cached_len > 0) {
-                    const lim = @min(@as(usize, m.cached_len), p.len);
-                    var k: usize = 0;
-                    while (k < lim and m.cached_prefix[k] == p[k]) : (k += 1) {
-                        slot.tokens[k] = p[k];
+                    if (hint.key != 0 and hint.key == m.cached_key) {
+                        // Key-based prefix cache (E07 scenario): restores up to min(cached_len, prompt.len)
+                        // without re-checking tokens, relying on exact `keep_len` at free_slot.
+                        const lim = @min(@as(usize, m.cached_len), p.len);
+                        @memcpy(slot.tokens[0..lim], m.cached_prefix[0..lim]);
+                        cached = @intCast(lim);
+                        slot.len = cached;
+                    } else {
+                        const lim = @min(@as(usize, m.cached_len), p.len);
+                        var k: usize = 0;
+                        while (k < lim and m.cached_prefix[k] == p[k]) : (k += 1) {
+                            slot.tokens[k] = p[k];
+                        }
+                        cached = @intCast(k);
+                        slot.len = cached;
                     }
-                    cached = @intCast(k);
-                    slot.len = cached;
                 }
-                out_slot.* = @intCast(i);
+                out_slot.* = makeHandle(i, slot.gen);
                 out_cached.* = cached;
                 return abi.Verdict.ok;
             }
@@ -166,22 +233,30 @@ const MockModel = struct {
         return abi.Verdict.refuse(.busy, "no mock slots available");
     }
 
-    fn freeSlot(raw: *anyopaque, slot_id: u32, keep_prefix: bool, _: u64) callconv(.c) void {
+    fn freeSlot(raw: *anyopaque, seq: u64, keep_len: u32, cache_key: u64) callconv(.c) void {
         const m = cast(raw);
-        const slot = &m.slots[slot_id];
-        if (keep_prefix and slot.len > 0) {
-            const n = @min(@as(usize, slot.len), m.cached_prefix.len);
+        m.checkOwnerThread();
+        const slot = m.resolveSlot(seq) orelse return;
+        m.last_free_keep_len.store(keep_len, .release);
+        m.last_free_slot_len.store(slot.len, .release);
+        m.last_free_cache_key.store(cache_key, .release);
+        const donate = @min(keep_len, slot.len);
+        if (donate > 0) {
+            const n = @min(@as(usize, donate), m.cached_prefix.len);
             @memcpy(m.cached_prefix[0..n], slot.tokens[0..n]);
             m.cached_len = @intCast(n);
+            m.cached_key = cache_key;
             m.cache_bytes.store(@as(u64, n) * 256, .release);
         }
         slot.in_use = false;
         slot.len = 0;
+        slot.gen += 1;
     }
 
-    fn rewindSlot(raw: *anyopaque, slot_id: u32, new_len: u32) callconv(.c) abi.Verdict {
+    fn rewindSlot(raw: *anyopaque, seq: u64, new_len: u32) callconv(.c) abi.Verdict {
         const m = cast(raw);
-        const slot = &m.slots[slot_id];
+        m.checkOwnerThread();
+        const slot = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
         if (new_len > slot.len) return abi.Verdict.refuse(.failed, "invalid rewind length");
         slot.len = new_len;
         _ = m.rewind_calls.fetchAdd(1, .monotonic);
@@ -190,14 +265,15 @@ const MockModel = struct {
 
     fn prefill(
         raw: *anyopaque,
-        slot_id: u32,
+        seq: u64,
         tokens: abi.Span(u32),
         pos_offset: u32,
         is_last_chunk: bool,
         out_logits: *mv.QsLogitsView,
     ) callconv(.c) abi.Verdict {
         const m = cast(raw);
-        const slot = &m.slots[slot_id];
+        m.checkOwnerThread();
+        const slot = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
         const toks = abi.items(u32, tokens);
         if (pos_offset != slot.len) return abi.Verdict.refuse(.failed, "prefill offset mismatch");
         var last_tok: u32 = 0;
@@ -218,23 +294,24 @@ const MockModel = struct {
 
     fn decodeStep(
         raw: *anyopaque,
-        slots_sp: abi.Span(u32),
+        seqs_sp: abi.Span(u64),
         tokens_sp: abi.Span(u32),
         out_logits: [*]mv.QsLogitsView,
     ) callconv(.c) abi.Verdict {
         const m = cast(raw);
-        const sids = abi.items(u32, slots_sp);
+        m.checkOwnerThread();
+        const seqs = abi.items(u64, seqs_sp);
         const toks = abi.items(u32, tokens_sp);
         _ = m.decode_calls.fetchAdd(1, .monotonic);
-        const cur_b: u32 = @intCast(sids.len);
+        const cur_b: u32 = @intCast(seqs.len);
         var prev_max = m.max_batch_seen.load(.monotonic);
         while (cur_b > prev_max) {
             if (m.max_batch_seen.cmpxchgWeak(prev_max, cur_b, .monotonic, .monotonic)) |actual| {
                 prev_max = actual;
             } else break;
         }
-        for (sids, toks, 0..) |sid, tok, i| {
-            const slot = &m.slots[sid];
+        for (seqs, toks, 0..) |seq, tok, i| {
+            const slot = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
             if (slot.len < slot.tokens.len) slot.tokens[slot.len] = tok;
             slot.len += 1;
             m.fillLogits(tok, &slot.logits);
@@ -245,7 +322,7 @@ const MockModel = struct {
 
     fn draftStep(
         raw: *anyopaque,
-        _: u32,
+        seq: u64,
         last_token: u32,
         max_draft: u32,
         out_draft_tokens: [*]u32,
@@ -253,6 +330,8 @@ const MockModel = struct {
         out_n_draft: *u32,
     ) callconv(.c) abi.Verdict {
         const m = cast(raw);
+        m.checkOwnerThread();
+        _ = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
         _ = m.draft_calls.fetchAdd(1, .monotonic);
         var cur = last_token;
         const n = @min(max_draft, m.max_draft_tokens);
@@ -272,13 +351,14 @@ const MockModel = struct {
 
     fn verifyStep(
         raw: *anyopaque,
-        slot_id: u32,
+        seq: u64,
         root_token: u32,
         draft_sp: abi.Span(u32),
         out_logits: [*]mv.QsLogitsView,
     ) callconv(.c) abi.Verdict {
         const m = cast(raw);
-        const slot = &m.slots[slot_id];
+        m.checkOwnerThread();
+        const slot = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
         const drafts = abi.items(u32, draft_sp);
         _ = m.verify_calls.fetchAdd(1, .monotonic);
 
@@ -299,6 +379,7 @@ const MockModel = struct {
 
     fn memoryStats(raw: *anyopaque, out: *abi.Memory) callconv(.c) void {
         const m = cast(raw);
+        m.checkOwnerThread();
         const c = m.cache_bytes.load(.acquire);
         out.* = .{
             .active = 16 * 1024 * 1024,
@@ -309,9 +390,15 @@ const MockModel = struct {
 
     fn trim(raw: *anyopaque, want_bytes: u64) callconv(.c) u64 {
         const m = cast(raw);
+        m.checkOwnerThread();
+        _ = m.trim_calls.fetchAdd(1, .monotonic);
+        if (std.Thread.getCurrentId() == m.owner_tid) {
+            _ = m.trim_on_owner_calls.fetchAdd(1, .monotonic);
+        }
         _ = want_bytes;
         const prev = m.cache_bytes.swap(0, .acq_rel);
         m.cached_len = 0;
+        m.cached_key = 0;
         return prev;
     }
 
@@ -880,4 +967,192 @@ test "quickengine e2e: repetition-loop detector terminates cycling generation cl
     try testing.expectEqualStrings("repetition_loop", col.finishDetails());
     try testing.expectEqual(@as(u64, 0), col.loop_trim_start);
     try testing.expect(col.emittedTokens().len < 64);
+}
+
+test "E07: speculative EOS mid-accept and max_tokens truncation donate only committed keep_len" {
+    ensureMockRegistered();
+    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://e07"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close(handle);
+
+    const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
+
+    // 1. Speculative round accepts 4 drafts [6, 7, 8, 9], EOS is the 2nd draft (7).
+    // Model KV holds 9 positions [1,2,3,4, 5, 6,7,8,9], but client saw only [5, 6].
+    // free_slot MUST receive keep_len == 6 (prompt 4 + emitted 2), excluding 7, 8, 9.
+    const prompt1 = [_]u32{ 1, 2, 3, 4 };
+    const eos1 = [_]u32{7};
+    var col1: CollectedReq = .{};
+    const req1: abi.Request = .{
+        .prompt = abi.span(u32, &prompt1),
+        .max_tokens = 20,
+        .sampling = .{ .temperature = 0.0 },
+        .eos = abi.span(u32, &eos1),
+        .no_drafts = false,
+        .cache = .{ .cold = true, .keep = true, .key = 0xE07 },
+    };
+    try testing.expect(eng.submit(handle, 1, &req1, col1.sink()).isOk());
+    col1.waitFinished();
+
+    try testing.expectEqual(abi.Reason.stop, col1.reason);
+    try testing.expectEqualSlices(u32, &.{ 5, 6 }, col1.emittedTokens());
+    try testing.expectEqual(@as(u32, 9), m.last_free_slot_len.load(.acquire));
+    try testing.expectEqual(@as(u32, 6), m.last_free_keep_len.load(.acquire));
+    try testing.expectEqual(@as(u64, 0xE07), m.last_free_cache_key.load(.acquire));
+
+    // Next turn with same cache key but different continuation after [1..6]:
+    // MUST reuse only the 6 committed positions, NEVER draft positions 6..8!
+    const prompt2 = [_]u32{ 1, 2, 3, 4, 5, 6, 20, 21 };
+    var col2: CollectedReq = .{};
+    const req2: abi.Request = .{
+        .prompt = abi.span(u32, &prompt2),
+        .max_tokens = 2,
+        .sampling = .{ .temperature = 0.0 },
+        .no_drafts = true,
+        .cache = .{ .cold = false, .keep = false, .key = 0xE07, .history_len = 9 },
+    };
+    try testing.expect(eng.submit(handle, 2, &req2, col2.sink()).isOk());
+    col2.waitFinished();
+
+    try testing.expectEqual(@as(u32, 6), col2.cached);
+    try testing.expectEqualSlices(u32, &.{ 22, 23 }, col2.emittedTokens());
+    // keep=false must pass keep_len == 0.
+    try testing.expectEqual(@as(u32, 0), m.last_free_keep_len.load(.acquire));
+
+    // 2. Speculative bonus token at max_tokens boundary:
+    // Prefill emits 5 (emitted=1, kv_len=4); remaining=2 -> draft_budget=1 drafts [6];
+    // verify appends root=5 + draft=6 (kv_len=6) and emits [6, bonus=7] (emitted=3).
+    // Bonus token 7 was never fed to KV, so keep_len MUST clamp to kv_len == 6 (not 4+3=7).
+    var col3: CollectedReq = .{};
+    const req3: abi.Request = .{
+        .prompt = abi.span(u32, &prompt1),
+        .max_tokens = 3,
+        .sampling = .{ .temperature = 0.0 },
+        .no_drafts = false,
+        .cache = .{ .cold = true, .keep = true, .key = 0xE072 },
+    };
+    try testing.expect(eng.submit(handle, 3, &req3, col3.sink()).isOk());
+    col3.waitFinished();
+
+    try testing.expectEqual(abi.Reason.length, col3.reason);
+    try testing.expectEqualSlices(u32, &.{ 5, 6, 7 }, col3.emittedTokens());
+    try testing.expectEqual(@as(u32, 6), m.last_free_slot_len.load(.acquire));
+    try testing.expectEqual(@as(u32, 6), m.last_free_keep_len.load(.acquire));
+
+    // Full 64-bit generation-tagged handles were exercised without truncation or staleness.
+    try testing.expect(m.high_gen_handles_seen.load(.monotonic) > 0);
+    try testing.expectEqual(@as(u32, 0), m.stale_handle_violations.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), m.cross_thread_violations.load(.monotonic));
+}
+
+test "T01: trim from another thread runs on the worker thread and updates atomic snapshots" {
+    ensureMockRegistered();
+    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+
+    const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
+    const caller_tid = std.Thread.getCurrentId();
+    // open() itself must have run on the engine worker thread, not the caller thread.
+    try testing.expect(m.owner_tid != caller_tid);
+
+    // 1. Seed prefix cache and verify atomic memory snapshot reflects cached bytes.
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    var c1: CollectedReq = .{};
+    const req1: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 2,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{ .cold = true, .keep = true },
+    };
+    try testing.expect(eng.submit(handle, 1, &req1, c1.sink()).isOk());
+    c1.waitFinished();
+
+    var mem_before: abi.Memory = .{};
+    eng.memory(handle, &mem_before);
+    try testing.expect(mem_before.cache > 0);
+
+    // 2. Call trim() from this thread while worker is idle -> must execute on worker thread.
+    const freed_idle = eng.trim.?(handle, 1024 * 1024);
+    try testing.expect(freed_idle > 0);
+    try testing.expectEqual(@as(u32, 1), m.trim_calls.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), m.trim_on_owner_calls.load(.monotonic));
+
+    // Atomic memory snapshot must immediately show cache == 0 without calling memory_stats on caller thread.
+    var mem_after: abi.Memory = .{};
+    eng.memory(handle, &mem_after);
+    try testing.expectEqual(@as(u64, 0), mem_after.cache);
+
+    // 3. Re-seed cache, then call trim() from a separate thread while worker is actively decoding.
+    var c2: CollectedReq = .{};
+    try testing.expect(eng.submit(handle, 2, &req1, c2.sink()).isOk());
+    c2.waitFinished();
+
+    var long_col: CollectedReq = .{};
+    const req_long: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 10_000,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{ .cold = true, .keep = false },
+    };
+    try testing.expect(eng.submit(handle, 3, &req_long, long_col.sink()).isOk());
+    long_col.waitStarted();
+
+    const TrimWorker = struct {
+        eng_tbl: *const abi.Engine,
+        h: *anyopaque,
+        freed: u64 = 0,
+        fn run(ctx: *@This()) void {
+            ctx.freed = ctx.eng_tbl.trim.?(ctx.h, 1024 * 1024);
+        }
+    };
+    var tw: TrimWorker = .{ .eng_tbl = eng, .h = handle };
+    const t_thread = try std.Thread.spawn(.{}, TrimWorker.run, .{&tw});
+    t_thread.join();
+
+    try testing.expect(tw.freed > 0);
+    try testing.expectEqual(@as(u32, 2), m.trim_calls.load(.monotonic));
+    try testing.expectEqual(@as(u32, 2), m.trim_on_owner_calls.load(.monotonic));
+
+    eng.cancel(handle, 3);
+    long_col.waitFinished();
+
+    // Zero cross-thread violations across every model callback; close() also runs on worker thread.
+    try testing.expectEqual(@as(u32, 0), m.cross_thread_violations.load(.monotonic));
+    eng.close(handle);
+    try testing.expect(MockModel.last_close_on_owner.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), MockModel.last_total_cross_thread.load(.acquire));
 }

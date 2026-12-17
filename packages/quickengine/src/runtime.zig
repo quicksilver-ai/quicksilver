@@ -1,12 +1,14 @@
 //! Own-Thread Continuous-Batching Engine Runtime (`Threading.own_thread`) for `quickengine`.
 //!
 //! Implements the full `mlx_serve_engine_v1` lifecycle on top of any `QsModelVtable` with:
-//! - Lock-protected request inbox (`submit`, `cancel`, `close`) with condvar wakeup
+//! - Lock-protected request & trim inbox (`submit`, `cancel`, `trim`, `close`) with condvar wakeup
+//! - Single-thread model ownership: `open`, all slot/execution calls, `trim`, `memory_stats`
+//!   refreshes, and `close` run exclusively on the engine worker thread
 //! - Chunked prefill with `Host.progress` deltas and `Event{.kind = .prefilled}` emission
 //! - Continuous batched decode (`B >= 1`) + speculative `draft_step`/`verify_step` rounds
-//!   with KV slot rewinding on rejection
+//!   with KV slot rewinding on rejection and exact committed `keep_len` on `free_slot`
 //! - 100% deterministic CPU logit sampling (`sampler.zig`), EOS, `Action.stop`, and loop detection
-//! - Lock-free-of-GPU `status()` and `memory()` queries safe from any thread (including during callbacks)
+//! - Lock-free atomic `status()` and `memory()` snapshots safe from any thread (including callbacks)
 //! - Guaranteed `finished` delivery for every admitted and queued request on `close()`
 
 const std = @import("std");
@@ -44,6 +46,57 @@ fn parseRequestOptions(gpa: Allocator, raw: []const u8) RequestOptions {
 }
 
 const ReqState = enum(u8) { waiting, running };
+
+/// Lock-free coherent 3-word atomic snapshot (seqlock over atomic u64 words).
+/// Writers must be externally serialized (by `inbox.mu` or single worker thread).
+/// Readers never block and never race even on weakly ordered memory models.
+const AtomicTriple = struct {
+    seq: std.atomic.Value(u64) = .init(0),
+    w0: std.atomic.Value(u64) = .init(0),
+    w1: std.atomic.Value(u64) = .init(0),
+    w2: std.atomic.Value(u64) = .init(0),
+
+    fn publish(self: *AtomicTriple, w0: u64, w1: u64, w2: u64) void {
+        const v = self.seq.load(.monotonic);
+        self.seq.store(v + 1, .release);
+        self.w0.store(w0, .release);
+        self.w1.store(w1, .release);
+        self.w2.store(w2, .release);
+        self.seq.store(v + 2, .release);
+    }
+
+    fn read(self: *const AtomicTriple) [3]u64 {
+        while (true) {
+            const v1 = self.seq.load(.acquire);
+            if ((v1 & 1) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const w0 = self.w0.load(.acquire);
+            const w1 = self.w1.load(.acquire);
+            const w2 = self.w2.load(.acquire);
+            const v2 = self.seq.load(.acquire);
+            if (v1 == v2) return .{ w0, w1, w2 };
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+const TrimReq = struct {
+    want_bytes: u64,
+    freed_bytes: u64 = 0,
+    done: bool = false,
+    next: ?*TrimReq = null,
+};
+
+const OpenHandshake = struct {
+    open_args: *const abi.Open,
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done: bool = false,
+    ok: bool = false,
+    verdict: abi.Verdict = .{},
+};
 
 /// Deep-copied request owned by `RequestInbox` from `submit` until `done`.
 const Req = struct {
@@ -99,14 +152,72 @@ const RequestInbox = struct {
     max_waiting: u32,
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
+    trim_cond: std.Io.Condition = .init,
     reqs: std.ArrayListUnmanaged(*Req) = .empty,
+    trim_head: ?*TrimReq = null,
+    trim_tail: ?*TrimReq = null,
     closing: bool = false,
     decode_tps: f64 = 0.0,
     prefill_tps: f64 = 0.0,
+    status_snap: AtomicTriple = .{},
 
     fn deinit(self: *RequestInbox) void {
         std.debug.assert(self.reqs.items.len == 0);
+        std.debug.assert(self.trim_head == null);
         self.reqs.deinit(self.gpa);
+    }
+
+    fn publishStatusLocked(self: *RequestInbox) void {
+        const waiting = self.waitingCountLocked();
+        const total: u32 = @intCast(self.reqs.items.len);
+        const running = total - waiting;
+        const counts: u64 = (@as(u64, running) << 32) | @as(u64, waiting);
+        self.status_snap.publish(counts, @bitCast(self.decode_tps), @bitCast(self.prefill_tps));
+    }
+
+    fn enqueueTrimLocked(self: *RequestInbox, req: *TrimReq) void {
+        req.next = null;
+        if (self.trim_tail) |tail| {
+            tail.next = req;
+        } else {
+            self.trim_head = req;
+        }
+        self.trim_tail = req;
+    }
+
+    fn popTrimLocked(self: *RequestInbox) ?*TrimReq {
+        const head = self.trim_head orelse return null;
+        self.trim_head = head.next;
+        if (self.trim_head == null) {
+            self.trim_tail = null;
+        }
+        head.next = null;
+        return head;
+    }
+
+    fn hasPendingTrims(self: *RequestInbox) bool {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.trim_head != null;
+    }
+
+    fn isClosingAndDrained(self: *RequestInbox) bool {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.closing and self.waitingCountLocked() == 0 and self.trim_head == null;
+    }
+
+    fn markWorkerExited(self: *RequestInbox) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.closing = true;
+        var woke = false;
+        while (self.popTrimLocked()) |t| {
+            t.freed_bytes = 0;
+            t.done = true;
+            woke = true;
+        }
+        if (woke) self.trim_cond.broadcast(io);
     }
 
     fn waitingCountLocked(self: *const RequestInbox) u32 {
@@ -153,6 +264,7 @@ const RequestInbox = struct {
             self.freeReq(req);
             return abi.Verdict.refuse(.failed, "out of memory");
         };
+        self.publishStatusLocked();
         self.cond.broadcast(io);
         return abi.Verdict.ok;
     }
@@ -207,7 +319,7 @@ const RequestInbox = struct {
     }
 
     /// Takes the oldest waiting request and marks it `.running`.
-    /// When `block` is true, waits until a request arrives or `closing` becomes true.
+    /// When `block` is true, waits until a request arrives, a pending trim arrives, or `closing` becomes true.
     /// After `close()`, still returns any waiting requests (marked cancelled) so each receives `finished`.
     fn nextWaiting(self: *RequestInbox, block: bool) ?*Req {
         self.mu.lockUncancelable(io);
@@ -216,10 +328,11 @@ const RequestInbox = struct {
             for (self.reqs.items) |r| {
                 if (r.state == .waiting) {
                     r.state = .running;
+                    self.publishStatusLocked();
                     return r;
                 }
             }
-            if (!block or self.closing) return null;
+            if (!block or self.closing or self.trim_head != null) return null;
             self.cond.waitUncancelable(io, &self.mu);
         }
     }
@@ -263,21 +376,19 @@ const RequestInbox = struct {
             if (std.mem.indexOfScalar(*Req, self.reqs.items, req)) |idx| {
                 _ = self.reqs.orderedRemove(idx);
             }
+            self.publishStatusLocked();
         }
         req.emitFinished(reason, failure_verdict);
         self.freeReq(req);
     }
 
-    fn status(self: *RequestInbox, out: *abi.Status) void {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        const waiting = self.waitingCountLocked();
-        const total: u32 = @intCast(self.reqs.items.len);
+    fn status(self: *const RequestInbox, out: *abi.Status) void {
+        const snap = self.status_snap.read();
         out.* = .{
-            .running = total - waiting,
-            .waiting = waiting,
-            .decode_tps = self.decode_tps,
-            .prefill_tps = self.prefill_tps,
+            .running = @intCast(snap[0] >> 32),
+            .waiting = @intCast(snap[0] & 0xffff_ffff),
+            .decode_tps = @bitCast(snap[1]),
+            .prefill_tps = @bitCast(snap[2]),
         };
     }
 
@@ -290,7 +401,7 @@ const LanePhase = enum(u8) { prefilling, decoding };
 
 const ActiveLane = struct {
     req: *Req,
-    slot: u32,
+    slot: u64,
     cached: u32,
     prefill_pos: u32,
     kv_len: u32,
@@ -311,16 +422,17 @@ const ActiveLane = struct {
 pub const EngineRuntime = struct {
     gpa: Allocator,
     vtable: *const mv.QsModelVtable,
-    model_handle: *anyopaque,
+    model_handle: *anyopaque = undefined,
     host: abi.Host,
-    caps: abi.Caps,
-    vocab_size: u32,
-    context_window: u32,
-    max_concurrent: u32,
-    prefill_chunk_size: u32,
-    max_draft_tokens: u32,
+    caps: abi.Caps = .{},
+    vocab_size: u32 = 0,
+    context_window: u32 = default_context_window,
+    max_concurrent: u32 = 1,
+    prefill_chunk_size: u32 = 1,
+    max_draft_tokens: u32 = 0,
+    embedding_dims: u32 = 0,
 
-    eos_owned: []u32,
+    eos_owned: []u32 = &.{},
     name_buf: [64]u8 = undefined,
     name_len: usize = 0,
     version_buf: [64]u8 = undefined,
@@ -329,6 +441,8 @@ pub const EngineRuntime = struct {
     startup_len: usize = 0,
 
     inbox: RequestInbox,
+    memory_snap: AtomicTriple = .{},
+    worker_tid: std.Thread.Id = undefined,
     worker: std.Thread = undefined,
 
     pub fn openWithVtable(
@@ -343,17 +457,77 @@ pub const EngineRuntime = struct {
             return null;
         }
 
-        var m_info: mv.QsModelInfo = .{};
-        var open_v: abi.Verdict = .{};
-        const model_handle = vtable.open(o, &m_info, &open_v) orelse {
-            out_verdict.* = if (!open_v.isOk()) open_v else abi.Verdict.refuse(.failed, "model open failed");
+        const rt = gpa.create(EngineRuntime) catch {
+            out_verdict.* = abi.Verdict.refuse(.failed, "out of memory");
+            return null;
+        };
+        rt.* = .{
+            .gpa = gpa,
+            .vtable = vtable,
+            .host = o.host.*,
+            .inbox = .{
+                .gpa = gpa,
+                .max_waiting = 16,
+            },
+        };
+
+        var handshake: OpenHandshake = .{ .open_args = o };
+        rt.worker = std.Thread.spawn(.{}, workerEntry, .{ rt, &handshake }) catch {
+            rt.inbox.deinit();
+            gpa.destroy(rt);
+            out_verdict.* = abi.Verdict.refuse(.failed, "failed to spawn quickengine worker thread");
             return null;
         };
 
-        if (m_info.vocab_size == 0) {
-            vtable.close(model_handle);
-            out_verdict.* = abi.Verdict.refuse(.failed, "model reported vocab_size == 0");
+        handshake.mu.lockUncancelable(io);
+        while (!handshake.done) {
+            handshake.cond.waitUncancelable(io, &handshake.mu);
+        }
+        const ok = handshake.ok;
+        const open_verdict = handshake.verdict;
+        handshake.mu.unlock(io);
+
+        if (!ok) {
+            rt.worker.join();
+            rt.inbox.deinit();
+            if (rt.eos_owned.len > 0) gpa.free(rt.eos_owned);
+            gpa.destroy(rt);
+            out_verdict.* = open_verdict;
             return null;
+        }
+
+        out_info.* = .{
+            .name = abi.span(u8, rt.name_buf[0..rt.name_len]),
+            .version = abi.span(u8, rt.version_buf[0..rt.version_len]),
+            .caps = rt.caps,
+            .threading = .own_thread,
+            .context_window = rt.context_window,
+            .max_concurrent = rt.max_concurrent,
+            .embedding_dims = rt.embedding_dims,
+            .eos = abi.span(u32, rt.eos_owned),
+            .startup = abi.span(u8, rt.startup_buf[0..rt.startup_len]),
+            .vocab_size = rt.vocab_size,
+        };
+        out_verdict.* = abi.Verdict.ok;
+        return rt;
+    }
+
+    fn workerEntry(self: *EngineRuntime, handshake: *OpenHandshake) void {
+        self.worker_tid = std.Thread.getCurrentId();
+        const o = handshake.open_args;
+
+        var m_info: mv.QsModelInfo = .{};
+        var open_v: abi.Verdict = .{};
+        const model_handle = self.vtable.open(o, &m_info, &open_v) orelse {
+            const v = if (!open_v.isOk()) open_v else abi.Verdict.refuse(.failed, "model open failed");
+            self.finishOpenHandshake(handshake, false, v);
+            return;
+        };
+
+        if (m_info.vocab_size == 0) {
+            self.vtable.close(model_handle);
+            self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "model reported vocab_size == 0"));
+            return;
         }
 
         const ctx_win: u32 = if (m_info.context_window > 0)
@@ -366,106 +540,90 @@ pub const EngineRuntime = struct {
         const model_conc: u32 = @max(m_info.max_concurrent, 1);
         const eff_conc: u32 = if (o.max_concurrent > 0) @min(o.max_concurrent, model_conc) else model_conc;
         const chunk_sz: u32 = @max(m_info.prefill_chunk_size, 1);
-        const can_draft = vtable.draft_step != null and vtable.verify_step != null and m_info.max_draft_tokens > 0;
+        const can_draft = self.vtable.draft_step != null and self.vtable.verify_step != null and m_info.max_draft_tokens > 0;
         const draft_cap: u32 = if (can_draft) @min(m_info.max_draft_tokens, @as(u32, max_draft_cap)) else 0;
 
         const caps: abi.Caps = .{
             .penalties = true,
             .logit_bias = true,
             .logprobs = true,
-            .owns_tokenizer = m_info.owns_tokenizer and vtable.tokenize != null and vtable.token_bytes != null,
+            .owns_tokenizer = m_info.owns_tokenizer and self.vtable.tokenize != null and self.vtable.token_bytes != null,
             .owns_template = false, // `Engine.render` is null; template still exposed via `chat_template`
             .batches = eff_conc > 1,
             .drafts = can_draft,
             .prefix_cache = m_info.has_prefix_cache,
         };
 
-        const eos_owned = gpa.dupe(u32, abi.items(u32, m_info.eos)) catch {
-            vtable.close(model_handle);
-            out_verdict.* = abi.Verdict.refuse(.failed, "out of memory");
-            return null;
+        const eos_owned = self.gpa.dupe(u32, abi.items(u32, m_info.eos)) catch {
+            self.vtable.close(model_handle);
+            self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "out of memory"));
+            return;
         };
 
-        const rt = gpa.create(EngineRuntime) catch {
-            gpa.free(eos_owned);
-            vtable.close(model_handle);
-            out_verdict.* = abi.Verdict.refuse(.failed, "out of memory");
-            return null;
-        };
-
-        rt.* = .{
-            .gpa = gpa,
-            .vtable = vtable,
-            .model_handle = model_handle,
-            .host = o.host.*,
-            .caps = caps,
-            .vocab_size = m_info.vocab_size,
-            .context_window = ctx_win,
-            .max_concurrent = eff_conc,
-            .prefill_chunk_size = chunk_sz,
-            .max_draft_tokens = draft_cap,
-            .eos_owned = eos_owned,
-            .inbox = .{
-                .gpa = gpa,
-                .max_waiting = @max(eff_conc * 4, 16),
-            },
-        };
+        self.model_handle = model_handle;
+        self.caps = caps;
+        self.vocab_size = m_info.vocab_size;
+        self.context_window = ctx_win;
+        self.max_concurrent = eff_conc;
+        self.prefill_chunk_size = chunk_sz;
+        self.max_draft_tokens = draft_cap;
+        self.embedding_dims = m_info.embedding_dims;
+        self.eos_owned = eos_owned;
+        self.inbox.max_waiting = @max(eff_conc * 4, 16);
 
         // Copy display metadata into owned buffers so `Info` slices stay valid until `close`.
-        const raw_name = if (m_info.name.len > 0) abi.items(u8, m_info.name) else abi.items(u8, vtable.name);
+        const raw_name = if (m_info.name.len > 0) abi.items(u8, m_info.name) else abi.items(u8, self.vtable.name);
         const name_src = if (raw_name.len > 0) raw_name else "quickengine";
-        rt.name_len = @min(name_src.len, rt.name_buf.len);
-        @memcpy(rt.name_buf[0..rt.name_len], name_src[0..rt.name_len]);
+        self.name_len = @min(name_src.len, self.name_buf.len);
+        @memcpy(self.name_buf[0..self.name_len], name_src[0..self.name_len]);
 
-        const raw_ver = if (m_info.version.len > 0) abi.items(u8, m_info.version) else abi.items(u8, vtable.model_version);
+        const raw_ver = if (m_info.version.len > 0) abi.items(u8, m_info.version) else abi.items(u8, self.vtable.model_version);
         const ver_src = if (raw_ver.len > 0) raw_ver else "0.1.0";
-        rt.version_len = @min(ver_src.len, rt.version_buf.len);
-        @memcpy(rt.version_buf[0..rt.version_len], ver_src[0..rt.version_len]);
+        self.version_len = @min(ver_src.len, self.version_buf.len);
+        @memcpy(self.version_buf[0..self.version_len], ver_src[0..self.version_len]);
 
         if (m_info.startup.len > 0) {
             const s = abi.items(u8, m_info.startup);
-            rt.startup_len = @min(s.len, rt.startup_buf.len);
-            @memcpy(rt.startup_buf[0..rt.startup_len], s[0..rt.startup_len]);
+            self.startup_len = @min(s.len, self.startup_buf.len);
+            @memcpy(self.startup_buf[0..self.startup_len], s[0..self.startup_len]);
         } else {
             const formatted = std.fmt.bufPrint(
-                &rt.startup_buf,
+                &self.startup_buf,
                 "quickengine({s}): {d} slots x {d} ctx, chunk={d}, draft={d}",
-                .{ rt.name_buf[0..rt.name_len], eff_conc, ctx_win, chunk_sz, draft_cap },
+                .{ self.name_buf[0..self.name_len], eff_conc, ctx_win, chunk_sz, draft_cap },
             ) catch "";
-            rt.startup_len = formatted.len;
+            self.startup_len = formatted.len;
         }
 
-        rt.worker = std.Thread.spawn(.{}, workerMain, .{rt}) catch {
-            rt.inbox.deinit();
-            gpa.free(rt.eos_owned);
-            vtable.close(model_handle);
-            gpa.destroy(rt);
-            out_verdict.* = abi.Verdict.refuse(.failed, "failed to spawn quickengine worker thread");
-            return null;
-        };
+        // Publish initial snapshots before unblocking `openWithVtable`.
+        self.refreshMemorySnapshot();
+        self.inbox.status_snap.publish(0, @bitCast(@as(f64, 0.0)), @bitCast(@as(f64, 0.0)));
+        self.finishOpenHandshake(handshake, true, abi.Verdict.ok);
 
-        out_info.* = .{
-            .name = abi.span(u8, rt.name_buf[0..rt.name_len]),
-            .version = abi.span(u8, rt.version_buf[0..rt.version_len]),
-            .caps = caps,
-            .threading = .own_thread,
-            .context_window = ctx_win,
-            .max_concurrent = eff_conc,
-            .embedding_dims = m_info.embedding_dims,
-            .eos = abi.span(u32, rt.eos_owned),
-            .startup = abi.span(u8, rt.startup_buf[0..rt.startup_len]),
-            .vocab_size = m_info.vocab_size,
-        };
-        out_verdict.* = abi.Verdict.ok;
-        return rt;
+        defer self.vtable.close(self.model_handle);
+        self.workerMain();
+    }
+
+    fn finishOpenHandshake(_: *EngineRuntime, handshake: *OpenHandshake, ok: bool, verdict: abi.Verdict) void {
+        handshake.mu.lockUncancelable(io);
+        handshake.ok = ok;
+        handshake.verdict = verdict;
+        handshake.done = true;
+        handshake.cond.broadcast(io);
+        handshake.mu.unlock(io);
+    }
+
+    fn refreshMemorySnapshot(self: *EngineRuntime) void {
+        var mem: abi.Memory = .{};
+        self.vtable.memory_stats(self.model_handle, &mem);
+        self.memory_snap.publish(mem.active, mem.cache, mem.peak);
     }
 
     pub fn close(self: *EngineRuntime) void {
         self.inbox.markClosing();
         self.worker.join();
         self.inbox.deinit();
-        self.vtable.close(self.model_handle);
-        self.gpa.free(self.eos_owned);
+        if (self.eos_owned.len > 0) self.gpa.free(self.eos_owned);
         self.gpa.destroy(self);
     }
 
@@ -477,17 +635,36 @@ pub const EngineRuntime = struct {
         self.inbox.cancel(id);
     }
 
-    pub fn status(self: *EngineRuntime, out: *abi.Status) void {
+    pub fn status(self: *const EngineRuntime, out: *abi.Status) void {
         self.inbox.status(out);
     }
 
-    pub fn memory(self: *EngineRuntime, out: *abi.Memory) void {
-        self.vtable.memory_stats(self.model_handle, out);
+    pub fn memory(self: *const EngineRuntime, out: *abi.Memory) void {
+        const snap = self.memory_snap.read();
+        out.* = .{
+            .active = snap[0],
+            .cache = snap[1],
+            .peak = snap[2],
+        };
     }
 
     pub fn trim(self: *EngineRuntime, want_bytes: u64) u64 {
-        if (self.vtable.trim) |f| return f(self.model_handle, want_bytes);
-        return 0;
+        const trim_fn = self.vtable.trim orelse return 0;
+        if (std.Thread.getCurrentId() == self.worker_tid) {
+            const freed = trim_fn(self.model_handle, want_bytes);
+            self.refreshMemorySnapshot();
+            return freed;
+        }
+        var req: TrimReq = .{ .want_bytes = want_bytes };
+        self.inbox.mu.lockUncancelable(io);
+        defer self.inbox.mu.unlock(io);
+        if (self.inbox.closing) return 0;
+        self.inbox.enqueueTrimLocked(&req);
+        self.inbox.cond.broadcast(io);
+        while (!req.done) {
+            self.inbox.trim_cond.waitUncancelable(io, &self.inbox.mu);
+        }
+        return req.freed_bytes;
     }
 
     pub fn reportJson(self: *EngineRuntime, what: abi.Report, out: *abi.Str) void {
@@ -543,10 +720,37 @@ pub const EngineRuntime = struct {
         var lane = lanes.orderedRemove(idx);
         self.clearLaneProgress(&lane);
         const keep_prefix = lane.req.cache.keep and reason != .cancelled and reason != .failed;
-        self.vtable.free_slot(self.model_handle, lane.slot, keep_prefix, lane.req.cache.key);
+        const keep_len: u32 = if (keep_prefix) blk: {
+            const prompt_len: u32 = @intCast(lane.req.prompt.len);
+            const committed_emitted: u32 = if (lane.req.loop_trim_start < std.math.maxInt(u64))
+                @min(lane.req.emitted, @as(u32, @intCast(@min(lane.req.loop_trim_start, std.math.maxInt(u32)))))
+            else
+                lane.req.emitted;
+            break :blk @min(lane.kv_len, prompt_len +| committed_emitted);
+        } else 0;
+        self.vtable.free_slot(self.model_handle, lane.slot, keep_len, lane.req.cache.key);
+        self.refreshMemorySnapshot();
         const req = lane.req;
         lane.deinit(self.gpa);
         self.inbox.complete(req, reason, verdict);
+    }
+
+    fn processPendingTrims(self: *EngineRuntime) void {
+        while (true) {
+            self.inbox.mu.lockUncancelable(io);
+            const req = self.inbox.popTrimLocked();
+            self.inbox.mu.unlock(io);
+            const t = req orelse return;
+
+            const freed: u64 = if (self.vtable.trim) |f| f(self.model_handle, t.want_bytes) else 0;
+            self.refreshMemorySnapshot();
+
+            self.inbox.mu.lockUncancelable(io);
+            t.freed_bytes = freed;
+            t.done = true;
+            self.inbox.trim_cond.broadcast(io);
+            self.inbox.mu.unlock(io);
+        }
     }
 
     fn commitTokens(
@@ -607,6 +811,8 @@ pub const EngineRuntime = struct {
     }
 
     fn workerMain(self: *EngineRuntime) void {
+        defer self.inbox.markWorkerExited();
+
         const vocab: usize = self.vocab_size;
         const max_conc: usize = self.max_concurrent;
 
@@ -633,7 +839,7 @@ pub const EngineRuntime = struct {
         };
         defer self.gpa.free(raw_logits_work);
 
-        const batch_slots = self.gpa.alloc(u32, max_conc) catch {
+        const batch_slots = self.gpa.alloc(u64, max_conc) catch {
             self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating batch slots"));
             return;
         };
@@ -684,6 +890,9 @@ pub const EngineRuntime = struct {
         defer if (verify_logits_flat.len > 0) self.gpa.free(verify_logits_flat);
 
         while (true) {
+            // 0. Run any queued trim requests on the worker thread (T01).
+            self.processPendingTrims();
+
             // 1. Admit waiting requests into free lanes (block only when idle).
             while (lanes.items.len < max_conc) {
                 const req = self.inbox.nextWaiting(lanes.items.len == 0) orelse break;
@@ -691,8 +900,9 @@ pub const EngineRuntime = struct {
             }
 
             if (lanes.items.len == 0) {
-                // `nextWaiting(true)` returned null => closing and zero waiting/running requests.
-                return;
+                if (self.inbox.hasPendingTrims()) continue;
+                if (self.inbox.isClosingAndDrained()) return;
+                continue;
             }
 
             // 2. Prompt cancellation sweep across active lanes.
@@ -749,7 +959,7 @@ pub const EngineRuntime = struct {
             return;
         }
 
-        var slot: u32 = 0;
+        var slot: u64 = 0;
         var cached: u32 = 0;
         const alloc_v = self.vtable.alloc_slot(
             self.model_handle,
@@ -771,7 +981,8 @@ pub const EngineRuntime = struct {
             eff_cached = prompt_len - 1;
             const rw_v = self.vtable.rewind_slot(self.model_handle, slot, eff_cached);
             if (!rw_v.isOk()) {
-                self.vtable.free_slot(self.model_handle, slot, false, req.cache.key);
+                self.vtable.free_slot(self.model_handle, slot, 0, req.cache.key);
+                self.refreshMemorySnapshot();
                 self.inbox.complete(req, .failed, rw_v);
                 return;
             }
@@ -779,7 +990,8 @@ pub const EngineRuntime = struct {
 
         const top_buf: []abi.Bias = if (req.logprobs > 0)
             self.gpa.alloc(abi.Bias, req.logprobs) catch {
-                self.vtable.free_slot(self.model_handle, slot, false, req.cache.key);
+                self.vtable.free_slot(self.model_handle, slot, 0, req.cache.key);
+                self.refreshMemorySnapshot();
                 self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "out of memory"));
                 return;
             }
@@ -805,9 +1017,12 @@ pub const EngineRuntime = struct {
         lanes.append(self.gpa, lane) catch {
             self.clearLaneProgress(&lane);
             lane.deinit(self.gpa);
-            self.vtable.free_slot(self.model_handle, slot, false, req.cache.key);
+            self.vtable.free_slot(self.model_handle, slot, 0, req.cache.key);
+            self.refreshMemorySnapshot();
             self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "out of memory"));
+            return;
         };
+        self.refreshMemorySnapshot();
     }
 
     /// Runs one prefill chunk for `lanes.items[idx]`. Returns `true` if the lane was removed.
@@ -850,6 +1065,7 @@ pub const EngineRuntime = struct {
         lane.prefill_pos = start + step_len;
         lane.kv_len = lane.prefill_pos;
         lane.progress_done += step_len;
+        self.refreshMemorySnapshot();
         self.reportProgress(.prefill_done, @intCast(step_len));
 
         if (!is_last) return false;
@@ -920,7 +1136,7 @@ pub const EngineRuntime = struct {
     fn stepDecodeLanes(
         self: *EngineRuntime,
         lanes: *std.ArrayListUnmanaged(ActiveLane),
-        batch_slots: []u32,
+        batch_slots: []u64,
         batch_tokens: []u32,
         batch_lane_idx: []usize,
         batch_logits: []mv.QsLogitsView,
@@ -960,7 +1176,7 @@ pub const EngineRuntime = struct {
         // Standard continuous-batched decode across all `b` decoding lanes.
         const dv = self.vtable.decode_step(
             self.model_handle,
-            abi.span(u32, batch_slots[0..b]),
+            abi.span(u64, batch_slots[0..b]),
             abi.span(u32, batch_tokens[0..b]),
             batch_logits.ptr,
         );
@@ -973,6 +1189,7 @@ pub const EngineRuntime = struct {
             }
             return;
         }
+        self.refreshMemorySnapshot();
 
         // Sample & commit each lane in deterministic forward order, then remove finished lanes in reverse.
         var n_finish: usize = 0;
@@ -1141,6 +1358,7 @@ pub const EngineRuntime = struct {
             }
         }
         lane.kv_len = new_kv_len;
+        self.refreshMemorySnapshot();
 
         req.stats.rounds += 1;
         req.stats.drafted += k;

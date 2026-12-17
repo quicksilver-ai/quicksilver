@@ -7,7 +7,7 @@
 const std = @import("std");
 const abi = @import("engine_abi.zig");
 
-pub const model_abi_version: u32 = 1;
+pub const model_abi_version: u32 = 2;
 
 pub const LogitsDtype = enum(u8) {
     f32 = 0,
@@ -92,22 +92,22 @@ pub const QsModelVtable = extern struct {
     open: *const fn (o: *const abi.Open, out_info: *QsModelInfo, out_verdict: *abi.Verdict) callconv(.c) ?*anyopaque,
     close: *const fn (model: *anyopaque) callconv(.c) void,
 
-    // KV / recurrent slot lifecycle
+    // KV / recurrent slot lifecycle (called exclusively from the engine's worker thread)
     alloc_slot: *const fn (
         model: *anyopaque,
         req_id: u64,
         prompt: abi.Span(u32),
         cache_hint: *const abi.CacheHint,
-        out_slot: *u32,
+        out_slot: *u64,
         out_cached: *u32,
     ) callconv(.c) abi.Verdict,
-    free_slot: *const fn (model: *anyopaque, slot: u32, keep_prefix: bool, cache_key: u64) callconv(.c) void,
-    rewind_slot: *const fn (model: *anyopaque, slot: u32, new_len: u32) callconv(.c) abi.Verdict,
+    free_slot: *const fn (model: *anyopaque, seq: u64, keep_len: u32, cache_key: u64) callconv(.c) void,
+    rewind_slot: *const fn (model: *anyopaque, seq: u64, new_len: u32) callconv(.c) abi.Verdict,
 
     // Execution (called exclusively from the engine's worker thread)
     prefill: *const fn (
         model: *anyopaque,
-        slot: u32,
+        seq: u64,
         tokens: abi.Span(u32),
         pos_offset: u32,
         is_last_chunk: bool,
@@ -115,15 +115,15 @@ pub const QsModelVtable = extern struct {
     ) callconv(.c) abi.Verdict,
     decode_step: *const fn (
         model: *anyopaque,
-        slots: abi.Span(u32),
+        seqs: abi.Span(u64),
         tokens: abi.Span(u32),
         out_logits: [*]QsLogitsView,
     ) callconv(.c) abi.Verdict,
 
-    // Optional speculative drafting & target verification
+    // Optional speculative drafting & target verification (engine worker thread only)
     draft_step: ?*const fn (
         model: *anyopaque,
-        slot: u32,
+        seq: u64,
         last_token: u32,
         max_draft: u32,
         out_draft_tokens: [*]u32,
@@ -132,13 +132,14 @@ pub const QsModelVtable = extern struct {
     ) callconv(.c) abi.Verdict = null,
     verify_step: ?*const fn (
         model: *anyopaque,
-        slot: u32,
+        seq: u64,
         root_token: u32,
         draft_tokens: abi.Span(u32),
         out_logits: [*]QsLogitsView,
     ) callconv(.c) abi.Verdict = null,
 
-    // Thread-safe host telemetry & pressure trim (memory_stats NEVER touches GPU)
+    // Host telemetry & pressure trim (called exclusively from the engine's worker thread;
+    // EngineRuntime publishes atomic snapshots for cross-thread `memory()` queries).
     memory_stats: *const fn (model: *anyopaque, out: *abi.Memory) callconv(.c) void,
     trim: ?*const fn (model: *anyopaque, want_bytes: u64) callconv(.c) u64 = null,
 
@@ -154,6 +155,12 @@ pub const QsModelVtable = extern struct {
             self.name.len > 0;
     }
 };
+
+comptime {
+    if (@sizeOf(usize) == 8 and @sizeOf(QsModelVtable) != 184) {
+        @compileError("QsModelVtable ABI size mismatch");
+    }
+}
 
 // ── Thread-Safe Global Model Backend Registry ────────────────────────────────
 
@@ -284,17 +291,17 @@ test "model_vtable: registry register, probe, duplicate rejection, and unregiste
             return null;
         }
         fn close(_: *anyopaque) callconv(.c) void {}
-        fn allocSlot(_: *anyopaque, _: u64, _: abi.Span(u32), _: *const abi.CacheHint, _: *u32, _: *u32) callconv(.c) abi.Verdict {
+        fn allocSlot(_: *anyopaque, _: u64, _: abi.Span(u32), _: *const abi.CacheHint, _: *u64, _: *u32) callconv(.c) abi.Verdict {
             return .{};
         }
-        fn freeSlot(_: *anyopaque, _: u32, _: bool, _: u64) callconv(.c) void {}
-        fn rewindSlot(_: *anyopaque, _: u32, _: u32) callconv(.c) abi.Verdict {
+        fn freeSlot(_: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+        fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) abi.Verdict {
             return .{};
         }
-        fn prefill(_: *anyopaque, _: u32, _: abi.Span(u32), _: u32, _: bool, _: *QsLogitsView) callconv(.c) abi.Verdict {
+        fn prefill(_: *anyopaque, _: u64, _: abi.Span(u32), _: u32, _: bool, _: *QsLogitsView) callconv(.c) abi.Verdict {
             return .{};
         }
-        fn decodeStep(_: *anyopaque, _: abi.Span(u32), _: abi.Span(u32), _: [*]QsLogitsView) callconv(.c) abi.Verdict {
+        fn decodeStep(_: *anyopaque, _: abi.Span(u64), _: abi.Span(u32), _: [*]QsLogitsView) callconv(.c) abi.Verdict {
             return .{};
         }
         fn memStats(_: *anyopaque, out: *abi.Memory) callconv(.c) void {
@@ -325,6 +332,12 @@ test "model_vtable: registry register, probe, duplicate rejection, and unregiste
     try reg.register(&Dummy.vt);
     try testing.expectEqual(@as(usize, 1), reg.count());
     try testing.expectError(error.AlreadyRegistered, reg.register(&Dummy.vt));
+
+    var v1_vt = Dummy.vt;
+    v1_vt.version = 1;
+    v1_vt.name = abi.Str.of("dummy-v1");
+    try testing.expect(!v1_vt.validate());
+    try testing.expectError(error.InvalidVtable, reg.register(&v1_vt));
 
     const found = reg.findForProbe(abi.Str.of("/models/dummy"), .{}, &v);
     try testing.expect(found == &Dummy.vt);

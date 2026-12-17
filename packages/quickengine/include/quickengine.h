@@ -29,7 +29,7 @@ extern "C" {
 #define MLX_SERVE_KV_CONFIGURED      0xffu
 #define MLX_SERVE_ENGINE_SYMBOL      "mlx_serve_engine_v1"
 #define QS_ENGINE_SYMBOL             "qs_engine_v1"
-#define QS_MODEL_ABI_VERSION         1u
+#define QS_MODEL_ABI_VERSION         2u
 
 /* ── Primitive Spans & Verdict ─────────────────────────────────────────────── */
 
@@ -42,6 +42,11 @@ typedef struct MlxServeSpanU32 {
     const uint32_t* ptr;
     size_t len;
 } MlxServeSpanU32;
+
+typedef struct MlxServeSpanU64 {
+    const uint64_t* ptr;
+    size_t len;
+} MlxServeSpanU64;
 
 typedef struct MlxServeSpanU8 {
     const uint8_t* ptr;
@@ -398,6 +403,7 @@ typedef struct MlxServeEngine {
 
 typedef MlxServeStr        QsStr;
 typedef MlxServeSpanU32    QsSpanU32;
+typedef MlxServeSpanU64    QsSpanU64;
 typedef MlxServeVerdict    QsVerdict;
 typedef MlxServeCaps       QsCaps;
 typedef MlxServeHost       QsHost;
@@ -461,24 +467,24 @@ typedef struct QsModelVtable {
     void* (*open)(const QsOpen* o, QsModelInfo* out_info, QsVerdict* out_verdict);
     void (*close)(void* model);
 
-    /* slot lifecycle */
+    /* slot lifecycle (engine worker thread only) */
     QsVerdict (*alloc_slot)(void* model, uint64_t req_id, QsSpanU32 prompt,
-                            const QsCacheHint* cache_hint, uint32_t* out_slot, uint32_t* out_cached);
-    void (*free_slot)(void* model, uint32_t slot, bool keep_prefix, uint64_t cache_key);
-    QsVerdict (*rewind_slot)(void* model, uint32_t slot, uint32_t new_len);
+                            const QsCacheHint* cache_hint, uint64_t* out_slot, uint32_t* out_cached);
+    void (*free_slot)(void* model, uint64_t seq, uint32_t keep_len, uint64_t cache_key);
+    QsVerdict (*rewind_slot)(void* model, uint64_t seq, uint32_t new_len);
 
     /* execution (engine worker thread only) */
-    QsVerdict (*prefill)(void* model, uint32_t slot, QsSpanU32 tokens, uint32_t pos_offset,
+    QsVerdict (*prefill)(void* model, uint64_t seq, QsSpanU32 tokens, uint32_t pos_offset,
                          bool is_last_chunk, QsLogitsView* out_logits);
-    QsVerdict (*decode_step)(void* model, QsSpanU32 slots, QsSpanU32 tokens, QsLogitsView* out_logits);
+    QsVerdict (*decode_step)(void* model, QsSpanU64 seqs, QsSpanU32 tokens, QsLogitsView* out_logits);
 
-    /* optional speculative drafting & verify */
-    QsVerdict (*draft_step)(void* model, uint32_t slot, uint32_t last_token, uint32_t max_draft,
+    /* optional speculative drafting & verify (engine worker thread only) */
+    QsVerdict (*draft_step)(void* model, uint64_t seq, uint32_t last_token, uint32_t max_draft,
                             uint32_t* out_draft_tokens, float* out_draft_probs, uint32_t* out_n_draft);
-    QsVerdict (*verify_step)(void* model, uint32_t slot, uint32_t root_token,
+    QsVerdict (*verify_step)(void* model, uint64_t seq, uint32_t root_token,
                              QsSpanU32 draft_tokens, QsLogitsView* out_logits);
 
-    /* thread-safe host telemetry & pressure trim */
+    /* host telemetry & pressure trim (engine worker thread only; runtime serves atomic snapshots) */
     void (*memory_stats)(void* model, QsMemory* out);
     uint64_t (*trim)(void* model, uint64_t want_bytes);
 
@@ -531,6 +537,7 @@ QS_STATIC_ASSERT(sizeof(MlxServeMemory)    == 32,  "MlxServeMemory size mismatch
 QS_STATIC_ASSERT(sizeof(MlxServeAdmission) == 48,  "MlxServeAdmission size mismatch");
 QS_STATIC_ASSERT(sizeof(MlxServeBill)      == 48,  "MlxServeBill size mismatch");
 QS_STATIC_ASSERT(sizeof(MlxServeEngine)    == 168, "MlxServeEngine size mismatch");
+QS_STATIC_ASSERT(sizeof(QsModelVtable)     == 184, "QsModelVtable size mismatch");
 #undef QS_STATIC_ASSERT
 #endif
 #endif
