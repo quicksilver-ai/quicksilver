@@ -1,0 +1,26 @@
+schema_version: 1
+name: amd-strix-halo-gfx1151
+device_id: amd-strix-halo-gfx1151
+chip: "AMD Radeon 8060S"
+vendor: amd
+arch: x86_64
+os: linux
+gpu_family: gfx1151
+endpoints: [hip, cpu]
+gpu_cores: 40
+cpu_cores: 32
+vram_gb: 128
+max_buffer_bytes: 137438953472
+recommended_working_set_bytes: 120259084288
+unified_memory: true
+memory_bandwidth_gbs: 256
+shared_mem_kb: 64
+shared_mem_per_block_bytes: 65536
+max_threads_per_group: 1024
+wave_size: 32
+page_size: 4096
+compile_target: gfx1151
+device_join_key: "pci:0000:c4:00.0"
+driver_version: "ROCm 6.4"
+runtime_abi: qs-1
+features: [rdna35, wmma_bf16, bf16, fp16, int8, wave32, flash_attn]

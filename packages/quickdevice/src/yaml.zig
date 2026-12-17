@@ -17,6 +17,7 @@ const KeyValue = prof.KeyValue;
 const Vendor = prof.Vendor;
 const Arch = prof.Arch;
 const Os = prof.Os;
+const SkuTier = prof.SkuTier;
 
 pub const YamlError = error{
     InvalidYaml,
@@ -45,13 +46,26 @@ pub const ProfileOverlay = struct {
     arch: ?Arch = null,
     os: ?Os = null,
     gpu_family: ?[]const u8 = null,
+    gpu_arch: ?[]const u8 = null,
+    sku_tier: ?SkuTier = null,
+    is_virtual: ?bool = null,
     gpu_cores: ?u32 = null,
     cpu_cores: ?u32 = null,
     vram_gb: ?u32 = null,
+    max_buffer_bytes: ?u64 = null,
+    recommended_working_set_bytes: ?u64 = null,
     unified_memory: ?bool = null,
     memory_bandwidth_gbs: ?u32 = null,
     shared_mem_kb: ?u32 = null,
+    shared_mem_per_block_bytes: ?u32 = null,
     max_threads_per_group: ?u32 = null,
+    wave_size: ?u32 = null,
+    page_size: ?u32 = null,
+    api_version: ?u32 = null,
+    compute_capability_major: ?u16 = null,
+    compute_capability_minor: ?u16 = null,
+    compile_target: ?[]const u8 = null,
+    device_join_key: ?[]const u8 = null,
     runtime_abi: ?[]const u8 = null,
     driver_version: ?[]const u8 = null,
     os_version: ?[]const u8 = null,
@@ -78,6 +92,9 @@ pub const ProfileOverlay = struct {
         if (self.device_id) |s| prof.freeStr(allocator, s);
         if (self.chip) |s| prof.freeStr(allocator, s);
         if (self.gpu_family) |s| prof.freeStr(allocator, s);
+        if (self.gpu_arch) |s| prof.freeStr(allocator, s);
+        if (self.compile_target) |s| prof.freeStr(allocator, s);
+        if (self.device_join_key) |s| prof.freeStr(allocator, s);
         if (self.runtime_abi) |s| prof.freeStr(allocator, s);
         if (self.driver_version) |s| prof.freeStr(allocator, s);
         if (self.os_version) |s| prof.freeStr(allocator, s);
@@ -322,6 +339,16 @@ pub fn parseU32Scalar(raw: []const u8) YamlError!u32 {
     return std.fmt.parseInt(u32, s, 10) catch return YamlError.InvalidValue;
 }
 
+pub fn parseU64Scalar(raw: []const u8) YamlError!u64 {
+    const s = std.mem.trim(u8, raw, " \t\r");
+    return std.fmt.parseInt(u64, s, 10) catch return YamlError.InvalidValue;
+}
+
+pub fn parseU16Scalar(raw: []const u8) YamlError!u16 {
+    const s = std.mem.trim(u8, raw, " \t\r");
+    return std.fmt.parseInt(u16, s, 10) catch return YamlError.InvalidValue;
+}
+
 // ── Profile & Overlay Parsing ────────────────────────────────────────────────
 
 const Section = enum {
@@ -509,20 +536,54 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
             const u = try unquoteScalarAlloc(allocator, val_raw);
             defer allocator.free(u);
             try setOptionalStr(allocator, &ov.gpu_family, u);
+        } else if (std.mem.eql(u8, key, "gpu_arch")) {
+            const u = try unquoteScalarAlloc(allocator, val_raw);
+            defer allocator.free(u);
+            try setOptionalStr(allocator, &ov.gpu_arch, u);
+        } else if (std.mem.eql(u8, key, "sku_tier")) {
+            const u = try unquoteScalarAlloc(allocator, val_raw);
+            defer allocator.free(u);
+            ov.sku_tier = SkuTier.parse(u) orelse return YamlError.InvalidValue;
+        } else if (std.mem.eql(u8, key, "is_virtual")) {
+            ov.is_virtual = try parseBoolScalar(val_raw);
         } else if (std.mem.eql(u8, key, "gpu_cores")) {
             ov.gpu_cores = try parseU32Scalar(val_raw);
         } else if (std.mem.eql(u8, key, "cpu_cores")) {
             ov.cpu_cores = try parseU32Scalar(val_raw);
         } else if (std.mem.eql(u8, key, "vram_gb")) {
             ov.vram_gb = try parseU32Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "max_buffer_bytes")) {
+            ov.max_buffer_bytes = try parseU64Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "recommended_working_set_bytes")) {
+            ov.recommended_working_set_bytes = try parseU64Scalar(val_raw);
         } else if (std.mem.eql(u8, key, "unified_memory")) {
             ov.unified_memory = try parseBoolScalar(val_raw);
         } else if (std.mem.eql(u8, key, "memory_bandwidth_gbs")) {
             ov.memory_bandwidth_gbs = try parseU32Scalar(val_raw);
         } else if (std.mem.eql(u8, key, "shared_mem_kb")) {
             ov.shared_mem_kb = try parseU32Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "shared_mem_per_block_bytes")) {
+            ov.shared_mem_per_block_bytes = try parseU32Scalar(val_raw);
         } else if (std.mem.eql(u8, key, "max_threads_per_group")) {
             ov.max_threads_per_group = try parseU32Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "wave_size")) {
+            ov.wave_size = try parseU32Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "page_size")) {
+            ov.page_size = try parseU32Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "api_version")) {
+            ov.api_version = try parseU32Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "compute_capability_major")) {
+            ov.compute_capability_major = try parseU16Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "compute_capability_minor")) {
+            ov.compute_capability_minor = try parseU16Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "compile_target")) {
+            const u = try unquoteScalarAlloc(allocator, val_raw);
+            defer allocator.free(u);
+            try setOptionalStr(allocator, &ov.compile_target, u);
+        } else if (std.mem.eql(u8, key, "device_join_key")) {
+            const u = try unquoteScalarAlloc(allocator, val_raw);
+            defer allocator.free(u);
+            try setOptionalStr(allocator, &ov.device_join_key, u);
         } else if (std.mem.eql(u8, key, "runtime_abi")) {
             const u = try unquoteScalarAlloc(allocator, val_raw);
             defer allocator.free(u);
@@ -686,10 +747,15 @@ pub fn mergeDeclared(
 /// whose every entry is already probed) and set non-capability display fields such as `name`.
 fn projectOverlayElevates(probed: *const DeviceProfile, ov: *const ProfileOverlay) bool {
     if (ov.device_id != null or ov.chip != null or ov.vendor != null or ov.arch != null or ov.os != null or
-        ov.gpu_family != null or ov.gpu_cores != null or ov.cpu_cores != null or ov.vram_gb != null or
-        ov.unified_memory != null or ov.memory_bandwidth_gbs != null or ov.shared_mem_kb != null or
-        ov.max_threads_per_group != null or ov.driver_version != null or ov.os_version != null or
-        ov.runtime_abi != null)
+        ov.gpu_family != null or ov.gpu_arch != null or ov.sku_tier != null or ov.is_virtual != null or
+        ov.gpu_cores != null or ov.cpu_cores != null or ov.vram_gb != null or
+        ov.max_buffer_bytes != null or ov.recommended_working_set_bytes != null or
+        ov.unified_memory != null or ov.memory_bandwidth_gbs != null or
+        ov.shared_mem_kb != null or ov.shared_mem_per_block_bytes != null or
+        ov.max_threads_per_group != null or ov.wave_size != null or ov.page_size != null or
+        ov.api_version != null or ov.compute_capability_major != null or ov.compute_capability_minor != null or
+        ov.compile_target != null or ov.device_join_key != null or
+        ov.driver_version != null or ov.os_version != null or ov.runtime_abi != null)
     {
         return true;
     }
@@ -710,9 +776,13 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
     if (probed.schema_version != prof.CURRENT_SCHEMA_VERSION or (declared.schema_version orelse probed.schema_version) != prof.CURRENT_SCHEMA_VERSION) return YamlError.InvalidValue;
     if (source == .project and projectOverlayElevates(probed, declared)) return error.UntrustedOverlayElevation;
     var merged = try probed.clone(allocator);
-    merged.source = source;
-    defer merged.source = .declared;
     errdefer merged.deinit(allocator);
+    const standalone = (source == .declared) and merged.beginStandaloneDeclared();
+    if (!standalone) merged.source = source;
+    defer {
+        merged.standalone_declared_load = false;
+        merged.source = .missing;
+    }
 
     if (declared.schema_version) |v| merged.schema_version = v;
     inline for (@typeInfo(prof.Provenance).@"struct".field_names) |field| {
@@ -730,29 +800,60 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
     if (declared.arch) |v| merged.arch = v;
     if (declared.os) |v| merged.os = v;
     if (declared.gpu_family) |v| try merged.setGpuFamily(allocator, v);
+    if (declared.gpu_arch) |v| try merged.setGpuArch(allocator, v);
+    if (declared.sku_tier) |v| merged.sku_tier = v;
+    if (declared.is_virtual) |v| merged.is_virtual = v;
     if (declared.gpu_cores) |v| merged.gpu_cores = v;
     if (declared.cpu_cores) |v| merged.cpu_cores = v;
     if (declared.vram_gb) |v| merged.vram_gb = v;
+    if (declared.max_buffer_bytes) |v| merged.max_buffer_bytes = v;
+    if (declared.recommended_working_set_bytes) |v| merged.recommended_working_set_bytes = v;
     if (declared.unified_memory) |v| merged.unified_memory = v;
     if (declared.memory_bandwidth_gbs) |v| merged.memory_bandwidth_gbs = v;
     if (declared.shared_mem_kb) |v| merged.shared_mem_kb = v;
+    if (declared.shared_mem_per_block_bytes) |v| merged.shared_mem_per_block_bytes = v;
     if (declared.max_threads_per_group) |v| merged.max_threads_per_group = v;
+    if (declared.wave_size) |v| merged.wave_size = v;
+    if (declared.page_size) |v| merged.page_size = v;
+    if (declared.api_version) |v| merged.api_version = v;
+    if (declared.compute_capability_major) |v| merged.compute_capability_major = v;
+    if (declared.compute_capability_minor) |v| merged.compute_capability_minor = v;
+    if (declared.compile_target) |v| try merged.setCompileTarget(allocator, v);
+    if (declared.device_join_key) |v| try merged.setDeviceJoinKey(allocator, v);
     if (declared.driver_version) |v| try merged.setDriverVersion(allocator, v);
     if (declared.os_version) |v| try merged.setOsVersion(allocator, v);
 
     if (declared.endpoints_set) {
-        try merged.replaceEndpoints(allocator, &.{});
-        for (declared.endpoints) |ep| try merged.addEndpoint(allocator, ep);
+        merged.replaceEndpoints(allocator, declared.endpoints) catch |err| return switch (err) {
+            error.UnverifiedHardwareFeature => YamlError.InvalidValue,
+            error.OutOfMemory => YamlError.OutOfMemory,
+        };
     }
-    for (declared.add_endpoints) |ep| try merged.addEndpoint(allocator, ep);
+    for (declared.add_endpoints) |ep| {
+        merged.addEndpoint(allocator, ep) catch |err| return switch (err) {
+            error.UnverifiedHardwareFeature => YamlError.InvalidValue,
+            error.OutOfMemory => YamlError.OutOfMemory,
+        };
+    }
     for (declared.remove_endpoints) |ep| try merged.removeEndpoint(allocator, ep);
 
     if (declared.features_set) {
-        try merged.replaceFeatures(allocator, &.{});
-        for (declared.features) |f| try merged.addFeature(allocator, f);
+        merged.replaceFeatures(allocator, declared.features) catch |err| return switch (err) {
+            error.UnverifiedHardwareFeature => YamlError.InvalidValue,
+            error.OutOfMemory => YamlError.OutOfMemory,
+        };
     }
-    for (declared.add_features) |f| try merged.addFeature(allocator, f);
+    for (declared.add_features) |f| {
+        merged.addFeature(allocator, f) catch |err| return switch (err) {
+            error.UnverifiedHardwareFeature => YamlError.InvalidValue,
+            error.OutOfMemory => YamlError.OutOfMemory,
+        };
+    }
+
     for (declared.remove_features) |f| try merged.removeFeature(allocator, f);
+    if (standalone) {
+        merged.finishStandaloneDeclared() catch return YamlError.InvalidValue;
+    }
 
     if (declared.tags_set) {
         try merged.replaceTags(allocator, &.{});
@@ -880,16 +981,61 @@ pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try out.appendSlice(allocator, "gpu_family: ");
     try writeYamlString(&out, allocator, p.gpu_family);
     try out.append(allocator, '\n');
+    if (p.gpu_arch.len > 0) {
+        try out.appendSlice(allocator, "gpu_arch: ");
+        try writeYamlString(&out, allocator, p.gpu_arch);
+        try out.append(allocator, '\n');
+    }
+    if (p.sku_tier != .unknown or p.provenance.sku_tier != .missing) {
+        try appendFmt(&out, allocator, "sku_tier: {s}\n", .{p.sku_tier.asString()});
+    }
+    if (p.is_virtual or p.provenance.is_virtual != .missing) {
+        try appendFmt(&out, allocator, "is_virtual: {s}\n", .{if (p.is_virtual) "true" else "false"});
+    }
 
     try writeYamlListField(&out, allocator, "endpoints", p.endpoints);
 
     try appendFmt(&out, allocator, "gpu_cores: {d}\n", .{p.gpu_cores});
     try appendFmt(&out, allocator, "cpu_cores: {d}\n", .{p.cpu_cores});
     try appendFmt(&out, allocator, "vram_gb: {d}\n", .{p.vram_gb});
+    if (p.max_buffer_bytes > 0 or p.provenance.max_buffer_bytes != .missing) {
+        try appendFmt(&out, allocator, "max_buffer_bytes: {d}\n", .{p.max_buffer_bytes});
+    }
+    if (p.recommended_working_set_bytes > 0 or p.provenance.recommended_working_set_bytes != .missing) {
+        try appendFmt(&out, allocator, "recommended_working_set_bytes: {d}\n", .{p.recommended_working_set_bytes});
+    }
     if (p.unified_memory or p.provenance.unified_memory != .missing) try appendFmt(&out, allocator, "unified_memory: {s}\n", .{if (p.unified_memory) "true" else "false"});
     try appendFmt(&out, allocator, "memory_bandwidth_gbs: {d}\n", .{p.memory_bandwidth_gbs});
     try appendFmt(&out, allocator, "shared_mem_kb: {d}\n", .{p.shared_mem_kb});
+    if (p.shared_mem_per_block_bytes > 0 or p.provenance.shared_mem_per_block_bytes != .missing) {
+        try appendFmt(&out, allocator, "shared_mem_per_block_bytes: {d}\n", .{p.shared_mem_per_block_bytes});
+    }
     try appendFmt(&out, allocator, "max_threads_per_group: {d}\n", .{p.max_threads_per_group});
+    if (p.wave_size > 0 or p.provenance.wave_size != .missing) {
+        try appendFmt(&out, allocator, "wave_size: {d}\n", .{p.wave_size});
+    }
+    if (p.page_size > 0 or p.provenance.page_size != .missing) {
+        try appendFmt(&out, allocator, "page_size: {d}\n", .{p.page_size});
+    }
+    if (p.api_version > 0 or p.provenance.api_version != .missing) {
+        try appendFmt(&out, allocator, "api_version: {d}\n", .{p.api_version});
+    }
+    if (p.compute_capability_major > 0 or p.provenance.compute_capability_major != .missing) {
+        try appendFmt(&out, allocator, "compute_capability_major: {d}\n", .{p.compute_capability_major});
+    }
+    if (p.compute_capability_minor > 0 or p.provenance.compute_capability_minor != .missing) {
+        try appendFmt(&out, allocator, "compute_capability_minor: {d}\n", .{p.compute_capability_minor});
+    }
+    if (p.compile_target.len > 0) {
+        try out.appendSlice(allocator, "compile_target: ");
+        try writeYamlString(&out, allocator, p.compile_target);
+        try out.append(allocator, '\n');
+    }
+    if (p.device_join_key.len > 0) {
+        try out.appendSlice(allocator, "device_join_key: ");
+        try writeYamlString(&out, allocator, p.device_join_key);
+        try out.append(allocator, '\n');
+    }
 
     try out.appendSlice(allocator, "runtime_abi: ");
     try writeYamlString(&out, allocator, p.runtime_abi);
@@ -1018,6 +1164,16 @@ pub fn toJson(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try writeJsonString(&out, allocator, p.gpu_family);
     try out.appendSlice(allocator, ",\n");
 
+    try out.appendSlice(allocator, "  \"gpu_arch\": ");
+    try writeJsonString(&out, allocator, p.gpu_arch);
+    try out.appendSlice(allocator, ",\n");
+
+    try out.appendSlice(allocator, "  \"sku_tier\": ");
+    try writeJsonString(&out, allocator, p.sku_tier.asString());
+    try out.appendSlice(allocator, ",\n");
+
+    try appendFmt(&out, allocator, "  \"is_virtual\": {s},\n", .{if (p.is_virtual) "true" else if (p.provenance.is_virtual == .missing) "null" else "false"});
+
     try out.appendSlice(allocator, "  \"endpoints\": ");
     try writeJsonStrArray(&out, allocator, p.endpoints);
     try out.appendSlice(allocator, ",\n");
@@ -1025,10 +1181,26 @@ pub fn toJson(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try appendFmt(&out, allocator, "  \"gpu_cores\": {d},\n", .{p.gpu_cores});
     try appendFmt(&out, allocator, "  \"cpu_cores\": {d},\n", .{p.cpu_cores});
     try appendFmt(&out, allocator, "  \"vram_gb\": {d},\n", .{p.vram_gb});
+    try appendFmt(&out, allocator, "  \"max_buffer_bytes\": {d},\n", .{p.max_buffer_bytes});
+    try appendFmt(&out, allocator, "  \"recommended_working_set_bytes\": {d},\n", .{p.recommended_working_set_bytes});
     try appendFmt(&out, allocator, "  \"unified_memory\": {s},\n", .{if (p.unified_memory) "true" else if (p.provenance.unified_memory == .missing) "null" else "false"});
     try appendFmt(&out, allocator, "  \"memory_bandwidth_gbs\": {d},\n", .{p.memory_bandwidth_gbs});
     try appendFmt(&out, allocator, "  \"shared_mem_kb\": {d},\n", .{p.shared_mem_kb});
+    try appendFmt(&out, allocator, "  \"shared_mem_per_block_bytes\": {d},\n", .{p.shared_mem_per_block_bytes});
     try appendFmt(&out, allocator, "  \"max_threads_per_group\": {d},\n", .{p.max_threads_per_group});
+    try appendFmt(&out, allocator, "  \"wave_size\": {d},\n", .{p.wave_size});
+    try appendFmt(&out, allocator, "  \"page_size\": {d},\n", .{p.page_size});
+    try appendFmt(&out, allocator, "  \"api_version\": {d},\n", .{p.api_version});
+    try appendFmt(&out, allocator, "  \"compute_capability_major\": {d},\n", .{p.compute_capability_major});
+    try appendFmt(&out, allocator, "  \"compute_capability_minor\": {d},\n", .{p.compute_capability_minor});
+
+    try out.appendSlice(allocator, "  \"compile_target\": ");
+    try writeJsonString(&out, allocator, p.compile_target);
+    try out.appendSlice(allocator, ",\n");
+
+    try out.appendSlice(allocator, "  \"device_join_key\": ");
+    try writeJsonString(&out, allocator, p.device_join_key);
+    try out.appendSlice(allocator, ",\n");
 
     try out.appendSlice(allocator, "  \"driver_version\": ");
     try writeJsonString(&out, allocator, p.driver_version);

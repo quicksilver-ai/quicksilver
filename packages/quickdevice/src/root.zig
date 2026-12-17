@@ -9,6 +9,7 @@ pub const profile = @import("profile.zig");
 pub const yaml = @import("yaml.zig");
 pub const probe = @import("probe.zig");
 pub const devmatch = @import("devmatch.zig");
+pub const cuda_probe = @import("cuda_probe.zig");
 pub const matcher = @import("matcher.zig");
 pub const c_abi = @import("c_abi.zig");
 
@@ -17,6 +18,10 @@ pub const CURRENT_SCHEMA_VERSION = profile.CURRENT_SCHEMA_VERSION;
 pub const Vendor = profile.Vendor;
 pub const Arch = profile.Arch;
 pub const Os = profile.Os;
+pub const SkuTier = profile.SkuTier;
+pub const ParsedJoinKey = profile.ParsedJoinKey;
+pub const parseJoinKey = profile.parseJoinKey;
+pub const bytesToMemoryGb = devmatch.bytesToMemoryGb;
 pub const KeyValue = profile.KeyValue;
 pub const DeviceProfile = profile.DeviceProfile;
 pub const slugifyAlloc = profile.slugifyAlloc;
@@ -31,6 +36,11 @@ pub const serializeYaml = yaml.serializeYaml;
 pub const toJson = yaml.toJson;
 
 pub const ProbeOptions = probe.ProbeOptions;
+pub const ProbeHookFn = probe.ProbeHookFn;
+pub const PluginError = probe.PluginError;
+pub const registerProbeHook = probe.registerProbeHook;
+pub const unregisterProbeHook = probe.unregisterProbeHook;
+pub const clearProbeHooksForTest = probe.clearProbeHooksForTest;
 pub const CatalogEntry = probe.CatalogEntry;
 pub const CATALOG = &probe.CATALOG;
 pub const probeHost = probe.probeHost;
@@ -51,6 +61,7 @@ test {
     _ = yaml;
     _ = probe;
     _ = devmatch;
+    _ = cuda_probe;
     _ = matcher;
     _ = c_abi;
 }

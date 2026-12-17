@@ -1,0 +1,28 @@
+schema_version: 1
+name: nvidia-gb10
+device_id: nvidia-gb10
+chip: "NVIDIA GB10"
+vendor: nvidia
+arch: arm64
+os: linux
+gpu_family: sm_121
+endpoints: [cuda, cpu]
+gpu_cores: 48
+cpu_cores: 20
+vram_gb: 128
+max_buffer_bytes: 137438953472
+recommended_working_set_bytes: 120259084288
+unified_memory: true
+memory_bandwidth_gbs: 273
+shared_mem_kb: 48
+shared_mem_per_block_bytes: 49152
+max_threads_per_group: 1024
+wave_size: 32
+page_size: 4096
+compute_capability_major: 12
+compute_capability_minor: 1
+compile_target: compute_121
+device_join_key: "ordinal:0"
+driver_version: "CUDA 13.0"
+runtime_abi: qs-1
+features: [fp4, fp8, bf16, fp16, int8, tma, tensor_cores, flash_attn, pageable_memory_access, concurrent_managed_access]

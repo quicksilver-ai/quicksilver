@@ -87,7 +87,14 @@ fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
     }
 
-    var prof = try qd.probeHost(allocator, opts);
+    var prof = qd.probeHost(allocator, opts) catch |err| {
+        const msg = qd.profile.getLastError();
+        if (msg.len > 0) {
+            std.debug.print("quickdevice probe: {s}\n", .{msg});
+            std.process.exit(1);
+        }
+        return err;
+    };
     defer prof.deinit(allocator);
     try emitProfile(allocator, io, &prof, fmt);
 }
@@ -372,6 +379,7 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     };
     defer prof.deinit(allocator);
 
+    prof.source = .declared;
     if (set_name) |v| try prof.setName(allocator, v);
     if (set_device_id) |v| try prof.setDeviceId(allocator, v);
     if (set_chip) |v| try prof.setChip(allocator, v);
@@ -379,9 +387,26 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     if (set_vram_gb) |v| prof.vram_gb = v;
     if (set_gpu_cores) |v| prof.gpu_cores = v;
 
+    prof.source = .explicit;
     for (tags.items) |t| try prof.addTag(allocator, t);
-    for (features.items) |f| try prof.addFeature(allocator, f);
-    for (endpoints.items) |e| try prof.addEndpoint(allocator, e);
+    for (features.items) |f| {
+        prof.addFeature(allocator, f) catch |err| switch (err) {
+            error.UnverifiedHardwareFeature => {
+                std.debug.print("quickdevice declare: {s}\n", .{qd.profile.getLastError()});
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+    }
+    for (endpoints.items) |e| {
+        prof.addEndpoint(allocator, e) catch |err| switch (err) {
+            error.UnverifiedHardwareFeature => {
+                std.debug.print("quickdevice declare: {s}\n", .{qd.profile.getLastError()});
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+    }
     for (overrides.items) |kv_raw| {
         const eq = std.mem.indexOfScalar(u8, kv_raw, '=') orelse {
             std.debug.print("quickdevice declare: --override expects KEY=VALUE, got '{s}'\n", .{kv_raw});
@@ -389,6 +414,10 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         };
         try prof.setOverride(allocator, kv_raw[0..eq], kv_raw[eq + 1 ..]);
     }
+    prof.validateDeclaredHardwareFeatures() catch {
+        std.debug.print("quickdevice declare: {s}\n", .{qd.profile.getLastError()});
+        std.process.exit(1);
+    };
     try prof.normalizeIdentity(allocator);
 
     const rendered = try qd.serializeYaml(allocator, &prof);

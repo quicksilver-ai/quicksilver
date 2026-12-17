@@ -50,3 +50,8 @@ with tempfile.TemporaryDirectory() as work:
     nested_run = subprocess.run([cli, *nested], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert nested_run.returncode == 0, nested_run
     assert open(path('nested/dir/device.yaml'), 'rb').read() == written
+
+    bad_nax = ['declare', '--file', 'profile.yaml', '--no-metal', '--feature', 'nax_bf16']
+    bad_run = subprocess.run([cli, *bad_nax], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert bad_run.returncode != 0, bad_run
+    assert b'nax_bf16' in bad_run.stderr, bad_run.stderr
