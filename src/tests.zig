@@ -810,3 +810,276 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
     try std.testing.expect(!einfos[6].has_shape); // Q in string literal ignored
     try std.testing.expect(!einfos[6].has_strides); // Q_strides in header helper ignored
 }
+
+test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, and Lean trace fixtures" {
+    const Mock = struct {
+        var fail_commit: bool = false;
+        var fail_wait: bool = false;
+        var event_counter: usize = 0;
+
+        fn deviceInitDefault(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrFromInt(0x3000);
+        }
+        fn deviceRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x3100);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            return .{ .raw = @ptrFromInt(0x1000), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return @ptrFromInt(0x1100);
+        }
+        fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+            return buf;
+        }
+        fn bufferRelease(_: *anyopaque) void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return .{ .raw = @ptrFromInt(0x1200), .max_threads_per_block = 1024, .warp_size = 32 };
+        }
+        fn kernelRelease(_: *anyopaque) void {}
+        fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
+            event_counter += 1;
+            return @ptrFromInt(0x2000 + event_counter * 16);
+        }
+        fn eventRelease(_: *anyopaque) void {}
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrFromInt(0x4000);
+        }
+        fn cmdWaitEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdSignalEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x4100);
+        }
+        fn encSetKernel(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {}
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
+            if (fail_commit) return qs.Error.CommandBufferCommitFailed;
+        }
+        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
+            return .{};
+        }
+        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            if (fail_commit) return qs.Error.CommandBufferCommitFailed;
+            if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
+            return .{};
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+        fn lastError() []const u8 {
+            return "";
+        }
+
+        const vtable: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = deviceInitDefault,
+            .deviceRelease = deviceRelease,
+            .streamCreate = streamCreate,
+            .streamRelease = streamRelease,
+            .bufferAlloc = bufferAlloc,
+            .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
+            .bufferRetain = bufferRetain,
+            .bufferRelease = bufferRelease,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernelCompile,
+            .kernelRelease = kernelRelease,
+            .eventCreate = eventCreate,
+            .eventRelease = eventRelease,
+            .eventValue = eventValue,
+            .eventSignalCpu = eventSignalCpu,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdWaitEvent,
+            .cmdSignalEvent = cmdSignalEvent,
+            .cmdBeginCompute = cmdBeginCompute,
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetSharedMem,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = encEnd,
+            .cmdCommitAsync = cmdCommitAsync,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdCommitAndWait,
+            .cmdRelease = cmdRelease,
+            .lastError = lastError,
+        };
+    };
+
+    const Recorder = struct {
+        alloc: std.mem.Allocator,
+        buf: std.ArrayListUnmanaged(u8) = .empty,
+
+        fn record(ctx: *anyopaque, ev: qs.ext.DoubleBufferedScheduler.TraceEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var line_buf: [128]u8 = undefined;
+            const line = std.fmt.bufPrint(&line_buf, "{s}\t{d}\t{d}\t{d}\t{d}\t{s}\n", .{
+                @tagName(ev.op),
+                @as(u8, ev.slot),
+                ev.gen,
+                ev.wait_value,
+                ev.signal_value,
+                @tagName(ev.terminal),
+            }) catch unreachable;
+            self.buf.appendSlice(self.alloc, line) catch @panic("oom");
+        }
+    };
+
+    Mock.fail_commit = false;
+    Mock.fail_wait = false;
+    Mock.event_counter = 0;
+
+    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{} };
+    const alloc = std.testing.allocator;
+
+    // 1. Corrected L3 vertical slice: acquire -> double-acquire rejected -> abort -> acquire ->
+    //    commit -> overlapped acquire -> commit -> wait/retire both slots.
+    {
+        var rec: Recorder = .{ .alloc = alloc };
+        defer rec.buf.deinit(alloc);
+        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        defer sched.deinit();
+        const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
+        sched.trace_sink = &sink;
+        defer sched.trace_sink = null;
+
+        const t0 = try sched.beginRound();
+        try std.testing.expectEqual(@as(u1, 0), t0.slot);
+        try std.testing.expectEqual(@as(u64, 1), t0.gen);
+        try std.testing.expectEqual(@as(u64, 0), t0.wait_value);
+        try std.testing.expectEqual(@as(u64, 1), t0.signal_value);
+
+        // Second acquisition before commit/abort MUST be rejected (prevents duplicate signal_value).
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
+        // Reset while recording MUST be rejected.
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(dev));
+
+        // Abort releases reservation without advancing committed_timeline.
+        try sched.abortRound(t0);
+        try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
+
+        // Second acquisition now succeeds on slot 1 with wait=0, signal=1.
+        const t1 = try sched.beginRound();
+        try std.testing.expectEqual(@as(u1, 1), t1.slot);
+        try std.testing.expectEqual(@as(u64, 1), t1.gen);
+        try std.testing.expectEqual(@as(u64, 0), t1.wait_value);
+        try std.testing.expectEqual(@as(u64, 1), t1.signal_value);
+
+        // Stale aborted ticket t0 MUST be rejected.
+        var cb_stale: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4001) };
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &cb_stale));
+        try std.testing.expect(cb_stale.raw != null);
+
+        // Commit slot 1 -> committed_timeline advances to 1.
+        var cb1: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4002) };
+        try sched.submitAsync(t1, &cb1);
+        try std.testing.expect(cb1.raw == null);
+        try std.testing.expectEqual(@as(u64, 1), sched.committed_timeline);
+
+        // Double commit of t1 MUST be rejected.
+        var cb_dup: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4003) };
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t1, &cb_dup));
+
+        // Overlapped acquisition on slot 0 while slot 1 is still in flight.
+        const t2 = try sched.beginRound();
+        try std.testing.expectEqual(@as(u1, 0), t2.slot);
+        try std.testing.expectEqual(@as(u64, 2), t2.gen);
+        try std.testing.expectEqual(@as(u64, 1), t2.wait_value);
+        try std.testing.expectEqual(@as(u64, 2), t2.signal_value);
+
+        // Forged repeated signal_value=1 MUST be rejected.
+        var forged = t2;
+        forged.signal_value = 1;
+        var cb_forged: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4004) };
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(forged, &cb_forged));
+
+        // Commit slot 0 -> committed_timeline advances to 2.
+        var cb2: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4005) };
+        try sched.submitAsync(t2, &cb2);
+        try std.testing.expectEqual(@as(u64, 2), sched.committed_timeline);
+
+        // Reset while in-flight MUST be rejected.
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(dev));
+
+        _ = try sched.waitSlot(1);
+        _ = try sched.waitSlot(0);
+
+        const expected =
+            "acquire\t0\t1\t0\t1\tnone\n" ++
+            "abort\t0\t1\t0\t1\tnone\n" ++
+            "acquire\t1\t1\t0\t1\tnone\n" ++
+            "commit\t1\t1\t0\t1\tnone\n" ++
+            "acquire\t0\t2\t1\t2\tnone\n" ++
+            "commit\t0\t2\t1\t2\tnone\n" ++
+            "complete\t1\t1\t0\t1\tcompleted\n" ++
+            "retire\t1\t1\t0\t1\tcompleted\n" ++
+            "complete\t0\t2\t1\t2\tcompleted\n" ++
+            "retire\t0\t2\t1\t2\tcompleted\n";
+        try std.testing.expectEqualStrings(expected, rec.buf.items);
+    }
+
+    // 2. GPU failure poisons timeline until drained + resetTimeline installs a fresh event.
+    {
+        var rec: Recorder = .{ .alloc = alloc };
+        defer rec.buf.deinit(alloc);
+        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        defer sched.deinit();
+        const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
+        sched.trace_sink = &sink;
+        defer sched.trace_sink = null;
+
+        const old_ev_raw = sched.event.raw;
+        const t0 = try sched.beginRound();
+        var cb0: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4010) };
+        try sched.submitAsync(t0, &cb0);
+
+        Mock.fail_wait = true;
+        defer Mock.fail_wait = false;
+        try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, sched.waitSlot(0));
+        try std.testing.expect(sched.poisoned);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
+
+        Mock.fail_wait = false;
+        try sched.resetTimeline(dev);
+        try std.testing.expect(!sched.poisoned);
+        try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
+        try std.testing.expect(sched.event.raw != old_ev_raw);
+
+        const t1 = try sched.beginRound();
+        var cb1: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4011) };
+        try sched.submitAsync(t1, &cb1);
+
+        const expected_recovery =
+            "acquire\t0\t1\t0\t1\tnone\n" ++
+            "commit\t0\t1\t0\t1\tnone\n" ++
+            "complete\t0\t1\t0\t1\tfailed\n" ++
+            "retire\t0\t1\t0\t1\tfailed\n" ++
+            "reset\t0\t0\t0\t0\tnone\n" ++
+            "acquire\t1\t1\t0\t1\tnone\n" ++
+            "commit\t1\t1\t0\t1\tnone\n";
+        try std.testing.expectEqualStrings(expected_recovery, rec.buf.items);
+    }
+
+    // 3. u64 timeline overflow MUST reject acquisition without wrapping.
+    {
+        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        defer sched.deinit();
+        sched.committed_timeline = std.math.maxInt(u64);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
+    }
+}

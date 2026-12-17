@@ -1,0 +1,8 @@
+# Positive recovery after GPU failure: retire failed slot, reset fresh timeline, acquire & commit.
+acquire	0	1	0	1	none
+commit	0	1	0	1	none
+complete	0	1	0	1	failed
+retire	0	1	0	1	failed
+reset	0	0	0	0	none
+acquire	1	1	0	1	none
+commit	1	1	0	1	none
