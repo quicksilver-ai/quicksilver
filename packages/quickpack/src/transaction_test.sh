@@ -237,3 +237,11 @@ grep 'lockfile-invalid' scan.log
 cp native.lock quickpack.lock
 rm -rf .quickpack/libs/gplpkg
 "$qpk" scan >scan.log 2>&1
+
+# A plain folder scan (e.g. `qpk scan src/`) runs the security scan only; the
+# license check runs on package roots, not arbitrary source folders.
+mkdir -p plain
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > plain/COPYING
+echo 'int x;' > plain/source.c
+"$qpk" scan plain >scan.log 2>&1
+if grep -Fq 'license-compliance' scan.log; then cat scan.log; exit 1; fi

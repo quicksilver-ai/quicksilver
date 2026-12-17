@@ -61,7 +61,7 @@ const USAGE =
     \\                                           Resolve per-endpoint module entrypoint (library, symbol, build)
     \\  qpk verify [--recipe <file>...] [--device <dev>]
     \\                                           Verify every installed file & locked patch in .quickpack/ against quickpack.lock
-    \\  qpk scan [path...]                       Paranoid static supply-chain security + license scan (default: .quickpack)
+    \\  qpk scan [path...]                       Paranoid static supply-chain security scan (default: .quickpack; the store scan also runs the package license check)
     \\  qpk licenses [--write-notices [path]]    Audit SPDX licenses & attribution across all installed packages
     \\  qpk notices [--write [path]]             Generate deterministic THIRD_PARTY_NOTICES.md attribution bundle
     \\  qpk publish [dir] [--version <x.y.z> | --bump <patch|minor|major>] [--notices <path>] [--dry-run] [--tag]
@@ -1744,11 +1744,12 @@ fn appendUniqueDir(a: std.mem.Allocator, list: *std.ArrayListUnmanaged([]const u
     try list.append(a, dir);
 }
 
+// Explicit `qpk scan <path>` targets are scanned for security only. Package
+// license enforcement runs on package roots (the default store scan, install,
+// adapt, publish and licenses), never on an arbitrary source folder.
 fn scanGenericTarget(
     gpa: std.mem.Allocator,
-    io: std.Io,
     target: []const u8,
-    policy_opt: ?*const license.LicensePolicy,
     total: *ScanTotals,
 ) !void {
     var rep = scanner.scanPath(gpa, target) catch |err| {
@@ -1764,17 +1765,6 @@ fn scanGenericTarget(
     }
     total.files += rep.files_scanned;
     total.bytes +|= rep.bytes_scanned;
-
-    var lrep = try license.checkPackageLicense(gpa, io, target, true, policy_opt);
-    defer lrep.deinit();
-    if (lrep.blocked) {
-        std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
-            lrep.block_path orelse target,
-            lrep.block_spdx orelse "UNKNOWN",
-            lrep.block_reason orelse "disallowed license",
-        });
-        total.high += 1;
-    }
 }
 
 fn verifyStorePackage(gpa: std.mem.Allocator, e: *const manifest.LockEntry, total: *ScanTotals) !bool {
@@ -2171,7 +2161,7 @@ pub fn main(init: std.process.Init) !void {
             if (isStoreScanTarget(target)) {
                 try scanStoreTarget(gpa, io, target, policy_opt, &total);
             } else {
-                try scanGenericTarget(gpa, io, target, policy_opt, &total);
+                try scanGenericTarget(gpa, target, &total);
             }
         }
 
