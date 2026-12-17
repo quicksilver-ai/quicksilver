@@ -2337,3 +2337,88 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         }
     }
 }
+
+const TestEnvGuard = struct {
+    name: [:0]const u8,
+    old: ?[:0]u8,
+
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+    fn save(a: std.mem.Allocator, name: [:0]const u8) !TestEnvGuard {
+        const old = if (std.c.getenv(name.ptr)) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        return .{ .name = name, .old = old };
+    }
+
+    fn restore(self: TestEnvGuard, a: std.mem.Allocator) void {
+        if (self.old) |v| {
+            _ = setenv(self.name.ptr, v.ptr, 1);
+            a.free(v);
+        } else {
+            _ = unsetenv(self.name.ptr);
+        }
+    }
+};
+
+test "runtime startup: resolve and load paths invoke no git, curl, wget or zig" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_z = try std.fmt.allocPrintSentinel(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path}, 0);
+    defer allocator.free(root_z);
+    const root: []const u8 = root_z;
+
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.createDirPath(io, "backends");
+    try tmp.dir.createDirPath(io, "plugins");
+    const log_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/calls.log", .{root}, 0);
+    defer allocator.free(log_path_z);
+    for ([_][]const u8{ "git", "curl", "wget", "zig" }) |tool| {
+        const script = try std.fmt.allocPrint(allocator, "#!/bin/sh\nprintf '%s\\n' {s} >> '{s}'\nexit 97\n", .{ tool, log_path_z });
+        defer allocator.free(script);
+        const sub = try std.fmt.allocPrint(allocator, "bin/{s}", .{tool});
+        defer allocator.free(sub);
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = script });
+        const full_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, sub }, 0);
+        defer allocator.free(full_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(full_z.ptr, 0o755));
+    }
+
+    const path_guard = try TestEnvGuard.save(allocator, "PATH");
+    defer path_guard.restore(allocator);
+    const backends_guard = try TestEnvGuard.save(allocator, "QUICKSILVER_BACKEND_PATH");
+    defer backends_guard.restore(allocator);
+    const plugins_guard = try TestEnvGuard.save(allocator, "QUICKSILVER_PLUGIN_PATH");
+    defer plugins_guard.restore(allocator);
+
+    const old_path = if (path_guard.old) |p| p else "/usr/bin:/bin";
+    const trap_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/bin:{s}", .{ root, old_path }, 0);
+    defer allocator.free(trap_path_z);
+    const backends_z = try std.fmt.allocPrintSentinel(allocator, "{s}/backends", .{root}, 0);
+    defer allocator.free(backends_z);
+    const plugins_z = try std.fmt.allocPrintSentinel(allocator, "{s}/plugins", .{root}, 0);
+    defer allocator.free(plugins_z);
+    try std.testing.expectEqual(@as(c_int, 0), TestEnvGuard.setenv("PATH", trap_path_z.ptr, 1));
+    try std.testing.expectEqual(@as(c_int, 0), TestEnvGuard.setenv("QUICKSILVER_BACKEND_PATH", backends_z.ptr, 1));
+    try std.testing.expectEqual(@as(c_int, 0), TestEnvGuard.setenv("QUICKSILVER_PLUGIN_PATH", plugins_z.ptr, 1));
+
+    // Engine startup resolves endpoints, discovers backend and plugin
+    // extensions, and selects a VTable without launching any external tool.
+    const cands = try qs.ext.resolveEndpointCandidates(allocator, "metal");
+    defer qs.ext.freeEndpointCandidates(allocator, cands);
+    try std.testing.expectEqualStrings("qs_plugin_init_metal", cands[0].init_symbol);
+    _ = qs.discoverBackends();
+    _ = qs.BackendRegistry.lookupRegistered(.metal);
+    _ = qs.backend.defaultVTable();
+    _ = qs.backend.getVTable(.metal);
+    try std.testing.expectEqual(@as(usize, 0), qs.ext.globalRegistry().loadPluginsFromDir(plugins_z));
+    try std.testing.expectEqual(@as(usize, 0), qs.ext.globalRegistry().loadFromEnv());
+
+    if (std.Io.Dir.cwd().statFile(io, log_path_z, .{})) |_| {
+        return error.RuntimeInvokedExternalTool;
+    } else |err| {
+        try std.testing.expectEqual(error.FileNotFound, err);
+    }
+}
