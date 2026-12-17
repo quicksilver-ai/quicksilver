@@ -13,11 +13,11 @@ FAIL=0
 pass() { echo "PASS $1"; PASS=$((PASS + 1)); }
 fail() { echo "FAIL $1: $2" >&2; FAIL=$((FAIL + 1)); }
 
-# 1. Current repo workflows pass.
-if out=$(ruby "$CHECKER" "$ROOT/.github/workflows" 2>&1); then
-  pass "C04a current .github/workflows pass pipefail check ($out)"
+# 1. Current repo .github/ tree passes.
+if out=$(ruby "$CHECKER" "$ROOT/.github" 2>&1); then
+  pass "C04a current .github/ tree passes pipefail check ($out)"
 else
-  fail "C04a current .github/workflows pass pipefail check" "$out"
+  fail "C04a current .github/ tree passes pipefail check" "$out"
 fi
 
 # 2. Missing top-level defaults.run.shell (matches pre-fix main workflows) fails closed.
@@ -80,6 +80,107 @@ if out=$(ruby "$CHECKER" "$TMP/bad-job-shell" 2>&1); then
   fail "C04d job shell override without pipefail must fail" "unexpected pass: $out"
 else
   pass "C04d job shell override without pipefail rejected"
+fi
+
+# 4b. Composite action under .github/actions/**/action.yml with non-pipefail shell must fail.
+mkdir -p "$TMP/bad-composite/workflows" "$TMP/bad-composite/actions/demo"
+cat > "$TMP/bad-composite/workflows/ok.yml" <<'YAML'
+name: Ok
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+YAML
+cat > "$TMP/bad-composite/actions/demo/action.yml" <<'YAML'
+name: BadComposite
+description: Composite action with unsafe bash shell
+runs:
+  using: composite
+  steps:
+    - name: Unsafe composite step
+      shell: bash
+      run: echo ok | head -n 1
+YAML
+if out=$(ruby "$CHECKER" "$TMP/bad-composite" 2>&1); then
+  fail "C04i composite action with shell: bash must fail" "unexpected pass: $out"
+else
+  pass "C04i composite action with shell: bash rejected"
+fi
+
+# 4c. Flag negation: +o pipefail or +e after -eo pipefail must fail.
+mkdir -p "$TMP/bad-plus-pipefail"
+cat > "$TMP/bad-plus-pipefail/neg.yml" <<'YAML'
+name: NegPipefail
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail +o pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+YAML
+if out=$(ruby "$CHECKER" "$TMP/bad-plus-pipefail" 2>&1); then
+  fail "C04j +o pipefail negation must fail" "unexpected pass: $out"
+else
+  pass "C04j +o pipefail negation rejected"
+fi
+
+mkdir -p "$TMP/bad-plus-e"
+cat > "$TMP/bad-plus-e/neg.yml" <<'YAML'
+name: NegErrexit
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Disable errexit
+        shell: bash -eo pipefail +e {0}
+        run: echo ok
+YAML
+if out=$(ruby "$CHECKER" "$TMP/bad-plus-e" 2>&1); then
+  fail "C04k +e negation must fail" "unexpected pass: $out"
+else
+  pass "C04k +e negation rejected"
+fi
+
+# 4d. Compliant composite action + re-enabled flags pass.
+mkdir -p "$TMP/good-composite/workflows" "$TMP/good-composite/actions/demo"
+cat > "$TMP/good-composite/workflows/ok.yml" <<'YAML'
+name: Ok
+on: push
+defaults:
+  run:
+    shell: bash +e -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+YAML
+cat > "$TMP/good-composite/actions/demo/action.yml" <<'YAML'
+name: GoodComposite
+description: Composite action with pipefail
+runs:
+  using: composite
+  steps:
+    - name: Safe composite step
+      shell: bash -eo pipefail {0}
+      run: echo ok
+YAML
+if out=$(ruby "$CHECKER" "$TMP/good-composite" 2>&1); then
+  pass "C04l compliant composite action and re-enabled flags pass ($out)"
+else
+  fail "C04l compliant composite action and re-enabled flags" "$out"
 fi
 
 # 5. C04 qpk skill print smoke: old pipeline masks panic; new snippet fails closed and handles 100 lines.

@@ -1,8 +1,11 @@
 #!/usr/bin/env ruby
 # Fail-closed checker for VL-D C04 / workflow-wide pipefail invariant (#248).
-# Every GitHub Actions workflow must set top-level `defaults.run.shell` to bash
-# with errexit + pipefail (e.g. `bash -eo pipefail {0}`), and no job or step may
-# override `shell` without `-o pipefail` and `-e`.
+# Scans every YAML file under `.github/` (workflows and composite actions):
+# - Every workflow must set top-level `defaults.run.shell` to bash with final
+#   `-e` (errexit) and `-o pipefail` enabled after all flags in order.
+# - No workflow job or step may override `shell` without both `-e` and `-o pipefail`.
+# - Every composite action (`runs.using == "composite"`) `run:` step must specify
+#   a `shell` with both `-e` and `-o pipefail` enabled.
 
 require "yaml"
 
@@ -19,49 +22,66 @@ def valid_pipefail_shell?(shell)
   return false unless cmd && (cmd == "bash" || cmd.end_with?("/bash"))
   return false unless tokens.include?("{0}")
 
-  has_errexit = false
-  has_pipefail = false
+  errexit = false
+  pipefail = false
   i = idx + 1
   while i < tokens.length
     tok = tokens[i]
-    if tok == "{0}" || tok == "--"
-      break
-    elsif tok == "-o"
+    break if tok == "{0}" || tok == "--"
+
+    if tok == "-o" || tok == "+o"
+      enable = tok.start_with?("-")
       opt = tokens[i + 1]
-      has_pipefail = true if opt == "pipefail"
-      has_errexit = true if opt == "errexit"
+      pipefail = enable if opt == "pipefail"
+      errexit = enable if opt == "errexit"
       i += 2
       next
-    elsif tok.start_with?("-") && !tok.start_with?("--") && tok.length > 1
+    elsif (tok.start_with?("-") || tok.start_with?("+")) && !tok.start_with?("--") && tok.length > 1
+      enable = tok.start_with?("-")
       flags = tok[1..]
-      has_errexit = true if flags.include?("e")
-      if flags.end_with?("o")
-        opt = tokens[i + 1]
-        has_pipefail = true if opt == "pipefail"
-        has_errexit = true if opt == "errexit"
-        i += 2
-        next
+      j = 0
+      consumed_next = false
+      while j < flags.length
+        ch = flags[j]
+        if ch == "e"
+          errexit = enable
+        elsif ch == "o"
+          opt = if j + 1 < flags.length
+                  flags[(j + 1)..]
+                else
+                  consumed_next = true
+                  tokens[i + 1]
+                end
+          pipefail = enable if opt == "pipefail"
+          errexit = enable if opt == "errexit"
+          break
+        end
+        j += 1
       end
+      i += consumed_next ? 2 : 1
+      next
     end
     i += 1
   end
 
-  has_errexit && has_pipefail
+  errexit && pipefail
 end
 
-dir = ARGV[0] || ".github/workflows"
+dir = ARGV[0] || ".github"
 unless File.directory?(dir)
-  warn "ERROR: workflow directory not found: #{dir}"
+  warn "ERROR: GitHub config directory not found: #{dir}"
   exit 1
 end
 
-files = Dir.glob(File.join(dir, "*.{yml,yaml}")).sort
+files = Dir.glob(File.join(dir, "**", "*.{yml,yaml}")).sort
 if files.empty?
-  warn "ERROR: no workflow files found in #{dir}"
+  warn "ERROR: no YAML files found under #{dir}"
   exit 1
 end
 
 errors = []
+checked_workflows = 0
+checked_actions = 0
 
 files.each do |path|
   begin
@@ -72,44 +92,78 @@ files.each do |path|
   end
 
   unless doc.is_a?(Hash)
-    errors << "#{path}: workflow root must be a mapping"
+    errors << "#{path}: YAML root must be a mapping"
     next
   end
 
-  top_shell = doc.dig("defaults", "run", "shell")
-  unless valid_pipefail_shell?(top_shell)
-    errors << "#{path}: missing or non-pipefail top-level defaults.run.shell (got #{top_shell.inspect}; expected e.g. 'bash -eo pipefail {0}')"
-  end
+  is_workflow = path.split(File::SEPARATOR).include?("workflows") || doc.key?("jobs")
+  is_composite = doc.dig("runs", "using") == "composite"
 
-  jobs = doc["jobs"]
-  next unless jobs.is_a?(Hash)
-
-  jobs.each do |job_name, job|
-    next unless job.is_a?(Hash)
-
-    if job.dig("defaults", "run")&.key?("shell")
-      job_shell = job.dig("defaults", "run", "shell")
-      unless valid_pipefail_shell?(job_shell)
-        errors << "#{path}: jobs.#{job_name}.defaults.run.shell overrides shell without -e/-o pipefail (got #{job_shell.inspect})"
-      end
+  if is_workflow
+    checked_workflows += 1
+    top_shell = doc.dig("defaults", "run", "shell")
+    unless valid_pipefail_shell?(top_shell)
+      errors << "#{path}: missing or non-pipefail top-level defaults.run.shell (got #{top_shell.inspect}; expected e.g. 'bash -eo pipefail {0}')"
     end
 
-    steps = job["steps"]
-    next unless steps.is_a?(Array)
+    jobs = doc["jobs"]
+    if jobs.is_a?(Hash)
+      jobs.each do |job_name, job|
+        next unless job.is_a?(Hash)
 
-    steps.each_with_index do |step, idx|
-      next unless step.is_a?(Hash) && step.key?("shell")
-      step_shell = step["shell"]
-      unless valid_pipefail_shell?(step_shell)
-        label = step["name"] || step["id"] || "index #{idx}"
-        errors << "#{path}: jobs.#{job_name}.steps[#{label}].shell overrides shell without -e/-o pipefail (got #{step_shell.inspect})"
+        if job.dig("defaults", "run")&.key?("shell")
+          job_shell = job.dig("defaults", "run", "shell")
+          unless valid_pipefail_shell?(job_shell)
+            errors << "#{path}: jobs.#{job_name}.defaults.run.shell overrides shell without final -e/-o pipefail (got #{job_shell.inspect})"
+          end
+        end
+
+        steps = job["steps"]
+        next unless steps.is_a?(Array)
+
+        steps.each_with_index do |step, idx|
+          next unless step.is_a?(Hash) && step.key?("shell")
+          step_shell = step["shell"]
+          unless valid_pipefail_shell?(step_shell)
+            label = step["name"] || step["id"] || "index #{idx}"
+            errors << "#{path}: jobs.#{job_name}.steps[#{label}].shell overrides shell without final -e/-o pipefail (got #{step_shell.inspect})"
+          end
+        end
       end
+    end
+  end
+
+  if is_composite
+    checked_actions += 1
+    steps = doc.dig("runs", "steps")
+    if steps.is_a?(Array)
+      steps.each_with_index do |step, idx|
+        next unless step.is_a?(Hash)
+        next unless step.key?("run") || step.key?("shell")
+        step_shell = step["shell"]
+        unless valid_pipefail_shell?(step_shell)
+          label = step["name"] || step["id"] || "index #{idx}"
+          errors << "#{path}: runs.steps[#{label}].shell missing or lacks final -e/-o pipefail (got #{step_shell.inspect})"
+        end
+      end
+    end
+  end
+
+  if !is_workflow && !is_composite && doc.dig("defaults", "run")&.key?("shell")
+    top_shell = doc.dig("defaults", "run", "shell")
+    unless valid_pipefail_shell?(top_shell)
+      errors << "#{path}: defaults.run.shell lacks final -e/-o pipefail (got #{top_shell.inspect})"
     end
   end
 end
 
+if checked_workflows == 0 && checked_actions == 0
+  warn "ERROR: no workflows or composite actions found under #{dir}"
+  exit 1
+end
+
 if errors.empty?
-  puts "workflow-pipefail check: #{files.length} workflow(s) compliant in #{dir}"
+  puts "workflow-pipefail check: #{checked_workflows} workflow(s), #{checked_actions} composite action(s) compliant under #{dir}"
   exit 0
 else
   errors.each { |e| warn "FAIL: #{e}" }
