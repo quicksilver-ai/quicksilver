@@ -52,9 +52,10 @@ pub const WeightPlan = struct {
     pub fn fromSafetensors(file: anytype, name: []const u8) !WeightPlan {
         const m = file.getMeta(name) orelse return error.MissingTensor;
         if (m.ndim == 0) return error.InvalidShape;
+        const dt = m.dtype orelse return error.UnsupportedDType;
         const raw = file.getBytes(name) orelse return error.InvalidShape;
         const width = std.math.cast(usize, m.shape[m.ndim - 1]) orelse return error.InvalidShape;
-        return fromDTypeTag(@tagName(m.dtype), width, raw);
+        return fromDTypeTag(@tagName(dt), width, raw);
     }
 
     fn unpack(self: WeightPlan, row: usize, tmp: []f32) ![]f32 {

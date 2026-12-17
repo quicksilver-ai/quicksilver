@@ -338,6 +338,21 @@ pub fn build(b: *std.Build) void {
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
     test_step.dependOn(qdev_test_step);
 
+    const qf_containers_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickformats/src/containers_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+    });
+    const qf_containers_tests = b.addTest(.{
+        .name = "quickformats-containers-test",
+        .root_module = qf_containers_test_mod,
+    });
+    const qf_containers_test_step = b.step("quickformats-containers-test", "Run headless container and config parser tests for quickformats");
+    qf_containers_test_step.dependOn(&b.addRunArtifact(qf_containers_tests).step);
+    test_step.dependOn(qf_containers_test_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),

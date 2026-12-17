@@ -12,6 +12,7 @@
 //!   tensor view sub-slices the same page-aligned shard `MTLBuffer` in `WrapCache`.
 
 const std = @import("std");
+const qf = @import("quickformats");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
@@ -21,34 +22,55 @@ const Error = types.Error;
 const DType = types.DType;
 const Tensor = types.Tensor;
 
-pub const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_HEADER_BYTES: usize = qf.safetensors_meta.MAX_HEADER_BYTES;
 pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 pub const INDEX_FILENAME: []const u8 = "model.safetensors.index.json";
 pub const SINGLE_MODEL_FILENAME: []const u8 = "model.safetensors";
 
+/// Safetensors dtype tag owned by `quickformats` (including FP8 E4M3/E5M2 and F64,
+/// which have no exact `qs.DType`). `dtype` on `TensorMeta` is `null` for those tags
+/// so consumers never mistake FP8 bytes for `uint8` integers; callers that need the
+/// exact tag read `raw_dtype` or call `dtypeTagToDType(tag)`.
+pub const DTypeTag = qf.DTypeTag;
+
+/// Exact `qs.DType` view of a Safetensors dtype tag, or `null` for FP8/F64.
+pub fn dtypeTagToDType(tag: DTypeTag) ?DType {
+    return switch (tag) {
+        .bool_ => .bool_,
+        .uint8 => .uint8,
+        .uint16 => .uint16,
+        .uint32 => .uint32,
+        .uint64 => .uint64,
+        .int8 => .int8,
+        .int16 => .int16,
+        .int32 => .int32,
+        .int64 => .int64,
+        .float16 => .float16,
+        .float32 => .float32,
+        .bfloat16 => .bfloat16,
+        .f8_e4m3, .f8_e5m2, .float64 => null,
+    };
+}
+
 pub const TensorMeta = struct {
     name: []u8,
-    dtype: DType,
+    /// Quicksilver tensor dtype when the Safetensors tag has an exact `qs.DType`
+    /// equivalent. `null` for FP8 (`F8_E4M3`/`F8_E5M2`) and `F64`, where only
+    /// `raw_dtype` describes the stored bytes.
+    dtype: ?DType = null,
+    raw_dtype: DTypeTag,
     shape: [types.MAX_DIMS]i32 = @splat(0),
     ndim: u8 = 0,
     data_start: usize = 0,
     data_end: usize = 0,
 };
 
-fn parseDType(s: []const u8) Error!DType {
-    if (std.mem.eql(u8, s, "BF16")) return .bfloat16;
-    if (std.mem.eql(u8, s, "F32")) return .float32;
-    if (std.mem.eql(u8, s, "F16")) return .float16;
-    if (std.mem.eql(u8, s, "I32")) return .int32;
-    if (std.mem.eql(u8, s, "U32")) return .uint32;
-    if (std.mem.eql(u8, s, "I8")) return .int8;
-    if (std.mem.eql(u8, s, "U8")) return .uint8;
-    if (std.mem.eql(u8, s, "I16")) return .int16;
-    if (std.mem.eql(u8, s, "U16")) return .uint16;
-    if (std.mem.eql(u8, s, "I64")) return .int64;
-    if (std.mem.eql(u8, s, "U64")) return .uint64;
-    if (std.mem.eql(u8, s, "BOOL")) return .bool_;
-    return Error.InvalidDType;
+fn headerError(err: qf.safetensors_meta.Error) Error {
+    return switch (err) {
+        error.InvalidDType => Error.InvalidDType,
+        error.InvalidHeader, error.InvalidShape => Error.InvalidShape,
+        error.OutOfMemory => Error.OutOfMemory,
+    };
 }
 
 /// Validates that a shard filename from `model.safetensors.index.json` is a bare filename
@@ -136,30 +158,22 @@ pub const SafetensorsFile = struct {
     is_mmap: bool,
     data_base_offset: usize,
     entries: std.StringHashMapUnmanaged(TensorMeta) = .empty,
+    /// String key/value pairs from the Safetensors header `"__metadata__"` object.
+    metadata: std.StringHashMapUnmanaged([]u8) = .empty,
 
     /// Parse safetensors header directly from an already-mapped or in-memory byte slice.
+    /// Header JSON, dtype tags, and `__metadata__` validation are owned by
+    /// `quickformats.containers.safetensors_meta`; this function only copies the parsed
+    /// header into the transport/mmap form used by `SafetensorsFile`.
     pub fn parseBuffer(
         allocator: Allocator,
         buf: []align(std.heap.page_size_min) const u8,
         is_mmap: bool,
     ) Error!SafetensorsFile {
-        if (buf.len < 8) return Error.InvalidShape;
-        const header_len_u64 = std.mem.readInt(u64, buf[0..8], .little);
-        if (header_len_u64 == 0 or header_len_u64 > MAX_HEADER_BYTES) return Error.InvalidShape;
-        const header_len: usize = std.math.cast(usize, header_len_u64) orelse return Error.InvalidShape;
-        const data_base = std.math.add(usize, 8, header_len) catch return Error.InvalidShape;
-        if (data_base > buf.len) return Error.InvalidShape;
-        const payload_len = buf.len - data_base;
+        var header = qf.safetensors_meta.parseHeader(allocator, buf) catch |err| return headerError(err);
+        defer header.deinit();
 
-        const header_json = buf[8..data_base];
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, header_json, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return Error.OutOfMemory,
-            else => return Error.InvalidShape,
-        };
-        defer parsed.deinit();
-
-        if (parsed.value != .object) return Error.InvalidShape;
-
+        const data_base = std.math.cast(usize, header.data_base_offset) orelse return Error.InvalidShape;
         var self: SafetensorsFile = .{
             .allocator = allocator,
             .data = buf,
@@ -168,52 +182,31 @@ pub const SafetensorsFile = struct {
         };
         errdefer self.deinitEntriesOnly();
 
-        var it = parsed.value.object.iterator();
-        while (it.next()) |kv| {
-            const key = kv.key_ptr.*;
-            if (std.mem.eql(u8, key, "__metadata__")) continue;
-            if (kv.value_ptr.* != .object) return Error.InvalidShape;
-            if (self.entries.contains(key)) return Error.InvalidShape;
-            const obj = kv.value_ptr.object;
+        var mit = header.metadata.iterator();
+        while (mit.next()) |kv| {
+            const mkey = allocator.dupe(u8, kv.key_ptr.*) catch return Error.OutOfMemory;
+            errdefer allocator.free(mkey);
+            const mval = allocator.dupe(u8, kv.value_ptr.*) catch return Error.OutOfMemory;
+            errdefer allocator.free(mval);
+            self.metadata.put(allocator, mkey, mval) catch return Error.OutOfMemory;
+        }
 
-            const dt_val = obj.get("dtype") orelse return Error.InvalidDType;
-            if (dt_val != .string) return Error.InvalidDType;
-            const dt = try parseDType(dt_val.string);
-
-            const sh_val = obj.get("shape") orelse return Error.InvalidShape;
-            if (sh_val != .array) return Error.InvalidShape;
-            if (sh_val.array.items.len > types.MAX_DIMS) return Error.InvalidShape;
-
+        for (header.tensors) |t| {
+            if (t.shape.len > types.MAX_DIMS) return Error.InvalidShape;
             var meta: TensorMeta = .{
                 .name = undefined,
-                .dtype = dt,
-                .ndim = @intCast(sh_val.array.items.len),
+                .dtype = dtypeTagToDType(t.dtype),
+                .raw_dtype = t.dtype,
+                .ndim = @intCast(t.shape.len),
             };
-            var elem_count: usize = 1;
-            for (sh_val.array.items, 0..) |dim_v, i| {
-                if (dim_v != .integer or dim_v.integer < 0) return Error.InvalidShape;
-                const d_i32 = std.math.cast(i32, dim_v.integer) orelse return Error.InvalidShape;
-                meta.shape[i] = d_i32;
-                elem_count = std.math.mul(usize, elem_count, @intCast(d_i32)) catch return Error.InvalidShape;
+            for (t.shape, 0..) |dim, i| {
+                meta.shape[i] = std.math.cast(i32, dim) orelse return Error.InvalidShape;
             }
-
-            const off_val = obj.get("data_offsets") orelse return Error.InvalidShape;
-            if (off_val != .array or off_val.array.items.len != 2) return Error.InvalidShape;
-            const o0 = off_val.array.items[0];
-            const o1 = off_val.array.items[1];
-            if (o0 != .integer or o1 != .integer or o0.integer < 0 or o1.integer < o0.integer) return Error.InvalidShape;
-            const start = std.math.cast(usize, o0.integer) orelse return Error.InvalidShape;
-            const end = std.math.cast(usize, o1.integer) orelse return Error.InvalidShape;
-            if (end > payload_len) return Error.InvalidShape;
-
-            const expected_bytes = std.math.mul(usize, elem_count, dt.byteSize()) catch return Error.InvalidShape;
-            if (end - start != expected_bytes) return Error.InvalidShape;
-
-            meta.data_start = start;
-            meta.data_end = end;
-            meta.name = allocator.dupe(u8, key) catch return Error.OutOfMemory;
+            meta.data_start = std.math.cast(usize, t.data_start) orelse return Error.InvalidShape;
+            meta.data_end = std.math.cast(usize, t.data_end) orelse return Error.InvalidShape;
+            meta.name = allocator.dupe(u8, t.name) catch return Error.OutOfMemory;
             errdefer allocator.free(meta.name);
-
+            if (self.entries.contains(meta.name)) return Error.InvalidShape;
             self.entries.put(allocator, meta.name, meta) catch return Error.OutOfMemory;
         }
         return self;
@@ -269,6 +262,13 @@ pub const SafetensorsFile = struct {
         while (it.next()) |m| self.allocator.free(m.name);
         self.entries.deinit(self.allocator);
         self.entries = .empty;
+        var mit = self.metadata.iterator();
+        while (mit.next()) |kv| {
+            self.allocator.free(kv.key_ptr.*);
+            self.allocator.free(kv.value_ptr.*);
+        }
+        self.metadata.deinit(self.allocator);
+        self.metadata = .empty;
     }
 
     /// Evict any `WrapCache` entries referencing this mapping (when `wraps != null`) and `munmap`.
@@ -298,6 +298,10 @@ pub const SafetensorsFile = struct {
         return self.entries.get(name);
     }
 
+    pub fn getMetadata(self: *const SafetensorsFile, key: []const u8) ?[]const u8 {
+        return self.metadata.get(key);
+    }
+
     pub fn getBytes(self: *const SafetensorsFile, name: []const u8) ?[]const u8 {
         const m = self.entries.get(name) orelse return null;
         const s = self.data_base_offset + m.data_start;
@@ -315,11 +319,12 @@ pub const SafetensorsFile = struct {
         name: []const u8,
     ) Error!Tensor {
         const m = self.entries.get(name) orelse return Error.FunctionNotFound;
+        const dt = m.dtype orelse return Error.UnsupportedDType;
         const abs_start = self.data_base_offset + m.data_start;
         const abs_end = self.data_base_offset + m.data_end;
         const raw_bytes = self.data[abs_start..abs_end];
         if (raw_bytes.len == 0) {
-            return Tensor.initContiguous(null, 0, null, m.shape[0..m.ndim], m.dtype);
+            return Tensor.initContiguous(null, 0, null, m.shape[0..m.ndim], dt);
         }
 
         const chunk_limit = shardChunkLimit(dev);
@@ -334,12 +339,12 @@ pub const SafetensorsFile = struct {
                 view.byte_offset + (abs_start - chunk_start),
                 @ptrCast(@constCast(raw_bytes.ptr)),
                 m.shape[0..m.ndim],
-                m.dtype,
+                dt,
             );
         }
 
         // Fallback for a tensor straddling a `max_buffer_bytes` chunk boundary.
-        return wraps.wrapTensor(dev, @ptrCast(raw_bytes.ptr), m.shape[0..m.ndim], m.dtype);
+        return wraps.wrapTensor(dev, @ptrCast(raw_bytes.ptr), m.shape[0..m.ndim], dt);
     }
 
     /// Alias for `wrapTensor` (preserved for existing callers).
@@ -723,6 +728,20 @@ pub const ShardedSafetensors = struct {
     pub fn getMeta(self: *const ShardedSafetensors, name: []const u8) ?TensorMeta {
         const e = self.index.get(name) orelse return null;
         return e.meta;
+    }
+
+    /// Returns metadata from a specific shard (shards are kept in sorted shard-name order).
+    pub fn shardMetadata(self: *const ShardedSafetensors, shard_idx: usize, key: []const u8) ?[]const u8 {
+        if (shard_idx >= self.shards.len) return null;
+        return self.shards[shard_idx].getMetadata(key);
+    }
+
+    /// Returns the first shard metadata value matching `key`.
+    pub fn getMetadata(self: *const ShardedSafetensors, key: []const u8) ?[]const u8 {
+        for (self.shards) |*sf| {
+            if (sf.getMetadata(key)) |value| return value;
+        }
+        return null;
     }
 
     /// Returns the raw byte slice for `name` directly inside its page-aligned `mmap` shard.

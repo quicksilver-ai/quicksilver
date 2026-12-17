@@ -486,6 +486,71 @@ test "weights: SafetensorsFile.parseBuffer valid BF16/F32 and malformed bounds r
         qs.Error.InvalidShape,
         qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. 8 + bad_hdr.len + 8], false),
     );
+
+    // `__metadata__` string entries are retained and exposed.
+    try std.testing.expectEqualStrings("pt", sf.getMetadata("format").?);
+    try std.testing.expect(sf.getMetadata("missing") == null);
+}
+
+test "weights: Safetensors __metadata__ validation and F8_E4M3/F8_E5M2/F64 dtypes" {
+    const alloc = std.testing.allocator;
+    const hdr =
+        \\{"__metadata__":{"format":"pt","quant":"hint8"},"a":{"dtype":"F8_E4M3","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"F8_E5M2","shape":[1,2],"data_offsets":[2,4]},"c":{"dtype":"F64","shape":[1],"data_offsets":[4,12]}}
+    ;
+    const buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 8 + hdr.len + 12);
+    defer alloc.free(buf);
+    std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+    @memcpy(buf[8 .. 8 + hdr.len], hdr);
+    @memset(buf[8 + hdr.len ..], 0);
+
+    var sf = try qs.weights.SafetensorsFile.parseBuffer(alloc, buf, false);
+    defer sf.deinit(null);
+    try std.testing.expectEqual(@as(usize, 3), sf.tensorCount());
+    try std.testing.expectEqualStrings("pt", sf.getMetadata("format").?);
+    try std.testing.expectEqualStrings("hint8", sf.getMetadata("quant").?);
+
+    // FP8 and F64 have no exact qs.DType: `dtype` is null so consumers never
+    // silently treat them as uint8/uint64; `raw_dtype` is the truth.
+    const a = sf.getMeta("a").?;
+    try std.testing.expect(a.dtype == null);
+    try std.testing.expectEqual(qs.weights.DTypeTag.f8_e4m3, a.raw_dtype);
+    try std.testing.expect(a.raw_dtype.isFp8());
+    try std.testing.expect(qs.weights.dtypeTagToDType(a.raw_dtype) == null);
+    try std.testing.expectEqual(@as(usize, 1), a.raw_dtype.byteSize());
+    try std.testing.expectEqual(@as(usize, 2), sf.getBytes("a").?.len);
+
+    const b = sf.getMeta("b").?;
+    try std.testing.expect(b.dtype == null);
+    try std.testing.expectEqual(qs.weights.DTypeTag.f8_e5m2, b.raw_dtype);
+    try std.testing.expect(qs.weights.dtypeTagToDType(b.raw_dtype) == null);
+    try std.testing.expectEqual(@as(usize, 2), sf.getBytes("b").?.len);
+
+    const c = sf.getMeta("c").?;
+    try std.testing.expect(c.dtype == null);
+    try std.testing.expectEqual(qs.weights.DTypeTag.float64, c.raw_dtype);
+    try std.testing.expect(qs.weights.dtypeTagToDType(c.raw_dtype) == null);
+    try std.testing.expectEqual(@as(usize, 8), sf.getBytes("c").?.len);
+
+    // F8 payload length must match one byte per element (not 4 like F32).
+    const bad_f8 = "{\"w\":{\"dtype\":\"F8_E4M3\",\"shape\":[2],\"data_offsets\":[0,4]}}";
+    const buf2 = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 8 + bad_f8.len + 8);
+    defer alloc.free(buf2);
+    std.mem.writeInt(u64, buf2[0..8], bad_f8.len, .little);
+    @memcpy(buf2[8 .. 8 + bad_f8.len], bad_f8);
+    @memset(buf2[8 + bad_f8.len ..], 0);
+    try std.testing.expectError(qs.Error.InvalidShape, qs.weights.SafetensorsFile.parseBuffer(alloc, buf2, false));
+
+    // Non-object `__metadata__` and non-string metadata values are rejected.
+    const bad_meta_1 = "{\"__metadata__\":[\"x\"],\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+    const bad_meta_2 = "{\"__metadata__\":{\"k\":1},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+    for ([_][]const u8{ bad_meta_1, bad_meta_2 }) |text| {
+        const b3 = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 8 + text.len + 1);
+        defer alloc.free(b3);
+        std.mem.writeInt(u64, b3[0..8], text.len, .little);
+        @memcpy(b3[8 .. 8 + text.len], text);
+        b3[8 + text.len] = 0;
+        try std.testing.expectError(qs.Error.InvalidShape, qs.weights.SafetensorsFile.parseBuffer(alloc, b3, false));
+    }
 }
 
 test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration" {

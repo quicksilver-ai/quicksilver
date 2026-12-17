@@ -212,3 +212,26 @@ test "quickquant.decode_integration: WeightPlan.fromSafetensors via quicksilver 
     try std.testing.expectEqualSlices(u16, &.{ 0x3f80, 0x4000 }, &out);
     try std.testing.expectError(error.AmbiguousFormat, qq.WeightPlan.fromSafetensors(&sf, "codes"));
 }
+
+test "quickquant.converter: FP8 and F64 Safetensors tensors are rejected, never treated as integers" {
+    const a = std.testing.allocator;
+    var sw = qq.SafetensorsWriter.init(a);
+    defer sw.deinit();
+    try sw.addTensor("fp8.weight", "F8_E4M3", &.{ 2, 2 }, &.{ 0x38, 0x40, 0x3c, 0x44 });
+    try sw.addTensor("f64.weight", "F64", &.{1}, &.{ 0, 0, 0, 0, 0, 0, 0xf0, 0x3f });
+    const bytes = try sw.toBytes(a);
+    defer a.free(bytes);
+    const aligned = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), bytes.len);
+    defer a.free(aligned);
+    @memcpy(aligned, bytes);
+    var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
+    defer sf.deinit(null);
+    try std.testing.expect(sf.getMeta("fp8.weight").?.dtype == null);
+    try std.testing.expect(sf.getMeta("f64.weight").?.dtype == null);
+
+    try std.testing.expectError(error.UnsupportedDType, qq.WeightPlan.fromSafetensors(&sf, "fp8.weight"));
+    try std.testing.expectError(error.UnsupportedDType, qq.WeightPlan.fromSafetensors(&sf, "f64.weight"));
+    try std.testing.expectError(error.UnsupportedDType, qq.converter.convertSafetensorsToGgufBytes(a, &sf, .gguf_q4_k, "demo"));
+    try std.testing.expectError(error.UnsupportedDType, qq.converter.convertSafetensorsBytes(a, &sf, null, null));
+    try std.testing.expectError(error.UnsupportedDType, qq.converter.buildRecipePlan(a, &sf, qq.builtinRecipe("hint4l-rp").?));
+}
