@@ -1210,20 +1210,9 @@ pub fn installDepWithOptions(
         try runParanoidScan(allocator, install_rel, dep.name);
     }
 
-    // Mandatory License Compliance & Attribution check — runs UNCONDITIONALLY on EVERY package
-    // (native Quicksilver, adapted third-party, monorepo subdirs, direct, transitive, and post-patch) BEFORE any build!
-    const resolved_license = try runLicenseCheck(
-        allocator,
-        io,
-        install_rel,
-        dep.name,
-        dep.kind,
-        options.license_policy,
-    );
-    errdefer if (resolved_license) |rl| allocator.free(rl);
-
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
-    // Runs AFTER paranoid security scan, license compliance check, and pre-build SHA-256 verification!
+    // Runs AFTER paranoid security scan and pre-build SHA-256 verification; the mandatory license
+    // compliance check runs on the post-adapter tree below, BEFORE any build!
     var loaded_recipe_overlay: ?adapter.AdapterOverlay = null;
     defer if (loaded_recipe_overlay) |*ov| ov.deinit(allocator);
     const overlay_ptr: ?*const adapter.AdapterOverlay = if (dep.adapter_overlay) |*ov|
@@ -1315,6 +1304,21 @@ pub fn installDepWithOptions(
     }
 
     if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
+
+    // Mandatory License Compliance & Attribution check — runs UNCONDITIONALLY on the post-adapter
+    // tree of EVERY package (native Quicksilver, adapted third-party with its copied shim and
+    // synthesized `.quickpack-adapted.yaml`, monorepo subdirs, direct, transitive, and post-patch)
+    // BEFORE any build! The decision is persisted as `license:` in `quickpack.lock`.
+    const resolved_license = try runLicenseCheck(
+        allocator,
+        io,
+        install_rel,
+        dep.name,
+        dep.kind,
+        options.license_policy,
+    );
+    errdefer if (resolved_license) |rl| allocator.free(rl);
+
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
     const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
     const ran_build = effective_build != null and options.run_builds;
