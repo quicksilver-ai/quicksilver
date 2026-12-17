@@ -238,6 +238,46 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_cpu.step);
     b.step("qs-test", "Run Quicksilver headless tests").dependOn(&run_cpu.step);
 
+    const registry_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+    const registry_tests = b.addTest(.{
+        .name = "registry-lifecycle-test",
+        .filters = filters,
+        .root_module = registry_test_mod,
+    });
+    const run_registry = b.addRunArtifact(registry_tests);
+    test_step.dependOn(&run_registry.step);
+    b.step("registry-test", "Run Registry lifecycle & backend write-once tests").dependOn(&run_registry.step);
+
+    const qs_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+    });
+    attachMetal(b, qs_tsan_mod, target);
+    attachPrecompiledMetallibs(b, qs_tsan_mod, b.path(""), target, optimize, false);
+    const registry_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_tsan_mod }},
+    });
+    const registry_tsan_tests = b.addTest(.{
+        .name = "registry-lifecycle-tsan-test",
+        .filters = filters,
+        .root_module = registry_tsan_mod,
+    });
+    b.step("registry-tsan-test", "Run Registry lifecycle tests under ThreadSanitizer").dependOn(&b.addRunArtifact(registry_tsan_tests).step);
+
     const qd_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/tests.zig"),
         .target = target,

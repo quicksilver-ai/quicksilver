@@ -639,6 +639,9 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     const idx = @intFromEnum(kind);
+    if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire) != null) {
+        return Error.AlreadyLoaded;
+    }
     @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
     g_registered_vtables[idx] = &g_dyn_vtables[idx];
     // Keep handle resident for the lifetime of the process (GPUs may hold async callbacks/strings).

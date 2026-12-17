@@ -32,6 +32,13 @@ pub const Error = error{
     PluginLoadFailed,
     PluginAbiMismatch,
     PluginOpFailed,
+    Frozen,
+    NotFrozen,
+    Busy,
+    Closed,
+    WrongRegistry,
+    AlreadyLoaded,
+    AlreadyReleased,
     OutOfMemory,
 };
 

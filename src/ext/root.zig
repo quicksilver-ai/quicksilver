@@ -33,7 +33,9 @@ pub const KvPool = kv_pool.KvPool;
 pub const KvPoolConfig = kv_pool.KvPoolConfig;
 pub const DoubleBufferedScheduler = scheduler.DoubleBufferedScheduler;
 
+pub const Registry = plugin_registry.Registry;
 pub const PluginRegistry = plugin_registry.PluginRegistry;
+pub const RegistryPhase = plugin_registry.Phase;
 pub const QsTensorView = plugin_registry.QsTensorView;
 pub const QsPluginInfo = plugin_registry.QsPluginInfo;
 pub const QsOpDesc = plugin_registry.QsOpDesc;
@@ -48,7 +50,6 @@ pub const QS_BACKEND_MASK_ALL = plugin_registry.QS_BACKEND_MASK_ALL;
 pub const QS_OP_FLAG_DETERMINISTIC = plugin_registry.QS_OP_FLAG_DETERMINISTIC;
 pub const QS_OP_FLAG_INPLACE = plugin_registry.QS_OP_FLAG_INPLACE;
 pub const QS_OP_FLAG_REPLAYABLE = plugin_registry.QS_OP_FLAG_REPLAYABLE;
-pub const QS_OP_FLAG_ALLOW_OVERRIDE = plugin_registry.QS_OP_FLAG_ALLOW_OVERRIDE;
 pub const initSymbolForBackend = plugin_registry.initSymbolForBackend;
 pub const shutdownSymbolForBackend = plugin_registry.shutdownSymbolForBackend;
 pub const initSymbolForEndpoint = plugin_registry.initSymbolForEndpoint;
@@ -57,6 +58,7 @@ pub const resolveEndpointCandidates = plugin_registry.resolveEndpointCandidates;
 pub const freeEndpointCandidates = plugin_registry.freeEndpointCandidates;
 pub const globalRegistry = plugin_registry.globalRegistry;
 pub const shutdownGlobalRegistry = plugin_registry.shutdownGlobalRegistry;
+pub const lastRegistryError = plugin_registry.lastRegistryError;
 
 pub const BackendKind = backend.BackendKind;
 pub const MatrixAccel = backend.MatrixAccel;
