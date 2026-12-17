@@ -18,7 +18,6 @@
 #include <string.h>
 
 static _Thread_local char g_qs_err[1024];
-static _Thread_local uint64_t g_qs_err_seq = 0;
 
 static void set_err(const char* msg) {
     if (msg == NULL) {
@@ -26,7 +25,6 @@ static void set_err(const char* msg) {
         return;
     }
     snprintf(g_qs_err, sizeof(g_qs_err), "%s", msg);
-    ++g_qs_err_seq;
 }
 
 static void set_err_ns(const char* prefix, NSError* err) {
@@ -35,7 +33,6 @@ static void set_err_ns(const char* prefix, NSError* err) {
     } else {
         snprintf(g_qs_err, sizeof(g_qs_err), "%s", prefix);
     }
-    ++g_qs_err_seq;
 }
 
 static MTLLanguageVersion detect_metal_version(void) {
@@ -53,10 +50,6 @@ static MTLLanguageVersion detect_metal_version(void) {
 
 QS_HIDDEN const char* qs_metal_last_error(void) {
     return g_qs_err;
-}
-
-QS_HIDDEN uint64_t qs_metal_error_seq(void) {
-    return g_qs_err_seq;
 }
 
 QS_HIDDEN void* qs_device_default(void) {

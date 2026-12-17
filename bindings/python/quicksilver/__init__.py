@@ -124,11 +124,12 @@ def init_backend(kind: BackendKind | int) -> None:
 
 
 def shutdown() -> None:
-    """Tear down the active runtime backend and shut down the global plugin registry.
+    """Close the global custom-op registry first, then tear down the active runtime backend.
 
     Holds ``PluginRegistry._ops_lock`` across the native call and dict clear so a concurrent
     ``register_op`` is serialized against shutdown (P19). Raises ``QuicksilverError`` while
-    readers (for example a live ``invoke_op`` callback) are active without clearing the dict.
+    readers (for example a live ``invoke_op`` callback) are active, leaving both the frozen
+    registry and the active runtime untouched without clearing the dict.
     Once shutdown succeeds, the global registry remains permanently closed for the rest of
     the process lifetime; subsequent registry calls and repeated ``shutdown()`` raise
     ``QuicksilverError``.
@@ -269,112 +270,10 @@ class ReplayGraph:
 
 
 class PluginRegistry:
-    """Interface to the global Quicksilver dynamic plugin and custom-op registry."""
+    """Interface to the global Quicksilver custom-op registry."""
 
     _ops_lock: threading.Lock = threading.Lock()
     _registered_ops: dict[bytes, OpDesc] = {}
-
-    @classmethod
-    def load_plugin(cls, path: str | os.PathLike[str]) -> None:
-        """Load a dynamic plugin shared library (``.dylib`` / ``.so``)."""
-        rc = int(get_lib().qs_ext_load_plugin(_encode_path(path)))
-        if rc != 0:
-            detail = last_error()
-            suffix = f": {detail}" if detail else ""
-            raise QuicksilverError(f"Failed to load plugin {str(path)!r} (rc={rc}){suffix}")
-
-    @classmethod
-    def load_plugin_entrypoint(
-        cls,
-        path: str | os.PathLike[str],
-        init_symbol: str,
-        shutdown_symbol: str | None = None,
-    ) -> None:
-        """Load a dynamic plugin using an explicit init symbol (and optional shutdown symbol)."""
-        shut_c = shutdown_symbol.encode("utf-8") if shutdown_symbol is not None else None
-        rc = int(
-            get_lib().qs_ext_load_plugin_entrypoint(
-                _encode_path(path),
-                init_symbol.encode("utf-8"),
-                shut_c,
-            )
-        )
-        if rc != 0:
-            detail = last_error()
-            suffix = f": {detail}" if detail else ""
-            raise QuicksilverError(
-                f"Failed to load plugin {str(path)!r} via entrypoint {init_symbol!r} (rc={rc}){suffix}"
-            )
-
-    @classmethod
-    def load_plugin_for_backend(
-        cls,
-        path: str | os.PathLike[str],
-        kind: BackendKind | int,
-    ) -> None:
-        """Load a dynamic plugin trying ``qs_plugin_init_<backend>``, falling back to ``qs_plugin_init``."""
-        rc = int(get_lib().qs_ext_load_plugin_for_backend(_encode_path(path), int(kind)))
-        if rc != 0:
-            detail = last_error()
-            suffix = f": {detail}" if detail else ""
-            raise QuicksilverError(
-                f"Failed to load plugin {str(path)!r} for backend {kind!r} (rc={rc}){suffix}"
-            )
-
-    @classmethod
-    def load_plugin_for_endpoint(
-        cls,
-        path: str | os.PathLike[str],
-        endpoint: str,
-    ) -> None:
-        """Load a dynamic plugin using hierarchical endpoint resolution (e.g. ``rdna4-gfx1201``)."""
-        rc = int(
-            get_lib().qs_ext_load_plugin_for_endpoint(
-                _encode_path(path),
-                endpoint.encode("utf-8"),
-            )
-        )
-        if rc != 0:
-            detail = last_error()
-            suffix = f": {detail}" if detail else ""
-            raise QuicksilverError(
-                f"Failed to load plugin {str(path)!r} for endpoint {endpoint!r} (rc={rc}){suffix}"
-            )
-
-    @classmethod
-    def load_plugins_dir(cls, dir_path: str | os.PathLike[str]) -> int:
-        """Load all plugins from a directory and return the count loaded."""
-        loaded = ctypes.c_size_t(0)
-        rc = int(
-            get_lib().qs_ext_load_plugins_dir(
-                _encode_path(dir_path), ctypes.byref(loaded)
-            )
-        )
-        if rc != 0:
-            detail = last_error()
-            suffix = f": {detail}" if detail else ""
-            raise QuicksilverError(
-                f"Failed to load plugins from {str(dir_path)!r} (rc={rc}){suffix}"
-            )
-        return int(loaded.value)
-
-    @classmethod
-    def load_plugins_env(cls) -> int:
-        """Load plugins from ``QUICKSILVER_PLUGIN_PATH`` and return the count loaded."""
-        loaded = ctypes.c_size_t(0)
-        rc = int(get_lib().qs_ext_load_plugins_env(ctypes.byref(loaded)))
-        if rc != 0:
-            detail = last_error()
-            suffix = f": {detail}" if detail else ""
-            raise QuicksilverError(
-                f"Failed to load plugins from QUICKSILVER_PLUGIN_PATH (rc={rc}){suffix}"
-            )
-        return int(loaded.value)
-
-    @classmethod
-    def plugin_count(cls) -> int:
-        """Return the number of currently loaded dynamic plugins."""
-        return int(get_lib().qs_ext_plugin_count())
 
     @classmethod
     def op_count(cls) -> int:

@@ -38,52 +38,27 @@ final class QuicksilverTests: XCTestCase {
     }
 
     func testPluginRegistryQueriesAndErrors() throws {
-        XCTAssertEqual(PluginRegistry.pluginCount, 0)
         XCTAssertEqual(PluginRegistry.opCount, 0)
         XCTAssertEqual(try PluginRegistry.listOps(), [])
         XCTAssertFalse(PluginRegistry.hasOp("swift.test.missing"))
-
-        XCTAssertThrowsError(try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib"))
-        XCTAssertThrowsError(
-            try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib", entrypoint: "qs_plugin_init_rdna4")
-        )
-        XCTAssertThrowsError(
-            try PluginRegistry.loadPlugin(
-                at: "/nonexistent/plugin.dylib",
-                entrypoint: "qs_plugin_init_metal",
-                shutdownSymbol: "qs_plugin_shutdown_metal"
-            )
-        )
-        XCTAssertThrowsError(
-            try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib", for: .rdna4HSA)
-        )
-        XCTAssertThrowsError(
-            try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib", endpoint: "rdna4-gfx1201")
-        )
-        XCTAssertThrowsError(
-            try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib", endpoint: "../invalid")
-        )
         XCTAssertThrowsError(try QuicksilverRuntime.loadBackend(at: "/nonexistent/backend.dylib"))
-        XCTAssertThrowsError(try PluginRegistry.loadPlugins(inDirectory: "/nonexistent/plugin-dir"))
     }
 
+    /// NOTE: Must run last in serial XCTest execution (do not run with `swift test --parallel` or
+    /// randomized test ordering) because `QuicksilverRuntime.shutdown()` permanently closes the
+    /// process-wide global registry for the rest of the process lifetime (rev 4 addendum 7b).
     func testZ_PluginRegistryFreezeAndPermanentShutdown() throws {
         XCTAssertEqual(PluginRegistry.opCount, 0)
         try PluginRegistry.freeze()
         // Freezing again is a no-op success.
         try PluginRegistry.freeze()
-        XCTAssertEqual(PluginRegistry.pluginCount, 0)
         XCTAssertEqual(try PluginRegistry.listOps(), [])
-        // After freeze, loading plugins is refused.
-        XCTAssertThrowsError(try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib"))
-        XCTAssertThrowsError(try PluginRegistry.loadPlugins(inDirectory: "/nonexistent/plugin-dir"))
 
         // Shutdown leaves the global registry permanently closed for the rest of the process (7b).
         try QuicksilverRuntime.shutdown()
         XCTAssertThrowsError(try QuicksilverRuntime.shutdown())
         XCTAssertThrowsError(try PluginRegistry.freeze())
         XCTAssertThrowsError(try PluginRegistry.listOps())
-        XCTAssertThrowsError(try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib"))
         XCTAssertFalse(PluginRegistry.hasOp("swift.test.missing"))
     }
 }

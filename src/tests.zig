@@ -308,8 +308,8 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     };
 
     const compositeOp = struct {
-        fn invoke(ctx: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
-            const host = ctx.host orelse return -1;
+        fn invoke(ctx: *ext.QsOpContext, ud: ?*anyopaque) callconv(.c) c_int {
+            const target: *ext.Registry = @ptrCast(@alignCast(ud orelse return -1));
             var sub_in: [1]ext.QsTensorView = .{.{}};
             var sub_out: [1]ext.QsTensorView = .{.{}};
             var sub_ctx = ctx.*;
@@ -317,7 +317,8 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
             sub_ctx.num_inputs = 1;
             sub_ctx.outputs = &sub_out;
             sub_ctx.num_outputs = 1;
-            return host.invoke_op(host.registry, "acme.add_one", &sub_ctx);
+            target.invokeOp("acme.add_one", &sub_ctx) catch return -1;
+            return 0;
         }
     };
 
@@ -356,6 +357,7 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
         .max_inputs = 4,
         .num_outputs = 1,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .userdata = @ptrCast(reg),
         .invoke = &compositeOp.invoke,
     });
     const noopOp = struct {
@@ -481,90 +483,6 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     // Shutdown runs each distinct (deinit fn, userdata) once.
     try reg.shutdown();
     try std.testing.expectEqual(@as(usize, 1), st.deinit_calls);
-}
-
-test "ext.plugin_registry: per-backend and hierarchical endpoint symbol resolution" {
-    const ext = qs.ext;
-    const allocator = std.testing.allocator;
-
-    try std.testing.expectEqualStrings("qs_plugin_init_metal", ext.initSymbolForBackend(.metal));
-    try std.testing.expectEqualStrings("qs_plugin_init_cuda", ext.initSymbolForBackend(.cuda));
-    try std.testing.expectEqualStrings("qs_plugin_init_hip", ext.initSymbolForBackend(.hip));
-    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", ext.initSymbolForBackend(.rdna4_hsa));
-
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_metal", ext.shutdownSymbolForBackend(.metal));
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_cuda", ext.shutdownSymbolForBackend(.cuda));
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_hip", ext.shutdownSymbolForBackend(.hip));
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4", ext.shutdownSymbolForBackend(.rdna4_hsa));
-
-    const cpu_init = try ext.initSymbolForEndpoint(allocator, "cpu");
-    defer allocator.free(cpu_init);
-    try std.testing.expectEqualStrings("qs_plugin_init_cpu", cpu_init);
-
-    const nax_init = try ext.initSymbolForEndpoint(allocator, "metal-nax");
-    defer allocator.free(nax_init);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal_nax", nax_init);
-
-    const nax_shut = try ext.shutdownSymbolForEndpoint(allocator, "metal-nax");
-    defer allocator.free(nax_shut);
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_metal_nax", nax_shut);
-
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, ""));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "Metal-NAX"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "-metal"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "metal-"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "metal--nax"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "rdna4_-gfx1201"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "metal/nax"));
-
-    // Hierarchical fallback chain: rdna4-gfx1201 -> rdna4 -> default
-    const cands = try ext.resolveEndpointCandidates(allocator, "rdna4-gfx1201");
-    defer ext.freeEndpointCandidates(allocator, cands);
-    try std.testing.expectEqual(@as(usize, 3), cands.len);
-    try std.testing.expectEqualStrings("rdna4-gfx1201", cands[0].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init_rdna4_gfx1201", cands[0].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4_gfx1201", cands[0].shutdown_symbol);
-    try std.testing.expectEqualStrings("rdna4", cands[1].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", cands[1].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4", cands[1].shutdown_symbol);
-    try std.testing.expectEqualStrings("default", cands[2].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init", cands[2].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_shutdown", cands[2].shutdown_symbol);
-
-    // Single-level endpoint: metal -> default
-    const m_cands = try ext.resolveEndpointCandidates(allocator, "metal");
-    defer ext.freeEndpointCandidates(allocator, m_cands);
-    try std.testing.expectEqual(@as(usize, 2), m_cands.len);
-    try std.testing.expectEqualStrings("metal", m_cands[0].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal", m_cands[0].init_symbol);
-    try std.testing.expectEqualStrings("default", m_cands[1].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init", m_cands[1].init_symbol);
-
-    // 3-level hierarchy: metal-apple10-nax -> metal-apple10 -> metal -> default
-    const deep = try ext.resolveEndpointCandidates(allocator, "metal-apple10-nax");
-    defer ext.freeEndpointCandidates(allocator, deep);
-    try std.testing.expectEqual(@as(usize, 4), deep.len);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal_apple10_nax", deep[0].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal_apple10", deep[1].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal", deep[2].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_init", deep[3].init_symbol);
-
-    // Headless loader guard paths (invalid args / nonexistent library).
-    const reg = try ext.Registry.create(allocator);
-    defer {
-        reg.shutdown() catch unreachable;
-        reg.deinit();
-    }
-    var inspect_buf: [64]u8 = undefined;
-    try std.testing.expectEqual(@as(?[]const u8, null), reg.pluginEndpoint(0, &inspect_buf));
-    try std.testing.expectEqual(@as(?[]const u8, null), reg.pluginEntrySymbol(0, &inspect_buf));
-
-    try std.testing.expectError(qs.Error.InvalidShape, reg.loadPluginWithEntrypoint("/nonexistent.dylib", "", null));
-    try std.testing.expectError(qs.Error.InvalidShape, reg.loadPluginWithEntrypoint("/nonexistent.dylib", "qs_plugin_init", ""));
-    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadPluginWithEntrypoint("/nonexistent/qs_missing.dylib", "qs_plugin_init_rdna4", null));
-    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadPluginForBackend("/nonexistent/qs_missing.dylib", .rdna4_hsa));
-    try std.testing.expectError(qs.Error.InvalidShape, reg.loadPluginForEndpoint("/nonexistent/qs_missing.dylib", "INVALID!"));
-    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadPluginForEndpoint("/nonexistent/qs_missing.dylib", "rdna4-gfx1201"));
 }
 
 test "mlx_compat: exact mlx-c enum values and optional struct ABI layout" {

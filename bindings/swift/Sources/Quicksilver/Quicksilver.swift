@@ -80,8 +80,9 @@ public enum QuicksilverRuntime {
         }
     }
 
-    /// Shut down the active backend, then shut down the global plugin registry.
-    /// Throws while readers (for example a live op invocation) are still using the registry.
+    /// Close the global custom-op registry first, then shut down the active backend runtime.
+    /// Throws while readers (for example a live op invocation) are still using the registry,
+    /// leaving both the frozen registry and the active runtime untouched.
     /// Once shutdown succeeds, the global registry remains permanently closed for the rest
     /// of the process lifetime; subsequent registry calls and repeated `shutdown()` throw.
     public static func shutdown() throws {
@@ -212,99 +213,14 @@ public final class ReplayGraph {
     }
 }
 
-/// Interface to the global Quicksilver dynamic plugin and custom-op registry.
+/// Interface to the global Quicksilver custom-op registry.
 public enum PluginRegistry {
-    /// Load a dynamic plugin shared library (`.dylib` / `.so`).
-    public static func loadPlugin(at path: String) throws {
-        let rc = path.withCString { qs_ext_load_plugin($0) }
-        guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(path: path, message: QuicksilverRuntime.lastError)
-        }
-    }
-
-    /// Load a dynamic plugin shared library using an explicit init symbol (and optional shutdown symbol).
-    public static func loadPlugin(
-        at path: String,
-        entrypoint initSymbol: String,
-        shutdownSymbol: String? = nil
-    ) throws {
-        let rc: Int32 = path.withCString { pathC in
-            initSymbol.withCString { initC in
-                if let shutdownSymbol {
-                    return shutdownSymbol.withCString { shutC in
-                        qs_ext_load_plugin_entrypoint(pathC, initC, shutC)
-                    }
-                } else {
-                    return qs_ext_load_plugin_entrypoint(pathC, initC, nil)
-                }
-            }
-        }
-        guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(path: path, message: QuicksilverRuntime.lastError)
-        }
-    }
-
-    /// Load a dynamic plugin trying `qs_plugin_init_<backend>` (`metal`, `cuda`, `hip`, `rdna4`),
-    /// falling back to `qs_plugin_init`.
-    public static func loadPlugin(at path: String, for backend: BackendKind) throws {
-        let rc = path.withCString { qs_ext_load_plugin_for_backend($0, backend.rawValue) }
-        guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(path: path, message: QuicksilverRuntime.lastError)
-        }
-    }
-
-    /// Load a dynamic plugin using hierarchical endpoint resolution
-    /// (e.g. `"rdna4-gfx1201"` -> `qs_plugin_init_rdna4_gfx1201` -> `qs_plugin_init_rdna4` -> `qs_plugin_init`).
-    public static func loadPlugin(at path: String, endpoint: String) throws {
-        let rc = path.withCString { pathC in
-            endpoint.withCString { epC in
-                qs_ext_load_plugin_for_endpoint(pathC, epC)
-            }
-        }
-        guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(path: path, message: QuicksilverRuntime.lastError)
-        }
-    }
-
     /// Freeze the global registry, committing all registered ops for invocation.
     public static func freeze() throws {
         let rc = qs_ext_freeze()
         guard rc == 0 else {
-            throw QuicksilverError.invalidState("Failed to freeze plugin registry: \(QuicksilverRuntime.lastError)")
+            throw QuicksilverError.invalidState("Failed to freeze op registry: \(QuicksilverRuntime.lastError)")
         }
-    }
-
-    /// Load all plugins from a directory and return the count loaded.
-    @discardableResult
-    public static func loadPlugins(inDirectory dirPath: String) throws -> Int {
-        var loaded = 0
-        let rc = dirPath.withCString { qs_ext_load_plugins_dir($0, &loaded) }
-        guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(
-                path: dirPath,
-                message: QuicksilverRuntime.lastError
-            )
-        }
-        return loaded
-    }
-
-    /// Load plugins from `QUICKSILVER_PLUGIN_PATH` and return the count loaded.
-    @discardableResult
-    public static func loadPluginsFromEnv() throws -> Int {
-        var loaded = 0
-        let rc = qs_ext_load_plugins_env(&loaded)
-        guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(
-                path: "QUICKSILVER_PLUGIN_PATH",
-                message: QuicksilverRuntime.lastError
-            )
-        }
-        return loaded
-    }
-
-    /// Number of currently loaded dynamic plugins.
-    public static var pluginCount: Int {
-        Int(qs_ext_plugin_count())
     }
 
     /// Number of currently registered custom ops.

@@ -86,12 +86,11 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
     \\# entrypoints:
     \\#   default:
-    \\#     library: zig-out/lib/libmyplugin.dylib
-    \\#     symbol: qs_plugin_init
-    \\#     shutdown_symbol: qs_plugin_shutdown
+    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     symbol: qs_backend_plugin_init
     \\#   metal:
-    \\#     library: zig-out/lib/libmyplugin.dylib
-    \\#     symbol: qs_plugin_init_metal
+    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     symbol: qs_backend_plugin_init
     \\#     build: zig build -Doptimize=ReleaseFast
     \\
 ;
@@ -234,7 +233,7 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     {
         const script_name = try allocator.dupe(u8, "info");
         errdefer allocator.free(script_name);
-        const script_cmd = try allocator.dupe(u8, "echo \"QUICKPACK_ROOT=$QUICKPACK_ROOT QPK_ENDPOINT=$QPK_ENDPOINT QUICKSILVER_BACKEND_PATH=$QUICKSILVER_BACKEND_PATH QUICKSILVER_PLUGIN_PATH=$QUICKSILVER_PLUGIN_PATH\"");
+        const script_cmd = try allocator.dupe(u8, "echo \"QUICKPACK_ROOT=$QUICKPACK_ROOT QPK_ENDPOINT=$QPK_ENDPOINT QUICKSILVER_BACKEND_PATH=$QUICKSILVER_BACKEND_PATH\"");
         errdefer allocator.free(script_cmd);
         try m.scripts.append(allocator, .{
             .name = script_name,
@@ -884,9 +883,12 @@ fn cmdResolve(
     try yaml.writeYamlString(w, active_endpoint);
     try w.writeAll("\nlibrary: ");
     try yaml.writeYamlString(w, resolved.library);
-    try w.writeAll("\nsymbol: ");
-    try yaml.writeYamlString(w, resolved.symbol);
     try w.writeByte('\n');
+    if (resolved.symbol) |sym| {
+        try w.writeAll("symbol: ");
+        try yaml.writeYamlString(w, sym);
+        try w.writeByte('\n');
+    }
     if (resolved.shutdown_symbol) |sh| {
         try w.writeAll("shutdown_symbol: ");
         try yaml.writeYamlString(w, sh);
@@ -1558,7 +1560,11 @@ fn cmdList(
         std.debug.print("Entrypoints ({d}):\n", .{m.entrypoints.count()});
         var ep_it = m.entrypoints.iterator();
         while (ep_it.next()) |kv| {
-            std.debug.print("  {s}: {s} ({s})\n", .{ kv.key_ptr.*, kv.value_ptr.library, kv.value_ptr.symbol });
+            if (kv.value_ptr.symbol) |sym| {
+                std.debug.print("  {s}: {s} ({s})\n", .{ kv.key_ptr.*, kv.value_ptr.library, sym });
+            } else {
+                std.debug.print("  {s}: {s}\n", .{ kv.key_ptr.*, kv.value_ptr.library });
+            }
         }
     }
     std.debug.print("Dependencies ({d}):\n", .{m.deps.items.len});

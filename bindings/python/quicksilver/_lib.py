@@ -118,7 +118,7 @@ OpContext._fields_ = [
     ("num_outputs", ctypes.c_size_t),
     ("params_ptr", ctypes.c_void_p),
     ("params_len", ctypes.c_size_t),
-    ("host", ctypes.c_void_p),
+    ("_reserved", ctypes.c_void_p),
 ]
 
 if ctypes.sizeof(ctypes.c_void_p) == 8:
@@ -216,7 +216,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     lib.qs_ext_graph_cmd_count.argtypes = [ctypes.c_void_p]
     lib.qs_ext_graph_cmd_count.restype = ctypes.c_size_t
 
-    # Dynamic Plugin & Custom Op Registry
+    # Custom Op Registry
     lib.qs_ext_register_op.argtypes = [ctypes.POINTER(OpDesc)]
     lib.qs_ext_register_op.restype = ctypes.c_int
 
@@ -239,34 +239,6 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
 
     lib.qs_ext_op_count.argtypes = []
     lib.qs_ext_op_count.restype = ctypes.c_size_t
-
-    lib.qs_ext_load_plugin.argtypes = [ctypes.c_char_p]
-    lib.qs_ext_load_plugin.restype = ctypes.c_int
-
-    lib.qs_ext_load_plugin_entrypoint.argtypes = [
-        ctypes.c_char_p,
-        ctypes.c_char_p,
-        ctypes.c_char_p,
-    ]
-    lib.qs_ext_load_plugin_entrypoint.restype = ctypes.c_int
-
-    lib.qs_ext_load_plugin_for_backend.argtypes = [ctypes.c_char_p, ctypes.c_int]
-    lib.qs_ext_load_plugin_for_backend.restype = ctypes.c_int
-
-    lib.qs_ext_load_plugin_for_endpoint.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
-    lib.qs_ext_load_plugin_for_endpoint.restype = ctypes.c_int
-
-    lib.qs_ext_load_plugins_dir.argtypes = [
-        ctypes.c_char_p,
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    lib.qs_ext_load_plugins_dir.restype = ctypes.c_int
-
-    lib.qs_ext_load_plugins_env.argtypes = [ctypes.POINTER(ctypes.c_size_t)]
-    lib.qs_ext_load_plugins_env.restype = ctypes.c_int
-
-    lib.qs_ext_plugin_count.argtypes = []
-    lib.qs_ext_plugin_count.restype = ctypes.c_size_t
 
 
 _LIB: ctypes.CDLL | None = None

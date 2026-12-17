@@ -16,7 +16,7 @@ def _run_isolated(case: unittest.TestCase, body: str) -> None:
     """Run a lifecycle test in a fresh Python process so `qs.shutdown()` (permanent Closed, 7b)
     cannot affect sibling tests and no test-only reset symbol is needed in `libquicksilver`."""
     script = (
-        "import ctypes, gc, os, subprocess, sys, tempfile, threading, time\n"
+        "import ctypes, gc, os, sys, threading, time\n"
         "import quicksilver as qs\n"
         "qs.load_lib()\n"
         + textwrap.dedent(body)
@@ -60,8 +60,18 @@ class TestAbiLayouts(unittest.TestCase):
 
     def test_removed_api_absent(self) -> None:
         self.assertFalse(hasattr(qs, "QS_OP_FLAG_ALLOW_OVERRIDE"))
-        self.assertFalse(hasattr(qs.PluginRegistry, "unregister_op"))
-        self.assertFalse(hasattr(qs.PluginRegistry, "unload_plugins"))
+        for removed in (
+            "unregister_op",
+            "unload_plugins",
+            "load_plugin",
+            "load_plugin_entrypoint",
+            "load_plugin_for_backend",
+            "load_plugin_for_endpoint",
+            "load_plugins_dir",
+            "load_plugins_env",
+            "plugin_count",
+        ):
+            self.assertFalse(hasattr(qs.PluginRegistry, removed), removed)
 
 
 class TestLibQuicksilverHeadless(unittest.TestCase):
@@ -91,7 +101,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         with qs.ReplayGraph() as graph:
             self.assertEqual(graph.cmd_count, 0)
             self.assertGreater(graph.handle, 0)
-        # Closed graph must reject further access and tolerate idempotent close()
         graph.close()
         with self.assertRaises(qs.QuicksilverError):
             _ = graph.cmd_count
@@ -147,53 +156,11 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             qs.PluginRegistry.register_op(desc)
         self.assertFalse(qs.PluginRegistry.has_op("py.test.nonnull_deinit"))
 
-    def test_stale_registry_error_cleared_by_non_registry_call(self) -> None:
-        with self.assertRaises(qs.QuicksilverError):
-            qs.PluginRegistry.load_plugin("/nonexistent/quicksilver/stale_marker_xyz.dylib")
-        self.assertIn("stale_marker_xyz", qs.last_error())
-
-        with self.assertRaises(qs.QuicksilverError):
-            qs.init_backend(999)
-        self.assertNotIn("stale_marker_xyz", qs.last_error())
-
     def test_error_handling(self) -> None:
         with self.assertRaises(qs.QuicksilverError):
             qs.init_backend(999)
         with self.assertRaises(qs.QuicksilverError):
             qs.load_backend("/nonexistent/quicksilver/libmissing_backend.dylib")
-        with self.assertRaises(qs.QuicksilverError):
-            qs.PluginRegistry.load_plugin("/nonexistent/quicksilver/libmissing_plugin.dylib")
-        with self.assertRaises(qs.QuicksilverError):
-            qs.PluginRegistry.load_plugin_entrypoint(
-                "/nonexistent/quicksilver/libmissing_plugin.dylib",
-                "qs_plugin_init_rdna4",
-            )
-        with self.assertRaises(qs.QuicksilverError):
-            qs.PluginRegistry.load_plugin_entrypoint(
-                "/nonexistent/quicksilver/libmissing_plugin.dylib",
-                "qs_plugin_init_metal",
-                "qs_plugin_shutdown_metal",
-            )
-        with self.assertRaises(qs.QuicksilverError):
-            qs.PluginRegistry.load_plugin_for_backend(
-                "/nonexistent/quicksilver/libmissing_plugin.dylib",
-                qs.BackendKind.RDNA4_HSA,
-            )
-        with self.assertRaises(qs.QuicksilverError):
-            qs.PluginRegistry.load_plugin_for_backend(
-                "/nonexistent/quicksilver/libmissing_plugin.dylib",
-                999,
-            )
-        with self.assertRaises(qs.QuicksilverError):
-            qs.PluginRegistry.load_plugin_for_endpoint(
-                "/nonexistent/quicksilver/libmissing_plugin.dylib",
-                "rdna4-gfx1201",
-            )
-        with self.assertRaises(qs.QuicksilverError):
-            qs.PluginRegistry.load_plugin_for_endpoint(
-                "/nonexistent/quicksilver/libmissing_plugin.dylib",
-                "../invalid",
-            )
         with self.assertRaises(ValueError):
             qs.is_backend_loaded(300)
 
@@ -202,7 +169,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             self,
             """
             reg = qs.PluginRegistry()
-            assert reg.plugin_count() == 0
             assert reg.op_count() == 0
             assert reg.list_ops() == []
             assert not reg.has_op("py.test.noop")
@@ -311,11 +277,9 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             qs.PluginRegistry.invoke_op("py.test.gc_safe", ctx)
             assert calls["n"] == 1
 
-            # A successful shutdown closes the global registry permanently and clears retained thunks.
             qs.shutdown()
             assert qs.PluginRegistry._registered_ops == {}
 
-            # Rev 4 addendum 7b: post-shutdown registration must fail with Closed and leave dict empty.
             try:
                 _register_ephemeral()
                 raise AssertionError("expected Closed after shutdown")
@@ -355,14 +319,12 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
 
             qs.shutdown()
 
-            # Rev 4 addendum 7b: every subsequent registry operation and repeated shutdown fails Closed.
             for label, fn in (
                 ("shutdown", qs.shutdown),
                 ("freeze", qs.PluginRegistry.freeze),
                 ("list_ops", qs.PluginRegistry.list_ops),
                 ("register_op", lambda: qs.PluginRegistry.register_op(desc)),
                 ("invoke_op", lambda: qs.PluginRegistry.invoke_op("py.test.perm_closed", ctx)),
-                ("load_plugin", lambda: qs.PluginRegistry.load_plugin("/nonexistent/plugin.dylib")),
             ):
                 try:
                     fn()
@@ -376,49 +338,69 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             """,
         )
 
-    def test_shutdown_reentrant_from_invoke_fails_busy(self) -> None:
+    def test_shutdown_busy_leaves_registry_and_runtime_intact(self) -> None:
         _run_isolated(
             self,
             """
-            result = {"raised": False, "ops_intact": False, "detail": ""}
+            worker_result = {"value": 0}
+            entered = threading.Event()
+            shutdown_failed = threading.Event()
+            holder_errors = []
 
             @qs.OpInvokeFn
-            def _invoke(_ctx_ptr, _userdata):
-                try:
-                    qs.shutdown()
-                except qs.QuicksilverError as exc:
-                    result["raised"] = True
-                    result["detail"] = str(exc)
-                with qs.PluginRegistry._ops_lock:
-                    result["ops_intact"] = (
-                        b"py.test.reentrant_shutdown" in qs.PluginRegistry._registered_ops
-                    )
+            def _worker(_ctx_ptr, _userdata):
+                worker_result["value"] = 42
                 return 0
 
-            desc = qs.OpDesc(
-                abi_version=qs.QS_PLUGIN_ABI_VERSION,
-                backends_mask=qs.QS_BACKEND_MASK_ALL,
-                min_inputs=0,
-                max_inputs=1,
-                num_outputs=0,
-                flags=qs.QS_OP_FLAG_DETERMINISTIC,
-                name=b"py.test.reentrant_shutdown",
-                userdata=None,
-                invoke=_invoke,
-            )
-            qs.PluginRegistry.register_op(desc)
+            @qs.OpInvokeFn
+            def _holder(ctx_ptr, _userdata):
+                try:
+                    entered.set()
+                    assert shutdown_failed.wait(timeout=5.0)
+                    # After Busy qs.shutdown() returned -1, the live reader must still be able
+                    # to invoke ops and read the intact registry cleanly.
+                    qs.PluginRegistry.invoke_op("py.test.busy_worker", ctx_ptr.contents)
+                except BaseException as exc:
+                    holder_errors.append(exc)
+                    return -1
+                return 0
+
+            for name, fn in ((b"py.test.busy_worker", _worker), (b"py.test.busy_holder", _holder)):
+                desc = qs.OpDesc(
+                    abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                    backends_mask=qs.QS_BACKEND_MASK_ALL,
+                    min_inputs=0,
+                    max_inputs=1,
+                    num_outputs=0,
+                    flags=qs.QS_OP_FLAG_DETERMINISTIC,
+                    name=name,
+                    userdata=None,
+                    invoke=fn,
+                )
+                qs.PluginRegistry.register_op(desc)
             qs.PluginRegistry.freeze()
+
             ctx = qs.OpContext(
                 abi_version=qs.QS_PLUGIN_ABI_VERSION,
                 backend_kind=int(qs.BackendKind.METAL),
             )
-            qs.PluginRegistry.invoke_op("py.test.reentrant_shutdown", ctx)
+            t = threading.Thread(target=qs.PluginRegistry.invoke_op, args=("py.test.busy_holder", ctx))
+            t.start()
+            assert entered.wait(timeout=5.0)
 
-            assert result["raised"], result["detail"]
-            assert result["ops_intact"]
-            assert b"py.test.reentrant_shutdown" in qs.PluginRegistry._registered_ops
+            try:
+                qs.shutdown()
+                raise AssertionError("expected Busy while reader holds registry")
+            except qs.QuicksilverError as exc:
+                assert "busy" in str(exc).lower(), repr(exc)
+            assert b"py.test.busy_worker" in qs.PluginRegistry._registered_ops
 
-            # Once invocation returns, no reader pins the registry and shutdown succeeds.
+            shutdown_failed.set()
+            t.join(timeout=5.0)
+            assert holder_errors == [], repr(holder_errors)
+            assert worker_result["value"] == 42
+
+            # Retry now succeeds once all readers have exited.
             qs.shutdown()
             assert qs.PluginRegistry._registered_ops == {}
             """,
@@ -498,8 +480,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         )
 
     def test_register_op_racing_shutdown(self) -> None:
-        # Rev 3 P19 + 7b: `_ops_lock` serializes `register_op` and `shutdown`; once `shutdown()`
-        # lands, the global registry is permanently Closed and `_registered_ops` is empty.
         for _ in range(3):
             _run_isolated(
                 self,
@@ -567,9 +547,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             )
 
     def test_register_op_racing_shutdown_deterministic(self) -> None:
-        # Direction 1: `shutdown()` holds `_ops_lock` across native `qs_ext_shutdown` + dict clear,
-        # blocking a concurrent `register_op()` until the clear completes (after which `register_op`
-        # sees Closed and leaves `_registered_ops` empty).
         _run_isolated(
             self,
             """
@@ -651,7 +628,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
 
                 t_reg.start()
                 assert reg_started.wait(timeout=5.0)
-                # Must stay blocked on `_ops_lock` until `shutdown()` finishes clearing dict.
                 assert not reg_finished.wait(timeout=0.03)
 
                 allow_shutdown_return.set()
@@ -668,9 +644,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             """,
         )
 
-        # Direction 2: `register_op()` holds `_ops_lock` across native `qs_ext_register_op` +
-        # dict insert, blocking a concurrent `shutdown()` so `shutdown()` cannot clear the dict
-        # BEFORE `register_op()` inserts a stale thunk.
         _run_isolated(
             self,
             """
@@ -731,7 +704,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
 
                 t_shut.start()
                 assert shut_started.wait(timeout=5.0)
-                # Must stay blocked on `_ops_lock` until `register_op()` inserts into dict.
                 assert not shut_finished.wait(timeout=0.03)
 
                 allow_reg_return.set()
@@ -794,64 +766,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             qs.PluginRegistry.invoke_op(b"py.probe.\\xfe", ctx)
             assert calls == {"ff": 1, "fe": 1}
             qs.shutdown()
-            """,
-        )
-
-    def test_list_ops_returns_error_on_closed_during_shutdown(self) -> None:
-        include_dir = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "..", "..", "include")
-        )
-        c_src = (
-            '#include <stddef.h>\n'
-            '#include "quicksilver_ext.h"\n'
-            'typedef int (*ListOpsFn)(char*, size_t, size_t*, size_t*);\n'
-            'static ListOpsFn g_list_fn = NULL;\n'
-            'static int g_closed_rc = 99;\n'
-            'void qs_set_list_fn(ListOpsFn fn) { g_list_fn = fn; g_closed_rc = 99; }\n'
-            'int qs_closed_list_rc(void) { return g_closed_rc; }\n'
-            'int qs_plugin_init(const QsHostApi* host, QsPluginInfo* info) {\n'
-            '    (void)host;\n'
-            '    info->abi_version = QS_PLUGIN_ABI_VERSION;\n'
-            '    info->name = "closed_list_probe";\n'
-            '    return 0;\n'
-            '}\n'
-            'void qs_plugin_shutdown(void) {\n'
-            '    if (g_list_fn) {\n'
-            '        size_t cnt = 0, req = 0;\n'
-            '        g_closed_rc = g_list_fn(NULL, 0, &cnt, &req);\n'
-            '    }\n'
-            '}\n'
-        )
-        _run_isolated(
-            self,
-            f"""
-            suffix = ".dylib" if sys.platform == "darwin" else ".so"
-            include_dir = {include_dir!r}
-            c_src = {c_src!r}
-            with tempfile.TemporaryDirectory() as tmpdir:
-                src_path = os.path.join(tmpdir, "closed_list_probe.c")
-                out_path = os.path.join(tmpdir, f"libclosed_list_probe{{suffix}}")
-                with open(src_path, "w", encoding="utf-8") as fh:
-                    fh.write(c_src)
-                subprocess.run(
-                    ["cc", "-shared", "-fPIC", "-O2", f"-I{{include_dir}}", src_path, "-o", out_path],
-                    check=True,
-                    capture_output=True,
-                )
-                plug = ctypes.CDLL(out_path)
-                plug.qs_set_list_fn.argtypes = [ctypes.c_void_p]
-                plug.qs_set_list_fn.restype = None
-                plug.qs_closed_list_rc.argtypes = []
-                plug.qs_closed_list_rc.restype = ctypes.c_int
-
-                list_fn_addr = ctypes.cast(qs.get_lib().qs_ext_list_ops, ctypes.c_void_p).value
-                plug.qs_set_list_fn(list_fn_addr)
-
-                qs.PluginRegistry.load_plugin(out_path)
-                qs.PluginRegistry.freeze()
-                qs.shutdown()
-
-                assert int(plug.qs_closed_list_rc()) == -1
             """,
         )
 

@@ -24,7 +24,6 @@ pub const c = struct {
     };
 
     pub extern "c" fn qs_metal_last_error() ?[*:0]const u8;
-    pub extern "c" fn qs_metal_error_seq() u64;
 
     pub extern "c" fn qs_device_default() ?*anyopaque;
     pub extern "c" fn qs_device_release(dev: ?*anyopaque) void;
@@ -571,10 +570,6 @@ fn cmdRelease(cmd: *anyopaque) void {
 fn lastError() []const u8 {
     const ptr = c.qs_metal_last_error() orelse return "";
     return std.mem.span(ptr);
-}
-
-pub fn lastErrorSeq() u64 {
-    return if (is_macos) c.qs_metal_error_seq() else 0;
 }
 
 pub const vtable: hal.VTable = if (is_macos) .{

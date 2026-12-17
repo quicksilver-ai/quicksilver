@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Static registry lifecycle audit (#263/#264).
+# Static registry lifecycle audit (#263/#264, Rev 4 + Option B).
 
 python3 - <<'PY'
 import re
@@ -10,6 +10,7 @@ from pathlib import Path
 root = Path.cwd()
 reg_path = root / "src" / "ext" / "plugin_registry.zig"
 backend_reg_path = root / "src" / "backend" / "registry.zig"
+c_abi_path = root / "src" / "mlx_compat" / "c_abi.zig"
 
 text = reg_path.read_text(encoding="utf-8")
 
@@ -45,6 +46,30 @@ def strip_comments(src: str) -> str:
     return "\n".join(out_lines)
 
 
+def extract_fns(src: str) -> dict[str, tuple[int, str]]:
+    fn_header_re = re.compile(r"(?m)^\s*(?:pub\s+|export\s+)?fn\s+([A-Za-z0-9_]+)\s*\(")
+    out: dict[str, tuple[int, str]] = {}
+    for m in fn_header_re.finditer(src):
+        fn_name = m.group(1)
+        brace_pos = src.find("{", m.end())
+        if brace_pos == -1:
+            continue
+        depth = 0
+        end_pos = brace_pos
+        for idx in range(brace_pos, len(src)):
+            ch = src[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_pos = idx + 1
+                    break
+        start_line = src[: m.start()].count("\n") + 1
+        out[fn_name] = (start_line, src[brace_pos:end_pos])
+    return out
+
+
 code = strip_comments(prod_text)
 
 errors: list[str] = []
@@ -57,6 +82,13 @@ forbidden_patterns = [
     (r"\bwaitForActiveInvocations\b", "waitForActiveInvocations must remain deleted"),
     (r"\btls_loading_handle\b", "tls_loading_handle must remain deleted"),
     (r"\btls_invoke_regs\b", "tls_invoke_regs must remain deleted"),
+    (r"\btls_load\b", "tls_load must remain deleted (Option B)"),
+    (r"\bLoadContext\b", "LoadContext must remain deleted (Option B)"),
+    (r"\bLoadedPlugin\b", "LoadedPlugin must remain deleted (Option B)"),
+    (r"\bQsHostApi\b", "QsHostApi must remain deleted (Option B)"),
+    (r"\bQsPluginInfo\b", "QsPluginInfo must remain deleted (Option B)"),
+    (r"\bqs_plugin_init\b", "qs_plugin_init must remain deleted (Option B)"),
+    (r"\bloadPlugin\b", "loadPlugin must remain deleted (Option B)"),
     (r"\bcatch\s*\{\s*\}", "empty `catch {}` is forbidden in plugin_registry.zig"),
     (r"\bcatch\s+continue\b", "`catch continue` is forbidden in plugin_registry.zig"),
 ]
@@ -66,29 +98,7 @@ for pat, msg in forbidden_patterns:
         lineno = code[: m.start()].count("\n") + 1
         errors.append(f"{reg_path}:{lineno}: {msg}")
 
-# Parse function scopes inside `src/ext/plugin_registry.zig` (brace-tracked).
-fn_header_re = re.compile(r"(?m)^\s*(?:pub\s+)?fn\s+([A-Za-z0-9_]+)\s*\(")
-fn_bodies: dict[str, tuple[int, str]] = {}
-
-for m in fn_header_re.finditer(code):
-    fn_name = m.group(1)
-    # Find opening brace of function body after parameter/return signature.
-    brace_pos = code.find("{", m.end())
-    if brace_pos == -1:
-        continue
-    depth = 0
-    end_pos = brace_pos
-    for idx in range(brace_pos, len(code)):
-        ch = code[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                end_pos = idx + 1
-                break
-    start_line = code[: m.start()].count("\n") + 1
-    fn_bodies[fn_name] = (start_line, code[brace_pos:end_pos])
+fn_bodies = extract_fns(code)
 
 if "shutdown" not in fn_bodies:
     errors.append(f"{reg_path}: missing `fn shutdown`")
@@ -96,29 +106,15 @@ if "deinit" not in fn_bodies:
     errors.append(f"{reg_path}: missing `fn deinit`")
 if "destroy" in fn_bodies:
     errors.append(f"{reg_path}: `fn destroy` must be named `deinit`")
-if "rollbackFailedLoadLocked" not in fn_bodies:
-    errors.append(f"{reg_path}: missing `fn rollbackFailedLoadLocked`")
-else:
-    rb_line, rb_body = fn_bodies["rollbackFailedLoadLocked"]
-    if "phase_state.load(.acquire) == .building" not in rb_body:
-        errors.append(
-            f"{reg_path}:{rb_line}: rollbackFailedLoadLocked must assert phase == .building"
-        )
 
 # Verify teardown / deallocation of registry-owned structures is strictly confined
 # to `shutdown()` (contents) and `deinit()` (struct).
 only_in_shutdown = [
     (r"\bself\.ops\.deinit\s*\(", "self.ops.deinit"),
-    (r"\bself\.plugins\.deinit\s*\(", "self.plugins.deinit"),
-    (r"\bself\.allocator\.free\s*\(\s*p\.(?:path|name|version|vendor|endpoint|entry_symbol)\s*\)", "LoadedPlugin field free"),
 ]
 
 only_in_deinit = [
     (r"\bself\.allocator\.destroy\s*\(\s*self\s*\)", "self.allocator.destroy(self)"),
-]
-
-only_in_rollback = [
-    (r"\bself\.ops\.(?:orderedRemoveAt|fetchRemove|swapRemove|remove)\s*\(", "self.ops removal"),
 ]
 
 name_z_free_re = re.compile(r"\bself\.allocator\.free\s*\(\s*(?:ent\.)?name_z\s*\)")
@@ -134,54 +130,44 @@ for fn_name, (start_line, body) in fn_bodies.items():
             errors.append(
                 f"{reg_path}:{start_line}: `{label}` is only allowed inside `deinit`, found in `{fn_name}`"
             )
-    for pat, label in only_in_rollback:
-        if fn_name != "rollbackFailedLoadLocked" and re.search(pat, body):
-            errors.append(
-                f"{reg_path}:{start_line}: `{label}` is only allowed inside `rollbackFailedLoadLocked`, found in `{fn_name}`"
-            )
-    if name_z_free_re.search(body) and fn_name not in {
-        "shutdown",
-        "rollbackFailedLoadLocked",
-        "registerOpWithOwnerLocked",
-    }:
+    if name_z_free_re.search(body) and fn_name not in {"shutdown", "registerOp"}:
         errors.append(
-            f"{reg_path}:{start_line}: freeing op `name_z` is only allowed in `shutdown` / build rollback / OOM errdefer, found in `{fn_name}`"
+            f"{reg_path}:{start_line}: freeing op `name_z` is only allowed in `shutdown` / OOM errdefer, found in `{fn_name}`"
         )
 
-if re.search(r"\bpub\s+fn\s+(?:enterReader|leaveReader|enterFrozenReader)\b", code):
-    errors.append(f"{reg_path}: enterReader/leaveReader/enterFrozenReader must remain private")
+if re.search(r"\bpub\s+fn\s+(?:enterReader|leaveReader|enterFrozenReader|isClosed)\b", code):
+    errors.append(f"{reg_path}: enterReader/leaveReader/enterFrozenReader/isClosed must remain private")
+
+# Verify `qs_ext_shutdown` closes the registry BEFORE calling `mlx.shutdown()` (owners-audit).
+c_abi_code = strip_comments(c_abi_path.read_text(encoding="utf-8"))
+c_abi_fns = extract_fns(c_abi_code)
+if "qs_ext_shutdown" not in c_abi_fns:
+    errors.append(f"{c_abi_path}: missing `export fn qs_ext_shutdown`")
+else:
+    sh_line, sh_body = c_abi_fns["qs_ext_shutdown"]
+    reg_pos = sh_body.find("shutdownGlobalRegistry")
+    mlx_pos = sh_body.find("mlx.shutdown")
+    if reg_pos == -1 or mlx_pos == -1 or reg_pos > mlx_pos:
+        errors.append(
+            f"{c_abi_path}:{sh_line}: qs_ext_shutdown must call shutdownGlobalRegistry() BEFORE mlx.shutdown()"
+        )
 
 backend_code = strip_comments(backend_reg_path.read_text(encoding="utf-8"))
-backend_fns: dict[str, tuple[int, str]] = {}
-for m in fn_header_re.finditer(backend_code):
-    fn_name = m.group(1)
-    brace_pos = backend_code.find("{", m.end())
-    if brace_pos == -1:
-        continue
-    depth = 0
-    end_pos = brace_pos
-    for idx in range(brace_pos, len(backend_code)):
-        ch = backend_code[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                end_pos = idx + 1
-                break
-    backend_fns[fn_name] = (backend_code[: m.start()].count("\n") + 1, backend_code[brace_pos:end_pos])
+backend_fns = extract_fns(backend_code)
 
 if "loadBackendPlugin" not in backend_fns:
     errors.append(f"{backend_reg_path}: missing `fn loadBackendPlugin`")
 else:
     lb_line, lb_body = backend_fns["loadBackendPlugin"]
     if "Error.AlreadyLoaded" not in lb_body:
-        errors.append(f"{backend_reg_path}:{lb_line}: loadBackendPlugin missing write-once `Error.AlreadyLoaded` guard on g_c_vtables")
+        errors.append(
+            f"{backend_reg_path}:{lb_line}: loadBackendPlugin missing write-once `Error.AlreadyLoaded` guard on g_c_vtables"
+        )
 
 if errors:
     for e in errors:
         print(f"ERROR: {e}", file=sys.stderr)
     sys.exit(1)
 
-print("OK: registry lifecycle static invariants passed (shutdown+deinit-only free, zero dlclose, zero catch-swallow, write-once backend slots).")
+print("OK: registry lifecycle static invariants passed (shutdown+deinit-only free, Option B zero dynamic plugin loading, registry-before-mlx shutdown, zero dlclose, zero catch-swallow, write-once backend slots).")
 PY

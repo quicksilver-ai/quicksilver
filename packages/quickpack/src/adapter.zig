@@ -970,7 +970,6 @@ pub fn detectAndSynthesize(
         lang_owned = try allocator.dupe(u8, "rust");
         build_owned = try allocator.dupe(u8, "cargo build --release");
         lib_owned = try std.fmt.allocPrint(allocator, "target/release/lib{s}{s}", .{ crate_snake, ext });
-        sym_owned = try allocator.dupe(u8, "qs_plugin_init");
     } else if (acceptsMarker(overlay_opt, .cmake) and
         fileInDirIsReg(allocator, clean_dir, "CMakeLists.txt")
     ) {
@@ -991,7 +990,6 @@ pub fn detectAndSynthesize(
         lang_owned = try allocator.dupe(u8, "cpp");
         build_owned = try allocator.dupe(u8, "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build");
         lib_owned = try std.fmt.allocPrint(allocator, "build/lib{s}{s}", .{ snake, lib_ext });
-        sym_owned = try allocator.dupe(u8, "qs_plugin_init");
     } else if (acceptsMarker(overlay_opt, .zig_pkg) and
         (fileInDirIsReg(allocator, clean_dir, "build.zig") or fileInDirIsReg(allocator, clean_dir, "build.zig.zon"))
     ) {
@@ -1012,7 +1010,6 @@ pub fn detectAndSynthesize(
         lang_owned = try allocator.dupe(u8, "zig");
         build_owned = try allocator.dupe(u8, "zig build -Doptimize=ReleaseFast");
         lib_owned = try std.fmt.allocPrint(allocator, "zig-out/lib/lib{s}{s}", .{ snake, lib_ext });
-        sym_owned = try allocator.dupe(u8, "qs_plugin_init");
     } else if (acceptsMarker(overlay_opt, .make) and
         (fileInDirIsReg(allocator, clean_dir, "Makefile") or fileInDirIsReg(allocator, clean_dir, "GNUmakefile"))
     ) {
@@ -1022,7 +1019,6 @@ pub fn detectAndSynthesize(
         lang_owned = try allocator.dupe(u8, "c");
         build_owned = try allocator.dupe(u8, "make");
         lib_owned = try std.fmt.allocPrint(allocator, "lib{s}{s}", .{ snake, lib_ext });
-        sym_owned = try allocator.dupe(u8, "qs_plugin_init");
     } else if (acceptsMarker(overlay_opt, .hf_model) and
         fileInDirIsReg(allocator, clean_dir, "config.json") and
         (fileInDirIsReg(allocator, clean_dir, "tokenizer.json") or dirHasWeightFile(allocator, clean_dir))
@@ -1120,14 +1116,13 @@ pub fn detectAndSynthesize(
 
     // Synthesize `default` entrypoint whenever a library path is known (code packages / overlays).
     if (lib_owned) |lib_path| {
-        const sym_str = sym_owned orelse "qs_plugin_init";
         const ep_key = try allocator.dupe(u8, "default");
         errdefer allocator.free(ep_key);
         var ep_spec: manifest.EntrypointSpec = blk_ep: {
             const lib_d = try allocator.dupe(u8, lib_path);
             errdefer allocator.free(lib_d);
-            const sym_d = try allocator.dupe(u8, sym_str);
-            errdefer allocator.free(sym_d);
+            const sym_d = if (sym_owned) |s| try allocator.dupe(u8, s) else null;
+            errdefer if (sym_d) |s| allocator.free(s);
             const shut_d = if (shut_owned) |sh| try allocator.dupe(u8, sh) else null;
             errdefer if (shut_d) |sh| allocator.free(sh);
             const bld_d = if (build_owned) |b| try allocator.dupe(u8, b) else null;

@@ -3,7 +3,6 @@
 //! Automatically executes optional `pre<script>` and `post<script>` hooks and injects:
 //! - `QUICKPACK_ROOT=<cwd>/.quickpack`
 //! - `QUICKSILVER_BACKEND_PATH=<cwd>/.quickpack/backends[:existing]`
-//! - `QUICKSILVER_PLUGIN_PATH=<cwd>/.quickpack/plugins[:existing]`
 //! - `QUICKSILVER_HOME=<toolchain_dir>`
 //! - `QPK_ENDPOINT=<active_endpoint>`
 //! - `PATH=<cwd>/.quickpack/bin:<toolchain_dir>/bin:$PATH`
@@ -104,16 +103,6 @@ pub fn runScriptWithOverrides(
     defer allocator.free(qp_root);
     try env.put("QUICKPACK_ROOT", qp_root);
 
-    const plugin_dir = try std.fmt.allocPrint(allocator, "{s}/plugins", .{qp_root});
-    defer allocator.free(plugin_dir);
-    if (env.get("QUICKSILVER_PLUGIN_PATH")) |prev| {
-        const merged = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ plugin_dir, prev });
-        defer allocator.free(merged);
-        try env.put("QUICKSILVER_PLUGIN_PATH", merged);
-    } else {
-        try env.put("QUICKSILVER_PLUGIN_PATH", plugin_dir);
-    }
-
     const backend_dir = try std.fmt.allocPrint(allocator, "{s}/backends", .{qp_root});
     defer allocator.free(backend_dir);
     if (env.get("QUICKSILVER_BACKEND_PATH")) |prev| {
@@ -186,9 +175,11 @@ pub fn runScriptWithOverrides(
             defer allocator.free(lib_abs);
             try env.put(lib_key, lib_abs);
 
-            const sym_key = try std.fmt.allocPrint(allocator, "QPK_ENTRY_{s}_SYMBOL", .{up});
-            defer allocator.free(sym_key);
-            try env.put(sym_key, ep.symbol);
+            if (ep.symbol) |sym| {
+                const sym_key = try std.fmt.allocPrint(allocator, "QPK_ENTRY_{s}_SYMBOL", .{up});
+                defer allocator.free(sym_key);
+                try env.put(sym_key, sym);
+            }
         }
     }
 

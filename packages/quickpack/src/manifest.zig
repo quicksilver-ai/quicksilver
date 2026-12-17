@@ -242,13 +242,13 @@ pub fn isSafeGitUrl(u: []const u8) bool {
 
 pub const EntrypointSpec = struct {
     library: []u8,
-    symbol: []u8,
+    symbol: ?[]u8 = null,
     shutdown_symbol: ?[]u8 = null,
     build: ?[]u8 = null,
 
     pub fn deinit(self: *EntrypointSpec, a: Allocator) void {
         a.free(self.library);
-        a.free(self.symbol);
+        if (self.symbol) |s| a.free(s);
         if (self.shutdown_symbol) |s| a.free(s);
         if (self.build) |b| a.free(b);
     }
@@ -256,8 +256,8 @@ pub const EntrypointSpec = struct {
     pub fn clone(self: *const EntrypointSpec, a: Allocator) !EntrypointSpec {
         const lib_d = try a.dupe(u8, self.library);
         errdefer a.free(lib_d);
-        const sym_d = try a.dupe(u8, self.symbol);
-        errdefer a.free(sym_d);
+        const sym_d = if (self.symbol) |s| try a.dupe(u8, s) else null;
+        errdefer if (sym_d) |s| a.free(s);
         const shut_d = if (self.shutdown_symbol) |s| try a.dupe(u8, s) else null;
         errdefer if (shut_d) |s| a.free(s);
         const build_d = if (self.build) |b| try a.dupe(u8, b) else null;
@@ -361,9 +361,16 @@ pub fn parseEntrypointsMap(a: Allocator, src_map: *const yaml.Map, dst: *Entrypo
         const ep_tbl = kv.value_ptr.asMap() orelse return error.InvalidEntrypoint;
 
         const lib_raw = ep_tbl.getString("library") orelse return error.InvalidEntrypoint;
-        const sym_raw = ep_tbl.getString("symbol") orelse return error.InvalidEntrypoint;
         if (!isSafeRelPath(lib_raw)) return error.InvalidEntrypoint;
-        if (!isSafeCIdent(sym_raw)) return error.InvalidEntrypoint;
+
+        var sym_opt: ?[]const u8 = null;
+        if (ep_tbl.get("symbol")) |s_val| {
+            if (!s_val.isNull()) {
+                const s = s_val.asString() orelse return error.InvalidEntrypoint;
+                if (!isSafeCIdent(s)) return error.InvalidEntrypoint;
+                sym_opt = s;
+            }
+        }
 
         var shut_opt: ?[]const u8 = null;
         if (ep_tbl.get("shutdown_symbol")) |sh_val| {
@@ -384,8 +391,8 @@ pub fn parseEntrypointsMap(a: Allocator, src_map: *const yaml.Map, dst: *Entrypo
         errdefer a.free(ep_key);
         const lib_d = try a.dupe(u8, lib_raw);
         errdefer a.free(lib_d);
-        const sym_d = try a.dupe(u8, sym_raw);
-        errdefer a.free(sym_d);
+        const sym_d = if (sym_opt) |s| try a.dupe(u8, s) else null;
+        errdefer if (sym_d) |s| a.free(s);
         const shut_d = if (shut_opt) |sh| try a.dupe(u8, sh) else null;
         errdefer if (shut_d) |s| a.free(s);
         const build_d = if (build_opt) |bc| try a.dupe(u8, bc) else null;
@@ -431,9 +438,12 @@ pub fn writeSortedEntrypoints(
         try w.writeAll(":\n");
         try w.print("{s}    library: ", .{base_indent});
         try yaml.writeYamlString(w, spec.library);
-        try w.print("\n{s}    symbol: ", .{base_indent});
-        try yaml.writeYamlString(w, spec.symbol);
         try w.writeByte('\n');
+        if (spec.symbol) |sym| {
+            try w.print("{s}    symbol: ", .{base_indent});
+            try yaml.writeYamlString(w, sym);
+            try w.writeByte('\n');
+        }
         if (spec.shutdown_symbol) |sh| {
             try w.print("{s}    shutdown_symbol: ", .{base_indent});
             try yaml.writeYamlString(w, sh);
