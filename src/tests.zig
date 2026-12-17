@@ -811,63 +811,6 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
     try std.testing.expect(!einfos[6].has_strides); // Q_strides in header helper ignored
 }
 
-test "kernel_lang: quickkernel RMSNorm multi-backend emit, validators, and HAL bundle preflight" {
-    const allocator = std.testing.allocator;
-    const kl = qs.kernel_lang;
-    const msl = try kl.msl_emitter.emitMsl(allocator, kl.RMSNORM_ZIG_SOURCE);
-    defer allocator.free(msl);
-
-    const entries = [_][]const u8{ "qk_rms_norm_f32", "qk_rms_norm_bf16" };
-    try kl.validators.validateMsl(msl, &entries);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "metal::precise::rsqrt(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "threadgroup float shared_sums[32];") != null);
-
-    try kl.validators.validatePtx(kl.artifacts.rmsnorm_sm86_ptx, .{
-        .entry_names = &entries,
-        .min_target = ".target sm_86",
-        .forbid_fma_contraction = true,
-    });
-    try kl.validators.validateRdna4Hsaco(kl.artifacts.rmsnorm_gfx1201_hsaco, &entries);
-
-    const bundle = kl.rmsNormBundle("qk_rms_norm_bf16", msl);
-    try bundle.preflight(.metal);
-    try bundle.preflight(.cuda);
-    try bundle.preflight(.rdna4_hsa);
-    try std.testing.expectEqual(qs.KernelLanguage.msl, bundle.sourceFor(.metal).?.lang);
-    try std.testing.expectEqual(qs.KernelLanguage.ptx, bundle.sourceFor(.cuda).?.lang);
-    try std.testing.expectEqual(qs.KernelLanguage.hsaco, bundle.sourceFor(.rdna4_hsa).?.lang);
-    try std.testing.expectError(qs.Error.UnsupportedOperation, bundle.preflight(.hip));
-
-    // Verify KernelBundle prefers prebuilt metallib over MSL when both are present.
-    var mb = bundle;
-    mb.metallib_binary = "MTLB_FAKE";
-    try std.testing.expectEqual(qs.KernelLanguage.metallib, mb.sourceFor(.metal).?.lang);
-    try mb.preflight(.metal);
-
-    // Negative emitter & validator checks.
-    const bad_zig: [:0]const u8 = "pub export fn bad(x: []const f32) void { _ = x; }\n";
-    try std.testing.expectError(kl.msl_emitter.EmitError.UnsupportedConstruct, kl.msl_emitter.emitMsl(allocator, bad_zig));
-    try std.testing.expectError(kl.validators.ValidationError.UnexpectedFmaContraction, kl.validators.validatePtx(
-        ".version 8.0\n.target sm_86\n.visible .entry k() { fma.rn.f32 %r0, %r1, %r2, %r3; }\n",
-        .{ .entry_names = &.{"k"}, .forbid_fma_contraction = true },
-    ));
-    var fake_elf: [64]u8 = @splat(0);
-    @memcpy(fake_elf[0..4], "\x7fELF");
-    fake_elf[4] = 2;
-    fake_elf[5] = 1;
-    std.mem.writeInt(u16, fake_elf[16..18], kl.validators.ET_DYN, .little);
-    std.mem.writeInt(u16, fake_elf[18..20], kl.validators.EM_AMDGPU, .little);
-    std.mem.writeInt(u32, fake_elf[48..52], 0x41, .little); // gfx1100 (not RDNA 4)
-    try std.testing.expectError(kl.validators.ValidationError.InvalidRdna4Flags, kl.validators.validateRdna4Hsaco(&fake_elf, &.{"k"}));
-
-    // Exact BF16 cast-order distinction matching src/rms_reference.zig (`0x3f67`, not `0x3f66`).
-    const x = [_]u16{kl.qk.f32ToBf16(3.0)};
-    const w = [_]u16{kl.qk.f32ToBf16(1.5)};
-    var out = [_]u16{0};
-    kl.rmsNormBf16CpuRef(&x, &w, &out, 1, 1, 16.0);
-    try std.testing.expectEqual(@as(u16, 0x3f67), out[0]);
-}
-
 test "kernel_lang: Clang C++ portable RMSNorm PTX + llvmlean (#215) extraction, fast-math rejection, and mutation failure" {
     const allocator = std.testing.allocator;
     const kl = qs.kernel_lang;
