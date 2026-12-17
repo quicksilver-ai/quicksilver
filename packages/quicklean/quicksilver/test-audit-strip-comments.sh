@@ -74,16 +74,22 @@ def e : String := "-/"
 '
 
 # A string ending in an escaped backslash closes there; a naive parser that
-# treats \" as an escape would keep the string open and hide the next sorry.
+# treats \" as an escape would keep the string open and swallow the next
+# "/-" (opening a phantom block comment that hides sorry).
 expect_detect string_escaped_backslash "sorry" \
 'def esc : String := "ends with backslash \\"
+def openC : String := "/-"
 theorem leak : False := sorry
+def closeC : String := "-/"
 '
 
 # Char literal containing a double quote must not open a string literal.
 expect_detect char_literal_quote "sorry" \
 "def q : Char := '\"'
+def a : String := \"x\"
+def openC : String := \"/-\"
 theorem leak : False := sorry
+def closeC : String := \"-/\"
 "
 
 # Char literal containing a slash must not disturb the following sorry.
@@ -99,16 +105,29 @@ theorem leak : False := sorry
 def e : String := "-/"
 '
 
-# Interpolated string with a nested string containing "}" in the interpolation.
+# Interpolated string with a nested string containing "}" in the interpolation,
+# followed by "/-" in the tail of the interpolated string.
 expect_detect interpolated_nested_string "sorry" \
-'def m : String := s!"{if true then "}" else ""}"
+'def m : String := s!"{if true then "}" else ""} /-"
 theorem leak : False := sorry
+def e : String := "-/"
 '
 
 # Raw string literal with hash delimiters containing quotes and "/-".
+# The odd quote before "/-" closes a parser that mis-reads the raw string.
 expect_detect raw_string "sorry" \
-'def raw : String := r#"/- "quoted" -/"#
+'def raw : String := r#" " /- "#
 theorem leak : False := sorry
+def e : String := "-/"
+'
+
+# r"..." with zero hashes is NOT a Lean raw string: it is identifier r applied
+# to a normal string with \" escapes, so the escaped quote ends nothing and
+# /- stays inside the string.
+expect_detect r_ident_plain_string "sorry" \
+'def x := r"\" /-"
+theorem leak : False := sorry
+def e := "-/"
 '
 
 # Guillemet identifier containing "/-" must not open a block comment.

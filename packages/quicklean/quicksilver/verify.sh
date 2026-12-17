@@ -177,12 +177,13 @@ def strip_comments(src: str) -> str:
         if src[i:i+2] == "/-":
             i = skip_block_comment(i)
             continue
-        # Raw string literal: r"..." or r#"..."# (any hash count).
+        # Raw string literal: r#"..."# (one or more hashes; bare r"..." is an
+        # identifier applied to a normal string with backslash escapes).
         if c == "r" and not preceded_by_ident:
             j = i + 1
             while j < n and src[j] == "#":
                 j += 1
-            if j < n and src[j] == '"':
+            if j > i + 1 and j < n and src[j] == '"':
                 end_marker = '"' + "#" * (j - (i + 1))
                 k = src.find(end_marker, j + 1)
                 k = n if k < 0 else k + len(end_marker)
