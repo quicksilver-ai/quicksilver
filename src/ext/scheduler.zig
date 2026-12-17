@@ -10,8 +10,9 @@
 //!   `abortRound()` is rejected so two tickets can never share a `signal_value`.
 //! - `committed_timeline` only advances inside `submitAsync` AFTER `cb.commitAsync()` succeeds,
 //!   and checks against `u64` overflow (`maxInt(u64)`), so `abortRound()` leaves no dangling wait.
-//! - `submitAsync` takes `cb: *CommandBuffer`, moves ownership into `inflight[slot]`, and clears
-//!   `cb.raw = null` so caller `errdefer cb.release()` can never double-release.
+//! - `submitAsync` takes `step: *qs.llm.Step`, submits via `step.submitForScheduler`, moves
+//!   ownership into `inflight[slot]`, and marks caller's `step` moved so `defer step.deinit()`
+//!   keeps all KV leases pinned until `waitSlot` calls `step.wait()` (`D01`).
 //! - `waitSlot` always clears `inflight[slot] = null` (even on execution error); GPU execution
 //!   failure marks the timeline `poisoned = true`, blocking new acquisitions/commits until all
 //!   in-flight work is drained and `resetTimeline(dev)` installs a fresh event timeline.
@@ -22,15 +23,16 @@ const types = @import("../types.zig");
 const device = @import("../device.zig");
 const arena_mod = @import("../arena.zig");
 const encoder_mod = @import("../encoder.zig");
+const llm_mod = @import("../llm.zig");
 const Error = types.Error;
 const Arena = arena_mod.Arena;
 const Event = device.Event;
-const CommandBuffer = encoder_mod.CommandBuffer;
+const Step = llm_mod.Step;
 const GpuTiming = encoder_mod.GpuTiming;
 
 pub const DoubleBufferedScheduler = struct {
     arenas: [2]Arena,
-    inflight: [2]?CommandBuffer = .{ null, null },
+    inflight: [2]?Step = .{ null, null },
     active_gen: [2]u64 = .{ 0, 0 },
     slot_signal: [2]u64 = .{ 0, 0 },
     recording_slot: ?u1 = null,
@@ -163,10 +165,11 @@ pub const DoubleBufferedScheduler = struct {
         });
     }
 
-    /// Submit `cb` asynchronously for `ticket.slot`, consuming the active recording reservation,
-    /// transferring command buffer ownership into the scheduler (`cb.raw` is nulled on success),
+    /// Submit `step` asynchronously for `ticket.slot`, consuming the active recording reservation,
+    /// transferring step ownership (including all bound KV leases) into the scheduler, marking the
+    /// caller's `step` moved (`defer step.deinit()` becomes a no-op keeping pins alive until `waitSlot`),
     /// and advancing `committed_timeline` strictly by 1.
-    pub fn submitAsync(self: *DoubleBufferedScheduler, ticket: RoundTicket, cb: *CommandBuffer) Error!void {
+    pub fn submitAsync(self: *DoubleBufferedScheduler, ticket: RoundTicket, step: *Step) Error!void {
         if (self.poisoned) return Error.UnsupportedOperation;
         const rec = self.recording_slot orelse return Error.UnsupportedOperation;
         if (rec != ticket.slot) return Error.UnsupportedOperation;
@@ -177,11 +180,14 @@ pub const DoubleBufferedScheduler = struct {
         if (ticket.signal_value != self.committed_timeline + 1 or ticket.signal_value != self.slot_signal[ticket.slot]) {
             return Error.UnsupportedOperation;
         }
-        if (cb.raw == null) return Error.CommandBufferCommitFailed;
-        try cb.commitAsync();
+        const moved = try step.submitAndTransferToScheduler(
+            if (ticket.wait_value > 0) ticket.event else null,
+            ticket.wait_value,
+            ticket.event,
+            ticket.signal_value,
+        );
         self.recording_slot = null;
-        self.inflight[ticket.slot] = cb.*;
-        cb.raw = null;
+        self.inflight[ticket.slot] = moved;
         self.committed_timeline = ticket.signal_value;
         self.emitTrace(.{
             .op = .commit,
@@ -193,18 +199,19 @@ pub const DoubleBufferedScheduler = struct {
         });
     }
 
-    /// Wait for a specific submitted slot and return its GPU execution timing.
-    /// Always clears `inflight[slot]` even if GPU execution failed; failure poisons the timeline.
+    /// Wait for a specific submitted slot via `step.wait()`, completing any bound KV leases,
+    /// and return its GPU execution timing. Always clears `inflight[slot]` even on failure.
     pub fn waitSlot(self: *DoubleBufferedScheduler, slot: u1) Error!GpuTiming {
-        if (self.inflight[slot]) |*cb| {
+        if (self.inflight[slot]) |*step| {
             const gen = self.active_gen[slot];
             const sig = self.slot_signal[slot];
             const wait_v = if (sig > 0) sig - 1 else 0;
             defer {
+                step.deinit();
                 self.inflight[slot] = null;
                 self.slot_signal[slot] = 0;
             }
-            const timing = cb.wait() catch |e| {
+            const timing = step.wait() catch |e| {
                 self.poisoned = true;
                 self.emitTrace(.{
                     .op = .complete,
