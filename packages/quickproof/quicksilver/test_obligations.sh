@@ -493,6 +493,44 @@ theorem bad_rho_refute : PairRefuteClaim rhoRef qsLoop mlxDiff relRms caseLoop w
 theorem deg_equiv : PairEquivClaim qsLoop qsLoop relRms caseLoop := by
   unfold PairEquivClaim; decide +kernel
 
+def rmsCaveats : Array String :=
+  #[nanPropagationCaveat, gpuLoweringPrecisionCaveat]
+
+def testCommitSha : String := "0123456789abcdef0123456789abcdef01234567"
+def otherCommitSha : String := "fedcba9876543210fedcba9876543210fedcba98"
+def testWorkflowId : String := "quicksilver-ai/quicksilver/.github/workflows/verdict.yml@refs/heads/main"
+def testBinSha : String := "9999999999999999999999999999999999999999999999999999999999999999"
+
+def testCaveatCtx : CaveatAuditContext := {
+  commitSha := testCommitSha
+  expectedWorkflowIdentity := testWorkflowId
+  currentRunId := some "run-1001"
+}
+
+def rmsCaveatRegistry : Array CaveatRegistryEntry := #[
+  { id := nanPropagationCaveat, irDialect := "air", requiresOpFamily := true, requiresShape := false
+    familyTests := #[{ opFamily := "rms_norm", tests := #["caveat:nan_rmsnorm"] }] },
+  { id := gpuLoweringPrecisionCaveat, irDialect := "air", requiresOpFamily := true, requiresShape := true
+    globalTests := #["caveat:air_fmuladd_fusion", "caveat:air_subnormal_flush"]
+    familyTests := #[{
+      opFamily := "rms_norm", shape := some "H8192_ls1024_w1_res0"
+      tests := #["caveat:precision_rmsnorm_H8192"]
+    }] }
+]
+
+def deviceProv : CaveatTestProvenance :=
+  .attestedDeviceFragment "dev-run-42" testCommitSha testBinSha testWorkflowId true
+
+def ciProv : CaveatTestProvenance :=
+  .sameCiRun "run-1001" testCommitSha testWorkflowId
+
+def rmsCaveatTestsPassed : Array CaveatTestResult := #[
+  { testId := "caveat:nan_rmsnorm", status := .passed, provenance := some deviceProv },
+  { testId := "caveat:precision_rmsnorm_H8192", status := .passed, provenance := some deviceProv },
+  { testId := "caveat:air_fmuladd_fusion", status := .passed, provenance := some deviceProv },
+  { testId := "caveat:air_subnormal_flush", status := .passed, provenance := some ciProv }
+]
+
 def mkBaseGen (env : Lean.Environment) (unitHash qsHash mlxHash fileHash outHash : String)
     (fd : FirstDiff) : Lean.Elab.Command.CommandElabM (Array GeneratedUnit) := do
   let hashOf (n : Lean.Name) : Lean.Elab.Command.CommandElabM UInt64 := do
@@ -511,14 +549,16 @@ def mkBaseGen (env : Lean.Environment) (unitHash qsHash mlxHash fileHash outHash
   return #[
     { unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unitHash := unitHash, wholeUnit := true
       termHashes := ths, qsIrHash := some qsHash, mlxIrHash := some mlxHash
-      leanFileSha256 := some fileHash, outTermHashes := some (outHash, outHash) },
+      leanFileSha256 := some fileHash, outTermHashes := some (outHash, outHash)
+      caveats := some rmsCaveats },
     { unit := "rms_norm_bf16/single/H256_diff", unitHash := unitHash, wholeUnit := true
       termHashes := ths, qsIrHash := some qsHash, mlxIrHash := some mlxHash
-      leanFileSha256 := some fileHash },
+      leanFileSha256 := some fileHash, caveats := some rmsCaveats },
     { unit := "rms_norm_bf16/unverified_pair", unitHash := unitHash, wholeUnit := true
       termHashes := ths, qsIrHash := some qsHash, mlxIrHash := some mlxHash
       firstDiffReason := some "cell=out[0] path=[1,0,0] qs=fmul(inv,x) mlx=fmul(x,inv)"
-      firstDiff := some fd, searchSummaryFile := some "search/rms_unverified.json" }
+      firstDiff := some fd, searchSummaryFile := some "search/rms_unverified.json"
+      caveats := some rmsCaveats }
   ]
 
 end IrEquivTest
@@ -579,25 +619,32 @@ run_cmd do
   let ledger : Array LedgerObligation := #[
     { id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
       unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+      opFamily := some "rms_norm", provedShape := some "H8192_ls1024_w1_res0", caveats := rmsCaveats
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none },
     { id := "rms_norm_bf16/single/H256_diff", unit := "rms_norm_bf16/single/H256_diff"
       unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+      opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop (some refOk) },
     { id := "rms_norm_bf16/missing_witness", unit := "rms_norm_bf16/unverified_pair"
       unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+      opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop (some refOk) },
     { id := "rms_norm_bf16/forged_refute", unit := "rms_norm_bf16/single/H256_diff"
       unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+      opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop (some refOk) },
     { id := "rms_norm_bf16/bad_rho_refute", unit := "rms_norm_bf16/single/H256_diff"
       unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+      opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop (some refBadRho) },
     { id := "rms_norm_bf16/absent_unit", unit := "rms_norm_bf16/not_generated"
       unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+      opFamily := some "gemv", provedShape := some "H4096", caveats := rmsCaveats
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none }
   ]
 
-  let report ← Elab.Command.liftTermElabM (auditLedger ledger gen)
+  let report ← Elab.Command.liftTermElabM
+    (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx))
   let findRes (id : String) : Elab.Command.CommandElabM ObligationAuditResult := do
     match report.obligations.find? (fun r => r.id == id) with
     | some r => pure r
@@ -608,12 +655,14 @@ run_cmd do
     if let .refuted _ := r.status then
       unless r.refutationScope == some "reference_model" do
         throwError "non-counterexample reached status refuted: {repr r}"
+    unless r.caveats == rmsCaveats && r.irDialect == some "air" && r.opFamily.isSome do
+      throwError "missing caveat metadata on ir_equiv result: {repr r}"
 
   let r1 ← findRes "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
   unless r1.status == .proved && r1.qsIrHash == some qsHash && r1.mlxIrHash == some mlxHash
       && r1.leanFileSha256 == some fileHash && r1.outTermHashes == some (outHash, outHash)
-      && r1.refutationScope == none do
-    throwError "expected proved with dual hashes for r1, got {repr r1}"
+      && r1.refutationScope == none && r1.caveatTestsPassed.size == 4 do
+    throwError "expected proved with dual hashes and 4 covering tests for r1, got {repr r1}"
 
   let r2 ← findRes "rms_norm_bf16/single/H256_diff"
   unless r2.status == .refuted "ref:rho_v1_l2r_cr"
@@ -656,9 +705,10 @@ run_cmd do
   let ledger : Array LedgerObligation := #[{
     id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
     unitHash := staleHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := rmsCaveats
     claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
   }]
-  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen)
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
 EOF
 
 run_ir_fail reject_ir_stale_qs_ir_hash "qs_ir_hash mismatch" <<'EOF'
@@ -676,9 +726,10 @@ run_cmd do
   let ledger : Array LedgerObligation := #[{
     id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
     unitHash := unitHash, wholeUnit := true, qsIrHash := some badHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := rmsCaveats
     claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
   }]
-  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen)
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
 EOF
 
 run_ir_fail reject_ir_stale_mlx_ir_hash "mlx_ir_hash mismatch" <<'EOF'
@@ -696,9 +747,10 @@ run_cmd do
   let ledger : Array LedgerObligation := #[{
     id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
     unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some badHash
+    opFamily := some "rms_norm", caveats := rmsCaveats
     claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
   }]
-  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen)
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
 EOF
 
 run_ir_fail reject_ir_missing_ir_hashes "AUDIT INTEGRITY ERROR" <<'EOF'
@@ -715,9 +767,10 @@ run_cmd do
   let ledger : Array LedgerObligation := #[{
     id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
     unitHash := unitHash, wholeUnit := true, qsIrHash := none, mlxIrHash := none
+    opFamily := some "rms_norm", caveats := rmsCaveats
     claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
   }]
-  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen)
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
 EOF
 
 run_ir_fail reject_ir_term_hash_mismatch "term hash mismatch" <<'EOF'
@@ -736,9 +789,10 @@ run_cmd do
   let ledger : Array LedgerObligation := #[{
     id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
     unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := rmsCaveats
     claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
   }]
-  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen)
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
 EOF
 
 run_ir_fail reject_ir_forged_equiv "not definitionally equal to PairEquivClaim" <<'EOF'
@@ -755,9 +809,10 @@ run_cmd do
   let ledger : Array LedgerObligation := #[{
     id := "rms_norm_bf16/forged_equiv", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
     unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := rmsCaveats
     claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
   }]
-  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen)
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
 EOF
 
 run_ir_fail reject_ir_degenerate_same_def "degenerate ir_equiv claim" <<'EOF'
@@ -774,9 +829,314 @@ run_cmd do
   let ledger : Array LedgerObligation := #[{
     id := "rms_norm_bf16/degenerate", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
     unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := rmsCaveats
     claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.qsLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
   }]
-  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen)
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+# 7. Caveat requirements, caveat registry integrity, shape/provenance enforcement, and NaN-only notes.
+run_ir_pass caveat_test_outcomes_and_nan_note <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+
+run_cmd do
+  let env ← getEnv
+  let unitHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let qsHash := "1111111111111111111111111111111111111111111111111111111111111111"
+  let mlxHash := "2222222222222222222222222222222222222222222222222222222222222222"
+  let fd : FirstDiff := { cell := { buf := "out", idx := 0 }, path := #[0], qs := { head := "fmul", fn := "qs", block := "b0", inst := 1, ssa := "%1" }, mlx := { head := "fmul", fn := "mlx", block := "b0", inst := 1, ssa := "%1" } }
+  let gen ← mkBaseGen env unitHash qsHash mlxHash qsHash qsHash fd
+  let obProved : LedgerObligation := {
+    id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
+    unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", provedShape := some "H8192_ls1024_w1_res0", caveats := rmsCaveats
+    claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
+  }
+
+  let hasSubstr (haystack needle : String) : Bool :=
+    (haystack.splitOn needle).length > 1
+
+  let expectUnverified (label : String) (substr : String) (rep : AuditReport) :
+      Elab.Command.CommandElabM Unit := do
+    match rep.obligations[0]? with
+    | some r =>
+      match r.status with
+      | .unverified reason =>
+        unless hasSubstr reason substr && r.caveats == rmsCaveats && r.refutationScope == none do
+          throwError "{label}: expected unverified containing '{substr}', got {repr r}"
+      | other => throwError "{label}: expected unverified, got {repr other}"
+    | none => throwError "{label}: missing result"
+
+  -- 7a. Missing caveat test results (e.g. headless CI) MUST block `.proved` -> `.unverified`.
+  expectUnverified "7a_empty_tests" "missing from test results"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry #[] (some testCaveatCtx)))
+
+  -- 7b. Missing provenance context MUST block `.proved` -> `.unverified`.
+  expectUnverified "7b_missing_ctx" "caveat provenance context missing"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed none))
+
+  -- 7c. An `unverified` covering test MUST block `.proved` -> `.unverified`.
+  let testsUnv : Array CaveatTestResult := #[
+    { testId := "caveat:nan_rmsnorm", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:precision_rmsnorm_H8192", status := .unverified "no GPU runner" },
+    { testId := "caveat:air_fmuladd_fusion", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:air_subnormal_flush", status := .passed, provenance := some ciProv }
+  ]
+  expectUnverified "7c_unverified_test" "caveat:precision_rmsnorm_H8192"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsUnv (some testCaveatCtx)))
+
+  -- 7d. A `failed` covering test MUST block `.proved` -> `.unverified` (never `.refuted`).
+  let testsFail : Array CaveatTestResult := #[
+    { testId := "caveat:nan_rmsnorm", status := .failed "bit mismatch on quiet NaN" },
+    { testId := "caveat:precision_rmsnorm_H8192", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:air_fmuladd_fusion", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:air_subnormal_flush", status := .passed, provenance := some ciProv }
+  ]
+  expectUnverified "7d_failed_test" "failed in this run"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsFail (some testCaveatCtx)))
+
+  -- 7e. Passing test WITHOUT provenance MUST block `.proved` -> `.unverified`.
+  let testsNoProv := rmsCaveatTestsPassed.map fun t => { t with provenance := none }
+  expectUnverified "7e_no_provenance" "missing accepted provenance"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsNoProv (some testCaveatCtx)))
+
+  -- 7f. Device fragment for a DIFFERENT commit MUST NOT count -> `.unverified`.
+  let wrongCommitProv : CaveatTestProvenance :=
+    .attestedDeviceFragment "dev-run-42" otherCommitSha testBinSha testWorkflowId true
+  let testsWrongCommit : Array CaveatTestResult := #[
+    { testId := "caveat:nan_rmsnorm", status := .passed, provenance := some wrongCommitProv },
+    { testId := "caveat:precision_rmsnorm_H8192", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:air_fmuladd_fusion", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:air_subnormal_flush", status := .passed, provenance := some ciProv }
+  ]
+  expectUnverified "7f_wrong_commit" "!= audit commit"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsWrongCommit (some testCaveatCtx)))
+
+  -- 7g. Unverified device fragment attestation MUST NOT count -> `.unverified`.
+  let unverifiedAttest : CaveatTestProvenance :=
+    .attestedDeviceFragment "dev-run-42" testCommitSha testBinSha testWorkflowId false
+  let testsUnvAttest : Array CaveatTestResult := #[
+    { testId := "caveat:nan_rmsnorm", status := .passed, provenance := some unverifiedAttest },
+    { testId := "caveat:precision_rmsnorm_H8192", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:air_fmuladd_fusion", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:air_subnormal_flush", status := .passed, provenance := some ciProv }
+  ]
+  expectUnverified "7g_unverified_attestation" "attestation is not verified"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsUnvAttest (some testCaveatCtx)))
+
+  -- 7h. Wrong workflow identity MUST NOT count -> `.unverified`.
+  let wrongWfProv : CaveatTestProvenance :=
+    .sameCiRun "run-1001" testCommitSha "fork/quicksilver/.github/workflows/verdict.yml@refs/heads/evil"
+  let testsWrongWf : Array CaveatTestResult := #[
+    { testId := "caveat:nan_rmsnorm", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:precision_rmsnorm_H8192", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:air_fmuladd_fusion", status := .passed, provenance := some deviceProv },
+    { testId := "caveat:air_subnormal_flush", status := .passed, provenance := some wrongWfProv }
+  ]
+  expectUnverified "7h_wrong_workflow" "!= expected"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsWrongWf (some testCaveatCtx)))
+
+  -- 7i. Proved candidate with unmapped op_family (`gemv`) or unmapped proved_shape (`H4096`)
+  --     MUST NOT count as `.proved` (even when `globalTests` are present).
+  let obGemv := { obProved with opFamily := some "gemv", provedShape := some "H4096" }
+  expectUnverified "7i_unmapped_family" "has no covering unit tests registered for op_family 'gemv'"
+    (← Elab.Command.liftTermElabM (auditLedger #[obGemv] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx)))
+
+  let obOtherShape := { obProved with provedShape := some "H4096_ls1024_w1_res0" }
+  expectUnverified "7i_unmapped_shape" "shape 'H4096_ls1024_w1_res0'"
+    (← Elab.Command.liftTermElabM (auditLedger #[obOtherShape] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx)))
+
+  -- 7j. NaN-only caveat note on a term difference stays `.unverified` with note preserved
+  --     (never turns into `.proved` and never becomes `.refuted`).
+  let nanNote := "nan_only_difference: payload differs under ref:rho_v1_l2r_cr"
+  let obNanNote : LedgerObligation := {
+    id := "rms_norm_bf16/nan_note_diff", unit := "rms_norm_bf16/unverified_pair"
+    unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats, caveatNotes := #[nanNote]
+    claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop none
+  }
+  let repNan ← Elab.Command.liftTermElabM
+    (auditLedger #[obNanNote] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx))
+  match repNan.obligations[0]? with
+  | some r =>
+    match r.status with
+    | .unverified _ =>
+      unless r.caveatNotes == #[nanNote] && r.refutationScope == none && r.caveats == rmsCaveats do
+        throwError "unexpected metadata on NaN-note row: {repr r}"
+    | other => throwError "NaN-only note must never turn term diff into proved/refuted, got {repr other}"
+  | none => throwError "missing result for repNan"
+EOF
+
+run_ir_fail reject_ir_missing_nan_caveat "missing required caveat 'nan_propagation_not_covered'" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let env ← getEnv
+  let unitHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let qsHash := "1111111111111111111111111111111111111111111111111111111111111111"
+  let mlxHash := "2222222222222222222222222222222222222222222222222222222222222222"
+  let fd : FirstDiff := { cell := { buf := "out", idx := 0 }, path := #[], qs := { head := "", fn := "", block := "", inst := 0, ssa := "" }, mlx := { head := "", fn := "", block := "", inst := 0, ssa := "" } }
+  let gen ← mkBaseGen env unitHash qsHash mlxHash qsHash qsHash fd
+  let ledger : Array LedgerObligation := #[{
+    id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
+    unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := #[gpuLoweringPrecisionCaveat]
+    claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
+  }]
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_ir_missing_precision_caveat "missing required caveat 'gpu_lowering_precision_not_covered'" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let env ← getEnv
+  let unitHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let qsHash := "1111111111111111111111111111111111111111111111111111111111111111"
+  let mlxHash := "2222222222222222222222222222222222222222222222222222222222222222"
+  let fd : FirstDiff := { cell := { buf := "out", idx := 0 }, path := #[], qs := { head := "", fn := "", block := "", inst := 0, ssa := "" }, mlx := { head := "", fn := "", block := "", inst := 0, ssa := "" } }
+  let gen ← mkBaseGen env unitHash qsHash mlxHash qsHash qsHash fd
+  let ledger : Array LedgerObligation := #[{
+    id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
+    unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := #[nanPropagationCaveat]
+    claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
+  }]
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_ir_unsupported_dialect "unsupported ir_dialect 'ptx'" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let env ← getEnv
+  let unitHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let qsHash := "1111111111111111111111111111111111111111111111111111111111111111"
+  let mlxHash := "2222222222222222222222222222222222222222222222222222222222222222"
+  let fd : FirstDiff := { cell := { buf := "out", idx := 0 }, path := #[], qs := { head := "", fn := "", block := "", inst := 0, ssa := "" }, mlx := { head := "", fn := "", block := "", inst := 0, ssa := "" } }
+  let gen ← mkBaseGen env unitHash qsHash mlxHash qsHash qsHash fd
+  let ledger : Array LedgerObligation := #[{
+    id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
+    unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    irDialect := "ptx", opFamily := some "rms_norm", caveats := rmsCaveats
+    claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
+  }]
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_ir_missing_op_family "requires non-empty op_family" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let env ← getEnv
+  let unitHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let qsHash := "1111111111111111111111111111111111111111111111111111111111111111"
+  let mlxHash := "2222222222222222222222222222222222222222222222222222222222222222"
+  let fd : FirstDiff := { cell := { buf := "out", idx := 0 }, path := #[], qs := { head := "", fn := "", block := "", inst := 0, ssa := "" }, mlx := { head := "", fn := "", block := "", inst := 0, ssa := "" } }
+  let gen ← mkBaseGen env unitHash qsHash mlxHash qsHash qsHash fd
+  let ledger : Array LedgerObligation := #[{
+    id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
+    unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := none, caveats := rmsCaveats
+    claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
+  }]
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_ir_unregistered_caveat "is not registered in caveat registry" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let env ← getEnv
+  let unitHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let qsHash := "1111111111111111111111111111111111111111111111111111111111111111"
+  let mlxHash := "2222222222222222222222222222222222222222222222222222222222222222"
+  let fd : FirstDiff := { cell := { buf := "out", idx := 0 }, path := #[], qs := { head := "", fn := "", block := "", inst := 0, ssa := "" }, mlx := { head := "", fn := "", block := "", inst := 0, ssa := "" } }
+  let gen ← mkBaseGen env unitHash qsHash mlxHash qsHash qsHash fd
+  let ledger : Array LedgerObligation := #[{
+    id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
+    unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := rmsCaveats.push "mystery_caveat"
+    claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
+  }]
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_invalid_caveat_context "invalid caveat audit context commit_sha" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badCtx : CaveatAuditContext := { commitSha := "not-a-git-sha", expectedWorkflowIdentity := testWorkflowId }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] (some badCtx))
+EOF
+
+run_ir_fail reject_ir_duplicate_caveat "duplicate caveat id" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let env ← getEnv
+  let unitHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let qsHash := "1111111111111111111111111111111111111111111111111111111111111111"
+  let mlxHash := "2222222222222222222222222222222222222222222222222222222222222222"
+  let fd : FirstDiff := { cell := { buf := "out", idx := 0 }, path := #[], qs := { head := "", fn := "", block := "", inst := 0, ssa := "" }, mlx := { head := "", fn := "", block := "", inst := 0, ssa := "" } }
+  let gen ← mkBaseGen env unitHash qsHash mlxHash qsHash qsHash fd
+  let ledger : Array LedgerObligation := #[{
+    id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
+    unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := #[nanPropagationCaveat, nanPropagationCaveat, gpuLoweringPrecisionCaveat]
+    claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
+  }]
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_ir_gen_caveats_mismatch "caveats mismatch between ledger and generator" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let env ← getEnv
+  let unitHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let qsHash := "1111111111111111111111111111111111111111111111111111111111111111"
+  let mlxHash := "2222222222222222222222222222222222222222222222222222222222222222"
+  let gen : Array GeneratedUnit := #[{
+    unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unitHash := unitHash, wholeUnit := true
+    qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    termHashes := #[], caveats := some #[nanPropagationCaveat]
+  }]
+  let ledger : Array LedgerObligation := #[{
+    id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0", unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
+    unitHash := unitHash, wholeUnit := true, qsIrHash := some qsHash, mlxIrHash := some mlxHash
+    opFamily := some "rms_norm", caveats := rmsCaveats
+    claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
+  }]
+  let _ ← Elab.Command.liftTermElabM (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_duplicate_registry_entry "duplicate caveat registry entry" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let dupReg := rmsCaveatRegistry.push rmsCaveatRegistry[0]!
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] dupReg #[])
+EOF
+
+run_ir_fail reject_duplicate_caveat_test_result "duplicate caveat test result" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let dupTests := rmsCaveatTestsPassed.push rmsCaveatTestsPassed[0]!
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry dupTests)
 EOF
 
 expect_fail reject_native_decide_obligation "forbidden assumption" <<'EOF'
