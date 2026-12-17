@@ -13,6 +13,8 @@ const license = @import("license.zig");
 const patcher = @import("patcher.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
+const gc = @import("gc.zig");
+const resolution = @import("resolution.zig");
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
     const sample =
@@ -3281,6 +3283,496 @@ test "quickpack.activation: reader lease shares project, pins store across relea
     try std.testing.expectEqual(@as(usize, 1), state.recovered);
 }
 
+test "quickpack.activation: exclusive and shared project locks report contention" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const dir = try std.fmt.allocPrintSentinel(alloc, "{s}/project", .{root}, 0);
+    defer alloc.free(dir);
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+
+    // Readers share the lock concurrently.
+    const r1 = try activation.acquireShared(dir);
+    const r2 = try activation.acquireShared(dir);
+    activation.release(r2);
+
+    // A writer cannot take the lock while a reader lease is open; releasing
+    // one of two leases still leaves the writer busy.
+    const r3 = try activation.acquireShared(dir);
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(dir));
+    activation.release(r1);
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(dir));
+    activation.release(r3);
+
+    // Once all leases drop, the exclusive lock succeeds and excludes both modes.
+    const w = try activation.acquireExclusive(dir);
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(dir));
+    try std.testing.expectError(error.InstallBusy, activation.acquireShared(dir));
+    activation.release(w);
+
+    const missing = try std.fmt.allocPrintSentinel(alloc, "{s}/missing", .{root}, 0);
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, activation.acquireShared(missing));
+    try std.testing.expectError(error.FileNotFound, activation.acquireExclusive(missing));
+}
+
+const CwdGuard = struct {
+    io: std.Io,
+    a: std.mem.Allocator,
+    prev: [:0]u8,
+
+    fn enter(io: std.Io, a: std.mem.Allocator, rel: []const u8) !CwdGuard {
+        const prev = try std.process.currentPathAlloc(io, a);
+        errdefer a.free(prev);
+        const abs = try std.Io.Dir.cwd().realPathFileAlloc(io, rel, a);
+        defer a.free(abs);
+        try std.process.setCurrentPath(io, abs);
+        return .{ .io = io, .a = a, .prev = prev };
+    }
+
+    fn leave(self: *CwdGuard) void {
+        std.process.setCurrentPath(self.io, self.prev) catch @panic("restore cwd failed");
+        self.a.free(self.prev);
+    }
+};
+
+fn writeSlot(
+    io: std.Io,
+    root: []const u8,
+    alloc: std.mem.Allocator,
+    id: []const u8,
+    parent: ?[]const u8,
+    pin: bool,
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    const store = try std.fmt.allocPrint(alloc, "{s}/.qpk-history/{s}/store", .{ root, id });
+    defer alloc.free(store);
+    try cwd.createDirPath(io, store);
+    const lock = try std.fmt.allocPrint(alloc, "{s}/.qpk-lock", .{store});
+    defer alloc.free(lock);
+    try cwd.writeFile(io, .{ .sub_path = lock, .data = "version: 1\npackages: {}\n" });
+    if (parent) |p| {
+        const prev = try std.fmt.allocPrint(alloc, "{s}/.qpk-previous", .{store});
+        defer alloc.free(prev);
+        try cwd.writeFile(io, .{ .sub_path = prev, .data = p });
+        const pin_path = try std.fmt.allocPrint(alloc, "{s}/.pin", .{store});
+        defer alloc.free(pin_path);
+        if (pin) try cwd.writeFile(io, .{ .sub_path = pin_path, .data = "" });
+    } else if (pin) {
+        const pin_path = try std.fmt.allocPrint(alloc, "{s}/.pin", .{store});
+        defer alloc.free(pin_path);
+        try cwd.writeFile(io, .{ .sub_path = pin_path, .data = "" });
+    }
+}
+
+test "quickpack.gc: protection rules keep active chain, pins, busy leases, and unknown slots" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const cwd = std.Io.Dir.cwd();
+
+    // Project history: live -> A -> B; orphan C; pinned D -> E.
+    const live = try std.fmt.allocPrint(alloc, "{s}/.quickpack", .{root});
+    defer alloc.free(live);
+    try cwd.createDirPath(io, live);
+    const live_lock = try std.fmt.allocPrint(alloc, "{s}/.qpk-lock", .{live});
+    defer alloc.free(live_lock);
+    try cwd.writeFile(io, .{ .sub_path = live_lock, .data = "version: 1\npackages: {}\n" });
+    const live_prev = try std.fmt.allocPrint(alloc, "{s}/.qpk-previous", .{live});
+    defer alloc.free(live_prev);
+    try cwd.writeFile(io, .{ .sub_path = live_prev, .data = "qpk-AAAAAA" });
+    try writeSlot(io, root, alloc, "qpk-AAAAAA", "qpk-BBBBBB", false);
+    try writeSlot(io, root, alloc, "qpk-BBBBBB", null, false);
+    try writeSlot(io, root, alloc, "qpk-CCCCCC", null, false);
+    try writeSlot(io, root, alloc, "qpk-DDDDDD", "qpk-EEEEEE", true);
+    try writeSlot(io, root, alloc, "qpk-EEEEEE", null, false);
+
+    // Unknown slot name and an unknown extra file in a slot are retained.
+    const unknown_dir = try std.fmt.allocPrint(alloc, "{s}/.qpk-history/qpk-XXXXXX", .{root});
+    defer alloc.free(unknown_dir);
+    try cwd.createDirPath(io, unknown_dir);
+    const unknown_file = try std.fmt.allocPrint(alloc, "{s}/user.txt", .{unknown_dir});
+    defer alloc.free(unknown_file);
+    try cwd.writeFile(io, .{ .sub_path = unknown_file, .data = "keep" });
+    const custom_slot = try std.fmt.allocPrint(alloc, "{s}/.qpk-history/qpk-FFFFFF", .{root});
+    defer alloc.free(custom_slot);
+    try writeSlot(io, root, alloc, "qpk-FFFFFF", null, false);
+    const custom_extra = try std.fmt.allocPrint(alloc, "{s}/user.txt", .{custom_slot});
+    defer alloc.free(custom_extra);
+    try cwd.writeFile(io, .{ .sub_path = custom_extra, .data = "keep" });
+
+    var guard = try CwdGuard.enter(io, alloc, root);
+    defer guard.leave();
+
+    // Dry run counts the orphan but removes nothing.
+    const dry = try gc.collect(alloc, io, true);
+    try std.testing.expect(dry.eligible >= 1);
+    try std.testing.expectEqual(@as(usize, 0), dry.removed);
+    try std.testing.expectEqual(@as(?std.Io.File.Kind, .directory), try slotKind(io, ".qpk-history/qpk-CCCCCC"));
+
+    // A shared lease on an orphan slot or its store retains that slot.
+    const orphan_slot = try alloc.dupeSentinel(u8, ".qpk-history/qpk-CCCCCC", 0);
+    defer alloc.free(orphan_slot);
+    const lease = try activation.acquireShared(orphan_slot);
+    const busy_rep = try gc.collect(alloc, io, false);
+    activation.release(lease);
+    try std.testing.expect(busy_rep.kept >= 1);
+    try std.testing.expectEqual(@as(?std.Io.File.Kind, .directory), try slotKind(io, ".qpk-history/qpk-CCCCCC"));
+
+    // A shared lease on a slot's store also retains it.
+    const orphan_store = try alloc.dupeSentinel(u8, ".qpk-history/qpk-CCCCCC/store", 0);
+    defer alloc.free(orphan_store);
+    const store_lease = try activation.acquireShared(orphan_store);
+    _ = try gc.collect(alloc, io, false);
+    activation.release(store_lease);
+    try std.testing.expectEqual(@as(?std.Io.File.Kind, .directory), try slotKind(io, ".qpk-history/qpk-CCCCCC"));
+
+    // Without leases the orphan is collected; active chain, pinned chain, and
+    // unknown or malformed slots survive.
+    const rep = try gc.collect(alloc, io, false);
+    try std.testing.expect(rep.removed >= 1);
+    try std.testing.expectEqual(@as(?std.Io.File.Kind, null), try slotKind(io, ".qpk-history/qpk-CCCCCC"));
+    for ([_][]const u8{
+        ".quickpack",
+        ".qpk-history/qpk-AAAAAA",
+        ".qpk-history/qpk-BBBBBB",
+        ".qpk-history/qpk-DDDDDD",
+        ".qpk-history/qpk-EEEEEE",
+        ".qpk-history/qpk-XXXXXX",
+        ".qpk-history/qpk-FFFFFF",
+    }) |path| {
+        try std.testing.expectEqual(@as(?std.Io.File.Kind, .directory), try slotKind(io, path));
+    }
+    try expectFileString(io, alloc, ".qpk-history/qpk-FFFFFF/user.txt", "keep");
+}
+
+fn expectFileString(io: std.Io, a: std.mem.Allocator, path: []const u8, expected: []const u8) !void {
+    const data = try readSmallFile(io, a, path);
+    defer a.free(data);
+    try std.testing.expectEqualStrings(expected, data);
+}
+
+fn slotKind(io: std.Io, path: []const u8) !?std.Io.File.Kind {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    return st.kind;
+}
+
+fn readSmallFile(io: std.Io, a: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096));
+}
+
+test "quickpack.gc: refuses pending journal, busy project, missing active store, and broken chains" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const cwd = std.Io.Dir.cwd();
+
+    const live_dir = try std.fmt.allocPrint(alloc, "{s}/.quickpack", .{root});
+    defer alloc.free(live_dir);
+    try cwd.createDirPath(io, live_dir);
+    const lock_path = try std.fmt.allocPrint(alloc, "{s}/.quickpack/.qpk-lock", .{root});
+    defer alloc.free(lock_path);
+    try cwd.writeFile(io, .{ .sub_path = lock_path, .data = "version: 1\npackages: {}\n" });
+    const prev_path = try std.fmt.allocPrint(alloc, "{s}/.quickpack/.qpk-previous", .{root});
+    defer alloc.free(prev_path);
+    try cwd.writeFile(io, .{ .sub_path = prev_path, .data = "qpk-AAAAAA" });
+    try writeSlot(io, root, alloc, "qpk-AAAAAA", "qpk-BBBBBB", false);
+    try writeSlot(io, root, alloc, "qpk-BBBBBB", null, false);
+    try writeSlot(io, root, alloc, "qpk-CCCCCC", null, false);
+
+    var guard = try CwdGuard.enter(io, alloc, root);
+    defer guard.leave();
+
+    // A pending journal or journal metadata blocks collection.
+    const pending = try cwd.createFile(io, ".qpk-history/pending", .{});
+    pending.close(io);
+    try std.testing.expectError(error.RecoveryRequired, gc.collect(alloc, io, false));
+    try cwd.deleteFile(io, ".qpk-history/pending");
+    const journal = try cwd.createFile(io, ".qpk-history/journal", .{});
+    journal.close(io);
+    try std.testing.expectError(error.RecoveryRequired, gc.collect(alloc, io, false));
+    try cwd.deleteFile(io, ".qpk-history/journal");
+
+    // The project writer lock excludes collection while a shared lease is held.
+    const proj_lease = try activation.acquireShared(".");
+    try std.testing.expectError(error.InstallBusy, gc.collect(alloc, io, false));
+    activation.release(proj_lease);
+
+    // A missing parent reference breaks the chain and fails closed.
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-BBBBBB/store/.qpk-previous", .data = "qpk-FFFFFF" });
+    try std.testing.expectError(error.BrokenHistory, gc.collect(alloc, io, false));
+    try std.testing.expectEqual(@as(?std.Io.File.Kind, .directory), try slotKind(io, ".qpk-history/qpk-CCCCCC"));
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-BBBBBB/store/.qpk-previous", .data = "qpk-BBBBBB" });
+
+    // Renaming the live store removes the safe basis for collection.
+    try cwd.rename(".quickpack", cwd, ".quickpack-moved", io);
+    try std.testing.expectError(error.MissingActiveStore, gc.collect(alloc, io, false));
+    try cwd.rename(".quickpack-moved", cwd, ".quickpack", io);
+
+    // Missing active pointer fails closed.
+    try cwd.deleteFile(io, ".quickpack/.qpk-previous");
+    try std.testing.expectError(error.MissingActiveGeneration, gc.collect(alloc, io, false));
+    try std.testing.expectEqual(@as(?std.Io.File.Kind, .directory), try slotKind(io, ".qpk-history/qpk-CCCCCC"));
+}
+
+test "quickpack.resolution: preflight selects warm or stage and rejects drift, misses, and tampering" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const cwd = std.Io.Dir.cwd();
+
+    const mit = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n";
+    for ([_][]const u8{
+        "/proj/upstream",
+        "/proj/.quickpack/libs/fixture",
+        "/proj/patches",
+        "/proj/.quickpack/libs/extra",
+    }) |suffix| {
+        const path = try std.fmt.allocPrint(alloc, "{s}{s}", .{ root, suffix });
+        defer alloc.free(path);
+        try cwd.createDirPath(io, path);
+    }
+    const up_lic = try std.fmt.allocPrint(alloc, "{s}/proj/upstream/LICENSE", .{root});
+    defer alloc.free(up_lic);
+    try cwd.writeFile(io, .{ .sub_path = up_lic, .data = mit });
+    const up_data = try std.fmt.allocPrint(alloc, "{s}/proj/upstream/data", .{root});
+    defer alloc.free(up_data);
+    try cwd.writeFile(io, .{ .sub_path = up_data, .data = "fixture\n" });
+    const inst_data = try std.fmt.allocPrint(alloc, "{s}/proj/.quickpack/libs/fixture/data", .{root});
+    defer alloc.free(inst_data);
+    try cwd.writeFile(io, .{ .sub_path = inst_data, .data = "fixture\n" });
+    const inst_lic = try std.fmt.allocPrint(alloc, "{s}/proj/.quickpack/libs/fixture/LICENSE", .{root});
+    defer alloc.free(inst_lic);
+    try cwd.writeFile(io, .{ .sub_path = inst_lic, .data = mit });
+    const extra_data = try std.fmt.allocPrint(alloc, "{s}/proj/.quickpack/libs/extra/data", .{root});
+    defer alloc.free(extra_data);
+    try cwd.writeFile(io, .{ .sub_path = extra_data, .data = "extra\n" });
+    const patch_path = try std.fmt.allocPrint(alloc, "{s}/proj/patches/fix.patch", .{root});
+    defer alloc.free(patch_path);
+    try cwd.writeFile(io, .{ .sub_path = patch_path, .data = "--- a/data\n+++ b/data\n@@ -1 +1 @@\n-fixture\n+patched\n" });
+
+    const manifest_yaml =
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\libs:
+        \\  fixture:
+        \\    source: path
+        \\    path: upstream
+        \\
+    ;
+    var m = try manifest.Manifest.parseFromYaml(alloc, manifest_yaml);
+    defer m.deinit();
+    const inputs = try resolution.prepare(&m, "", &.{});
+
+    const proj = try std.fmt.allocPrint(alloc, "{s}/proj", .{root});
+    defer alloc.free(proj);
+    var guard = try CwdGuard.enter(io, alloc, proj);
+    defer guard.leave();
+
+    const fixture_sha = try fetcher.sha256Path(alloc, ".quickpack/libs/fixture");
+    const extra_sha = try fetcher.sha256Path(alloc, ".quickpack/libs/extra");
+    const patch_sha = try fetcher.sha256File(alloc, "patches/fix.patch");
+    const fixture_v2 = try manifest.formatTreeDigestV2(alloc, &fixture_sha);
+    defer alloc.free(fixture_v2);
+    const extra_v2 = try manifest.formatTreeDigestV2(alloc, &extra_sha);
+    defer alloc.free(extra_v2);
+
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    try lf.entries.append(alloc, .{
+        .name = try alloc.dupe(u8, "fixture"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try alloc.dupe(u8, "path:upstream"),
+        .install_path = try alloc.dupe(u8, ".quickpack/libs/fixture"),
+        .sha256 = try alloc.dupe(u8, fixture_v2),
+        .source_sha256 = try alloc.dupe(u8, fixture_v2),
+        .prepared_sha256 = try alloc.dupe(u8, fixture_v2),
+    });
+    try lf.entries.items[0].addRequester(alloc, "demo");
+    try lf.entries.append(alloc, .{
+        .name = try alloc.dupe(u8, "extra"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try alloc.dupe(u8, "path:extra"),
+        .install_path = try alloc.dupe(u8, ".quickpack/libs/extra"),
+        .sha256 = try alloc.dupe(u8, extra_v2),
+    });
+    lf.resolution = try lf.fingerprint(&m, "metal", null, false, inputs);
+    const expected = lf.resolution.?;
+
+    // Complete warm store verifies and replays warm.
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, &m, "metal", expected, false));
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, &m, "metal", expected, true));
+
+    // Resolution drift and legacy locks fail before any store lookup.
+    var wrong_expected = expected;
+    wrong_expected[0] = if (wrong_expected[0] == '0') '1' else '0';
+    try std.testing.expectError(error.ResolutionDrift, resolution.preflight(io, &lf, &m, "metal", wrong_expected, false));
+    lf.resolution = null;
+    try std.testing.expectError(error.IncompleteResolution, resolution.preflight(io, &lf, &m, "metal", expected, false));
+    lf.legacy_v1 = true;
+    try std.testing.expectError(error.LegacyLockfile, resolution.preflight(io, &lf, &m, "metal", expected, false));
+    lf.legacy_v1 = false;
+    lf.resolution = expected;
+
+    // Missing manifest dependency entry or mismatched kind/requester is drift.
+    const saved_kind = lf.entries.items[0].kind;
+    lf.entries.items[0].kind = .kernel;
+    try std.testing.expectError(error.ResolutionDrift, resolution.preflight(io, &lf, &m, "metal", expected, false));
+    lf.entries.items[0].kind = saved_kind;
+    lf.clearRequesters();
+    try std.testing.expectError(error.ResolutionDrift, resolution.preflight(io, &lf, &m, "metal", expected, false));
+    try lf.entries.items[0].addRequester(alloc, "demo");
+    const saved_name = lf.entries.items[0].name;
+    lf.entries.items[0].name = try alloc.dupe(u8, "renamed");
+    try std.testing.expectError(error.IncompleteLockfile, resolution.preflight(io, &lf, &m, "metal", expected, false));
+    alloc.free(lf.entries.items[0].name);
+    lf.entries.items[0].name = saved_name;
+
+    // install_path must match the canonical store slot.
+    const saved_path = lf.entries.items[0].install_path;
+    lf.entries.items[0].install_path = try alloc.dupe(u8, ".quickpack/kernels/fixture");
+    try std.testing.expectError(error.InvalidLockfile, resolution.preflight(io, &lf, &m, "metal", expected, false));
+    alloc.free(lf.entries.items[0].install_path);
+    lf.entries.items[0].install_path = saved_path;
+
+    // Patches must exist and match their locked digest.
+    try lf.entries.items[0].patches.append(alloc, .{ .path = try alloc.dupe(u8, "patches/fix.patch"), .sha256 = try alloc.dupe(u8, &patch_sha) });
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf, &m, "metal", expected, false));
+    try cwd.writeFile(io, .{ .sub_path = "patches/fix.patch", .data = "tampered\n" });
+    try std.testing.expectError(error.PatchDrift, resolution.preflight(io, &lf, &m, "metal", expected, false));
+    try cwd.deleteFile(io, "patches/fix.patch");
+    try std.testing.expectError(error.PatchMissing, resolution.preflight(io, &lf, &m, "metal", expected, false));
+    try cwd.writeFile(io, .{ .sub_path = "patches/fix.patch", .data = "--- a/data\n+++ b/data\n@@ -1 +1 @@\n-fixture\n+patched\n" });
+
+    // Offline mode reports a missing locked object; online mode stages it.
+    try cwd.rename(".quickpack/libs/extra", cwd, ".quickpack/libs/extra-off", io);
+    try std.testing.expectEqual(resolution.Replay.stage, try resolution.preflight(io, &lf, &m, "metal", expected, false));
+    try std.testing.expectError(error.StoreMiss, resolution.preflight(io, &lf, &m, "metal", expected, true));
+    try cwd.rename(".quickpack/libs/extra-off", cwd, ".quickpack/libs/extra", io);
+
+    // Tampered installed content fails with HashMismatch.
+    try cwd.writeFile(io, .{ .sub_path = ".quickpack/libs/fixture/data", .data = "tampered\n" });
+    try std.testing.expectError(error.HashMismatch, resolution.preflight(io, &lf, &m, "metal", expected, false));
+    try cwd.writeFile(io, .{ .sub_path = ".quickpack/libs/fixture/data", .data = "fixture\n" });
+
+    // A dependency that excludes the active endpoint is skipped.
+    var m_other = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\libs:
+        \\  rdna_only:
+        \\    source: path
+        \\    path: upstream
+        \\    endpoints: [rdna4]
+        \\
+    );
+    defer m_other.deinit();
+    var lf_other = manifest.Lockfile.init(alloc);
+    defer lf_other.deinit();
+    const expected_other = try lf_other.fingerprint(&m_other, "metal", null, false, try resolution.prepare(&m_other, "", &.{}));
+    lf_other.resolution = expected_other;
+    try std.testing.expectEqual(resolution.Replay.warm, try resolution.preflight(io, &lf_other, &m_other, "metal", expected_other, false));
+}
+
+test "quickpack.fetcher: failed standalone reinstall leaves the previous install intact" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const cwd = std.Io.Dir.cwd();
+
+    const mit = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n";
+    const up_dir = try std.fmt.allocPrint(alloc, "{s}/upstream", .{root});
+    defer alloc.free(up_dir);
+    try cwd.createDirPath(io, up_dir);
+    const up_lic = try std.fmt.allocPrint(alloc, "{s}/upstream/LICENSE", .{root});
+    defer alloc.free(up_lic);
+    try cwd.writeFile(io, .{ .sub_path = up_lic, .data = mit });
+    const up_data = try std.fmt.allocPrint(alloc, "{s}/upstream/data", .{root});
+    defer alloc.free(up_data);
+    try cwd.writeFile(io, .{ .sub_path = up_data, .data = "v1\n" });
+
+    const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store);
+    const dep_path = try std.fmt.allocPrint(alloc, "{s}/upstream", .{root});
+    defer alloc.free(dep_path);
+
+    var dep: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "fixture"),
+        .kind = .lib,
+        .source = .path,
+        .path = try alloc.dupe(u8, dep_path),
+    };
+    defer dep.deinit(alloc);
+
+    var first = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{ .store_root = store, .run_builds = false });
+    defer first.deinit(alloc);
+    const install_path = try alloc.dupe(u8, first.install_path);
+    defer alloc.free(install_path);
+    const first_data = try std.fmt.allocPrint(alloc, "{s}/data", .{install_path});
+    defer alloc.free(first_data);
+    try expectFileString(io, alloc, first_data, "v1\n");
+    const first_sha = try fetcher.sha256Path(alloc, install_path);
+
+    // The source changes, and the reinstall fails midway at the patch stage
+    // after staging the new tree. The existing install must remain untouched.
+    try cwd.writeFile(io, .{ .sub_path = up_data, .data = "v2\n" });
+    const missing_patch = try std.fmt.allocPrint(alloc, "{s}/missing.patch", .{root});
+    defer alloc.free(missing_patch);
+    try dep.patches.append(alloc, .{ .path = try alloc.dupe(u8, missing_patch), .replace = try alloc.dupe(u8, "data") });
+    try std.testing.expectError(
+        error.PatchFailed,
+        fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{ .store_root = store, .run_builds = false }),
+    );
+    try expectFileString(io, alloc, first_data, "v1\n");
+    const still_sha = try fetcher.sha256Path(alloc, install_path);
+    try std.testing.expectEqualStrings(&first_sha, &still_sha);
+
+    // A license failure after staging also preserves the prior install.
+    dep.patches.items[0].deinit(alloc);
+    dep.patches.items.len = 0;
+    const gpl = try std.fmt.allocPrint(alloc, "{s}/upstream/COPYING", .{root});
+    defer alloc.free(gpl);
+    try cwd.writeFile(io, .{ .sub_path = gpl, .data = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n" });
+    try std.testing.expectError(
+        error.LicenseCheckFailed,
+        fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{ .store_root = store, .run_builds = false }),
+    );
+    try expectFileString(io, alloc, first_data, "v1\n");
+    const still_sha2 = try fetcher.sha256Path(alloc, install_path);
+    try std.testing.expectEqualStrings(&first_sha, &still_sha2);
+
+    // A clean reinstall swaps the staged tree into place and removes staging residue.
+    try cwd.deleteFile(io, gpl);
+    var second = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{ .store_root = store, .run_builds = false });
+    defer second.deinit(alloc);
+    try expectFileString(io, alloc, first_data, "v2\n");
+    try std.testing.expectEqualStrings("MIT", second.license.?);
+    const staging_dir = try std.fmt.allocPrint(alloc, "{s}/.staging", .{store});
+    defer alloc.free(staging_dir);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, staging_dir, .{}));
+}
+
 test {
     std.testing.refAllDecls(yaml);
     std.testing.refAllDecls(scanner);
@@ -3290,4 +3782,6 @@ test {
     std.testing.refAllDecls(patcher);
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
+    std.testing.refAllDecls(gc);
+    std.testing.refAllDecls(resolution);
 }

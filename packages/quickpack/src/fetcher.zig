@@ -607,6 +607,23 @@ pub fn makeUniqueStagingDirIn(
     return dir;
 }
 
+// Publish a fully staged install over an existing destination only after every
+// check has passed; failures before this point leave the previous tree intact.
+fn commitStagedInstall(allocator: Allocator, io: std.Io, stage_rel: []const u8, install_rel: []const u8) FetchError!void {
+    const stage_z = try allocator.dupeSentinel(u8, stage_rel, 0);
+    defer allocator.free(stage_z);
+    const install_z = try allocator.dupeSentinel(u8, install_rel, 0);
+    defer allocator.free(install_z);
+    // Staging directories are private 0700; published installs are world-readable.
+    _ = std.c.chmod(stage_z.ptr, 0o755);
+    if (lstatFileTypeZ(install_z.ptr) == null) {
+        activation.move(stage_z, install_z) catch return FetchError.IoFailed;
+        return;
+    }
+    activation.exchange(stage_z, install_z) catch return FetchError.IoFailed;
+    std.Io.Dir.cwd().deleteTree(io, stage_rel) catch {};
+}
+
 fn makeUniqueStagingDir(allocator: Allocator, io: std.Io, prefix: []const u8, dep_name: []const u8) FetchError![]u8 {
     return makeUniqueStagingDirIn(allocator, io, manifest.STORE_DIR ++ "/.staging", prefix, dep_name);
 }
@@ -1138,18 +1155,24 @@ pub fn installDepWithOptions(
     defer if (url_dest_file) |df| allocator.free(df);
     var computed_pre_digest: ?[64]u8 = null;
 
-    // Clean up partially downloaded or hash-mismatched installs on any error.
-    errdefer cwd.deleteTree(io, install_rel) catch {};
+    // Every fetch, scan, patch, license check, adapter step, and build runs in
+    // a sibling staging directory. The existing install_rel is replaced only by
+    // commitStagedInstall after all checks pass, so a mid-way failure leaves it intact.
+    const stage_rel = try makeUniqueStagingDirIn(allocator, io, staging_parent, "dep", dep.name);
+    defer {
+        cwd.deleteTree(io, stage_rel) catch {};
+        allocator.free(stage_rel);
+    }
 
     switch (dep.source) {
         .path => {
             const src_p = dep.path orelse return FetchError.MissingSourceField;
             if (src_p.len == 0 or src_p[0] == '-') return FetchError.MissingSourceField;
             if (dep.files.items.len > 0) {
-                try copySelection(allocator, io, src_p, install_rel, dep.files.items);
+                try copySelection(allocator, io, src_p, stage_rel, dep.files.items);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
             } else if (dep.subdir) |subdir| {
-                computed_pre_digest = try extractSubdirClean(allocator, io, src_p, subdir, install_rel, dep.name);
+                computed_pre_digest = try extractSubdirClean(allocator, io, src_p, subdir, stage_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}//{s}", .{ src_p, subdir });
             } else {
                 const src_z = try allocator.dupeSentinel(u8, src_p, 0);
@@ -1163,17 +1186,16 @@ pub fn installDepWithOptions(
                 const parent_real = try realpathAlloc(allocator, parent_dir);
                 defer allocator.free(parent_real);
                 if (std.mem.eql(u8, source_real, parent_real) or isStrictlyInside(parent_real, source_real)) return FetchError.PathEscape;
-                cwd.deleteTree(io, install_rel) catch return FetchError.IoFailed;
                 if (kind == std.c.S.IFREG) {
-                    cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
-                    const dest = try childPath(allocator, install_rel, std.fs.path.basename(src_p));
+                    const dest = try childPath(allocator, stage_rel, std.fs.path.basename(src_p));
                     defer allocator.free(dest);
                     try runCmd(io, &.{ "cp", "-P", "--", src_p, dest }, .inherit);
                     url_dest_file = try allocator.dupe(u8, dest);
                 } else if (kind == std.c.S.IFDIR) {
-                    try runCmd(io, &.{ "cp", "-R", "-P", "--", src_p, install_rel }, .inherit);
+                    cwd.deleteTree(io, stage_rel) catch return FetchError.IoFailed;
+                    try runCmd(io, &.{ "cp", "-R", "-P", "--", src_p, stage_rel }, .inherit);
                 } else return FetchError.PathEscape;
-                try runParanoidScan(allocator, install_rel, dep.name);
+                try runParanoidScan(allocator, stage_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
             }
         },
@@ -1200,12 +1222,10 @@ pub fn installDepWithOptions(
                 const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, base_name });
                 defer allocator.free(archive_file);
                 try downloadVerified(allocator, io, url, archive_file, expected);
-                computed_pre_digest = try extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent, archiveLimitsFor(dep));
+                computed_pre_digest = try extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, stage_rel, dep.name, staging_parent, archiveLimitsFor(dep));
                 resolved = try std.fmt.allocPrint(allocator, "{s}//{s}", .{ url, subdir });
             } else {
-                cwd.deleteTree(io, install_rel) catch {};
-                cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
-                const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
+                const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ stage_rel, base_name });
                 url_dest_file = dest_file;
                 try downloadVerified(allocator, io, url, dest_file, expected);
                 resolved = try allocator.dupe(u8, url);
@@ -1301,7 +1321,7 @@ pub fn installDepWithOptions(
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
 
             if (dep.files.items.len > 0) {
-                resolved_commit = try checkoutSelection(allocator, io, git_url, target_ref, dep, staging_parent, install_rel);
+                resolved_commit = try checkoutSelection(allocator, io, git_url, target_ref, dep, staging_parent, stage_rel);
             } else {
                 const git_res = try cloneAndCheckoutGitInStaging(
                     allocator,
@@ -1309,7 +1329,7 @@ pub fn installDepWithOptions(
                     git_url,
                     target_ref,
                     dep.subdir,
-                    install_rel,
+                    stage_rel,
                     dep.name,
                     staging_parent,
                 );
@@ -1329,8 +1349,6 @@ pub fn installDepWithOptions(
             if (!manifest.isSafeRelPath(repo) or rev.len == 0 or rev[0] == '-' or std.mem.indexOfAny(u8, rev, "?# \t\r\n") != null) {
                 return FetchError.MissingSourceField;
             }
-            cwd.deleteTree(io, install_rel) catch {};
-            cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
 
             // Query Hugging Face recursive tree API for the file list at `rev`.
             const api_url = try std.fmt.allocPrint(allocator, "https://huggingface.co/api/models/{s}/tree/{s}?recursive=true", .{ repo, rev });
@@ -1382,7 +1400,7 @@ pub fn installDepWithOptions(
 
                 const dl_url = try std.fmt.allocPrint(allocator, "https://huggingface.co/{s}/resolve/{s}/{s}", .{ repo, rev, fpath });
                 defer allocator.free(dl_url);
-                const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel_dest });
+                const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ stage_rel, rel_dest });
                 defer allocator.free(out_path);
                 if (std.mem.lastIndexOfScalar(u8, out_path, '/')) |slash| {
                     cwd.createDirPath(io, out_path[0..slash]) catch return FetchError.IoFailed;
@@ -1398,7 +1416,7 @@ pub fn installDepWithOptions(
                 return FetchError.SubdirNotFound;
             }
             if (dep.subdir) |sd| {
-                try runParanoidScan(allocator, install_rel, dep.name);
+                try runParanoidScan(allocator, stage_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "hf://{s}//{s}@{s}", .{ repo, sd, rev });
             } else {
                 resolved = try std.fmt.allocPrint(allocator, "hf://{s}@{s}", .{ repo, rev });
@@ -1406,14 +1424,14 @@ pub fn installDepWithOptions(
         },
     }
 
-    const real_install = try realpathAlloc(allocator, install_rel);
+    const real_install = try realpathAlloc(allocator, stage_rel);
     defer allocator.free(real_install);
-    try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-    try runParanoidScan(allocator, install_rel, dep.name);
+    try checkNoEscapingSymlinksRec(allocator, stage_rel, real_install, 0);
+    try runParanoidScan(allocator, stage_rel, dep.name);
 
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
     // URL downloads have already been checked against their raw bytes.
-    const pre_digest = computed_pre_digest orelse try sha256Path(allocator, install_rel);
+    const pre_digest = computed_pre_digest orelse try sha256Path(allocator, stage_rel);
     if (dep.sha256) |expected| {
         const expected_hex = if (std.mem.startsWith(u8, expected, manifest.TREE_DIGEST_PREFIX))
             expected[manifest.TREE_DIGEST_PREFIX.len..]
@@ -1442,7 +1460,7 @@ pub fn installDepWithOptions(
     }
     if (dep.patches.items.len > 0) {
         for (dep.patches.items) |*pref| {
-            const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name) catch |err| switch (err) {
+            const p_sha = patcher.applyPatchRef(allocator, io, stage_rel, pref, dep.name) catch |err| switch (err) {
                 patcher.PatchError.OutOfMemory => return FetchError.OutOfMemory,
                 patcher.PatchError.PatchTargetEscape => return FetchError.PathEscape,
                 patcher.PatchError.PatchSecurityScanFailed => return FetchError.SecurityScanFailed,
@@ -1455,7 +1473,7 @@ pub fn installDepWithOptions(
             try applied_patches.append(allocator, .{ .path = p_path_dup, .sha256 = p_sha_dup });
         }
         // Re-run paranoid scan on the patched dependency directory!
-        try runParanoidScan(allocator, install_rel, dep.name);
+        try runParanoidScan(allocator, stage_rel, dep.name);
     }
 
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
@@ -1476,7 +1494,7 @@ pub fn installDepWithOptions(
     var adapted = adapter.detectAndSynthesize(
         allocator,
         io,
-        install_rel,
+        stage_rel,
         dep.name,
         dep.kind,
         overlay_ptr,
@@ -1498,7 +1516,7 @@ pub fn installDepWithOptions(
 
         const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
         if (!manifest.isSafeName(shim_base)) return FetchError.InvalidAdapter;
-        const shim_dir = try std.fmt.allocPrint(allocator, "{s}/.quickpack-shim", .{install_rel});
+        const shim_dir = try std.fmt.allocPrint(allocator, "{s}/.quickpack-shim", .{stage_rel});
         defer allocator.free(shim_dir);
         cwd.createDirPath(io, shim_dir) catch return FetchError.IoFailed;
         const shim_dst = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ shim_dir, shim_base });
@@ -1510,14 +1528,14 @@ pub fn installDepWithOptions(
     var resolved_adapter: ?[]u8 = null;
     errdefer if (resolved_adapter) |a_str| allocator.free(a_str);
     if (adapted.kind != .native_quickpack) {
-        adapter.writeAdaptedManifest(allocator, io, install_rel, &adapted) catch return FetchError.IoFailed;
+        adapter.writeAdaptedManifest(allocator, io, stage_rel, &adapted) catch return FetchError.IoFailed;
         wrote_adapter_files = true;
         resolved_adapter = try allocator.dupe(u8, adapted.kind.asString());
     }
 
     // Load effective package manifest (synthesized adapter manifest when adapted, else native `quickpack.yaml`).
     var native_pkg_manifest: ?manifest.Manifest = if (adapted.manifest == null)
-        (manifest.loadDepManifest(allocator, io, install_rel) catch null)
+        (manifest.loadDepManifest(allocator, io, stage_rel) catch null)
     else
         null;
     defer if (native_pkg_manifest) |*pm| pm.deinit();
@@ -1551,7 +1569,7 @@ pub fn installDepWithOptions(
         }
     }
 
-    if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
+    if (wrote_adapter_files) try runParanoidScan(allocator, stage_rel, dep.name);
 
     // Mandatory License Compliance & Attribution check — runs UNCONDITIONALLY on the post-adapter
     // tree of EVERY package (native Quicksilver, adapted third-party with its copied shim and
@@ -1560,7 +1578,7 @@ pub fn installDepWithOptions(
     const resolved_license = try runLicenseCheck(
         allocator,
         io,
-        install_rel,
+        stage_rel,
         dep.name,
         dep.kind,
         options.license_policy,
@@ -1568,7 +1586,7 @@ pub fn installDepWithOptions(
     errdefer if (resolved_license) |rl| allocator.free(rl);
 
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
-    const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
+    const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, stage_rel) else pre_digest;
     const ran_build = effective_build != null and options.run_builds;
     if (effective_build) |bcmd| {
         const slot_name = options.store_name orelse dep.name;
@@ -1608,12 +1626,12 @@ pub fn installDepWithOptions(
             }
             try env.put("HOME", home);
             try env.put("TMPDIR", home);
-            try runWithEnvironment(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = install_rel }, &env);
+            try runWithEnvironment(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = stage_rel }, &env);
         }
     }
 
     if (ran_build or wrote_adapter_files) {
-        try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
+        try checkNoEscapingSymlinksRec(allocator, stage_rel, real_install, 0);
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
         if (ran_build and options.enforce_approval and dep.kind == .backend) {
@@ -1622,20 +1640,15 @@ pub fn installDepWithOptions(
             if (entry) |ep| {
                 const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
                 if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
-                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, ep.library });
+                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ stage_rel, ep.library });
                 }
             }
         }
-        try scanPackage(allocator, install_rel, dep.name, built_library);
-    }
-    // Standalone API callers have no transaction to publish the runtime copies.
-    if (!options.defer_wiring) {
-        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins");
-        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends");
+        try scanPackage(allocator, stage_rel, dep.name, built_library);
     }
 
     // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`, including post-patch files!).
-    const final_digest = if (ran_build) try sha256Path(allocator, install_rel) else prepared;
+    const final_digest = if (ran_build) try sha256Path(allocator, stage_rel) else prepared;
     const source_sha = try manifest.formatTreeDigestV2(allocator, &pre_digest);
     errdefer allocator.free(source_sha);
     const prepared_sha = try manifest.formatTreeDigestV2(allocator, &prepared);
@@ -1647,6 +1660,14 @@ pub fn installDepWithOptions(
     const recipe_dup = if (dep.applied_recipe) |rn| try allocator.dupe(u8, rn) else null;
     errdefer if (recipe_dup) |rn| allocator.free(rn);
     const sha_dup = try manifest.formatTreeDigestV2(allocator, &final_digest);
+
+    // Standalone API callers have no transaction to publish the runtime copies.
+    if (!options.defer_wiring) {
+        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, stage_rel, "plugins");
+        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, stage_rel, "backends");
+    }
+
+    try commitStagedInstall(allocator, io, stage_rel, install_rel);
 
     return .{
         .name = name_dup,
