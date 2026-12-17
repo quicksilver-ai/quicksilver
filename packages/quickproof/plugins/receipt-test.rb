@@ -1,4 +1,5 @@
 require "tmpdir"
+require "open3"
 require_relative 'receipt'
 Dir.mktmpdir do |dir|
   bytes = File.binread(File.join(__dir__,'example/pipeline.json'))
@@ -33,3 +34,339 @@ Dir.mktmpdir do |dir|
   reject.call(original)
   puts 'Receipt checks passed'
 end
+
+def expect_v2_error(label)
+  begin
+    yield
+  rescue ArgumentError
+    return
+  end
+  abort "expected ArgumentError for #{label}"
+end
+
+def make_v2_ob(id, unit, status: 'unverified', category: 'code')
+  {
+    'id' => id,
+    'unit' => unit,
+    'unit_hash' => Digest::SHA256.hexdigest("ast:#{unit}"),
+    'claim' => "claim:#{id}",
+    'tool' => {'name' => 'vl0-test-tool', 'version' => '0.1.0'},
+    'status' => status,
+    'category' => category
+  }
+end
+
+repo_policy = QuickProof::Policy.load
+abort 'repo policy missing rows' if repo_policy.rows.empty?
+abort 'repo policy must cover qs_*' unless repo_policy.resolve!('qs_rms_norm_f32').required
+abort 'repo policy must prefer src/metal/* over src/*' unless repo_policy.resolve!('src/metal/a.metal:k').claim_kind == 'kernel-source'
+expect_v2_error('repo-policy-uncovered') { repo_policy.resolve!('unclassified_unit') }
+expect_v2_error('policy-missing-file') { QuickProof::Policy.load('/nonexistent/policy.tsv') }
+expect_v2_error('policy-empty') { QuickProof::Policy.parse("# only comment\n") }
+expect_v2_error('policy-header-only') { QuickProof::Policy.parse("unit_glob\tclaim_kind\trequired\n") }
+expect_v2_error('policy-typo-header') { QuickProof::Policy.parse("unit_glob\tclaim\trequired\nqs_*\tbinary\tyes\n") }
+expect_v2_error('policy-bad-cols') { QuickProof::Policy.parse("unit_glob\tclaim_kind\trequired\nqs_*\tbinary\n") }
+expect_v2_error('policy-bad-required') { QuickProof::Policy.parse("unit_glob\tclaim_kind\trequired\nqs_*\tbinary\ttrue\n") }
+expect_v2_error('policy-dup-glob') { QuickProof::Policy.parse("unit_glob\tclaim_kind\trequired\nqs_*\ta\tyes\nqs_*\tb\tno\n") }
+expect_v2_error('policy-ambiguous') do
+  amb = QuickProof::Policy.parse("unit_glob\tclaim_kind\trequired\na*\tk1\tyes\n*b\tk2\tno\n")
+  amb.resolve!('ab')
+end
+expect_v2_error('policy-newline-unit') { repo_policy.resolve!("qs_a\nqs_b") }
+
+test_policy = QuickProof::Policy.parse(<<~TSV)
+  unit_glob\tclaim_kind\trequired
+  req/*\tcode-claim\tyes
+  opt/*\toptional-claim\tno
+  dev_req/*\tdevice-claim\tyes
+  dev_opt/*\tdevice-claim\tno
+  model/*\tmodel-claim\tyes
+TSV
+
+opt_only_policy = QuickProof::Policy.parse(<<~TSV)
+  unit_glob\tclaim_kind\trequired
+  opt/*\toptional-claim\tno
+TSV
+
+tool_meta = {'name' => 'vl0-gen', 'version' => '0.1.0'}
+
+expect_v2_error('missing-policy') { QuickProof::ReceiptV2.new(policy: nil) }
+expect_v2_error('generator-sets-required-false') do
+  l = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+  l.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'req/rms').merge('required' => false)])
+end
+expect_v2_error('generator-sets-required-true') do
+  l = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+  l.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'req/rms').merge('required' => true)])
+end
+expect_v2_error('uncovered-unit') do
+  l = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+  l.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'uncovered/rms')])
+end
+
+empty_ledger = QuickProof::ReceiptV2.new(policy: test_policy)
+empty_doc = empty_ledger.fold
+abort 'empty ledger passed' if empty_doc['passed'] || empty_doc['verdict'] != 'unverified'
+abort 'missing generators not reported' unless empty_doc['missing_generators'] == QuickProof::ReceiptV2::REQUIRED_GENERATORS
+
+one_missing = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: %w[ast_kernels exports])
+one_missing.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'req/rms')])
+k1_m = one_missing.obligations['k1']
+one_missing.record_result('k1', status: 'proved', tool: k1_m['tool'], unit_hash: k1_m['unit_hash'])
+doc_missing = one_missing.fold
+abort 'ledger with missing expected generator passed' if doc_missing['passed'] || doc_missing['verdict'] != 'unverified'
+abort 'missing generator not recorded' unless doc_missing['missing_generators'] == ['exports']
+
+one_empty = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: %w[ast_kernels exports])
+one_empty.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'req/rms')])
+one_empty.register_generator('exports', tool: tool_meta, obligations: [])
+k1 = one_empty.obligations['k1']
+one_empty.record_result('k1', status: 'proved', tool: k1['tool'], unit_hash: k1['unit_hash'])
+doc_empty = one_empty.fold
+abort 'ledger with empty generator passed' if doc_empty['passed'] || doc_empty['verdict'] != 'unverified'
+abort 'empty generator not recorded' unless doc_empty['empty_generators'] == ['exports']
+
+partial_proved = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+partial_proved.register_generator('ast_kernels', tool: tool_meta, obligations: [
+  make_v2_ob('k1', 'req/rms'),
+  make_v2_ob('k2', 'req/rope')
+])
+k1_p = partial_proved.obligations['k1']
+partial_proved.record_result('k1', status: 'proved', tool: k1_p['tool'], unit_hash: k1_p['unit_hash'])
+doc_partial = partial_proved.fold
+abort 'partially unverified required obligations passed' if doc_partial['passed'] || doc_partial['verdict'] != 'unverified'
+
+abort 'ReceiptV2 must not expose verify_ledger!' if QuickProof::ReceiptV2.respond_to?(:verify_ledger!)
+expect_v2_error('generator-proved') do
+  l = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+  l.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'req/rms', status: 'proved')])
+end
+expect_v2_error('bad-hash') do
+  l = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+  l.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'req/rms').merge('unit_hash' => 'not-sha256')])
+end
+expect_v2_error('duplicate-id') do
+  l = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+  l.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'req/a'), make_v2_ob('k1', 'req/b')])
+end
+
+crash_ledger = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+crash_ledger.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'req/rms')])
+ob_c = crash_ledger.obligations['k1']
+crash_ledger.record_tool_crash('k1', reason: 'extractor exited 139')
+crash_doc = crash_ledger.fold
+abort 'tool crash passed' if crash_doc['passed'] || crash_doc['verdict'] != 'unverified'
+abort 'tool crash reason missing' unless ob_c['reason'] == 'extractor exited 139'
+expect_v2_error('crash-to-proved') { crash_ledger.record_result('k1', status: 'proved', tool: ob_c['tool'], unit_hash: ob_c['unit_hash']) }
+expect_v2_error('crash-to-refuted') { crash_ledger.record_result('k1', status: 'refuted', tool: ob_c['tool'], unit_hash: ob_c['unit_hash']) }
+expect_v2_error('crash-duplicate') { crash_ledger.record_tool_crash('k1', reason: 'second crash') }
+
+mismatch_ledger = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+mismatch_ledger.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('k1', 'req/rms')])
+ob_m = mismatch_ledger.obligations['k1']
+expect_v2_error('non-terminal-record-result') { mismatch_ledger.record_result('k1', status: 'unverified', tool: ob_m['tool'], unit_hash: ob_m['unit_hash']) }
+expect_v2_error('hash-mismatch') { mismatch_ledger.record_result('k1', status: 'proved', tool: ob_m['tool'], unit_hash: '0' * 64) }
+expect_v2_error('tool-mismatch') { mismatch_ledger.record_result('k1', status: 'proved', tool: {'name' => 'other', 'version' => '9.9.9'}, unit_hash: ob_m['unit_hash']) }
+
+term_ledger = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+term_ledger.register_generator('ast_kernels', tool: tool_meta, obligations: [
+  make_v2_ob('k_proved', 'req/rms'),
+  make_v2_ob('k_refuted', 'req/rope')
+])
+ob_p = term_ledger.obligations['k_proved']
+ob_r = term_ledger.obligations['k_refuted']
+term_ledger.record_result('k_proved', status: 'proved', tool: ob_p['tool'], unit_hash: ob_p['unit_hash'])
+term_ledger.record_result('k_refuted', status: 'refuted', tool: ob_r['tool'], unit_hash: ob_r['unit_hash'], reason: 'set diff')
+ref_doc = term_ledger.fold
+abort 'refuted ledger passed' if ref_doc['passed'] || ref_doc['verdict'] != 'refuted'
+expect_v2_error('proved-to-refuted') { term_ledger.record_result('k_proved', status: 'refuted', tool: ob_p['tool'], unit_hash: ob_p['unit_hash']) }
+expect_v2_error('proved-to-proved') { term_ledger.record_result('k_proved', status: 'proved', tool: ob_p['tool'], unit_hash: ob_p['unit_hash']) }
+expect_v2_error('proved-to-crash') { term_ledger.record_tool_crash('k_proved', reason: 'late crash') }
+expect_v2_error('refuted-to-proved') { term_ledger.record_result('k_refuted', status: 'proved', tool: ob_r['tool'], unit_hash: ob_r['unit_hash']) }
+expect_v2_error('refuted-to-unverified') { term_ledger.record_result('k_refuted', status: 'unverified', tool: ob_r['tool'], unit_hash: ob_r['unit_hash']) }
+expect_v2_error('refuted-to-crash') { term_ledger.record_tool_crash('k_refuted', reason: 'late crash') }
+
+gen_refuted = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+gen_refuted.register_generator('ast_kernels', tool: tool_meta, obligations: [
+  make_v2_ob('k_gen_ref', 'opt/orphan_kernel', status: 'refuted')
+])
+ob_gr = gen_refuted.obligations['k_gen_ref']
+expect_v2_error('gen-refuted-to-proved') { gen_refuted.record_result('k_gen_ref', status: 'proved', tool: ob_gr['tool'], unit_hash: ob_gr['unit_hash']) }
+expect_v2_error('gen-refuted-to-crash') { gen_refuted.record_tool_crash('k_gen_ref', reason: 'late crash') }
+gen_ref_doc = gen_refuted.fold
+abort 'generator-refuted ledger passed' if gen_ref_doc['passed'] || gen_ref_doc['verdict'] != 'refuted'
+
+opt_only = QuickProof::ReceiptV2.new(policy: opt_only_policy, expected_generators: QuickProof::ReceiptV2::REQUIRED_GENERATORS)
+QuickProof::ReceiptV2::REQUIRED_GENERATORS.each do |g|
+  opt_only.register_generator(g, tool: tool_meta, obligations: [make_v2_ob("#{g}:opt", "opt/#{g}")])
+end
+opt_doc = opt_only.fold
+abort 'optional-only unverified ledger passed' if opt_doc['passed'] || opt_doc['verdict'] != 'unverified'
+abort 'optional-only missing generators_without_required' unless opt_doc['generators_without_required'] == QuickProof::ReceiptV2::REQUIRED_GENERATORS
+abort 'optional-only status must fail' unless QuickProof::ReceiptV2.commit_status_payload(opt_doc, report_only: true)['state'] == 'failure'
+
+one_gen_only = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: QuickProof::ReceiptV2::REQUIRED_GENERATORS)
+QuickProof::ReceiptV2::REQUIRED_GENERATORS.each do |g|
+  unit = g == 'ast_kernels' ? "req/#{g}" : "opt/#{g}"
+  one_gen_only.register_generator(g, tool: tool_meta, obligations: [make_v2_ob("#{g}:u", unit)])
+end
+ob_one = one_gen_only.obligations['ast_kernels:u']
+one_gen_only.record_result('ast_kernels:u', status: 'proved', tool: ob_one['tool'], unit_hash: ob_one['unit_hash'])
+one_gen_doc = one_gen_only.fold
+abort 'partial-generator required coverage passed' if one_gen_doc['passed'] || one_gen_doc['verdict'] != 'unverified'
+abort 'partial-generator mismatch' unless one_gen_doc['generators_without_required'] == (QuickProof::ReceiptV2::REQUIRED_GENERATORS - ['ast_kernels'])
+
+model_only = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+model_only.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('m1', 'model/thm', category: 'model')])
+ob_mod = model_only.obligations['m1']
+model_only.record_result('m1', status: 'proved', tool: ob_mod['tool'], unit_hash: ob_mod['unit_hash'])
+mod_doc = model_only.fold
+abort 'model-only ledger passed as code verdict' if mod_doc['passed'] || mod_doc['verdict'] != 'unverified'
+abort 'model theorem counted in required_proved' unless mod_doc['summary']['required_proved'] == 0
+
+dev_ledger = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: ['ast_kernels'])
+dev_ledger.register_generator('ast_kernels', tool: tool_meta, obligations: [
+  make_v2_ob('code1', 'req/rms', category: 'code'),
+  make_v2_ob('dev_req', 'dev_req/gpu_rms', category: 'device')
+])
+ob_code = dev_ledger.obligations['code1']
+ob_dev = dev_ledger.obligations['dev_req']
+dev_ledger.record_result('code1', status: 'proved', tool: ob_code['tool'], unit_hash: ob_code['unit_hash'])
+expect_v2_error('device-proved') { dev_ledger.record_result('dev_req', status: 'proved', tool: ob_dev['tool'], unit_hash: ob_dev['unit_hash']) }
+dev_doc = dev_ledger.fold
+abort 'required device obligation allowed pass' if dev_doc['passed'] || dev_doc['verdict'] != 'unverified'
+abort 'device count missing' unless dev_doc['summary']['device_obligations_unverified'] == 1
+
+full = QuickProof::ReceiptV2.new(policy: test_policy, expected_generators: QuickProof::ReceiptV2::REQUIRED_GENERATORS)
+QuickProof::ReceiptV2::REQUIRED_GENERATORS.each do |g|
+  full.register_generator(g, tool: tool_meta, obligations: [
+    make_v2_ob("#{g}:req", "req/#{g}", category: 'code'),
+    make_v2_ob("#{g}:opt", "opt/#{g}", category: 'code'),
+    make_v2_ob("#{g}:dev", "dev_opt/#{g}", category: 'device')
+  ])
+end
+unproved_doc = full.fold
+unproved_lines = QuickProof::ReceiptV2.report_lines(unproved_doc)
+abort "unexpected report lines: #{unproved_lines.inspect}" unless unproved_lines[0] == 'code obligations proved: 0 of 10' &&
+  unproved_lines[1] == 'model theorems: not generated (not code)' &&
+  unproved_lines[2] == 'device: unverified, no GPU runner' &&
+  unproved_lines[3] == 'verdict: unverified (passed=false)'
+unproved_status = QuickProof::ReceiptV2.commit_status_payload(unproved_doc, report_only: true)
+abort "unverified status must not be success: #{unproved_status.inspect}" unless unproved_status['context'] == 'verdict' &&
+  unproved_status['state'] == 'failure' &&
+  unproved_status['description'].include?('not required yet') &&
+  unproved_status['description'].length <= 140
+
+QuickProof::ReceiptV2::REQUIRED_GENERATORS.each do |g|
+  ob = full.obligations["#{g}:req"]
+  full.record_result(ob['id'], status: 'proved', tool: ob['tool'], unit_hash: ob['unit_hash'])
+end
+proved_doc = full.fold
+abort 'complete proved ledger failed' unless proved_doc['passed'] && proved_doc['verdict'] == 'proved'
+abort 'device obligations counted toward required_proved' unless proved_doc['summary']['required_proved'] == 5 &&
+  proved_doc['summary']['device_obligations_unverified'] == 5
+proved_lines = QuickProof::ReceiptV2.report_lines(proved_doc)
+abort "unexpected proved report lines: #{proved_lines.inspect}" unless proved_lines[0] == 'code obligations proved: 5 of 10' &&
+  proved_lines[3] == 'verdict: proved (passed=true)'
+proved_status = QuickProof::ReceiptV2.commit_status_payload(proved_doc, report_only: true)
+abort "proved status mismatch: #{proved_status.inspect}" unless proved_status['context'] == 'verdict' &&
+  proved_status['state'] == 'success'
+
+%w[
+  .github/workflows/verdict.yml
+  packages/quickproof/plugins/policy.rb
+  packages/quickproof/plugins/receipt.rb
+  packages/quickproof/plugins/receipt_v2.rb
+  packages/quickproof/plugins/verify-receipt.rb
+  packages/quickproof/plugins/receipt-test.rb
+  packages/quickproof/plugins/run.rb
+  packages/quickproof/plugins/generators/collect.rb
+  packages/quickproof/quickpack.yaml
+  packages/quickproof/quickpack.lock
+  packages/quickproof/quicksilver/Audit.lean
+  packages/quickproof/targets/metal.json
+  policy.tsv
+  docs/MLX-COVERAGE.tsv
+].each do |p|
+  abort "expected gate surface: #{p}" unless QuickProof::ReceiptV2.gate_surface_path?(p)
+end
+%w[
+  src/metal/qs_ops.metal
+  docs/METAL-EPIC.md
+  docs/LEAN-VERIFICATION.md
+  packages/quickproof/quicksilver/QuicksilverProofs/MathOrder.lean
+].each do |p|
+  abort "unexpected gate surface: #{p}" if QuickProof::ReceiptV2.gate_surface_path?(p)
+end
+
+gen_payload = {
+  'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+  'generators' => QuickProof::ReceiptV2::REQUIRED_GENERATORS.each_with_object({}) do |g, h|
+    h[g] = {'tool' => tool_meta, 'count' => 1, 'obligations' => [make_v2_ob("#{g}:u1", "qs_#{g}_u1")]}
+  end
+}
+Dir.mktmpdir do |dir|
+  gen_file = File.join(dir, 'gens.json')
+  ledger_file = File.join(dir, 'ledger.json')
+  status_file = File.join(dir, 'status.json')
+  File.write(gen_file, JSON.generate(gen_payload))
+  cli = File.join(__dir__, 'verify-receipt.rb')
+
+  out, err, st = Open3.capture3('ruby', cli, '--v2-fold', gen_file, '--policy', QuickProof::Policy.default_path, '--out', ledger_file, '--status-json', status_file, '--report')
+  abort "v2-fold failed: #{err}" unless st.success? && File.file?(ledger_file) && File.file?(status_file)
+  abort "v2-fold report mismatch: #{out}" unless out.include?('code obligations proved: 0 of 5') &&
+    out.include?('model theorems: not generated (not code)') &&
+    out.include?('device: unverified, no GPU runner')
+  status_doc = JSON.parse(File.read(status_file))
+  abort "status json must fail on unverified: #{status_doc.inspect}" unless status_doc['context'] == 'verdict' && status_doc['state'] == 'failure'
+
+  _, _, strict_st = Open3.capture3('ruby', cli, '--v2-fold', gen_file, '--strict')
+  abort 'strict fold accepted unverified generators' if strict_st.success?
+
+  gen_req_file = File.join(dir, 'gens_with_required.json')
+  bad_req_payload = {
+    'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+    'generators' => {'ast_kernels' => {'tool' => tool_meta, 'obligations' => [make_v2_ob('k1', 'qs_a').merge('required' => false)]}}
+  }
+  File.write(gen_req_file, JSON.generate(bad_req_payload))
+  _, bad_req_err, bad_req_st = Open3.capture3('ruby', cli, '--v2-fold', gen_req_file)
+  abort 'CLI accepted generator-supplied required flag' if bad_req_st.success?
+  abort "missing policy ownership message: #{bad_req_err}" unless bad_req_err.include?('policy.tsv')
+
+  uncov_file = File.join(dir, 'gens_uncovered.json')
+  uncov_payload = {
+    'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+    'generators' => {'ast_kernels' => {'tool' => tool_meta, 'obligations' => [make_v2_ob('k1', 'uncovered_unit')]}}
+  }
+  File.write(uncov_file, JSON.generate(uncov_payload))
+  _, uncov_err, uncov_st = Open3.capture3('ruby', cli, '--v2-fold', uncov_file)
+  abort 'CLI accepted uncovered unit' if uncov_st.success?
+  abort "missing uncovered error: #{uncov_err}" unless uncov_err.include?('uncovered unit')
+
+  opt_policy_file = File.join(dir, 'opt_policy.tsv')
+  File.write(opt_policy_file, "unit_glob\tclaim_kind\trequired\nopt/*\toptional\tno\n")
+  opt_gen_payload = {
+    'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+    'generators' => QuickProof::ReceiptV2::REQUIRED_GENERATORS.each_with_object({}) do |g, h|
+      h[g] = {'tool' => tool_meta, 'count' => 1, 'obligations' => [make_v2_ob("#{g}:opt", "opt/#{g}")]}
+    end
+  }
+  opt_gen_file = File.join(dir, 'opt_gens.json')
+  opt_status_file = File.join(dir, 'opt_status.json')
+  File.write(opt_gen_file, JSON.generate(opt_gen_payload))
+  opt_out, _, opt_strict_st = Open3.capture3('ruby', cli, '--v2-fold', opt_gen_file, '--policy', opt_policy_file, '--status-json', opt_status_file, '--report', '--strict')
+  abort 'strict fold accepted optional-only policy' if opt_strict_st.success?
+  abort "optional-only report mismatch: #{opt_out}" unless opt_out.include?('verdict: unverified (passed=false)')
+  opt_status_doc = JSON.parse(File.read(opt_status_file))
+  abort "optional-only status must fail: #{opt_status_doc.inspect}" unless opt_status_doc['context'] == 'verdict' && opt_status_doc['state'] == 'failure'
+
+  _, _, missing_pol_st = Open3.capture3('ruby', cli, '--v2-fold', gen_file, '--policy', File.join(dir, 'nope.tsv'))
+  abort 'CLI accepted missing policy file' if missing_pol_st.success?
+
+  _, _, old_verify_st = Open3.capture3('ruby', cli, '--v2-verify', ledger_file)
+  abort '--v2-verify must not exist (never read ledger back)' if old_verify_st.success?
+
+  _, _, old_model_flag_st = Open3.capture3('ruby', cli, '--v2-fold', gen_file, '--model-theorems', '7')
+  abort '--model-theorems CLI flag must not exist' if old_model_flag_st.success?
+end
+puts 'Receipt v2 ledger checks passed'

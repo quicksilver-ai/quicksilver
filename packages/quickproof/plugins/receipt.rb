@@ -1,4 +1,5 @@
 require_relative 'pipeline'
+require_relative 'receipt_v2'
 require 'json'
 require 'digest'
 
