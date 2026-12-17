@@ -166,6 +166,28 @@ YAML
 expect_fail_msg "C04m local uses outside .github/ rejected" "$TMP/bad-local-uses" \
   "outside.yml" "jobs.build.steps[External local action].uses"
 
+# 4f. Local uses: with .. traversal out of .github/ must fail closed.
+mkdir -p "$TMP/bad-traversal-uses/workflows"
+cat > "$TMP/bad-traversal-uses/workflows/traversal.yml" <<'YAML'
+name: TraversalUses
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Dotdot escape 1
+        uses: ./.github/../actions/outside
+      - name: Dotdot escape 2
+        uses: ./.github/actions/../../actions/outside
+YAML
+expect_fail_msg "C04n local uses .. traversal out of .github/ rejected" "$TMP/bad-traversal-uses" \
+  "traversal.yml" "jobs.build.steps[Dotdot escape 1].uses"
+expect_fail_msg "C04o nested .. traversal out of .github/ rejected" "$TMP/bad-traversal-uses" \
+  "traversal.yml" "jobs.build.steps[Dotdot escape 2].uses"
+
 # 4d. Compliant composite action + re-enabled flags pass.
 mkdir -p "$TMP/good-composite/workflows" "$TMP/good-composite/actions/demo"
 cat > "$TMP/good-composite/workflows/ok.yml" <<'YAML'

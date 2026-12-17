@@ -7,14 +7,16 @@
 # - Every composite action (`runs.using == "composite"`) `run:` step must specify
 #   a `shell` with both `-e` and `-o pipefail` enabled.
 
+require "pathname"
 require "yaml"
 
 def local_uses_outside_github?(uses)
   return false unless uses.is_a?(String)
   s = uses.strip
   return false unless s.start_with?("./")
-  rel = s.sub(%r{\A\./+}, "")
-  !(rel == ".github" || rel.start_with?(".github/"))
+  return true if s.include?("\\") || s.split("/").include?("..")
+  clean = Pathname.new(s).cleanpath.to_s
+  !(clean == ".github" || clean.start_with?(".github/"))
 end
 
 def valid_pipefail_shell?(shell)
