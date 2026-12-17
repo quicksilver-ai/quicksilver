@@ -17,6 +17,7 @@ import QuicksilverProofs.GuardContract
 import QuicksilverProofs.Protocols
 import QuicksilverProofs.SchedulerProtocol
 import QuicksilverProofs.SchedulerTrace
+import QuicksilverProofs.KvLedger
 import QuicksilverProofs.MathOrder
 
 import QuicksilverProofs.Quickpack
