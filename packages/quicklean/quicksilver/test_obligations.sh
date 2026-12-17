@@ -403,4 +403,23 @@ if [[ $rc -eq 0 ]] || ! grep -q 'duplicate model id "dup.cross_model" across mod
 fi
 echo "REJECTED AS EXPECTED: cross_module_duplicate_model_id"
 
+# 5. Verify PinnedTo is deleted and all inline @[model] theorems in QuicksilverProofs audit cleanly.
+expect_fail reject_deleted_pinnedTo 'Unknown identifier `QuicksilverProofs.PinnedTo`' <<'EOF'
+import QuicksilverProofs
+
+theorem uses_deleted_pinnedTo : QuicksilverProofs.PinnedTo QuicksilverProofs.Mlx_v0_33_0_266a9bd01 True :=
+  trivial
+EOF
+
+expect_pass quicksilver_models_audit <<'EOF'
+import Lean
+import QuicksilverProofs
+
+open Lean in
+run_cmd do
+  let report ← Elab.Command.liftTermElabM (QuicksilverProofs.Obligation.auditLedger #[] #[])
+  if report.models.size < 99 then
+    throwError "expected >= 99 inline @[model] theorems in QuicksilverProofs, got {report.models.size}"
+EOF
+
 echo "ALL OBLIGATION ATTRIBUTE & CLAIM-DEFEQ AUDIT TESTS PASSED"

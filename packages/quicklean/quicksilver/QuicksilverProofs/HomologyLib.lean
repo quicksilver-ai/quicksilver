@@ -26,16 +26,13 @@ inductive HomologyStatus where
   | differsByDesign
   deriving DecidableEq, Repr
 
-/-- Standard theorem wrapper for a proved homologous kernel pair pinned to Stock MLX.
-    Reduces definitionally to `PinnedTo pin P` while retaining `qsKernel`/`mlxKernel`
-    literals in the theorem type for `Audit.lean` (`QUICKLEAN_HOMOLOGY`) extraction. -/
-abbrev HomologyProved (pin : MlxSourcePin) (_qsKernel _mlxKernel : String) (P : Prop) : Prop :=
-  PinnedTo pin P
+/-- Transitional theorem wrapper retained only until `Audit.lean` stops referencing it in VL-B.2. -/
+abbrev HomologyProved (_pin : MlxSourcePin) (_qsKernel _mlxKernel : String) (P : Prop) : Prop :=
+  P
 
-/-- Standard theorem wrapper for an intentional kernel divergence backed by an explicit
-    counterexample witness (`qs ≠ mlx`). -/
-abbrev HomologyCounterexample (pin : MlxSourcePin) (_qsKernel _mlxKernel : String) (P : Prop) : Prop :=
-  PinnedTo pin P
+/-- Transitional counterexample wrapper retained only until `Audit.lean` stops referencing it in VL-B.2. -/
+abbrev HomologyCounterexample (_pin : MlxSourcePin) (_qsKernel _mlxKernel : String) (P : Prop) : Prop :=
+  P
 
 /-! ### Reusable List / Fold Induction Lemmas (Pure Arithmetic, ZERO FP Axioms) -/
 
@@ -290,11 +287,11 @@ theorem expr_ne_of_size_ne {a b : ExprTree} (h : exprSize a ≠ exprSize b) : a 
 /-- Close a generated homologous-kernel equivalence proof when both sides match
     syntactically or after normalizing `chunkedStridedRange` to `stridedRange`. -/
 macro "hk_equiv" : tactic =>
-  `(tactic| (dsimp only [HomologyProved, PinnedTo]; intros; first | rfl | (simp only [chunkedStridedRange_eq_stridedRange]; try rfl)))
+  `(tactic| (dsimp only [HomologyProved]; intros; first | rfl | (simp only [chunkedStridedRange_eq_stridedRange]; try rfl)))
 
 /-- Close a concrete `ExprTree` divergence proof by comparing `exprSize`. -/
 macro "hk_counterexample_size" : tactic =>
-  `(tactic| (dsimp only [HomologyCounterexample, PinnedTo]; apply expr_ne_of_size_ne; decide))
+  `(tactic| (dsimp only [HomologyCounterexample]; apply expr_ne_of_size_ne; decide))
 
 /-! ### Self-Tests for Generated Theorem Shapes & Tactics -/
 

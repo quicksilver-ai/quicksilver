@@ -7,6 +7,7 @@
 -/
 
 import QuicksilverProofs.MlxVersion
+import QuicksilverProofs.Obligation
 
 namespace QuicksilverProofs.SdpaDispatch
 
@@ -240,9 +241,9 @@ def qsSdpaRoute (inp : SdpaInput) : SdpaRoute :=
 /-! ### Top-level Pinned Equivalence Theorems (`Mlx_v0_33_0_266a9bd01`) -/
 
 /-- Whenever `shouldUseSplitNax` is true, `SQ ≤ 8 < 128 ≤ SK`, so `SQ ≤ SK` holds automatically. -/
+@[model "dispatch.sdpa.splitNax_implies_sq_le_sk"]
 theorem splitNax_implies_sq_le_sk :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (inp : SdpaInput), qsShouldUseSplitNax inp = true → inp.SQ ≤ inp.SK) := by
+    ∀ (inp : SdpaInput), qsShouldUseSplitNax inp = true → inp.SQ ≤ inp.SK := by
   intro inp h
   unfold qsShouldUseSplitNax at h
   split at h
@@ -257,13 +258,13 @@ theorem splitNax_implies_sq_le_sk :
         omega
 
 /-- Exact `shouldUseSplitNax` equivalence for BF16 NAX (`D ∈ {64, 128, 256}, SQ ≥ 1`). -/
+@[model "dispatch.sdpa.shouldUseSplitNax_equiv"]
 theorem shouldUseSplitNax_equiv :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (inp : SdpaInput),
+    ∀ (inp : SdpaInput),
         inp.supportsNax = true →
         (inp.D = 64 ∨ inp.D = 128 ∨ inp.D = 256) →
         inp.SQ ≥ 1 →
-        qsShouldUseSplitNax inp = mlxUseSplit inp) := by
+        qsShouldUseSplitNax inp = mlxUseSplit inp := by
   intro inp hnax hD hSQ
   unfold qsShouldUseSplitNax mlxUseSplit qsSupportsFullNax
   have hsq0 : ¬(inp.SQ = 0) := by omega
@@ -281,10 +282,10 @@ theorem shouldUseSplitNax_equiv :
       rcases hD with hD | hD | hD <;> simp [hnax, hD, hkv0, hmod, hsq8, hgt]
 
 /-- Exact `sdpa_vector_2pass` `blocks` equivalence across ALL Apple Silicon SKUs (Ultra, Max, Pro, Base)! -/
+@[model "dispatch.sdpa.sdpa_2pass_blocks_equiv_all_skus"]
 theorem sdpa_2pass_blocks_equiv_all_skus :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (dev : DeviceClass) (nSimds nKeys : Nat),
-        qsSdpa2PassBlocks dev nSimds nKeys = mlxSdpa2PassBlocks dev nSimds nKeys) := by
+    ∀ (dev : DeviceClass) (nSimds nKeys : Nat),
+        qsSdpa2PassBlocks dev nSimds nKeys = mlxSdpa2PassBlocks dev nSimds nKeys := by
   intro dev nSimds nKeys
   unfold qsSdpa2PassBlocks mlxSdpa2PassBlocks
   cases dev
@@ -305,10 +306,10 @@ theorem sdpa_2pass_blocks_equiv_all_skus :
   · rfl
 
 /-- Exact `splitNaxBlocks` equivalence across ALL Apple Silicon SKUs (Ultra, Max, Pro, Base)! -/
+@[model "dispatch.sdpa.splitNaxBlocks_equiv_all_skus"]
 theorem splitNaxBlocks_equiv_all_skus :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (dev : DeviceClass) (B HQ HKV SQ SK : Nat),
-        qsSplitNaxBlocks dev B HQ HKV SQ SK = mlxSplitNaxBlocks dev B HQ HKV SQ SK) := by
+    ∀ (dev : DeviceClass) (B HQ HKV SQ SK : Nat),
+        qsSplitNaxBlocks dev B HQ HKV SQ SK = mlxSplitNaxBlocks dev B HQ HKV SQ SK := by
   intro dev B HQ HKV SQ SK
   unfold qsSplitNaxBlocks mlxSplitNaxBlocks qsSplitNaxTargetTgs mlxSplitNaxTargetTgs
   cases dev <;> rfl
@@ -316,9 +317,9 @@ theorem splitNaxBlocks_equiv_all_skus :
 /-- Full BF16 NAX SDPA dispatch equivalence across ALL Apple Silicon SKUs (Ultra, Max, Pro, Base)
     and ALL `(SQ, SK)` (including `SQ > SK` causal unfused fallback!) for `D ∈ {64, 128, 256}`
     and `D = 192` (`SQ > 8` or `SQ ≤ 8` non-split)! -/
+@[model "dispatch.sdpa.sdpa_dispatch_equiv_bf16_nax_all_skus"]
 theorem sdpa_dispatch_equiv_bf16_nax_all_skus :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (inp : SdpaInput),
+    ∀ (inp : SdpaInput),
         inp.supportsNax = true →
         (inp.D = 64 ∨ inp.D = 128 ∨ inp.D = 256) →
         inp.hasArrMask = false →
@@ -328,7 +329,7 @@ theorem sdpa_dispatch_equiv_bf16_nax_all_skus :
         inp.HQ % inp.HKV = 0 →
         inp.SQ ≥ 1 →
         inp.B * inp.HQ * inp.SQ * inp.SK ≤ 4294967295 →
-        qsSdpaRoute inp = mlxSdpaRoute inp) := by
+        qsSdpaRoute inp = mlxSdpaRoute inp := by
   intro inp hnax hD hmask hsinks hff hkv hmod hsq hscores
   have hsplit := shouldUseSplitNax_equiv inp hnax hD hsq
   have hblocks := splitNaxBlocks_equiv_all_skus inp.dev inp.B inp.HQ inp.HKV inp.SQ inp.SK
@@ -428,9 +429,9 @@ theorem sdpa_dispatch_equiv_bf16_nax_all_skus :
 
 /-- Wave 11 regression checks: all 3 pre-Wave-11 SDPA counterexamples (Pro `target_tgs=320`,
     causal `SQ > SK` unfused fallback, and `D = 192` unfused fallback) now match Stock MLX! -/
+@[model "dispatch.sdpa.sdpa_wave11_former_counterexamples_fixed"]
 theorem sdpa_wave11_former_counterexamples_fixed :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      -- 1. Pro `target_tgs = 320`
+    -- 1. Pro `target_tgs = 320`
       qsSdpaRoute { dev := .pro, supportsNax := true, B := 1, HQ := 32, HKV := 2, SQ := 4, SK := 2048,
                     D := 256, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false } =
       mlxSdpaRoute { dev := .pro, supportsNax := true, B := 1, HQ := 32, HKV := 2, SQ := 4, SK := 2048,
@@ -444,7 +445,7 @@ theorem sdpa_wave11_former_counterexamples_fixed :
       qsSdpaRoute { dev := .ultra, supportsNax := true, B := 1, HQ := 16, HKV := 2, SQ := 16, SK := 16,
                     D := 192, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false } =
       mlxSdpaRoute { dev := .ultra, supportsNax := true, B := 1, HQ := 16, HKV := 2, SQ := 16, SK := 16,
-                     D := 192, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false }) := by
+                     D := 192, isCausal := true, hasArrMask := false, hasSinks := false, forceFused := false } := by
   decide
 
 end QuicksilverProofs.SdpaDispatch
