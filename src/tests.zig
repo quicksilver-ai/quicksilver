@@ -1668,6 +1668,18 @@ test "native llm: backend-neutral CPU reference oracle (llm_ref)" {
     var gwd: [4]u16 = undefined;
     try ref.groupedLinear(&gx, .{ .format = .bf16_nt, .weight = &gb }, &[_]i32{ 1, 0 }, &gwd, 1, 2, 2, 2, null);
     try std.testing.expectEqualSlices(u16, &.{ bf(2.0), bf(4.0), bf(1.0), bf(2.0) }, &gwd);
+
+    // groupedLinear q4_g64_affine: scales/biases shorter than experts * n * groups must be rejected.
+    {
+        const codes16: [16]u32 = @splat(0x11111111);
+        const sb1 = [_]u16{bf(1.0)};
+        const qx64: [64]u16 = @splat(bf(1.0));
+        var qout: [1]u16 = undefined;
+        try std.testing.expectError(error.InvalidShape, ref.groupedLinear(&qx64, .{ .format = .q4_g64_affine, .codes = &codes16, .scales = &sb1, .biases = &sb1 }, &[_]i32{1}, &qout, 1, 1, 64, 1, null));
+        const sb2 = [_]u16{ bf(1.0), bf(0.0) };
+        try std.testing.expectError(error.InvalidShape, ref.groupedLinear(&qx64, .{ .format = .q4_g64_affine, .codes = &codes16, .scales = &sb2, .biases = &sb1 }, &[_]i32{1}, &qout, 1, 1, 64, 1, null));
+        try std.testing.expectError(error.InvalidShape, ref.groupedLinear(&qx64, .{ .format = .q4_g64_affine, .codes = &codes16, .scales = &sb1, .biases = &sb2 }, &[_]i32{1}, &qout, 1, 1, 64, 1, null));
+    }
 }
 
 test "native llm: view, slice and structured preflight errors" {
