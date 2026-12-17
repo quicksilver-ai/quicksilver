@@ -1499,7 +1499,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             "complete\t0\t2\t1\t2\tcompleted\n" ++
             "retire\t0\t2\t1\t2\tcompleted\n";
         try std.testing.expectEqualStrings(expected, rec.buf.items);
-        try expectMatchesFixture(alloc, "packages/quicklean/quicksilver/fixtures/scheduler-traces/corrected.tsv", rec.buf.items);
+        try expectMatchesFixture(alloc, "packages/quickproof/quicksilver/fixtures/scheduler-traces/corrected.tsv", rec.buf.items);
     }
 
     // 2. GPU failure poisons timeline until drained + resetTimeline installs a fresh event.
@@ -1542,7 +1542,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             "acquire\t1\t1\t0\t1\tnone\n" ++
             "commit\t1\t1\t0\t1\tnone\n";
         try std.testing.expectEqualStrings(expected_recovery, rec.buf.items);
-        try expectMatchesFixture(alloc, "packages/quicklean/quicksilver/fixtures/scheduler-traces/reset-recovery.tsv", rec.buf.items);
+        try expectMatchesFixture(alloc, "packages/quickproof/quicksilver/fixtures/scheduler-traces/reset-recovery.tsv", rec.buf.items);
     }
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
