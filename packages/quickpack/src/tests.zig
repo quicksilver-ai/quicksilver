@@ -3926,3 +3926,91 @@ test {
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
 }
+
+test "quickpack.patcher: deletion hunks verify file content and reject partial deletes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(std.testing.io, "del/src");
+    try tmp.dir.createDirPath(std.testing.io, "empty/src");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "del/src/value.txt", .data = "keep me\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "del/src/full.txt", .data = "one\ntwo\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty/src/zero.txt", .data = "" });
+
+    const del_dir = try std.fmt.allocPrint(alloc, "{s}/del", .{root});
+    defer alloc.free(del_dir);
+    const empty_dir = try std.fmt.allocPrint(alloc, "{s}/empty", .{root});
+    defer alloc.free(empty_dir);
+
+    // A deletion hunk whose removed line does not match must fail without deleting the file.
+    const wrong_context =
+        \\--- a/src/value.txt
+        \\+++ /dev/null
+        \\@@ -1 +0,0 @@
+        \\-this line does not match
+        \\
+    ;
+    try std.testing.expectError(
+        patcher.PatchError.PatchContextMismatch,
+        patcher.applyUnifiedDiffText(alloc, std.testing.io, del_dir, wrong_context),
+    );
+    const still_there = try tmp.dir.readFileAlloc(std.testing.io, "del/src/value.txt", alloc, .limited(4096));
+    defer alloc.free(still_there);
+    try std.testing.expectEqualStrings("keep me\n", still_there);
+
+    // A zero-hunk deletion patch must not delete a non-empty file.
+    const zero_hunk =
+        \\--- a/src/value.txt
+        \\+++ /dev/null
+        \\
+    ;
+    try std.testing.expectError(
+        patcher.PatchError.PatchContextMismatch,
+        patcher.applyUnifiedDiffText(alloc, std.testing.io, del_dir, zero_hunk),
+    );
+    try tmp.dir.access(std.testing.io, "del/src/value.txt", .{});
+
+    // A deletion patch that removes only part of the file must not delete it.
+    const partial =
+        \\--- a/src/full.txt
+        \\+++ /dev/null
+        \\@@ -1 +0,0 @@
+        \\-one
+        \\
+    ;
+    try std.testing.expectError(
+        patcher.PatchError.PatchContextMismatch,
+        patcher.applyUnifiedDiffText(alloc, std.testing.io, del_dir, partial),
+    );
+    try tmp.dir.access(std.testing.io, "del/src/full.txt", .{});
+
+    // A deletion hunk matching every line removes the file.
+    const full =
+        \\--- a/src/full.txt
+        \\+++ /dev/null
+        \\@@ -1,2 +0,0 @@
+        \\-one
+        \\-two
+        \\
+    ;
+    try patcher.applyUnifiedDiffText(alloc, std.testing.io, del_dir, full);
+    try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(std.testing.io, "del/src/full.txt", .{}),
+    );
+
+    // A zero-hunk deletion of an empty file remains valid (git emits this form).
+    const empty_del =
+        \\--- a/src/zero.txt
+        \\+++ /dev/null
+        \\
+    ;
+    try patcher.applyUnifiedDiffText(alloc, std.testing.io, empty_dir, empty_del);
+    try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(std.testing.io, "empty/src/zero.txt", .{}),
+    );
+}
