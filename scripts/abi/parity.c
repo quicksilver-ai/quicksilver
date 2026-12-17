@@ -254,6 +254,22 @@ int main(void) {
         RUN(t?"gemv.bf16":"gemv.f32",mlx_matmul(&y,a,wt,s));
         RUN(t?"addmm.bf16":"addmm.f32",mlx_addmm(&y,a,a,INPUT(dt,5,64,64),1,1,s));
         RUN(t?"rms.bf16":"rms.f32",mlx_fast_rms_norm(&y,k,weight,1e-5f,s));
+        if(t){
+            mlx_array x8192=INPUT(MLX_BFLOAT16,23,2,8192), w8192=INPUT(MLX_BFLOAT16,29,8192);
+            RUN("rms.bf16.H8192",mlx_fast_rms_norm(&y,x8192,w8192,1e-6f,s));
+            OK(mlx_array_free(x8192));
+            uint16_t *nan_buf=malloc(4*8192*sizeof(uint16_t));
+            for(int i=0;i<4*8192;i++) nan_buf[i]=0x3f80;
+            nan_buf[0*8192+0]=0x7fc0;
+            nan_buf[1*8192+17]=0x7f80;
+            nan_buf[2*8192+33]=0xff80;
+            for(int c=0;c<8192;c++) nan_buf[3*8192+c]=0x8000;
+            mlx_array xnan=mlx_array_new_data(nan_buf,(int[]){4,8192},2,MLX_BFLOAT16);
+            free(nan_buf);
+            RUN("rms.bf16.H8192.nan",mlx_fast_rms_norm(&y,xnan,w8192,1e-6f,s));
+            OK(mlx_array_free(xnan));
+            OK(mlx_array_free(w8192));
+        }
         mlx_optional_float base={10000,true};
         RUN(t?"rope.bf16":"rope.f32",mlx_fast_rope(&y,k,64,false,base,1,13,none,s));
         RUN(t?"dynamic.bf16":"dynamic.f32",mlx_fast_rope_dynamic(&y,k,64,false,base,1,offset,none,s));

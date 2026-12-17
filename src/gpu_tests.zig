@@ -5638,3 +5638,314 @@ test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves retur
 comptime {
     _ = @import("law_probes.zig");
 }
+
+test "gpu: caveat:nan_rmsnorm — RMSNorm BF16 NaN/inf/-0 propagation and determinism" {
+    qs.types.setMathOrder(.mlx);
+    defer qs.types.setMathOrder(null);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: i32 = 6;
+    const H: i32 = 8192;
+    const h_u: usize = @intCast(H);
+    const eps: f32 = 1e-6;
+
+    const x = try arena.allocTensor(&.{ M, H }, .bfloat16);
+    const w = try arena.allocTensor(&.{H}, .bfloat16);
+    const y1 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+    const y2 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+
+    const xs = x.hostSlice(u16).?;
+    const ws = w.hostSlice(u16).?;
+    @memset(xs, qs.f32ToBf16(1.0));
+    @memset(ws, qs.f32ToBf16(1.5));
+
+    // Row 0: quiet NaN; Row 1: negative NaN; Row 2: non-canonical NaN payload;
+    // Row 3: +inf; Row 4: -inf; Row 5: all -0.0.
+    xs[0 * h_u + 0] = 0x7fc0;
+    xs[1 * h_u + 4097] = 0xffc0;
+    xs[2 * h_u + 8191] = 0x7f81;
+    xs[3 * h_u + 17] = 0x7f80;
+    xs[4 * h_u + 33] = 0xff80;
+    @memset(xs[5 * h_u .. 6 * h_u], 0x8000);
+
+    inline for (.{ y1, y2 }) |dst| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, dst, eps);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const y1s = y1.hostSlice(u16).?;
+    const y2s = y2.hostSlice(u16).?;
+    try std.testing.expectEqualSlices(u16, y1s, y2s);
+
+    const isBf16Nan = struct {
+        fn check(bits: u16) bool {
+            return (bits & 0x7fff) > 0x7f80;
+        }
+    }.check;
+
+    // Rows 0..2: any NaN in the reduction makes every element in the row NaN.
+    for (0..3) |r| {
+        for (0..h_u) |c| try std.testing.expect(isBf16Nan(y1s[r * h_u + c]));
+    }
+    // Rows 3..4: +/-inf produces sum_sq = +inf, rsqrt(+inf) = 0, so +/-inf * 0 = NaN.
+    try std.testing.expect(isBf16Nan(y1s[3 * h_u + 17]));
+    try std.testing.expect(isBf16Nan(y1s[4 * h_u + 33]));
+    // Row 5: all -0.0 with eps > 0 and positive weight preserves -0.0 sign bit.
+    for (0..h_u) |c| try std.testing.expectEqual(@as(u16, 0x8000), y1s[5 * h_u + c]);
+}
+
+test "gpu: caveat:precision_rmsnorm_H8192 — RMSNorm BF16 MLX-order at proved shape H=8192" {
+    const reference = @import("rms_reference.zig");
+    qs.types.setMathOrder(.mlx);
+    defer qs.types.setMathOrder(null);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    const H: i32 = 8192;
+    const h_u: usize = @intCast(H);
+
+    // 1. Exact intermediate-BF16-cast witness at H=8192 (0x3f67 vs 0x3f66 without cast).
+    {
+        const x = try arena.allocTensor(&.{ 1, H }, .bfloat16);
+        const w = try arena.allocTensor(&.{H}, .bfloat16);
+        const y = try arena.allocTensor(&.{ 1, H }, .bfloat16);
+        @memset(x.hostSlice(u16).?, qs.f32ToBf16(3.0));
+        @memset(w.hostSlice(u16).?, qs.f32ToBf16(1.5));
+        const expected = qs.f32ToBf16(reference.weighted(1.5, 3.0, 0.2));
+        try std.testing.expectEqual(@as(u16, 0x3f67), expected);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, y, 16.0);
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (y.hostSlice(u16).?) |bits| try std.testing.expectEqual(expected, bits);
+    }
+
+    // 2. Random + edge finite inputs at M=4, H=8192: 0-ULP determinism + MLX-order accuracy.
+    {
+        const M: i32 = 4;
+        const m_u: usize = @intCast(M);
+        const eps: f32 = 1e-6;
+        const x = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const w = try arena.allocTensor(&.{H}, .bfloat16);
+        const y1 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const y2 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+
+        var rng: u64 = 0x51a7_298c_8192_0001;
+        const xs = x.hostSlice(u16).?;
+        const ws = w.hostSlice(u16).?;
+        for (xs) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -3.0, 3.0));
+        for (ws) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.25, 2.0));
+        // Edge finite entries in row 3: small, large, +/-0, negative.
+        xs[3 * h_u + 0] = 0x0000;
+        xs[3 * h_u + 1] = 0x8000;
+        xs[3 * h_u + 2] = qs.f32ToBf16(1e-3);
+        xs[3 * h_u + 3] = qs.f32ToBf16(-16.0);
+        xs[3 * h_u + 4] = qs.f32ToBf16(16.0);
+
+        inline for (.{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, dst, eps);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const y1s = y1.hostSlice(u16).?;
+        const y2s = y2.hostSlice(u16).?;
+        try std.testing.expectEqualSlices(u16, y1s, y2s);
+
+        for (0..m_u) |r| {
+            var sum_sq: f64 = 0.0;
+            for (0..h_u) |c| {
+                const fv: f64 = qs.bf16ToF32(xs[r * h_u + c]);
+                sum_sq += fv * fv;
+            }
+            const inv: f32 = @floatCast(1.0 / @sqrt(sum_sq / @as(f64, @floatFromInt(H)) + eps));
+            for (0..h_u) |c| {
+                const idx = r * h_u + c;
+                const ref_bits = qs.f32ToBf16(reference.weighted(qs.bf16ToF32(ws[c]), qs.bf16ToF32(xs[idx]), inv));
+                const got_bits = y1s[idx];
+                const diff = if (got_bits >= ref_bits) got_bits - ref_bits else ref_bits - got_bits;
+                try std.testing.expect(diff <= 1);
+            }
+        }
+    }
+}
+
+test "gpu: caveat:air_fmuladd_fusion — Apple Metal GPU fmuladd fusion lowering consistency" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    const msl_a =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_caveat_fmuladd_a(
+        \\    device const float* inp [[buffer(0)]],
+        \\    device uint* out [[buffer(1)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    if (tid > 0) return;
+        \\    float a = inp[0], b = inp[1], c = inp[2];
+        \\    out[0] = as_type<uint>(fma(a, b, c));
+        \\    out[1] = as_type<uint>(a * b + c);
+        \\    out[2] = as_type<uint>(fma(inp[3], inp[4], inp[5]));
+        \\}
+    ;
+    const msl_b =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_caveat_fmuladd_b(
+        \\    device const float* inp [[buffer(0)]],
+        \\    device uint* out [[buffer(1)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    if (tid > 0) return;
+        \\    float a = inp[0], b = inp[1], c = inp[2];
+        \\    out[0] = as_type<uint>(fma(a, b, c));
+        \\    out[1] = as_type<uint>(a * b + c);
+        \\    out[2] = as_type<uint>(fma(inp[3], inp[4], inp[5]));
+        \\}
+    ;
+
+    const inp = try arena.allocTensor(&.{6}, .float32);
+    const out_a = try arena.allocTensor(&.{3}, .uint32);
+    const out_b = try arena.allocTensor(&.{3}, .uint32);
+
+    // (1 + 2^-23)^2 - (1 + 2^-22) = +2^-46 (0x28800000) when fused, 0.0 when unfused.
+    const in_s = inp.hostSlice(f32).?;
+    in_s[0] = @bitCast(@as(u32, 0x3f800001));
+    in_s[1] = @bitCast(@as(u32, 0x3f800001));
+    in_s[2] = @bitCast(@as(u32, 0xbf800002));
+    in_s[3] = @bitCast(@as(u32, 0x3f800001));
+    in_s[4] = @bitCast(@as(u32, 0x3f7fffff));
+    in_s[5] = -1.0;
+
+    for ([_]qs.types.MathMode{ .precise, .fast }) |mode| {
+        var pipe_a = try ctx.dev.compilePipeline(msl_a, "qs_caveat_fmuladd_a", mode);
+        defer pipe_a.deinit();
+        var pipe_b = try ctx.dev.compilePipeline(msl_b, "qs_caveat_fmuladd_b", mode);
+        defer pipe_b.deinit();
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pipe_a);
+        try enc.setTensorReadOnly(inp, 0);
+        try enc.setTensor(out_a, 1);
+        try enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.setPipeline(pipe_b);
+        try enc.setTensorReadOnly(inp, 0);
+        try enc.setTensor(out_b, 1);
+        try enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const a_bits = out_a.hostSlice(u32).?;
+        const b_bits = out_b.hostSlice(u32).?;
+        try std.testing.expectEqualSlices(u32, a_bits, b_bits);
+        if (mode == .precise) {
+            try std.testing.expectEqual(@as(u32, 0x28800000), a_bits[0]);
+            try std.testing.expectEqual(@as(u32, @bitCast(@mulAdd(f32, in_s[3], in_s[4], in_s[5]))), a_bits[2]);
+            try std.testing.expectEqual(@as(u32, 0x337ffffe), a_bits[2]);
+        }
+    }
+}
+
+test "gpu: caveat:air_subnormal_flush — Apple Metal GPU FP32 and BF16 subnormal FTZ lowering consistency" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    const msl_a =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_caveat_subnormal_a(
+        \\    device const uint* f32_in [[buffer(0)]],
+        \\    device const ushort* bf16_in [[buffer(1)]],
+        \\    device uint* f32_out [[buffer(2)]],
+        \\    device ushort* bf16_out [[buffer(3)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    if (tid >= 3) return;
+        \\    float fx = as_type<float>(f32_in[tid]);
+        \\    f32_out[tid * 2 + 0] = as_type<uint>(fx * 1.0f);
+        \\    f32_out[tid * 2 + 1] = as_type<uint>(fx + 0.0f);
+        \\    bfloat bx = as_type<bfloat>(bf16_in[tid]);
+        \\    bf16_out[tid * 2 + 0] = as_type<ushort>(bfloat(float(bx) * 1.0f));
+        \\    bf16_out[tid * 2 + 1] = as_type<ushort>(bfloat(float(bx) + 0.0f));
+        \\}
+    ;
+    const msl_b =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_caveat_subnormal_b(
+        \\    device const uint* f32_in [[buffer(0)]],
+        \\    device const ushort* bf16_in [[buffer(1)]],
+        \\    device uint* f32_out [[buffer(2)]],
+        \\    device ushort* bf16_out [[buffer(3)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    if (tid >= 3) return;
+        \\    float fx = as_type<float>(f32_in[tid]);
+        \\    f32_out[tid * 2 + 0] = as_type<uint>(fx * 1.0f);
+        \\    f32_out[tid * 2 + 1] = as_type<uint>(fx + 0.0f);
+        \\    bfloat bx = as_type<bfloat>(bf16_in[tid]);
+        \\    bf16_out[tid * 2 + 0] = as_type<ushort>(bfloat(float(bx) * 1.0f));
+        \\    bf16_out[tid * 2 + 1] = as_type<ushort>(bfloat(float(bx) + 0.0f));
+        \\}
+    ;
+
+    const f32_in = try arena.allocTensor(&.{3}, .uint32);
+    const bf16_in = try arena.allocTensor(&.{3}, .bfloat16);
+    const f32_out_a = try arena.allocTensor(&.{6}, .uint32);
+    const f32_out_b = try arena.allocTensor(&.{6}, .uint32);
+    const bf16_out_a = try arena.allocTensor(&.{6}, .bfloat16);
+    const bf16_out_b = try arena.allocTensor(&.{6}, .bfloat16);
+
+    const fi = f32_in.hostSlice(u32).?;
+    fi[0] = 0x00400000; // +2^-127 (FP32 subnormal)
+    fi[1] = 0x00000001; // +2^-149 (smallest FP32 subnormal)
+    fi[2] = 0x80400000; // -2^-127 (negative FP32 subnormal)
+
+    const bi = bf16_in.hostSlice(u16).?;
+    bi[0] = 0x0040; // +2^-127 (BF16 subnormal)
+    bi[1] = 0x0001; // +2^-133 (smallest BF16 subnormal)
+    bi[2] = 0x8040; // -2^-127 (negative BF16 subnormal)
+
+    for ([_]qs.types.MathMode{ .precise, .fast }) |mode| {
+        var pipe_a = try ctx.dev.compilePipeline(msl_a, "qs_caveat_subnormal_a", mode);
+        defer pipe_a.deinit();
+        var pipe_b = try ctx.dev.compilePipeline(msl_b, "qs_caveat_subnormal_b", mode);
+        defer pipe_b.deinit();
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pipe_a);
+        try enc.setTensorReadOnly(f32_in, 0);
+        try enc.setTensorReadOnly(bf16_in, 1);
+        try enc.setTensor(f32_out_a, 2);
+        try enc.setTensor(bf16_out_a, 3);
+        try enc.dispatchThreads(.{ 3, 1, 1 }, .{ 3, 1, 1 });
+        enc.setPipeline(pipe_b);
+        try enc.setTensorReadOnly(f32_in, 0);
+        try enc.setTensorReadOnly(bf16_in, 1);
+        try enc.setTensor(f32_out_b, 2);
+        try enc.setTensor(bf16_out_b, 3);
+        try enc.dispatchThreads(.{ 3, 1, 1 }, .{ 3, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u32, f32_out_a.hostSlice(u32).?, f32_out_b.hostSlice(u32).?);
+        try std.testing.expectEqualSlices(u16, bf16_out_a.hostSlice(u16).?, bf16_out_b.hostSlice(u16).?);
+    }
+}

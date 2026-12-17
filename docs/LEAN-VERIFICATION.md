@@ -20,6 +20,26 @@ The [root](../packages/quickproof/quicksilver/QuicksilverProofs.lean) imports te
 
 The non-kernel hand-written Lean models (`Quickpack`, `Protocols`, `ReplayValidity`, `BarrierSoundness`, `Layout`, `SchedulerProtocol`, `SchedulerTrace`) and `qpk-mutations.py` have been retired; scheduler trace fixtures (`corrected.tsv`, `reset-recovery.tsv`) remain only as Zig test fixtures read by `src/tests.zig`.
 
+## Automated IR equivalence caveats and test coverage
+
+Automated paired proofs (#298) prove **AIR-level identity** between a Quicksilver Metal kernel and its homologous pinned MLX kernel, both compiled with the same pinned Metal compiler and MLX flags, for all input values and all output indices at each proved launch shape. The theorem is checked in Lean against `Llvmlean.Equiv.PairEquivClaim` over llvmlean's symbolic AIR interpreter, treating Apple GPU intrinsics (`simd_sum`, `simd_broadcast`, `rsqrt`, barriers) as opaque operations.
+
+GPU unit tests are **evidence for the caveats below**, not part of the formal proof. Every `ir_equiv` ledger record and audit output must carry `ir_dialect` (`"air"` today; dialect-keyed so other IR dialects such as PTX or AMDGCN can be added later without changing the audit contract) and two named caveats:
+
+| Caveat ID | Scope not covered by the AIR theorem | Minimum required unit tests |
+|---|---|---|
+| `nan_propagation_not_covered` | NaN payload propagation and NaN-only differences below AIR. Reference-model NaN-only differences are recorded in `caveat_notes`, never as `refuted`, and never turn a term difference into `proved`. | Per proved pair op family: Quicksilver vs MLX-order GPU parity on NaN, `+inf`, `-inf`, and `-0.0` inputs (`caveat:nan_rmsnorm`, `rms.bf16.H8192.nan`), bit-identical outputs. |
+| `gpu_lowering_precision_not_covered` | Apple GPU lowering below AIR: whether `llvm.fmuladd` fuses, per-op hardware precision (`rsqrt`, `exp`, casts), and subnormal flush-to-zero behavior. Assumes Apple lowers identical AIR ops identically. | Per proved pair op family at the **proved shape** (`caveat:precision_rmsnorm_H8192`, `rms.bf16.H8192` for RMSNorm `H=8192`), plus the global AIR lowering probes (`caveat:air_fmuladd_fusion`, `caveat:air_subnormal_flush`). |
+
+### How the audit enforces caveats
+
+1. **Single caveat registry:** `packages/quickproof/quicksilver/targets/caveats.json` maps each `(caveat_id, ir_dialect)` entry to its required global probes and per-op-family (and proved-shape) covering test IDs.
+2. **Structural integrity (`AUDIT INTEGRITY ERROR`):** `Audit.lean` / `Obligation.lean` reject any `ir_equiv` record missing either required caveat, naming an unsupported `ir_dialect`, missing `op_family`, or referencing an unregistered caveat ID.
+3. **Fail-closed `proved` gate:** A proved candidate counts as `proved` only when every caveat on it has at least one registered covering test for its op family (and proved shape where required) **and** every covering test passed for the **same commit** with accepted provenance:
+   - ran in the same CI run (`same_ci_run`, matching commit SHA, run ID, and base workflow identity), or
+   - arrived as a verified device fragment attestation (`attested_device_fragment`, binding run ID, commit SHA, test-binary SHA-256, and base workflow identity).
+   Missing registry coverage, unrun or unverified tests (such as headless CI without a GPU runner), wrong-commit/unattested fragments, or failed tests keep the obligation `unverified` (never `proved` and never `refuted`), and `Audit.lean` exits non-zero.
+
 ## Running the gate
 
 Under the remote build queue, build Quickpack with `zig build qpk`, install the engines with `./zig-out/bin/qpk install quickproof`, then run `MLX_SRC=/path/to/pinned/mlx bash packages/quickproof/check.sh` from the repository. The [CI job](../.github/workflows/ci.yml) supplies that checkout. After intentional predicate edits, inspect the source and run `bash packages/quickproof/extract.sh --write` before reviewing the generated diff. A changed traversal requires explicit extractor review.
