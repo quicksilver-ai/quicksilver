@@ -601,16 +601,23 @@ static id<MTLLibrary> compile_library_from_source(
     if (@available(macOS 15, *)) {
         if (math_mode == QS_MATH_PRECISE) {
             opts.mathMode = MTLMathModeSafe;
+            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
         } else if (math_mode == QS_MATH_RELAXED) {
             opts.mathMode = MTLMathModeRelaxed;
         } else {
             opts.mathMode = MTLMathModeFast;
+            opts.preprocessorMacros = @{ @"QS_FAST_MATH": @1 };
         }
     } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opts.fastMathEnabled = (math_mode == QS_MATH_FAST) ? YES : NO;
 #pragma clang diagnostic pop
+        if (math_mode == QS_MATH_PRECISE) {
+            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
+        } else if (math_mode == QS_MATH_FAST) {
+            opts.preprocessorMacros = @{ @"QS_FAST_MATH": @1 };
+        }
     }
     return [d newLibraryWithSource:src options:opts error:out_err];
 }
@@ -854,6 +861,63 @@ QS_HIDDEN void* qs_pipeline_compile(
             if (ms >= 1.0) {
                 fprintf(stderr, "[qs-compile] fn=%s pre=%d len=%zu ms=%.2f\n", fn_name, loaded_from_precompiled, source_len, ms);
             }
+        }
+        return (void*)CFBridgingRetain(pso);
+    }
+}
+
+QS_HIDDEN void* qs_pipeline_compile_metallib(
+    void* dev,
+    const void* metallib_bytes,
+    size_t metallib_len,
+    const char* fn_name,
+    uint32_t* out_max_tg_threads,
+    uint32_t* out_simd_width) {
+    if (dev == NULL || metallib_bytes == NULL || metallib_len == 0 || fn_name == NULL) {
+        set_err("qs_pipeline_compile_metallib: invalid argument");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        dispatch_data_t ddata = dispatch_data_create(
+            metallib_bytes, metallib_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        if (ddata == nil) {
+            set_err("qs_pipeline_compile_metallib: dispatch_data_create failed");
+            return NULL;
+        }
+        NSError* err = nil;
+        id<MTLLibrary> lib = [d newLibraryWithData:ddata error:&err];
+        if (lib == nil) {
+            set_err_ns("newLibraryWithData failed", err);
+            return NULL;
+        }
+        NSString* ns_fn = [NSString stringWithUTF8String:fn_name];
+        if (ns_fn == nil) {
+            set_err("qs_pipeline_compile_metallib: invalid UTF-8 function name");
+            return NULL;
+        }
+        id<MTLFunction> fn = [lib newFunctionWithName:ns_fn];
+        if (fn == nil) {
+            snprintf(g_qs_err, sizeof(g_qs_err), "Metallib function '%s' not found", fn_name);
+            return NULL;
+        }
+        MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+        pdesc.label = ns_fn;
+        pdesc.computeFunction = fn;
+        err = nil;
+        id<MTLComputePipelineState> pso = [d newComputePipelineStateWithDescriptor:pdesc
+                                                                           options:MTLPipelineOptionNone
+                                                                        reflection:nil
+                                                                             error:&err];
+        if (pso == nil) {
+            set_err_ns("newComputePipelineStateWithDescriptor failed", err);
+            return NULL;
+        }
+        if (out_max_tg_threads != NULL) {
+            *out_max_tg_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
+        }
+        if (out_simd_width != NULL) {
+            *out_simd_width = (uint32_t)pso.threadExecutionWidth;
         }
         return (void*)CFBridgingRetain(pso);
     }

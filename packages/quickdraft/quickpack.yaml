@@ -2,6 +2,7 @@ package:
   name: quickdraft
   version: 0.1.0
   kind: lib
+  license: Apache-2.0
   header: include/quickdraft.h
   description: "Deterministic Speculative Decoding, Tree Drafting, EV Width Planning & B=64 Pool (libquickdraft) for Quicksilver"
 

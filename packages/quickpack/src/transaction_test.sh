@@ -164,7 +164,8 @@ rm ".quickpack/backends/libextra.$suffix"
 cp native.yaml quickpack.yaml
 "$qpk" remove example
 test ! -e "$wired"
-"$qpk" verify
+if "$qpk" verify >log 2>&1; then exit 1; fi
+grep EmptyLockfile log
 saved=".qpk-history/$(cat .quickpack/.qpk-previous)/store/backends"
 printf broken > "$saved/libexample.$suffix"
 if "$qpk" rollback >log 2>&1; then exit 1; fi
@@ -173,6 +174,7 @@ test ! -e "$wired"
 cp "$saved/example/libexample.$suffix" "$saved/libexample.$suffix"
 "$qpk" rollback
 cmp "$original" "$wired"
+"$qpk" verify
 # Two packages cannot silently overwrite the same runtime library.
 cp native.yaml quickpack.yaml
 cp -R nested second

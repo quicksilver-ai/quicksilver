@@ -88,6 +88,17 @@ typedef struct QsDeviceMatchResult {
 
 /* ── Exported C11 Functions ────────────────────────────────────────────────── */
 
+/* Return the calling thread's last error message, or "" when the previous
+ * `qs_device_*` call on this thread succeeded.
+ *
+ * Follows the standard errno / GetLastError contract:
+ *   - Every other `qs_device_*` call clears the calling thread's error on entry.
+ *   - Every failing `qs_device_*` call records a non-empty NUL-terminated diagnostic.
+ *   - `qs_device_last_error()` itself never clears the error; the returned pointer
+ *     remains valid until the next `qs_device_*` call on the same thread (do not free).
+ */
+const char* qs_device_last_error(void);
+
 uint32_t qs_device_abi_version(void);
 
 /* Probe the current host hardware (and optionally overlay declared quickdevice.yaml). */

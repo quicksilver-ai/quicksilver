@@ -1,0 +1,12 @@
+# Corrected two-acquisition-before-commit trace fixture read by `src/tests.zig`.
+# Columns: op	slot	gen	wait	signal	terminal
+acquire	0	1	0	1	none
+abort	0	1	0	1	none
+acquire	1	1	0	1	none
+commit	1	1	0	1	none
+acquire	0	2	1	2	none
+commit	0	2	1	2	none
+complete	1	1	0	1	completed
+retire	1	1	0	1	completed
+complete	0	2	1	2	completed
+retire	0	2	1	2	completed

@@ -1,4 +1,0 @@
-# Negative trace: retiring in-flight slot before terminal GPU completion -> rejected at event 2 (notTerminal).
-acquire	0	1	0	1	none
-commit	0	1	0	1	none
-retire	0	1	0	1	none

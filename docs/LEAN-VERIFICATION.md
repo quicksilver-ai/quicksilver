@@ -1,25 +1,36 @@
-# Lean verification for Metal and Quickpack
+# Lean verification for Metal kernels
+
+## Verdict ledger status
+
+The verification gate is the verdict ledger computed from generated units in the same run. `verdict.yml` is not yet merged and the ledger is not generated yet (#239); static counts in this document do not stand in for ledger output. The lines below use the ledger format with placeholders:
+
+```text
+code obligations proved: 0 of N
+model theorems: M (not code)
+device: unverified, no GPU runner
+```
+
+- `N` is not generated yet (#239): `.github/workflows/verdict.yml` folds the generated obligation set into `verdict-ledger.json` on each run once the generators land. Zero code obligations are recorded `proved` until node accounting lands (VL-C1, #242).
+- `M` is derived from the Lean environment once `@[model]` attributes land (VL-B, #241). The hand-written model families below are narrowed models, not code proofs.
+- There is no GPU CI runner. Device checks listed in historical sections are withdrawn as gate evidence; missing device evidence is `unverified`, never a pass.
 
 ## Checked evidence
 
-The [root](../packages/quicklean/quicksilver/QuicksilverProofs.lean) imports twelve modules directly, plus the generated alias and math-order definitions. [CI](../.github/workflows/ci.yml) configures a pinned MLX checkout and [check.sh](../packages/quicklean/check.sh) builds the library, scans source text and conditionally verifies the original 28 upstream digests and ten math-order digests. [PinnedTo](../packages/quicklean/quicksilver/QuicksilverProofs/MlxVersion.lean#L102) reduces to the proposition. Hashes establish source identity. Linking that source to the Lean semantics remains a separate obligation.
+The [root](../packages/quickproof/quicksilver/QuicksilverProofs.lean) imports ten kernel, dispatch, homology, and obligation modules directly, plus the generated alias and math-order definitions. [CI](../.github/workflows/ci.yml) configures a pinned MLX checkout and [check.sh](../packages/quickproof/check.sh) builds the library, scans source text and, when `MLX_SRC` is set, checks the original 28 upstream digests and ten math-order digests. Its exit status is not a verdict. Hashes establish source identity; linking that source to Lean semantics via automated LLVM IR translation is tracked in #298.
 
-[Replay alias detection](../src/mlx_compat/mlx.zig#L2382) handles input pairs, external writers and retained buffers. The [existing theorem](../packages/quicklean/quicksilver/QuicksilverProofs/BarrierSoundness.lean#L680) requires external writer membership. [ReplayValidity](../packages/quicklean/quicksilver/QuicksilverProofs/ReplayValidity.lean) adds the retained-buffer and pair cases. The model uses numeric identities while Zig skips null handles. Array lengths, optional identities and traversal remain separate proof obligations.
+The non-kernel hand-written Lean models (`Quickpack`, `Protocols`, `ReplayValidity`, `BarrierSoundness`, `Layout`, `SchedulerProtocol`, `SchedulerTrace`) and `qpk-mutations.py` have been retired; scheduler trace fixtures (`corrected.tsv`, `reset-recovery.tsv`) remain only as Zig test fixtures read by `src/tests.zig`.
 
 ## Running the gate
 
-Under the remote build queue, build Quickpack with `zig build qpk`, install the engines with `./zig-out/bin/qpk install quicklean`, then run `MLX_SRC=/path/to/pinned/mlx bash packages/quicklean/check.sh` from the repository. The [CI job](../.github/workflows/ci.yml) supplies that checkout. After intentional predicate edits, inspect the source and run `bash packages/quicklean/extract.sh --write` before reviewing the generated diff. A changed traversal requires explicit extractor review.
+Under the remote build queue, build Quickpack with `zig build qpk`, install the engines with `./zig-out/bin/qpk install quickproof`, then run `MLX_SRC=/path/to/pinned/mlx bash packages/quickproof/check.sh` from the repository. The [CI job](../.github/workflows/ci.yml) supplies that checkout. After intentional predicate edits, inspect the source and run `bash packages/quickproof/extract.sh --write` before reviewing the generated diff. A changed traversal requires explicit extractor review.
 
 | Component | What passed on qualification-host-1 with Lean 4.32.2 |
 |---|---|
-| [Generator](../packages/quicklean/quicksilver/extract.sh) | Source span hash and restricted translation of three Boolean guards. A changed source with stale output was rejected |
-| [Guard contract](../packages/quicklean/quicksilver/QuicksilverProofs/GuardContract.lean) | Independent exhaustive truth tables for generated predicates |
-| [Mutation test](../packages/quicklean/quicksilver/extract.sh) | Passing control and three rejected guard mutations and eleven rejected arithmetic mutations at the expected theorem |
-| [Audit](../packages/quicklean/quicksilver/Audit.lean) | 786 theorem declarations including compiler-generated declarations in the QuicksilverProofs namespace. Only propext, Classical.choice and Quot.sound allowed. Injected custom axiom rejected |
-| [Protocols](../packages/quicklean/quicksilver/QuicksilverProofs/Protocols.lean) | Abstract state transitions, package invariants and exhaustive two-nibble round trip |
+| [Generator](../packages/quickproof/quicksilver/extract.sh) | Source span hash and restricted translation of three Boolean guards. A changed source with stale output was rejected |
+| [Guard contract](../packages/quickproof/quicksilver/QuicksilverProofs/GuardContract.lean) | Independent exhaustive truth tables for generated predicates |
+| [Mutation test](../packages/quickproof/quicksilver/extract.sh) | Passing control and three rejected guard mutations and eleven rejected arithmetic mutations at the expected theorem |
+| [Audit](../packages/quickproof/quicksilver/Audit.lean) | Audits the QuicksilverProofs environment for custom/forbidden axioms (`propext`, `Classical.choice`, `Quot.sound` only); the verdict ledger (#238/#241) is the sole source of `proved` code-obligation verdicts |
 | Source pins | The 28 original and 10 math-order digests matched MLX commit 266a9bd0145351e3c5f95b8341a576ca1d61f1b9 |
-
-The initial two-nibble bv_decide proof introduced a native axiom on this toolchain. The audit rejected it. The integrated theorem uses `decide +kernel` over the finite input space.
 
 ## Next obligations
 
@@ -39,8 +50,8 @@ Use [Lean tactics](https://lean-lang.org/doc/reference/latest/Tactic-Proofs/Tact
 
 ## Math order
 
-With the pinned MLX checkout, the default QuickLean pipeline regenerates
-[an additional paired proof](../packages/quicklean/quicksilver/ast/stock-rms.lean.in)
+With the pinned MLX checkout, the default QuickProof pipeline regenerates
+[an additional paired proof](../packages/quickproof/quicksilver/ast/stock-rms.lean.in)
 for weighted BF16 RMSNorm. MetaLean extracts the two output assignments and
 inverse calculation in each MLX forward template. Lean compares them with the
 Quicksilver expressions under matching lane inputs, totals, widths and epsilon.
@@ -48,9 +59,13 @@ The audit requires `stock_rms_order` in paired runs. Reversing the operands
 or changing the divisor in scratch MLX code must fail that proof. Neither
 dispatch equivalence nor reduction order follows from this comparison.
 
-[The translator](../packages/quicklean/quicksilver/extract.sh) reads selected expressions in the [compatibility kernels](../src/metal/qs_elem_ops.metal) and [core kernels](../src/metal/qs_ops.metal) and the LayerNorm launch calculation in [Zig](../src/mlx_compat/mlx.zig). [Lean](../packages/quicklean/quicksilver/QuicksilverProofs/MathOrder.lean) checks the generated expressions against independent formulas. The generated functions take a fixed record of operators so a sign change cannot silently rename an inferred argument. Addition, multiplication, subtraction, division, casts and reciprocal square root can be arbitrary functions. Reassociation and moving a cast across a multiply therefore require new evidence. The gate mutates RMSNorm, RoPE, softmax, attention, GEMV, affine QMM, LayerNorm and gated delta individually. Each mutation must fail at its corresponding theorem.
+[The translator](../packages/quickproof/quicksilver/extract.sh) reads selected expressions in the [compatibility kernels](../src/metal/qs_elem_ops.metal) and [core kernels](../src/metal/qs_ops.metal) and the LayerNorm launch calculation in [Zig](../src/mlx_compat/mlx.zig). [Lean](../packages/quickproof/quicksilver/QuicksilverProofs/MathOrder.lean) checks the generated expressions against independent formulas. The generated functions take a fixed record of operators so a sign change cannot silently rename an inferred argument. Addition, multiplication, subtraction, division, casts and reciprocal square root can be arbitrary functions. Reassociation and moving a cast across a multiply therefore require new evidence. The gate mutates RMSNorm, RoPE, softmax, attention, GEMV, affine QMM, LayerNorm and gated delta individually. Each mutation must fail at its corresponding theorem.
 
-| Native paths | Lean evidence | Device checks on qualification-host-1 |
+### Narrowed models and withdrawn device claims
+
+The remaining hand-written kernel and dispatch Lean modules are narrowed models, not code proofs (rows L31, L34–L38 in #239): `MlxVersion`, `HomologousKernels`, `MatmulDispatch`, `QmmDispatch`, and `SdpaDispatch` (together with `HwPrimitives` and `HomologyLib`, which support `HomologousKernels`). They will be retired as each homologous MLX/Quicksilver kernel pair gets an automated LLVM IR equivalence proof (#298). A source change can leave a hand-written model compiling while the code changes, so these theorems are withdrawn as gate evidence. The device-check column below and the differential results in the next section are withdrawn as gate evidence because there is no GPU CI runner (rows C08, C09, C13, C16, C32, C33, C35, C45, X08, X25 in #239): `device: unverified, no GPU runner`. The rows remain as qualification targets, not passes. Row R28 separately limits `qpk scan`: it is a heuristic text and pattern scanner, not a completeness guarantee, and exit 0 is not a security verdict.
+
+| Native paths | Lean evidence | Qualification target (device: unverified, no GPU runner; withdrawn as gate evidence) |
 |---|---|---|
 | RMSNorm and RoPE | RMS inverse, weight after BF16 rounding, paired sine and cosine products | F32 and BF16, static and dynamic positions |
 | SDPA | Online rescaling of the running sum and value accumulator in the single-pass kernel | F32 and BF16, one query attending to five keys |
@@ -64,18 +79,20 @@ dispatch equivalence nor reduction order follows from this comparison.
 | Softmax and softmax axes | Subtract before exponentiation, multiply before the output cast. Axis permutation and reshape remain outside this extractor | Global and axis cases, duplicate axis rejection |
 | Categorical shape and sample count, default stream, synchronization and NAX query | Runtime checks | Seeded dominant logits, shape rejection, stream equality, synchronization and capability query |
 
-The translator abstracts subscripts. A digest flags other edits in the selected kernels and dispatch code. Review loops, buffer bindings and indices manually before running `bash packages/quicklean/extract.sh --write`. The additional digests cover normalization, fast operations, FP quantization, gated delta, random generation and unary functions. The proofs leave SIMD reduction internals, compiler fusion, memory safety and hardware rounding to device checks. The matrix paths use serial K accumulation and QQMM expands operands into floating-point scratch buffers. Their exact reduction trees, performance and peak memory on production models remain unqualified.
+The translator abstracts subscripts. A digest flags other edits in the selected kernels and dispatch code. Review loops, buffer bindings and indices manually before running `bash packages/quickproof/extract.sh --write`. The additional digests cover normalization, fast operations, FP quantization, gated delta, random generation and unary functions. The proofs leave SIMD reduction internals, compiler fusion, memory safety and hardware rounding to device checks. The matrix paths use serial K accumulation and QQMM expands operands into floating-point scratch buffers. Their exact reduction trees, performance and peak memory on production models remain unqualified.
 
 Run these targeted checks on a queued Metal machine with the ABI library built. The comparison launches two processes so each runtime owns its own handles.
 
 ```sh
-MLX_SRC=/path/to/pinned/mlx bash packages/quicklean/check.sh
+MLX_SRC=/path/to/pinned/mlx bash packages/quickproof/check.sh
 QS_METAL_TESTS=1 QS_STOCK_MLX=/stock/prefix bash scripts/check-mlx-abi.sh /path/to/mlx-c
 ```
 
 ## Differential testing
 
 The [test map](METAL-TESTS.tsv) includes all 256 shared exports and the in-place slice extension. The [case generator](../scripts/abi/parity.py) derives calls from compatible signatures. Handwritten cases supply shapes, keys, quantized inputs and streams for the rest. After reviewing new cases, regenerate the map with `python3 scripts/abi/parity.py --write`. CI checks the inventory, compiles the probes and runs the C smoke and Lean gates. Device comparisons require Metal and the separate stock prefix with `include/mlx/c` and `lib/libmlxc.dylib`.
+
+Device results in this section are withdrawn as gate evidence: `device: unverified, no GPU runner`. The historical-qualification text below records targets and past runs, not a passing CI verdict; rows C08, C09, C13, C16, C32, C33, C35, C45, X08 and X25 in #239 cover paths where CI could report parity or coverage without running a device check.
 
 On qualification-host-1 the harness recorded 251 of 256 shared MLX-C exports (98.05%) executed on both providers. The denominator excludes the Quicksilver-only slice extension and unimplemented upstream APIs. The runtime gate intersects both traces, compares the set with the inventory, and requires at least 244 shared calls and at least 95% coverage. CI without a GPU checks the inventory and thresholds only.
 
@@ -93,8 +110,8 @@ All 142 result rows matched. These cover 141 tensor comparisons with exact dtype
 
 The map records calls, including setup and cleanup. It does not prove each function implements every upstream behavior. For example, the current memory and wired-limit setters acknowledge requests without enforcing them. Compile retains a closure and depends preserves the inputs. These tests check the available behavior. Scalar, broadcast and transposed fixtures do not cover every layout. The proof for Threefry addresses scheduling, leaving the full bitwise transform to testing. Single-distribution inverse-CDF categorical sampling, long-sequence fused gated delta, all SDPA dispatch variants and arbitrary QQMM shapes remain outside the parity claim. A successful model text comparison covers only the specified prompt, seed, plugin and flags.
 
-## QuickLean package verification
+## QuickProof package verification
 
-On qualification-host-1, the root `qpk run quicklean` gate accepted the checked-in definitions, rejected all eleven source mutations at their expected theorems, rejected a skipped replay pair during extraction, audited 786 Lean declarations and verified 38 MLX file digests. A separate package directory exercised `qpk run build` and `qpk run extract` with `QUICKSILVER_ROOT` pointing back to the checkout.
+On qualification-host-1, the root `qpk run quickproof` gate accepted the checked-in definitions, rejected all eleven source mutations at their expected theorems, rejected a skipped replay pair during extraction, audited the Lean declarations and verified 38 MLX file digests. A separate package directory exercised `qpk run build` and `qpk run extract` with `QUICKSILVER_ROOT` pointing back to the checkout. These exit statuses are not verdicts; the verdict ledger in `verdict.yml` is the only source of a claim's `proved` state.
 
-The optional [Zean pilot](../packages/quicklean/quicksilver/zean/README.md) passed via `qpk run zean` with Zig 0.17.1 and Lean 4.35.0. The certificate covers the translation of captured AIR for the exported copy of `supportsFullNax`. Correctness of the supported dimensions and the behavior of native attention dispatch remain separate obligations.
+The optional [Zean pilot](../packages/quickproof/quicksilver/zean/README.md) passed via `qpk run zean` with Zig 0.17.1 and Lean 4.35.0. The certificate covers the translation of captured AIR for the exported copy of `supportsFullNax`. Correctness of the supported dimensions and the behavior of native attention dispatch remain separate obligations.

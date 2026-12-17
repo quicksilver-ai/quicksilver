@@ -591,3 +591,267 @@ pub fn dispatchCombine(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Ten
     try enc.setValue([3]u32, &dims, 3);
     try enc.dispatchThreads(.{ dims[2], dims[0], 1 }, .{ @min(256, dims[2]), 1, 1 });
 }
+
+pub const RopeLayoutKind = enum(u8) {
+    /// `[B, H, S, D]` (head-major, matching contiguous `KV` and `ops.rope`).
+    bhsd = 0,
+    /// `[B, S, H, D]` (token-major).
+    bshd = 1,
+};
+
+pub const RopePositionsConfig = struct {
+    dims: u32,
+    traditional: bool = false,
+    base: f32 = 10000.0,
+    scale: f32 = 1.0,
+    layout: RopeLayoutKind = .bhsd,
+};
+
+const QsRopePositionsParams = extern struct {
+    B: u32,
+    H: u32,
+    S: u32,
+    D: u32,
+    dims: u32,
+    traditional: u32,
+    scale: f32,
+    inv_freq_scale: f32,
+    x_sb: u64,
+    x_sh: u64,
+    x_ss: u64,
+    o_sb: u64,
+    o_sh: u64,
+    o_ss: u64,
+    pos_sb: u64,
+};
+
+/// Deterministic RoPE with explicit per-token `positions` (`[B, S]` or `[S]` int32).
+/// Supports `bf16` and `f32`, 2D `[S, D]`, 3D `[H, S, D]` / `[S, H, D]`, or 4D `[B, H, S, D]` / `[B, S, H, D]`.
+pub fn ropePositions(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    positions: Tensor,
+    out: Tensor,
+    cfg: RopePositionsConfig,
+) Error!void {
+    if (x.dtype != .bfloat16 and x.dtype != .float32) return Error.InvalidDType;
+    if (out.dtype != x.dtype or positions.dtype != .int32) return Error.InvalidDType;
+    if (!std.math.isFinite(cfg.base) or cfg.base <= 0.0 or !std.math.isFinite(cfg.scale)) return Error.InvalidShape;
+    if (x.ndim < 2 or x.ndim > 4 or out.ndim != x.ndim) return Error.InvalidShape;
+    if (!std.mem.eql(i32, x.shapeSlice(), out.shapeSlice())) return Error.InvalidShape;
+    if (!out.isRowContiguous() or !positions.isRowContiguous()) return Error.InvalidShape;
+    if (x.strides[x.ndim - 1] != 1) return Error.InvalidShape;
+
+    var B: u32 = 1;
+    var H: u32 = 1;
+    var S: u32 = 0;
+    var D: u32 = 0;
+    var x_sb: i64 = 0;
+    var x_sh: i64 = 0;
+    var x_ss: i64 = 0;
+    var o_sb: i64 = 0;
+    var o_sh: i64 = 0;
+    var o_ss: i64 = 0;
+    switch (x.ndim) {
+        2 => {
+            S = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
+            D = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
+            x_ss = x.strides[0];
+            o_ss = out.strides[0];
+        },
+        3 => switch (cfg.layout) {
+            .bhsd => {
+                H = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
+                S = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
+                D = std.math.cast(u32, x.shape[2]) orelse return Error.InvalidShape;
+                x_sh = x.strides[0];
+                x_ss = x.strides[1];
+                o_sh = out.strides[0];
+                o_ss = out.strides[1];
+            },
+            .bshd => {
+                S = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
+                H = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
+                D = std.math.cast(u32, x.shape[2]) orelse return Error.InvalidShape;
+                x_ss = x.strides[0];
+                x_sh = x.strides[1];
+                o_ss = out.strides[0];
+                o_sh = out.strides[1];
+            },
+        },
+        4 => switch (cfg.layout) {
+            .bhsd => {
+                B = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
+                H = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
+                S = std.math.cast(u32, x.shape[2]) orelse return Error.InvalidShape;
+                D = std.math.cast(u32, x.shape[3]) orelse return Error.InvalidShape;
+                x_sb = x.strides[0];
+                x_sh = x.strides[1];
+                x_ss = x.strides[2];
+                o_sb = out.strides[0];
+                o_sh = out.strides[1];
+                o_ss = out.strides[2];
+            },
+            .bshd => {
+                B = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
+                S = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
+                H = std.math.cast(u32, x.shape[2]) orelse return Error.InvalidShape;
+                D = std.math.cast(u32, x.shape[3]) orelse return Error.InvalidShape;
+                x_sb = x.strides[0];
+                x_ss = x.strides[1];
+                x_sh = x.strides[2];
+                o_sb = out.strides[0];
+                o_ss = out.strides[1];
+                o_sh = out.strides[2];
+            },
+        },
+        else => unreachable,
+    }
+    if (x_sb < 0 or x_sh < 0 or x_ss < 0 or o_sb < 0 or o_sh < 0 or o_ss < 0) return Error.InvalidShape;
+    if (cfg.dims > D or (cfg.dims & 1) != 0) return Error.InvalidShape;
+
+    const pos_sb: u64 = if (positions.ndim == 1) blk: {
+        if (positions.shape[0] != @as(i32, @intCast(S))) return Error.InvalidShape;
+        break :blk 0;
+    } else if (positions.ndim == 2) blk: {
+        if (positions.shape[0] != @as(i32, @intCast(B)) or positions.shape[1] != @as(i32, @intCast(S))) return Error.InvalidShape;
+        break :blk @intCast(S);
+    } else return Error.InvalidShape;
+
+    if (B == 0 or H == 0 or S == 0 or D == 0) return;
+    const total_bh = std.math.mul(u32, B, H) catch return Error.InvalidShape;
+    const total_work: u32 = (cfg.dims >> 1) + (D - cfg.dims);
+    if (total_work == 0) return;
+
+    const inv_freq_scale: f32 = if (cfg.dims > 0)
+        @floatCast(-2.0 * std.math.log2(@as(f64, cfg.base)) / @as(f64, @floatFromInt(cfg.dims)))
+    else
+        0.0;
+    const params: QsRopePositionsParams = .{
+        .B = B,
+        .H = H,
+        .S = S,
+        .D = D,
+        .dims = cfg.dims,
+        .traditional = if (cfg.traditional) 1 else 0,
+        .scale = cfg.scale,
+        .inv_freq_scale = inv_freq_scale,
+        .x_sb = @intCast(x_sb),
+        .x_sh = @intCast(x_sh),
+        .x_ss = @intCast(x_ss),
+        .o_sb = @intCast(o_sb),
+        .o_sh = @intCast(o_sh),
+        .o_ss = @intCast(o_ss),
+        .pos_sb = pos_sb,
+    };
+    const fn_name: [:0]const u8 = switch (x.dtype) {
+        .bfloat16 => "qs_llm_rope_positions_bf16",
+        .float32 => "qs_llm_rope_positions_f32",
+        else => unreachable,
+    };
+    const pso = try getLlmPso(dev, cache, fn_name);
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(positions, 1);
+    try enc.setTensor(out, 2);
+    try enc.setValue(QsRopePositionsParams, &params, 3);
+    const tg_x: u32 = @min(total_work, 64);
+    const tg_y: u32 = @min(S, 256 / tg_x);
+    try enc.dispatchThreads(.{ total_work, S, total_bh }, .{ tg_x, tg_y, 1 });
+}
+
+pub const DenseAttnConfig = struct {
+    scale: f32,
+    is_causal: bool = true,
+    causal_offset: u32 = 0,
+    window_size: u32 = 0,
+    softcap: f32 = 0.0,
+};
+
+const QsDenseAttnParams = extern struct {
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    causal_offset: u32,
+    is_causal: u32,
+    window_size: u32,
+    scale: f32,
+    softcap: f32,
+    _pad: u32 = 0,
+    k_sb: u64,
+    k_sh: u64,
+    k_ss: u64,
+    v_sb: u64,
+    v_sh: u64,
+    v_ss: u64,
+};
+
+/// Deterministic Dense GQA Attention with causal masking, sliding window, and logit softcap.
+/// `Q [B, HQ, SQ, D]`, strided `K/V [B, HKV, SK, D]` (`stride[3] == 1`) -> `O [B, HQ, SQ, D]`, `D <= 256`.
+/// Sliding window (`window_size > 0`) requires `is_causal == true` or `SQ == 1`.
+pub fn denseGqaAttention(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+    cfg: DenseAttnConfig,
+) Error!void {
+    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16) {
+        return Error.InvalidDType;
+    }
+    if (!std.math.isFinite(cfg.scale) or !std.math.isFinite(cfg.softcap) or cfg.softcap < 0.0) return Error.InvalidShape;
+    if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4) return Error.InvalidShape;
+    if (!q.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
+    if (k.strides[3] != 1 or v.strides[3] != 1) return Error.InvalidShape;
+    if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
+    if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
+    if (!std.mem.eql(i32, q.shapeSlice(), out.shapeSlice()) or !std.mem.eql(i32, k.shapeSlice(), v.shapeSlice())) {
+        return Error.InvalidShape;
+    }
+    const B: u32 = std.math.cast(u32, q.shape[0]) orelse return Error.InvalidShape;
+    const HQ: u32 = std.math.cast(u32, q.shape[1]) orelse return Error.InvalidShape;
+    const SQ: u32 = std.math.cast(u32, q.shape[2]) orelse return Error.InvalidShape;
+    const D: u32 = std.math.cast(u32, q.shape[3]) orelse return Error.InvalidShape;
+    const HKV: u32 = std.math.cast(u32, k.shape[1]) orelse return Error.InvalidShape;
+    const SK: u32 = std.math.cast(u32, k.shape[2]) orelse return Error.InvalidShape;
+    if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
+    if (D == 0 or D > 256 or HQ == 0 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
+    if (!cfg.is_causal and cfg.window_size > 0 and SQ > 1) return Error.InvalidShape;
+    if (B == 0 or SQ == 0 or SK == 0) return;
+
+    const params: QsDenseAttnParams = .{
+        .B = B,
+        .HQ = HQ,
+        .HKV = HKV,
+        .SQ = SQ,
+        .SK = SK,
+        .D = D,
+        .causal_offset = cfg.causal_offset,
+        .is_causal = if (cfg.is_causal) 1 else 0,
+        .window_size = cfg.window_size,
+        .scale = cfg.scale,
+        .softcap = cfg.softcap,
+        .k_sb = @intCast(k.strides[0]),
+        .k_sh = @intCast(k.strides[1]),
+        .k_ss = @intCast(k.strides[2]),
+        .v_sb = @intCast(v.strides[0]),
+        .v_sh = @intCast(v.strides[1]),
+        .v_ss = @intCast(v.strides[2]),
+    };
+    const pso = try getLlmPso(dev, cache, "qs_llm_dense_gqa_attn_bf16");
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(out, 3);
+    try enc.setValue(QsDenseAttnParams, &params, 4);
+    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 32, 1, 1 });
+}

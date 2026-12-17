@@ -15,7 +15,8 @@ pub const KernelBundle = hal.KernelBundle;
 pub const DeviceInfo = hal.DeviceInfo;
 
 pub fn lastError() []const u8 {
-    return hal.defaultVTable().lastError();
+    if (hal.defaultVTableChecked()) |vt| return vt.lastError() else |_| {}
+    return hal.registry.lastDiscoveryError();
 }
 
 pub fn lastErrorFor(vt: *const hal.VTable) []const u8 {
@@ -28,11 +29,11 @@ pub const Device = struct {
     info: DeviceInfo,
 
     pub fn initDefault() Error!Device {
-        return initWithVTable(hal.defaultVTable());
+        return initWithVTable(try hal.defaultVTableChecked());
     }
 
     pub fn initBackend(kind: BackendKind) Error!Device {
-        return initWithVTable(hal.getVTable(kind));
+        return initWithVTable(try hal.getVTableChecked(kind));
     }
 
     pub fn initWithVTable(vt: *const hal.VTable) Error!Device {
@@ -85,6 +86,7 @@ pub const Device = struct {
     }
 
     pub fn compileBundle(self: Device, bundle: KernelBundle) Error!Pipeline {
+        try bundle.preflight(self.vt.kind);
         const target = bundle.sourceFor(self.vt.kind) orelse return Error.UnsupportedOperation;
         return self.compileKernel(target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
     }

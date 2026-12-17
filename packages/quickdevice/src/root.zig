@@ -8,6 +8,7 @@
 pub const profile = @import("profile.zig");
 pub const yaml = @import("yaml.zig");
 pub const probe = @import("probe.zig");
+pub const devmatch = @import("devmatch.zig");
 pub const matcher = @import("matcher.zig");
 pub const c_abi = @import("c_abi.zig");
 
@@ -49,6 +50,7 @@ test {
     _ = profile;
     _ = yaml;
     _ = probe;
+    _ = devmatch;
     _ = matcher;
     _ = c_abi;
 }

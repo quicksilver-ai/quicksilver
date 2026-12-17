@@ -15,7 +15,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const formats = @import("formats.zig");
-const hadamard = @import("hadamard.zig");
+const hadamard = @import("quickformats").hadamard;
 const calibrate = @import("calibrate.zig");
 
 const Allocator = std.mem.Allocator;

@@ -321,7 +321,14 @@ pub const Engine = extern struct {
     cancel: *const fn (e: *anyopaque, id: u64) callconv(.c) void,
     step: ?*const fn (e: *anyopaque, until_ns: u64) callconv(.c) bool,
 
-    // host-observable state (any thread; never touches GPU)
+    // host-observable state & pressure trim (callable from any thread; never touches GPU):
+    // - `status` and `memory` read lock-free atomic snapshots (while idle, `memory` reflects the
+    //   last snapshot published by the worker).
+    // - `report_json` reads immutable metadata or atomic snapshots only.
+    // - `trim` routes through the worker inbox and BLOCKS non-worker callers until the worker
+    //   services it between steps (may wait for an in-flight chunk; callers MUST NOT hold locks
+    //   also taken by `Sink.event` or `Host` callbacks). Called from a worker callback, `trim`
+    //   defers to the top of the next loop and returns 0 immediately.
     status: *const fn (e: *anyopaque, out: *Status) callconv(.c) void,
     memory: *const fn (e: *anyopaque, out: *Memory) callconv(.c) void,
     report_json: ?*const fn (e: *anyopaque, what: Report, out: *Str) callconv(.c) void,

@@ -1,0 +1,10 @@
+package:
+  name: quickformats
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+  description: "Weight-format transforms and containers (Hadamard FWHT, GGUF v2/v3 reader and writer) shared across the Quicksilver ecosystem"
+
+scripts:
+  build: zig build -Doptimize=ReleaseFast
+  test: zig build test

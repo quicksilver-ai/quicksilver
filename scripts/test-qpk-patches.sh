@@ -63,4 +63,60 @@ grep -qx patched "$file"
 grep -qx original upstream/src/value.txt
 echo drift > upstream/src/value.txt
 reject "$qpk" install demo
+
+# P05: patch capture (patch edit) MUST call manifest.validateLockedPin and reject
+# a remote lock entry lacking a full commit SHA even when its v2 tree digest matches.
+mkdir -p "$root/pin-capture"
+cd "$root/pin-capture"
+mkdir -p upstream/src
+printf 'original\n' > upstream/src/value.txt
+cat > upstream/quickpack.yaml <<'YAML'
+package:
+  name: rdemo
+  version: 1.0.0
+  kind: lib
+  license: MIT
+YAML
+cat > quickpack.yaml <<'YAML'
+package:
+  name: consumer
+  version: 0.1.0
+libs:
+  rdemo:
+    source: path
+    path: upstream
+YAML
+"$qpk" install rdemo
+cp quickpack.lock base.lock
+cat > quickpack.yaml <<'YAML'
+package:
+  name: consumer
+  version: 0.1.0
+libs:
+  rdemo:
+    source: github
+    repo: fixture/rdemo
+    rev: 0123456789abcdef0123456789abcdef01234567
+YAML
+awk '{
+  if ($0 == "    source: path") print "    source: github"
+  else if ($0 == "    resolved: path:upstream") print "    resolved: git+https://github.com/fixture/rdemo.git@main"
+  else print
+}' base.lock > quickpack.lock
+reject "$qpk" patch edit rdemo src/value.txt
+grep -q UnpinnedLockEntry unexpected.log
+awk '{
+  if ($0 == "    source: path") print "    source: github"
+  else if ($0 == "    resolved: path:upstream") { print "    resolved: git+https://github.com/fixture/rdemo.git@main"; print "    commit: main" }
+  else print
+}' base.lock > quickpack.lock
+reject "$qpk" patch edit rdemo src/value.txt
+grep -q UnpinnedLockEntry unexpected.log
+awk '{
+  if ($0 == "    source: path") print "    source: github"
+  else if ($0 == "    resolved: path:upstream") { print "    resolved: git+https://github.com/fixture/rdemo.git@0123456789abcdef0123456789abcdef01234567"; print "    commit: 0123456789abcdef0123456789abcdef01234567" }
+  else print
+}' base.lock > quickpack.lock
+"$qpk" patch edit rdemo src/value.txt
+cmp patches/rdemo/src/value.txt upstream/src/value.txt
 echo "Dependency patch checks passed"

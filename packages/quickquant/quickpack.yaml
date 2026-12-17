@@ -2,6 +2,7 @@ package:
   name: quickquant
   version: 0.1.0
   kind: lib
+  license: Apache-2.0
   description: "Standalone 27-Format LLM Quantization, Calibration (GPTQ/AWQ), GGUF/Safetensors Conversion & KLD Evaluation Suite (qquant) for Quicksilver"
 
 toolchain:
@@ -25,3 +26,10 @@ entrypoints:
 scripts:
   build: zig build qquant -Doptimize=ReleaseFast
   test: zig build test
+
+libs:
+  quickformats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickformats
+    version: "^0.1.0"

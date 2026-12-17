@@ -73,7 +73,7 @@ scripts:
   build: zig build lib -Doptimize=ReleaseFast
   gpu-test: zig build gpu-test
   qpk: zig build qpk -Doptimize=ReleaseFast
-  quicklean: 'QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quicklean/check.sh'
+  quickproof: 'QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quickproof/check.sh'
   qquant: zig build qquant -Doptimize=ReleaseFast
   quickdevice: zig build quickdevice -Doptimize=ReleaseFast
   test: zig build test
@@ -122,9 +122,14 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickengine
     version: "^0.1.0"
-  quicklean:
+  quickformats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickformats
+    version: "^0.1.0"
+  quickproof:
     source: path
-    path: packages/quicklean
+    path: packages/quickproof
   quickpack:
     source: github
     repo: quicksilver-ai/quicksilver
@@ -140,18 +145,6 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickstream
     version: "^0.1.0"
-  mlx_serve_primitives:
-    source: github
-    repo: ddalcu/mlx-serve
-    rev: main
-    subdir: src
-    endpoints: [metal, cuda, rdna4, hip, cpu]
-    adapter:
-      kind: zig_pkg
-      language: zig
-      include: src
-      env:
-        MLX_SERVE_QWEN4_ZERO_MLX: "1"
 
 kernels:
   turbonax:

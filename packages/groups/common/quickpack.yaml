@@ -1,0 +1,21 @@
+package:
+  name: quickgroup-common
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  header: include/qs_kernel.h
+  description: "Portable C++14 kernel header (Metal, CUDA, RDNA 4) and smoke kernels"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+  - cuda
+  - rdna4
+  - hip
+
+scripts:
+  test: zig build test

@@ -249,3 +249,52 @@ comptime {
         @export(&mlx.mlx_empty, .{ .name = "mlx_empty" });
     }
 }
+
+test "c_abi: qs_ext_arena_create rejects align-up overflow and returns null" {
+    const Mock = struct {
+        var alloc_calls: usize = 0;
+        var last_len: usize = 0;
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            alloc_calls += 1;
+            last_len = len;
+            return .{ .raw = @ptrFromInt(0x2000), .host_ptr = null, .len = len, .domain = domain };
+        }
+    };
+
+    var vt = qs.backend.hip.vtable;
+    vt.bufferAlloc = Mock.bufAlloc;
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x1100) };
+    var ctx: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = .{ .allocator = std.testing.allocator },
+        .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &vt),
+    };
+    defer ctx.deinit();
+    var enc: qs.Encoder = .{ .vt = &vt, .raw = null };
+    var sess: mlx.ActiveSession = .{ .ctx = &ctx, .enc = &enc };
+    const prev_sess = mlx.beginSession(&sess);
+    defer mlx.endSession(prev_sess);
+
+    const max_usize = std.math.maxInt(usize);
+    // capacity > maxInt(usize) - (APPLE_PAGE_SIZE - 1) overflows alignUp(val, APPLE_PAGE_SIZE).
+    Mock.alloc_calls = 0;
+    try std.testing.expect(qs_ext_arena_create(max_usize) == null);
+    try std.testing.expect(qs_ext_arena_create(max_usize - 16382) == null);
+    try std.testing.expectEqual(@as(usize, 0), Mock.alloc_calls);
+
+    // Largest non-overflowing capacity (2^64 - 16384) is accepted and aligned through untouched.
+    const boundary = qs_ext_arena_create(max_usize - 16383) orelse return error.TestUnexpectedResult;
+    defer qs_ext_arena_destroy(boundary);
+    try std.testing.expectEqual(@as(usize, 1), Mock.alloc_calls);
+    try std.testing.expectEqual(max_usize - 16383, Mock.last_len);
+
+    // Normal arena creation still works.
+    Mock.last_len = 0;
+    const handle = qs_ext_arena_create(16384) orelse return error.TestUnexpectedResult;
+    defer qs_ext_arena_destroy(handle);
+    try std.testing.expectEqual(@as(usize, 16384), Mock.last_len);
+}

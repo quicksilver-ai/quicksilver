@@ -25,11 +25,26 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Pure-Zig (std-only, zero libc/Metal) shared C-ABI last-error module (quickdevice + ext).
+    const cabi_error_mod = b.addModule("cabi_error", .{
+        .root_source_file = b.path("src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // Pure-Zig (std-only, zero libc/Metal) unified device matcher module.
+    const devmatch_mod = b.addModule("devmatch", .{
+        .root_source_file = b.path("src/devmatch.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const qd_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "cabi_error", .module = cabi_error_mod }},
     });
     attachMetal(b, qd_mod, target);
 
@@ -88,7 +103,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickdevice", .module = qd_mod }},
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qd_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     const suite_tests = b.addTest(.{
         .name = "quickdevice-test",
@@ -96,7 +114,42 @@ pub fn build(b: *std.Build) void {
     });
     const run_suite_tests = b.addRunArtifact(suite_tests);
 
+    const cabi_error_tests = b.addTest(.{
+        .name = "cabi-error-unit-test",
+        .root_module = cabi_error_mod,
+    });
+    const run_cabi_error_tests = b.addRunArtifact(cabi_error_tests);
+
+    const devmatch_tests = b.addTest(.{
+        .name = "devmatch-unit-test",
+        .root_module = devmatch_mod,
+    });
+    const run_devmatch_tests = b.addRunArtifact(devmatch_tests);
+
+    const cabi_audit_mod = b.createModule(.{
+        .root_source_file = b.path("src/cabi_audit_tool.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qd_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
+    });
+    const cabi_audit_exe = b.addExecutable(.{
+        .name = "quickdevice-cabi-audit",
+        .root_module = cabi_audit_mod,
+    });
+    const run_cabi_audit = b.addRunArtifact(cabi_audit_exe);
+    run_cabi_audit.addArtifactArg(shared_lib);
+    run_cabi_audit.addFileArg(b.path("src/c_abi.zig"));
+    run_cabi_audit.addFileArg(b.path("include/quickdevice.h"));
+    run_cabi_audit.addDirectoryArg(b.path("src"));
+
     const test_step = b.step("test", "Run headless CPU unit tests for quickdevice");
+    test_step.dependOn(&run_cabi_error_tests.step);
+    test_step.dependOn(&run_devmatch_tests.step);
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_suite_tests.step);
+    test_step.dependOn(&run_cabi_audit.step);
 }

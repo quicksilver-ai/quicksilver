@@ -38,6 +38,9 @@ jobs:
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
 
+      - name: License check (root LICENSE and Apache-2.0 in every package manifest)
+        run: bash scripts/check-license.sh
+
       - name: Static checks (zero @cImport, workflow pipefail)
         run: |
           if grep -rn "@cImport(" src/ packages/ build.zig; then
@@ -84,6 +87,7 @@ jobs:
           test -n "$skill_out"
           printf '%s\n' "$skill_out" | sed -n '1,5p'
           ./zig-out/bin/qpk scan src/
+          ./zig-out/bin/qpk scan packages/quickformats
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4)
           (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
           zig build qquant -Doptimize=ReleaseFast
@@ -124,7 +128,7 @@ jobs:
 
       - name: Install pinned Lean 4 release
         run: |
-          pin=$(cat packages/quicklean/quicksilver/lean-toolchain)
+          pin=$(cat packages/quickproof/quicksilver/lean-toolchain)
           [[ "$pin" == "leanprover/lean4:v4.32.2" ]] || { echo "Update the Lean release and digest together"; exit 1; }
           archive=lean-4.32.2-darwin_aarch64
           cd "$RUNNER_TEMP"
@@ -165,19 +169,20 @@ jobs:
           MLX_SRC: /tmp/mlx-pin
         run: |
           zig build qpk
-          ./zig-out/bin/qpk install quicklean
+          ./zig-out/bin/qpk install quickproof
           ./zig-out/bin/qpk scan
           ./zig-out/bin/qpk verify
-          bash packages/quicklean/test-install.sh
+          bash packages/quickproof/test-install.sh
           export PATH="$PWD/zig-out/bin:$PATH"
           standalone=$(mktemp -d)
-          cp -R packages/quicklean "$standalone/"
-          (cd "$standalone/quicklean" && qpk install --frozen && qpk scan && qpk verify)
+          cp -R packages/quickproof "$standalone/"
+          (cd "$standalone/quickproof" && qpk install --frozen && qpk scan && qpk verify)
           # Exercise orchestration with no project or language engines.
           isolated=$(mktemp -d)
-          cp -R packages/quicklean/plugins "$isolated/"
+          cp -R packages/quickproof/plugins "$isolated/"
           (cd "$isolated" && ruby plugins/test.rb)
-          bash packages/quicklean/coverage/test.sh
-          MLX_C_SRC="$RUNNER_TEMP/mlx-c" QWEN4_PLUGIN_SRC="$RUNNER_TEMP/qwen4-plugin" QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quicklean/quicksilver/abi/generate-coverage.sh --check
-          ./zig-out/bin/qpk run quicklean
+          bash packages/quickproof/coverage/test.sh
+          MLX_C_SRC="$RUNNER_TEMP/mlx-c" QWEN4_PLUGIN_SRC="$RUNNER_TEMP/qwen4-plugin" QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quickproof/quicksilver/abi/generate-coverage.sh --check
+          python3 -m unittest packages/quickproof/quicksilver/homology/test_generate.py -v
+          ./zig-out/bin/qpk run quickproof
           ./zig-out/bin/qpk verify

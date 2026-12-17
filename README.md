@@ -2,7 +2,7 @@
 
 Quicksilver is a standalone multi-backend Zig GPU compute runtime and modular `quick*` large language model (LLM) serving ecosystem. It replaces MLX with direct native GPU backends, zero graph overhead, strict math parity, and an optional partial `mlx-c` Application Binary Interface (ABI).
 
-Start with the [Metal, Quickpack and Lean epics](docs/EPIC.md). Run the compiler-backed verification gate through [QuickLean](packages/quicklean/README.md). Read the full architecture and ABI guide in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). See [docs/DESIGN.md](docs/DESIGN.md) for design background and target baselines.
+Start with the [Metal, Quickpack and Lean epics](docs/EPIC.md). Run the compiler-backed verification gate through [QuickProof](packages/quickproof/README.md). Read the full architecture and ABI guide in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). See [docs/DESIGN.md](docs/DESIGN.md) for design background and target baselines.
 
 See [NEON’s Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, execution paths and Metal-only fallback policy.
 

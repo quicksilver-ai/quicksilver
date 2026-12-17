@@ -668,18 +668,10 @@ pub const Manifest = struct {
         const name_dup = try allocator.dupe(u8, pkg_name);
         errdefer allocator.free(name_dup);
         const ver_dup = try allocator.dupe(u8, "0.1.0");
-        errdefer allocator.free(ver_dup);
-        const qs_dup = try allocator.dupe(u8, "main");
-        errdefer allocator.free(qs_dup);
-        const repo_dup = try allocator.dupe(u8, DEFAULT_QS_REPO);
         return .{
             .allocator = allocator,
             .name = name_dup,
             .version = ver_dup,
-            .toolchain = .{
-                .quicksilver = qs_dup,
-                .repo = repo_dup,
-            },
         };
     }
 
@@ -1558,16 +1550,110 @@ pub const LockEntry = struct {
     }
 };
 
+pub const TREE_DIGEST_ALGO = "sha256-tree-v2";
+pub const TREE_DIGEST_PREFIX = "sha256-tree-v2:";
+
+pub const TreeDigest = struct {
+    pub const Algo = enum { v1_legacy, sha256_tree_v2 };
+    algo: Algo,
+    hex: []const u8,
+};
+
 pub fn validDigest(value: []const u8) bool {
     if (value.len != 64) return false;
     for (value) |c| if (!std.ascii.isHex(c)) return false;
     return true;
 }
 
+pub fn isFullCommitSha(value: []const u8) bool {
+    if (value.len != 40 and value.len != 64) return false;
+    for (value) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+pub fn validContentPin(value: []const u8) bool {
+    if (validDigest(value)) return true;
+    if (std.mem.startsWith(u8, value, TREE_DIGEST_PREFIX)) {
+        return validDigest(value[TREE_DIGEST_PREFIX.len..]);
+    }
+    return false;
+}
+
+/// Validates that a locked entry for a remote source carries an immutable full commit SHA.
+pub fn validateLockedCommit(entry: *const LockEntry) error{UnpinnedLockEntry}!void {
+    switch (entry.source) {
+        .github, .git, .hf => {
+            const commit = entry.commit orelse {
+                std.debug.print("qpk: locked dependency '{s}' is missing a full commit SHA; run `qpk lock` to refresh {s}\n", .{ entry.name, LOCK_FILE });
+                return error.UnpinnedLockEntry;
+            };
+            if (!isFullCommitSha(commit)) {
+                std.debug.print("qpk: locked dependency '{s}' has non-immutable commit '{s}'; run `qpk lock` to refresh {s}\n", .{ entry.name, commit, LOCK_FILE });
+                return error.UnpinnedLockEntry;
+            }
+        },
+        .url, .path => {},
+    }
+}
+
+/// Single owner for validating an immutable locked dependency pin:
+/// requires a `sha256-tree-v2` content digest for every entry AND a full commit SHA for
+/// remote sources (`.github`, `.git`, `.hf`). Returns the 64-hex tree digest slice.
+pub fn validateLockedPin(entry: *const LockEntry) error{ LegacyDigest, UnsupportedDigestAlgorithm, InvalidLockfile, UnpinnedLockEntry }![]const u8 {
+    const hex = try requireTreeDigestV2(entry.sha256, entry.name);
+    try validateLockedCommit(entry);
+    return hex;
+}
+
+pub fn parseTreeDigest(raw: []const u8) error{ UnsupportedDigestAlgorithm, InvalidLockfile }!TreeDigest {
+    if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
+        const algo = raw[0..colon];
+        const hex = raw[colon + 1 ..];
+        if (std.mem.eql(u8, algo, TREE_DIGEST_ALGO)) {
+            if (!validDigest(hex)) return error.InvalidLockfile;
+            return .{ .algo = .sha256_tree_v2, .hex = hex };
+        }
+        if (std.mem.eql(u8, algo, "sha256-tree-v1")) {
+            if (!validDigest(hex)) return error.InvalidLockfile;
+            return .{ .algo = .v1_legacy, .hex = hex };
+        }
+        std.debug.print(
+            "qpk: unsupported tree digest algorithm '{s}'; run `rm quickpack.lock && qpk lock` to refresh to {s}\n",
+            .{ algo, TREE_DIGEST_ALGO },
+        );
+        return error.UnsupportedDigestAlgorithm;
+    }
+    if (!validDigest(raw)) return error.InvalidLockfile;
+    return .{ .algo = .v1_legacy, .hex = raw };
+}
+
+pub fn formatTreeDigestV2(a: Allocator, hex: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}{s}", .{ TREE_DIGEST_PREFIX, hex });
+}
+
+pub fn requireTreeDigestV2(raw: []const u8, pkg_name: []const u8) error{ LegacyDigest, UnsupportedDigestAlgorithm, InvalidLockfile }![]const u8 {
+    const td = try parseTreeDigest(raw);
+    if (td.algo != .sha256_tree_v2) {
+        std.debug.print(
+            "qpk: legacy v1 tree digest for '{s}'; run `qpk lock` to refresh quickpack.lock to {s}\n",
+            .{ pkg_name, TREE_DIGEST_ALGO },
+        );
+        return error.LegacyDigest;
+    }
+    return td.hex;
+}
+
 fn optionalLockDigest(a: Allocator, tbl: *const yaml.Map, key: []const u8) !?[]u8 {
     const value = tbl.get(key) orelse return null;
     const digest = value.asString() orelse return error.InvalidLockfile;
     if (!validDigest(digest)) return error.InvalidLockfile;
+    return try a.dupe(u8, digest);
+}
+
+fn optionalTreeDigest(a: Allocator, tbl: *const yaml.Map, key: []const u8) !?[]u8 {
+    const value = tbl.get(key) orelse return null;
+    const digest = value.asString() orelse return error.InvalidLockfile;
+    _ = try parseTreeDigest(digest);
     return try a.dupe(u8, digest);
 }
 
@@ -1672,12 +1758,12 @@ pub const Lockfile = struct {
         for (self.entries.items) |e| {
             if (!isSafeName(e.name) or !std.mem.eql(u8, e.name, std.fs.path.basename(e.install_path)))
                 return error.InvalidLockfile;
-            if (!validDigest(e.sha256)) return error.InvalidLockfile;
+            _ = try parseTreeDigest(e.sha256);
             if (e.source_sha256) |digest| {
-                if (!validDigest(digest)) return error.InvalidLockfile;
+                _ = try parseTreeDigest(digest);
             }
             if (e.prepared_sha256) |digest| {
-                if (!validDigest(digest)) return error.InvalidLockfile;
+                _ = try parseTreeDigest(digest);
             }
             for (e.patches.items) |patch| {
                 if (!validDigest(patch.sha256)) return error.InvalidLockfile;
@@ -1819,8 +1905,9 @@ pub const Lockfile = struct {
             const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse return error.InvalidLockfile);
             errdefer allocator.free(s_d);
 
-            if (r_d.len == 0 or ip_d.len == 0 or !validDigest(s_d)) return error.InvalidLockfile;
-            const source_digest = try optionalLockDigest(allocator, tbl, "source_sha256");
+            if (r_d.len == 0 or ip_d.len == 0) return error.InvalidLockfile;
+            _ = try parseTreeDigest(s_d);
+            const source_digest = try optionalTreeDigest(allocator, tbl, "source_sha256");
             errdefer if (source_digest) |digest| allocator.free(digest);
             const identity = try optionalLockDigest(allocator, tbl, "identity_sha256");
             defer if (identity) |digest| allocator.free(digest);
@@ -1828,7 +1915,7 @@ pub const Lockfile = struct {
             defer if (request) |digest| allocator.free(digest);
             const git_ref = if (tbl.getString("git_ref")) |ref| try allocator.dupe(u8, ref) else null;
             errdefer if (git_ref) |ref| allocator.free(ref);
-            const prepared_digest = try optionalLockDigest(allocator, tbl, "prepared_sha256");
+            const prepared_digest = try optionalTreeDigest(allocator, tbl, "prepared_sha256");
             errdefer if (prepared_digest) |digest| allocator.free(digest);
             var transitive = false;
             if (tbl.get("transitive")) |tr_val| {
@@ -2151,4 +2238,15 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     }) |bad| {
         try std.testing.expectError(error.InvalidLockfile, Lockfile.parseFromYaml(a, bad));
     }
+
+    // Versioned tree digest: v2 accepted, unknown algorithm refused, v1 fails closed in requireTreeDigestV2.
+    const v2_hex = "sha256-tree-v2:" ++ prepared;
+    const td_v2 = try parseTreeDigest(v2_hex);
+    try std.testing.expectEqual(TreeDigest.Algo.sha256_tree_v2, td_v2.algo);
+    try std.testing.expectEqualStrings(prepared, try requireTreeDigestV2(v2_hex, "demo"));
+    try std.testing.expectError(error.LegacyDigest, requireTreeDigestV2(prepared, "demo"));
+    try std.testing.expectError(error.LegacyDigest, requireTreeDigestV2("sha256-tree-v1:" ++ prepared, "demo"));
+    try std.testing.expectError(error.UnsupportedDigestAlgorithm, parseTreeDigest("sha256-tree-v9:" ++ prepared));
+    const bad_algo_lock = "version: 2\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: upstream\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v9:" ++ prepared ++ "\"\n";
+    try std.testing.expectError(error.UnsupportedDigestAlgorithm, Lockfile.parseFromYaml(a, bad_algo_lock));
 }
