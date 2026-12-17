@@ -6,6 +6,7 @@ qpk=$PWD/zig-out/bin/qpk
 "$qpk" --version
 bash packages/quickpack/src/resolution_test.sh "$qpk"
 bash packages/quickpack/src/transaction_test.sh "$qpk"
+bash scripts/test-qpk-migration.sh "$qpk"
 bash scripts/test-qpk-patches.sh
 bash scripts/test-qpk-graph.sh
 bash scripts/test-adapters.sh
