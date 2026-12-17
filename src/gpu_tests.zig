@@ -3630,20 +3630,12 @@ fn fp32Gamma(n: usize) f32 {
     return @floatCast(gamma);
 }
 
-/// Cancellation floor for an FP32 reduction of `n` terms whose absolute magnitudes sum to
-/// `sum_abs`: Higham's γ_n · Σ|terms| (the cumulative rounding error of reassociating the sum,
-/// independent of cancellation), doubled to cover a kernel that rounds each product before adding
-/// instead of using FMA. Each test computes `n` and `sum_abs` from its own data. The final BF16
-/// rounding is covered by the relative ULP bound, not by this floor.
-fn reassocFloor(n: usize, sum_abs: f64) f32 {
-    return @floatCast(2.0 * @as(f64, fp32Gamma(n)) * sum_abs);
-}
-
 /// Compare two BF16 bit patterns. NaN (any payload) matches only NaN, infinities must match by
 /// sign, and finite values must satisfy |exp - got| <= abs_tol + rel_tol * |exp|.
 /// `rel_tol` is 1 or 2 BF16 ULP (2^-7 or 2^-6), covering the BF16 output rounding (0.5 ULP) and
-/// any small relative difference of the op. `abs_tol` is the per-test cancellation floor from
-/// `reassocFloor(n, sum_abs)` for reduction ops, or 0 for elementwise/relative-only ops.
+/// any small relative difference of the op. `abs_tol` is the per-test cancellation floor
+/// `fp32Gamma(n) * sum_abs` (Higham's γ_n times the sum of absolute term magnitudes) for
+/// reduction ops, or 0 for elementwise/relative-only ops.
 fn expectBf16Near(exp: u16, got: u16, abs_tol: f32, rel_tol: f32) !void {
     const e = qs.bf16ToF32(exp);
     const g = qs.bf16ToF32(got);
@@ -4020,7 +4012,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     // Each rotated output mixes x0·cos - x1·sin (or x0·sin + x1·cos) where the angle uses
     // exp(-log(theta)·2i/rope_dims) and metal::cos/sin. The absolute error is bounded per element
     // by ropeOutputFloor (trig ≤ 4u·(1+|angle|), exp/RSQRT ≤ 2u relative); the BF16 output
-    // rounding is the 1 ULP relative bound. Pass-through dims carry only the norm's relative error.
+    // rounding is the 2 ULP relative bound. Pass-through dims carry only the norm's relative error.
     {
         const log_theta: f64 = @log(@as(f64, 10000.0));
         const q_src_all = qkv.hostSlice(u16).?;
@@ -4085,13 +4077,15 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     const sl = try arena.allocTensor(&.{@intCast(B)}, .int32);
     @memcpy(sl.hostSlice(i32).?, &[_]i32{ 6, 5 });
     const out = try arena.allocTensor(q.shapeSlice(), .bfloat16);
+    const out_uncapped = try arena.allocTensor(q.shapeSlice(), .bfloat16);
     const out_exact = try arena.allocTensor(q.shapeSlice(), .bfloat16);
 
-    const configs = [2]qs.ext.llm.PagedAttnConfig{
+    const configs = [3]qs.ext.llm.PagedAttnConfig{
         .{ .page_size = @intCast(page_size), .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 1.0 },
+        .{ .page_size = @intCast(page_size), .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 0.0 },
         .{ .page_size = @intCast(page_size), .scale = 1.0 / 8.0, .is_causal = false },
     };
-    const outs = [2]qs.Tensor{ out, out_exact };
+    const outs = [3]qs.Tensor{ out, out_uncapped, out_exact };
     for (configs, outs) |cfg, gpu_out| {
         var cb_i = try ctx.beginCommandBuffer(true);
         var enc_i = try cb_i.beginCompute();
@@ -4153,8 +4147,9 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
             }
         }
     }
-    // The capped and uncapped outputs must differ (the softcap actually changes scores).
-    try std.testing.expect(!std.mem.eql(u16, out.hostSlice(u16).?, out_exact.hostSlice(u16).?));
+    // The capped and uncapped outputs must differ (the softcap actually changes scores). Both runs
+    // use the same causal window and inputs, so only softcap differs.
+    try std.testing.expect(!std.mem.eql(u16, out.hostSlice(u16).?, out_uncapped.hostSlice(u16).?));
 }
 
 test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
@@ -4795,8 +4790,9 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
             }
         }
     }
-    // f32 rope: same per-element absolute floor from ropeDimsFloor plus 4u relative for F32
-    // rounding; the trig difference is in the floor.
+    // f32 rope: per-element absolute floor is 8u·(1+|angle|)·(|x0|+|x1|) for rotated dims and 0
+    // for pass-through dims (dd >= 32); the relative bound 4u·(1+|angle|) covers F32 rounding of
+    // the rotated sum and the cos/sin argument error.
     const xf = try data.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(S), @intCast(D) }, .float32);
     for (xf.hostSlice(f32).?) |*v| v.* = randUniform(&rng, -2.0, 2.0);
     var sf = try qs.llm.Step.begin(&ctx, &scratch);
@@ -4931,8 +4927,9 @@ test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
         .causal_offset = 0,
     });
     // Flash prefill uses the tiled online-softmax path with exp2 and a different accumulation
-    // order across tiles: same per-element floor from denseAttentionFloor (covering dot
-    // reassociation and exp2 vs exp) plus 2 BF16 ULP relative (online rescaling per tile).
+    // order across tiles: per-element floor from denseAttentionFloor with bf16_weights=true
+    // (dot reassociation, exp2 vs exp, online rescaling, plus 2^-8·max|v| for BF16 softmax
+    // weights before P@V) and a 2 BF16 ULP relative bound.
     {
         const fqs = fq.hostSlice(u16).?;
         const fks = fk.hostSlice(u16).?;
