@@ -3425,7 +3425,10 @@ test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determini
 /// sign, and finite values must satisfy |exp - got| <= abs_tol + rel_tol * |exp|.
 /// Tolerances come from: one BF16 output rounding (0.5 ULP = 2^-8 relative) plus the reference's
 /// serial accumulation order vs the kernel's reduction tree (a few FP32 ULPs, negligible beside
-/// 2^-8). `abs_tol` floors values near zero; `rel_tol` is 1 or 2 BF16 ULP (2^-7 or 2^-6).
+/// 2^-8). `rel_tol` is 1 or 2 BF16 ULP (2^-7 or 2^-6). `abs_tol` is the cancellation floor:
+/// when terms of magnitude <= 16 sum to a near-zero output, the FP32 reassociation error is at
+/// most n_terms * 16 * 2^-24; for up to 1024 terms that is 1024 * 16 * 2^-24 <= 1e-3 (and covers
+/// the half-ULP BF16 step, 2^-8 * |v| <= 8e-6 at the binary point of the floor).
 fn expectBf16Near(exp: u16, got: u16, abs_tol: f32, rel_tol: f32) !void {
     const e = qs.bf16ToF32(exp);
     const g = qs.bf16ToF32(got);
@@ -3457,6 +3460,26 @@ fn expectBf16Near(exp: u16, got: u16, abs_tol: f32, rel_tol: f32) !void {
 // 1 ULP of BF16 is 2^-7 relative; 2 ULP is 2^-6.
 const BF16_1ULP_REL: f32 = 1.0 / 128.0;
 const BF16_2ULP_REL: f32 = 2.0 / 128.0;
+// Cancellation floor: 1024 terms of magnitude <= 16 reassociated in FP32 differ by at most
+// 1024 * 16 * 2^-24 = 2^-16 ~ 1.5e-5; 1e-3 leaves two orders of magnitude of margin.
+const BF16_ABS_FLOOR: f32 = 1e-3;
+
+/// F32 reference comparison: tolerance derived from one FP32 output rounding plus a few FP32 ULPs
+/// of the reference trig/exp implementation difference (4 * 2^-23 relative on operands <= 256).
+fn expectF32Near(exp: f32, got: f32, rel_tol: f32) !void {
+    if (std.math.isNan(exp) or std.math.isNan(got)) {
+        if (!(std.math.isNan(exp) and std.math.isNan(got))) return error.TestExpectedEqual;
+        return;
+    }
+    if (std.math.isInf(exp) or std.math.isInf(got)) {
+        if (std.math.isInf(exp) != std.math.isInf(got) or (exp > 0) != (got > 0)) return error.TestExpectedEqual;
+        return;
+    }
+    if (@abs(exp - got) > rel_tol * @max(@as(f32, 1.0), @abs(exp))) {
+        std.debug.print("f32 mismatch exp={d} got={d} rel={d}\n", .{ exp, got, rel_tol });
+        return error.TestExpectedEqual;
+    }
+}
 
 test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
     const ref = qs.llm_ref;
@@ -3509,8 +3532,8 @@ test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
         try std.testing.expectEqualSlices(u16, ref_x_out, x_out.hostSlice(u16).?);
         try std.testing.expectEqualSlices(u16, ref_x_out_u, x_alias.hostSlice(u16).?);
         // normed: rsqrt and the sum-sq reduction tree differ in the last FP32 bits; allow 2 BF16 ULP.
-        for (ref_normed, normed.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
-        for (ref_normed_u, normed_unweighted.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        for (ref_normed, normed.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+        for (ref_normed_u, normed_unweighted.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
     }
 
     // Fused GeGLU: I=64 (full vector) and I=65 (tail); inputs include values above the +/-20 clamp.
@@ -3536,7 +3559,7 @@ test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
         try ref.gated(gu_copy, ref_act, M, I, .geglu);
         // GeGLU runs the same scalar float arithmetic in one thread per element; tanh differs by
         // a few FP32 ULPs, so allow 1 BF16 ULP relative plus a small absolute floor.
-        for (ref_act, act.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_1ULP_REL);
+        for (ref_act, act.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
     }
 }
 
@@ -3581,7 +3604,8 @@ test "gpu: L1.3 moeRouteTopK parity vs llm_ref (sigmoid+bias, renorm=false, tie-
     var ref_w: [M * K]f32 = undefined;
     try ref.moeRouteTopK(logits_s, bias_s, &ref_ids, &ref_w, M, E, .{ .top_k = @intCast(K), .use_sigmoid = true, .renorm = false, .route_scale = 1.5 });
     try std.testing.expectEqualSlices(i32, &ref_ids, ids.hostSlice(i32).?);
-    // Same sigmoid and arithmetic; GPU exp differs by a few FP32 ULPs.
+    // F32 output weights: GPU exp differs by a few FP32 ULPs; 1e-5 is ~80 FP32 ULPs at the
+    // unit scale of these routed weights.
     for (ref_w, w_f32.hostSlice(f32).?) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-5);
     // Row 1 tie: experts 5 and 37 are the strict top two and 5 ranks first (lowest-index tie break).
     try std.testing.expectEqual(@as(i32, 5), ids.hostSlice(i32).?[K]);
@@ -3592,7 +3616,7 @@ test "gpu: L1.3 moeRouteTopK parity vs llm_ref (sigmoid+bias, renorm=false, tie-
     try ref.moeRouteTopKBf16Weights(logits_s, bias_s, &ref_ids_bf, &ref_wb, M, E, .{ .top_k = @intCast(K), .renorm = true });
     try std.testing.expectEqualSlices(i32, &ref_ids_bf, ids_bf.hostSlice(i32).?);
     // BF16 weights: softmax exp differs by FP32 ULPs -> at most 1 BF16 ULP after rounding.
-    for (ref_wb, w_bf.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_1ULP_REL);
+    for (ref_wb, w_bf.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
 }
 
 test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
@@ -3661,12 +3685,12 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         .eps = 1e-5,
     });
     // sin/cos exp/log precision differences and rsqrt: at most 2 BF16 ULP.
-    for (q_ref, q_out.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+    for (q_ref, q_out.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
     // Unwritten slots stay untouched (negative slot and out-of-range slot are skipped).
     try std.testing.expectEqual(sentinel, k_cache.hostSlice(u16).?[0]);
     try std.testing.expectEqual(sentinel, k_cache.hostSlice(u16).?[(total_slots - 1) * HKV * D]);
     // K cache written at nonzero positions (5, 7, 11) carries the rotated values.
-    for (k_ref, k_cache.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+    for (k_ref, k_cache.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
     try std.testing.expectEqualSlices(u16, v_ref, v_cache.hostSlice(u16).?);
     // Slot 5 was written at pos=7 (nonzero); its rotary dims differ from the unrotated source row.
     const k_slot5 = k_cache.hostSlice(u16).?[5 * D ..][0..D];
@@ -3678,17 +3702,26 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     try std.testing.expect(rotated_any);
 
     // Paged GQA attention: B=2, SQ=2, HQ=2, HKV=1, D=72 (tail), multi-page tables, causal,
-    // window, softcap with scores large enough for tanh(s/softcap) to saturate.
+    // window, and a softcap that clearly changes the result: q = 0.5 everywhere and K rows set
+    // to values in {-4,-2,1,3} give scale*dot = 4.5 * val (range -18..13.5). With softcap 2.0
+    // the capped scores saturate at +/-2, versus the uncapped -18..13.5 spread.
     const B: usize = 2;
     const SQ: usize = 2;
     const max_pages: usize = 3;
     const q = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
-    for (q.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    @memset(q.hostSlice(u16).?, qs.f32ToBf16(0.5));
     const kc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
     const vc = try arena.allocTensor(kc.shapeSlice(), .bfloat16);
-    // K amplified so scale*dot reaches ~6 (softcap 0.7 -> arg ~8.6, tanh ~1, score -> 0.7).
-    for (kc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -3.0, 3.0));
-    for (vc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    const kv_vals = [_]f32{ -4.0, -2.0, 1.0, 3.0, -4.0, 1.0 };
+    const v_vals = [_]f32{ 1.0, 2.0, 3.0, 5.0, 7.0, 11.0 };
+    for (0..num_pages * page_size) |slot_i| {
+        const kv = kv_vals[slot_i % kv_vals.len];
+        const vv = v_vals[slot_i % v_vals.len];
+        for (0..D) |dd| {
+            kc.hostSlice(u16).?[slot_i * D + dd] = qs.f32ToBf16(kv);
+            vc.hostSlice(u16).?[slot_i * D + dd] = qs.f32ToBf16(vv);
+        }
+    }
     const bt = try arena.allocTensor(&.{ @intCast(B), @intCast(max_pages) }, .int32);
     @memcpy(bt.hostSlice(i32).?, &[_]i32{ 0, 1, 2, 3, 4, 5 });
     const sl = try arena.allocTensor(&.{@intCast(B)}, .int32);
@@ -3697,7 +3730,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     const out_exact = try arena.allocTensor(q.shapeSlice(), .bfloat16);
 
     const configs = [2]qs.ext.llm.PagedAttnConfig{
-        .{ .page_size = @intCast(page_size), .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 0.7 },
+        .{ .page_size = @intCast(page_size), .scale = 1.0 / 8.0, .is_causal = true, .window_size = 3, .softcap = 2.0 },
         .{ .page_size = @intCast(page_size), .scale = 1.0 / 8.0, .is_causal = false },
     };
     const outs = [2]qs.Tensor{ out, out_exact };
@@ -3718,8 +3751,10 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
         });
         // online softmax exp vs the reference's two-pass exp: a few FP32 ULPs before the BF16
         // output rounding -> at most 1 BF16 ULP.
-        for (ref_out, gpu_out.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_1ULP_REL);
+        for (ref_out, gpu_out.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
     }
+    // The capped and uncapped outputs must differ (the softcap actually changes scores).
+    try std.testing.expect(!std.mem.eql(u16, out.hostSlice(u16).?, out_exact.hostSlice(u16).?));
 }
 
 test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
@@ -3767,7 +3802,7 @@ test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
             try ref.gdnStep(q.hostSlice(u16).?, k.hostSlice(u16).?, v.hostSlice(u16).?, decay.hostSlice(f32).?, beta.hostSlice(f32).?, ref_state, ref_out, B, H, DK, DV);
             // FMA chain in the same order as the reference (simd_sum over 32 lanes for DK=32,
             // plus one tail term for DK=33): 1 BF16 ULP relative.
-            for (ref_out, out.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_1ULP_REL);
+            for (ref_out, out.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
             for (ref_state, state.hostSlice(f32).?) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-5 * @max(@as(f32, 1.0), @abs(e)));
         }
     }
@@ -3826,14 +3861,14 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         _ = try step.wait();
         // Q4-G64 dequant is exact in FP32; the kernel splits K across 8 lanes and reduces with a
         // butterfly sum while the reference sums serially: allow 2 BF16 ULP.
-        for (ref_a, y_a.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        for (ref_a, y_a.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
 
         // Rebinding a weight handle between steps: the same step path given handle B yields B's result.
         var step2 = try qs.llm.Step.begin(&ctx, &scratch);
         const y_b = try step2.linear(x, wb);
         try step2.submit();
         _ = try step2.wait();
-        for (ref_b, y_b.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        for (ref_b, y_b.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
 
         // Failed-step recovery: double submit rejected on a submitted step, scratch released on deinit,
         // and the next step still matches the oracle.
@@ -3851,6 +3886,538 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         const y_a2 = try step3.linear(x, wa);
         try step3.submit();
         _ = try step3.wait();
-        for (ref_a, y_a2.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 1e-3, BF16_2ULP_REL);
+        for (ref_a, y_a2.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+    }
+}
+
+test "gpu: L1.4 ext.llm fusedSwiglu and fusedGateUp parity vs llm_ref" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+    var rng: u64 = 0x1a2b_3c4d_5e6f_7081;
+    // I=64 (full vector) and I=65 (tail); include g < -80 (silu -> 0) and large positive g.
+    for ([_]usize{ 64, 65 }) |I| {
+        const M: usize = 3;
+        const gu = try arena.allocTensor(&.{ @intCast(M), @intCast(2 * I) }, .bfloat16);
+        const act = try arena.allocTensor(&.{ @intCast(M), @intCast(I) }, .bfloat16);
+        for (gu.hostSlice(u16).?, 0..) |*v, i| {
+            const val: f32 = if (i % 13 == 0) -120.0 else if (i % 17 == 0) 80.0 else randUniform(&rng, -4.0, 4.0);
+            v.* = qs.f32ToBf16(val);
+        }
+        const gu_copy = try std.testing.allocator.dupe(u16, gu.hostSlice(u16).?);
+        defer std.testing.allocator.free(gu_copy);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu, act);
+        enc.end();
+        _ = try cb.commitAndWait();
+        const ref_act = try std.testing.allocator.alloc(u16, M * I);
+        defer std.testing.allocator.free(ref_act);
+        try ref.gated(gu_copy, ref_act, M, I, .silu);
+        // SwiGLU: same f32 sigmoid product in one thread per element; exp differs by a few ULPs
+        // -> at most 1 BF16 ULP.
+        for (ref_act, act.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
+    }
+}
+
+test "gpu: L1.4 ext.llm greedyArgmax parity vs llm_ref (bf16 and f32, tie-break)" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+    var rng: u64 = 0x2233_4455_6677_8899;
+    const B: usize = 3;
+    const V: usize = 37; // odd tail
+    const logits_bf = try arena.allocTensor(&.{ B, V }, .bfloat16);
+    for (logits_bf.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -5.0, 5.0));
+    // Row 1: exact tie at 4 and 31 -> lowest index 4 wins.
+    for (0..V) |vi| logits_bf.hostSlice(u16).?[V + vi] = qs.f32ToBf16(-2.0);
+    logits_bf.hostSlice(u16).?[V + 4] = qs.f32ToBf16(3.0);
+    logits_bf.hostSlice(u16).?[V + 31] = qs.f32ToBf16(3.0);
+    const logits_f32 = try arena.allocTensor(&.{ B, V }, .float32);
+    for (logits_f32.hostSlice(f32).?) |*v| v.* = randUniform(&rng, -5.0, 5.0);
+    const ids = try arena.allocTensor(&.{B}, .int32);
+    const vals = try arena.allocTensor(&.{B}, .float32);
+    const ids_f32 = try arena.allocTensor(&.{B}, .int32);
+    const vals_f32 = try arena.allocTensor(&.{B}, .float32);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_bf, ids, vals);
+    try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_f32, ids_f32, vals_f32);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    var ref_ids: [B]i32 = undefined;
+    var ref_vals: [B]f32 = undefined;
+    try ref.greedyArgmax(u16, logits_bf.hostSlice(u16).?, &ref_ids, &ref_vals, B, V);
+    try std.testing.expectEqualSlices(i32, &ref_ids, ids.hostSlice(i32).?);
+    for (ref_vals, vals.hostSlice(f32).?) |e, g| try std.testing.expectEqual(e, g);
+    try std.testing.expectEqual(@as(i32, 4), ids.hostSlice(i32).?[1]);
+
+    var ref_ids_f: [B]i32 = undefined;
+    var ref_vals_f: [B]f32 = undefined;
+    try ref.greedyArgmax(f32, logits_f32.hostSlice(f32).?, &ref_ids_f, &ref_vals_f, B, V);
+    try std.testing.expectEqualSlices(i32, &ref_ids_f, ids_f32.hostSlice(i32).?);
+    for (ref_vals_f, vals_f32.hostSlice(f32).?) |e, g| try std.testing.expectEqual(e, g);
+}
+
+test "gpu: L1.4 ext.llm quantLinear parity vs llm_ref (bf16_nt, bf16_nn, q4_g64)" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+    var rng: u64 = 0x3344_5566_7788_99aa;
+    const M: usize = 2;
+    const N: usize = 8;
+    var K: usize = 64;
+    for ([_]usize{ 64, 192 }) |kk| {
+        K = kk;
+        const x = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        const w_nt = try arena.allocTensor(&.{ @intCast(N), @intCast(K) }, .bfloat16);
+        for (w_nt.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        const w_nn = try arena.allocTensor(&.{ @intCast(K), @intCast(N) }, .bfloat16);
+        for (w_nn.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        const codes = try arena.allocTensor(&.{ @intCast(N), @intCast(K / 8) }, .uint32);
+        const scales = try arena.allocTensor(&.{ @intCast(N), @intCast(K / 64) }, .bfloat16);
+        const biases = try arena.allocTensor(&.{ @intCast(N), @intCast(K / 64) }, .bfloat16);
+        for (codes.hostSlice(u32).?) |*word| {
+            var wv: u32 = 0;
+            for (0..8) |ni| wv |= (@as(u32, lcgNext(&rng) % 16)) << @intCast(ni * 4);
+            word.* = wv;
+        }
+        for (scales.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.05, 0.3));
+        for (biases.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+
+        const y_nt = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        const y_nn = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        const y_q4 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x, .{ .format = .bf16_nt, .weight = w_nt }, y_nt);
+        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x, .{ .format = .bf16_nn, .weight = w_nn }, y_nn);
+        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x, .{ .format = .q4_g64_affine, .weight = codes, .scales = scales, .biases = biases }, y_q4);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const ref_nt = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(ref_nt);
+        const ref_nn = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(ref_nn);
+        const ref_q4 = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(ref_q4);
+        try ref.linearBf16Nt(x.hostSlice(u16).?, w_nt.hostSlice(u16).?, ref_nt, M, N, K);
+        try ref.linearBf16Nn(x.hostSlice(u16).?, w_nn.hostSlice(u16).?, ref_nn, M, N, K);
+        try ref.linearQ4G64(x.hostSlice(u16).?, codes.hostSlice(u32).?, scales.hostSlice(u16).?, biases.hostSlice(u16).?, ref_q4, M, N, K);
+        // BF16 GEMM kernels split K across lanes and reduce in a tree, vs the oracle's serial
+        // FMA chain: at most 2 BF16 ULP.
+        for (ref_nt, y_nt.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+        for (ref_nn, y_nn.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+        for (ref_q4, y_q4.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+    }
+}
+
+test "gpu: L1.4 qs.llm.Step.rmsNorm, gated, add, gather, cast parity vs llm_ref" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(8 * 1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(4 * 1024 * 1024);
+    defer scratch.deinit();
+    var rng: u64 = 0x4455_6677_8899_aabb;
+
+    // rmsNorm: H=256 (vector) and H=257 (tail), weighted and unweighted, bf16 and f32.
+    for ([_]usize{ 256, 257 }) |H| {
+        const M: usize = 2;
+        const x = try data.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const w = try data.allocTensor(&.{@intCast(H)}, .bfloat16);
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+        for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        const y_w = try step.rmsNorm(x, w, 1e-5);
+        const y_u = try step.rmsNorm(x, null, 1e-5);
+        try step.submit();
+        _ = try step.wait();
+        const ref_w = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_w);
+        const ref_u = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_u);
+        try ref.rmsNorm(u16, x.hostSlice(u16).?, w.hostSlice(u16).?, ref_w, M, H, 1e-5);
+        try ref.rmsNorm(u16, x.hostSlice(u16).?, null, ref_u, M, H, 1e-5);
+        for (ref_w, y_w.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+        for (ref_u, y_u.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+        // f32 rmsNorm (H=257 tail too).
+        const xf = try data.allocTensor(&.{ @intCast(M), @intCast(H) }, .float32);
+        for (xf.hostSlice(f32).?) |*v| v.* = randUniform(&rng, -2.0, 2.0);
+        var stepf = try qs.llm.Step.begin(&ctx, &scratch);
+        const yf = try stepf.rmsNorm(xf, null, 1e-5);
+        try stepf.submit();
+        _ = try stepf.wait();
+        const ref_f = try std.testing.allocator.alloc(f32, M * H);
+        defer std.testing.allocator.free(ref_f);
+        try ref.rmsNorm(f32, xf.hostSlice(f32).?, null, ref_f, M, H, 1e-5);
+        for (ref_f, yf.hostSlice(f32).?) |e, g| try expectF32Near(e, g, 1e-4);
+    }
+
+    // gated: silu and gelu, I=64 and I=65 (tail).
+    for ([_]usize{ 64, 65 }) |I| {
+        const M: usize = 2;
+        const pair = try data.allocTensor(&.{ @intCast(M), @intCast(2 * I) }, .bfloat16);
+        for (pair.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -4.0, 4.0));
+        for ([_]qs.llm.Activation{ .silu, .gelu }) |act| {
+            var step = try qs.llm.Step.begin(&ctx, &scratch);
+            const y = try step.gated(pair, act);
+            try step.submit();
+            _ = try step.wait();
+            const ref_y = try std.testing.allocator.alloc(u16, M * I);
+            defer std.testing.allocator.free(ref_y);
+            try ref.gated(pair.hostSlice(u16).?, ref_y, M, I, if (act == .silu) .silu else .geglu);
+            for (ref_y, y.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
+        }
+    }
+
+    // add: mixed shape [2, 5] and [7] (tail, in-place alias allowed since out is scratch).
+    const ax = try data.allocTensor(&.{ 2, 5 }, .bfloat16);
+    const bx = try data.allocTensor(&.{ 2, 5 }, .bfloat16);
+    for (ax.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+    for (bx.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+    var step = try qs.llm.Step.begin(&ctx, &scratch);
+    const add_y = try step.add(ax, bx);
+    try step.submit();
+    _ = try step.wait();
+    const ref_add = try std.testing.allocator.alloc(u16, 10);
+    defer std.testing.allocator.free(ref_add);
+    try ref.add(ax.hostSlice(u16).?, bx.hostSlice(u16).?, ref_add);
+    try std.testing.expectEqualSlices(u16, ref_add, add_y.hostSlice(u16).?);
+
+    // gather: 2D ids [2, 3], negative and out-of-range wrapping to row 0.
+    const table = try data.allocTensor(&.{ 5, 3 }, .bfloat16);
+    for (table.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    const ids = try data.allocTensor(&.{ 2, 3 }, .int32);
+    @memcpy(ids.hostSlice(i32).?, &[_]i32{ 0, 4, -1, -2, 9, 2 });
+    var sg = try qs.llm.Step.begin(&ctx, &scratch);
+    const g_y = try sg.gather(table, ids);
+    try sg.submit();
+    _ = try sg.wait();
+    const ref_g = try std.testing.allocator.alloc(u16, 6 * 3);
+    defer std.testing.allocator.free(ref_g);
+    try ref.gather(u16, table.hostSlice(u16).?, ids.hostSlice(i32).?, ref_g, 5, 3);
+    try std.testing.expectEqualSlices(u16, ref_g, g_y.hostSlice(u16).?);
+
+    // cast: bf16 -> f32 and f32 -> bf16 (RNE, ties-to-even, NaN/Inf preserved).
+    const cf = try data.allocTensor(&.{4}, .float32);
+    @memcpy(cf.hostSlice(f32).?, &[_]f32{ 1.0 / 3.0, -0.0, std.math.inf(f32), -2.5 });
+    var sc = try qs.llm.Step.begin(&ctx, &scratch);
+    const c_bf = try sc.cast(cf, .bfloat16);
+    try sc.submit();
+    _ = try sc.wait();
+    const ref_bf = try std.testing.allocator.alloc(u16, 4);
+    defer std.testing.allocator.free(ref_bf);
+    try ref.cast(f32, u16, cf.hostSlice(f32).?, ref_bf);
+    try std.testing.expectEqualSlices(u16, ref_bf, c_bf.hostSlice(u16).?);
+    var sc2 = try qs.llm.Step.begin(&ctx, &scratch);
+    const c_f32 = try sc2.cast(c_bf, .float32);
+    try sc2.submit();
+    _ = try sc2.wait();
+    const ref_f32 = try std.testing.allocator.alloc(f32, 4);
+    defer std.testing.allocator.free(ref_f32);
+    try ref.cast(u16, f32, c_bf.hostSlice(u16).?, ref_f32);
+    try std.testing.expectEqualSlices(f32, ref_f32, c_f32.hostSlice(f32).?);
+}
+
+test "gpu: L1.4 qs.llm.Step.linear bf16_nt/bf16_nn parity vs llm_ref" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(8 * 1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(4 * 1024 * 1024);
+    defer scratch.deinit();
+    var rng: u64 = 0x5566_7788_99aa_bbcc;
+    const M: usize = 2;
+    const N: usize = 8;
+    for ([_]usize{ 64, 72 }) |K| {
+        const x = try data.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        const w_nt = try data.allocTensor(&.{ @intCast(N), @intCast(K) }, .bfloat16);
+        for (w_nt.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        const w_nn = try data.allocTensor(&.{ @intCast(K), @intCast(N) }, .bfloat16);
+        for (w_nn.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        var s1 = try qs.llm.Step.begin(&ctx, &scratch);
+        const y_nt = try s1.linear(x, .{ .format = .bf16_nt, .weight = w_nt });
+        try s1.submit();
+        _ = try s1.wait();
+        var s2 = try qs.llm.Step.begin(&ctx, &scratch);
+        const y_nn = try s2.linear(x, .{ .format = .bf16_nn, .weight = w_nn });
+        try s2.submit();
+        _ = try s2.wait();
+        const ref_nt = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(ref_nt);
+        const ref_nn = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(ref_nn);
+        try ref.linearBf16Nt(x.hostSlice(u16).?, w_nt.hostSlice(u16).?, ref_nt, M, N, K);
+        try ref.linearBf16Nn(x.hostSlice(u16).?, w_nn.hostSlice(u16).?, ref_nn, M, N, K);
+        for (ref_nt, y_nt.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+        for (ref_nn, y_nn.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+    }
+}
+
+test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, partial dims)" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(4 * 1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(4 * 1024 * 1024);
+    defer scratch.deinit();
+    var rng: u64 = 0x6677_8899_aabb_ccdd;
+    const B: usize = 1;
+    const H: usize = 2;
+    const S: usize = 3;
+    const D: usize = 72; // tail + partial rope dims
+    for ([_]bool{ false, true }) |traditional| {
+        for ([_]u32{ 64, 32 }) |dims| {
+            const x = try data.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(S), @intCast(D) }, .bfloat16);
+            for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            var step = try qs.llm.Step.begin(&ctx, &scratch);
+            const y = try step.rope(x, .{ .dims = dims, .offset = 5, .traditional = traditional });
+            try step.submit();
+            _ = try step.wait();
+            const ref_y = try std.testing.allocator.alloc(u16, B * H * S * D);
+            defer std.testing.allocator.free(ref_y);
+            try ref.rope(u16, x.hostSlice(u16).?, ref_y, B, H, S, D, .{ .dims = dims, .offset = 5, .traditional = traditional });
+            // trig (cos/sin vs metal fast::cos/sin) differs by a few FP32 ULPs -> 2 BF16 ULP.
+            for (ref_y, y.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+        }
+    }
+    // f32 rope (non-MLX order uses the same scalar exp2/cos/sin math).
+    const xf = try data.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(S), @intCast(D) }, .float32);
+    for (xf.hostSlice(f32).?) |*v| v.* = randUniform(&rng, -2.0, 2.0);
+    var sf = try qs.llm.Step.begin(&ctx, &scratch);
+    const yf = try sf.rope(xf, .{ .dims = 32, .offset = 7, .traditional = false });
+    try sf.submit();
+    _ = try sf.wait();
+    const ref_yf = try std.testing.allocator.alloc(f32, B * H * S * D);
+    defer std.testing.allocator.free(ref_yf);
+    try ref.rope(f32, xf.hostSlice(f32).?, ref_yf, B, H, S, D, .{ .dims = 32, .offset = 7, .traditional = false });
+    for (ref_yf, yf.hostSlice(f32).?) |e, g| try expectF32Near(e, g, 1e-4);
+}
+
+test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(4 * 1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(4 * 1024 * 1024);
+    defer scratch.deinit();
+    var rng: u64 = 0x7788_99aa_bbcc_ddee;
+    const B: usize = 1;
+    const HKV: usize = 1;
+    const HQ: usize = 2;
+    const D: usize = 72;
+    const cap: usize = 6;
+    const ck = try data.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(cap), @intCast(D) }, .bfloat16);
+    const cv = try data.allocTensor(ck.shapeSlice(), .bfloat16);
+    for (ck.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    for (cv.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    var kv: qs.llm.KV = .{ .key = ck, .value = cv };
+    const ref_k = try std.testing.allocator.dupe(u16, ck.hostSlice(u16).?);
+    defer std.testing.allocator.free(ref_k);
+    const ref_v = try std.testing.allocator.dupe(u16, cv.hostSlice(u16).?);
+    defer std.testing.allocator.free(ref_v);
+    var ref_len: usize = 0;
+    for (0..2) |_| {
+        const s_new: usize = 2;
+        const k = try data.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(s_new), @intCast(D) }, .bfloat16);
+        const v = try data.allocTensor(k.shapeSlice(), .bfloat16);
+        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        const next = try step.appendKV(kv, k, v);
+        try step.submit();
+        _ = try step.wait();
+        kv = next;
+        try ref.appendKV(k.hostSlice(u16).?, ref_k, B, HKV, s_new, D, cap, ref_len);
+        try ref.appendKV(v.hostSlice(u16).?, ref_v, B, HKV, s_new, D, cap, ref_len);
+        ref_len += s_new;
+        try std.testing.expectEqual(@as(u32, @intCast(ref_len)), kv.len);
+    }
+    // appendKV copies raw BF16 bits: exact.
+    try std.testing.expectEqualSlices(u16, ref_k, kv.key.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, ref_v, kv.value.hostSlice(u16).?);
+
+    // attention: q [1, HQ, SQ, D], KV prefix of ref_len=4; SQ=2 (dense path) causal and full.
+    const SQ: usize = 2;
+    for ([_]bool{ true, false }) |causal| {
+        const q = try data.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        const y = try step.attention(q, kv, .{ .scale = 1.0 / 8.0, .causal = causal });
+        try step.submit();
+        _ = try step.wait();
+        const ref_y = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
+        defer std.testing.allocator.free(ref_y);
+        const offset: u32 = if (causal) @intCast(ref_len - SQ) else 0;
+        try ref.attention(q.hostSlice(u16).?, kv.key.hostSlice(u16).?, kv.value.hostSlice(u16).?, ref_y, B, HQ, HKV, SQ, ref_len, D, .{
+            .scale = 1.0 / 8.0,
+            .causal = causal,
+            .causal_offset = offset,
+        });
+        // dense SDPA uses exp2(log2e) vs the oracle's exp: a few FP32 ULPs -> 1 BF16 ULP.
+        for (ref_y, y.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
+    }
+    // attention with SQ=17 routes to the flash prefill path (SQ >= 16, fast_lossless): causal.
+    const SQ_F: usize = 17;
+    const cap_f: usize = 17;
+    const fk = try data.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(cap_f), @intCast(D) }, .bfloat16);
+    const fv = try data.allocTensor(fk.shapeSlice(), .bfloat16);
+    for (fk.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    for (fv.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    const fq = try data.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ_F), @intCast(D) }, .bfloat16);
+    for (fq.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    const fkv: qs.llm.KV = .{ .key = fk, .value = fv, .len = @intCast(cap_f) };
+    var fstep = try qs.llm.Step.begin(&ctx, &scratch);
+    const fy = try fstep.attention(fq, fkv, .{ .scale = 1.0 / 8.0, .causal = true });
+    try fstep.submit();
+    _ = try fstep.wait();
+    const ref_fy = try std.testing.allocator.alloc(u16, B * HQ * SQ_F * D);
+    defer std.testing.allocator.free(ref_fy);
+    try ref.attention(fq.hostSlice(u16).?, fk.hostSlice(u16).?, fv.hostSlice(u16).?, ref_fy, B, HQ, HKV, SQ_F, cap_f, D, .{
+        .scale = 1.0 / 8.0,
+        .causal = true,
+        .causal_offset = 0,
+    });
+    // flash prefill uses online softmax with exp2: a few FP32 ULPs -> 2 BF16 ULP.
+    for (ref_fy, fy.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+}
+
+test "gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs llm_ref" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(8 * 1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(4 * 1024 * 1024);
+    defer scratch.deinit();
+    var rng: u64 = 0x8899_aabb_ccdd_eeff;
+
+    // groupedLinear: 2 tokens x 2 routes, K=64, N=8, 3 experts, bf16_nt and q4_g64.
+    const T: usize = 2;
+    const R: usize = 2;
+    const E: usize = 3;
+    const K: usize = 64;
+    const N: usize = 8;
+    const x = try data.allocTensor(&.{ @intCast(T), @intCast(K) }, .bfloat16);
+    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    const wb = try data.allocTensor(&.{ @intCast(E), @intCast(N), @intCast(K) }, .bfloat16);
+    for (wb.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    const codes = try data.allocTensor(&.{ @intCast(E), @intCast(N), @intCast(K / 8) }, .uint32);
+    const scales = try data.allocTensor(&.{ @intCast(E), @intCast(N), @intCast(K / 64) }, .bfloat16);
+    const biases = try data.allocTensor(&.{ @intCast(E), @intCast(N), @intCast(K / 64) }, .bfloat16);
+    for (codes.hostSlice(u32).?) |*word| {
+        var wv: u32 = 0;
+        for (0..8) |ni| wv |= (@as(u32, lcgNext(&rng) % 16)) << @intCast(ni * 4);
+        word.* = wv;
+    }
+    for (scales.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.05, 0.3));
+    for (biases.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    const ids = try data.allocTensor(&.{ @intCast(T), @intCast(R) }, .int32);
+    @memcpy(ids.hostSlice(i32).?, &[_]i32{ 2, 0, 1, 2 });
+    const wts = try data.allocTensor(&.{ @intCast(T), @intCast(R) }, .float32);
+    @memcpy(wts.hostSlice(f32).?, &[_]f32{ 0.25, 0.75, 0.5, 0.5 });
+
+    var sg = try qs.llm.Step.begin(&ctx, &scratch);
+    const gy_bf = try sg.groupedLinear(x, .{ .format = .bf16_nt, .weight = wb }, ids);
+    const gy_q4 = try sg.groupedLinear(x, .{ .format = .q4_g64_affine, .weight = codes, .scales = scales, .biases = biases }, ids);
+    const cy = try sg.combine(gy_bf, wts);
+    try sg.submit();
+    _ = try sg.wait();
+
+    const ref_bf = try std.testing.allocator.alloc(u16, T * R * N);
+    defer std.testing.allocator.free(ref_bf);
+    const ref_q4 = try std.testing.allocator.alloc(u16, T * R * N);
+    defer std.testing.allocator.free(ref_q4);
+    try ref.groupedLinear(x.hostSlice(u16).?, .{ .format = .bf16_nt, .weight = wb.hostSlice(u16).? }, ids.hostSlice(i32).?, ref_bf, T, R, K, N, null);
+    try ref.groupedLinear(x.hostSlice(u16).?, .{ .format = .q4_g64_affine, .codes = codes.hostSlice(u32).?, .scales = scales.hostSlice(u16).?, .biases = biases.hostSlice(u16).? }, ids.hostSlice(i32).?, ref_q4, T, R, K, N, null);
+    for (ref_bf, gy_bf.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+    for (ref_q4, gy_q4.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+    const ref_c = try std.testing.allocator.alloc(u16, T * N);
+    defer std.testing.allocator.free(ref_c);
+    try ref.combine(gy_bf.hostSlice(u16).?, wts.hostSlice(f32).?, ref_c, T, R, N);
+    for (ref_c, cy.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
+
+    // ext.llm.dispatchGrouped / dispatchCombine direct parity.
+    const out_g = try data.allocTensor(&.{ @intCast(T), @intCast(R), @intCast(N) }, .bfloat16);
+    const out_c = try data.allocTensor(&.{ @intCast(T), @intCast(N) }, .bfloat16);
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ext.llm.dispatchGrouped(ctx.dev, &ctx.pipelines, &enc, x, .{ .format = .bf16_nt, .weight = wb }, ids, out_g);
+    try qs.ext.llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, out_g, wts, out_c);
+    enc.end();
+    _ = try cb.commitAndWait();
+    for (ref_bf, out_g.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_2ULP_REL);
+    for (ref_c, out_c.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
+
+    // topK: softmax, and sigmoid+bias renorm=false, E=50 (tail, > 32).
+    const M: usize = 2;
+    const ET: usize = 50;
+    const KT: u32 = 4;
+    const logits = try data.allocTensor(&.{ @intCast(M), @intCast(ET) }, .bfloat16);
+    for (logits.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -3.0, 3.0));
+    const bias = try data.allocTensor(&.{@intCast(ET)}, .float32);
+    for (bias.hostSlice(f32).?) |*v| v.* = randUniform(&rng, -0.5, 0.5);
+    var st = try qs.llm.Step.begin(&ctx, &scratch);
+    const routes_soft = try st.topK(logits, null, .{ .top_k = KT });
+    const routes_sig = try st.topK(logits, bias, .{ .top_k = KT, .use_sigmoid = true, .renorm = false, .route_scale = 1.25 });
+    try st.submit();
+    _ = try st.wait();
+    var ref_ids: [M * 4]i32 = undefined;
+    var ref_w: [M * 4]f32 = undefined;
+    try ref.moeRouteTopK(logits.hostSlice(u16).?, null, &ref_ids, &ref_w, M, ET, .{ .top_k = KT });
+    try std.testing.expectEqualSlices(i32, &ref_ids, routes_soft.ids.hostSlice(i32).?);
+    for (ref_w, routes_soft.weights.hostSlice(f32).?) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-5);
+    var ref_ids2: [M * 4]i32 = undefined;
+    var ref_w2: [M * 4]f32 = undefined;
+    try ref.moeRouteTopK(logits.hostSlice(u16).?, bias.hostSlice(f32).?, &ref_ids2, &ref_w2, M, ET, .{ .top_k = KT, .use_sigmoid = true, .renorm = false, .route_scale = 1.25 });
+    try std.testing.expectEqualSlices(i32, &ref_ids2, routes_sig.ids.hostSlice(i32).?);
+    for (ref_w2, routes_sig.weights.hostSlice(f32).?) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-5);
+
+    // recurrent (gdnStep): 2 random steps, DK=33 (tail).
+    const RB: usize = 1;
+    const RH: usize = 1;
+    const RDK: usize = 33;
+    const RDV: usize = 32;
+    const q = try data.allocTensor(&.{ @intCast(RB), @intCast(RH), @intCast(RDK) }, .bfloat16);
+    const k = try data.allocTensor(&.{ @intCast(RB), @intCast(RH), @intCast(RDK) }, .bfloat16);
+    const v = try data.allocTensor(&.{ @intCast(RB), @intCast(RH), @intCast(RDV) }, .bfloat16);
+    const decay = try data.allocTensor(&.{ @intCast(RB), @intCast(RH) }, .float32);
+    const beta = try data.allocTensor(&.{ @intCast(RB), @intCast(RH) }, .float32);
+    const state = try data.allocTensor(&.{ @intCast(RB), @intCast(RH), @intCast(RDV), @intCast(RDK) }, .float32);
+    @memset(state.hostSlice(f32).?, 0.0);
+    const ref_state = try std.testing.allocator.alloc(f32, RH * RDV * RDK);
+    defer std.testing.allocator.free(ref_state);
+    @memset(ref_state, 0.0);
+    for (0..2) |_| {
+        for (q.hostSlice(u16).?) |*y| y.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (k.hostSlice(u16).?) |*y| y.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (v.hostSlice(u16).?) |*y| y.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        decay.hostSlice(f32).?[0] = randUniform(&rng, 0.3, 0.95);
+        beta.hostSlice(f32).?[0] = randUniform(&rng, 0.1, 0.9);
+        var sr = try qs.llm.Step.begin(&ctx, &scratch);
+        const yr = try sr.recurrent(q, k, v, decay, beta, state);
+        try sr.submit();
+        _ = try sr.wait();
+        const ref_out = try std.testing.allocator.alloc(u16, RH * RDV);
+        defer std.testing.allocator.free(ref_out);
+        try ref.gdnStep(q.hostSlice(u16).?, k.hostSlice(u16).?, v.hostSlice(u16).?, decay.hostSlice(f32).?, beta.hostSlice(f32).?, ref_state, ref_out, RB, RH, RDK, RDV);
+        for (ref_out, yr.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
+        for (ref_state, state.hostSlice(f32).?) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-5 * @max(@as(f32, 1.0), @abs(e)));
     }
 }
