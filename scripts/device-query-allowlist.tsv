@@ -30,3 +30,6 @@ TEMP_HOLD_Q2B	D45	src/mlx_compat/mlx.zig	nax-capability-gate	rt_b\.ctx\.dev\.inf
 TEMP_HOLD_Q2B	D46	src/mlx_compat/mlx.zig	chip-sku-heuristic	indexOf\(u8, dev_nm, "(?:Ultra|Max)"	#303 D46: SDPA 2-pass on/off and block count
 TEMP_HOLD_Q2B	D47	src/mlx_compat/mlx.zig	nax-capability-gate	mlx_full_nax_allowed|root\.mlx_nax_sdpa\.supportsFullNax	#303 D47: SDPA full-NAX route
 TEMP_HOLD_Q2B	D48	src/mlx_compat/mlx.zig	nax-capability-gate, backend-kind-check	out\.\* = ctx\.dev\.info\.backend == \.metal and ctx\.dev\.info\.supportsNax	#303 D48: MLX NAX capability answer
+# TEMP_HOLD_SLICE_C: temporary Appendix E exceptions removed when Slice C lands.
+TEMP_HOLD_SLICE_C	P08	src/buffer.zig	apple-page-size	types\.align(?:Down|Up)\(.*types\.APPLE_PAGE_SIZE\)	Slice C P08: legacy computePageBounds until APPLE_PAGE_SIZE is deleted
+TEMP_HOLD_SLICE_C	P41	src/mlx_compat/mlx.zig	wrap-host-nocopy-call	ctx\.dev\.vt\.bufferWrapHostNoCopy\(	Slice C P41: mlx_array_new_data_managed_payload until wrapHostRange migration

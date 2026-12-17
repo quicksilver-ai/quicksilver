@@ -163,6 +163,180 @@ check_negative "defaultHostEndpoint" default-host-endpoint packages/quickpack/sr
 check_negative "metal else cpu" default-host-endpoint packages/quickpack/src/manifest.zig 2 \
   '    return if (builtin.os.tag == .macos) "metal" else "cpu";'
 
+# Appendix E (page-size / wrap / alloc / mmap / join-key) negatives.
+check_negative "page std.heap.pageSize" page-size-query src/pages.zig 2 \
+  'const p = std.heap.pageSize();'
+check_negative "page sysconf _SC_PAGESIZE" page-size-query src/pages.c 2 \
+  'long p = sysconf(_SC_PAGESIZE);'
+check_negative "page sysconf _SC_PAGE_SIZE" page-size-query src/pages.c 2 \
+  'long p = sysconf(_SC_PAGE_SIZE);'
+check_negative "page getpagesize" page-size-query src/pages.c 2 \
+  'int p = getpagesize();'
+check_negative "page vm_page_size" page-size-query src/pages.c 2 \
+  'unsigned long p = (unsigned long)vm_page_size;'
+check_negative "page_size_min bare" page-size-min-outside-align src/pages.zig 2 \
+  'const p = std.heap.page_size_min;'
+check_negative "page_size_min other call" page-size-min-outside-align src/pages.zig 2 \
+  'const p = roundUp(std.heap.page_size_min);'
+check_negative "page_size_min mixed line" page-size-min-outside-align src/pages.zig 2 \
+  'const p = align(u8, x, std.heap.page_size_min) + @sizeOf(std.heap.page_size_min);'
+check_negative "APPLE_PAGE_SIZE use" apple-page-size src/pages.zig 2 \
+  'const p = types.APPLE_PAGE_SIZE;'
+check_negative "bufferWrapHostNoCopy wrong fn" wrap-host-nocopy-call src/buffer.zig 2 \
+  'fn other(dev: Device, ptr: *anyopaque, len: usize) void { _ = dev.vt.bufferWrapHostNoCopy(dev.raw, ptr, len); }'
+check_negative "bufferWrapHostNoCopy other file" wrap-host-nocopy-call src/pages.zig 2 \
+  'fn wrapIt(dev: Device, ptr: *anyopaque, len: usize) void { _ = dev.vt.bufferWrapHostNoCopy(dev.raw, ptr, len); }'
+check_negative "bufferAlloc wrong fn" buffer-alloc-call src/buffer.zig 2 \
+  'fn other(dev: Device, len: usize) void { _ = dev.vt.bufferAlloc(dev.raw, len, .unified_shared); }'
+check_negative "bufferAlloc other file" buffer-alloc-call src/pages.zig 2 \
+  'fn helper(dev: Device, len: usize) void { _ = dev.vt.bufferAlloc(dev.raw, len, .unified_shared); }'
+check_negative "posix.mmap wrong weights fn" mmap-call src/weights.zig 2 \
+  'fn loader(fd: fd_t) void { _ = std.posix.mmap(null, 8, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0); }'
+check_negative "posix.mmap other file" mmap-call src/pages.zig 2 \
+  'fn mapIt(fd: fd_t) void { _ = std.posix.mmap(null, 8, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0); }'
+check_negative "posix.mmap wrong gguf fn" mmap-call packages/quickformats/src/containers/gguf.zig 2 \
+  'pub fn load(allocator: Allocator, path: []const u8) void { _ = std.posix.mmap(null, 8, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0); }'
+check_negative "join key metal" join-key-format src/join.zig 2 \
+  'const k = try std.fmt.allocPrint(allocator, "metal:0x{x}", .{id});'
+check_negative "join key pci" join-key-format src/join.zig 2 \
+  'const k = try std.fmt.allocPrint(allocator, "pci:{x:0>4}:{x:0>2}:{x:0>2}.0", .{a, b, c});'
+check_negative "join key ordinal" join-key-format src/join.zig 2 \
+  'const k = try std.fmt.allocPrint(allocator, "ordinal:{d}", .{ord});'
+check_negative "join key drm_render" join-key-format src/join.zig 2 \
+  'const k = try std.fmt.allocPrint(allocator, "drm_render:{d}", .{minor});'
+
+make_appendix_e_tree() {
+  local root=$1
+  rm -rf "$root"
+  mkdir -p "$root/src/backend" "$root/src/mlx_compat" \
+    "$root/packages/quickdevice/src" "$root/packages/quickformats/src/containers"
+  cat > "$root/packages/quickdevice/src/probe.zig" <<'EOF'
+pub fn page() void {
+    _ = std.heap.pageSize();
+    _ = std.posix.sysconf(std.posix._SC_PAGESIZE);
+    _ = std.posix.getpagesize();
+    _ = "metal:0x{x}";
+    _ = "pci:{x}";
+    _ = "ordinal:{d}";
+    _ = "drm_render:{d}";
+}
+EOF
+  cat > "$root/src/types.zig" <<'EOF'
+pub const APPLE_PAGE_SIZE: usize = 16384;
+EOF
+  cat > "$root/src/buffer.zig" <<'EOF'
+pub const Buffer = struct {
+    pub fn allocDomain(dev: Device, length: usize) Error!Buffer {
+        const rb = try dev.vt.bufferAlloc(dev.raw, length, .unified_shared);
+        return rb;
+    }
+    pub fn allocCovered(dev: Device, length: usize) Error!Buffer {
+        const rb = try dev.vt.bufferAlloc(dev.raw, length, .unified_shared);
+        return rb;
+    }
+};
+
+pub fn wrapHostRange(dev: Device, ptr: *anyopaque, len: usize) Error!*anyopaque {
+    return dev.vt.bufferWrapHostNoCopy(dev.raw, ptr, len);
+}
+
+pub fn computePageBounds(ptr_addr: usize, nbytes: usize) PageBounds {
+    const base = types.alignDown(ptr_addr, types.APPLE_PAGE_SIZE);
+    const end = types.alignUp(ptr_addr + nbytes, types.APPLE_PAGE_SIZE);
+    return end - base;
+}
+EOF
+  cat > "$root/src/mlx_compat/mlx.zig" <<'EOF'
+pub fn mlx_array_new_data_managed_payload(dp: *anyopaque) mlx_array {
+    const raw = ctx.dev.vt.bufferWrapHostNoCopy(ctx.dev.raw, dp, 16) catch return .{ .ctx = null };
+    return .{ .ctx = raw };
+}
+EOF
+  cat > "$root/src/backend/metal.zig" <<'EOF'
+fn bufferAlloc(dev: *anyopaque, len: usize, domain: MemoryDomain) Error!RawBuffer {
+    return dev;
+}
+fn bufferWrapHostNoCopy(dev: *anyopaque, ptr: *anyopaque, len: usize) Error!*anyopaque {
+    return ptr;
+}
+EOF
+  cat > "$root/src/backend/registry.zig" <<'EOF'
+fn makeDynamicVTable() VTable {
+    const Impl = struct {
+        fn bufferAlloc(dev: *anyopaque, len: usize, domain: MemoryDomain) Error!RawBuffer {
+            return dev;
+        }
+        fn bufferWrapHostNoCopy(dev: *anyopaque, ptr: *anyopaque, len: usize) Error!*anyopaque {
+            return ptr;
+        }
+    };
+    return .{ .bufferAlloc = Impl.bufferAlloc, .bufferWrapHostNoCopy = Impl.bufferWrapHostNoCopy };
+}
+
+pub fn exportZigVTable(vt: *const VTable) QsBackendVTable {
+    const Wrap = struct {
+        fn bufAlloc(d: *anyopaque, len: usize) c_int {
+            const rb = vt.bufferAlloc(d, len, md) catch return -1;
+            return 0;
+        }
+        fn bufWrap(d: *anyopaque, ptr: *anyopaque, len: usize) c_int {
+            out_b.* = vt.bufferWrapHostNoCopy(d, ptr, len) catch return -1;
+            return 0;
+        }
+    };
+    return .{};
+}
+EOF
+  cat > "$root/src/weights.zig" <<'EOF'
+pub const SafetensorsFile = struct {
+    pub fn openIfExists(allocator: Allocator, path: []const u8) Error!?SafetensorsFile {
+        const mapped = std.posix.mmap(null, 8, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch return Error.BufferWrapFailed;
+        return mapped;
+    }
+};
+
+pub fn mmapAndParseOpenedFd(allocator: Allocator, fd: fd_t, file_len: u64) Error!SafetensorsFile {
+    const mapped = std.posix.mmap(null, 8, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch return Error.BufferWrapFailed;
+    return mapped;
+}
+
+pub fn alignUses(allocator: Allocator) void {
+    var raw: [512]u8 align(std.heap.page_size_min) = @splat(0);
+    const buf = allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 16);
+    // std.heap.pageSize() in a comment and "metal:0x{x}" in a comment are ignored.
+}
+EOF
+  cat > "$root/packages/quickformats/src/containers/gguf.zig" <<'EOF'
+pub const GgufFile = struct {
+    pub fn open(allocator: Allocator, path: []const u8) GgufError!GgufFile {
+        const mapped = std.posix.mmap(null, 24, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch return error.MmapFailed;
+        return mapped;
+    }
+};
+EOF
+}
+
+cat > "$work/appendix-e-allowlist.tsv" <<'EOF'
+TEMP_HOLD_SLICE_C	P08	src/buffer.zig	apple-page-size	types\.align(?:Down|Up)\(.*types\.APPLE_PAGE_SIZE\)	Slice C P08: legacy computePageBounds
+TEMP_HOLD_SLICE_C	P41	src/mlx_compat/mlx.zig	wrap-host-nocopy-call	ctx\.dev\.vt\.bufferWrapHostNoCopy\(	Slice C P41: mlx_array_new_data_managed_payload
+EOF
+make_appendix_e_tree "$fixture"
+expect_ok "Appendix E named exceptions" "$guard" --root "$fixture" --allowlist "$work/appendix-e-allowlist.tsv"
+
+make_appendix_e_tree "$fixture"
+printf 'TEMP_HOLD_SLICE_C\tP08\tsrc/weights.zig\tapple-page-size\tAPPLE_PAGE_SIZE\twrong file\n' > "$work/bad-allowlist.tsv"
+expect_fail "SLICE_C file bound" "TEMP_HOLD_SLICE_C accepts only" \
+  "$guard" --root "$fixture" --allowlist "$work/bad-allowlist.tsv"
+printf 'TEMP_HOLD_SLICE_C\tP08\tsrc/buffer.zig\tapple-page-size,buffer-alloc-call\tAPPLE_PAGE_SIZE\twrong rule\n' > "$work/bad-allowlist.tsv"
+expect_fail "SLICE_C rule bound" "TEMP_HOLD_SLICE_C accepts only" \
+  "$guard" --root "$fixture" --allowlist "$work/bad-allowlist.tsv"
+printf 'TEMP_HOLD_SLICE_C\tP01\tsrc/buffer.zig\tapple-page-size\tAPPLE_PAGE_SIZE\twrong id\n' > "$work/bad-allowlist.tsv"
+expect_fail "SLICE_C id bound" "TEMP_HOLD_SLICE_C accepts only" \
+  "$guard" --root "$fixture" --allowlist "$work/bad-allowlist.tsv"
+printf 'TEMP_HOLD_OTHER\tP08\tsrc/buffer.zig\tapple-page-size\tAPPLE_PAGE_SIZE\tunknown section\n' > "$work/bad-allowlist.tsv"
+expect_fail "unknown section" "unknown section" \
+  "$guard" --root "$fixture" --allowlist "$work/bad-allowlist.tsv"
+
 make_fixture "$fixture"
 printf 'void* a(void) { return MTLCreateSystemDefaultDevice(); }\nint b(void* d) { return [d supportsFamily:MTLGPUFamilyApple9]; }\n' \
   > "$fixture/src/clean.c"
