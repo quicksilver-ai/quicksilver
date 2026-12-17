@@ -132,6 +132,31 @@ var g_kind_failures: [NUM_KINDS]?LoadFailure = @splat(null);
 var g_last_failure: ?LoadFailure = null;
 var g_first_failure: ?LoadFailure = null;
 
+threadlocal var tl_diag_buf: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+
+/// Copy a failure diagnostic into a threadlocal buffer so callers can keep the slice
+/// after releasing `g_mu` without racing a concurrent failure write.
+fn copyDiagToThreadlocal(f: *const LoadFailure) []const u8 {
+    const d = f.diag();
+    const n = @min(d.len, tl_diag_buf.len);
+    @memcpy(tl_diag_buf[0..n], d[0..n]);
+    return tl_diag_buf[0..n];
+}
+
+fn kindFailureErr(idx: usize) ?Error {
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    if (g_kind_failures[idx]) |f| return f.err;
+    return null;
+}
+
+fn kindFailureDiag(idx: usize) ?[]const u8 {
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    if (g_kind_failures[idx]) |*f| return copyDiagToThreadlocal(f);
+    return null;
+}
+
 fn recordLoadFailure(kind: ?BackendKind, path: []const u8, err: Error) void {
     var tmp: [MAX_DISCOVERY_DIAG_BYTES * 2]u8 = undefined;
     const full = std.fmt.bufPrint(&tmp, "backend plugin load failed ({s}): {s}", .{ @errorName(err), path }) catch tmp[0..0];
@@ -140,10 +165,19 @@ fn recordLoadFailure(kind: ?BackendKind, path: []const u8, err: Error) void {
     var failure: LoadFailure = .{ .err = err };
     @memcpy(failure.diag_buf[0..kept.len], kept);
     failure.diag_len = kept.len;
-    g_discovery_failures += 1;
-    if (g_first_failure == null) g_first_failure = failure;
-    g_last_failure = failure;
-    if (kind) |k| g_kind_failures[@intFromEnum(k)] = failure;
+    {
+        _ = std.c.pthread_mutex_lock(&g_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_mu);
+        g_discovery_failures += 1;
+        // Write-once slots: the first failure for a kind (and the overall first failure)
+        // stay stable for concurrent readers.
+        if (g_first_failure == null) g_first_failure = failure;
+        g_last_failure = failure;
+        if (kind) |k| {
+            const idx = @intFromEnum(k);
+            if (g_kind_failures[idx] == null) g_kind_failures[idx] = failure;
+        }
+    }
     std.debug.print("[quicksilver] {s}\n", .{failure.diag()});
 }
 
@@ -157,7 +191,9 @@ fn makeDynamicVTable(comptime kind: BackendKind) VTable {
         }
 
         fn requireC() Error!*const QsBackendVTable {
-            return cvt() orelse if (g_kind_failures[idx]) |f| f.err else Error.UnsupportedOperation;
+            if (cvt()) |c| return c;
+            if (kindFailureErr(idx)) |e| return e;
+            return Error.UnsupportedOperation;
         }
 
         fn deviceInitDefault(out_info: *DeviceInfo) Error!*anyopaque {
@@ -320,7 +356,7 @@ fn makeDynamicVTable(comptime kind: BackendKind) VTable {
         }
         fn lastError() []const u8 {
             if (cvt()) |c| return std.mem.span(c.last_error());
-            if (g_kind_failures[idx]) |*f| return f.diag();
+            if (kindFailureDiag(idx)) |d| return d;
             return "quicksilver backend extension not loaded";
         }
     };
@@ -624,6 +660,8 @@ pub fn discoverBackendsChecked() Error!usize {
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
     const loaded = discoverLocked();
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (g_discovery_failures > 0) {
         return if (g_first_failure) |f| f.err else Error.PluginLoadFailed;
     }
@@ -648,24 +686,31 @@ fn discoverLocked() usize {
 
 /// Number of backend extension libraries that failed to load during discovery.
 pub fn discoveryFailureCount() usize {
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
     return g_discovery_failures;
 }
 
 /// Diagnostic for the most recent backend load failure, or an empty slice.
+/// The returned slice lives in a threadlocal buffer and stays valid until this
+/// thread calls `lastDiscoveryError` again.
 pub fn lastDiscoveryError() []const u8 {
-    if (g_last_failure) |*f| return f.diag();
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    if (g_last_failure) |*f| return copyDiagToThreadlocal(f);
     return "";
 }
 
 /// True when a discovered plugin for `kind` failed to load.
 pub fn hasLoadFailure(kind: BackendKind) bool {
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
     return g_kind_failures[@intFromEnum(kind)] != null;
 }
 
 /// Recorded load error for `kind`, if its plugin failed to load.
 pub fn loadFailureError(kind: BackendKind) ?Error {
-    if (g_kind_failures[@intFromEnum(kind)]) |f| return f.err;
-    return null;
+    return kindFailureErr(@intFromEnum(kind));
 }
 
 /// Maps a recognized backend extension library filename to its backend kind.
@@ -720,7 +765,10 @@ fn scanBackendDir(dir_path: []const u8) usize {
 /// installed extension for `kind` failed to load. Callers that use legacy non-error lookups
 /// receive this instead of a silent built-in fallback.
 pub fn failedDynamicVTable(kind: BackendKind) ?*const VTable {
-    if (g_kind_failures[@intFromEnum(kind)] != null) return &g_dyn_vtables[@intFromEnum(kind)];
+    const idx = @intFromEnum(kind);
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    if (g_kind_failures[idx] != null) return &g_dyn_vtables[idx];
     return null;
 }
 
@@ -738,6 +786,8 @@ pub fn registerCBridgeForTest(kind: BackendKind, c_vt: ?*const QsBackendVTable) 
 pub fn clearDiscoveryFailuresForTest() void {
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
     g_discovery_failures = 0;
     g_kind_failures = @splat(null);
     g_last_failure = null;
@@ -756,20 +806,22 @@ pub fn scanBackendDirForTest(dir_path: []const u8) usize {
 /// can tell the two cases apart via `hasLoadFailure(kind)`.
 pub fn lookupRegistered(kind: BackendKind) ?*const VTable {
     _ = discoverBackends();
-    if (g_kind_failures[@intFromEnum(kind)] != null) return null;
+    const idx = @intFromEnum(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    return g_registered_vtables[@intFromEnum(kind)];
+    if (g_kind_failures[idx] != null) return null;
+    return g_registered_vtables[idx];
 }
 
 /// Resolve the VTable for `kind` without silent fallback: a plugin that failed to load
 /// returns its recorded error instead of resolving to the built-in backend.
 pub fn resolveVTable(kind: BackendKind) Error!*const VTable {
     _ = discoverBackends();
-    if (g_kind_failures[@intFromEnum(kind)]) |f| return f.err;
+    const idx = @intFromEnum(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (g_registered_vtables[@intFromEnum(kind)]) |vt| return vt;
+    if (g_kind_failures[idx]) |f| return f.err;
+    if (g_registered_vtables[idx]) |vt| return vt;
     return switch (kind) {
         .metal => &hal.metal.vtable,
         .cuda => &hal.cuda.vtable,
@@ -798,7 +850,17 @@ pub fn cBackendLoad(path_z: ?[*:0]const u8) c_int {
     const p = path_z orelse return -1;
     const path = std.mem.span(p);
     _ = loadBackendPlugin(path) catch |err| {
-        recordLoadFailure(null, path, err);
+        const basename = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| path[slash + 1 ..] else path;
+        const suffix = if (std.mem.endsWith(u8, basename, ".dylib"))
+            ".dylib"
+        else if (std.mem.endsWith(u8, basename, ".so"))
+            ".so"
+        else if (builtin.os.tag == .macos)
+            ".dylib"
+        else
+            ".so";
+        const kind = backendKindForLibFilename(basename, suffix);
+        recordLoadFailure(kind, path, err);
         return -1;
     };
     return 0;

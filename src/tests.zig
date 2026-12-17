@@ -783,6 +783,21 @@ test "VL-E1 R12: backend discovery records failed plugin loads and refuses silen
     try std.testing.expect(reg.failedDynamicVTable(.metal) != null);
     reg.clearDiscoveryFailuresForTest();
     try std.testing.expect(!reg.hasLoadFailure(.metal));
+
+    // cBackendLoad infers the backend kind from the library basename so a failed explicit
+    // load also blocks silent built-in fallback for that kind.
+    const hip_lib = if (@import("builtin").os.tag == .macos) "libquickhip.dylib" else "libquickhip.so";
+    const hip_path_raw = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, hip_lib });
+    defer std.testing.allocator.free(hip_path_raw);
+    const hip_path = try std.testing.allocator.allocSentinel(u8, hip_path_raw.len, 0);
+    defer std.testing.allocator.free(hip_path);
+    @memcpy(hip_path, hip_path_raw);
+    try std.testing.expectEqual(@as(c_int, -1), reg.cBackendLoad(hip_path.ptr));
+    try std.testing.expect(reg.hasLoadFailure(.hip));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginLoadFailed), reg.loadFailureError(.hip));
+    try std.testing.expectError(error.PluginLoadFailed, reg.resolveVTable(.hip));
+    reg.clearDiscoveryFailuresForTest();
+    try std.testing.expect(!reg.hasLoadFailure(.hip));
 }
 
 test "native llm: projection contracts and backend preflight" {
