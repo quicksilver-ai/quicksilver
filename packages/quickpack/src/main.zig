@@ -45,14 +45,16 @@ const USAGE =
     \\      ../local-pkg | /absolute/path | file:///path | path:../local-pkg[//subdir]          Local directory or monorepo subdir package
     \\  qpk remove <name>                        Remove dependency from quickpack.yaml
     \\  qpk approve <name> [--endpoint <ep>] [--recipe <path>]   Grant a local permit for these exact build inputs
+    \\  qpk lock [--endpoint <ep>] [--device <dev>] [--recipe <file>...]
+    \\                                           Resolve manifest branches, tags & SemVer ranges once into immutable commit SHAs + digests in quickpack.lock
     \\  qpk install | i [name|spec...] [--frozen] [--offline] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
     \\                                           Install dependencies into .quickpack/ (honoring quickpack.lock & recipes) & write quickpack.lock
-    \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
+    \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--no-build]
     \\                                           Re-resolve highest satisfying SemVer tags (or `qpk update quicksilver`) & refresh quickpack.lock
     \\  qpk recipe inspect <file> [--endpoint <ep>] [--device <dev>]
     \\                                           Inspect an external device recipe, its target predicates, overrides, patches & host match
-    \\  qpk recipe apply <file> [--endpoint <ep>] [--device <dev>] [--no-build]
-    \\                                           Install dependencies with an external device recipe applied (alias for `qpk install --recipe <file>`)
+    \\  qpk recipe apply <file> [--endpoint <ep>] [--device <dev>] [--allow-builds | --no-build]
+    \\                                           Install dependencies with an external device recipe applied from quickpack.lock (alias for `qpk install --recipe <file>`)
     \\  qpk adapt <dir> [--name <n>] [--kind <k>] [--overlay <file>] [--write]
     \\                                           Inspect a non-Quicksilver repo (Cargo/CMake/Zig/Make/HF) & print/write its synthesized quickpack.yaml
     \\  qpk resolve [dep] [--endpoint <metal|cuda|cpu>] [--device <dev>] [--recipe <file>...]
@@ -342,7 +344,7 @@ fn cmdAdd(
     try m.deps.append(allocator, dep);
     dep_owned = false;
     const install_args: []const []const u8 = if (explicit_ep) |ep| &.{ "--endpoint", ep, dep_name } else &.{dep_name};
-    try saveAndInstall(allocator, io, env_map, &m, if (no_install) null else install_args);
+    try saveAndInstall(allocator, io, env_map, &m, if (no_install) null else install_args, .resolve_add);
     std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 
 }
@@ -353,6 +355,7 @@ fn saveAndInstall(
     env_map: *const std.process.Environ.Map,
     m: *const manifest.Manifest,
     args: ?[]const []const u8,
+    mode: InstallMode,
 ) !void {
     const before = try std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(before);
@@ -369,7 +372,7 @@ fn saveAndInstall(
             }
         } else |_| {}
     }
-    if (args) |install_args| try cmdInstallWithMode(allocator, io, env_map, install_args, false);
+    if (args) |install_args| try cmdInstallWithMode(allocator, io, env_map, install_args, mode);
 }
 
 fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
@@ -404,13 +407,20 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.E
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ args[0], manifest.MANIFEST_FILE });
 }
 
+const InstallMode = enum {
+    install,
+    lock,
+    update,
+    resolve_add,
+};
+
 fn cmdInstall(
     allocator: std.mem.Allocator,
     io: std.Io,
     env_map: *const std.process.Environ.Map,
     raw_args: []const []const u8,
 ) !void {
-    return cmdInstallWithMode(allocator, io, env_map, raw_args, false);
+    return cmdInstallWithMode(allocator, io, env_map, raw_args, .install);
 }
 
 fn cmdInstallWithMode(
@@ -418,8 +428,10 @@ fn cmdInstallWithMode(
     io: std.Io,
     env_map: *const std.process.Environ.Map,
     raw_args: []const []const u8,
-    allow_update: bool,
+    mode: InstallMode,
 ) anyerror!void {
+    const allow_update = mode == .update;
+    const allow_resolution = mode != .install;
     var explicit_ep: ?[]const u8 = null;
     var explicit_dev: ?[]const u8 = null;
     const resolution = @import("resolution.zig");
@@ -478,6 +490,11 @@ fn cmdInstallWithMode(
     }
 
     if (allow_builds and no_build) return error.InvalidArgs;
+    if (allow_resolution and allow_builds) {
+        std.debug.print("qpk: --allow-builds cannot be used with resolving commands (lock, add, update); lock first, then run `qpk install --allow-builds`\n", .{});
+        return error.InvalidArgs;
+    }
+    if (mode == .lock and (frozen or offline or inline_specs.items.len != 0 or request != null)) return error.InvalidArgs;
     if (request != null and (allow_builds or frozen or offline or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
     const locked_mode = frozen or offline;
     if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
@@ -486,6 +503,10 @@ fn cmdInstallWithMode(
     defer if (reader_lease) |*rl| rl.deinit();
     var lf = try resolution.load(allocator, io, locked_mode or allow_update);
     defer lf.deinit();
+    if (lf.legacy_v1 and mode == .install) {
+        std.debug.print("qpk: legacy v1 lockfile cannot be used with install; run `qpk lock` to migrate the v1 lock\n", .{});
+        return error.LegacyLockfile;
+    }
     const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
 
     var m = try readManifest(allocator, io);
@@ -508,7 +529,7 @@ fn cmdInstallWithMode(
         for (cli_recipes.items) |recipe_path| try filter_names.appendSlice(allocator, &.{ "--recipe", recipe_path });
         if (allow_builds) try filter_names.append(allocator, "--allow-builds");
         if (no_build) try filter_names.append(allocator, "--no-build");
-        return saveAndInstall(allocator, io, env_map, &m, filter_names.items);
+        return saveAndInstall(allocator, io, env_map, &m, filter_names.items, mode);
     }
 
     var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
@@ -574,6 +595,7 @@ fn cmdInstallWithMode(
         rc.probe.endpoint,
         .{
             .allow_update = allow_update,
+            .allow_resolution = allow_resolution,
             .run_builds = allow_builds,
             .request = if (request) |*r| r else null,
             .device = rc.probe.device,
@@ -591,6 +613,10 @@ fn cmdInstallWithMode(
     }
     if (request != null) {
         std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{request.?.name});
+        return;
+    }
+    if (mode == .lock) {
+        std.debug.print("qpk: locked {d} package(s) into {s}\n", .{ installed, manifest.LOCK_FILE });
         return;
     }
     std.debug.print("qpk: done ({d} package(s) {s}, wrote {s})\n", .{
@@ -936,7 +962,7 @@ fn cmdVerify(
             std.debug.print("qpk verify: FAIL {s}: unsafe install_path '{s}'\n", .{ e.name, e.install_path });
             return error.InvalidPath;
         }
-        const expected_hex = try manifest.requireTreeDigestV2(e.sha256, e.name);
+        const expected_hex = try manifest.validateLockedPin(e);
         const got = try fetcher.sha256Path(allocator, e.install_path);
         if (!std.ascii.eqlIgnoreCase(expected_hex, &got)) {
             std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, e.install_path, e.sha256, got });
@@ -1009,7 +1035,7 @@ fn cmdRecipe(
         try fwd.append(allocator, "--recipe");
         try fwd.append(allocator, recipe_file);
         for (args[2..]) |a| try fwd.append(allocator, a);
-        try cmdInstallWithMode(allocator, io, env_map, fwd.items, false);
+        try cmdInstallWithMode(allocator, io, env_map, fwd.items, .install);
         return;
     }
     if (!std.mem.eql(u8, sub, "inspect")) {
@@ -1584,10 +1610,10 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         try runtime_mod.useVersion(allocator, io, args[1]);
         return;
     }
-    if (std.mem.eql(u8, sub, "install") or std.mem.eql(u8, sub, "update")) {
-        var approved = false;
+    if (std.mem.eql(u8, sub, "approve")) {
         var ver: []const u8 = "main";
         var repo: []const u8 = manifest.DEFAULT_QS_REPO;
+        var commit_sha: ?[]const u8 = null;
         var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
         defer if (m_opt) |*m| m.deinit();
         if (m_opt) |m| {
@@ -1598,25 +1624,76 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         }
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--repo") and i + 1 < args.len) {
+            if (std.mem.eql(u8, args[i], "--repo")) {
+                if (i + 1 >= args.len) return error.InvalidArgs;
                 i += 1;
                 repo = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--repo=")) {
+                repo = args[i]["--repo=".len..];
+            } else if (std.mem.eql(u8, args[i], "--commit")) {
+                if (i + 1 >= args.len) return error.InvalidArgs;
+                i += 1;
+                commit_sha = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--commit=")) {
+                commit_sha = args[i]["--commit=".len..];
+            } else if (args[i].len > 0 and args[i][0] == '-') {
+                return error.InvalidArgs;
+            } else {
+                ver = args[i];
+            }
+        }
+        const sha = commit_sha orelse {
+            std.debug.print("qpk runtime approve: --commit <40-char-sha> is required\n", .{});
+            return error.InvalidCommitPin;
+        };
+        try runtime_mod.approveVersion(allocator, io, ver, repo, sha);
+        return;
+    }
+    if (std.mem.eql(u8, sub, "install") or std.mem.eql(u8, sub, "update")) {
+        var approved = false;
+        var ver: []const u8 = "main";
+        var repo: []const u8 = manifest.DEFAULT_QS_REPO;
+        var expected_commit: ?[]const u8 = null;
+        var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
+        defer if (m_opt) |*m| m.deinit();
+        if (m_opt) |m| {
+            if (m.toolchain) |tc| {
+                ver = tc.quicksilver;
+                repo = tc.repo;
+            }
+        }
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--repo")) {
+                if (i + 1 >= args.len) return error.InvalidArgs;
+                i += 1;
+                repo = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--repo=")) {
+                repo = args[i]["--repo=".len..];
+            } else if (std.mem.eql(u8, args[i], "--commit")) {
+                if (i + 1 >= args.len) return error.InvalidArgs;
+                i += 1;
+                expected_commit = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--commit=")) {
+                expected_commit = args[i]["--commit=".len..];
             } else if (std.mem.eql(u8, args[i], "--allow-builds")) {
                 approved = true;
+            } else if (args[i].len > 0 and args[i][0] == '-') {
+                return error.InvalidArgs;
             } else {
                 ver = args[i];
             }
         }
         if (!approved) {
-            std.debug.print("Runtime compilation requires --allow-builds after source review.\n", .{});
+            std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});
             return error.BuildApprovalRequired;
         }
-        const installed_dir = try runtime_mod.installVersion(allocator, io, ver, repo);
+        const installed_dir = try runtime_mod.installVersion(allocator, io, ver, repo, expected_commit);
         allocator.free(installed_dir);
         try runtime_mod.useVersion(allocator, io, ver);
         return;
     }
-    std.debug.print("qpk runtime: unknown subcommand '{s}' (expected install|use|update|list|which|rollback)\n", .{sub});
+    std.debug.print("qpk runtime: unknown subcommand '{s}' (expected approve|install|use|update|list|which|rollback)\n", .{sub});
     return error.InvalidArgs;
 }
 
@@ -1689,7 +1766,11 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(forwarded);
         forwarded[0] = "--approve-build";
         @memcpy(forwarded[1..], rest);
-        return cmdInstallWithMode(gpa, io, init.environ_map, forwarded, false);
+        return cmdInstallWithMode(gpa, io, init.environ_map, forwarded, .install);
+    }
+    if (std.mem.eql(u8, cmd, "lock")) {
+        try cmdInstallWithMode(gpa, io, init.environ_map, rest, .lock);
+        return;
     }
     if (std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "i")) {
         try cmdInstall(gpa, io, init.environ_map, rest);
@@ -1697,11 +1778,14 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "update")) {
         if (rest.len > 0 and std.mem.eql(u8, rest[0], "quicksilver")) {
-            if (rest.len != 2 or !std.mem.eql(u8, rest[1], "--allow-builds")) return error.BuildApprovalRequired;
-            try cmdRuntime(gpa, io, &.{"update", "--allow-builds"});
+            const forwarded = try gpa.alloc([]const u8, rest.len);
+            defer gpa.free(forwarded);
+            forwarded[0] = "update";
+            @memcpy(forwarded[1..], rest[1..]);
+            try cmdRuntime(gpa, io, forwarded);
             return;
         }
-        try cmdInstallWithMode(gpa, io, init.environ_map, rest, true);
+        try cmdInstallWithMode(gpa, io, init.environ_map, rest, .update);
         return;
     }
     if (std.mem.eql(u8, cmd, "recipe")) {

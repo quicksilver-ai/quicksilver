@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const activation = @import("activation.zig");
+const approval = @import("approval.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
 
@@ -46,6 +47,43 @@ fn runProc(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd) !vo
     }
 }
 
+fn runProcCapture(allocator: Allocator, io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd) ![]u8 {
+    const res = try std.process.run(allocator, io, .{
+        .argv = argv,
+        .cwd = cwd,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    defer allocator.free(res.stderr);
+    errdefer allocator.free(res.stdout);
+    switch (res.term) {
+        .exited => |code| if (code != 0) return error.RuntimeCommandFailed,
+        else => return error.RuntimeCommandFailed,
+    }
+    return res.stdout;
+}
+
+/// Grants a machine-local permit authorizing `qpk runtime install/update` to build `version`
+/// from `repo_url` ONLY when it resolves to the exact 40-character commit `commit_sha` (R26).
+pub fn approveVersion(
+    allocator: Allocator,
+    io: std.Io,
+    version: []const u8,
+    repo_url: []const u8,
+    commit_sha: []const u8,
+) !void {
+    if (!manifest.isSafeName(version) or version[0] == '.' or !manifest.isSafeGitUrl(repo_url)) {
+        return error.InvalidArgs;
+    }
+    if (!manifest.isFullCommitSha(commit_sha)) {
+        std.debug.print("qpk runtime approve: --commit must be a 40-character hexadecimal SHA (got '{s}')\n", .{commit_sha});
+        return error.InvalidCommitPin;
+    }
+    const token = try approval.runtimeDigest(repo_url, version, commit_sha);
+    try approval.check(allocator, io, token, true);
+    std.debug.print("qpk: approved runtime '{s}' from {s} at commit {s}\n", .{ version, repo_url, commit_sha });
+}
+
 fn runtimeJournalConfig(versions: []const u8, installed: []const u8) activation.JournalConfig {
     return .{
         .history_dir = versions,
@@ -58,12 +96,14 @@ fn runtimeJournalConfig(versions: []const u8, installed: []const u8) activation.
 fn formatRuntimeRecord(
     a: Allocator,
     version: []const u8,
+    commit_sha: []const u8,
     epoch: u64,
     bin_sha: [64]u8,
     lib_sha: [64]u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(a, "v1\nversion={s}\nepoch={d}\nbin_sha256={s}\nlib_sha256={s}\n", .{
+    return std.fmt.allocPrint(a, "v1\nversion={s}\ncommit={s}\nepoch={d}\nbin_sha256={s}\nlib_sha256={s}\n", .{
         version,
+        commit_sha,
         epoch,
         &bin_sha,
         &lib_sha,
@@ -119,13 +159,24 @@ fn hookRuntimeRollbackExchanged() anyerror!void {
 
 /// Installs & builds a Quicksilver version (`tag`, `branch`, or commit SHA) from `repo_url`
 /// into `~/.quickpack/toolchains/quicksilver/<version>/` (`lib/` + `bin/qpk` + `include/`).
+///
+/// Build approval is strictly commit-bound (R26): `git rev-parse HEAD` of the checked-out tree
+/// must match `expected_commit` (when provided), `version` (when `version` is a 40-hex commit SHA),
+/// or a machine-local permit granted by `qpk runtime approve <version> --commit <sha>`.
 pub fn installVersion(
     allocator: Allocator,
     io: std.Io,
     version: []const u8,
     repo_url: []const u8,
+    expected_commit: ?[]const u8,
 ) ![]u8 {
     if (!manifest.isSafeName(version) or version[0] == '.' or !manifest.isSafeGitUrl(repo_url)) return error.InvalidArgs;
+    if (expected_commit) |exp| {
+        if (!manifest.isFullCommitSha(exp)) {
+            std.debug.print("qpk runtime: --commit must be a 40-character hexadecimal SHA (got '{s}')\n", .{exp});
+            return error.InvalidCommitPin;
+        }
+    }
     const root = try toolchainsRoot(allocator);
     defer allocator.free(root);
     const installed = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, version }, 0);
@@ -149,14 +200,52 @@ pub fn installVersion(
     defer if (!retain) cwd.deleteTree(io, dest) catch {};
 
     std.debug.print("qpk: installing Quicksilver runtime '{s}' from {s}...\n", .{ version, repo_url });
-    try runProc(io, &.{ "git", "clone", "--depth", "1", "--", repo_url, dest }, .inherit);
+    try runProc(io, &.{
+        "git",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "submodule.recurse=false",
+        "clone",
+        "--depth",
+        "1",
+        "--",
+        repo_url,
+        dest,
+    }, .inherit);
     if (!std.mem.eql(u8, version, "latest")) {
-        if (runProc(io, &.{ "git", "-C", dest, "fetch", "--depth", "1", "origin", "--", version }, .inherit)) {
-            try runProc(io, &.{ "git", "-C", dest, "checkout", "--detach", "FETCH_HEAD" }, .inherit);
+        if (runProc(io, &.{ "git", "-C", dest, "-c", "core.hooksPath=/dev/null", "fetch", "--depth", "1", "origin", "--", version }, .inherit)) {
+            try runProc(io, &.{ "git", "-C", dest, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", "FETCH_HEAD" }, .inherit);
         } else |_| {
-            try runProc(io, &.{ "git", "-C", dest, "fetch", "--unshallow", "origin" }, .inherit);
-            try runProc(io, &.{ "git", "-C", dest, "checkout", "--detach", version }, .inherit);
+            try runProc(io, &.{ "git", "-C", dest, "-c", "core.hooksPath=/dev/null", "fetch", "--unshallow", "origin" }, .inherit);
+            try runProc(io, &.{ "git", "-C", dest, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", version }, .inherit);
         }
+    }
+
+    const head_raw = try runProcCapture(allocator, io, &.{ "git", "-C", dest, "rev-parse", "HEAD" }, .inherit);
+    defer allocator.free(head_raw);
+    const actual_commit = std.mem.trim(u8, head_raw, " \t\r\n");
+    if (!manifest.isFullCommitSha(actual_commit)) return error.RuntimeCommandFailed;
+
+    // R26: enforce commit-bound approval BEFORE scanning, building, or activating.
+    if (expected_commit) |exp| {
+        if (!std.ascii.eqlIgnoreCase(actual_commit, exp)) {
+            std.debug.print("qpk: runtime '{s}' resolved to commit {s}, but approval is bound to {s} (refusing to build)\n", .{ version, actual_commit, exp });
+            return error.CommitMismatch;
+        }
+    } else if (manifest.isFullCommitSha(version)) {
+        if (!std.ascii.eqlIgnoreCase(actual_commit, version)) {
+            std.debug.print("qpk: runtime commit '{s}' resolved to {s} (refusing to build)\n", .{ version, actual_commit });
+            return error.CommitMismatch;
+        }
+    } else {
+        const token = try approval.runtimeDigest(repo_url, version, actual_commit);
+        approval.check(allocator, io, token, false) catch {
+            std.debug.print("qpk: runtime '{s}' resolved to unapproved commit {s}; pass `--commit {s}` or run `qpk runtime approve {s} --commit {s}` after review\n", .{ version, actual_commit, actual_commit, version, actual_commit });
+            return error.BuildApprovalRequired;
+        };
     }
 
     try fetcher.checkpoint("crash:runtime-fetched");
@@ -177,7 +266,7 @@ pub fn installVersion(
     defer allocator.free(lib_path);
     const bin_sha = try fetcher.sha256File(allocator, bin_path);
     const lib_sha = try fetcher.sha256Path(allocator, lib_path);
-    const state_record = try formatRuntimeRecord(allocator, version, next_epoch, bin_sha, lib_sha);
+    const state_record = try formatRuntimeRecord(allocator, version, actual_commit, next_epoch, bin_sha, lib_sha);
     defer allocator.free(state_record);
     const state_marker = try std.fmt.allocPrint(allocator, "{s}/.qpk-runtime", .{dest});
     defer allocator.free(state_marker);

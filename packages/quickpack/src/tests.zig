@@ -3337,6 +3337,585 @@ test "quickpack.activation: reader lease shares project, pins store across relea
     try std.testing.expectEqual(@as(usize, 1), state.recovered);
 }
 
+test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned locks, and floating defaults" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const resolution = @import("resolution.zig");
+    const commit40 = "0123456789abcdef0123456789abcdef01234567";
+    const sha64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // 0. Manifest.initDefault no longer emits a floating `toolchain: quicksilver: main` ref.
+    {
+        var def_m = try manifest.Manifest.initDefault(alloc, "fresh-app");
+        defer def_m.deinit();
+        try std.testing.expect(def_m.toolchain == null);
+    }
+
+    // 1. Unpinned hf dep (no rev) and floating hf rev (`main`) fail closed BEFORE fetching.
+    {
+        var m = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\  license: MIT
+            \\weights:
+            \\  unpinned:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\  floating:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    rev: main
+            \\  sha_only:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            \\
+        );
+        defer m.deinit();
+        for (m.deps.items) |*d| {
+            try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(d));
+            try std.testing.expectError(
+                fetcher.FetchError.UnpinnedDependency,
+                fetcher.installDepWithOptions(alloc, io, d, "metal", .{}),
+            );
+        }
+    }
+
+    // 2. Invalid sha256 on hf/git/url fails with HashMismatch.
+    {
+        var m = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\weights:
+            \\  bad_hf_sha:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    rev: 0123456789abcdef0123456789abcdef01234567
+            \\    sha256: deadbeef
+            \\libs:
+            \\  unpinned_url:
+            \\    source: url
+            \\    url: https://example.invalid/a.tar.gz
+            \\  bad_git_sha:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    rev: 0123456789abcdef0123456789abcdef01234567
+            \\    sha256: not-a-sha
+            \\
+        );
+        defer m.deinit();
+        for (m.deps.items) |*d| {
+            try std.testing.expectError(fetcher.FetchError.HashMismatch, fetcher.requireContentPin(d));
+        }
+    }
+
+    // 3. Moving refs, tags, missing rev, and SemVer ranges on github/git MUST fail direct pin check
+    //    (branches, tags, and SemVer ranges are resolution inputs for `qpk lock` only).
+    {
+        var m = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\libs:
+            \\  no_rev:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\  branch_main:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    rev: main
+            \\  branch_dev:
+            \\    source: git
+            \\    url: https://example.invalid/repo.git
+            \\    rev: develop
+            \\  by_tag:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    tag: v1.0.0
+            \\  by_ver:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    version: "^1.0.0"
+            \\
+        );
+        defer m.deinit();
+        for (m.deps.items) |*d| {
+            try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(d));
+            try std.testing.expectError(
+                fetcher.FetchError.UnpinnedDependency,
+                fetcher.installDepWithOptions(alloc, io, d, "metal", .{}),
+            );
+        }
+    }
+
+    // 4. Immutable pins pass: 40-hex commit SHA on github/git/hf (with optional valid sha256),
+    //    64-hex sha256 on url, and local path.
+    {
+        const ok_yaml = try std.fmt.allocPrint(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\weights:
+            \\  hf_commit:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    rev: {s}
+            \\  hf_commit_and_sha:
+            \\    source: hf
+            \\    repo: fixture/model
+            \\    rev: {s}
+            \\    sha256: {s}{s}
+            \\libs:
+            \\  gh_commit:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    rev: {s}
+            \\  git_commit:
+            \\    source: git
+            \\    url: https://example.invalid/repo.git
+            \\    rev: {s}
+            \\  url_sha:
+            \\    source: url
+            \\    url: https://example.invalid/a.tar.gz
+            \\    sha256: {s}
+            \\  local_pkg:
+            \\    source: path
+            \\    path: packages/local
+            \\
+        , .{ commit40, commit40, manifest.TREE_DIGEST_PREFIX, sha64, commit40, commit40, sha64 });
+        defer alloc.free(ok_yaml);
+        var m = try manifest.Manifest.parseFromYaml(alloc, ok_yaml);
+        defer m.deinit();
+        for (m.deps.items) |*d| try fetcher.requireContentPin(d);
+    }
+
+    // 5. Adapter extra_deps flow through the same pin owner and fail closed when unpinned.
+    {
+        var ov = try adapter.AdapterOverlay.parseFromYaml(alloc,
+            \\adapter:
+            \\  kind: overlay
+            \\  language: c
+            \\  extra_deps:
+            \\    libs:
+            \\      helper:
+            \\        source: github
+            \\        repo: fixture/helper
+            \\        rev: main
+            \\
+        );
+        defer ov.deinit(alloc);
+        var extra_dep = try ov.extra_deps.items[0].toDepSpec(alloc);
+        defer extra_dep.deinit(alloc);
+        try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(&extra_dep));
+    }
+
+    // 6. Single-owner lock pin validation (`manifest.validateLockedPin`, `resolution.preflight`,
+    //    and `fetcher.installDepWithOptions`): refuse any locked remote entry missing a full
+    //    commit SHA or v2 digest; never trust manifest `rev: main` after lock time.
+    {
+        const bad_lock_missing_commit = try std.fmt.allocPrint(alloc,
+            \\version: 2
+            \\resolution: "{s}"
+            \\packages:
+            \\  remote_lib:
+            \\    kind: lib
+            \\    source: github
+            \\    resolved: "git+https://github.com/fixture/repo.git@main"
+            \\    install_path: ".quickpack/libs/remote_lib"
+            \\    sha256: "{s}{s}"
+            \\    required_by:
+            \\      - r24
+            \\
+        , .{ sha64, manifest.TREE_DIGEST_PREFIX, sha64 });
+        defer alloc.free(bad_lock_missing_commit);
+        var lf_missing = try manifest.Lockfile.parseFromYaml(alloc, bad_lock_missing_commit);
+        defer lf_missing.deinit();
+        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_missing.entries.items[0]));
+
+        const bad_lock_branch_commit = try std.fmt.allocPrint(alloc,
+            \\version: 2
+            \\resolution: "{s}"
+            \\packages:
+            \\  remote_lib:
+            \\    kind: lib
+            \\    source: github
+            \\    resolved: "git+https://github.com/fixture/repo.git@main"
+            \\    commit: main
+            \\    install_path: ".quickpack/libs/remote_lib"
+            \\    sha256: "{s}{s}"
+            \\    required_by:
+            \\      - r24
+            \\
+        , .{ sha64, manifest.TREE_DIGEST_PREFIX, sha64 });
+        defer alloc.free(bad_lock_branch_commit);
+        var lf_branch = try manifest.Lockfile.parseFromYaml(alloc, bad_lock_branch_commit);
+        defer lf_branch.deinit();
+        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_branch.entries.items[0]));
+
+        var m_locked = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: r24
+            \\  version: 0.1.0
+            \\libs:
+            \\  remote_lib:
+            \\    source: github
+            \\    repo: fixture/repo
+            \\    rev: main
+            \\
+        );
+        defer m_locked.deinit();
+        // `resolution.preflight` refuses the locked entry without a full commit SHA.
+        try std.testing.expectError(
+            error.UnpinnedLockEntry,
+            resolution.preflight(io, &lf_branch, &m_locked, "metal", sha64[0..64].*, false),
+        );
+        // `fetcher.installDepWithOptions` refuses the bad locked entry instead of falling back to `rev: main`.
+        try std.testing.expectError(
+            fetcher.FetchError.UnpinnedLockEntry,
+            fetcher.installDepWithOptions(alloc, io, &m_locked.deps.items[0], "metal", .{
+                .pinned_lock = &lf_branch.entries.items[0],
+            }),
+        );
+    }
+}
+
+test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit persistence, and lock resolution" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    const commit_a = "1111111111111111111111111111111111111111";
+    const commit_b = "2222222222222222222222222222222222222222";
+    const port_file = try std.fmt.allocPrint(alloc, "{s}/port.txt", .{root});
+    defer alloc.free(port_file);
+    const server_py = try std.fmt.allocPrint(alloc, "{s}/hf_server.py", .{root});
+    defer alloc.free(server_py);
+
+    const script =
+        \\import hashlib, http.server, json, os, socketserver, sys
+        \\port_file = sys.argv[1]
+        \\COMMIT_A = "1111111111111111111111111111111111111111"
+        \\COMMIT_B = "2222222222222222222222222222222222222222"
+        \\LIC = b"SPDX-License-Identifier: MIT\n"
+        \\GOOD = b"weight-bytes-v1\n"
+        \\GOOD_SHA = hashlib.sha256(GOOD).hexdigest()
+        \\MOVED = b"weight-bytes-v2-moved\n"
+        \\MOVED_SHA = hashlib.sha256(MOVED).hexdigest()
+        \\state = {"main": COMMIT_A}
+        \\
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, fmt, *args): pass
+        \\    def send_raw(self, code, data, ctype="application/octet-stream"):
+        \\        self.send_response(code)
+        \\        self.send_header("Content-Type", ctype)
+        \\        self.send_header("Content-Length", str(len(data)))
+        \\        self.end_headers()
+        \\        self.wfile.write(data)
+        \\    def do_GET(self):
+        \\        p = self.path.split("?", 1)[0]
+        \\        if p == "/__move_main__":
+        \\            state["main"] = COMMIT_B
+        \\            return self.send_raw(200, b"ok")
+        \\        if p == "/api/models/org/good/revision/main":
+        \\            return self.send_raw(200, json.dumps({"sha": state["main"]}).encode(), "application/json")
+        \\        if p == f"/api/models/org/good/tree/{COMMIT_A}":
+        \\            body = [
+        \\                {"type": "file", "path": "LICENSE"},
+        \\                {"type": "file", "path": "model.bin", "lfs": {"oid": GOOD_SHA}},
+        \\            ]
+        \\            return self.send_raw(200, json.dumps(body).encode(), "application/json")
+        \\        if p == f"/api/models/org/good/tree/{COMMIT_B}":
+        \\            body = [
+        \\                {"type": "file", "path": "LICENSE"},
+        \\                {"type": "file", "path": "model.bin", "lfs": {"oid": MOVED_SHA}},
+        \\            ]
+        \\            return self.send_raw(200, json.dumps(body).encode(), "application/json")
+        \\        if p == f"/org/good/resolve/{COMMIT_A}/LICENSE" or p == f"/org/good/resolve/{COMMIT_B}/LICENSE":
+        \\            return self.send_raw(200, LIC)
+        \\        if p == f"/org/good/resolve/{COMMIT_A}/model.bin":
+        \\            return self.send_raw(200, GOOD)
+        \\        if p == f"/org/good/resolve/{COMMIT_B}/model.bin":
+        \\            return self.send_raw(200, MOVED)
+        \\        if p == f"/api/models/org/bad_oid/tree/{COMMIT_A}":
+        \\            body = [
+        \\                {"type": "file", "path": "LICENSE"},
+        \\                {"type": "file", "path": "model.bin", "lfs": {"oid": "0" * 64}},
+        \\            ]
+        \\            return self.send_raw(200, json.dumps(body).encode(), "application/json")
+        \\        if p == f"/org/bad_oid/resolve/{COMMIT_A}/LICENSE":
+        \\            return self.send_raw(200, LIC)
+        \\        if p == f"/org/bad_oid/resolve/{COMMIT_A}/model.bin":
+        \\            return self.send_raw(200, GOOD)
+        \\        if p == f"/api/models/org/missing_oid/tree/{COMMIT_A}":
+        \\            body = [
+        \\                {"type": "file", "path": "LICENSE"},
+        \\                {"type": "file", "path": "model.bin", "lfs": {}},
+        \\            ]
+        \\            return self.send_raw(200, json.dumps(body).encode(), "application/json")
+        \\        if p == f"/org/missing_oid/resolve/{COMMIT_A}/LICENSE":
+        \\            return self.send_raw(200, LIC)
+        \\        if p == f"/org/missing_oid/resolve/{COMMIT_A}/model.bin":
+        \\            return self.send_raw(200, GOOD)
+        \\        if p == f"/api/models/org/empty/tree/{COMMIT_A}":
+        \\            return self.send_raw(200, b"[]", "application/json")
+        \\        return self.send_raw(404, b"not found")
+        \\
+        \\class FastHTTPServer(http.server.ThreadingHTTPServer):
+        \\    def server_bind(self):
+        \\        socketserver.TCPServer.server_bind(self)
+        \\        self.server_name = "127.0.0.1"
+        \\        self.server_port = self.server_address[1]
+        \\
+        \\srv = FastHTTPServer(("127.0.0.1", 0), H)
+        \\with open(port_file + ".tmp", "w") as f:
+        \\    f.write(str(srv.server_address[1]))
+        \\os.replace(port_file + ".tmp", port_file)
+        \\srv.serve_forever()
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_server.py", .data = script });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "python3", server_py, port_file },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    });
+    defer {
+        child.kill(io);
+    }
+
+    var port_str: ?[]u8 = null;
+    defer if (port_str) |ps| alloc.free(ps);
+    var tries: usize = 0;
+    while (tries < 600) : (tries += 1) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, alloc, .limited(32))) |s| {
+            port_str = s;
+            break;
+        } else |_| {
+            std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+        }
+    }
+    try std.testing.expect(port_str != null);
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    defer alloc.free(base_url);
+    const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store);
+
+    // 1. Valid 40-hex commit + matching LFS oid -> passes, persists 40-hex `commit` and v2 digest.
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "good_hf"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/good"),
+            .rev = try alloc.dupe(u8, commit_a),
+        };
+        defer dep.deinit(alloc);
+        var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .store_root = store,
+            .hf_api_base = base_url,
+        });
+        defer le.deinit(alloc);
+        try std.testing.expectEqualStrings(commit_a, le.commit.?);
+        _ = try manifest.validateLockedPin(&le);
+    }
+
+    // 2. Mismatched LFS oid -> HashMismatch (disabling LFS oid check breaks this test).
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "bad_oid"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/bad_oid"),
+            .rev = try alloc.dupe(u8, commit_a),
+        };
+        defer dep.deinit(alloc);
+        try std.testing.expectError(
+            fetcher.FetchError.HashMismatch,
+            fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .store_root = store,
+                .hf_api_base = base_url,
+            }),
+        );
+    }
+
+    // 3. LFS object with missing oid -> HashMismatch (fail closed, never skips verification).
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "missing_oid"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/missing_oid"),
+            .rev = try alloc.dupe(u8, commit_a),
+        };
+        defer dep.deinit(alloc);
+        try std.testing.expectError(
+            fetcher.FetchError.HashMismatch,
+            fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .store_root = store,
+                .hf_api_base = base_url,
+            }),
+        );
+    }
+
+    // 4. Empty tree (`matched_files == 0`, no subdir) -> IoFailed.
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "empty_hf"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/empty"),
+            .rev = try alloc.dupe(u8, commit_a),
+        };
+        defer dep.deinit(alloc);
+        try std.testing.expectError(
+            fetcher.FetchError.IoFailed,
+            fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .store_root = store,
+                .hf_api_base = base_url,
+            }),
+        );
+    }
+
+    // 5. `allow_resolution = true` (`qpk lock`) resolves `rev: main` -> 40-hex commit_a;
+    //    after `main` moves to commit_b, locked install honors commit_a and ignores moved `main`.
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "locked_hf"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/good"),
+            .rev = try alloc.dupe(u8, "main"),
+        };
+        defer dep.deinit(alloc);
+        var locked_le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .store_root = store,
+            .hf_api_base = base_url,
+            .allow_resolution = true,
+        });
+        defer locked_le.deinit(alloc);
+        try std.testing.expectEqualStrings(commit_a, locked_le.commit.?);
+        try std.testing.expectEqualStrings("main", locked_le.git_ref.?);
+
+        // Move remote `main` to commit_b.
+        const move_url = try std.fmt.allocPrint(alloc, "{s}/__move_main__", .{base_url});
+        defer alloc.free(move_url);
+        const mv_res = try std.process.run(alloc, io, .{ .argv = &.{ "curl", "-fsSL", "--noproxy", "127.0.0.1", move_url } });
+        defer alloc.free(mv_res.stdout);
+        defer alloc.free(mv_res.stderr);
+
+        // Re-install with `pinned_lock` and `allow_resolution = false`: stays at commit_a!
+        const store2 = try std.fmt.allocPrint(alloc, "{s}/store2", .{root});
+        defer alloc.free(store2);
+        var replayed = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .store_root = store2,
+            .hf_api_base = base_url,
+            .pinned_lock = &locked_le,
+            .allow_resolution = false,
+        });
+        defer replayed.deinit(alloc);
+        try std.testing.expectEqualStrings(commit_a, replayed.commit.?);
+        try std.testing.expectEqualStrings(locked_le.sha256, replayed.sha256);
+
+        // Explicit `allow_update = true` (`qpk update`) resolves moved `main` -> commit_b.
+        const store3 = try std.fmt.allocPrint(alloc, "{s}/store3", .{root});
+        defer alloc.free(store3);
+        var updated = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .store_root = store3,
+            .hf_api_base = base_url,
+            .pinned_lock = &locked_le,
+            .allow_update = true,
+            .allow_resolution = true,
+        });
+        defer updated.deinit(alloc);
+        try std.testing.expectEqualStrings(commit_b, updated.commit.?);
+        try std.testing.expect(!std.mem.eql(u8, locked_le.sha256, updated.sha256));
+    }
+}
+
+test "quickpack.approval: R26 runtimeDigest binds commit SHA, repo, and version" {
+    const approval = @import("approval.zig");
+    const commit_a = "1111111111111111111111111111111111111111";
+    const commit_a_upper = "1111111111111111111111111111111111111111";
+    const commit_b = "2222222222222222222222222222222222222222";
+    const commit_hex_lo = "abcdef0123456789abcdef0123456789abcdef01";
+    const commit_hex_hi = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+
+    try std.testing.expect(manifest.isFullCommitSha(commit_a));
+    try std.testing.expect(manifest.isFullCommitSha(commit_hex_hi));
+    try std.testing.expect(!manifest.isFullCommitSha("main"));
+    try std.testing.expect(!manifest.isFullCommitSha("111111111111111111111111111111111111111"));
+    try std.testing.expect(!manifest.isFullCommitSha("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+
+    try std.testing.expectError(error.InvalidCommitPin, approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", "main"));
+    try std.testing.expectError(error.InvalidCommitPin, approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", "1234abcd"));
+
+    const tok_a = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_a);
+    const tok_a2 = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_a_upper);
+    const tok_b = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_b);
+    const tok_repo = try approval.runtimeDigest("https://github.com/other/quicksilver.git", "main", commit_a);
+    const tok_ver = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "latest", commit_a);
+    const tok_lo = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_hex_lo);
+    const tok_hi = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_hex_hi);
+
+    try std.testing.expectEqualStrings(&tok_a, &tok_a2);
+    try std.testing.expectEqualStrings(&tok_lo, &tok_hi);
+    try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_b));
+    try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_repo));
+    try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_ver));
+}
+
+test "quickpack.fetcher: verifyGeneration enforces full commit SHA via validateLockedPin" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store);
+    const pkg_dir = try std.fmt.allocPrint(alloc, "{s}/libs/remote_dep", .{store});
+    defer alloc.free(pkg_dir);
+
+    try std.Io.Dir.cwd().createDirPath(io, pkg_dir);
+    const data_path = try std.fmt.allocPrint(alloc, "{s}/data.txt", .{pkg_dir});
+    defer alloc.free(data_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = data_path, .data = "hello\n" });
+    const raw_hex = try fetcher.sha256Path(alloc, pkg_dir);
+    const v2_digest = try manifest.formatTreeDigestV2(alloc, &raw_hex);
+    defer alloc.free(v2_digest);
+
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    try lf.entries.append(alloc, .{
+        .name = try alloc.dupe(u8, "remote_dep"),
+        .kind = .lib,
+        .source = .github,
+        .resolved = try alloc.dupe(u8, "git+https://github.com/org/remote_dep.git@main"),
+        .sha256 = try alloc.dupe(u8, v2_digest),
+        .install_path = try alloc.dupe(u8, ".quickpack/libs/remote_dep"),
+        .commit = null,
+    });
+
+    // Missing commit on remote entry MUST fail closed even when sha256-tree-v2 matches on disk.
+    try std.testing.expectError(error.UnpinnedLockEntry, fetcher.verifyGeneration(alloc, store, &lf));
+
+    // Branch name instead of full commit SHA MUST also fail closed.
+    lf.entries.items[0].commit = try alloc.dupe(u8, "main");
+    try std.testing.expectError(error.UnpinnedLockEntry, fetcher.verifyGeneration(alloc, store, &lf));
+
+    // Full 40-hex commit SHA passes generation verification.
+    alloc.free(lf.entries.items[0].commit.?);
+    lf.entries.items[0].commit = try alloc.dupe(u8, "0123456789abcdef0123456789abcdef01234567");
+    try fetcher.verifyGeneration(alloc, store, &lf);
+}
+
 test {
     std.testing.refAllDecls(yaml);
     std.testing.refAllDecls(scanner);

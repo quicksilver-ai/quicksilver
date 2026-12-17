@@ -117,7 +117,7 @@ pub fn preflight(
 ) !Replay {
     const locked = lf.resolution orelse {
         if (lf.legacy_v1) {
-            std.debug.print("qpk: run a full qpk install to migrate the v1 lock\n", .{});
+            std.debug.print("qpk: run qpk lock to migrate the v1 lock\n", .{});
             return error.LegacyLockfile;
         }
         std.debug.print("qpk: lock has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{});
@@ -133,7 +133,7 @@ pub fn preflight(
     }
     var replay: Replay = .warm;
     for (lf.entries.items) |*e| {
-        const expected_hex = try manifest.requireTreeDigestV2(e.sha256, e.name);
+        const expected_hex = try manifest.validateLockedPin(e);
         const path = try std.fmt.allocPrint(lf.allocator, "{s}/{s}/{s}", .{ manifest.STORE_DIR, e.kind.storeSubdir(), e.name });
         defer lf.allocator.free(path);
         if (!std.mem.eql(u8, path, e.install_path)) return error.InvalidLockfile;

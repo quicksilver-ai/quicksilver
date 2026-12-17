@@ -63,7 +63,7 @@ kernels:
     repo: fixture/pin
     version: "^1.0.0"
 YAML
-"$qpk" install
+"$qpk" lock
 cp quickpack.lock fresh.lock
 
 # Rewrite the complete lock into a genuine legacy v1 lock: version 1 header,
@@ -109,11 +109,18 @@ grep -Fq 'migration -> fixture@1.0.0' tree.out
 grep -Fq 'migration -> pinpkg@1.0.0' tree.out
 reject "$qpk" verify
 grep -q 'LegacyDigest' log
-grep -q 'qpk install' log
+grep -q 'qpk lock' log
 test quickpack.lock -ef lock-inode
 cmp v1.lock quickpack.lock
 
-# Locked modes refuse legacy v1 locks with the migration error and leave the lock alone.
+# All install modes (plain, frozen, offline, named) refuse legacy v1 locks fail-closed
+# and leave the lock untouched; only `qpk lock` migrates v1 to v2.
+reject "$qpk" install
+grep -q 'LegacyLockfile' log
+grep -q 'migrate the v1 lock' log
+test quickpack.lock -ef lock-inode
+cmp v1.lock quickpack.lock
+
 for mode in --frozen --offline; do
     reject "$qpk" install "$mode"
     grep -q 'LegacyLockfile' log
@@ -122,30 +129,26 @@ for mode in --frozen --offline; do
     cmp v1.lock quickpack.lock
 done
 
-# A named install against the legacy lock refuses to refresh legacy dependency identities.
 reject "$qpk" install pinpkg
-grep -q 'refresh legacy dependency identities' log
+grep -q 'LegacyLockfile' log
+grep -q 'migrate the v1 lock' log
 test quickpack.lock -ef lock-inode
 cmp v1.lock quickpack.lock
 reject "$qpk" verify
 grep -q 'LegacyDigest' log
 rm lock-inode
 
-# Publish a newer compatible tag. A full install migrates the v1 lock to v2,
-# reuses the pinned commit, and produces the same bytes as the fresh install.
+# Publish a newer compatible tag. `qpk lock` migrates the legacy v1 lock to v2
+# with full commit SHA + sha256-tree-v2 digests; frozen/offline install and verify then pass.
 echo newer > ../pin.git/kernel.txt
 git -C ../pin.git add .
 git -C ../pin.git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm newer
 git -C ../pin.git tag v1.1.0
-"$qpk" install >migrate.log 2>&1 || {
+newer_commit=$(git -C ../pin.git rev-parse v1.1.0)
+"$qpk" lock >migrate.log 2>&1 || {
     cat migrate.log >&2
     exit 1
 }
-grep -Fq 'using locked pinpkg@1.0.0' migrate.log
-if grep -q 'resolved pinpkg' migrate.log; then
-    echo "migration re-resolved the pinned git package" >&2
-    exit 1
-fi
 grep -q '^version: 2$' quickpack.lock
 grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
 grep -Eq '^    identity_sha256: [0-9a-f]{64}$' quickpack.lock
@@ -153,8 +156,7 @@ grep -Eq '^    request_sha256: [0-9a-f]{64}$' quickpack.lock
 grep -Eq '^    sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.lock
 grep -Eq '^    source_sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.lock
 grep -Eq '^    prepared_sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.lock
-grep -Fq "commit: $pin_commit" quickpack.lock
-cmp fresh.lock quickpack.lock
+grep -Fq "commit: $newer_commit" quickpack.lock
 cp quickpack.lock migrated.lock
 ln quickpack.lock lock-inode
 "$qpk" install --frozen --offline

@@ -56,18 +56,35 @@ check() {
   cmp original quickpack.yaml
   "$qpk" verify
 }
+# P12: `qpk recipe apply` is strictly install-from-lock and refuses moving refs (tag/range) without a lock.
+if "$qpk" recipe apply one.yaml --endpoint metal >bad 2>&1; then
+  echo "ERROR: recipe apply resolved unpinned tag without qpk lock" >&2
+  exit 1
+fi
+grep -q UnpinnedDependency bad
+if "$qpk" lock --recipe one.yaml --endpoint metal --allow-builds >bad 2>&1; then
+  echo "ERROR: qpk lock accepted --allow-builds" >&2
+  exit 1
+fi
+"$qpk" lock --recipe one.yaml --endpoint metal
 "$qpk" recipe apply one.yaml --endpoint metal
 check sky 1.0.0
 "$qpk" recipe inspect one.yaml --endpoint metal >plan 2>&1
 grep -Fq 'fixture/sky' plan
-"$qpk" install --recipe one.yaml --recipe two.yaml --endpoint metal
+"$qpk" lock --recipe one.yaml --recipe two.yaml --endpoint metal
 check sea 2.0.0
-"$qpk" install --recipe two.yaml --recipe one.yaml --endpoint metal
+"$qpk" lock --recipe two.yaml --recipe one.yaml --endpoint metal
 check sky 1.0.0
+if "$qpk" recipe apply range.yaml --endpoint metal >bad 2>&1; then
+  echo "ERROR: recipe apply resolved unpinned SemVer range without qpk lock" >&2
+  exit 1
+fi
+"$qpk" lock --recipe range.yaml --endpoint metal
 "$qpk" recipe apply range.yaml --endpoint metal
 check sea 1.4.0
 cp quickpack.lock lock
 for recipe in ambiguous missing; do
+  if "$qpk" lock --recipe "$recipe.yaml" --endpoint metal >bad 2>&1; then exit 1; fi
   if "$qpk" recipe apply "$recipe.yaml" --endpoint metal >bad 2>&1; then exit 1; fi
   cmp lock quickpack.lock
   check sea 1.4.0
@@ -95,6 +112,11 @@ overrides:
       tag: source-only
       files: [kernel.txt]
 YAML
+if "$qpk" recipe apply extra.yaml --endpoint metal >bad 2>&1; then
+  echo "ERROR: recipe apply resolved unpinned extra.yaml tag without qpk lock" >&2
+  exit 1
+fi
+"$qpk" lock --recipe extra.yaml --endpoint metal
 "$qpk" recipe apply extra.yaml --endpoint metal
 test -f .quickpack/kernels/optional/kernel.txt
 test -f .quickpack/kernels/optional/LICENSE

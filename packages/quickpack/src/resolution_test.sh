@@ -63,7 +63,8 @@ YAML
     grep -Fq ', unlocked' log
     printf 'version: 1\npackages: {}\n' > quickpack.lock
     reject "$qpk" install --frozen
-    "$qpk" install
+    reject "$qpk" install
+    "$qpk" lock
     cp quickpack.lock original
     "$qpk" tree > tree
     grep -Fq '[local snapshot]' tree
@@ -468,12 +469,20 @@ cp quickpack.lock valid.lock
 sed 's/sha256-tree-v2:/sha256-tree-v9:/g' valid.lock > quickpack.lock
 reject "$qpk" verify
 grep -q UnsupportedDigestAlgorithm log
-grep -Fq 'rm quickpack.lock && qpk install' log
-rm quickpack.lock && "$qpk" install --endpoint cpu --device dev-a
+grep -Fq 'rm quickpack.lock && qpk lock' log
+rm quickpack.lock && "$qpk" lock --endpoint cpu --device dev-a
 "$qpk" verify --endpoint cpu --device dev-a
 sed 's/sha256-tree-v2://g' valid.lock > quickpack.lock
 reject "$qpk" verify
 grep -q LegacyDigest log
-grep -q 'qpk install' log
+grep -q 'qpk lock' log
 cp valid.lock quickpack.lock
+"$qpk" verify --endpoint cpu --device dev-a
+
+# P11: resolving commands refuse --allow-builds; inline moving-ref shorthand on install fails closed.
+reject "$qpk" lock --allow-builds --endpoint cpu --device dev-a
+reject "$qpk" update --allow-builds --endpoint cpu --device dev-a
+reject "$qpk" add github:fixture/moving@main --allow-builds
+reject "$qpk" install github:fixture/moving@main --endpoint cpu --device dev-a
+grep -q UnpinnedDependency log
 "$qpk" verify --endpoint cpu --device dev-a

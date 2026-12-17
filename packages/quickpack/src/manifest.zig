@@ -668,18 +668,10 @@ pub const Manifest = struct {
         const name_dup = try allocator.dupe(u8, pkg_name);
         errdefer allocator.free(name_dup);
         const ver_dup = try allocator.dupe(u8, "0.1.0");
-        errdefer allocator.free(ver_dup);
-        const qs_dup = try allocator.dupe(u8, "main");
-        errdefer allocator.free(qs_dup);
-        const repo_dup = try allocator.dupe(u8, DEFAULT_QS_REPO);
         return .{
             .allocator = allocator,
             .name = name_dup,
             .version = ver_dup,
-            .toolchain = .{
-                .quicksilver = qs_dup,
-                .repo = repo_dup,
-            },
         };
     }
 
@@ -1573,6 +1565,46 @@ pub fn validDigest(value: []const u8) bool {
     return true;
 }
 
+pub fn isFullCommitSha(value: []const u8) bool {
+    if (value.len != 40 and value.len != 64) return false;
+    for (value) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+pub fn validContentPin(value: []const u8) bool {
+    if (validDigest(value)) return true;
+    if (std.mem.startsWith(u8, value, TREE_DIGEST_PREFIX)) {
+        return validDigest(value[TREE_DIGEST_PREFIX.len..]);
+    }
+    return false;
+}
+
+/// Validates that a locked entry for a remote source carries an immutable full commit SHA.
+pub fn validateLockedCommit(entry: *const LockEntry) error{UnpinnedLockEntry}!void {
+    switch (entry.source) {
+        .github, .git, .hf => {
+            const commit = entry.commit orelse {
+                std.debug.print("qpk: locked dependency '{s}' is missing a full commit SHA; run `qpk lock` to refresh {s}\n", .{ entry.name, LOCK_FILE });
+                return error.UnpinnedLockEntry;
+            };
+            if (!isFullCommitSha(commit)) {
+                std.debug.print("qpk: locked dependency '{s}' has non-immutable commit '{s}'; run `qpk lock` to refresh {s}\n", .{ entry.name, commit, LOCK_FILE });
+                return error.UnpinnedLockEntry;
+            }
+        },
+        .url, .path => {},
+    }
+}
+
+/// Single owner for validating an immutable locked dependency pin:
+/// requires a `sha256-tree-v2` content digest for every entry AND a full commit SHA for
+/// remote sources (`.github`, `.git`, `.hf`). Returns the 64-hex tree digest slice.
+pub fn validateLockedPin(entry: *const LockEntry) error{ LegacyDigest, UnsupportedDigestAlgorithm, InvalidLockfile, UnpinnedLockEntry }![]const u8 {
+    const hex = try requireTreeDigestV2(entry.sha256, entry.name);
+    try validateLockedCommit(entry);
+    return hex;
+}
+
 pub fn parseTreeDigest(raw: []const u8) error{ UnsupportedDigestAlgorithm, InvalidLockfile }!TreeDigest {
     if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
         const algo = raw[0..colon];
@@ -1586,7 +1618,7 @@ pub fn parseTreeDigest(raw: []const u8) error{ UnsupportedDigestAlgorithm, Inval
             return .{ .algo = .v1_legacy, .hex = hex };
         }
         std.debug.print(
-            "qpk: unsupported tree digest algorithm '{s}'; run `rm quickpack.lock && qpk install` to refresh to {s}\n",
+            "qpk: unsupported tree digest algorithm '{s}'; run `rm quickpack.lock && qpk lock` to refresh to {s}\n",
             .{ algo, TREE_DIGEST_ALGO },
         );
         return error.UnsupportedDigestAlgorithm;
@@ -1603,7 +1635,7 @@ pub fn requireTreeDigestV2(raw: []const u8, pkg_name: []const u8) error{ LegacyD
     const td = try parseTreeDigest(raw);
     if (td.algo != .sha256_tree_v2) {
         std.debug.print(
-            "qpk: legacy v1 tree digest for '{s}'; run `qpk install` to refresh quickpack.lock to {s}\n",
+            "qpk: legacy v1 tree digest for '{s}'; run `qpk lock` to refresh quickpack.lock to {s}\n",
             .{ pkg_name, TREE_DIGEST_ALGO },
         );
         return error.LegacyDigest;
