@@ -309,7 +309,8 @@ def check_shorthand(spec):
             colon = rest.find(":", 4)
             path_start = colon if colon >= 0 else len(rest)
         else:
-            path_start = None
+            slash = rest.find("/")
+            path_start = slash if slash >= 0 else None
         at = -1
         if path_start is not None and path_start < len(rest):
             local_at = rest.find("@", path_start)

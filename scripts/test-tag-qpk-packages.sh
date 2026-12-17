@@ -101,6 +101,8 @@ mutate 'printf "libs:\n  quickdraft: git+git@github.com:quicksilver-ai/quicksilv
 mutate 'printf "libs:\n  quickdraft: git+git@github.com:quicksilver-ai/quicksilver.git@main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'git+git@ sibling shorthand floating main' "floating ref 'main'"
 mutate 'printf "libs:\n  quickdraft:\n    source: git+git@github.com:quicksilver-ai/quicksilver.git@master\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'source git+git@ sibling shorthand floating master' "floating ref 'master'"
 mutate 'printf "libs:\n  quickdraft: git+ssh://git@github.com/quicksilver-ai/quicksilver.git//packages/quickdraft@refs/heads/main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'git+ssh sibling shorthand subdir refs/heads/main' "floating ref 'refs/heads/main'"
+mutate 'printf "libs:\n  quickdraft: git+github.com/quicksilver-ai/quicksilver@main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'git+github.com sibling shorthand floating main' "floating ref 'main'"
+mutate 'printf "libs:\n  quickdraft: git:github.com/quicksilver-ai/quicksilver//packages/quickdraft@main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'git:github.com sibling shorthand subdir floating main' "floating ref 'main'"
 mutate 'rm "$bad/packages/quickbatch/quickpack.yaml"' 'missing manifest' 'packages/quickbatch: missing quickpack.yaml'
 mutate 'mkdir -p "$bad/packages/quickformats"' 'empty package dir' 'packages/quickformats: missing quickpack.yaml'
 mutate 'mkdir -p "$bad/packages/backends/quickcuda"' 'empty backend dir' 'packages/backends/quickcuda: missing quickpack.yaml'
