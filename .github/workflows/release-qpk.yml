@@ -10,6 +10,7 @@ on:
       - 'docs/QUICKPACK-SUPPORT.md'
       - 'docs/evidence/**'
       - '.github/workflows/release-qpk.yml'
+      - '.github/pins/scancode-33.0.0-requirements.txt'
   push:
     tags: ['qpk-v*']
   workflow_dispatch: {} # rehearsal only
@@ -60,6 +61,35 @@ jobs:
           echo "$SHA256  zig.tar.xz" | shasum -a 256 -c -
           tar -xf zig.tar.xz
           echo "$PWD/$dist" >> "$GITHUB_PATH"
+      - name: Install pinned ScanCode Toolkit 33.0.0
+        run: |
+          pin_sha="0e361d9ab0fdd7ac52b795b50a93134105431cb48a50a8e7c7ba16f03bfa9781"
+          echo "$pin_sha  .github/pins/scancode-33.0.0-requirements.txt" | shasum -a 256 -c -
+          if [[ "$(uname -s)" == Darwin ]]; then
+            test -f /opt/homebrew/lib/libmagic.dylib || brew install libmagic
+          else
+            sudo apt-get update
+            sudo apt-get install -y libmagic1 python3-venv
+          fi
+          py=""
+          for cand in python3.12 python3.13 python3; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
+              py="$cand"
+              break
+            fi
+          done
+          test -n "$py" || { echo "Python >= 3.12 required for pinned ScanCode 33.0.0" >&2; exit 1; }
+          venv="$HOME/.quickpack/tools/scancode-33.0.0"
+          marker="scancode-toolkit-mini==33.0.0 sha256=$pin_sha"
+          if [[ ! -x "$venv/bin/scancode" ]] || [[ "$(cat "$venv/.qpk-scancode-pin" 2>/dev/null)" != "$marker" ]]; then
+            rm -rf "$venv"
+            mkdir -p "$(dirname "$venv")"
+            "$py" -m venv "$venv"
+            "$venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps -r .github/pins/scancode-33.0.0-requirements.txt
+            printf '%s\n' "$marker" > "$venv/.qpk-scancode-pin"
+          fi
+          "$venv/bin/scancode" --version
+          "$venv/bin/scancode" --license --license-score 0 --unknown-licenses --processes 0 --quiet --json - LICENSE | "$py" -c 'import json, sys; d = json.load(sys.stdin); assert d["files"][0]["detected_license_expression_spdx"] == "Apache-2.0"'
       - name: Run native Quickpack and Quickdevice tests
         run: |
           test "$(zig version)" = 0.17.1
