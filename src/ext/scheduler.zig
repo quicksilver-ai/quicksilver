@@ -4,7 +4,7 @@
 //! encodes and submits on the GPU while the CPU reads round `N`'s outputs from slot `N`'s
 //! shared buffer — eliminating CPU-side GPU idle bubbles between decode rounds!
 //!
-//! Safety invariants (modeled in `QuicksilverProofs.SchedulerProtocol`):
+//! Safety invariants (enforced by runtime guards and verified by `src/tests.zig`):
 //! - At most ONE unsubmitted recording reservation (`recording_slot`) may be active on the
 //!   ordered timeline at any time; calling `beginRound()` twice before `submitAsync()` or
 //!   `abortRound()` is rejected so two tickets can never share a `signal_value`.

@@ -63,6 +63,14 @@ pub const c = struct {
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
     ) ?*anyopaque;
+    pub extern "c" fn qs_pipeline_compile_metallib(
+        dev: ?*anyopaque,
+        metallib_bytes: [*]const u8,
+        metallib_len: usize,
+        fn_name: [*:0]const u8,
+        out_max_tg_threads: ?*u32,
+        out_simd_width: ?*u32,
+    ) ?*anyopaque;
     pub extern "c" fn qs_pipeline_release(pso: ?*anyopaque) void;
 
     pub const QsEventNotifyFn = *const fn (?*anyopaque) callconv(.c) void;
@@ -172,6 +180,17 @@ pub fn precompiledLibraryCount() usize {
     registerPrecompiledLibraries();
     const n = c.qs_library_precompiled_count();
     return if (n > 0) @intCast(n) else 0;
+}
+
+/// Look up raw build-time AOT `.metallib` bytes by shader filename (e.g. `"qs_ops.metal"`).
+pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
+    if (comptime !is_macos) return null;
+    for (precompiled_metallibs.entries) |entry| {
+        if (entry.metallib.len > 0 and std.mem.eql(u8, entry.name, name)) {
+            return entry.metallib;
+        }
+    }
+    return null;
 }
 
 fn deviceInitDefault(out_info: *hal.DeviceInfo) Error!*anyopaque {
@@ -363,19 +382,34 @@ fn kernelCompile(
     fn_name_z: [:0]const u8,
     math_mode: MathMode,
 ) Error!hal.CompiledKernel {
-    if (lang != .msl) return Error.UnsupportedOperation;
-    registerPrecompiledLibraries();
     var max_tg: u32 = 0;
     var simd_w: u32 = 0;
-    const pso = c.qs_pipeline_compile(
-        dev,
-        source.ptr,
-        source.len,
-        fn_name_z.ptr,
-        @intFromEnum(math_mode),
-        &max_tg,
-        &simd_w,
-    ) orelse return Error.PipelineCompileFailed;
+    const pso = switch (lang) {
+        .msl => blk: {
+            registerPrecompiledLibraries();
+            break :blk c.qs_pipeline_compile(
+                dev,
+                source.ptr,
+                source.len,
+                fn_name_z.ptr,
+                @intFromEnum(math_mode),
+                &max_tg,
+                &simd_w,
+            );
+        },
+        .metallib => blk: {
+            if (math_mode == .precise) return Error.PipelineCompileFailed;
+            break :blk c.qs_pipeline_compile_metallib(
+                dev,
+                source.ptr,
+                source.len,
+                fn_name_z.ptr,
+                &max_tg,
+                &simd_w,
+            );
+        },
+        else => return Error.UnsupportedOperation,
+    } orelse return Error.PipelineCompileFailed;
     return .{
         .raw = pso,
         .max_threads_per_block = max_tg,

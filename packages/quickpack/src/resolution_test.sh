@@ -11,6 +11,36 @@ reject() {
         exit 1
     fi
 }
+lock_inode() {
+    ls -di quickpack.lock | awk '{print $1}'
+}
+# Every reader of quickpack.lock must fail closed with its own distinct
+# diagnostic instead of falling back to an empty lock or "unlocked".
+reject_reader() {
+    fragment=$1
+    for cmd in licenses notices list verify scan; do
+        reject "$qpk" "$cmd"
+        grep -Fq "qpk $cmd: $fragment" log
+        if grep -Eq '0 locked package\(s\)|, unlocked' log; then
+            echo "reader $cmd fell back to an empty lock after a bad lock" >&2
+            exit 1
+        fi
+    done
+    reject "$qpk" publish --dry-run "$work/publish"
+    grep -Fq "qpk publish: $fragment" log
+    if grep -Fq '0 locked dep(s)' log; then
+        echo "publish fell back to an empty lock after a bad lock" >&2
+        exit 1
+    fi
+}
+mkdir "$work/publish"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/publish/LICENSE"
+cat > "$work/publish/quickpack.yaml" <<'YAML'
+package:
+  name: publisher
+  version: 0.1.0
+  license: MIT
+YAML
 for dir in a b; do
     mkdir "$work/$dir"
     cd "$work/$dir"
@@ -27,9 +57,14 @@ libs:
 YAML
     reject "$qpk" install --offline
     test ! -e quickpack.lock
+    reject "$qpk" verify
+    grep -Fq "qpk verify: 'quickpack.lock' not found (run \`qpk install\` first)" log
+    "$qpk" list >log 2>&1
+    grep -Fq ', unlocked' log
     printf 'version: 1\npackages: {}\n' > quickpack.lock
     reject "$qpk" install --frozen
-    "$qpk" install
+    reject "$qpk" install
+    "$qpk" lock
     cp quickpack.lock original
     "$qpk" tree > tree
     grep -Fq '[local snapshot]' tree
@@ -41,12 +76,17 @@ YAML
         done
         reject "$qpk" install --frozen
         grep -q 'cannot read quickpack.lock' log
+        inode=$(lock_inode)
+        reject_reader 'cannot read quickpack.lock (unreadable: '
+        test "$(lock_inode)" = "$inode"
         chmod 600 quickpack.lock
         cmp original quickpack.lock
     fi
     mv quickpack.lock saved
     mkdir quickpack.lock
     reject "$qpk" install
+    test -d quickpack.lock
+    reject_reader 'cannot read quickpack.lock (is a directory'
     test -d quickpack.lock
     rmdir quickpack.lock
     mv saved quickpack.lock
@@ -90,9 +130,20 @@ YAML
     reject "$qpk" install --frozen
     test "$(cat .quickpack/libs/fixture/data)" = tampered
     cmp original quickpack.lock
-    echo 'version: 99' > quickpack.lock
+    printf 'version: 99\npackages: {}\n' > quickpack.lock
     reject "$qpk" install
     grep '^version: 99$' quickpack.lock
+    cp quickpack.lock version99
+    inode=$(lock_inode)
+    reject_reader 'malformed quickpack.lock (InvalidLockfile)'
+    test "$(lock_inode)" = "$inode"
+    cmp version99 quickpack.lock
+    printf 'version: 2\nresolution: "truncated\n' > quickpack.lock
+    reject "$qpk" install
+    inode=$(lock_inode)
+    reject_reader 'malformed quickpack.lock (UnterminatedString)'
+    test "$(lock_inode)" = "$inode"
+    grep -Fx 'resolution: "truncated' quickpack.lock
 done
 cmp "$work/a/original" "$work/b/original"
 
@@ -357,3 +408,81 @@ mv .qpk-history old-history
 test quickpack.lock -ef lock-inode
 cmp legacy.lock quickpack.lock
 "$qpk" verify
+
+# R22: empty or missing lock must fail `qpk verify`, and `--device`/`--endpoint` must be enforced.
+mkdir "$work/verify_gates"
+cd "$work/verify_gates"
+reject "$qpk" verify
+printf 'version: 2\nresolution: null\npackages: {}\n' > quickpack.lock
+reject "$qpk" verify
+if grep -Fq "all 0 package(s) verified" log; then
+    echo "empty lockfile reported 0 packages verified" >&2
+    exit 1
+fi
+reject "$qpk" verify --device m5
+if grep -Fq "all 0 package(s) verified" log; then
+    echo "empty lockfile with --device reported 0 packages verified" >&2
+    exit 1
+fi
+
+mkdir upstream
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+echo payload > upstream/data
+cat > quickpack.yaml <<'YAML'
+package:
+  name: vgate
+  version: 0.1.0
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+rm quickpack.lock
+"$qpk" install --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device dev-a
+reject "$qpk" verify --endpoint cpu --device dev-b
+grep -q ResolutionDrift log
+
+# R23: nested .git, planted symlink, and mode change inside installed package fail verify and frozen preflight.
+mkdir -p .quickpack/libs/fixture/vendor/.git/hooks
+printf '#!/bin/sh\necho tampered\n' > .quickpack/libs/fixture/vendor/.git/hooks/post-checkout
+reject "$qpk" verify
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+rm -rf .quickpack/libs/fixture/vendor
+"$qpk" verify --endpoint cpu --device dev-a
+
+mkdir -p .quickpack/libs/fixture/lib
+ln -s /tmp/evil.dylib .quickpack/libs/fixture/lib/libx.dylib
+reject "$qpk" verify
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+rm -rf .quickpack/libs/fixture/lib
+"$qpk" verify --endpoint cpu --device dev-a
+
+chmod +x .quickpack/libs/fixture/data
+reject "$qpk" verify
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+chmod -x .quickpack/libs/fixture/data
+"$qpk" verify --endpoint cpu --device dev-a
+
+# R23: versioned digest algorithm — unknown algorithm and legacy bare v1 digest fail closed.
+cp quickpack.lock valid.lock
+sed 's/sha256-tree-v2:/sha256-tree-v9:/g' valid.lock > quickpack.lock
+reject "$qpk" verify
+grep -q UnsupportedDigestAlgorithm log
+grep -Fq 'rm quickpack.lock && qpk lock' log
+rm quickpack.lock && "$qpk" lock --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device dev-a
+sed 's/sha256-tree-v2://g' valid.lock > quickpack.lock
+reject "$qpk" verify
+grep -q LegacyDigest log
+grep -q 'qpk lock' log
+cp valid.lock quickpack.lock
+"$qpk" verify --endpoint cpu --device dev-a
+
+# P11: resolving commands refuse --allow-builds; inline moving-ref shorthand on install fails closed.
+reject "$qpk" lock --allow-builds --endpoint cpu --device dev-a
+reject "$qpk" update --allow-builds --endpoint cpu --device dev-a
+reject "$qpk" add github:fixture/moving@main --allow-builds
+reject "$qpk" install github:fixture/moving@main --endpoint cpu --device dev-a
+grep -q UnpinnedDependency log
+"$qpk" verify --endpoint cpu --device dev-a

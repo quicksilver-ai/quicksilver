@@ -23,6 +23,7 @@ const Allocator = std.mem.Allocator;
 
 const c_sys = struct {
     extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
+    extern "c" fn readlink(path: [*:0]const u8, buf: [*]u8, bufsiz: usize) isize;
     extern "c" fn free(ptr: ?*anyopaque) void;
     extern "c" fn getpid() c_int;
     extern "c" fn rmdir(path: [*:0]const u8) c_int;
@@ -46,6 +47,11 @@ pub const FetchError = error{
     PatchFailed,
     CommandFailed,
     HashMismatch,
+    UnpinnedDependency,
+    UnpinnedLockEntry,
+    LegacyDigest,
+    UnsupportedDigestAlgorithm,
+    InvalidLockfile,
     UnsupportedArchive,
     UnsupportedEndpoint,
     ArchiveTooLarge,
@@ -59,6 +65,12 @@ pub const InstallOptions = struct {
     pinned_lock: ?*const manifest.LockEntry = null,
     /// When true (`qpk update`), ignores `pinned_lock` and re-resolves the highest satisfying SemVer tag.
     allow_update: bool = false,
+    /// When true (`qpk lock`, `qpk update`, `qpk add`), branches/tags/SemVer ranges may be resolved
+    /// once into immutable commit SHAs + `sha256-tree-v2` digests in `quickpack.lock`.
+    /// Direct fetches and `qpk install` default to `false` (require immutable pins or a valid lock).
+    allow_resolution: bool = false,
+    /// Base URL for Hugging Face API/file fetches (overrideable only by unit tests for loopback fixtures).
+    hf_api_base: []const u8 = "https://huggingface.co",
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
     store_root: []const u8 = manifest.STORE_DIR,
     /// Preferences for fresh resolutions only. Compatible pins still win.
@@ -117,67 +129,191 @@ pub fn sha256File(allocator: Allocator, path: []const u8) FetchError![64]u8 {
     return formatHex32(digest);
 }
 
-/// Computes a deterministic SHA-256 tree digest over either a single file or a directory
-/// (sorted relative paths + file SHA-256s, skipping `.git` and symlinks).
-pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
+const TreeEntryKind = enum { reg, symlink, dir };
 
-    const dir_opt = std.c.opendir(path_z.ptr);
-    if (dir_opt == null) {
-        return sha256File(allocator, path);
-    }
-    _ = std.c.closedir(dir_opt.?);
+const TreeEntry = struct {
+    rel: []u8,
+    kind: TreeEntryKind,
+    mode: u32,
+};
 
-    var files: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (files.items) |f| allocator.free(f);
-        files.deinit(allocator);
+fn lstatModeZ(path_z: [*:0]const u8) ?u32 {
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            std.posix.AT.FDCWD,
+            path_z,
+            std.os.linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true, .MODE = true },
+            &stx,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        return @as(u32, stx.mode);
+    } else {
+        var st: std.c.Stat = undefined;
+        const rc = std.c.fstatat(std.posix.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW);
+        if (std.posix.errno(rc) != .SUCCESS) return null;
+        return @as(u32, @intCast(st.mode));
     }
-    try collectFilesRec(allocator, path, "", &files, 0);
-    std.mem.sort([]u8, files.items, {}, struct {
-        fn lessThan(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
+}
+
+fn readlinkAllocZ(allocator: Allocator, path_z: [*:0]const u8) FetchError![]u8 {
+    var buf: [4096]u8 = undefined;
+    const n = c_sys.readlink(path_z, &buf, buf.len);
+    if (n < 0) return FetchError.IoFailed;
+    const len: usize = @intCast(n);
+    if (len >= buf.len) return FetchError.PathEscape;
+    return try allocator.dupe(u8, buf[0..len]);
+}
+
+fn sha256RegularFileNoFollowZ(path_z: [*:0]const u8) FetchError![64]u8 {
+    const fd = std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        path_z,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    ) catch return FetchError.IoFailed;
+    defer _ = std.c.close(fd);
 
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    for (files.items) |rel| {
-        const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ path, rel });
-        defer allocator.free(full);
-        const fh = try sha256File(allocator, full);
-        h.update(rel);
-        h.update(&[_]u8{0});
-        h.update(&fh);
-        h.update(&[_]u8{'\n'});
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(fd, &buf) catch return FetchError.IoFailed;
+        if (n == 0) break;
+        h.update(buf[0..n]);
     }
     var digest: [32]u8 = undefined;
     h.final(&digest);
     return formatHex32(digest);
 }
 
-fn collectFilesRec(
+pub var test_fail_readdir: bool = false;
+
+pub fn readDirEntry(dir: *std.c.DIR) FetchError!?*std.c.dirent {
+    const err_ptr = std.c._errno();
+    if (builtin.is_test and test_fail_readdir) {
+        err_ptr.* = @intFromEnum(std.c.E.IO);
+        return FetchError.IoFailed;
+    }
+    err_ptr.* = 0;
+    const ent = std.c.readdir(dir);
+    if (ent == null and err_ptr.* != 0) return FetchError.IoFailed;
+    return ent;
+}
+
+/// Computes a deterministic fail-closed SHA-256 tree digest over a file, symlink,
+/// or directory. Covers all regular files and directories (with POSIX permission
+/// bits), symlinks (target bytes, never followed), nested `.git`, and fails closed
+/// on unreadable files/dirs, `readdir` errors, depth > 64, or special files.
+pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+
+    const root_mode = lstatModeZ(path_z.ptr) orelse return FetchError.IoFailed;
+    const root_type = root_mode & std.c.S.IFMT;
+    if (root_type == std.c.S.IFREG) {
+        return sha256RegularFileNoFollowZ(path_z.ptr);
+    }
+    if (root_type == std.c.S.IFLNK) {
+        const target = try readlinkAllocZ(allocator, path_z.ptr);
+        defer allocator.free(target);
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("L\x00");
+        h.update(target);
+        h.update("\n");
+        var digest: [32]u8 = undefined;
+        h.final(&digest);
+        return formatHex32(digest);
+    }
+    if (root_type != std.c.S.IFDIR) return FetchError.PathEscape;
+
+    var entries: std.ArrayListUnmanaged(TreeEntry) = .empty;
+    defer {
+        for (entries.items) |e| allocator.free(e.rel);
+        entries.deinit(allocator);
+    }
+    try collectTreeEntriesRec(allocator, path, "", &entries, 0);
+    std.mem.sort(TreeEntry, entries.items, {}, struct {
+        fn lessThan(_: void, a: TreeEntry, b: TreeEntry) bool {
+            return std.mem.lessThan(u8, a.rel, b.rel);
+        }
+    }.lessThan);
+
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    for (entries.items) |entry| {
+        const full_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ path, entry.rel }, 0);
+        defer allocator.free(full_z);
+        switch (entry.kind) {
+            .reg => {
+                const fh = try sha256RegularFileNoFollowZ(full_z.ptr);
+                // Preserve owner/group/other/exec/world-write/special mode bits while
+                // remaining portable across umask 0022 and 0002 (group-write bit 0o020).
+                const norm_mode: u32 = entry.mode & 0o7757;
+                var mbuf: [16]u8 = undefined;
+                const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
+                h.update("F\x00");
+                h.update(entry.rel);
+                h.update("\x00");
+                h.update(mstr);
+                h.update("\x00");
+                h.update(&fh);
+                h.update("\n");
+            },
+            .symlink => {
+                const target = try readlinkAllocZ(allocator, full_z.ptr);
+                defer allocator.free(target);
+                h.update("L\x00");
+                h.update(entry.rel);
+                h.update("\x00");
+                h.update(target);
+                h.update("\n");
+            },
+            .dir => {
+                const norm_mode: u32 = entry.mode & 0o7757;
+                var mbuf: [16]u8 = undefined;
+                const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
+                h.update("D\x00");
+                h.update(entry.rel);
+                h.update("\x00");
+                h.update(mstr);
+                h.update("\n");
+            },
+        }
+    }
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return formatHex32(digest);
+}
+
+fn collectTreeEntriesRec(
     allocator: Allocator,
     root: []const u8,
     rel_prefix: []const u8,
-    out: *std.ArrayListUnmanaged([]u8),
+    out: *std.ArrayListUnmanaged(TreeEntry),
     depth: usize,
-) !void {
-    if (depth > 64) return;
+) FetchError!void {
+    if (depth > 64) return FetchError.PathEscape;
     const full_dir = if (rel_prefix.len == 0)
         try allocator.dupeSentinel(u8, root, 0)
     else
         try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, rel_prefix }, 0);
     defer allocator.free(full_dir);
 
-    const dir = std.c.opendir(full_dir.ptr) orelse return;
+    const dir_fd = std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        full_dir.ptr,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    ) catch return FetchError.IoFailed;
+    const dir = std.c.fdopendir(dir_fd) orelse {
+        _ = std.c.close(dir_fd);
+        return FetchError.IoFailed;
+    };
     defer _ = std.c.closedir(dir);
 
-    while (std.c.readdir(dir)) |ent| {
-        // Skip symlinks to prevent directory-cycle infinite recursion.
-        if (ent.type == std.c.DT.LNK) continue;
+    while (try readDirEntry(dir)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".git")) continue;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         const child_rel = if (rel_prefix.len == 0)
             try allocator.dupe(u8, name)
         else
@@ -188,15 +324,68 @@ fn collectFilesRec(
         const child_full = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, child_rel }, 0);
         defer allocator.free(child_full);
 
-        if (ent.type == std.c.DT.DIR) {
-            try collectFilesRec(allocator, root, child_rel, out, depth + 1);
-        } else if (ent.type == std.c.DT.REG) {
-            try out.append(allocator, child_rel);
+        const mode = lstatModeZ(child_full.ptr) orelse return FetchError.IoFailed;
+        const ftype = mode & std.c.S.IFMT;
+        if (ftype == std.c.S.IFDIR) {
+            try out.append(allocator, .{ .rel = child_rel, .kind = .dir, .mode = mode & 0o7777 });
             transferred = true;
-        } else if (std.c.opendir(child_full.ptr)) |sub| {
-            _ = std.c.closedir(sub);
-            try collectFilesRec(allocator, root, child_rel, out, depth + 1);
+            try collectTreeEntriesRec(allocator, root, child_rel, out, depth + 1);
+        } else if (ftype == std.c.S.IFREG) {
+            try out.append(allocator, .{ .rel = child_rel, .kind = .reg, .mode = mode & 0o7777 });
+            transferred = true;
+        } else if (ftype == std.c.S.IFLNK) {
+            try out.append(allocator, .{ .rel = child_rel, .kind = .symlink, .mode = 0 });
+            transferred = true;
         } else {
+            return FetchError.PathEscape;
+        }
+    }
+}
+
+fn collectFilesRec(
+    allocator: Allocator,
+    root: []const u8,
+    rel_prefix: []const u8,
+    out: *std.ArrayListUnmanaged([]u8),
+    depth: usize,
+) FetchError!void {
+    if (depth > 64) return FetchError.PathEscape;
+    const full_dir = if (rel_prefix.len == 0)
+        try allocator.dupeSentinel(u8, root, 0)
+    else
+        try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, rel_prefix }, 0);
+    defer allocator.free(full_dir);
+
+    const dir_fd = std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        full_dir.ptr,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    ) catch return FetchError.IoFailed;
+    const dir = std.c.fdopendir(dir_fd) orelse {
+        _ = std.c.close(dir_fd);
+        return FetchError.IoFailed;
+    };
+    defer _ = std.c.closedir(dir);
+
+    while (try readDirEntry(dir)) |ent| {
+        const name = std.mem.sliceTo(&ent.name, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        const child_rel = if (rel_prefix.len == 0)
+            try allocator.dupe(u8, name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, name });
+        var transferred = false;
+        defer if (!transferred) allocator.free(child_rel);
+
+        const child_full = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, child_rel }, 0);
+        defer allocator.free(child_full);
+
+        const ftype = lstatFileTypeZ(child_full.ptr) orelse return FetchError.IoFailed;
+        if (ftype == std.c.S.IFLNK) continue;
+        if (ftype == std.c.S.IFDIR) {
+            try collectFilesRec(allocator, root, child_rel, out, depth + 1);
+        } else if (ftype == std.c.S.IFREG) {
             try out.append(allocator, child_rel);
             transferred = true;
         }
@@ -489,9 +678,11 @@ pub fn extractSubdirClean(
     try runCmd(io, &.{ "cp", "-R", "-P", "--", src_sub, install_rel }, .inherit);
 
     // Never leave any nested `.git` directory inside an extracted subdir install.
-    const nested_git = try std.fmt.allocPrint(allocator, "{s}/.git", .{install_rel});
+    const nested_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
     defer allocator.free(nested_git);
-    cwd.deleteTree(io, nested_git) catch {};
+    if (lstatModeZ(nested_git.ptr) != null) {
+        cwd.deleteTree(io, nested_git) catch return FetchError.IoFailed;
+    }
 
     // Always preserve monorepo root `LICENSE` & `NOTICE` attribution files when not shipped in subdir.
     license.preserveMonorepoAttribution(allocator, io, staging_root, install_rel) catch return FetchError.IoFailed;
@@ -708,9 +899,8 @@ fn canHonorPinnedLock(
 ) bool {
     if (lock.source != dep.source) return false;
     if (!optStrEql(lock.subdir, dep.subdir)) return false;
+    _ = manifest.validateLockedPin(lock) catch return false;
     const commit = lock.commit orelse return false;
-    if (commit.len != 40 and commit.len != 64) return false;
-    for (commit) |c| if (!std.ascii.isHex(c)) return false;
     const expected = std.fmt.allocPrint(allocator, "git+{s}{s}{s}@{s}", .{
         git_url, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
     }) catch return false;
@@ -721,6 +911,26 @@ fn canHonorPinnedLock(
     if (lock.git_ref != null) return false;
     const locked_ver = lock.version orelse return false;
     return semver.satisfies(allocator, locked_ver, ver_range) catch false;
+}
+
+fn canHonorPinnedHfLock(
+    allocator: Allocator,
+    dep: *const manifest.DepSpec,
+    repo: []const u8,
+    lock: *const manifest.LockEntry,
+) bool {
+    if (lock.source != .hf) return false;
+    if (!optStrEql(lock.subdir, dep.subdir)) return false;
+    _ = manifest.validateLockedPin(lock) catch return false;
+    const commit = lock.commit orelse return false;
+    const expected = std.fmt.allocPrint(allocator, "hf://{s}{s}{s}@{s}", .{
+        repo, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
+    }) catch return false;
+    defer allocator.free(expected);
+    if (!std.mem.eql(u8, lock.resolved, expected)) return false;
+    const want_ref = dep.rev orelse "main";
+    if (std.ascii.eqlIgnoreCase(commit, want_ref)) return true;
+    return std.mem.eql(u8, lock.git_ref orelse return false, want_ref);
 }
 
 pub fn cloneAndCheckoutGit(
@@ -828,6 +1038,14 @@ fn cloneAndCheckoutGitInStaging(
     const commit_dup = try allocator.dupe(u8, sha_trim);
     errdefer allocator.free(commit_dup);
 
+    // Strip checkout `.git` metadata so installed packages are deterministic and
+    // cannot retain hooks or config; any `.git` added later breaks `sha256Path`.
+    const top_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
+    defer allocator.free(top_git);
+    if (lstatModeZ(top_git.ptr) != null) {
+        cwd.deleteTree(io, top_git) catch return FetchError.IoFailed;
+    }
+
     try runParanoidScan(allocator, install_rel, dep_name);
     return .{ .commit_sha = commit_dup, .pre_digest = null };
 }
@@ -889,6 +1107,69 @@ pub fn installDep(
 /// Installs one dependency into `<store_root>/<kind>/<name>` with optional lockfile pinning / update controls.
 /// Enforces path/argument safety, containment + paranoid security scan, and verifies `dep.sha256`
 /// BEFORE executing any build command or wiring plugins.
+/// Single owner for direct (unlocked) dependency pin enforcement (R24).
+/// A dependency is pinned ONLY by an immutable identifier:
+/// - `.github`, `.git`, `.hf`: full commit SHA (40 or 64 hex) in `rev` (no missing rev, branch, tag, or SemVer range).
+///   Branches, tags, and SemVer ranges are resolution inputs only (`qpk lock`).
+/// - `.url`: 64-hex publisher SHA-256 in `sha256`.
+/// - `.path`: local path dependency.
+pub fn requireContentPin(dep: *const manifest.DepSpec) FetchError!void {
+    switch (dep.source) {
+        .path => return,
+        .url => {
+            const expected = dep.sha256 orelse "";
+            if (!manifest.validDigest(expected)) {
+                std.debug.print("qpk: direct download '{s}' requires a 64-digit publisher SHA-256 via --sha256 or #sha256=\n", .{dep.name});
+                return FetchError.HashMismatch;
+            }
+        },
+        .hf => {
+            if (dep.sha256) |s| {
+                if (!manifest.validContentPin(s)) {
+                    std.debug.print("qpk: Hugging Face dependency '{s}' has invalid sha256 '{s}' (expected 64-digit SHA-256)\n", .{ dep.name, s });
+                    return FetchError.HashMismatch;
+                }
+            }
+            if (dep.rev) |r| {
+                if (manifest.isFullCommitSha(r)) return;
+                std.debug.print("qpk: Hugging Face dependency '{s}' uses moving ref '{s}'; pin a full commit SHA or run `qpk lock`\n", .{ dep.name, r });
+                return FetchError.UnpinnedDependency;
+            }
+            std.debug.print("qpk: Hugging Face dependency '{s}' has no commit SHA pin; pin a full commit SHA or run `qpk lock`\n", .{dep.name});
+            return FetchError.UnpinnedDependency;
+        },
+        .github, .git => {
+            if (dep.sha256) |s| {
+                if (!manifest.validContentPin(s)) {
+                    std.debug.print("qpk: git dependency '{s}' has invalid sha256 '{s}' (expected 64-digit SHA-256)\n", .{ dep.name, s });
+                    return FetchError.HashMismatch;
+                }
+            }
+            if (dep.version) |vr| {
+                std.debug.print("qpk: dependency '{s}' uses SemVer range '{s}' without a lock pin; run `qpk lock` first\n", .{ dep.name, vr });
+                return FetchError.UnpinnedDependency;
+            }
+            if (dep.rev) |r| {
+                if (manifest.isFullCommitSha(r)) return;
+                std.debug.print("qpk: dependency '{s}' uses moving ref '{s}' without a lock pin; pin a full commit SHA or run `qpk lock`\n", .{ dep.name, r });
+                return FetchError.UnpinnedDependency;
+            }
+            std.debug.print("qpk: dependency '{s}' has no commit SHA pin; pin a full commit SHA or run `qpk lock`\n", .{dep.name});
+            return FetchError.UnpinnedDependency;
+        },
+    }
+}
+
+fn validateOptionalSha256Pin(dep: *const manifest.DepSpec) FetchError!void {
+    if (dep.source == .url) return requireContentPin(dep);
+    if (dep.sha256) |s| {
+        if (!manifest.validContentPin(s)) {
+            std.debug.print("qpk: dependency '{s}' has invalid sha256 '{s}' (expected 64-digit SHA-256)\n", .{ dep.name, s });
+            return FetchError.HashMismatch;
+        }
+    }
+}
+
 pub fn installDepWithOptions(
     allocator: Allocator,
     io: std.Io,
@@ -911,6 +1192,16 @@ pub fn installDepWithOptions(
             }
         }
     }
+    try validateOptionalSha256Pin(dep);
+    // In non-resolution mode (install, build, frozen replay), an existing locked entry MUST
+    // satisfy the single lock-pin owner (full commit SHA + sha256-tree-v2). Never fall back
+    // to a manifest ref like `rev: main` after lock time.
+    if (!options.allow_update and !options.allow_resolution) {
+        if (options.pinned_lock) |pin| {
+            _ = try manifest.validateLockedPin(pin);
+        }
+    }
+
     const cwd = std.Io.Dir.cwd();
     const store_root = std.mem.trimEnd(u8, options.store_root, "/");
     if (store_root.len == 0) return FetchError.IoFailed;
@@ -990,11 +1281,7 @@ pub fn installDepWithOptions(
             }
         },
         .url => {
-            const expected = dep.sha256 orelse "";
-            if (!manifest.validDigest(expected)) {
-                std.debug.print("qpk: direct download '{s}' requires a 64-digit publisher SHA-256 via --sha256 or #sha256=\n", .{dep.name});
-                return FetchError.HashMismatch;
-            }
+            const expected = dep.sha256.?;
             const url = dep.url orelse return FetchError.MissingSourceField;
             if (!(std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) or !manifest.isSafeGitUrl(url)) {
                 return FetchError.MissingSourceField;
@@ -1035,9 +1322,10 @@ pub fn installDepWithOptions(
             var target_ref_owned: ?[]u8 = null;
             defer if (target_ref_owned) |tr| allocator.free(tr);
             var target_ref: []const u8 = dep.rev orelse "HEAD";
+            var honored_pin = false;
 
             if (dep.version) |ver_range| {
-                // Honor pinned lockfile on `qpk install` when still satisfying the manifest range
+                // Honor pinned lockfile when still satisfying the manifest range
                 // (and no extra diamond intersection constraints are requested), unless `allow_update` (`qpk update`).
                 if (!options.allow_update and options.extra_version_ranges.len == 0 and options.pinned_lock != null and
                     canHonorPinnedLock(allocator, dep, git_url, options.pinned_lock.?))
@@ -1045,12 +1333,16 @@ pub fn installDepWithOptions(
                     const pin = options.pinned_lock.?;
                     target_ref = pin.commit.?;
                     resolved_version = try allocator.dupe(u8, pin.version.?);
+                    honored_pin = true;
                     std.debug.print("qpk: using locked {s}@{s} ({s})\n", .{
                         dep.name,
                         pin.version.?,
                         pin.commit.?[0..@min(pin.commit.?.len, 12)],
                     });
                 } else {
+                    if (options.expected_fingerprint != null or !options.allow_resolution) {
+                        try requireContentPin(dep);
+                    }
                     var scope_buf: [2][]const u8 = undefined;
                     var scope_len: usize = 0;
                     scope_buf[scope_len] = dep.name;
@@ -1107,8 +1399,14 @@ pub fn installDepWithOptions(
 
             if (dep.version == null and !options.allow_update) {
                 if (options.pinned_lock) |pin| {
-                    if (canHonorPinnedLock(allocator, dep, git_url, pin)) target_ref = pin.commit.?;
+                    if (canHonorPinnedLock(allocator, dep, git_url, pin)) {
+                        target_ref = pin.commit.?;
+                        honored_pin = true;
+                    }
                 }
+            }
+            if (!honored_pin and (options.expected_fingerprint != null or !options.allow_resolution)) {
+                try requireContentPin(dep);
             }
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
 
@@ -1137,26 +1435,68 @@ pub fn installDepWithOptions(
         },
         .hf => {
             const repo = dep.repo orelse return FetchError.MissingSourceField;
-            const rev = dep.rev orelse "main";
-            if (!manifest.isSafeRelPath(repo) or rev.len == 0 or rev[0] == '-' or std.mem.indexOfAny(u8, rev, "?# \t\r\n") != null) {
+            const requested_rev = dep.rev orelse "main";
+            if (!manifest.isSafeRelPath(repo) or requested_rev.len == 0 or requested_rev[0] == '-' or std.mem.indexOfAny(u8, requested_rev, "?# \t\r\n") != null) {
                 return FetchError.MissingSourceField;
             }
+            const hf_base = std.mem.trimEnd(u8, options.hf_api_base, "/");
+            var hf_rev_owned: ?[]u8 = null;
+            defer if (hf_rev_owned) |r| allocator.free(r);
+            var rev: []const u8 = requested_rev;
+            var honored_pin = false;
+            if (!options.allow_update) {
+                if (options.pinned_lock) |pin| {
+                    if (canHonorPinnedHfLock(allocator, dep, repo, pin)) {
+                        rev = pin.commit.?;
+                        honored_pin = true;
+                    }
+                }
+            }
+            if (!honored_pin and (options.expected_fingerprint != null or !options.allow_resolution)) {
+                try requireContentPin(dep);
+            }
+
+            var auth_hdr: ?[]u8 = null;
+            defer if (auth_hdr) |h| allocator.free(h);
+            if (std.c.getenv("HF_TOKEN")) |tok| {
+                auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
+            }
+
+            const is_loopback_hf = std.mem.startsWith(u8, hf_base, "http://127.0.0.1:");
+
+            // In resolution mode (`qpk lock`), resolve a moving ref once to its 40-hex commit SHA.
+            if (!manifest.isFullCommitSha(rev)) {
+                const rev_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/revision/{s}", .{ hf_base, repo, rev });
+                defer allocator.free(rev_url);
+                var rev_args: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer rev_args.deinit(allocator);
+                try rev_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
+                if (is_loopback_hf) try rev_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
+                if (auth_hdr) |ah| try rev_args.appendSlice(allocator, &.{ "-H", ah });
+                try rev_args.appendSlice(allocator, &.{ "--", rev_url });
+                const rev_json = try runCmdCapture(allocator, io, rev_args.items);
+                defer allocator.free(rev_json);
+                var rev_parsed = std.json.parseFromSlice(std.json.Value, allocator, rev_json, .{}) catch return FetchError.IoFailed;
+                defer rev_parsed.deinit();
+                if (rev_parsed.value != .object) return FetchError.UnpinnedDependency;
+                const sha_val = rev_parsed.value.object.get("sha") orelse return FetchError.UnpinnedDependency;
+                if (sha_val != .string or !manifest.isFullCommitSha(sha_val.string)) return FetchError.UnpinnedDependency;
+                hf_rev_owned = try allocator.dupe(u8, sha_val.string);
+                rev = hf_rev_owned.?;
+            }
+
             cwd.deleteTree(io, install_rel) catch {};
             cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
 
-            // Query Hugging Face recursive tree API for the file list at `rev`.
-            const api_url = try std.fmt.allocPrint(allocator, "https://huggingface.co/api/models/{s}/tree/{s}?recursive=true", .{ repo, rev });
+            // Query Hugging Face recursive tree API for the file list at the immutable commit `rev`.
+            const api_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
             defer allocator.free(api_url);
 
             var curl_args: std.ArrayListUnmanaged([]const u8) = .empty;
             defer curl_args.deinit(allocator);
             try curl_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
-            var auth_hdr: ?[]u8 = null;
-            defer if (auth_hdr) |h| allocator.free(h);
-            if (std.c.getenv("HF_TOKEN")) |tok| {
-                auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
-                try curl_args.appendSlice(allocator, &.{ "-H", auth_hdr.? });
-            }
+            if (is_loopback_hf) try curl_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
+            if (auth_hdr) |ah| try curl_args.appendSlice(allocator, &.{ "-H", ah });
             try curl_args.appendSlice(allocator, &.{ "--", api_url });
 
             const tree_json = try runCmdCapture(allocator, io, curl_args.items);
@@ -1192,7 +1532,7 @@ pub fn installDepWithOptions(
                 if (!matchesAnyPattern(dep.files.items, rel_dest)) continue;
                 matched_files += 1;
 
-                const dl_url = try std.fmt.allocPrint(allocator, "https://huggingface.co/{s}/resolve/{s}/{s}", .{ repo, rev, fpath });
+                const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, fpath });
                 defer allocator.free(dl_url);
                 const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel_dest });
                 defer allocator.free(out_path);
@@ -1202,13 +1542,37 @@ pub fn installDepWithOptions(
                 var dl_args: std.ArrayListUnmanaged([]const u8) = .empty;
                 defer dl_args.deinit(allocator);
                 try dl_args.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "-o", out_path });
+                if (is_loopback_hf) try dl_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
                 if (auth_hdr) |ah| try dl_args.appendSlice(allocator, &.{ "-H", ah });
                 try dl_args.appendSlice(allocator, &.{ "--", dl_url });
                 try runCmd(io, dl_args.items, .inherit);
+
+                if (item.object.get("lfs")) |lfs_val| {
+                    if (lfs_val != .null) {
+                        if (lfs_val != .object) {
+                            std.debug.print("qpk: Hugging Face LFS metadata malformed for '{s}' ({s})\n", .{ dep.name, rel_dest });
+                            return FetchError.HashMismatch;
+                        }
+                        const oid_val = lfs_val.object.get("oid") orelse {
+                            std.debug.print("qpk: Hugging Face LFS entry missing oid for '{s}' ({s})\n", .{ dep.name, rel_dest });
+                            return FetchError.HashMismatch;
+                        };
+                        if (oid_val != .string or !manifest.validDigest(oid_val.string)) {
+                            std.debug.print("qpk: Hugging Face LFS entry has invalid oid for '{s}' ({s})\n", .{ dep.name, rel_dest });
+                            return FetchError.HashMismatch;
+                        }
+                        const got_file = try sha256File(allocator, out_path);
+                        if (!std.ascii.eqlIgnoreCase(oid_val.string, &got_file)) {
+                            std.debug.print("qpk: Hugging Face LFS SHA-256 mismatch for '{s}' ({s}): expected {s}, got {s}\n", .{ dep.name, rel_dest, oid_val.string, got_file });
+                            return FetchError.HashMismatch;
+                        }
+                    }
+                }
             }
-            if (dep.subdir != null and matched_files == 0) {
-                return FetchError.SubdirNotFound;
+            if (matched_files == 0) {
+                return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
             }
+            resolved_commit = try allocator.dupe(u8, rev);
             if (dep.subdir) |sd| {
                 try runParanoidScan(allocator, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "hf://{s}//{s}@{s}", .{ repo, sd, rev });
@@ -1227,11 +1591,15 @@ pub fn installDepWithOptions(
     // URL downloads have already been checked against their raw bytes.
     const pre_digest = computed_pre_digest orelse try sha256Path(allocator, install_rel);
     if (dep.sha256) |expected| {
-        var matched = dep.source == .url or std.ascii.eqlIgnoreCase(expected, &pre_digest);
+        const expected_hex = if (std.mem.startsWith(u8, expected, manifest.TREE_DIGEST_PREFIX))
+            expected[manifest.TREE_DIGEST_PREFIX.len..]
+        else
+            expected;
+        var matched = dep.source == .url or std.ascii.eqlIgnoreCase(expected_hex, &pre_digest);
         if (!matched) {
             if (url_dest_file) |df| {
                 const file_digest = try sha256File(allocator, df);
-                if (std.ascii.eqlIgnoreCase(expected, &file_digest)) matched = true;
+                if (std.ascii.eqlIgnoreCase(expected_hex, &file_digest)) matched = true;
             }
         }
         if (!matched) {
@@ -1444,9 +1812,9 @@ pub fn installDepWithOptions(
 
     // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`, including post-patch files!).
     const final_digest = if (ran_build) try sha256Path(allocator, install_rel) else prepared;
-    const source_sha = try allocator.dupe(u8, &pre_digest);
+    const source_sha = try manifest.formatTreeDigestV2(allocator, &pre_digest);
     errdefer allocator.free(source_sha);
-    const prepared_sha = try allocator.dupe(u8, &prepared);
+    const prepared_sha = try manifest.formatTreeDigestV2(allocator, &prepared);
     errdefer allocator.free(prepared_sha);
     const name_dup = try allocator.dupe(u8, options.store_name orelse dep.name);
     errdefer allocator.free(name_dup);
@@ -1454,7 +1822,7 @@ pub fn installDepWithOptions(
     errdefer if (subdir_dup) |sd| allocator.free(sd);
     const recipe_dup = if (dep.applied_recipe) |rn| try allocator.dupe(u8, rn) else null;
     errdefer if (recipe_dup) |rn| allocator.free(rn);
-    const sha_dup = try allocator.dupe(u8, &final_digest);
+    const sha_dup = try manifest.formatTreeDigestV2(allocator, &final_digest);
 
     return .{
         .name = name_dup,
@@ -1464,7 +1832,7 @@ pub fn installDepWithOptions(
         .subdir = subdir_dup,
         .version = resolved_version,
         .commit = resolved_commit,
-        .git_ref = if (resolved_commit != null and dep.version == null) try allocator.dupe(u8, dep.rev orelse "HEAD") else null,
+        .git_ref = if (resolved_commit != null and dep.version == null) try allocator.dupe(u8, dep.rev orelse if (dep.source == .hf) "main" else "HEAD") else null,
         .adapter = resolved_adapter,
         .license = resolved_license,
         .recipe = recipe_dup,
@@ -1841,6 +2209,9 @@ const GraphResolver = struct {
             .pinned_lock = pinned,
             .peer_ranges = peers.items,
             .allow_update = self.options.allow_update,
+            .allow_resolution = self.options.allow_resolution,
+            .expected_fingerprint = self.options.expected_fingerprint,
+            .hf_api_base = self.options.hf_api_base,
             .store_root = self.options.store_root,
             .run_builds = self.options.run_builds,
             .enforce_approval = self.options.enforce_approval,
@@ -1887,18 +2258,19 @@ const GraphResolver = struct {
         errdefer if (!node_transferred) node.deinit(self.allocator);
         try node.appendRequirement(self.allocator, requester_name, dep.version);
 
+        const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256)) |td| td.hex else |_| lock_ent.sha256;
         if (lock_ent.version) |ver| {
             std.debug.print("qpk: installed {s}@{s} -> {s} (sha256={s})\n", .{
                 lock_ent.name,
                 ver,
                 lock_ent.install_path,
-                lock_ent.sha256[0..@min(lock_ent.sha256.len, 16)],
+                display_hex[0..@min(display_hex.len, 16)],
             });
         } else {
             std.debug.print("qpk: installed {s} -> {s} (sha256={s})\n", .{
                 lock_ent.name,
                 lock_ent.install_path,
-                lock_ent.sha256[0..@min(lock_ent.sha256.len, 16)],
+                display_hex[0..@min(display_hex.len, 16)],
             });
         }
 
@@ -2321,6 +2693,16 @@ pub fn recover(a: Allocator, io: std.Io) !void {
     try activation.recoverTransaction(a, io, pkg_journal_cfg, @ptrCast(&alloc), verifyPackagePayload);
 }
 
+fn recoverCallback(ctx: *anyopaque, io: std.Io) anyerror!void {
+    const alloc_ptr: *const Allocator = @ptrCast(@alignCast(ctx));
+    try recover(alloc_ptr.*, io);
+}
+
+pub fn openReaderLease(a: Allocator, io: std.Io) !activation.ReaderLease {
+    var alloc = a;
+    return activation.acquireReaderLease(io, ".", history, live, @ptrCast(&alloc), recoverCallback);
+}
+
 pub fn checkpoint(comptime point: []const u8) !void {
     const root = @import("root");
     if (@hasDecl(root, "inject")) try root.inject(point);
@@ -2428,8 +2810,9 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
     }
 }
 
-fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
+pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
     for (lf.entries.items) |e| {
+        const expected_hex = try manifest.validateLockedPin(&e);
         const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ root, e.kind.storeSubdir(), e.name });
         defer a.free(path);
         if (!manifest.isSafeName(e.name)) return error.PathEscape;
@@ -2437,7 +2820,7 @@ fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile
         defer a.free(real);
         try checkNoEscapingSymlinksRec(a, path, real, 0);
         const digest = try sha256Path(a, path);
-        if (!std.ascii.eqlIgnoreCase(&digest, e.sha256)) return error.HashMismatch;
+        if (!std.ascii.eqlIgnoreCase(&digest, expected_hex)) return error.HashMismatch;
     }
 }
 
@@ -2575,7 +2958,8 @@ pub fn installTransactional(
         const slot_lock = try childPath(a, slot, "lock");
         try activation.writeFileDurable(a, io, slot_lock, bytes);
         const hash = try sha256Path(allocator, live);
-        try activation.writeFileDurable(a, io, try childPath(a, slot, "digest"), &hash);
+        const versioned_hash = try manifest.formatTreeDigestV2(a, &hash);
+        try activation.writeFileDurable(a, io, try childPath(a, slot, "digest"), versioned_hash);
         prior_lock_path = slot_lock;
     }
     try checkpoint("crash:staged");
@@ -2613,8 +2997,9 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
         lstatFileTypeZ(stage.ptr) != std.c.S.IFDIR) return error.PathEscape;
     const bytes = readSmall(a, io, try childPath(a, slot, "lock")) catch return error.NoPreviousInstallation;
     const digest = try readSmall(a, io, try childPath(a, slot, "digest"));
+    const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), id);
     const actual = try sha256Path(allocator, stage);
-    if (!std.mem.eql(u8, digest, &actual)) return error.HashMismatch;
+    if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
     const lf = try manifest.Lockfile.parseFromYaml(a, bytes);
     try verifyGeneration(allocator, stage, &lf);
     try runtimeLibraries(allocator, stage, &lf, null);

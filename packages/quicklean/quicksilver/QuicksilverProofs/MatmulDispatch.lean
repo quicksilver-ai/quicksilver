@@ -12,6 +12,7 @@
 -/
 
 import QuicksilverProofs.MlxVersion
+import QuicksilverProofs.Obligation
 
 namespace QuicksilverProofs.MatmulDispatch
 
@@ -253,20 +254,20 @@ def qsMatmulRoute (inp : Bf16MatmulInput) : MatmulRoute :=
 /-! ### Top-level Pinned Equivalence Theorems (`Mlx_v0_33_0_266a9bd01`) -/
 
 /-- Exact `gemv_wide` `k_lanes` equivalence across `2 ≤ M ≤ 15`. -/
+@[model "dispatch.matmul.gemv_wide_klanes_equiv"]
 theorem gemv_wide_klanes_equiv :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (M N : Nat), 2 ≤ M → M ≤ 15 →
+    ∀ (M N : Nat), 2 ≤ M → M ≤ 15 →
         qsGemvWideKLanes M N =
-        (if (((M + 4) / 5 == 1) || N ≤ 64) then 32 else 16)) := by
+        (if (((M + 4) / 5 == 1) || N ≤ 64) then 32 else 16) := by
   intro M N _ _
   rfl
 
 /-- Exact `splitk_nax` tile equivalence across ALL Apple Silicon SKUs (`ultra`, `maxOrPro`, `base`)
     and ALL `(M, N, K)` (fixes former Counterexample 1!). -/
+@[model "dispatch.matmul.splitk_nax_tile_equiv_all_skus"]
 theorem splitk_nax_tile_equiv_all_skus :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (dev : DeviceClass) (M N K : Nat),
-        qsSplitKNaxTile dev M N K = (mlxSplitKNaxConfig dev M N K).1) := by
+    ∀ (dev : DeviceClass) (M N K : Nat),
+        qsSplitKNaxTile dev M N K = (mlxSplitKNaxConfig dev M N K).1 := by
   intro dev M N K
   unfold qsSplitKNaxTile mlxSplitKNaxConfig
   cases dev <;> by_cases havg : (M + N) / 2 < 512 <;> by_cases hK : K ≤ 4096 <;>
@@ -274,10 +275,10 @@ theorem splitk_nax_tile_equiv_all_skus :
     simp [havg, hK, hMN, hNM]
 
 /-- Exact `splitKPartitionSize` equivalence for all `K ≥ 2` across all device classes. -/
+@[model "dispatch.matmul.splitKPartitionSize_equiv"]
 theorem splitKPartitionSize_equiv :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (dev : DeviceClass) (M N K : Nat), K ≥ 2 →
-        qsSplitKPartitionSize dev M N K = (mlxSplitKNaxConfig dev M N K).2) := by
+    ∀ (dev : DeviceClass) (M N K : Nat), K ≥ 2 →
+        qsSplitKPartitionSize dev M N K = (mlxSplitKNaxConfig dev M N K).2 := by
   intro dev M N K hK
   unfold qsSplitKPartitionSize mlxSplitKNaxConfig
   have hmax : max 1 (K / 2) = K / 2 := by omega
@@ -301,10 +302,10 @@ theorem splitKPartitionSize_equiv :
 
 /-- Exact `fused_nax` tile equivalence across ALL Apple Silicon SKUs (`ultra`, `maxOrPro`, `base`)
     and ALL `(M, N, K)` (fixes former Counterexamples 2 & 3!). -/
+@[model "dispatch.matmul.fused_nax_tile_equiv_all_skus"]
 theorem fused_nax_tile_equiv_all_skus :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (dev : DeviceClass) (M N K : Nat),
-        qsFusedNaxTile dev M N K = mlxFusedNaxTile dev M N K) := by
+    ∀ (dev : DeviceClass) (M N K : Nat),
+        qsFusedNaxTile dev M N K = mlxFusedNaxTile dev M N K := by
   intro dev M N K
   unfold qsFusedNaxTile mlxFusedNaxTile
   cases dev
@@ -313,13 +314,13 @@ theorem fused_nax_tile_equiv_all_skus :
   · rfl
 
 /-- Exact `canUseBf16GemvWideMlx` equivalence with Stock MLX `gemv_wide_config` on gen 15+. -/
+@[model "dispatch.matmul.gemv_wide_predicate_equiv"]
 theorem gemv_wide_predicate_equiv :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (inp : Bf16MatmulInput),
+    ∀ (inp : Bf16MatmulInput),
         inp.archGen ≥ 15 →
         (inp.transposeB && qsCanUseGemvWide inp.M inp.N inp.K inp.aOffsetMod8 inp.bOffsetMod8) =
           (mlxGemvWideKLanes inp).isSome ∧
-        (∀ kl, mlxGemvWideKLanes inp = some kl → kl = qsGemvWideKLanes inp.M inp.N)) := by
+        (∀ kl, mlxGemvWideKLanes inp = some kl → kl = qsGemvWideKLanes inp.M inp.N) := by
   intro inp hgen
   rcases inp with ⟨dev, archGen, supportsNax, bNdim, bUnitBatch, batchOut, M, N, K, transposeB, aOff, bOff⟩
   simp only at hgen ⊢
@@ -366,9 +367,9 @@ theorem gemv_wide_predicate_equiv :
     (`bUnitBatch = true, batchOut = 1`) AND truly batched (`bUnitBatch = false, batchOut > 1`),
     and BOTH `transposeB = true/false` and ANY `aOffsetMod8, bOffsetMod8`!
     Fixes ALL 6 former MatmulDispatch counterexamples in one theorem! -/
+@[model "dispatch.matmul.matmul_dispatch_equiv_all_skus"]
 theorem matmul_dispatch_equiv_all_skus :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (inp : Bf16MatmulInput),
+    ∀ (inp : Bf16MatmulInput),
         inp.archGen ≥ 17 →
         inp.supportsNax = true →
         inp.M ≥ 1 →
@@ -376,7 +377,7 @@ theorem matmul_dispatch_equiv_all_skus :
         inp.K ≥ 1 →
         inp.batchOut ≥ 1 →
         (inp.bUnitBatch = decide (inp.batchOut == 1)) →
-        qsMatmulRoute inp = mlxMatmulRoute inp) := by
+        qsMatmulRoute inp = mlxMatmulRoute inp := by
   intro inp hgen hnax hM hN hK hbo hbunit
   have ⟨hwide_pred, hwide_kl⟩ := gemv_wide_predicate_equiv inp (by omega)
   rcases inp with ⟨dev, archGen, supportsNax, bNdim, bUnitBatch, batchOut, M, N, K, transposeB, aOff, bOff⟩
@@ -497,9 +498,9 @@ theorem matmul_dispatch_equiv_all_skus :
 
 /-- Regression verification: ALL 6 former Wave 10 MatmulDispatch counterexamples now agree
     with Stock MLX `Mlx_v0_33_0_266a9bd01`! -/
+@[model "dispatch.matmul.matmul_wave11_all_six_former_counterexamples_fixed"]
 theorem matmul_wave11_all_six_former_counterexamples_fixed :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      -- 1. Ultra large-K split-K tile (`M=2049, N=2049, K=8192` -> `64x128x512`)
+    -- 1. Ultra large-K split-K tile (`M=2049, N=2049, K=8192` -> `64x128x512`)
       (let inp : Bf16MatmulInput :=
         { dev := .ultra, archGen := 17, supportsNax := true, bNdim := 2, bUnitBatch := true,
           batchOut := 1, M := 2049, N := 2049, K := 8192, transposeB := true,
@@ -534,7 +535,7 @@ theorem matmul_wave11_all_six_former_counterexamples_fixed :
         { dev := .ultra, archGen := 17, supportsNax := true, bNdim := 2, bUnitBatch := true,
           batchOut := 1, M := 1, N := 1, K := 2048, transposeB := true,
           aOffsetMod8 := 0, bOffsetMod8 := 0 }
-       qsMatmulRoute inp = .dotProduct ∧ qsMatmulRoute inp = mlxMatmulRoute inp)) := by
+       qsMatmulRoute inp = .dotProduct ∧ qsMatmulRoute inp = mlxMatmulRoute inp) := by
   decide
 
 end QuicksilverProofs.MatmulDispatch

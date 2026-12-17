@@ -261,6 +261,11 @@ fn ingestDeviceMap(a: Allocator, m: *const yaml.Map, out: *OwnedHostProbe, prefe
         if ((version.asInt() orelse return error.InvalidDeviceProfile) != profile_schema_version)
             return error.UnsupportedDeviceSchema;
     }
+    // Overlay-only keys cannot appear in a device profile. A file passed with `--device` is a
+    // complete target description, never an additive overlay on the host.
+    inline for (.{ "add_features", "remove_features", "add_tags", "remove_tags", "add_endpoints", "remove_endpoints" }) |key| {
+        if (m.get(key) != null) return error.InvalidDeviceProfile;
+    }
     inline for (.{ "cpu_cores", "memory_bandwidth_gbs", "shared_mem_kb", "max_threads_per_group" }) |field| {
         if (m.get(field)) |v| try observeCount(&@field(out, field), v);
     }
@@ -285,7 +290,7 @@ fn ingestDeviceMap(a: Allocator, m: *const yaml.Map, out: *OwnedHostProbe, prefe
     inline for (.{ "endpoint", "default_endpoint" }) |key| {
         if (m.get(key)) |v| try observe(a, preferred, v.asString() orelse return error.InvalidDeviceProfile);
     }
-    inline for (.{ "endpoints", "supported_endpoints", "add_endpoints" }) |key| {
+    inline for (.{ "endpoints", "supported_endpoints" }) |key| {
         if (m.get(key)) |v| {
             const start = out.endpoints.items.len;
             try parseStringListOrMapInto(a, v, &out.endpoints);
@@ -316,9 +321,7 @@ fn ingestDeviceMap(a: Allocator, m: *const yaml.Map, out: *OwnedHostProbe, prefe
         if (fv.* != .map or fv.asMap().?.get("features") == null)
             try parseStringListOrMapInto(a, fv, &out.features);
     }
-    if (m.get("add_features")) |v| try parseStringListOrMapInto(a, v, &out.features);
     if (m.get("tags")) |v| try parseStringListOrMapInto(a, v, &out.tags);
-    if (m.get("add_tags")) |v| try parseStringListOrMapInto(a, v, &out.tags);
     if (m.get("overrides")) |raw| {
         const map = raw.asMap() orelse return error.InvalidDeviceProfile;
         var it = map.entries.iterator();
@@ -471,21 +474,12 @@ pub fn detectHostProbeWithIoAlloc(
     }
     if (io_opt) |io| {
         if (explicit_device == null) {
+            // Only an explicitly named profile file is read: `qpk` never auto-loads a
+            // project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` on its own.
+            // Device profiles and their overlays are owned by `quickdevice`; reading them
+            // through a second parser here would bypass its `.project` elevation guard.
             if (getEnvOpt(env_map, "QPK_DEVICE_FILE") orelse getEnvOpt(env_map, "QUICKDEVICE_FILE")) |df| {
                 try loadDeviceProfileFile(allocator, io, df, &out, !has_explicit_ep);
-            } else if (std.Io.Dir.cwd().statFile(io, "quickdevice.yaml", .{})) |_| {
-                try loadDeviceProfileFile(allocator, io, "quickdevice.yaml", &out, !has_explicit_ep);
-            } else |err| {
-                if (err != error.FileNotFound) return err;
-                if (getEnvOpt(env_map, "HOME")) |home| {
-                    const path = try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{std.mem.trimEnd(u8, home, "/")});
-                    defer allocator.free(path);
-                    if (std.Io.Dir.cwd().statFile(io, path, .{})) |_| {
-                        try loadDeviceProfileFile(allocator, io, path, &out, !has_explicit_ep);
-                    } else |home_err| {
-                        if (home_err != error.FileNotFound) return home_err;
-                    }
-                }
             }
             if (out.profile_path != null and device != null) {
                 try observe(allocator, &out.device_id, device.?);

@@ -21,6 +21,7 @@
 import QuicksilverProofs.MlxVersion
 import QuicksilverProofs.HwPrimitives
 import QuicksilverProofs.HomologyLib
+import QuicksilverProofs.Obligation
 
 namespace QuicksilverProofs.HomologousKernels
 
@@ -124,10 +125,10 @@ def qsDotProductBf16 (K : Nat) (al8 : Bool) : ExprTree :=
 
 /-- Wave 11 `qs_bf16_mlx_dot_product_bf16` matches Stock MLX `dot.h:14-68` bit-for-bit
     across BOTH `al8 = true` (8-byte aligned) and `al8 = false` (unaligned) inputs! -/
+@[model "homologous_kernels.dot_product_bf16_single_block_equiv_pinned"]
 theorem dot_product_bf16_single_block_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ K al8, qsDotProductBf16 K al8 = mlxDotProductBf16 K
-    ) := by
+    ∀ K al8, qsDotProductBf16 K al8 = mlxDotProductBf16 K
+     := by
   intro K al8
   cases al8 <;> rfl
 
@@ -209,11 +210,11 @@ def qsGemvWide (kLanes K m row : Nat) (al8 : Bool) : ExprTree :=
       .f32Add res (.dot4 wf0 wf1 wf2 wf3 xf0 xf1 xf2 xf3)) tailCount
   .f32ToBf16 (simdHalvingDown laneAccum kLanes)
 
+@[model "homologous_kernels.gemv_wide_expr_equiv_pinned"]
 theorem gemv_wide_expr_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ kLanes vecsPerTg K m row al8,
+    ∀ kLanes vecsPerTg K m row al8,
         qsGemvWide kLanes K m row al8 = mlxGemvWide kLanes vecsPerTg K m row
-    ) := by
+     := by
   intro kLanes vecsPerTg K m row al8
   cases al8 <;> rfl
 
@@ -268,10 +269,10 @@ def qsGemvMlxKernel (K m row : Nat) : ExprTree :=
 
 /-- Wave 11 active `bf16GemvMlx` (`qs_bf16_mlx_gemv_impl`) matches Stock MLX `GEMVKernel`
     UNCONDITIONALLY for ALL `K` (including non-multiple-of-128 `K` tail padding!). -/
+@[model "homologous_kernels.gemv_mlx_kernel_all_K_equiv_pinned"]
 theorem gemv_mlx_kernel_all_K_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ K m row, qsGemvMlxKernel K m row = mlxGemvM1Nt K m row
-    ) := by
+    ∀ K m row, qsGemvMlxKernel K m row = mlxGemvM1Nt K m row
+     := by
   intro K m row
   unfold qsGemvMlxKernel mlxGemvM1Nt
   have htail : ∀ lane (mainAcc : ExprTree),
@@ -329,11 +330,11 @@ def qsGemvM1Nt (K m row : Nat) : ExprTree :=
     else mainAcc
   .f32ToBf16 (simdHalvingDown laneExpr 32)
 
+@[model "homologous_kernels.gemv_m1_nt_aligned_equiv_pinned"]
 theorem gemv_m1_nt_aligned_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ K m row, K % 128 = 0 →
+    ∀ K m row, K % 128 = 0 →
         qsGemvM1Nt K m row = mlxGemvM1Nt K m row
-    ) := by
+     := by
   intro K m row hmod
   unfold qsGemvM1Nt mlxGemvM1Nt
   have hzero : K - K / 128 * 128 = 0 := by omega
@@ -342,10 +343,10 @@ theorem gemv_m1_nt_aligned_equiv_pinned :
 /-- GENUINE COUNTEREXAMPLE (syntactic tail padding):
     When `K % 128 ≠ 0` (e.g. `K = 4`), `gemv.h:185-198` (`load_safe`) unconditionally adds
     `0.0f * 0.0f` on lanes `>= 1`, whereas `qs_ops.metal:1104-1105` skips them (`if (bn+tn < K)`). -/
+@[model "homologous_kernels.counterexample_gemv_m1_nt_tail_padding_pinned"]
 theorem counterexample_gemv_m1_nt_tail_padding_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      qsGemvM1Nt 4 0 0 ≠ mlxGemvM1Nt 4 0 0
-    ) := by
+    qsGemvM1Nt 4 0 0 ≠ mlxGemvM1Nt 4 0 0
+     := by
   intro h
   have hneq : exprSize (qsGemvM1Nt 4 0 0) ≠ exprSize (mlxGemvM1Nt 4 0 0) := by decide
   exact hneq (congrArg exprSize h)
@@ -404,10 +405,10 @@ def qsGemvT (K N m col : Nat) : ExprTree :=
   let s4            := ExprTree.f32Add (s8 0)      (.simdShuffleDown (s8 1) 4)
   .f32ToBf16 s4
 
+@[model "homologous_kernels.gemv_t_expr_equiv_pinned"]
 theorem gemv_t_expr_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ K N m col, qsGemvT K N m col = mlxGemvT K N m col
-    ) := by
+    ∀ K N m col, qsGemvT K N m col = mlxGemvT K N m col
+     := by
   intro K N m col
   unfold qsGemvT mlxGemvT
   rfl
@@ -501,10 +502,10 @@ def qsAffineQmvFastQ4 (K m row : Nat) : ExprTree :=
     else afterFull
   .f32ToBf16 (.simdSumF32 ((List.range 32).map laneExpr))
 
+@[model "homologous_kernels.affine_qmv_fast_q4_equiv_pinned"]
 theorem affine_qmv_fast_q4_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ K m row, qsAffineQmvFastQ4 K m row = mlxAffineQmvFastQ4 K m row
-    ) := by
+    ∀ K m row, qsAffineQmvFastQ4 K m row = mlxAffineQmvFastQ4 K m row
+     := by
   intro K m row
   unfold qsAffineQmvFastQ4 mlxAffineQmvFastQ4
   rfl
@@ -590,10 +591,10 @@ def qsAffineQmvFastQ2 (K m row : Nat) : ExprTree :=
     else afterFull
   .f32ToBf16 (.simdSumF32 ((List.range 32).map laneExpr))
 
+@[model "homologous_kernels.affine_qmv_fast_q2_equiv_pinned"]
 theorem affine_qmv_fast_q2_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ K m row, qsAffineQmvFastQ2 K m row = mlxAffineQmvFastQ2 K m row
-    ) := by
+    ∀ K m row, qsAffineQmvFastQ2 K m row = mlxAffineQmvFastQ2 K m row
+     := by
   intro K m row
   unfold qsAffineQmvFastQ2 mlxAffineQmvFastQ2
   rfl
@@ -703,22 +704,22 @@ def qsAffineQmvWide (bits _vecsPerTg K m row : Nat) (xAligned16 : Bool) : ExprTr
         .f32Add r acc) 8) .constF32Zero
   .f32ToBf16 (simdHalvingDown laneExpr 8)
 
+@[model "homologous_kernels.affine_qmv_wide_q4_equiv_pinned"]
 theorem affine_qmv_wide_q4_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ nv1 nv2 K m row al16, K % 2 = 0 →
+    ∀ nv1 nv2 K m row al16, K % 2 = 0 →
         qsAffineQmvWide 4 nv1 K m row al16 = mlxAffineQmvWide 4 nv2 K m row
-    ) := by
+     := by
   intro nv1 nv2 K m row al16 hK
   have hdiv : K * 4 / 8 = K / 2 := by omega
   have hr8 : List.range 8 = [0, 1, 2, 3, 4, 5, 6, 7] := rfl
   unfold qsAffineQmvWide mlxAffineQmvWide
   cases al16 <;> simp [hdiv, foldAccum, hr8]
 
+@[model "homologous_kernels.affine_qmv_wide_q2_equiv_pinned"]
 theorem affine_qmv_wide_q2_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ nv1 nv2 K m row al16, K % 4 = 0 →
+    ∀ nv1 nv2 K m row al16, K % 4 = 0 →
         qsAffineQmvWide 2 nv1 K m row al16 = mlxAffineQmvWide 2 nv2 K m row
-    ) := by
+     := by
   intro nv1 nv2 K m row al16 hK
   have hdiv : K * 2 / 8 = K / 4 := by omega
   have hr8 : List.range 8 = [0, 1, 2, 3, 4, 5, 6, 7] := rfl
@@ -793,23 +794,23 @@ def qsRmsNormBf16 (H lsize row outIdx : Nat) (hasWeight : Bool) : ExprTree :=
   let scaled := ExprTree.f32ToBf16 (.f32Mul (.bf16ToF32 (.loadBf16 ⟨0, row * H + outIdx⟩)) invRms)
   if hasWeight then .bf16Mul (.loadBf16 ⟨1, outIdx⟩) scaled else scaled
 
+@[model "homologous_kernels.rms_norm_bf16_looped_equiv_pinned"]
 theorem rms_norm_bf16_looped_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ H lsize row outIdx hasWeight,
+    ∀ H lsize row outIdx hasWeight,
         qsRmsNormBf16 H lsize row outIdx hasWeight =
           mlxRmsNormBf16Looped H lsize row outIdx hasWeight
-    ) := by
+     := by
   intro H lsize row outIdx hasWeight
   rfl
 
 /-- When `H = lsize * 4` (every thread covers 4 in-bounds elements, e.g. `H = 128, 256, 4096`),
     `qs_rms_norm_mlx_bf16` also matches `rms_single_row<bfloat16_t>` bit-for-bit! -/
+@[model "homologous_kernels.rms_norm_bf16_single_row_aligned_equiv_pinned"]
 theorem rms_norm_bf16_single_row_aligned_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ lsize row outIdx hasWeight, lsize > 0 → lsize % 32 = 0 →
+    ∀ lsize row outIdx hasWeight, lsize > 0 → lsize % 32 = 0 →
         qsRmsNormBf16 (lsize * 4) lsize row outIdx hasWeight =
           mlxRmsNormBf16SingleRow (lsize * 4) lsize row outIdx hasWeight
-    ) := by
+     := by
   intro lsize row outIdx hasWeight hlpos hlmod
   unfold qsRmsNormBf16 mlxRmsNormBf16SingleRow
   have htid : ∀ sgi lane, sgi < lsize / 32 → lane < 32 →
@@ -865,10 +866,10 @@ theorem rms_norm_bf16_single_row_aligned_equiv_pinned :
     For `H = 64, lsize = 32` (`H < lsize * 4`), `qs_rms_norm_mlx_bf16` (`qs_ops.metal:311-314`)
     skips `h >= 64` (matching `rms_looped`), whereas MLX `rms_single_row<bfloat16_t>`
     (`rms_norm.metal:39-41`) adds `0.0f * 0.0f` on lanes `16..31`. -/
+@[model "homologous_kernels.counterexample_rms_norm_bf16_single_row_tail_pinned"]
 theorem counterexample_rms_norm_bf16_single_row_tail_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      qsRmsNormBf16 64 32 0 0 true ≠ mlxRmsNormBf16SingleRow 64 32 0 0 true
-    ) := by
+    qsRmsNormBf16 64 32 0 0 true ≠ mlxRmsNormBf16SingleRow 64 32 0 0 true
+     := by
   intro h
   have hneq : exprSize (qsRmsNormBf16 64 32 0 0 true) ≠
               exprSize (mlxRmsNormBf16SingleRow 64 32 0 0 true) := by decide
@@ -938,23 +939,23 @@ def qsRmsNormMlxF32 (H lsize row outIdx : Nat) (hasWeight : Bool) : ExprTree :=
   if hasWeight then .f32Mul (.loadF32 ⟨1, outIdx⟩) scaled else scaled
 
 /-- Wave 11 `qs_rms_norm_mlx_f32` matches Stock MLX `rms_looped<float>` unconditionally! -/
+@[model "homologous_kernels.rms_norm_mlx_f32_looped_equiv_pinned"]
 theorem rms_norm_mlx_f32_looped_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ H lsize row outIdx hasWeight,
+    ∀ H lsize row outIdx hasWeight,
         qsRmsNormMlxF32 H lsize row outIdx hasWeight =
           mlxRmsNormF32Looped H lsize row outIdx hasWeight
-    ) := by
+     := by
   intro H lsize row outIdx hasWeight
   rfl
 
 /-- Wave 11 `qs_rms_norm_mlx_f32` also matches Stock MLX `rms_single_row<float>` bit-for-bit
     whenever `H = lsize * 4` (fixes the former F32 RMSNorm discrepancy under `MathOrder.mlx`!). -/
+@[model "homologous_kernels.rms_norm_mlx_f32_single_row_aligned_equiv_pinned"]
 theorem rms_norm_mlx_f32_single_row_aligned_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ lsize row outIdx hasWeight, lsize > 0 → lsize % 32 = 0 →
+    ∀ lsize row outIdx hasWeight, lsize > 0 → lsize % 32 = 0 →
         qsRmsNormMlxF32 (lsize * 4) lsize row outIdx hasWeight =
           mlxRmsNormF32 (lsize * 4) lsize row outIdx hasWeight
-    ) := by
+     := by
   intro lsize row outIdx hasWeight hlpos hlmod
   unfold qsRmsNormMlxF32 mlxRmsNormF32
   have htid : ∀ sgi lane, sgi < lsize / 32 → lane < 32 →
@@ -1024,10 +1025,10 @@ def qsRmsNormF32 (H row outIdx : Nat) (hasWeight : Bool) : ExprTree :=
     `qs_ops.metal:354-394` differs in 5 ways: stride-256 vs N_READS=4, `metal::fma` vs non-FMA,
     serial 8-slot reduction vs `simd_sum`, `metal::rsqrt` vs `metal::precise::rsqrt`,
     and `(x * inv_rms) * w` vs `w * (x * inv_rms)`. -/
+@[model "homologous_kernels.counterexample_rms_norm_f32_differs_from_mlx_pinned"]
 theorem counterexample_rms_norm_f32_differs_from_mlx_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      qsRmsNormF32 128 0 0 true ≠ mlxRmsNormF32 128 32 0 0 true
-    ) := by
+    qsRmsNormF32 128 0 0 true ≠ mlxRmsNormF32 128 32 0 0 true
+     := by
   intro h
   cases h
 
@@ -1066,10 +1067,10 @@ def qsRopeBf16 (halfD s off i : Nat) : ExprTree × ExprTree :=
   ( .f32ToBf16 (.f32Sub (.f32Mul x1 c) (.f32Mul x2 sn))
   , .f32ToBf16 (.f32Add (.f32Mul x1 sn) (.f32Mul x2 c)) )
 
+@[model "homologous_kernels.rope_mlx_bf16_equiv_pinned"]
 theorem rope_mlx_bf16_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ halfD s off i, qsRopeBf16 halfD s off i = mlxRopeBf16 halfD s off i
-    ) := by
+    ∀ halfD s off i, qsRopeBf16 halfD s off i = mlxRopeBf16 halfD s off i
+     := by
   intro halfD s off i
   rfl
 
@@ -1104,10 +1105,10 @@ def qsRopeF32 (halfD s off i : Nat) : ExprTree × ExprTree :=
 /-- GENUINE COUNTEREXAMPLE (`qs_rope_f32` vs MLX `rope_impl<float>`):
     `qs_ops.metal:3615-3651, 3691` uses `metal::cos`/`sin` + pre-divided `inv_freq_scale`
     instead of MLX `rope.metal:21-26, 101-107`'s `fast::cos`/`sin` + `-(i/half_d)*log2_base`. -/
+@[model "homologous_kernels.counterexample_rope_f32_differs_from_mlx_pinned"]
 theorem counterexample_rope_f32_differs_from_mlx_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      qsRopeF32 64 1 0 1 ≠ mlxRopeF32 64 1 0 1
-    ) := by
+    qsRopeF32 64 1 0 1 ≠ mlxRopeF32 64 1 0 1
+     := by
   intro h
   cases h
 
@@ -1160,12 +1161,12 @@ def qsSoftmaxPreciseSingleRow (R lsize row outIdx : Nat) : ExprTree :=
   let norm := ExprTree.f32Div .constF32One (.simdSumF32 ((List.range 32).map sgNorm))
   .f32ToBf16 (.f32Mul (.fastExp (.f32Sub (.bf16ToF32 (.loadBf16 ⟨0, row * R + outIdx⟩)) maxVal)) norm)
 
+@[model "homologous_kernels.softmax_precise_single_row_equiv_pinned"]
 theorem softmax_precise_single_row_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ R lsize row outIdx,
+    ∀ R lsize row outIdx,
         qsSoftmaxPreciseSingleRow R lsize row outIdx =
           mlxSoftmaxPreciseSingleRow R lsize row outIdx
-    ) := by
+     := by
   intro R lsize row outIdx
   have hld : ∀ tid i, i < 4 →
       (if tid * 4 + 4 ≤ R then ExprTree.bf16ToF32 (.loadBf16 ⟨0, row * R + tid * 4 + i⟩)
@@ -1257,10 +1258,10 @@ def qsSoftmaxPreciseLooped (R row outIdx : Nat) : ExprTree :=
   let invNorm := ExprTree.f32Div .constF32One globalNorm
   .f32ToBf16 (.f32Mul (.fastExp (.f32Sub (.bf16ToF32 (.loadBf16 ⟨0, row * R + outIdx⟩)) globalMax)) invNorm)
 
+@[model "homologous_kernels.softmax_precise_looped_equiv_pinned"]
 theorem softmax_precise_looped_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ R row outIdx, qsSoftmaxPreciseLooped R row outIdx = mlxSoftmaxPreciseLooped R row outIdx
-    ) := by
+    ∀ R row outIdx, qsSoftmaxPreciseLooped R row outIdx = mlxSoftmaxPreciseLooped R row outIdx
+     := by
   intro R row outIdx
   have hv : ∀ off i, i < 4 →
       (if off + 4 ≤ R then ExprTree.bf16ToF32 (.loadBf16 ⟨0, row * R + off + i⟩)
@@ -1321,10 +1322,10 @@ def qsSoftmaxNonPreciseBf16 (R row outIdx : Nat) : ExprTree :=
   let invNorm := ExprTree.f32ToBf16 (.f32Div .constF32One (.bf16ToF32 normSum))
   .bf16Mul (.f32ToBf16 (.fastExp (.bf16ToF32 (.bf16Sub (.loadBf16 ⟨0, row * R + outIdx⟩) maxVal)))) invNorm
 
+@[model "homologous_kernels.softmax_nonprecise_bf16_equiv_pinned"]
 theorem softmax_nonprecise_bf16_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ R row outIdx, qsSoftmaxNonPreciseBf16 R row outIdx = mlxSoftmaxNonPreciseBf16 R row outIdx
-    ) := by
+    ∀ R row outIdx, qsSoftmaxNonPreciseBf16 R row outIdx = mlxSoftmaxNonPreciseBf16 R row outIdx
+     := by
   intro R row outIdx
   unfold qsSoftmaxNonPreciseBf16 mlxSoftmaxNonPreciseBf16 mlxBf16SimdMax mlxBf16SimdSum
   simp only [List.map_map]
@@ -1384,11 +1385,11 @@ def qsReduceRowBf16 (R lsize row : Nat) (isMean : Bool) : ExprTree :=
     .bf16Mul sgReduced (.f32ToBf16 (.f32Div .constF32One (.constF32Nat R)))
   else sgReduced
 
+@[model "homologous_kernels.reduce_row_bf16_equiv_pinned"]
 theorem reduce_row_bf16_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ R lsize row isMean,
+    ∀ R lsize row isMean,
         qsReduceRowBf16 R lsize row isMean = mlxReduceRowBf16 R lsize row isMean
-    ) := by
+     := by
   intro R lsize row isMean
   unfold qsReduceRowBf16 mlxReduceRowBf16 mlxBf16SimdSum
   simp only [List.map_map]
@@ -1406,11 +1407,11 @@ def qsReduceSmallBf16 (R inner _outer o i : Nat) (isMean : Bool) : ExprTree :=
   let acc := foldAccum .constBf16Zero (fun a r => .bf16Add (.loadBf16 ⟨0, base + r * inner⟩) a) R
   if isMean then .bf16Mul acc (.f32ToBf16 (.f32Div .constF32One (.constF32Nat R))) else acc
 
+@[model "homologous_kernels.reduce_small_bf16_equiv_pinned"]
 theorem reduce_small_bf16_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ R inner outer o i isMean,
+    ∀ R inner outer o i isMean,
         qsReduceSmallBf16 R inner outer o i isMean = mlxReduceSmallBf16 R inner outer o i isMean
-    ) := by
+     := by
   intro R inner outer o i isMean
   rfl
 
@@ -1436,10 +1437,10 @@ def qsLog1pF32 (x : ExprTree) : ExprTree :=
     (.selectCond (.eqOneF32 xp1) x
       (.f32Mul x (.f32Div (.logF32 xp1) (.f32Sub xp1 .constF32One))))
 
+@[model "homologous_kernels.log1p_f32_equiv_pinned"]
 theorem log1p_f32_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ x, qsLog1pF32 x = mlxLog1pF32 x
-    ) := by
+    ∀ x, qsLog1pF32 x = mlxLog1pF32 x
+     := by
   intro x
   rfl
 
@@ -1460,10 +1461,10 @@ def qsLogAddExpF32 (a b : ExprTree) : ExprTree :=
     (.selectCond (.eqInfOrNegInf minv maxv) maxv
       (.f32Add maxv (qsLog1pF32 (.expF32 (.f32Sub minv maxv)))))
 
+@[model "homologous_kernels.logaddexp_f32_equiv_pinned"]
 theorem logaddexp_f32_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ a b, qsLogAddExpF32 a b = mlxLogAddExpF32 a b
-    ) := by
+    ∀ a b, qsLogAddExpF32 a b = mlxLogAddExpF32 a b
+     := by
   intro a b
   rfl
 
@@ -1484,10 +1485,10 @@ def qsLog1pBf16 (x : ExprTree) : ExprTree :=
     (.selectCond (.eqOneF32 xp1) x
       (.f32ToBf16 (.f32Mul xf (.f32Div (.logF32 xp1) (.f32Sub xp1 .constF32One)))))
 
+@[model "homologous_kernels.log1p_bf16_equiv_pinned"]
 theorem log1p_bf16_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ x, qsLog1pBf16 x = mlxLog1pBf16 x
-    ) := by
+    ∀ x, qsLog1pBf16 x = mlxLog1pBf16 x
+     := by
   intro x
   rfl
 
@@ -1515,10 +1516,10 @@ def qsLogAddExpBf16 (a b : ExprTree) : ExprTree :=
     (.selectCond (.eqInfOrNegInf (.bf16ToF32 minv) (.bf16ToF32 maxv)) maxv
       (.f32ToBf16 (.f32Add (.bf16ToF32 maxv) (.bf16ToF32 (qsLog1pBf16 ex)))))
 
+@[model "homologous_kernels.logaddexp_bf16_equiv_pinned"]
 theorem logaddexp_bf16_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ a b, qsLogAddExpBf16 a b = mlxLogAddExpBf16 a b
-    ) := by
+    ∀ a b, qsLogAddExpBf16 a b = mlxLogAddExpBf16 a b
+     := by
   intro a b
   rfl
 
@@ -1538,11 +1539,11 @@ def qsSplitKAccum (kPartitions partitionStride base : Nat) : ExprTree :=
   .f32ToBf16 (foldAccum .constF32Zero (fun out i =>
     .f32Add out (.loadF32 ⟨0, base + i * partitionStride⟩)) kPartitions)
 
+@[model "homologous_kernels.splitk_accum_equiv_pinned"]
 theorem splitk_accum_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ kParts pStride base,
+    ∀ kParts pStride base,
         qsSplitKAccum kParts pStride base = mlxSplitKAccum kParts pStride base
-    ) := by
+     := by
   intro kParts pStride base
   rfl
 
@@ -1598,12 +1599,12 @@ def qsSdpa2Pass1 (D blocks maxK blockIdx qBase kBase vBase : Nat) :
     Stock MLX's `TK`-prefetched loop (`TK = 4` for `D ≤ 256`, `TK = 2` for `D = 512`)
     plus tail visits the EXACT same key indices in the EXACT same order as Quicksilver's
     flat strided loop, yielding bit-for-bit identical `(max_score, sum_exp_score, partial_o)`! -/
+@[model "homologous_kernels.sdpa_vector_2pass_1_equiv_pinned"]
 theorem sdpa_vector_2pass_1_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ D blocks tk maxK blockIdx qBase kBase vBase,
+    ∀ D blocks tk maxK blockIdx qBase kBase vBase,
         qsSdpa2Pass1 D blocks maxK blockIdx qBase kBase vBase =
           mlxSdpa2Pass1 D blocks tk maxK blockIdx qBase kBase vBase
-    ) := by
+     := by
   intro D blocks tk maxK blockIdx qBase kBase vBase
   unfold qsSdpa2Pass1 mlxSdpa2Pass1
   rw [chunkedStridedRange_eq_stridedRange]
@@ -1653,11 +1654,11 @@ def qsSdpa2Pass2 (blocks D dIdx : Nat) : ExprTree :=
 
 /-- NON-TRIVIAL EQUIVALENCE: Whenever `blocks % 32 = 0` (all legal MLX 2-pass configs: `32, 64, ...`),
     Quicksilver's strided `bi < blocks` loop produces the EXACT same `ExprTree` as MLX's `blocks / 32` loop! -/
+@[model "homologous_kernels.sdpa_vector_2pass_2_equiv_pinned"]
 theorem sdpa_vector_2pass_2_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ blocks D dIdx, blocks % 32 = 0 →
+    ∀ blocks D dIdx, blocks % 32 = 0 →
         qsSdpa2Pass2 blocks D dIdx = mlxSdpa2Pass2 blocks D dIdx
-    ) := by
+     := by
   intro blocks D dIdx hmod
   have hq : blocks = 32 * (blocks / 32) := by omega
   unfold qsSdpa2Pass2 mlxSdpa2Pass2
@@ -1701,10 +1702,10 @@ theorem sdpa_vector_2pass_2_equiv_pinned :
 /-- GENUINE COUNTEREXAMPLE (non-multiple-of-32 `blocks`):
     If `blocks = 33`, Stock MLX `sdpa_vector.h:642` (`b < blocks / 32 = 1`) drops block `32`,
     whereas Quicksilver `qs_ops.metal:3138` (`bi < blocks`) includes block `32` on lane `0`. -/
+@[model "homologous_kernels.counterexample_sdpa_2pass_2_nonmult32_pinned"]
 theorem counterexample_sdpa_2pass_2_nonmult32_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      qsSdpa2Pass2 33 128 0 ≠ mlxSdpa2Pass2 33 128 0
-    ) := by
+    qsSdpa2Pass2 33 128 0 ≠ mlxSdpa2Pass2 33 128 0
+     := by
   intro h
   have hneq : exprSize (qsSdpa2Pass2 33 128 0) ≠ exprSize (mlxSdpa2Pass2 33 128 0) := by decide
   exact hneq (congrArg exprSize h)
@@ -1788,15 +1789,15 @@ def qsThinNaxExpr (tsm tsn ks K kIters : Nat) (transB : Bool) : ExprTree :=
     else kGroupAcc 0
   .f32ToBf16 reduced
 
+@[model "homologous_kernels.thin_nax_equiv_pinned"]
 theorem thin_nax_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      (∀ M N tsm tsn sm sn ks tilesM tgp simdGid,
+    (∀ M N tsm tsn sm sn ks tilesM tgp simdGid,
         qsThinNaxGeom M N tsm tsn sm sn ks tilesM tgp simdGid =
           mlxThinNaxGeom M N tsm tsn sm sn ks tilesM tgp simdGid) ∧
       (∀ tsm tsn ks K kIters transB,
         qsThinNaxExpr tsm tsn ks K kIters transB =
           mlxThinNaxExpr tsm tsn ks K kIters transB)
-    ) := by
+     := by
   exact ⟨fun _ _ _ _ _ _ _ _ _ _ => rfl, fun _ _ _ _ _ _ => rfl⟩
 
 /-! ===========================================================================
@@ -1850,11 +1851,11 @@ def qsNaxGemmLoop (sm sn bk K : Nat) (transA transB : Bool) : ExprTree :=
 
 /-- NON-TRIVIAL EQUIVALENCE: Quicksilver's runtime `rem_bk_int > 0` check executes the EXACT
     same sequence of `SK=32` NAX MMAs as Stock MLX's compile-time `!kAlignedK` dispatch for ALL `K`! -/
+@[model "homologous_kernels.nax_gemm_loop_equiv_pinned"]
 theorem nax_gemm_loop_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ sm sn bk K transA transB, bk > 0 →
+    ∀ sm sn bk K transA transB, bk > 0 →
         qsNaxGemmLoop sm sn bk K transA transB = mlxNaxGemmLoop sm sn bk K transA transB
-    ) := by
+     := by
   intro sm sn bk K transA transB hbk
   unfold qsNaxGemmLoop mlxNaxGemmLoop
   have hdiv : K / bk * bk + K % bk = K := by
@@ -1899,14 +1900,14 @@ def qsSplitKDecode (tilesM tilesN swizzleLog partSize K linearTid : Nat) :
   let kEnd := min (kStart + partSize) K
   (tidX, tidY, tidZ, kStart, kEnd - kStart)
 
+@[model "homologous_kernels.splitk_nax_and_fused_nax_equiv_pinned"]
 theorem splitk_nax_and_fused_nax_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      (∀ tilesM tilesN swizzleLog partSize K linearTid,
+    (∀ tilesM tilesN swizzleLog partSize K linearTid,
         qsSplitKDecode tilesM tilesN swizzleLog partSize K linearTid =
           mlxSplitKDecode tilesM tilesN swizzleLog partSize K linearTid) ∧
       (∀ sm sn bk K transA transB, bk > 0 →
         qsNaxGemmLoop sm sn bk K transA transB = mlxNaxGemmLoop sm sn bk K transA transB)
-    ) := by
+     := by
   exact ⟨fun _ _ _ _ _ _ => rfl, nax_gemm_loop_equiv_pinned⟩
 
 /-! ===========================================================================
@@ -1963,15 +1964,15 @@ def qsStagedLoaderCoord (bits simdGid simdLid k : Nat) : Nat × Nat × Nat :=
   let g := (k + bj * packFactor) / 64
   (bi, bj, g)
 
+@[model "homologous_kernels.affine_qmm_t_nax_q4_q2_equiv_pinned"]
 theorem affine_qmm_t_nax_q4_q2_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      (∀ wByte sc bi,
+    (∀ wByte sc bi,
         qsNaxDequant 4 wByte sc bi = mlxNaxDequant 4 wByte sc bi ∧
         qsNaxDequant 2 wByte sc bi = mlxNaxDequant 2 wByte sc bi) ∧
       (∀ bits simdGid simdLid k,
         qsStagedLoaderCoord bits simdGid simdLid k =
           mlxStagedLoaderCoord bits simdGid simdLid k)
-    ) := by
+     := by
   refine ⟨fun _ _ _ => ⟨rfl, rfl⟩, fun _ _ _ _ => rfl⟩
 
 /-! ===========================================================================
@@ -2055,13 +2056,13 @@ def qsIntNaxEpilogue (nGroups : Nat) : ExprTree :=
   let sLo := ExprTree.naxDynStep 16 64 false true [.paramF32 "tLo"] [.paramF32 "tS"] sHi
   .f32ToBf16 (.f32Fma (.constF32Nat 8) sLo withBLo)
 
+@[model "homologous_kernels.affine_qmm_t_int_nax_equiv_pinned"]
 theorem affine_qmm_t_int_nax_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      (∀ row k, qsAffineQuantizeRowsQ4 row k = mlxAffineQuantizeRowsQ4 row k) ∧
+    (∀ row k, qsAffineQuantizeRowsQ4 row k = mlxAffineQuantizeRowsQ4 row k) ∧
       (∀ q, q < 16 → qsIntNaxUnpackByte q = mlxIntNaxUnpackByte q ∧
                       qsIntNaxUnpackByte q = (q + 248) % 256) ∧
       (∀ nGroups, qsIntNaxEpilogue nGroups = mlxIntNaxEpilogue nGroups)
-    ) := by
+     := by
   refine ⟨fun _ _ => rfl, ?_, fun _ => rfl⟩
   intro q hq
   -- Verify all 16 Q4 nibble values `0..15` map cleanly to `q - 8 (mod 256)`.
@@ -2175,12 +2176,12 @@ def qsAttnSplitReduce (blocks D dIdx : Nat) : ExprTree :=
   let scale := ExprTree.selectCond (.eqZeroF32 sumExp) .constF32Zero (.f32Div .constF32One sumExp)
   .f32ToBf16 (.f32Mul oAcc scale)
 
+@[model "homologous_kernels.attention_nax_all_equiv_pinned"]
 theorem attention_nax_all_equiv_pinned :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      (∀ op v0 v1 v2 v3 acc, qsAttnRowReduce op v0 v1 v2 v3 acc = mlxAttnRowReduce op v0 v1 v2 v3 acc) ∧
+    (∀ op v0 v1 v2 v3 acc, qsAttnRowReduce op v0 v1 v2 v3 acc = mlxAttnRowReduce op v0 v1 v2 v3 acc) ∧
       (∀ wn nBlocks, qsAttnNaxStep wn nBlocks = mlxAttnNaxStep wn nBlocks) ∧
       (∀ blocks D dIdx, qsAttnSplitReduce blocks D dIdx = mlxAttnSplitReduce blocks D dIdx)
-    ) := by
+     := by
   exact ⟨fun _ _ _ _ _ _ => rfl, fun _ _ => rfl, fun _ _ _ => rfl⟩
 
 end QuicksilverProofs.HomologousKernels

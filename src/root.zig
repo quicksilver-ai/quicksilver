@@ -21,6 +21,7 @@ pub const arena = @import("arena.zig");
 pub const encoder = @import("encoder.zig");
 pub const custom_kernel = @import("custom_kernel.zig");
 pub const ops = @import("ops.zig");
+pub const kv = @import("kv/root.zig");
 pub const llm = @import("llm.zig");
 pub const llm_ref = @import("llm_ref.zig");
 pub const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
@@ -36,6 +37,9 @@ pub const BackendKind = backend.BackendKind;
 pub const BackendRegistry = backend.registry;
 pub const loadBackendPlugin = backend.registry.loadBackendPlugin;
 pub const discoverBackends = backend.registry.discoverBackends;
+pub const discoverBackendsChecked = backend.registry.discoverBackendsChecked;
+pub const discoveryFailureCount = backend.registry.discoveryFailureCount;
+pub const lastDiscoveryError = backend.registry.lastDiscoveryError;
 pub const registerBackendVTable = backend.registry.registerVTable;
 pub const MatrixAccel = backend.MatrixAccel;
 pub const MemoryDomain = backend.MemoryDomain;
@@ -83,7 +87,8 @@ pub const Context = struct {
     wraps: WrapCache,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
-        return initBackend(allocator, backend.defaultVTable().kind);
+        const vt = try backend.defaultVTableChecked();
+        return initBackend(allocator, vt.kind);
     }
 
     pub fn initBackend(allocator: std.mem.Allocator, kind: BackendKind) Error!Context {

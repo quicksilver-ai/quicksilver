@@ -5,13 +5,52 @@ const fetcher = @import("fetcher.zig");
 const Allocator = std.mem.Allocator;
 
 pub fn load(a: Allocator, io: std.Io, required: bool) !manifest.Lockfile {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, manifest.LOCK_FILE, a, .limited(4 * 1024 * 1024)) catch |err| {
-        if (err == error.FileNotFound and !required) return manifest.Lockfile.init(a);
-        std.debug.print("qpk: cannot read quickpack.lock ({s})\n", .{@errorName(err)});
-        return err;
+    return loadReader(a, io, manifest.LOCK_FILE, "qpk", !required, "");
+}
+
+/// Load the project lock for a reader command. A missing lock is an empty lock
+/// only when `allow_missing`; unreadable, directory and malformed locks always
+/// fail closed with distinct diagnostics.
+pub fn loadReader(
+    a: Allocator,
+    io: std.Io,
+    path: []const u8,
+    command: []const u8,
+    allow_missing: bool,
+    missing_hint: []const u8,
+) !manifest.Lockfile {
+    const cwd = std.Io.Dir.cwd();
+    const info = cwd.statFile(io, path, .{}) catch |err| {
+        if (err == error.FileNotFound) {
+            if (allow_missing) return manifest.Lockfile.init(a);
+            std.debug.print("{s}: '{s}' not found{s}\n", .{ command, path, missing_hint });
+            return error.LockfileNotFound;
+        }
+        if (err == error.IsDir) {
+            std.debug.print("{s}: cannot read {s} (is a directory, expected a lockfile)\n", .{ command, path });
+            return error.LockfileIsDirectory;
+        }
+        std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, path, @errorName(err) });
+        return error.LockfileUnreadable;
+    };
+    if (info.kind == .directory) {
+        std.debug.print("{s}: cannot read {s} (is a directory, expected a lockfile)\n", .{ command, path });
+        return error.LockfileIsDirectory;
+    }
+    if (info.kind != .file) {
+        std.debug.print("{s}: cannot read {s} (unreadable: unexpected file type {s})\n", .{ command, path, @tagName(info.kind) });
+        return error.LockfileUnreadable;
+    }
+    const bytes = cwd.readFileAlloc(io, path, a, .limited(4 * 1024 * 1024)) catch |err| {
+        std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, path, @errorName(err) });
+        return error.LockfileUnreadable;
     };
     defer a.free(bytes);
-    return manifest.Lockfile.parseFromYaml(a, bytes);
+    return manifest.Lockfile.parseFromYaml(a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        std.debug.print("{s}: malformed {s} ({s})\n", .{ command, path, @errorName(err) });
+        return error.LockfileMalformed;
+    };
 }
 
 pub fn prepare(m: *manifest.Manifest, env: []const u8, cli: []const []const u8) ![32]u8 {
@@ -78,7 +117,7 @@ pub fn preflight(
 ) !Replay {
     const locked = lf.resolution orelse {
         if (lf.legacy_v1) {
-            std.debug.print("qpk: run a full qpk install to migrate the v1 lock\n", .{});
+            std.debug.print("qpk: run qpk lock to migrate the v1 lock\n", .{});
             return error.LegacyLockfile;
         }
         std.debug.print("qpk: lock has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{});
@@ -94,6 +133,7 @@ pub fn preflight(
     }
     var replay: Replay = .warm;
     for (lf.entries.items) |*e| {
+        const expected_hex = try manifest.validateLockedPin(e);
         const path = try std.fmt.allocPrint(lf.allocator, "{s}/{s}/{s}", .{ manifest.STORE_DIR, e.kind.storeSubdir(), e.name });
         defer lf.allocator.free(path);
         if (!std.mem.eql(u8, path, e.install_path)) return error.InvalidLockfile;
@@ -109,7 +149,7 @@ pub fn preflight(
         _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
             if (err != error.FileNotFound) return err;
             if (offline) {
-                std.debug.print("qpk: unavailable object sha256={s} for ", .{e.sha256});
+                std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
                 try report(lf, e, m.name);
                 std.debug.print("\n", .{});
                 return error.StoreMiss;
@@ -118,7 +158,7 @@ pub fn preflight(
             continue;
         };
         const got = try fetcher.sha256Path(lf.allocator, path);
-        if (!std.ascii.eqlIgnoreCase(&got, e.sha256)) return error.HashMismatch;
+        if (!std.ascii.eqlIgnoreCase(&got, expected_hex)) return error.HashMismatch;
     }
     return replay;
 }

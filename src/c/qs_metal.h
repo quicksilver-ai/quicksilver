@@ -69,6 +69,13 @@ QS_HIDDEN void* qs_pipeline_compile(
     int math_mode,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width);
+QS_HIDDEN void* qs_pipeline_compile_metallib(
+    void* dev,
+    const void* metallib_bytes,
+    size_t metallib_len,
+    const char* fn_name,
+    uint32_t* out_max_tg_threads,
+    uint32_t* out_simd_width);
 QS_HIDDEN void qs_pipeline_release(void* pso);
 
 typedef void (*QsEventNotifyFn)(void* ctx);

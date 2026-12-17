@@ -4,6 +4,10 @@ set -euo pipefail
 cd -P "$(dirname "$0")"
 mode=${1:---check}
 case "$mode" in --check|--write|--test) ;; *) echo 'Usage: extract.sh [--write|--check|--test]' >&2; exit 2;; esac
+if [[ "$mode" == --test ]] && [[ -z ${MLX_SRC:-} || ! -d ${MLX_SRC:-} ]]; then
+    echo "INCOMPLETE: MLX_SRC must point to the pinned Stock MLX 0.33.0 checkout (upstream RMSNorm comparison unverified)" >&2
+    exit 1
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 source ./dependencies.sh
@@ -38,16 +42,17 @@ for file in GeneratedAlias.lean GeneratedMathOrder.lean; do
         diff -u "QuicksilverProofs/$file" "$work/$file"
     fi
 done
-echo "Zig and Metal AST extraction passed"
+echo "Zig and Metal AST extraction exit 0 (not a verdict)"
 [[ "$mode" == --test ]] || exit 0
 
 lake=${LAKE_BIN:-$(command -v lake || echo "$HOME/.elan/bin/lake")}
 math="$work/GeneratedMathOrder.lean"
-if [[ -n ${MLX_SRC:-} ]]; then
+if [[ -n ${MLX_SRC:-} && -d ${MLX_SRC:-} ]]; then
     bash ast/stock-rms.sh "$work" "$lake"
     math="$work/VerifiedPair.lean"
 else
-    echo "Skipping upstream RMSNorm comparison (set MLX_SRC)" >&2
+    echo "INCOMPLETE: MLX_SRC must point to the pinned Stock MLX 0.33.0 checkout (upstream RMSNorm comparison unverified)" >&2
+    exit 1
 fi
 if [[ -n ${QL_OUTPUT:-} ]]; then
     cp "$work/GeneratedAlias.lean" "$work/links.tsv" "$QL_OUTPUT/"

@@ -1,4 +1,4 @@
-# Corrected two-acquisition-before-commit trace matching `src/tests.zig` and `SchedulerTrace.correctedTwoAcquireTrace`.
+# Corrected two-acquisition-before-commit trace fixture read by `src/tests.zig`.
 # Columns: op	slot	gen	wait	signal	terminal
 acquire	0	1	0	1	none
 abort	0	1	0	1	none

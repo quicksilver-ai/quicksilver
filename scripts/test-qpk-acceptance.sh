@@ -142,7 +142,8 @@ kernels:
         require(sha(lock) == first["lock_sha256"] and (pkg / "data").read_text() == "first\n",
                 "frozen drift changed active state")
         run("approve-build", "qpk", "approve", "fixture", *target)
-        run("approved-upgrade", "qpk", "update", *target, "--allow-builds")
+        run("reject-update-allow-builds", "qpk", "update", *target, "--allow-builds", reject=True)
+        run("approved-upgrade", "qpk", "install", *target, "--allow-builds")
         second = snapshot("second", "second\n", True)
         require(second["lock_sha256"] != first["lock_sha256"], "upgrade reused old lock")
         src.rename(hidden)

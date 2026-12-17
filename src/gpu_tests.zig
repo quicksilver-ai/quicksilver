@@ -2571,6 +2571,201 @@ test "native llm: grouped projections preserve token-major route order" {
     for (out.hostSlice(u16).?, 0..) |value, i| try std.testing.expectEqual(qs.f32ToBf16(if (i < 8) 96 else 320), value);
 }
 
+test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/F32, bhsd/bshd, non-multiple D=80)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(1024 * 1024);
+    defer scratch.deinit();
+
+    const B: usize = 2;
+    const H: usize = 2;
+    const S: usize = 3;
+    const D: usize = 80; // Non-multiple of 32/64 to exercise tail dims
+    const dims: u32 = 48;
+    const base: f32 = 10000.0;
+    const pos_scale: f32 = 0.5;
+    const pos_vals = [_]i32{ 7, 2, 15, 0, 9, 4 };
+
+    const pos_t = try data.allocTensor(&.{ @intCast(B), @intCast(S) }, .int32);
+    @memcpy(pos_t.hostSlice(i32).?, &pos_vals);
+
+    var rng: u64 = 12345;
+    const x_bf_bhsd = try data.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(S), @intCast(D) }, .bfloat16);
+    const x_f32_bshd = try data.allocTensor(&.{ @intCast(B), @intCast(S), @intCast(H), @intCast(D) }, .float32);
+    for (x_bf_bhsd.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+    for (x_f32_bshd.hostSlice(f32).?) |*v| v.* = randUniform(&rng, -2.0, 2.0);
+
+    for ([_]bool{ false, true }) |traditional| {
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        const y_bf = try step.ropePositions(x_bf_bhsd, pos_t, .{
+            .dims = dims,
+            .traditional = traditional,
+            .base = base,
+            .scale = pos_scale,
+            .layout = .bhsd,
+        });
+        const y_f32 = try step.ropePositions(x_f32_bshd, pos_t, .{
+            .dims = dims,
+            .traditional = traditional,
+            .base = base,
+            .scale = pos_scale,
+            .layout = .bshd,
+        });
+        try step.submit();
+        _ = try step.wait();
+
+        const half_d = dims / 2;
+        const xb = x_bf_bhsd.hostSlice(u16).?;
+        const yb = y_bf.hostSlice(u16).?;
+        const xf = x_f32_bshd.hostSlice(f32).?;
+        const yf = y_f32.hostSlice(f32).?;
+
+        for (0..B) |b| {
+            for (0..H) |h| {
+                for (0..S) |s| {
+                    const pos: f64 = @as(f64, @floatFromInt(pos_vals[b * S + s])) * @as(f64, pos_scale);
+                    const off_bhsd = ((b * H + h) * S + s) * D;
+                    const off_bshd = ((b * S + s) * H + h) * D;
+                    for (0..half_d) |i| {
+                        const freq = std.math.pow(f64, @as(f64, base), -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(dims)));
+                        const ang = pos * freq;
+                        const c = @cos(ang);
+                        const sn = @sin(ang);
+                        const d0: usize = if (traditional) 2 * i else i;
+                        const d1: usize = if (traditional) 2 * i + 1 else i + half_d;
+
+                        const bx0: f64 = qs.bf16ToF32(xb[off_bhsd + d0]);
+                        const bx1: f64 = qs.bf16ToF32(xb[off_bhsd + d1]);
+                        try std.testing.expectApproxEqAbs(bx0 * c - bx1 * sn, @as(f64, qs.bf16ToF32(yb[off_bhsd + d0])), 0.03);
+                        try std.testing.expectApproxEqAbs(bx0 * sn + bx1 * c, @as(f64, qs.bf16ToF32(yb[off_bhsd + d1])), 0.03);
+
+                        const fx0: f64 = xf[off_bshd + d0];
+                        const fx1: f64 = xf[off_bshd + d1];
+                        try std.testing.expectApproxEqAbs(fx0 * c - fx1 * sn, @as(f64, yf[off_bshd + d0]), 1e-4);
+                        try std.testing.expectApproxEqAbs(fx0 * sn + fx1 * c, @as(f64, yf[off_bshd + d1]), 1e-4);
+                    }
+                    // Pass-through dims >= dims must match bit-for-bit.
+                    for (dims..D) |d| {
+                        try std.testing.expectEqual(xb[off_bhsd + d], yb[off_bhsd + d]);
+                        try std.testing.expectEqual(xf[off_bshd + d], yf[off_bshd + d]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 0-ULP agreement with static Step.rope on sequential positions [5, 6, 7].
+    const seq_pos = try data.allocTensor(&.{@intCast(S)}, .int32);
+    @memcpy(seq_pos.hostSlice(i32).?, &[_]i32{ 5, 6, 7 });
+    var step = try qs.llm.Step.begin(&ctx, &scratch);
+    defer step.deinit();
+    const ref_static = try step.rope(x_bf_bhsd, .{ .dims = dims, .offset = 5, .traditional = false, .base = base, .scale = 1.0 });
+    const got_pos = try step.ropePositions(x_bf_bhsd, seq_pos, .{ .dims = dims, .traditional = false, .base = base, .scale = 1.0, .layout = .bhsd });
+    try step.submit();
+    _ = try step.wait();
+    try std.testing.expectEqualSlices(u16, ref_static.hostSlice(u16).?, got_pos.hostSlice(u16).?);
+}
+
+test "native llm: sliding-window and soft-capped dense attention match CPU ref (non-multiple D=80)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(1024 * 1024);
+    defer scratch.deinit();
+
+    const HQ: usize = 4;
+    const HKV: usize = 2;
+    const SQ: usize = 4;
+    const cap: usize = 10;
+    const len: u32 = 8;
+    const D: usize = 80; // Non-multiple of 32 to exercise SIMD tail path (d < D)
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    const window_size: u32 = 3;
+    const softcap: f32 = 20.0;
+
+    const q = try data.allocTensor(&.{ 1, @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+    const q_single = try data.allocTensor(&.{ 1, @intCast(HQ), 1, @intCast(D) }, .bfloat16);
+    const cache_k = try data.allocTensor(&.{ 1, @intCast(HKV), @intCast(cap), @intCast(D) }, .bfloat16);
+    const cache_v = try data.allocTensor(&.{ 1, @intCast(HKV), @intCast(cap), @intCast(D) }, .bfloat16);
+    var rng: u64 = 777;
+    for ([_]qs.Tensor{ q, q_single, cache_k, cache_v }) |t| {
+        for (t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+    }
+    const kv: qs.llm.KV = .{ .key = cache_k, .value = cache_v, .len = len };
+
+    // Reject negative softcap, NaN softcap, and non-causal sliding window with SQ > 1 before dispatching.
+    {
+        var bad = try qs.llm.Step.begin(&ctx, &scratch);
+        defer bad.deinit();
+        try std.testing.expectError(error.InvalidShape, bad.attention(q, kv, .{ .scale = scale, .softcap = -1.0 }));
+        try std.testing.expectError(error.InvalidShape, bad.attention(q, kv, .{ .scale = scale, .softcap = std.math.nan(f32) }));
+        try std.testing.expectError(error.InvalidShape, bad.attention(q, kv, .{ .scale = scale, .causal = false, .window_size = window_size }));
+        try std.testing.expectEqual(@as(u32, 0), bad.enc.dispatch_count);
+    }
+
+    const Case = struct { q_t: qs.Tensor, sq_len: usize, causal: bool };
+    const cases = [_]Case{
+        .{ .q_t = q, .sq_len = SQ, .causal = true }, // Multi-query causal sliding window
+        .{ .q_t = q_single, .sq_len = 1, .causal = false }, // Single-token decode non-causal trailing window
+    };
+
+    for (cases) |c| {
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        const out = try step.attention(c.q_t, kv, .{
+            .scale = scale,
+            .causal = c.causal,
+            .window_size = window_size,
+            .softcap = softcap,
+        });
+        try step.submit();
+        _ = try step.wait();
+
+        const qs_s = c.q_t.hostSlice(u16).?;
+        const ks_s = cache_k.hostSlice(u16).?;
+        const vs_s = cache_v.hostSlice(u16).?;
+        const os_s = out.hostSlice(u16).?;
+        const offset: usize = if (c.causal) len - c.sq_len else 0;
+
+        for (0..HQ) |hq| {
+            const hkv = hq / (HQ / HKV);
+            for (0..c.sq_len) |sq| {
+                const max_k: usize = if (c.causal) @min(@as(usize, len), offset + sq + 1) else @as(usize, len);
+                const min_k: usize = if (max_k > window_size) max_k - window_size else 0;
+                var scores: [10]f64 = undefined;
+                var max_s: f64 = -std.math.inf(f64);
+                for (min_k..max_k) |ki| {
+                    var dot: f64 = 0.0;
+                    for (0..D) |d| {
+                        const qv: f64 = qs.bf16ToF32(qs_s[(hq * c.sq_len + sq) * D + d]);
+                        const kv_v: f64 = qs.bf16ToF32(ks_s[(hkv * cap + ki) * D + d]);
+                        dot += qv * kv_v;
+                    }
+                    var sc = dot * @as(f64, scale);
+                    sc = @as(f64, softcap) * std.math.tanh(std.math.clamp(sc / @as(f64, softcap), -15.0, 15.0));
+                    scores[ki] = sc;
+                    if (sc > max_s) max_s = sc;
+                }
+                var denom: f64 = 0.0;
+                for (min_k..max_k) |ki| denom += @exp(scores[ki] - max_s);
+                for (0..D) |d| {
+                    var acc: f64 = 0.0;
+                    for (min_k..max_k) |ki| {
+                        const w = @exp(scores[ki] - max_s) / denom;
+                        acc += w * @as(f64, qs.bf16ToF32(vs_s[(hkv * cap + ki) * D + d]));
+                    }
+                    const got: f64 = qs.bf16ToF32(os_s[(hq * c.sq_len + sq) * D + d]);
+                    try std.testing.expectApproxEqAbs(acc, got, 0.025);
+                }
+            }
+        }
+    }
+}
+
 test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -4419,5 +4614,124 @@ test "gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs ll
         try ref.gdnStep(q.hostSlice(u16).?, k.hostSlice(u16).?, v.hostSlice(u16).?, decay.hostSlice(f32).?, beta.hostSlice(f32).?, ref_state, ref_out, RB, RH, RDK, RDV);
         for (ref_out, yr.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, BF16_ABS_FLOOR, BF16_1ULP_REL);
         for (ref_state, state.hostSlice(f32).?) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-5 * @max(@as(f32, 1.0), @abs(e)));
+    }
+}
+
+test "gpu: KernelBundle preflight and metallib loader reject missing/empty/precise/corrupt binaries cleanly" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const missing_metal: qs.KernelBundle = .{
+        .fn_name_z = "k_cuda_only",
+        .ptx_source = ".version 8.0\n",
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, ctx.dev.compileBundle(missing_metal));
+
+    const empty_metallib: qs.KernelBundle = .{
+        .fn_name_z = "k_empty_metallib",
+        .metallib_binary = "",
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(empty_metallib));
+
+    // Prebuilt metallib math mode is unknown: `.precise` is unconditionally refused.
+    const precise_metallib: qs.KernelBundle = .{
+        .fn_name_z = "k_precise_metallib",
+        .metallib_binary = "MTLB_UNKNOWN",
+        .math_mode = .precise,
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(precise_metallib));
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.dev.compileKernel(.metallib, "MTLB_UNKNOWN", "k_precise_metallib", .precise),
+    );
+
+    const corrupt_metallib: qs.KernelBundle = .{
+        .fn_name_z = "k_corrupt_metallib",
+        .metallib_binary = "NOT_A_VALID_MTLB_BINARY_PAYLOAD",
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(corrupt_metallib));
+}
+
+test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verifies output on Metal" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") orelse {
+        return error.MissingPrecompiledMetallib;
+    };
+    try std.testing.expect(std.mem.startsWith(u8, metallib, "MTLB"));
+
+    // Valid metallib with a non-existent entry name must fail cleanly.
+    const missing_fn_bundle: qs.KernelBundle = .{
+        .fn_name_z = "qs_no_such_kernel_xyz",
+        .metallib_binary = metallib,
+        .math_mode = .fast,
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(missing_fn_bundle));
+
+    // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = "qs_embed_take_f32",
+        .metallib_binary = metallib,
+        .math_mode = .fast,
+    };
+    var pipe = try ctx.dev.compileBundle(bundle);
+    defer pipe.deinit();
+
+    const EmbedParams = extern struct {
+        M: u32,
+        H: u32,
+        V: u32,
+        tile_copies: u32,
+    };
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    const v_rows: usize = 4;
+    const h_cols: usize = 8;
+    const m_ids: usize = 3;
+    const table = try arena.allocTensor(&.{ @intCast(v_rows), @intCast(h_cols) }, .float32);
+    const ids = try arena.allocTensor(&.{@intCast(m_ids)}, .int32);
+    const out = try arena.allocTensor(&.{ @intCast(m_ids), @intCast(h_cols) }, .float32);
+
+    const table_s = table.hostSlice(f32).?;
+    for (0..v_rows) |r| {
+        for (0..h_cols) |c| {
+            table_s[r * h_cols + c] = @as(f32, @floatFromInt(r)) * 10.0 + @as(f32, @floatFromInt(c)) + 0.5;
+        }
+    }
+    const ids_s = ids.hostSlice(i32).?;
+    ids_s[0] = 2;
+    ids_s[1] = -1; // wraps to V - 1 = 3
+    ids_s[2] = 0;
+    @memset(out.hostSlice(f32).?, -999.0);
+
+    const params: EmbedParams = .{
+        .M = @intCast(m_ids),
+        .H = @intCast(h_cols),
+        .V = @intCast(v_rows),
+        .tile_copies = 1,
+    };
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    enc.setPipeline(pipe);
+    try enc.setTensorReadOnly(table, 0);
+    try enc.setTensorReadOnly(ids, 1);
+    try enc.setTensor(out, 2);
+    try enc.setValue(EmbedParams, &params, 3);
+    try enc.dispatchThreads(.{ @intCast(h_cols), @intCast(m_ids), 1 }, .{ @intCast(h_cols), @intCast(m_ids), 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const expected_rows = [_]usize{ 2, 3, 0 };
+    const out_s = out.hostSlice(f32).?;
+    for (expected_rows, 0..) |src_row, m| {
+        for (0..h_cols) |c| {
+            const expected = table_s[src_row * h_cols + c];
+            const got = out_s[m * h_cols + c];
+            try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got)));
+        }
     }
 }
