@@ -2,6 +2,7 @@ package:
   name: quickengine
   version: 0.1.0
   kind: lib
+  license: Apache-2.0
   header: include/quickengine.h
   description: "Standalone Zero-MLX-Serve mlx_serve_engine_v1 & qs_engine_v1 C-ABI Engine Runtime for Quicksilver"
 

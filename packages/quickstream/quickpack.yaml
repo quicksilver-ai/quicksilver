@@ -2,6 +2,7 @@ package:
   name: quickstream
   version: 0.1.0
   kind: lib
+  license: Apache-2.0
   description: "Weight Streaming, Host DMA Staging Transfer Ring & Lock-Free Token/SSE Output Streaming for Quicksilver"
 
 toolchain:
