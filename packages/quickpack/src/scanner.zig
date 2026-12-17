@@ -10,7 +10,8 @@
 //! - Validates `.safetensors` and `.gguf` headers before skipping text scan (spoofed files emit
 //!   HIGH `spoofed-weight-file` and are still fully text-scanned)
 //! - Flags unsafe deserialization weight formats (`.pkl`, `.pickle`, `.pt`, `.pth`, `.ckpt`, `.joblib`)
-//! - Flags unexpected Mach-O (32/64/Fat32/Fat64) / ELF / PE native binaries outside anchored store dirs
+//! - Flags every Mach-O (32/64/Fat32/Fat64) / ELF / PE native binary as `unexpected-native-binary`;
+//!   only `qpk scan` over the store may drop that finding after matching `quickpack.lock`
 //! - Scans `.git/hooks` and `.git/config` (skipping only `.git/objects`, `.git/logs`, `.git/refs`)
 //! - Flags Unicode Trojan Source bidirectional control characters (U+061C, U+202A..U+202E, U+2066..U+2069)
 //! - Chunk-scans text/source/build/script files (up to 64 MiB, flagging >2 MiB and embedded NULs)
@@ -245,30 +246,6 @@ fn isGitHookOrConfig(path: []const u8) bool {
         std.mem.startsWith(u8, path, ".git/hooks/") or
         std.mem.endsWith(u8, path, "/.git/config") or
         std.mem.eql(u8, path, ".git/config");
-}
-
-fn hasDotDotSegment(path: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return true;
-    }
-    return false;
-}
-
-/// Only allow native binaries inside anchored store-relative binary directories (never arbitrary
-/// nested `/bin/` or `/plugins/` subdirectories inside downloaded packages).
-pub fn isExpectedBinaryDir(path: []const u8) bool {
-    var p = path;
-    while (std.mem.startsWith(u8, p, "./")) {
-        p = p[2..];
-    }
-    if (hasDotDotSegment(p)) return false;
-    return std.mem.startsWith(u8, p, ".quickpack/backends/") or
-        std.mem.startsWith(u8, p, ".quickpack/plugins/") or
-        std.mem.startsWith(u8, p, ".quickpack/bin/") or
-        std.mem.startsWith(u8, p, ".quickpack/runtime/") or
-        std.mem.startsWith(u8, p, "zig-out/bin/") or
-        std.mem.startsWith(u8, p, "zig-out/lib/");
 }
 
 pub fn detectNativeBinaryMagic(header: []const u8) ?[]const u8 {
@@ -761,9 +738,7 @@ fn scanSingleFile(allocator: Allocator, report: *ScanReport, path: []const u8, i
 
     if (detectNativeBinaryMagic(first_slice)) |kind| {
         report.bytes_scanned +|= st.size;
-        if (!isExpectedBinaryDir(path)) {
-            try report.addFinding(.high, path, 0, "unexpected-native-binary", kind);
-        }
+        try report.addFinding(.high, path, 0, "unexpected-native-binary", kind);
         return;
     }
 
@@ -1035,6 +1010,38 @@ pub fn scanPath(allocator: Allocator, target_path: []const u8) ScanError!ScanRep
     return report;
 }
 
+/// Formats the final `qpk scan` summary line. A zero-HIGH result is reported as
+/// "no known pattern", never as clean: the scanner matches known rules only.
+pub fn formatSummary(
+    buf: []u8,
+    files: usize,
+    bytes: u64,
+    high: usize,
+    medium: usize,
+    had_error: bool,
+) ![]const u8 {
+    if (high > 0) {
+        return std.fmt.bufPrint(buf, "qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED findings", .{
+            files,
+            bytes,
+            high,
+            medium,
+        });
+    }
+    if (had_error) {
+        return std.fmt.bufPrint(buf, "qpk scan: {d} files ({d} bytes) -> {d} MED findings; INCOMPLETE (scan errors; no known pattern in scanned files is not a pass)", .{
+            files,
+            bytes,
+            medium,
+        });
+    }
+    return std.fmt.bufPrint(buf, "qpk scan: {d} files ({d} bytes) -> 0 HIGH, {d} MED findings (no known pattern; heuristic scan, not a security verdict)", .{
+        files,
+        bytes,
+        medium,
+    });
+}
+
 fn hasFindingRule(report: *const ScanReport, sev: Severity, rule: []const u8) bool {
     for (report.findings.items) |f| {
         if (f.severity == sev and std.mem.eql(u8, f.rule, rule)) return true;
@@ -1042,21 +1049,44 @@ fn hasFindingRule(report: *const ScanReport, sev: Severity, rule: []const u8) bo
     return false;
 }
 
-test "quickpack.scanner: anchored isExpectedBinaryDir, 64-bit Fat Mach-O, and U+061C bidi" {
-    // Anchored store directories only.
-    try std.testing.expect(isExpectedBinaryDir(".quickpack/backends/libquickmetal.dylib"));
-    try std.testing.expect(isExpectedBinaryDir("./.quickpack/plugins/libturbonax.dylib"));
-    try std.testing.expect(isExpectedBinaryDir(".quickpack/bin/qpk"));
-    try std.testing.expect(isExpectedBinaryDir(".quickpack/runtime/current/qpk"));
-    try std.testing.expect(isExpectedBinaryDir("zig-out/bin/qpk"));
-    try std.testing.expect(isExpectedBinaryDir("zig-out/lib/libquicksilver.dylib"));
+test "quickpack.scanner: native binaries are always flagged, 64-bit Fat Mach-O, and U+061C bidi" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
 
-    // Arbitrary nested `/bin/`, `/plugins/`, `/zig-out/`, or `..` traversal must be rejected!
-    try std.testing.expect(!isExpectedBinaryDir(".quickpack/weights/evil/bin/backdoor"));
-    try std.testing.expect(!isExpectedBinaryDir(".quickpack/kernels/evil/plugins/hook.dylib"));
-    try std.testing.expect(!isExpectedBinaryDir(".quickpack/weights/evil/zig-out/bin/pwn"));
-    try std.testing.expect(!isExpectedBinaryDir(".quickpack/bin/../weights/evil/payload"));
-    try std.testing.expect(!isExpectedBinaryDir("/tmp/evil/bin/payload"));
+    // Store-shaped paths must not exempt a native binary in a standalone scan.
+    try tmp.dir.createDirPath(std.testing.io, "pkg/.quickpack/backends");
+    try tmp.dir.createDirPath(std.testing.io, "pkg/.quickpack/libs");
+    const macho = [_]u8{ 0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0 };
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/.quickpack/backends/libquickmetal.dylib", .data = &macho });
+    const elf = [_]u8{ 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/.quickpack/libs/libtrojan.so", .data = &elf });
+    const pkg_root = try std.fmt.allocPrint(alloc, "{s}/pkg", .{root});
+    defer alloc.free(pkg_root);
+    var rep = try scanPath(alloc, pkg_root);
+    defer rep.deinit();
+    var bare: usize = 0;
+    var lib: usize = 0;
+    for (rep.findings.items) |f| {
+        if (f.severity != .high or !std.mem.eql(u8, f.rule, "unexpected-native-binary")) continue;
+        if (std.mem.endsWith(u8, f.path, ".quickpack/backends/libquickmetal.dylib")) bare += 1;
+        if (std.mem.endsWith(u8, f.path, ".quickpack/libs/libtrojan.so")) lib += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), bare);
+    try std.testing.expectEqual(@as(usize, 1), lib);
+
+    // Scan summary never calls a zero-finding run clean.
+    var sbuf: [256]u8 = undefined;
+    const ok_sum = try formatSummary(&sbuf, 4, 10, 0, 1, false);
+    try std.testing.expect(std.mem.indexOf(u8, ok_sum, "no known pattern") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok_sum, "clean") == null);
+    const err_sum = try formatSummary(&sbuf, 4, 10, 0, 0, true);
+    try std.testing.expect(std.mem.indexOf(u8, err_sum, "INCOMPLETE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_sum, "clean") == null);
+    const high_sum = try formatSummary(&sbuf, 4, 10, 2, 0, false);
+    try std.testing.expect(std.mem.indexOf(u8, high_sum, "2 HIGH") != null);
 
     // 64-bit Fat Mach-O magic detection (both endiannesses).
     try std.testing.expectEqualStrings("Mach-O binary", detectNativeBinaryMagic(&.{ 0xCA, 0xFE, 0xBA, 0xBF }).?);

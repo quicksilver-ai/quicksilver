@@ -184,3 +184,56 @@ if "$qpk" install --endpoint cpu --allow-builds >log 2>&1; then exit 1; fi
 grep RuntimeLibraryConflict log
 cmp native.lock quickpack.lock
 cmp "$original" "$wired"
+
+# R27: `qpk scan` anchors store native binaries to quickpack.lock and never
+# calls a zero-finding run clean.
+"$qpk" scan >scan.log 2>&1
+grep -F 'no known pattern' scan.log
+if grep -Fq 'clean' scan.log; then cat scan.log; exit 1; fi
+cp "$wired" saved-wired
+printf '\177ELF\002\001\001\000' > "$wired"
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'unexpected-native-binary' scan.log
+cp saved-wired "$wired"
+cp "$original" saved-original
+printf '\177ELF\002\001\001\000' > "$original"
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lock-hash-mismatch' scan.log
+grep 'unexpected-native-binary' scan.log
+cp saved-original "$original"
+cp "$original" ".quickpack/backends/libextra.$suffix"
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'unexpected-native-binary' scan.log
+rm ".quickpack/backends/libextra.$suffix"
+"$qpk" scan >scan.log 2>&1
+
+# R29: the license pass over `.quickpack` fails closed on a missing, empty or
+# corrupt lock and still checks package directories the lock does not list.
+mkdir -p .quickpack/libs/gplpkg
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > .quickpack/libs/gplpkg/COPYING
+rm quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" != 0
+grep 'lockfile-missing' scan.log
+grep 'license-compliance' scan.log
+printf 'version: 2\nresolution: null\npackages: {}\n' > quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lockfile-empty' scan.log
+grep 'license-compliance' scan.log
+printf 'version: 2\npackages: {\n' > quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lockfile-invalid' scan.log
+cp native.lock quickpack.lock
+rm -rf .quickpack/libs/gplpkg
+"$qpk" scan >scan.log 2>&1
