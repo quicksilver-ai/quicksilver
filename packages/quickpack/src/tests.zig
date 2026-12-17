@@ -3541,7 +3541,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
     defer alloc.free(server_py);
 
     const script =
-        \\import hashlib, http.server, json, sys
+        \\import hashlib, http.server, json, os, socketserver, sys
         \\port_file = sys.argv[1]
         \\COMMIT_A = "1111111111111111111111111111111111111111"
         \\COMMIT_B = "2222222222222222222222222222222222222222"
@@ -3609,10 +3609,15 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         \\            return self.send_raw(200, b"[]", "application/json")
         \\        return self.send_raw(404, b"not found")
         \\
-        \\srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        \\class FastHTTPServer(http.server.ThreadingHTTPServer):
+        \\    def server_bind(self):
+        \\        socketserver.TCPServer.server_bind(self)
+        \\        self.server_name = "127.0.0.1"
+        \\        self.server_port = self.server_address[1]
+        \\
+        \\srv = FastHTTPServer(("127.0.0.1", 0), H)
         \\with open(port_file + ".tmp", "w") as f:
         \\    f.write(str(srv.server_address[1]))
-        \\import os
         \\os.replace(port_file + ".tmp", port_file)
         \\srv.serve_forever()
         \\
@@ -3623,7 +3628,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         .argv = &.{ "python3", server_py, port_file },
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .ignore,
+        .stderr = .inherit,
     });
     defer {
         child.kill(io);
@@ -3632,7 +3637,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
     var port_str: ?[]u8 = null;
     defer if (port_str) |ps| alloc.free(ps);
     var tries: usize = 0;
-    while (tries < 200) : (tries += 1) {
+    while (tries < 600) : (tries += 1) {
         if (std.Io.Dir.cwd().readFileAlloc(io, port_file, alloc, .limited(32))) |s| {
             port_str = s;
             break;
@@ -3745,7 +3750,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         // Move remote `main` to commit_b.
         const move_url = try std.fmt.allocPrint(alloc, "{s}/__move_main__", .{base_url});
         defer alloc.free(move_url);
-        const mv_res = try std.process.run(alloc, io, .{ .argv = &.{ "curl", "-fsSL", move_url } });
+        const mv_res = try std.process.run(alloc, io, .{ .argv = &.{ "curl", "-fsSL", "--noproxy", "127.0.0.1", move_url } });
         defer alloc.free(mv_res.stdout);
         defer alloc.free(mv_res.stderr);
 

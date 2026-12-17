@@ -1462,6 +1462,8 @@ pub fn installDepWithOptions(
                 auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
             }
 
+            const is_loopback_hf = std.mem.startsWith(u8, hf_base, "http://127.0.0.1:");
+
             // In resolution mode (`qpk lock`), resolve a moving ref once to its 40-hex commit SHA.
             if (!manifest.isFullCommitSha(rev)) {
                 const rev_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/revision/{s}", .{ hf_base, repo, rev });
@@ -1469,6 +1471,7 @@ pub fn installDepWithOptions(
                 var rev_args: std.ArrayListUnmanaged([]const u8) = .empty;
                 defer rev_args.deinit(allocator);
                 try rev_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
+                if (is_loopback_hf) try rev_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
                 if (auth_hdr) |ah| try rev_args.appendSlice(allocator, &.{ "-H", ah });
                 try rev_args.appendSlice(allocator, &.{ "--", rev_url });
                 const rev_json = try runCmdCapture(allocator, io, rev_args.items);
@@ -1492,6 +1495,7 @@ pub fn installDepWithOptions(
             var curl_args: std.ArrayListUnmanaged([]const u8) = .empty;
             defer curl_args.deinit(allocator);
             try curl_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
+            if (is_loopback_hf) try curl_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
             if (auth_hdr) |ah| try curl_args.appendSlice(allocator, &.{ "-H", ah });
             try curl_args.appendSlice(allocator, &.{ "--", api_url });
 
@@ -1538,6 +1542,7 @@ pub fn installDepWithOptions(
                 var dl_args: std.ArrayListUnmanaged([]const u8) = .empty;
                 defer dl_args.deinit(allocator);
                 try dl_args.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "-o", out_path });
+                if (is_loopback_hf) try dl_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
                 if (auth_hdr) |ah| try dl_args.appendSlice(allocator, &.{ "-H", ah });
                 try dl_args.appendSlice(allocator, &.{ "--", dl_url });
                 try runCmd(io, dl_args.items, .inherit);
