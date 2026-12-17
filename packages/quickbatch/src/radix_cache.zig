@@ -1,32 +1,41 @@
-//! `RadixPrefixCache` — Compressed-Edge Token-Sequence Radix Prefix Cache.
+//! `RadixPrefixCache` — Compressed-Edge Token-Sequence Radix Prefix Cache backed by `quicksilver.kv.Ledger`.
 //!
-//! Maps page-aligned token sequences (`page_size` tokens per KV page) onto a compressed radix
-//! tree of physical KV page IDs with optional SSM/GDN checkpoint handles.
+//! Maps page-aligned committed token sequences (`page_size` tokens per KV page) onto a compressed
+//! radix tree of ledger-referenced physical KV page IDs with optional SSM/GDN checkpoint handles.
 //!
 //! Core invariants:
+//! - Single page allocator (`B10`, `B11`): borrows `*kv.Ledger`. Every cached page in the tree
+//!   holds an explicit ledger radix reference (`radix_refs`). Inserting reads committed full pages
+//!   and tokens from the ledger (`B03`); eviction (`trim`) and `deinit` drop those refs directly
+//!   via `ledger.releaseRadixPage` without ever exposing freeable raw page IDs.
 //! - Compressed edges: multi-page runs live in a single tree node and split cleanly on page
 //!   boundaries when a diverging sequence shares a prefix, without invalidating existing child
 //!   node handles.
-//! - Ref-counted pinning: `pinChain(leaf)` increments `pin_count` on every node along the path
-//!   from `leaf` to root (exclusive). Therefore `node.pin_count == 0` if and only if neither
-//!   `node` nor any descendant of `node` is pinned.
+//! - Ref-counted pinning (`B04`, `B09`): `pinChain(leaf)` increments `pin_count` on every node
+//!   along the path from `leaf` to root (exclusive). `node.pin_count == 0` iff neither `node` nor
+//!   any descendant of `node` is pinned.
 //! - Exact byte accounting:
 //!     * `evictableBytes()`  = total resident bytes across all alive nodes.
-//!     * `reclaimableBytes()` = total bytes across all alive nodes with `pin_count == 0`
-//!                              (provably freeable by an eviction pass right now).
-//!     * `reclaimableBytesFor(tokens)` = `reclaimableBytes()` minus the unpinned bytes that
-//!       `tokens` itself would match and pin upon restore (prevents self-crediting admission bugs).
-//! - Deterministic LRU eviction: `trim` / `evictLru` evicts unpinned leaf blocks in strict
+//!     * `reclaimableBytes()` = total bytes across all alive nodes with `pin_count == 0`.
+//!     * `reclaimableBytesFor(tokens)` = `reclaimableBytes()` minus unpinned bytes that `tokens`
+//!       itself would match and pin upon restore (prevents self-crediting admission bugs).
+//! - Deterministic LRU eviction: `trim` / `trimSummary` evicts unpinned leaf blocks in strict
 //!   oldest-`last_access_tick` order (lowest node index tie-break), supporting tail-shrinking
-//!   of compressed leaf edges so exact page counts are freed without over-evicting shared prefixes.
+//!   of compressed leaf edges.
 
 const std = @import("std");
+const kv = @import("quicksilver").kv;
 
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{
     InvalidConfig,
     StaleHandle,
+    InvalidState,
+    ActiveLease,
+    InvalidPage,
+    SequenceTooLong,
+    WrongThread,
     OutOfMemory,
 };
 
@@ -87,7 +96,7 @@ const Node = struct {
     first_block_hash: u64 = 0,
     /// Owned compressed token sequence (`pages.items.len * page_size` tokens).
     tokens: std.ArrayListUnmanaged(i32) = .empty,
-    /// Owned physical KV page IDs corresponding 1-to-1 to blocks of `page_size` tokens.
+    /// Physical KV page IDs holding 1 ledger `radix_ref` each, 1-to-1 with `page_size` token blocks.
     pages: std.ArrayListUnmanaged(u32) = .empty,
     /// Children whose first block diverges after this edge.
     children: std.ArrayListUnmanaged(u32) = .empty,
@@ -102,8 +111,22 @@ const Node = struct {
     alive: bool = false,
 };
 
+fn mapLedgerError(err: kv.Error) Error {
+    return switch (err) {
+        error.StaleHandle => Error.StaleHandle,
+        error.InvalidState => Error.InvalidState,
+        error.ActiveLease => Error.ActiveLease,
+        error.InvalidPage => Error.InvalidPage,
+        error.SequenceTooLong => Error.SequenceTooLong,
+        error.WrongThread => Error.WrongThread,
+        error.OutOfMemory => Error.OutOfMemory,
+        else => Error.InvalidConfig,
+    };
+}
+
 pub const RadixPrefixCache = struct {
     allocator: Allocator,
+    ledger: *kv.Ledger,
     page_size: u32,
     bytes_per_page: u64,
     max_bytes: u64,
@@ -115,21 +138,24 @@ pub const RadixPrefixCache = struct {
     cached_pages: u32 = 0,
     alive_nodes: u32 = 0,
 
-    pub fn init(allocator: Allocator, page_size: u32) Error!RadixPrefixCache {
-        return initWithConfig(allocator, page_size, DEFAULT_BYTES_PER_PAGE, 0);
+    pub fn init(allocator: Allocator, ledger: *kv.Ledger) Error!RadixPrefixCache {
+        return initWithConfig(allocator, ledger, ledger.config().bytes_per_page, 0);
     }
 
     pub fn initWithConfig(
         allocator: Allocator,
-        page_size: u32,
+        ledger: *kv.Ledger,
         bytes_per_page: u64,
         max_bytes: u64,
     ) Error!RadixPrefixCache {
-        if (page_size == 0 or bytes_per_page == 0) return Error.InvalidConfig;
+        const lcfg = ledger.config();
+        const eff_bpp = if (bytes_per_page == 0) lcfg.bytes_per_page else bytes_per_page;
+        if (lcfg.page_size == 0 or eff_bpp == 0) return Error.InvalidConfig;
         var self: RadixPrefixCache = .{
             .allocator = allocator,
-            .page_size = page_size,
-            .bytes_per_page = bytes_per_page,
+            .ledger = ledger,
+            .page_size = lcfg.page_size,
+            .bytes_per_page = eff_bpp,
             .max_bytes = max_bytes,
         };
         // Sentinel root node at index 0 (never evicted, holds 0 pages).
@@ -138,10 +164,20 @@ pub const RadixPrefixCache = struct {
     }
 
     pub fn deinit(self: *RadixPrefixCache) void {
-        for (self.nodes.items) |*n| {
+        for (self.nodes.items[1..]) |*n| {
+            if (n.alive) {
+                for (n.pages.items) |pid| {
+                    self.ledger.releaseRadixPage(pid) catch {};
+                }
+            }
             n.tokens.deinit(self.allocator);
             n.pages.deinit(self.allocator);
             n.children.deinit(self.allocator);
+        }
+        if (self.nodes.items.len > 0) {
+            self.nodes.items[0].tokens.deinit(self.allocator);
+            self.nodes.items[0].pages.deinit(self.allocator);
+            self.nodes.items[0].children.deinit(self.allocator);
         }
         self.nodes.deinit(self.allocator);
         self.free_nodes.deinit(self.allocator);
@@ -222,7 +258,7 @@ pub const RadixPrefixCache = struct {
         prefix_children.appendAssumeCapacity(child_id);
 
         // Allocate the prefix node AFTER all slice allocations succeed.
-        // Note: `allocNodeSlot` may reallocate `self.nodes.items`, so re-fetch pointers below!
+        // Note: `allocNodeSlot` may reallocate `self.nodes.items`, so re-fetch pointers below.
         const prefix_id = try self.allocNodeSlot();
 
         const child = &self.nodes.items[child_id];
@@ -264,7 +300,6 @@ pub const RadixPrefixCache = struct {
         }
 
         self.alive_nodes += 1;
-        // Total `resident_bytes`, `reclaimable_bytes`, and `cached_pages` are invariant across split.
         return prefix_id;
     }
 
@@ -294,7 +329,6 @@ pub const RadixPrefixCache = struct {
                 unpinned_matched_bytes +|= @as(u64, k) * self.bytes_per_page;
             }
             if (k < cn.pages.items.len) {
-                // Stopped mid-edge.
                 break;
             }
             if (cn.ssm_checkpoint_id != 0) {
@@ -311,12 +345,12 @@ pub const RadixPrefixCache = struct {
         };
     }
 
-    /// Match the longest prefix of `tokens` at `page_size` granularity, copying matched physical
-    /// page IDs into `out_pages` and touching LRU timestamps along the matched path.
+    /// Match the longest prefix of `tokens` at `page_size` granularity, copying matched ledger
+    /// page IDs into `out_pages` (when non-null) and touching LRU timestamps along the matched path.
     /// Does not allocate or split edges; call `pinMatch` to split (if mid-edge) and pin.
-    pub fn matchPrefix(self: *RadixPrefixCache, tokens: []const i32, out_pages: []u32) PrefixMatch {
+    pub fn matchPrefix(self: *RadixPrefixCache, tokens: []const i32, out_pages: ?[]u32) PrefixMatch {
         const ps: usize = self.page_size;
-        const max_pages = @min(tokens.len / ps, out_pages.len);
+        const max_pages = if (out_pages) |buf| @min(tokens.len / ps, buf.len) else tokens.len / ps;
         if (max_pages == 0) return .{};
 
         self.tick += 1;
@@ -336,7 +370,9 @@ pub const RadixPrefixCache = struct {
             if (k == 0) break;
 
             cn.last_access_tick = now;
-            @memcpy(out_pages[page_off .. page_off + k], cn.pages.items[0..k]);
+            if (out_pages) |buf| {
+                @memcpy(buf[page_off .. page_off + k], cn.pages.items[0..k]);
+            }
             page_off += k;
 
             if (k < cn.pages.items.len) {
@@ -388,27 +424,105 @@ pub const RadixPrefixCache = struct {
         return target;
     }
 
-    /// Insert a page-aligned token prefix and its physical KV `page_ids` into the radix tree.
-    /// Existing identical prefix blocks are reused (their original `page_id`s are preserved);
-    /// diverging compressed edges are split cleanly on the divergence block boundary.
-    pub fn insertPrefix(
+    /// Match `tokens` in the radix tree, pin the matched chain, and attach token-verified pages
+    /// onto `seq_handle` through `Ledger.attachPrefix` (`B04`, `B11`, `E07`).
+    /// Never exposes raw page IDs to callers; unpins automatically if attach fails or matches 0.
+    pub fn attachPrefixToSeq(
         self: *RadixPrefixCache,
+        seq_handle: kv.SeqHandle,
         tokens: []const i32,
-        page_ids: []const u32,
-    ) Error!InsertResult {
-        return self.insertPrefixWithSsm(tokens, page_ids, 0);
+        out_match: ?*PrefixMatch,
+    ) Error!u32 {
+        self.ledger.checkOwnerThread() catch |err| return mapLedgerError(err);
+        const max_pages = tokens.len / self.page_size;
+        if (max_pages == 0) {
+            if (out_match) |o| o.* = .{};
+            return 0;
+        }
+
+        const matched_buf = self.allocator.alloc(u32, max_pages) catch return Error.OutOfMemory;
+        defer self.allocator.free(matched_buf);
+
+        var m = self.matchPrefix(tokens, matched_buf);
+        if (m.matched_pages == 0) {
+            if (out_match) |o| o.* = m;
+            return 0;
+        }
+
+        const pinned_leaf = try self.pinMatch(m);
+        errdefer if (pinned_leaf != 0) self.unpinChain(pinned_leaf);
+
+        const attached_tokens = self.ledger.attachPrefix(
+            seq_handle,
+            matched_buf[0..m.matched_pages],
+            tokens,
+        ) catch |err| return mapLedgerError(err);
+
+        if (attached_tokens == 0) {
+            if (pinned_leaf != 0) self.unpinChain(pinned_leaf);
+            if (out_match) |o| o.* = .{};
+            return 0;
+        }
+
+        m.leaf_node = pinned_leaf;
+        m.matched_tokens = attached_tokens;
+        m.matched_pages = attached_tokens / self.page_size;
+        m.exact_node_boundary = 1;
+        if (out_match) |o| o.* = m;
+        return attached_tokens;
     }
 
-    /// Same as `insertPrefix`, optionally attaching an SSM/GDN checkpoint handle to the leaf.
-    pub fn insertPrefixWithSsm(
+    /// Insert full committed pages from a live sequence (`handle`) in the shared `Ledger`,
+    /// clamped to `min(max_tokens, ledger.seqLen(handle))` (`B03`, `B11`).
+    /// Reads both page IDs and committed tokens exclusively from the ledger and retains 1 ledger
+    /// `radix_ref` per newly cached page.
+    pub fn insertFromSeq(
         self: *RadixPrefixCache,
-        tokens: []const i32,
-        page_ids: []const u32,
+        handle: kv.SeqHandle,
+        max_tokens: u32,
         ssm_checkpoint_id: u64,
     ) Error!InsertResult {
-        const ps: usize = self.page_size;
-        const full_pages = @min(tokens.len / ps, page_ids.len);
+        self.ledger.checkOwnerThread() catch |err| return mapLedgerError(err);
+        const ledger_len = self.ledger.seqLen(handle) catch |err| return mapLedgerError(err);
+        const usable = @min(max_tokens, ledger_len);
+        const full_pages: usize = usable / self.page_size;
         if (full_pages == 0) return .{};
+
+        const donated = self.allocator.alloc(u32, full_pages) catch return Error.OutOfMemory;
+        defer self.allocator.free(donated);
+
+        const retained_n = self.ledger.retainCommittedPages(handle, usable, donated) catch |err| return mapLedgerError(err);
+        if (retained_n == 0) return .{};
+
+        return self.insertAdoptedPages(donated[0..retained_n], ssm_checkpoint_id);
+    }
+
+    /// Adopt pages whose ledger `radix_refs` were ALREADY retained by `Ledger.end(h, keep_len, out)`
+    /// or `Ledger.retainCommittedPages(...)`. Releases redundant refs for already-cached prefixes
+    /// (and releases all unadopted refs on error). Reads exact tokens from `Ledger.pageCommittedTokens`.
+    pub fn insertAdoptedPages(
+        self: *RadixPrefixCache,
+        retained_page_ids: []const u32,
+        ssm_checkpoint_id: u64,
+    ) Error!InsertResult {
+        self.ledger.checkOwnerThread() catch |err| return mapLedgerError(err);
+        const full_pages = retained_page_ids.len;
+        if (full_pages == 0) return .{};
+
+        const ps: usize = self.page_size;
+        var adopted_from: usize = full_pages; // pages [0..adopted_from) still owned by caller/temp on error
+        errdefer for (retained_page_ids[0..adopted_from]) |pid| {
+            self.ledger.releaseRadixPage(pid) catch {};
+        };
+
+        // Gather exact committed tokens directly from the ledger (B03, B11).
+        const tok_buf = self.allocator.alloc(i32, full_pages * ps) catch return Error.OutOfMemory;
+        defer self.allocator.free(tok_buf);
+        for (retained_page_ids, 0..) |pid, i| {
+            const ptoks = self.ledger.pageCommittedTokens(pid) orelse return Error.InvalidPage;
+            if (ptoks.len != ps) return Error.InvalidPage;
+            @memcpy(tok_buf[i * ps .. (i + 1) * ps], ptoks);
+        }
 
         self.tick += 1;
         const now = self.tick;
@@ -418,7 +532,7 @@ pub const RadixPrefixCache = struct {
         var reused: u32 = 0;
 
         while (page_off < full_pages) {
-            const rem_toks = tokens[page_off * ps .. full_pages * ps];
+            const rem_toks = tok_buf[page_off * ps .. full_pages * ps];
             const first_blk = rem_toks[0..ps];
             const first_hash = hashBlock(first_blk);
 
@@ -449,11 +563,14 @@ pub const RadixPrefixCache = struct {
 
             var page_copy: std.ArrayListUnmanaged(u32) = .empty;
             errdefer page_copy.deinit(self.allocator);
-            page_copy.appendSlice(self.allocator, page_ids[page_off..full_pages]) catch return Error.OutOfMemory;
+            page_copy.appendSlice(self.allocator, retained_page_ids[page_off..full_pages]) catch return Error.OutOfMemory;
 
             // Reserve parent's child list slot before allocating node slot so we never leave an orphan.
             self.nodes.items[cur].children.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
             const new_id = try self.allocNodeSlot();
+
+            // Commit point: tree now owns radix_refs for retained_page_ids[page_off..full_pages].
+            adopted_from = page_off;
 
             const edge_bytes = @as(u64, rem_pages) * self.bytes_per_page;
             self.nodes.items[new_id] = .{
@@ -475,6 +592,11 @@ pub const RadixPrefixCache = struct {
             self.cached_pages += @intCast(rem_pages);
             self.alive_nodes += 1;
 
+            // Release redundant newly-retained refs for the already-cached prefix [0..page_off).
+            for (retained_page_ids[0..page_off]) |pid| {
+                self.ledger.releaseRadixPage(pid) catch {};
+            }
+
             return .{
                 .leaf_node = new_id,
                 .inserted_pages = @intCast(rem_pages),
@@ -484,7 +606,10 @@ pub const RadixPrefixCache = struct {
             };
         }
 
-        // Entire sequence matched existing nodes.
+        // Entire sequence matched existing nodes; release all newly-retained duplicate refs.
+        for (retained_page_ids) |pid| {
+            self.ledger.releaseRadixPage(pid) catch {};
+        }
         if (cur != 0 and ssm_checkpoint_id != 0) {
             self.nodes.items[cur].ssm_checkpoint_id = ssm_checkpoint_id;
         }
@@ -569,46 +694,28 @@ pub const RadixPrefixCache = struct {
     }
 
     /// Evict unpinned leaf pages in strict LRU order until at least `want_bytes` have been freed
-    /// (or no unpinned leaves remain). Optionally collects freed physical KV page IDs into
-    /// `out_freed_pages` (capped at `out_freed_pages.len` when provided and `cap_by_buffer` is true).
-    fn evictInternal(
-        self: *RadixPrefixCache,
-        want_bytes: u64,
-        out_freed_pages: ?[]u32,
-        cap_by_buffer: bool,
-    ) TrimResult {
+    /// (or no unpinned leaves remain), releasing each evicted page's ledger `radix_ref` directly.
+    /// Never exposes raw physical page IDs to callers (`B11`).
+    fn evictInternal(self: *RadixPrefixCache, want_bytes: u64) Error!TrimResult {
+        self.ledger.checkOwnerThread() catch |err| return mapLedgerError(err);
         var res: TrimResult = .{};
         if (want_bytes == 0) return res;
 
         const ps: usize = self.page_size;
         while (res.freed_bytes < want_bytes) {
-            const buf_rem: usize = if (out_freed_pages) |buf|
-                (if (@as(usize, res.freed_pages) < buf.len) buf.len - @as(usize, res.freed_pages) else 0)
-            else
-                std.math.maxInt(usize);
-            if (cap_by_buffer and buf_rem == 0) break;
-
             const vic_id = self.findLruLeaf() orelse break;
             const vic = &self.nodes.items[vic_id];
             const remaining_bytes = want_bytes - res.freed_bytes;
             const need_pages_u64 = std.math.divCeil(u64, remaining_bytes, self.bytes_per_page) catch std.math.maxInt(u64);
-            var take_pages: usize = @intCast(@min(need_pages_u64, @as(u64, vic.pages.items.len)));
-            if (cap_by_buffer) {
-                take_pages = @min(take_pages, buf_rem);
-            }
+            const take_pages: usize = @intCast(@min(need_pages_u64, @as(u64, vic.pages.items.len)));
             if (take_pages == 0) break;
 
-            // Pop `take_pages` from the tail of this compressed leaf edge (preserving prefix order).
+            // Release ledger radix refs for evicted tail pages back-to-front.
             const keep_pages = vic.pages.items.len - take_pages;
-            if (out_freed_pages) |buf| {
-                var i: usize = 0;
-                while (i < take_pages) : (i += 1) {
-                    const dst = @as(usize, res.freed_pages) + i;
-                    if (dst < buf.len) {
-                        // Evict from tail back-to-front deterministically.
-                        buf[dst] = vic.pages.items[vic.pages.items.len - 1 - i];
-                    }
-                }
+            var i: usize = 0;
+            while (i < take_pages) : (i += 1) {
+                const pid = vic.pages.items[vic.pages.items.len - 1 - i];
+                self.ledger.releaseRadixPage(pid) catch {};
             }
 
             const delta_bytes = @as(u64, take_pages) * self.bytes_per_page;
@@ -633,30 +740,15 @@ pub const RadixPrefixCache = struct {
     }
 
     /// Evict unpinned leaf blocks in deterministic LRU order until at least `want_bytes` are freed
-    /// (or all unpinned entries are evicted). Returns actual `freed_bytes`.
-    pub fn trim(self: *RadixPrefixCache, want_bytes: u64) u64 {
-        return self.evictInternal(want_bytes, null, false).freed_bytes;
+    /// (or all unpinned entries are evicted). Releases ledger refs directly and returns `freed_bytes`.
+    pub fn trim(self: *RadixPrefixCache, want_bytes: u64) Error!u64 {
+        return (try self.evictInternal(want_bytes)).freed_bytes;
     }
 
     /// Evict unpinned leaf blocks in deterministic LRU order up to `want_bytes`, returning the full
     /// `TrimResult` summary (`freed_bytes`, `freed_pages`, `evicted_nodes`).
-    pub fn trimSummary(self: *RadixPrefixCache, want_bytes: u64) TrimResult {
-        return self.evictInternal(want_bytes, null, false);
-    }
-
-    /// Evict unpinned leaf blocks up to `want_bytes` AND collect freed physical KV page IDs
-    /// into `out_freed_pages` (never evicting more pages than `out_freed_pages` can hold,
-    /// so no physical KV page ID is ever dropped).
-    pub fn trimCollect(self: *RadixPrefixCache, want_bytes: u64, out_freed_pages: []u32) TrimResult {
-        return self.evictInternal(want_bytes, out_freed_pages, true);
-    }
-
-    /// Evict up to `out_freed_pages.len` unpinned leaf blocks in deterministic LRU order.
-    /// Returns the number of evicted physical page IDs written to `out_freed_pages`.
-    pub fn evictLru(self: *RadixPrefixCache, out_freed_pages: []u32) usize {
-        if (out_freed_pages.len == 0) return 0;
-        const max_bytes = @as(u64, out_freed_pages.len) *| self.bytes_per_page;
-        return self.evictInternal(max_bytes, out_freed_pages, true).freed_pages;
+    pub fn trimSummary(self: *RadixPrefixCache, want_bytes: u64) Error!TrimResult {
+        return self.evictInternal(want_bytes);
     }
 
     /// Total resident cached bytes across all alive nodes (pinned + unpinned).

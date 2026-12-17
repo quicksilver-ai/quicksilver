@@ -1,17 +1,21 @@
-//! `Scheduler` — Continuous Batching, Memory Admission & Chunked Prefill-Interleave Planner.
+//! `Scheduler` — Continuous Batching, Memory Admission & Chunked Prefill-Interleave Planner
+//! backed by a single shared `quicksilver.kv.Ledger`.
 //!
-//! Integrates `RadixPrefixCache` and `SlotPool` into a deterministic, zero-stub serving scheduler:
+//! Integrates `RadixPrefixCache` and `SlotPool` over one borrowed `*kv.Ledger` (`B10`):
 //! - Memory admission controller with `Bill.fits()` / `Bill.fitsAfterEviction()` crediting ONLY
 //!   provably `reclaimable` cache bytes (never pinned residency or the prompt's own matched prefix).
 //! - Priority (`background` / `normal` / `high`) + anti-starvation aging + exclusive single-flight
 //!   admission without head-of-line blocking + memory-hold drain guard.
 //! - Chunked prefill budgeting with deterministic count- and wall-time-weighted decode interleaving
 //!   (`decode_share_bps`) plus chunk-boundary preemption for small / high-priority prompts.
-//! - Zero-allocation `B=1..64` `StepPlan` output (`.idle` | `.prefill_chunk` | `.decode_batch`)
-//!   carrying active slot IDs, token offsets/counts, speculative draft widths, prefix restore
-//!   offsets, and SSM/GDN checkpoint handles.
+//! - Zero-allocation `B=1..64` `StepPlan` output carrying 64-bit `SeqHandle`s (`B08`) and NO
+//!   caller-copy `kv_len` fact; uses `Ledger.planBind` to pre-evict reclaimable cache pages before
+//!   execution so Phase-1 `bind` allocates pages upfront (`B02`).
+//! - Commits read committed length and tokens exclusively from the ledger (`B03`), and mid-step
+//!   cancellation ends the handle in the ledger (`ending`/`draining`, `B07`).
 
 const std = @import("std");
+const kv = @import("quicksilver").kv;
 const radix_mod = @import("radix_cache.zig");
 const slot_mod = @import("slot_pool.zig");
 
@@ -24,7 +28,7 @@ pub const SlotPhase = slot_mod.SlotPhase;
 pub const RollbackResult = slot_mod.RollbackResult;
 
 pub const MAX_BATCH_SIZE: usize = 64;
-pub const MAX_DECODE_SHARE_BPS: u16 = 9000; // 90% max decode share (mirrors PREFILL_DECODE_SHARE_MAX)
+pub const MAX_DECODE_SHARE_BPS: u16 = 9000;
 
 pub const SUBMIT_FLAG_EXCLUSIVE: u8 = 1 << 0;
 pub const SUBMIT_FLAG_SKIP_PREFIX_CACHE: u8 = 1 << 1;
@@ -39,9 +43,12 @@ pub const Error = error{
     InvalidRequest,
     DuplicateRequestId,
     RequestNotFound,
+    StaleHandle,
     InvalidPhase,
+    ActiveLease,
     RefusedMemory,
     OutOfKvPages,
+    WrongThread,
     OutOfMemory,
 };
 
@@ -66,7 +73,7 @@ pub const AdmissionVerdict = enum(i32) {
 
 /// Memory admission bill (pinned C ABI layout).
 ///
-/// Proven invariant (`admit.zig` / `abi/engine.zig`):
+/// Proven invariant:
 /// - `evictable`: total resident cache bytes (pinned + unpinned).
 /// - `reclaimable`: bytes provably freeable right now (excluding pinned nodes AND any unpinned
 ///   prefix that this prompt itself will match and pin upon restore).
@@ -102,8 +109,6 @@ pub const SchedulerConfig = extern struct {
     batch_spec_max_slots: u16 = 1,
     /// Decode wall-time share in basis points (0..9000, default 2500 = 25%).
     decode_share_bps: u16 = 2500,
-    total_kv_pages: u32 = 4096,
-    page_size: u32 = 16,
     max_prefill_chunk_tokens: u32 = 2048,
     /// Prefill chunk cap while other slots are actively decoding (smooths ITL).
     interleave_prefill_chunk_tokens: u32 = 1024,
@@ -115,10 +120,11 @@ pub const SchedulerConfig = extern struct {
     boundary_max_tail: u32 = 1024,
     /// High-priority boundary admission threshold (tokens).
     priority_max_tail: u32 = 8192,
-    bytes_per_page: u64 = slot_mod.DEFAULT_BYTES_PER_PAGE,
-    /// Total KV + transient memory budget (0 = derive from `total_kv_pages * bytes_per_page`).
+    /// Byte size per KV page (`0` = inherit from `*kv.Ledger`).
+    bytes_per_page: u64 = 0,
+    /// Total KV + transient memory budget (`0` = derive from `ledger.num_pages * bytes_per_page`).
     memory_budget_bytes: u64 = 0,
-    /// Optional soft cap on radix prefix cache residency (0 = share `memory_budget_bytes`).
+    /// Optional soft cap on radix prefix cache residency (`0` = share `memory_budget_bytes`).
     radix_max_bytes: u64 = 0,
 };
 
@@ -133,18 +139,22 @@ pub const SubmitRequest = struct {
     transient_extra_bytes: u64 = 0,
 };
 
+/// Planned work item carrying a 64-bit `SeqHandle` (`B08`). Does NOT carry `kv_len` as a fact:
+/// execution leases derive readable/writable lengths strictly from the shared `Ledger`.
 pub const StepItem = extern struct {
     request_id: u64 = 0,
-    slot_id: u16 = 0,
-    priority: u8 = 1,
-    flags: u8 = 0,
+    seq_handle: u64 = 0,
     token_offset: u32 = 0,
     token_count: u32 = 0,
-    draft_width: u16 = 0,
-    _pad0: u16 = 0,
     cache_restore_offset: u32 = 0,
-    kv_len: u32 = 0,
+    draft_width: u16 = 0,
+    priority: u8 = 1,
+    flags: u8 = 0,
     ssm_checkpoint_handle: u64 = 0,
+
+    pub fn seqHandle(self: StepItem) kv.SeqHandle {
+        return kv.SeqHandle.fromU64(self.seq_handle);
+    }
 };
 
 pub const StepPlan = extern struct {
@@ -193,13 +203,15 @@ const PendingRequest = struct {
 
 pub const Scheduler = struct {
     allocator: Allocator,
+    ledger: *kv.Ledger,
     cfg: SchedulerConfig,
+    bytes_per_page: u64,
     slot_pool: SlotPool,
     radix_cache: RadixPrefixCache,
 
     pending: std.ArrayListUnmanaged(PendingRequest) = .empty,
-    /// Maps active `request_id -> slot_id` in O(1).
-    active_map: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    /// Maps active `request_id -> SeqHandle` in O(1) (`B08`).
+    active_map: std.AutoHashMapUnmanaged(u64, kv.SeqHandle) = .empty,
 
     // Memory & fairness state.
     live_reserved_bytes: u64 = 0,
@@ -213,20 +225,20 @@ pub const Scheduler = struct {
     decode_budget_ns: u64 = 0,
     decode_spent_ns: u64 = 0,
 
-    pub fn init(allocator: Allocator, cfg: SchedulerConfig) Error!Scheduler {
+    pub fn init(allocator: Allocator, ledger: *kv.Ledger, cfg: SchedulerConfig) Error!Scheduler {
+        const lcfg = ledger.config();
+        const eff_bpp: u64 = if (cfg.bytes_per_page == 0) lcfg.bytes_per_page else cfg.bytes_per_page;
         if (cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
-            cfg.total_kv_pages == 0 or cfg.page_size == 0 or
+            cfg.max_batch_size > lcfg.max_slots or
             cfg.max_prefill_chunk_tokens == 0 or cfg.interleave_prefill_chunk_tokens == 0 or
-            cfg.bytes_per_page == 0 or cfg.decode_share_bps > MAX_DECODE_SHARE_BPS)
+            eff_bpp == 0 or cfg.decode_share_bps > MAX_DECODE_SHARE_BPS)
         {
             return Error.InvalidConfig;
         }
 
-        var slot_pool = SlotPool.init(allocator, .{
+        var slot_pool = SlotPool.init(allocator, ledger, .{
             .max_slots = cfg.max_batch_size,
-            .total_pages = cfg.total_kv_pages,
-            .page_size = cfg.page_size,
-            .bytes_per_page = cfg.bytes_per_page,
+            .bytes_per_page = eff_bpp,
         }) catch |err| return switch (err) {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidConfig,
@@ -235,8 +247,8 @@ pub const Scheduler = struct {
 
         const radix_cache = RadixPrefixCache.initWithConfig(
             allocator,
-            cfg.page_size,
-            cfg.bytes_per_page,
+            ledger,
+            eff_bpp,
             cfg.radix_max_bytes,
         ) catch |err| return switch (err) {
             error.OutOfMemory => Error.OutOfMemory,
@@ -245,7 +257,9 @@ pub const Scheduler = struct {
 
         return .{
             .allocator = allocator,
+            .ledger = ledger,
             .cfg = cfg,
+            .bytes_per_page = eff_bpp,
             .slot_pool = slot_pool,
             .radix_cache = radix_cache,
         };
@@ -256,6 +270,11 @@ pub const Scheduler = struct {
             self.allocator.free(req.prompt_tokens);
         }
         self.pending.deinit(self.allocator);
+        // Teardown active slots first so their radix pins and ledger sequence refs release cleanly.
+        while (self.slot_pool.active_count > 0) {
+            const handle = self.slot_pool.active_slots[self.slot_pool.active_count - 1];
+            self.teardownSlot(handle, false);
+        }
         self.active_map.deinit(self.allocator);
         self.radix_cache.deinit();
         self.slot_pool.deinit();
@@ -265,18 +284,19 @@ pub const Scheduler = struct {
 
     pub fn effectiveMemoryBudget(self: *const Scheduler) u64 {
         if (self.cfg.memory_budget_bytes > 0) return self.cfg.memory_budget_bytes;
-        return @as(u64, self.cfg.total_kv_pages) *| self.cfg.bytes_per_page;
+        return @as(u64, self.ledger.config().num_pages) *| self.bytes_per_page;
     }
 
     pub fn availableMemoryBytes(self: *const Scheduler) u64 {
         const budget = self.effectiveMemoryBudget();
-        const used = self.live_reserved_bytes +| self.radix_cache.evictableBytes();
+        const draining_bytes = @as(u64, self.ledger.stats().draining_pages) *| self.bytes_per_page;
+        const used = self.live_reserved_bytes +| self.radix_cache.evictableBytes() +| draining_bytes;
         return budget -| used;
     }
 
     /// Compute the prompt-aware memory admission `Bill` (read-only, zero side effects).
     /// Credits ONLY provably reclaimable cache bytes (excluding both active pinned chains AND
-    /// any unpinned prefix this prompt itself will restore and pin).
+    /// any unpinned prefix this prompt itself will match and pin upon restore).
     pub fn computeBill(
         self: *const Scheduler,
         prompt_tokens: []const i32,
@@ -288,7 +308,7 @@ pub const Scheduler = struct {
         const total_pages = self.slot_pool.pagesForTokens(total_tokens);
         const peek = if (skip_prefix_cache) radix_mod.PeekResult{} else self.radix_cache.peekPrefix(prompt_tokens);
         const new_pages = total_pages -| peek.matched_pages;
-        const needed = (@as(u64, new_pages) *| self.cfg.bytes_per_page) +| transient_extra_bytes;
+        const needed = (@as(u64, new_pages) *| self.bytes_per_page) +| transient_extra_bytes;
         const evictable = self.radix_cache.evictableBytes();
         const reclaimable = if (skip_prefix_cache)
             self.radix_cache.reclaimableBytes()
@@ -321,32 +341,14 @@ pub const Scheduler = struct {
         if (out_bill) |b| b.* = bill;
         if (bill.fits()) return .admit;
         if (bill.fitsAfterEviction()) return .evict_and_admit;
-        // Never hold an intrinsically impossible request whose own bill exceeds the total budget.
         if (bill.needed > self.effectiveMemoryBudget()) return .refuse;
-        // If active slots hold memory or pins, hold in queue until they drain.
-        if (self.slot_pool.active_count > 0) return .hold_for_memory;
-        // Even with 0 active slots and all reclaimable cache evicted, this request cannot fit.
+        if (self.slot_pool.active_count > 0 or self.ledger.stats().ending_slots > 0) return .hold_for_memory;
         return .refuse;
     }
 
-    /// Evict at least `want_bytes` from `radix_cache` and return freed physical pages to `slot_pool`.
+    /// Evict at least `want_bytes` from `radix_cache`, releasing ledger radix refs directly (`B11`).
     pub fn evictFromCache(self: *Scheduler, want_bytes: u64) radix_mod.TrimResult {
-        var total: radix_mod.TrimResult = .{};
-        if (want_bytes == 0) return total;
-
-        var buf: [256]u32 = undefined;
-        while (total.freed_bytes < want_bytes) {
-            const rem = want_bytes - total.freed_bytes;
-            const res = self.radix_cache.trimCollect(rem, &buf);
-            if (res.freed_pages == 0) break;
-            for (buf[0..res.freed_pages]) |pid| {
-                self.slot_pool.releasePage(pid) catch {};
-            }
-            total.freed_bytes += res.freed_bytes;
-            total.freed_pages += res.freed_pages;
-            total.evicted_nodes += res.evicted_nodes;
-        }
-        return total;
+        return self.radix_cache.trimSummary(want_bytes) catch .{};
     }
 
     /// Trim excess cache residency above `radix_max_bytes` (if configured).
@@ -405,8 +407,9 @@ pub const Scheduler = struct {
     }
 
     /// Cancel a pending or active request cleanly (idempotent: returns `false` if unknown).
+    /// Active requests with open leases transition to `.ending` (pages `.draining`) in the ledger
+    /// until their in-flight lease completes (`B07`).
     pub fn cancel(self: *Scheduler, request_id: u64) bool {
-        // 1. Check pending queue.
         for (self.pending.items, 0..) |req, idx| {
             if (req.request_id == request_id) {
                 self.allocator.free(req.prompt_tokens);
@@ -414,18 +417,21 @@ pub const Scheduler = struct {
                 return true;
             }
         }
-        // 2. Check active slots.
-        const kv = self.active_map.fetchRemove(request_id) orelse return false;
-        const slot_id = kv.value;
-        self.teardownSlot(slot_id, false);
+        const kv_entry = self.active_map.fetchRemove(request_id) orelse return false;
+        self.teardownSlot(kv_entry.value, false);
         return true;
     }
 
-    /// Unpin prefix chain, release reservation, and free slot back to `slot_pool`.
-    fn teardownSlot(self: *Scheduler, slot_id: u16, commit_prefix: bool) void {
-        const s = self.slot_pool.get(slot_id) catch return;
+    /// Unpin prefix chain, release reservation, and end the sequence in the shared ledger.
+    fn teardownSlot(self: *Scheduler, handle: kv.SeqHandle, commit_prefix: bool) void {
+        const s = self.slot_pool.get(handle) catch return;
         if (commit_prefix and (s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
-            self.commitSlotPrefixToCache(slot_id);
+            const state = self.ledger.seqState(handle) catch .failed;
+            const open_leases = self.ledger.seqOpenLeaseCount(handle) catch 1;
+            if (state == .live and open_leases == 0) {
+                const max_keep = s.prompt_len +| s.generated_tokens;
+                self.commitSlotPrefixToCache(handle, max_keep);
+            }
         }
         if (s.prefix_leaf_node != 0) {
             self.radix_cache.unpinChain(s.prefix_leaf_node);
@@ -433,43 +439,31 @@ pub const Scheduler = struct {
         }
         self.live_reserved_bytes -|= s.reserved_bytes;
         s.reserved_bytes = 0;
-        self.slot_pool.releaseImmediate(slot_id) catch {};
+        _ = self.slot_pool.releaseImmediate(handle) catch {};
         _ = self.enforceRadixCap();
     }
 
-    /// Commit any full uncommitted KV pages on `slot_id` into `radix_cache`, retaining refcounts
-    /// for newly inserted pages and moving the slot's pinned leaf to the extended chain.
-    fn commitSlotPrefixToCache(self: *Scheduler, slot_id: u16) void {
-        const s = self.slot_pool.get(slot_id) catch return;
-        const ps: usize = self.cfg.page_size;
-        const committed_tokens = @min(@as(usize, s.kv_len), s.tokens.items.len);
-        const full_pages = @min(committed_tokens / ps, s.kv_pages.items.len);
+    /// Commit full ledger-committed pages under `min(max_tokens, ledger.seqLen(handle))` into
+    /// `radix_cache` (`B03`, `B11`), retaining ledger `radix_refs` and moving the slot's pin.
+    fn commitSlotPrefixToCache(self: *Scheduler, handle: kv.SeqHandle, max_tokens: u32) void {
+        const s = self.slot_pool.get(handle) catch return;
+        const ledger_len = self.ledger.seqLen(handle) catch return;
+        const ps = self.ledger.config().page_size;
+        const usable = @min(max_tokens, ledger_len);
+        const full_pages = usable / ps;
         if (full_pages == 0) return;
 
-        const full_tokens: u32 = @intCast(full_pages * ps);
+        const full_tokens = full_pages * ps;
         const exact_ssm = s.ssmHandleAt(full_tokens);
 
-        const ins = self.radix_cache.insertPrefixWithSsm(
-            s.tokens.items[0..full_tokens],
-            s.kv_pages.items[0..full_pages],
-            exact_ssm,
-        ) catch return;
+        const ins = self.radix_cache.insertFromSeq(handle, full_tokens, exact_ssm) catch return;
 
-        // Retain physical page refcounts ONLY for pages newly adopted by `radix_cache`.
         if (ins.inserted_pages > 0) {
-            const start = ins.reused_pages;
-            const end = start + ins.inserted_pages;
-            for (s.kv_pages.items[start..end]) |pid| {
-                self.slot_pool.retainPage(pid) catch {};
-            }
-            // Pages now live in `radix_cache.evictableBytes()`; drop them from `live_reserved_bytes`
-            // so memory accounting never double-counts cached pages.
             const shift_bytes = @min(s.reserved_bytes, ins.inserted_bytes);
             s.reserved_bytes -= shift_bytes;
             self.live_reserved_bytes -|= shift_bytes;
         }
 
-        // Move slot's pin to the new leaf node.
         if (ins.leaf_node != 0 and ins.leaf_node != s.prefix_leaf_node) {
             self.radix_cache.pinChain(ins.leaf_node);
             if (s.prefix_leaf_node != 0) {
@@ -477,14 +471,13 @@ pub const Scheduler = struct {
             }
             s.prefix_leaf_node = ins.leaf_node;
         }
-        s.shared_prefix_pages = @intCast(full_pages);
     }
 
     // ── Admission Scheduling (Fairness, Priority, Exclusivity, Boundary) ─────
 
     fn hasActiveExclusive(self: *const Scheduler) bool {
-        for (self.slot_pool.activeSlots()) |sid| {
-            const s = self.slot_pool.getConst(sid) catch continue;
+        for (self.slot_pool.activeSlots()) |handle| {
+            const s = self.slot_pool.getConst(handle) catch continue;
             if ((s.flags & SUBMIT_FLAG_EXCLUSIVE) != 0) return true;
         }
         return false;
@@ -494,7 +487,6 @@ pub const Scheduler = struct {
         const base: u8 = @intFromEnum(req.priority);
         const age = self.step_counter -| req.enqueued_step;
         if (age >= self.starvation_age_steps) {
-            // Anti-starvation boost: waiting background/normal requests rise above fresh ones.
             return 3;
         }
         return base;
@@ -515,13 +507,11 @@ pub const Scheduler = struct {
         return req.priority == .high and tail <= self.cfg.priority_max_tail;
     }
 
-    /// Admit eligible pending requests into free slots, respecting priority, anti-starvation,
-    /// exclusive single-flight, and memory admission (`Bill.fitsAfterEviction`).
+    /// Admit eligible pending requests into free ledger slots, respecting priority, anti-starvation,
+    /// exclusive single-flight, restore-before-evict (`B04`), and memory admission (`Bill`).
     fn admitPending(self: *Scheduler, evicted_pages: *u32, evicted_bytes: *u64) Error!void {
+        const ps = self.ledger.config().page_size;
         while (self.pending.items.len > 0 and self.slot_pool.freeSlotCount() > 0) {
-            // Anti-starvation memory-hold drain guard: if a previously held request has waited
-            // past `held_drain_steps`, only admit THAT request once it fits; don't let newcomers
-            // keep the pool occupied forever.
             var drain_idx: ?usize = null;
             for (self.pending.items, 0..) |*req, idx| {
                 if (req.held_since_step) |hs| {
@@ -560,10 +550,9 @@ pub const Scheduler = struct {
                     continue;
                 }
 
-                // Also verify physical pages can cover the prompt's uncached pages after eviction.
                 const peek = if (skip_cache) radix_mod.PeekResult{} else self.radix_cache.peekPrefix(req.prompt_tokens);
                 const prompt_new_pages = self.slot_pool.pagesForTokens(@intCast(req.prompt_tokens.len)) -| peek.matched_pages;
-                const reclaim_pages: u32 = @intCast(@min(bill.reclaimable / self.cfg.bytes_per_page, std.math.maxInt(u32)));
+                const reclaim_pages: u32 = @intCast(@min(bill.reclaimable / self.bytes_per_page, std.math.maxInt(u32)));
                 if (self.slot_pool.freePageCount() +| reclaim_pages < prompt_new_pages) {
                     if (req.held_since_step == null) {
                         req.held_since_step = self.step_counter;
@@ -596,17 +585,15 @@ pub const Scheduler = struct {
             const req = self.pending.items[chosen_idx];
             const skip_cache = (req.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) != 0;
 
-            // Step A: Match & pin this request's own prefix FIRST so subsequent eviction can NEVER
-            // evict the very prefix this request is restoring (the restore-before-evict invariant).
+            // Step A: Match & pin this request's own prefix FIRST (restore-before-evict, B04).
             var pinned_leaf: u32 = 0;
-            var matched_tokens: u32 = 0;
             var matched_ssm: u64 = 0;
             var matched_pages_owned: ?[]u32 = null;
             defer if (matched_pages_owned) |buf| self.allocator.free(buf);
             var matched_page_count: usize = 0;
 
             if (!skip_cache) {
-                const max_pages = req.prompt_tokens.len / self.cfg.page_size;
+                const max_pages = req.prompt_tokens.len / ps;
                 if (max_pages > 0) {
                     const matched_buf = self.allocator.alloc(u32, max_pages) catch return Error.OutOfMemory;
                     matched_pages_owned = matched_buf;
@@ -615,7 +602,6 @@ pub const Scheduler = struct {
                     if (m.matched_pages > 0) {
                         pinned_leaf = self.radix_cache.pinMatch(m) catch 0;
                         if (pinned_leaf != 0) {
-                            matched_tokens = m.matched_tokens;
                             matched_page_count = m.matched_pages;
                             matched_ssm = m.ssm_checkpoint_id;
                         }
@@ -643,7 +629,7 @@ pub const Scheduler = struct {
             const prompt_new_pages = self.slot_pool.pagesForTokens(@intCast(req.prompt_tokens.len)) -| @as(u32, @intCast(matched_page_count));
             if (self.slot_pool.freePageCount() < prompt_new_pages) {
                 const page_deficit = prompt_new_pages - self.slot_pool.freePageCount();
-                const trim_res = self.evictFromCache(@as(u64, page_deficit) * self.cfg.bytes_per_page);
+                const trim_res = self.evictFromCache(@as(u64, page_deficit) * self.bytes_per_page);
                 evicted_pages.* += trim_res.freed_pages;
                 evicted_bytes.* += trim_res.freed_bytes;
                 if (self.slot_pool.freePageCount() < prompt_new_pages) {
@@ -656,51 +642,61 @@ pub const Scheduler = struct {
                 }
             }
 
-            // Step C: Acquire slot from `slot_pool` and attach the pinned prefix pages.
-            const slot_id = self.slot_pool.acquire(
+            // Step C: Open sequence in ledger via `slot_pool` and attach token-verified prefix pages.
+            const handle = self.slot_pool.acquire(
                 req.request_id,
                 req.prompt_tokens,
                 req.max_new_tokens,
                 @intFromEnum(req.priority),
                 req.flags,
-            ) catch {
-                if (pinned_leaf != 0) self.radix_cache.unpinChain(pinned_leaf);
-                break;
+            ) catch |err| switch (err) {
+                error.WrongThread => return Error.WrongThread,
+                error.OutOfMemory => return Error.OutOfMemory,
+                else => {
+                    if (pinned_leaf != 0) self.radix_cache.unpinChain(pinned_leaf);
+                    break;
+                },
             };
 
+            var attached_tokens: u32 = 0;
             if (pinned_leaf != 0 and matched_page_count > 0) {
                 const mbuf = matched_pages_owned.?;
-                self.slot_pool.attachPrefixPages(
-                    slot_id,
+                attached_tokens = self.slot_pool.attachPrefixPages(
+                    handle,
                     mbuf[0..matched_page_count],
-                    matched_tokens,
                     pinned_leaf,
                     matched_ssm,
-                ) catch {
-                    self.slot_pool.releaseImmediate(slot_id) catch {};
-                    return Error.OutOfMemory;
+                ) catch |err| {
+                    _ = self.slot_pool.releaseImmediate(handle) catch {};
+                    return switch (err) {
+                        error.WrongThread => Error.WrongThread,
+                        else => Error.OutOfMemory,
+                    };
                 };
-                // Ownership of `pinned_leaf` transferred to the slot.
-                pinned_leaf = 0;
+                if (attached_tokens > 0) {
+                    pinned_leaf = 0; // Ownership transferred to slot.
+                } else {
+                    self.radix_cache.unpinChain(pinned_leaf);
+                    pinned_leaf = 0;
+                }
             }
 
-            // Step D: Record reservation, map request_id -> slot_id, and transition 100%-cached
+            // Step D: Record reservation, map request_id -> SeqHandle, and transition 100%-cached
             // prompts straight to `.decoding`.
-            const s = self.slot_pool.get(slot_id) catch unreachable;
+            const s = self.slot_pool.get(handle) catch unreachable;
             s.enqueued_step = req.enqueued_step;
             s.reserved_bytes = best_bill.needed;
             self.live_reserved_bytes += best_bill.needed;
 
-            self.active_map.put(self.allocator, req.request_id, slot_id) catch {
-                self.teardownSlot(slot_id, false);
+            self.active_map.put(self.allocator, req.request_id, handle) catch {
+                self.teardownSlot(handle, false);
                 return Error.OutOfMemory;
             };
 
-            if (matched_tokens >= s.prompt_len) {
-                self.slot_pool.transition(slot_id, .decoding) catch {};
+            if (attached_tokens >= s.prompt_len) {
+                self.slot_pool.transition(handle, .decoding) catch {};
             }
 
-            // Free pending prompt copy and remove from pending list.
             self.allocator.free(req.prompt_tokens);
             _ = self.pending.orderedRemove(chosen_idx);
         }
@@ -708,8 +704,6 @@ pub const Scheduler = struct {
 
     // ── Wall-Time Interleave Feedback ────────────────────────────────────────
 
-    /// Feed back measured step wall-clock duration (ns) so decode-share interleaving can schedule
-    /// `chunk_ns * share / (1 - share)` of decode work between prefill chunks.
     pub fn recordStepDuration(self: *Scheduler, kind: StepKind, elapsed_ns: u64) void {
         if (elapsed_ns == 0) return;
         switch (kind) {
@@ -743,11 +737,35 @@ pub const Scheduler = struct {
         return false;
     }
 
+    /// Consult `Ledger.planBind` for a formed plan and pre-evict reclaimable radix pages if
+    /// free ledger pages do not yet cover `new_pages` (including COW targets, `B02`/`B05`).
+    fn ensurePagesForPlan(self: *Scheduler, plan: *StepPlan) void {
+        if (plan.item_count == 0) return;
+        var bind_items: [MAX_BATCH_SIZE]kv.BindItem = undefined;
+        for (plan.slice(), 0..) |item, i| {
+            bind_items[i] = .{
+                .seq = item.seqHandle(),
+                .append = item.token_count,
+                .tokens = &.{},
+            };
+        }
+        const bp = self.ledger.planBind(bind_items[0..plan.item_count], .{}, null) catch return;
+        if (bp.fits_free_pages) return;
+        const free_now = self.ledger.stats().free_pages;
+        if (bp.new_pages > free_now) {
+            const deficit = bp.new_pages - free_now;
+            const trim_res = self.evictFromCache(@as(u64, deficit) * self.bytes_per_page);
+            plan.evicted_pages += trim_res.freed_pages;
+            plan.evicted_bytes += trim_res.freed_bytes;
+        }
+    }
+
     // ── B=1..64 Pooled Step Planner ──────────────────────────────────────────
 
-    /// Admit eligible pending requests and form the next deterministic `StepPlan`
-    /// (`.idle`, `.prefill_chunk`, or `.decode_batch`, up to `B=64` slots, zero heap allocs).
+    /// Admit eligible pending requests, form the next deterministic `StepPlan`, and pre-evict
+    /// any reclaimable radix pages needed so the executor's `Ledger.bind` succeeds (`B02`).
     pub fn planNextStep(self: *Scheduler) Error!StepPlan {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
         self.step_counter += 1;
 
         var plan: StepPlan = .{
@@ -788,21 +806,22 @@ pub const Scheduler = struct {
             self.fillPrefillChunkPlan(&plan, has_decode);
         }
 
+        self.ensurePagesForPlan(&plan);
         return plan;
     }
 
     fn fillPrefillChunkPlan(self: *const Scheduler, plan: *StepPlan, decoders_active: bool) void {
         plan.kind = @intFromEnum(StepKind.prefill_chunk);
 
-        const pre_slots = self.slot_pool.prefillingSlots();
-        const count = @min(pre_slots.len, MAX_BATCH_SIZE);
+        const pre_handles = self.slot_pool.prefillingSlots();
+        const count = @min(pre_handles.len, MAX_BATCH_SIZE);
         if (count == 0) {
             plan.kind = @intFromEnum(StepKind.idle);
             return;
         }
 
-        var ordered: [MAX_BATCH_SIZE]u16 = undefined;
-        @memcpy(ordered[0..count], pre_slots[0..count]);
+        var ordered: [MAX_BATCH_SIZE]kv.SeqHandle = undefined;
+        @memcpy(ordered[0..count], pre_handles[0..count]);
 
         const SortCtx = struct {
             pool: *const SlotPool,
@@ -813,18 +832,18 @@ pub const Scheduler = struct {
                 if (rem <= ctx.boundary_max_tail) return true;
                 return s.priority >= @intFromEnum(Priority.high) and rem <= ctx.priority_max_tail;
             }
-            fn lessThan(ctx: @This(), a: u16, b: u16) bool {
-                const sa = &ctx.pool.slots[a];
-                const sb = &ctx.pool.slots[b];
+            fn lessThan(ctx: @This(), a: kv.SeqHandle, b: kv.SeqHandle) bool {
+                const sa = &ctx.pool.slots[a.slot];
+                const sb = &ctx.pool.slots[b.slot];
                 if (sa.priority != sb.priority) return sa.priority > sb.priority;
                 const a_small = ctx.isSmall(sa);
                 const b_small = ctx.isSmall(sb);
                 if (a_small != b_small) return a_small;
                 if (sa.enqueued_step != sb.enqueued_step) return sa.enqueued_step < sb.enqueued_step;
-                return a < b;
+                return a.slot < b.slot;
             }
         };
-        std.sort.insertion(u16, ordered[0..count], SortCtx{
+        std.sort.insertion(kv.SeqHandle, ordered[0..count], SortCtx{
             .pool = &self.slot_pool,
             .boundary_max_tail = self.cfg.boundary_max_tail,
             .priority_max_tail = self.cfg.priority_max_tail,
@@ -837,9 +856,10 @@ pub const Scheduler = struct {
 
         var item_idx: usize = 0;
         var total_toks: u32 = 0;
-        for (ordered[0..count]) |sid| {
+        for (ordered[0..count]) |h| {
             if (budget == 0 or item_idx >= self.cfg.max_batch_size) break;
-            const s = &self.slot_pool.slots[sid];
+            if ((self.ledger.seqState(h) catch .failed) != .live) continue;
+            const s = &self.slot_pool.slots[h.slot];
             const rem = s.remainingPrefill();
             if (rem == 0) continue;
             const take = @min(rem, budget);
@@ -851,14 +871,13 @@ pub const Scheduler = struct {
 
             plan.items[item_idx] = .{
                 .request_id = s.request_id,
-                .slot_id = s.slot_id,
-                .priority = s.priority,
-                .flags = flags,
+                .seq_handle = h.toU64(),
                 .token_offset = s.prefilled_tokens,
                 .token_count = take,
-                .draft_width = 0,
                 .cache_restore_offset = s.cached_prefix_tokens,
-                .kv_len = s.kv_len,
+                .draft_width = 0,
+                .priority = s.priority,
+                .flags = flags,
                 .ssm_checkpoint_handle = s.ssm_state_handle,
             };
             item_idx += 1;
@@ -874,30 +893,32 @@ pub const Scheduler = struct {
     fn fillDecodeBatchPlan(self: *const Scheduler, plan: *StepPlan) void {
         plan.kind = @intFromEnum(StepKind.decode_batch);
 
-        const dec_slots = self.slot_pool.decodingSlots();
-        const count = @min(dec_slots.len, @min(self.cfg.max_batch_size, MAX_BATCH_SIZE));
+        const dec_handles = self.slot_pool.decodingSlots();
+        const count = @min(dec_handles.len, @min(self.cfg.max_batch_size, MAX_BATCH_SIZE));
         if (count == 0) {
             plan.kind = @intFromEnum(StepKind.idle);
             return;
         }
 
-        var ordered: [MAX_BATCH_SIZE]u16 = undefined;
-        @memcpy(ordered[0..count], dec_slots[0..count]);
+        var ordered: [MAX_BATCH_SIZE]kv.SeqHandle = undefined;
+        @memcpy(ordered[0..count], dec_handles[0..count]);
 
-        // Deterministic ascending `slot_id` order for bit-for-bit reproducible batched forwards.
+        // Deterministic ascending `slot` index order for bit-for-bit reproducible batched forwards.
         const asc = struct {
-            fn lessThan(_: void, a: u16, b: u16) bool {
-                return a < b;
+            fn lessThan(_: void, a: kv.SeqHandle, b: kv.SeqHandle) bool {
+                return a.slot < b.slot;
             }
         };
-        std.sort.insertion(u16, ordered[0..count], {}, asc.lessThan);
+        std.sort.insertion(kv.SeqHandle, ordered[0..count], {}, asc.lessThan);
 
         const batch_allows_spec = count <= self.cfg.batch_spec_max_slots;
         var item_idx: usize = 0;
         var total_toks: u32 = 0;
 
-        for (ordered[0..count]) |sid| {
-            const s = &self.slot_pool.slots[sid];
+        for (ordered[0..count]) |h| {
+            if ((self.ledger.seqState(h) catch .failed) != .live) continue;
+            const cur_len = self.ledger.seqLen(h) catch continue;
+            const s = &self.slot_pool.slots[h.slot];
             const rem = s.remainingDecode();
             if (rem == 0) continue;
 
@@ -917,14 +938,13 @@ pub const Scheduler = struct {
 
             plan.items[item_idx] = .{
                 .request_id = s.request_id,
-                .slot_id = s.slot_id,
+                .seq_handle = h.toU64(),
+                .token_offset = cur_len,
+                .token_count = tok_count,
+                .cache_restore_offset = s.cached_prefix_tokens,
+                .draft_width = draft_w,
                 .priority = s.priority,
                 .flags = flags,
-                .token_offset = s.kv_len,
-                .token_count = tok_count,
-                .draft_width = draft_w,
-                .cache_restore_offset = s.cached_prefix_tokens,
-                .kv_len = s.kv_len,
                 .ssm_checkpoint_handle = s.ssm_state_handle,
             };
             item_idx += 1;
@@ -938,43 +958,35 @@ pub const Scheduler = struct {
 
     // ── Execution Commits & Speculative Rollback ─────────────────────────────
 
-    /// Commit `tokens_processed` of prefill progress for `request_id`.
-    /// When prefill completes, commits full prompt pages into `radix_cache` and transitions
-    /// the slot `.prefilling -> .decoding`.
+    /// Commit `tokens_processed` of prefill progress for `request_id` after the executor bound
+    /// and completed its ledger lease (`B02`). Never allocates pages; verifies `ledger.seqLen`.
     pub fn commitPrefill(self: *Scheduler, request_id: u64, tokens_processed: u32, ssm_handle: u64) Error!void {
-        const slot_id = self.active_map.get(request_id) orelse return Error.RequestNotFound;
-        const s = self.slot_pool.get(slot_id) catch return Error.RequestNotFound;
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
+        const handle = self.active_map.get(request_id) orelse return Error.RequestNotFound;
+        const s = self.slot_pool.get(handle) catch return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidPhase;
 
-        const target_len = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
-        const need_pages = self.slot_pool.pagesForTokens(target_len);
-        const cur_pages: u32 = @intCast(s.kv_pages.items.len);
-        if (need_pages > cur_pages) {
-            const delta = need_pages - cur_pages;
-            if (self.slot_pool.freePageCount() < delta) {
-                const deficit_pages = delta - self.slot_pool.freePageCount();
-                _ = self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
-            }
-        }
-
-        self.slot_pool.advancePrefill(slot_id, tokens_processed, ssm_handle) catch |err| return switch (err) {
-            error.OutOfKvPages => Error.OutOfKvPages,
+        self.slot_pool.advancePrefill(handle, tokens_processed, ssm_handle) catch |err| return switch (err) {
+            error.StaleHandle => Error.StaleHandle,
+            error.WrongThread => Error.WrongThread,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
 
         if (s.prefilled_tokens >= s.prompt_len) {
-            if ((s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
-                self.commitSlotPrefixToCache(slot_id);
+            if ((s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0 and
+                (self.ledger.seqOpenLeaseCount(handle) catch 1) == 0)
+            {
+                self.commitSlotPrefixToCache(handle, s.prompt_len);
             }
-            self.slot_pool.transition(slot_id, .decoding) catch return Error.InvalidPhase;
+            self.slot_pool.transition(handle, .decoding) catch return Error.InvalidPhase;
             _ = self.enforceRadixCap();
         }
     }
 
-    /// Commit accepted decode tokens for `request_id`.
-    /// On `hit_eos` or `generated_tokens >= max_new_tokens`, commits full generated pages into
-    /// `radix_cache`, unpins prefix chain, and releases the slot cleanly back to `.free`.
+    /// Commit accepted decode tokens for `request_id` after the decode lease completes.
+    /// Never allocates pages (`B02`) and donates ONLY full pages under `ledger.seqLen(handle)`
+    /// into `radix_cache` on completion (`B03`, so an unwritten EOS token never enters the cache).
     pub fn commitDecode(
         self: *Scheduler,
         request_id: u64,
@@ -982,47 +994,55 @@ pub const Scheduler = struct {
         hit_eos: bool,
         ssm_handle: u64,
     ) Error!bool {
-        const slot_id = self.active_map.get(request_id) orelse return Error.RequestNotFound;
-        const s = self.slot_pool.get(slot_id) catch return Error.RequestNotFound;
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
+        const handle = self.active_map.get(request_id) orelse return Error.RequestNotFound;
+        const s = self.slot_pool.get(handle) catch return Error.StaleHandle;
         if (s.phase != .decoding) return Error.InvalidPhase;
 
-        const target_len = s.kv_len +| @as(u32, @intCast(accepted_tokens.len));
-        const need_pages = self.slot_pool.pagesForTokens(target_len);
-        const cur_pages: u32 = @intCast(s.kv_pages.items.len);
-        if (need_pages > cur_pages) {
-            const delta = need_pages - cur_pages;
-            if (self.slot_pool.freePageCount() < delta) {
-                const deficit_pages = delta - self.slot_pool.freePageCount();
-                _ = self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
-            }
-        }
-
-        self.slot_pool.appendDecodedTokens(slot_id, accepted_tokens, ssm_handle) catch |err| return switch (err) {
-            error.OutOfKvPages => Error.OutOfKvPages,
+        self.slot_pool.appendDecodedTokens(handle, accepted_tokens, ssm_handle) catch |err| return switch (err) {
+            error.StaleHandle => Error.StaleHandle,
+            error.WrongThread => Error.WrongThread,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
 
         if (hit_eos or s.generated_tokens >= s.max_new_tokens) {
             _ = self.active_map.remove(request_id);
-            self.teardownSlot(slot_id, true);
+            self.teardownSlot(handle, true);
             return true;
         }
         return false;
     }
 
-    /// Rewind `rejected_tokens` from an active `.decoding` slot on speculative verification mismatch.
+    /// Rewind `rejected_tokens` from an active `.decoding` slot via `Ledger.rewind` (`B05`, `B06`).
     pub fn rollbackSpeculative(self: *Scheduler, request_id: u64, rejected_tokens: u32) Error!RollbackResult {
-        const slot_id = self.active_map.get(request_id) orelse return Error.RequestNotFound;
-        return self.slot_pool.rewindSpeculative(slot_id, rejected_tokens) catch |err| return switch (err) {
-            error.InvalidTransition => Error.InvalidPhase,
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
+        const handle = self.active_map.get(request_id) orelse return Error.RequestNotFound;
+        return self.slot_pool.rewindSpeculative(handle, rejected_tokens) catch |err| return switch (err) {
+            error.StaleHandle => Error.StaleHandle,
+            error.ActiveLease => Error.ActiveLease,
+            error.InvalidTransition, error.InvalidState => Error.InvalidPhase,
+            error.WrongThread => Error.WrongThread,
+            else => Error.InvalidRequest,
+        };
+    }
+
+    /// Shrink-only rewind of an active slot to `target_kv_len` via `Ledger.rewind` (`B05`, `E02`).
+    pub fn rollbackTo(self: *Scheduler, request_id: u64, target_kv_len: u32) Error!RollbackResult {
+        self.ledger.checkOwnerThread() catch return Error.WrongThread;
+        const handle = self.active_map.get(request_id) orelse return Error.RequestNotFound;
+        return self.slot_pool.rollbackTo(handle, target_kv_len) catch |err| return switch (err) {
+            error.StaleHandle => Error.StaleHandle,
+            error.ActiveLease => Error.ActiveLease,
+            error.InvalidTransition, error.InvalidState => Error.InvalidPhase,
+            error.WrongThread => Error.WrongThread,
             else => Error.InvalidRequest,
         };
     }
 
     // ── Introspection ────────────────────────────────────────────────────────
 
-    pub fn slotForRequest(self: *const Scheduler, request_id: u64) ?u16 {
+    pub fn slotForRequest(self: *const Scheduler, request_id: u64) ?kv.SeqHandle {
         return self.active_map.get(request_id);
     }
 
