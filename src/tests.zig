@@ -66,6 +66,67 @@ test "buffer: WrapCache 16KB page boundary math" {
     try std.testing.expectEqual(@as(usize, 32768), b2.len);
 }
 
+test "types: alignUpChecked rounds up, rejects invalid alignments and overflow" {
+    const max = std.math.maxInt(usize);
+    try std.testing.expectEqual(@as(?usize, 0), qs.types.alignUpChecked(0, 256));
+    try std.testing.expectEqual(@as(?usize, 256), qs.types.alignUpChecked(1, 256));
+    try std.testing.expectEqual(@as(?usize, 256), qs.types.alignUpChecked(256, 256));
+    try std.testing.expectEqual(@as(?usize, 512), qs.types.alignUpChecked(257, 256));
+    try std.testing.expectEqual(@as(?usize, 42), qs.types.alignUpChecked(42, 1));
+    try std.testing.expectEqual(@as(?usize, qs.types.APPLE_PAGE_SIZE), qs.types.alignUpChecked(qs.types.APPLE_PAGE_SIZE, qs.types.APPLE_PAGE_SIZE));
+    // Largest value that still fits after adding alignment - 1.
+    try std.testing.expectEqual(@as(?usize, max - 255), qs.types.alignUpChecked(max - 255, 256));
+    // One past the boundary and maxInt overflow both return null.
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(max - 254, 256));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(max, 256));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(std.math.maxInt(usize), 256));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(std.math.maxInt(usize) - 16382, qs.types.APPLE_PAGE_SIZE));
+    // Zero and non-power-of-two alignments are refused.
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(1, 0));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(1, 3));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(1, 12));
+}
+
+test "types: Arena.init and allocBytes refuse align-up overflow without panicking" {
+    const Mock = struct {
+        var alloc_calls: usize = 0;
+        var last_len: usize = 0;
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            alloc_calls += 1;
+            last_len = len;
+            return .{ .raw = @ptrFromInt(0x2000), .host_ptr = null, .len = len, .domain = domain };
+        }
+    };
+    var vt = qs.backend.hip.vtable;
+    vt.bufferAlloc = Mock.bufAlloc;
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+
+    const max = std.math.maxInt(usize);
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max - 16382));
+    try std.testing.expectEqual(@as(usize, 0), Mock.alloc_calls);
+
+    // Largest capacity that does not overflow is aligned and passed through.
+    var ok = try qs.Arena.init(dev, max - 16383);
+    defer ok.deinit();
+    try std.testing.expectEqual(max - 16383, Mock.last_len);
+
+    // allocBytes fails closed when aligning the bump offset would overflow.
+    var edge: qs.Arena = .{
+        .buf = .{
+            .vt = &vt,
+            .raw = @ptrFromInt(0x2000),
+            .ptr = null,
+            .len = max - 16,
+            .domain = .unified_shared,
+        },
+        .offset = max - 16,
+    };
+    try std.testing.expectError(qs.Error.ArenaOutOfMemory, edge.allocBytes(16));
+    try std.testing.expectEqual(max - 16, edge.offset);
+}
+
 test "custom_kernel: MLX-compatible signature, shape_infos, attributes, and 31-slot guard" {
     const allocator = std.testing.allocator;
     const x = try qs.Tensor.initContiguous(null, 0, null, &.{ 4, 2048 }, .bfloat16);
