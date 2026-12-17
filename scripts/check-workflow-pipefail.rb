@@ -9,6 +9,14 @@
 
 require "yaml"
 
+def local_uses_outside_github?(uses)
+  return false unless uses.is_a?(String)
+  s = uses.strip
+  return false unless s.start_with?("./")
+  rel = s.sub(%r{\A\./+}, "")
+  !(rel == ".github" || rel.start_with?(".github/"))
+end
+
 def valid_pipefail_shell?(shell)
   return false unless shell.is_a?(String)
   tokens = shell.strip.split(/\s+/)
@@ -118,14 +126,22 @@ files.each do |path|
           end
         end
 
+        if local_uses_outside_github?(job["uses"])
+          errors << "#{path}: jobs.#{job_name}.uses references local path #{job["uses"].inspect} outside .github/"
+        end
+
         steps = job["steps"]
         next unless steps.is_a?(Array)
 
         steps.each_with_index do |step, idx|
-          next unless step.is_a?(Hash) && step.key?("shell")
+          next unless step.is_a?(Hash)
+          label = step["name"] || step["id"] || "index #{idx}"
+          if local_uses_outside_github?(step["uses"])
+            errors << "#{path}: jobs.#{job_name}.steps[#{label}].uses references local path #{step["uses"].inspect} outside .github/"
+          end
+          next unless step.key?("shell")
           step_shell = step["shell"]
           unless valid_pipefail_shell?(step_shell)
-            label = step["name"] || step["id"] || "index #{idx}"
             errors << "#{path}: jobs.#{job_name}.steps[#{label}].shell overrides shell without final -e/-o pipefail (got #{step_shell.inspect})"
           end
         end
@@ -139,10 +155,13 @@ files.each do |path|
     if steps.is_a?(Array)
       steps.each_with_index do |step, idx|
         next unless step.is_a?(Hash)
+        label = step["name"] || step["id"] || "index #{idx}"
+        if local_uses_outside_github?(step["uses"])
+          errors << "#{path}: runs.steps[#{label}].uses references local path #{step["uses"].inspect} outside .github/"
+        end
         next unless step.key?("run") || step.key?("shell")
         step_shell = step["shell"]
         unless valid_pipefail_shell?(step_shell)
-          label = step["name"] || step["id"] || "index #{idx}"
           errors << "#{path}: runs.steps[#{label}].shell missing or lacks final -e/-o pipefail (got #{step_shell.inspect})"
         end
       end
