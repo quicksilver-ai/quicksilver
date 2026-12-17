@@ -14,8 +14,8 @@
   ],
   "calls": [
     { "name": "qs_ln_sum", "arity": 5, "field": "" },
-    { "name": "rsqrt", "arity": 1, "field": "rsqrt" },
-    { "name": "exp", "arity": 1, "field": "ex" }
+    { "name": "metal::precise::rsqrt", "arity": 1, "field": "rsqrt" },
+    { "name": "metal::fast::exp", "arity": 1, "field": "ex" }
   ],
   "declarations": [
     {

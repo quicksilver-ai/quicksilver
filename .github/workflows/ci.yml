@@ -175,5 +175,6 @@ jobs:
           (cd "$isolated" && ruby plugins/test.rb)
           bash packages/quicklean/coverage/test.sh
           MLX_C_SRC="$RUNNER_TEMP/mlx-c" QWEN4_PLUGIN_SRC="$RUNNER_TEMP/qwen4-plugin" QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quicklean/quicksilver/abi/generate-coverage.sh --check
+          python3 -m unittest packages/quicklean/quicksilver/homology/test_generate.py -v
           ./zig-out/bin/qpk run quicklean
           ./zig-out/bin/qpk verify

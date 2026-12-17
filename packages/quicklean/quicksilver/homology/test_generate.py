@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Unit tests for homology/generate.py and fail-closed homology-map gates (L43, L46, L47, L49, L50, L51)."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import generate as gen  # noqa: E402
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+MAP_PATH = REPO_ROOT / "packages/quicklean/quicksilver/targets/homology-map.tsv"
+PRELUDES_PATH = REPO_ROOT / "packages/quicklean/quicksilver/targets/mlx-preludes.json"
+
+
+class HomologyGenerateTests(unittest.TestCase):
+    def test_manifest_and_preludes_consistent(self) -> None:
+        rows = gen.load_homology_map(MAP_PATH)
+        self.assertGreaterEqual(len(rows), 500)
+        preludes = json.loads(PRELUDES_PATH.read_text(encoding="utf-8"))
+        seen: set[str] = set()
+        for r in rows:
+            qk = r["qs_kernel"]
+            self.assertNotIn(qk, seen, f"duplicate qs_kernel {qk}")
+            seen.add(qk)
+            self.assertTrue((REPO_ROOT / r["qs_file"]).is_file(), f"missing {r['qs_file']}")
+            if r["kind"] == "non-homologous":
+                base = gen.base_kernel_name(qk)
+                self.assertNotIn("_mlx_", base)
+                self.assertFalse(base.startswith("qs_mlx_"))
+                self.assertEqual(r["mlx_file"], "-")
+                self.assertEqual(r["mlx_kernel"], "-")
+                self.assertEqual(r["template_instantiation"], "-")
+                reason = (r.get("notes") or "").strip()
+                self.assertTrue(reason and reason != "-", f"missing reason for non-homologous row {qk}")
+            else:
+                self.assertIn(r["mlx_file"], preludes, f"missing prelude entry for {r['mlx_file']}")
+                self.assertNotEqual(r["mlx_kernel"], "-")
+                self.assertNotEqual(r["template_instantiation"], "-")
+                if r["kind"] == "adapted":
+                    self.assertTrue(
+                        gen.parse_declared_buffer_mismatch(r.get("notes", "")),
+                        f"adapted row missing buf_mismatch= in notes: {qk}",
+                    )
+
+        for rel, cfg in preludes.items():
+            if not rel.endswith(".metal"):
+                self.assertTrue(
+                    cfg.get("preludes"),
+                    f"non-.metal MLX header must specify non-empty preludes: {rel}",
+                )
+
+    def test_effective_mlx_preludes_never_compiles_header_as_c(self) -> None:
+        self.assertEqual(
+            gen.effective_mlx_preludes("mlx/backend/metal/kernels/dot.h", {"preludes": []}),
+            ["#include <metal_stdlib>"],
+        )
+        self.assertEqual(
+            gen.effective_mlx_preludes("mlx/backend/metal/kernels/rms_norm.metal", {"preludes": []}),
+            [],
+        )
+
+    def test_extract_inline_splitk_accum(self) -> None:
+        msl, start_line = gen.extract_inline_splitk_accum(REPO_ROOT / gen.INLINE_SPLITK_ACCUM_FILE)
+        text = msl.decode("utf-8")
+        self.assertIn("kernel void qs_mlx_gemm_splitk_accum_bf16_f32(", text)
+        self.assertGreater(start_line, 1)
+
+    def test_resolve_host_name_strict_fail_closed(self) -> None:
+        direct_src = b'template [[host_name("qs_direct_k")]] [[kernel]] decltype(impl<4>) impl<4>;\n'
+        direct_decl = gen.AstDecl(
+            file="demo.metal",
+            kind="kernel_instantiation",
+            name="impl",
+            short_name="impl",
+            host_name="",
+            template_args=["4"],
+            template_type_params=[],
+            start=0,
+            stop=len(direct_src),
+            template_start=0,
+            template_stop=len(direct_src),
+            switch_cases=[],
+            op_eq_cases=[],
+            attrs=[{"kind": "MetalHostNameAttr", "start": 11, "stop": 35, "strings": []}],
+            params=[],
+        )
+        host, s, e = gen.resolve_host_name(direct_decl, direct_src)
+        self.assertEqual(host, "qs_direct_k")
+        self.assertEqual(direct_src[s:e], b'host_name("qs_direct_k")')
+
+        macro_src = b'QS_INST("qs_demo_k", impl, 4)\n'
+        macro_decl = gen.AstDecl(
+            file="demo.metal",
+            kind="kernel_instantiation",
+            name="impl",
+            short_name="impl",
+            host_name="",
+            template_args=["4"],
+            template_type_params=[],
+            start=0,
+            stop=10,
+            template_start=0,
+            template_stop=10,
+            switch_cases=[],
+            op_eq_cases=[],
+            attrs=[{"kind": "MetalHostNameAttr", "start": 0, "stop": 7, "strings": []}],
+            params=[],
+        )
+        with self.assertRaises(RuntimeError):
+            gen.resolve_host_name(macro_decl, macro_src)
+
+        host, s, e = gen.resolve_host_name(
+            macro_decl,
+            macro_src,
+            preprocessed_insts=[("qs_demo_k", "impl", ["4"], "template ...;")],
+        )
+        self.assertEqual(host, "qs_demo_k")
+        self.assertEqual((s, e), (0, 7))
+
+        no_attr_decl = gen.AstDecl(
+            file="demo.metal",
+            kind="kernel_instantiation",
+            name="impl",
+            short_name="impl",
+            host_name="",
+            template_args=["4"],
+            template_type_params=[],
+            start=0,
+            stop=10,
+            template_start=0,
+            template_stop=10,
+            switch_cases=[],
+            op_eq_cases=[],
+            attrs=[],
+            params=[],
+        )
+        with self.assertRaises(RuntimeError) as cm:
+            gen.resolve_host_name(
+                no_attr_decl,
+                macro_src,
+                preprocessed_insts=[("qs_demo_k", "impl", ["4"], "template ...;")],
+            )
+        self.assertIn("Missing HostNameAttr", str(cm.exception))
+
+    def _base_fixtures(self):
+        qs_kernels = {
+            ("src/metal/a.metal", "qs_k"): {
+                "span": "1-3",
+                "bytes": [b"kernel void qs_k() {}"],
+                "switch_cases": ["0", "1"],
+                "kind": "kernel",
+                "device_buffers": [("ro", "a", "float"), ("ro", "b", "float"), ("rw", "out", "float")],
+                "template_type_params": [],
+            }
+        }
+        qs_helpers: dict[tuple[str, str], dict] = {}
+        mlx_decls = {
+            ("mlx/a.h", "Add"): {"span": "mlx/a.h:1-5", "sha256": "a" * 64},
+            ("mlx/a.h", "Subtract"): {"span": "mlx/a.h:6-10", "sha256": "b" * 64},
+        }
+        mlx_insts = {
+            ("mlx/a.h", "v_Addfloat32float32"): {
+                "template_name": "binary_v",
+                "template_args": ["float", "float", "Add"],
+                "device_buffers": [("ro", "a", "float"), ("ro", "b", "float"), ("rw", "out", "float")],
+                "source_metal": "mlx/a.metal",
+            },
+            ("mlx/a.h", "v_Subtractfloat32float32"): {
+                "template_name": "binary_v",
+                "template_args": ["float", "float", "Subtract"],
+                "device_buffers": [("ro", "a", "float"), ("ro", "b", "float"), ("rw", "out", "float")],
+                "source_metal": "mlx/a.metal",
+            },
+        }
+        base_rows = [
+            {
+                "qs_file": "src/metal/a.metal",
+                "qs_kernel": "qs_k[op=0:add]",
+                "qs_op": "0",
+                "qs_helper": "-",
+                "family": "elem_binary",
+                "mlx_file": "mlx/a.h",
+                "mlx_kernel": "Add",
+                "template_instantiation": "v_Addfloat32float32",
+                "kind": "homologous",
+                "notes": "ok",
+            },
+            {
+                "qs_file": "src/metal/a.metal",
+                "qs_kernel": "qs_k[op=1:sub]",
+                "qs_op": "1",
+                "qs_helper": "-",
+                "family": "elem_binary",
+                "mlx_file": "mlx/a.h",
+                "mlx_kernel": "Subtract",
+                "template_instantiation": "v_Subtractfloat32float32",
+                "kind": "homologous",
+                "notes": "ok",
+            },
+        ]
+        return qs_kernels, qs_helpers, mlx_decls, mlx_insts, base_rows
+
+    def test_fail_closed_validation_and_qs_op(self) -> None:
+        qs_kernels, qs_helpers, mlx_decls, mlx_insts, base_rows = self._base_fixtures()
+        out = gen.build_tsv_rows(base_rows, qs_kernels, qs_helpers, mlx_decls, mlx_insts)
+        by_k = {r[0]: r for r in out}
+        self.assertEqual(by_k["qs_k[op=0:add]"][4], "homologous")
+        self.assertEqual(by_k["qs_k[op=0:add]"][9], "-")
+        self.assertEqual(by_k["qs_k[op=0:add]"][10], "unverified")
+        self.assertEqual(by_k["qs_k[op=0:add]"][11], "-")
+
+        for bad_note in ("", "   ", "-"):
+            nh_k = {
+                ("src/metal/a.metal", "qs_native_only"): {
+                    "span": "1-3",
+                    "bytes": [b"kernel void qs_native_only() {}"],
+                    "switch_cases": [],
+                    "kind": "kernel",
+                    "device_buffers": [],
+                    "template_type_params": [],
+                }
+            }
+            nh_rows = [
+                {
+                    "qs_file": "src/metal/a.metal",
+                    "qs_kernel": "qs_native_only",
+                    "qs_op": "-",
+                    "qs_helper": "-",
+                    "family": "llm_fused",
+                    "mlx_file": "-",
+                    "mlx_kernel": "-",
+                    "template_instantiation": "-",
+                    "kind": "non-homologous",
+                    "notes": bad_note,
+                }
+            ]
+            with self.assertRaises(RuntimeError) as cm:
+                gen.build_tsv_rows(nh_rows, nh_k, qs_helpers, mlx_decls, mlx_insts)
+            self.assertIn("non-homologous row requires a non-empty reason", str(cm.exception))
+
+        mlx_k = {
+            ("src/metal/a.metal", "qs_bf16_mlx_demo"): {
+                "span": "1-3",
+                "bytes": [b"kernel void qs_bf16_mlx_demo() {}"],
+                "switch_cases": [],
+                "kind": "kernel",
+                "device_buffers": [],
+                "template_type_params": [],
+            }
+        }
+        mlx_nh_rows = [
+            {
+                "qs_file": "src/metal/a.metal",
+                "qs_kernel": "qs_bf16_mlx_demo",
+                "qs_op": "-",
+                "qs_helper": "-",
+                "family": "norm",
+                "mlx_file": "-",
+                "mlx_kernel": "-",
+                "template_instantiation": "-",
+                "kind": "non-homologous",
+                "notes": "trying to exempt an _mlx_ kernel",
+            }
+        ]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(mlx_nh_rows, mlx_k, qs_helpers, mlx_decls, mlx_insts)
+        self.assertIn("MLX-homologous kernel cannot be marked non-homologous", str(cm.exception))
+
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(base_rows[:1], qs_kernels, qs_helpers, mlx_decls, mlx_insts)
+        self.assertIn("Unmapped switch cases", str(cm.exception))
+
+        extra_op = list(base_rows) + [
+            dict(base_rows[0], qs_kernel="qs_k[op=7:bogus]", qs_op="7")
+        ]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(extra_op, qs_kernels, qs_helpers, mlx_decls, mlx_insts)
+        self.assertIn("is not an AST op case", str(cm.exception))
+
+        no_sw_k = {
+            ("src/metal/a.metal", "qs_nosw"): {
+                "span": "1-3",
+                "bytes": [b"kernel void qs_nosw() {}"],
+                "switch_cases": [],
+                "kind": "kernel",
+                "device_buffers": [("ro", "a", "float"), ("ro", "b", "float"), ("rw", "out", "float")],
+                "template_type_params": [],
+            }
+        }
+        no_sw_rows = [dict(base_rows[0], qs_kernel="qs_nosw[op=0:add]", qs_op="0")]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(no_sw_rows, no_sw_k, qs_helpers, mlx_decls, mlx_insts)
+        self.assertIn("no AST op dispatch cases", str(cm.exception))
+
+        dup_op = [
+            base_rows[0],
+            dict(base_rows[1], qs_kernel="qs_k[op=0:dup_sub]", qs_op="0"),
+            base_rows[1],
+        ]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(dup_op, qs_kernels, qs_helpers, mlx_decls, mlx_insts)
+        self.assertIn("Duplicate (qs_file, kernel, qs_op)", str(cm.exception))
+
+        extra_k = dict(qs_kernels)
+        extra_k[("src/metal/a.metal", "qs_unmapped")] = {
+            "span": "4-5",
+            "bytes": [b"kernel void qs_unmapped() {}"],
+            "switch_cases": [],
+            "kind": "kernel",
+            "device_buffers": [],
+            "template_type_params": [],
+        }
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(base_rows, extra_k, qs_helpers, mlx_decls, mlx_insts)
+        self.assertIn("Unmapped Quicksilver Metal kernel", str(cm.exception))
+
+    def test_template_instantiation_and_buffer_type_validation(self) -> None:
+        qs_kernels, qs_helpers, mlx_decls, mlx_insts, base_rows = self._base_fixtures()
+
+        bogus = [dict(base_rows[0], template_instantiation="anything at all"), base_rows[1]]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(bogus, qs_kernels, qs_helpers, mlx_decls, mlx_insts)
+        self.assertIn("is not a real MLX AST instantiation", str(cm.exception))
+
+        wrong_functor = [
+            dict(base_rows[0], template_instantiation="v_Subtractfloat32float32"),
+            base_rows[1],
+        ]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(wrong_functor, qs_kernels, qs_helpers, mlx_decls, mlx_insts)
+        self.assertIn("does not match mlx_kernel 'Add'", str(cm.exception))
+
+        sm_qs = {
+            ("src/metal/qs_ops.metal", "qs_softmax_axis_small_bf16_to_f32"): {
+                "span": "1-10",
+                "bytes": [b"kernel void qs_softmax_axis_small_bf16_to_f32() {}"],
+                "switch_cases": [],
+                "kind": "kernel",
+                "device_buffers": [("ro", "src", "bfloat16_t"), ("rw", "dst", "float")],
+                "template_type_params": [],
+            }
+        }
+        sm_decls = {
+            ("mlx/softmax.h", "softmax_single_row"): {"span": "mlx/softmax.h:1-10", "sha256": "c" * 64}
+        }
+        sm_insts = {
+            ("mlx/softmax.h", "block_softmax_precise_bfloat16"): {
+                "template_name": "softmax_single_row",
+                "template_args": ["bfloat16_t", "float"],
+                "device_buffers": [("ro", "in", "bfloat16_t"), ("rw", "out", "bfloat16_t")],
+                "source_metal": "mlx/softmax.metal",
+            }
+        }
+        sm_rows = [
+            {
+                "qs_file": "src/metal/qs_ops.metal",
+                "qs_kernel": "qs_softmax_axis_small_bf16_to_f32",
+                "qs_op": "-",
+                "qs_helper": "-",
+                "family": "softmax",
+                "mlx_file": "mlx/softmax.h",
+                "mlx_kernel": "softmax_single_row",
+                "template_instantiation": "block_softmax_precise_bfloat16",
+                "kind": "homologous",
+                "notes": "wrong output dtype",
+            }
+        ]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(sm_rows, sm_qs, {}, sm_decls, sm_insts)
+        self.assertIn("rw:dst:float!=bfloat16_t", str(cm.exception))
+
+        tpl_qs = {
+            ("src/metal/g.metal", "qs_tpl"): {
+                "span": "1-5",
+                "bytes": [b"template <typename T> kernel void qs_tpl() {}"],
+                "switch_cases": [],
+                "kind": "kernel_template",
+                "device_buffers": [("ro", "a", "T"), ("rw", "out", "T")],
+                "template_type_params": ["T"],
+            }
+        }
+        tpl_decls = {("mlx/g.h", "gemm"): {"span": "mlx/g.h:1-5", "sha256": "d" * 64}}
+        tpl_inst_ok = {
+            ("mlx/g.h", "gemm_bf16"): {
+                "template_name": "gemm",
+                "template_args": ["bfloat16_t"],
+                "device_buffers": [("ro", "a", "bfloat16_t"), ("rw", "out", "bfloat16_t")],
+                "source_metal": "mlx/g.metal",
+            }
+        }
+        tpl_inst_bad = {
+            ("mlx/g.h", "gemm_bf16_f32"): {
+                "template_name": "gemm",
+                "template_args": ["bfloat16_t", "float"],
+                "device_buffers": [("ro", "a", "bfloat16_t"), ("rw", "out", "float")],
+                "source_metal": "mlx/g.metal",
+            }
+        }
+        tpl_row = [
+            {
+                "qs_file": "src/metal/g.metal",
+                "qs_kernel": "qs_tpl",
+                "qs_op": "-",
+                "qs_helper": "-",
+                "family": "gemm",
+                "mlx_file": "mlx/g.h",
+                "mlx_kernel": "gemm",
+                "template_instantiation": "gemm_bf16",
+                "kind": "homologous",
+                "notes": "ok",
+            }
+        ]
+        self.assertEqual(len(gen.build_tsv_rows(tpl_row, tpl_qs, {}, tpl_decls, tpl_inst_ok)), 1)
+        tpl_row_bad = [dict(tpl_row[0], template_instantiation="gemm_bf16_f32")]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(tpl_row_bad, tpl_qs, {}, tpl_decls, tpl_inst_bad)
+        self.assertIn("tparam:T:ro,rw!=none", str(cm.exception))
+
+    def test_adapted_kind_rules(self) -> None:
+        dot_qs = {
+            ("src/metal/qs_ops.metal", "qs_bf16_mlx_dot_product_bf16"): {
+                "span": "1-20",
+                "bytes": [b"kernel void qs_bf16_mlx_dot_product_bf16() {}"],
+                "switch_cases": [],
+                "kind": "kernel",
+                "device_buffers": [
+                    ("ro", "a", "bfloat16_t"),
+                    ("ro", "b", "bfloat16_t"),
+                    ("rw", "out", "bfloat16_t"),
+                ],
+                "template_type_params": [],
+            }
+        }
+        dot_decls = {("mlx/dot.h", "dot_product"): {"span": "mlx/dot.h:1-20", "sha256": "e" * 64}}
+        dot_insts = {
+            ("mlx/dot.h", "dot_product_bfloat16_it32_tg512_sg16"): {
+                "template_name": "dot_product",
+                "template_args": ["bfloat16_t", "32", "512", "16"],
+                "device_buffers": [
+                    ("ro", "a", "bfloat16_t"),
+                    ("ro", "b", "bfloat16_t"),
+                    ("rw", "output", "float"),
+                ],
+                "source_metal": "mlx/dot.metal",
+            },
+            ("mlx/dot.h", "dot_product_bf16_out"): {
+                "template_name": "dot_product",
+                "template_args": ["bfloat16_t"],
+                "device_buffers": [
+                    ("ro", "a", "bfloat16_t"),
+                    ("ro", "b", "bfloat16_t"),
+                    ("rw", "output", "bfloat16_t"),
+                ],
+                "source_metal": "mlx/dot.metal",
+            },
+        }
+        good_adapted = [
+            {
+                "qs_file": "src/metal/qs_ops.metal",
+                "qs_kernel": "qs_bf16_mlx_dot_product_bf16",
+                "qs_op": "-",
+                "qs_helper": "-",
+                "family": "dot",
+                "mlx_file": "mlx/dot.h",
+                "mlx_kernel": "dot_product",
+                "template_instantiation": "dot_product_bfloat16_it32_tg512_sg16",
+                "kind": "adapted",
+                "notes": "buf_mismatch=rw:out:bfloat16_t!=float — fuses sum+cast",
+            }
+        ]
+        out = gen.build_tsv_rows(good_adapted, dot_qs, {}, dot_decls, dot_insts)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0][4], "adapted")
+        self.assertEqual(out[0][9], "rw:out:bfloat16_t!=float")
+        self.assertEqual(out[0][10], "unverified")
+        self.assertEqual(out[0][11], "-")
+
+        bad_inst = [dict(good_adapted[0], template_instantiation="nonexistent_host_name")]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(bad_inst, dot_qs, {}, dot_decls, dot_insts)
+        self.assertIn("is not a real MLX AST instantiation", str(cm.exception))
+
+        matching_adapted = [dict(good_adapted[0], template_instantiation="dot_product_bf16_out")]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(matching_adapted, dot_qs, {}, dot_decls, dot_insts)
+        self.assertIn("must use kind='homologous'", str(cm.exception))
+
+        missing_decl = [dict(good_adapted[0], notes="no mismatch tag")]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(missing_decl, dot_qs, {}, dot_decls, dot_insts)
+        self.assertIn("must declare AST mismatch in notes", str(cm.exception))
+
+        wrong_decl = [dict(good_adapted[0], notes="buf_mismatch=rw:out:half!=float")]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(wrong_decl, dot_qs, {}, dot_decls, dot_insts)
+        self.assertIn("differs from AST mismatch", str(cm.exception))
+
+    def test_vl_d_fail_closed_gates(self) -> None:
+        qs_dir = REPO_ROOT / "packages/quicklean/quicksilver"
+        env = {k: v for k, v in os.environ.items() if k != "MLX_SRC"}
+
+        res = subprocess.run(
+            ["bash", str(qs_dir / "homology/check.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("INCOMPLETE:", res.stderr)
+
+        self.assertFalse((qs_dir / "QuicksilverProofs/GeneratedHomology/RmsNorm.lean").exists())
+        self.assertFalse((qs_dir / "homology/rms-norm-contract.lean").exists())
+        self.assertFalse((REPO_ROOT / "docs/METAL-HOMOLOGY.tsv").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
