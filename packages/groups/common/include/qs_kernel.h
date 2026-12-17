@@ -48,19 +48,25 @@ typedef unsigned char      qs_u8;
 typedef signed char        qs_i8;
 typedef unsigned short     qs_u16;
 typedef uint               qs_u32;
+typedef int                qs_i32;
 typedef unsigned long      qs_u64;
 
 #define QS_DEVICE          inline
 #define QS_FORCEINLINE     __attribute__((always_inline))
 #define QS_FUNC            static inline
+#define QS_STATIC_CONSTEXPR static constexpr constant
 #define QS_KERNEL          extern "C" kernel void
 #define QS_GLOBAL_PTR(T)       device T*
 #define QS_GLOBAL_CONST_PTR(T) const device T*
+#define QS_CONST_PTR(T)        constant const T*
 #define QS_CONST_REF(T)        const T
 #define QS_SHARED_PTR(T)       threadgroup T*
 #define QS_SHARED(T, name, N)  threadgroup T name[N]
+#define QS_BUF_ATTR(idx)          [[buffer(idx)]]
 #define QS_BUF_IN(T, name, slot)  const device T* name [[buffer(slot)]]
 #define QS_BUF_OUT(T, name, slot) device T* name [[buffer(slot)]]
+#define QS_BUF_CONST(T, name, slot)  constant const T* name [[buffer(slot)]]
+#define QS_BUF_SHARED(T, name, slot) threadgroup T* name [[buffer(slot)]]
 #define QS_PARAM(T, name, slot)   constant T& name [[buffer(slot)]]
 #define QS_METAL_ATTRS \
     , uint3 qs_tgid3  [[threadgroup_position_in_grid]] \
@@ -124,16 +130,22 @@ typedef unsigned char      qs_u8;
 typedef signed char        qs_i8;
 typedef unsigned short     qs_u16;
 typedef unsigned int       qs_u32;
+typedef int                qs_i32;
 typedef unsigned long long qs_u64;
 
 #define QS_FORCEINLINE         __attribute__((always_inline))
+#define QS_STATIC_CONSTEXPR    static constexpr
 #define QS_METAL_ATTRS
 #define QS_METAL_PASS_ATTRS
 #define QS_GLOBAL_PTR(T)       T*
 #define QS_GLOBAL_CONST_PTR(T) const T*
+#define QS_CONST_PTR(T)        const T*
 #define QS_CONST_REF(T)        const T&
+#define QS_BUF_ATTR(idx)
 #define QS_BUF_IN(T, name, slot)  const T* name
 #define QS_BUF_OUT(T, name, slot) T* name
+#define QS_BUF_CONST(T, name, slot)  const T* name
+#define QS_BUF_SHARED(T, name, slot) T* name
 #define QS_PARAM(T, name, slot)   T name
 
 #if defined(__CUDACC_RTC__)
@@ -339,8 +351,37 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
     return __atomic_fetch_max(addr, val, __ATOMIC_RELAXED);
 }
 
+#elif defined(QS_HOST_ABI_CHECK)
+// Host C++14 compile-time ABI & signature verification target (no device intrinsics executed).
+#define QS_DEVICE             inline
+#define QS_FUNC               static inline
+#define QS_EXTERN_DEVICE      extern "C"
+#define QS_KERNEL             extern "C" void
+#define QS_SHARED_PTR(T)      T*
+#define QS_SHARED(T, name, N) T name[N]
+#define QS_HW_WARP_SIZE       32u
+#define QS_BLOCK_IDX_X()      0u
+#define QS_BLOCK_IDX_Y()      0u
+#define QS_THREAD_IDX_X()     0u
+#define QS_THREAD_IDX_Y()     0u
+#define QS_BLOCK_DIM_X()      1u
+#define QS_BLOCK_DIM_Y()      1u
+#define QS_THREAD_IDX_FLAT()  0u
+#define QS_HW_LANE_ID()       0u
+#define QS_HW_WARP_ID()       0u
+#define QS_FENCE_TG()         ((void)0)
+#define QS_FENCE_DEV()        ((void)0)
+#define QS_BARRIER_TG()       ((void)0)
+#define QS_BARRIER_DEV()      ((void)0)
+#define QS_SHFL_XOR_F32(v, mask)   ((void)(mask), (v))
+#define QS_SHFL_DOWN_F32(v, delta) ((void)(delta), (v))
+#define QS_SHFL_IDX_F32(v, lane)   ((void)(lane), (v))
+#define QS_SHFL_XOR_U32(v, mask)   ((void)(mask), (v))
+#define QS_SHFL_DOWN_U32(v, delta) ((void)(delta), (v))
+#define QS_SHFL_IDX_U32(v, lane)   ((void)(lane), (v))
+
 #else
-#error "Unsupported target for qs_kernel.h (expected Metal MSL, CUDA NVRTC/Clang/NVPTX, or AMD HIP AMDGCN)"
+#error "Unsupported target for qs_kernel.h (expected Metal MSL, CUDA NVRTC/Clang/NVPTX, AMD HIP AMDGCN, or QS_HOST_ABI_CHECK)"
 #endif
 
 QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_bits(float x) {
@@ -418,6 +459,9 @@ struct qs_bf16 {
 struct qs_f16 {
     qs_u16 bits;
 };
+QS_STATIC_ASSERT(sizeof(qs_u32) == 4, "qs_u32 must be 4 bytes");
+QS_STATIC_ASSERT(sizeof(qs_i32) == 4, "qs_i32 must be 4 bytes");
+QS_STATIC_ASSERT(sizeof(qs_u64) == 8, "qs_u64 must be 8 bytes");
 QS_STATIC_ASSERT(sizeof(qs_bf16) == 2, "qs_bf16 must be 2 bytes");
 QS_STATIC_ASSERT(sizeof(qs_f16) == 2, "qs_f16 must be 2 bytes");
 
@@ -561,6 +605,27 @@ struct QsLoaderParams {
     qs_u32 scales_row_stride_bytes;
     qs_u32 flags;
     qs_u64 expert_stride_bytes[5];
+};
+
+// Compile-time type identity and fusion hook tree combinators (#223, strictly C++14).
+template <typename A, typename B>
+struct qs_is_same {
+    QS_STATIC_CONSTEXPR bool value = false;
+};
+template <typename A>
+struct qs_is_same<A, A> {
+    QS_STATIC_CONSTEXPR bool value = true;
+};
+
+struct QsIdentityHook {
+    QS_STATIC_CONSTEXPR bool is_identity = true;
+};
+
+template <typename Pro, typename Mid, typename Epi>
+struct QsChain {
+    typedef Pro prologue_t;
+    typedef Mid node_t;
+    typedef Epi epilogue_t;
 };
 
 // Zero-overhead empty hook primitives for #223 compile-time template slots.

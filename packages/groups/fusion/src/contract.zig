@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Zero-default comptime fusion contract vocabulary (`quickgroup-fusion`, FUS-1).
+//!
+//! Single source of truth for Kernel Groups (#221), Zero-Overhead Fusion (#223),
+//! `quickformats` device-side loader nodes (#177), and VL-E1 (#249 rows R02-R03).
+//!
+//! Invariants:
+//! - Reuses single-owner enums from `quicksilver` (`MathOrder`, `DType`, `BackendKind`,
+//!   `MAX_METAL_BUFFERS`) and `quickformats` (`manifest.TransformKind`, `QuantFormat`)
+//!   with zero copied enums.
+//! - ZERO default field values on any contract, slot, or node struct (R02): omitting
+//!   any field is a Zig compile error, and unknown enum integers fail closed (`fromInt`).
+//! - Carries NO declared precision, fast-math, tail-safety, or cross-lane kernel facts;
+//!   those return only when computed from compiled AIR by the G-AIR reader.
+//! - Register counts and shared-memory sizes are intentionally absent here: they come
+//!   exclusively from post-compile compiler statistics.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const qf = @import("quickformats");
+
+pub const ParseError = error{UnknownEnumValue};
+
+// Single-owner re-exports (no copies).
+pub const MathOrder = qs.types.MathOrder;
+pub const DType = qs.types.DType;
+pub const BackendKind = qs.BackendKind;
+pub const MAX_METAL_BUFFERS: u8 = @intCast(qs.types.MAX_METAL_BUFFERS);
+pub const TransformKind = qf.manifest.TransformKind;
+pub const QuantFormat = qf.QuantFormat;
+
+pub fn mathOrderFromInt(v: u8) ParseError!MathOrder {
+    return std.enums.fromInt(MathOrder, v) orelse ParseError.UnknownEnumValue;
+}
+
+pub fn backendKindFromInt(v: u8) ParseError!BackendKind {
+    return std.enums.fromInt(BackendKind, v) orelse ParseError.UnknownEnumValue;
+}
+
+pub fn dtypeFromInt(v: u8) ParseError!DType {
+    return std.enums.fromInt(DType, v) orelse ParseError.UnknownEnumValue;
+}
+
+pub fn maxBufferBindings(backend: BackendKind) u8 {
+    return switch (backend) {
+        .metal => MAX_METAL_BUFFERS,
+        .cuda, .hip, .rdna4_hsa => 64,
+    };
+}
+
+pub const BackendMask = struct {
+    metal: bool,
+    cuda: bool,
+    hip: bool,
+    rdna4_hsa: bool,
+
+    pub fn intersect(a: BackendMask, b: BackendMask) BackendMask {
+        return .{
+            .metal = a.metal and b.metal,
+            .cuda = a.cuda and b.cuda,
+            .hip = a.hip and b.hip,
+            .rdna4_hsa = a.rdna4_hsa and b.rdna4_hsa,
+        };
+    }
+
+    pub fn contains(self: BackendMask, backend: BackendKind) bool {
+        return switch (backend) {
+            .metal => self.metal,
+            .cuda => self.cuda,
+            .hip => self.hip,
+            .rdna4_hsa => self.rdna4_hsa,
+        };
+    }
+
+    pub fn isEmpty(self: BackendMask) bool {
+        return !(self.metal or self.cuda or self.hip or self.rdna4_hsa);
+    }
+};
+
+pub const NodeRole = enum(u8) {
+    core_gemv = 0,
+    core_map = 1,
+    core_rope = 2,
+    source_loader = 3,
+    hook_prologue = 4,
+    hook_epilogue = 5,
+    prepass_reduce = 6,
+    k_fold = 7,
+
+    pub fn fromInt(v: u8) ParseError!NodeRole {
+        return std.enums.fromInt(NodeRole, v) orelse ParseError.UnknownEnumValue;
+    }
+};
+
+pub const SlotKind = enum(u8) {
+    act = 0,
+    act_prepass = 1,
+    weight = 2,
+    k_fold = 3,
+    store = 4,
+    map_in = 5,
+    prologue_chain = 6,
+    epilogue_chain = 7,
+
+    pub fn fromInt(v: u8) ParseError!SlotKind {
+        return std.enums.fromInt(SlotKind, v) orelse ParseError.UnknownEnumValue;
+    }
+};
+
+pub const Granularity = enum(u8) {
+    element = 0,
+    block_1d = 1,
+    tile_2d = 2,
+    row_segment = 3,
+
+    pub fn fromInt(v: u8) ParseError!Granularity {
+        return std.enums.fromInt(Granularity, v) orelse ParseError.UnknownEnumValue;
+    }
+};
+
+/// Element/storage value type composed strictly from single-owner `DType` and `QuantFormat`.
+pub const ValueType = union(enum) {
+    dtype: DType,
+    quant: QuantFormat,
+
+    pub fn eql(a: ValueType, b: ValueType) bool {
+        return switch (a) {
+            .dtype => |da| switch (b) {
+                .dtype => |db| da == db,
+                .quant => false,
+            },
+            .quant => |qa| switch (b) {
+                .quant => |qb| qa == qb,
+                .dtype => false,
+            },
+        };
+    }
+
+    pub fn cppTypeName(self: ValueType) []const u8 {
+        return switch (self) {
+            .dtype => |d| switch (d) {
+                .bool_, .uint8 => "qs_u8",
+                .int8 => "qs_i8",
+                .uint16, .int16 => "qs_u16",
+                .uint32 => "qs_u32",
+                .int32 => "qs_i32",
+                .uint64, .int64 => "qs_u64",
+                .float16 => "qs_f16",
+                .float32 => "float",
+                .bfloat16 => "qs_bf16",
+            },
+            .quant => |q| switch (q) {
+                .fp16 => "qs_f16",
+                .bf16 => "qs_bf16",
+                .hint8_h256, .gguf_q8_0, .bitnet_i2_s => "qs_i8",
+                else => "qs_u8",
+            },
+        };
+    }
+};
+
+pub const ValueTypeSet = struct {
+    dtypes: []const DType,
+    quants: []const QuantFormat,
+
+    pub fn contains(self: ValueTypeSet, vt: ValueType) bool {
+        return switch (vt) {
+            .dtype => |d| blk: {
+                for (self.dtypes) |x| {
+                    if (x == d) break :blk true;
+                }
+                break :blk false;
+            },
+            .quant => |q| blk: {
+                for (self.quants) |x| {
+                    if (x == q) break :blk true;
+                }
+                break :blk false;
+            },
+        };
+    }
+};
+
+/// Exact `(input -> output)` type pair for a node or slot (zero defaults).
+pub const TypePair = struct {
+    in: ValueType,
+    out: ValueType,
+
+    pub fn eql(a: TypePair, b: TypePair) bool {
+        return a.in.eql(b.in) and a.out.eql(b.out);
+    }
+};
+
+/// Width ratio between input and output logical elements (e.g. `1:1` normal, `2:1` gated).
+pub const WidthRatio = struct {
+    in_width: u16,
+    out_width: u16,
+
+    pub fn eql(a: WidthRatio, b: WidthRatio) bool {
+        return a.in_width == b.in_width and a.out_width == b.out_width;
+    }
+
+    pub fn isValid(self: WidthRatio) bool {
+        return self.in_width > 0 and self.out_width > 0;
+    }
+};
+
+/// Tile shape in `(M, N, K)` elements (zero defaults; every dimension must be > 0).
+pub const TileShape = struct {
+    m: u16,
+    n: u16,
+    k: u16,
+
+    pub fn eql(a: TileShape, b: TileShape) bool {
+        return a.m == b.m and a.n == b.n and a.k == b.k;
+    }
+
+    pub fn isValid(self: TileShape) bool {
+        return self.m > 0 and self.n > 0 and self.k > 0;
+    }
+};
+
+pub const TransformSet = struct {
+    none: bool,
+    fwht_256: bool,
+    fwht_block: bool,
+    g_idx_perm: bool,
+
+    pub const only_none: TransformSet = .{
+        .none = true,
+        .fwht_256 = false,
+        .fwht_block = false,
+        .g_idx_perm = false,
+    };
+
+    pub fn contains(self: TransformSet, t: TransformKind) bool {
+        return switch (t) {
+            .none => self.none,
+            .fwht_256 => self.fwht_256,
+            .fwht_block => self.fwht_block,
+            .g_idx_perm => self.g_idx_perm,
+        };
+    }
+};
+
+pub const ContextMask = struct {
+    row_idx: bool,
+    col_idx: bool,
+    k_idx: bool,
+    batch_idx: bool,
+    group_idx: bool,
+    lane_idx: bool,
+    warp_idx: bool,
+    row_len: bool,
+    head_idx: bool,
+
+    pub const empty: ContextMask = .{
+        .row_idx = false,
+        .col_idx = false,
+        .k_idx = false,
+        .batch_idx = false,
+        .group_idx = false,
+        .lane_idx = false,
+        .warp_idx = false,
+        .row_len = false,
+        .head_idx = false,
+    };
+
+    pub fn isSubsetOf(need: ContextMask, avail: ContextMask) bool {
+        if (need.row_idx and !avail.row_idx) return false;
+        if (need.col_idx and !avail.col_idx) return false;
+        if (need.k_idx and !avail.k_idx) return false;
+        if (need.batch_idx and !avail.batch_idx) return false;
+        if (need.group_idx and !avail.group_idx) return false;
+        if (need.lane_idx and !avail.lane_idx) return false;
+        if (need.warp_idx and !avail.warp_idx) return false;
+        if (need.row_len and !avail.row_len) return false;
+        if (need.head_idx and !avail.head_idx) return false;
+        return true;
+    }
+};
+
+pub const LoadSchedule = enum(u8) {
+    default = 0,
+    load_before_prologue = 1,
+
+    pub fn fromInt(v: u8) ParseError!LoadSchedule {
+        return std.enums.fromInt(LoadSchedule, v) orelse ParseError.UnknownEnumValue;
+    }
+};
+
+/// Temporary home per op-args Q1; op-contract PR 7 moves `OperandRole` into `src/op_contract/`.
+pub const OperandRole = enum(u8) {
+    none = 0,
+    buffer_ro = 1,
+    buffer_rw = 2,
+    scalar_u32 = 3,
+    scalar_i32 = 4,
+    scalar_f32 = 5,
+    scalar_u64 = 6,
+
+    pub fn fromInt(v: u8) ParseError!OperandRole {
+        return std.enums.fromInt(OperandRole, v) orelse ParseError.UnknownEnumValue;
+    }
+
+    pub fn isBuffer(self: OperandRole) bool {
+        return self == .buffer_ro or self == .buffer_rw;
+    }
+
+    pub fn isScalar(self: OperandRole) bool {
+        return switch (self) {
+            .scalar_u32, .scalar_i32, .scalar_f32, .scalar_u64 => true,
+            else => false,
+        };
+    }
+};
+
+pub const AddrSpace = enum(u8) {
+    none = 0,
+    device_global = 1,
+    constant = 2,
+    threadgroup = 3,
+
+    pub fn fromInt(v: u8) ParseError!AddrSpace {
+        return std.enums.fromInt(AddrSpace, v) orelse ParseError.UnknownEnumValue;
+    }
+};
+
+pub const AddrSpaceSet = struct {
+    none: bool,
+    device_global: bool,
+    constant: bool,
+    threadgroup: bool,
+
+    pub fn contains(self: AddrSpaceSet, a: AddrSpace) bool {
+        return switch (a) {
+            .none => self.none,
+            .device_global => self.device_global,
+            .constant => self.constant,
+            .threadgroup => self.threadgroup,
+        };
+    }
+};
+
+pub const IndexDomain = enum(u8) {
+    none = 0,
+    element = 1,
+    row = 2,
+    col = 3,
+    block = 4,
+    group = 5,
+    tile = 6,
+    flat_param = 7,
+
+    pub fn fromInt(v: u8) ParseError!IndexDomain {
+        return std.enums.fromInt(IndexDomain, v) orelse ParseError.UnknownEnumValue;
+    }
+};
+
+pub const IndexDomainSet = struct {
+    none: bool,
+    element: bool,
+    row: bool,
+    col: bool,
+    block: bool,
+    group: bool,
+    tile: bool,
+    flat_param: bool,
+
+    pub fn contains(self: IndexDomainSet, d: IndexDomain) bool {
+        return switch (d) {
+            .none => self.none,
+            .element => self.element,
+            .row => self.row,
+            .col => self.col,
+            .block => self.block,
+            .group => self.group,
+            .tile => self.tile,
+            .flat_param => self.flat_param,
+        };
+    }
+};
+
+/// Buffer-only operand facts (scalars carry only their `OperandRole` tag, never a `ValueType`).
+pub const BufferOperand = struct {
+    value_type: ValueType,
+    addr_space: AddrSpace,
+    index_domain: IndexDomain,
+};
+
+pub const OperandSpec = union(enum) {
+    none: void,
+    buffer_ro: BufferOperand,
+    buffer_rw: BufferOperand,
+    scalar_u32: void,
+    scalar_i32: void,
+    scalar_f32: void,
+    scalar_u64: void,
+
+    pub fn role(self: OperandSpec) OperandRole {
+        return switch (self) {
+            .none => .none,
+            .buffer_ro => .buffer_ro,
+            .buffer_rw => .buffer_rw,
+            .scalar_u32 => .scalar_u32,
+            .scalar_i32 => .scalar_i32,
+            .scalar_f32 => .scalar_f32,
+            .scalar_u64 => .scalar_u64,
+        };
+    }
+
+    pub fn buffer(self: OperandSpec) ?BufferOperand {
+        return switch (self) {
+            .buffer_ro => |b| b,
+            .buffer_rw => |b| b,
+            else => null,
+        };
+    }
+};
+
+/// Single operand declaration owned by a node (buffers and in-struct scalars; zero defaults).
+pub const OperandDecl = struct {
+    name: []const u8,
+    spec: OperandSpec,
+    required: bool,
+};
+
+/// Constraints imposed by a core slot on every non-`.none` buffer operand of attached children.
+pub const OperandConstraints = struct {
+    allowed_value_types: ValueTypeSet,
+    allowed_addr_spaces: AddrSpaceSet,
+    allowed_index_domains: IndexDomainSet,
+    max_buffers: u8,
+};
+
+/// Slot acceptance contract declared by a core or parent link (zero defaults).
+pub const SlotContract = struct {
+    kind: SlotKind,
+    accepted_granularity: Granularity,
+    accepted_tiles: []const TileShape,
+    accepted_type_pairs: []const TypePair,
+    accepted_width_ratio: WidthRatio,
+    accepted_transforms: TransformSet,
+    available_context: ContextMask,
+    operand_constraints: OperandConstraints,
+    supports_load_before_prologue: bool,
+};
+
+/// Single-source node contract (zero defaults; no declared precision, tail, or cross-lane flags).
+pub const NodeContract = struct {
+    role: NodeRole,
+    in_arity: u8,
+    out_arity: u8,
+    granularity: Granularity,
+    supported_tiles: []const TileShape,
+    type_pairs: []const TypePair,
+    width_ratio: WidthRatio,
+    output_transform: TransformKind,
+    operands: []const OperandDecl,
+    needs_context: ContextMask,
+    load_schedule: LoadSchedule,
+    block_m: u16,
+    block_k: u16,
+    cpp_symbol: []const u8,
+    cpp_header: []const u8,
+};
+
+/// Per-backend kernel entry metadata (device selection stays in `quickdevice` `devmatch`).
+pub const DeviceImpl = struct {
+    entry_symbol: []const u8,
+    source_file: []const u8,
+};
+
+pub const BackendImpls = struct {
+    metal: ?DeviceImpl,
+    cuda: ?DeviceImpl,
+    hip: ?DeviceImpl,
+    rdna4_hsa: ?DeviceImpl,
+
+    pub fn mask(self: BackendImpls) BackendMask {
+        return .{
+            .metal = self.metal != null,
+            .cuda = self.cuda != null,
+            .hip = self.hip != null,
+            .rdna4_hsa = self.rdna4_hsa != null,
+        };
+    }
+
+    pub fn get(self: BackendImpls, backend: BackendKind) ?DeviceImpl {
+        return switch (backend) {
+            .metal => self.metal,
+            .cuda => self.cuda,
+            .hip => self.hip,
+            .rdna4_hsa => self.rdna4_hsa,
+        };
+    }
+};
+
+test "contract: VL-E1 R02 unknown enum integers fail closed (M2)" {
+    try std.testing.expectError(ParseError.UnknownEnumValue, mathOrderFromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, backendKindFromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, dtypeFromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, NodeRole.fromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, SlotKind.fromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, Granularity.fromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, LoadSchedule.fromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, OperandRole.fromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, AddrSpace.fromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, IndexDomain.fromInt(99));
+}

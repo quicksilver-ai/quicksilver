@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+name: quickgroup-fusion
+version: 0.1.0
+license: Apache-2.0
+description: Comptime KernelGroup binary tree, named core slots, 6-rule validator, host Params builder, and C++14 generator (#221 / #223 / #249).
+depends:
+  - quickgroup-common
+  - quickformats
