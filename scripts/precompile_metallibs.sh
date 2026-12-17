@@ -86,13 +86,15 @@ display_shader_path() {
 }
 
 strip_metal_comments() {
-    LC_ALL=C awk '
+    LC_ALL=C awk -v sq="'" '
         BEGIN { in_block = 0 }
         {
             line = $0
             out = ""
             n = length(line)
             i = 1
+            in_str = 0
+            quote = ""
             while (i <= n) {
                 c = substr(line, i, 1)
                 if (in_block) {
@@ -102,10 +104,25 @@ strip_metal_comments() {
                     } else {
                         i++
                     }
+                } else if (in_str) {
+                    out = out c
+                    if (c == "\\" && i + 1 <= n) {
+                        out = out substr(line, i + 1, 1)
+                        i += 2
+                    } else {
+                        if (c == quote) in_str = 0
+                        i++
+                    }
+                } else if (c == "\"" || c == sq) {
+                    in_str = 1
+                    quote = c
+                    out = out c
+                    i++
                 } else if (c == "/" && substr(line, i + 1, 1) == "/") {
                     break
                 } else if (c == "/" && substr(line, i + 1, 1) == "*") {
                     in_block = 1
+                    out = out " "
                     i += 2
                 } else {
                     out = out c
@@ -136,18 +153,33 @@ parse_metal_includes() {
 INC_PATHS=()
 INC_MISSING=""
 
+# The compiler gets `-I dirname(src)`, so Clang resolves angle includes and
+# nested quoted includes against that root as well as against the file's dir.
 collect_local_includes() {
-    local file="$1" dir kind inc resolved i seen
+    local file="$1" root_dir="$2" dir kind inc cand resolved i seen
     dir="$(dirname "$file")"
     while IFS="$(printf '\t')" read -r kind inc; do
-        [ "$kind" = "QUOTE" ] || continue
         [ -n "$inc" ] || continue
-        resolved="${dir}/${inc}"
-        if [ ! -f "$resolved" ]; then
-            INC_MISSING="$resolved"
+        cand=""
+        if [ "$kind" = "QUOTE" ]; then
+            if [ -f "${dir}/${inc}" ]; then
+                cand="${dir}/${inc}"
+            elif [ -f "${root_dir}/${inc}" ]; then
+                cand="${root_dir}/${inc}"
+            else
+                INC_MISSING="${dir}/${inc}"
+                continue
+            fi
+        elif [ "$kind" = "ANGLE" ]; then
+            if [ -f "${root_dir}/${inc}" ] && [ ! -d "${root_dir}/${inc}" ]; then
+                cand="${root_dir}/${inc}"
+            else
+                continue
+            fi
+        else
             continue
         fi
-        resolved="$(canonical_path "$resolved")"
+        resolved="$(canonical_path "$cand")"
         seen=0
         if [ "${#INC_PATHS[@]}" -gt 0 ]; then
             for i in "${INC_PATHS[@]}"; do
@@ -159,7 +191,7 @@ collect_local_includes() {
         fi
         if [ "$seen" -eq 0 ]; then
             INC_PATHS+=("$resolved")
-            collect_local_includes "$resolved"
+            collect_local_includes "$resolved" "$root_dir"
         fi
     done <<EOF
 $(parse_metal_includes "$file")
@@ -359,6 +391,14 @@ if [ "$1" = "--shader" ]; then
             rm -f "$OUT_ZIG" "$OUT_RECEIPT"
             exit 1
         fi
+        case "$2" in
+            *:*) ;;
+            *)
+                echo "[quicksilver] ERROR: --shader spec missing :<modes>: $2" >&2
+                rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+                exit 1
+                ;;
+        esac
         S_ARG_PATHS+=("${2%:*}")
         S_ARG_MODES+=("${2##*:}")
         shift 2
@@ -384,11 +424,20 @@ for idx in "${!S_ARG_PATHS[@]}"; do
         exit 1
     fi
     modes_norm=""
+    case "$modes_csv" in
+        ,*|*,|*,,*)
+            echo "[quicksilver] ERROR: empty mode token in '$modes_csv' for $src" >&2
+            rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+            exit 1
+            ;;
+    esac
     old_ifs="$IFS"
     IFS=','
+    set -f
     for m in $modes_csv; do
-        IFS="$old_ifs"
         if ! valid_modes "$m"; then
+            set +f
+            IFS="$old_ifs"
             echo "[quicksilver] ERROR: unknown shader mode '$m' for $src (allowed: fast, precise)" >&2
             rm -f "$OUT_ZIG" "$OUT_RECEIPT"
             exit 1
@@ -397,13 +446,13 @@ for idx in "${!S_ARG_PATHS[@]}"; do
             *" $m "*) ;;
             *) modes_norm="${modes_norm:+$modes_norm }$m" ;;
         esac
-        IFS=','
     done
+    set +f
     IFS="$old_ifs"
     base="$(basename "$src")"
     INC_PATHS=()
     INC_MISSING=""
-    collect_local_includes "$src"
+    collect_local_includes "$src" "$(dirname "$src")"
     if [ -n "$INC_MISSING" ]; then
         echo "[quicksilver] ERROR: local include not found for $src: $INC_MISSING" >&2
         rm -f "$OUT_ZIG" "$OUT_RECEIPT"

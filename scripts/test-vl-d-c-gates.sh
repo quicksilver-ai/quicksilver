@@ -497,6 +497,142 @@ else
        "exit=$rc err=$(cat "$TMP/c06s.err" 2>/dev/null || true)"
 fi
 
+mkdir -p "$TMP/src4t"
+printf '#include <local_hdr.h>\nkernel void k() {}\n' > "$TMP/src4t/angle.metal"
+printf '#include <metal_tensor>\n' > "$TMP/src4t/local_hdr.h"
+out_dir="$TMP/c06t/out"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/src4t/angle.metal" 2>"$TMP/c06t.err" || rc=$?
+if [ "$rc" -eq 0 ] && grep -q "unverified: .*angle.metal (Metal 4 SDK" "$TMP/c06t.err" \
+   && python3 - "$out_dir/precompiled_metallibs.receipt.json" "$TMP/src4t/local_hdr.h" <<'PY'
+import hashlib, json, os, sys
+r = json.load(open(sys.argv[1]))
+e = r["evidence"][0]
+assert e["status"] == "unverified" and "Metal 4" in e["reason"], e
+paths = [i["path"] for i in e["includes"]]
+assert paths == [os.path.realpath(sys.argv[2])], paths
+hdr = open(sys.argv[2], "rb").read()
+m = e["flags"].encode() + b"\0" + e["source_path"].encode() + b"\0" + open(e["source_path"], "rb").read() + b"\0"
+m += paths[0].encode() + b"\0" + hdr + b"\0"
+assert e["content_sha256"] == hashlib.sha256(m).hexdigest(), e
+PY
+then
+  pass "C06t angle include resolved via -I dir marks Metal-4 and enters the key"
+else
+  fail "C06t angle include resolved via -I dir marks Metal-4 and enters the key" \
+       "exit=$rc err=$(cat "$TMP/c06t.err" 2>/dev/null || true)"
+fi
+
+mkdir -p "$TMP/src4u/sub"
+printf '#include "sub/h.h"\nkernel void k() {}\n' > "$TMP/src4u/top.metal"
+printf '#include "common.h"\n' > "$TMP/src4u/sub/h.h"
+printf '// common v1\n' > "$TMP/src4u/common.h"
+out1="$TMP/c06u/out1"
+out2="$TMP/c06u/out2"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out1" "$TMP/src4u/top.metal" 2>"$TMP/c06u1.err" || rc=$?
+rc2=0
+printf '// common v2\n' > "$TMP/src4u/common.h"
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out2" "$TMP/src4u/top.metal" 2>"$TMP/c06u2.err" || rc2=$?
+if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] \
+   && python3 - "$out1/precompiled_metallibs.receipt.json" "$out2/precompiled_metallibs.receipt.json" \
+        "$TMP/src4u/sub/h.h" "$TMP/src4u/common.h" <<'PY'
+import hashlib, json, os, sys
+r1 = json.load(open(sys.argv[1]))
+r2 = json.load(open(sys.argv[2]))
+e1 = r1["evidence"][0]
+e2 = r2["evidence"][0]
+paths = [i["path"] for i in e1["includes"]]
+assert paths == [os.path.realpath(sys.argv[3]), os.path.realpath(sys.argv[4])], paths
+assert e1["content_sha256"] != e2["content_sha256"], (e1, e2)
+assert e1["content_sha256"] == hashlib.sha256(
+    e1["flags"].encode() + b"\0" + e1["source_path"].encode() + b"\0" + open(e1["source_path"], "rb").read() + b"\0"
+    + paths[0].encode() + b"\0" + open(paths[0], "rb").read() + b"\0"
+    + paths[1].encode() + b"\0" + b"// common v1\n" + b"\0").hexdigest(), e1
+PY
+then
+  pass "C06u nested quoted include resolved in root include dir and keyed"
+else
+  fail "C06u nested quoted include resolved in root include dir and keyed" \
+       "exit=$rc/$rc2 err=$(cat "$TMP/c06u1.err" "$TMP/c06u2.err" 2>/dev/null || true)"
+fi
+
+mkdir -p "$TMP/src4v"
+cat > "$TMP/src4v/literals.metal" <<'EOF'
+constant char s[] = "/*";
+constant char q = '/';
+#include <metal_tensor>
+// "*/" is a comment, not a literal end
+kernel void k() {}
+EOF
+out_dir="$TMP/c06v/out"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/src4v/literals.metal" 2>"$TMP/c06v.err" || rc=$?
+if [ "$rc" -eq 0 ] && grep -q "unverified: .*literals.metal (Metal 4 SDK" "$TMP/c06v.err" \
+   && python3 - "$out_dir/precompiled_metallibs.receipt.json" <<'PY'
+import json, sys
+e = json.load(open(sys.argv[1]))["evidence"][0]
+assert e["status"] == "unverified" and "Metal 4" in e["reason"], e
+PY
+then
+  pass "C06v string/char literals do not swallow a following Metal 4 include"
+else
+  fail "C06v string/char literals do not swallow a following Metal 4 include" \
+       "exit=$rc err=$(cat "$TMP/c06v.err" 2>/dev/null || true)"
+fi
+
+mkdir -p "$TMP/src4w/sub"
+printf '#include "sub//h.h"\nkernel void k() {}\n' > "$TMP/src4w/weird.metal"
+printf '// header\n' > "$TMP/src4w/sub/h.h"
+out_dir="$TMP/c06w/out"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/src4w/weird.metal" 2>"$TMP/c06w.err" || rc=$?
+if [ "$rc" -eq 0 ] && python3 - "$out_dir/precompiled_metallibs.receipt.json" "$TMP/src4w/sub/h.h" <<'PY'
+import json, os, sys
+e = json.load(open(sys.argv[1]))["evidence"][0]
+assert e["status"] == "compiled", e
+assert [i["path"] for i in e["includes"]] == [os.path.realpath(sys.argv[2])], e["includes"]
+PY
+then
+  pass "C06w // inside quoted include path not treated as a comment"
+else
+  fail "C06w // inside quoted include path not treated as a comment" \
+       "exit=$rc err=$(cat "$TMP/c06w.err" 2>/dev/null || true)"
+fi
+
+mkdir -p "$TMP/src4x"
+printf 'kernel void k() {}\n' > "$TMP/src4x/fast"
+printf 'kernel void k() {}\n' > "$TMP/src4x/fast.metal"
+out_dir="$TMP/c06x/out"
+rc=0
+(cd "$TMP/src4x" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" --shader fast 2>"$TMP/c06x.err") || rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'missing :<modes>' "$TMP/c06x.err" \
+   && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
+  pass "C06x --shader spec missing colon refused"
+else
+  fail "C06x --shader spec missing colon refused" "exit=$rc err=$(cat "$TMP/c06x.err" 2>/dev/null || true)"
+fi
+
+mkdir -p "$TMP/c06y-cwd/fast" "$TMP/c06y-cwd/precise"
+for bad in "fast," ",fast" "fast,,precise" "*" "fast,precise,"; do
+  out_dir="$TMP/c06y-$bad/out"
+  rc=0
+  (cd "$TMP/c06y-cwd" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+    /bin/bash "$PRECOMPILE" "$out_dir" --shader "$TMP/src4x/fast.metal:$bad" 2>"$TMP/c06y.err") || rc=$?
+  if [ "$rc" -ne 0 ] && grep -qE 'empty mode token|unknown shader mode' "$TMP/c06y.err" \
+     && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
+    pass "C06y mode list '$bad' refused"
+  else
+    fail "C06y mode list '$bad' refused" "exit=$rc err=$(cat "$TMP/c06y.err" 2>/dev/null || true)"
+  fi
+done
+
 c18_tools="$TMP/c18-tools"
 mkdir -p "$c18_tools"
 
