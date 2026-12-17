@@ -85,17 +85,67 @@ pub fn isSafeShardFilename(name: []const u8) bool {
     return true;
 }
 
+/// Structured memory-budget admission diagnostic: exact checkpoint bytes required against
+/// the device budget. `budget_bytes == 0` means unlimited.
+pub const MemoryAdmission = struct {
+    required_bytes: u64 = 0,
+    budget_bytes: u64 = 0,
+
+    pub fn fits(self: MemoryAdmission) bool {
+        return self.budget_bytes == 0 or self.required_bytes <= self.budget_bytes;
+    }
+
+    pub fn deficitBytes(self: MemoryAdmission) u64 {
+        if (self.budget_bytes > 0 and self.required_bytes > self.budget_bytes) {
+            return self.required_bytes - self.budget_bytes;
+        }
+        return 0;
+    }
+
+    pub fn formatDiagnostic(self: MemoryAdmission, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(
+            buf,
+            "memory budget exceeded: required_bytes={d} budget_bytes={d} deficit_bytes={d}",
+            .{ self.required_bytes, self.budget_bytes, self.deficitBytes() },
+        ) catch "memory budget exceeded";
+    }
+};
+
+/// Validates `required_bytes` against `budget_bytes` (`0` = unlimited). Populates `out_diag`
+/// (when non-null) on both pass and fail; returns `Error.MemoryBudgetExceeded` when the
+/// checkpoint cannot fit.
+pub fn checkMemoryBudget(
+    required_bytes: u64,
+    budget_bytes: u64,
+    out_diag: ?*MemoryAdmission,
+) Error!void {
+    const admission: MemoryAdmission = .{
+        .required_bytes = required_bytes,
+        .budget_bytes = budget_bytes,
+    };
+    if (out_diag) |diag| diag.* = admission;
+    if (!admission.fits()) return Error.MemoryBudgetExceeded;
+}
+
+/// Computes the largest `page_size`-aligned chunk size `<= max_buffer_bytes` for wrapping a
+/// mapped shard into one (or more) backend buffers without exceeding device buffer length limits.
+/// When the live host page is smaller than `page_size`, one page of alignment slack is reserved
+/// so page-rounded wrap bounds never exceed `max_buffer_bytes`.
+pub fn shardChunkLimitFor(max_buffer_bytes: u64, page_size: usize) usize {
+    const ps = types.validPageSize(page_size);
+    if (max_buffer_bytes == 0) return std.math.maxInt(usize);
+    const casted = std.math.cast(usize, max_buffer_bytes) orelse std.math.maxInt(usize);
+    var aligned = types.alignDown(casted, ps);
+    if (types.hostPageSize() < ps and aligned >= 2 * ps) {
+        aligned -= ps;
+    }
+    return if (aligned == 0) ps else aligned;
+}
+
 /// Computes the largest page-aligned chunk size `<= dev.info.max_buffer_bytes` for wrapping a
 /// mapped shard into one (or more) backend buffers without exceeding device buffer length limits.
 fn shardChunkLimit(dev: device.Device) usize {
-    const raw_max: u64 = dev.info.max_buffer_bytes;
-    if (raw_max == 0) return std.math.maxInt(usize);
-    const casted = std.math.cast(usize, raw_max) orelse std.math.maxInt(usize);
-    var aligned = types.alignDown(casted, types.APPLE_PAGE_SIZE);
-    if (std.heap.page_size_min < types.APPLE_PAGE_SIZE and aligned >= 2 * types.APPLE_PAGE_SIZE) {
-        aligned -= types.APPLE_PAGE_SIZE;
-    }
-    return if (aligned == 0) types.APPLE_PAGE_SIZE else aligned;
+    return shardChunkLimitFor(dev.info.max_buffer_bytes, types.hostPageSize());
 }
 
 fn joinDirFile(allocator: Allocator, dir_path: []const u8, file_name: []const u8) Error![]u8 {
@@ -212,7 +262,14 @@ pub const SafetensorsFile = struct {
         return self;
     }
 
-    fn openIfExists(allocator: Allocator, path: []const u8) Error!?SafetensorsFile {
+    const OpenedFile = struct {
+        fd: std.posix.fd_t,
+        size: usize,
+    };
+
+    /// Opens a regular file read-only and returns its exact size from `fstat`.
+    /// Returns `null` ONLY when the path does not exist (`FileNotFound`).
+    fn openRegularFileFd(allocator: Allocator, path: []const u8) Error!?OpenedFile {
         if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.InvalidShape;
         const path_z = allocator.dupeSentinel(u8, path, 0) catch return Error.OutOfMemory;
         defer allocator.free(path_z);
@@ -226,21 +283,44 @@ pub const SafetensorsFile = struct {
             error.FileNotFound => return null,
             else => return Error.BufferWrapFailed,
         };
-        defer _ = std.c.close(fd);
+        errdefer _ = std.c.close(fd);
 
         var st: std.c.Stat = undefined;
         if (std.c.fstat(fd, &st) != 0) return Error.BufferWrapFailed;
         // Verify regular file before calling mmap (directories/pipes return EINVAL -> panic).
         if ((st.mode & std.c.S.IFMT) != std.c.S.IFREG) return Error.InvalidShape;
         if (st.size < 8) return Error.InvalidShape;
-        const file_len: usize = std.math.cast(usize, st.size) orelse return Error.InvalidShape;
+        const size: usize = std.math.cast(usize, st.size) orelse return Error.InvalidShape;
+        return .{ .fd = fd, .size = size };
+    }
+
+    /// Exact byte size of a regular file from `fstat` (used for budget admission before mmap).
+    fn statRegularFileSize(allocator: Allocator, path: []const u8) Error!u64 {
+        const opened = (try openRegularFileFd(allocator, path)) orelse return Error.BufferWrapFailed;
+        defer _ = std.c.close(opened.fd);
+        return std.math.cast(u64, opened.size) orelse return Error.InvalidShape;
+    }
+
+    fn openIfExistsWithBudget(
+        allocator: Allocator,
+        path: []const u8,
+        budget_bytes: u64,
+        out_diag: ?*MemoryAdmission,
+    ) Error!?SafetensorsFile {
+        const opened = (try openRegularFileFd(allocator, path)) orelse return null;
+        defer _ = std.c.close(opened.fd);
+        const file_len = opened.size;
+
+        if (budget_bytes > 0 or out_diag != null) {
+            try checkMemoryBudget(@intCast(file_len), budget_bytes, out_diag);
+        }
 
         const mapped = std.posix.mmap(
             null,
             file_len,
             .{ .READ = true },
             .{ .TYPE = .PRIVATE },
-            fd,
+            opened.fd,
             0,
         ) catch return Error.BufferWrapFailed;
         errdefer std.posix.munmap(mapped);
@@ -254,7 +334,19 @@ pub const SafetensorsFile = struct {
 
     /// Open and `mmap(PROT_READ, MAP_PRIVATE)` a `.safetensors` file on disk with zero copy.
     pub fn open(allocator: Allocator, path: []const u8) Error!SafetensorsFile {
-        return (try openIfExists(allocator, path)) orelse Error.BufferWrapFailed;
+        return (try openIfExistsWithBudget(allocator, path, 0, null)) orelse Error.BufferWrapFailed;
+    }
+
+    /// Open and map a `.safetensors` file only when its exact file size fits `budget_bytes`
+    /// (`0` = unlimited). The `fstat` budget check runs before `mmap`, so an over-budget file is
+    /// refused with `Error.MemoryBudgetExceeded` and a populated `out_diag` with zero mappings.
+    pub fn openWithBudget(
+        allocator: Allocator,
+        path: []const u8,
+        budget_bytes: u64,
+        out_diag: ?*MemoryAdmission,
+    ) Error!SafetensorsFile {
+        return (try openIfExistsWithBudget(allocator, path, budget_bytes, out_diag)) orelse Error.BufferWrapFailed;
     }
 
     fn deinitEntriesOnly(self: *SafetensorsFile) void {
@@ -432,6 +524,19 @@ pub const ShardedSafetensors = struct {
     /// 3. Otherwise scans `<dir_path>` for a single `*.safetensors` file (rejecting ambiguous
     ///    multi-file directories missing an index file with `Error.InvalidShape`).
     pub fn openDir(allocator: Allocator, dir_path: []const u8) Error!ShardedSafetensors {
+        return openDirWithBudget(allocator, dir_path, 0, null);
+    }
+
+    /// Open a model directory only when the total exact byte size of every shard fits
+    /// `budget_bytes` (`0` = unlimited). Sizes are summed via `fstat` before any shard is
+    /// mapped; an over-budget checkpoint fails closed with `Error.MemoryBudgetExceeded` and
+    /// a populated `out_diag` (required bytes, budget bytes, deficit) with zero leaked mappings.
+    pub fn openDirWithBudget(
+        allocator: Allocator,
+        dir_path: []const u8,
+        budget_bytes: u64,
+        out_diag: ?*MemoryAdmission,
+    ) Error!ShardedSafetensors {
         if (dir_path.len == 0 or std.mem.indexOfScalar(u8, dir_path, 0) != null) {
             return Error.InvalidShape;
         }
@@ -441,13 +546,13 @@ pub const ShardedSafetensors = struct {
         defer allocator.free(index_path);
         if (try readRegularFileIfExists(allocator, index_path, MAX_INDEX_BYTES)) |index_bytes| {
             defer allocator.free(index_bytes);
-            return openFromIndexJson(allocator, dir_path, index_bytes);
+            return openFromIndexJsonWithBudget(allocator, dir_path, index_bytes, budget_bytes, out_diag);
         }
 
         // 2. Fall back to `<dir_path>/model.safetensors`.
         const model_path = try joinDirFile(allocator, dir_path, SINGLE_MODEL_FILENAME);
         defer allocator.free(model_path);
-        if (try SafetensorsFile.openIfExists(allocator, model_path)) |single_sf| {
+        if (try SafetensorsFile.openIfExistsWithBudget(allocator, model_path, budget_bytes, out_diag)) |single_sf| {
             var owned_sf = single_sf;
             errdefer owned_sf.deinit(null);
             return fromSingleShard(allocator, owned_sf);
@@ -478,12 +583,22 @@ pub const ShardedSafetensors = struct {
         const single_name = found_name orelse return Error.BufferWrapFailed;
         const single_path = try joinDirFile(allocator, dir_path, single_name);
         defer allocator.free(single_path);
-        return openSingleFile(allocator, single_path);
+        return openSingleFileWithBudget(allocator, single_path, budget_bytes, out_diag);
     }
 
     /// Open a single `.safetensors` file directly (e.g. DFlash2 or single-shard models).
     pub fn openSingleFile(allocator: Allocator, file_path: []const u8) Error!ShardedSafetensors {
-        var sf = try SafetensorsFile.open(allocator, file_path);
+        return openSingleFileWithBudget(allocator, file_path, 0, null);
+    }
+
+    /// Single-file open with an open-time memory budget check before mapping.
+    pub fn openSingleFileWithBudget(
+        allocator: Allocator,
+        file_path: []const u8,
+        budget_bytes: u64,
+        out_diag: ?*MemoryAdmission,
+    ) Error!ShardedSafetensors {
+        var sf = try SafetensorsFile.openWithBudget(allocator, file_path, budget_bytes, out_diag);
         errdefer sf.deinit(null);
         return fromSingleShard(allocator, sf);
     }
@@ -556,18 +671,36 @@ pub const ShardedSafetensors = struct {
                 }
                 return Error.BufferWrapFailed;
             }
+
+            fn admitShards(self_loader: @This(), alloc: Allocator, names_to_admit: []const []const u8, budget: u64, diag: ?*MemoryAdmission) Error!void {
+                _ = alloc;
+                var total: u64 = 0;
+                for (names_to_admit) |name| {
+                    for (self_loader.names, 0..) |n, i| {
+                        if (std.mem.eql(u8, n, name)) {
+                            total = std.math.add(u64, total, self_loader.bufs[i].len) catch return Error.InvalidShape;
+                            break;
+                        }
+                    }
+                }
+                try checkMemoryBudget(total, budget, diag);
+            }
         };
         return loadFromIndexJsonWithLoader(
             allocator,
             index_json,
             Loader{ .names = shard_names, .bufs = shard_bufs },
+            0,
+            null,
         );
     }
 
-    fn openFromIndexJson(
+    fn openFromIndexJsonWithBudget(
         allocator: Allocator,
         dir_path: []const u8,
         index_json: []const u8,
+        budget_bytes: u64,
+        out_diag: ?*MemoryAdmission,
     ) Error!ShardedSafetensors {
         const DiskLoader = struct {
             dir: []const u8,
@@ -577,11 +710,24 @@ pub const ShardedSafetensors = struct {
                 defer alloc.free(shard_path);
                 return SafetensorsFile.open(alloc, shard_path);
             }
+
+            fn admitShards(self_loader: @This(), alloc: Allocator, names_to_admit: []const []const u8, budget: u64, diag: ?*MemoryAdmission) Error!void {
+                var total: u64 = 0;
+                for (names_to_admit) |shard_name| {
+                    const shard_path = try joinDirFile(alloc, self_loader.dir, shard_name);
+                    defer alloc.free(shard_path);
+                    const shard_bytes = try SafetensorsFile.statRegularFileSize(alloc, shard_path);
+                    total = std.math.add(u64, total, shard_bytes) catch return Error.InvalidShape;
+                }
+                try checkMemoryBudget(total, budget, diag);
+            }
         };
         return loadFromIndexJsonWithLoader(
             allocator,
             index_json,
             DiskLoader{ .dir = dir_path },
+            budget_bytes,
+            out_diag,
         );
     }
 
@@ -589,6 +735,8 @@ pub const ShardedSafetensors = struct {
         allocator: Allocator,
         index_json: []const u8,
         loader: anytype,
+        budget_bytes: u64,
+        out_diag: ?*MemoryAdmission,
     ) Error!ShardedSafetensors {
         if (index_json.len == 0 or index_json.len > MAX_INDEX_BYTES) return Error.InvalidShape;
 
@@ -628,6 +776,11 @@ pub const ShardedSafetensors = struct {
         std.mem.sort([]const u8, unique_names.items, {}, strLessThan);
         for (unique_names.items, 0..) |name, i| {
             shard_name_to_idx.getPtr(name).?.* = i;
+        }
+
+        // Admit the checkpoint against the memory budget from exact sizes before mapping anything.
+        if (budget_bytes > 0 or out_diag != null) {
+            try loader.admitShards(allocator, unique_names.items, budget_bytes, out_diag);
         }
 
         // Open every unique shard once; errdefer unmaps all opened shards on any failure.
@@ -831,6 +984,8 @@ pub const AlignedWeightArena = struct {
 
     allocator: Allocator,
     alignment: usize = DEFAULT_ALIGNMENT,
+    /// Page size used to round new slab lengths (normalized via `types.validPageSize`).
+    page_size: usize = types.APPLE_PAGE_SIZE,
     next_slab_bytes: usize = INITIAL_SLAB_BYTES,
     max_slab_bytes: usize = MAX_SLAB_BYTES,
     slabs: std.ArrayListUnmanaged(Slab) = .empty,
@@ -839,7 +994,11 @@ pub const AlignedWeightArena = struct {
     residency_dirty: bool = false,
 
     pub fn init(allocator: Allocator) AlignedWeightArena {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .page_size = types.hostPageSize() };
+    }
+
+    pub fn initWithPageSize(allocator: Allocator, page_size: usize) AlignedWeightArena {
+        return .{ .allocator = allocator, .page_size = types.validPageSize(page_size) };
     }
 
     /// Parses `QUICKSILVER_ALIGN_WEIGHTS_MAX_MB` (default 8 MiB; `"0"` disables aligned promotion).
@@ -901,7 +1060,8 @@ pub const AlignedWeightArena = struct {
         }
 
         if (target_slab_idx == null) {
-            const needed = types.alignUp(src.len, types.APPLE_PAGE_SIZE);
+            const ps = types.validPageSize(self.page_size);
+            const needed = types.alignUp(src.len, ps);
             const slab_len = @max(self.next_slab_bytes, needed);
             var buf = try buffer.Buffer.alloc(dev, slab_len);
             errdefer buf.deinit();

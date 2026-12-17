@@ -19,13 +19,22 @@ pub const ArenaMark = struct {
 
 pub const Arena = struct {
     buf: buffer.Buffer,
+    /// Effective page size used to round the backing capacity (invalid inputs fall back to host).
+    page_size: usize = types.APPLE_PAGE_SIZE,
     offset: usize = 0,
     high_water: usize = 0,
 
+    /// Allocate a scratch arena whose backing buffer is rounded up to the runtime host page size.
     pub fn init(dev: device.Device, capacity_bytes: usize) Error!Arena {
-        const cap = types.alignUp(@max(capacity_bytes, types.APPLE_PAGE_SIZE), types.APPLE_PAGE_SIZE);
+        return initWithPageSize(dev, capacity_bytes, types.hostPageSize());
+    }
+
+    /// Allocate a scratch arena whose backing buffer is rounded up to `max(validPageSize(page_size), ARENA_ALIGN)`.
+    pub fn initWithPageSize(dev: device.Device, capacity_bytes: usize, page_size: usize) Error!Arena {
+        const ps = @max(types.validPageSize(page_size), ARENA_ALIGN);
+        const cap = types.alignUp(@max(capacity_bytes, ps), ps);
         const buf = try buffer.Buffer.alloc(dev, cap);
-        return .{ .buf = buf };
+        return .{ .buf = buf, .page_size = ps };
     }
 
     pub fn deinit(self: *Arena) void {

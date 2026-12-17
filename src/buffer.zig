@@ -82,7 +82,8 @@ pub const Buffer = struct {
         return t;
     }
 
-    /// Create a one-shot (non-cached) 16 KB page-aligned zero-copy wrapper over an external host pointer.
+    /// Create a one-shot (non-cached) page-aligned zero-copy wrapper over an external host pointer,
+    /// using the runtime host page size (`types.hostPageSize()`).
     /// Lifetime contract: both `view.mtl_buf` (released via `Buffer.releaseRaw(dev.vt, view.mtl_buf)`)
     /// AND the underlying host pages `data_ptr[0..nbytes]` MUST remain alive until GPU completion
     /// (`cb.wait()` / `cb.commitAndWait()`) — especially for `unretained = true` command buffers which
@@ -93,7 +94,17 @@ pub const Buffer = struct {
         data_ptr: *const anyopaque,
         nbytes: usize,
     ) Error!WrappedView {
-        const bounds = WrapCache.computePageBounds(@intFromPtr(data_ptr), nbytes);
+        return wrapExternalNoCopyWithPageSize(dev, data_ptr, nbytes, types.hostPageSize());
+    }
+
+    /// Same as `wrapExternalNoCopy` with an explicit page size (4 KiB / 16 KiB / 64 KiB).
+    pub fn wrapExternalNoCopyWithPageSize(
+        dev: device.Device,
+        data_ptr: *const anyopaque,
+        nbytes: usize,
+        page_size: usize,
+    ) Error!WrappedView {
+        const bounds = WrapCache.computePageBoundsFor(@intFromPtr(data_ptr), nbytes, page_size);
         const wrapped = try dev.vt.bufferWrapHostNoCopy(
             dev.raw,
             @ptrFromInt(bounds.base),
@@ -114,10 +125,12 @@ pub const WrappedView = struct {
 };
 
 /// Thread-safe zero-copy cache wrapping external unified-memory allocations (e.g., MLX weight tensors,
-/// KV pools, mmap safetensors tables) into 16 KB page-aligned backend buffers.
+/// KV pools, mmap safetensors tables) into page-aligned backend buffers (runtime host page size by
+/// default; 16 KiB on Apple Silicon).
 pub const WrapCache = struct {
     allocator: std.mem.Allocator,
     vt: *const hal.VTable,
+    page_size: usize = types.APPLE_PAGE_SIZE,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(WrapKey, *anyopaque) = .{},
 
@@ -126,7 +139,21 @@ pub const WrapCache = struct {
     }
 
     pub fn initWithVTable(allocator: std.mem.Allocator, vt: *const hal.VTable) WrapCache {
-        return .{ .allocator = allocator, .vt = vt };
+        return initWithVTableAndPageSize(allocator, vt, types.hostPageSize());
+    }
+
+    /// Initialize with an explicit page size; invalid values (non-power-of-two or `< 4096`)
+    /// fall back to `types.hostPageSize()`.
+    pub fn initWithVTableAndPageSize(
+        allocator: std.mem.Allocator,
+        vt: *const hal.VTable,
+        page_size: usize,
+    ) WrapCache {
+        return .{
+            .allocator = allocator,
+            .vt = vt,
+            .page_size = types.validPageSize(page_size),
+        };
     }
 
     pub fn deinit(self: *WrapCache) void {
@@ -140,10 +167,19 @@ pub const WrapCache = struct {
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
-    pub fn computePageBounds(ptr_addr: usize, nbytes: usize) struct { base: usize, off: usize, len: usize } {
-        const base = types.alignDown(ptr_addr, types.APPLE_PAGE_SIZE);
+    pub const PageBounds = struct { base: usize, off: usize, len: usize };
+
+    /// Legacy 16 KiB page-bound computation (retained for callers that assume Apple page size).
+    pub fn computePageBounds(ptr_addr: usize, nbytes: usize) PageBounds {
+        return computePageBoundsFor(ptr_addr, nbytes, types.APPLE_PAGE_SIZE);
+    }
+
+    /// Page-aligned wrap bounds for an explicit page size (normalized via `types.validPageSize`).
+    pub fn computePageBoundsFor(ptr_addr: usize, nbytes: usize, page_size: usize) PageBounds {
+        const ps = types.validPageSize(page_size);
+        const base = types.alignDown(ptr_addr, ps);
         const off = ptr_addr - base;
-        const end = types.alignUp(ptr_addr + @max(nbytes, 1), types.APPLE_PAGE_SIZE);
+        const end = types.alignUp(ptr_addr + @max(nbytes, 1), ps);
         return .{ .base = base, .off = off, .len = end - base };
     }
 
@@ -152,7 +188,7 @@ pub const WrapCache = struct {
         data_ptr: *const anyopaque,
         nbytes: usize,
     ) ?WrappedView {
-        const bounds = computePageBounds(@intFromPtr(data_ptr), nbytes);
+        const bounds = computePageBoundsFor(@intFromPtr(data_ptr), nbytes, self.page_size);
         const key: WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -169,7 +205,7 @@ pub const WrapCache = struct {
         nbytes: usize,
     ) Error!WrappedView {
         if (dev.vt != self.vt) return Error.UnsupportedOperation;
-        const bounds = computePageBounds(@intFromPtr(data_ptr), nbytes);
+        const bounds = computePageBoundsFor(@intFromPtr(data_ptr), nbytes, self.page_size);
         const key: WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
 
         _ = std.c.pthread_mutex_lock(&self.mu);
