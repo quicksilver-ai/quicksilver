@@ -1786,20 +1786,18 @@ fn scanGenericTarget(
 }
 
 fn verifyStorePackage(gpa: std.mem.Allocator, e: *const manifest.LockEntry, total: *ScanTotals) !bool {
-    const canonical = try std.fmt.allocPrint(gpa, "{s}/{s}/{s}", .{ manifest.STORE_DIR, e.kind.storeSubdir(), e.name });
-    defer gpa.free(canonical);
-    if (!manifest.isSafeName(e.name) or !std.mem.eql(u8, e.install_path, canonical)) {
-        reportScanHigh("lockfile-invalid", e.install_path, "lock entry install_path is unsafe or does not match its kind and name");
-        total.high += 1;
-        return false;
-    }
-    const expected_hex = manifest.requireTreeDigestV2(e.sha256, e.name) catch |err| {
+    const expected_hex = manifest.validateLockedPin(e) catch |err| {
         var dbuf: [256]u8 = undefined;
-        const detail: []const u8 = std.fmt.bufPrint(&dbuf, "package tree digest is not a valid {s} digest ({s})", .{
-            manifest.TREE_DIGEST_ALGO,
-            @errorName(err),
-        }) catch "package tree digest is not a valid tree digest";
-        reportScanHigh("lock-hash-mismatch", e.install_path, detail);
+        const rule: []const u8 = if (err == error.UnpinnedLockEntry) "lock-pin-unpinned" else "lock-hash-mismatch";
+        const detail: []const u8 = if (err == error.UnpinnedLockEntry)
+            std.fmt.bufPrint(&dbuf, "locked package is not pinned to a full commit SHA and tree digest ({s})", .{@errorName(err)}) catch
+                "locked package is not pinned"
+        else
+            std.fmt.bufPrint(&dbuf, "package tree digest is not a valid {s} digest ({s})", .{
+                manifest.TREE_DIGEST_ALGO,
+                @errorName(err),
+            }) catch "package tree digest is not a valid tree digest";
+        reportScanHigh(rule, e.install_path, detail);
         total.high += 1;
         return false;
     };
@@ -1917,7 +1915,6 @@ fn scanStoreLicenses(
 
     if (lf_opt) |lf| {
         for (lf.entries.items) |*e| {
-            if (!manifest.isSafeRelPath(e.install_path) or !std.mem.startsWith(u8, e.install_path, manifest.STORE_DIR ++ "/")) continue;
             try appendUniqueDir(gpa, &dirs, e.install_path);
         }
     }
@@ -2015,10 +2012,10 @@ fn scanStoreTarget(
     defer if (rep_opt) |*rep| rep.deinit();
 
     var lf_opt: ?manifest.Lockfile = null;
-    if (resolution.load(gpa, io, true)) |lf| {
+    if (resolution.loadReader(gpa, io, manifest.LOCK_FILE, "qpk scan", false, "")) |lf| {
         lf_opt = lf;
     } else |err| {
-        const rule = if (err == error.FileNotFound) "lockfile-missing" else "lockfile-invalid";
+        const rule = if (err == error.LockfileNotFound or err == error.FileNotFound) "lockfile-missing" else "lockfile-invalid";
         var dbuf: [256]u8 = undefined;
         const detail: []const u8 = std.fmt.bufPrint(&dbuf, "{s} could not be loaded ({s}); native binaries and licenses are not anchored to a lock", .{
             manifest.LOCK_FILE,

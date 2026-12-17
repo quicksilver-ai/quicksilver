@@ -292,3 +292,23 @@ grep 'lock-hash-mismatch' scan.log
 grep 'unexpected-native-binary' scan.log
 cp saved-fixture-c .quickpack/backends/example/fixture.c
 "$qpk" scan >scan.log 2>&1
+
+# A remote lock entry with a valid tree digest on disk but no full commit SHA
+# is unpinned: qpk scan fails closed and does not anchor its binary.
+sed 's/^    source: path$/    source: github/' native.lock > unpinned.lock
+cp unpinned.lock quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lock-pin-unpinned' scan.log
+grep 'unexpected-native-binary' scan.log
+awk '{print} /^    resolved: path:nested$/{print "    commit: main"}' unpinned.lock > branch.lock
+grep -q '^    commit: main$' branch.lock
+cp branch.lock quickpack.lock
+rc=0
+"$qpk" scan >scan.log 2>&1 || rc=$?
+test "$rc" = 2
+grep 'lock-pin-unpinned' scan.log
+grep 'unexpected-native-binary' scan.log
+cp native.lock quickpack.lock
+"$qpk" scan >scan.log 2>&1
