@@ -92,7 +92,15 @@ pub const QsModelVtable = extern struct {
     open: *const fn (o: *const abi.Open, out_info: *QsModelInfo, out_verdict: *abi.Verdict) callconv(.c) ?*anyopaque,
     close: *const fn (model: *anyopaque) callconv(.c) void,
 
-    // KV / recurrent slot lifecycle (called exclusively from the engine's worker thread)
+    // KV / recurrent slot lifecycle (called exclusively from the engine's worker thread).
+    //
+    // `seq` handle layout (matches `quicksilver.kv.SeqHandle` bit-for-bit):
+    //   - low 32 bits:  slot index (`u32`)
+    //   - high 32 bits: generation (`u32`, starts at 1; 0 is invalid)
+    //   - on release, incrementing generation MUST permanently retire the slot at
+    //     `std.math.maxInt(u32)` and NEVER wrap around.
+    // `free_slot`: plugin MUST donate at most `min(keep_len, committed_len)` positions to any
+    // prefix cache (`keep_len == 0` donates nothing).
     alloc_slot: *const fn (
         model: *anyopaque,
         req_id: u64,
@@ -139,11 +147,16 @@ pub const QsModelVtable = extern struct {
     ) callconv(.c) abi.Verdict = null,
 
     // Host telemetry & pressure trim (called exclusively from the engine's worker thread;
-    // EngineRuntime publishes atomic snapshots for cross-thread `memory()` queries).
+    // EngineRuntime publishes lock-free atomic snapshots for cross-thread `memory()` queries,
+    // so `memory()` reflects the last worker-published snapshot and may lag external changes
+    // while idle. `Engine.trim()` routes through the worker inbox and blocks non-worker callers
+    // until serviced between steps).
     memory_stats: *const fn (model: *anyopaque, out: *abi.Memory) callconv(.c) void,
     trim: ?*const fn (model: *anyopaque, want_bytes: u64) callconv(.c) u64 = null,
 
-    // Optional tokenizer / chat template / report hooks
+    // Optional tokenizer / chat template / report hooks (callable from any thread while the
+    // engine is open; MUST be read-only and read only immutable metadata or atomic snapshots,
+    // never mutating KV/ledger state).
     tokenize: ?*const fn (model: *anyopaque, text: abi.Str, specials: bool, out: [*]u32, cap: usize) callconv(.c) usize = null,
     token_bytes: ?*const fn (model: *anyopaque, token: u32) callconv(.c) abi.Str = null,
     chat_template: ?*const fn (model: *anyopaque) callconv(.c) abi.Str = null,

@@ -98,6 +98,80 @@ const OpenHandshake = struct {
     verdict: abi.Verdict = .{},
 };
 
+const WorkerBuffers = struct {
+    logits_work: []f32,
+    raw_logits_work: []f32,
+    batch_slots: []u64,
+    batch_tokens: []u32,
+    batch_lane_idx: []usize,
+    batch_logits: []mv.QsLogitsView,
+    finish_idx_buf: []usize,
+    finish_reason_buf: []abi.Reason,
+    finish_verdict_buf: []abi.Verdict,
+    verify_logits_flat: []f32,
+
+    fn init(gpa: Allocator, vocab: usize, max_conc: usize, max_draft_tokens: u32) !WorkerBuffers {
+        const logits_work = try gpa.alloc(f32, vocab);
+        errdefer gpa.free(logits_work);
+
+        const raw_logits_work = try gpa.alloc(f32, vocab);
+        errdefer gpa.free(raw_logits_work);
+
+        const batch_slots = try gpa.alloc(u64, max_conc);
+        errdefer gpa.free(batch_slots);
+
+        const batch_tokens = try gpa.alloc(u32, max_conc);
+        errdefer gpa.free(batch_tokens);
+
+        const batch_lane_idx = try gpa.alloc(usize, max_conc);
+        errdefer gpa.free(batch_lane_idx);
+
+        const batch_logits = try gpa.alloc(mv.QsLogitsView, max_conc);
+        errdefer gpa.free(batch_logits);
+
+        const finish_idx_buf = try gpa.alloc(usize, max_conc);
+        errdefer gpa.free(finish_idx_buf);
+
+        const finish_reason_buf = try gpa.alloc(abi.Reason, max_conc);
+        errdefer gpa.free(finish_reason_buf);
+
+        const finish_verdict_buf = try gpa.alloc(abi.Verdict, max_conc);
+        errdefer gpa.free(finish_verdict_buf);
+
+        const verify_rows_cap: usize = if (max_draft_tokens > 0) @as(usize, max_draft_tokens) + 1 else 0;
+        const verify_logits_flat: []f32 = if (verify_rows_cap > 0)
+            try gpa.alloc(f32, std.math.mul(usize, verify_rows_cap, vocab) catch return error.OutOfMemory)
+        else
+            &[_]f32{};
+
+        return .{
+            .logits_work = logits_work,
+            .raw_logits_work = raw_logits_work,
+            .batch_slots = batch_slots,
+            .batch_tokens = batch_tokens,
+            .batch_lane_idx = batch_lane_idx,
+            .batch_logits = batch_logits,
+            .finish_idx_buf = finish_idx_buf,
+            .finish_reason_buf = finish_reason_buf,
+            .finish_verdict_buf = finish_verdict_buf,
+            .verify_logits_flat = verify_logits_flat,
+        };
+    }
+
+    fn deinit(self: *WorkerBuffers, gpa: Allocator) void {
+        if (self.verify_logits_flat.len > 0) gpa.free(self.verify_logits_flat);
+        gpa.free(self.finish_verdict_buf);
+        gpa.free(self.finish_reason_buf);
+        gpa.free(self.finish_idx_buf);
+        gpa.free(self.batch_logits);
+        gpa.free(self.batch_lane_idx);
+        gpa.free(self.batch_tokens);
+        gpa.free(self.batch_slots);
+        gpa.free(self.raw_logits_work);
+        gpa.free(self.logits_work);
+    }
+};
+
 /// Deep-copied request owned by `RequestInbox` from `submit` until `done`.
 const Req = struct {
     id: u64,
@@ -156,6 +230,7 @@ const RequestInbox = struct {
     reqs: std.ArrayListUnmanaged(*Req) = .empty,
     trim_head: ?*TrimReq = null,
     trim_tail: ?*TrimReq = null,
+    deferred_trim_bytes: u64 = 0,
     closing: bool = false,
     decode_tps: f64 = 0.0,
     prefill_tps: f64 = 0.0,
@@ -198,19 +273,20 @@ const RequestInbox = struct {
     fn hasPendingTrims(self: *RequestInbox) bool {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        return self.trim_head != null;
+        return self.trim_head != null or self.deferred_trim_bytes > 0;
     }
 
     fn isClosingAndDrained(self: *RequestInbox) bool {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        return self.closing and self.waitingCountLocked() == 0 and self.trim_head == null;
+        return self.closing and self.waitingCountLocked() == 0 and self.trim_head == null and self.deferred_trim_bytes == 0;
     }
 
     fn markWorkerExited(self: *RequestInbox) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         self.closing = true;
+        self.deferred_trim_bytes = 0;
         var woke = false;
         while (self.popTrimLocked()) |t| {
             t.freed_bytes = 0;
@@ -332,7 +408,7 @@ const RequestInbox = struct {
                     return r;
                 }
             }
-            if (!block or self.closing or self.trim_head != null) return null;
+            if (!block or self.closing or self.trim_head != null or self.deferred_trim_bytes > 0) return null;
             self.cond.waitUncancelable(io, &self.mu);
         }
     }
@@ -560,6 +636,16 @@ pub const EngineRuntime = struct {
             return;
         };
 
+        // Allocate all worker scratch workspaces BEFORE completing the open handshake so the
+        // worker can never exit early and close `model_handle` while an `EngineRuntime` handle
+        // is live.
+        var bufs = WorkerBuffers.init(self.gpa, m_info.vocab_size, eff_conc, draft_cap) catch {
+            self.gpa.free(eos_owned);
+            self.vtable.close(model_handle);
+            self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "out of memory allocating worker workspace"));
+            return;
+        };
+
         self.model_handle = model_handle;
         self.caps = caps;
         self.vocab_size = m_info.vocab_size;
@@ -600,8 +686,9 @@ pub const EngineRuntime = struct {
         self.inbox.status_snap.publish(0, @bitCast(@as(f64, 0.0)), @bitCast(@as(f64, 0.0)));
         self.finishOpenHandshake(handshake, true, abi.Verdict.ok);
 
+        defer bufs.deinit(self.gpa);
         defer self.vtable.close(self.model_handle);
-        self.workerMain();
+        self.workerMain(&bufs);
     }
 
     fn finishOpenHandshake(_: *EngineRuntime, handshake: *OpenHandshake, ok: bool, verdict: abi.Verdict) void {
@@ -639,6 +726,9 @@ pub const EngineRuntime = struct {
         self.inbox.status(out);
     }
 
+    /// Lock-free atomic snapshot of the last worker-published memory counters.
+    /// Safe from any thread without touching the model or GPU; while the engine is idle,
+    /// reflects the last snapshot published by the worker (`open`, admission, step, finish, `trim`).
     pub fn memory(self: *const EngineRuntime, out: *abi.Memory) void {
         const snap = self.memory_snap.read();
         out.* = .{
@@ -648,12 +738,26 @@ pub const EngineRuntime = struct {
         };
     }
 
+    /// Requests pressure trim of `want_bytes` on the engine worker thread (T01).
+    ///
+    /// Blocking contract:
+    /// - From any non-worker thread, enqueues on the worker inbox and blocks until the worker
+    ///   services it between steps (never mid-step; may wait for an in-flight prefill/decode
+    ///   chunk). Callers MUST NOT hold locks acquired by `Sink.event`, `Host.progress`,
+    ///   `Host.log`, or `Host.wake` when calling `trim()`.
+    /// - From a callback running on the worker thread itself, defers `want_bytes` to the top of
+    ///   the next worker loop iteration (avoiding both self-deadlock and unsafe mid-step radix
+    ///   eviction) and returns `0` immediately.
     pub fn trim(self: *EngineRuntime, want_bytes: u64) u64 {
-        const trim_fn = self.vtable.trim orelse return 0;
+        if (self.vtable.trim == null or want_bytes == 0) return 0;
         if (std.Thread.getCurrentId() == self.worker_tid) {
-            const freed = trim_fn(self.model_handle, want_bytes);
-            self.refreshMemorySnapshot();
-            return freed;
+            self.inbox.mu.lockUncancelable(io);
+            if (!self.inbox.closing) {
+                self.inbox.deferred_trim_bytes +|= want_bytes;
+                self.inbox.cond.broadcast(io);
+            }
+            self.inbox.mu.unlock(io);
+            return 0;
         }
         var req: TrimReq = .{ .want_bytes = want_bytes };
         self.inbox.mu.lockUncancelable(io);
@@ -667,6 +771,8 @@ pub const EngineRuntime = struct {
         return req.freed_bytes;
     }
 
+    /// Safe from any thread while the engine is open: model hooks must read only immutable
+    /// metadata or atomic snapshots (never mutating KV/ledger state).
     pub fn reportJson(self: *EngineRuntime, what: abi.Report, out: *abi.Str) void {
         if (self.vtable.report_json) |f| {
             f(self.model_handle, what, out);
@@ -675,16 +781,19 @@ pub const EngineRuntime = struct {
         }
     }
 
+    /// Safe from any thread while the engine is open: tokenizer hooks are read-only.
     pub fn tokenize(self: *EngineRuntime, text: abi.Str, specials: bool, out: [*]u32, cap: usize) usize {
         if (self.vtable.tokenize) |f| return f(self.model_handle, text, specials, out, cap);
         return 0;
     }
 
+    /// Safe from any thread while the engine is open: tokenizer hooks are read-only.
     pub fn tokenBytes(self: *EngineRuntime, token: u32) abi.Str {
         if (self.vtable.token_bytes) |f| return f(self.model_handle, token);
         return .{};
     }
 
+    /// Safe from any thread while the engine is open: template metadata is immutable until `close()`.
     pub fn chatTemplate(self: *EngineRuntime) abi.Str {
         if (self.vtable.chat_template) |f| return f(self.model_handle);
         return .{};
@@ -738,8 +847,16 @@ pub const EngineRuntime = struct {
     fn processPendingTrims(self: *EngineRuntime) void {
         while (true) {
             self.inbox.mu.lockUncancelable(io);
-            const req = self.inbox.popTrimLocked();
+            const deferred = self.inbox.deferred_trim_bytes;
+            self.inbox.deferred_trim_bytes = 0;
+            const req = if (deferred == 0) self.inbox.popTrimLocked() else null;
             self.inbox.mu.unlock(io);
+
+            if (deferred > 0) {
+                if (self.vtable.trim) |f| _ = f(self.model_handle, deferred);
+                self.refreshMemorySnapshot();
+                continue;
+            }
             const t = req orelse return;
 
             const freed: u64 = if (self.vtable.trim) |f| f(self.model_handle, t.want_bytes) else 0;
@@ -810,10 +927,9 @@ pub const EngineRuntime = struct {
         return null;
     }
 
-    fn workerMain(self: *EngineRuntime) void {
+    fn workerMain(self: *EngineRuntime, bufs: *WorkerBuffers) void {
         defer self.inbox.markWorkerExited();
 
-        const vocab: usize = self.vocab_size;
         const max_conc: usize = self.max_concurrent;
 
         var lanes: std.ArrayListUnmanaged(ActiveLane) = .empty;
@@ -826,68 +942,6 @@ pub const EngineRuntime = struct {
 
         var scratch: sampler.SamplerScratch = .{};
         defer scratch.deinit(self.gpa);
-
-        const logits_work = self.gpa.alloc(f32, vocab) catch {
-            self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating logits workspace"));
-            return;
-        };
-        defer self.gpa.free(logits_work);
-
-        const raw_logits_work = self.gpa.alloc(f32, vocab) catch {
-            self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating raw logits workspace"));
-            return;
-        };
-        defer self.gpa.free(raw_logits_work);
-
-        const batch_slots = self.gpa.alloc(u64, max_conc) catch {
-            self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating batch slots"));
-            return;
-        };
-        defer self.gpa.free(batch_slots);
-
-        const batch_tokens = self.gpa.alloc(u32, max_conc) catch {
-            self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating batch tokens"));
-            return;
-        };
-        defer self.gpa.free(batch_tokens);
-
-        const batch_lane_idx = self.gpa.alloc(usize, max_conc) catch {
-            self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating batch indices"));
-            return;
-        };
-        defer self.gpa.free(batch_lane_idx);
-
-        const batch_logits = self.gpa.alloc(mv.QsLogitsView, max_conc) catch {
-            self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating batch logits"));
-            return;
-        };
-        defer self.gpa.free(batch_logits);
-
-        const finish_idx_buf = self.gpa.alloc(usize, max_conc) catch {
-            self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating finish workspace"));
-            return;
-        };
-        defer self.gpa.free(finish_idx_buf);
-
-        const finish_reason_buf = self.gpa.alloc(abi.Reason, max_conc) catch {
-            self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating finish workspace"));
-            return;
-        };
-        defer self.gpa.free(finish_reason_buf);
-
-        const finish_verdict_buf = self.gpa.alloc(abi.Verdict, max_conc) catch {
-            self.drainAllFailed(abi.Verdict.refuse(.failed, "out of memory allocating finish workspace"));
-            return;
-        };
-        defer self.gpa.free(finish_verdict_buf);
-
-        // Speculative verification buffers (allocated only if model supports drafting).
-        const verify_rows_cap: usize = if (self.max_draft_tokens > 0) @as(usize, self.max_draft_tokens) + 1 else 0;
-        const verify_logits_flat: []f32 = if (verify_rows_cap > 0)
-            self.gpa.alloc(f32, verify_rows_cap * vocab) catch &[_]f32{}
-        else
-            &[_]f32{};
-        defer if (verify_logits_flat.len > 0) self.gpa.free(verify_logits_flat);
 
         while (true) {
             // 0. Run any queued trim requests on the worker thread (T01).
@@ -923,7 +977,7 @@ pub const EngineRuntime = struct {
                     pi += 1;
                     continue;
                 }
-                const ended = self.stepPrefillLane(&lanes, pi, logits_work, raw_logits_work, &scratch);
+                const ended = self.stepPrefillLane(&lanes, pi, bufs.logits_work, bufs.raw_logits_work, &scratch);
                 if (!ended) pi += 1;
             }
             if (lanes.items.len == 0) continue;
@@ -931,25 +985,18 @@ pub const EngineRuntime = struct {
             // 4. Advance decode / speculative verify across all decoding lanes.
             self.stepDecodeLanes(
                 &lanes,
-                batch_slots,
-                batch_tokens,
-                batch_lane_idx,
-                batch_logits,
-                finish_idx_buf,
-                finish_reason_buf,
-                finish_verdict_buf,
-                logits_work,
-                raw_logits_work,
-                verify_logits_flat,
+                bufs.batch_slots,
+                bufs.batch_tokens,
+                bufs.batch_lane_idx,
+                bufs.batch_logits,
+                bufs.finish_idx_buf,
+                bufs.finish_reason_buf,
+                bufs.finish_verdict_buf,
+                bufs.logits_work,
+                bufs.raw_logits_work,
+                bufs.verify_logits_flat,
                 &scratch,
             );
-        }
-    }
-
-    fn drainAllFailed(self: *EngineRuntime, v: abi.Verdict) void {
-        while (self.inbox.nextWaiting(false)) |req| {
-            const reason: abi.Reason = if (req.isCancelled()) .cancelled else .failed;
-            self.inbox.complete(req, reason, v);
         }
     }
 

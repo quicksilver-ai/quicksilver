@@ -16,6 +16,7 @@ const testing = std.testing;
 
 const MockSlot = struct {
     in_use: bool = false,
+    retired: bool = false,
     gen: u32 = 1,
     tokens: [512]u32 = @splat(0),
     len: u32 = 0,
@@ -54,6 +55,11 @@ const MockModel = struct {
     last_free_slot_len: std.atomic.Value(u32) = .init(0),
     last_free_cache_key: std.atomic.Value(u64) = .init(0),
     high_gen_handles_seen: std.atomic.Value(u32) = .init(0),
+
+    // Mid-step prefill gate (for T01 mid-prefill trim test)
+    gate_prefill: std.atomic.Value(bool) = .init(false),
+    prefill_entered: std.atomic.Value(bool) = .init(false),
+    prefill_release: std.atomic.Value(bool) = .init(false),
 
     // Telemetry counters
     prefill_calls: std.atomic.Value(u32) = .init(0),
@@ -203,7 +209,7 @@ const MockModel = struct {
         m.checkOwnerThread();
         const p = abi.items(u32, prompt);
         for (&m.slots, 0..) |*slot, i| {
-            if (!slot.in_use) {
+            if (!slot.in_use and !slot.retired) {
                 slot.in_use = true;
                 slot.len = 0;
                 var cached: u32 = 0;
@@ -250,7 +256,11 @@ const MockModel = struct {
         }
         slot.in_use = false;
         slot.len = 0;
-        slot.gen += 1;
+        if (slot.gen == std.math.maxInt(u32)) {
+            slot.retired = true;
+        } else {
+            slot.gen += 1;
+        }
     }
 
     fn rewindSlot(raw: *anyopaque, seq: u64, new_len: u32) callconv(.c) abi.Verdict {
@@ -274,6 +284,12 @@ const MockModel = struct {
         const m = cast(raw);
         m.checkOwnerThread();
         const slot = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
+        if (m.gate_prefill.load(.acquire)) {
+            m.prefill_entered.store(true, .release);
+            while (!m.prefill_release.load(.acquire)) {
+                std.atomic.spinLoopHint();
+            }
+        }
         const toks = abi.items(u32, tokens);
         if (pos_offset != slot.len) return abi.Verdict.refuse(.failed, "prefill offset mismatch");
         var last_tok: u32 = 0;
@@ -472,6 +488,12 @@ const CollectedReq = struct {
     gate_callback: bool = false,
     gate_hit: std.atomic.Value(bool) = .init(false),
     gate_release: std.atomic.Value(bool) = .init(false),
+    callback_trim_eng: ?*const abi.Engine = null,
+    callback_trim_handle: ?*anyopaque = null,
+    callback_trim_model: ?*MockModel = null,
+    callback_trim_done: std.atomic.Value(bool) = .init(false),
+    callback_trim_ret: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    callback_trim_calls_during: std.atomic.Value(u32) = .init(0),
 
     fn sink(self: *CollectedReq) abi.Sink {
         return .{ .ctx = self, .event = onEvent };
@@ -484,6 +506,18 @@ const CollectedReq = struct {
             c.gate_hit.store(true, .release);
             while (!c.gate_release.load(.acquire)) {
                 std.atomic.spinLoopHint();
+            }
+        }
+        if (ev.kind == .tokens and !c.callback_trim_done.load(.acquire)) {
+            if (c.callback_trim_eng) |eng_tbl| {
+                if (c.callback_trim_handle) |h| {
+                    c.callback_trim_done.store(true, .release);
+                    const before = if (c.callback_trim_model) |mm| mm.trim_calls.load(.monotonic) else 0;
+                    const ret = eng_tbl.trim.?(h, 1024 * 1024);
+                    const after = if (c.callback_trim_model) |mm| mm.trim_calls.load(.monotonic) else 0;
+                    c.callback_trim_ret.store(ret, .release);
+                    c.callback_trim_calls_during.store(after -| before, .release);
+                }
             }
         }
 
@@ -1155,4 +1189,212 @@ test "T01: trim from another thread runs on the worker thread and updates atomic
     eng.close(handle);
     try testing.expect(MockModel.last_close_on_owner.load(.acquire));
     try testing.expectEqual(@as(u32, 0), MockModel.last_total_cross_thread.load(.acquire));
+}
+
+test "T01: trim mid-prefill waits for step boundary and callback-originated trim defers to loop top" {
+    ensureMockRegistered();
+    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close(handle);
+
+    const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+
+    // 1. Seed cache so trim has bytes to reclaim.
+    var seed_col: CollectedReq = .{};
+    const seed_req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 1,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{ .cold = true, .keep = true },
+    };
+    try testing.expect(eng.submit(handle, 1, &seed_req, seed_col.sink()).isOk());
+    seed_col.waitFinished();
+
+    // Hold the next request inside vtable.prefill and invoke trim() from another thread.
+    m.gate_prefill.store(true, .release);
+    var gated_col: CollectedReq = .{};
+    const gated_req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 2,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{ .cold = true, .keep = false },
+    };
+    try testing.expect(eng.submit(handle, 2, &gated_req, gated_col.sink()).isOk());
+    while (!m.prefill_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    const TrimCtx = struct {
+        eng_tbl: *const abi.Engine,
+        h: *anyopaque,
+        started: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        freed: u64 = 0,
+        fn run(ctx: *@This()) void {
+            ctx.started.store(true, .release);
+            ctx.freed = ctx.eng_tbl.trim.?(ctx.h, 1024 * 1024);
+            ctx.done.store(true, .release);
+        }
+    };
+    var tc: TrimCtx = .{ .eng_tbl = eng, .h = handle };
+    const t_thread = try std.Thread.spawn(.{}, TrimCtx.run, .{&tc});
+    while (!tc.started.load(.acquire)) std.atomic.spinLoopHint();
+
+    // Yield repeatedly while prefill is held: trim MUST NOT run mid-prefill and MUST stay blocked.
+    for (0..64) |_| std.Thread.yield() catch {};
+    try testing.expectEqual(@as(u32, 0), m.trim_calls.load(.acquire));
+    try testing.expect(!tc.done.load(.acquire));
+
+    // Release prefill gate: trim must execute on the worker thread at the step boundary.
+    m.gate_prefill.store(false, .release);
+    m.prefill_release.store(true, .release);
+    t_thread.join();
+    gated_col.waitFinished();
+
+    try testing.expect(tc.freed > 0);
+    try testing.expectEqual(@as(u32, 1), m.trim_calls.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), m.trim_on_owner_calls.load(.acquire));
+
+    // 2. Callback-originated trim() on the worker thread: must return 0 immediately without
+    // running mid-step and defer execution to the top of the next worker loop iteration.
+    var seed2: CollectedReq = .{};
+    try testing.expect(eng.submit(handle, 3, &seed_req, seed2.sink()).isOk());
+    seed2.waitFinished();
+    var mem_before: abi.Memory = .{};
+    eng.memory(handle, &mem_before);
+    try testing.expect(mem_before.cache > 0);
+
+    var cb_col: CollectedReq = .{
+        .callback_trim_eng = eng,
+        .callback_trim_handle = handle,
+        .callback_trim_model = m,
+    };
+    const cb_req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 3,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{ .cold = true, .keep = false },
+    };
+    try testing.expect(eng.submit(handle, 4, &cb_req, cb_col.sink()).isOk());
+    cb_col.waitFinished();
+
+    try testing.expect(cb_col.callback_trim_done.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), cb_col.callback_trim_ret.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), cb_col.callback_trim_calls_during.load(.acquire));
+    // Deferred trim must have run on the worker thread by the time the multi-step request finished.
+    try testing.expectEqual(@as(u32, 2), m.trim_calls.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), m.trim_on_owner_calls.load(.acquire));
+    var mem_after: abi.Memory = .{};
+    eng.memory(handle, &mem_after);
+    try testing.expectEqual(@as(u64, 0), mem_after.cache);
+    try testing.expectEqual(@as(u32, 0), m.cross_thread_violations.load(.monotonic));
+}
+
+test "E07: repetition-loop stop donates only keep_len up to loop_trim_start" {
+    ensureMockRegistered();
+    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://loop"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close(handle);
+
+    const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
+
+    const prompt = [_]u32{0};
+    var col: CollectedReq = .{};
+    const req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 64,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{ .cold = true, .keep = true, .key = 0xE073 },
+        .options_json = abi.Str.of("{\"detect_repetition_loop\":true,\"loop_min_period\":2,\"loop_max_period\":8,\"loop_min_repeats\":3,\"loop_min_total_tokens\":9}"),
+    };
+    try testing.expect(eng.submit(handle, 1, &req, col.sink()).isOk());
+    col.waitFinished();
+
+    try testing.expectEqual(abi.Reason.stop, col.reason);
+    try testing.expectEqualStrings("repetition_loop", col.finishDetails());
+    try testing.expectEqual(@as(u64, 0), col.loop_trim_start);
+    // Several loop tokens were fed into KV, but keep_len MUST clamp to prompt_len + loop_trim_start (1).
+    try testing.expect(m.last_free_slot_len.load(.acquire) > 1);
+    try testing.expectEqual(@as(u32, 1), m.last_free_keep_len.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), m.cross_thread_violations.load(.monotonic));
+}
+
+test "quickengine: open OOM during worker workspace allocation fails cleanly without UAF or leaks" {
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://spec"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+
+    var succeeded_at: ?usize = null;
+    for (0..64) |fail_idx| {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        if (runtime.EngineRuntime.openWithVtable(fa.allocator(), &MockModel.vtable, &o, &info, &v)) |rt| {
+            succeeded_at = fail_idx;
+            rt.close();
+            try testing.expect(MockModel.last_close_on_owner.load(.acquire));
+            try testing.expectEqual(@as(u32, 0), MockModel.last_total_cross_thread.load(.acquire));
+            break;
+        } else {
+            try testing.expectEqual(abi.Verdict.Code.failed, v.code);
+            // Model must never remain leaked/open on a failed openWithVtable.
+            try testing.expect(MockModel.last_opened.load(.acquire) == null);
+            try testing.expectEqual(@as(u32, 0), MockModel.last_total_cross_thread.load(.acquire));
+        }
+    }
+    // Must have exercised EngineRuntime + eos_owned + all WorkerBuffers allocations (at least 11 points).
+    try testing.expect(succeeded_at != null);
+    try testing.expect(succeeded_at.? >= 11);
+}
+
+test "quickengine: qs_engine_register_model rejects model_abi_version 1 vtable" {
+    const before = qe.qs_engine_registered_model_count();
+    var v1_vt = MockModel.vtable;
+    v1_vt.version = 1;
+    v1_vt.name = abi.Str.of("mock-v1-rejected");
+    try testing.expectEqual(@as(c_int, -1), qe.qs_engine_register_model(&v1_vt));
+    try testing.expectEqual(before, qe.qs_engine_registered_model_count());
 }
