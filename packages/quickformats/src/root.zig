@@ -4,10 +4,30 @@
 //! - `registry`: The 27 LLM quantization formats, families, block geometry and bit-rates
 //! - `transforms/hadamard`: Exact orthonormal Fast Walsh-Hadamard Transform (`fwht`, `fwht256`)
 //! - `containers/gguf`: Zero-copy `mmap` GGUF v2/v3 reader and aligned GGUF v3 binary writer
+//! - `containers/safetensors_meta`: Safetensors v1 header, dtype-tag and `__metadata__` parser
+//! - `containers/config_json`: `config.json` quantization-block parser (MLX, FP8, GPTQ, AWQ,
+//!   compressed-tensors, bitsandbytes, HINT)
+//! - `containers/manifest`: per-tensor override manifests and `ple_ngram_table.json`
 
 pub const registry = @import("registry.zig");
 pub const hadamard = @import("transforms/hadamard.zig");
 pub const gguf = @import("containers/gguf.zig");
+pub const safetensors_meta = @import("containers/safetensors_meta.zig");
+pub const config_json = @import("containers/config_json.zig");
+pub const manifest = @import("containers/manifest.zig");
+
+pub const containers = struct {
+    pub const gguf = @import("containers/gguf.zig");
+    pub const safetensors_meta = @import("containers/safetensors_meta.zig");
+    pub const config_json = @import("containers/config_json.zig");
+    pub const manifest = @import("containers/manifest.zig");
+};
+
+pub const DTypeTag = safetensors_meta.DTypeTag;
+pub const SafetensorsHeader = safetensors_meta.Header;
+pub const TensorHeader = safetensors_meta.TensorHeader;
+pub const parseHeader = safetensors_meta.parseHeader;
+pub const parseHeaderJson = safetensors_meta.parseHeaderJson;
 
 pub const QuantFamily = registry.QuantFamily;
 pub const QuantFormat = registry.QuantFormat;

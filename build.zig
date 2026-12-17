@@ -83,11 +83,18 @@ pub fn createModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
+    const qf_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const mod = b.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
     });
     mod.addIncludePath(dep.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -111,11 +118,20 @@ pub fn build(b: *std.Build) void {
         "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS when xcrun metal is available)",
     ) orelse (target.result.os.tag == .macos);
 
+    // Leaf format library: `quickformats` (pure std-only; zero dependency on `quicksilver`).
+    const qf_mod = b.addModule("quickformats", .{
+        .root_source_file = b.path("packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
     const qs_mod = b.addModule("quicksilver", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
     });
     attachMetal(b, qs_mod, target);
     attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
@@ -123,12 +139,6 @@ pub fn build(b: *std.Build) void {
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
     // `quickbatch` (continuous batching + radix prefix KV cache), `quickformats` (weight-format
     // transforms & containers), and `quickquant` (27-format quant suite, depends on `quickformats`).
-    const qf_mod = b.addModule("quickformats", .{
-        .root_source_file = b.path("packages/quickformats/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
     const qd_mod = b.addModule("quickdraft", .{
         .root_source_file = b.path("packages/quickdraft/src/root.zig"),
         .target = target,
@@ -327,6 +337,21 @@ pub fn build(b: *std.Build) void {
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
     test_step.dependOn(qdev_test_step);
+
+    const qf_containers_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickformats/src/containers_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+    });
+    const qf_containers_tests = b.addTest(.{
+        .name = "quickformats-containers-test",
+        .root_module = qf_containers_test_mod,
+    });
+    const qf_containers_test_step = b.step("quickformats-containers-test", "Run headless container and config parser tests for quickformats");
+    qf_containers_test_step.dependOn(&b.addRunArtifact(qf_containers_tests).step);
+    test_step.dependOn(qf_containers_test_step);
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
