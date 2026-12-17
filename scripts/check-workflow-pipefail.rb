@@ -1,190 +1,189 @@
 #!/usr/bin/env ruby
-# Fail-closed checker for VL-D C04 / workflow-wide pipefail invariant (#248).
-# Scans every YAML file under `.github/` (workflows and composite actions):
-# - Every workflow must set top-level `defaults.run.shell` to bash with final
-#   `-e` (errexit) and `-o pipefail` enabled after all flags in order.
-# - No workflow job or step may override `shell` without both `-e` and `-o pipefail`.
-# - Every composite action (`runs.using == "composite"`) `run:` step must specify
-#   a `shell` with both `-e` and `-o pipefail` enabled.
+# Fail-closed pipeline checker for VL-D C04: every workflow shell is exactly
+# "bash -eo pipefail {0}" and every uses: is an exact allowlist entry.
+# Reads only what the runner loads: real *.yml/*.yaml files in <arg>/workflows.
 
-require "pathname"
 require "yaml"
 
-def local_uses_outside_github?(uses)
-  return false unless uses.is_a?(String)
-  s = uses.strip
-  return false unless s.start_with?("./")
-  return true if s.include?("\\") || s.split("/").include?("..")
-  clean = Pathname.new(s).cleanpath.to_s
-  !(clean == ".github" || clean.start_with?(".github/"))
+ALLOWED_SHELL = "bash -eo pipefail {0}".freeze
+ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact)@[0-9a-f]{40}\z/
+ALLOWED_DEFAULTS_KEYS = ["run"].freeze
+ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
+LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
+
+def real_dir?(path)
+  File.lstat(path).directory?
+rescue SystemCallError
+  false
 end
 
-def valid_pipefail_shell?(shell)
-  return false unless shell.is_a?(String)
-  tokens = shell.strip.split(/\s+/)
-  return false if tokens.empty?
-
-  idx = 0
-  if tokens[0] == "/usr/bin/env" || tokens[0] == "env"
-    idx = 1
+def entries(arg)
+  errs = []
+  unless real_dir?(arg)
+    errs << "#{arg}: entry root is missing or not a real directory"
+    return [[], errs]
   end
-  cmd = tokens[idx]
-  return false unless cmd && (cmd == "bash" || cmd.end_with?("/bash"))
-  return false unless tokens.include?("{0}")
-
-  errexit = false
-  pipefail = false
-  i = idx + 1
-  while i < tokens.length
-    tok = tokens[i]
-    break if tok == "{0}" || tok == "--"
-
-    if tok == "-o" || tok == "+o"
-      enable = tok.start_with?("-")
-      opt = tokens[i + 1]
-      pipefail = enable if opt == "pipefail"
-      errexit = enable if opt == "errexit"
-      i += 2
-      next
-    elsif (tok.start_with?("-") || tok.start_with?("+")) && !tok.start_with?("--") && tok.length > 1
-      enable = tok.start_with?("-")
-      flags = tok[1..]
-      j = 0
-      consumed_next = false
-      while j < flags.length
-        ch = flags[j]
-        if ch == "e"
-          errexit = enable
-        elsif ch == "o"
-          opt = if j + 1 < flags.length
-                  flags[(j + 1)..]
-                else
-                  consumed_next = true
-                  tokens[i + 1]
-                end
-          pipefail = enable if opt == "pipefail"
-          errexit = enable if opt == "errexit"
-          break
-        end
-        j += 1
-      end
-      i += consumed_next ? 2 : 1
+  wf = File.join(arg, "workflows")
+  unless real_dir?(wf)
+    errs << "#{wf}: workflows is missing or not a real directory"
+    return [[], errs]
+  end
+  out = []
+  Dir.children(wf).sort.each do |name|
+    full = File.join(wf, name)
+    begin
+      st = File.lstat(full)
+    rescue SystemCallError => e
+      errs << "#{full}: cannot stat entry: #{e.message}"
       next
     end
-    i += 1
+    if !st.file?
+      errs << "#{full}: entry is not a regular file (symlink or folder)"
+    elsif !(name.end_with?(".yml") || name.end_with?(".yaml"))
+      errs << "#{full}: entry name is not *.yml or *.yaml"
+    else
+      out << name
+    end
+  end
+  [out, errs]
+end
+
+def expression_key_errors(file, obj, path, errs, seen = {})
+  return if obj.nil? || obj.is_a?(String) || obj.is_a?(Numeric) || obj == true || obj == false
+  oid = obj.object_id
+  return if seen[oid]
+  seen[oid] = true
+  if obj.is_a?(Hash)
+    obj.each do |k, v|
+      key = k.to_s
+      child = path.empty? ? key : "#{path}.#{key}"
+      errs << "#{file}: #{child}: mapping key contains ${{" if key.include?("${{")
+      expression_key_errors(file, v, child, errs, seen)
+    end
+  elsif obj.is_a?(Array)
+    obj.each_with_index { |v, i| expression_key_errors(file, v, "#{path}[#{i}]", errs, seen) }
+  end
+end
+
+def check_shell(file, key_path, value, errs)
+  return if value.is_a?(String) && value == ALLOWED_SHELL
+  errs << "#{file}: #{key_path}: must equal #{ALLOWED_SHELL.inspect} (got #{value.inspect})"
+end
+
+def check_uses(file, key_path, value, level, names, errs)
+  unless value.is_a?(String)
+    errs << "#{file}: #{key_path}.uses: must be a string (got #{value.inspect})"
+    return
+  end
+  if level == :job && value.start_with?(LOCAL_WORKFLOW_PREFIX)
+    name = value.delete_prefix(LOCAL_WORKFLOW_PREFIX)
+    return if names.include?(name)
+  end
+  return if ALLOWED_REMOTE_USES.match?(value)
+  errs << "#{file}: #{key_path}.uses: not an allowlisted uses (got #{value.inspect})"
+end
+
+def check_mapping_keys(file, key_path, value, allowed, errs)
+  return unless value.is_a?(Hash)
+  (value.keys.map(&:to_s) - allowed).sort.each do |k|
+    errs << "#{file}: #{key_path}.#{k}: unexpected key"
+  end
+end
+
+def check_defaults(file, key_path, defaults, require_shell, errs)
+  unless defaults.is_a?(Hash)
+    errs << "#{file}: #{key_path}: must be a mapping"
+    return
+  end
+  check_mapping_keys(file, key_path, defaults, ALLOWED_DEFAULTS_KEYS, errs)
+  unless defaults.key?("run")
+    errs << "#{file}: #{key_path}.run.shell: must equal #{ALLOWED_SHELL.inspect} (got nil)" if require_shell
+    return
+  end
+  run = defaults["run"]
+  unless run.is_a?(Hash)
+    errs << "#{file}: #{key_path}.run: must be a mapping"
+    return
+  end
+  check_mapping_keys(file, "#{key_path}.run", run, ALLOWED_RUN_KEYS, errs)
+  if run.key?("shell")
+    check_shell(file, "#{key_path}.run.shell", run["shell"], errs)
+  elsif require_shell
+    errs << "#{file}: #{key_path}.run.shell: must equal #{ALLOWED_SHELL.inspect} (got nil)"
+  end
+end
+
+def check_workflow(file, doc, names, errs)
+  unless doc.is_a?(Hash)
+    errs << "#{file}: root: must be a mapping"
+    return
+  end
+  expression_key_errors(file, doc, "", errs)
+
+  if !doc.key?("defaults")
+    errs << "#{file}: defaults.run.shell: must equal #{ALLOWED_SHELL.inspect} (got nil)"
+  else
+    check_defaults(file, "defaults", doc["defaults"], true, errs)
   end
 
-  errexit && pipefail
+  jobs = doc["jobs"]
+  unless jobs.is_a?(Hash)
+    errs << "#{file}: jobs: must be a mapping"
+    return
+  end
+  jobs.each do |job_name, job|
+    jp = "jobs.#{job_name}"
+    unless job.is_a?(Hash)
+      errs << "#{file}: #{jp}: must be a mapping"
+      next
+    end
+    check_defaults(file, "#{jp}.defaults", job["defaults"], false, errs) if job.key?("defaults")
+    if job.key?("uses")
+      check_uses(file, jp, job["uses"], :job, names, errs)
+    end
+    if job.key?("steps")
+      steps = job["steps"]
+      unless steps.is_a?(Array)
+        errs << "#{file}: #{jp}.steps: must be a list"
+        next
+      end
+      steps.each_with_index do |step, idx|
+        unless step.is_a?(Hash)
+          errs << "#{file}: #{jp}.steps[#{idx}]: must be a mapping"
+          next
+        end
+        label = step["name"] || step["id"] || "index #{idx}"
+        sp = "#{jp}.steps[#{label}]"
+        check_uses(file, sp, step["uses"], :step, names, errs) if step.key?("uses")
+        check_shell(file, "#{sp}.shell", step["shell"], errs) if step.key?("shell")
+      end
+    elsif !job.key?("uses")
+      errs << "#{file}: #{jp}.steps: missing steps list"
+    end
+  end
 end
 
 dir = ARGV[0] || ".github"
-unless File.directory?(dir)
-  warn "ERROR: GitHub config directory not found: #{dir}"
+names, entry_errs = entries(dir)
+if names.empty? && entry_errs.empty?
+  warn "ERROR: no workflow files found under #{File.join(dir, 'workflows')}"
   exit 1
 end
 
-files = Dir.glob(File.join(dir, "**", "*.{yml,yaml}")).sort
-if files.empty?
-  warn "ERROR: no YAML files found under #{dir}"
-  exit 1
-end
-
-errors = []
-checked_workflows = 0
-checked_actions = 0
-
-files.each do |path|
+errors = entry_errs.dup
+names.each do |name|
+  path = File.join(dir, "workflows", name)
   begin
     doc = YAML.safe_load(File.read(path), aliases: true)
   rescue StandardError => e
     errors << "#{path}: YAML parse error: #{e.message}"
     next
   end
-
-  unless doc.is_a?(Hash)
-    errors << "#{path}: YAML root must be a mapping"
-    next
-  end
-
-  is_workflow = path.split(File::SEPARATOR).include?("workflows") || doc.key?("jobs")
-  is_composite = doc.dig("runs", "using") == "composite"
-
-  if is_workflow
-    checked_workflows += 1
-    top_shell = doc.dig("defaults", "run", "shell")
-    unless valid_pipefail_shell?(top_shell)
-      errors << "#{path}: missing or non-pipefail top-level defaults.run.shell (got #{top_shell.inspect}; expected e.g. 'bash -eo pipefail {0}')"
-    end
-
-    jobs = doc["jobs"]
-    if jobs.is_a?(Hash)
-      jobs.each do |job_name, job|
-        next unless job.is_a?(Hash)
-
-        if job.dig("defaults", "run")&.key?("shell")
-          job_shell = job.dig("defaults", "run", "shell")
-          unless valid_pipefail_shell?(job_shell)
-            errors << "#{path}: jobs.#{job_name}.defaults.run.shell overrides shell without final -e/-o pipefail (got #{job_shell.inspect})"
-          end
-        end
-
-        if local_uses_outside_github?(job["uses"])
-          errors << "#{path}: jobs.#{job_name}.uses references local path #{job["uses"].inspect} outside .github/"
-        end
-
-        steps = job["steps"]
-        next unless steps.is_a?(Array)
-
-        steps.each_with_index do |step, idx|
-          next unless step.is_a?(Hash)
-          label = step["name"] || step["id"] || "index #{idx}"
-          if local_uses_outside_github?(step["uses"])
-            errors << "#{path}: jobs.#{job_name}.steps[#{label}].uses references local path #{step["uses"].inspect} outside .github/"
-          end
-          next unless step.key?("shell")
-          step_shell = step["shell"]
-          unless valid_pipefail_shell?(step_shell)
-            errors << "#{path}: jobs.#{job_name}.steps[#{label}].shell overrides shell without final -e/-o pipefail (got #{step_shell.inspect})"
-          end
-        end
-      end
-    end
-  end
-
-  if is_composite
-    checked_actions += 1
-    steps = doc.dig("runs", "steps")
-    if steps.is_a?(Array)
-      steps.each_with_index do |step, idx|
-        next unless step.is_a?(Hash)
-        label = step["name"] || step["id"] || "index #{idx}"
-        if local_uses_outside_github?(step["uses"])
-          errors << "#{path}: runs.steps[#{label}].uses references local path #{step["uses"].inspect} outside .github/"
-        end
-        next unless step.key?("run") || step.key?("shell")
-        step_shell = step["shell"]
-        unless valid_pipefail_shell?(step_shell)
-          errors << "#{path}: runs.steps[#{label}].shell missing or lacks final -e/-o pipefail (got #{step_shell.inspect})"
-        end
-      end
-    end
-  end
-
-  if !is_workflow && !is_composite && doc.dig("defaults", "run")&.key?("shell")
-    top_shell = doc.dig("defaults", "run", "shell")
-    unless valid_pipefail_shell?(top_shell)
-      errors << "#{path}: defaults.run.shell lacks final -e/-o pipefail (got #{top_shell.inspect})"
-    end
-  end
-end
-
-if checked_workflows == 0 && checked_actions == 0
-  warn "ERROR: no workflows or composite actions found under #{dir}"
-  exit 1
+  check_workflow(path, doc, names, errors)
 end
 
 if errors.empty?
-  puts "workflow-pipefail check: #{checked_workflows} workflow(s), #{checked_actions} composite action(s) compliant under #{dir}"
+  puts "workflow-pipefail check: #{names.length} workflow(s) compliant under #{dir}"
   exit 0
 else
   errors.each { |e| warn "FAIL: #{e}" }
