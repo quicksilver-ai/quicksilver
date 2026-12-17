@@ -1,13 +1,15 @@
 //! Mandatory License Compliance, SPDX Detection & Attribution Preservation for `quickpack` (`qpk`).
 //!
 //! Ensures `qpk` NEVER copies, vendors, adapts, or installs code without verifying license compatibility:
-//! - Detects SPDX licenses from:
+//! - Walks the entire package tree recursively (failing closed on unreadable entries, symlinks,
+//!   special files, and excessive nesting) and detects licenses from:
 //!   1. `quickpack.yaml` (`package.license`)
-//!   2. `LICENSE`, `LICENSE.txt`, `LICENSE.md`, `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING`,
-//!      `COPYING.txt`, `COPYING.LESSER`, `UNLICENSE` text fingerprinting
-//!   3. `Cargo.toml` (`license = "..."`), `package.json`, `pyproject.toml`
-//!   4. Per-file `SPDX-License-Identifier:` headers across source files (catches GPL-infected /
-//!      mixed-license files hidden inside an otherwise permissive repository!)
+//!   2. Every `LICENSE*`, `COPYING*`, `UNLICENSE*`, and `NOTICE*` file at any depth (e.g.
+//!      vendored `third_party/x/COPYING`) via text fingerprinting
+//!   3. `Cargo.toml` (`license = "..."`), `package.json`, `pyproject.toml` at any depth
+//!   4. Every regular text file for `SPDX-License-Identifier:` headers and embedded license
+//!      notice prose (catches GPL-infected files hidden inside an otherwise permissive repository,
+//!      including vendored copies with no SPDX tag)
 //! - Fail-closed enforcement against `license_policy:` (`allow`, `deny`, `allow_unknown`, `allow_copyleft`):
 //!   - `.permissive`: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD, Unlicense, BSL-1.0, CC0-1.0
 //!   - `.weak_copyleft`: MPL-2.0, LGPL-2.1, LGPL-3.0, EPL-2.0 (warn; blocked for vendored copy unless allowlisted)
@@ -255,6 +257,10 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return indexOfIgnoreCase(haystack, needle) != null;
 }
 
+fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    return haystack.len >= needle.len and std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+}
+
 fn classifySingleSpdx(raw: []const u8) LicenseCategory {
     const base = stripSpdxModifiers(raw);
     if (base.len == 0) return .unknown_or_missing;
@@ -365,13 +371,7 @@ pub fn spdxRequiresAttribution(spdx: []const u8) bool {
     return base.len > 0;
 }
 
-/// Fingerprints common LICENSE / COPYING file text into a canonical SPDX identifier.
-pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
-    // Check explicit SPDX identifier inside license file first.
-    if (extractSpdxFromHeader(text)) |id| {
-        if (classifySpdx(id) != .unknown_or_missing) return id;
-    }
-
+fn fingerprintLicenseBody(text: []const u8, include_proprietary_heuristics: bool) ?[]const u8 {
     if (containsIgnoreCase(text, "Server Side Public License")) return "SSPL-1.0";
     if (containsIgnoreCase(text, "GNU AFFERO GENERAL PUBLIC LICENSE")) return "AGPL-3.0";
     if (containsIgnoreCase(text, "GNU LESSER GENERAL PUBLIC LICENSE")) {
@@ -385,7 +385,8 @@ pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
         return "GPL-3.0";
     }
     if (containsIgnoreCase(text, "Mozilla Public License Version 2.0") or
-        containsIgnoreCase(text, "Mozilla Public License, v. 2.0"))
+        containsIgnoreCase(text, "Mozilla Public License, v. 2.0") or
+        containsIgnoreCase(text, "Mozilla Public License, Version 2.0"))
     {
         return "MPL-2.0";
     }
@@ -430,18 +431,30 @@ pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
     if (containsIgnoreCase(text, "CC0 1.0 Universal") or containsIgnoreCase(text, "Creative Commons Zero")) {
         return "CC0-1.0";
     }
-    if (containsIgnoreCase(text, "NonCommercial") or
-        containsIgnoreCase(text, "non-commercial use only") or
-        containsIgnoreCase(text, "Non-Commercial"))
-    {
-        return "NonCommercial";
-    }
-    if (containsIgnoreCase(text, "Proprietary") or
-        (containsIgnoreCase(text, "All rights reserved") and !containsIgnoreCase(text, "Redistribution")))
-    {
-        return "Proprietary";
+    if (containsIgnoreCase(text, "Eclipse Public License")) return "EPL-2.0";
+    if (include_proprietary_heuristics) {
+        if (containsIgnoreCase(text, "NonCommercial") or
+            containsIgnoreCase(text, "non-commercial use only") or
+            containsIgnoreCase(text, "Non-Commercial"))
+        {
+            return "NonCommercial";
+        }
+        if (containsIgnoreCase(text, "Proprietary") or
+            (containsIgnoreCase(text, "All rights reserved") and !containsIgnoreCase(text, "Redistribution")))
+        {
+            return "Proprietary";
+        }
     }
     return null;
+}
+
+/// Fingerprints common LICENSE / COPYING file text into a canonical SPDX identifier.
+pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
+    // Check explicit SPDX identifier inside license file first.
+    if (extractSpdxFromHeader(text)) |id| {
+        if (classifySpdx(id) != .unknown_or_missing) return id;
+    }
+    return fingerprintLicenseBody(text, true);
 }
 
 /// Extracts the SPDX expression from a `SPDX-License-Identifier:` line inside `header_text`.
@@ -543,17 +556,55 @@ pub fn isNoticeFileName(name: []const u8) bool {
     return false;
 }
 
-fn isSourceFileForSpdxScan(name: []const u8) bool {
-    const exts = [_][]const u8{
-        ".zig", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx",
-        ".m", ".mm", ".metal", ".rs", ".py", ".js", ".ts", ".mjs", ".cjs",
-        ".sh", ".bash", ".cu", ".cuh", ".hip", ".swift", ".cmake", ".mk", ".txt",
-    };
-    if (std.ascii.eqlIgnoreCase(name, "CMakeLists.txt") or std.ascii.eqlIgnoreCase(name, "Makefile")) return true;
-    for (exts) |ext| {
-        if (std.ascii.endsWithIgnoreCase(name, ext)) return true;
+const MAX_LICENSE_WALK_DEPTH: usize = 32;
+const MAX_LICENSE_TEXT_BYTES: usize = 64 * 1024;
+
+fn isLicenseLikeName(name: []const u8) bool {
+    return startsWithIgnoreCase(name, "LICENSE") or
+        startsWithIgnoreCase(name, "COPYING") or
+        startsWithIgnoreCase(name, "UNLICENSE");
+}
+
+fn isNoticeLikeName(name: []const u8) bool {
+    return startsWithIgnoreCase(name, "NOTICE");
+}
+
+const PrefixRead = union(enum) {
+    ok: []u8,
+    unreadable,
+    not_regular,
+};
+
+/// Reads up to `max_bytes` from a regular file, distinguishing an unreadable
+/// file from a readable one so callers can fail closed on walk errors.
+fn readRegularPrefixChecked(allocator: Allocator, path: []const u8, max_bytes: usize) Allocator.Error!PrefixRead {
+    const pz = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(pz);
+
+    const ftype = lstatFileTypeZ(pz.ptr) orelse return .unreadable;
+    if (ftype != std.c.S.IFREG) return .not_regular;
+
+    const fd = std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        pz.ptr,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
+        0,
+    ) catch return .unreadable;
+    defer _ = std.c.close(fd);
+
+    const buf = try allocator.alloc(u8, max_bytes);
+    defer allocator.free(buf);
+    var total: usize = 0;
+    while (total < max_bytes) {
+        const n = std.posix.read(fd, buf[total..]) catch return .unreadable;
+        if (n == 0) break;
+        total += n;
     }
-    return false;
+    return .{ .ok = try allocator.dupe(u8, buf[0..total]) };
+}
+
+fn looksBinaryPrefix(prefix: []const u8) bool {
+    return std.mem.indexOfScalar(u8, prefix, 0) != null;
 }
 
 fn extractQuotedFieldFromLine(raw: []const u8) ?[]const u8 {
@@ -612,11 +663,42 @@ pub const LicenseFinding = struct {
     spdx: []u8,
     category: LicenseCategory,
     from_source_header: bool = false,
+    from_embedded_notice: bool = false,
 
     pub fn deinit(self: *LicenseFinding, a: Allocator) void {
         a.free(self.path);
         a.free(self.spdx);
     }
+};
+
+pub const WalkErrorKind = enum {
+    unreadable,
+    symlink,
+    depth_exceeded,
+    special_file,
+
+    fn label(self: WalkErrorKind) []const u8 {
+        return switch (self) {
+            .unreadable => "UNREADABLE",
+            .symlink => "SYMLINK",
+            .depth_exceeded => "DEPTH_EXCEEDED",
+            .special_file => "SPECIAL_FILE",
+        };
+    }
+
+    fn reason(self: WalkErrorKind) []const u8 {
+        return switch (self) {
+            .unreadable => "license scan could not read package content (fail-closed)",
+            .symlink => "symlink inside package tree cannot be classified for license compliance (fail-closed)",
+            .depth_exceeded => "package directory nesting exceeds license scan depth limit (fail-closed)",
+            .special_file => "special file inside package tree cannot be classified for license compliance (fail-closed)",
+        };
+    }
+};
+
+pub const WalkError = struct {
+    path: []u8,
+    kind: WalkErrorKind,
 };
 
 pub const LicenseReport = struct {
@@ -632,6 +714,7 @@ pub const LicenseReport = struct {
     block_path: ?[]u8 = null,
     block_spdx: ?[]u8 = null,
     block_reason: ?[]u8 = null,
+    walk_error: ?WalkError = null,
 
     pub fn init(allocator: Allocator) LicenseReport {
         return .{ .allocator = allocator };
@@ -647,6 +730,7 @@ pub const LicenseReport = struct {
         if (self.block_path) |s| a.free(s);
         if (self.block_spdx) |s| a.free(s);
         if (self.block_reason) |s| a.free(s);
+        if (self.walk_error) |we| a.free(we.path);
     }
 
     fn addFinding(
@@ -654,6 +738,16 @@ pub const LicenseReport = struct {
         path: []const u8,
         spdx: []const u8,
         from_source_header: bool,
+    ) Allocator.Error!void {
+        try self.addFindingKind(path, spdx, from_source_header, false);
+    }
+
+    fn addFindingKind(
+        self: *LicenseReport,
+        path: []const u8,
+        spdx: []const u8,
+        from_source_header: bool,
+        from_embedded_notice: bool,
     ) Allocator.Error!void {
         const a = self.allocator;
         const p_dup = try a.dupe(u8, path);
@@ -665,7 +759,13 @@ pub const LicenseReport = struct {
             .spdx = s_dup,
             .category = classifySpdx(spdx),
             .from_source_header = from_source_header,
+            .from_embedded_notice = from_embedded_notice,
         });
+    }
+
+    fn setWalkError(self: *LicenseReport, path: []const u8, kind: WalkErrorKind) Allocator.Error!void {
+        if (self.walk_error != null) return;
+        self.walk_error = .{ .path = try self.allocator.dupe(u8, path), .kind = kind };
     }
 
     fn addWarning(self: *LicenseReport, msg: []const u8) Allocator.Error!void {
@@ -684,13 +784,93 @@ pub const LicenseReport = struct {
     }
 };
 
-fn scanSourceSpdxHeadersRec(
+fn spdxNamesEqual(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(stripSpdxModifiers(a), stripSpdxModifiers(b));
+}
+
+/// Classifies one regular file encountered during the recursive license walk.
+/// Recognizes license/notice files and ecosystem manifests at any depth, and
+/// scans every readable text file for SPDX headers and embedded license notices.
+fn handleLicenseWalkFile(
+    allocator: Allocator,
+    report: *LicenseReport,
+    path: []const u8,
+    name: []const u8,
+    depth: usize,
+    root_has_mit: *bool,
+    root_has_apache: *bool,
+) Allocator.Error!void {
+    const txt = switch (try readRegularPrefixChecked(allocator, path, MAX_LICENSE_TEXT_BYTES)) {
+        .ok => |t| t,
+        .unreadable, .not_regular => {
+            try report.setWalkError(path, .unreadable);
+            return;
+        },
+    };
+    defer allocator.free(txt);
+
+    if (isNoticeLikeName(name)) {
+        report.has_notice_file = true;
+        report.requires_attribution = true;
+        if (fingerprintLicenseBody(txt, false)) |fp| {
+            try report.addFinding(path, fp, false);
+        }
+        return;
+    }
+
+    if (isLicenseLikeName(name)) {
+        report.has_license_file = true;
+        const fp = fingerprintLicenseText(txt) orelse "UNKNOWN";
+        try report.addFinding(path, fp, false);
+        if (depth == 0) {
+            if (std.ascii.eqlIgnoreCase(fp, "MIT")) root_has_mit.* = true;
+            if (std.ascii.eqlIgnoreCase(fp, "Apache-2.0")) root_has_apache.* = true;
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, name, "Cargo.toml")) {
+        if (parseTomlLicenseField(txt, "[package]")) |lic| {
+            try report.addFinding(path, lic, false);
+        }
+    } else if (std.mem.eql(u8, name, "pyproject.toml")) {
+        if (parseTomlLicenseField(txt, "[project]")) |lic| {
+            try report.addFinding(path, lic, false);
+        }
+    } else if (std.mem.eql(u8, name, "package.json")) {
+        if (parsePackageJsonLicense(allocator, txt)) |lic| {
+            defer allocator.free(lic);
+            try report.addFinding(path, lic, false);
+        }
+    }
+
+    if (looksBinaryPrefix(txt)) return;
+
+    const spdx_opt = extractSpdxFromHeader(txt);
+    if (spdx_opt) |spdx| {
+        try report.addFinding(path, spdx, true);
+    }
+    if (fingerprintLicenseBody(txt, false)) |body_fp| {
+        const duplicate = if (spdx_opt) |spdx| spdxNamesEqual(spdx, body_fp) else false;
+        if (!duplicate) {
+            try report.addFindingKind(path, body_fp, false, true);
+        }
+    }
+}
+
+fn walkLicenseTree(
     allocator: Allocator,
     report: *LicenseReport,
     dir_path: []const u8,
     depth: usize,
+    root_has_mit: *bool,
+    root_has_apache: *bool,
 ) Allocator.Error!void {
-    if (depth > 32) return;
+    if (depth > MAX_LICENSE_WALK_DEPTH) {
+        try report.setWalkError(dir_path, .depth_exceeded);
+        return;
+    }
+
     const dir_z = try allocator.dupeSentinel(u8, dir_path, 0);
     defer allocator.free(dir_z);
 
@@ -699,32 +879,40 @@ fn scanSourceSpdxHeadersRec(
         dir_z.ptr,
         .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
         0,
-    ) catch return;
+    ) catch {
+        try report.setWalkError(dir_path, .unreadable);
+        return;
+    };
 
     const dir = std.c.fdopendir(dir_fd) orelse {
         _ = std.c.close(dir_fd);
+        try report.setWalkError(dir_path, .unreadable);
         return;
     };
     defer _ = std.c.closedir(dir);
 
-    while (std.c.readdir(dir)) |ent| {
+    while (true) {
+        std.c._errno().* = 0;
+        const ent = std.c.readdir(dir) orelse {
+            if (std.c._errno().* != 0) try report.setWalkError(dir_path, .unreadable);
+            break;
+        };
         const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".git")) continue;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
         defer allocator.free(child);
         const child_z = try allocator.dupeSentinel(u8, child, 0);
         defer allocator.free(child_z);
 
-        const ftype = lstatFileTypeZ(child_z.ptr) orelse continue;
-        if (ftype == std.c.S.IFDIR) {
-            try scanSourceSpdxHeadersRec(allocator, report, child, depth + 1);
-        } else if (ftype == std.c.S.IFREG and isSourceFileForSpdxScan(name)) {
-            if (readRegularPrefixAlloc(allocator, child, 4096)) |hdr| {
-                defer allocator.free(hdr);
-                if (extractSpdxFromHeader(hdr)) |spdx| {
-                    try report.addFinding(child, spdx, true);
-                }
-            }
+        const ftype = lstatFileTypeZ(child_z.ptr) orelse {
+            try report.setWalkError(child, .unreadable);
+            continue;
+        };
+        switch (ftype) {
+            std.c.S.IFDIR => try walkLicenseTree(allocator, report, child, depth + 1, root_has_mit, root_has_apache),
+            std.c.S.IFREG => try handleLicenseWalkFile(allocator, report, child, name, depth, root_has_mit, root_has_apache),
+            std.c.S.IFLNK => try report.setWalkError(child, .symlink),
+            else => try report.setWalkError(child, .special_file),
         }
     }
 }
@@ -771,66 +959,16 @@ pub fn checkPackageLicense(
         }
     }
 
-    // 2. Scan top-level directory for `LICENSE*`, `COPYING*`, `UNLICENSE*`, `NOTICE*`, and ecosystem manifests.
+    // 2. Recursively walk the full package tree: fingerprint every `LICENSE*`, `COPYING*`,
+    //    `UNLICENSE*`, and `NOTICE*` file at any depth, parse nested ecosystem manifests,
+    //    and classify every regular text file for SPDX headers and embedded license notices.
+    //    Walk errors (unreadable entries, symlinks, special files, excessive depth) are
+    //    recorded fail-closed instead of being silently skipped.
     var root_has_mit = false;
     var root_has_apache = false;
+    try walkLicenseTree(allocator, &report, clean_dir, 0, &root_has_mit, &root_has_apache);
 
-    const dir_z = try allocator.dupeSentinel(u8, clean_dir, 0);
-    defer allocator.free(dir_z);
-    if (std.c.opendir(dir_z.ptr)) |dir| {
-        defer _ = std.c.closedir(dir);
-        while (std.c.readdir(dir)) |ent| {
-            const name = std.mem.sliceTo(&ent.name, 0);
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, name });
-            defer allocator.free(child);
-
-            if (isNoticeFileName(name)) {
-                report.has_notice_file = true;
-                report.requires_attribution = true;
-                continue;
-            }
-            if (isLicenseFileName(name)) {
-                report.has_license_file = true;
-                if (readRegularPrefixAlloc(allocator, child, 64 * 1024)) |ltxt| {
-                    defer allocator.free(ltxt);
-                    const fp = fingerprintLicenseText(ltxt) orelse "UNKNOWN";
-                    try report.addFinding(child, fp, false);
-                    if (std.ascii.eqlIgnoreCase(fp, "MIT")) root_has_mit = true;
-                    if (std.ascii.eqlIgnoreCase(fp, "Apache-2.0")) root_has_apache = true;
-                }
-                continue;
-            }
-            if (std.mem.eql(u8, name, "Cargo.toml")) {
-                if (readRegularPrefixAlloc(allocator, child, 64 * 1024)) |ctxt| {
-                    defer allocator.free(ctxt);
-                    if (parseTomlLicenseField(ctxt, "[package]")) |lic| {
-                        try report.addFinding(child, lic, false);
-                    }
-                }
-            } else if (std.mem.eql(u8, name, "pyproject.toml")) {
-                if (readRegularPrefixAlloc(allocator, child, 64 * 1024)) |ptxt| {
-                    defer allocator.free(ptxt);
-                    if (parseTomlLicenseField(ptxt, "[project]")) |lic| {
-                        try report.addFinding(child, lic, false);
-                    }
-                }
-            } else if (std.mem.eql(u8, name, "package.json")) {
-                if (readRegularPrefixAlloc(allocator, child, 64 * 1024)) |jtxt| {
-                    defer allocator.free(jtxt);
-                    if (parsePackageJsonLicense(allocator, jtxt)) |lic| {
-                        defer allocator.free(lic);
-                        try report.addFinding(child, lic, false);
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Scan all source files recursively for `SPDX-License-Identifier:` headers.
-    try scanSourceSpdxHeadersRec(allocator, &report, clean_dir, 0);
-
-    // 4. Determine primary license summary (handling dual-license `LICENSE-MIT` + `LICENSE-APACHE` cleanly).
+    // 3. Determine primary license summary (handling dual-license `LICENSE-MIT` + `LICENSE-APACHE` cleanly).
     if (root_has_mit and root_has_apache) {
         report.primary_license = try allocator.dupe(u8, "MIT OR Apache-2.0");
         report.primary_category = .permissive;
@@ -862,7 +1000,11 @@ pub fn checkPackageLicense(
     const allow_all = pol.allowsWildcard();
 
     if (pol.check) {
+        if (report.walk_error) |we| {
+            try report.setBlocked(we.path, we.kind.label(), we.kind.reason());
+        }
         for (report.findings.items) |f| {
+            if (report.blocked) break;
             if (pol.isExplicitlyDenied(f.spdx)) {
                 try report.setBlocked(f.path, f.spdx, "explicitly denied by licenses.deny");
                 break;
