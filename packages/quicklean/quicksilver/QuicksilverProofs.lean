@@ -6,6 +6,7 @@
 
 import QuicksilverProofs.MlxVersion
 import QuicksilverProofs.HwPrimitives
+import QuicksilverProofs.HomologyLib
 import QuicksilverProofs.Layout
 import QuicksilverProofs.MatmulDispatch
 import QuicksilverProofs.QmmDispatch
