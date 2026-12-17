@@ -85,6 +85,7 @@ pub const Device = struct {
     }
 
     pub fn compileBundle(self: Device, bundle: KernelBundle) Error!Pipeline {
+        try bundle.preflight(self.vt.kind);
         const target = bundle.sourceFor(self.vt.kind) orelse return Error.UnsupportedOperation;
         return self.compileKernel(target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
     }

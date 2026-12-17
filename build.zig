@@ -65,6 +65,43 @@ pub fn attachPrecompiledMetallibs(
     mod.addImport("precompiled_metallibs", precompiled_mod);
 }
 
+pub fn attachQuickkernelArtifacts(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    qs_root: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj" });
+    ptx_cmd.setName("quickkernel-rmsnorm-ptx");
+    ptx_cmd.addArgs(&.{ "-target", "nvptx64-cuda", "-mcpu", "sm_86+ptx80", "-O", "ReleaseFast", "-fno-emit-bin", "--dep", "qk" });
+    ptx_cmd.addPrefixedFileArg("-Mroot=", qs_root.path(b, "src/kernel_lang/kernels/rmsnorm.zig"));
+    ptx_cmd.addPrefixedFileArg("-Mqk=", qs_root.path(b, "src/kernel_lang/qk.zig"));
+    const ptx_out = ptx_cmd.addPrefixedOutputFileArg("-femit-asm=", "rmsnorm_sm86.ptx");
+
+    const hsaco_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "build-lib" });
+    hsaco_cmd.setName("quickkernel-rmsnorm-hsaco");
+    hsaco_cmd.addArgs(&.{ "-target", "amdgcn-amdhsa", "-mcpu", "gfx1201", "-O", "ReleaseFast", "-dynamic", "--dep", "qk" });
+    hsaco_cmd.addPrefixedFileArg("-Mroot=", qs_root.path(b, "src/kernel_lang/kernels/rmsnorm.zig"));
+    hsaco_cmd.addPrefixedFileArg("-Mqk=", qs_root.path(b, "src/kernel_lang/qk.zig"));
+    const hsaco_out = hsaco_cmd.addPrefixedOutputFileArg("-femit-bin=", "rmsnorm_gfx1201.hsaco");
+
+    const wf = b.addWriteFiles();
+    _ = wf.addCopyFile(ptx_out, "rmsnorm_sm86.ptx");
+    _ = wf.addCopyFile(hsaco_out, "rmsnorm_gfx1201.hsaco");
+    const art_zig = wf.add("quickkernel_artifacts.zig",
+        \\pub const rmsnorm_sm86_ptx: []const u8 = @embedFile("rmsnorm_sm86.ptx");
+        \\pub const rmsnorm_gfx1201_hsaco: []const u8 = @embedFile("rmsnorm_gfx1201.hsaco");
+        \\
+    );
+    const art_mod = b.createModule(.{
+        .root_source_file = art_zig,
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addImport("quickkernel_artifacts", art_mod);
+}
+
 pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -99,6 +136,7 @@ pub fn createModule(
         mod.linkFramework("Foundation", .{});
     }
     attachPrecompiledMetallibs(b, mod, dep.path(""), target, optimize, target.result.os.tag == .macos);
+    attachQuickkernelArtifacts(b, mod, dep.path(""), target, optimize);
     return mod;
 }
 
@@ -119,6 +157,7 @@ pub fn build(b: *std.Build) void {
     });
     attachMetal(b, qs_mod, target);
     attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
+    attachQuickkernelArtifacts(b, qs_mod, b.path(""), target, optimize);
 
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
     // `quickbatch` (continuous batching + radix prefix KV cache), and `quickquant` (27-format quant suite).

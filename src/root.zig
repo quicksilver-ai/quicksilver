@@ -20,6 +20,7 @@ pub const pool = @import("pool.zig");
 pub const arena = @import("arena.zig");
 pub const encoder = @import("encoder.zig");
 pub const custom_kernel = @import("custom_kernel.zig");
+pub const kernel_lang = @import("kernel_lang/root.zig");
 pub const ops = @import("ops.zig");
 pub const llm = @import("llm.zig");
 pub const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
