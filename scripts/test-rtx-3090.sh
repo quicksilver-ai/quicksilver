@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Run at repo root with the GPU driver, NVRTC, Zig and qpk on the host.
 set -euo pipefail
+if [[ -z "${MLX_C_HEADERS:-}" || ! -d "${MLX_C_HEADERS:-}" ]]; then
+  echo "INCOMPLETE: MLX_C_HEADERS must point to pinned MLX-C headers (relinked client mode unverified)" >&2
+  exit 1
+fi
 qpk=$(command -v "${QPK:-qpk}")
 root=$PWD
 tmp=$(mktemp -d)
@@ -12,12 +16,10 @@ export QS_TRACE_CUDA=1
 zig test src/cuda_ops_test.zig -lc --test-no-exec -femit-bin="$tmp/native"
 zig test src/cuda_mlx_test.zig -lc --test-no-exec --test-filter "MLX-C RMSNorm" -femit-bin="$tmp/abi"
 modes=(native abi)
-if [[ -n "${MLX_C_HEADERS:-}" ]]; then
-  zig build lib -Dexport-mlx-abi=true
-  cc -std=c11 -Wall -Werror -isystem "$MLX_C_HEADERS" scripts/abi/cuda-rms.c \
-    -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -lquicksilver -lm -o "$tmp/client"
-  modes+=(client)
-fi
+zig build lib -Dexport-mlx-abi=true
+cc -std=c11 -Wall -Werror -isystem "$MLX_C_HEADERS" scripts/abi/cuda-rms.c \
+  -Lzig-out/lib -Wl,-rpath,"$PWD/zig-out/lib" -lquicksilver -lm -o "$tmp/client"
+modes+=(client)
 cd "$tmp"
 cat > quickdevice.yaml <<'YAML'
 schema_version: 1

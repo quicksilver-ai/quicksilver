@@ -6,13 +6,16 @@
 # Usage:
 #   precompile_metallibs.sh <out_dir> <metal_file_1> [metal_file_2 ...]
 #
-# Graceful degradation:
-#   - On Linux / headless CI / macOS without the Metal toolchain, emits an empty stub
-#     `precompiled_metallibs.zig` (`pub const entries: []const Entry = &.{};`) and exits 0.
+# Fail-closed behavior:
+#   - When the Metal toolchain is unavailable or the Metal 3.2 probe fails, prints
+#     `INCOMPLETE: Metal toolchain unavailable — AOT metallib verification unverified`
+#     to stderr. With CI=true or QS_REQUIRE_METAL_AOT=1 it exits 1; otherwise (local
+#     headless builds) it writes an empty stub `precompiled_metallibs.zig` and exits 0,
+#     so runtime `newLibraryWithSource:` fallback still works while AOT is unverified.
+#   - If any requested shader fails to compile or link, prints the compiler error and exits 1.
+#     A broken shader is never silently omitted.
 #   - Metal 4.0 NAX/MPP shaders are compiled only when the local `metal` toolchain supports
 #     `-std=metal4.0` + `<MetalPerformancePrimitives/MetalPerformancePrimitives.h>`.
-#   - Any shader skipped or failing AOT compile falls back transparently to runtime
-#     `newLibraryWithSource:` inside `qs_metal.m`.
 
 set -euo pipefail
 
@@ -43,21 +46,31 @@ EOF
     mv "${OUT_ZIG}.tmp" "${OUT_ZIG}"
 }
 
+fail_incomplete_toolchain() {
+    local reason="$1"
+    echo "INCOMPLETE: Metal toolchain unavailable — AOT metallib verification unverified (${reason})" >&2
+    if [ "${CI:-}" = "true" ] || [ "${QS_REQUIRE_METAL_AOT:-}" = "1" ]; then
+        echo "[quicksilver] ERROR: AOT metallib verification is required (CI=${CI:-unset}, QS_REQUIRE_METAL_AOT=${QS_REQUIRE_METAL_AOT:-unset}); failing closed." >&2
+        rm -f "$OUT_ZIG"
+        exit 1
+    fi
+    write_stub
+    exit 0
+}
+
 if [ "$#" -eq 0 ]; then
     write_stub
     exit 0
 fi
 
 if ! command -v xcrun >/dev/null 2>&1; then
-    write_stub
-    exit 0
+    fail_incomplete_toolchain "xcrun not found"
 fi
 
 METAL_BIN="$(xcrun -sdk macosx --find metal 2>/dev/null || true)"
 METALLIB_BIN="$(xcrun -sdk macosx --find metallib 2>/dev/null || true)"
 if [ -z "$METAL_BIN" ] || [ -z "$METALLIB_BIN" ]; then
-    write_stub
-    exit 0
+    fail_incomplete_toolchain "metal or metallib not found via xcrun"
 fi
 
 # Prevent inherited MACOSX_DEPLOYMENT_TARGET (e.g. 14.0/15.0) from blocking Metal 4.0 compilation.
@@ -74,15 +87,18 @@ kernel void qs_probe32() {}
 EOF
 
 METAL32_STD=""
-if "$METAL_BIN" -std=metal3.2 -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32.air" >/dev/null 2>&1 \
-   && "$METALLIB_BIN" "${TMP_DIR}/probe32.air" -o "${TMP_DIR}/probe32.metallib" >/dev/null 2>&1; then
+PROBE32_LOG="${TMP_DIR}/probe32.log"
+if "$METAL_BIN" -std=metal3.2 -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32.air" >"$PROBE32_LOG" 2>&1 \
+   && "$METALLIB_BIN" "${TMP_DIR}/probe32.air" -o "${TMP_DIR}/probe32.metallib" >>"$PROBE32_LOG" 2>&1; then
     METAL32_STD="-std=metal3.2"
-elif "$METAL_BIN" -std=metal3.2 -mmacosx-version-min=15.0 -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32.air" >/dev/null 2>&1 \
-   && "$METALLIB_BIN" "${TMP_DIR}/probe32.air" -o "${TMP_DIR}/probe32.metallib" >/dev/null 2>&1; then
+elif "$METAL_BIN" -std=metal3.2 -mmacosx-version-min=15.0 -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32.air" >>"$PROBE32_LOG" 2>&1 \
+   && "$METALLIB_BIN" "${TMP_DIR}/probe32.air" -o "${TMP_DIR}/probe32.metallib" >>"$PROBE32_LOG" 2>&1; then
     METAL32_STD="-std=metal3.2 -mmacosx-version-min=15.0"
 else
-    write_stub
-    exit 0
+    if [ -s "$PROBE32_LOG" ]; then
+        head -n 20 "$PROBE32_LOG" >&2 || true
+    fi
+    fail_incomplete_toolchain "Metal 3.2 probe compile/link failed"
 fi
 
 # Probe 2: prefer -fmetal-math-mode=safe / -fmetal-math-mode=fast (exact match to MTLMathModeSafe/Fast),
@@ -159,8 +175,9 @@ JOB_LANG_VERS=()
 
 for src in "$@"; do
     if [ ! -f "$src" ]; then
-        echo "[quicksilver] warning: precompile input not found: $src" >&2
-        continue
+        echo "[quicksilver] ERROR: precompile input not found: $src" >&2
+        rm -f "$OUT_ZIG"
+        exit 1
     fi
     base="$(basename "$src")"
     stem="${base%.metal}"
@@ -239,19 +256,40 @@ while [ "$i" -lt "$NUM_JOBS" ]; do
     err_path="${TMP_DIR}/${stem}_${mode}.err"
     ok_path="${TMP_DIR}/${stem}_${mode}.ok"
     (
-        if "$METAL_BIN" $std_flags $mflag -I "$inc_dir" -c "$src" -o "$air_path" 2>"$err_path" \
-           && "$METALLIB_BIN" "$air_path" -o "$lib_path" 2>>"$err_path" \
+        if "$METAL_BIN" $std_flags $mflag -I "$inc_dir" -c "$src" -o "$air_path" >"$err_path" 2>&1 \
+           && "$METALLIB_BIN" "$air_path" -o "$lib_path" >>"$err_path" 2>&1 \
            && [ -s "$lib_path" ]; then
             touch "$ok_path"
         else
             rm -f "$lib_path"
-            echo "[quicksilver] warning: AOT precompile skipped for $(basename "$src") ($mode):" >&2
-            head -n 5 "$err_path" >&2 || true
         fi
     ) &
     i=$((i + 1))
 done
 wait
+
+NUM_FAILED=0
+i=0
+while [ "$i" -lt "$NUM_JOBS" ]; do
+    ok_path="${TMP_DIR}/${JOB_STEMS[$i]}_${JOB_MODES[$i]}.ok"
+    if [ ! -f "$ok_path" ]; then
+        NUM_FAILED=$((NUM_FAILED + 1))
+        err_path="${TMP_DIR}/${JOB_STEMS[$i]}_${JOB_MODES[$i]}.err"
+        echo "[quicksilver] ERROR: AOT precompile failed for ${JOB_NAMES[$i]} (${JOB_MODES[$i]}):" >&2
+        if [ -s "$err_path" ]; then
+            cat "$err_path" >&2
+        else
+            echo "  (compiler produced no output; expected non-empty metallib)" >&2
+        fi
+    fi
+    i=$((i + 1))
+done
+
+if [ "$NUM_FAILED" -gt 0 ]; then
+    rm -f "$OUT_ZIG"
+    echo "[quicksilver] ERROR: ${NUM_FAILED} of ${NUM_JOBS} AOT precompile target(s) failed; refusing to omit broken shaders" >&2
+    exit 1
+fi
 
 # Emit precompiled_metallibs.zig in fixed deterministic order.
 {
