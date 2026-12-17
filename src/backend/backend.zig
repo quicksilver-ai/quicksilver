@@ -63,25 +63,43 @@ pub const KernelLanguage = enum(u8) {
     ptx = 2,
     hip_c = 3,
     hsaco = 4,
+    metallib = 5,
+
+    pub fn isPrebuilt(self: KernelLanguage) bool {
+        return switch (self) {
+            .ptx, .hsaco, .metallib => true,
+            .msl, .cuda_c, .hip_c => false,
+        };
+    }
 };
 
 /// Multi-target kernel bundle allowing a single high-level op to ship native shader/kernel
-/// implementations for Apple Metal, NVIDIA CUDA, and AMD ROCm/HIP side by side.
+/// implementations for Apple Metal, NVIDIA CUDA, and AMD ROCm/HIP/RDNA 4 side by side.
 pub const KernelBundle = struct {
     fn_name_z: [:0]const u8,
     msl_source: ?[]const u8 = null,
+    metallib_binary: ?[]const u8 = null,
     cuda_source: ?[]const u8 = null,
+    ptx_source: ?[]const u8 = null,
     hip_source: ?[]const u8 = null,
     hsaco_binary: ?[]const u8 = null,
     math_mode: MathMode = .fast,
 
     pub fn sourceFor(self: KernelBundle, kind: BackendKind) ?struct { lang: KernelLanguage, src: []const u8 } {
         return switch (kind) {
-            .metal => if (self.msl_source) |s| .{ .lang = .msl, .src = s } else null,
-            .cuda => if (self.cuda_source) |s| .{ .lang = .cuda_c, .src = s } else null,
+            .metal => if (self.metallib_binary) |b| .{ .lang = .metallib, .src = b } else if (self.msl_source) |s| .{ .lang = .msl, .src = s } else null,
+            .cuda => if (self.ptx_source) |p| .{ .lang = .ptx, .src = p } else if (self.cuda_source) |s| .{ .lang = .cuda_c, .src = s } else null,
             .hip => if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
             .rdna4_hsa => if (self.hsaco_binary) |b| .{ .lang = .hsaco, .src = b } else if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
         };
+    }
+
+    /// Fail loudly at preflight when a target backend has no loadable artifact, has an empty payload,
+    /// or requests `.precise` on a prebuilt binary (math mode is `unknown` until verified precision lands).
+    pub fn preflight(self: KernelBundle, kind: BackendKind) Error!void {
+        const entry = self.sourceFor(kind) orelse return Error.UnsupportedOperation;
+        if (entry.src.len == 0) return Error.PipelineCompileFailed;
+        if (entry.lang.isPrebuilt() and self.math_mode == .precise) return Error.PipelineCompileFailed;
     }
 };
 

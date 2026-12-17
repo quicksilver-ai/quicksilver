@@ -2337,3 +2337,208 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         }
     }
 }
+
+test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt precise refusal, and compileBundle dispatch" {
+    const empty_bundle: qs.KernelBundle = .{ .fn_name_z = "k_empty" };
+    try std.testing.expect(empty_bundle.sourceFor(.metal) == null);
+    try std.testing.expect(empty_bundle.sourceFor(.cuda) == null);
+    try std.testing.expect(empty_bundle.sourceFor(.hip) == null);
+    try std.testing.expect(empty_bundle.sourceFor(.rdna4_hsa) == null);
+    try std.testing.expectError(qs.Error.UnsupportedOperation, empty_bundle.preflight(.metal));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, empty_bundle.preflight(.cuda));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, empty_bundle.preflight(.hip));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, empty_bundle.preflight(.rdna4_hsa));
+
+    const zero_len_bundle: qs.KernelBundle = .{
+        .fn_name_z = "k_zero",
+        .metallib_binary = "",
+        .ptx_source = "",
+        .hip_source = "",
+        .hsaco_binary = "",
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, zero_len_bundle.preflight(.metal));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, zero_len_bundle.preflight(.cuda));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, zero_len_bundle.preflight(.hip));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, zero_len_bundle.preflight(.rdna4_hsa));
+
+    // Prebuilt binaries take precedence over source when both are provided.
+    const dual_bundle: qs.KernelBundle = .{
+        .fn_name_z = "k_dual",
+        .msl_source = "kernel void k_dual() {}",
+        .metallib_binary = "MTLB_FAKE",
+        .cuda_source = "extern \"C\" __global__ void k_dual() {}",
+        .ptx_source = ".version 8.0\n",
+        .hip_source = "extern \"C\" __global__ void k_dual() {}",
+        .hsaco_binary = "\x7fELF",
+    };
+    try dual_bundle.preflight(.metal);
+    try dual_bundle.preflight(.cuda);
+    try dual_bundle.preflight(.hip);
+    try dual_bundle.preflight(.rdna4_hsa);
+
+    const m_sel = dual_bundle.sourceFor(.metal).?;
+    try std.testing.expectEqual(qs.KernelLanguage.metallib, m_sel.lang);
+    try std.testing.expectEqualStrings("MTLB_FAKE", m_sel.src);
+
+    const c_sel = dual_bundle.sourceFor(.cuda).?;
+    try std.testing.expectEqual(qs.KernelLanguage.ptx, c_sel.lang);
+    try std.testing.expectEqualStrings(".version 8.0\n", c_sel.src);
+
+    const h_sel = dual_bundle.sourceFor(.hip).?;
+    try std.testing.expectEqual(qs.KernelLanguage.hip_c, h_sel.lang);
+
+    const r_sel = dual_bundle.sourceFor(.rdna4_hsa).?;
+    try std.testing.expectEqual(qs.KernelLanguage.hsaco, r_sel.lang);
+    try std.testing.expectEqualStrings("\x7fELF", r_sel.src);
+
+    // Source fallback works when prebuilt binaries are absent.
+    const src_only: qs.KernelBundle = .{
+        .fn_name_z = "k_src",
+        .msl_source = "kernel void k_src() {}",
+        .cuda_source = "extern \"C\" __global__ void k_src() {}",
+        .hip_source = "extern \"C\" __global__ void k_src() {}",
+    };
+    try std.testing.expectEqual(qs.KernelLanguage.msl, src_only.sourceFor(.metal).?.lang);
+    try std.testing.expectEqual(qs.KernelLanguage.cuda_c, src_only.sourceFor(.cuda).?.lang);
+    try std.testing.expectEqual(qs.KernelLanguage.hip_c, src_only.sourceFor(.rdna4_hsa).?.lang);
+
+    // Device.compileBundle enforces preflight before calling the backend vtable.
+    const Mock = struct {
+        var compile_calls: usize = 0;
+        var last_lang: ?qs.KernelLanguage = null;
+
+        fn devInit(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn noopRel(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufAlloc(_: *anyopaque, _: usize, _: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufRetain(_: *anyopaque) ?*anyopaque {
+            return null;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn kCompile(_: *anyopaque, lang: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            compile_calls += 1;
+            last_lang = lang;
+            return .{ .raw = @ptrFromInt(0x1234), .max_threads_per_block = 256, .warp_size = 32 };
+        }
+        fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn evVal(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evSig(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn encBegin(_: *anyopaque) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn encSetK(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetB(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBy(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetS(_: *anyopaque, _: usize, _: u32) void {}
+        fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdCommit(_: *anyopaque) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            return .{};
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+
+        fn makeVTable(kind: qs.BackendKind) qs.backend.VTable {
+            return .{
+                .kind = kind,
+                .deviceInitDefault = devInit,
+                .deviceRelease = noopRel,
+                .streamCreate = streamCreate,
+                .streamRelease = noopRel,
+                .bufferAlloc = bufAlloc,
+                .bufferWrapHostNoCopy = bufWrap,
+                .bufferRetain = bufRetain,
+                .bufferRelease = noopRel,
+                .copyH2D = copyH2D,
+                .copyD2H = copyD2H,
+                .kernelCompile = kCompile,
+                .kernelRelease = noopRel,
+                .eventCreate = evCreate,
+                .eventRelease = noopRel,
+                .eventValue = evVal,
+                .eventSignalCpu = evSig,
+                .cmdBegin = cmdBegin,
+                .cmdWaitEvent = cmdEv,
+                .cmdSignalEvent = cmdEv,
+                .cmdBeginCompute = encBegin,
+                .encSetKernel = encSetK,
+                .encSetBuffer = encSetB,
+                .encSetBytes = encSetBy,
+                .encSetSharedMem = encSetS,
+                .encBarrier = noopRel,
+                .encLaunchBlocks = encLaunch,
+                .encLaunchThreads = encLaunch,
+                .encEnd = noopRel,
+                .cmdCommitAsync = cmdCommit,
+                .cmdWait = cmdWait,
+                .cmdCommitAndWait = cmdWait,
+                .cmdRelease = noopRel,
+                .lastError = lastErr,
+            };
+        }
+    };
+
+    const cuda_vt = Mock.makeVTable(.cuda);
+    const cuda_dev: qs.Device = .{
+        .vt = &cuda_vt,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{},
+    };
+
+    Mock.compile_calls = 0;
+    Mock.last_lang = null;
+    try std.testing.expectError(qs.Error.UnsupportedOperation, cuda_dev.compileBundle(empty_bundle));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, cuda_dev.compileBundle(zero_len_bundle));
+    try std.testing.expectEqual(@as(usize, 0), Mock.compile_calls);
+
+    var pso = try cuda_dev.compileBundle(dual_bundle);
+    defer pso.deinit();
+    try std.testing.expectEqual(@as(usize, 1), Mock.compile_calls);
+    try std.testing.expectEqual(qs.KernelLanguage.ptx, Mock.last_lang.?);
+
+    // Prebuilt binaries carry no caller math_mode (math mode is unknown): `.precise` is refused!
+    var precise_dual = dual_bundle;
+    precise_dual.math_mode = .precise;
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, precise_dual.preflight(.metal));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, precise_dual.preflight(.cuda));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, precise_dual.preflight(.rdna4_hsa));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, cuda_dev.compileBundle(precise_dual));
+    try std.testing.expectEqual(@as(usize, 1), Mock.compile_calls);
+
+    const fake_dev: *anyopaque = @ptrFromInt(0x1000);
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        qs.backend.cuda.vtable.kernelCompile(fake_dev, .ptx, ".version 8.0\n", "k_ptx", .precise),
+    );
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        qs.backend.metal.vtable.kernelCompile(fake_dev, .metallib, "MTLB_UNKNOWN", "k_mtl", .precise),
+    );
+}
