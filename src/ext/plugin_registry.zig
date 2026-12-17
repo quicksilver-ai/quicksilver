@@ -181,10 +181,6 @@ pub const QS_OP_FLAG_INPLACE: u32 = 1 << 1;
 pub const QS_OP_FLAG_REPLAYABLE: u32 = 1 << 2;
 pub const QS_OP_FLAG_ALLOW_OVERRIDE: u32 = 1 << 3;
 
-pub const QS_MATH_MODE_FAST: u8 = 1 << 0;
-pub const QS_MATH_MODE_PRECISE: u8 = 1 << 1;
-pub const QS_MATH_MODE_RELAXED: u8 = 1 << 2;
-
 pub const QsFusedStepDesc = extern struct {
     op_id: [*:0]const u8,
     contract_major: u16 = 1,
@@ -200,14 +196,11 @@ pub const QsKernelMeta = extern struct {
     contract_major: u16 = 1,
     contract_minor: u16 = 0,
     priority: i32 = kernel_groups.PRIORITY_GENERIC,
-    /// Explicit bitmask of `QS_MATH_MODE_*`; 0 allows only fast/relaxed (NEVER auto-grants precise, R14).
-    math_modes_mask: u8 = 0,
     /// `0` = undeclared (fail-closed, R18), `1` = `preserved_exact`, `2` = `elided_fp32`.
     intermediate_rounding: u8 = 0,
-    /// Non-zero marks an existing hand-tuned incumbent protected by #223's replace-only-after-A/B rule.
+    /// Required incumbent role (`0` = unset -> rejected, `1` = challenger/false, `2` = incumbent/true).
     is_incumbent: u8 = 0,
-    /// Explicit built math mode (`0` = unset, `1` = fast, `2` = precise, `3` = relaxed).
-    built_math_mode: u8 = 0,
+    _pad0: [2]u8 = @splat(0),
     source_group: ?[*:0]const u8 = null,
     variant_id: ?[*:0]const u8 = null,
     vendor: ?[*:0]const u8 = null,
@@ -219,16 +212,9 @@ pub const QsKernelMeta = extern struct {
     num_required_features: usize = 0,
     replaces_steps: ?[*]const QsFusedStepDesc = null,
     num_replaces_steps: usize = 0,
-    registers_per_thread: u16 = 0,
-    /// Fail-closed R15: 0 = unknown/undeclared (vetoed by ResourceGate); set with `resources_derived = 1`.
-    occupancy_pct: u8 = 0,
-    /// Non-zero only when `spill_bytes` and `occupancy_pct` come from compiler stats (R15).
-    resources_derived: u8 = 0,
-    /// Fail-closed R15: `maxInt(u32)` = unknown when `resources_derived == 0`.
-    spill_bytes: u32 = std.math.maxInt(u32),
-    /// Non-zero only when `intermediate_rounding` is derived from verified IR (R18).
-    rounding_derived: u8 = 0,
-    _pad1: [3]u8 = @splat(0),
+    /// Optional raw compiler stats (`ptxas -v` or AMDGPU metadata) parsed for derived resources (R15).
+    /// Null yields declared-only resources (vetoed by ResourceGate).
+    compiler_stats: ?[*:0]const u8 = null,
 };
 
 /// C-ABI tensor descriptor passed across plugin boundaries (zero heap allocation).
@@ -558,11 +544,12 @@ pub const PluginRegistry = struct {
         const allow_override = (desc.flags & QS_OP_FLAG_ALLOW_OVERRIDE) != 0;
         return self.registerOpWithMeta(desc, .{
             .priority = if (allow_override) kernel_groups.PRIORITY_FUSED_OVERRIDE else kernel_groups.PRIORITY_GENERIC,
+            .is_incumbent = 1,
         });
     }
 
     /// Register a plugin op with first-class Kernel Groups / Fusion metadata (contract version,
-    /// `source_group`, `variant_id`, `DeviceMatch`, `replaces`, `resources`, `math_modes`, `is_incumbent`).
+    /// `source_group`, `variant_id`, `DeviceMatch`, `replaces`, `resources`, `is_incumbent`).
     pub fn registerOpWithMeta(self: *PluginRegistry, desc: QsOpDesc, meta: QsKernelMeta) Error!void {
         if (desc.abi_version != QS_PLUGIN_ABI_VERSION or meta.abi_version != QS_PLUGIN_ABI_VERSION) {
             return Error.UnsupportedOperation;
@@ -575,17 +562,19 @@ pub const PluginRegistry = struct {
         if (meta.num_required_features > 0 and meta.required_features == null) return Error.InvalidShape;
         if (meta.num_replaces_steps > 0 and meta.replaces_steps == null) return Error.InvalidShape;
 
+        const is_incumbent: bool = switch (meta.is_incumbent) {
+            1 => false,
+            2 => true,
+            else => return Error.InvalidShape,
+        };
+        const parsed_resources: kernel_groups.ResourceProfile = if (meta.compiler_stats) |cs|
+            kernel_groups.ResourceProfile.fromCompilerStats(std.mem.span(cs)) orelse .{}
+        else
+            .{};
         const rounding: ?kernel_groups.IntermediateRounding = switch (meta.intermediate_rounding) {
             0 => null,
             1 => .preserved_exact,
             2 => .elided_fp32,
-            else => return Error.InvalidShape,
-        };
-        const built_mm: ?types.MathMode = switch (meta.built_math_mode) {
-            0 => null,
-            1 => .fast,
-            2 => .precise,
-            3 => .relaxed,
             else => return Error.InvalidShape,
         };
 
@@ -607,16 +596,6 @@ pub const PluginRegistry = struct {
 
         const allow_override = (desc.flags & QS_OP_FLAG_ALLOW_OVERRIDE) != 0;
         const is_det = (desc.flags & QS_OP_FLAG_DETERMINISTIC) != 0;
-        // R14: self-asserted `QS_OP_FLAG_DETERMINISTIC` NEVER grants `.precise` by itself.
-        const math_modes: kernel_groups.MathModeMask = if (meta.math_modes_mask != 0) .{
-            .fast = (meta.math_modes_mask & QS_MATH_MODE_FAST) != 0,
-            .precise = (meta.math_modes_mask & QS_MATH_MODE_PRECISE) != 0,
-            .relaxed = (meta.math_modes_mask & QS_MATH_MODE_RELAXED) != 0,
-        } else .{
-            .fast = true,
-            .precise = false,
-            .relaxed = true,
-        };
 
         const src_group = if (meta.source_group) |sg| std.mem.span(sg) else "plugin";
         const var_id = if (meta.variant_id) |vi| std.mem.span(vi) else if (allow_override) "plugin-override" else "plugin-default";
@@ -664,21 +643,12 @@ pub const PluginRegistry = struct {
                         .required_features = feat_buf[0..meta.num_required_features],
                     },
                     .priority = meta.priority,
-                    .is_incumbent = meta.is_incumbent != 0,
+                    .is_incumbent = is_incumbent,
                     .replaces = if (meta.num_replaces_steps > 0) .{
                         .steps = step_buf[0..meta.num_replaces_steps],
                         .intermediate_rounding = rounding,
-                        .rounding_provenance = if (meta.rounding_derived != 0) .derived else .declared,
                     } else null,
-                    .resources = .{
-                        .registers_per_thread = if (meta.resources_derived != 0) meta.registers_per_thread else null,
-                        .spill_bytes = if (meta.resources_derived != 0) meta.spill_bytes else null,
-                        .occupancy_pct = if (meta.resources_derived != 0) meta.occupancy_pct else null,
-                        .provenance = if (meta.resources_derived != 0) .derived else .declared,
-                    },
-                    .built_math_mode = built_mm,
-                    .supported_math_modes = math_modes,
-                    .determinism_provenance = .declared,
+                    .resources = parsed_resources,
                     .invoke = @ptrCast(invoke_fn),
                     .userdata = desc.userdata,
                     .owner_handle = tls_loading_handle,

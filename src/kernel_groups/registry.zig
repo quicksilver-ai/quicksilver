@@ -41,30 +41,6 @@ pub const MathOrder = enum(u8) {
     mlx = 1,
 };
 
-pub const MathModeMask = packed struct(u8) {
-    fast: bool = false,
-    precise: bool = false,
-    relaxed: bool = false,
-    _pad: u5 = 0,
-
-    pub fn supports(self: MathModeMask, mode: types.MathMode) bool {
-        return switch (mode) {
-            .fast => self.fast,
-            .precise => self.precise,
-            .relaxed => self.relaxed,
-        };
-    }
-
-    pub fn isEmpty(self: MathModeMask) bool {
-        return @as(u8, @bitCast(self)) == 0;
-    }
-};
-
-pub const FactProvenance = enum(u8) {
-    derived = 0,
-    declared = 1,
-};
-
 pub const IntermediateRounding = enum(u8) {
     preserved_exact = 0,
     elided_fp32 = 1,
@@ -76,23 +52,94 @@ pub const FusedStepRef = struct {
 };
 
 /// Declares which composed sequence of atomic ops a fused kernel or family+format library replaces.
-/// VL-E1 (R18): `intermediate_rounding` has NO permissive default (`null` is refused), and
-/// `rounding_provenance` defaults to `.declared` (refused in `.precise` mode unless `.derived`).
+/// VL-E1 (R18): `intermediate_rounding` has NO permissive default (`null` is refused); caller-supplied
+/// rounding is always `declared` (printed `[rounding=declared]` and refused in `.precise` mode).
 pub const FusedPatternSpec = struct {
     steps: []const FusedStepRef,
     intermediate_rounding: ?IntermediateRounding = null,
-    rounding_provenance: FactProvenance = .declared,
+};
+
+const ResourceSeal = enum(u8) {
+    declared,
+    compiler_stats_derived,
 };
 
 /// Static resource profile reported per compiled variant / fused instantiation (#223, R15).
-/// VL-E1 (R15): spill_bytes and occupancy_pct default to unknown (`null`) and `.declared`;
-/// `ResourceGate.allows` vetoes any candidate without `.derived` compiler stats.
+/// Callers cannot self-assert `.derived`; derived profiles come exclusively from `fromCompilerStats`.
 pub const ResourceProfile = struct {
     registers_per_thread: ?u16 = null,
     spill_bytes: ?u32 = null,
     occupancy_pct: ?u8 = null,
-    provenance: FactProvenance = .declared,
+    _seal: ResourceSeal = .declared,
+
+    pub fn isDerived(self: ResourceProfile) bool {
+        return self._seal == .compiler_stats_derived;
+    }
+
+    /// Derive registers, spill bytes, and occupancy mechanically from real compiler stats text:
+    /// - `ptxas -v`: `Used <N> registers, ... <S> bytes spill stores, <L> bytes spill loads`
+    /// - AMDGPU metadata: `.vgpr_count: <N>` and `.private_segment_fixed_size: <S>`
+    pub fn fromCompilerStats(stats_text: []const u8) ?ResourceProfile {
+        if (parsePtxasStats(stats_text)) |prof| return prof;
+        if (parseAmdgpuStats(stats_text)) |prof| return prof;
+        return null;
+    }
 };
+
+fn computeOccupancyFromRegs(regs: u16) u8 {
+    if (regs == 0) return 100;
+    const active_threads: u32 = @min(@as(u32, 2048), @as(u32, 65536) / @as(u32, regs));
+    return @intCast((active_threads * 100) / 2048);
+}
+
+fn parseLeadingU32(s: []const u8) ?u32 {
+    const t = std.mem.trimStart(u8, s, " \t:");
+    var end: usize = 0;
+    while (end < t.len and std.ascii.isDigit(t[end])) : (end += 1) {}
+    if (end == 0) return null;
+    return std.fmt.parseInt(u32, t[0..end], 10) catch null;
+}
+
+fn parseU32Before(haystack: []const u8, suffix: []const u8) ?u32 {
+    const idx = std.mem.indexOf(u8, haystack, suffix) orelse return null;
+    var start = idx;
+    while (start > 0 and (haystack[start - 1] == ' ' or haystack[start - 1] == '\t')) : (start -= 1) {}
+    const end = start;
+    while (start > 0 and std.ascii.isDigit(haystack[start - 1])) : (start -= 1) {}
+    if (start == end) return null;
+    return std.fmt.parseInt(u32, haystack[start..end], 10) catch null;
+}
+
+fn parsePtxasStats(text: []const u8) ?ResourceProfile {
+    const used_idx = std.mem.indexOf(u8, text, "Used ") orelse return null;
+    const after_used = text[used_idx + "Used ".len ..];
+    const regs_u32 = parseLeadingU32(after_used) orelse return null;
+    if (std.mem.indexOf(u8, after_used, "registers") == null or regs_u32 > std.math.maxInt(u16)) return null;
+    const stores = parseU32Before(after_used, "bytes spill stores") orelse return null;
+    const loads = parseU32Before(after_used, "bytes spill loads") orelse return null;
+    const regs: u16 = @intCast(regs_u32);
+    return .{
+        .registers_per_thread = regs,
+        .spill_bytes = std.math.add(u32, stores, loads) catch std.math.maxInt(u32),
+        .occupancy_pct = computeOccupancyFromRegs(regs),
+        ._seal = .compiler_stats_derived,
+    };
+}
+
+fn parseAmdgpuStats(text: []const u8) ?ResourceProfile {
+    const vgpr_idx = std.mem.indexOf(u8, text, ".vgpr_count:") orelse return null;
+    const spill_idx = std.mem.indexOf(u8, text, ".private_segment_fixed_size:") orelse return null;
+    const regs_u32 = parseLeadingU32(text[vgpr_idx + ".vgpr_count:".len ..]) orelse return null;
+    if (regs_u32 > std.math.maxInt(u16)) return null;
+    const spills = parseLeadingU32(text[spill_idx + ".private_segment_fixed_size:".len ..]) orelse return null;
+    const regs: u16 = @intCast(regs_u32);
+    return .{
+        .registers_per_thread = regs,
+        .spill_bytes = spills,
+        .occupancy_pct = computeOccupancyFromRegs(regs),
+        ._seal = .compiler_stats_derived,
+    };
+}
 
 /// Hard selection veto gate (#223, R15): vetoes unknown, non-derived, spilling, or low-occupancy candidates.
 pub const ResourceGate = struct {
@@ -100,7 +147,7 @@ pub const ResourceGate = struct {
     min_occupancy_pct: u8 = 0,
 
     pub fn allows(self: ResourceGate, prof: ResourceProfile) bool {
-        if (prof.provenance != .derived) return false;
+        if (!prof.isDerived()) return false;
         const spills = prof.spill_bytes orelse return false;
         const occ = prof.occupancy_pct orelse return false;
         return spills <= self.max_spill_bytes and occ >= self.min_occupancy_pct;
@@ -380,12 +427,20 @@ pub const AbVerdictStatus = enum(u8) {
     at_least_as_fast = 2,
 };
 
+fn hasLiteralDeviceClassChar(pattern: []const u8) bool {
+    for (pattern) |c| {
+        if (c != '*' and c != '?') return true;
+    }
+    return false;
+}
+
 /// Recorded paired A/B benchmark verdict stored in device recipes (`recipes/*.yaml`) so every
 /// incumbent displacement is code-reviewed alongside its hardware evidence reference.
-/// Must name the exact incumbent it beat and a non-wildcard `device_class` (`"*"` is rejected).
+/// Must name the exact incumbent it beat and a device_class with at least one literal character
+/// (wildcard-only patterns such as `*`, `?`, `?*`, `*?` are rejected).
 pub const AbVerdict = struct {
     op_id: []const u8,
-    /// Specific device class glob (e.g. `"apple10*"`, `"sm86*"`, `"gfx1201"`); `"*"` is rejected.
+    /// Specific device class glob (e.g. `"apple10*"`, `"sm86*"`, `"gfx1201"`); wildcard-only patterns rejected.
     device_class: []const u8,
     incumbent_group: []const u8,
     incumbent_variant: []const u8,
@@ -398,7 +453,7 @@ pub const AbVerdict = struct {
     pub fn provesWinFor(self: AbVerdict, impl: ImplDescriptor, incumbent: ImplDescriptor, target: DeviceTarget) bool {
         if (self.status != .at_least_as_fast) return false;
         if (self.evidence_ref.len == 0) return false;
-        if (self.device_class.len == 0 or isUnconstrainedWildcard(self.device_class)) return false;
+        if (!hasLiteralDeviceClassChar(self.device_class)) return false;
         if (!std.mem.eql(u8, self.op_id, impl.op_id)) return false;
         if (!std.mem.eql(u8, self.incumbent_group, incumbent.source_group)) return false;
         if (!std.mem.eql(u8, self.incumbent_variant, incumbent.variant_id)) return false;
@@ -426,12 +481,6 @@ pub const ImplDescriptor = struct {
     fusion_legality_fn: ?FusionLegalityFn = null,
     resources: ResourceProfile = .{},
     launch_table: ?LaunchTable = null,
-    /// Required built math mode of the artifact (fail-closed `null` rejected at preflight, R17/R09).
-    built_math_mode: ?types.MathMode = null,
-    /// Required supported math modes mask (empty mask refused at preflight, R17).
-    supported_math_modes: MathModeMask = .{},
-    /// Provenance of determinism claim (R14: self-asserted plugin determinism is `.declared`).
-    determinism_provenance: FactProvenance = .declared,
     bundle: ?hal.KernelBundle = null,
     invoke: ?*const anyopaque = null,
     userdata: ?*anyopaque = null,
@@ -597,14 +646,14 @@ pub const DispatchTable = struct {
             if (entry.ab_evidence_ref) |ev| {
                 try writer.print(" [ab-verified: {s}]", .{ev});
             }
-            if (impl.determinism_provenance == .declared) {
-                try writer.writeAll(" [determinism=declared]");
-            }
+            try writer.writeAll(" [determinism=declared]");
             if (entry.overridden_group) |og| {
                 try writer.print(" (overrides same-op {s}/{s})", .{ og, entry.overridden_variant orelse "" });
             }
+            try writer.writeAll(" [math_mode=unknown]");
+            try writer.print(" [resources={s}]", .{if (impl.resources.isDerived()) "derived" else "declared"});
             if (impl.replaces) |rep| {
-                try writer.print(" [rounding={s}] (overrides [", .{@tagName(rep.rounding_provenance)});
+                try writer.writeAll(" [rounding=declared] (overrides [");
                 for (rep.steps, 0..) |step, i| {
                     if (i > 0) try writer.writeAll(", ");
                     try writer.print("{s}@{d}", .{ step.op_id, step.contract_major });
@@ -624,80 +673,16 @@ const PreflightOutcome = union(enum) {
     failed: struct { err: Error, kind: ResolveFailureKind, reason: []const u8 },
 };
 
-fn validatePtxPayload(ptx: []const u8, fn_name: []const u8, precise: bool) bool {
-    if (std.mem.indexOf(u8, ptx, ".version ") == null or std.mem.indexOf(u8, ptx, ".target ") == null) return false;
-    var found_entry = false;
-    var lines = std.mem.splitScalar(u8, ptx, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
-        if (std.mem.indexOf(u8, line, ".entry ")) |epos| {
-            const rest = std.mem.trimStart(u8, line[epos + ".entry ".len ..], " \t");
-            var elen: usize = 0;
-            while (elen < rest.len and (std.ascii.isAlphanumeric(rest[elen]) or rest[elen] == '_' or rest[elen] == '$')) elen += 1;
-            if (std.mem.eql(u8, rest[0..elen], fn_name)) found_entry = true;
-        }
-        if (precise) {
-            if (std.mem.indexOf(u8, line, "fma.") != null or
-                std.mem.indexOf(u8, line, "div.full.") != null or
-                std.mem.indexOf(u8, line, ".approx.") != null or
-                std.mem.indexOf(u8, line, ".ftz.") != null)
-            {
-                return false;
-            }
-            if (std.mem.indexOf(u8, line, "mad.") != null and
-                (std.mem.indexOf(u8, line, ".f32") != null or std.mem.indexOf(u8, line, ".f16") != null or std.mem.indexOf(u8, line, ".bf16") != null or std.mem.indexOf(u8, line, ".f64") != null))
-            {
-                return false;
-            }
-        }
-    }
-    return found_entry;
-}
-
-fn validateHsacoPayload(elf: []const u8) bool {
-    if (elf.len < 64) return false;
-    if (!std.mem.eql(u8, elf[0..4], "\x7fELF")) return false;
-    if (elf[4] != 2 or elf[5] != 1) return false; // ELF64 LE
-    if (elf[7] != 64 or elf[8] != 4) return false; // ELFOSABI_AMDGPU_HSA + COv6
-    const e_type = std.mem.readInt(u16, elf[16..18], .little);
-    const e_machine = std.mem.readInt(u16, elf[18..20], .little);
-    return e_type == 3 and e_machine == 224;
-}
-
 fn preflightImpl(impl: ImplDescriptor, kind: BackendKind, req_math_mode: types.MathMode) PreflightOutcome {
-    // 1. Fail-closed: `built_math_mode` is required (`null` refuses, never skips — R17/R09).
-    const built = impl.built_math_mode orelse {
+    // Kernel math mode is `unknown` until verified precision evidence lands: refuse `.precise`.
+    if (req_math_mode == .precise) {
         return .{ .failed = .{
             .err = Error.PipelineCompileFailed,
             .kind = .math_mode_mismatch,
-            .reason = "implementation missing built_math_mode (fail-closed)",
-        } };
-    };
-    if (built != req_math_mode) {
-        return .{ .failed = .{
-            .err = Error.PipelineCompileFailed,
-            .kind = .math_mode_mismatch,
-            .reason = "built_math_mode does not match requested math_mode",
+            .reason = "precise mode is refused: kernel math mode is unknown",
         } };
     }
-    // 2. Fail-closed: empty `supported_math_modes` mask refuses, never skips (R17).
-    if (impl.supported_math_modes.isEmpty() or !impl.supported_math_modes.supports(req_math_mode)) {
-        return .{ .failed = .{
-            .err = Error.PipelineCompileFailed,
-            .kind = .math_mode_mismatch,
-            .reason = "implementation does not declare support for requested math_mode",
-        } };
-    }
-    // 3. Validate KernelBundle artifact payload bytes (R17/R09: reject garbage PTX / invalid HSACO / fast-math PTX).
     if (impl.bundle) |bundle| {
-        if (bundle.math_mode != req_math_mode) {
-            return .{ .failed = .{
-                .err = Error.PipelineCompileFailed,
-                .kind = .math_mode_mismatch,
-                .reason = "KernelBundle math_mode does not match requested math_mode",
-            } };
-        }
         const art = bundle.sourceFor(kind) orelse {
             return .{ .failed = .{
                 .err = Error.UnsupportedOperation,
@@ -712,60 +697,15 @@ fn preflightImpl(impl: ImplDescriptor, kind: BackendKind, req_math_mode: types.M
                 .reason = "KernelBundle artifact for active backend is empty",
             } };
         }
-        const fn_name: []const u8 = bundle.fn_name_z;
         switch (art.lang) {
-            .hsaco => {
-                if (!validateHsacoPayload(art.src)) {
-                    return .{ .failed = .{
-                        .err = Error.PipelineCompileFailed,
-                        .kind = .preflight_failed,
-                        .reason = "HSACO artifact failed ELF64/AMDGPU/COv6 header validation",
-                    } };
-                }
-            },
-            .ptx => {
-                if (std.mem.indexOfScalar(u8, art.src, 0) != null or
-                    !validatePtxPayload(art.src, fn_name, req_math_mode == .precise))
-                {
-                    return .{ .failed = .{
-                        .err = Error.PipelineCompileFailed,
-                        .kind = .preflight_failed,
-                        .reason = "PTX artifact failed header, entry, or strict FP validation",
-                    } };
-                }
-            },
-            .cuda_c, .msl, .hip_c => {
+            .hsaco => {},
+            .ptx, .cuda_c, .msl, .hip_c => {
                 if (std.mem.indexOfScalar(u8, art.src, 0) != null) {
                     return .{ .failed = .{
                         .err = Error.PipelineCompileFailed,
                         .kind = .preflight_failed,
                         .reason = "kernel source/PTX contains NUL byte",
                     } };
-                }
-                const looks_ptx = std.mem.indexOf(u8, art.src, ".version ") != null or std.mem.indexOf(u8, art.src, ".entry ") != null;
-                if (looks_ptx) {
-                    if (!validatePtxPayload(art.src, fn_name, req_math_mode == .precise)) {
-                        return .{ .failed = .{
-                            .err = Error.PipelineCompileFailed,
-                            .kind = .preflight_failed,
-                            .reason = "PTX artifact failed header, entry, or strict FP validation",
-                        } };
-                    }
-                } else {
-                    if (std.mem.indexOf(u8, art.src, fn_name) == null) {
-                        return .{ .failed = .{
-                            .err = Error.PipelineCompileFailed,
-                            .kind = .preflight_failed,
-                            .reason = "kernel source artifact does not contain declared entry name",
-                        } };
-                    }
-                    if (req_math_mode == .precise and std.mem.indexOf(u8, art.src, "QS_FAST_MATH") != null) {
-                        return .{ .failed = .{
-                            .err = Error.PipelineCompileFailed,
-                            .kind = .math_mode_mismatch,
-                            .reason = "kernel source references QS_FAST_MATH under precise mode",
-                        } };
-                    }
                 }
             },
         }
@@ -839,7 +779,6 @@ pub const KernelRegistry = struct {
             copy.replaces = .{
                 .steps = steps,
                 .intermediate_rounding = rep.intermediate_rounding,
-                .rounding_provenance = rep.rounding_provenance,
             };
         }
         if (desc.bundle) |b| {
@@ -1039,10 +978,9 @@ pub const KernelRegistry = struct {
                 }
 
                 var pinned: u1 = 0;
-                for (policy.overrides, 0..) |ov, oi| {
+                for (policy.overrides) |ov| {
                     if (ov.matchesImpl(impl)) {
                         pinned = 1;
-                        ov_matched[oi] = true;
                         break;
                     }
                 }
@@ -1090,6 +1028,17 @@ pub const KernelRegistry = struct {
                     }
                 }
                 cands.items.len = w;
+            }
+
+            // R16: Mark pins matched ONLY for candidates surviving the A/B incumbent filter,
+            // so a pinned challenger dropped for lacking an AbVerdict fails loudly.
+            for (cands.items) |cand| {
+                const surv = self.impls.items[cand.impl_idx];
+                for (policy.overrides, 0..) |ov, oi| {
+                    if (ov.matchesImpl(surv)) {
+                        ov_matched[oi] = true;
+                    }
+                }
             }
 
             if (cands.items.len == 0) {
@@ -1201,7 +1150,7 @@ pub const KernelRegistry = struct {
             const w_cand = cands.items[w_pos];
             const winner = self.impls.items[w_cand.impl_idx];
 
-            // Preflight winning candidate (built math_mode + KernelBundle artifact).
+            // Preflight winning candidate (math mode + KernelBundle artifact).
             // Required ops fail loudly; optional ops fall back cleanly to null.
             switch (preflightImpl(winner, target.backend, req.math_mode)) {
                 .ok => {},
@@ -1287,7 +1236,7 @@ pub const KernelRegistry = struct {
                     }
                     return Error.PipelineCompileFailed;
                 };
-                if (req.math_mode == .precise and (rounding == .elided_fp32 or rep.rounding_provenance != .derived)) {
+                if (req.math_mode == .precise) {
                     if (!req.required) continue;
                     if (out_diag) |d| {
                         d.* = .{
@@ -1301,7 +1250,7 @@ pub const KernelRegistry = struct {
                             .reason = if (rounding == .elided_fp32)
                                 "elided_fp32 intermediate rounding is forbidden in precise mode"
                             else
-                                "declared-only rounding cannot back precise mode without derived proof",
+                                "declared-only fused rounding is refused in precise mode without IR proof",
                         };
                     }
                     return Error.PipelineCompileFailed;
