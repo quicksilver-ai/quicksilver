@@ -2501,7 +2501,13 @@ fn parseTarSizePrefix(prefix: []const u8) ?u64 {
     return null;
 }
 
-fn parseTarSizeWithName(line: []const u8, name: []const u8, link: bool) ?u64 {
+const TarSizeMatch = union(enum) {
+    found: u64,
+    not_found,
+    ambiguous,
+};
+
+fn parseTarSizeWithName(line: []const u8, name: []const u8, link: bool) TarSizeMatch {
     std.debug.assert(name.len > 0);
     if (link) {
         // Symlink lines carry " -> target" after the name. Both owner/group names and the
@@ -2512,24 +2518,28 @@ fn parseTarSizeWithName(line: []const u8, name: []const u8, link: bool) ?u64 {
         while (std.mem.indexOfPos(u8, line, search, name)) |idx| {
             if (idx > 0 and line[idx - 1] == ' ' and std.mem.startsWith(u8, line[idx + name.len ..], " -> ")) {
                 if (parseTarSizePrefix(line[0..idx])) |size| {
-                    if (result != null) return null;
+                    if (result != null) return .ambiguous;
                     result = size;
                 }
             }
             search = idx + 1;
         }
-        return result;
+        return if (result) |size| .{ .found = size } else .not_found;
     }
     // Regular file and directory lines end with the name (optional trailing spaces/CR).
-    const idx = std.mem.lastIndexOf(u8, line, name) orelse return null;
+    const idx = std.mem.lastIndexOf(u8, line, name) orelse return .not_found;
     const suffix = std.mem.trimEnd(u8, line[idx + name.len ..], " \t\r");
-    if (suffix.len != 0 or idx == 0 or line[idx - 1] != ' ') return null;
-    return parseTarSizePrefix(line[0..idx]);
+    if (suffix.len != 0 or idx == 0 or line[idx - 1] != ' ') return .not_found;
+    return if (parseTarSizePrefix(line[0..idx])) |size| .{ .found = size } else .not_found;
 }
 
 fn parseTarSize(line: []const u8, raw_name: []const u8) ?u64 {
     const link = line[0] == 'l';
-    if (parseTarSizeWithName(line, raw_name, link)) |size| return size;
+    switch (parseTarSizeWithName(line, raw_name, link)) {
+        .found => |size| return size,
+        .ambiguous => return null,
+        .not_found => {},
+    }
     var name = raw_name;
     while (std.mem.startsWith(u8, name, "./")) name = name[2..];
     name = std.mem.trimEnd(u8, name, "/");
@@ -2543,9 +2553,19 @@ fn parseTarSize(line: []const u8, raw_name: []const u8) ?u64 {
         const last_space = std.mem.lastIndexOfAny(u8, trimmed, " \t") orelse return null;
         return parseTarSizePrefix(trimmed[0..last_space]);
     }
-    if (parseTarSizeWithName(line, name, link)) |size| return size;
+    switch (parseTarSizeWithName(line, name, link)) {
+        .found => |size| return size,
+        .ambiguous => return null,
+        .not_found => {},
+    }
+    // Basename anchoring is only a fallback for regular-file/directory listings; a symlink
+    // target can contain any "<size> <date> <basename> -> ..." text and must stay strict.
+    if (link) return null;
     const slash = std.mem.lastIndexOfScalar(u8, name, '/') orelse return null;
-    return parseTarSizeWithName(line, name[slash + 1 ..], link);
+    return switch (parseTarSizeWithName(line, name[slash + 1 ..], false)) {
+        .found => |size| size,
+        else => null,
+    };
 }
 
 fn parseZipSize(line: []const u8) ?u64 {
@@ -2713,6 +2733,14 @@ test "Q3 archive tar size parse anchors before member name and resists date-like
     // A symlink target that itself contains a parseable "<size> <Mon> <day> <year> <name> -> "
     // is ambiguous and rejected fail-closed.
     try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/link\n", "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 pkg/link -> 0 Jan 1 2026 pkg/link -> x\n", false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // Ambiguity on the full path must not fall through to the basename fallback, which would
+    // otherwise match only the target-internal "<size> <date> link -> x" text and return 0.
+    try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/link\n", "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 pkg/link -> 0 Jan 1 2026 pkg/link -> 0 Jan 1 2026 link -> x\n", false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
+
+    // A symlink whose full path is not found must not fall through to the basename fallback
+    // either (e.g. a listing name that differs from the stripped raw name).
+    try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/link\n", "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 other/link -> 0 Jan 1 2026 link -> x\n", false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
 
     // A symlink line with no " -> " target is rejected.
     try std.testing.expectError(error.PathEscape, validateMembersWithLimits(a, "pkg/link\n", "lrwxr-xr-x  0 Jan    Jan       200 Dec 31  1969 pkg/link\n", false, .{ .max_entries = 10, .max_uncompressed_bytes = 100 }));
