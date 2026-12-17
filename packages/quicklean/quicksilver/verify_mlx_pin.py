@@ -75,7 +75,7 @@ def main() -> int:
         return 1
 
     dirty = subprocess.check_output(
-        ["git", "-C", str(mlx_root), "status", "--porcelain", "--untracked-files=no"],
+        ["git", "-C", str(mlx_root), "status", "--porcelain", "--untracked-files=all"],
         text=True,
         stderr=subprocess.PIPE,
     ).strip()

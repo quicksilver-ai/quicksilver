@@ -42,7 +42,7 @@ for file in GeneratedAlias.lean GeneratedMathOrder.lean; do
         diff -u "QuicksilverProofs/$file" "$work/$file"
     fi
 done
-echo "Zig and Metal AST extraction passed"
+echo "Zig and Metal AST extraction exit 0 (not a verdict)"
 [[ "$mode" == --test ]] || exit 0
 
 lake=${LAKE_BIN:-$(command -v lake || echo "$HOME/.elan/bin/lake")}
