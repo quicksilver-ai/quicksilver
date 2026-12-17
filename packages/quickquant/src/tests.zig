@@ -1,8 +1,8 @@
 //! Comprehensive headless unit tests for the full `quickquant` library:
-//! - FWHT-256 involution & OCP FP8/FP6/FP4 codecs
+//! - OCP FP8/FP6/FP4 codecs
 //! - All 27 major LLM quantization formats & cross-format `repackRow`
 //! - Edge cases: AWQ single-sign/constant blocks, subnormal scales, all-zero blocks
-//! - GGUF v3 binary writer & reader round-trip + Safetensors v1 streaming writer round-trip
+//! - Safetensors v1 streaming writer round-trip & conversion to Gguf (quickformats container)
 //! - ActivationStats, HessianAccumulator, Cholesky inverse, GPTQ vs RTN, AWQ & SmoothQuant
 //! - Logit KLD/JSD/top-1/top-5 & Perplexity evaluators
 //! - All 9 built-in production recipes, glob matching, JSON plan export & end-to-end converters
@@ -11,21 +11,6 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qq = @import("quickquant");
-
-test "quickquant.hadamard: fwht256 is exact orthonormal involution" {
-    var orig: [256]f32 = undefined;
-    var work: [256]f32 = undefined;
-    for (0..256) |i| {
-        const v: f32 = @sin(@as(f32, @floatFromInt(i)) * 0.13) * 3.0;
-        orig[i] = v;
-        work[i] = v;
-    }
-    qq.fwht256(&work);
-    qq.fwht256(&work);
-    for (0..256) |i| {
-        try std.testing.expectApproxEqAbs(orig[i], work[i], 1e-5);
-    }
-}
 
 test "quickquant.codecs: OCP FP8 E4M3FN, FP8 E5M2, and FP6 E3M2 round-trip accuracy" {
     const samples = [_]f32{ 0.0, -0.0, 0.0078125, 0.125, 0.5, 1.0, 1.5, -3.25, 12.0, -48.0, 224.0, 448.0 };
@@ -151,31 +136,8 @@ test "quickquant.edge_cases: AWQ single-sign/constant blocks, subnormal scales, 
     }
 }
 
-test "quickquant.io: GGUF v3 writer/reader and Safetensors v1 writer round-trip + end-to-end conversion" {
-    // 1. GGUF v3 write -> parseBuffer round-trip.
-    var gw = qq.GgufWriter.init(std.testing.allocator);
-    defer gw.deinit();
-    try gw.addMetadataString("general.architecture", "qwen4");
-    try gw.addMetadataU32("qwen4.block_count", 40);
-
-    var q4k_w: [256]f32 = undefined;
-    for (0..256) |i| q4k_w[i] = @sin(@as(f32, @floatFromInt(i)) * 0.11);
-    var q4k_bytes: [144]u8 = undefined;
-    _ = try qq.quantizeRow(.gguf_q4_k, &q4k_w, &q4k_bytes);
-    const dims = [_]u64{ 256, 1 };
-    try gw.addTensor(.{ .name = "blk.0.attn_q.weight", .dims = &dims, .ggml_type = .q4_k, .data = &q4k_bytes });
-
-    const gguf_raw = try gw.toBytes(std.testing.allocator);
-    defer std.testing.allocator.free(gguf_raw);
-
-    var gf = try qq.GgufFile.parseBuffer(std.testing.allocator, gguf_raw);
-    defer gf.deinit();
-    try std.testing.expectEqual(@as(u32, 3), gf.version);
-    try std.testing.expectEqualStrings("qwen4", gf.getMetadataString("general.architecture").?);
-    try std.testing.expectEqual(@as(u32, 40), gf.getMetadataU32("qwen4.block_count").?);
-    try std.testing.expectEqualSlices(u8, &q4k_bytes, gf.tensorBytes("blk.0.attn_q.weight").?);
-
-    // 2. Safetensors v1 writer -> SafetensorsFile.parseBuffer -> convert to GGUF & Safetensors!
+test "quickquant.io: Safetensors v1 writer round-trip + end-to-end Gguf and Safetensors conversion" {
+    // 1. Safetensors v1 writer -> SafetensorsFile.parseBuffer -> convert to Gguf & Safetensors!
     var sw = qq.SafetensorsWriter.init(std.testing.allocator);
     defer sw.deinit();
     try sw.addMetadata("format", "pt");

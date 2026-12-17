@@ -121,7 +121,14 @@ pub fn build(b: *std.Build) void {
     attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
 
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
-    // `quickbatch` (continuous batching + radix prefix KV cache), and `quickquant` (27-format quant suite).
+    // `quickbatch` (continuous batching + radix prefix KV cache), `quickformats` (weight-format
+    // transforms & containers), and `quickquant` (27-format quant suite, depends on `quickformats`).
+    const qf_mod = b.addModule("quickformats", .{
+        .root_source_file = b.path("packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const qd_mod = b.addModule("quickdraft", .{
         .root_source_file = b.path("packages/quickdraft/src/root.zig"),
         .target = target,
@@ -141,7 +148,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
     });
     const qst_mod = b.addModule("quickstream", .{
         .root_source_file = b.path("packages/quickstream/src/root.zig"),
@@ -172,8 +182,8 @@ pub fn build(b: *std.Build) void {
         qdev_mod.linkFramework("Foundation", .{});
     }
 
-    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickquant + quickpack + quickstream + quickengine + quickdevice.
-    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickquant, quickpack, quickstream, quickengine, and quickdevice");
+    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickformats + quickquant + quickpack + quickstream + quickengine + quickdevice.
+    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickformats, quickquant, quickpack, quickstream, quickengine, and quickdevice");
     const cpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -217,6 +227,22 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(qb_tests).step);
 
+    const qf_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickformats/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+    });
+    const qf_tests = b.addTest(.{
+        .name = "quickformats-test",
+        .filters = filters,
+        .root_module = qf_test_mod,
+    });
+    const run_formats = b.addRunArtifact(qf_tests);
+    test_step.dependOn(&run_formats.step);
+    b.step("quickformats-test", "Run Quickformats headless tests").dependOn(&run_formats.step);
+
     const qq_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickquant/src/tests.zig"),
         .target = target,
@@ -224,6 +250,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "quickquant", .module = qq_mod },
         },
     });
@@ -369,6 +396,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "quickquant", .module = qq_mod },
         },
     });

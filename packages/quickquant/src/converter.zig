@@ -4,7 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const formats = @import("formats.zig");
-const gguf = @import("gguf.zig");
+const gguf = @import("quickformats").gguf;
 const st_writer = @import("safetensors_writer.zig");
 const recipes = @import("recipes.zig");
 
