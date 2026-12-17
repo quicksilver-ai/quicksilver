@@ -2,6 +2,7 @@ package:
   name: quickbatch
   version: 0.1.0
   kind: lib
+  license: Apache-2.0
   header: include/quickbatch.h
   description: "Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache (libquickbatch) for Quicksilver"
 
