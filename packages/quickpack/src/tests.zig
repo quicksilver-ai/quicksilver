@@ -14,6 +14,7 @@ const patcher = @import("patcher.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
 const devmatch = @import("devmatch");
+const golden_tests = @import("golden_tests.zig");
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
     const sample =
@@ -4702,4 +4703,5 @@ test {
     std.testing.refAllDecls(patcher);
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
+    std.testing.refAllDecls(golden_tests);
 }
