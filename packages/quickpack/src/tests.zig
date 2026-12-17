@@ -3926,3 +3926,70 @@ test {
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
 }
+
+test "quickpack.patcher: unified diff preserves added or removed final newline" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(std.testing.io, "add_nl/src");
+    try tmp.dir.createDirPath(std.testing.io, "del_nl/src");
+    try tmp.dir.createDirPath(std.testing.io, "strip_nl/src");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "add_nl/src/value.txt", .data = "alpha" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "del_nl/src/f.txt", .data = "one\ntwo" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "strip_nl/src/g.txt", .data = "alpha\n" });
+
+    const add_nl_dir = try std.fmt.allocPrint(alloc, "{s}/add_nl", .{root});
+    defer alloc.free(add_nl_dir);
+    const del_nl_dir = try std.fmt.allocPrint(alloc, "{s}/del_nl", .{root});
+    defer alloc.free(del_nl_dir);
+    const strip_nl_dir = try std.fmt.allocPrint(alloc, "{s}/strip_nl", .{root});
+    defer alloc.free(strip_nl_dir);
+
+    // The old final line had no newline and the new final line has one.
+    const add_nl_diff =
+        \\--- a/src/value.txt
+        \\+++ b/src/value.txt
+        \\@@ -1 +1 @@
+        \\-alpha
+        \\\ No newline at end of file
+        \\+beta
+        \\
+    ;
+    try patcher.applyUnifiedDiffText(alloc, std.testing.io, add_nl_dir, add_nl_diff);
+    const add_out = try tmp.dir.readFileAlloc(std.testing.io, "add_nl/src/value.txt", alloc, .limited(4096));
+    defer alloc.free(add_out);
+    try std.testing.expectEqualStrings("beta\n", add_out);
+
+    // Deleting a no-newline final line leaves the earlier newline-terminated lines terminated.
+    const del_nl_diff =
+        \\--- a/src/f.txt
+        \\+++ b/src/f.txt
+        \\@@ -1,2 +1 @@
+        \\ one
+        \\-two
+        \\\ No newline at end of file
+        \\
+    ;
+    try patcher.applyUnifiedDiffText(alloc, std.testing.io, del_nl_dir, del_nl_diff);
+    const del_out = try tmp.dir.readFileAlloc(std.testing.io, "del_nl/src/f.txt", alloc, .limited(4096));
+    defer alloc.free(del_out);
+    try std.testing.expectEqualStrings("one\n", del_out);
+
+    // The opposite direction still works: newline-terminated old line replaced by a no-newline new line.
+    const strip_nl_diff =
+        \\--- a/src/g.txt
+        \\+++ b/src/g.txt
+        \\@@ -1 +1 @@
+        \\-alpha
+        \\+beta
+        \\\ No newline at end of file
+        \\
+    ;
+    try patcher.applyUnifiedDiffText(alloc, std.testing.io, strip_nl_dir, strip_nl_diff);
+    const strip_out = try tmp.dir.readFileAlloc(std.testing.io, "strip_nl/src/g.txt", alloc, .limited(4096));
+    defer alloc.free(strip_out);
+    try std.testing.expectEqualStrings("beta", strip_out);
+}
