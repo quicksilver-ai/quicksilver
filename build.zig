@@ -254,12 +254,22 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_registry.step);
     b.step("registry-test", "Run Registry lifecycle & backend write-once tests").dependOn(&run_registry.step);
 
+    const cabi_error_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
     const qs_tsan_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "cabi_error", .module = cabi_error_tsan_mod },
+        },
     });
     attachMetal(b, qs_tsan_mod, target);
     attachPrecompiledMetallibs(b, qs_tsan_mod, b.path(""), target, optimize, false);
@@ -580,6 +590,66 @@ pub fn build(b: *std.Build) void {
         .root_module = c_abi_mod,
     });
     test_step.dependOn(&b.addRunArtifact(c_abi_tests).step);
+
+    // Per-export C-ABI last-error tests + build-time artifact symbol audit for `libquicksilver`.
+    const ext_cabi_test_opts = b.addOptions();
+    ext_cabi_test_opts.addOption(bool, "export_mlx_abi", false);
+    const ext_cabi_audit_mod = b.createModule(.{
+        .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "build_options", .module = ext_cabi_test_opts.createModule() },
+        },
+    });
+    const ext_cabi_tests_mod = b.createModule(.{
+        .root_source_file = b.path("src/ext_cabi_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "c_abi", .module = ext_cabi_audit_mod },
+        },
+    });
+    const ext_cabi_tests = b.addTest(.{
+        .name = "ext-cabi-test",
+        .filters = filters,
+        .root_module = ext_cabi_tests_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(ext_cabi_tests).step);
+
+    const ext_audit_lib = if (!export_mlx_abi) lib else b.addLibrary(.{
+        .name = "quicksilver",
+        .linkage = .dynamic,
+        .root_module = ext_cabi_audit_mod,
+    });
+    const ext_cabi_audit_tool_mod = b.createModule(.{
+        .root_source_file = b.path("src/mlx_compat/cabi_audit_tool.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "c_abi", .module = ext_cabi_audit_mod },
+        },
+    });
+    const ext_cabi_audit_exe = b.addExecutable(.{
+        .name = "ext-cabi-audit",
+        .root_module = ext_cabi_audit_tool_mod,
+    });
+    const run_ext_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
+    run_ext_cabi_audit.addArtifactArg(ext_audit_lib);
+    run_ext_cabi_audit.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
+    run_ext_cabi_audit.addFileArg(b.path("include/quicksilver.h"));
+    run_ext_cabi_audit.addFileArg(b.path("include/quicksilver_ext.h"));
+    run_ext_cabi_audit.addFileArg(b.path("include/quicksilver_backend.h"));
+    run_ext_cabi_audit.addDirectoryArg(b.path("src/ext"));
+    test_step.dependOn(&run_ext_cabi_audit.step);
 
     // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`).
     const qpk_mod = b.createModule(.{

@@ -794,13 +794,6 @@ fn scanBackendDir(dir_path: []const u8) usize {
     return count;
 }
 
-/// Test-only helper exposing `scanBackendDir` directly so unit tests can verify deterministic
-/// lexicographical load order without colliding with `discoverBackends()`'s one-shot guard.
-pub fn scanBackendDirForTest(dir_path: []const u8) usize {
-    if (!builtin.is_test) @compileError("scanBackendDirForTest is test-only");
-    return scanBackendDir(dir_path);
-}
-
 /// Dynamic VTable whose `device_init_default` fails with the recorded load error, when an
 /// installed extension for `kind` failed to load. Callers that use legacy non-error lookups
 /// receive this instead of a silent built-in fallback.

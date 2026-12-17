@@ -47,7 +47,7 @@ def strip_comments(src: str) -> str:
 
 
 def extract_fns(src: str) -> dict[str, tuple[int, str]]:
-    fn_header_re = re.compile(r"(?m)^\s*(?:pub\s+|export\s+)?fn\s+([A-Za-z0-9_]+)\s*\(")
+    fn_header_re = re.compile(r"(?m)^\s*(?:pub\s+)?(?:export\s+)?fn\s+([A-Za-z0-9_]+)\s*\(")
     out: dict[str, tuple[int, str]] = {}
     for m in fn_header_re.finditer(src):
         fn_name = m.group(1)
@@ -141,15 +141,18 @@ if re.search(r"\bpub\s+fn\s+(?:enterReader|leaveReader|enterFrozenReader|isClose
 # Verify `qs_ext_shutdown` closes the registry BEFORE calling `mlx.shutdown()` (owners-audit).
 c_abi_code = strip_comments(c_abi_path.read_text(encoding="utf-8"))
 c_abi_fns = extract_fns(c_abi_code)
-if "qs_ext_shutdown" not in c_abi_fns:
-    errors.append(f"{c_abi_path}: missing `export fn qs_ext_shutdown`")
+if "qs_ext_shutdown" not in c_abi_fns or "implShutdown" not in c_abi_fns:
+    errors.append(f"{c_abi_path}: missing `qs_ext_shutdown` / `implShutdown`")
 else:
-    sh_line, sh_body = c_abi_fns["qs_ext_shutdown"]
+    qsh_line, qsh_body = c_abi_fns["qs_ext_shutdown"]
+    if "implShutdown" not in qsh_body:
+        errors.append(f"{c_abi_path}:{qsh_line}: qs_ext_shutdown must delegate to implShutdown")
+    sh_line, sh_body = c_abi_fns["implShutdown"]
     reg_pos = sh_body.find("shutdownGlobalRegistry")
     mlx_pos = sh_body.find("mlx.shutdown")
     if reg_pos == -1 or mlx_pos == -1 or reg_pos > mlx_pos:
         errors.append(
-            f"{c_abi_path}:{sh_line}: qs_ext_shutdown must call shutdownGlobalRegistry() BEFORE mlx.shutdown()"
+            f"{c_abi_path}:{sh_line}: implShutdown must call shutdownGlobalRegistry() BEFORE mlx.shutdown()"
         )
 
 backend_code = strip_comments(backend_reg_path.read_text(encoding="utf-8"))

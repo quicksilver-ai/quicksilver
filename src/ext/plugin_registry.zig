@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const cabi_error = @import("cabi_error");
 const types = @import("../types.zig");
 const backend = @import("../backend/backend.zig");
 const device = @import("../device.zig");
@@ -183,38 +184,28 @@ const RTLD_NOW: c_int = 0x2;
 const RTLD_LOCAL: c_int = if (builtin.os.tag == .macos) 0x4 else 0x0;
 const RTLD_NOLOAD: c_int = if (builtin.os.tag == .macos) 0x10 else 0x4;
 
-// ── Thread-Local Registry Error Detail ───────────────────────────────────────
-// Replaced by the shared C-ABI last-error module once that PR lands.
+// ── Thread-Local Registry Error Detail (Shared `cabi_error.Slot`) ────────────
 
-threadlocal var tls_last_error_buf: [1024]u8 = @splat(0);
-threadlocal var tls_last_error_len: usize = 0;
+/// Opaque tag identifying the `ext` C-ABI last-error slot (shared with `src/mlx_compat/c_abi.zig`).
+pub const ExtCabiErrorTag = struct {};
+
+/// Shared thread-local last-error slot for `ext` and the custom-op registry.
+pub const Err = cabi_error.Slot(ExtCabiErrorTag, 1024);
 
 pub fn clearLastRegistryError() void {
-    tls_last_error_len = 0;
-    tls_last_error_buf[0] = 0;
+    Err.clear();
 }
 
 pub fn setLastRegistryErrorMsg(msg: []const u8) void {
-    const cap = tls_last_error_buf.len - 1;
-    const n = @min(msg.len, cap);
-    @memcpy(tls_last_error_buf[0..n], msg[0..n]);
-    tls_last_error_len = n;
-    tls_last_error_buf[n] = 0;
+    Err.set(msg);
 }
 
 fn setLastRegistryErrorFmt(comptime fmt: []const u8, args: anytype) void {
-    const cap = tls_last_error_buf.len - 1;
-    if (std.fmt.bufPrint(tls_last_error_buf[0..cap], fmt, args)) |written| {
-        tls_last_error_len = written.len;
-        tls_last_error_buf[written.len] = 0;
-    } else |_| {
-        tls_last_error_len = cap;
-        tls_last_error_buf[cap] = 0;
-    }
+    Err.setFmt(fmt, args);
 }
 
 pub fn lastRegistryError() [:0]const u8 {
-    return tls_last_error_buf[0..tls_last_error_len :0];
+    return Err.getCString()[0..Err.get().len :0];
 }
 
 // ── Process-Wide Image Claims & Userdata Hold Counts (`g_lib_mu`) ────────────
