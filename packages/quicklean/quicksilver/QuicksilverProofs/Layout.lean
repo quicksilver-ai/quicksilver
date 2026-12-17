@@ -222,4 +222,63 @@ theorem kvAppendBound (capacity used count : Nat) (hu : used ≤ capacity)
     (hc : count ≤ capacity - used) : used + count ≤ capacity := by
   omega
 
+-- Causal sliding-window kernel range (`src/metal/qs_llm.metal` `qs_llm_dense_gqa_attn_bf16`,
+-- guarded by `Step.attention` and `ext.llm.denseGqaAttention`).
+def maxI32 : Nat := 2147483647
+
+def kernelCausalRange (seq_len sq_total sq window : UInt32) : UInt32 × UInt32 :=
+  let q_pos : UInt32 := (seq_len - sq_total) + sq
+  let max_k : UInt32 := if seq_len < q_pos + 1 then seq_len else q_pos + 1
+  let min_k : UInt32 := if window > 0 && max_k > window then max_k - window else 0
+  (min_k, max_k)
+
+theorem causalWindowKernelBound (seq_len sq_total sq window : UInt32)
+    (hmax_seq : seq_len.toNat ≤ maxI32)
+    (hsq_le : sq_total ≤ seq_len) (hsq_lt : sq < sq_total) :
+    let (min_k, max_k) := kernelCausalRange seq_len sq_total sq window
+    max_k.toNat = (seq_len.toNat - sq_total.toNat) + sq.toNat + 1 ∧
+    min_k.toNat < max_k.toNat ∧
+    max_k.toNat ≤ seq_len.toNat ∧
+    (window.toNat > 0 → max_k.toNat - min_k.toNat ≤ window.toNat) := by
+  have hsq_le' : sq_total.toNat ≤ seq_len.toNat := hsq_le
+  have hsq_lt' : sq.toNat < sq_total.toNat := hsq_lt
+  have hmax_val : seq_len.toNat ≤ 2147483647 := hmax_seq
+  have hsub : (seq_len - sq_total).toNat = seq_len.toNat - sq_total.toNat :=
+    UInt32.toNat_sub_of_le seq_len sq_total hsq_le
+  have hq_nat_lt : (seq_len.toNat - sq_total.toNat) + sq.toNat < seq_len.toNat := by omega
+  have hq_pos : ((seq_len - sq_total) + sq).toNat = (seq_len.toNat - sq_total.toNat) + sq.toNat := by
+    rw [UInt32.toNat_add, hsub, Nat.mod_eq_of_lt (by omega)]
+  have hq1 : ((seq_len - sq_total) + sq + 1).toNat = (seq_len.toNat - sq_total.toNat) + sq.toNat + 1 := by
+    rw [UInt32.toNat_add, hq_pos]
+    have h1 : (1 : UInt32).toNat = 1 := rfl
+    rw [h1, Nat.mod_eq_of_lt (by omega)]
+  have hnot_lt : ¬ (seq_len < (seq_len - sq_total) + sq + 1) := by
+    intro hlt
+    have hlt' : seq_len.toNat < ((seq_len - sq_total) + sq + 1).toNat := hlt
+    omega
+  dsimp only [kernelCausalRange]
+  rw [if_neg hnot_lt]
+  split
+  · rename_i hwin
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hwin
+    have hw_pos : 0 < window.toNat := hwin.1
+    have hw_lt : window.toNat < ((seq_len - sq_total) + sq + 1).toNat := hwin.2
+    have hw_le : window ≤ (seq_len - sq_total) + sq + 1 := Nat.le_of_lt hw_lt
+    have hmin : (((seq_len - sq_total) + sq + 1) - window).toNat =
+        ((seq_len - sq_total) + sq + 1).toNat - window.toNat :=
+      UInt32.toNat_sub_of_le _ _ hw_le
+    refine ⟨hq1, ?_, ?_, ?_⟩ <;> omega
+  · rename_i hwin
+    have h0 : (0 : UInt32).toNat = 0 := rfl
+    refine ⟨hq1, ?_, ?_, ?_⟩
+    · omega
+    · omega
+    · intro hw_pos
+      have hnot_gt : ¬ (((seq_len - sq_total) + sq + 1).toNat > window.toNat) := by
+        intro hgt
+        apply hwin
+        simp only [Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨hw_pos, hgt⟩
+      omega
+
 end QuicksilverProofs.Layout
