@@ -1035,10 +1035,16 @@ pub fn formatSummary(
             medium,
         });
     }
-    return std.fmt.bufPrint(buf, "qpk scan: {d} files ({d} bytes) -> 0 HIGH, {d} MED findings (no known pattern; heuristic scan, not a security verdict)", .{
+    if (medium > 0) {
+        return std.fmt.bufPrint(buf, "qpk scan: {d} files ({d} bytes) -> 0 HIGH, {d} MED findings (no HIGH known pattern; heuristic scan, not a security verdict)", .{
+            files,
+            bytes,
+            medium,
+        });
+    }
+    return std.fmt.bufPrint(buf, "qpk scan: {d} files ({d} bytes) -> 0 HIGH, 0 MED findings (no known pattern; heuristic scan, not a security verdict)", .{
         files,
         bytes,
-        medium,
     });
 }
 
@@ -1079,9 +1085,12 @@ test "quickpack.scanner: native binaries are always flagged, 64-bit Fat Mach-O, 
 
     // Scan summary never calls a zero-finding run clean.
     var sbuf: [256]u8 = undefined;
-    const ok_sum = try formatSummary(&sbuf, 4, 10, 0, 1, false);
+    const ok_sum = try formatSummary(&sbuf, 4, 10, 0, 0, false);
     try std.testing.expect(std.mem.indexOf(u8, ok_sum, "no known pattern") != null);
     try std.testing.expect(std.mem.indexOf(u8, ok_sum, "clean") == null);
+    const med_sum = try formatSummary(&sbuf, 4, 10, 0, 1, false);
+    try std.testing.expect(std.mem.indexOf(u8, med_sum, "no HIGH known pattern") != null);
+    try std.testing.expect(std.mem.indexOf(u8, med_sum, "clean") == null);
     const err_sum = try formatSummary(&sbuf, 4, 10, 0, 0, true);
     try std.testing.expect(std.mem.indexOf(u8, err_sum, "INCOMPLETE") != null);
     try std.testing.expect(std.mem.indexOf(u8, err_sum, "clean") == null);
