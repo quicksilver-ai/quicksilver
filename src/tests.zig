@@ -1357,3 +1357,162 @@ test "native llm: view, slice and structured preflight errors" {
     try std.testing.expectEqual(llm.PreflightReason.shape_exceeds_limit, sh_err.reason);
     try std.testing.expectEqual(@as(?usize, 1), llm.firstUnsupported(.cuda, .fast_lossless, &.{ .{ .op = .rms_norm, .dtype = .float32 }, .{ .op = .linear } }));
 }
+
+test "kernel_groups: KernelRegistry per-device variants, fused overrides, spill veto, preflight, and startup log" {
+    const kg = qs.kernel_groups;
+    const allocator = std.testing.allocator;
+
+    // 1. Load-time LaunchTable parsing (generalizes RTX 3090 tuning formula without hot-path getenv).
+    const lt = try kg.LaunchTable.parse("128:32,512:64,2048:128,max:256", 32, 256);
+    try std.testing.expectEqual(@as(u32, 32), lt.threadsForWidth(1));
+    try std.testing.expectEqual(@as(u32, 32), lt.threadsForWidth(128));
+    try std.testing.expectEqual(@as(u32, 64), lt.threadsForWidth(129));
+    try std.testing.expectEqual(@as(u32, 128), lt.threadsForWidth(2048));
+    try std.testing.expectEqual(@as(u32, 256), lt.threadsForWidth(4096));
+    try std.testing.expectError(qs.Error.InvalidShape, kg.LaunchTable.parse("128:33,max:256", 32, 256));
+    try std.testing.expectError(qs.Error.InvalidShape, kg.LaunchTable.parse("128:32", 32, 256));
+
+    // 2. Register generic, tuned per-device, and third-party fused overrides identically.
+    var reg = kg.KernelRegistry.init(allocator);
+    defer reg.deinit();
+
+    const dummy_fn: *const anyopaque = @ptrFromInt(0x4000);
+    const rms_steps = [_]kg.FusedStepRef{
+        .{ .op_id = "qs.norm.rms_norm", .contract_major = 1 },
+        .{ .op_id = "qs.matmul.linear", .contract_major = 1 },
+    };
+
+    try reg.register(.{
+        .op_id = "qs.norm.rms_norm",
+        .contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .variant_id = "metal-generic-tg256",
+        .source_group = "quickgroup-norms@0.1.0",
+        .priority = kg.PRIORITY_GENERIC,
+        .bundle = .{ .fn_name_z = "qs_rms_norm_bf16", .msl_source = "kernel void qs_rms_norm_bf16() {}" },
+    });
+    try reg.register(.{
+        .op_id = "qs.norm.rms_norm",
+        .contract = .{ .major = 1, .minor = 1 },
+        .backend = .metal,
+        .variant_id = "metal-apple10-simd32",
+        .source_group = "quickgroup-norms@0.1.0",
+        .device_match = .{ .vendor = "apple", .gpu_family = "apple10*", .required_features = &.{"metal4"} },
+        .priority = kg.PRIORITY_TUNED,
+        .bundle = .{ .fn_name_z = "qs_rms_norm_bf16", .msl_source = "kernel void qs_rms_norm_bf16() {}" },
+    });
+    // Spilling fused override must be vetoed by ResourceGate (max_spill_bytes = 0).
+    try reg.register(.{
+        .op_id = "qs.fused.rms_linear",
+        .contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .variant_id = "apple10-nax-spilling",
+        .source_group = "experimental-fuser@0.1.0",
+        .device_match = .{ .vendor = "apple", .gpu_family = "apple10*", .required_features = &.{ "metal4", "nax_bf16" } },
+        .priority = kg.PRIORITY_FUSED_OVERRIDE + 50,
+        .replaces = .{ .steps = &rms_steps, .intermediate_rounding = .preserved_exact },
+        .resources = .{ .registers_per_thread = 128, .spill_bytes = 64, .occupancy_pct = 25 },
+        .invoke = dummy_fn,
+    });
+    // Clean non-spilling third-party fused library wins.
+    try reg.register(.{
+        .op_id = "qs.fused.rms_linear",
+        .contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .variant_id = "apple10-nax-64x64",
+        .source_group = "turbonax@0.2.0",
+        .device_match = .{ .vendor = "apple", .gpu_family = "apple10*", .required_features = &.{ "metal4", "nax_bf16" } },
+        .priority = kg.PRIORITY_FUSED_OVERRIDE,
+        .replaces = .{ .steps = &rms_steps, .intermediate_rounding = .preserved_exact },
+        .resources = .{ .registers_per_thread = 64, .spill_bytes = 0, .occupancy_pct = 75 },
+        .invoke = dummy_fn,
+    });
+    // Duplicate registration fails loudly.
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.register(.{
+        .op_id = "qs.norm.rms_norm",
+        .contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .variant_id = "metal-generic-tg256",
+        .source_group = "quickgroup-norms@0.1.0",
+        .invoke = dummy_fn,
+    }));
+
+    const apple10: kg.DeviceTarget = .{
+        .backend = .metal,
+        .vendor = "apple",
+        .chip = "Apple10-80c",
+        .gpu_family = "apple10",
+        .wave_size = 32,
+        .shared_mem_kb = 32,
+        .features = &.{ "metal4", "nax_bf16" },
+        .recipe_name = "apple10-zero-mlx",
+    };
+
+    const reqs = [_]kg.OpRequirement{
+        .{ .op_id = "qs.norm.rms_norm", .contract = .{ .major = 1, .minor = 0 }, .required = true },
+        .{ .op_id = "qs.fused.rms_linear", .contract = .{ .major = 1, .minor = 0 }, .required = false, .resource_gate = .{ .max_spill_bytes = 0, .min_occupancy_pct = 50 } },
+    };
+
+    var diag: kg.ResolveDiagnostic = undefined;
+    var table = try reg.resolve(allocator, apple10, &.{}, &reqs, &diag);
+    defer table.deinit();
+
+    const rms = table.get(0).?;
+    try std.testing.expectEqualStrings("metal-apple10-simd32", rms.impl.variant_id);
+    const fused = table.get(1).?;
+    try std.testing.expectEqualStrings("turbonax@0.2.0", fused.impl.source_group);
+    try std.testing.expectEqualStrings("apple10-nax-64x64", fused.impl.variant_id);
+
+    // Startup log includes both resolved ops and the replaced sequence.
+    var log_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer log_buf.deinit();
+    try table.formatStartupLog(&log_buf.writer);
+    try std.testing.expect(std.mem.indexOf(u8, log_buf.written(), "qs.norm.rms_norm@1.1 -> quickgroup-norms@0.1.0 variant=metal-apple10-simd32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_buf.written(), "turbonax@0.2.0 variant=apple10-nax-64x64 (overrides [qs.norm.rms_norm@1, qs.matmul.linear@1])") != null);
+
+    // 3. Missing backend fails loudly at preflight (never silent fallback).
+    const rdna4: kg.DeviceTarget = .{ .backend = .rdna4_hsa, .vendor = "amd", .gpu_family = "gfx1201", .wave_size = 32 };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, rdna4, &.{}, &reqs, &diag));
+    try std.testing.expectEqual(kg.ResolveFailureKind.missing_backend_impl, diag.kind);
+    try std.testing.expectEqualStrings("qs.norm.rms_norm", diag.op_id);
+
+    // 4. Ambiguous tie fails loudly unless broken by RecipeOverride pin.
+    try reg.register(.{
+        .op_id = "qs.elem.add",
+        .backend = .cuda,
+        .variant_id = "cuda-generic",
+        .source_group = "group-a@0.1.0",
+        .priority = kg.PRIORITY_GENERIC,
+        .invoke = dummy_fn,
+    });
+    try reg.register(.{
+        .op_id = "qs.elem.add",
+        .backend = .cuda,
+        .variant_id = "cuda-generic-alt",
+        .source_group = "group-b@0.1.0",
+        .priority = kg.PRIORITY_GENERIC,
+        .invoke = dummy_fn,
+    });
+    const cuda_dev: kg.DeviceTarget = .{ .backend = .cuda, .vendor = "nvidia", .gpu_family = "sm86", .wave_size = 32 };
+    const add_req = [_]kg.OpRequirement{.{ .op_id = "qs.elem.add", .required = true }};
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, cuda_dev, &.{}, &add_req, &diag));
+    try std.testing.expectEqual(kg.ResolveFailureKind.ambiguous_tie, diag.kind);
+
+    const pin = [_]kg.RecipeOverride{.{ .op_id = "qs.elem.add", .pinned_group = "group-b@0.1.0" }};
+    var pinned_table = try reg.resolve(allocator, cuda_dev, &pin, &add_req, &diag);
+    defer pinned_table.deinit();
+    try std.testing.expectEqualStrings("group-b@0.1.0", pinned_table.get(0).?.impl.source_group);
+    try std.testing.expect(pinned_table.get(0).?.recipe_pinned);
+
+    // 5. Empty bundle artifact fails preflight loudly.
+    try reg.register(.{
+        .op_id = "qs.bad.empty",
+        .backend = .cuda,
+        .variant_id = "cuda-empty",
+        .source_group = "broken@0.1.0",
+        .bundle = .{ .fn_name_z = "k_empty", .cuda_source = "" },
+    });
+    const bad_req = [_]kg.OpRequirement{.{ .op_id = "qs.bad.empty", .required = true }};
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, reg.resolve(allocator, cuda_dev, &.{}, &bad_req, &diag));
+    try std.testing.expectEqual(kg.ResolveFailureKind.preflight_failed, diag.kind);
+}
