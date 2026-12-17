@@ -101,32 +101,44 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    // 4. Audit the built shared library's actual exported symbol table via POSIX `nm -gP`.
+    // 4. Audit the built shared library's actual exported symbol table via POSIX `nm`.
+    // On Linux ELF, `-D` inspects `.dynsym` (the actual exported shared-library ABI table);
+    // on macOS Mach-O, `nm -gP` inspects the global export table directly.
+    const nm_argv: []const []const u8 = if (builtin.os.tag == .linux)
+        &.{ "nm", "-D", "-gP", lib_path }
+    else
+        &.{ "nm", "-gP", lib_path };
     const nm_res = std.process.run(gpa, io, .{
-        .argv = &.{ "nm", "-gP", lib_path },
+        .argv = nm_argv,
         .stdout_limit = .limited(8 * 1024 * 1024),
         .stderr_limit = .limited(1 * 1024 * 1024),
     }) catch |err| {
-        std.debug.print("cabi-audit FAIL: unable to run nm -gP on {s}: {s}\n", .{ lib_path, @errorName(err) });
+        std.debug.print("cabi-audit FAIL: unable to run nm on {s}: {s}\n", .{ lib_path, @errorName(err) });
         std.process.exit(1);
     };
     defer gpa.free(nm_res.stdout);
     defer gpa.free(nm_res.stderr);
     switch (nm_res.term) {
         .exited => |code| if (code != 0) {
-            std.debug.print("cabi-audit FAIL: nm -gP exited {d} on {s}: {s}\n", .{ code, lib_path, nm_res.stderr });
+            std.debug.print("cabi-audit FAIL: nm exited {d} on {s}: {s}\n", .{ code, lib_path, nm_res.stderr });
             std.process.exit(1);
         },
         else => {
-            std.debug.print("cabi-audit FAIL: nm -gP terminated abnormally on {s}\n", .{lib_path});
+            std.debug.print("cabi-audit FAIL: nm terminated abnormally on {s}\n", .{lib_path});
             std.process.exit(1);
         },
     }
+    var offending: []const u8 = "";
     _ = cabi_error.auditNmPortableOutput(gpa, nm_res.stdout, .{
         .strip_leading_underscore = (builtin.os.tag == .macos),
         .expected_exports = &qd.c_abi.exported_symbols,
+        .out_offending_symbol = &offending,
     }) catch |err| {
-        std.debug.print("cabi-audit FAIL ({s}): artifact symbol table mismatch ({s})\n", .{ lib_path, @errorName(err) });
+        std.debug.print("cabi-audit FAIL ({s}): artifact symbol table mismatch ({s}: '{s}')\n", .{
+            lib_path,
+            @errorName(err),
+            offending,
+        });
         std.process.exit(1);
     };
 }

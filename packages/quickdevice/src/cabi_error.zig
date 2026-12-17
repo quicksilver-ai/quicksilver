@@ -291,8 +291,11 @@ pub const NmAuditConfig = struct {
     /// Exact set of exported C function symbols expected in the built shared library.
     expected_exports: []const []const u8,
     /// Optional extra defined text symbols allowed in the artifact (for example ELF CRT
-    /// `_init`/`_fini` are always ignored; `ext` may list `qs_mlx_*` helpers if separate).
+    /// `_init`/`_fini` and weak `__ubsan_*` runtime handlers are always ignored; `ext` may
+    /// list `qs_mlx_*` helpers if separate).
     allowed_extra_symbols: []const []const u8 = &.{},
+    /// Optional diagnostic output filled with the offending unexpected or missing symbol name.
+    out_offending_symbol: ?*[]const u8 = null,
 };
 
 const Tok = struct {
@@ -747,17 +750,27 @@ pub fn auditNmPortableOutput(
         else
             sym_raw;
 
+        // Ignore Zig's bundled weak ubsan_rt handlers emitted into Debug ELF shared libraries
+        // (strong `T` symbols and any non-ubsan weak `W` symbols remain strictly audited).
+        if (sym_type[0] == 'W' and std.mem.startsWith(u8, sym, "__ubsan_")) continue;
+
         if (indexInList(config.allowed_extra_symbols, sym) != null) continue;
 
-        const idx = indexInList(config.expected_exports, sym) orelse return error.UnexpectedArtifactSymbol;
+        const idx = indexInList(config.expected_exports, sym) orelse {
+            if (config.out_offending_symbol) |out| out.* = sym;
+            return error.UnexpectedArtifactSymbol;
+        };
         if (!seen[idx]) {
             seen[idx] = true;
             matched_count += 1;
         }
     }
 
-    for (seen) |was_seen| {
-        if (!was_seen) return error.MissingArtifactSymbol;
+    for (seen, 0..) |was_seen, idx| {
+        if (!was_seen) {
+            if (config.out_offending_symbol) |out| out.* = config.expected_exports[idx];
+            return error.MissingArtifactSymbol;
+        }
     }
     return matched_count;
 }
@@ -1266,6 +1279,8 @@ test "cabi_error: auditNonExportModule, auditHeaderDeclarations, and auditNmPort
     const elf_nm =
         \\_init T 0 0
         \\_fini T 0 0
+        \\__ubsan_handle_add_overflow W 33630 1e4
+        \\__ubsan_handle_type_mismatch_v1 W 1daca0 357
         \\qs_demo_last_error T 100 0
         \\qs_demo_open T 200 0
         \\extra_helper T 300 0
@@ -1274,6 +1289,28 @@ test "cabi_error: auditNonExportModule, auditHeaderDeclarations, and auditNmPort
         .strip_leading_underscore = false,
         .expected_exports = &expected,
         .allowed_extra_symbols = &.{"extra_helper"},
+    }));
+
+    // Non-ubsan weak symbol and strong __ubsan_ symbol both still fail closed.
+    var offending: []const u8 = "";
+    try std.testing.expectError(error.UnexpectedArtifactSymbol, auditNmPortableOutput(a,
+        \\qs_demo_last_error T 100 0
+        \\qs_demo_open T 200 0
+        \\qs_device_weak_bypass W 300 0
+    , .{
+        .strip_leading_underscore = false,
+        .expected_exports = &expected,
+        .out_offending_symbol = &offending,
+    }));
+    try std.testing.expectEqualStrings("qs_device_weak_bypass", offending);
+
+    try std.testing.expectError(error.UnexpectedArtifactSymbol, auditNmPortableOutput(a,
+        \\qs_demo_last_error T 100 0
+        \\qs_demo_open T 200 0
+        \\__ubsan_spoofed T 300 0
+    , .{
+        .strip_leading_underscore = false,
+        .expected_exports = &expected,
     }));
 
     // Unlisted symbol exported from another module (e.g. probe.zig or C/ObjC) fails closed.
