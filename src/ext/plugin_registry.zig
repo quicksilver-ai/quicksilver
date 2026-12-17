@@ -7,7 +7,7 @@
 //!      or directory scan via `QUICKSILVER_PLUGIN_PATH`).
 //!
 //! Safety & concurrency invariants:
-//! - Versioned C ABI (`QS_PLUGIN_ABI_VERSION = 1`): plugins export `qs_plugin_init(host, out_info)`
+//! - Versioned C ABI (`QS_PLUGIN_ABI_VERSION = 2`): plugins export `qs_plugin_init(host, out_info)`
 //!   and optional `qs_plugin_shutdown()`. They receive a `QsHostApi` function table so they never
 //!   need circular linkage against `libquicksilver`.
 //! - Re-entrant & deadlock-free locking: `self.mu` is NEVER held across user/plugin callbacks
@@ -34,7 +34,7 @@ const kernel_groups = @import("../kernel_groups/registry.zig");
 const Allocator = std.mem.Allocator;
 const Error = types.Error;
 
-pub const QS_PLUGIN_ABI_VERSION: u32 = 1;
+pub const QS_PLUGIN_ABI_VERSION: u32 = 2;
 
 /// Bitmask constants matching `QsBackendKind` (`1 << @intFromEnum(BackendKind)`).
 pub const QS_BACKEND_MASK_METAL: u32 = 1 << @intFromEnum(backend.BackendKind.metal);
@@ -200,13 +200,13 @@ pub const QsKernelMeta = extern struct {
     contract_major: u16 = 1,
     contract_minor: u16 = 0,
     priority: i32 = kernel_groups.PRIORITY_GENERIC,
-    /// Explicit bitmask of `QS_MATH_MODE_*`; 0 derives from `QS_OP_FLAG_DETERMINISTIC`.
+    /// Explicit bitmask of `QS_MATH_MODE_*`; 0 allows only fast/relaxed (NEVER auto-grants precise, R14).
     math_modes_mask: u8 = 0,
-    /// `0` = `preserved_exact`, `1` = `elided_fp32`.
+    /// `0` = undeclared (fail-closed, R18), `1` = `preserved_exact`, `2` = `elided_fp32`.
     intermediate_rounding: u8 = 0,
     /// Non-zero marks an existing hand-tuned incumbent protected by #223's replace-only-after-A/B rule.
     is_incumbent: u8 = 0,
-    /// Optional explicit built math mode (`0` = unset, `1` = fast, `2` = precise, `3` = relaxed).
+    /// Explicit built math mode (`0` = unset, `1` = fast, `2` = precise, `3` = relaxed).
     built_math_mode: u8 = 0,
     source_group: ?[*:0]const u8 = null,
     variant_id: ?[*:0]const u8 = null,
@@ -220,9 +220,15 @@ pub const QsKernelMeta = extern struct {
     replaces_steps: ?[*]const QsFusedStepDesc = null,
     num_replaces_steps: usize = 0,
     registers_per_thread: u16 = 0,
-    occupancy_pct: u8 = 100,
-    _pad0: u8 = 0,
-    spill_bytes: u32 = 0,
+    /// Fail-closed R15: 0 = unknown/undeclared (vetoed by ResourceGate); set with `resources_derived = 1`.
+    occupancy_pct: u8 = 0,
+    /// Non-zero only when `spill_bytes` and `occupancy_pct` come from compiler stats (R15).
+    resources_derived: u8 = 0,
+    /// Fail-closed R15: `maxInt(u32)` = unknown when `resources_derived == 0`.
+    spill_bytes: u32 = std.math.maxInt(u32),
+    /// Non-zero only when `intermediate_rounding` is derived from verified IR (R18).
+    rounding_derived: u8 = 0,
+    _pad1: [3]u8 = @splat(0),
 };
 
 /// C-ABI tensor descriptor passed across plugin boundaries (zero heap allocation).
@@ -289,7 +295,8 @@ pub const QsOpDesc = extern struct {
     min_inputs: u32 = 0,
     max_inputs: u32 = 31,
     num_outputs: u32 = 1,
-    flags: u32 = QS_OP_FLAG_DETERMINISTIC | QS_OP_FLAG_REPLAYABLE,
+    /// Fail-closed default (R14): `QS_OP_FLAG_DETERMINISTIC` is NEVER assumed by default.
+    flags: u32 = 0,
     name: ?[*:0]const u8 = null,
     userdata: ?*anyopaque = null,
     invoke: ?QsOpInvokeFn = null,
@@ -568,9 +575,10 @@ pub const PluginRegistry = struct {
         if (meta.num_required_features > 0 and meta.required_features == null) return Error.InvalidShape;
         if (meta.num_replaces_steps > 0 and meta.replaces_steps == null) return Error.InvalidShape;
 
-        const rounding: kernel_groups.IntermediateRounding = switch (meta.intermediate_rounding) {
-            0 => .preserved_exact,
-            1 => .elided_fp32,
+        const rounding: ?kernel_groups.IntermediateRounding = switch (meta.intermediate_rounding) {
+            0 => null,
+            1 => .preserved_exact,
+            2 => .elided_fp32,
             else => return Error.InvalidShape,
         };
         const built_mm: ?types.MathMode = switch (meta.built_math_mode) {
@@ -599,13 +607,14 @@ pub const PluginRegistry = struct {
 
         const allow_override = (desc.flags & QS_OP_FLAG_ALLOW_OVERRIDE) != 0;
         const is_det = (desc.flags & QS_OP_FLAG_DETERMINISTIC) != 0;
+        // R14: self-asserted `QS_OP_FLAG_DETERMINISTIC` NEVER grants `.precise` by itself.
         const math_modes: kernel_groups.MathModeMask = if (meta.math_modes_mask != 0) .{
             .fast = (meta.math_modes_mask & QS_MATH_MODE_FAST) != 0,
             .precise = (meta.math_modes_mask & QS_MATH_MODE_PRECISE) != 0,
             .relaxed = (meta.math_modes_mask & QS_MATH_MODE_RELAXED) != 0,
         } else .{
             .fast = true,
-            .precise = is_det,
+            .precise = false,
             .relaxed = true,
         };
 
@@ -659,14 +668,17 @@ pub const PluginRegistry = struct {
                     .replaces = if (meta.num_replaces_steps > 0) .{
                         .steps = step_buf[0..meta.num_replaces_steps],
                         .intermediate_rounding = rounding,
+                        .rounding_provenance = if (meta.rounding_derived != 0) .derived else .declared,
                     } else null,
                     .resources = .{
-                        .registers_per_thread = meta.registers_per_thread,
-                        .spill_bytes = meta.spill_bytes,
-                        .occupancy_pct = meta.occupancy_pct,
+                        .registers_per_thread = if (meta.resources_derived != 0) meta.registers_per_thread else null,
+                        .spill_bytes = if (meta.resources_derived != 0) meta.spill_bytes else null,
+                        .occupancy_pct = if (meta.resources_derived != 0) meta.occupancy_pct else null,
+                        .provenance = if (meta.resources_derived != 0) .derived else .declared,
                     },
                     .built_math_mode = built_mm,
                     .supported_math_modes = math_modes,
+                    .determinism_provenance = .declared,
                     .invoke = @ptrCast(invoke_fn),
                     .userdata = desc.userdata,
                     .owner_handle = tls_loading_handle,
