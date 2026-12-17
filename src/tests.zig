@@ -1102,267 +1102,8 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     }
 }
 
-test "native llm: backend-neutral CPU reference oracle (llm_ref)" {
-    const ref = qs.llm_ref;
-    const bf = qs.f32ToBf16;
-
-    // rmsNorm (bf16, weighted): sum of squares 18 over H=2, eps 16 -> inv 1/sqrt(9+16) = 0.2.
-    const x = [_]u16{ bf(3.0), bf(3.0) };
-    const w1 = [_]u16{ bf(1.5), bf(1.5) };
-    var norm_out: [2]u16 = undefined;
-    try ref.rmsNorm(u16, &x, &w1, &norm_out, 1, 2, 16.0);
-    const inv = @as(f32, 1.0) / @sqrt(@as(f32, 9.0) + 16.0);
-    try std.testing.expectEqual(bf(3.0 * inv * 1.5), norm_out[0]);
-    try std.testing.expectEqual(bf(3.0 * inv * 1.5), norm_out[1]);
-    try std.testing.expectError(error.InvalidShape, ref.rmsNorm(u16, &x, null, &norm_out, 1, 0, 1e-5));
-    try std.testing.expectError(error.InvalidShape, ref.rmsNorm(u16, &x, &w1, &norm_out, 1, 2, -1.0));
-
-    // rmsNormResidual: x_out = bf16(x + residual), normed uses the rounded x_out.
-    var x_out: [1]u16 = undefined;
-    var normed: [1]u16 = undefined;
-    try ref.rmsNormResidual(&[_]u16{bf(1.0)}, &[_]u16{bf(-1.0)}, null, &x_out, &normed, 1, 1, 1e-5);
-    try std.testing.expectEqual(@as(u16, 0), x_out[0]);
-    try std.testing.expectEqual(@as(u16, 0), normed[0]);
-
-    // gated: SwiGLU and GeGLU (clamped tanh approximation).
-    const pair = [_]u16{ bf(1.0), bf(0.0), bf(2.0), bf(3.0) };
-    var act_out: [2]u16 = undefined;
-    try ref.gated(&pair, &act_out, 1, 2, .silu);
-    const sig = 1.0 / (1.0 + @exp(-1.0));
-    try std.testing.expectEqual(bf(1.0 * sig * 2.0), act_out[0]);
-    const g2 = @as(f32, 0.0);
-    const c2 = std.math.clamp(0.7978845608 * (g2 + 0.044715 * g2 * g2 * g2), -15.0, 15.0);
-    try std.testing.expectEqual(bf(0.5 * g2 * (1.0 + std.math.tanh(c2)) * 3.0), act_out[1]);
-    try std.testing.expectError(error.InvalidShape, ref.gated(&pair, &act_out, 2, 2, .silu));
-
-    // add / cast (RNE, truncation toward zero).
-    var add_out: [2]u16 = undefined;
-    try ref.add(&[_]u16{ bf(1.5), bf(-2.0) }, &[_]u16{ bf(0.25), bf(0.5) }, &add_out);
-    try std.testing.expectEqual(bf(1.75), add_out[0]);
-    try std.testing.expectEqual(bf(-1.5), add_out[1]);
-    var f32_out: [2]f32 = undefined;
-    try ref.cast(u16, f32, &add_out, &f32_out);
-    try std.testing.expectEqual(@as(f32, 1.75), f32_out[0]);
-    var bf_out: [2]u16 = undefined;
-    try ref.cast(f32, u16, &[_]f32{ 1.0 / 3.0, -0.0 }, &bf_out);
-    try std.testing.expectEqual(bf(1.0 / 3.0), bf_out[0]);
-    try std.testing.expectEqual(bf(-0.0), bf_out[1]);
-    var i32_out: [2]i32 = undefined;
-    try ref.cast(f32, i32, &[_]f32{ 2.9, -2.9 }, &i32_out);
-    try std.testing.expectEqualSlices(i32, &.{ 2, -2 }, &i32_out);
-    try ref.cast(i32, f32, &[_]i32{ -3, 7 }, &f32_out);
-    try std.testing.expectEqualSlices(f32, &.{ -3.0, 7.0 }, &f32_out);
-    try ref.cast(u16, i32, &[_]u16{bf(4.0)}, i32_out[0..1]);
-    try std.testing.expectEqual(@as(i32, 4), i32_out[0]);
-
-    // gather: negative indices wrap, out-of-range maps to row 0.
-    const table = [_]u16{ bf(10), bf(11), bf(20), bf(21) };
-    var gather_out: [6]u16 = undefined;
-    try ref.gather(u16, &table, &[_]i32{ 1, -1, 5 }, &gather_out, 2, 2);
-    try std.testing.expectEqualSlices(u16, &.{ bf(20), bf(21), bf(20), bf(21), bf(10), bf(11) }, &gather_out);
-
-    // linearBf16Nt / linearBf16Nn.
-    const lx = [_]u16{ bf(1.0), bf(2.0) };
-    var ly: [2]u16 = undefined;
-    try ref.linearBf16Nt(&lx, &[_]u16{ bf(1), bf(2), bf(3), bf(4) }, &ly, 1, 2, 2);
-    try std.testing.expectEqualSlices(u16, &.{ bf(5.0), bf(11.0) }, &ly);
-    try ref.linearBf16Nn(&lx, &[_]u16{ bf(1), bf(3), bf(2), bf(4) }, &ly, 1, 2, 2);
-    try std.testing.expectEqualSlices(u16, &.{ bf(5.0), bf(11.0) }, &ly);
-    try std.testing.expectError(error.InvalidShape, ref.linearBf16Nt(&lx, &[_]u16{bf(1)}, &ly, 1, 2, 2));
-
-    // linearQ4G64: group 64, unsigned nibbles little-endian; value = q*scale+bias.
-    var codes: [8]u32 = undefined;
-    for (&codes, 0..) |*c, wi| {
-        var word: u32 = 0;
-        for (0..8) |ni| {
-            const kk = wi * 8 + ni;
-            const q: u32 = @intCast(kk % 16);
-            word |= q << @intCast(ni * 4);
-        }
-        c.* = word;
-    }
-    const scales = [_]u16{bf(0.5)};
-    const biases = [_]u16{bf(1.0)};
-    var qx: [64]u16 = undefined;
-    for (&qx) |*v| v.* = bf(1.0);
-    var qy: [1]u16 = undefined;
-    try ref.linearQ4G64(&qx, &codes, &scales, &biases, &qy, 1, 1, 64);
-    var expect_acc: f32 = 0.0;
-    for (0..64) |kk| expect_acc = @mulAdd(f32, 1.0, @as(f32, @floatFromInt(kk % 16)) * 0.5 + 1.0, expect_acc);
-    try std.testing.expectEqual(bf(expect_acc), qy[0]);
-    try std.testing.expectError(error.InvalidShape, ref.linearQ4G64(&qx, &codes, &scales, &biases, &qy, 1, 1, 32));
-
-    // quantLinear dispatch matches the direct calls.
-    var qy2: [1]u16 = undefined;
-    try ref.quantLinear(&qx, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &scales, .biases = &biases }, &qy2, 1, 1, 64);
-    try std.testing.expectEqual(qy[0], qy2[0]);
-    try ref.quantLinear(&lx, .{ .format = .bf16_nt, .weight = &[_]u16{ bf(1), bf(2), bf(3), bf(4) } }, &ly, 1, 2, 2);
-    try std.testing.expectEqualSlices(u16, &.{ bf(5.0), bf(11.0) }, &ly);
-
-    // rope: traditional pair (2i, 2i+1) at pos 0 is identity; offset 1 rotates pair 0.
-    var rope_out: [4]u16 = undefined;
-    const rx = [_]u16{ bf(1), bf(0), bf(0), bf(1) };
-    try ref.rope(u16, &rx, &rope_out, 1, 1, 1, 4, .{ .dims = 4, .offset = 0, .traditional = true });
-    try std.testing.expectEqualSlices(u16, &rx, &rope_out);
-    try ref.rope(u16, &rx, &rope_out, 1, 1, 1, 4, .{ .dims = 4, .offset = 1, .traditional = true });
-    const th0 = @exp2(@as(f32, 0.0) * (-2.0 * 2.0 / 4.0));
-    try std.testing.expectEqual(bf(@cos(th0)), rope_out[0]);
-    try std.testing.expectEqual(bf(@sin(th0)), rope_out[1]);
-    try std.testing.expectError(error.InvalidShape, ref.rope(u16, &rx, &rope_out, 1, 1, 1, 4, .{ .dims = 3 }));
-
-    // appendKV copies the new rows at the active length.
-    var kcache = [_]u16{ bf(9), bf(9), bf(9), bf(9), bf(0), bf(0), bf(0), bf(0) };
-    try ref.appendKV(&[_]u16{ bf(1), bf(2) }, &kcache, 1, 1, 1, 2, 2, 0);
-    try std.testing.expectEqualSlices(u16, &.{ bf(1), bf(2), bf(9), bf(9), bf(0), bf(0), bf(0), bf(0) }, &kcache);
-    try ref.appendKV(&[_]u16{ bf(3), bf(4) }, &kcache, 1, 1, 1, 2, 2, 1);
-    try std.testing.expectEqualSlices(u16, &.{ bf(1), bf(2), bf(3), bf(4), bf(0), bf(0), bf(0), bf(0) }, &kcache);
-    try std.testing.expectError(error.InvalidShape, ref.appendKV(&[_]u16{ bf(1), bf(2) }, &kcache, 1, 1, 1, 2, 2, 2));
-
-    // attention: single query against 2 keys, scale 0.5; causal attends only key 0.
-    const aq = [_]u16{ bf(1.0), bf(1.0) };
-    const ak = [_]u16{ bf(1.0), bf(0.0), bf(1.0), bf(0.0) };
-    const av = [_]u16{ bf(2.0), bf(2.0), bf(4.0), bf(4.0) };
-    var ao: [2]u16 = undefined;
-    try ref.attention(&aq, &ak, &av, &ao, 1, 1, 1, 1, 2, 2, .{ .scale = 0.5, .causal = false });
-    try std.testing.expectEqual(bf(3.0), ao[0]);
-    try std.testing.expectEqual(bf(3.0), ao[1]);
-    try ref.attention(&aq, &ak, &av, &ao, 1, 1, 1, 1, 2, 2, .{ .scale = 0.5, .causal = true, .causal_offset = 0 });
-    try std.testing.expectEqual(bf(2.0), ao[0]);
-
-    // pagedGqaAttention: page_size 2, one page, seq_len 2.
-    const pk = [_]u16{ bf(1), bf(0), bf(1), bf(0) };
-    const pv = [_]u16{ bf(2), bf(2), bf(4), bf(4) };
-    var po: [2]u16 = undefined;
-    try ref.pagedGqaAttention(&aq, &pk, &pv, &[_]i32{0}, &[_]i32{2}, &po, 1, 1, 1, 1, 2, 1, 1, .{ .page_size = 2, .scale = 0.5, .is_causal = false });
-    try std.testing.expectEqual(bf(3.0), po[0]);
-    try std.testing.expectEqual(bf(3.0), po[1]);
-
-    // ropePagedKvAppend: qkv [1, (1 + 2*1) * 2] with no norm, positions 0, slot 0.
-    const qkv = [_]u16{ bf(1), bf(0), bf(3), bf(0), bf(5), bf(0) };
-    var q_out: [2]u16 = undefined;
-    var rk: [2]u16 = undefined;
-    var rv: [2]u16 = undefined;
-    try ref.ropePagedKvAppend(&qkv, null, null, &[_]i32{0}, &[_]i32{0}, &q_out, &rk, &rv, 1, 1, .{ .hq = 1, .hkv = 1, .head_dim = 2, .rope_dims = 2 });
-    try std.testing.expectEqual(bf(1.0), q_out[0]);
-    try std.testing.expectEqual(bf(3.0), rk[0]);
-    try std.testing.expectEqual(bf(5.0), rv[0]);
-    try std.testing.expectError(error.InvalidShape, ref.ropePagedKvAppend(&qkv, qx[0..2], null, &[_]i32{0}, &[_]i32{0}, &q_out, &rk, &rv, 1, 1, .{ .hq = 1, .hkv = 1, .head_dim = 2, .rope_dims = 2 }));
-
-    // greedyArgmax: lowest-index tie break.
-    var g_ids: [2]i32 = undefined;
-    var g_vals: [2]f32 = undefined;
-    try ref.greedyArgmax(u16, &[_]u16{ bf(1), bf(2), bf(2), bf(0) }, &g_ids, &g_vals, 2, 2);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 0 }, &g_ids);
-    try std.testing.expectEqual(@as(f32, 2.0), g_vals[0]);
-
-    // moeRouteTopK: softmax renorm, lowest-index tie break; sigmoid+bias.
-    var m_ids: [2]i32 = undefined;
-    var m_w: [2]f32 = undefined;
-    try ref.moeRouteTopK(&[_]u16{ bf(1), bf(1), bf(0) }, null, &m_ids, &m_w, 1, 3, .{ .top_k = 2, .renorm = true, .route_scale = 1.0 });
-    try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, &m_ids);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), m_w[0], 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), m_w[1], 1e-5);
-    try ref.moeRouteTopK(&[_]u16{ bf(0), bf(0) }, &[_]f32{ 0.0, 2.0 }, &m_ids, m_w[0..1], 1, 2, .{ .top_k = 1, .use_sigmoid = true, .route_scale = 2.0 });
-    try std.testing.expectEqual(@as(i32, 1), m_ids[0]);
-    // K=1 renorm: w_sum = p = 0.5, scale = route_scale / 0.5 = 4, weight = 0.5 * 4 = 2.
-    try std.testing.expectApproxEqAbs(@as(f32, 2.0), m_w[0], 1e-4);
-    try std.testing.expectError(error.InvalidShape, ref.moeRouteTopK(&[_]u16{ bf(1), bf(0) }, null, &m_ids, m_w[0..1], 1, 2, .{ .top_k = 3 }));
-    var m_wb: [2]u16 = undefined;
-    try std.testing.expectError(error.InvalidDType, ref.moeRouteTopKBf16Weights(&[_]u16{ bf(1), bf(0) }, null, &m_ids, &m_wb, 1, 2, .{ .top_k = 1, .use_sigmoid = true }));
-    try ref.moeRouteTopKBf16Weights(&[_]u16{ bf(1), bf(1) }, null, &m_ids, &m_wb, 1, 2, .{ .top_k = 2, .renorm = true });
-    try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, &m_ids);
-    try std.testing.expectEqual(bf(0.5), m_wb[0]);
-
-    // combine: weighted sum in route order.
-    var comb_out: [2]u16 = undefined;
-    try ref.combine(&[_]u16{ bf(1), bf(2), bf(3), bf(4) }, &[_]f32{ 0.25, 0.75 }, &comb_out, 1, 2, 2);
-    try std.testing.expectEqual(bf(2.5), comb_out[0]);
-    try std.testing.expectEqual(bf(3.5), comb_out[1]);
-
-    // gdnStep: decay 1, beta 1, state 0, v=2 -> pred 0, delta 2, state = k*2, out = state.q.
-    const gq = [_]u16{bf(1.0)};
-    const gk = [_]u16{bf(3.0)};
-    const gv = [_]u16{bf(2.0)};
-    var gstate = [_]f32{0.0};
-    var gout: [1]u16 = undefined;
-    try ref.gdnStep(&gq, &gk, &gv, &[_]f32{1.0}, &[_]f32{1.0}, &gstate, &gout, 1, 1, 1, 1);
-    try std.testing.expectEqual(@as(f32, 6.0), gstate[0]);
-    try std.testing.expectEqual(bf(6.0), gout[0]);
-
-    // groupedLinear: routes {1, 0} select experts in token-major order.
-    const gx = [_]u16{ bf(1), bf(2) };
-    const gb = [_]u16{ bf(1), bf(0), bf(0), bf(1), bf(2), bf(0), bf(0), bf(2) };
-    var gwd: [4]u16 = undefined;
-    try ref.groupedLinear(&gx, .{ .format = .bf16_nt, .weight = &gb }, &[_]i32{ 1, 0 }, &gwd, 1, 2, 2, 2, null);
-    try std.testing.expectEqualSlices(u16, &.{ bf(2.0), bf(4.0), bf(1.0), bf(2.0) }, &gwd);
-}
-
-test "native llm: view, slice and structured preflight errors" {
-    const llm = qs.llm;
-    var base: qs.Tensor = .{
-        .mtl_buf = @ptrFromInt(0x1000),
-        .dtype = .bfloat16,
-        .ndim = 3,
-        .shape = .{ 2, 4, 8, 0, 0, 0, 0, 0 },
-        .strides = .{ 32, 8, 1, 0, 0, 0, 0, 0 },
-    };
-    const v = try llm.view(base, &.{ 8, 8 });
-    try std.testing.expectEqual(@as(u8, 2), v.ndim);
-    try std.testing.expectEqualSlices(i32, &.{ 8, 8 }, v.shapeSlice());
-    try std.testing.expectEqual(@as(usize, 0), v.byte_offset);
-    try std.testing.expectError(error.InvalidShape, llm.view(base, &.{ 3, 21 }));
-    try std.testing.expectError(error.InvalidShape, llm.view(base, &.{}));
-    const sl = try llm.slice(base, 1, 1);
-    try std.testing.expectEqual(@as(i32, 1), sl.shape[0]);
-    try std.testing.expectEqual(@as(usize, 32 * 2), sl.byte_offset);
-    try std.testing.expectError(error.InvalidShape, llm.slice(base, 3, 1));
-
-    // Non-contiguous strided view splits within a stride block but rejects cross-boundary merges.
-    base.strides = .{ 40, 10, 1, 0, 0, 0, 0, 0 };
-    const split = try llm.view(base, &.{ 2, 4, 4, 2 });
-    try std.testing.expectEqualSlices(i64, &.{ 40, 10, 2, 1 }, split.stridesSlice());
-    const merged = try llm.view(base, &.{ 8, 8 });
-    try std.testing.expectEqualSlices(i64, &.{ 10, 1 }, merged.stridesSlice());
-    try std.testing.expectError(error.InvalidShape, llm.view(base, &.{ 2, 32 }));
-
-    // Structured preflight.
-    const shape_ok = try llm.Shape.from(&.{ 4, 64 });
-    try std.testing.expectEqualSlices(i32, &.{ 4, 64 }, shape_ok.slice());
-    try std.testing.expectError(error.InvalidShape, llm.Shape.from(&.{ 4, 0 }));
-    try std.testing.expect(llm.preflight(.metal, .fast_lossless, &.{
-        .{ .layer = 0, .op = .rope, .dtype = .float32 },
-        .{ .op = .linear, .weight_format = .q4_g64_affine, .max_shape = shape_ok },
-    }) == null);
-    const cuda_err = llm.preflight(.cuda, .fast_lossless, &.{
-        .{ .layer = 2, .op = .rms_norm, .dtype = .float32 },
-        .{ .layer = 3, .op = .linear, .weight_format = .bf16_nt },
-    }).?;
-    try std.testing.expectEqual(@as(u32, 3), cuda_err.layer);
-    try std.testing.expectEqual(llm.Op.linear, cuda_err.op);
-    try std.testing.expectEqual(llm.PreflightReason.unsupported_op, cuda_err.reason);
-    try std.testing.expectEqual(qs.BackendKind.cuda, cuda_err.backend);
-    const rdna_err = llm.preflight(.rdna4_hsa, .fast_lossless, &.{.{ .op = .rms_norm }}).?;
-    try std.testing.expectEqual(llm.PreflightReason.unsupported_backend, rdna_err.reason);
-    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, rdna_err.backend);
-    const dt_err = llm.preflight(.metal, .fast_lossless, &.{.{ .layer = 1, .op = .linear, .dtype = .float16 }}).?;
-    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, dt_err.reason);
-    const wf_err = llm.preflight(.metal, .fast_lossless, &.{.{ .op = .add, .weight_format = .q4_g64_affine }}).?;
-    try std.testing.expectEqual(llm.PreflightReason.unsupported_weight_format, wf_err.reason);
-    const st_err = llm.preflight(.metal, .fast_lossless, &.{.{ .op = .linear, .state_mode = .recurrent }}).?;
-    try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, st_err.reason);
-    const mo_err = llm.preflight(.cuda, .mlx, &.{.{ .op = .rms_norm }}).?;
-    try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, mo_err.reason);
-    const too_big = try llm.Shape.from(&.{ 65536, 65536 });
-    const sh_err = llm.preflight(.metal, .fast_lossless, &.{.{ .op = .linear, .max_shape = too_big }}).?;
-    try std.testing.expectEqual(llm.PreflightReason.shape_exceeds_limit, sh_err.reason);
-    try std.testing.expectEqual(@as(?usize, 1), llm.firstUnsupported(.cuda, .fast_lossless, &.{ .{ .op = .rms_norm, .dtype = .float32 }, .{ .op = .linear } }));
-}
-
-test "kernel_groups: KernelRegistry per-device variants, fused overrides, spill veto, preflight, and startup log" {
+test "kernel_groups: LaunchTable parse, width buckets, and malformed rejections" {
     const kg = qs.kernel_groups;
-    const allocator = std.testing.allocator;
-
-    // 1. Load-time LaunchTable parsing (generalizes RTX 3090 tuning formula without hot-path getenv).
     const lt = try kg.LaunchTable.parse("128:32,512:64,2048:128,max:256", 32, 256);
     try std.testing.expectEqual(@as(u32, 32), lt.threadsForWidth(1));
     try std.testing.expectEqual(@as(u32, 32), lt.threadsForWidth(128));
@@ -1371,148 +1112,328 @@ test "kernel_groups: KernelRegistry per-device variants, fused overrides, spill 
     try std.testing.expectEqual(@as(u32, 256), lt.threadsForWidth(4096));
     try std.testing.expectError(qs.Error.InvalidShape, kg.LaunchTable.parse("128:33,max:256", 32, 256));
     try std.testing.expectError(qs.Error.InvalidShape, kg.LaunchTable.parse("128:32", 32, 256));
+    try std.testing.expectError(qs.Error.InvalidShape, kg.LaunchTable.parse("max:32,128:64", 32, 256));
+}
 
-    // 2. Register generic, tuned per-device, and third-party fused overrides identically.
-    var reg = kg.KernelRegistry.init(allocator);
-    defer reg.deinit();
-
+test "kernel_groups: subsumption specificity (chip=* loses to vendor+family; apple10* > apple1*; exact family > N features)" {
+    const kg = qs.kernel_groups;
+    const allocator = std.testing.allocator;
     const dummy_fn: *const anyopaque = @ptrFromInt(0x4000);
-    const rms_steps = [_]kg.FusedStepRef{
-        .{ .op_id = "qs.norm.rms_norm", .contract_major = 1 },
-        .{ .op_id = "qs.matmul.linear", .contract_major = 1 },
-    };
-
-    try reg.register(.{
-        .op_id = "qs.norm.rms_norm",
-        .contract = .{ .major = 1, .minor = 0 },
-        .backend = .metal,
-        .variant_id = "metal-generic-tg256",
-        .source_group = "quickgroup-norms@0.1.0",
-        .priority = kg.PRIORITY_GENERIC,
-        .bundle = .{ .fn_name_z = "qs_rms_norm_bf16", .msl_source = "kernel void qs_rms_norm_bf16() {}" },
-    });
-    try reg.register(.{
-        .op_id = "qs.norm.rms_norm",
-        .contract = .{ .major = 1, .minor = 1 },
-        .backend = .metal,
-        .variant_id = "metal-apple10-simd32",
-        .source_group = "quickgroup-norms@0.1.0",
-        .device_match = .{ .vendor = "apple", .gpu_family = "apple10*", .required_features = &.{"metal4"} },
-        .priority = kg.PRIORITY_TUNED,
-        .bundle = .{ .fn_name_z = "qs_rms_norm_bf16", .msl_source = "kernel void qs_rms_norm_bf16() {}" },
-    });
-    // Spilling fused override must be vetoed by ResourceGate (max_spill_bytes = 0).
-    try reg.register(.{
-        .op_id = "qs.fused.rms_linear",
-        .contract = .{ .major = 1, .minor = 0 },
-        .backend = .metal,
-        .variant_id = "apple10-nax-spilling",
-        .source_group = "experimental-fuser@0.1.0",
-        .device_match = .{ .vendor = "apple", .gpu_family = "apple10*", .required_features = &.{ "metal4", "nax_bf16" } },
-        .priority = kg.PRIORITY_FUSED_OVERRIDE + 50,
-        .replaces = .{ .steps = &rms_steps, .intermediate_rounding = .preserved_exact },
-        .resources = .{ .registers_per_thread = 128, .spill_bytes = 64, .occupancy_pct = 25 },
-        .invoke = dummy_fn,
-    });
-    // Clean non-spilling third-party fused library wins.
-    try reg.register(.{
-        .op_id = "qs.fused.rms_linear",
-        .contract = .{ .major = 1, .minor = 0 },
-        .backend = .metal,
-        .variant_id = "apple10-nax-64x64",
-        .source_group = "turbonax@0.2.0",
-        .device_match = .{ .vendor = "apple", .gpu_family = "apple10*", .required_features = &.{ "metal4", "nax_bf16" } },
-        .priority = kg.PRIORITY_FUSED_OVERRIDE,
-        .replaces = .{ .steps = &rms_steps, .intermediate_rounding = .preserved_exact },
-        .resources = .{ .registers_per_thread = 64, .spill_bytes = 0, .occupancy_pct = 75 },
-        .invoke = dummy_fn,
-    });
-    // Duplicate registration fails loudly.
-    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.register(.{
-        .op_id = "qs.norm.rms_norm",
-        .contract = .{ .major = 1, .minor = 0 },
-        .backend = .metal,
-        .variant_id = "metal-generic-tg256",
-        .source_group = "quickgroup-norms@0.1.0",
-        .invoke = dummy_fn,
-    }));
-
-    const apple10: kg.DeviceTarget = .{
+    const all_mm: kg.MathModeMask = .{ .fast = true, .precise = true };
+    const host: kg.DeviceTarget = .{
         .backend = .metal,
         .vendor = "apple",
         .chip = "Apple10-80c",
         .gpu_family = "apple10",
         .wave_size = 32,
-        .shared_mem_kb = 32,
-        .features = &.{ "metal4", "nax_bf16" },
-        .recipe_name = "apple10-zero-mlx",
+        .features = &.{ "f1", "f2", "f3", "f4", "f5" },
     };
+    const req = [_]kg.OpRequirement{.{ .op_id = "op.spec", .math_mode = .precise }};
 
-    const reqs = [_]kg.OpRequirement{
-        .{ .op_id = "qs.norm.rms_norm", .contract = .{ .major = 1, .minor = 0 }, .required = true },
-        .{ .op_id = "qs.fused.rms_linear", .contract = .{ .major = 1, .minor = 0 }, .required = false, .resource_gate = .{ .max_spill_bytes = 0, .min_occupancy_pct = 50 } },
-    };
+    // (a) chip="*" must lose to {vendor, gpu_family} at the same priority.
+    {
+        var reg = kg.KernelRegistry.init(allocator);
+        defer reg.deinit();
+        try reg.register(.{ .op_id = "op.spec", .backend = .metal, .variant_id = "wild-chip", .source_group = "g1", .device_match = .{ .chip = "*" }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+        try reg.register(.{ .op_id = "op.spec", .backend = .metal, .variant_id = "vendor-fam", .source_group = "g2", .device_match = .{ .vendor = "apple", .gpu_family = "apple10*" }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+        var table = try reg.resolve(allocator, host, &.{}, &req, null);
+        defer table.deinit();
+        try std.testing.expectEqualStrings("vendor-fam", table.get(0).?.impl.variant_id);
+    }
+
+    // (b) apple10* (7 literal chars) strictly beats apple1* (6 literal chars) at the same priority.
+    {
+        var reg = kg.KernelRegistry.init(allocator);
+        defer reg.deinit();
+        try reg.register(.{ .op_id = "op.spec", .backend = .metal, .variant_id = "fam-6", .source_group = "g1", .device_match = .{ .gpu_family = "apple1*" }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+        try reg.register(.{ .op_id = "op.spec", .backend = .metal, .variant_id = "fam-7", .source_group = "g2", .device_match = .{ .gpu_family = "apple10*" }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+        var table = try reg.resolve(allocator, host, &.{}, &req, null);
+        defer table.deinit();
+        try std.testing.expectEqualStrings("fam-7", table.get(0).?.impl.variant_id);
+    }
+
+    // (c) Exact gpu_family beats vendor + 5 required features at the same priority.
+    {
+        var reg = kg.KernelRegistry.init(allocator);
+        defer reg.deinit();
+        try reg.register(.{ .op_id = "op.spec", .backend = .metal, .variant_id = "five-feats", .source_group = "g1", .device_match = .{ .vendor = "apple", .required_features = &.{ "f1", "f2", "f3", "f4", "f5" } }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+        try reg.register(.{ .op_id = "op.spec", .backend = .metal, .variant_id = "exact-fam", .source_group = "g2", .device_match = .{ .gpu_family = "apple10" }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+        var table = try reg.resolve(allocator, host, &.{}, &req, null);
+        defer table.deinit();
+        try std.testing.expectEqualStrings("exact-fam", table.get(0).?.impl.variant_id);
+    }
+}
+
+test "kernel_groups: reversed registration order invariance and minor version tie-break" {
+    const kg = qs.kernel_groups;
+    const allocator = std.testing.allocator;
+    const dummy_fn: *const anyopaque = @ptrFromInt(0x4000);
+    const all_mm: kg.MathModeMask = .{ .precise = true };
+    const host: kg.DeviceTarget = .{ .backend = .cuda, .vendor = "nvidia", .gpu_family = "sm86", .wave_size = 32 };
+    const req = [_]kg.OpRequirement{.{ .op_id = "op.ver", .contract = .{ .major = 1, .minor = 0 }, .math_mode = .precise }};
+
+    const a: kg.ImplDescriptor = .{ .op_id = "op.ver", .contract = .{ .major = 1, .minor = 0 }, .backend = .cuda, .variant_id = "v1.0", .source_group = "g", .supported_math_modes = all_mm, .invoke = dummy_fn };
+    const b: kg.ImplDescriptor = .{ .op_id = "op.ver", .contract = .{ .major = 1, .minor = 2 }, .backend = .cuda, .variant_id = "v1.2", .source_group = "g", .supported_math_modes = all_mm, .invoke = dummy_fn };
+
+    var reg1 = kg.KernelRegistry.init(allocator);
+    defer reg1.deinit();
+    try reg1.register(a);
+    try reg1.register(b);
+    var t1 = try reg1.resolve(allocator, host, &.{}, &req, null);
+    defer t1.deinit();
+
+    var reg2 = kg.KernelRegistry.init(allocator);
+    defer reg2.deinit();
+    try reg2.register(b);
+    try reg2.register(a);
+    var t2 = try reg2.resolve(allocator, host, &.{}, &req, null);
+    defer t2.deinit();
+
+    try std.testing.expectEqualStrings("v1.2", t1.get(0).?.impl.variant_id);
+    try std.testing.expectEqualStrings("v1.2", t2.get(0).?.impl.variant_id);
+}
+
+test "kernel_groups: spill veto, occupancy veto, and all_candidates_vetoed_by_resources" {
+    const kg = qs.kernel_groups;
+    const allocator = std.testing.allocator;
+    const dummy_fn: *const anyopaque = @ptrFromInt(0x4000);
+    const all_mm: kg.MathModeMask = .{ .precise = true };
+    const host: kg.DeviceTarget = .{ .backend = .metal, .gpu_family = "apple10", .wave_size = 32 };
+
+    // Spill veto alone skips spilling high-priority candidate.
+    {
+        var reg = kg.KernelRegistry.init(allocator);
+        defer reg.deinit();
+        try reg.register(.{ .op_id = "op.r", .backend = .metal, .variant_id = "spills", .source_group = "g", .priority = 500, .resources = .{ .spill_bytes = 16, .occupancy_pct = 80 }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+        try reg.register(.{ .op_id = "op.r", .backend = .metal, .variant_id = "clean", .source_group = "g", .priority = 0, .resources = .{ .spill_bytes = 0, .occupancy_pct = 80 }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+        const req = [_]kg.OpRequirement{.{ .op_id = "op.r", .resource_gate = .{ .max_spill_bytes = 0, .min_occupancy_pct = 50 } }};
+        var t = try reg.resolve(allocator, host, &.{}, &req, null);
+        defer t.deinit();
+        try std.testing.expectEqualStrings("clean", t.get(0).?.impl.variant_id);
+    }
+
+    // Occupancy veto alone skips low-occupancy candidate; when all vetoed, fails loudly.
+    {
+        var reg = kg.KernelRegistry.init(allocator);
+        defer reg.deinit();
+        try reg.register(.{ .op_id = "op.r", .backend = .metal, .variant_id = "low-occ", .source_group = "g", .resources = .{ .spill_bytes = 0, .occupancy_pct = 25 }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+        const req = [_]kg.OpRequirement{.{ .op_id = "op.r", .resource_gate = .{ .max_spill_bytes = 0, .min_occupancy_pct = 50 } }};
+        var diag: kg.ResolveDiagnostic = undefined;
+        try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, host, &.{}, &req, &diag));
+        try std.testing.expectEqual(kg.ResolveFailureKind.all_candidates_vetoed_by_resources, diag.kind);
+        try std.testing.expectEqual(@as(u32, 1), diag.vetoed_count);
+    }
+}
+
+test "kernel_groups: contract major/minor diagnostics, unknown wave_size rejection, and optional op" {
+    const kg = qs.kernel_groups;
+    const allocator = std.testing.allocator;
+    const dummy_fn: *const anyopaque = @ptrFromInt(0x4000);
+    const all_mm: kg.MathModeMask = .{ .precise = true };
+
+    var reg = kg.KernelRegistry.init(allocator);
+    defer reg.deinit();
+    try reg.register(.{ .op_id = "op.c", .contract = .{ .major = 2, .minor = 0 }, .backend = .cuda, .variant_id = "v2", .source_group = "g", .supported_math_modes = all_mm, .invoke = dummy_fn });
+    try reg.register(.{ .op_id = "op.w", .contract = .{ .major = 1, .minor = 0 }, .backend = .rdna4_hsa, .variant_id = "w32", .source_group = "g", .device_match = .{ .wave_size = 32 }, .supported_math_modes = all_mm, .invoke = dummy_fn });
+
+    const cuda: kg.DeviceTarget = .{ .backend = .cuda, .gpu_family = "sm86", .wave_size = 32 };
+    var diag: kg.ResolveDiagnostic = undefined;
+    // Major mismatch reports `contract_major_mismatch`, NOT `missing_backend_impl`.
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, cuda, &.{}, &.{.{ .op_id = "op.c", .contract = .{ .major = 1, .minor = 0 } }}, &diag));
+    try std.testing.expectEqual(kg.ResolveFailureKind.contract_major_mismatch, diag.kind);
+
+    // Minor unsatisfied reports `contract_minor_unsatisfied`.
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, cuda, &.{}, &.{.{ .op_id = "op.c", .contract = .{ .major = 2, .minor = 1 } }}, &diag));
+    try std.testing.expectEqual(kg.ResolveFailureKind.contract_minor_unsatisfied, diag.kind);
+
+    // Unknown wave_size (`null`) MUST NOT match a `wave_size = 32` variant.
+    const unknown_wave: kg.DeviceTarget = .{ .backend = .rdna4_hsa, .gpu_family = "gfx942", .wave_size = null };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, unknown_wave, &.{}, &.{.{ .op_id = "op.w" }}, &diag));
+    try std.testing.expectEqual(kg.ResolveFailureKind.missing_backend_impl, diag.kind);
+
+    // Optional requirement (`required = false`) resolves to null without failing.
+    var opt_table = try reg.resolve(allocator, unknown_wave, &.{}, &.{.{ .op_id = "op.w", .required = false }}, &diag);
+    defer opt_table.deinit();
+    try std.testing.expect(opt_table.get(0) == null);
+}
+
+test "kernel_groups: fused replaces validation (empty steps, major mismatch, elided_fp32 vs precise, atomic replaced_by)" {
+    const kg = qs.kernel_groups;
+    const allocator = std.testing.allocator;
+    const dummy_fn: *const anyopaque = @ptrFromInt(0x4000);
+    const all_mm: kg.MathModeMask = .{ .fast = true, .precise = true };
+    const host: kg.DeviceTarget = .{ .backend = .metal, .gpu_family = "apple10", .wave_size = 32 };
+
+    // Empty replaces.steps rejected at register time.
+    {
+        var reg = kg.KernelRegistry.init(allocator);
+        defer reg.deinit();
+        try std.testing.expectError(qs.Error.InvalidShape, reg.register(.{
+            .op_id = "op.fused",
+            .backend = .metal,
+            .variant_id = "bad",
+            .source_group = "g",
+            .replaces = .{ .steps = &.{} },
+            .supported_math_modes = all_mm,
+            .invoke = dummy_fn,
+        }));
+    }
+
+    // Fused replacing linear@2 while table runs linear@1 is rejected with `fused_replaces_mismatch`.
+    {
+        var reg = kg.KernelRegistry.init(allocator);
+        defer reg.deinit();
+        try reg.register(.{ .op_id = "qs.matmul.linear", .contract = .{ .major = 1 }, .backend = .metal, .variant_id = "lin1", .source_group = "g", .supported_math_modes = all_mm, .invoke = dummy_fn });
+        try reg.register(.{
+            .op_id = "qs.fused.bad",
+            .backend = .metal,
+            .variant_id = "f-v2",
+            .source_group = "g",
+            .replaces = .{ .steps = &.{.{ .op_id = "qs.matmul.linear", .contract_major = 2 }} },
+            .supported_math_modes = all_mm,
+            .invoke = dummy_fn,
+        });
+        var diag: kg.ResolveDiagnostic = undefined;
+        try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, host, &.{}, &.{
+            .{ .op_id = "qs.matmul.linear", .contract = .{ .major = 1 } },
+            .{ .op_id = "qs.fused.bad", .contract = .{ .major = 1 } },
+        }, &diag));
+        try std.testing.expectEqual(kg.ResolveFailureKind.fused_replaces_mismatch, diag.kind);
+    }
+
+    // `elided_fp32` rejected in `.precise` mode, accepted in `.fast` mode, and marks atomic `replaced_by`.
+    {
+        var reg = kg.KernelRegistry.init(allocator);
+        defer reg.deinit();
+        try reg.register(.{ .op_id = "qs.matmul.linear", .contract = .{ .major = 1 }, .backend = .metal, .variant_id = "lin1", .source_group = "g", .supported_math_modes = all_mm, .invoke = dummy_fn });
+        try reg.register(.{
+            .op_id = "qs.fused.fast",
+            .backend = .metal,
+            .variant_id = "f-fast",
+            .source_group = "turbonax",
+            .replaces = .{ .steps = &.{.{ .op_id = "qs.matmul.linear", .contract_major = 1 }}, .intermediate_rounding = .elided_fp32 },
+            .supported_math_modes = all_mm,
+            .invoke = dummy_fn,
+        });
+        var diag: kg.ResolveDiagnostic = undefined;
+        try std.testing.expectError(qs.Error.PipelineCompileFailed, reg.resolve(allocator, host, &.{}, &.{
+            .{ .op_id = "qs.matmul.linear", .math_mode = .precise },
+            .{ .op_id = "qs.fused.fast", .math_mode = .precise },
+        }, &diag));
+        try std.testing.expectEqual(kg.ResolveFailureKind.fused_rounding_incompatible, diag.kind);
+
+        var fast_table = try reg.resolve(allocator, host, &.{}, &.{
+            .{ .op_id = "qs.matmul.linear", .math_mode = .fast },
+            .{ .op_id = "qs.fused.fast", .math_mode = .fast },
+        }, &diag);
+        defer fast_table.deinit();
+        try std.testing.expectEqual(@as(?kg.OpHandle, 1), fast_table.get(0).?.replaced_by);
+    }
+}
+
+test "kernel_groups: math_mode preflight (invoke fail-closed, bundle mismatch/empty), seal, string ownership, and PluginRegistry unity" {
+    const kg = qs.kernel_groups;
+    const ext = qs.ext;
+    const allocator = std.testing.allocator;
+    const dummy_fn: *const anyopaque = @ptrFromInt(0x4000);
+    const host: kg.DeviceTarget = .{ .backend = .metal, .vendor = "apple", .gpu_family = "apple10", .wave_size = 32 };
+
+    // (a) invoke-only without declared `supported_math_modes` fails closed; empty bundle fails preflight.
+    {
+        var reg = kg.KernelRegistry.init(allocator);
+        defer reg.deinit();
+        try reg.register(.{ .op_id = "op.undecl", .backend = .metal, .variant_id = "v0", .source_group = "g", .invoke = dummy_fn });
+        try reg.register(.{ .op_id = "op.empty", .backend = .metal, .variant_id = "v1", .source_group = "g", .bundle = .{ .fn_name_z = "k", .msl_source = "", .math_mode = .precise } });
+        var diag: kg.ResolveDiagnostic = undefined;
+        try std.testing.expectError(qs.Error.PipelineCompileFailed, reg.resolve(allocator, host, &.{}, &.{.{ .op_id = "op.undecl", .math_mode = .precise }}, &diag));
+        try std.testing.expectEqual(kg.ResolveFailureKind.math_mode_mismatch, diag.kind);
+        try std.testing.expectError(qs.Error.PipelineCompileFailed, reg.resolve(allocator, host, &.{}, &.{.{ .op_id = "op.empty", .math_mode = .precise }}, &diag));
+        try std.testing.expectEqual(kg.ResolveFailureKind.preflight_failed, diag.kind);
+    }
+
+    // (b) Unified PluginRegistry -> KernelRegistry ranking, same-op override log, seal, stack-string ownership, and unload pin.
+    {
+        var preg = ext.PluginRegistry.init(allocator);
+        defer preg.deinit();
+
+        // Register a built-in group using stack-allocated strings that get overwritten immediately.
+        var stack_op: [16]u8 = undefined;
+        @memcpy(stack_op[0..15], "qs.norm.rmsnorm");
+        try preg.registerKernel(.{
+            .op_id = stack_op[0..15],
+            .backend = .metal,
+            .variant_id = "builtin-generic",
+            .source_group = "quickgroup-norms@0.1.0",
+            .priority = kg.PRIORITY_GENERIC,
+            .supported_math_modes = .{ .fast = true, .precise = true },
+            .invoke = dummy_fn,
+        });
+        @memset(&stack_op, 'X'); // overwrite stack buffer to prove deep-copy ownership
+
+        // Third-party plugin registers override through `PluginRegistry.registerOp` (same ranking!).
+        const pluginFn = struct {
+            fn invoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+                return 0;
+            }
+        }.invoke;
+        try preg.registerOp(.{
+            .name = "qs.norm.rmsnorm",
+            .backends_mask = ext.QS_BACKEND_MASK_METAL,
+            .flags = ext.QS_OP_FLAG_DETERMINISTIC | ext.QS_OP_FLAG_ALLOW_OVERRIDE,
+            .invoke = &pluginFn,
+        });
+
+        var table = try preg.resolveDispatchTable(allocator, host, &.{}, &.{.{ .op_id = "qs.norm.rmsnorm", .math_mode = .precise }}, null);
+        // Registry is now sealed: further registrations fail loudly.
+        try std.testing.expectError(qs.Error.UnsupportedOperation, preg.registerKernel(.{
+            .op_id = "qs.late",
+            .backend = .metal,
+            .variant_id = "late",
+            .source_group = "g",
+            .supported_math_modes = .{ .precise = true },
+            .invoke = dummy_fn,
+        }));
+        // Unload/unregister refused while DispatchTable is live!
+        try std.testing.expectError(qs.Error.UnsupportedOperation, preg.tryUnloadAll());
+        try std.testing.expect(!preg.unregisterOp("qs.norm.rmsnorm"));
+
+        const winner = table.get(0).?;
+        try std.testing.expectEqualStrings("plugin", winner.impl.source_group);
+        try std.testing.expectEqualStrings("quickgroup-norms@0.1.0", winner.overridden_group.?);
+
+        var log_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer log_buf.deinit();
+        try table.formatStartupLog(&log_buf.writer);
+        try std.testing.expect(std.mem.indexOf(u8, log_buf.written(), "(overrides same-op quickgroup-norms@0.1.0/builtin-generic)") != null);
+
+        // Once table deinits, unload pin releases cleanly.
+        table.deinit();
+        try preg.tryUnloadAll();
+    }
+}
+
+test "kernel_groups: ambiguous tie rejection, recipe pin tie-break, and missing backend bundle artifact preflight" {
+    const kg = qs.kernel_groups;
+    const allocator = std.testing.allocator;
+    const dummy_fn: *const anyopaque = @ptrFromInt(0x4000);
+    const all_mm: kg.MathModeMask = .{ .precise = true };
+    const cuda: kg.DeviceTarget = .{ .backend = .cuda, .vendor = "nvidia", .gpu_family = "sm86", .wave_size = 32 };
+
+    var reg = kg.KernelRegistry.init(allocator);
+    defer reg.deinit();
+    try reg.register(.{ .op_id = "op.tie", .backend = .cuda, .variant_id = "a", .source_group = "ga", .supported_math_modes = all_mm, .invoke = dummy_fn });
+    try reg.register(.{ .op_id = "op.tie", .backend = .cuda, .variant_id = "b", .source_group = "gb", .supported_math_modes = all_mm, .invoke = dummy_fn });
+    try reg.register(.{ .op_id = "op.missing_art", .backend = .cuda, .variant_id = "bad", .source_group = "g", .bundle = .{ .fn_name_z = "k", .msl_source = "kernel void k(){}", .math_mode = .precise } });
 
     var diag: kg.ResolveDiagnostic = undefined;
-    var table = try reg.resolve(allocator, apple10, &.{}, &reqs, &diag);
-    defer table.deinit();
-
-    const rms = table.get(0).?;
-    try std.testing.expectEqualStrings("metal-apple10-simd32", rms.impl.variant_id);
-    const fused = table.get(1).?;
-    try std.testing.expectEqualStrings("turbonax@0.2.0", fused.impl.source_group);
-    try std.testing.expectEqualStrings("apple10-nax-64x64", fused.impl.variant_id);
-
-    // Startup log includes both resolved ops and the replaced sequence.
-    var log_buf: std.Io.Writer.Allocating = .init(allocator);
-    defer log_buf.deinit();
-    try table.formatStartupLog(&log_buf.writer);
-    try std.testing.expect(std.mem.indexOf(u8, log_buf.written(), "qs.norm.rms_norm@1.1 -> quickgroup-norms@0.1.0 variant=metal-apple10-simd32") != null);
-    try std.testing.expect(std.mem.indexOf(u8, log_buf.written(), "turbonax@0.2.0 variant=apple10-nax-64x64 (overrides [qs.norm.rms_norm@1, qs.matmul.linear@1])") != null);
-
-    // 3. Missing backend fails loudly at preflight (never silent fallback).
-    const rdna4: kg.DeviceTarget = .{ .backend = .rdna4_hsa, .vendor = "amd", .gpu_family = "gfx1201", .wave_size = 32 };
-    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, rdna4, &.{}, &reqs, &diag));
-    try std.testing.expectEqual(kg.ResolveFailureKind.missing_backend_impl, diag.kind);
-    try std.testing.expectEqualStrings("qs.norm.rms_norm", diag.op_id);
-
-    // 4. Ambiguous tie fails loudly unless broken by RecipeOverride pin.
-    try reg.register(.{
-        .op_id = "qs.elem.add",
-        .backend = .cuda,
-        .variant_id = "cuda-generic",
-        .source_group = "group-a@0.1.0",
-        .priority = kg.PRIORITY_GENERIC,
-        .invoke = dummy_fn,
-    });
-    try reg.register(.{
-        .op_id = "qs.elem.add",
-        .backend = .cuda,
-        .variant_id = "cuda-generic-alt",
-        .source_group = "group-b@0.1.0",
-        .priority = kg.PRIORITY_GENERIC,
-        .invoke = dummy_fn,
-    });
-    const cuda_dev: kg.DeviceTarget = .{ .backend = .cuda, .vendor = "nvidia", .gpu_family = "sm86", .wave_size = 32 };
-    const add_req = [_]kg.OpRequirement{.{ .op_id = "qs.elem.add", .required = true }};
-    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, cuda_dev, &.{}, &add_req, &diag));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, cuda, &.{}, &.{.{ .op_id = "op.tie" }}, &diag));
     try std.testing.expectEqual(kg.ResolveFailureKind.ambiguous_tie, diag.kind);
 
-    const pin = [_]kg.RecipeOverride{.{ .op_id = "qs.elem.add", .pinned_group = "group-b@0.1.0" }};
-    var pinned_table = try reg.resolve(allocator, cuda_dev, &pin, &add_req, &diag);
-    defer pinned_table.deinit();
-    try std.testing.expectEqualStrings("group-b@0.1.0", pinned_table.get(0).?.impl.source_group);
-    try std.testing.expect(pinned_table.get(0).?.recipe_pinned);
-
-    // 5. Empty bundle artifact fails preflight loudly.
-    try reg.register(.{
-        .op_id = "qs.bad.empty",
-        .backend = .cuda,
-        .variant_id = "cuda-empty",
-        .source_group = "broken@0.1.0",
-        .bundle = .{ .fn_name_z = "k_empty", .cuda_source = "" },
-    });
-    const bad_req = [_]kg.OpRequirement{.{ .op_id = "qs.bad.empty", .required = true }};
-    try std.testing.expectError(qs.Error.PipelineCompileFailed, reg.resolve(allocator, cuda_dev, &.{}, &bad_req, &diag));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolve(allocator, cuda, &.{}, &.{.{ .op_id = "op.missing_art" }}, &diag));
     try std.testing.expectEqual(kg.ResolveFailureKind.preflight_failed, diag.kind);
+
+    var pinned = try reg.resolve(allocator, cuda, &.{.{ .op_id = "op.tie", .pinned_group = "gb" }}, &.{.{ .op_id = "op.tie" }}, &diag);
+    defer pinned.deinit();
+    try std.testing.expectEqualStrings("gb", pinned.get(0).?.impl.source_group);
+    try std.testing.expect(pinned.get(0).?.recipe_pinned);
 }

@@ -29,6 +29,7 @@ const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
 const arena_mod = @import("../arena.zig");
 const replay_mod = @import("../replay.zig");
+const kernel_groups = @import("../kernel_groups/registry.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = types.Error;
@@ -352,15 +353,50 @@ pub const PluginRegistry = struct {
     in_flight_handles: std.ArrayListUnmanaged(*anyopaque) = .empty,
     active_invocations: std.atomic.Value(usize) = .init(0),
     require_deterministic: bool = false,
+    /// Unified kernel-group registry: both built-in groups (`registerKernel`) and
+    /// plugin ops (`registerOp` / `qs_plugin_init`) compete in one ranking.
+    kernels: kernel_groups.KernelRegistry,
 
     pub fn init(allocator: Allocator) PluginRegistry {
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .kernels = kernel_groups.KernelRegistry.init(allocator),
+        };
     }
 
     pub fn deinit(self: *PluginRegistry) void {
         self.unloadAll();
+        self.kernels.deinit();
         self.in_flight_handles.deinit(self.allocator);
         _ = std.c.pthread_mutex_destroy(&self.mu);
+    }
+
+    /// Register a built-in or kernel-group implementation into the unified registry.
+    pub fn registerKernel(self: *PluginRegistry, desc: kernel_groups.ImplDescriptor) Error!void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        try self.kernels.register(desc);
+    }
+
+    /// Resolve built-in kernel groups and loaded plugin overrides together in one ranking.
+    /// Seals the registry and pins plugin lifetime until the returned `DispatchTable` deinits.
+    pub fn resolveDispatchTable(
+        self: *PluginRegistry,
+        allocator: Allocator,
+        target: kernel_groups.DeviceTarget,
+        recipe_overrides: []const kernel_groups.RecipeOverride,
+        requirements: []const kernel_groups.OpRequirement,
+        out_diag: ?*kernel_groups.ResolveDiagnostic,
+    ) Error!kernel_groups.DispatchTable {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.kernels.resolve(allocator, target, recipe_overrides, requirements, out_diag);
+    }
+
+    /// Safe unload that refuses to `dlclose` plugins while any `DispatchTable` holds live references.
+    pub fn tryUnloadAll(self: *PluginRegistry) Error!void {
+        if (self.kernels.hasLiveTables()) return Error.UnsupportedOperation;
+        self.unloadAll();
     }
 
     fn removeInFlightHandleLocked(self: *PluginRegistry, handle: *anyopaque) void {
@@ -440,6 +476,7 @@ pub const PluginRegistry = struct {
                 if (found_key) |k| {
                     if (self.ops.fetchRemove(k)) |kv| popped = kv.value;
                 }
+                self.kernels.removeOwnedBy(owner_handle) catch {};
             }
             const ent = popped orelse break;
             if (!drained) {
@@ -476,6 +513,7 @@ pub const PluginRegistry = struct {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
+            if (self.kernels.isSealed()) return Error.UnsupportedOperation;
             if (self.require_deterministic and (desc.flags & QS_OP_FLAG_DETERMINISTIC) == 0) {
                 return Error.UnsupportedOperation;
             }
@@ -511,6 +549,31 @@ pub const PluginRegistry = struct {
                 };
                 self.ops.put(self.allocator, name_z, entry) catch return Error.OutOfMemory;
             }
+
+            // Route plugin registration into the unified KernelRegistry so plugin overrides
+            // compete in the exact same ranking as built-in kernel groups.
+            const all_backends = [_]backend.BackendKind{ .metal, .cuda, .hip, .rdna4_hsa };
+            const is_det = (desc.flags & QS_OP_FLAG_DETERMINISTIC) != 0;
+            for (all_backends) |bk| {
+                const bit: u32 = @as(u32, 1) << @as(u5, @intCast(@intFromEnum(bk)));
+                if ((desc.backends_mask & bit) == 0) continue;
+                try self.kernels.registerOrReplace(.{
+                    .op_id = name_slice,
+                    .contract = .{ .major = 1, .minor = 0 },
+                    .backend = bk,
+                    .variant_id = if (allow_override) "plugin-override" else "plugin-default",
+                    .source_group = "plugin",
+                    .priority = if (allow_override) kernel_groups.PRIORITY_FUSED_OVERRIDE else kernel_groups.PRIORITY_GENERIC,
+                    .supported_math_modes = .{
+                        .fast = true,
+                        .precise = is_det,
+                        .relaxed = true,
+                    },
+                    .invoke = @ptrCast(invoke_fn),
+                    .userdata = desc.userdata,
+                    .owner_handle = tls_loading_handle,
+                });
+            }
         }
         if (old_deinit) |dfn| {
             self.waitForActiveInvocations();
@@ -523,8 +586,10 @@ pub const PluginRegistry = struct {
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (self.kernels.hasLiveTables()) return false;
             const kv = self.ops.fetchRemove(name) orelse return false;
             removed = kv.value;
+            self.kernels.removeByGroup(name, "plugin") catch {};
         }
         self.waitForActiveInvocations();
         if (removed.deinit) |dfn| dfn(removed.userdata);
