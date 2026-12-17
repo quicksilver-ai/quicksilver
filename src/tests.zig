@@ -1369,14 +1369,24 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
 
     const h = try ledger.open();
     const toks = [_]i32{ 10, 11, 12, 13 };
-    const lid = try ledger.bind(0, &.{.{ .seq = h, .append = 4, .tokens = &toks }}, .{});
+    const lid = try ledger.bind(1, &.{.{ .seq = h, .append = 4, .tokens = &toks }}, .{});
     try std.testing.expectEqual(@as(u32, 1), ledger.activeLeaseCount());
     // P08: close refuses while any lease is open.
     try std.testing.expectError(kv.Error.ActiveLease, ledger.close());
 
-    // Invalid/unknown lease IDs rejected.
+    // Invalid/unknown lease IDs rejected, and lease-id exhaustion (`maxInt(u64)`) refuses bind without mutating state.
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(0, .ok));
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(lid + 1, .ok));
+    {
+        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4 });
+        defer exh.deinit();
+        const hx = try exh.open();
+        try exh.setNextLeaseIdForTest(std.math.maxInt(kv.LeaseId));
+        try std.testing.expectError(kv.Error.InvalidLease, exh.bind(1, &.{.{ .seq = hx, .append = 4, .tokens = &toks }}, .{}));
+        try std.testing.expectEqual(@as(u32, 2), exh.stats().free_pages);
+        try std.testing.expectEqual(@as(u32, 0), try exh.seqPendingLen(hx));
+        _ = try exh.end(hx, 0, null);
+    }
 
     // Complete once, then verify idempotency on second complete.
     try ledger.complete(lid, .ok);
@@ -1391,8 +1401,8 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
     try std.testing.expectEqual(@as(u32, 1), try ledger.retainCommittedPages(h, 4, &donated));
     try ledger.close();
     try std.testing.expectError(kv.Error.InvalidState, ledger.open());
-    try std.testing.expectError(kv.Error.InvalidState, ledger.bind(0, &.{.{ .seq = h }}, .{}));
-    try std.testing.expectError(kv.Error.InvalidState, ledger.planBind(&.{.{ .seq = h }}, .{}));
+    try std.testing.expectError(kv.Error.InvalidState, ledger.bind(1, &.{.{ .seq = h }}, .{}));
+    try std.testing.expectError(kv.Error.InvalidState, ledger.planBind(&.{.{ .seq = h }}, .{}, null));
     try std.testing.expectError(kv.Error.InvalidState, ledger.rewind(h, 0));
     try std.testing.expectError(kv.Error.InvalidState, ledger.attachPrefix(h_empty, &donated, &toks));
     try std.testing.expectError(kv.Error.InvalidState, ledger.retainCommittedPages(h, 4, &donated));
@@ -1423,7 +1433,7 @@ test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at
     try std.testing.expect(end1.finalized);
     // Old handle is permanently stale while free and after slot reuse.
     try std.testing.expectError(kv.Error.StaleHandle, ledger.seqLen(h1));
-    try std.testing.expectError(kv.Error.StaleHandle, ledger.bind(0, &.{.{ .seq = h1 }}, .{}));
+    try std.testing.expectError(kv.Error.StaleHandle, ledger.bind(1, &.{.{ .seq = h1 }}, .{}));
 
     const h2 = try ledger.open();
     try std.testing.expectEqual(@as(u32, 0), h2.slot);
@@ -1442,7 +1452,7 @@ test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at
     // Case B: Generation maxInt(u32) retirement when the LAST open lease completes in `.ending`.
     const h_end_max = try ledger.setSlotGenerationForTest(h_other, std.math.maxInt(u32));
     const t2 = [_]i32{ 5, 6 };
-    const lid = try ledger.bind(0, &.{.{ .seq = h_end_max, .append = 2, .tokens = &t2 }}, .{});
+    const lid = try ledger.bind(1, &.{.{ .seq = h_end_max, .append = 2, .tokens = &t2 }}, .{});
     const end_pending = try ledger.end(h_end_max, 0, null);
     try std.testing.expect(!end_pending.finalized);
     try std.testing.expectEqual(kv.SeqState.ending, try ledger.seqState(h_end_max));
@@ -1464,13 +1474,16 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
     });
     defer ledger.deinit();
 
-    // Auto-bind on first bind() without calling bindQueue(): locks ledger to 0xAAA1 and refuses any other queue.
+    // queue_id == 0 is refused by both bindQueue and bind WITHOUT locking the queue;
+    // then the first valid bind(0xAAA1) locks the ledger to 0xAAA1 and refuses any different queue.
     const h1 = try ledger.open();
     const t1 = [_]i32{ 1, 2, 3, 4 };
+    try std.testing.expectError(kv.Error.InvalidArgument, ledger.bindQueue(0));
+    try std.testing.expectError(kv.Error.InvalidArgument, ledger.bind(0, &.{.{ .seq = h1, .append = 4, .tokens = &t1 }}, .{}));
     const l1 = try ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 4, .tokens = &t1 }}, .{});
     try std.testing.expectError(kv.Error.WrongQueue, ledger.bindQueue(0xBBB2));
     try std.testing.expectError(kv.Error.WrongQueue, ledger.bind(0xBBB2, &.{.{ .seq = h1 }}, .{}));
-    try std.testing.expectError(kv.Error.WrongQueue, ledger.bind(0, &.{.{ .seq = h1 }}, .{}));
+    try std.testing.expectError(kv.Error.InvalidArgument, ledger.bind(0, &.{.{ .seq = h1 }}, .{}));
     try ledger.bindQueue(0xAAA1); // idempotent on the auto-bound queue
 
     // Committed len is still 0 until completion; pending_len is 4.
@@ -1533,7 +1546,7 @@ test "kv ledger S05: rewind is shrink-only, releases tail pages, refuses open le
 
     const h = try ledger.open();
     const toks = [_]i32{ 10, 20, 30, 40, 50, 60 };
-    const l1 = try ledger.bind(0, &.{.{ .seq = h, .append = 6, .tokens = &toks }}, .{});
+    const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 6, .tokens = &toks }}, .{});
     // Cannot rewind while a lease is open.
     try std.testing.expectError(kv.Error.ActiveLease, ledger.rewind(h, 0));
     try ledger.complete(l1, .ok);
@@ -1568,8 +1581,8 @@ test "kv ledger S09: lease owns independent table memory across interleaved step
     const ta = [_]i32{ 1, 2, 3, 4, 5 };
     const tb = [_]i32{ 10, 20 };
 
-    const la = try ledger.bind(0, &.{.{ .seq = ha, .append = 5, .tokens = &ta }}, .{});
-    const lb = try ledger.bind(0, &.{.{ .seq = hb, .append = 2, .tokens = &tb }}, .{});
+    const la = try ledger.bind(1, &.{.{ .seq = ha, .append = 5, .tokens = &ta }}, .{});
+    const lb = try ledger.bind(1, &.{.{ .seq = hb, .append = 2, .tokens = &tb }}, .{});
 
     const va = ledger.leaseView(la).?;
     const vb = ledger.leaseView(lb).?;
@@ -1601,17 +1614,17 @@ test "kv ledger C01: contiguous_mode caps sequences to one page and pins until c
 
     const h = try ledger.open();
     const t5 = [_]i32{ 1, 2, 3, 4, 5 };
-    const l1 = try ledger.bind(0, &.{.{ .seq = h, .append = 5, .tokens = &t5 }}, .{});
+    const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 5, .tokens = &t5 }}, .{});
     const pid = (try ledger.seqPages(h))[0];
     try std.testing.expectEqual(@as(u32, 1), try ledger.pagePins(pid));
 
     // Appending 4 more exceeds contiguous capacity 8 -> refused without mutating state.
     const t4 = [_]i32{ 6, 7, 8, 9 };
-    try std.testing.expectError(kv.Error.SequenceTooLong, ledger.bind(0, &.{.{ .seq = h, .append = 4, .tokens = &t4 }}, .{}));
+    try std.testing.expectError(kv.Error.SequenceTooLong, ledger.bind(1, &.{.{ .seq = h, .append = 4, .tokens = &t4 }}, .{}));
 
     // Appending 3 more fits capacity 8 in the same single page.
     const t3 = [_]i32{ 6, 7, 8 };
-    const l2 = try ledger.bind(0, &.{.{ .seq = h, .append = 3, .tokens = &t3 }}, .{});
+    const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 3, .tokens = &t3 }}, .{});
     try std.testing.expectEqual(@as(usize, 1), (try ledger.seqPages(h)).len);
     try std.testing.expectEqual(@as(u32, 2), try ledger.pagePins(pid));
 
@@ -1634,7 +1647,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
     // Seed 2 full committed pages [0..8) and donate them to radix.
     const ha = try ledger.open();
     const prompt = [_]i32{ 10, 11, 12, 13, 14, 15, 16, 17 };
-    const la = try ledger.bind(0, &.{.{ .seq = ha, .append = 8, .tokens = &prompt }}, .{});
+    const la = try ledger.bind(1, &.{.{ .seq = ha, .append = 8, .tokens = &prompt }}, .{});
     try ledger.complete(la, .ok);
     var donated: [2]u32 = undefined;
     const end_a = try ledger.end(ha, 8, &donated);
@@ -1654,7 +1667,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
 
     // Bind 2 new tokens on B -> MUST copy-on-write donated[1] (copy_tokens == 2) to a fresh private page!
     const new_toks = [_]i32{ 77, 88 };
-    const lb_cancel = try ledger.bind(0, &.{.{ .seq = hb, .append = 2, .tokens = &new_toks }}, .{});
+    const lb_cancel = try ledger.bind(1, &.{.{ .seq = hb, .append = 2, .tokens = &new_toks }}, .{});
     const vc = ledger.leaseView(lb_cancel).?;
     try std.testing.expectEqual(@as(usize, 1), vc.cow_copies.len);
     try std.testing.expectEqual(donated[1], vc.cow_copies[0].src_page);
@@ -1676,7 +1689,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
     try std.testing.expectEqual(@as(u32, 6), try ledger.seqLen(hb));
 
     // Re-bind and complete OK -> B now owns private page dst_ok with updated tokens, while radix page is untouched!
-    const lb_ok = try ledger.bind(0, &.{.{ .seq = hb, .append = 2, .tokens = &new_toks }}, .{});
+    const lb_ok = try ledger.bind(1, &.{.{ .seq = hb, .append = 2, .tokens = &new_toks }}, .{});
     const vok = ledger.leaseView(lb_ok).?;
     try std.testing.expectEqual(@as(usize, 1), vok.cow_copies.len);
     const dst_ok = vok.cow_copies[0].dst_page;
@@ -1695,7 +1708,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
     {
         const h_seed = try ledger.open();
         const t4 = [_]i32{ 1, 2, 3, 4 };
-        const l_seed = try ledger.bind(0, &.{.{ .seq = h_seed, .append = 4, .tokens = &t4 }}, .{});
+        const l_seed = try ledger.bind(1, &.{.{ .seq = h_seed, .append = 4, .tokens = &t4 }}, .{});
         try ledger.complete(l_seed, .ok);
         var shared: [1]u32 = undefined;
         _ = try ledger.end(h_seed, 4, &shared);
@@ -1712,7 +1725,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
 
         const ta = [_]i32{ 101, 102 };
         const tb = [_]i32{ 201, 202 };
-        const l_cancel = try ledger.bind(0, &.{
+        const l_cancel = try ledger.bind(1, &.{
             .{ .seq = sa, .append = 2, .tokens = &ta },
             .{ .seq = sb, .append = 2, .tokens = &tb },
         }, .{});
@@ -1736,7 +1749,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
         try std.testing.expectEqual(p, (try ledger.seqPages(sb))[0]);
 
         // Re-bind and complete OK -> both sequences have distinct private pages and p is recycled free.
-        const l_ok = try ledger.bind(0, &.{
+        const l_ok = try ledger.bind(1, &.{
             .{ .seq = sa, .append = 2, .tokens = &ta },
             .{ .seq = sb, .append = 2, .tokens = &tb },
         }, .{});
@@ -1755,7 +1768,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
     {
         const hs = try ledger.open();
         const t4 = [_]i32{ 21, 22, 23, 24 };
-        const ls = try ledger.bind(0, &.{.{ .seq = hs, .append = 4, .tokens = &t4 }}, .{});
+        const ls = try ledger.bind(1, &.{.{ .seq = hs, .append = 4, .tokens = &t4 }}, .{});
         try ledger.complete(ls, .ok);
         var rp: [1]u32 = undefined;
         _ = try ledger.end(hs, 4, &rp);
@@ -1765,7 +1778,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
         try std.testing.expectEqual(@as(u32, 4), try ledger.attachPrefix(hb2, &rp, &t4));
         _ = try ledger.rewind(hb2, 2);
         const t_add = [_]i32{ 91, 92 };
-        const lb2 = try ledger.bind(0, &.{.{ .seq = hb2, .append = 2, .tokens = &t_add }}, .{});
+        const lb2 = try ledger.bind(1, &.{.{ .seq = hb2, .append = 2, .tokens = &t_add }}, .{});
         const dst = ledger.leaseView(lb2).?.cow_copies[0].dst_page;
         // Radix releases its ref on `src` while lb2 pins `src` -> `src` transitions `held -> draining`!
         try ledger.releaseRadixPage(src);
@@ -1800,7 +1813,7 @@ test "kv ledger E07/B03: end(keep_len) donates only full committed pages under m
     // Even if caller passes keep_len=8 (e.g., counting an unfed sampled token), only 1 full page (4 tokens) is donated!
     const h1 = try ledger.open();
     const toks7 = [_]i32{ 1, 2, 3, 4, 5, 6, 7 };
-    const l1 = try ledger.bind(0, &.{.{ .seq = h1, .append = 7, .tokens = &toks7 }}, .{});
+    const l1 = try ledger.bind(1, &.{.{ .seq = h1, .append = 7, .tokens = &toks7 }}, .{});
     try ledger.complete(l1, .ok);
     var donated1: [2]u32 = undefined;
     const end1 = try ledger.end(h1, 8, &donated1);
@@ -1812,7 +1825,7 @@ test "kv ledger E07/B03: end(keep_len) donates only full committed pages under m
     // Even if turn 1 donates both pages (keep_len=8), turn 2 with diverging token 6 reuses ONLY page 0 (4 tokens)!
     const h2 = try ledger.open();
     const turn1 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    const l2 = try ledger.bind(0, &.{.{ .seq = h2, .append = 8, .tokens = &turn1 }}, .{});
+    const l2 = try ledger.bind(1, &.{.{ .seq = h2, .append = 8, .tokens = &turn1 }}, .{});
     try ledger.complete(l2, .ok);
     var donated2: [2]u32 = undefined;
     const end2 = try ledger.end(h2, 8, &donated2);
@@ -1843,7 +1856,7 @@ test "kv ledger B02/B07/B10/B11: bind allocates pre-execute, cancel mid-step dra
     const h = try ledger.open();
     try std.testing.expectEqual(@as(u32, 4), ledger.stats().free_pages);
     const t4 = [_]i32{ 1, 2, 3, 4 };
-    const l1 = try ledger.bind(0, &.{.{ .seq = h, .append = 4, .tokens = &t4 }}, .{});
+    const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 4, .tokens = &t4 }}, .{});
     try std.testing.expectEqual(@as(u32, 3), ledger.stats().free_pages);
     const p0 = (try ledger.seqPages(h))[0];
     try std.testing.expectEqual(kv.PageState.held, try ledger.pageState(p0));
@@ -1860,7 +1873,7 @@ test "kv ledger B02/B07/B10/B11: bind allocates pre-execute, cancel mid-step dra
     try std.testing.expectEqual(@as(u32, 3), ledger.stats().free_pages);
     try std.testing.expectEqual(@as(u32, 1), ledger.stats().draining_pages);
     // New bind on ending handle is refused.
-    try std.testing.expectError(kv.Error.InvalidState, ledger.bind(0, &.{.{ .seq = h }}, .{}));
+    try std.testing.expectError(kv.Error.InvalidState, ledger.bind(1, &.{.{ .seq = h }}, .{}));
 
     // Completing l1 drops pin -> p0 returns to free_pages AND slot transitions ending -> free with bumped gen!
     try ledger.complete(l1, .ok);
@@ -1872,7 +1885,7 @@ test "kv ledger B02/B07/B10/B11: bind allocates pre-execute, cancel mid-step dra
     // B11: Radix cannot retain a free or uncommitted page; valid radix refs keep pages alive across sequence end.
     try std.testing.expectError(kv.Error.InvalidPage, ledger.retainRadixPage(p0));
     const h2 = try ledger.open();
-    const l2 = try ledger.bind(0, &.{.{ .seq = h2, .append = 4, .tokens = &t4 }}, .{});
+    const l2 = try ledger.bind(1, &.{.{ .seq = h2, .append = 4, .tokens = &t4 }}, .{});
     try ledger.complete(l2, .ok);
     var rpages: [1]u32 = undefined;
     try std.testing.expectEqual(@as(u32, 1), try ledger.retainCommittedPages(h2, 4, &rpages));
@@ -1900,8 +1913,8 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         const h = try ledger.open();
         const t1 = [_]i32{ 1, 2 };
         const t2 = [_]i32{ 3, 4 };
-        const l1 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
-        const l2 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
+        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
 
         try ledger.complete(l2, .ok);
         // l1 is still open at head -> len MUST remain 0.
@@ -1912,7 +1925,7 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h));
         try std.testing.expectEqual(@as(usize, 0), (try ledger.seqTokens(h)).len);
         // Failed sequence refuses further binds and refuses prefix donation (keep_len > 0); end(h, 0, null) succeeds.
-        try std.testing.expectError(kv.Error.InvalidState, ledger.bind(0, &.{.{ .seq = h }}, .{}));
+        try std.testing.expectError(kv.Error.InvalidState, ledger.bind(1, &.{.{ .seq = h }}, .{}));
         var dummy: [1]u32 = undefined;
         try std.testing.expectError(kv.Error.InvalidState, ledger.end(h, 4, &dummy));
         const er = try ledger.end(h, 0, null);
@@ -1925,8 +1938,8 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         const h = try ledger.open();
         const t1 = [_]i32{ 10, 20 };
         const t2 = [_]i32{ 30, 40 };
-        const l1 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
-        const l2 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
+        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
 
         try ledger.complete(l2, .ok);
         try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h));
@@ -1941,8 +1954,8 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         const h = try ledger.open();
         const t1 = [_]i32{ 1, 2 };
         const t2 = [_]i32{ 3, 4 };
-        const l1 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
-        const l2 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
+        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
 
         try ledger.complete(l1, .cancelled);
         try std.testing.expectEqual(kv.SeqState.failed, try ledger.seqState(h));
@@ -1956,15 +1969,15 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
     {
         const h = try ledger.open();
         const t1 = [_]i32{ 7, 8 };
-        const lw = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
+        const lw = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
         try ledger.complete(lw, .ok);
-        const lro = try ledger.bind(0, &.{.{ .seq = h, .append = 0 }}, .{});
+        const lro = try ledger.bind(1, &.{.{ .seq = h, .append = 0 }}, .{});
         try ledger.complete(lro, .failed);
         try std.testing.expectEqual(kv.SeqState.live, try ledger.seqState(h));
         try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(h));
         // Sequence remains usable for subsequent writes.
         const t2 = [_]i32{ 9, 10 };
-        const lw2 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        const lw2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
         try ledger.complete(lw2, .ok);
         try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h));
         _ = try ledger.end(h, 0, null);
@@ -1982,7 +1995,7 @@ test "kv ledger T01: owner-thread check enforced on all mutations and owner-gate
 
     const h = try ledger.open();
     const t2 = [_]i32{ 1, 2 };
-    const lid = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+    const lid = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
 
     // Rogue thread gets WrongThread on EVERY mutating operation AND cannot steal ownership via claim/release.
     const RogueCtx = struct {
@@ -2000,7 +2013,7 @@ test "kv ledger T01: owner-thread check enforced on all mutations and owner-gate
         fn run(c: *@This()) void {
             c.observed_live = c.ledger.statsAtomic().live_slots;
             if (c.ledger.open()) |_| {} else |e| c.open_err = e;
-            if (c.ledger.bind(0, &.{.{ .seq = c.h }}, .{})) |_| {} else |e| c.bind_err = e;
+            if (c.ledger.bind(1, &.{.{ .seq = c.h }}, .{})) |_| {} else |e| c.bind_err = e;
             if (c.ledger.complete(c.lid, .ok)) {} else |e| c.complete_err = e;
             if (c.ledger.end(c.h, 0, null)) |_| {} else |e| c.end_err = e;
             if (c.ledger.rewind(c.h, 0)) |_| {} else |e| c.rewind_err = e;
@@ -2071,7 +2084,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
     // 1. Page without committed tokens (live uncommitted page) rejected.
     const h_uncomm = try ledger.open();
     const t4 = [_]i32{ 1, 2, 3, 4 };
-    const l_uncomm = try ledger.bind(0, &.{.{ .seq = h_uncomm, .append = 4, .tokens = &t4 }}, .{});
+    const l_uncomm = try ledger.bind(1, &.{.{ .seq = h_uncomm, .append = 4, .tokens = &t4 }}, .{});
     const p_uncomm = (try ledger.seqPages(h_uncomm))[0];
     const h_dst = try ledger.open();
     try std.testing.expectError(kv.Error.InvalidPage, ledger.attachPrefix(h_dst, &.{p_uncomm}, &t4));
@@ -2084,7 +2097,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
 
     // Seed a valid donated page.
     const h_src = try ledger.open();
-    const l_src = try ledger.bind(0, &.{.{ .seq = h_src, .append = 4, .tokens = &t4 }}, .{});
+    const l_src = try ledger.bind(1, &.{.{ .seq = h_src, .append = 4, .tokens = &t4 }}, .{});
     try ledger.complete(l_src, .ok);
     var donated: [1]u32 = undefined;
     _ = try ledger.end(h_src, 4, &donated);
@@ -2131,13 +2144,13 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     const plan_over = try ledger.planBind(&.{
         .{ .seq = h1, .append = 8 },
         .{ .seq = h2, .append = 8 },
-    }, .{});
+    }, .{}, null);
     try std.testing.expectEqual(@as(u32, 4), plan_over.new_pages);
     try std.testing.expectEqual(@as(u32, 0), plan_over.cow_count);
     try std.testing.expect(!plan_over.fits_free_pages);
 
     // OutOfPages on item 2 leaves item 1 completely untouched (all-or-nothing Phase 1).
-    try std.testing.expectError(kv.Error.OutOfPages, ledger.bind(0, &.{
+    try std.testing.expectError(kv.Error.OutOfPages, ledger.bind(1, &.{
         .{ .seq = h1, .append = 8, .tokens = &t8 },
         .{ .seq = h2, .append = 8, .tokens = &t8 },
     }, .{}));
@@ -2146,11 +2159,11 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     try std.testing.expectEqual(@as(u32, 0), ledger.activeLeaseCount());
 
     // Replay BindOptions: pad_max_pages=4 pads block_tables with -1; max_pages_limit=1 rejects 2-page seq.
-    try std.testing.expectError(kv.Error.SequenceTooLong, ledger.bind(0, &.{.{ .seq = h1, .append = 8, .tokens = &t8 }}, .{ .max_pages_limit = 1 }));
-    const plan_rep = try ledger.planBind(&.{.{ .seq = h1, .append = 4, .tokens = &t4 }}, .{ .pad_max_pages = 4, .max_pages_limit = 4 });
+    try std.testing.expectError(kv.Error.SequenceTooLong, ledger.bind(1, &.{.{ .seq = h1, .append = 8, .tokens = &t8 }}, .{ .max_pages_limit = 1 }));
+    const plan_rep = try ledger.planBind(&.{.{ .seq = h1, .append = 4, .tokens = &t4 }}, .{ .pad_max_pages = 4, .max_pages_limit = 4 }, null);
     try std.testing.expect(plan_rep.fits_free_pages);
     try std.testing.expectEqual(@as(u32, 4), plan_rep.table_max_pages);
-    const l_rep = try ledger.bind(0, &.{.{ .seq = h1, .append = 4, .tokens = &t4 }}, .{ .pad_max_pages = 4, .max_pages_limit = 4 });
+    const l_rep = try ledger.bind(1, &.{.{ .seq = h1, .append = 4, .tokens = &t4 }}, .{ .pad_max_pages = 4, .max_pages_limit = 4 });
     const vr = ledger.leaseView(l_rep).?;
     try std.testing.expectEqual(@as(u32, 4), vr.max_pages);
     try std.testing.expectEqual(@as(usize, 4), vr.block_tables.len);
@@ -2168,7 +2181,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
-        const ls = try oom_l.bind(0, &.{.{ .seq = hs, .append = 4, .tokens = &t4 }}, .{});
+        const ls = try oom_l.bind(1, &.{.{ .seq = hs, .append = 4, .tokens = &t4 }}, .{});
         try oom_l.complete(ls, .ok);
         var rp: [1]u32 = undefined;
         _ = try oom_l.end(hs, 4, &rp);
@@ -2177,17 +2190,20 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         const s2 = try oom_l.open();
         _ = try oom_l.attachPrefix(s1, &rp, &t4);
         _ = try oom_l.rewind(s1, 2);
+        var cow_flags: [2]bool = undefined;
         const p_before = try oom_l.planBind(&.{
             .{ .seq = s1, .append = 2 },
             .{ .seq = s2, .append = 4 },
-        }, .{});
+        }, .{}, &cow_flags);
         try std.testing.expectEqual(@as(u32, 1), p_before.cow_count);
         try std.testing.expectEqual(@as(u32, 2), p_before.new_pages);
+        try std.testing.expect(cow_flags[0]);
+        try std.testing.expect(!cow_flags[1]);
 
         // Arm failure at offset `fail_idx` from current allocation count.
         fa.fail_index = fa.alloc_index + fail_idx;
         const t2 = [_]i32{ 55, 66 };
-        const res = oom_l.bind(0, &.{
+        const res = oom_l.bind(1, &.{
             .{ .seq = s1, .append = 2, .tokens = &t2 },
             .{ .seq = s2, .append = 4, .tokens = &t4 },
         }, .{});
@@ -2218,7 +2234,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
-        const ls = try oom_l.bind(0, &.{.{ .seq = hs, .append = 8, .tokens = &t8 }}, .{});
+        const ls = try oom_l.bind(1, &.{.{ .seq = hs, .append = 8, .tokens = &t8 }}, .{});
         try oom_l.complete(ls, .ok);
 
         var donated: [2]u32 = undefined;

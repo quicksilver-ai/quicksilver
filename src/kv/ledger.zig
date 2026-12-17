@@ -391,6 +391,9 @@ pub const Ledger = struct {
 
     /// Claim ownership on a target worker thread after the previous owner called
     /// `releaseOwnerForHandoff()`. Refuses with `WrongThread` if the ledger already has an owner.
+    /// Concurrency requirement: the caller MUST establish a happens-before ordering between
+    /// `releaseOwnerForHandoff()` on the old owner thread and `claimOwnerThread()` on the new
+    /// owner thread (for example via thread spawn, join, channel, or mutex/atomic handoff).
     pub fn claimOwnerThread(self: *Ledger) Error!void {
         if (self.owner_thread != null) return Error.WrongThread;
         if (self.active_leases.items.len != 0) return Error.ActiveLease;
@@ -442,13 +445,19 @@ pub const Ledger = struct {
     /// Pure read-only Phase-1 validator and resource planner shared by `bind` and external schedulers.
     /// Allocates nothing and mutates nothing. Accepts empty `item.tokens` for dry-run planning or
     /// `item.tokens.len == item.append`; returns `fits_free_pages = false` instead of `OutOfPages`.
+    /// When `out_needs_cow` is provided (`len >= items.len`), populates each item's copy-on-write
+    /// decision so `bind` never recomputes it.
     pub fn planBind(
         self: *const Ledger,
         items: []const BindItem,
         opts: BindOptions,
+        out_needs_cow: ?[]bool,
     ) Error!BindPlan {
         if (self.closed) return Error.InvalidState;
         if (items.len == 0 or items.len > std.math.maxInt(i32)) return Error.InvalidArgument;
+        if (out_needs_cow) |dst| {
+            if (dst.len < items.len) return Error.InvalidArgument;
+        }
 
         const ps = self.cfg.page_size;
         var total_new_pages: u64 = 0;
@@ -487,6 +496,7 @@ pub const Ledger = struct {
                     cow_for_item = 1;
                 }
             }
+            if (out_needs_cow) |dst| dst[i] = (cow_for_item != 0);
 
             total_cow += cow_for_item;
             total_new_pages += cow_for_item + (needed_pages - old_pages);
@@ -514,10 +524,10 @@ pub const Ledger = struct {
         };
     }
 
-    /// Phase-1 all-or-nothing lease bind: validates handles and queue (auto-binding to `queue_id`
-    /// on the first successful bind and refusing any different queue afterwards), computes
-    /// copy-on-write decisions via `planBind`, allocates required pages and lease-owned tables,
-    /// and pins every referenced page. Any error leaves the ledger completely unchanged.
+    /// Phase-1 all-or-nothing lease bind: validates handles and queue (`queue_id != 0`; auto-binds
+    /// to `queue_id` on the first successful bind and refuses any different queue afterwards),
+    /// computes copy-on-write decisions via `planBind`, allocates required pages and lease-owned
+    /// tables, and pins every referenced page. Any error leaves the ledger completely unchanged.
     pub fn bind(
         self: *Ledger,
         queue_id: u64,
@@ -526,11 +536,16 @@ pub const Ledger = struct {
     ) Error!LeaseId {
         try self.checkOwnerThread();
         if (self.closed) return Error.InvalidState;
+        if (queue_id == 0) return Error.InvalidArgument;
         if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
         if (self.next_lease_id == std.math.maxInt(LeaseId)) return Error.InvalidLease;
+        if (items.len == 0 or items.len > std.math.maxInt(i32)) return Error.InvalidArgument;
 
         // ── Step A: Pure read-only validation and resource budgeting (zero mutations) ──
-        const plan = try self.planBind(items, opts);
+        const needs_cow = self.allocator.alloc(bool, items.len) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(needs_cow);
+
+        const plan = try self.planBind(items, opts, needs_cow);
         for (items) |item| {
             if (item.tokens.len != item.append) return Error.InvalidArgument;
         }
@@ -565,16 +580,12 @@ pub const Ledger = struct {
             }
             self.allocator.free(staged_tokens);
         }
-        const needs_cow = self.allocator.alloc(bool, items.len) catch return Error.OutOfMemory;
-        errdefer self.allocator.free(needs_cow);
 
         for (items, 0..) |item, i| {
             const seq = &self.slots[item.seq.slot];
             const start_pos: u32 = seq.pending_len;
             const end_pos: u32 = start_pos + item.append;
             const needed_pages: u32 = ceilDiv(end_pos, ps);
-            needs_cow[i] = item.append > 0 and (start_pos % ps) != 0 and
-                self.pages[seq.pages.items[start_pos / ps]].refs > 1;
             seq.pages.ensureTotalCapacity(self.allocator, needed_pages) catch return Error.OutOfMemory;
             seq.tokens.ensureTotalCapacity(self.allocator, end_pos) catch return Error.OutOfMemory;
             seq.open_leases.ensureTotalCapacity(self.allocator, seq.open_leases.items.len + 1) catch return Error.OutOfMemory;
@@ -1084,6 +1095,14 @@ pub const Ledger = struct {
         if (seq.open_leases.items.len != 0) return Error.ActiveLease;
         seq.generation = generation;
         return .{ .slot = seq.slot, .generation = generation };
+    }
+
+    /// Test-only helper to exercise lease-id exhaustion (`maxInt(u64)`) without 2^64 binds.
+    pub fn setNextLeaseIdForTest(self: *Ledger, next_id: LeaseId) Error!void {
+        if (!builtin.is_test) @compileError("setNextLeaseIdForTest is only available in tests");
+        if (next_id == invalid_lease) return Error.InvalidArgument;
+        try self.checkOwnerThread();
+        self.next_lease_id = next_id;
     }
 
     // ── Internal Helpers ─────────────────────────────────────────────────────

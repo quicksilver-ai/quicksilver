@@ -50,8 +50,8 @@ Only `bind()` increments `pins` and only `complete(lease_id, outcome)` decrement
 
 - Lifecycle & Affinity:
   - `Ledger.init(allocator, LedgerConfig) !Ledger`, `deinit()`, `close() !void` (refuses while `activeLeaseCount() > 0`; closed ledger refuses `open`, `bind`, `rewind`, `attachPrefix`, `retainCommittedPages`, `retainRadixPage`).
-  - `bindQueue(queue_id: u64) !void` (single GPU queue per ledger; the first successful `bind(queue_id, ...)` also binds the ledger to `queue_id` automatically and refuses any different queue afterwards with `error.WrongQueue`).
-  - `releaseOwnerForHandoff() !void` (callable only by the current owner while 0 leases are active) + `claimOwnerThread() !void` (callable only while unowned after handoff; rejects theft with `error.WrongThread`).
+  - `bindQueue(queue_id: u64) !void` (single GPU queue per ledger; `queue_id == 0` is refused by both `bindQueue` and `bind` with `InvalidArgument`; the first successful `bind(queue_id, ...)` binds the ledger to `queue_id` automatically and refuses any different queue afterwards with `WrongQueue`).
+  - `releaseOwnerForHandoff() !void` (callable only by the current owner while 0 leases are active) + `claimOwnerThread() !void` (callable only while unowned after an externally ordered happens-before handoff; rejects theft with `error.WrongThread`).
 - Sequence & Prefix Operations:
   - `open() !SeqHandle`
   - `rewind(handle, target_len) !RewindResult`
@@ -59,7 +59,7 @@ Only `bind()` increments `pins` and only `complete(lease_id, outcome)` decrement
   - `retainCommittedPages(handle, max_tokens, out_pages) !u32`, `retainRadixPage(page_id) !void`, `releaseRadixPage(page_id) !void`
   - `end(handle, keep_len, out_donated_pages) !EndResult` (`keep_len > 0` returns `ActiveLease` while leases are open and `InvalidState` if `.failed`).
 - Lease Execution:
-  - `planBind(items: []const BindItem, opts: BindOptions) !BindPlan` (pure read-only Phase-1 validator returning `{ new_pages, cow_count, total_appends, max_pages, table_max_pages, max_pinned_bound, fits_free_pages }`, shared by `bind` and external planners).
+  - `planBind(items: []const BindItem, opts: BindOptions, out_needs_cow: ?[]bool) !BindPlan` (pure read-only Phase-1 validator returning `{ new_pages, cow_count, total_appends, max_pages, table_max_pages, max_pinned_bound, fits_free_pages }` and optional per-item COW decisions, shared by `bind` and external planners).
   - `bind(queue_id, items: []const BindItem, opts: BindOptions) !LeaseId` (all-or-nothing Phase 1; supports `pad_max_pages` and `max_pages_limit` for replay).
   - `leaseView(lease_id) ?LeaseView`
   - `complete(lease_id, outcome: LeaseOutcome) !void` (`LeaseOutcome = .ok | .failed | .cancelled`; idempotent per `lease_id`; infallible on active leases because token capacity is reserved during `bind`).
