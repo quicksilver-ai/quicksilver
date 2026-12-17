@@ -79,7 +79,7 @@ pub fn approveVersion(
         std.debug.print("qpk runtime approve: --commit must be a 40-character hexadecimal SHA (got '{s}')\n", .{commit_sha});
         return error.InvalidCommitPin;
     }
-    const token = approval.runtimeDigest(repo_url, version, commit_sha);
+    const token = try approval.runtimeDigest(repo_url, version, commit_sha);
     try approval.check(allocator, io, token, true);
     std.debug.print("qpk: approved runtime '{s}' from {s} at commit {s}\n", .{ version, repo_url, commit_sha });
 }
@@ -241,7 +241,7 @@ pub fn installVersion(
             return error.CommitMismatch;
         }
     } else {
-        const token = approval.runtimeDigest(repo_url, version, actual_commit);
+        const token = try approval.runtimeDigest(repo_url, version, actual_commit);
         approval.check(allocator, io, token, false) catch {
             std.debug.print("qpk: runtime '{s}' resolved to unapproved commit {s}; pass `--commit {s}` or run `qpk runtime approve {s} --commit {s}` after review\n", .{ version, actual_commit, actual_commit, version, actual_commit });
             return error.BuildApprovalRequired;

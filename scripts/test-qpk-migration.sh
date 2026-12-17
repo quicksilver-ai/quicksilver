@@ -63,7 +63,7 @@ kernels:
     repo: fixture/pin
     version: "^1.0.0"
 YAML
-"$qpk" install
+"$qpk" lock
 cp quickpack.lock fresh.lock
 
 # Rewrite the complete lock into a genuine legacy v1 lock: version 1 header,

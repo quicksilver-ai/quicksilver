@@ -60,9 +60,9 @@ check() {
 check sky 1.0.0
 "$qpk" recipe inspect one.yaml --endpoint metal >plan 2>&1
 grep -Fq 'fixture/sky' plan
-"$qpk" install --recipe one.yaml --recipe two.yaml --endpoint metal
+"$qpk" lock --recipe one.yaml --recipe two.yaml --endpoint metal
 check sea 2.0.0
-"$qpk" install --recipe two.yaml --recipe one.yaml --endpoint metal
+"$qpk" lock --recipe two.yaml --recipe one.yaml --endpoint metal
 check sky 1.0.0
 "$qpk" recipe apply range.yaml --endpoint metal
 check sea 1.4.0

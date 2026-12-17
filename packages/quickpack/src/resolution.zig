@@ -94,7 +94,7 @@ pub fn preflight(
     }
     var replay: Replay = .warm;
     for (lf.entries.items) |*e| {
-        const expected_hex = try manifest.requireTreeDigestV2(e.sha256, e.name);
+        const expected_hex = try manifest.validateLockedPin(e);
         const path = try std.fmt.allocPrint(lf.allocator, "{s}/{s}/{s}", .{ manifest.STORE_DIR, e.kind.storeSubdir(), e.name });
         defer lf.allocator.free(path);
         if (!std.mem.eql(u8, path, e.install_path)) return error.InvalidLockfile;

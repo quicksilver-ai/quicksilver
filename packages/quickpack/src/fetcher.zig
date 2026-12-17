@@ -48,6 +48,10 @@ pub const FetchError = error{
     CommandFailed,
     HashMismatch,
     UnpinnedDependency,
+    UnpinnedLockEntry,
+    LegacyDigest,
+    UnsupportedDigestAlgorithm,
+    InvalidLockfile,
     UnsupportedArchive,
     UnsupportedEndpoint,
     ArchiveTooLarge,
@@ -61,6 +65,15 @@ pub const InstallOptions = struct {
     pinned_lock: ?*const manifest.LockEntry = null,
     /// When true (`qpk update`), ignores `pinned_lock` and re-resolves the highest satisfying SemVer tag.
     allow_update: bool = false,
+    /// When true (`qpk lock`, `qpk update`, `qpk add`), branches/tags/SemVer ranges may be resolved
+    /// once into immutable commit SHAs + `sha256-tree-v2` digests in `quickpack.lock`.
+    /// Direct fetches and `qpk install` default to `false` (require immutable pins or a valid lock).
+    allow_resolution: bool = false,
+    /// True only during a full non-frozen migration from a legacy v1 lockfile (which still requires
+    /// full commit SHAs on remote entries).
+    allow_legacy_v1: bool = false,
+    /// Base URL for Hugging Face API/file fetches (overrideable only by unit tests for loopback fixtures).
+    hf_api_base: []const u8 = "https://huggingface.co",
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
     store_root: []const u8 = manifest.STORE_DIR,
     /// Preferences for fresh resolutions only. Compatible pins still win.
@@ -886,12 +899,16 @@ fn canHonorPinnedLock(
     dep: *const manifest.DepSpec,
     git_url: []const u8,
     lock: *const manifest.LockEntry,
+    allow_legacy_v1: bool,
 ) bool {
     if (lock.source != dep.source) return false;
     if (!optStrEql(lock.subdir, dep.subdir)) return false;
+    if (allow_legacy_v1) {
+        manifest.validateLockedCommit(lock) catch return false;
+    } else {
+        _ = manifest.validateLockedPin(lock) catch return false;
+    }
     const commit = lock.commit orelse return false;
-    if (commit.len != 40 and commit.len != 64) return false;
-    for (commit) |c| if (!std.ascii.isHex(c)) return false;
     const expected = std.fmt.allocPrint(allocator, "git+{s}{s}{s}@{s}", .{
         git_url, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
     }) catch return false;
@@ -902,6 +919,31 @@ fn canHonorPinnedLock(
     if (lock.git_ref != null) return false;
     const locked_ver = lock.version orelse return false;
     return semver.satisfies(allocator, locked_ver, ver_range) catch false;
+}
+
+fn canHonorPinnedHfLock(
+    allocator: Allocator,
+    dep: *const manifest.DepSpec,
+    repo: []const u8,
+    lock: *const manifest.LockEntry,
+    allow_legacy_v1: bool,
+) bool {
+    if (lock.source != .hf) return false;
+    if (!optStrEql(lock.subdir, dep.subdir)) return false;
+    if (allow_legacy_v1) {
+        manifest.validateLockedCommit(lock) catch return false;
+    } else {
+        _ = manifest.validateLockedPin(lock) catch return false;
+    }
+    const commit = lock.commit orelse return false;
+    const expected = std.fmt.allocPrint(allocator, "hf://{s}{s}{s}@{s}", .{
+        repo, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
+    }) catch return false;
+    defer allocator.free(expected);
+    if (!std.mem.eql(u8, lock.resolved, expected)) return false;
+    const want_ref = dep.rev orelse "main";
+    if (std.ascii.eqlIgnoreCase(commit, want_ref)) return true;
+    return std.mem.eql(u8, lock.git_ref orelse return false, want_ref);
 }
 
 pub fn cloneAndCheckoutGit(
@@ -1078,7 +1120,12 @@ pub fn installDep(
 /// Installs one dependency into `<store_root>/<kind>/<name>` with optional lockfile pinning / update controls.
 /// Enforces path/argument safety, containment + paranoid security scan, and verifies `dep.sha256`
 /// BEFORE executing any build command or wiring plugins.
-/// Enforces that every non-path dependency has an explicit immutable pin before fetching or building (R24).
+/// Single owner for direct (unlocked) dependency pin enforcement (R24).
+/// A dependency is pinned ONLY by an immutable identifier:
+/// - `.github`, `.git`, `.hf`: full commit SHA (40 or 64 hex) in `rev` (no missing rev, branch, tag, or SemVer range).
+///   Branches, tags, and SemVer ranges are resolution inputs only (`qpk lock`).
+/// - `.url`: 64-hex publisher SHA-256 in `sha256`.
+/// - `.path`: local path dependency.
 pub fn requireContentPin(dep: *const manifest.DepSpec) FetchError!void {
     switch (dep.source) {
         .path => return,
@@ -1095,14 +1142,13 @@ pub fn requireContentPin(dep: *const manifest.DepSpec) FetchError!void {
                     std.debug.print("qpk: Hugging Face dependency '{s}' has invalid sha256 '{s}' (expected 64-digit SHA-256)\n", .{ dep.name, s });
                     return FetchError.HashMismatch;
                 }
-                return;
             }
             if (dep.rev) |r| {
                 if (manifest.isFullCommitSha(r)) return;
-                std.debug.print("qpk: Hugging Face dependency '{s}' uses floating rev '{s}' without sha256; pin a 40-character commit rev or 64-digit sha256\n", .{ dep.name, r });
+                std.debug.print("qpk: Hugging Face dependency '{s}' uses moving ref '{s}'; pin a full commit SHA or run `qpk lock`\n", .{ dep.name, r });
                 return FetchError.UnpinnedDependency;
             }
-            std.debug.print("qpk: Hugging Face dependency '{s}' has no commit rev or sha256; pin a 40-character commit rev or 64-digit sha256\n", .{dep.name});
+            std.debug.print("qpk: Hugging Face dependency '{s}' has no commit SHA pin; pin a full commit SHA or run `qpk lock`\n", .{dep.name});
             return FetchError.UnpinnedDependency;
         },
         .github, .git => {
@@ -1112,7 +1158,28 @@ pub fn requireContentPin(dep: *const manifest.DepSpec) FetchError!void {
                     return FetchError.HashMismatch;
                 }
             }
+            if (dep.version) |vr| {
+                std.debug.print("qpk: dependency '{s}' uses SemVer range '{s}' without a lock pin; run `qpk lock` first\n", .{ dep.name, vr });
+                return FetchError.UnpinnedDependency;
+            }
+            if (dep.rev) |r| {
+                if (manifest.isFullCommitSha(r)) return;
+                std.debug.print("qpk: dependency '{s}' uses moving ref '{s}' without a lock pin; pin a full commit SHA or run `qpk lock`\n", .{ dep.name, r });
+                return FetchError.UnpinnedDependency;
+            }
+            std.debug.print("qpk: dependency '{s}' has no commit SHA pin; pin a full commit SHA or run `qpk lock`\n", .{dep.name});
+            return FetchError.UnpinnedDependency;
         },
+    }
+}
+
+fn validateOptionalSha256Pin(dep: *const manifest.DepSpec) FetchError!void {
+    if (dep.source == .url) return requireContentPin(dep);
+    if (dep.sha256) |s| {
+        if (!manifest.validContentPin(s)) {
+            std.debug.print("qpk: dependency '{s}' has invalid sha256 '{s}' (expected 64-digit SHA-256)\n", .{ dep.name, s });
+            return FetchError.HashMismatch;
+        }
     }
 }
 
@@ -1138,7 +1205,19 @@ pub fn installDepWithOptions(
             }
         }
     }
-    try requireContentPin(dep);
+    try validateOptionalSha256Pin(dep);
+    // In non-resolution mode (install, build, frozen replay), an existing locked entry MUST
+    // satisfy the single lock-pin owner (full commit SHA + sha256-tree-v2). Never fall back
+    // to a manifest ref like `rev: main` after lock time.
+    if (!options.allow_update and !options.allow_resolution) {
+        if (options.pinned_lock) |pin| {
+            if (options.allow_legacy_v1) {
+                try manifest.validateLockedCommit(pin);
+            } else {
+                _ = try manifest.validateLockedPin(pin);
+            }
+        }
+    }
 
     const cwd = std.Io.Dir.cwd();
     const store_root = std.mem.trimEnd(u8, options.store_root, "/");
@@ -1219,11 +1298,7 @@ pub fn installDepWithOptions(
             }
         },
         .url => {
-            const expected = dep.sha256 orelse "";
-            if (!manifest.validDigest(expected)) {
-                std.debug.print("qpk: direct download '{s}' requires a 64-digit publisher SHA-256 via --sha256 or #sha256=\n", .{dep.name});
-                return FetchError.HashMismatch;
-            }
+            const expected = dep.sha256.?;
             const url = dep.url orelse return FetchError.MissingSourceField;
             if (!(std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) or !manifest.isSafeGitUrl(url)) {
                 return FetchError.MissingSourceField;
@@ -1264,22 +1339,27 @@ pub fn installDepWithOptions(
             var target_ref_owned: ?[]u8 = null;
             defer if (target_ref_owned) |tr| allocator.free(tr);
             var target_ref: []const u8 = dep.rev orelse "HEAD";
+            var honored_pin = false;
 
             if (dep.version) |ver_range| {
-                // Honor pinned lockfile on `qpk install` when still satisfying the manifest range
+                // Honor pinned lockfile when still satisfying the manifest range
                 // (and no extra diamond intersection constraints are requested), unless `allow_update` (`qpk update`).
                 if (!options.allow_update and options.extra_version_ranges.len == 0 and options.pinned_lock != null and
-                    canHonorPinnedLock(allocator, dep, git_url, options.pinned_lock.?))
+                    canHonorPinnedLock(allocator, dep, git_url, options.pinned_lock.?, options.allow_legacy_v1))
                 {
                     const pin = options.pinned_lock.?;
                     target_ref = pin.commit.?;
                     resolved_version = try allocator.dupe(u8, pin.version.?);
+                    honored_pin = true;
                     std.debug.print("qpk: using locked {s}@{s} ({s})\n", .{
                         dep.name,
                         pin.version.?,
                         pin.commit.?[0..@min(pin.commit.?.len, 12)],
                     });
                 } else {
+                    if (options.expected_fingerprint != null or !options.allow_resolution) {
+                        try requireContentPin(dep);
+                    }
                     var scope_buf: [2][]const u8 = undefined;
                     var scope_len: usize = 0;
                     scope_buf[scope_len] = dep.name;
@@ -1336,8 +1416,14 @@ pub fn installDepWithOptions(
 
             if (dep.version == null and !options.allow_update) {
                 if (options.pinned_lock) |pin| {
-                    if (canHonorPinnedLock(allocator, dep, git_url, pin)) target_ref = pin.commit.?;
+                    if (canHonorPinnedLock(allocator, dep, git_url, pin, options.allow_legacy_v1)) {
+                        target_ref = pin.commit.?;
+                        honored_pin = true;
+                    }
                 }
+            }
+            if (!honored_pin and (options.expected_fingerprint != null or !options.allow_resolution)) {
+                try requireContentPin(dep);
             }
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
 
@@ -1366,26 +1452,64 @@ pub fn installDepWithOptions(
         },
         .hf => {
             const repo = dep.repo orelse return FetchError.MissingSourceField;
-            const rev = dep.rev orelse "main";
-            if (!manifest.isSafeRelPath(repo) or rev.len == 0 or rev[0] == '-' or std.mem.indexOfAny(u8, rev, "?# \t\r\n") != null) {
+            const requested_rev = dep.rev orelse "main";
+            if (!manifest.isSafeRelPath(repo) or requested_rev.len == 0 or requested_rev[0] == '-' or std.mem.indexOfAny(u8, requested_rev, "?# \t\r\n") != null) {
                 return FetchError.MissingSourceField;
             }
+            const hf_base = std.mem.trimEnd(u8, options.hf_api_base, "/");
+            var hf_rev_owned: ?[]u8 = null;
+            defer if (hf_rev_owned) |r| allocator.free(r);
+            var rev: []const u8 = requested_rev;
+            var honored_pin = false;
+            if (!options.allow_update) {
+                if (options.pinned_lock) |pin| {
+                    if (canHonorPinnedHfLock(allocator, dep, repo, pin, options.allow_legacy_v1)) {
+                        rev = pin.commit.?;
+                        honored_pin = true;
+                    }
+                }
+            }
+            if (!honored_pin and (options.expected_fingerprint != null or !options.allow_resolution)) {
+                try requireContentPin(dep);
+            }
+
+            var auth_hdr: ?[]u8 = null;
+            defer if (auth_hdr) |h| allocator.free(h);
+            if (std.c.getenv("HF_TOKEN")) |tok| {
+                auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
+            }
+
+            // In resolution mode (`qpk lock`), resolve a moving ref once to its 40-hex commit SHA.
+            if (!manifest.isFullCommitSha(rev)) {
+                const rev_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/revision/{s}", .{ hf_base, repo, rev });
+                defer allocator.free(rev_url);
+                var rev_args: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer rev_args.deinit(allocator);
+                try rev_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
+                if (auth_hdr) |ah| try rev_args.appendSlice(allocator, &.{ "-H", ah });
+                try rev_args.appendSlice(allocator, &.{ "--", rev_url });
+                const rev_json = try runCmdCapture(allocator, io, rev_args.items);
+                defer allocator.free(rev_json);
+                var rev_parsed = std.json.parseFromSlice(std.json.Value, allocator, rev_json, .{}) catch return FetchError.IoFailed;
+                defer rev_parsed.deinit();
+                if (rev_parsed.value != .object) return FetchError.UnpinnedDependency;
+                const sha_val = rev_parsed.value.object.get("sha") orelse return FetchError.UnpinnedDependency;
+                if (sha_val != .string or !manifest.isFullCommitSha(sha_val.string)) return FetchError.UnpinnedDependency;
+                hf_rev_owned = try allocator.dupe(u8, sha_val.string);
+                rev = hf_rev_owned.?;
+            }
+
             cwd.deleteTree(io, install_rel) catch {};
             cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
 
-            // Query Hugging Face recursive tree API for the file list at `rev`.
-            const api_url = try std.fmt.allocPrint(allocator, "https://huggingface.co/api/models/{s}/tree/{s}?recursive=true", .{ repo, rev });
+            // Query Hugging Face recursive tree API for the file list at the immutable commit `rev`.
+            const api_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
             defer allocator.free(api_url);
 
             var curl_args: std.ArrayListUnmanaged([]const u8) = .empty;
             defer curl_args.deinit(allocator);
             try curl_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
-            var auth_hdr: ?[]u8 = null;
-            defer if (auth_hdr) |h| allocator.free(h);
-            if (std.c.getenv("HF_TOKEN")) |tok| {
-                auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
-                try curl_args.appendSlice(allocator, &.{ "-H", auth_hdr.? });
-            }
+            if (auth_hdr) |ah| try curl_args.appendSlice(allocator, &.{ "-H", ah });
             try curl_args.appendSlice(allocator, &.{ "--", api_url });
 
             const tree_json = try runCmdCapture(allocator, io, curl_args.items);
@@ -1421,7 +1545,7 @@ pub fn installDepWithOptions(
                 if (!matchesAnyPattern(dep.files.items, rel_dest)) continue;
                 matched_files += 1;
 
-                const dl_url = try std.fmt.allocPrint(allocator, "https://huggingface.co/{s}/resolve/{s}/{s}", .{ repo, rev, fpath });
+                const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, fpath });
                 defer allocator.free(dl_url);
                 const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel_dest });
                 defer allocator.free(out_path);
@@ -1436,15 +1560,23 @@ pub fn installDepWithOptions(
                 try runCmd(io, dl_args.items, .inherit);
 
                 if (item.object.get("lfs")) |lfs_val| {
-                    if (lfs_val == .object) {
-                        if (lfs_val.object.get("oid")) |oid_val| {
-                            if (oid_val == .string and manifest.validDigest(oid_val.string)) {
-                                const got_file = try sha256File(allocator, out_path);
-                                if (!std.ascii.eqlIgnoreCase(oid_val.string, &got_file)) {
-                                    std.debug.print("qpk: Hugging Face LFS SHA-256 mismatch for '{s}' ({s}): expected {s}, got {s}\n", .{ dep.name, rel_dest, oid_val.string, got_file });
-                                    return FetchError.HashMismatch;
-                                }
-                            }
+                    if (lfs_val != .null) {
+                        if (lfs_val != .object) {
+                            std.debug.print("qpk: Hugging Face LFS metadata malformed for '{s}' ({s})\n", .{ dep.name, rel_dest });
+                            return FetchError.HashMismatch;
+                        }
+                        const oid_val = lfs_val.object.get("oid") orelse {
+                            std.debug.print("qpk: Hugging Face LFS entry missing oid for '{s}' ({s})\n", .{ dep.name, rel_dest });
+                            return FetchError.HashMismatch;
+                        };
+                        if (oid_val != .string or !manifest.validDigest(oid_val.string)) {
+                            std.debug.print("qpk: Hugging Face LFS entry has invalid oid for '{s}' ({s})\n", .{ dep.name, rel_dest });
+                            return FetchError.HashMismatch;
+                        }
+                        const got_file = try sha256File(allocator, out_path);
+                        if (!std.ascii.eqlIgnoreCase(oid_val.string, &got_file)) {
+                            std.debug.print("qpk: Hugging Face LFS SHA-256 mismatch for '{s}' ({s}): expected {s}, got {s}\n", .{ dep.name, rel_dest, oid_val.string, got_file });
+                            return FetchError.HashMismatch;
                         }
                     }
                 }
@@ -1452,9 +1584,7 @@ pub fn installDepWithOptions(
             if (matched_files == 0) {
                 return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
             }
-            if (manifest.isFullCommitSha(rev)) {
-                resolved_commit = try allocator.dupe(u8, rev);
-            }
+            resolved_commit = try allocator.dupe(u8, rev);
             if (dep.subdir) |sd| {
                 try runParanoidScan(allocator, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "hf://{s}//{s}@{s}", .{ repo, sd, rev });
@@ -1714,7 +1844,7 @@ pub fn installDepWithOptions(
         .subdir = subdir_dup,
         .version = resolved_version,
         .commit = resolved_commit,
-        .git_ref = if (resolved_commit != null and dep.version == null) try allocator.dupe(u8, dep.rev orelse "HEAD") else null,
+        .git_ref = if (resolved_commit != null and dep.version == null) try allocator.dupe(u8, dep.rev orelse if (dep.source == .hf) "main" else "HEAD") else null,
         .adapter = resolved_adapter,
         .license = resolved_license,
         .recipe = recipe_dup,
@@ -2091,6 +2221,10 @@ const GraphResolver = struct {
             .pinned_lock = pinned,
             .peer_ranges = peers.items,
             .allow_update = self.options.allow_update,
+            .allow_resolution = self.options.allow_resolution,
+            .allow_legacy_v1 = self.options.allow_legacy_v1,
+            .expected_fingerprint = self.options.expected_fingerprint,
+            .hf_api_base = self.options.hf_api_base,
             .store_root = self.options.store_root,
             .run_builds = self.options.run_builds,
             .enforce_approval = self.options.enforce_approval,
@@ -2691,7 +2825,7 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
 
 fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
     for (lf.entries.items) |e| {
-        const expected_hex = try manifest.requireTreeDigestV2(e.sha256, e.name);
+        const expected_hex = try manifest.validateLockedPin(&e);
         const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ root, e.kind.storeSubdir(), e.name });
         defer a.free(path);
         if (!manifest.isSafeName(e.name)) return error.PathEscape;

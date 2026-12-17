@@ -48,23 +48,43 @@ install_paths src/core
 cmp quickpack.lock original
 "$qpk" verify
 
-# A moved tag must only advance on update or an explicit selector change.
+# A moved tag must only advance on update or an explicit selector change via `qpk lock`.
 git -C upstream tag release
 sed 's/rev:.*/rev: release/' manifest > tagged
 mv tagged manifest
-install_paths src/core
+cp manifest quickpack.yaml
+echo "    files: [src/core]" >> quickpack.yaml
+if "$qpk" install >unpinned.log 2>&1; then
+  echo "bare install accepted unlocked moving tag" >&2
+  exit 1
+fi
+grep -q "UnpinnedDependency" unpinned.log
+"$qpk" lock
 cp quickpack.lock tagged.lock
 echo changed >> upstream/src/core/file.zig
 git -C upstream -c user.email=test@example.invalid -c user.name=fixture commit -qam changed
 git -C upstream tag -f release
 install_paths src/core
 cmp tagged.lock quickpack.lock
+# Stripping commit from quickpack.lock must make verify and install refuse fail-closed.
+grep -v '^    commit:' quickpack.lock > nocommit.lock
+mv nocommit.lock quickpack.lock
+if "$qpk" verify >nocommit.log 2>&1; then echo "verify accepted lock without commit" >&2; exit 1; fi
+grep -q "UnpinnedLockEntry" nocommit.log
+if "$qpk" install >nocommit.log 2>&1; then echo "install accepted lock without commit" >&2; exit 1; fi
+grep -q "UnpinnedLockEntry" nocommit.log
+cp tagged.lock quickpack.lock
 "$qpk" update selected
 cmp upstream/src/core/file.zig "$pkg/src/core/file.zig"
 git -C upstream tag older HEAD^
 sed 's/rev: release/rev: older/' manifest > quickpack.yaml
 echo '    files: [src/core]' >> quickpack.yaml
-"$qpk" install
+if "$qpk" install >unpinned2.log 2>&1; then
+  echo "bare install accepted changed moving tag without qpk lock" >&2
+  exit 1
+fi
+grep -q "UnpinnedDependency" unpinned2.log
+"$qpk" lock
 git -C upstream show HEAD^:src/core/file.zig | cmp - "$pkg/src/core/file.zig"
 
 # The first parent permits the newest release, but a common older one
@@ -282,7 +302,12 @@ libs:
     repo: fixture/scoped
     version: "^1.0.0"
 YAML
-"$qpk" install
+if "$qpk" install >unpinned_scoped.log 2>&1; then
+  echo "bare install accepted unlocked SemVer range" >&2
+  exit 1
+fi
+grep -q "UnpinnedDependency" unpinned_scoped.log
+"$qpk" lock
 grep -Fxq scoped-1-2-0 .quickpack/libs/lib/lib.txt
 grep -Fxq other-1-5-0 .quickpack/libs/other/lib.txt
 grep -Fq "    version: 1.2.0" quickpack.lock

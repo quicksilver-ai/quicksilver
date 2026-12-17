@@ -48,13 +48,13 @@ pub fn digest(project: []const u8, name: []const u8, command: []const u8, source
 }
 
 /// Computes a machine-local permit token binding a Quicksilver runtime build to an exact
-/// 40-character commit SHA, repository URL, target version label, and active toolchain PATH.
-pub fn runtimeDigest(repo_url: []const u8, version: []const u8, commit_sha: []const u8) [64]u8 {
-    var lower_commit: [40]u8 = undefined;
-    const n = @min(commit_sha.len, lower_commit.len);
-    for (0..n) |i| lower_commit[i] = std.ascii.toLower(commit_sha[i]);
+/// full commit SHA (40 or 64 hex chars), repository URL, target version label, and toolchain PATH.
+pub fn runtimeDigest(repo_url: []const u8, version: []const u8, commit_sha: []const u8) error{InvalidCommitPin}![64]u8 {
+    if (!@import("manifest.zig").isFullCommitSha(commit_sha)) return error.InvalidCommitPin;
+    var lower_commit: [64]u8 = undefined;
+    for (0..commit_sha.len) |i| lower_commit[i] = std.ascii.toLower(commit_sha[i]);
     var hash = Sha.init(.{});
-    for ([_][]const u8{ "qpk-runtime-v1", buildPath(), repo_url, version, lower_commit[0..n] }) |v| {
+    for ([_][]const u8{ "qpk-runtime-v1", buildPath(), repo_url, version, lower_commit[0..commit_sha.len] }) |v| {
         field(&hash, v);
     }
     var raw: [32]u8 = undefined;
