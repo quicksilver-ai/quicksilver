@@ -1,29 +1,41 @@
-//! Mandatory License Compliance, SPDX Detection & Attribution Preservation for `quickpack` (`qpk`).
+//! Mandatory License Compliance, Pinned ScanCode Root-License Identification & Attribution Preservation.
 //!
-//! Ensures `qpk` NEVER copies, vendors, adapts, or installs code without verifying license compatibility:
-//! - Walks the entire package tree recursively (failing closed on unreadable entries, symlinks,
-//!   special files, and excessive nesting) and detects licenses from:
-//!   1. `quickpack.yaml` (`package.license`)
-//!   2. Every `LICENSE*`, `COPYING*`, `UNLICENSE*`, and `NOTICE*` file at any depth (e.g.
-//!      vendored `third_party/x/COPYING`) via text fingerprinting
-//!   3. `Cargo.toml` (`license = "..."`), `package.json`, `pyproject.toml` at any depth
-//!   4. Every regular text file for `SPDX-License-Identifier:` headers and embedded license
-//!      notice prose (catches GPL-infected files hidden inside an otherwise permissive repository,
-//!      including vendored copies with no SPDX tag)
-//! - Fail-closed enforcement against `license_policy:` (`allow`, `deny`, `allow_unknown`, `allow_copyleft`):
-//!   - `.permissive`: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD, Unlicense, BSL-1.0, CC0-1.0
-//!   - `.weak_copyleft`: MPL-2.0, LGPL-2.1, LGPL-3.0, EPL-2.0 (warn; blocked for vendored copy unless allowlisted)
-//!   - `.strong_copyleft`: GPL-2.0, GPL-3.0, AGPL-3.0, SSPL-1.0 (BLOCKED fail-closed unless allowlisted)
-//!   - `.proprietary_or_nc`: NonCommercial / Proprietary (BLOCKED fail-closed unless allowlisted)
-//!   - `.unknown_or_missing`: missing LICENSE/COPYING/SPDX (BLOCKED fail-closed for code packages by default)
-//! - Flags attribution requirements (Apache-2.0 / BSD / MIT / `NOTICE`) and preserves root `LICENSE` & `NOTICE`
-//!   files when extracting monorepo subdirs.
+//! Package license determination follows three deterministic rules (no per-file source scanning,
+//! no hand-rolled SPDX text matching, no phrase/substring guessing, no 64 KiB truncation):
+//!   1. If a standard license file exists at the package root (`LICENSE`, `LICENSE.md`,
+//!      `LICENSE.txt`, `COPYING`, `COPYING.md`), it determines the package's license:
+//!      identified either by an unambiguous `SPDX-License-Identifier:`-only root file, or by
+//!      running the hash-pinned ScanCode Toolkit (`scancode-toolkit-mini==33.0.0`) on that single
+//!      file and accepting ONLY a single full-text detection covering the whole file with top
+//!      score (`score >= 99.0`, `match_coverage >= 99.0`, `rule_relevance == 100`, no clues, no
+//!      `LicenseRef-scancode-*` or `AND`, no uncovered non-copyright lines). Any added clause,
+//!      partial match, multiple detections, or missing/failing tool yields `UNKNOWN`.
+//!   2. If no standard root license file exists, use the SPDX identifier declared in the
+//!      package's manifest (`quickpack.yaml` or `.quickpack-adapted.yaml` `package.license`).
+//!   3. If neither exists, the result is `UNKNOWN`.
+//!
+//! Policy evaluation against `licenses:` / `license_policy:` remains fail-closed by default
+//! (`UNKNOWN` fails closed for packages), and root `LICENSE*`/`NOTICE*` attribution is preserved
+//! across monorepo subdir extraction and `THIRD_PARTY_NOTICES.md`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const yaml = @import("yaml.zig");
 
 const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+extern "c" fn rename(from: [*:0]const u8, to: [*:0]const u8) c_int;
+
+/// Hard upper bound for reading a single root license/manifest/notice file without silent truncation.
+const MAX_WHOLE_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SCANCODE_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+pub const SCANCODE_VERSION = "33.0.0";
+pub const SCANCODE_PIN_SHA256 = "0e361d9ab0fdd7ac52b795b50a93134105431cb48a50a8e7c7ba16f03bfa9781";
+pub const SCANCODE_PIN_MARKER = "scancode-toolkit-mini==" ++ SCANCODE_VERSION ++ " sha256=" ++ SCANCODE_PIN_SHA256;
+pub const SCANCODE_PIN_REQUIREMENTS = @embedFile("fixtures/scancode-33.0.0-requirements.txt");
 
 pub const LicenseCategory = enum {
     permissive,
@@ -257,10 +269,6 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return indexOfIgnoreCase(haystack, needle) != null;
 }
 
-fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    return haystack.len >= needle.len and std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
-}
-
 fn classifySingleSpdx(raw: []const u8) LicenseCategory {
     const base = stripSpdxModifiers(raw);
     if (base.len == 0) return .unknown_or_missing;
@@ -331,8 +339,6 @@ fn classifySingleSpdx(raw: []const u8) LicenseCategory {
 }
 
 /// Classifies an SPDX license ID or compound SPDX expression (`A OR B`, `A AND B`, `A WITH Exc`).
-/// - `A OR B` (dual-licensed): least restrictive alternative (consumer may choose the permissive license).
-/// - `A AND B` (mixed/conjunctive): most restrictive term (consumer must comply with all terms).
 pub fn classifySpdx(expr: []const u8) LicenseCategory {
     const trimmed = std.mem.trim(u8, expr, " \t\r\n()");
     if (trimmed.len == 0) return .unknown_or_missing;
@@ -347,7 +353,6 @@ pub fn classifySpdx(expr: []const u8) LicenseCategory {
         const rhs = classifySpdx(trimmed[and_idx + 5 ..]);
         return if (lhs.restrictivenessRank() >= rhs.restrictivenessRank()) lhs else rhs;
     }
-    // Also handle slash-separated dual licenses found in legacy Cargo.toml (`MIT/Apache-2.0`).
     if (std.mem.indexOfScalar(u8, trimmed, '/')) |sl| {
         const lhs = classifySpdx(trimmed[0..sl]);
         const rhs = classifySpdx(trimmed[sl + 1 ..]);
@@ -364,138 +369,531 @@ pub fn spdxRequiresAttribution(spdx: []const u8) bool {
         std.ascii.eqlIgnoreCase(base, "CC0-1.0") or
         std.ascii.eqlIgnoreCase(base, "0BSD") or
         std.ascii.eqlIgnoreCase(base, "WTFPL") or
-        std.ascii.eqlIgnoreCase(base, "MIT-0"))
+        std.ascii.eqlIgnoreCase(base, "MIT-0") or
+        std.ascii.eqlIgnoreCase(base, "UNKNOWN"))
     {
         return false;
     }
     return base.len > 0;
 }
 
-fn fingerprintLicenseBody(text: []const u8, include_proprietary_heuristics: bool) ?[]const u8 {
-    if (containsIgnoreCase(text, "Server Side Public License")) return "SSPL-1.0";
-    if (containsIgnoreCase(text, "GNU AFFERO GENERAL PUBLIC LICENSE")) return "AGPL-3.0";
-    if (containsIgnoreCase(text, "GNU LESSER GENERAL PUBLIC LICENSE")) {
-        if (containsIgnoreCase(text, "Version 3")) return "LGPL-3.0";
-        if (containsIgnoreCase(text, "Version 2.1")) return "LGPL-2.1";
-        return "LGPL-2.1";
-    }
-    if (containsIgnoreCase(text, "GNU GENERAL PUBLIC LICENSE")) {
-        if (containsIgnoreCase(text, "Version 3")) return "GPL-3.0";
-        if (containsIgnoreCase(text, "Version 2")) return "GPL-2.0";
-        return "GPL-3.0";
-    }
-    if (containsIgnoreCase(text, "Mozilla Public License Version 2.0") or
-        containsIgnoreCase(text, "Mozilla Public License, v. 2.0") or
-        containsIgnoreCase(text, "Mozilla Public License, Version 2.0"))
-    {
-        return "MPL-2.0";
-    }
-    if ((containsIgnoreCase(text, "Apache License") and containsIgnoreCase(text, "Version 2.0")) or
-        containsIgnoreCase(text, "www.apache.org/licenses/LICENSE-2.0"))
-    {
-        return "Apache-2.0";
-    }
-    if (containsIgnoreCase(text, "Boost Software License")) return "BSL-1.0";
-    if (containsIgnoreCase(text, "free and unencumbered software released into the public domain") or
-        containsIgnoreCase(text, "unlicense.org"))
-    {
-        return "Unlicense";
-    }
-    if (containsIgnoreCase(text, "Zero-Clause BSD") or
-        (containsIgnoreCase(text, "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted") and
-            !containsIgnoreCase(text, "above copyright notice")))
-    {
-        return "0BSD";
-    }
-    if (containsIgnoreCase(text, "ISC License") or
-        containsIgnoreCase(text, "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice"))
-    {
-        return "ISC";
-    }
-    if (containsIgnoreCase(text, "zlib License") or
-        (containsIgnoreCase(text, "This software is provided 'as-is'") and containsIgnoreCase(text, "Altered source versions must be plainly marked")))
-    {
-        return "Zlib";
-    }
-    if (containsIgnoreCase(text, "MIT License") or
-        (containsIgnoreCase(text, "Permission is hereby granted, free of charge") and containsIgnoreCase(text, "without restriction")))
-    {
-        return "MIT";
-    }
-    if (containsIgnoreCase(text, "Redistribution and use in source and binary forms")) {
-        if (containsIgnoreCase(text, "Neither the name of") or containsIgnoreCase(text, "nor the names of its contributors")) {
-            return "BSD-3-Clause";
-        }
-        return "BSD-2-Clause";
-    }
-    if (containsIgnoreCase(text, "CC0 1.0 Universal") or containsIgnoreCase(text, "Creative Commons Zero")) {
-        return "CC0-1.0";
-    }
-    if (containsIgnoreCase(text, "Eclipse Public License")) return "EPL-2.0";
-    if (include_proprietary_heuristics) {
-        if (containsIgnoreCase(text, "NonCommercial") or
-            containsIgnoreCase(text, "non-commercial use only") or
-            containsIgnoreCase(text, "Non-Commercial"))
-        {
-            return "NonCommercial";
-        }
-        if (containsIgnoreCase(text, "Proprietary") or
-            (containsIgnoreCase(text, "All rights reserved") and !containsIgnoreCase(text, "Redistribution")))
-        {
-            return "Proprietary";
-        }
-    }
-    return null;
+// ── Root License File Helpers & Pinned ScanCode Toolkit Integration ──────────
+
+fn isLeadingCopyrightLine(line: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(line, "copyright ") or
+        std.ascii.startsWithIgnoreCase(line, "copyright (c)") or
+        std.ascii.startsWithIgnoreCase(line, "copyright \xc2\xa9") or
+        std.ascii.startsWithIgnoreCase(line, "portions copyright") or
+        std.ascii.startsWithIgnoreCase(line, "(c) ") or
+        std.mem.startsWith(u8, line, "\xc2\xa9 ");
 }
 
-/// Fingerprints common LICENSE / COPYING file text into a canonical SPDX identifier.
-pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
-    // Check explicit SPDX identifier inside license file first.
-    if (extractSpdxFromHeader(text)) |id| {
-        if (classifySpdx(id) != .unknown_or_missing) return id;
-    }
-    return fingerprintLicenseBody(text, true);
+fn isSpdxHeaderLine(raw_line: []const u8) bool {
+    return indexOfIgnoreCase(raw_line, "SPDX-License-Identifier:") != null;
 }
 
-/// Extracts the SPDX expression from a `SPDX-License-Identifier:` line inside `header_text`.
-pub fn extractSpdxFromHeader(header_text: []const u8) ?[]const u8 {
+fn extractSpdxFromLine(raw_line: []const u8) ?[]const u8 {
     const marker = "SPDX-License-Identifier:";
-    var lines = std.mem.splitScalar(u8, header_text, '\n');
+    const idx = indexOfIgnoreCase(raw_line, marker) orelse return null;
+    var rest = std.mem.trim(u8, raw_line[idx + marker.len ..], " \t\r");
+    if (std.mem.indexOf(u8, rest, "*/")) |end| rest = rest[0..end];
+    if (std.mem.indexOf(u8, rest, "-->")) |end| rest = rest[0..end];
+    rest = std.mem.trim(u8, rest, " \t\r\"';,");
+    if (rest.len > 0 and rest.len <= 128) return rest;
+    return null;
+}
+
+/// Extracts an unambiguous `SPDX-License-Identifier:` value from `text`.
+/// Returns `null` if no identifier is present or if multiple conflicting identifiers appear.
+pub fn extractSpdxFromHeader(text: []const u8) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
-        const idx = indexOfIgnoreCase(raw_line, marker) orelse continue;
-        var rest = std.mem.trim(u8, raw_line[idx + marker.len ..], " \t\r");
-        // Strip trailing C/HTML/Lua/shell comment closers (`*/`, `-->`, `#`).
-        if (std.mem.indexOf(u8, rest, "*/")) |end| rest = rest[0..end];
-        if (std.mem.indexOf(u8, rest, "-->")) |end| rest = rest[0..end];
-        rest = std.mem.trim(u8, rest, " \t\r\"';,");
-        if (rest.len > 0 and rest.len <= 128) return rest;
+        const id = extractSpdxFromLine(raw_line) orelse continue;
+        if (found) |prev| {
+            if (!std.ascii.eqlIgnoreCase(prev, id)) return null;
+        } else {
+            found = id;
+        }
+    }
+    return found;
+}
+
+const SpdxHeaderScan = struct {
+    has_any_spdx_line: bool = false,
+    conflict: bool = false,
+    id: ?[]const u8 = null,
+    has_non_copyright_body: bool = false,
+};
+
+fn inspectSpdxHeaderLines(raw: []const u8) SpdxHeaderScan {
+    var out: SpdxHeaderScan = .{};
+    var src = raw;
+    if (src.len >= 3 and src[0] == 0xEF and src[1] == 0xBB and src[2] == 0xBF) {
+        src = src[3..];
+    }
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |raw_line| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (isSpdxHeaderLine(raw_line)) {
+            out.has_any_spdx_line = true;
+            const id = extractSpdxFromLine(raw_line) orelse {
+                out.conflict = true;
+                continue;
+            };
+            if (out.id) |prev| {
+                if (!std.ascii.eqlIgnoreCase(prev, id)) out.conflict = true;
+            } else {
+                out.id = id;
+            }
+            continue;
+        }
+        if (isLeadingCopyrightLine(trimmed) or std.ascii.eqlIgnoreCase(trimmed, "all rights reserved.")) {
+            continue;
+        }
+        out.has_non_copyright_body = true;
+    }
+    return out;
+}
+
+const LineSpan = struct {
+    start_line: usize,
+    end_line: usize,
+};
+
+fn jsonNumberAsF64(val: std.json.Value) ?f64 {
+    return switch (val) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+fn jsonNumberAsUsize(val: std.json.Value) ?usize {
+    return switch (val) {
+        .integer => |i| if (i >= 0) @intCast(i) else null,
+        else => null,
+    };
+}
+
+/// Evaluates ScanCode Toolkit JSON output for a single root license file against the strict
+/// whole-file match rule:
+/// - Exactly one scanned file entry, `license_clues` empty, `license_detections.len == 1`.
+/// - Single recognized `detected_license_expression_spdx` with NO `LicenseRef-scancode-` and NO `AND`.
+/// - Every match in `license_detections[0].matches` has `score >= 99.0`, `match_coverage >= 99.0`,
+///   `rule_relevance >= 100.0`, and matches the same SPDX expression, with at least one full-text
+///   rule (`.LICENSE` / `matched_length >= 50`) or `1-spdx-id` match.
+/// - Every non-empty line in `file_text` is covered by some match `[start_line, end_line]` or is
+///   a leading copyright line before the first matched line.
+/// Returns an owned SPDX identifier, or `null` (`UNKNOWN`).
+pub fn parseScanCodeResult(
+    allocator: Allocator,
+    json_bytes: []const u8,
+    file_text: []const u8,
+) Allocator.Error!?[]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return null;
+    const files_val = parsed.value.object.get("files") orelse return null;
+    if (files_val != .array or files_val.array.items.len != 1) return null;
+    const file_obj = files_val.array.items[0];
+    if (file_obj != .object) return null;
+
+    if (file_obj.object.get("license_clues")) |clues_val| {
+        if (clues_val != .array or clues_val.array.items.len != 0) return null;
+    }
+
+    const spdx_val = file_obj.object.get("detected_license_expression_spdx") orelse return null;
+    if (spdx_val != .string) return null;
+    const spdx = std.mem.trim(u8, spdx_val.string, " \t\r\n");
+    if (spdx.len == 0) return null;
+    if (containsIgnoreCase(spdx, "LicenseRef-scancode-")) return null;
+    if (containsIgnoreCase(spdx, " AND ")) return null;
+    if (classifySpdx(spdx) == .unknown_or_missing) return null;
+
+    const dets_val = file_obj.object.get("license_detections") orelse return null;
+    if (dets_val != .array or dets_val.array.items.len != 1) return null;
+    const det_obj = dets_val.array.items[0];
+    if (det_obj != .object) return null;
+
+    const matches_val = det_obj.object.get("matches") orelse return null;
+    if (matches_val != .array or matches_val.array.items.len == 0) return null;
+
+    var spans: std.ArrayListUnmanaged(LineSpan) = .empty;
+    defer spans.deinit(allocator);
+    var first_body_match_line: usize = std.math.maxInt(usize);
+    var has_full_or_spdx_match = false;
+
+    for (matches_val.array.items) |m_val| {
+        if (m_val != .object) return null;
+        const m_obj = m_val.object;
+        const score = jsonNumberAsF64(m_obj.get("score") orelse return null) orelse return null;
+        const cov = jsonNumberAsF64(m_obj.get("match_coverage") orelse return null) orelse return null;
+        const rel = jsonNumberAsF64(m_obj.get("rule_relevance") orelse return null) orelse return null;
+        if (score < 99.0 or cov < 99.0 or rel < 100.0) return null;
+
+        const m_spdx_val = m_obj.get("license_expression_spdx") orelse return null;
+        if (m_spdx_val != .string) return null;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, m_spdx_val.string, " \t"), spdx)) return null;
+
+        const start_line = jsonNumberAsUsize(m_obj.get("start_line") orelse return null) orelse return null;
+        const end_line = jsonNumberAsUsize(m_obj.get("end_line") orelse return null) orelse return null;
+        if (start_line == 0 or end_line < start_line) return null;
+        try spans.append(allocator, .{ .start_line = start_line, .end_line = end_line });
+
+        const rule_id = if (m_obj.get("rule_identifier")) |v| (if (v == .string) v.string else "") else "";
+        const matcher = if (m_obj.get("matcher")) |v| (if (v == .string) v.string else "") else "";
+        const matched_len = if (m_obj.get("matched_length")) |v| (jsonNumberAsUsize(v) orelse 0) else 0;
+        if (std.mem.endsWith(u8, rule_id, ".LICENSE") or matched_len >= 50 or std.mem.eql(u8, matcher, "1-spdx-id")) {
+            has_full_or_spdx_match = true;
+            if (start_line < first_body_match_line) first_body_match_line = start_line;
+        }
+    }
+
+    if (!has_full_or_spdx_match) return null;
+
+    // Whole-file line coverage check: every non-empty line must be inside a matched span,
+    // except leading copyright notice lines appearing before the matched license body
+    // (a title line such as "MIT License" may precede the copyright line).
+    var src = file_text;
+    if (src.len >= 3 and src[0] == 0xEF and src[1] == 0xBB and src[2] == 0xBF) {
+        src = src[3..];
+    }
+    var lineno: usize = 0;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |raw_line| {
+        lineno += 1;
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len == 0) continue;
+
+        var covered = false;
+        for (spans.items) |sp| {
+            if (lineno >= sp.start_line and lineno <= sp.end_line) {
+                covered = true;
+                break;
+            }
+        }
+        if (covered) continue;
+
+        if (lineno < first_body_match_line and (isLeadingCopyrightLine(trimmed) or std.ascii.eqlIgnoreCase(trimmed, "all rights reserved."))) {
+            continue;
+        }
+        return null;
+    }
+
+    return try allocator.dupe(u8, spdx);
+}
+
+fn pinMarkerValid(allocator: Allocator, venv_dir: []const u8) bool {
+    const marker_path = std.fmt.allocPrint(allocator, "{s}/.qpk-scancode-pin", .{venv_dir}) catch return false;
+    defer allocator.free(marker_path);
+    const data = readWholeRegularFileAlloc(allocator, marker_path, 4096) orelse return false;
+    defer allocator.free(data);
+    return std.mem.eql(u8, std.mem.trim(u8, data, " \t\r\n"), SCANCODE_PIN_MARKER);
+}
+
+fn executableExists(allocator: Allocator, path: []const u8) bool {
+    const pz = allocator.dupeSentinel(u8, path, 0) catch return false;
+    defer allocator.free(pz);
+    return std.c.access(pz.ptr, std.c.X_OK) == 0;
+}
+
+fn findVerifiedScanCodeInRoot(allocator: Allocator, qpk_home: []const u8) Allocator.Error!?[]u8 {
+    const venv_dir = try std.fmt.allocPrint(allocator, "{s}/tools/scancode-{s}", .{ std.mem.trimEnd(u8, qpk_home, "/"), SCANCODE_VERSION });
+    defer allocator.free(venv_dir);
+    if (!pinMarkerValid(allocator, venv_dir)) return null;
+    const bin = try std.fmt.allocPrint(allocator, "{s}/bin/scancode", .{venv_dir});
+    errdefer allocator.free(bin);
+    if (!executableExists(allocator, bin)) {
+        allocator.free(bin);
+        return null;
+    }
+    return bin;
+}
+
+fn findPython312Plus(allocator: Allocator, io: std.Io) Allocator.Error!?[]const u8 {
+    const candidates = [_][]const u8{ "python3.12", "python3.13", "python3" };
+    for (candidates) |cand| {
+        const res = std.process.run(allocator, io, .{
+            .argv = &.{ cand, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" },
+            .stdout_limit = .limited(256),
+            .stderr_limit = .limited(256),
+        }) catch continue;
+        allocator.free(res.stdout);
+        allocator.free(res.stderr);
+        switch (res.term) {
+            .exited => |code| if (code == 0) return cand,
+            else => {},
+        }
     }
     return null;
 }
 
-// ── File Helpers (No-Follow / Symlink Safe) ──────────────────────────────────
+/// Ensures the hash-pinned `scancode-toolkit-mini==33.0.0` binary is installed under
+/// `$QUICKPACK_HOME/tools/scancode-33.0.0/bin/scancode` (falling back to a verified
+/// `$HOME/.quickpack/tools/scancode-33.0.0/bin/scancode` when `QUICKPACK_HOME` is overridden).
+/// Installs automatically on first use with `pip install --require-hashes --only-binary=:all: --no-deps`.
+pub fn ensurePinnedScanCodeBin(allocator: Allocator, io: std.Io) Allocator.Error!?[]u8 {
+    var primary_home: ?[]u8 = null;
+    defer if (primary_home) |h| allocator.free(h);
+    var default_home: ?[]u8 = null;
+    defer if (default_home) |h| allocator.free(h);
 
-fn lstatFileTypeZ(path_z: [*:0]const u8) ?u32 {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            std.posix.AT.FDCWD,
-            path_z,
-            std.os.linux.AT.SYMLINK_NOFOLLOW,
-            .{ .TYPE = true },
-            &stx,
-        );
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return stx.mode & std.c.S.IFMT;
-    } else {
-        var st: std.c.Stat = undefined;
-        const rc = std.c.fstatat(std.posix.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW);
-        if (std.posix.errno(rc) != .SUCCESS) return null;
-        return @as(u32, @intCast(st.mode)) & std.c.S.IFMT;
+    if (std.c.getenv("QUICKPACK_HOME")) |qh| {
+        const span = std.mem.span(qh);
+        if (span.len > 0) primary_home = try allocator.dupe(u8, span);
     }
+    if (std.c.getenv("HOME")) |home| {
+        const span = std.mem.span(home);
+        if (span.len > 0) default_home = try std.fmt.allocPrint(allocator, "{s}/.quickpack", .{span});
+    }
+
+    if (primary_home) |ph| {
+        if (try findVerifiedScanCodeInRoot(allocator, ph)) |bin| return bin;
+    }
+    if (default_home) |dh| {
+        if (try findVerifiedScanCodeInRoot(allocator, dh)) |bin| return bin;
+    }
+
+    const install_home = primary_home orelse default_home orelse {
+        std.debug.print("qpk: [LICENSE] cannot install pinned ScanCode {s}: neither QUICKPACK_HOME nor HOME is set\n", .{SCANCODE_VERSION});
+        return null;
+    };
+
+    // Verify embedded hash-pinned requirements digest before running pip.
+    var req_digest: [32]u8 = undefined;
+    Sha256.hash(SCANCODE_PIN_REQUIREMENTS, &req_digest, .{});
+    const req_hex = std.fmt.bytesToHex(req_digest, .lower);
+    if (!std.mem.eql(u8, &req_hex, SCANCODE_PIN_SHA256)) {
+        std.debug.print("qpk: [LICENSE] embedded ScanCode requirements digest mismatch (fail-closed)\n", .{});
+        return null;
+    }
+
+    const tools_dir = try std.fmt.allocPrint(allocator, "{s}/tools", .{std.mem.trimEnd(u8, install_home, "/")});
+    defer allocator.free(tools_dir);
+    std.Io.Dir.cwd().createDirPath(io, tools_dir) catch {
+        std.debug.print("qpk: [LICENSE] failed to create tool directory '{s}' for pinned ScanCode {s}\n", .{ tools_dir, SCANCODE_VERSION });
+        return null;
+    };
+
+    const lock_path = try std.fmt.allocPrintSentinel(allocator, "{s}/.scancode-{s}.lock", .{ tools_dir, SCANCODE_VERSION }, 0);
+    defer allocator.free(lock_path);
+    const lock_fd = std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        lock_path.ptr,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true },
+        0o600,
+    ) catch {
+        std.debug.print("qpk: [LICENSE] failed to lock ScanCode install directory '{s}'\n", .{tools_dir});
+        return null;
+    };
+    defer _ = std.c.close(lock_fd);
+    if (flock(lock_fd, 2) != 0) {
+        std.debug.print("qpk: [LICENSE] failed to acquire exclusive lock for ScanCode install\n", .{});
+        return null;
+    }
+
+    // Re-check after acquiring lock in case a concurrent process finished installing.
+    if (try findVerifiedScanCodeInRoot(allocator, install_home)) |bin| return bin;
+
+    const py = (try findPython312Plus(allocator, io)) orelse {
+        std.debug.print("qpk: [LICENSE] Python >= 3.12 is required to install pinned ScanCode {s}\n", .{SCANCODE_VERSION});
+        return null;
+    };
+
+    const pid = std.c.getpid();
+    const tmp_venv = try std.fmt.allocPrintSentinel(allocator, "{s}/scancode-{s}.tmp.{d}", .{ tools_dir, SCANCODE_VERSION, pid }, 0);
+    defer allocator.free(tmp_venv);
+    const final_venv = try std.fmt.allocPrintSentinel(allocator, "{s}/scancode-{s}", .{ tools_dir, SCANCODE_VERSION }, 0);
+    defer allocator.free(final_venv);
+    const req_file = try std.fmt.allocPrint(allocator, "{s}/scancode-{s}.req.{d}.txt", .{ tools_dir, SCANCODE_VERSION, pid });
+    defer allocator.free(req_file);
+    defer std.Io.Dir.cwd().deleteFile(io, req_file) catch {};
+
+    std.Io.Dir.cwd().deleteTree(io, tmp_venv) catch {};
+    var keep_tmp = false;
+    defer if (!keep_tmp) std.Io.Dir.cwd().deleteTree(io, tmp_venv) catch {};
+
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = req_file, .data = SCANCODE_PIN_REQUIREMENTS }) catch {
+        std.debug.print("qpk: [LICENSE] failed to write pinned ScanCode requirements file\n", .{});
+        return null;
+    };
+
+    std.debug.print("qpk: installing pinned ScanCode Toolkit {s} into {s}...\n", .{ SCANCODE_VERSION, final_venv });
+
+    const venv_res = std.process.run(allocator, io, .{
+        .argv = &.{ py, "-m", "venv", tmp_venv },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch {
+        std.debug.print("qpk: [LICENSE] failed to create Python venv for pinned ScanCode {s}\n", .{SCANCODE_VERSION});
+        return null;
+    };
+    defer allocator.free(venv_res.stdout);
+    defer allocator.free(venv_res.stderr);
+    const venv_ok = switch (venv_res.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!venv_ok) {
+        std.debug.print("qpk: [LICENSE] `python3 -m venv` failed for ScanCode {s}: {s}\n", .{ SCANCODE_VERSION, std.mem.trim(u8, venv_res.stderr, " \t\r\n") });
+        return null;
+    }
+
+    const pip_bin = try std.fmt.allocPrint(allocator, "{s}/bin/pip", .{tmp_venv});
+    defer allocator.free(pip_bin);
+    const pip_res = std.process.run(allocator, io, .{
+        .argv = &.{ pip_bin, "install", "--quiet", "--disable-pip-version-check", "--require-hashes", "--only-binary=:all:", "--no-deps", "-r", req_file },
+        .stdout_limit = .limited(128 * 1024),
+        .stderr_limit = .limited(128 * 1024),
+    }) catch {
+        std.debug.print("qpk: [LICENSE] failed to run pip for pinned ScanCode {s}\n", .{SCANCODE_VERSION});
+        return null;
+    };
+    defer allocator.free(pip_res.stdout);
+    defer allocator.free(pip_res.stderr);
+    const pip_ok = switch (pip_res.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!pip_ok) {
+        std.debug.print("qpk: [LICENSE] hash-pinned ScanCode {s} wheel install failed: {s}\n", .{ SCANCODE_VERSION, std.mem.trim(u8, pip_res.stderr, " \t\r\n") });
+        return null;
+    }
+
+    const marker_path = try std.fmt.allocPrint(allocator, "{s}/.qpk-scancode-pin", .{tmp_venv});
+    defer allocator.free(marker_path);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = SCANCODE_PIN_MARKER ++ "\n" }) catch return null;
+
+    std.Io.Dir.cwd().deleteTree(io, final_venv) catch {};
+    if (rename(tmp_venv.ptr, final_venv.ptr) != 0) {
+        std.debug.print("qpk: [LICENSE] failed to activate pinned ScanCode venv at '{s}'\n", .{final_venv});
+        return null;
+    }
+    keep_tmp = true;
+
+    return try findVerifiedScanCodeInRoot(allocator, install_home);
 }
 
-fn readRegularPrefixAlloc(allocator: Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
+fn libmagicInstallHint() []const u8 {
+    return if (builtin.os.tag == .macos)
+        "install libmagic (`brew install libmagic`)"
+    else
+        "install libmagic (`sudo apt-get install -y libmagic1`)";
+}
+
+/// Identifies a single root license file at `file_path` (with already-read contents `raw`):
+/// - Rejects NUL bytes.
+/// - Pure `SPDX-License-Identifier:`-only root files (with optional leading copyright lines) are
+///   accepted directly.
+/// - Any full-text root license file (or `SPDX-License-Identifier:` accompanied by license body)
+///   is identified via pinned ScanCode Toolkit `33.0.0` using the strict whole-file match rule.
+/// - Missing/failing ScanCode or missing OS `libmagic` emits a clear message and returns `null` (`UNKNOWN`).
+pub fn identifyLicenseFileWithBin(
+    allocator: Allocator,
+    io: std.Io,
+    file_path: []const u8,
+    raw: []const u8,
+    scancode_bin_override: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    if (std.mem.indexOfScalar(u8, raw, 0) != null) return null;
+
+    const hdr = inspectSpdxHeaderLines(raw);
+    if (hdr.has_any_spdx_line) {
+        if (hdr.conflict) return null;
+        const id = hdr.id orelse return null;
+        if (classifySpdx(id) == .unknown_or_missing) return null;
+        if (!hdr.has_non_copyright_body) {
+            return try allocator.dupe(u8, id);
+        }
+    }
+
+    var owned_bin: ?[]u8 = null;
+    defer if (owned_bin) |b| allocator.free(b);
+    const bin_path = scancode_bin_override orelse blk: {
+        owned_bin = try ensurePinnedScanCodeBin(allocator, io);
+        break :blk owned_bin orelse {
+            std.debug.print("qpk: [LICENSE] ScanCode {s} unavailable for '{s}'; treating license as UNKNOWN ({s})\n", .{
+                SCANCODE_VERSION,
+                file_path,
+                libmagicInstallHint(),
+            });
+            return null;
+        };
+    };
+
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{
+            bin_path,
+            "--license",
+            "--license-score",
+            "0",
+            "--unknown-licenses",
+            "--processes",
+            "0",
+            "--quiet",
+            "--json",
+            "-",
+            file_path,
+        },
+        .stdout_limit = .limited(MAX_SCANCODE_JSON_BYTES),
+        .stderr_limit = .limited(256 * 1024),
+    }) catch |err| {
+        std.debug.print("qpk: [LICENSE] failed to execute ScanCode '{s}' on '{s}' ({s}); treating license as UNKNOWN\n", .{
+            bin_path,
+            file_path,
+            @errorName(err),
+        });
+        return null;
+    };
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    const exited_ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!exited_ok) {
+        if (containsIgnoreCase(res.stderr, "libmagic") or containsIgnoreCase(res.stderr, "magic.mgc") or containsIgnoreCase(res.stderr, "NoMagicLibError")) {
+            std.debug.print("qpk: [LICENSE] ScanCode failed on '{s}' because OS libmagic is missing; {s} (treating license as UNKNOWN)\n", .{
+                file_path,
+                libmagicInstallHint(),
+            });
+        } else {
+            const msg = std.mem.trim(u8, res.stderr, " \t\r\n");
+            const snip = msg[0..@min(msg.len, 240)];
+            std.debug.print("qpk: [LICENSE] ScanCode failed on '{s}': {s} (treating license as UNKNOWN)\n", .{
+                file_path,
+                if (snip.len > 0) snip else "non-zero exit",
+            });
+        }
+        return null;
+    }
+
+    const matched = (try parseScanCodeResult(allocator, res.stdout, raw)) orelse return null;
+    errdefer allocator.free(matched);
+
+    if (hdr.has_any_spdx_line) {
+        const id = hdr.id orelse {
+            allocator.free(matched);
+            return null;
+        };
+        if (!std.ascii.eqlIgnoreCase(stripSpdxModifiers(matched), stripSpdxModifiers(id))) {
+            allocator.free(matched);
+            return null;
+        }
+    }
+    return matched;
+}
+
+// ── File Helpers (No-Follow, Whole-File Read Without Truncation) ─────────────
+
+fn readWholeRegularFileAlloc(allocator: Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
     const pz = allocator.dupeSentinel(u8, path, 0) catch return null;
     defer allocator.free(pz);
 
@@ -507,21 +905,44 @@ fn readRegularPrefixAlloc(allocator: Allocator, path: []const u8, max_bytes: usi
     ) catch return null;
     defer _ = std.c.close(fd);
 
-    const ftype = lstatFileTypeZ(pz.ptr) orelse return null;
-    if (ftype != std.c.S.IFREG) return null;
-
-    const buf = allocator.alloc(u8, max_bytes) catch return null;
-    defer allocator.free(buf);
-    var total: usize = 0;
-    while (total < max_bytes) {
-        const n = std.posix.read(fd, buf[total..]) catch return null;
-        if (n == 0) break;
-        total += n;
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx);
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        if ((stx.mode & std.c.S.IFMT) != std.c.S.IFREG) return null;
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return null;
+        if ((@as(u32, @intCast(st.mode)) & std.c.S.IFMT) != std.c.S.IFREG) return null;
     }
-    return allocator.dupe(u8, buf[0..total]) catch null;
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var chunk: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(fd, &chunk) catch return null;
+        if (n == 0) break;
+        if (buf.items.len + n > max_bytes) {
+            buf.deinit(allocator);
+            return null;
+        }
+        buf.appendSlice(allocator, chunk[0..n]) catch {
+            buf.deinit(allocator);
+            return null;
+        };
+    }
+    return buf.toOwnedSlice(allocator) catch null;
 }
 
-const LICENSE_FILENAMES = [_][]const u8{
+const STANDARD_ROOT_LICENSE_FILENAMES = [_][]const u8{
+    "LICENSE",
+    "LICENSE.md",
+    "LICENSE.txt",
+    "COPYING",
+    "COPYING.md",
+};
+
+const ATTRIBUTION_LICENSE_FILENAMES = [_][]const u8{
     "LICENSE",
     "LICENSE.txt",
     "LICENSE.md",
@@ -542,8 +963,15 @@ const NOTICE_FILENAMES = [_][]const u8{
     "NOTICE.md",
 };
 
+pub fn isStandardRootLicenseFileName(name: []const u8) bool {
+    for (STANDARD_ROOT_LICENSE_FILENAMES) |cand| {
+        if (std.ascii.eqlIgnoreCase(name, cand)) return true;
+    }
+    return false;
+}
+
 pub fn isLicenseFileName(name: []const u8) bool {
-    for (LICENSE_FILENAMES) |cand| {
+    for (ATTRIBUTION_LICENSE_FILENAMES) |cand| {
         if (std.ascii.eqlIgnoreCase(name, cand)) return true;
     }
     return false;
@@ -556,106 +984,6 @@ pub fn isNoticeFileName(name: []const u8) bool {
     return false;
 }
 
-const MAX_LICENSE_WALK_DEPTH: usize = 32;
-const MAX_LICENSE_TEXT_BYTES: usize = 64 * 1024;
-
-fn isLicenseLikeName(name: []const u8) bool {
-    return startsWithIgnoreCase(name, "LICENSE") or
-        startsWithIgnoreCase(name, "COPYING") or
-        startsWithIgnoreCase(name, "UNLICENSE");
-}
-
-fn isNoticeLikeName(name: []const u8) bool {
-    return startsWithIgnoreCase(name, "NOTICE");
-}
-
-const PrefixRead = union(enum) {
-    ok: []u8,
-    unreadable,
-    not_regular,
-};
-
-/// Reads up to `max_bytes` from a regular file, distinguishing an unreadable
-/// file from a readable one so callers can fail closed on walk errors.
-fn readRegularPrefixChecked(allocator: Allocator, path: []const u8, max_bytes: usize) Allocator.Error!PrefixRead {
-    const pz = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(pz);
-
-    const ftype = lstatFileTypeZ(pz.ptr) orelse return .unreadable;
-    if (ftype != std.c.S.IFREG) return .not_regular;
-
-    const fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        pz.ptr,
-        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
-        0,
-    ) catch return .unreadable;
-    defer _ = std.c.close(fd);
-
-    const buf = try allocator.alloc(u8, max_bytes);
-    defer allocator.free(buf);
-    var total: usize = 0;
-    while (total < max_bytes) {
-        const n = std.posix.read(fd, buf[total..]) catch return .unreadable;
-        if (n == 0) break;
-        total += n;
-    }
-    return .{ .ok = try allocator.dupe(u8, buf[0..total]) };
-}
-
-fn looksBinaryPrefix(prefix: []const u8) bool {
-    return std.mem.indexOfScalar(u8, prefix, 0) != null;
-}
-
-fn extractQuotedFieldFromLine(raw: []const u8) ?[]const u8 {
-    const t = std.mem.trim(u8, raw, " \t\r,");
-    if (t.len < 2) return null;
-    if (t[0] == '"') {
-        const end = std.mem.indexOfScalarPos(u8, t, 1, '"') orelse return null;
-        return t[1..end];
-    }
-    if (t[0] == '\'') {
-        const end = std.mem.indexOfScalarPos(u8, t, 1, '\'') orelse return null;
-        return t[1..end];
-    }
-    return null;
-}
-
-fn parseTomlLicenseField(text: []const u8, section_name: []const u8) ?[]const u8 {
-    var in_sec = false;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        if (line[0] == '[') {
-            in_sec = std.mem.startsWith(u8, line, section_name);
-            continue;
-        }
-        if (!in_sec) continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        const key = std.mem.trim(u8, line[0..eq], " \t");
-        if (!std.mem.eql(u8, key, "license")) continue;
-        const rhs = std.mem.trim(u8, line[eq + 1 ..], " \t");
-        if (extractQuotedFieldFromLine(rhs)) |q| return q;
-        // pyproject.toml inline table: `license = { text = "MIT" }`
-        if (std.mem.indexOf(u8, rhs, "text")) |ti| {
-            if (std.mem.indexOfScalarPos(u8, rhs, ti, '=')) |teq| {
-                if (extractQuotedFieldFromLine(rhs[teq + 1 ..])) |q| return q;
-            }
-        }
-    }
-    return null;
-}
-
-fn parsePackageJsonLicense(allocator: Allocator, text: []const u8) ?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const lv = parsed.value.object.get("license") orelse return null;
-    if (lv != .string or lv.string.len == 0) return null;
-    return allocator.dupe(u8, lv.string) catch null;
-}
-
 // ── License Findings, Report & Compliance Evaluation ─────────────────────────
 
 pub const LicenseFinding = struct {
@@ -663,42 +991,11 @@ pub const LicenseFinding = struct {
     spdx: []u8,
     category: LicenseCategory,
     from_source_header: bool = false,
-    from_embedded_notice: bool = false,
 
     pub fn deinit(self: *LicenseFinding, a: Allocator) void {
         a.free(self.path);
         a.free(self.spdx);
     }
-};
-
-pub const WalkErrorKind = enum {
-    unreadable,
-    symlink,
-    depth_exceeded,
-    special_file,
-
-    fn label(self: WalkErrorKind) []const u8 {
-        return switch (self) {
-            .unreadable => "UNREADABLE",
-            .symlink => "SYMLINK",
-            .depth_exceeded => "DEPTH_EXCEEDED",
-            .special_file => "SPECIAL_FILE",
-        };
-    }
-
-    fn reason(self: WalkErrorKind) []const u8 {
-        return switch (self) {
-            .unreadable => "license scan could not read package content (fail-closed)",
-            .symlink => "symlink inside package tree cannot be classified for license compliance (fail-closed)",
-            .depth_exceeded => "package directory nesting exceeds license scan depth limit (fail-closed)",
-            .special_file => "special file inside package tree cannot be classified for license compliance (fail-closed)",
-        };
-    }
-};
-
-pub const WalkError = struct {
-    path: []u8,
-    kind: WalkErrorKind,
 };
 
 pub const LicenseReport = struct {
@@ -714,7 +1011,6 @@ pub const LicenseReport = struct {
     block_path: ?[]u8 = null,
     block_spdx: ?[]u8 = null,
     block_reason: ?[]u8 = null,
-    walk_error: ?WalkError = null,
 
     pub fn init(allocator: Allocator) LicenseReport {
         return .{ .allocator = allocator };
@@ -730,24 +1026,12 @@ pub const LicenseReport = struct {
         if (self.block_path) |s| a.free(s);
         if (self.block_spdx) |s| a.free(s);
         if (self.block_reason) |s| a.free(s);
-        if (self.walk_error) |we| a.free(we.path);
     }
 
     fn addFinding(
         self: *LicenseReport,
         path: []const u8,
         spdx: []const u8,
-        from_source_header: bool,
-    ) Allocator.Error!void {
-        try self.addFindingKind(path, spdx, from_source_header, false);
-    }
-
-    fn addFindingKind(
-        self: *LicenseReport,
-        path: []const u8,
-        spdx: []const u8,
-        from_source_header: bool,
-        from_embedded_notice: bool,
     ) Allocator.Error!void {
         const a = self.allocator;
         const p_dup = try a.dupe(u8, path);
@@ -758,14 +1042,8 @@ pub const LicenseReport = struct {
             .path = p_dup,
             .spdx = s_dup,
             .category = classifySpdx(spdx),
-            .from_source_header = from_source_header,
-            .from_embedded_notice = from_embedded_notice,
+            .from_source_header = false,
         });
-    }
-
-    fn setWalkError(self: *LicenseReport, path: []const u8, kind: WalkErrorKind) Allocator.Error!void {
-        if (self.walk_error != null) return;
-        self.walk_error = .{ .path = try self.allocator.dupe(u8, path), .kind = kind };
     }
 
     fn addWarning(self: *LicenseReport, msg: []const u8) Allocator.Error!void {
@@ -784,144 +1062,15 @@ pub const LicenseReport = struct {
     }
 };
 
-fn spdxNamesEqual(a: []const u8, b: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(stripSpdxModifiers(a), stripSpdxModifiers(b));
+fn readDirEntry(dir: *std.c.DIR) error{ReadDirFailed}!?*std.c.dirent {
+    std.c._errno().* = 0;
+    if (std.c.readdir(dir)) |ent| return ent;
+    if (std.c._errno().* != 0) return error.ReadDirFailed;
+    return null;
 }
 
-/// Classifies one regular file encountered during the recursive license walk.
-/// Recognizes license/notice files and ecosystem manifests at any depth, and
-/// scans every readable text file for SPDX headers and embedded license notices.
-fn handleLicenseWalkFile(
-    allocator: Allocator,
-    report: *LicenseReport,
-    path: []const u8,
-    name: []const u8,
-    depth: usize,
-    root_has_mit: *bool,
-    root_has_apache: *bool,
-) Allocator.Error!void {
-    const txt = switch (try readRegularPrefixChecked(allocator, path, MAX_LICENSE_TEXT_BYTES)) {
-        .ok => |t| t,
-        .unreadable, .not_regular => {
-            try report.setWalkError(path, .unreadable);
-            return;
-        },
-    };
-    defer allocator.free(txt);
-
-    if (isNoticeLikeName(name)) {
-        report.has_notice_file = true;
-        report.requires_attribution = true;
-        if (fingerprintLicenseBody(txt, false)) |fp| {
-            try report.addFinding(path, fp, false);
-        }
-        return;
-    }
-
-    if (isLicenseLikeName(name)) {
-        report.has_license_file = true;
-        const fp = fingerprintLicenseText(txt) orelse "UNKNOWN";
-        try report.addFinding(path, fp, false);
-        if (depth == 0) {
-            if (std.ascii.eqlIgnoreCase(fp, "MIT")) root_has_mit.* = true;
-            if (std.ascii.eqlIgnoreCase(fp, "Apache-2.0")) root_has_apache.* = true;
-        }
-        return;
-    }
-
-    if (std.mem.eql(u8, name, "Cargo.toml")) {
-        if (parseTomlLicenseField(txt, "[package]")) |lic| {
-            try report.addFinding(path, lic, false);
-        }
-    } else if (std.mem.eql(u8, name, "pyproject.toml")) {
-        if (parseTomlLicenseField(txt, "[project]")) |lic| {
-            try report.addFinding(path, lic, false);
-        }
-    } else if (std.mem.eql(u8, name, "package.json")) {
-        if (parsePackageJsonLicense(allocator, txt)) |lic| {
-            defer allocator.free(lic);
-            try report.addFinding(path, lic, false);
-        }
-    }
-
-    if (looksBinaryPrefix(txt)) return;
-
-    const spdx_opt = extractSpdxFromHeader(txt);
-    if (spdx_opt) |spdx| {
-        try report.addFinding(path, spdx, true);
-    }
-    if (fingerprintLicenseBody(txt, false)) |body_fp| {
-        const duplicate = if (spdx_opt) |spdx| spdxNamesEqual(spdx, body_fp) else false;
-        if (!duplicate) {
-            try report.addFindingKind(path, body_fp, false, true);
-        }
-    }
-}
-
-fn walkLicenseTree(
-    allocator: Allocator,
-    report: *LicenseReport,
-    dir_path: []const u8,
-    depth: usize,
-    root_has_mit: *bool,
-    root_has_apache: *bool,
-) Allocator.Error!void {
-    if (depth > MAX_LICENSE_WALK_DEPTH) {
-        try report.setWalkError(dir_path, .depth_exceeded);
-        return;
-    }
-
-    const dir_z = try allocator.dupeSentinel(u8, dir_path, 0);
-    defer allocator.free(dir_z);
-
-    const dir_fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        dir_z.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    ) catch {
-        try report.setWalkError(dir_path, .unreadable);
-        return;
-    };
-
-    const dir = std.c.fdopendir(dir_fd) orelse {
-        _ = std.c.close(dir_fd);
-        try report.setWalkError(dir_path, .unreadable);
-        return;
-    };
-    defer _ = std.c.closedir(dir);
-
-    while (true) {
-        std.c._errno().* = 0;
-        const ent = std.c.readdir(dir) orelse {
-            if (std.c._errno().* != 0) try report.setWalkError(dir_path, .unreadable);
-            break;
-        };
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
-        defer allocator.free(child);
-        const child_z = try allocator.dupeSentinel(u8, child, 0);
-        defer allocator.free(child_z);
-
-        const ftype = lstatFileTypeZ(child_z.ptr) orelse {
-            try report.setWalkError(child, .unreadable);
-            continue;
-        };
-        switch (ftype) {
-            std.c.S.IFDIR => try walkLicenseTree(allocator, report, child, depth + 1, root_has_mit, root_has_apache),
-            std.c.S.IFREG => try handleLicenseWalkFile(allocator, report, child, name, depth, root_has_mit, root_has_apache),
-            std.c.S.IFLNK => try report.setWalkError(child, .symlink),
-            else => try report.setWalkError(child, .special_file),
-        }
-    }
-}
-
-/// Scans `pkg_dir` for all license declarations (`quickpack.yaml`, `LICENSE*`/`COPYING*`/`NOTICE*`,
-/// `Cargo.toml`, `package.json`, `pyproject.toml`, and per-file `SPDX-License-Identifier:` headers)
-/// and evaluates fail-closed compliance against `policy_opt`.
-/// When `is_code_pkg` is true (`backend`, `kernel`, `lib`), missing license metadata fails closed
-/// unless `policy.allow_unknown == true`.
+/// Identifies the license of `pkg_dir` using the 3-rule root-license / manifest model and
+/// evaluates compliance against `policy_opt`.
 pub fn checkPackageLicense(
     allocator: Allocator,
     io: std.Io,
@@ -929,82 +1078,143 @@ pub fn checkPackageLicense(
     is_code_pkg: bool,
     policy_opt: ?*const LicensePolicy,
 ) Allocator.Error!LicenseReport {
-    _ = io;
+    return checkPackageLicenseWithBin(allocator, io, pkg_dir, is_code_pkg, policy_opt, null);
+}
+
+pub fn checkPackageLicenseWithBin(
+    allocator: Allocator,
+    io: std.Io,
+    pkg_dir: []const u8,
+    is_code_pkg: bool,
+    policy_opt: ?*const LicensePolicy,
+    scancode_bin_override: ?[]const u8,
+) Allocator.Error!LicenseReport {
+    _ = is_code_pkg;
     var report = LicenseReport.init(allocator);
     errdefer report.deinit();
 
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     if (clean_dir.len == 0) return report;
 
-    // 1. Check `quickpack.yaml` and synthesized `.quickpack-adapted.yaml` (`package.license`),
-    //    so adapted packages are judged on their post-adapter manifest too.
-    for ([_][]const u8{ "quickpack.yaml", ".quickpack-adapted.yaml" }) |manifest_name| {
-        const qpk_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, manifest_name });
-        defer allocator.free(qpk_path);
-        if (readRegularPrefixAlloc(allocator, qpk_path, 256 * 1024)) |qtxt| {
-            defer allocator.free(qtxt);
-            if (yaml.parse(allocator, qtxt)) |doc_val| {
-                var doc = doc_val;
-                defer doc.deinit();
-                if (doc.asMap()) |rm| {
-                    const pkg_m = rm.getMap("package") orelse rm;
-                    if (pkg_m.getString("license")) |lic| {
-                        const trimmed = std.mem.trim(u8, lic, " \t");
-                        if (trimmed.len > 0) {
-                            try report.addFinding(qpk_path, trimmed, false);
-                        }
-                    }
-                }
-            } else |_| {}
-        }
+    // 1. Inspect ONLY the package root directory for standard license files and NOTICE files.
+    var root_license_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (root_license_names.items) |n| allocator.free(n);
+        root_license_names.deinit(allocator);
     }
 
-    // 2. Recursively walk the full package tree: fingerprint every `LICENSE*`, `COPYING*`,
-    //    `UNLICENSE*`, and `NOTICE*` file at any depth, parse nested ecosystem manifests,
-    //    and classify every regular text file for SPDX headers and embedded license notices.
-    //    Walk errors (unreadable entries, symlinks, special files, excessive depth) are
-    //    recorded fail-closed instead of being silently skipped.
-    var root_has_mit = false;
-    var root_has_apache = false;
-    try walkLicenseTree(allocator, &report, clean_dir, 0, &root_has_mit, &root_has_apache);
-
-    // 3. Determine primary license summary (handling dual-license `LICENSE-MIT` + `LICENSE-APACHE` cleanly).
-    if (root_has_mit and root_has_apache) {
-        report.primary_license = try allocator.dupe(u8, "MIT OR Apache-2.0");
-        report.primary_category = .permissive;
-    }
-    if (report.primary_license == null) {
-        for (report.findings.items) |f| {
-            if (!f.from_source_header and f.category != .unknown_or_missing) {
-                report.primary_license = try allocator.dupe(u8, f.spdx);
-                report.primary_category = f.category;
+    const dir_z = try allocator.dupeSentinel(u8, clean_dir, 0);
+    defer allocator.free(dir_z);
+    var dir_read_failed = false;
+    if (std.c.opendir(dir_z.ptr)) |dir| {
+        defer _ = std.c.closedir(dir);
+        while (true) {
+            const ent = readDirEntry(dir) catch {
+                dir_read_failed = true;
                 break;
+            } orelse break;
+            const name = std.mem.sliceTo(&ent.name, 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (isNoticeFileName(name)) {
+                report.has_notice_file = true;
+                report.requires_attribution = true;
+                continue;
+            }
+            if (isStandardRootLicenseFileName(name)) {
+                const dup = try allocator.dupe(u8, name);
+                errdefer allocator.free(dup);
+                try root_license_names.append(allocator, dup);
             }
         }
+    } else {
+        dir_read_failed = true;
     }
-    if (report.primary_license == null and report.findings.items.len > 0) {
-        report.primary_license = try allocator.dupe(u8, report.findings.items[0].spdx);
-        report.primary_category = report.findings.items[0].category;
+
+    std.mem.sort([]u8, root_license_names.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+
+    if (dir_read_failed) {
+        try report.addFinding(clean_dir, "UNKNOWN");
+    } else if (root_license_names.items.len > 0) {
+        // Rule 1: standard root license file(s) determine the package's license.
+        report.has_license_file = true;
+        for (root_license_names.items) |fname| {
+            const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, fname });
+            defer allocator.free(child);
+            if (readWholeRegularFileAlloc(allocator, child, MAX_WHOLE_FILE_BYTES)) |ltxt| {
+                defer allocator.free(ltxt);
+                if (try identifyLicenseFileWithBin(allocator, io, child, ltxt, scancode_bin_override)) |spdx| {
+                    defer allocator.free(spdx);
+                    try report.addFinding(child, spdx);
+                } else {
+                    try report.addFinding(child, "UNKNOWN");
+                }
+            } else {
+                try report.addFinding(child, "UNKNOWN");
+            }
+        }
+    } else {
+        // Rule 2: no standard root license file — use `package.license` from quickpack manifest.
+        var found_manifest_license = false;
+        for ([_][]const u8{ "quickpack.yaml", ".quickpack-adapted.yaml" }) |manifest_name| {
+            const qpk_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, manifest_name });
+            defer allocator.free(qpk_path);
+            if (readWholeRegularFileAlloc(allocator, qpk_path, MAX_WHOLE_FILE_BYTES)) |qtxt| {
+                defer allocator.free(qtxt);
+                if (yaml.parse(allocator, qtxt)) |doc_val| {
+                    var doc = doc_val;
+                    defer doc.deinit();
+                    if (doc.asMap()) |rm| {
+                        const pkg_m = rm.getMap("package") orelse rm;
+                        if (pkg_m.getString("license")) |lic| {
+                            const trimmed = std.mem.trim(u8, lic, " \t\r\n");
+                            if (trimmed.len > 0) {
+                                if (classifySpdx(trimmed) != .unknown_or_missing) {
+                                    try report.addFinding(qpk_path, trimmed);
+                                } else {
+                                    try report.addFinding(qpk_path, "UNKNOWN");
+                                }
+                                found_manifest_license = true;
+                                break;
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+        // Rule 3: neither root license file nor manifest SPDX id -> UNKNOWN.
+        if (!found_manifest_license) {
+            report.primary_license = try allocator.dupe(u8, "UNKNOWN");
+            report.primary_category = .unknown_or_missing;
+        }
+    }
+
+    if (report.findings.items.len > 0) {
+        var best = &report.findings.items[0];
+        for (report.findings.items[1..]) |*f| {
+            if (f.category.restrictivenessRank() > best.category.restrictivenessRank()) {
+                best = f;
+            }
+        }
+        if (report.primary_license) |old| allocator.free(old);
+        report.primary_license = try allocator.dupe(u8, best.spdx);
+        report.primary_category = best.category;
     }
 
     if (report.primary_license) |pl| {
         if (spdxRequiresAttribution(pl)) report.requires_attribution = true;
     }
 
-    // 5. Evaluate fail-closed compliance uniformly across ALL packages and ALL findings
-    // (catching hidden GPL/denied SPDX source headers inside an otherwise permissive repo!).
-    // When `licenses.check: false`, skip blocking while still recording SPDX + attribution.
     const default_pol: LicensePolicy = .{};
     const pol = policy_opt orelse &default_pol;
     const has_explicit_allow = pol.allow.items.len > 0;
     const allow_all = pol.allowsWildcard();
 
     if (pol.check) {
-        if (report.walk_error) |we| {
-            try report.setBlocked(we.path, we.kind.label(), we.kind.reason());
-        }
         for (report.findings.items) |f| {
-            if (report.blocked) break;
             if (pol.isExplicitlyDenied(f.spdx)) {
                 try report.setBlocked(f.path, f.spdx, "explicitly denied by licenses.deny");
                 break;
@@ -1014,11 +1224,7 @@ pub fn checkPackageLicense(
                 if (pol.isExplicitlyAllowed(f.spdx)) continue;
                 if (f.category == .unknown_or_missing and pol.allow_unknown) continue;
                 if ((f.category == .weak_copyleft or f.category == .strong_copyleft) and pol.allow_copyleft) continue;
-                const reason = if (f.from_source_header)
-                    "source SPDX-License-Identifier is not in licenses.allow (fail-closed)"
-                else
-                    "detected license is not in licenses.allow (fail-closed)";
-                try report.setBlocked(f.path, f.spdx, reason);
+                try report.setBlocked(f.path, f.spdx, "detected license is not in licenses.allow (fail-closed)");
                 break;
             }
             switch (f.category) {
@@ -1032,11 +1238,7 @@ pub fn checkPackageLicense(
                 },
                 .strong_copyleft => {
                     if (!pol.allow_copyleft) {
-                        const reason = if (f.from_source_header)
-                            "strong-copyleft SPDX-License-Identifier detected in source file (fail-closed)"
-                        else
-                            "strong-copyleft license blocked by default (add to licenses.allow to permit)";
-                        try report.setBlocked(f.path, f.spdx, reason);
+                        try report.setBlocked(f.path, f.spdx, "strong-copyleft license blocked by default (add to licenses.allow to permit)");
                         break;
                     }
                 },
@@ -1053,22 +1255,19 @@ pub fn checkPackageLicense(
             }
         }
 
-        // 6. Missing license check: fail-closed uniformly across ALL packages unless `allow_unknown: true` or `allow: ["*"]`!
         if (!report.blocked and report.findings.items.len == 0) {
             if (!pol.allow_unknown and !allow_all) {
                 try report.setBlocked(
                     clean_dir,
-                    "MISSING",
-                    "no LICENSE/COPYING file, package.license, or SPDX-License-Identifier found (fail-closed)",
+                    "UNKNOWN",
+                    "no standard root LICENSE/COPYING file or manifest package.license found (fail-closed)",
                 );
             } else {
-                try report.addWarning("no LICENSE/SPDX metadata found (allowed by licenses policy)");
+                try report.addWarning("no standard root LICENSE/COPYING file or manifest license found (allowed by licenses policy)");
             }
         }
     }
-    _ = is_code_pkg;
 
-    // Attribution advisory when Apache-2.0 / NOTICE is present.
     if (report.has_notice_file) {
         try report.addWarning("NOTICE file present: preserve LICENSE and NOTICE attribution when redistributing");
     }
@@ -1115,7 +1314,7 @@ pub fn preserveMonorepoAttribution(
 
         const src_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_root, name });
         defer allocator.free(src_path);
-        const data = readRegularPrefixAlloc(allocator, src_path, 256 * 1024) orelse continue;
+        const data = readWholeRegularFileAlloc(allocator, src_path, MAX_WHOLE_FILE_BYTES) orelse continue;
         defer allocator.free(data);
 
         const dst_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dst, name });
@@ -1283,11 +1482,10 @@ pub fn generateNotices(
             license_files.deinit(allocator);
         }
 
-        // Emit extracted copyright lines from license/notice files.
         for (license_files.items) |fname| {
             const fp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.install_path, fname });
             defer allocator.free(fp);
-            if (readRegularPrefixAlloc(allocator, fp, 64 * 1024)) |txt| {
+            if (readWholeRegularFileAlloc(allocator, fp, MAX_WHOLE_FILE_BYTES)) |txt| {
                 defer allocator.free(txt);
                 try writeCopyrightLines(w, txt);
             }
@@ -1295,28 +1493,26 @@ pub fn generateNotices(
         for (notice_files.items) |fname| {
             const fp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.install_path, fname });
             defer allocator.free(fp);
-            if (readRegularPrefixAlloc(allocator, fp, 64 * 1024)) |txt| {
+            if (readWholeRegularFileAlloc(allocator, fp, MAX_WHOLE_FILE_BYTES)) |txt| {
                 defer allocator.free(txt);
                 try writeCopyrightLines(w, txt);
             }
         }
 
-        // Embed full NOTICE files.
         for (notice_files.items) |fname| {
             const fp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.install_path, fname });
             defer allocator.free(fp);
-            if (readRegularPrefixAlloc(allocator, fp, 128 * 1024)) |txt| {
+            if (readWholeRegularFileAlloc(allocator, fp, MAX_WHOLE_FILE_BYTES)) |txt| {
                 defer allocator.free(txt);
                 const trimmed = std.mem.trim(u8, txt, "\r\n");
                 try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
             }
         }
 
-        // Embed full LICENSE / COPYING files.
         for (license_files.items) |fname| {
             const fp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.install_path, fname });
             defer allocator.free(fp);
-            if (readRegularPrefixAlloc(allocator, fp, 128 * 1024)) |txt| {
+            if (readWholeRegularFileAlloc(allocator, fp, MAX_WHOLE_FILE_BYTES)) |txt| {
                 defer allocator.free(txt);
                 const trimmed = std.mem.trim(u8, txt, "\r\n");
                 try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });

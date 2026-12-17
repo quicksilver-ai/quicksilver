@@ -15,7 +15,7 @@ for dir in a b; do
     mkdir "$work/$dir"
     cd "$work/$dir"
     mkdir upstream
-    printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+    printf 'SPDX-License-Identifier: MIT\n' > upstream/LICENSE
     echo fixture > upstream/data
     cat > quickpack.yaml <<'YAML'
 package:
@@ -102,7 +102,7 @@ mkdir "$work/order"
 for variant in first second; do
     dir=$work/order/$variant
     mkdir -p "$dir/upstream/files"
-    printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$dir/upstream/LICENSE"
+    printf 'SPDX-License-Identifier: MIT\n' > "$dir/upstream/LICENSE"
     echo demo > "$dir/upstream/data"
     echo beta > "$dir/upstream/files/beta.txt"
     echo alpha > "$dir/upstream/files/alpha.txt"
@@ -205,7 +205,7 @@ cmp "$work/order/first/quickpack.lock" quickpack.lock
 mkdir "$work/patched"
 cd "$work/patched"
 mkdir upstream
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > upstream/LICENSE
 echo original > upstream/data
 echo replacement > replacement
 cat > quickpack.yaml <<'YAML'
@@ -238,7 +238,7 @@ test "$(cat .quickpack/libs/patched/data)" = replacement
 # and derived digests in the lock, frozen install keeps bytes and inode.
 mkdir -p "$work/legacy/upstream/files"
 cd "$work/legacy"
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > upstream/LICENSE
 echo beta > upstream/files/beta.txt
 echo alpha > upstream/files/alpha.txt
 cat > quickpack.yaml <<'YAML'
@@ -375,7 +375,7 @@ if grep -Fq "all 0 package(s) verified" log; then
 fi
 
 mkdir upstream
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > upstream/LICENSE
 echo payload > upstream/data
 cat > quickpack.yaml <<'YAML'
 package:

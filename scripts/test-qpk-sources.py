@@ -26,7 +26,7 @@ class Inputs(unittest.TestCase):
         self.project.mkdir()
         self.lib = self.project.parent / "math"
         self.lib.mkdir()
-        (self.lib/"LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
+        (self.lib/"LICENSE").write_text("SPDX-License-Identifier: MIT\n")
         (self.lib/"data.txt").write_bytes(data)
         self.call("init", "demo")
 
@@ -35,10 +35,17 @@ class Inputs(unittest.TestCase):
         self.assertEqual(r.returncode != 0, reject, r.stderr[:600])
         return r.stdout.strip()
 
+    def allow_unknown_raw_assets(self):
+        m = self.project / "quickpack.yaml"
+        m.write_text(m.read_text() + "\nlicenses:\n  allow_unknown: true\n")
+
     def test_paths(self):
         self.call("add", "../math")
         self.call("add", self.lib, "--name", "absolute")
         self.call("install", self.lib.as_uri())
+        # Single raw file has no root LICENSE or manifest -> UNKNOWN fails closed until opted in.
+        self.call("add", "../math/data.txt", "--name", "file", "--kind", "asset", reject=True)
+        self.allow_unknown_raw_assets()
         self.call("add", "../math/data.txt", "--name", "file", "--kind", "asset")
         for name in ("math", "absolute", "file"):
             self.assertEqual((self.project/self.call("path", name)/"data.txt").read_bytes(), data)
@@ -96,6 +103,7 @@ class Inputs(unittest.TestCase):
         self.assertEqual(manifest.read_bytes(), before)
         self.call("install", "../math", self.lib.as_uri(), reject=True)
         self.assertEqual(manifest.read_bytes(), before)
+        self.allow_unknown_raw_assets()
         self.call("install", "../math", "../math/data.txt")
         self.call("install", "--offline")
         for name in ("math", "data_txt"):
@@ -203,6 +211,7 @@ class Inputs(unittest.TestCase):
                                      cwd=self.project, capture_output=True, text=True, timeout=30)
                 self.assertNotEqual(bad.returncode, 0)
                 self.assertIn("SHA-256 mismatch", bad.stderr)
+                self.allow_unknown_raw_assets()
                 self.call("add", f"{url}/math/data.txt#sha256={digest}", "--name", "text")
                 self.call("add", f"{url}/demo.tar.gz//nested/math", "--name", "archive",
                           "--sha256", hashlib.sha256(archive.read_bytes()).hexdigest())

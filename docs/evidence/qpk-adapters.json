@@ -4,18 +4,18 @@
       "adapter_overlay": "recipes/adapters/mlx-serve-primitives.yaml",
       "endpoint": "metal",
       "inventory_entries": 4,
-      "inventory_sha256": "3c7abfdcc11e19d9e945ddcf9012b6ce170ded82406fde18fc4bc9165306daec",
+      "inventory_sha256": "42f36f63fd3cb4cdf74010178fbf4857f40f961f2f8a4a40a236fb5929a0fd71",
       "lock": {
         "adapter": "raw_asset",
         "install_path": ".quickpack/libs/mlx_serve_primitives",
         "license": "MIT",
         "patches": [],
-        "prepared_sha256": "sha256-tree-v2:8bab845716c3d6fa06b25d7255e7caa7c41c94a7c577877ab3dbbf36bb8cffa9",
-        "sha256": "sha256-tree-v2:8bab845716c3d6fa06b25d7255e7caa7c41c94a7c577877ab3dbbf36bb8cffa9",
-        "source_sha256": "sha256-tree-v2:cddd574d3dcbc92139e783a03550b2320373cb7f9b5a4fca4b1cbfa30539ee86"
+        "prepared_sha256": "sha256-tree-v2:b536e89d8dc84ec44291482598ff602746cda3c0c666a5aaa8c35f1d3ad43ea9",
+        "sha256": "sha256-tree-v2:b536e89d8dc84ec44291482598ff602746cda3c0c666a5aaa8c35f1d3ad43ea9",
+        "source_sha256": "sha256-tree-v2:c4e7457c7bf2e9835ea16a82d6e18693c2887889c3b238dd69dc0f267c33ea39"
       },
-      "mirror_commit": "14846b21becaf154bab48c21287d1cdab4dac0c5",
-      "notices_sha256": "3ea5e1b483da4397b25022d615f9ab8890950bfd480b0b9ea713e149d7f9bdd7",
+      "mirror_commit": "e748d14c9967c190c52972795ecd187f911fcba4",
+      "notices_sha256": "44cc4f95fe24810dd4221cc5d8304a6c2b6c6e3d0b2f52fa4f40ba76451fc36d",
       "package": "mlx_serve_primitives",
       "preview_sha256": "15367c9e57f0aff6e92c5027fb53d5887a5eeb653c4d307413964b9dc6a1884b"
     },
@@ -23,7 +23,7 @@
       "adapter_overlay": "recipes/adapters/mlx-serve-primitives.yaml",
       "endpoint": "metal",
       "inventory_entries": 4,
-      "inventory_sha256": "196013f5a6e1cf58809f253d81d7ade02916f0589360212827ac56dab29ca07d",
+      "inventory_sha256": "0bc67f6b3fc6edb21450ad92ce0c556ea21a77d97a9b4581d53a7fc66347eba4",
       "lock": {
         "adapter": "raw_asset",
         "install_path": ".quickpack/libs/mlx_serve_primitives",
@@ -34,11 +34,11 @@
             "sha256": "1094f4a608520e6cd87446d714acc1d2a9fab625af2e03e561bfa50639443eae"
           }
         ],
-        "prepared_sha256": "sha256-tree-v2:a7fb79ab46df5b8df94149200e416eadb0d815a538ba1f319355ebbd414fdc02",
-        "sha256": "sha256-tree-v2:a7fb79ab46df5b8df94149200e416eadb0d815a538ba1f319355ebbd414fdc02",
-        "source_sha256": "sha256-tree-v2:6bcff2a8fe27f099f014482bf6adfad5390f7d4b413d01bbff22b372ec70334f"
+        "prepared_sha256": "sha256-tree-v2:82978f55bc3ffba45449a758e717ee21f4465a8a610d8fd9a951d37b426d8346",
+        "sha256": "sha256-tree-v2:82978f55bc3ffba45449a758e717ee21f4465a8a610d8fd9a951d37b426d8346",
+        "source_sha256": "sha256-tree-v2:4a887181ddf05f4009a094408e7f9601d08252c7c0f88beb840a12da084f5257"
       },
-      "notices_sha256": "6655eac645ca8e674eb09093674ce720cdc7b29ff479fd89550d3e2c7e489f72",
+      "notices_sha256": "1c7e858983c30b848951d972bee564aacfaa966ab1a3d4129583c8ecbb75d971",
       "package": "mlx_serve_primitives",
       "preview_sha256": "15367c9e57f0aff6e92c5027fb53d5887a5eeb653c4d307413964b9dc6a1884b"
     }

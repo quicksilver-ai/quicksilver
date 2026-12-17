@@ -89,7 +89,7 @@ class Collection(unittest.TestCase):
         upstream = project / "upstream"
         upstream.mkdir(parents=True)
         (upstream / "LICENSE").write_text(
-            "MIT License\nPermission is hereby granted, free of charge, without restriction.\n"
+            "SPDX-License-Identifier: MIT\n"
         )
         (project / "quickpack.yaml").write_text(
             "package:\n  name: demo\nlibs:\n  fixture:\n    source: path\n    path: upstream\n"
@@ -118,7 +118,7 @@ class Collection(unittest.TestCase):
         upstream = project / "upstream"
         upstream.mkdir(parents=True)
         (upstream / "LICENSE").write_text(
-            "MIT License\nPermission is hereby granted, free of charge, without restriction.\n"
+            "SPDX-License-Identifier: MIT\n"
         )
         (project / "quickpack.yaml").write_text(
             "package:\n"

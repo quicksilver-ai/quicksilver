@@ -127,7 +127,7 @@ exercise() (
     fi
   else
     mkdir -p upstream/src/mlx upstream/src/kernels upstream/include
-    printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+    printf 'Copyright (c) 2026 Fixture Authors\nSPDX-License-Identifier: MIT\n' > upstream/LICENSE
     echo original > upstream/tune.txt
     echo patched > replacement.txt
     echo 'pub const fixture = true;' > upstream/src/mlx/primitive.zig
@@ -188,7 +188,7 @@ if ! "$external"; then
   # and validate (or regenerate) docs/evidence/qpk-adapters.json.
   mirror="$tmp/mirror"
   mkdir -p "$mirror/src/mlx" "$mirror/src/kernels/mlp" "$mirror/docs"
-  printf 'MIT License\nCopyright (c) 2026 Mirror Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > "$mirror/LICENSE"
+  printf 'Copyright (c) 2026 Mirror Fixture Authors\nSPDX-License-Identifier: MIT\n' > "$mirror/LICENSE"
   printf 'pub const mirror_primitive = true;\n' > "$mirror/src/mlx/primitive.zig"
   printf '// Deterministic Metal fixture kernel\nkernel void noop() {}\n' > "$mirror/src/kernels/mlp/swiglu.metal"
   printf '# Unselected upstream note\n' > "$mirror/docs/README.md"
@@ -368,7 +368,7 @@ PYTHON
     mkdir -p "$dir/upstream/src/mlx" "$dir/recipes"
     cd "$dir"
     cp -R "$root/recipes/adapters" recipes/
-    printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+    printf 'Copyright (c) 2026 Fixture Authors\nSPDX-License-Identifier: MIT\n' > upstream/LICENSE
     echo 'pub const fixture = true;' > upstream/src/mlx/primitive.zig
     echo '# unrelated developer target' > upstream/Makefile
     overlay=recipes/adapters/mlx-serve-primitives.yaml
@@ -416,7 +416,7 @@ YAML
     dir="$tmp/reject-$label"
     mkdir -p "$dir/upstream/src" "$dir/recipes"
     cd "$dir"
-    printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+    printf 'Copyright (c) 2026 Fixture Authors\nSPDX-License-Identifier: MIT\n' > upstream/LICENSE
     echo 'int fixture(void) { return 0; }' > upstream/src/primitive.c
     cp "$recipe_file" recipes/device.yaml
     if "$qpk" adapt upstream --name fixture --overlay recipes/device.yaml > adapt.log 2>&1; then
@@ -452,7 +452,7 @@ mkdir "$tmp/endpoint-mismatch"
 cd "$tmp/endpoint-mismatch"
 mkdir -p upstream metal_only
 for dir in upstream metal_only; do
-  printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > "$dir/LICENSE"
+  printf 'Copyright (c) 2026 Fixture Authors\nSPDX-License-Identifier: MIT\n' > "$dir/LICENSE"
   echo fixture > "$dir/data"
 done
 cat > quickpack.yaml <<'YAML'

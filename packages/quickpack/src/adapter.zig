@@ -1168,8 +1168,10 @@ pub fn detectAndSynthesize(
     // Detect SPDX license so synthesized manifests carry accurate `package.license`.
     var lic_rep = try license.checkPackageLicense(allocator, io, clean_dir, true, null);
     defer lic_rep.deinit();
-    if (lic_rep.primary_license) |pl| {
-        synth.license = try allocator.dupe(u8, pl);
+    if (lic_rep.primary_category != .unknown_or_missing) {
+        if (lic_rep.primary_license) |pl| {
+            synth.license = try allocator.dupe(u8, pl);
+        }
     }
 
     const yaml_out = try synth.serialize(allocator);

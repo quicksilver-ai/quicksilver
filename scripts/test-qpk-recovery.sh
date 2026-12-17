@@ -105,7 +105,7 @@ def seed(root, name):
         Path(d).mkdir()
     source.write_text("original\n")
     Path("upstream/LICENSE").write_text(
-        "MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
+        "SPDX-License-Identifier: MIT\n")
     # The approved command names its own barrier. Build HOME is disposable.
     barrier = shlex.quote(str(project / "home"))
     command = f"echo ready > {barrier}/ready; read token < {barrier}/gate"

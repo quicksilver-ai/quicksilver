@@ -774,7 +774,7 @@ test "quickpack.monorepo: extract synthetic monorepo subdir cleanly, block symli
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "monorepo/README.md", .data = "monorepo root\n" });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "monorepo/LICENSE",
-        .data = "MIT License\nCopyright (c) 2026 Quicksilver Contributors\nPermission is hereby granted, free of charge, without restriction.\n",
+        .data = "Copyright (c) 2026 Quicksilver Contributors\nSPDX-License-Identifier: MIT\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "monorepo/NOTICE",
@@ -933,7 +933,7 @@ test "quickpack.monorepo: archive limits fail closed before staging and inner st
     try tmp.dir.createDirPath(std.testing.io, "pkg");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkg/LICENSE",
-        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+        .data = "SPDX-License-Identifier: MIT\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/data", .data = "0123456789abcdef\n" });
     try tmp.dir.createDirPath(std.testing.io, "staging-parent");
@@ -996,7 +996,7 @@ test "quickpack.monorepo: default archive limits install repositories above 4096
     try tmp.dir.createDirPath(std.testing.io, "many/pkg");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "many/pkg/LICENSE",
-        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+        .data = "SPDX-License-Identifier: MIT\n",
     });
     var path_buf: [64]u8 = undefined;
     for (0..4200) |i| {
@@ -1549,11 +1549,15 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    const mit_text = "MIT License\nCopyright (c) 2026 Upstream Authors\nPermission is hereby granted, free of charge, without restriction.\n";
-    const apache_text = "Apache License\nVersion 2.0, January 2004\nhttp://www.apache.org/licenses/LICENSE-2.0\nCopyright 2026 Upstream Model Authors\n";
+    const mit_text = "Copyright (c) 2026 Upstream Authors\nSPDX-License-Identifier: MIT\n";
+    const apache_text = "Copyright 2026 Upstream Model Authors\nSPDX-License-Identifier: Apache-2.0\n";
 
     // 1. Synthetic Rust crate (`Cargo.toml` with `cdylib`, NO `quickpack.yaml`).
     try tmp.dir.createDirPath(std.testing.io, "ext/rust_tok/src");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "ext/rust_tok/LICENSE",
+        .data = "SPDX-License-Identifier: MIT OR Apache-2.0\n",
+    });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "ext/rust_tok/Cargo.toml",
         .data = "[package]\nname = \"fast-tok\"\nversion = \"0.4.2\"\nlicense = \"MIT OR Apache-2.0\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
@@ -1767,7 +1771,7 @@ test "quickpack.adapter: Makefile auto-detects as make" {
     try tmp.dir.createDirPath(std.testing.io, "ext/make_tool");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "ext/make_tool/LICENSE",
-        .data = "MIT License\nCopyright (c) 2026 Upstream Authors\nPermission is hereby granted, free of charge, without restriction.\n",
+        .data = "Copyright (c) 2026 Upstream Authors\nSPDX-License-Identifier: MIT\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "ext/make_tool/Makefile",
@@ -1802,7 +1806,7 @@ test "quickpack.adapter: Makefile auto-detects as make" {
     try tmp_gnu.dir.createDirPath(std.testing.io, "gnu_tool");
     try tmp_gnu.dir.writeFile(std.testing.io, .{
         .sub_path = "gnu_tool/LICENSE",
-        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+        .data = "SPDX-License-Identifier: MIT\n",
     });
     try tmp_gnu.dir.writeFile(std.testing.io, .{
         .sub_path = "gnu_tool/GNUmakefile",
@@ -1913,75 +1917,174 @@ test "quickpack.adapter: paranoid scanner blocks hostile Cargo build.rs, CMakeLi
     );
 }
 
-test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missing blocks, allowlist & check:false overrides" {
+const TEST_CANONICAL_MIT =
+    \\MIT License
+    \\
+    \\Copyright (c) 2026 MIT Author
+    \\
+    \\Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+    \\associated documentation files (the "Software"), to deal in the Software without restriction, including
+    \\without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    \\copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+    \\following conditions:
+    \\
+    \\The above copyright notice and this permission notice shall be included in all copies or substantial
+    \\portions of the Software.
+    \\
+    \\THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+    \\LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+    \\EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+    \\IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+    \\USE OR OTHER DEALINGS IN THE SOFTWARE.
+    \\
+;
+
+const TEST_CANONICAL_BSD3 =
+    \\Copyright (c) 2026 Example Contributors.
+    \\
+    \\Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+    \\
+    \\1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+    \\
+    \\2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+    \\
+    \\3. Neither the name of Example Contributors nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+    \\
+    \\THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+    \\
+;
+
+const TEST_CANONICAL_GPL3 = @embedFile("fixtures/spdx_gpl3.txt");
+
+test "quickpack.license: 3-rule root-license, manifest fallback, unknown fail-closed, and policy enforcement" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    // 1. MIT package
+    // 1. MIT package via root LICENSE SPDX-License-Identifier line.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/mit_pkg");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/mit_pkg/LICENSE",
-        .data = "MIT License\nCopyright (c) 2026 MIT Author\nPermission is hereby granted, free of charge, without restriction.\n",
+        .data = "Copyright (c) 2026 MIT Author\nSPDX-License-Identifier: MIT\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/mit_pkg/lib.c", .data = "int ok(void) { return 0; }\n" });
 
-    // 2. Apache-2.0 package with NOTICE
+    // 2. Apache-2.0 package via SPDX-License-Identifier line + NOTICE.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/apache_pkg");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/apache_pkg/LICENSE",
-        .data = "Apache License\nVersion 2.0, January 2004\nhttp://www.apache.org/licenses/LICENSE-2.0\nCopyright 2026 Apache Org\n",
+        .data = "Copyright 2026 Apache Org\nSPDX-License-Identifier: Apache-2.0\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/apache_pkg/NOTICE",
         .data = "Apache Package\nCopyright 2026 Apache Org\nIncludes software developed at Apache Org.\n",
     });
 
-    // 3. GPL-3.0 package
+    // 3. GPL-3.0 package in root COPYING.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/gpl3_pkg");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/gpl3_pkg/COPYING",
-        .data = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+        .data = "SPDX-License-Identifier: GPL-3.0-only\n",
     });
 
-    // 4. AGPL-3.0 package
+    // 4. AGPL-3.0 package in root LICENSE.md.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/agpl3_pkg");
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/agpl3_pkg/LICENSE",
-        .data = "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007\n",
+        .sub_path = "pkgs/agpl3_pkg/LICENSE.md",
+        .data = "SPDX-License-Identifier: AGPL-3.0-only\n",
     });
 
-    // 5. MIT repo containing a hidden GPL-3.0-only SPDX source file!
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/mixed_gpl/src");
+    // 5. No root license file + quickpack.yaml manifest -> uses manifest's SPDX id (Rule 2).
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/manifest_only");
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/mixed_gpl/LICENSE",
-        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+        .sub_path = "pkgs/manifest_only/quickpack.yaml",
+        .data = "package:\n  name: manifest_only\n  version: 0.1.0\n  license: Apache-2.0\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/manifest_only/lib.c", .data = "int m(void) { return 0; }\n" });
+
+    // 6. Root GPL-3.0 COPYING overrides a lying quickpack.yaml declaring MIT (Rule 1 > Rule 2).
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/gpl_overrides_manifest");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/gpl_overrides_manifest/COPYING",
+        .data = "SPDX-License-Identifier: GPL-3.0-only\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/mixed_gpl/src/infected.c",
-        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint secret_gpl(void) { return 1; }\n",
+        .sub_path = "pkgs/gpl_overrides_manifest/quickpack.yaml",
+        .data = "package:\n  name: liar\n  version: 0.1.0\n  license: MIT\n",
     });
 
-    // 6. Missing-license code package
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/unlicensed_pkg");
+    // 7. Neither root license file nor manifest package.license -> UNKNOWN (Rule 3),
+    //    even if Cargo.toml or source files mention MIT (per-file & Cargo scanning deleted).
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/unlicensed_pkg/src");
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/unlicensed_pkg/src.c",
-        .data = "int no_license_here(void) { return 0; }\n",
+        .sub_path = "pkgs/unlicensed_pkg/Cargo.toml",
+        .data = "[package]\nname = \"x\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/unlicensed_pkg/src/src.c",
+        .data = "// SPDX-License-Identifier: MIT\nint no_license_here(void) { return 0; }\n",
     });
 
-    // 7. LGPL-3.0 package
+    // 8. LGPL-3.0 package for allowlist override test.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/lgpl3_pkg");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/lgpl3_pkg/LICENSE",
-        .data = "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+        .data = "SPDX-License-Identifier: LGPL-3.0-only\n",
     });
+
+    // 9. Root LICENSE containing NUL byte -> UNKNOWN (no silent skip).
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/nul_license");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/nul_license/LICENSE",
+        .data = "SPDX-License-Identifier: MIT\n\x00extra\n",
+    });
+
+    // 10. Root LICENSE symlink -> UNKNOWN (O_NOFOLLOW fail-closed).
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/symlink_license");
+    {
+        const link_p = try std.fmt.allocPrintSentinel(alloc, "{s}/pkgs/symlink_license/LICENSE", .{root}, 0);
+        defer alloc.free(link_p);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("../mit_pkg/LICENSE", link_p.ptr));
+    }
+
+    // 11. Conflicting SPDX-License-Identifier lines in root LICENSE -> UNKNOWN.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/conflict_spdx");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/conflict_spdx/LICENSE",
+        .data = "SPDX-License-Identifier: MIT\nSPDX-License-Identifier: GPL-3.0-only\n",
+    });
+
+    {
+        const gpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl3_pkg", .{root});
+        defer alloc.free(gpl_dir);
+        var rep = try license.checkPackageLicense(alloc, std.testing.io, gpl_dir, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings("GPL-3.0-only", rep.primary_license.?);
+        try std.testing.expect(rep.blocked);
+    }
+    {
+        const liar_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl_overrides_manifest", .{root});
+        defer alloc.free(liar_dir);
+        var rep = try license.checkPackageLicense(alloc, std.testing.io, liar_dir, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings("GPL-3.0-only", rep.primary_license.?);
+        try std.testing.expect(rep.blocked);
+    }
+    for ([_][]const u8{ "pkgs/unlicensed_pkg", "pkgs/nul_license", "pkgs/symlink_license", "pkgs/conflict_spdx" }) |rel| {
+        const d = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, rel });
+        defer alloc.free(d);
+        var rep = try license.checkPackageLicense(alloc, std.testing.io, d, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings("UNKNOWN", rep.primary_license.?);
+        try std.testing.expect(rep.blocked);
+    }
 
     const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
     defer alloc.free(store);
 
-    // A. MIT & Apache-2.0 pass and record `license:` in `quickpack.lock` (deterministic round-trip!).
+    // A. MIT, Apache-2.0, and manifest-only packages pass and lock SPDX.
     var dep_mit: manifest.DepSpec = .{
         .name = try alloc.dupe(u8, "mit_pkg"),
         .kind = .lib,
@@ -2004,7 +2107,18 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     defer le_ap.deinit(alloc);
     try std.testing.expectEqualStrings("Apache-2.0", le_ap.license.?);
 
-    // B. GPL-3.0 and AGPL-3.0 are BLOCKED fail-closed (`error.LicenseCheckFailed`).
+    var dep_manifest: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "manifest_only"),
+        .kind = .lib,
+        .source = .path,
+        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/manifest_only", .{root}),
+    };
+    defer dep_manifest.deinit(alloc);
+    var le_manifest = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_manifest, "metal", .{ .store_root = store, .run_builds = false });
+    defer le_manifest.deinit(alloc);
+    try std.testing.expectEqualStrings("Apache-2.0", le_manifest.license.?);
+
+    // B. GPL-3.0, AGPL-3.0, and missing-license packages are BLOCKED fail-closed.
     var dep_gpl: manifest.DepSpec = .{
         .name = try alloc.dupe(u8, "gpl3_pkg"),
         .kind = .lib,
@@ -2029,20 +2143,6 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         fetcher.installDepWithOptions(alloc, std.testing.io, &dep_agpl, "metal", .{ .store_root = store, .run_builds = false }),
     );
 
-    // C. MIT repo containing hidden `SPDX-License-Identifier: GPL-3.0-only` source file is BLOCKED!
-    var dep_mixed: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "mixed_gpl"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/mixed_gpl", .{root}),
-    };
-    defer dep_mixed.deinit(alloc);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_mixed, "metal", .{ .store_root = store, .run_builds = false }),
-    );
-
-    // D. Missing-license code package is BLOCKED fail-closed by default!
     var dep_unlic: manifest.DepSpec = .{
         .name = try alloc.dupe(u8, "unlicensed_pkg"),
         .kind = .lib,
@@ -2055,7 +2155,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         fetcher.installDepWithOptions(alloc, std.testing.io, &dep_unlic, "metal", .{ .store_root = store, .run_builds = false }),
     );
 
-    // E. Explicit `license_policy.allow: [LGPL-3.0]` override permits LGPL-3.0 deterministically (and blocks GPL-3.0).
+    // C. Explicit `license_policy.allow: [LGPL-3.0]` override permits LGPL-3.0 (and still blocks GPL-3.0).
     var dep_lgpl: manifest.DepSpec = .{
         .name = try alloc.dupe(u8, "lgpl3_pkg"),
         .kind = .lib,
@@ -2063,12 +2163,10 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/lgpl3_pkg", .{root}),
     };
     defer dep_lgpl.deinit(alloc);
-    // Blocked by default...
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, &dep_lgpl, "metal", .{ .store_root = store, .run_builds = false }),
     );
-    // ...allowed when `license_policy.allow: [LGPL-3.0]` is parsed from `quickpack.yaml`!
     var m_lgpl = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
         \\  name: lgpl-app
@@ -2084,8 +2182,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         .license_policy = &m_lgpl.license_policy.?,
     });
     defer le_lgpl.deinit(alloc);
-    try std.testing.expectEqualStrings("LGPL-3.0", le_lgpl.license.?);
-    // GPL-3.0 still blocked under `allow: [LGPL-3.0]`.
+    try std.testing.expectEqualStrings("LGPL-3.0-only", le_lgpl.license.?);
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
@@ -2095,7 +2192,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         }),
     );
 
-    // F. `licenses: { check: false }` never blocks GPL-3.0, yet STILL detects & records `license: GPL-3.0` for attribution!
+    // D. `licenses: { check: false }` never blocks GPL-3.0, yet STILL records `license: GPL-3.0-only`.
     var m_nocheck = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
         \\  name: nocheck-app
@@ -2111,13 +2208,264 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         .license_policy = &m_nocheck.license_policy.?,
     });
     defer le_gpl_nc.deinit(alloc);
-    try std.testing.expectEqualStrings("GPL-3.0", le_gpl_nc.license.?);
-    // Round-trip `licenses: { check: false }` YAML manifest.
+    try std.testing.expectEqualStrings("GPL-3.0-only", le_gpl_nc.license.?);
     const nc_dump1 = try m_nocheck.serialize(alloc);
     defer alloc.free(nc_dump1);
     var m_nc2 = try manifest.Manifest.parseFromYaml(alloc, nc_dump1);
     defer m_nc2.deinit();
     try std.testing.expect(!m_nc2.license_policy.?.check);
+}
+
+test "quickpack.license: ScanCode v33.0.0 strict match rule, embedded pin integrity, and subprocess fail-closed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Embedded ScanCode requirements lockfile matches pinned SHA-256.
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(license.SCANCODE_PIN_REQUIREMENTS, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    try std.testing.expectEqualStrings(license.SCANCODE_PIN_SHA256, &hex);
+
+    // 2. Exact full-text MIT JSON (leading copyright on line 3, matches cover lines 1 and 5..18) -> MIT.
+    const mit_json =
+        \\{"files":[{"detected_license_expression_spdx":"MIT","license_clues":[],"license_detections":[{"matches":[
+        \\{"rule_identifier":"mit_14.RULE","score":100.0,"match_coverage":100.0,"rule_relevance":100,"matcher":"2-aho","start_line":1,"end_line":1,"matched_length":2,"license_expression_spdx":"MIT"},
+        \\{"rule_identifier":"mit.LICENSE","score":100.0,"match_coverage":100.0,"rule_relevance":100,"matcher":"2-aho","start_line":5,"end_line":18,"matched_length":161,"license_expression_spdx":"MIT"}
+        \\]}]}]}
+    ;
+    const ok_mit = (try license.parseScanCodeResult(alloc, mit_json, TEST_CANONICAL_MIT)).?;
+    defer alloc.free(ok_mit);
+    try std.testing.expectEqualStrings("MIT", ok_mit);
+
+    // 3. BSD-3-Clause with custom copyright holder (score 99.07, cov 100.0, lines 3..11) -> BSD-3-Clause.
+    const bsd_json =
+        \\{"files":[{"detected_license_expression_spdx":"BSD-3-Clause","license_clues":[],"license_detections":[{"matches":[
+        \\{"rule_identifier":"bsd-new_156.RULE","score":99.07,"match_coverage":100.0,"rule_relevance":100,"matcher":"3-seq","start_line":3,"end_line":11,"matched_length":194,"license_expression_spdx":"BSD-3-Clause"}
+        \\]}]}]}
+    ;
+    const ok_bsd = (try license.parseScanCodeResult(alloc, bsd_json, TEST_CANONICAL_BSD3)).?;
+    defer alloc.free(ok_bsd);
+    try std.testing.expectEqualStrings("BSD-3-Clause", ok_bsd);
+
+    // 4. MIT + trailing custom clause (uncovered non-empty line 20!) -> UNKNOWN even though ScanCode returned MIT 100.0.
+    try std.testing.expect((try license.parseScanCodeResult(
+        alloc,
+        mit_json,
+        TEST_CANONICAL_MIT ++ "\nAdditional restriction: military use prohibited.\n",
+    )) == null);
+
+    // 5. MIT + non-commercial clause (ScanCode returns LicenseRef-scancode-proprietary-license + AND) -> UNKNOWN.
+    const mit_nc_json =
+        \\{"files":[{"detected_license_expression_spdx":"MIT AND LicenseRef-scancode-proprietary-license","license_clues":[],"license_detections":[{"matches":[
+        \\{"rule_identifier":"mit_14.RULE","score":100.0,"match_coverage":100.0,"rule_relevance":100,"matcher":"2-aho","start_line":1,"end_line":1,"matched_length":2,"license_expression_spdx":"MIT"},
+        \\{"rule_identifier":"mit.LICENSE","score":100.0,"match_coverage":100.0,"rule_relevance":100,"matcher":"2-aho","start_line":5,"end_line":18,"matched_length":161,"license_expression_spdx":"MIT"},
+        \\{"rule_identifier":"proprietary-license_169.RULE","score":100.0,"match_coverage":100.0,"rule_relevance":100,"matcher":"2-aho","start_line":20,"end_line":20,"matched_length":5,"license_expression_spdx":"LicenseRef-scancode-proprietary-license"}
+        \\]}]}]}
+    ;
+    try std.testing.expect((try license.parseScanCodeResult(alloc, mit_nc_json, TEST_CANONICAL_MIT ++ "\nFor non-commercial use only.\n")) == null);
+
+    // 6. Inline-modified MIT (score 97.58 < 99.0) -> UNKNOWN.
+    const mit_inline_json =
+        \\{"files":[{"detected_license_expression_spdx":"MIT","license_clues":[],"license_detections":[{"matches":[
+        \\{"rule_identifier":"mit_14.RULE","score":100.0,"match_coverage":100.0,"rule_relevance":100,"matcher":"2-aho","start_line":1,"end_line":1,"matched_length":2,"license_expression_spdx":"MIT"},
+        \\{"rule_identifier":"mit.LICENSE","score":97.58,"match_coverage":100.0,"rule_relevance":100,"matcher":"3-seq","start_line":5,"end_line":18,"matched_length":161,"license_expression_spdx":"MIT"}
+        \\]}]}]}
+    ;
+    try std.testing.expect((try license.parseScanCodeResult(alloc, mit_inline_json, TEST_CANONICAL_MIT)) == null);
+
+    // 7. Non-empty license_clues, multiple detections, dual MIT AND GPL, or title-only match -> UNKNOWN.
+    const clues_json =
+        \\{"files":[{"detected_license_expression_spdx":"MIT","license_clues":[{"score":50.0}],"license_detections":[{"matches":[
+        \\{"rule_identifier":"mit.LICENSE","score":100.0,"match_coverage":100.0,"rule_relevance":100,"matcher":"2-aho","start_line":1,"end_line":18,"matched_length":161,"license_expression_spdx":"MIT"}
+        \\]}]}]}
+    ;
+    try std.testing.expect((try license.parseScanCodeResult(alloc, clues_json, TEST_CANONICAL_MIT)) == null);
+
+    const dual_json =
+        \\{"files":[{"detected_license_expression_spdx":"MIT AND GPL-3.0-only","license_clues":[],"license_detections":[{"matches":[
+        \\{"rule_identifier":"mit.LICENSE","score":100.0,"match_coverage":100.0,"rule_relevance":100,"matcher":"2-aho","start_line":1,"end_line":18,"matched_length":161,"license_expression_spdx":"MIT"}
+        \\]}]}]}
+    ;
+    try std.testing.expect((try license.parseScanCodeResult(alloc, dual_json, TEST_CANONICAL_MIT)) == null);
+
+    const title_only_json =
+        \\{"files":[{"detected_license_expression_spdx":"MIT","license_clues":[],"license_detections":[{"matches":[
+        \\{"rule_identifier":"mit_14.RULE","score":100.0,"match_coverage":100.0,"rule_relevance":100,"matcher":"2-aho","start_line":1,"end_line":1,"matched_length":2,"license_expression_spdx":"MIT"}
+        \\]}]}]}
+    ;
+    try std.testing.expect((try license.parseScanCodeResult(alloc, title_only_json, "MIT License\n")) == null);
+
+    // 8. Subprocess pipeline via mock scancode script: exact argv, success, libmagic error, non-zero exit, missing binary.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/LICENSE", .data = TEST_CANONICAL_MIT });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mock-ok.sh",
+        .data = "#!/bin/sh\n" ++
+            "test \"$1\" = --license && test \"$2\" = --license-score && test \"$3\" = 0 && test \"$4\" = --unknown-licenses && test \"$5\" = --processes && test \"$6\" = 0 && test \"$7\" = --quiet && test \"$8\" = --json && test \"$9\" = -\n" ++
+            "printf '%s' '" ++ mit_json ++ "'\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mock-libmagic-missing.sh",
+        .data = "#!/bin/sh\necho 'Exception: libmagic not found.' >&2\nexit 1\n",
+    });
+    const ok_bin = try std.fmt.allocPrint(alloc, "{s}/mock-ok.sh", .{root});
+    defer alloc.free(ok_bin);
+    const fail_bin = try std.fmt.allocPrint(alloc, "{s}/mock-libmagic-missing.sh", .{root});
+    defer alloc.free(fail_bin);
+    const missing_bin = try std.fmt.allocPrint(alloc, "{s}/does-not-exist", .{root});
+    defer alloc.free(missing_bin);
+
+    const chmod_res = try std.process.run(alloc, io, .{ .argv = &.{ "chmod", "+x", ok_bin, fail_bin } });
+    alloc.free(chmod_res.stdout);
+    alloc.free(chmod_res.stderr);
+
+    const pkg_dir = try std.fmt.allocPrint(alloc, "{s}/pkg", .{root});
+    defer alloc.free(pkg_dir);
+
+    var rep_ok = try license.checkPackageLicenseWithBin(alloc, io, pkg_dir, true, null, ok_bin);
+    defer rep_ok.deinit();
+    try std.testing.expectEqualStrings("MIT", rep_ok.primary_license.?);
+    try std.testing.expect(!rep_ok.blocked);
+
+    // Missing libmagic or missing binary MUST yield UNKNOWN and block fail-closed (never pass!).
+    for ([_][]const u8{ fail_bin, missing_bin }) |bad_bin| {
+        var rep_bad = try license.checkPackageLicenseWithBin(alloc, io, pkg_dir, true, null, bad_bin);
+        defer rep_bad.deinit();
+        try std.testing.expectEqualStrings("UNKNOWN", rep_bad.primary_license.?);
+        try std.testing.expect(rep_bad.blocked);
+    }
+
+    // Header + body disagreement: SPDX-License-Identifier: Apache-2.0 on MIT body -> UNKNOWN.
+    try tmp.dir.createDirPath(io, "pkg_mismatch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_mismatch/LICENSE",
+        .data = "SPDX-License-Identifier: Apache-2.0\n\n" ++ TEST_CANONICAL_MIT,
+    });
+    const mismatch_dir = try std.fmt.allocPrint(alloc, "{s}/pkg_mismatch", .{root});
+    defer alloc.free(mismatch_dir);
+    var rep_mm = try license.checkPackageLicenseWithBin(alloc, io, mismatch_dir, true, null, ok_bin);
+    defer rep_mm.deinit();
+    try std.testing.expectEqualStrings("UNKNOWN", rep_mm.primary_license.?);
+    try std.testing.expect(rep_mm.blocked);
+}
+
+test "quickpack.license: live ScanCode 33.0.0 root-license fixtures (Apache-2.0, MIT, BSD-3, GPL-3, MIT+NC, extra clauses)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Check if the pinned ScanCode 33.0.0 binary + OS libmagic is operational on this host.
+    // On CI (after the gate-surface ScanCode PR), this MUST be operational and NEVER skip.
+    const scancode_bin_opt = try license.ensurePinnedScanCodeBin(alloc, io);
+    defer if (scancode_bin_opt) |b| alloc.free(b);
+    var live_ready = false;
+    if (scancode_bin_opt) |bin| {
+        if (std.process.run(alloc, io, .{
+            .argv = &.{ bin, "--version" },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        })) |probe| {
+            defer alloc.free(probe.stdout);
+            defer alloc.free(probe.stderr);
+            live_ready = switch (probe.term) {
+                .exited => |c| c == 0,
+                else => false,
+            };
+        } else |_| {}
+    }
+    if (!live_ready) {
+        if (std.c.getenv("CI") != null) {
+            return error.ScanCodeRequiredInCI;
+        }
+        return;
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // 1. Canonical MIT -> MIT (passes).
+    try tmp.dir.createDirPath(io, "mit_exact");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mit_exact/LICENSE", .data = TEST_CANONICAL_MIT });
+    {
+        const d = try std.fmt.allocPrint(alloc, "{s}/mit_exact", .{root});
+        defer alloc.free(d);
+        var rep = try license.checkPackageLicense(alloc, io, d, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings("MIT", rep.primary_license.?);
+        try std.testing.expect(!rep.blocked);
+    }
+
+    // 2. Canonical BSD-3-Clause with custom holder -> BSD-3-Clause (passes).
+    try tmp.dir.createDirPath(io, "bsd3_custom");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bsd3_custom/LICENSE.txt", .data = TEST_CANONICAL_BSD3 });
+    {
+        const d = try std.fmt.allocPrint(alloc, "{s}/bsd3_custom", .{root});
+        defer alloc.free(d);
+        var rep = try license.checkPackageLicense(alloc, io, d, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings("BSD-3-Clause", rep.primary_license.?);
+        try std.testing.expect(!rep.blocked);
+    }
+
+    // 3. Canonical GPL-3.0 in root COPYING -> GPL-3.0-only (blocked fail-closed).
+    try tmp.dir.createDirPath(io, "gpl3_copying");
+    try tmp.dir.writeFile(io, .{ .sub_path = "gpl3_copying/COPYING", .data = TEST_CANONICAL_GPL3 });
+    {
+        const d = try std.fmt.allocPrint(alloc, "{s}/gpl3_copying", .{root});
+        defer alloc.free(d);
+        var rep = try license.checkPackageLicense(alloc, io, d, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings("GPL-3.0-only", rep.primary_license.?);
+        try std.testing.expect(rep.blocked);
+    }
+
+    // 4. Repo root's real Apache-2.0 LICENSE -> Apache-2.0 (passes).
+    if (std.Io.Dir.cwd().readFileAlloc(io, "LICENSE", alloc, .limited(64 * 1024))) |repo_lic| {
+        defer alloc.free(repo_lic);
+        try tmp.dir.createDirPath(io, "apache2_real");
+        try tmp.dir.writeFile(io, .{ .sub_path = "apache2_real/LICENSE", .data = repo_lic });
+        const d = try std.fmt.allocPrint(alloc, "{s}/apache2_real", .{root});
+        defer alloc.free(d);
+        var rep = try license.checkPackageLicense(alloc, io, d, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings("Apache-2.0", rep.primary_license.?);
+        try std.testing.expect(!rep.blocked);
+    } else |_| {}
+
+    // 5. MIT + non-commercial clause MUST come out UNKNOWN (blocked).
+    try tmp.dir.createDirPath(io, "mit_nc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mit_nc/LICENSE", .data = TEST_CANONICAL_MIT ++ "\nFor non-commercial use only.\n" });
+    // 6. MIT + trailing custom restriction MUST come out UNKNOWN (blocked).
+    try tmp.dir.createDirPath(io, "mit_custom");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mit_custom/LICENSE", .data = TEST_CANONICAL_MIT ++ "\nAdditional restriction: military use prohibited.\n" });
+    // 7. MIT + 2-line stub MUST come out UNKNOWN (blocked).
+    try tmp.dir.createDirPath(io, "mit_stub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mit_stub/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
+    // 8. Root LICENSE > 64 KiB with trailing restriction past 64 KiB MUST come out UNKNOWN (blocked).
+    try tmp.dir.createDirPath(io, "mit_long");
+    {
+        var big: std.ArrayListUnmanaged(u8) = .empty;
+        defer big.deinit(alloc);
+        try big.appendSlice(alloc, TEST_CANONICAL_MIT);
+        try big.appendNTimes(alloc, '\n', 70 * 1024);
+        try big.appendSlice(alloc, "Additional restriction after 64 KiB.\n");
+        try tmp.dir.writeFile(io, .{ .sub_path = "mit_long/LICENSE", .data = big.items });
+    }
+
+    for ([_][]const u8{ "mit_nc", "mit_custom", "mit_stub", "mit_long" }) |rel| {
+        const d = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, rel });
+        defer alloc.free(d);
+        var rep = try license.checkPackageLicense(alloc, io, d, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings("UNKNOWN", rep.primary_license.?);
+        try std.testing.expect(rep.blocked);
+    }
 }
 
 test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and publish tag computation" {
@@ -2130,7 +2478,7 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     try tmp.dir.createDirPath(std.testing.io, "pkgs/apache_pkg");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/apache_pkg/LICENSE",
-        .data = "Apache License\nVersion 2.0, January 2004\nCopyright 2026 Apache Upstream\n",
+        .data = "Copyright 2026 Apache Upstream\nSPDX-License-Identifier: Apache-2.0\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/apache_pkg/NOTICE",
@@ -2140,7 +2488,7 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     try tmp.dir.createDirPath(std.testing.io, "pkgs/mit_pkg");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/mit_pkg/LICENSE",
-        .data = "MIT License\nCopyright (c) 2026 MIT Upstream\nPermission is hereby granted, free of charge, without restriction.\n",
+        .data = "Copyright (c) 2026 MIT Upstream\nSPDX-License-Identifier: MIT\n",
     });
 
     const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
@@ -2168,7 +2516,6 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     try std.testing.expectEqualStrings("Apache-2.0", lf.findEntry("apache_pkg").?.license.?);
     try std.testing.expectEqualStrings("MIT", lf.findEntry("mit_pkg").?.license.?);
 
-    // Deterministic `THIRD_PARTY_NOTICES.md` generation (identical across repeated runs, preserves copyright + NOTICE + LICENSE).
     const notices1 = try lf.generateNotices(alloc, std.testing.io, m.name, m.version);
     defer alloc.free(notices1);
     const notices2 = try lf.generateNotices(alloc, std.testing.io, m.name, m.version);
@@ -2180,7 +2527,6 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### NOTICE") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### LICENSE") != null);
 
-    // Publish SemVer bump & monorepo-subdir vs repo-root tag formatting.
     const bumped = try semver.bumpVersionAlloc(alloc, "0.2.5", .minor);
     defer alloc.free(bumped);
     try std.testing.expectEqualStrings("0.3.0", bumped);
@@ -2191,11 +2537,10 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     defer alloc.free(root_tag);
     try std.testing.expectEqualStrings("v0.2.5", root_tag);
 
-    // Publish license gate refuses fail-closed on GPL dep!
     try tmp.dir.createDirPath(std.testing.io, "pkgs/gpl_bad");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/gpl_bad/COPYING",
-        .data = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+        .data = "SPDX-License-Identifier: GPL-3.0-only\n",
     });
     const bad_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl_bad", .{root});
     defer alloc.free(bad_dir);
@@ -2205,71 +2550,65 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     );
 }
 
-test "quickpack.license: post-adapter tree check (shim + synthesized manifest), lock license, and adapted notices" {
+test "quickpack.license: adapted packages follow 3-rule root-license and manifest contract and emit notices" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    // 1. Clean CMake upstream with no license metadata of its own: only the copied shim
-    //    carries `SPDX-License-Identifier: Apache-2.0` post-adapter.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_apache");
+    // 1. CMake upstream with root MIT LICENSE + shim overlay.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_mit");
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/adapted_apache/CMakeLists.txt",
-        .data = "project(adapted_apache VERSION 1.0.0)\nadd_library(adapted_apache SHARED a.cpp)\n",
+        .sub_path = "pkgs/adapted_mit/LICENSE",
+        .data = "Copyright (c) 2026 Adapted Author\nSPDX-License-Identifier: MIT\n",
     });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adapted_apache/a.cpp", .data = "int qs_plugin_init() { return 0; }\n" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/adapted_mit/CMakeLists.txt",
+        .data = "project(adapted_mit VERSION 1.0.0)\nadd_library(adapted_mit SHARED a.cpp)\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adapted_mit/a.cpp", .data = "int qs_plugin_init() { return 0; }\n" });
     try tmp.dir.createDirPath(std.testing.io, "shims");
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "shims/apache_shim.c",
-        .data = "// SPDX-License-Identifier: Apache-2.0\nint qs_shim_apache(void) { return 0; }\n",
+        .sub_path = "shims/shim.c",
+        .data = "int qs_shim_ok(void) { return 0; }\n",
     });
 
-    // 2. Clean MIT CMake upstream paired with a shim carrying a denied GPL SPDX header.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/shim_gpl");
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/shim_gpl/LICENSE",
-        .data = "MIT License\nCopyright (c) 2026 Shim GPL Author\nPermission is hereby granted, free of charge, without restriction.\n",
-    });
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/shim_gpl/CMakeLists.txt",
-        .data = "project(shim_gpl VERSION 1.0.0)\nadd_library(shim_gpl SHARED a.cpp)\n",
-    });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/shim_gpl/a.cpp", .data = "int qs_plugin_init() { return 0; }\n" });
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "shims/gpl_shim.c",
-        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint qs_shim_gpl(void) { return 0; }\n",
-    });
-
-    // 3. Upstream with no license metadata at all -> synthesized `.quickpack-adapted.yaml` cannot
-    //    supply one; post-adapter check fails closed on the missing SPDX.
+    // 2. Upstream with no root license file and no manifest license -> UNKNOWN (fails closed),
+    //    even if a copied shim contains an SPDX comment line.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_missing");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/adapted_missing/CMakeLists.txt",
         .data = "project(adapted_missing VERSION 1.0.0)\nadd_library(adapted_missing SHARED a.cpp)\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adapted_missing/a.cpp", .data = "int qs_plugin_init() { return 0; }\n" });
-
-    // 4. Native Cargo crate declaring a denied license; the synthesized `.quickpack-adapted.yaml`
-    //    copies `package.license: GPL-3.0` and the post-adapter check reads it.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/cargo_gpl/src");
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/cargo_gpl/Cargo.toml",
-        .data = "[package]\nname = \"cargo_gpl\"\nversion = \"0.1.0\"\nlicense = \"GPL-3.0\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+        .sub_path = "shims/apache_shim.c",
+        .data = "// SPDX-License-Identifier: Apache-2.0\nint qs_shim_apache(void) { return 0; }\n",
     });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/cargo_gpl/src/lib.rs", .data = "pub fn noop() {}\n" });
+
+    // 3. Upstream with no root license file, `.quickpack-adapted.yaml` declares GPL-3.0 -> blocked.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_manifest_gpl");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/adapted_manifest_gpl/.quickpack-adapted.yaml",
+        .data = "package:\n  name: adapted_manifest_gpl\n  version: 1.0.0\n  license: GPL-3.0\n",
+    });
+
+    // 4. Upstream with no root license file, `.quickpack-adapted.yaml` declares Apache-2.0 -> accepted (Rule 2).
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_manifest_apache");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/adapted_manifest_apache/.quickpack-adapted.yaml",
+        .data = "package:\n  name: adapted_manifest_apache\n  version: 1.0.0\n  license: Apache-2.0\n",
+    });
 
     const app_yaml = try std.fmt.allocPrint(alloc,
         "package:\n  name: adapted-license-app\n  version: 0.1.0\n" ++
             "libs:\n" ++
-            "  adapted_apache:\n    source: path\n    path: {s}/pkgs/adapted_apache\n" ++
-            "    adapter:\n      kind: overlay\n      language: c\n      shim: {s}/shims/apache_shim.c\n" ++
-            "  shim_gpl:\n    source: path\n    path: {s}/pkgs/shim_gpl\n" ++
-            "    adapter:\n      kind: overlay\n      language: c\n      shim: {s}/shims/gpl_shim.c\n" ++
+            "  adapted_mit:\n    source: path\n    path: {s}/pkgs/adapted_mit\n" ++
+            "    adapter:\n      kind: overlay\n      language: c\n      shim: {s}/shims/shim.c\n" ++
             "  adapted_missing:\n    source: path\n    path: {s}/pkgs/adapted_missing\n" ++
-            "  cargo_gpl:\n    source: path\n    path: {s}/pkgs/cargo_gpl\n",
-        .{ root, root, root, root, root, root },
+            "    adapter:\n      kind: overlay\n      language: c\n      shim: {s}/shims/apache_shim.c\n",
+        .{ root, root, root, root },
     );
     defer alloc.free(app_yaml);
     var m = try manifest.Manifest.parseFromYaml(alloc, app_yaml);
@@ -2278,16 +2617,6 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
     defer alloc.free(store);
 
-    // Shim-introduced denied SPDX fails closed.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("shim_gpl").?, "metal", .{
-            .store_root = store,
-            .run_builds = false,
-        }),
-    );
-
-    // Missing SPDX post-adapter fails closed.
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("adapted_missing").?, "metal", .{
@@ -2296,26 +2625,6 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
         }),
     );
 
-    // Denied SPDX in the synthesized `.quickpack-adapted.yaml` fails closed.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("cargo_gpl").?, "metal", .{
-            .store_root = store,
-            .run_builds = false,
-        }),
-    );
-
-    // A synthesized `.quickpack-adapted.yaml` that declares a denied `package.license` is
-    // read by the post-adapter check even when the upstream LICENSE is permissive.
-    try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_manifest_gpl");
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/adapted_manifest_gpl/LICENSE",
-        .data = "MIT License\nCopyright (c) 2026 Manifest GPL Author\nPermission is hereby granted, free of charge, without restriction.\n",
-    });
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "pkgs/adapted_manifest_gpl/.quickpack-adapted.yaml",
-        .data = "package:\n  name: adapted_manifest_gpl\n  version: 1.0.0\n  license: GPL-3.0\n",
-    });
     const manifest_gpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/adapted_manifest_gpl", .{root});
     defer alloc.free(manifest_gpl_dir);
     try std.testing.expectError(
@@ -2323,29 +2632,33 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
         fetcher.runLicenseCheck(alloc, std.testing.io, manifest_gpl_dir, "adapted_manifest_gpl", .lib, null),
     );
 
-    // Adapter-provided shim SPDX licenses the package; lock `license:` reflects the post-adapter tree.
+    const manifest_ap_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/adapted_manifest_apache", .{root});
+    defer alloc.free(manifest_ap_dir);
+    const ap_lic = (try fetcher.runLicenseCheck(alloc, std.testing.io, manifest_ap_dir, "adapted_manifest_apache", .lib, null)).?;
+    defer alloc.free(ap_lic);
+    try std.testing.expectEqualStrings("Apache-2.0", ap_lic);
+
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
-    const n = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{"adapted_apache"}, "metal", .{
+    const n = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{"adapted_mit"}, "metal", .{
         .store_root = store,
         .run_builds = false,
     });
     try std.testing.expectEqual(@as(usize, 1), n);
-    const le = lf.findEntry("adapted_apache").?;
+    const le = lf.findEntry("adapted_mit").?;
     try std.testing.expectEqualStrings("overlay", le.adapter.?);
-    try std.testing.expectEqualStrings("Apache-2.0", le.license.?);
-    const shim_installed = try std.fmt.allocPrint(alloc, "{s}/.quickpack-shim/apache_shim.c", .{le.install_path});
+    try std.testing.expectEqualStrings("MIT", le.license.?);
+    const shim_installed = try std.fmt.allocPrint(alloc, "{s}/.quickpack-shim/shim.c", .{le.install_path});
     defer alloc.free(shim_installed);
     _ = try std.Io.Dir.cwd().statFile(std.testing.io, shim_installed, .{});
     const lock_yaml = try lf.serialize(alloc);
     defer alloc.free(lock_yaml);
-    try std.testing.expect(std.mem.indexOf(u8, lock_yaml, "license: Apache-2.0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lock_yaml, "license: MIT\n") != null);
 
-    // `THIRD_PARTY_NOTICES.md` includes the adapted package with its post-adapter license.
     const notices_md = try lf.generateNotices(alloc, std.testing.io, m.name, m.version);
     defer alloc.free(notices_md);
-    try std.testing.expect(std.mem.indexOf(u8, notices_md, "adapted_apache") != null);
-    try std.testing.expect(std.mem.indexOf(u8, notices_md, "| `adapted_apache` | `1.0.0` | `Apache-2.0` | direct |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notices_md, "adapted_mit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notices_md, "| `adapted_mit` | `1.0.0` | `MIT` | direct |") != null);
 }
 
 test "quickpack.recipe: device target matching, quickdevice.yaml capability schema & skipping" {
@@ -2628,7 +2941,7 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
     try tmp.dir.createDirPath(std.testing.io, "upstream/turbonax/src");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "upstream/turbonax/LICENSE",
-        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+        .data = "SPDX-License-Identifier: MIT\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "upstream/turbonax/src/tile.h",
@@ -2772,7 +3085,7 @@ test "quickpack.patcher: fail-closed rejection of path traversal, hostile shell 
     try tmp.dir.createDirPath(std.testing.io, "pkg/src");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkg/LICENSE",
-        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+        .data = "SPDX-License-Identifier: MIT\n",
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkg/src/kernel.c",
@@ -2831,17 +3144,15 @@ test "quickpack.patcher: fail-closed rejection of path traversal, hostile shell 
         }),
     );
 
-    // (c) Hostile `.patch` file injecting `SPDX-License-Identifier: GPL-3.0-only` into an MIT repo is BLOCKED!
+    // (c) Hostile `.patch` file replacing root `LICENSE` with GPL-3.0-only is BLOCKED!
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "patches/gpl_inject.patch",
         .data =
-            \\--- a/src/kernel.c
-            \\+++ b/src/kernel.c
-            \\@@ -1,3 +1,4 @@
-            \\+// SPDX-License-Identifier: GPL-3.0-only
-            \\ int k(void) {
-            \\     return 1;
-            \\ }
+            \\--- a/LICENSE
+            \\+++ b/LICENSE
+            \\@@ -1,1 +1,1 @@
+            \\-SPDX-License-Identifier: MIT
+            \\+SPDX-License-Identifier: GPL-3.0-only
             \\
         ,
     });

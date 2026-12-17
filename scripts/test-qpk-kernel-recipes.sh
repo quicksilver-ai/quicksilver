@@ -76,8 +76,7 @@ done
 if "$qpk" install --frozen --recipe one.yaml --endpoint metal; then exit 1; fi
 cmp lock quickpack.lock
 # Introduce a new kernel, selecting only the files needed by this endpoint.
-echo 'MIT License' > sky.git/LICENSE
-echo 'Permission is hereby granted, free of charge, without restriction.' >> sky.git/LICENSE
+echo 'SPDX-License-Identifier: MIT' > sky.git/LICENSE
 echo 'irrelevant' > sky.git/unselected
 git -C sky.git add .
 git -C sky.git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm selected

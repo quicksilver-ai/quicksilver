@@ -102,7 +102,7 @@ try:
 
         src = work / "upstream"
         src.mkdir()
-        (src / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
+        (src / "LICENSE").write_text("SPDX-License-Identifier: MIT\n")
         (src / "data").write_text("original\n")
         manifest = work / "quickpack.yaml"
         manifest.write_text("""package:

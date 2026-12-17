@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 mkdir -p upstream/src/core upstream/tests
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > upstream/LICENSE
 echo Attribution > upstream/NOTICE
 echo 'pub const ok = true;' > upstream/src/core/file.zig
 echo unrelated > upstream/tests/fixture
@@ -140,7 +140,7 @@ export GIT_TEMPLATE_DIR="$tmp/no-git-template"
 
 # Local monorepo mirror with two sibling packages and unrelated docs.
 mkdir -p mono/packages/alpha mono/packages/beta mono/docs
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > mono/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > mono/LICENSE
 cat > mono/packages/alpha/quickpack.yaml <<'YAML'
 package:
   name: alpha
@@ -172,7 +172,7 @@ git -C mono -c user.email=test@example.invalid -c user.name=fixture commit -qam 
 mkdir scoped
 git init -q scoped
 git -C scoped symbolic-ref HEAD refs/heads/main
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > scoped/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > scoped/LICENSE
 scoped_commit() {
   printf '%s\n' "$1" > "$tmp/scoped/lib.txt"
   git -C "$tmp/scoped" add .
@@ -190,7 +190,7 @@ root_120=$(git -C scoped rev-parse 'v1.2.0^{commit}')
 
 # Local mirror of the quicksilver layout selected by backend:metal/cuda.
 mkdir -p qs/include qs/src qs/scripts qs/packages/backends/quickmetal/src
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > qs/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > qs/LICENSE
 cat > qs/quickpack.yaml <<'YAML'
 package:
   name: quicksilver

@@ -1783,8 +1783,8 @@ pub fn main(init: std.process.Init) !void {
             total_high += rep.high_count;
             total_medium += rep.medium_count;
 
-            // Also run fail-closed license compliance check on scanned package directories
-            // (for `.quickpack`, check each locked package; otherwise check `target` directly).
+            // Run fail-closed license compliance check on package roots in `.quickpack` only.
+            // Plain-folder scans (`qpk scan src/`) run the security scanner only.
             if (std.mem.eql(u8, std.mem.trimEnd(u8, target, "/"), manifest.STORE_DIR)) {
                 var lf = loadOptionalLockfile(gpa, io, manifest.LOCK_FILE);
                 defer lf.deinit();
@@ -1799,17 +1799,6 @@ pub fn main(init: std.process.Init) !void {
                         });
                         total_high += 1;
                     }
-                }
-            } else {
-                var lrep = try license.checkPackageLicense(gpa, io, target, true, policy_opt);
-                defer lrep.deinit();
-                if (lrep.blocked) {
-                    std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
-                        lrep.block_path orelse target,
-                        lrep.block_spdx orelse "UNKNOWN",
-                        lrep.block_reason orelse "disallowed license",
-                    });
-                    total_high += 1;
                 }
             }
         }

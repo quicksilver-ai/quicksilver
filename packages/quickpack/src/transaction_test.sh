@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 export QUICKPACK_HOME="$work/home"
 mkdir upstream
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > upstream/LICENSE
 echo original > upstream/data
 echo first > replacement
 cat > quickpack.yaml <<'YAML'

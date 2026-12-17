@@ -19,7 +19,7 @@ reject() {
 
 # Local path dependency with a locked patch.
 mkdir -p migrate/upstream
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > migrate/upstream/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > migrate/upstream/LICENSE
 cat > migrate/upstream/quickpack.yaml <<'YAML'
 package:
   name: fixture
@@ -32,7 +32,7 @@ echo patched > migrate/replacement
 # Git dependency: initial commit is tagged v1.0.0; a newer matching tag is
 # added only after the lock pins the older commit.
 git init -q pin.git
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > pin.git/LICENSE
+printf 'SPDX-License-Identifier: MIT\n' > pin.git/LICENSE
 cat > pin.git/quickpack.yaml <<'YAML'
 package:
   name: pinpkg
@@ -167,7 +167,7 @@ cmp migrated.lock quickpack.lock
 mkdir -p ../partial/one ../partial/two
 cd ../partial
 for name in one two; do
-    printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$name/LICENSE"
+    printf 'SPDX-License-Identifier: MIT\n' > "$name/LICENSE"
     cat > "$name/quickpack.yaml" <<YAML
 package:
   name: $name
