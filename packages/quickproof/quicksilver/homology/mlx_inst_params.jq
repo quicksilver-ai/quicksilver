@@ -5,7 +5,8 @@ def collect_params:
   [.inner[]? | select(.kind == "ParmVarDecl") | {
     name: (.name // ""),
     qual: (.type.qualType // ""),
-    desugared: (.type.desugaredQualType // .type.qualType // "")
+    desugared: (.type.desugaredQualType // .type.qualType // ""),
+    attrs: [.inner[]? | select((.kind // "") | test("Attr$")) | .kind]
   }];
 
 def template_args:

@@ -89,6 +89,7 @@ class HomologyGenerateTests(unittest.TestCase):
             op_eq_cases=[],
             attrs=[{"kind": "MetalHostNameAttr", "start": 11, "stop": 35, "strings": []}],
             params=[],
+            fields=[],
         )
         host, s, e = gen.resolve_host_name(direct_decl, direct_src)
         self.assertEqual(host, "qs_direct_k")
@@ -111,6 +112,7 @@ class HomologyGenerateTests(unittest.TestCase):
             op_eq_cases=[],
             attrs=[{"kind": "MetalHostNameAttr", "start": 0, "stop": 7, "strings": []}],
             params=[],
+            fields=[],
         )
         with self.assertRaises(RuntimeError):
             gen.resolve_host_name(macro_decl, macro_src)
@@ -139,6 +141,7 @@ class HomologyGenerateTests(unittest.TestCase):
             op_eq_cases=[],
             attrs=[],
             params=[],
+            fields=[],
         )
         with self.assertRaises(RuntimeError) as cm:
             gen.resolve_host_name(
@@ -212,8 +215,10 @@ class HomologyGenerateTests(unittest.TestCase):
         by_k = {r[0]: r for r in out}
         self.assertEqual(by_k["qs_k[op=0:add]"][4], "homologous")
         self.assertEqual(by_k["qs_k[op=0:add]"][9], "-")
-        self.assertEqual(by_k["qs_k[op=0:add]"][10], "unverified")
+        self.assertEqual(by_k["qs_k[op=0:add]"][10], "-")
         self.assertEqual(by_k["qs_k[op=0:add]"][11], "-")
+        self.assertEqual(by_k["qs_k[op=0:add]"][12], "unverified")
+        self.assertEqual(by_k["qs_k[op=0:add]"][13], "-")
 
         for bad_note in ("", "   ", "-"):
             nh_k = {
@@ -478,8 +483,10 @@ class HomologyGenerateTests(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0][4], "adapted")
         self.assertEqual(out[0][9], "rw:out:bfloat16_t!=float")
-        self.assertEqual(out[0][10], "unverified")
+        self.assertEqual(out[0][10], "-")
         self.assertEqual(out[0][11], "-")
+        self.assertEqual(out[0][12], "unverified")
+        self.assertEqual(out[0][13], "-")
 
         bad_inst = [dict(good_adapted[0], template_instantiation="nonexistent_host_name")]
         with self.assertRaises(RuntimeError) as cm:
@@ -500,6 +507,171 @@ class HomologyGenerateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows(wrong_decl, dot_qs, {}, dot_decls, dot_insts)
         self.assertIn("differs from AST mismatch", str(cm.exception))
+
+    def test_binding_ast_validation(self) -> None:
+        import tempfile
+
+        qs_params = [
+            {"name": "x", "qual": "const device bfloat16_t *", "desugared": "const device bfloat16_t *", "attrs": ["MetalBufferIndexAttr"]},
+            {"name": "w", "qual": "const device bfloat16_t *", "desugared": "const device bfloat16_t *", "attrs": ["MetalBufferIndexAttr"]},
+            {"name": "out", "qual": "device bfloat16_t *", "desugared": "device bfloat16_t *", "attrs": ["MetalBufferIndexAttr"]},
+            {"name": "p", "qual": "const constant QsRmsNormParams &", "desugared": "const constant QsRmsNormParams &", "attrs": ["MetalBufferIndexAttr"]},
+            {"name": "tgid", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadGroupPosGridAttr"]},
+            {"name": "tid", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadIndexGroupAttr"]},
+            {"name": "lsize", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadsPerGroupAttr"]},
+            {"name": "lane", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadIndexSIMDGroupAttr"]},
+            {"name": "sgi", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalSIMDGroupIndexGroupAttr"]},
+        ]
+        mlx_params = [
+            {"name": "x", "qual": "const device bfloat *", "desugared": "const device bfloat *", "attrs": []},
+            {"name": "w", "qual": "const device bfloat *", "desugared": "const device bfloat *", "attrs": []},
+            {"name": "out", "qual": "device bfloat *", "desugared": "device bfloat *", "attrs": []},
+            {"name": "eps", "qual": "const constant float &", "desugared": "const constant float &", "attrs": []},
+            {"name": "axis_size", "qual": "const constant uint &", "desugared": "const constant unsigned int &", "attrs": []},
+            {"name": "w_stride", "qual": "const constant uint &", "desugared": "const constant unsigned int &", "attrs": []},
+            {"name": "gid", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadGroupPosGridAttr"]},
+            {"name": "lid", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadPosGroupAttr"]},
+            {"name": "lsize", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadsPerGroupAttr"]},
+            {"name": "simd_lane_id", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadIndexSIMDGroupAttr"]},
+            {"name": "simd_group_id", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalSIMDGroupIndexGroupAttr"]},
+        ]
+        qs_k = {
+            ("src/metal/qs_ops.metal", "qs_rms_norm_mlx_bf16"): {
+                "span": "290-395",
+                "bytes": [b"kernel void qs_rms_norm_mlx_bf16() {}"],
+                "switch_cases": [],
+                "op_eq_cases": [],
+                "kind": "kernel",
+                "params": qs_params,
+                "device_buffers": gen.extract_device_buffers(qs_params),
+                "template_type_params": [],
+            }
+        }
+        qs_structs = {("src/metal/qs_ops.metal", "QsRmsNormParams"): {"M", "H", "eps", "has_weight"}}
+        mlx_decls = {
+            ("mlx/backend/metal/kernels/rms_norm.metal", "rms_looped"): {
+                "span": "mlx/backend/metal/kernels/rms_norm.metal:83-157",
+                "sha256": "f" * 64,
+            }
+        }
+        mlx_insts = {
+            ("mlx/backend/metal/kernels/rms_norm.metal", "rms_loopedbfloat16"): {
+                "template_name": "rms_looped",
+                "template_args": ["bfloat16_t", "4"],
+                "params": mlx_params,
+                "device_buffers": gen.extract_device_buffers(mlx_params),
+                "source_metal": "mlx/backend/metal/kernels/rms_norm.metal",
+            }
+        }
+        row = {
+            "qs_file": "src/metal/qs_ops.metal",
+            "qs_kernel": "qs_rms_norm_mlx_bf16[path=looped]",
+            "qs_op": "-",
+            "qs_helper": "-",
+            "family": "norm_rope_softmax",
+            "mlx_file": "mlx/backend/metal/kernels/rms_norm.metal",
+            "mlx_kernel": "rms_looped",
+            "template_instantiation": "rms_loopedbfloat16",
+            "kind": "homologous",
+            "binding": "targets/bindings/rms_norm.json",
+            "notes": "rms_norm looped",
+        }
+        qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
+        out = gen.build_tsv_rows(
+            [row], qs_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
+        )
+        self.assertEqual(out[0][10], "targets/bindings/rms_norm.json")
+        self.assertEqual(len(out[0][11]), 64)
+
+        renamed_struct = {("src/metal/qs_ops.metal", "QsRmsNormParams"): {"M", "hidden", "eps", "has_weight"}}
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(
+                [row], qs_k, {}, mlx_decls, mlx_insts, qs_structs=renamed_struct, qs_dir=qs_dir
+            )
+        self.assertIn("unknown field 'H'", str(cm.exception))
+
+        bad_mlx_params = [dict(p, name="dim") if p["name"] == "axis_size" else p for p in mlx_params]
+        bad_mlx_insts = {
+            ("mlx/backend/metal/kernels/rms_norm.metal", "rms_loopedbfloat16"): dict(
+                mlx_insts[("mlx/backend/metal/kernels/rms_norm.metal", "rms_loopedbfloat16")],
+                params=bad_mlx_params,
+            )
+        }
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(
+                [row], qs_k, {}, mlx_decls, bad_mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
+            )
+        self.assertIn("unbound MLX scalar param", str(cm.exception))
+
+        wrong_attr_params = [
+            dict(p, attrs=["MetalThreadIndexSIMDGroupAttr"]) if p["name"] == "tgid" else p
+            for p in qs_params
+        ]
+        wrong_attr_k = {
+            ("src/metal/qs_ops.metal", "qs_rms_norm_mlx_bf16"): dict(
+                qs_k[("src/metal/qs_ops.metal", "qs_rms_norm_mlx_bf16")],
+                params=wrong_attr_params,
+            )
+        }
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(
+                [row], wrong_attr_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
+            )
+        self.assertIn("do not match builtin role 'threadgroup_position_in_grid'", str(cm.exception))
+
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(
+                [dict(row, binding="../escape.json")],
+                qs_k,
+                {},
+                mlx_decls,
+                mlx_insts,
+                qs_structs=qs_structs,
+                qs_dir=qs_dir,
+            )
+        self.assertIn("Invalid binding path", str(cm.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            bdir = td_path / "targets/bindings"
+            bdir.mkdir(parents=True)
+            doc = json.loads((qs_dir / "targets/bindings/rms_norm.json").read_text(encoding="utf-8"))
+            doc["bindings"]["qs_rms_norm_mlx_bf16[path=looped]"]["mlx_host_name"] = "rmsbfloat16"
+            (bdir / "rms_norm.json").write_text(json.dumps(doc), encoding="utf-8")
+            with self.assertRaises(RuntimeError) as cm:
+                gen.build_tsv_rows(
+                    [row], qs_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=td_path
+                )
+            self.assertIn("mlx_host_name='rmsbfloat16' != 'rms_loopedbfloat16'", str(cm.exception))
+
+        nh_k = {
+            ("src/metal/qs_ops.metal", "qs_native_demo"): {
+                "span": "1-3",
+                "bytes": [b"kernel void qs_native_demo() {}"],
+                "switch_cases": [],
+                "op_eq_cases": [],
+                "kind": "kernel",
+                "params": [],
+                "device_buffers": [],
+                "template_type_params": [],
+            }
+        }
+        nh_row = {
+            "qs_file": "src/metal/qs_ops.metal",
+            "qs_kernel": "qs_native_demo",
+            "qs_op": "-",
+            "qs_helper": "-",
+            "family": "llm_fused",
+            "mlx_file": "-",
+            "mlx_kernel": "-",
+            "template_instantiation": "-",
+            "kind": "non-homologous",
+            "binding": "targets/bindings/rms_norm.json",
+            "notes": "native",
+        }
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows([nh_row], nh_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir)
+        self.assertIn("non-homologous row must not declare a binding", str(cm.exception))
 
     def test_vl_d_fail_closed_gates(self) -> None:
         qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"

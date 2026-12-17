@@ -45,6 +45,8 @@ TSV_HEADER = [
     "mlx_sha256",
     "template_instantiation",
     "buffer_mismatch",
+    "binding",
+    "binding_sha256",
     "status",
     "theorem",
 ]
@@ -52,6 +54,15 @@ TSV_HEADER = [
 VALID_KINDS = {"homologous", "adapted", "non-homologous"}
 VALID_STATUSES = {"unverified", "non-homologous"}
 BUF_MISMATCH_RE = re.compile(r"\bbuf_mismatch=([^\s;]+(?:;[^\s;]+)*)")
+BINDING_SCHEMA = "quicksilver/homology-binding/v1"
+
+BUILTIN_ROLE_ATTRS: dict[str, set[str]] = {
+    "threadgroup_position_in_grid": {"MetalThreadGroupPosGridAttr"},
+    "thread_in_threadgroup": {"MetalThreadIndexGroupAttr", "MetalThreadPosGroupAttr"},
+    "threads_per_threadgroup": {"MetalThreadsPerGroupAttr"},
+    "thread_index_in_simdgroup": {"MetalThreadIndexSIMDGroupAttr"},
+    "simdgroup_index_in_threadgroup": {"MetalSIMDGroupIndexGroupAttr"},
+}
 
 # Production inline MSL discovery scope limit: only SPLITK_ACCUM_SOURCE in
 # src/mlx_nax_gemm.zig is scanned; new production inline MSL kernels elsewhere
@@ -91,6 +102,7 @@ class AstDecl:
     op_eq_cases: list[str]
     attrs: list[dict]
     params: list[dict]
+    fields: list[dict]
 
 
 def line_range(source: bytes, start: int, stop: int) -> tuple[int, int]:
@@ -383,6 +395,7 @@ def run_metalean_kernels(
                 op_eq_cases=[str(c) for c in obj.get("op_eq_cases", [])],
                 attrs=obj.get("attrs", []),
                 params=obj.get("params", []),
+                fields=obj.get("fields", []),
             )
         )
     return decls
@@ -482,10 +495,15 @@ def extract_inline_splitk_accum(zig_path: pathlib.Path) -> tuple[bytes, int]:
 
 def discover_quicksilver(
     repo_root: pathlib.Path, metalean: pathlib.Path
-) -> tuple[dict[tuple[str, str], dict], dict[tuple[str, str], dict]]:
-    """Return (kernels, helpers) keyed by (rel_file, name)."""
+) -> tuple[
+    dict[tuple[str, str], dict],
+    dict[tuple[str, str], dict],
+    dict[tuple[str, str], set[str]],
+]:
+    """Return (kernels, helpers, structs) keyed by (rel_file, name)."""
     kernels: dict[tuple[str, str], dict] = {}
     helpers: dict[tuple[str, str], dict] = {}
+    structs: dict[tuple[str, str], set[str]] = {}
 
     metal_dir = repo_root / "src/metal"
     gemm_prelude = metal_dir / "qs_mlx_nax_gemm.metal"
@@ -515,6 +533,10 @@ def discover_quicksilver(
             preprocessed_insts, _ = parse_preprocessed_instantiations(pp_src)
 
         for d in decls:
+            if d.kind in ("struct_decl", "functor_struct") and d.fields:
+                fnames = {f["name"] for f in d.fields if f.get("name")}
+                structs[(rel, d.short_name)] = fnames
+                structs[(rel, d.name)] = fnames
             if d.kind in ("function", "function_template"):
                 s_line, e_line = line_range(source, d.start, d.stop)
                 info = {
@@ -533,6 +555,7 @@ def discover_quicksilver(
                     "switch_cases": d.switch_cases,
                     "op_eq_cases": d.op_eq_cases,
                     "kind": "kernel",
+                    "params": d.params,
                     "device_buffers": extract_device_buffers(d.params),
                     "template_type_params": [],
                 }
@@ -552,6 +575,7 @@ def discover_quicksilver(
                     "switch_cases": d.switch_cases,
                     "op_eq_cases": d.op_eq_cases,
                     "kind": "kernel_instantiation",
+                    "params": d.params,
                     "device_buffers": extract_device_buffers(d.params),
                     "template_type_params": [],
                 }
@@ -565,6 +589,7 @@ def discover_quicksilver(
                     "switch_cases": d.switch_cases,
                     "op_eq_cases": d.op_eq_cases,
                     "kind": "kernel_template",
+                    "params": d.params,
                     "device_buffers": extract_device_buffers(d.params),
                     "template_type_params": d.template_type_params,
                 }
@@ -588,12 +613,14 @@ def discover_quicksilver(
                         "span": f"{s_line}-{e_line}",
                         "bytes": [msl_bytes[d.start : d.stop]],
                         "switch_cases": d.switch_cases,
+                        "op_eq_cases": d.op_eq_cases,
                         "kind": "kernel",
+                        "params": d.params,
                         "device_buffers": extract_device_buffers(d.params),
                         "template_type_params": [],
                     }
 
-    return kernels, helpers
+    return kernels, helpers, structs
 
 
 def effective_mlx_preludes(rel: str, cfg: dict) -> list[str]:
@@ -775,6 +802,7 @@ def discover_mlx_instantiations(
                 resolved_by_metal_hn[(mrel, hn)] = {
                     "template_name": tn,
                     "template_args": ta,
+                    "params": hits[0].get("params", []),
                     "device_buffers": extract_device_buffers(hits[0].get("params", [])),
                     "source_metal": mrel,
                 }
@@ -812,6 +840,7 @@ def discover_mlx_instantiations(
                 resolved[(mf, ti)] = {
                     "template_name": tn,
                     "template_args": ta,
+                    "params": hits[0].get("params", []),
                     "device_buffers": extract_device_buffers(hits[0].get("params", [])),
                     "source_metal": mf,
                 }
@@ -895,6 +924,234 @@ def parse_declared_buffer_mismatch(notes: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _strip_struct_type_name(qual: str) -> str:
+    t = re.sub(r"\b(const|constant|device|thread|threadgroup|volatile|struct)\b", "", qual)
+    t = t.replace("&", "").replace("*", "").strip()
+    return re.sub(r"\s+", " ", t)
+
+
+def validate_binding(
+    binding_ref: str,
+    qs_dir: pathlib.Path,
+    row: dict[str, str],
+    base_name: str,
+    qs_kinfo: dict,
+    qs_structs: dict[tuple[str, str], set[str]],
+    mlx_iinfo: dict,
+    binding_cache: dict[str, tuple[dict, str]],
+) -> tuple[str | None, list[str]]:
+    """Validate a per-family binding JSON entry against Clang ASTs on both sides.
+
+    Returns (binding_sha256_or_None, errors).
+    """
+    errs: list[str] = []
+    qs_file = row["qs_file"]
+    qs_kernel = row["qs_kernel"]
+    mlx_kernel = row["mlx_kernel"]
+    template_inst = row["template_instantiation"]
+
+    if binding_ref.startswith("/") or ".." in pathlib.PurePosixPath(binding_ref).parts:
+        return None, [f"Invalid binding path {binding_ref!r} for {qs_kernel}"]
+
+    if binding_ref not in binding_cache:
+        bpath = (qs_dir / binding_ref).resolve()
+        qs_root = qs_dir.resolve()
+        try:
+            bpath.relative_to(qs_root)
+        except ValueError:
+            return None, [f"Binding path escapes package root: {binding_ref!r} ({qs_kernel})"]
+        if not bpath.is_file():
+            return None, [f"Missing binding file {binding_ref!r} for {qs_kernel}"]
+        raw_bytes = bpath.read_bytes()
+        try:
+            doc = json.loads(raw_bytes.decode("utf-8"))
+        except Exception as exc:
+            return None, [f"Invalid JSON in binding file {binding_ref!r}: {exc}"]
+        binding_cache[binding_ref] = (doc, sha256_bytes([raw_bytes]))
+
+    doc, b_sha = binding_cache[binding_ref]
+    if doc.get("schema") != BINDING_SCHEMA:
+        errs.append(
+            f"Binding file {binding_ref!r} has schema {doc.get('schema')!r} != {BINDING_SCHEMA!r}"
+        )
+    bindings_map = doc.get("bindings")
+    if not isinstance(bindings_map, dict) or qs_kernel not in bindings_map:
+        return None, errs + [f"Binding file {binding_ref!r} has no entry for {qs_kernel!r}"]
+
+    entry = bindings_map[qs_kernel]
+    if entry.get("qs_kernel") != base_name:
+        errs.append(
+            f"Binding {qs_kernel} qs_kernel={entry.get('qs_kernel')!r} != {base_name!r}"
+        )
+    if entry.get("mlx_kernel") != mlx_kernel:
+        errs.append(
+            f"Binding {qs_kernel} mlx_kernel={entry.get('mlx_kernel')!r} != {mlx_kernel!r}"
+        )
+    if entry.get("mlx_host_name") != template_inst:
+        errs.append(
+            f"Binding {qs_kernel} mlx_host_name={entry.get('mlx_host_name')!r} != {template_inst!r}"
+        )
+
+    qs_params = {p["name"]: p for p in qs_kinfo.get("params", []) if p.get("name")}
+    mlx_params = {p["name"]: p for p in mlx_iinfo.get("params", []) if p.get("name")}
+
+    def check_qs_ref(ref: str, ctx: str) -> None:
+        if "." in ref:
+            pname, fname = ref.split(".", 1)
+            if pname not in qs_params:
+                errs.append(
+                    f"Binding {qs_kernel} ({ctx}): unknown QS param {pname!r} in ref {ref!r}"
+                )
+                return
+            stype = _strip_struct_type_name(qs_params[pname].get("qual", ""))
+            fields = qs_structs.get((qs_file, stype)) or qs_structs.get(
+                (qs_file, stype.split("::")[-1])
+            )
+            if not fields:
+                errs.append(
+                    f"Binding {qs_kernel} ({ctx}): QS param {pname!r} type {stype!r} "
+                    f"has no AST struct fields in {qs_file}"
+                )
+            elif fname not in fields:
+                errs.append(
+                    f"Binding {qs_kernel} ({ctx}): unknown field {fname!r} on QS struct "
+                    f"{stype!r} (AST fields: {sorted(fields)})"
+                )
+        else:
+            if ref not in qs_params:
+                errs.append(
+                    f"Binding {qs_kernel} ({ctx}): unknown QS param {ref!r} "
+                    f"(AST params: {sorted(qs_params)})"
+                )
+
+    launch_grid = entry.get("launch_grid")
+    if not isinstance(launch_grid, dict) or not launch_grid.get("lsize_expr"):
+        errs.append(f"Binding {qs_kernel}: missing launch_grid.lsize_expr")
+    else:
+        for ref in launch_grid.get("qs_refs", []):
+            check_qs_ref(ref, "launch_grid")
+
+    builtins = entry.get("builtins")
+    if not isinstance(builtins, list) or not builtins:
+        errs.append(f"Binding {qs_kernel}: builtins must be a non-empty list")
+    else:
+        for bi in builtins:
+            role = bi.get("role", "")
+            qp = bi.get("qs_param", "")
+            mp = bi.get("mlx_param", "")
+            allowed = BUILTIN_ROLE_ATTRS.get(role)
+            if not allowed:
+                errs.append(f"Binding {qs_kernel}: unknown builtin role {role!r}")
+                continue
+            if qp not in qs_params:
+                errs.append(f"Binding {qs_kernel}: unknown QS builtin param {qp!r}")
+            else:
+                q_attrs = set(qs_params[qp].get("attrs", []))
+                if not (q_attrs & allowed):
+                    errs.append(
+                        f"Binding {qs_kernel}: QS param {qp!r} attrs {sorted(q_attrs)} "
+                        f"do not match builtin role {role!r} ({sorted(allowed)})"
+                    )
+            if mp not in mlx_params:
+                errs.append(f"Binding {qs_kernel}: unknown MLX builtin param {mp!r}")
+            else:
+                m_attrs = set(mlx_params[mp].get("attrs", []))
+                if not (m_attrs & allowed):
+                    errs.append(
+                        f"Binding {qs_kernel}: MLX param {mp!r} attrs {sorted(m_attrs)} "
+                        f"do not match builtin role {role!r} ({sorted(allowed)})"
+                    )
+
+    mlx_dev_bufs = {
+        p["name"]
+        for p in mlx_iinfo.get("params", [])
+        if p.get("name") and "device" in (p.get("desugared") or p.get("qual") or "") and "*" in (p.get("desugared") or p.get("qual") or "")
+    }
+    mlx_const_scalars = {
+        p["name"]
+        for p in mlx_iinfo.get("params", [])
+        if p.get("name") and "constant" in (p.get("desugared") or p.get("qual") or "") and "*" not in (p.get("desugared") or p.get("qual") or "")
+    }
+    qs_dev_bufs = {
+        p["name"]
+        for p in qs_kinfo.get("params", [])
+        if p.get("name") and "device" in (p.get("desugared") or p.get("qual") or "") and "*" in (p.get("desugared") or p.get("qual") or "")
+    }
+
+    variants = entry.get("variants")
+    if not isinstance(variants, dict) or not variants:
+        errs.append(f"Binding {qs_kernel}: variants must be a non-empty object")
+    else:
+        for vname, vspec in sorted(variants.items()):
+            buffers = vspec.get("buffers")
+            if not isinstance(buffers, dict):
+                errs.append(f"Binding {qs_kernel}[{vname}]: missing buffers object")
+                continue
+            missing_bufs = sorted(mlx_dev_bufs - set(buffers.keys()))
+            if missing_bufs:
+                errs.append(
+                    f"Binding {qs_kernel}[{vname}]: unbound MLX device buffer(s): {missing_bufs}"
+                )
+            for mbuf, bspec in sorted(buffers.items()):
+                if mbuf not in mlx_dev_bufs:
+                    errs.append(
+                        f"Binding {qs_kernel}[{vname}]: unknown MLX device buffer {mbuf!r}"
+                    )
+                if "qs_param" in bspec:
+                    qp = bspec["qs_param"]
+                    if qp not in qs_dev_bufs:
+                        errs.append(
+                            f"Binding {qs_kernel}[{vname}]: buffer {mbuf!r} qs_param {qp!r} "
+                            f"is not a QS device buffer (AST: {sorted(qs_dev_bufs)})"
+                        )
+                elif "const_buffer" in bspec:
+                    cb = bspec["const_buffer"]
+                    if not isinstance(cb, dict) or not all(
+                        k in cb for k in ("dtype", "len", "value")
+                    ):
+                        errs.append(
+                            f"Binding {qs_kernel}[{vname}]: buffer {mbuf!r} const_buffer "
+                            f"requires dtype, len, and value"
+                        )
+                    if "qs_unused_param" in bspec:
+                        check_qs_ref(bspec["qs_unused_param"], f"{vname}.buffers.{mbuf}")
+                else:
+                    errs.append(
+                        f"Binding {qs_kernel}[{vname}]: buffer {mbuf!r} must specify "
+                        f"qs_param or const_buffer"
+                    )
+                for ref in bspec.get("qs_refs", []):
+                    check_qs_ref(ref, f"{vname}.buffers.{mbuf}")
+
+            scalars = vspec.get("scalars")
+            if not isinstance(scalars, dict):
+                errs.append(f"Binding {qs_kernel}[{vname}]: missing scalars object")
+                continue
+            missing_scalars = sorted(mlx_const_scalars - set(scalars.keys()))
+            if missing_scalars:
+                errs.append(
+                    f"Binding {qs_kernel}[{vname}]: unbound MLX scalar param(s): {missing_scalars}"
+                )
+            for msc, sspec in sorted(scalars.items()):
+                if msc not in mlx_const_scalars:
+                    errs.append(
+                        f"Binding {qs_kernel}[{vname}]: unknown MLX scalar param {msc!r}"
+                    )
+                if not isinstance(sspec, dict) or not sspec.get("expr"):
+                    errs.append(
+                        f"Binding {qs_kernel}[{vname}]: scalar {msc!r} requires non-empty expr"
+                    )
+                else:
+                    for ref in sspec.get("qs_refs", []):
+                        check_qs_ref(ref, f"{vname}.scalars.{msc}")
+
+            for pre in vspec.get("preconditions", []):
+                for ref in pre.get("qs_refs", []):
+                    check_qs_ref(ref, f"{vname}.preconditions")
+
+    return (None if errs else b_sha), errs
+
+
 def load_homology_map(map_path: pathlib.Path) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
     with map_path.open("r", encoding="utf-8", newline="") as f:
@@ -909,6 +1166,7 @@ def load_homology_map(map_path: pathlib.Path) -> list[dict[str, str]]:
             "mlx_kernel",
             "template_instantiation",
             "kind",
+            "binding",
             "notes",
         ]
         if reader.fieldnames != expected:
@@ -932,6 +1190,8 @@ def build_tsv_rows(
     qs_helpers: dict[tuple[str, str], dict],
     mlx_decls: dict[tuple[str, str], dict],
     mlx_insts: dict[tuple[str, str], dict],
+    qs_structs: dict[tuple[str, str], set[str]] | None = None,
+    qs_dir: pathlib.Path | None = None,
 ) -> list[list[str]]:
     errors: list[str] = []
     seen_row_names: set[str] = set()
@@ -940,6 +1200,9 @@ def build_tsv_rows(
     homologous_kernels: set[tuple[str, str]] = set()
     covered_ops: dict[tuple[str, str], set[str]] = defaultdict(set)
     kernel_helpers: dict[tuple[str, str], set[str]] = defaultdict(set)
+    binding_cache: dict[str, tuple[dict, str]] = {}
+    structs_map = qs_structs or {}
+    pkg_dir = qs_dir or (SCRIPT_DIR.parent)
 
     out_rows: list[list[str]] = []
 
@@ -1025,6 +1288,8 @@ def build_tsv_rows(
         qs_span = f"{qs_file}:{'+'.join(span_parts)}"
         qs_sha = sha256_bytes(hash_chunks)
         buf_mismatch_col = "-"
+        binding_ref = (row.get("binding") or "-").strip()
+        binding_sha = "-"
 
         if kind == "non-homologous":
             reason = (row.get("notes") or "").strip()
@@ -1037,12 +1302,20 @@ def build_tsv_rows(
                     f"non-homologous row must use '-' for mlx_file/mlx_kernel/template_instantiation: "
                     f"{qs_kernel}"
                 )
+            if binding_ref != "-":
+                errors.append(
+                    f"non-homologous row must not declare a binding: {qs_kernel} ({binding_ref!r})"
+                )
             mlx_span = "-"
             mlx_sha = "-"
             status = "non-homologous"
             theorem = "-"
         else:
             homologous_kernels.add(key)
+            if kind == "adapted" and binding_ref != "-":
+                errors.append(
+                    f"adapted row must not declare a 1:1 binding: {qs_kernel} ({binding_ref!r})"
+                )
             mkey = (mlx_file, mlx_kernel)
             if mkey not in mlx_decls:
                 errors.append(
@@ -1082,6 +1355,21 @@ def build_tsv_rows(
                                 f"Buffer element type mismatch for {qs_kernel} -> {template_inst}: "
                                 f"{'; '.join(mismatches)}"
                             )
+                        elif binding_ref != "-":
+                            b_sha, b_errs = validate_binding(
+                                binding_ref,
+                                pkg_dir,
+                                row,
+                                base_name,
+                                kinfo,
+                                structs_map,
+                                iinfo,
+                                binding_cache,
+                            )
+                            if b_errs:
+                                errors.extend(b_errs)
+                            elif b_sha:
+                                binding_sha = b_sha
                     else:  # kind == "adapted"
                         if not mismatches:
                             errors.append(
@@ -1119,6 +1407,8 @@ def build_tsv_rows(
                 mlx_sha,
                 template_inst,
                 buf_mismatch_col,
+                binding_ref,
+                binding_sha,
                 status,
                 theorem,
             ]
@@ -1212,10 +1502,18 @@ def main() -> int:
     preludes_cfg = json.loads(args.preludes.read_text(encoding="utf-8"))
     mlx_files = {r["mlx_file"] for r in map_rows if r["mlx_file"] != "-"}
 
-    qs_kernels, qs_helpers = discover_quicksilver(args.repo_root, metalean)
+    qs_kernels, qs_helpers, qs_structs = discover_quicksilver(args.repo_root, metalean)
     mlx_decls = discover_mlx(mlx_src, metalean, preludes_cfg, mlx_files)
     mlx_insts = discover_mlx_instantiations(mlx_src, metalean, preludes_cfg, map_rows)
-    out_rows = build_tsv_rows(map_rows, qs_kernels, qs_helpers, mlx_decls, mlx_insts)
+    out_rows = build_tsv_rows(
+        map_rows,
+        qs_kernels,
+        qs_helpers,
+        mlx_decls,
+        mlx_insts,
+        qs_structs=qs_structs,
+        qs_dir=qs_dir,
+    )
     if not out_rows:
         print("ERROR: homology generator produced 0 rows", file=sys.stderr)
         return 1

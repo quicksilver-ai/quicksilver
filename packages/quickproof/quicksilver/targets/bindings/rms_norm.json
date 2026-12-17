@@ -1,0 +1,398 @@
+{
+  "schema": "quicksilver/homology-binding/v1",
+  "family": "norm_rope_softmax",
+  "notes": "Launch-relation argument bindings between Quicksilver RMSNorm Metal kernels and Stock MLX 0.33.0 rms_norm.metal instantiations for automated LLVM-IR equivalence checking (#298).",
+  "bindings": {
+    "qs_rms_norm_mlx_bf16[path=looped]": {
+      "qs_kernel": "qs_rms_norm_mlx_bf16",
+      "mlx_kernel": "rms_looped",
+      "mlx_host_name": "rms_loopedbfloat16",
+      "domain": "p.H > 4096",
+      "launch_grid": {
+        "lsize_expr": "min(max(32 * ceil(p.H / 128), 32), 1024)",
+        "tgid_bound": "tgid < p.M",
+        "qs_refs": ["p.H", "p.M", "tgid", "lsize"]
+      },
+      "builtins": [
+        {"role": "threadgroup_position_in_grid", "qs_param": "tgid", "mlx_param": "gid"},
+        {"role": "thread_in_threadgroup", "qs_param": "tid", "mlx_param": "lid"},
+        {"role": "threads_per_threadgroup", "qs_param": "lsize", "mlx_param": "lsize"},
+        {"role": "thread_index_in_simdgroup", "qs_param": "lane", "mlx_param": "simd_lane_id"},
+        {"role": "simdgroup_index_in_threadgroup", "qs_param": "sgi", "mlx_param": "simd_group_id"}
+      ],
+      "variants": {
+        "weighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {"qs_param": "w", "qs_refs": ["w"]},
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "1", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight != 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, w, out)", "qs_refs": ["x", "w", "out"]},
+            {"expr": "mlx_max_total_threads_per_threadgroup == 1024", "qs_refs": []}
+          ]
+        },
+        "unweighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {
+              "const_buffer": {"dtype": "bfloat16_t", "len": 1, "value": 1.0},
+              "qs_unused_param": "w",
+              "qs_refs": ["w"]
+            },
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "0", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight == 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, out)", "qs_refs": ["x", "out"]},
+            {"expr": "mlx_max_total_threads_per_threadgroup == 1024", "qs_refs": []}
+          ]
+        }
+      }
+    },
+    "qs_rms_norm_mlx_bf16[path=single_row_aligned]": {
+      "qs_kernel": "qs_rms_norm_mlx_bf16",
+      "mlx_kernel": "rms_single_row",
+      "mlx_host_name": "rmsbfloat16",
+      "domain": "p.H <= 4096 && (p.H % 4 == 0)",
+      "launch_grid": {
+        "lsize_expr": "min(max(32 * ceil(p.H / 128), 32), 1024)",
+        "tgid_bound": "tgid < p.M",
+        "qs_refs": ["p.H", "p.M", "tgid", "lsize"]
+      },
+      "builtins": [
+        {"role": "threadgroup_position_in_grid", "qs_param": "tgid", "mlx_param": "gid"},
+        {"role": "thread_in_threadgroup", "qs_param": "tid", "mlx_param": "lid"},
+        {"role": "thread_index_in_simdgroup", "qs_param": "lane", "mlx_param": "simd_lane_id"},
+        {"role": "simdgroup_index_in_threadgroup", "qs_param": "sgi", "mlx_param": "simd_group_id"}
+      ],
+      "variants": {
+        "weighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {"qs_param": "w", "qs_refs": ["w"]},
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "1", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight != 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, w, out)", "qs_refs": ["x", "w", "out"]}
+          ]
+        },
+        "unweighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {
+              "const_buffer": {"dtype": "bfloat16_t", "len": 1, "value": 1.0},
+              "qs_unused_param": "w",
+              "qs_refs": ["w"]
+            },
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "0", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight == 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, out)", "qs_refs": ["x", "out"]}
+          ]
+        }
+      }
+    },
+    "qs_rms_norm_mlx_bf16[path=single_row_tail]": {
+      "qs_kernel": "qs_rms_norm_mlx_bf16",
+      "mlx_kernel": "rms_single_row",
+      "mlx_host_name": "rmsbfloat16",
+      "domain": "p.H <= 4096 && (p.H % 4 != 0)",
+      "launch_grid": {
+        "lsize_expr": "min(max(32 * ceil(p.H / 128), 32), 1024)",
+        "tgid_bound": "tgid < p.M",
+        "qs_refs": ["p.H", "p.M", "tgid", "lsize"]
+      },
+      "builtins": [
+        {"role": "threadgroup_position_in_grid", "qs_param": "tgid", "mlx_param": "gid"},
+        {"role": "thread_in_threadgroup", "qs_param": "tid", "mlx_param": "lid"},
+        {"role": "thread_index_in_simdgroup", "qs_param": "lane", "mlx_param": "simd_lane_id"},
+        {"role": "simdgroup_index_in_threadgroup", "qs_param": "sgi", "mlx_param": "simd_group_id"}
+      ],
+      "variants": {
+        "weighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {"qs_param": "w", "qs_refs": ["w"]},
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "1", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight != 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, w, out)", "qs_refs": ["x", "w", "out"]}
+          ]
+        },
+        "unweighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {
+              "const_buffer": {"dtype": "bfloat16_t", "len": 1, "value": 1.0},
+              "qs_unused_param": "w",
+              "qs_refs": ["w"]
+            },
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "0", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight == 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, out)", "qs_refs": ["x", "out"]}
+          ]
+        }
+      }
+    },
+    "qs_rms_norm_mlx_f32[path=looped]": {
+      "qs_kernel": "qs_rms_norm_mlx_f32",
+      "mlx_kernel": "rms_looped",
+      "mlx_host_name": "rms_loopedfloat32",
+      "domain": "p.H > 4096",
+      "launch_grid": {
+        "lsize_expr": "min(max(32 * ceil(p.H / 128), 32), 1024)",
+        "tgid_bound": "tgid < p.M",
+        "qs_refs": ["p.H", "p.M", "tgid", "lsize"]
+      },
+      "builtins": [
+        {"role": "threadgroup_position_in_grid", "qs_param": "tgid", "mlx_param": "gid"},
+        {"role": "thread_in_threadgroup", "qs_param": "tid", "mlx_param": "lid"},
+        {"role": "threads_per_threadgroup", "qs_param": "lsize", "mlx_param": "lsize"},
+        {"role": "thread_index_in_simdgroup", "qs_param": "lane", "mlx_param": "simd_lane_id"},
+        {"role": "simdgroup_index_in_threadgroup", "qs_param": "sgi", "mlx_param": "simd_group_id"}
+      ],
+      "variants": {
+        "weighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {"qs_param": "w", "qs_refs": ["w"]},
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "1", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight != 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, w, out)", "qs_refs": ["x", "w", "out"]},
+            {"expr": "mlx_max_total_threads_per_threadgroup == 1024", "qs_refs": []}
+          ]
+        },
+        "unweighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {
+              "const_buffer": {"dtype": "float", "len": 1, "value": 1.0},
+              "qs_unused_param": "w",
+              "qs_refs": ["w"]
+            },
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "0", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight == 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, out)", "qs_refs": ["x", "out"]},
+            {"expr": "mlx_max_total_threads_per_threadgroup == 1024", "qs_refs": []}
+          ]
+        }
+      }
+    },
+    "qs_rms_norm_mlx_f32[path=single_row_aligned]": {
+      "qs_kernel": "qs_rms_norm_mlx_f32",
+      "mlx_kernel": "rms_single_row",
+      "mlx_host_name": "rmsfloat32",
+      "domain": "p.H <= 4096",
+      "launch_grid": {
+        "lsize_expr": "min(max(32 * ceil(p.H / 128), 32), 1024)",
+        "tgid_bound": "tgid < p.M",
+        "qs_refs": ["p.H", "p.M", "tgid", "lsize"]
+      },
+      "builtins": [
+        {"role": "threadgroup_position_in_grid", "qs_param": "tgid", "mlx_param": "gid"},
+        {"role": "thread_in_threadgroup", "qs_param": "tid", "mlx_param": "lid"},
+        {"role": "thread_index_in_simdgroup", "qs_param": "lane", "mlx_param": "simd_lane_id"},
+        {"role": "simdgroup_index_in_threadgroup", "qs_param": "sgi", "mlx_param": "simd_group_id"}
+      ],
+      "variants": {
+        "weighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {"qs_param": "w", "qs_refs": ["w"]},
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "1", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight != 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, w, out)", "qs_refs": ["x", "w", "out"]}
+          ]
+        },
+        "unweighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {
+              "const_buffer": {"dtype": "float", "len": 1, "value": 1.0},
+              "qs_unused_param": "w",
+              "qs_refs": ["w"]
+            },
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "0", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight == 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, out)", "qs_refs": ["x", "out"]}
+          ]
+        }
+      }
+    },
+    "qs_rms_norm_bf16": {
+      "qs_kernel": "qs_rms_norm_bf16",
+      "mlx_kernel": "rms_single_row",
+      "mlx_host_name": "rmsbfloat16",
+      "domain": "p.H <= 4096",
+      "launch_grid": {
+        "lsize_expr": "256",
+        "tgid_bound": "tgid < p.M",
+        "qs_refs": ["p.H", "p.M", "tgid"]
+      },
+      "builtins": [
+        {"role": "threadgroup_position_in_grid", "qs_param": "tgid", "mlx_param": "gid"},
+        {"role": "thread_in_threadgroup", "qs_param": "tid", "mlx_param": "lid"},
+        {"role": "thread_index_in_simdgroup", "qs_param": "lane", "mlx_param": "simd_lane_id"},
+        {"role": "simdgroup_index_in_threadgroup", "qs_param": "sgi", "mlx_param": "simd_group_id"}
+      ],
+      "variants": {
+        "weighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {"qs_param": "w", "qs_refs": ["w"]},
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "1", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight != 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, w, out)", "qs_refs": ["x", "w", "out"]}
+          ]
+        },
+        "unweighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {
+              "const_buffer": {"dtype": "bfloat16_t", "len": 1, "value": 1.0},
+              "qs_unused_param": "w",
+              "qs_refs": ["w"]
+            },
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "0", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight == 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, out)", "qs_refs": ["x", "out"]}
+          ]
+        }
+      }
+    },
+    "qs_rms_norm_f32": {
+      "qs_kernel": "qs_rms_norm_f32",
+      "mlx_kernel": "rms_single_row",
+      "mlx_host_name": "rmsfloat32",
+      "domain": "p.H <= 4096",
+      "launch_grid": {
+        "lsize_expr": "256",
+        "tgid_bound": "tgid < p.M",
+        "qs_refs": ["p.H", "p.M", "tgid"]
+      },
+      "builtins": [
+        {"role": "threadgroup_position_in_grid", "qs_param": "tgid", "mlx_param": "gid"},
+        {"role": "thread_in_threadgroup", "qs_param": "tid", "mlx_param": "lid"},
+        {"role": "thread_index_in_simdgroup", "qs_param": "lane", "mlx_param": "simd_lane_id"},
+        {"role": "simdgroup_index_in_threadgroup", "qs_param": "sgi", "mlx_param": "simd_group_id"}
+      ],
+      "variants": {
+        "weighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {"qs_param": "w", "qs_refs": ["w"]},
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "1", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight != 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, w, out)", "qs_refs": ["x", "w", "out"]}
+          ]
+        },
+        "unweighted": {
+          "buffers": {
+            "x": {"qs_param": "x", "row_slice": "tgid * p.H", "qs_refs": ["x", "tgid", "p.H"]},
+            "w": {
+              "const_buffer": {"dtype": "float", "len": 1, "value": 1.0},
+              "qs_unused_param": "w",
+              "qs_refs": ["w"]
+            },
+            "out": {"qs_param": "out", "row_slice": "tgid * p.H", "qs_refs": ["out", "tgid", "p.H"]}
+          },
+          "scalars": {
+            "eps": {"expr": "p.eps", "qs_refs": ["p.eps"]},
+            "axis_size": {"expr": "p.H", "qs_refs": ["p.H"]},
+            "w_stride": {"expr": "0", "qs_refs": []}
+          },
+          "preconditions": [
+            {"expr": "p.has_weight == 0", "qs_refs": ["p.has_weight"]},
+            {"expr": "disjoint(x, out)", "qs_refs": ["x", "out"]}
+          ]
+        }
+      }
+    }
+  }
+}
