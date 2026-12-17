@@ -482,6 +482,8 @@ fn cmdInstallWithMode(
     const locked_mode = frozen or offline;
     if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
     const activation = @import("activation.zig");
+    var reader_lease: ?activation.ReaderLease = if (locked_mode) try fetcher.openReaderLease(allocator, io) else null;
+    defer if (reader_lease) |*rl| rl.deinit();
     var lf = try resolution.load(allocator, io, locked_mode or allow_update);
     defer lf.deinit();
     const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
@@ -558,6 +560,10 @@ fn cmdInstallWithMode(
         }
     }
 
+    if (reader_lease) |*rl| {
+        rl.deinit();
+        reader_lease = null;
+    }
     try fetcher.checkpoint("pause:before-lock");
     const installed = try fetcher.installTransactional(
         allocator,
@@ -745,6 +751,9 @@ fn cmdResolve(
         }
     }
 
+    var lease = try fetcher.openReaderLease(allocator, io);
+    defer lease.deinit();
+
     var probe = recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map) catch {
         std.debug.print("qpk resolve: invalid endpoint or device profile\n", .{});
         std.process.exit(1);
@@ -878,6 +887,9 @@ fn cmdVerify(
             return error.InvalidArgs;
         }
     }
+
+    var lease = try fetcher.openReaderLease(allocator, io);
+    defer lease.deinit();
 
     const resolution = @import("resolution.zig");
     var lf = try resolution.load(allocator, io, true);
@@ -1179,6 +1191,9 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
         }
     }
 
+    var lease = try fetcher.openReaderLease(allocator, io);
+    defer lease.deinit();
+
     var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
     defer if (m_opt) |*m| m.deinit();
     const policy_opt: ?*const license.LicensePolicy = if (m_opt) |*m|
@@ -1249,6 +1264,9 @@ fn cmdNotices(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
             out_path = arg["--write=".len..];
         }
     }
+
+    var lease = try fetcher.openReaderLease(allocator, io);
+    defer lease.deinit();
 
     var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
     defer if (m_opt) |*m| m.deinit();
@@ -1454,6 +1472,9 @@ fn cmdList(
             try cli_recipes.append(allocator, arg["--recipe=".len..]);
         }
     }
+
+    var lease = try fetcher.openReaderLease(allocator, io);
+    defer lease.deinit();
 
     var m = try readManifest(allocator, io);
     defer m.deinit();
@@ -1736,6 +1757,13 @@ pub fn main(init: std.process.Init) !void {
         var had_error = false;
 
         for (targets) |target| {
+            const is_store_target = std.mem.eql(u8, std.mem.trimEnd(u8, target, "/"), manifest.STORE_DIR);
+            var scan_lease: ?@import("activation.zig").ReaderLease = if (is_store_target)
+                try fetcher.openReaderLease(gpa, io)
+            else
+                null;
+            defer if (scan_lease) |*sl| sl.deinit();
+
             var rep = scanner.scanPath(gpa, target) catch |err| {
                 std.debug.print("qpk scan: failed to scan '{s}': {s}\n", .{ target, @errorName(err) });
                 had_error = true;

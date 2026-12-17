@@ -39,6 +39,89 @@ pub fn release(fd: c_int) void {
     _ = std.c.close(fd);
 }
 
+/// Downgrades an exclusive lock on `fd` to a shared lock without releasing it.
+pub fn downgradeToShared(fd: c_int) !void {
+    if (flock(fd, 1 | 4) != 0) return error.InstallBusy;
+}
+
+pub fn hasPendingRecovery(io: std.Io, history_dir: []const u8) bool {
+    var pending_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pending = std.fmt.bufPrint(&pending_buf, "{s}/pending", .{history_dir}) catch return true;
+    if (std.Io.Dir.cwd().statFile(io, pending, .{ .follow_symlinks = false })) |_| {
+        return true;
+    } else |err| switch (err) {
+        error.FileNotFound, error.NotDir => {},
+        else => return true,
+    }
+    var journal_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const journal = std.fmt.bufPrint(&journal_buf, "{s}/journal", .{history_dir}) catch return true;
+    if (std.Io.Dir.cwd().statFile(io, journal, .{ .follow_symlinks = false })) |_| {
+        return true;
+    } else |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return true,
+    }
+}
+
+pub const RecoverFn = *const fn (ctx: *anyopaque, io: std.Io) anyerror!void;
+
+pub const ReaderLease = struct {
+    project_fd: ?c_int = null,
+    store_fd: ?c_int = null,
+
+    /// Drops the project directory shared lock while keeping any leased store
+    /// directory inode pinned across long-lived child execution.
+    pub fn releaseProject(self: *ReaderLease) void {
+        if (self.project_fd) |fd| {
+            release(fd);
+            self.project_fd = null;
+        }
+    }
+
+    pub fn deinit(self: *ReaderLease) void {
+        if (self.store_fd) |fd| {
+            release(fd);
+            self.store_fd = null;
+        }
+        self.releaseProject();
+    }
+};
+
+/// Acquires a shared reader lock on `project_dir`, recovering any pending
+/// journal under an exclusive lock first, then optionally pins `store_dir`
+/// while holding the project shared lock so the active store inode cannot be
+/// swapped mid-lookup or collected by `qpk gc` while leased.
+pub fn acquireReaderLease(
+    io: std.Io,
+    project_dir: [:0]const u8,
+    history_dir: []const u8,
+    store_dir: ?[:0]const u8,
+    recover_ctx: *anyopaque,
+    recover_fn: RecoverFn,
+) !ReaderLease {
+    var lease = ReaderLease{};
+    errdefer lease.deinit();
+
+    var pfd = try acquireShared(project_dir);
+    if (hasPendingRecovery(io, history_dir)) {
+        release(pfd);
+        const wfd = try acquireExclusive(project_dir);
+        errdefer release(wfd);
+        try recover_fn(recover_ctx, io);
+        try downgradeToShared(wfd);
+        pfd = wfd;
+    }
+    lease.project_fd = pfd;
+
+    if (store_dir) |sd| {
+        lease.store_fd = acquireShared(sd) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+    }
+    return lease;
+}
+
 fn acquireMode(dir: [:0]const u8, mode: c_int) !c_int {
     const fd = try std.posix.openatZ(std.posix.AT.FDCWD, dir.ptr, .{
         .ACCMODE = .RDONLY,

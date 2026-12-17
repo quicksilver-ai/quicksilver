@@ -112,6 +112,8 @@ def seed(root, name):
     Path("quickpack.yaml").write_text(f"""package:
   name: recovery
   version: 0.1.0
+scripts:
+  show: 'cat "$QPK_KERNEL_FIXTURE/data"'
 kernels:
   fixture:
     source: path
@@ -275,6 +277,39 @@ def stale_after_rollback(root):
     print("PASS stale-after-rollback", flush=True)
 
 
+def readers_recover_after_exchange(root):
+    cases = (
+        ("verify", ("verify",), None),
+        ("offline", ("install", "--offline"), None),
+        ("run", ("run", "show"), "new\n"),
+        ("tree", ("tree",), "fixture"),
+    )
+    for label, cmd, want in cases:
+        old = seed(root, f"reader-recover-{label}")
+        run(install, "crash:exchanged")
+        require(pending.exists() and journal_meta.exists(), "missing journal before reader recovery")
+        exchanged = live()
+        require(exchanged[0] == b"new\n" and exchanged[1] != old[1], "unexpected exchanged state")
+        require(lock.read_bytes() == old[1], "external lock changed before reader recovery")
+        proc = start(cmd)
+        out, _ = proc.communicate(timeout=30)
+        require(proc.returncode == 0, f"{cmd} failed after crash:exchanged (rc={proc.returncode})\n{out}")
+        if want is not None:
+            require(want in out, f"{cmd} output missing {want!r}:\n{out}")
+        consistent(exchanged)
+        print(f"PASS reader-recover-{label}", flush=True)
+
+    # Corrupt exchanged generation recovered by a reader (qpk list) restores prior snapshot.
+    old = seed(root, "reader-recover-corrupt-list")
+    run(install, "crash:exchanged")
+    (Path(".quickpack") / data).write_bytes(b"corrupted\n")
+    proc = start(("list",))
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"list failed on corrupt exchanged recovery (rc={proc.returncode})\n{out}")
+    consistent(old)
+    print("PASS reader-recover-corrupt-list", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -289,6 +324,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         contention(root)
         corrupt_exchanged_restores_prior(root)
         stale_after_rollback(root)
+        readers_recover_after_exchange(root)
     finally:
         os.chdir(original)
 PY
