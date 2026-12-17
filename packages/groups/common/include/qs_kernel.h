@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: Apache-2.0
+// Quicksilver Portable C++14 Kernel Header (Metal MSL 3.2/4.0, CUDA NVRTC/Clang/NVPTX, AMD HIP Wave32/Wave64).
+//
+// Default kernel authoring and #223 fusion hook/loader header for Kernel Groups (#221).
+// Metal, Clang CUDA, NVPTX, and AMD HIP (Wave32 & Wave64) compile unconditionally in CI;
+// NVRTC compiles when `NVRTC_LIB` is present and reports `unverified` otherwise.
+// Strictly C++14-compatible (zero RTTI, exceptions, virtuals, function pointers, or C++17 `if constexpr`).
+//
+// Precise-mode denormal contract:
+//   - Bitwise conversions (`qs_bf16_to_f32`, `qs_f32_to_bf16_rne`, `qs_f16_to_f32`): exact IEEE-754
+//     subnormal and NaN-payload preservation on ALL backends (Metal, CUDA, AMD HIP).
+//   - FP32 ALU arithmetic (`+`, `*`, `/`, `sqrt`) on subnormals:
+//       * CUDA (`--ftz=false`, `-fdenormal-fp-math=ieee`) & AMD HIP (`-fdenormal-fp-math=ieee`):
+//         exact IEEE-754 FP32 subnormal arithmetic (no FTZ/DAZ).
+//       * Apple Silicon Metal (`MTLMathModeSafe`): declared hardware FTZ/DAZ on FP32 ALU ops
+//         (Metal Shading Language Spec §7.4: FP32 subnormal inputs and normal->subnormal underflows
+//         flush to zero on Apple GPU FP32 ALUs even in `MTLMathModeSafe`; normal FP32/BF16 values
+//         `|x| >= 2^-126` (`0x0080`) and `0.0` are IEEE-754 exact).
+#ifndef QS_KERNEL_H
+#define QS_KERNEL_H
+
+#if defined(QS_FAST_MATH) && defined(QS_REQUIRE_PRECISE)
+#error "QS_FAST_MATH is forbidden when QS_REQUIRE_PRECISE is set"
+#endif
+
+// Enforce precise FP semantics by default unless a fast-mode kernel explicitly defines QS_FAST_MATH.
+#if !defined(QS_FAST_MATH)
+#pragma STDC FP_CONTRACT OFF
+#if defined(__clang__) && !defined(__METAL_VERSION__)
+#pragma clang fp contract(off)
+#endif
+#endif
+
+// Fixed 32-lane logical sub-group for wave-width-independent precise reductions (Wave32 == Wave64).
+#define QS_PRECISE_SUBGROUP_SIZE 32u
+#define QS_MAX_WARPS_PER_BLOCK   32u
+
+#define QS_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+
+#if defined(__METAL_VERSION__)
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <metal_atomic>
+#include <metal_math>
+using namespace metal;
+
+typedef unsigned char      qs_u8;
+typedef signed char        qs_i8;
+typedef unsigned short     qs_u16;
+typedef uint               qs_u32;
+typedef unsigned long      qs_u64;
+
+#define QS_DEVICE          inline
+#define QS_FORCEINLINE     __attribute__((always_inline))
+#define QS_FUNC            static inline
+#define QS_KERNEL          extern "C" kernel void
+#define QS_GLOBAL_PTR(T)       device T*
+#define QS_GLOBAL_CONST_PTR(T) const device T*
+#define QS_CONST_REF(T)        const T
+#define QS_SHARED_PTR(T)       threadgroup T*
+#define QS_SHARED(T, name, N)  threadgroup T name[N]
+#define QS_BUF_IN(T, name, slot)  const device T* name [[buffer(slot)]]
+#define QS_BUF_OUT(T, name, slot) device T* name [[buffer(slot)]]
+#define QS_PARAM(T, name, slot)   constant T& name [[buffer(slot)]]
+#define QS_METAL_ATTRS \
+    , uint3 qs_tgid3  [[threadgroup_position_in_grid]] \
+    , uint3 qs_tid3   [[thread_position_in_threadgroup]] \
+    , uint  qs_tflat  [[thread_index_in_threadgroup]] \
+    , uint3 qs_lsize3 [[threads_per_threadgroup]] \
+    , uint  qs_lane   [[thread_index_in_simdgroup]] \
+    , uint  qs_sgi    [[simdgroup_index_in_threadgroup]]
+#define QS_METAL_PASS_ATTRS , qs_tgid3, qs_tid3, qs_tflat, qs_lsize3, qs_lane, qs_sgi
+
+#define QS_HW_WARP_SIZE       32u
+#define QS_BLOCK_IDX_X()      (qs_tgid3.x)
+#define QS_BLOCK_IDX_Y()      (qs_tgid3.y)
+#define QS_THREAD_IDX_X()     (qs_tid3.x)
+#define QS_THREAD_IDX_Y()     (qs_tid3.y)
+#define QS_THREAD_IDX_FLAT()  (qs_tflat)
+#define QS_BLOCK_DIM_X()      (qs_lsize3.x)
+#define QS_BLOCK_DIM_Y()      (qs_lsize3.y)
+#define QS_HW_LANE_ID()       (qs_lane)
+#define QS_HW_WARP_ID()       (qs_sgi)
+
+// Explicit memory fence & barrier scopes (true device-scope fence + workgroup barrier everywhere).
+#define QS_FENCE_TG()    atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup)
+#define QS_FENCE_DEV()   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device)
+#define QS_BARRIER_TG()  threadgroup_barrier(mem_flags::mem_threadgroup)
+#define QS_BARRIER_DEV() do { \
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); \
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup); \
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); \
+} while (0)
+
+#define QS_SHFL_XOR_F32(v, mask)   simd_shuffle_xor((v), (ushort)(mask))
+#define QS_SHFL_DOWN_F32(v, delta) simd_shuffle_down((v), (ushort)(delta))
+#define QS_SHFL_IDX_F32(v, lane)   simd_shuffle((v), (ushort)(lane))
+#define QS_SHFL_XOR_U32(v, mask)   simd_shuffle_xor((v), (ushort)(mask))
+#define QS_SHFL_DOWN_U32(v, delta) simd_shuffle_down((v), (ushort)(delta))
+#define QS_SHFL_IDX_U32(v, lane)   simd_shuffle((v), (ushort)(lane))
+
+QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_bits(float x) { return as_type<qs_u32>(x); }
+QS_FUNC QS_FORCEINLINE float  qs_bits_to_f32(qs_u32 b) { return as_type<float>(b); }
+QS_FUNC QS_FORCEINLINE float  qs_fabs(float x) { return metal::fabs(x); }
+QS_FUNC QS_FORCEINLINE float  qs_fmax(float a, float b) { return metal::fmax(a, b); }
+QS_FUNC QS_FORCEINLINE bool   qs_isfinite(float x) { return metal::isfinite(x); }
+QS_FUNC QS_FORCEINLINE float  qs_rint_rne(float x) { return metal::rint(x); }
+QS_FUNC QS_FORCEINLINE float  qs_fma(float a, float b, float c) { return metal::fma(a, b, c); }
+QS_FUNC QS_FORCEINLINE float  qs_rsqrt_precise(float x) { return 1.0f / metal::precise::sqrt(x); }
+
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_add_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
+    return atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(addr), val, memory_order_relaxed);
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_or_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
+    return atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(addr), val, memory_order_relaxed);
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
+    return atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint*>(addr), val, memory_order_relaxed);
+}
+
+#else // CUDA (NVRTC / Clang CUDA / freestanding NVPTX) or AMD HIP (Wave32 / Wave64)
+
+typedef unsigned char      qs_u8;
+typedef signed char        qs_i8;
+typedef unsigned short     qs_u16;
+typedef unsigned int       qs_u32;
+typedef unsigned long long qs_u64;
+
+#define QS_FORCEINLINE         __attribute__((always_inline))
+#define QS_METAL_ATTRS
+#define QS_METAL_PASS_ATTRS
+#define QS_GLOBAL_PTR(T)       T*
+#define QS_GLOBAL_CONST_PTR(T) const T*
+#define QS_CONST_REF(T)        const T&
+#define QS_BUF_IN(T, name, slot)  const T* name
+#define QS_BUF_OUT(T, name, slot) T* name
+#define QS_PARAM(T, name, slot)   T name
+
+#if defined(__CUDACC_RTC__)
+#define QS_DEVICE             __device__ inline
+#define QS_FUNC               __device__ static inline
+#define QS_EXTERN_DEVICE      extern "C" __device__
+#define QS_KERNEL             extern "C" __global__ void
+#define QS_SHARED_PTR(T)      T*
+#define QS_SHARED(T, name, N) __shared__ T name[N]
+#define QS_HW_WARP_SIZE       32u
+#define QS_BLOCK_IDX_X()      ((qs_u32)blockIdx.x)
+#define QS_BLOCK_IDX_Y()      ((qs_u32)blockIdx.y)
+#define QS_THREAD_IDX_X()     ((qs_u32)threadIdx.x)
+#define QS_THREAD_IDX_Y()     ((qs_u32)threadIdx.y)
+#define QS_BLOCK_DIM_X()      ((qs_u32)blockDim.x)
+#define QS_BLOCK_DIM_Y()      ((qs_u32)blockDim.y)
+#define QS_THREAD_IDX_FLAT()  (QS_THREAD_IDX_Y() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
+#define QS_HW_LANE_ID()       (QS_THREAD_IDX_FLAT() & 31u)
+#define QS_HW_WARP_ID()       (QS_THREAD_IDX_FLAT() >> 5u)
+
+#define QS_FENCE_TG()         __threadfence_block()
+#define QS_FENCE_DEV()        __threadfence()
+#define QS_BARRIER_TG()       __syncthreads()
+#define QS_BARRIER_DEV()      do { __threadfence(); __syncthreads(); } while (0)
+
+#define QS_SHFL_XOR_F32(v, mask)   __shfl_xor_sync(0xffffffffu, (v), (mask))
+#define QS_SHFL_DOWN_F32(v, delta) __shfl_down_sync(0xffffffffu, (v), (delta))
+#define QS_SHFL_IDX_F32(v, lane)   __shfl_sync(0xffffffffu, (v), (lane))
+#define QS_SHFL_XOR_U32(v, mask)   __shfl_xor_sync(0xffffffffu, (v), (mask))
+#define QS_SHFL_DOWN_U32(v, delta) __shfl_down_sync(0xffffffffu, (v), (delta))
+#define QS_SHFL_IDX_U32(v, lane)   __shfl_sync(0xffffffffu, (v), (lane))
+
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_add_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) { return atomicAdd(addr, val); }
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_or_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) { return atomicOr(addr, val); }
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) { return atomicMax(addr, val); }
+
+#elif defined(__NVPTX__)
+#if defined(__CUDA__)
+#define QS_DEVICE             __attribute__((device)) inline
+#define QS_FUNC               __attribute__((device)) static inline
+#define QS_EXTERN_DEVICE      extern "C" __attribute__((device))
+#define QS_KERNEL             extern "C" __attribute__((global)) void
+#define QS_SHARED_PTR(T)      T*
+#define QS_SHARED(T, name, N) __attribute__((shared)) T name[N]
+#else
+#define QS_DEVICE             inline
+#define QS_FUNC               static inline
+#define QS_EXTERN_DEVICE      extern "C"
+#define QS_KERNEL             extern "C" __attribute__((nvptx_kernel)) void
+#define QS_SHARED_PTR(T)      __attribute__((address_space(3))) T*
+#define QS_SHARED(T, name, N) static __attribute__((address_space(3))) T name[N]
+#endif
+#define QS_HW_WARP_SIZE       32u
+#define QS_BLOCK_IDX_X()      ((qs_u32)__nvvm_read_ptx_sreg_ctaid_x())
+#define QS_BLOCK_IDX_Y()      ((qs_u32)__nvvm_read_ptx_sreg_ctaid_y())
+#define QS_THREAD_IDX_X()     ((qs_u32)__nvvm_read_ptx_sreg_tid_x())
+#define QS_THREAD_IDX_Y()     ((qs_u32)__nvvm_read_ptx_sreg_tid_y())
+#define QS_BLOCK_DIM_X()      ((qs_u32)__nvvm_read_ptx_sreg_ntid_x())
+#define QS_BLOCK_DIM_Y()      ((qs_u32)__nvvm_read_ptx_sreg_ntid_y())
+#define QS_THREAD_IDX_FLAT()  (QS_THREAD_IDX_Y() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
+#define QS_HW_LANE_ID()       (QS_THREAD_IDX_FLAT() & 31u)
+#define QS_HW_WARP_ID()       (QS_THREAD_IDX_FLAT() >> 5u)
+
+#define QS_FENCE_TG()         asm volatile("membar.cta;" ::: "memory")
+#define QS_FENCE_DEV()        asm volatile("membar.gl;" ::: "memory")
+#define QS_BARRIER_TG()       asm volatile("bar.sync 0;" ::: "memory")
+#define QS_BARRIER_DEV()      asm volatile("membar.gl;\nbar.sync 0;" ::: "memory")
+
+QS_FUNC QS_FORCEINLINE float qs_ptx_shfl_xor_f32(float v, int mask) {
+    float r;
+    asm("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(r) : "f"(v), "r"(mask));
+    return r;
+}
+QS_FUNC QS_FORCEINLINE float qs_ptx_shfl_down_f32(float v, int delta) {
+    float r;
+    asm("shfl.sync.down.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(r) : "f"(v), "r"(delta));
+    return r;
+}
+QS_FUNC QS_FORCEINLINE float qs_ptx_shfl_idx_f32(float v, int lane) {
+    float r;
+    asm("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(r) : "f"(v), "r"(lane));
+    return r;
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_ptx_shfl_xor_u32(qs_u32 v, int mask) {
+    qs_u32 r;
+    asm("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(r) : "r"(v), "r"(mask));
+    return r;
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_ptx_shfl_down_u32(qs_u32 v, int delta) {
+    qs_u32 r;
+    asm("shfl.sync.down.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(r) : "r"(v), "r"(delta));
+    return r;
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_ptx_shfl_idx_u32(qs_u32 v, int lane) {
+    qs_u32 r;
+    asm("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(r) : "r"(v), "r"(lane));
+    return r;
+}
+
+#define QS_SHFL_XOR_F32(v, mask)   qs_ptx_shfl_xor_f32((v), (int)(mask))
+#define QS_SHFL_DOWN_F32(v, delta) qs_ptx_shfl_down_f32((v), (int)(delta))
+#define QS_SHFL_IDX_F32(v, lane)   qs_ptx_shfl_idx_f32((v), (int)(lane))
+#define QS_SHFL_XOR_U32(v, mask)   qs_ptx_shfl_xor_u32((v), (int)(mask))
+#define QS_SHFL_DOWN_U32(v, delta) qs_ptx_shfl_down_u32((v), (int)(delta))
+#define QS_SHFL_IDX_U32(v, lane)   qs_ptx_shfl_idx_u32((v), (int)(lane))
+
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_add_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
+    return __atomic_fetch_add(addr, val, __ATOMIC_RELAXED);
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_or_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
+    return __atomic_fetch_or(addr, val, __ATOMIC_RELAXED);
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
+    return __atomic_fetch_max(addr, val, __ATOMIC_RELAXED);
+}
+
+#elif defined(__HIP__) && defined(__AMDGCN__)
+#define QS_DEVICE             __attribute__((device)) inline
+#define QS_FUNC               __attribute__((device)) static inline
+#define QS_EXTERN_DEVICE      extern "C" __attribute__((device))
+#define QS_KERNEL             extern "C" __attribute__((global)) void
+#define QS_SHARED_PTR(T)      T*
+#define QS_SHARED(T, name, N) __attribute__((shared)) T name[N]
+
+// Non-deprecated Clang builtin: 32u on RDNA 4 Wave32, 64u on RDNA 4 Wave64 / CDNA3.
+#define QS_HW_WARP_SIZE       ((qs_u32)__builtin_amdgcn_wavefrontsize())
+#define QS_BLOCK_IDX_X()      ((qs_u32)__builtin_amdgcn_workgroup_id_x())
+#define QS_BLOCK_IDX_Y()      ((qs_u32)__builtin_amdgcn_workgroup_id_y())
+#define QS_THREAD_IDX_X()     ((qs_u32)__builtin_amdgcn_workitem_id_x())
+#define QS_THREAD_IDX_Y()     ((qs_u32)__builtin_amdgcn_workitem_id_y())
+#define QS_BLOCK_DIM_X()      ((qs_u32)__builtin_amdgcn_workgroup_size_x())
+#define QS_BLOCK_DIM_Y()      ((qs_u32)__builtin_amdgcn_workgroup_size_y())
+#define QS_THREAD_IDX_FLAT()  (QS_THREAD_IDX_Y() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
+#define QS_HW_LANE_ID()       (QS_THREAD_IDX_FLAT() & (QS_HW_WARP_SIZE - 1u))
+#define QS_HW_WARP_ID()       (QS_THREAD_IDX_FLAT() / QS_HW_WARP_SIZE)
+
+// Release/acquire fences wrap s_barrier so LDS/device stores cannot reorder past the barrier.
+#define QS_FENCE_TG()         __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup")
+#define QS_FENCE_DEV()        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "agent")
+#define QS_BARRIER_TG()       do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup"); __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); } while (0)
+#define QS_BARRIER_DEV()      do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); } while (0)
+
+// Raw hardware-lane bpermute plus mode-coherent sub-group / wave shuffle helpers.
+QS_FUNC QS_FORCEINLINE qs_u32 qs_amd_bpermute_u32(qs_u32 v, qs_u32 hw_lane) {
+    return (qs_u32)__builtin_amdgcn_ds_bpermute((int)(hw_lane << 2u), (int)v);
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_amd_shfl_idx_u32(qs_u32 v, qs_u32 lane) {
+#if !defined(QS_FAST_MATH)
+    qs_u32 base = QS_HW_LANE_ID() & ~31u;
+    return qs_amd_bpermute_u32(v, base | (lane & 31u));
+#else
+    return qs_amd_bpermute_u32(v, lane);
+#endif
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_amd_shfl_xor_u32(qs_u32 v, qs_u32 mask) {
+    return qs_amd_bpermute_u32(v, QS_HW_LANE_ID() ^ mask);
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_amd_shfl_down_u32(qs_u32 v, qs_u32 delta) {
+#if !defined(QS_FAST_MATH)
+    qs_u32 sub_lane = QS_HW_LANE_ID() & 31u;
+    qs_u32 src = sub_lane + delta;
+    if (src >= 32u) src = sub_lane;
+    return qs_amd_bpermute_u32(v, (QS_HW_LANE_ID() & ~31u) | src);
+#else
+    qs_u32 src = QS_HW_LANE_ID() + delta;
+    if (src >= QS_HW_WARP_SIZE) src = QS_HW_LANE_ID();
+    return qs_amd_bpermute_u32(v, src);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_amd_shfl_idx_f32(float v, qs_u32 lane) {
+    union { float f; qs_u32 u; } a, b;
+    a.f = v;
+    b.u = qs_amd_shfl_idx_u32(a.u, lane);
+    return b.f;
+}
+QS_FUNC QS_FORCEINLINE float qs_amd_shfl_xor_f32(float v, qs_u32 mask) {
+    union { float f; qs_u32 u; } a, b;
+    a.f = v;
+    b.u = qs_amd_shfl_xor_u32(a.u, mask);
+    return b.f;
+}
+QS_FUNC QS_FORCEINLINE float qs_amd_shfl_down_f32(float v, qs_u32 delta) {
+    union { float f; qs_u32 u; } a, b;
+    a.f = v;
+    b.u = qs_amd_shfl_down_u32(a.u, delta);
+    return b.f;
+}
+
+#define QS_SHFL_XOR_F32(v, mask)   qs_amd_shfl_xor_f32((v), (qs_u32)(mask))
+#define QS_SHFL_DOWN_F32(v, delta) qs_amd_shfl_down_f32((v), (qs_u32)(delta))
+#define QS_SHFL_IDX_F32(v, lane)   qs_amd_shfl_idx_f32((v), (qs_u32)(lane))
+#define QS_SHFL_XOR_U32(v, mask)   qs_amd_shfl_xor_u32((v), (qs_u32)(mask))
+#define QS_SHFL_DOWN_U32(v, delta) qs_amd_shfl_down_u32((v), (qs_u32)(delta))
+#define QS_SHFL_IDX_U32(v, lane)   qs_amd_shfl_idx_u32((v), (qs_u32)(lane))
+
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_add_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
+    return __atomic_fetch_add(addr, val, __ATOMIC_RELAXED);
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_or_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
+    return __atomic_fetch_or(addr, val, __ATOMIC_RELAXED);
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
+    return __atomic_fetch_max(addr, val, __ATOMIC_RELAXED);
+}
+
+#else
+#error "Unsupported target for qs_kernel.h (expected Metal MSL, CUDA NVRTC/Clang/NVPTX, or AMD HIP AMDGCN)"
+#endif
+
+QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_bits(float x) {
+    union { float f; qs_u32 u; } cvt;
+    cvt.f = x;
+    return cvt.u;
+}
+QS_FUNC QS_FORCEINLINE float qs_bits_to_f32(qs_u32 b) {
+    union { qs_u32 u; float f; } cvt;
+    cvt.u = b;
+    return cvt.f;
+}
+QS_FUNC QS_FORCEINLINE float qs_fabs(float x) {
+    return qs_bits_to_f32(qs_f32_to_bits(x) & 0x7fffffffu);
+}
+QS_FUNC QS_FORCEINLINE bool qs_isfinite(float x) {
+    return (qs_f32_to_bits(x) & 0x7f800000u) != 0x7f800000u;
+}
+QS_FUNC QS_FORCEINLINE float qs_fmax(float a, float b) {
+    if (a != a) return b;
+    if (b != b) return a;
+    return a > b ? a : b;
+}
+QS_FUNC QS_FORCEINLINE float qs_rint_rne(float x) {
+#if defined(__CUDACC_RTC__)
+    return rintf(x);
+#else
+    return __builtin_rintf(x);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_fma(float a, float b, float c) {
+#if defined(__CUDACC_RTC__)
+    return fmaf(a, b, c);
+#else
+    return __builtin_fmaf(a, b, c);
+#endif
+}
+#if defined(QS_LLVMLEAN_EXPLICIT_OPS)
+QS_EXTERN_DEVICE float __qs_rsqrt_precise(float x);
+QS_FUNC QS_FORCEINLINE float qs_rsqrt_precise(float x) { return __qs_rsqrt_precise(x); }
+#else
+QS_FUNC QS_FORCEINLINE float qs_rsqrt_precise(float x) {
+#if defined(__CUDACC_RTC__)
+    return 1.0f / sqrtf(x);
+#else
+    return 1.0f / __builtin_sqrtf(x);
+#endif
+}
+#endif
+
+#endif // __METAL_VERSION__
+
+// Mode-coherent logical warp indexing (one consistent meaning per mode!):
+//   - Precise mode (!QS_FAST_MATH): fixed 32-lane logical sub-groups on ALL backends (Wave32 == Wave64),
+//     so `if (QS_LANE_ID() == 0u) smem[QS_WARP_ID()] = QS_SIMD_SUM(v)` includes lanes 32..63 on Wave64.
+//   - Fast mode (QS_FAST_MATH): full hardware wavefront (`QS_HW_WARP_SIZE`: 32 or 64).
+#define QS_SUBGROUP32_LANE() (QS_THREAD_IDX_FLAT() & 31u)
+#define QS_SUBGROUP32_ID()   (QS_THREAD_IDX_FLAT() >> 5u)
+
+#if !defined(QS_FAST_MATH)
+#define QS_WARP_SIZE         QS_PRECISE_SUBGROUP_SIZE
+#define QS_LANE_ID()         QS_SUBGROUP32_LANE()
+#define QS_WARP_ID()         QS_SUBGROUP32_ID()
+#else
+#define QS_WARP_SIZE         QS_HW_WARP_SIZE
+#define QS_LANE_ID()         QS_HW_LANE_ID()
+#define QS_WARP_ID()         QS_HW_WARP_ID()
+#endif
+
+// Opaque 16-bit storage types on ALL backends: raw arithmetic (`x * 2`, `a + b`) fails to compile
+// everywhere instead of silently operating on bit patterns on CUDA/HIP.
+struct qs_bf16 {
+    qs_u16 bits;
+};
+struct qs_f16 {
+    qs_u16 bits;
+};
+QS_STATIC_ASSERT(sizeof(qs_bf16) == 2, "qs_bf16 must be 2 bytes");
+QS_STATIC_ASSERT(sizeof(qs_f16) == 2, "qs_f16 must be 2 bytes");
+
+// Bit-identical BF16/FP16 conversions across Metal, CUDA, and AMD (RNE + exact quiet-NaN payload).
+#if defined(QS_LLVMLEAN_EXPLICIT_OPS) && !defined(__METAL_VERSION__)
+QS_EXTERN_DEVICE float  __qs_bf16_round(float x);
+QS_EXTERN_DEVICE float  __qs_bf16_load(qs_u16 bits);
+QS_EXTERN_DEVICE qs_u16 __qs_bf16_store(float v);
+QS_FUNC QS_FORCEINLINE float qs_bf16_to_f32(qs_bf16 v) { return __qs_bf16_load(v.bits); }
+QS_FUNC QS_FORCEINLINE qs_bf16 qs_f32_to_bf16_rne(float v) {
+    qs_bf16 out;
+    out.bits = __qs_bf16_store(__qs_bf16_round(v));
+    return out;
+}
+#else
+QS_FUNC QS_FORCEINLINE float qs_bf16_to_f32(qs_bf16 v) {
+    return qs_bits_to_f32(((qs_u32)v.bits) << 16u);
+}
+QS_FUNC QS_FORCEINLINE qs_bf16 qs_f32_to_bf16_rne(float v) {
+    qs_u32 bits = qs_f32_to_bits(v);
+    qs_bf16 out;
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        out.bits = (qs_u16)((bits >> 16u) | 0x0040u);
+        return out;
+    }
+    qs_u32 bias = 0x7fffu + ((bits >> 16u) & 1u);
+    out.bits = (qs_u16)((bits + bias) >> 16u);
+    return out;
+}
+#endif
+QS_FUNC QS_FORCEINLINE qs_bf16 qs_f32_to_bf16(float v) { return qs_f32_to_bf16_rne(v); }
+QS_FUNC QS_FORCEINLINE qs_bf16 qs_bf16_mul(qs_bf16 a, qs_bf16 b) {
+    return qs_f32_to_bf16_rne(qs_bf16_to_f32(a) * qs_bf16_to_f32(b));
+}
+
+QS_FUNC QS_FORCEINLINE float qs_f16_to_f32(qs_f16 v) {
+    qs_u16 bits = v.bits;
+    qs_u32 sign = ((qs_u32)(bits & 0x8000u)) << 16u;
+    qs_u32 exp  = (bits >> 10u) & 0x1fu;
+    qs_u32 mant = bits & 0x03ffu;
+    qs_u32 out;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out = sign;
+        } else {
+            exp = 113u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1u;
+                exp -= 1u;
+            }
+            mant &= 0x03ffu;
+            out = sign | (exp << 23u) | (mant << 13u);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7f800000u | (mant << 13u);
+    } else {
+        out = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    return qs_bits_to_f32(out);
+}
+
+// Fixed 32-lane butterfly XOR trees: identical summation order on Wave32 AND Wave64!
+// On Wave64, XOR with masks {16, 8, 4, 2, 1} keeps lanes [0..31] and [32..63] completely disjoint,
+// so each 32-lane sub-group executes the exact same 5-level IEEE-754 tree as Wave32.
+QS_FUNC QS_FORCEINLINE float qs_simd32_sum_precise(float v) {
+    v = v + QS_SHFL_XOR_F32(v, 16u);
+    v = v + QS_SHFL_XOR_F32(v, 8u);
+    v = v + QS_SHFL_XOR_F32(v, 4u);
+    v = v + QS_SHFL_XOR_F32(v, 2u);
+    v = v + QS_SHFL_XOR_F32(v, 1u);
+    return v;
+}
+QS_FUNC QS_FORCEINLINE float qs_simd32_max_precise(float v) {
+    v = qs_fmax(v, QS_SHFL_XOR_F32(v, 16u));
+    v = qs_fmax(v, QS_SHFL_XOR_F32(v, 8u));
+    v = qs_fmax(v, QS_SHFL_XOR_F32(v, 4u));
+    v = qs_fmax(v, QS_SHFL_XOR_F32(v, 2u));
+    v = qs_fmax(v, QS_SHFL_XOR_F32(v, 1u));
+    return v;
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_simd32_or_u32_precise(qs_u32 v) {
+    v = v | QS_SHFL_XOR_U32(v, 16u);
+    v = v | QS_SHFL_XOR_U32(v, 8u);
+    v = v | QS_SHFL_XOR_U32(v, 4u);
+    v = v | QS_SHFL_XOR_U32(v, 2u);
+    v = v | QS_SHFL_XOR_U32(v, 1u);
+    return v;
+}
+
+// Full hardware-wave collectives (for fast mode or wave-wide bitmask ops).
+QS_FUNC QS_FORCEINLINE float qs_simd_sum_wave(float v) {
+    for (qs_u32 mask = QS_HW_WARP_SIZE >> 1u; mask > 0u; mask >>= 1u) {
+        v = v + QS_SHFL_XOR_F32(v, mask);
+    }
+    return v;
+}
+QS_FUNC QS_FORCEINLINE float qs_simd_max_wave(float v) {
+    for (qs_u32 mask = QS_HW_WARP_SIZE >> 1u; mask > 0u; mask >>= 1u) {
+        v = qs_fmax(v, QS_SHFL_XOR_F32(v, mask));
+    }
+    return v;
+}
+QS_FUNC QS_FORCEINLINE qs_u32 qs_simd_or_u32_wave(qs_u32 v) {
+    for (qs_u32 mask = QS_HW_WARP_SIZE >> 1u; mask > 0u; mask >>= 1u) {
+        v = v | QS_SHFL_XOR_U32(v, mask);
+    }
+    return v;
+}
+
+#if !defined(QS_FAST_MATH)
+#define QS_SIMD_SUM(v)        qs_simd32_sum_precise(v)
+#define QS_SIMD_MAX(v)        qs_simd32_max_precise(v)
+#define QS_SIMD_OR_U32(v)     qs_simd32_or_u32_precise(v)
+#else
+#define QS_SIMD_SUM(v)        qs_simd_sum_wave(v)
+#define QS_SIMD_MAX(v)        qs_simd_max_wave(v)
+#define QS_SIMD_OR_U32(v)     qs_simd_or_u32_wave(v)
+#endif
+// Broadcasts lane 0 of the current logical warp (sub-group lane 0 in precise mode; HW lane 0 in fast mode).
+#define QS_SIMD_BROADCAST0(v) QS_SHFL_IDX_F32((v), 0u)
+
+// Symmetric INT8 RNE quantizer matching #111 / #177 policy (saturate to [-127, 127]).
+QS_FUNC QS_FORCEINLINE qs_i8 qs_round_rne_clamp_i8(float v) {
+    float r = qs_rint_rne(v);
+    if (r > 127.0f) return (qs_i8)127;
+    if (r < -127.0f) return (qs_i8)(-127);
+    return (qs_i8)((int)r);
+}
+
+// Locked #181/#111/#223 5-slot StorageRefs loader parameter block with per-slot expert/row strides.
+struct QsLoaderParams {
+    QS_GLOBAL_CONST_PTR(qs_u8) data;
+    QS_GLOBAL_CONST_PTR(qs_u8) scales;
+    QS_GLOBAL_CONST_PTR(qs_u8) biases_or_zeros;
+    QS_GLOBAL_CONST_PTR(qs_u8) aux0;
+    QS_GLOBAL_CONST_PTR(qs_u8) aux1;
+    qs_u32 rows;
+    qs_u32 cols;
+    qs_u32 group_size;
+    qs_u32 data_row_stride_bytes;
+    qs_u32 scales_row_stride_bytes;
+    qs_u32 flags;
+    qs_u64 expert_stride_bytes[5];
+};
+
+// Zero-overhead empty hook primitives for #223 compile-time template slots.
+struct QsIdentityPrologue {
+    struct Params {};
+    static QS_DEVICE QS_FORCEINLINE float apply(float x, qs_u32, qs_u32, QS_CONST_REF(Params)) {
+        return x;
+    }
+};
+
+struct QsIdentityEpilogue {
+    struct Params {};
+    static QS_DEVICE QS_FORCEINLINE float apply(float x, qs_u32, qs_u32, QS_CONST_REF(Params)) {
+        return x;
+    }
+};
+
+#endif // QS_KERNEL_H

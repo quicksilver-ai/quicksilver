@@ -169,6 +169,24 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     }
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.hip));
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.rdna4_hsa));
+
+    // Verify NVRTC and HIPRTC strict precise-mode flags disable FMA contraction, denormal flush,
+    // and enforce QS_REQUIRE_PRECISE (preventing silent QS_FAST_MATH in precise compiles).
+    const cuda_precise = qs.backend.cuda.nvrtcCompileFlags(.precise);
+    try std.testing.expectEqual(@as(usize, 5), cuda_precise.len);
+    try std.testing.expectEqualStrings("--fmad=false", std.mem.span(cuda_precise[0]));
+    try std.testing.expectEqualStrings("--prec-div=true", std.mem.span(cuda_precise[1]));
+    try std.testing.expectEqualStrings("--prec-sqrt=true", std.mem.span(cuda_precise[2]));
+    try std.testing.expectEqualStrings("--ftz=false", std.mem.span(cuda_precise[3]));
+    try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", std.mem.span(cuda_precise[4]));
+
+    const cuda_fast = qs.backend.cuda.nvrtcCompileFlags(.fast);
+    try std.testing.expectEqual(@as(usize, 2), cuda_fast.len);
+    try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", std.mem.span(cuda_fast[1]));
+
+    // HIP runtime source compilation is unsupported and refused at preflight (AOT HSACO only).
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.hip.preflightCompile(.hip_c));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.hip.vtable.kernelCompile(@ptrFromInt(0x1), .hip_c, "", "k", .precise));
 }
 
 test "backend.rdna4_hsa: strict GFX12 ISA guard accepts RDNA 4 and rejects RDNA 1-3.5 / CDNA" {

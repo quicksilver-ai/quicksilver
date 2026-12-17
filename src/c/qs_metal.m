@@ -601,16 +601,23 @@ static id<MTLLibrary> compile_library_from_source(
     if (@available(macOS 15, *)) {
         if (math_mode == QS_MATH_PRECISE) {
             opts.mathMode = MTLMathModeSafe;
+            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
         } else if (math_mode == QS_MATH_RELAXED) {
             opts.mathMode = MTLMathModeRelaxed;
         } else {
             opts.mathMode = MTLMathModeFast;
+            opts.preprocessorMacros = @{ @"QS_FAST_MATH": @1 };
         }
     } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opts.fastMathEnabled = (math_mode == QS_MATH_FAST) ? YES : NO;
 #pragma clang diagnostic pop
+        if (math_mode == QS_MATH_PRECISE) {
+            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
+        } else if (math_mode == QS_MATH_FAST) {
+            opts.preprocessorMacros = @{ @"QS_FAST_MATH": @1 };
+        }
     }
     return [d newLibraryWithSource:src options:opts error:out_err];
 }
