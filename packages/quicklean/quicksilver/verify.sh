@@ -12,14 +12,17 @@ if [ -z "$MLX_ROOT" ] || [ ! -d "$MLX_ROOT" ]; then
   exit 1
 fi
 
-if [[ -n ${QL_INPUT:-} ]]; then
-  work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
-  tar --exclude=.lake --exclude=__pycache__ -cf - . | tar -xf - -C "$work"
-  cd "$work"
-  DIR="$PWD"
-  cp "$QL_INPUT/GeneratedAlias.lean" "$QL_INPUT/GeneratedMathOrder.lean" QuicksilverProofs/
+if [ -z "${QL_INPUT:-}" ] || [ ! -d "${QL_INPUT:-}" ]; then
+  echo "INCOMPLETE: QL_INPUT must point to freshly extracted artifacts (committed artifacts cannot verify extraction or stock_rms_order)" >&2
+  exit 1
 fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+tar --exclude=.lake --exclude=__pycache__ -cf - . | tar -xf - -C "$work"
+cd "$work"
+DIR="$PWD"
+cp "$QL_INPUT/GeneratedAlias.lean" "$QL_INPUT/GeneratedMathOrder.lean" QuicksilverProofs/
 
 LAKE_BIN="$(command -v lake 2>/dev/null || true)"
 if [ -z "$LAKE_BIN" ] && [ -x "$HOME/.elan/bin/lake" ]; then
@@ -84,7 +87,7 @@ if bad:
     for b in bad:
         print("  " + b, file=sys.stderr)
     sys.exit(1)
-print(f"AUDIT PASSED: 0 sorry, 0 admit, 0 custom axiom across {len(files)} Lean modules.")
+print(f"AUDIT exit 0 (not a verdict): 0 sorry, 0 admit, 0 custom axiom across {len(files)} Lean modules.")
 PY
 
 python3 qpk-mutations.py "$LAKE_BIN"
@@ -93,8 +96,4 @@ echo "==> [quicklean] Verifying 28 Stock MLX 0.33.0 SHA-256 pins against $MLX_RO
 python3 verify_mlx_pin.py --mlx-root "$MLX_ROOT"
 (cd "$MLX_ROOT" && shasum -a 256 -c "$DIR/ast/stock.sha256")
 
-if [[ -n ${QL_INPUT:-} ]]; then
-  echo "==> [quicklean] ALL LEAN 4 CHECKS PASSED"
-else
-  echo "INCOMPLETE: QL_INPUT unset — Lean proofs and MLX pins checked against committed artifacts only (extraction and stock_rms_order unverified)" >&2
-fi
+echo "==> [quicklean] LEAN 4 CHECKS exit 0 (not a verdict)"

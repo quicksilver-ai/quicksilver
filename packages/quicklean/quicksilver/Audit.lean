@@ -111,7 +111,7 @@ run_cmd do
   if (← IO.getEnv "QL_INPUT").isSome then
     required := `QuicksilverProofs.MathOrder.stock_rms_order :: required
   else
-    IO.eprintln "INCOMPLETE: QL_INPUT unset — stock_rms_order (upstream MLX comparison) unverified"
+    throwError "INCOMPLETE: QL_INPUT unset — stock_rms_order (upstream MLX comparison) unverified"
   for name in required do
     unless (env.find? name).any (fun c => c.isTheorem) do
       throwError "missing theorem {name}"

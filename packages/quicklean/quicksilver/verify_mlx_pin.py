@@ -104,7 +104,7 @@ def main() -> int:
             mismatches += 1
 
     if mismatches == 0:
-        print(f"PIN CHECK PASSED: all {len(pins)} modeled Stock MLX files match their recorded SHA-256 digests.")
+        print(f"PIN CHECK exit 0 (not a verdict): all {len(pins)} modeled Stock MLX files match their recorded SHA-256 digests.")
         return 0
     print(f"PIN CHECK FAILED: {mismatches} of {len(pins)} files diverged — re-verify Lean proofs!", file=sys.stderr)
     return 1
