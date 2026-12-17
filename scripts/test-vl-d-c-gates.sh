@@ -31,6 +31,10 @@ EOF
 
 cat > "$mock_tools/metal" <<'EOF'
 #!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "Apple metal version 32023.1 (mock${MOCK_METAL_VERSION:-})"
+  exit 0
+fi
 out=""; src=""; std=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -255,7 +259,8 @@ assert e["source_path"].endswith("good.metal") and e["source_sha256"] == sha, e
 assert e["mode"] == "precise" and e["status"] == "compiled", e
 assert e["flags"] == "-std=metal3.2 -O2 -fmetal-math-mode=safe", e
 assert e["includes"] == [], e
-material = e["flags"].encode() + b"\0" + e["source_path"].encode() + b"\0" + open(sys.argv[3], "rb").read() + b"\0"
+assert r["toolchain"]["metal_version"] == "Apple metal version 32023.1 (mock)", r["toolchain"]
+material = e["flags"].encode() + b"\0" + r["toolchain"]["metal_version"].encode() + b"\0" + e["source_path"].encode() + b"\0" + open(sys.argv[3], "rb").read() + b"\0"
 assert e["content_sha256"] == hashlib.sha256(material).hexdigest(), (e, material)
 assert len(e["artifact_sha256"]) == 64, e
 assert r["summary"] == {"compiled": 1, "unverified": 0, "failed": 0}, r
@@ -385,8 +390,9 @@ paths = [i["path"] for i in e1["includes"]]
 assert paths == [os.path.realpath(sys.argv[3]), os.path.realpath(sys.argv[4])], paths
 assert e1["includes"][0]["sha256"] == hashlib.sha256(open(sys.argv[3], "rb").read()).hexdigest()
 assert e2["includes"][1]["sha256"] == hashlib.sha256(open(sys.argv[4], "rb").read()).hexdigest()
+ver = r1["toolchain"]["metal_version"].encode()
 for e, nested in ((e1, b"// nested v1\n"), (e2, b"// nested v2\n")):
-    m = e["flags"].encode() + b"\0" + e["source_path"].encode() + b"\0" + open(e["source_path"], "rb").read() + b"\0"
+    m = e["flags"].encode() + b"\0" + ver + b"\0" + e["source_path"].encode() + b"\0" + open(e["source_path"], "rb").read() + b"\0"
     for inc in e["includes"]:
         content = nested if inc["path"].endswith("/n.h") else open(inc["path"], "rb").read()
         m += inc["path"].encode() + b"\0" + content + b"\0"
@@ -513,7 +519,7 @@ assert e["status"] == "unverified" and "Metal 4" in e["reason"], e
 paths = [i["path"] for i in e["includes"]]
 assert paths == [os.path.realpath(sys.argv[2])], paths
 hdr = open(sys.argv[2], "rb").read()
-m = e["flags"].encode() + b"\0" + e["source_path"].encode() + b"\0" + open(e["source_path"], "rb").read() + b"\0"
+m = e["flags"].encode() + b"\0" + r["toolchain"]["metal_version"].encode() + b"\0" + e["source_path"].encode() + b"\0" + open(e["source_path"], "rb").read() + b"\0"
 m += paths[0].encode() + b"\0" + hdr + b"\0"
 assert e["content_sha256"] == hashlib.sha256(m).hexdigest(), e
 PY
@@ -549,7 +555,7 @@ paths = [i["path"] for i in e1["includes"]]
 assert paths == [os.path.realpath(sys.argv[3]), os.path.realpath(sys.argv[4])], paths
 assert e1["content_sha256"] != e2["content_sha256"], (e1, e2)
 assert e1["content_sha256"] == hashlib.sha256(
-    e1["flags"].encode() + b"\0" + e1["source_path"].encode() + b"\0" + open(e1["source_path"], "rb").read() + b"\0"
+    e1["flags"].encode() + b"\0" + r1["toolchain"]["metal_version"].encode() + b"\0" + e1["source_path"].encode() + b"\0" + open(e1["source_path"], "rb").read() + b"\0"
     + paths[0].encode() + b"\0" + open(paths[0], "rb").read() + b"\0"
     + paths[1].encode() + b"\0" + b"// common v1\n" + b"\0").hexdigest(), e1
 PY
@@ -632,6 +638,95 @@ for bad in "fast," ",fast" "fast,,precise" "*" "fast,precise,"; do
     fail "C06y mode list '$bad' refused" "exit=$rc err=$(cat "$TMP/c06y.err" 2>/dev/null || true)"
   fi
 done
+
+mkdir -p "$TMP/src4z/sub"
+printf '#include "sub/top.h"\n#include <angle_h.h>\nkernel void k() {}\n' > "$TMP/src4z/z.metal"
+printf '#include "nested.h"\n' > "$TMP/src4z/sub/top.h"
+printf '// nested\n' > "$TMP/src4z/sub/nested.h"
+printf '// angle\n' > "$TMP/src4z/angle_h.h"
+out_dir="$TMP/c06z/out"
+dep="$TMP/c06z/deps.d"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" --depfile "$dep" --shader "$TMP/src4z/z.metal:precise" \
+  >"$TMP/c06z.out" 2>"$TMP/c06z.err" || rc=$?
+if [ "$rc" -eq 0 ] && python3 - "$dep" "$out_dir/precompiled_metallibs.zig" "$TMP/src4z/z.metal" \
+      "$TMP/src4z/sub/top.h" "$TMP/src4z/sub/nested.h" "$TMP/src4z/angle_h.h" <<'PY'
+import os, sys
+text = open(sys.argv[1]).read().strip()
+assert "\n" not in text, text
+target, _, deps = text.partition(": ")
+assert target == sys.argv[2], (target, sys.argv[2])
+tokens = [t.replace("\\ ", " ").replace("\\#", "#").replace("\\\\", "\\") for t in deps.split(" ")]
+assert tokens == [sys.argv[3]] + [os.path.realpath(p) for p in sys.argv[4:7]], tokens
+PY
+then
+  pass "C06z depfile lists sources and nested/angle headers"
+else
+  fail "C06z depfile lists sources and nested/angle headers" "exit=$rc err=$(cat "$TMP/c06z.err" 2>/dev/null || true)"
+fi
+
+out1="$TMP/c06aa/out1"
+out2="$TMP/c06aa/out2"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out1" "$TMP/src/good.metal" >"$TMP/c06aa1.out" 2>"$TMP/c06aa1.err" || rc=$?
+rc2=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VERSION=" v2" \
+  /bin/bash "$PRECOMPILE" "$out2" "$TMP/src/good.metal" >"$TMP/c06aa2.out" 2>"$TMP/c06aa2.err" || rc2=$?
+if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] \
+   && python3 - "$out1/precompiled_metallibs.receipt.json" "$out2/precompiled_metallibs.receipt.json" <<'PY'
+import json, sys
+r1 = json.load(open(sys.argv[1]))
+r2 = json.load(open(sys.argv[2]))
+e1 = r1["evidence"][0]
+e2 = r2["evidence"][0]
+assert r1["toolchain"]["metal_version"] == "Apple metal version 32023.1 (mock)"
+assert r2["toolchain"]["metal_version"] == "Apple metal version 32023.1 (mock v2)"
+assert e1["source_sha256"] == e2["source_sha256"]
+assert e1["content_sha256"] != e2["content_sha256"], (e1, e2)
+assert e1["key"] != e2["key"], (e1, e2)
+PY
+then
+  pass "C06aa compiler version change alters content key"
+else
+  fail "C06aa compiler version change alters content key" "exit=$rc/$rc2 err=$(cat "$TMP/c06aa1.err" "$TMP/c06aa2.err" 2>/dev/null || true)"
+fi
+
+mkdir -p "$TMP/src4ab"
+printf '#define HDR "x.h"\n#include HDR\nkernel void k() {}\n' > "$TMP/src4ab/macro.metal"
+out_dir="$TMP/c06ab/out"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/src4ab/macro.metal" 2>"$TMP/c06ab.err" || rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'unparsable #include' "$TMP/c06ab.err" \
+   && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
+  pass "C06ab macro #include fails closed"
+else
+  fail "C06ab macro #include fails closed" "exit=$rc err=$(cat "$TMP/c06ab.err" 2>/dev/null || true)"
+fi
+
+mkdir -p "$TMP/src4ac"
+cat > "$TMP/src4ac/digit.metal" <<'EOF'
+constant int n = 1'000;
+#include <metal_tensor>
+kernel void k() {}
+EOF
+out_dir="$TMP/c06ac/out"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/src4ac/digit.metal" 2>"$TMP/c06ac.err" || rc=$?
+if [ "$rc" -eq 0 ] && grep -q "unverified: .*digit.metal (Metal 4 SDK" "$TMP/c06ac.err" \
+   && python3 - "$out_dir/precompiled_metallibs.receipt.json" <<'PY'
+import json, sys
+e = json.load(open(sys.argv[1]))["evidence"][0]
+assert e["status"] == "unverified" and "Metal 4" in e["reason"], e
+PY
+then
+  pass "C06ac digit separator before Metal 4 include"
+else
+  fail "C06ac digit separator before Metal 4 include" "exit=$rc err=$(cat "$TMP/c06ac.err" 2>/dev/null || true)"
+fi
 
 c18_tools="$TMP/c18-tools"
 mkdir -p "$c18_tools"

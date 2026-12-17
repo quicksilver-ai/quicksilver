@@ -3,12 +3,21 @@
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
-    echo "usage: $0 <out_dir> [--shader <metal_file>:<mode>[,<mode>] ...]" >&2
+    echo "usage: $0 <out_dir> [--depfile <path>] [--shader <metal_file>:<mode>[,<mode>] ... | <metal_file> ...]" >&2
     exit 1
 fi
 
 OUT_DIR="$1"
 shift
+DEPFILE=""
+if [ "$#" -ge 1 ] && [ "$1" = "--depfile" ]; then
+    if [ "$#" -lt 2 ]; then
+        echo "[quicksilver] ERROR: --depfile requires a path" >&2
+        exit 1
+    fi
+    DEPFILE="$2"
+    shift 2
+fi
 mkdir -p "$OUT_DIR"
 
 OUT_ZIG="${OUT_DIR}/precompiled_metallibs.zig"
@@ -95,6 +104,7 @@ strip_metal_comments() {
             i = 1
             in_str = 0
             quote = ""
+            prev = ""
             while (i <= n) {
                 c = substr(line, i, 1)
                 if (in_block) {
@@ -113,19 +123,26 @@ strip_metal_comments() {
                         if (c == quote) in_str = 0
                         i++
                     }
+                } else if (c == sq && prev ~ /[0-9A-Za-z_]/) {
+                    out = out c
+                    prev = c
+                    i++
                 } else if (c == "\"" || c == sq) {
                     in_str = 1
                     quote = c
                     out = out c
+                    prev = c
                     i++
                 } else if (c == "/" && substr(line, i + 1, 1) == "/") {
                     break
                 } else if (c == "/" && substr(line, i + 1, 1) == "*") {
                     in_block = 1
                     out = out " "
+                    prev = " "
                     i += 2
                 } else {
                     out = out c
+                    prev = c
                     i++
                 }
             }
@@ -144,6 +161,8 @@ parse_metal_includes() {
                     printf "ANGLE\t%s\n", substr(rest, 2, RLENGTH - 2)
                 } else if (substr(rest, 1, 1) == "\"" && match(rest, /^"[^"]*"/)) {
                     printf "QUOTE\t%s\n", substr(rest, 2, RLENGTH - 2)
+                } else {
+                    printf "BAD\t%s\n", rest
                 }
             }
         }
@@ -152,6 +171,7 @@ parse_metal_includes() {
 
 INC_PATHS=()
 INC_MISSING=""
+INC_BAD=""
 
 # The compiler gets `-I dirname(src)`, so Clang resolves angle includes and
 # nested quoted includes against that root as well as against the file's dir.
@@ -159,6 +179,10 @@ collect_local_includes() {
     local file="$1" root_dir="$2" dir kind inc cand resolved i seen
     dir="$(dirname "$file")"
     while IFS="$(printf '\t')" read -r kind inc; do
+        if [ "$kind" = "BAD" ]; then
+            INC_BAD="${file}: #include ${inc}"
+            continue
+        fi
         [ -n "$inc" ] || continue
         cand=""
         if [ "$kind" = "QUOTE" ]; then
@@ -289,12 +313,15 @@ FAST_FLAG=""
 NO_METAL4_REASON="Metal 4 SDK unavailable (metal_tensor / MetalPerformancePrimitives probe failed)"
 TOOLCHAIN_STATE="ok"
 TOOLCHAIN_REASON=""
+COMPILER_VERSION="absent"
 
-# Material: flags NUL, then for each file (source first): path NUL content bytes NUL.
+# Material: flags NUL compiler version NUL, then for each file (source first):
+# path NUL content bytes NUL.
 compute_job_content_sha() {
     local j="$1" sidx="$2" file="$3" p
     {
         printf '%s\0' "${JOB_FLAGS[$j]}"
+        printf '%s\0' "$COMPILER_VERSION"
         printf '%s\0' "${S_DISPLAY[$sidx]}"
         cat "$file"
         printf '\0'
@@ -311,6 +338,35 @@ EOF
     } | sha256_stdin_hex
 }
 
+make_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/ /\\ /g' -e 's/#/\\#/g'
+}
+
+# Write a Make depfile: <OUT_ZIG>: <source> <include> ... (Make-escaped).
+write_depfile() {
+    [ -n "$DEPFILE" ] || return 0
+    local src p k esc
+    mkdir -p "$(dirname "$DEPFILE")"
+    esc=""
+    for src in "${S_PATHS[@]}"; do
+        esc="${esc} $(make_escape "$src")"
+    done
+    k=0
+    while [ "$k" -lt "${#S_INCLUDES[@]}" ]; do
+        if [ -n "${S_INCLUDES[$k]}" ]; then
+            while IFS= read -r p; do
+                [ -n "$p" ] || continue
+                esc="${esc} $(make_escape "$p")"
+            done <<EOF
+${S_INCLUDES[$k]}
+EOF
+        fi
+        k=$((k + 1))
+    done
+    printf '%s:%s\n' "$(make_escape "$OUT_ZIG")" "$esc" > "${DEPFILE}.tmp"
+    mv "${DEPFILE}.tmp" "$DEPFILE"
+}
+
 write_receipt() {
     local i n_compiled=0 n_unverified=0 n_failed=0 sidx inc_path inc_sha inc_first
     i=0
@@ -325,9 +381,10 @@ write_receipt() {
     {
         printf '{\n'
         printf '  "schema": "quicksilver/metallib-receipt/v3",\n'
-        printf '  "toolchain": {"metal4_sdk": %s, "metal_toolchain": "%s"%s},\n' \
+        printf '  "toolchain": {"metal4_sdk": %s, "metal_toolchain": "%s", "metal_version": "%s"%s},\n' \
             "$( [ "$HAS_METAL4" -eq 1 ] && printf 'true' || printf 'false' )" \
             "$(json_escape "$TOOLCHAIN_STATE")" \
+            "$(json_escape "$COMPILER_VERSION")" \
             "$( [ -n "$TOOLCHAIN_REASON" ] && printf ', "reason": "%s"' "$(json_escape "$TOOLCHAIN_REASON")" || true )"
         printf '  "summary": {"compiled": %d, "unverified": %d, "failed": %d},\n' \
             "$n_compiled" "$n_unverified" "$n_failed"
@@ -374,6 +431,7 @@ EOF
 
 if [ "$#" -eq 0 ]; then
     write_stub
+    write_depfile
     exit 0
 fi
 
@@ -452,7 +510,13 @@ for idx in "${!S_ARG_PATHS[@]}"; do
     base="$(basename "$src")"
     INC_PATHS=()
     INC_MISSING=""
+    INC_BAD=""
     collect_local_includes "$src" "$(dirname "$src")"
+    if [ -n "$INC_BAD" ]; then
+        echo "[quicksilver] ERROR: unparsable #include (not <...> or \"...\"): $INC_BAD" >&2
+        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+        exit 1
+    fi
     if [ -n "$INC_MISSING" ]; then
         echo "[quicksilver] ERROR: local include not found for $src: $INC_MISSING" >&2
         rm -f "$OUT_ZIG" "$OUT_RECEIPT"
@@ -535,6 +599,17 @@ else
         TOOLCHAIN_REASON="metal or metallib not found via xcrun"
     fi
 fi
+
+if [ "$TOOLCHAIN_STATE" = "ok" ]; then
+    COMPILER_VERSION="$("$METAL_BIN" --version 2>/dev/null | head -n 1 | tr -s '[:space:]' ' ' | sed 's/ $//' || true)"
+    if [ -z "$COMPILER_VERSION" ]; then
+        echo "[quicksilver] ERROR: cannot determine metal compiler version (--version produced no output)" >&2
+        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+        exit 1
+    fi
+fi
+
+write_depfile
 
 if [ "$TOOLCHAIN_STATE" = "ok" ]; then
     # Prevent inherited MACOSX_DEPLOYMENT_TARGET (e.g. 14.0/15.0) from blocking Metal 4.0 compilation.
