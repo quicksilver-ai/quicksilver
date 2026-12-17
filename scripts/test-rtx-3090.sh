@@ -9,8 +9,8 @@ card=$("${NVIDIA_SMI:-nvidia-smi}" -i 0 --query-gpu=name,compute_cap --format=cs
 test "$card" = 'NVIDIA GeForce RTX 3090, 8.6'
 unset QPK_RECIPES QPK_SETTING_CUDA_RMS_THREADS
 export QS_TRACE_CUDA=1
-zig test src/cuda_ops_test.zig -lc --test-no-exec -femit-bin="$tmp/native"
-zig test src/cuda_mlx_test.zig -lc --test-no-exec --test-filter "MLX-C RMSNorm" -femit-bin="$tmp/abi"
+zig test -lc --dep quickformats -Mroot=src/cuda_ops_test.zig -Mquickformats=packages/quickformats/src/root.zig --test-no-exec -femit-bin="$tmp/native"
+zig test -lc --dep quickformats -Mroot=src/cuda_mlx_test.zig -Mquickformats=packages/quickformats/src/root.zig --test-no-exec --test-filter "MLX-C RMSNorm" -femit-bin="$tmp/abi"
 modes=(native abi)
 if [[ -n "${MLX_C_HEADERS:-}" ]]; then
   zig build lib -Dexport-mlx-abi=true

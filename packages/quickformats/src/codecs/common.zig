@@ -1,0 +1,159 @@
+//! Shared numeric and bit-packing helpers for `quickformats` CPU reference codecs.
+
+const std = @import("std");
+
+/// Exact IEEE-754 RNE float32 -> bfloat16 (uint16 bit representation).
+pub inline fn f32ToBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x7fffffff) > 0x7f800000) {
+        return @intCast((bits >> 16) | 0x0040);
+    }
+    const rounding_bias: u32 = 0x7fff + ((bits >> 16) & 1);
+    return @intCast((bits +% rounding_bias) >> 16);
+}
+
+/// Exact bfloat16 (uint16) -> float32.
+pub inline fn bf16ToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+/// Safe finite-only inverse scale: returns `0.0` if `scale <= 0`, non-finite, or `1/scale` overflows.
+pub inline fn safeInvScale(scale: f32) f32 {
+    if (!(scale > 0.0) or !std.math.isFinite(scale)) return 0.0;
+    const inv = 1.0 / scale;
+    return if (std.math.isFinite(inv)) inv else 0.0;
+}
+
+/// Safe finite-only quantization helper: sanitizes NaN/Inf to `0.0` before rounding and clamping.
+pub inline fn safeRoundClamp(val: f32, lo: f32, hi: f32) f32 {
+    if (!std.math.isFinite(val)) return std.math.clamp(@as(f32, 0.0), lo, hi);
+    return std.math.clamp(@round(val), lo, hi);
+}
+
+pub inline fn safeDivRoundClamp(num: f32, denom: f32, lo: f32, hi: f32) f32 {
+    if (!std.math.isFinite(num) or !(denom > 0.0) or !std.math.isFinite(denom)) {
+        return std.math.clamp(@as(f32, 0.0), lo, hi);
+    }
+    const q = num / denom;
+    if (!std.math.isFinite(q)) {
+        return if (q > 0.0) hi else if (q < 0.0) lo else std.math.clamp(@as(f32, 0.0), lo, hi);
+    }
+    return std.math.clamp(@round(q), lo, hi);
+}
+
+pub inline fn finiteAmax(src: []const f32) f32 {
+    var am: f32 = 0.0;
+    for (src) |v| {
+        if (!std.math.isFinite(v)) continue;
+        am = @max(am, @abs(v));
+    }
+    return am;
+}
+
+pub inline fn finiteMinMax(src: []const f32) struct { lo: f32, hi: f32 } {
+    var lo: f32 = 0.0;
+    var hi: f32 = 0.0;
+    var any = false;
+    for (src) |v| {
+        if (!std.math.isFinite(v)) continue;
+        if (!any) {
+            lo = v;
+            hi = v;
+            any = true;
+        } else {
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    }
+    return .{ .lo = lo, .hi = hi };
+}
+
+pub fn chooseE8M0(amax: f32, max_code_val: f32) u8 {
+    if (amax <= 0.0 or !std.math.isFinite(amax)) return 127;
+    const ideal = @ceil(@log2(amax / max_code_val));
+    const clamped: i32 = @intFromFloat(std.math.clamp(ideal, -127.0, 127.0));
+    return @intCast(clamped + 127);
+}
+
+pub inline fn decodeE8M0(e8m0: u8) f32 {
+    if (e8m0 == 255) return std.math.nan(f32);
+    return std.math.ldexp(@as(f32, 1.0), @as(i32, e8m0) - 127);
+}
+
+pub inline fn e8m0Scale(amax: f32, max_code_val: f32) f32 {
+    return decodeE8M0(chooseE8M0(amax, max_code_val));
+}
+
+pub fn f16ToBits(v: f32) u16 {
+    if (std.math.isNan(v)) return 0;
+    const h: f16 = @floatCast(std.math.clamp(v, -65504.0, 65504.0));
+    return @bitCast(h);
+}
+
+pub fn bitsToF16(bits: u16) f32 {
+    const h: f16 = @bitCast(bits);
+    return @floatCast(h);
+}
+
+pub inline fn roundToF16(v: f32) f32 {
+    if (!std.math.isFinite(v)) return 0.0;
+    const h: f16 = @floatCast(std.math.clamp(v, -65504.0, 65504.0));
+    return @floatCast(h);
+}
+
+pub inline fn roundToBf16(v: f32) f32 {
+    if (!std.math.isFinite(v)) return 0.0;
+    return bf16ToF32(f32ToBf16(v));
+}
+
+pub fn writeU16LE(dst: []u8, v: u16) void {
+    std.mem.writeInt(u16, dst[0..2], v, .little);
+}
+
+pub fn readU16LE(src: []const u8) u16 {
+    return std.mem.readInt(u16, src[0..2], .little);
+}
+
+pub fn writeF32LE(dst: []u8, v: f32) void {
+    std.mem.writeInt(u32, dst[0..4], @bitCast(v), .little);
+}
+
+pub fn readF32LE(src: []const u8) f32 {
+    return @bitCast(std.mem.readInt(u32, src[0..4], .little));
+}
+
+pub fn pack6BitArray(vals: []const u8, out_bytes: []u8) void {
+    std.debug.assert(vals.len % 4 == 0 and out_bytes.len >= (vals.len / 4) * 3);
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i + 4 <= vals.len) : ({
+        i += 4;
+        o += 3;
+    }) {
+        const w: u32 = (@as(u32, vals[i] & 0x3F)) |
+            (@as(u32, vals[i + 1] & 0x3F) << 6) |
+            (@as(u32, vals[i + 2] & 0x3F) << 12) |
+            (@as(u32, vals[i + 3] & 0x3F) << 18);
+        out_bytes[o + 0] = @intCast(w & 0xFF);
+        out_bytes[o + 1] = @intCast((w >> 8) & 0xFF);
+        out_bytes[o + 2] = @intCast((w >> 16) & 0xFF);
+    }
+}
+
+pub fn unpack6BitArray(in_bytes: []const u8, vals: []u8) void {
+    std.debug.assert(vals.len % 4 == 0 and in_bytes.len >= (vals.len / 4) * 3);
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i + 4 <= vals.len) : ({
+        i += 4;
+        o += 3;
+    }) {
+        const w: u32 = @as(u32, in_bytes[o + 0]) |
+            (@as(u32, in_bytes[o + 1]) << 8) |
+            (@as(u32, in_bytes[o + 2]) << 16);
+        vals[i + 0] = @intCast(w & 0x3F);
+        vals[i + 1] = @intCast((w >> 6) & 0x3F);
+        vals[i + 2] = @intCast((w >> 12) & 0x3F);
+        vals[i + 3] = @intCast((w >> 18) & 0x3F);
+    }
+}

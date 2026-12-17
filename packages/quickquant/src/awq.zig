@@ -11,7 +11,7 @@
 //!   `[rows, cols]` weight or activation matrices.
 
 const std = @import("std");
-const formats = @import("formats.zig");
+const formats = @import("quickformats");
 
 const Allocator = std.mem.Allocator;
 

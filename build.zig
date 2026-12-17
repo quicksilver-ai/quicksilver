@@ -83,11 +83,18 @@ pub fn createModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
+    const qf_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const mod = b.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
     });
     mod.addIncludePath(dep.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -111,24 +118,27 @@ pub fn build(b: *std.Build) void {
         "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS when xcrun metal is available)",
     ) orelse (target.result.os.tag == .macos);
 
-    const qs_mod = b.addModule("quicksilver", .{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    attachMetal(b, qs_mod, target);
-    attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
-
-    // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
-    // `quickbatch` (continuous batching + radix prefix KV cache), `quickformats` (weight-format
-    // transforms & containers), and `quickquant` (27-format quant suite, depends on `quickformats`).
+    // Leaf format library: `quickformats` (pure std-only; zero dependency on `quicksilver`).
     const qf_mod = b.addModule("quickformats", .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+
+    const qs_mod = b.addModule("quicksilver", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+    });
+    attachMetal(b, qs_mod, target);
+    attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
+
+    // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
+    // `quickbatch` (continuous batching + radix prefix KV cache), and `quickquant`
+    // (calibration/search/converter suite, depends on `quickformats`).
     const qd_mod = b.addModule("quickdraft", .{
         .root_source_file = b.path("packages/quickdraft/src/root.zig"),
         .target = target,

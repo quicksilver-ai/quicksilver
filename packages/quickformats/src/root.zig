@@ -1,13 +1,19 @@
-//! `quickformats` — Weight-format transforms and containers for the Quicksilver ecosystem.
+//! `quickformats` — Weight-format registry, transforms, containers, CPU reference codecs,
+//! and format decoders for the Quicksilver ecosystem.
 //!
 //! Modules:
-//! - `registry`: The 27 LLM quantization formats, families, block geometry and bit-rates
+//! - `registry`: LLM quantization formats, families, block geometry, and bit-rates
 //! - `transforms/hadamard`: Exact orthonormal Fast Walsh-Hadamard Transform (`fwht`, `fwht256`)
 //! - `containers/gguf`: Zero-copy `mmap` GGUF v2/v3 reader and aligned GGUF v3 binary writer
+//! - `codecs`: Canonical scalar BF16/FP8/FP6/FP4 helpers, all 27 CPU reference block/row codecs, and scalar grids
+//! - `decode_cpu`: Borrowed weight row decoder to BF16 and symmetric grouped INT8
 
 pub const registry = @import("registry.zig");
 pub const hadamard = @import("transforms/hadamard.zig");
 pub const gguf = @import("containers/gguf.zig");
+pub const codecs = @import("codecs/root.zig");
+pub const decode_cpu = @import("decode_cpu.zig");
+pub const grid = codecs.grid;
 
 pub const QuantFamily = registry.QuantFamily;
 pub const QuantFormat = registry.QuantFormat;
@@ -33,3 +39,90 @@ pub const MetadataEntry = gguf.MetadataEntry;
 pub const TensorSpec = gguf.TensorSpec;
 pub const GgufWriter = gguf.GgufWriter;
 pub const tensorByteLen = gguf.tensorByteLen;
+
+pub const f32ToBf16 = codecs.float_fp8.f32ToBf16;
+pub const bf16ToF32 = codecs.float_fp8.bf16ToF32;
+pub const FloatDType = codecs.float_fp8.FloatDType;
+pub const decodeFloatBytesToF32 = codecs.float_fp8.decodeFloatBytesToF32;
+pub const safetensorsDTypeName = codecs.float_fp8.safetensorsDTypeName;
+
+pub const encodeFp8E4M3 = codecs.float_fp8.encodeFp8E4M3;
+pub const decodeFp8E4M3 = codecs.float_fp8.decodeFp8E4M3;
+pub const encodeFp8E5M2 = codecs.float_fp8.encodeFp8E5M2;
+pub const decodeFp8E5M2 = codecs.float_fp8.decodeFp8E5M2;
+pub const encodeFp6E3M2 = codecs.float_fp8.encodeFp6E3M2;
+pub const decodeFp6E3M2 = codecs.float_fp8.decodeFp6E3M2;
+pub const E2M1_LUT = codecs.ocp_mx.E2M1_LUT;
+pub const encodeE2M1 = codecs.ocp_mx.encodeE2M1;
+pub const NF4_LUT = codecs.nf4.NF4_LUT;
+
+pub const Fp8Block128 = codecs.float_fp8.Fp8Block128;
+pub const Mxfp8Block = codecs.ocp_mx.Mxfp8Block;
+pub const Mxfp6Block = codecs.ocp_mx.Mxfp6Block;
+pub const Mxfp4Block = codecs.ocp_mx.Mxfp4Block;
+pub const Nvfp4Block = codecs.ocp_mx.Nvfp4Block;
+pub const Hint8Block = codecs.hint.Hint8Block;
+pub const Hint4lBlock = codecs.hint.Hint4lBlock;
+pub const Hint4mBlock = codecs.hint.Hint4mBlock;
+pub const AffineQ4Block = codecs.mlx_affine.AffineQ4Block;
+pub const PackedQ4G64Matrix = codecs.mlx_affine.PackedQ4G64Matrix;
+pub const GgufQ8_0Block = codecs.gguf_codecs.GgufQ8_0Block;
+pub const GgufQ4_0Block = codecs.gguf_codecs.GgufQ4_0Block;
+pub const GgufQ4KBlock = codecs.gguf_codecs.GgufQ4KBlock;
+pub const GgufQ5KBlock = codecs.gguf_codecs.GgufQ5KBlock;
+pub const GgufQ6KBlock = codecs.gguf_codecs.GgufQ6KBlock;
+pub const GgufQ3KBlock = codecs.gguf_codecs.GgufQ3KBlock;
+pub const GgufQ2KBlock = codecs.gguf_codecs.GgufQ2KBlock;
+pub const AwqInt4G128Block = codecs.awq_gptq.AwqInt4G128Block;
+pub const Nf4Block = codecs.nf4.Nf4Block;
+pub const BitNetI2SBlock = codecs.bitnet.BitNetI2SBlock;
+
+pub const quantizeFp8E4M3Block = codecs.float_fp8.quantizeFp8E4M3Block;
+pub const dequantizeFp8E4M3Block = codecs.float_fp8.dequantizeFp8E4M3Block;
+pub const quantizeFp8E5M2Block = codecs.float_fp8.quantizeFp8E5M2Block;
+pub const dequantizeFp8E5M2Block = codecs.float_fp8.dequantizeFp8E5M2Block;
+pub const quantizeAffineQ4G64 = codecs.mlx_affine.quantizeAffineQ4G64;
+pub const dequantizeAffineQ4G64 = codecs.mlx_affine.dequantizeAffineQ4G64;
+pub const quantizeAffineBits = codecs.mlx_affine.quantizeAffineBits;
+pub const dequantizeAffineBits = codecs.mlx_affine.dequantizeAffineBits;
+pub const packBf16MatrixQ4G64 = codecs.mlx_affine.packBf16MatrixQ4G64;
+pub const quantizeHint8H256 = codecs.hint.quantizeHint8H256;
+pub const dequantizeHint8H256 = codecs.hint.dequantizeHint8H256;
+pub const quantizeHint4lG16H256 = codecs.hint.quantizeHint4lG16H256;
+pub const dequantizeHint4lG16H256 = codecs.hint.dequantizeHint4lG16H256;
+pub const quantizeHint4mG32H256 = codecs.hint.quantizeHint4mG32H256;
+pub const dequantizeHint4mG32H256 = codecs.hint.dequantizeHint4mG32H256;
+pub const quantizeMxfp8 = codecs.ocp_mx.quantizeMxfp8;
+pub const dequantizeMxfp8 = codecs.ocp_mx.dequantizeMxfp8;
+pub const quantizeMxfp6 = codecs.ocp_mx.quantizeMxfp6;
+pub const dequantizeMxfp6 = codecs.ocp_mx.dequantizeMxfp6;
+pub const quantizeMxfp4 = codecs.ocp_mx.quantizeMxfp4;
+pub const dequantizeMxfp4 = codecs.ocp_mx.dequantizeMxfp4;
+pub const quantizeNvfp4 = codecs.ocp_mx.quantizeNvfp4;
+pub const dequantizeNvfp4 = codecs.ocp_mx.dequantizeNvfp4;
+pub const quantizeGgufQ8_0 = codecs.gguf_codecs.quantizeGgufQ8_0;
+pub const dequantizeGgufQ8_0 = codecs.gguf_codecs.dequantizeGgufQ8_0;
+pub const quantizeGgufQ4_0 = codecs.gguf_codecs.quantizeGgufQ4_0;
+pub const dequantizeGgufQ4_0 = codecs.gguf_codecs.dequantizeGgufQ4_0;
+pub const quantizeGgufQ4K = codecs.gguf_codecs.quantizeGgufQ4K;
+pub const dequantizeGgufQ4K = codecs.gguf_codecs.dequantizeGgufQ4K;
+pub const quantizeGgufQ5K = codecs.gguf_codecs.quantizeGgufQ5K;
+pub const dequantizeGgufQ5K = codecs.gguf_codecs.dequantizeGgufQ5K;
+pub const quantizeGgufQ6K = codecs.gguf_codecs.quantizeGgufQ6K;
+pub const dequantizeGgufQ6K = codecs.gguf_codecs.dequantizeGgufQ6K;
+pub const quantizeGgufQ3K = codecs.gguf_codecs.quantizeGgufQ3K;
+pub const dequantizeGgufQ3K = codecs.gguf_codecs.dequantizeGgufQ3K;
+pub const quantizeGgufQ2K = codecs.gguf_codecs.quantizeGgufQ2K;
+pub const dequantizeGgufQ2K = codecs.gguf_codecs.dequantizeGgufQ2K;
+pub const quantizeAwqInt4G128 = codecs.awq_gptq.quantizeAwqInt4G128;
+pub const dequantizeAwqInt4G128 = codecs.awq_gptq.dequantizeAwqInt4G128;
+pub const quantizeNf4G64 = codecs.nf4.quantizeNf4G64;
+pub const dequantizeNf4G64 = codecs.nf4.dequantizeNf4G64;
+pub const quantizeBitNetI2S = codecs.bitnet.quantizeBitNetI2S;
+pub const dequantizeBitNetI2S = codecs.bitnet.dequantizeBitNetI2S;
+
+pub const serializedBytes = codecs.row_codec.serializedBytes;
+pub const quantizeRow = codecs.row_codec.quantizeRow;
+pub const dequantizeRow = codecs.row_codec.dequantizeRow;
+pub const repackRowWithScratch = codecs.row_codec.repackRowWithScratch;
+pub const WeightPlan = decode_cpu.WeightPlan;
