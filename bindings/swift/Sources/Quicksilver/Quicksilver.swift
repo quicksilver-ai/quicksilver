@@ -80,9 +80,15 @@ public enum QuicksilverRuntime {
         }
     }
 
-    /// Shut down the active backend and unload all plugins.
-    public static func shutdown() {
-        qs_ext_shutdown()
+    /// Shut down the active backend, then deinit the global plugin registry.
+    /// Throws while readers (for example a live op invocation) are still using the registry.
+    public static func shutdown() throws {
+        let rc = qs_ext_shutdown()
+        guard rc == 0 else {
+            let detail = lastError
+            let suffix = detail.isEmpty ? "" : ": \(detail)"
+            throw QuicksilverError.invalidState("Failed to shut down Quicksilver runtime (rc=\(rc))\(suffix)")
+        }
     }
 
     /// Dynamically load a modular GPU backend extension (`.dylib` / `.so`).
@@ -258,16 +264,40 @@ public enum PluginRegistry {
         }
     }
 
+    /// Freeze the global registry, committing all registered ops for invocation.
+    public static func freeze() throws {
+        let rc = qs_ext_freeze()
+        guard rc == 0 else {
+            throw QuicksilverError.invalidState("Failed to freeze plugin registry: \(QuicksilverRuntime.lastError)")
+        }
+    }
+
     /// Load all plugins from a directory and return the count loaded.
     @discardableResult
-    public static func loadPlugins(inDirectory dirPath: String) -> Int {
-        Int(dirPath.withCString { qs_ext_load_plugins_dir($0) })
+    public static func loadPlugins(inDirectory dirPath: String) throws -> Int {
+        var loaded = 0
+        let rc = dirPath.withCString { qs_ext_load_plugins_dir($0, &loaded) }
+        guard rc == 0 else {
+            throw QuicksilverError.pluginLoadFailed(
+                path: dirPath,
+                message: QuicksilverRuntime.lastError
+            )
+        }
+        return loaded
     }
 
     /// Load plugins from `QUICKSILVER_PLUGIN_PATH` and return the count loaded.
     @discardableResult
-    public static func loadPluginsFromEnv() -> Int {
-        Int(qs_ext_load_plugins_env())
+    public static func loadPluginsFromEnv() throws -> Int {
+        var loaded = 0
+        let rc = qs_ext_load_plugins_env(&loaded)
+        guard rc == 0 else {
+            throw QuicksilverError.pluginLoadFailed(
+                path: "QUICKSILVER_PLUGIN_PATH",
+                message: QuicksilverRuntime.lastError
+            )
+        }
+        return loaded
     }
 
     /// Number of currently loaded dynamic plugins.
@@ -287,24 +317,35 @@ public enum PluginRegistry {
 
     /// Returns the list of all currently registered custom op names.
     public static func listOps() -> [String] {
-        let count = opCount
-        guard count > 0 else { return [] }
-        var ptrs = [UnsafePointer<CChar>?](repeating: nil, count: count)
-        let written = ptrs.withUnsafeMutableBufferPointer { buf -> Int in
-            Int(qs_ext_list_ops(buf.baseAddress, buf.count))
-        }
-        var names: [String] = []
-        names.reserveCapacity(written)
-        for i in 0..<min(written, ptrs.count) {
-            if let cstr = ptrs[i] {
-                names.append(String(cString: cstr))
+        var loaded = 0
+        var required = Int(qs_ext_list_ops(nil, 0, &loaded))
+        while required > 0 {
+            var buf = [CChar](repeating: 0, count: required)
+            var count = 0
+            let needed = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+                Int(qs_ext_list_ops(ptr.baseAddress, ptr.count, &count))
             }
+            if needed == 0 {
+                return []
+            }
+            if needed <= required {
+                var names: [String] = []
+                names.reserveCapacity(count)
+                var offset = 0
+                for _ in 0..<count {
+                    let start = offset
+                    while offset < needed && buf[offset] != 0 {
+                        offset += 1
+                    }
+                    let slice = buf[start..<offset].map { UInt8(bitPattern: $0) }
+                    names.append(String(decoding: slice, as: UTF8.self))
+                    offset += 1
+                }
+                return names
+            }
+            // Names were added between the sizing call and the copy; retry with the larger size.
+            required = needed
         }
-        return names
-    }
-
-    /// Unregister all custom ops and unload all dynamic plugins in LIFO order.
-    public static func unloadAll() {
-        qs_ext_unload_plugins()
+        return []
     }
 }

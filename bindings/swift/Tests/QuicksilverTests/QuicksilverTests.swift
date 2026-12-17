@@ -3,9 +3,9 @@ import XCTest
 @testable import Quicksilver
 
 final class QuicksilverTests: XCTestCase {
-    override func tearDown() {
-        PluginRegistry.unloadAll()
-        super.tearDown()
+    override func tearDownWithError() throws {
+        try QuicksilverRuntime.shutdown()
+        try super.tearDownWithError()
     }
 
     func testStructABISizes() {
@@ -16,7 +16,7 @@ final class QuicksilverTests: XCTestCase {
 
     func testVersionAndABI() throws {
         try QuicksilverRuntime.verifyABI()
-        XCTAssertEqual(QuicksilverRuntime.abiVersion, 1)
+        XCTAssertEqual(QuicksilverRuntime.abiVersion, 2)
         XCTAssertEqual(QuicksilverRuntime.version, "0.1.0")
     }
 
@@ -69,5 +69,18 @@ final class QuicksilverTests: XCTestCase {
             try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib", endpoint: "../invalid")
         )
         XCTAssertThrowsError(try QuicksilverRuntime.loadBackend(at: "/nonexistent/backend.dylib"))
+        XCTAssertThrowsError(try PluginRegistry.loadPlugins(inDirectory: "/nonexistent/plugin-dir"))
+    }
+
+    func testPluginRegistryFreeze() throws {
+        XCTAssertEqual(PluginRegistry.opCount, 0)
+        try PluginRegistry.freeze()
+        // Freezing again is a no-op success.
+        try PluginRegistry.freeze()
+        XCTAssertEqual(PluginRegistry.pluginCount, 0)
+        XCTAssertEqual(PluginRegistry.listOps(), [])
+        // After freeze, loading plugins is refused.
+        XCTAssertThrowsError(try PluginRegistry.loadPlugin(at: "/nonexistent/plugin.dylib"))
+        XCTAssertThrowsError(try PluginRegistry.loadPlugins(inDirectory: "/nonexistent/plugin-dir"))
     }
 }

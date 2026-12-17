@@ -1,14 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-# Static lifecycle audit for Epic #263 / #264:
-#   1. Zero `dlclose`, `unregisterOp`, `unloadAll`, `QS_OP_FLAG_ALLOW_OVERRIDE`,
-#      `waitForActiveInvocations`, `tls_loading_handle`, `tls_invoke_regs`,
-#      `catch {}`, or `catch continue` in `src/ext/plugin_registry.zig`.
-#   2. Post-build teardown/deallocation of registry-owned entries occurs ONLY in `deinit`
-#      (build-phase rollback removal is restricted to `rollbackFailedLoadLocked` with a
-#      `.building` phase assertion).
-#   3. `src/backend/registry.zig` keeps `g_c_vtables` write-once (`Error.AlreadyLoaded`).
+# Static registry lifecycle audit (#263/#264).
 
 python3 - <<'PY'
 import re

@@ -53,11 +53,13 @@ typedef enum QsMathOrder {
 #define QS_OP_FLAG_DETERMINISTIC  (1u << 0)
 #define QS_OP_FLAG_INPLACE        (1u << 1)
 #define QS_OP_FLAG_REPLAYABLE     (1u << 2)
-#define QS_OP_FLAG_ALLOW_OVERRIDE (1u << 3)
+/* Bit (1u << 3) is reserved and forbidden: ops cannot override an existing name. */
 
 // Select active backend before first op (`QS_BACKEND_METAL`, `QS_BACKEND_CUDA`, `QS_BACKEND_HIP`, `QS_BACKEND_RDNA4_HSA`).
 int qs_ext_init_backend(int backend_kind);
-void qs_ext_shutdown(void);
+// Shut down the active backend, then deinit the global registry. Returns 0 on success; -1 while
+// readers are still live (the registry stays frozen and the call may be retried).
+int qs_ext_shutdown(void);
 const char* qs_ext_last_error(void);
 
 // Runtime math-order selection (`QS_MATH_ORDER_FAST_LOSSLESS = 0`, `QS_MATH_ORDER_MLX = 1`, or `-1` to restore `QUICKSILVER_MATH_ORDER` env default).
@@ -131,6 +133,7 @@ typedef struct QsHostApi {
     uint32_t abi_version;
     void* registry;
     int (*register_op)(void* registry, const QsOpDesc* desc);
+    /* ABI v1 layout slot; a stub that always returns -1. Unregister is removed. */
     int (*unregister_op)(void* registry, const char* name);
     bool (*has_op)(void* registry, const char* name);
     int (*invoke_op)(void* registry, const char* name, struct QsOpContext* ctx);
@@ -158,12 +161,16 @@ typedef int (*QsPluginInitFn)(const QsHostApi* host, QsPluginInfo* out_info);
 typedef void (*QsPluginShutdownFn)(void);
 
 // Register / query / invoke custom ops in the global Quicksilver registry.
-// Note: name pointers written by `qs_ext_list_ops` remain valid until the op is unregistered or unloaded.
+// Registration is allowed only while building; `qs_ext_freeze` commits the build and is idempotent.
 int qs_ext_register_op(const QsOpDesc* desc);
-int qs_ext_unregister_op(const char* name);
+// Freeze the global registry, committing all registered ops. Returns 0 on success, -1 on error.
+int qs_ext_freeze(void);
 bool qs_ext_has_op(const char* name);
 int qs_ext_invoke_op(const char* name, QsOpContext* ctx);
-size_t qs_ext_list_ops(const char** out_names, size_t max_names);
+// Copy NUL-terminated op names back-to-back into `out_buf` (`buf_cap` bytes).
+// Writes the number of names written to `out_count` (0 when nothing fits or on error) and returns
+// the total bytes required including NULs. Pass `out_buf == NULL` or `buf_cap == 0` to size.
+size_t qs_ext_list_ops(char* out_buf, size_t buf_cap, size_t* out_count);
 size_t qs_ext_op_count(void);
 
 // Dynamic plugin discovery & lifecycle (`.dylib` on macOS, `.so` on Linux).
@@ -174,10 +181,10 @@ int qs_ext_load_plugin_entrypoint(const char* path, const char* init_symbol, con
 int qs_ext_load_plugin_for_backend(const char* path, int backend_kind);
 // Load a plugin resolving hierarchical endpoint symbols (e.g. `rdna4-gfx1201` -> `qs_plugin_init_rdna4_gfx1201` -> `qs_plugin_init_rdna4` -> `qs_plugin_init`).
 int qs_ext_load_plugin_for_endpoint(const char* path, const char* endpoint);
-size_t qs_ext_load_plugins_dir(const char* dir_path);
-size_t qs_ext_load_plugins_env(void);
+// Returns 0 on success (writing the loaded count to `out_loaded`) and -1 on the first failing plugin.
+int qs_ext_load_plugins_dir(const char* dir_path, size_t* out_loaded);
+int qs_ext_load_plugins_env(size_t* out_loaded);
 size_t qs_ext_plugin_count(void);
-void qs_ext_unload_plugins(void);
 
 #ifdef __cplusplus
 }

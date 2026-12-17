@@ -13,7 +13,6 @@ from ._lib import (
     QS_BACKEND_MASK_HIP,
     QS_BACKEND_MASK_METAL,
     QS_BACKEND_MASK_RDNA4,
-    QS_OP_FLAG_ALLOW_OVERRIDE,
     QS_OP_FLAG_DETERMINISTIC,
     QS_OP_FLAG_INPLACE,
     QS_OP_FLAG_REPLAYABLE,
@@ -57,7 +56,6 @@ __all__ = [
     "QS_OP_FLAG_DETERMINISTIC",
     "QS_OP_FLAG_INPLACE",
     "QS_OP_FLAG_REPLAYABLE",
-    "QS_OP_FLAG_ALLOW_OVERRIDE",
     "QuicksilverError",
     "BackendKind",
     "DType",
@@ -126,8 +124,16 @@ def init_backend(kind: BackendKind | int) -> None:
 
 
 def shutdown() -> None:
-    """Tear down the active runtime backend and unload global plugins."""
-    get_lib().qs_ext_shutdown()
+    """Tear down the active runtime backend and deinit the global plugin registry.
+
+    Raises ``QuicksilverError`` while readers (for example a live ``invoke_op`` callback) are
+    still using the registry; ``_registered_ops`` is cleared only after a successful shutdown.
+    """
+    rc = int(get_lib().qs_ext_shutdown())
+    if rc != 0:
+        detail = last_error()
+        suffix = f": {detail}" if detail else ""
+        raise QuicksilverError(f"Failed to shut down Quicksilver runtime (rc={rc}){suffix}")
     with PluginRegistry._ops_lock:
         PluginRegistry._registered_ops.clear()
 
@@ -334,12 +340,32 @@ class PluginRegistry:
     @classmethod
     def load_plugins_dir(cls, dir_path: str | os.PathLike[str]) -> int:
         """Load all plugins from a directory and return the count loaded."""
-        return int(get_lib().qs_ext_load_plugins_dir(_encode_path(dir_path)))
+        loaded = ctypes.c_size_t(0)
+        rc = int(
+            get_lib().qs_ext_load_plugins_dir(
+                _encode_path(dir_path), ctypes.byref(loaded)
+            )
+        )
+        if rc != 0:
+            detail = last_error()
+            suffix = f": {detail}" if detail else ""
+            raise QuicksilverError(
+                f"Failed to load plugins from {str(dir_path)!r} (rc={rc}){suffix}"
+            )
+        return int(loaded.value)
 
     @classmethod
     def load_plugins_env(cls) -> int:
         """Load plugins from ``QUICKSILVER_PLUGIN_PATH`` and return the count loaded."""
-        return int(get_lib().qs_ext_load_plugins_env())
+        loaded = ctypes.c_size_t(0)
+        rc = int(get_lib().qs_ext_load_plugins_env(ctypes.byref(loaded)))
+        if rc != 0:
+            detail = last_error()
+            suffix = f": {detail}" if detail else ""
+            raise QuicksilverError(
+                f"Failed to load plugins from QUICKSILVER_PLUGIN_PATH (rc={rc}){suffix}"
+            )
+        return int(loaded.value)
 
     @classmethod
     def plugin_count(cls) -> int:
@@ -360,16 +386,30 @@ class PluginRegistry:
     def list_ops(cls) -> list[str]:
         """Return the list of all registered custom op names."""
         lib = get_lib()
-        count = int(lib.qs_ext_op_count())
-        if count == 0:
-            return []
-        buf = (ctypes.c_char_p * count)()
-        written = int(lib.qs_ext_list_ops(buf, count))
-        return [
-            buf[i].decode("utf-8", errors="replace")
-            for i in range(min(written, count))
-            if buf[i] is not None
-        ]
+        count = ctypes.c_size_t(0)
+        required = int(lib.qs_ext_list_ops(None, 0, ctypes.byref(count)))
+        while required > 0:
+            buf = ctypes.create_string_buffer(required)
+            written = ctypes.c_size_t(0)
+            needed = int(lib.qs_ext_list_ops(buf, required, ctypes.byref(written)))
+            if needed == 0:
+                return []
+            if needed <= required:
+                raw = buf.raw[:needed]
+                parts = raw.split(b"\0")[: written.value]
+                return [part.decode("utf-8", errors="replace") for part in parts]
+            # Names were added between the sizing call and the copy; retry with the larger size.
+            required = needed
+        return []
+
+    @classmethod
+    def freeze(cls) -> None:
+        """Freeze the global registry, committing all registered ops for invocation."""
+        rc = int(get_lib().qs_ext_freeze())
+        if rc != 0:
+            detail = last_error()
+            suffix = f": {detail}" if detail else ""
+            raise QuicksilverError(f"Failed to freeze plugin registry (rc={rc}){suffix}")
 
     @classmethod
     def register_op(cls, desc: OpDesc) -> None:
@@ -386,15 +426,6 @@ class PluginRegistry:
                 cls._registered_ops[op_name] = desc
 
     @classmethod
-    def unregister_op(cls, name: str) -> None:
-        """Unregister a custom op by name."""
-        rc = int(get_lib().qs_ext_unregister_op(name.encode("utf-8")))
-        if rc != 0:
-            raise QuicksilverError(f"Failed to unregister op {name!r} (rc={rc})")
-        with cls._ops_lock:
-            cls._registered_ops.pop(name, None)
-
-    @classmethod
     def invoke_op(cls, name: str, ctx: OpContext) -> None:
         """Invoke a registered custom op by name."""
         rc = int(get_lib().qs_ext_invoke_op(name.encode("utf-8"), ctypes.byref(ctx)))
@@ -402,10 +433,3 @@ class PluginRegistry:
             detail = last_error()
             suffix = f": {detail}" if detail else ""
             raise QuicksilverError(f"Failed to invoke op {name!r} (rc={rc}){suffix}")
-
-    @classmethod
-    def unload_plugins(cls) -> None:
-        """Unregister all ops and unload all dynamic plugins in LIFO order."""
-        get_lib().qs_ext_unload_plugins()
-        with cls._ops_lock:
-            cls._registered_ops.clear()

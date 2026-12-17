@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import threading
+import time
 import unittest
 
 import quicksilver as qs
@@ -31,6 +33,11 @@ class TestAbiLayouts(unittest.TestCase):
         self.assertEqual(int(qs.DType.FLOAT32), 10)
         self.assertEqual(int(qs.DType.BFLOAT16), 11)
 
+    def test_removed_api_absent(self) -> None:
+        self.assertFalse(hasattr(qs, "QS_OP_FLAG_ALLOW_OVERRIDE"))
+        self.assertFalse(hasattr(qs.PluginRegistry, "unregister_op"))
+        self.assertFalse(hasattr(qs.PluginRegistry, "unload_plugins"))
+
 
 class TestLibQuicksilverHeadless(unittest.TestCase):
     """Headless C ABI runtime verification against libquicksilver."""
@@ -40,11 +47,12 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         qs.load_lib()
 
     def tearDown(self) -> None:
-        qs.PluginRegistry.unload_plugins()
+        # Every test must leave the runtime in a state that shuts down cleanly.
+        qs.shutdown()
 
     def test_version_and_abi(self) -> None:
         self.assertEqual(qs.abi_version(), qs.QUICKSILVER_ABI_VERSION)
-        self.assertEqual(qs.abi_version(), 1)
+        self.assertEqual(qs.abi_version(), 2)
         self.assertEqual(qs.version(), "0.1.0")
         self.assertIsInstance(qs.last_error(), str)
 
@@ -102,14 +110,55 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             abi_version=qs.QS_PLUGIN_ABI_VERSION,
             backend_kind=int(qs.BackendKind.METAL),
         )
+        # While building, invoke is refused; freeze commits the registry for invocation.
+        with self.assertRaises(qs.QuicksilverError):
+            reg.invoke_op("py.test.noop", ctx)
+        self.assertEqual(invoked["count"], 0)
+
+        reg.freeze()
         reg.invoke_op("py.test.noop", ctx)
         self.assertEqual(invoked["count"], 1)
         self.assertEqual(invoked["backend_kind"], int(qs.BackendKind.METAL))
 
-        reg.unregister_op("py.test.noop")
-        self.assertEqual(reg.op_count(), 0)
-        self.assertFalse(reg.has_op("py.test.noop"))
-        self.assertEqual(reg.list_ops(), [])
+        # After freeze, registration is refused.
+        with self.assertRaises(qs.QuicksilverError):
+            reg.register_op(desc)
+        # An op name cannot be overridden: flag bit (1 << 3) is forbidden.
+        override_desc = qs.OpDesc(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backends_mask=qs.QS_BACKEND_MASK_ALL,
+            min_inputs=0,
+            max_inputs=1,
+            num_outputs=0,
+            flags=qs.QS_OP_FLAG_DETERMINISTIC | (1 << 3),
+            name=b"py.test.override_rejected",
+            userdata=None,
+            invoke=_invoke,
+        )
+        with self.assertRaises(qs.QuicksilverError):
+            reg.register_op(override_desc)
+        self.assertEqual(reg.list_ops(), ["py.test.noop"])
+
+    def test_plugin_registry_rejects_forbidden_override_flag_while_building(self) -> None:
+        @qs.OpInvokeFn
+        def _invoke(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
+            return 0
+
+        desc = qs.OpDesc(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backends_mask=qs.QS_BACKEND_MASK_ALL,
+            min_inputs=0,
+            max_inputs=1,
+            num_outputs=0,
+            flags=qs.QS_OP_FLAG_DETERMINISTIC | (1 << 3),
+            name=b"py.test.override_flag",
+            userdata=None,
+            invoke=_invoke,
+        )
+        with self.assertRaises(qs.QuicksilverError):
+            qs.PluginRegistry.register_op(desc)
+        self.assertFalse(qs.PluginRegistry.has_op("py.test.override_flag"))
+        self.assertEqual(qs.PluginRegistry.op_count(), 0)
 
     def test_plugin_registry_retains_op_desc_across_gc(self) -> None:
         calls = {"n": 0}
@@ -137,6 +186,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         gc.collect()
         self.assertIn("py.test.gc_safe", qs.PluginRegistry._registered_ops)
 
+        qs.PluginRegistry.freeze()
         ctx = qs.OpContext(
             abi_version=qs.QS_PLUGIN_ABI_VERSION,
             backend_kind=int(qs.BackendKind.METAL),
@@ -144,13 +194,117 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         qs.PluginRegistry.invoke_op("py.test.gc_safe", ctx)
         self.assertEqual(calls["n"], 1)
 
-        qs.PluginRegistry.unregister_op("py.test.gc_safe")
+        # A successful shutdown frees the registry and clears the retained descriptors.
+        qs.shutdown()
         self.assertNotIn("py.test.gc_safe", qs.PluginRegistry._registered_ops)
 
+        # The registry is back in building, so a fresh registration succeeds again.
         _register_ephemeral()
         self.assertIn("py.test.gc_safe", qs.PluginRegistry._registered_ops)
-        qs.PluginRegistry.unload_plugins()
+        qs.shutdown()
         self.assertEqual(qs.PluginRegistry._registered_ops, {})
+
+    def test_shutdown_reentrant_from_invoke_fails_busy(self) -> None:
+        result = {"raised": False, "ops_intact": False, "detail": ""}
+
+        @qs.OpInvokeFn
+        def _invoke(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
+            try:
+                qs.shutdown()
+            except qs.QuicksilverError as exc:
+                result["raised"] = True
+                result["detail"] = str(exc)
+            with qs.PluginRegistry._ops_lock:
+                result["ops_intact"] = "py.test.reentrant_shutdown" in qs.PluginRegistry._registered_ops
+            return 0
+
+        desc = qs.OpDesc(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backends_mask=qs.QS_BACKEND_MASK_ALL,
+            min_inputs=0,
+            max_inputs=1,
+            num_outputs=0,
+            flags=qs.QS_OP_FLAG_DETERMINISTIC,
+            name=b"py.test.reentrant_shutdown",
+            userdata=None,
+            invoke=_invoke,
+        )
+        qs.PluginRegistry.register_op(desc)
+        qs.PluginRegistry.freeze()
+        ctx = qs.OpContext(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backend_kind=int(qs.BackendKind.METAL),
+        )
+        qs.PluginRegistry.invoke_op("py.test.reentrant_shutdown", ctx)
+
+        self.assertTrue(result["raised"], result["detail"])
+        self.assertTrue(result["ops_intact"])
+        self.assertIn("py.test.reentrant_shutdown", qs.PluginRegistry._registered_ops)
+
+        # Once the invocation returned, no reader pins the registry and shutdown succeeds.
+        qs.shutdown()
+        self.assertEqual(qs.PluginRegistry._registered_ops, {})
+
+    def test_list_ops_racing_shutdown(self) -> None:
+        @qs.OpInvokeFn
+        def _invoke(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
+            return 0
+
+        names = [f"py.test.race_{i}" for i in range(8)]
+        for name in names:
+            desc = qs.OpDesc(
+                abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                backends_mask=qs.QS_BACKEND_MASK_ALL,
+                min_inputs=0,
+                max_inputs=1,
+                num_outputs=0,
+                flags=qs.QS_OP_FLAG_DETERMINISTIC,
+                name=name.encode("utf-8"),
+                userdata=None,
+                invoke=_invoke,
+            )
+            qs.PluginRegistry.register_op(desc)
+        qs.PluginRegistry.freeze()
+
+        stop = threading.Event()
+        errors: list[BaseException] = []
+        observed = {"calls": 0}
+        observed_lock = threading.Lock()
+        expected = set(names)
+
+        def _reader() -> None:
+            try:
+                while not stop.is_set():
+                    seen = qs.PluginRegistry.list_ops()
+                    seen_set = set(seen)
+                    if seen_set - expected:
+                        raise AssertionError(f"unexpected op name: {seen_set - expected!r}")
+                    with observed_lock:
+                        observed["calls"] += 1
+            except BaseException as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_reader) for _ in range(4)]
+        for t in threads:
+            t.start()
+        try:
+            # Shutdown may fail Busy while a list_ops reader is live; retry until it lands.
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    qs.shutdown()
+                    break
+                except qs.QuicksilverError:
+                    if time.monotonic() >= deadline:
+                        self.fail("shutdown never succeeded while list_ops readers raced it")
+                    time.sleep(0.001)
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
+
+        self.assertEqual(errors, [])
+        self.assertGreater(observed["calls"], 0)
 
     def test_error_handling(self) -> None:
         with self.assertRaises(qs.QuicksilverError):
@@ -190,8 +344,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                 "/nonexistent/quicksilver/libmissing_plugin.dylib",
                 "../invalid",
             )
-        with self.assertRaises(qs.QuicksilverError):
-            qs.PluginRegistry.unregister_op("py.test.does_not_exist")
         with self.assertRaises(ValueError):
             qs.is_backend_loaded(300)
 

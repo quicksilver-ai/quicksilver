@@ -10,7 +10,7 @@ const build_opts = @import("build_options");
 
 // ── Versioned C ABI Metadata ─────────────────────────────────────────────────
 
-pub const QUICKSILVER_ABI_VERSION: u32 = 1;
+pub const QUICKSILVER_ABI_VERSION: u32 = 2;
 pub const QUICKSILVER_VERSION_STRING: [:0]const u8 = "0.1.0";
 
 export fn qs_abi_version() callconv(.c) u32 {
@@ -51,12 +51,17 @@ export fn qs_backend_name(kind_u: u8) callconv(.c) ?[*:0]const u8 {
     return qs.BackendRegistry.cBackendName(kind_u);
 }
 
-export fn qs_ext_shutdown() callconv(.c) void {
-    ext.shutdownGlobalRegistry();
+export fn qs_ext_shutdown() callconv(.c) c_int {
+    // mlx goes down first so no stream pin survives into registry deinit; on Busy mlx stays down
+    // and the registry stays frozen, so the caller may retry.
     mlx.shutdown();
+    ext.shutdownGlobalRegistry() catch return -1;
+    return 0;
 }
 
 export fn qs_ext_last_error() callconv(.c) [*:0]const u8 {
+    const reg_err = ext.lastRegistryError();
+    if (reg_err.len > 0) return reg_err.ptr;
     const s = ext.lastError();
     if (s.len == 0) return "";
     return @ptrCast(s.ptr);
@@ -132,9 +137,9 @@ export fn qs_ext_register_op(desc: ?*const ext.QsOpDesc) callconv(.c) c_int {
     return 0;
 }
 
-export fn qs_ext_unregister_op(name: ?[*:0]const u8) callconv(.c) c_int {
-    const nm = name orelse return -1;
-    return if (ext.globalRegistry().unregisterOp(std.mem.span(nm))) 0 else -1;
+export fn qs_ext_freeze() callconv(.c) c_int {
+    ext.globalRegistry().freeze() catch return -1;
+    return 0;
 }
 
 export fn qs_ext_has_op(name: ?[*:0]const u8) callconv(.c) bool {
@@ -149,11 +154,13 @@ export fn qs_ext_invoke_op(name: ?[*:0]const u8, ctx: ?*ext.QsOpContext) callcon
     return 0;
 }
 
-export fn qs_ext_list_ops(out_names: ?[*][*:0]const u8, max_names: usize) callconv(.c) usize {
-    if (out_names == null or max_names == 0) {
-        return ext.globalRegistry().opCount();
-    }
-    return ext.globalRegistry().listOpNames(out_names.?[0..max_names]);
+export fn qs_ext_list_ops(out_buf: ?[*]u8, buf_cap: usize, out_count: ?*usize) callconv(.c) usize {
+    const reg = ext.globalRegistry();
+    const buf: []u8 = if (out_buf == null or buf_cap == 0) &.{} else out_buf.?[0..buf_cap];
+    return reg.listOpNames(buf, out_count) catch {
+        if (out_count) |cnt| cnt.* = 0;
+        return 0;
+    };
 }
 
 export fn qs_ext_op_count() callconv(.c) usize {
@@ -208,21 +215,30 @@ export fn qs_ext_load_plugin_for_endpoint(
     return 0;
 }
 
-export fn qs_ext_load_plugins_dir(dir_path: ?[*:0]const u8) callconv(.c) usize {
-    const dp = dir_path orelse return 0;
-    return ext.globalRegistry().loadPluginsFromDir(std.mem.span(dp));
+export fn qs_ext_load_plugins_dir(dir_path: ?[*:0]const u8, out_loaded: ?*usize) callconv(.c) c_int {
+    const dp = dir_path orelse {
+        if (out_loaded) |cnt| cnt.* = 0;
+        return -1;
+    };
+    const n = ext.globalRegistry().loadPluginsFromDir(std.mem.span(dp)) catch {
+        if (out_loaded) |cnt| cnt.* = 0;
+        return -1;
+    };
+    if (out_loaded) |cnt| cnt.* = n;
+    return 0;
 }
 
-export fn qs_ext_load_plugins_env() callconv(.c) usize {
-    return ext.globalRegistry().loadFromEnv();
+export fn qs_ext_load_plugins_env(out_loaded: ?*usize) callconv(.c) c_int {
+    const n = ext.globalRegistry().loadFromEnv() catch {
+        if (out_loaded) |cnt| cnt.* = 0;
+        return -1;
+    };
+    if (out_loaded) |cnt| cnt.* = n;
+    return 0;
 }
 
 export fn qs_ext_plugin_count() callconv(.c) usize {
     return ext.globalRegistry().pluginCount();
-}
-
-export fn qs_ext_unload_plugins() callconv(.c) void {
-    ext.globalRegistry().unloadAll();
 }
 
 // ── Optional Drop-In `mlx-c` C ABI Exports (`-Dexport-mlx-abi=true`) ─────────
