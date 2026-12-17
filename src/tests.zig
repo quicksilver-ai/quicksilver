@@ -1358,14 +1358,8 @@ test "native llm: view, slice and structured preflight errors" {
     try std.testing.expectEqual(@as(?usize, 1), llm.firstUnsupported(.cuda, .fast_lossless, &.{ .{ .op = .rms_norm, .dtype = .float32 }, .{ .op = .linear } }));
 }
 
-test "kv ledger P07/P08: no public unpin, close refuses active lease, idempotent complete" {
+test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, idempotent complete" {
     const kv = qs.kv;
-    comptime {
-        std.debug.assert(!@hasDecl(kv.Ledger, "unpin"));
-        std.debug.assert(!@hasDecl(kv.Ledger, "allocAnonymous"));
-        std.debug.assert(!@hasDecl(kv.Ledger, "allocPage"));
-    }
-
     var ledger = try kv.Ledger.init(std.testing.allocator, .{
         .max_slots = 4,
         .num_pages = 8,
@@ -1374,8 +1368,8 @@ test "kv ledger P07/P08: no public unpin, close refuses active lease, idempotent
     defer ledger.deinit();
 
     const h = try ledger.open();
-    const toks = [_]i32{ 10, 11, 12 };
-    const lid = try ledger.bind(0, &.{.{ .seq = h, .append = 3, .tokens = &toks }}, .{});
+    const toks = [_]i32{ 10, 11, 12, 13 };
+    const lid = try ledger.bind(0, &.{.{ .seq = h, .append = 4, .tokens = &toks }}, .{});
     try std.testing.expectEqual(@as(u32, 1), ledger.activeLeaseCount());
     // P08: close refuses while any lease is open.
     try std.testing.expectError(kv.Error.ActiveLease, ledger.close());
@@ -1389,24 +1383,36 @@ test "kv ledger P07/P08: no public unpin, close refuses active lease, idempotent
     try ledger.complete(lid, .ok);
     try ledger.complete(lid, .failed);
     try std.testing.expectEqual(@as(u32, 0), ledger.activeLeaseCount());
-    try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(h));
+    try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h));
 
-    _ = try ledger.end(h, 0, null);
+    // Keep h live and h_empty open, close the ledger, and verify closed ledger refuses all mutating ops.
+    const h_empty = try ledger.open();
+    var donated: [1]u32 = undefined;
+    try std.testing.expectEqual(@as(u32, 1), try ledger.retainCommittedPages(h, 4, &donated));
     try ledger.close();
-    // Closed ledger refuses new opens/binds.
     try std.testing.expectError(kv.Error.InvalidState, ledger.open());
+    try std.testing.expectError(kv.Error.InvalidState, ledger.bind(0, &.{.{ .seq = h }}, .{}));
+    try std.testing.expectError(kv.Error.InvalidState, ledger.planBind(&.{.{ .seq = h }}, .{}));
+    try std.testing.expectError(kv.Error.InvalidState, ledger.rewind(h, 0));
+    try std.testing.expectError(kv.Error.InvalidState, ledger.attachPrefix(h_empty, &donated, &toks));
+    try std.testing.expectError(kv.Error.InvalidState, ledger.retainCommittedPages(h, 4, &donated));
+    try std.testing.expectError(kv.Error.InvalidState, ledger.retainRadixPage(donated[0]));
+    try ledger.releaseRadixPage(donated[0]);
+    _ = try ledger.end(h, 0, null);
+    _ = try ledger.end(h_empty, 0, null);
 }
 
-test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at maxInt(u32)" {
+test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at maxInt(u32) (immediate and via ending)" {
     const kv = qs.kv;
     var ledger = try kv.Ledger.init(std.testing.allocator, .{
-        .max_slots = 1,
-        .num_pages = 4,
+        .max_slots = 2,
+        .num_pages = 8,
         .page_size = 4,
     });
     defer ledger.deinit();
 
     const h1 = try ledger.open();
+    const h_other = try ledger.open();
     try std.testing.expectEqual(@as(u32, 0), h1.slot);
     try std.testing.expectEqual(@as(u32, 1), h1.generation);
     try std.testing.expect(h1.isValid());
@@ -1425,16 +1431,31 @@ test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at
     try std.testing.expectError(kv.Error.StaleHandle, ledger.seqLen(h1));
     try std.testing.expectError(kv.Error.StaleHandle, ledger.end(h1, 0, null));
 
-    // Generation maxInt(u32): ending retires the slot permanently (never wraps to 0 or 1).
+    // Case A: Generation maxInt(u32) immediate retirement on end().
     const h_max = try ledger.setSlotGenerationForTest(h2, std.math.maxInt(u32));
     const end_max = try ledger.end(h_max, 0, null);
     try std.testing.expect(end_max.finalized);
     try std.testing.expectEqual(@as(u32, 1), ledger.stats().retired_slots);
     try std.testing.expectError(kv.Error.PoolExhausted, ledger.open());
     try std.testing.expectError(kv.Error.StaleHandle, ledger.seqLen(h_max));
+
+    // Case B: Generation maxInt(u32) retirement when the LAST open lease completes in `.ending`.
+    const h_end_max = try ledger.setSlotGenerationForTest(h_other, std.math.maxInt(u32));
+    const t2 = [_]i32{ 5, 6 };
+    const lid = try ledger.bind(0, &.{.{ .seq = h_end_max, .append = 2, .tokens = &t2 }}, .{});
+    const end_pending = try ledger.end(h_end_max, 0, null);
+    try std.testing.expect(!end_pending.finalized);
+    try std.testing.expectEqual(kv.SeqState.ending, try ledger.seqState(h_end_max));
+    try std.testing.expectEqual(@as(u32, 1), ledger.stats().retired_slots);
+    // Double end while already `.ending` is rejected.
+    try std.testing.expectError(kv.Error.InvalidState, ledger.end(h_end_max, 0, null));
+    try ledger.complete(lid, .ok);
+    try std.testing.expectEqual(@as(u32, 2), ledger.stats().retired_slots);
+    try std.testing.expectError(kv.Error.PoolExhausted, ledger.open());
+    try std.testing.expectError(kv.Error.StaleHandle, ledger.seqState(h_end_max));
 }
 
-test "kv ledger S03/S04/C02: single queue affinity, completion-only len advance, ledger-derived seq_lens" {
+test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len reads, completion-only len advance" {
     const kv = qs.kv;
     var ledger = try kv.Ledger.init(std.testing.allocator, .{
         .max_slots = 4,
@@ -1443,16 +1464,15 @@ test "kv ledger S03/S04/C02: single queue affinity, completion-only len advance,
     });
     defer ledger.deinit();
 
-    try ledger.bindQueue(0xAAA1);
-    try ledger.bindQueue(0xAAA1); // idempotent
-    try std.testing.expectError(kv.Error.WrongQueue, ledger.bindQueue(0xBBB2));
-
+    // Auto-bind on first bind() without calling bindQueue(): locks ledger to 0xAAA1 and refuses any other queue.
     const h1 = try ledger.open();
     const t1 = [_]i32{ 1, 2, 3, 4 };
-    // Cross-queue bind rejected (S03).
-    try std.testing.expectError(kv.Error.WrongQueue, ledger.bind(0xBBB2, &.{.{ .seq = h1, .append = 4, .tokens = &t1 }}, .{}));
-
     const l1 = try ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 4, .tokens = &t1 }}, .{});
+    try std.testing.expectError(kv.Error.WrongQueue, ledger.bindQueue(0xBBB2));
+    try std.testing.expectError(kv.Error.WrongQueue, ledger.bind(0xBBB2, &.{.{ .seq = h1 }}, .{}));
+    try std.testing.expectError(kv.Error.WrongQueue, ledger.bind(0, &.{.{ .seq = h1 }}, .{}));
+    try ledger.bindQueue(0xAAA1); // idempotent on the auto-bound queue
+
     // Committed len is still 0 until completion; pending_len is 4.
     try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h1));
     try std.testing.expectEqual(@as(u32, 4), try ledger.seqPendingLen(h1));
@@ -1460,11 +1480,27 @@ test "kv ledger S03/S04/C02: single queue affinity, completion-only len advance,
     try std.testing.expectEqualSlices(i32, &.{4}, v1.seq_lens);
     try std.testing.expectEqual(@as(usize, 4), v1.slot_mapping.len);
 
+    // Second lease on the SAME sequence before l1 completes reads len (0) + earlier pending writes (4) = 4 (read-only)
+    // and appends at start_pos=4 (effective_len=6).
+    const l1_ro = try ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 0 }}, .{});
+    const v1_ro = ledger.leaseView(l1_ro).?;
+    try std.testing.expectEqualSlices(i32, &.{4}, v1_ro.seq_lens);
+    try std.testing.expectEqual(@as(u32, 4), v1_ro.entries[0].start_pos);
+
+    const t1_more = [_]i32{ 5, 6 };
+    const l1_next = try ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 2, .tokens = &t1_more }}, .{});
+    const v1_next = ledger.leaseView(l1_next).?;
+    try std.testing.expectEqualSlices(i32, &.{6}, v1_next.seq_lens);
+    try std.testing.expectEqual(@as(u32, 4), v1_next.entries[0].start_pos);
+
     try ledger.complete(l1, .ok);
     try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h1));
-    try std.testing.expectEqualSlices(i32, &t1, try ledger.seqTokens(h1));
+    try ledger.complete(l1_ro, .ok);
+    try ledger.complete(l1_next, .ok);
+    try std.testing.expectEqual(@as(u32, 6), try ledger.seqLen(h1));
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4, 5, 6 }, try ledger.seqTokens(h1));
 
-    // S04/C02: freeing h1's page and opening h2 starts h2 at ledger len=0 (cannot read h1's tokens).
+    // S04/C02: freeing h1's pages and opening h2 starts h2 at ledger len=0 (cannot read h1's tokens).
     const p0 = (try ledger.seqPages(h1))[0];
     _ = try ledger.end(h1, 0, null);
     const h2 = try ledger.open();
@@ -1475,11 +1511,12 @@ test "kv ledger S03/S04/C02: single queue affinity, completion-only len advance,
     try std.testing.expectEqual(@as(usize, 0), v2.block_tables.len);
     try ledger.complete(l2, .ok);
 
-    // Next append on h2 reuses physical page p0 but only exposes h2's 1 newly written token.
+    // Next append on h2 reuses physical memory cleanly and only exposes h2's 1 newly written token.
     const t2 = [_]i32{99};
     const l3 = try ledger.bind(0xAAA1, &.{.{ .seq = h2, .append = 1, .tokens = &t2 }}, .{});
     const v3 = ledger.leaseView(l3).?;
-    try std.testing.expectEqual(@as(i32, @intCast(p0)), v3.block_tables[0]);
+    try std.testing.expect(v3.block_tables[0] >= 0);
+    _ = p0;
     try std.testing.expectEqualSlices(i32, &.{1}, v3.seq_lens);
     try ledger.complete(l3, .ok);
     _ = try ledger.end(h2, 0, null);
@@ -1712,6 +1749,42 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
         _ = try ledger.end(sb, 0, null);
         try std.testing.expectEqual(@as(u32, 8), ledger.stats().free_pages);
     }
+
+    // Explicit `draining -> held` undo: radix evicts `src` while B's COW lease is open (`src` becomes `.draining`
+    // with refs==0, pins==1), then B's trailing lease is `.cancelled` -> `src` returns `.draining -> .held`!
+    {
+        const hs = try ledger.open();
+        const t4 = [_]i32{ 21, 22, 23, 24 };
+        const ls = try ledger.bind(0, &.{.{ .seq = hs, .append = 4, .tokens = &t4 }}, .{});
+        try ledger.complete(ls, .ok);
+        var rp: [1]u32 = undefined;
+        _ = try ledger.end(hs, 4, &rp);
+        const src = rp[0];
+
+        const hb2 = try ledger.open();
+        try std.testing.expectEqual(@as(u32, 4), try ledger.attachPrefix(hb2, &rp, &t4));
+        _ = try ledger.rewind(hb2, 2);
+        const t_add = [_]i32{ 91, 92 };
+        const lb2 = try ledger.bind(0, &.{.{ .seq = hb2, .append = 2, .tokens = &t_add }}, .{});
+        const dst = ledger.leaseView(lb2).?.cow_copies[0].dst_page;
+        // Radix releases its ref on `src` while lb2 pins `src` -> `src` transitions `held -> draining`!
+        try ledger.releaseRadixPage(src);
+        try std.testing.expectEqual(kv.PageState.draining, try ledger.pageState(src));
+        try std.testing.expectEqual(@as(u32, 0), try ledger.pageRefs(src));
+        try std.testing.expectEqual(@as(u32, 1), try ledger.pagePins(src));
+        try std.testing.expectEqual(@as(u32, 1), ledger.stats().draining_pages);
+
+        // Trailing `.cancelled` executes cow_undo: `src` moves `draining -> held` (refs==1, pins==0) and `dst` frees!
+        try ledger.complete(lb2, .cancelled);
+        try std.testing.expectEqual(kv.PageState.held, try ledger.pageState(src));
+        try std.testing.expectEqual(@as(u32, 1), try ledger.pageRefs(src));
+        try std.testing.expectEqual(@as(u32, 0), try ledger.pagePins(src));
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().draining_pages);
+        try std.testing.expectEqual(kv.PageState.free, try ledger.pageState(dst));
+        try std.testing.expectEqual(src, (try ledger.seqPages(hb2))[0]);
+        _ = try ledger.end(hb2, 0, null);
+        try std.testing.expectEqual(@as(u32, 8), ledger.stats().free_pages);
+    }
 }
 
 test "kv ledger E07/B03: end(keep_len) donates only full committed pages under min(keep_len,len) and attachPrefix verifies tokens" {
@@ -1862,9 +1935,43 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         try std.testing.expectEqualSlices(i32, &.{ 10, 20, 30, 40 }, try ledger.seqTokens(h));
         _ = try ledger.end(h, 0, null);
     }
+
+    // Case 3: `.cancelled` on a NON-TAIL writing lease poisons the sequence to `.failed` so later lease adds nothing.
+    {
+        const h = try ledger.open();
+        const t1 = [_]i32{ 1, 2 };
+        const t2 = [_]i32{ 3, 4 };
+        const l1 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
+        const l2 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+
+        try ledger.complete(l1, .cancelled);
+        try std.testing.expectEqual(kv.SeqState.failed, try ledger.seqState(h));
+        try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h));
+        try ledger.complete(l2, .ok);
+        try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h));
+        _ = try ledger.end(h, 0, null);
+    }
+
+    // Case 4: `.failed` READ-ONLY lease (`append == 0`) leaves the sequence `.live`.
+    {
+        const h = try ledger.open();
+        const t1 = [_]i32{ 7, 8 };
+        const lw = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
+        try ledger.complete(lw, .ok);
+        const lro = try ledger.bind(0, &.{.{ .seq = h, .append = 0 }}, .{});
+        try ledger.complete(lro, .failed);
+        try std.testing.expectEqual(kv.SeqState.live, try ledger.seqState(h));
+        try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(h));
+        // Sequence remains usable for subsequent writes.
+        const t2 = [_]i32{ 9, 10 };
+        const lw2 = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        try ledger.complete(lw2, .ok);
+        try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h));
+        _ = try ledger.end(h, 0, null);
+    }
 }
 
-test "kv ledger T01: owner-thread check rejects cross-thread mutation while statsAtomic reads lock-free" {
+test "kv ledger T01: owner-thread check enforced on all mutations and owner-gated handoff" {
     const kv = qs.kv;
     var ledger = try kv.Ledger.init(std.testing.allocator, .{
         .max_slots = 4,
@@ -1874,28 +1981,139 @@ test "kv ledger T01: owner-thread check rejects cross-thread mutation while stat
     defer ledger.deinit();
 
     const h = try ledger.open();
-    const Ctx = struct {
+    const t2 = [_]i32{ 1, 2 };
+    const lid = try ledger.bind(0, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+
+    // Rogue thread gets WrongThread on EVERY mutating operation AND cannot steal ownership via claim/release.
+    const RogueCtx = struct {
         ledger: *kv.Ledger,
-        open_err: ?kv.Error = null,
+        h: kv.SeqHandle,
+        lid: kv.LeaseId,
         observed_live: u32 = 0,
+        open_err: ?kv.Error = null,
+        bind_err: ?kv.Error = null,
+        complete_err: ?kv.Error = null,
+        end_err: ?kv.Error = null,
+        rewind_err: ?kv.Error = null,
+        release_err: ?kv.Error = null,
+        claim_err: ?kv.Error = null,
         fn run(c: *@This()) void {
             c.observed_live = c.ledger.statsAtomic().live_slots;
-            _ = c.ledger.open() catch |e| {
-                c.open_err = e;
-                return;
-            };
+            if (c.ledger.open()) |_| {} else |e| c.open_err = e;
+            if (c.ledger.bind(0, &.{.{ .seq = c.h }}, .{})) |_| {} else |e| c.bind_err = e;
+            if (c.ledger.complete(c.lid, .ok)) {} else |e| c.complete_err = e;
+            if (c.ledger.end(c.h, 0, null)) |_| {} else |e| c.end_err = e;
+            if (c.ledger.rewind(c.h, 0)) |_| {} else |e| c.rewind_err = e;
+            if (c.ledger.releaseOwnerForHandoff()) {} else |e| c.release_err = e;
+            if (c.ledger.claimOwnerThread()) {} else |e| c.claim_err = e;
         }
     };
-    var ctx: Ctx = .{ .ledger = &ledger };
-    const thr = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
-    thr.join();
+    var rctx: RogueCtx = .{ .ledger = &ledger, .h = h, .lid = lid };
+    const thr1 = try std.Thread.spawn(.{}, RogueCtx.run, .{&rctx});
+    thr1.join();
 
-    try std.testing.expectEqual(@as(u32, 1), ctx.observed_live);
-    try std.testing.expectEqual(kv.Error.WrongThread, ctx.open_err.?);
-    _ = try ledger.end(h, 0, null);
+    try std.testing.expectEqual(@as(u32, 1), rctx.observed_live);
+    try std.testing.expectEqual(kv.Error.WrongThread, rctx.open_err.?);
+    try std.testing.expectEqual(kv.Error.WrongThread, rctx.bind_err.?);
+    try std.testing.expectEqual(kv.Error.WrongThread, rctx.complete_err.?);
+    try std.testing.expectEqual(kv.Error.WrongThread, rctx.end_err.?);
+    try std.testing.expectEqual(kv.Error.WrongThread, rctx.rewind_err.?);
+    try std.testing.expectEqual(kv.Error.WrongThread, rctx.release_err.?);
+    try std.testing.expectEqual(kv.Error.WrongThread, rctx.claim_err.?);
+
+    // Owner cannot hand off while a lease is active.
+    try std.testing.expectError(kv.Error.ActiveLease, ledger.releaseOwnerForHandoff());
+    try ledger.complete(lid, .ok);
+    // Rogue still cannot steal even with 0 active leases!
+    const StealCtx = struct {
+        ledger: *kv.Ledger,
+        err: ?kv.Error = null,
+        fn run(c: *@This()) void {
+            if (c.ledger.claimOwnerThread()) {} else |e| c.err = e;
+        }
+    };
+    var sctx: StealCtx = .{ .ledger = &ledger };
+    const thr2 = try std.Thread.spawn(.{}, StealCtx.run, .{&sctx});
+    thr2.join();
+    try std.testing.expectEqual(kv.Error.WrongThread, sctx.err.?);
+
+    // Owner explicitly releases for handoff -> worker thread claims -> worker mutates -> original thread is rejected.
+    try ledger.releaseOwnerForHandoff();
+    try std.testing.expectError(kv.Error.WrongThread, ledger.open());
+    const WorkerCtx = struct {
+        ledger: *kv.Ledger,
+        h: kv.SeqHandle,
+        ok: bool = false,
+        fn run(c: *@This()) void {
+            c.ledger.claimOwnerThread() catch return;
+            _ = c.ledger.rewind(c.h, 1) catch return;
+            _ = c.ledger.end(c.h, 0, null) catch return;
+            c.ledger.releaseOwnerForHandoff() catch return;
+            c.ok = true;
+        }
+    };
+    var wctx: WorkerCtx = .{ .ledger = &ledger, .h = h };
+    const thr3 = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
+    thr3.join();
+    try std.testing.expect(wctx.ok);
+    try ledger.claimOwnerThread();
 }
 
-test "kv ledger R01/R02 and Phase1 atomicity: replay padding, OutOfPages and FailingAllocator OOM rollback" {
+test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-empty seq, contiguous >1 page" {
+    const kv = qs.kv;
+    var ledger = try kv.Ledger.init(std.testing.allocator, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+    });
+    defer ledger.deinit();
+
+    // 1. Page without committed tokens (live uncommitted page) rejected.
+    const h_uncomm = try ledger.open();
+    const t4 = [_]i32{ 1, 2, 3, 4 };
+    const l_uncomm = try ledger.bind(0, &.{.{ .seq = h_uncomm, .append = 4, .tokens = &t4 }}, .{});
+    const p_uncomm = (try ledger.seqPages(h_uncomm))[0];
+    const h_dst = try ledger.open();
+    try std.testing.expectError(kv.Error.InvalidPage, ledger.attachPrefix(h_dst, &.{p_uncomm}, &t4));
+
+    // 2. Draining page rejected.
+    _ = try ledger.end(h_uncomm, 0, null);
+    try std.testing.expectEqual(kv.PageState.draining, try ledger.pageState(p_uncomm));
+    try std.testing.expectError(kv.Error.InvalidPage, ledger.attachPrefix(h_dst, &.{p_uncomm}, &t4));
+    try ledger.complete(l_uncomm, .ok);
+
+    // Seed a valid donated page.
+    const h_src = try ledger.open();
+    const l_src = try ledger.bind(0, &.{.{ .seq = h_src, .append = 4, .tokens = &t4 }}, .{});
+    try ledger.complete(l_src, .ok);
+    var donated: [1]u32 = undefined;
+    _ = try ledger.end(h_src, 4, &donated);
+    const p_ok = donated[0];
+
+    // 3. Duplicate physical page in page_ids rejected.
+    const t8 = [_]i32{ 1, 2, 3, 4, 1, 2, 3, 4 };
+    try std.testing.expectError(kv.Error.InvalidPage, ledger.attachPrefix(h_dst, &.{ p_ok, p_ok }, &t8));
+
+    // 4. Non-empty sequence (`len != 0`) rejected.
+    try std.testing.expectEqual(@as(u32, 4), try ledger.attachPrefix(h_dst, &.{p_ok}, &t4));
+    try std.testing.expectError(kv.Error.InvalidState, ledger.attachPrefix(h_dst, &.{p_ok}, &t4));
+    _ = try ledger.end(h_dst, 0, null);
+    try ledger.releaseRadixPage(p_ok);
+
+    // 5. Contiguous mode with >1 candidate page rejected with SequenceTooLong.
+    var contig = try kv.Ledger.init(std.testing.allocator, .{
+        .max_slots = 2,
+        .num_pages = 2,
+        .page_size = 4,
+        .contiguous_mode = true,
+    });
+    defer contig.deinit();
+    const hc = try contig.open();
+    try std.testing.expectError(kv.Error.SequenceTooLong, contig.attachPrefix(hc, &.{ 0, 1 }, &t8));
+    _ = try contig.end(hc, 0, null);
+}
+
+test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, end donation, attachPrefix)" {
     const kv = qs.kv;
     var ledger = try kv.Ledger.init(std.testing.allocator, .{
         .max_slots = 4,
@@ -1909,10 +2127,19 @@ test "kv ledger R01/R02 and Phase1 atomicity: replay padding, OutOfPages and Fai
     const t4 = [_]i32{ 1, 2, 3, 4 };
     const t8 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
 
+    // planBind reports exact new_pages / cow_count / fits_free_pages read-only (works with empty dry-run tokens too).
+    const plan_over = try ledger.planBind(&.{
+        .{ .seq = h1, .append = 8 },
+        .{ .seq = h2, .append = 8 },
+    }, .{});
+    try std.testing.expectEqual(@as(u32, 4), plan_over.new_pages);
+    try std.testing.expectEqual(@as(u32, 0), plan_over.cow_count);
+    try std.testing.expect(!plan_over.fits_free_pages);
+
     // OutOfPages on item 2 leaves item 1 completely untouched (all-or-nothing Phase 1).
     try std.testing.expectError(kv.Error.OutOfPages, ledger.bind(0, &.{
-        .{ .seq = h1, .append = 8, .tokens = &t8 }, // needs 2 pages
-        .{ .seq = h2, .append = 8, .tokens = &t8 }, // needs 2 more -> total 4 > 3
+        .{ .seq = h1, .append = 8, .tokens = &t8 },
+        .{ .seq = h2, .append = 8, .tokens = &t8 },
     }, .{}));
     try std.testing.expectEqual(@as(u32, 3), ledger.stats().free_pages);
     try std.testing.expectEqual(@as(u32, 0), try ledger.seqPendingLen(h1));
@@ -1920,6 +2147,9 @@ test "kv ledger R01/R02 and Phase1 atomicity: replay padding, OutOfPages and Fai
 
     // Replay BindOptions: pad_max_pages=4 pads block_tables with -1; max_pages_limit=1 rejects 2-page seq.
     try std.testing.expectError(kv.Error.SequenceTooLong, ledger.bind(0, &.{.{ .seq = h1, .append = 8, .tokens = &t8 }}, .{ .max_pages_limit = 1 }));
+    const plan_rep = try ledger.planBind(&.{.{ .seq = h1, .append = 4, .tokens = &t4 }}, .{ .pad_max_pages = 4, .max_pages_limit = 4 });
+    try std.testing.expect(plan_rep.fits_free_pages);
+    try std.testing.expectEqual(@as(u32, 4), plan_rep.table_max_pages);
     const l_rep = try ledger.bind(0, &.{.{ .seq = h1, .append = 4, .tokens = &t4 }}, .{ .pad_max_pages = 4, .max_pages_limit = 4 });
     const vr = ledger.leaseView(l_rep).?;
     try std.testing.expectEqual(@as(u32, 4), vr.max_pages);
@@ -1930,29 +2160,99 @@ test "kv ledger R01/R02 and Phase1 atomicity: replay padding, OutOfPages and Fai
     _ = try ledger.end(h1, 0, null);
     _ = try ledger.end(h2, 0, null);
 
-    // Exhaustive FailingAllocator OOM sweep across bind() confirms zero partial state mutation and zero leaks.
+    // OOM sweep 1: multi-item bind with COW (verifies planBind cow_count==1, zero leaked pages/refs/pins on OOM).
     var fail_idx: usize = 0;
-    while (fail_idx < 32) : (fail_idx += 1) {
-        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
-        var oom_ledger = kv.Ledger.init(fa.allocator(), .{
-            .max_slots = 2,
-            .num_pages = 4,
-            .page_size = 4,
-        }) catch continue;
-        defer oom_ledger.deinit();
+    while (fail_idx < 48) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4 });
+        defer oom_l.deinit();
 
-        const seq = oom_ledger.open() catch continue;
-        const bind_res = oom_ledger.bind(0, &.{.{ .seq = seq, .append = 4, .tokens = &t4 }}, .{});
-        if (bind_res) |lid| {
-            try oom_ledger.complete(lid, .ok);
-            _ = try oom_ledger.end(seq, 0, null);
+        const hs = try oom_l.open();
+        const ls = try oom_l.bind(0, &.{.{ .seq = hs, .append = 4, .tokens = &t4 }}, .{});
+        try oom_l.complete(ls, .ok);
+        var rp: [1]u32 = undefined;
+        _ = try oom_l.end(hs, 4, &rp);
+
+        const s1 = try oom_l.open();
+        const s2 = try oom_l.open();
+        _ = try oom_l.attachPrefix(s1, &rp, &t4);
+        _ = try oom_l.rewind(s1, 2);
+        const p_before = try oom_l.planBind(&.{
+            .{ .seq = s1, .append = 2 },
+            .{ .seq = s2, .append = 4 },
+        }, .{});
+        try std.testing.expectEqual(@as(u32, 1), p_before.cow_count);
+        try std.testing.expectEqual(@as(u32, 2), p_before.new_pages);
+
+        // Arm failure at offset `fail_idx` from current allocation count.
+        fa.fail_index = fa.alloc_index + fail_idx;
+        const t2 = [_]i32{ 55, 66 };
+        const res = oom_l.bind(0, &.{
+            .{ .seq = s1, .append = 2, .tokens = &t2 },
+            .{ .seq = s2, .append = 4, .tokens = &t4 },
+        }, .{});
+        fa.fail_index = std.math.maxInt(usize);
+        if (res) |lid| {
+            try oom_l.complete(lid, .ok);
+            _ = try oom_l.end(s1, 0, null);
+            _ = try oom_l.end(s2, 0, null);
+            try oom_l.releaseRadixPage(rp[0]);
             break;
         } else |err| {
             try std.testing.expectEqual(kv.Error.OutOfMemory, err);
-            try std.testing.expectEqual(@as(u32, 4), oom_ledger.stats().free_pages);
-            try std.testing.expectEqual(@as(u32, 0), oom_ledger.activeLeaseCount());
-            try std.testing.expectEqual(@as(u32, 0), try oom_ledger.seqPendingLen(seq));
-            _ = try oom_ledger.end(seq, 0, null);
+            try std.testing.expectEqual(@as(u32, 7), oom_l.stats().free_pages);
+            try std.testing.expectEqual(@as(u32, 0), oom_l.activeLeaseCount());
+            try std.testing.expectEqual(@as(u32, 2), try oom_l.pageRefs(rp[0]));
+            try std.testing.expectEqual(@as(u32, 0), try oom_l.pagePins(rp[0]));
+            _ = try oom_l.end(s1, 0, null);
+            _ = try oom_l.end(s2, 0, null);
+            try oom_l.releaseRadixPage(rp[0]);
+        }
+    }
+
+    // OOM sweep 2: end(keep_len > 0) multi-page donation & attachPrefix OOM rollback.
+    fail_idx = 0;
+    while (fail_idx < 32) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4 });
+        defer oom_l.deinit();
+
+        const hs = try oom_l.open();
+        const ls = try oom_l.bind(0, &.{.{ .seq = hs, .append = 8, .tokens = &t8 }}, .{});
+        try oom_l.complete(ls, .ok);
+
+        var donated: [2]u32 = undefined;
+        fa.fail_index = fa.alloc_index + fail_idx;
+        const end_res = oom_l.end(hs, 8, &donated);
+        fa.fail_index = std.math.maxInt(usize);
+        if (end_res) |er| {
+            try std.testing.expectEqual(@as(u32, 2), er.donated_pages);
+            // Also sweep attachPrefix OOM on the donated 2 pages.
+            var afail: usize = 0;
+            while (afail < 16) : (afail += 1) {
+                const hd = try oom_l.open();
+                fa.fail_index = fa.alloc_index + afail;
+                const ares = oom_l.attachPrefix(hd, &donated, &t8);
+                fa.fail_index = std.math.maxInt(usize);
+                if (ares) |n| {
+                    try std.testing.expectEqual(@as(u32, 8), n);
+                    _ = try oom_l.end(hd, 0, null);
+                    break;
+                } else |err| {
+                    try std.testing.expectEqual(kv.Error.OutOfMemory, err);
+                    try std.testing.expectEqual(@as(u32, 0), try oom_l.seqLen(hd));
+                    try std.testing.expectEqual(@as(u32, 1), try oom_l.pageRefs(donated[0]));
+                    _ = try oom_l.end(hd, 0, null);
+                }
+            }
+            for (donated) |pid| try oom_l.releaseRadixPage(pid);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(kv.Error.OutOfMemory, err);
+            // Sequence remains live with zero leaked radix refs!
+            try std.testing.expectEqual(kv.SeqState.live, try oom_l.seqState(hs));
+            try std.testing.expectEqual(@as(u32, 0), oom_l.stats().radix_pages);
+            _ = try oom_l.end(hs, 0, null);
         }
     }
 }

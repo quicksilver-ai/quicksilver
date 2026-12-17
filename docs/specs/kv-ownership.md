@@ -30,9 +30,9 @@ A GPU dispatch binds KV-cache memory **only** through a lease constructed by the
 | Transition | Trigger & Rule |
 |---|---|
 | `free -> live` | `open()` at admission (`len = 0`, `pending_len = 0`, `generation >= 1`). |
-| `live -> live` | `bind()` appends a pending lease in bind order; in-order `.ok` `complete()` advances `len += append` and commits tokens; `rewind(h, to)` shrinks (`to <= len`, requires 0 open leases); `attachPrefix(h, pages, tokens)` attaches token-verified committed pages (`len == 0`, requires 0 open leases). |
-| `live -> failed` | Any writing lease (`append > 0`) completes with `.failed` (or is cancelled out-of-order while a later lease is bound behind it). Subsequent leases on this sequence add nothing to `len`, and new `bind` calls are refused. |
-| `live, failed -> ending` | `end(h, keep_len, out_donated_pages)`. Immediately blocks new binds and drops sequence page refs (pinned pages enter `.draining`). `keep_len > 0` is accepted only when `.live` with 0 open leases and donates full pages under `min(keep_len, len)`. |
+| `live -> live` | `bind()` appends a pending lease in bind order; in-order `.ok` `complete()` advances `len += append` and commits tokens; trailing unsubmitted `.cancelled` rolls back tail pages, restores any `cow_undo` (`src_page` `draining -> held` if `refs` was 0), and resets `pending_len = start_pos`; read-only (`append == 0`) `.failed` or `.cancelled` leaves `.live` unchanged; `rewind(h, to)` shrinks (`to <= len`, requires 0 open leases); `attachPrefix(h, pages, tokens)` attaches token-verified committed pages (`len == 0`, requires 0 open leases). |
+| `live -> failed` | Any writing lease (`append > 0`) completes with `.failed`, or completes `.cancelled` non-tail (while a later lease is already bound behind it). Subsequent leases on this sequence add nothing to `len`, and new `bind` calls and `end(h, keep_len > 0)` are refused with `InvalidState`. |
+| `live, failed -> ending` | `end(h, keep_len, out_donated_pages)`. Immediately blocks new binds and drops sequence page refs (pinned pages enter `.draining`). `keep_len > 0` requires `.live`, 0 open leases (returns `ActiveLease` if leases are open, `InvalidState` if `.failed`), and donates full pages under `min(keep_len, len)`. Double `end` while `.ending` returns `InvalidState`. |
 | `ending -> free` (or `retired`) | When the sequence's last open lease completes. Increments `generation += 1` and returns the slot to `free_slots`, or transitions to `.retired` if `generation == maxInt(u32)`. |
 
 ### Physical Page (`PageState`)
@@ -40,7 +40,8 @@ A GPU dispatch binds KV-cache memory **only** through a lease constructed by the
 | Transition | Trigger & Rule |
 |---|---|
 | `free -> held` | Page allocated in `bind()` (`refs = 1`, `pins >= 1`). |
-| `held -> draining` | `refs` reaches `0` while `pins > 0` (e.g., sequence `end` or radix eviction while a lease is in flight). Page cannot be allocated while draining. |
+| `held -> draining` | `refs` reaches `0` while `pins > 0` (e.g., sequence `end`, radix eviction, or COW dropping the last non-pinned ref while a lease is in flight). Page cannot be allocated while draining. |
+| `draining -> held` | Trailing unsubmitted `.cancelled` completion executes `cow_undo` while `src_page` is still pinned (`pins > 0`), restoring `src_page.refs` from `0` back to `1` before dropping pins. |
 | `held, draining -> free` | `refs == 0` and `pins == 0`. Clears `committed_tokens` and pushes page back onto `free_pages`. |
 
 Only `bind()` increments `pins` and only `complete(lease_id, outcome)` decrements `pins`. There is no public `unpin(page_id)`.
@@ -48,21 +49,23 @@ Only `bind()` increments `pins` and only `complete(lease_id, outcome)` decrement
 ## 4. Frozen Ledger API (`src/kv/ledger.zig`)
 
 - Lifecycle & Affinity:
-  - `Ledger.init(allocator, LedgerConfig) !Ledger`, `deinit()`, `close() !void` (refuses while `activeLeaseCount() > 0`).
-  - `bindQueue(queue_id: u64) !void` (single GPU queue per ledger; refuses cross-queue binds with `error.WrongQueue`).
-  - `adoptOwnerThread() !void` (transfers owner thread only while 0 leases are active).
+  - `Ledger.init(allocator, LedgerConfig) !Ledger`, `deinit()`, `close() !void` (refuses while `activeLeaseCount() > 0`; closed ledger refuses `open`, `bind`, `rewind`, `attachPrefix`, `retainCommittedPages`, `retainRadixPage`).
+  - `bindQueue(queue_id: u64) !void` (single GPU queue per ledger; the first successful `bind(queue_id, ...)` also binds the ledger to `queue_id` automatically and refuses any different queue afterwards with `error.WrongQueue`).
+  - `releaseOwnerForHandoff() !void` (callable only by the current owner while 0 leases are active) + `claimOwnerThread() !void` (callable only while unowned after handoff; rejects theft with `error.WrongThread`).
 - Sequence & Prefix Operations:
   - `open() !SeqHandle`
   - `rewind(handle, target_len) !RewindResult`
   - `attachPrefix(handle, page_ids, request_tokens) !u32` (verifies every token in each candidate page against ledger `committed_tokens`; stops at first mismatch).
   - `retainCommittedPages(handle, max_tokens, out_pages) !u32`, `retainRadixPage(page_id) !void`, `releaseRadixPage(page_id) !void`
-  - `end(handle, keep_len, out_donated_pages) !EndResult`
+  - `end(handle, keep_len, out_donated_pages) !EndResult` (`keep_len > 0` returns `ActiveLease` while leases are open and `InvalidState` if `.failed`).
 - Lease Execution:
+  - `planBind(items: []const BindItem, opts: BindOptions) !BindPlan` (pure read-only Phase-1 validator returning `{ new_pages, cow_count, total_appends, max_pages, table_max_pages, max_pinned_bound, fits_free_pages }`, shared by `bind` and external planners).
   - `bind(queue_id, items: []const BindItem, opts: BindOptions) !LeaseId` (all-or-nothing Phase 1; supports `pad_max_pages` and `max_pages_limit` for replay).
   - `leaseView(lease_id) ?LeaseView`
-  - `complete(lease_id, outcome: LeaseOutcome) !void` (idempotent per `lease_id`; infallible on active leases because token capacity is reserved during `bind`).
+  - `complete(lease_id, outcome: LeaseOutcome) !void` (`LeaseOutcome = .ok | .failed | .cancelled`; idempotent per `lease_id`; infallible on active leases because token capacity is reserved during `bind`).
 - Inspection & Concurrency:
   - `seqState`, `seqLen`, `seqPendingLen`, `seqOpenLeaseCount`, `seqTokens`, `seqPages`, `pageState`, `pageRefs`, `pageRadixRefs`, `pagePins`, `pageCommittedTokens`, `activeLeaseCount`, `stats()`.
+  - `seqTokens` and `seqPages` return borrowed slices invalidated by any subsequent mutating call (`bind`, `complete`, `rewind`, `attachPrefix`, `end`).
   - `statsAtomic() LedgerStats` (lock-free atomic snapshot safe from any thread).
 
 ## 5. Integration Architecture (Lanes A, B, C)
@@ -74,7 +77,7 @@ Only `bind()` increments `pins` and only `complete(lease_id, outcome)` decrement
   - Contiguous KV is `LedgerConfig.contiguous_mode = true` (one page per sequence, `page_size = capacity`).
   - Raw KV kernels move to private `src/kv/kernels.zig`. `kTensor`, `vTensor`, flat views, `PagedKVCache`, `PagedSequence`, `allocPage`/`freePage`, public `unpin`, and page generations are deleted. `recordCustom` and plugins receive no KV access.
 - **Lane B (Replay & Lean)**:
-  - Captured KV graphs tag the three table tensors with reserved patch IDs and record `(B, S, max_pages)`. `graph.replay` refuses KV graphs; only `pool.replay(step, graph, seqs, patches)` replays them by binding a lease with `pad_max_pages = max_pages` and `max_pages_limit = max_pages`. Arena compaction does not move patch tensors.
+  - Captured KV graphs tag the three table tensors with reserved patch IDs and record `(B, S, max_pages)`. `graph.replay` refuses KV graphs; only `pool.replay(step, graph, seqs, patches)` replays them by binding a lease with `pad_max_pages = max_pages` and `max_pages_limit = max_pages`. Column padding (`max_pages`) is performed by `Ledger.bind`; batch-row padding (`B` padded to the captured shape with inert rows) belongs to `KvPool.replay`. Arena compaction does not move patch tensors.
   - Lean 4 verifies the ledger's page-ref/pin bounds, generation monotonicity/retirement, and in-order `len` advance rules.
 - **Lane C (`quickbatch` ABI v2, `quickengine` vtable v2)**:
   - `SlotPool`, `Scheduler`, and `RadixPrefixCache` borrow the same `*Ledger`.

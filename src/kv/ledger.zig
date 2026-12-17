@@ -107,6 +107,24 @@ pub const BindOptions = struct {
     max_pages_limit: ?u32 = null,
 };
 
+/// Read-only Phase-1 resource plan returned by `Ledger.planBind` (shared by `bind` and external planners).
+pub const BindPlan = struct {
+    /// Total fresh physical pages required (`tail_pages + cow_count`).
+    new_pages: u32,
+    /// Number of copy-on-write page splits required for shared mid-page writes.
+    cow_count: u32,
+    /// Total tokens appended across all items in the batch.
+    total_appends: u32,
+    /// Maximum logical page count across all items in the batch.
+    max_pages: u32,
+    /// Effective `block_tables` column width (`max(max_pages, opts.pad_max_pages)`).
+    table_max_pages: u32,
+    /// Upper bound on distinct pinned pages for this lease.
+    max_pinned_bound: u32,
+    /// True iff `new_pages <= free_pages` right now.
+    fits_free_pages: bool,
+};
+
 pub const CowCopy = struct {
     src_page: u32,
     dst_page: u32,
@@ -269,7 +287,9 @@ fn ceilDiv(a: u32, b: u32) u32 {
 pub const Ledger = struct {
     allocator: Allocator,
     cfg: LedgerConfig,
-    owner_thread: std.Thread.Id,
+    /// Current owner thread (`null` only during an explicit owner-initiated handoff).
+    owner_thread: ?std.Thread.Id,
+    queue_bound: bool = false,
     bound_queue_id: u64 = 0,
     closed: bool = false,
 
@@ -356,25 +376,36 @@ pub const Ledger = struct {
 
     /// Check owner-thread discipline on mutating operations (T01).
     pub fn checkOwnerThread(self: *const Ledger) Error!void {
-        if (self.cfg.enforce_owner_thread and std.Thread.getCurrentId() != self.owner_thread) {
-            return Error.WrongThread;
-        }
+        if (!self.cfg.enforce_owner_thread) return;
+        const owner = self.owner_thread orelse return Error.WrongThread;
+        if (std.Thread.getCurrentId() != owner) return Error.WrongThread;
     }
 
-    /// Transfer ledger ownership to the calling thread (e.g., dedicated engine worker thread).
-    /// Allowed only while zero leases are active.
-    pub fn adoptOwnerThread(self: *Ledger) Error!void {
+    /// Release ownership from the current owner thread so a dedicated worker thread can claim it
+    /// via `claimOwnerThread()`. Callable ONLY by the current owner while zero leases are active.
+    pub fn releaseOwnerForHandoff(self: *Ledger) Error!void {
+        try self.checkOwnerThread();
+        if (self.active_leases.items.len != 0) return Error.ActiveLease;
+        self.owner_thread = null;
+    }
+
+    /// Claim ownership on a target worker thread after the previous owner called
+    /// `releaseOwnerForHandoff()`. Refuses with `WrongThread` if the ledger already has an owner.
+    pub fn claimOwnerThread(self: *Ledger) Error!void {
+        if (self.owner_thread != null) return Error.WrongThread;
         if (self.active_leases.items.len != 0) return Error.ActiveLease;
         self.owner_thread = std.Thread.getCurrentId();
     }
 
     /// Bind this ledger to a single GPU queue (`queue_id != 0`, S11 / review finding 3).
     /// Idempotent for the same `queue_id`; refuses a different queue.
+    /// Note: the first successful `bind(queue_id, ...)` also binds the ledger to `queue_id` automatically.
     pub fn bindQueue(self: *Ledger, queue_id: u64) Error!void {
         try self.checkOwnerThread();
         if (self.closed) return Error.InvalidState;
         if (queue_id == 0) return Error.InvalidArgument;
-        if (self.bound_queue_id != 0 and self.bound_queue_id != queue_id) return Error.WrongQueue;
+        if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
+        self.queue_bound = true;
         self.bound_queue_id = queue_id;
     }
 
@@ -408,36 +439,30 @@ pub const Ledger = struct {
         return .{ .slot = slot_idx, .generation = seq.generation };
     }
 
-    /// Phase-1 all-or-nothing lease bind: validates handles and queue, computes copy-on-write
-    /// decisions, allocates required pages and lease-owned tables, and pins every referenced page.
-    /// Any error leaves the ledger completely unchanged.
-    pub fn bind(
-        self: *Ledger,
-        queue_id: u64,
+    /// Pure read-only Phase-1 validator and resource planner shared by `bind` and external schedulers.
+    /// Allocates nothing and mutates nothing. Accepts empty `item.tokens` for dry-run planning or
+    /// `item.tokens.len == item.append`; returns `fits_free_pages = false` instead of `OutOfPages`.
+    pub fn planBind(
+        self: *const Ledger,
         items: []const BindItem,
         opts: BindOptions,
-    ) Error!LeaseId {
-        try self.checkOwnerThread();
+    ) Error!BindPlan {
         if (self.closed) return Error.InvalidState;
-        if (self.bound_queue_id != 0 and queue_id != self.bound_queue_id) return Error.WrongQueue;
         if (items.len == 0 or items.len > std.math.maxInt(i32)) return Error.InvalidArgument;
-        if (self.next_lease_id == std.math.maxInt(LeaseId)) return Error.InvalidLease;
 
         const ps = self.cfg.page_size;
-
-        // ── Step A: Pure read-only validation and resource budgeting (zero mutations) ──
-        var total_new_pages: usize = 0;
-        var total_cow: usize = 0;
+        var total_new_pages: u64 = 0;
+        var total_cow: u64 = 0;
         var total_appends: u64 = 0;
         var batch_max_pages: u32 = 0;
-        var max_pinned_bound: usize = 0;
+        var max_pinned_bound: u64 = 0;
 
         for (items, 0..) |item, i| {
-            const seq = try self.resolveLiveSeq(item.seq);
+            const seq = try self.resolveLiveSeqConst(item.seq);
             for (0..i) |prev| {
                 if (items[prev].seq.eql(item.seq)) return Error.DuplicateSequence;
             }
-            if (item.tokens.len != item.append) return Error.InvalidArgument;
+            if (item.tokens.len != 0 and item.tokens.len != item.append) return Error.InvalidArgument;
 
             const start_pos: u32 = seq.pending_len;
             const end_pos_u64 = std.math.add(u64, start_pos, item.append) catch return Error.SequenceTooLong;
@@ -453,7 +478,7 @@ pub const Ledger = struct {
             const old_pages: u32 = @intCast(seq.pages.items.len);
             std.debug.assert(needed_pages >= old_pages);
 
-            var cow_for_item: usize = 0;
+            var cow_for_item: u32 = 0;
             if (item.append > 0 and (start_pos % ps) != 0) {
                 const boundary_idx: usize = start_pos / ps;
                 std.debug.assert(boundary_idx < seq.pages.items.len);
@@ -468,21 +493,62 @@ pub const Ledger = struct {
             total_appends = std.math.add(u64, total_appends, item.append) catch return Error.SequenceTooLong;
             if (total_appends > std.math.maxInt(i32)) return Error.SequenceTooLong;
             if (needed_pages > batch_max_pages) batch_max_pages = needed_pages;
-            max_pinned_bound += needed_pages + cow_for_item;
+            max_pinned_bound += @as(u64, needed_pages) + cow_for_item;
         }
-
-        if (total_new_pages > self.free_page_top) return Error.OutOfPages;
 
         const table_max_pages: u32 = @max(batch_max_pages, opts.pad_max_pages);
         const bt_elems = std.math.mul(usize, items.len, table_max_pages) catch return Error.InvalidArgument;
         if (bt_elems > std.math.maxInt(i32)) return Error.InvalidArgument;
+        if (total_new_pages > std.math.maxInt(u32) or total_cow > std.math.maxInt(u32) or max_pinned_bound > std.math.maxInt(u32)) {
+            return Error.SequenceTooLong;
+        }
+
+        return .{
+            .new_pages = @intCast(total_new_pages),
+            .cow_count = @intCast(total_cow),
+            .total_appends = @intCast(total_appends),
+            .max_pages = batch_max_pages,
+            .table_max_pages = table_max_pages,
+            .max_pinned_bound = @intCast(max_pinned_bound),
+            .fits_free_pages = total_new_pages <= self.free_page_top,
+        };
+    }
+
+    /// Phase-1 all-or-nothing lease bind: validates handles and queue (auto-binding to `queue_id`
+    /// on the first successful bind and refusing any different queue afterwards), computes
+    /// copy-on-write decisions via `planBind`, allocates required pages and lease-owned tables,
+    /// and pins every referenced page. Any error leaves the ledger completely unchanged.
+    pub fn bind(
+        self: *Ledger,
+        queue_id: u64,
+        items: []const BindItem,
+        opts: BindOptions,
+    ) Error!LeaseId {
+        try self.checkOwnerThread();
+        if (self.closed) return Error.InvalidState;
+        if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
+        if (self.next_lease_id == std.math.maxInt(LeaseId)) return Error.InvalidLease;
+
+        // ── Step A: Pure read-only validation and resource budgeting (zero mutations) ──
+        const plan = try self.planBind(items, opts);
+        for (items) |item| {
+            if (item.tokens.len != item.append) return Error.InvalidArgument;
+        }
+        if (!plan.fits_free_pages) return Error.OutOfPages;
+
+        const ps = self.cfg.page_size;
+        const total_cow: usize = plan.cow_count;
+        const total_appends: usize = plan.total_appends;
+        const table_max_pages: u32 = plan.table_max_pages;
+        const bt_elems: usize = items.len * @as(usize, table_max_pages);
+        const max_pinned_bound: usize = plan.max_pinned_bound;
 
         // ── Step B: Pre-allocate ALL lease tables & reserve sequence capacities (zero state mutations) ──
         const entries = self.allocator.alloc(LeaseSeqEntry, items.len) catch return Error.OutOfMemory;
         errdefer self.allocator.free(entries);
         const block_tables = self.allocator.alloc(i32, bt_elems) catch return Error.OutOfMemory;
         errdefer self.allocator.free(block_tables);
-        const slot_mapping = self.allocator.alloc(i32, @intCast(total_appends)) catch return Error.OutOfMemory;
+        const slot_mapping = self.allocator.alloc(i32, total_appends) catch return Error.OutOfMemory;
         errdefer self.allocator.free(slot_mapping);
         const seq_lens = self.allocator.alloc(i32, items.len) catch return Error.OutOfMemory;
         errdefer self.allocator.free(seq_lens);
@@ -619,6 +685,9 @@ pub const Ledger = struct {
             .pinned_pages = pinned_scratch,
             .pinned_len = pinned_len,
         });
+        // Lock ledger to `queue_id` on the first successful bind (infallible commit).
+        self.queue_bound = true;
+        self.bound_queue_id = queue_id;
         self.next_lease_id += 1;
         self.publishAtomicStats();
         return lease_id;
@@ -927,11 +996,15 @@ pub const Ledger = struct {
         return @intCast(seq.open_leases.items.len);
     }
 
+    /// Borrow committed token IDs for `[0, len)`.
+    /// Invalidated by any subsequent mutating call (`bind`, `complete`, `rewind`, `attachPrefix`, `end`).
     pub fn seqTokens(self: *const Ledger, handle: SeqHandle) Error![]const i32 {
         const seq = try self.resolveAnyHandle(handle);
         return seq.tokens.items;
     }
 
+    /// Borrow the sequence's current physical page list.
+    /// Invalidated by any subsequent mutating call (`bind`, `complete`, `rewind`, `attachPrefix`, `end`).
     pub fn seqPages(self: *const Ledger, handle: SeqHandle) Error![]const u32 {
         const seq = try self.resolveAnyHandle(handle);
         return seq.pages.items;
@@ -1021,6 +1094,17 @@ pub const Ledger = struct {
         if (seq.generation != handle.generation) return Error.StaleHandle;
         if (seq.state == .free or seq.state == .retired) return Error.StaleHandle;
         return seq;
+    }
+
+    fn resolveLiveSeqConst(self: *const Ledger, handle: SeqHandle) Error!*const SeqRecord {
+        if (!handle.isValid() or handle.slot >= self.cfg.max_slots) return Error.StaleHandle;
+        const seq = &self.slots[handle.slot];
+        if (seq.generation != handle.generation) return Error.StaleHandle;
+        return switch (seq.state) {
+            .live => seq,
+            .free, .retired => Error.StaleHandle,
+            .failed, .ending => Error.InvalidState,
+        };
     }
 
     fn resolveLiveSeq(self: *Ledger, handle: SeqHandle) Error!*SeqRecord {

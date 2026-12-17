@@ -19,6 +19,7 @@ pub const LeaseView = ledger.LeaseView;
 pub const LeaseSeqEntry = ledger.LeaseSeqEntry;
 pub const BindItem = ledger.BindItem;
 pub const BindOptions = ledger.BindOptions;
+pub const BindPlan = ledger.BindPlan;
 pub const CowCopy = ledger.CowCopy;
 pub const RewindResult = ledger.RewindResult;
 pub const EndResult = ledger.EndResult;
