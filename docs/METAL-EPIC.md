@@ -12,7 +12,7 @@ model theorems: M (not code)
 device: unverified, no GPU runner
 ```
 
-`N` and `M` come from the generated verdict ledger (`verdict.yml`) on each run; the placeholders are not static counts. Zero code obligations are recorded `proved` until node accounting lands.
+`N` and `M` are not generated yet (#239); the placeholders are not static counts, and `verdict.yml` fills them only once the generators land. Zero code obligations are recorded `proved` until node accounting lands.
 
 **Outcome** Run Qwen4 on stock mlx-serve with direct Metal execution, bounded memory and repeatable outputs. Metal owns execution safety even when the caller bypasses Quickpack. The original four phases below retain their exact gates. The following work governs promotion of the corresponding paths. These are proposed gates, with no claim of completion.
 
@@ -110,7 +110,7 @@ flowchart LR
 
 ---
 
-## 2. Verified Technical Foundation (From Codebase Scout)
+## 2. Source-Reading Technical Foundation (From Codebase Scout)
 
 Every ABI requirement below is a source-reading observation against the `CommunityServe/plugins` + `mlx-serve` + `turbonax` codebases, narrowed as unverified (`device: unverified, no GPU runner`) until device tests run in CI:
 
@@ -227,7 +227,7 @@ Every ABI requirement below is a source-reading observation against the `Communi
 | **Autorelease memory leak on long-running server threads** | Every C/Obj-C entry point in `qs_metal.m` wraps body in `@autoreleasepool { ... }`; `commandBufferWithUnretainedReferences` used for hot-path CBs with explicit host lifetime pinning of arena/weight buffers. |
 | **Headless CI (`macos-26`) fails if Metal init runs at load time** | `MTLCreateSystemDefaultDevice()` is strictly lazy (never called in `init`/ctor/`mlx-free-test`). |
 | **KV pool resize invalidates cached buffer pointers** | `QsWrapCache` keys by `(base_ptr, byte_len, generation)` and supports explicit `invalidate(ptr)` on pool growth/realloc. |
-| **Hidden nondeterminism (float atomics / unordered reductions)** | Zero float atomics allowed in any promoted kernel; mandatory repeat-run bit-for-bit gate (`identical=yes` on 257t & 8192t logits + greedy `text_sha256`). |
+| **Hidden nondeterminism (float atomics / unordered reductions)** | Zero float atomics allowed in any promoted kernel; repeat-run determinism gate target (`identical=yes` on 257t & 8192t logits + greedy `text_sha256`), narrowed as unverified (`device: unverified, no GPU runner`). |
 | **Host discipline (`GEMINI.md`)** | **ZERO local builds/tests/benchmarks** — 100% remote on **`qualification-host-1`** (`qualification-host-2` strictly untouched). |
 
 See the [Lean verification plan and pilot results](LEAN-VERIFICATION.md).
@@ -238,4 +238,4 @@ All 15 [inference extensions](METAL-API.md) now export native symbols. The [veri
 
 ### Verification gate
 
-[The generated call inventory](METAL-TESTS.tsv) covers every export. CI rejects stale declarations, missing call sites, stale extracted expressions and incorrect math-order mutations. The [remote comparison](LEAN-VERIFICATION.md#differential-testing) adds exact device results. Route failures to the affected operation and preserve the stock input and compiler options. Keep optimization work behind these checks.
+[The call inventory](METAL-TESTS.tsv) covers every export. CI rejects stale declarations, missing call sites, stale extracted expressions and incorrect math-order mutations. The [device comparison](LEAN-VERIFICATION.md#differential-testing) is a withdrawn qualification target (`device: unverified, no GPU runner`), not CI gate evidence. Route failures to the affected operation and preserve the stock input and compiler options. Keep optimization work behind these checks.

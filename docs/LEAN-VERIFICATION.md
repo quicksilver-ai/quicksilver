@@ -2,7 +2,7 @@
 
 ## Verdict ledger status
 
-The verification gate is the verdict ledger computed from generated units in the same run. Static counts in this document do not stand in for ledger output. The lines below use the ledger format; the placeholders are filled on each run:
+The verification gate is the verdict ledger computed from generated units in the same run. `verdict.yml` is not yet merged and the ledger is not generated yet (#239); static counts in this document do not stand in for ledger output. The lines below use the ledger format with placeholders:
 
 ```text
 code obligations proved: 0 of N
@@ -16,7 +16,7 @@ device: unverified, no GPU runner
 
 ## Checked evidence
 
-The [root](../packages/quicklean/quicksilver/QuicksilverProofs.lean) imports twelve modules directly, plus the generated alias and math-order definitions. [CI](../.github/workflows/ci.yml) configures a pinned MLX checkout and [check.sh](../packages/quicklean/check.sh) builds the library, scans source text and conditionally verifies the original 28 upstream digests and ten math-order digests. [PinnedTo](../packages/quicklean/quicksilver/QuicksilverProofs/MlxVersion.lean#L102) reduces to the proposition. Hashes establish source identity. Linking that source to the Lean semantics remains a separate obligation.
+The [root](../packages/quicklean/quicksilver/QuicksilverProofs.lean) imports twelve modules directly, plus the generated alias and math-order definitions. [CI](../.github/workflows/ci.yml) configures a pinned MLX checkout and [check.sh](../packages/quicklean/check.sh) builds the library, scans source text and, when `MLX_SRC` is set, checks the original 28 upstream digests and ten math-order digests. Its exit status is not a verdict. [PinnedTo](../packages/quicklean/quicksilver/QuicksilverProofs/MlxVersion.lean#L102) reduces to the proposition. Hashes establish source identity. Linking that source to the Lean semantics remains a separate obligation.
 
 [Replay alias detection](../src/mlx_compat/mlx.zig#L2382) handles input pairs, external writers and retained buffers. The [existing theorem](../packages/quicklean/quicksilver/QuicksilverProofs/BarrierSoundness.lean#L680) requires external writer membership. [ReplayValidity](../packages/quicklean/quicksilver/QuicksilverProofs/ReplayValidity.lean) adds the retained-buffer and pair cases. The model uses numeric identities while Zig skips null handles. Array lengths, optional identities and traversal remain separate proof obligations.
 

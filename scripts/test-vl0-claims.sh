@@ -35,12 +35,15 @@ for model in BarrierSoundness MlxVersion HomologousKernels Layout MatmulDispatch
 done
 check_present "$lean_doc" 'not generated yet (#239)'
 check_absent "$lean_doc" 'collect.rb'
+check_absent "$lean_doc" 'placeholders are filled on each run'
 check_present "$lean_doc" 'heuristic text and pattern scanner'
 check_absent "$lean_doc" 'X08, X25, R28'
 
 check_absent "$metal_doc" 'has been verified'
 check_absent "$metal_doc" '**Bit-for-bit identical greedy decode'
 check_present "$metal_doc" 'Greedy decode `text_sha256` comparison target'
+check_present "$metal_doc" 'not generated yet (#239)'
+check_absent "$metal_doc" 'come from the generated verdict ledger'
 
 check_present "$adapters_doc" 'historical manual host observation, not CI gate evidence (`device: unverified, no GPU runner`)'
 check_present "$adapters_doc" 'historical manual host run recorded'
