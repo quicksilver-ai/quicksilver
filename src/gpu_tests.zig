@@ -4168,3 +4168,268 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
         }
     }
 }
+
+test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max/BF16 NaN parity on Metal" {
+    const kg = @import("quickgroup_common");
+    const allocator = std.testing.allocator;
+    const msl = try kg.assembleSmokeMsl(allocator);
+    defer allocator.free(msl);
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    var pipe = try ctx.dev.compileKernel(.msl, msl, "qs_common_smoke_bf16", .precise);
+    defer pipe.deinit();
+    var id_pipe = try ctx.dev.compileKernel(.msl, msl, "qs_common_smoke_identity_bf16", .precise);
+    defer id_pipe.deinit();
+    var sync_pipe = try ctx.dev.compileKernel(.msl, msl, "qs_common_smoke_sync_u32", .precise);
+    defer sync_pipe.deinit();
+
+    // Runtime Metal `.precise` sets `QS_REQUIRE_PRECISE=1`, rejecting `#define QS_FAST_MATH 1`.
+    {
+        const bad_msl = try std.fmt.allocPrint(allocator, "#define QS_FAST_MATH 1\n{s}", .{msl});
+        defer allocator.free(bad_msl);
+        try std.testing.expectError(
+            qs.Error.PipelineCompileFailed,
+            ctx.dev.compileKernel(.msl, bad_msl, "qs_common_smoke_bf16", .precise),
+        );
+    }
+
+    // Exact butterfly XOR reduction CPU reference matching qs_simd32_*_precise bit-for-bit.
+    const ButterflyRef = struct {
+        fn reduce32Sum(lanes: *[32]f32) f32 {
+            @setFloatMode(.strict);
+            var cur = lanes.*;
+            var mask: usize = 16;
+            while (mask > 0) : (mask >>= 1) {
+                var next: [32]f32 = undefined;
+                for (0..32) |i| next[i] = cur[i] + cur[i ^ mask];
+                cur = next;
+            }
+            return cur[0];
+        }
+        fn reduce32Max(lanes: *[32]f32) f32 {
+            @setFloatMode(.strict);
+            var cur = lanes.*;
+            var mask: usize = 16;
+            while (mask > 0) : (mask >>= 1) {
+                var next: [32]f32 = undefined;
+                for (0..32) |i| next[i] = @max(cur[i], cur[i ^ mask]);
+                cur = next;
+            }
+            return cur[0];
+        }
+        fn f32ToBf16Exact(v: f32) u16 {
+            const bits: u32 = @bitCast(v);
+            if ((bits & 0x7fff_ffff) > 0x7f80_0000) return @truncate((bits >> 16) | 0x0040);
+            const bias: u32 = 0x7fff + ((bits >> 16) & 1);
+            return @truncate((bits + bias) >> 16);
+        }
+    };
+
+    // 1. Exact BF16 subnormal & NaN-payload preservation via identity kernel (zero relaxation).
+    {
+        const special_x = [_]u16{
+            0x7fc5, // quiet NaN with payload 5 -> exact 0x7fc5
+            0x7f81, // signaling NaN with payload 1 -> exact quieted 0x7fc1
+            0x8000, // -0.0
+            0x0080, // smallest positive normal BF16 (2^-126)
+            0x7f80, // +Inf
+            0xff80, // -Inf
+            0x4040, // 3.0
+            0x3fc0, // 1.5
+            0x0001, // smallest positive subnormal BF16 (2^-133) -> exact 0x0001 (NOT flushed)
+        };
+        const expected_y = [_]u16{
+            0x7fc5,
+            0x7fc1,
+            0x8000,
+            0x0080,
+            0x7f80,
+            0xff80,
+            0x4040,
+            0x3fc0,
+            0x0001,
+        };
+        const gx = try arena.allocTensor(&.{ 1, @as(i32, special_x.len) }, .bfloat16);
+        const gy = try arena.allocTensor(&.{ 1, @as(i32, special_x.len) }, .bfloat16);
+        const gmax = try arena.allocTensor(&.{1}, .float32);
+        const gsum = try arena.allocTensor(&.{1}, .float32);
+        @memcpy(gx.hostSlice(u16).?, &special_x);
+        @memset(gy.hostSlice(u16).?, 0);
+        gmax.hostSlice(f32).?[0] = 0;
+        gsum.hostSlice(f32).?[0] = 0;
+
+        const params: kg.SmokeParams = .{ .rows = 1, .width = special_x.len, .scale = 1.0 };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(id_pipe);
+        try enc.setTensorReadOnly(gx, 0);
+        try enc.setTensor(gy, 1);
+        try enc.setTensor(gmax, 2);
+        try enc.setTensor(gsum, 3);
+        try enc.setValue(kg.SmokeParams, &params, 4);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, &expected_y, gy.hostSlice(u16).?);
+    }
+
+    // 1b. Scaled subnormal & boundary-normal arithmetic on Metal (`MTLMathModeSafe`):
+    //     Verifies the declared Metal FP32 ALU denormal contract (MSL Spec §7.4):
+    //     FP32 subnormal inputs (0x0001) and normal->subnormal underflows (0x0080 * 0.5) flush to 0x0000
+    //     on Apple Silicon FP32 ALUs, while normal outputs (0x0080 * 2.0 -> 0x0100, 0x0100 * 0.5 -> 0x0080)
+    //     remain exact IEEE-754.
+    {
+        arena.reset();
+        const sub_x = [_]u16{
+            0x0001, // smallest BF16 subnormal (2^-133)
+            0x0080, // smallest positive normal BF16 (2^-126)
+            0x0100, // 2^-125 (normal)
+            0x3f80, // 1.0 (normal)
+        };
+        const gx = try arena.allocTensor(&.{ 1, @as(i32, sub_x.len) }, .bfloat16);
+        const gy = try arena.allocTensor(&.{ 1, @as(i32, sub_x.len) }, .bfloat16);
+        const gmax = try arena.allocTensor(&.{1}, .float32);
+        const gsum = try arena.allocTensor(&.{1}, .float32);
+        @memcpy(gx.hostSlice(u16).?, &sub_x);
+
+        // scale = 2.0f: subnormal input 0x0001 flushes to 0x0000; normals double exactly.
+        {
+            @memset(gy.hostSlice(u16).?, 0);
+            const params: kg.SmokeParams = .{ .rows = 1, .width = sub_x.len, .scale = 2.0 };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pipe);
+            try enc.setTensorReadOnly(gx, 0);
+            try enc.setTensor(gy, 1);
+            try enc.setTensor(gmax, 2);
+            try enc.setTensor(gsum, 3);
+            try enc.setValue(kg.SmokeParams, &params, 4);
+            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const exp_x2 = [_]u16{ 0x0000, 0x0100, 0x0180, 0x4000 };
+            try std.testing.expectEqualSlices(u16, &exp_x2, gy.hostSlice(u16).?);
+        }
+
+        // scale = 0.5f: 0x0080 * 0.5 underflows to subnormal -> flushed to 0x0000; 0x0100 * 0.5 -> exact 0x0080.
+        {
+            @memset(gy.hostSlice(u16).?, 0);
+            const params: kg.SmokeParams = .{ .rows = 1, .width = sub_x.len, .scale = 0.5 };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pipe);
+            try enc.setTensorReadOnly(gx, 0);
+            try enc.setTensor(gy, 1);
+            try enc.setTensor(gmax, 2);
+            try enc.setTensor(gsum, 3);
+            try enc.setValue(kg.SmokeParams, &params, 4);
+            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const exp_half = [_]u16{ 0x0000, 0x0000, 0x0080, 0x3f00 };
+            try std.testing.expectEqualSlices(u16, &exp_half, gy.hostSlice(u16).?);
+        }
+    }
+
+    // 2. Device & threadgroup fences, barriers, 32-lane OR, and device atomics on live Metal.
+    {
+        arena.reset();
+        const gsrc = try arena.allocTensor(&.{32}, .uint32);
+        const gdst = try arena.allocTensor(&.{1}, .uint32);
+        const gacc = try arena.allocTensor(&.{1}, .uint32);
+        var expected_or: u32 = 0;
+        for (gsrc.hostSlice(u32).?, 0..) |*slot, i| {
+            const bit: u32 = @as(u32, 1) << @intCast(i % 31);
+            slot.* = bit;
+            expected_or |= bit;
+        }
+        gdst.hostSlice(u32).?[0] = 0;
+        gacc.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(sync_pipe);
+        try enc.setTensorReadOnly(gsrc, 0);
+        try enc.setTensor(gdst, 1);
+        try enc.setTensor(gacc, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(expected_or, gdst.hostSlice(u32).?[0]);
+        try std.testing.expectEqual(expected_or, gacc.hostSlice(u32).?[0]);
+    }
+
+    // 3. Sweep widths verifying 0-ULP bit-exact 32-lane butterfly sum, max, and BF16 output.
+    var rng: u64 = 0x2210_beef_1357_2468;
+    const scale: f32 = 1.25;
+    const rows: u32 = 4;
+    for ([_]u32{ 1, 17, 32, 33, 129, 513 }) |width| {
+        arena.reset();
+        const rows_i: i32 = @intCast(rows);
+        const width_i: i32 = @intCast(width);
+        const gx = try arena.allocTensor(&.{ rows_i, width_i }, .bfloat16);
+        const gy = try arena.allocTensor(&.{ rows_i, width_i }, .bfloat16);
+        const gmax = try arena.allocTensor(&.{rows_i}, .float32);
+        const gsum = try arena.allocTensor(&.{rows_i}, .float32);
+
+        const xs = gx.hostSlice(u16).?;
+        for (xs) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -3.0, 3.0));
+        @memset(gy.hostSlice(u16).?, 0);
+        @memset(gmax.hostSlice(f32).?, 0);
+        @memset(gsum.hostSlice(f32).?, 0);
+
+        const tg_x: u32 = if (width <= 32) 32 else if (width <= 128) 128 else 256;
+        const params: kg.SmokeParams = .{ .rows = rows, .width = width, .scale = scale };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pipe);
+        try enc.setTensorReadOnly(gx, 0);
+        try enc.setTensor(gy, 1);
+        try enc.setTensor(gmax, 2);
+        try enc.setTensor(gsum, 3);
+        try enc.setValue(kg.SmokeParams, &params, 4);
+        try enc.dispatchThreadgroups(.{ rows, 1, 1 }, .{ tg_x, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const ys = gy.hostSlice(u16).?;
+        const maxs = gmax.hostSlice(f32).?;
+        const sums = gsum.hostSlice(f32).?;
+        const nwarps = tg_x / 32;
+        for (0..rows) |r| {
+            var warp_maxs: [32]f32 = @splat(0.0);
+            var warp_sums: [32]f32 = @splat(0.0);
+            for (0..nwarps) |w| {
+                var lane_max: [32]f32 = @splat(0.0);
+                var lane_sum: [32]f32 = @splat(0.0);
+                for (0..32) |l| {
+                    const tid = w * 32 + l;
+                    var c: usize = tid;
+                    while (c < width) : (c += tg_x) {
+                        const idx = r * width + c;
+                        const scaled = qs.bf16ToF32(xs[idx]) * scale;
+                        try std.testing.expectEqual(ButterflyRef.f32ToBf16Exact(scaled), ys[idx]);
+                        lane_max[l] = @max(lane_max[l], @abs(scaled));
+                        lane_sum[l] = lane_sum[l] + scaled;
+                    }
+                }
+                warp_maxs[w] = ButterflyRef.reduce32Max(&lane_max);
+                warp_sums[w] = ButterflyRef.reduce32Sum(&lane_sum);
+            }
+            const exp_max = ButterflyRef.reduce32Max(&warp_maxs);
+            const exp_sum = ButterflyRef.reduce32Sum(&warp_sums);
+            // Exact 0-ULP bit-for-bit equality on both max and butterfly sum!
+            try std.testing.expectEqual(@as(u32, @bitCast(exp_max)), @as(u32, @bitCast(maxs[r])));
+            try std.testing.expectEqual(@as(u32, @bitCast(exp_sum)), @as(u32, @bitCast(sums[r])));
+        }
+    }
+}

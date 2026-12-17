@@ -360,8 +360,7 @@ pub fn attention(q: []const u16, k: []const u16, v: []const u16, out: []u16, b: 
     if (d == 0 or hkv == 0 or (hq % hkv) != 0) return Error.InvalidShape;
     if (q.len < b * hq * sq * d or k.len < b * hkv * sk * d or v.len < b * hkv * sk * d or out.len < b * hq * sq * d) return Error.InvalidShape;
     const gqa = hq / hkv;
-    var score_buf: [256]f32 = undefined;
-    if (d > score_buf.len) return Error.InvalidShape;
+    if (d > 256) return Error.InvalidShape;
     for (0..b) |bi| {
         for (0..hq) |hi| {
             const kv_h = hi / gqa;
@@ -370,7 +369,13 @@ pub fn attention(q: []const u16, k: []const u16, v: []const u16, out: []u16, b: 
                 const o_off = q_off;
                 const max_k: usize = if (cfg.causal) @min(sk, @as(usize, cfg.causal_offset) + si + 1) else sk;
                 const min_k: usize = if (cfg.window_size > 0 and max_k > cfg.window_size) max_k - cfg.window_size else 0;
-                var count: usize = 0;
+                var out_acc: [256]f32 = undefined;
+                @memset(out_acc[0..d], 0.0);
+                if (min_k >= max_k) {
+                    for (0..d) |dd| out[o_off + dd] = types.f32ToBf16(0.0);
+                    continue;
+                }
+                var m_max: f32 = -std.math.inf(f32);
                 for (min_k..max_k) |ki| {
                     const k_off = ((bi * hkv + kv_h) * sk + ki) * d;
                     var dot: f32 = 0.0;
@@ -381,21 +386,20 @@ pub fn attention(q: []const u16, k: []const u16, v: []const u16, out: []u16, b: 
                     if (cfg.softcap > 0.0) {
                         dot = cfg.softcap * safeTanh(std.math.clamp(dot / cfg.softcap, -15.0, 15.0));
                     }
-                    score_buf[count] = dot;
-                    count += 1;
+                    m_max = if (ki == min_k) dot else @max(m_max, dot);
                 }
-                var out_acc: [256]f32 = undefined;
-                if (d > out_acc.len) return Error.InvalidShape;
-                @memset(out_acc[0..d], 0.0);
-                if (count == 0) {
-                    for (0..d) |dd| out[o_off + dd] = types.f32ToBf16(0.0);
-                    continue;
-                }
-                var m_max: f32 = score_buf[0];
-                for (score_buf[1..count]) |sc| m_max = @max(m_max, sc);
                 var l_sum: f32 = 0.0;
                 for (min_k..max_k) |ki| {
-                    const w_k = @exp(score_buf[ki - min_k] - m_max);
+                    const k_off = ((bi * hkv + kv_h) * sk + ki) * d;
+                    var dot: f32 = 0.0;
+                    for (0..d) |dd| {
+                        dot = fma(types.bf16ToF32(q[q_off + dd]), types.bf16ToF32(k[k_off + dd]), dot);
+                    }
+                    dot *= cfg.scale;
+                    if (cfg.softcap > 0.0) {
+                        dot = cfg.softcap * safeTanh(std.math.clamp(dot / cfg.softcap, -15.0, 15.0));
+                    }
+                    const w_k = @exp(dot - m_max);
                     l_sum += w_k;
                     const v_off = ((bi * hkv + kv_h) * sk + ki) * d;
                     for (0..d) |dd| {

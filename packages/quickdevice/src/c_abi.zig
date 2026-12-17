@@ -3,12 +3,22 @@
 //! Uses `std.heap.c_allocator` for opaque `QsDeviceHandle` objects and `std.c.malloc`/`std.c.free`
 //! for returned NUL-terminated YAML/JSON strings so FFI callers in C, Swift, Rust, Python, and Go
 //! can consume `libquickdevice` safely with zero allocator coupling.
+//!
+//! Every exported C function (except `qs_device_last_error`) enters through the shared
+//! `cabi_error.Slot` wrapper so the calling thread's last error is cleared on entry and
+//! populated on every failing return.
 
 const std = @import("std");
+const cabi_error = @import("cabi_error");
 const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const probe = @import("probe.zig");
 const matcher = @import("matcher.zig");
+
+const QuickdeviceErrorTag = struct {};
+
+/// Shared thread-local last-error slot for the `quickdevice` C ABI.
+pub const Err = cabi_error.Slot(QuickdeviceErrorTag, 1024);
 
 pub const ABI_VERSION: u32 = 1;
 
@@ -24,6 +34,24 @@ pub const Status = enum(c_int) {
     nomem = -4,
     probe_err = -5,
 };
+
+const AbiError = error{
+    InvalidArg,
+    ParseErr,
+    IoErr,
+    OutOfMemory,
+    ProbeErr,
+};
+
+fn mapStatus(err: AbiError) c_int {
+    return switch (err) {
+        error.InvalidArg => @backingInt(Status.invalid_arg),
+        error.ParseErr => @backingInt(Status.parse_err),
+        error.IoErr => @backingInt(Status.io_err),
+        error.OutOfMemory => @backingInt(Status.nomem),
+        error.ProbeErr => @backingInt(Status.probe_err),
+    };
+}
 
 pub const QsDeviceSummary = extern struct {
     size: u32 = @sizeOf(QsDeviceSummary),
@@ -73,8 +101,8 @@ comptime {
     }
 }
 
-fn allocCStringCopy(bytes: []const u8) ?[*:0]u8 {
-    const raw = std.c.malloc(bytes.len + 1) orelse return null;
+fn allocCStringCopy(bytes: []const u8) error{OutOfMemory}![*:0]u8 {
+    const raw = std.c.malloc(bytes.len + 1) orelse return error.OutOfMemory;
     const dst: [*]u8 = @ptrCast(raw);
     if (bytes.len > 0) {
         @memcpy(dst[0..bytes.len], bytes);
@@ -84,129 +112,227 @@ fn allocCStringCopy(bytes: []const u8) ?[*:0]u8 {
     return zslice.ptr;
 }
 
-fn wrapProfile(profile_val: prof.DeviceProfile) ?*QsDeviceHandle {
+fn wrapProfile(profile_val: prof.DeviceProfile) error{OutOfMemory}!*QsDeviceHandle {
     const alloc = std.heap.c_allocator;
     const h = alloc.create(QsDeviceHandle) catch {
         var mutable = profile_val;
         mutable.deinit(alloc);
-        return null;
+        return error.OutOfMemory;
     };
     h.* = .{ .profile = profile_val };
     return h;
 }
 
-pub export fn qs_device_abi_version() callconv(.c) u32 {
+// ── Internal Implementations ─────────────────────────────────────────────────
+
+fn implAbiVersion() u32 {
     return ABI_VERSION;
 }
 
-pub export fn qs_device_probe(flags: u32) callconv(.c) ?*QsDeviceHandle {
+fn implProbe(flags: u32) AbiError!*QsDeviceHandle {
     const alloc = std.heap.c_allocator;
     const opts: probe.ProbeOptions = .{
         .query_metal = (flags & PROBE_NO_METAL) == 0,
         .load_overlays = (flags & PROBE_NO_OVERLAY) == 0,
     };
-    const p = probe.probeHost(alloc, opts) catch return null;
-    return wrapProfile(p);
+    const p = probe.probeHost(alloc, opts) catch |err| {
+        Err.setFmt("qs_device_probe: {s}", .{@errorName(err)});
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ProbeErr,
+        };
+    };
+    return wrapProfile(p) catch {
+        Err.set("qs_device_probe: out of memory");
+        return error.OutOfMemory;
+    };
 }
 
-pub export fn qs_device_load_yaml(yaml_ptr: ?[*]const u8, yaml_len: usize) callconv(.c) ?*QsDeviceHandle {
-    const ptr = yaml_ptr orelse return null;
-    if (yaml_len == 0) return null;
+fn implLoadYaml(yaml_ptr: ?[*]const u8, yaml_len: usize) AbiError!*QsDeviceHandle {
+    const ptr = yaml_ptr orelse {
+        Err.set("qs_device_load_yaml: null yaml pointer");
+        return error.InvalidArg;
+    };
+    if (yaml_len == 0) {
+        Err.set("qs_device_load_yaml: empty yaml input");
+        return error.InvalidArg;
+    }
     const alloc = std.heap.c_allocator;
-    const p = yaml.parseProfileYaml(alloc, ptr[0..yaml_len]) catch return null;
-    return wrapProfile(p);
+    const p = yaml.parseProfileYaml(alloc, ptr[0..yaml_len]) catch |err| {
+        Err.setFmt("qs_device_load_yaml: {s}", .{@errorName(err)});
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ParseErr,
+        };
+    };
+    return wrapProfile(p) catch {
+        Err.set("qs_device_load_yaml: out of memory");
+        return error.OutOfMemory;
+    };
 }
 
-pub export fn qs_device_load_file(path_z: ?[*:0]const u8) callconv(.c) ?*QsDeviceHandle {
-    const pz = path_z orelse return null;
+fn implLoadFile(path_z: ?[*:0]const u8) AbiError!*QsDeviceHandle {
+    const pz = path_z orelse {
+        Err.set("qs_device_load_file: null path");
+        return error.InvalidArg;
+    };
     const path = std.mem.span(pz);
-    if (path.len == 0) return null;
+    if (path.len == 0) {
+        Err.set("qs_device_load_file: empty path");
+        return error.InvalidArg;
+    }
     const alloc = std.heap.c_allocator;
-    const bytes = probe.readFileAllocPosix(alloc, path, 2 * 1024 * 1024) catch return null;
+    const bytes = probe.readFileAllocPosix(alloc, path, 2 * 1024 * 1024) catch |err| {
+        Err.setFmt("qs_device_load_file: read failed ({s})", .{@errorName(err)});
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.IoErr,
+        };
+    };
     defer alloc.free(bytes);
-    const p = yaml.parseProfileYaml(alloc, bytes) catch return null;
-    return wrapProfile(p);
+    const p = yaml.parseProfileYaml(alloc, bytes) catch |err| {
+        Err.setFmt("qs_device_load_file: parse failed ({s})", .{@errorName(err)});
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ParseErr,
+        };
+    };
+    return wrapProfile(p) catch {
+        Err.set("qs_device_load_file: out of memory");
+        return error.OutOfMemory;
+    };
 }
 
-pub export fn qs_device_free(handle: ?*QsDeviceHandle) callconv(.c) void {
+fn implFree(handle: ?*QsDeviceHandle) void {
     const h = handle orelse return;
     const alloc = std.heap.c_allocator;
     h.profile.deinit(alloc);
     alloc.destroy(h);
 }
 
-pub export fn qs_device_to_yaml(handle: ?*const QsDeviceHandle, out_len: ?*usize) callconv(.c) ?[*:0]u8 {
+fn implToYaml(handle: ?*const QsDeviceHandle, out_len: ?*usize) AbiError![*:0]u8 {
     if (out_len) |ol| ol.* = 0;
-    const h = handle orelse return null;
+    const h = handle orelse {
+        Err.set("qs_device_to_yaml: null handle");
+        return error.InvalidArg;
+    };
     const alloc = std.heap.c_allocator;
-    const text = yaml.serializeYaml(alloc, &h.profile) catch return null;
+    const text = yaml.serializeYaml(alloc, &h.profile) catch |err| {
+        Err.setFmt("qs_device_to_yaml: {s}", .{@errorName(err)});
+        return error.OutOfMemory;
+    };
     defer alloc.free(text);
-    const cstr = allocCStringCopy(text) orelse return null;
+    const cstr = allocCStringCopy(text) catch {
+        Err.set("qs_device_to_yaml: out of memory");
+        return error.OutOfMemory;
+    };
     if (out_len) |ol| ol.* = text.len;
     return cstr;
 }
 
-pub export fn qs_device_to_json(handle: ?*const QsDeviceHandle, out_len: ?*usize) callconv(.c) ?[*:0]u8 {
+fn implToJson(handle: ?*const QsDeviceHandle, out_len: ?*usize) AbiError![*:0]u8 {
     if (out_len) |ol| ol.* = 0;
-    const h = handle orelse return null;
+    const h = handle orelse {
+        Err.set("qs_device_to_json: null handle");
+        return error.InvalidArg;
+    };
     const alloc = std.heap.c_allocator;
-    const text = yaml.toJson(alloc, &h.profile) catch return null;
+    const text = yaml.toJson(alloc, &h.profile) catch |err| {
+        Err.setFmt("qs_device_to_json: {s}", .{@errorName(err)});
+        return error.OutOfMemory;
+    };
     defer alloc.free(text);
-    const cstr = allocCStringCopy(text) orelse return null;
+    const cstr = allocCStringCopy(text) catch {
+        Err.set("qs_device_to_json: out of memory");
+        return error.OutOfMemory;
+    };
     if (out_len) |ol| ol.* = text.len;
     return cstr;
 }
 
-pub export fn qs_device_free_string(str: ?[*:0]u8) callconv(.c) void {
+fn implFreeString(str: ?[*:0]u8) void {
     const p = str orelse return;
     std.c.free(@ptrCast(p));
 }
 
-pub export fn qs_device_has_feature(
+fn implHasFeature(
     handle: ?*const QsDeviceHandle,
     feature_ptr: ?[*]const u8,
     feature_len: usize,
-) callconv(.c) c_int {
-    const h = handle orelse return @intFromEnum(Status.invalid_arg);
-    const fp = feature_ptr orelse return @intFromEnum(Status.invalid_arg);
-    if (feature_len == 0) return @intFromEnum(Status.invalid_arg);
+) AbiError!c_int {
+    const h = handle orelse {
+        Err.set("qs_device_has_feature: null handle");
+        return error.InvalidArg;
+    };
+    const fp = feature_ptr orelse {
+        Err.set("qs_device_has_feature: null feature pointer");
+        return error.InvalidArg;
+    };
+    if (feature_len == 0) {
+        Err.set("qs_device_has_feature: empty feature name");
+        return error.InvalidArg;
+    }
     return if (h.profile.hasFeature(fp[0..feature_len])) 1 else 0;
 }
 
-pub export fn qs_device_has_endpoint(
+fn implHasEndpoint(
     handle: ?*const QsDeviceHandle,
     endpoint_ptr: ?[*]const u8,
     endpoint_len: usize,
-) callconv(.c) c_int {
-    const h = handle orelse return @intFromEnum(Status.invalid_arg);
-    const ep = endpoint_ptr orelse return @intFromEnum(Status.invalid_arg);
-    if (endpoint_len == 0) return @intFromEnum(Status.invalid_arg);
+) AbiError!c_int {
+    const h = handle orelse {
+        Err.set("qs_device_has_endpoint: null handle");
+        return error.InvalidArg;
+    };
+    const ep = endpoint_ptr orelse {
+        Err.set("qs_device_has_endpoint: null endpoint pointer");
+        return error.InvalidArg;
+    };
+    if (endpoint_len == 0) {
+        Err.set("qs_device_has_endpoint: empty endpoint name");
+        return error.InvalidArg;
+    }
     return if (h.profile.hasEndpoint(ep[0..endpoint_len])) 1 else 0;
 }
 
-pub export fn qs_device_has_tag(
+fn implHasTag(
     handle: ?*const QsDeviceHandle,
     tag_ptr: ?[*]const u8,
     tag_len: usize,
-) callconv(.c) c_int {
-    const h = handle orelse return @intFromEnum(Status.invalid_arg);
-    const tp = tag_ptr orelse return @intFromEnum(Status.invalid_arg);
-    if (tag_len == 0) return @intFromEnum(Status.invalid_arg);
+) AbiError!c_int {
+    const h = handle orelse {
+        Err.set("qs_device_has_tag: null handle");
+        return error.InvalidArg;
+    };
+    const tp = tag_ptr orelse {
+        Err.set("qs_device_has_tag: null tag pointer");
+        return error.InvalidArg;
+    };
+    if (tag_len == 0) {
+        Err.set("qs_device_has_tag: empty tag name");
+        return error.InvalidArg;
+    }
     return if (h.profile.hasTag(tp[0..tag_len])) 1 else 0;
 }
 
-pub export fn qs_device_get_summary(
+fn implGetSummary(
     handle: ?*const QsDeviceHandle,
     out_summary: ?*QsDeviceSummary,
-) callconv(.c) c_int {
-    const h = handle orelse return @intFromEnum(Status.invalid_arg);
-    const out = out_summary orelse return @intFromEnum(Status.invalid_arg);
+) AbiError!c_int {
+    const h = handle orelse {
+        Err.set("qs_device_get_summary: null handle");
+        return error.InvalidArg;
+    };
+    const out = out_summary orelse {
+        Err.set("qs_device_get_summary: null output summary pointer");
+        return error.InvalidArg;
+    };
     out.* = .{
         .size = @sizeOf(QsDeviceSummary),
         .schema_version = h.profile.schema_version,
-        .vendor = @intFromEnum(h.profile.vendor),
-        .arch = @intFromEnum(h.profile.arch),
-        .os = @intFromEnum(h.profile.os),
+        .vendor = @backingInt(h.profile.vendor),
+        .arch = @backingInt(h.profile.arch),
+        .os = @backingInt(h.profile.os),
         .unified_memory = if (h.profile.unified_memory) 1 else 0,
         .gpu_cores = h.profile.gpu_cores,
         .cpu_cores = h.profile.cpu_cores,
@@ -216,25 +342,38 @@ pub export fn qs_device_get_summary(
         .max_threads_per_group = h.profile.max_threads_per_group,
         .reserved = 0,
     };
-    return @intFromEnum(Status.ok);
+    return @backingInt(Status.ok);
 }
 
-pub export fn qs_device_match_yaml(
+fn implMatchYaml(
     handle: ?*const QsDeviceHandle,
     recipe_yaml_ptr: ?[*]const u8,
     recipe_yaml_len: usize,
     out_result: ?*QsDeviceMatchResult,
-) callconv(.c) c_int {
-    const h = handle orelse return @intFromEnum(Status.invalid_arg);
-    const rp = recipe_yaml_ptr orelse return @intFromEnum(Status.invalid_arg);
-    const out = out_result orelse return @intFromEnum(Status.invalid_arg);
-    if (recipe_yaml_len == 0) return @intFromEnum(Status.invalid_arg);
+) AbiError!c_int {
+    const h = handle orelse {
+        Err.set("qs_device_match_yaml: null handle");
+        return error.InvalidArg;
+    };
+    const rp = recipe_yaml_ptr orelse {
+        Err.set("qs_device_match_yaml: null recipe yaml pointer");
+        return error.InvalidArg;
+    };
+    const out = out_result orelse {
+        Err.set("qs_device_match_yaml: null output result pointer");
+        return error.InvalidArg;
+    };
+    if (recipe_yaml_len == 0) {
+        Err.set("qs_device_match_yaml: empty recipe yaml input");
+        return error.InvalidArg;
+    }
 
     const alloc = std.heap.c_allocator;
     var spec = matcher.parseTargetSpecFromYaml(alloc, rp[0..recipe_yaml_len]) catch |err| {
+        Err.setFmt("qs_device_match_yaml: {s}", .{@errorName(err)});
         return switch (err) {
-            error.OutOfMemory => @intFromEnum(Status.nomem),
-            else => @intFromEnum(Status.parse_err),
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ParseErr,
         };
     };
     defer spec.deinit(alloc);
@@ -248,22 +387,115 @@ pub export fn qs_device_match_yaml(
         .mismatch_reason = if (res.mismatch_reason) |r| r.ptr else null,
         .mismatch_reason_len = if (res.mismatch_reason) |r| r.len else 0,
     };
-    return @intFromEnum(Status.ok);
+    return @backingInt(Status.ok);
 }
+
+// ── Exported C11 Entry Points (audited by `cabi_error.auditExports`) ─────────
+
+pub export fn qs_device_last_error() callconv(.c) [*:0]const u8 {
+    return Err.getCString();
+}
+
+pub export fn qs_device_abi_version() callconv(.c) u32 {
+    return Err.callValue(u32, implAbiVersion, .{});
+}
+
+pub export fn qs_device_probe(flags: u32) callconv(.c) ?*QsDeviceHandle {
+    return Err.callPtr(*QsDeviceHandle, "qs_device_probe", implProbe, .{flags});
+}
+
+pub export fn qs_device_load_yaml(yaml_ptr: ?[*]const u8, yaml_len: usize) callconv(.c) ?*QsDeviceHandle {
+    return Err.callPtr(*QsDeviceHandle, "qs_device_load_yaml", implLoadYaml, .{ yaml_ptr, yaml_len });
+}
+
+pub export fn qs_device_load_file(path_z: ?[*:0]const u8) callconv(.c) ?*QsDeviceHandle {
+    return Err.callPtr(*QsDeviceHandle, "qs_device_load_file", implLoadFile, .{path_z});
+}
+
+pub export fn qs_device_free(handle: ?*QsDeviceHandle) callconv(.c) void {
+    Err.callValue(void, implFree, .{handle});
+}
+
+pub export fn qs_device_to_yaml(handle: ?*const QsDeviceHandle, out_len: ?*usize) callconv(.c) ?[*:0]u8 {
+    return Err.callPtr([*:0]u8, "qs_device_to_yaml", implToYaml, .{ handle, out_len });
+}
+
+pub export fn qs_device_to_json(handle: ?*const QsDeviceHandle, out_len: ?*usize) callconv(.c) ?[*:0]u8 {
+    return Err.callPtr([*:0]u8, "qs_device_to_json", implToJson, .{ handle, out_len });
+}
+
+pub export fn qs_device_free_string(str: ?[*:0]u8) callconv(.c) void {
+    Err.callValue(void, implFreeString, .{str});
+}
+
+pub export fn qs_device_has_feature(
+    handle: ?*const QsDeviceHandle,
+    feature_ptr: ?[*]const u8,
+    feature_len: usize,
+) callconv(.c) c_int {
+    return Err.callStatus("qs_device_has_feature", mapStatus, implHasFeature, .{ handle, feature_ptr, feature_len });
+}
+
+pub export fn qs_device_has_endpoint(
+    handle: ?*const QsDeviceHandle,
+    endpoint_ptr: ?[*]const u8,
+    endpoint_len: usize,
+) callconv(.c) c_int {
+    return Err.callStatus("qs_device_has_endpoint", mapStatus, implHasEndpoint, .{ handle, endpoint_ptr, endpoint_len });
+}
+
+pub export fn qs_device_has_tag(
+    handle: ?*const QsDeviceHandle,
+    tag_ptr: ?[*]const u8,
+    tag_len: usize,
+) callconv(.c) c_int {
+    return Err.callStatus("qs_device_has_tag", mapStatus, implHasTag, .{ handle, tag_ptr, tag_len });
+}
+
+pub export fn qs_device_get_summary(
+    handle: ?*const QsDeviceHandle,
+    out_summary: ?*QsDeviceSummary,
+) callconv(.c) c_int {
+    return Err.callStatus("qs_device_get_summary", mapStatus, implGetSummary, .{ handle, out_summary });
+}
+
+pub export fn qs_device_match_yaml(
+    handle: ?*const QsDeviceHandle,
+    recipe_yaml_ptr: ?[*]const u8,
+    recipe_yaml_len: usize,
+    out_result: ?*QsDeviceMatchResult,
+) callconv(.c) c_int {
+    return Err.callStatus("qs_device_match_yaml", mapStatus, implMatchYaml, .{ handle, recipe_yaml_ptr, recipe_yaml_len, out_result });
+}
+
+/// Exhaustive list of C-ABI exports enforced by `cabi_error.auditExports`.
+pub const exported_symbols = [_][]const u8{
+    "qs_device_last_error",
+    "qs_device_abi_version",
+    "qs_device_probe",
+    "qs_device_load_yaml",
+    "qs_device_load_file",
+    "qs_device_free",
+    "qs_device_to_yaml",
+    "qs_device_to_json",
+    "qs_device_free_string",
+    "qs_device_has_feature",
+    "qs_device_has_endpoint",
+    "qs_device_has_tag",
+    "qs_device_get_summary",
+    "qs_device_match_yaml",
+};
+
+/// Explicit allowlist of strictly infallible / void exports permitted to use `Err.callValue`.
+pub const infallible_symbols = [_][]const u8{
+    "qs_device_abi_version",
+    "qs_device_free",
+    "qs_device_free_string",
+};
 
 /// Ensures every `export fn` symbol is referenced and emitted into `libquickdevice`.
 pub fn forceExports() void {
-    _ = &qs_device_abi_version;
-    _ = &qs_device_probe;
-    _ = &qs_device_load_yaml;
-    _ = &qs_device_load_file;
-    _ = &qs_device_free;
-    _ = &qs_device_to_yaml;
-    _ = &qs_device_to_json;
-    _ = &qs_device_free_string;
-    _ = &qs_device_has_feature;
-    _ = &qs_device_has_endpoint;
-    _ = &qs_device_has_tag;
-    _ = &qs_device_get_summary;
-    _ = &qs_device_match_yaml;
+    inline for (exported_symbols) |sym_name| {
+        _ = &@field(@This(), sym_name);
+    }
 }

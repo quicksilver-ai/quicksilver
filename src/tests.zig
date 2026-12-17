@@ -66,6 +66,67 @@ test "buffer: WrapCache 16KB page boundary math" {
     try std.testing.expectEqual(@as(usize, 32768), b2.len);
 }
 
+test "types: alignUpChecked rounds up, rejects invalid alignments and overflow" {
+    const max = std.math.maxInt(usize);
+    try std.testing.expectEqual(@as(?usize, 0), qs.types.alignUpChecked(0, 256));
+    try std.testing.expectEqual(@as(?usize, 256), qs.types.alignUpChecked(1, 256));
+    try std.testing.expectEqual(@as(?usize, 256), qs.types.alignUpChecked(256, 256));
+    try std.testing.expectEqual(@as(?usize, 512), qs.types.alignUpChecked(257, 256));
+    try std.testing.expectEqual(@as(?usize, 42), qs.types.alignUpChecked(42, 1));
+    try std.testing.expectEqual(@as(?usize, qs.types.APPLE_PAGE_SIZE), qs.types.alignUpChecked(qs.types.APPLE_PAGE_SIZE, qs.types.APPLE_PAGE_SIZE));
+    // Largest value that still fits after adding alignment - 1.
+    try std.testing.expectEqual(@as(?usize, max - 255), qs.types.alignUpChecked(max - 255, 256));
+    // One past the boundary and maxInt overflow both return null.
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(max - 254, 256));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(max, 256));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(std.math.maxInt(usize), 256));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(std.math.maxInt(usize) - 16382, qs.types.APPLE_PAGE_SIZE));
+    // Zero and non-power-of-two alignments are refused.
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(1, 0));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(1, 3));
+    try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(1, 12));
+}
+
+test "types: Arena.init and allocBytes refuse align-up overflow without panicking" {
+    const Mock = struct {
+        var alloc_calls: usize = 0;
+        var last_len: usize = 0;
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            alloc_calls += 1;
+            last_len = len;
+            return .{ .raw = @ptrFromInt(0x2000), .host_ptr = null, .len = len, .domain = domain };
+        }
+    };
+    var vt = qs.backend.hip.vtable;
+    vt.bufferAlloc = Mock.bufAlloc;
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+
+    const max = std.math.maxInt(usize);
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max - 16382));
+    try std.testing.expectEqual(@as(usize, 0), Mock.alloc_calls);
+
+    // Largest capacity that does not overflow is aligned and passed through.
+    var ok = try qs.Arena.init(dev, max - 16383);
+    defer ok.deinit();
+    try std.testing.expectEqual(max - 16383, Mock.last_len);
+
+    // allocBytes fails closed when aligning the bump offset would overflow.
+    var edge: qs.Arena = .{
+        .buf = .{
+            .vt = &vt,
+            .raw = @ptrFromInt(0x2000),
+            .ptr = null,
+            .len = max - 16,
+            .domain = .unified_shared,
+        },
+        .offset = max - 16,
+    };
+    try std.testing.expectError(qs.Error.ArenaOutOfMemory, edge.allocBytes(16));
+    try std.testing.expectEqual(max - 16, edge.offset);
+}
+
 test "custom_kernel: MLX-compatible signature, shape_infos, attributes, and 31-slot guard" {
     const allocator = std.testing.allocator;
     const x = try qs.Tensor.initContiguous(null, 0, null, &.{ 4, 2048 }, .bfloat16);
@@ -169,6 +230,24 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     }
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.hip));
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.rdna4_hsa));
+
+    // Verify NVRTC and HIPRTC strict precise-mode flags disable FMA contraction, denormal flush,
+    // and enforce QS_REQUIRE_PRECISE (preventing silent QS_FAST_MATH in precise compiles).
+    const cuda_precise = qs.backend.cuda.nvrtcCompileFlags(.precise);
+    try std.testing.expectEqual(@as(usize, 5), cuda_precise.len);
+    try std.testing.expectEqualStrings("--fmad=false", std.mem.span(cuda_precise[0]));
+    try std.testing.expectEqualStrings("--prec-div=true", std.mem.span(cuda_precise[1]));
+    try std.testing.expectEqualStrings("--prec-sqrt=true", std.mem.span(cuda_precise[2]));
+    try std.testing.expectEqualStrings("--ftz=false", std.mem.span(cuda_precise[3]));
+    try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", std.mem.span(cuda_precise[4]));
+
+    const cuda_fast = qs.backend.cuda.nvrtcCompileFlags(.fast);
+    try std.testing.expectEqual(@as(usize, 2), cuda_fast.len);
+    try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", std.mem.span(cuda_fast[1]));
+
+    // HIP runtime source compilation is unsupported and refused at preflight (AOT HSACO only).
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.hip.preflightCompile(.hip_c));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.hip.vtable.kernelCompile(@ptrFromInt(0x1), .hip_c, "", "k", .precise));
 }
 
 test "backend.rdna4_hsa: strict GFX12 ISA guard accepts RDNA 4 and rejects RDNA 1-3.5 / CDNA" {
@@ -1420,7 +1499,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             "complete\t0\t2\t1\t2\tcompleted\n" ++
             "retire\t0\t2\t1\t2\tcompleted\n";
         try std.testing.expectEqualStrings(expected, rec.buf.items);
-        try expectMatchesFixture(alloc, "packages/quicklean/quicksilver/fixtures/scheduler-traces/corrected.tsv", rec.buf.items);
+        try expectMatchesFixture(alloc, "packages/quickproof/quicksilver/fixtures/scheduler-traces/corrected.tsv", rec.buf.items);
     }
 
     // 2. GPU failure poisons timeline until drained + resetTimeline installs a fresh event.
@@ -1463,7 +1542,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             "acquire\t1\t1\t0\t1\tnone\n" ++
             "commit\t1\t1\t0\t1\tnone\n";
         try std.testing.expectEqualStrings(expected_recovery, rec.buf.items);
-        try expectMatchesFixture(alloc, "packages/quicklean/quicksilver/fixtures/scheduler-traces/reset-recovery.tsv", rec.buf.items);
+        try expectMatchesFixture(alloc, "packages/quickproof/quicksilver/fixtures/scheduler-traces/reset-recovery.tsv", rec.buf.items);
     }
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
@@ -1601,6 +1680,23 @@ test "native llm: backend-neutral CPU reference oracle (llm_ref)" {
     try std.testing.expectEqual(bf(3.0), ao[1]);
     try ref.attention(&aq, &ak, &av, &ao, 1, 1, 1, 1, 2, 2, .{ .scale = 0.5, .causal = true, .causal_offset = 0 });
     try std.testing.expectEqual(bf(2.0), ao[0]);
+
+    // attention: SK > 256 keys must not overflow the fixed 256-entry score buffer.
+    {
+        const q1 = [_]u16{ bf(1.0), bf(0.0) };
+        var k300: [300 * 2]u16 = undefined;
+        var v300: [300 * 2]u16 = undefined;
+        for (0..300) |i| {
+            k300[i * 2] = bf(1.0);
+            k300[i * 2 + 1] = bf(0.0);
+            v300[i * 2] = bf(@floatFromInt(i + 1));
+            v300[i * 2 + 1] = bf(0.0);
+        }
+        var out300: [2]u16 = undefined;
+        try ref.attention(&q1, &k300, &v300, &out300, 1, 1, 1, 1, 300, 2, .{ .scale = 0.5, .causal = false });
+        // Equal scores -> uniform softmax over 300 keys -> mean value (1 + 300) / 2 = 150.5.
+        try std.testing.expectEqual(bf(150.5), out300[0]);
+    }
 
     // pagedGqaAttention: page_size 2, one page, seq_len 2.
     const pk = [_]u16{ bf(1), bf(0), bf(1), bf(0) };

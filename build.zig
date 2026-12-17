@@ -96,12 +96,20 @@ pub fn createModule(
         .optimize = optimize,
         .link_libc = true,
     });
+    const cabi_error_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/quickdevice/src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const mod = b.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+        .imports = &.{
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     mod.addIncludePath(dep.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -125,6 +133,13 @@ pub fn build(b: *std.Build) void {
         "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS when xcrun metal is available)",
     ) orelse (target.result.os.tag == .macos);
 
+    // Pure-Zig (std-only, zero libc/Metal) shared C-ABI last-error module (quickdevice + ext).
+    const cabi_error_mod = b.addModule("cabi_error", .{
+        .root_source_file = b.path("packages/quickdevice/src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Leaf format library: `quickformats` (pure std-only; zero dependency on `quicksilver`).
     const qf_mod = b.addModule("quickformats", .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
@@ -138,7 +153,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+        .imports = &.{
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     attachMetal(b, qs_mod, target);
     attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
@@ -196,6 +214,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "cabi_error", .module = cabi_error_mod }},
     });
     qdev_mod.addIncludePath(b.path("packages/quickdevice/src/c"));
     if (target.result.os.tag == .macos) {
@@ -335,6 +354,10 @@ pub fn build(b: *std.Build) void {
     qe_test_step.dependOn(&b.addRunArtifact(qe_tests).step);
     test_step.dependOn(qe_test_step);
 
+    const cabi_error_unit_tests = b.addTest(.{
+        .name = "cabi-error-unit-test",
+        .root_module = cabi_error_mod,
+    });
     const devmatch_unit_tests = b.addTest(.{
         .name = "devmatch-unit-test",
         .root_module = devmatch_mod,
@@ -348,13 +371,17 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickdevice", .module = qdev_mod }},
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     const qdev_tests = b.addTest(.{
         .name = "quickdevice-test",
         .root_module = qdev_test_mod,
     });
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
+    qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
     qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
@@ -375,13 +402,77 @@ pub fn build(b: *std.Build) void {
     qf_containers_test_step.dependOn(&b.addRunArtifact(qf_containers_tests).step);
     test_step.dependOn(qf_containers_test_step);
 
+    // Kernel Groups (#221) & Zero-Overhead Fusion (#223) shared portable C++14 kernel header.
+    const kg_ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
+    kg_ptx_cmd.setName("quickgroup-common-smoke-ptx");
+    kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2", "-fno-fast-math", "-ffp-contract=off", "-fdenormal-fp-math=ieee", "-DQS_REQUIRE_PRECISE=1", "-Wno-unused-command-line-argument", "-S", "-I" });
+    kg_ptx_cmd.addDirectoryArg(b.path("packages/groups/common/include"));
+    kg_ptx_cmd.addFileArg(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"));
+    kg_ptx_cmd.addArg("-o");
+    const kg_ptx_out = kg_ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
+
+    const kg_common_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    kg_common_mod.addAnonymousImport("qs_kernel.h", .{ .root_source_file = b.path("packages/groups/common/include/qs_kernel.h") });
+    kg_common_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
+    kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
+
+    const kg_common_tests = b.addTest(.{
+        .name = "quickgroup-common-test",
+        .filters = filters,
+        .root_module = kg_common_mod,
+    });
+    const run_kg_common = b.addRunArtifact(kg_common_tests);
+
+    const w64_precise_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libcpp = true,
+    });
+    w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
+    w64_precise_mod.addCSourceFile(.{
+        .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
+        .flags = &.{ "-std=c++14", "-DQS_REQUIRE_PRECISE=1" },
+    });
+    const run_w64_precise = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-wave64-precise-test",
+        .root_module = w64_precise_mod,
+    }));
+
+    const w64_fast_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libcpp = true,
+    });
+    w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
+    w64_fast_mod.addCSourceFile(.{
+        .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
+        .flags = &.{ "-std=c++14", "-DQS_FAST_MATH=1" },
+    });
+    const run_w64_fast = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-wave64-fast-test",
+        .root_module = w64_fast_mod,
+    }));
+
+    const kg_common_step = b.step("quickgroup-common-test", "Run quickgroup-common header, PTX emit, and Wave64 harness tests");
+    kg_common_step.dependOn(&run_kg_common.step);
+    kg_common_step.dependOn(&run_w64_precise.step);
+    kg_common_step.dependOn(&run_w64_fast.step);
+    test_step.dependOn(kg_common_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+        },
     });
     const gpu_tests = b.addTest(.{
         .filters = filters,
@@ -407,6 +498,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
@@ -417,6 +509,13 @@ pub fn build(b: *std.Build) void {
     });
     const lib_step = b.step("lib", "Build libquicksilver.dylib (C ABI: qs_ext_* + optional drop-in mlx_*)");
     lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+
+    const c_abi_tests = b.addTest(.{
+        .name = "quicksilver-c-abi-test",
+        .filters = filters,
+        .root_module = c_abi_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(c_abi_tests).step);
 
     // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`).
     const qpk_mod = b.createModule(.{
@@ -478,6 +577,27 @@ pub fn build(b: *std.Build) void {
     qdev_lib_step.dependOn(&b.addInstallArtifact(qdev_lib, .{}).step);
     qdev_lib_step.dependOn(&b.addInstallFile(b.path("packages/quickdevice/include/quickdevice.h"), "include/quickdevice.h").step);
 
+    const qdev_cabi_audit_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/cabi_audit_tool.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
+    });
+    const qdev_cabi_audit_exe = b.addExecutable(.{
+        .name = "quickdevice-cabi-audit",
+        .root_module = qdev_cabi_audit_mod,
+    });
+    const run_qdev_cabi_audit = b.addRunArtifact(qdev_cabi_audit_exe);
+    run_qdev_cabi_audit.addArtifactArg(qdev_lib);
+    run_qdev_cabi_audit.addFileArg(b.path("packages/quickdevice/src/c_abi.zig"));
+    run_qdev_cabi_audit.addFileArg(b.path("packages/quickdevice/include/quickdevice.h"));
+    run_qdev_cabi_audit.addDirectoryArg(b.path("packages/quickdevice/src"));
+    qdev_test_step.dependOn(&run_qdev_cabi_audit.step);
+
     // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build quick<metal|cuda|rdna4|hip>`).
     // Each builds a standalone shared library (`libquick<name>.{dylib,so}`) installed by `qpk`
     // into `.quickpack/backends/` and dynamically discovered via `QUICKSILVER_BACKEND_PATH`.
@@ -532,12 +652,12 @@ pub fn build(b: *std.Build) void {
         backends_step.dependOn(&binstall.step);
     }
 
-    // Standalone Lean 4 formal verification checks (`zig build quicklean`) + combined gate (`zig build check`).
-    const quicklean_cmd = b.addSystemCommand(&.{ "bash", "packages/quicklean/check.sh" });
-    const quicklean_step = b.step("quicklean", "Run Lean 4 formal equivalence & barrier soundness checks (0 sorry, optional MLX_SRC pin)");
-    quicklean_step.dependOn(&quicklean_cmd.step);
+    // Standalone Lean 4 formal verification checks (`zig build quickproof`) + combined gate (`zig build check`).
+    const quickproof_cmd = b.addSystemCommand(&.{ "bash", "packages/quickproof/check.sh" });
+    const quickproof_step = b.step("quickproof", "Run Lean 4 formal equivalence & barrier soundness checks (0 sorry, optional MLX_SRC pin)");
+    quickproof_step.dependOn(&quickproof_cmd.step);
 
-    const check_step = b.step("check", "Run both headless Zig unit tests (`test`) and Lean 4 formal proofs (`quicklean`)");
+    const check_step = b.step("check", "Run both headless Zig unit tests (`test`) and Lean 4 formal proofs (`quickproof`)");
     check_step.dependOn(test_step);
-    check_step.dependOn(quicklean_step);
+    check_step.dependOn(quickproof_step);
 }

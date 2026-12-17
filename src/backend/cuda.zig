@@ -184,6 +184,23 @@ const Kernel = struct {
         _ = k.d.cu.cuModuleUnload(k.module);
     }
 };
+pub fn nvrtcCompileFlags(mode: types.MathMode) []const [*:0]const u8 {
+    return switch (mode) {
+        .precise => &.{
+            "--fmad=false",
+            "--prec-div=true",
+            "--prec-sqrt=true",
+            "--ftz=false",
+            "-DQS_REQUIRE_PRECISE=1",
+        },
+        // Note: NVRTC has no distinct relaxed math mode; `.relaxed` explicitly maps to `--use_fast_math` + `-DQS_FAST_MATH=1`.
+        .fast, .relaxed => &.{
+            "--use_fast_math",
+            "-DQS_FAST_MATH=1",
+        },
+    };
+}
+
 fn kernelRelease(p: H) void { release(as(Kernel,p)); }
 fn loadPtxModule(d: *Device, ptx: [*:0]const u8, name: [:0]const u8) Error!hal.CompiledKernel {
     const failed = error.PipelineCompileFailed;
@@ -237,9 +254,12 @@ fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u
     defer _ = rtc.nvrtcDestroyProgram(&prog);
     var buf: [64]u8 = undefined;
     const arch = std.fmt.bufPrintSentinel(&buf,"--gpu-architecture=compute_{d}{d}",.{d.major,d.minor},0) catch return failed;
-    const opts = [_][*:0]const u8{arch.ptr,if (mode == .precise) "--fmad=false" else "--use_fast_math"};
+    const mode_flags = nvrtcCompileFlags(mode);
+    var opts: [8][*:0]const u8 = undefined;
+    opts[0] = arch.ptr;
+    for (mode_flags, 0..) |flag, i| opts[i + 1] = flag;
     var size: usize = 0;
-    if (rtc.nvrtcCompileProgram(prog,opts.len,&opts) != 0) {
+    if (rtc.nvrtcCompileProgram(prog, @intCast(mode_flags.len + 1), &opts) != 0) {
         try check(rtc.nvrtcGetProgramLogSize(prog,&size),"nvrtcGetProgramLogSize",failed);
         const log = try alloc.alloc(u8,size);
         defer alloc.free(log);

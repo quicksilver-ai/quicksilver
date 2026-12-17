@@ -23,7 +23,7 @@ pub const Arena = struct {
     high_water: usize = 0,
 
     pub fn init(dev: device.Device, capacity_bytes: usize) Error!Arena {
-        const cap = types.alignUp(@max(capacity_bytes, types.APPLE_PAGE_SIZE), types.APPLE_PAGE_SIZE);
+        const cap = types.alignUpChecked(@max(capacity_bytes, types.APPLE_PAGE_SIZE), types.APPLE_PAGE_SIZE) orelse return Error.InvalidShape;
         const buf = try buffer.Buffer.alloc(dev, cap);
         return .{ .buf = buf };
     }
@@ -55,7 +55,7 @@ pub const Arena = struct {
     }
 
     pub fn allocBytes(self: *Arena, nbytes: usize) Error!struct { byte_offset: usize, host_ptr: ?[*]u8 } {
-        const start = types.alignUp(self.offset, ARENA_ALIGN);
+        const start = types.alignUpChecked(self.offset, ARENA_ALIGN) orelse return Error.ArenaOutOfMemory;
         const size = @max(nbytes, 16);
         const end = std.math.add(usize, start, size) catch return Error.ArenaOutOfMemory;
         if (end > self.buf.len) return Error.ArenaOutOfMemory;
