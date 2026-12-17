@@ -1651,6 +1651,67 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
     _ = try ledger.end(hb, 0, null);
     for (donated) |pid| try ledger.releaseRadixPage(pid);
     try std.testing.expectEqual(@as(u32, 8), ledger.stats().free_pages);
+
+    // Same-batch dual-COW: A and B are the ONLY two holders of shared page P (refs == 2 after radix release);
+    // both rewind mid-page and bind in ONE batch -> BOTH must COW off P into distinct dst pages,
+    // P enters draining while pinned, cancel restores P.refs == 2, and ok recycles P cleanly!
+    {
+        const h_seed = try ledger.open();
+        const t4 = [_]i32{ 1, 2, 3, 4 };
+        const l_seed = try ledger.bind(0, &.{.{ .seq = h_seed, .append = 4, .tokens = &t4 }}, .{});
+        try ledger.complete(l_seed, .ok);
+        var shared: [1]u32 = undefined;
+        _ = try ledger.end(h_seed, 4, &shared);
+        const p = shared[0];
+
+        const sa = try ledger.open();
+        const sb = try ledger.open();
+        try std.testing.expectEqual(@as(u32, 4), try ledger.attachPrefix(sa, &shared, &t4));
+        try std.testing.expectEqual(@as(u32, 4), try ledger.attachPrefix(sb, &shared, &t4));
+        try ledger.releaseRadixPage(p); // Now ONLY sa and sb hold p (refs == 2)
+        try std.testing.expectEqual(@as(u32, 2), try ledger.pageRefs(p));
+        _ = try ledger.rewind(sa, 2);
+        _ = try ledger.rewind(sb, 2);
+
+        const ta = [_]i32{ 101, 102 };
+        const tb = [_]i32{ 201, 202 };
+        const l_cancel = try ledger.bind(0, &.{
+            .{ .seq = sa, .append = 2, .tokens = &ta },
+            .{ .seq = sb, .append = 2, .tokens = &tb },
+        }, .{});
+        const vc2 = ledger.leaseView(l_cancel).?;
+        try std.testing.expectEqual(@as(usize, 2), vc2.cow_copies.len);
+        try std.testing.expectEqual(p, vc2.cow_copies[0].src_page);
+        try std.testing.expectEqual(p, vc2.cow_copies[1].src_page);
+        try std.testing.expect(vc2.cow_copies[0].dst_page != p);
+        try std.testing.expect(vc2.cow_copies[1].dst_page != p);
+        try std.testing.expect(vc2.cow_copies[0].dst_page != vc2.cow_copies[1].dst_page);
+        try std.testing.expectEqual(@as(u32, 2), vc2.cow_copies[0].copy_tokens);
+        try std.testing.expectEqual(@as(u32, 2), vc2.cow_copies[1].copy_tokens);
+        try std.testing.expectEqual(kv.PageState.draining, try ledger.pageState(p));
+        try std.testing.expectEqual(@as(u32, 1), try ledger.pagePins(p));
+
+        // Cancel restores p back to .held with refs == 2 and recycles both dst pages.
+        try ledger.complete(l_cancel, .cancelled);
+        try std.testing.expectEqual(kv.PageState.held, try ledger.pageState(p));
+        try std.testing.expectEqual(@as(u32, 2), try ledger.pageRefs(p));
+        try std.testing.expectEqual(p, (try ledger.seqPages(sa))[0]);
+        try std.testing.expectEqual(p, (try ledger.seqPages(sb))[0]);
+
+        // Re-bind and complete OK -> both sequences have distinct private pages and p is recycled free.
+        const l_ok = try ledger.bind(0, &.{
+            .{ .seq = sa, .append = 2, .tokens = &ta },
+            .{ .seq = sb, .append = 2, .tokens = &tb },
+        }, .{});
+        try ledger.complete(l_ok, .ok);
+        try std.testing.expectEqual(kv.PageState.free, try ledger.pageState(p));
+        try std.testing.expect((try ledger.seqPages(sa))[0] != (try ledger.seqPages(sb))[0]);
+        try std.testing.expectEqualSlices(i32, &.{ 1, 2, 101, 102 }, try ledger.seqTokens(sa));
+        try std.testing.expectEqualSlices(i32, &.{ 1, 2, 201, 202 }, try ledger.seqTokens(sb));
+        _ = try ledger.end(sa, 0, null);
+        _ = try ledger.end(sb, 0, null);
+        try std.testing.expectEqual(@as(u32, 8), ledger.stats().free_pages);
+    }
 }
 
 test "kv ledger E07/B03: end(keep_len) donates only full committed pages under min(keep_len,len) and attachPrefix verifies tokens" {
@@ -1777,10 +1838,11 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         try std.testing.expectEqual(kv.SeqState.failed, try ledger.seqState(h));
         try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h));
         try std.testing.expectEqual(@as(usize, 0), (try ledger.seqTokens(h)).len);
-        // Failed sequence refuses further binds and donates nothing on end.
+        // Failed sequence refuses further binds and refuses prefix donation (keep_len > 0); end(h, 0, null) succeeds.
         try std.testing.expectError(kv.Error.InvalidState, ledger.bind(0, &.{.{ .seq = h }}, .{}));
         var dummy: [1]u32 = undefined;
-        const er = try ledger.end(h, 4, &dummy);
+        try std.testing.expectError(kv.Error.InvalidState, ledger.end(h, 4, &dummy));
+        const er = try ledger.end(h, 0, null);
         try std.testing.expectEqual(@as(u32, 0), er.donated_pages);
         try std.testing.expect(er.finalized);
     }

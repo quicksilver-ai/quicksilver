@@ -499,11 +499,16 @@ pub const Ledger = struct {
             }
             self.allocator.free(staged_tokens);
         }
+        const needs_cow = self.allocator.alloc(bool, items.len) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(needs_cow);
 
         for (items, 0..) |item, i| {
             const seq = &self.slots[item.seq.slot];
-            const end_pos: u32 = seq.pending_len + item.append;
+            const start_pos: u32 = seq.pending_len;
+            const end_pos: u32 = start_pos + item.append;
             const needed_pages: u32 = ceilDiv(end_pos, ps);
+            needs_cow[i] = item.append > 0 and (start_pos % ps) != 0 and
+                self.pages[seq.pages.items[start_pos / ps]].refs > 1;
             seq.pages.ensureTotalCapacity(self.allocator, needed_pages) catch return Error.OutOfMemory;
             seq.tokens.ensureTotalCapacity(self.allocator, end_pos) catch return Error.OutOfMemory;
             seq.open_leases.ensureTotalCapacity(self.allocator, seq.open_leases.items.len + 1) catch return Error.OutOfMemory;
@@ -534,7 +539,7 @@ pub const Ledger = struct {
             if (item.append > 0 and (start_pos % ps) != 0) {
                 const boundary_idx: u32 = start_pos / ps;
                 const src_pid = seq.pages.items[boundary_idx];
-                if (self.pages[src_pid].refs > 1) {
+                if (needs_cow[i]) {
                     const dst_pid = self.popFreePageAssumeAvailable();
                     self.pages[dst_pid] = .{ .state = .held, .refs = 1, .radix_refs = 0, .pins = 0, .committed_tokens = null };
                     // Pin src before dropping seq's ref so src stays alive (held/draining) during GPU COW copy.
@@ -598,7 +603,9 @@ pub const Ledger = struct {
             });
             seq.pending_len = end_pos;
         }
-        // Ownership of individual staged_tokens[i] moved into seq.open_leases; free outer slice only.
+        // Ownership of individual staged_tokens[i] moved into seq.open_leases; free outer slices only.
+        std.debug.assert(cow_cursor == total_cow);
+        self.allocator.free(needs_cow);
         self.allocator.free(staged_tokens);
 
         self.active_leases.appendAssumeCapacity(.{
@@ -864,11 +871,10 @@ pub const Ledger = struct {
 
         var donated_pages: u32 = 0;
         if (keep_len > 0) {
+            if (seq.state != .live) return Error.InvalidState;
             if (seq.open_leases.items.len != 0) return Error.ActiveLease;
             const dst = out_donated_pages orelse return Error.InvalidArgument;
-            if (seq.state == .live) {
-                donated_pages = try self.donateFullPagesInternal(seq, keep_len, dst);
-            }
+            donated_pages = try self.donateFullPagesInternal(seq, keep_len, dst);
         }
 
         // Transition live/failed -> ending.
