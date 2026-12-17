@@ -811,81 +811,122 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
     try std.testing.expect(!einfos[6].has_strides); // Q_strides in header helper ignored
 }
 
-test "native llm: paged KV validation rejects stale slots, bad ownership, aliasing, OOB and duplicate writes" {
+test "native llm: PageTable and paged KV guards reject stale leases, anonymous pages, pins, gaps and non-causal multi-query windows" {
     const llm = qs.llm;
+    const PageTable = qs.ext.PageTable;
+    const PageLease = qs.ext.PageLease;
+
+    var pool = try PageTable.init(std.testing.allocator, 4);
+    defer pool.deinit();
+    var wrong_pool = try PageTable.init(std.testing.allocator, 2);
+    defer wrong_pool.deinit();
+
+    // Sentinel slot IDs are rejected on allocation.
+    try std.testing.expectError(error.InvalidShape, pool.allocPageForSlot(qs.ext.kv_pool.unowned_page));
+    try std.testing.expectError(error.InvalidShape, pool.allocPageForSlot(qs.ext.kv_pool.anonymous_slot));
+
+    const p0_s1 = try pool.allocPageForSlot(1); // page 0 -> slot 1
+    const p1_s2 = try pool.allocPageForSlot(2); // page 1 -> slot 2
+    const p2_s1 = try pool.allocPageForSlot(1); // page 2 -> slot 1
+    const p3_anon = try pool.allocAnonymous(); // page 3 -> anonymous_slot (never matches slot 0)
+    try std.testing.expectEqual(qs.ext.kv_pool.anonymous_slot, pool.pageOwner(p3_anon));
+    try std.testing.expectError(error.UnsupportedOperation, pool.freeAnonymous(p0_s1.page_id));
+
     var dummy_k: u8 = 0;
     var dummy_v: u8 = 0;
     var dummy_in: u8 = 0;
     const k_cache = try qs.Tensor.initContiguous(&dummy_k, 0, null, &.{ 4, 4, 2, 64 }, .bfloat16);
     const v_cache = try qs.Tensor.initContiguous(&dummy_v, 0, null, &.{ 4, 4, 2, 64 }, .bfloat16);
-    const owners = [_]u32{ 1, 2, 1, llm.PagedKVCache.unowned_page };
-    const cache: llm.PagedKVCache = .{ .key = k_cache, .value = v_cache, .page_owners = &owners };
+    const cache: llm.PagedKVCache = .{ .key = k_cache, .value = v_cache, .pool = &pool };
     try cache.validate();
 
-    // Overlapping key/value buffers and wrong owners length must fail.
-    try std.testing.expectError(error.InvalidShape, (llm.PagedKVCache{ .key = k_cache, .value = k_cache }).validate());
-    try std.testing.expectError(error.InvalidShape, (llm.PagedKVCache{ .key = k_cache, .value = v_cache, .page_owners = owners[0..2] }).validate());
+    // Overlapping key/value buffers and mismatched pool page count must fail.
+    try std.testing.expectError(error.InvalidShape, (llm.PagedKVCache{ .key = k_cache, .value = k_cache, .pool = &pool }).validate());
+    try std.testing.expectError(error.InvalidShape, (llm.PagedKVCache{ .key = k_cache, .value = v_cache, .pool = &wrong_pool }).validate());
 
     const k_in = try qs.Tensor.initContiguous(&dummy_in, 0, null, &.{ 2, 2, 2, 64 }, .bfloat16);
     const v_in = try qs.Tensor.initContiguous(&dummy_in, 4096, null, &.{ 2, 2, 2, 64 }, .bfloat16);
     const seqs_ok = [_]llm.PagedSequence{
-        .{ .slot_id = 1, .generation = 3, .expected_generation = 3, .pages = &.{ 0, 2 }, .len = 2 },
-        .{ .slot_id = 2, .generation = 1, .expected_generation = 1, .pages = &.{1}, .len = 2 },
+        .{ .slot_id = 1, .pages = &.{ p0_s1, p2_s1 }, .len = 2 },
+        .{ .slot_id = 2, .pages = &.{p1_s2}, .len = 2 },
     };
     var out_next: [2]llm.PagedSequence = undefined;
     try llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, null, &out_next);
 
-    // 1. Stale slot generation mismatch.
-    var bad_gen = seqs_ok;
-    bad_gen[0].generation = 2;
-    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &bad_gen, k_in, v_in, null, &out_next));
+    // 1. Anonymous page must NEVER match slot_id == 0 (or any valid slot).
+    const anon_lease: PageLease = .{ .page_id = p3_anon, .generation = pool.pageGeneration(p3_anon) };
+    var anon_seq = [_]llm.PagedSequence{.{ .slot_id = 0, .pages = &.{anon_lease}, .len = 0 }};
+    const k_in1 = try qs.Tensor.initContiguous(&dummy_in, 0, null, &.{ 1, 2, 2, 64 }, .bfloat16);
+    const v_in1 = try qs.Tensor.initContiguous(&dummy_in, 4096, null, &.{ 1, 2, 2, 64 }, .bfloat16);
+    var out1: [1]llm.PagedSequence = undefined;
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &anon_seq, k_in1, v_in1, null, &out1));
 
-    // 2. Unowned page or page owned by another slot.
+    // Free anonymous page cleanly and reallocate to slot 0 to verify pool-owned generation invalidation.
+    try pool.freeAnonymous(p3_anon);
+    const p3_s0_old = try pool.allocPageForSlot(0);
+    // Pinning blocks freePageForSlot; unpinning allows it and bumps generation.
+    try pool.pin(p3_s0_old, 0);
+    try std.testing.expect(pool.isPagePinned(p3_s0_old.page_id));
+    try std.testing.expectError(error.UnsupportedOperation, pool.freePageForSlot(p3_s0_old, 0));
+    pool.unpin(p3_s0_old.page_id);
+    // Wrong slot on free fails.
+    try std.testing.expectError(error.InvalidShape, pool.freePageForSlot(p3_s0_old, 99));
+    // Correct owner frees and bumps generation; stale lease fails while free AND after reallocation to the same slot!
+    try pool.freePageForSlot(p3_s0_old, 0);
+    anon_seq[0] = .{ .slot_id = 0, .pages = &.{p3_s0_old}, .len = 0 };
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &anon_seq, k_in1, v_in1, null, &out1));
+    const p3_s0_new = try pool.allocPageForSlot(0);
+    try std.testing.expectEqual(p3_s0_old.page_id, p3_s0_new.page_id);
+    try std.testing.expect(p3_s0_new.generation > p3_s0_old.generation);
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &anon_seq, k_in1, v_in1, null, &out1));
+    anon_seq[0] = .{ .slot_id = 0, .pages = &.{p3_s0_new}, .len = 0 };
+    try llm.validatePagedAppend(cache, &anon_seq, k_in1, v_in1, null, &out1);
+
+    // 2. Wrong owner and out-of-bounds physical page ID.
     var bad_owner = seqs_ok;
-    bad_owner[1].pages = &.{3}; // unowned
+    bad_owner[1].pages = &.{p0_s1}; // owned by slot 1, not slot 2
     try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &bad_owner, k_in, v_in, null, &out_next));
-    bad_owner[1].pages = &.{0}; // owned by slot 1
-    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &bad_owner, k_in, v_in, null, &out_next));
-
-    // 3. Out-of-bounds physical page ID.
     var bad_pid = seqs_ok;
-    bad_pid[1].pages = &.{4};
+    bad_pid[1].pages = &.{.{ .page_id = 4, .generation = 1 }};
     try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &bad_pid, k_in, v_in, null, &out_next));
 
-    // 4. Duplicate physical page within one sequence or across sequences (even without page_owners).
-    const cache_no_owners: llm.PagedKVCache = .{ .key = k_cache, .value = v_cache };
+    // 3. Duplicate physical page within one sequence.
     var dup_in_seq = seqs_ok;
-    dup_in_seq[0].pages = &.{ 0, 0 };
-    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache_no_owners, &dup_in_seq, k_in, v_in, null, &out_next));
-    var dup_across = seqs_ok;
-    dup_across[1].pages = &.{2};
-    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache_no_owners, &dup_across, k_in, v_in, null, &out_next));
+    dup_in_seq[0].pages = &.{ p0_s1, p0_s1 };
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &dup_in_seq, k_in, v_in, null, &out_next));
 
-    // 5. Capacity overflow (sequential) and OOB explicit position.
+    // 4. Capacity overflow (sequential) and OOB explicit position.
     var full_seq = seqs_ok;
     full_seq[1].len = 3; // capacity is 1*4 = 4, appending 2 overflows
     try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &full_seq, k_in, v_in, null, &out_next));
     try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 2, 3, 2, 4 }, &out_next));
 
-    // 6. Overlapping duplicate target write position in the same step.
-    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 5, 5, 2, 3 }, &out_next));
-    // Distinct valid positions pass.
-    try llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 6, 2, 3, 0 }, &out_next);
+    // 5. Explicit positions MUST be a bijection of [len, len + s_new):
+    //    rejects gaps ({6, 2, ...}, {2, 4, ...}), overwrites below len ({1, 2, ...}), and duplicates ({2, 2, ...}).
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 6, 2, 3, 0 }, &out_next));
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 2, 4, 2, 3 }, &out_next));
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 1, 2, 2, 3 }, &out_next));
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 2, 2, 2, 3 }, &out_next));
+    // Exact contiguous permutation of [2, 4) passes.
+    try llm.validatePagedAppend(cache, &seqs_ok, k_in, v_in, &.{ 3, 2, 2, 3 }, &out_next);
 
-    // 7. Input buffer overlapping cache buffer rejected.
+    // 6. Input buffer overlapping cache buffer rejected.
     const k_alias = try qs.Tensor.initContiguous(&dummy_k, 0, null, &.{ 2, 2, 2, 64 }, .bfloat16);
     try std.testing.expectError(error.InvalidShape, llm.validatePagedAppend(cache, &seqs_ok, k_alias, v_in, null, &out_next));
 
-    // 8. Paged attention validation: softcap < 0, NaN, causal SQ > len, and valid GQA batch.
+    // 7. Paged attention validation: softcap < 0, NaN, causal SQ > len, non-causal window with SQ > 1 vs SQ == 1.
     const q = try qs.Tensor.initContiguous(&dummy_in, 8192, null, &.{ 2, 2, 4, 64 }, .bfloat16);
-    try std.testing.expectEqual(@as(usize, 2), try llm.validatePagedAttention(q, cache, &seqs_ok, .{ .scale = 0.125, .window_size = 2, .softcap = 30.0 }));
+    const q1 = try qs.Tensor.initContiguous(&dummy_in, 8192, null, &.{ 2, 1, 4, 64 }, .bfloat16);
+    try std.testing.expectEqual(@as(usize, 2), try llm.validatePagedAttention(q, cache, &seqs_ok, .{ .scale = 0.125, .causal = true, .window_size = 2, .softcap = 30.0 }));
     try std.testing.expectError(error.InvalidShape, llm.validatePagedAttention(q, cache, &seqs_ok, .{ .scale = 0.125, .softcap = -1.0 }));
     try std.testing.expectError(error.InvalidShape, llm.validatePagedAttention(q, cache, &seqs_ok, .{ .scale = 0.125, .softcap = std.math.nan(f32) }));
+    try std.testing.expectError(error.InvalidShape, llm.validatePagedAttention(q, cache, &seqs_ok, .{ .scale = 0.125, .causal = false, .window_size = 2 }));
+    try std.testing.expectEqual(@as(usize, 2), try llm.validatePagedAttention(q1, cache, &seqs_ok, .{ .scale = 0.125, .causal = false, .window_size = 2 }));
     var short_seq = seqs_ok;
     short_seq[1].len = 1; // SQ=2 > len=1 under causal
     try std.testing.expectError(error.InvalidShape, llm.validatePagedAttention(q, cache, &short_seq, .{ .scale = 0.125, .causal = true }));
-    try std.testing.expectEqual(@as(usize, 2), try llm.validatePagedAttention(q, cache, &short_seq, .{ .scale = 0.125, .causal = false }));
+    try std.testing.expectEqual(@as(usize, 2), try llm.validatePagedAttention(q, cache, &short_seq, .{ .scale = 0.125, .causal = false, .window_size = 0 }));
 
-    // 9. Metal preflight allows f32 RoPE alongside bf16.
+    // 8. Metal preflight allows f32 RoPE alongside bf16.
     try std.testing.expect(llm.firstUnsupported(.metal, .fast_lossless, &.{.{ .op = .rope, .dtype = .float32 }}) == null);
 }

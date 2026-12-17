@@ -11,6 +11,8 @@ pub const Weight = fused.QuantWeight;
 pub const Activation = enum { silu, gelu };
 pub const RopeLayout = fused.RopeLayoutKind;
 pub const RopePositions = fused.RopePositionsConfig;
+pub const PageLease = qs.ext.kv_pool.PageLease;
+pub const PageTable = qs.ext.kv_pool.PageTable;
 pub const Op = enum { gather, rms_norm, linear, gated, add, rope, attention, append_kv, top_k, grouped_linear, combine, recurrent, cast };
 pub const Requirement = struct { op: Op, dtype: qs.DType = .bfloat16 };
 
@@ -77,18 +79,76 @@ pub fn outputWidth(w: Weight, k: i32) Error!i32 {
 }
 
 pub const Step = struct {
+    const PinnedPage = struct {
+        pool: *PageTable,
+        page_id: u32,
+    };
+
     ctx: *qs.Context,
     scratch: *qs.Arena,
     mark: qs.ArenaMark,
     cmd: qs.CommandBuffer,
     enc: qs.Encoder,
     phase: enum { recording, submitted, complete, failed, closed } = .recording,
+    pinned_inline: [256]PinnedPage = undefined,
+    pinned_inline_len: usize = 0,
+    pinned_extra: std.ArrayListUnmanaged(PinnedPage) = .empty,
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
         var cmd = try ctx.beginCommandBuffer(false);
         errdefer cmd.release();
         return .{ .ctx = ctx, .scratch = scratch, .mark = scratch.mark(), .cmd = cmd, .enc = try cmd.beginCompute() };
+    }
+
+    fn isAlreadyPinned(self: *const Step, pool: *PageTable, page_id: u32) bool {
+        for (self.pinned_inline[0..self.pinned_inline_len]) |p| {
+            if (p.pool == pool and p.page_id == page_id) return true;
+        }
+        for (self.pinned_extra.items) |p| {
+            if (p.pool == pool and p.page_id == page_id) return true;
+        }
+        return false;
+    }
+
+    fn pinPage(self: *Step, pool: *PageTable, lease: PageLease, slot_id: u32) Error!void {
+        if (self.isAlreadyPinned(pool, lease.page_id)) return;
+        try pool.pin(lease, slot_id);
+        errdefer pool.unpin(lease.page_id);
+        const entry: PinnedPage = .{ .pool = pool, .page_id = lease.page_id };
+        if (self.pinned_inline_len < self.pinned_inline.len) {
+            self.pinned_inline[self.pinned_inline_len] = entry;
+            self.pinned_inline_len += 1;
+        } else {
+            self.pinned_extra.append(self.ctx.allocator, entry) catch return error.OutOfMemory;
+        }
+    }
+
+    fn unpinSince(self: *Step, inline_mark: usize, extra_mark: usize) void {
+        while (self.pinned_extra.items.len > extra_mark) {
+            const p = self.pinned_extra.pop().?;
+            p.pool.unpin(p.page_id);
+        }
+        while (self.pinned_inline_len > inline_mark) {
+            self.pinned_inline_len -= 1;
+            const p = self.pinned_inline[self.pinned_inline_len];
+            p.pool.unpin(p.page_id);
+        }
+    }
+
+    fn unpinAll(self: *Step) void {
+        self.unpinSince(0, 0);
+    }
+
+    fn pinSequences(self: *Step, pool: *PageTable, sequences: []const PagedSequence) Error!void {
+        const prev_inline = self.pinned_inline_len;
+        const prev_extra = self.pinned_extra.items.len;
+        errdefer self.unpinSince(prev_inline, prev_extra);
+        for (sequences) |seq| {
+            for (seq.pages) |lease| {
+                try self.pinPage(pool, lease, seq.slot_id);
+            }
+        }
     }
 
     /// Submit once. This step remains the owner of the completion handle.
@@ -102,16 +162,22 @@ pub const Step = struct {
 
     pub fn wait(self: *Step) Error!qs.GpuTiming {
         if (self.phase != .submitted) return error.CommandBufferExecutionFailed;
-        errdefer self.phase = .failed;
+        errdefer {
+            self.unpinAll();
+            self.phase = .failed;
+        }
         const timing = try self.cmd.wait();
+        self.unpinAll();
         self.phase = .complete;
         return timing;
     }
 
-    /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
+    /// Cancels unsubmitted work. A submitted step must drain before arena reuse and page unpin.
     pub fn deinit(self: *Step) void {
         if (self.phase == .closed) return;
         if (self.phase == .submitted) _ = self.wait() catch {};
+        self.unpinAll();
+        self.pinned_extra.deinit(self.ctx.allocator);
         self.enc.end();
         self.cmd.release();
         self.scratch.restore(self.mark);
@@ -238,9 +304,11 @@ pub const Step = struct {
         return next;
     }
 
-    /// Append `k`, `v` (`[B, S_new, HKV, D]`) into a caller-owned `PagedKVCache` for `sequences[0..B]`.
+    /// Append `k`, `v` (`[B, S_new, HKV, D]`) into a pool-validated `PagedKVCache` for `sequences[0..B]`.
+    /// Pins every referenced page in `cache.pool` until `wait()` / `deinit()` drains GPU work.
     /// When `positions` is null, appends sequentially at `[seq.len .. seq.len + S_new)`.
-    /// When `positions` (`[B * S_new]` logical positions) is provided, validates bounds and rejects duplicate writes.
+    /// When `positions` (`[B * S_new]`) is provided, each sequence's positions must be a bijection of
+    /// `[seq.len .. seq.len + S_new)` (zero gaps, zero overwrites below `seq.len`).
     /// Writes updated sequence views into `out_next[0..B]`; publish them only after `wait()` succeeds.
     pub fn appendPagedKV(
         self: *Step,
@@ -260,24 +328,22 @@ pub const Step = struct {
         const page_size: u32 = @intCast(cache.key.shape[1]);
         const total_m: usize = b_count * @as(usize, s_new);
         const slot_mapping = try self.scratch.allocTensor(&.{@intCast(total_m)}, .int32);
+        try self.pinSequences(cache.pool, sequences);
         errdefer self.phase = .failed;
 
         if (slot_mapping.hostSlice(i32)) |dst| {
             populatePagedSlots(sequences, page_size, s_new, positions, dst, out_next);
         } else {
-            // Discrete GPU path without host-mapped scratch: stage per-token slots in chunks on the stack.
             var stage: [256]i32 = undefined;
             var written: usize = 0;
             const raw = slot_mapping.mtl_buf orelse return error.UnsupportedOperation;
             for (sequences, 0..) |seq, b| {
                 var next_seq = seq;
-                var max_end: u32 = seq.len;
                 for (0..s_new) |s| {
                     const pos: u32 = if (positions) |ps| ps[b * s_new + s] else seq.len + @as(u32, @intCast(s));
-                    const phys_slot = seq.pages[pos / page_size] * page_size + (pos % page_size);
+                    const phys_slot = seq.pages[pos / page_size].page_id * page_size + (pos % page_size);
                     stage[written % stage.len] = @intCast(phys_slot);
                     written += 1;
-                    if (pos + 1 > max_end) max_end = pos + 1;
                     if (written % stage.len == 0 or written == total_m) {
                         const chunk_len = if (written % stage.len == 0) stage.len else written % stage.len;
                         const start_idx = written - chunk_len;
@@ -289,7 +355,7 @@ pub const Step = struct {
                         );
                     }
                 }
-                next_seq.len = max_end;
+                next_seq.len = seq.len + s_new;
                 out_next[b] = next_seq;
             }
         }
@@ -298,7 +364,8 @@ pub const Step = struct {
     }
 
     /// Attend to the visible prefix only, retaining physical capacity strides.
-    /// Supports causal masking, sliding window (`window_size > 0`), and logit softcap (`softcap > 0`).
+    /// Supports causal masking, sliding window (`window_size > 0`; requires `causal` or `SQ == 1`),
+    /// and logit softcap (`softcap > 0`).
     pub fn attention(self: *Step, q: Tensor, cache: KV, config: Attention) Error!Tensor {
         try self.check(.attention, q);
         try cache.validate();
@@ -309,6 +376,7 @@ pub const Step = struct {
         }
         const rows: u32 = @intCast(q.shape[2]);
         if (config.causal and rows > cache.len) return error.InvalidShape;
+        if (!config.causal and config.window_size > 0 and rows > 1) return error.InvalidShape;
         const offset = if (config.causal) cache.len - rows else 0;
         var k = cache.key;
         var v = cache.value;
@@ -330,8 +398,10 @@ pub const Step = struct {
         return out;
     }
 
-    /// Attend over a batch of validated `PagedSequence` views (`q [B, SQ, HQ, D]` -> `[B, SQ, HQ, D]`).
-    /// Supports causal masking, sliding window (`window_size > 0`), and logit softcap (`softcap > 0`).
+    /// Attend over a batch of pool-validated `PagedSequence` views (`q [B, SQ, HQ, D]` -> `[B, SQ, HQ, D]`).
+    /// Pins every referenced page in `cache.pool` until `wait()` / `deinit()` drains GPU work.
+    /// Supports causal masking, sliding window (`window_size > 0`; requires `causal` or `SQ == 1`),
+    /// and logit softcap (`softcap > 0`).
     pub fn pagedAttention(
         self: *Step,
         q: Tensor,
@@ -347,13 +417,14 @@ pub const Step = struct {
         const bt_tensor = try self.scratch.allocTensor(&.{ @intCast(b_count), @intCast(max_pages) }, .int32);
         const sl_tensor = try self.scratch.allocTensor(&.{@intCast(b_count)}, .int32);
         const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
+        try self.pinSequences(cache.pool, sequences);
         errdefer self.phase = .failed;
 
         if (bt_tensor.hostSlice(i32)) |bt_dst| {
             @memset(bt_dst, -1);
             for (sequences, 0..) |seq, b| {
-                for (seq.pages, 0..) |pid, p| {
-                    bt_dst[b * max_pages + p] = @intCast(pid);
+                for (seq.pages, 0..) |lease, p| {
+                    bt_dst[b * max_pages + p] = @intCast(lease.page_id);
                 }
             }
         } else {
@@ -365,7 +436,7 @@ pub const Step = struct {
                     const chunk = @min(row_buf.len, max_pages - col);
                     for (0..chunk) |i| {
                         const idx = col + i;
-                        row_buf[i] = if (idx < seq.pages.len) @intCast(seq.pages[idx]) else -1;
+                        row_buf[i] = if (idx < seq.pages.len) @intCast(seq.pages[idx].page_id) else -1;
                     }
                     try self.ctx.dev.vt.copyH2D(
                         self.ctx.queue.raw,
@@ -511,16 +582,21 @@ pub const KV = struct {
     }
 };
 
-/// Caller-owned paged KV cache backing storage for one attention layer:
-/// `key` and `value` have shape `[num_pages, page_size, kv_heads, head_dim]`.
+/// Pool-owned paged KV cache backing storage for one attention layer:
+/// `key` and `value` have shape `[num_pages, page_size, kv_heads, head_dim]`, and `pool`
+/// is the mandatory single owner of page allocation, slot ownership, generation, and pins.
 pub const PagedKVCache = struct {
     key: Tensor,
     value: Tensor,
-    /// Optional per-page owner tag (`slot_id` of owning sequence, or `unowned_page` if free).
-    /// When present, length must equal `num_pages`.
-    page_owners: ?[]const u32 = null,
+    pool: *PageTable,
 
-    pub const unowned_page: u32 = qs.ext.kv_pool.unowned_page;
+    pub fn fromPool(kv_pool: *qs.ext.KvPool, layer_idx: usize) Error!PagedKVCache {
+        return .{
+            .key = try kv_pool.kTensor(layer_idx),
+            .value = try kv_pool.vTensor(layer_idx),
+            .pool = &kv_pool.pages,
+        };
+    }
 
     pub fn validate(self: PagedKVCache) Error!void {
         try same(self.key, self.value);
@@ -530,21 +606,18 @@ pub const PagedKVCache = struct {
         const page_size: u32 = std.math.cast(u32, self.key.shape[1]) orelse return error.InvalidShape;
         const head_dim: u32 = std.math.cast(u32, self.key.shape[3]) orelse return error.InvalidShape;
         if (num_pages == 0 or page_size == 0 or head_dim == 0 or head_dim > 256) return error.InvalidShape;
-        _ = std.math.mul(u32, num_pages, page_size) catch return error.InvalidShape;
+        const total_slots = std.math.mul(u64, num_pages, page_size) catch return error.InvalidShape;
+        if (total_slots > std.math.maxInt(i32)) return error.InvalidShape;
         if (self.key.mtl_buf == null or self.value.mtl_buf == null or overlap(self.key, self.value)) return error.InvalidShape;
-        if (self.page_owners) |owners| {
-            if (owners.len != num_pages) return error.InvalidShape;
-        }
+        if (self.pool.num_pages != num_pages) return error.InvalidShape;
     }
 };
 
 /// Per-sequence view into a `PagedKVCache`.
-/// Carries slot identity, generation counter (rejects stale slots), owned physical pages, and valid length.
+/// Each `PageLease` in `pages` is validated against `cache.pool` (owner + generation + allocation).
 pub const PagedSequence = struct {
     slot_id: u32,
-    generation: u32 = 0,
-    expected_generation: u32 = 0,
-    pages: []const u32,
+    pages: []const PageLease,
     len: u32 = 0,
 };
 
@@ -559,19 +632,16 @@ fn validatePagedSequences(cache: PagedKVCache, sequences: []const PagedSequence,
     var max_pages: usize = 0;
 
     for (sequences, 0..) |seq, b| {
-        if (seq.slot_id == PagedKVCache.unowned_page) return error.InvalidShape;
-        if (seq.generation != seq.expected_generation) return error.InvalidShape;
+        if (!qs.ext.kv_pool.isValidSlotId(seq.slot_id)) return error.InvalidShape;
         if (seq.pages.len == 0) return error.InvalidShape;
         const cap_u64 = std.math.mul(u64, seq.pages.len, page_size) catch return error.InvalidShape;
         if (seq.len > cap_u64) return error.InvalidShape;
         if (require_nonempty_len and seq.len == 0) return error.InvalidShape;
         if (seq.pages.len > max_pages) max_pages = seq.pages.len;
 
-        for (seq.pages, 0..) |pid, pi| {
-            if (pid >= num_pages) return error.InvalidShape;
-            if (cache.page_owners) |owners| {
-                if (owners[pid] != seq.slot_id) return error.InvalidShape;
-            }
+        for (seq.pages, 0..) |lease, pi| {
+            try cache.pool.validateLease(lease, seq.slot_id);
+            const pid = lease.page_id;
             if (use_bitset) {
                 const word = pid >> 6;
                 const mask: u64 = @as(u64, 1) << @intCast(pid & 63);
@@ -579,11 +649,11 @@ fn validatePagedSequences(cache: PagedKVCache, sequences: []const PagedSequence,
                 seen_small[word] |= mask;
             } else {
                 for (0..pi) |pj| {
-                    if (seq.pages[pj] == pid) return error.InvalidShape;
+                    if (seq.pages[pj].page_id == pid) return error.InvalidShape;
                 }
                 for (0..b) |prev_b| {
-                    for (sequences[prev_b].pages) |other_pid| {
-                        if (other_pid == pid) return error.InvalidShape;
+                    for (sequences[prev_b].pages) |other| {
+                        if (other.page_id == pid) return error.InvalidShape;
                     }
                 }
             }
@@ -593,6 +663,8 @@ fn validatePagedSequences(cache: PagedKVCache, sequences: []const PagedSequence,
 }
 
 /// Pure host validation for `Step.appendPagedKV` (safe to call headless without a GPU).
+/// Enforces contiguous append: explicit `positions` for sequence `b` must be a bijection of
+/// `[seq.len, seq.len + s_new)` (zero gaps, zero overwrites below `seq.len`).
 pub fn validatePagedAppend(
     cache: PagedKVCache,
     sequences: []const PagedSequence,
@@ -617,23 +689,24 @@ pub fn validatePagedAppend(
     if (total_m > std.math.maxInt(i32)) return error.InvalidShape;
     const page_size: u32 = @intCast(cache.key.shape[1]);
 
+    for (sequences) |seq| {
+        const cap_u64 = std.math.mul(u64, seq.pages.len, page_size) catch return error.InvalidShape;
+        const end_len = std.math.add(u64, seq.len, s_new) catch return error.InvalidShape;
+        if (end_len > cap_u64 or end_len > std.math.maxInt(u32)) return error.InvalidShape;
+    }
+
     if (positions) |ps| {
         if (ps.len != total_m) return error.InvalidShape;
         for (sequences, 0..) |seq, b| {
-            const cap_u64 = std.math.mul(u64, seq.pages.len, page_size) catch return error.InvalidShape;
+            const end_pos: u32 = seq.len + s_new;
             const row = ps[b * s_new ..][0..s_new];
             for (row, 0..) |pos, s| {
-                if (pos >= cap_u64) return error.InvalidShape;
+                // Must lie strictly inside [seq.len, seq.len + s_new) with no duplicates -> exact bijection.
+                if (pos < seq.len or pos >= end_pos) return error.InvalidShape;
                 for (0..s) |prev| {
                     if (row[prev] == pos) return error.InvalidShape;
                 }
             }
-        }
-    } else {
-        for (sequences) |seq| {
-            const cap_u64 = std.math.mul(u64, seq.pages.len, page_size) catch return error.InvalidShape;
-            const end_len = std.math.add(u64, seq.len, s_new) catch return error.InvalidShape;
-            if (end_len > cap_u64 or end_len > std.math.maxInt(u32)) return error.InvalidShape;
         }
     }
 }
@@ -648,14 +721,12 @@ fn populatePagedSlots(
 ) void {
     for (sequences, 0..) |seq, b| {
         var next_seq = seq;
-        var max_end: u32 = seq.len;
         for (0..s_new) |s| {
             const pos: u32 = if (positions) |ps| ps[b * s_new + s] else seq.len + @as(u32, @intCast(s));
-            const phys_slot = seq.pages[pos / page_size] * page_size + (pos % page_size);
+            const phys_slot = seq.pages[pos / page_size].page_id * page_size + (pos % page_size);
             dst[b * s_new + s] = @intCast(phys_slot);
-            if (pos + 1 > max_end) max_end = pos + 1;
         }
-        next_seq.len = max_end;
+        next_seq.len = seq.len + s_new;
         out_next[b] = next_seq;
     }
 }
@@ -679,6 +750,7 @@ pub fn validatePagedAttention(
     const hq: u32 = std.math.cast(u32, q.shape[2]) orelse return error.InvalidShape;
     const hkv: u32 = @intCast(cache.key.shape[2]);
     if (sq == 0 or hq == 0 or (hq % hkv) != 0 or q.shape[3] != cache.key.shape[3]) return error.InvalidShape;
+    if (!config.causal and config.window_size > 0 and sq > 1) return error.InvalidShape;
     if (config.causal) {
         for (sequences) |seq| {
             if (sq > seq.len) return error.InvalidShape;

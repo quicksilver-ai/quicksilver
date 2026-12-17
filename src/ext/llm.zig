@@ -322,6 +322,8 @@ pub fn pagedGqaAttention(
     const HKV: u32 = @intCast(k_cache.shape[2]);
     const max_pages: u32 = @intCast(block_tables.shape[1]);
     if (D == 0 or D > 256 or HQ == 0 or HKV == 0 or (HQ % HKV) != 0 or cfg.page_size == 0) return Error.InvalidShape;
+    if (!std.math.isFinite(cfg.scale) or !std.math.isFinite(cfg.softcap) or cfg.softcap < 0.0) return Error.InvalidShape;
+    if (!cfg.is_causal and cfg.window_size > 0 and SQ > 1) return Error.InvalidShape;
     if (k_cache.shape[1] != @as(i32, @intCast(cfg.page_size)) or k_cache.shape[3] != q.shape[3]) return Error.InvalidShape;
     if (!std.mem.eql(i32, k_cache.shape[0..4], v_cache.shape[0..4])) return Error.InvalidShape;
     if (!std.mem.eql(i32, q.shape[0..4], out.shape[0..4])) return Error.InvalidShape;
@@ -892,6 +894,7 @@ pub fn denseGqaAttention(
     const SK: u32 = std.math.cast(u32, k.shape[2]) orelse return Error.InvalidShape;
     if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
     if (D == 0 or D > 256 or HQ == 0 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
+    if (!cfg.is_causal and cfg.window_size > 0 and SQ > 1) return Error.InvalidShape;
     if (B == 0 or SQ == 0 or SK == 0) return;
 
     const params: QsDenseAttnParams = .{

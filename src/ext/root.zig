@@ -31,6 +31,8 @@ pub const plugin_registry = @import("plugin_registry.zig");
 
 pub const KvPool = kv_pool.KvPool;
 pub const KvPoolConfig = kv_pool.KvPoolConfig;
+pub const PageLease = kv_pool.PageLease;
+pub const PageTable = kv_pool.PageTable;
 pub const DoubleBufferedScheduler = scheduler.DoubleBufferedScheduler;
 
 pub const PluginRegistry = plugin_registry.PluginRegistry;

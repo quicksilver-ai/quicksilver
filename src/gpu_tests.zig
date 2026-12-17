@@ -2571,7 +2571,7 @@ test "native llm: grouped projections preserve token-major route order" {
     for (out.hostSlice(u16).?, 0..) |value, i| try std.testing.expectEqual(qs.f32ToBf16(if (i < 8) 96 else 320), value);
 }
 
-test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/F32, bhsd/bshd)" {
+test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/F32, bhsd/bshd, non-multiple D=80)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var data = try ctx.createArena(1024 * 1024);
@@ -2582,8 +2582,8 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
     const B: usize = 2;
     const H: usize = 2;
     const S: usize = 3;
-    const D: usize = 64;
-    const dims: u32 = 32;
+    const D: usize = 80; // Non-multiple of 32/64 to exercise tail dims
+    const dims: u32 = 48;
     const base: f32 = 10000.0;
     const pos_scale: f32 = 0.5;
     const pos_vals = [_]i32{ 7, 2, 15, 0, 9, 4 };
@@ -2669,7 +2669,7 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
     try std.testing.expectEqualSlices(u16, ref_static.hostSlice(u16).?, got_pos.hostSlice(u16).?);
 }
 
-test "native llm: sliding-window and soft-capped dense attention match CPU ref" {
+test "native llm: sliding-window and soft-capped dense attention match CPU ref (non-multiple D=80)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var data = try ctx.createArena(1024 * 1024);
@@ -2682,57 +2682,65 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref" 
     const SQ: usize = 4;
     const cap: usize = 10;
     const len: u32 = 8;
-    const D: usize = 64;
-    const scale: f32 = 1.0 / 8.0;
+    const D: usize = 80; // Non-multiple of 32 to exercise SIMD tail path (d < D)
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
     const window_size: u32 = 3;
     const softcap: f32 = 20.0;
 
     const q = try data.allocTensor(&.{ 1, @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+    const q_single = try data.allocTensor(&.{ 1, @intCast(HQ), 1, @intCast(D) }, .bfloat16);
     const cache_k = try data.allocTensor(&.{ 1, @intCast(HKV), @intCast(cap), @intCast(D) }, .bfloat16);
     const cache_v = try data.allocTensor(&.{ 1, @intCast(HKV), @intCast(cap), @intCast(D) }, .bfloat16);
     var rng: u64 = 777;
-    for ([_]qs.Tensor{ q, cache_k, cache_v }) |t| {
+    for ([_]qs.Tensor{ q, q_single, cache_k, cache_v }) |t| {
         for (t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
     }
     const kv: qs.llm.KV = .{ .key = cache_k, .value = cache_v, .len = len };
 
-    // Reject negative softcap before dispatching.
+    // Reject negative softcap and non-causal sliding window with SQ > 1 before dispatching.
     {
         var bad = try qs.llm.Step.begin(&ctx, &scratch);
         defer bad.deinit();
         try std.testing.expectError(error.InvalidShape, bad.attention(q, kv, .{ .scale = scale, .softcap = -1.0 }));
+        try std.testing.expectError(error.InvalidShape, bad.attention(q, kv, .{ .scale = scale, .causal = false, .window_size = window_size }));
         try std.testing.expectEqual(@as(u32, 0), bad.enc.dispatch_count);
     }
 
-    for ([_]bool{ true, false }) |causal| {
+    const Case = struct { q_t: qs.Tensor, sq_len: usize, causal: bool };
+    const cases = [_]Case{
+        .{ .q_t = q, .sq_len = SQ, .causal = true }, // Multi-query causal sliding window
+        .{ .q_t = q_single, .sq_len = 1, .causal = false }, // Single-token decode non-causal trailing window
+    };
+
+    for (cases) |c| {
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
-        const out = try step.attention(q, kv, .{
+        const out = try step.attention(c.q_t, kv, .{
             .scale = scale,
-            .causal = causal,
+            .causal = c.causal,
             .window_size = window_size,
             .softcap = softcap,
         });
         try step.submit();
         _ = try step.wait();
 
-        const qs_s = q.hostSlice(u16).?;
+        const qs_s = c.q_t.hostSlice(u16).?;
         const ks_s = cache_k.hostSlice(u16).?;
         const vs_s = cache_v.hostSlice(u16).?;
         const os_s = out.hostSlice(u16).?;
-        const offset: usize = if (causal) len - SQ else 0;
+        const offset: usize = if (c.causal) len - c.sq_len else 0;
 
         for (0..HQ) |hq| {
             const hkv = hq / (HQ / HKV);
-            for (0..SQ) |sq| {
-                const max_k: usize = if (causal) @min(@as(usize, len), offset + sq + 1) else @as(usize, len);
+            for (0..c.sq_len) |sq| {
+                const max_k: usize = if (c.causal) @min(@as(usize, len), offset + sq + 1) else @as(usize, len);
                 const min_k: usize = if (max_k > window_size) max_k - window_size else 0;
                 var scores: [10]f64 = undefined;
                 var max_s: f64 = -std.math.inf(f64);
                 for (min_k..max_k) |ki| {
                     var dot: f64 = 0.0;
                     for (0..D) |d| {
-                        const qv: f64 = qs.bf16ToF32(qs_s[(hq * SQ + sq) * D + d]);
+                        const qv: f64 = qs.bf16ToF32(qs_s[(hq * c.sq_len + sq) * D + d]);
                         const kv_v: f64 = qs.bf16ToF32(ks_s[(hkv * cap + ki) * D + d]);
                         dot += qv * kv_v;
                     }
@@ -2749,7 +2757,7 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref" 
                         const w = @exp(scores[ki] - max_s) / denom;
                         acc += w * @as(f64, qs.bf16ToF32(vs_s[(hkv * cap + ki) * D + d]));
                     }
-                    const got: f64 = qs.bf16ToF32(os_s[(hq * SQ + sq) * D + d]);
+                    const got: f64 = qs.bf16ToF32(os_s[(hq * c.sq_len + sq) * D + d]);
                     try std.testing.expectApproxEqAbs(acc, got, 0.025);
                 }
             }
@@ -2757,7 +2765,7 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref" 
     }
 }
 
-test "native llm: paged KV append, cancel, ownership and pagedAttention match dense ref" {
+test "native llm: paged KV append (sequential + explicit positions), pinning, guards and pagedAttention match CPU & dense ref (D=80)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var data = try ctx.createArena(1024 * 1024);
@@ -2768,11 +2776,13 @@ test "native llm: paged KV append, cancel, ownership and pagedAttention match de
     const B: usize = 2;
     const HQ: usize = 4;
     const HKV: usize = 2;
-    const D: usize = 64;
+    const D: usize = 80; // Non-multiple of 32 to exercise SIMD tail path in paged append + attention
     const page_size: u32 = 4;
-    const total_len: usize = 6;
+    const prefix_len: usize = 4;
+    const tail_len: usize = 2;
+    const total_len: usize = prefix_len + tail_len;
     const SQ: usize = 3;
-    const scale: f32 = 1.0 / 8.0;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
     const window_size: u32 = 3;
     const softcap: f32 = 15.0;
 
@@ -2785,55 +2795,100 @@ test "native llm: paged KV append, cancel, ownership and pagedAttention match de
     });
     defer kv_pool.deinit();
 
-    // Allocate non-contiguous physical pages to two distinct slots.
+    // Allocate non-contiguous physical pages to two distinct slots plus one anonymous page.
     const p0_a = try kv_pool.allocPageForSlot(10); // page 0 -> slot 10
     const p0_b = try kv_pool.allocPageForSlot(20); // page 1 -> slot 20
     const p_unused = try kv_pool.allocPageForSlot(99); // page 2 -> slot 99
-    try kv_pool.freePage(p_unused);
-    const p1_a = try kv_pool.allocPageForSlot(10); // page 2 -> slot 10
+    try kv_pool.freePageForSlot(p_unused, 99);
+    const p1_a = try kv_pool.allocPageForSlot(10); // page 2 -> slot 10 (gen bumped to 2)
     const p1_b = try kv_pool.allocPageForSlot(20); // page 3 -> slot 20
-    const pages_a = [_]u32{ p1_a, p0_a };
-    const pages_b = [_]u32{ p1_b, p0_b };
+    const p_anon = try kv_pool.allocPage(); // page 4 -> anonymous_slot
+    const pages_a = [_]qs.ext.PageLease{ p1_a, p0_a };
+    const pages_b = [_]qs.ext.PageLease{ p1_b, p0_b };
 
-    const k_layer = try kv_pool.kTensor(0);
-    const v_layer = try kv_pool.vTensor(0);
-    @memset(k_layer.hostSlice(u16).?, qs.f32ToBf16(99.0));
-    @memset(v_layer.hostSlice(u16).?, qs.f32ToBf16(99.0));
-    const paged_cache: qs.llm.PagedKVCache = .{
-        .key = k_layer,
-        .value = v_layer,
-        .page_owners = kv_pool.pageOwners(),
-    };
+    const paged_cache = try qs.llm.PagedKVCache.fromPool(&kv_pool, 0);
+    @memset(paged_cache.key.hostSlice(u16).?, qs.f32ToBf16(99.0));
+    @memset(paged_cache.value.hostSlice(u16).?, qs.f32ToBf16(99.0));
 
-    const k_all = try data.allocTensor(&.{ @intCast(B), @intCast(total_len), @intCast(HKV), @intCast(D) }, .bfloat16);
-    const v_all = try data.allocTensor(&.{ @intCast(B), @intCast(total_len), @intCast(HKV), @intCast(D) }, .bfloat16);
+    // Logical K/V [B, total_len, HKV, D] plus split inputs for sequential prefix [0..4) and permuted explicit tail {5, 4}.
+    const k_logical = try data.allocTensor(&.{ @intCast(B), @intCast(total_len), @intCast(HKV), @intCast(D) }, .bfloat16);
+    const v_logical = try data.allocTensor(&.{ @intCast(B), @intCast(total_len), @intCast(HKV), @intCast(D) }, .bfloat16);
+    const k_prefix = try data.allocTensor(&.{ @intCast(B), @intCast(prefix_len), @intCast(HKV), @intCast(D) }, .bfloat16);
+    const v_prefix = try data.allocTensor(&.{ @intCast(B), @intCast(prefix_len), @intCast(HKV), @intCast(D) }, .bfloat16);
+    const k_tail_perm = try data.allocTensor(&.{ @intCast(B), @intCast(tail_len), @intCast(HKV), @intCast(D) }, .bfloat16);
+    const v_tail_perm = try data.allocTensor(&.{ @intCast(B), @intCast(tail_len), @intCast(HKV), @intCast(D) }, .bfloat16);
     const q_bshd = try data.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
     var rng: u64 = 9001;
-    for ([_]qs.Tensor{ k_all, v_all, q_bshd }) |t| {
+    for ([_]qs.Tensor{ k_logical, v_logical, q_bshd }) |t| {
         for (t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.2, 1.2));
+    }
+    const row_elems = HKV * D;
+    for (0..B) |b| {
+        for (0..prefix_len) |s| {
+            const src = (b * total_len + s) * row_elems;
+            const dst = (b * prefix_len + s) * row_elems;
+            @memcpy(k_prefix.hostSlice(u16).?[dst .. dst + row_elems], k_logical.hostSlice(u16).?[src .. src + row_elems]);
+            @memcpy(v_prefix.hostSlice(u16).?[dst .. dst + row_elems], v_logical.hostSlice(u16).?[src .. src + row_elems]);
+        }
+        // Store logical token 5 at input row 0 and logical token 4 at input row 1 (explicit positions = {5, 4}).
+        for ([2]usize{ 5, 4 }, 0..) |logical_s, in_s| {
+            const src = (b * total_len + logical_s) * row_elems;
+            const dst = (b * tail_len + in_s) * row_elems;
+            @memcpy(k_tail_perm.hostSlice(u16).?[dst .. dst + row_elems], k_logical.hostSlice(u16).?[src .. src + row_elems]);
+            @memcpy(v_tail_perm.hostSlice(u16).?[dst .. dst + row_elems], v_logical.hostSlice(u16).?[src .. src + row_elems]);
+        }
     }
 
     var seqs = [_]qs.llm.PagedSequence{
-        .{ .slot_id = 10, .generation = 1, .expected_generation = 1, .pages = &pages_a, .len = 0 },
-        .{ .slot_id = 20, .generation = 2, .expected_generation = 2, .pages = &pages_b, .len = 0 },
+        .{ .slot_id = 10, .pages = &pages_a, .len = 0 },
+        .{ .slot_id = 20, .pages = &pages_b, .len = 0 },
     };
 
-    // Unsubmitted appendPagedKV cancellation must leave paged KV untouched.
+    // Unsubmitted appendPagedKV pins pages during recording, leaves KV untouched on cancel, and unpins on deinit.
     {
         var cancelled = try qs.llm.Step.begin(&ctx, &scratch);
         defer cancelled.deinit();
         var discarded: [2]qs.llm.PagedSequence = undefined;
-        try cancelled.appendPagedKV(paged_cache, &seqs, k_all, v_all, null, &discarded);
+        try cancelled.appendPagedKV(paged_cache, &seqs, k_prefix, v_prefix, null, &discarded);
+        try std.testing.expect(kv_pool.isPagePinned(p0_a.page_id));
+        try std.testing.expectError(error.UnsupportedOperation, kv_pool.freePageForSlot(p0_a, 10));
     }
-    try std.testing.expectEqual(qs.f32ToBf16(99.0), v_layer.hostSlice(u16).?[0]);
+    try std.testing.expect(!kv_pool.isPagePinned(p0_a.page_id));
+    try std.testing.expectEqual(qs.f32ToBf16(99.0), paged_cache.value.hostSlice(u16).?[0]);
 
-    // Append all 6 tokens per sequence across 2 physical pages and attend in the same step.
+    // Step 1: Append sequential prefix [0..4), verify in-flight pin blocks free until wait().
+    var mid_seqs: [2]qs.llm.PagedSequence = undefined;
+    {
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        try step.appendPagedKV(paged_cache, &seqs, k_prefix, v_prefix, null, &mid_seqs);
+        try step.submit();
+        try std.testing.expect(kv_pool.isPagePinned(p1_a.page_id));
+        try std.testing.expectError(error.UnsupportedOperation, kv_pool.freePageForSlot(p1_a, 10));
+        _ = try step.wait();
+        try std.testing.expect(!kv_pool.isPagePinned(p1_a.page_id));
+    }
+    seqs = mid_seqs;
+    try std.testing.expectEqual(@as(u32, prefix_len), seqs[0].len);
+    try std.testing.expectEqual(@as(u32, prefix_len), seqs[1].len);
+
+    // Reject gap positions ({4, 6}) and overwrite below len ({3, 4}) on GPU with zero dispatches.
+    {
+        var bad = try qs.llm.Step.begin(&ctx, &scratch);
+        defer bad.deinit();
+        var dummy_next: [2]qs.llm.PagedSequence = undefined;
+        try std.testing.expectError(error.InvalidShape, bad.appendPagedKV(paged_cache, &seqs, k_tail_perm, v_tail_perm, &.{ 4, 6, 4, 5 }, &dummy_next));
+        try std.testing.expectError(error.InvalidShape, bad.appendPagedKV(paged_cache, &seqs, k_tail_perm, v_tail_perm, &.{ 3, 4, 4, 5 }, &dummy_next));
+        try std.testing.expectEqual(@as(u32, 0), bad.enc.dispatch_count);
+    }
+
+    // Step 2: Append tail [4..6) with explicit permuted positions {5, 4} and run pagedAttention in the same step.
     var next_seqs: [2]qs.llm.PagedSequence = undefined;
     var paged_copy: [B * SQ * HQ * D]u16 = undefined;
     {
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
-        try step.appendPagedKV(paged_cache, &seqs, k_all, v_all, null, &next_seqs);
+        try step.appendPagedKV(paged_cache, &seqs, k_tail_perm, v_tail_perm, &.{ 5, 4, 5, 4 }, &next_seqs);
         const paged_out = try step.pagedAttention(q_bshd, paged_cache, &next_seqs, .{
             .scale = scale,
             .causal = true,
@@ -2841,14 +2896,56 @@ test "native llm: paged KV append, cancel, ownership and pagedAttention match de
             .softcap = softcap,
         });
         try step.submit();
+        try std.testing.expect(kv_pool.isPagePinned(p0_b.page_id));
+        try std.testing.expectError(error.UnsupportedOperation, kv_pool.freePageForSlot(p0_b, 20));
         _ = try step.wait();
+        try std.testing.expect(!kv_pool.isPagePinned(p0_b.page_id));
         @memcpy(&paged_copy, paged_out.hostSlice(u16).?);
     }
     seqs = next_seqs;
     try std.testing.expectEqual(@as(u32, total_len), seqs[0].len);
     try std.testing.expectEqual(@as(u32, total_len), seqs[1].len);
 
-    // Compare bit-for-bit against contiguous Step.attention (same online-softmax math).
+    // 1) Independent FP64 CPU reference check directly against pagedAttention output.
+    const qs_s = q_bshd.hostSlice(u16).?;
+    const kl_s = k_logical.hostSlice(u16).?;
+    const vl_s = v_logical.hostSlice(u16).?;
+    for (0..B) |b| {
+        const offset: usize = total_len - SQ;
+        for (0..SQ) |sq| {
+            const max_k: usize = @min(total_len, offset + sq + 1);
+            const min_k: usize = if (max_k > window_size) max_k - window_size else 0;
+            for (0..HQ) |hq| {
+                const hkv = hq / (HQ / HKV);
+                const q_off = (((b * SQ + sq) * HQ + hq) * D);
+                var scores: [6]f64 = undefined;
+                var max_s: f64 = -std.math.inf(f64);
+                for (min_k..max_k) |ki| {
+                    const k_off = (((b * total_len + ki) * HKV + hkv) * D);
+                    var dot: f64 = 0.0;
+                    for (0..D) |d| {
+                        dot += @as(f64, qs.bf16ToF32(qs_s[q_off + d])) * @as(f64, qs.bf16ToF32(kl_s[k_off + d]));
+                    }
+                    var sc = dot * @as(f64, scale);
+                    sc = @as(f64, softcap) * std.math.tanh(std.math.clamp(sc / @as(f64, softcap), -15.0, 15.0));
+                    scores[ki] = sc;
+                    if (sc > max_s) max_s = sc;
+                }
+                var denom: f64 = 0.0;
+                for (min_k..max_k) |ki| denom += @exp(scores[ki] - max_s);
+                for (0..D) |d| {
+                    var acc: f64 = 0.0;
+                    for (min_k..max_k) |ki| {
+                        const v_off = (((b * total_len + ki) * HKV + hkv) * D);
+                        acc += (@exp(scores[ki] - max_s) / denom) * @as(f64, qs.bf16ToF32(vl_s[v_off + d]));
+                    }
+                    try std.testing.expectApproxEqAbs(acc, @as(f64, qs.bf16ToF32(paged_copy[q_off + d])), 0.025);
+                }
+            }
+        }
+    }
+
+    // 2) Bit-for-bit agreement against contiguous Step.attention.
     const q_bhsd = try data.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
     const k_bhsd = try data.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(total_len), @intCast(D) }, .bfloat16);
     const v_bhsd = try data.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(total_len), @intCast(D) }, .bfloat16);
@@ -2864,12 +2961,11 @@ test "native llm: paged KV append, cancel, ownership and pagedAttention match de
             for (0..HKV) |hkv| {
                 const src_o = (((b * total_len + s) * HKV + hkv) * D);
                 const dst_o = (((b * HKV + hkv) * total_len + s) * D);
-                @memcpy(k_bhsd.hostSlice(u16).?[dst_o .. dst_o + D], k_all.hostSlice(u16).?[src_o .. src_o + D]);
-                @memcpy(v_bhsd.hostSlice(u16).?[dst_o .. dst_o + D], v_all.hostSlice(u16).?[src_o .. src_o + D]);
+                @memcpy(k_bhsd.hostSlice(u16).?[dst_o .. dst_o + D], k_logical.hostSlice(u16).?[src_o .. src_o + D]);
+                @memcpy(v_bhsd.hostSlice(u16).?[dst_o .. dst_o + D], v_logical.hostSlice(u16).?[src_o .. src_o + D]);
             }
         }
     }
-
     {
         var ref_step = try qs.llm.Step.begin(&ctx, &scratch);
         defer ref_step.deinit();
@@ -2894,13 +2990,30 @@ test "native llm: paged KV append, cancel, ownership and pagedAttention match de
         }
     }
 
-    // Stale slot and wrong owner must fail before encoding any dispatch.
-    var bad_step = try qs.llm.Step.begin(&ctx, &scratch);
-    defer bad_step.deinit();
-    var stale = seqs;
-    stale[0].generation = 999;
-    try std.testing.expectError(error.InvalidShape, bad_step.pagedAttention(q_bshd, paged_cache, &stale, .{ .scale = scale }));
-    try std.testing.expectEqual(@as(u32, 0), bad_step.enc.dispatch_count);
+    // 3) GPU guard rejections (zero dispatches): wrong owner, anonymous page on slot 0, and pool-invalidated stale lease after free + reuse.
+    {
+        var bad_step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer bad_step.deinit();
+
+        // Wrong owner: slot 20 trying to use slot 10's pages.
+        var wrong_owner = seqs;
+        wrong_owner[1].pages = &pages_a;
+        try std.testing.expectError(error.InvalidShape, bad_step.pagedAttention(q_bshd, paged_cache, &wrong_owner, .{ .scale = scale }));
+
+        // Anonymous page allocated via allocPage() must be rejected even for slot_id == 0.
+        const anon_pages = [_]qs.ext.PageLease{.{ .page_id = p_anon, .generation = kv_pool.pageGeneration(p_anon) }};
+        const q_one = try data.allocTensor(&.{ 1, 1, @intCast(HQ), @intCast(D) }, .bfloat16);
+        const anon_seqs = [_]qs.llm.PagedSequence{.{ .slot_id = 0, .pages = &anon_pages, .len = 1 }};
+        try std.testing.expectError(error.InvalidShape, bad_step.pagedAttention(q_one, paged_cache, &anon_seqs, .{ .scale = scale }));
+
+        // Free p0_a and reallocate the same physical page to slot 10 -> old lease in `seqs` must STILL fail!
+        try kv_pool.freePageForSlot(p0_a, 10);
+        const p0_a_reused = try kv_pool.allocPageForSlot(10);
+        try std.testing.expectEqual(p0_a.page_id, p0_a_reused.page_id);
+        try std.testing.expect(p0_a_reused.generation > p0_a.generation);
+        try std.testing.expectError(error.InvalidShape, bad_step.pagedAttention(q_bshd, paged_cache, &seqs, .{ .scale = scale }));
+        try std.testing.expectEqual(@as(u32, 0), bad_step.enc.dispatch_count);
+    }
 }
 
 test "native llm: Step.recordCustom KernelBundle escape hatch shares encoder and enforces phase" {
