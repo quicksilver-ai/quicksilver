@@ -5,12 +5,12 @@
 //! and one deterministic fallback chain.
 //!
 //! Design rules (rev 3):
-//! - **Exact match on detected values:** A `Target` pins exact values of detected fields
-//!   (`vendor`, `device_id`, `chip`, `gpu_family`, `memory_gb`, `gpu_cores`, `cpu_cores`,
-//!   `shared_mem_kb`, `wave_size`, `os`, `arch`, `backend`, `endpoint`, `runtime_abi`,
-//!   `driver_version`, `unified_memory`, plus required `features` and `tags`).
-//!   The parser refuses `*`, `?`, `min_*`/`max_*`, empty values, `devices`/`devices_any`,
-//!   and disjunction lists (`*_any`).
+//! - **Exact match on detected values:** A `Target` pins exact values of fields populated by
+//!   `DeviceProfile` (`vendor`, `device_id`, `chip`, `gpu_family`, `memory_gb`, `gpu_cores`,
+//!   `cpu_cores`, `shared_mem_kb`, `os`, `arch`, `endpoint`, `runtime_abi`, `driver_version`,
+//!   `unified_memory`, plus required `features` and `tags`).
+//!   The parser refuses `*`, `?`, `min_*`/`max_*`, empty values, leading/trailing whitespace,
+//!   `devices`/`devices_any`, and disjunction lists (`*_any`).
 //! - **One device endpoint:** `--endpoint`, else `profile.endpoint`, else `profile.endpoints[0]`.
 //! - **Memory rounding rule (single source of truth):** `memory_gb` is the detected size in
 //!   GiB rounded half-up: `(bytes + 512 MiB) / 1 GiB` via `bytesToMemoryGb` (`0` = unknown).
@@ -60,38 +60,7 @@ pub const SealError = ValidateError || error{
     AmbiguousOffChain,
 };
 
-// ── Normalized Backend Enum & Rounding Rule ──────────────────────────────────
-
-pub const Backend = enum(u8) {
-    unknown = 0,
-    metal = 1,
-    cuda = 2,
-    hip = 3,
-    rdna4_hsa = 4,
-    cpu = 5,
-
-    pub fn asString(self: Backend) []const u8 {
-        return switch (self) {
-            .unknown => "unknown",
-            .metal => "metal",
-            .cuda => "cuda",
-            .hip => "hip",
-            .rdna4_hsa => "rdna4_hsa",
-            .cpu => "cpu",
-        };
-    }
-
-    pub fn parse(raw: []const u8) ?Backend {
-        const s = std.mem.trim(u8, raw, " \t\r\n");
-        if (std.ascii.eqlIgnoreCase(s, "metal")) return .metal;
-        if (std.ascii.eqlIgnoreCase(s, "cuda")) return .cuda;
-        if (std.ascii.eqlIgnoreCase(s, "hip")) return .hip;
-        if (std.ascii.eqlIgnoreCase(s, "rdna4_hsa") or std.ascii.eqlIgnoreCase(s, "rdna4-hsa")) return .rdna4_hsa;
-        if (std.ascii.eqlIgnoreCase(s, "cpu")) return .cpu;
-        if (std.ascii.eqlIgnoreCase(s, "unknown")) return .unknown;
-        return null;
-    }
-};
+// ── Memory Rounding Rule ─────────────────────────────────────────────────────
 
 /// Single-source rounding rule for `memory_gb`: detected bytes converted to nearest GiB
 /// (round half-up: `(bytes + 512 MiB) / 1 GiB`), clamped to `u32`. Returns `0` for `0` bytes.
@@ -111,20 +80,19 @@ pub fn isKnown(value: []const u8) bool {
 
 fn validateEnumToken(raw: []const u8) ValidateError!void {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (raw.len == 0 or trimmed.len == 0) return error.EmptyValue;
+    if (raw.len == 0 or trimmed.len != raw.len) return error.EmptyValue;
     if (std.mem.indexOfAny(u8, raw, "*?") != null) return error.WildcardNotAllowed;
 }
 
 pub fn validateExactValue(raw: []const u8) ValidateError!void {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (raw.len == 0 or trimmed.len == 0) return error.EmptyValue;
+    if (raw.len == 0 or trimmed.len != raw.len) return error.EmptyValue;
     if (std.ascii.eqlIgnoreCase(trimmed, "unknown")) return error.EmptyValue;
     if (std.mem.indexOfAny(u8, raw, "*?") != null) return error.WildcardNotAllowed;
 }
 
 pub fn validateEndpointValue(raw: []const u8) ValidateError!void {
     try validateExactValue(raw);
-    if (std.mem.trim(u8, raw, " \t\r\n").len != raw.len) return error.EmptyValue;
     if (std.ascii.eqlIgnoreCase(raw, "default")) return error.WildcardNotAllowed;
 }
 
@@ -153,7 +121,6 @@ pub const MatchProfile = struct {
     vendor: Vendor = .unknown,
     arch: Arch = .unknown,
     os: Os = .unknown,
-    backend: Backend = .unknown,
     /// Explicit active endpoint override (when non-empty). Takes precedence over `endpoints[0]`.
     endpoint: []const u8 = "",
     /// Probed/declared endpoint list; `endpoints[0]` is used when `endpoint` is unset.
@@ -163,7 +130,6 @@ pub const MatchProfile = struct {
     gpu_cores: ?u32 = null,
     cpu_cores: ?u32 = null,
     shared_mem_kb: ?u32 = null,
-    wave_size: ?u32 = null,
     unified_memory: ?bool = null,
     runtime_abi: []const u8 = "",
     driver_version: []const u8 = "",
@@ -179,14 +145,12 @@ pub const MatchProfile = struct {
             .vendor = p.vendor,
             .arch = p.arch,
             .os = p.os,
-            .backend = .unknown,
             .endpoint = "",
             .endpoints = p.endpoints,
             .memory_gb = if (p.vram_gb == 0) null else p.vram_gb,
             .gpu_cores = if (p.gpu_cores == 0) null else p.gpu_cores,
             .cpu_cores = if (p.cpu_cores == 0) null else p.cpu_cores,
             .shared_mem_kb = if (p.shared_mem_kb == 0) null else p.shared_mem_kb,
-            .wave_size = null,
             .unified_memory = if (!p.unified_memory and p.provenance.unified_memory == .missing) null else p.unified_memory,
             .runtime_abi = p.runtime_abi,
             .driver_version = p.driver_version,
@@ -215,7 +179,6 @@ pub const MatchProfile = struct {
         if (self.cpu_cores) |c| try buf.print(allocator, " cpu_cores={d}", .{c});
         if (self.os != .unknown) try buf.print(allocator, " os={s}", .{self.os.asString()});
         if (self.arch != .unknown) try buf.print(allocator, " arch={s}", .{self.arch.asString()});
-        if (self.backend != .unknown) try buf.print(allocator, " backend={s}", .{self.backend.asString()});
         if (isKnown(ep)) try buf.print(allocator, " endpoint={s}", .{ep});
         if (isKnown(self.device_id)) try buf.print(allocator, " device_id={s}", .{self.device_id});
         return buf.toOwnedSlice(allocator);
@@ -249,10 +212,8 @@ pub const Target = struct {
     gpu_cores: ?u32 = null,
     cpu_cores: ?u32 = null,
     shared_mem_kb: ?u32 = null,
-    wave_size: ?u32 = null,
     os: ?Os = null,
     arch: ?Arch = null,
-    backend: ?Backend = null,
     endpoint: ?[]const u8 = null,
     runtime_abi: ?[]const u8 = null,
     driver_version: ?[]const u8 = null,
@@ -279,10 +240,8 @@ pub const Target = struct {
             .gpu_cores = self.gpu_cores,
             .cpu_cores = self.cpu_cores,
             .shared_mem_kb = self.shared_mem_kb,
-            .wave_size = self.wave_size,
             .os = self.os,
             .arch = self.arch,
-            .backend = self.backend,
             .unified_memory = self.unified_memory,
         };
         errdefer out.deinit(allocator);
@@ -307,10 +266,8 @@ pub const Target = struct {
             self.gpu_cores == null and
             self.cpu_cores == null and
             self.shared_mem_kb == null and
-            self.wave_size == null and
             self.os == null and
             self.arch == null and
-            self.backend == null and
             self.endpoint == null and
             self.runtime_abi == null and
             self.driver_version == null and
@@ -329,9 +286,6 @@ pub const Target = struct {
         if (self.arch) |a| {
             if (a == .unknown) return error.InvalidEnumValue;
         }
-        if (self.backend) |b| {
-            if (b == .unknown) return error.InvalidEnumValue;
-        }
         if (self.device_id) |s| try validateExactValue(s);
         if (self.chip) |s| try validateExactValue(s);
         if (self.gpu_family) |s| try validateExactValue(s);
@@ -342,7 +296,6 @@ pub const Target = struct {
         try validateCount(self.gpu_cores);
         try validateCount(self.cpu_cores);
         try validateCount(self.shared_mem_kb);
-        try validateCount(self.wave_size);
         for (self.features) |f| try validateExactValue(f);
         for (self.tags) |t| try validateExactValue(t);
     }
@@ -427,12 +380,6 @@ pub fn acceptsWithEndpoint(
         }
     }
 
-    if (target.backend) |want| {
-        if (device.backend == .unknown or device.backend != want) {
-            return reject("backend", "backend mismatch", want.asString());
-        }
-    }
-
     if (target.endpoint) |want| {
         const active_ep = resolveDeviceEndpoint(explicit_endpoint, device);
         if (!isKnown(active_ep) or !std.ascii.eqlIgnoreCase(want, active_ep)) {
@@ -458,11 +405,6 @@ pub fn acceptsWithEndpoint(
     if (target.shared_mem_kb) |want| {
         const actual = device.shared_mem_kb orelse return reject("shared_mem_kb", "shared_mem_kb unknown", "shared_mem_kb");
         if (actual != want) return reject("shared_mem_kb", "shared_mem_kb mismatch", "shared_mem_kb");
-    }
-
-    if (target.wave_size) |want| {
-        const actual = device.wave_size orelse return reject("wave_size", "wave_size unknown", "wave_size");
-        if (actual != want) return reject("wave_size", "wave_size mismatch", "wave_size");
     }
 
     if (target.unified_memory) |want| {
@@ -547,12 +489,6 @@ pub fn childRefinesParent(
             return false;
         }
     }
-    if (parent.wave_size) |pv| {
-        if (child.wave_size == null or child.wave_size.? != pv) {
-            if (offending_field) |out| out.* = "wave_size";
-            return false;
-        }
-    }
     if (parent.os) |pv| {
         if (child.os == null or child.os.? != pv) {
             if (offending_field) |out| out.* = "os";
@@ -562,12 +498,6 @@ pub fn childRefinesParent(
     if (parent.arch) |pv| {
         if (child.arch == null or child.arch.? != pv) {
             if (offending_field) |out| out.* = "arch";
-            return false;
-        }
-    }
-    if (parent.backend) |pv| {
-        if (child.backend == null or child.backend.? != pv) {
-            if (offending_field) |out| out.* = "backend";
             return false;
         }
     }
@@ -616,10 +546,8 @@ pub fn differsOnPinnedField(a: *const Target, b: *const Target) bool {
     if (a.gpu_cores != null and b.gpu_cores != null and a.gpu_cores.? != b.gpu_cores.?) return true;
     if (a.cpu_cores != null and b.cpu_cores != null and a.cpu_cores.? != b.cpu_cores.?) return true;
     if (a.shared_mem_kb != null and b.shared_mem_kb != null and a.shared_mem_kb.? != b.shared_mem_kb.?) return true;
-    if (a.wave_size != null and b.wave_size != null and a.wave_size.? != b.wave_size.?) return true;
     if (a.os != null and b.os != null and a.os.? != b.os.?) return true;
     if (a.arch != null and b.arch != null and a.arch.? != b.arch.?) return true;
-    if (a.backend != null and b.backend != null and a.backend.? != b.backend.?) return true;
     if (a.endpoint != null and b.endpoint != null and !std.ascii.eqlIgnoreCase(a.endpoint.?, b.endpoint.?)) return true;
     if (a.runtime_abi != null and b.runtime_abi != null and !std.mem.eql(u8, a.runtime_abi.?, b.runtime_abi.?)) return true;
     if (a.driver_version != null and b.driver_version != null and !std.mem.eql(u8, a.driver_version.?, b.driver_version.?)) return true;
@@ -1001,10 +929,8 @@ const SeenFields = struct {
     gpu_cores: bool = false,
     cpu_cores: bool = false,
     shared_mem_kb: bool = false,
-    wave_size: bool = false,
     os: bool = false,
     arch: bool = false,
-    backend: bool = false,
     endpoint: bool = false,
     runtime_abi: bool = false,
     driver_version: bool = false,
@@ -1141,9 +1067,10 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
                         target_indent = null;
                     } else if (std.mem.eql(u8, k, "recipe") and v.len == 0) {
                         in_recipe = true;
-                    } else if (std.mem.eql(u8, k, "fallback") and v.len > 0) {
+                    } else if (std.mem.eql(u8, k, "fallback")) {
                         if (seen.fallback) return error.DuplicateConstraint;
                         seen.fallback = true;
+                        if (v.len == 0) return error.EmptyValue;
                         const u = try yaml.unquoteScalarAlloc(allocator, v);
                         defer allocator.free(u);
                         try validateExactValue(u);
@@ -1156,14 +1083,17 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
                 if (yaml.findKeyColon(trimmed)) |cidx| {
                     const k = std.mem.trim(u8, trimmed[0..cidx], " \t");
                     const v = std.mem.trim(u8, trimmed[cidx + 1 ..], " \t");
-                    if (std.mem.eql(u8, k, "name") and v.len > 0) {
+                    if (std.mem.eql(u8, k, "name")) {
+                        if (v.len == 0) return error.EmptyValue;
                         const u = try yaml.unquoteScalarAlloc(allocator, v);
                         defer allocator.free(u);
+                        try validateExactValue(u);
                         if (out.name) |old| profile.freeStr(allocator, old);
                         out.name = try profile.dupStr(allocator, u);
-                    } else if (std.mem.eql(u8, k, "fallback") and v.len > 0) {
+                    } else if (std.mem.eql(u8, k, "fallback")) {
                         if (seen.fallback) return error.DuplicateConstraint;
                         seen.fallback = true;
+                        if (v.len == 0) return error.EmptyValue;
                         const u = try yaml.unquoteScalarAlloc(allocator, v);
                         defer allocator.free(u);
                         try validateExactValue(u);
@@ -1270,12 +1200,6 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
             const v = try yaml.parseU32Scalar(val_raw);
             if (v == 0) return error.InvalidCount;
             out.target.shared_mem_kb = v;
-        } else if (std.mem.eql(u8, key, "wave_size")) {
-            if (seen.wave_size) return error.DuplicateConstraint;
-            seen.wave_size = true;
-            const v = try yaml.parseU32Scalar(val_raw);
-            if (v == 0) return error.InvalidCount;
-            out.target.wave_size = v;
         } else if (std.mem.eql(u8, key, "os")) {
             if (seen.os) return error.DuplicateConstraint;
             seen.os = true;
@@ -1294,15 +1218,6 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
             const a = Arch.parse(u) orelse return error.InvalidEnumValue;
             if (a == .unknown) return error.InvalidEnumValue;
             out.target.arch = a;
-        } else if (std.mem.eql(u8, key, "backend")) {
-            if (seen.backend) return error.DuplicateConstraint;
-            seen.backend = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            try validateEnumToken(u);
-            const b = Backend.parse(u) orelse return error.InvalidEnumValue;
-            if (b == .unknown) return error.InvalidEnumValue;
-            out.target.backend = b;
         } else if (std.mem.eql(u8, key, "endpoint")) {
             if (seen.endpoint) return error.DuplicateConstraint;
             seen.endpoint = true;

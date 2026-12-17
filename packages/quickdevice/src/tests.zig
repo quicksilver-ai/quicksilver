@@ -929,12 +929,19 @@ test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values
         try testing.expectError(error.UnsupportedPredicate, dm.parseTargetYaml(a, doc));
     }
 
-    // Empty values, unknown values, empty lists, empty targets, and zero counts are refused.
+    // Empty values, unknown values, surrounding whitespace, empty lists, empty targets, and zero counts are refused.
     const empty_cases = [_][]const u8{
         "target:\n  chip: \"\"\n",
         "target:\n  chip: unknown\n",
+        "target:\n  chip: \" Apple M5 Ultra\"\n",
+        "target:\n  chip: \"Apple M5 Ultra \"\n",
         "target:\n  endpoint: unknown\n",
         "target:\n  fallback: \"\"\n  vendor: apple\n",
+        "target:\n  fallback:\n  vendor: apple\n",
+        "fallback:\ntarget:\n  vendor: apple\n",
+        "recipe:\n  name: demo\n  fallback:\ntarget:\n  vendor: apple\n",
+        "recipe:\n  name:\ntarget:\n  vendor: apple\n",
+        "recipe:\n  name: \" demo\"\ntarget:\n  vendor: apple\n",
         "target:\n  required_features: []\n",
         "target:\n  required_tags:\n  vendor: apple\n",
     };
@@ -949,16 +956,18 @@ test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values
         "target:\n  gpu_cores: 0\n",
         "target:\n  cpu_cores: 0\n",
         "target:\n  shared_mem_kb: 0\n",
-        "target:\n  wave_size: 0\n",
     }) |doc| {
         try testing.expectError(error.InvalidCount, dm.parseTargetYaml(a, doc));
     }
 
-    // Duplicate keys, unknown keys, and unknown enums are refused.
+    // Duplicate keys, unknown/unprobed keys (`backend`, `wave_size`), and unknown enums are refused.
     try testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "target:\n  memory_gb: 512\n  vram_gb: 512\n"));
     try testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  runtime_abii: qs-1\n"));
+    try testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  backend: metal\n"));
+    try testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  wave_size: 32\n"));
     try testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  vendor: unknown\n"));
-    try testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  backend: vulkan\n"));
+    try testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  os: unknown\n"));
+    try testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  arch: unknown\n"));
 
     // Single-source memory_gb rounding rule (half-up to nearest GiB).
     try testing.expectEqual(@as(u32, 0), dm.bytesToMemoryGb(0));
@@ -1248,69 +1257,443 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
     );
 }
 
+test "devmatch rev 3 unknown field fails closed for every matchable field" {
+    const dm = qd.devmatch;
+    const full_dev: dm.MatchProfile = .{
+        .vendor = .apple,
+        .device_id = "apple-m5-ultra",
+        .chip = "Apple M5 Ultra",
+        .gpu_family = "apple10",
+        .memory_gb = 512,
+        .gpu_cores = 80,
+        .cpu_cores = 32,
+        .shared_mem_kb = 32,
+        .os = .macos,
+        .arch = .arm64,
+        .endpoints = &.{"metal"},
+        .runtime_abi = "qs-1",
+        .driver_version = "Metal 4.1",
+        .unified_memory = true,
+        .features = &.{"nax_int8"},
+        .tags = &.{"workstation"},
+    };
+    const full_target: dm.Target = .{
+        .vendor = .apple,
+        .device_id = "apple-m5-ultra",
+        .chip = "Apple M5 Ultra",
+        .gpu_family = "apple10",
+        .memory_gb = 512,
+        .gpu_cores = 80,
+        .cpu_cores = 32,
+        .shared_mem_kb = 32,
+        .os = .macos,
+        .arch = .arm64,
+        .endpoint = "metal",
+        .runtime_abi = "qs-1",
+        .driver_version = "Metal 4.1",
+        .unified_memory = true,
+        .features = &.{"nax_int8"},
+        .tags = &.{"workstation"},
+    };
+    try testing.expect(dm.accepts(&full_dev, &full_target).matched);
+
+    const Case = struct { field: []const u8, dev: dm.MatchProfile, target: dm.Target };
+    const cases = [_]Case{
+        .{ .field = "vendor", .dev = blk: { var d = full_dev; d.vendor = .unknown; break :blk d; }, .target = .{ .vendor = .apple } },
+        .{ .field = "device_id", .dev = blk: { var d = full_dev; d.device_id = ""; break :blk d; }, .target = .{ .device_id = "apple-m5-ultra" } },
+        .{ .field = "chip", .dev = blk: { var d = full_dev; d.chip = ""; break :blk d; }, .target = .{ .chip = "Apple M5 Ultra" } },
+        .{ .field = "gpu_family", .dev = blk: { var d = full_dev; d.gpu_family = ""; break :blk d; }, .target = .{ .gpu_family = "apple10" } },
+        .{ .field = "memory_gb", .dev = blk: { var d = full_dev; d.memory_gb = null; break :blk d; }, .target = .{ .memory_gb = 512 } },
+        .{ .field = "gpu_cores", .dev = blk: { var d = full_dev; d.gpu_cores = null; break :blk d; }, .target = .{ .gpu_cores = 80 } },
+        .{ .field = "cpu_cores", .dev = blk: { var d = full_dev; d.cpu_cores = null; break :blk d; }, .target = .{ .cpu_cores = 32 } },
+        .{ .field = "shared_mem_kb", .dev = blk: { var d = full_dev; d.shared_mem_kb = null; break :blk d; }, .target = .{ .shared_mem_kb = 32 } },
+        .{ .field = "os", .dev = blk: { var d = full_dev; d.os = .unknown; break :blk d; }, .target = .{ .os = .macos } },
+        .{ .field = "arch", .dev = blk: { var d = full_dev; d.arch = .unknown; break :blk d; }, .target = .{ .arch = .arm64 } },
+        .{ .field = "endpoint", .dev = blk: { var d = full_dev; d.endpoint = ""; d.endpoints = &.{}; break :blk d; }, .target = .{ .endpoint = "metal" } },
+        .{ .field = "runtime_abi", .dev = blk: { var d = full_dev; d.runtime_abi = ""; break :blk d; }, .target = .{ .runtime_abi = "qs-1" } },
+        .{ .field = "driver_version", .dev = blk: { var d = full_dev; d.driver_version = ""; break :blk d; }, .target = .{ .driver_version = "Metal 4.1" } },
+        .{ .field = "unified_memory", .dev = blk: { var d = full_dev; d.unified_memory = null; break :blk d; }, .target = .{ .unified_memory = true } },
+        .{ .field = "features", .dev = blk: { var d = full_dev; d.features = &.{}; break :blk d; }, .target = .{ .features = &.{"nax_int8"} } },
+        .{ .field = "tags", .dev = blk: { var d = full_dev; d.tags = &.{}; break :blk d; }, .target = .{ .tags = &.{"workstation"} } },
+    };
+    for (cases) |c| {
+        const res = dm.accepts(&c.dev, &c.target);
+        try testing.expect(!res.matched);
+        try testing.expectEqualStrings(c.field, res.mismatch_predicate.?);
+    }
+}
+
+test "devmatch rev 3 seal Rules 2 and 3 enforce every single field" {
+    const dm = qd.devmatch;
+    const base_a: dm.Target = .{
+        .vendor = .apple,
+        .device_id = "dev-a",
+        .chip = "Apple M5 Ultra",
+        .gpu_family = "apple10",
+        .memory_gb = 512,
+        .gpu_cores = 80,
+        .cpu_cores = 32,
+        .shared_mem_kb = 32,
+        .os = .macos,
+        .arch = .arm64,
+        .endpoint = "metal",
+        .runtime_abi = "qs-1",
+        .driver_version = "Metal 4.1",
+        .unified_memory = true,
+        .features = &.{"nax_int8"},
+        .tags = &.{"tier1"},
+    };
+    const base_b: dm.Target = .{
+        .vendor = .amd,
+        .device_id = "dev-b",
+        .chip = "Radeon RX 9070",
+        .gpu_family = "gfx1201",
+        .memory_gb = 16,
+        .gpu_cores = 64,
+        .cpu_cores = 16,
+        .shared_mem_kb = 64,
+        .os = .linux,
+        .arch = .x86_64,
+        .endpoint = "rdna4",
+        .runtime_abi = "qs-2",
+        .driver_version = "ROCm 6.10",
+        .unified_memory = false,
+        .features = &.{"wmma_bf16"},
+        .tags = &.{"discrete"},
+    };
+
+    const FieldTag = enum {
+        vendor,
+        device_id,
+        chip,
+        gpu_family,
+        memory_gb,
+        gpu_cores,
+        cpu_cores,
+        shared_mem_kb,
+        os,
+        arch,
+        endpoint,
+        runtime_abi,
+        driver_version,
+        unified_memory,
+        features,
+        tags,
+    };
+
+    // For every one of the 16 fields: dropping it from child violates Rule 2,
+    // altering it on child violates Rule 2, and (for the 14 scalar fields) differing only
+    // on that field satisfies Rule 3 while agreeing fails Rule 3.
+    for (std.enums.values(FieldTag)) |tag| {
+        const parent = base_a;
+        var dropped = base_a;
+        var altered = base_a;
+        var only_a: dm.Target = .{};
+        var only_b: dm.Target = .{};
+        var is_scalar = true;
+        switch (tag) {
+            .vendor => {
+                dropped.vendor = null;
+                altered.vendor = base_b.vendor;
+                only_a.vendor = base_a.vendor;
+                only_b.vendor = base_b.vendor;
+            },
+            .device_id => {
+                dropped.device_id = null;
+                altered.device_id = base_b.device_id;
+                only_a.device_id = base_a.device_id;
+                only_b.device_id = base_b.device_id;
+            },
+            .chip => {
+                dropped.chip = null;
+                altered.chip = base_b.chip;
+                only_a.chip = base_a.chip;
+                only_b.chip = base_b.chip;
+            },
+            .gpu_family => {
+                dropped.gpu_family = null;
+                altered.gpu_family = base_b.gpu_family;
+                only_a.gpu_family = base_a.gpu_family;
+                only_b.gpu_family = base_b.gpu_family;
+            },
+            .memory_gb => {
+                dropped.memory_gb = null;
+                altered.memory_gb = base_b.memory_gb;
+                only_a.memory_gb = base_a.memory_gb;
+                only_b.memory_gb = base_b.memory_gb;
+            },
+            .gpu_cores => {
+                dropped.gpu_cores = null;
+                altered.gpu_cores = base_b.gpu_cores;
+                only_a.gpu_cores = base_a.gpu_cores;
+                only_b.gpu_cores = base_b.gpu_cores;
+            },
+            .cpu_cores => {
+                dropped.cpu_cores = null;
+                altered.cpu_cores = base_b.cpu_cores;
+                only_a.cpu_cores = base_a.cpu_cores;
+                only_b.cpu_cores = base_b.cpu_cores;
+            },
+            .shared_mem_kb => {
+                dropped.shared_mem_kb = null;
+                altered.shared_mem_kb = base_b.shared_mem_kb;
+                only_a.shared_mem_kb = base_a.shared_mem_kb;
+                only_b.shared_mem_kb = base_b.shared_mem_kb;
+            },
+            .os => {
+                dropped.os = null;
+                altered.os = base_b.os;
+                only_a.os = base_a.os;
+                only_b.os = base_b.os;
+            },
+            .arch => {
+                dropped.arch = null;
+                altered.arch = base_b.arch;
+                only_a.arch = base_a.arch;
+                only_b.arch = base_b.arch;
+            },
+            .endpoint => {
+                dropped.endpoint = null;
+                altered.endpoint = base_b.endpoint;
+                only_a.endpoint = base_a.endpoint;
+                only_b.endpoint = base_b.endpoint;
+            },
+            .runtime_abi => {
+                dropped.runtime_abi = null;
+                altered.runtime_abi = base_b.runtime_abi;
+                only_a.runtime_abi = base_a.runtime_abi;
+                only_b.runtime_abi = base_b.runtime_abi;
+            },
+            .driver_version => {
+                dropped.driver_version = null;
+                altered.driver_version = base_b.driver_version;
+                only_a.driver_version = base_a.driver_version;
+                only_b.driver_version = base_b.driver_version;
+            },
+            .unified_memory => {
+                dropped.unified_memory = null;
+                altered.unified_memory = base_b.unified_memory;
+                only_a.unified_memory = base_a.unified_memory;
+                only_b.unified_memory = base_b.unified_memory;
+            },
+            .features => {
+                dropped.features = &.{};
+                altered.features = base_b.features;
+                is_scalar = false;
+            },
+            .tags => {
+                dropped.tags = &.{};
+                altered.tags = base_b.tags;
+                is_scalar = false;
+            },
+        }
+
+        var conflict: dm.SealConflict = undefined;
+        try testing.expectError(error.ChildViolatesParent, dm.seal(&.{
+            .{ .name = "p", .target = parent },
+            .{ .name = "c", .fallback = "p", .target = dropped },
+        }, &conflict));
+        try testing.expectEqualStrings(@tagName(tag), conflict.field.?);
+
+        try testing.expectError(error.ChildViolatesParent, dm.seal(&.{
+            .{ .name = "p", .target = parent },
+            .{ .name = "c", .fallback = "p", .target = altered },
+        }, &conflict));
+        try testing.expectEqualStrings(@tagName(tag), conflict.field.?);
+
+        if (is_scalar) {
+            _ = try dm.seal(&.{
+                .{ .name = "a", .target = only_a },
+                .{ .name = "b", .target = only_b },
+            }, null);
+            try testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
+                .{ .name = "a", .target = only_a },
+                .{ .name = "b", .target = only_a },
+            }, null));
+        }
+    }
+}
+
 // ── Seeded Property Tests (#275 rev 3 §5) ────────────────────────────────────
 
-test "devmatch rev 3 property: rule 3 exactness over enumerated domain (10000 pairs)" {
+const EnumField = enum(u8) {
+    vendor = 0,
+    device_id = 1,
+    chip = 2,
+    gpu_family = 3,
+    memory_gb = 4,
+    gpu_cores = 5,
+    cpu_cores = 6,
+    shared_mem_kb = 7,
+    os = 8,
+    arch = 9,
+    endpoint = 10,
+    runtime_abi = 11,
+    driver_version = 12,
+    unified_memory = 13,
+};
+
+fn assignTargetField(t: *qd.devmatch.Target, field: EnumField, val: u1) void {
+    switch (field) {
+        .vendor => t.vendor = if (val == 0) .apple else .amd,
+        .device_id => t.device_id = if (val == 0) "dev-0" else "dev-1",
+        .chip => t.chip = if (val == 0) "Apple M5 Ultra" else "Radeon RX 9070",
+        .gpu_family => t.gpu_family = if (val == 0) "apple10" else "gfx1201",
+        .memory_gb => t.memory_gb = if (val == 0) 16 else 512,
+        .gpu_cores => t.gpu_cores = if (val == 0) 64 else 80,
+        .cpu_cores => t.cpu_cores = if (val == 0) 16 else 32,
+        .shared_mem_kb => t.shared_mem_kb = if (val == 0) 32 else 64,
+        .os => t.os = if (val == 0) .macos else .linux,
+        .arch => t.arch = if (val == 0) .arm64 else .x86_64,
+        .endpoint => t.endpoint = if (val == 0) "metal" else "rdna4",
+        .runtime_abi => t.runtime_abi = if (val == 0) "qs-1" else "qs-2",
+        .driver_version => t.driver_version = if (val == 0) "Metal 4.1" else "ROCm 6.10",
+        .unified_memory => t.unified_memory = (val == 1),
+    }
+}
+
+fn assignDeviceField(d: *qd.devmatch.MatchProfile, field: EnumField, val: u2) void {
+    // 0 = value 0, 1 = value 1, 2 = unknown.
+    switch (field) {
+        .vendor => d.vendor = switch (val) { 0 => .apple, 1 => .amd, else => .unknown },
+        .device_id => d.device_id = switch (val) { 0 => "dev-0", 1 => "dev-1", else => "" },
+        .chip => d.chip = switch (val) { 0 => "Apple M5 Ultra", 1 => "Radeon RX 9070", else => "" },
+        .gpu_family => d.gpu_family = switch (val) { 0 => "apple10", 1 => "gfx1201", else => "" },
+        .memory_gb => d.memory_gb = switch (val) { 0 => 16, 1 => 512, else => null },
+        .gpu_cores => d.gpu_cores = switch (val) { 0 => 64, 1 => 80, else => null },
+        .cpu_cores => d.cpu_cores = switch (val) { 0 => 16, 1 => 32, else => null },
+        .shared_mem_kb => d.shared_mem_kb = switch (val) { 0 => 32, 1 => 64, else => null },
+        .os => d.os = switch (val) { 0 => .macos, 1 => .linux, else => .unknown },
+        .arch => d.arch = switch (val) { 0 => .arm64, 1 => .x86_64, else => .unknown },
+        .endpoint => d.endpoint = switch (val) { 0 => "metal", 1 => "rdna4", else => "" },
+        .runtime_abi => d.runtime_abi = switch (val) { 0 => "qs-1", 1 => "qs-2", else => "" },
+        .driver_version => d.driver_version = switch (val) { 0 => "Metal 4.1", 1 => "ROCm 6.10", else => "" },
+        .unified_memory => d.unified_memory = switch (val) { 0 => false, 1 => true, else => null },
+    }
+}
+
+fn pickDistinctFields(rng: std.Random, comptime k: usize) [k]EnumField {
+    var all = [_]EnumField{
+        .vendor, .device_id, .chip, .gpu_family, .memory_gb, .gpu_cores, .cpu_cores,
+        .shared_mem_kb, .os, .arch, .endpoint, .runtime_abi, .driver_version, .unified_memory,
+    };
+    rng.shuffle(EnumField, &all);
+    return all[0..k].*;
+}
+
+test "devmatch rev 3 property: rule 2 exactness across all 16 fields (10000 pairs)" {
     const dm = qd.devmatch;
-    var prng = std.Random.DefaultPrng.init(0x5153_5245_5633_0001);
+    var prng = std.Random.DefaultPrng.init(0x5153_5245_5633_0003);
     const rng = prng.random();
-
-    const vendors = [_]qd.Vendor{ .apple, .amd };
-    const fams = [_][]const u8{ "apple10", "gfx1201" };
-    const mems = [_]u32{ 16, 512 };
-    const oses = [_]qd.Os{ .macos, .linux };
-    const eps = [_][]const u8{ "metal", "rdna4" };
     const all_feats = [_][]const u8{ "f1", "f2" };
-
-    const randTarget = struct {
-        fn gen(r: std.Random) dm.Target {
-            return .{
-                .vendor = if (r.boolean()) vendors[r.uintLessThan(usize, vendors.len)] else null,
-                .gpu_family = if (r.boolean()) fams[r.uintLessThan(usize, fams.len)] else null,
-                .memory_gb = if (r.boolean()) mems[r.uintLessThan(usize, mems.len)] else null,
-                .os = if (r.boolean()) oses[r.uintLessThan(usize, oses.len)] else null,
-                .endpoint = if (r.boolean()) eps[r.uintLessThan(usize, eps.len)] else null,
-                .features = switch (r.uintLessThan(u8, 4)) {
-                    0 => &.{},
-                    1 => all_feats[0..1],
-                    2 => all_feats[1..2],
-                    else => all_feats[0..2],
-                },
-            };
-        }
-    }.gen;
+    const all_tags = [_][]const u8{ "t1", "t2" };
 
     var trial: usize = 0;
     while (trial < 10_000) : (trial += 1) {
-        const a_t = randTarget(rng);
-        const b_t = randTarget(rng);
-        const pair = [_]dm.Entry{
-            .{ .name = "a", .target = a_t },
-            .{ .name = "b", .target = b_t },
-        };
+        // Pick 3 distinct scalar fields from all 14 + features + tags for this trial's enumerated domain.
+        const active_fields = pickDistinctFields(rng, 3);
+        var parent: dm.Target = .{};
+        var child: dm.Target = .{};
 
-        // Enumerate all 32 devices in the finite product space (with all features present).
-        var witness_exists = false;
-        for (vendors) |v| {
-            for (fams) |fam| {
-                for (mems) |mem| {
-                    for (oses) |o| {
-                        for (eps) |ep| {
-                            const dev: dm.MatchProfile = .{
-                                .vendor = v,
-                                .gpu_family = fam,
-                                .memory_gb = mem,
-                                .os = o,
-                                .endpoint = ep,
-                                .features = &all_feats,
-                            };
-                            if (dm.accepts(&dev, &a_t).matched and dm.accepts(&dev, &b_t).matched) {
-                                witness_exists = true;
+        for (active_fields) |f| {
+            if (rng.boolean()) {
+                const pv: u1 = rng.int(u1);
+                assignTargetField(&parent, f, pv);
+                // Child either repeats parent, alters value, or drops field.
+                switch (rng.uintLessThan(u8, 4)) {
+                    0, 1 => assignTargetField(&child, f, pv),
+                    2 => assignTargetField(&child, f, pv ^ 1),
+                    else => {},
+                }
+            } else if (rng.boolean()) {
+                assignTargetField(&child, f, rng.int(u1));
+            }
+        }
+        const feat_slices = [_][]const []const u8{ &.{}, all_feats[0..1], all_feats[1..2], all_feats[0..2] };
+        const tag_slices = [_][]const []const u8{ &.{}, all_tags[0..1], all_tags[1..2], all_tags[0..2] };
+        parent.features = feat_slices[rng.uintLessThan(usize, feat_slices.len)];
+        child.features = feat_slices[rng.uintLessThan(usize, feat_slices.len)];
+        parent.tags = tag_slices[rng.uintLessThan(usize, tag_slices.len)];
+        child.tags = tag_slices[rng.uintLessThan(usize, tag_slices.len)];
+
+        // Enumerate 3^3 * 4 * 4 = 432 devices (values 0, 1, unknown on each active scalar + all feature/tag subsets).
+        var counterexample_exists = false;
+        var s0: u2 = 0;
+        while (s0 < 3) : (s0 += 1) {
+            var s1: u2 = 0;
+            while (s1 < 3) : (s1 += 1) {
+                var s2: u2 = 0;
+                while (s2 < 3) : (s2 += 1) {
+                    for (feat_slices) |fs| {
+                        for (tag_slices) |ts| {
+                            var dev: dm.MatchProfile = .{ .features = fs, .tags = ts };
+                            assignDeviceField(&dev, active_fields[0], s0);
+                            assignDeviceField(&dev, active_fields[1], s1);
+                            assignDeviceField(&dev, active_fields[2], s2);
+                            if (dm.accepts(&dev, &child).matched and !dm.accepts(&dev, &parent).matched) {
+                                counterexample_exists = true;
                             }
                         }
                     }
                 }
             }
+        }
+
+        const pair = [_]dm.Entry{
+            .{ .name = "parent", .target = parent },
+            .{ .name = "child", .fallback = "parent", .target = child },
+        };
+        if (dm.seal(&pair, null)) |_| {
+            try testing.expect(!counterexample_exists);
+        } else |err| {
+            try testing.expectEqual(error.ChildViolatesParent, err);
+            try testing.expect(counterexample_exists);
+        }
+    }
+}
+
+test "devmatch rev 3 property: rule 3 exactness across all 14 scalar fields (10000 pairs)" {
+    const dm = qd.devmatch;
+    var prng = std.Random.DefaultPrng.init(0x5153_5245_5633_0001);
+    const rng = prng.random();
+    const all_feats = [_][]const u8{ "f1", "f2" };
+    const all_tags = [_][]const u8{ "t1", "t2" };
+
+    var trial: usize = 0;
+    while (trial < 10_000) : (trial += 1) {
+        const active_fields = pickDistinctFields(rng, 5);
+        var a_t: dm.Target = .{};
+        var b_t: dm.Target = .{};
+
+        for (active_fields) |f| {
+            if (rng.boolean()) assignTargetField(&a_t, f, rng.int(u1));
+            if (rng.boolean()) assignTargetField(&b_t, f, rng.int(u1));
+        }
+        const feat_slices = [_][]const []const u8{ &.{}, all_feats[0..1], all_feats[1..2], all_feats[0..2] };
+        const tag_slices = [_][]const []const u8{ &.{}, all_tags[0..1], all_tags[1..2], all_tags[0..2] };
+        a_t.features = feat_slices[rng.uintLessThan(usize, feat_slices.len)];
+        b_t.features = feat_slices[rng.uintLessThan(usize, feat_slices.len)];
+        a_t.tags = tag_slices[rng.uintLessThan(usize, tag_slices.len)];
+        b_t.tags = tag_slices[rng.uintLessThan(usize, tag_slices.len)];
+
+        const pair = [_]dm.Entry{
+            .{ .name = "a", .target = a_t },
+            .{ .name = "b", .target = b_t },
+        };
+
+        // Enumerate all 2^5 = 32 devices on the 5 active scalar fields (with all features/tags present).
+        var witness_exists = false;
+        var mask: u5 = 0;
+        while (true) : (mask += 1) {
+            var dev: dm.MatchProfile = .{ .features = &all_feats, .tags = &all_tags };
+            for (active_fields, 0..) |f, bit| {
+                const v: u2 = @intCast((mask >> @intCast(bit)) & 1);
+                assignDeviceField(&dev, f, v);
+            }
+            if (dm.accepts(&dev, &a_t).matched and dm.accepts(&dev, &b_t).matched) {
+                witness_exists = true;
+            }
+            if (mask == 31) break;
         }
 
         if (dm.seal(&pair, null)) |_| {
