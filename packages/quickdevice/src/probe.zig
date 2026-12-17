@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
+const devmatch = @import("devmatch.zig");
 
 const Allocator = std.mem.Allocator;
 const DeviceProfile = prof.DeviceProfile;
@@ -779,9 +780,8 @@ pub fn applyMetalProbe(allocator: Allocator, profile: *DeviceProfile, minfo: QdM
         try profile.addFeature(allocator, "bf16");
     }
     if (!profile.unified_memory and minfo.recommended_working_set_size > 0) {
-        const vram_gib = (minfo.recommended_working_set_size + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
         profile.provenance.vram_gb = .metal;
-        profile.vram_gb = @intCast(@min(vram_gib, std.math.maxInt(u32)));
+        profile.vram_gb = devmatch.bytesToMemoryGb(minfo.recommended_working_set_size);
     }
 }
 
@@ -797,8 +797,7 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
     }
     if (profile.arch == .arm64) {
         if (sysctlU64("hw.memsize")) |mem_bytes| {
-            const gib: u64 = (mem_bytes + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
-            profile.vram_gb = @intCast(@min(gib, std.math.maxInt(u32)));
+            profile.vram_gb = devmatch.bytesToMemoryGb(mem_bytes);
         }
     }
     if (sysctlStringAlloc(allocator, "kern.osproductversion")) |os_ver| {
@@ -866,8 +865,7 @@ pub fn parseProcMeminfoGb(text: []const u8) u32 {
             var tok_it = std.mem.tokenizeAny(u8, rest, " \t");
             const num_s = tok_it.next() orelse return 0;
             const kib = std.fmt.parseInt(u64, num_s, 10) catch return 0;
-            const gib = (kib + 512 * 1024) / (1024 * 1024);
-            return @intCast(@min(gib, std.math.maxInt(u32)));
+            return devmatch.bytesToMemoryGb(kib *| 1024);
         }
     }
     return 0;
@@ -1023,8 +1021,7 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
                     defer allocator.free(vrtxt);
                     const vr_clean = std.mem.trim(u8, vrtxt, " \t\r\n");
                     if (std.fmt.parseInt(u64, vr_clean, 10)) |vbytes| {
-                        const gib = (vbytes + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
-                        drm_vram_gb = @intCast(@min(gib, std.math.maxInt(u32)));
+                        drm_vram_gb = devmatch.bytesToMemoryGb(vbytes);
                     } else |_| {}
                 } else |_| {}
             }
