@@ -688,7 +688,8 @@ fn projectOverlayElevates(probed: *const DeviceProfile, ov: *const ProfileOverla
     if (ov.device_id != null or ov.chip != null or ov.vendor != null or ov.arch != null or ov.os != null or
         ov.gpu_family != null or ov.gpu_cores != null or ov.cpu_cores != null or ov.vram_gb != null or
         ov.unified_memory != null or ov.memory_bandwidth_gbs != null or ov.shared_mem_kb != null or
-        ov.max_threads_per_group != null or ov.driver_version != null or ov.os_version != null)
+        ov.max_threads_per_group != null or ov.driver_version != null or ov.os_version != null or
+        ov.runtime_abi != null)
     {
         return true;
     }

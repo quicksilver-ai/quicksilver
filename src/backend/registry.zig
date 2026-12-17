@@ -30,7 +30,7 @@ pub const QsBackendDeviceInfo = extern struct {
     recommended_working_set_bytes: u64 = 0,
     shared_mem_per_block_bytes: u32 = 0,
     max_threads_per_block: u32 = 0,
-    warp_size: u32 = 32,
+    warp_size: u32 = 0,
     api_version: u32 = 0,
     has_unified_memory: u8 = 0,
     matrix_accel: u8 = 0,
@@ -46,7 +46,7 @@ pub const QsBackendRawBuffer = extern struct {
 pub const QsBackendCompiledKernel = extern struct {
     raw: ?*anyopaque = null,
     max_threads_per_block: u32 = 0,
-    warp_size: u32 = 32,
+    warp_size: u32 = 0,
 };
 
 pub const QsBackendTiming = extern struct {

@@ -641,9 +641,9 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     const Mock = struct {
         fn deviceInitDefault(out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
             // A backend that leaves warp size unset (e.g. a HIP plugin on a wave64 GPU).
+            // Do not assign `warp_size`: the default must be unknown (0), never 32.
             out_info.* = .{
                 .backend = .hip,
-                .warp_size = 0,
             };
             return @ptrFromInt(0x700);
         }
@@ -757,6 +757,32 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     const raw = try qs.backend.getVTable(.hip).deviceInitDefault(&info);
     try std.testing.expectEqual(@as(usize, 0x700), @intFromPtr(raw));
     try std.testing.expectEqual(@as(u32, 0), info.warp_size);
+
+    // A C plugin that leaves both device-info warp_size and compiled-kernel warp_size
+    // untouched must yield unknown (0), never the former 32 default.
+    const UnsetC = struct {
+        fn deviceInit(out_c: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+            out_c.backend = @intFromEnum(qs.BackendKind.hip);
+            out_dev.* = @ptrFromInt(0x700);
+            return 0;
+        }
+        fn kernelCompile(_: *anyopaque, _: u8, _: [*]const u8, _: usize, _: [*:0]const u8, _: i32, out_k: *reg.QsBackendCompiledKernel) callconv(.c) c_int {
+            out_k.raw = @ptrFromInt(0x710);
+            out_k.max_threads_per_block = 1024;
+            return 0;
+        }
+    };
+    var c_mock = make_c;
+    c_mock.device_init_default = UnsetC.deviceInit;
+    c_mock.kernel_compile = UnsetC.kernelCompile;
+    reg.registerCBridgeForTest(.hip, &c_mock);
+    var c_info: qs.DeviceInfo = .{};
+    const c_raw = try qs.backend.getVTable(.hip).deviceInitDefault(&c_info);
+    try std.testing.expectEqual(@as(usize, 0x700), @intFromPtr(c_raw));
+    try std.testing.expectEqual(@as(u32, 0), c_info.warp_size);
+    const ck = try qs.backend.getVTable(.hip).kernelCompile(c_raw, .msl, "x", "fn", .fast);
+    try std.testing.expectEqual(@as(usize, 0x710), @intFromPtr(ck.raw));
+    try std.testing.expectEqual(@as(u32, 0), ck.warp_size);
 }
 
 test "VL-E1 R12: backend discovery records failed plugin loads and refuses silent fallback" {

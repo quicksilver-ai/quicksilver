@@ -586,14 +586,27 @@ test "Q2 overlays keep individual origins and reject conflicting duplicate keys"
     try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "overrides:\n  tile: 32\n  tile: 64\n"));
     var base = try qd.parseProfileYaml(a, "features: [first]\noverrides:\n  tile: 32\n");
     defer base.deinit(a);
-    var ov = try qd.parseOverlayYaml(a, "runtime_abi: qs-2\noverrides:\n  tile: 64\n");
+    var ov = try qd.parseOverlayYaml(a, "name: project-tune\noverrides:\n  tile: 64\n");
     defer ov.deinit(a);
     var result = try qd.yaml.mergeFrom(a, &base, &ov, .project);
     defer result.deinit(a);
     try testing.expectEqualStrings("64", result.getOverride("tile").?);
     try testing.expectEqualStrings("32", base.getOverride("tile").?);
     try testing.expect(result.overrides[0].origin == .project);
-    try testing.expect(result.provenance.runtime_abi == .project);
+    try testing.expect(result.provenance.name == .project);
+
+    // A project overlay may never forge runtime_abi; operator-controlled origins may declare it.
+    var abi_proj_ov = try qd.parseOverlayYaml(a, "runtime_abi: qs-2\n");
+    defer abi_proj_ov.deinit(a);
+    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .project));
+    var abi_user = try qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .user);
+    defer abi_user.deinit(a);
+    try testing.expectEqualStrings("qs-2", abi_user.runtime_abi);
+    try testing.expect(abi_user.provenance.runtime_abi == .user);
+    var abi_explicit = try qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .explicit);
+    defer abi_explicit.deinit(a);
+    try testing.expectEqualStrings("qs-2", abi_explicit.runtime_abi);
+    try testing.expect(abi_explicit.provenance.runtime_abi == .explicit);
 
     // A project overlay may only narrow features; adding unprobed ones is rejected.
     var add_ov = try qd.parseOverlayYaml(a, "add_features: [unprobed]\n");

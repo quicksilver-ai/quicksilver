@@ -2486,6 +2486,62 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     try std.testing.expect(!r_fp8.target.matches(probe.asProbe()));
 }
 
+test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_features" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "quickdevice.yaml",
+        .data =
+            \\schema_version: 1
+            \\device_id: apple-m3-pro
+            \\vendor: apple
+            \\arch: arm64
+            \\os: macos
+            \\gpu_family: apple9
+            \\endpoints: [metal, cpu]
+            \\features: [bf16, fp16, simdgroup_matrix]
+            \\add_features: [nax]
+            \\
+        ,
+    });
+
+    // Point cwd at the project directory that ships ./quickdevice.yaml, and give the
+    // host probe an empty home so no user overlay can interfere.
+    const orig_cwd = try std.process.currentPathAlloc(std.testing.io, alloc);
+    defer alloc.free(orig_cwd);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", root);
+
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, &env);
+    defer probe.deinit(alloc);
+    for (probe.features.items) |f| {
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(f, "nax"));
+    }
+    const nax_recipe_yaml =
+        \\recipe:
+        \\  name: m3-nax
+        \\  version: 0.1.0
+        \\target:
+        \\  required_features: [nax]
+        \\
+    ;
+    var r_nax = try recipe.Recipe.parseFromYaml(alloc, nax_recipe_yaml, null);
+    defer r_nax.deinit();
+    try std.testing.expect(!r_nax.target.matches(probe.asProbe()));
+
+    // A profile passed explicitly via --device must not carry overlay-only elevation keys.
+    try std.testing.expectError(error.InvalidDeviceProfile, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "quickdevice.yaml", &env));
+}
+
 test "quickpack.recipe: ordered overrides mutate in-memory manifest without touching quickpack.yaml" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

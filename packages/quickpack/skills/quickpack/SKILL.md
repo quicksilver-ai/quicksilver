@@ -107,7 +107,7 @@ Environment variables automatically injected by `qpk run`:
 - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>`
 - `QPK_ENTRY_<UPPER_NAME>_LIB=<cwd>/.quickpack/<kind>/<name>/<resolved_library>` (when resolvable)
 - `QPK_ENTRY_<UPPER_NAME>_SYMBOL=<resolved_symbol>` (when resolvable)
-- `QPK_DEVICE=<active_device>` (when set via `--device`, `QPK_DEVICE`, or `quickdevice.yaml`)
+- `QPK_DEVICE=<active_device>` (when set via `--device` or `QPK_DEVICE`)
 - Recipe `env:` variables and `QPK_SETTING_<UPPER_KEY>=<val>` from matched external device recipes
 
 ### External Device Recipes & Safe Dependency Patching
@@ -122,7 +122,7 @@ qpk run --recipe recipes/m5-ultra-512.yaml --device quickdevice.yaml bench
 qpk verify --recipe recipes/m5-ultra-512.yaml
 ```
 
-- **Device capability matching (`quickdevice.yaml`)**: `--device <path/to/quickdevice.yaml>` (or auto-loaded `./quickdevice.yaml` / `~/.quickdevice/device.yaml`, or `--device <name>`) evaluates recipe `target:` predicates: `device_id` / `chip` / `devices` (glob `*`), `vendor`, `arch`, `os`, `endpoint` / `endpoints` / `endpoints_any`, `gpu_family` (glob `*`), `min_vram_gb` (`min_memory_gib`), `max_vram_gb`, `min_gpu_cores`, `unified_memory`, `features` / `required_features`, and `tags` / `required_tags`. Non-matching recipes are skipped cleanly; ordered recipes (`QPK_RECIPES` + repeatable `--recipe`) merge deterministically (later wins) without modifying `quickpack.yaml`.
+- **Device capability matching (`quickdevice.yaml`)**: `--device <path/to/quickdevice.yaml>` (or `QPK_DEVICE_FILE` / `QUICKDEVICE_FILE`, or `--device <name>`) evaluates recipe `target:` predicates. `qpk` never auto-loads a project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` and never honors overlay-only keys (`add_features`, `add_tags`, `add_endpoints`) in an explicit profile file; capability overlays are owned by `quickdevice`. `device_id` / `chip` / `devices` (glob `*`), `vendor`, `arch`, `os`, `endpoint` / `endpoints` / `endpoints_any`, `gpu_family` (glob `*`), `min_vram_gb` (`min_memory_gib`), `max_vram_gb`, `min_gpu_cores`, `unified_memory`, `features` / `required_features`, and `tags` / `required_tags`. Non-matching recipes are skipped cleanly; ordered recipes (`QPK_RECIPES` + repeatable `--recipe`) merge deterministically (later wins) without modifying `quickpack.yaml`.
 - **Safe dependency patching (`patches:`)**: Supports pure-Zig unified diff `.patch` files (strict context matching, create/modify/delete, zero shell invocation) and file overlays (`{ replace: target/file.c, path: patches/file.c }`). Fail-closed security invariants:
   1. Rejects path traversal (`..`, leading `/`, `.git/`, symlink escape via `lstat`/`realpath`).
   2. Runs the paranoid security scanner on every `.patch` / overlay file **before** applying.
