@@ -545,6 +545,33 @@ pub const QsGatherMmParams = extern struct {
     rhs_is_u32: u32,
 };
 
+/// Derive the gather kernels' row-mapping mode (`has_lhs_idx`) from operand shapes.
+/// `x` is the activation shape; `lhs_indices` and `rhs_indices` are the index operand shapes
+/// (null when absent or empty). One derivation for every caller of `qs_gather_mm_bf16` and
+/// `qs_gather_qmm_affine_bf16`:
+///   - 1: explicit left-hand indices select the input row (`lhs_idx[m]`).
+///   - 2: no left-hand indices, and the right-hand indices expand each input row into
+///        `routes = out_rows / lhs_rows` output rows in token-major order (`m / routes`).
+///   - 0: one output row per input row (cyclic index equals the input row).
+pub fn gatherRowMode(x_shape: []const i32, lhs_indices_shape: ?[]const i32, rhs_indices_shape: ?[]const i32) u32 {
+    if (lhs_indices_shape != null) return 1;
+    if (x_shape.len < 2) return 0;
+    var lhs_rows: usize = 1;
+    for (x_shape[0 .. x_shape.len - 1]) |d| {
+        if (d <= 0) return 0;
+        lhs_rows = std.math.mul(usize, lhs_rows, @intCast(d)) catch return 0;
+    }
+    if (lhs_rows == 0) return 0;
+    const rhs_shape = rhs_indices_shape orelse return 0;
+    var out_rows: usize = 1;
+    for (rhs_shape) |d| {
+        if (d <= 0) return 0;
+        out_rows = std.math.mul(usize, out_rows, @intCast(d)) catch return 0;
+    }
+    if (out_rows > lhs_rows and out_rows % lhs_rows == 0) return 2;
+    return 0;
+}
+
 /// Internal encoding for prevalidated token-major assignments. Reuse the MLX gather kernel ABI.
 pub fn dispatchGrouped(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, bank: QuantWeight, ids: Tensor, out: Tensor) Error!void {
     const q4 = bank.format == .q4_g64_affine;
@@ -554,7 +581,7 @@ pub fn dispatchGrouped(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Ten
         .K = @intCast(x.shape[x.ndim - 1]),
         .E = @intCast(bank.weight.shape[0]),
         .lhs_rows = @intCast(if (x.ndim == 2) @as(usize, @intCast(x.shape[0])) else ids.elemCount()),
-        .has_lhs_idx = if (x.ndim == 2) 2 else 0,
+        .has_lhs_idx = gatherRowMode(x.shapeSlice(), null, ids.shapeSlice()),
         .has_rhs_idx = 1,
         .transpose_w = @intFromBool(bank.format != .bf16_nn),
         .group_size = 64,

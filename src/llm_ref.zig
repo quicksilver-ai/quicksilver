@@ -267,6 +267,59 @@ pub fn linearQ4G64(x: []const u16, codes: []const u32, scales: []const u16, bias
     }
 }
 
+/// Affine quantized gather matmul (`transpose=true`, `bits` in {2,4,8}) matching
+/// `ext.llm.dispatchGrouped` and `mlx_gather_qmm` without left-hand indices. Output row
+/// `r = token * routes + route` reads input row `token` of `x [tokens, k]` and expert
+/// `rhs_ids[r]` (negative wraps, out-of-range maps to expert 0). Codes are unsigned `bits`-bit
+/// values packed little-endian in `u32` words (`pack = 32 / bits` per word); scales and biases
+/// are BF16 per `group_size` elements. `y [tokens * routes, n] = sum_k x[token, k] * deq[r, n, k]`.
+pub fn gatherQmmAffine(
+    x: []const u16,
+    codes: []const u32,
+    scales: []const u16,
+    biases: []const u16,
+    rhs_ids: []const i32,
+    y: []u16,
+    tokens: usize,
+    routes: usize,
+    experts: usize,
+    n: usize,
+    k: usize,
+    group_size: usize,
+    bits: u32,
+) Error!void {
+    if (tokens == 0 or routes == 0 or experts == 0 or n == 0 or k == 0) return Error.InvalidShape;
+    if (group_size == 0 or (bits != 2 and bits != 4 and bits != 8)) return Error.InvalidShape;
+    const pack: usize = 32 / bits;
+    if ((k % pack) != 0 or (k % group_size) != 0) return Error.InvalidShape;
+    const words = k / pack;
+    const groups = k / group_size;
+    if (x.len < tokens * k or rhs_ids.len < tokens * routes or y.len < tokens * routes * n) return Error.InvalidShape;
+    if (codes.len < experts * n * words or scales.len < experts * n * groups or biases.len < experts * n * groups) return Error.InvalidShape;
+    const mask: u32 = (@as(u32, 1) << @intCast(bits)) - 1;
+    for (0..tokens) |ti| {
+        const x_row = x[ti * k ..][0..k];
+        for (0..routes) |ri| {
+            const row = ti * routes + ri;
+            const e = gatherId(rhs_ids[row], experts);
+            for (0..n) |col| {
+                const c_row = codes[(e * n + col) * words ..][0..words];
+                const s_row = scales[(e * n + col) * groups ..][0..groups];
+                const b_row = biases[(e * n + col) * groups ..][0..groups];
+                var acc: f32 = 0.0;
+                for (0..k) |kk| {
+                    const word = c_row[kk / pack];
+                    const q: u32 = (word >> @intCast((kk % pack) * bits)) & mask;
+                    const g = kk / group_size;
+                    const wv = @as(f32, @floatFromInt(q)) * types.bf16ToF32(s_row[g]) + types.bf16ToF32(b_row[g]);
+                    acc = fma(types.bf16ToF32(x_row[kk]), wv, acc);
+                }
+                y[row * n + col] = types.f32ToBf16(acc);
+            }
+        }
+    }
+}
+
 pub const WeightFormat = enum { bf16_nt, bf16_nn, q4_g64_affine };
 
 pub const WeightRef = struct {

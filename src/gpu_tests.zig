@@ -4459,3 +4459,145 @@ test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
         try std.testing.expectEqual(qs.backend.MatrixAccel.apple_nax, ctx.dev.info.matrix_accel);
     }
 }
+
+/// Higham's gamma_n = n*u / (1 - n*u) with u = 2^-24: bound on the relative FP32 rounding
+/// of a sum of n terms in any association order.
+fn gatherFp32Gamma(n: usize) f32 {
+    const u: f32 = 1.0 / 16777216.0;
+    const nf: f32 = @floatFromInt(n);
+    return (nf * u) / (1.0 - nf * u);
+}
+
+test "gpu: mlx_gather_qmm and mlx_gather_mm row-mapping parity vs llm_ref (M 1/4, topk 1/8, K=48)" {
+    const m = qs.mlx;
+    const ref = qs.llm_ref;
+    const E: usize = 3;
+    const N: usize = 8;
+    const K: usize = 48; // not a multiple of 32
+    const GS: usize = 16;
+    const WORDS: usize = K / 8; // 4-bit codes, 8 per u32 word
+    const GROUPS: usize = K / GS;
+    const PACK: usize = 8;
+    const MASK: u32 = 0xF;
+
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+
+    var rng: u64 = 0x2610_5a11_d00d_f00d;
+    const x_host = try std.testing.allocator.alloc(u16, 4 * K);
+    defer std.testing.allocator.free(x_host);
+    for (x_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    const codes_host = try std.testing.allocator.alloc(u32, E * N * WORDS);
+    defer std.testing.allocator.free(codes_host);
+    for (codes_host) |*word| {
+        var wv: u32 = 0;
+        for (0..PACK) |i| wv |= (@as(u32, lcgNext(&rng) % 16)) << @intCast(i * 4);
+        word.* = wv;
+    }
+    const scales_host = try std.testing.allocator.alloc(u16, E * N * GROUPS);
+    defer std.testing.allocator.free(scales_host);
+    for (scales_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.02, 0.08));
+    const biases_host = try std.testing.allocator.alloc(u16, E * N * GROUPS);
+    defer std.testing.allocator.free(biases_host);
+    for (biases_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.1, 0.1));
+    const w_bf_host = try std.testing.allocator.alloc(u16, E * K * N);
+    defer std.testing.allocator.free(w_bf_host);
+    for (w_bf_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+
+    for ([_]usize{ 1, 4 }) |M| {
+        for ([_]usize{ 1, 8 }) |topk| {
+            const x_sh = [_]c_int{ @intCast(M), 1, 1, @intCast(K) };
+            const w_sh = [_]c_int{ @intCast(E), @intCast(N), @intCast(WORDS) };
+            const sb_sh = [_]c_int{ @intCast(E), @intCast(N), @intCast(GROUPS) };
+            const bw_sh = [_]c_int{ @intCast(E), @intCast(K), @intCast(N) };
+            const rhs_sh = [_]c_int{ @intCast(M), @intCast(topk) };
+            const rhs_host = try std.testing.allocator.alloc(i32, M * topk);
+            defer std.testing.allocator.free(rhs_host);
+            for (rhs_host, 0..) |*id, i| id.* = @intCast((i * 7 + 1) % E);
+
+            const ax = m.mlx_array_new_data(@ptrCast(x_host.ptr), &x_sh, 4, .bfloat16);
+            defer _ = m.mlx_array_free(ax);
+            const aw = m.mlx_array_new_data(@ptrCast(codes_host.ptr), &w_sh, 3, .uint32);
+            defer _ = m.mlx_array_free(aw);
+            const asc = m.mlx_array_new_data(@ptrCast(scales_host.ptr), &sb_sh, 3, .bfloat16);
+            defer _ = m.mlx_array_free(asc);
+            const abi = m.mlx_array_new_data(@ptrCast(biases_host.ptr), &sb_sh, 3, .bfloat16);
+            defer _ = m.mlx_array_free(abi);
+            const rhs = m.mlx_array_new_data(@ptrCast(rhs_host.ptr), &rhs_sh, 2, .int32);
+            defer _ = m.mlx_array_free(rhs);
+
+            // Quantized gather: lhs_indices empty, rhs_indices [M, topk] expands each token row
+            // across its routes (token-major output order, input row m / topk).
+            var qmm = m.mlx_array_new();
+            defer _ = m.mlx_array_free(qmm);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_qmm(
+                &qmm,
+                ax,
+                aw,
+                asc,
+                abi,
+                empty,
+                rhs,
+                true,
+                m.mlx_optional_int.some(@intCast(GS)),
+                m.mlx_optional_int.some(4),
+                "affine",
+                empty,
+                false,
+                s,
+            ));
+            const got_qmm = m.mlx_array_data_bfloat16(qmm).?[0 .. M * topk * N];
+            const ref_qmm = try std.testing.allocator.alloc(u16, M * topk * N);
+            defer std.testing.allocator.free(ref_qmm);
+            try ref.gatherQmmAffine(x_host, codes_host, scales_host, biases_host, rhs_host, ref_qmm, M, topk, E, N, K, GS, 4);
+            for (0..M) |ti| {
+                for (0..topk) |ri| {
+                    const row = ti * topk + ri;
+                    const e: usize = @intCast(rhs_host[row]);
+                    for (0..N) |col| {
+                        var sum_abs: f32 = 0.0;
+                        for (0..K) |kk| {
+                            const word = codes_host[(e * N + col) * WORDS + kk / PACK];
+                            const q: u32 = (word >> @intCast((kk % PACK) * 4)) & MASK;
+                            const g = kk / GS;
+                            const wv = @as(f32, @floatFromInt(q)) * qs.bf16ToF32(scales_host[(e * N + col) * GROUPS + g]) +
+                                qs.bf16ToF32(biases_host[(e * N + col) * GROUPS + g]);
+                            sum_abs += @abs(qs.bf16ToF32(x_host[ti * K + kk]) * wv);
+                        }
+                        // BF16 output rounding (2 ULP relative) plus FP32 summation order:
+                        // the kernel splits K over 8 lanes and butterfly-reduces, the reference sums serially.
+                        const floor = 2.0 * gatherFp32Gamma(K) * sum_abs;
+                        try expectBf16Near(ref_qmm[row * N + col], got_qmm[row * N + col], floor, BF16_2ULP_REL);
+                    }
+                }
+            }
+
+            // BF16 gather: b [E, K, N], same shape derivation and row mapping.
+            const abw = m.mlx_array_new_data(@ptrCast(w_bf_host.ptr), &bw_sh, 3, .bfloat16);
+            defer _ = m.mlx_array_free(abw);
+            var mm = m.mlx_array_new();
+            defer _ = m.mlx_array_free(mm);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_mm(&mm, ax, abw, empty, rhs, false, s));
+            const got_mm = m.mlx_array_data_bfloat16(mm).?[0 .. M * topk * N];
+            const ref_mm = try std.testing.allocator.alloc(u16, M * topk * N);
+            defer std.testing.allocator.free(ref_mm);
+            try ref.groupedLinear(x_host[0 .. M * K], .{ .format = .bf16_nn, .weight = w_bf_host }, rhs_host, ref_mm, M, topk, K, N, null);
+            for (0..M) |ti| {
+                for (0..topk) |ri| {
+                    const row = ti * topk + ri;
+                    const e: usize = @intCast(rhs_host[row]);
+                    for (0..N) |col| {
+                        var sum_abs: f32 = 0.0;
+                        for (0..K) |kk| {
+                            sum_abs += @abs(qs.bf16ToF32(x_host[ti * K + kk]) * qs.bf16ToF32(w_bf_host[(e * K + kk) * N + col]));
+                        }
+                        const floor = 2.0 * gatherFp32Gamma(K) * sum_abs;
+                        try expectBf16Near(ref_mm[row * N + col], got_mm[row * N + col], floor, BF16_2ULP_REL);
+                    }
+                }
+            }
+        }
+    }
+}

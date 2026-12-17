@@ -1766,6 +1766,28 @@ test "native llm: backend-neutral CPU reference oracle (llm_ref)" {
     try std.testing.expectEqualSlices(u16, &.{ bf(2.0), bf(4.0), bf(1.0), bf(2.0) }, &gwd);
 }
 
+test "native llm: gatherRowMode derives the row mode from operand shapes" {
+    const llm = qs.ext.llm;
+    const x4 = [_]i32{ 4, 1, 1, 48 };
+    // Explicit lhs indices always select rows (mode 1).
+    try std.testing.expectEqual(@as(u32, 1), llm.gatherRowMode(&x4, &.{ 4, 8 }, &.{ 4, 8 }));
+    try std.testing.expectEqual(@as(u32, 1), llm.gatherRowMode(&x4, &.{ 4, 1 }, null));
+    // No lhs indices and rhs routes > lhs rows repeat each token row (mode 2).
+    try std.testing.expectEqual(@as(u32, 2), llm.gatherRowMode(&x4, null, &.{ 4, 8 }));
+    try std.testing.expectEqual(@as(u32, 2), llm.gatherRowMode(&x4, null, &.{ 1, 8 }));
+    try std.testing.expectEqual(@as(u32, 2), llm.gatherRowMode(&.{ 4, 48 }, null, &.{ 4, 8 }));
+    try std.testing.expectEqual(@as(u32, 2), llm.gatherRowMode(&.{ 1, 1, 1, 48 }, null, &.{ 4, 8 }));
+    // One output row per input row (or routes == 1): cyclic index equals the row index (mode 0).
+    try std.testing.expectEqual(@as(u32, 0), llm.gatherRowMode(&x4, null, &.{ 4, 1 }));
+    try std.testing.expectEqual(@as(u32, 0), llm.gatherRowMode(&.{ 4, 8, 48 }, null, &.{ 4, 8 }));
+    try std.testing.expectEqual(@as(u32, 0), llm.gatherRowMode(&x4, null, &.{ 3, 1 }));
+    // No rhs indices, non-divisible expansion and malformed shapes fall back to mode 0.
+    try std.testing.expectEqual(@as(u32, 0), llm.gatherRowMode(&x4, null, null));
+    try std.testing.expectEqual(@as(u32, 0), llm.gatherRowMode(&x4, null, &.{ 5, 2 }));
+    try std.testing.expectEqual(@as(u32, 0), llm.gatherRowMode(&.{48}, null, &.{ 4, 8 }));
+    try std.testing.expectEqual(@as(u32, 0), llm.gatherRowMode(&.{ 0, 1, 48 }, null, &.{ 4, 8 }));
+}
+
 test "native llm: view, slice and structured preflight errors" {
     const llm = qs.llm;
     var base: qs.Tensor = .{
