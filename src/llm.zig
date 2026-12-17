@@ -10,27 +10,149 @@ const Error = qs.Error;
 pub const Weight = fused.QuantWeight;
 pub const Activation = enum { silu, gelu };
 pub const Op = enum { gather, rms_norm, linear, gated, add, rope, attention, append_kv, top_k, grouped_linear, combine, recurrent, cast };
-pub const Requirement = struct { op: Op, dtype: qs.DType = .bfloat16 };
 
-/// Check operator and activation dtype before reserving persistent model state.
-/// Weight layout and concrete shapes must also pass the corresponding validators.
-pub fn firstUnsupported(backend: qs.BackendKind, order: qs.MathOrder, required: []const Requirement) ?usize {
-    for (required, 0..) |r, i| {
-        const supported = switch (backend) {
-            .metal => switch (r.op) {
-                .gather, .rms_norm, .cast => r.dtype == .bfloat16 or r.dtype == .float32,
+pub const StateMode = enum { none, contiguous_kv, paged_kv, recurrent };
+
+/// Fixed-capacity shape descriptor for preflight requirements.
+pub const Shape = struct {
+    dims: [qs.types.MAX_DIMS]i32 = @splat(0),
+    ndim: u8 = 0,
+
+    /// Build a shape from positive dimensions (at most `types.MAX_DIMS`).
+    pub fn from(dims_in: []const i32) Error!Shape {
+        if (dims_in.len > qs.types.MAX_DIMS) return error.InvalidShape;
+        var s: Shape = .{};
+        for (dims_in, 0..) |d, i| {
+            if (d <= 0) return error.InvalidShape;
+            s.dims[i] = d;
+        }
+        s.ndim = @intCast(dims_in.len);
+        return s;
+    }
+
+    pub fn slice(self: *const Shape) []const i32 {
+        return self.dims[0..self.ndim];
+    }
+};
+
+pub const PreflightReason = enum {
+    unsupported_backend,
+    unsupported_op,
+    unsupported_dtype,
+    unsupported_math_order,
+    unsupported_weight_format,
+    unsupported_state_mode,
+    shape_exceeds_limit,
+};
+
+/// First unsupported requirement reported by `preflight`. `detail` is a static diagnostic.
+pub const PreflightError = struct {
+    layer: u32,
+    op: Op,
+    reason: PreflightReason,
+    backend: qs.BackendKind,
+    detail: []const u8 = "",
+};
+
+pub const Requirement = struct {
+    layer: u32 = 0,
+    op: Op,
+    dtype: qs.DType = .bfloat16,
+    weight_format: ?fused.QuantFormat = null,
+    state_mode: StateMode = .none,
+    max_shape: Shape = .{},
+};
+
+fn preflightOne(backend: qs.BackendKind, order: qs.MathOrder, r: Requirement) ?PreflightError {
+    const fail = struct {
+        fn f(req: Requirement, be: qs.BackendKind, reason: PreflightReason, detail: []const u8) ?PreflightError {
+            return .{ .layer = req.layer, .op = req.op, .reason = reason, .backend = be, .detail = detail };
+        }
+    }.f;
+
+    switch (backend) {
+        .hip, .rdna4_hsa => return fail(r, backend, .unsupported_backend, "no native LLM operations are implemented on this backend"),
+        .cuda => {
+            if (order != .fast_lossless) return fail(r, backend, .unsupported_math_order, "CUDA LLM operations require fast_lossless math order");
+            if (r.op != .rms_norm and r.op != .gated) return fail(r, backend, .unsupported_op, "operation is not implemented on CUDA");
+            if (r.op == .rms_norm and r.dtype != .float32 and r.dtype != .bfloat16) return fail(r, backend, .unsupported_dtype, "CUDA rms_norm supports only float32 and bfloat16");
+            if (r.op == .gated and r.dtype != .bfloat16) return fail(r, backend, .unsupported_dtype, "CUDA gated supports only bfloat16");
+            if (r.weight_format != null) return fail(r, backend, .unsupported_weight_format, "weight formats are not implemented on CUDA");
+            if (r.state_mode == .recurrent) return fail(r, backend, .unsupported_state_mode, "recurrent state is not implemented on CUDA");
+        },
+        .metal => {
+            const dtype_ok = switch (r.op) {
+                .gather, .rms_norm, .cast, .rope => r.dtype == .bfloat16 or r.dtype == .float32,
                 else => r.dtype == .bfloat16,
-            },
-            .cuda => order == .fast_lossless and switch (r.op) {
-                .rms_norm => r.dtype == .float32 or r.dtype == .bfloat16,
-                .gated => r.dtype == .bfloat16,
-                else => false,
-            },
-            else => false,
-        };
-        if (!supported) return i;
+            };
+            if (!dtype_ok) return fail(r, backend, .unsupported_dtype, "activation dtype is not supported for this operation on Metal");
+            if (r.weight_format) |wf| {
+                if (r.op != .linear and r.op != .grouped_linear) {
+                    return fail(r, backend, .unsupported_weight_format, "operation does not consume a weight format");
+                }
+                if (wf != .bf16_nt and wf != .bf16_nn and wf != .q4_g64_affine) {
+                    return fail(r, backend, .unsupported_weight_format, "weight format is not supported on Metal");
+                }
+            }
+            const state_ok = switch (r.op) {
+                .attention, .append_kv => r.state_mode == .none or r.state_mode == .contiguous_kv or r.state_mode == .paged_kv,
+                .recurrent => r.state_mode == .none or r.state_mode == .recurrent,
+                else => r.state_mode == .none,
+            };
+            if (!state_ok) return fail(r, backend, .unsupported_state_mode, "state mode is not supported for this operation on Metal");
+        },
+    }
+
+    if (r.max_shape.ndim > 0) {
+        if (r.max_shape.ndim > qs.types.MAX_DIMS) return fail(r, backend, .shape_exceeds_limit, "shape rank exceeds the maximum dimension count");
+        var elems: u64 = 1;
+        for (r.max_shape.slice()) |d| {
+            if (d <= 0) return fail(r, backend, .shape_exceeds_limit, "shape dimensions must be positive");
+            elems = std.math.mul(u64, elems, @intCast(d)) catch return fail(r, backend, .shape_exceeds_limit, "shape element count overflows");
+            if (elems > std.math.maxInt(u32)) return fail(r, backend, .shape_exceeds_limit, "shape element count exceeds the 32-bit kernel index limit");
+        }
     }
     return null;
+}
+
+/// Validate every model requirement against a backend and math order, returning the first
+/// unsupported `(layer, op, reason, backend, detail)` without touching a device or allocating.
+pub fn preflight(backend: qs.BackendKind, order: qs.MathOrder, required: []const Requirement) ?PreflightError {
+    for (required) |r| {
+        if (preflightOne(backend, order, r)) |err| return err;
+    }
+    return null;
+}
+
+/// Compatibility wrapper: index of the first unsupported requirement, or `null` when all pass.
+pub fn firstUnsupported(backend: qs.BackendKind, order: qs.MathOrder, required: []const Requirement) ?usize {
+    for (required, 0..) |r, i| {
+        if (preflightOne(backend, order, r) != null) return i;
+    }
+    return null;
+}
+
+/// Zero-copy view of `t` with new dimensions. Succeeds only when the new shape is representable
+/// without a copy (contiguous reshape or coalescable strided split); otherwise returns `InvalidShape`.
+fn viewTensor(t: Tensor, dims: []const i32) Error!Tensor {
+    if (dims.len == 0 or dims.len > qs.types.MAX_DIMS) return error.InvalidShape;
+    for (dims) |d| if (d < 0) return error.InvalidShape;
+    return t.tryReshapeView(dims) orelse error.InvalidShape;
+}
+
+fn sliceTensor(t: Tensor, start: usize, count: usize) Error!Tensor {
+    return t.sliceDim0(start, count);
+}
+
+/// Zero-copy view of `t` with new dimensions. Succeeds only when the new shape is representable
+/// without a copy (contiguous reshape or coalescable strided split); otherwise returns `InvalidShape`.
+pub fn view(t: Tensor, dims: []const i32) Error!Tensor {
+    return viewTensor(t, dims);
+}
+
+/// Zero-copy slice along the leading dimension (`[start .. start + count, ...]`).
+pub fn slice(t: Tensor, start: usize, count: usize) Error!Tensor {
+    return sliceTensor(t, start, count);
 }
 
 fn dense(t: Tensor) Error!void {
@@ -120,6 +242,18 @@ pub const Step = struct {
         if (self.phase != .recording) return error.EncoderBeginFailed;
         try dense(x);
         if (firstUnsupported(self.ctx.dev.vt.kind, qs.getMathOrder(), &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
+    }
+
+    /// Zero-copy strided view of a tensor recorded in this step (no device work).
+    pub fn view(self: *Step, t: Tensor, dims: []const i32) Error!Tensor {
+        if (self.phase != .recording) return error.EncoderBeginFailed;
+        return viewTensor(t, dims);
+    }
+
+    /// Zero-copy leading-dimension slice recorded in this step (no device work).
+    pub fn slice(self: *Step, t: Tensor, start: usize, count: usize) Error!Tensor {
+        if (self.phase != .recording) return error.EncoderBeginFailed;
+        return sliceTensor(t, start, count);
     }
 
     fn resized(self: *Step, x: Tensor, width: i32) Error!Tensor {
