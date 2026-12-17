@@ -44,6 +44,10 @@ done
 case "$src" in
   *broken*) echo "error: mock metal compile failed for $src" >&2; exit 1 ;;
 esac
+if grep -q 'this does not compile' "$src" 2>/dev/null; then
+  echo "error: mock metal compile failed for $src" >&2
+  exit 1
+fi
 if [ -z "${MOCK_METAL4:-}" ]; then
   case "$src" in
     *probe40*) exit 1 ;;
@@ -143,7 +147,8 @@ else
   code=$?
 fi
 if [ "$code" -eq 0 ] && grep -q 'INCOMPLETE' "$stderr_f" && grep -q 'unverified' "$stderr_f" \
-   && grep -q 'entries: \[\]const Entry = &.{}' "$out_dir/precompiled_metallibs.zig"; then
+   && grep -q 'entries: \[\]const Entry = &.{}' "$out_dir/precompiled_metallibs.zig" \
+   && ! grep -qE '"verdict"|"proved"|"passed"' "$out_dir/precompiled_metallibs.receipt.json"; then
   pass "C06d local missing toolchain writes stub with INCOMPLETE on stderr"
 else
   fail "C06d local missing toolchain writes stub with INCOMPLETE on stderr" \
@@ -174,14 +179,21 @@ env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$
   >"$TMP/c06f.out" 2>"$TMP/c06f.err" || rc=$?
 if [ "$rc" -eq 0 ] \
    && grep -q "unverified: .*qs_nax_ops.metal (Metal 4 SDK" "$TMP/c06f.err" \
-   && python3 - "$out_dir/precompiled_metallibs.receipt.json" "$out_dir/precompiled_metallibs.zig" <<'PY'
-import json, sys
+   && python3 - "$out_dir/precompiled_metallibs.receipt.json" "$out_dir/precompiled_metallibs.zig" "$TMP/src4/qs_nax_ops.metal" "$TMP/src4/good.metal" <<'PY'
+import hashlib, json, sys
 r = json.load(open(sys.argv[1]))
-by = {s["name"]: s for s in r["shaders"]}
-assert by["qs_nax_ops.metal"]["status"] == "unverified", by["qs_nax_ops.metal"]
-assert "Metal 4" in by["qs_nax_ops.metal"]["reason"], by["qs_nax_ops.metal"]
-assert by["good.metal"]["status"] == "proved", by["good.metal"]
-assert r["passed"] is False and r["verdict"] == "unverified", r
+raw = open(sys.argv[1]).read()
+for bad in ('"verdict"', '"proved"', '"passed"'):
+    assert bad not in raw, (bad, raw)
+by = {e["source_path"].rsplit("/", 1)[-1]: e for e in r["evidence"]}
+nax = by["qs_nax_ops.metal"]
+assert nax["status"] == "unverified", nax
+assert "Metal 4" in nax["reason"], nax
+assert nax["key"] == hashlib.sha256(open(sys.argv[3], "rb").read()).hexdigest() + "_" + nax["mode"]
+good = [e for e in r["evidence"] if e["source_path"].endswith("good.metal")]
+assert len(good) == 1 and good[0]["status"] == "compiled", good
+assert good[0]["key"] == hashlib.sha256(open(sys.argv[4], "rb").read()).hexdigest() + "_" + good[0]["mode"], good[0]
+assert "artifact_sha256" in good[0], good[0]
 zig = open(sys.argv[2]).read()
 assert '"good.metal"' in zig and "qs_nax_ops.metal" not in zig, zig
 PY
@@ -225,20 +237,86 @@ out_dir="$TMP/c06i/out"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
   /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/src/good.metal" >"$TMP/c06i.out" 2>"$TMP/c06i.err" || rc=$?
-if [ "$rc" -eq 0 ] && python3 - "$out_dir/precompiled_metallibs.receipt.json" "$out_dir/precompiled_metallibs.zig" <<'PY'
-import json, sys
+if [ "$rc" -eq 0 ] && python3 - "$out_dir/precompiled_metallibs.receipt.json" "$out_dir/precompiled_metallibs.zig" "$TMP/src/good.metal" <<'PY'
+import hashlib, json, sys
 r = json.load(open(sys.argv[1]))
-assert r["passed"] is True and r["verdict"] == "proved", r
-assert [s["name"] for s in r["shaders"]] == ["good.metal"], r
-assert r["shaders"][0]["status"] == "proved", r["shaders"][0]
-assert [o["mode"] for o in r["shaders"][0]["outputs"]] == ["precise"], r["shaders"][0]
+raw = open(sys.argv[1]).read()
+for bad in ('"verdict"', '"proved"', '"passed"'):
+    assert bad not in raw, (bad, raw)
+sha = hashlib.sha256(open(sys.argv[3], "rb").read()).hexdigest()
+assert len(r["evidence"]) == 1, r["evidence"]
+e = r["evidence"][0]
+assert e["key"] == sha + "_precise", e
+assert e["source_path"].endswith("good.metal") and e["source_sha256"] == sha, e
+assert e["mode"] == "precise" and e["status"] == "compiled", e
+assert len(e["artifact_sha256"]) == 64, e
+assert r["summary"] == {"compiled": 1, "unverified": 0, "failed": 0}, r
 assert '"good.metal"' in open(sys.argv[2]).read()
 PY
 then
-  pass "C06i all expected shaders proved yields passed receipt"
+  pass "C06i all expected shaders compiled yields evidence receipt with no verdict fields"
 else
-  fail "C06i all expected shaders proved yields passed receipt" \
+  fail "C06i all expected shaders compiled yields evidence receipt with no verdict fields" \
        "exit=$rc err=$(cat "$TMP/c06i.err" 2>/dev/null || true)"
+fi
+
+# #343 REPEAT repro: two inputs with the same basename from different directories.
+mkdir -p "$TMP/dup-a" "$TMP/dup-b"
+printf 'kernel void good() {}\n' > "$TMP/dup-a/qs_ops.metal"
+printf 'kernel void broken() { this does not compile }\n' > "$TMP/dup-b/qs_ops.metal"
+for order in ab ba; do
+  if [ "$order" = "ab" ]; then
+    first="$TMP/dup-a/qs_ops.metal"; second="$TMP/dup-b/qs_ops.metal"
+  else
+    first="$TMP/dup-b/qs_ops.metal"; second="$TMP/dup-a/qs_ops.metal"
+  fi
+  out_dir="$TMP/c06j-$order/out"
+  if out=$(env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+        /bin/bash "$PRECOMPILE" "$out_dir" "$first" "$second" 2>&1); then
+    code=0
+  else
+    code=$?
+  fi
+  if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'duplicate precompile inputs refused' \
+     && printf '%s' "$out" | grep -q 'basename' \
+     && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
+    pass "C06j-$order #343 duplicate basename refused before compile (order $order)"
+  else
+    fail "C06j-$order #343 duplicate basename refused before compile (order $order)" "exit=$code out=$out"
+  fi
+done
+
+mkdir -p "$TMP/dup-same"
+printf 'kernel void same() {}\n' > "$TMP/dup-same/one.metal"
+printf 'kernel void same() {}\n' > "$TMP/dup-same/two.metal"
+out_dir="$TMP/c06k/out"
+if out=$(env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+      /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/dup-same/one.metal" "$TMP/dup-same/two.metal" 2>&1); then
+  code=0
+else
+  code=$?
+fi
+if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'duplicate precompile inputs refused' \
+   && printf '%s' "$out" | grep -q 'source sha256' \
+   && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
+  pass "C06k duplicate content hash refused before compile"
+else
+  fail "C06k duplicate content hash refused before compile" "exit=$code out=$out"
+fi
+
+out_dir="$TMP/c06l/out"
+if out=$(env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+      /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/dup-a/qs_ops.metal" "$TMP/dup-a/./qs_ops.metal" 2>&1); then
+  code=0
+else
+  code=$?
+fi
+if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'duplicate precompile inputs refused' \
+   && printf '%s' "$out" | grep -q 'canonical path' \
+   && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
+  pass "C06l duplicate canonical path refused before compile"
+else
+  fail "C06l duplicate canonical path refused before compile" "exit=$code out=$out"
 fi
 
 c18_tools="$TMP/c18-tools"
