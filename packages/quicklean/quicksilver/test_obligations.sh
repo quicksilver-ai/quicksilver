@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Positive, negative, forge-probe, and cross-module soundness tests for
-# @[obligation], @[model], and Obligation.auditLedger (VL-B #241).
+# Soundness tests for @[obligation], @[model], generateClaimProp, and auditLedger (VL-B #241).
 set -euo pipefail
 
 DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,132 +40,185 @@ expect_fail() {
   echo "REJECTED AS EXPECTED: $name"
 }
 
-# 1. Forge probe (Finding 1): private obligationExt / modelExt cannot be mutated directly.
-expect_fail forge_probe_obligationExt "unknown\|Unknown\|private\|Invalid" <<'EOF'
+# 1. Must-not-compile forge probes with positive control proving harness compiles cleanly.
+expect_pass forge_probe_control <<'EOF'
 import Lean
 import QuicksilverProofs.Obligation
 
 theorem forged_true : True := trivial
 
 open Lean in
-run_cmd modifyEnv fun env =>
-  QuicksilverProofs.Obligation.obligationExt.addEntry env
-    { id := "forged.id", thmName := ``forged_true }
+run_cmd modifyEnv fun env => env
 EOF
 
-expect_fail forge_probe_modelExt "unknown\|Unknown\|private\|Invalid" <<'EOF'
+expect_fail forge_probe_obligationExt 'Unknown identifier `QuicksilverProofs.Obligation.obligationExt.addEntry`' <<'EOF'
+import Lean
+import QuicksilverProofs.Obligation
+
+theorem forged_true : True := trivial
+
+open Lean in
+run_cmd do
+  let entry : QuicksilverProofs.Obligation.ObligationEntry := { id := "forged.id", thmName := ``forged_true }
+  modifyEnv fun env => QuicksilverProofs.Obligation.obligationExt.addEntry env entry
+EOF
+
+expect_fail forge_probe_modelExt 'Unknown identifier `QuicksilverProofs.Obligation.modelExt.addEntry`' <<'EOF'
 import Lean
 import QuicksilverProofs.Obligation
 
 theorem forged_model : True := trivial
 
 open Lean in
-run_cmd modifyEnv fun env =>
-  QuicksilverProofs.Obligation.modelExt.addEntry env
-    { id := "forged.model", thmName := ``forged_model }
+run_cmd do
+  let entry : QuicksilverProofs.Obligation.ModelEntry := { id := "forged.model", thmName := ``forged_model }
+  modifyEnv fun env => QuicksilverProofs.Obligation.modelExt.addEntry env entry
 EOF
 
-# 2. Ledger-driven audit semantics (wholeUnit gate, unit-term match, model non-discharge, wrappers).
-expect_pass ledger_audit_semantics <<'EOF'
+# 2. Exact claim defeq, tautology refutation, unitHash/termHash verification, and wholeUnit gate.
+expect_pass claim_defeq_and_hash_semantics <<'EOF'
 import Lean
 import QuicksilverProofs.Obligation
 import QuicksilverProofs.GeneratedAlias
+import QuicksilverProofs.GeneratedMathOrder
 import QuicksilverProofs.HomologyLib
 
 open QuicksilverProofs.Obligation
+open QuicksilverProofs.MathOrder
 
-@[obligation "guards.pair_legacy"]
-theorem pair_legacy_ok : ∀ a b c d : Bool,
-    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
+def refThreads (w : Nat) : Nat :=
+  if w ≤ 6656 then (w + 255) / 256 * 32 else 1024
 
-@[obligation "guards.pair_whole"]
-theorem pair_whole_ok : ∀ a b c d : Bool,
-    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
+def wrongThreads (w : Nat) : Nat :=
+  if w ≤ 6656 then (w + 255) / 256 * 32 else 512
 
-@[obligation "guards.wrong_unit"]
-theorem wrong_unit_thm : ∀ a b : Bool,
-    QuicksilverProofs.Guards.ext a b = true ↔ a ∧ b := by decide
+def specPairProp : Prop :=
+  ∀ a b c d : Bool, QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c)
 
-@[model "guards.model_only"]
-theorem model_only_thm : ∀ a b c d : Bool,
-    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
+@[obligation "taut.le"]
+theorem taut_le : threads 1 ≤ threads 1 := Nat.le_refl _
 
-@[obligation "fake.l04_trivial"]
-theorem fake_l04_thm : QuicksilverProofs.HomologyLib.HomologyProved
+@[obligation "taut.or_false"]
+theorem taut_or_false : threads 1 = threads 1 ∨ False := Or.inl rfl
+
+@[obligation "taut.imp_true"]
+theorem taut_imp_true : threads 1 = 0 → True := fun _ => trivial
+
+@[obligation "taut.self_eq"]
+theorem taut_self_eq (w : Nat) : threads w = threads w := rfl
+
+@[obligation "taut.l04_trivial"]
+theorem taut_l04 : QuicksilverProofs.HomologyLib.HomologyProved
     QuicksilverProofs.Mlx_v0_33_0_266a9bd01 "qs_rms_norm_mlx_bf16" "rms_norm" True :=
-  trivial
-
-abbrev PhantomAbbrev (_unused : Prop) (P : Prop) : Prop := P
-
-@[obligation "fake.phantom_abbrev"]
-theorem fake_phantom_abbrev_thm :
-    PhantomAbbrev (QuicksilverProofs.Guards.pair true true true true = true) True :=
   trivial
 
 def PhantomDef (_unused : Prop) (P : Prop) : Prop := P
 
-@[obligation "fake.phantom_def"]
-theorem fake_phantom_def_thm :
-    PhantomDef (QuicksilverProofs.Guards.pair true true true true = true) True :=
-  trivial
+@[obligation "taut.phantom_def"]
+theorem taut_phantom : PhantomDef (threads 1 = refThreads 1) True := trivial
+
+@[obligation "threads.equiv_whole"]
+theorem threads_equiv_whole (w : Nat) : threads w = refThreads w := rfl
+
+@[obligation "threads.equiv_legacy"]
+theorem threads_equiv_legacy (w : Nat) : threads w = refThreads w := rfl
+
+@[obligation "threads.equiv_bad_hash"]
+theorem threads_equiv_bad_hash (w : Nat) : threads w = refThreads w := rfl
+
+@[obligation "threads.equiv_invalid_hash"]
+theorem threads_equiv_invalid_hash (w : Nat) : threads w = refThreads w := rfl
+
+@[obligation "threads.equiv_tampered_term"]
+theorem threads_equiv_tampered_term (w : Nat) : threads w = refThreads w := rfl
+
+@[obligation "threads.equiv_missing_gen"]
+theorem threads_equiv_missing_gen (w : Nat) : threads w = refThreads w := rfl
+
+@[obligation "threads.diverges_whole"]
+theorem threads_diverges_whole : ∃ w : Nat, threads w ≠ wrongThreads w :=
+  ⟨7000, by decide⟩
+
+@[obligation "guards.pair_spec"]
+theorem guards_pair_spec : ∀ a b c d : Bool,
+    QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
+
+@[model "threads.model_only"]
+theorem threads_model_only (w : Nat) : threads w = refThreads w := rfl
 
 open Lean in
 run_cmd do
-  let ledger : Array LedgerObligation := #[
-    { id := "guards.pair_legacy", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:aaa",
-      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := false },
-    { id := "guards.pair_whole", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:bbb",
-      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
-    { id := "guards.wrong_unit", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:ccc",
-      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
-    { id := "guards.model_only", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:ddd",
-      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
-    { id := "fake.l04_trivial", unit := "qs_rms_norm_mlx_bf16", unitHash := "sha256:eee",
-      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
-    { id := "fake.phantom_abbrev", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:fff",
-      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
-    { id := "fake.phantom_def", unit := "hasUnmodeledReplayAlias", unitHash := "sha256:ggg",
-      expectedDefs := #[``QuicksilverProofs.Guards.pair], wholeUnit := true }
+  let env ← getEnv
+  let hOf (n : Name) : UInt64 := (computeDefHash env n).getD 0
+  let shaA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let shaB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let shaC := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let shaD := "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let generated : Array GeneratedUnit := #[
+    { unit := "dispatchInference", unitHash := shaA, wholeUnit := true,
+      termHashes := #[
+        (``threads, hOf ``threads),
+        (``refThreads, hOf ``refThreads),
+        (``wrongThreads, hOf ``wrongThreads)
+      ] },
+    { unit := "dispatchInference_legacy", unitHash := shaB, wholeUnit := false,
+      termHashes := #[(``threads, hOf ``threads), (``refThreads, hOf ``refThreads)] },
+    { unit := "dispatchInference_tampered", unitHash := shaC, wholeUnit := true,
+      termHashes := #[(``threads, hOf ``threads + 1), (``refThreads, hOf ``refThreads)] },
+    { unit := "hasUnmodeledReplayAlias", unitHash := shaD, wholeUnit := true,
+      termHashes := #[
+        (``specPairProp, hOf ``specPairProp),
+        (``QuicksilverProofs.Guards.pair, hOf ``QuicksilverProofs.Guards.pair)
+      ] }
   ]
-  let report ← Elab.Command.liftTermElabM (auditLedger ledger)
+  let equivClaim := ObligationClaim.equiv ``threads ``refThreads
+  let ledger : Array LedgerObligation := #[
+    { id := "taut.le", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
+    { id := "taut.or_false", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
+    { id := "taut.imp_true", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
+    { id := "taut.self_eq", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
+    { id := "taut.l04_trivial", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
+    { id := "taut.phantom_def", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
+    { id := "threads.equiv_whole", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true },
+    { id := "threads.equiv_legacy", unit := "dispatchInference_legacy", unitHash := shaB, claim := equivClaim, wholeUnit := false },
+    { id := "threads.equiv_bad_hash", unit := "dispatchInference", unitHash := shaB, claim := equivClaim, wholeUnit := true },
+    { id := "threads.equiv_invalid_hash", unit := "dispatchInference", unitHash := "not-a-sha256", claim := equivClaim, wholeUnit := true },
+    { id := "threads.equiv_tampered_term", unit := "dispatchInference_tampered", unitHash := shaC, claim := equivClaim, wholeUnit := true },
+    { id := "threads.equiv_missing_gen", unit := "missingUnit", unitHash := shaA, claim := equivClaim, wholeUnit := true },
+    { id := "threads.diverges_whole", unit := "dispatchInference", unitHash := shaA,
+      claim := .diverges ``threads ``wrongThreads, wholeUnit := true },
+    { id := "guards.pair_spec", unit := "hasUnmodeledReplayAlias", unitHash := shaD,
+      claim := .spec ``specPairProp #[``QuicksilverProofs.Guards.pair], wholeUnit := true },
+    { id := "threads.model_only", unit := "dispatchInference", unitHash := shaA, claim := equivClaim, wholeUnit := true }
+  ]
+  let report ← Elab.Command.liftTermElabM (auditLedger ledger generated)
   let statusOf (id : String) : ObligationStatus :=
     match report.obligations.find? (fun r => r.id == id) with
     | some r => r.status
     | none => .refuted "missing"
 
-  match statusOf "guards.pair_legacy" with
-  | .unverified _ => pure ()
-  | other => throwError "legacy partial term must be unverified, got {repr other}"
+  for id in #["taut.le", "taut.or_false", "taut.imp_true", "taut.self_eq", "taut.l04_trivial",
+              "taut.phantom_def", "threads.equiv_bad_hash", "threads.equiv_invalid_hash",
+              "threads.equiv_tampered_term"] do
+    match statusOf id with
+    | .refuted _ => pure ()
+    | other => throwError "expected {id} to be refuted, got {repr other}"
 
-  match statusOf "guards.pair_whole" with
-  | .proved => pure ()
-  | other => throwError "whole-unit matching term must be proved, got {repr other}"
+  for id in #["threads.equiv_legacy", "threads.equiv_missing_gen", "threads.model_only"] do
+    match statusOf id with
+    | .unverified _ => pure ()
+    | other => throwError "expected {id} to be unverified, got {repr other}"
 
-  match statusOf "guards.wrong_unit" with
-  | .refuted _ => pure ()
-  | other => throwError "wrong unit term must be refuted, got {repr other}"
+  for id in #["threads.equiv_whole", "threads.diverges_whole", "guards.pair_spec"] do
+    match statusOf id with
+    | .proved => pure ()
+    | other => throwError "expected {id} to be proved, got {repr other}"
 
-  match statusOf "guards.model_only" with
-  | .unverified _ => pure ()
-  | other => throwError "model theorem must not discharge code obligation, got {repr other}"
-
-  match statusOf "fake.l04_trivial" with
-  | .refuted _ => pure ()
-  | other => throwError "L04 trivial True must be refuted, got {repr other}"
-
-  match statusOf "fake.phantom_abbrev" with
-  | .refuted _ => pure ()
-  | other => throwError "phantom abbrev wrapper must be refuted, got {repr other}"
-
-  match statusOf "fake.phantom_def" with
-  | .refuted _ => pure ()
-  | other => throwError "phantom def wrapper must be refuted, got {repr other}"
-
-  unless report.models.any (fun m => m.id == "guards.model_only") do
-    throwError "model_only missing from report.models"
+  unless report.models.any (fun m => m.id == "threads.model_only") do
+    throwError "threads.model_only missing from report.models"
 EOF
 
-# 3. Mutual exclusion: @[model] cannot also be tagged @[obligation].
+# 3. Mutual exclusion, same-module duplicate ID, and non-theorem rejection.
 expect_fail reject_model_as_obligation "is tagged @\[model\] and cannot discharge" <<'EOF'
 import QuicksilverProofs.Obligation
 import QuicksilverProofs.GeneratedAlias
@@ -178,7 +230,6 @@ theorem model_pair_copy : ∀ a b c d : Bool,
 attribute [obligation "fake.model_discharge"] model_pair_copy
 EOF
 
-# 4. Same-module duplicate obligation ID is rejected at elaboration time.
 expect_fail reject_same_module_dup_id "duplicate obligation id" <<'EOF'
 import QuicksilverProofs.Obligation
 import QuicksilverProofs.GeneratedAlias
@@ -192,7 +243,6 @@ theorem pair_b : ∀ a b c d : Bool,
     QuicksilverProofs.Guards.pair a b c d = true ↔ a ∧ d ∧ (b ∨ c) := by decide
 EOF
 
-# 5. Non-theorem declarations are rejected.
 expect_fail reject_non_theorem "may only be applied to a theorem" <<'EOF'
 import QuicksilverProofs.Obligation
 
@@ -200,7 +250,7 @@ import QuicksilverProofs.Obligation
 def notATheorem : Nat := 42
 EOF
 
-# 6. Cross-module duplicate @[obligation] ID across two independent modules (Finding 5).
+# 4. Cross-module duplicate @[obligation] and @[model] IDs across independent .oleans.
 cat > "$work/DupObA.lean" <<'EOF'
 import QuicksilverProofs.Obligation
 import QuicksilverProofs.GeneratedAlias
@@ -229,7 +279,7 @@ import DupObB
 
 open Lean in
 run_cmd do
-  let _ ← Elab.Command.liftTermElabM (QuicksilverProofs.Obligation.auditLedger #[])
+  let _ ← Elab.Command.liftTermElabM (QuicksilverProofs.Obligation.auditLedger #[] #[])
 EOF
 
 rc=0
@@ -241,7 +291,6 @@ if [[ $rc -eq 0 ]] || ! grep -q 'duplicate obligation id "dup.cross_obligation" 
 fi
 echo "REJECTED AS EXPECTED: cross_module_duplicate_obligation_id"
 
-# 7. Cross-module duplicate @[model] ID across two independent modules (Finding 5).
 cat > "$work/DupModA.lean" <<'EOF'
 import QuicksilverProofs.Obligation
 
@@ -266,7 +315,7 @@ import DupModB
 
 open Lean in
 run_cmd do
-  let _ ← Elab.Command.liftTermElabM (QuicksilverProofs.Obligation.auditLedger #[])
+  let _ ← Elab.Command.liftTermElabM (QuicksilverProofs.Obligation.auditLedger #[] #[])
 EOF
 
 rc=0
@@ -278,4 +327,4 @@ if [[ $rc -eq 0 ]] || ! grep -q 'duplicate model id "dup.cross_model" across mod
 fi
 echo "REJECTED AS EXPECTED: cross_module_duplicate_model_id"
 
-echo "ALL OBLIGATION ATTRIBUTE & AUDIT TESTS PASSED"
+echo "ALL OBLIGATION ATTRIBUTE & CLAIM-DEFEQ AUDIT TESTS PASSED"

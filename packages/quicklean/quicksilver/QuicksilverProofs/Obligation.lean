@@ -1,25 +1,28 @@
 /-
   Obligation.lean — Private persistent Lean 4 attributes `@[obligation "id"]` and
-  `@[model "id"]` plus ledger-driven audit verification (Epic #238, VL-B #241).
+  `@[model "id"]` plus claim-defeq, hash-verified audit checking (Epic #238, VL-B #241).
 
   Root-cause invariants:
   1. Both `obligationExt` and `modelExt` are strictly `private` so downstream modules
-     cannot forge entries via `modifyEnv (obligationExt.addEntry ...)`.
-  2. No module-name prefix heuristic ("Generated*") and no hand-maintained theorem list
-     inside Lean: the required obligation set, unit hashes, expected unit terms, and
-     whole-unit provenance come exclusively from the external verdict ledger.
-  3. At audit time (`auditLedger`), EVERY registered entry is re-checked from scratch
-     against the Lean environment:
-     - theorem-only (`.thmInfo`), zero forbidden assumptions (`propext`/`Classical.choice`/`Quot.sound` only);
-     - mutual exclusion between `@[obligation]` and `@[model]` (a model never discharges code);
-     - global duplicate-ID rejection across all imported modules (including modules that
-       do not import each other);
-     - every expected unit term bound to `id` in the ledger must be a `.defnInfo` and must
-       appear in the theorem's normalized statement type (after unfolding reducible/local
-       wrappers while keeping the ledger's expected unit terms opaque);
-     - until whole-unit extraction with node accounting produces the unit term
-       (`wholeUnit = true`, non-empty `unitHash`), any obligation over partial/legacy
-       terms MUST record `unverified`, never `proved`.
+     cannot add entries without the attribute.
+  2. No syntax vacuity denylist, no `"Generated*"` module-name heuristic, and no hand list:
+     - Every obligation's exact proposition is GENERATED from its `ObligationClaim`
+       (`equiv`, `diverges`, or generator-emitted `spec`) over the unit definitions.
+     - The discharging theorem's type must be definitionally equal (`Meta.isDefEq` at
+       `.reducible` transparency so unit `def`s stay opaque) to that generated proposition.
+       Any tautology (`threads 1 ≤ threads 1`, `threads 1 = threads 1 ∨ False`,
+       `threads 1 = 0 → True`, `lhs = lhs`, `True`) is automatically refuted.
+  3. Provenance & hash binding:
+     - `auditLedger` compares each ledger obligation's `unitHash` (strict 64-hex SHA-256)
+       against the same-run generator record (`GeneratedUnit`) for `req.unit`, verifies
+       every unit definition in `claim` is emitted by that generator and matches its
+       recomputed Lean-environment term hash (`computeDefHash`), and requires
+       `wholeUnit = true` on both ledger and generator (partial/legacy terms MUST record
+       `unverified`, never `proved`).
+  4. Audit-time re-check:
+     - Re-verifies every registered `@[obligation]` and `@[model]` entry across all
+       imported modules (theorem-only, core assumptions only, mutual exclusion, and
+       global duplicate-ID rejection across non-importing modules).
 -/
 
 import Lean
@@ -40,12 +43,39 @@ structure ModelEntry where
   thmName : Name
   deriving Inhabited, Repr, BEq
 
+/-- Formal claim kind from which `auditLedger` generates the exact required Lean `Prop`. -/
+inductive ObligationClaim where
+  /-- Pointwise equivalence over two unit definitions of identical type:
+      `∀ x₁ ... xₙ, lhsDef x₁ ... xₙ = rhsDef x₁ ... xₙ`. -/
+  | equiv (lhsDef rhsDef : Name)
+  /-- Pointwise divergence witness between two unit definitions of identical type:
+      `∃ x₁ ... xₙ, lhsDef x₁ ... xₙ ≠ rhsDef x₁ ... xₙ` (or `lhsDef ≠ rhsDef` if 0-ary). -/
+  | diverges (lhsDef rhsDef : Name)
+  /-- Exact specification proposition definition emitted by the trusted claim generator
+      for the listed `unitDefs`. -/
+  | spec (specPropDef : Name) (unitDefs : Array Name)
+  deriving Inhabited, Repr, BEq
+
+/-- Return all unit definition names referenced by `claim`. -/
+def ObligationClaim.referencedDefs : ObligationClaim → Array Name
+  | .equiv lhs rhs => #[lhs, rhs]
+  | .diverges lhs rhs => #[lhs, rhs]
+  | .spec propDef unitDefs => #[propDef] ++ unitDefs
+
+/-- Same-run generator output record for one extracted unit (from extractor / receipt v2 fold). -/
+structure GeneratedUnit where
+  unit : String
+  unitHash : String
+  wholeUnit : Bool
+  termHashes : Array (Name × UInt64)
+  deriving Inhabited, Repr, BEq
+
 /-- External code obligation supplied by the verdict ledger (never hand-listed in Lean). -/
 structure LedgerObligation where
   id : String
   unit : String
   unitHash : String
-  expectedDefs : Array Name
+  claim : ObligationClaim
   wholeUnit : Bool
   deriving Inhabited, Repr, BEq
 
@@ -101,50 +131,18 @@ def isModelTheorem (env : Environment) (declName : Name) : Bool :=
 def isObligationTheorem (env : Environment) (declName : Name) : Bool :=
   (getObligations env).any (fun e => e.thmName == declName)
 
-/-- True iff `c` is a non-recursive definition in the current module or under
-    `QuicksilverProofs.*` that is NOT one of the target unit terms `opaqueTargets`.
-    Unfolding these wrappers prevents phantom-argument wrappers from smuggling
-    unused target constants into `Expr.getUsedConstants`. -/
-private def isUnfoldableWrapper (env : Environment) (opaqueTargets : Array Name) (c : Name) : Bool :=
-  if opaqueTargets.contains c then
-    false
-  else
-    match env.find? c with
-    | some (.defnInfo d) =>
-      if d.value.getUsedConstants.contains c then
-        false
-      else
-        match env.getModuleIdxFor? c with
-        | none => true
-        | some idx =>
-          if h : idx.toNat < env.header.moduleNames.size then
-            (`QuicksilverProofs).isPrefixOf env.header.moduleNames[idx.toNat]
-          else
-            false
-    | _ => false
+/-- True iff `s` is a valid 64-character lowercase hexadecimal SHA-256 digest. -/
+def isValidSha256 (s : String) : Bool :=
+  s.length == 64 && s.toList.all fun c =>
+    ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
 
-/-- Unfold reducible `abbrev`s and non-recursive local/project wrappers while keeping
-    every target unit definition in `opaqueTargets` opaque. -/
-private partial def normalizeForTargets (opaqueTargets : Array Name) (e : Expr) : MetaM Expr := do
-  let env ← getEnv
-  let step (x : Expr) : MetaM Expr := do
-    let mut cur ← Meta.withTransparency .reducible (Meta.whnf x)
-    let mut fuel := 16
-    while fuel > 0 do
-      fuel := fuel - 1
-      match cur.getAppFn with
-      | .const fn _ =>
-        if isUnfoldableWrapper env opaqueTargets fn then
-          match ← Meta.unfoldDefinition? cur with
-          | some unfolded => cur ← Meta.withTransparency .reducible (Meta.whnf unfolded)
-          | none => break
-        else
-          break
-      | _ => break
-    return cur
-  Meta.transform e (pre := fun x => do
-    let x' ← step x
-    if x' != x then return .visit x' else return .continue)
+/-- Deterministic Lean-environment fingerprint of a `.defnInfo`'s type and value.
+    Used to bind the compiled Lean definition in `env` to the same-run generator record. -/
+def computeDefHash (env : Environment) (defName : Name) : Option UInt64 :=
+  match env.find? defName with
+  | some (.defnInfo d) =>
+    some (mixHash (hash d.levelParams) (mixHash (hash d.type) (hash d.value)))
+  | _ => none
 
 private def allowedCoreAssumptions : List Name :=
   [`propext, `Classical.choice, `Quot.sound]
@@ -159,16 +157,63 @@ private def checkTheoremAssumptions (thmName : Name) : MetaM Unit := do
     unless allowedCoreAssumptions.contains ax do
       throwError "theorem '{thmName}' depends on forbidden assumption '{ax}'"
 
-/-- Audit-time re-verification of EVERY `@[obligation]` and `@[model]` entry in the
-    merged environment against the external ledger's required obligation specifications.
+/-- Generate the exact Lean `Prop` required by `claim` from the definitions in `env`.
+    Returns `(levelParams, expectedProp)`. -/
+def generateClaimProp (claim : ObligationClaim) : MetaM (Except String (List Name × Expr)) := do
+  let env ← getEnv
+  match claim with
+  | .equiv lhsDef rhsDef =>
+    let some (.defnInfo lhsInfo) := env.find? lhsDef
+      | return .error s!"lhs unit definition '{lhsDef}' missing from environment"
+    let some (.defnInfo rhsInfo) := env.find? rhsDef
+      | return .error s!"rhs unit definition '{rhsDef}' missing from environment"
+    if lhsInfo.levelParams != rhsInfo.levelParams then
+      return .error s!"universe parameter mismatch between '{lhsDef}' and '{rhsDef}'"
+    unless ← Meta.withTransparency .reducible (Meta.isDefEq lhsInfo.type rhsInfo.type) do
+      return .error s!"type mismatch between '{lhsDef}' and '{rhsDef}'"
+    let lvls := lhsInfo.levelParams.map Level.param
+    let lhsConst := mkConst lhsDef lvls
+    let rhsConst := mkConst rhsDef lvls
+    let prop ← Meta.forallTelescope lhsInfo.type fun xs _ => do
+      let eqExpr ← Meta.mkEq (mkAppN lhsConst xs) (mkAppN rhsConst xs)
+      Meta.mkForallFVars xs eqExpr
+    return .ok (lhsInfo.levelParams, prop)
+  | .diverges lhsDef rhsDef =>
+    let some (.defnInfo lhsInfo) := env.find? lhsDef
+      | return .error s!"lhs unit definition '{lhsDef}' missing from environment"
+    let some (.defnInfo rhsInfo) := env.find? rhsDef
+      | return .error s!"rhs unit definition '{rhsDef}' missing from environment"
+    if lhsInfo.levelParams != rhsInfo.levelParams then
+      return .error s!"universe parameter mismatch between '{lhsDef}' and '{rhsDef}'"
+    unless ← Meta.withTransparency .reducible (Meta.isDefEq lhsInfo.type rhsInfo.type) do
+      return .error s!"type mismatch between '{lhsDef}' and '{rhsDef}'"
+    let lvls := lhsInfo.levelParams.map Level.param
+    let lhsConst := mkConst lhsDef lvls
+    let rhsConst := mkConst rhsDef lvls
+    let prop ← Meta.forallTelescope lhsInfo.type fun xs _ => do
+      let eqExpr ← Meta.mkEq (mkAppN lhsConst xs) (mkAppN rhsConst xs)
+      let neExpr := mkApp (mkConst ``Not) eqExpr
+      xs.foldrM (init := neExpr) fun x body => do
+        let fn ← Meta.mkLambdaFVars #[x] body
+        Meta.mkAppM ``Exists #[fn]
+    return .ok (lhsInfo.levelParams, prop)
+  | .spec propDef _ =>
+    let some (.defnInfo propInfo) := env.find? propDef
+      | return .error s!"claim specification definition '{propDef}' missing from environment"
+    unless ← Meta.withTransparency .reducible (Meta.isDefEq propInfo.type (mkSort Level.zero)) do
+      return .error s!"claim specification '{propDef}' does not have type Prop"
+    return .ok (propInfo.levelParams, propInfo.value)
 
-    Throws an error on any global integrity violation:
-    - duplicate obligation IDs across any modules (including non-importing modules);
-    - duplicate model IDs across any modules;
-    - any theorem tagged both `@[obligation]` and `@[model]`;
-    - any non-theorem entry or forbidden core assumption;
-    - duplicate obligation IDs in the supplied `ledger`. -/
-def auditLedger (ledger : Array LedgerObligation) : MetaM AuditReport := do
+/-- Audit-time re-verification of EVERY `@[obligation]` and `@[model]` entry in the
+    merged environment against:
+    - `ledger`: the external verdict-ledger obligations (including exact `claim` and `unitHash`);
+    - `generated`: the same-run generator outputs (`unit`, `unitHash`, `wholeUnit`, `termHashes`).
+
+    Throws an error on any global environment integrity violation (duplicate IDs across
+    non-importing modules, model/obligation collision, non-theorem entry, forbidden assumption,
+    or duplicate ledger/generator records). -/
+def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUnit) :
+    MetaM AuditReport := do
   let env ← getEnv
   let obs := obligationExt.getState env
   let mods := modelExt.getState env
@@ -197,7 +242,7 @@ def auditLedger (ledger : Array LedgerObligation) : MetaM AuditReport := do
       throwError "theorem '{m.thmName}' is registered as both @[model] and @[obligation]"
     checkTheoremAssumptions m.thmName
 
-  -- 3. Check for duplicate IDs in the ledger itself.
+  -- 3. Check for duplicate IDs in ledger and duplicate units in same-run generator output.
   let mut seenLedgerIds : Array String := #[]
   for req in ledger do
     if req.id.isEmpty then
@@ -206,21 +251,63 @@ def auditLedger (ledger : Array LedgerObligation) : MetaM AuditReport := do
       throwError "duplicate ledger obligation id \"{req.id}\""
     seenLedgerIds := seenLedgerIds.push req.id
 
-  -- 4. Evaluate each ledger obligation against the re-verified environment.
+  let mut seenGenUnits : Array String := #[]
+  for g in generated do
+    if g.unit.isEmpty then
+      throwError "generator output contains an entry with empty unit"
+    if seenGenUnits.contains g.unit then
+      throwError "duplicate same-run generator unit \"{g.unit}\""
+    seenGenUnits := seenGenUnits.push g.unit
+
+  -- 4. Evaluate each ledger obligation via hash verification + exact claim defeq.
   let mut results : Array ObligationAuditResult := #[]
   for req in ledger do
-    if req.expectedDefs.isEmpty then
+    -- 4a. Verify unitHash against same-run generator output.
+    unless isValidSha256 req.unitHash do
       results := results.push {
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
-        status := .unverified "ledger specifies no expected unit definitions"
+        status := .refuted s!"invalid unit_hash format '{req.unitHash}' (expected 64-hex SHA-256)"
       }
       continue
-    if req.unitHash.isEmpty then
+    let some gen := generated.find? (fun g => g.unit == req.unit)
+      | do
+        results := results.push {
+          id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
+          status := .unverified s!"unit '{req.unit}' absent from same-run generator output"
+        }
+        continue
+    unless isValidSha256 gen.unitHash && req.unitHash == gen.unitHash do
       results := results.push {
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
-        status := .unverified "missing unit_hash in ledger"
+        status := .refuted s!"unit_hash mismatch for '{req.unit}': ledger '{req.unitHash}' != generator '{gen.unitHash}'"
       }
       continue
+
+    -- 4b. Verify every definition referenced by the claim is in the same-run generator output
+    --     and matches its recomputed Lean-environment term hash.
+    let mut hashErr : Option String := none
+    for dep in req.claim.referencedDefs do
+      match gen.termHashes.find? (fun p => p.1 == dep) with
+      | none =>
+        hashErr := some s!"definition '{dep}' not emitted by same-run generator for unit '{req.unit}'"
+        break
+      | some (_, expectedTermHash) =>
+        match computeDefHash env dep with
+        | none =>
+          hashErr := some s!"definition '{dep}' missing from Lean environment"
+          break
+        | some actualTermHash =>
+          if actualTermHash != expectedTermHash then
+            hashErr := some s!"term hash mismatch for '{dep}': compiled env differs from same-run generator"
+            break
+    if let some msg := hashErr then
+      results := results.push {
+        id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
+        status := .refuted msg
+      }
+      continue
+
+    -- 4c. Look up discharging @[obligation] theorem (models never discharge code).
     match obs.find? (fun e => e.id == req.id) with
     | none =>
       results := results.push {
@@ -230,46 +317,41 @@ def auditLedger (ledger : Array LedgerObligation) : MetaM AuditReport := do
     | some e =>
       let some info := env.find? e.thmName
         | throwError "obligation '{e.id}' theorem '{e.thmName}' vanished from environment"
-      -- Verify every expected unit term exists as a `.defnInfo`.
-      let mut missingDef : Option Name := none
-      for dep in req.expectedDefs do
-        match env.find? dep with
-        | some (.defnInfo _) => pure ()
-        | _ =>
-          missingDef := some dep
-          break
-      if let some dep := missingDef then
+
+      -- 4d. Generate exact required proposition from the claim and check definitional equality
+      --     at `.reducible` transparency (unit `def`s remain opaque; zero syntax denylists).
+      match ← generateClaimProp req.claim with
+      | .error msg =>
         results := results.push {
           id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
-          status := .unverified s!"expected unit definition '{dep}' not found in environment"
+          status := .refuted msg
         }
-        continue
-      -- Unfold reducible & local wrappers while keeping expectedDefs opaque, then require
-      -- every expected unit term for this obligation's unit to appear in the statement type.
-      let reducedTy ← normalizeForTargets req.expectedDefs info.type
-      let used := reducedTy.getUsedConstants
-      let mut unmentioned : Option Name := none
-      for dep in req.expectedDefs do
-        unless used.contains dep do
-          unmentioned := some dep
-          break
-      if let some dep := unmentioned then
+      | .ok (expectedLvls, expectedProp) =>
+        let lvlsOk := info.levelParams == expectedLvls
+        let typeOk ←
+          if lvlsOk then
+            Meta.withTransparency .reducible (Meta.isDefEq info.type expectedProp)
+          else
+            pure false
+        unless typeOk do
+          results := results.push {
+            id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+            status := .refuted s!"theorem '{e.thmName}' type is not definitionally equal to generated claim for '{req.id}'"
+          }
+          continue
+
+        -- 4e. Whole-unit provenance gate: partial/legacy extracted terms MUST record unverified.
+        if !req.wholeUnit || !gen.wholeUnit then
+          results := results.push {
+            id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+            status := .unverified "partial/legacy extraction (whole-unit node accounting required)"
+          }
+          continue
+
         results := results.push {
           id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
-          status := .refuted s!"theorem '{e.thmName}' does not mention unit term '{dep}' for obligation '{req.id}'"
+          status := .proved
         }
-        continue
-      -- Whole-unit provenance gate: partial/legacy extracted terms MUST record unverified.
-      if !req.wholeUnit then
-        results := results.push {
-          id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
-          status := .unverified "partial/legacy extraction (whole-unit node accounting required)"
-        }
-        continue
-      results := results.push {
-        id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
-        status := .proved
-      }
 
   return { obligations := results, models := mods }
 
