@@ -91,6 +91,16 @@ mutate 'printf "libs:\n  sibling:\n    source: path\n    path: ../x\n" >> "$bad/
 mutate 'printf "libs:\n  sibling:\n    source: github\n    repo: quicksilver-ai/quicksilver\n    subdir: packages/quickdraft\n    rev: main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'rev: main sibling' "floating rev 'main'"
 mutate 'printf "libs:\n  sibling:\n    source: github\n    repo: https://github.com/quicksilver-ai/quicksilver.git\n    subdir: packages/quickdraft\n    rev: main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'rev: main sibling url' "floating rev 'main'"
 mutate 'printf "libs:\n  quickdraft: github:quicksilver-ai/quicksilver//packages/quickdraft@main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'shorthand floating sibling' "floating ref 'main'"
+mutate 'printf "libs:\n  sibling:\n    source: git\n    url: ssh://git@github.com/quicksilver-ai/quicksilver.git\n    subdir: packages/quickdraft\n    rev: main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'ssh url floating sibling' "floating rev 'main'"
+mutate 'printf "libs:\n  sibling:\n    source: git\n    url: ssh://git@github.com:22/quicksilver-ai/quicksilver.git\n    subdir: packages/quickdraft\n    rev: main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'ssh url with port floating sibling' "floating rev 'main'"
+mutate 'printf "libs:\n  sibling:\n    source: git\n    url: git://github.com/quicksilver-ai/quicksilver.git\n    subdir: packages/quickdraft\n    rev: main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'git url floating sibling' "floating rev 'main'"
+mutate 'printf "libs:\n  sibling:\n    source: git\n    url: https://user@github.com/quicksilver-ai/quicksilver.git\n    subdir: packages/quickdraft\n    rev: main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'https userinfo url floating sibling' "floating rev 'main'"
+mutate 'printf "libs:\n  sibling:\n    source: git\n    url: ssh://git@github.com/quicksilver-ai/quicksilver.git\n    subdir: packages/quickdraft\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'ssh url sibling without rev' 'sibling dependency must declare version or tag'
+mutate 'printf "libs:\n  quickdraft: git+ssh://git@github.com/quicksilver-ai/quicksilver.git\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'git+ssh sibling shorthand without ref (HEAD)' "floating ref 'HEAD'"
+mutate 'printf "libs:\n  quickdraft: git+git@github.com:quicksilver-ai/quicksilver.git\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'git+git@ sibling shorthand without ref (HEAD)' "floating ref 'HEAD'"
+mutate 'printf "libs:\n  quickdraft: git+git@github.com:quicksilver-ai/quicksilver.git@main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'git+git@ sibling shorthand floating main' "floating ref 'main'"
+mutate 'printf "libs:\n  quickdraft:\n    source: git+git@github.com:quicksilver-ai/quicksilver.git@master\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'source git+git@ sibling shorthand floating master' "floating ref 'master'"
+mutate 'printf "libs:\n  quickdraft: git+ssh://git@github.com/quicksilver-ai/quicksilver.git//packages/quickdraft@refs/heads/main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'git+ssh sibling shorthand subdir refs/heads/main' "floating ref 'refs/heads/main'"
 mutate 'rm "$bad/packages/quickbatch/quickpack.yaml"' 'missing manifest' 'packages/quickbatch: missing quickpack.yaml'
 mutate 'mkdir -p "$bad/packages/quickformats"' 'empty package dir' 'packages/quickformats: missing quickpack.yaml'
 mutate 'mkdir -p "$bad/packages/backends/quickcuda"' 'empty backend dir' 'packages/backends/quickcuda: missing quickpack.yaml'
@@ -102,6 +112,42 @@ cp -R "$base" "$other"
 printf 'libs:\n  other:\n    source: github\n    repo: davidtai/turbonax\n    rev: main\n' >> "$other/packages/quickbatch/quickpack.yaml"
 bash "$script" --check --root "$other" >/dev/null
 echo 'non-sibling deps passed'
+
+pinned=$work/pinned
+cp -R "$base" "$pinned"
+cat >> "$pinned/packages/quickbatch/quickpack.yaml" <<'YAML'
+libs:
+  sibling_ssh:
+    source: git
+    url: ssh://git@github.com/quicksilver-ai/quicksilver.git
+    subdir: packages/quickdraft
+    rev: 0123456789abcdef0123456789abcdef01234567
+  sibling_ssh_port:
+    source: git
+    url: ssh://git@github.com:22/quicksilver-ai/quicksilver.git
+    subdir: packages/quickdraft
+    rev: v0.2.0
+  sibling_git:
+    source: git
+    url: git://github.com/quicksilver-ai/quicksilver.git
+    subdir: packages/quickdraft
+    tag: v0.2.0
+  sibling_https_user:
+    source: git
+    url: https://user@github.com/quicksilver-ai/quicksilver.git
+    subdir: packages/quickdraft
+    version: "^0.1.0"
+  sibling_shorthand_ssh:
+    source: git+ssh://git@github.com/quicksilver-ai/quicksilver.git@0123456789abcdef0123456789abcdef01234567
+  sibling_shorthand_scp:
+    source: git+git@github.com:quicksilver-ai/quicksilver.git@v0.2.0
+  non_sibling_ssh:
+    source: git
+    url: ssh://git@github.com/davidtai/turbonax.git
+    rev: main
+YAML
+bash "$script" --check --root "$pinned" >/dev/null
+echo 'pinned and non-sibling URL forms passed'
 
 repo=$work/repo
 cp -R "$base" "$repo"
