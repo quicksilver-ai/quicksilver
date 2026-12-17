@@ -260,18 +260,40 @@ pub fn defaultVTable() *const VTable {
     if (comptime builtin.os.tag == .macos) {
         return getVTable(.metal);
     }
-    if (registry.lookupRegistered(.cuda)) |vt| return vt;
-    if (registry.lookupRegistered(.rdna4_hsa)) |vt| return vt;
-    if (registry.lookupRegistered(.hip)) |vt| return vt;
+    inline for (.{ .cuda, .rdna4_hsa, .hip }) |kind| {
+        if (registry.lookupRegistered(kind)) |vt| return vt;
+        if (registry.failedDynamicVTable(kind)) |vt| return vt;
+    }
     return &cuda.vtable;
 }
 
 pub fn getVTable(kind: BackendKind) *const VTable {
     if (registry.lookupRegistered(kind)) |vt| return vt;
+    if (registry.failedDynamicVTable(kind)) |vt| return vt;
     return switch (kind) {
         .metal => &metal.vtable,
         .cuda => &cuda.vtable,
         .hip => &hip.vtable,
         .rdna4_hsa => &rdna4_hsa.vtable,
     };
+}
+
+/// Like `getVTable`, but refuses to silently fall back to a built-in backend when an
+/// installed extension for `kind` failed to load.
+pub fn getVTableChecked(kind: BackendKind) Error!*const VTable {
+    return registry.resolveVTable(kind);
+}
+
+/// Like `defaultVTable`, but propagates a load failure for the backend that would be selected
+/// instead of silently substituting the built-in implementation.
+pub fn defaultVTableChecked() Error!*const VTable {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .macos) {
+        return getVTableChecked(.metal);
+    }
+    inline for (.{ .cuda, .rdna4_hsa, .hip }) |kind| {
+        if (registry.lookupRegistered(kind)) |vt| return vt;
+        if (registry.loadFailureError(kind)) |err| return err;
+    }
+    return &cuda.vtable;
 }

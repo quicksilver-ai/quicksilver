@@ -518,6 +518,273 @@ test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration"
     try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, qs.backend.getVTable(.rdna4_hsa).kind);
 }
 
+test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
+    const reg = qs.BackendRegistry;
+    const Mock = struct {
+        var last_math_mode: qs.MathMode = .fast;
+        var last_domain: qs.MemoryDomain = .unified_shared;
+        fn deviceInitDefault(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrFromInt(0x100);
+        }
+        fn deviceRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x200);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            last_domain = domain;
+            return .{ .raw = @ptrFromInt(0x300), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return @ptrFromInt(0x310);
+        }
+        fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+            return buf;
+        }
+        fn bufferRelease(_: *anyopaque) void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, mm: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            last_math_mode = mm;
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+        }
+        fn kernelRelease(_: *anyopaque) void {}
+        fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x500);
+        }
+        fn eventRelease(_: *anyopaque) void {}
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrFromInt(0x600);
+        }
+        fn cmdWaitEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdSignalEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x610);
+        }
+        fn encSetKernel(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {}
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            return .{};
+        }
+        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            return .{};
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+        fn lastError() []const u8 {
+            return "";
+        }
+        const vtable: qs.backend.VTable = .{
+            .kind = .cuda,
+            .deviceInitDefault = deviceInitDefault,
+            .deviceRelease = deviceRelease,
+            .streamCreate = streamCreate,
+            .streamRelease = streamRelease,
+            .bufferAlloc = bufferAlloc,
+            .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
+            .bufferRetain = bufferRetain,
+            .bufferRelease = bufferRelease,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernelCompile,
+            .kernelRelease = kernelRelease,
+            .eventCreate = eventCreate,
+            .eventRelease = eventRelease,
+            .eventValue = eventValue,
+            .eventSignalCpu = eventSignalCpu,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdWaitEvent,
+            .cmdSignalEvent = cmdSignalEvent,
+            .cmdBeginCompute = cmdBeginCompute,
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetSharedMem,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = encEnd,
+            .cmdCommitAsync = cmdCommitAsync,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdCommitAndWait,
+            .cmdRelease = cmdRelease,
+            .lastError = lastError,
+        };
+    };
+    const mock_c = reg.exportZigVTable(&Mock.vtable, "mockcuda", "0.1.0");
+    const dev: *anyopaque = @ptrFromInt(0x100);
+    var ck: reg.QsBackendCompiledKernel = .{};
+    // Unknown math mode value (99) must be rejected, not silently decoded as `.fast`.
+    try std.testing.expectEqual(@as(c_int, -1), mock_c.kernel_compile(dev, @intFromEnum(qs.KernelLanguage.cuda_c), "x".ptr, 1, "fn", 99, &ck));
+    // Known math mode decodes normally.
+    try std.testing.expectEqual(@as(c_int, 0), mock_c.kernel_compile(dev, @intFromEnum(qs.KernelLanguage.cuda_c), "x".ptr, 1, "fn", @intFromEnum(qs.MathMode.precise), &ck));
+    try std.testing.expectEqual(qs.MathMode.precise, Mock.last_math_mode);
+    // Unknown memory domain value (77) must be rejected, not silently decoded as `.unified_shared`.
+    var rb: reg.QsBackendRawBuffer = .{};
+    try std.testing.expectEqual(@as(c_int, -1), mock_c.buffer_alloc(dev, 64, 77, &rb));
+    try std.testing.expectEqual(@as(c_int, 0), mock_c.buffer_alloc(dev, 64, @intFromEnum(qs.MemoryDomain.device_local), &rb));
+    try std.testing.expectEqual(qs.MemoryDomain.device_local, Mock.last_domain);
+}
+
+test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
+    const reg = qs.BackendRegistry;
+    const Mock = struct {
+        fn deviceInitDefault(out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
+            // A backend that leaves warp size unset (e.g. a HIP plugin on a wave64 GPU).
+            out_info.* = .{
+                .backend = .hip,
+                .warp_size = 0,
+            };
+            return @ptrFromInt(0x700);
+        }
+        fn deviceRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufferAlloc(_: *anyopaque, _: usize, _: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufferRetain(_: *anyopaque) ?*anyopaque {
+            return null;
+        }
+        fn bufferRelease(_: *anyopaque) void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn kernelRelease(_: *anyopaque) void {}
+        fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn eventRelease(_: *anyopaque) void {}
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdWaitEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdSignalEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn encSetKernel(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {}
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+        fn lastError() []const u8 {
+            return "";
+        }
+        const vtable: qs.backend.VTable = .{
+            .kind = .hip,
+            .deviceInitDefault = deviceInitDefault,
+            .deviceRelease = deviceRelease,
+            .streamCreate = streamCreate,
+            .streamRelease = streamRelease,
+            .bufferAlloc = bufferAlloc,
+            .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
+            .bufferRetain = bufferRetain,
+            .bufferRelease = bufferRelease,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernelCompile,
+            .kernelRelease = kernelRelease,
+            .eventCreate = eventCreate,
+            .eventRelease = eventRelease,
+            .eventValue = eventValue,
+            .eventSignalCpu = eventSignalCpu,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdWaitEvent,
+            .cmdSignalEvent = cmdSignalEvent,
+            .cmdBeginCompute = cmdBeginCompute,
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetSharedMem,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = encEnd,
+            .cmdCommitAsync = cmdCommitAsync,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdCommitAndWait,
+            .cmdRelease = cmdRelease,
+            .lastError = lastError,
+        };
+    };
+    const make_c = reg.exportZigVTable(&Mock.vtable, "mockhip", "0.1.0");
+    reg.registerCBridgeForTest(.hip, &make_c);
+    defer reg.registerCBridgeForTest(.hip, null);
+    var info: qs.DeviceInfo = .{};
+    const raw = try qs.backend.getVTable(.hip).deviceInitDefault(&info);
+    try std.testing.expectEqual(@as(usize, 0x700), @intFromPtr(raw));
+    try std.testing.expectEqual(@as(u32, 0), info.warp_size);
+}
+
+test "VL-E1 R12: backend discovery records failed plugin loads and refuses silent fallback" {
+    const reg = qs.BackendRegistry;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bogus = "not a shared library";
+    const lib_name = if (@import("builtin").os.tag == .macos) "libquickmetal.dylib" else "libquickmetal.so";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = lib_name, .data = bogus });
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer std.testing.allocator.free(dir_path);
+
+    reg.clearDiscoveryFailuresForTest();
+    const loaded = reg.scanBackendDirForTest(dir_path);
+    try std.testing.expectEqual(@as(usize, 0), loaded);
+    try std.testing.expectEqual(@as(usize, 1), reg.discoveryFailureCount());
+    try std.testing.expect(reg.lastDiscoveryError().len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "libquickmetal") != null);
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(reg.loadFailureError(.metal) != null);
+    // The failed plugin must not resolve to the built-in backend silently.
+    try std.testing.expectError(error.PluginLoadFailed, reg.resolveVTable(.metal));
+    try std.testing.expectError(error.PluginLoadFailed, qs.backend.getVTableChecked(.metal));
+    try std.testing.expect(reg.failedDynamicVTable(.metal) != null);
+    reg.clearDiscoveryFailuresForTest();
+    try std.testing.expect(!reg.hasLoadFailure(.metal));
+}
+
 test "native llm: projection contracts and backend preflight" {
     const llm = qs.llm;
     const w = try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 64 }, .bfloat16);

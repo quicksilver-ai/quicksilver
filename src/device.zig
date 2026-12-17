@@ -15,7 +15,8 @@ pub const KernelBundle = hal.KernelBundle;
 pub const DeviceInfo = hal.DeviceInfo;
 
 pub fn lastError() []const u8 {
-    return hal.defaultVTable().lastError();
+    if (hal.defaultVTableChecked()) |vt| return vt.lastError() else |_| {}
+    return hal.registry.lastDiscoveryError();
 }
 
 pub fn lastErrorFor(vt: *const hal.VTable) []const u8 {
@@ -28,11 +29,11 @@ pub const Device = struct {
     info: DeviceInfo,
 
     pub fn initDefault() Error!Device {
-        return initWithVTable(hal.defaultVTable());
+        return initWithVTable(try hal.defaultVTableChecked());
     }
 
     pub fn initBackend(kind: BackendKind) Error!Device {
-        return initWithVTable(hal.getVTable(kind));
+        return initWithVTable(try hal.getVTableChecked(kind));
     }
 
     pub fn initWithVTable(vt: *const hal.VTable) Error!Device {
