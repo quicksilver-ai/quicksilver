@@ -5,13 +5,52 @@ const fetcher = @import("fetcher.zig");
 const Allocator = std.mem.Allocator;
 
 pub fn load(a: Allocator, io: std.Io, required: bool) !manifest.Lockfile {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, manifest.LOCK_FILE, a, .limited(4 * 1024 * 1024)) catch |err| {
-        if (err == error.FileNotFound and !required) return manifest.Lockfile.init(a);
-        std.debug.print("qpk: cannot read quickpack.lock ({s})\n", .{@errorName(err)});
-        return err;
+    return loadReader(a, io, manifest.LOCK_FILE, "qpk", !required, "");
+}
+
+/// Load the project lock for a reader command. A missing lock is an empty lock
+/// only when `allow_missing`; unreadable, directory and malformed locks always
+/// fail closed with distinct diagnostics.
+pub fn loadReader(
+    a: Allocator,
+    io: std.Io,
+    path: []const u8,
+    command: []const u8,
+    allow_missing: bool,
+    missing_hint: []const u8,
+) !manifest.Lockfile {
+    const cwd = std.Io.Dir.cwd();
+    const info = cwd.statFile(io, path, .{}) catch |err| {
+        if (err == error.FileNotFound) {
+            if (allow_missing) return manifest.Lockfile.init(a);
+            std.debug.print("{s}: '{s}' not found{s}\n", .{ command, path, missing_hint });
+            return error.LockfileNotFound;
+        }
+        if (err == error.IsDir) {
+            std.debug.print("{s}: cannot read {s} (is a directory, expected a lockfile)\n", .{ command, path });
+            return error.LockfileIsDirectory;
+        }
+        std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, path, @errorName(err) });
+        return error.LockfileUnreadable;
+    };
+    if (info.kind == .directory) {
+        std.debug.print("{s}: cannot read {s} (is a directory, expected a lockfile)\n", .{ command, path });
+        return error.LockfileIsDirectory;
+    }
+    if (info.kind != .file) {
+        std.debug.print("{s}: cannot read {s} (unreadable: unexpected file type {s})\n", .{ command, path, @tagName(info.kind) });
+        return error.LockfileUnreadable;
+    }
+    const bytes = cwd.readFileAlloc(io, path, a, .limited(4 * 1024 * 1024)) catch |err| {
+        std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, path, @errorName(err) });
+        return error.LockfileUnreadable;
     };
     defer a.free(bytes);
-    return manifest.Lockfile.parseFromYaml(a, bytes);
+    return manifest.Lockfile.parseFromYaml(a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        std.debug.print("{s}: malformed {s} ({s})\n", .{ command, path, @errorName(err) });
+        return error.LockfileMalformed;
+    };
 }
 
 pub fn prepare(m: *manifest.Manifest, env: []const u8, cli: []const []const u8) ![32]u8 {

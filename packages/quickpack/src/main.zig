@@ -892,7 +892,7 @@ fn cmdVerify(
     defer lease.deinit();
 
     const resolution = @import("resolution.zig");
-    var lf = try resolution.load(allocator, io, true);
+    var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk verify", false, " (run `qpk install` first)");
     defer lf.deinit();
 
     if (lf.entries.items.len == 0) {
@@ -1166,12 +1166,6 @@ fn printTransitiveTree(
     }
 }
 
-fn loadOptionalLockfile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) manifest.Lockfile {
-    const prev = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024)) catch return manifest.Lockfile.init(allocator);
-    defer allocator.free(prev);
-    return manifest.Lockfile.parseFromYaml(allocator, prev) catch manifest.Lockfile.init(allocator);
-}
-
 fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     var write_notices = false;
     var notices_path: []const u8 = "THIRD_PARTY_NOTICES.md";
@@ -1201,7 +1195,8 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
     else
         null;
 
-    var lf = loadOptionalLockfile(allocator, io, manifest.LOCK_FILE);
+    const resolution = @import("resolution.zig");
+    var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk licenses", true, "");
     defer lf.deinit();
 
     std.debug.print("License Compliance & Attribution Audit ({d} locked package(s)):\n", .{lf.entries.items.len});
@@ -1270,7 +1265,8 @@ fn cmdNotices(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
 
     var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
     defer if (m_opt) |*m| m.deinit();
-    var lf = loadOptionalLockfile(allocator, io, manifest.LOCK_FILE);
+    const resolution = @import("resolution.zig");
+    var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk notices", true, "");
     defer lf.deinit();
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
@@ -1377,11 +1373,13 @@ fn cmdPublish(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);
-    var lf = loadOptionalLockfile(allocator, io, lock_path);
+    const resolution = @import("resolution.zig");
+    var lf = try resolution.loadReader(allocator, io, lock_path, "qpk publish", true, "");
     defer lf.deinit();
     if (lf.entries.items.len == 0 and !std.mem.eql(u8, clean_dir, ".")) {
+        const project_lock = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk publish", true, "");
         lf.deinit();
-        lf = loadOptionalLockfile(allocator, io, manifest.LOCK_FILE);
+        lf = project_lock;
     }
 
     for (lf.entries.items) |*e| {
@@ -1482,12 +1480,9 @@ fn cmdList(
     var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
-    var lf_opt: ?manifest.Lockfile = blk_lf: {
-        const prev = std.Io.Dir.cwd().readFileAlloc(io, manifest.LOCK_FILE, allocator, .limited(4 * 1024 * 1024)) catch break :blk_lf null;
-        defer allocator.free(prev);
-        break :blk_lf manifest.Lockfile.parseFromYaml(allocator, prev) catch null;
-    };
-    defer if (lf_opt) |*lf| lf.deinit();
+    const resolution = @import("resolution.zig");
+    var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk list", true, "");
+    defer lf.deinit();
 
     std.debug.print("Package: {s}@{s}\n", .{ m.name, m.version });
     if (rc.applied.applied_names.items.len > 0) {
@@ -1509,7 +1504,7 @@ fn cmdList(
     for (m.deps.items) |d| {
         const rel = try d.installRelPath(allocator);
         defer allocator.free(rel);
-        const lock_ent = if (lf_opt) |*lf| lf.findEntry(d.name) else null;
+        const lock_ent = lf.findEntry(d.name);
 
         std.debug.print("  [{s}] {s} ({s}", .{ d.kind.sectionPrefix(), d.name, d.source.asString() });
         if (d.subdir) |sd| {
@@ -1555,12 +1550,10 @@ fn cmdList(
         }
         std.debug.print(") -> {s}\n", .{rel});
 
-        if (lf_opt) |*lf| {
-            var ancestors: [32][]const u8 = undefined;
-            ancestors[0] = m.name;
-            ancestors[1] = d.name;
-            printTransitiveTree(lf, d.name, 1, &ancestors, 2);
-        }
+        var ancestors: [32][]const u8 = undefined;
+        ancestors[0] = m.name;
+        ancestors[1] = d.name;
+        printTransitiveTree(&lf, d.name, 1, &ancestors, 2);
     }
     if (m.scripts.items.len > 0) {
         std.debug.print("Scripts ({d}):\n", .{m.scripts.items.len});
@@ -1786,7 +1779,8 @@ pub fn main(init: std.process.Init) !void {
             // Also run fail-closed license compliance check on scanned package directories
             // (for `.quickpack`, check each locked package; otherwise check `target` directly).
             if (std.mem.eql(u8, std.mem.trimEnd(u8, target, "/"), manifest.STORE_DIR)) {
-                var lf = loadOptionalLockfile(gpa, io, manifest.LOCK_FILE);
+                const resolution = @import("resolution.zig");
+                var lf = try resolution.loadReader(gpa, io, manifest.LOCK_FILE, "qpk scan", true, "");
                 defer lf.deinit();
                 for (lf.entries.items) |*le| {
                     var lrep = try license.checkPackageLicense(gpa, io, le.install_path, true, policy_opt);
