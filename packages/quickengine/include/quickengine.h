@@ -9,7 +9,14 @@
  *   - Structs with a leading `uint32_t size` field grow only at the end.
  *   - Callbacks (`Sink.event`, `Host.log`, `Host.wake`, `Host.progress`) execute on the engine's
  *     thread, return promptly, and must not re-enter the engine.
- *   - `status()` and `memory()` are thread-safe from any thread and NEVER touch the GPU.
+ *   - `status()` and `memory()` read lock-free atomic snapshots from any thread and NEVER touch
+ *     the GPU (while idle, `memory()` reflects the last snapshot published by the worker).
+ *   - `trim()` routes through the worker inbox and BLOCKS non-worker callers until serviced
+ *     between steps (may wait for an in-flight chunk; callers must not hold locks acquired by
+ *     `Sink.event` or `Host` callbacks). A `trim()` called from a worker callback defers to the
+ *     top of the next loop and returns 0.
+ *   - `report_json()`, `tokenize()`, `token_bytes()`, and `chat_template()` are callable from
+ *     any thread while the engine is open and must read only immutable metadata or atomic stats.
  *   - Zero dependency on `mlx-serve-kit`, `libmlx`, or `libmlxc`.
  */
 
@@ -29,7 +36,7 @@ extern "C" {
 #define MLX_SERVE_KV_CONFIGURED      0xffu
 #define MLX_SERVE_ENGINE_SYMBOL      "mlx_serve_engine_v1"
 #define QS_ENGINE_SYMBOL             "qs_engine_v1"
-#define QS_MODEL_ABI_VERSION         1u
+#define QS_MODEL_ABI_VERSION         2u
 
 /* ── Primitive Spans & Verdict ─────────────────────────────────────────────── */
 
@@ -42,6 +49,11 @@ typedef struct MlxServeSpanU32 {
     const uint32_t* ptr;
     size_t len;
 } MlxServeSpanU32;
+
+typedef struct MlxServeSpanU64 {
+    const uint64_t* ptr;
+    size_t len;
+} MlxServeSpanU64;
 
 typedef struct MlxServeSpanU8 {
     const uint8_t* ptr;
@@ -372,7 +384,8 @@ typedef struct MlxServeEngine {
     void (*cancel)(void* e, uint64_t id);
     bool (*step)(void* e, uint64_t until_ns);
 
-    /* host-observable state (any thread; never touches GPU) */
+    /* host-observable state & pressure trim (any thread; never touches GPU;
+       `status`/`memory` read atomic snapshots; `trim` blocks via worker inbox — see header rules) */
     void (*status)(void* e, MlxServeStatus* out);
     void (*memory)(void* e, MlxServeMemory* out);
     void (*report_json)(void* e, uint8_t what, MlxServeStr* out);
@@ -398,6 +411,7 @@ typedef struct MlxServeEngine {
 
 typedef MlxServeStr        QsStr;
 typedef MlxServeSpanU32    QsSpanU32;
+typedef MlxServeSpanU64    QsSpanU64;
 typedef MlxServeVerdict    QsVerdict;
 typedef MlxServeCaps       QsCaps;
 typedef MlxServeHost       QsHost;
@@ -461,28 +475,33 @@ typedef struct QsModelVtable {
     void* (*open)(const QsOpen* o, QsModelInfo* out_info, QsVerdict* out_verdict);
     void (*close)(void* model);
 
-    /* slot lifecycle */
+    /* slot lifecycle (engine worker thread only).
+       `seq` packs slot index in low 32 bits and generation in high 32 bits (starts at 1; 0 invalid;
+       retires permanently at UINT32_MAX, never wraps). `free_slot` donates at most
+       min(keep_len, committed_len) positions (`keep_len == 0` donates nothing). */
     QsVerdict (*alloc_slot)(void* model, uint64_t req_id, QsSpanU32 prompt,
-                            const QsCacheHint* cache_hint, uint32_t* out_slot, uint32_t* out_cached);
-    void (*free_slot)(void* model, uint32_t slot, bool keep_prefix, uint64_t cache_key);
-    QsVerdict (*rewind_slot)(void* model, uint32_t slot, uint32_t new_len);
+                            const QsCacheHint* cache_hint, uint64_t* out_slot, uint32_t* out_cached);
+    void (*free_slot)(void* model, uint64_t seq, uint32_t keep_len, uint64_t cache_key);
+    QsVerdict (*rewind_slot)(void* model, uint64_t seq, uint32_t new_len);
 
     /* execution (engine worker thread only) */
-    QsVerdict (*prefill)(void* model, uint32_t slot, QsSpanU32 tokens, uint32_t pos_offset,
+    QsVerdict (*prefill)(void* model, uint64_t seq, QsSpanU32 tokens, uint32_t pos_offset,
                          bool is_last_chunk, QsLogitsView* out_logits);
-    QsVerdict (*decode_step)(void* model, QsSpanU32 slots, QsSpanU32 tokens, QsLogitsView* out_logits);
+    QsVerdict (*decode_step)(void* model, QsSpanU64 seqs, QsSpanU32 tokens, QsLogitsView* out_logits);
 
-    /* optional speculative drafting & verify */
-    QsVerdict (*draft_step)(void* model, uint32_t slot, uint32_t last_token, uint32_t max_draft,
+    /* optional speculative drafting & verify (engine worker thread only) */
+    QsVerdict (*draft_step)(void* model, uint64_t seq, uint32_t last_token, uint32_t max_draft,
                             uint32_t* out_draft_tokens, float* out_draft_probs, uint32_t* out_n_draft);
-    QsVerdict (*verify_step)(void* model, uint32_t slot, uint32_t root_token,
+    QsVerdict (*verify_step)(void* model, uint64_t seq, uint32_t root_token,
                              QsSpanU32 draft_tokens, QsLogitsView* out_logits);
 
-    /* thread-safe host telemetry & pressure trim */
+    /* host telemetry & pressure trim (engine worker thread only; runtime serves atomic snapshots
+       which may lag external changes while idle) */
     void (*memory_stats)(void* model, QsMemory* out);
     uint64_t (*trim)(void* model, uint64_t want_bytes);
 
-    /* optional tokenizer / chat template / report hooks */
+    /* optional tokenizer / chat template / report hooks (any thread while open; read-only
+       immutable metadata or atomic snapshots only, never mutating KV/ledger state) */
     size_t (*tokenize)(void* model, QsStr text, bool specials, uint32_t* out, size_t cap);
     QsStr (*token_bytes)(void* model, uint32_t token);
     QsStr (*chat_template)(void* model);
@@ -531,6 +550,7 @@ QS_STATIC_ASSERT(sizeof(MlxServeMemory)    == 32,  "MlxServeMemory size mismatch
 QS_STATIC_ASSERT(sizeof(MlxServeAdmission) == 48,  "MlxServeAdmission size mismatch");
 QS_STATIC_ASSERT(sizeof(MlxServeBill)      == 48,  "MlxServeBill size mismatch");
 QS_STATIC_ASSERT(sizeof(MlxServeEngine)    == 168, "MlxServeEngine size mismatch");
+QS_STATIC_ASSERT(sizeof(QsModelVtable)     == 184, "QsModelVtable size mismatch");
 #undef QS_STATIC_ASSERT
 #endif
 #endif
