@@ -54,19 +54,39 @@ def main() -> int:
         print(f"ERROR: MLX root not found: {mlx_root}", file=sys.stderr)
         return 2
 
-    # Check git HEAD if inside a git repo
     try:
         head = subprocess.check_output(
             ["git", "-C", str(mlx_root), "rev-parse", "HEAD"],
             text=True,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         ).strip()
-        if head in PINNED_COMMITS:
-            print(f"COMMIT OK: {head} ({PINNED_COMMITS[head]})")
-        else:
-            print(f"WARNING: git HEAD {head} is not one of the pinned commits: {list(PINNED_COMMITS.keys())}")
-    except Exception:
-        print("INFO: git HEAD unavailable (not a git checkout); checking SHA-256 digests only.")
+    except (subprocess.CalledProcessError, OSError) as exc:
+        print(
+            f"UNVERIFIED: {mlx_root} is not a git checkout (cannot verify pinned Stock MLX commit): {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if head not in PINNED_COMMITS:
+        print(
+            f"UNVERIFIED: git HEAD {head} is not one of the pinned commits: {list(PINNED_COMMITS.keys())}",
+            file=sys.stderr,
+        )
+        return 1
+
+    dirty = subprocess.check_output(
+        ["git", "-C", str(mlx_root), "status", "--porcelain", "--untracked-files=all"],
+        text=True,
+        stderr=subprocess.PIPE,
+    ).strip()
+    if dirty:
+        print(
+            f"UNVERIFIED: pinned Stock MLX checkout {mlx_root} has uncommitted modifications:\n{dirty}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"COMMIT OK: {head} ({PINNED_COMMITS[head]})")
 
     pins = parse_pins(MLX_VERSION_LEAN)
     mismatches = 0
@@ -84,7 +104,7 @@ def main() -> int:
             mismatches += 1
 
     if mismatches == 0:
-        print(f"PIN CHECK PASSED: all {len(pins)} modeled Stock MLX files match their recorded SHA-256 digests.")
+        print(f"PIN CHECK exit 0 (not a verdict): all {len(pins)} modeled Stock MLX files match their recorded SHA-256 digests.")
         return 0
     print(f"PIN CHECK FAILED: {mismatches} of {len(pins)} files diverged — re-verify Lean proofs!", file=sys.stderr)
     return 1
