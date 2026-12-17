@@ -876,6 +876,55 @@ test "gpu: denseSdpaSplitKBf16 parity vs denseSdpaBf16 + strided KV + 0-ULP repe
     }
 }
 
+test "gpu: fusedGateUp rejects or handles out overlapping gate_up" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: i32 = 4;
+    const I: i32 = 8;
+    // Backing buffer viewed contiguously as gate_up [M, 2I] and as out [M, I] in the same region.
+    // The CUDA path rejects this overlap with UnsupportedOperation because the compact output
+    // overwrites unread gate/up values.
+    const gu = try arena.allocTensor(&.{ M * 2 * I }, .bfloat16);
+    for (gu.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@floatFromInt((i % 13) + 1));
+    var alias_out = gu;
+    alias_out.ndim = 2;
+    alias_out.shape[0] = M;
+    alias_out.shape[1] = I;
+    alias_out.strides[0] = I;
+    alias_out.strides[1] = 1;
+
+    const orig = try std.testing.allocator.dupe(u16, gu.hostSlice(u16).?);
+    defer std.testing.allocator.free(orig);
+    var ref_out: [4 * 8]u16 = undefined;
+    try ref.gated(orig, &ref_out, M, I, .silu);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    const res = qs.ext.llm.fusedGateUp(ctx.dev, &ctx.pipelines, &enc, gu, alias_out, .swiglu);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    if (res) |_| {
+        // Accepted: the result must still match the reference.
+        const diffs_before = count: {
+            var n: usize = 0;
+            for (alias_out.hostSlice(u16).?, ref_out) |g, e| {
+                if (g != e) n += 1;
+            }
+            break :count n;
+        };
+        std.debug.print("\n[fusedGateUp overlap] accepted; mismatched outputs={d}/{d}\n", .{ diffs_before, ref_out.len });
+        try std.testing.expectEqualSlices(u16, &ref_out, alias_out.hostSlice(u16).?);
+    } else |err| {
+        // Rejected: same rejection as CUDA (UnsupportedOperation) or InvalidShape.
+        try std.testing.expect(err == error.UnsupportedOperation or err == error.InvalidShape);
+    }
+}
+
 test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_slice_update_inplace, TinyConstRing, takeAxisVec16Bf16)" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
