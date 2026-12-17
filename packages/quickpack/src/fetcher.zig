@@ -2514,6 +2514,16 @@ pub fn recover(a: Allocator, io: std.Io) !void {
     try activation.recoverTransaction(a, io, pkg_journal_cfg, @ptrCast(&alloc), verifyPackagePayload);
 }
 
+fn recoverCallback(ctx: *anyopaque, io: std.Io) anyerror!void {
+    const alloc_ptr: *const Allocator = @ptrCast(@alignCast(ctx));
+    try recover(alloc_ptr.*, io);
+}
+
+pub fn openReaderLease(a: Allocator, io: std.Io) !activation.ReaderLease {
+    var alloc = a;
+    return activation.acquireReaderLease(io, ".", history, live, @ptrCast(&alloc), recoverCallback);
+}
+
 pub fn checkpoint(comptime point: []const u8) !void {
     const root = @import("root");
     if (@hasDecl(root, "inject")) try root.inject(point);

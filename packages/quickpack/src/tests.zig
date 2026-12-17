@@ -3218,6 +3218,69 @@ test "quickpack.fetcher: sha256Path covers symlinks, nested .git, file modes, de
     try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.sha256Path(alloc, deep));
 }
 
+test "quickpack.activation: reader lease shares project, pins store across releaseProject, and recovers pending" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path}, 0);
+    defer alloc.free(root);
+    const hist = try std.fmt.allocPrint(alloc, "{s}/.qpk-history", .{root});
+    defer alloc.free(hist);
+    const store = try std.fmt.allocPrintSentinel(alloc, "{s}/.quickpack", .{root}, 0);
+    defer alloc.free(store);
+    try cwd.createDirPath(io, hist);
+    try cwd.createDirPath(io, store);
+
+    const State = struct {
+        recovered: usize = 0,
+        hist_dir: []const u8,
+        fn recover(ctx: *anyopaque, io_arg: std.Io) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.recovered += 1;
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const pending = try std.fmt.bufPrint(&buf, "{s}/pending", .{self.hist_dir});
+            std.Io.Dir.cwd().deleteFile(io_arg, pending) catch {};
+        }
+    };
+    var state = State{ .hist_dir = hist };
+
+    // 1. Concurrent shared leases succeed and block exclusive writers on both project and store.
+    var lease1 = try activation.acquireReaderLease(io, root, hist, store, @ptrCast(&state), State.recover);
+    defer lease1.deinit();
+    var lease2 = try activation.acquireReaderLease(io, root, hist, store, @ptrCast(&state), State.recover);
+    defer lease2.deinit();
+    try std.testing.expectEqual(@as(usize, 0), state.recovered);
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(root));
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(store));
+
+    // 2. Dropping project lock allows project writers while store inode remains pinned until deinit.
+    lease1.releaseProject();
+    lease2.releaseProject();
+    const wfd = try activation.acquireExclusive(root);
+    activation.release(wfd);
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(store));
+
+    lease1.deinit();
+    lease2.deinit();
+    const sfd = try activation.acquireExclusive(store);
+    activation.release(sfd);
+
+    // 3. Pending journal triggers exclusive recovery before downgrading to shared reader lease.
+    const pending_path = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
+    defer alloc.free(pending_path);
+    try cwd.writeFile(io, .{ .sub_path = pending_path, .data = "pending" });
+    var lease3 = try activation.acquireReaderLease(io, root, hist, store, @ptrCast(&state), State.recover);
+    defer lease3.deinit();
+    try std.testing.expectEqual(@as(usize, 1), state.recovered);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+    try std.testing.expectError(error.InstallBusy, activation.acquireExclusive(root));
+    var lease4 = try activation.acquireReaderLease(io, root, hist, store, @ptrCast(&state), State.recover);
+    defer lease4.deinit();
+    try std.testing.expectEqual(@as(usize, 1), state.recovered);
+}
+
 test {
     std.testing.refAllDecls(yaml);
     std.testing.refAllDecls(scanner);

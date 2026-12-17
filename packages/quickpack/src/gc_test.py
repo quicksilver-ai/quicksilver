@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 QPK = str(Path(sys.argv.pop(1)).resolve())
@@ -111,6 +112,79 @@ class Collection(unittest.TestCase):
         self.assertEqual((project / ".quickpack/libs/fixture/data").read_text(), "two")
         run("rollback")
         self.assertEqual((project / ".quickpack/libs/fixture/data").read_text(), "one")
+
+    def test_run_holds_store_lease_across_rollback_and_gc(self):
+        project = self.root / "leased_run"
+        upstream = project / "upstream"
+        upstream.mkdir(parents=True)
+        (upstream / "LICENSE").write_text(
+            "MIT License\nPermission is hereby granted, free of charge, without restriction.\n"
+        )
+        (project / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: leased\n"
+            "scripts:\n"
+            "  hold: 'echo ready > \"$HOLD_READY\"; read token < \"$HOLD_GATE\"'\n"
+            "libs:\n"
+            "  fixture:\n"
+            "    source: path\n"
+            "    path: upstream\n"
+        )
+
+        def run(*args):
+            env = os.environ.copy()
+            env.pop("QPK_RECIPES", None)
+            subprocess.run([QPK, *args], cwd=project, env=env, check=True)
+
+        for version in ("one", "two"):
+            (upstream / "data").write_text(version)
+            run("install")
+
+        displaced = (project / ".quickpack/.qpk-previous").read_text()
+        ready = project / "hold.ready"
+        gate_path = project / "hold.gate"
+        os.mkfifo(gate_path)
+        gate = os.open(gate_path, os.O_RDWR | os.O_NONBLOCK)
+        env = os.environ.copy()
+        env.pop("QPK_RECIPES", None)
+        env["HOLD_READY"] = str(ready)
+        env["HOLD_GATE"] = str(gate_path)
+        proc = subprocess.Popen(
+            [QPK, "run", "hold"],
+            cwd=project,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                self.assertIsNone(proc.poll(), "qpk run exited before barrier")
+                self.assertLess(time.monotonic(), deadline, "qpk run barrier timeout")
+                time.sleep(0.01)
+            # Roll back while qpk run holds its store lease on generation "two".
+            # Generation "two" is displaced into `.qpk-history/<displaced>/store`,
+            # unreachable from the active generation "one", yet GC must preserve it.
+            run("rollback")
+            self.assertEqual((project / ".quickpack/libs/fixture/data").read_text(), "one")
+            run("gc")
+            self.assertTrue((project / ".qpk-history" / displaced).is_dir())
+            self.assertEqual(
+                (project / ".qpk-history" / displaced / "store/libs/fixture/data").read_text(),
+                "two",
+            )
+            os.write(gate, b"go\n")
+            out, _ = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, 0, out)
+        finally:
+            os.close(gate)
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+        # Once qpk run exits and releases its store lease, GC reclaims the orphan slot.
+        run("gc")
+        self.assertFalse((project / ".qpk-history" / displaced).exists())
 
 
 if __name__ == "__main__":
