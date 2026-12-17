@@ -1,4 +1,5 @@
 import Std
+import QuicksilverProofs.Obligation
 
 namespace QuicksilverProofs.SchedulerProtocol
 
@@ -230,6 +231,7 @@ private theorem not_hasActiveRecording_slots {st : State} (h : st.hasActiveRecor
   unfold State.hasActiveRecording at h
   cases h0 : st.slot0.phase <;> cases h1 : st.slot1.phase <;> simp [h0, h1] at h ⊢
 
+@[model "scheduler.init_wellFormed"]
 theorem init_wellFormed : WellFormed State.init :=
   { timelineBounded := Nat.zero_le _
   , signalsBounded := fun _ h => (by cases h)
@@ -240,6 +242,7 @@ theorem init_wellFormed : WellFormed State.init :=
   , slot0Terminal := (by simp [State.init, SlotState.init, TerminalStatus.isTerminal])
   , slot1Terminal := (by simp [State.init, SlotState.init, TerminalStatus.isTerminal]) }
 
+@[model "scheduler.step_preserves_wellFormed"]
 theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
     (hwf : WellFormed st) (h : step st ev = .ok st') : WellFormed st' := by
   cases ev with
@@ -533,6 +536,7 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
       · rw [if_neg h1] at h; cases h
     · rw [if_neg h0] at h; cases h
 
+@[model "scheduler.replay_preserves_wellFormed"]
 theorem replay_preserves_wellFormed (trace : List Event) (st st' : State)
     (hwf : WellFormed st) (h : replay st trace = .ok st') : WellFormed st' := by
   induction trace generalizing st with
@@ -549,6 +553,7 @@ theorem replay_preserves_wellFormed (trace : List Event) (st st' : State)
       simp [hs] at h
       exact ih st1 (step_preserves_wellFormed st ev st1 hwf hs) h
 
+@[model "scheduler.strictlyDecreasing_unique"]
 theorem strictlyDecreasing_unique (sigs : List Nat) (h : sigs.Pairwise (· > ·)) :
     SignalsUnique sigs := by
   induction h with
@@ -556,24 +561,29 @@ theorem strictlyDecreasing_unique (sigs : List Nat) (h : sigs.Pairwise (· > ·)
   | cons hgt _ ih =>
     exact List.Pairwise.cons (fun b hb => by have := hgt b hb; omega) ih
 
+@[model "scheduler.trace_signals_unique"]
 theorem trace_signals_unique (trace : List Event) (st' : State)
     (h : replay State.init trace = .ok st') : SignalsUnique st'.emittedSignals :=
   strictlyDecreasing_unique st'.emittedSignals
     (replay_preserves_wellFormed trace State.init st' init_wellFormed h).signalsDecreasing
 
+@[model "scheduler.trace_timeline_bounded"]
 theorem trace_timeline_bounded (trace : List Event) (st' : State)
     (h : replay State.init trace = .ok st') : st'.committedTimeline ≤ maxTimeline :=
   (replay_preserves_wellFormed trace State.init st' init_wellFormed h).timelineBounded
 
+@[model "scheduler.poisoned_blocks_acquire"]
 theorem poisoned_blocks_acquire (st : State) (t : Ticket) (h : st.poisoned = true) :
     step st (.acquire t) = .error .timelinePoisoned := by
   simp [step, h]
 
+@[model "scheduler.no_two_simultaneous_recordings"]
 theorem no_two_simultaneous_recordings (st : State) (t : Ticket)
     (hnp : st.poisoned = false) (hrec : st.hasActiveRecording = true) :
     step st (.acquire t) = .error .recordingAlreadyActive := by
   simp [step, hnp, hrec]
 
+@[model "scheduler.overflow_blocks_acquire"]
 theorem overflow_blocks_acquire (st : State) (t : Ticket)
     (hnp : st.poisoned = false) (hnr : st.hasActiveRecording = false)
     (hslot : t.slot = st.nextSlot) (hidle : (st.getSlot t.slot).phase = .idle)
@@ -583,11 +593,13 @@ theorem overflow_blocks_acquire (st : State) (t : Ticket)
   rw [hslot] at hidle
   simp [step, hnp, hnr, hslot, hidle, hnotlt]
 
+@[model "scheduler.no_double_commit_inflight"]
 theorem no_double_commit_inflight (st : State) (t : Ticket)
     (hnp : st.poisoned = false) (hinf : (st.getSlot t.slot).phase = .inflight) :
     step st (.commit t) = .error .slotNotRecording := by
   simp [step, hnp, hinf]
 
+@[model "scheduler.commit_advances_timeline"]
 theorem commit_advances_timeline (st st' : State) (t : Ticket)
     (h : step st (.commit t) = .ok st') :
     st'.committedTimeline = st.committedTimeline + 1 ∧
@@ -619,6 +631,7 @@ theorem commit_advances_timeline (st st' : State) (t : Ticket)
     · rw [if_neg hgen] at h; cases h
   · rw [if_neg hrec] at h; cases h
 
+@[model "scheduler.abort_preserves_timeline"]
 theorem abort_preserves_timeline (st st' : State) (t : Ticket)
     (h : step st (.abort t) = .ok st') :
     st'.committedTimeline = st.committedTimeline ∧
@@ -638,6 +651,7 @@ theorem abort_preserves_timeline (st st' : State) (t : Ticket)
     · rw [if_neg hgen] at h; cases h
   · rw [if_neg hrec] at h; cases h
 
+@[model "scheduler.retire_requires_terminal"]
 theorem retire_requires_terminal (st st' : State) (s : Slot)
     (h : step st (.retire s) = .ok st') :
     (st.getSlot s).terminal.isTerminal = true ∧
@@ -660,6 +674,7 @@ theorem retire_requires_terminal (st st' : State) (s : Slot)
       · rw [if_neg hfail] at h; cases h
   · rw [if_neg hterm] at h; cases h
 
+@[model "scheduler.failure_poisons_timeline"]
 theorem failure_poisons_timeline (st st' : State) (s : Slot)
     (h : step st (.complete s false) = .ok st') :
     st'.poisoned = true ∧ (st'.getSlot s).phase = .failed ∧ (st'.getSlot s).terminal = .failed := by
@@ -673,6 +688,7 @@ theorem failure_poisons_timeline (st st' : State) (s : Slot)
     cases s <;> exact ⟨rfl, rfl, rfl⟩
   · rw [if_neg hinf] at h; cases h
 
+@[model "scheduler.reset_requires_all_idle"]
 theorem reset_requires_all_idle (st st' : State)
     (h : step st .reset = .ok st') :
     st.slot0.phase = .idle ∧ st.slot1.phase = .idle ∧

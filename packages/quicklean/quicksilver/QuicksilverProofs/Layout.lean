@@ -7,6 +7,7 @@
 -/
 
 import QuicksilverProofs.MlxVersion
+import QuicksilverProofs.Obligation
 
 namespace QuicksilverProofs.Layout
 
@@ -151,10 +152,10 @@ private theorem qsColContigLoop_eq_mlx (ps : List (Nat × Int)) (e : Int) :
 /-- UNCONDITIONAL EQUIVALENCE (ALL shapes including 0D, 1D, zero-sized `[2, 0]`, singleton-dim,
     and arbitrary N-D): Quicksilver Wave 11 `Tensor.isRowContiguous` (`types.zig:210-220`)
     equals Stock MLX `Mlx_v0_33_0_266a9bd01` `check_contiguity` on every input! -/
+@[model "layout.isRowContiguous_equiv_all"]
 theorem isRowContiguous_equiv_all :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (shape : List Nat) (strides : List Int),
-        qsIsRowContiguous shape strides = mlxIsRowContiguous shape strides) := by
+    ∀ (shape : List Nat) (strides : List Int),
+        qsIsRowContiguous shape strides = mlxIsRowContiguous shape strides := by
   intro shape strides
   unfold qsIsRowContiguous mlxIsRowContiguous
   exact qsRowContigLoop_eq_mlx (shape.zip strides).reverse 1
@@ -162,10 +163,10 @@ theorem isRowContiguous_equiv_all :
 /-- UNCONDITIONAL EQUIVALENCE (ALL shapes including 0D, 1D, zero-sized `[0, 2]`, singleton-dim,
     and arbitrary N-D): Quicksilver Wave 11 `isColContiguous` (`mlx.zig:4427-4436`)
     equals Stock MLX `Mlx_v0_33_0_266a9bd01` `check_contiguity` on every input! -/
+@[model "layout.isColContiguous_equiv_all"]
 theorem isColContiguous_equiv_all :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (shape : List Nat) (strides : List Int),
-        qsIsColContiguous shape strides = mlxIsColContiguous shape strides) := by
+    ∀ (shape : List Nat) (strides : List Int),
+        qsIsColContiguous shape strides = mlxIsColContiguous shape strides := by
   intro shape strides
   unfold qsIsColContiguous mlxIsColContiguous
   exact qsColContigLoop_eq_mlx (shape.zip strides) 1
@@ -173,20 +174,20 @@ theorem isColContiguous_equiv_all :
 /-- UNCONDITIONAL EQUIVALENCE (ALL shapes, strides, and backing buffer sizes):
     Quicksilver Wave 11 `mlx_contiguous(allow_col_major)` (`mlx.zig:4447-4461`) makes the
     exact same alias-vs-copy decision as Stock MLX `Mlx_v0_33_0_266a9bd01` `Contiguous::eval_gpu`! -/
+@[model "layout.contiguous_alias_equiv_all"]
 theorem contiguous_alias_equiv_all :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (shape : List Nat) (strides : List Int) (inBufSize outNbytes : Nat) (allowColMajor : Bool),
+    ∀ (shape : List Nat) (strides : List Int) (inBufSize outNbytes : Nat) (allowColMajor : Bool),
         qsContiguousAliases shape strides inBufSize outNbytes allowColMajor =
-        mlxContiguousAliases shape strides inBufSize outNbytes allowColMajor) := by
+        mlxContiguousAliases shape strides inBufSize outNbytes allowColMajor := by
   intro shape strides inBufSize outNbytes allowColMajor
   unfold qsContiguousAliases mlxContiguousAliases
   rw [isRowContiguous_equiv_all shape strides, isColContiguous_equiv_all shape strides]
 
 /-- Concrete 0D, 1D, zero-dim (`[2, 0]`, `[0, 2]`), singleton-dim, 2D transposed, 4D, and
     `16384`-byte buffer-slack regression checks — all 3 pre-Wave-11 counterexamples now agree! -/
+@[model "layout.layout_edge_cases_agree"]
 theorem layout_edge_cases_agree :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      qsIsRowContiguous [] [] = mlxIsRowContiguous [] [] ∧
+    qsIsRowContiguous [] [] = mlxIsRowContiguous [] [] ∧
       qsIsColContiguous [] [] = mlxIsColContiguous [] [] ∧
       qsIsRowContiguous [16] [2] = mlxIsRowContiguous [16] [2] ∧
       qsIsRowContiguous [1, 8, 1, 4] [0, 4, 999, 1] =
@@ -203,11 +204,12 @@ theorem layout_edge_cases_agree :
       qsIsRowContiguous [2, 0] [0, 5] = mlxIsRowContiguous [2, 0] [0, 5] ∧
       qsIsColContiguous [0, 2] [1, 99] = mlxIsColContiguous [0, 2] [1, 99] ∧
       qsContiguousAliases [16, 32] [32, 1] 65536 1024 false =
-        mlxContiguousAliases [16, 32] [32, 1] 65536 1024 false) := by
+        mlxContiguousAliases [16, 32] [32, 1] 65536 1024 false := by
   decide
 
 -- Token-major expert dispatch. The host checks that tokens * routes fits u32.
 -- A shared input row is selected without materializing a tiled activation.
+@[model "layout.expertRowBound"]
 theorem expertRowBound (tokens routes row : Nat) (ht : 0 < tokens)
     (hr : 0 < routes) (h : row < tokens * routes) :
     row / (tokens * routes / tokens) < tokens := by
@@ -215,6 +217,7 @@ theorem expertRowBound (tokens routes row : Nat) (ht : 0 < tokens)
   exact (Nat.div_lt_iff_lt_mul hr).mpr h
 
 -- A successful prefix append stays within the allocated sequence dimension.
+@[model "layout.kvAppendBound"]
 theorem kvAppendBound (capacity used count : Nat) (hu : used ≤ capacity)
     (hc : count ≤ capacity - used) : used + count ≤ capacity := by
   omega

@@ -1,4 +1,5 @@
 import Std
+import QuicksilverProofs.Obligation
 
 namespace QuicksilverProofs.Protocols
 
@@ -19,8 +20,10 @@ def step : Phase → Event → Option Phase
   | .terminal, .retire => some .idle
   | _, _ => none
 
+@[model "protocols.no_double_commit"]
 theorem no_double_commit : step .submitted .commit = none := rfl
 
+@[model "protocols.retire_after_completion"]
 theorem retire_after_completion (p : Phase) (q : Phase) (h : step p .retire = some q) :
     p = .terminal ∧ q = .idle := by
   cases p <;> simp [step] at h ⊢
@@ -33,7 +36,9 @@ def advance (n : Nat) (p : Phase) (e : Event) : Nat :=
   | .recording, .commit => n + 1
   | _, _ => n
 
+@[model "protocols.abort_preserves"]
 theorem abort_preserves (n : Nat) : advance n .recording .abort = n := rfl
+@[model "protocols.signals_increase"]
 theorem signals_increase (n m : Nat) (h : n ≤ m) :
     n < advance m .recording .commit := by simp [advance]; omega
 
@@ -46,6 +51,7 @@ structure Generation where
 def activate (old candidate : Generation) (approved : Bool) : Generation :=
   if candidate.complete && approved then candidate else old
 
+@[model "protocols.activation_safe"]
 theorem activation_safe (old candidate : Generation) (approved : Bool)
     (h : old.complete = true) :
     (activate old candidate approved).complete = true := by
@@ -54,6 +60,7 @@ theorem activation_safe (old candidate : Generation) (approved : Bool)
   · simp_all
   · exact h
 
+@[model "protocols.incomplete_preserves"]
 theorem incomplete_preserves (old candidate : Generation) (approved : Bool)
     (h : candidate.complete = false) : activate old candidate approved = old := by
   simp [activate, h]
@@ -61,10 +68,12 @@ theorem incomplete_preserves (old candidate : Generation) (approved : Bool)
 def mayBuild (approved : Option Nat) (identity : Nat) : Bool :=
   approved == some identity
 
+@[model "protocols.build_requires_exact_approval"]
 theorem build_requires_exact_approval (approved : Option Nat) (identity : Nat) :
     mayBuild approved identity = true ↔ approved = some identity := by simp [mayBuild]
 
 def pack (a b : BitVec 4) := a.zeroExtend 8 ||| (b.zeroExtend 8 <<< 4)
+@[model "protocols.nibble_roundtrip"]
 theorem nibble_roundtrip : ∀ a b : BitVec 4,
     (pack a b).truncate 4 = a ∧ ((pack a b >>> 4).truncate 4 = b) := by
   decide +kernel
@@ -73,6 +82,7 @@ theorem nibble_roundtrip : ∀ a b : BitVec 4,
 def frozen (required : List Nat) (lock : Option (List Nat)) : Option (List Nat) :=
   lock.bind fun pins => if required.all pins.contains then some pins else none
 
+@[model "protocols.frozen_preserves"]
 theorem frozen_preserves (required pins : List Nat) (lock : Option (List Nat))
     (h : frozen required lock = some pins) :
     lock = some pins ∧ ∀ i ∈ required, i ∈ pins := by
@@ -87,6 +97,7 @@ theorem frozen_preserves (required pins : List Nat) (lock : Option (List Nat))
 def collect (objects active leased : List Nat) :=
   objects.filter fun id => active.contains id || leased.contains id
 
+@[model "protocols.leases_survive"]
 theorem leases_survive (objects active leased : List Nat) (id : Nat)
     (ho : id ∈ objects) (hl : id ∈ leased) : id ∈ collect objects active leased := by
   simp [collect, ho, hl]

@@ -16,6 +16,7 @@
 -/
 
 import QuicksilverProofs.MlxVersion
+import QuicksilverProofs.Obligation
 
 namespace QuicksilverProofs.QmmDispatch
 
@@ -271,12 +272,12 @@ def qsDispatchQmmT
 
 /-- On Apple Silicon gen 15+ (M3/M4/M5), where `supportsNax = true ↔ archGen ≥ 17`,
     Quicksilver `getQmvBatchLimitFor` is 100% identical to Stock MLX `get_qmv_batch_limit`. -/
+@[model "dispatch.qmm.getQmvBatchLimit_equiv_gen15plus"]
 theorem getQmvBatchLimit_equiv_gen15plus :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (dev : DeviceClass) (archGen : Nat) (supportsNax : Bool) (K N : Nat),
+    ∀ (dev : DeviceClass) (archGen : Nat) (supportsNax : Bool) (K N : Nat),
         archGen ≥ 15 →
         (supportsNax = decide (archGen ≥ 17)) →
-        qsGetQmvBatchLimit dev supportsNax K N = mlxGetQmvBatchLimit dev archGen K N) := by
+        qsGetQmvBatchLimit dev supportsNax K N = mlxGetQmvBatchLimit dev archGen K N := by
   intro dev archGen supportsNax K N hgen hnax
   subst hnax
   unfold qsGetQmvBatchLimit mlxGetQmvBatchLimit
@@ -285,37 +286,37 @@ theorem getQmvBatchLimit_equiv_gen15plus :
     by_cases h4 : K ≤ 4096 ∧ N ≤ 4096 <;> simp_all
 
 /-- Exact `use_qmm_int_nax` equivalence for `bits ∈ {2, 4}, gs=64, bf16`. -/
+@[model "dispatch.qmm.useQmmIntNax_equiv"]
 theorem useQmmIntNax_equiv :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (supportsNax int8Enabled : Bool) (cores xOffset M N K bits : Nat),
+    ∀ (supportsNax int8Enabled : Bool) (cores xOffset M N K bits : Nat),
         (bits = 2 ∨ bits = 4) →
         qsUseQmmIntNax supportsNax int8Enabled cores xOffset M N K bits =
-        mlxUseQmmIntNax supportsNax int8Enabled cores xOffset M N K bits) := by
+        mlxUseQmmIntNax supportsNax int8Enabled cores xOffset M N K bits := by
   intro supportsNax int8Enabled cores xOffset M N K bits hbits
   unfold qsUseQmmIntNax mlxUseQmmIntNax
   rcases hbits with rfl | rfl <;> simp
 
 /-- Exact `qmm_int_nax_k_partitions` and `qmm_nax_k_partitions` equivalence (`gs=64`). -/
+@[model "dispatch.qmm.qmm_k_partitions_equiv"]
 theorem qmm_k_partitions_equiv :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (cores M N K : Nat),
+    ∀ (cores M N K : Nat),
         qsQmmIntNaxKPartitions cores M N K = mlxQmmIntNaxKPartitions cores M N K ∧
-        qsQmmNaxKPartitions cores M N K = mlxQmmNaxKPartitions cores M N K) := by
+        qsQmmNaxKPartitions cores M N K = mlxQmmNaxKPartitions cores M N K := by
   intro cores M N K
   exact ⟨rfl, rfl⟩
 
 /-- Exact `dispatch_qmv` equivalence for ALL `M ≥ 1, K ≥ 1, bits ∈ {2, 4}` on gen 15+
     (fixes former Counterexamples 3 & 4: `qmv_quad` for `K ∈ {64, 128}` and `qmv_general`
     for `M = 1, K % 512 != 0`!). -/
+@[model "dispatch.qmm.dispatch_qmv_equiv_gen15plus"]
 theorem dispatch_qmv_equiv_gen15plus :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (archGen M K bits : Nat),
+    ∀ (archGen M K bits : Nat),
         archGen ≥ 15 →
         (bits = 2 ∨ bits = 4) →
         (if K == 64 || K == 128 then QmmPlan.qmvQuad
          else if M ≥ 2 then .qmvWide
          else if K % 512 == 0 then .qmvFast
-         else .qmvGeneral) = mlxDispatchQmv archGen M K bits) := by
+         else .qmvGeneral) = mlxDispatchQmv archGen M K bits := by
   intro archGen M K bits hgen hbits
   unfold mlxDispatchQmv
   have halign : mlxQmvFastKAlignment bits = 512 := by
@@ -333,9 +334,9 @@ theorem dispatch_qmv_equiv_gen15plus :
     - **ANY `K`** including `K = 64, 128, 256, 384` (fixing Counterexamples 3 & 4!),
     whenever `K % 128 = 0 ∨ M < vectorLimit` (which excludes only `M ≥ vectorLimit, K % 128 = 64`
     where MLX falls through to SIMD split-K). -/
+@[model "dispatch.qmm.dispatch_qmm_t_equiv_wave11_nax"]
 theorem dispatch_qmm_t_equiv_wave11_nax :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      ∀ (dev : DeviceClass) (archGen : Nat) (int8Enabled : Bool)
+    ∀ (dev : DeviceClass) (archGen : Nat) (int8Enabled : Bool)
         (cores xOffset wOffset sOffset M N K bits : Nat),
         archGen ≥ 17 →
         (bits = 2 ∨ bits = 4) →
@@ -344,7 +345,7 @@ theorem dispatch_qmm_t_equiv_wave11_nax :
         K % 64 = 0 →
         (K % 128 = 0 ∨ M < mlxGetQmvBatchLimit dev archGen K N) →
         qsDispatchQmmT dev true int8Enabled cores xOffset wOffset sOffset M N K bits =
-        mlxDispatchQmmT dev archGen true int8Enabled cores xOffset wOffset sOffset M N K bits) := by
+        mlxDispatchQmmT dev archGen true int8Enabled cores xOffset wOffset sOffset M N K bits := by
   intro dev archGen int8Enabled cores xOffset wOffset sOffset M N K bits
         hgen hbits hM hN64 hK64 hK128_or_smallM
   have hvl : qsGetQmvBatchLimit dev true K N = mlxGetQmvBatchLimit dev archGen K N := by
@@ -416,9 +417,9 @@ theorem dispatch_qmm_t_equiv_wave11_nax :
         · exact hqmv
 
 /-- Regression verification: Former Counterexamples 1, 3, and 4 are ALL FIXED in Wave 11! -/
+@[model "dispatch.qmm.qmm_wave11_former_counterexamples_1_3_4_fixed"]
 theorem qmm_wave11_former_counterexamples_1_3_4_fixed :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      -- Former Counterexample 1: unaligned `x_offset = 2` now copies `x` and runs `qmmSplitKNax 4`!
+    -- Former Counterexample 1: unaligned `x_offset = 2` now copies `x` and runs `qmmSplitKNax 4`!
       (qsDispatchQmmT .ultra true true 80 2 0 0 26 2048 10240 4 = .qmmSplitKNax 4 ∧
        qsDispatchQmmT .ultra true true 80 2 0 0 26 2048 10240 4 =
          mlxDispatchQmmT .ultra 17 true true 80 2 0 0 26 2048 10240 4) ∧
@@ -429,7 +430,7 @@ theorem qmm_wave11_former_counterexamples_1_3_4_fixed :
       -- Former Counterexample 4: `M = 1, K = 256` (`K % 512 != 0`) now routes to `qmvGeneral`!
       (qsDispatchQmmT .ultra true true 80 0 0 0 1 2048 256 4 = .qmvGeneral ∧
        qsDispatchQmmT .ultra true true 80 0 0 0 1 2048 256 4 =
-         mlxDispatchQmmT .ultra 17 true true 80 0 0 0 1 2048 256 4)) := by
+         mlxDispatchQmmT .ultra 17 true true 80 0 0 0 1 2048 256 4) := by
   decide
 
 /-! ### Remaining Genuine Discrepancy (Kept Honest!) (`Mlx_v0_33_0_266a9bd01`) -/
@@ -438,12 +439,12 @@ theorem qmm_wave11_former_counterexamples_1_3_4_fixed :
     When `M >= vector_limit` and `N % 64 != 0` (e.g. `M = 32, N = 96, K = 2048, bits = 4`),
     Stock MLX's `qmm_splitk` falls through from `use_qmm_nax_splitk` to SIMD `qmm_t_splitk`
     (`split_k = 32`), whereas Quicksilver still routes directly to `qmm_nax_tgp`. -/
+@[model "dispatch.qmm.counterexample_qmm_unaligned_N_simd_splitk"]
 theorem counterexample_qmm_unaligned_N_simd_splitk :
-    PinnedTo Mlx_v0_33_0_266a9bd01 (
-      mlxDispatchQmmT .ultra 17 true true 80 0 0 0 32 96 2048 4 = .qmmSimdSplitK 32 ∧
+    mlxDispatchQmmT .ultra 17 true true 80 0 0 0 32 96 2048 4 = .qmmSimdSplitK 32 ∧
       qsDispatchQmmT .ultra true true 80 0 0 0 32 96 2048 4 = .qmmNaxTgp ∧
       qsDispatchQmmT .ultra true true 80 0 0 0 32 96 2048 4 ≠
-        mlxDispatchQmmT .ultra 17 true true 80 0 0 0 32 96 2048 4) := by
+        mlxDispatchQmmT .ultra 17 true true 80 0 0 0 32 96 2048 4 := by
   decide
 
 end QuicksilverProofs.QmmDispatch
