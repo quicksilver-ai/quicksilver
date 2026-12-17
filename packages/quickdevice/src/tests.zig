@@ -675,6 +675,40 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     try testing.expect(std.mem.indexOf(u8, dn_text, "DuplicateEntry") != null);
     try testing.expect(std.mem.indexOf(u8, dn_text, expected_apple_name) != null);
 
+    // YAML-class R03/R04: inline `recipe:` flow maps and scalars are refused with parse error;
+    // a comment after `recipe:` stays accepted.
+    const flow_recipe = "recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n  endpoint: metal\n";
+    const fr_docs = [_][*]const u8{flow_recipe.ptr};
+    const fr_lens = [_]usize{flow_recipe.len};
+    var fr_idx: usize = 0;
+    var fr_reason: ?[*:0]u8 = null;
+    try testing.expectEqual(
+        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        qd.c_abi.qs_device_select_yaml(handle, &fr_docs, &fr_lens, 1, &fr_idx, &fr_reason),
+    );
+    try testing.expect(fr_reason == null);
+    const scalar_recipe = "recipe: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
+    const sr_docs = [_][*]const u8{scalar_recipe.ptr};
+    const sr_lens = [_]usize{scalar_recipe.len};
+    var sr_idx: usize = 0;
+    var sr_reason: ?[*:0]u8 = null;
+    try testing.expectEqual(
+        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        qd.c_abi.qs_device_select_yaml(handle, &sr_docs, &sr_lens, 1, &sr_idx, &sr_reason),
+    );
+    try testing.expect(sr_reason == null);
+    const comment_recipe = "recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
+    const cr_docs = [_][*]const u8{comment_recipe.ptr};
+    const cr_lens = [_]usize{comment_recipe.len};
+    var cr_idx: usize = 0;
+    var cr_reason: ?[*:0]u8 = null;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        qd.c_abi.qs_device_select_yaml(handle, &cr_docs, &cr_lens, 1, &cr_idx, &cr_reason),
+    );
+    try testing.expectEqual(@as(usize, 0), cr_idx);
+    try testing.expect(cr_reason == null);
+
     // Headless C ABI probe (NO_METAL | NO_OVERLAY).
     const probed_h = qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL | qd.c_abi.PROBE_NO_OVERLAY).?;
     defer qd.c_abi.qs_device_free(probed_h);
@@ -2543,6 +2577,33 @@ test "c_abi last_error: qs_device_match_yaml clears on match/mismatch and sets e
     try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, mismatch_yaml.ptr, mismatch_yaml.len, &res));
     try testing.expectEqual(@as(u8, 0), res.matched);
     try testing.expectEqualStrings("", lastErrSlice());
+
+    // YAML-class R03/R04/R08 through qs_device_match_yaml: inline `recipe:` flow map and scalar
+    // are parse errors, `recipe: # comment` matches, inline `target: {...}` is a parse error with
+    // the inline-target message.
+    const flow_recipe = "recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n  endpoint: metal\n";
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, flow_recipe.ptr, flow_recipe.len, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
+
+    const scalar_recipe = "recipe: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, scalar_recipe.ptr, scalar_recipe.len, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
+
+    const comment_recipe = "recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, comment_recipe.ptr, comment_recipe.len, &res));
+    try testing.expectEqual(@as(u8, 1), res.matched);
+    try testing.expectEqualStrings("", lastErrSlice());
+
+    const flow_target = "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n";
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, flow_target.ptr, flow_target.len, &res));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "inline target maps are not supported") != null);
 }
 
 test "c_abi last_error: qs_device_select_yaml clears on success and sets error on failures" {
@@ -2588,6 +2649,16 @@ test "c_abi last_error: qs_device_select_yaml clears on success and sets error o
     try testing.expectEqual(@as(usize, 0), idx);
     try testing.expect(reason == null);
     try testing.expectEqualStrings("", lastErrSlice());
+
+    // R08: an inline `target: {...}` map is refused with parse_err and the inline-target message.
+    const flow_target = "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n";
+    const ft_docs = [_][*]const u8{flow_target.ptr};
+    const ft_lens = [_]usize{flow_target.len};
+    seedStaleError();
+    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_select_yaml(h, &ft_docs, &ft_lens, 1, &idx, &reason));
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "inline target maps are not supported") != null);
+    try testing.expect(reason == null);
 }
 
 // ── Mapped row tests (#275 rev 3, M13-M21) ───────────────────────────────────
@@ -2825,6 +2896,15 @@ test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabi
     try testing.expectEqualStrings("top-level-right-parent", nested_fb.fallback.?);
     // Two direct `recipe.name` keys remain refused.
     try testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\n  name: b\ntarget:\n  vendor: apple\n"));
+
+    // YAML-class R03/R04/R08: inline `recipe:` values and inline `target: {...}` maps are refused.
+    try testing.expectError(error.InvalidYaml, dm.parseTargetYaml(a, "recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n"));
+    try testing.expectError(error.InvalidYaml, dm.parseTargetYaml(a, "recipe: kid\ntarget:\n  vendor: apple\n"));
+    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n"));
+    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "target: {vendor: apple}\n"));
+    var comment_recipe = try dm.parseTargetYaml(a, "recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n");
+    defer comment_recipe.deinit(a);
+    try testing.expectEqualStrings("kid", comment_recipe.name.?);
 
     // r03: a 4-space `recipe:` block reads `name` and `fallback` at its own child indent
     // (kills a hard-coded 2-space recipe indent).

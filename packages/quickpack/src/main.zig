@@ -172,7 +172,11 @@ fn collectAndApplyRecipes(
     }
     for (paths.items) |rp| {
         const r = recipe.Recipe.loadFromFile(allocator, io, rp) catch |err| {
-            std.debug.print("qpk: failed to load recipe '{s}': {s}\n", .{ rp, @errorName(err) });
+            if (err == error.MissingTarget) {
+                std.debug.print("qpk: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rp});
+            } else {
+                std.debug.print("qpk: failed to load recipe '{s}': {s}\n", .{ rp, @errorName(err) });
+            }
             return err;
         };
         try loaded.append(allocator, r);
@@ -1093,7 +1097,12 @@ fn cmdRecipe(
     }
 
     const recipe_path = file_opt orelse return error.InvalidArgs;
-    var r = try recipe.Recipe.loadFromFile(allocator, io, recipe_path);
+    var r = recipe.Recipe.loadFromFile(allocator, io, recipe_path) catch |err| {
+        if (err == error.MissingTarget) {
+            std.debug.print("qpk recipe inspect: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{recipe_path});
+        }
+        return err;
+    };
     defer r.deinit();
 
     var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map);

@@ -1038,6 +1038,7 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
 
     var has_target_section = false;
     var empty_inline_target = false;
+    var inline_target_map = false;
     var has_recipe_section = false;
     {
         var scan_it = std.mem.splitScalar(u8, body, '\n');
@@ -1055,8 +1056,15 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
                             if (has_target_section) return error.DuplicateConstraint;
                             has_target_section = true;
                             if (std.mem.eql(u8, v, "{}")) empty_inline_target = true;
+                        } else {
+                            inline_target_map = true;
                         }
-                    } else if ((std.mem.eql(u8, k, "recipe") or std.mem.eql(u8, k, "env") or
+                    } else if (std.mem.eql(u8, k, "recipe")) {
+                        // An inline `recipe:` value (flow map or scalar) is refused; only a
+                        // block `recipe:` (optionally followed by a comment) is a recipe body.
+                        if (v.len != 0) return error.InvalidYaml;
+                        has_recipe_section = true;
+                    } else if ((std.mem.eql(u8, k, "env") or
                         std.mem.eql(u8, k, "settings") or std.mem.eql(u8, k, "overrides")) and v.len == 0)
                     {
                         has_recipe_section = true;
@@ -1066,6 +1074,8 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
         }
     }
     if (empty_inline_target) return error.EmptyTarget;
+    // Inline `target: {...}` maps are refused; targets must be block maps.
+    if (inline_target_map) return error.MissingTarget;
     // A recipe document (`recipe:`/`env:`/`settings:`/`overrides:` at top level) must carry an
     // explicit `target:`/`match:` section. Target-less recipes are refused by every tool.
     if (has_recipe_section and !has_target_section) return error.MissingTarget;

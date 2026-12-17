@@ -256,7 +256,11 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         defer allocator.free(recipe_text);
 
         parsed[idx] = qd.parseTargetSpecFromYaml(allocator, recipe_text) catch |err| {
-            std.debug.print("quickdevice check: failed to parse recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
+            if (err == error.MissingTarget) {
+                std.debug.print("quickdevice check: failed to parse recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rpath});
+            } else {
+                std.debug.print("quickdevice check: failed to parse recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
+            }
             std.process.exit(1);
         };
         const name = qd.devmatch.resolveEntryName(allocator, &parsed[idx], recipe_text) catch {

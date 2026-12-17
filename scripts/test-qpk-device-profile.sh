@@ -283,6 +283,24 @@ assert chain[0][0].startswith('unnamed-') and len(chain[0][0]) == len('unnamed-'
 targetless = write('parity-targetless.yaml', 'recipe:\n  name: targetless\nenv:\n  TILE: "16"\n')
 assert_parity('targetless_refusal', profile_apple10, None, [targetless], 1, expect_refused=True)
 
+# YAML-class R03/R04/R08: inline `recipe:` flow map or scalar refused, `recipe: # comment`
+# accepted, inline `target: {...}` refused with the inline-target message, in both tools.
+flow_recipe = write('parity-recipe-flow.yaml',
+                    'recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+assert_parity('recipe_flow_refusal', profile_apple10, None, [flow_recipe], 1, expect_refused=True)
+scalar_recipe = write('parity-recipe-scalar.yaml',
+                      'recipe: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+assert_parity('recipe_scalar_refusal', profile_apple10, None, [scalar_recipe], 1, expect_refused=True)
+comment_recipe = write('parity-recipe-comment.yaml',
+                       'recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+chain, _ = assert_parity('recipe_comment_accept', profile_apple10, None, [comment_recipe], 0)
+assert chain == [('kid', comment_recipe)], chain
+flow_target = write('parity-target-flow.yaml',
+                    'recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n')
+q_err, k_err = assert_parity('target_flow_refusal', profile_apple10, None, [flow_target], 1, expect_refused=True)
+for text in (q_err, k_err):
+    assert 'MissingTarget' in text and 'inline target maps are not supported' in text, text
+
 for idx, cap in enumerate(('capabilities: [nax_int8]\n',
                            'capabilities: {nax_int8: true}\n',
                            'capabilities:\n  nax_int8: true\n')):

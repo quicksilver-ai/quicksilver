@@ -89,6 +89,36 @@ with tempfile.TemporaryDirectory() as work:
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert result.returncode == 1 and b'MissingTarget' in result.stderr, result.stderr
 
+    # Inline `recipe:` flow maps/scalars are refused; a comment after `recipe:` stays accepted.
+    with open(path('recipe-flow.yaml'), 'w') as f:
+        f.write('recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('recipe-flow.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1 and b'InvalidYaml' in result.stderr, result.stderr
+    with open(path('recipe-scalar.yaml'), 'w') as f:
+        f.write('recipe: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('recipe-scalar.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1 and b'InvalidYaml' in result.stderr, result.stderr
+    with open(path('recipe-comment.yaml'), 'w') as f:
+        f.write('recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--json', '--recipe', path('recipe-comment.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)
+    assert decision['name'] == 'kid' and decision['matched'] is True and decision['selected'] is True, decision
+    # R08: an inline `target: {...}` map is refused with the inline-target message.
+    with open(path('target-flow.yaml'), 'w') as f:
+        f.write('recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('target-flow.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1 and b'MissingTarget' in result.stderr, result.stderr
+    assert b'inline target maps are not supported' in result.stderr, result.stderr
+
     # A `capabilities:` profile key is refused for list, flow-map and block-map forms.
     for body in ('vendor: apple\nendpoints: [metal]\ncapabilities: [nax_int8]\n',
                  'vendor: apple\nendpoints: [metal]\ncapabilities: {nax_int8: true}\n',

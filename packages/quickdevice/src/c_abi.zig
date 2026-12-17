@@ -371,7 +371,11 @@ fn implMatchYaml(
 
     const alloc = std.heap.c_allocator;
     var parsed = matcher.parseTargetSpecFromYaml(alloc, rp[0..recipe_yaml_len]) catch |err| {
-        Err.setFmt("qs_device_match_yaml: {s}", .{@errorName(err)});
+        if (err == error.MissingTarget) {
+            Err.set("qs_device_match_yaml: MissingTarget (no target: section; inline target maps are not supported)");
+        } else {
+            Err.setFmt("qs_device_match_yaml: {s}", .{@errorName(err)});
+        }
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ParseErr,
@@ -469,7 +473,11 @@ fn implSelectYaml(
         }
         const doc = ptr[0..len];
         parsed[i] = matcher.parseTargetSpecFromYaml(alloc, doc) catch |err| {
-            Err.setFmt("qs_device_select_yaml: {s}", .{@errorName(err)});
+            if (err == error.MissingTarget) {
+                Err.set("qs_device_select_yaml: MissingTarget (no target: section; inline target maps are not supported)");
+            } else {
+                Err.setFmt("qs_device_select_yaml: {s}", .{@errorName(err)});
+            }
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.ParseErr,

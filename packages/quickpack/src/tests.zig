@@ -2483,6 +2483,36 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
         \\
     , null));
 
+    // YAML-class R03/R04: an inline `recipe:` flow map or scalar is refused; `recipe: # comment`
+    // stays accepted. R08: an inline `target: {...}` map is refused with MissingTarget.
+    try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe: {name: kid, fallback: apple-metal}
+        \\target:
+        \\  vendor: apple
+        \\
+    , null));
+    try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe: kid
+        \\target:
+        \\  vendor: apple
+        \\
+    , null));
+    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: kid
+        \\target: {vendor: apple, gpu_family: apple10}
+        \\
+    , null));
+    var comment_recipe = try recipe.Recipe.parseFromYaml(alloc,
+        \\recipe: # comment
+        \\  name: kid
+        \\target:
+        \\  vendor: apple
+        \\
+    , null);
+    defer comment_recipe.deinit();
+    try std.testing.expectEqualStrings("kid", comment_recipe.name);
+
     // M13-M21 parity: a `capabilities:` key is refused in qpk profiles just like quickdevice.
     try std.testing.expectError(error.InvalidDeviceProfile, recipe.parseDeviceProfileYaml(alloc,
         \\schema_version: 1
