@@ -18,6 +18,8 @@ module QuickProof
     attr_reader :rows, :source
 
     def self.default_path
+      env_path = ENV['QUICKPROOF_POLICY']
+      return env_path if env_path && !env_path.empty?
       File.expand_path('../../../policy.tsv', __dir__)
     end
 

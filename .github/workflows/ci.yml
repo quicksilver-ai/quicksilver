@@ -172,7 +172,8 @@ jobs:
           # Exercise orchestration with no project or language engines.
           isolated=$(mktemp -d)
           cp -R packages/quickproof/plugins "$isolated/"
-          (cd "$isolated" && ruby plugins/test.rb)
+          repo_policy="$PWD/policy.tsv"
+          (cd "$isolated" && QUICKPROOF_POLICY="$repo_policy" ruby plugins/test.rb)
           bash packages/quickproof/coverage/test.sh
           MLX_C_SRC="$RUNNER_TEMP/mlx-c" QWEN4_PLUGIN_SRC="$RUNNER_TEMP/qwen4-plugin" QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quickproof/quicksilver/abi/generate-coverage.sh --check
           python3 -m unittest packages/quickproof/quicksilver/homology/test_generate.py -v

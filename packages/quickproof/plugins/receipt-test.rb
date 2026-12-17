@@ -363,6 +363,9 @@ Dir.mktmpdir do |dir|
   _, _, missing_pol_st = Open3.capture3('ruby', cli, '--v2-fold', gen_file, '--policy', File.join(dir, 'nope.tsv'))
   abort 'CLI accepted missing policy file' if missing_pol_st.success?
 
+  _, _, bad_env_pol_st = Open3.capture3({'QUICKPROOF_POLICY' => File.join(dir, 'nope.tsv')}, 'ruby', cli, '--v2-fold', gen_file)
+  abort 'CLI fell back silently on missing QUICKPROOF_POLICY' if bad_env_pol_st.success?
+
   _, _, old_verify_st = Open3.capture3('ruby', cli, '--v2-verify', ledger_file)
   abort '--v2-verify must not exist (never read ledger back)' if old_verify_st.success?
 
