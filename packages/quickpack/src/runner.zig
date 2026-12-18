@@ -6,8 +6,8 @@
 //! - `QUICKSILVER_HOME=<toolchain_dir>`
 //! - `QPK_ENDPOINT=<active_endpoint>`
 //! - `PATH=<cwd>/.quickpack/bin:<toolchain_dir>/bin:$PATH`
-//! - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>` for every declared dependency
-//! - `QPK_ENTRY_<UPPER_NAME>_LIB` and `QPK_ENTRY_<UPPER_NAME>_SYMBOL` for every installed dependency with a resolvable entrypoint!
+//! - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>` for every declared dependency that matches the active endpoint
+//! - `QPK_ENTRY_<UPPER_NAME>_LIB` and `QPK_ENTRY_<UPPER_NAME>_SYMBOL` for every installed dependency matching the active endpoint with a resolvable entrypoint!
 
 const std = @import("std");
 const manifest = @import("manifest.zig");
@@ -156,6 +156,9 @@ pub fn runScriptWithOverrides(
     }
 
     for (m.deps.items) |*d| {
+        // Dependencies excluded by the active endpoint are not installed for it,
+        // so their env vars and entrypoints must not be exported either.
+        if (!d.matchesEndpoint(active_endpoint)) continue;
         const up = try toEnvIdent(allocator, d.name);
         defer allocator.free(up);
         const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ d.kind.envPrefix(), up });
