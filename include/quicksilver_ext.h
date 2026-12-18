@@ -133,6 +133,8 @@ typedef struct QsOpContext {
     uint32_t abi_version;
     int32_t backend_kind;
     void* device_raw;
+    // Borrowed from the caller's open command buffer (not guarded by CommandBuffer lifecycle);
+    // a plugin op must not end `encoder_raw` or commit/wait/release its parent command buffer.
     void* encoder_raw;
     void* arena_raw;
     void* replay_graph_raw;

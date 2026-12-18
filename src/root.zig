@@ -19,6 +19,9 @@ pub const buffer = @import("buffer.zig");
 pub const pool = @import("pool.zig");
 pub const arena = @import("arena.zig");
 pub const encoder = @import("encoder.zig");
+pub const lifecycle = struct {
+    pub const handle = @import("lifecycle/handle.zig");
+};
 pub const custom_kernel = @import("custom_kernel.zig");
 pub const ops = @import("ops.zig");
 pub const kv = @import("kv/root.zig");

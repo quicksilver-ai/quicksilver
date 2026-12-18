@@ -124,3 +124,51 @@ test "CUDA unavailable: missing driver returns a diagnostic" {
     try expectError(error.UnsupportedOperation, Device.initBackend(.cuda));
     try expect(cuda.vtable.lastError().len > 0);
 }
+
+test "CUDA driver: CommandBuffer lifecycle K01-K05 parity" {
+    var dev = try Device.initBackend(.cuda);
+    defer dev.deinit();
+    var stream = try dev.createStream();
+    defer stream.deinit();
+
+    // K01: wait before commit
+    {
+        var cb = try Command.begin(stream, false);
+        defer cb.release();
+        try expectError(error.CommandBufferExecutionFailed, cb.wait());
+    }
+    // K02: second commit
+    {
+        var cb = try Command.begin(stream, false);
+        defer cb.release();
+        try cb.commitAsync();
+        try expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        _ = try cb.wait();
+    }
+    // K03: second encoder while one is open
+    {
+        var cb = try Command.begin(stream, false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try expectError(error.EncoderBeginFailed, cb.beginCompute());
+    }
+    // K04: commit with open encoder
+    {
+        var cb = try Command.begin(stream, false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        try expectError(error.CommandBufferCommitFailed, cb.commitAndWait());
+    }
+    // K05: dispatch with no pipeline set
+    {
+        var cb = try Command.begin(stream, false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try expectError(error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try expectError(error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+    }
+}

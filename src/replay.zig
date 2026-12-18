@@ -297,6 +297,7 @@ pub const ReplayGraph = struct {
         patch_tensors: []const Tensor,
         barrier_mode: BarrierMode,
     ) Error!void {
+        try enc.checkLive();
         if (self.baked_valid and
             enc.raw != null and
             enc.recorder == null and

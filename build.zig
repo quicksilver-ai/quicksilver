@@ -133,6 +133,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Pure-Zig (std-only, zero libc) shared generational handle & SlotTable(T) module.
+    const lifecycle_handle_mod = b.addModule("lifecycle_handle", .{
+        .root_source_file = b.path("src/lifecycle/handle.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Leaf format library: `quickformats` (pure std-only; zero dependency on `quicksilver`).
     const qf_mod = b.addModule("quickformats", .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
@@ -228,6 +235,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
+    cpu_test_mod.addAnonymousImport("quicksilver_backend.h", .{ .root_source_file = b.path("include/quicksilver_backend.h") });
+    cpu_test_mod.addAnonymousImport("quicksilver_ext.h", .{ .root_source_file = b.path("include/quicksilver_ext.h") });
     const filters: []const []const u8 = if (b.option([]const u8, "qs-filter", "Filter Quicksilver CPU or GPU tests")) |pattern| &.{pattern} else &.{};
     const cpu_tests = b.addTest(.{
         .filters = filters,
@@ -236,7 +245,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_cpu = b.addRunArtifact(cpu_tests);
     test_step.dependOn(&run_cpu.step);
-    b.step("qs-test", "Run Quicksilver headless tests").dependOn(&run_cpu.step);
+
+    const lifecycle_handle_tests = b.addTest(.{
+        .name = "lifecycle-handle-unit-test",
+        .root_module = lifecycle_handle_mod,
+    });
+    const run_lifecycle_handle = b.addRunArtifact(lifecycle_handle_tests);
+    test_step.dependOn(&run_lifecycle_handle.step);
+
+    const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
+    qs_test_step.dependOn(&run_cpu.step);
+    qs_test_step.dependOn(&run_lifecycle_handle.step);
 
     const registry_test_mod = b.createModule(.{
         .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
