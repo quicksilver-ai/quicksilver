@@ -5071,6 +5071,51 @@ test "license (#453): Cargo.toml workspace inheritance, pyproject.toml, and malf
         try std.testing.expectEqualStrings("MIT", rep.block_spdx.?);
     }
 
+    // Workspace member whose `[workspace.package]` lives in a parent `Cargo.toml`
+    // (`license.workspace = true` or `license-file.workspace = true` with MIT `LICENSE`):
+    // records an UNKNOWN finding + warning (not a hard manifest error), so default policy
+    // blocks with block_spdx=UNKNOWN while `allow_unknown: true` and `allow: ["*"]` + `deny: ["GPL-3.0-only"]` pass.
+    for ([_][]const u8{
+        "[package]\nname = \"d\"\nlicense.workspace = true\n",
+        "[package]\nname = \"d\"\nlicense-file.workspace = true\n",
+    }, 0..) |member_toml, idx| {
+        const dir_name = try std.fmt.allocPrint(alloc, "cargo_member_only_{d}", .{idx});
+        defer alloc.free(dir_name);
+        try tmp.dir.createDirPath(io, dir_name);
+        const csub = try std.fmt.allocPrint(alloc, "{s}/Cargo.toml", .{dir_name});
+        defer alloc.free(csub);
+        try tmp.dir.writeFile(io, .{ .sub_path = csub, .data = member_toml });
+        const lsub = try std.fmt.allocPrint(alloc, "{s}/LICENSE", .{dir_name});
+        defer alloc.free(lsub);
+        try tmp.dir.writeFile(io, .{ .sub_path = lsub, .data = mit_text });
+        const pkg_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, dir_name });
+        defer alloc.free(pkg_path);
+        var h = try store_mod.Dir.openPath(alloc, pkg_path);
+        defer h.close();
+
+        // Default policy blocks with UNKNOWN + warning.
+        var rep_def = try license.checkPackageLicense(alloc, io, &h, true, null);
+        defer rep_def.deinit();
+        try std.testing.expect(rep_def.blocked);
+        try std.testing.expectEqualStrings("UNKNOWN", rep_def.block_spdx.?);
+        try std.testing.expect(rep_def.warnings.items.len >= 1);
+
+        // `allow_unknown: true` passes.
+        const pol_unk: license.LicensePolicy = .{ .allow_unknown = true };
+        var rep_unk = try license.checkPackageLicense(alloc, io, &h, true, &pol_unk);
+        defer rep_unk.deinit();
+        try std.testing.expect(!rep_unk.blocked);
+
+        // `allow: ["*"]` with `deny: ["GPL-3.0-only"]` passes.
+        var pol_wild_deny: license.LicensePolicy = .{};
+        defer pol_wild_deny.deinit(alloc);
+        try pol_wild_deny.allow.append(alloc, try alloc.dupe(u8, "*"));
+        try pol_wild_deny.deny.append(alloc, try alloc.dupe(u8, "GPL-3.0-only"));
+        var rep_wd = try license.checkPackageLicense(alloc, io, &h, true, &pol_wild_deny);
+        defer rep_wd.deinit();
+        try std.testing.expect(!rep_wd.blocked);
+    }
+
     // Shipped `bindings/python/pyproject.toml` parses cleanly through the single TOML owner.
     {
         var h = try store_mod.Dir.openPath(alloc, "bindings/python");

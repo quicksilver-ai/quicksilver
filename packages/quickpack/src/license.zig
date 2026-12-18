@@ -584,7 +584,8 @@ fn collectCargoTomlLicense(
             .table => |*lt| {
                 if (lt.entries.count() == 1 and lt.getBool("workspace") == true) {
                     const ws_val = doc.field("workspace.package", "license") orelse {
-                        try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml declares license.workspace = true without workspace.package.license (fail-closed)");
+                        try report.addFinding(child_path, "UNKNOWN", false);
+                        try report.addWarning("Cargo.toml declares license.workspace = true without workspace.package.license in the same file");
                         return;
                     };
                     switch (ws_val.*) {
@@ -619,7 +620,8 @@ fn collectCargoTomlLicense(
             .table => |*lt| {
                 if (lt.entries.count() == 1 and lt.getBool("workspace") == true) {
                     const ws_lf = doc.field("workspace.package", "license-file") orelse {
-                        try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml declares license-file.workspace = true without workspace.package.license-file (fail-closed)");
+                        try report.addFinding(child_path, "UNKNOWN", false);
+                        try report.addWarning("Cargo.toml declares license-file.workspace = true without workspace.package.license-file in the same file");
                         return;
                     };
                     switch (ws_lf.*) {
