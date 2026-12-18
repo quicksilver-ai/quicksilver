@@ -1,0 +1,97 @@
+name: Verdict Ledger (Report-Only)
+
+# VL0 report-only mode (#239): runs PR-head code for initial bring-up and posts the real
+# `verdict` commit status without blocking merges yet. VL-A (#240) moves execution to
+# base-branch code on `pull_request_target` + `workflow_run`.
+on:
+  pull_request: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  statuses: write
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Run Receipt v2 ledger unit checks
+        run: ruby packages/quickproof/plugins/receipt-test.rb
+      - name: Collect VL0 obligation generators
+        run: |
+          if [[ -f packages/quickproof/plugins/generators/collect.rb ]]; then
+            ruby packages/quickproof/plugins/generators/collect.rb . verdict-generators.json
+          else
+            # VL0.2 generators not yet merged: emit empty generator set so the ledger records unverified.
+            printf '{"schema":"quickproof/generators/v2","generators":{}}\n' > verdict-generators.json
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verdict-generators
+          path: verdict-generators.json
+          if-no-files-found: error
+
+  verdict:
+    needs: collect
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        continue-on-error: true
+        with:
+          name: verdict-generators
+          path: .
+      - name: Fold verdict ledger from generator output (VL0 report-only)
+        run: |
+          if [[ ! -f verdict-generators.json ]]; then
+            # Missing generator evidence stays unverified, never passed.
+            printf '{"schema":"quickproof/generators/v2","generators":{}}\n' > verdict-generators.json
+          fi
+          ruby packages/quickproof/plugins/verify-receipt.rb \
+            --v2-fold verdict-generators.json \
+            --policy policy.tsv \
+            --out verdict-ledger.json \
+            --status-json verdict-status.json \
+            --report | tee verdict-summary.txt
+          {
+            echo "## Verdict Ledger (VL0 Report-Only)"
+            echo ""
+            echo "Job exits 0 only because the \`verdict\` check is not required yet; the posted \`verdict\` commit status carries the real fold result."
+            echo ""
+            echo '```text'
+            cat verdict-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Post verdict commit status
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          state=$(jq -r '.state' verdict-status.json)
+          context=$(jq -r '.context' verdict-status.json)
+          description=$(jq -r '.description' verdict-status.json)
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${TARGET_SHA}" \
+            -f state="$state" \
+            -f context="$context" \
+            -f description="$description" \
+            -f target_url="$RUN_URL" >/dev/null
+          echo "Posted commit status context=${context} state=${state} on ${TARGET_SHA}: ${description}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verdict-ledger
+          path: |
+            verdict-ledger.json
+            verdict-status.json
+          if-no-files-found: error
