@@ -807,6 +807,14 @@ fn writeAllFd(fd: Fd, bytes: []const u8) Error!void {
     }
 }
 
+/// Cap the leaf part in temp names `.<leaf>.fsopen-xxxxxx` at 240 bytes so the full
+/// temp name never exceeds POSIX `NAME_MAX` (255 bytes = 1 + 240 + 8 + 6).
+const MAX_TEMP_LEAF_PREFIX: usize = 240;
+
+fn tempLeafPrefix(leaf: []const u8) []const u8 {
+    return leaf[0..@min(leaf.len, MAX_TEMP_LEAF_PREFIX)];
+}
+
 fn replaceInParent(
     allocator: Allocator,
     parent_fd: Fd,
@@ -816,6 +824,7 @@ fn replaceInParent(
 ) Error!void {
     const leaf_z = try allocator.dupeSentinel(u8, leaf, 0);
     defer allocator.free(leaf_z);
+    const leaf_prefix = tempLeafPrefix(leaf);
 
     var tmp_fd: Fd = undefined;
     var tmp_name_z: [:0]u8 = undefined;
@@ -829,7 +838,7 @@ fn replaceInParent(
         const candidate = try std.fmt.allocPrintSentinel(
             allocator,
             ".{s}.fsopen-{x:0>6}",
-            .{ leaf, tag },
+            .{ leaf_prefix, tag },
             0,
         );
         const open_res = std.posix.openatZ(parent_fd, candidate.ptr, .{
@@ -984,10 +993,10 @@ pub fn replaceFile(
     }
 }
 
-/// Removes stale crash-leftover temp files matching `.<name>.fsopen-*` in `parent_fd`.
+/// Removes stale crash-leftover temp files matching `.<leaf[0..min(len,240)]>.fsopen-*` in `parent_fd`.
 pub fn removeStaleTemps(allocator: Allocator, parent_fd: Fd, name: []const u8) Error!usize {
     if (!isSafePathComponent(name)) return Error.PathEscape;
-    const prefix = try std.fmt.allocPrint(allocator, ".{s}.fsopen-", .{name});
+    const prefix = try std.fmt.allocPrint(allocator, ".{s}.fsopen-", .{tempLeafPrefix(name)});
     defer allocator.free(prefix);
 
     var to_unlink: std.ArrayListUnmanaged([]u8) = .empty;

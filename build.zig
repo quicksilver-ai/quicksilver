@@ -410,6 +410,14 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
     });
+    const qf_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{.{ .name = "fsopen", .module = fsopen_tsan_mod }},
+    });
     const qs_tsan_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -418,7 +426,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_tsan_mod },
-            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "quickformats", .module = qf_tsan_mod },
             .{ .name = "cabi_error", .module = cabi_error_tsan_mod },
         },
     });

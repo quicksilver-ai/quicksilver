@@ -312,6 +312,7 @@ test "fsopen: replaceFile preserves mode, refuses project symlinks/FIFOs/dirs, f
     try tmp.dir.createDirPath(io, "proj");
     try tmp.dir.createDirPath(io, "outside");
     try tmp.dir.writeFile(io, .{ .sub_path = "outside/victim.txt", .data = "keep-me" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/inside_target.txt", .data = "inside-keep" });
 
     const proj_path = try std.fmt.allocPrint(a, "{s}/proj", .{root});
     defer a.free(proj_path);
@@ -320,6 +321,9 @@ test "fsopen: replaceFile preserves mode, refuses project symlinks/FIFOs/dirs, f
     const proj_link = try std.fmt.allocPrint(a, "{s}/proj/link.txt", .{root});
     defer a.free(proj_link);
     try symlinkPath(a, "../outside/victim.txt", proj_link);
+    const inside_link = try std.fmt.allocPrint(a, "{s}/proj/inside_link.txt", .{root});
+    defer a.free(inside_link);
+    try symlinkPath(a, "inside_target.txt", inside_link);
     const proj_dir_link = try std.fmt.allocPrint(a, "{s}/proj/dirlink", .{root});
     defer a.free(proj_dir_link);
     try symlinkPath(a, "../outside", proj_dir_link);
@@ -345,14 +349,21 @@ test "fsopen: replaceFile preserves mode, refuses project symlinks/FIFOs/dirs, f
     const st_v2 = try fsopen.statNoFollow(a, proj.fd, "sub/a.txt");
     try testing.expectEqual(@as(u32, 0o640), st_v2.mode & 0o777);
 
-    // 3. Project write refuses leaf symlink, parent symlink, FIFO, and directory; keeps victim intact.
+    // 3. Project write refuses leaf symlinks (both escaping and in-anchor), parent symlink,
+    //    FIFO, and directory; keeps targets and symlinks intact.
     try testing.expectError(fsopen.Error.IsSymlink, fsopen.replaceFile(a, proj.fd, "link.txt", "bad", .{ .source = .project, .max_bytes = 0 }));
+    try testing.expectError(fsopen.Error.IsSymlink, fsopen.replaceFile(a, proj.fd, "inside_link.txt", "bad", .{ .source = .project, .max_bytes = 0 }));
     try testing.expectError(fsopen.Error.IsSymlink, fsopen.replaceFile(a, proj.fd, "dirlink/new.txt", "bad", .{ .source = .project, .max_bytes = 0 }));
     try testing.expectError(fsopen.Error.NotRegular, fsopen.replaceFile(a, proj.fd, "out.fifo", "bad", .{ .source = .project, .max_bytes = 0 }));
     try testing.expectError(fsopen.Error.NotRegular, fsopen.replaceFile(a, proj.fd, "adir", "bad", .{ .source = .project, .max_bytes = 0 }));
     const victim_after = try fsopen.readAlloc(a, fsopen.CWD, out_victim, .{ .source = .typed, .max_bytes = 1024 });
     defer a.free(victim_after);
     try testing.expectEqualStrings("keep-me", victim_after);
+    const inside_link_st = try fsopen.statNoFollow(a, proj.fd, "inside_link.txt");
+    try testing.expectEqual(fsopen.Kind.symlink, inside_link_st.kind);
+    const inside_after = try fsopen.readAlloc(a, proj.fd, "inside_target.txt", .{ .source = .project, .max_bytes = 1024 });
+    defer a.free(inside_after);
+    try testing.expectEqualStrings("inside-keep", inside_after);
 
     // 4. `.typed` replaceFile resolves a single symlink and replaces target in target's parent dir.
     try fsopen.replaceFile(a, proj.fd, "link.txt", "typed-update", .{ .source = .typed, .max_bytes = 0 });
@@ -410,4 +421,42 @@ test "fsopen: iterate does not consume dir_fd and reports no-follow kinds" {
     const link_target = try fsopen.readLinkAt(a, d.fd, "l.txt");
     defer a.free(link_target);
     try testing.expectEqualStrings("a.txt", link_target);
+}
+
+test "fsopen: replaceFile and removeStaleTemps handle 255-byte leaf names" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "proj");
+    const proj_path = try std.fmt.allocPrint(a, "{s}/proj", .{root});
+    defer a.free(proj_path);
+    var proj = try fsopen.openDir(a, fsopen.CWD, proj_path, .{ .source = .typed, .max_bytes = 0 });
+    defer proj.close();
+
+    const long_leaf: [255]u8 = @splat('a');
+    try fsopen.replaceFile(a, proj.fd, &long_leaf, "long-v1", .{ .source = .project, .max_bytes = 0 });
+    try fsopen.replaceFile(a, proj.fd, &long_leaf, "long-v2", .{ .source = .project, .max_bytes = 0 });
+
+    const got = try fsopen.readAlloc(a, proj.fd, &long_leaf, .{ .source = .project, .max_bytes = 1024 });
+    defer a.free(got);
+    try testing.expectEqualStrings("long-v2", got);
+
+    // Stale temp uses the same 240-byte capped leaf prefix (total 255 bytes).
+    const stale_name = try std.fmt.allocPrint(a, ".{s}.fsopen-abcdef", .{long_leaf[0..240]});
+    defer a.free(stale_name);
+    try testing.expectEqual(@as(usize, 255), stale_name.len);
+    const stale_sub = try std.fmt.allocPrint(a, "proj/{s}", .{stale_name});
+    defer a.free(stale_sub);
+    try tmp.dir.writeFile(io, .{ .sub_path = stale_sub, .data = "stale" });
+
+    const removed = try fsopen.removeStaleTemps(a, proj.fd, &long_leaf);
+    try testing.expectEqual(@as(usize, 1), removed);
+    try testing.expectError(fsopen.Error.NotFound, fsopen.statNoFollow(a, proj.fd, stale_name));
+    const still_there = try fsopen.readAlloc(a, proj.fd, &long_leaf, .{ .source = .project, .max_bytes = 1024 });
+    defer a.free(still_there);
+    try testing.expectEqualStrings("long-v2", still_there);
 }

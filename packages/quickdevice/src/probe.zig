@@ -937,8 +937,10 @@ pub fn preferCard(vendor: u16, index: u32, current: u16, current_index: u32) boo
 }
 
 /// Reads a Linux sysfs attribute file through `fsopen`.
+/// Reads a Linux sysfs attribute file. Linux sysfs attributes report `st_size = PAGE_SIZE`
+/// (4 KiB on 4K kernels, 64 KiB on 64K-page arm64 kernels), so the read cap is 64 KiB.
 pub fn readSysfsAttr(allocator: Allocator, path: []const u8) ![]u8 {
-    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 64 });
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 64 * 1024 });
 }
 
 fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
@@ -1027,7 +1029,7 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
                 const index = std.fmt.parseInt(u32, ename, 10) catch continue;
                 const ppath = try std.fmt.allocPrint(allocator, "/sys/class/kfd/kfd/topology/nodes/{s}/properties", .{ename});
                 defer allocator.free(ppath);
-                const ptxt = fsopen.readAlloc(allocator, fsopen.CWD, ppath, .{ .source = .typed, .max_bytes = 64 * 1024 }) catch continue;
+                const ptxt = readSysfsAttr(allocator, ppath) catch continue;
                 defer allocator.free(ptxt);
                 const kfd = parseKfdProperties(ptxt);
                 if (kfd.gfx_target_version == 0) continue;
