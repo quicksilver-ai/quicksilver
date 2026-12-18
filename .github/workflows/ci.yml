@@ -53,6 +53,9 @@ jobs:
       - name: Headless unit tests (`zig build test`)
         run: zig build test
 
+      - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
+        run: zig build quickengine-tsan-test
+
       - name: Build `libquicksilver` (`qs_ext_*` C ABI)
         run: zig build lib -Doptimize=ReleaseFast
 
