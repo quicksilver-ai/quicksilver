@@ -1116,10 +1116,10 @@ test "pool: parseWarmPoolEnv handles null, zero, valid MB, whitespace, invalid, 
     try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("999999999999999999999999999999"));
 }
 
-test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {
+test "pool: half-step sizeClassFor (4 KiB..2 GiB) & unpooled >2 GiB exactness" {
     const MiB: usize = 1024 * 1024;
-    // Strictly ascending & exact self-mapping across all 37 classes.
-    try std.testing.expectEqual(@as(usize, 37), qs.pool.NUM_CLASSES);
+    // Strictly ascending & exact self-mapping across all 39 classes.
+    try std.testing.expectEqual(@as(usize, 39), qs.pool.NUM_CLASSES);
     for (qs.pool.CLASS_SIZES, 0..) |sz, i| {
         if (i > 0) try std.testing.expect(sz > qs.pool.CLASS_SIZES[i - 1]);
         try std.testing.expectEqual(@as(?u8, @intCast(i)), qs.pool.sizeClassFor(sz));
@@ -1128,9 +1128,10 @@ test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {
         }
     }
     try std.testing.expectEqual(@as(?usize, 768 * MiB), qs.pool.classSize(qs.pool.sizeClassFor(576 * MiB).?));
-    try std.testing.expectEqual(@as(?usize, 1024 * MiB), qs.pool.classSize(qs.pool.sizeClassFor(1024 * MiB).?));
-    // >1 GiB bypasses pooling with exact allocation.
-    try std.testing.expectEqual(@as(?u8, null), qs.pool.sizeClassFor(1024 * MiB + 1));
+    try std.testing.expectEqual(@as(?usize, 1536 * MiB), qs.pool.classSize(qs.pool.sizeClassFor(1100 * MiB).?));
+    try std.testing.expectEqual(@as(?usize, 2048 * MiB), qs.pool.classSize(qs.pool.sizeClassFor(2048 * MiB).?));
+    // >2 GiB bypasses pooling with exact allocation.
+    try std.testing.expectEqual(@as(?u8, null), qs.pool.sizeClassFor(2048 * MiB + 1));
 }
 
 test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches & comments (31-buffer QSA)" {
@@ -2990,4 +2991,170 @@ test "D09 (#302): Metal NAX eligibility matches MLX rule (macOS 26.2+ and arch g
     try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "999"));
     try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g2?s"));
     try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g17"));
+}
+
+test "mlx: ConcurrentBarrierTracker force_next_barrier triggers barrier on capacity overflow" {
+    const Mock = struct {
+        var barriers: u32 = 0;
+        fn deviceInitDefault(_: *qs.backend.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrFromInt(0x100);
+        }
+        fn deviceRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x200);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufferAlloc(_: *anyopaque, _: usize, _: qs.backend.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            return .{ .raw = @ptrFromInt(0x300), .host_ptr = null, .len = 16, .domain = .unified_shared };
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return @ptrFromInt(0x300);
+        }
+        fn bufferRetain(raw: *anyopaque) ?*anyopaque {
+            return raw;
+        }
+        fn bufferRelease(_: *anyopaque) void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+        }
+        fn kernelRelease(_: *anyopaque) void {}
+        fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x500);
+        }
+        fn eventRelease(_: *anyopaque) void {}
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrFromInt(0x600);
+        }
+        fn cmdWaitEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdSignalEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x610);
+        }
+        fn encSetKernel(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {
+            barriers += 1;
+        }
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            return .{};
+        }
+        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            return .{};
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+        fn lastError() []const u8 {
+            return "";
+        }
+        const vtable: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = deviceInitDefault,
+            .deviceRelease = deviceRelease,
+            .streamCreate = streamCreate,
+            .streamRelease = streamRelease,
+            .bufferAlloc = bufferAlloc,
+            .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
+            .bufferRetain = bufferRetain,
+            .bufferRelease = bufferRelease,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernelCompile,
+            .kernelRelease = kernelRelease,
+            .eventCreate = eventCreate,
+            .eventRelease = eventRelease,
+            .eventValue = eventValue,
+            .eventSignalCpu = eventSignalCpu,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdWaitEvent,
+            .cmdSignalEvent = cmdSignalEvent,
+            .cmdBeginCompute = cmdBeginCompute,
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetSharedMem,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = encEnd,
+            .cmdCommitAsync = cmdCommitAsync,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdCommitAndWait,
+            .cmdRelease = cmdRelease,
+            .lastError = lastError,
+        };
+    };
+    Mock.barriers = 0;
+
+    var enc: qs.Encoder = .{
+        .vt = &Mock.vtable,
+        .raw = @ptrFromInt(0x610),
+    };
+    var tracker: qs.mlx.ConcurrentBarrierTracker = .{ .enabled = true };
+
+    // Create 520 distinct output boxes (> BARRIER_TRACK_CAP == 512) in a single op so
+    // the overflow re-insert path itself overflows and arms `force_next_barrier = true`.
+    const N: usize = 520;
+    var boxes: [N]qs.mlx.ArrayBox = undefined;
+    var ptrs: [N]*qs.mlx.ArrayBox = undefined;
+    for (0..N) |i| {
+        boxes[i] = .{
+            .tensor = try qs.Tensor.initContiguous(@ptrFromInt(0x10000 + i * 64), 0, null, &.{4}, .float32),
+            .storage = .arena_ref,
+        };
+        ptrs[i] = &boxes[i];
+    }
+
+    tracker.prepareOp(&enc, &.{}, &ptrs, 0);
+    try std.testing.expect(tracker.force_next_barrier);
+    const barriers_after_overflow = Mock.barriers;
+    try std.testing.expectEqual(@as(u32, 1), barriers_after_overflow);
+    try std.testing.expectEqual(@as(u32, 1), tracker.barrier_count);
+
+    // Next op touches a completely disjoint buffer; `force_next_barrier` MUST emit a barrier and clear itself!
+    var disjoint: qs.mlx.ArrayBox = .{
+        .tensor = try qs.Tensor.initContiguous(@ptrFromInt(0x999900), 0, null, &.{4}, .float32),
+        .storage = .arena_ref,
+    };
+    const disjoint_slice = [_]*qs.mlx.ArrayBox{&disjoint};
+    tracker.prepareOp(&enc, &disjoint_slice, &.{}, 0);
+    try std.testing.expect(!tracker.force_next_barrier);
+    try std.testing.expectEqual(@as(u32, 2), Mock.barriers);
+    try std.testing.expectEqual(@as(u32, 2), tracker.barrier_count);
+
+    // `prepareGraphReplay` must also honor `force_next_barrier` even when `dirty_len == 0` and `reads_len == 0`.
+    tracker.reset();
+    tracker.force_next_barrier = true;
+    tracker.prepareGraphReplay(&enc, &.{}, &.{}, &.{}, null, &.{}, &.{}, false, false);
+    try std.testing.expect(!tracker.force_next_barrier);
+    try std.testing.expectEqual(@as(u32, 3), Mock.barriers);
+    try std.testing.expectEqual(@as(u32, 3), tracker.barrier_count);
+}
+
+test "types: Tensor.sliceDim0 rejects negative shape/overflow and handles count==0 safely" {
+    var t = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, &.{ 4, 8 }, .float32);
+    // count == 0 at end of dim0 must succeed without advancing byte_offset.
+    const empty_s = try t.sliceDim0(4, 0);
+    try std.testing.expectEqual(@as(i32, 0), empty_s.shape[0]);
+    try std.testing.expectEqual(@as(usize, 0), empty_s.byte_offset);
+
+    // Negative shape[0] must return InvalidShape.
+    var bad_shape = t;
+    bad_shape.shape[0] = -2;
+    try std.testing.expectError(qs.Error.InvalidShape, bad_shape.sliceDim0(0, 1));
+
+    // Byte offset overflow must return InvalidShape rather than wrapping/panicking.
+    var huge_off = t;
+    huge_off.byte_offset = std.math.maxInt(usize) - 4;
+    try std.testing.expectError(qs.Error.InvalidShape, huge_off.sliceDim0(1, 1));
 }

@@ -100,14 +100,25 @@ pub const Context = struct {
             .dev = dev,
             .queue = stream,
             .pipelines = PipelineCache.init(allocator),
-            .wraps = WrapCache.initWithVTable(allocator, dev.vt),
+            .wraps = if (dev.info.backend == .metal)
+                WrapCache.initWithVTableAndResidency(
+                    allocator,
+                    dev.vt,
+                    stream.raw,
+                    backend.metal.evictBufferResident,
+                    backend.metal.commitResidency,
+                )
+            else
+                WrapCache.initWithVTable(allocator, dev.vt),
         };
     }
 
     pub fn deinit(self: *Context) void {
+        // Evict and release wrapped MTLBuffers via `self.wraps` while `self.queue` is still live
+        // (evicting & committing residency before bufferRelease), then tear down `self.queue`.
         self.wraps.deinit();
-        self.pipelines.deinit();
         self.queue.deinit();
+        self.pipelines.deinit();
         self.dev.deinit();
     }
 
@@ -137,10 +148,49 @@ pub const Context = struct {
         }
     }
 
+    pub fn setWiredLimit(self: *Context, limit_bytes: u64) Error!u64 {
+        if (self.dev.info.backend == .metal) {
+            return backend.metal.setWiredLimit(self.queue.raw, limit_bytes);
+        }
+        return 0;
+    }
+
+    pub fn residentBytes(self: *const Context) u64 {
+        if (self.dev.info.backend == .metal) {
+            return backend.metal.residentBytes(self.queue.raw);
+        }
+        return 0;
+    }
+
+    pub fn wiredLimitBytes(self: *const Context) u64 {
+        if (self.dev.info.backend == .metal) {
+            return backend.metal.wiredLimitBytes(self.queue.raw);
+        }
+        return 0;
+    }
+
+    pub fn residencySetCount(self: *const Context) u32 {
+        if (self.dev.info.backend == .metal) {
+            return backend.metal.residencySetCount(self.queue.raw);
+        }
+        return 0;
+    }
+
+    pub fn setMaxBytesPerSetForTest(self: *Context, max_bytes_per_set: u64) void {
+        if (self.dev.info.backend == .metal) {
+            backend.metal.setMaxBytesPerSetForTest(self.queue.raw, max_bytes_per_set);
+        }
+    }
+
     pub fn invalidateExternalRange(self: *Context, ptr: *const anyopaque, nbytes: usize) void {
         if (self.dev.info.backend == .metal) {
-            self.wraps.invalidateRangeWithCallback(ptr, nbytes, self.queue.raw, backend.metal.evictBufferResident);
-            backend.metal.commitResidency(self.queue.raw);
+            self.wraps.invalidateRangeWithResidency(
+                ptr,
+                nbytes,
+                self.queue.raw,
+                backend.metal.evictBufferResident,
+                backend.metal.commitResidency,
+            );
         } else {
             self.wraps.invalidateRange(ptr, nbytes);
         }

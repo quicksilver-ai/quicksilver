@@ -347,6 +347,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
                 root.backend.metal.makeBufferResident(ctx.queue.raw, b.raw);
                 root.backend.metal.commitResidency(ctx.queue.raw);
             }
+            noteAllocBytes(b.len);
             self.buf = b;
         }
 
@@ -359,6 +360,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
                         root.backend.metal.commitResidency(qr);
                     }
                 }
+                noteFreeBytes(b.len);
                 b.deinit();
                 self.buf = null;
             }
@@ -497,7 +499,11 @@ var g_multi_stream_env: std.atomic.Value(i8) = .init(-1);
 var g_untracked_env: std.atomic.Value(i8) = .init(-1);
 var g_unretained_cb_env: std.atomic.Value(i8) = .init(-1);
 
-const WEIGHT_RESIDENCY_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB cap (wires GPU weights/shards, never 38 GiB CPU tables)
+// Weight residency follows Apple MLX (`MetalAllocator::make_buffer` + `ResidencySets`):
+// - Caller-owned `newBufferWithBytesNoCopy` (`mmap` file-backed) buffers are NEVER wired into
+//   `MTLResidencySet` automatically (wiring a file-backed mapping would force-read the whole file).
+// - GPU-allocated `.owned_buf` and `SlabPool` buffers are tracked in multi-set 5%-sharded
+//   `MTLResidencySet`s bounded by `wired_limit_bytes <= recommendedMaxWorkingSetSize`.
 
 fn isUntrackedBuffersEnabled() bool {
     const cached = g_untracked_env.load(.acquire);
@@ -605,6 +611,7 @@ var g_cb_dispatch_override: std.atomic.Value(u32) = .init(0);
 /// independent dispatches overlap across GPU cores while preserving 0-ULP bit-for-bit determinism.
 pub const ConcurrentBarrierTracker = struct {
     enabled: bool = false,
+    force_next_barrier: bool = false,
     dirty_writes: [BARRIER_TRACK_CAP]*anyopaque = undefined,
     dirty_len: u16 = 0,
     recent_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined,
@@ -614,6 +621,7 @@ pub const ConcurrentBarrierTracker = struct {
     barrier_count: u32 = 0,
 
     pub fn reset(self: *ConcurrentBarrierTracker) void {
+        self.force_next_barrier = false;
         self.dirty_len = 0;
         self.reads_len = 0;
         self.dirty_has_managed = false;
@@ -647,7 +655,7 @@ pub const ConcurrentBarrierTracker = struct {
     ) void {
         if (!self.enabled) return;
 
-        var need_barrier = false;
+        var need_barrier = self.force_next_barrier;
         const dirty_slice = self.dirty_writes[0..self.dirty_len];
         const reads_slice = self.recent_reads[0..self.reads_len];
 
@@ -750,16 +758,22 @@ pub const ConcurrentBarrierTracker = struct {
                     continue;
                 }
                 if (is_managed) self.read_any_managed = true;
-                _ = addUnique(&self.recent_reads, &self.reads_len, mb);
+                if (!addUnique(&self.recent_reads, &self.reads_len, mb)) {
+                    self.force_next_barrier = true;
+                }
                 if (is_in_write) {
                     if (is_managed) self.dirty_has_managed = true;
-                    _ = addUnique(&self.dirty_writes, &self.dirty_len, mb);
+                    if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
+                        self.force_next_barrier = true;
+                    }
                 }
             }
             for (outputs) |ob| {
                 const mb = ob.tensor.mtl_buf orelse continue;
                 if (ob.rootBox().storage == .managed_payload) self.dirty_has_managed = true;
-                _ = addUnique(&self.dirty_writes, &self.dirty_len, mb);
+                if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
+                    self.force_next_barrier = true;
+                }
             }
         }
     }
@@ -782,9 +796,9 @@ pub const ConcurrentBarrierTracker = struct {
         ext_write_has_managed: bool,
     ) void {
         if (!self.enabled) return;
-        if (self.dirty_len == 0 and self.reads_len == 0 and !self.dirty_has_managed and !self.read_any_managed) return;
+        if (!self.force_next_barrier and self.dirty_len == 0 and self.reads_len == 0 and !self.dirty_has_managed and !self.read_any_managed) return;
 
-        var need_barrier = false;
+        var need_barrier = self.force_next_barrier;
         const dirty_slice = self.dirty_writes[0..self.dirty_len];
         const reads_slice = self.recent_reads[0..self.reads_len];
 
@@ -974,12 +988,14 @@ const ActiveStream = struct {
     prefill_dispatches_per_cb: u32 = DEFAULT_PREFILL_CB_DISPATCHES,
     async_eval_min_dispatches: u32 = DEFAULT_ASYNC_EVAL_MIN_DISPATCHES,
     waited_epochs: EpochVec = ZERO_EPOCHS,
+    open_waited_epochs: EpochVec = ZERO_EPOCHS,
     barrier_tracker: ConcurrentBarrierTracker = .{},
     inflight: [INFLIGHT_RING_LEN]InflightCb = @splat(.{}),
     completed_epoch: std.atomic.Value(u64) = .init(0),
     submitted_epoch: std.atomic.Value(u64) = .init(0),
     reaped_epoch: u64 = 0,
     open_epoch_atomic: std.atomic.Value(u64) = .init(0),
+    direct_epoch_atomic: std.atomic.Value(u64) = .init(0),
     has_open_cb: std.atomic.Value(bool) = .init(false),
 
     fn initInPlace(
@@ -1022,15 +1038,16 @@ const ActiveStream = struct {
         self.prefill_early_kick_dispatches = @min(resolvePrefillEarlyKickThreshold(), self.prefill_dispatches_per_cb);
         self.async_eval_min_dispatches = resolveAsyncEvalMinDispatches();
         self.waited_epochs = ZERO_EPOCHS;
+        self.open_waited_epochs = ZERO_EPOCHS;
         self.barrier_tracker.enabled = false;
-        self.barrier_tracker.dirty_len = 0;
-        self.barrier_tracker.reads_len = 0;
+        self.barrier_tracker.reset();
         self.barrier_tracker.barrier_count = 0;
         @memset(&self.inflight, .{});
         self.completed_epoch = .init(0);
         self.submitted_epoch = .init(0);
         self.reaped_epoch = 0;
         self.open_epoch_atomic = .init(0);
+        self.direct_epoch_atomic = .init(0);
         self.has_open_cb = .init(false);
     }
 
@@ -1065,13 +1082,38 @@ const ActiveStream = struct {
     fn isEpochCompleted(self: *ActiveStream, target_epoch: u64) bool {
         if (target_epoch == 0) return true;
         if (target_epoch <= self.completed_epoch.load(.acquire)) return true;
-        // Fast-return false for arrays written in the still-open (unsubmitted) CB without
-        // paying an Obj-C `[MTLSharedEvent signaledValue]` call (e.g. `round_writes.put`).
+        // Fast-return false for arrays written in the still-open (unsubmitted) CB or an active
+        // NativeDirectSession without paying an Obj-C `[MTLSharedEvent signaledValue]` call.
         const open_ep = self.open_epoch_atomic.load(.acquire);
         if (open_ep != 0 and target_epoch >= open_ep) return false;
+        const dir_ep = self.direct_epoch_atomic.load(.acquire);
+        if (dir_ep != 0 and target_epoch >= dir_ep) return false;
         const hw = self.event.signaledValue();
         if (hw > 0) self.advanceCompletedEpoch(hw);
         return target_epoch <= hw;
+    }
+
+    fn clearDirectEpoch(self: *ActiveStream, ep: u64) void {
+        if (ep == 0) return;
+        _ = self.direct_epoch_atomic.cmpxchgStrong(ep, 0, .acq_rel, .acquire);
+    }
+
+    fn waitForEventCpu(self: *ActiveStream, target_epoch: u64) void {
+        if (target_epoch == 0) return;
+        var spins: u32 = 0;
+        while (true) {
+            if (target_epoch <= self.completed_epoch.load(.acquire)) return;
+            const hw = self.event.signaledValue();
+            if (hw > 0) self.advanceCompletedEpoch(hw);
+            if (hw >= target_epoch) return;
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else {
+                const ts: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
     }
 
     fn advanceCompletedEpoch(self: *ActiveStream, ep: u64) void {
@@ -1123,6 +1165,7 @@ const ActiveStream = struct {
         else
             try cb.beginCompute();
         self.waitPrevFenceLocked(&enc);
+        self.open_waited_epochs = ZERO_EPOCHS;
         self.open_cb = cb;
         self.open_enc = enc;
         self.open_epoch = self.nextEpoch();
@@ -1143,7 +1186,11 @@ const ActiveStream = struct {
         var eff_waits: EpochVec = ZERO_EPOCHS;
         var need_any = false;
         inline for (0..MAX_GPU_STREAMS) |k| {
-            if (k != self.stream_id and waits[k] > self.waited_epochs[k]) {
+            const covered = if (self.open_cb != null)
+                @max(self.waited_epochs[k], self.open_waited_epochs[k])
+            else
+                self.waited_epochs[k];
+            if (k != self.stream_id and waits[k] > covered) {
                 if (k == 0 or rt.stream_ready[k].load(.acquire)) {
                     if (!rt.streams[k].isEpochCompleted(waits[k])) {
                         eff_waits[k] = waits[k];
@@ -1160,11 +1207,11 @@ const ActiveStream = struct {
         }
         var cb = try ext.CommandBuffer.begin(self.queue, isUnretainedCbEnabled());
         errdefer cb.release();
-        var next_waited = self.waited_epochs;
+        var pending_waited: EpochVec = ZERO_EPOCHS;
         inline for (0..MAX_GPU_STREAMS) |k| {
             if (eff_waits[k] > 0) {
                 try cb.waitSharedEvent(rt.streams[k].event, eff_waits[k]);
-                next_waited[k] = eff_waits[k];
+                pending_waited[k] = eff_waits[k];
             }
         }
         const use_concurrent = isConcurrentEncoderEnabled();
@@ -1173,7 +1220,7 @@ const ActiveStream = struct {
         else
             try cb.beginCompute();
         self.waitPrevFenceLocked(&enc);
-        self.waited_epochs = next_waited;
+        self.open_waited_epochs = pending_waited;
         self.open_cb = cb;
         self.open_enc = enc;
         self.open_epoch = self.nextEpoch();
@@ -1221,6 +1268,7 @@ const ActiveStream = struct {
             self.inflight[slot_idx] = .{};
             if (!self.isEpochCompleted(old_ep)) {
                 _ = old_cb.wait() catch |e| {
+                    self.advanceCompletedEpoch(old_ep);
                     cb.release();
                     return e;
                 };
@@ -1263,6 +1311,8 @@ const ActiveStream = struct {
         self.open_epoch_atomic.store(0, .release);
         self.has_open_cb.store(false, .release);
         const ep = self.open_epoch;
+        const cb_waited = self.open_waited_epochs;
+        self.open_waited_epochs = ZERO_EPOCHS;
         const was_heavy = self.cb_has_heavy_op;
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
@@ -1273,21 +1323,46 @@ const ActiveStream = struct {
         self.barrier_tracker.reset();
         self.barrier_tracker.barrier_count = 0;
         try self.commitAndTrackLocked(&cb, ep);
+        inline for (0..MAX_GPU_STREAMS) |k| {
+            if (cb_waited[k] > self.waited_epochs[k]) {
+                self.waited_epochs[k] = cb_waited[k];
+            }
+        }
     }
 
-    fn submitExternalAsync(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!void {
+    fn submitExternalAsync(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        try self.commitAndTrackLocked(cb_ptr, ep);
+        self.flushAsyncLocked() catch |e| {
+            self.clearDirectEpoch(ep);
+            var cb_drop = cb_ptr.*;
+            cb_ptr.raw = null;
+            cb_drop.release();
+            return e;
+        };
+        const sub = self.submitted_epoch.load(.monotonic);
+        const sig_ep = if (ep <= sub) self.nextEpoch() else ep;
+        self.clearDirectEpoch(ep);
+        try self.commitAndTrackLocked(cb_ptr, sig_ep);
+        return sig_ep;
     }
 
     fn submitExternalAndWait(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!ext.GpuTiming {
         var cb = cb_ptr.*;
         cb_ptr.raw = null;
+        var sig_ep: u64 = ep;
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
-            cb.signalSharedEvent(self.event, ep) catch |e| {
+            self.flushAsyncLocked() catch |e| {
+                self.clearDirectEpoch(ep);
+                cb.release();
+                return e;
+            };
+            const sub = self.submitted_epoch.load(.monotonic);
+            sig_ep = if (ep <= sub) self.nextEpoch() else ep;
+            self.clearDirectEpoch(ep);
+            cb.signalSharedEvent(self.event, sig_ep) catch |e| {
                 cb.release();
                 return e;
             };
@@ -1300,18 +1375,28 @@ const ActiveStream = struct {
                 cb.release();
                 return e;
             };
-            _ = self.submitted_epoch.fetchMax(ep, .release);
+            _ = self.submitted_epoch.fetchMax(sig_ep, .release);
             if (self.fence != null) {
                 self.has_prev_fence = true;
             }
         }
-        const timing = try cb.wait();
+        const timing = cb.wait() catch |e| {
+            // Advance lock-free `completed_epoch` BEFORE taking `self.mu` so concurrent
+            // `waitForEventCpu` waiters unblock immediately even on GPU CB error.
+            self.advanceCompletedEpoch(sig_ep);
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.prefill_early_kicked = false;
+            self.reapCompletedSlotsLocked(sig_ep);
+            if (sig_ep > self.reaped_epoch) self.reaped_epoch = sig_ep;
+            return e;
+        };
+        self.advanceCompletedEpoch(sig_ep);
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.prefill_early_kicked = false;
-        self.advanceCompletedEpoch(ep);
-        self.reapCompletedSlotsLocked(ep);
-        if (ep > self.reaped_epoch) self.reaped_epoch = ep;
+        self.reapCompletedSlotsLocked(sig_ep);
+        if (sig_ep > self.reaped_epoch) self.reaped_epoch = sig_ep;
         return timing;
     }
 
@@ -1331,18 +1416,36 @@ const ActiveStream = struct {
             const ep = self.inflight[idx].epoch;
             self.inflight[idx] = .{};
             _ = wait_cb.wait() catch |e| {
+                self.advanceCompletedEpoch(ep);
                 if (first_err == null) first_err = e;
                 continue;
             };
             self.advanceCompletedEpoch(ep);
         }
+        if (first_err == null) {
+            const sub = self.submitted_epoch.load(.acquire);
+            if (sub > 0 and !self.isEpochCompleted(sub)) {
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+                self.waitForEventCpu(sub);
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                const done = self.effectiveCompletedEpoch();
+                self.advanceCompletedEpoch(done);
+                if (done > self.reaped_epoch) self.reaped_epoch = done;
+            }
+        }
         if (first_err) |e| return e;
     }
 
     fn syncLocked(self: *ActiveStream) ext.Error!void {
-        try self.flushAsyncLocked();
+        var first_err: ?ext.Error = null;
+        self.flushAsyncLocked() catch |e| {
+            first_err = e;
+        };
         self.prefill_early_kicked = false;
-        try self.drainAllInflightLocked();
+        self.drainAllInflightLocked() catch |e| {
+            if (first_err == null) first_err = e;
+        };
+        if (first_err) |e| return e;
     }
 
     fn flushAsync(self: *ActiveStream) ext.Error!void {
@@ -1354,10 +1457,10 @@ const ActiveStream = struct {
 
     fn flushAsyncIfEpoch(self: *ActiveStream, target_epoch: u64) ext.Error!void {
         if (target_epoch == 0) return;
-        if (!self.has_open_cb.load(.acquire)) return;
-        if (self.isEpochCompleted(target_epoch)) return;
+        if (target_epoch <= self.submitted_epoch.load(.acquire)) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (target_epoch <= self.submitted_epoch.load(.acquire)) return;
         if (self.open_cb != null and target_epoch >= self.open_epoch) {
             try self.flushAsyncLocked();
         }
@@ -1405,7 +1508,12 @@ const ActiveStream = struct {
         if (self.inflight[slot_idx].cb != null and self.inflight[slot_idx].epoch == target_epoch) {
             var wait_cb = self.inflight[slot_idx].cb.?;
             self.inflight[slot_idx] = .{};
-            _ = try wait_cb.wait();
+            _ = wait_cb.wait() catch |e| {
+                self.advanceCompletedEpoch(target_epoch);
+                self.reapCompletedSlotsLocked(target_epoch);
+                if (target_epoch > self.reaped_epoch) self.reaped_epoch = target_epoch;
+                return e;
+            };
             self.prefill_early_kicked = false;
             self.advanceCompletedEpoch(target_epoch);
             self.reapCompletedSlotsLocked(target_epoch);
@@ -1425,11 +1533,27 @@ const ActiveStream = struct {
         if (best_idx) |idx| {
             var wait_cb = self.inflight[idx].cb.?;
             self.inflight[idx] = .{};
-            _ = try wait_cb.wait();
+            _ = wait_cb.wait() catch |e| {
+                self.advanceCompletedEpoch(best_ep);
+                self.reapCompletedSlotsLocked(best_ep);
+                if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
+                return e;
+            };
             self.prefill_early_kicked = false;
             self.advanceCompletedEpoch(best_ep);
             self.reapCompletedSlotsLocked(best_ep);
             if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
+        } else if (target_epoch <= self.submitted_epoch.load(.acquire) and self.event.signaledValue() < target_epoch) {
+            // `submitExternalAndWait()` commits outside `inflight[]`: unlock `self.mu` while
+            // waiting on `self.event` so any concurrent error handler can advance completion cleanly.
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.waitForEventCpu(target_epoch);
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.prefill_early_kicked = false;
+            const done = self.effectiveCompletedEpoch();
+            self.advanceCompletedEpoch(done);
+            self.reapCompletedSlotsLocked(done);
+            if (done > self.reaped_epoch) self.reaped_epoch = done;
         }
     }
 
@@ -1455,12 +1579,10 @@ const ActiveStream = struct {
                 if (target_epoch > self.reaped_epoch) self.reaped_epoch = target_epoch;
             } else |e| {
                 recordError(@errorName(e));
-                const hw = self.event.signaledValue();
-                if (hw > 0) {
-                    self.advanceCompletedEpoch(hw);
-                    self.reapCompletedSlotsLocked(hw);
-                    if (hw > self.reaped_epoch) self.reaped_epoch = hw;
-                }
+                const done_ep = @max(target_epoch, self.event.signaledValue());
+                self.advanceCompletedEpoch(done_ep);
+                self.reapCompletedSlotsLocked(done_ep);
+                if (done_ep > self.reaped_epoch) self.reaped_epoch = done_ep;
             }
             return;
         }
@@ -1481,13 +1603,19 @@ const ActiveStream = struct {
                 if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
             } else |e| {
                 recordError(@errorName(e));
-                const hw = self.event.signaledValue();
-                if (hw > 0) {
-                    self.advanceCompletedEpoch(hw);
-                    self.reapCompletedSlotsLocked(hw);
-                    if (hw > self.reaped_epoch) self.reaped_epoch = hw;
-                }
+                const done_ep = @max(best_ep, self.event.signaledValue());
+                self.advanceCompletedEpoch(done_ep);
+                self.reapCompletedSlotsLocked(done_ep);
+                if (done_ep > self.reaped_epoch) self.reaped_epoch = done_ep;
             }
+        } else if (target_epoch <= self.submitted_epoch.load(.acquire) and self.event.signaledValue() < target_epoch) {
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.waitForEventCpu(target_epoch);
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            const done = self.effectiveCompletedEpoch();
+            self.advanceCompletedEpoch(done);
+            self.reapCompletedSlotsLocked(done);
+            if (done > self.reaped_epoch) self.reaped_epoch = done;
         }
     }
 };
@@ -1506,6 +1634,7 @@ const DeferredFree = struct {
     wrapped_raw: ?*anyopaque = null,
     vt: ?*const ext.backend.VTable = null,
     owned_buf: ext.Buffer = undefined,
+    tracked_bytes: usize = 0,
     evict_residency: bool = false,
     payload: ?*anyopaque = null,
     dtor: ?*const fn (?*anyopaque) callconv(.c) void = null,
@@ -1518,6 +1647,7 @@ fn onDeferredEventNotify(ctx: ?*anyopaque) callconv(.c) void {
 }
 
 const Runtime = struct {
+    gen: u64,
     ctx: root.Context,
     pool: root.pool.SlabPool,
     tiny_ring: TinyConstRing,
@@ -1526,6 +1656,7 @@ const Runtime = struct {
     stream_ready: [MAX_GPU_STREAMS]std.atomic.Value(bool),
     any_secondary_active: std.atomic.Value(bool),
     stream_init_mu: std.c.pthread_mutex_t,
+    reap_exec_mu: std.c.pthread_mutex_t,
     deferred_mu: std.c.pthread_mutex_t,
     deferred_frees: std.ArrayListUnmanaged(DeferredFree),
     deferred_next_id: u64,
@@ -1534,16 +1665,28 @@ const Runtime = struct {
     shutting_down: std.atomic.Value(bool),
 
     fn initInPlace(self: *Runtime, ctx_val: root.Context) ext.Error!void {
+        self.gen = g_next_rt_gen.fetchAdd(1, .monotonic);
         self.ctx = ctx_val;
         errdefer self.ctx.deinit();
         self.pool = try root.pool.SlabPool.init(std.heap.c_allocator, self.ctx.dev, self.ctx.queue);
         errdefer self.pool.deinit();
+        self.pool.setActiveBytesPtr(&g_active_bytes);
+        // Apply any pre-init mlx_set_memory_limit / mlx_set_cache_limit calls before prewarming.
+        const pend_mem = g_pending_memory_limit.load(.acquire);
+        if (pend_mem != std.math.maxInt(usize)) {
+            _ = self.pool.setMemoryLimit(pend_mem);
+        }
+        const pend_cache = g_pending_cache_limit.load(.acquire);
+        if (pend_cache != std.math.maxInt(usize)) {
+            _ = self.pool.setCacheLimit(pend_cache);
+        }
         _ = self.pool.warmBufferPool(root.pool.resolveDefaultWarmPoolBytes());
         self.tiny_ring.initInPlace(&self.ctx);
         errdefer self.tiny_ring.deinit();
         self.med_ring.initInPlace(&self.ctx);
         errdefer self.med_ring.deinit();
         self.stream_init_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+        self.reap_exec_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.deferred_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.deferred_frees = .empty;
         self.deferred_next_id = 0;
@@ -1618,6 +1761,7 @@ const Runtime = struct {
         self.reapDeferredFrees(true);
         self.deferred_frees.deinit(std.heap.c_allocator);
         _ = std.c.pthread_mutex_destroy(&self.deferred_mu);
+        _ = std.c.pthread_mutex_destroy(&self.reap_exec_mu);
 
         // 4. Tear down secondary queues BEFORE primary queue & shared MTLResidencySet.
         inline for (1..MAX_GPU_STREAMS) |k| {
@@ -1652,6 +1796,7 @@ const Runtime = struct {
     fn executeDeferredFree(self: *Runtime, ent: DeferredFree) void {
         switch (ent.kind) {
             .managed_payload => {
+                if (ent.tracked_bytes > 0) noteFreeBytes(ent.tracked_bytes);
                 if (ent.wrapped_raw) |raw| {
                     if (ent.evict_residency) {
                         self.ctx.evictBufferResident(raw);
@@ -1674,6 +1819,18 @@ const Runtime = struct {
     }
 
     fn reapDeferredFrees(self: *Runtime, force_all: bool) void {
+        // Guard against re-entrant calls from inside a custom `.managed_payload` destructor
+        // (e.g. a dtor invoking `mlx_synchronize`/`mlx_clear_cache`) which would otherwise
+        // self-deadlock on the non-recursive `reap_exec_mu`.
+        if (tls_in_reap_dtor) return;
+        // Serialize reaping & destructor execution (`reap_exec_mu -> deferred_mu`; `deferFreeAsync`
+        // only acquires `deferred_mu`, so lock order is strictly acyclic). This guarantees
+        // `mlx_synchronize -> reapDeferredFrees(false)` NEVER returns while `onDeferredEventNotify`
+        // is still mid-`executeDeferredFree` on a popped entry.
+        _ = std.c.pthread_mutex_lock(&self.reap_exec_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.reap_exec_mu);
+        tls_in_reap_dtor = true;
+        defer tls_in_reap_dtor = false;
         while (true) {
             // 1. Drain all completed deferred frees in bounded stack batches without re-arming.
             while (true) {
@@ -1763,6 +1920,7 @@ const Runtime = struct {
                 }
             }
             if (any_handoff) {
+                var failed_mask: u8 = 0;
                 inline for (0..MAX_GPU_STREAMS) |k| {
                     if (handoff_eps[k] > 0) {
                         if (!root.backend.metal.notifySharedEvent(
@@ -1772,6 +1930,19 @@ const Runtime = struct {
                             @ptrCast(self),
                         )) {
                             _ = self.pending_notifies.fetchSub(1, .acq_rel);
+                            failed_mask |= (@as(u8, 1) << @as(u3, @intCast(k)));
+                        }
+                    }
+                }
+                if (failed_mask != 0) {
+                    _ = std.c.pthread_mutex_lock(&self.deferred_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&self.deferred_mu);
+                    for (self.deferred_frees.items) |*ent| {
+                        if (ent.armed_sid < MAX_GPU_STREAMS and
+                            ((failed_mask >> @as(u3, @intCast(ent.armed_sid))) & 1) != 0 and
+                            ent.armed_ep <= handoff_eps[ent.armed_sid])
+                        {
+                            ent.armed_ep = 0;
                         }
                     }
                 }
@@ -1860,7 +2031,7 @@ const Runtime = struct {
         }
         var q: ext.Stream = if (self.ctx.dev.info.backend == .metal) blk: {
             const raw_q = try root.backend.metal.streamCreateSharingResidency(self.ctx.dev.raw, self.ctx.queue.raw);
-            break :blk .{ .vt = self.ctx.dev.vt, .raw = raw_q };
+            break :blk .{ .vt = self.ctx.dev.vt, .raw = raw_q, .is_secondary = true };
         } else try self.ctx.dev.createStream();
         errdefer q.deinit();
 
@@ -1879,8 +2050,8 @@ const Runtime = struct {
         );
         self.pool.registerStreamEvent(sid, ev);
         self.pool.registerStreamSubmittedEpoch(sid, &self.streams[sid].submitted_epoch);
-        self.stream_ready[sid].store(true, .release);
         self.any_secondary_active.store(true, .release);
+        self.stream_ready[sid].store(true, .release);
         return &self.streams[sid];
     }
 
@@ -1957,7 +2128,10 @@ const Runtime = struct {
 };
 
 var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_rt: ?*Runtime = null;
+var g_rt: std.atomic.Value(?*Runtime) = .init(null);
+var g_next_rt_gen: std.atomic.Value(u64) = .init(1);
+var g_pending_cache_limit: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+var g_pending_memory_limit: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
 var g_gpu_stream_token: u8 = 1;
 var g_cpu_stream_token: u8 = 2;
 var g_secondary_stream_tokens: [MAX_GPU_STREAMS - 1]u8 = .{ 11, 12, 13 };
@@ -1970,6 +2144,7 @@ var g_peak_bytes: std.atomic.Value(usize) = .init(0);
 var g_rng_seed: std.atomic.Value(u64) = .init(0);
 
 threadlocal var tls_op_stream_id: u8 = 0;
+threadlocal var tls_in_reap_dtor: bool = false;
 
 inline fn streamIdFromMlxStream(s: mlx_stream) u8 {
     const p = s.ctx orelse return 0;
@@ -2011,6 +2186,7 @@ pub const ActiveSession = struct {
     direct_session: ?*NativeDirectSession = null,
     capture_allocs: ?*std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = null,
     capture_retained: ?*std.ArrayListUnmanaged(*ArrayBox) = null,
+    capture_retained_set: ?*std.AutoHashMapUnmanaged(*ArrayBox, void) = null,
     capture_saw_managed_read: bool = false,
     capture_saw_managed_write: bool = false,
     capture_allocator: std.mem.Allocator = std.heap.c_allocator,
@@ -2028,6 +2204,12 @@ pub fn endSession(prev: ?*ActiveSession) void {
     tls_session = prev;
 }
 
+pub fn endSessionChecked(expected: *ActiveSession, prev: ?*ActiveSession) void {
+    if (tls_session == expected) {
+        tls_session = prev;
+    }
+}
+
 pub fn currentSession() ?*ActiveSession {
     return tls_session;
 }
@@ -2036,14 +2218,14 @@ pub fn currentSession() ?*ActiveSession {
 /// newer queued command buffers (e.g. overlapped next-round draft CB at `target_epoch + 1`).
 pub fn waitForEpoch(target_epoch: u64) ext.Error!void {
     if (target_epoch == 0) return;
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         try rt.streams[0].waitForEpoch(target_epoch);
     }
 }
 
 /// Flush any open command buffer and drain ALL inflight command buffers on every active GPU stream.
 pub fn syncAll() ext.Error!void {
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         try rt.syncAllStreams();
     }
 }
@@ -2055,15 +2237,15 @@ pub fn arrayWriteEpoch(arr: mlx_array) u64 {
 }
 
 fn getRuntime() ext.Error!*Runtime {
-    if (g_rt) |r| return r;
+    if (g_rt.load(.acquire)) |r| return r;
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (g_rt) |r| return r;
+    if (g_rt.load(.monotonic)) |r| return r;
     const rt = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
     errdefer std.heap.c_allocator.destroy(rt);
     const ctx_val = try root.Context.init(std.heap.c_allocator);
     try rt.initInPlace(ctx_val);
-    g_rt = rt;
+    g_rt.store(rt, .release);
     return rt;
 }
 
@@ -2074,14 +2256,15 @@ pub fn getContext() ext.Error!*root.Context {
 }
 
 pub fn initBackend(kind: ext.BackendKind) ext.Error!void {
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    const next = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
-    errdefer std.heap.c_allocator.destroy(next);
-    const ctx_val = try root.Context.initBackend(std.heap.c_allocator, kind);
-    try next.initInPlace(ctx_val);
-    const old_opt = g_rt;
-    g_rt = next;
+    const old_opt: ?*Runtime = blk: {
+        _ = std.c.pthread_mutex_lock(&g_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_mu);
+        const next = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
+        errdefer std.heap.c_allocator.destroy(next);
+        const ctx_val = try root.Context.initBackend(std.heap.c_allocator, kind);
+        try next.initInPlace(ctx_val);
+        break :blk g_rt.swap(next, .acq_rel);
+    };
     if (old_opt) |old| {
         old.deinitInPlace();
         std.heap.c_allocator.destroy(old);
@@ -2089,10 +2272,12 @@ pub fn initBackend(kind: ext.BackendKind) ext.Error!void {
 }
 
 pub fn shutdown() void {
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (g_rt) |old| {
-        g_rt = null;
+    const old_opt: ?*Runtime = blk: {
+        _ = std.c.pthread_mutex_lock(&g_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_mu);
+        break :blk g_rt.swap(null, .acq_rel);
+    };
+    if (old_opt) |old| {
         old.deinitInPlace();
         std.heap.c_allocator.destroy(old);
     }
@@ -2129,6 +2314,7 @@ const Storage = union(enum) {
         wrapped_raw: ?*anyopaque,
         vt: *const ext.backend.VTable,
         rt: ?*Runtime,
+        tracked_bytes: usize = 0,
     },
 };
 
@@ -2181,27 +2367,28 @@ pub const ArrayBox = struct {
         return false;
     }
 
-    /// Lazily wires `.managed_payload` (mmap'd model weights) and `.owned_buf` buffers into
-    /// the queue's `MTLResidencySet` on first GPU touch (zero per-CB IOGPU re-wiring, zero
-    /// wiring of CPU-only mmap tables like PLE n-gram). Single atomic load on subsequent hits.
+    /// Lazily wires `.owned_buf` (Quicksilver GPU-allocated `newBufferWithLength`) and owned
+    /// `.managed_payload` (`mlx_array_new_data_managed_payload` `newBufferWithBytesNoCopy`, e.g.
+    /// held Engram tables) buffers into the queue's multi-set `MTLResidencySet`s on first GPU
+    /// touch (bounded by `wired_limit_bytes <= recommendedMaxWorkingSetSize`, mirroring Apple MLX).
+    /// Shared/host-only `mmap` views (`m.wrapped_raw == null`) are never auto-wired.
     fn ensureGpuResident(self: *ArrayBox) void {
         if (self.resident_rt.load(.acquire) != null) return;
         if (!isWeightResidencyEnabled()) return;
         switch (self.storage) {
-            .managed_payload => |m| {
-                const raw = m.wrapped_raw orelse return;
-                const rt = m.rt orelse return;
-                if (g_rt == null or g_rt.? != rt) return;
-                if (self.tensor.nbytes() == 0 or self.tensor.nbytes() > WEIGHT_RESIDENCY_MAX_BYTES) return;
-                if (self.resident_rt.cmpxchgStrong(null, rt, .acq_rel, .acquire) == null) {
-                    rt.ctx.makeBufferResident(raw);
-                }
-            },
             .owned_buf => |b| {
-                const rt = g_rt orelse return;
-                if (b.len == 0 or b.len > WEIGHT_RESIDENCY_MAX_BYTES) return;
+                const rt = g_rt.load(.acquire) orelse return;
+                if (b.len == 0) return;
                 if (self.resident_rt.cmpxchgStrong(null, rt, .acq_rel, .acquire) == null) {
                     rt.ctx.makeBufferResident(b.raw);
+                }
+            },
+            .managed_payload => |m| {
+                const raw = m.wrapped_raw orelse return;
+                const rt = g_rt.load(.acquire) orelse return;
+                if (m.rt != null and m.rt.? != rt) return;
+                if (self.resident_rt.cmpxchgStrong(null, rt, .acq_rel, .acquire) == null) {
+                    rt.ctx.makeBufferResident(raw);
                 }
             },
             else => {},
@@ -2253,31 +2440,45 @@ pub const ArrayBox = struct {
                 .empty, .arena_ref => {},
                 .view_of => |parent| parent.release(),
                 .pooled_buf => |p| {
-                    noteFreeBytes(p.pb.capacity);
-                    p.rt.pool.releaseMulti(p.pb, eps);
+                    if (p.pb.class_idx != root.pool.WIDE_RESERVE_CLASS) {
+                        noteFreeBytes(p.pb.capacity);
+                    }
+                    if (g_rt.load(.acquire) == p.rt) {
+                        p.rt.pool.releaseMulti(p.pb, eps);
+                    } else {
+                        var b = p.pb.buf;
+                        b.deinit();
+                    }
                 },
                 .tiny_const => |tc| {
-                    if (tc.tier == 1) {
-                        tc.rt.med_ring.releaseSlot(tc.slot_idx, eps);
-                    } else {
-                        tc.rt.tiny_ring.releaseSlot(tc.slot_idx, eps);
+                    if (g_rt.load(.acquire) == tc.rt) {
+                        if (tc.tier == 1) {
+                            tc.rt.med_ring.releaseSlot(tc.slot_idx, eps);
+                        } else {
+                            tc.rt.tiny_ring.releaseSlot(tc.slot_idx, eps);
+                        }
                     }
                 },
                 .owned_buf => |*b| {
+                    const cur_rt = g_rt.load(.acquire);
                     const res_rt = self.resident_rt.load(.acquire);
-                    const has_res = (res_rt != null and g_rt != null and g_rt.? == res_rt.?);
-                    const live_rt: ?*Runtime = if (has_res) res_rt.? else g_rt;
+                    const has_res = (res_rt != null and cur_rt != null and cur_rt.? == res_rt.?);
+                    const live_rt: ?*Runtime = if (has_res) res_rt.? else cur_rt;
                     if (self.hasAnyUseEpoch()) {
                         if (live_rt) |rt| {
                             if (!rt.areEpochsCompleted(eps)) {
+                                var can_defer = (tls_session == null);
                                 if (tls_session) |sess| {
                                     if (sess.direct_session) |ds| {
                                         if (eps[0] >= ds.epoch and ds.epoch > 0) {
                                             ds.flushAndWaitInSession() catch {};
                                         }
+                                    } else if (sess.epoch > 0) {
+                                        // Custom beginSession with uncommitted epoch: defer until session CB signals.
+                                        can_defer = true;
                                     }
                                 }
-                                if (tls_session == null and rt.deferFreeAsync(.{
+                                if (can_defer and rt.deferFreeAsync(.{
                                     .eps = eps,
                                     .kind = .owned_buf,
                                     .owned_buf = b.*,
@@ -2298,23 +2499,28 @@ pub const ArrayBox = struct {
                     b.deinit();
                 },
                 .managed_payload => |m| {
+                    const cur_rt = g_rt.load(.acquire);
                     const res_rt = self.resident_rt.load(.acquire);
-                    const has_res = (res_rt != null and g_rt != null and g_rt.? == res_rt.?);
+                    const has_res = (res_rt != null and cur_rt != null and cur_rt.? == res_rt.?);
                     if (self.hasAnyUseEpoch()) {
                         if (m.rt) |rt| {
-                            if (g_rt != null and g_rt.? == rt and !rt.areEpochsCompleted(eps)) {
+                            if (cur_rt != null and cur_rt.? == rt and !rt.areEpochsCompleted(eps)) {
+                                var can_defer = (tls_session == null);
                                 if (tls_session) |sess| {
                                     if (sess.direct_session) |ds| {
                                         if (eps[0] >= ds.epoch and ds.epoch > 0) {
                                             ds.flushAndWaitInSession() catch {};
                                         }
+                                    } else if (sess.epoch > 0) {
+                                        can_defer = true;
                                     }
                                 }
-                                if (tls_session == null and rt.deferFreeAsync(.{
+                                if (can_defer and rt.deferFreeAsync(.{
                                     .eps = eps,
                                     .kind = .managed_payload,
                                     .wrapped_raw = m.wrapped_raw,
                                     .vt = m.vt,
+                                    .tracked_bytes = m.tracked_bytes,
                                     .evict_residency = has_res,
                                     .payload = m.payload,
                                     .dtor = m.dtor,
@@ -2326,6 +2532,7 @@ pub const ArrayBox = struct {
                             }
                         }
                     }
+                    if (m.tracked_bytes > 0) noteFreeBytes(m.tracked_bytes);
                     if (m.wrapped_raw) |raw| {
                         if (has_res) {
                             res_rt.?.ctx.evictBufferResident(raw);
@@ -2368,7 +2575,7 @@ fn ensureHostReadable(box: *ArrayBox) void {
                 };
             }
         }
-        if (g_rt) |rt| {
+        if (g_rt.load(.acquire)) |rt| {
             rt.waitForEpochs(wes) catch |e| {
                 recordError(@errorName(e));
             };
@@ -2376,8 +2583,44 @@ fn ensureHostReadable(box: *ArrayBox) void {
         return;
     }
     const wes = rb.snapshotWriteEpochs();
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         rt.waitForEpochs(wes) catch |e| {
+            recordError(@errorName(e));
+        };
+    }
+}
+
+fn ensureHostWritable(box: *ArrayBox) void {
+    const rb = box.rootBox();
+    var eps: EpochVec = rb.snapshotWriteEpochs();
+    const ues = rb.snapshotUseEpochs();
+    inline for (0..MAX_GPU_STREAMS) |k| {
+        if (ues[k] > eps[k]) eps[k] = ues[k];
+    }
+    if (tls_session) |sess| {
+        if (sess.record_only) {
+            const in_cap_arena = if (sess.arena) |ar| (rb.tensor.mtl_buf == ar.buf.raw) else false;
+            if (in_cap_arena or rb.tensor.patch_id != null or rb.hasAnyWriteEpoch() or rb.hasAnyUseEpoch()) {
+                sess.non_recordable = true;
+            }
+            return;
+        }
+        if (sess.direct_session) |ds| {
+            if (eps[0] >= ds.epoch and ds.epoch > 0) {
+                ds.flushAndWaitInSession() catch |e| {
+                    recordError(@errorName(e));
+                };
+            }
+        }
+        if (g_rt.load(.acquire)) |rt| {
+            rt.waitForEpochs(eps) catch |e| {
+                recordError(@errorName(e));
+            };
+        }
+        return;
+    }
+    if (g_rt.load(.acquire)) |rt| {
+        rt.waitForEpochs(eps) catch |e| {
             recordError(@errorName(e));
         };
     }
@@ -2409,7 +2652,9 @@ fn allocFreshPooledBoxWithAvoid(
     const pb = try rt.pool.acquireForGpuOnStream(need_bytes, sid, avoid_dirty, avoid_reads);
     errdefer rt.pool.releaseMulti(pb, pb.retired_epochs);
     const t = try pb.buf.asTensor(dims, dt);
-    noteAllocBytes(pb.capacity);
+    if (pb.class_idx != root.pool.WIDE_RESERVE_CLASS) {
+        noteAllocBytes(pb.capacity);
+    }
     box.* = .{
         .tensor = t,
         .storage = .{ .pooled_buf = .{ .pb = pb, .rt = rt } },
@@ -2475,13 +2720,28 @@ fn allocFreshPooledBoxOnStream(rt: *Runtime, dims: []const i32, dt: ext.DType, g
     };
     errdefer rt.pool.releaseMulti(pb, pb.retired_epochs);
     const t = try pb.buf.asTensor(dims, dt);
-    noteAllocBytes(pb.capacity);
     box.* = .{
         .tensor = t,
         .storage = .{ .pooled_buf = .{ .pb = pb, .rt = rt } },
     };
     // Preserve any cross-stream retirement fence carried by a reused slab so `encodeOp*`
     // emits an exact GPU `encodeWaitForEvent` before writing to this buffer.
+    // Inside a live `ActiveSession` (where an encoder is already open and cannot insert
+    // `cb.waitSharedEvent` mid-encoder), wait on any uncompleted secondary-stream retirement
+    // epochs immediately so Stream 0 never overwrites a slab still read on a secondary stream.
+    if (tls_session) |sess| {
+        if (!sess.record_only and rt.any_secondary_active.load(.acquire)) {
+            inline for (1..MAX_GPU_STREAMS) |k| {
+                const rep = pb.retired_epochs[k];
+                if (rep > 0 and rt.stream_ready[k].load(.acquire) and !rt.streams[k].isEpochCompleted(rep)) {
+                    try rt.streams[k].waitForEpoch(rep);
+                }
+            }
+        }
+    }
+    if (pb.class_idx != root.pool.WIDE_RESERVE_CLASS) {
+        noteAllocBytes(pb.capacity);
+    }
     inline for (0..MAX_GPU_STREAMS) |k| {
         if (pb.retired_epochs[k] > 0) {
             box.use_epochs[k].store(pb.retired_epochs[k], .release);
@@ -2515,32 +2775,44 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
 
 fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, write_mask: u32) void {
     const ret_list = sess.capture_retained orelse return;
+    const ret_set = sess.capture_retained_set;
     for (boxes, 0..) |b, idx| {
         if (b.tensor.patch_id != null) continue;
         const rb = b.rootBox();
         rb.ensureGpuResident();
         switch (rb.storage) {
-            .tiny_const, .pooled_buf, .owned_buf => {
+            .tiny_const, .pooled_buf, .owned_buf, .managed_payload => {
+                if (rb.storage == .managed_payload) {
+                    sess.capture_saw_managed_read = true;
+                    if (isWriteInputSlot(write_mask, idx)) {
+                        sess.capture_saw_managed_write = true;
+                    }
+                }
                 var exists = false;
-                for (ret_list.items) |existing| {
-                    if (existing == rb) {
-                        exists = true;
-                        break;
+                if (ret_set) |set| {
+                    exists = set.contains(rb);
+                } else {
+                    for (ret_list.items) |existing| {
+                        if (existing == rb) {
+                            exists = true;
+                            break;
+                        }
                     }
                 }
                 if (!exists) {
+                    if (ret_set) |set| {
+                        set.put(sess.capture_allocator, rb, {}) catch {
+                            sess.non_recordable = true;
+                            return;
+                        };
+                    }
                     rb.retain();
                     ret_list.append(sess.capture_allocator, rb) catch {
+                        if (ret_set) |set| _ = set.remove(rb);
                         rb.release();
                         sess.non_recordable = true;
                         return;
                     };
-                }
-            },
-            .managed_payload => {
-                sess.capture_saw_managed_read = true;
-                if (isWriteInputSlot(write_mask, idx)) {
-                    sess.capture_saw_managed_write = true;
                 }
             },
             .empty, .arena_ref, .view_of => {},
@@ -2554,6 +2826,41 @@ fn allocOutputBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
 
 fn allocHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     return allocBoxWithPolicy(dims, dt, false);
+}
+
+/// Allocates an exact-sized `.owned_buf` (bypassing `SlabPool` power-of-two/half-step rounding)
+/// for large long-lived weight banks built via CPU `mlx_stack_axis` (e.g. DeepSeek-V4.1's 120 ×
+/// 960 MiB routed expert banks, avoiding ~20 GiB of slab rounding waste). Lazily wired into the
+/// bounded multi-set `MTLResidencySet` on first GPU touch via `ArrayBox.ensureGpuResident()`.
+fn allocExactOwnedBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
+    const rt = try getRuntime();
+    const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
+    errdefer std.heap.c_allocator.destroy(box);
+    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
+    const need_bytes = @max(tmp_t.nbytes(), 16);
+    var buf = (if (rt.ctx.dev.info.backend == .cuda)
+        ext.Buffer.allocDomain(rt.ctx.dev, need_bytes, .unified_shared)
+    else
+        ext.Buffer.alloc(rt.ctx.dev, need_bytes)) catch |err| blk: {
+        if (err == ext.Error.BufferAllocFailed) {
+            rt.reapDeferredFrees(false);
+            rt.pool.clearCache();
+            break :blk if (rt.ctx.dev.info.backend == .cuda)
+                try ext.Buffer.allocDomain(rt.ctx.dev, need_bytes, .unified_shared)
+            else
+                try ext.Buffer.alloc(rt.ctx.dev, need_bytes);
+        }
+        return err;
+    };
+    errdefer buf.deinit();
+    const t = try buf.asTensor(dims, dt);
+    noteAllocBytes(buf.len);
+    box.* = .{
+        .tensor = t,
+        .storage = .{ .owned_buf = buf },
+    };
+    box.syncStridesU();
+    return box;
 }
 
 fn makeViewBox(parent: *ArrayBox, t: ext.Tensor) ext.Error!*ArrayBox {
@@ -2578,6 +2885,58 @@ fn assignRetained(res: *mlx_array, out_box: *ArrayBox) void {
     res.* = arrFromBox(out_box);
 }
 
+inline fn isTrackedWriteInput(write_in_mask: u32, idx: usize, is_managed: bool) bool {
+    if (!isWriteInputSlot(write_in_mask, idx)) return false;
+    // Only exempt `.managed_payload` when `write_in_mask == 0xFFFF_FFFF` (unknown fallback).
+    // When a specific input bit is set, mark writes and track cross-stream WAR waits even on managed payloads.
+    return write_in_mask != 0xFFFF_FFFF or !is_managed;
+}
+
+/// Ensures any uncompleted secondary-stream (`k >= 1`) dependencies on `inputs` / `outputs`
+/// have completed before encoding into an already-open Stream-0 `ActiveSession` encoder
+/// (where `cb.waitSharedEvent` cannot be injected mid-encoder). Single atomic no-op when
+/// no secondary stream has been initialized.
+fn syncSecondaryDepsForSession(
+    inputs: []const *ArrayBox,
+    outputs: []const *ArrayBox,
+    write_in_mask: u32,
+) ext.Error!void {
+    const rt = g_rt.load(.acquire) orelse return;
+    if (!rt.any_secondary_active.load(.acquire)) return;
+    var waits: EpochVec = ZERO_EPOCHS;
+    var any = false;
+    for (inputs, 0..) |ib, idx| {
+        const rb = ib.rootBox();
+        const is_in_write = isTrackedWriteInput(write_in_mask, idx, rb.storage == .managed_payload);
+        inline for (1..MAX_GPU_STREAMS) |k| {
+            const dep = if (is_in_write)
+                rb.use_epochs[k].load(.acquire)
+            else
+                rb.write_epochs[k].load(.acquire);
+            if (dep > waits[k]) {
+                waits[k] = dep;
+                any = true;
+            }
+        }
+    }
+    for (outputs) |ob| {
+        const rb = ob.rootBox();
+        inline for (1..MAX_GPU_STREAMS) |k| {
+            const dep = rb.use_epochs[k].load(.acquire);
+            if (dep > waits[k]) {
+                waits[k] = dep;
+                any = true;
+            }
+        }
+    }
+    if (!any) return;
+    inline for (1..MAX_GPU_STREAMS) |k| {
+        if (waits[k] > 0 and rt.stream_ready[k].load(.acquire) and !rt.streams[k].isEpochCompleted(waits[k])) {
+            try rt.streams[k].waitForEpoch(waits[k]);
+        }
+    }
+}
+
 /// Scans `inputs` and `outputs` for cross-stream RAW/WAW/WAR dependencies relative to
 /// `target_sid` and asynchronously flushes any producer stream whose open CB contains the
 /// required epoch — strictly BEFORE `rt.streams[target_sid].mu` is locked (zero nested locks,
@@ -2594,8 +2953,7 @@ fn collectAndFlushCrossStreamWaits(
     var waits: EpochVec = ZERO_EPOCHS;
     for (inputs, 0..) |ib, idx| {
         const rb = ib.rootBox();
-        const is_in_write = isWriteInputSlot(write_in_mask, idx) and
-            rb.storage != .managed_payload;
+        const is_in_write = isTrackedWriteInput(write_in_mask, idx, rb.storage == .managed_payload);
         inline for (0..MAX_GPU_STREAMS) |k| {
             if (k != target_sid) {
                 const dep = if (is_in_write)
@@ -2656,8 +3014,11 @@ fn encodeOpImpl(
         if (sess.record_only) {
             recordCapturedExternalBoxes(sess, inputs, 0);
             recordCapturedExternalBoxes(sess, outputs, 0xFFFF_FFFF);
-        } else if (sess.barrier_tracker) |bt| {
-            bt.prepareOp(sess.enc, inputs, outputs, 0);
+        } else {
+            try syncSecondaryDepsForSession(inputs, outputs, 0);
+            if (sess.barrier_tracker) |bt| {
+                bt.prepareOp(sess.enc, inputs, outputs, 0);
+            }
         }
         if (sess.epoch != 0) {
             for (inputs) |ib| ib.markUsedOn(0, sess.epoch);
@@ -2716,14 +3077,16 @@ fn encodeCustomOp(
         if (sess.record_only) {
             recordCapturedExternalBoxes(sess, inputs, write_in_mask);
             recordCapturedExternalBoxes(sess, outputs, 0xFFFF_FFFF);
-        } else if (sess.barrier_tracker) |bt| {
-            bt.prepareOp(sess.enc, inputs, outputs, write_in_mask);
+        } else {
+            try syncSecondaryDepsForSession(inputs, outputs, write_in_mask);
+            if (sess.barrier_tracker) |bt| {
+                bt.prepareOp(sess.enc, inputs, outputs, write_in_mask);
+            }
         }
         if (sess.epoch != 0) {
             for (inputs, 0..) |ib, idx| {
-                const is_in_write = isWriteInputSlot(write_in_mask, idx);
                 const rb = ib.rootBox();
-                if (is_in_write and rb.storage != .managed_payload) {
+                if (isTrackedWriteInput(write_in_mask, idx, rb.storage == .managed_payload)) {
                     ib.markWrittenOn(0, sess.epoch);
                 } else {
                     ib.markUsedOn(0, sess.epoch);
@@ -2748,9 +3111,8 @@ fn encodeCustomOp(
     try st.ensureOpenWithWaitsLocked(rt, waits);
     const ep = st.open_epoch;
     for (inputs, 0..) |ib, idx| {
-        const is_in_write = isWriteInputSlot(write_in_mask, idx);
         const rb = ib.rootBox();
-        if (is_in_write and rb.storage != .managed_payload) {
+        if (isTrackedWriteInput(write_in_mask, idx, rb.storage == .managed_payload)) {
             ib.markWrittenOn(sid, ep);
         } else {
             ib.markUsedOn(sid, ep);
@@ -2806,19 +3168,26 @@ pub const NativeDirectSession = struct {
     /// it on the current thread. Pass `arena = null` to allocate refcounted `SlabPool` outputs
     /// (safe to outlive the session), or pass a scratch `*ext.Arena` for zero-pool-alloc mode.
     pub fn begin(self: *NativeDirectSession, arena: ?*ext.Arena) ext.Error!void {
-        if (self.active) return ext.Error.UnsupportedOperation;
+        if (self.active or tls_session != null) return ext.Error.UnsupportedOperation;
         const rt = try getRuntime();
         try rt.syncSecondaryStreams();
-        try rt.streams[0].flushAsync();
-        const ep = rt.streams[0].nextEpoch();
         var cb = try rt.ctx.beginCommandBuffer(isUnretainedCbEnabled());
         errdefer cb.release();
         const use_concurrent = isConcurrentEncoderEnabled();
-        const enc = if (use_concurrent)
+        var enc = if (use_concurrent)
             try cb.beginComputeConcurrent()
         else
             try cb.beginCompute();
-        rt.streams[0].waitPrevFence(&enc);
+        errdefer enc.end();
+        const ep: u64 = blk_ep: {
+            _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+            defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+            try rt.streams[0].flushAsyncLocked();
+            rt.streams[0].waitPrevFenceLocked(&enc);
+            const allocated = rt.streams[0].nextEpoch();
+            rt.streams[0].direct_epoch_atomic.store(allocated, .release);
+            break :blk_ep allocated;
+        };
 
         self.rt = rt;
         self.cb = cb;
@@ -2846,14 +3215,22 @@ pub const NativeDirectSession = struct {
 
     fn openReplacementCb(self: *NativeDirectSession) ext.Error!void {
         const rt = self.rt orelse return ext.Error.CommandBufferBeginFailed;
-        const next_ep = rt.streams[0].nextEpoch();
         var next_cb = try rt.ctx.beginCommandBuffer(isUnretainedCbEnabled());
         errdefer next_cb.release();
-        const next_enc = if (self.use_concurrent)
+        var next_enc = if (self.use_concurrent)
             try next_cb.beginComputeConcurrent()
         else
             try next_cb.beginCompute();
-        rt.streams[0].waitPrevFence(&next_enc);
+        errdefer next_enc.end();
+        const next_ep: u64 = blk_ep: {
+            _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+            defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+            try rt.streams[0].flushAsyncLocked();
+            rt.streams[0].waitPrevFenceLocked(&next_enc);
+            const allocated = rt.streams[0].nextEpoch();
+            rt.streams[0].direct_epoch_atomic.store(allocated, .release);
+            break :blk_ep allocated;
+        };
         self.cb = next_cb;
         self.enc = next_enc;
         self.epoch = next_ep;
@@ -2867,6 +3244,12 @@ pub const NativeDirectSession = struct {
         const cur_enc = self.enc orelse return;
         if (cur_enc.dispatch_count < self.early_kick_dispatches) return;
         self.early_kicked = true;
+        errdefer {
+            endSessionChecked(&self.session, self.prev_session);
+            self.prev_session = null;
+            self.active = false;
+            if (self.rt) |rt_u| rt_u.streams[0].clearDirectEpoch(self.epoch);
+        }
         if (self.enc) |*enc_ref| {
             self.total_dispatches += enc_ref.dispatch_count;
             self.rt.?.streams[0].updateFenceOnEncoder(enc_ref);
@@ -2875,12 +3258,18 @@ pub const NativeDirectSession = struct {
         }
         var cur_cb = self.cb orelse return ext.Error.CommandBufferCommitFailed;
         self.cb = null;
-        try self.rt.?.streams[0].submitExternalAsync(&cur_cb, self.epoch);
+        _ = try self.rt.?.streams[0].submitExternalAsync(&cur_cb, self.epoch);
         try self.openReplacementCb();
     }
 
     fn flushAndWaitInSession(self: *NativeDirectSession) ext.Error!void {
         if (!self.active) return;
+        errdefer {
+            endSessionChecked(&self.session, self.prev_session);
+            self.prev_session = null;
+            self.active = false;
+            if (self.rt) |rt_u| rt_u.streams[0].clearDirectEpoch(self.epoch);
+        }
         if (self.enc) |*enc_ref| {
             self.total_dispatches += enc_ref.dispatch_count;
             self.rt.?.streams[0].updateFenceOnEncoder(enc_ref);
@@ -2907,7 +3296,7 @@ pub const NativeDirectSession = struct {
     /// `ActiveStream`'s inflight ring (ZERO host wait), and return the submitted epoch.
     pub fn commitAsync(self: *NativeDirectSession) ext.Error!u64 {
         if (!self.active) return ext.Error.CommandBufferCommitFailed;
-        endSession(self.prev_session);
+        endSessionChecked(&self.session, self.prev_session);
         self.prev_session = null;
         self.active = false;
         if (self.enc) |*enc| {
@@ -2916,17 +3305,19 @@ pub const NativeDirectSession = struct {
             enc.end();
             self.enc = null;
         }
-        var cb = self.cb orelse return ext.Error.CommandBufferCommitFailed;
+        var cb = self.cb orelse {
+            if (self.rt) |rt_u| rt_u.streams[0].clearDirectEpoch(self.epoch);
+            return ext.Error.CommandBufferCommitFailed;
+        };
         self.cb = null;
         const ep = self.epoch;
-        try self.rt.?.streams[0].submitExternalAsync(&cb, ep);
-        return ep;
+        return try self.rt.?.streams[0].submitExternalAsync(&cb, ep);
     }
 
     /// End encoding, signal the timeline event, commit residency, submit, and wait for completion.
     pub fn commitAndWait(self: *NativeDirectSession) ext.Error!ext.GpuTiming {
         if (!self.active) return ext.Error.CommandBufferCommitFailed;
-        endSession(self.prev_session);
+        endSessionChecked(&self.session, self.prev_session);
         self.prev_session = null;
         self.active = false;
         if (self.enc) |*enc| {
@@ -2935,7 +3326,10 @@ pub const NativeDirectSession = struct {
             enc.end();
             self.enc = null;
         }
-        var cb = self.cb orelse return ext.Error.CommandBufferCommitFailed;
+        var cb = self.cb orelse {
+            if (self.rt) |rt_u| rt_u.streams[0].clearDirectEpoch(self.epoch);
+            return ext.Error.CommandBufferCommitFailed;
+        };
         self.cb = null;
         return self.rt.?.streams[0].submitExternalAndWait(&cb, self.epoch);
     }
@@ -2943,9 +3337,12 @@ pub const NativeDirectSession = struct {
     /// Abort/cleanup if returning early before commit (restores prior session and releases CB).
     pub fn deinit(self: *NativeDirectSession) void {
         if (self.active) {
-            endSession(self.prev_session);
+            endSessionChecked(&self.session, self.prev_session);
             self.prev_session = null;
             self.active = false;
+        }
+        if (self.rt) |rt_u| {
+            rt_u.streams[0].clearDirectEpoch(self.epoch);
         }
         if (self.enc) |*enc| {
             enc.end();
@@ -2968,9 +3365,11 @@ pub const NativeGraph = struct {
     const CaptureState = struct {
         cap_arena: ext.Arena,
         rec_enc: ext.Encoder,
+        owner_thread: std.Thread.Id,
         allocs: std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = .empty,
         in_bufs: std.ArrayListUnmanaged(?*anyopaque) = .empty,
         retained: std.ArrayListUnmanaged(*ArrayBox) = .empty,
+        retained_set: std.AutoHashMapUnmanaged(*ArrayBox, void) = .empty,
         session: ActiveSession = undefined,
         prev_session: ?*ActiveSession = null,
     };
@@ -2978,12 +3377,16 @@ pub const NativeGraph = struct {
     const InputSpec = struct {
         dtype: ext.DType,
         ndim: u8,
+        req_align: u8 = 1,
+        had_mtl_buf: bool = false,
         shape: [ext.types.MAX_DIMS]i32,
         strides: [ext.types.MAX_DIMS]i64,
     };
 
     allocator: std.mem.Allocator,
     rt: ?*Runtime = null,
+    rt_gen: u64 = 0,
+    replay_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     graph: ext.ReplayGraph,
     const_arena: ?ext.Arena = null,
     exec_arena: ?ext.Arena = null,
@@ -3041,11 +3444,49 @@ pub const NativeGraph = struct {
         self.retained_is_write.clearRetainingCapacity();
     }
 
+    fn liveRuntime(self: *const NativeGraph) ?*Runtime {
+        const rt = self.rt orelse return null;
+        const cur = g_rt.load(.acquire) orelse return null;
+        if (cur != rt or cur.gen != self.rt_gen) return null;
+        return rt;
+    }
+
+    fn releaseGraphArenas(self: *NativeGraph) void {
+        const live_rt = self.liveRuntime();
+        var evicted = false;
+        if (self.exec_arena) |*ea| {
+            if (live_rt) |rt| {
+                rt.ctx.evictBufferResident(ea.buf.raw);
+                evicted = true;
+            }
+        }
+        if (self.const_arena) |*ca| {
+            if (live_rt) |rt| {
+                rt.ctx.evictBufferResident(ca.buf.raw);
+                evicted = true;
+            }
+        }
+        if (evicted) {
+            if (live_rt) |rt| rt.ctx.commitResidency();
+        }
+        if (self.exec_arena) |*ea| {
+            noteFreeBytes(ea.buf.len);
+            ea.deinit();
+            self.exec_arena = null;
+        }
+        if (self.const_arena) |*ca| {
+            noteFreeBytes(ca.buf.len);
+            ca.deinit();
+            self.const_arena = null;
+        }
+    }
+
     pub fn deinit(self: *NativeGraph) void {
         self.abortCapture();
+        const live_rt = self.liveRuntime();
         const last_ep = self.last_replay_epoch.load(.acquire);
         if (last_ep > 0) {
-            if (self.rt) |rt| {
+            if (live_rt) |rt| {
                 rt.streams[0].waitForEpoch(last_ep) catch {};
             }
             self.last_replay_epoch.store(0, .release);
@@ -3054,26 +3495,7 @@ pub const NativeGraph = struct {
         self.retained_boxes.deinit(self.allocator);
         self.retained_is_write.deinit(self.allocator);
         self.mutable_retained_bufs.deinit(self.allocator);
-        var evicted = false;
-        if (self.exec_arena) |*ea| {
-            if (self.rt) |rt| {
-                rt.ctx.evictBufferResident(ea.buf.raw);
-                evicted = true;
-            }
-            ea.deinit();
-            self.exec_arena = null;
-        }
-        if (self.const_arena) |*ca| {
-            if (self.rt) |rt| {
-                rt.ctx.evictBufferResident(ca.buf.raw);
-                evicted = true;
-            }
-            ca.deinit();
-            self.const_arena = null;
-        }
-        if (evicted) {
-            if (self.rt) |rt| rt.ctx.commitResidency();
-        }
+        self.releaseGraphArenas();
         self.input_is_write.deinit(self.allocator);
         self.in_alias_id.deinit(self.allocator);
         self.in_cap_ext_buf.deinit(self.allocator);
@@ -3083,6 +3505,7 @@ pub const NativeGraph = struct {
         self.out_direct_patch_ids.deinit(self.allocator);
         self.ext_write_bufs.deinit(self.allocator);
         self.graph.deinit();
+        _ = std.c.pthread_mutex_destroy(&self.replay_mu);
     }
 
     pub fn cmdCount(self: *const NativeGraph) usize {
@@ -3110,9 +3533,10 @@ pub const NativeGraph = struct {
         cap_arena_bytes: usize,
         const_arena_bytes: usize,
     ) ext.Error!void {
-        if (self.cap_state != null or self.finalized) return ext.Error.UnsupportedOperation;
+        if (self.cap_state != null or self.finalized or tls_session != null) return ext.Error.UnsupportedOperation;
         const rt = try getRuntime();
         self.rt = rt;
+        self.rt_gen = rt.gen;
         self.graph.clear();
         self.in_count = 0;
         self.direct_out_count = 0;
@@ -3127,14 +3551,12 @@ pub const NativeGraph = struct {
         self.out_patch_ids.clearRetainingCapacity();
         self.out_direct_patch_ids.clearRetainingCapacity();
         self.ext_write_bufs.clearRetainingCapacity();
+        self.mutable_retained_bufs.clearRetainingCapacity();
+        self.has_managed_retained = false;
+        self.ext_write_has_managed = false;
         self.releaseRetainedBoxes(0);
 
-        if (self.const_arena) |*old_ca| {
-            rt.ctx.evictBufferResident(old_ca.buf.raw);
-            rt.ctx.commitResidency();
-            old_ca.deinit();
-            self.const_arena = null;
-        }
+        self.releaseGraphArenas();
 
         var const_ar = try rt.ctx.createArena(const_arena_bytes);
         errdefer const_ar.deinit();
@@ -3144,10 +3566,12 @@ pub const NativeGraph = struct {
         cs.* = .{
             .cap_arena = try rt.ctx.createArena(cap_arena_bytes),
             .rec_enc = .{ .vt = rt.ctx.dev.vt, .raw = null },
+            .owner_thread = std.Thread.getCurrentId(),
         };
         cs.rec_enc.attachRecorder(&self.graph);
 
         rt.ctx.makeBufferResident(const_ar.buf.raw);
+        noteAllocBytes(const_ar.buf.len);
         self.const_arena = const_ar;
 
         const const_ar_ptr: *ext.Arena = if (self.const_arena) |*ca_ref| ca_ref else unreachable;
@@ -3161,6 +3585,7 @@ pub const NativeGraph = struct {
             .non_recordable = false,
             .capture_allocs = &cs.allocs,
             .capture_retained = &cs.retained,
+            .capture_retained_set = &cs.retained_set,
             .capture_allocator = self.allocator,
         };
         cs.prev_session = beginSession(&cs.session);
@@ -3174,12 +3599,29 @@ pub const NativeGraph = struct {
         const cs = self.cap_state orelse return ext.Error.UnsupportedOperation;
         const src = boxFromArr(template) orelse return ext.Error.InvalidShape;
         if (src.storage == .empty) return ext.Error.InvalidShape;
+        if (src.tensor.patch_id != null) return ext.Error.InvalidShape;
+        if (src.tensor.mtl_buf) |mb| {
+            if (mb == cs.cap_arena.buf.raw) return ext.Error.InvalidShape;
+            if (self.const_arena) |ca| {
+                if (mb == ca.buf.raw) return ext.Error.InvalidShape;
+            }
+        }
         const pid: u16 = std.math.cast(u16, self.in_count) orelse return ext.Error.BufferSlotOverflow;
+
+        const dt_align: u8 = @intCast(@max(src.tensor.dtype.byteSize(), 1));
+        const req_align: u8 = if ((src.tensor.byte_offset & 15) == 0)
+            16
+        else if ((src.tensor.byte_offset & 7) == 0)
+            @max(@as(u8, 8), dt_align)
+        else
+            dt_align;
 
         cs.in_bufs.append(self.allocator, src.tensor.mtl_buf) catch return ext.Error.OutOfMemory;
         self.in_specs.append(self.allocator, .{
             .dtype = src.tensor.dtype,
             .ndim = src.tensor.ndim,
+            .req_align = req_align,
+            .had_mtl_buf = (src.tensor.mtl_buf != null),
             .shape = src.tensor.shape,
             .strides = src.tensor.strides,
         }) catch {
@@ -3205,9 +3647,12 @@ pub const NativeGraph = struct {
     pub fn abortCapture(self: *NativeGraph) void {
         const cs = self.cap_state orelse return;
         self.cap_state = null;
-        endSession(cs.prev_session);
+        if (std.Thread.getCurrentId() == cs.owner_thread) {
+            endSessionChecked(&cs.session, cs.prev_session);
+        }
         for (cs.retained.items) |rb| rb.release();
         cs.retained.deinit(self.allocator);
+        cs.retained_set.deinit(self.allocator);
         cs.in_bufs.deinit(self.allocator);
         cs.allocs.deinit(self.allocator);
         cs.cap_arena.deinit();
@@ -3224,14 +3669,7 @@ pub const NativeGraph = struct {
         self.has_managed_retained = false;
         self.ext_write_has_managed = false;
         self.retained_is_write.clearRetainingCapacity();
-        if (self.const_arena) |*ca| {
-            if (self.rt) |rt| {
-                rt.ctx.evictBufferResident(ca.buf.raw);
-                rt.ctx.commitResidency();
-            }
-            ca.deinit();
-            self.const_arena = null;
-        }
+        self.releaseGraphArenas();
     }
 
     /// Finalize record-only capture: runs `scheduleConcurrentGraphWithPatchBufs()` +
@@ -3240,11 +3678,13 @@ pub const NativeGraph = struct {
     /// non-recordable so callers cleanly fall back to `NativeDirectSession`.
     pub fn finalizeCapture(self: *NativeGraph, outputs: []const mlx_array) ext.Error!void {
         const cs = self.cap_state orelse return ext.Error.UnsupportedOperation;
+        if (std.Thread.getCurrentId() != cs.owner_thread) return ext.Error.UnsupportedOperation;
         self.cap_state = null;
-        endSession(cs.prev_session);
+        endSessionChecked(&cs.session, cs.prev_session);
         defer {
             for (cs.retained.items) |rb| rb.release();
             cs.retained.deinit(self.allocator);
+            cs.retained_set.deinit(self.allocator);
             cs.in_bufs.deinit(self.allocator);
             cs.allocs.deinit(self.allocator);
             cs.cap_arena.deinit();
@@ -3267,30 +3707,45 @@ pub const NativeGraph = struct {
             self.in_cap_ext_buf.clearRetainingCapacity();
             self.in_specs.clearRetainingCapacity();
             self.releaseRetainedBoxes(0);
-            if (self.const_arena) |*ca| {
-                if (self.rt) |rt| {
-                    rt.ctx.evictBufferResident(ca.buf.raw);
-                    rt.ctx.commitResidency();
-                }
-                ca.deinit();
-                self.const_arena = null;
-            }
+            self.releaseGraphArenas();
         }
 
         if (cs.session.non_recordable or self.graph.cmdCount() == 0) {
+            if (std.c.getenv("QUICKSILVER_GRAPH_DEBUG") != null) {
+                std.debug.print("[qs-graph-dbg] finalize fail: non_recordable={} cmds={d}\n", .{ cs.session.non_recordable, self.graph.cmdCount() });
+            }
             return ext.Error.UnsupportedOperation;
         }
 
-        const rt = self.rt orelse return ext.Error.UnsupportedOperation;
+        const rt = self.liveRuntime() orelse return ext.Error.UnsupportedOperation;
         const cap_raw = cs.cap_arena.buf.raw;
+        const const_raw_opt: ?*anyopaque = if (self.const_arena) |ca| ca.buf.raw else null;
+        if (const_raw_opt) |cr| {
+            for (self.graph.bindings.items, 0..) |b, bi| {
+                if (b.kind == .buffer and b.is_write and b.mtl_buf == cr) {
+                    if (std.c.getenv("QUICKSILVER_GRAPH_DEBUG") != null) {
+                        std.debug.print("[qs-graph-dbg] finalize fail: const_arena written at binding {d} slot={d}\n", .{ bi, b.slot });
+                    }
+                    return ext.Error.UnsupportedOperation;
+                }
+            }
+        }
 
         self.out_specs.ensureTotalCapacity(self.allocator, outputs.len) catch return ext.Error.OutOfMemory;
         self.out_patch_ids.ensureTotalCapacity(self.allocator, outputs.len) catch return ext.Error.OutOfMemory;
         for (outputs) |out_arr| {
             const ob = boxFromArr(out_arr) orelse return ext.Error.InvalidShape;
             if (ob.storage == .empty) return ext.Error.InvalidShape;
+            if (ob.tensor.patch_id) |pid| {
+                if (pid >= self.in_count) return ext.Error.InvalidShape;
+            } else if (ob.tensor.mtl_buf != cap_raw) {
+                recordCapturedExternalBoxes(&cs.session, &.{ob}, 0);
+            }
             self.out_specs.appendAssumeCapacity(ob.tensor);
             self.out_patch_ids.appendAssumeCapacity(ob.tensor.patch_id);
+        }
+        if (cs.session.non_recordable) {
+            return ext.Error.UnsupportedOperation;
         }
 
         var sched = try self.graph.scheduleConcurrentGraphWithPatchBufs(
@@ -3419,6 +3874,7 @@ pub const NativeGraph = struct {
             const exec_ar = try rt.ctx.createArena(compacted_hw);
             rt.ctx.makeBufferResident(exec_ar.buf.raw);
             rt.ctx.commitResidency();
+            noteAllocBytes(exec_ar.buf.len);
             const real_raw = exec_ar.buf.raw;
             const real_ptr = exec_ar.buf.ptr;
             for (self.graph.bindings.items) |*b| {
@@ -3562,6 +4018,10 @@ pub const NativeGraph = struct {
                 const spec = self.in_specs.items[i];
                 if (b.tensor.dtype != spec.dtype) return ext.Error.InvalidShape;
                 if (b.tensor.ndim != spec.ndim) return ext.Error.InvalidShape;
+                if (spec.had_mtl_buf and b.tensor.mtl_buf == null) return ext.Error.InvalidShape;
+                if (spec.req_align > 1 and (b.tensor.byte_offset & (@as(usize, spec.req_align) - 1)) != 0) {
+                    return ext.Error.InvalidShape;
+                }
                 for (0..spec.ndim) |d| {
                     if (b.tensor.shape[d] != spec.shape[d]) return ext.Error.InvalidShape;
                     if (spec.shape[d] > 1 and b.tensor.strides[d] != spec.strides[d]) {
@@ -3578,27 +4038,45 @@ pub const NativeGraph = struct {
     fn hasUnmodeledReplayAlias(self: *const NativeGraph, pts: []const ext.Tensor) bool {
         const n_in = self.in_count;
         if (n_in == 0) return false;
+        const exec_raw_opt: ?*anyopaque = if (self.exec_arena) |ea| ea.buf.raw else null;
+        const const_raw_opt: ?*anyopaque = if (self.const_arena) |ca| ca.buf.raw else null;
+        const dbg = (std.c.getenv("QUICKSILVER_GRAPH_DEBUG") != null);
         for (0..n_in) |i| {
             const bi = pts[i].mtl_buf orelse continue;
             const wi = self.input_is_write.items[i];
+            if (exec_raw_opt) |er| {
+                if (bi == er) {
+                    if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}] == exec_arena\n", .{i});
+                    return true;
+                }
+            }
+            if (const_raw_opt) |cr| {
+                if (bi == cr and wi) {
+                    if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}] == const_arena (wi=true)\n", .{i});
+                    return true;
+                }
+            }
             for (i + 1..n_in) |j| {
                 const bj = pts[j].mtl_buf orelse continue;
                 if (bi == bj and (wi or self.input_is_write.items[j]) and
                     self.in_alias_id.items[i] != self.in_alias_id.items[j])
                 {
+                    if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}](w={}) == in[{d}](w={})\n", .{ i, wi, j, self.input_is_write.items[j] });
                     return true;
                 }
             }
             const cap_ext = if (i < self.in_cap_ext_buf.items.len) self.in_cap_ext_buf.items[i] else null;
-            for (self.ext_write_bufs.items) |eb| {
+            for (self.ext_write_bufs.items, 0..) |eb, ei| {
                 if (bi == eb and cap_ext != bi) {
+                    if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}] == ext_write[{d}]\n", .{ i, ei });
                     return true;
                 }
             }
             if (wi) {
-                for (self.retained_boxes.items) |rb| {
+                for (self.retained_boxes.items, 0..) |rb, ri| {
                     const rb_buf = rb.tensor.mtl_buf orelse continue;
                     if (bi == rb_buf and cap_ext != bi) {
+                        if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}](w=true) == retained[{d}]\n", .{ i, ri });
                         return true;
                     }
                 }
@@ -3612,6 +4090,7 @@ pub const NativeGraph = struct {
         enc: *ext.Encoder,
         dynamic_inputs: []const mlx_array,
     ) ext.Error!void {
+        if (self.liveRuntime() == null) return ext.Error.UnsupportedOperation;
         if (self.direct_out_count > 0) return ext.Error.UnsupportedOperation;
         var stack_pts: [128]ext.Tensor = undefined;
         var heap_pts: ?[]ext.Tensor = null;
@@ -3642,11 +4121,13 @@ pub const NativeGraph = struct {
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
     ) ext.Error!u64 {
+        _ = std.c.pthread_mutex_lock(&self.replay_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.replay_mu);
         if (!self.finalized) return ext.Error.UnsupportedOperation;
         if (tls_session != null) return ext.Error.UnsupportedOperation;
         const n_outs = self.out_specs.items.len;
         if (out_arrays.len != n_outs) return ext.Error.InvalidShape;
-        const rt = self.rt orelse return ext.Error.UnsupportedOperation;
+        const rt = self.liveRuntime() orelse return ext.Error.UnsupportedOperation;
 
         var stack_pts: [128]ext.Tensor = undefined;
         var heap_pts: ?[]ext.Tensor = null;
@@ -3657,6 +4138,7 @@ pub const NativeGraph = struct {
         const resolved = try self.resolvePatchTensors(dynamic_inputs, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
         const pts = resolved.pts;
         const in_boxes = resolved.in_boxes;
+        for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
         if (self.enable_concurrent and self.hasUnmodeledReplayAlias(pts)) {
             return ext.Error.UnsupportedOperation;
         }
@@ -3811,7 +4293,14 @@ pub const NativeGraph = struct {
             else
                 .scheduled;
 
+            _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
+            rt.streams[0].cb_has_graph_replay = true;
             const before = enc.dispatch_count;
+            var accounted = false;
+            defer if (!accounted) {
+                const added_part = enc.dispatch_count -| before;
+                if (added_part > 0) rt.streams[0].pending_dispatches += added_part;
+            };
             self.graph.replayWithMode(enc, pts, barrier_mode) catch |e| {
                 if (bt_enabled) {
                     enc.memoryBarrierBuffers();
@@ -3859,27 +4348,27 @@ pub const NativeGraph = struct {
                 self.has_managed_retained,
                 self.ext_write_has_managed,
             );
-            _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
 
             const added = enc.dispatch_count -| before;
             rt.streams[0].pending_dispatches += @max(added, 1);
-            rt.streams[0].cb_has_graph_replay = true;
+            accounted = true;
             const limit = rt.streams[0].currentCbLimit();
             if (rt.streams[0].pending_dispatches >= limit) {
                 try rt.streams[0].flushAsyncLocked();
             }
         }
 
-        // Assign results outside `rt.stream.mu` so releasing any previous `out_arrays[i]` box
-        // can never deadlock if it is a `.managed_payload` that calls `waitForEpoch`.
+        // Build all pass-through view boxes BEFORE mutating `out_arrays` so overlapping
+        // `out_arrays` / `dynamic_inputs` never UAF `in_boxes[pid]` and OOM never leaves
+        // partially overwritten outputs (`defer` releases every box in `fresh_outs` on error).
         for (self.out_specs.items, 0..) |os, i| {
             if (self.out_patch_ids.items[i]) |pid| {
                 const in_box = in_boxes[pid];
                 var t = os;
                 t.mtl_buf = in_box.tensor.mtl_buf;
-                t.byte_offset = in_box.tensor.byte_offset + os.patch_rel_offset;
+                t.byte_offset = std.math.add(usize, in_box.tensor.byte_offset, os.patch_rel_offset) catch return ext.Error.InvalidShape;
                 t.host_ptr = if (in_box.tensor.host_ptr) |hp| hp + os.patch_rel_offset else null;
-                t.inline_ptr = in_box.tensor.inline_ptr;
+                t.inline_ptr = if (in_box.tensor.inline_ptr) |ip| @ptrCast(@as([*]const u8, @ptrCast(ip)) + os.patch_rel_offset) else null;
                 t.patch_id = null;
                 t.patch_rel_offset = 0;
                 const view = try makeViewBox(in_box, t);
@@ -3888,12 +4377,15 @@ pub const NativeGraph = struct {
                 } else {
                     view.markUsed(ep);
                 }
-                assignResult(&out_arrays[i], view);
-            } else {
-                const fb = fresh_outs[i].?;
-                fresh_outs[i] = null;
-                assignResult(&out_arrays[i], fb);
+                fresh_outs[i] = view;
             }
+        }
+        // Assign results outside `rt.stream.mu` so releasing any previous `out_arrays[i]` box
+        // can never deadlock if it is a `.managed_payload` that calls `waitForEpoch`.
+        for (0..n_outs) |i| {
+            const out_box = fresh_outs[i].?;
+            fresh_outs[i] = null;
+            assignResult(&out_arrays[i], out_box);
         }
         return ep;
     }
@@ -3906,7 +4398,7 @@ pub const NativeGraph = struct {
         out_arrays: []mlx_array,
     ) ext.Error!u64 {
         const ep = try self.replayIntoOpenStream(dynamic_inputs, out_arrays);
-        if (self.rt) |rt| {
+        if (self.liveRuntime()) |rt| {
             try rt.streams[0].flushAsyncIfEpoch(ep);
         }
         return ep;
@@ -3918,14 +4410,15 @@ pub const NativeGraph = struct {
         out_arrays: []mlx_array,
         comptime wait: bool,
     ) ext.Error!(if (wait) ext.GpuTiming else u64) {
+        _ = std.c.pthread_mutex_lock(&self.replay_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.replay_mu);
         if (!self.finalized) return ext.Error.UnsupportedOperation;
         // Reject standalone CB submission while a NativeDirectSession owns an open CB
         // so graph work can never overtake unsubmitted session dispatches.
         if (tls_session != null) return ext.Error.UnsupportedOperation;
         const n_outs = self.out_specs.items.len;
         if (out_arrays.len != n_outs) return ext.Error.InvalidShape;
-        const rt = self.rt orelse return ext.Error.UnsupportedOperation;
-        try rt.syncSecondaryStreams();
+        const rt = self.liveRuntime() orelse return ext.Error.UnsupportedOperation;
         try rt.streams[0].flushAsync();
 
         var stack_pts: [128]ext.Tensor = undefined;
@@ -3937,6 +4430,7 @@ pub const NativeGraph = struct {
         const resolved = try self.resolvePatchTensors(dynamic_inputs, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
         const pts = resolved.pts;
         const in_boxes = resolved.in_boxes;
+        for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
         if (self.enable_concurrent and self.hasUnmodeledReplayAlias(pts)) {
             return ext.Error.UnsupportedOperation;
         }
@@ -3980,11 +4474,55 @@ pub const NativeGraph = struct {
             }
         }
 
+        // Collect & flush cross-stream waits for dynamic inputs, retained boxes, and reused output slabs.
+        var waits: EpochVec = ZERO_EPOCHS;
+        if (rt.any_secondary_active.load(.acquire)) {
+            for (in_boxes, 0..) |ib, i| {
+                const rb = ib.rootBox();
+                inline for (1..MAX_GPU_STREAMS) |k| {
+                    const dep = if (self.input_is_write.items[i])
+                        rb.use_epochs[k].load(.acquire)
+                    else
+                        rb.write_epochs[k].load(.acquire);
+                    if (dep > waits[k]) waits[k] = dep;
+                }
+            }
+            for (self.retained_boxes.items, 0..) |rb, i| {
+                const is_w = i < self.retained_is_write.items.len and self.retained_is_write.items[i];
+                inline for (1..MAX_GPU_STREAMS) |k| {
+                    const dep = if (is_w) rb.use_epochs[k].load(.acquire) else rb.write_epochs[k].load(.acquire);
+                    if (dep > waits[k]) waits[k] = dep;
+                }
+            }
+            for (fresh_outs) |opt_fb| {
+                if (opt_fb) |fb| {
+                    inline for (1..MAX_GPU_STREAMS) |k| {
+                        const dep = fb.use_epochs[k].load(.acquire);
+                        if (dep > waits[k]) waits[k] = dep;
+                    }
+                }
+            }
+            inline for (1..MAX_GPU_STREAMS) |k| {
+                if (waits[k] > 0) {
+                    if (!rt.stream_ready[k].load(.acquire) or rt.streams[k].isEpochCompleted(waits[k])) {
+                        waits[k] = 0;
+                    } else {
+                        try rt.streams[k].flushAsyncIfEpoch(waits[k]);
+                        if (rt.streams[k].isEpochCompleted(waits[k])) waits[k] = 0;
+                    }
+                }
+            }
+        }
+
         const use_concurrent = self.enable_concurrent and isConcurrentEncoderEnabled();
         const untracked_active = (rt.streams[0].fence != null);
-        const ep = rt.streams[0].nextEpoch();
         var cb = try rt.ctx.beginCommandBuffer(isUnretainedCbEnabled());
         errdefer cb.release();
+        inline for (1..MAX_GPU_STREAMS) |k| {
+            if (waits[k] > 0) {
+                try cb.waitSharedEvent(rt.streams[k].event, waits[k]);
+            }
+        }
         var enc = if (use_concurrent)
             try cb.beginComputeConcurrent()
         else
@@ -4020,43 +4558,85 @@ pub const NativeGraph = struct {
         enc.end();
 
         // Ensure first-touch dynamic inputs are registered in MTLResidencySet BEFORE
-        // submitExternal* calls commitResidency() and commits the command buffer.
+        // commitResidency() and committing the command buffer.
         for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
 
-        const submit_res = if (wait)
-            try rt.streams[0].submitExternalAndWait(&cb, ep)
-        else blk: {
-            try rt.streams[0].submitExternalAsync(&cb, ep);
-            break :blk ep;
-        };
+        // Serialize Stream-0 epoch allocation, box stamping, event signal, and commitAsync under
+        // `rt.streams[0].mu` so epochs are strictly monotonic with GPU commit order and all box
+        // epochs are visible BEFORE `commitAsync` launches the CB.
+        var ep: u64 = 0;
+        var wait_cb: ext.CommandBuffer = undefined;
+        {
+            _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+            defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+            try rt.streams[0].flushAsyncLocked();
+            ep = rt.streams[0].nextEpoch();
+            for (in_boxes, 0..) |ib, i| {
+                if (self.input_is_write.items[i]) {
+                    ib.markWrittenOn(0, ep);
+                } else {
+                    ib.markUsedOn(0, ep);
+                }
+            }
+            for (self.retained_boxes.items, 0..) |rb, i| {
+                if (i < self.retained_is_write.items.len and self.retained_is_write.items[i]) {
+                    rb.markWrittenOn(0, ep);
+                } else {
+                    rb.markUsedOn(0, ep);
+                }
+            }
+            for (fresh_outs) |opt_fb| {
+                if (opt_fb) |fb| fb.markWrittenOn(0, ep);
+            }
+            _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
 
-        for (in_boxes, 0..) |ib, i| {
-            if (self.input_is_write.items[i]) {
-                ib.markWritten(ep);
+            if (wait) {
+                try cb.signalSharedEvent(rt.streams[0].event, ep);
+                if (rt.streams[0].is_metal) {
+                    if (rt.streams[0].residency_queue_raw) |rq| {
+                        root.backend.metal.commitResidency(rq);
+                    }
+                }
+                try cb.commitAsync();
+                _ = rt.streams[0].submitted_epoch.fetchMax(ep, .release);
+                if (rt.streams[0].fence != null) {
+                    rt.streams[0].has_prev_fence = true;
+                }
+                wait_cb = cb;
+                cb.raw = null;
             } else {
-                ib.markUsed(ep);
+                try rt.streams[0].commitAndTrackLocked(&cb, ep);
             }
         }
-        for (self.retained_boxes.items, 0..) |rb, i| {
-            if (i < self.retained_is_write.items.len and self.retained_is_write.items[i]) {
-                rb.markWritten(ep);
-            } else {
-                rb.markUsed(ep);
-            }
-        }
-        for (fresh_outs) |opt_fb| {
-            if (opt_fb) |fb| fb.markWritten(ep);
-        }
-        _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
 
+        const submit_res = if (wait) blk_wait: {
+            const timing = wait_cb.wait() catch |e| {
+                rt.streams[0].advanceCompletedEpoch(ep);
+                _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+                defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+                rt.streams[0].prefill_early_kicked = false;
+                rt.streams[0].reapCompletedSlotsLocked(ep);
+                if (ep > rt.streams[0].reaped_epoch) rt.streams[0].reaped_epoch = ep;
+                return e;
+            };
+            rt.streams[0].advanceCompletedEpoch(ep);
+            _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+            defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+            rt.streams[0].prefill_early_kicked = false;
+            rt.streams[0].reapCompletedSlotsLocked(ep);
+            if (ep > rt.streams[0].reaped_epoch) rt.streams[0].reaped_epoch = ep;
+            break :blk_wait timing;
+        } else ep;
+
+        // Build all pass-through view boxes BEFORE mutating `out_arrays`.
         for (self.out_specs.items, 0..) |os, i| {
             if (self.out_patch_ids.items[i]) |pid| {
                 const in_box = in_boxes[pid];
                 var t = os;
                 t.mtl_buf = in_box.tensor.mtl_buf;
-                t.byte_offset = in_box.tensor.byte_offset + os.patch_rel_offset;
+                t.byte_offset = std.math.add(usize, in_box.tensor.byte_offset, os.patch_rel_offset) catch return ext.Error.InvalidShape;
                 t.host_ptr = if (in_box.tensor.host_ptr) |hp| hp + os.patch_rel_offset else null;
-                t.inline_ptr = in_box.tensor.inline_ptr;
+                t.inline_ptr = if (in_box.tensor.inline_ptr) |ip| @ptrCast(@as([*]const u8, @ptrCast(ip)) + os.patch_rel_offset) else null;
                 t.patch_id = null;
                 t.patch_rel_offset = 0;
                 const view = try makeViewBox(in_box, t);
@@ -4065,12 +4645,13 @@ pub const NativeGraph = struct {
                 } else {
                     view.markUsed(ep);
                 }
-                assignResult(&out_arrays[i], view);
-            } else {
-                const fb = fresh_outs[i].?;
-                fresh_outs[i] = null;
-                assignResult(&out_arrays[i], fb);
+                fresh_outs[i] = view;
             }
+        }
+        for (0..n_outs) |i| {
+            const out_box = fresh_outs[i].?;
+            fresh_outs[i] = null;
+            assignResult(&out_arrays[i], out_box);
         }
         return submit_res;
     }
@@ -4102,7 +4683,7 @@ fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u
         .msl_source = ELEM_OPS_MSL,
         .math_mode = .precise,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 // ── Device, DeviceInfo, Stream, Memory & Cache API ───────────────────────────
@@ -4184,9 +4765,9 @@ pub fn mlx_device_info_free(info: mlx_device_info) callconv(.c) c_int {
 
 pub fn mlx_device_info_get(info: *mlx_device_info, dev: mlx_device) callconv(.c) c_int {
     _ = dev;
+    const ctx = getContext() catch return -1;
     if (info.ctx == null) info.* = mlx_device_info_new();
     const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return -1));
-    const ctx = getContext() catch return -1;
     var tmp_arch: [128]u8 = @splat(0);
     const arch = ctx.deviceArchName(&tmp_arch);
     const alen = @min(arch.len, b.arch_buf.len - 1);
@@ -4322,7 +4903,7 @@ pub fn maxRecommendedWorkingSet() usize {
 /// ONLY if at least one array in `vec` was written in that stream's currently open CB.
 pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
-    const rt = g_rt orelse return 0;
+    const rt = g_rt.load(.acquire) orelse return 0;
     const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
     var max_we: EpochVec = ZERO_EPOCHS;
     var any: bool = false;
@@ -4351,7 +4932,7 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
 /// concurrent `attn`/`gdn` encoding, and preserving `draft_overlap.dispatch` CB boundaries).
 pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
-    const rt = g_rt orelse return 0;
+    const rt = g_rt.load(.acquire) orelse return 0;
     const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
     var max_we: EpochVec = ZERO_EPOCHS;
     var any: bool = false;
@@ -4377,7 +4958,7 @@ pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
 
 pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
-    const rt = g_rt orelse return 0;
+    const rt = g_rt.load(.acquire) orelse return 0;
     const box = boxFromArr(arr) orelse return 0;
     if (box.storage == .empty) return 0;
     const wes = box.rootBox().snapshotWriteEpochs();
@@ -4396,8 +4977,37 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
 /// GPU synchronization: flushes open CB and waits for committed CBs on the target stream
 /// (or all active GPU streams when `s.ctx == null`).
 pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
-    if (tls_session != null) return 0;
-    if (g_rt) |rt| {
+    if (tls_session) |sess| {
+        if (sess.record_only) {
+            sess.non_recordable = true;
+            return 0;
+        }
+        if (sess.direct_session) |ds| {
+            ds.flushAndWaitInSession() catch |e| {
+                recordError(@errorName(e));
+                return -1;
+            };
+        }
+        if (g_rt.load(.acquire)) |rt| {
+            if (s.ctx == null) {
+                rt.syncSecondaryStreams() catch |e| {
+                    recordError(@errorName(e));
+                    return -1;
+                };
+            } else {
+                const sid = streamIdFromMlxStream(s);
+                if (sid > 0 and rt.stream_ready[sid].load(.acquire)) {
+                    rt.streams[sid].sync() catch |e| {
+                        recordError(@errorName(e));
+                        return -1;
+                    };
+                }
+            }
+            rt.reapDeferredFrees(false);
+        }
+        return 0;
+    }
+    if (g_rt.load(.acquire)) |rt| {
         if (s.ctx == null) {
             rt.syncAllStreams() catch |e| {
                 recordError(@errorName(e));
@@ -4412,33 +5022,50 @@ pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
                 };
             }
         }
+        rt.reapDeferredFrees(false);
     }
     return 0;
 }
 
 pub fn mlx_clear_cache() callconv(.c) c_int {
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
+        rt.reapDeferredFrees(false);
         rt.pool.clearCache();
     }
     return 0;
 }
 
 pub fn mlx_set_cache_limit(res: *usize, limit: usize) callconv(.c) c_int {
-    if (g_rt) |rt| {
+    const prev_pend = g_pending_cache_limit.swap(limit, .acq_rel);
+    if (g_rt.load(.acquire)) |rt| {
         res.* = rt.pool.setCacheLimit(limit);
     } else {
-        res.* = root.pool.DEFAULT_MAX_POOL_BYTES;
+        res.* = if (prev_pend != std.math.maxInt(usize)) prev_pend else root.pool.DEFAULT_MAX_POOL_BYTES;
     }
     return 0;
 }
 
 pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
-    res.* = limit;
+    const prev_pend = g_pending_memory_limit.swap(limit, .acq_rel);
+    if (g_rt.load(.acquire)) |rt| {
+        res.* = rt.pool.setMemoryLimit(limit);
+    } else {
+        res.* = prev_pend;
+    }
     return 0;
 }
 
 pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
-    res.* = limit;
+    const rt = getRuntime() catch |e| {
+        recordError(@errorName(e));
+        res.* = 0;
+        return -1;
+    };
+    const prev = rt.ctx.setWiredLimit(@intCast(limit)) catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+    res.* = @intCast(prev);
     return 0;
 }
 
@@ -4448,7 +5075,7 @@ pub fn mlx_get_active_memory(res: *usize) callconv(.c) c_int {
 }
 
 pub fn mlx_get_cache_memory(res: *usize) callconv(.c) c_int {
-    res.* = if (g_rt) |rt| rt.pool.pooledBytes() else 0;
+    res.* = if (g_rt.load(.acquire)) |rt| rt.pool.pooledBytes() else 0;
     return 0;
 }
 
@@ -4470,6 +5097,49 @@ pub fn prewarmPool(budget_bytes: usize) usize {
     if (budget_bytes == 0) return 0;
     const rt = getRuntime() catch return 0;
     return rt.pool.warmBufferPool(budget_bytes);
+}
+
+/// Arm or disarm Quicksilver's dedicated wide-buffer reserve (`PF_KEEP_WIDE` /
+/// `mlx_metal_wide_reserve` semantics). Reserve bytes count as active memory from arming until
+/// disarm, survive `mlx_clear_cache` and `mlx_set_cache_limit(0)`, and serve `>= min_bytes`
+/// allocations from the smallest idle resident buffer.
+pub fn qsWideReserve(min_bytes: usize, sizes: ?[*]const usize, n: usize) callconv(.c) c_int {
+    if (min_bytes == 0 or sizes == null or n == 0) {
+        if (g_rt.load(.acquire)) |rt| {
+            const res = rt.pool.wideReserveSet(0, &.{});
+            if (res.freed_bytes > 0) noteFreeBytes(res.freed_bytes);
+        }
+        return 0;
+    }
+    const rt = getRuntime() catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+    const res = rt.pool.wideReserveSet(min_bytes, sizes.?[0..n]);
+    if (res.freed_bytes > 0) noteFreeBytes(res.freed_bytes);
+    if (res.armed_bytes > 0) noteAllocBytes(res.armed_bytes);
+    return res.rc;
+}
+
+/// Read Quicksilver's wide-buffer reserve counters (`mlx_metal_wide_reserve_stats` layout):
+/// `[floor, buffers, bytes, idle, hits, misses, missed_bytes]`.
+pub fn qsWideReserveStats(out: [*]usize, n: usize) callconv(.c) void {
+    const rt = g_rt.load(.acquire) orelse {
+        for (0..n) |i| out[i] = 0;
+        return;
+    };
+    const st = rt.pool.wideReserveStats();
+    const vals = [_]usize{ st.floor, st.buffers, st.bytes, st.idle, st.hits, st.misses, st.missed_bytes };
+    for (0..n) |i| {
+        out[i] = if (i < vals.len) vals[i] else 0;
+    }
+}
+
+/// Test-only planted control (`mlx_metal_wide_reserve_plant`): when `alias != 0`, every reserve
+/// hit shares one buffer so live arrays alias.
+pub fn qsWideReservePlant(alias: c_int) callconv(.c) void {
+    const rt = getRuntime() catch return;
+    rt.pool.wideReservePlant(alias != 0);
 }
 
 /// Pre-allocate, page-fault, and register residency for custom `WarmSpec` slab classes in
@@ -4509,7 +5179,7 @@ pub fn makeArrayResident(arr: mlx_array) void {
 /// model load ensures the periodic residency refresh timer keeps all loaded weights, aligned
 /// weight slabs, and prewarmed pool slabs wired across idle/cool gaps before Request #1.
 pub fn commitResidency() void {
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         rt.ctx.commitResidency();
     }
 }
@@ -4528,7 +5198,7 @@ pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     const clamped: u32 = if (max_dispatches == 0) 0 else std.math.clamp(max_dispatches, 1, 8192);
     const prev_ovr = g_cb_dispatch_override.swap(clamped, .acq_rel);
     const next_eff: u32 = if (clamped == 0) resolveCbDispatchThreshold() else clamped;
-    const rt = g_rt orelse return if (prev_ovr != 0) prev_ovr else resolveCbDispatchThreshold();
+    const rt = g_rt.load(.acquire) orelse return if (prev_ovr != 0) prev_ovr else resolveCbDispatchThreshold();
     const st = &rt.streams[0];
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
@@ -4747,7 +5417,8 @@ pub fn mlx_array_new_data_managed_payload(
     const rt = getRuntime() catch return .{ .ctx = null };
     const ctx = &rt.ctx;
     var t = ext.Tensor.initContiguous(null, 0, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
-    const bounds = ext.WrapCache.computePageBounds(@intFromPtr(dp), t.nbytes());
+    const nb = t.nbytes();
+    const bounds = ext.WrapCache.computePageBoundsChecked(@intFromPtr(dp), nb) catch return .{ .ctx = null };
     const raw = ctx.dev.vt.bufferWrapHostNoCopy(ctx.dev.raw, @ptrFromInt(bounds.base), bounds.len) catch return .{ .ctx = null };
     t.mtl_buf = raw;
     t.byte_offset = bounds.off;
@@ -4758,7 +5429,141 @@ pub fn mlx_array_new_data_managed_payload(
     };
     box.* = .{
         .tensor = t,
-        .storage = .{ .managed_payload = .{ .payload = payload, .dtor = dtor, .wrapped_raw = raw, .vt = ctx.dev.vt, .rt = rt } },
+        .storage = .{ .managed_payload = .{
+            .payload = payload,
+            .dtor = dtor,
+            .wrapped_raw = raw,
+            .vt = ctx.dev.vt,
+            .rt = rt,
+            .tracked_bytes = nb,
+        } },
+    };
+    if (nb > 0) noteAllocBytes(nb);
+    box.syncStridesU();
+    return arrFromBox(box);
+}
+
+/// Wraps a whole page-aligned host mapping (`mmap` shard) into one Metal `MTLBuffer`
+/// (avoiding O(N_tensors) Metal buffer objects). Follows Apple MLX `MetalAllocator::make_buffer`:
+/// does NOT wire file-backed `mmap` buffers into `MTLResidencySet`.
+pub fn qsWrapHostBuffer(base: ?*anyopaque, len: usize) ?*anyopaque {
+    const bp = base orelse return null;
+    if (len == 0) return null;
+    const rt = getRuntime() catch return null;
+    const ctx = &rt.ctx;
+    const bounds = ext.WrapCache.computePageBoundsChecked(@intFromPtr(bp), len) catch return null;
+    return ctx.dev.vt.bufferWrapHostNoCopy(ctx.dev.raw, @ptrFromInt(bounds.base), bounds.len) catch return null;
+}
+
+/// Releases a shared shard `MTLBuffer` created by `qsWrapHostBuffer`.
+/// Safe even during or after `shutdown()` / `initBackend()` because it releases directly through
+/// the Metal backend without depending on `g_rt`.
+pub fn qsReleaseHostBuffer(raw_opt: ?*anyopaque) void {
+    const raw = raw_opt orelse return;
+    if (g_rt.load(.acquire)) |rt| {
+        rt.ctx.dev.vt.bufferRelease(raw);
+    } else {
+        root.backend.metal.releaseBufferRaw(raw);
+    }
+}
+
+/// Creates a zero-copy `mlx_array` viewing `byte_offset` inside a shared shard `MTLBuffer`
+/// created by `qsWrapHostBuffer`. Individual array frees do NOT release `raw_buf` — only the
+/// caller's `dtor(payload)` releases it once the shard's refcount drops to 0.
+pub fn qsArrayFromSharedBuffer(
+    raw_buf: *anyopaque,
+    data: ?*anyopaque,
+    byte_offset: usize,
+    shape: ?[*]const c_int,
+    dim: c_int,
+    dtype: mlx_dtype,
+    payload: ?*anyopaque,
+    dtor: ?*const fn (?*anyopaque) callconv(.c) void,
+) mlx_array {
+    if (dim < 0 or dim > ext.types.MAX_DIMS) return .{ .ctx = null };
+    const dp = data orelse return .{ .ctx = null };
+    const dt = toQsDType(dtype) catch return .{ .ctx = null };
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    const nd: usize = @intCast(dim);
+    if (nd > 0) {
+        const sp = shape orelse return .{ .ctx = null };
+        for (0..nd) |i| dims[i] = @intCast(sp[i]);
+    }
+    const rt = getRuntime() catch return .{ .ctx = null };
+    const ctx = &rt.ctx;
+    var t = ext.Tensor.initContiguous(raw_buf, byte_offset, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
+    t.mtl_buf = raw_buf;
+    t.byte_offset = byte_offset;
+    const nb = t.nbytes();
+
+    const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
+    box.* = .{
+        .tensor = t,
+        .storage = .{ .managed_payload = .{
+            .payload = payload,
+            .dtor = dtor,
+            .wrapped_raw = null,
+            .vt = ctx.dev.vt,
+            .rt = rt,
+            .tracked_bytes = nb,
+        } },
+    };
+    if (nb > 0) noteAllocBytes(nb);
+    box.syncStridesU();
+    return arrFromBox(box);
+}
+
+fn adviseDontNeedInteriorPages(ptr: [*]const u8, len: usize) void {
+    const page: usize = std.heap.pageSize();
+    if (page == 0 or len < page) return;
+    const start_addr = @intFromPtr(ptr);
+    const end_addr = start_addr + len;
+    const p0 = std.mem.alignForward(usize, start_addr, page);
+    const p1 = std.mem.alignBackward(usize, end_addr, page);
+    if (p1 > p0) {
+        _ = std.c.madvise(@ptrFromInt(p0), p1 - p0, std.c.MADV.DONTNEED);
+    }
+}
+
+/// Creates a zero-MTLBuffer host-only `mmap` view backed by `dtor(payload)`.
+/// Intended for temporary weight shards (e.g. 90k routed expert tensors) stacked via
+/// `mlx_stack_axis(axis=0)`: avoids creating persistent `newBufferWithBytesNoCopy` Metal buffers
+/// that prevent macOS from reclaiming faulted `File-backed pages`, and lets `mlx_stack_axis`
+/// copy directly from `mmap` into a single 256B-aligned GPU bank + `MADV_DONTNEED`.
+pub fn qsArrayFromHostMmap(
+    data: ?*anyopaque,
+    shape: ?[*]const c_int,
+    dim: c_int,
+    dtype: mlx_dtype,
+    payload: ?*anyopaque,
+    dtor: ?*const fn (?*anyopaque) callconv(.c) void,
+) mlx_array {
+    if (dim < 0 or dim > ext.types.MAX_DIMS) return .{ .ctx = null };
+    const dp = data orelse return .{ .ctx = null };
+    const dt = toQsDType(dtype) catch return .{ .ctx = null };
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    const nd: usize = @intCast(dim);
+    if (nd > 0) {
+        const sp = shape orelse return .{ .ctx = null };
+        for (0..nd) |i| dims[i] = @intCast(sp[i]);
+    }
+    const rt = getRuntime() catch return .{ .ctx = null };
+    const ctx = &rt.ctx;
+    var t = ext.Tensor.initContiguous(null, 0, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
+    t.mtl_buf = null;
+    t.byte_offset = 0;
+
+    const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
+    box.* = .{
+        .tensor = t,
+        .storage = .{ .managed_payload = .{
+            .payload = payload,
+            .dtor = dtor,
+            .wrapped_raw = null,
+            .vt = ctx.dev.vt,
+            .rt = rt,
+            .tracked_bytes = 0,
+        } },
     };
     box.syncStridesU();
     return arrFromBox(box);
@@ -4825,7 +5630,7 @@ pub fn _mlx_array_is_available(res: *bool, arr: mlx_array) callconv(.c) c_int {
         res.* = true;
         return 0;
     }
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         var avail = true;
         inline for (0..MAX_GPU_STREAMS) |k| {
             if (wes[k] > 0) {
@@ -4854,7 +5659,7 @@ pub fn arrayStridesIfAvailable(arr: mlx_array) ?[*]const usize {
 pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
-    ensureHostReadable(box);
+    ensureHostWritable(box);
     return box.tensor.host_ptr;
 }
 
@@ -5203,6 +6008,8 @@ pub fn mlx_map_string_to_array_insert(map: mlx_map_string_to_array, key: [*:0]co
     };
     if (boxFromArr(value)) |b| b.retain();
     m.entries.put(std.heap.c_allocator, k_dup, value) catch {
+        _ = m.keys_z.pop();
+        std.heap.c_allocator.free(k_dup);
         if (boxFromArr(value)) |b| b.release();
         return -1;
     };
@@ -5850,24 +6657,28 @@ pub fn mlx_as_strided(
 ) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty or shape_num > ext.types.MAX_DIMS or strides_num != shape_num) return -1;
-    const base_box = ensureContiguousBox(src) catch return -1;
-    defer base_box.release();
-    var t = base_box.tensor;
-    const delta_bytes = offset * t.dtype.byteSize();
-    if (t.mtl_buf != null) t.byte_offset += delta_bytes;
-    if (t.patch_id != null) t.patch_rel_offset += delta_bytes;
-    if (t.host_ptr) |hp| t.host_ptr = hp + delta_bytes;
-    t.ndim = @intCast(shape_num);
-    t.shape = @splat(0);
-    t.strides = @splat(0);
+    var parsed_shape: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var parsed_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
     if (shape_num > 0) {
         const sp = shape orelse return -1;
         const stp = strides orelse return -1;
         for (0..shape_num) |i| {
-            t.shape[i] = @intCast(sp[i]);
-            t.strides[i] = stp[i];
+            if (sp[i] < 0) return -1;
+            parsed_shape[i] = std.math.cast(i32, sp[i]) orelse return -1;
+            parsed_strides[i] = stp[i];
         }
     }
+    const delta_bytes = std.math.mul(usize, offset, src.tensor.dtype.byteSize()) catch return -1;
+    const base_box = ensureContiguousBox(src) catch return -1;
+    defer base_box.release();
+    var t = base_box.tensor;
+    if (t.mtl_buf != null) t.byte_offset = std.math.add(usize, t.byte_offset, delta_bytes) catch return -1;
+    if (t.patch_id != null) t.patch_rel_offset = std.math.add(usize, t.patch_rel_offset, delta_bytes) catch return -1;
+    if (t.host_ptr) |hp| t.host_ptr = hp + delta_bytes;
+    if (t.inline_ptr) |ip| t.inline_ptr = @ptrCast(@as([*]const u8, @ptrCast(ip)) + delta_bytes);
+    t.ndim = @intCast(shape_num);
+    t.shape = parsed_shape;
+    t.strides = parsed_strides;
     const view = makeViewBox(base_box, t) catch return -1;
     assignResult(res, view);
     return 0;
@@ -6020,10 +6831,12 @@ pub fn mlx_slice(
 
     if (!is_empty) {
         if (elem_off < 0) return -1;
-        const byte_delta: usize = @as(usize, @intCast(elem_off)) * t.dtype.byteSize();
-        if (t.mtl_buf != null) t.byte_offset += byte_delta;
-        if (t.patch_id != null) t.patch_rel_offset += byte_delta;
+        const elem_off_u = std.math.cast(usize, elem_off) orelse return -1;
+        const byte_delta = std.math.mul(usize, elem_off_u, t.dtype.byteSize()) catch return -1;
+        if (t.mtl_buf != null) t.byte_offset = std.math.add(usize, t.byte_offset, byte_delta) catch return -1;
+        if (t.patch_id != null) t.patch_rel_offset = std.math.add(usize, t.patch_rel_offset, byte_delta) catch return -1;
         if (t.host_ptr) |hp| t.host_ptr = hp + byte_delta;
+        if (t.inline_ptr) |ip| t.inline_ptr = @ptrCast(@as([*]const u8, @ptrCast(ip)) + byte_delta);
     }
 
     const view = makeViewBox(src, t) catch return -1;
@@ -6648,6 +7461,97 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
 pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return -1));
     if (vec.items.items.len == 0) return -1;
+
+    // Fast CPU host-memcpy path for `axis == 0` outside graph capture when all inputs are
+    // contiguous, host-readable, same-shape, and have no pending GPU writes (e.g. stacking
+    // 256 routed experts from `qsArrayFromHostMmap` into one 3D GPU bank). Avoids GPU
+    // dispatches and immediately releases faulted `mmap` file pages via `MADV_DONTNEED`.
+    if (axis == 0 and tls_session == null) blk_fast: {
+        const first = boxFromArr(vec.items.items[0]) orelse break :blk_fast;
+        if (first.storage == .empty) break :blk_fast;
+        const nd: usize = first.tensor.ndim;
+        if (nd + 1 > ext.types.MAX_DIMS) break :blk_fast;
+        const dt = first.tensor.dtype;
+        const part_bytes = first.tensor.nbytes();
+        var any_host_mmap = false;
+        for (vec.items.items) |a| {
+            const b = boxFromArr(a) orelse break :blk_fast;
+            if (b.storage == .empty or b.tensor.dtype != dt or b.tensor.ndim != nd) break :blk_fast;
+            if (!b.tensor.isRowContiguous() or b.tensor.host_ptr == null) break :blk_fast;
+            if (b.rootBox().hasAnyWriteEpoch()) break :blk_fast;
+            for (0..nd) |d| {
+                if (b.tensor.shape[d] != first.tensor.shape[d]) break :blk_fast;
+            }
+            if (b.rootBox().storage == .managed_payload and b.tensor.mtl_buf == null) {
+                any_host_mmap = true;
+            }
+        }
+        const total_bytes = std.math.mul(usize, vec.items.items.len, part_bytes) catch break :blk_fast;
+        if (!any_host_mmap and total_bytes < 16 * 1024 * 1024) break :blk_fast;
+
+        var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        out_dims[0] = std.math.cast(i32, vec.items.items.len) orelse return -1;
+        for (0..nd) |d| out_dims[d + 1] = first.tensor.shape[d];
+
+        // Use exact-sized `.owned_buf` for large host-mmap weight banks (>= 1 MiB) and >= 64 MiB
+        // stacked tensors to avoid `SlabPool` rounding (e.g. 960 MiB -> 1024 MiB across 120+ banks),
+        // and `allocHostBox` (waits for retired GPU epochs on pooled slabs) for smaller stacks.
+        const use_exact_owned = (total_bytes >= 1024 * 1024 and (any_host_mmap or total_bytes >= 64 * 1024 * 1024));
+        const out = if (use_exact_owned)
+            allocExactOwnedBox(out_dims[0 .. nd + 1], dt) catch return -1
+        else
+            allocHostBox(out_dims[0 .. nd + 1], dt) catch return -1;
+        defer out.release();
+        if (use_exact_owned) {
+            out.ensureGpuResident();
+        }
+        const dst_ptr = out.tensor.host_ptr orelse break :blk_fast;
+        if (part_bytes > 0) {
+            const items = vec.items.items;
+            if (total_bytes >= 32 * 1024 * 1024 and items.len >= 8) {
+                const CopyCtx = struct {
+                    items: []const mlx_array,
+                    dst: [*]u8,
+                    part_bytes: usize,
+                    next: std.atomic.Value(usize) = .init(0),
+                    fn worker(c: *@This()) void {
+                        while (true) {
+                            const idx = c.next.fetchAdd(1, .monotonic);
+                            if (idx >= c.items.len) return;
+                            const b = boxFromArr(c.items[idx]).?;
+                            const src_ptr = b.tensor.host_ptr.?;
+                            @memcpy(c.dst[idx * c.part_bytes ..][0..c.part_bytes], src_ptr[0..c.part_bytes]);
+                            if (b.rootBox().storage == .managed_payload and b.tensor.mtl_buf == null) {
+                                adviseDontNeedInteriorPages(src_ptr, c.part_bytes);
+                            }
+                        }
+                    }
+                };
+                var cctx: CopyCtx = .{ .items = items, .dst = dst_ptr, .part_bytes = part_bytes };
+                const n_workers = @min(@as(usize, 16), items.len);
+                var threads: [16]?std.Thread = @splat(null);
+                for (threads[1..n_workers]) |*th| {
+                    th.* = std.Thread.spawn(.{}, CopyCtx.worker, .{&cctx}) catch null;
+                }
+                cctx.worker();
+                for (threads[1..n_workers]) |th| {
+                    if (th) |t| t.join();
+                }
+            } else {
+                for (items, 0..) |a, idx| {
+                    const b = boxFromArr(a).?;
+                    const src_ptr = b.tensor.host_ptr.?;
+                    @memcpy(dst_ptr[idx * part_bytes ..][0..part_bytes], src_ptr[0..part_bytes]);
+                    if (b.rootBox().storage == .managed_payload and b.tensor.mtl_buf == null) {
+                        adviseDontNeedInteriorPages(src_ptr, part_bytes);
+                    }
+                }
+            }
+        }
+        assignRetained(res, out);
+        return 0;
+    }
+
     const expanded = mlx_vector_array_new();
     if (expanded.ctx == null) return -1;
     defer _ = mlx_vector_array_free(expanded);
@@ -8232,11 +9136,15 @@ pub fn mlx_any_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
     if (axes_num == 0) return mlx_astype(res, a, .bool_, s);
     const ap = axes orelse return -1;
     const nd: usize = src.tensor.ndim;
+    if (axes_num > nd) return -1;
     var norm: [ext.types.MAX_DIMS]usize = @splat(0);
     for (0..axes_num) |i| norm[i] = normAxis(ap[i], nd) orelse return -1;
     std.sort.insertion(usize, norm[0..axes_num], {}, struct {
         fn gt(_: void, lhs: usize, rhs: usize) bool { return lhs > rhs; }
     }.gt);
+    for (1..axes_num) |i| {
+        if (norm[i] == norm[i - 1]) return -1;
+    }
     var cur = mlx_array_new();
     defer _ = mlx_array_free(cur);
     if (mlx_array_set(&cur, a) != 0) return -1;
@@ -9224,6 +10132,9 @@ pub fn mlx_quantized_matmul(
     }
     const gs: c_int = if (group_size.has_value) group_size.value else 64;
     const b: c_int = if (bits.has_value) bits.value else 4;
+    const gs_u: u32 = std.math.cast(u32, gs) orelse return -1;
+    const b_u: u32 = std.math.cast(u32, b) orelse return -1;
+    if ((b_u != 2 and b_u != 4 and b_u != 8) or gs_u == 0 or (gs_u % (32 / b_u)) != 0) return -1;
     if (!transpose) {
         var wd = mlx_array_new();
         defer _ = mlx_array_free(wd);
@@ -9236,7 +10147,18 @@ pub fn mlx_quantized_matmul(
     const sb_raw = boxFromArr(scales) orelse return -1;
     const bb_raw = boxFromArr(biases) orelse return -1;
     if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
-    if (xb_raw.tensor.ndim < 2 or wb_raw.tensor.ndim != 2) return -1;
+    if (xb_raw.tensor.ndim < 2 or wb_raw.tensor.ndim != 2 or wb_raw.tensor.dtype != .uint32) return -1;
+
+    const pack_u: u32 = 32 / b_u;
+    const N_u: u32 = std.math.cast(u32, wb_raw.tensor.shape[0]) orelse return -1;
+    const w_cols: u32 = std.math.cast(u32, wb_raw.tensor.shape[1]) orelse return -1;
+    const K_u: u32 = std.math.mul(u32, w_cols, pack_u) catch return -1;
+    if (K_u == 0 or (K_u % gs_u) != 0) return -1;
+    const x_k: u32 = std.math.cast(u32, xb_raw.tensor.shape[xb_raw.tensor.ndim - 1]) orelse return -1;
+    if (x_k != K_u) return -1;
+    const ng_u: u32 = K_u / gs_u;
+    const expected_sb: usize = std.math.mul(usize, N_u, ng_u) catch return -1;
+    if (sb_raw.tensor.elemCount() != expected_sb or bb_raw.tensor.elemCount() != expected_sb) return -1;
 
     // Avoid silent precision-loss downcast of f32/f16 inputs to bf16: only use BF16 QMM fast paths
     // when x, scales, and biases are all BF16; otherwise dequantize in x's dtype and matmul.
@@ -9273,19 +10195,15 @@ pub fn mlx_quantized_matmul(
     const out = allocOutputBox(out_dims[0..x_bf.tensor.ndim], .bfloat16) catch return -1;
     defer out.release();
 
-    if (gs == 64 and (b == 4 or b == 2)) {
-        const bits_u: u32 = @intCast(b);
-        const pack_u: u32 = 32 / bits_u;
-        const N_u: u32 = @intCast(wb.tensor.shape[0]);
-        const K_u: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack_u;
-        const M_u: u32 = if (K_u > 0) @intCast(x_bf.tensor.elemCount() / K_u) else 0;
+    const M_u: u32 = std.math.cast(u32, x_bf.tensor.elemCount() / K_u) orelse return -1;
+    if (gs_u == 64 and (b_u == 4 or b_u == 2)) {
         const ctx_q = getContext() catch return -1;
         const scratch_bytes = root.mlx_nax_qmm.scratchBytesNeeded(
             ctx_q.dev,
             M_u,
             N_u,
             K_u,
-            bits_u,
+            b_u,
             x_bf.tensor.byte_offset,
             wb.tensor.byte_offset,
             s_bf.tensor.byte_offset,
@@ -9297,7 +10215,7 @@ pub fn mlx_quantized_matmul(
             scratch_box = allocOutputBox(&.{s_len}, .uint8) catch return -1;
         }
         const scratch_opt: ?ext.Tensor = if (scratch_box) |sb_box| sb_box.tensor else null;
-        if (b == 4) {
+        if (b_u == 4) {
             const Runner = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, ot: ext.Tensor, sc: ?ext.Tensor) ext.Error!void {
                     return ext.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, sc);
@@ -9321,22 +10239,18 @@ pub fn mlx_quantized_matmul(
             }
         }
     } else {
-        const pack: u32 = 32 / @as(u32, @intCast(b));
-        const N: u32 = @intCast(wb.tensor.shape[0]);
-        const K: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack;
-        const M: u32 = @intCast(x_bf.tensor.elemCount() / K);
-        if (M > 0 and N > 0) {
+        if (M_u > 0 and N_u > 0) {
             const params: QsGatherMmParams = .{
-                .M = M,
-                .N = N,
-                .K = K,
+                .M = M_u,
+                .N = N_u,
+                .K = K_u,
                 .E = 1,
-                .lhs_rows = M,
+                .lhs_rows = M_u,
                 .has_lhs_idx = 0,
                 .has_rhs_idx = 0,
                 .transpose_w = 1,
-                .group_size = @intCast(gs),
-                .bits = @intCast(b),
+                .group_size = gs_u,
+                .bits = b_u,
                 .lhs_is_u32 = 0,
                 .rhs_is_u32 = 0,
             };
@@ -11331,6 +12245,8 @@ pub fn mlx_random_categorical(res: *mlx_array, logits: mlx_array, axis: c_int, k
 
 const KernelPsoEntry = struct {
     key: u64,
+    cache_id: u64,
+    dev_raw: usize,
     pipe: ext.device.Pipeline,
 };
 
@@ -11346,6 +12262,7 @@ const KernelBox = struct {
     shape_infos: [31]ext.custom_kernel.ShapeInfo = @splat(.{}),
     pso_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     pso_cache: std.AutoHashMapUnmanaged(u64, *const KernelPsoEntry) = .empty,
+    retired_pso_entries: std.ArrayListUnmanaged(*const KernelPsoEntry) = .empty,
     fast_pso: std.atomic.Value(?*const KernelPsoEntry) = .init(null),
 };
 
@@ -11468,6 +12385,8 @@ pub fn mlx_fast_metal_kernel_free(k: mlx_fast_metal_kernel) callconv(.c) c_int {
     var it = kb.pso_cache.valueIterator();
     while (it.next()) |ep| a.destroy(ep.*);
     kb.pso_cache.deinit(a);
+    for (kb.retired_pso_entries.items) |ep| a.destroy(ep);
+    kb.retired_pso_entries.deinit(a);
     _ = std.c.pthread_mutex_destroy(&kb.pso_mu);
     a.free(kb.name);
     for (kb.input_names) |s| a.free(s);
@@ -11686,14 +12605,23 @@ pub fn mlx_fast_metal_kernel_apply(
             tg: [3]u32,
             init_v: ?f32,
         ) ext.Error!void {
-            const pso: ext.device.Pipeline = if (kbox.fast_pso.load(.acquire)) |fe| blk_fast: {
-                if (fe.key == key) break :blk_fast fe.pipe;
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                const cached_opt = kbox.pso_cache.get(key);
-                _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (cached_opt) |ep| {
-                    kbox.fast_pso.store(ep, .release);
-                    break :blk_fast ep.pipe;
+            const cur_cache_id: u64 = ctx.pipelines.instance_id;
+            const cur_dev_raw: usize = @intFromPtr(ctx.dev.raw);
+            const pso: ext.device.Pipeline = blk_pso: {
+                if (kbox.fast_pso.load(.acquire)) |fe| {
+                    if (fe.key == key and fe.cache_id == cur_cache_id and fe.dev_raw == cur_dev_raw) {
+                        break :blk_pso fe.pipe;
+                    }
+                }
+                {
+                    _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
+                    if (kbox.pso_cache.get(key)) |ep| {
+                        if (ep.cache_id == cur_cache_id and ep.dev_raw == cur_dev_raw) {
+                            kbox.fast_pso.store(ep, .release);
+                            break :blk_pso ep.pipe;
+                        }
+                    }
                 }
                 var gen = try ext.custom_kernel.generateSource(std.heap.c_allocator, d, ins, outs, tmpls);
                 defer gen.deinit(std.heap.c_allocator);
@@ -11701,42 +12629,32 @@ pub fn mlx_fast_metal_kernel_apply(
                 _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
                 defer _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
                 if (kbox.pso_cache.get(key)) |existing| {
-                    kbox.fast_pso.store(existing, .release);
-                    break :blk_fast existing.pipe;
+                    if (existing.cache_id == cur_cache_id and existing.dev_raw == cur_dev_raw) {
+                        kbox.fast_pso.store(existing, .release);
+                        break :blk_pso existing.pipe;
+                    }
                 }
-                const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_fast compiled;
-                entry.* = .{ .key = key, .pipe = compiled };
-                kbox.pso_cache.put(std.heap.c_allocator, key, entry) catch {
-                    std.heap.c_allocator.destroy(entry);
-                    break :blk_fast compiled;
+                const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_pso compiled;
+                entry.* = .{
+                    .key = key,
+                    .cache_id = cur_cache_id,
+                    .dev_raw = cur_dev_raw,
+                    .pipe = compiled,
                 };
-                kbox.fast_pso.store(entry, .release);
-                break :blk_fast compiled;
-            } else blk_miss: {
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                const cached_opt = kbox.pso_cache.get(key);
-                _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (cached_opt) |ep| {
-                    kbox.fast_pso.store(ep, .release);
-                    break :blk_miss ep.pipe;
+                if (kbox.pso_cache.getPtr(key)) |slot| {
+                    kbox.retired_pso_entries.append(std.heap.c_allocator, slot.*) catch {
+                        std.heap.c_allocator.destroy(entry);
+                        break :blk_pso compiled;
+                    };
+                    slot.* = entry;
+                } else {
+                    kbox.pso_cache.put(std.heap.c_allocator, key, entry) catch {
+                        std.heap.c_allocator.destroy(entry);
+                        break :blk_pso compiled;
+                    };
                 }
-                var gen = try ext.custom_kernel.generateSource(std.heap.c_allocator, d, ins, outs, tmpls);
-                defer gen.deinit(std.heap.c_allocator);
-                const compiled = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, d.math_mode);
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                defer _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (kbox.pso_cache.get(key)) |existing| {
-                    kbox.fast_pso.store(existing, .release);
-                    break :blk_miss existing.pipe;
-                }
-                const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_miss compiled;
-                entry.* = .{ .key = key, .pipe = compiled };
-                kbox.pso_cache.put(std.heap.c_allocator, key, entry) catch {
-                    std.heap.c_allocator.destroy(entry);
-                    break :blk_miss compiled;
-                };
                 kbox.fast_pso.store(entry, .release);
-                break :blk_miss compiled;
+                break :blk_pso compiled;
             };
             return ext.custom_kernel.dispatchPsoRw(
                 ctx.dev,
@@ -11946,7 +12864,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
     for ([_]?*ArrayBox{ w, b }) |opt| {
         const param = opt orelse continue;
         if (param.tensor.ndim != 1 or param.tensor.shape[0] != shape[shape.len - 1]) return -1;
-        if (w != null) dtype = promoteDType(dtype, param.tensor.dtype);
+        dtype = promoteDType(dtype, param.tensor.dtype);
     }
     if (!isFloatDType(dtype)) return -1;
     const width: u32 = @intCast(shape[shape.len - 1]);
