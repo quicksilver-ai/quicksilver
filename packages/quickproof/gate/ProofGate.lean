@@ -497,8 +497,31 @@ def printHashes (pinPath : String) (modules : List String) : IO UInt32 := do
     | none => IO.println s!"def {n} -"
   return 0
 
+/-- `--shapes PIN MANIFEST LLVMLEAN_COMMIT`: prints the labels every theorem of MANIFEST states, as
+  `quickproof/proved-shapes/v1`, decoded the way the gate decodes them (`decodeStatement`), in
+  manifest order (no package code runs). The vendored copy the GPU precision probe reads is this
+  output at a pin's commit; a statement the gate would refuse fails the command. -/
+def printShapes (pinPath manifest llvmleanCommit : String) : IO UInt32 := do
+  let pin ← readPin pinPath
+  let entries ← readManifest manifest
+  let thmModules := entries.foldl (fun acc e => if acc.contains e.module.toName then acc else acc.push e.module.toName) #[]
+  initSearchPath (← findSysroot)
+  let env := (← importModules (thmModules.map ({ module := · : Import })) {}).setExporting false
+  let table ← IO.ofExcept (decodeTable env pin.family thmModules)
+  let mut shapes := #[]
+  for e in entries do
+    let some (.thmInfo t) := env.find? e.name.toName | throw (IO.userError s!"{e.name} is not a theorem")
+    let l ← IO.ofExcept (decodeStatement env pin table thmModules t.type)
+    shapes := shapes.push <| Json.mkObj [("name", e.name), ("pair_id", l.pairId),
+      ("op_family", l.opFamily), ("proved_shape", l.provedShape), ("claim_kind", l.kind)]
+  IO.println (Json.mkObj [("schema", "quickproof/proved-shapes/v1"),
+    ("llvmlean_commit", llvmleanCommit), ("shapes", Json.arr shapes)]).pretty
+  return 0
+
 unsafe def main (args : List String) : IO UInt32 := do
   if let "--hashes" :: pinPath :: modules := args then return ← printHashes pinPath modules
+  if let ["--shapes", pinPath, manifest, llvmleanCommit] := args then
+    return ← printShapes pinPath manifest llvmleanCommit
   let [manifest, outPath, pinPath, commitSha, runId, workflowIdentity, llvmleanCommit, llvmSha, airSha] := args
     | IO.eprintln "usage: ProofGate MANIFEST OUT PIN COMMIT_SHA RUN_ID WORKFLOW_IDENTITY LLVMLEAN_COMMIT LLVM_SHA256 AIR_MANIFEST_SHA256"
       return 2

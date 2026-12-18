@@ -302,6 +302,30 @@ PIN=$gate/llvmlean.pin
 expect empty 0
 PIN=$work/default.pin
 
+# --shapes prints the labels each manifest theorem states, decoded as the gate decodes them, in
+# manifest order; a theorem not in claim form fails the command.
+manifest shapes $F.NativeOk.nd $F.NativeOk $F.NativeOk.law $F.NativeOk $F.Plain.plain $F.Plain
+(cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" --shapes "$PIN" "$work/shapes.json" test-commit) \
+    >"$work/shapes.out" 2>&1 && python3 -I - "$work/shapes.out" <<'PY' && echo "ok: --shapes" || { fail "--shapes"; cat "$work/shapes.out" >&2; }
+import json, sys
+doc = json.load(open(sys.argv[1]))
+want = {"schema": "quickproof/proved-shapes/v1", "llvmlean_commit": "test-commit", "shapes": [
+    {"name": "Fixtures.NativeOk.nd", "pair_id": "qs_rms__rms_looped", "op_family": "rms_norm",
+     "proved_shape": "H=256,M=1", "claim_kind": "all_float_models"},
+    {"name": "Fixtures.NativeOk.law", "pair_id": "qs_gemv_op0__gemv_t", "op_family": "gemv",
+     "proved_shape": "H=5,M=1", "claim_kind": "lawful_float_models"},
+    {"name": "Fixtures.Plain.plain", "pair_id": "qs_rms__rms_looped", "op_family": "rms_norm",
+     "proved_shape": "H=4,M=1", "claim_kind": "all_float_models"}]}
+if doc != want:
+    print(f"  got {doc}", file=sys.stderr)
+    sys.exit(1)
+PY
+manifest shapes-bad $F.Plain.plain $F.Plain $F.Plain.notClaim $F.Plain
+(cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" --shapes "$PIN" "$work/shapes-bad.json" test-commit) \
+    >"$work/shapes-bad.out" 2>&1 && fail "--shapes passes a statement not in claim form" ||
+    { grep -q "statement is not in claim form" "$work/shapes-bad.out" && echo "ok: --shapes refuses a statement not in claim form" ||
+      { fail "--shapes refusal: wrong reason"; cat "$work/shapes-bad.out" >&2; }; }
+
 # The state of the gate until the first ir_equiv theorem: an empty manifest gives a valid file.
 echo "--- the empty-but-valid proof-gate.json:"
 cat "$work/empty.out.json"

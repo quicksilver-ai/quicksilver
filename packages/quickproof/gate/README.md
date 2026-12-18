@@ -181,6 +181,12 @@ today's commit none of these names exist, so the pin gives `-`, and the pin bump
 first theorems sets the values: `lake env lean --run ProofGate.lean --hashes llvmlean.pin
 <module>...` prints the `def` lines, from the same function the check uses.
 
+`lake env lean --run ProofGate.lean --shapes llvmlean.pin <manifest> <commit>` prints the labels
+every theorem of the manifest states (`quickproof/proved-shapes/v1`: name, pair_id, op_family,
+proved_shape, claim_kind), decoded with the same function the gate uses, in manifest order. A
+theorem not in claim form fails the command. The GPU precision probe reads a vendored copy of this
+output, made at a pin's commit.
+
 ## The text guard
 
 `text-guard.py` reads the generator's Lean package after regeneration. That is the regenerated
