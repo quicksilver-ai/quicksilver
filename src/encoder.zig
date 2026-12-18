@@ -2,15 +2,20 @@
 //!
 //! `CommandBuffer` is the single lifecycle owner for every backend (Metal, CUDA, HIP,
 //! RDNA4, plugins): every illegal state move returns a typed error before any backend
-//! vtable call. Per-buffer state lives in a global `lifecycle.SlotTable(CmdState)`
-//! (`src/lifecycle/handle.zig`) whose slots are never freed and whose generations are
-//! checked and bumped atomically, so stale copies of `CommandBuffer` or `Encoder` are
-//! deterministically refused with `Error.UnsupportedOperation`.
+//! vtable call. Per-buffer state (`CmdState`) and per-encoder identity (`EncState`) both
+//! live in `lifecycle.SlotTable` (`src/lifecycle/handle.zig`) whose slots are never freed
+//! and whose generations are checked and bumped atomically, so stale copies of
+//! `CommandBuffer` or `Encoder` are deterministically refused.
+//!
+//! Threading contract: `CommandBuffer` and `Encoder` are single-thread objects (as in
+//! Metal/CUDA command recording); all state reads/writes still go through `SlotTable`
+//! locked transitions (`withLocked`/`retireTake`/`retireIf`) so stale-handle checks never
+//! race on freed or reused state.
 //!
 //! Supports optional zero-boilerplate `ReplayGraph` capture (`attachRecorder`) so any
 //! sequence of `ops.*` and `custom_kernel.dispatch` calls both executes AND records into
 //! a replayable graph. Recorder-only encoders (`raw == null`, `recorder != null`) carry
-//! no `CmdState` handle and keep direct recording behavior.
+//! no `CmdState`/`EncState` handle and keep direct recording behavior.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -38,11 +43,16 @@ pub const Phase = enum(u8) {
 const CmdState = struct {
     phase: Phase = .recording,
     pipeline_set: bool = false,
-    enc_seq: u32 = 0,
-    enc_raw: ?*anyopaque = null,
+    active_enc: Handle = Handle.invalid,
+};
+
+const EncState = struct {
+    cb: Handle,
+    raw: *anyopaque,
 };
 
 var g_cmd_states: SlotTable(CmdState) = .{};
+var g_enc_states: SlotTable(EncState) = .{};
 
 pub const CommandBuffer = struct {
     vt: *const hal.VTable,
@@ -79,8 +89,8 @@ pub const CommandBuffer = struct {
     }
 
     pub fn waitSharedEvent(self: CommandBuffer, ev: Event, value: u64) Error!void {
-        if (ev.vt != self.vt) return Error.UnsupportedOperation;
         const raw = self.raw orelse return Error.CommandBufferBeginFailed;
+        if (ev.vt != self.vt) return Error.UnsupportedOperation;
         const p = g_cmd_states.withLocked(self.handle, {}, readPhase) orelse return Error.UnsupportedOperation;
         return switch (p) {
             .recording => self.vt.cmdWaitEvent(raw, ev.raw, value),
@@ -90,8 +100,8 @@ pub const CommandBuffer = struct {
     }
 
     pub fn signalSharedEvent(self: CommandBuffer, ev: Event, value: u64) Error!void {
-        if (ev.vt != self.vt) return Error.UnsupportedOperation;
         const raw = self.raw orelse return Error.CommandBufferBeginFailed;
+        if (ev.vt != self.vt) return Error.UnsupportedOperation;
         const p = g_cmd_states.withLocked(self.handle, {}, readPhase) orelse return Error.UnsupportedOperation;
         return switch (p) {
             .recording => self.vt.cmdSignalEvent(raw, ev.raw, value),
@@ -117,63 +127,61 @@ pub const CommandBuffer = struct {
     fn claimEncoding(st: *CmdState, _: void) bool {
         if (st.phase != .recording) return false;
         st.phase = .encoding;
-        st.pipeline_set = false;
-        st.enc_seq +%= 1;
-        st.enc_raw = null;
+        st.active_enc = Handle.invalid;
         return true;
     }
 
-    fn finishBeginEncoding(st: *CmdState, enc: *anyopaque) u32 {
-        st.enc_raw = enc;
-        return st.enc_seq;
+    fn finishBeginEncoding(st: *CmdState, eh: Handle) void {
+        st.active_enc = eh;
     }
 
     fn rollbackBeginEncoding(st: *CmdState, _: void) void {
         st.phase = .recording;
-        st.pipeline_set = false;
-        st.enc_raw = null;
+        st.active_enc = Handle.invalid;
     }
 
-    pub fn beginCompute(self: CommandBuffer) Error!Encoder {
+    fn beginComputeImpl(self: CommandBuffer, concurrent: bool) Error!Encoder {
         const raw = self.raw orelse return Error.CommandBufferBeginFailed;
         const claimed = g_cmd_states.withLocked(self.handle, {}, claimEncoding) orelse return Error.UnsupportedOperation;
         if (!claimed) return Error.EncoderBeginFailed;
-        const enc = self.vt.cmdBeginCompute(raw) catch |err| {
+        const enc = (if (concurrent) blk: {
+            if (self.vt.cmdBeginComputeConcurrent) |f| break :blk f(raw);
+            break :blk self.vt.cmdBeginCompute(raw);
+        } else self.vt.cmdBeginCompute(raw)) catch |err| {
             _ = g_cmd_states.withLocked(self.handle, {}, rollbackBeginEncoding);
             return err;
         };
-        const seq = g_cmd_states.withLocked(self.handle, enc, finishBeginEncoding) orelse {
+        const eh = g_enc_states.acquire(std.heap.page_allocator, .{
+            .cb = self.handle,
+            .raw = enc,
+        }) catch {
+            self.vt.encEnd(enc);
+            _ = g_cmd_states.withLocked(self.handle, {}, rollbackBeginEncoding);
+            return Error.OutOfMemory;
+        };
+        if (g_cmd_states.withLocked(self.handle, eh, finishBeginEncoding) == null) {
+            _ = g_enc_states.retire(eh);
             self.vt.encEnd(enc);
             return Error.UnsupportedOperation;
-        };
-        return .{ .vt = self.vt, .raw = enc, .handle = self.handle, .enc_seq = seq };
+        }
+        return .{ .vt = self.vt, .raw = enc, .handle = self.handle, .enc_handle = eh };
+    }
+
+    pub fn beginCompute(self: CommandBuffer) Error!Encoder {
+        return self.beginComputeImpl(false);
     }
 
     /// Begin a concurrent compute encoder (`MTLDispatchTypeConcurrent` on Metal), where independent
     /// dispatches overlap across GPU cores and RAW/WAW/WAR ordering is enforced via explicit
     /// `memoryBarrierBuffers()` barriers. Falls back to `beginCompute()` if unsupported.
     pub fn beginComputeConcurrent(self: CommandBuffer) Error!Encoder {
-        const raw = self.raw orelse return Error.CommandBufferBeginFailed;
-        const claimed = g_cmd_states.withLocked(self.handle, {}, claimEncoding) orelse return Error.UnsupportedOperation;
-        if (!claimed) return Error.EncoderBeginFailed;
-        const enc = (if (self.vt.cmdBeginComputeConcurrent) |f|
-            f(raw)
-        else
-            self.vt.cmdBeginCompute(raw)) catch |err| {
-            _ = g_cmd_states.withLocked(self.handle, {}, rollbackBeginEncoding);
-            return err;
-        };
-        const seq = g_cmd_states.withLocked(self.handle, enc, finishBeginEncoding) orelse {
-            self.vt.encEnd(enc);
-            return Error.UnsupportedOperation;
-        };
-        return .{ .vt = self.vt, .raw = enc, .handle = self.handle, .enc_seq = seq };
+        return self.beginComputeImpl(true);
     }
 
     pub fn commitAsync(self: CommandBuffer) Error!void {
         const raw = self.raw orelse return Error.CommandBufferCommitFailed;
-        // Atomically transition `.recording -> .committed` so concurrent copies cannot double-commit,
-        // and leave `.committed` on backend error so a later `release()` drains on CUDA (R2-5).
+        // Transition `.recording -> .committed` and keep `.committed` on backend error so a later
+        // `release()` drains on backends that mark submitted before launch failure (e.g. CUDA).
         const ok = g_cmd_states.withLocked(self.handle, {}, transitionToCommitted) orelse return Error.UnsupportedOperation;
         if (!ok) return Error.CommandBufferCommitFailed;
         return self.vt.cmdCommitAsync(raw);
@@ -216,9 +224,9 @@ pub const CommandBuffer = struct {
         self.raw = null;
         self.handle = Handle.invalid;
         const st = g_cmd_states.retireTake(h) orelse return;
-        if (st.phase == .encoding) {
-            if (st.enc_raw) |er| {
-                self.vt.encEnd(er);
+        if (st.phase == .encoding and st.active_enc.isValid()) {
+            if (g_enc_states.retireTake(st.active_enc)) |es| {
+                self.vt.encEnd(es.raw);
             }
         }
         self.vt.cmdRelease(raw);
@@ -239,7 +247,7 @@ pub const Encoder = struct {
     vt: *const hal.VTable,
     raw: ?*anyopaque,
     handle: Handle = Handle.invalid,
-    enc_seq: u32 = 0,
+    enc_handle: Handle = Handle.invalid,
     current_max_tg: u32 = 1024,
     dispatch_count: u32 = 0,
 
@@ -251,17 +259,40 @@ pub const Encoder = struct {
     staged_tgmem_idx: u32 = 0,
     staged_slots: [types.MAX_METAL_BUFFERS]StagedSlot = @splat(.{}),
 
-    fn resolveLive(self: *const Encoder) Error!?*CmdState {
+    const LiveCheck = enum {
+        active_with_pipe,
+        active_no_pipe,
+        wrong_state,
+    };
+
+    fn checkActiveLocked(st: *CmdState, eh: Handle) LiveCheck {
+        if (st.phase != .encoding or !st.active_enc.eql(eh)) return .wrong_state;
+        return if (st.pipeline_set) .active_with_pipe else .active_no_pipe;
+    }
+
+    fn markPipelineLocked(st: *CmdState, eh: Handle) bool {
+        if (st.phase != .encoding or !st.active_enc.eql(eh)) return false;
+        st.pipeline_set = true;
+        return true;
+    }
+
+    fn verifyLive(self: *const Encoder, require_pipeline: bool) Error!void {
         // Recorder-only encoders (`raw == null`, `recorder != null`) carry no CmdState.
         if (self.raw == null) {
-            if (self.recorder != null) return null;
+            if (self.recorder != null) return;
             return Error.EncoderBeginFailed;
         }
-        const st = g_cmd_states.resolve(self.handle) orelse return Error.UnsupportedOperation;
-        if (st.phase != .encoding or st.enc_raw != self.raw or st.enc_seq != self.enc_seq) {
-            return Error.EncoderBeginFailed;
+        const res = g_cmd_states.withLocked(self.handle, self.enc_handle, checkActiveLocked) orelse return Error.UnsupportedOperation;
+        switch (res) {
+            .wrong_state => return Error.EncoderBeginFailed,
+            .active_no_pipe => if (require_pipeline) return Error.FunctionNotFound,
+            .active_with_pipe => {},
         }
-        return st;
+    }
+
+    /// Public lifecycle gate for callers that encode directly onto `enc.raw` (e.g. `ReplayGraph`).
+    pub fn checkLive(self: *const Encoder) Error!void {
+        return self.verifyLive(false);
     }
 
     pub fn attachRecorder(self: *Encoder, graph: ?*ReplayGraph) void {
@@ -273,21 +304,21 @@ pub const Encoder = struct {
     }
 
     pub fn setPipeline(self: *Encoder, pso: Pipeline) void {
-        const st_opt = self.resolveLive() catch return;
         if (self.raw) |raw| {
+            const ok = g_cmd_states.withLocked(self.handle, self.enc_handle, markPipelineLocked) orelse return;
+            if (!ok) return;
             self.vt.encSetKernel(raw, pso.raw);
-            if (st_opt) |st| st.pipeline_set = true;
+        } else if (self.recorder == null) {
+            return;
         }
-        if (self.raw != null or self.recorder != null) {
-            self.current_max_tg = pso.max_tg_threads;
-            if (self.recorder != null) {
-                self.staged_pso = pso;
-            }
+        self.current_max_tg = pso.max_tg_threads;
+        if (self.recorder != null) {
+            self.staged_pso = pso;
         }
     }
 
     pub fn setBuffer(self: *Encoder, buf_handle: *anyopaque, offset: usize, index: u32) Error!void {
-        _ = try self.resolveLive();
+        try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (self.raw) |raw| self.vt.encSetBuffer(raw, buf_handle, offset, index);
         if (self.recorder != null) {
@@ -301,7 +332,7 @@ pub const Encoder = struct {
     }
 
     pub fn setBytes(self: *Encoder, ptr: *const anyopaque, len: usize, index: u32) Error!void {
-        _ = try self.resolveLive();
+        try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (len == 0 or len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
         if (self.raw) |raw| self.vt.encSetBytes(raw, ptr, len, index);
@@ -331,7 +362,7 @@ pub const Encoder = struct {
     }
 
     fn setTensorAccess(self: *Encoder, tensor: Tensor, index: u32, is_write: bool) Error!void {
-        _ = try self.resolveLive();
+        try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (tensor.mtl_buf) |b| {
             if (self.raw) |raw| self.vt.encSetBuffer(raw, b, tensor.byte_offset, index);
@@ -386,7 +417,7 @@ pub const Encoder = struct {
     }
 
     pub fn setThreadgroupMemory(self: *Encoder, len: usize, index: u32) void {
-        _ = self.resolveLive() catch return;
+        self.verifyLive(false) catch return;
         if (self.raw) |raw| {
             self.vt.encSetSharedMem(raw, len, index);
         }
@@ -397,7 +428,7 @@ pub const Encoder = struct {
     }
 
     pub fn memoryBarrierBuffers(self: *Encoder) void {
-        _ = self.resolveLive() catch return;
+        self.verifyLive(false) catch return;
         if (self.raw) |raw| {
             self.vt.encBarrier(raw);
         }
@@ -447,10 +478,7 @@ pub const Encoder = struct {
         grid_tg: [3]u32,
         tg_threads: [3]u32,
     ) Error!void {
-        const st_opt = try self.resolveLive();
-        if (st_opt) |st| {
-            if (!st.pipeline_set) return Error.FunctionNotFound;
-        }
+        try self.verifyLive(true);
         if (grid_tg[0] == 0 or grid_tg[1] == 0 or grid_tg[2] == 0) return Error.InvalidShape;
         const tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
@@ -464,10 +492,7 @@ pub const Encoder = struct {
         grid_threads: [3]u32,
         tg_threads: [3]u32,
     ) Error!void {
-        const st_opt = try self.resolveLive();
-        if (st_opt) |st| {
-            if (!st.pipeline_set) return Error.FunctionNotFound;
-        }
+        try self.verifyLive(true);
         if (grid_threads[0] == 0 or grid_threads[1] == 0 or grid_threads[2] == 0) return Error.InvalidShape;
         const cx = @min(tg_threads[0], grid_threads[0]);
         const cy = @min(tg_threads[1], grid_threads[1]);
@@ -480,29 +505,26 @@ pub const Encoder = struct {
         self.dispatch_count += 1;
     }
 
-    const EndCtx = struct {
-        raw: *anyopaque,
-        seq: u32,
-    };
-
-    fn transitionEndEncoding(st: *CmdState, ctx: EndCtx) bool {
-        if (st.phase != .encoding or st.enc_raw != ctx.raw or st.enc_seq != ctx.seq) return false;
+    fn transitionEndEncoding(st: *CmdState, eh: Handle) bool {
+        if (st.phase != .encoding or !st.active_enc.eql(eh)) return false;
         st.phase = .recording;
         st.pipeline_set = false;
-        st.enc_raw = null;
+        st.active_enc = Handle.invalid;
         return true;
     }
 
     pub fn end(self: *Encoder) void {
         const raw = self.raw orelse {
             self.handle = Handle.invalid;
+            self.enc_handle = Handle.invalid;
             return;
         };
         const h = self.handle;
-        const seq = self.enc_seq;
+        const eh = self.enc_handle;
         self.raw = null;
         self.handle = Handle.invalid;
-        const ok = g_cmd_states.withLocked(h, EndCtx{ .raw = raw, .seq = seq }, transitionEndEncoding) orelse {
+        self.enc_handle = Handle.invalid;
+        const ok = g_cmd_states.withLocked(h, eh, transitionEndEncoding) orelse {
             if (!builtin.is_test) std.debug.assert(false);
             return;
         };
@@ -510,6 +532,7 @@ pub const Encoder = struct {
             if (!builtin.is_test) std.debug.assert(false);
             return;
         }
+        _ = g_enc_states.retire(eh);
         self.vt.encEnd(raw);
     }
 };

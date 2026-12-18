@@ -6,9 +6,19 @@
 //! - New slots start at `generation == 1`.
 //! - `generation == maxInt(u32)` is a LIVE generation. When a slot at `maxInt(u32)` is retired,
 //!   it transitions permanently to `.retired` (never reused, never wraps); the table grows by
-//!   appending new slots.
+//!   appending new slots up to `MAX_SLABS * SLAB_LEN` (262,144 total slots, returning
+//!   `error.OutOfMemory` if exhausted).
 //! - Slabs are never reallocated and never returned to the allocator in production so pointers
 //!   and stale generation checks never read freed memory.
+//!
+//! Threading contract:
+//! - `acquire`, `retire`, `retireTake`, `retireIf`, and `withLocked` serialize table mutations
+//!   under the table's internal lock (slab allocation happens outside the lock).
+//! - `resolve(handle)` performs a point-in-time atomic generation check and returns `?*T` without
+//!   holding the lock; if another thread concurrently retires and reacquires that slot, the
+//!   returned pointer may refer to a later generation immediately after `resolve` returns.
+//!   Callers that read or mutate `T` under concurrent retirement MUST use `withLocked`,
+//!   `retireTake`, or `retireIf` rather than dereferencing a raw `resolve` pointer across races.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -67,13 +77,14 @@ const AtomicLock = struct {
     }
 };
 
-/// Slab-backed, generation-checked handle table.
+/// Slab-backed, generation-checked handle table (capacity up to `MAX_SLABS * SLAB_LEN` = 262,144 slots).
 ///
 /// - Zero-initializable (`var table: SlotTable(T) = .{};`).
 /// - `resolve(handle)` is lock-free and checks `(state == .live, generation == handle.generation)`
-///   with a single atomic load.
-/// - `retire(handle)` bumps the generation atomically before returning the slot to the intrusive
-///   free list, or permanently retires the slot when `handle.generation == maxInt(u32)`.
+///   with a single atomic load (point-in-time; see module threading contract).
+/// - `retire` / `retireTake` / `retireIf` all route through one `retireLocked` implementation that
+///   bumps the generation atomically before returning the slot to the intrusive free list, or
+///   permanently retires the slot when `handle.generation == maxInt(u32)`.
 /// - Production callers cannot free slabs (enforcing stable pointers and safe stale-handle loads).
 pub fn SlotTable(comptime T: type) type {
     return struct {
@@ -82,6 +93,7 @@ pub fn SlotTable(comptime T: type) type {
         pub const SLAB_SHIFT: u5 = 6;
         pub const SLAB_LEN: usize = @as(usize, 1) << SLAB_SHIFT; // 64 slots per slab
         pub const MAX_SLABS: usize = 4096; // 262,144 slots total
+        pub const MAX_SLOTS: usize = MAX_SLABS * SLAB_LEN;
         const NONE: u32 = std.math.maxInt(u32);
 
         const SlotState = enum(u32) {
@@ -134,52 +146,89 @@ pub fn SlotTable(comptime T: type) type {
             return &slab.slots[off];
         }
 
-        /// Acquire a slot initialized with `initial` and return its live `Handle`.
-        /// Reuses a free slot if available; otherwise appends a new slot, growing by slabs.
-        pub fn acquire(self: *Self, allocator: std.mem.Allocator, initial: T) error{OutOfMemory}!Handle {
-            self.mu.lock();
-            defer self.mu.unlock();
-
-            if (self.free_head != NONE) {
-                const idx = self.free_head;
-                const slot = self.slotPtr(idx).?;
-                self.free_head = slot.next_free;
-                slot.next_free = NONE;
-                const gen = unpackGen(slot.meta.load(.monotonic));
-                std.debug.assert(gen >= 1);
-                slot.value = initial;
-                slot.meta.store(packMeta(gen, .live), .release);
-                self.live_count += 1;
-                return .{ .slot = idx, .generation = gen };
-            }
-
-            const idx = self.next_fresh;
-            const slab_idx: usize = @intCast(idx >> SLAB_SHIFT);
-            if (slab_idx >= MAX_SLABS) return error.OutOfMemory;
-
-            var slab = self.slabs[slab_idx].load(.monotonic);
-            if (slab == null) {
-                const created = try allocator.create(Slab);
-                for (&created.slots) |*s| {
-                    s.* = .{};
-                }
-                self.slabs[slab_idx].store(created, .release);
-                self.slab_count.store(@intCast(slab_idx + 1), .release);
-                slab = created;
-            }
-
-            const off: usize = @intCast(idx & (SLAB_LEN - 1));
-            const slot = &slab.?.slots[off];
-            self.next_fresh = idx + 1;
-            slot.next_free = NONE;
-            slot.value = initial;
-            slot.meta.store(packMeta(1, .live), .release);
-            self.live_count += 1;
-            return .{ .slot = idx, .generation = 1 };
+        fn lookupLiveLocked(self: *const Self, handle: Handle) ?*Slot {
+            if (!handle.isValid() or handle.slot >= self.next_fresh) return null;
+            const slot = self.slotPtr(handle.slot) orelse return null;
+            if (slot.meta.load(.acquire) != packMeta(handle.generation, .live)) return null;
+            return slot;
         }
 
-        /// Lock-free atomic lookup: returns `?*T` iff `handle` is valid and matches the slot's
-        /// live generation.
+        /// Single owner for slot retirement transitions (caller holds `self.mu` and verified live).
+        fn retireLocked(self: *Self, slot: *Slot, handle: Handle) void {
+            self.live_count -= 1;
+            if (handle.generation == std.math.maxInt(u32)) {
+                slot.meta.store(packMeta(std.math.maxInt(u32), .retired), .release);
+                self.retired_count += 1;
+            } else {
+                slot.meta.store(packMeta(handle.generation + 1, .free), .release);
+                slot.next_free = self.free_head;
+                self.free_head = handle.slot;
+            }
+        }
+
+        /// Acquire a slot initialized with `initial` and return its live `Handle`.
+        /// Reuses a free slot if available; otherwise appends a new slot, growing by slabs.
+        /// New slab allocation runs outside `self.mu` so the spin lock never wraps a syscall.
+        pub fn acquire(self: *Self, allocator: std.mem.Allocator, initial: T) error{OutOfMemory}!Handle {
+            var spare_slab: ?*Slab = null;
+            defer if (spare_slab) |s| allocator.destroy(s);
+
+            while (true) {
+                self.mu.lock();
+
+                if (self.free_head != NONE) {
+                    const idx = self.free_head;
+                    const slot = self.slotPtr(idx).?;
+                    self.free_head = slot.next_free;
+                    slot.next_free = NONE;
+                    const gen = unpackGen(slot.meta.load(.monotonic));
+                    std.debug.assert(gen >= 1);
+                    slot.value = initial;
+                    slot.meta.store(packMeta(gen, .live), .release);
+                    self.live_count += 1;
+                    self.mu.unlock();
+                    return .{ .slot = idx, .generation = gen };
+                }
+
+                const idx = self.next_fresh;
+                const slab_idx: usize = @intCast(idx >> SLAB_SHIFT);
+                if (slab_idx >= MAX_SLABS) {
+                    self.mu.unlock();
+                    return error.OutOfMemory;
+                }
+
+                var slab = self.slabs[slab_idx].load(.monotonic);
+                if (slab == null) {
+                    if (spare_slab) |created| {
+                        spare_slab = null;
+                        self.slabs[slab_idx].store(created, .release);
+                        self.slab_count.store(@intCast(slab_idx + 1), .release);
+                        slab = created;
+                    } else {
+                        self.mu.unlock();
+                        const created = try allocator.create(Slab);
+                        for (&created.slots) |*s| {
+                            s.* = .{};
+                        }
+                        spare_slab = created;
+                        continue;
+                    }
+                }
+
+                const off: usize = @intCast(idx & (SLAB_LEN - 1));
+                const slot = &slab.?.slots[off];
+                self.next_fresh = idx + 1;
+                slot.next_free = NONE;
+                slot.value = initial;
+                slot.meta.store(packMeta(1, .live), .release);
+                self.live_count += 1;
+                self.mu.unlock();
+                return .{ .slot = idx, .generation = 1 };
+            }
+        }
+
+        /// Lock-free atomic point-in-time lookup: returns `?*T` iff `handle` is valid and matches
+        /// the slot's live generation at the moment of the load. See module threading contract.
         pub fn resolve(self: *const Self, handle: Handle) ?*T {
             if (!handle.isValid()) return null;
             const slot = self.slotPtr(handle.slot) orelse return null;
@@ -202,29 +251,13 @@ pub fn SlotTable(comptime T: type) type {
         }
 
         /// End the live generation of `handle`.
-        /// - If `handle.generation == maxInt(u32)`, permanently retires the slot (never reused,
-        ///   never wraps).
-        /// - Otherwise atomically bumps the generation by 1, marks `.free`, and returns the slot
-        ///   to the intrusive free list.
         /// Returns `true` iff `handle` was live and retired by this call.
         pub fn retire(self: *Self, handle: Handle) bool {
             if (!handle.isValid()) return false;
             self.mu.lock();
             defer self.mu.unlock();
-
-            if (handle.slot >= self.next_fresh) return false;
-            const slot = self.slotPtr(handle.slot) orelse return false;
-            if (slot.meta.load(.acquire) != packMeta(handle.generation, .live)) return false;
-
-            self.live_count -= 1;
-            if (handle.generation == std.math.maxInt(u32)) {
-                slot.meta.store(packMeta(std.math.maxInt(u32), .retired), .release);
-                self.retired_count += 1;
-            } else {
-                slot.meta.store(packMeta(handle.generation + 1, .free), .release);
-                slot.next_free = self.free_head;
-                self.free_head = handle.slot;
-            }
+            const slot = self.lookupLiveLocked(handle) orelse return false;
+            self.retireLocked(slot, handle);
             return true;
         }
 
@@ -234,21 +267,9 @@ pub fn SlotTable(comptime T: type) type {
             if (!handle.isValid()) return null;
             self.mu.lock();
             defer self.mu.unlock();
-
-            if (handle.slot >= self.next_fresh) return null;
-            const slot = self.slotPtr(handle.slot) orelse return null;
-            if (slot.meta.load(.acquire) != packMeta(handle.generation, .live)) return null;
-
+            const slot = self.lookupLiveLocked(handle) orelse return null;
             const snapshot = slot.value;
-            self.live_count -= 1;
-            if (handle.generation == std.math.maxInt(u32)) {
-                slot.meta.store(packMeta(std.math.maxInt(u32), .retired), .release);
-                self.retired_count += 1;
-            } else {
-                slot.meta.store(packMeta(handle.generation + 1, .free), .release);
-                slot.next_free = self.free_head;
-                self.free_head = handle.slot;
-            }
+            self.retireLocked(slot, handle);
             return snapshot;
         }
 
@@ -259,21 +280,9 @@ pub fn SlotTable(comptime T: type) type {
             if (!handle.isValid()) return .stale;
             self.mu.lock();
             defer self.mu.unlock();
-
-            if (handle.slot >= self.next_fresh) return .stale;
-            const slot = self.slotPtr(handle.slot) orelse return .stale;
-            if (slot.meta.load(.acquire) != packMeta(handle.generation, .live)) return .stale;
+            const slot = self.lookupLiveLocked(handle) orelse return .stale;
             if (!pred(slot.value)) return .rejected;
-
-            self.live_count -= 1;
-            if (handle.generation == std.math.maxInt(u32)) {
-                slot.meta.store(packMeta(std.math.maxInt(u32), .retired), .release);
-                self.retired_count += 1;
-            } else {
-                slot.meta.store(packMeta(handle.generation + 1, .free), .release);
-                slot.next_free = self.free_head;
-                self.free_head = handle.slot;
-            }
+            self.retireLocked(slot, handle);
             return .retired;
         }
 
@@ -288,10 +297,7 @@ pub fn SlotTable(comptime T: type) type {
             if (!handle.isValid()) return null;
             self.mu.lock();
             defer self.mu.unlock();
-
-            if (handle.slot >= self.next_fresh) return null;
-            const slot = self.slotPtr(handle.slot) orelse return null;
-            if (slot.meta.load(.acquire) != packMeta(handle.generation, .live)) return null;
+            const slot = self.lookupLiveLocked(handle) orelse return null;
             return func(&slot.value, ctx);
         }
 
@@ -304,8 +310,7 @@ pub fn SlotTable(comptime T: type) type {
             std.debug.assert(new_gen != 0);
             self.mu.lock();
             defer self.mu.unlock();
-            const slot = self.slotPtr(handle.slot).?;
-            std.debug.assert(slot.meta.load(.acquire) == packMeta(handle.generation, .live));
+            const slot = self.lookupLiveLocked(handle).?;
             slot.meta.store(packMeta(new_gen, .live), .release);
             return .{ .slot = handle.slot, .generation = new_gen };
         }

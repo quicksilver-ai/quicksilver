@@ -435,7 +435,10 @@ fn commit(p: H) Error!void {
     const c = as(Command,p);
     if (c.failure) |err| return err;
     const s = c.stream;
-    try s.d.push();
+    s.d.push() catch |err| {
+        c.failure = err;
+        return err;
+    };
     defer s.d.pop();
     c.submitted = true;
     for (c.launches.items) |*item| {

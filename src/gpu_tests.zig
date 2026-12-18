@@ -4464,13 +4464,6 @@ test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves retur
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    // K01: wait before commit returns CommandBufferExecutionFailed instead of hanging forever.
-    {
-        var cb = try ctx.beginCommandBuffer(false);
-        defer cb.release();
-        try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
-    }
-
     // K02: second commit returns CommandBufferCommitFailed instead of Metal assertion abort.
     {
         var cb = try ctx.beginCommandBuffer(false);
@@ -4508,5 +4501,13 @@ test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves retur
         defer enc.end();
         try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
         try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+    }
+
+    // K01 (placed last so a regression hang cannot block K02-K05): wait before commit returns
+    // CommandBufferExecutionFailed instead of hanging forever.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
     }
 }

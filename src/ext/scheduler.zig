@@ -178,7 +178,6 @@ pub const DoubleBufferedScheduler = struct {
         if (ticket.signal_value != self.committed_timeline + 1 or ticket.signal_value != self.slot_signal[ticket.slot]) {
             return Error.UnsupportedOperation;
         }
-        if (cb.raw == null) return Error.CommandBufferCommitFailed;
         try cb.commitAsync();
         self.recording_slot = null;
         self.inflight[ticket.slot] = cb.take();

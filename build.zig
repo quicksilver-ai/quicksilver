@@ -273,6 +273,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_cmdbuf_audit = b.addRunArtifact(cmdbuf_audit_exe);
     run_cmdbuf_audit.addDirectoryArg(b.path("src/backend"));
+    run_cmdbuf_audit.addFileArg(b.path("include/quicksilver_backend.h"));
+    run_cmdbuf_audit.addFileArg(b.path("include/quicksilver_ext.h"));
     test_step.dependOn(&run_cmdbuf_audit.step);
 
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
