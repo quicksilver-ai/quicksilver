@@ -1,11 +1,11 @@
 module QuickProof
-  # Sole owner of obligation claim_kind and required status (#238/#239).
+  # Sole owner of obligation claim_kind, category, and required status (#238/#240).
   # Policy states claims only; it never carries evidence or hashes.
   class Policy
     FILE_NAME = 'policy.tsv'.freeze
     HEADER_COLUMNS = %w[unit_glob claim_kind required].freeze
 
-    Row = Struct.new(:line, :unit_glob, :claim_kind, :required, :regex) do
+    Row = Struct.new(:line, :unit_glob, :claim_kind, :required, :category, :regex) do
       def specificity
         [unit_glob.each_char.count { |c| c != '*' && c != '?' }, unit_glob.length]
       end
@@ -21,6 +21,12 @@ module QuickProof
       env_path = ENV['QUICKPROOF_POLICY']
       return env_path if env_path && !env_path.empty?
       File.expand_path('../../../policy.tsv', __dir__)
+    end
+
+    def self.category_for_claim_kind(claim_kind)
+      return 'device' if claim_kind == 'device' || claim_kind.start_with?('device-')
+      return 'model' if claim_kind == 'model' || claim_kind.start_with?('model-')
+      'code'
     end
 
     def self.compile_glob(glob)
@@ -78,12 +84,46 @@ module QuickProof
                    end
 
         seen_globs[glob] = line_no
-        rows << Row.new(line_no, glob, kind, required, compile_glob(glob)).freeze
+        cat = category_for_claim_kind(kind)
+        rows << Row.new(line_no, glob, kind, required, cat, compile_glob(glob)).freeze
       end
 
       raise ArgumentError, "#{source}: missing header #{HEADER_COLUMNS.join("\t")}" unless header_seen
       raise ArgumentError, "#{source}: policy must contain at least one row" if rows.empty?
       new(rows, source: source)
+    end
+
+    def self.diff(base_policy, head_policy)
+      base_map = base_policy ? base_policy.rows.each_with_object({}) { |r, h| h[r.unit_glob] = r } : {}
+      head_map = head_policy ? head_policy.rows.each_with_object({}) { |r, h| h[r.unit_glob] = r } : {}
+      all_globs = (base_map.keys | head_map.keys).sort
+
+      added = []
+      removed = []
+      changed = []
+      all_globs.each do |glob|
+        b = base_map[glob]
+        h = head_map[glob]
+        if b.nil?
+          added << {'unit_glob' => glob, 'claim_kind' => h.claim_kind, 'required' => h.required, 'category' => h.category}
+        elsif h.nil?
+          removed << {'unit_glob' => glob, 'claim_kind' => b.claim_kind, 'required' => b.required, 'category' => b.category}
+        elsif b.claim_kind != h.claim_kind || b.required != h.required || b.category != h.category
+          changed << {
+            'unit_glob' => glob,
+            'from' => {'claim_kind' => b.claim_kind, 'required' => b.required, 'category' => b.category},
+            'to' => {'claim_kind' => h.claim_kind, 'required' => h.required, 'category' => h.category},
+            'demoted' => (b.required && !h.required)
+          }
+        end
+      end
+
+      {
+        'added' => added,
+        'removed' => removed,
+        'changed' => changed,
+        'has_changes' => !(added.empty? && removed.empty? && changed.empty?)
+      }
     end
 
     def initialize(rows, source: FILE_NAME)
@@ -116,7 +156,14 @@ module QuickProof
     end
 
     def summary
-      @rows.map { |r| {'unit_glob' => r.unit_glob, 'claim_kind' => r.claim_kind, 'required' => r.required} }
+      @rows.map do |r|
+        {
+          'unit_glob' => r.unit_glob,
+          'claim_kind' => r.claim_kind,
+          'required' => r.required,
+          'category' => r.category
+        }
+      end
     end
   end
 end
