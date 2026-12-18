@@ -509,60 +509,82 @@ class HomologyGenerateTests(unittest.TestCase):
         self.assertIn("differs from AST mismatch", str(cm.exception))
 
     def test_binding_ast_validation(self) -> None:
+        import hashlib
         import tempfile
 
         qs_params = [
-            {"name": "x", "qual": "const device bfloat16_t *", "desugared": "const device bfloat16_t *", "attrs": ["MetalBufferIndexAttr"]},
-            {"name": "w", "qual": "const device bfloat16_t *", "desugared": "const device bfloat16_t *", "attrs": ["MetalBufferIndexAttr"]},
-            {"name": "out", "qual": "device bfloat16_t *", "desugared": "device bfloat16_t *", "attrs": ["MetalBufferIndexAttr"]},
-            {"name": "p", "qual": "const constant QsRmsNormParams &", "desugared": "const constant QsRmsNormParams &", "attrs": ["MetalBufferIndexAttr"]},
-            {"name": "tgid", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadGroupPosGridAttr"]},
-            {"name": "tid", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadIndexGroupAttr"]},
-            {"name": "lsize", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadsPerGroupAttr"]},
-            {"name": "lane", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadIndexSIMDGroupAttr"]},
-            {"name": "sgi", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalSIMDGroupIndexGroupAttr"]},
+            {"name": "x", "qual": "const device bfloat16_t *", "desugared": "const device bfloat16_t *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": ["MetalBufferIndexAttr"]},
+            {"name": "w", "qual": "const device bfloat16_t *", "desugared": "const device bfloat16_t *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": ["MetalBufferIndexAttr"]},
+            {"name": "out", "qual": "device bfloat16_t *", "desugared": "device bfloat16_t *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": ["MetalBufferIndexAttr"]},
+            {"name": "p", "qual": "const constant QsRmsNormParams &", "desugared": "const constant QsRmsNormParams &", "addr_space": "constant", "is_ptr": False, "is_ref": True, "attrs": ["MetalBufferIndexAttr"]},
+            {"name": "tgid", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalThreadGroupPosGridAttr"]},
+            {"name": "tid", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalThreadIndexGroupAttr"]},
+            {"name": "lsize", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalThreadsPerGroupAttr"]},
+            {"name": "lane", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalThreadIndexSIMDGroupAttr"]},
+            {"name": "sgi", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalSIMDGroupIndexGroupAttr"]},
         ]
         mlx_params = [
-            {"name": "x", "qual": "const device bfloat *", "desugared": "const device bfloat *", "attrs": []},
-            {"name": "w", "qual": "const device bfloat *", "desugared": "const device bfloat *", "attrs": []},
-            {"name": "out", "qual": "device bfloat *", "desugared": "device bfloat *", "attrs": []},
-            {"name": "eps", "qual": "const constant float &", "desugared": "const constant float &", "attrs": []},
-            {"name": "axis_size", "qual": "const constant uint &", "desugared": "const constant unsigned int &", "attrs": []},
-            {"name": "w_stride", "qual": "const constant uint &", "desugared": "const constant unsigned int &", "attrs": []},
-            {"name": "gid", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadGroupPosGridAttr"]},
-            {"name": "lid", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadPosGroupAttr"]},
-            {"name": "lsize", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadsPerGroupAttr"]},
-            {"name": "simd_lane_id", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalThreadIndexSIMDGroupAttr"]},
-            {"name": "simd_group_id", "qual": "uint", "desugared": "unsigned int", "attrs": ["MetalSIMDGroupIndexGroupAttr"]},
+            {"name": "x", "qual": "const device bfloat *", "desugared": "const device bfloat *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": []},
+            {"name": "w", "qual": "const device bfloat *", "desugared": "const device bfloat *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": []},
+            {"name": "out", "qual": "device bfloat *", "desugared": "device bfloat *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": []},
+            {"name": "eps", "qual": "const constant float &", "desugared": "const constant float &", "addr_space": "constant", "is_ptr": False, "is_ref": True, "attrs": []},
+            {"name": "axis_size", "qual": "const constant uint &", "desugared": "const constant unsigned int &", "addr_space": "constant", "is_ptr": False, "is_ref": True, "attrs": []},
+            {"name": "w_stride", "qual": "const constant uint &", "desugared": "const constant unsigned int &", "addr_space": "constant", "is_ptr": False, "is_ref": True, "attrs": []},
+            {"name": "gid", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalThreadGroupPosGridAttr"]},
+            {"name": "lid", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalThreadPosGroupAttr"]},
+            {"name": "lsize", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalThreadsPerGroupAttr"]},
+            {"name": "simd_lane_id", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalThreadIndexSIMDGroupAttr"]},
+            {"name": "simd_group_id", "qual": "uint", "desugared": "unsigned int", "addr_space": "", "is_ptr": False, "is_ref": False, "attrs": ["MetalSIMDGroupIndexGroupAttr"]},
         ]
-        qs_k = {
-            ("src/metal/qs_ops.metal", "qs_rms_norm_mlx_bf16"): {
-                "span": "290-395",
-                "bytes": [b"kernel void qs_rms_norm_mlx_bf16() {}"],
-                "switch_cases": [],
-                "op_eq_cases": [],
-                "kind": "kernel",
-                "params": qs_params,
-                "device_buffers": gen.extract_device_buffers(qs_params),
-                "template_type_params": [],
+        mlx_single_params = [p for p in mlx_params if p["name"] != "lsize"]
+
+        def make_qs_k(params_list: list[dict]) -> dict:
+            return {
+                ("src/metal/qs_ops.metal", "qs_rms_norm_mlx_bf16"): {
+                    "span": "290-395",
+                    "bytes": [b"kernel void qs_rms_norm_mlx_bf16() {}"],
+                    "switch_cases": [],
+                    "op_eq_cases": [],
+                    "kind": "kernel",
+                    "params": params_list,
+                    "device_buffers": gen.extract_device_buffers(params_list),
+                    "template_type_params": [],
+                }
             }
-        }
+
+        qs_k = make_qs_k(qs_params)
         qs_structs = {("src/metal/qs_ops.metal", "QsRmsNormParams"): {"M", "H", "eps", "has_weight"}}
         mlx_decls = {
             ("mlx/backend/metal/kernels/rms_norm.metal", "rms_looped"): {
                 "span": "mlx/backend/metal/kernels/rms_norm.metal:83-157",
                 "sha256": "f" * 64,
-            }
+            },
+            ("mlx/backend/metal/kernels/rms_norm.metal", "rms_single_row"): {
+                "span": "mlx/backend/metal/kernels/rms_norm.metal:13-81",
+                "sha256": "e" * 64,
+            },
         }
-        mlx_insts = {
-            ("mlx/backend/metal/kernels/rms_norm.metal", "rms_loopedbfloat16"): {
-                "template_name": "rms_looped",
-                "template_args": ["bfloat16_t", "4"],
-                "params": mlx_params,
-                "device_buffers": gen.extract_device_buffers(mlx_params),
-                "source_metal": "mlx/backend/metal/kernels/rms_norm.metal",
+
+        def make_mlx_insts(looped_params: list[dict], single_params: list[dict] | None = None) -> dict:
+            sp = single_params if single_params is not None else mlx_single_params
+            return {
+                ("mlx/backend/metal/kernels/rms_norm.metal", "rms_loopedbfloat16"): {
+                    "template_name": "rms_looped",
+                    "template_args": ["bfloat16_t", "4"],
+                    "params": looped_params,
+                    "device_buffers": gen.extract_device_buffers(looped_params),
+                    "source_metal": "mlx/backend/metal/kernels/rms_norm.metal",
+                },
+                ("mlx/backend/metal/kernels/rms_norm.metal", "rmsbfloat16"): {
+                    "template_name": "rms_single_row",
+                    "template_args": ["bfloat16_t", "4"],
+                    "params": sp,
+                    "device_buffers": gen.extract_device_buffers(sp),
+                    "source_metal": "mlx/backend/metal/kernels/rms_norm.metal",
+                },
             }
-        }
+
+        mlx_insts = make_mlx_insts(mlx_params)
         row = {
             "qs_file": "src/metal/qs_ops.metal",
             "qs_kernel": "qs_rms_norm_mlx_bf16[path=looped]",
@@ -576,13 +598,40 @@ class HomologyGenerateTests(unittest.TestCase):
             "binding": "targets/bindings/rms_norm.json",
             "notes": "rms_norm looped",
         }
+        single_row = dict(
+            row,
+            qs_kernel="qs_rms_norm_mlx_bf16[path=single_row_aligned]",
+            mlx_kernel="rms_single_row",
+            template_instantiation="rmsbfloat16",
+        )
         qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
+        real_binding_bytes = (qs_dir / "targets/bindings/rms_norm.json").read_bytes()
+        real_binding_sha = hashlib.sha256(real_binding_bytes).hexdigest()
+
+        # Valid looped + single_row (with QS-only lsize builtin) and exact file sha256 (kills C4).
         out = gen.build_tsv_rows(
-            [row], qs_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
+            [row, single_row], qs_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
         )
         self.assertEqual(out[0][10], "targets/bindings/rms_norm.json")
-        self.assertEqual(len(out[0][11]), 64)
+        self.assertEqual(out[0][11], real_binding_sha)
+        self.assertEqual(out[1][11], real_binding_sha)
 
+        def run_with_mutated_binding(mutate_fn, target_row=row, qk=qs_k, mi=mlx_insts, expected_err=""):
+            with tempfile.TemporaryDirectory() as td:
+                td_path = pathlib.Path(td)
+                bdir = td_path / "targets/bindings"
+                bdir.mkdir(parents=True)
+                doc = json.loads(real_binding_bytes.decode("utf-8"))
+                mutate_fn(doc)
+                (bdir / "rms_norm.json").write_text(json.dumps(doc), encoding="utf-8")
+                with self.assertRaises(RuntimeError) as cm:
+                    gen.build_tsv_rows(
+                        [target_row], qk, {}, mlx_decls, mi, qs_structs=qs_structs, qs_dir=td_path
+                    )
+                if expected_err:
+                    self.assertIn(expected_err, str(cm.exception))
+
+        # Renamed QS struct field.
         renamed_struct = {("src/metal/qs_ops.metal", "QsRmsNormParams"): {"M", "hidden", "eps", "has_weight"}}
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows(
@@ -590,60 +639,199 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("unknown field 'H'", str(cm.exception))
 
-        bad_mlx_params = [dict(p, name="dim") if p["name"] == "axis_size" else p for p in mlx_params]
-        bad_mlx_insts = {
-            ("mlx/backend/metal/kernels/rms_norm.metal", "rms_loopedbfloat16"): dict(
-                mlx_insts[("mlx/backend/metal/kernels/rms_norm.metal", "rms_loopedbfloat16")],
-                params=bad_mlx_params,
-            )
-        }
+        # Renamed QS parameter (kills C8).
+        renamed_qs_p = [dict(p, name="params") if p["name"] == "p" else p for p in qs_params]
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows(
-                [row], qs_k, {}, mlx_decls, bad_mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
+                [row], make_qs_k(renamed_qs_p), {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
+            )
+        self.assertIn("unknown QS param 'p'", str(cm.exception))
+
+        # Unbound MLX scalar param.
+        bad_mlx_scalar = [dict(p, name="dim") if p["name"] == "axis_size" else p for p in mlx_params]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(
+                [row], qs_k, {}, mlx_decls, make_mlx_insts(bad_mlx_scalar), qs_structs=qs_structs, qs_dir=qs_dir
             )
         self.assertIn("unbound MLX scalar param", str(cm.exception))
 
-        wrong_attr_params = [
+        # Unbound MLX device buffer (kills C6).
+        extra_mlx_buf = mlx_params + [
+            {"name": "bias", "qual": "const device bfloat *", "desugared": "const device bfloat *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": []}
+        ]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(
+                [row], qs_k, {}, mlx_decls, make_mlx_insts(extra_mlx_buf), qs_structs=qs_structs, qs_dir=qs_dir
+            )
+        self.assertIn("unbound MLX device buffer(s): ['bias']", str(cm.exception))
+
+        # Wrong QS builtin attr.
+        wrong_qs_attr = [
             dict(p, attrs=["MetalThreadIndexSIMDGroupAttr"]) if p["name"] == "tgid" else p
             for p in qs_params
         ]
-        wrong_attr_k = {
-            ("src/metal/qs_ops.metal", "qs_rms_norm_mlx_bf16"): dict(
-                qs_k[("src/metal/qs_ops.metal", "qs_rms_norm_mlx_bf16")],
-                params=wrong_attr_params,
-            )
-        }
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows(
-                [row], wrong_attr_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
+                [row], make_qs_k(wrong_qs_attr), {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
             )
         self.assertIn("do not match builtin role 'threadgroup_position_in_grid'", str(cm.exception))
 
+        # Wrong MLX builtin attr (kills C2).
+        wrong_mlx_attr = [
+            dict(p, attrs=["MetalThreadIndexSIMDGroupAttr"]) if p["name"] == "gid" else p
+            for p in mlx_params
+        ]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(
+                [row], qs_k, {}, mlx_decls, make_mlx_insts(wrong_mlx_attr), qs_structs=qs_structs, qs_dir=qs_dir
+            )
+        self.assertIn("MLX param 'gid' attrs", str(cm.exception))
+
+        # Path escape.
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows(
                 [dict(row, binding="../escape.json")],
-                qs_k,
-                {},
-                mlx_decls,
-                mlx_insts,
-                qs_structs=qs_structs,
-                qs_dir=qs_dir,
+                qs_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir,
             )
         self.assertIn("Invalid binding path", str(cm.exception))
 
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            bdir = td_path / "targets/bindings"
-            bdir.mkdir(parents=True)
-            doc = json.loads((qs_dir / "targets/bindings/rms_norm.json").read_text(encoding="utf-8"))
-            doc["bindings"]["qs_rms_norm_mlx_bf16[path=looped]"]["mlx_host_name"] = "rmsbfloat16"
-            (bdir / "rms_norm.json").write_text(json.dumps(doc), encoding="utf-8")
-            with self.assertRaises(RuntimeError) as cm:
-                gen.build_tsv_rows(
-                    [row], qs_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=td_path
-                )
-            self.assertIn("mlx_host_name='rmsbfloat16' != 'rms_loopedbfloat16'", str(cm.exception))
+        # Blocker 1: unbound builtins (dropping simd_lane_id or gid) and unpaired when MLX has it.
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["builtins"].pop(),
+            expected_err="unbound MLX builtin param(s): ['simd_group_id']",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["builtins"][2].update({"mlx_param": None, "reason": "fake"}),
+            expected_err="mlx_param is null for role 'threads_per_threadgroup' but MLX AST has",
+        )
+        # Unbound QS builtin on single_row (dropping QS-only lsize).
+        run_with_mutated_binding(
+            lambda d: d["bindings"][single_row["qs_kernel"]].update(
+                {"builtins": [b for b in d["bindings"][single_row["qs_kernel"]]["builtins"] if b["qs_param"] != "lsize"]}
+            ),
+            target_row=single_row,
+            expected_err="unbound QS builtin param(s): ['lsize']",
+        )
 
+        # Blocker 1: aliased buffer map (MLX out -> QS x) and unbound QS device buffer.
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["buffers"]["out"].update({"qs_param": "x"}),
+            expected_err="bound more than once",
+        )
+        # Writable MLX buffer cannot bind read-only QS buffer (1:1 swap of x <-> out).
+        run_with_mutated_binding(
+            lambda d: (
+                d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["buffers"]["x"].update({"qs_param": "out"}),
+                d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["buffers"]["out"].update({"qs_param": "x"}),
+            ),
+            expected_err="writable MLX buffer 'out' cannot bind read-only QS buffer 'x'",
+        )
+        # C7: qs_param naming a non-device-buffer QS param ('p').
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["buffers"]["w"].update({"qs_param": "p"}),
+            expected_err="qs_param 'p' is not a QS device buffer",
+        )
+
+        # Blocker 2: expression parsing + AST name derivation (no qs_refs) + closed schema + const_buffer.
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["scalars"]["eps"].update({"expr": "p.epsilon"}),
+            expected_err="unknown field 'epsilon'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["scalars"]["eps"].update({"qs_refs": ["p.eps"]}),
+            expected_err="unknown key(s): ['qs_refs']",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]].update({"domain": "p.hidden > 4096"}),
+            expected_err="unknown field 'hidden'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["launch_grid"].update({"lsize_expr": "))((not an expr"}),
+            expected_err="invalid expression",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["launch_grid"].update({"tgid_bound": "tgid < p.rows"}),
+            expected_err="unknown field 'rows'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["launch_grid"].update({"tgid_bound": "gid_bad < p.M"}),
+            expected_err="unknown QS param 'gid_bad'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["buffers"]["x"].update({"row_slice": "tgid * p.width"}),
+            expected_err="unknown field 'width'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
+                {"preconditions": [
+                    "disjoint(x, out)" if p.startswith("disjoint(") else p
+                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
+                ]}
+            ),
+            expected_err="must include disjoint(...) covering all bound QS buffers",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["unweighted"]["buffers"]["w"]["const_buffer"].update({"value": "one"}),
+            expected_err="const_buffer.value: must be a finite number",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["unweighted"]["buffers"]["w"]["const_buffer"].update({"len": 0}),
+            expected_err="const_buffer.len: must be an integer >= 1",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["unweighted"]["buffers"]["w"]["const_buffer"].update({"dtype": "float"}),
+            expected_err="const_buffer.dtype: 'float'",
+        )
+        run_with_mutated_binding(
+            lambda d: (
+                d["bindings"][row["qs_kernel"]]["variants"]["weighted"].__setitem__(
+                    "precondtions", d["bindings"][row["qs_kernel"]]["variants"]["weighted"].pop("preconditions")
+                )
+            ),
+            expected_err="unknown key(s): ['precondtions']",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
+                {"preconditions": [p for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"] if "has_weight" not in p]}
+            ),
+            expected_err="unconstrained QS struct field(s) on 'p': ['has_weight']",
+        )
+
+        # Nit 2: 1D threadgroup requirement for thread_index_in_threadgroup <-> thread_position_in_threadgroup.
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["launch_grid"].update({"threadgroup_dims": "2D"}),
+            expected_err="requires launch_grid.threadgroup_dims == '1D'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
+                {"preconditions": [p for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"] if "threadgroup_dim_y" not in p]}
+            ),
+            expected_err="requires precondition threadgroup_dim_y == 1 && threadgroup_dim_z == 1",
+        )
+
+        # Kills C9 (schema), Nit 4 (family), C10 (mlx_kernel), mlx_host_name, qs_kernel.
+        run_with_mutated_binding(
+            lambda d: d.update({"schema": "quicksilver/homology-binding/v999"}),
+            expected_err="has schema 'quicksilver/homology-binding/v999'",
+        )
+        run_with_mutated_binding(
+            lambda d: d.update({"family": "elem_unary"}),
+            expected_err="has family 'elem_unary' != row family 'norm_rope_softmax'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]].update({"mlx_kernel": "rms_single_row"}),
+            expected_err="mlx_kernel='rms_single_row' != 'rms_looped'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]].update({"mlx_host_name": "rmsbfloat16"}),
+            expected_err="mlx_host_name='rmsbfloat16' != 'rms_loopedbfloat16'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]].update({"qs_kernel": "qs_other"}),
+            expected_err="qs_kernel='qs_other' != 'qs_rms_norm_mlx_bf16'",
+        )
+
+        # Binding rejected on non-homologous and adapted rows (kills C5).
         nh_k = {
             ("src/metal/qs_ops.metal", "qs_native_demo"): {
                 "span": "1-3",
@@ -672,6 +860,17 @@ class HomologyGenerateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows([nh_row], nh_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir)
         self.assertIn("non-homologous row must not declare a binding", str(cm.exception))
+
+        adapted_mlx_params = [
+            dict(p, qual="device float *", desugared="device float *") if p["name"] == "out" else p
+            for p in mlx_params
+        ]
+        adapted_row = dict(row, kind="adapted", notes="buf_mismatch=rw:out:bfloat16_t!=float")
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(
+                [adapted_row], qs_k, {}, mlx_decls, make_mlx_insts(adapted_mlx_params), qs_structs=qs_structs, qs_dir=qs_dir
+            )
+        self.assertIn("adapted row must not declare a 1:1 binding", str(cm.exception))
 
     def test_vl_d_fail_closed_gates(self) -> None:
         qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"

@@ -25,6 +25,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -63,6 +64,13 @@ BUILTIN_ROLE_ATTRS: dict[str, set[str]] = {
     "thread_index_in_simdgroup": {"MetalThreadIndexSIMDGroupAttr"},
     "simdgroup_index_in_threadgroup": {"MetalSIMDGroupIndexGroupAttr"},
 }
+ALL_BUILTIN_ATTRS: set[str] = set().union(*BUILTIN_ROLE_ATTRS.values())
+ALLOWED_ENV_CONSTS: set[str] = {
+    "mlx_max_total_threads_per_threadgroup",
+    "threadgroup_dim_y",
+    "threadgroup_dim_z",
+}
+VALID_THREADGROUP_DIMS: set[str] = {"1D", "2D", "3D"}
 
 # Production inline MSL discovery scope limit: only SPLITK_ACCUM_SOURCE in
 # src/mlx_nax_gemm.zig is scanned; new production inline MSL kernels elsewhere
@@ -222,12 +230,44 @@ def canon_element_type(raw: str) -> str:
     return aliases.get(t_base, t_base)
 
 
+def param_addr_space(p: dict) -> str:
+    """Return AST address space ('device'|'constant'|'threadgroup'|'thread'|'')."""
+    if "addr_space" in p:
+        return str(p["addr_space"] or "")
+    q = p.get("desugared") or p.get("qual") or ""
+    for space in ("device", "constant", "threadgroup", "thread"):
+        if re.search(rf"\b{space}\b", q):
+            return space
+    return ""
+
+
+def param_is_ptr(p: dict) -> bool:
+    if "is_ptr" in p:
+        return bool(p["is_ptr"])
+    q = (p.get("desugared") or p.get("qual") or "").rstrip()
+    return q.endswith("*")
+
+
+def classify_param(p: dict) -> str:
+    """Classify a ParmVarDecl strictly from AST attrs and address space."""
+    attrs = set(p.get("attrs", []))
+    if attrs & ALL_BUILTIN_ATTRS:
+        return "builtin"
+    space = param_addr_space(p)
+    is_ptr = param_is_ptr(p)
+    if space == "device" and is_ptr:
+        return "device_buffer"
+    if space == "constant" and not is_ptr:
+        return "constant_scalar"
+    return "other"
+
+
 def extract_device_buffers(params: list[dict]) -> list[tuple[str, str, str]]:
     """Return [(ro|rw, param_name, canonical_element_type), ...] for all device pointer parameters."""
     bufs: list[tuple[str, str, str]] = []
     for p in params:
-        q = p.get("desugared") or p.get("qual") or ""
-        if "device" in q and "*" in q:
+        if classify_param(p) == "device_buffer":
+            q = p.get("desugared") or p.get("qual") or ""
             mode = "ro" if re.search(r"\bconst\b", q) else "rw"
             bufs.append((mode, p.get("name", ""), canon_element_type(q)))
     return bufs
@@ -924,10 +964,227 @@ def parse_declared_buffer_mismatch(notes: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+_EXPR_TOKEN_RE = re.compile(
+    r"\s*(?:(?P<op>&&|==|!=|<=|>=|[<>+\-*/%(),])"
+    r"|(?P<num>[0-9]+)"
+    r"|(?P<ident>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?))"
+)
+
+
+def _tokenize_binding_expr(text: str) -> list[tuple[str, str]]:
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("expression must be a non-empty string")
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        if text[pos].isspace():
+            pos += 1
+            continue
+        m = _EXPR_TOKEN_RE.match(text, pos)
+        if not m:
+            raise ValueError(f"unexpected syntax near {text[pos:]!r}")
+        kind = m.lastgroup or ""
+        val = m.group(kind)
+        pos = m.end()
+        if kind == "num" and pos < n and (text[pos].isalnum() or text[pos] in "._"):
+            raise ValueError(f"invalid numeric literal near {text[m.start():]!r}")
+        if kind == "ident" and pos < n and text[pos] == ".":
+            raise ValueError(f"nested or trailing dot not allowed near {text[m.start():]!r}")
+        tokens.append((kind, val))
+    return tokens
+
+
+class _BindingExprParser:
+    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+        self.tokens = tokens
+        self.pos = 0
+        self.refs: set[str] = set()
+        self.disjoint_groups: list[list[str]] = []
+        self.eq_consts: set[tuple[str, int]] = set()
+
+    def peek(self) -> tuple[str, str] | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def consume(self, expected_op: str | None = None) -> tuple[str, str]:
+        tok = self.peek()
+        if tok is None:
+            raise ValueError(
+                f"unexpected end of expression (expected {expected_op!r})"
+                if expected_op
+                else "unexpected end of expression"
+            )
+        if expected_op is not None and (tok[0] != "op" or tok[1] != expected_op):
+            raise ValueError(f"expected {expected_op!r}, got {tok[1]!r}")
+        self.pos += 1
+        return tok
+
+    def parse_arith(self) -> tuple[str, object]:
+        node = self._add_expr()
+        if self.peek() is not None:
+            raise ValueError(f"unexpected trailing token {self.peek()[1]!r}")
+        return node
+
+    def parse_bool(self) -> None:
+        self._bool_expr()
+        if self.peek() is not None:
+            raise ValueError(f"unexpected trailing token {self.peek()[1]!r}")
+
+    def _bool_expr(self) -> None:
+        self._bool_atom()
+        while self.peek() == ("op", "&&"):
+            self.consume("&&")
+            self._bool_atom()
+
+    def _bool_atom(self) -> None:
+        tok = self.peek()
+        if tok is None:
+            raise ValueError("expected boolean expression")
+        if tok == ("op", "("):
+            saved = self.pos
+            saved_refs = set(self.refs)
+            saved_disj = list(self.disjoint_groups)
+            saved_eq = set(self.eq_consts)
+            try:
+                self.consume("(")
+                self._bool_expr()
+                self.consume(")")
+                return
+            except ValueError:
+                self.pos = saved
+                self.refs = saved_refs
+                self.disjoint_groups = saved_disj
+                self.eq_consts = saved_eq
+        if tok == ("ident", "disjoint") and (
+            self.pos + 1 < len(self.tokens) and self.tokens[self.pos + 1] == ("op", "(")
+        ):
+            self.consume()
+            self.consume("(")
+            args: list[str] = []
+            while True:
+                at = self.consume()
+                if at[0] != "ident" or "." in at[1]:
+                    raise ValueError(f"disjoint(...) expects plain buffer parameter name, got {at[1]!r}")
+                args.append(at[1])
+                self.refs.add(at[1])
+                if self.peek() == ("op", ","):
+                    self.consume(",")
+                    continue
+                break
+            self.consume(")")
+            if len(args) < 2:
+                raise ValueError("disjoint(...) requires at least 2 buffer arguments")
+            if len(set(args)) != len(args):
+                raise ValueError(f"duplicate buffer argument in disjoint({', '.join(args)})")
+            self.disjoint_groups.append(args)
+            return
+        lhs = self._add_expr()
+        op_tok = self.peek()
+        if op_tok is None or op_tok[0] != "op" or op_tok[1] not in ("==", "!=", "<=", ">=", "<", ">"):
+            raise ValueError(
+                f"expected comparison operator, got {op_tok[1]!r}" if op_tok else "expected comparison operator"
+            )
+        op = self.consume()[1]
+        rhs = self._add_expr()
+        if op == "==":
+            if lhs[0] == "ident" and rhs[0] == "num":
+                self.eq_consts.add((str(lhs[1]), int(rhs[1])))
+            elif rhs[0] == "ident" and lhs[0] == "num":
+                self.eq_consts.add((str(rhs[1]), int(lhs[1])))
+
+    def _add_expr(self) -> tuple[str, object]:
+        node = self._mul_expr()
+        while self.peek() in (("op", "+"), ("op", "-")):
+            self.consume()
+            self._mul_expr()
+            node = ("expr", None)
+        return node
+
+    def _mul_expr(self) -> tuple[str, object]:
+        node = self._unary_expr()
+        while self.peek() in (("op", "*"), ("op", "/"), ("op", "%")):
+            self.consume()
+            self._unary_expr()
+            node = ("expr", None)
+        return node
+
+    def _unary_expr(self) -> tuple[str, object]:
+        if self.peek() == ("op", "-"):
+            self.consume("-")
+            sub = self._unary_expr()
+            if sub[0] == "num":
+                return ("num", -int(sub[1]))
+            return ("expr", None)
+        return self._primary()
+
+    def _primary(self) -> tuple[str, object]:
+        tok = self.peek()
+        if tok is None:
+            raise ValueError("expected arithmetic expression")
+        if tok[0] == "num":
+            self.consume()
+            return ("num", int(tok[1]))
+        if tok == ("op", "("):
+            self.consume("(")
+            node = self._add_expr()
+            self.consume(")")
+            return node
+        if tok[0] == "ident":
+            name = self.consume()[1]
+            if self.peek() == ("op", "("):
+                self.consume("(")
+                if name in ("min", "max"):
+                    self._add_expr()
+                    self.consume(",")
+                    self._add_expr()
+                    self.consume(")")
+                    return ("expr", None)
+                if name == "ceil":
+                    self._add_expr()
+                    self.consume(")")
+                    return ("expr", None)
+                raise ValueError(f"unsupported function {name!r} in arithmetic expression")
+            self.refs.add(name)
+            return ("ident", name)
+        raise ValueError(f"unexpected token {tok[1]!r} in arithmetic expression")
+
+
+def parse_binding_arith_expr(text: str) -> set[str]:
+    parser = _BindingExprParser(_tokenize_binding_expr(text))
+    parser.parse_arith()
+    return parser.refs
+
+
+def parse_binding_bool_expr(text: str) -> tuple[set[str], list[list[str]], set[tuple[str, int]]]:
+    parser = _BindingExprParser(_tokenize_binding_expr(text))
+    parser.parse_bool()
+    return parser.refs, parser.disjoint_groups, parser.eq_consts
+
+
 def _strip_struct_type_name(qual: str) -> str:
     t = re.sub(r"\b(const|constant|device|thread|threadgroup|volatile|struct)\b", "", qual)
     t = t.replace("&", "").replace("*", "").strip()
     return re.sub(r"\s+", " ", t)
+
+
+def _check_closed_keys(
+    obj: object,
+    required: set[str],
+    optional: set[str],
+    ctx: str,
+    errs: list[str],
+) -> bool:
+    if not isinstance(obj, dict):
+        errs.append(f"{ctx}: must be a JSON object")
+        return False
+    keys = set(obj.keys())
+    missing = sorted(required - keys)
+    extra = sorted(keys - (required | optional))
+    if missing:
+        errs.append(f"{ctx}: missing required key(s): {missing}")
+    if extra:
+        errs.append(f"{ctx}: unknown key(s): {extra}")
+    return not missing and not extra
 
 
 def validate_binding(
@@ -947,6 +1204,7 @@ def validate_binding(
     errs: list[str] = []
     qs_file = row["qs_file"]
     qs_kernel = row["qs_kernel"]
+    family = row["family"]
     mlx_kernel = row["mlx_kernel"]
     template_inst = row["template_instantiation"]
 
@@ -970,15 +1228,36 @@ def validate_binding(
         binding_cache[binding_ref] = (doc, sha256_bytes([raw_bytes]))
 
     doc, b_sha = binding_cache[binding_ref]
-    if doc.get("schema") != BINDING_SCHEMA:
-        errs.append(
-            f"Binding file {binding_ref!r} has schema {doc.get('schema')!r} != {BINDING_SCHEMA!r}"
-        )
-    bindings_map = doc.get("bindings")
+    _check_closed_keys(
+        doc, {"schema", "family", "bindings"}, {"notes"}, f"Binding file {binding_ref!r}", errs
+    )
+    if isinstance(doc, dict):
+        if doc.get("schema") != BINDING_SCHEMA:
+            errs.append(
+                f"Binding file {binding_ref!r} has schema {doc.get('schema')!r} != {BINDING_SCHEMA!r}"
+            )
+        if doc.get("family") != family:
+            errs.append(
+                f"Binding file {binding_ref!r} has family {doc.get('family')!r} != row family {family!r}"
+            )
+        bindings_map = doc.get("bindings")
+    else:
+        bindings_map = None
+
     if not isinstance(bindings_map, dict) or qs_kernel not in bindings_map:
         return None, errs + [f"Binding file {binding_ref!r} has no entry for {qs_kernel!r}"]
 
     entry = bindings_map[qs_kernel]
+    if not _check_closed_keys(
+        entry,
+        {"qs_kernel", "mlx_kernel", "mlx_host_name", "domain", "launch_grid", "builtins", "variants"},
+        set(),
+        f"Binding {qs_kernel}",
+        errs,
+    ):
+        if not isinstance(entry, dict):
+            return None, errs
+
     if entry.get("qs_kernel") != base_name:
         errs.append(
             f"Binding {qs_kernel} qs_kernel={entry.get('qs_kernel')!r} != {base_name!r}"
@@ -995,7 +1274,56 @@ def validate_binding(
     qs_params = {p["name"]: p for p in qs_kinfo.get("params", []) if p.get("name")}
     mlx_params = {p["name"]: p for p in mlx_iinfo.get("params", []) if p.get("name")}
 
-    def check_qs_ref(ref: str, ctx: str) -> None:
+    qs_dev_bufs: set[str] = set()
+    qs_const_scalars: set[str] = set()
+    qs_builtin_params: set[str] = set()
+    qs_buf_info: dict[str, tuple[str, str]] = {}
+    for pname, p in qs_params.items():
+        cls = classify_param(p)
+        if cls == "device_buffer":
+            qs_dev_bufs.add(pname)
+            q = p.get("desugared") or p.get("qual") or ""
+            mode = "ro" if re.search(r"\bconst\b", q) else "rw"
+            qs_buf_info[pname] = (mode, canon_element_type(q))
+        elif cls == "constant_scalar":
+            qs_const_scalars.add(pname)
+        elif cls == "builtin":
+            qs_builtin_params.add(pname)
+        else:
+            errs.append(
+                f"Binding {qs_kernel}: unclassified QS AST param {pname!r} ({p.get('qual')!r})"
+            )
+
+    mlx_dev_bufs: set[str] = set()
+    mlx_const_scalars: set[str] = set()
+    mlx_builtin_params: set[str] = set()
+    mlx_buf_info: dict[str, tuple[str, str]] = {}
+    for pname, p in mlx_params.items():
+        cls = classify_param(p)
+        if cls == "device_buffer":
+            mlx_dev_bufs.add(pname)
+            q = p.get("desugared") or p.get("qual") or ""
+            mode = "ro" if re.search(r"\bconst\b", q) else "rw"
+            mlx_buf_info[pname] = (mode, canon_element_type(q))
+        elif cls == "constant_scalar":
+            mlx_const_scalars.add(pname)
+        elif cls == "builtin":
+            mlx_builtin_params.add(pname)
+        else:
+            errs.append(
+                f"Binding {qs_kernel}: unclassified MLX AST param {pname!r} ({p.get('qual')!r})"
+            )
+
+    def struct_fields_for_qs_param(pname: str) -> set[str] | None:
+        p = qs_params.get(pname)
+        if not p:
+            return None
+        stype = _strip_struct_type_name(p.get("qual", ""))
+        return qs_structs.get((qs_file, stype)) or qs_structs.get((qs_file, stype.split("::")[-1]))
+
+    def check_qs_ref(ref: str, ctx: str, *, allow_env: bool = False) -> None:
+        if allow_env and ref in ALLOWED_ENV_CONSTS:
+            return
         if "." in ref:
             pname, fname = ref.split(".", 1)
             if pname not in qs_params:
@@ -1003,10 +1331,8 @@ def validate_binding(
                     f"Binding {qs_kernel} ({ctx}): unknown QS param {pname!r} in ref {ref!r}"
                 )
                 return
+            fields = struct_fields_for_qs_param(pname)
             stype = _strip_struct_type_name(qs_params[pname].get("qual", ""))
-            fields = qs_structs.get((qs_file, stype)) or qs_structs.get(
-                (qs_file, stype.split("::")[-1])
-            )
             if not fields:
                 errs.append(
                     f"Binding {qs_kernel} ({ctx}): QS param {pname!r} type {stype!r} "
@@ -1024,130 +1350,363 @@ def validate_binding(
                     f"(AST params: {sorted(qs_params)})"
                 )
 
+    entry_refs: set[str] = set()
+
+    domain = entry.get("domain")
+    try:
+        dom_refs, _, _ = parse_binding_bool_expr(domain)
+        entry_refs.update(dom_refs)
+        for ref in sorted(dom_refs):
+            check_qs_ref(ref, "domain")
+    except ValueError as exc:
+        errs.append(f"Binding {qs_kernel} (domain): invalid expression {domain!r}: {exc}")
+
     launch_grid = entry.get("launch_grid")
-    if not isinstance(launch_grid, dict) or not launch_grid.get("lsize_expr"):
-        errs.append(f"Binding {qs_kernel}: missing launch_grid.lsize_expr")
-    else:
-        for ref in launch_grid.get("qs_refs", []):
-            check_qs_ref(ref, "launch_grid")
+    tg_dims = ""
+    if _check_closed_keys(
+        launch_grid,
+        {"threadgroup_dims", "lsize_expr", "tgid_bound"},
+        set(),
+        f"Binding {qs_kernel}.launch_grid",
+        errs,
+    ):
+        tg_dims = launch_grid.get("threadgroup_dims", "")
+        if tg_dims not in VALID_THREADGROUP_DIMS:
+            errs.append(
+                f"Binding {qs_kernel}.launch_grid: threadgroup_dims {tg_dims!r} "
+                f"must be one of {sorted(VALID_THREADGROUP_DIMS)}"
+            )
+        try:
+            ls_refs = parse_binding_arith_expr(launch_grid["lsize_expr"])
+            entry_refs.update(ls_refs)
+            for ref in sorted(ls_refs):
+                check_qs_ref(ref, "launch_grid.lsize_expr")
+        except ValueError as exc:
+            errs.append(
+                f"Binding {qs_kernel} (launch_grid.lsize_expr): invalid expression "
+                f"{launch_grid['lsize_expr']!r}: {exc}"
+            )
+        try:
+            tg_refs, _, _ = parse_binding_bool_expr(launch_grid["tgid_bound"])
+            entry_refs.update(tg_refs)
+            for ref in sorted(tg_refs):
+                check_qs_ref(ref, "launch_grid.tgid_bound")
+        except ValueError as exc:
+            errs.append(
+                f"Binding {qs_kernel} (launch_grid.tgid_bound): invalid expression "
+                f"{launch_grid['tgid_bound']!r}: {exc}"
+            )
 
     builtins = entry.get("builtins")
+    requires_1d_threadgroup = False
     if not isinstance(builtins, list) or not builtins:
         errs.append(f"Binding {qs_kernel}: builtins must be a non-empty list")
     else:
-        for bi in builtins:
-            role = bi.get("role", "")
-            qp = bi.get("qs_param", "")
-            mp = bi.get("mlx_param", "")
+        seen_roles: set[str] = set()
+        bound_qs_builtins: set[str] = set()
+        bound_mlx_builtins: set[str] = set()
+        for idx, bi in enumerate(builtins):
+            bctx = f"Binding {qs_kernel}.builtins[{idx}]"
+            if not _check_closed_keys(bi, {"role", "qs_param", "mlx_param"}, {"reason"}, bctx, errs):
+                continue
+            role = bi["role"]
+            qp = bi["qs_param"]
+            mp = bi["mlx_param"]
             allowed = BUILTIN_ROLE_ATTRS.get(role)
             if not allowed:
-                errs.append(f"Binding {qs_kernel}: unknown builtin role {role!r}")
+                errs.append(f"{bctx}: unknown builtin role {role!r}")
                 continue
-            if qp not in qs_params:
-                errs.append(f"Binding {qs_kernel}: unknown QS builtin param {qp!r}")
-            else:
-                q_attrs = set(qs_params[qp].get("attrs", []))
-                if not (q_attrs & allowed):
-                    errs.append(
-                        f"Binding {qs_kernel}: QS param {qp!r} attrs {sorted(q_attrs)} "
-                        f"do not match builtin role {role!r} ({sorted(allowed)})"
-                    )
-            if mp not in mlx_params:
-                errs.append(f"Binding {qs_kernel}: unknown MLX builtin param {mp!r}")
-            else:
-                m_attrs = set(mlx_params[mp].get("attrs", []))
-                if not (m_attrs & allowed):
-                    errs.append(
-                        f"Binding {qs_kernel}: MLX param {mp!r} attrs {sorted(m_attrs)} "
-                        f"do not match builtin role {role!r} ({sorted(allowed)})"
-                    )
+            if role in seen_roles:
+                errs.append(f"{bctx}: duplicate builtin role {role!r}")
+                continue
+            seen_roles.add(role)
+            if qp is None and mp is None:
+                errs.append(f"{bctx}: at least one of qs_param/mlx_param must be non-null")
+                continue
+            if (qp is None or mp is None):
+                reason = bi.get("reason")
+                if not isinstance(reason, str) or not reason.strip():
+                    errs.append(f"{bctx}: unpaired builtin requires non-empty reason")
+            elif "reason" in bi:
+                errs.append(f"{bctx}: reason is only allowed on unpaired builtins")
 
-    mlx_dev_bufs = {
-        p["name"]
-        for p in mlx_iinfo.get("params", [])
-        if p.get("name") and "device" in (p.get("desugared") or p.get("qual") or "") and "*" in (p.get("desugared") or p.get("qual") or "")
-    }
-    mlx_const_scalars = {
-        p["name"]
-        for p in mlx_iinfo.get("params", [])
-        if p.get("name") and "constant" in (p.get("desugared") or p.get("qual") or "") and "*" not in (p.get("desugared") or p.get("qual") or "")
-    }
-    qs_dev_bufs = {
-        p["name"]
-        for p in qs_kinfo.get("params", [])
-        if p.get("name") and "device" in (p.get("desugared") or p.get("qual") or "") and "*" in (p.get("desugared") or p.get("qual") or "")
-    }
+            q_matched: set[str] = set()
+            m_matched: set[str] = set()
+            if qp is None:
+                qs_with_role = [
+                    name for name in sorted(qs_builtin_params)
+                    if set(qs_params[name].get("attrs", [])) & allowed
+                ]
+                if qs_with_role:
+                    errs.append(
+                        f"{bctx}: qs_param is null for role {role!r} but QS AST has "
+                        f"builtin(s) {qs_with_role}"
+                    )
+            else:
+                if not isinstance(qp, str) or qp not in qs_builtin_params:
+                    errs.append(f"{bctx}: unknown QS builtin param {qp!r}")
+                elif qp in bound_qs_builtins:
+                    errs.append(f"{bctx}: duplicate QS builtin param {qp!r}")
+                else:
+                    bound_qs_builtins.add(qp)
+                    q_attrs = set(qs_params[qp].get("attrs", []))
+                    q_matched = q_attrs & allowed
+                    if not q_matched:
+                        errs.append(
+                            f"{bctx}: QS param {qp!r} attrs {sorted(q_attrs)} "
+                            f"do not match builtin role {role!r} ({sorted(allowed)})"
+                        )
+
+            if mp is None:
+                mlx_with_role = [
+                    name for name in sorted(mlx_builtin_params)
+                    if set(mlx_params[name].get("attrs", [])) & allowed
+                ]
+                if mlx_with_role:
+                    errs.append(
+                        f"{bctx}: mlx_param is null for role {role!r} but MLX AST has "
+                        f"builtin(s) {mlx_with_role}"
+                    )
+            else:
+                if not isinstance(mp, str) or mp not in mlx_builtin_params:
+                    errs.append(f"{bctx}: unknown MLX builtin param {mp!r}")
+                elif mp in bound_mlx_builtins:
+                    errs.append(f"{bctx}: duplicate MLX builtin param {mp!r}")
+                else:
+                    bound_mlx_builtins.add(mp)
+                    m_attrs = set(mlx_params[mp].get("attrs", []))
+                    m_matched = m_attrs & allowed
+                    if not m_matched:
+                        errs.append(
+                            f"{bctx}: MLX param {mp!r} attrs {sorted(m_attrs)} "
+                            f"do not match builtin role {role!r} ({sorted(allowed)})"
+                        )
+
+            if role == "thread_in_threadgroup" and q_matched and m_matched and q_matched != m_matched:
+                requires_1d_threadgroup = True
+
+        unbound_mlx_bi = sorted(mlx_builtin_params - bound_mlx_builtins)
+        if unbound_mlx_bi:
+            errs.append(f"Binding {qs_kernel}: unbound MLX builtin param(s): {unbound_mlx_bi}")
+        unbound_qs_bi = sorted(qs_builtin_params - bound_qs_builtins)
+        if unbound_qs_bi:
+            errs.append(f"Binding {qs_kernel}: unbound QS builtin param(s): {unbound_qs_bi}")
+
+    if requires_1d_threadgroup and tg_dims != "1D":
+        errs.append(
+            f"Binding {qs_kernel}: pairing thread_index_in_threadgroup with "
+            f"thread_position_in_threadgroup requires launch_grid.threadgroup_dims == '1D' "
+            f"(got {tg_dims!r})"
+        )
 
     variants = entry.get("variants")
     if not isinstance(variants, dict) or not variants:
         errs.append(f"Binding {qs_kernel}: variants must be a non-empty object")
     else:
         for vname, vspec in sorted(variants.items()):
-            buffers = vspec.get("buffers")
+            vctx = f"Binding {qs_kernel}[{vname}]"
+            if not _check_closed_keys(vspec, {"buffers", "scalars", "preconditions"}, set(), vctx, errs):
+                continue
+
+            variant_refs: set[str] = set(entry_refs)
+            used_qs_bufs: set[str] = set()
+            unused_qs_bufs: set[str] = set()
+
+            buffers = vspec["buffers"]
             if not isinstance(buffers, dict):
-                errs.append(f"Binding {qs_kernel}[{vname}]: missing buffers object")
-                continue
-            missing_bufs = sorted(mlx_dev_bufs - set(buffers.keys()))
-            if missing_bufs:
-                errs.append(
-                    f"Binding {qs_kernel}[{vname}]: unbound MLX device buffer(s): {missing_bufs}"
-                )
-            for mbuf, bspec in sorted(buffers.items()):
-                if mbuf not in mlx_dev_bufs:
-                    errs.append(
-                        f"Binding {qs_kernel}[{vname}]: unknown MLX device buffer {mbuf!r}"
-                    )
-                if "qs_param" in bspec:
-                    qp = bspec["qs_param"]
-                    if qp not in qs_dev_bufs:
-                        errs.append(
-                            f"Binding {qs_kernel}[{vname}]: buffer {mbuf!r} qs_param {qp!r} "
-                            f"is not a QS device buffer (AST: {sorted(qs_dev_bufs)})"
-                        )
-                elif "const_buffer" in bspec:
-                    cb = bspec["const_buffer"]
-                    if not isinstance(cb, dict) or not all(
-                        k in cb for k in ("dtype", "len", "value")
-                    ):
-                        errs.append(
-                            f"Binding {qs_kernel}[{vname}]: buffer {mbuf!r} const_buffer "
-                            f"requires dtype, len, and value"
-                        )
-                    if "qs_unused_param" in bspec:
-                        check_qs_ref(bspec["qs_unused_param"], f"{vname}.buffers.{mbuf}")
-                else:
-                    errs.append(
-                        f"Binding {qs_kernel}[{vname}]: buffer {mbuf!r} must specify "
-                        f"qs_param or const_buffer"
-                    )
-                for ref in bspec.get("qs_refs", []):
-                    check_qs_ref(ref, f"{vname}.buffers.{mbuf}")
+                errs.append(f"{vctx}: buffers must be an object")
+            else:
+                missing_bufs = sorted(mlx_dev_bufs - set(buffers.keys()))
+                if missing_bufs:
+                    errs.append(f"{vctx}: unbound MLX device buffer(s): {missing_bufs}")
+                extra_bufs = sorted(set(buffers.keys()) - mlx_dev_bufs)
+                if extra_bufs:
+                    errs.append(f"{vctx}: unknown MLX device buffer(s): {extra_bufs}")
 
-            scalars = vspec.get("scalars")
+                for mbuf, bspec in sorted(buffers.items()):
+                    bctx = f"{vctx}.buffers.{mbuf}"
+                    if not isinstance(bspec, dict):
+                        errs.append(f"{bctx}: must be an object")
+                        continue
+                    has_qp = "qs_param" in bspec
+                    has_cb = "const_buffer" in bspec
+                    if has_qp and has_cb:
+                        errs.append(f"{bctx}: cannot specify both qs_param and const_buffer")
+                        continue
+                    if has_qp:
+                        if not _check_closed_keys(bspec, {"qs_param"}, {"row_slice"}, bctx, errs):
+                            continue
+                        qp = bspec["qs_param"]
+                        if not isinstance(qp, str) or qp not in qs_dev_bufs:
+                            errs.append(
+                                f"{bctx}: qs_param {qp!r} is not a QS device buffer "
+                                f"(AST: {sorted(qs_dev_bufs)})"
+                            )
+                        elif qp in used_qs_bufs or qp in unused_qs_bufs:
+                            errs.append(
+                                f"{bctx}: QS device buffer {qp!r} is bound more than once "
+                                f"(buffer map must be one-to-one)"
+                            )
+                        else:
+                            used_qs_bufs.add(qp)
+                            if mbuf in mlx_buf_info:
+                                m_mode, m_elem = mlx_buf_info[mbuf]
+                                q_mode, q_elem = qs_buf_info[qp]
+                                if m_mode == "rw" and q_mode != "rw":
+                                    errs.append(
+                                        f"{bctx}: writable MLX buffer {mbuf!r} cannot bind "
+                                        f"read-only QS buffer {qp!r}"
+                                    )
+                                if not _type_compat(q_elem, m_elem):
+                                    errs.append(
+                                        f"{bctx}: QS buffer {qp!r} dtype {q_elem!r} != "
+                                        f"MLX buffer {mbuf!r} dtype {m_elem!r}"
+                                    )
+                        if "row_slice" in bspec:
+                            try:
+                                rs_refs = parse_binding_arith_expr(bspec["row_slice"])
+                                variant_refs.update(rs_refs)
+                                for ref in sorted(rs_refs):
+                                    check_qs_ref(ref, f"{vname}.buffers.{mbuf}.row_slice")
+                            except ValueError as exc:
+                                errs.append(
+                                    f"{bctx}.row_slice: invalid expression "
+                                    f"{bspec['row_slice']!r}: {exc}"
+                                )
+                    elif has_cb:
+                        if not _check_closed_keys(
+                            bspec, {"const_buffer"}, {"qs_unused_param"}, bctx, errs
+                        ):
+                            continue
+                        cb = bspec["const_buffer"]
+                        if _check_closed_keys(cb, {"dtype", "len", "value"}, set(), f"{bctx}.const_buffer", errs):
+                            cb_dtype = cb["dtype"]
+                            cb_len = cb["len"]
+                            cb_val = cb["value"]
+                            if not isinstance(cb_dtype, str) or not cb_dtype.strip():
+                                errs.append(f"{bctx}.const_buffer.dtype: must be a non-empty string")
+                            elif mbuf in mlx_buf_info:
+                                _, m_elem = mlx_buf_info[mbuf]
+                                if canon_element_type(cb_dtype) != m_elem:
+                                    errs.append(
+                                        f"{bctx}.const_buffer.dtype: {cb_dtype!r} "
+                                        f"(canonical {canon_element_type(cb_dtype)!r}) != "
+                                        f"MLX buffer {mbuf!r} dtype {m_elem!r}"
+                                    )
+                            if isinstance(cb_len, bool) or not isinstance(cb_len, int) or cb_len < 1:
+                                errs.append(
+                                    f"{bctx}.const_buffer.len: must be an integer >= 1 (got {cb_len!r})"
+                                )
+                            if (
+                                isinstance(cb_val, bool)
+                                or not isinstance(cb_val, (int, float))
+                                or not math.isfinite(cb_val)
+                            ):
+                                errs.append(
+                                    f"{bctx}.const_buffer.value: must be a finite number (got {cb_val!r})"
+                                )
+                        if "qs_unused_param" in bspec:
+                            qu = bspec["qs_unused_param"]
+                            if not isinstance(qu, str) or qu not in qs_dev_bufs:
+                                errs.append(
+                                    f"{bctx}.qs_unused_param: {qu!r} is not a QS device buffer "
+                                    f"(AST: {sorted(qs_dev_bufs)})"
+                                )
+                            elif qu in used_qs_bufs or qu in unused_qs_bufs:
+                                errs.append(
+                                    f"{bctx}.qs_unused_param: QS device buffer {qu!r} "
+                                    f"already bound in this variant"
+                                )
+                            else:
+                                unused_qs_bufs.add(qu)
+                    else:
+                        errs.append(f"{bctx}: must specify qs_param or const_buffer")
+
+                unbound_qs_bufs = sorted(qs_dev_bufs - (used_qs_bufs | unused_qs_bufs))
+                if unbound_qs_bufs:
+                    errs.append(f"{vctx}: unbound QS device buffer(s): {unbound_qs_bufs}")
+
+            scalars = vspec["scalars"]
             if not isinstance(scalars, dict):
-                errs.append(f"Binding {qs_kernel}[{vname}]: missing scalars object")
-                continue
-            missing_scalars = sorted(mlx_const_scalars - set(scalars.keys()))
-            if missing_scalars:
-                errs.append(
-                    f"Binding {qs_kernel}[{vname}]: unbound MLX scalar param(s): {missing_scalars}"
-                )
-            for msc, sspec in sorted(scalars.items()):
-                if msc not in mlx_const_scalars:
-                    errs.append(
-                        f"Binding {qs_kernel}[{vname}]: unknown MLX scalar param {msc!r}"
-                    )
-                if not isinstance(sspec, dict) or not sspec.get("expr"):
-                    errs.append(
-                        f"Binding {qs_kernel}[{vname}]: scalar {msc!r} requires non-empty expr"
-                    )
-                else:
-                    for ref in sspec.get("qs_refs", []):
-                        check_qs_ref(ref, f"{vname}.scalars.{msc}")
+                errs.append(f"{vctx}: scalars must be an object")
+            else:
+                missing_scalars = sorted(mlx_const_scalars - set(scalars.keys()))
+                if missing_scalars:
+                    errs.append(f"{vctx}: unbound MLX scalar param(s): {missing_scalars}")
+                extra_scalars = sorted(set(scalars.keys()) - mlx_const_scalars)
+                if extra_scalars:
+                    errs.append(f"{vctx}: unknown MLX scalar param(s): {extra_scalars}")
+                for msc, sspec in sorted(scalars.items()):
+                    sctx = f"{vctx}.scalars.{msc}"
+                    if not _check_closed_keys(sspec, {"expr"}, set(), sctx, errs):
+                        continue
+                    try:
+                        sc_refs = parse_binding_arith_expr(sspec["expr"])
+                        variant_refs.update(sc_refs)
+                        for ref in sorted(sc_refs):
+                            check_qs_ref(ref, f"{vname}.scalars.{msc}")
+                    except ValueError as exc:
+                        errs.append(f"{sctx}.expr: invalid expression {sspec['expr']!r}: {exc}")
 
-            for pre in vspec.get("preconditions", []):
-                for ref in pre.get("qs_refs", []):
-                    check_qs_ref(ref, f"{vname}.preconditions")
+            preconditions = vspec["preconditions"]
+            all_disjoint_groups: list[list[str]] = []
+            all_eq_consts: set[tuple[str, int]] = set()
+            if not isinstance(preconditions, list) or not preconditions:
+                errs.append(f"{vctx}: preconditions must be a non-empty list of expressions")
+            else:
+                for pidx, pre in enumerate(preconditions):
+                    pctx = f"{vctx}.preconditions[{pidx}]"
+                    if not isinstance(pre, str):
+                        errs.append(f"{pctx}: must be a string expression")
+                        continue
+                    try:
+                        p_refs, p_disj, p_eqs = parse_binding_bool_expr(pre)
+                        variant_refs.update(p_refs)
+                        all_disjoint_groups.extend(p_disj)
+                        all_eq_consts.update(p_eqs)
+                        for ref in sorted(p_refs):
+                            check_qs_ref(ref, f"{vname}.preconditions[{pidx}]", allow_env=True)
+                        for grp in p_disj:
+                            for buf_name in grp:
+                                if buf_name not in qs_dev_bufs:
+                                    errs.append(
+                                        f"{pctx}: disjoint(...) argument {buf_name!r} "
+                                        f"is not a QS device buffer"
+                                    )
+                    except ValueError as exc:
+                        errs.append(f"{pctx}: invalid expression {pre!r}: {exc}")
+
+            if requires_1d_threadgroup:
+                if (
+                    ("threadgroup_dim_y", 1) not in all_eq_consts
+                    or ("threadgroup_dim_z", 1) not in all_eq_consts
+                ):
+                    errs.append(
+                        f"{vctx}: pairing thread_index_in_threadgroup with "
+                        f"thread_position_in_threadgroup requires precondition "
+                        f"threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+                    )
+
+            if len(used_qs_bufs) >= 2:
+                if not any(used_qs_bufs.issubset(set(g)) for g in all_disjoint_groups):
+                    errs.append(
+                        f"{vctx}: preconditions must include disjoint(...) covering all "
+                        f"bound QS buffers {sorted(used_qs_bufs)}"
+                    )
+
+            referenced_qs_roots = {r.split(".", 1)[0] for r in variant_refs}
+            for cp in sorted(qs_const_scalars):
+                fields = struct_fields_for_qs_param(cp)
+                if fields:
+                    missing_fields = sorted(
+                        f for f in fields if f"{cp}.{f}" not in variant_refs
+                    )
+                    if missing_fields:
+                        errs.append(
+                            f"{vctx}: unconstrained QS struct field(s) on {cp!r}: {missing_fields}"
+                        )
+                elif cp not in referenced_qs_roots:
+                    errs.append(f"{vctx}: unbound QS constant param {cp!r}")
 
     return (None if errs else b_sha), errs
 

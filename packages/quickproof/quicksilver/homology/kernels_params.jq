@@ -46,13 +46,26 @@ def template_args:
 def template_type_params:
   [.inner[]? | select(.kind == "TemplateTypeParmDecl") | (.name // "") | select(. != "")];
 
+def param_addr_space($q):
+  if ($q | test("\\bdevice\\b")) then "device"
+  elif ($q | test("\\bconstant\\b")) then "constant"
+  elif ($q | test("\\bthreadgroup\\b")) then "threadgroup"
+  elif ($q | test("\\bthread\\b")) then "thread"
+  else "" end;
+
 def collect_params:
-  [.inner[]? | select(.kind == "ParmVarDecl") | {
-    name: (.name // ""),
-    qual: (.type.qualType // ""),
-    desugared: (.type.desugaredQualType // .type.qualType // ""),
-    attrs: [.inner[]? | select((.kind // "") | test("Attr$")) | .kind]
-  }];
+  [.inner[]? | select(.kind == "ParmVarDecl") |
+    (.type.desugaredQualType // .type.qualType // "") as $dq |
+    {
+      name: (.name // ""),
+      qual: (.type.qualType // ""),
+      desugared: $dq,
+      addr_space: param_addr_space($dq),
+      is_ptr: ($dq | test("\\*[[:space:]]*$")),
+      is_ref: ($dq | test("&[[:space:]]*$")),
+      attrs: [.inner[]? | select((.kind // "") | test("Attr$")) | .kind]
+    }
+  ];
 
 def collect_fields:
   [.inner[]? | select(.kind == "FieldDecl") | {
