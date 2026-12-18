@@ -10,6 +10,7 @@
 //! - `zig build gpu-test-build`: builds `zig-out/bin/quicksilver-gpu-test` without running it
 
 const std = @import("std");
+const kg_common_build = @import("packages/groups/common/build.zig");
 
 pub const PrecompiledMetalShader = struct {
     path: []const u8,
@@ -937,14 +938,29 @@ pub fn build(b: *std.Build) void {
     kg_ptx_cmd.addArg("-o");
     const kg_ptx_out = kg_ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
 
+    const kg_fetch_pinned = b.path("scripts/ci/fetch-pinned.sh");
+    const kg_pins_tsv = b.path("scripts/ci/pins.tsv");
+    const kg_val_opts = kg_common_build.addValidatorOptions(b, kg_fetch_pinned);
+    const kg_test_opts = kg_common_build.addSmokeMetallibTestOptions(
+        b,
+        target,
+        b.path("packages/groups/common/include"),
+        b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"),
+        kg_fetch_pinned,
+        kg_pins_tsv,
+    );
+
     const kg_common_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/common/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     kg_common_mod.addAnonymousImport("qs_kernel.h", .{ .root_source_file = b.path("packages/groups/common/include/qs_kernel.h") });
     kg_common_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
     kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
+    kg_common_mod.addOptions("kg_val_opts", kg_val_opts);
+    kg_common_mod.addOptions("kg_test_opts", kg_test_opts);
 
     const kg_common_tests = b.addTest(.{
         .name = "quickgroup-common-test",
@@ -952,6 +968,20 @@ pub fn build(b: *std.Build) void {
         .root_module = kg_common_mod,
     });
     const run_kg_common = b.addRunArtifact(kg_common_tests);
+
+    const kg_val_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/src/validate_cli.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    kg_val_mod.addOptions("kg_val_opts", kg_val_opts);
+    const kg_val_exe = b.addExecutable(.{
+        .name = "qs-kg-validate",
+        .root_module = kg_val_mod,
+    });
+    const install_kg_val = b.addInstallArtifact(kg_val_exe, .{});
+    b.step("qs-kg-validate", "Build the quickgroup-common AOT artifact validator CLI").dependOn(&install_kg_val.step);
 
     const w64_precise_mod = b.createModule(.{
         .target = target,

@@ -4,6 +4,8 @@
 
 const std = @import("std");
 
+pub const validators = @import("validators.zig");
+
 pub const QS_KERNEL_HEADER: []const u8 = @embedFile("qs_kernel.h");
 pub const QS_SMOKE_KERNEL_SRC: []const u8 = @embedFile("qs_smoke_kernel.qk.hpp");
 pub const QS_SMOKE_SM86_PTX: []const u8 = @embedFile("qs_smoke_sm86.ptx");
@@ -206,6 +208,10 @@ test "quickgroup-common: assemblePortableUnits concatenates with #line and fails
             .source = "#pragma once\nstruct P {};\n",
         }}),
     );
+}
+
+test {
+    _ = validators;
 }
 
 test "quickgroup-common: assemblePortableMsl and AOT sm_86 PTX emission" {
