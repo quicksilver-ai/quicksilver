@@ -167,11 +167,18 @@ const CheckSigVisitor = struct {
                 nc.cpp_symbol,
             });
         }
+        try self.w.writeAll(
+            "    template <typename Qs__H>\n" ++
+                "    static char qs__match_apply(decltype(static_cast<qs__expected_fn_t>(&Qs__H::apply))*);\n" ++
+                "    template <typename Qs__H>\n" ++
+                "    static int qs__match_apply(...);\n" ++
+                "    QS_STATIC_CONSTEXPR bool qs__sig_ok = (sizeof(qs__match_apply<Qs__HookT>(0)) == sizeof(char));\n",
+        );
         try self.w.print(
-            "    QS_STATIC_ASSERT((::qs_is_same<decltype(&Qs__HookT::apply), qs__expected_fn_t>::value), \"{s}: HookT::apply signature mismatch vs matched TypePair\");\n",
+            "    QS_STATIC_ASSERT(qs__sig_ok, \"{s}: HookT::apply signature mismatch vs matched TypePair\");\n",
             .{info.node.id},
         );
-        try self.w.writeAll("    QS_STATIC_CONSTEXPR bool ok = true;\n};\n\n");
+        try self.w.writeAll("    QS_STATIC_CONSTEXPR bool ok = qs__sig_ok;\n};\n\n");
     }
 };
 

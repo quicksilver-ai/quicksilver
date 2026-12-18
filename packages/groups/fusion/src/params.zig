@@ -153,10 +153,22 @@ pub const RootAbiLayout = struct {
 
 /// Compute exact Zig `Params` size/align/field-offsets and backend buffer bindings at comptime.
 pub fn deriveRootAbiLayout(comptime root: tree.Root, comptime backend: c.BackendKind) RootAbiLayout {
+    return deriveRootAbiLayoutWithLimit(root, backend, c.MAX_INLINE_BYTES);
+}
+
+pub fn deriveRootAbiLayoutWithLimit(
+    comptime root: tree.Root,
+    comptime backend: c.BackendKind,
+    comptime max_inline_bytes: usize,
+) RootAbiLayout {
     comptime {
         @setEvalBranchQuota(50_000);
         const collected = collectRootOperandsComptime(root);
         const P = HostParamsType(root);
+
+        if (@sizeOf(P) > max_inline_bytes) {
+            @compileError("Root Params struct exceeds qs.types.MAX_INLINE_BYTES");
+        }
 
         const total_bindings = collected.buffer_count + 1;
         const limit = c.maxBufferBindings(backend);
@@ -192,9 +204,6 @@ pub fn deriveRootAbiLayout(comptime root: tree.Root, comptime backend: c.Backend
             }
         }
 
-        if (@sizeOf(P) > c.MAX_INLINE_BYTES) {
-            @compileError("Root Params struct exceeds qs.types.MAX_INLINE_BYTES");
-        }
         var bufs: [collected.buffer_count]BufferBinding = undefined;
         for (0..collected.buffer_count) |i| {
             const op = collected.buffers[i];

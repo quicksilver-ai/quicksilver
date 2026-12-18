@@ -1,34 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable C++14 smoke loader/prologue/store hooks for quickgroup-fusion (PR 1a).
+// Portable C++14 smoke hooks for quickgroup-fusion (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
+// Each hook is templated on its narrowed `CtxT` so hooks never vanish when multiple graphs
+// share a translation unit, while `CheckSig` still enforces exact value types and Ctx fields.
 #pragma once
 #include "qs_kernel.h"
 
 namespace qs_hooks {
 
-#ifdef QS_NODE_CTX__Bf16ElemLoader__DEFINED
 struct Bf16ElemLoader {
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(Bf16ElemLoader__Ctx) ctx) {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         return qs_bf16_to_f32(ctx.qs__op_x_in[ctx.col_idx]);
     }
 };
-#endif
 
-#ifdef QS_NODE_CTX__ScaleF32Hook__DEFINED
 struct ScaleF32Hook {
-    static QS_DEVICE QS_FORCEINLINE float apply(float x, QS_CONST_REF(ScaleF32Hook__Ctx) ctx) {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float x, QS_CONST_REF(CtxT) ctx) {
         return x * ctx.qs__op_scale;
     }
 };
-#endif
 
-#ifdef QS_NODE_CTX__StoreBf16Elem__DEFINED
 struct StoreBf16Elem {
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float x, QS_CONST_REF(StoreBf16Elem__Ctx) ctx) {
-        const qs_bf16 out = qs_f32_to_bf16_rne(x);
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(v);
         ctx.qs__op_out_buf[ctx.col_idx] = out;
         return out;
     }
 };
-#endif
 
 } // namespace qs_hooks

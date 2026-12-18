@@ -15,17 +15,16 @@ struct MapCore {
     ) {
         const qs_u32 idx = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X();
         if (idx >= p.qs__op_total_elems) return;
-        typename Binding::Coord coord = {
-            0u,
-            idx,
-            0u,
-            0u,
-            0u,
-            QS_LANE_ID(),
-            QS_WARP_ID(),
-            p.qs__op_total_elems,
-            0u
-        };
+        typename Binding::Coord coord;
+        coord.row_idx = 0u;
+        coord.col_idx = idx;
+        coord.k_idx = 0u;
+        coord.batch_idx = 0u;
+        coord.group_idx = 0u;
+        coord.lane_idx = QS_LANE_ID();
+        coord.warp_idx = QS_WARP_ID();
+        coord.row_len = p.qs__op_total_elems;
+        coord.head_idx = 0u;
         const float v = Binding::eval_in(b, p, coord);
         (void)Binding::eval_store(v, b, p, coord);
     }

@@ -22,6 +22,7 @@ pub const ParseError = error{UnknownEnumValue};
 
 // Single-owner re-exports (no copies).
 pub const MathOrder = qs.types.MathOrder;
+pub const MathMode = qs.types.MathMode;
 pub const DType = qs.types.DType;
 pub const BackendKind = qs.BackendKind;
 pub const OperandRole = qs.op_contract.OperandRole;
@@ -29,6 +30,15 @@ pub const MAX_METAL_BUFFERS: u8 = @intCast(qs.types.MAX_METAL_BUFFERS);
 pub const MAX_INLINE_BYTES: usize = qs.types.MAX_INLINE_BYTES;
 pub const TransformKind = qf.manifest.TransformKind;
 pub const QuantFormat = qf.QuantFormat;
+
+/// Single mapping from a fusion matrix row's `MathOrder` to its compiler `MathMode`:
+/// `.fast_lossless` -> `.fast`, `.mlx` -> `.precise`.
+pub fn pipelineMathMode(order: MathOrder) MathMode {
+    return switch (order) {
+        .fast_lossless => .fast,
+        .mlx => .precise,
+    };
+}
 
 pub fn mathOrderFromInt(v: u8) ParseError!MathOrder {
     return std.enums.fromInt(MathOrder, v) orelse ParseError.UnknownEnumValue;

@@ -867,6 +867,55 @@ pub const graph_smoke_map_scaled: tree.Graph = .{
     },
 };
 
+/// Portable device smoke graph 3 (empty optional slot zero-overhead proof):
+/// `RopeCore(.epilogue = null)` exercises the empty-slot identity evaluator (`eval_epilogue`).
+pub const graph_smoke_rope_empty: tree.Graph = .{
+    .single = .{
+        .rope = .{
+            .id = "smoke_rope_empty",
+            .contract = .{
+                .role = .core_rope,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "q_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                    .{ .name = "q_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                    .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "RopeCore",
+                .cpp_header = "fusion/rope_core.qkh.hpp",
+            },
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refRopeCore,
+            .impls = ALL_BACKENDS,
+            .slots = .{
+                .epilogue = null,
+            },
+            .slot_contracts = .{
+                .epilogue = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+            },
+        },
+    },
+};
+
 pub const AotMatrixEntry = struct {
     graph: tree.Graph,
     math_order: c.MathOrder,
@@ -878,6 +927,7 @@ pub const AotMatrixEntry = struct {
 pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal },
     .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal },
+    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -900,6 +950,8 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .cuda },
     .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal },
     .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .cuda },
+    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal },
+    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .cuda },
 };
 
 // Comptime proof that every Phase 1 AOT matrix entry satisfies all Phase 1 rules & backend availability.
@@ -917,3 +969,4 @@ pub const LinearDownResidualParams = params.HostParamsType(graph_linear_down_res
 pub const RopeAppendKvParams = params.HostParamsType(graph_rope_append_kv.single);
 pub const SmokeMapIdentityParams = params.HostParamsType(graph_smoke_map_identity.single);
 pub const SmokeMapScaledParams = params.HostParamsType(graph_smoke_map_scaled.single);
+pub const SmokeRopeEmptyParams = params.HostParamsType(graph_smoke_rope_empty.single);

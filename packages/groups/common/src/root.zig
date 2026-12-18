@@ -30,14 +30,15 @@ pub const AssembleError = error{
     DuplicateInclude,
     IncludeCycle,
     IncludeDepthExceeded,
+    ConditionalLocalInclude,
 };
 
 const MAX_INCLUDE_DEPTH: usize = 8;
 
-fn lookupInclude(path: []const u8, header_src: []const u8, includes: []const NamedInclude) ?[]const u8 {
-    if (std.mem.eql(u8, path, "qs_kernel.h")) return header_src;
+fn lookupInclude(path: []const u8, header_src: []const u8, includes: []const NamedInclude) ?NamedInclude {
+    if (std.mem.eql(u8, path, "qs_kernel.h")) return .{ .path = "qs_kernel.h", .source = header_src };
     for (includes) |inc| {
-        if (std.mem.eql(u8, inc.path, path)) return inc.source;
+        if (std.mem.eql(u8, inc.path, path)) return inc;
     }
     return null;
 }
@@ -67,6 +68,69 @@ fn containsStr(list: []const []const u8, target: []const u8) bool {
     return false;
 }
 
+fn parseDirectiveKeyword(trimmed: []const u8) ?[]const u8 {
+    if (trimmed.len == 0 or trimmed[0] != '#') return null;
+    const after_hash = std.mem.trimStart(u8, trimmed[1..], " \t");
+    var end: usize = 0;
+    while (end < after_hash.len and ((after_hash[end] >= 'a' and after_hash[end] <= 'z') or
+        (after_hash[end] >= 'A' and after_hash[end] <= 'Z') or after_hash[end] == '_')) : (end += 1)
+    {}
+    if (end == 0) return null;
+    return after_hash[0..end];
+}
+
+/// Strip block comments (`/* ... */`) and line comments (`// ...`) from a single source line
+/// while updating `in_block_comment` across lines, returning whether any non-comment code
+/// precedes a preprocessor `#` on this line and the stripped code slice for directive checks.
+fn scanLineForDirective(line: []const u8, in_block_comment: *bool, scratch: []u8) []const u8 {
+    var out_len: usize = 0;
+    var i: usize = 0;
+    var in_str = false;
+    while (i < line.len) {
+        if (in_block_comment.*) {
+            if (i + 1 < line.len and line[i] == '*' and line[i + 1] == '/') {
+                in_block_comment.* = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (in_str) {
+            if (out_len < scratch.len) {
+                scratch[out_len] = line[i];
+                out_len += 1;
+            }
+            if (line[i] == '\\' and i + 1 < line.len) {
+                i += 1;
+                if (out_len < scratch.len) {
+                    scratch[out_len] = line[i];
+                    out_len += 1;
+                }
+            } else if (line[i] == '"') {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (i + 1 < line.len and line[i] == '/' and line[i + 1] == '/') {
+            break;
+        }
+        if (i + 1 < line.len and line[i] == '/' and line[i + 1] == '*') {
+            in_block_comment.* = true;
+            i += 2;
+            continue;
+        }
+        if (line[i] == '"') in_str = true;
+        if (out_len < scratch.len) {
+            scratch[out_len] = line[i];
+            out_len += 1;
+        }
+        i += 1;
+    }
+    return std.mem.trim(u8, scratch[0..out_len], " \t");
+}
+
 fn expandIncludesRecursive(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -81,25 +145,38 @@ fn expandIncludesRecursive(
 
     var lines = std.mem.splitScalar(u8, src, '\n');
     var first = true;
+    var in_block_comment = false;
+    var cond_depth: usize = 0;
+    var dir_buf: [512]u8 = undefined;
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        const trimmed = std.mem.trimStart(u8, line, " \t");
-        if (try parseQuotedInclude(trimmed)) |inc_path| {
+        const code_trimmed = scanLineForDirective(line, &in_block_comment, &dir_buf);
+
+        if (parseDirectiveKeyword(code_trimmed)) |kw| {
+            if (std.mem.eql(u8, kw, "if") or std.mem.eql(u8, kw, "ifdef") or std.mem.eql(u8, kw, "ifndef")) {
+                cond_depth += 1;
+            } else if (std.mem.eql(u8, kw, "endif")) {
+                if (cond_depth > 0) cond_depth -= 1;
+            }
+        }
+
+        if (try parseQuotedInclude(code_trimmed)) |inc_path| {
+            if (cond_depth > 0) return AssembleError.ConditionalLocalInclude;
             if (containsStr(active.items, inc_path)) return AssembleError.IncludeCycle;
             if (!containsStr(done.items, inc_path)) {
-                const inc_src = lookupInclude(inc_path, header_src, includes) orelse
+                const inc = lookupInclude(inc_path, header_src, includes) orelse
                     return AssembleError.UnresolvedInclude;
-                try active.append(allocator, inc_path);
+                try active.append(allocator, inc.path);
                 defer _ = active.pop();
                 if (!first) try out.append(allocator, '\n');
                 first = false;
-                try expandIncludesRecursive(allocator, out, active, done, header_src, includes, inc_src, depth + 1);
-                try done.append(allocator, inc_path);
+                try expandIncludesRecursive(allocator, out, active, done, header_src, includes, inc.source, depth + 1);
+                try done.append(allocator, inc.path);
             }
             continue;
         }
         // Strip `#pragma once` when flattening into a single translation unit.
-        if (std.mem.eql(u8, trimmed, "#pragma once")) continue;
+        if (std.mem.eql(u8, code_trimmed, "#pragma once")) continue;
         if (!first) try out.append(allocator, '\n');
         first = false;
         try out.appendSlice(allocator, line);
@@ -108,8 +185,8 @@ fn expandIncludesRecursive(
 
 /// Inline `qs_kernel.h` and all named local `"..."` includes into a single self-contained
 /// portable Metal MSL source (single include-resolution owner for both `quickgroup-common`
-/// and `quickgroup-fusion`). Fails closed on unresolved, duplicate, cyclic, or overly deep
-/// local includes.
+/// and `quickgroup-fusion`). Fails closed on unresolved, duplicate, cyclic, conditional
+/// (`#if`-guarded), or overly deep local includes, and ignores commented-out includes.
 pub fn assemblePortableMslWithIncludes(
     allocator: std.mem.Allocator,
     header_src: []const u8,
@@ -136,13 +213,27 @@ pub fn assemblePortableMslWithIncludes(
 
 /// Inline `qs_kernel.h` into a portable `.qk.hpp` source for Metal runtime compilation
 /// (`PipelineCache.getOrCompileBundle`) with zero AST translator, delegating to the single
-/// `assemblePortableMslWithIncludes` expander.
+/// `assemblePortableMslWithIncludes` expander. Prepends `header_src` when `kernel_src` does
+/// not contain an explicit top-level `#include "qs_kernel.h"`.
 pub fn assemblePortableMsl(
     allocator: std.mem.Allocator,
     header_src: []const u8,
     kernel_src: []const u8,
 ) AssembleError![]u8 {
-    return assemblePortableMslWithIncludes(allocator, header_src, &.{}, kernel_src);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var active: std.ArrayList([]const u8) = .empty;
+    defer active.deinit(allocator);
+    var done: std.ArrayList([]const u8) = .empty;
+    defer done.deinit(allocator);
+
+    try expandIncludesRecursive(allocator, &out, &active, &done, header_src, &.{}, kernel_src, 0);
+    if (!containsStr(done.items, "qs_kernel.h")) {
+        const body = try out.toOwnedSlice(allocator);
+        defer allocator.free(body);
+        return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ header_src, body });
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 pub fn assembleSmokeMsl(allocator: std.mem.Allocator) AssembleError![]u8 {
@@ -217,6 +308,31 @@ test "quickgroup-common: assemblePortableMslWithIncludes flattens, deduplicates,
             .{ .path = "d8.hpp", .source = "int leaf;\n" },
         }, "#include \"d1.hpp\"\n"),
     );
+
+    // Commented-out #include inside `/* ... */` or `//` is NOT expanded and must not suppress
+    // the later real `#include "a.hpp"`.
+    const commented = try assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{
+        .{ .path = "a.hpp", .source = "struct RealA {};\n" },
+    }, "/*\n#include \"a.hpp\"\n*/\n// #include \"a.hpp\"\n#include \"a.hpp\"\n");
+    defer std.testing.allocator.free(commented);
+    try std.testing.expect(std.mem.indexOf(u8, commented, "struct RealA {};") != null);
+
+    // Fail closed on local `#include "..."` inside `#if`/`#ifdef`/`#ifndef` (while system
+    // `#include <...>` inside `#if` stays untouched).
+    try std.testing.expectError(
+        AssembleError.ConditionalLocalInclude,
+        assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{
+            .{ .path = "a.hpp", .source = "struct A {};\n" },
+        }, "#if 0\n#include \"a.hpp\"\n#endif\n#include \"a.hpp\"\n"),
+    );
+    const sys_inc = try assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{}, "#if defined(__METAL_VERSION__)\n#include <metal_stdlib>\n#endif\n");
+    defer std.testing.allocator.free(sys_inc);
+    try std.testing.expect(std.mem.indexOf(u8, sys_inc, "#include <metal_stdlib>") != null);
+
+    // assemblePortableMsl prepends header_src when `#include "qs_kernel.h"` is absent.
+    const prepended = try assemblePortableMsl(std.testing.allocator, "// PREPENDED_HDR", "void k() {}\n");
+    defer std.testing.allocator.free(prepended);
+    try std.testing.expect(std.mem.startsWith(u8, prepended, "// PREPENDED_HDR\nvoid k() {}"));
 }
 
 test "quickgroup-common: assemblePortableMsl and AOT sm_86 PTX emission" {

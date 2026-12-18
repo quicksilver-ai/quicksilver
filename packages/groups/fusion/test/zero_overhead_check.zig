@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Zero-overhead IR / Metal AIR proof for `quickgroup-fusion` (#223 box 1, PR 1a).
+//! Zero-overhead IR / Metal AIR proof and `--device-msl` AOT compilation check
+//! for `quickgroup-fusion` (#223 box 1, PR 1a).
 //!
-//! Compiles three variants derived from the build-time generated `smoke_map_identity_metal.metal`:
-//!   (A) Generated `qs_fus__smoke_map_identity` (MapCore + empty prologue/epilogue hooks).
-//!   (B) Direct `qs_direct__smoke_map_identity` (same core body called directly, zero hooks).
-//!   (C) Mutant `qs_fus__smoke_map_identity` with `+ 0.0f` inserted into the load path.
-//!
-//! Proves:
-//!   1. `body(A) == body(B)` modulo function name (byte-identical optimized IR / AIR).
-//!   2. `body(A) != body(C)` (the `+ 0.0f` mutant changes the IR / AIR and is caught).
-//!
-//! Always runs freestanding LLVM IR comparison via `zig c++` (works on macOS + Linux CI with
-//! zero `xcrun`). When `QS_METAL_BIN` and `QS_LLVM_DIS_BIN` are provided (e.g. from pinned
-//! toolchain resolution), also runs the exact same proof on Apple Metal `.air` via `llvm-dis`.
+//! 1. Compiles every generated `--device-msl` row (`smoke_map_identity`, `smoke_map_scaled`,
+//!    `smoke_rope_empty`) with the row's own `MathOrder` -> `MathMode` flags:
+//!    - Always on (macOS + Linux CI): freestanding NVPTX LLVM IR via `zig c++`.
+//!    - On macOS: pinned Apple `metal` resolved strictly via
+//!      `scripts/ci/fetch-pinned.sh --verify metal-toolchain` (5-field TSV; field 0 = `metal`).
+//!      Under `CI`, any non-zero `--verify` exit fails closed (never skips). Outside `CI`,
+//!      absence prints an explicit `SKIP` line.
+//! 2. Zero-overhead proofs (both NVPTX LLVM IR and Apple Metal AIR via `metal -S -emit-llvm`):
+//!    - `smoke_map_identity`: generated `qs_fus__smoke_map_identity` (empty prologue/epilogue
+//!      chains) vs real `::qs_cores::MapCore::run<DirectMapBinding>` baseline + `+ 1.0f` mutant.
+//!    - `smoke_rope_empty`: generated `qs_fus__smoke_rope_empty` (empty optional `.epilogue = null`
+//!      slot) vs real `::qs_cores::RopeCore::run<DirectRopeBinding>` baseline + `+ 1.0f` mutant.
+//!    - Compares BOTH the normalized function IR body AND every referenced `attributes #N = { ... }`
+//!      group verbatim.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const fusion = @import("quickgroup_fusion");
 
 fn runCmd(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const res = try std.process.run(allocator, io, .{ .argv = argv });
@@ -29,9 +34,11 @@ fn runCmd(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !v
     }
 }
 
-/// Extract the LLVM IR function definition `define ... @<fn_name>(...) { ... }` and normalize
-/// only the function name so two identical functions with different symbols compare byte-equal.
-fn extractNormalizedFnIr(
+/// Extract the LLVM IR function definition `define ... @<fn_name>(...) ... #K { ... }` PLUS
+/// every `attributes #K = { ... }` group referenced on the function header line, normalizing
+/// only the function symbol (`@<fn_name>` -> `@__NORM_FN__`) and attribute-group numbers
+/// (`#K` -> `#__ATTR_0__`, ...). All instructions, types, and attribute contents stay verbatim.
+fn extractNormalizedFnAndAttrsIr(
     allocator: std.mem.Allocator,
     ir_text: []const u8,
     fn_name: []const u8,
@@ -41,10 +48,12 @@ fn extractNormalizedFnIr(
 
     var pos: usize = 0;
     var fn_start: ?usize = null;
+    var header_end: usize = 0;
     while (std.mem.indexOfPos(u8, ir_text, pos, "define ")) |dpos| {
         const line_end = std.mem.indexOfScalarPos(u8, ir_text, dpos, '\n') orelse ir_text.len;
         if (std.mem.indexOf(u8, ir_text[dpos..line_end], needle) != null) {
             fn_start = dpos;
+            header_end = line_end;
             break;
         }
         pos = line_end;
@@ -56,38 +65,142 @@ fn extractNormalizedFnIr(
     const end_marker = std.mem.indexOfPos(u8, ir_text, start, "\n}\n") orelse
         return error.MalformedFunctionInIr;
     const raw_fn = ir_text[start .. end_marker + 3];
+    const header_line = ir_text[start..header_end];
 
-    // Replace ONLY the function symbol `@<fn_name>` with `@__NORM_FN__` (and strip any `#N`
-    // attribute-group / `!dbg` / `!tbaa` numeric metadata IDs that differ purely by module numbering?
-    // Keep all instructions and attributes intact; only normalize the function name itself).
+    // Collect every `#<digits>` attribute group referenced on the function header line.
+    var attr_ids: [8][]const u8 = undefined;
+    var attr_count: usize = 0;
+    var scan: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, header_line, scan, '#')) |hpos| {
+        var j = hpos + 1;
+        while (j < header_line.len and header_line[j] >= '0' and header_line[j] <= '9') : (j += 1) {}
+        if (j > hpos + 1 and attr_count < attr_ids.len) {
+            attr_ids[attr_count] = header_line[hpos..j]; // e.g. "#0"
+            attr_count += 1;
+        }
+        scan = j;
+    }
+
     const sym_pat = try std.fmt.allocPrint(allocator, "@{s}", .{fn_name});
     defer allocator.free(sym_pat);
-    return std.mem.replaceOwned(u8, allocator, raw_fn, sym_pat, "@__NORM_FN__");
+    var norm_fn = try std.mem.replaceOwned(u8, allocator, raw_fn, sym_pat, "@__NORM_FN__");
+    defer allocator.free(norm_fn);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    // Normalize attribute group IDs in the function header and append each resolved attribute body.
+    var attr_lines: std.ArrayList(u8) = .empty;
+    defer attr_lines.deinit(allocator);
+    for (attr_ids[0..attr_count], 0..) |aid, idx| {
+        const norm_id = try std.fmt.allocPrint(allocator, "#__ATTR_{d}__", .{idx});
+        defer allocator.free(norm_id);
+
+        const next_fn = try std.mem.replaceOwned(u8, allocator, norm_fn, aid, norm_id);
+        allocator.free(norm_fn);
+        norm_fn = next_fn;
+
+        const attr_prefix = try std.fmt.allocPrint(allocator, "attributes {s} = ", .{aid});
+        defer allocator.free(attr_prefix);
+        if (std.mem.indexOf(u8, ir_text, attr_prefix)) |apos| {
+            const aline_end = std.mem.indexOfScalarPos(u8, ir_text, apos, '\n') orelse ir_text.len;
+            const body = ir_text[apos + attr_prefix.len .. aline_end];
+            try attr_lines.appendSlice(allocator, "attributes ");
+            try attr_lines.appendSlice(allocator, norm_id);
+            try attr_lines.appendSlice(allocator, " = ");
+            try attr_lines.appendSlice(allocator, body);
+            try attr_lines.append(allocator, '\n');
+        }
+    }
+
+    try out.appendSlice(allocator, norm_fn);
+    try out.appendSlice(allocator, attr_lines.items);
+    return out.toOwnedSlice(allocator);
 }
 
-fn buildDirectSource(allocator: std.mem.Allocator, generated_src: []const u8) ![]u8 {
+/// Real `MapCore` baseline (Item 7): calls the shipped `::qs_cores::MapCore::run` directly
+/// with a minimal `DirectMapBinding` (zero hook structs or `eval_*` chain wrappers).
+fn buildDirectMapSource(allocator: std.mem.Allocator, generated_src: []const u8) ![]u8 {
     const k_marker = "QS_KERNEL qs_fus__smoke_map_identity(";
     const k_pos = std.mem.indexOf(u8, generated_src, k_marker) orelse
         return error.MissingGeneratedKernelMarker;
     const prefix = generated_src[0..k_pos];
     const direct_body =
+        \\struct QsDirectMapBinding {
+        \\    typedef ::qs_gen__smoke_map_identity__metal::Coord Coord;
+        \\    static QS_DEVICE QS_FORCEINLINE float eval_in(
+        \\        QS_CONST_REF(::qs_gen__smoke_map_identity__metal::Bindings) b,
+        \\        QS_PARAM_REF(::qs_gen__smoke_map_identity__metal::Params),
+        \\        QS_CONST_REF(Coord) c
+        \\    ) {
+        \\        return qs_bf16_to_f32(b.qs__op_x_in[c.col_idx]);
+        \\    }
+        \\    static QS_DEVICE QS_FORCEINLINE qs_bf16 eval_store(
+        \\        float v,
+        \\        QS_CONST_REF(::qs_gen__smoke_map_identity__metal::Bindings) b,
+        \\        QS_PARAM_REF(::qs_gen__smoke_map_identity__metal::Params),
+        \\        QS_CONST_REF(Coord) c
+        \\    ) {
+        \\        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        \\        b.qs__op_out_buf[c.col_idx] = out;
+        \\        return out;
+        \\    }
+        \\};
         \\QS_KERNEL qs_direct__smoke_map_identity(
         \\    QS_ARGS__smoke_map_identity__metal
         \\    QS_METAL_ATTRS
         \\) {
-        \\    const qs_u32 idx = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X();
-        \\    if (idx >= qs__params.qs__op_total_elems) return;
-        \\    const float v = qs_bf16_to_f32(qs__op_x_in[idx]);
-        \\    qs__op_out_buf[idx] = qs_f32_to_bf16_rne(v);
+        \\    ::qs_gen__smoke_map_identity__metal::Bindings qs__b = { qs__op_x_in, qs__op_out_buf };
+        \\    ::qs_cores::MapCore::template run<QsDirectMapBinding>(qs__b, qs__params QS_METAL_PASS_ATTRS);
         \\}
         \\
     ;
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, direct_body });
 }
 
-fn buildPlusZeroMutant(allocator: std.mem.Allocator, generated_src: []const u8) ![]u8 {
+fn buildMapMutant(allocator: std.mem.Allocator, generated_src: []const u8) ![]u8 {
     const old_stmt = "return qs_bf16_to_f32(ctx.qs__op_x_in[ctx.col_idx]);";
-    const new_stmt = "return qs_bf16_to_f32(ctx.qs__op_x_in[ctx.col_idx]) + 0.0f;";
+    const new_stmt = "return qs_bf16_to_f32(ctx.qs__op_x_in[ctx.col_idx]) + 1.0f;";
+    if (std.mem.indexOf(u8, generated_src, old_stmt) == null) {
+        return error.MissingMutantAnchor;
+    }
+    return std.mem.replaceOwned(u8, allocator, generated_src, old_stmt, new_stmt);
+}
+
+/// Real `RopeCore` baseline (Item 7): calls the shipped `::qs_cores::RopeCore::run` directly
+/// with a minimal `DirectRopeBinding` bypassing the generated empty-slot `eval_epilogue` template.
+fn buildDirectRopeSource(allocator: std.mem.Allocator, generated_src: []const u8) ![]u8 {
+    const k_marker = "QS_KERNEL qs_fus__smoke_rope_empty(";
+    const k_pos = std.mem.indexOf(u8, generated_src, k_marker) orelse
+        return error.MissingGeneratedKernelMarker;
+    const prefix = generated_src[0..k_pos];
+    const direct_body =
+        \\struct QsDirectRopeBinding {
+        \\    typedef ::qs_gen__smoke_rope_empty__metal::Coord Coord;
+        \\    static QS_DEVICE QS_FORCEINLINE qs_bf16 eval_epilogue(
+        \\        qs_bf16 v,
+        \\        QS_CONST_REF(::qs_gen__smoke_rope_empty__metal::Bindings),
+        \\        QS_PARAM_REF(::qs_gen__smoke_rope_empty__metal::Params),
+        \\        QS_CONST_REF(Coord)
+        \\    ) {
+        \\        return v;
+        \\    }
+        \\};
+        \\QS_KERNEL qs_direct__smoke_rope_empty(
+        \\    QS_ARGS__smoke_rope_empty__metal
+        \\    QS_METAL_ATTRS
+        \\) {
+        \\    ::qs_gen__smoke_rope_empty__metal::Bindings qs__b = { qs__op_q_in, qs__op_q_out };
+        \\    ::qs_cores::RopeCore::template run<QsDirectRopeBinding>(qs__b, qs__params QS_METAL_PASS_ATTRS);
+        \\}
+        \\
+    ;
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, direct_body });
+}
+
+fn buildRopeMutant(allocator: std.mem.Allocator, generated_src: []const u8) ![]u8 {
+    const old_stmt = "        return qs__v;\n";
+    const new_stmt = "        return qs_f32_to_bf16_rne(qs_bf16_to_f32(qs__v) + 1.0f);\n";
     if (std.mem.indexOf(u8, generated_src, old_stmt) == null) {
         return error.MissingMutantAnchor;
     }
@@ -101,7 +214,7 @@ fn checkPairAndMutant(
     ir_mutant: []const u8,
 ) !void {
     if (!std.mem.eql(u8, ir_gen, ir_direct)) {
-        std.debug.print("[zero-overhead] FAIL ({s}): generated empty-hook IR differs from direct core!\n--- GENERATED ---\n{s}\n--- DIRECT ---\n{s}\n", .{
+        std.debug.print("[zero-overhead] FAIL ({s}): generated IR/attrs differ from direct core!\n--- GENERATED ---\n{s}\n--- DIRECT ---\n{s}\n", .{
             label,
             ir_gen,
             ir_direct,
@@ -109,14 +222,109 @@ fn checkPairAndMutant(
         return error.EmptyHookOverheadDetected;
     }
     if (std.mem.eql(u8, ir_gen, ir_mutant)) {
-        std.debug.print("[zero-overhead] FAIL ({s}): +0.0f mutant produced identical IR (diff did not catch it)!\n", .{label});
+        std.debug.print("[zero-overhead] FAIL ({s}): +1.0f mutant produced identical IR (diff did not catch it)!\n", .{label});
         return error.MutantSurvived;
     }
-    std.debug.print("[zero-overhead] PASS ({s}): empty-hook == direct ({d} bytes), +0.0f mutant caught ({d} bytes)\n", .{
+    std.debug.print("[zero-overhead] PASS ({s}): empty-hook == direct ({d} bytes incl. attrs), +1.0f mutant caught ({d} bytes)\n", .{
         label,
         ir_gen.len,
         ir_mutant.len,
     });
+}
+
+fn mathOrderForGraphId(graph_id: []const u8) !fusion.contract.MathOrder {
+    inline for (fusion.graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        if (std.mem.eql(u8, entry.graph.single.id(), graph_id)) {
+            return entry.math_order;
+        }
+    }
+    return error.UnknownDeviceSmokeGraph;
+}
+
+const MetalVerifyResult = union(enum) {
+    ok: []u8, // owned path to pinned `metal` binary
+    absent: struct { rc: u8, stderr: []u8 },
+};
+
+fn verifyPinnedMetalToolchain(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    fetch_pinned_sh: []const u8,
+) !MetalVerifyResult {
+    const res = try std.process.run(allocator, io, .{
+        .argv = &.{ "bash", fetch_pinned_sh, "--verify", "metal-toolchain" },
+    });
+    defer allocator.free(res.stdout);
+    errdefer allocator.free(res.stderr);
+
+    const rc: u8 = switch (res.term) {
+        .exited => |code| code,
+        else => 255,
+    };
+    if (rc != 0) {
+        return .{ .absent = .{ .rc = rc, .stderr = res.stderr } };
+    }
+    allocator.free(res.stderr);
+
+    // 5-field TSV: metal_bin \t metallib_bin \t admitted_ver \t full_ver \t installed_dir
+    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+    var fields = std.mem.splitScalar(u8, trimmed, '\t');
+    const metal_bin = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    if (metal_bin.len == 0) return error.MalformedMetalVerifyOutput;
+    return .{ .ok = try allocator.dupe(u8, metal_bin) };
+}
+
+fn compileNvptxIr(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    zig_exe: []const u8,
+    math_mode: fusion.contract.MathMode,
+    src_path: []const u8,
+    out_ll_path: []const u8,
+) !void {
+    if (math_mode == .fast) {
+        try runCmd(allocator, io, &.{
+            zig_exe, "c++", "-target", "nvptx64-cuda", "-x", "c++", "-std=c++14",
+            "-O2", "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+            "-ffast-math", "-DQS_FAST_MATH=1",
+            "-S", "-emit-llvm", src_path, "-o", out_ll_path,
+        });
+    } else {
+        try runCmd(allocator, io, &.{
+            zig_exe, "c++", "-target", "nvptx64-cuda", "-x", "c++", "-std=c++14",
+            "-O2", "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+            "-DQS_REQUIRE_PRECISE=1",
+            "-S", "-emit-llvm", src_path, "-o", out_ll_path,
+        });
+    }
+}
+
+fn compileMetalAir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    metal_bin: []const u8,
+    math_mode: fusion.contract.MathMode,
+    emit_text_ir: bool,
+    src_path: []const u8,
+    out_path: []const u8,
+) !void {
+    const mode_flag = if (math_mode == .fast) "-fmetal-math-mode=fast" else "-fmetal-math-mode=safe";
+    const def_flag = if (math_mode == .fast) "-DQS_FAST_MATH=1" else "-DQS_REQUIRE_PRECISE=1";
+    if (emit_text_ir) {
+        try runCmd(allocator, io, &.{
+            metal_bin, "-std=metal3.2", "-O2", mode_flag, def_flag,
+            "-S", "-emit-llvm", src_path, "-o", out_path,
+        });
+    } else {
+        try runCmd(allocator, io, &.{
+            metal_bin, "-std=metal3.2", "-O2", mode_flag, def_flag,
+            "-c", src_path, "-o", out_path,
+        });
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -125,139 +333,217 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 4) {
-        std.debug.print("usage: zero_overhead_check <zig_exe> <smoke_map_identity_metal.metal> <out_ok_path>\n", .{});
+    if (args.len != 7) {
+        std.debug.print(
+            "usage: zero_overhead_check <zig_exe> <fetch_pinned_sh> <smoke_map_identity.metal> <smoke_map_scaled.metal> <smoke_rope_empty.metal> <out_ok_path>\n",
+            .{},
+        );
         std.process.exit(2);
     }
 
     const zig_exe = args[1];
-    const gen_path = args[2];
-    const out_ok_path = args[3];
+    const fetch_pinned_sh = args[2];
+    const map_id_path = args[3];
+    const map_sc_path = args[4];
+    const rope_empty_path = args[5];
+    const out_ok_path = args[6];
 
     const cwd = std.Io.Dir.cwd();
-    const gen_src = try cwd.readFileAlloc(io, gen_path, allocator, .limited(4 * 1024 * 1024));
-    defer allocator.free(gen_src);
-
-    const direct_src = try buildDirectSource(allocator, gen_src);
-    defer allocator.free(direct_src);
-
-    const mutant_src = try buildPlusZeroMutant(allocator, gen_src);
-    defer allocator.free(mutant_src);
-
     const work_dir = std.fs.path.dirname(out_ok_path) orelse ".";
     try cwd.createDirPath(io, work_dir);
 
-    const p_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_gen.metal" });
-    defer allocator.free(p_gen);
-    const p_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_direct.metal" });
-    defer allocator.free(p_dir);
-    const p_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_mutant.metal" });
-    defer allocator.free(p_mut);
-    try cwd.writeFile(io, .{ .sub_path = p_gen, .data = gen_src });
-    try cwd.writeFile(io, .{ .sub_path = p_dir, .data = direct_src });
-    try cwd.writeFile(io, .{ .sub_path = p_mut, .data = mutant_src });
+    const map_id_mode = fusion.contract.pipelineMathMode(try mathOrderForGraphId("smoke_map_identity"));
+    const map_sc_mode = fusion.contract.pipelineMathMode(try mathOrderForGraphId("smoke_map_scaled"));
+    const rope_empty_mode = fusion.contract.pipelineMathMode(try mathOrderForGraphId("smoke_rope_empty"));
 
-    // 1. Always-on portable freestanding NVPTX LLVM IR proof via `zig c++` (macOS + Linux CI).
+    const map_id_src = try cwd.readFileAlloc(io, map_id_path, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(map_id_src);
+    const map_dir_src = try buildDirectMapSource(allocator, map_id_src);
+    defer allocator.free(map_dir_src);
+    const map_mut_src = try buildMapMutant(allocator, map_id_src);
+    defer allocator.free(map_mut_src);
+
+    const rope_src = try cwd.readFileAlloc(io, rope_empty_path, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(rope_src);
+    const rope_dir_src = try buildDirectRopeSource(allocator, rope_src);
+    defer allocator.free(rope_dir_src);
+    const rope_mut_src = try buildRopeMutant(allocator, rope_src);
+    defer allocator.free(rope_mut_src);
+
+    const p_map_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_gen.metal" });
+    defer allocator.free(p_map_gen);
+    const p_map_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_direct.metal" });
+    defer allocator.free(p_map_dir);
+    const p_map_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_mutant.metal" });
+    defer allocator.free(p_map_mut);
+    try cwd.writeFile(io, .{ .sub_path = p_map_gen, .data = map_id_src });
+    try cwd.writeFile(io, .{ .sub_path = p_map_dir, .data = map_dir_src });
+    try cwd.writeFile(io, .{ .sub_path = p_map_mut, .data = map_mut_src });
+
+    const p_rope_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_gen.metal" });
+    defer allocator.free(p_rope_gen);
+    const p_rope_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_direct.metal" });
+    defer allocator.free(p_rope_dir);
+    const p_rope_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_mutant.metal" });
+    defer allocator.free(p_rope_mut);
+    try cwd.writeFile(io, .{ .sub_path = p_rope_gen, .data = rope_src });
+    try cwd.writeFile(io, .{ .sub_path = p_rope_dir, .data = rope_dir_src });
+    try cwd.writeFile(io, .{ .sub_path = p_rope_mut, .data = rope_mut_src });
+
+    // 1. Always-on NVPTX LLVM IR AOT compile of EVERY `--device-msl` row + BOTH zero-overhead proofs.
     {
-        const ll_gen_p = try std.fs.path.join(allocator, &.{ work_dir, "zo_gen_nvptx.ll" });
-        defer allocator.free(ll_gen_p);
-        const ll_dir_p = try std.fs.path.join(allocator, &.{ work_dir, "zo_dir_nvptx.ll" });
-        defer allocator.free(ll_dir_p);
-        const ll_mut_p = try std.fs.path.join(allocator, &.{ work_dir, "zo_mut_nvptx.ll" });
-        defer allocator.free(ll_mut_p);
+        const ll_map_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_gen_nvptx.ll" });
+        defer allocator.free(ll_map_gen);
+        const ll_map_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_dir_nvptx.ll" });
+        defer allocator.free(ll_map_dir);
+        const ll_map_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_mut_nvptx.ll" });
+        defer allocator.free(ll_map_mut);
+        const ll_map_sc = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_sc_nvptx.ll" });
+        defer allocator.free(ll_map_sc);
+        const ll_rope_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_gen_nvptx.ll" });
+        defer allocator.free(ll_rope_gen);
+        const ll_rope_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_dir_nvptx.ll" });
+        defer allocator.free(ll_rope_dir);
+        const ll_rope_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_mut_nvptx.ll" });
+        defer allocator.free(ll_rope_mut);
 
-        const common = [_][]const u8{
-            zig_exe,
-            "c++",
-            "-x",
-            "c++",
-            "-target",
-            "nvptx64-cuda",
-            "-mcpu=sm_86",
-            "-std=c++14",
-            "-O2",
-            "-fno-fast-math",
-            "-ffp-contract=off",
-            "-fdenormal-fp-math=ieee",
-            "-DQS_REQUIRE_PRECISE=1",
-            "-Wno-unused-command-line-argument",
-            "-emit-llvm",
-            "-S",
-        };
-        try runCmd(allocator, io, &(common ++ [_][]const u8{ p_gen, "-o", ll_gen_p }));
-        try runCmd(allocator, io, &(common ++ [_][]const u8{ p_dir, "-o", ll_dir_p }));
-        try runCmd(allocator, io, &(common ++ [_][]const u8{ p_mut, "-o", ll_mut_p }));
+        try compileNvptxIr(allocator, io, zig_exe, map_id_mode, p_map_gen, ll_map_gen);
+        try compileNvptxIr(allocator, io, zig_exe, map_id_mode, p_map_dir, ll_map_dir);
+        try compileNvptxIr(allocator, io, zig_exe, map_id_mode, p_map_mut, ll_map_mut);
+        try compileNvptxIr(allocator, io, zig_exe, map_sc_mode, map_sc_path, ll_map_sc);
+        try compileNvptxIr(allocator, io, zig_exe, rope_empty_mode, p_rope_gen, ll_rope_gen);
+        try compileNvptxIr(allocator, io, zig_exe, rope_empty_mode, p_rope_dir, ll_rope_dir);
+        try compileNvptxIr(allocator, io, zig_exe, rope_empty_mode, p_rope_mut, ll_rope_mut);
 
-        const t_gen = try cwd.readFileAlloc(io, ll_gen_p, allocator, .limited(4 * 1024 * 1024));
-        defer allocator.free(t_gen);
-        const t_dir = try cwd.readFileAlloc(io, ll_dir_p, allocator, .limited(4 * 1024 * 1024));
-        defer allocator.free(t_dir);
-        const t_mut = try cwd.readFileAlloc(io, ll_mut_p, allocator, .limited(4 * 1024 * 1024));
-        defer allocator.free(t_mut);
+        // Verify smoke_map_scaled emitted its real kernel symbol too.
+        const ir_sc = try cwd.readFileAlloc(io, ll_map_sc, allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(ir_sc);
+        const n_sc = try extractNormalizedFnAndAttrsIr(allocator, ir_sc, "qs_fus__smoke_map_scaled");
+        defer allocator.free(n_sc);
 
-        const n_gen = try extractNormalizedFnIr(allocator, t_gen, "qs_fus__smoke_map_identity");
-        defer allocator.free(n_gen);
-        const n_dir = try extractNormalizedFnIr(allocator, t_dir, "qs_direct__smoke_map_identity");
-        defer allocator.free(n_dir);
-        const n_mut = try extractNormalizedFnIr(allocator, t_mut, "qs_fus__smoke_map_identity");
-        defer allocator.free(n_mut);
+        // Proof 1: MapCore (empty prologue/epilogue chains) == real MapCore direct baseline.
+        {
+            const ir_g = try cwd.readFileAlloc(io, ll_map_gen, allocator, .limited(4 * 1024 * 1024));
+            defer allocator.free(ir_g);
+            const ir_d = try cwd.readFileAlloc(io, ll_map_dir, allocator, .limited(4 * 1024 * 1024));
+            defer allocator.free(ir_d);
+            const ir_m = try cwd.readFileAlloc(io, ll_map_mut, allocator, .limited(4 * 1024 * 1024));
+            defer allocator.free(ir_m);
+            const ng = try extractNormalizedFnAndAttrsIr(allocator, ir_g, "qs_fus__smoke_map_identity");
+            defer allocator.free(ng);
+            const nd = try extractNormalizedFnAndAttrsIr(allocator, ir_d, "qs_direct__smoke_map_identity");
+            defer allocator.free(nd);
+            const nm = try extractNormalizedFnAndAttrsIr(allocator, ir_m, "qs_fus__smoke_map_identity");
+            defer allocator.free(nm);
+            try checkPairAndMutant("nvptx-map-identity", ng, nd, nm);
+        }
 
-        try checkPairAndMutant("nvptx-llvm-ir", n_gen, n_dir, n_mut);
+        // Proof 2: RopeCore (empty optional `.epilogue = null` slot) == real RopeCore direct baseline.
+        {
+            const ir_g = try cwd.readFileAlloc(io, ll_rope_gen, allocator, .limited(4 * 1024 * 1024));
+            defer allocator.free(ir_g);
+            const ir_d = try cwd.readFileAlloc(io, ll_rope_dir, allocator, .limited(4 * 1024 * 1024));
+            defer allocator.free(ir_d);
+            const ir_m = try cwd.readFileAlloc(io, ll_rope_mut, allocator, .limited(4 * 1024 * 1024));
+            defer allocator.free(ir_m);
+            const ng = try extractNormalizedFnAndAttrsIr(allocator, ir_g, "qs_fus__smoke_rope_empty");
+            defer allocator.free(ng);
+            const nd = try extractNormalizedFnAndAttrsIr(allocator, ir_d, "qs_direct__smoke_rope_empty");
+            defer allocator.free(nd);
+            const nm = try extractNormalizedFnAndAttrsIr(allocator, ir_m, "qs_fus__smoke_rope_empty");
+            defer allocator.free(nm);
+            try checkPairAndMutant("nvptx-rope-empty-slot", ng, nd, nm);
+        }
     }
 
-    // 2. Optional Apple Metal AIR + llvm-dis proof when pinned binaries are passed via env
-    //    (zero bare `xcrun` calls inside tests/build).
-    const metal_env = std.c.getenv("QS_METAL_BIN");
-    const dis_env = std.c.getenv("QS_LLVM_DIS_BIN");
-    if (metal_env != null and dis_env != null) {
-        const metal_bin = std.mem.span(metal_env.?);
-        const dis_bin = std.mem.span(dis_env.?);
-        if (metal_bin.len > 0 and dis_bin.len > 0) {
-            const air_gen_p = try std.fs.path.join(allocator, &.{ work_dir, "zo_gen.air" });
-            defer allocator.free(air_gen_p);
-            const air_dir_p = try std.fs.path.join(allocator, &.{ work_dir, "zo_dir.air" });
-            defer allocator.free(air_dir_p);
-            const air_mut_p = try std.fs.path.join(allocator, &.{ work_dir, "zo_mut.air" });
-            defer allocator.free(air_mut_p);
-            const ll_gen_p = try std.fs.path.join(allocator, &.{ work_dir, "zo_gen_air.ll" });
-            defer allocator.free(ll_gen_p);
-            const ll_dir_p = try std.fs.path.join(allocator, &.{ work_dir, "zo_dir_air.ll" });
-            defer allocator.free(ll_dir_p);
-            const ll_mut_p = try std.fs.path.join(allocator, &.{ work_dir, "zo_mut_air.ll" });
-            defer allocator.free(ll_mut_p);
+    // 2. Apple Metal AIR AOT compile of EVERY `--device-msl` row + BOTH zero-overhead AIR proofs
+    //    via `scripts/ci/fetch-pinned.sh --verify metal-toolchain` (no env-var bypass; no libc getenv).
+    if (builtin.os.tag == .macos) {
+        const ci_val = init.environ_map.get("CI");
+        const in_ci = (ci_val != null and ci_val.?.len > 0);
+        switch (try verifyPinnedMetalToolchain(allocator, io, fetch_pinned_sh)) {
+            .ok => |metal_bin| {
+                defer allocator.free(metal_bin);
+                const air_map_id = try std.fs.path.join(allocator, &.{ work_dir, "smoke_map_identity.air" });
+                defer allocator.free(air_map_id);
+                const air_map_sc = try std.fs.path.join(allocator, &.{ work_dir, "smoke_map_scaled.air" });
+                defer allocator.free(air_map_sc);
+                const air_rope = try std.fs.path.join(allocator, &.{ work_dir, "smoke_rope_empty.air" });
+                defer allocator.free(air_rope);
 
-            const mflags = [_][]const u8{
-                metal_bin,
-                "-std=metal3.2",
-                "-O2",
-                "-fmetal-math-mode=safe",
-                "-DQS_REQUIRE_PRECISE=1",
-                "-c",
-            };
-            try runCmd(allocator, io, &(mflags ++ [_][]const u8{ p_gen, "-o", air_gen_p }));
-            try runCmd(allocator, io, &(mflags ++ [_][]const u8{ p_dir, "-o", air_dir_p }));
-            try runCmd(allocator, io, &(mflags ++ [_][]const u8{ p_mut, "-o", air_mut_p }));
+                // AOT compile every `--device-msl` Metal row to `.air`.
+                try compileMetalAir(allocator, io, metal_bin, map_id_mode, false, map_id_path, air_map_id);
+                try compileMetalAir(allocator, io, metal_bin, map_sc_mode, false, map_sc_path, air_map_sc);
+                try compileMetalAir(allocator, io, metal_bin, rope_empty_mode, false, rope_empty_path, air_rope);
 
-            try runCmd(allocator, io, &.{ dis_bin, "-opaque-pointers=0", air_gen_p, "-o", ll_gen_p });
-            try runCmd(allocator, io, &.{ dis_bin, "-opaque-pointers=0", air_dir_p, "-o", ll_dir_p });
-            try runCmd(allocator, io, &.{ dis_bin, "-opaque-pointers=0", air_mut_p, "-o", ll_mut_p });
+                // Zero-overhead Metal AIR textual IR proofs (direct `metal -S -emit-llvm`, no `llvm-dis`).
+                const ll_map_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_gen_air.ll" });
+                defer allocator.free(ll_map_gen);
+                const ll_map_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_dir_air.ll" });
+                defer allocator.free(ll_map_dir);
+                const ll_map_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_mut_air.ll" });
+                defer allocator.free(ll_map_mut);
+                try compileMetalAir(allocator, io, metal_bin, map_id_mode, true, p_map_gen, ll_map_gen);
+                try compileMetalAir(allocator, io, metal_bin, map_id_mode, true, p_map_dir, ll_map_dir);
+                try compileMetalAir(allocator, io, metal_bin, map_id_mode, true, p_map_mut, ll_map_mut);
+                {
+                    const ir_g = try cwd.readFileAlloc(io, ll_map_gen, allocator, .limited(4 * 1024 * 1024));
+                    defer allocator.free(ir_g);
+                    const ir_d = try cwd.readFileAlloc(io, ll_map_dir, allocator, .limited(4 * 1024 * 1024));
+                    defer allocator.free(ir_d);
+                    const ir_m = try cwd.readFileAlloc(io, ll_map_mut, allocator, .limited(4 * 1024 * 1024));
+                    defer allocator.free(ir_m);
+                    const ng = try extractNormalizedFnAndAttrsIr(allocator, ir_g, "qs_fus__smoke_map_identity");
+                    defer allocator.free(ng);
+                    const nd = try extractNormalizedFnAndAttrsIr(allocator, ir_d, "qs_direct__smoke_map_identity");
+                    defer allocator.free(nd);
+                    const nm = try extractNormalizedFnAndAttrsIr(allocator, ir_m, "qs_fus__smoke_map_identity");
+                    defer allocator.free(nm);
+                    try checkPairAndMutant("metal-air-map-identity", ng, nd, nm);
+                }
 
-            const t_gen = try cwd.readFileAlloc(io, ll_gen_p, allocator, .limited(4 * 1024 * 1024));
-            defer allocator.free(t_gen);
-            const t_dir = try cwd.readFileAlloc(io, ll_dir_p, allocator, .limited(4 * 1024 * 1024));
-            defer allocator.free(t_dir);
-            const t_mut = try cwd.readFileAlloc(io, ll_mut_p, allocator, .limited(4 * 1024 * 1024));
-            defer allocator.free(t_mut);
-
-            const n_gen = try extractNormalizedFnIr(allocator, t_gen, "qs_fus__smoke_map_identity");
-            defer allocator.free(n_gen);
-            const n_dir = try extractNormalizedFnIr(allocator, t_dir, "qs_direct__smoke_map_identity");
-            defer allocator.free(n_dir);
-            const n_mut = try extractNormalizedFnIr(allocator, t_mut, "qs_fus__smoke_map_identity");
-            defer allocator.free(n_mut);
-
-            try checkPairAndMutant("metal-air-llvm-dis", n_gen, n_dir, n_mut);
+                const ll_rope_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_gen_air.ll" });
+                defer allocator.free(ll_rope_gen);
+                const ll_rope_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_dir_air.ll" });
+                defer allocator.free(ll_rope_dir);
+                const ll_rope_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_mut_air.ll" });
+                defer allocator.free(ll_rope_mut);
+                try compileMetalAir(allocator, io, metal_bin, rope_empty_mode, true, p_rope_gen, ll_rope_gen);
+                try compileMetalAir(allocator, io, metal_bin, rope_empty_mode, true, p_rope_dir, ll_rope_dir);
+                try compileMetalAir(allocator, io, metal_bin, rope_empty_mode, true, p_rope_mut, ll_rope_mut);
+                {
+                    const ir_g = try cwd.readFileAlloc(io, ll_rope_gen, allocator, .limited(4 * 1024 * 1024));
+                    defer allocator.free(ir_g);
+                    const ir_d = try cwd.readFileAlloc(io, ll_rope_dir, allocator, .limited(4 * 1024 * 1024));
+                    defer allocator.free(ir_d);
+                    const ir_m = try cwd.readFileAlloc(io, ll_rope_mut, allocator, .limited(4 * 1024 * 1024));
+                    defer allocator.free(ir_m);
+                    const ng = try extractNormalizedFnAndAttrsIr(allocator, ir_g, "qs_fus__smoke_rope_empty");
+                    defer allocator.free(ng);
+                    const nd = try extractNormalizedFnAndAttrsIr(allocator, ir_d, "qs_direct__smoke_rope_empty");
+                    defer allocator.free(nd);
+                    const nm = try extractNormalizedFnAndAttrsIr(allocator, ir_m, "qs_fus__smoke_rope_empty");
+                    defer allocator.free(nm);
+                    try checkPairAndMutant("metal-air-rope-empty-slot", ng, nd, nm);
+                }
+            },
+            .absent => |info| {
+                defer allocator.free(info.stderr);
+                if (in_ci) {
+                    std.debug.print(
+                        "[zero-overhead] FAIL (metal-air): fetch-pinned.sh --verify metal-toolchain failed in CI (rc={d}):\n{s}\n",
+                        .{ info.rc, info.stderr },
+                    );
+                    return error.MetalToolchainVerifyFailedInCi;
+                }
+                std.debug.print(
+                    "[zero-overhead] SKIP (metal-air): fetch-pinned.sh --verify metal-toolchain returned rc={d} outside CI\n",
+                    .{info.rc},
+                );
+            },
         }
+    } else {
+        std.debug.print("[zero-overhead] SKIP (metal-air): non-macOS host\n", .{});
     }
 
     try cwd.writeFile(io, .{ .sub_path = out_ok_path, .data = "ok\n" });

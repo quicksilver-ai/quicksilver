@@ -144,6 +144,7 @@ fn emitDeviceMslBundle(
     const zw = &zig_mod.writer;
     try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
     try zw.writeAll("// AUTO-GENERATED build-time module of assembled portable fusion kernels (never committed).\n\n");
+    try zw.writeAll("const fusion = @import(\"quickgroup_fusion\");\n\n");
 
     inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
         const root = entry.graph.single;
@@ -180,19 +181,9 @@ fn emitDeviceMslBundle(
         defer allocator.free(flat_full);
         try cwd.writeFile(io, .{ .sub_path = flat_full, .data = flat_src });
 
-        // Also emit the raw ABI header + portable .qk.hpp alongside for freestanding LLVM/AOT inspection.
-        const hdr_full = try std.fs.path.join(allocator, &.{ out_dir_path, abi_hdr_name });
-        defer allocator.free(hdr_full);
-        try cwd.writeFile(io, .{ .sub_path = hdr_full, .data = abi_hdr });
-
-        const qk_fname = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ rid, be_name });
-        defer allocator.free(qk_fname);
-        const qk_full = try std.fs.path.join(allocator, &.{ out_dir_path, qk_fname });
-        defer allocator.free(qk_full);
-        try cwd.writeFile(io, .{ .sub_path = qk_full, .data = dev_qk });
-
         try zw.print("pub const {s}_{s}_msl: []const u8 = @embedFile(\"{s}\");\n", .{ rid, be_name, flat_fname });
         try zw.print("pub const {s}_{s}_fn: [:0]const u8 = \"qs_fus__{s}\";\n", .{ rid, be_name, rid });
+        try zw.print("pub const {s}_{s}_math_order: fusion.contract.MathOrder = .{s};\n", .{ rid, be_name, @tagName(entry.math_order) });
     }
 
     const zig_path = try std.fs.path.join(allocator, &.{ out_dir_path, "fusion_kernels.zig" });

@@ -26,21 +26,14 @@ struct RmsScalePrologue {
 struct ResidualAddEpilogue {
     static qs_bf16 apply(float x, const ResidualAddEpilogue__Ctx& ctx) { (void)ctx.row_idx; return qs_f32_to_bf16_rne(x); }
 };
-struct StoreBf16Elem {
-    static qs_bf16 apply(float x, const StoreBf16Elem__Ctx& ctx) { (void)ctx.row_idx; return qs_f32_to_bf16_rne(x); }
-};
 struct StoreBf16 {
     static qs_bf16 apply(float x, const StoreBf16__Ctx& ctx) { (void)ctx.row_idx; return qs_f32_to_bf16_rne(x); }
 };
 struct AppendKvEpilogue {
     static qs_bf16 apply(qs_bf16 x, const AppendKvEpilogue__Ctx& ctx) { (void)ctx.row_idx; return x; }
 };
-struct Bf16ElemLoader {
-    static float apply(const Bf16ElemLoader__Ctx& ctx) { return qs_bf16_to_f32(ctx.qs__op_x_in[ctx.col_idx]); }
-};
-struct ScaleF32Hook {
-    static float apply(float x, const ScaleF32Hook__Ctx& ctx) { return x * ctx.qs__op_scale; }
-};
 } // namespace qs_hooks
+
+#include "../kernels/smoke_bf16_hooks.qkh.hpp"
 
 bool check_matrix_hooks() { return QS_FUSION_VERIFY_ALL_MATRIX_ROWS(); }

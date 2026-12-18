@@ -1081,12 +1081,26 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addArg("--device-msl");
     const gen_dev_dir = run_gen_dev.addOutputDirectoryArg("fusion_device");
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/map_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/rope_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
 
     const kg_fusion_generated_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_mod },
+        },
+    });
+
+    const kg_fusion_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/fusion/src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_host_types_mod },
+            .{ .name = "quickformats", .module = qf_host_mod },
+        },
     });
 
     const kg_fusion_zo_exe = b.addExecutable(.{
@@ -1095,11 +1109,17 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("packages/groups/fusion/test/zero_overhead_check.zig"),
             .target = b.graph.host,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+            },
         }),
     });
     const run_kg_fusion_zo = b.addRunArtifact(kg_fusion_zo_exe);
     run_kg_fusion_zo.addArg(b.graph.zig_exe);
+    run_kg_fusion_zo.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_identity_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_scaled_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_rope_empty_metal.metal"));
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{
@@ -1118,15 +1138,6 @@ pub fn build(b: *std.Build) void {
         .root_module = kg_fusion_cpp_mod,
     }));
 
-    const kg_fusion_host_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/fusion/src/root.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_host_types_mod },
-            .{ .name = "quickformats", .module = qf_host_mod },
-        },
-    });
     const kg_fusion_neg_exe = b.addExecutable(.{
         .name = "qs-fusion-neg-check",
         .root_module = b.createModule(.{
