@@ -153,11 +153,13 @@ fn walkDir(
             },
             .file => {
                 if (!isZigFilename(entry.name)) continue;
+                // Read up to MAX_FILE_BYTES + 1 so files of exact size MAX_FILE_BYTES (16 MiB)
+                // succeed and only files strictly over MAX_FILE_BYTES fail with ZC-BYTES.
                 const raw = std.Io.Dir.cwd().readFileAlloc(
                     io,
                     child_fs,
                     allocator,
-                    .limited(MAX_FILE_BYTES),
+                    .limited(MAX_FILE_BYTES + 1),
                 ) catch |err| switch (err) {
                     error.StreamTooLong => {
                         try report.addFinding(allocator, child_rel, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
@@ -170,6 +172,11 @@ fn walkDir(
                         continue;
                     },
                 };
+                if (raw.len > MAX_FILE_BYTES) {
+                    allocator.free(raw);
+                    try report.addFinding(allocator, child_rel, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
+                    continue;
+                }
                 errdefer allocator.free(raw);
                 const rel_owned = try allocator.dupe(u8, child_rel);
                 errdefer allocator.free(rel_owned);

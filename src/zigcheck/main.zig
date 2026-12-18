@@ -16,13 +16,16 @@ pub fn main(init: std.process.Init) !void {
 
     var root_dir: ?[]const u8 = null;
     var walk_opts: zigcheck.walk.WalkOptions = .{};
+    var report_only = false;
 
     var i: usize = 1;
     while (i < args.items.len) : (i += 1) {
         const arg = args.items[i];
-        if (std.mem.eql(u8, arg, "--skip-root-dir")) {
+        if (std.mem.eql(u8, arg, "--report-only")) {
+            report_only = true;
+        } else if (std.mem.eql(u8, arg, "--skip-root-dir")) {
             if (i + 1 >= args.items.len) {
-                std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>]\n", .{});
+                std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>] [--report-only]\n", .{});
                 std.process.exit(1);
             }
             i += 1;
@@ -32,16 +35,19 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             walk_opts.extra_skip_root_dir = d;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            std.debug.print("zigcheck: unknown option '{s}'\n", .{arg});
+            std.process.exit(1);
         } else if (root_dir == null) {
             root_dir = arg;
         } else {
-            std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>]\n", .{});
+            std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>] [--report-only]\n", .{});
             std.process.exit(1);
         }
     }
 
     const dir = root_dir orelse {
-        std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>]\n", .{});
+        std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>] [--report-only]\n", .{});
         std.process.exit(1);
     };
 
@@ -54,7 +60,26 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(line);
             std.debug.print("{s}\n", .{line});
         }
-        std.process.exit(1);
+        if (!report_only) std.process.exit(1);
+    }
+
+    if (report_only) {
+        for (zigcheck.table.rows) |row| {
+            var count: usize = 0;
+            for (report.findings.items) |f| {
+                if (std.mem.eql(u8, f.row_id, row.id)) count += 1;
+            }
+            std.debug.print("zigcheck report-only: row={s} findings={d}\n", .{ row.id, count });
+        }
+        var internal_count: usize = 0;
+        for (report.findings.items) |f| {
+            if (std.mem.startsWith(u8, f.row_id, "ZC-")) internal_count += 1;
+        }
+        if (internal_count > 0) {
+            std.debug.print("zigcheck report-only: row=ZC-* findings={d}\n", .{internal_count});
+        }
+        std.debug.print("zigcheck report-only: files_checked={d} findings={d}\n", .{ report.files_checked, report.findings.items.len });
+        return;
     }
 
     if (report.files_checked == 0) {

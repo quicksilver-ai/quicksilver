@@ -102,11 +102,53 @@ pub fn addZigCheck(
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step {
     const host = b.graph.host;
+    // Detect repo root, active Zig std dir, and any unpacked CI toolchain directory under repo root.
+    var detected_repo_root: ?[]const u8 = null;
+    var detected_skip_root_dir: ?[]const u8 = null;
+    var detected_zig_std_dir: ?[]const u8 = null;
+    const root_sub = if (b.root.sub_path.len == 0) "." else b.root.sub_path;
+    if (b.root.root_dir.handle.realPathFileAlloc(b.graph.io, root_sub, b.allocator)) |real_root| {
+        detected_repo_root = real_root;
+        if (std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, b.graph.zig_exe, b.allocator)) |real_zig| {
+            if (std.fs.path.dirname(real_zig)) |zig_dir| {
+                const candidate_std = std.fs.path.join(b.allocator, &.{ zig_dir, "lib", "std" }) catch null;
+                if (candidate_std) |std_path| {
+                    if (std.Io.Dir.openDirAbsolute(b.graph.io, std_path, .{})) |opened| {
+                        var d = opened;
+                        d.close(b.graph.io);
+                        detected_zig_std_dir = std_path;
+                    } else |_| {}
+                }
+                if (std.fs.path.dirname(zig_dir)) |zig_parent| {
+                    if (std.mem.eql(u8, zig_parent, real_root)) {
+                        const base = std.fs.path.basename(zig_dir);
+                        const is_source_dir = std.mem.eql(u8, base, "src") or
+                            std.mem.eql(u8, base, "packages") or
+                            std.mem.eql(u8, base, "scripts") or
+                            std.mem.eql(u8, base, "bindings") or
+                            std.mem.eql(u8, base, "include") or
+                            std.mem.eql(u8, base, "docs") or
+                            std.mem.eql(u8, base, "tests");
+                        if (!is_source_dir) {
+                            detected_skip_root_dir = base;
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    } else |_| {}
+
+    const zc_test_opts = b.addOptions();
+    zc_test_opts.addOption(?[]const u8, "repo_root", detected_repo_root);
+    zc_test_opts.addOption(?[]const u8, "skip_root_dir", detected_skip_root_dir);
+    zc_test_opts.addOption(?[]const u8, "zig_std_dir", detected_zig_std_dir);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/zigcheck/tests.zig"),
         .target = host,
         .optimize = optimize,
     });
+    test_mod.addOptions("zc_test_opts", zc_test_opts);
     const unit_tests = b.addTest(.{
         .name = "zigcheck-unit-test",
         .root_module = test_mod,
@@ -125,31 +167,9 @@ pub fn addZigCheck(
     });
     const run_check = b.addRunArtifact(exe);
     run_check.addDirectoryArg(b.path("."));
-    // In CI, the Zig compiler tarball may be unpacked directly inside the repo root (e.g.
-    // `zig-aarch64-macos-0.17.1/`). Skip only that exact active toolchain directory when it is
-    // a direct child of the build root and not a project source directory.
-    const root_sub = if (b.root.sub_path.len == 0) "." else b.root.sub_path;
-    if (b.root.root_dir.handle.realPathFileAlloc(b.graph.io, root_sub, b.allocator)) |real_root| {
-        if (std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, b.graph.zig_exe, b.allocator)) |real_zig| {
-            if (std.fs.path.dirname(real_zig)) |zig_dir| {
-                if (std.fs.path.dirname(zig_dir)) |zig_parent| {
-                    if (std.mem.eql(u8, zig_parent, real_root)) {
-                        const base = std.fs.path.basename(zig_dir);
-                        const is_source_dir = std.mem.eql(u8, base, "src") or
-                            std.mem.eql(u8, base, "packages") or
-                            std.mem.eql(u8, base, "scripts") or
-                            std.mem.eql(u8, base, "bindings") or
-                            std.mem.eql(u8, base, "include") or
-                            std.mem.eql(u8, base, "docs") or
-                            std.mem.eql(u8, base, "tests");
-                        if (!is_source_dir) {
-                            run_check.addArgs(&.{ "--skip-root-dir", base });
-                        }
-                    }
-                }
-            }
-        } else |_| {}
-    } else |_| {}
+    if (detected_skip_root_dir) |base| {
+        run_check.addArgs(&.{ "--skip-root-dir", base });
+    }
     run_check.has_side_effects = true;
     // Configure-time invariant: keep zigcheck uncached across file edits (design §5, test 10).
     if (run_check.stdio != .infer_from_args or !run_check.has_side_effects) {

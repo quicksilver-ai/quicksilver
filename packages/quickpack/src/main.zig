@@ -17,7 +17,7 @@ const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 
-const VERSION = @import("version.zig").VERSION;
+const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
 
 const USAGE =
@@ -1905,7 +1905,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
-        std.debug.print("qpk {s} (quickpack for Quicksilver)\n", .{VERSION});
+        std.debug.print("qpk {s} (quickpack for Quicksilver)\n", .{version.VERSION});
         return;
     }
     if (std.mem.eql(u8, cmd, "init")) {
