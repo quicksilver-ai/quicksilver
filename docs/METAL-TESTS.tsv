@@ -47,7 +47,7 @@ mlx_array_new_data_managed	stock comparison, ABI smoke	-
 mlx_array_new_data_managed_payload	stock comparison, ABI smoke	-
 mlx_array_new_float	stock comparison	mlx_clip,mlx_broadcast_to,mlx_full,transpose.add,mlx_pad,mlx_random_uniform
 mlx_array_new_float32	stock comparison, ABI smoke	-
-mlx_array_new_int	stock comparison	mlx_random_randint,dynamic.f32,dynamic.bf16
+mlx_array_new_int	stock comparison	mlx_random_randint,dynamic.f32,dynamic.bf16,order.dynamic_far.bf16,order.dynamic_long.bf16,order.dynamic_1e5.bf16,order.dynamic_1e6.bf16
 mlx_array_set	stock comparison, ABI smoke	-
 mlx_array_set_bool	stock comparison, ABI smoke	-
 mlx_array_set_data	stock comparison, ABI smoke	-
@@ -62,7 +62,7 @@ mlx_astype	stock comparison	half,bfloat
 mlx_async_eval	stock comparison, Metal checks	-
 mlx_bitwise_and	stock comparison	mlx_bitwise_and,runtime.error_handler
 mlx_bitwise_xor	stock comparison	mlx_bitwise_xor
-mlx_block_masked_mm	stock comparison, Metal checks	mlx_block_masked_mm
+mlx_block_masked_mm	stock comparison, Metal checks	mlx_block_masked_mm,order.block_masked_dot.bf16
 mlx_broadcast_to	stock comparison	mlx_broadcast_to
 mlx_ceil	stock comparison	mlx_ceil
 mlx_clear_cache	stock comparison, Metal checks	-
@@ -122,7 +122,7 @@ mlx_fast_metal_kernel_free	stock comparison, Metal checks	custom.add
 mlx_fast_metal_kernel_new	stock comparison, Metal checks	custom.add
 mlx_fast_rms_norm	stock comparison	rms.f32,rms.bf16
 mlx_fast_rope	stock comparison	rope.f32,rope.bf16
-mlx_fast_rope_dynamic	stock comparison	dynamic.f32,dynamic.bf16
+mlx_fast_rope_dynamic	stock comparison	dynamic.f32,dynamic.bf16,order.dynamic_far.bf16,order.dynamic_long.bf16,order.dynamic_1e5.bf16,order.dynamic_1e6.bf16
 mlx_fast_scaled_dot_product_attention	stock comparison	attention.f32,attention.bf16
 mlx_floor	stock comparison	mlx_floor
 mlx_floor_divide	stock comparison	mlx_floor_divide
@@ -160,9 +160,9 @@ mlx_matmul	stock comparison	gemv.f32,gemv.bf16
 mlx_max	stock comparison	mlx_max
 mlx_max_axis	stock comparison	mlx_max_axis
 mlx_maximum	stock comparison	mlx_maximum
-mlx_mean	stock comparison	mlx_mean
+mlx_mean	stock comparison	mlx_mean,order.mean.bf16
 mlx_mean_axes	stock comparison	mlx_mean_axes
-mlx_mean_axis	stock comparison	mlx_mean_axis
+mlx_mean_axis	stock comparison	mlx_mean_axis,order.mean_axis.bf16
 mlx_metal_is_available	stock comparison, Metal checks	runtime.device
 mlx_metal_is_nax_available	stock comparison, Metal checks	runtime.nax
 mlx_min_axis	stock comparison	mlx_min_axis
@@ -209,7 +209,7 @@ mlx_slice_update_dynamic	stock comparison	mlx_slice_update_dynamic
 mlx_slice_update_inplace	Metal checks	-
 mlx_softmax	stock comparison, Metal checks	mlx_softmax
 mlx_softmax_axes	stock comparison, Metal checks	mlx_softmax_axes
-mlx_softmax_axis	stock comparison	mlx_softmax_axis,softmax.f32,softmax.bf16
+mlx_softmax_axis	stock comparison	mlx_softmax_axis,softmax.f32,softmax.bf16,order.softmax_axis.bf16
 mlx_sort_axis	stock comparison	mlx_sort_axis
 mlx_split	stock comparison	split.concat,split.stack
 mlx_sqrt	stock comparison	mlx_sqrt
@@ -228,8 +228,8 @@ mlx_string_new	stock comparison, ABI smoke	-
 mlx_string_new_data	stock comparison, ABI smoke	-
 mlx_string_set	stock comparison, ABI smoke	-
 mlx_subtract	stock comparison	mlx_subtract
-mlx_sum	stock comparison	mlx_sum
-mlx_sum_axis	stock comparison	mlx_sum_axis
+mlx_sum	stock comparison	mlx_sum,order.sum.bf16
+mlx_sum_axis	stock comparison	mlx_sum_axis,order.sum_axis.bf16
 mlx_swapaxes	stock comparison	mlx_swapaxes
 mlx_synchronize	stock comparison, Metal checks	-
 mlx_synchronize_default	stock comparison, Metal checks	-
@@ -241,7 +241,7 @@ mlx_tile	stock comparison	mlx_tile
 mlx_to_fp8	stock comparison, Metal checks	mlx_to_fp8,mlx_from_fp8
 mlx_topk	stock comparison	mlx_topk
 mlx_topk_axis	stock comparison	mlx_topk_axis
-mlx_transpose	stock comparison	mlx_transpose,transpose.add,transpose.contiguous,mlx_segmented_mm,mlx_block_masked_mm,gemv.f32,gemv.bf16
+mlx_transpose	stock comparison	mlx_transpose,transpose.add,transpose.contiguous,mlx_segmented_mm,mlx_block_masked_mm,gemv.f32,gemv.bf16,order.block_masked_dot.bf16
 mlx_transpose_axes	stock comparison	mlx_transpose_axes
 mlx_vector_array_append_value	stock comparison, ABI smoke	-
 mlx_vector_array_free	stock comparison, ABI smoke, Metal checks	closure.depends,custom.add,split.concat,split.stack,gated.output,gated.state,quantize.packed,quantize.scales,quantize.bias,qmm.bf16,mlx_gather_qmm,dequant.bf16

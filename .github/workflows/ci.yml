@@ -122,7 +122,7 @@ jobs:
 
       # Last, so a parity failure hides no other result. Fails, never skips, without a GPU: both
       # providers must report the same Metal device.
-      - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, mlx order)
+      - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, every math-order default)
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
           bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"

@@ -121,7 +121,7 @@ mlx_conv1d	mlx_conv1d	conv1d	-	bfloat16	1x7x4	7,7
 gated.output	mlx_vector_array_new+mlx_fast_gated_delta_update+mlx_vector_array_get+mlx_vector_array_free	gated_delta	0	float32	1x2x1x64	13,3,13,7
 gated.state	mlx_vector_array_new+mlx_fast_gated_delta_update+mlx_vector_array_get+mlx_vector_array_free	gated_delta	1	float32	1x2x1x64	13,3,13,7
 mlx_segmented_mm	mlx_transpose+mlx_segmented_mm	segmented_mm	-	float32	1x64	7,11
-mlx_block_masked_mm	mlx_transpose+mlx_block_masked_mm	block_masked_mm	-	float32	1x64	7,11
+mlx_block_masked_mm	mlx_transpose+mlx_block_masked_mm	block_masked_mm	32	float32	1x64	7,11
 mlx_qqmm	mlx_qqmm	qqmm	-	float32	1x64	7,11
 mlx_gather_qqmm	mlx_gather_qqmm	gather_qqmm	-	bfloat16	2x1x64	13,13
 gemv.f32	mlx_transpose+mlx_matmul	gemv	-	float32	1x64	17,9
@@ -132,8 +132,8 @@ rms.f32	mlx_fast_rms_norm	rms_norm	-	float32	1x1x5x64	11,13
 rms.bf16	mlx_fast_rms_norm	rms_norm	-	bfloat16	1x1x5x64	11,13
 rope.f32	mlx_fast_rope	rope	-	float32	1x1x5x64	11
 rope.bf16	mlx_fast_rope	rope	-	bfloat16	1x1x5x64	11
-dynamic.f32	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	-	float32	1x1x5x64	11
-dynamic.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	-	bfloat16	1x1x5x64	11
+dynamic.f32	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	13	float32	1x1x5x64	11
+dynamic.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	13	bfloat16	1x1x5x64	11
 softmax.f32	mlx_softmax_axis	softmax_last	-	float32	1x1x5x64	11
 softmax.bf16	mlx_softmax_axis	softmax_last	-	bfloat16	1x1x5x64	11
 attention.f32	mlx_fast_scaled_dot_product_attention	sdpa	-	float32	1x1x5x64	11,19,31
@@ -144,3 +144,13 @@ quantize.bias	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_
 qmm.bf16	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm	-	bfloat16	32x64	9,17
 mlx_gather_qmm	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_reshape+mlx_gather_qmm	gather_qmm	-	bfloat16	32x64	9,13
 dequant.bf16	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_dequantize	dequantize	-	bfloat16	32x64	9
+order.sum_axis.bf16	mlx_sum_axis	axis_keepdims	-	bfloat16	2x1025	23
+order.mean_axis.bf16	mlx_mean_axis	axis_keepdims	-	bfloat16	2x1025	23
+order.sum.bf16	mlx_sum	flag	-	bfloat16	2x1025	23
+order.mean.bf16	mlx_mean	flag	-	bfloat16	2x17	23
+order.softmax_axis.bf16	mlx_softmax_axis	axis_keepdims	-	bfloat16	2x17	23
+order.dynamic_far.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	4097	bfloat16	1x1x5x64	11
+order.dynamic_long.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	13	bfloat16	1x4x33x64	11
+order.dynamic_1e5.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	100003	bfloat16	1x1x5x64	11
+order.dynamic_1e6.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	1000003	bfloat16	1x1x5x128	11
+order.block_masked_dot.bf16	mlx_transpose+mlx_block_masked_mm	block_masked_mm	1	bfloat16	1x64	7,11

@@ -9,6 +9,7 @@ provider's headers, runs each in its own process and compares every row's bytes.
   parity.py --check                          check the table and the test map (no GPU)
   parity.py --write                          rewrite docs/METAL-TESTS.tsv
 """
+import itertools
 import math
 import os
 from pathlib import Path
@@ -43,8 +44,8 @@ def scaffold(name):
 
 
 # What each form reads from its row: (seeds, (min rank, max rank), param). param is None for '-',
-# 'dtype' for a dtype make() builds, or the tuple of integers the form accepts. Rows with dtype '-'
-# have rank 0.
+# 'dtype' for a dtype make() builds, 'int' for a decimal int below 2^31, or the tuple of integers
+# the form accepts. Rows with dtype '-' have rank 0.
 ANY = (1, 6)
 FORMS = {
     'unary': (1, ANY, None), 'binary': (2, ANY, None), 'flag': (1, ANY, None),
@@ -71,9 +72,9 @@ FORMS = {
     'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
     'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
     'gather_mm': (2, (3, 3), None), 'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)),
-    'segmented_mm': (2, (2, 2), None), 'block_masked_mm': (2, (2, 2), None), 'qqmm': (2, (2, 2), None),
+    'segmented_mm': (2, (2, 2), None), 'block_masked_mm': (2, (2, 2), 'int'), 'qqmm': (2, (2, 2), None),
     'gather_qqmm': (2, (3, 3), None), 'gemv': (2, (2, 2), None), 'addmm': (2, (2, 2), None),
-    'rms_norm': (2, (4, 4), None), 'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), None),
+    'rms_norm': (2, (4, 4), None), 'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
     'softmax_last': (1, ANY, None), 'sdpa': (3, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
 }
@@ -121,6 +122,7 @@ def load_table():
         if len(seeds) != count or not low <= len(dims) <= high:
             fail(f'{rid}: form {form} takes {count} seeds and rank {low} to {high}')
         if not (param == '-' if kind is None else param in BUILT if kind == 'dtype'
+                else DECIMAL.fullmatch(param) and int(param) <= MAX_SEED if kind == 'int'
                 else DECIMAL.fullmatch(param) and int(param) in kind):
             fail(f'{rid}: form {form} takes param {kind or "-"}')
         if form in GENERIC and len(exports) != 1:
@@ -250,12 +252,16 @@ def parse(provider, stdout, stderr):
     return outputs, reached & native, devices[0]
 
 
-def run(tmp,inc,lib,provider):
-    binary=tmp/provider
+def build(tmp,inc,lib,provider,defines=()):
+    binary=tmp/(provider+''.join(defines))
     old='window_size' not in (inc/'mlx/c/fast.h').read_text()
-    subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),'-I'+str(inc),'-I'+str(tmp),
+    subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),*defines,'-I'+str(inc),'-I'+str(tmp),
                     str(here/'parity.c'),'-L'+str(lib),'-l'+provider,'-Wl,-rpath,'+str(lib),'-o',str(binary)],check=True)
-    p=subprocess.run([binary],env=child_env,capture_output=True,text=True)
+    return binary
+
+
+def run(binary, provider, env):
+    p=subprocess.run([binary],env=env,capture_output=True,text=True)
     if p.returncode:
         sys.exit(provider+' failed: '+p.stderr[-700:])
     return parse(provider, p.stdout, p.stderr)
@@ -347,8 +353,9 @@ with tempfile.TemporaryDirectory() as path:
         for name in sorted(native))+'\n')
     (tmp/'cases.inc').write_text(render(rows))
     if sys.argv[1]=='--compile':
-        subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only','-I'+sys.argv[2],
-                        '-I'+str(tmp),str(here/'parity.c')],check=True)
+        for defines in ((), ('-DQS_NATIVE_ORDER=0',)):
+            subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only',*defines,'-I'+sys.argv[2],
+                            '-I'+str(tmp),str(here/'parity.c')],check=True)
         sys.exit(0)
     stock=Path(sys.argv[2]).resolve()
     # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
@@ -359,22 +366,38 @@ with tempfile.TemporaryDirectory() as path:
     # The providers run with no tuning variables, so a local run tests what CI tests.
     tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
     print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
-    child_env = dict({k: v for k, v in os.environ.items() if k not in tuning}, QUICKSILVER_MATH_ORDER='mlx')
-    ref,stock_calls,stock_device=run(tmp,stock/'include',stock/'lib','mlxc')
-    actual,native_calls,native_device=run(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
-    print(f'mlxc device: {stock_device}\nquicksilver device: {native_device}')
-    failed = compare(ref, actual, stock_device, native_device)
-    both = stock_calls & native_calls
-    print(f'Executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
-    print('Unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
-    if native - both != set(UNCALLABLE):
-        sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
-                 f'unreached: {sorted(native - both)}')
-    mapped = {line.split('\t')[0] for line in test_map.read_text().splitlines()
-              if 'stock comparison' in line.split('\t')[1]} & native
-    if mapped != both:
-        sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    for name, message in failed:
-        print(name, message)
-    print(len(ids)-len(failed),'of',len(ids),'identical cases')
-    sys.exit(bool(failed))
+    clean = {k: v for k, v in os.environ.items() if k not in tuning}
+    ref,stock_calls,stock_device=run(build(tmp,stock/'include',stock/'lib','mlxc'),'mlxc',clean)
+    print(f'mlxc device: {stock_device}')
+    headers = Path(sys.argv[1]).resolve()
+    plain = build(tmp,headers,root/'zig-out/lib','quicksilver')
+    native_set = build(tmp,headers,root/'zig-out/lib','quicksilver',('-DQS_NATIVE_ORDER=0',))
+    # The mlx_* ABI always runs MLX's order, whatever the process default: quicksilver runs once
+    # per way to set that default (the environment, or the native qs_ext_set_math_order), each with
+    # the AOT metallibs on and off, and every run must equal MLX.
+    arms = [('QUICKSILVER_MATH_ORDER=unset', plain, {}),
+            ('QUICKSILVER_MATH_ORDER=mlx', plain, {'QUICKSILVER_MATH_ORDER': 'mlx'}),
+            ('QUICKSILVER_MATH_ORDER=fast_lossless', plain, {'QUICKSILVER_MATH_ORDER': 'fast_lossless'}),
+            ('qs_ext_set_math_order(0)', native_set, {})]
+    any_failed = False
+    for (name, binary, order_env), aot in itertools.product(arms, ('on', 'off')):
+        env = dict(clean, **order_env, **({} if aot == 'on' else {'QUICKSILVER_PRECOMPILED': '0'}))
+        actual,native_calls,native_device=run(binary,'quicksilver',env)
+        label = f'{name}, AOT {aot}'
+        print(f'{label}: quicksilver device: {native_device}')
+        failed = compare(ref, actual, stock_device, native_device)
+        both = stock_calls & native_calls
+        print(f'{label}: executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
+        print(f'{label}: unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
+        if native - both != set(UNCALLABLE):
+            sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
+                     f'unreached: {sorted(native - both)}')
+        mapped = {line.split('\t')[0] for line in test_map.read_text().splitlines()
+                  if 'stock comparison' in line.split('\t')[1]} & native
+        if mapped != both:
+            sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
+        for name, message in failed:
+            print(f'{label}: {name} {message}')
+        print(f'{label}: {len(ids)-len(failed)} of {len(ids)} identical cases')
+        any_failed |= bool(failed)
+    sys.exit(any_failed)
