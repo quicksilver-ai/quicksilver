@@ -1154,8 +1154,7 @@ pub const EngineRuntime = struct {
             break :blk raw_logits_work[0..row.len];
         } else row;
 
-        if (shaped) sampler.applyPenaltiesAndBias(row, req.sampling, &lane.history);
-        const tok = sampler.sample(self.gpa, row, req.sampling, &lane.rng, scratch) catch {
+        const tok = sampler.sampleShaped(self.gpa, row, req.sampling, &lane.history, &lane.rng, scratch) catch {
             self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "sampling failed"));
             return true;
         };
@@ -1270,8 +1269,7 @@ pub const EngineRuntime = struct {
                 break :blk raw_logits_work[0..row.len];
             } else row;
 
-            if (shaped) sampler.applyPenaltiesAndBias(row, req.sampling, &lane.history);
-            const tok = sampler.sample(self.gpa, row, req.sampling, &lane.rng, scratch) catch {
+            const tok = sampler.sampleShaped(self.gpa, row, req.sampling, &lane.history, &lane.rng, scratch) catch {
                 to_finish_idx[n_finish] = idx;
                 to_finish_reason[n_finish] = .failed;
                 to_finish_verdict[n_finish] = abi.Verdict.refuse(.failed, "sampling failed");
@@ -1328,7 +1326,8 @@ pub const EngineRuntime = struct {
         if (draft_budget == 0) return false;
 
         var draft_toks: [max_draft_cap]u32 = undefined;
-        var draft_probs: [max_draft_cap]f32 = @splat(-1.0);
+        // Ranking metadata buffer passed to v1 `draft_step` (never read by the verifier).
+        var draft_rank_meta: [max_draft_cap]f32 = @splat(-1.0);
         var n_draft: u32 = 0;
 
         const dv = draft_fn(
@@ -1337,7 +1336,7 @@ pub const EngineRuntime = struct {
             lane.last_token,
             draft_budget,
             &draft_toks,
-            &draft_probs,
+            &draft_rank_meta,
             &n_draft,
         );
         if (!dv.isOk()) {
@@ -1370,20 +1369,11 @@ pub const EngineRuntime = struct {
             };
         }
 
-        // Check if drafter supplied valid positive probabilities for stochastic rejection.
-        var has_probs = true;
-        for (draft_probs[0..k]) |p| {
-            if (!(p > 0.0 and p <= 1.0)) {
-                has_probs = false;
-                break;
-            }
-        }
-
+        // Sample-and-compare verification via `sampler.sampleShaped`: reads no draft probabilities.
         var out_toks: [max_draft_cap + 1]u32 = undefined;
         const outcome = sampler.verifySpeculative(
             self.gpa,
             draft_toks[0..k],
-            if (has_probs) draft_probs[0..k] else null,
             row_slices[0 .. k + 1],
             req.sampling,
             &lane.history,
