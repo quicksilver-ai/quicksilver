@@ -988,21 +988,23 @@ run_cmd do
   expectUnverified "8i_pg_wrong_workflow" "proof-gate workflow_identity"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgWrongWf))
 
-  -- 8j. The ledger does not judge axioms: the proof gate owns that, and `verdict == ok` decides.
-  --     An ok record listing Lean.ofReduceBool and the theorem's own native_decide axiom gives
-  --     `.proved`. The row's `axioms` come from the audit's own walk of the theorem, never from
-  --     the record.
-  let pgNative := rmsProofGateOk.map fun r =>
-    { r with axioms := #[`Lean.ofReduceBool, `IrEquivTest.equiv_rms_looped._native.native_decide.ax_1_1,
-                         `Classical.choice] }
-  let own ← Elab.Command.liftTermElabM (collectAxioms `IrEquivTest.equiv_rms_looped)
+  -- 8j. The ledger does not judge axioms: the proof gate is the only judge of a generated theorem
+  --     (which lives only in the gate's build), and `verdict == ok` decides. An ok record of this
+  --     run listing Lean.ofReduceBool and the theorem's own native_decide axiom gives `.proved`,
+  --     and the row's `axioms` are the record's list (trusted by same-run provenance). The same
+  --     record from another run stays unverified (8g).
+  let nativeAxioms := #[`Lean.ofReduceBool, `IrEquivTest.equiv_rms_looped._native.native_decide.ax_1_1]
+  let pgNative := rmsProofGateOk.map fun r => { r with axioms := nativeAxioms }
   let repNative ← Elab.Command.liftTermElabM
     (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgNative)
   match repNative.obligations[0]? with
   | some r =>
-    unless r.status == .proved && r.axioms == own && !r.axioms.contains `Lean.ofReduceBool do
-      throwError "8j_pg_ok_decides: expected proved with the theorem's own axioms {own}, got {repr r}"
+    unless r.status == .proved && r.axioms == nativeAxioms do
+      throwError "8j_pg_ok_decides: expected proved with the record's axioms {nativeAxioms}, got {repr r}"
   | none => throwError "8j_pg_ok_decides: missing result"
+  expectUnverified "8j_pg_ok_other_run" "proof-gate run_id"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed
+      (some testCaveatCtx) (pgNative.map fun r => { r with runId := "old-run-9" })))
 EOF
 
 run_ir_fail reject_ir_spoofed_op_family "op_family mismatch" <<'EOF'

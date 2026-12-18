@@ -1067,20 +1067,26 @@ def auditLedger
         | none =>
           -- 4f. For `irEquiv`, `proof-gate.json` is the SOLE source of `.proved`: require a
           --     matching `verdict == .ok` ProofGateRecord for this commit, run, and workflow.
-          --     The row's `axioms` always come from this audit's own walk of the theorem, never from
-          --     the record, so no field of the row is taken from caller input.
-          if isIr then
-            if let .error reason := checkProofGateForIrEquiv e.thmName req proofGateRecords caveatContext? then
-              results := results.push {
-                id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
-                qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
-                axioms := usedAssumptions
-                leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
-                irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
-                caveats := req.caveats, caveatNotes := mergedNotes
-                status := .unverified reason
-              }
-              continue
+          --     The generated theorem lives only in the gate's scratch build, so the gate is its only
+          --     judge. An `irEquiv` row's `axioms` are the matching record's list: the gate's own walk,
+          --     trusted because the record is from this commit, this run and this workflow.
+          let rowAxioms ←
+            if isIr then
+              match checkProofGateForIrEquiv e.thmName req proofGateRecords caveatContext? with
+              | .error reason =>
+                results := results.push {
+                  id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+                  qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+                  axioms := usedAssumptions
+                  leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+                  irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+                  caveats := req.caveats, caveatNotes := mergedNotes
+                  status := .unverified reason
+                }
+                continue
+              | .ok pgRec => pure pgRec.axioms
+            else
+              pure usedAssumptions
 
           -- 4g. Caveat test coverage & provenance gate: every covering test for every caveat MUST
           --     pass in the same CI run OR via a verified same-commit device fragment attestation.
@@ -1089,7 +1095,7 @@ def auditLedger
             results := results.push {
               id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
               qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
-              axioms := usedAssumptions
+              axioms := rowAxioms
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
               caveats := req.caveats, caveatNotes := mergedNotes
@@ -1099,7 +1105,7 @@ def auditLedger
             results := results.push {
               id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
               qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
-              axioms := usedAssumptions
+              axioms := rowAxioms
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
               caveats := req.caveats, caveatNotes := mergedNotes
