@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 const devmatch = @import("devmatch");
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
@@ -520,7 +521,14 @@ pub fn loadDeviceProfileFile(
     out: *OwnedHostProbe,
     allow_endpoint_override: bool,
 ) !void {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(1024 * 1024)) catch return error.DeviceProfileNotFound;
+    _ = io;
+    const text = fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{
+        .source = .typed,
+        .max_bytes = 1024 * 1024,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => return error.DeviceProfileNotFound,
+        else => return err,
+    };
     defer allocator.free(text);
     try parseDeviceProfileYaml(allocator, text, out, allow_endpoint_override);
     try setOptDup(allocator, &out.profile_path, file_path);
@@ -1025,7 +1033,13 @@ pub const Recipe = struct {
     }
 
     pub fn loadFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Recipe {
-        const text = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(recipe_max_bytes)) catch return error.RecipeNotFound;
+        const text = fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{
+            .source = .typed,
+            .max_bytes = recipe_max_bytes,
+        }) catch |err| switch (err) {
+            fsopen.Error.NotFound => return error.RecipeNotFound,
+            else => return err,
+        };
         defer allocator.free(text);
         return parseFromYamlWithIo(allocator, io, text, file_path);
     }

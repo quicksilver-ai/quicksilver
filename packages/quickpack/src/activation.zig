@@ -2,6 +2,7 @@
 //! and unified journaled atomic publication on Darwin/Linux.
 const std = @import("std");
 const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 
 const Allocator = std.mem.Allocator;
 
@@ -10,16 +11,12 @@ extern "c" fn rename(from: [*:0]const u8, to: [*:0]const u8) c_int;
 extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
-extern "c" fn fsync(fd: c_int) c_int;
-extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 
 pub const SyncKind = enum { file, dir };
 pub const SyncMethod = enum { fullfsync, fsync };
 
 /// Optional test observer invoked after each completed durability barrier.
 pub var sync_observer: ?*const fn (SyncKind, SyncMethod, []const u8) void = null;
-
-const DARWIN_F_FULLFSYNC: c_int = 51;
 
 pub fn acquire(dir: [:0]const u8) !c_int {
     return acquireExclusive(dir);
@@ -170,32 +167,12 @@ pub fn parentDir(path: []const u8) []const u8 {
     return ".";
 }
 
-fn isUnsupportedSyncErr(err: anytype) bool {
-    if (err == .INVAL or err == .ROFS) return true;
-    if (comptime @hasField(@TypeOf(err), "OPNOTSUPP")) {
-        if (err == @field(@TypeOf(err), "OPNOTSUPP")) return true;
-    }
-    if (comptime @hasField(@TypeOf(err), "NOTSUP")) {
-        if (err == @field(@TypeOf(err), "NOTSUP")) return true;
-    }
-    if (comptime @hasField(@TypeOf(err), "NOTTY")) {
-        if (err == @field(@TypeOf(err), "NOTTY")) return true;
-    }
-    return false;
-}
-
 fn syncFd(fd: c_int) !SyncMethod {
-    if (builtin.os.tag == .macos) {
-        const frc = fcntl(fd, DARWIN_F_FULLFSYNC);
-        if (frc == 0) return .fullfsync;
-        const ferr = std.posix.errno(frc);
-        if (!isUnsupportedSyncErr(ferr)) return error.SyncFailed;
-    }
-    const rc = fsync(fd);
-    if (rc == 0) return .fsync;
-    const err = std.posix.errno(rc);
-    if (isUnsupportedSyncErr(err)) return .fsync;
-    return error.SyncFailed;
+    const m = fsopen.syncFd(fd) catch return error.SyncFailed;
+    return switch (m) {
+        .fullfsync => .fullfsync,
+        .fsync => .fsync,
+    };
 }
 
 pub fn syncFile(path: [:0]const u8) !void {

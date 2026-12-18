@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
 const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
@@ -167,16 +168,14 @@ pub fn pathExists(a: Allocator, dir_path: []const u8, name: []const u8) bool {
     return if (dir.statChild(name)) |_| true else |_| false;
 }
 
-pub fn readDirEntry(dir: *std.c.DIR) FetchError!?*std.c.dirent {
-    const err_ptr = std.c._errno();
+fn nextDirEntry(it: *fsopen.Iterator) FetchError!?fsopen.Entry {
     if (builtin.is_test and test_fail_readdir) {
-        err_ptr.* = @intFromEnum(std.c.E.IO);
         return FetchError.IoFailed;
     }
-    err_ptr.* = 0;
-    const ent = std.c.readdir(dir);
-    if (ent == null and err_ptr.* != 0) return FetchError.IoFailed;
-    return ent;
+    return it.next() catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.IoFailed,
+    };
 }
 
 /// Computes a deterministic fail-closed SHA-256 tree digest over a file, symlink,
@@ -185,17 +184,18 @@ pub fn readDirEntry(dir: *std.c.DIR) FetchError!?*std.c.dirent {
 /// on unreadable files/dirs, `readdir` errors, depth > 64, or special files.
 /// The directory case delegates to `hashTreeFd` on the opened folder handle.
 pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
     var pdir = store.Dir.openPath(allocator, activation.parentDir(path)) catch |err| return hashMapErr(err);
     defer pdir.close();
     const base = std.fs.path.basename(std.mem.trimEnd(u8, path, "/"));
     if (base.len == 0) return FetchError.IoFailed;
     const meta = store.statAtNoFollow(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
     if (meta.ftype == std.c.S.IFREG) {
-        const fd = store.openRegularAt(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
-        defer _ = std.c.close(fd);
-        return sha256Fd(fd);
+        var f = fsopen.openFile(allocator, pdir.fd, base, .{
+            .source = .walk,
+            .max_bytes = std.math.maxInt(usize),
+        }) catch |err| return hashMapFsErr(err);
+        defer f.close();
+        return fsopen.sha256StreamHex(&f) catch return FetchError.IoFailed;
     }
     if (meta.ftype == std.c.S.IFLNK) {
         const target = store.readlinkAt(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
@@ -212,6 +212,14 @@ pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
     const dir_fd = store.openBeneath(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
     defer _ = std.c.close(dir_fd);
     return hashTreeFd(allocator, dir_fd);
+}
+
+fn hashMapFsErr(err: fsopen.Error) FetchError {
+    return switch (err) {
+        fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape, fsopen.Error.NotRegular, fsopen.Error.Changed => FetchError.PathEscape,
+        else => FetchError.IoFailed,
+    };
 }
 
 /// Hash a directory tree through an open directory handle. Every entry is
@@ -280,12 +288,13 @@ pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]
 const RelFileHash = struct { hash: [64]u8, mode: u32 };
 
 fn hashRelFile(allocator: Allocator, root_fd: std.posix.fd_t, rel: []const u8) FetchError!RelFileHash {
-    const fd = store.openTreeRegular(allocator, root_fd, rel) catch |err| return hashMapErr(err);
-    defer _ = std.c.close(fd);
-    const meta = store.fstatMeta(fd) orelse return FetchError.IoFailed;
-    if (meta.ftype != std.c.S.IFREG) return FetchError.PathEscape;
-    const hash = try sha256Fd(fd);
-    return .{ .hash = hash, .mode = meta.mode };
+    var f = fsopen.openFile(allocator, root_fd, rel, .{
+        .source = .walk,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| return hashMapFsErr(err);
+    defer f.close();
+    const hash = fsopen.sha256StreamHex(&f) catch return FetchError.IoFailed;
+    return .{ .hash = hash, .mode = f.mode };
 }
 
 fn collectTreeEntriesFdRec(
@@ -296,12 +305,11 @@ fn collectTreeEntriesFdRec(
     depth: usize,
 ) FetchError!void {
     if (depth > 64) return FetchError.PathEscape;
-    const dir = store.listFd(allocator, dir_fd) catch |err| return hashMapErr(err);
-    defer _ = std.c.closedir(dir);
+    var it = store.iterateFd(allocator, dir_fd) catch |err| return hashMapErr(err);
+    defer it.deinit();
 
-    while (try readDirEntry(dir)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+    while (try nextDirEntry(&it)) |ent| {
+        const name = ent.name;
         const child_rel = if (rel_prefix.len == 0)
             try allocator.dupe(u8, name)
         else
@@ -309,21 +317,23 @@ fn collectTreeEntriesFdRec(
         var transferred = false;
         defer if (!transferred) allocator.free(child_rel);
 
-        const meta = store.statAtNoFollow(allocator, dir_fd, name) catch |err| return hashMapErr(err);
-        if (meta.ftype == std.c.S.IFDIR) {
-            try out.append(allocator, .{ .rel = child_rel, .kind = .dir, .mode = meta.mode & 0o7777 });
-            transferred = true;
-            const sub_fd = store.openBeneath(allocator, dir_fd, name) catch |err| return hashMapErr(err);
-            defer _ = std.c.close(sub_fd);
-            try collectTreeEntriesFdRec(allocator, sub_fd, child_rel, out, depth + 1);
-        } else if (meta.ftype == std.c.S.IFREG) {
-            try out.append(allocator, .{ .rel = child_rel, .kind = .reg, .mode = meta.mode & 0o7777 });
-            transferred = true;
-        } else if (meta.ftype == std.c.S.IFLNK) {
-            try out.append(allocator, .{ .rel = child_rel, .kind = .symlink, .mode = 0 });
-            transferred = true;
-        } else {
-            return FetchError.PathEscape;
+        switch (ent.kind) {
+            .directory => {
+                try out.append(allocator, .{ .rel = child_rel, .kind = .dir, .mode = ent.stat.mode & 0o7777 });
+                transferred = true;
+                const sub_fd = store.openBeneath(allocator, dir_fd, name) catch |err| return hashMapErr(err);
+                defer _ = std.c.close(sub_fd);
+                try collectTreeEntriesFdRec(allocator, sub_fd, child_rel, out, depth + 1);
+            },
+            .file => {
+                try out.append(allocator, .{ .rel = child_rel, .kind = .reg, .mode = ent.stat.mode & 0o7777 });
+                transferred = true;
+            },
+            .symlink => {
+                try out.append(allocator, .{ .rel = child_rel, .kind = .symlink, .mode = 0 });
+                transferred = true;
+            },
+            .other => return FetchError.PathEscape,
         }
     }
 }
@@ -336,12 +346,11 @@ fn collectFilesFdRec(
     depth: usize,
 ) FetchError!void {
     if (depth > 64) return FetchError.PathEscape;
-    const dir = store.listFd(allocator, dir_fd) catch |err| return hashMapErr(err);
-    defer _ = std.c.closedir(dir);
+    var it = store.iterateFd(allocator, dir_fd) catch |err| return hashMapErr(err);
+    defer it.deinit();
 
-    while (try readDirEntry(dir)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+    while (try nextDirEntry(&it)) |ent| {
+        const name = ent.name;
         const child_rel = if (rel_prefix.len == 0)
             try allocator.dupe(u8, name)
         else
@@ -349,15 +358,17 @@ fn collectFilesFdRec(
         var transferred = false;
         defer if (!transferred) allocator.free(child_rel);
 
-        const meta = store.statAtNoFollow(allocator, dir_fd, name) catch |err| return hashMapErr(err);
-        if (meta.ftype == std.c.S.IFLNK) continue;
-        if (meta.ftype == std.c.S.IFDIR) {
-            const sub = store.openBeneath(allocator, dir_fd, name) catch |err| return hashMapErr(err);
-            defer _ = std.c.close(sub);
-            try collectFilesFdRec(allocator, sub, child_rel, out, depth + 1);
-        } else if (meta.ftype == std.c.S.IFREG) {
-            try out.append(allocator, child_rel);
-            transferred = true;
+        switch (ent.kind) {
+            .symlink, .other => continue,
+            .directory => {
+                const sub = store.openBeneath(allocator, dir_fd, name) catch |err| return hashMapErr(err);
+                defer _ = std.c.close(sub);
+                try collectFilesFdRec(allocator, sub, child_rel, out, depth + 1);
+            },
+            .file => {
+                try out.append(allocator, child_rel);
+                transferred = true;
+            },
         }
     }
 }
@@ -458,19 +469,17 @@ pub fn checkNoEscapingSymlinksDir(
     depth: usize,
 ) FetchError!void {
     if (depth > 64) return FetchError.PathEscape;
-    const list = dir.openList() catch |err| return hashMapErr(err);
-    defer _ = std.c.closedir(list);
+    var it = dir.iterate() catch |err| return hashMapErr(err);
+    defer it.deinit();
 
-    while (std.c.readdir(list)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+    while (try nextDirEntry(&it)) |ent| {
+        const name = ent.name;
         const rel_child = if (rel_prefix.len == 0)
             try allocator.dupe(u8, name)
         else
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, name });
         defer allocator.free(rel_child);
-        const meta = dir.statChild(name) catch |err| return hashMapErr(err);
-        if (meta.ftype == std.c.S.IFLNK) {
+        if (ent.kind == .symlink) {
             // Reject any symlink whose target escapes `real_subdir_root` (or is dangling).
             const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ real_subdir_root, rel_child });
             defer allocator.free(child);
@@ -479,7 +488,7 @@ pub fn checkNoEscapingSymlinksDir(
             if (!isSameOrInside(target_real, real_subdir_root)) {
                 return FetchError.PathEscape;
             }
-        } else if (meta.ftype == std.c.S.IFDIR) {
+        } else if (ent.kind == .directory) {
             var sub = dir.openSubdir(name) catch return FetchError.IoFailed;
             defer sub.close();
             try checkNoEscapingSymlinksDir(allocator, &sub, real_subdir_root, rel_child, depth + 1);
@@ -583,137 +592,29 @@ fn pruneEmptyDir(allocator: Allocator, path: []const u8) void {
     _ = c_sys.rmdir(path_z.ptr);
 }
 
-fn fstatatFileTypeZ(dir_fd: std.posix.fd_t, path_z: [*:0]const u8) ?u32 {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            dir_fd,
-            path_z,
-            std.os.linux.AT.SYMLINK_NOFOLLOW,
-            .{ .TYPE = true },
-            &stx,
-        );
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return stx.mode & std.c.S.IFMT;
-    } else {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstatat(dir_fd, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return null;
-        return @as(u32, @intCast(st.mode)) & std.c.S.IFMT;
+/// Atomically writes attribution notices via `fsopen.replaceFile` without following
+/// symlinks at the target path or in any relative parent directory component.
+/// For absolute paths (`..` still refused), the parent directory is opened via `.typed`
+/// (allowing OS symlinks such as macOS `/var -> private/var` and `/tmp -> private/tmp`),
+/// while the target leaf is replaced with `.project` so symlink/non-regular targets fail
+/// closed with `fsopen.Error.IsSymlink` / `fsopen.Error.NotRegular`.
+pub fn writeNoticesFile(allocator: Allocator, path: []const u8, data: []const u8) fsopen.Error!void {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return fsopen.Error.PathEscape;
+    if (path[0] != '/') {
+        return fsopen.replaceFile(allocator, fsopen.CWD, path, data, .{ .source = .project, .max_bytes = 0 });
     }
-}
-
-fn fstatFdFileType(fd: std.posix.fd_t) ?u32 {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx);
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return stx.mode & std.c.S.IFMT;
-    } else {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return null;
-        return @as(u32, @intCast(st.mode)) & std.c.S.IFMT;
+    var segs = std.mem.splitScalar(u8, path[1..], '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return fsopen.Error.PathEscape;
     }
-}
-
-/// Writes `data` to `path` without following symlinks at the target path or in any parent
-/// directory component. For relative paths every parent component is classified with `lstat`
-/// (`SYMLINK_NOFOLLOW`) and opened `O_DIRECTORY | O_NOFOLLOW` relative to the previous
-/// component's fd, so any symlinked parent fails closed with `PathEscape`. For absolute paths
-/// (`..` still refused) the parent directory is opened normally, so OS symlinks such as macOS
-/// `/var -> private/var` and `/tmp -> private/tmp` resolve. In both cases the final file is
-/// checked with `fstatat(SYMLINK_NOFOLLOW)`, opened
-/// `O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, and verified regular
-/// via `fstat`. Any symlinked parent (relative), symlink target, or non-regular target fails
-/// closed with `PathEscape`.
-pub fn writeFileNoFollow(allocator: Allocator, path: []const u8, data: []const u8) FetchError!void {
-    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return FetchError.PathEscape;
-    const abs = path[0] == '/';
-    const body = if (abs) path[1..] else path;
-    const last_slash = std.mem.lastIndexOfScalar(u8, body, '/');
-    const name = if (last_slash) |i| body[i + 1 ..] else body;
-    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return FetchError.PathEscape;
-    var all_segs = std.mem.splitScalar(u8, body, '/');
-    while (all_segs.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return FetchError.PathEscape;
-    }
-
-    var cur_fd: std.posix.fd_t = std.posix.AT.FDCWD;
-    var owned = false;
-    defer if (owned) {
-        _ = std.c.close(cur_fd);
-    };
-
-    if (abs) {
-        // Open the parent directory through the OS resolver so absolute paths under macOS
-        // `/var` or `/tmp` (which are OS symlinks) work. `..` is already refused above.
-        const parent_slice = if (last_slash) |end| path[0 .. end + 1] else "/";
-        const parent_z = try allocator.dupeSentinel(u8, parent_slice, 0);
-        defer allocator.free(parent_z);
-        const dir_fd = std.posix.openatZ(std.posix.AT.FDCWD, parent_z.ptr, .{
-            .ACCMODE = .RDONLY,
-            .DIRECTORY = true,
-            .CLOEXEC = true,
-        }, 0) catch return FetchError.IoFailed;
-        cur_fd = dir_fd;
-        owned = true;
-    } else if (last_slash) |end| {
-        var it = std.mem.splitScalar(u8, body[0..end], '/');
-        while (it.next()) |seg| {
-            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-            const seg_z = try allocator.dupeSentinel(u8, seg, 0);
-            defer allocator.free(seg_z);
-            // Classify without following first so symlinked parents fail closed with PathEscape
-            // on every OS (Linux reports ENOTDIR for NOFOLLOW|DIRECTORY).
-            const seg_type = fstatatFileTypeZ(cur_fd, seg_z.ptr) orelse return FetchError.IoFailed;
-            if (seg_type == std.c.S.IFLNK) return FetchError.PathEscape;
-            if (seg_type != std.c.S.IFDIR) return FetchError.IoFailed;
-            const next_fd = std.posix.openatZ(cur_fd, seg_z.ptr, .{
-                .ACCMODE = .RDONLY,
-                .DIRECTORY = true,
-                .NOFOLLOW = true,
-                .CLOEXEC = true,
-            }, 0) catch |err| switch (err) {
-                error.SymLinkLoop, error.NotDir => return FetchError.PathEscape,
-                else => return FetchError.IoFailed,
-            };
-            if (owned) _ = std.c.close(cur_fd);
-            cur_fd = next_fd;
-            owned = true;
-        }
-    }
-
-    const name_z = try allocator.dupeSentinel(u8, name, 0);
-    defer allocator.free(name_z);
-    if (fstatatFileTypeZ(cur_fd, name_z.ptr)) |name_type| {
-        if (name_type != std.c.S.IFREG) return FetchError.PathEscape;
-    }
-    // NONBLOCK keeps a FIFO swapped in after the fstatat check from blocking the open.
-    const fd = std.posix.openatZ(cur_fd, name_z.ptr, .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .TRUNC = true,
-        .NOFOLLOW = true,
-        .NONBLOCK = true,
-        .CLOEXEC = true,
-    }, 0o666) catch |err| switch (err) {
-        error.SymLinkLoop, error.IsDir, error.NoDevice => return FetchError.PathEscape,
-        else => return FetchError.IoFailed,
-    };
-    defer _ = std.c.close(fd);
-
-    const fd_type = fstatFdFileType(fd) orelse return FetchError.IoFailed;
-    if (fd_type != std.c.S.IFREG) return FetchError.PathEscape;
-
-    var written: usize = 0;
-    while (written < data.len) {
-        const n = std.c.write(fd, data.ptr + written, data.len - written);
-        if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
-            return FetchError.IoFailed;
-        }
-        if (n == 0) return FetchError.IoFailed;
-        written += @intCast(n);
-    }
+    if (path[path.len - 1] == '/') return fsopen.Error.NotRegular;
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return fsopen.Error.PathEscape;
+    const parent = if (slash == 0) "/" else path[0..slash];
+    const leaf = path[slash + 1 ..];
+    if (!fsopen.isSafePathComponent(leaf)) return fsopen.Error.PathEscape;
+    var pdir = try fsopen.openDir(allocator, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
+    defer pdir.close();
+    return fsopen.replaceFile(allocator, pdir.fd, leaf, data, .{ .source = .project, .max_bytes = 0 });
 }
 
 pub fn makeUniqueStagingDirIn(
@@ -3147,14 +3048,14 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
         } else {
             const flat_dir = &flat_dir_opt.?;
             var stale: std.ArrayListUnmanaged([]const u8) = .empty;
-            if (flat_dir.openList()) |dir| {
-                defer _ = std.c.closedir(dir);
-                while (std.c.readdir(dir)) |ent| {
-                    const name = std.mem.sliceTo(&ent.name, 0);
+            if (flat_dir.iterate()) |it_val| {
+                var it = it_val;
+                defer it.deinit();
+                while (it.next() catch return error.IoFailed) |ent| {
+                    const name = ent.name;
                     if (!std.mem.endsWith(u8, name, suffix)) continue;
                     const path = try childPath(a, folder, name);
-                    const meta = flat_dir.statChild(name) catch continue;
-                    if (kind == .backend and meta.ftype == std.c.S.IFDIR) continue;
+                    if (kind == .backend and ent.kind == .directory) continue;
                     if (write_io != null) {
                         try stale.append(a, path);
                     } else if (!expected.contains(name)) return error.HashMismatch;
@@ -3182,12 +3083,18 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
                 try runCmd(io, &.{ "cp", "--", src_path, dst }, .inherit);
             } else {
                 const flat_dir = &flat_dir_opt.?;
-                const dst_fd = store.openRegularAt(a, flat_dir.fd, name) catch return error.HashMismatch;
-                defer _ = std.c.close(dst_fd);
-                const dst_sha = try sha256Fd(dst_fd);
-                const src_fd = store.openTreeRegular(a, pkg.fd, src.rel) catch return error.HashMismatch;
-                defer _ = std.c.close(src_fd);
-                const src_sha = try sha256Fd(src_fd);
+                var dst_f = fsopen.openFile(a, flat_dir.fd, name, .{
+                    .source = .walk,
+                    .max_bytes = std.math.maxInt(usize),
+                }) catch return error.HashMismatch;
+                defer dst_f.close();
+                const dst_sha = fsopen.sha256StreamHex(&dst_f) catch return error.IoFailed;
+                var src_f = fsopen.openFile(a, pkg.fd, src.rel, .{
+                    .source = .walk,
+                    .max_bytes = std.math.maxInt(usize),
+                }) catch return error.HashMismatch;
+                defer src_f.close();
+                const src_sha = fsopen.sha256StreamHex(&src_f) catch return error.IoFailed;
                 if (!std.mem.eql(u8, &src_sha, &dst_sha)) {
                     std.debug.print("qpk: runtime library mismatch: {s}\n", .{dst});
                     return error.HashMismatch;
