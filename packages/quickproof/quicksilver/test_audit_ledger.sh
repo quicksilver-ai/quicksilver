@@ -378,6 +378,7 @@ assert r["proved_shape"] == "H8192_ls1024_w1_res0", r
 assert r["pair_id"] == "qs_rms__rms_looped" and r["claim_kind"] == "all_float_models", r
 assert r["caveats"] == ["nan_propagation_not_covered", "gpu_lowering_precision_not_covered"], r
 assert len(r["caveat_tests_passed"]) == 4, r
+assert r["caveat_device"] is None, r
 assert r["axioms"] == ["propext", "Quot.sound"], r
 assert r["qs_ir_hash"] == "1" * 64 and r["mlx_ir_hash"] == "2" * 64, r
 assert r["out_term_hashes"] == {"qs": "5" * 64, "mlx": "5" * 64}, r
@@ -398,8 +399,31 @@ r = json.load(open(sys.argv[1]))[0]
 assert r["status"] == "proved", r
 assert sorted(r["caveat_tests_passed"]) == ["caveat:air_fmuladd_fusion", "caveat:air_subnormal_flush",
                                             "caveat:nan_rmsnorm", "caveat:precision_rmsnorm_H8192"], r
+assert r["caveat_device"] == {"name": "Apple Paravirtual device", "os_build": "26B123",
+                              "host_chip": "Apple M5 Max (Virtual)"}, r
 PY
 echo "OK ir_equiv_proved_from_producer_format"
+# A row that is not proved carries no device, and a device that is not an object fails the parse.
+expect_fail ir_equiv_producer_unproved "INCOMPLETE: 1 obligation(s) unverified" \
+  env -u QP_PROOF_GATE QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_proved.json" QP_GENERATED="$work/ir_gen.json" \
+  QP_CAVEAT_TESTS="$DIR/../../../src/caveat_tests_golden.json" \
+  QP_AUDIT_COMMIT_SHA="$COMMIT_SHA" QP_AUDIT_WORKFLOW_IDENTITY="$WF_ID" QP_AUDIT_RUN_ID="$RUN_ID" \
+  QP_AUDIT_OUT="$work/ir_producer_unproved.audit.json" "$LAKE_BIN" env lean Audit.lean
+python3 - "$work/ir_producer_unproved.audit.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))[0]
+assert r["status"] == "unverified" and r["caveat_device"] is None, r
+PY
+echo "OK ir_equiv_unproved_row_has_no_device"
+python3 - "$DIR/../../../src/caveat_tests_golden.json" "$work/caveat_device_string.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+doc["device"] = "Apple Paravirtual device"
+json.dump(doc, open(sys.argv[2], "w"))
+PY
+expect_fail reject_caveat_device_not_object "QP_CAVEAT_TESTS parse error" \
+  env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_proved.json" QP_GENERATED="$work/ir_gen.json" \
+  QP_CAVEAT_TESTS="$work/caveat_device_string.json" "$LAKE_BIN" env lean Audit.lean
 
 # 11a2. Unset QP_PROOF_GATE or empty records: [] MUST keep ir_equiv unverified even when all caveat tests pass.
 expect_fail ir_equiv_no_proof_gate "INCOMPLETE: 1 obligation(s) unverified" \
