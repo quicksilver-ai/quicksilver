@@ -212,6 +212,7 @@ test "quickgroup-common: assemblePortableUnits concatenates with #line and fails
 
 test {
     _ = validators;
+    _ = @import("validate_cli.zig");
 }
 
 test "quickgroup-common: assemblePortableMsl and AOT sm_86 PTX emission" {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CLI wrapper over `validators.zig` — build-time lint for AOT metallib artifacts (VL-E1 #249).
 //! Resolves Apple's pinned Metal toolchain strictly through `scripts/ci/fetch-pinned.sh --verify metal-toolchain`.
-//! Reports concrete parsed facts. Never prints "OK" or any precision/bit-exact verdict.
+//! Reports concrete parsed facts on stdout. Never prints "OK" or any precision/bit-exact verdict.
 //! Usage:
 //!   qs-kg-validate metallib <file> <entries_csv>
 
@@ -26,6 +26,21 @@ fn fail(mode: []const u8, err: anyerror) noreturn {
     std.process.exit(1);
 }
 
+/// Split `entries_csv` on `,`, refusing empty items (`""`, `"a,,b"`, `",a"`, `"a,"`) and counts
+/// exceeding `validators.MAX_ENTRIES`.
+pub fn parseEntriesCsv(csv: []const u8, buf: *[validators.MAX_ENTRIES][]const u8) validators.ValidationError![]const []const u8 {
+    if (csv.len == 0) return validators.ValidationError.MissingEntryPoint;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |e| {
+        if (e.len == 0) return validators.ValidationError.MissingEntryPoint;
+        if (count == buf.len) return validators.ValidationError.TooManyEntries;
+        buf[count] = e;
+        count += 1;
+    }
+    return buf[0..count];
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const args = try init.minimal.args.toSlice(allocator);
@@ -42,23 +57,8 @@ pub fn main(init: std.process.Init) !void {
     const path = args[2];
     const entry = args[3];
 
-    var entry_list: [64][]const u8 = undefined;
-    var entry_count: usize = 0;
-    var it = std.mem.splitScalar(u8, entry, ',');
-    while (it.next()) |e| {
-        if (e.len == 0) continue;
-        if (entry_count == entry_list.len) {
-            std.debug.print("[qs-kg-validate] status=failed mode={s} error=TooManyEntries\n", .{mode});
-            std.process.exit(1);
-        }
-        entry_list[entry_count] = e;
-        entry_count += 1;
-    }
-    const entries = entry_list[0..entry_count];
-    if (entries.len == 0) {
-        std.debug.print("[qs-kg-validate] status=failed mode={s} error=MissingEntryPoint\n", .{mode});
-        std.process.exit(1);
-    }
+    var entry_buf: [validators.MAX_ENTRIES][]const u8 = undefined;
+    const entries = parseEntriesCsv(entry, &entry_buf) catch |err| fail(mode, err);
 
     var report = validators.validateMetallibFile(allocator, init.io, path, .{
         .entry_names = entries,
@@ -66,10 +66,126 @@ pub fn main(init: std.process.Init) !void {
     defer report.deinit(allocator);
 
     const hex = std.fmt.bytesToHex(report.sha256, .lower);
-    std.debug.print("[qs-kg-validate] status=parsed mode=metallib entries={s} functions={d} metal_version={s} sha256={s}\n", .{
-        entry,
-        report.function_count,
-        report.metal_version,
-        hex,
+    const out_line = try std.fmt.allocPrint(
+        allocator,
+        "[qs-kg-validate] status=parsed mode=metallib entries={s} symbols={d} metal_version={s} sha256={s}\n",
+        .{ entry, report.defined_symbol_count, report.metal_version, hex },
+    );
+    defer allocator.free(out_line);
+    try std.Io.File.stdout().writeStreamingAll(init.io, out_line);
+}
+
+test "validate_cli: parseEntriesCsv rejects empty items and overflow" {
+    var buf: [validators.MAX_ENTRIES][]const u8 = undefined;
+    const ok = try parseEntriesCsv("a,b", &buf);
+    try std.testing.expectEqual(@as(usize, 2), ok.len);
+    try std.testing.expectEqualStrings("a", ok[0]);
+    try std.testing.expectEqualStrings("b", ok[1]);
+
+    try std.testing.expectError(validators.ValidationError.MissingEntryPoint, parseEntriesCsv("", &buf));
+    try std.testing.expectError(validators.ValidationError.MissingEntryPoint, parseEntriesCsv(",", &buf));
+    try std.testing.expectError(validators.ValidationError.MissingEntryPoint, parseEntriesCsv("a,,b", &buf));
+    try std.testing.expectError(validators.ValidationError.MissingEntryPoint, parseEntriesCsv(",a", &buf));
+    try std.testing.expectError(validators.ValidationError.MissingEntryPoint, parseEntriesCsv("a,", &buf));
+
+    var many_csv: [validators.MAX_ENTRIES * 2 + 1]u8 = undefined;
+    for (0..validators.MAX_ENTRIES + 1) |idx| {
+        many_csv[idx * 2] = 'x';
+        if (idx < validators.MAX_ENTRIES) many_csv[idx * 2 + 1] = ',';
+    }
+    try std.testing.expectError(validators.ValidationError.TooManyEntries, parseEntriesCsv(&many_csv, &buf));
+}
+
+test "validate_cli: CLI exit codes 0, 1, 2, 3 and stdout/stderr separation" {
+    const builtin = @import("builtin");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cli_path = @import("kg_cli_test_opts").validate_cli_path;
+    const fetch_pinned_path = @import("kg_val_opts").fetch_pinned_path;
+
+    // Exit 2: unknown mode and wrong argument count (including old 4-arg form).
+    {
+        const r1 = try std.process.run(allocator, io, .{
+            .argv = &.{ cli_path, "ptx", "a", "b" },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        });
+        defer allocator.free(r1.stdout);
+        defer allocator.free(r1.stderr);
+        try std.testing.expect(r1.term == .exited and r1.term.exited == 2);
+
+        const r2 = try std.process.run(allocator, io, .{
+            .argv = &.{ cli_path, "metallib", "a", "b", "32023.921" },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        });
+        defer allocator.free(r2.stdout);
+        defer allocator.free(r2.stderr);
+        try std.testing.expect(r2.term == .exited and r2.term.exited == 2);
+    }
+
+    // Exit 1: malformed entries CSV (`a,,b`).
+    {
+        const r_csv = try std.process.run(allocator, io, .{
+            .argv = &.{ cli_path, "metallib", "/usr/bin/true", "a,,b" },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        });
+        defer allocator.free(r_csv.stdout);
+        defer allocator.free(r_csv.stderr);
+        try std.testing.expect(r_csv.term == .exited and r_csv.term.exited == 1);
+        try std.testing.expect(std.mem.indexOf(u8, r_csv.stderr, "MissingEntryPoint") != null);
+    }
+
+    if (fetch_pinned_path.len == 0) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "dummy.metallib", .data = "not-a-metallib" });
+    const dummy_path = try tmp.dir.realPathFileAlloc(io, "dummy.metallib", allocator);
+    defer allocator.free(dummy_path);
+
+    // Exit 3: absent toolchain (`env -u CI DEVELOPER_DIR=/nonexistent` on macOS, or non-macOS host).
+    {
+        const r3 = try std.process.run(allocator, io, .{
+            .argv = &.{ "/usr/bin/env", "-u", "CI", "DEVELOPER_DIR=/nonexistent", cli_path, "metallib", dummy_path, "k" },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        });
+        defer allocator.free(r3.stdout);
+        defer allocator.free(r3.stderr);
+        try std.testing.expect(r3.term == .exited and r3.term.exited == 3);
+        try std.testing.expectEqual(@as(usize, 0), r3.stdout.len);
+        try std.testing.expect(std.mem.indexOf(u8, r3.stderr, "status=unverified") != null);
+    }
+
+    if (builtin.os.tag != .macos) return;
+
+    // Exit 1 on non-metallib and Exit 0 with stdout facts on real compiled metallib.
+    var tc = try validators.MetalToolchain.resolve(allocator, io);
+    defer tc.deinit(allocator);
+    const mtlb_path = try validators.compileSmokeMetallibForTest(allocator, io, &tc, &tmp);
+    defer allocator.free(mtlb_path);
+
+    const r1 = try std.process.run(allocator, io, .{
+        .argv = &.{ cli_path, "metallib", dummy_path, "qs_common_smoke_bf16" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
     });
+    defer allocator.free(r1.stdout);
+    defer allocator.free(r1.stderr);
+    try std.testing.expect(r1.term == .exited and r1.term.exited == 1);
+    try std.testing.expectEqual(@as(usize, 0), r1.stdout.len);
+    try std.testing.expect(std.mem.indexOf(u8, r1.stderr, "InvalidMetallib") != null);
+
+    const r0 = try std.process.run(allocator, io, .{
+        .argv = &.{ cli_path, "metallib", mtlb_path, "qs_common_smoke_bf16,qs_common_smoke_identity_bf16" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    });
+    defer allocator.free(r0.stdout);
+    defer allocator.free(r0.stderr);
+    try std.testing.expect(r0.term == .exited and r0.term.exited == 0);
+    try std.testing.expect(std.mem.indexOf(u8, r0.stdout, "[qs-kg-validate] status=parsed mode=metallib") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r0.stdout, "symbols=3") != null);
 }
