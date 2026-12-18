@@ -5491,8 +5491,9 @@ test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_EN
         try std.testing.expectEqual(@as(usize, 0), probe.tags.items.len);
     }
 
-    // Device profile `overrides:` keys QPK_ENDPOINT and QUICKSILVER_BACKEND are no longer
-    // treated as endpoint overrides; QUICKSILVER_ENDPOINT still is.
+    // Device profile `overrides:` key QUICKSILVER_BACKEND is no longer treated as an
+    // endpoint override; QUICKSILVER_ENDPOINT still is (`QPK_ENDPOINT` is refused as
+    // a reserved output key; tested below).
     {
         var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
         defer probe.deinit(alloc);
@@ -5500,7 +5501,6 @@ test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_EN
             \\schema_version: 1
             \\endpoints: [metal, cuda]
             \\overrides:
-            \\  QPK_ENDPOINT: cuda
             \\  QUICKSILVER_BACKEND: cuda
             \\
         , &probe, true);
@@ -5771,6 +5771,70 @@ test "quickpack.release: validatePublishLock enforces pin, manifest match, and n
     var lf_empty = try manifest.Lockfile.parseFromYaml(alloc, "version: 2\nresolution: null\npackages: {}\n");
     defer lf_empty.deinit();
     try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.validatePublishLock(alloc, &m, &lf_empty));
+}
+
+test "quickpack.recipe (#561): reserved qpk run output keys QPK_ENDPOINT and QPK_DEVICE are refused in profile overrides and recipe env" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // 1. Device profile top-level `overrides:` setting QPK_ENDPOINT -> ReservedOutputKey.
+    {
+        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
+        defer probe.deinit(alloc);
+        try std.testing.expectError(error.ReservedOutputKey, recipe.parseDeviceProfileYaml(alloc,
+            \\schema_version: 1
+            \\endpoints: [metal, cuda]
+            \\overrides:
+            \\  QPK_ENDPOINT: cuda
+            \\
+        , &probe, true));
+    }
+
+    // 2. Device profile nested `device: overrides:` setting QPK_DEVICE -> ReservedOutputKey.
+    {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "reserved-dev.yaml",
+            .data =
+                \\device:
+                \\  schema_version: 1
+                \\  endpoints: [metal]
+                \\  overrides:
+                \\    QPK_DEVICE: forged-device
+                \\
+            ,
+        });
+        const ppath = try std.fmt.allocPrint(alloc, "{s}/reserved-dev.yaml", .{root});
+        defer alloc.free(ppath);
+        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
+        defer probe.deinit(alloc);
+        try std.testing.expectError(error.ReservedOutputKey, recipe.loadDeviceProfileFile(alloc, io, ppath, &probe, true));
+    }
+
+    // 3. Recipe `env:` setting QPK_ENDPOINT -> ReservedOutputKey.
+    try std.testing.expectError(error.ReservedOutputKey, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: bad-ep
+        \\target:
+        \\  endpoint: metal
+        \\env:
+        \\  QPK_ENDPOINT: cuda
+        \\
+    , "bad-ep.yaml"));
+
+    // 4. Recipe `env:` setting QPK_DEVICE -> ReservedOutputKey.
+    try std.testing.expectError(error.ReservedOutputKey, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: bad-dev
+        \\target:
+        \\  endpoint: metal
+        \\env:
+        \\  QPK_DEVICE: forged-device
+        \\
+    , "bad-dev.yaml"));
 }
 
 test {
