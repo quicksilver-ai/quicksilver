@@ -1,0 +1,41 @@
+{
+  "schema": "quickproof/caveats/v1",
+  "caveats": [
+    {
+      "id": "nan_propagation_not_covered",
+      "ir_dialect": "air",
+      "description": "NaN payload propagation and NaN-only differences below AIR are outside the formal theorem; covered by per-family MLX-order NaN/inf/-0 GPU parity tests.",
+      "requires_op_family": true,
+      "requires_shape": false,
+      "global_tests": [],
+      "family_tests": [
+        {
+          "op_family": "rms_norm",
+          "tests": [
+            "caveat:nan_rmsnorm"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gpu_lowering_precision_not_covered",
+      "ir_dialect": "air",
+      "description": "Apple GPU lowering below AIR (llvm.fmuladd fusion, per-op hardware precision for rsqrt/exp/casts, and subnormal FTZ) is outside the formal theorem; covered by global AIR lowering probes plus per-family GPU parity at each proved shape.",
+      "requires_op_family": true,
+      "requires_shape": true,
+      "global_tests": [
+        "caveat:air_fmuladd_fusion",
+        "caveat:air_subnormal_flush"
+      ],
+      "family_tests": [
+        {
+          "op_family": "rms_norm",
+          "shape": "H8192_ls1024_w1_res0",
+          "tests": [
+            "caveat:precision_rmsnorm_H8192"
+          ]
+        }
+      ]
+    }
+  ]
+}
