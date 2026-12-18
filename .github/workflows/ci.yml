@@ -21,6 +21,7 @@ jobs:
       lanes: |
         build-and-test-macos macos_arm64 macos-15
         lean-proofs macos_arm64 macos-15
+        fsopen-linux linux_arm64 ubuntu-24.04-arm
 
   build-and-test-macos:
     needs: route
@@ -116,6 +117,32 @@ jobs:
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         run: zig build gpu-test-build -Doptimize=ReleaseFast
+
+  fsopen-linux:
+    name: fsopen Linux tests
+    needs: route
+    timeout-minutes: 20
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)['fsopen-linux'] }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Zig 0.17.1
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
+          cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-linux-0.17.1/zig" version
+
+      - name: Run fsopen and quickdevice Linux unit tests
+        run: |
+          test "$(zig version)" = 0.17.1
+          zig build fsopen-test
+          (cd packages/fsopen && zig build test)
+          zig build quickdevice-test
 
   lean-proofs:
     name: Lean 4 formal proofs (MLX 0.33.0 pin)
