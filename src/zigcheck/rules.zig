@@ -550,6 +550,15 @@ const Walker = struct {
                             }
                         }
                     },
+                    .name_slice_arg => |arg_idx| {
+                        if (arg_idx < params.len) {
+                            if (!try ast.nameSliceIsAllLiteral(self.allocator, tree, params[arg_idx])) {
+                                const msg = try std.fmt.allocPrint(self.allocator, "computed {s} field names are forbidden without allow entry", .{bname});
+                                defer self.allocator.free(msg);
+                                try self.emitComputedHit(main_tok, bname, msg);
+                            }
+                        }
+                    },
                 }
             },
             else => {},

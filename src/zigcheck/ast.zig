@@ -5,9 +5,12 @@
 //! Design invariants:
 //! - `children` is the ONLY exhaustive `switch (tree.nodeTag(node))` in `src/zigcheck/`,
 //!   with no `else` arm: a new `Ast.Node.Tag` in a Zig upgrade fails to compile until handled.
-//! - `collectNameTokens` is complete by construction: it yields every `.identifier` token
-//!   (decoded, including `@"..."`) plus string literals naming declarations in `@field`,
-//!   `@import`, `@hasDecl`, `@hasField`, `@export` (`.name`), and `@extern` (`.name`).
+//! - `collectNameTokens` is deny-by-default on builtins: it yields every `.identifier` token
+//!   (decoded, including `@"..."`) plus every string-literal argument (direct, struct-init field,
+//!   or tuple/array element) of ANY builtin call except `NON_NAME_BUILTIN_ARGS`.
+//! - `builtinNamePosition` is exhaustive over `std.zig.BuiltinFn.Tag` (no `else` arm) so any
+//!   non-literal argument in a builtin name position (or `@errorFromInt` / `@enumFromInt`) fails
+//!   closed with `ZC-COMPUTED`.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -50,6 +53,7 @@ pub const ComputedNamePos = union(enum) {
     none,
     arg: usize,
     options_name: usize,
+    name_slice_arg: usize,
     always,
 };
 
@@ -61,7 +65,9 @@ pub fn builtinNamePosition(bname: []const u8) ComputedNamePos {
         .import, .field_parent_ptr => .{ .arg = 0 },
         .field, .has_decl, .has_field, .offset_of, .bit_offset_of, .FieldType, .union_init => .{ .arg = 1 },
         .@"export", .@"extern" => .{ .options_name = 1 },
-        .error_from_int => .always,
+        .Struct, .Union, .Enum => .{ .name_slice_arg = 2 },
+        // Both synthesize a tag from a runtime integer without naming the tag in source.
+        .error_from_int, .enum_from_int => .always,
         .add_with_overflow,
         .addrspace_cast,
         .align_cast,
@@ -111,7 +117,6 @@ pub fn builtinNamePosition(bname: []const u8) ComputedNamePos {
         .int_cast,
         .backing_int,
         .from_backing_int,
-        .enum_from_int,
         .float_from_int,
         .ptr_from_int,
         .max,
@@ -166,9 +171,6 @@ pub fn builtinNamePosition(bname: []const u8) ComputedNamePos {
         .Tuple,
         .Pointer,
         .Fn,
-        .Struct,
-        .Union,
-        .Enum,
         .SpirvType,
         .type_info,
         .type_name,
@@ -204,6 +206,24 @@ pub fn optionsNameIsLiteral(allocator: std.mem.Allocator, tree: *const Ast, opts
             return true;
         }
         return false;
+    }
+    return true;
+}
+
+/// Checks whether a name-slice argument (e.g. arg 2 of `@Struct` / `@Union` / `@Enum`) is a
+/// literal tuple or array whose elements are ALL string literals. Returns `false` if the slice
+/// itself or any element is computed (triggering `ZC-COMPUTED`).
+pub fn nameSliceIsAllLiteral(allocator: std.mem.Allocator, tree: *const Ast, slice_node: Ast.Node.Index) !bool {
+    const unwrapped = unwrapNameSlice(tree, slice_node);
+    var abuf: [2]Ast.Node.Index = undefined;
+    const ai = tree.fullArrayInit(&abuf, unwrapped) orelse return false;
+    for (ai.ast.elements) |elem| {
+        const inner = unwrapNameExpr(tree, elem);
+        if (try decodeStringNode(allocator, tree, inner)) |decoded| {
+            allocator.free(decoded);
+        } else {
+            return false;
+        }
     }
     return true;
 }
@@ -249,13 +269,26 @@ pub fn unwrapParens(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
 }
 
 /// Unwraps grouping, `comptime`, and `nosuspend` wrappers when extracting string-literal
-/// declaration names from builtins (`@field`, `@import`, `@hasDecl`, `@hasField`, `@export`, `@extern`).
+/// declaration names from builtin arguments.
 pub fn unwrapNameExpr(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
     var cur = node;
     while (true) {
         switch (tree.nodeTag(cur)) {
             .grouped_expression => cur = tree.nodeData(cur).node_and_token[0],
             .@"comptime", .@"nosuspend" => cur = tree.nodeData(cur).node,
+            else => return cur,
+        }
+    }
+}
+
+/// Unwraps grouping, `comptime`, `nosuspend`, and unary `&` (e.g. `&.{ "a", "b" }`) when
+/// inspecting tuple/array literals passed to builtin arguments.
+pub fn unwrapNameSlice(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+    var cur = node;
+    while (true) {
+        switch (tree.nodeTag(cur)) {
+            .grouped_expression => cur = tree.nodeData(cur).node_and_token[0],
+            .@"comptime", .@"nosuspend", .address_of => cur = tree.nodeData(cur).node,
             else => return cur,
         }
     }
@@ -604,26 +637,38 @@ pub fn children(
     return out.items;
 }
 
-fn collectStructInitStrings(
+fn collectAggregateStrings(
     allocator: std.mem.Allocator,
     tree: *const Ast,
     node: Ast.Node.Index,
     out: *std.ArrayListUnmanaged(NameToken),
 ) !void {
+    const unwrapped = unwrapNameSlice(tree, node);
     var sbuf: [2]Ast.Node.Index = undefined;
-    const si = tree.fullStructInit(&sbuf, node) orelse return;
-    for (si.ast.fields) |val_node| {
-        const inner_val = unwrapNameExpr(tree, val_node);
-        if (try decodeStringNode(allocator, tree, inner_val)) |decoded| {
-            try out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(inner_val) });
+    if (tree.fullStructInit(&sbuf, unwrapped)) |si| {
+        for (si.ast.fields) |val_node| {
+            const inner_val = unwrapNameExpr(tree, val_node);
+            if (try decodeStringNode(allocator, tree, inner_val)) |decoded| {
+                try out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(inner_val) });
+            }
+        }
+        return;
+    }
+    var abuf: [2]Ast.Node.Index = undefined;
+    if (tree.fullArrayInit(&abuf, unwrapped)) |ai| {
+        for (ai.ast.elements) |elem| {
+            const inner_elem = unwrapNameExpr(tree, elem);
+            if (try decodeStringNode(allocator, tree, inner_elem)) |decoded| {
+                try out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(inner_elem) });
+            }
         }
     }
 }
 
 /// Complete declaration-name extractor (deny by default on builtins):
 /// 1. Every `.identifier` token in `0..tree.tokens.len` (decoded, including `@"..."`).
-/// 2. Every string-literal argument (direct or inside a struct-init argument) of ANY builtin call
-///    not listed in `NON_NAME_BUILTIN_ARGS`, discovered via `walk` / `children`.
+/// 2. Every string-literal argument (direct, struct-init field, or tuple/array element) of ANY
+///    builtin call not listed in `NON_NAME_BUILTIN_ARGS`, discovered via `walk` / `children`.
 pub fn collectNameTokens(allocator: std.mem.Allocator, tree: *const Ast) !std.ArrayListUnmanaged(NameToken) {
     var out: std.ArrayListUnmanaged(NameToken) = .empty;
     errdefer {
@@ -640,7 +685,7 @@ pub fn collectNameTokens(allocator: std.mem.Allocator, tree: *const Ast) !std.Ar
         }
     }
 
-    // 2. Iterative AST walk via `walk`: every string-literal argument of ANY non-exempt builtin.
+    // 2. Iterative AST walk via `walk`: every string-literal argument (direct or aggregate) of ANY non-exempt builtin.
     const CollectCtx = struct {
         allocator: std.mem.Allocator,
         tree: *const Ast,
@@ -659,7 +704,7 @@ pub fn collectNameTokens(allocator: std.mem.Allocator, tree: *const Ast) !std.Ar
                         if (try decodeStringNode(ctx.allocator, ctx.tree, unwrapped)) |decoded| {
                             try ctx.out.append(ctx.allocator, .{ .name = decoded, .tok = ctx.tree.nodeMainToken(unwrapped) });
                         } else {
-                            try collectStructInitStrings(ctx.allocator, ctx.tree, unwrapped, ctx.out);
+                            try collectAggregateStrings(ctx.allocator, ctx.tree, unwrapped, ctx.out);
                         }
                     }
                 },

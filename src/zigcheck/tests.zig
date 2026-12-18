@@ -570,6 +570,10 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
         .{ .src = "pub fn f(T: type) T {\n    return @unionInit(T, \"prologue\", 1);\n}\n", .line = 2, .col = 26, .decl = "f" },
         // @fieldParentPtr("prologue", p) — caught by deny-by-default builtin rule
         .{ .src = "pub fn f(p: anytype) *u8 {\n    return @fieldParentPtr(\"prologue\", p);\n}\n", .line = 2, .col = 28, .decl = "f" },
+        // @Struct / @Union / @Enum with literal tuple/array field-name slices (E1 + E2)
+        .{ .src = "pub const S = @Struct(.auto, null, &.{\"prologue\"}, &.{u32}, &.{.{}});\n", .line = 1, .col = 39, .decl = "S" },
+        .{ .src = "pub const U = @Union(.auto, null, &[_][]const u8{ \"ok\", \"prologue\" }, &.{ u32, u32 }, &.{ .{}, .{} });\n", .line = 1, .col = 57, .decl = "U" },
+        .{ .src = "pub const E = @Enum(u8, .exhaustive, &.{\"prologue\"}, &.{0});\n", .line = 1, .col = 41, .decl = "E" },
         // @export(&fn, .{ .name = "prologue" })
         .{ .src = "fn h() callconv(.c) void {}\ncomptime {\n    @export(&h, .{ .name = \"prologue\" });\n}\n", .line = 3, .col = 28, .decl = "" },
         // @export with quoted field name .@"name"
@@ -644,13 +648,13 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
             "pub const Owner = struct { pub fn allowed() void {} };\npub fn f(dst: []u8) void { @memcpy(dst, \"prologue\"); }\n",
             "pub const Owner = struct { pub fn allowed() void {} };\npub fn f(g: anytype) void { @call(.auto, g, .{\"prologue\"}); }\n",
         };
-        try std.testing.expectEqual(zc.ast.NON_NAME_BUILTIN_ARGS.len, exception_cases.len);
         for (exception_cases) |ex_src| {
             try expectCleanParse(a, ex_src);
             var r_ex = try zc.checkSource(a, "src/owner.zig", ex_src, &rows, NO_ALLOW);
             defer r_ex.deinit(a);
             try std.testing.expectEqual(@as(usize, 0), r_ex.findings.items.len);
         }
+        try std.testing.expectEqual(zc.ast.NON_NAME_BUILTIN_ARGS.len, exception_cases.len);
     }
 
     // Non-literal argument in ANY builtin name position fails closed with ZC-COMPUTED.
@@ -668,6 +672,11 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
             "fn h() callconv(.c) void {}\npub fn f(comptime n: []const u8) void { @export(&h, .{ .name = n }); }\n",
             "fn h() callconv(.c) void {}\npub fn f(comptime opts: anytype) void { @export(&h, opts); }\n",
             "pub fn f(comptime n: []const u8) *const u32 { return @extern(*const u32, .{ .name = n }); }\n",
+            "pub fn f(comptime names: []const []const u8) type { return @Struct(.auto, null, names, &.{u32}, &.{.{}}); }\n",
+            "pub fn f(comptime n: []const u8) type { return @Struct(.auto, null, &.{ \"ok\", n }, &.{ u32, u32 }, &.{ .{}, .{} }); }\n",
+            "pub fn f(comptime names: []const []const u8) type { return @Union(.auto, null, names, &.{u32}, &.{.{}}); }\n",
+            "pub fn f(comptime names: []const []const u8) type { return @Enum(u8, .exhaustive, names, &.{0}); }\n",
+            "pub fn f(n: u8) E { return @enumFromInt(n); }\n",
         };
         for (computed_cases) |comp_src| {
             try expectCleanParse(a, comp_src);
@@ -873,7 +882,8 @@ test "names_only_in_owners: template property test across wrappers, receivers, p
         "pub fn t() !void {{ const a, const b = .{{ {s}, 0 }}; sink(a); _ = b; }}\n",
     };
 
-    // 1. Every operand wrapper placed in a valid statement parses cleanly and gives exact count = 1.
+    // 1. Every operand wrapper placed in a valid statement parses cleanly and gives exact count = 1
+    //    (`@enumFromInt` also fires ZC-COMPUTED, giving exact count = 2: 1 ZC-COMPUTED + 1 PROP-NAME).
     inline for (operand_wrappers) |wrap| {
         const expr = try std.fmt.allocPrint(a, wrap, .{"forbiddenOp"});
         defer a.free(expr);
@@ -884,8 +894,15 @@ test "names_only_in_owners: template property test across wrappers, receivers, p
 
         var r = try zc.checkSource(a, "src/prop.zig", src, &rows, NO_ALLOW);
         defer r.deinit(a);
-        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
-        try std.testing.expectEqualStrings("PROP-NAME", r.findings.items[0].row_id);
+        const is_enum_from_int = comptime std.mem.startsWith(u8, wrap, "@enumFromInt(");
+        if (is_enum_from_int) {
+            try std.testing.expectEqual(@as(usize, 2), r.findings.items.len);
+            try std.testing.expect(hasFindingId(&r, "ZC-COMPUTED"));
+            try std.testing.expect(hasFindingId(&r, "PROP-NAME"));
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("PROP-NAME", r.findings.items[0].row_id);
+        }
     }
 
     // 2. Every receiver wrapper parses cleanly and gives exact count (1 or 2).
@@ -1130,9 +1147,20 @@ test "live rows FUS-1 and VER-1: kill unauthorized KernelNode traversal and vers
         try std.testing.expectEqualStrings("walkBad", report.findings.items[2].decl);
     }
 
+    // Every allow entry in `table.rows` and `table.computed_allow` must pin `.name` (E3).
+    for (zc.table.rows) |row| {
+        for (row.allow) |al| {
+            try std.testing.expect(al.name != null and al.name.?.len > 0);
+        }
+    }
+    for (zc.table.computed_allow) |al| {
+        try std.testing.expect(al.name != null and al.name.?.len > 0);
+    }
+
     // VER-1: replacing `version.VERSION` with a literal triggers ZC-STALE; re-adding `VERSION`,
-    // bare `VERSION_STR`/`VERSION_STRING`, or prefixed `PKG_VERSION`/`QPK_VERSION`/`*_VERSION_STRING`
-    // triggers VER-1, while `CURRENT_SCHEMA_VERSION` and `ABI_VERSION` remain allowed.
+    // bare `VERSION_STR`/`VERSION_STRING`, prefixed `PKG_VERSION`/`QPK_VERSION`/`*_VERSION_STRING`,
+    // or non-listed `FOO_ABI_VERSION`/`FOO_SCHEMA_VERSION` triggers VER-1 (exact count = 1 each),
+    // while exact non-semver constants remain allowed (exact VER-1 count = 0).
     {
         const ver_rows = [_]zc.Row{ver};
         const qpk_no_ref = "pub fn main() void { _ = \"0.1.0\"; }\n";
@@ -1147,17 +1175,30 @@ test "live rows FUS-1 and VER-1: kill unauthorized KernelNode traversal and vers
             "pub const PKG_VERSION = \"0.1.0\";\n",
             "pub const QPK_VERSION = \"0.1.0\";\n",
             "pub const ENGINE_VERSION_STRING = \"0.2.0\";\n",
+            "pub const FOO_ABI_VERSION = \"0.3.1\";\n",
+            "pub const FOO_SCHEMA_VERSION = \"0.3.1\";\n",
         };
         for (bad_decls) |decl_src| {
-            var r_bad = try zc.checkSource(a, "packages/quickengine/src/root.zig", decl_src, &ver_rows, NO_ALLOW);
-            defer r_bad.deinit(a);
-            try std.testing.expect(hasFindingId(&r_bad, "VER-1"));
+            var state = try zc.rules.RunState.init(a, &ver_rows, NO_ALLOW);
+            defer state.deinit(a);
+            var report: zc.Report = .{};
+            defer report.deinit(a);
+            try zc.rules.checkBytes(a, "packages/quickengine/src/root.zig", decl_src, &ver_rows, NO_ALLOW, &state, &report);
+            try std.testing.expectEqual(@as(usize, 1), report.findings.items.len);
+            try std.testing.expectEqualStrings("VER-1", report.findings.items[0].row_id);
         }
 
-        const ok_schema = "pub const CURRENT_SCHEMA_VERSION: u32 = 1;\npub const ABI_VERSION: u32 = 2;\npub const QS_BACKEND_ABI_VERSION: u32 = 1;\npub const LOCK_MAX_VERSION: i64 = 2;\n";
-        var r_ok = try zc.checkSource(a, "packages/quickengine/src/root.zig", ok_schema, &ver_rows, NO_ALLOW);
-        defer r_ok.deinit(a);
-        try std.testing.expect(!hasFindingId(&r_ok, "VER-1"));
+        const ok_schema =
+            "pub const CURRENT_SCHEMA_VERSION: u32 = 1;\n" ++
+            "pub const ABI_VERSION: u32 = 2;\n" ++
+            "pub const QS_BACKEND_ABI_VERSION: u32 = 1;\n" ++
+            "pub const LOCK_MAX_VERSION: i64 = 2;\n";
+        var state_ok = try zc.rules.RunState.init(a, &ver_rows, NO_ALLOW);
+        defer state_ok.deinit(a);
+        var report_ok: zc.Report = .{};
+        defer report_ok.deinit(a);
+        try zc.rules.checkBytes(a, "packages/quickengine/src/root.zig", ok_schema, &ver_rows, NO_ALLOW, &state_ok, &report_ok);
+        try std.testing.expectEqual(@as(usize, 0), report_ok.findings.items.len);
     }
 }
 
@@ -1256,6 +1297,58 @@ test "robustness: iterative walk on deep nesting, single ZC-PARSE finding per fi
         try std.testing.expectEqual(@as(usize, 1), r_call.findings.items.len);
         try std.testing.expectEqualStrings("ZC-PARSE", r_call.findings.items[0].row_id);
         try std.testing.expect(std.mem.indexOf(u8, r_call.findings.items[0].message, "nesting depth exceeds") != null);
+
+        // Braces `{`: exact depth 512 (1 fn `{` + 511 inner `{`) passes; 513 gives ZC-PARSE.
+        var br_ok: std.ArrayListUnmanaged(u8) = .empty;
+        defer br_ok.deinit(a);
+        try br_ok.appendSlice(a, "pub fn f() void { ");
+        for (0..zc.rules.MAX_NESTING_DEPTH - 1) |_| try br_ok.appendSlice(a, "{ ");
+        try br_ok.appendSlice(a, "_ = 1;");
+        for (0..zc.rules.MAX_NESTING_DEPTH - 1) |_| try br_ok.appendSlice(a, " }");
+        try br_ok.appendSlice(a, " }\n");
+        var r_brok = try zc.checkSource(a, "src/brace_ok.zig", br_ok.items, empty_rows, NO_ALLOW);
+        defer r_brok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_brok.findings.items.len);
+
+        var br_over: std.ArrayListUnmanaged(u8) = .empty;
+        defer br_over.deinit(a);
+        try br_over.appendSlice(a, "pub fn f() void { ");
+        for (0..zc.rules.MAX_NESTING_DEPTH) |_| try br_over.appendSlice(a, "{ ");
+        try br_over.appendSlice(a, "_ = 1;");
+        for (0..zc.rules.MAX_NESTING_DEPTH) |_| try br_over.appendSlice(a, " }");
+        try br_over.appendSlice(a, " }\n");
+        var r_brover = try zc.checkSource(a, "src/brace_over.zig", br_over.items, empty_rows, NO_ALLOW);
+        defer r_brover.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_brover.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-PARSE", r_brover.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r_brover.findings.items[0].message, "nesting depth exceeds") != null);
+
+        // Mixed brackets (`(`, `{`, `[`): exact depth 512 passes; 513 gives ZC-PARSE.
+        // Pattern: 1 outer fn `{` + 170 triples of `(blk: { break :blk arr[` (510 delimiters) + 1 `(` = 512.
+        var mix_ok: std.ArrayListUnmanaged(u8) = .empty;
+        defer mix_ok.deinit(a);
+        try mix_ok.appendSlice(a, "pub fn f(arr: anytype) void { _ = (");
+        for (0..170) |_| try mix_ok.appendSlice(a, "(blk: { break :blk arr[");
+        try mix_ok.append(a, '0');
+        for (0..170) |_| try mix_ok.appendSlice(a, "]; })");
+        try mix_ok.appendSlice(a, "); }\n");
+        var r_mixok = try zc.checkSource(a, "src/mix_ok.zig", mix_ok.items, empty_rows, NO_ALLOW);
+        defer r_mixok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_mixok.findings.items.len);
+
+        // One extra `(` pushes mixed depth to 513 -> ZC-PARSE.
+        var mix_over: std.ArrayListUnmanaged(u8) = .empty;
+        defer mix_over.deinit(a);
+        try mix_over.appendSlice(a, "pub fn f(arr: anytype) void { _ = ((");
+        for (0..170) |_| try mix_over.appendSlice(a, "(blk: { break :blk arr[");
+        try mix_over.append(a, '0');
+        for (0..170) |_| try mix_over.appendSlice(a, "]; })");
+        try mix_over.appendSlice(a, ")); }\n");
+        var r_mixover = try zc.checkSource(a, "src/mix_over.zig", mix_over.items, empty_rows, NO_ALLOW);
+        defer r_mixover.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_mixover.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-PARSE", r_mixover.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r_mixover.findings.items[0].message, "nesting depth exceeds") != null);
     }
 
     // 11c: Parse-error cap — 250 invalid tokens produce exactly ONE ZC-PARSE finding with count.
