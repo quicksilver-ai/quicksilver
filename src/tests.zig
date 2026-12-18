@@ -202,7 +202,7 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
     defer g.deinit();
 
     const dummy_pso: qs.Pipeline = .{
-        .vt = qs.backend.defaultVTable(),
+        .vt = try qs.backend.defaultVTable(),
         .raw = @ptrFromInt(0x1234),
         .max_tg_threads = 1024,
         .simd_width = 32,
@@ -655,7 +655,7 @@ test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration"
     // In-process VTable override & lookup.
     qs.registerBackendVTable(&qs.backend.rdna4_hsa.vtable);
     try std.testing.expect(reg.isDynamicallyLoaded(.rdna4_hsa));
-    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, qs.backend.getVTable(.rdna4_hsa).kind);
+    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, (try qs.backend.getVTable(.rdna4_hsa)).kind);
 }
 
 test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
@@ -894,7 +894,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     reg.registerCBridgeForTest(.hip, &make_c);
     defer reg.registerCBridgeForTest(.hip, null);
     var info: qs.DeviceInfo = .{};
-    const raw = try qs.backend.getVTable(.hip).deviceInitDefault(&info);
+    const raw = try (try qs.backend.getVTable(.hip)).deviceInitDefault(&info);
     try std.testing.expectEqual(@as(usize, 0x700), @intFromPtr(raw));
     try std.testing.expectEqual(@as(u32, 0), info.warp_size);
 
@@ -917,10 +917,10 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     c_mock.kernel_compile = UnsetC.kernelCompile;
     reg.registerCBridgeForTest(.hip, &c_mock);
     var c_info: qs.DeviceInfo = .{};
-    const c_raw = try qs.backend.getVTable(.hip).deviceInitDefault(&c_info);
+    const c_raw = try (try qs.backend.getVTable(.hip)).deviceInitDefault(&c_info);
     try std.testing.expectEqual(@as(usize, 0x700), @intFromPtr(c_raw));
     try std.testing.expectEqual(@as(u32, 0), c_info.warp_size);
-    const ck = try qs.backend.getVTable(.hip).kernelCompile(c_raw, .msl, "x", "fn", .fast);
+    const ck = try (try qs.backend.getVTable(.hip)).kernelCompile(c_raw, .msl, "x", "fn", .fast);
     try std.testing.expectEqual(@as(usize, 0x710), @intFromPtr(ck.raw));
     try std.testing.expectEqual(@as(u32, 0), ck.warp_size);
 }
@@ -936,17 +936,22 @@ test "VL-E1 R12: backend discovery records failed plugin loads and refuses silen
     defer std.testing.allocator.free(dir_path);
 
     reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
     const loaded = reg.scanBackendDirForTest(dir_path);
     try std.testing.expectEqual(@as(usize, 0), loaded);
     try std.testing.expectEqual(@as(usize, 1), reg.discoveryFailureCount());
     try std.testing.expect(reg.lastDiscoveryError().len > 0);
     try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "libquickmetal") != null);
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expect(reg.loadFailureError(.metal) != null);
-    // The failed plugin must not resolve to the built-in backend silently.
-    try std.testing.expectError(error.PluginLoadFailed, reg.resolveVTable(.metal));
-    try std.testing.expectError(error.PluginLoadFailed, qs.backend.getVTableChecked(.metal));
-    try std.testing.expect(reg.failedDynamicVTable(.metal) != null);
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+    // The refused Metal plugin must fail loudly on both `getVTable` and `getVTableChecked` (never silent fallback).
+    try std.testing.expectError(error.PluginRefused, reg.resolveVTable(.metal));
+    try std.testing.expectError(error.PluginRefused, qs.backend.getVTable(.metal));
+    try std.testing.expectError(error.PluginRefused, qs.backend.getVTableChecked(.metal));
+    if (@import("builtin").os.tag == .macos) {
+        try std.testing.expectError(error.PluginRefused, qs.backend.defaultVTable());
+        try std.testing.expectError(error.PluginRefused, qs.Event.fromExternal(0x1234));
+    }
     reg.clearDiscoveryFailuresForTest();
     try std.testing.expect(!reg.hasLoadFailure(.metal));
 
@@ -986,7 +991,7 @@ test "backend.registry (#427): successful load supersedes earlier per-kind failu
     // Step 1: fail .metal and .hip explicitly.
     try std.testing.expectEqual(@as(c_int, -1), reg.cBackendLoad(metal_bad.ptr));
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expect(reg.failedDynamicVTable(.metal) != null);
+    try std.testing.expectError(error.PluginLoadFailed, qs.backend.getVTable(.metal));
     try std.testing.expectError(error.PluginLoadFailed, reg.resolveVTable(.metal));
     try std.testing.expectEqual(@as(c_int, -1), reg.cBackendLoad(hip_bad.ptr));
     try std.testing.expect(reg.hasLoadFailure(.hip));
@@ -998,10 +1003,10 @@ test "backend.registry (#427): successful load supersedes earlier per-kind failu
 
     try std.testing.expect(!reg.hasLoadFailure(.metal));
     try std.testing.expectEqual(@as(?qs.Error, null), reg.loadFailureError(.metal));
-    try std.testing.expect(reg.failedDynamicVTable(.metal) == null);
     try std.testing.expect(reg.isDynamicallyLoaded(.metal));
     const resolved = try reg.resolveVTable(.metal);
     try std.testing.expectEqual(reg.lookupRegistered(.metal).?, resolved);
+    try std.testing.expectEqual(resolved, try qs.backend.getVTable(.metal));
     try std.testing.expectEqual(resolved, try qs.backend.getVTableChecked(.metal));
     // Unrelated .hip failure stays recorded.
     try std.testing.expect(reg.hasLoadFailure(.hip));

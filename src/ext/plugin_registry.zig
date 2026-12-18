@@ -865,7 +865,7 @@ pub const Registry = struct {
 
         var ctx: QsOpContext = .{
             .abi_version = QS_PLUGIN_ABI_VERSION,
-            .backend_kind = if (dev) |d| @intFromEnum(d.vt.kind) else @intFromEnum(backend.defaultVTable().kind),
+            .backend_kind = if (dev) |d| @intFromEnum(d.vt.kind) else @intFromEnum((try backend.defaultVTableChecked()).kind),
             .device_raw = if (dev) |d| d.raw else null,
             .encoder_raw = if (enc) |e| @ptrCast(e) else null,
             .arena_raw = if (arena) |a| @ptrCast(a) else null,

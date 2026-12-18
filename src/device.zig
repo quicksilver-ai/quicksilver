@@ -121,7 +121,7 @@ pub const Event = struct {
     /// Bridge an external native event handle (e.g., `HostGpu.event_metal` `id<MTLSharedEvent>` on stock
     /// `mlx-serve`, or an external `CUevent` / `hipEvent_t`). Does NOT take ownership.
     pub fn fromExternal(mtl_or_native_event_ptr: usize) Error!Event {
-        return fromExternalWithVTable(hal.defaultVTable(), mtl_or_native_event_ptr);
+        return fromExternalWithVTable(try hal.defaultVTableChecked(), mtl_or_native_event_ptr);
     }
 
     pub fn fromExternalWithVTable(vt: *const hal.VTable, ptr: usize) Error!Event {

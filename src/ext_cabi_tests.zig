@@ -524,3 +524,140 @@ test "ext_cabi (#428): qs_backend_load long path keeps non-empty diagnostic with
     try std.testing.expect(disc_msg.len > 0);
     try std.testing.expect(std.mem.endsWith(u8, disc_msg, lib_name));
 }
+
+test "ext_cabi: qs_backend_load refuses Metal plugin with path and refusal detail in qs_ext_last_error" {
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
+    const lib_name = try std.fmt.allocPrint(a, "libquickmetal{s}", .{suffix});
+    defer a.free(lib_name);
+    // Write a real regular file so fsopen.checkLoadable passes and the filename refusal path runs.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = lib_name, .data = "not a real dylib" });
+
+    const path_z = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, lib_name }, 0);
+    defer a.free(path_z);
+
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_backend_load(path_z.ptr));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+
+    const err_msg = lastErrSlice();
+    try std.testing.expect(std.mem.indexOf(u8, err_msg, "PluginRefused") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_msg, "before dlopen") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_msg, "versioned vtable") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_msg, path_z) != null);
+}
+
+test "ext_cabi: mixed discovery dir loads CUDA plugin and refuses Metal plugin without failing discovery" {
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(std.testing.io, "mixed_backends");
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const mixed_dir = try std.fmt.allocPrint(a, "{s}/mixed_backends", .{root});
+    defer a.free(mixed_dir);
+    const marker_path = try std.fmt.allocPrint(a, "{s}/mixed_metal_ctor.flag", .{root});
+    defer a.free(marker_path);
+
+    const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
+
+    const metal_src = try std.fmt.allocPrint(
+        a,
+        \\#include <stdio.h>
+        \\#include "quicksilver_backend.h"
+        \\__attribute__((constructor))
+        \\static void mixed_metal_ctor(void) {{
+        \\    FILE* f = fopen("{s}", "wb");
+        \\    if (f) {{ fputs("RAN", f); fclose(f); }}
+        \\}}
+        \\static const char* dummy_err(void) {{ return ""; }}
+        \\static const QsBackendVTable g_vt = {{
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_METAL,
+        \\    .name = "fake_metal_mixed",
+        \\    .version = "0.1.0",
+        \\    .last_error = dummy_err,
+        \\}};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {{
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}}
+        \\
+    ,
+        .{marker_path},
+    );
+    defer a.free(metal_src);
+
+    const cuda_src =
+        \\#include "quicksilver_backend.h"
+        \\static const char* dummy_err(void) { return ""; }
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "fake_cuda_mixed",
+        \\    .version = "0.1.0",
+        \\    .last_error = dummy_err,
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mixed_metal.c", .data = metal_src });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mixed_cuda.c", .data = cuda_src });
+
+    const metal_c = try std.fmt.allocPrint(a, "{s}/mixed_metal.c", .{root});
+    defer a.free(metal_c);
+    const metal_out = try std.fmt.allocPrint(a, "{s}/libquickmetal{s}", .{ mixed_dir, suffix });
+    defer a.free(metal_out);
+    const cuda_c = try std.fmt.allocPrint(a, "{s}/mixed_cuda.c", .{root});
+    defer a.free(cuda_c);
+    const cuda_out = try std.fmt.allocPrint(a, "{s}/libquickcuda{s}", .{ mixed_dir, suffix });
+    defer a.free(cuda_out);
+
+    for ([_][2][]const u8{ .{ metal_c, metal_out }, .{ cuda_c, cuda_out } }) |pair| {
+        const res = try std.process.run(a, std.testing.io, .{
+            .argv = &.{ "cc", "-shared", "-fPIC", "-O2", "-pthread", "-Iinclude", pair[0], "-o", pair[1] },
+        });
+        defer a.free(res.stdout);
+        defer a.free(res.stderr);
+        const ok = switch (res.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        try std.testing.expect(ok);
+    }
+
+    try std.testing.expect(!reg.isDynamicallyLoaded(.cuda));
+    const loaded = reg.scanBackendDirForTest(mixed_dir);
+    try std.testing.expectEqual(@as(usize, 1), loaded);
+    try std.testing.expect(reg.isDynamicallyLoaded(.cuda));
+    try std.testing.expectEqualStrings("fake_cuda_mixed", reg.loadedBackendName(.cuda).?);
+    try std.testing.expect(!reg.hasLoadFailure(.cuda));
+
+    try std.testing.expect(!reg.isDynamicallyLoaded(.metal));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+
+    // Metal plugin constructor must never have run.
+    const marker_exists = blk: {
+        const f = tmp.dir.openFile(std.testing.io, "mixed_metal_ctor.flag", .{}) catch break :blk false;
+        f.close(std.testing.io);
+        break :blk true;
+    };
+    try std.testing.expect(!marker_exists);
+}

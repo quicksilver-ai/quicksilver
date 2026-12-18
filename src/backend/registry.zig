@@ -137,6 +137,110 @@ var g_last_failure: ?LoadFailure = null;
 var g_first_failure: ?LoadFailure = null;
 
 threadlocal var tl_diag_buf: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+threadlocal var tl_last_load_diag_buf: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+threadlocal var tl_last_load_diag_len: usize = 0;
+threadlocal var tl_last_load_kind: ?BackendKind = null;
+
+fn clearLastLoadDiag() void {
+    tl_last_load_diag_len = 0;
+    tl_last_load_kind = null;
+}
+
+fn sanitizeDiagInPlace(buf: *[MAX_DISCOVERY_DIAG_BYTES]u8, len: usize) []const u8 {
+    const n = @min(len, MAX_DISCOVERY_DIAG_BYTES - 1);
+    for (buf[0..n]) |*ch| {
+        if (ch.* == 0) ch.* = ' ';
+    }
+    buf[n] = 0;
+    return buf[0..n];
+}
+
+fn appendTruncatedPath(out: *[MAX_DISCOVERY_DIAG_BYTES]u8, prefix_len: usize, path: []const u8) []const u8 {
+    const max_len: usize = MAX_DISCOVERY_DIAG_BYTES - 1;
+    var total: usize = @min(prefix_len, max_len);
+    const rem: usize = max_len - total;
+    if (path.len <= rem) {
+        @memcpy(out[total .. total + path.len], path);
+        total += path.len;
+    } else if (rem > 3) {
+        @memcpy(out[total .. total + 3], "...");
+        total += 3;
+        const tail_len = rem - 3;
+        @memcpy(out[total .. total + tail_len], path[path.len - tail_len ..]);
+        total += tail_len;
+    } else if (rem > 0) {
+        @memcpy(out[total .. total + rem], path[path.len - rem ..]);
+        total += rem;
+    }
+    return sanitizeDiagInPlace(out, total);
+}
+
+fn setLastLoadDiag(kind: ?BackendKind, prefix: []const u8, path: []const u8) []const u8 {
+    const max_len = MAX_DISCOVERY_DIAG_BYTES - 1;
+    const p_len = @min(prefix.len, max_len);
+    @memcpy(tl_last_load_diag_buf[0..p_len], prefix[0..p_len]);
+    const diag = appendTruncatedPath(&tl_last_load_diag_buf, p_len, path);
+    tl_last_load_diag_len = diag.len;
+    tl_last_load_kind = kind;
+    return diag;
+}
+
+/// Diagnostic produced by the most recent `loadBackendPlugin` call on this thread, or empty.
+pub fn lastLoadError() []const u8 {
+    return tl_last_load_diag_buf[0..tl_last_load_diag_len];
+}
+
+fn pluginIdentity(c_vt_opt: ?*const QsBackendVTable) struct {
+    name: []const u8,
+    version: []const u8,
+    struct_size: ?u32,
+} {
+    const c_vt = c_vt_opt orelse return .{ .name = "<null>", .version = "<unknown>", .struct_size = null };
+    const header_min_size: u32 = @offsetOf(QsBackendVTable, "version") + @sizeOf([*:0]const u8);
+    const name = if (c_vt.struct_size >= header_min_size and @intFromPtr(c_vt.name) != 0)
+        std.mem.span(c_vt.name)
+    else
+        "<unknown>";
+    const version = if (c_vt.struct_size >= header_min_size and @intFromPtr(c_vt.version) != 0)
+        std.mem.span(c_vt.version)
+    else
+        "<unknown>";
+    return .{ .name = name, .version = version, .struct_size = c_vt.struct_size };
+}
+
+/// Single owner of which backend kinds are refused from dynamic plugin loading and why.
+/// Lifting the refusal when the versioned backend plugin vtable lands is a one-line change here.
+pub fn isRefusedPluginKind(kind: BackendKind) bool {
+    return kind == .metal;
+}
+
+pub const REFUSED_PLUGIN_REASON =
+    "Metal backend plugins are refused until the versioned vtable lands; remove the plugin to use the built-in Metal backend";
+
+fn formatRefusedPluginDiag(
+    out: *[MAX_DISCOVERY_DIAG_BYTES]u8,
+    kind: BackendKind,
+    stage: []const u8,
+    id_opt: ?struct { name: []const u8, version: []const u8 },
+    path: []const u8,
+) []const u8 {
+    var pbuf: [320]u8 = undefined;
+    const prefix = if (id_opt) |id|
+        std.fmt.bufPrint(
+            &pbuf,
+            "{s} backend plugin refused {s} (PluginRefused, plugin={s} version={s} host_abi={d}; {s}): ",
+            .{ @tagName(kind), stage, id.name, id.version, QS_BACKEND_ABI_VERSION, REFUSED_PLUGIN_REASON },
+        ) catch "backend plugin refused (PluginRefused): "
+    else
+        std.fmt.bufPrint(
+            &pbuf,
+            "{s} backend plugin refused {s} (PluginRefused, host_abi={d}; {s}): ",
+            .{ @tagName(kind), stage, QS_BACKEND_ABI_VERSION, REFUSED_PLUGIN_REASON },
+        ) catch "backend plugin refused (PluginRefused): ";
+    const p_len = @min(prefix.len, MAX_DISCOVERY_DIAG_BYTES - 1);
+    @memcpy(out[0..p_len], prefix[0..p_len]);
+    return appendTruncatedPath(out, p_len, path);
+}
 
 /// Copy a failure diagnostic into a threadlocal buffer so callers can keep the slice
 /// after releasing `g_mu` without racing a concurrent failure write.
@@ -158,26 +262,7 @@ pub fn formatLoadFailureDiag(out: *[MAX_DISCOVERY_DIAG_BYTES]u8, err: Error, pat
         @memcpy(out[0..fallback.len], fallback);
         break :blk out[0..fallback.len];
     };
-    const rem = max_len - prefix.len;
-    var total = prefix.len;
-    if (path.len <= rem) {
-        @memcpy(out[total .. total + path.len], path);
-        total += path.len;
-    } else if (rem > 3) {
-        @memcpy(out[total .. total + 3], "...");
-        total += 3;
-        const tail_len = rem - 3;
-        @memcpy(out[total .. total + tail_len], path[path.len - tail_len ..]);
-        total += tail_len;
-    } else if (rem > 0) {
-        @memcpy(out[total .. total + rem], path[path.len - rem ..]);
-        total += rem;
-    }
-    for (out[0..total]) |*ch| {
-        if (ch.* == 0) ch.* = ' ';
-    }
-    out[total] = 0;
-    return out[0..total];
+    return appendTruncatedPath(out, prefix.len, path);
 }
 
 fn kindFailureErr(idx: usize) ?Error {
@@ -204,7 +289,7 @@ fn findRemainingFailureLocked() ?LoadFailure {
 /// Clears any recorded per-kind failure when a plugin of `kind` loads successfully.
 /// Caller must hold `g_mu`.
 fn clearKindFailureLocked(kind: BackendKind) void {
-    const idx = @intFromEnum(kind);
+    const idx = @backingInt(kind);
     g_kind_failures[idx] = null;
     g_discovery_failures -|= g_kind_failure_counts[idx];
     g_kind_failure_counts[idx] = 0;
@@ -219,22 +304,24 @@ fn clearKindFailureLocked(kind: BackendKind) void {
 /// Single commit point for registering a loaded backend plugin VTable under `g_mu`.
 /// Supersedes any earlier failure record for `kind` atomically with publishing the VTable.
 fn commitLoadedVTableLocked(kind: BackendKind, c_vt: *const QsBackendVTable, handle: ?*anyopaque) void {
-    const idx = @intFromEnum(kind);
+    const idx = @backingInt(kind);
     @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
     g_registered_vtables[idx] = &g_dyn_vtables[idx];
     if (handle) |h| g_dl_handles[idx] = h;
     clearKindFailureLocked(kind);
 }
 
-fn recordLoadFailure(kind: ?BackendKind, path: []const u8, err: Error) void {
+fn recordLoadFailureWithDiag(kind: ?BackendKind, diag_text: []const u8, err: Error) void {
     var failure: LoadFailure = .{ .kind = kind, .err = err };
-    const diag = formatLoadFailureDiag(&failure.diag_buf, err, path);
-    failure.diag_len = diag.len;
+    const n = @min(diag_text.len, MAX_DISCOVERY_DIAG_BYTES - 1);
+    @memcpy(failure.diag_buf[0..n], diag_text[0..n]);
+    const clean = sanitizeDiagInPlace(&failure.diag_buf, n);
+    failure.diag_len = clean.len;
     {
         _ = std.c.pthread_mutex_lock(&g_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_mu);
         if (kind) |k| {
-            const idx = @intFromEnum(k);
+            const idx = @backingInt(k);
             // A failed load attempt for a kind that is already loaded must not poison
             // the live backend slot; keep only the most recent diagnostic.
             if (g_registered_vtables[idx] != null) {
@@ -256,10 +343,16 @@ fn recordLoadFailure(kind: ?BackendKind, path: []const u8, err: Error) void {
     std.debug.print("[quicksilver] {s}\n", .{failure.diag()});
 }
 
+fn recordLoadFailure(kind: ?BackendKind, path: []const u8, err: Error) void {
+    var buf: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+    const diag = formatLoadFailureDiag(&buf, err, path);
+    recordLoadFailureWithDiag(kind, diag, err);
+}
+
 /// Comptime-generated Zig `hal.VTable` trampoline forwarding directly into the dynamically
 /// loaded C ABI `QsBackendVTable` for backend slot `kind`.
 fn makeDynamicVTable(comptime kind: BackendKind) VTable {
-    const idx = @intFromEnum(kind);
+    const idx = @backingInt(kind);
     const Impl = struct {
         inline fn cvt() ?*const QsBackendVTable {
             return @atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire);
@@ -306,7 +399,7 @@ fn makeDynamicVTable(comptime kind: BackendKind) VTable {
         fn bufferAlloc(dev: *anyopaque, len: usize, domain: MemoryDomain) Error!RawBuffer {
             const c = try requireC();
             var rb: QsBackendRawBuffer = .{};
-            if (c.buffer_alloc(dev, len, @intFromEnum(domain), &rb) != 0) return Error.BufferAllocFailed;
+            if (c.buffer_alloc(dev, len, @backingInt(domain), &rb) != 0) return Error.BufferAllocFailed;
             return .{
                 .raw = rb.raw orelse return Error.BufferAllocFailed,
                 .host_ptr = rb.host_ptr,
@@ -338,7 +431,7 @@ fn makeDynamicVTable(comptime kind: BackendKind) VTable {
         fn kernelCompile(dev: *anyopaque, lang: KernelLanguage, src: []const u8, fn_z: [:0]const u8, mm: MathMode) Error!CompiledKernel {
             const c = try requireC();
             var ck: QsBackendCompiledKernel = .{};
-            if (c.kernel_compile(dev, @intFromEnum(lang), src.ptr, src.len, fn_z.ptr, @intFromEnum(mm), &ck) != 0) {
+            if (c.kernel_compile(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), &ck) != 0) {
                 return Error.PipelineCompileFailed;
             }
             return .{
@@ -495,7 +588,7 @@ pub fn exportZigVTable(
             var di: DeviceInfo = .{};
             const raw = vt.deviceInitDefault(&di) catch return -1;
             out_info.* = .{
-                .backend = @intFromEnum(vt.kind),
+                .backend = @backingInt(vt.kind),
                 .name = di.name_buf,
                 .max_buffer_bytes = di.max_buffer_bytes,
                 .recommended_working_set_bytes = di.recommended_working_set_bytes,
@@ -504,7 +597,7 @@ pub fn exportZigVTable(
                 .warp_size = di.warp_size,
                 .api_version = di.api_version,
                 .has_unified_memory = if (di.has_unified_memory) 1 else 0,
-                .matrix_accel = @intFromEnum(di.matrix_accel),
+                .matrix_accel = @backingInt(di.matrix_accel),
             };
             out_dev.* = raw;
             return 0;
@@ -522,7 +615,7 @@ pub fn exportZigVTable(
         fn bufAlloc(d: *anyopaque, len: usize, dom: u8, out_b: *QsBackendRawBuffer) callconv(.c) c_int {
             const md = std.enums.fromInt(MemoryDomain, dom) orelse return -1;
             const rb = vt.bufferAlloc(d, len, md) catch return -1;
-            out_b.* = .{ .raw = rb.raw, .host_ptr = rb.host_ptr, .len = rb.len, .domain = @intFromEnum(rb.domain) };
+            out_b.* = .{ .raw = rb.raw, .host_ptr = rb.host_ptr, .len = rb.len, .domain = @backingInt(rb.domain) };
             return 0;
         }
         fn bufWrap(d: *anyopaque, ptr: *anyopaque, len: usize, out_b: *?*anyopaque) callconv(.c) c_int {
@@ -634,7 +727,7 @@ pub fn exportZigVTable(
 
     return .{
         .struct_size = @sizeOf(QsBackendVTable),
-        .kind = @intFromEnum(vt.kind),
+        .kind = @backingInt(vt.kind),
         .name = pkg_name.ptr,
         .version = pkg_version.ptr,
         .device_init_default = Wrap.devInit,
@@ -677,17 +770,50 @@ pub fn exportZigVTable(
 pub fn registerVTable(vt: *const VTable) void {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    const idx = @intFromEnum(vt.kind);
+    const idx = @backingInt(vt.kind);
     g_registered_vtables[idx] = vt;
+}
+
+/// Infers the backend kind from a library path's basename (`.dylib` / `.so`).
+pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
+    const basename = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| path[slash + 1 ..] else path;
+    const suffix = if (std.mem.endsWith(u8, basename, ".dylib"))
+        ".dylib"
+    else if (std.mem.endsWith(u8, basename, ".so"))
+        ".so"
+    else if (builtin.os.tag == .macos)
+        ".dylib"
+    else
+        ".so";
+    return backendKindForLibFilename(basename, suffix);
 }
 
 /// Dynamically load a backend extension shared library (`.dylib` / `.so`) exporting
 /// `qs_backend_plugin_init` and register its `QsBackendVTable` into the active registry.
+///
+/// A library with a Metal plugin filename (`libquickmetal.dylib` / `libquickmetal.so`)
+/// is refused with `Error.PluginRefused` before it is loaded; any other library that
+/// reports `.metal` kind is refused with `Error.PluginRefused` after
+/// `qs_backend_plugin_init` returns and is never registered. CUDA, HIP, and RDNA4
+/// plugins remain unaffected.
 pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
+    clearLastLoadDiag();
     fsopen.checkLoadable(std.heap.c_allocator, path_z, .{
         .source = .typed,
         .max_bytes = std.math.maxInt(usize),
     }) catch return Error.PluginLoadFailed;
+
+    // Refuse plugins whose filename identifies a refused backend kind BEFORE `dlopen` so
+    // their image constructors and `qs_backend_plugin_init` never execute.
+    if (inferBackendKindFromPath(path_z)) |inferred| {
+        if (isRefusedPluginKind(inferred)) {
+            const diag = formatRefusedPluginDiag(&tl_last_load_diag_buf, inferred, "before dlopen", null, path_z);
+            tl_last_load_diag_len = diag.len;
+            tl_last_load_kind = inferred;
+            return Error.PluginRefused;
+        }
+    }
+
     const handle = std.c.dlopen(path_z.ptr, if (comptime builtin.os.tag == .linux) .{ .LAZY = true } else .{ .LAZY = true, .LOCAL = true }) orelse {
         return Error.PluginLoadFailed;
     };
@@ -698,26 +824,95 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     const init_fn: QsBackendPluginInitFn = @ptrCast(@alignCast(sym));
     var c_vt_opt: ?*const QsBackendVTable = null;
     var abi_ver: u32 = 0;
-    if (init_fn(&c_vt_opt, &abi_ver) != 0 or abi_ver != QS_BACKEND_ABI_VERSION) {
+    const init_rc = init_fn(&c_vt_opt, &abi_ver);
+    const id = pluginIdentity(c_vt_opt);
+    const host_size: u32 = @sizeOf(QsBackendVTable);
+    const inferred_kind = inferBackendKindFromPath(path_z);
+
+    // Check refused kind BEFORE init_rc, abi_ver, and struct_size checks so any library
+    // reporting a refused kind returns `PluginRefused` (not `PluginAbiMismatch`) as soon as
+    // the vtable pointer is non-null and `struct_size` covers the header's `kind` field.
+    // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
+    const kind_header_min_size: u32 = @offsetOf(QsBackendVTable, "kind") + @sizeOf(u8);
+    if (c_vt_opt) |c_vt| {
+        if (c_vt.struct_size >= kind_header_min_size) {
+            if (std.enums.fromInt(BackendKind, c_vt.kind)) |reported_kind| {
+                if (isRefusedPluginKind(reported_kind)) {
+                    const diag = formatRefusedPluginDiag(
+                        &tl_last_load_diag_buf,
+                        reported_kind,
+                        "after init",
+                        .{ .name = id.name, .version = id.version },
+                        path_z,
+                    );
+                    tl_last_load_diag_len = diag.len;
+                    tl_last_load_kind = reported_kind;
+                    return Error.PluginRefused;
+                }
+            }
+        }
+    }
+
+    if (init_rc != 0) {
+        var pbuf: [320]u8 = undefined;
+        const prefix = std.fmt.bufPrint(
+            &pbuf,
+            "backend plugin init failed (PluginAbiMismatch, plugin={s} version={s} rc={d} plugin_abi={d} host_abi={d}; rebuild plugin or remove it): ",
+            .{ id.name, id.version, init_rc, abi_ver, QS_BACKEND_ABI_VERSION },
+        ) catch "backend plugin init failed (PluginAbiMismatch): ";
+        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
+        _ = std.c.dlclose(handle);
+        return Error.PluginAbiMismatch;
+    }
+    if (abi_ver != QS_BACKEND_ABI_VERSION) {
+        var pbuf: [320]u8 = undefined;
+        const plugin_size = id.struct_size orelse 0;
+        const prefix = std.fmt.bufPrint(
+            &pbuf,
+            "backend plugin ABI mismatch (PluginAbiMismatch, plugin={s} version={s} plugin_abi={d} host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it): ",
+            .{ id.name, id.version, abi_ver, QS_BACKEND_ABI_VERSION, plugin_size, host_size },
+        ) catch "backend plugin ABI mismatch (PluginAbiMismatch): ";
+        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
         _ = std.c.dlclose(handle);
         return Error.PluginAbiMismatch;
     }
     const c_vt = c_vt_opt orelse {
+        var pbuf: [320]u8 = undefined;
+        const prefix = std.fmt.bufPrint(
+            &pbuf,
+            "backend plugin returned null vtable (PluginAbiMismatch, plugin_abi={d} host_abi={d} host_size={d}; rebuild plugin or remove it): ",
+            .{ abi_ver, QS_BACKEND_ABI_VERSION, host_size },
+        ) catch "backend plugin returned null vtable (PluginAbiMismatch): ";
+        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
         _ = std.c.dlclose(handle);
         return Error.PluginAbiMismatch;
     };
-    if (c_vt.struct_size != @sizeOf(QsBackendVTable)) {
+    if (c_vt.struct_size != host_size) {
+        var pbuf: [320]u8 = undefined;
+        const prefix = std.fmt.bufPrint(
+            &pbuf,
+            "backend plugin struct_size mismatch (PluginAbiMismatch, plugin={s} version={s} plugin_abi={d} host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it): ",
+            .{ id.name, id.version, abi_ver, QS_BACKEND_ABI_VERSION, c_vt.struct_size, host_size },
+        ) catch "backend plugin struct_size mismatch (PluginAbiMismatch): ";
+        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
         _ = std.c.dlclose(handle);
         return Error.PluginAbiMismatch;
     }
     const kind = std.enums.fromInt(BackendKind, c_vt.kind) orelse {
+        var pbuf: [320]u8 = undefined;
+        const prefix = std.fmt.bufPrint(
+            &pbuf,
+            "backend plugin unknown kind {d} (PluginAbiMismatch, plugin={s} version={s}; rebuild plugin or remove it): ",
+            .{ c_vt.kind, id.name, id.version },
+        ) catch "backend plugin unknown kind (PluginAbiMismatch): ";
+        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
         _ = std.c.dlclose(handle);
         return Error.PluginAbiMismatch;
     };
 
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    const idx = @intFromEnum(kind);
+    const idx = @backingInt(kind);
     if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire) != null) {
         // Never `dlclose` after `qs_backend_plugin_init` has run: the image may have registered
         // static state or pointers during init (same process-lifetime residency invariant as #263).
@@ -787,12 +982,12 @@ pub fn lastDiscoveryError() []const u8 {
 pub fn hasLoadFailure(kind: BackendKind) bool {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    return g_kind_failures[@intFromEnum(kind)] != null;
+    return g_kind_failures[@backingInt(kind)] != null;
 }
 
 /// Recorded load error for `kind`, if its plugin failed to load.
 pub fn loadFailureError(kind: BackendKind) ?Error {
-    return kindFailureErr(@intFromEnum(kind));
+    return kindFailureErr(@backingInt(kind));
 }
 
 /// Maps a recognized backend extension library filename to its backend kind.
@@ -878,22 +1073,16 @@ fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
             if (err == Error.AlreadyLoaded) {
                 std.log.warn("backend discovery skipped '{s}': {t}", .{ full_z, err });
             } else {
-                recordLoadFailure(expected_kind, full_z, err);
+                const detail = lastLoadError();
+                if (detail.len > 0) {
+                    recordLoadFailureWithDiag(tl_last_load_kind orelse expected_kind, detail, err);
+                } else {
+                    recordLoadFailure(expected_kind, full_z, err);
+                }
             }
         }
     }
     return count;
-}
-
-/// Dynamic VTable whose `device_init_default` fails with the recorded load error, when an
-/// installed extension for `kind` failed to load. Callers that use legacy non-error lookups
-/// receive this instead of a silent built-in fallback.
-pub fn failedDynamicVTable(kind: BackendKind) ?*const VTable {
-    const idx = @intFromEnum(kind);
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (g_kind_failures[idx] != null) return &g_dyn_vtables[idx];
-    return null;
 }
 
 /// Installs or clears a dynamic C-bridge VTable for `kind` (test seam for exercising the
@@ -904,7 +1093,7 @@ pub fn registerCBridgeForTest(kind: BackendKind, c_vt: ?*const QsBackendVTable) 
     if (c_vt) |vt| {
         commitLoadedVTableLocked(kind, vt, null);
     } else {
-        const idx = @intFromEnum(kind);
+        const idx = @backingInt(kind);
         @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], null, .release);
         g_registered_vtables[idx] = null;
     }
@@ -936,7 +1125,7 @@ pub fn scanBackendDirForTest(dir_path: []const u8) usize {
 /// can tell the two cases apart via `hasLoadFailure(kind)`.
 pub fn lookupRegistered(kind: BackendKind) ?*const VTable {
     _ = discoverBackends();
-    const idx = @intFromEnum(kind);
+    const idx = @backingInt(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (g_kind_failures[idx] != null) return null;
@@ -947,7 +1136,7 @@ pub fn lookupRegistered(kind: BackendKind) ?*const VTable {
 /// returns its recorded error instead of resolving to the built-in backend.
 pub fn resolveVTable(kind: BackendKind) Error!*const VTable {
     _ = discoverBackends();
-    const idx = @intFromEnum(kind);
+    const idx = @backingInt(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (g_kind_failures[idx]) |f| return f.err;
@@ -963,11 +1152,11 @@ pub fn resolveVTable(kind: BackendKind) Error!*const VTable {
 pub fn isDynamicallyLoaded(kind: BackendKind) bool {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    return g_registered_vtables[@intFromEnum(kind)] != null;
+    return g_registered_vtables[@backingInt(kind)] != null;
 }
 
 pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
-    const idx = @intFromEnum(kind);
+    const idx = @backingInt(kind);
     if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire)) |cvt| {
         return std.mem.span(cvt.name);
     }
@@ -980,17 +1169,13 @@ pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
 pub fn loadBackendPluginRecorded(path_z: [:0]const u8) Error!BackendKind {
     return loadBackendPlugin(path_z) catch |err| {
         if (err != Error.AlreadyLoaded) {
-            const basename = if (std.mem.lastIndexOfScalar(u8, path_z, '/')) |slash| path_z[slash + 1 ..] else path_z;
-            const suffix = if (std.mem.endsWith(u8, basename, ".dylib"))
-                ".dylib"
-            else if (std.mem.endsWith(u8, basename, ".so"))
-                ".so"
-            else if (builtin.os.tag == .macos)
-                ".dylib"
-            else
-                ".so";
-            const kind = backendKindForLibFilename(basename, suffix);
-            recordLoadFailure(kind, path_z, err);
+            const detail = lastLoadError();
+            const kind = tl_last_load_kind orelse inferBackendKindFromPath(path_z);
+            if (detail.len > 0) {
+                recordLoadFailureWithDiag(kind, detail, err);
+            } else {
+                recordLoadFailure(kind, path_z, err);
+            }
         }
         return err;
     };
@@ -1015,7 +1200,7 @@ pub fn cBackendIsLoaded(kind_u: u8) c_int {
 
 pub fn cBackendName(kind_u: u8) ?[*:0]const u8 {
     const kind = std.enums.fromInt(BackendKind, kind_u) orelse return null;
-    const idx = @intFromEnum(kind);
+    const idx = @backingInt(kind);
     if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire)) |cvt| {
         return cvt.name;
     }

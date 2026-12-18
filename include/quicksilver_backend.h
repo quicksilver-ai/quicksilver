@@ -7,6 +7,14 @@
 // A backend extension exports a single C symbol:
 //   int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi_version);
 // Returning 0 registers the backend's VTable into Quicksilver's BackendRegistry.
+//
+// Metal backend plugins are refused with PluginRefused until the versioned
+// backend plugin vtable lands: a library with a Metal plugin filename
+// (libquickmetal.dylib / libquickmetal.so) is refused before it is loaded;
+// any other library that reports QS_BACKEND_METAL is refused after
+// qs_backend_plugin_init returns and is never registered. Use the built-in
+// Metal backend instead. CUDA, HIP, and RDNA4 plugins remain unaffected at
+// ABI version 1.
 
 #ifndef QUICKSILVER_BACKEND_H
 #define QUICKSILVER_BACKEND_H

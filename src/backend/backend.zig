@@ -273,36 +273,24 @@ pub const rdna4_hsa = @import("rdna4_hsa.zig");
 /// Select the default native backend for the current compilation target.
 /// Checks dynamically loaded `quickpack` backend extensions in `.quickpack/backends/`
 /// and `QUICKSILVER_BACKEND_PATH` before falling back to builtin static VTables.
-pub fn defaultVTable() *const VTable {
-    const builtin = @import("builtin");
-    if (comptime builtin.os.tag == .macos) {
-        return getVTable(.metal);
-    }
-    inline for (.{ .cuda, .rdna4_hsa, .hip }) |kind| {
-        if (registry.lookupRegistered(kind)) |vt| return vt;
-        if (registry.failedDynamicVTable(kind)) |vt| return vt;
-    }
-    return &cuda.vtable;
+/// Fails loudly with the recorded load error if a backend plugin failed to load or was refused.
+pub fn defaultVTable() Error!*const VTable {
+    return defaultVTableChecked();
 }
 
-pub fn getVTable(kind: BackendKind) *const VTable {
-    if (registry.lookupRegistered(kind)) |vt| return vt;
-    if (registry.failedDynamicVTable(kind)) |vt| return vt;
-    return switch (kind) {
-        .metal => &metal.vtable,
-        .cuda => &cuda.vtable,
-        .hip => &hip.vtable,
-        .rdna4_hsa => &rdna4_hsa.vtable,
-    };
+/// Resolve the VTable for `kind`, failing loudly if a plugin for `kind` failed to load
+/// or was refused instead of silently falling back or returning a do-nothing vtable.
+pub fn getVTable(kind: BackendKind) Error!*const VTable {
+    return getVTableChecked(kind);
 }
 
-/// Like `getVTable`, but refuses to silently fall back to a built-in backend when an
-/// installed extension for `kind` failed to load.
+/// Resolve the VTable for `kind` without silent fallback: a plugin that failed to load
+/// returns its recorded error instead of resolving to the built-in backend.
 pub fn getVTableChecked(kind: BackendKind) Error!*const VTable {
     return registry.resolveVTable(kind);
 }
 
-/// Like `defaultVTable`, but propagates a load failure for the backend that would be selected
+/// Propagates a load failure for the default backend that would be selected
 /// instead of silently substituting the built-in implementation.
 pub fn defaultVTableChecked() Error!*const VTable {
     const builtin = @import("builtin");

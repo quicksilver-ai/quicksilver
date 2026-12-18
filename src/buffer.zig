@@ -121,8 +121,8 @@ pub const WrapCache = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(WrapKey, *anyopaque) = .{},
 
-    pub fn init(allocator: std.mem.Allocator) WrapCache {
-        return initWithVTable(allocator, hal.defaultVTable());
+    pub fn init(allocator: std.mem.Allocator) Error!WrapCache {
+        return initWithVTable(allocator, try hal.defaultVTableChecked());
     }
 
     pub fn initWithVTable(allocator: std.mem.Allocator, vt: *const hal.VTable) WrapCache {
