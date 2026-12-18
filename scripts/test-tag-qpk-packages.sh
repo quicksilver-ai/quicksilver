@@ -34,7 +34,7 @@ pkg_manifest() {
     echo '  kind: lib'
     [ -n "$license" ] && echo "  license: $license"
     echo 'scripts:'
-    echo '  build: true'
+    echo '  build: "true"'
   } > "$dir/quickpack.yaml"
 }
 

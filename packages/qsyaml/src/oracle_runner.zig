@@ -184,15 +184,16 @@ const SAFE_KEYS = [_][]const u8{
 };
 
 const PLAIN_VALS = [_][]const u8{
-    "hello", "apple-metal", "0.6.0", "1.2.3-rc1", "true", "false", "null", "~", "0", "42", "999",
-    "https://example.com/a#sha256=deadbeef", "path:../demo", "-flag", "x_y-z.1", "yes", "no", "on", "off",
-    "010", "0x10", "1_000", "1.5", "1e3", ".inf", "1:30", "2024-01-01", "y", "n",
+    "hello",                                 "apple-metal",  "0.6.0", "1.2.3-rc1", "true",       "false", "null", "~",   "0",   "42",   "999",
+    "https://example.com/a#sha256=deadbeef", "path:../demo", "-flag", "x_y-z.1",   "yes",        "no",    "on",   "off", "010", "0x10", "1_000",
+    "1.5",                                   "1e3",          ".inf",  "1:30",      "2024-01-01", "y",     "n",
 };
 
 const QUOTED_VALS = [_][]const u8{
-    "\"hello world\"", "\"\"", "\"line1\\nline2\\t\\r\\\"\\\\\\/\\b\\f\\u0041\\u2713\"",
-    "\"7900\"", "\"true\"", "\"on\"", "\"a: b\"", "\"#not-comment\"",
-    "'single'", "''", "'it''s ok'", "'tab\there'",
+    "\"hello world\"", "\"\"",             "\"line1\\nline2\\t\\r\\\"\\\\\\/\\b\\f\\u0041\\u2713\"",
+    "\"7900\"",        "\"true\"",         "\"on\"",
+    "\"a: b\"",        "\"#not-comment\"", "'single'",
+    "''",              "'it''s ok'",       "'tab\there'",
 };
 
 const MUTATIONS = [_][]const u8{
