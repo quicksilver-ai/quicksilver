@@ -770,5 +770,147 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         )
 
 
+class TestRuntimeDiscovery(unittest.TestCase):
+    """Verify Python binding reads the runtime library layout from qpk's .qpk-runtime owner (#502)."""
+
+    def _run_discovery(
+        self,
+        cwd: str,
+        env_overrides: dict[str, str | None],
+        pythonpath: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        from pathlib import Path
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = pythonpath or str(Path(qs.__file__).resolve().parents[1])
+        env.pop("QUICKSILVER_LIB", None)
+        env.pop("QUICKSILVER_HOME", None)
+        env.pop("QUICKPACK_HOME", None)
+        for key, val in env_overrides.items():
+            if val is None:
+                env.pop(key, None)
+            else:
+                env[key] = val
+        script = (
+            "import quicksilver as qs\n"
+            "lib = qs.load_lib()\n"
+            "print(qs.loaded_library_path())\n"
+            "assert int(lib.qs_abi_version()) == qs.QUICKSILVER_ABI_VERSION\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_discovers_runtime_layout_from_owner_marker(self) -> None:
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        src_lib = Path(qs.find_library()).resolve()
+        lib_name = src_lib.name
+        pkg_dir = Path(qs.__file__).resolve().parent
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            outside = tmp / "outside"
+            outside.mkdir()
+            # Copy the Python package out of the repo tree so `pkg_file.parents[3]` has no zig-out/lib,
+            # matching an installed site-packages wheel.
+            site_pkg = tmp / "site_packages"
+            shutil.copytree(pkg_dir, site_pkg / "quicksilver")
+
+            # 1. Standard qpk runtime layout under QUICKPACK_HOME/current with lib_dir=lib (out-of-tree).
+            qpk_home = tmp / "qpk_home"
+            rt_ver = qpk_home / "toolchains" / "quicksilver" / "v1"
+            (rt_ver / "lib").mkdir(parents=True)
+            dst_lib = rt_ver / "lib" / lib_name
+            shutil.copy2(src_lib, dst_lib)
+            (rt_ver / ".qpk-runtime").write_text(
+                "v1\nversion=v1\ncommit=0000000000000000000000000000000000000000\nepoch=1\nlib_dir=lib\n",
+                encoding="utf-8",
+            )
+            (qpk_home / "current").symlink_to(rt_ver)
+
+            proc = self._run_discovery(str(outside), {"QUICKPACK_HOME": str(qpk_home)}, pythonpath=str(site_pkg))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(Path(proc.stdout.strip()).resolve(), dst_lib.resolve())
+
+            # 2. Search-order check (B1): with BOTH an in-tree zig-out/lib AND a global QUICKPACK_HOME/current
+            #    present, find_library() MUST prefer the in-tree build over the global home runtime.
+            in_tree = tmp / "checkout"
+            (in_tree / "zig-out" / "lib").mkdir(parents=True)
+            in_tree_lib = in_tree / "zig-out" / "lib" / lib_name
+            shutil.copy2(src_lib, in_tree_lib)
+            proc_intree = self._run_discovery(
+                str(in_tree),
+                {"QUICKPACK_HOME": str(qpk_home)},
+                pythonpath=str(site_pkg),
+            )
+            self.assertEqual(proc_intree.returncode, 0, proc_intree.stderr)
+            self.assertEqual(Path(proc_intree.stdout.strip()).resolve(), in_tree_lib.resolve())
+
+            # 3. Project-pinned .quickpack/runtime symlink beats in-tree zig-out/lib.
+            proj = tmp / "project"
+            (proj / ".quickpack").mkdir(parents=True)
+            (proj / ".quickpack" / "runtime").symlink_to(rt_ver)
+            (proj / "zig-out" / "lib").mkdir(parents=True)
+            shutil.copy2(src_lib, proj / "zig-out" / "lib" / lib_name)
+            proc_proj = self._run_discovery(str(proj), {})
+            self.assertEqual(proc_proj.returncode, 0, proc_proj.stderr)
+            self.assertEqual(Path(proc_proj.stdout.strip()).resolve(), dst_lib.resolve())
+
+            # 4. QUICKSILVER_HOME (as exported by `qpk run`) with a non-default lib_dir proves
+            #    Python reads the layout from the owner marker instead of a hard-coded "lib" copy.
+            custom_rt = tmp / "custom_rt"
+            (custom_rt / "lib64").mkdir(parents=True)
+            custom_dst = custom_rt / "lib64" / lib_name
+            shutil.copy2(src_lib, custom_dst)
+            (custom_rt / ".qpk-runtime").write_text(
+                "v1\nversion=custom\ncommit=0000000000000000000000000000000000000000\nepoch=1\nlib_dir=lib64\n",
+                encoding="utf-8",
+            )
+            proc_custom = self._run_discovery(str(in_tree), {"QUICKSILVER_HOME": str(custom_rt)})
+            self.assertEqual(proc_custom.returncode, 0, proc_custom.stderr)
+            self.assertEqual(Path(proc_custom.stdout.strip()).resolve(), custom_dst.resolve())
+
+            # 5. Unsafe lib_dir values (control byte, traversal, slash, leading dash, '..', >128 chars,
+            #    duplicate, symlink marker, FIFO marker) are refused matching manifest.isSafeName.
+            for idx, bad_text in enumerate(
+                (
+                    "v1\nlib_dir=li\x01b\n",
+                    "v1\nlib_dir=a\x0bb\n",
+                    "v1\r\nlib_dir=lib\r\n",
+                    "v1\nlib_dir=../lib\n",
+                    "v1\nlib_dir=a/b\n",
+                    "v1\nlib_dir=-lib\n",
+                    "v1\nlib_dir=.\n",
+                    "v1\nlib_dir=..\n",
+                    "v1\nlib_dir=a..b\n",
+                    f"v1\nlib_dir={'a' * 129}\n",
+                    "v1\nlib_dir=lib\nlib_dir=lib\n",
+                )
+            ):
+                bad_rt = tmp / f"bad_rt_{idx}"
+                bad_rt.mkdir()
+                (bad_rt / ".qpk-runtime").write_text(bad_text, encoding="utf-8")
+                self.assertIsNone(qs._lib._runtime_lib_dir(bad_rt), bad_text)
+
+            sym_rt = tmp / "sym_rt"
+            sym_rt.mkdir()
+            (sym_rt / ".qpk-runtime").symlink_to(rt_ver / ".qpk-runtime")
+            self.assertIsNone(qs._lib._runtime_lib_dir(sym_rt))
+
+            if hasattr(os, "mkfifo"):
+                fifo_rt = tmp / "fifo_rt"
+                fifo_rt.mkdir()
+                os.mkfifo(fifo_rt / ".qpk-runtime")
+                self.assertIsNone(qs._lib._runtime_lib_dir(fifo_rt))
+
+
 if __name__ == "__main__":
     unittest.main()
