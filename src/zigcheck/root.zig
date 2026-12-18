@@ -10,6 +10,7 @@
 const std = @import("std");
 
 pub const walk = @import("walk.zig");
+pub const ast = @import("ast.zig");
 pub const rules = @import("rules.zig");
 pub const table = @import("table.zig");
 
@@ -28,9 +29,25 @@ pub const Allow = struct {
     remover: []const u8,
 };
 
+/// Declaration-name matcher for `names_only_in_owners`.
+pub const NameMatcher = union(enum) {
+    exact: []const u8,
+    prefix: []const u8,
+    suffix: []const u8,
+
+    pub fn matches(self: NameMatcher, name: []const u8) bool {
+        return switch (self) {
+            .exact => |s| std.mem.eql(u8, name, s),
+            .prefix => |s| std.mem.startsWith(u8, name, s),
+            .suffix => |s| std.mem.endsWith(u8, name, s),
+        };
+    }
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
+    names_only_in_owners: []const NameMatcher,
 };
 
 /// One owner-rule row in `table.zig`.

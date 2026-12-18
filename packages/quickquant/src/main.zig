@@ -14,7 +14,7 @@ const fsopen = @import("fsopen");
 const qs = @import("quicksilver");
 const qq = @import("quickquant");
 
-const VERSION = @import("version.zig").VERSION;
+const version = @import("version.zig");
 
 const USAGE =
     \\qquant (quickquant) — Complete LLM Quantization, Calibration, Conversion & KLD CLI
@@ -49,7 +49,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
         std.debug.print("qquant {s} (quickquant for Quicksilver — {d} formats, {d} recipes)\n", .{
-            VERSION,
+            version.VERSION,
             qq.QuantFormat.ALL.len,
             qq.recipes.ALL_RECIPES.len,
         });

@@ -4,11 +4,18 @@
 //! Every rule operates on `std.zig.Ast` after validating UTF-8 / NUL / size (`ZC-BYTES`),
 //! `.invalid` tokens + `Ast.parse` errors + `string_literal.parseAlloc` escapes (`ZC-PARSE`),
 //! and computed `@field` / `@errorFromInt` sites (`ZC-COMPUTED`).
+//!
+//! Child traversal goes exclusively through `ast.children`, and `names_only_in_owners`
+//! operates exclusively over `ast.collectNameTokens` (complete by construction).
 
 const std = @import("std");
 const Ast = std.zig.Ast;
 const root = @import("root.zig");
 const walk = @import("walk.zig");
+const ast = @import("ast.zig");
+
+pub const decodeIdent = ast.decodeIdent;
+pub const decodeStringNode = ast.decodeStringNode;
 
 /// Mutable cross-file state tracking matched scopes, seen owners, and allowlist hit counts.
 pub const RunState = struct {
@@ -158,49 +165,16 @@ fn siteMatches(rel_path: []const u8, cur_decl: []const u8, site: root.Site) bool
     return true;
 }
 
-/// Decodes a Zig identifier token (unquoting `@"..."` via `string_literal.parseAlloc`).
-pub fn decodeIdent(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    if (raw.len >= 3 and raw[0] == '@' and raw[1] == '"') {
-        return std.zig.string_literal.parseAlloc(allocator, raw[1..]);
-    }
-    return allocator.dupe(u8, raw);
-}
-
-/// Decodes a `.string_literal` or `.multiline_string_literal` AST node.
-/// Returns `null` if `node` is not a string literal node.
-pub fn decodeStringNode(allocator: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?[]u8 {
-    return switch (tree.nodeTag(node)) {
-        .string_literal => try std.zig.string_literal.parseAlloc(allocator, tree.tokenSlice(tree.nodeMainToken(node))),
-        .multiline_string_literal => blk: {
-            const pair = tree.nodeData(node).token_and_token;
-            const first_tok = pair[0];
-            const last_tok = pair[1];
-            var out: std.ArrayListUnmanaged(u8) = .empty;
-            errdefer out.deinit(allocator);
-            var ti = first_tok;
-            while (ti <= last_tok) : (ti += 1) {
-                if (ti > first_tok) try out.append(allocator, '\n');
-                const slice = tree.tokenSlice(ti);
-                const stripped = if (std.mem.startsWith(u8, slice, "\\\\")) slice[2..] else slice;
-                try out.appendSlice(allocator, stripped);
-            }
-            break :blk try out.toOwnedSlice(allocator);
-        },
-        else => null,
-    };
-}
-
-fn unwrapParens(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
-    var cur = node;
-    while (tree.nodeTag(cur) == .grouped_expression) {
-        cur = tree.nodeData(cur).node_and_token[0];
-    }
-    return cur;
-}
-
 fn listContains(list: []const []const u8, needle: []const u8) bool {
     for (list) |item| {
         if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn matchersMatch(matchers: []const root.NameMatcher, name: []const u8) bool {
+    for (matchers) |m| {
+        if (m.matches(name)) return true;
     }
     return false;
 }
@@ -225,6 +199,25 @@ fn tokenLineCol(tree: *const Ast, tok: Ast.TokenIndex) struct { line: u32, col: 
     return .{ .line = @intCast(loc.line + 1), .col = @intCast(loc.column + 1) };
 }
 
+fn isContainerDeclTag(tag: Ast.Node.Tag) bool {
+    return switch (tag) {
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        => true,
+        else => false,
+    };
+}
+
 const Walker = struct {
     allocator: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -236,12 +229,27 @@ const Walker = struct {
     state: *RunState,
     report: *root.Report,
     has_builtin_rule: bool = false,
+    has_name_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     in_test: bool = false,
+    // Per-token context tables populated only when `has_name_rule == true`.
+    decl_names: std.ArrayListUnmanaged([]const u8) = .empty,
+    tok_decl_id: []u32 = &.{},
+    tok_in_test: []bool = &.{},
+
+    fn initTokenTables(self: *Walker) !void {
+        if (!self.has_name_rule) return;
+        try self.decl_names.append(self.scratch, "");
+        self.tok_decl_id = try self.scratch.alloc(u32, self.tree.tokens.len);
+        @memset(self.tok_decl_id, 0);
+        self.tok_in_test = try self.scratch.alloc(bool, self.tree.tokens.len);
+        @memset(self.tok_in_test, false);
+    }
 
     fn deinit(self: *Walker) void {
         self.decl_stack.deinit(self.scratch);
+        self.decl_names.deinit(self.scratch);
     }
 
     fn currentDeclAlloc(self: *const Walker) ![]u8 {
@@ -249,10 +257,33 @@ const Walker = struct {
         return std.mem.join(self.allocator, ".", self.decl_stack.items);
     }
 
-    fn pushDecl(self: *Walker, name: []const u8) !void {
+    fn stampTokenSpan(self: *Walker, node: Ast.Node.Index, mark_test: bool, mark_decl: bool) !void {
+        if (!self.has_name_rule or self.tree.tokens.len == 0) return;
+        const first: usize = @intCast(self.tree.firstToken(node));
+        const last_raw: usize = @intCast(self.tree.lastToken(node));
+        if (first >= self.tree.tokens.len) return;
+        const end = @min(last_raw + 1, self.tree.tokens.len);
+        if (first >= end) return;
+
+        if (mark_test) {
+            @memset(self.tok_in_test[first..end], true);
+        }
+        if (mark_decl) {
+            const joined = if (self.decl_stack.items.len == 0)
+                ""
+            else
+                try std.mem.join(self.scratch, ".", self.decl_stack.items);
+            const id: u32 = @intCast(self.decl_names.items.len);
+            try self.decl_names.append(self.scratch, joined);
+            @memset(self.tok_decl_id[first..end], id);
+        }
+    }
+
+    fn pushDecl(self: *Walker, name: []const u8, node: Ast.Node.Index) !void {
         const copy = try self.scratch.dupe(u8, name);
         try self.decl_stack.append(self.scratch, copy);
         if (self.has_decl_owners) try self.markOwnersSeen();
+        try self.stampTokenSpan(node, false, true);
     }
 
     fn popDecl(self: *Walker) void {
@@ -276,10 +307,10 @@ const Walker = struct {
         }
     }
 
-    fn rowActiveHere(self: *const Walker, row_i: usize) bool {
+    fn rowActiveHere(self: *const Walker, row_i: usize, in_test: bool) bool {
         const row = self.rows[row_i];
         if (!pathInScope(self.rel_path, row.scope)) return false;
-        if (!row.include_tests and (self.is_test_file or self.in_test)) return false;
+        if (!row.include_tests and (self.is_test_file or in_test)) return false;
         return true;
     }
 
@@ -318,6 +349,20 @@ const Walker = struct {
         return false;
     }
 
+    fn emitRowHitAtDecl(
+        self: *Walker,
+        row_i: usize,
+        tok: Ast.TokenIndex,
+        cur_decl: []const u8,
+        hit_name: ?[]const u8,
+        msg: []const u8,
+    ) !void {
+        if (self.isOwnedHere(self.rows[row_i], cur_decl)) return;
+        if (self.consumeAllow(row_i, cur_decl, hit_name)) return;
+        const lc = tokenLineCol(self.tree, tok);
+        try self.report.addFinding(self.allocator, self.rel_path, lc.line, lc.col, self.rows[row_i].id, msg, cur_decl);
+    }
+
     fn emitRowHit(
         self: *Walker,
         row_i: usize,
@@ -327,10 +372,7 @@ const Walker = struct {
     ) !void {
         const cur_decl = try self.currentDeclAlloc();
         defer self.allocator.free(cur_decl);
-        if (self.isOwnedHere(self.rows[row_i], cur_decl)) return;
-        if (self.consumeAllow(row_i, cur_decl, hit_name)) return;
-        const lc = tokenLineCol(self.tree, tok);
-        try self.report.addFinding(self.allocator, self.rel_path, lc.line, lc.col, self.rows[row_i].id, msg, cur_decl);
+        try self.emitRowHitAtDecl(row_i, tok, cur_decl, hit_name, msg);
     }
 
     fn emitComputedHit(self: *Walker, tok: Ast.TokenIndex, builtin_name: []const u8, msg: []const u8) !void {
@@ -341,8 +383,13 @@ const Walker = struct {
         try self.report.addFinding(self.allocator, self.rel_path, lc.line, lc.col, "ZC-COMPUTED", msg, cur_decl);
     }
 
-    fn visitOpt(self: *Walker, opt: Ast.Node.OptionalIndex, container_scope: bool) anyerror!void {
-        if (opt.unwrap()) |n| try self.visitNode(n, container_scope);
+    fn visitChildren(self: *Walker, node: Ast.Node.Index, child_container_scope: bool) anyerror!void {
+        var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+        defer child_buf.deinit(self.scratch);
+        const kids = try ast.children(self.tree, node, &child_buf, self.scratch);
+        for (kids) |kid| {
+            try self.visitNode(kid, child_container_scope);
+        }
     }
 
     fn visitNode(self: *Walker, node: Ast.Node.Index, container_scope: bool) anyerror!void {
@@ -352,15 +399,14 @@ const Walker = struct {
 
         switch (tag) {
             .root => {
-                for (tree.rootDecls()) |decl| {
-                    try self.visitNode(decl, true);
-                }
+                try self.visitChildren(node, true);
             },
             .test_decl => {
                 const pair = tree.nodeData(node).opt_token_and_node;
                 const saved_test = self.in_test;
                 self.in_test = true;
                 defer self.in_test = saved_test;
+                try self.stampTokenSpan(node, true, false);
 
                 if (pair[0].unwrap()) |name_tok| {
                     const raw = tree.tokenSlice(name_tok);
@@ -369,55 +415,37 @@ const Walker = struct {
                         defer self.allocator.free(decoded);
                         const label = try std.fmt.allocPrint(self.allocator, "test:{s}", .{decoded});
                         defer self.allocator.free(label);
-                        try self.pushDecl(label);
+                        try self.pushDecl(label, node);
                     } else {
-                        const decoded = try decodeIdent(self.allocator, raw);
+                        const decoded = try ast.decodeIdent(self.allocator, raw);
                         defer self.allocator.free(decoded);
                         const label = try std.fmt.allocPrint(self.allocator, "test:{s}", .{decoded});
                         defer self.allocator.free(label);
-                        try self.pushDecl(label);
+                        try self.pushDecl(label, node);
                     }
                 } else {
-                    try self.pushDecl("test");
+                    try self.pushDecl("test", node);
                 }
                 defer self.popDecl();
 
-                try self.visitNode(pair[1], false);
+                try self.visitChildren(node, false);
             },
             .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
                 const vd = tree.fullVarDecl(node).?;
                 const name_tok = vd.ast.mut_token + 1;
-                const var_name = try decodeIdent(self.allocator, tree.tokenSlice(name_tok));
+                const var_name = try ast.decodeIdent(self.allocator, tree.tokenSlice(name_tok));
                 defer self.allocator.free(var_name);
 
-                // Push container-level declarations (and local named container declarations like
-                // `const Helper = struct { ... }`) onto the decl stack.
-                const init_is_container = if (vd.ast.init_node.unwrap()) |init_n| switch (tree.nodeTag(init_n)) {
-                    .container_decl,
-                    .container_decl_trailing,
-                    .container_decl_two,
-                    .container_decl_two_trailing,
-                    .container_decl_arg,
-                    .container_decl_arg_trailing,
-                    .tagged_union,
-                    .tagged_union_trailing,
-                    .tagged_union_two,
-                    .tagged_union_two_trailing,
-                    .tagged_union_enum_tag,
-                    .tagged_union_enum_tag_trailing,
-                    => true,
-                    else => false,
-                } else false;
+                const init_is_container = if (vd.ast.init_node.unwrap()) |init_n|
+                    isContainerDeclTag(tree.nodeTag(init_n))
+                else
+                    false;
 
                 const pushed = container_scope or init_is_container;
-                if (pushed) try self.pushDecl(var_name);
+                if (pushed) try self.pushDecl(var_name, node);
                 defer if (pushed) self.popDecl();
 
-                try self.visitOpt(vd.ast.type_node, false);
-                try self.visitOpt(vd.ast.align_node, false);
-                try self.visitOpt(vd.ast.addrspace_node, false);
-                try self.visitOpt(vd.ast.section_node, false);
-                try self.visitOpt(vd.ast.init_node, false);
+                try self.visitChildren(node, false);
             },
             .fn_decl => {
                 const pair = tree.nodeData(node).node_and_node;
@@ -425,29 +453,28 @@ const Walker = struct {
                 const fp = tree.fullFnProto(&pbuf, pair[0]).?;
                 const pushed = fp.name_token != null;
                 if (fp.name_token) |ntok| {
-                    const fn_name = try decodeIdent(self.allocator, tree.tokenSlice(ntok));
+                    const fn_name = try ast.decodeIdent(self.allocator, tree.tokenSlice(ntok));
                     defer self.allocator.free(fn_name);
-                    try self.pushDecl(fn_name);
+                    try self.pushDecl(fn_name, node);
                 }
                 defer if (pushed) self.popDecl();
 
-                try self.visitFnProtoChildren(fp);
-                try self.visitNode(pair[1], false);
+                try self.visitChildren(node, false);
             },
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
                 var pbuf: [1]Ast.Node.Index = undefined;
                 const fp = tree.fullFnProto(&pbuf, node).?;
                 if (fp.name_token) |ntok| {
                     if (container_scope) {
-                        const fn_name = try decodeIdent(self.allocator, tree.tokenSlice(ntok));
+                        const fn_name = try ast.decodeIdent(self.allocator, tree.tokenSlice(ntok));
                         defer self.allocator.free(fn_name);
-                        try self.pushDecl(fn_name);
+                        try self.pushDecl(fn_name, node);
                         defer self.popDecl();
-                        try self.visitFnProtoChildren(fp);
+                        try self.visitChildren(node, false);
                         return;
                     }
                 }
-                try self.visitFnProtoChildren(fp);
+                try self.visitChildren(node, false);
             },
             .container_decl,
             .container_decl_trailing,
@@ -464,31 +491,22 @@ const Walker = struct {
             => {
                 var cbuf: [2]Ast.Node.Index = undefined;
                 const cd = tree.fullContainerDecl(&cbuf, node).?;
-                try self.visitOpt(cd.ast.arg, false);
+                if (cd.ast.arg.unwrap()) |arg_node| {
+                    try self.visitNode(arg_node, false);
+                }
                 for (cd.ast.members) |m| {
                     try self.visitNode(m, true);
                 }
-            },
-            .container_field_init, .container_field_align, .container_field => {
-                const cf = tree.fullContainerField(node).?;
-                try self.visitOpt(cf.ast.type_expr, false);
-                try self.visitOpt(cf.ast.align_expr, false);
-                try self.visitOpt(cf.ast.value_expr, false);
-            },
-            .block_two, .block_two_semicolon, .block, .block_semicolon => {
-                var bbuf: [2]Ast.Node.Index = undefined;
-                const stmts = tree.blockStatements(&bbuf, node) orelse &.{};
-                for (stmts) |s| try self.visitNode(s, false);
             },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                 const bname = tree.tokenSlice(main_tok);
                 var pbuf: [2]Ast.Node.Index = undefined;
                 const params = tree.builtinCallParams(&pbuf, node) orelse &.{};
 
-                // 1. `no_builtin` rule check
+                // 1. `no_builtin` rule check.
                 if (self.has_builtin_rule) {
                     for (self.rows, 0..) |row, ri| {
-                        if (!self.rowActiveHere(ri)) continue;
+                        if (!self.rowActiveHere(ri, self.in_test)) continue;
                         switch (row.rule) {
                             .no_builtin => |list| {
                                 if (listContains(list, bname)) {
@@ -497,235 +515,61 @@ const Walker = struct {
                                     try self.emitRowHit(ri, main_tok, bname, msg);
                                 }
                             },
+                            .names_only_in_owners => {},
                         }
                     }
                 }
 
-                // 2. `@errorFromInt` -> ZC-COMPUTED
+                // 2. `@errorFromInt` -> ZC-COMPUTED.
                 if (std.mem.eql(u8, bname, "@errorFromInt")) {
                     try self.emitComputedHit(main_tok, "@errorFromInt", "computed @errorFromInt is forbidden without allow entry");
                 }
 
-                // 3. `@field(obj, name_expr)` with non-literal name -> ZC-COMPUTED
+                // 3. `@field(obj, name_expr)` with non-literal name -> ZC-COMPUTED.
                 if (std.mem.eql(u8, bname, "@field") and params.len == 2) {
-                    const name_node = unwrapParens(tree, params[1]);
-                    if (try decodeStringNode(self.allocator, tree, name_node)) |decoded| {
+                    const name_node = ast.unwrapParens(tree, params[1]);
+                    if (try ast.decodeStringNode(self.allocator, tree, name_node)) |decoded| {
                         self.allocator.free(decoded);
                     } else {
                         try self.emitComputedHit(main_tok, "@field", "computed @field name is forbidden without allow entry");
                     }
                 }
 
-                for (params) |p| try self.visitNode(p, false);
+                try self.visitChildren(node, false);
             },
-            .field_access => {
-                try self.visitNode(tree.nodeData(node).node_and_token[0], false);
+            else => {
+                try self.visitChildren(node, false);
             },
-            .call_one, .call_one_comma, .call, .call_comma => {
-                var cbuf: [1]Ast.Node.Index = undefined;
-                const call = tree.fullCall(&cbuf, node).?;
-                try self.visitNode(call.ast.fn_expr, false);
-                for (call.ast.params) |arg| try self.visitNode(arg, false);
-            },
-            .array_access, .@"catch" => {
-                const pair = tree.nodeData(node).node_and_node;
-                try self.visitNode(pair[0], false);
-                try self.visitNode(pair[1], false);
-            },
-            .if_simple, .@"if" => {
-                const full_if = tree.fullIf(node).?;
-                try self.visitNode(full_if.ast.cond_expr, false);
-                try self.visitNode(full_if.ast.then_expr, false);
-                try self.visitOpt(full_if.ast.else_expr, false);
-            },
-            .while_simple, .while_cont, .@"while" => {
-                const w = tree.fullWhile(node).?;
-                try self.visitNode(w.ast.cond_expr, false);
-                try self.visitOpt(w.ast.cont_expr, false);
-                try self.visitNode(w.ast.then_expr, false);
-                try self.visitOpt(w.ast.else_expr, false);
-            },
-            .for_simple, .@"for" => {
-                const f = tree.fullFor(node).?;
-                for (f.ast.inputs) |inp| try self.visitNode(inp, false);
-                try self.visitNode(f.ast.then_expr, false);
-                try self.visitOpt(f.ast.else_expr, false);
-            },
-            .for_range => {
-                const pair = tree.nodeData(node).node_and_opt_node;
-                try self.visitNode(pair[0], false);
-                try self.visitOpt(pair[1], false);
-            },
-            .@"switch", .switch_comma => {
-                const sw = tree.fullSwitch(node).?;
-                try self.visitNode(sw.ast.condition, false);
-                for (sw.ast.cases) |c| try self.visitNode(c, false);
-            },
-            .switch_case_one, .switch_case_inline_one, .switch_case, .switch_case_inline => {
-                const sc = tree.fullSwitchCase(node).?;
-                for (sc.ast.values) |v| try self.visitNode(v, false);
-                try self.visitNode(sc.ast.target_expr, false);
-            },
-            .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => {
-                var sbuf: [2]Ast.Node.Index = undefined;
-                const si = tree.fullStructInit(&sbuf, node).?;
-                try self.visitOpt(si.ast.type_expr, false);
-                for (si.ast.fields) |f| try self.visitNode(f, false);
-            },
-            .array_init_one, .array_init_one_comma, .array_init_dot_two, .array_init_dot_two_comma, .array_init_dot, .array_init_dot_comma, .array_init, .array_init_comma => {
-                var abuf: [2]Ast.Node.Index = undefined;
-                const ai = tree.fullArrayInit(&abuf, node).?;
-                try self.visitOpt(ai.ast.type_expr, false);
-                for (ai.ast.elements) |e| try self.visitNode(e, false);
-            },
-            .slice_open, .slice, .slice_sentinel => {
-                const sl = tree.fullSlice(node).?;
-                try self.visitNode(sl.ast.sliced, false);
-                try self.visitNode(sl.ast.start, false);
-                try self.visitOpt(sl.ast.end, false);
-                try self.visitOpt(sl.ast.sentinel, false);
-            },
-            .array_type, .array_type_sentinel => {
-                const at = tree.fullArrayType(node).?;
-                try self.visitNode(at.ast.elem_count, false);
-                try self.visitOpt(at.ast.sentinel, false);
-                try self.visitNode(at.ast.elem_type, false);
-            },
-            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
-                const pt = tree.fullPtrType(node).?;
-                try self.visitOpt(pt.ast.align_node, false);
-                try self.visitOpt(pt.ast.addrspace_node, false);
-                try self.visitOpt(pt.ast.sentinel, false);
-                try self.visitOpt(pt.ast.bit_range_start, false);
-                try self.visitOpt(pt.ast.bit_range_end, false);
-                try self.visitNode(pt.ast.child_type, false);
-            },
-            .assign_destructure => {
-                const ad = tree.assignDestructure(node);
-                for (ad.ast.variables) |v| try self.visitNode(v, false);
-                try self.visitNode(ad.ast.value_expr, false);
-            },
-            .asm_simple, .@"asm" => {
-                const a = tree.fullAsm(node).?;
-                try self.visitNode(a.ast.template, false);
-                for (a.ast.items) |it| try self.visitNode(it, false);
-                try self.visitOpt(a.ast.clobbers, false);
-            },
-            .asm_output => {
-                try self.visitOpt(tree.nodeData(node).opt_node_and_token[0], false);
-            },
-            .asm_input => {
-                try self.visitNode(tree.nodeData(node).node_and_token[0], false);
-            },
-            // Unary `.node` children
-            .@"errdefer",
-            .@"defer",
-            .bool_not,
-            .negation,
-            .bit_not,
-            .negation_wrap,
-            .address_of,
-            .@"try",
-            .optional_type,
-            .deref,
-            .@"suspend",
-            .@"resume",
-            .@"comptime",
-            .@"nosuspend",
-            => {
-                try self.visitNode(tree.nodeData(node).node, false);
-            },
-            .@"return" => {
-                try self.visitOpt(tree.nodeData(node).opt_node, false);
-            },
-            .@"break" => {
-                try self.visitOpt(tree.nodeData(node).opt_token_and_opt_node[1], false);
-            },
-            .@"continue" => {
-                try self.visitOpt(tree.nodeData(node).opt_token_and_opt_node[1], false);
-            },
-            .grouped_expression, .unwrap_optional => {
-                try self.visitNode(tree.nodeData(node).node_and_token[0], false);
-            },
-            .anyframe_type => {
-                try self.visitNode(tree.nodeData(node).token_and_node[1], false);
-            },
-            // Binary `.node_and_node` children
-            .equal_equal,
-            .bang_equal,
-            .less_than,
-            .greater_than,
-            .less_or_equal,
-            .greater_or_equal,
-            .assign_mul,
-            .assign_div,
-            .assign_mod,
-            .assign_add,
-            .assign_sub,
-            .assign_shl,
-            .assign_shl_sat,
-            .assign_shr,
-            .assign_bit_and,
-            .assign_bit_xor,
-            .assign_bit_or,
-            .assign_mul_wrap,
-            .assign_add_wrap,
-            .assign_sub_wrap,
-            .assign_mul_sat,
-            .assign_add_sat,
-            .assign_sub_sat,
-            .assign,
-            .merge_error_sets,
-            .mul,
-            .div,
-            .mod,
-            .mul_wrap,
-            .mul_sat,
-            .add,
-            .sub,
-            .array_cat,
-            .add_wrap,
-            .sub_wrap,
-            .add_sat,
-            .sub_sat,
-            .shl,
-            .shl_sat,
-            .shr,
-            .bit_and,
-            .bit_xor,
-            .bit_or,
-            .@"orelse",
-            .bool_and,
-            .bool_or,
-            .switch_range,
-            .error_union,
-            => {
-                const pair = tree.nodeData(node).node_and_node;
-                try self.visitNode(pair[0], false);
-                try self.visitNode(pair[1], false);
-            },
-            // Leaf nodes with no child AST expressions
-            .identifier,
-            .error_value,
-            .enum_literal,
-            .anyframe_literal,
-            .char_literal,
-            .number_literal,
-            .unreachable_literal,
-            .string_literal,
-            .multiline_string_literal,
-            .error_set_decl,
-            => {},
         }
     }
 
-    fn visitFnProtoChildren(self: *Walker, fp: Ast.full.FnProto) anyerror!void {
-        for (fp.ast.params) |p| try self.visitNode(p, false);
-        try self.visitOpt(fp.ast.align_expr, false);
-        try self.visitOpt(fp.ast.addrspace_expr, false);
-        try self.visitOpt(fp.ast.section_expr, false);
-        try self.visitOpt(fp.ast.callconv_expr, false);
-        try self.visitOpt(fp.ast.return_type, false);
+    fn evalNameRules(self: *Walker) !void {
+        if (!self.has_name_rule) return;
+        var tokens = try ast.collectNameTokens(self.scratch, self.tree);
+        defer tokens.deinit(self.scratch);
+
+        for (tokens.items) |nt| {
+            const tok_idx: usize = @intCast(nt.tok);
+            const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+            const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                self.decl_names.items[self.tok_decl_id[tok_idx]]
+            else
+                "";
+
+            for (self.rows, 0..) |row, ri| {
+                if (!self.rowActiveHere(ri, in_test)) continue;
+                switch (row.rule) {
+                    .names_only_in_owners => |matchers| {
+                        if (matchersMatch(matchers, nt.name)) {
+                            const msg = try std.fmt.allocPrint(self.allocator, "forbidden name '{s}' outside owner", .{nt.name});
+                            defer self.allocator.free(msg);
+                            try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
+                        }
+                    },
+                    .no_builtin => {},
+                }
+            }
+        }
     }
 };
 
@@ -742,7 +586,7 @@ pub fn checkBytes(
 ) !void {
     report.files_checked += 1;
 
-    // 1. ZC-BYTES: size, NUL byte, valid UTF-8
+    // 1. ZC-BYTES: size, NUL byte, valid UTF-8.
     if (bytes.len > walk.MAX_FILE_BYTES) {
         try report.addFinding(allocator, rel_path, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
         return;
@@ -794,7 +638,6 @@ pub fn checkBytes(
             had_token_err = true;
         } else if (ttag == .string_literal) {
             const raw = tree.tokenSlice(ti);
-            // Fast path: only string literals containing `\` can have invalid escapes.
             if (std.mem.indexOfScalar(u8, raw, '\\') != null) {
                 _ = std.zig.string_literal.parseAlloc(scratch, raw) catch |err| switch (err) {
                     error.OutOfMemory => return err,
@@ -832,19 +675,21 @@ pub fn checkBytes(
     }
 
     var has_builtin_rule = false;
+    var has_name_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
+        for (row.owners) |owner| {
+            if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
+        }
         if (!pathInScope(rel_path, row.scope)) continue;
         if (!row.include_tests and is_test_file) continue;
         switch (row.rule) {
             .no_builtin => has_builtin_rule = true,
-        }
-        for (row.owners) |owner| {
-            if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
+            .names_only_in_owners => has_name_rule = true,
         }
     }
 
-    // 5. Walk AST and evaluate all active rules + ZC-COMPUTED.
+    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then `names_only_in_owners`.
     var walker: Walker = .{
         .allocator = allocator,
         .scratch = scratch,
@@ -856,9 +701,12 @@ pub fn checkBytes(
         .state = state,
         .report = report,
         .has_builtin_rule = has_builtin_rule,
+        .has_name_rule = has_name_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
 
+    try walker.initTokenTables();
     try walker.visitNode(.root, true);
+    try walker.evalNameRules();
 }

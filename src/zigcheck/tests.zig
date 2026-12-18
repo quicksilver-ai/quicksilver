@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const zc = @import("root.zig");
+const zc_test_opts = @import("zc_test_opts");
 
 const NO_ALLOW: []const zc.Allow = &.{};
 
@@ -21,6 +22,15 @@ fn expectSingleFinding(
     if (want_decl) |d| {
         try std.testing.expectEqualStrings(d, f.decl);
     }
+}
+
+fn expectCleanParse(allocator: std.mem.Allocator, src: []const u8) !void {
+    const sz = try allocator.allocSentinel(u8, src.len, 0);
+    defer allocator.free(sz);
+    @memcpy(sz, src);
+    var parsed = try std.zig.Ast.parse(allocator, sz, .{ .mode = .zig });
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), parsed.errors.len);
 }
 
 fn hasFindingId(report: *const zc.Report, want_id: []const u8) bool {
@@ -485,4 +495,511 @@ test "ZC1 test 6: no_builtin kills its fixture iff active" {
     var r_other = try zc.checkSource(a, "src/mut.zig", src, &other_rows, NO_ALLOW);
     defer r_other.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), r_other.findings.items.len);
+}
+
+// ── Test 7: `names_only_in_owners` bypass fixtures (exact line:col) + passing controls ──
+
+test "names_only_in_owners: all bypass forms caught at exact line:col with passing controls" {
+    const a = std.testing.allocator;
+    const rows = [_]zc.Row{.{
+        .id = "N-OWN",
+        .added_by = "ZC1b",
+        .scope = &.{"src/"},
+        .owners = &.{.{ .path = "src/owner.zig", .decl = "Owner.allowed" }},
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = &.{
+            .{ .exact = "prologue" },
+            .{ .exact = "destroy" },
+            .{ .prefix = "validate" },
+            .{ .suffix = "_VERSION_STR" },
+        } },
+    }};
+
+    const Case = struct {
+        src: []const u8,
+        line: u32,
+        col: u32,
+        decl: []const u8,
+    };
+
+    const cases = [_]Case{
+        // Plain identifier reference
+        .{ .src = "pub fn f(x: u32) u32 {\n    return prologue + x;\n}\n", .line = 2, .col = 12, .decl = "f" },
+        // Field access on pattern name (B5)
+        .{ .src = "pub fn f(x: anytype) void {\n    _ = x.validateFoo;\n}\n", .line = 2, .col = 11, .decl = "f" },
+        // Non-call reference (F1)
+        .{ .src = "pub fn f(Foo: type) void {\n    const d = Foo.destroy;\n    _ = d;\n}\n", .line = 2, .col = 19, .decl = "f" },
+        // Quoted identifier @"prologue"
+        .{ .src = "pub fn f() u32 {\n    return @\"prologue\";\n}\n", .line = 2, .col = 12, .decl = "f" },
+        // Quoted identifier with hex escape @"pro\x6cogue"
+        .{ .src = "pub fn f() u32 {\n    return @\"pro\\x6cogue\";\n}\n", .line = 2, .col = 12, .decl = "f" },
+        // Literal @field on call receiver (B1-B3)
+        .{ .src = "pub fn f(getA: anytype, self: anytype) void {\n    @field(getA(), \"destroy\")(self);\n}\n", .line = 2, .col = 20, .decl = "f" },
+        // Parenthesized literal @field
+        .{ .src = "pub fn f(obj: anytype) void {\n    _ = @field(obj, (\"prologue\"));\n}\n", .line = 2, .col = 22, .decl = "f" },
+        // Multiline string literal in @field
+        .{
+            .src =
+            \\pub fn f(obj: anytype) void {
+            \\    _ = @field(obj,
+            \\        \\prologue
+            \\    );
+            \\}
+            \\
+            ,
+            .line = 3,
+            .col = 9,
+            .decl = "f",
+        },
+        // @import("prologue")
+        .{ .src = "pub const m = @import(\"prologue\");\n", .line = 1, .col = 23, .decl = "m" },
+        // @hasDecl(T, "prologue")
+        .{ .src = "pub fn f(T: type) bool {\n    return @hasDecl(T, \"prologue\");\n}\n", .line = 2, .col = 24, .decl = "f" },
+        // @hasField(T, "prologue")
+        .{ .src = "pub fn f(T: type) bool {\n    return @hasField(T, \"prologue\");\n}\n", .line = 2, .col = 25, .decl = "f" },
+        // @export(&fn, .{ .name = "prologue" })
+        .{ .src = "fn h() callconv(.c) void {}\ncomptime {\n    @export(&h, .{ .name = \"prologue\" });\n}\n", .line = 3, .col = 28, .decl = "" },
+        // @export with quoted field name .@"name"
+        .{ .src = "fn h() callconv(.c) void {}\ncomptime {\n    @export(&h, .{ .@\"name\" = \"prologue\" });\n}\n", .line = 3, .col = 31, .decl = "" },
+        // @export with typed struct init and comptime wrapper
+        .{ .src = "fn h() callconv(.c) void {}\ncomptime {\n    @export(&h, comptime Opts{ .name = comptime \"prologue\" });\n}\n", .line = 3, .col = 49, .decl = "" },
+        // @import with comptime wrapper
+        .{ .src = "pub const m = @import(comptime \"prologue\");\n", .line = 1, .col = 32, .decl = "m" },
+        // @extern with .name = "FOO_VERSION_STR" (suffix matcher)
+        .{ .src = "pub fn f() *const u32 {\n    return @extern(*const u32, .{ .name = \"FOO_VERSION_STR\" });\n}\n", .line = 2, .col = 43, .decl = "f" },
+        // Struct-init field
+        .{ .src = "pub fn f() void {\n    const s = .{ .prologue = 1 };\n    _ = s;\n}\n", .line = 2, .col = 19, .decl = "f" },
+        // Container field
+        .{ .src = "pub const S = struct {\n    prologue: u32,\n};\n", .line = 2, .col = 5, .decl = "S" },
+        // Error-set member
+        .{ .src = "pub const E = error{\n    prologue,\n};\n", .line = 2, .col = 5, .decl = "E" },
+        // Function parameter
+        .{ .src = "pub fn f(prologue: u32) void {\n    _ = 1;\n}\n", .line = 1, .col = 10, .decl = "f" },
+        // Capture |prologue|
+        .{ .src = "pub fn f(opt: ?u32) void {\n    if (opt) |prologue| _ = 1;\n}\n", .line = 2, .col = 15, .decl = "f" },
+        // Labeled block
+        .{ .src = "pub fn f() u32 {\n    return prologue: {\n        break :prologue 1;\n    };\n}\n", .line = 2, .col = 12, .decl = "f" },
+        // Enum literal
+        .{ .src = "pub fn f() void {\n    const e = .prologue;\n    _ = e;\n}\n", .line = 2, .col = 16, .decl = "f" },
+        // Suffix matcher on plain identifier
+        .{ .src = "pub const PKG_VERSION_STR = \"0.1.0\";\n", .line = 1, .col = 11, .decl = "PKG_VERSION_STR" },
+    };
+
+    const owner_src = "pub const Owner = struct {\n    pub fn allowed(x: anytype) void {\n        _ = x.prologue;\n        _ = @field(x, \"destroy\");\n    }\n};\n";
+
+    for (cases) |c| {
+        // Every fixture must parse cleanly with zero syntax errors.
+        try expectCleanParse(a, c.src);
+
+        // Multi-file check: owner decl present in src/owner.zig, violation in src/bad.zig.
+        var state = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer state.deinit(a);
+        var report: zc.Report = .{};
+        defer report.deinit(a);
+
+        try zc.rules.checkBytes(a, "src/owner.zig", owner_src, &rows, NO_ALLOW, &state, &report);
+        try zc.rules.checkBytes(a, "src/bad.zig", c.src, &rows, NO_ALLOW, &state, &report);
+        try state.finalize(a, &rows, NO_ALLOW, &report);
+
+        // Labeled block has 2 occurrences of `prologue` (`prologue:` and `break :prologue`),
+        // all other fixtures have exactly 1.
+        try std.testing.expect(report.findings.items.len >= 1);
+        const f = report.findings.items[0];
+        try std.testing.expectEqualStrings("N-OWN", f.row_id);
+        try std.testing.expectEqual(c.line, f.line);
+        try std.testing.expectEqual(c.col, f.col);
+        try std.testing.expectEqualStrings(c.decl, f.decl);
+    }
+
+    // Passing controls: comments, doc comments, plain strings, inside owner decl, inside test block.
+    {
+        const clean =
+            \\//! prologue destroy validateFoo PKG_VERSION_STR
+            \\// prologue destroy validateFoo PKG_VERSION_STR
+            \\pub const Owner = struct {
+            \\    pub fn allowed(x: anytype) void {
+            \\        _ = x.prologue;
+            \\        _ = @field(x, "validateBar");
+            \\    }
+            \\};
+            \\pub const msg = "prologue";
+            \\pub const ml =
+            \\    \\destroy
+            \\;
+            \\test "in test skipped" {
+            \\    const prologue = 1;
+            \\    _ = prologue;
+            \\}
+            \\
+        ;
+        var r = try zc.checkSource(a, "src/owner.zig", clean, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // Violation AFTER a test block is still caught when `include_tests = false`.
+    {
+        const after_test =
+            \\pub const Owner = struct { pub fn allowed() void {} };
+            \\test "ok inside test" {
+            \\    const prologue = 1;
+            \\    _ = prologue;
+            \\}
+            \\pub fn leaked() u32 {
+            \\    return prologue;
+            \\}
+            \\
+        ;
+        var r = try zc.checkSource(a, "src/owner.zig", after_test, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "N-OWN", 7, 12, "leaked");
+    }
+
+    // `include_tests = true` DOES catch inside a test block.
+    {
+        const inc_rows = [_]zc.Row{.{
+            .id = "N-INC-TEST",
+            .added_by = "ZC1b",
+            .scope = &.{"src/"},
+            .include_tests = true,
+            .rule = .{ .names_only_in_owners = &.{.{ .exact = "prologue" }} },
+        }};
+        const in_test = "test \"caught\" {\n    _ = prologue;\n}\n";
+        var r = try zc.checkSource(a, "src/t.zig", in_test, &inc_rows, NO_ALLOW);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "N-INC-TEST", 2, 9, "test:caught");
+    }
+
+    // Owner with `.decl` located OUTSIDE `row.scope` still marks owner_seen (no false ZC-SCOPE).
+    {
+        const ext_owner_rows = [_]zc.Row{.{
+            .id = "N-EXT-OWNER",
+            .added_by = "ZC1b",
+            .scope = &.{"src/"},
+            .owners = &.{.{ .path = "packages/own.zig", .decl = "Own.fn1" }},
+            .rule = .{ .names_only_in_owners = &.{.{ .exact = "prologue" }} },
+        }};
+        var state = try zc.rules.RunState.init(a, &ext_owner_rows, NO_ALLOW);
+        defer state.deinit(a);
+        var report: zc.Report = .{};
+        defer report.deinit(a);
+        try zc.rules.checkBytes(a, "packages/own.zig", "pub const Own = struct { pub fn fn1() void { _ = prologue; } };\n", &ext_owner_rows, NO_ALLOW, &state, &report);
+        try zc.rules.checkBytes(a, "src/user.zig", "pub fn ok() void {}\n", &ext_owner_rows, NO_ALLOW, &state, &report);
+        try state.finalize(a, &ext_owner_rows, NO_ALLOW, &report);
+        try std.testing.expectEqual(@as(usize, 0), report.findings.items.len);
+    }
+
+    // Allowlist exact count = 1, stale (0 -> ZC-STALE), exceeded (2 -> reports 2nd in source-token order
+    // even when 1st hit is `@field` and 2nd hit is `.identifier`).
+    {
+        const allow_rows = [_]zc.Row{.{
+            .id = "N-ALLOW",
+            .added_by = "ZC1b",
+            .scope = &.{"src/"},
+            .allow = &.{.{
+                .site = .{ .path = "src/c.zig", .decl = "use" },
+                .name = "prologue",
+                .count = 1,
+                .reason = "test allow",
+                .remover = "PR X",
+            }},
+            .rule = .{ .names_only_in_owners = &.{.{ .exact = "prologue" }} },
+        }};
+        var r_exact = try zc.checkSource(a, "src/c.zig", "pub fn use(x: anytype) void {\n    _ = @field(x, \"prologue\");\n}\n", &allow_rows, NO_ALLOW);
+        defer r_exact.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_exact.findings.items.len);
+
+        var r_stale = try zc.checkSource(a, "src/c.zig", "pub fn use() void {}\n", &allow_rows, NO_ALLOW);
+        defer r_stale.deinit(a);
+        try std.testing.expect(hasFindingId(&r_stale, "ZC-STALE"));
+
+        const two_hits =
+            \\pub fn use(x: anytype) void {
+            \\    _ = @field(x, "prologue");
+            \\    _ = x.prologue;
+            \\}
+            \\
+        ;
+        var r_over = try zc.checkSource(a, "src/c.zig", two_hits, &allow_rows, NO_ALLOW);
+        defer r_over.deinit(a);
+        try expectSingleFinding(&r_over, "N-ALLOW", 3, 11, "use");
+    }
+}
+
+// ── Test 8: Template property test over `names_only_in_owners` ──
+
+test "names_only_in_owners: template property test across wrappers, receivers, positions, and aliases" {
+    const a = std.testing.allocator;
+    const rows = [_]zc.Row{.{
+        .id = "PROP-NAME",
+        .added_by = "ZC1b",
+        .scope = &.{"src/"},
+        .rule = .{ .names_only_in_owners = &.{.{ .exact = "forbiddenOp" }} },
+    }};
+
+    const operand_wrappers = [_][]const u8{
+        "({s})",
+        "{s}.*",
+        "{s}.?",
+        "&{s}",
+        "comptime {s}",
+        "nosuspend {s}",
+        "@as(usize, {s})",
+        "@intCast({s})",
+        "@truncate({s})",
+        "@bitCast({s})",
+        "@ptrCast({s})",
+        "@alignCast({s})",
+        "@constCast({s})",
+        "@volatileCast({s})",
+        "@floatCast({s})",
+        "@intFromEnum({s})",
+        "@enumFromInt({s})",
+        "@intFromPtr({s})",
+        "@ptrFromInt({s})",
+        "@errorCast({s})",
+        "@floatFromInt({s})",
+        "@intFromFloat({s})",
+        "@intFromBool({s})",
+        "blk: {{ break :blk {s}; }}",
+        "if (cond) {s} else other",
+        "if (cond) other else {s}",
+        "switch (tag) {{ 0 => {s}, else => other }}",
+        "switch (tag) {{ 0 => other, else => {s} }}",
+        "opt orelse {s}",
+        "err_val catch {s}",
+        ".{{{s}}}",
+        "@call(.auto, {s}, .{{}})",
+    };
+
+    const receiver_wrappers = [_][]const u8{
+        "getR().{s}",
+        "arr[0].{s}",
+        "(if (cond) r1 else r2).{s}",
+        "(opt orelse r1).{s}",
+        "(try getErrR()).{s}",
+        "@This().{s}",
+        "@field(getR(), \"{s}\")",
+        "@field(arr[0], \"{s}\")",
+        "@field(if (cond) r1 else r2, \"{s}\")",
+        "@field(@This(), \"{s}\")",
+        "(if (cond) r1.{s} else r2.{s})(arg)",
+        ".{s}(arg)",
+    };
+
+    const position_templates = [_][]const u8{
+        "pub fn t() !void {{ const v = {s}; _ = v; }}\n",
+        "pub fn t() !void {{ var v = {s}; _ = v; }}\n",
+        "pub fn t() !void {{ var v: usize = 0; v = {s}; _ = v; }}\n",
+        "pub fn t() !void {{ sink({s}); }}\n",
+        "pub fn t() !void {{ const s = .{{ .f = {s} }}; _ = s; }}\n",
+        "pub fn t() !void {{ const arr2 = .{{{s}}}; _ = arr2; }}\n",
+        "pub fn t() !void {{ _ = {s}; }}\n",
+        "pub fn t() !void {{ defer _ = {s}; }}\n",
+        "pub fn t() !void {{ errdefer _ = {s}; }}\n",
+        "pub fn t() !void {{ switch ({s}) {{ else => {{}} }} }}\n",
+        "pub fn t() !void {{ _ = outer: {{ break :outer {s}; }}; }}\n",
+        "pub fn t() !void {{ @call(.auto, sink, .{{{s}}}); }}\n",
+        // Alias contexts: local alias, capture, destructure
+        "pub fn t() !void {{ const a = {s}; sink(a); }}\n",
+        "pub fn t() !void {{ if ({s}) |a| sink(a); }}\n",
+        "pub fn t() !void {{ const a, const b = .{{ {s}, 0 }}; sink(a); _ = b; }}\n",
+    };
+
+    // 1. Every operand wrapper placed in a valid statement parses cleanly and is caught.
+    inline for (operand_wrappers) |wrap| {
+        const expr = try std.fmt.allocPrint(a, wrap, .{"forbiddenOp"});
+        defer a.free(expr);
+        const src = try std.fmt.allocPrint(a, "pub fn t() !void {{ _ = {s}; }}\n", .{expr});
+        defer a.free(src);
+
+        try expectCleanParse(a, src);
+
+        var r = try zc.checkSource(a, "src/prop.zig", src, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expect(r.findings.items.len >= 1);
+        try std.testing.expectEqualStrings("PROP-NAME", r.findings.items[0].row_id);
+    }
+
+    // 2. Every receiver wrapper parses cleanly and is caught.
+    inline for (receiver_wrappers) |rwrap| {
+        const expr = if (comptime std.mem.count(u8, rwrap, "{s}") == 2)
+            try std.fmt.allocPrint(a, rwrap, .{ "forbiddenOp", "forbiddenOp" })
+        else
+            try std.fmt.allocPrint(a, rwrap, .{"forbiddenOp"});
+        defer a.free(expr);
+        const src = try std.fmt.allocPrint(a, "pub fn t() !void {{ _ = {s}; }}\n", .{expr});
+        defer a.free(src);
+
+        try expectCleanParse(a, src);
+
+        var r = try zc.checkSource(a, "src/prop.zig", src, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expect(r.findings.items.len >= 1);
+        try std.testing.expectEqualStrings("PROP-NAME", r.findings.items[0].row_id);
+    }
+
+    // 3. Every position + alias template parses cleanly and is caught (both plain and `@field`).
+    inline for (position_templates) |ptmpl| {
+        for ([_][]const u8{ "forbiddenOp", "@field(obj, \"forbiddenOp\")" }) |expr| {
+            const src = try std.fmt.allocPrint(a, ptmpl, .{expr});
+            defer a.free(src);
+
+            try expectCleanParse(a, src);
+
+            var r = try zc.checkSource(a, "src/prop.zig", src, &rows, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expect(r.findings.items.len >= 1);
+            try std.testing.expectEqualStrings("PROP-NAME", r.findings.items[0].row_id);
+        }
+    }
+
+    // 4. Positive property: passing form wrapped in grouping still passes with 0 findings.
+    {
+        const clean_src = "pub fn t() void { _ = ((allowedOp)); }\n";
+        var r = try zc.checkSource(a, "src/prop.zig", clean_src, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+}
+
+// ── Test 9: `ast.children` reachability over every `.zig` file in the repo and Zig `lib/std` ──
+
+fn verifyTreeReachability(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_path: []const u8,
+    extra_skip_root_dir: ?[]const u8,
+    min_files: usize,
+    allow_parse_errors: bool,
+) !struct { files: usize, nodes: usize, zombies: usize } {
+    var report: zc.Report = .{};
+    defer report.deinit(allocator);
+    var files = try zc.walk.collectZigFiles(
+        allocator,
+        io,
+        root_path,
+        .{ .extra_skip_root_dir = extra_skip_root_dir },
+        &report,
+    );
+    defer {
+        for (files.items) |*f| f.deinit(allocator);
+        files.deinit(allocator);
+    }
+
+    if (!allow_parse_errors) {
+        try std.testing.expectEqual(@as(usize, 0), report.findings.items.len);
+    }
+
+    var checked: usize = 0;
+    var total_nodes: usize = 0;
+    var total_zombies: usize = 0;
+    for (files.items) |wf| {
+        const bytes = wf.bytes;
+        const source_z = try allocator.allocSentinel(u8, bytes.len, 0);
+        defer allocator.free(source_z);
+        @memcpy(source_z, bytes);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var tree = try std.zig.Ast.parse(aa, source_z, .{ .mode = .zig });
+        if (tree.errors.len > 0) {
+            if (!allow_parse_errors) return error.UnexpectedParseError;
+            continue;
+        }
+
+        const reach = try zc.ast.checkReachability(aa, &tree);
+        if (reach.duplicate_node != null or reach.unreached_node != null) {
+            std.debug.print(
+                "reachability failure in {s}: total={d} reached={d} dup={any} unreached={any}\n",
+                .{ wf.rel_path, reach.total_nodes, reach.reached_nodes, reach.duplicate_node, reach.unreached_node },
+            );
+            return error.ReachabilityFailed;
+        }
+        try std.testing.expectEqual(reach.total_nodes, reach.reached_nodes + reach.zombie_nodes);
+        checked += 1;
+        total_nodes += reach.total_nodes;
+        total_zombies += reach.zombie_nodes;
+    }
+
+    try std.testing.expect(checked >= min_files);
+    return .{ .files = checked, .nodes = total_nodes, .zombies = total_zombies };
+}
+
+test "ast.children reachability: every node in every repo .zig file and Zig lib/std visited once" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const repo_root = zc_test_opts.repo_root orelse return error.MissingRepoRootOption;
+    const repo = try verifyTreeReachability(a, io, repo_root, zc_test_opts.skip_root_dir, 50, false);
+    try std.testing.expect(repo.files >= 50 and repo.nodes > 10_000);
+
+    const std_dir = zc_test_opts.zig_std_dir orelse return error.MissingZigStdDirOption;
+    const std_res = try verifyTreeReachability(a, io, std_dir, null, 100, true);
+    try std.testing.expect(std_res.files >= 100 and std_res.nodes > 100_000);
+}
+
+// ── Test 10: Live table rows `FUS-1` and `VER-1` kill their target mutations ──
+
+test "live rows FUS-1 and VER-1: kill unauthorized KernelNode traversal and version constant bypasses" {
+    const a = std.testing.allocator;
+
+    // Locate live FUS-1 and VER-1 rows from table.rows.
+    var fus_row: ?zc.Row = null;
+    var ver_row: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "FUS-1")) fus_row = row;
+        if (std.mem.eql(u8, row.id, "VER-1")) ver_row = row;
+    }
+    const fus = fus_row orelse return error.MissingFusRow;
+    const ver = ver_row orelse return error.MissingVerRow;
+
+    // FUS-1: unauthorized `.prologue`, `@field(n, "epilogue")`, and `.slots` in codegen.zig fail.
+    {
+        const fus_rows = [_]zc.Row{fus};
+        var state = try zc.rules.RunState.init(a, &fus_rows, NO_ALLOW);
+        defer state.deinit(a);
+        var report: zc.Report = .{};
+        defer report.deinit(a);
+
+        try zc.rules.checkBytes(a, "packages/groups/fusion/src/tree.zig", "pub const T = struct { prologue: u32 };\n", &fus_rows, NO_ALLOW, &state, &report);
+        try zc.rules.checkBytes(a, "packages/groups/fusion/src/graphs.zig", "pub const G = struct { epilogue: u32 };\n", &fus_rows, NO_ALLOW, &state, &report);
+        try zc.rules.checkBytes(
+            a,
+            "packages/groups/fusion/src/codegen.zig",
+            "pub fn walkBad(n: anytype) void {\n    _ = n.prologue;\n    _ = @field(n, \"epilogue\");\n    _ = n.slots;\n}\n",
+            &fus_rows,
+            NO_ALLOW,
+            &state,
+            &report,
+        );
+        try state.finalize(a, &fus_rows, NO_ALLOW, &report);
+        try std.testing.expectEqual(@as(usize, 3), report.findings.items.len);
+        try std.testing.expectEqualStrings("FUS-1", report.findings.items[0].row_id);
+        try std.testing.expectEqual(@as(u32, 2), report.findings.items[0].line);
+        try std.testing.expectEqual(@as(u32, 3), report.findings.items[1].line);
+        try std.testing.expectEqual(@as(u32, 4), report.findings.items[2].line);
+    }
+
+    // VER-1: replacing `version.VERSION` with a literal triggers ZC-STALE; re-adding `const VERSION`
+    // or adding `*_VERSION_STRING` outside owners triggers VER-1.
+    {
+        const ver_rows = [_]zc.Row{ver};
+        const qpk_no_ref = "pub fn main() void { _ = \"0.1.0\"; }\n";
+        var r_stale = try zc.checkSource(a, "packages/quickpack/src/main.zig", qpk_no_ref, &ver_rows, NO_ALLOW);
+        defer r_stale.deinit(a);
+        try std.testing.expect(hasFindingId(&r_stale, "ZC-STALE"));
+
+        const qpk_redecl = "const VERSION = \"0.1.0\";\npub fn main() void { _ = VERSION; }\n";
+        var r_redecl = try zc.checkSource(a, "packages/quickpack/src/main.zig", qpk_redecl, &ver_rows, NO_ALLOW);
+        defer r_redecl.deinit(a);
+        try std.testing.expect(hasFindingId(&r_redecl, "VER-1"));
+
+        const other_pkg = "pub const ENGINE_VERSION_STRING = \"0.2.0\";\n";
+        var r_other_pkg = try zc.checkSource(a, "packages/quickengine/src/root.zig", other_pkg, &ver_rows, NO_ALLOW);
+        defer r_other_pkg.deinit(a);
+        try std.testing.expect(hasFindingId(&r_other_pkg, "VER-1"));
+    }
 }

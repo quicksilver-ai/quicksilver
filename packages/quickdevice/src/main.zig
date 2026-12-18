@@ -14,7 +14,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const qd = @import("quickdevice");
 
-const VERSION = @import("version.zig").VERSION;
+const version = @import("version.zig");
 
 const USAGE =
     \\quickdevice — Hardware capability probe, profile declaration & recipe matcher for Quicksilver
@@ -541,7 +541,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
-        std.debug.print("quickdevice {s} (Quicksilver hardware capability profile & matcher)\n", .{VERSION});
+        std.debug.print("quickdevice {s} (Quicksilver hardware capability profile & matcher)\n", .{version.VERSION});
         return;
     }
     if (std.mem.eql(u8, cmd, "probe")) {
