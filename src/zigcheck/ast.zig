@@ -70,6 +70,59 @@ pub fn unwrapNameExpr(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
     }
 }
 
+/// Returns the header argument node (`arg`) of a container/tagged-union declaration, or `null`.
+/// Used by `Walker` so container member scoping never bypasses `ast.children`.
+pub fn containerArg(tree: *const Ast, node: Ast.Node.Index) ?Ast.Node.Index {
+    var cbuf: [2]Ast.Node.Index = undefined;
+    const cd = tree.fullContainerDecl(&cbuf, node) orelse return null;
+    return cd.ast.arg.unwrap();
+}
+
+pub const WalkFrame = struct {
+    node: Ast.Node.Index,
+    exiting: bool,
+};
+
+/// Single iterative pre/post-order AST walker over `children`, shared by `Walker`,
+/// `collectNameTokens`, and `checkReachability`. Uses an explicit heap stack so deeply nested
+/// ASTs never overflow the call stack.
+///
+/// `Hooks` must define `enter(ctx, node) !bool` (return `true` to descend into `children`,
+/// `false` to skip the subtree and its `exit` hook) and may optionally define `exit(ctx, node) !void`.
+pub fn walk(
+    allocator: std.mem.Allocator,
+    tree: *const Ast,
+    ctx: anytype,
+    comptime Hooks: type,
+) !void {
+    const has_exit = @hasDecl(Hooks, "exit");
+    var stack: std.ArrayListUnmanaged(WalkFrame) = .empty;
+    defer stack.deinit(allocator);
+    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    defer child_buf.deinit(allocator);
+
+    try stack.append(allocator, .{ .node = .root, .exiting = false });
+    while (stack.pop()) |frame| {
+        if (frame.exiting) {
+            if (comptime has_exit) {
+                try Hooks.exit(ctx, frame.node);
+            }
+            continue;
+        }
+        const descend = try Hooks.enter(ctx, frame.node);
+        if (!descend) continue;
+        if (comptime has_exit) {
+            try stack.append(allocator, .{ .node = frame.node, .exiting = true });
+        }
+        const kids = try children(tree, frame.node, &child_buf, allocator);
+        var i: usize = kids.len;
+        while (i > 0) {
+            i -= 1;
+            try stack.append(allocator, .{ .node = kids[i], .exiting = false });
+        }
+    }
+}
+
 fn appendOpt(out: *std.ArrayListUnmanaged(Ast.Node.Index), allocator: std.mem.Allocator, opt: Ast.Node.OptionalIndex) !void {
     if (opt.unwrap()) |n| try out.append(allocator, n);
 }
@@ -405,46 +458,43 @@ pub fn collectNameTokens(allocator: std.mem.Allocator, tree: *const Ast) !std.Ar
         }
     }
 
-    // 2. AST walk via `children` for string-named declaration builtins.
-    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer stack.deinit(allocator);
-    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer child_buf.deinit(allocator);
-
-    try stack.append(allocator, .root);
-    while (stack.pop()) |node| {
-        switch (tree.nodeTag(node)) {
-            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-                const bname = tree.tokenSlice(tree.nodeMainToken(node));
-                var pbuf: [2]Ast.Node.Index = undefined;
-                const params = tree.builtinCallParams(&pbuf, node) orelse &.{};
-                if ((std.mem.eql(u8, bname, "@field") or
-                    std.mem.eql(u8, bname, "@hasDecl") or
-                    std.mem.eql(u8, bname, "@hasField")) and params.len == 2)
-                {
-                    const arg = unwrapNameExpr(tree, params[1]);
-                    if (try decodeStringNode(allocator, tree, arg)) |decoded| {
-                        try out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(arg) });
+    // 2. Iterative AST walk via `walk` for string-named declaration builtins.
+    const CollectCtx = struct {
+        allocator: std.mem.Allocator,
+        tree: *const Ast,
+        out: *std.ArrayListUnmanaged(NameToken),
+    };
+    const CollectHooks = struct {
+        fn enter(ctx: *CollectCtx, node: Ast.Node.Index) !bool {
+            switch (ctx.tree.nodeTag(node)) {
+                .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                    const bname = ctx.tree.tokenSlice(ctx.tree.nodeMainToken(node));
+                    var pbuf: [2]Ast.Node.Index = undefined;
+                    const params = ctx.tree.builtinCallParams(&pbuf, node) orelse &.{};
+                    if ((std.mem.eql(u8, bname, "@field") or
+                        std.mem.eql(u8, bname, "@hasDecl") or
+                        std.mem.eql(u8, bname, "@hasField")) and params.len == 2)
+                    {
+                        const arg = unwrapNameExpr(ctx.tree, params[1]);
+                        if (try decodeStringNode(ctx.allocator, ctx.tree, arg)) |decoded| {
+                            try ctx.out.append(ctx.allocator, .{ .name = decoded, .tok = ctx.tree.nodeMainToken(arg) });
+                        }
+                    } else if (std.mem.eql(u8, bname, "@import") and params.len == 1) {
+                        const arg = unwrapNameExpr(ctx.tree, params[0]);
+                        if (try decodeStringNode(ctx.allocator, ctx.tree, arg)) |decoded| {
+                            try ctx.out.append(ctx.allocator, .{ .name = decoded, .tok = ctx.tree.nodeMainToken(arg) });
+                        }
+                    } else if ((std.mem.eql(u8, bname, "@export") or std.mem.eql(u8, bname, "@extern")) and params.len == 2) {
+                        try collectExportExternName(ctx.allocator, ctx.tree, params[1], ctx.out);
                     }
-                } else if (std.mem.eql(u8, bname, "@import") and params.len == 1) {
-                    const arg = unwrapNameExpr(tree, params[0]);
-                    if (try decodeStringNode(allocator, tree, arg)) |decoded| {
-                        try out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(arg) });
-                    }
-                } else if ((std.mem.eql(u8, bname, "@export") or std.mem.eql(u8, bname, "@extern")) and params.len == 2) {
-                    try collectExportExternName(allocator, tree, params[1], &out);
-                }
-            },
-            else => {},
+                },
+                else => {},
+            }
+            return true;
         }
-
-        const kids = try children(tree, node, &child_buf, allocator);
-        var i: usize = kids.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(allocator, kids[i]);
-        }
-    }
+    };
+    var cctx: CollectCtx = .{ .allocator = allocator, .tree = tree, .out = &out };
+    try walk(allocator, tree, &cctx, CollectHooks);
 
     std.mem.sort(NameToken, out.items, {}, struct {
         fn lessThan(_: void, a: NameToken, b: NameToken) bool {
@@ -463,8 +513,18 @@ pub const ReachabilityResult = struct {
     unreached_node: ?Ast.Node.Index = null,
 };
 
-/// Verifies that walking `tree` from `.root` via `children` visits every AST node
-/// in `0..tree.nodes.len` exactly once (except parser zombie `.unreachable_literal` nodes).
+/// Returns true only for parser zombie nodes (retagged `.unreachable_literal` whose `main_token`
+/// is NOT `.keyword_unreachable`). A real `unreachable` expression in source has `main_token`
+/// tagged `.keyword_unreachable` and must be reached by `children`.
+pub fn isParserZombieNode(tree: *const Ast, node: Ast.Node.Index) bool {
+    if (tree.nodeTag(node) != .unreachable_literal) return false;
+    const tok = tree.nodeMainToken(node);
+    if (@as(usize, @intCast(tok)) >= tree.tokens.len) return true;
+    return tree.tokenTag(tok) != .keyword_unreachable;
+}
+
+/// Verifies that walking `tree` from `.root` via `walk` / `children` visits every AST node
+/// in `0..tree.nodes.len` exactly once (excluding parser zombie nodes).
 pub fn checkReachability(allocator: std.mem.Allocator, tree: *const Ast) !ReachabilityResult {
     const n = tree.nodes.len;
     var res: ReachabilityResult = .{ .total_nodes = n };
@@ -474,34 +534,31 @@ pub fn checkReachability(allocator: std.mem.Allocator, tree: *const Ast) !Reacha
     defer allocator.free(counts);
     @memset(counts, 0);
 
-    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer stack.deinit(allocator);
-    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer child_buf.deinit(allocator);
-
-    try stack.append(allocator, .root);
-    while (stack.pop()) |node| {
-        const idx = @backingInt(node);
-        if (idx >= n) continue;
-        counts[idx] += 1;
-        if (counts[idx] > 1) {
-            if (res.duplicate_node == null) res.duplicate_node = node;
-            continue;
+    const ReachCtx = struct {
+        counts: []u32,
+        res: *ReachabilityResult,
+    };
+    const ReachHooks = struct {
+        fn enter(ctx: *ReachCtx, node: Ast.Node.Index) !bool {
+            const idx = @backingInt(node);
+            if (idx >= ctx.counts.len) return false;
+            ctx.counts[idx] += 1;
+            if (ctx.counts[idx] > 1) {
+                if (ctx.res.duplicate_node == null) ctx.res.duplicate_node = node;
+                return false;
+            }
+            return true;
         }
-        const kids = try children(tree, node, &child_buf, allocator);
-        var i: usize = kids.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(allocator, kids[i]);
-        }
-    }
+    };
+    var rctx: ReachCtx = .{ .counts = counts, .res = &res };
+    try walk(allocator, tree, &rctx, ReachHooks);
 
     for (counts, 0..) |c, idx| {
         if (c == 1) {
             res.reached_nodes += 1;
         } else if (c == 0) {
             const node: Ast.Node.Index = @fromBackingInt(@intCast(idx));
-            if (tree.nodeTag(node) == .unreachable_literal) {
+            if (isParserZombieNode(tree, node)) {
                 res.zombie_nodes += 1;
             } else if (res.unreached_node == null) {
                 res.unreached_node = node;

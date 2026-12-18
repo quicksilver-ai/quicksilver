@@ -507,12 +507,12 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
         .scope = &.{"src/"},
         .owners = &.{.{ .path = "src/owner.zig", .decl = "Owner.allowed" }},
         .include_tests = false,
-        .rule = .{ .names_only_in_owners = &.{
+        .rule = .{ .names_only_in_owners = .{ .names = &.{
             .{ .exact = "prologue" },
             .{ .exact = "destroy" },
             .{ .prefix = "validate" },
             .{ .suffix = "_VERSION_STR" },
-        } },
+        } } },
     }};
 
     const Case = struct {
@@ -520,6 +520,7 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
         line: u32,
         col: u32,
         decl: []const u8,
+        want_count: usize = 1,
     };
 
     const cases = [_]Case{
@@ -537,6 +538,8 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
         .{ .src = "pub fn f(getA: anytype, self: anytype) void {\n    @field(getA(), \"destroy\")(self);\n}\n", .line = 2, .col = 20, .decl = "f" },
         // Parenthesized literal @field
         .{ .src = "pub fn f(obj: anytype) void {\n    _ = @field(obj, (\"prologue\"));\n}\n", .line = 2, .col = 22, .decl = "f" },
+        // Comptime-wrapped literal @field: unified unwrapNameExpr emits exactly 1 name finding (zero duplicate ZC-COMPUTED)
+        .{ .src = "pub fn f(obj: anytype) void {\n    _ = @field(obj, comptime \"prologue\");\n}\n", .line = 2, .col = 30, .decl = "f" },
         // Multiline string literal in @field
         .{
             .src =
@@ -577,8 +580,8 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
         .{ .src = "pub fn f(prologue: u32) void {\n    _ = 1;\n}\n", .line = 1, .col = 10, .decl = "f" },
         // Capture |prologue|
         .{ .src = "pub fn f(opt: ?u32) void {\n    if (opt) |prologue| _ = 1;\n}\n", .line = 2, .col = 15, .decl = "f" },
-        // Labeled block
-        .{ .src = "pub fn f() u32 {\n    return prologue: {\n        break :prologue 1;\n    };\n}\n", .line = 2, .col = 12, .decl = "f" },
+        // Labeled block (`prologue:` + `break :prologue` = 2 occurrences)
+        .{ .src = "pub fn f() u32 {\n    return prologue: {\n        break :prologue 1;\n    };\n}\n", .line = 2, .col = 12, .decl = "f", .want_count = 2 },
         // Enum literal
         .{ .src = "pub fn f() void {\n    const e = .prologue;\n    _ = e;\n}\n", .line = 2, .col = 16, .decl = "f" },
         // Suffix matcher on plain identifier
@@ -601,14 +604,21 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
         try zc.rules.checkBytes(a, "src/bad.zig", c.src, &rows, NO_ALLOW, &state, &report);
         try state.finalize(a, &rows, NO_ALLOW, &report);
 
-        // Labeled block has 2 occurrences of `prologue` (`prologue:` and `break :prologue`),
-        // all other fixtures have exactly 1.
-        try std.testing.expect(report.findings.items.len >= 1);
+        // Assert exact finding count (no missing hits and no duplicate/spurious findings).
+        try std.testing.expectEqual(c.want_count, report.findings.items.len);
         const f = report.findings.items[0];
         try std.testing.expectEqualStrings("N-OWN", f.row_id);
         try std.testing.expectEqual(c.line, f.line);
         try std.testing.expectEqual(c.col, f.col);
         try std.testing.expectEqualStrings(c.decl, f.decl);
+    }
+
+    // Comptime-wrapped allowed @field name produces 0 findings (neither N-OWN nor ZC-COMPUTED).
+    {
+        const ok_ct = "pub const Owner = struct { pub fn allowed() void {} };\npub fn f(obj: anytype) void {\n    _ = @field(obj, comptime \"ok_field\");\n}\n";
+        var r_ct = try zc.checkSource(a, "src/owner.zig", ok_ct, &rows, NO_ALLOW);
+        defer r_ct.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ct.findings.items.len);
     }
 
     // Passing controls: comments, doc comments, plain strings, inside owner decl, inside test block.
@@ -662,7 +672,7 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
             .added_by = "ZC1b",
             .scope = &.{"src/"},
             .include_tests = true,
-            .rule = .{ .names_only_in_owners = &.{.{ .exact = "prologue" }} },
+            .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "prologue" }} } },
         }};
         const in_test = "test \"caught\" {\n    _ = prologue;\n}\n";
         var r = try zc.checkSource(a, "src/t.zig", in_test, &inc_rows, NO_ALLOW);
@@ -677,7 +687,7 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
             .added_by = "ZC1b",
             .scope = &.{"src/"},
             .owners = &.{.{ .path = "packages/own.zig", .decl = "Own.fn1" }},
-            .rule = .{ .names_only_in_owners = &.{.{ .exact = "prologue" }} },
+            .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "prologue" }} } },
         }};
         var state = try zc.rules.RunState.init(a, &ext_owner_rows, NO_ALLOW);
         defer state.deinit(a);
@@ -703,7 +713,7 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
                 .reason = "test allow",
                 .remover = "PR X",
             }},
-            .rule = .{ .names_only_in_owners = &.{.{ .exact = "prologue" }} },
+            .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "prologue" }} } },
         }};
         var r_exact = try zc.checkSource(a, "src/c.zig", "pub fn use(x: anytype) void {\n    _ = @field(x, \"prologue\");\n}\n", &allow_rows, NO_ALLOW);
         defer r_exact.deinit(a);
@@ -734,7 +744,7 @@ test "names_only_in_owners: template property test across wrappers, receivers, p
         .id = "PROP-NAME",
         .added_by = "ZC1b",
         .scope = &.{"src/"},
-        .rule = .{ .names_only_in_owners = &.{.{ .exact = "forbiddenOp" }} },
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "forbiddenOp" }} } },
     }};
 
     const operand_wrappers = [_][]const u8{
@@ -806,7 +816,7 @@ test "names_only_in_owners: template property test across wrappers, receivers, p
         "pub fn t() !void {{ const a, const b = .{{ {s}, 0 }}; sink(a); _ = b; }}\n",
     };
 
-    // 1. Every operand wrapper placed in a valid statement parses cleanly and is caught.
+    // 1. Every operand wrapper placed in a valid statement parses cleanly and gives exact count = 1.
     inline for (operand_wrappers) |wrap| {
         const expr = try std.fmt.allocPrint(a, wrap, .{"forbiddenOp"});
         defer a.free(expr);
@@ -817,13 +827,14 @@ test "names_only_in_owners: template property test across wrappers, receivers, p
 
         var r = try zc.checkSource(a, "src/prop.zig", src, &rows, NO_ALLOW);
         defer r.deinit(a);
-        try std.testing.expect(r.findings.items.len >= 1);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("PROP-NAME", r.findings.items[0].row_id);
     }
 
-    // 2. Every receiver wrapper parses cleanly and is caught.
+    // 2. Every receiver wrapper parses cleanly and gives exact count (1 or 2).
     inline for (receiver_wrappers) |rwrap| {
-        const expr = if (comptime std.mem.count(u8, rwrap, "{s}") == 2)
+        const want_n: usize = comptime std.mem.count(u8, rwrap, "{s}");
+        const expr = if (want_n == 2)
             try std.fmt.allocPrint(a, rwrap, .{ "forbiddenOp", "forbiddenOp" })
         else
             try std.fmt.allocPrint(a, rwrap, .{"forbiddenOp"});
@@ -835,11 +846,13 @@ test "names_only_in_owners: template property test across wrappers, receivers, p
 
         var r = try zc.checkSource(a, "src/prop.zig", src, &rows, NO_ALLOW);
         defer r.deinit(a);
-        try std.testing.expect(r.findings.items.len >= 1);
-        try std.testing.expectEqualStrings("PROP-NAME", r.findings.items[0].row_id);
+        try std.testing.expectEqual(want_n, r.findings.items.len);
+        for (r.findings.items) |f| {
+            try std.testing.expectEqualStrings("PROP-NAME", f.row_id);
+        }
     }
 
-    // 3. Every position + alias template parses cleanly and is caught (both plain and `@field`).
+    // 3. Every position + alias template parses cleanly and gives exact count = 1 (plain and `@field`).
     inline for (position_templates) |ptmpl| {
         for ([_][]const u8{ "forbiddenOp", "@field(obj, \"forbiddenOp\")" }) |expr| {
             const src = try std.fmt.allocPrint(a, ptmpl, .{expr});
@@ -849,17 +862,47 @@ test "names_only_in_owners: template property test across wrappers, receivers, p
 
             var r = try zc.checkSource(a, "src/prop.zig", src, &rows, NO_ALLOW);
             defer r.deinit(a);
-            try std.testing.expect(r.findings.items.len >= 1);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
             try std.testing.expectEqualStrings("PROP-NAME", r.findings.items[0].row_id);
         }
     }
 
-    // 4. Positive property: passing form wrapped in grouping still passes with 0 findings.
+    // 4. Positive property: the LISTED forbidden name wrapped in grouping passes inside an owner
+    //    declaration and inside an exact-count allow entry, while failing outside both.
     {
-        const clean_src = "pub fn t() void { _ = ((allowedOp)); }\n";
-        var r = try zc.checkSource(a, "src/prop.zig", clean_src, &rows, NO_ALLOW);
-        defer r.deinit(a);
-        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+        const pos_rows = [_]zc.Row{.{
+            .id = "PROP-POS",
+            .added_by = "ZC1b",
+            .scope = &.{"src/"},
+            .owners = &.{.{ .path = "src/prop.zig", .decl = "Owner.ok" }},
+            .allow = &.{.{
+                .site = .{ .path = "src/prop.zig", .decl = "allowedConsumer" },
+                .name = "forbiddenOp",
+                .count = 1,
+                .reason = "positive property test",
+                .remover = "PR X",
+            }},
+            .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "forbiddenOp" }} } },
+        }};
+        const pos_src =
+            \\pub const Owner = struct {
+            \\    pub fn ok() void {
+            \\        _ = ((forbiddenOp));
+            \\    }
+            \\};
+            \\pub fn allowedConsumer() void {
+            \\    _ = ((forbiddenOp));
+            \\}
+            \\
+        ;
+        var r_ok = try zc.checkSource(a, "src/prop.zig", pos_src, &pos_rows, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+        const pos_bad = pos_src ++ "pub fn unowned() void {\n    _ = ((forbiddenOp));\n}\n";
+        var r_bad = try zc.checkSource(a, "src/prop.zig", pos_bad, &pos_rows, NO_ALLOW);
+        defer r_bad.deinit(a);
+        try expectSingleFinding(&r_bad, "PROP-POS", 10, 11, "unowned");
     }
 }
 
@@ -939,6 +982,24 @@ test "ast.children reachability: every node in every repo .zig file and Zig lib/
     const std_dir = zc_test_opts.zig_std_dir orelse return error.MissingZigStdDirOption;
     const std_res = try verifyTreeReachability(a, io, std_dir, null, 100, true);
     try std.testing.expect(std_res.files >= 100 and std_res.nodes > 100_000);
+
+    // Real `unreachable` expression in source has `keyword_unreachable` and is NOT a parser zombie.
+    {
+        const src_z = try a.allocSentinel(u8, "pub fn f() void { unreachable; }\n".len, 0);
+        defer a.free(src_z);
+        @memcpy(src_z, "pub fn f() void { unreachable; }\n");
+        var tree = try std.zig.Ast.parse(a, src_z, .{ .mode = .zig });
+        defer tree.deinit(a);
+        var found_real_unreachable = false;
+        for (0..tree.nodes.len) |idx| {
+            const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(idx));
+            if (tree.nodeTag(node) == .unreachable_literal and tree.tokenTag(tree.nodeMainToken(node)) == .keyword_unreachable) {
+                found_real_unreachable = true;
+                try std.testing.expect(!zc.ast.isParserZombieNode(&tree, node));
+            }
+        }
+        try std.testing.expect(found_real_unreachable);
+    }
 }
 
 // ── Test 10: Live table rows `FUS-1` and `VER-1` kill their target mutations ──
@@ -956,7 +1017,8 @@ test "live rows FUS-1 and VER-1: kill unauthorized KernelNode traversal and vers
     const fus = fus_row orelse return error.MissingFusRow;
     const ver = ver_row orelse return error.MissingVerRow;
 
-    // FUS-1: unauthorized `.prologue`, `@field(n, "epilogue")`, and `.slots` in codegen.zig fail.
+    // FUS-1: unauthorized traversal in codegen.zig, in graphs.zig outside static node_*/graph_*
+    // decls, AND in tree.zig outside the traversal owner functions ALL fail.
     {
         const fus_rows = [_]zc.Row{fus};
         var state = try zc.rules.RunState.init(a, &fus_rows, NO_ALLOW);
@@ -964,8 +1026,32 @@ test "live rows FUS-1 and VER-1: kill unauthorized KernelNode traversal and vers
         var report: zc.Report = .{};
         defer report.deinit(a);
 
-        try zc.rules.checkBytes(a, "packages/groups/fusion/src/tree.zig", "pub const T = struct { prologue: u32 };\n", &fus_rows, NO_ALLOW, &state, &report);
-        try zc.rules.checkBytes(a, "packages/groups/fusion/src/graphs.zig", "pub const G = struct { epilogue: u32 };\n", &fus_rows, NO_ALLOW, &state, &report);
+        try zc.rules.checkBytes(
+            a,
+            "packages/groups/fusion/src/tree.zig",
+            "pub const KernelNode = struct { prologue: u32, epilogue: u32 };\n" ++
+                "pub const GemvCore = struct { slots: u32, slot_contracts: u32 };\n" ++
+                "pub const MapCore = struct { slots: u32, slot_contracts: u32 };\n" ++
+                "pub const RopeSlots = struct { epilogue: u32 };\n" ++
+                "pub const RopeSlotContracts = struct { epilogue: u32 };\n" ++
+                "pub const RopeCore = struct { slots: u32, slot_contracts: u32 };\n" ++
+                "fn walkNode(n: KernelNode) u32 { return n.prologue + n.epilogue; }\n" ++
+                "pub fn walk(c: GemvCore) u32 { return c.slots; }\n" ++
+                "pub fn rogueTreeHelper(n: KernelNode) u32 { return n.prologue; }\n",
+            &fus_rows,
+            NO_ALLOW,
+            &state,
+            &report,
+        );
+        try zc.rules.checkBytes(
+            a,
+            "packages/groups/fusion/src/graphs.zig",
+            "pub fn rogueGraphWalk(n: anytype) void { _ = n.epilogue; }\n",
+            &fus_rows,
+            NO_ALLOW,
+            &state,
+            &report,
+        );
         try zc.rules.checkBytes(
             a,
             "packages/groups/fusion/src/codegen.zig",
@@ -975,16 +1061,21 @@ test "live rows FUS-1 and VER-1: kill unauthorized KernelNode traversal and vers
             &state,
             &report,
         );
-        try state.finalize(a, &fus_rows, NO_ALLOW, &report);
-        try std.testing.expectEqual(@as(usize, 3), report.findings.items.len);
-        try std.testing.expectEqualStrings("FUS-1", report.findings.items[0].row_id);
-        try std.testing.expectEqual(@as(u32, 2), report.findings.items[0].line);
-        try std.testing.expectEqual(@as(u32, 3), report.findings.items[1].line);
-        try std.testing.expectEqual(@as(u32, 4), report.findings.items[2].line);
+
+        // Expect 5 FUS-1 findings: 1 in tree.zig (rogueTreeHelper), 1 in graphs.zig (rogueGraphWalk),
+        // and 3 in codegen.zig (walkBad).
+        try std.testing.expectEqual(@as(usize, 5), report.findings.items.len);
+        for (report.findings.items) |f| {
+            try std.testing.expectEqualStrings("FUS-1", f.row_id);
+        }
+        try std.testing.expectEqualStrings("rogueTreeHelper", report.findings.items[0].decl);
+        try std.testing.expectEqualStrings("rogueGraphWalk", report.findings.items[1].decl);
+        try std.testing.expectEqualStrings("walkBad", report.findings.items[2].decl);
     }
 
-    // VER-1: replacing `version.VERSION` with a literal triggers ZC-STALE; re-adding `const VERSION`
-    // or adding `*_VERSION_STRING` outside owners triggers VER-1.
+    // VER-1: replacing `version.VERSION` with a literal triggers ZC-STALE; re-adding `VERSION`,
+    // bare `VERSION_STR`/`VERSION_STRING`, or prefixed `PKG_VERSION`/`QPK_VERSION`/`*_VERSION_STRING`
+    // triggers VER-1, while `CURRENT_SCHEMA_VERSION` and `ABI_VERSION` remain allowed.
     {
         const ver_rows = [_]zc.Row{ver};
         const qpk_no_ref = "pub fn main() void { _ = \"0.1.0\"; }\n";
@@ -992,14 +1083,143 @@ test "live rows FUS-1 and VER-1: kill unauthorized KernelNode traversal and vers
         defer r_stale.deinit(a);
         try std.testing.expect(hasFindingId(&r_stale, "ZC-STALE"));
 
-        const qpk_redecl = "const VERSION = \"0.1.0\";\npub fn main() void { _ = VERSION; }\n";
-        var r_redecl = try zc.checkSource(a, "packages/quickpack/src/main.zig", qpk_redecl, &ver_rows, NO_ALLOW);
-        defer r_redecl.deinit(a);
-        try std.testing.expect(hasFindingId(&r_redecl, "VER-1"));
+        const bad_decls = [_][]const u8{
+            "const VERSION = \"0.1.0\";\n",
+            "pub const VERSION_STR = \"0.1.0\";\n",
+            "pub const VERSION_STRING = \"0.1.0\";\n",
+            "pub const PKG_VERSION = \"0.1.0\";\n",
+            "pub const QPK_VERSION = \"0.1.0\";\n",
+            "pub const ENGINE_VERSION_STRING = \"0.2.0\";\n",
+        };
+        for (bad_decls) |decl_src| {
+            var r_bad = try zc.checkSource(a, "packages/quickengine/src/root.zig", decl_src, &ver_rows, NO_ALLOW);
+            defer r_bad.deinit(a);
+            try std.testing.expect(hasFindingId(&r_bad, "VER-1"));
+        }
 
-        const other_pkg = "pub const ENGINE_VERSION_STRING = \"0.2.0\";\n";
-        var r_other_pkg = try zc.checkSource(a, "packages/quickengine/src/root.zig", other_pkg, &ver_rows, NO_ALLOW);
-        defer r_other_pkg.deinit(a);
-        try std.testing.expect(hasFindingId(&r_other_pkg, "VER-1"));
+        const ok_schema = "pub const CURRENT_SCHEMA_VERSION: u32 = 1;\npub const ABI_VERSION: u32 = 2;\npub const QS_BACKEND_ABI_VERSION: u32 = 1;\npub const LOCK_MAX_VERSION: i64 = 2;\n";
+        var r_ok = try zc.checkSource(a, "packages/quickengine/src/root.zig", ok_schema, &ver_rows, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "VER-1"));
+    }
+}
+
+// ── Test 11: Robustness — iterative walk on deep nesting, capped ZC-PARSE, and exact 16 MiB boundary ──
+
+test "robustness: iterative walk on deep nesting, single ZC-PARSE finding per file, exact 16 MiB walk boundary" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const empty_rows: []const zc.Row = &.{};
+
+    // 11a: Deep `+` chain (3,500 terms) walks iteratively with zero stack overflow.
+    {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "pub fn deepAdd(x: u32) u32 {\n    return x");
+        for (0..3500) |_| {
+            try buf.appendSlice(a, " + 1");
+        }
+        try buf.appendSlice(a, ";\n}\n");
+
+        const name_rows = [_]zc.Row{.{
+            .id = "DEEP-N",
+            .added_by = "ZC1b",
+            .scope = &.{"src/"},
+            .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "prologue" }} } },
+        }};
+        var r = try zc.checkSource(a, "src/deep_add.zig", buf.items, &name_rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 11b: Deeply nested blocks (5,000 levels) with a forbidden name at the bottom — walks
+    //      iteratively via `ast.walk` and still catches the violation at exact decl.
+    {
+        const depth: usize = 5000;
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "pub fn deepBlocks() void {\n");
+        for (0..depth) |_| try buf.appendSlice(a, "{ ");
+        try buf.appendSlice(a, "_ = prologue;");
+        for (0..depth) |_| try buf.appendSlice(a, " }");
+        try buf.appendSlice(a, "\n}\n");
+
+        const name_rows = [_]zc.Row{.{
+            .id = "DEEP-BLK",
+            .added_by = "ZC1b",
+            .scope = &.{"src/"},
+            .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "prologue" }} } },
+        }};
+        var r = try zc.checkSource(a, "src/deep_blocks.zig", buf.items, &name_rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("DEEP-BLK", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("deepBlocks", r.findings.items[0].decl);
+    }
+
+    // 11c: Parse-error cap — 250 invalid tokens produce exactly ONE ZC-PARSE finding with count.
+    {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        for (0..250) |_| {
+            try buf.appendSlice(a, "pub const x = 1;\x01\n");
+        }
+        var r = try zc.checkSource(a, "src/many_tok_err.zig", buf.items, empty_rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-PARSE", r.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "+ 249 more parse error(s)") != null);
+    }
+
+    // 11d: Parse-error cap — 200 recoverable syntax errors produce exactly ONE ZC-PARSE finding with count.
+    {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        for (0..200) |_| {
+            try buf.appendSlice(a, "pub const a = ;\n");
+        }
+        var r = try zc.checkSource(a, "src/many_syn_err.zig", buf.items, empty_rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-PARSE", r.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "more parse error(s)") != null);
+    }
+
+    // 11e: Exact 16 MiB boundary through `checkTree` (`walk.zig`):
+    //      exact `MAX_FILE_BYTES` passes (0 findings, files_checked == 1);
+    //      `MAX_FILE_BYTES + 1` fails with exactly 1 `ZC-BYTES` finding.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "exact/src");
+        try tmp.dir.createDirPath(io, "over/src");
+
+        const exact_buf = try a.alloc(u8, zc.walk.MAX_FILE_BYTES);
+        defer a.free(exact_buf);
+        const header = "pub const ok: u32 = 1;\n";
+        @memcpy(exact_buf[0..header.len], header);
+        @memset(exact_buf[header.len..], ' ');
+        exact_buf[exact_buf.len - 1] = '\n';
+        try tmp.dir.writeFile(io, .{ .sub_path = "exact/src/ok16m.zig", .data = exact_buf });
+
+        const over_buf = try a.alloc(u8, zc.walk.MAX_FILE_BYTES + 1);
+        defer a.free(over_buf);
+        @memcpy(over_buf[0..header.len], header);
+        @memset(over_buf[header.len..], ' ');
+        over_buf[over_buf.len - 1] = '\n';
+        try tmp.dir.writeFile(io, .{ .sub_path = "over/src/over16m.zig", .data = over_buf });
+
+        const exact_path = try tmp.dir.realPathFileAlloc(io, "exact", a);
+        defer a.free(exact_path);
+        var r_exact = try zc.checkTree(a, io, exact_path, empty_rows, NO_ALLOW);
+        defer r_exact.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_exact.files_checked);
+        try std.testing.expectEqual(@as(usize, 0), r_exact.findings.items.len);
+
+        const over_path = try tmp.dir.realPathFileAlloc(io, "over", a);
+        defer a.free(over_path);
+        var r_over = try zc.checkTree(a, io, over_path, empty_rows, NO_ALLOW);
+        defer r_over.deinit(a);
+        try expectSingleFinding(&r_over, "ZC-BYTES", 1, 1, "");
     }
 }

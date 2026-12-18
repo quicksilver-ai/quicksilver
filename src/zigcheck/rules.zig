@@ -219,6 +219,13 @@ fn isContainerDeclTag(tag: Ast.Node.Tag) bool {
 }
 
 const Walker = struct {
+    const FrameAction = struct {
+        pop_decl: bool = false,
+        restore_in_test: ?bool = null,
+        is_container_members: bool = false,
+        container_arg: ?Ast.Node.Index = null,
+    };
+
     allocator: std.mem.Allocator,
     scratch: std.mem.Allocator,
     rel_path: []const u8,
@@ -232,6 +239,7 @@ const Walker = struct {
     has_name_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
+    frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
     in_test: bool = false,
     // Per-token context tables populated only when `has_name_rule == true`.
     decl_names: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -249,6 +257,7 @@ const Walker = struct {
 
     fn deinit(self: *Walker) void {
         self.decl_stack.deinit(self.scratch);
+        self.frame_stack.deinit(self.scratch);
         self.decl_names.deinit(self.scratch);
     }
 
@@ -383,29 +392,29 @@ const Walker = struct {
         try self.report.addFinding(self.allocator, self.rel_path, lc.line, lc.col, "ZC-COMPUTED", msg, cur_decl);
     }
 
-    fn visitChildren(self: *Walker, node: Ast.Node.Index, child_container_scope: bool) anyerror!void {
-        var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-        defer child_buf.deinit(self.scratch);
-        const kids = try ast.children(self.tree, node, &child_buf, self.scratch);
-        for (kids) |kid| {
-            try self.visitNode(kid, child_container_scope);
-        }
-    }
-
-    fn visitNode(self: *Walker, node: Ast.Node.Index, container_scope: bool) anyerror!void {
+    pub fn enter(self: *Walker, node: Ast.Node.Index) !bool {
         const tree = self.tree;
         const tag = tree.nodeTag(node);
         const main_tok = tree.nodeMainToken(node);
 
+        const container_scope = if (self.frame_stack.items.len == 0)
+            true
+        else blk: {
+            const parent = self.frame_stack.items[self.frame_stack.items.len - 1];
+            break :blk parent.is_container_members and
+                (parent.container_arg == null or parent.container_arg.? != node);
+        };
+
+        var action: FrameAction = .{};
+
         switch (tag) {
             .root => {
-                try self.visitChildren(node, true);
+                action.is_container_members = true;
             },
             .test_decl => {
                 const pair = tree.nodeData(node).opt_token_and_node;
-                const saved_test = self.in_test;
+                action.restore_in_test = self.in_test;
                 self.in_test = true;
-                defer self.in_test = saved_test;
                 try self.stampTokenSpan(node, true, false);
 
                 if (pair[0].unwrap()) |name_tok| {
@@ -426,9 +435,7 @@ const Walker = struct {
                 } else {
                     try self.pushDecl("test", node);
                 }
-                defer self.popDecl();
-
-                try self.visitChildren(node, false);
+                action.pop_decl = true;
             },
             .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
                 const vd = tree.fullVarDecl(node).?;
@@ -441,25 +448,21 @@ const Walker = struct {
                 else
                     false;
 
-                const pushed = container_scope or init_is_container;
-                if (pushed) try self.pushDecl(var_name, node);
-                defer if (pushed) self.popDecl();
-
-                try self.visitChildren(node, false);
+                if (container_scope or init_is_container) {
+                    try self.pushDecl(var_name, node);
+                    action.pop_decl = true;
+                }
             },
             .fn_decl => {
                 const pair = tree.nodeData(node).node_and_node;
                 var pbuf: [1]Ast.Node.Index = undefined;
                 const fp = tree.fullFnProto(&pbuf, pair[0]).?;
-                const pushed = fp.name_token != null;
                 if (fp.name_token) |ntok| {
                     const fn_name = try ast.decodeIdent(self.allocator, tree.tokenSlice(ntok));
                     defer self.allocator.free(fn_name);
                     try self.pushDecl(fn_name, node);
+                    action.pop_decl = true;
                 }
-                defer if (pushed) self.popDecl();
-
-                try self.visitChildren(node, false);
             },
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
                 var pbuf: [1]Ast.Node.Index = undefined;
@@ -469,12 +472,9 @@ const Walker = struct {
                         const fn_name = try ast.decodeIdent(self.allocator, tree.tokenSlice(ntok));
                         defer self.allocator.free(fn_name);
                         try self.pushDecl(fn_name, node);
-                        defer self.popDecl();
-                        try self.visitChildren(node, false);
-                        return;
+                        action.pop_decl = true;
                     }
                 }
-                try self.visitChildren(node, false);
             },
             .container_decl,
             .container_decl_trailing,
@@ -489,14 +489,8 @@ const Walker = struct {
             .tagged_union_enum_tag,
             .tagged_union_enum_tag_trailing,
             => {
-                var cbuf: [2]Ast.Node.Index = undefined;
-                const cd = tree.fullContainerDecl(&cbuf, node).?;
-                if (cd.ast.arg.unwrap()) |arg_node| {
-                    try self.visitNode(arg_node, false);
-                }
-                for (cd.ast.members) |m| {
-                    try self.visitNode(m, true);
-                }
+                action.is_container_members = true;
+                action.container_arg = ast.containerArg(tree, node);
             },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                 const bname = tree.tokenSlice(main_tok);
@@ -526,21 +520,27 @@ const Walker = struct {
                 }
 
                 // 3. `@field(obj, name_expr)` with non-literal name -> ZC-COMPUTED.
+                // Uses the same `ast.unwrapNameExpr` helper as `ast.collectNameTokens`.
                 if (std.mem.eql(u8, bname, "@field") and params.len == 2) {
-                    const name_node = ast.unwrapParens(tree, params[1]);
+                    const name_node = ast.unwrapNameExpr(tree, params[1]);
                     if (try ast.decodeStringNode(self.allocator, tree, name_node)) |decoded| {
                         self.allocator.free(decoded);
                     } else {
                         try self.emitComputedHit(main_tok, "@field", "computed @field name is forbidden without allow entry");
                     }
                 }
-
-                try self.visitChildren(node, false);
             },
-            else => {
-                try self.visitChildren(node, false);
-            },
+            else => {},
         }
+
+        try self.frame_stack.append(self.scratch, action);
+        return true;
+    }
+
+    pub fn exit(self: *Walker, _: Ast.Node.Index) !void {
+        const action = self.frame_stack.pop().?;
+        if (action.pop_decl) self.popDecl();
+        if (action.restore_in_test) |prev| self.in_test = prev;
     }
 
     fn evalNameRules(self: *Walker) !void {
@@ -559,8 +559,8 @@ const Walker = struct {
             for (self.rows, 0..) |row, ri| {
                 if (!self.rowActiveHere(ri, in_test)) continue;
                 switch (row.rule) {
-                    .names_only_in_owners => |matchers| {
-                        if (matchersMatch(matchers, nt.name)) {
+                    .names_only_in_owners => |spec| {
+                        if (matchersMatch(spec.names, nt.name) and !matchersMatch(spec.exclude, nt.name)) {
                             const msg = try std.fmt.allocPrint(self.allocator, "forbidden name '{s}' outside owner", .{nt.name});
                             defer self.allocator.free(msg);
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
@@ -628,23 +628,30 @@ pub fn checkBytes(
     var tree = try Ast.parse(scratch, source_z, .{ .mode = .zig });
 
     // 3. ZC-PARSE: single-pass token validation for `.invalid` tokens and string/quoted-ident escapes.
-    var had_token_err = false;
+    // Report at most ONE `ZC-PARSE` finding per file (first error + total count) to avoid flooding.
+    var token_err_count: usize = 0;
+    var first_err_tok: Ast.TokenIndex = 0;
+    var first_err_msg: []const u8 = "";
     for (0..tree.tokens.len) |ti_usize| {
         const ti: Ast.TokenIndex = @intCast(ti_usize);
         const ttag = tree.tokenTag(ti);
         if (ttag == .invalid) {
-            const lc = tokenLineCol(&tree, ti);
-            try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", "invalid lexical token in Zig source", "");
-            had_token_err = true;
+            if (token_err_count == 0) {
+                first_err_tok = ti;
+                first_err_msg = "invalid lexical token in Zig source";
+            }
+            token_err_count += 1;
         } else if (ttag == .string_literal) {
             const raw = tree.tokenSlice(ti);
             if (std.mem.indexOfScalar(u8, raw, '\\') != null) {
                 _ = std.zig.string_literal.parseAlloc(scratch, raw) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => {
-                        const lc = tokenLineCol(&tree, ti);
-                        try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", "invalid escape sequence in string literal", "");
-                        had_token_err = true;
+                        if (token_err_count == 0) {
+                            first_err_tok = ti;
+                            first_err_msg = "invalid escape sequence in string literal";
+                        }
+                        token_err_count += 1;
                     },
                 };
             }
@@ -654,23 +661,37 @@ pub fn checkBytes(
                 _ = std.zig.string_literal.parseAlloc(scratch, raw[1..]) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => {
-                        const lc = tokenLineCol(&tree, ti);
-                        try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", "invalid escape sequence in quoted identifier", "");
-                        had_token_err = true;
+                        if (token_err_count == 0) {
+                            first_err_tok = ti;
+                            first_err_msg = "invalid escape sequence in quoted identifier";
+                        }
+                        token_err_count += 1;
                     },
                 };
             }
         }
     }
-    if (had_token_err) return;
-
-    if (tree.errors.len > 0) {
-        for (tree.errors) |perr| {
-            const lc = tokenLineCol(&tree, perr.token);
-            const msg = try std.fmt.allocPrint(allocator, "Zig parse error: {s}", .{@tagName(perr.tag)});
+    if (token_err_count > 0) {
+        const lc = tokenLineCol(&tree, first_err_tok);
+        if (token_err_count == 1) {
+            try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", first_err_msg, "");
+        } else {
+            const msg = try std.fmt.allocPrint(allocator, "{s} (+ {d} more parse error(s))", .{ first_err_msg, token_err_count - 1 });
             defer allocator.free(msg);
             try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", msg, "");
         }
+        return;
+    }
+
+    if (tree.errors.len > 0) {
+        const first = tree.errors[0];
+        const lc = tokenLineCol(&tree, first.token);
+        const msg = if (tree.errors.len == 1)
+            try std.fmt.allocPrint(allocator, "Zig parse error: {s}", .{@tagName(first.tag)})
+        else
+            try std.fmt.allocPrint(allocator, "Zig parse error: {s} (+ {d} more parse error(s))", .{ @tagName(first.tag), tree.errors.len - 1 });
+        defer allocator.free(msg);
+        try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", msg, "");
         return;
     }
 
@@ -707,6 +728,6 @@ pub fn checkBytes(
     defer walker.deinit();
 
     try walker.initTokenTables();
-    try walker.visitNode(.root, true);
+    try ast.walk(scratch, &tree, &walker, Walker);
     try walker.evalNameRules();
 }

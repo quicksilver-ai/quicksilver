@@ -44,10 +44,16 @@ pub const NameMatcher = union(enum) {
     }
 };
 
+pub const NamesOnlyInOwners = struct {
+    names: []const NameMatcher,
+    /// Optional exclusion matchers for unrelated identifier families (e.g. `*_SCHEMA_VERSION`, `*_ABI_VERSION`).
+    exclude: []const NameMatcher = &.{},
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
-    names_only_in_owners: []const NameMatcher,
+    names_only_in_owners: NamesOnlyInOwners,
 };
 
 /// One owner-rule row in `table.zig`.

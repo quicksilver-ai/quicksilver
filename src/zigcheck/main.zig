@@ -64,6 +64,20 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (report_only) {
+        for (zigcheck.table.rows) |row| {
+            var count: usize = 0;
+            for (report.findings.items) |f| {
+                if (std.mem.eql(u8, f.row_id, row.id)) count += 1;
+            }
+            std.debug.print("zigcheck report-only: row={s} findings={d}\n", .{ row.id, count });
+        }
+        var internal_count: usize = 0;
+        for (report.findings.items) |f| {
+            if (std.mem.startsWith(u8, f.row_id, "ZC-")) internal_count += 1;
+        }
+        if (internal_count > 0) {
+            std.debug.print("zigcheck report-only: row=ZC-* findings={d}\n", .{internal_count});
+        }
         std.debug.print("zigcheck report-only: files_checked={d} findings={d}\n", .{ report.files_checked, report.findings.items.len });
         return;
     }
