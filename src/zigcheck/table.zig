@@ -7,11 +7,45 @@ const root = @import("root.zig");
 const Row = root.Row;
 const Allow = root.Allow;
 
-/// Shrink-only allowlist of existing computed `@field(obj, expr)` sites in the tree
-/// (32 AST sites across 16 declaration entries in 9 files at `origin/main`).
+/// Shrink-only allowlist of computed `@field(obj, expr)` sites in the tree, sorted by file path.
 /// Every entry is keyed by file and declaration path (never line numbers) with an exact count;
 /// reducing or deleting a site fails with `ZC-STALE` until its count is lowered or removed.
 pub const computed_allow = [_]Allow{
+    .{
+        .site = .{ .path = "packages/groups/fusion/src/root.zig", .decl = "assertModuleZeroDefaults" },
+        .name = "@field",
+        .count = 1,
+        .reason = "comptime module decl reflection for zero-default contract invariant check",
+        .remover = "none: fusion zero-default comptime reflection",
+    },
+    .{
+        .site = .{ .path = "packages/groups/fusion/src/root.zig", .decl = "assertTypeZeroDefaults" },
+        .name = "@field",
+        .count = 3,
+        .reason = "comptime nested decl reflection for zero-default contract invariant check",
+        .remover = "none: fusion zero-default comptime reflection",
+    },
+    .{
+        .site = .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "" },
+        .name = "@field",
+        .count = 1,
+        .reason = "file-scope comptime proof mapping Root union variants to RootTag",
+        .remover = "none: fusion traversal owner comptime reflection",
+    },
+    .{
+        .site = .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "visitorHasErrorReturn" },
+        .name = "@field",
+        .count = 1,
+        .reason = "comptime visitor hook return-type inspection in single traversal owner",
+        .remover = "none: fusion traversal owner comptime reflection",
+    },
+    .{
+        .site = .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "walk" },
+        .name = "@field",
+        .count = 2,
+        .reason = "comptime core slot and slot_contract dispatch in single traversal owner",
+        .remover = "none: fusion traversal owner comptime reflection",
+    },
     .{
         .site = .{ .path = "packages/quickdevice/src/c_abi.zig", .decl = "forceExports" },
         .name = "@field",

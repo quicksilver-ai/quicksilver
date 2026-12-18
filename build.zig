@@ -697,6 +697,118 @@ pub fn build(b: *std.Build) void {
     kg_common_step.dependOn(&run_w64_fast.step);
     test_step.dependOn(kg_common_step);
 
+    // Zero-Overhead Fusion (#223 / FUS-1): comptime KernelNode tree, 6-rule validator, host Params & C++14 codegen.
+    const kg_fusion_mod = b.addModule("quickgroup_fusion", .{
+        .root_source_file = b.path("packages/groups/fusion/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    const kg_fusion_tests = b.addTest(.{
+        .name = "quickgroup-fusion-test",
+        .filters = filters,
+        .root_module = kg_fusion_mod,
+    });
+    const run_kg_fusion = b.addRunArtifact(kg_fusion_tests);
+
+    const qs_host_metal_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/c/qs_metal.h"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const qs_host_types_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "qs_metal_c", .module = qs_host_metal_c.createModule() },
+        },
+    });
+    const qf_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickformats/src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const kg_fusion_gen = b.addExecutable(.{
+        .name = "qs-fusion-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/groups/fusion/src/gen_main.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_host_types_mod },
+                .{ .name = "quickformats", .module = qf_host_mod },
+            },
+        }),
+    });
+    const install_kg_fusion_gen = b.addInstallArtifact(kg_fusion_gen, .{});
+    const kg_fusion_gen_step = b.step("qs-fusion-gen", "Build the quickgroup-fusion C++14 host header generator");
+    kg_fusion_gen_step.dependOn(&install_kg_fusion_gen.step);
+
+    const run_gen_all = b.addRunArtifact(kg_fusion_gen);
+    run_gen_all.addArg("--all");
+    const gen_hdr_dir = run_gen_all.addOutputDirectoryArg("fusion_headers");
+
+    const kg_fusion_cpp_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libcpp = true,
+    });
+    kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/common/include"));
+    kg_fusion_cpp_mod.addIncludePath(gen_hdr_dir);
+    kg_fusion_cpp_mod.addCSourceFile(.{
+        .file = b.path("packages/groups/fusion/test/gen_verify.cpp"),
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror" },
+    });
+    const run_kg_fusion_cpp = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-fusion-gen-verify",
+        .root_module = kg_fusion_cpp_mod,
+    }));
+
+    const kg_fusion_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/fusion/src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_host_types_mod },
+            .{ .name = "quickformats", .module = qf_host_mod },
+        },
+    });
+    const kg_fusion_neg_exe = b.addExecutable(.{
+        .name = "qs-fusion-neg-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/groups/fusion/test/expect_compile_fail.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+            },
+        }),
+    });
+    const run_kg_fusion_neg = b.addRunArtifact(kg_fusion_neg_exe);
+    // Never serve neg-check from cache when imported fusion/quicksilver sources change.
+    run_kg_fusion_neg.has_side_effects = true;
+    run_kg_fusion_neg.addArg(b.graph.zig_exe);
+    run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/bad_graph_comptime.zig"));
+    run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/src/root.zig"));
+    run_kg_fusion_neg.addFileArg(b.path("src/root.zig"));
+    run_kg_fusion_neg.addFileArg(qs_host_metal_c.getOutput());
+    run_kg_fusion_neg.addFileArg(b.path("packages/quickformats/src/root.zig"));
+    run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
+    run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
+    run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));
+    run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_matrix_hook_mismatch.cpp"));
+    _ = run_kg_fusion_neg.addOutputFileArg("neg_check.ok");
+
+    const kg_fusion_step = b.step("quickgroup-fusion-test", "Run quickgroup-fusion comptime tree and generated C++14 ABI tests");
+    kg_fusion_step.dependOn(&run_kg_fusion.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_cpp.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_neg.step);
+    test_step.dependOn(kg_fusion_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),

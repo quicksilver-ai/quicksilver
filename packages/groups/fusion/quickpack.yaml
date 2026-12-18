@@ -1,0 +1,32 @@
+package:
+  name: quickgroup-fusion
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Comptime KernelGroup binary tree, named core slots, 6-rule validator, host Params builder, and C++14 generator"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+  - cuda
+  - rdna4
+  - hip
+
+scripts:
+  test: zig build quickgroup-fusion-test
+
+dependencies:
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/common
+    version: "^0.1.0"
+  quickformats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickformats
+    version: "^0.1.0"
