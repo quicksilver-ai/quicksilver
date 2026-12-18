@@ -8,3 +8,6 @@ commit 0a6a2d8d0e61efffd575139953d1c592a8b60c88
 llvm_sha256 429b8061d620108fee636313df55a0602ea0d14458c6d3873989e6b130a074bd
 # sha256 of admission/manifest.tsv at that commit: the admitted AIR inputs, by sha256.
 air_manifest_sha256 2a87aa07411cc4470b435f79a747962ffb8c0a927d8bcf26d678349a6bc0e323
+# The claim every generated theorem states, defined in the pinned library (README, "The label
+# check"). The gate reads op_family and proved_shape from each theorem's statement in this form.
+claim Llvmlean.PairClaim

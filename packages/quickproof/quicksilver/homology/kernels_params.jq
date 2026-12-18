@@ -46,8 +46,29 @@ def template_args:
 def template_type_params:
   [.inner[]? | select(.kind == "TemplateTypeParmDecl") | (.name // "") | select(. != "")];
 
+def param_addr_space($q):
+  if ($q | test("\\bdevice\\b")) then "device"
+  elif ($q | test("\\bconstant\\b")) then "constant"
+  elif ($q | test("\\bthreadgroup\\b")) then "threadgroup"
+  elif ($q | test("\\bthread\\b")) then "thread"
+  else "" end;
+
 def collect_params:
-  [.inner[]? | select(.kind == "ParmVarDecl") | {
+  [.inner[]? | select(.kind == "ParmVarDecl") |
+    (.type.desugaredQualType // .type.qualType // "") as $dq |
+    {
+      name: (.name // ""),
+      qual: (.type.qualType // ""),
+      desugared: $dq,
+      addr_space: param_addr_space($dq),
+      is_ptr: ($dq | test("\\*[[:space:]]*$")),
+      is_ref: ($dq | test("&[[:space:]]*$")),
+      attrs: [.inner[]? | select((.kind // "") | test("Attr$")) | .kind]
+    }
+  ];
+
+def collect_fields:
+  [.inner[]? | select(.kind == "FieldDecl") | {
     name: (.name // ""),
     qual: (.type.qualType // ""),
     desugared: (.type.desugaredQualType // .type.qualType // "")
@@ -177,7 +198,8 @@ def walk_decls($ns):
     (loc_pos(.range.begin // {})) as $a |
     (loc_pos(.range.end // {})) as $b |
     if in_main($a; $b) and (.completeDefinition == true) and ((.name // "") != "") then
-      if any(.inner[]?; (.kind == "CXXMethodDecl" or .kind == "FunctionTemplateDecl") and (.name == "operator()" or .name == "apply")) then
+      (collect_fields) as $fields |
+      (if any(.inner[]?; (.kind == "CXXMethodDecl" or .kind == "FunctionTemplateDecl") and (.name == "operator()" or .name == "apply")) then
         {
           file: $file,
           kind: "functor_struct",
@@ -191,9 +213,27 @@ def walk_decls($ns):
           switch_cases: switch_cases,
           op_eq_cases: [],
           attrs: [],
-          params: []
+          params: [],
+          fields: $fields
         }
-      else empty end
+      elif ($fields | length) > 0 then
+        {
+          file: $file,
+          kind: "struct_decl",
+          name: qual($ns; .name),
+          short_name: .name,
+          host_name: "",
+          template_args: [],
+          template_type_params: [],
+          start: span_start($a),
+          stop: span_stop($b),
+          switch_cases: [],
+          op_eq_cases: [],
+          attrs: [],
+          params: [],
+          fields: $fields
+        }
+      else empty end)
     else empty end
   elif .kind == "ClassTemplateDecl" then
     (loc_pos(.range.begin // {})) as $ta |

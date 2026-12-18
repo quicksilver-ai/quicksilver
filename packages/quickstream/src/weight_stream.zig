@@ -5,6 +5,7 @@
 //! - `HotSlabCache`: deterministic LRU cache with ref-counted pinning for MoE expert / PLE n-gram slabs.
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,18 +28,6 @@ pub const WindowError = error{
     InvalidLayer,
     OutOfMemory,
 };
-
-/// A shard filename from the index must be a bare filename: no empty, `.`, `..`,
-/// embedded `..`, path separators (`/` or `\`), or NUL bytes.
-fn isSafeShardFilename(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    if (std.mem.indexOf(u8, name, "..") != null) return false;
-    for (name) |ch| {
-        if (ch == '/' or ch == '\\' or ch == 0) return false;
-    }
-    return true;
-}
 
 /// Parsed Hugging Face `model.safetensors.index.json` mapping tensor names to shard filenames.
 pub const ShardIndex = struct {
@@ -96,7 +85,7 @@ pub const ShardIndex = struct {
             if (tensor_name.len == 0) return error.InvalidIndexJson;
             if (kv.value_ptr.* != .string) return error.InvalidIndexJson;
             const shard_name = kv.value_ptr.string;
-            if (!isSafeShardFilename(shard_name)) return error.InvalidIndexJson;
+            if (!fsopen.isSafePathComponent(shard_name)) return error.InvalidIndexJson;
 
             const shard_owned = if (shard_dedup.get(shard_name)) |existing_shard|
                 existing_shard

@@ -367,6 +367,9 @@ end
   policy.tsv
   docs/MLX-COVERAGE.tsv
   scripts/abi/check-model.py
+  scripts/check-workflow-pipefail.rb
+  scripts/ci/fetch-pinned.sh
+  scripts/ci/pins.tsv
 ].each do |p|
   abort "expected gate surface: #{p}" unless QuickProof::ReceiptV2.gate_surface_path?(p)
 end
@@ -376,6 +379,7 @@ end
   docs/LEAN-VERIFICATION.md
   packages/quickproof/quicksilver/QuicksilverProofs/MathOrder.lean
   packages/quickproof/gateway/x.lean
+  scripts/ci_other.sh
 ].each do |p|
   abort "unexpected gate surface: #{p}" if QuickProof::ReceiptV2.gate_surface_path?(p)
 end

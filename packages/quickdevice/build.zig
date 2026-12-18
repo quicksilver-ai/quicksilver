@@ -39,12 +39,23 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Leaf filesystem owner (`fsopen`: std + libc only).
+    const fsopen_mod = b.addModule("fsopen", .{
+        .root_source_file = b.path("../fsopen/src/fsopen.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
     const qd_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "cabi_error", .module = cabi_error_mod }},
+        .imports = &.{
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
     });
     attachMetal(b, qd_mod, target);
 
@@ -64,7 +75,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickdevice", .module = qd_mod }},
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qd_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
     });
     const cli_exe = b.addExecutable(.{
         .name = "quickdevice",

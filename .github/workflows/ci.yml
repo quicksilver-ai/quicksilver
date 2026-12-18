@@ -21,6 +21,7 @@ jobs:
       lanes: |
         build-and-test-macos macos_arm64 macos-15
         lean-proofs macos_arm64 macos-15
+        fsopen-linux linux_arm64 ubuntu-24.04-arm
 
   build-and-test-macos:
     needs: route
@@ -33,7 +34,7 @@ jobs:
       - name: Install Zig 0.17.1
         run: |
           ZIG_VER="0.17.1"
-          curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-macos-${ZIG_VER}.tar.xz" -o zig.tar.xz
+          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
@@ -49,6 +50,7 @@ jobs:
           fi
           ruby scripts/check-workflow-pipefail.rb
           bash scripts/test-vl-d-c04.sh
+          bash scripts/ci/test-fetch-pinned.sh
 
       - name: Headless unit tests (`zig build test`)
         run: zig build test
@@ -116,6 +118,32 @@ jobs:
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         run: zig build gpu-test-build -Doptimize=ReleaseFast
 
+  fsopen-linux:
+    name: fsopen Linux tests
+    needs: route
+    timeout-minutes: 20
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)['fsopen-linux'] }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Zig 0.17.1
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
+          cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-linux-0.17.1/zig" version
+
+      - name: Run fsopen and quickdevice Linux unit tests
+        run: |
+          test "$(zig version)" = 0.17.1
+          zig build fsopen-test
+          (cd packages/fsopen && zig build test)
+          zig build quickdevice-test
+
   lean-proofs:
     name: Lean 4 formal proofs (MLX 0.33.0 pin)
     needs: route
@@ -127,7 +155,7 @@ jobs:
 
       - name: Install Zig and verify Metal frontend
         run: |
-          curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz -o zig.tar.xz
+          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
           if ! xcrun -sdk macosx metal --version; then
@@ -141,8 +169,7 @@ jobs:
           [[ "$pin" == "leanprover/lean4:v4.32.2" ]] || { echo "Update the Lean release and digest together"; exit 1; }
           archive=lean-4.32.2-darwin_aarch64
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v4.32.2/$archive.zip" -o "$archive.zip"
-          echo "fb62ba1a932ac2266c91d0f14ab5620a7e13823a751eae79bb9a776c707a9cdc  $archive.zip" | shasum -a 256 -c -
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" lean "$archive.zip"
           unzip -q "$archive.zip"
           echo "$RUNNER_TEMP/$archive/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/$archive/bin/lean" --version

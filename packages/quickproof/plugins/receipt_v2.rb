@@ -49,6 +49,7 @@ module QuickProof
       packages/quickproof/quicksilver/verify_mlx_pin.py
       policy.tsv
       scripts/abi/check-model.py
+      scripts/check-workflow-pipefail.rb
     ].freeze
 
     # packages/quickproof/gate/ holds the proof gate and its pins (gate/README.md):
@@ -58,6 +59,7 @@ module QuickProof
       packages/quickproof/gate/
       packages/quickproof/plugins/generators/
       packages/quickproof/quicksilver/homology/
+      scripts/ci/
     ].freeze
 
     GATE_SURFACE_FILES_B = GATE_SURFACE_FILES.map(&:b).freeze

@@ -1,0 +1,1025 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single owner for opening, listing, creating, hashing, mapping, and atomically
+//! replacing named filesystem paths across Quicksilver (`fileopen` design rev 2.1).
+//!
+//! Leaf package: imports only `std`, `builtin`, and libc.
+//!
+//! Invariant:
+//! - Never blocks on open (`O_NONBLOCK | O_NOCTTY | O_CLOEXEC`, pre-stat before open,
+//!   post-open `fstat` dev/ino verification, clears `O_NONBLOCK` before returning `File`).
+//! - Never silently truncates whole-file reads (`readAlloc` / `readFdAlloc` read up to
+//!   `max_bytes + 1` and return `Error.TooLarge` on overflow).
+//! - Link policy is determined strictly by the required `Policy.source` (no defaults):
+//!   - `.typed`, `.home_config`: follow intermediate directories and leaf symlinks.
+//!   - `.project`, `.field`, `.walk`: relative only (no leading `/`, no `..`), refuse
+//!     any symlink at any directory component or leaf (`Error.IsSymlink`).
+//!   - `.entry`: single safe path component (`isSafePathComponent`), leaf may be a symlink.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const Allocator = std.mem.Allocator;
+
+pub const Fd = std.posix.fd_t;
+pub const CWD: Fd = std.posix.AT.FDCWD;
+
+pub const Error = error{
+    NotFound,
+    NotDir,
+    IsSymlink,
+    PathEscape,
+    NotRegular,
+    Changed,
+    TooLarge,
+    AccessDenied,
+    Io,
+    OutOfMemory,
+};
+
+pub const Source = enum {
+    /// CLI argument, environment variable, or C ABI argument.
+    typed,
+    /// Implicit project path (`quickpack.yaml`, `quickpack.lock`, `./quickdevice.yaml`, `.qpk-history/*`, `.quickpack/*`, `.agents/...`).
+    project,
+    /// Relative path read from file contents (manifest `adapter:`, journal `prior=`/`stage=`, lock patch paths).
+    field,
+    /// Single path component below a `.typed` directory (model shard, `QUICKSILVER_BACKEND_PATH` entry).
+    entry,
+    /// Entry discovered by directory iteration (store, package tree, scan target, `.quickpack/backends`).
+    walk,
+    /// User home configuration (`~/.quickdevice/device.yaml`).
+    home_config,
+};
+
+/// Required open/write policy. Neither field has a default so every call site states its
+/// path source and byte bound explicitly.
+pub const Policy = struct {
+    source: Source,
+    max_bytes: usize,
+};
+
+pub const Kind = enum {
+    file,
+    directory,
+    symlink,
+    other,
+};
+
+pub const Stat = struct {
+    kind: Kind,
+    size: u64,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+};
+
+pub const File = struct {
+    fd: Fd,
+    size: u64,
+    mode: u32,
+
+    pub fn close(self: *File) void {
+        _ = std.c.close(self.fd);
+    }
+};
+
+pub const Dir = struct {
+    fd: Fd,
+
+    pub fn close(self: *Dir) void {
+        _ = std.c.close(self.fd);
+    }
+};
+
+pub const MappedFile = struct {
+    data: []align(std.heap.page_size_min) const u8,
+
+    pub fn adviseWillNeed(self: *const MappedFile) void {
+        if (self.data.len > 0) {
+            std.posix.madvise(@constCast(self.data.ptr), self.data.len, std.posix.MADV.WILLNEED) catch {};
+        }
+    }
+
+    pub fn close(self: *MappedFile) void {
+        if (self.data.len > 0) {
+            std.posix.munmap(self.data);
+        }
+        self.data = &.{};
+    }
+};
+
+pub const Entry = struct {
+    name: []const u8,
+    kind: Kind,
+    stat: Stat,
+};
+
+pub const SyncMethod = enum {
+    fullfsync,
+    fsync,
+};
+
+const c_sys = struct {
+    extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+    extern "c" fn fsync(fd: c_int) c_int;
+    extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
+    extern "c" fn mkdirat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t) c_int;
+    extern "c" fn renameat(olddirfd: c_int, oldpath: [*:0]const u8, newdirfd: c_int, newpath: [*:0]const u8) c_int;
+    extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
+    extern "c" fn umask(mask: std.c.mode_t) std.c.mode_t;
+    extern "c" fn getpid() c_int;
+};
+
+const DARWIN_F_FULLFSYNC: c_int = 51;
+var g_tmp_seq: std.atomic.Value(u64) = .init(1);
+
+const DIR_NOFOLLOW_FLAGS: std.posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+const DIR_FOLLOW_FLAGS: std.posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
+
+/// Validates that `name` is a safe single path component: non-empty, not `.` or `..`,
+/// containing no `..` substring, no `/` or `\` separators, and no embedded NUL bytes.
+/// Single owner for shard filenames (`src/weights.zig`, `packages/quickstream`) and `.entry` paths.
+pub fn isSafePathComponent(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    for (name) |ch| {
+        if (ch == '/' or ch == '\\' or ch == 0) return false;
+    }
+    return true;
+}
+
+fn kindFromMode(mode: u32) Kind {
+    return switch (mode & std.c.S.IFMT) {
+        std.c.S.IFREG => .file,
+        std.c.S.IFDIR => .directory,
+        std.c.S.IFLNK => .symlink,
+        else => .other,
+    };
+}
+
+fn mapErrno(err: anytype) Error {
+    return switch (err) {
+        .NOENT => Error.NotFound,
+        .NOTDIR => Error.NotDir,
+        .LOOP => Error.IsSymlink,
+        .ISDIR => Error.NotRegular,
+        .ACCES, .PERM => Error.AccessDenied,
+        .NAMETOOLONG => Error.PathEscape,
+        .AGAIN => Error.Io,
+        else => Error.Io,
+    };
+}
+
+fn mapPosixOpenErr(err: anyerror) Error {
+    return switch (err) {
+        error.FileNotFound => Error.NotFound,
+        error.NotDir => Error.NotDir,
+        error.SymLinkLoop => Error.IsSymlink,
+        error.IsDir => Error.NotRegular,
+        error.AccessDenied => Error.AccessDenied,
+        error.NameTooLong => Error.PathEscape,
+        error.WouldBlock => Error.Io,
+        else => Error.Io,
+    };
+}
+
+fn statAtZ(dir_fd: Fd, name_z: [*:0]const u8, follow: bool) Error!Stat {
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        var flags: u32 = std.os.linux.AT.NO_AUTOMOUNT;
+        if (!follow) flags |= std.os.linux.AT.SYMLINK_NOFOLLOW;
+        const rc = std.os.linux.statx(
+            dir_fd,
+            name_z,
+            flags,
+            .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true },
+            &stx,
+        );
+        const e = std.os.linux.errno(rc);
+        if (e != .SUCCESS) return mapErrno(e);
+        return .{
+            .kind = kindFromMode(stx.mode),
+            .size = stx.size,
+            .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
+            .ino = stx.ino,
+            .mode = stx.mode,
+        };
+    } else {
+        var st: std.c.Stat = undefined;
+        const rc = std.c.fstatat(dir_fd, name_z, &st, if (follow) 0 else std.c.AT.SYMLINK_NOFOLLOW);
+        const e = std.posix.errno(rc);
+        if (e != .SUCCESS) return mapErrno(e);
+        const mode_u32: u32 = @intCast(st.mode);
+        return .{
+            .kind = kindFromMode(mode_u32),
+            .size = if (st.size > 0) @intCast(st.size) else 0,
+            .dev = @bitCast(@as(i64, st.dev)),
+            .ino = @intCast(st.ino),
+            .mode = mode_u32,
+        };
+    }
+}
+
+/// Platform `fstat` / `statx(AT_EMPTY_PATH)` on an open file descriptor.
+pub fn fstatFd(fd: Fd) Error!Stat {
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            fd,
+            "",
+            std.os.linux.AT.EMPTY_PATH,
+            .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true },
+            &stx,
+        );
+        const e = std.os.linux.errno(rc);
+        if (e != .SUCCESS) return mapErrno(e);
+        return .{
+            .kind = kindFromMode(stx.mode),
+            .size = stx.size,
+            .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
+            .ino = stx.ino,
+            .mode = stx.mode,
+        };
+    } else {
+        var st: std.c.Stat = undefined;
+        const rc = std.c.fstat(fd, &st);
+        const e = std.posix.errno(rc);
+        if (e != .SUCCESS) return mapErrno(e);
+        const mode_u32: u32 = @intCast(st.mode);
+        return .{
+            .kind = kindFromMode(mode_u32),
+            .size = if (st.size > 0) @intCast(st.size) else 0,
+            .dev = @bitCast(@as(i64, st.dev)),
+            .ino = @intCast(st.ino),
+            .mode = mode_u32,
+        };
+    }
+}
+
+/// No-follow `fstatat` / `statx` of a child name relative to `dir_fd`.
+pub fn statNoFollow(allocator: Allocator, dir_fd: Fd, name: []const u8) Error!Stat {
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return Error.PathEscape;
+    const z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(z);
+    return statAtZ(dir_fd, z.ptr, false);
+}
+
+/// Follow-symlink `fstatat` / `statx` of `path` relative to `dir_fd`.
+pub fn statFollow(allocator: Allocator, dir_fd: Fd, path: []const u8) Error!Stat {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
+    const z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(z);
+    return statAtZ(dir_fd, z.ptr, true);
+}
+
+fn allowsFollowDirs(source: Source) bool {
+    return switch (source) {
+        .typed, .home_config => true,
+        .project, .field, .entry, .walk => false,
+    };
+}
+
+fn allowsFollowLeaf(source: Source) bool {
+    return switch (source) {
+        .typed, .home_config, .entry => true,
+        .project, .field, .walk => false,
+    };
+}
+
+fn validateNoFollowRelPath(path: []const u8) Error!void {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
+    if (path[0] == '/') return Error.PathEscape;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return Error.PathEscape;
+    }
+}
+
+/// Opens a directory step-by-step below `anchor_fd` without following symlinks.
+/// Rejects empty paths, leading/trailing `/`, empty segments (`//`), `.`, `..`, and NUL.
+pub fn openDirBeneath(allocator: Allocator, anchor_fd: Fd, rel: []const u8) Error!Dir {
+    if (rel.len == 0 or std.mem.indexOfScalar(u8, rel, 0) != null) return Error.PathEscape;
+    if (rel[0] == '/' or rel[rel.len - 1] == '/') return Error.PathEscape;
+    var cur: Fd = anchor_fd;
+    var owns = false;
+    errdefer if (owns) {
+        _ = std.c.close(cur);
+    };
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return Error.PathEscape;
+        }
+        const seg_z = try allocator.dupeSentinel(u8, seg, 0);
+        defer allocator.free(seg_z);
+        const st = try statAtZ(cur, seg_z.ptr, false);
+        if (st.kind == .symlink) return Error.IsSymlink;
+        if (st.kind != .directory) return Error.NotDir;
+        const next = std.posix.openatZ(cur, seg_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| {
+            return mapPosixOpenErr(err);
+        };
+        if (owns) _ = std.c.close(cur);
+        cur = next;
+        owns = true;
+    }
+    if (!owns) return Error.PathEscape;
+    return .{ .fd = cur };
+}
+
+fn walkNoFollowDirAllowDot(allocator: Allocator, anchor_fd: Fd, rel: []const u8) Error!Dir {
+    try validateNoFollowRelPath(rel);
+    var cur: Fd = anchor_fd;
+    var owns = false;
+    errdefer if (owns) {
+        _ = std.c.close(cur);
+    };
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        const seg_z = try allocator.dupeSentinel(u8, seg, 0);
+        defer allocator.free(seg_z);
+        const st = try statAtZ(cur, seg_z.ptr, false);
+        if (st.kind == .symlink) return Error.IsSymlink;
+        if (st.kind != .directory) return Error.NotDir;
+        const next = std.posix.openatZ(cur, seg_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| {
+            return mapPosixOpenErr(err);
+        };
+        if (owns) _ = std.c.close(cur);
+        cur = next;
+        owns = true;
+    }
+    if (!owns) {
+        const dup_fd = std.posix.openatZ(anchor_fd, ".", DIR_FOLLOW_FLAGS, 0) catch |err| {
+            return mapPosixOpenErr(err);
+        };
+        return .{ .fd = dup_fd };
+    }
+    return .{ .fd = cur };
+}
+
+/// Opens a directory according to `policy.source`.
+pub fn openDir(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: Policy) Error!Dir {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
+    switch (policy.source) {
+        .typed, .home_config => {
+            const z = try allocator.dupeSentinel(u8, path, 0);
+            defer allocator.free(z);
+            const st = try statAtZ(anchor_fd, z.ptr, true);
+            if (st.kind != .directory) return Error.NotDir;
+            const fd = std.posix.openatZ(anchor_fd, z.ptr, DIR_FOLLOW_FLAGS, 0) catch |err| {
+                return mapPosixOpenErr(err);
+            };
+            return .{ .fd = fd };
+        },
+        .entry => {
+            if (!isSafePathComponent(path)) return Error.PathEscape;
+            const z = try allocator.dupeSentinel(u8, path, 0);
+            defer allocator.free(z);
+            const st = try statAtZ(anchor_fd, z.ptr, true);
+            if (st.kind != .directory) return Error.NotDir;
+            const fd = std.posix.openatZ(anchor_fd, z.ptr, DIR_FOLLOW_FLAGS, 0) catch |err| {
+                return mapPosixOpenErr(err);
+            };
+            return .{ .fd = fd };
+        },
+        .project, .field, .walk => {
+            return walkNoFollowDirAllowDot(allocator, anchor_fd, path);
+        },
+    }
+}
+
+/// Walks and creates missing directories below `anchor_fd` according to `policy.source`.
+/// For `.project`/`.field`/`.walk`, every component is opened `O_NOFOLLOW` and any
+/// symlink component fails with `Error.IsSymlink`.
+pub fn makeDirBeneath(allocator: Allocator, anchor_fd: Fd, rel: []const u8, policy: Policy) Error!Dir {
+    if (rel.len == 0 or std.mem.indexOfScalar(u8, rel, 0) != null) return Error.PathEscape;
+    const follow = allowsFollowDirs(policy.source);
+    if (!follow) {
+        if (policy.source == .entry) {
+            if (!isSafePathComponent(rel)) return Error.PathEscape;
+        } else {
+            try validateNoFollowRelPath(rel);
+        }
+    }
+
+    var cur: Fd = anchor_fd;
+    var owns = false;
+    errdefer if (owns) {
+        _ = std.c.close(cur);
+    };
+
+    var body = rel;
+    if (follow and rel[0] == '/') {
+        const root_fd = std.posix.openatZ(CWD, "/", DIR_FOLLOW_FLAGS, 0) catch |err| {
+            return mapPosixOpenErr(err);
+        };
+        cur = root_fd;
+        owns = true;
+        body = rel[1..];
+    }
+
+    var it = std.mem.splitScalar(u8, body, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        const seg_z = try allocator.dupeSentinel(u8, seg, 0);
+        defer allocator.free(seg_z);
+
+        const open_flags = if (follow) DIR_FOLLOW_FLAGS else DIR_NOFOLLOW_FLAGS;
+        if (statAtZ(cur, seg_z.ptr, follow)) |st| {
+            if (!follow and st.kind == .symlink) return Error.IsSymlink;
+            if (st.kind != .directory) return Error.NotDir;
+        } else |err| switch (err) {
+            Error.NotFound => {
+                const rc = c_sys.mkdirat(cur, seg_z.ptr, 0o755);
+                if (rc != 0) {
+                    const e = std.posix.errno(rc);
+                    if (e != .EXIST) return mapErrno(e);
+                    const st2 = try statAtZ(cur, seg_z.ptr, follow);
+                    if (!follow and st2.kind == .symlink) return Error.IsSymlink;
+                    if (st2.kind != .directory) return Error.NotDir;
+                }
+            },
+            else => return err,
+        }
+        const next = std.posix.openatZ(cur, seg_z.ptr, open_flags, 0) catch |err| {
+            return mapPosixOpenErr(err);
+        };
+        if (owns) _ = std.c.close(cur);
+        cur = next;
+        owns = true;
+    }
+
+    if (!owns) {
+        const dup_fd = std.posix.openatZ(anchor_fd, ".", DIR_FOLLOW_FLAGS, 0) catch |err| {
+            return mapPosixOpenErr(err);
+        };
+        return .{ .fd = dup_fd };
+    }
+    return .{ .fd = cur };
+}
+
+pub const Iterator = struct {
+    allocator: Allocator,
+    dir_fd: Fd,
+    raw: *std.c.DIR,
+
+    pub fn deinit(self: *Iterator) void {
+        _ = std.c.closedir(self.raw);
+    }
+
+    /// Returns the next non-dot entry with its no-follow `Stat` and `Kind`.
+    /// The returned `name` slice is valid until the next `next()` or `deinit()`.
+    pub fn next(self: *Iterator) Error!?Entry {
+        while (true) {
+            std.c._errno().* = 0;
+            const ent = std.c.readdir(self.raw) orelse {
+                const err_no = std.c._errno().*;
+                if (err_no != 0) return Error.Io;
+                return null;
+            };
+            const name_ptr: [*:0]const u8 = @ptrCast(&ent.name);
+            const name = std.mem.sliceTo(name_ptr, 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            const st = try statAtZ(self.dir_fd, name_ptr, false);
+            return .{
+                .name = name,
+                .kind = st.kind,
+                .stat = st,
+            };
+        }
+    }
+};
+
+/// Opens a directory iterator over `dir_fd` without consuming `dir_fd` (reopens `"."`
+/// relative to `dir_fd` before passing to `fdopendir`).
+pub fn iterate(allocator: Allocator, dir_fd: Fd) Error!Iterator {
+    const dup_fd = std.posix.openatZ(dir_fd, ".", DIR_FOLLOW_FLAGS, 0) catch |err| {
+        return mapPosixOpenErr(err);
+    };
+    const raw = std.c.fdopendir(dup_fd) orelse {
+        _ = std.c.close(dup_fd);
+        return Error.Io;
+    };
+    return .{
+        .allocator = allocator,
+        .dir_fd = dir_fd,
+        .raw = raw,
+    };
+}
+
+/// Reads the target string of a symlink `name` below `dir_fd`.
+pub fn readLinkAt(allocator: Allocator, dir_fd: Fd, name: []const u8) Error![]u8 {
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return Error.PathEscape;
+    const z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(z);
+    var buf: [4096]u8 = undefined;
+    const n = std.c.readlinkat(dir_fd, z.ptr, &buf, buf.len);
+    if (n < 0) {
+        const e = std.posix.errno(n);
+        if (e == .INVAL) return Error.NotRegular;
+        return mapErrno(e);
+    }
+    const len: usize = @intCast(n);
+    if (len >= buf.len) return Error.PathEscape;
+    return try allocator.dupe(u8, buf[0..len]);
+}
+
+const ResolvedParent = struct {
+    fd: Fd,
+    owns: bool,
+    leaf: []const u8,
+    parent_slice: []const u8,
+
+    fn close(self: *ResolvedParent) void {
+        if (self.owns) _ = std.c.close(self.fd);
+    }
+};
+
+fn splitParentLeaf(path: []const u8, allow_abs: bool) Error!struct { parent: []const u8, leaf: []const u8 } {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
+    if (!allow_abs and path[0] == '/') return Error.PathEscape;
+    if (path[path.len - 1] == '/') return Error.NotRegular;
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+    if (slash) |idx| {
+        const leaf = path[idx + 1 ..];
+        if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) {
+            return Error.PathEscape;
+        }
+        const parent = if (idx == 0) "/" else path[0..idx];
+        return .{ .parent = parent, .leaf = leaf };
+    }
+    if (std.mem.eql(u8, path, ".") or std.mem.eql(u8, path, "..")) return Error.PathEscape;
+    return .{ .parent = "", .leaf = path };
+}
+
+fn resolveParentForOpen(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    policy: Policy,
+) Error!ResolvedParent {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
+    switch (policy.source) {
+        .entry => {
+            if (!isSafePathComponent(path)) return Error.PathEscape;
+            return .{ .fd = anchor_fd, .owns = false, .leaf = path, .parent_slice = "" };
+        },
+        .project, .field, .walk => {
+            try validateNoFollowRelPath(path);
+            const parts = try splitParentLeaf(path, false);
+            if (parts.parent.len == 0) {
+                return .{ .fd = anchor_fd, .owns = false, .leaf = parts.leaf, .parent_slice = "" };
+            }
+            const dir = try walkNoFollowDirAllowDot(allocator, anchor_fd, parts.parent);
+            return .{ .fd = dir.fd, .owns = true, .leaf = parts.leaf, .parent_slice = parts.parent };
+        },
+        .typed, .home_config => {
+            const parts = try splitParentLeaf(path, true);
+            if (parts.parent.len == 0) {
+                return .{ .fd = anchor_fd, .owns = false, .leaf = parts.leaf, .parent_slice = "" };
+            }
+            const dir = try openDir(allocator, anchor_fd, parts.parent, policy);
+            return .{ .fd = dir.fd, .owns = true, .leaf = parts.leaf, .parent_slice = parts.parent };
+        },
+    }
+}
+
+fn clearNonBlock(fd: Fd) Error!void {
+    const fl = c_sys.fcntl(fd, std.c.F.GETFL);
+    if (fl < 0) return Error.Io;
+    const nonblock_u32: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
+    const nonblock_bit: c_int = @intCast(nonblock_u32);
+    if ((fl & nonblock_bit) != 0) {
+        if (c_sys.fcntl(fd, std.c.F.SETFL, fl & ~nonblock_bit) < 0) return Error.Io;
+    }
+}
+
+/// Opens a regular file enforcing the 5-step open rule:
+/// 1. Validate path per `policy.source`.
+/// 2. Walk parent directories per source link policy.
+/// 3. Pre-stat leaf (no-follow unless allowed); refuse non-regular / refused symlink before open.
+/// 4. `openat(O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC [| O_NOFOLLOW])`.
+/// 5. `fstat` fd: verify regular file + matching `(dev, ino)` (`Changed` on mismatch),
+///    check `max_bytes` (`TooLarge`), clear `O_NONBLOCK`.
+pub fn openFile(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: Policy) Error!File {
+    var parent = try resolveParentForOpen(allocator, anchor_fd, path, policy);
+    defer parent.close();
+
+    const follow_leaf = allowsFollowLeaf(policy.source);
+    const leaf_z = try allocator.dupeSentinel(u8, parent.leaf, 0);
+    defer allocator.free(leaf_z);
+
+    const pre = try statAtZ(parent.fd, leaf_z.ptr, follow_leaf);
+    if (!follow_leaf and pre.kind == .symlink) return Error.IsSymlink;
+    if (pre.kind != .file) return Error.NotRegular;
+
+    const open_flags: std.posix.O = .{
+        .ACCMODE = .RDONLY,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+        .CLOEXEC = true,
+        .NOFOLLOW = !follow_leaf,
+    };
+    const fd = std.posix.openatZ(parent.fd, leaf_z.ptr, open_flags, 0) catch |err| {
+        return mapPosixOpenErr(err);
+    };
+    errdefer _ = std.c.close(fd);
+
+    const post = try fstatFd(fd);
+    if (post.kind != .file or post.dev != pre.dev or post.ino != pre.ino) {
+        return Error.Changed;
+    }
+    if (post.size > policy.max_bytes) return Error.TooLarge;
+    try clearNonBlock(fd);
+
+    return .{
+        .fd = fd,
+        .size = post.size,
+        .mode = post.mode,
+    };
+}
+
+/// Reads an already-open regular file descriptor to EOF, refusing any stream exceeding
+/// `max_bytes` with `Error.TooLarge` (never truncates). Works on size-0 procfs files.
+pub fn readFdAlloc(allocator: Allocator, fd: Fd, max_bytes: usize) Error![]u8 {
+    const st = try fstatFd(fd);
+    if (st.size > max_bytes) return Error.TooLarge;
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (st.size > 0 and st.size <= max_bytes and st.size <= 1024 * 1024) {
+        try out.ensureTotalCapacity(allocator, @intCast(st.size));
+    }
+
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        const remaining = max_bytes - out.items.len;
+        const want: usize = if (remaining < chunk.len) remaining + 1 else chunk.len;
+        const n = std.posix.read(fd, chunk[0..want]) catch return Error.Io;
+        if (n == 0) break;
+        if (n > remaining) return Error.TooLarge;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Opens and reads a whole regular file up to `policy.max_bytes`, failing with
+/// `Error.TooLarge` if the file exceeds `policy.max_bytes`.
+pub fn readAlloc(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: Policy) Error![]u8 {
+    var f = try openFile(allocator, anchor_fd, path, policy);
+    defer f.close();
+    return readFdAlloc(allocator, f.fd, policy.max_bytes);
+}
+
+/// Explicitly reads at most `max_bytes` from an already-open `File` (intended only for
+/// prefix/header inspection such as SPDX/copyright header scans).
+pub fn readPrefix(allocator: Allocator, file: *const File, max_bytes: usize) Error![]u8 {
+    return readFdPrefix(allocator, file.fd, max_bytes);
+}
+
+/// Explicitly reads at most `max_bytes` from an open file descriptor.
+pub fn readFdPrefix(allocator: Allocator, fd: Fd, max_bytes: usize) Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var chunk: [16 * 1024]u8 = undefined;
+    while (out.items.len < max_bytes) {
+        const want = @min(chunk.len, max_bytes - out.items.len);
+        const n = std.posix.read(fd, chunk[0..want]) catch return Error.Io;
+        if (n == 0) break;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Computes SHA-256 directly over in-memory bytes (use for files that are parsed).
+pub fn sha256Bytes(bytes: []const u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(bytes);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Lowercase hex SHA-256 over in-memory bytes.
+pub fn sha256BytesHex(bytes: []const u8) [64]u8 {
+    const digest = sha256Bytes(bytes);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Computes SHA-256 by streaming an open `File` (use for unparsed binary/tree files).
+pub fn sha256Stream(file: *const File) Error![32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(file.fd, &buf) catch return Error.Io;
+        if (n == 0) break;
+        h.update(buf[0..n]);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Lowercase hex SHA-256 by streaming an open `File`.
+pub fn sha256StreamHex(file: *const File) Error![64]u8 {
+    const digest = try sha256Stream(file);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Opens a regular file via `openFile`, refuses size 0 before mapping, and returns
+/// a read-only `MAP_PRIVATE` mapping.
+pub fn mapReadOnly(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: Policy) Error!MappedFile {
+    var f = try openFile(allocator, anchor_fd, path, policy);
+    defer f.close();
+    if (f.size == 0) return Error.NotRegular;
+    const len: usize = std.math.cast(usize, f.size) orelse return Error.TooLarge;
+    const mapped = std.posix.mmap(
+        null,
+        len,
+        .{ .READ = true },
+        .{ .TYPE = .PRIVATE },
+        f.fd,
+        0,
+    ) catch return Error.Io;
+    return .{ .data = mapped };
+}
+
+/// Validates a path before passing it to `dlopen(path)`: refuses bare names (no `/`) and
+/// `@`-prefixed loader tokens (`@rpath/...`, `@loader_path/...`), then runs the full
+/// `openFile` check and closes the fd.
+pub fn checkLoadable(allocator: Allocator, path: []const u8, policy: Policy) Error!void {
+    if (path.len == 0 or path[0] == '@' or std.mem.indexOfScalar(u8, path, '/') == null) {
+        return Error.PathEscape;
+    }
+    var f = try openFile(allocator, CWD, path, policy);
+    f.close();
+}
+
+/// Validates a single component inside an already-open directory before passing its joined
+/// path to `dlopen`.
+pub fn checkLoadableInDir(allocator: Allocator, dir_fd: Fd, name: []const u8, policy: Policy) Error!void {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    var f = try openFile(allocator, dir_fd, name, policy);
+    f.close();
+}
+
+fn isUnsupportedSyncErr(err: anytype) bool {
+    if (err == .INVAL or err == .ROFS) return true;
+    if (comptime @hasField(@TypeOf(err), "OPNOTSUPP")) {
+        if (err == @field(@TypeOf(err), "OPNOTSUPP")) return true;
+    }
+    if (comptime @hasField(@TypeOf(err), "NOTSUP")) {
+        if (err == @field(@TypeOf(err), "NOTSUP")) return true;
+    }
+    if (comptime @hasField(@TypeOf(err), "NOTTY")) {
+        if (err == @field(@TypeOf(err), "NOTTY")) return true;
+    }
+    return false;
+}
+
+/// Durably syncs a file or directory descriptor (`F_FULLFSYNC` on macOS with `fsync`
+/// fallback on unsupported operations; `fsync` on Linux).
+pub fn syncFd(fd: Fd) Error!SyncMethod {
+    if (builtin.os.tag == .macos) {
+        const frc = c_sys.fcntl(fd, DARWIN_F_FULLFSYNC);
+        if (frc == 0) return .fullfsync;
+        const ferr = std.posix.errno(frc);
+        if (!isUnsupportedSyncErr(ferr)) return Error.Io;
+    }
+    const rc = c_sys.fsync(fd);
+    if (rc == 0) return .fsync;
+    const err = std.posix.errno(rc);
+    if (isUnsupportedSyncErr(err)) return .fsync;
+    return Error.Io;
+}
+
+fn writeAllFd(fd: Fd, bytes: []const u8) Error!void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = std.c.write(fd, bytes.ptr + written, bytes.len - written);
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return mapErrno(std.posix.errno(n));
+        }
+        if (n == 0) return Error.Io;
+        written += @intCast(n);
+    }
+}
+
+/// Cap the leaf part in temp names `.<leaf>.fsopen-xxxxxx` at 240 bytes so the full
+/// temp name never exceeds POSIX `NAME_MAX` (255 bytes = 1 + 240 + 8 + 6).
+const MAX_TEMP_LEAF_PREFIX: usize = 240;
+
+fn tempLeafPrefix(leaf: []const u8) []const u8 {
+    return leaf[0..@min(leaf.len, MAX_TEMP_LEAF_PREFIX)];
+}
+
+fn replaceInParent(
+    allocator: Allocator,
+    parent_fd: Fd,
+    leaf: []const u8,
+    bytes: []const u8,
+    existing_mode: ?u32,
+) Error!void {
+    const leaf_z = try allocator.dupeSentinel(u8, leaf, 0);
+    defer allocator.free(leaf_z);
+    const leaf_prefix = tempLeafPrefix(leaf);
+
+    var tmp_fd: Fd = undefined;
+    var tmp_name_z: [:0]u8 = undefined;
+    var created = false;
+
+    const pid: u32 = @bitCast(c_sys.getpid());
+    var attempt: u32 = 0;
+    while (attempt < 8) : (attempt += 1) {
+        const seq = g_tmp_seq.fetchAdd(1, .monotonic);
+        const tag: u24 = @truncate((seq ^ (@as(u64, pid) << 8)) +% attempt);
+        const candidate = try std.fmt.allocPrintSentinel(
+            allocator,
+            ".{s}.fsopen-{x:0>6}",
+            .{ leaf_prefix, tag },
+            0,
+        );
+        const open_res = std.posix.openatZ(parent_fd, candidate.ptr, .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .EXCL = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        }, 0o600);
+        if (open_res) |fd| {
+            tmp_fd = fd;
+            tmp_name_z = candidate;
+            created = true;
+            break;
+        } else |err| {
+            allocator.free(candidate);
+            if (err == error.PathAlreadyExists) continue;
+            return mapPosixOpenErr(err);
+        }
+    }
+    if (!created) return Error.Io;
+    defer allocator.free(tmp_name_z);
+
+    var renamed = false;
+    errdefer if (!renamed) {
+        _ = c_sys.unlinkat(parent_fd, tmp_name_z.ptr, 0);
+    };
+
+    {
+        var fd_closed = false;
+        errdefer if (!fd_closed) {
+            _ = std.c.close(tmp_fd);
+        };
+
+        const target_mode: std.c.mode_t = if (existing_mode) |m|
+            @intCast(m & 0o7777)
+        else blk_umask: {
+            const old_mask = c_sys.umask(0o077);
+            _ = c_sys.umask(old_mask);
+            break :blk_umask @intCast((@as(u32, 0o666) & ~@as(u32, @intCast(old_mask))) & 0o7777);
+        };
+        if (c_sys.fchmod(tmp_fd, target_mode) != 0) {
+            return mapErrno(std.posix.errno(@as(c_int, -1)));
+        }
+
+        try writeAllFd(tmp_fd, bytes);
+        _ = try syncFd(tmp_fd);
+        _ = std.c.close(tmp_fd);
+        fd_closed = true;
+    }
+
+    const rrc = c_sys.renameat(parent_fd, tmp_name_z.ptr, parent_fd, leaf_z.ptr);
+    if (rrc != 0) return mapErrno(std.posix.errno(rrc));
+    renamed = true;
+    _ = try syncFd(parent_fd);
+}
+
+/// Atomically writes or replaces a file using temp-file + `fchmod` + `syncFd` + `renameat`
+/// + parent `syncFd` (design Appendix A).
+/// - `.project`/`.field`/`.walk`: creates missing parent folders with no-follow walk,
+///   refuses any symlink component or symlink target (`Error.IsSymlink`), keeps the link untouched.
+/// - `.typed`/`.home_config`: resolves a symlink target ONCE and replaces the target in its
+///   own parent folder (refusing chained symlinks or non-regular targets).
+pub fn replaceFile(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    bytes: []const u8,
+    policy: Policy,
+) Error!void {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
+    const follow = allowsFollowDirs(policy.source);
+    if (!follow) {
+        if (policy.source == .entry) {
+            if (!isSafePathComponent(path)) return Error.PathEscape;
+        } else {
+            try validateNoFollowRelPath(path);
+        }
+    }
+
+    const parts = try splitParentLeaf(path, follow);
+    var parent_fd: Fd = anchor_fd;
+    var owns_parent = false;
+    defer if (owns_parent) {
+        _ = std.c.close(parent_fd);
+    };
+
+    if (parts.parent.len > 0) {
+        const dir = try makeDirBeneath(allocator, anchor_fd, parts.parent, policy);
+        parent_fd = dir.fd;
+        owns_parent = true;
+    } else if (anchor_fd == CWD) {
+        parent_fd = std.posix.openatZ(CWD, ".", DIR_FOLLOW_FLAGS, 0) catch |err| {
+            return mapPosixOpenErr(err);
+        };
+        owns_parent = true;
+    }
+
+    const leaf_z = try allocator.dupeSentinel(u8, parts.leaf, 0);
+    defer allocator.free(leaf_z);
+
+    if (statAtZ(parent_fd, leaf_z.ptr, false)) |st| {
+        if (st.kind == .symlink) {
+            if (!allowsFollowLeaf(policy.source)) return Error.IsSymlink;
+            // `.typed` / `.home_config` / `.entry`: resolve the symlink ONCE and replace
+            // the target in its own parent folder.
+            const target = try readLinkAt(allocator, parent_fd, parts.leaf);
+            defer allocator.free(target);
+            const resolved = if (target.len > 0 and target[0] == '/')
+                try allocator.dupe(u8, target)
+            else if (parts.parent.len > 0)
+                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ parts.parent, target })
+            else
+                try allocator.dupe(u8, target);
+            defer allocator.free(resolved);
+
+            const tparts = try splitParentLeaf(resolved, true);
+            var tparent_fd: Fd = anchor_fd;
+            var owns_tparent = false;
+            defer if (owns_tparent) {
+                _ = std.c.close(tparent_fd);
+            };
+            if (tparts.parent.len > 0) {
+                const tdir = try openDir(allocator, anchor_fd, tparts.parent, policy);
+                tparent_fd = tdir.fd;
+                owns_tparent = true;
+            } else if (anchor_fd == CWD) {
+                tparent_fd = std.posix.openatZ(CWD, ".", DIR_FOLLOW_FLAGS, 0) catch |err| {
+                    return mapPosixOpenErr(err);
+                };
+                owns_tparent = true;
+            }
+            const tleaf_z = try allocator.dupeSentinel(u8, tparts.leaf, 0);
+            defer allocator.free(tleaf_z);
+
+            var tmode: ?u32 = null;
+            if (statAtZ(tparent_fd, tleaf_z.ptr, false)) |tst| {
+                if (tst.kind == .symlink) return Error.IsSymlink;
+                if (tst.kind != .file) return Error.NotRegular;
+                tmode = tst.mode;
+            } else |err| switch (err) {
+                Error.NotFound => {},
+                else => return err,
+            }
+            return replaceInParent(allocator, tparent_fd, tparts.leaf, bytes, tmode);
+        }
+        if (st.kind != .file) return Error.NotRegular;
+        return replaceInParent(allocator, parent_fd, parts.leaf, bytes, st.mode);
+    } else |err| switch (err) {
+        Error.NotFound => return replaceInParent(allocator, parent_fd, parts.leaf, bytes, null),
+        else => return err,
+    }
+}
+
+/// Removes stale crash-leftover temp files matching `.<leaf[0..min(len,240)]>.fsopen-*` in `parent_fd`.
+pub fn removeStaleTemps(allocator: Allocator, parent_fd: Fd, name: []const u8) Error!usize {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    const prefix = try std.fmt.allocPrint(allocator, ".{s}.fsopen-", .{tempLeafPrefix(name)});
+    defer allocator.free(prefix);
+
+    var to_unlink: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (to_unlink.items) |n| allocator.free(n);
+        to_unlink.deinit(allocator);
+    }
+
+    var it = try iterate(allocator, parent_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (ent.kind == .file and std.mem.startsWith(u8, ent.name, prefix)) {
+            try to_unlink.append(allocator, try allocator.dupe(u8, ent.name));
+        }
+    }
+
+    var removed: usize = 0;
+    for (to_unlink.items) |fname| {
+        const z = try allocator.dupeSentinel(u8, fname, 0);
+        defer allocator.free(z);
+        if (c_sys.unlinkat(parent_fd, z.ptr, 0) == 0) {
+            removed += 1;
+        }
+    }
+    return removed;
+}

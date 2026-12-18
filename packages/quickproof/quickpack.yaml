@@ -4,9 +4,6 @@ package:
   kind: lib
   license: Apache-2.0
   description: Compiler-backed extraction and Lean contracts for Quicksilver
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
 scripts:
   build: cd quicksilver && lake build
   test: bash check.sh

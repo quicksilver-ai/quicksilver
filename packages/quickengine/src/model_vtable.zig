@@ -128,7 +128,8 @@ pub const QsModelVtable = extern struct {
         out_logits: [*]QsLogitsView,
     ) callconv(.c) abi.Verdict,
 
-    // Optional speculative drafting & target verification (engine worker thread only)
+    // Optional speculative drafting & target verification (engine worker thread only).
+    // `out_draft_probs` is optional ranking metadata only and is never read by the verifier.
     draft_step: ?*const fn (
         model: *anyopaque,
         seq: u64,

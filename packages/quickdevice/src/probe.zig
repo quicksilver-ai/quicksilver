@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const devmatch = @import("devmatch.zig");
@@ -636,33 +637,6 @@ pub fn applyCatalogEntry(allocator: Allocator, profile: *DeviceProfile, entry: *
     }
 }
 
-// ── POSIX File Helper (works cleanly from C ABI without requiring `std.Io`) ──
-
-pub fn readFileAllocPosix(allocator: Allocator, path: []const u8, max_bytes: usize) ![]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-
-    const fd = try std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        path_z,
-        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
-        0,
-    );
-    defer _ = std.c.close(fd);
-
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var buf: [4096]u8 = undefined;
-    while (out.items.len < max_bytes) {
-        const want = @min(buf.len, max_bytes - out.items.len);
-        const n = std.posix.read(fd, buf[0..want]) catch return error.ReadFailed;
-        if (n == 0) break;
-        try out.appendSlice(allocator, buf[0..n]);
-    }
-    return out.toOwnedSlice(allocator);
-}
-
 // ── macOS Probing (`sysctlbyname` + lazy `qd_metal_probe`) ───────────────────
 
 pub const QdMetalInfo = extern struct {
@@ -962,10 +936,17 @@ pub fn preferCard(vendor: u16, index: u32, current: u16, current_index: u32) boo
     return current == 0 or (if (discrete != previous) discrete else index < current_index);
 }
 
+/// Reads a Linux sysfs attribute file through `fsopen`.
+/// Reads a Linux sysfs attribute file. Linux sysfs attributes report `st_size = PAGE_SIZE`
+/// (4 KiB on 4K kernels, 64 KiB on 64K-page arm64 kernels), so the read cap is 64 KiB.
+pub fn readSysfsAttr(allocator: Allocator, path: []const u8) ![]u8 {
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 64 * 1024 });
+}
+
 fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
     if (builtin.os.tag != .linux) return;
 
-    if (readFileAllocPosix(allocator, "/proc/cpuinfo", 2 * 1024 * 1024)) |cpu_txt| {
+    if (fsopen.readAlloc(allocator, fsopen.CWD, "/proc/cpuinfo", .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 })) |cpu_txt| {
         defer allocator.free(cpu_txt);
         const parsed = parseProcCpuinfo(cpu_txt);
         profile.cpu_cores = parsed.cpu_cores;
@@ -974,7 +955,7 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
         }
     } else |_| {}
 
-    if (readFileAllocPosix(allocator, "/proc/sys/kernel/osrelease", 4096)) |osrel| {
+    if (fsopen.readAlloc(allocator, fsopen.CWD, "/proc/sys/kernel/osrelease", .{ .source = .typed, .max_bytes = 4096 })) |osrel| {
         defer allocator.free(osrel);
         const clean = std.mem.trim(u8, osrel, " \t\r\n");
         if (clean.len > 0) try profile.setOsVersion(allocator, clean);
@@ -986,74 +967,83 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
     var drm_vram_gb: u32 = 0;
 
     // 1. Scan `/sys/class/drm/card*` for discrete/integrated GPUs.
-    if (std.c.opendir("/sys/class/drm")) |drm_dir| {
-        defer _ = std.c.closedir(drm_dir);
-        while (std.c.readdir(drm_dir)) |ent| {
-            const ename = std.mem.sliceTo(&ent.name, 0);
-            if (!std.mem.startsWith(u8, ename, "card")) continue;
-            // Skip connector entries like `card0-DP-1`.
-            if (std.mem.indexOfScalar(u8, ename, '-') != null) continue;
+    if (fsopen.openDir(allocator, fsopen.CWD, "/sys/class/drm", .{ .source = .typed, .max_bytes = 0 })) |drm_val| {
+        var drm_dir = drm_val;
+        defer drm_dir.close();
+        if (fsopen.iterate(allocator, drm_dir.fd)) |it_val| {
+            var drm_it = it_val;
+            defer drm_it.deinit();
+            while (drm_it.next() catch null) |ent| {
+                const ename = ent.name;
+                if (!std.mem.startsWith(u8, ename, "card")) continue;
+                // Skip connector entries like `card0-DP-1`.
+                if (std.mem.indexOfScalar(u8, ename, '-') != null) continue;
 
-            const vpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/vendor", .{ename});
-            defer allocator.free(vpath);
-            const vtxt = readFileAllocPosix(allocator, vpath, 64) catch continue;
-            defer allocator.free(vtxt);
-            const vid = parseHexU16(vtxt) orelse continue;
+                const vpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/vendor", .{ename});
+                defer allocator.free(vpath);
+                const vtxt = readSysfsAttr(allocator, vpath) catch continue;
+                defer allocator.free(vtxt);
+                const vid = parseHexU16(vtxt) orelse continue;
 
-            const dpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/device", .{ename});
-            defer allocator.free(dpath);
-            var did: u16 = 0;
-            if (readFileAllocPosix(allocator, dpath, 64)) |dtxt| {
-                defer allocator.free(dtxt);
-                did = parseHexU16(dtxt) orelse 0;
-            } else |_| {}
-
-            // Prefer AMD (0x1002) or NVIDIA (0x10de) discrete GPUs over Intel iGPU if multiple cards exist.
-            const index = std.fmt.parseInt(u32, ename[4..], 10) catch continue;
-            if (vid != 0 and preferCard(vid, index, pci_vendor, card_index)) {
-                card_index = index;
-                drm_vram_gb = 0;
-                pci_vendor = vid;
-                pci_device = did;
-
-                const vrampath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/mem_info_vram_total", .{ename});
-                defer allocator.free(vrampath);
-                if (readFileAllocPosix(allocator, vrampath, 64)) |vrtxt| {
-                    defer allocator.free(vrtxt);
-                    const vr_clean = std.mem.trim(u8, vrtxt, " \t\r\n");
-                    if (std.fmt.parseInt(u64, vr_clean, 10)) |vbytes| {
-                        drm_vram_gb = devmatch.bytesToMemoryGb(vbytes);
-                    } else |_| {}
+                const dpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/device", .{ename});
+                defer allocator.free(dpath);
+                var did: u16 = 0;
+                if (readSysfsAttr(allocator, dpath)) |dtxt| {
+                    defer allocator.free(dtxt);
+                    did = parseHexU16(dtxt) orelse 0;
                 } else |_| {}
+
+                // Prefer AMD (0x1002) or NVIDIA (0x10de) discrete GPUs over Intel iGPU if multiple cards exist.
+                const index = std.fmt.parseInt(u32, ename[4..], 10) catch continue;
+                if (vid != 0 and preferCard(vid, index, pci_vendor, card_index)) {
+                    card_index = index;
+                    drm_vram_gb = 0;
+                    pci_vendor = vid;
+                    pci_device = did;
+
+                    const vrampath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/mem_info_vram_total", .{ename});
+                    defer allocator.free(vrampath);
+                    if (readSysfsAttr(allocator, vrampath)) |vrtxt| {
+                        defer allocator.free(vrtxt);
+                        const vr_clean = std.mem.trim(u8, vrtxt, " \t\r\n");
+                        if (std.fmt.parseInt(u64, vr_clean, 10)) |vbytes| {
+                            drm_vram_gb = devmatch.bytesToMemoryGb(vbytes);
+                        } else |_| {}
+                    } else |_| {}
+                }
             }
-        }
-    }
+        } else |_| {}
+    } else |_| {}
 
     // 2. Scan AMD KFD topology (`/sys/class/kfd/kfd/topology/nodes/*/properties`) for RDNA4 / HIP GPUs.
     var kfd_candidates: std.ArrayListUnmanaged(KfdNodeCandidate) = .empty;
     defer kfd_candidates.deinit(allocator);
-    if (std.c.opendir("/sys/class/kfd/kfd/topology/nodes")) |kfd_dir| {
-        defer _ = std.c.closedir(kfd_dir);
-        while (std.c.readdir(kfd_dir)) |ent| {
-            const ename = std.mem.sliceTo(&ent.name, 0);
-            if (std.mem.eql(u8, ename, ".") or std.mem.eql(u8, ename, "..")) continue;
-            const index = std.fmt.parseInt(u32, ename, 10) catch continue;
-            const ppath = try std.fmt.allocPrint(allocator, "/sys/class/kfd/kfd/topology/nodes/{s}/properties", .{ename});
-            defer allocator.free(ppath);
-            const ptxt = readFileAllocPosix(allocator, ppath, 64 * 1024) catch continue;
-            defer allocator.free(ptxt);
-            const kfd = parseKfdProperties(ptxt);
-            if (kfd.gfx_target_version == 0) continue;
-            if (pci_vendor != 0 and pci_vendor != 0x1002) continue;
-            if (pci_vendor == 0x1002 and kfd.drm_render_minor != 0) {
-                const render = try std.fmt.allocPrintSentinel(allocator, "/sys/class/drm/card{d}/device/drm/renderD{d}", .{ card_index, kfd.drm_render_minor }, 0);
-                defer allocator.free(render);
-                const dir = std.c.opendir(render) orelse continue;
-                _ = std.c.closedir(dir);
-            } else if (pci_vendor != 0) continue;
-            try kfd_candidates.append(allocator, .{ .node_index = index, .props = kfd });
-        }
-    }
+    if (fsopen.openDir(allocator, fsopen.CWD, "/sys/class/kfd/kfd/topology/nodes", .{ .source = .typed, .max_bytes = 0 })) |kfd_val| {
+        var kfd_dir = kfd_val;
+        defer kfd_dir.close();
+        if (fsopen.iterate(allocator, kfd_dir.fd)) |it_val| {
+            var kfd_it = it_val;
+            defer kfd_it.deinit();
+            while (kfd_it.next() catch null) |ent| {
+                const ename = ent.name;
+                const index = std.fmt.parseInt(u32, ename, 10) catch continue;
+                const ppath = try std.fmt.allocPrint(allocator, "/sys/class/kfd/kfd/topology/nodes/{s}/properties", .{ename});
+                defer allocator.free(ppath);
+                const ptxt = readSysfsAttr(allocator, ppath) catch continue;
+                defer allocator.free(ptxt);
+                const kfd = parseKfdProperties(ptxt);
+                if (kfd.gfx_target_version == 0) continue;
+                if (pci_vendor != 0 and pci_vendor != 0x1002) continue;
+                if (pci_vendor == 0x1002 and kfd.drm_render_minor != 0) {
+                    const render = try std.fmt.allocPrint(allocator, "/sys/class/drm/card{d}/device/drm/renderD{d}", .{ card_index, kfd.drm_render_minor });
+                    defer allocator.free(render);
+                    var rdir = fsopen.openDir(allocator, fsopen.CWD, render, .{ .source = .typed, .max_bytes = 0 }) catch continue;
+                    rdir.close();
+                } else if (pci_vendor != 0) continue;
+                try kfd_candidates.append(allocator, .{ .node_index = index, .props = kfd });
+            }
+        } else |_| {}
+    } else |_| {}
     if (pickKfdNode(kfd_candidates.items)) |best| {
         const kfd = best.props;
         profile.vendor = .amd;
@@ -1093,7 +1083,7 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
         }
     } else if (pci_vendor == 0x10de) {
         profile.vendor = .nvidia;
-        if (readFileAllocPosix(allocator, "/proc/driver/nvidia/version", 4096)) |nv_ver| {
+        if (fsopen.readAlloc(allocator, fsopen.CWD, "/proc/driver/nvidia/version", .{ .source = .typed, .max_bytes = 4096 })) |nv_ver| {
             defer allocator.free(nv_ver);
             const first_line = std.mem.sliceTo(nv_ver, '\n');
             const clean = std.mem.trim(u8, first_line, " \t\r");
@@ -1119,9 +1109,13 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
 
 // ── Overlay Discovery & Unified `probeHost` Entry Point ──────────────────────
 
-pub fn loadOverlayFileIfExists(allocator: Allocator, path: []const u8) !?yaml.ProfileOverlay {
-    const raw = readFileAllocPosix(allocator, path, 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => return null,
+fn loadOverlayWithSource(allocator: Allocator, path: []const u8, origin: prof.Origin) !?yaml.ProfileOverlay {
+    const raw = (switch (origin) {
+        .user => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .home_config, .max_bytes = 1024 * 1024 }),
+        .project => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .project, .max_bytes = 1024 * 1024 }),
+        else => fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 1024 * 1024 }),
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => return null,
         else => return err,
     };
     defer allocator.free(raw);
@@ -1129,8 +1123,12 @@ pub fn loadOverlayFileIfExists(allocator: Allocator, path: []const u8) !?yaml.Pr
     return ov;
 }
 
+pub fn loadOverlayFileIfExists(allocator: Allocator, path: []const u8) !?yaml.ProfileOverlay {
+    return loadOverlayWithSource(allocator, path, .explicit);
+}
+
 fn applyOverlayPathIfExists(allocator: Allocator, profile: *DeviceProfile, path: []const u8, source: prof.Origin) !void {
-    const ov_opt = try loadOverlayFileIfExists(allocator, path);
+    const ov_opt = try loadOverlayWithSource(allocator, path, source);
     if (ov_opt == null and (source == .environment or source == .explicit)) return error.FileNotFound;
     if (ov_opt) |ov_val| {
         var ov = ov_val;

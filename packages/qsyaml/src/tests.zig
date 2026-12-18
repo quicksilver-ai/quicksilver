@@ -306,9 +306,21 @@ test "qsyaml: writeScalar round-trip on every Section 4 typed scalar and special
         "0",
         "010",
         "0x1F",
+        "0,,x10",
+        "0_x10",
         "0o77",
+        "0,,o77",
         "0b101",
+        "0,,b10",
         "1_000",
+        ",123",
+        "-,123",
+        "+,0x10",
+        "0,",
+        ":foo",
+        ":1",
+        "-2024-01-01T00:00:00Z",
+        "2024-01-01T00:00:00+0530",
         "-1",
         "+1",
         "7900",
@@ -379,5 +391,65 @@ test "qsyaml: fuzz arbitrary and adversarial bytes never crash, leak, or exceed 
         };
         defer doc.deinit();
         try testing.expect(len <= 200);
+    }
+}
+
+test "qsyaml: Psych ScalarScanner separator-stripped ints, symbols, and timestamps are typed plain scalars" {
+    // Minimized reproduction from oracle seed 0x86c539542b7fea05 (`sub_0: 0,,x10`) plus
+    // sibling Psych ScalarScanner#tokenize non-string forms that pass plain-scalar grammar.
+    const typed_cases = [_][]const u8{
+        "0,,x10",
+        "0_x10",
+        "0,,b10",
+        "0,,o77",
+        "-,123",
+        "+,0x10",
+        "0,",
+        "-2024-01-01T00:00:00Z",
+        "2024-01-01T00:00:00+0530",
+        "2024-01-01T00:00:00-530",
+    };
+    for (typed_cases) |tok| {
+        try testing.expect(qsyaml.isTypedPlainScalar(tok));
+        const val_doc = try std.fmt.allocPrint(alloc, "sub_0: {s}\n", .{tok});
+        defer alloc.free(val_doc);
+        var d = try qsyaml.parse(alloc, val_doc, .{});
+        defer d.deinit();
+        const m = try d.asMap(null);
+        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("sub_0", null));
+
+        const key_doc = try std.fmt.allocPrint(alloc, "{s}: ok\n", .{tok});
+        defer alloc.free(key_doc);
+        try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, key_doc, .{}));
+    }
+
+    // Leading `,` / `:` scalars are also classified typed (so writeScalar quotes them)
+    // and refused in plain form by the subset grammar.
+    for ([_][]const u8{ ",123", ":foo", ":1" }) |tok| {
+        try testing.expect(qsyaml.isTypedPlainScalar(tok));
+        const val_doc = try std.fmt.allocPrint(alloc, "sub_0: {s}\n", .{tok});
+        defer alloc.free(val_doc);
+        try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, val_doc, .{}));
+    }
+
+    // Positive controls that Psych tokenizes as String must remain untyped plain strings.
+    const plain_strings = [_][]const u8{
+        "_123",
+        "w._105",
+        "0.6.0",
+        "sha256:deadbeef",
+        "a:b",
+        "0,,x",
+        "0_a",
+        "-2024-01-01",
+    };
+    for (plain_strings) |tok| {
+        try testing.expect(!qsyaml.isTypedPlainScalar(tok));
+        const doc_bytes = try std.fmt.allocPrint(alloc, "{s}: {s}\n", .{ tok, tok });
+        defer alloc.free(doc_bytes);
+        var d = try qsyaml.parse(alloc, doc_bytes, .{});
+        defer d.deinit();
+        const m = try d.asMap(null);
+        try testing.expectEqualStrings(tok, try m.getString(tok, null));
     }
 }

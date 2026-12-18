@@ -2935,3 +2935,136 @@ test "M19/M08: shared exact-match language and vendor alias normalization" {
     try testing.expect(dm.accepts(&dev, &.{ .features = &.{"nax_int8"} }).matched);
     try testing.expect(!dm.accepts(&dev, &.{ .features = &.{"nax_bf16_only"} }).matched);
 }
+
+test "golden (pre-fsopen): qs_device_load_file and loadOverlayFileIfExists round-trip regular and symlinked typed paths" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile.yaml", .data = M5_ULTRA_YAML });
+    const prof_path = try std.fmt.allocPrint(a, "{s}/profile.yaml", .{root});
+    defer a.free(prof_path);
+    const prof_path_z = try a.dupeSentinel(u8, prof_path, 0);
+    defer a.free(prof_path_z);
+
+    // Symlink to the profile (typed CLI/C-ABI paths follow symlinks).
+    const link_path = try std.fmt.allocPrint(a, "{s}/profile-link.yaml", .{root});
+    defer a.free(link_path);
+    const link_path_z = try a.dupeSentinel(u8, link_path, 0);
+    defer a.free(link_path_z);
+    const c_sym = struct {
+        extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+    };
+    try testing.expectEqual(@as(c_int, 0), c_sym.symlink("profile.yaml", link_path_z.ptr));
+
+    const h1 = qd.c_abi.qs_device_load_file(prof_path_z.ptr) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free(h1);
+    const h2 = qd.c_abi.qs_device_load_file(link_path_z.ptr) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free(h2);
+
+    var n1: usize = 0;
+    const y1 = qd.c_abi.qs_device_to_yaml(h1, &n1) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free_string(y1);
+    var n2: usize = 0;
+    const y2 = qd.c_abi.qs_device_to_yaml(h2, &n2) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free_string(y2);
+    try testing.expectEqualStrings(y1[0..n1], y2[0..n2]);
+    try testing.expect(std.mem.indexOf(u8, y1[0..n1], "device_id: apple-m5-ultra-80c") != null);
+
+    // Overlay load: regular returns overlay, missing returns null.
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay.yaml", .data = "name: golden-ov\n" });
+    const ov_path = try std.fmt.allocPrint(a, "{s}/overlay.yaml", .{root});
+    defer a.free(ov_path);
+    var ov = (try qd.probe.loadOverlayFileIfExists(a, ov_path)).?;
+    defer ov.deinit(a);
+    try testing.expectEqualStrings("golden-ov", ov.name.?);
+
+    const missing_path = try std.fmt.allocPrint(a, "{s}/does-not-exist.yaml", .{root});
+    defer a.free(missing_path);
+    try testing.expect((try qd.probe.loadOverlayFileIfExists(a, missing_path)) == null);
+}
+
+test "fsopen (#368, #425, D01-D03): qs_device_load_file and loadOverlayFileIfExists refuse FIFO and cap+1 oversize" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+
+    // 1. Over-cap profile (> 2 MiB) refused with TooLarge (no silent truncation).
+    const big_prof = try a.alloc(u8, 2 * 1024 * 1024 + 32);
+    defer a.free(big_prof);
+    const hdr = "# ";
+    @memcpy(big_prof[0..hdr.len], hdr);
+    @memset(big_prof[hdr.len..], 'c');
+    const suffix = "\nname: dropped-past-limit\n";
+    @memcpy(big_prof[big_prof.len - suffix.len ..], suffix);
+    try tmp.dir.writeFile(io, .{ .sub_path = "big_profile.yaml", .data = big_prof });
+    const big_prof_path = try std.fmt.allocPrint(a, "{s}/big_profile.yaml", .{root});
+    defer a.free(big_prof_path);
+    const big_prof_z = try a.dupeSentinel(u8, big_prof_path, 0);
+    defer a.free(big_prof_z);
+    try testing.expect(qd.c_abi.qs_device_load_file(big_prof_z.ptr) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "TooLarge") != null);
+
+    // 2. Over-cap overlay (> 1 MiB) refused with TooLarge (no silent truncation).
+    const big_ov = try a.alloc(u8, 1024 * 1024 + 1);
+    defer a.free(big_ov);
+    @memcpy(big_ov[0..hdr.len], hdr);
+    @memset(big_ov[hdr.len..], 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big_overlay.yaml", .data = big_ov });
+    const big_ov_path = try std.fmt.allocPrint(a, "{s}/big_overlay.yaml", .{root});
+    defer a.free(big_ov_path);
+    try testing.expectError(error.TooLarge, qd.probe.loadOverlayFileIfExists(a, big_ov_path));
+
+    // 3. FIFO refused immediately without hanging in both qs_device_load_file and loadOverlayFileIfExists.
+    const fifo_path = try std.fmt.allocPrint(a, "{s}/trap.yaml", .{root});
+    defer a.free(fifo_path);
+    const fifo_z = try a.dupeSentinel(u8, fifo_path, 0);
+    defer a.free(fifo_z);
+    const c_fn = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+        extern "c" fn usleep(usec: u32) c_int;
+    };
+    try testing.expectEqual(@as(c_int, 0), c_fn.mkfifo(fifo_z.ptr, 0o600));
+
+    const WCtx = struct {
+        path_z: [*:0]const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        rescued: std.atomic.Value(bool) = .init(false),
+    };
+    var wctx: WCtx = .{ .path_z = fifo_z.ptr };
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *WCtx) void {
+            var i: usize = 0;
+            while (i < 200) : (i += 1) {
+                if (ctx.done.load(.acquire)) return;
+                _ = c_fn.usleep(10_000);
+            }
+            if (ctx.done.load(.acquire)) return;
+            ctx.rescued.store(true, .release);
+            const fd = std.posix.openatZ(std.posix.AT.FDCWD, ctx.path_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, 0) catch return;
+            _ = std.c.close(fd);
+        }
+    }.run, .{&wctx});
+
+    try testing.expect(qd.c_abi.qs_device_load_file(fifo_z.ptr) == null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "NotRegular") != null);
+    try testing.expectError(error.NotRegular, qd.probe.loadOverlayFileIfExists(a, fifo_path));
+    wctx.done.store(true, .release);
+    t.join();
+    try testing.expect(!wctx.rescued.load(.acquire));
+}
+
+test "fsopen (Linux sysfs): probe.readSysfsAttr reads /sys/class/net/lo/address despite PAGE_SIZE st_size" {
+    if (@import("builtin").os.tag != .linux) return;
+    const a = testing.allocator;
+    const raw = try qd.probe.readSysfsAttr(a, "/sys/class/net/lo/address");
+    defer a.free(raw);
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    try testing.expectEqualStrings("00:00:00:00:00:00", trimmed);
+}

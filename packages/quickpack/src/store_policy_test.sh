@@ -352,4 +352,24 @@ if grep -Fq "pkg_entry_sym" log; then
     exit 1
 fi
 
+# #451: FIFO at quickpack.yaml, --recipe, and --device fail closed immediately
+# without hanging (under a 5s alarm).
+mkdir -p "$work/fifoproj"
+cd "$work/fifoproj"
+mkfifo quickpack.yaml
+reject perl -e 'alarm 5; exec @ARGV' "$qpk" list
+grep -q NotRegular log
+rm quickpack.yaml
+cat > quickpack.yaml <<'YAML'
+package:
+  name: fifoapp
+  version: 0.1.0
+  license: MIT
+YAML
+mkfifo recipe.fifo prof.fifo
+reject perl -e 'alarm 5; exec @ARGV' "$qpk" recipe inspect recipe.fifo
+grep -q NotRegular log
+reject perl -e 'alarm 5; exec @ARGV' "$qpk" list --device ./prof.fifo
+grep -q NotRegular log
+
 echo "Store path owner policy checks passed"

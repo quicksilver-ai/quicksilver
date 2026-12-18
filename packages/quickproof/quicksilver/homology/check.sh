@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Generate METAL-HOMOLOGY.tsv fresh from compiler ASTs (L46 / #238).
 # Fails closed when MLX_SRC is missing; status column stays unverified until the verdict ledger folds it.
+# Also fails when a committed binding parse-tree export (targets/bindings/*.parsed.json) is stale.
 set -euo pipefail
 
 DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +15,8 @@ while [[ $# -gt 0 ]]; do
         *) echo "Usage: check.sh [--output FILE]" >&2; exit 2 ;;
     esac
 done
+
+python3 "$DIR/generate.py" --binding-exports-only --map "$QS_DIR/targets/homology-map.tsv"
 
 if [[ -z ${MLX_SRC:-} || ! -d ${MLX_SRC:-} ]]; then
     echo "INCOMPLETE: MLX_SRC must point to the pinned Stock MLX 0.33.0 checkout (Metal homology AST generation unverified)" >&2

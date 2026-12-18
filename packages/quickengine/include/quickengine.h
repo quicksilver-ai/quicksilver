@@ -489,7 +489,9 @@ typedef struct QsModelVtable {
                          bool is_last_chunk, QsLogitsView* out_logits);
     QsVerdict (*decode_step)(void* model, QsSpanU64 seqs, QsSpanU32 tokens, QsLogitsView* out_logits);
 
-    /* optional speculative drafting & verify (engine worker thread only) */
+    /* optional speculative drafting & verify (engine worker thread only).
+       `out_draft_probs` is optional ranking metadata only and is never read by the verifier:
+       verification draws from the target distribution and compares against each drafted token. */
     QsVerdict (*draft_step)(void* model, uint64_t seq, uint32_t last_token, uint32_t max_draft,
                             uint32_t* out_draft_tokens, float* out_draft_probs, uint32_t* out_n_draft);
     QsVerdict (*verify_step)(void* model, uint64_t seq, uint32_t root_token,

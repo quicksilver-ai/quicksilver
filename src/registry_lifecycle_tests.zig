@@ -1173,3 +1173,60 @@ test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
         }
     }
 }
+
+test "fsopen (C07, C08): loadBackendPlugin and scanBackendDir refuse bare/@ names and FIFOs without hanging" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // Bare name (no `/`) and `@`-prefixed loader token refused before dlopen.
+    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadBackendPlugin("libquickmetal.dylib"));
+    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadBackendPlugin("@rpath/libquickmetal.dylib"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "fifo_dir");
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    const scan_dir = try std.fmt.allocPrint(allocator, "{s}/fifo_dir", .{root});
+    defer allocator.free(scan_dir);
+    const fifo_lib = try std.fmt.allocPrint(allocator, "{s}/fifo_dir/libquickmetal{s}", .{ root, dylibSuffix() });
+    defer allocator.free(fifo_lib);
+    const fifo_z = try allocator.dupeSentinel(u8, fifo_lib, 0);
+    defer allocator.free(fifo_z);
+
+    const c_fn = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+        extern "c" fn usleep(usec: u32) c_int;
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_fn.mkfifo(fifo_z.ptr, 0o600));
+
+    const WCtx = struct {
+        path_z: [*:0]const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        rescued: std.atomic.Value(bool) = .init(false),
+    };
+    var wctx: WCtx = .{ .path_z = fifo_z.ptr };
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *WCtx) void {
+            var i: usize = 0;
+            while (i < 200) : (i += 1) {
+                if (ctx.done.load(.acquire)) return;
+                _ = c_fn.usleep(10_000);
+            }
+            if (ctx.done.load(.acquire)) return;
+            ctx.rescued.store(true, .release);
+            const fd = std.posix.openatZ(std.posix.AT.FDCWD, ctx.path_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, 0) catch return;
+            _ = std.c.close(fd);
+        }
+    }.run, .{&wctx});
+
+    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadBackendPlugin(fifo_z));
+    try std.testing.expectEqual(@as(usize, 0), reg.scanBackendDirForTest(scan_dir));
+    try std.testing.expect(reg.discoveryFailureCount() > 0);
+
+    wctx.done.store(true, .release);
+    t.join();
+    try std.testing.expect(!wctx.rescued.load(.acquire));
+}

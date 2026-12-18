@@ -33,8 +33,11 @@ repo=$(pin repo)
 commit=$(pin commit)
 llvm_sha=$(pin llvm_sha256)
 air_sha=$(pin air_manifest_sha256)
+claim=$(pin claim)
 [[ $commit =~ ^[0-9a-f]{40}$ && $llvm_sha =~ ^[0-9a-f]{64}$ && $air_sha =~ ^[0-9a-f]{64}$ ]] ||
     { echo "proof gate: llvmlean.pin holds a malformed commit or sha256" >&2; exit 1; }
+[[ $claim =~ ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$ ]] ||
+    { echo "proof gate: llvmlean.pin holds a malformed claim name" >&2; exit 1; }
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -70,7 +73,7 @@ if [[ ! -f $manifest ]]; then
 fi
 python3 -I "$gate/text-guard.py" "$src/lean" "$manifest"
 rc=0
-(cd "$src/lean" && lake env lean --run "$gate/ProofGate.lean" "$manifest" "$out" \
+(cd "$src/lean" && lake env lean --run "$gate/ProofGate.lean" "$manifest" "$out" "$claim" \
     "$GATE_COMMIT_SHA" "$GATE_RUN_ID" "$GATE_WORKFLOW_IDENTITY" "$commit" "$llvm_sha" "$air_sha") || rc=$?
 [[ -f $out ]] || { echo "proof gate: ProofGate.lean wrote no $out (exit $rc)" >&2; exit 1; }
 python3 -I "$gate/validate.py" "$out" "$GATE_COMMIT_SHA" "$GATE_RUN_ID" "$GATE_WORKFLOW_IDENTITY"

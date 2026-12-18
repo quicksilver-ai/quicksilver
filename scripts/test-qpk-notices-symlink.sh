@@ -166,4 +166,15 @@ if ! git -C "$work/pubabs" tag -l | grep -q .; then
     echo "FAIL: absolute publish created no tag for a regular notices file" >&2
     exit 1
 fi
+
+# 11. In-project leaf symlink (target is inside the project root):
+#     must still be refused, leaving the symlink and its in-project target untouched.
+printf 'INSIDE-SECRET\n' > inside_target.md
+ln -s inside_target.md inside_link.md
+expect_refused "notices --write (in-project symlink target)" "$qpk" notices --write inside_link.md
+if [ ! -L inside_link.md ]; then
+    echo "FAIL: in-project symlink was replaced or removed" >&2
+    exit 1
+fi
+expect_unchanged inside_target.md 'INSIDE-SECRET'
 echo "test-qpk-notices-symlink: ok"
