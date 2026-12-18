@@ -132,9 +132,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 12) {
+    if (args.len < 11 or ((args.len - 11) % 3) != 0) {
         std.debug.print(
-            "usage: qs-fusion-neg-check <zig_exe> <bad_zig> <fusion_root> <qs_root> <qs_metal_c> <qf_root> <common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
+            "usage: qs-fusion-neg-check <zig_exe> <bad_zig> <fusion_root> <qs_root> <qs_metal_c> <common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out> [--core-dep <name> <path>]...\n",
             .{},
         );
         std.process.exit(2);
@@ -145,12 +145,29 @@ pub fn main(init: std.process.Init) !void {
     const fusion_root = args[3];
     const qs_root = args[4];
     const qs_metal_c = args[5];
-    const qf_root = args[6];
-    const common_inc = args[7];
-    const gen_dir = args[8];
-    const neg_cpp = args[9];
-    const neg_matrix_cpp = args[10];
-    const stamp_out = args[11];
+    const common_inc = args[6];
+    const gen_dir = args[7];
+    const neg_cpp = args[8];
+    const neg_matrix_cpp = args[9];
+    const stamp_out = args[10];
+
+    const CoreDep = struct {
+        name: []const u8,
+        path: []const u8,
+    };
+    var core_deps: std.ArrayListUnmanaged(CoreDep) = .empty;
+    defer core_deps.deinit(allocator);
+    var has_fsopen = false;
+    var arg_i: usize = 11;
+    while (arg_i < args.len) : (arg_i += 3) {
+        if (!std.mem.eql(u8, args[arg_i], "--core-dep")) {
+            std.debug.print("unexpected flag '{s}' (expected --core-dep)\n", .{args[arg_i]});
+            std.process.exit(2);
+        }
+        const dep_name = args[arg_i + 1];
+        if (std.mem.eql(u8, dep_name, "fsopen")) has_fsopen = true;
+        try core_deps.append(allocator, .{ .name = dep_name, .path = args[arg_i + 2] });
+    }
 
     const work_dir = try std.fmt.allocPrint(allocator, "{s}.work", .{stamp_out});
     defer allocator.free(work_dir);
@@ -170,32 +187,49 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(m_qs);
     const m_metal_c = try std.fmt.allocPrint(allocator, "-Mqs_metal_c={s}", .{qs_metal_c});
     defer allocator.free(m_metal_c);
-    const m_qf = try std.fmt.allocPrint(allocator, "-Mquickformats={s}", .{qf_root});
-    defer allocator.free(m_qf);
+
+    var owned_flags: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned_flags.items) |s| allocator.free(s);
+        owned_flags.deinit(allocator);
+    }
+    var zig_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer zig_argv.deinit(allocator);
+
+    try zig_argv.appendSlice(allocator, &.{
+        zig_exe,
+        "build-obj",
+        "-fno-emit-bin",
+        "--dep",
+        "quickgroup_fusion",
+        m_root,
+        "--dep",
+        "quicksilver",
+        "--dep",
+        "quickformats",
+        m_fusion,
+        "--dep",
+        "qs_metal_c",
+    });
+    for (core_deps.items) |d| {
+        try zig_argv.appendSlice(allocator, &.{ "--dep", d.name });
+    }
+    try zig_argv.appendSlice(allocator, &.{ m_qs, m_metal_c });
+    for (core_deps.items) |d| {
+        if (has_fsopen and std.mem.eql(u8, d.name, "quickformats")) {
+            try zig_argv.appendSlice(allocator, &.{ "--dep", "fsopen" });
+        }
+        const m_flag = try std.fmt.allocPrint(allocator, "-M{s}={s}", .{ d.name, d.path });
+        try owned_flags.append(allocator, m_flag);
+        try zig_argv.append(allocator, m_flag);
+    }
 
     // 1. Negative Zig comptime graph check.
     try runExpectFail(
         allocator,
         init.io,
         "bad_graph_comptime.zig",
-        &.{
-            zig_exe,
-            "build-obj",
-            "-fno-emit-bin",
-            "--dep",
-            "quickgroup_fusion",
-            m_root,
-            "--dep",
-            "quicksilver",
-            "--dep",
-            "quickformats",
-            m_fusion,
-            "--dep",
-            "qs_metal_c",
-            m_qs,
-            m_metal_c,
-            m_qf,
-        },
+        zig_argv.items,
         &.{ "parent=", "child=", "slot=", "rule=", "reason=" },
     );
 

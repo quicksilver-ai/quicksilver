@@ -12,6 +12,7 @@
 //!   - `QuantWeight` + `quantLinear`: unified multi-format quantized linear dispatch
 
 const std = @import("std");
+const op_contract = @import("op_contract");
 const types = @import("../types.zig");
 const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
@@ -105,8 +106,154 @@ const QsGdnStepParams = extern struct {
     DV: u32,
 };
 
+pub const RmsNormResidualArg = enum(u8) {
+    x = 0,
+    residual = 1,
+    weight = 2,
+    x_out = 3,
+    normed = 4,
+};
+
+pub const RmsNormResidualRoute = enum(u8) {
+    metal = 0,
+};
+
+pub const RmsNormResidualDims = struct {
+    M: u32,
+    H: u32,
+};
+
+/// Kernel entry points dispatched by each `RmsNormResidualRoute` (verified by the route-to-kernel table test).
+pub const rms_norm_residual_route_kernels = std.enums.EnumArray(RmsNormResidualRoute, []const [:0]const u8).init(.{
+    .metal = &.{"qs_llm_rmsnorm_residual_bf16"},
+});
+
+fn rmsNormResidualDims(
+    facts: *const op_contract.Facts(RmsNormResidualArg),
+    _: void,
+) op_contract.Error!op_contract.Need(RmsNormResidualArg, RmsNormResidualDims) {
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    if (xf.ndim == 0) return error.InvalidShape;
+    const H = try op_contract.checkedPosDimU32(xf.shape[xf.ndim - 1]);
+    const total = try op_contract.checkedElemCount(xf);
+    const M_u64 = total / H;
+    if (M_u64 > op_contract.index_limit) return error.InvalidShape;
+    return .{
+        .dims = .{ .M = @intCast(M_u64), .H = H },
+        .elems = .init(.{
+            .x = total,
+            .residual = total,
+            .weight = H,
+            .x_out = total,
+            .normed = total,
+        }),
+    };
+}
+
+/// Argument contract for `rmsNormResidual` (`src/metal/qs_llm.metal:24-72`):
+/// - `x_out` is `buffer_rw` (`qs_llm.metal:47` stores `xo[h]`, `:65/:69` loads `xo[h]`) with `in_place_with = .x`.
+/// - `normed` is `buffer_wo` (`qs_llm.metal:65, :69` stores `no[h]` only, never loads it).
+/// - `weight` is optional, `row_contiguous` on `.metal` (`qs_llm.metal:65` reads `w[h]`), with `extent = .at_least`.
+pub const rms_norm_residual_contract: op_contract.OpContract(
+    RmsNormResidualArg,
+    RmsNormResidualRoute,
+    void,
+    RmsNormResidualDims,
+) = .{
+    .args = .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.at_least_1,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .residual = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(RmsNormResidualArg.x),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .weight = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(RmsNormResidualArg.x),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .x_out = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(RmsNormResidualArg.x),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = @intFromEnum(RmsNormResidualArg.x),
+        },
+        .normed = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(RmsNormResidualArg.x),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .dims = rmsNormResidualDims,
+};
+
+fn rmsNormResidualRoute(dev: Device) Error!RmsNormResidualRoute {
+    return switch (dev.vt.kind) {
+        .metal => .metal,
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchRmsNormResidualMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    residual: Tensor,
+    weight: ?Tensor,
+    x_out: Tensor,
+    normed: Tensor,
+    eps: f32,
+    v: op_contract.Validated(RmsNormResidualRoute, RmsNormResidualDims),
+) Error!void {
+    if (v.dims.M == 0) return;
+    const params: QsRmsResParams = .{
+        .M = v.dims.M,
+        .H = v.dims.H,
+        .eps = eps,
+        .has_weight = if (weight != null) 1 else 0,
+    };
+    const pso = try getLlmPso(dev, cache, rms_norm_residual_route_kernels.get(v.route)[0]);
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(residual, 1);
+    try enc.setTensorReadOnly(weight orelse x, 2);
+    try enc.setTensor(x_out, 3);
+    try enc.setTensor(normed, 4);
+    try enc.setValue(QsRmsResParams, &params, 5);
+    try enc.dispatchThreadgroups(.{ v.dims.M, 1, 1 }, .{ 256, 1, 1 });
+}
+
 /// Fused residual add + RMSNorm: `x_out = x + residual; normed = rms_norm(x_out, weight, eps)`.
-/// In-place safe when `x_out` aliases `x`.
+/// In-place safe when `x_out` aliases `x` identically; all other output overlaps are refused.
 pub fn rmsNormResidual(
     dev: Device,
     cache: *PipelineCache,
@@ -118,34 +265,18 @@ pub fn rmsNormResidual(
     normed: Tensor,
     eps: f32,
 ) Error!void {
-    if (x.dtype != .bfloat16 or residual.dtype != .bfloat16 or x_out.dtype != .bfloat16 or normed.dtype != .bfloat16) {
-        return Error.InvalidDType;
+    const r = try rmsNormResidualRoute(dev);
+    const facts: op_contract.Facts(RmsNormResidualArg) = .init(.{
+        .x = x.facts(),
+        .residual = residual.facts(),
+        .weight = if (weight) |w| w.facts() else null,
+        .x_out = x_out.facts(),
+        .normed = normed.facts(),
+    });
+    const v = try op_contract.validate(&rms_norm_residual_contract, r, &facts, {});
+    switch (v.route) {
+        .metal => try dispatchRmsNormResidualMetal(dev, cache, enc, x, residual, weight, x_out, normed, eps, v),
     }
-    if (x.ndim == 0 or !x.isRowContiguous() or !residual.isRowContiguous() or !x_out.isRowContiguous() or !normed.isRowContiguous()) {
-        return Error.InvalidShape;
-    }
-    const H: u32 = @intCast(x.shape[x.ndim - 1]);
-    if (H == 0) return Error.InvalidShape;
-    const total = x.elemCount();
-    if (residual.elemCount() != total or x_out.elemCount() != total or normed.elemCount() != total) {
-        return Error.InvalidShape;
-    }
-    if (weight) |w| {
-        if (w.dtype != .bfloat16 or w.elemCount() < H) return Error.InvalidShape;
-    }
-    const M: u32 = @intCast(total / H);
-    if (M == 0) return;
-
-    const params: QsRmsResParams = .{ .M = M, .H = H, .eps = eps, .has_weight = if (weight != null) 1 else 0 };
-    const pso = try getLlmPso(dev, cache, "qs_llm_rmsnorm_residual_bf16");
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(residual, 1);
-    try enc.setTensorReadOnly(weight orelse x, 2);
-    try enc.setTensor(x_out, 3);
-    try enc.setTensor(normed, 4);
-    try enc.setValue(QsRmsResParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ 256, 1, 1 });
 }
 
 /// Fused split Gate+Up activation (`gate_up [..., 2*I]` -> `out [..., I]`).

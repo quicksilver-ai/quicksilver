@@ -3,8 +3,9 @@
 const std = @import("std");
 const qs_metal_c = @import("qs_metal_c");
 const qf = @import("quickformats");
+const op_contract = @import("op_contract");
 
-pub const MAX_DIMS: usize = 8;
+pub const MAX_DIMS: usize = op_contract.MAX_DIMS;
 pub const MAX_METAL_BUFFERS: u32 = @intCast(qs_metal_c.QS_METAL_MAX_BUFFERS);
 pub const MIN_METAL_BUFFER_LEN: usize = @intCast(qs_metal_c.QS_METAL_MIN_BUFFER_LEN);
 pub const MAX_INLINE_BYTES: usize = 4096;
@@ -93,65 +94,25 @@ pub fn isMlxMathOrder() bool {
     return getMathOrder() == .mlx;
 }
 
-pub const DType = enum(u8) {
-    bool_ = 0,
-    uint8 = 1,
-    uint16 = 2,
-    uint32 = 3,
-    uint64 = 4,
-    int8 = 5,
-    int16 = 6,
-    int32 = 7,
-    int64 = 8,
-    float16 = 9,
-    float32 = 10,
-    bfloat16 = 11,
+pub const DType = op_contract.DType;
 
-    pub fn byteSize(self: DType) usize {
-        return switch (self) {
-            .bool_, .uint8, .int8 => 1,
-            .uint16, .int16, .float16, .bfloat16 => 2,
-            .uint32, .int32, .float32 => 4,
-            .uint64, .int64 => 8,
-        };
-    }
-
-    /// Exact MSL type string matching MLX `CustomKernel` (`get_type_string`).
-    pub fn mslName(self: DType) []const u8 {
-        return switch (self) {
-            .bool_ => "bool",
-            .uint8 => "uint8_t",
-            .uint16 => "uint16_t",
-            .uint32 => "uint32_t",
-            .uint64 => "uint64_t",
-            .int8 => "int8_t",
-            .int16 => "int16_t",
-            .int32 => "int32_t",
-            .int64 => "int64_t",
-            .float16 => "half",
-            .float32 => "float",
-            .bfloat16 => "bfloat16_t",
-        };
-    }
-
-    /// Exhaustive conversion from `DType` to `quickformats.DTypeTag`.
-    pub fn toDTypeTag(self: DType) qf.DTypeTag {
-        return switch (self) {
-            .bool_ => .bool_,
-            .uint8 => .uint8,
-            .uint16 => .uint16,
-            .uint32 => .uint32,
-            .uint64 => .uint64,
-            .int8 => .int8,
-            .int16 => .int16,
-            .int32 => .int32,
-            .int64 => .int64,
-            .float16 => .float16,
-            .float32 => .float32,
-            .bfloat16 => .bfloat16,
-        };
-    }
-};
+/// Exhaustive conversion from `DType` to `quickformats.DTypeTag`.
+pub fn dtypeToTag(self: DType) qf.DTypeTag {
+    return switch (self) {
+        .bool_ => .bool_,
+        .uint8 => .uint8,
+        .uint16 => .uint16,
+        .uint32 => .uint32,
+        .uint64 => .uint64,
+        .int8 => .int8,
+        .int16 => .int16,
+        .int32 => .int32,
+        .int64 => .int64,
+        .float16 => .float16,
+        .float32 => .float32,
+        .bfloat16 => .bfloat16,
+    };
+}
 
 /// Lightweight non-owning view of a Metal buffer (or small inline bytes `<= 4096 B`) + tensor metadata.
 /// Copying a `Tensor` is O(1) with zero allocation and zero reference-count traffic.
@@ -236,16 +197,26 @@ pub const Tensor = struct {
         return self.strides[0..self.ndim];
     }
 
+    /// Builds decoupled `op_contract.ArgFacts` so `op_contract` validates without importing `Tensor`.
+    pub fn facts(self: Tensor) op_contract.ArgFacts {
+        const buf_id: usize = if (self.mtl_buf) |p|
+            @intFromPtr(p)
+        else if (self.inline_ptr) |p|
+            @intFromPtr(p)
+        else
+            0;
+        return .{
+            .dtype = self.dtype,
+            .ndim = self.ndim,
+            .shape = self.shape,
+            .strides = self.strides,
+            .buffer_id = buf_id,
+            .byte_offset = self.byte_offset,
+        };
+    }
+
     pub fn isRowContiguous(self: Tensor) bool {
-        if (self.ndim == 0) return true;
-        var expected: i64 = 1;
-        var i: usize = self.ndim;
-        while (i > 0) {
-            i -= 1;
-            if (self.shape[i] != 1 and self.strides[i] != expected) return false;
-            expected *%= @as(i64, self.shape[i]);
-        }
-        return true;
+        return (op_contract.layoutOf(self.facts()) catch return false) == .row_contiguous;
     }
 
     /// Zero-copy reshape of a row-contiguous tensor.

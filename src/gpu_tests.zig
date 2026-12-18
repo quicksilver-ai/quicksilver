@@ -3818,6 +3818,11 @@ test "gpu: L1.3 rmsNormResidual and fusedGeglu parity vs llm_ref" {
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
+        // A5 (E01): strided weight (stride 2) must be refused before any GPU dispatch.
+        var strided_weight = try arena.allocTensor(&.{@intCast(2 * H)}, .bfloat16);
+        strided_weight.shape[0] = @intCast(H);
+        strided_weight.strides[0] = 2;
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, residual, strided_weight, x_out, normed, 1e-5));
         try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, residual, weight, x_out, normed, 1e-5);
         try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_alias, residual, null, x_alias, normed_unweighted, 1e-5);
         enc.end();

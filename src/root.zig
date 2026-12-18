@@ -13,6 +13,7 @@ const std = @import("std");
 pub const backend = @import("backend/backend.zig");
 pub const ext = @import("ext/root.zig");
 pub const mlx = @import("mlx_compat/mlx.zig");
+pub const op_contract = @import("op_contract");
 pub const types = @import("types.zig");
 pub const device = @import("device.zig");
 pub const buffer = @import("buffer.zig");
