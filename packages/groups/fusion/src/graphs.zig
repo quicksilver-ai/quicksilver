@@ -100,6 +100,10 @@ fn refStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("store_bf16");
 }
 
+fn refStoreBf16Elem(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("store_bf16_elem");
+}
+
 fn refRopeCore(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("rope_core");
 }
@@ -259,8 +263,8 @@ pub const node_bf16_weight_loader: tree.KernelNode = .{
 };
 
 /// Multi-TypePair node (`f32->f32` at index 0, `bf16->bf16` at index 1).
-/// `GEMV_SLOT_CONTRACTS.act` accepts ONLY `bf16->bf16`, proving `codegen.zig` emits `CheckSig`
-/// for the validator-matched 2nd TypePair rather than `type_pairs[0]` (M8).
+/// `GEMV_SLOT_CONTRACTS.act` accepts only `bf16->bf16`, verifying that codegen emits
+/// `CheckSig` for the validator-matched second pair rather than `type_pairs[0]`.
 pub const node_rms_scale_prologue: tree.KernelNode = .{
     .id = "rms_scale_prologue",
     .contract = .{
@@ -302,6 +306,7 @@ pub const node_rms_scale_prologue: tree.KernelNode = .{
     .epilogue = null,
 };
 
+/// Element-wise residual-add + BF16 store epilogue (sole owner of `out_buf` on residual GEMVs).
 pub const node_residual_add: tree.KernelNode = .{
     .id = "residual_add",
     .contract = .{
@@ -315,6 +320,7 @@ pub const node_residual_add: tree.KernelNode = .{
         .output_transform = .none,
         .operands = &.{
             .{ .name = "residual_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "out_buf", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
             .{ .name = "residual_alpha", .spec = .scalar_f32, .required = true },
         },
         .needs_context = .{
@@ -335,6 +341,44 @@ pub const node_residual_add: tree.KernelNode = .{
         .cpp_header = "fusion/residual_add.qk.hpp",
     },
     .cpu_ref = refResidualAdd,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+/// Element-wise BF16 store epilogue (sole owner of `out_buf` on non-residual GEMVs).
+pub const node_store_bf16_elem: tree.KernelNode = .{
+    .id = "store_bf16_elem",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_buf", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "QsStoreBf16Elem",
+        .cpp_header = "fusion/store_bf16_elem.qk.hpp",
+    },
+    .cpu_ref = refStoreBf16Elem,
     .impls = ALL_BACKENDS,
     .prologue = null,
     .epilogue = null,
@@ -431,7 +475,7 @@ pub const GEMV_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
     .act = .{
         .accepted_granularity = .element,
         .accepted_tiles = &TILE_1x64x16,
-        // Accepts ONLY bf16->bf16 so multi-pair `node_rms_scale_prologue` matches index 1 (M8).
+        // Accepts only bf16->bf16 so multi-pair `node_rms_scale_prologue` matches index 1.
         .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
@@ -475,7 +519,15 @@ pub const GEMV_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
     },
 };
 
-/// GEMV core takes `bf16` activation input and produces `f32` accumulator output consumed by `.store`.
+const ROOT_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 28,
+};
+
+/// GEMV core takes `bf16` activation input and produces `f32` accumulator output consumed by the
+/// required `.store` epilogue (which owns the destination `out_buf` buffer).
 const GEMV_CORE_CONTRACT: c.NodeContract = .{
     .role = .core_gemv,
     .in_arity = 2,
@@ -487,7 +539,6 @@ const GEMV_CORE_CONTRACT: c.NodeContract = .{
     .output_transform = .none,
     .operands = &.{
         .{ .name = "act_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-        .{ .name = "out_buf", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
         .{ .name = "m_dim", .spec = .scalar_u32, .required = true },
         .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
         .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
@@ -508,6 +559,7 @@ pub const graph_down_proj_hint8_residual: tree.Graph = .{
         .gemv = .{
             .id = "down_proj_hint8_residual",
             .contract = GEMV_CORE_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .cpu_ref = refGemv,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -547,6 +599,7 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
                 .cpp_symbol = "QsMapCore",
                 .cpp_header = "fusion/map_core.qk.hpp",
             },
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -570,12 +623,13 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
     },
 };
 
-/// Phase 1 fusion (1): `Linear(.act = RmsScalePrologue, .weight = Bf16Loader)`.
+/// Phase 1 fusion (1): `Linear(.act = RmsScalePrologue, .weight = Bf16Loader, .store = StoreBf16Elem)`.
 pub const graph_linear_rms_scale: tree.Graph = .{
     .single = .{
         .gemv = .{
             .id = "linear_rms_scale",
             .contract = GEMV_CORE_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .cpu_ref = refGemv,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -583,7 +637,7 @@ pub const graph_linear_rms_scale: tree.Graph = .{
                 .act = &node_rms_scale_prologue,
                 .weight = &node_bf16_weight_loader,
                 .k_fold = null,
-                .store = null,
+                .store = &node_store_bf16_elem,
             },
             .slot_contracts = GEMV_SLOT_CONTRACTS,
         },
@@ -596,6 +650,7 @@ pub const graph_linear_down_residual: tree.Graph = .{
         .gemv = .{
             .id = "linear_down_residual",
             .contract = GEMV_CORE_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .cpu_ref = refGemv,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -638,6 +693,7 @@ pub const graph_rope_append_kv: tree.Graph = .{
                 .cpp_symbol = "QsRopeCore",
                 .cpp_header = "fusion/rope_core.qk.hpp",
             },
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .cpu_ref = refRopeCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -683,9 +739,9 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .hip },
 };
 
-// Comptime proof that EVERY Phase 1 AOT matrix entry satisfies all Phase 1 rules & backend availability.
+// Comptime proof that every Phase 1 AOT matrix entry satisfies all Phase 1 rules & backend availability.
 comptime {
-    @setEvalBranchQuota(50_000);
+    @setEvalBranchQuota(200_000);
     for (PHASE1_AOT_MATRIX) |entry| {
         _ = tree.assertValidGraph(entry.graph, entry.math_order, entry.backend);
     }

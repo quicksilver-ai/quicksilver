@@ -1,203 +1,287 @@
 // SPDX-License-Identifier: Apache-2.0
 //! C++14 host generator (`quickgroup-fusion`, FUS-1, #221/#223).
 //!
-//! Emits a self-contained C++14 header (including `qs_kernel.h` as the single owner of
-//! scalar typedefs, buffer macros, `qs_is_same`, `QsIdentityHook`, and `QsChain`) from a
-//! validated Zig `tree.Root` and its comptime `params.RootAbiLayout`:
+//! Every traversal over root slots and prologue/epilogue chains runs as a Visitor on
+//! `tree.walk(root, visitor)` (single traversal owner; zero local recursion or slot loops).
+//!
+//! Emits a host-check C++14 header (including `qs_kernel.h` as the single owner of scalar
+//! typedefs, buffer macros, `qs_is_same`, `QsIdentityHook`, and `QsChain`):
 //!   - `struct Params` + `QS_STATIC_ASSERT` checks for `sizeof`, `alignof`, and every
 //!     field `__builtin_offsetof` matching Zig's `@Struct(.@"extern", ...)`.
-//!   - Narrowed `struct <Node>_Ctx` containing ONLY the fields declared in `needs_context`.
+//!   - Dense `BindingSlots` table + per-row `verify_row_abi` checking exact `const` vs
+//!     writable buffer types, writeability of every `buffer_rw`, dense slot numbers `0..N-1`
+//!     with `Params` at `N`, and exact C++ scalar field types directly against `Root` operands.
+//!   - Narrowed `struct <Node>_Ctx` containing only the fields declared in `needs_context`.
 //!   - Real C++14 signature checks (`decltype(&HookT::apply)`) against the exact `TypePair`
-//!     matched by the Zig validator (no hand-written typedef traits; blocks implicit
-//!     `qs_bf16 -> float` conversions).
+//!     matched by the Zig validator (no hand-written typedef traits).
 //!   - `Binding::VerifyHooks<>` instantiating `CheckSig` for every bound hook in the graph.
-//!   - `QsIdentityHook` wiring for every `null` slot.
-//!   - Backend buffer binding macro (`QS_BUF_IN`/`QS_BUF_OUT`/`QS_BUF_CONST`/`QS_PARAM`)
-//!     and nested template instantiation alias derived from the single `@typeInfo` slot walker.
-//!
-//! Note: `LaneCap` gating returns once G-AIR computes cross-lane facts from compiled AIR.
 
 const std = @import("std");
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
 const params = @import("params.zig");
 
-const MAX_CHAIN_DEPTH: usize = tree.MAX_CHAIN_DEPTH;
-
-pub fn writeSanitizedIdent(w: *std.Io.Writer, raw: []const u8) !void {
-    for (raw) |ch| {
-        if (std.ascii.isAlphanumeric(ch) or ch == '_') {
-            try w.writeByte(ch);
-        } else {
-            try w.writeByte('_');
-        }
-    }
-}
-
-fn emitForwardDeclsForSubtree(
+const ForwardDeclVisitor = struct {
     w: *std.Io.Writer,
-    node: *const tree.KernelNode,
-    depth: usize,
-) !void {
-    if (depth >= MAX_CHAIN_DEPTH) return error.TreeDepthExceeded;
-    if (node.prologue) |pro| try emitForwardDeclsForSubtree(w, pro, depth + 1);
-    try w.writeAll("struct ");
-    try w.writeAll(node.contract.cpp_symbol);
-    try w.writeAll(";\n");
-    try w.writeAll("#ifndef QS_NODE_CTX_");
-    try writeSanitizedIdent(w, node.contract.cpp_symbol);
-    try w.writeAll("_DEFINED\n#define QS_NODE_CTX_");
-    try writeSanitizedIdent(w, node.contract.cpp_symbol);
-    try w.writeAll("_DEFINED\nstruct ");
-    try writeSanitizedIdent(w, node.contract.cpp_symbol);
-    try w.writeAll("_Ctx {\n");
-    var any_ctx = false;
-    const ctx_fields = .{
-        .{ node.contract.needs_context.row_idx, "qs_u32 row_idx;" },
-        .{ node.contract.needs_context.col_idx, "qs_u32 col_idx;" },
-        .{ node.contract.needs_context.k_idx, "qs_u32 k_idx;" },
-        .{ node.contract.needs_context.batch_idx, "qs_u32 batch_idx;" },
-        .{ node.contract.needs_context.group_idx, "qs_u32 group_idx;" },
-        .{ node.contract.needs_context.lane_idx, "qs_u32 lane_idx;" },
-        .{ node.contract.needs_context.warp_idx, "qs_u32 warp_idx;" },
-        .{ node.contract.needs_context.row_len, "qs_u32 row_len;" },
-        .{ node.contract.needs_context.head_idx, "qs_u32 head_idx;" },
-    };
-    inline for (ctx_fields) |cf| {
-        if (cf[0]) {
-            try w.writeAll("    ");
-            try w.writeAll(cf[1]);
-            try w.writeByte('\n');
-            any_ctx = true;
-        }
-    }
-    if (!any_ctx) {
-        try w.writeAll("    qs_u32 _empty;\n");
-    }
-    try w.writeAll("};\n#endif\n");
-    if (node.epilogue) |epi| try emitForwardDeclsForSubtree(w, epi, depth + 1);
-}
 
-fn emitForwardDecls(w: *std.Io.Writer, root: tree.Root) !void {
-    try tree.visitRootSlots(root, w, struct {
-        fn visit(
-            writer: *std.Io.Writer,
-            comptime _: []const u8,
-            comptime _: c.SlotKind,
-            _: c.SlotContract,
-            child_opt: ?*const tree.KernelNode,
-        ) anyerror!void {
-            const child = child_opt orelse return;
-            try emitForwardDeclsForSubtree(writer, child, 0);
-        }
-    }.visit);
-}
-
-fn emitNodeSupport(
-    w: *std.Io.Writer,
-    slot: c.SlotContract,
-    node: *const tree.KernelNode,
-    expected_pair: ?c.TypePair,
-    depth: usize,
-) !void {
-    if (depth >= MAX_CHAIN_DEPTH) return error.TreeDepthExceeded;
-
-    const nc = node.contract;
-    const tp = expected_pair orelse
-        (tree.findMatchingTypePair(nc.type_pairs, slot.accepted_type_pairs) orelse
-            return error.NoMatchingTypePair);
-
-    if (node.prologue) |pro| {
-        const pro_slot = tree.chainSlotFor(nc, slot);
-        const pro_tp = tree.findMatchingPrologueTypePair(
-            pro.contract.type_pairs,
-            pro_slot.accepted_type_pairs,
-            tp.in,
-        ) orelse return error.NoMatchingTypePair;
-        try emitNodeSupport(w, pro_slot, pro, pro_tp, depth + 1);
+    pub fn onOverflow(_: *ForwardDeclVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) anyerror!void {
+        return error.TreeDepthExceeded;
     }
 
-    try w.writeAll("// Node: ");
-    try w.writeAll(node.id);
-    try w.writeByte('\n');
-
-    // Exact C++14 hook signature check on real `HookT::apply` against the validator-matched TypePair.
-    try w.writeAll("template <typename HookT>\nstruct ");
-    try writeSanitizedIdent(w, nc.cpp_symbol);
-    try w.writeAll("_CheckSig {\n");
-    if (nc.in_arity == 0) {
-        try w.print("    typedef {s} (*expected_fn_t)(const ::", .{tp.out.cppTypeName()});
-        try writeSanitizedIdent(w, nc.cpp_symbol);
-        try w.writeAll("_Ctx&);\n");
-    } else {
-        try w.print("    typedef {s} (*expected_fn_t)({s}, const ::", .{
-            tp.out.cppTypeName(),
-            tp.in.cppTypeName(),
+    pub fn onNodeInOrder(self: *ForwardDeclVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        const nc = info.node.contract;
+        try self.w.print("struct {s};\n", .{nc.cpp_symbol});
+        try self.w.print("#ifndef QS_NODE_CTX_{s}_DEFINED\n#define QS_NODE_CTX_{s}_DEFINED\nstruct {s}_Ctx {{\n", .{
+            nc.cpp_symbol,
+            nc.cpp_symbol,
+            nc.cpp_symbol,
         });
-        try writeSanitizedIdent(w, nc.cpp_symbol);
-        try w.writeAll("_Ctx&);\n");
+        var any_ctx = false;
+        const ctx_fields = .{
+            .{ nc.needs_context.row_idx, "qs_u32 row_idx;" },
+            .{ nc.needs_context.col_idx, "qs_u32 col_idx;" },
+            .{ nc.needs_context.k_idx, "qs_u32 k_idx;" },
+            .{ nc.needs_context.batch_idx, "qs_u32 batch_idx;" },
+            .{ nc.needs_context.group_idx, "qs_u32 group_idx;" },
+            .{ nc.needs_context.lane_idx, "qs_u32 lane_idx;" },
+            .{ nc.needs_context.warp_idx, "qs_u32 warp_idx;" },
+            .{ nc.needs_context.row_len, "qs_u32 row_len;" },
+            .{ nc.needs_context.head_idx, "qs_u32 head_idx;" },
+        };
+        inline for (ctx_fields) |cf| {
+            if (cf[0]) {
+                try self.w.print("    {s}\n", .{cf[1]});
+                any_ctx = true;
+            }
+        }
+        if (!any_ctx) {
+            try self.w.writeAll("    qs_u32 _empty;\n");
+        }
+        try self.w.writeAll("};\n#endif\n");
     }
-    try w.print(
-        "    QS_STATIC_ASSERT((::qs_is_same<decltype(&HookT::apply), expected_fn_t>::value), \"{s}: HookT::apply signature mismatch vs matched TypePair\");\n",
-        .{node.id},
-    );
-    try w.writeAll("    QS_STATIC_CONSTEXPR bool ok = true;\n};\n\n");
+};
 
-    if (node.epilogue) |epi| {
-        const epi_slot = tree.chainSlotFor(nc, slot);
-        const epi_tp = tree.findMatchingEpilogueTypePair(
-            epi.contract.type_pairs,
-            epi_slot.accepted_type_pairs,
-            tp.out,
-        ) orelse return error.NoMatchingTypePair;
-        try emitNodeSupport(w, epi_slot, epi, epi_tp, depth + 1);
-    }
-}
-
-fn emitVerifyChecksForSubtree(
+const CheckSigVisitor = struct {
     w: *std.Io.Writer,
-    node: *const tree.KernelNode,
-    emitted_any: *bool,
-    depth: usize,
-) !void {
-    if (depth >= MAX_CHAIN_DEPTH) return error.TreeDepthExceeded;
-    if (node.prologue) |pro| try emitVerifyChecksForSubtree(w, pro, emitted_any, depth + 1);
-    if (emitted_any.*) {
-        try w.writeAll(" &&\n            ");
-    } else {
-        try w.writeAll("            ");
-        emitted_any.* = true;
-    }
-    try writeSanitizedIdent(w, node.contract.cpp_symbol);
-    try w.writeAll("_CheckSig<typename qs_defer<::");
-    try w.writeAll(node.contract.cpp_symbol);
-    try w.writeAll(", Dummy>::type>::ok");
-    if (node.epilogue) |epi| try emitVerifyChecksForSubtree(w, epi, emitted_any, depth + 1);
-}
+    pair_stack: [tree.MAX_CHAIN_DEPTH]c.TypePair,
 
-fn emitChainTypeExpr(
-    w: *std.Io.Writer,
-    node_opt: ?*const tree.KernelNode,
-    depth: usize,
-) !void {
-    if (depth >= MAX_CHAIN_DEPTH) return error.TreeDepthExceeded;
-    const node = node_opt orelse {
-        try w.writeAll("::QsIdentityHook");
-        return;
-    };
-    if (node.prologue != null or node.epilogue != null) {
-        try w.writeAll("::QsChain<");
-        try emitChainTypeExpr(w, node.prologue, depth + 1);
-        try w.writeAll(", ::");
-        try w.writeAll(node.contract.cpp_symbol);
-        try w.writeAll(", ");
-        try emitChainTypeExpr(w, node.epilogue, depth + 1);
-        try w.writeByte('>');
-    } else {
-        try w.writeAll("::");
-        try w.writeAll(node.contract.cpp_symbol);
+    pub fn onOverflow(_: *CheckSigVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) anyerror!void {
+        return error.TreeDepthExceeded;
     }
-}
+
+    pub fn onNodeEnter(self: *CheckSigVisitor, info: tree.WalkNodeInfo) anyerror!bool {
+        const nc = info.node.contract;
+        const tp = if (info.is_slot_root)
+            (tree.findMatchingTypePair(nc.type_pairs, info.slot_contract.accepted_type_pairs) orelse
+                return error.NoMatchingTypePair)
+        else if (info.slot_kind == .prologue_chain)
+            (tree.findMatchingPrologueTypePair(
+                nc.type_pairs,
+                info.slot_contract.accepted_type_pairs,
+                self.pair_stack[info.depth - 1].in,
+            ) orelse return error.NoMatchingTypePair)
+        else
+            (tree.findMatchingEpilogueTypePair(
+                nc.type_pairs,
+                info.slot_contract.accepted_type_pairs,
+                self.pair_stack[info.depth - 1].out,
+            ) orelse return error.NoMatchingTypePair);
+        self.pair_stack[info.depth] = tp;
+        return true;
+    }
+
+    pub fn onNodeInOrder(self: *CheckSigVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        const nc = info.node.contract;
+        const tp = self.pair_stack[info.depth];
+        try self.w.print("// Node: {s}\n", .{info.node.id});
+        try self.w.print("template <typename HookT>\nstruct {s}_CheckSig {{\n", .{nc.cpp_symbol});
+        if (nc.in_arity == 0) {
+            try self.w.print("    typedef {s} (*expected_fn_t)(const ::{s}_Ctx&);\n", .{
+                tp.out.cppTypeName(),
+                nc.cpp_symbol,
+            });
+        } else {
+            try self.w.print("    typedef {s} (*expected_fn_t)({s}, const ::{s}_Ctx&);\n", .{
+                tp.out.cppTypeName(),
+                tp.in.cppTypeName(),
+                nc.cpp_symbol,
+            });
+        }
+        try self.w.print(
+            "    QS_STATIC_ASSERT((::qs_is_same<decltype(&HookT::apply), expected_fn_t>::value), \"{s}: HookT::apply signature mismatch vs matched TypePair\");\n",
+            .{info.node.id},
+        );
+        try self.w.writeAll("    QS_STATIC_CONSTEXPR bool ok = true;\n};\n\n");
+    }
+};
+
+const InstParamsVisitor = struct {
+    w: *std.Io.Writer,
+
+    pub fn onSlot(
+        self: *InstParamsVisitor,
+        comptime field_name: []const u8,
+        slot_idx: usize,
+        comptime _: c.SlotKind,
+        _: c.SlotContract,
+        _: ?*const tree.KernelNode,
+    ) anyerror!void {
+        if (slot_idx > 0) try self.w.writeAll(", ");
+        try self.w.print("typename Slot_{s}", .{field_name});
+    }
+};
+
+const InstTypedefsVisitor = struct {
+    w: *std.Io.Writer,
+
+    pub fn onSlot(
+        self: *InstTypedefsVisitor,
+        comptime field_name: []const u8,
+        _: usize,
+        comptime _: c.SlotKind,
+        _: c.SlotContract,
+        _: ?*const tree.KernelNode,
+    ) anyerror!void {
+        try self.w.print("    typedef Slot_{s} {s}_t;\n", .{ field_name, field_name });
+    }
+};
+
+const VerifyHooksVisitor = struct {
+    w: *std.Io.Writer,
+    emitted: bool,
+
+    pub fn onOverflow(_: *VerifyHooksVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) anyerror!void {
+        return error.TreeDepthExceeded;
+    }
+
+    pub fn onNodeInOrder(self: *VerifyHooksVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        if (self.emitted) {
+            try self.w.writeAll(" &&\n            ");
+        } else {
+            try self.w.writeAll("            ");
+            self.emitted = true;
+        }
+        const sym = info.node.contract.cpp_symbol;
+        try self.w.print("{s}_CheckSig<typename qs_defer<::{s}, Dummy>::type>::ok", .{ sym, sym });
+    }
+};
+
+const BindingExprVisitor = struct {
+    w: *std.Io.Writer,
+
+    pub fn onOverflow(_: *BindingExprVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) anyerror!void {
+        return error.TreeDepthExceeded;
+    }
+
+    pub fn onSlot(
+        self: *BindingExprVisitor,
+        comptime _: []const u8,
+        slot_idx: usize,
+        comptime _: c.SlotKind,
+        _: c.SlotContract,
+        _: ?*const tree.KernelNode,
+    ) anyerror!void {
+        if (slot_idx > 0) try self.w.writeAll(",\n");
+        try self.w.writeAll("    ");
+    }
+
+    pub fn onEmptySlot(self: *BindingExprVisitor, comptime _: []const u8, _: usize, comptime _: c.SlotKind) anyerror!void {
+        try self.w.writeAll("::QsIdentityHook");
+    }
+
+    pub fn onChainOpen(self: *BindingExprVisitor, _: tree.WalkNodeInfo) anyerror!void {
+        try self.w.writeAll("::QsChain<");
+    }
+
+    pub fn onChainEmptyBranch(self: *BindingExprVisitor, _: tree.WalkNodeInfo, branch: c.SlotKind) anyerror!void {
+        if (branch == .epilogue_chain) try self.w.writeAll(", ");
+        try self.w.writeAll("::QsIdentityHook");
+    }
+
+    pub fn onChainMid(self: *BindingExprVisitor, _: tree.WalkNodeInfo) anyerror!void {
+        try self.w.writeAll(", ");
+    }
+
+    pub fn onNodeInOrder(self: *BindingExprVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        if (info.slot_kind == .epilogue_chain) try self.w.writeAll(", ");
+        try self.w.print("::{s}", .{info.node.contract.cpp_symbol});
+    }
+
+    pub fn onChainClose(self: *BindingExprVisitor, _: tree.WalkNodeInfo) anyerror!void {
+        try self.w.writeByte('>');
+    }
+};
+
+/// Visitor that walks the original `Root` operands directly (independent of `params.zig`'s
+/// `BufferBinding.is_const`, `BufferBinding.index`, and `cppTypeForScalar`) to emit per-row
+/// C++14 verification assertions for const/writable buffers, writable dereference, dense slot
+/// indices, and exact scalar field types across every row in `PHASE1_AOT_MATRIX`.
+const RowAbiVerifyVisitor = struct {
+    w: *std.Io.Writer,
+    buf_idx: usize,
+
+    fn emitOperands(self: *RowAbiVerifyVisitor, operands: []const c.OperandDecl) anyerror!void {
+        for (operands) |op| {
+            switch (op.spec) {
+                .none => {},
+                .buffer_ro => |buf| {
+                    const t = buf.value_type.cppTypeName();
+                    try self.w.print(
+                        "    QS_STATIC_ASSERT((::qs_is_same<decltype({s}), const {s}*>::value), \"{s}: buffer_ro must be const\");\n",
+                        .{ op.name, t, op.name },
+                    );
+                    try self.w.print(
+                        "    QS_STATIC_ASSERT(BindingSlots::slot_{s} == {d}u, \"{s}: buffer_ro slot must be dense 0..N-1\");\n",
+                        .{ op.name, self.buf_idx, op.name },
+                    );
+                    try self.w.print("    (void){s};\n", .{op.name});
+                    self.buf_idx += 1;
+                },
+                .buffer_rw => |buf| {
+                    const t = buf.value_type.cppTypeName();
+                    try self.w.print(
+                        "    QS_STATIC_ASSERT((::qs_is_same<decltype({s}), {s}*>::value), \"{s}: buffer_rw must be writable\");\n",
+                        .{ op.name, t, op.name },
+                    );
+                    try self.w.print(
+                        "    QS_STATIC_ASSERT(BindingSlots::slot_{s} == {d}u, \"{s}: buffer_rw slot must be dense 0..N-1\");\n",
+                        .{ op.name, self.buf_idx, op.name },
+                    );
+                    try self.w.print("    {s}[0] = {s}[0];\n", .{ op.name, op.name });
+                    self.buf_idx += 1;
+                },
+                .scalar_u32 => try self.w.print(
+                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(Params::{s}), qs_u32>::value), \"{s}: scalar_u32 must be qs_u32\");\n",
+                    .{ op.name, op.name },
+                ),
+                .scalar_i32 => try self.w.print(
+                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(Params::{s}), qs_i32>::value), \"{s}: scalar_i32 must be qs_i32\");\n",
+                    .{ op.name, op.name },
+                ),
+                .scalar_f32 => try self.w.print(
+                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(Params::{s}), float>::value), \"{s}: scalar_f32 must be float\");\n",
+                    .{ op.name, op.name },
+                ),
+                .scalar_u64 => try self.w.print(
+                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(Params::{s}), qs_u64>::value), \"{s}: scalar_u64 must be qs_u64\");\n",
+                    .{ op.name, op.name },
+                ),
+            }
+        }
+    }
+
+    pub fn onRoot(self: *RowAbiVerifyVisitor, root: tree.Root) anyerror!void {
+        try self.emitOperands(root.contract().operands);
+    }
+
+    pub fn onOverflow(_: *RowAbiVerifyVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) anyerror!void {
+        return error.TreeDepthExceeded;
+    }
+
+    pub fn onNodeInOrder(self: *RowAbiVerifyVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        try self.emitOperands(info.node.contract.operands);
+    }
+};
 
 /// Emit the complete C++14 generated header for a validated `(Root, BackendKind)` pair.
 pub fn emitRootHeader(
@@ -211,27 +295,26 @@ pub fn emitRootHeader(
     errdefer aw.deinit();
     const w = &aw.writer;
 
+    const rid = root.id();
     const be_name = backend.endpointName();
 
     try w.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
     try w.print("// AUTO-GENERATED by quickgroup-fusion (FUS-1) from Zig comptime KernelNode graph `{s}` (backend={s}).\n", .{
-        root.id(),
+        rid,
         be_name,
     });
-    try w.print("// MathOrder selector: .{s} (no precision/bit-exact claim; see verdict ledger).\n", .{@tagName(order)});
+    try w.print("// MathOrder selector: .{s} (no precision or bit-exact claim).\n", .{@tagName(order)});
     try w.writeAll("#pragma once\n");
+    try w.writeAll("#ifndef QS_HOST_ABI_CHECK\n#error \"Generated fusion ABI header is host-check only; define QS_HOST_ABI_CHECK\"\n#endif\n");
     try w.writeAll("#include \"qs_kernel.h\"\n\n");
 
-    // Forward-declare compute hook structs and guarded Ctx structs at global scope.
-    try emitForwardDecls(w, root);
+    // Forward-declare compute hook structs and guarded Ctx structs at global scope via tree.walk.
+    var fwd_v: ForwardDeclVisitor = .{ .w = w };
+    try tree.walk(root, &fwd_v);
     try w.writeByte('\n');
 
-    // Scope per-(graph, backend) Params, CheckSig, Inst and Binding cleanly in a dedicated namespace.
-    try w.writeAll("namespace qs_gen_");
-    try writeSanitizedIdent(w, root.id());
-    try w.writeByte('_');
-    try writeSanitizedIdent(w, be_name);
-    try w.writeAll(" {\n\n");
+    // Scope per-(graph, backend) Params, BindingSlots, CheckSig, Inst and Binding in a dedicated namespace.
+    try w.print("namespace qs_gen_{s}_{s} {{\n\n", .{ rid, be_name });
 
     // 1. Generated Params struct + Zig-derived sizeof/alignof/offsetof checks.
     try w.writeAll("struct Params {\n");
@@ -239,10 +322,8 @@ pub fn emitRootHeader(
         try w.print("    {s} {s};\n", .{ f.cpp_type, f.name });
     }
     try w.writeAll("};\n");
-
     try w.print("QS_STATIC_ASSERT(sizeof(Params) == {d}u, \"Params size mismatch vs Zig HostParams\");\n", .{abi.params_size});
     try w.print("QS_STATIC_ASSERT(alignof(Params) == {d}u, \"Params align mismatch vs Zig HostParams\");\n", .{abi.params_align});
-
     for (abi.param_fields) |f| {
         try w.print("QS_STATIC_ASSERT(__builtin_offsetof(Params, {s}) == {d}u, \"Params.{s} offset mismatch vs Zig HostParams\");\n", .{
             f.name,
@@ -252,163 +333,76 @@ pub fn emitRootHeader(
     }
     try w.writeByte('\n');
 
-    // Dense buffer binding index table (0..N-1 for buffers, N for Params) + static checks.
+    // 2. Dense buffer binding slot table (0..N-1 for buffers, N for Params).
     try w.writeAll("struct BindingSlots {\n");
     for (abi.buffers) |b| {
-        try w.writeAll("    QS_STATIC_CONSTEXPR qs_u32 slot_");
-        try writeSanitizedIdent(w, b.name);
-        try w.print(" = {d}u;\n", .{b.index});
+        try w.print("    QS_STATIC_CONSTEXPR qs_u32 slot_{s} = {d}u;\n", .{ b.name, b.index });
     }
     try w.print("    QS_STATIC_CONSTEXPR qs_u32 slot_params = {d}u;\n", .{abi.params_buffer_index});
     try w.print("    QS_STATIC_CONSTEXPR qs_u32 buffer_count = {d}u;\n", .{abi.buffers.len});
-    try w.writeAll("};\n");
-    for (abi.buffers, 0..) |b, expected_idx| {
-        try w.writeAll("QS_STATIC_ASSERT(BindingSlots::slot_");
-        try writeSanitizedIdent(w, b.name);
-        try w.print(" == {d}u, \"buffer binding index must be dense 0..N-1\");\n", .{expected_idx});
-    }
-    try w.print("QS_STATIC_ASSERT(BindingSlots::slot_params == {d}u, \"Params binding index must equal buffer_count\");\n\n", .{abi.buffers.len});
+    try w.writeAll("};\n\n");
 
-    // 2. Per-node real-signature CheckSig bound to validator-matched TypePairs (single slot walker).
-    try tree.visitRootSlots(root, w, struct {
-        fn visit(
-            writer: *std.Io.Writer,
-            comptime _: []const u8,
-            comptime _: c.SlotKind,
-            slot_contract: c.SlotContract,
-            child_opt: ?*const tree.KernelNode,
-        ) anyerror!void {
-            const child = child_opt orelse return;
-            try emitNodeSupport(writer, slot_contract, child, null, 0);
-        }
-    }.visit);
+    // 3. Per-node real-signature CheckSig bound to validator-matched TypePairs via tree.walk.
+    var sig_v: CheckSigVisitor = .{ .w = w, .pair_stack = undefined };
+    try tree.walk(root, &sig_v);
 
-    // 3. Generated Inst template + VerifyHooks<void> instantiating CheckSig for EVERY bound hook.
-    const SlotState = struct { w: *std.Io.Writer, idx: usize };
+    // 4. Generated Inst template + VerifyHooks<void> + Binding via tree.walk.
     try w.writeAll("template <");
-    var tpl_st: SlotState = .{ .w = w, .idx = 0 };
-    try tree.visitRootSlots(root, &tpl_st, struct {
-        fn visit(
-            st: *SlotState,
-            comptime field_name: []const u8,
-            comptime _: c.SlotKind,
-            _: c.SlotContract,
-            _: ?*const tree.KernelNode,
-        ) anyerror!void {
-            if (st.idx > 0) try st.w.writeAll(", ");
-            try st.w.writeAll("typename Slot_");
-            try writeSanitizedIdent(st.w, field_name);
-            st.idx += 1;
-        }
-    }.visit);
+    var ip_v: InstParamsVisitor = .{ .w = w };
+    try tree.walk(root, &ip_v);
     try w.writeAll(">\nstruct Inst {\n");
 
-    var td_st: SlotState = .{ .w = w, .idx = 0 };
-    try tree.visitRootSlots(root, &td_st, struct {
-        fn visit(
-            st: *SlotState,
-            comptime field_name: []const u8,
-            comptime _: c.SlotKind,
-            _: c.SlotContract,
-            _: ?*const tree.KernelNode,
-        ) anyerror!void {
-            try st.w.writeAll("    typedef Slot_");
-            try writeSanitizedIdent(st.w, field_name);
-            try st.w.writeByte(' ');
-            try writeSanitizedIdent(st.w, field_name);
-            try st.w.writeAll("_t;\n");
-            st.idx += 1;
-        }
-    }.visit);
+    var td_v: InstTypedefsVisitor = .{ .w = w };
+    try tree.walk(root, &td_v);
 
     try w.writeAll("    template <typename T, typename> struct qs_defer { typedef T type; };\n");
     try w.writeAll("    template <typename Dummy = void>\n    struct VerifyHooks {\n        QS_STATIC_CONSTEXPR bool ok =\n");
-    const VerifyState = struct { w: *std.Io.Writer, emitted: bool };
-    var v_st: VerifyState = .{ .w = w, .emitted = false };
-    try tree.visitRootSlots(root, &v_st, struct {
-        fn visit(
-            st: *VerifyState,
-            comptime _: []const u8,
-            comptime _: c.SlotKind,
-            _: c.SlotContract,
-            child_opt: ?*const tree.KernelNode,
-        ) anyerror!void {
-            const child = child_opt orelse return;
-            try emitVerifyChecksForSubtree(st.w, child, &st.emitted, 0);
-        }
-    }.visit);
-    if (!v_st.emitted) {
+    var vh_v: VerifyHooksVisitor = .{ .w = w, .emitted = false };
+    try tree.walk(root, &vh_v);
+    if (!vh_v.emitted) {
         try w.writeAll("            true");
     }
     try w.writeAll(";\n    };\n};\n");
 
     try w.writeAll("typedef Inst<\n");
-    var arg_st: SlotState = .{ .w = w, .idx = 0 };
-    try tree.visitRootSlots(root, &arg_st, struct {
-        fn visit(
-            st: *SlotState,
-            comptime _: []const u8,
-            comptime _: c.SlotKind,
-            _: c.SlotContract,
-            child_opt: ?*const tree.KernelNode,
-        ) anyerror!void {
-            if (st.idx > 0) try st.w.writeAll(",\n");
-            try st.w.writeAll("    ");
-            try emitChainTypeExpr(st.w, child_opt, 0);
-            st.idx += 1;
-        }
-    }.visit);
+    var be_v: BindingExprVisitor = .{ .w = w };
+    try tree.walk(root, &be_v);
     try w.writeAll("\n> Binding;\n");
 
-    try w.writeAll("\n} // namespace qs_gen_");
-    try writeSanitizedIdent(w, root.id());
-    try w.writeByte('_');
-    try writeSanitizedIdent(w, be_name);
-    try w.writeAll("\n\n");
+    try w.print("\n}} // namespace qs_gen_{s}_{s}\n\n", .{ rid, be_name });
 
-    // 4. Generated buffer binding macro using qs_kernel.h macros directly.
-    try w.writeAll("#define ");
-    try writeSanitizedIdent(w, root.id());
-    try w.writeByte('_');
-    try writeSanitizedIdent(w, be_name);
-    try w.writeAll("_ARGS \\\n");
+    // 5. Generated buffer binding macro using qs_kernel.h macros directly.
+    try w.print("#define {s}_{s}_ARGS \\\n", .{ rid, be_name });
     for (abi.buffers) |b| {
         switch (b.addr_space) {
             .constant => {
                 if (!b.is_const) return error.WritableConstantBuffer;
-                try w.print("    QS_BUF_CONST({s}, {s}, {d}), \\\n", .{
-                    b.cpp_elem_type,
-                    b.name,
-                    b.index,
-                });
+                try w.print("    QS_BUF_CONST({s}, {s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
             },
-            .threadgroup => try w.print("    QS_BUF_SHARED({s}, {s}, {d}), \\\n", .{
-                b.cpp_elem_type,
-                b.name,
-                b.index,
-            }),
+            .threadgroup => return error.ThreadgroupBufferUnsupportedInHostBindings,
             .device_global => {
                 if (b.is_const) {
-                    try w.print("    QS_BUF_IN({s}, {s}, {d}), \\\n", .{
-                        b.cpp_elem_type,
-                        b.name,
-                        b.index,
-                    });
+                    try w.print("    QS_BUF_IN({s}, {s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
                 } else {
-                    try w.print("    QS_BUF_OUT({s}, {s}, {d}), \\\n", .{
-                        b.cpp_elem_type,
-                        b.name,
-                        b.index,
-                    });
+                    try w.print("    QS_BUF_OUT({s}, {s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
                 }
             },
         }
     }
-    try w.writeAll("    QS_PARAM(qs_gen_");
-    try writeSanitizedIdent(w, root.id());
-    try w.writeByte('_');
-    try writeSanitizedIdent(w, be_name);
-    try w.print("::Params, params, {d})\n", .{abi.params_buffer_index});
+    try w.print("    QS_PARAM(qs_gen_{s}_{s}::Params, params, {d})\n\n", .{
+        rid,
+        be_name,
+        abi.params_buffer_index,
+    });
+
+    // 6. Generated per-row constness, writability, dense-slot, and scalar-type verifier via tree.walk.
+    try w.print("namespace qs_gen_{s}_{s} {{\n", .{ rid, be_name });
+    try w.print("static inline void verify_row_abi({s}_{s}_ARGS) {{\n", .{ rid, be_name });
+    var abi_v: RowAbiVerifyVisitor = .{ .w = w, .buf_idx = 0 };
+    try tree.walk(root, &abi_v);
+    try w.print("    QS_STATIC_ASSERT(BindingSlots::slot_params == {d}u, \"Params slot must equal buffer_count\");\n", .{abi_v.buf_idx});
+    try w.writeAll("    (void)params;\n}\n");
+    try w.print("}} // namespace qs_gen_{s}_{s}\n", .{ rid, be_name });
 
     return aw.toOwnedSlice();
 }

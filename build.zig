@@ -788,6 +788,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
     run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));
+    run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_matrix_hook_mismatch.cpp"));
     _ = run_kg_fusion_neg.addOutputFileArg("neg_check.ok");
 
     const kg_fusion_step = b.step("quickgroup-fusion-test", "Run quickgroup-fusion comptime tree and generated C++14 ABI tests");

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Comptime KernelGroup binary tree, named multi-input core slots, 6-rule edge validator,
-//! single `@typeInfo`-driven slot walker, per-backend availability intersection, and
-//! composed CPU composition-order runner (`quickgroup-fusion`, FUS-1, #221/#223/#249).
+//! Comptime KernelGroup binary tree, named multi-input core slots, single `walk(root, Visitor)`
+//! traversal owner, 6-rule edge validator, per-backend availability intersection, and composed
+//! CPU composition-order runner (`quickgroup-fusion`, FUS-1, #221/#223/#249).
 //!
 //! Phase 1 scope:
 //! - Unary binary `KernelNode` (`prologue` / `epilogue`) + named core slots (`GemvCore`,
@@ -33,7 +33,7 @@ pub const CpuRefContext = struct {
 
 pub const CpuRefFn = *const fn (ctx: *CpuRefContext) anyerror!void;
 
-/// Unary / chainable compile-time binary tree node. ZERO default values (#249 R02).
+/// Unary / chainable compile-time binary tree node. Zero default values.
 pub const KernelNode = struct {
     id: []const u8,
     contract: c.NodeContract,
@@ -44,13 +44,14 @@ pub const KernelNode = struct {
 };
 
 /// Named slots on a GEMV/Matmul core (zero positional swapping, zero defaults).
+/// `.store` is required (uniform with `MapSlots`), owning the output buffer conversion.
 /// Field order matches deterministic pre-core -> post-core traversal order.
 pub const GemvSlots = struct {
     act_prepass: ?*const KernelNode,
     act: ?*const KernelNode,
     weight: *const KernelNode,
     k_fold: ?*const KernelNode,
-    store: ?*const KernelNode,
+    store: *const KernelNode,
 };
 
 pub const GemvSlotContracts = struct {
@@ -64,6 +65,7 @@ pub const GemvSlotContracts = struct {
 pub const GemvCore = struct {
     id: []const u8,
     contract: c.NodeContract,
+    operand_constraints: c.OperandConstraints,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     slots: GemvSlots,
@@ -84,6 +86,7 @@ pub const MapSlotContracts = struct {
 pub const MapCore = struct {
     id: []const u8,
     contract: c.NodeContract,
+    operand_constraints: c.OperandConstraints,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     slots: MapSlots,
@@ -102,6 +105,7 @@ pub const RopeSlotContracts = struct {
 pub const RopeCore = struct {
     id: []const u8,
     contract: c.NodeContract,
+    operand_constraints: c.OperandConstraints,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     slots: RopeSlots,
@@ -125,6 +129,12 @@ pub const Root = union(enum) {
         };
     }
 
+    pub fn operandConstraints(self: Root) c.OperandConstraints {
+        return switch (self) {
+            inline else => |core| core.operand_constraints,
+        };
+    }
+
     pub fn impls(self: Root) c.BackendImpls {
         return switch (self) {
             inline else => |core| core.impls,
@@ -139,6 +149,26 @@ pub const Root = union(enum) {
 };
 
 pub const RootTag = std.meta.Tag(Root);
+
+pub const MAX_CHAIN_DEPTH: usize = 16;
+pub const MAX_ROOT_SLOTS: usize = 16;
+const MAX_GRAPH_TRACKED_ITEMS: usize = 128;
+
+pub fn expectedCoreRole(core_tag: RootTag) c.NodeRole {
+    return switch (core_tag) {
+        .gemv => .core_gemv,
+        .map => .core_map,
+        .rope => .core_rope,
+    };
+}
+
+pub fn expectedCoreInArity(core_tag: RootTag) u8 {
+    return switch (core_tag) {
+        .gemv => 2,
+        .map => 1,
+        .rope => 1,
+    };
+}
 
 /// Single owner of slot identity: maps `(core_tag, slot_field_name)` -> `c.SlotKind`.
 /// Adding a slot field without mapping it here is a Zig compile error (never fail-open).
@@ -169,8 +199,8 @@ pub fn slotKindForField(comptime core_tag: RootTag, comptime field_name: []const
     };
 }
 
-// Comptime proof that every `Root` core's `slots` and `slot_contracts` have identical fields
-// and every field maps through `slotKindForField`.
+// Comptime proof that every `Root` core's `slots` and `slot_contracts` have identical fields,
+// fit within `MAX_ROOT_SLOTS`, are ordered pre-core before post-core, and map through `slotKindForField`.
 comptime {
     const root_fields = @typeInfo(Root).@"union";
     for (root_fields.field_names, root_fields.field_types) |tag_name, CoreT| {
@@ -182,11 +212,20 @@ comptime {
         if (s_names.len != c_names.len) {
             @compileError("slots and slot_contracts field count mismatch on " ++ tag_name);
         }
+        if (s_names.len > MAX_ROOT_SLOTS) {
+            @compileError("slot count exceeds MAX_ROOT_SLOTS on " ++ tag_name);
+        }
+        var seen_post = false;
         for (s_names, c_names) |sn, cn| {
             if (!std.mem.eql(u8, sn, cn)) {
                 @compileError("slots/slot_contracts field name mismatch on " ++ tag_name ++ ": " ++ sn ++ " vs " ++ cn);
             }
-            _ = slotKindForField(tag, sn);
+            const kind = slotKindForField(tag, sn);
+            if (kind.phase() == .post_core) {
+                seen_post = true;
+            } else if (seen_post) {
+                @compileError("pre_core slot declared after post_core slot on " ++ tag_name ++ ": " ++ sn);
+            }
         }
     }
 }
@@ -200,33 +239,210 @@ fn slotValueAsOpt(val: anytype) ?*const KernelNode {
     };
 }
 
-/// Single `@typeInfo`-driven slot walker shared across validation, availability, CPU ref,
-/// host `Params` collection, and C++14 codegen (zero duplicated per-core slot switches).
-/// `visitFn` signature: `fn (ctx: anytype, comptime field_name: []const u8, comptime kind: c.SlotKind, slot: c.SlotContract, child: ?*const KernelNode) void`.
-pub fn forEachRootSlot(root: Root, ctx: anytype, comptime visitFn: anytype) void {
-    switch (root) {
-        inline else => |core, core_tag| {
-            const field_names = @typeInfo(@TypeOf(core.slots)).@"struct".field_names;
-            inline for (field_names) |fname| {
-                const kind = comptime slotKindForField(core_tag, fname);
-                const slot_contract: c.SlotContract = @field(core.slot_contracts, fname);
-                const child_opt = slotValueAsOpt(@field(core.slots, fname));
-                visitFn(ctx, fname, kind, slot_contract, child_opt);
-            }
-        },
+/// Per-node metadata passed to `Visitor` hooks during `walk(root, visitor)`.
+pub const WalkNodeInfo = struct {
+    parent_id: []const u8,
+    slot_kind: c.SlotKind,
+    slot_contract: c.SlotContract,
+    node: *const KernelNode,
+    depth: usize,
+    is_slot_root: bool,
+    has_prologue: bool,
+    has_epilogue: bool,
+};
+
+fn visitorType(comptime VPtr: type) type {
+    return switch (@typeInfo(VPtr)) {
+        .pointer => |p| p.child,
+        else => VPtr,
+    };
+}
+
+fn visitorHasErrorReturn(comptime VPtr: type) bool {
+    const V = visitorType(VPtr);
+    const hook_names = [_][]const u8{
+        "onRoot",
+        "onCore",
+        "onSlot",
+        "onEmptySlot",
+        "onNodeEnter",
+        "onNodeInOrder",
+        "onNodeExit",
+        "onChainOpen",
+        "onChainMid",
+        "onChainClose",
+        "onChainEmptyBranch",
+        "onOverflow",
+    };
+    inline for (hook_names) |hn| {
+        if (@hasDecl(V, hn)) {
+            const ret = @typeInfo(@TypeOf(@field(V, hn))).@"fn".return_type orelse void;
+            if (@typeInfo(ret) == .error_union) return true;
+        }
+    }
+    return false;
+}
+
+pub fn WalkReturnType(comptime VPtr: type) type {
+    return if (visitorHasErrorReturn(VPtr)) anyerror!void else void;
+}
+
+inline fn invokeVoid(comptime fallible: bool, res: anytype) if (fallible) anyerror!void else void {
+    const T = @TypeOf(res);
+    if (comptime @typeInfo(T) == .error_union) {
+        try res;
+    } else if (comptime T == void) {
+        return;
+    } else {
+        @compileError("visitor hook must return void or error union");
     }
 }
 
-/// Error-propagating variant of `forEachRootSlot` for I/O and CPU composition traversal.
-pub fn visitRootSlots(root: Root, ctx: anytype, comptime visitFn: anytype) anyerror!void {
+inline fn invokeEnter(comptime fallible: bool, res: anytype) if (fallible) anyerror!bool else bool {
+    const T = @TypeOf(res);
+    if (comptime @typeInfo(T) == .error_union) {
+        const inner = try res;
+        return if (@TypeOf(inner) == bool) inner else true;
+    } else if (comptime T == bool) {
+        return res;
+    } else if (comptime T == void) {
+        return true;
+    } else {
+        @compileError("onNodeEnter must return void, bool, or error union thereof");
+    }
+}
+
+/// Private single recursive walker over `KernelNode.prologue` / `KernelNode.epilogue`.
+/// No other function in the fusion package recurses over `KernelNode` or loops over root slots.
+fn walkNode(
+    parent_id: []const u8,
+    slot_kind: c.SlotKind,
+    slot_contract: c.SlotContract,
+    node: *const KernelNode,
+    depth: usize,
+    is_slot_root: bool,
+    visitor: anytype,
+) WalkReturnType(@TypeOf(visitor)) {
+    const V = visitorType(@TypeOf(visitor));
+    const fallible = comptime visitorHasErrorReturn(@TypeOf(visitor));
+
+    if (depth >= MAX_CHAIN_DEPTH) {
+        if (comptime @hasDecl(V, "onOverflow")) {
+            const r = invokeVoid(fallible, visitor.onOverflow(parent_id, slot_kind, node));
+            if (comptime fallible) try r;
+        }
+        return;
+    }
+
+    const info: WalkNodeInfo = .{
+        .parent_id = parent_id,
+        .slot_kind = slot_kind,
+        .slot_contract = slot_contract,
+        .node = node,
+        .depth = depth,
+        .is_slot_root = is_slot_root,
+        .has_prologue = node.prologue != null,
+        .has_epilogue = node.epilogue != null,
+    };
+
+    if (comptime @hasDecl(V, "onNodeEnter")) {
+        const cont = if (comptime fallible)
+            try invokeEnter(true, visitor.onNodeEnter(info))
+        else
+            invokeEnter(false, visitor.onNodeEnter(info));
+        if (!cont) return;
+    }
+
+    const is_chain = info.has_prologue or info.has_epilogue;
+    const child_slot = chainSlotFor(node.contract, slot_contract);
+
+    if (is_chain and comptime @hasDecl(V, "onChainOpen")) {
+        const r = invokeVoid(fallible, visitor.onChainOpen(info));
+        if (comptime fallible) try r;
+    }
+
+    if (node.prologue) |pro| {
+        const r = walkNode(node.id, .prologue_chain, child_slot, pro, depth + 1, false, visitor);
+        if (comptime fallible) try r;
+    } else if (is_chain and comptime @hasDecl(V, "onChainEmptyBranch")) {
+        const r = invokeVoid(fallible, visitor.onChainEmptyBranch(info, .prologue_chain));
+        if (comptime fallible) try r;
+    }
+
+    if (is_chain and comptime @hasDecl(V, "onChainMid")) {
+        const r = invokeVoid(fallible, visitor.onChainMid(info));
+        if (comptime fallible) try r;
+    }
+
+    if (comptime @hasDecl(V, "onNodeInOrder")) {
+        const r = invokeVoid(fallible, visitor.onNodeInOrder(info));
+        if (comptime fallible) try r;
+    }
+
+    if (node.epilogue) |epi| {
+        const r = walkNode(node.id, .epilogue_chain, child_slot, epi, depth + 1, false, visitor);
+        if (comptime fallible) try r;
+    } else if (is_chain and comptime @hasDecl(V, "onChainEmptyBranch")) {
+        const r = invokeVoid(fallible, visitor.onChainEmptyBranch(info, .epilogue_chain));
+        if (comptime fallible) try r;
+    }
+
+    if (is_chain and comptime @hasDecl(V, "onChainClose")) {
+        const r = invokeVoid(fallible, visitor.onChainClose(info));
+        if (comptime fallible) try r;
+    }
+
+    if (comptime @hasDecl(V, "onNodeExit")) {
+        const r = invokeVoid(fallible, visitor.onNodeExit(info));
+        if (comptime fallible) try r;
+    }
+}
+
+/// Single traversal owner for all KernelGroup passes (validation, availability, CPU composition,
+/// host `Params` collection, C++14 codegen, and generated per-row ABI checks).
+pub fn walk(root: Root, visitor: anytype) WalkReturnType(@TypeOf(visitor)) {
+    const V = visitorType(@TypeOf(visitor));
+    const fallible = comptime visitorHasErrorReturn(@TypeOf(visitor));
+
+    if (comptime @hasDecl(V, "onRoot")) {
+        const r = invokeVoid(fallible, visitor.onRoot(root));
+        if (comptime fallible) try r;
+    }
+
     switch (root) {
         inline else => |core, core_tag| {
             const field_names = @typeInfo(@TypeOf(core.slots)).@"struct".field_names;
-            inline for (field_names) |fname| {
+            var core_invoked = false;
+            inline for (field_names, 0..) |fname, slot_idx| {
                 const kind = comptime slotKindForField(core_tag, fname);
+                if (comptime kind.phase() == .post_core) {
+                    if (!core_invoked) {
+                        core_invoked = true;
+                        if (comptime @hasDecl(V, "onCore")) {
+                            const r = invokeVoid(fallible, visitor.onCore(root));
+                            if (comptime fallible) try r;
+                        }
+                    }
+                }
                 const slot_contract: c.SlotContract = @field(core.slot_contracts, fname);
                 const child_opt = slotValueAsOpt(@field(core.slots, fname));
-                try visitFn(ctx, fname, kind, slot_contract, child_opt);
+                if (comptime @hasDecl(V, "onSlot")) {
+                    const r = invokeVoid(fallible, visitor.onSlot(fname, slot_idx, kind, slot_contract, child_opt));
+                    if (comptime fallible) try r;
+                }
+                if (child_opt) |child| {
+                    const r = walkNode(core.id, kind, slot_contract, child, 0, true, visitor);
+                    if (comptime fallible) try r;
+                } else if (comptime @hasDecl(V, "onEmptySlot")) {
+                    const r = invokeVoid(fallible, visitor.onEmptySlot(fname, slot_idx, kind));
+                    if (comptime fallible) try r;
+                }
+            }
+            if (!core_invoked) {
+                if (comptime @hasDecl(V, "onCore")) {
+                    const r = invokeVoid(fallible, visitor.onCore(root));
+                    if (comptime fallible) try r;
+                }
             }
         },
     }
@@ -293,8 +509,6 @@ pub const AvailabilityResult = union(enum) {
     missing: AvailabilityFailure,
 };
 
-pub const MAX_CHAIN_DEPTH: usize = 16;
-
 fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
     return switch (slot) {
         .weight, .map_in => (role == .source_loader and in_arity == 0) or (role == .hook_prologue and in_arity == 1),
@@ -304,6 +518,7 @@ fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
         .store, .rope_epilogue => role == .hook_epilogue and in_arity == 1,
         .prologue_chain => (role == .source_loader and in_arity == 0) or (role == .hook_prologue and in_arity == 1),
         .epilogue_chain => role == .hook_epilogue and in_arity == 1,
+        .root_core => false,
     };
 }
 
@@ -328,7 +543,7 @@ fn findMatchingTile(
 }
 
 /// Return the exact `(in -> out)` `TypePair` matched between a child node and its consumer slot.
-/// Used by both `validateEdge` and `codegen.emitRootHeader` so `CheckSig` never drifts from validation.
+/// Used by both validation and codegen so signature checks never drift from validation.
 pub fn findMatchingTypePair(
     child_pairs: []const c.TypePair,
     slot_pairs: []const c.TypePair,
@@ -371,6 +586,8 @@ pub fn findMatchingEpilogueTypePair(
     return null;
 }
 
+/// Check that a core's `(in -> out)` TypePair is compatible with an attached slot's matched pair.
+/// For `.weight`, the weight loader outputs into the core's compute/accumulator type (`core_tp.out`).
 fn corePairCompatibleWithSlot(core_tp: c.TypePair, slot_kind: c.SlotKind, child_tp: c.TypePair) bool {
     return switch (slot_kind) {
         .act, .map_in => child_tp.out.eql(core_tp.in),
@@ -378,13 +595,38 @@ fn corePairCompatibleWithSlot(core_tp: c.TypePair, slot_kind: c.SlotKind, child_
         .weight => child_tp.out.eql(core_tp.out),
         .k_fold => child_tp.in.eql(core_tp.out) and child_tp.out.eql(core_tp.out),
         .store, .rope_epilogue => child_tp.in.eql(core_tp.out),
-        .prologue_chain, .epilogue_chain => unreachable,
+        .prologue_chain, .epilogue_chain, .root_core => unreachable,
     };
 }
 
-/// Validate intrinsic Rule 5 operand invariants on ANY node (root cores and children alike):
-/// - `buffer_rw` can NEVER reside in read-only `.constant` address space.
-/// - Non-`.none` operand names must be non-empty and unique within the node.
+/// Check that every `buffer_rw` operand declared on a node matches the node's output `ValueType`.
+fn checkWritableBuffersMatchOutputType(
+    parent_id: []const u8,
+    node_id: []const u8,
+    slot_kind: c.SlotKind,
+    operands: []const c.OperandDecl,
+    output_type: c.ValueType,
+) ?ValidationFailure {
+    for (operands) |op| {
+        if (op.spec == .buffer_rw) {
+            if (!op.spec.buffer_rw.value_type.eql(output_type)) {
+                return .{
+                    .parent = parent_id,
+                    .child = node_id,
+                    .slot = slot_kind,
+                    .rule = .rule3_type_pair_width_transform,
+                    .reason = "buffer_rw operand value_type disagrees with node output type",
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/// Validate intrinsic Rule 5 operand invariants on any node (root cores and children alike):
+/// - Non-`.none` operand names must be valid unreserved C++ identifiers and unique within the node.
+/// - `buffer_rw` can never reside in read-only `.constant` address space.
+/// - Host-bound buffers cannot use `.threadgroup` address space (no separate threadgroup binding namespace).
 fn validateNodeOperandInvariants(
     parent_id: []const u8,
     node_id: []const u8,
@@ -393,13 +635,13 @@ fn validateNodeOperandInvariants(
 ) ?ValidationFailure {
     for (operands, 0..) |op, i| {
         if (op.spec.role() == .none) continue;
-        if (op.name.len == 0) {
+        if (!c.isValidCppIdent(op.name)) {
             return .{
                 .parent = parent_id,
                 .child = node_id,
                 .slot = slot_kind,
                 .rule = .rule5_operands_and_bindings,
-                .reason = "empty operand name",
+                .reason = "operand name must be a valid unreserved C++ identifier (not keyword or params)",
             };
         }
         for (operands[0..i]) |prev| {
@@ -423,6 +665,69 @@ fn validateNodeOperandInvariants(
                 .reason = "buffer_rw operand cannot reside in constant address space",
             };
         }
+        if (op.spec.buffer()) |buf| {
+            if (buf.addr_space == .threadgroup) {
+                return .{
+                    .parent = parent_id,
+                    .child = node_id,
+                    .slot = slot_kind,
+                    .rule = .rule5_operands_and_bindings,
+                    .reason = "threadgroup address space unsupported in host-bound buffer operands",
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/// Shared Rule 5 constraint check applied to both root cores and child nodes regardless of `required`.
+fn checkOperandConstraints(
+    parent_id: []const u8,
+    node_id: []const u8,
+    slot_kind: c.SlotKind,
+    operands: []const c.OperandDecl,
+    constraints: c.OperandConstraints,
+) ?ValidationFailure {
+    var buf_count: u8 = 0;
+    for (operands) |op| {
+        const buf = op.spec.buffer() orelse continue;
+        if (!constraints.allowed_value_types.contains(buf.value_type)) {
+            return .{
+                .parent = parent_id,
+                .child = node_id,
+                .slot = slot_kind,
+                .rule = .rule5_operands_and_bindings,
+                .reason = "operand value_type disallowed by operand constraints",
+            };
+        }
+        if (!constraints.allowed_addr_spaces.contains(buf.addr_space)) {
+            return .{
+                .parent = parent_id,
+                .child = node_id,
+                .slot = slot_kind,
+                .rule = .rule5_operands_and_bindings,
+                .reason = "operand addr_space disallowed by operand constraints",
+            };
+        }
+        if (!constraints.allowed_index_domains.contains(buf.index_domain)) {
+            return .{
+                .parent = parent_id,
+                .child = node_id,
+                .slot = slot_kind,
+                .rule = .rule5_operands_and_bindings,
+                .reason = "operand index_domain disallowed by operand constraints",
+            };
+        }
+        buf_count += 1;
+        if (buf_count > constraints.max_buffers) {
+            return .{
+                .parent = parent_id,
+                .child = node_id,
+                .slot = slot_kind,
+                .rule = .rule5_operands_and_bindings,
+                .reason = "operand buffer count exceeds max_buffers",
+            };
+        }
     }
     return null;
 }
@@ -434,8 +739,8 @@ fn checkNodeSelf(
     nc: c.NodeContract,
     order: c.MathOrder,
 ) ?ValidationFailure {
-    // Structural .mlx refusal: reads NO node flags. Until OpContract unfused output dtypes
-    // and ledger-recorded parity evidence exist, every .mlx request fails closed (Q1 / M4).
+    // Single structural .mlx refusal: reads no node flags. Until OpContract unfused output
+    // dtypes and ledger-recorded parity evidence exist, every .mlx request fails closed.
     if (order == .mlx) {
         return .{
             .parent = parent_id,
@@ -443,6 +748,24 @@ fn checkNodeSelf(
             .slot = slot_kind,
             .rule = .rule6_schedule_and_math_order,
             .reason = "mlx math order refused until OpContract unfused output dtypes and ledger evidence exist",
+        };
+    }
+    if (!c.isValidCppIdent(node_id)) {
+        return .{
+            .parent = parent_id,
+            .child = node_id,
+            .slot = slot_kind,
+            .rule = .rule1_role_and_arity,
+            .reason = "node id must be a valid unreserved C++ identifier",
+        };
+    }
+    if (!c.isValidCppIdent(nc.cpp_symbol)) {
+        return .{
+            .parent = parent_id,
+            .child = node_id,
+            .slot = slot_kind,
+            .rule = .rule1_role_and_arity,
+            .reason = "cpp_symbol must be a valid unreserved C++ identifier",
         };
     }
     if (nc.out_arity != 1) {
@@ -466,7 +789,7 @@ fn checkNodeSelf(
     return null;
 }
 
-/// Validate a single `parent -> child` edge against all 6 Phase 1 rules (#223 / #249 R02-R03).
+/// Validate a single `parent -> child` edge against all 6 Phase 1 rules.
 /// `slot_kind` is derived by the caller from the enclosing core's slot field name (single owner).
 pub fn validateEdge(
     parent_id: []const u8,
@@ -488,7 +811,7 @@ pub fn validateEdge(
         };
     }
 
-    // Single .mlx gate + node-self invariants (out_arity, tiles, type_pairs, width_ratio, operand invariants).
+    // Single .mlx gate + identifier, arity, tile, type_pairs, and operand-safety checks.
     if (checkNodeSelf(parent_id, child.id, slot_kind, nc, order)) |fail| return fail;
 
     // Rule 2: strict granularity equality + non-empty tile intersection + loader block divisibility.
@@ -511,8 +834,8 @@ pub fn validateEdge(
         };
     }
 
-    // Rule 3: value type pair, width ratio & output transform.
-    if (findMatchingTypePair(nc.type_pairs, slot.accepted_type_pairs) == null) {
+    // Rule 3: value type pair, width ratio, output transform & writable buffer dtype.
+    const matched_tp = findMatchingTypePair(nc.type_pairs, slot.accepted_type_pairs) orelse {
         return .{
             .parent = parent_id,
             .child = child.id,
@@ -520,7 +843,8 @@ pub fn validateEdge(
             .rule = .rule3_type_pair_width_transform,
             .reason = "no matching (in -> out) TypePair",
         };
-    }
+    };
+    if (checkWritableBuffersMatchOutputType(parent_id, child.id, slot_kind, nc.operands, matched_tp.out)) |fail| return fail;
     if (!nc.width_ratio.eql(slot.accepted_width_ratio)) {
         return .{
             .parent = parent_id,
@@ -551,48 +875,8 @@ pub fn validateEdge(
         };
     }
 
-    // Rule 5: EVERY non-`.none` buffer operand checked regardless of `required` (#249 R03).
-    var buf_count: u8 = 0;
-    for (nc.operands) |op| {
-        const buf = op.spec.buffer() orelse continue;
-        if (!slot.operand_constraints.allowed_value_types.contains(buf.value_type)) {
-            return .{
-                .parent = parent_id,
-                .child = child.id,
-                .slot = slot_kind,
-                .rule = .rule5_operands_and_bindings,
-                .reason = "operand value_type disallowed by slot constraints",
-            };
-        }
-        if (!slot.operand_constraints.allowed_addr_spaces.contains(buf.addr_space)) {
-            return .{
-                .parent = parent_id,
-                .child = child.id,
-                .slot = slot_kind,
-                .rule = .rule5_operands_and_bindings,
-                .reason = "operand addr_space disallowed by slot constraints",
-            };
-        }
-        if (!slot.operand_constraints.allowed_index_domains.contains(buf.index_domain)) {
-            return .{
-                .parent = parent_id,
-                .child = child.id,
-                .slot = slot_kind,
-                .rule = .rule5_operands_and_bindings,
-                .reason = "operand index_domain disallowed by slot constraints",
-            };
-        }
-        buf_count += 1;
-        if (buf_count > slot.operand_constraints.max_buffers) {
-            return .{
-                .parent = parent_id,
-                .child = child.id,
-                .slot = slot_kind,
-                .rule = .rule5_operands_and_bindings,
-                .reason = "operand buffer count exceeds slot max_buffers",
-            };
-        }
-    }
+    // Rule 5: every non-`.none` buffer operand checked regardless of `required`.
+    if (checkOperandConstraints(parent_id, child.id, slot_kind, nc.operands, slot.operand_constraints)) |fail| return fail;
 
     // Rule 6: load schedule.
     if (nc.load_schedule == .load_before_prologue and !slot.supports_load_before_prologue) {
@@ -634,21 +918,158 @@ pub fn chainSlotFor(
     };
 }
 
-fn validateSubtree(
-    parent_id: []const u8,
-    slot_kind: c.SlotKind,
-    slot: c.SlotContract,
-    node: *const KernelNode,
-    expected_pair: ?c.TypePair,
+const AttachedSlotEdge = struct {
+    kind: c.SlotKind,
+    child_id: []const u8,
+    matched_pair: c.TypePair,
+};
+
+const ValidateVisitor = struct {
     order: c.MathOrder,
-    depth: usize,
-    node_count: *usize,
-    buf_count: *usize,
-    avail_mask: *c.BackendMask,
-    out_matched_pair: ?*c.TypePair,
-) ?ValidationFailure {
-    if (depth >= MAX_CHAIN_DEPTH) {
-        return .{
+    root_id: []const u8,
+    node_count: usize,
+    buf_count: usize,
+    avail_mask: c.BackendMask,
+    failure: ?ValidationFailure,
+    edges: [MAX_ROOT_SLOTS]AttachedSlotEdge,
+    edge_count: usize,
+    pair_stack: [MAX_CHAIN_DEPTH]c.TypePair,
+    seen_scalars: [MAX_GRAPH_TRACKED_ITEMS][]const u8,
+    scalar_count: usize,
+    seen_buffers: [MAX_GRAPH_TRACKED_ITEMS][]const u8,
+    buffer_name_count: usize,
+    seen_symbols: [MAX_GRAPH_TRACKED_ITEMS][]const u8,
+    symbol_count: usize,
+
+    fn recordOperandsAndSymbol(
+        self: *ValidateVisitor,
+        parent_id: []const u8,
+        node_id: []const u8,
+        slot_kind: c.SlotKind,
+        nc: c.NodeContract,
+    ) ?ValidationFailure {
+        for (self.seen_symbols[0..self.symbol_count]) |prev| {
+            if (std.mem.eql(u8, prev, nc.cpp_symbol)) {
+                return .{
+                    .parent = parent_id,
+                    .child = node_id,
+                    .slot = slot_kind,
+                    .rule = .rule1_role_and_arity,
+                    .reason = "duplicate cpp_symbol across nodes in graph",
+                };
+            }
+        }
+        if (self.symbol_count >= MAX_GRAPH_TRACKED_ITEMS) {
+            return .{
+                .parent = parent_id,
+                .child = node_id,
+                .slot = slot_kind,
+                .rule = .rule1_role_and_arity,
+                .reason = "graph node count exceeds tracking limit",
+            };
+        }
+        self.seen_symbols[self.symbol_count] = nc.cpp_symbol;
+        self.symbol_count += 1;
+
+        for (nc.operands) |op| {
+            const role = op.spec.role();
+            if (role == .none) continue;
+            if (role.isScalar()) {
+                for (self.seen_scalars[0..self.scalar_count]) |prev| {
+                    if (std.mem.eql(u8, prev, op.name)) {
+                        return .{
+                            .parent = parent_id,
+                            .child = node_id,
+                            .slot = slot_kind,
+                            .rule = .rule5_operands_and_bindings,
+                            .reason = "duplicate scalar operand name across graph",
+                        };
+                    }
+                }
+                if (self.scalar_count >= MAX_GRAPH_TRACKED_ITEMS) {
+                    return .{
+                        .parent = parent_id,
+                        .child = node_id,
+                        .slot = slot_kind,
+                        .rule = .rule5_operands_and_bindings,
+                        .reason = "scalar operand count exceeds tracking limit",
+                    };
+                }
+                self.seen_scalars[self.scalar_count] = op.name;
+                self.scalar_count += 1;
+            } else if (role.isBuffer()) {
+                for (self.seen_buffers[0..self.buffer_name_count]) |prev| {
+                    if (std.mem.eql(u8, prev, op.name)) {
+                        return .{
+                            .parent = parent_id,
+                            .child = node_id,
+                            .slot = slot_kind,
+                            .rule = .rule5_operands_and_bindings,
+                            .reason = "duplicate buffer operand name across graph",
+                        };
+                    }
+                }
+                if (self.buffer_name_count >= MAX_GRAPH_TRACKED_ITEMS) {
+                    return .{
+                        .parent = parent_id,
+                        .child = node_id,
+                        .slot = slot_kind,
+                        .rule = .rule5_operands_and_bindings,
+                        .reason = "buffer operand count exceeds tracking limit",
+                    };
+                }
+                self.seen_buffers[self.buffer_name_count] = op.name;
+                self.buffer_name_count += 1;
+            }
+        }
+        return null;
+    }
+
+    pub fn onRoot(self: *ValidateVisitor, root: Root) void {
+        const core_tag: RootTag = std.meta.activeTag(root);
+        const core_contract = root.contract();
+        self.root_id = root.id();
+        self.avail_mask = root.impls().mask();
+
+        if (core_contract.role != expectedCoreRole(core_tag)) {
+            self.failure = .{
+                .parent = root.id(),
+                .child = root.id(),
+                .slot = .root_core,
+                .rule = .rule1_role_and_arity,
+                .reason = "root role does not match core variant",
+            };
+            return;
+        }
+        if (core_contract.in_arity != expectedCoreInArity(core_tag)) {
+            self.failure = .{
+                .parent = root.id(),
+                .child = root.id(),
+                .slot = .root_core,
+                .rule = .rule1_role_and_arity,
+                .reason = "root in_arity does not match core variant",
+            };
+            return;
+        }
+        if (checkNodeSelf(root.id(), root.id(), .root_core, core_contract, self.order)) |fail| {
+            self.failure = fail;
+            return;
+        }
+        if (checkOperandConstraints(root.id(), root.id(), .root_core, core_contract.operands, root.operandConstraints())) |fail| {
+            self.failure = fail;
+            return;
+        }
+        if (self.recordOperandsAndSymbol(root.id(), root.id(), .root_core, core_contract)) |fail| {
+            self.failure = fail;
+            return;
+        }
+        self.node_count = 1;
+        self.buf_count = countBuffers(core_contract.operands);
+    }
+
+    pub fn onOverflow(self: *ValidateVisitor, parent_id: []const u8, slot_kind: c.SlotKind, node: *const KernelNode) void {
+        if (self.failure != null) return;
+        self.failure = .{
             .parent = parent_id,
             .child = node.id,
             .slot = slot_kind,
@@ -657,87 +1078,115 @@ fn validateSubtree(
         };
     }
 
-    if (validateEdge(parent_id, slot_kind, slot, node, order)) |fail| return fail;
+    pub fn onNodeEnter(self: *ValidateVisitor, info: WalkNodeInfo) bool {
+        if (self.failure != null) return false;
 
-    const matched_pair = expected_pair orelse
-        (findMatchingTypePair(node.contract.type_pairs, slot.accepted_type_pairs) orelse
-            return .{
-                .parent = parent_id,
-                .child = node.id,
-                .slot = slot_kind,
-                .rule = .rule3_type_pair_width_transform,
-                .reason = "no matching (in -> out) TypePair",
+        if (validateEdge(info.parent_id, info.slot_kind, info.slot_contract, info.node, self.order)) |fail| {
+            self.failure = fail;
+            return false;
+        }
+
+        const matched_pair = if (info.is_slot_root)
+            (findMatchingTypePair(info.node.contract.type_pairs, info.slot_contract.accepted_type_pairs) orelse {
+                self.failure = .{
+                    .parent = info.parent_id,
+                    .child = info.node.id,
+                    .slot = info.slot_kind,
+                    .rule = .rule3_type_pair_width_transform,
+                    .reason = "no matching (in -> out) TypePair",
+                };
+                return false;
+            })
+        else if (info.slot_kind == .prologue_chain)
+            (findMatchingPrologueTypePair(
+                info.node.contract.type_pairs,
+                info.slot_contract.accepted_type_pairs,
+                self.pair_stack[info.depth - 1].in,
+            ) orelse {
+                self.failure = .{
+                    .parent = info.parent_id,
+                    .child = info.node.id,
+                    .slot = .prologue_chain,
+                    .rule = .rule3_type_pair_width_transform,
+                    .reason = "prologue output ValueType does not match consumer input ValueType",
+                };
+                return false;
+            })
+        else
+            (findMatchingEpilogueTypePair(
+                info.node.contract.type_pairs,
+                info.slot_contract.accepted_type_pairs,
+                self.pair_stack[info.depth - 1].out,
+            ) orelse {
+                self.failure = .{
+                    .parent = info.parent_id,
+                    .child = info.node.id,
+                    .slot = .epilogue_chain,
+                    .rule = .rule3_type_pair_width_transform,
+                    .reason = "node output ValueType does not match epilogue input ValueType",
+                };
+                return false;
             });
-    if (out_matched_pair) |p| p.* = matched_pair;
 
-    node_count.* += 1;
-    buf_count.* += countBuffers(node.contract.operands);
-    avail_mask.* = avail_mask.*.intersect(node.impls.mask());
+        self.pair_stack[info.depth] = matched_pair;
 
-    if (node.prologue) |pro| {
-        if (node.contract.in_arity == 0) {
-            return .{
-                .parent = node.id,
-                .child = pro.id,
+        if (checkWritableBuffersMatchOutputType(info.parent_id, info.node.id, info.slot_kind, info.node.contract.operands, matched_pair.out)) |fail| {
+            self.failure = fail;
+            return false;
+        }
+
+        if (info.has_prologue and info.node.contract.in_arity == 0) {
+            self.failure = .{
+                .parent = info.node.id,
+                .child = info.node.id,
                 .slot = .prologue_chain,
                 .rule = .rule1_role_and_arity,
                 .reason = "source node (in_arity=0) cannot have a prologue child",
             };
+            return false;
         }
-        const pro_slot = chainSlotFor(node.contract, slot);
-        const pro_pair = findMatchingPrologueTypePair(
-            pro.contract.type_pairs,
-            pro_slot.accepted_type_pairs,
-            matched_pair.in,
-        ) orelse return .{
-            .parent = node.id,
-            .child = pro.id,
-            .slot = .prologue_chain,
-            .rule = .rule3_type_pair_width_transform,
-            .reason = "prologue output ValueType does not match consumer input ValueType",
-        };
-        if (validateSubtree(node.id, .prologue_chain, pro_slot, pro, pro_pair, order, depth + 1, node_count, buf_count, avail_mask, null)) |fail| {
-            return fail;
+        if (!info.has_prologue and (info.slot_kind == .weight or info.slot_kind == .map_in or info.slot_kind == .prologue_chain)) {
+            if (info.node.contract.in_arity != 0) {
+                self.failure = .{
+                    .parent = info.parent_id,
+                    .child = info.node.id,
+                    .slot = info.slot_kind,
+                    .rule = .rule1_role_and_arity,
+                    .reason = "loader chain must terminate at a source_loader (in_arity=0)",
+                };
+                return false;
+            }
         }
-    } else if (slot_kind == .weight or slot_kind == .map_in or slot_kind == .prologue_chain) {
-        if (node.contract.in_arity != 0) {
-            return .{
-                .parent = parent_id,
-                .child = node.id,
-                .slot = slot_kind,
-                .rule = .rule1_role_and_arity,
-                .reason = "loader chain must terminate at a source_loader (in_arity=0)",
+
+        if (self.recordOperandsAndSymbol(info.parent_id, info.node.id, info.slot_kind, info.node.contract)) |fail| {
+            self.failure = fail;
+            return false;
+        }
+
+        self.node_count += 1;
+        self.buf_count += countBuffers(info.node.contract.operands);
+        self.avail_mask = self.avail_mask.intersect(info.node.impls.mask());
+
+        if (info.is_slot_root) {
+            if (self.edge_count >= MAX_ROOT_SLOTS) {
+                self.failure = .{
+                    .parent = self.root_id,
+                    .child = info.node.id,
+                    .slot = info.slot_kind,
+                    .rule = .rule1_role_and_arity,
+                    .reason = "root slot count exceeds MAX_ROOT_SLOTS",
+                };
+                return false;
+            }
+            self.edges[self.edge_count] = .{
+                .kind = info.slot_kind,
+                .child_id = info.node.id,
+                .matched_pair = matched_pair,
             };
+            self.edge_count += 1;
         }
+        return true;
     }
-
-    if (node.epilogue) |epi| {
-        const epi_slot = chainSlotFor(node.contract, slot);
-        const epi_pair = findMatchingEpilogueTypePair(
-            epi.contract.type_pairs,
-            epi_slot.accepted_type_pairs,
-            matched_pair.out,
-        ) orelse return .{
-            .parent = node.id,
-            .child = epi.id,
-            .slot = .epilogue_chain,
-            .rule = .rule3_type_pair_width_transform,
-            .reason = "node output ValueType does not match epilogue input ValueType",
-        };
-        if (validateSubtree(node.id, .epilogue_chain, epi_slot, epi, epi_pair, order, depth + 1, node_count, buf_count, avail_mask, null)) |fail| {
-            return fail;
-        }
-    }
-
-    return null;
-}
-
-const MAX_ROOT_SLOTS: usize = 16;
-
-const AttachedSlotEdge = struct {
-    kind: c.SlotKind,
-    child_id: []const u8,
-    matched_pair: c.TypePair,
 };
 
 fn validateRoot(
@@ -745,121 +1194,84 @@ fn validateRoot(
     order: c.MathOrder,
     backend_limit: c.BackendKind,
 ) ValidationOutcome {
-    const core_contract = root.contract();
-    if (checkNodeSelf(root.id(), root.id(), .store, core_contract, order)) |fail| {
-        return .{ .err = fail };
-    }
-
-    const State = struct {
-        root_id: []const u8,
-        order: c.MathOrder,
-        node_count: usize,
-        buf_count: usize,
-        avail_mask: c.BackendMask,
-        failure: ?ValidationFailure,
-        edges: [MAX_ROOT_SLOTS]AttachedSlotEdge,
-        edge_count: usize,
-    };
-    var st: State = .{
-        .root_id = root.id(),
+    var v: ValidateVisitor = .{
         .order = order,
-        .node_count = 1,
-        .buf_count = countBuffers(core_contract.operands),
+        .root_id = root.id(),
+        .node_count = 0,
+        .buf_count = 0,
         .avail_mask = root.impls().mask(),
         .failure = null,
         .edges = undefined,
         .edge_count = 0,
+        .pair_stack = undefined,
+        .seen_scalars = undefined,
+        .scalar_count = 0,
+        .seen_buffers = undefined,
+        .buffer_name_count = 0,
+        .seen_symbols = undefined,
+        .symbol_count = 0,
     };
 
-    forEachRootSlot(root, &st, struct {
-        fn visit(
-            s: *State,
-            comptime _: []const u8,
-            comptime kind: c.SlotKind,
-            slot_contract: c.SlotContract,
-            child_opt: ?*const KernelNode,
-        ) void {
-            if (s.failure != null) return;
-            const child = child_opt orelse return;
-            var matched: c.TypePair = undefined;
-            if (validateSubtree(
-                s.root_id,
-                kind,
-                slot_contract,
-                child,
-                null,
-                s.order,
-                0,
-                &s.node_count,
-                &s.buf_count,
-                &s.avail_mask,
-                &matched,
-            )) |f| {
-                s.failure = f;
-                return;
-            }
-            if (s.edge_count < MAX_ROOT_SLOTS) {
-                s.edges[s.edge_count] = .{
-                    .kind = kind,
-                    .child_id = child.id,
-                    .matched_pair = matched,
-                };
-                s.edge_count += 1;
-            }
-        }
-    }.visit);
+    walk(root, &v);
+    if (v.failure) |f| return .{ .err = f };
 
-    if (st.failure) |f| return .{ .err = f };
-
-    // Rule 3 (core <-> slot TypePair compatibility): there must exist at least one core
-    // TypePair consistent with EVERY attached slot's matched TypePair.
+    // Rule 3: at least one core TypePair must simultaneously satisfy every attached slot
+    // AND match every `buffer_rw` output operand declared directly on the core.
+    const core_contract = root.contract();
     var any_core_pair_fits = false;
-    var first_mismatch_edge: ?AttachedSlotEdge = null;
+    var first_mismatch: ?ValidationFailure = null;
     for (core_contract.type_pairs) |core_tp| {
-        var all_ok = true;
-        for (st.edges[0..st.edge_count]) |edge| {
+        if (checkWritableBuffersMatchOutputType(root.id(), root.id(), .root_core, core_contract.operands, core_tp.out)) |buf_fail| {
+            if (first_mismatch == null) first_mismatch = buf_fail;
+            continue;
+        }
+        var all_slots_ok = true;
+        for (v.edges[0..v.edge_count]) |edge| {
             if (!corePairCompatibleWithSlot(core_tp, edge.kind, edge.matched_pair)) {
-                all_ok = false;
-                if (first_mismatch_edge == null) first_mismatch_edge = edge;
+                all_slots_ok = false;
+                if (first_mismatch == null) {
+                    first_mismatch = .{
+                        .parent = root.id(),
+                        .child = edge.child_id,
+                        .slot = edge.kind,
+                        .rule = .rule3_type_pair_width_transform,
+                        .reason = "core type_pairs incompatible with slot matched TypePair",
+                    };
+                }
                 break;
             }
         }
-        if (all_ok) {
+        if (all_slots_ok) {
             any_core_pair_fits = true;
             break;
         }
     }
     if (!any_core_pair_fits) {
-        const bad = first_mismatch_edge orelse AttachedSlotEdge{
-            .kind = .store,
-            .child_id = root.id(),
-            .matched_pair = core_contract.type_pairs[0],
-        };
-        return .{ .err = .{
+        return .{ .err = first_mismatch orelse .{
             .parent = root.id(),
-            .child = bad.child_id,
-            .slot = bad.kind,
+            .child = root.id(),
+            .slot = .root_core,
             .rule = .rule3_type_pair_width_transform,
-            .reason = "core type_pairs incompatible with slot matched TypePair",
+            .reason = "core type_pairs incompatible with attached slots or output buffers",
         } };
     }
 
     // Reserve +1 buffer binding for the generated Params constant buffer.
-    const total_bindings = st.buf_count + 1;
+    const total_bindings = v.buf_count + 1;
     if (total_bindings > c.maxBufferBindings(backend_limit)) {
         return .{ .err = .{
             .parent = root.id(),
             .child = root.id(),
-            .slot = .store,
+            .slot = .root_core,
             .rule = .rule5_operands_and_bindings,
             .reason = "total graph buffer bindings (including Params) exceed backend limit",
         } };
     }
 
     return .{ .ok = .{
-        .node_count = st.node_count,
+        .node_count = v.node_count,
         .buffer_count = total_bindings,
-        .available_backends = st.avail_mask,
+        .available_backends = v.avail_mask,
         .stage_count = 1,
     } };
 }
@@ -882,7 +1294,7 @@ pub fn assertValidGraph(
     comptime backend: c.BackendKind,
 ) ValidatedSummary {
     comptime {
-        @setEvalBranchQuota(20_000);
+        @setEvalBranchQuota(200_000);
         switch (validateGraph(graph, order, backend)) {
             .ok => |s| {
                 switch (checkBackendAvailability(graph, backend)) {
@@ -901,113 +1313,85 @@ pub fn assertValidGraph(
     }
 }
 
-fn findMissingBackendInSubtree(
+const AvailabilityVisitor = struct {
     graph_id: []const u8,
-    node: *const KernelNode,
     backend: c.BackendKind,
-    depth: usize,
-) ?AvailabilityFailure {
-    // Fail closed at MAX_CHAIN_DEPTH (#249 R02 / M10): never report available when truncated.
-    if (depth >= MAX_CHAIN_DEPTH) {
-        return .{ .graph_id = graph_id, .missing_node_id = node.id, .backend = backend };
-    }
-    if (!node.impls.mask().contains(backend)) {
-        return .{ .graph_id = graph_id, .missing_node_id = node.id, .backend = backend };
-    }
-    if (node.prologue) |pro| {
-        if (findMissingBackendInSubtree(graph_id, pro, backend, depth + 1)) |m| return m;
-    }
-    if (node.epilogue) |epi| {
-        if (findMissingBackendInSubtree(graph_id, epi, backend, depth + 1)) |m| return m;
-    }
-    return null;
-}
+    missing: ?AvailabilityFailure,
 
-fn findMissingBackendInRoot(graph_id: []const u8, root: Root, backend: c.BackendKind) ?AvailabilityFailure {
-    if (!root.impls().mask().contains(backend)) {
-        return .{ .graph_id = graph_id, .missing_node_id = root.id(), .backend = backend };
-    }
-    const State = struct {
-        graph_id: []const u8,
-        backend: c.BackendKind,
-        missing: ?AvailabilityFailure,
-    };
-    var st: State = .{ .graph_id = graph_id, .backend = backend, .missing = null };
-    forEachRootSlot(root, &st, struct {
-        fn visit(
-            s: *State,
-            comptime _: []const u8,
-            comptime _: c.SlotKind,
-            _: c.SlotContract,
-            child_opt: ?*const KernelNode,
-        ) void {
-            if (s.missing != null) return;
-            const child = child_opt orelse return;
-            s.missing = findMissingBackendInSubtree(s.graph_id, child, s.backend, 0);
+    pub fn onRoot(self: *AvailabilityVisitor, root: Root) void {
+        if (!root.impls().mask().contains(self.backend)) {
+            self.missing = .{
+                .graph_id = self.graph_id,
+                .missing_node_id = root.id(),
+                .backend = self.backend,
+            };
         }
-    }.visit);
-    return st.missing;
-}
+    }
+
+    pub fn onOverflow(self: *AvailabilityVisitor, _: []const u8, _: c.SlotKind, node: *const KernelNode) void {
+        if (self.missing != null) return;
+        self.missing = .{
+            .graph_id = self.graph_id,
+            .missing_node_id = node.id,
+            .backend = self.backend,
+        };
+    }
+
+    pub fn onNodeEnter(self: *AvailabilityVisitor, info: WalkNodeInfo) bool {
+        if (self.missing != null) return false;
+        if (!info.node.impls.mask().contains(self.backend)) {
+            self.missing = .{
+                .graph_id = self.graph_id,
+                .missing_node_id = info.node.id,
+                .backend = self.backend,
+            };
+            return false;
+        }
+        return true;
+    }
+};
 
 /// Fail-closed per-backend availability intersection: names the exact missing node on failure.
 pub fn checkBackendAvailability(graph: Graph, backend: c.BackendKind) AvailabilityResult {
     return switch (graph) {
-        .single => |r| if (findMissingBackendInRoot(r.id(), r, backend)) |m| .{ .missing = m } else .ok,
+        .single => |r| blk: {
+            var v: AvailabilityVisitor = .{
+                .graph_id = r.id(),
+                .backend = backend,
+                .missing = null,
+            };
+            walk(r, &v);
+            break :blk if (v.missing) |m| .{ .missing = m } else .ok;
+        },
     };
 }
 
-/// Deterministic composed `cpu_ref` traversal for composition-order verification (prologue -> node -> epilogue).
-pub fn runNodeChainCpuRef(node: *const KernelNode, ctx: *CpuRefContext, depth: usize) anyerror!void {
-    if (depth >= MAX_CHAIN_DEPTH) return error.TreeDepthExceeded;
-    if (node.prologue) |pro| try runNodeChainCpuRef(pro, ctx, depth + 1);
-    try node.cpu_ref(ctx);
-    if (node.epilogue) |epi| try runNodeChainCpuRef(epi, ctx, depth + 1);
-}
+const CpuRefVisitor = struct {
+    ctx: *CpuRefContext,
 
-fn runRootCpuRef(root: Root, ctx: *CpuRefContext) anyerror!void {
-    const PhaseState = struct {
-        phase: c.SlotPhase,
-        cpu_ctx: *CpuRefContext,
-    };
-    var pre: PhaseState = .{ .phase = .pre_core, .cpu_ctx = ctx };
-    try visitRootSlots(root, &pre, struct {
-        fn visit(
-            s: *PhaseState,
-            comptime _: []const u8,
-            comptime kind: c.SlotKind,
-            _: c.SlotContract,
-            child_opt: ?*const KernelNode,
-        ) anyerror!void {
-            if (comptime kind.phase() != .pre_core) return;
-            const child = child_opt orelse return;
-            try runNodeChainCpuRef(child, s.cpu_ctx, 0);
-        }
-    }.visit);
+    pub fn onOverflow(_: *CpuRefVisitor, _: []const u8, _: c.SlotKind, _: *const KernelNode) anyerror!void {
+        return error.TreeDepthExceeded;
+    }
 
-    try root.cpuRef()(ctx);
+    pub fn onNodeInOrder(self: *CpuRefVisitor, info: WalkNodeInfo) anyerror!void {
+        try info.node.cpu_ref(self.ctx);
+    }
 
-    var post: PhaseState = .{ .phase = .post_core, .cpu_ctx = ctx };
-    try visitRootSlots(root, &post, struct {
-        fn visit(
-            s: *PhaseState,
-            comptime _: []const u8,
-            comptime kind: c.SlotKind,
-            _: c.SlotContract,
-            child_opt: ?*const KernelNode,
-        ) anyerror!void {
-            if (comptime kind.phase() != .post_core) return;
-            const child = child_opt orelse return;
-            try runNodeChainCpuRef(child, s.cpu_ctx, 0);
-        }
-    }.visit);
-}
+    pub fn onCore(self: *CpuRefVisitor, root: Root) anyerror!void {
+        try root.cpuRef()(self.ctx);
+    }
+};
 
+/// Deterministic composed `cpu_ref` traversal for composition-order verification.
 pub fn runComposedCpuRef(graph: Graph, ctx: *CpuRefContext) anyerror!void {
     switch (graph) {
-        .single => |r| try runRootCpuRef(r, ctx),
+        .single => |r| {
+            var v: CpuRefVisitor = .{ .ctx = ctx };
+            try walk(r, &v);
+        },
     }
 }
 
-test "tree: VL-E1 R02 RuleId unknown integer fails closed (M2)" {
+test "tree: RuleId unknown integer fails closed" {
     try std.testing.expectError(c.ParseError.UnknownEnumValue, RuleId.fromInt(99));
 }

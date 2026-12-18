@@ -2,17 +2,14 @@
 //! Single-source comptime host `Params` (`@Struct(.@"extern", ...)`) and backend buffer
 //! binding derivation from Zig `NodeContract.operands` (`quickgroup-fusion`, FUS-1).
 //!
-//! Eliminates hand-written C++/Zig host parameter struct copies: Zig computes the exact
-//! `extern struct` type, `@sizeOf`, `@alignOf`, and `@offsetOf` for every field, and the
-//! host generator (`codegen.zig`) emits matching C++14 `struct Params` + `sizeof`/`offsetof`
-//! `QS_STATIC_ASSERT`s + backend buffer bindings from these computed values.
+//! Uses `tree.walk(root, Visitor)` as the single traversal owner (no local recursion or
+//! slot switches).
 
 const std = @import("std");
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
 
 pub const MAX_OPERANDS: usize = 64;
-const MAX_CHAIN_DEPTH: usize = tree.MAX_CHAIN_DEPTH;
 
 pub const ParamFieldLayout = struct {
     name: []const u8,
@@ -66,39 +63,33 @@ fn appendOperands(
     }
 }
 
-fn collectNodeChain(out: *CollectedOperands, node: *const tree.KernelNode, depth: usize) void {
-    if (depth >= MAX_CHAIN_DEPTH) @compileError("KernelNode chain depth exceeded MAX_CHAIN_DEPTH");
-    if (node.prologue) |pro| collectNodeChain(out, pro, depth + 1);
-    appendOperands(out, node.contract.operands);
-    if (node.epilogue) |epi| collectNodeChain(out, epi, depth + 1);
-}
+const CollectVisitor = struct {
+    out: *CollectedOperands,
 
-fn collectRootOperands(out: *CollectedOperands, root: tree.Root) void {
-    appendOperands(out, root.contract().operands);
-    tree.forEachRootSlot(root, out, struct {
-        fn visit(
-            o: *CollectedOperands,
-            comptime _: []const u8,
-            comptime _: c.SlotKind,
-            _: c.SlotContract,
-            child_opt: ?*const tree.KernelNode,
-        ) void {
-            const child = child_opt orelse return;
-            collectNodeChain(o, child, 0);
-        }
-    }.visit);
-}
+    pub fn onRoot(self: *CollectVisitor, root: tree.Root) void {
+        appendOperands(self.out, root.contract().operands);
+    }
+
+    pub fn onOverflow(_: *CollectVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) void {
+        @compileError("KernelNode chain depth exceeded MAX_CHAIN_DEPTH");
+    }
+
+    pub fn onNodeInOrder(self: *CollectVisitor, info: tree.WalkNodeInfo) void {
+        appendOperands(self.out, info.node.contract.operands);
+    }
+};
 
 pub fn collectRootOperandsComptime(comptime root: tree.Root) CollectedOperands {
     comptime {
-        @setEvalBranchQuota(20_000);
+        @setEvalBranchQuota(50_000);
         var out: CollectedOperands = .{
             .scalars = undefined,
             .scalar_count = 0,
             .buffers = undefined,
             .buffer_count = 0,
         };
-        collectRootOperands(&out, root);
+        var v: CollectVisitor = .{ .out = &out };
+        tree.walk(root, &v);
         return out;
     }
 }
@@ -126,7 +117,7 @@ pub fn cppTypeForScalar(role: c.OperandRole) []const u8 {
 /// Derive the exact Zig host `extern struct` type from a `Root`'s declared scalar operands.
 /// Any 64-bit GPU device address carried in-struct uses `.scalar_u64` (`u64` / `qs_u64`).
 pub fn HostParamsType(comptime root: tree.Root) type {
-    @setEvalBranchQuota(20_000);
+    @setEvalBranchQuota(50_000);
     const collected = comptime collectRootOperandsComptime(root);
     if (collected.scalar_count == 0) {
         return extern struct {
@@ -158,7 +149,7 @@ pub const RootAbiLayout = struct {
 /// Compute exact Zig `Params` size/align/field-offsets and backend buffer bindings at comptime.
 pub fn deriveRootAbiLayout(comptime root: tree.Root, comptime backend: c.BackendKind) RootAbiLayout {
     comptime {
-        @setEvalBranchQuota(20_000);
+        @setEvalBranchQuota(50_000);
         const collected = collectRootOperandsComptime(root);
         const P = HostParamsType(root);
 

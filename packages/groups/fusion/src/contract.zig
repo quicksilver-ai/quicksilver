@@ -2,18 +2,17 @@
 //! Zero-default comptime fusion contract vocabulary (`quickgroup-fusion`, FUS-1).
 //!
 //! Single source of truth for Kernel Groups (#221), Zero-Overhead Fusion (#223),
-//! `quickformats` device-side loader nodes (#177), and VL-E1 (#249 rows R02-R03).
+//! `quickformats` device-side loader nodes (#177), and fail-closed contracts (#249).
 //!
 //! Invariants:
 //! - Reuses single-owner enums from `quicksilver` (`MathOrder`, `DType`, `BackendKind`,
 //!   `MAX_METAL_BUFFERS`) and `quickformats` (`manifest.TransformKind`, `QuantFormat`)
 //!   with zero copied enums.
-//! - ZERO default field values on any contract, slot, or node struct (R02): omitting
-//!   any field is a Zig compile error, and unknown enum integers fail closed (`fromInt`).
-//! - Carries NO declared precision, fast-math, tail-safety, or cross-lane kernel facts;
+//! - Zero default field values on any contract, slot, or node struct: omitting any
+//!   field is a Zig compile error, and unknown enum integers fail closed (`fromInt`).
+//! - Carries no declared precision, fast-math, tail-safety, or cross-lane kernel facts;
 //!   those return only when computed from compiled AIR by the G-AIR reader.
-//! - Register counts and shared-memory sizes are intentionally absent here: they come
-//!   exclusively from post-compile compiler statistics.
+//! - Register counts and shared-memory sizes come exclusively from compiler statistics.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -47,6 +46,54 @@ pub fn maxBufferBindings(backend: BackendKind) u8 {
     return switch (backend) {
         .metal, .cuda, .hip, .rdna4_hsa => MAX_METAL_BUFFERS,
     };
+}
+
+const RESERVED_CPP_IDENTIFIERS = std.StaticStringMap(void).initComptime(.{
+    // C++14 keywords
+    .{ "alignas", {} },          .{ "alignof", {} },          .{ "and", {} },              .{ "and_eq", {} },
+    .{ "asm", {} },              .{ "auto", {} },             .{ "bitand", {} },           .{ "bitor", {} },
+    .{ "bool", {} },             .{ "break", {} },            .{ "case", {} },             .{ "catch", {} },
+    .{ "char", {} },             .{ "char16_t", {} },         .{ "char32_t", {} },         .{ "class", {} },
+    .{ "compl", {} },            .{ "const", {} },            .{ "constexpr", {} },        .{ "const_cast", {} },
+    .{ "continue", {} },         .{ "decltype", {} },         .{ "default", {} },          .{ "delete", {} },
+    .{ "do", {} },               .{ "double", {} },           .{ "dynamic_cast", {} },     .{ "else", {} },
+    .{ "enum", {} },             .{ "explicit", {} },         .{ "export", {} },           .{ "extern", {} },
+    .{ "false", {} },            .{ "float", {} },            .{ "for", {} },              .{ "friend", {} },
+    .{ "goto", {} },             .{ "if", {} },               .{ "inline", {} },           .{ "int", {} },
+    .{ "long", {} },             .{ "mutable", {} },          .{ "namespace", {} },        .{ "new", {} },
+    .{ "noexcept", {} },         .{ "not", {} },              .{ "not_eq", {} },           .{ "nullptr", {} },
+    .{ "operator", {} },         .{ "or", {} },               .{ "or_eq", {} },            .{ "private", {} },
+    .{ "protected", {} },        .{ "public", {} },           .{ "register", {} },         .{ "reinterpret_cast", {} },
+    .{ "return", {} },           .{ "short", {} },            .{ "signed", {} },           .{ "sizeof", {} },
+    .{ "static", {} },           .{ "static_assert", {} },    .{ "static_cast", {} },      .{ "struct", {} },
+    .{ "switch", {} },           .{ "template", {} },         .{ "this", {} },             .{ "thread_local", {} },
+    .{ "throw", {} },            .{ "true", {} },             .{ "try", {} },              .{ "typedef", {} },
+    .{ "typeid", {} },           .{ "typename", {} },         .{ "union", {} },            .{ "unsigned", {} },
+    .{ "using", {} },            .{ "virtual", {} },          .{ "void", {} },             .{ "volatile", {} },
+    .{ "wchar_t", {} },          .{ "while", {} },            .{ "xor", {} },              .{ "xor_eq", {} },
+    // Metal/CUDA/HIP & generator-reserved parameter names
+    .{ "device", {} },           .{ "constant", {} },         .{ "threadgroup", {} },      .{ "kernel", {} },
+    .{ "half", {} },             .{ "bfloat", {} },           .{ "uint", {} },             .{ "params", {} },
+    .{ "_reserved", {} },
+});
+
+/// Returns true iff `name` is a valid, unreserved C++14/Metal/CUDA identifier
+/// (`[A-Za-z_][A-Za-z0-9_]*`, no `__` reserved prefix/sequence, not a keyword or `params`).
+/// Because only ASCII identifier characters are admitted, emitted names need no lossy
+/// sanitization and cannot collide or splice generated C++ diagnostics.
+pub fn isValidCppIdent(name: []const u8) bool {
+    if (name.len == 0) return false;
+    const first = name[0];
+    if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z') or first == '_')) return false;
+    var prev_underscore = (first == '_');
+    for (name[1..]) |ch| {
+        const is_alpha = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z');
+        const is_digit = (ch >= '0' and ch <= '9');
+        if (!(is_alpha or is_digit or ch == '_')) return false;
+        if (ch == '_' and prev_underscore) return false;
+        prev_underscore = (ch == '_');
+    }
+    return !RESERVED_CPP_IDENTIFIERS.has(name);
 }
 
 pub const BackendMask = struct {
@@ -113,6 +160,7 @@ pub const SlotKind = enum(u8) {
     rope_epilogue = 6,
     prologue_chain = 7,
     epilogue_chain = 8,
+    root_core = 9,
 
     pub fn fromInt(v: u8) ParseError!SlotKind {
         return std.enums.fromInt(SlotKind, v) orelse ParseError.UnknownEnumValue;
@@ -120,7 +168,7 @@ pub const SlotKind = enum(u8) {
 
     pub fn phase(self: SlotKind) SlotPhase {
         return switch (self) {
-            .act, .act_prepass, .weight, .k_fold, .map_in, .prologue_chain => .pre_core,
+            .act, .act_prepass, .weight, .k_fold, .map_in, .prologue_chain, .root_core => .pre_core,
             .store, .rope_epilogue, .epilogue_chain => .post_core,
         };
     }
@@ -334,7 +382,7 @@ pub const LoadSchedule = enum(u8) {
     }
 };
 
-/// Temporary home per op-args Q1; op-contract PR 7 moves `OperandRole` into `src/op_contract/`.
+/// Temporary home until `src/op_contract/` takes ownership of op argument roles.
 pub const OperandRole = enum(u8) {
     none = 0,
     buffer_ro = 1,
@@ -349,13 +397,16 @@ pub const OperandRole = enum(u8) {
     }
 
     pub fn isBuffer(self: OperandRole) bool {
-        return self == .buffer_ro or self == .buffer_rw;
+        return switch (self) {
+            .buffer_ro, .buffer_rw => true,
+            .none, .scalar_u32, .scalar_i32, .scalar_f32, .scalar_u64 => false,
+        };
     }
 
     pub fn isScalar(self: OperandRole) bool {
         return switch (self) {
             .scalar_u32, .scalar_i32, .scalar_f32, .scalar_u64 => true,
-            else => false,
+            .none, .buffer_ro, .buffer_rw => false,
         };
     }
 };
@@ -454,14 +505,14 @@ pub const OperandSpec = union(enum) {
         return switch (self) {
             .buffer_ro => |b| b,
             .buffer_rw => |b| b,
-            else => null,
+            .none, .scalar_u32, .scalar_i32, .scalar_f32, .scalar_u64 => null,
         };
     }
 };
 
 /// Single operand declaration owned by a node (buffers and in-struct scalars; zero defaults).
-/// `required` marks host launch-time nullability (consumed by FUS-3); Rule 5 validates EVERY
-/// non-`.none` buffer operand regardless of `required` (#249 R03).
+/// `required` marks host launch-time nullability (consumed by FUS-3); Rule 5 validates every
+/// non-`.none` buffer operand regardless of `required`.
 pub const OperandDecl = struct {
     name: []const u8,
     spec: OperandSpec,
@@ -539,7 +590,7 @@ pub const BackendImpls = struct {
     }
 };
 
-test "contract: VL-E1 R02 unknown enum integers fail closed (M2)" {
+test "contract: unknown enum integers fail closed" {
     try std.testing.expectError(ParseError.UnknownEnumValue, mathOrderFromInt(99));
     try std.testing.expectError(ParseError.UnknownEnumValue, backendKindFromInt(99));
     try std.testing.expectError(ParseError.UnknownEnumValue, dtypeFromInt(99));
@@ -553,4 +604,20 @@ test "contract: VL-E1 R02 unknown enum integers fail closed (M2)" {
     try std.testing.expectError(ParseError.UnknownEnumValue, AddrSpace.fromInt(99));
     try std.testing.expectError(ParseError.UnknownEnumValue, IndexDomain.fromInt(0));
     try std.testing.expectError(ParseError.UnknownEnumValue, IndexDomain.fromInt(99));
+}
+
+test "contract: C++ identifier validator refuses keywords, hyphens, quotes, and reserved names" {
+    try std.testing.expect(isValidCppIdent("w_packed"));
+    try std.testing.expect(isValidCppIdent("QsRmsScalePrologue"));
+    try std.testing.expect(!isValidCppIdent(""));
+    try std.testing.expect(!isValidCppIdent("my-buf"));
+    try std.testing.expect(!isValidCppIdent("A-B"));
+    try std.testing.expect(!isValidCppIdent("0bad"));
+    try std.testing.expect(!isValidCppIdent("params"));
+    try std.testing.expect(!isValidCppIdent("_reserved"));
+    try std.testing.expect(!isValidCppIdent("class"));
+    try std.testing.expect(!isValidCppIdent("const"));
+    try std.testing.expect(!isValidCppIdent("device"));
+    try std.testing.expect(!isValidCppIdent("__reserved"));
+    try std.testing.expect(!isValidCppIdent("x\", \"); int injected; //"));
 }

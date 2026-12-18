@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Negative Zig comptime fixture (Item 8): places an epilogue node in `.act` slot and
-// invokes `tree.assertValidGraph`. Compilation MUST fail with a `@compileError` naming
+// Negative Zig comptime fixture: places an epilogue node in `.act` slot and invokes
+// `tree.assertValidGraph`. Compilation must fail with a `@compileError` naming
 // `parent=`, `child=`, `slot=`, `rule=`, and `reason=`.
 
 const fusion = @import("quickgroup_fusion");
