@@ -2,6 +2,8 @@ name: Release Quickpack
 on:
   pull_request:
     paths:
+      - 'build.zig'
+      - 'build.zig.zon'
       - 'packages/quickpack/**'
       - 'packages/quickdevice/**'
       - 'packages/qsyaml/**'
