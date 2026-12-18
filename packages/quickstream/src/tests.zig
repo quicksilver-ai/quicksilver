@@ -57,6 +57,36 @@ test "quickstream.weight_stream: ShardIndex.parseJson maps tensors and deduplica
     );
 }
 
+test "quickstream.weight_stream: ShardIndex.parseJson rejects unsafe shard filenames" {
+    const a = std.testing.allocator;
+
+    // Valid control: a bare filename parses and is returned unchanged.
+    {
+        var idx = try qst.ShardIndex.parseJson(a, "{\"weight_map\":{\"a.weight\":\"model-00001-of-00002.safetensors\"}}");
+        defer idx.deinit();
+        try std.testing.expectEqual(@as(usize, 1), idx.shardCount());
+        try std.testing.expectEqualStrings("model-00001-of-00002.safetensors", idx.shardForTensor("a.weight").?);
+    }
+
+    // Unsafe shard filenames: empty, dot entries, traversal, separators, and embedded NUL.
+    const bad_json_strings = [_][]const u8{
+        "",
+        ".",
+        "..",
+        "../escape.safetensors",
+        "/etc/passwd",
+        "sub/dir.safetensors",
+        "sub\\\\dir.safetensors",
+        "foo..bar.safetensors",
+        "bad\\u0000name.safetensors",
+    };
+    for (bad_json_strings) |lit| {
+        const json = try std.fmt.allocPrint(a, "{{\"weight_map\":{{\"a.weight\":\"{s}\"}}}}", .{lit});
+        defer a.free(json);
+        try std.testing.expectError(error.InvalidIndexJson, qst.ShardIndex.parseJson(a, json));
+    }
+}
+
 test "quickstream.weight_stream: LayerPrefetchPlan madvise and WindowStreamer prefetch/evict window" {
     var plan = qst.LayerPrefetchPlan.init(std.testing.allocator);
     defer plan.deinit();
