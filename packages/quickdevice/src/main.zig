@@ -4,7 +4,7 @@
 //!   quickdevice probe   [--json|--yaml] [--no-overlay] [--no-metal]
 //!   quickdevice init    [--out quickdevice.yaml] [--force] [--no-metal]
 //!   quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
-//!   quickdevice check   --recipe <file>... [--file <device.yaml>] [--json] [--no-metal]
+//!   quickdevice check   --recipe <file>... [--file <device.yaml>] [--endpoint <ep>] [--json] [--no-metal]
 //!   quickdevice declare [--file quickdevice.yaml] [--tag <t>]... [--feature <f>]...
 //!                       [--endpoint <e>]... [--override <k=v>]... [--name <n>]
 //!                       [--device-id <id>] [--chip <c>] [--gpu-family <gf>]
@@ -25,8 +25,8 @@ const USAGE =
     \\                      Probe hardware and write a quickdevice.yaml profile (default: quickdevice.yaml)
     \\  quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
     \\                      Display the active device profile (from --file or probed + declared overlays)
-    \\  quickdevice check   --recipe <file>... [--file <device.yaml>] [--json] [--no-metal]
-    \\                      Report candidates in order, first wins equal scores (exit 2 if none match)
+    \\  quickdevice check   --recipe <file>... [--file <device.yaml>] [--endpoint <ep>] [--json] [--no-metal]
+    \\                      Seal recipes, print the matching fallback chain root-to-winner (exit 2 if none match)
     \\  quickdevice declare [--file <path>] [--tag <t>]... [--feature <f>]... [--endpoint <e>]...
     \\                      [--override <k=v>]... [--name <n>] [--device-id <id>] [--chip <c>]
     \\                      [--gpu-family <gf>] [--vram-gb <n>] [--gpu-cores <n>] [--no-metal]
@@ -171,10 +171,38 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     try emitProfile(allocator, io, &prof, fmt);
 }
 
+fn formatSealConflict(allocator: std.mem.Allocator, err: anyerror, conflict: qd.devmatch.SealConflict) ![]u8 {
+    if (conflict.second_name.len > 0) {
+        if (conflict.field) |f| {
+            return std.fmt.allocPrint(allocator, "{s}: '{s}' conflicts with '{s}' on field {s}", .{
+                @errorName(err), conflict.first_name, conflict.second_name, f,
+            });
+        }
+        return std.fmt.allocPrint(allocator, "{s}: '{s}' conflicts with '{s}'", .{
+            @errorName(err), conflict.first_name, conflict.second_name,
+        });
+    }
+    return std.fmt.allocPrint(allocator, "{s}: '{s}'", .{ @errorName(err), conflict.first_name });
+}
+
+const Mismatch = struct {
+    idx: usize,
+    path: []const u8,
+    name: []const u8,
+    res: qd.devmatch.MatchOutcome,
+};
+
+fn mismatchLess(_: void, a: Mismatch, b: Mismatch) bool {
+    const c = std.mem.order(u8, a.path, b.path);
+    if (c != .eq) return c == .lt;
+    return std.mem.lessThan(u8, a.name, b.name);
+}
+
 fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer paths.deinit(allocator);
     var device_file: ?[]const u8 = null;
+    var explicit_endpoint: ?[]const u8 = null;
     var as_json = false;
     var query_metal = true;
 
@@ -187,6 +215,9 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         } else if (std.mem.eql(u8, arg, "--file") and i + 1 < args.len) {
             i += 1;
             device_file = args[i];
+        } else if (std.mem.eql(u8, arg, "--endpoint") and i + 1 < args.len) {
+            i += 1;
+            explicit_endpoint = args[i];
         } else if (std.mem.eql(u8, arg, "--json")) {
             as_json = true;
         } else if (std.mem.eql(u8, arg, "--no-metal")) {
@@ -208,10 +239,15 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = true });
     defer prof.deinit(allocator);
 
-    const specs = try allocator.alloc(qd.TargetSpec, paths.items.len);
-    defer allocator.free(specs);
+    var parsed = try allocator.alloc(qd.ParsedTarget, paths.items.len);
+    defer allocator.free(parsed);
     var filled: usize = 0;
-    defer for (specs[0..filled]) |*spec| spec.deinit(allocator);
+    defer for (parsed[0..filled]) |*p| p.deinit(allocator);
+    var entry_names = try allocator.alloc([]u8, paths.items.len);
+    defer {
+        for (entry_names[0..filled]) |n| allocator.free(n);
+        allocator.free(entry_names);
+    }
     for (paths.items, 0..) |rpath, idx| {
         const recipe_text = std.Io.Dir.cwd().readFileAlloc(io, rpath, allocator, .limited(2 * 1024 * 1024)) catch {
             std.debug.print("quickdevice check: failed to read recipe '{s}'\n", .{rpath});
@@ -219,26 +255,83 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         };
         defer allocator.free(recipe_text);
 
-        const spec = qd.parseTargetSpecFromYaml(allocator, recipe_text) catch |err| {
-            std.debug.print("quickdevice check: failed to parse recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
+        parsed[idx] = qd.parseTargetSpecFromYaml(allocator, recipe_text) catch |err| {
+            if (err == error.MissingTarget) {
+                std.debug.print("quickdevice check: failed to parse recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rpath});
+            } else {
+                std.debug.print("quickdevice check: failed to parse recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
+            }
             std.process.exit(1);
         };
-        specs[idx] = spec;
+        const name = qd.devmatch.resolveEntryName(allocator, &parsed[idx], recipe_text) catch {
+            std.debug.print("quickdevice check: out of memory resolving recipe name\n", .{});
+            std.process.exit(1);
+        };
+        entry_names[idx] = name;
         filled += 1;
     }
-    const best = qd.selectBestTarget(&prof, specs);
+
+    var entries = try allocator.alloc(qd.devmatch.Entry, paths.items.len);
+    defer allocator.free(entries);
+    for (parsed, 0..) |p, idx| {
+        entries[idx] = .{
+            .name = entry_names[idx],
+            .fallback = p.fallback,
+            .target = p.target,
+        };
+    }
+    var conflict: qd.devmatch.SealConflict = undefined;
+    const sealed = qd.devmatch.seal(entries, &conflict) catch |err| {
+        const msg = try formatSealConflict(allocator, err, conflict);
+        defer allocator.free(msg);
+        std.debug.print("quickdevice check: sealed recipe set refused: {s}\n", .{msg});
+        std.process.exit(1);
+    };
+
+    const view = qd.MatchProfile.fromDeviceProfile(&prof);
+    const active_chain = try qd.devmatch.chainWithEndpoint(allocator, sealed, &view, explicit_endpoint);
+    defer allocator.free(active_chain);
+    const winner: ?usize = if (active_chain.len > 0) active_chain[active_chain.len - 1] else null;
+
+    var mismatches: std.ArrayListUnmanaged(Mismatch) = .empty;
+    defer mismatches.deinit(allocator);
+    for (entries, 0..) |e, idx| {
+        var in_chain = false;
+        for (active_chain) |ci| {
+            if (ci == idx) in_chain = true;
+        }
+        if (in_chain) continue;
+        const res = qd.devmatch.acceptsWithEndpoint(&view, explicit_endpoint, &e.target);
+        try mismatches.append(allocator, .{ .idx = idx, .path = paths.items[idx], .name = entries[idx].name, .res = res });
+    }
+    std.mem.sort(Mismatch, mismatches.items, {}, mismatchLess);
+
     const multiple = paths.items.len > 1;
     if (multiple and as_json) try writeStdout(io, "[\n");
-    for (paths.items, 0..) |rpath, idx| {
-        const selected = best != null and best.? == idx;
-        if (multiple and as_json and idx != 0) try writeStdout(io, ",\n");
-        try emitDecision(allocator, io, &prof, rpath, qd.match(&prof, &specs[idx]), selected, as_json);
+    var emitted: usize = 0;
+    for (active_chain) |idx| {
+        const selected = winner != null and winner.? == idx;
+        if (multiple and as_json and emitted != 0) try writeStdout(io, ",\n");
+        try emitDecision(allocator, io, &prof, paths.items[idx], entries[idx].name, .{ .matched = true }, selected, as_json);
+        emitted += 1;
+    }
+    for (mismatches.items) |m| {
+        if (multiple and as_json and emitted != 0) try writeStdout(io, ",\n");
+        try emitDecision(allocator, io, &prof, m.path, m.name, m.res, false, as_json);
+        emitted += 1;
     }
     if (multiple and as_json) try writeStdout(io, "]\n");
-    if (best == null) std.process.exit(2);
+
+    if (winner == null) {
+        const effective_view = view.withEndpoint(explicit_endpoint);
+        const summary = try effective_view.formatSummary(allocator);
+        defer allocator.free(summary);
+        std.debug.print("quickdevice check: no recipe matches detected profile: {s}\n", .{summary});
+        std.process.exit(2);
+    }
 }
 
-fn emitDecision(allocator: std.mem.Allocator, io: std.Io, prof: *const qd.DeviceProfile, rpath: []const u8, res: qd.MatchResult, selected: bool, as_json: bool) !void {
+fn emitDecision(allocator: std.mem.Allocator, io: std.Io, prof: *const qd.DeviceProfile, rpath: []const u8, name: []const u8, res: qd.devmatch.MatchOutcome, selected: bool, as_json: bool) !void {
     if (as_json) {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(allocator);
@@ -246,12 +339,9 @@ fn emitDecision(allocator: std.mem.Allocator, io: std.Io, prof: *const qd.Device
         try qd.yaml.writeJsonString(&out, allocator, prof.device_id);
         try out.appendSlice(allocator, ",\n  \"recipe\": ");
         try qd.yaml.writeJsonString(&out, allocator, rpath);
-        const mid = try std.fmt.allocPrint(allocator, ",\n  \"matched\": {s},\n  \"specificity_score\": {d}", .{
-            if (res.matched) "true" else "false",
-            res.specificity_score,
-        });
-        defer allocator.free(mid);
-        try out.appendSlice(allocator, mid);
+        try out.appendSlice(allocator, ",\n  \"name\": ");
+        try qd.yaml.writeJsonString(&out, allocator, name);
+        try out.appendSlice(allocator, if (res.matched) ",\n  \"matched\": true" else ",\n  \"matched\": false");
         try out.appendSlice(allocator, if (selected) ",\n  \"selected\": true" else ",\n  \"selected\": false");
         if (res.mismatch_reason) |reason| {
             try out.appendSlice(allocator, ",\n  \"mismatch_reason\": ");
@@ -267,8 +357,8 @@ fn emitDecision(allocator: std.mem.Allocator, io: std.Io, prof: *const qd.Device
         if (selected) try writeStdout(io, "SELECTED ");
         const msg = try std.fmt.allocPrint(
             allocator,
-            "MATCH device={s} recipe={s} specificity={d}\n",
-            .{ prof.device_id, rpath, res.specificity_score },
+            "MATCH device={s} recipe={s} name={s}\n",
+            .{ prof.device_id, rpath, name },
         );
         defer allocator.free(msg);
         try writeStdout(io, msg);

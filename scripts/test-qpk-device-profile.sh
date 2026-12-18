@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run against an already built qpk. No compiler, remote, or hardware required.
+# Run against an already built qpk. Builds quickdevice on demand when neither the packaged
+# binary nor a local build is present.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 qpk=$repo/zig-out/bin/qpk
@@ -11,6 +12,17 @@ qd=$repo/packages/quickdevice
 fixtures=$qd/src/fixtures
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+if [[ -n ${QUICKDEVICE:-} ]]; then
+  quickdevice_bin=$QUICKDEVICE
+elif [[ -x $repo/zig-out/bin/quickdevice ]]; then
+  quickdevice_bin=$repo/zig-out/bin/quickdevice
+elif [[ -x $qd/zig-out/bin/quickdevice ]]; then
+  quickdevice_bin=$qd/zig-out/bin/quickdevice
+else
+  (cd "$repo" && zig build quickdevice --prefix "$work/qd-out")
+  quickdevice_bin=$work/qd-out/bin/quickdevice
+fi
+[[ -x $quickdevice_bin ]] || { echo "Missing executable $quickdevice_bin" >&2; exit 1; }
 cd "$work"
 mkdir home
 run_qpk() {
@@ -33,6 +45,9 @@ inspect NO "$qd/recipes/apple-nax.yaml" --device "$fixtures/apple9.yaml"
 inspect YES "$qd/recipes/apple-metal.yaml" --device "$fixtures/apple9.yaml"
 inspect NO "$qd/recipes/apple-metal.yaml" --device "$fixtures/apple10.yaml" --endpoint cpu
 inspect YES "$repo/recipes/rdna4-gfx1201.yaml" --device "$fixtures/gfx1201.yaml" --endpoint rdna4
+inspect NO "$repo/recipes/rdna4-gfx1201.yaml" --device "$fixtures/gfx1201.yaml" --endpoint hip
+inspect YES "$repo/recipes/m5-ultra-512.yaml" --device "$fixtures/apple-m5-ultra-512.yaml"
+inspect NO "$repo/recipes/m5-ultra-512.yaml" --device "$fixtures/apple10.yaml"
 reject recipe inspect "$qd/recipes/apple-nax.yaml" --device "$fixtures/apple10.yaml" --endpoint cuda
 
 cat > target.yaml <<'YAML'
@@ -40,17 +55,21 @@ recipe:
   name: rocm
 target:
   runtime_abi: qs-1
-  min_driver_version: "ROCm 6.9"
+  driver_version: "ROCm 6.10"
   unified_memory: false
 YAML
 inspect YES target.yaml --device "$fixtures/gfx1201.yaml"
 sed 's/qs-1/qs-2/' target.yaml > abi.yaml
-sed 's/6.9/6.11/' target.yaml > driver.yaml
+sed 's/6.10/6.11/' target.yaml > driver.yaml
 inspect NO abi.yaml --device "$fixtures/gfx1201.yaml"
 inspect NO driver.yaml --device "$fixtures/gfx1201.yaml"
-for predicate in 'arch: "*"' 'os: "*"' 'vendor: "*"' 'device_id: "*"' 'max_vram_gb: 16' 'unified_memory: false' 'endpoint: cpu'; do
+for predicate in 'unified_memory: false' 'endpoint: cpu' 'vendor: apple' 'arch: arm64'; do
   printf 'target:\n  %s\n' "$predicate" > unknown.yaml
   inspect NO unknown.yaml --device "$fixtures/unknown.yaml"
+done
+for predicate in 'arch: "*"' 'os: "*"' 'vendor: "*"' 'device_id: "*"' 'gpu_family: "apple10*"' 'chip: "Apple M5?"' 'max_vram_gb: 16' 'min_gpu_cores: 64' 'min_driver_version: "ROCm 6.9"' 'devices_any: [m5]'; do
+  printf 'target:\n  %s\n' "$predicate" > glob.yaml
+  reject recipe inspect glob.yaml --device "$fixtures/gfx1201.yaml"
 done
 printf 'schema_version: 2\n' > bad.yaml
 reject recipe inspect target.yaml --device bad.yaml
@@ -72,25 +91,58 @@ cat > profile.yaml <<'YAML'
 device:
   schema_version: 1
   endpoints: [cpu, metal]
+  features: [tuned]
   overrides:
     QUICKSILVER_ENDPOINT: metal
     TILE: 8
     BASE: stable
 YAML
 for n in 16 32; do
-  printf 'recipe:\n  name: tune-%s\ntarget:\n  endpoint: metal\nenv:\n  TILE: %s\n' "$n" "$n" > "$n.yaml"
   echo "$n" > "$n.txt"
-  cat > "patch-$n.yaml" <<YAML
+done
+cat > 16.yaml <<'YAML'
 recipe:
-  name: patch-$n
+  name: tune-16
+target:
+  endpoint: metal
+env:
+  TILE: "16"
+YAML
+cat > 32.yaml <<'YAML'
+recipe:
+  name: tune-32
+  fallback: tune-16
+target:
+  endpoint: metal
+  required_features: [tuned]
+env:
+  TILE: "32"
+YAML
+cat > patch-16.yaml <<'YAML'
+recipe:
+  name: patch-16
+target:
+  endpoint: metal
 overrides:
   libs:
     example:
       patches:
-        - path: $n.txt
+        - path: 16.txt
           replace: src/value.txt
 YAML
-done
+cat > patch-32.yaml <<'YAML'
+recipe:
+  name: patch-32
+  fallback: patch-16
+target:
+  endpoint: metal
+overrides:
+  libs:
+    example:
+      patches:
+        - path: 32.txt
+          replace: src/value.txt
+YAML
 report() {
   local expected=$1
   shift
@@ -99,11 +151,179 @@ report() {
   grep -Fxq "$expected" result
 }
 report metal/32/stable --recipe 16.yaml --recipe 32.yaml
-report metal/16/stable --recipe 32.yaml --recipe 16.yaml
-report cpu/8/stable --endpoint cpu --recipe 32.yaml
+report metal/32/stable --recipe 32.yaml --recipe 16.yaml
+report cpu/8/stable --endpoint cpu --recipe 16.yaml --recipe 32.yaml
 report metal/8/stable
 rm -f result
 reject run --device profile.yaml --recipe patch-16.yaml --recipe patch-32.yaml report
 grep -Fq ConflictingPatchReplacement reject.log
 test ! -e result
+cat > offchain.yaml <<'YAML'
+recipe:
+  name: offchain
+target:
+  endpoint: metal
+env:
+  TILE: "99"
+YAML
+reject run --device profile.yaml --recipe offchain.yaml --recipe 16.yaml report
+grep -Fq AmbiguousOffChain reject.log
+mkdir -p nax
+cat > nax/quickpack.yaml <<'YAML'
+package:
+  name: nax-consumer
+  version: 1.0.0
+scripts:
+  show: 'echo "$QPK_SETTING_NAX" > nax.out'
+YAML
+for order in "$qd/recipes/apple-nax.yaml,$qd/recipes/apple-metal.yaml" "$qd/recipes/apple-metal.yaml,$qd/recipes/apple-nax.yaml"; do
+  rm -f nax/nax.out
+  (cd nax && env -i HOME="$work/home" PATH="$PATH" QPK_RECIPES="$order" "$qpk" run --device "$fixtures/apple10.yaml" show)
+  test "$(cat nax/nax.out)" = "1"
+done
+# Parity: qpk and quickdevice check must agree on the same profile + recipe set.
+python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" <<'PY'
+import json, os, subprocess, sys
+
+qpk, qd_bin, work, qd, repo = sys.argv[1:6]
+fixtures = os.path.join(qd, 'src', 'fixtures')
+env = {'HOME': os.path.join(work, 'home'), 'PATH': os.environ['PATH']}
+
+
+def write(name, text):
+    path = os.path.join(work, name)
+    with open(path, 'w') as f:
+        f.write(text)
+    return path
+
+
+def run_quickdevice(profile, endpoint, recipes):
+    args = [qd_bin, 'check', '--file', profile, '--json']
+    if endpoint:
+        args += ['--endpoint', endpoint]
+    for r in recipes:
+        args += ['--recipe', r]
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    decisions = None
+    if p.stdout.strip():
+        try:
+            decisions = json.loads(p.stdout)
+        except Exception:
+            decisions = None
+    if isinstance(decisions, dict):
+        decisions = [decisions]
+    return p.returncode, decisions, p.stderr.decode()
+
+
+def run_qpk(profile, endpoint, recipes):
+    args = [qpk, 'run', '--device', profile]
+    if endpoint:
+        args += ['--endpoint', endpoint]
+    for r in recipes:
+        args += ['--recipe', r]
+    args += ['report']
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=work, env=env)
+    err = p.stderr.decode()
+    applied = []
+    skipped = []
+    for line in err.splitlines():
+        if line.startswith("qpk: applied recipe '"):
+            rest = line[len("qpk: applied recipe '"):]
+            name, _, tail = rest.partition("' (")
+            path = tail.split(') for endpoint=', 1)[0]
+            applied.append((name, path))
+        elif line.startswith('qpk: skipping recipe '):
+            skipped.append(line)
+    return p.returncode, applied, skipped, err
+
+
+def assert_parity(label, profile, endpoint, recipes, expect_rc, expect_refused=False):
+    q_rc, decisions, q_err = run_quickdevice(profile, endpoint, recipes)
+    k_rc, applied, skipped, k_err = run_qpk(profile, endpoint, recipes)
+    assert q_rc == expect_rc, (label, 'quickdevice rc', q_rc, q_err)
+    if expect_refused:
+        assert k_rc != 0, (label, 'qpk accepted; quickdevice refused', k_err)
+        assert q_rc != 0, (label, q_rc, q_err)
+        return q_err, k_err
+    assert k_rc == 0, (label, 'qpk rc', k_rc, k_err)
+    assert decisions is not None, (label, 'no quickdevice decisions', q_err)
+    qd_chain = [(d['name'], d['recipe']) for d in decisions if d['matched']]
+    assert qd_chain == applied, (label, 'chain mismatch', qd_chain, applied)
+    qd_selected = [(d['name'], d['recipe']) for d in decisions if d['selected']]
+    k_selected = applied[-1:]
+    assert qd_selected == k_selected, (label, 'selected mismatch', qd_selected, k_selected)
+    return qd_chain, skipped
+
+
+profile_m5u = os.path.join(fixtures, 'apple-m5-ultra-512.yaml')
+apple_chain = [os.path.join(qd, 'recipes', 'apple-metal.yaml'),
+               os.path.join(qd, 'recipes', 'apple-nax.yaml'),
+               os.path.join(repo, 'recipes', 'm5-ultra-512.yaml')]
+import itertools
+for order in itertools.permutations(apple_chain):
+    chain, _ = assert_parity('chain_order', profile_m5u, None, list(order), 0)
+    assert chain == [('apple-metal', apple_chain[0]),
+                     ('apple-nax', apple_chain[1]),
+                     ('m5-ultra-512', apple_chain[2])], chain
+
+profile_apple10 = os.path.join(fixtures, 'apple10.yaml')
+root = write('parity-nroot.yaml', 'name: nroot\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+child = write('parity-nchild.yaml',
+              'recipe:\n  name: nchild\n  fallback: nroot\ntarget:\n'
+              '  vendor: apple\n  endpoint: metal\n  gpu_family: apple10\n')
+chain, _ = assert_parity('top_level_name', profile_apple10, None, [child, root], 0)
+assert chain == [('nroot', root), ('nchild', child)], chain
+
+unnamed_apple = write('parity-unnamed-apple.yaml', 'target:\n  vendor: apple\n  endpoint: metal\n')
+unnamed_amd = write('parity-unnamed-amd.yaml', 'target:\n  vendor: amd\n  endpoint: rdna4\n')
+chain, _ = assert_parity('unnamed_recipes', profile_apple10, None, [unnamed_amd, unnamed_apple], 0)
+assert [(n, p) for n, p in chain] == [(chain[0][0], unnamed_apple)], chain
+assert chain[0][0].startswith('unnamed-') and len(chain[0][0]) == len('unnamed-') + 8, chain
+
+targetless = write('parity-targetless.yaml', 'recipe:\n  name: targetless\nenv:\n  TILE: "16"\n')
+assert_parity('targetless_refusal', profile_apple10, None, [targetless], 1, expect_refused=True)
+
+# YAML-class R03/R04/R08: inline `recipe:` flow map or scalar refused, `recipe: # comment`
+# accepted, inline `target: {...}` refused with the inline-target message, in both tools.
+flow_recipe = write('parity-recipe-flow.yaml',
+                    'recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+assert_parity('recipe_flow_refusal', profile_apple10, None, [flow_recipe], 1, expect_refused=True)
+scalar_recipe = write('parity-recipe-scalar.yaml',
+                      'recipe: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+assert_parity('recipe_scalar_refusal', profile_apple10, None, [scalar_recipe], 1, expect_refused=True)
+comment_recipe = write('parity-recipe-comment.yaml',
+                       'recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+chain, _ = assert_parity('recipe_comment_accept', profile_apple10, None, [comment_recipe], 0)
+assert chain == [('kid', comment_recipe)], chain
+flow_target = write('parity-target-flow.yaml',
+                    'recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n')
+q_err, k_err = assert_parity('target_flow_refusal', profile_apple10, None, [flow_target], 1, expect_refused=True)
+for text in (q_err, k_err):
+    assert 'MissingTarget' in text and 'inline target maps are not supported' in text, text
+
+for idx, cap in enumerate(('capabilities: [nax_int8]\n',
+                           'capabilities: {nax_int8: true}\n',
+                           'capabilities:\n  nax_int8: true\n')):
+    cap_profile = write(f'parity-capabilities-{idx}.yaml',
+                        'schema_version: 1\nvendor: apple\nendpoints: [metal]\nfeatures: [nax_int8]\n' + cap)
+    assert_parity(f'capabilities_refusal_{idx}', cap_profile, None, [apple_chain[0]], 1, expect_refused=True)
+
+agree_a = write('parity-agree-a.yaml', 'recipe:\n  name: agree-a\ntarget:\n  vendor: apple\n  os: macos\n')
+agree_b = write('parity-agree-b.yaml', 'recipe:\n  name: agree-b\ntarget:\n  vendor: apple\n  arch: arm64\n')
+q_err, k_err = assert_parity('agreeing_offchain_refusal', profile_apple10, None, [agree_a, agree_b], 1, expect_refused=True)
+for text in (q_err, k_err):
+    assert 'AmbiguousOffChain' in text and 'agree-a' in text and 'agree-b' in text, text
+
+dup_a = write('parity-dup-a.yaml', 'recipe:\n  name: dup\ntarget:\n  vendor: apple\n')
+dup_b = write('parity-dup-b.yaml', 'recipe:\n  name: dup\ntarget:\n  vendor: amd\n')
+q_err, k_err = assert_parity('duplicate_name_refusal', profile_apple10, None, [dup_a, dup_b], 1, expect_refused=True)
+for text in (q_err, k_err):
+    assert 'DuplicateEntry' in text and 'dup' in text, text
+
+metal_only = write('parity-metal-only.yaml', 'recipe:\n  name: metal-only\ntarget:\n  endpoint: metal\n')
+chain, _ = assert_parity('endpoint_miss', profile_apple10, 'cpu', [metal_only], 2)
+assert chain == [], chain
+
+print('qpk/quickdevice parity checks passed')
+PY
 echo 'qpk device profile checks passed'

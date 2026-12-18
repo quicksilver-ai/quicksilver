@@ -14,13 +14,14 @@ const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const probe = @import("probe.zig");
 const matcher = @import("matcher.zig");
+const devmatch = @import("devmatch.zig");
 
 const QuickdeviceErrorTag = struct {};
 
 /// Shared thread-local last-error slot for the `quickdevice` C ABI.
 pub const Err = cabi_error.Slot(QuickdeviceErrorTag, 1024);
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 pub const PROBE_DEFAULT: u32 = 0;
 pub const PROBE_NO_METAL: u32 = 1 << 0;
@@ -369,23 +370,185 @@ fn implMatchYaml(
     }
 
     const alloc = std.heap.c_allocator;
-    var spec = matcher.parseTargetSpecFromYaml(alloc, rp[0..recipe_yaml_len]) catch |err| {
-        Err.setFmt("qs_device_match_yaml: {s}", .{@errorName(err)});
+    var parsed = matcher.parseTargetSpecFromYaml(alloc, rp[0..recipe_yaml_len]) catch |err| {
+        if (err == error.MissingTarget) {
+            Err.set("qs_device_match_yaml: MissingTarget (no target: section; inline target maps are not supported)");
+        } else {
+            Err.setFmt("qs_device_match_yaml: {s}", .{@errorName(err)});
+        }
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ParseErr,
         };
     };
-    defer spec.deinit(alloc);
+    defer parsed.deinit(alloc);
 
-    const res = matcher.match(&h.profile, &spec);
+    const res = matcher.match(&h.profile, &parsed.target);
     out.* = .{
         .size = @sizeOf(QsDeviceMatchResult),
-        .specificity_score = res.specificity_score,
+        .specificity_score = 0,
         .matched = if (res.matched) 1 else 0,
         .reserved = @splat(0),
         .mismatch_reason = if (res.mismatch_reason) |r| r.ptr else null,
         .mismatch_reason_len = if (res.mismatch_reason) |r| r.len else 0,
+    };
+    return @backingInt(Status.ok);
+}
+
+fn setReason(out_reason: ?*?[*:0]u8, text: []const u8) error{OutOfMemory}!void {
+    const slot = out_reason orelse return;
+    slot.* = try allocCStringCopy(text);
+}
+
+/// Selects the winning recipe among `n` YAML documents using the sealed fallback chain.
+///
+/// - On match: `out_index` is the winning recipe index and `*out_reason` is NULL.
+/// - On no match: `out_index` is `SIZE_MAX` and `*out_reason` is a heap-allocated NUL-terminated
+///   summary of the detected profile (release with `qs_device_free_string`).
+/// - On a seal conflict: returns a negative status and `*out_reason` names both conflicting entries.
+fn implSelectYaml(
+    handle: ?*const QsDeviceHandle,
+    recipes: ?[*]const ?[*]const u8,
+    recipe_lens: ?[*]const usize,
+    n: usize,
+    out_index: ?*usize,
+    out_reason: ?*?[*:0]u8,
+) AbiError!c_int {
+    const h = handle orelse {
+        Err.set("qs_device_select_yaml: null handle");
+        return error.InvalidArg;
+    };
+    const rp = recipes orelse {
+        Err.set("qs_device_select_yaml: null recipes array");
+        return error.InvalidArg;
+    };
+    const lp = recipe_lens orelse {
+        Err.set("qs_device_select_yaml: null recipe_lens array");
+        return error.InvalidArg;
+    };
+    const out_idx = out_index orelse {
+        Err.set("qs_device_select_yaml: null output index pointer");
+        return error.InvalidArg;
+    };
+    if (n == 0) {
+        Err.set("qs_device_select_yaml: zero recipes");
+        return error.InvalidArg;
+    }
+    if (out_reason) |or_slot| or_slot.* = null;
+    out_idx.* = std.math.maxInt(usize);
+
+    const alloc = std.heap.c_allocator;
+    const parsed = alloc.alloc(devmatch.ParsedTarget, n) catch {
+        Err.set("qs_device_select_yaml: out of memory");
+        return error.OutOfMemory;
+    };
+    defer alloc.free(parsed);
+    var filled: usize = 0;
+    defer for (parsed[0..filled]) |*p| p.deinit(alloc);
+
+    const entries = alloc.alloc(devmatch.Entry, n) catch {
+        Err.set("qs_device_select_yaml: out of memory");
+        return error.OutOfMemory;
+    };
+    defer alloc.free(entries);
+    var synthesized_count: usize = 0;
+    const synthesized = alloc.alloc([]const u8, n) catch {
+        Err.set("qs_device_select_yaml: out of memory");
+        return error.OutOfMemory;
+    };
+    defer {
+        for (synthesized[0..synthesized_count]) |s| alloc.free(s);
+        alloc.free(synthesized);
+    }
+
+    for (0..n) |i| {
+        const ptr = rp[i] orelse {
+            Err.setFmt("qs_device_select_yaml: null recipe pointer at index {d}", .{i});
+            return error.InvalidArg;
+        };
+        const len = lp[i];
+        if (len == 0) {
+            Err.setFmt("qs_device_select_yaml: empty recipe yaml at index {d}", .{i});
+            return error.InvalidArg;
+        }
+        const doc = ptr[0..len];
+        parsed[i] = matcher.parseTargetSpecFromYaml(alloc, doc) catch |err| {
+            if (err == error.MissingTarget) {
+                Err.set("qs_device_select_yaml: MissingTarget (no target: section; inline target maps are not supported)");
+            } else {
+                Err.setFmt("qs_device_select_yaml: {s}", .{@errorName(err)});
+            }
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.ParseErr,
+            };
+        };
+        filled += 1;
+        const name: []const u8 = devmatch.resolveEntryName(alloc, &parsed[i], doc) catch {
+            Err.set("qs_device_select_yaml: out of memory");
+            return error.OutOfMemory;
+        };
+        synthesized[synthesized_count] = name;
+        synthesized_count += 1;
+        entries[i] = .{ .name = name, .fallback = parsed[i].fallback, .target = parsed[i].target };
+    }
+
+    var conflict: devmatch.SealConflict = undefined;
+    const sealed = devmatch.seal(entries, &conflict) catch |err| {
+        const text = if (conflict.second_name.len == 0)
+            std.fmt.allocPrint(alloc, "seal {s}: {s}", .{
+                @errorName(err),
+                conflict.first_name,
+            }) catch {
+                Err.set("qs_device_select_yaml: out of memory");
+                return error.OutOfMemory;
+            }
+        else if (conflict.field) |f|
+            std.fmt.allocPrint(alloc, "seal {s}: {s} conflicts with {s} on field {s}", .{
+                @errorName(err),
+                conflict.first_name,
+                conflict.second_name,
+                f,
+            }) catch {
+                Err.set("qs_device_select_yaml: out of memory");
+                return error.OutOfMemory;
+            }
+        else
+            std.fmt.allocPrint(alloc, "seal {s}: {s} conflicts with {s}", .{
+                @errorName(err),
+                conflict.first_name,
+                conflict.second_name,
+            }) catch {
+                Err.set("qs_device_select_yaml: out of memory");
+                return error.OutOfMemory;
+            };
+        defer alloc.free(text);
+        setReason(out_reason, text) catch {
+            Err.set("qs_device_select_yaml: out of memory");
+            return error.OutOfMemory;
+        };
+        Err.setFmt("qs_device_select_yaml: {s}", .{text});
+        return error.InvalidArg;
+    };
+
+    const view = devmatch.MatchProfile.fromDeviceProfile(&h.profile);
+    if (devmatch.select(sealed, &view)) |winner| {
+        out_idx.* = winner;
+        return @backingInt(Status.ok);
+    }
+    const summary = view.formatSummary(alloc) catch {
+        Err.set("qs_device_select_yaml: out of memory");
+        return error.OutOfMemory;
+    };
+    defer alloc.free(summary);
+    const text = std.fmt.allocPrint(alloc, "no recipe matches detected profile: {s}", .{summary}) catch {
+        Err.set("qs_device_select_yaml: out of memory");
+        return error.OutOfMemory;
+    };
+    defer alloc.free(text);
+    setReason(out_reason, text) catch {
+        Err.set("qs_device_select_yaml: out of memory");
+        return error.OutOfMemory;
     };
     return @backingInt(Status.ok);
 }
@@ -468,6 +631,17 @@ pub export fn qs_device_match_yaml(
     return Err.callStatus("qs_device_match_yaml", mapStatus, implMatchYaml, .{ handle, recipe_yaml_ptr, recipe_yaml_len, out_result });
 }
 
+pub export fn qs_device_select_yaml(
+    handle: ?*const QsDeviceHandle,
+    recipes: ?[*]const ?[*]const u8,
+    recipe_lens: ?[*]const usize,
+    n: usize,
+    out_index: ?*usize,
+    out_reason: ?*?[*:0]u8,
+) callconv(.c) c_int {
+    return Err.callStatus("qs_device_select_yaml", mapStatus, implSelectYaml, .{ handle, recipes, recipe_lens, n, out_index, out_reason });
+}
+
 /// Exhaustive list of C-ABI exports enforced by `cabi_error.auditExports`.
 pub const exported_symbols = [_][]const u8{
     "qs_device_last_error",
@@ -484,6 +658,7 @@ pub const exported_symbols = [_][]const u8{
     "qs_device_has_tag",
     "qs_device_get_summary",
     "qs_device_match_yaml",
+    "qs_device_select_yaml",
 };
 
 /// Explicit allowlist of strictly infallible / void exports permitted to use `Err.callValue`.

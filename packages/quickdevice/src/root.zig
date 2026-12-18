@@ -36,11 +36,21 @@ pub const CATALOG = &probe.CATALOG;
 pub const probeHost = probe.probeHost;
 
 pub const TargetSpec = matcher.TargetSpec;
+pub const Entry = matcher.Entry;
+pub const SealedSet = matcher.SealedSet;
+pub const SealConflict = matcher.SealConflict;
+pub const ParsedTarget = matcher.ParsedTarget;
+pub const MatchProfile = matcher.MatchProfile;
 pub const MatchResult = matcher.MatchResult;
 pub const match = matcher.match;
-pub const selectBestTarget = matcher.selectBestTarget;
+pub const matchView = matcher.matchView;
 pub const parseTargetSpecFromYaml = matcher.parseTargetSpecFromYaml;
-pub const globMatchIgnoreCase = matcher.globMatchIgnoreCase;
+pub const seal = matcher.seal;
+pub const select = matcher.select;
+pub const selectWithEndpoint = matcher.selectWithEndpoint;
+pub const chain = matcher.chain;
+pub const chainWithEndpoint = matcher.chainWithEndpoint;
+pub const resolveDeviceEndpoint = matcher.resolveDeviceEndpoint;
 
 comptime {
     c_abi.forceExports();

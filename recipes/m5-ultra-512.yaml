@@ -1,6 +1,7 @@
 recipe:
   name: m5-ultra-512
   version: 1
+  fallback: apple-nax
   description: "Apple M5 Ultra 512 GB (80-core Metal 4.1 NAX) Zero-MLX recipe override"
 
 target:
@@ -8,13 +9,16 @@ target:
   arch: arm64
   os: macos
   endpoint: metal
-  gpu_family: "apple10*"
-  min_vram_gb: 256
-  min_gpu_cores: 64
+  chip: "Apple M5 Ultra"
+  gpu_family: apple10
+  memory_gb: 512
+  gpu_cores: 80
   unified_memory: true
   required_features:
     - metal4
     - nax_int8
+    - nax_bf16
+    - simdgroup_matrix
 
 env:
   MLX_SERVE_QWEN4_ZERO_MLX: "1"

@@ -1,0 +1,14 @@
+schema_version: 1
+device_id: apple-m5-ultra-512
+chip: "Apple M5 Ultra"
+vendor: apple
+os: macos
+arch: arm64
+gpu_family: apple10
+endpoints: [metal, metal4, cpu]
+features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
+vram_gb: 512
+gpu_cores: 80
+unified_memory: true
+driver_version: "Metal 4.1"
+runtime_abi: qs-1

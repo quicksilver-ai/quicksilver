@@ -27,12 +27,22 @@ kernels:
     version: "^2.0.0"
 YAML
 cp quickpack.yaml original
+export QPK_FEATURES=tuned
 recipe() {
+  local fallback=${4:-}
+  local fallback_line=""
+  local target_extra=""
+  if [[ -n $fallback ]]; then
+    fallback_line="  fallback: $fallback"
+    target_extra="  required_features: [tuned]"
+  fi
   cat > "$1" <<YAML
 recipe:
   name: $2
+$fallback_line
 target:
   endpoint: metal
+$target_extra
 overrides:
   kernels:
     attention:
@@ -42,7 +52,7 @@ overrides:
 YAML
 }
 recipe one.yaml sky 'tag: v1.0.0'
-recipe two.yaml sea 'tag: v2.0.0'
+recipe two.yaml sea 'tag: v2.0.0' sky
 recipe range.yaml sea 'version: "^1.0.0"'
 recipe missing.yaml sky 'tag: v8.0.0'
 recipe ambiguous.yaml sky 'tag: v1.0.0'
@@ -71,10 +81,18 @@ fi
 check sky 1.0.0
 "$qpk" recipe inspect one.yaml --endpoint metal >plan 2>&1
 grep -Fq 'fixture/sky' plan
+# Chain sky -> sea applies root to winner regardless of CLI order (rev 3: CLI order ignored).
 "$qpk" lock --recipe one.yaml --recipe two.yaml --endpoint metal
 check sea 2.0.0
 "$qpk" lock --recipe two.yaml --recipe one.yaml --endpoint metal
-check sky 1.0.0
+check sea 2.0.0
+# Two off-chain recipes that accept the same device are refused at seal, naming both.
+cp quickpack.lock lock.before
+if "$qpk" install --recipe one.yaml --recipe range.yaml --endpoint metal >seal.log 2>&1; then exit 1; fi
+grep -Fq AmbiguousOffChain seal.log
+grep -Fq sky seal.log
+grep -Fq sea seal.log
+cmp lock.before quickpack.lock
 if "$qpk" recipe apply range.yaml --endpoint metal >bad 2>&1; then
   echo "ERROR: recipe apply resolved unpinned SemVer range without qpk lock" >&2
   exit 1

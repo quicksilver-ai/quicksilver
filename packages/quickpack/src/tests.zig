@@ -13,6 +13,7 @@ const license = @import("license.zig");
 const patcher = @import("patcher.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
+const devmatch = @import("devmatch");
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
     const sample =
@@ -2355,7 +2356,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    // 1. Classic m5-ultra recipe targeting applegpu_g17d / m5-ultra with memory + GPU core predicates.
+    // 1. Classic m5-ultra recipe targeting exact chip/memory/GPU-core values.
     const m5u_yaml =
         \\recipe:
         \\  name: m5-ultra-512gb
@@ -2363,10 +2364,10 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
         \\  description: "M5 Ultra 80-core NAX overrides"
         \\
         \\target:
-        \\  endpoints: [metal]
-        \\  devices: [applegpu_g17d, m5-ultra]
-        \\  min_memory_gib: 256
-        \\  min_gpu_cores: 64
+        \\  endpoint: metal
+        \\  chip: "Apple M5 Ultra"
+        \\  memory_gb: 512
+        \\  gpu_cores: 80
         \\
         \\env:
         \\  TNX_MOE_S2_BN: "128"
@@ -2375,41 +2376,35 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     var r_m5u = try recipe.Recipe.parseFromYaml(alloc, m5u_yaml, "recipes/m5u.recipe.yaml");
     defer r_m5u.deinit();
 
-    // Matches applegpu_g17d and m5-ultra with 512 GiB & 80 cores.
-    try std.testing.expect(r_m5u.target.matches(.{
+    const m5u_probe: recipe.HostProbe = .{
         .endpoint = "metal",
-        .device = "applegpu_g17d",
+        .chip = "Apple M5 Ultra",
+        .memory_gib = 512,
+        .gpu_cores = 80,
+    };
+    try std.testing.expect(recipe.targetMatches(&r_m5u.target, m5u_probe));
+    // Skips wrong chip, wrong endpoint, different memory, or different GPU cores.
+    try std.testing.expect(!recipe.targetMatches(&r_m5u.target, .{
+        .endpoint = "metal",
+        .chip = "RX 9070",
         .memory_gib = 512,
         .gpu_cores = 80,
     }));
-    try std.testing.expect(r_m5u.target.matches(.{
-        .endpoint = "metal",
-        .device = "m5-ultra",
-        .memory_gib = 512,
-        .gpu_cores = 80,
-    }));
-    // Skips gfx1201, wrong endpoint, insufficient memory, or insufficient GPU cores.
-    try std.testing.expect(!r_m5u.target.matches(.{
-        .endpoint = "metal",
-        .device = "gfx1201",
-        .memory_gib = 512,
-        .gpu_cores = 80,
-    }));
-    try std.testing.expect(!r_m5u.target.matches(.{
+    try std.testing.expect(!recipe.targetMatches(&r_m5u.target, .{
         .endpoint = "rdna4",
-        .device = "applegpu_g17d",
+        .chip = "Apple M5 Ultra",
         .memory_gib = 512,
         .gpu_cores = 80,
     }));
-    try std.testing.expect(!r_m5u.target.matches(.{
+    try std.testing.expect(!recipe.targetMatches(&r_m5u.target, .{
         .endpoint = "metal",
-        .device = "applegpu_g17d",
+        .chip = "Apple M5 Ultra",
         .memory_gib = 128,
         .gpu_cores = 80,
     }));
-    try std.testing.expect(!r_m5u.target.matches(.{
+    try std.testing.expect(!recipe.targetMatches(&r_m5u.target, .{
         .endpoint = "metal",
-        .device = "applegpu_g17d",
+        .chip = "Apple M5 Ultra",
         .memory_gib = 512,
         .gpu_cores = 40,
     }));
@@ -2453,16 +2448,15 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
         \\  name: m5u-nax-cap
         \\  version: 0.2.0
         \\target:
-        \\  device_id: "apple-m5-ultra*"
+        \\  device_id: apple-m5-ultra-80c-512gb
         \\  chip: "Apple M5 Ultra"
         \\  vendor: apple
         \\  arch: arm64
         \\  os: macos
-        \\  endpoints_any: [metal4, metal]
-        \\  gpu_family: "apple10*"
-        \\  min_vram_gb: 256
-        \\  max_vram_gb: 1024
-        \\  min_gpu_cores: 64
+        \\  endpoint: metal
+        \\  gpu_family: apple10
+        \\  memory_gb: 512
+        \\  gpu_cores: 80
         \\  unified_memory: true
         \\  required_features: [nax_int8, nax_bf16, metal4]
         \\  required_tags: [qualification-host]
@@ -2470,7 +2464,104 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     ;
     var r_cap = try recipe.Recipe.parseFromYaml(alloc, cap_recipe_yaml, null);
     defer r_cap.deinit();
-    try std.testing.expect(r_cap.target.matches(probe.asProbe()));
+    try std.testing.expect(recipe.targetMatches(&r_cap.target, probe.asProbe()));
+
+    // M13-M21 parity: target-less recipes are refused by qpk exactly as by `quickdevice check`.
+    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: no-target
+        \\env:
+        \\  TILE: "16"
+        \\
+    , null));
+    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc, "env:\n  TILE: \"16\"\n", null));
+    // Duplicate fallback on a target-less recipe is refused too (never silently dropped).
+    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: no-target
+        \\  fallback: base
+        \\
+    , null));
+
+    // YAML-class R03/R04: an inline `recipe:` flow map or scalar is refused; `recipe: # comment`
+    // stays accepted. R08: an inline `target: {...}` map is refused with MissingTarget.
+    try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe: {name: kid, fallback: apple-metal}
+        \\target:
+        \\  vendor: apple
+        \\
+    , null));
+    try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe: kid
+        \\target:
+        \\  vendor: apple
+        \\
+    , null));
+    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: kid
+        \\target: {vendor: apple, gpu_family: apple10}
+        \\
+    , null));
+    var comment_recipe = try recipe.Recipe.parseFromYaml(alloc,
+        \\recipe: # comment
+        \\  name: kid
+        \\target:
+        \\  vendor: apple
+        \\
+    , null);
+    defer comment_recipe.deinit();
+    try std.testing.expectEqualStrings("kid", comment_recipe.name);
+
+    // M13-M21 parity: a `capabilities:` key is refused in qpk profiles just like quickdevice.
+    try std.testing.expectError(error.InvalidDeviceProfile, recipe.parseDeviceProfileYaml(alloc,
+        \\schema_version: 1
+        \\vendor: apple
+        \\endpoints: [metal]
+        \\capabilities: [nax_int8]
+        \\
+    , &probe, true));
+    try std.testing.expectError(error.InvalidDeviceProfile, recipe.parseDeviceProfileYaml(alloc,
+        \\schema_version: 1
+        \\vendor: apple
+        \\endpoints: [metal]
+        \\capabilities:
+        \\  nax_int8: true
+        \\
+    , &probe, true));
+
+    // Single naming rule: top-level `name:` and `recipe.name` resolve identically; unnamed
+    // recipes get the content-derived `unnamed-<hex>` name instead of a shared constant.
+    var r_top = try recipe.Recipe.parseFromYaml(alloc, "name: nroot\ntarget:\n  vendor: apple\n", null);
+    defer r_top.deinit();
+    try std.testing.expectEqualStrings("nroot", r_top.name);
+    try std.testing.expectError(error.InvalidName, recipe.Recipe.parseFromYaml(alloc, "recipe:\n  name: \"bad name\"\ntarget:\n  vendor: apple\n", null));
+    const unnamed_a = "target:\n  vendor: apple\n";
+    const unnamed_b = "target:\n  vendor: amd\n";
+    var r_ua = try recipe.Recipe.parseFromYaml(alloc, unnamed_a, "a.yaml");
+    defer r_ua.deinit();
+    var r_ub = try recipe.Recipe.parseFromYaml(alloc, unnamed_b, "b.yaml");
+    defer r_ub.deinit();
+    try std.testing.expect(std.mem.startsWith(u8, r_ua.name, "unnamed-"));
+    try std.testing.expect(r_ua.name.len == "unnamed-".len + 8);
+    try std.testing.expect(!std.mem.eql(u8, r_ua.name, r_ub.name));
+
+    // Nested `name:`/`fallback:` keys under `recipe:` never leak into the recipe metadata.
+    var r_nested = try recipe.Recipe.parseFromYaml(alloc,
+        \\recipe:
+        \\  name: outer-recipe
+        \\  env:
+        \\    name: leaked-nested
+        \\  metadata:
+        \\    fallback: nested-wrong-parent
+        \\  fallback: top-level-right-parent
+        \\target:
+        \\  vendor: apple
+        \\
+    , null);
+    defer r_nested.deinit();
+    try std.testing.expectEqualStrings("outer-recipe", r_nested.name);
+    try std.testing.expectEqualStrings("top-level-right-parent", r_nested.fallback.?);
 
     // Missing required feature (`fp8`) -> skipped!
     const fp8_recipe_yaml =
@@ -2483,7 +2574,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     ;
     var r_fp8 = try recipe.Recipe.parseFromYaml(alloc, fp8_recipe_yaml, null);
     defer r_fp8.deinit();
-    try std.testing.expect(!r_fp8.target.matches(probe.asProbe()));
+    try std.testing.expect(!recipe.targetMatches(&r_fp8.target, probe.asProbe()));
 }
 
 test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_features" {
@@ -2536,7 +2627,7 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
     ;
     var r_nax = try recipe.Recipe.parseFromYaml(alloc, nax_recipe_yaml, null);
     defer r_nax.deinit();
-    try std.testing.expect(!r_nax.target.matches(probe.asProbe()));
+    try std.testing.expect(!recipe.targetMatches(&r_nax.target, probe.asProbe()));
 
     // A profile passed explicitly via --device must not carry overlay-only elevation keys.
     try std.testing.expectError(error.InvalidDeviceProfile, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "quickdevice.yaml", &env));
@@ -2578,8 +2669,7 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
         \\  name: m5u-base
         \\  version: 0.1.0
         \\target:
-        \\  endpoints: [metal]
-        \\  devices: [applegpu_g17d, m5-ultra]
+        \\  endpoint: metal
         \\env:
         \\  TNX_MOE_S2_BN: "64"
         \\  MLX_SERVE_QWEN4_GROUP_W64: "5"
@@ -2598,8 +2688,9 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
         \\  name: m5u-tuned
         \\  version: 0.2.0
         \\target:
-        \\  endpoints: [metal]
-        \\  devices: [applegpu_g17d]
+        \\  fallback: m5u-base
+        \\  endpoint: metal
+        \\  gpu_family: apple10
         \\env:
         \\  TNX_MOE_S2_BN: "128"
         \\settings:
@@ -2619,14 +2710,23 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
         \\  name: rdna4-only
         \\  version: 0.1.0
         \\target:
-        \\  endpoints: [rdna4]
-        \\  gpu_family: "gfx120*"
+        \\  endpoint: rdna4
+        \\  gpu_family: gfx1201
         \\env:
         \\  TNX_MOE_S2_BN: "999"
         \\overrides:
         \\  kernels:
         \\    turbonax:
         \\      version: "^9.0.0"
+        \\
+    ;
+    const r_skip2_yaml =
+        \\recipe:
+        \\  name: a-cuda-only
+        \\  version: 0.1.0
+        \\target:
+        \\  endpoint: cuda
+        \\  vendor: nvidia
         \\
     ;
 
@@ -2636,22 +2736,73 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
     defer r2.deinit();
     var r_skip = try recipe.Recipe.parseFromYaml(alloc, r_skip_yaml, null);
     defer r_skip.deinit();
+    var r_skip2 = try recipe.Recipe.parseFromYaml(alloc, r_skip2_yaml, null);
+    defer r_skip2.deinit();
 
     var applied = recipe.AppliedRecipes.init(alloc);
     defer applied.deinit();
     const probe: recipe.HostProbe = .{
         .endpoint = "metal",
-        .device = "applegpu_g17d",
         .gpu_family = "apple10",
         .memory_gib = 512,
         .gpu_cores = 80,
     };
 
-    try std.testing.expect(try recipe.applyRecipeToManifest(alloc, &m, &r1, probe, &applied));
-    try std.testing.expect(try recipe.applyRecipeToManifest(alloc, &m, &r2, probe, &applied));
-    try std.testing.expect(!try recipe.applyRecipeToManifest(alloc, &m, &r_skip, probe, &applied));
+    // Sealed set applies root-to-winner regardless of input order; skipped-recipe lines are
+    // sorted identically regardless of CLI order (all 6 permutations of {skip, skip2, tuned}).
+    const perm_sets = [_][4]*const recipe.Recipe{
+        .{ &r_skip, &r_skip2, &r2, &r1 },
+        .{ &r_skip, &r2, &r_skip2, &r1 },
+        .{ &r_skip2, &r_skip, &r2, &r1 },
+        .{ &r_skip2, &r2, &r_skip, &r1 },
+        .{ &r2, &r_skip, &r_skip2, &r1 },
+        .{ &r2, &r_skip2, &r_skip, &r1 },
+    };
+    var first_skipped: ?[][]u8 = null;
+    defer if (first_skipped) |lines| {
+        for (lines) |line| alloc.free(line);
+        alloc.free(lines);
+    };
+    for (perm_sets) |order_arr| {
+        const order: []const *const recipe.Recipe = &order_arr;
+        var trial_manifest = try manifest.Manifest.parseFromYaml(alloc, base_yaml);
+        defer trial_manifest.deinit();
+        var trial_applied = recipe.AppliedRecipes.init(alloc);
+        defer trial_applied.deinit();
+        const applied_order = try recipe.applyRecipeChain(alloc, &trial_manifest, order, probe, &trial_applied);
+        defer alloc.free(applied_order);
+        // Root then winner, skipping rdna4-only and a-cuda-only.
+        try std.testing.expectEqual(@as(usize, 2), applied_order.len);
+        try std.testing.expectEqualStrings("m5u-base", order[applied_order[0]].name);
+        try std.testing.expectEqualStrings("m5u-tuned", order[applied_order[1]].name);
+        try std.testing.expectEqual(@as(usize, 2), trial_applied.applied_names.items.len);
 
-    // Later matching recipe wins; skipped recipe does not interfere.
+        // Build the sealed set in the same order as `order` so chain indices address `order`.
+        var trial_entries: [4]devmatch.Entry = undefined;
+        for (order, 0..) |r, k| {
+            trial_entries[k] = .{ .name = r.name, .fallback = r.fallback, .target = r.target };
+        }
+        const trial_sealed = try devmatch.seal(&trial_entries, null);
+        const trial_chain = try devmatch.chain(alloc, trial_sealed, &recipe.probeToMatchProfile(probe));
+        defer alloc.free(trial_chain);
+        const skipped_lines = try recipe.skippedRecipeLines(alloc, order, trial_chain, probe);
+        try std.testing.expectEqual(@as(usize, 2), skipped_lines.len);
+        // Sorted by line text, so `a-cuda-only` precedes `rdna4-only` for every CLI order.
+        try std.testing.expect(std.mem.indexOf(u8, skipped_lines[0], "a-cuda-only") != null);
+        try std.testing.expect(std.mem.indexOf(u8, skipped_lines[1], "rdna4-only") != null);
+        if (first_skipped) |lines| {
+            for (lines, 0..) |prev, k| try std.testing.expectEqualStrings(prev, skipped_lines[k]);
+            for (skipped_lines) |line| alloc.free(line);
+            alloc.free(skipped_lines);
+        } else {
+            first_skipped = skipped_lines;
+        }
+    }
+
+    const applied_order = try recipe.applyRecipeChain(alloc, &m, &.{ &r_skip, &r2, &r1 }, probe, &applied);
+    defer alloc.free(applied_order);
+
+    // Later (deeper) matching recipe wins; skipped recipe does not interfere.
     try std.testing.expectEqual(@as(usize, 2), applied.applied_names.items.len);
     try std.testing.expectEqualStrings("128", applied.env.get("TNX_MOE_S2_BN").?);
     try std.testing.expectEqualStrings("5", applied.env.get("MLX_SERVE_QWEN4_GROUP_W64").?);
@@ -2726,8 +2877,7 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
             \\  name: m5-ultra-512gb
             \\  version: 0.1.0
             \\target:
-            \\  endpoints: [metal]
-            \\  devices: [applegpu_g17d]
+            \\  endpoint: metal
             \\overrides:
             \\  kernels:
             \\    turbonax:
@@ -2757,7 +2907,6 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
     defer applied.deinit();
     try std.testing.expect(try recipe.applyRecipeToManifest(alloc, &m, &r, .{
         .endpoint = "metal",
-        .device = "applegpu_g17d",
     }, &applied));
 
     const upstream_path = try std.fmt.allocPrint(alloc, "{s}/upstream/turbonax", .{root});

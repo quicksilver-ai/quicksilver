@@ -159,23 +159,49 @@ fn collectAndApplyRecipes(
             if (p.len > 0) try paths.append(allocator, p);
         }
     }
-    // 2. Explicit `--recipe <path>` CLI flags (later wins deterministically).
+    // 2. Explicit `--recipe <path>` CLI flags. Input order is ignored: the sealed fallback
+    //    chain decides application order (root to winner).
     for (cli_recipes) |rp| {
         if (rp.len > 0) try paths.append(allocator, rp);
     }
 
+    var loaded: std.ArrayListUnmanaged(recipe.Recipe) = .empty;
+    defer {
+        for (loaded.items) |*r| r.deinit();
+        loaded.deinit(allocator);
+    }
     for (paths.items) |rp| {
-        var r = recipe.Recipe.loadFromFile(allocator, io, rp) catch |err| {
-            std.debug.print("qpk: failed to load recipe '{s}': {s}\n", .{ rp, @errorName(err) });
+        const r = recipe.Recipe.loadFromFile(allocator, io, rp) catch |err| {
+            if (err == error.MissingTarget) {
+                std.debug.print("qpk: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rp});
+            } else {
+                std.debug.print("qpk: failed to load recipe '{s}': {s}\n", .{ rp, @errorName(err) });
+            }
             return err;
         };
-        defer r.deinit();
+        try loaded.append(allocator, r);
+    }
 
-        const did_apply = try recipe.applyRecipeToManifest(allocator, m, &r, probe.asProbe(), &applied);
-        if (did_apply) {
+    if (loaded.items.len > 0) {
+        var refs: std.ArrayListUnmanaged(*const recipe.Recipe) = .empty;
+        defer refs.deinit(allocator);
+        for (loaded.items) |*r| try refs.append(allocator, r);
+
+        const order = recipe.applyRecipeChain(allocator, m, refs.items, probe.asProbe(), &applied) catch |err| {
+            switch (err) {
+                // `applyRecipeChain` already reports the seal conflict for these.
+                error.EmptyEntryName, error.DuplicateEntry, error.MissingFallback, error.FallbackCycle, error.ChildViolatesParent, error.AmbiguousOffChain, error.WildcardNotAllowed, error.EmptyValue, error.InvalidEnumValue, error.InvalidCount => {},
+                else => std.debug.print("qpk: recipe apply failed: {s}\n", .{@errorName(err)}),
+            }
+            return err;
+        };
+        defer allocator.free(order);
+
+        for (order) |ri| {
+            const r = refs.items[ri];
             std.debug.print("qpk: applied recipe '{s}' ({s}) for endpoint={s}", .{
                 r.name,
-                rp,
+                paths.items[ri],
                 probe.endpoint,
             });
             if (probe.device) |d| std.debug.print(", device={s}", .{d});
@@ -1071,23 +1097,29 @@ fn cmdRecipe(
     }
 
     const recipe_path = file_opt orelse return error.InvalidArgs;
-    var r = try recipe.Recipe.loadFromFile(allocator, io, recipe_path);
+    var r = recipe.Recipe.loadFromFile(allocator, io, recipe_path) catch |err| {
+        if (err == error.MissingTarget) {
+            std.debug.print("qpk recipe inspect: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{recipe_path});
+        }
+        return err;
+    };
     defer r.deinit();
 
     var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map);
     defer probe.deinit(allocator);
-    const matched = r.target.matches(probe.asProbe());
-    if (r.target.mismatchReason(probe.asProbe())) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
+    const match_res = recipe.matchTargetSpec(&r.target, probe.asProbe());
+    if (match_res.mismatch_predicate) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
 
     std.debug.print("Recipe: {s}@{s} ({s})\n", .{ r.name, r.version, recipe_path });
     if (r.description) |desc| std.debug.print("Description: {s}\n", .{desc});
+    if (r.fallback) |fb| std.debug.print("Fallback: {s}\n", .{fb});
 
     std.debug.print("Host probe: endpoint={s}", .{probe.endpoint});
     if (probe.device_id orelse probe.device) |d| std.debug.print(", device={s}", .{d});
     if (probe.chip) |c| std.debug.print(", chip={s}", .{c});
     if (probe.vendor) |v| std.debug.print(", vendor={s}", .{v});
     if (probe.gpu_family) |gf| std.debug.print(", gpu_family={s}", .{gf});
-    if (probe.memory_gib) |m| std.debug.print(", vram_gb={d}", .{m});
+    if (probe.memory_gib) |m| std.debug.print(", memory_gb={d}", .{m});
     if (probe.gpu_cores) |gc| std.debug.print(", gpu_cores={d}", .{gc});
     if (probe.profile_path) |pp| std.debug.print(", profile={s}", .{pp});
     std.debug.print("\n", .{});
@@ -1095,20 +1127,23 @@ fn cmdRecipe(
     printStrSlice("probe.tags", probe.tags.items);
 
     std.debug.print("Target predicates:\n", .{});
-    printMutStrSlice("endpoints", r.target.endpoints.items);
-    printMutStrSlice("devices", r.target.devices.items);
-    printMutStrSlice("chips", r.target.chips.items);
-    printMutStrSlice("vendors", r.target.vendors.items);
-    printMutStrSlice("arches", r.target.arches.items);
-    printMutStrSlice("oses", r.target.oses.items);
-    printMutStrSlice("gpu_families", r.target.gpu_families.items);
-    if (r.target.min_memory_gib) |mv| std.debug.print("  min_vram_gb: {d}\n", .{mv});
-    if (r.target.max_memory_gib) |mv| std.debug.print("  max_vram_gb: {d}\n", .{mv});
-    if (r.target.min_gpu_cores) |gc| std.debug.print("  min_gpu_cores: {d}\n", .{gc});
+    if (r.target.vendor) |v| std.debug.print("  vendor: {s}\n", .{v.asString()});
+    if (r.target.device_id) |d| std.debug.print("  device_id: {s}\n", .{d});
+    if (r.target.chip) |c| std.debug.print("  chip: {s}\n", .{c});
+    if (r.target.gpu_family) |gf| std.debug.print("  gpu_family: {s}\n", .{gf});
+    if (r.target.memory_gb) |mv| std.debug.print("  memory_gb: {d}\n", .{mv});
+    if (r.target.gpu_cores) |gc| std.debug.print("  gpu_cores: {d}\n", .{gc});
+    if (r.target.cpu_cores) |cc| std.debug.print("  cpu_cores: {d}\n", .{cc});
+    if (r.target.shared_mem_kb) |sm| std.debug.print("  shared_mem_kb: {d}\n", .{sm});
+    if (r.target.os) |o| std.debug.print("  os: {s}\n", .{o.asString()});
+    if (r.target.arch) |a| std.debug.print("  arch: {s}\n", .{a.asString()});
+    if (r.target.endpoint) |e| std.debug.print("  endpoint: {s}\n", .{e});
+    if (r.target.runtime_abi) |a| std.debug.print("  runtime_abi: {s}\n", .{a});
+    if (r.target.driver_version) |d| std.debug.print("  driver_version: {s}\n", .{d});
     if (r.target.unified_memory) |um| std.debug.print("  unified_memory: {s}\n", .{if (um) "true" else "false"});
-    printMutStrSlice("features", r.target.features.items);
-    printMutStrSlice("tags", r.target.tags.items);
-    std.debug.print("Matches current host: {s}\n", .{if (matched) "YES" else "NO"});
+    printStrSlice("features", r.target.features);
+    printStrSlice("tags", r.target.tags);
+    std.debug.print("Matches current host: {s}\n", .{if (match_res.matched) "YES" else "NO"});
 
     if (r.env.count() > 0) {
         std.debug.print("Env ({d}):\n", .{r.env.count()});

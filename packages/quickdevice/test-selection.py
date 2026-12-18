@@ -1,33 +1,133 @@
-import json, os, subprocess, tempfile
+import itertools, json, os, subprocess, tempfile
 cli = os.path.abspath('./zig-out/bin/quickdevice')
 recipes = ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml',
            '../../recipes/rdna4-gfx1201.yaml', '../../recipes/m5-ultra-512.yaml']
-for fixture, expected in [('apple10', 1), ('apple9', 0), ('gfx1201', 2), ('unknown', None)]:
+expected_chain = {
+    'apple10': ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml'],
+    'apple9': ['recipes/apple-metal.yaml'],
+    'apple-m5-ultra-512': ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml', '../../recipes/m5-ultra-512.yaml'],
+    'gfx1201': ['../../recipes/rdna4-gfx1201.yaml'],
+    'unknown': [],
+}
+ref_output = {}
+for fixture, expected in expected_chain.items():
     args = ['--file', f'src/fixtures/{fixture}.yaml', '--json']
     profile = json.loads(subprocess.check_output([cli, 'show', *args]))
     assert profile['provenance']['device_id'] == 'declared'
-    for order in (recipes, recipes[::-1]):
+    for order in itertools.permutations(recipes):
         result = subprocess.run([cli, 'check', *args, *[v for r in order for v in ('--recipe', r)]],
                                 stdout=subprocess.PIPE)
-        assert result.returncode == (2 if expected is None else 0), result
+        assert result.returncode == (2 if not expected else 0), result
+        # Byte-identical output for every input permutation.
+        if fixture in ref_output:
+            assert result.stdout == ref_output[fixture], (fixture, order, result.stdout, ref_output[fixture])
+        else:
+            ref_output[fixture] = result.stdout
         decisions = json.loads(result.stdout)
-        assert [d['recipe'] for d in decisions] == order
-        assert [d['recipe'] for d in decisions if d['selected']] == ([] if expected is None else [recipes[expected]])
+        matched = [d['recipe'] for d in decisions if d['matched']]
+        assert matched == expected, (fixture, decisions)
+        selected = [d['recipe'] for d in decisions if d['selected']]
+        assert selected == (expected[-1:] if expected else []), (fixture, selected)
         assert all(d['matched'] or d['mismatch_reason'] for d in decisions)
+        assert len(decisions) == len(recipes)
 
 with tempfile.TemporaryDirectory() as work:
     def path(name):
         return os.path.join(work, name)
 
     with open(path('floor.yaml'), 'w') as f:
-        f.write('target:\n  min_vram_gb: 32\n')
+        f.write('target:\n  memory_gb: 32\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/gfx1201.yaml', '--json',
                              '--recipe', path('floor.yaml')], stdout=subprocess.PIPE)
     assert result.returncode == 2, result
     decision = json.loads(result.stdout)
     assert decision['matched'] is False
-    assert decision['mismatch_reason'] == 'vram_gb below min_vram_gb', decision
-    assert decision['mismatch_detail'] == 'min_vram_gb', decision
+    assert decision['mismatch_reason'] == 'memory_gb mismatch', decision
+    assert decision['mismatch_detail'] == 'memory_gb', decision
+
+    with open(path('glob.yaml'), 'w') as f:
+        f.write('target:\n  gpu_family: "gfx120*"\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/gfx1201.yaml',
+                             '--recipe', path('glob.yaml')], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1, result
+
+    # M15: two off-chain recipes that can accept the same device are refused with exit 1
+    # naming both (kills a check that ignores seal errors).
+    with open(path('agree-a.yaml'), 'w') as f:
+        f.write('recipe:\n  name: agree-a\ntarget:\n  vendor: apple\n  os: macos\n')
+    with open(path('agree-b.yaml'), 'w') as f:
+        f.write('recipe:\n  name: agree-b\ntarget:\n  vendor: apple\n  arch: arm64\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('agree-a.yaml'), '--recipe', path('agree-b.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1, result
+    err = result.stderr.decode()
+    assert 'AmbiguousOffChain' in err and 'agree-a' in err and 'agree-b' in err, err
+
+    # M16: `check --endpoint cpu` on apple10 (endpoints [metal, metal4, cpu]) is a no match
+    # (kills a check that ignores --endpoint).
+    with open(path('metal-only.yaml'), 'w') as f:
+        f.write('recipe:\n  name: metal-only\ntarget:\n  endpoint: metal\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--endpoint', 'cpu', '--recipe', path('metal-only.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 2, result
+    assert b'no recipe matches detected profile' in result.stderr, result.stderr
+    assert b'endpoint=cpu' in result.stderr, result.stderr
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--endpoint', 'cpu', '--json', '--recipe', path('metal-only.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 2, result
+    decision = json.loads(result.stdout)
+    assert decision['matched'] is False and decision['mismatch_reason'] == 'endpoint mismatch', decision
+
+    # A target-less recipe is refused with exit 1.
+    with open(path('targetless.yaml'), 'w') as f:
+        f.write('recipe:\n  name: targetless\nenv:\n  TILE: "16"\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('targetless.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1 and b'MissingTarget' in result.stderr, result.stderr
+
+    # Inline `recipe:` flow maps/scalars are refused; a comment after `recipe:` stays accepted.
+    with open(path('recipe-flow.yaml'), 'w') as f:
+        f.write('recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('recipe-flow.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1 and b'InvalidYaml' in result.stderr, result.stderr
+    with open(path('recipe-scalar.yaml'), 'w') as f:
+        f.write('recipe: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('recipe-scalar.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1 and b'InvalidYaml' in result.stderr, result.stderr
+    with open(path('recipe-comment.yaml'), 'w') as f:
+        f.write('recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--json', '--recipe', path('recipe-comment.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)
+    assert decision['name'] == 'kid' and decision['matched'] is True and decision['selected'] is True, decision
+    # R08: an inline `target: {...}` map is refused with the inline-target message.
+    with open(path('target-flow.yaml'), 'w') as f:
+        f.write('recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n')
+    result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                             '--recipe', path('target-flow.yaml')],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 1 and b'MissingTarget' in result.stderr, result.stderr
+    assert b'inline target maps are not supported' in result.stderr, result.stderr
+
+    # A `capabilities:` profile key is refused for list, flow-map and block-map forms.
+    for body in ('vendor: apple\nendpoints: [metal]\ncapabilities: [nax_int8]\n',
+                 'vendor: apple\nendpoints: [metal]\ncapabilities: {nax_int8: true}\n',
+                 'vendor: apple\nendpoints: [metal]\ncapabilities:\n  nax_int8: true\n'):
+        with open(path('cap-profile.yaml'), 'w') as f:
+            f.write('schema_version: 1\n' + body)
+        result = subprocess.run([cli, 'show', '--file', path('cap-profile.yaml')],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert result.returncode == 1 and b'InvalidValue' in result.stderr, result.stderr
 
     init_args = ['init', '--out', 'profile.yaml', '--no-metal']
     init = subprocess.run([cli, *init_args], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
