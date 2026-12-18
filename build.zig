@@ -65,6 +65,23 @@ pub fn attachPrecompiledMetallibs(
     mod.addImport("precompiled_metallibs", precompiled_mod);
 }
 
+/// Single helper translating `src/c/qs_metal.h` via `b.addTranslateC` and attaching the
+/// resulting `qs_metal_c` module to a core module on every target (macOS, Linux, CUDA).
+pub fn attachMetalHeader(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    header_path: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const tc = b.addTranslateC(.{
+        .root_source_file = header_path,
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addImport("qs_metal_c", tc.createModule());
+}
+
 pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -105,6 +122,7 @@ pub fn createModule(
         },
     });
     mod.addIncludePath(dep.path("src/c"));
+    attachMetalHeader(b, mod, dep.path("src/c/qs_metal.h"), target, optimize);
     if (target.result.os.tag == .macos) {
         mod.addCSourceFile(.{
             .file = dep.path("src/c/qs_metal.m"),
@@ -158,6 +176,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
+    attachMetalHeader(b, qs_mod, b.path("src/c/qs_metal.h"), target, optimize);
     attachMetal(b, qs_mod, target);
     attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
 
@@ -290,6 +309,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cabi_error", .module = cabi_error_tsan_mod },
         },
     });
+    attachMetalHeader(b, qs_tsan_mod, b.path("src/c/qs_metal.h"), target, optimize);
     attachMetal(b, qs_tsan_mod, target);
     attachPrecompiledMetallibs(b, qs_tsan_mod, b.path(""), target, optimize, false);
     const registry_tsan_mod = b.createModule(.{
@@ -578,6 +598,23 @@ pub fn build(b: *std.Build) void {
 
     const gpu_step = b.step("gpu-test", "Run live Apple Silicon Metal + NAX GPU verification tests");
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
+
+    const cuda_driver_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/cuda_driver_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+    const cuda_driver_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quicksilver-cuda-driver-test",
+        .root_module = cuda_driver_test_mod,
+    });
+    const cuda_build_step = b.step("cuda-driver-test-build", "Build the opt-in CUDA driver test binary");
+    cuda_build_step.dependOn(&b.addInstallArtifact(cuda_driver_tests, .{}).step);
+    const cuda_step = b.step("cuda-driver-test", "Run live CUDA driver verification tests");
+    cuda_step.dependOn(&b.addRunArtifact(cuda_driver_tests).step);
 
     // Optional standalone C ABI library (`zig build lib [-Dexport-mlx-abi=true]`).
     const export_mlx_abi = b.option(bool, "export-mlx-abi", "Export drop-in mlx_* C ABI symbols alongside qs_ext_* (default false)") orelse false;

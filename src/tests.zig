@@ -3091,7 +3091,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             calls += 1;
             set_buffer_calls += 1;
         }
-        fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) void {
+        fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {
             calls += 1;
             set_buffer_calls += 1;
         }
@@ -3728,4 +3728,101 @@ test "K07 (#392): C backend and ext headers document command-buffer consumption 
     try std.testing.expect(std.mem.indexOf(u8, backend_h, "cmd_release") != null);
     try std.testing.expect(std.mem.indexOf(u8, ext_h, "Borrowed") != null);
     try std.testing.expect(std.mem.indexOf(u8, ext_h, "encoder_raw") != null);
+}
+
+test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encoder_set_buffers errors" {
+    // F01/F11/F03: constants and ReplayGraph.BarrierMode derive from translated src/c/qs_metal.h.
+    try std.testing.expectEqual(@as(u32, 31), qs.types.MAX_METAL_BUFFERS);
+    try std.testing.expectEqual(@as(usize, 16), qs.types.MIN_METAL_BUFFER_LEN);
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(qs.ReplayGraph.BarrierMode.scheduled));
+    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(qs.ReplayGraph.BarrierMode.none));
+    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(qs.ReplayGraph.BarrierMode.every_cmd));
+
+    // F01: qs_encoder_set_buffers rejects ranges exceeding QS_METAL_MAX_BUFFERS instead of
+    // silently dropping bindings, and rejects null pointers on non-empty valid ranges.
+    if (@import("builtin").os.tag == .macos) {
+        const set_bufs = qs.backend.metal.vtable.encSetBuffers.?;
+        const dummy_enc: *anyopaque = @ptrFromInt(0x1000);
+        var bufs: [32]*anyopaque = @splat(@ptrFromInt(0x2000));
+        var offs: [32]usize = @splat(0);
+
+        // count == 0 succeeds without touching encoder.
+        try set_bufs(dummy_enc, &bufs, &offs, 0, 0);
+        // start_slot == MAX_METAL_BUFFERS (31) -> BufferSlotOverflow.
+        try std.testing.expectError(qs.Error.BufferSlotOverflow, set_bufs(dummy_enc, &bufs, &offs, qs.types.MAX_METAL_BUFFERS, 1));
+        // start_slot + count > MAX_METAL_BUFFERS (30 + 2 = 32) -> BufferSlotOverflow.
+        try std.testing.expectError(qs.Error.BufferSlotOverflow, set_bufs(dummy_enc, &bufs, &offs, qs.types.MAX_METAL_BUFFERS - 1, 2));
+        // count > MAX_METAL_BUFFERS (0 + 32) -> BufferSlotOverflow.
+        try std.testing.expectError(qs.Error.BufferSlotOverflow, set_bufs(dummy_enc, &bufs, &offs, 0, qs.types.MAX_METAL_BUFFERS + 1));
+        // Direct C call with null encoder/bufs/offsets on valid non-empty range -> QS_METAL_RC_BAD_ARG (-1).
+        try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.qs_encoder_set_buffers(null, &bufs, &offs, 0, 1));
+        try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.qs_encoder_set_buffers(dummy_enc, null, &offs, 0, 1));
+        try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.qs_encoder_set_buffers(dummy_enc, &bufs, null, 0, 1));
+        try std.testing.expectEqual(@as(c_int, -2), qs.backend.metal.c.qs_encoder_set_buffers(null, &bufs, &offs, qs.types.MAX_METAL_BUFFERS, 1));
+        // F02/F03: qs_encoder_replay_batch rejects out-of-range barrier_mode (> QS_METAL_BARRIER_ALL) with QS_METAL_RC_BAD_SHAPE -> InvalidShape.
+        const replay_batch = qs.backend.metal.vtable.encReplayBatch.?;
+        try std.testing.expectError(qs.Error.InvalidShape, replay_batch(dummy_enc, &.{}, 0, &.{}, 0, null, 0, null, 0, 3));
+    }
+
+    // F01: ReplayGraph.replayWithMode propagates encSetBuffers errors instead of swallowing them.
+    {
+        const OverflowHooks = struct {
+            var set_bufs_calls: usize = 0;
+            var fake_cb_val: u8 = 0;
+            var fake_enc_val: u8 = 0;
+            fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+                return @ptrCast(&fake_cb_val);
+            }
+            fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+                return @ptrCast(&fake_enc_val);
+            }
+            fn cmdRelease(_: *anyopaque) void {}
+            fn encSetPso(_: *anyopaque, _: *anyopaque) void {}
+            fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+            fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {
+                set_bufs_calls += 1;
+                return qs.Error.BufferSlotOverflow;
+            }
+            fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+            fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+            fn encBarrier(_: *anyopaque) void {}
+            fn encDispatchTG(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+            fn encDispatchT(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+            fn encEnd(_: *anyopaque) void {}
+        };
+
+        var vt = qs.backend.metal.vtable;
+        vt.cmdBegin = OverflowHooks.cmdBegin;
+        vt.cmdBeginCompute = OverflowHooks.cmdBeginCompute;
+        vt.cmdRelease = OverflowHooks.cmdRelease;
+        vt.encSetKernel = OverflowHooks.encSetPso;
+        vt.encSetBuffer = OverflowHooks.encSetBuffer;
+        vt.encSetBuffers = OverflowHooks.encSetBuffers;
+        vt.encSetBytes = OverflowHooks.encSetBytes;
+        vt.encSetSharedMem = OverflowHooks.encSetSharedMem;
+        vt.encBarrier = OverflowHooks.encBarrier;
+        vt.encLaunchBlocks = OverflowHooks.encDispatchTG;
+        vt.encLaunchThreads = OverflowHooks.encDispatchT;
+        vt.encEnd = OverflowHooks.encEnd;
+        vt.encReplayBatch = null;
+
+        OverflowHooks.set_bufs_calls = 0;
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var fake_pso_val: u8 = 0;
+        var fake_buf_val: u8 = 0;
+        var fake_stream_val: u8 = 0;
+        const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&fake_pso_val), .max_tg_threads = 256, .simd_width = 32 };
+        var cmd_b = graph.beginCmd();
+        try cmd_b.bindBuffer(0, @ptrCast(&fake_buf_val), 0);
+        try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
+
+        const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        defer cb.release();
+        var live_enc = try cb.beginCompute();
+        defer live_enc.end();
+        try std.testing.expectError(qs.Error.BufferSlotOverflow, graph.replayWithMode(&live_enc, &.{}, .scheduled));
+        try std.testing.expectEqual(@as(usize, 1), OverflowHooks.set_bufs_calls);
+    }
 }

@@ -5,6 +5,7 @@
 //! directly onto an active `Encoder` with zero heap allocations.
 
 const std = @import("std");
+const qs_metal_c = @import("qs_metal_c");
 const types = @import("types.zig");
 const hal = @import("backend/backend.zig");
 const device = @import("device.zig");
@@ -278,11 +279,11 @@ pub const ReplayGraph = struct {
 
     pub const BarrierMode = enum(u8) {
         /// Emit `memoryBarrierBuffers()` only on scheduled wave transitions (`cmd.barrier_before`).
-        scheduled,
+        scheduled = @intCast(qs_metal_c.QS_METAL_BARRIER_SCHEDULED),
         /// Emit zero barriers (caller owns a serial compute encoder).
-        none,
+        none = @intCast(qs_metal_c.QS_METAL_BARRIER_NONE),
         /// Emit a barrier before every dispatch `ci > 0` (conservative fallback for unmodeled aliasing).
-        every_cmd,
+        every_cmd = @intCast(qs_metal_c.QS_METAL_BARRIER_ALL),
     };
 
     /// Replay every recorded dispatch onto `enc` with zero allocations.
@@ -377,7 +378,7 @@ pub const ReplayGraph = struct {
                         },
                         .inline_bytes => {
                             if (run_len > 0) {
-                                set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                                try set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
                                 run_len = 0;
                             }
                             if (b.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
@@ -402,7 +403,7 @@ pub const ReplayGraph = struct {
                                 resolved_off = pt.byte_offset;
                             } else {
                                 if (run_len > 0) {
-                                    set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                                    try set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
                                     run_len = 0;
                                 }
                                 try enc.setTensor(pt, b.slot);
@@ -417,7 +418,7 @@ pub const ReplayGraph = struct {
                         run_len += 1;
                     } else {
                         if (run_len > 0) {
-                            set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                            try set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
                         }
                         run_start = b.slot;
                         run_bufs[0] = resolved_buf.?;
@@ -426,7 +427,7 @@ pub const ReplayGraph = struct {
                     }
                 }
                 if (run_len > 0) {
-                    set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                    try set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
                 }
             } else {
                 for (self.bindings.items[start..end]) |b| {

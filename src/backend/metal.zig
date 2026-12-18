@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const qs_metal_c = @import("qs_metal_c");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const precompiled_metallibs = @import("precompiled_metallibs");
@@ -108,7 +109,7 @@ pub const c = struct {
     pub extern "c" fn qs_cmdbuf_begin_compute_concurrent(cb: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_encoder_set_pso(enc: ?*anyopaque, pso: ?*anyopaque) void;
     pub extern "c" fn qs_encoder_set_buffer(enc: ?*anyopaque, buf: ?*anyopaque, offset: usize, index: u32) void;
-    pub extern "c" fn qs_encoder_set_buffers(enc: ?*anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_index: u32, count: u32) void;
+    pub extern "c" fn qs_encoder_set_buffers(enc: ?*anyopaque, bufs: ?[*]const *anyopaque, offsets: ?[*]const usize, start_index: u32, count: u32) c_int;
     pub extern "c" fn qs_encoder_set_bytes(enc: ?*anyopaque, bytes: *const anyopaque, length: usize, index: u32) void;
     pub extern "c" fn qs_encoder_set_tgmem(enc: ?*anyopaque, length: usize, index: u32) void;
     pub extern "c" fn qs_encoder_barrier_buffers(enc: ?*anyopaque) void;
@@ -333,7 +334,7 @@ fn streamRelease(stream: *anyopaque) void {
 
 fn bufferAlloc(dev: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
     _ = domain;
-    const actual_len = if (len == 0) 16 else len;
+    const actual_len = if (len == 0) types.MIN_METAL_BUFFER_LEN else len;
     const raw = c.qs_buffer_alloc(dev, actual_len) orelse return Error.BufferAllocFailed;
     const contents = c.qs_buffer_contents(raw) orelse {
         c.qs_buffer_release(raw);
@@ -465,8 +466,72 @@ fn encSetBuffer(enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void
     c.qs_encoder_set_buffer(enc, buf, offset, slot);
 }
 
-fn encSetBuffers(enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) void {
-    c.qs_encoder_set_buffers(enc, bufs, offsets, start_slot, count);
+pub fn comptimeAssertSameLayout(comptime ZigT: type, comptime CT: type) void {
+    comptime {
+        if (@sizeOf(ZigT) != @sizeOf(CT)) {
+            @compileError("size mismatch between " ++ @typeName(ZigT) ++ " and " ++ @typeName(CT));
+        }
+        if (@alignOf(ZigT) != @alignOf(CT)) {
+            @compileError("align mismatch between " ++ @typeName(ZigT) ++ " and " ++ @typeName(CT));
+        }
+        const z_fields = @typeInfo(ZigT).@"struct".field_names;
+        const c_fields = @typeInfo(CT).@"struct".field_names;
+        if (z_fields.len != c_fields.len) {
+            @compileError("field count mismatch between " ++ @typeName(ZigT) ++ " and " ++ @typeName(CT));
+        }
+        for (z_fields) |fname| {
+            if (!@hasField(CT, fname)) {
+                @compileError("missing field '" ++ fname ++ "' in " ++ @typeName(CT));
+            }
+            if (@offsetOf(ZigT, fname) != @offsetOf(CT, fname)) {
+                @compileError("offset mismatch on field '" ++ fname ++ "' between " ++ @typeName(ZigT) ++ " and " ++ @typeName(CT));
+            }
+            if (@sizeOf(@FieldType(ZigT, fname)) != @sizeOf(@FieldType(CT, fname))) {
+                @compileError("field size mismatch on '" ++ fname ++ "' between " ++ @typeName(ZigT) ++ " and " ++ @typeName(CT));
+            }
+            if (@alignOf(@FieldType(ZigT, fname)) != @alignOf(@FieldType(CT, fname))) {
+                @compileError("field align mismatch on '" ++ fname ++ "' between " ++ @typeName(ZigT) ++ " and " ++ @typeName(CT));
+            }
+        }
+    }
+}
+
+comptime {
+    @setEvalBranchQuota(100_000);
+    comptimeAssertSameLayout(c.QsDeviceInfo, qs_metal_c.QsDeviceInfo);
+    comptimeAssertSameLayout(hal.ReplayCmd, qs_metal_c.QsMetalReplayCmd);
+    comptimeAssertSameLayout(hal.ReplayBind, qs_metal_c.QsMetalReplayBind);
+    comptimeAssertSameLayout(hal.ReplayPatchTensor, qs_metal_c.QsMetalPatchTensor);
+
+    for (@typeInfo(qs_metal_c).@"struct".decl_names) |dname| {
+        if (std.mem.startsWith(u8, dname, "QS_METAL_RC_")) {
+            const known = std.mem.eql(u8, dname, "QS_METAL_RC_OK") or
+                std.mem.eql(u8, dname, "QS_METAL_RC_BAD_ARG") or
+                std.mem.eql(u8, dname, "QS_METAL_RC_SLOT_OVERFLOW") or
+                std.mem.eql(u8, dname, "QS_METAL_RC_BAD_SHAPE");
+            if (!known) @compileError("unmapped QsMetalReplayRc enumerator in qs_metal.h: " ++ dname);
+        }
+        if (std.mem.startsWith(u8, dname, "QS_METAL_BARRIER_")) {
+            const known = std.mem.eql(u8, dname, "QS_METAL_BARRIER_SCHEDULED") or
+                std.mem.eql(u8, dname, "QS_METAL_BARRIER_NONE") or
+                std.mem.eql(u8, dname, "QS_METAL_BARRIER_ALL");
+            if (!known) @compileError("unmapped QsMetalBarrierMode enumerator in qs_metal.h: " ++ dname);
+        }
+    }
+}
+
+fn mapMetalReplayRc(rc: c_int) Error!void {
+    return switch (rc) {
+        qs_metal_c.QS_METAL_RC_OK => {},
+        qs_metal_c.QS_METAL_RC_SLOT_OVERFLOW => Error.BufferSlotOverflow,
+        qs_metal_c.QS_METAL_RC_BAD_SHAPE => Error.InvalidShape,
+        qs_metal_c.QS_METAL_RC_BAD_ARG => Error.EncoderBeginFailed,
+        else => Error.EncoderBeginFailed,
+    };
+}
+
+fn encSetBuffers(enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void {
+    return mapMetalReplayRc(c.qs_encoder_set_buffers(enc, bufs, offsets, start_slot, count));
 }
 
 fn encReplayBatch(
@@ -481,28 +546,6 @@ fn encReplayBatch(
     n_patches: u32,
     barrier_mode: u8,
 ) Error!void {
-    comptime {
-        if (@sizeOf(hal.ReplayCmd) != 56) @compileError("ReplayCmd size mismatch with C QsMetalReplayCmd");
-        if (@offsetOf(hal.ReplayCmd, "pso") != 0) @compileError("ReplayCmd.pso offset mismatch");
-        if (@offsetOf(hal.ReplayCmd, "binding_start") != 8) @compileError("ReplayCmd.binding_start offset mismatch");
-        if (@offsetOf(hal.ReplayCmd, "binding_count") != 12) @compileError("ReplayCmd.binding_count offset mismatch");
-        if (@offsetOf(hal.ReplayCmd, "barrier_before") != 13) @compileError("ReplayCmd.barrier_before offset mismatch");
-        if (@offsetOf(hal.ReplayCmd, "use_threadgroups") != 14) @compileError("ReplayCmd.use_threadgroups offset mismatch");
-        if (@offsetOf(hal.ReplayCmd, "grid") != 16) @compileError("ReplayCmd.grid offset mismatch");
-        if (@offsetOf(hal.ReplayCmd, "tg") != 28) @compileError("ReplayCmd.tg offset mismatch");
-        if (@offsetOf(hal.ReplayCmd, "tgmem_len") != 40) @compileError("ReplayCmd.tgmem_len offset mismatch");
-        if (@offsetOf(hal.ReplayCmd, "tgmem_idx") != 48) @compileError("ReplayCmd.tgmem_idx offset mismatch");
-        if (@sizeOf(hal.ReplayBind) != 24) @compileError("ReplayBind size mismatch with C QsMetalReplayBind");
-        if (@offsetOf(hal.ReplayBind, "mtl_buf") != 0) @compileError("ReplayBind.mtl_buf offset mismatch");
-        if (@offsetOf(hal.ReplayBind, "offset_or_len") != 8) @compileError("ReplayBind.offset_or_len offset mismatch");
-        if (@offsetOf(hal.ReplayBind, "bytes_pool_off") != 16) @compileError("ReplayBind.bytes_pool_off offset mismatch");
-        if (@offsetOf(hal.ReplayBind, "patch_id") != 20) @compileError("ReplayBind.patch_id offset mismatch");
-        if (@offsetOf(hal.ReplayBind, "slot") != 22) @compileError("ReplayBind.slot offset mismatch");
-        if (@offsetOf(hal.ReplayBind, "kind") != 23) @compileError("ReplayBind.kind offset mismatch");
-        if (@sizeOf(hal.ReplayPatchTensor) != 16) @compileError("ReplayPatchTensor size mismatch with C QsMetalPatchTensor");
-        if (@offsetOf(hal.ReplayPatchTensor, "mtl_buf") != 0) @compileError("ReplayPatchTensor.mtl_buf offset mismatch");
-        if (@offsetOf(hal.ReplayPatchTensor, "byte_offset") != 8) @compileError("ReplayPatchTensor.byte_offset offset mismatch");
-    }
     const rc = c.qs_encoder_replay_batch(
         enc,
         cmds,
@@ -515,12 +558,7 @@ fn encReplayBatch(
         n_patches,
         barrier_mode,
     );
-    return switch (rc) {
-        0 => {},
-        -2 => Error.BufferSlotOverflow,
-        -3 => Error.InvalidShape,
-        else => Error.EncoderBeginFailed,
-    };
+    return mapMetalReplayRc(rc);
 }
 
 fn encSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void {

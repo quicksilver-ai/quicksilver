@@ -1,9 +1,11 @@
 //! Core types for Quicksilver: DType, Tensor descriptors, zero-copy views, and BF16 helpers.
 
 const std = @import("std");
+const qs_metal_c = @import("qs_metal_c");
 
 pub const MAX_DIMS: usize = 8;
-pub const MAX_METAL_BUFFERS: u32 = 31;
+pub const MAX_METAL_BUFFERS: u32 = @intCast(qs_metal_c.QS_METAL_MAX_BUFFERS);
+pub const MIN_METAL_BUFFER_LEN: usize = @intCast(qs_metal_c.QS_METAL_MIN_BUFFER_LEN);
 pub const MAX_INLINE_BYTES: usize = 4096;
 pub const APPLE_PAGE_SIZE: usize = 16384;
 

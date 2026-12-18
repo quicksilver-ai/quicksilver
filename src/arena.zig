@@ -56,7 +56,7 @@ pub const Arena = struct {
 
     pub fn allocBytes(self: *Arena, nbytes: usize) Error!struct { byte_offset: usize, host_ptr: ?[*]u8 } {
         const start = types.alignUpChecked(self.offset, ARENA_ALIGN) orelse return Error.ArenaOutOfMemory;
-        const size = @max(nbytes, 16);
+        const size = @max(nbytes, types.MIN_METAL_BUFFER_LEN);
         const end = std.math.add(usize, start, size) catch return Error.ArenaOutOfMemory;
         if (end > self.buf.len) return Error.ArenaOutOfMemory;
         self.offset = end;
