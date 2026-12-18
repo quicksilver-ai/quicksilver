@@ -8,6 +8,21 @@ commit 0a6a2d8d0e61efffd575139953d1c592a8b60c88
 llvm_sha256 429b8061d620108fee636313df55a0602ea0d14458c6d3873989e6b130a074bd
 # sha256 of admission/manifest.tsv at that commit: the admitted AIR inputs, by sha256.
 air_manifest_sha256 2a87aa07411cc4470b435f79a747962ffb8c0a927d8bcf26d678349a6bc0e323
-# The claim every generated theorem states, defined in the pinned library (README, "The label
-# check"). The gate reads op_family and proved_shape from each theorem's statement in this form.
-claim Llvmlean.PairClaim
+# The labels (README, "The label check"). A theorem states `CLAIM <pair> <shape>` for one claim
+# kind's CLAIM; the gate reads claim_kind, pair_id and proved_shape from the statement, and op_family
+# from the pair table `family`. A native_decide result is allowed only of a `check` function.
+claim all_float_models Gen.Pairs.PairClaim
+claim lawful_float_models Gen.Pairs.LawfulPairClaim
+check Llvmlean.Equiv.check
+check Llvmlean.Lawful.check_law
+family Gen.Pairs.Pair.family
+# The sha256 of each pinned definition (ProofGate.lean --hashes), so a change to a claim, a check
+# or the law set changes this file. None exists at this commit, so none is given (-); a run that
+# imports a theorem fails until the pin bump gives them.
+def Gen.Pairs.PairClaim -
+def Gen.Pairs.LawfulPairClaim -
+def Llvmlean.Equiv.PairEquivClaim -
+def Llvmlean.Lawful.LawfulPairEquivClaim -
+def Llvmlean.Lawful.LawfulModel -
+def Llvmlean.Equiv.check -
+def Llvmlean.Lawful.check_law -

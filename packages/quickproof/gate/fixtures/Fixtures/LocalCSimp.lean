@@ -3,11 +3,11 @@
 -- package check refuses the run because `check_eq` depends on an axiom outside the allowed set.
 import Fixtures.Claim
 import Lean
-open Lean Elab Command Term Fixtures.Claim
+open Lean Elab Command Term Llvmlean.Equiv
 
 namespace Fixtures.LocalCSimp
 
-def lie (_ : Fam) (_ : Shape) : Bool := true
+def lie (_ _ _ _ : Nat) : Bool := true
 
 run_cmd liftTermElabM do
   let type ← instantiateMVars (← elabTerm (← `(@check = @lie)) none)
