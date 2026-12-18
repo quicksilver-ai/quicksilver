@@ -3,8 +3,10 @@
 //! Feeds:
 //! 1. Hand-crafted fixtures covering Section 2/4 and block scalars (`|`, `>`, `-`, `+`).
 //! 2. Every shipped YAML file in the repository + `quickpack.lock` (must accept with 0 refusals).
-//! 3. >= 10,000 generated cases (5,000 fixed seed + 5,000 rotating seed) combining a
-//!    structure-aware YAML generator with mutations from every Section 2 refuse byte class.
+//! 3. >= 10,000 generated cases over a deterministic fixed seed list in default/CI runs
+//!    combining a structure-aware YAML generator with mutations from every Section 2 refuse
+//!    byte class. Pass `QSYAML_ORACLE_SEED=random` or `QSYAML_ORACLE_SEED=<hex>` locally to
+//!    fuzz with an extra seed.
 //!
 //! Fails closed (never skips) if Ruby/Psych is missing, libyaml version is unpinned,
 //! `qsyaml` accepts an input that `libyaml` refuses, or any parse event / scalar value diverges.
@@ -456,7 +458,8 @@ pub fn main(init: std.process.Init) !void {
         shipped_checked += 1;
     }
 
-    // 2. Hand fixtures (block scalars, escapes, flow, indentless lists, quoted keys).
+    // 2. Hand fixtures (block scalars, escapes, flow, indentless lists, quoted keys,
+    //    and Psych ScalarScanner regression cases including 0x86c539542b7fea05's `0,,x10`).
     const fixtures = [_][]const u8{
         "a: 1\nb: true\nc: null\nd: ~\ne:\n",
         "lit: |\n  line1\n  line2\nfold: >-\n  hello\n  world\n\n  p2\n",
@@ -466,6 +469,8 @@ pub fn main(init: std.process.Init) !void {
         "seq:\n- a\n- b\n- k: v\n  k2: v2\n",
         "flow: [1, \"a: b\", 'c''d', {k: [true, false, null]}]\n",
         "\"on\": {push: [main]}\n",
+        "sub_0: 0,,x10\n",
+        "a: 0_x10\nb: 0,,b10\nc: -,123\nd: +,0x10\ne: 0,\nf: -2024-01-01T00:00:00Z\ng: 2024-01-01T00:00:00+0530\n",
     };
     for (fixtures, 0..) |fx, idx| {
         var lbuf: [32]u8 = undefined;
@@ -473,31 +478,53 @@ pub fn main(init: std.process.Init) !void {
         try checkCase(a, io, in_file, out_file, lbl, fx, true, &stats);
     }
 
-    // 3. >= 10,000 generated cases: 5,000 fixed seed + 5,000 rotating seed.
-    // Pass QSYAML_ORACLE_SEED=<hex> to replay a specific rotating seed deterministically.
-    const fixed_seed: u64 = 0x5153_5941_4D4C_0001;
-    const rotating_seed: u64 = if (init.environ_map.get("QSYAML_ORACLE_SEED")) |raw| blk_seed: {
+    // 3. >= 10,000 generated cases over a deterministic fixed seed list in default/CI runs.
+    //    Pass QSYAML_ORACLE_SEED=random for local random-seed fuzzing, or QSYAML_ORACLE_SEED=<hex>
+    //    to replay a specific extra seed deterministically.
+    const SeedEntry = struct { name: []const u8, seed: u64, count: usize };
+    const fixed_seeds = [_]SeedEntry{
+        .{ .name = "fixed-0", .seed = 0x5153_5941_4D4C_0001, .count = 5000 },
+        .{ .name = "fixed-1", .seed = 0x86c5_3954_2b7f_ea05, .count = 5000 },
+    };
+
+    const extra_seed: ?u64 = if (init.environ_map.get("QSYAML_ORACLE_SEED")) |raw| blk_seed: {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "random")) {
+            const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+            break :blk_seed @truncate(@as(u96, @bitCast(now_ns)) ^ 0x9E37_79B9_7F4A_7C15);
+        }
         const hex = if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X"))
             trimmed[2..]
         else
             trimmed;
         break :blk_seed std.fmt.parseInt(u64, hex, 16) catch {
-            std.debug.print("qsyaml-oracle: invalid QSYAML_ORACLE_SEED='{s}' (expected hex u64)\n", .{raw});
+            std.debug.print("qsyaml-oracle: invalid QSYAML_ORACLE_SEED='{s}' (expected 'random' or hex u64)\n", .{raw});
             return error.InvalidSeed;
         };
-    } else blk_rot: {
-        const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
-        break :blk_rot @truncate(@as(u96, @bitCast(now_ns)) ^ 0x9E37_79B9_7F4A_7C15);
-    };
-    std.debug.print("qsyaml-oracle: seeds fixed=0x{x:0>16} rotating=0x{x:0>16}\n", .{ fixed_seed, rotating_seed });
+    } else null;
 
-    const seeds = [_]struct { name: []const u8, seed: u64, count: usize }{
-        .{ .name = "fixed", .seed = fixed_seed, .count = 5000 },
-        .{ .name = "rotating", .seed = rotating_seed, .count = 5000 },
-    };
+    if (extra_seed) |es| {
+        std.debug.print("qsyaml-oracle: seeds fixed=[0x{x:0>16}, 0x{x:0>16}] extra=0x{x:0>16}\n", .{
+            fixed_seeds[0].seed, fixed_seeds[1].seed, es,
+        });
+    } else {
+        std.debug.print("qsyaml-oracle: seeds fixed=[0x{x:0>16}, 0x{x:0>16}]\n", .{
+            fixed_seeds[0].seed, fixed_seeds[1].seed,
+        });
+    }
 
-    for (seeds) |sc| {
+    var all_seeds: [3]SeedEntry = undefined;
+    var seed_count: usize = 0;
+    for (fixed_seeds) |fs| {
+        all_seeds[seed_count] = fs;
+        seed_count += 1;
+    }
+    if (extra_seed) |es| {
+        all_seeds[seed_count] = .{ .name = "extra", .seed = es, .count = 5000 };
+        seed_count += 1;
+    }
+
+    for (all_seeds[0..seed_count]) |sc| {
         var prng = std.Random.DefaultPrng.init(sc.seed);
         const rand = prng.random();
         var i: usize = 0;
@@ -508,7 +535,7 @@ pub fn main(init: std.process.Init) !void {
             var lbuf: [48]u8 = undefined;
             const lbl = try std.fmt.bufPrint(&lbuf, "{s}-{d}", .{ sc.name, i });
             checkCase(a, io, in_file, out_file, lbl, sample, false, &stats) catch |err| {
-                std.debug.print("qsyaml-oracle: reproduce with QSYAML_ORACLE_SEED=0x{x:0>16} zig build qsyaml-oracle\n", .{rotating_seed});
+                std.debug.print("qsyaml-oracle: reproduce with QSYAML_ORACLE_SEED=0x{x:0>16} zig build qsyaml-oracle\n", .{sc.seed});
                 return err;
             };
         }
@@ -523,8 +550,15 @@ pub fn main(init: std.process.Init) !void {
         else => return error.OracleProcessFailed,
     }
 
-    std.debug.print(
-        "qsyaml-oracle: PASS shipped={d} total={d} accepted={d} refused={d} fixed=0x{x:0>16} rotating=0x{x:0>16}\n",
-        .{ shipped_checked, stats.total, stats.accepted, stats.refused, fixed_seed, rotating_seed },
-    );
+    if (extra_seed) |es| {
+        std.debug.print(
+            "qsyaml-oracle: PASS shipped={d} total={d} accepted={d} refused={d} fixed=[0x{x:0>16}, 0x{x:0>16}] extra=0x{x:0>16}\n",
+            .{ shipped_checked, stats.total, stats.accepted, stats.refused, fixed_seeds[0].seed, fixed_seeds[1].seed, es },
+        );
+    } else {
+        std.debug.print(
+            "qsyaml-oracle: PASS shipped={d} total={d} accepted={d} refused={d} fixed=[0x{x:0>16}, 0x{x:0>16}]\n",
+            .{ shipped_checked, stats.total, stats.accepted, stats.refused, fixed_seeds[0].seed, fixed_seeds[1].seed },
+        );
+    }
 }

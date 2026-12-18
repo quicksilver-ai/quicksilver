@@ -466,15 +466,57 @@ fn isOctDigit(c: u8) bool {
     return c >= '0' and c <= '7';
 }
 
-fn isDigitsOrSep(s: []const u8, check: fn (u8) bool) bool {
-    if (s.len == 0) return false;
-    var has_digit = false;
-    for (s) |c| {
-        if (c == '_' or c == ',') continue;
-        if (!check(c)) return false;
-        has_digit = true;
+fn nextNonSep(s: []const u8, i: *usize) ?u8 {
+    while (i.* < s.len) {
+        const c = s[i.*];
+        i.* += 1;
+        if (c != ',' and c != '_') return c;
     }
-    return has_digit;
+    return null;
+}
+
+/// Matches YAML 1.1 / 1.2 integers AND `Psych::ScalarScanner#parse_int(s.gsub(/[,_]/, ''))`,
+/// where commas/underscores may appear anywhere (e.g. `0,,x10`, `0_x10`, `,123`, `-,123`, `+,0x10`).
+fn isPsychOrYamlInt(s: []const u8) bool {
+    if (s.len == 0 or s[0] == '_') return false;
+    var i: usize = 0;
+    var c0 = nextNonSep(s, &i) orelse return false;
+    if (c0 == '+' or c0 == '-') {
+        c0 = nextNonSep(s, &i) orelse return false;
+    }
+    if (!isAsciiDigit(c0)) return false;
+    if (c0 == '0') {
+        const c1 = nextNonSep(s, &i) orelse return true;
+        if (c1 == 'x' or c1 == 'X') {
+            var has_digit = false;
+            while (nextNonSep(s, &i)) |c| {
+                if (!isHexDigit(c)) return false;
+                has_digit = true;
+            }
+            return has_digit;
+        }
+        if (c1 == 'o' or c1 == 'O') {
+            var has_digit = false;
+            while (nextNonSep(s, &i)) |c| {
+                if (!isOctDigit(c)) return false;
+                has_digit = true;
+            }
+            return has_digit;
+        }
+        if (c1 == 'b' or c1 == 'B') {
+            var has_digit = false;
+            while (nextNonSep(s, &i)) |c| {
+                if (c != '0' and c != '1') return false;
+                has_digit = true;
+            }
+            return has_digit;
+        }
+        if (!isAsciiDigit(c1)) return false;
+    }
+    while (nextNonSep(s, &i)) |c| {
+        if (!isAsciiDigit(c)) return false;
+    }
+    return true;
 }
 
 fn isSexagesimal(body: []const u8) bool {
@@ -543,12 +585,19 @@ fn isDecimalFloat(body: []const u8) bool {
 }
 
 fn isYamlTimestamp(s: []const u8) bool {
-    // YAML 1.1 / Psych timestamp prefix: YYYY-MM-DD (or YYYY-M-D) optionally followed by
-    // [Tt ]HH:MM:SS(.frac)?(Z|[+-]HH(:MM)?)?
-    if (s.len < 8) return false;
-    for (s[0..4]) |c| if (!isAsciiDigit(c)) return false;
-    if (s[4] != '-') return false;
-    var i: usize = 5;
+    // YAML 1.1 / Psych timestamp: (-)?YYYY-MM-DD (or YYYY-M-D) optionally followed by
+    // ([Tt]|\s+)HH:MM:SS(.frac)?(\s*(Z|[+-]HH(:?MM)?))?
+    var i: usize = 0;
+    var has_neg_year = false;
+    if (s.len > 0 and s[0] == '-') {
+        has_neg_year = true;
+        i = 1;
+    }
+    if (s.len - i < 8) return false;
+    for (s[i .. i + 4]) |c| if (!isAsciiDigit(c)) return false;
+    i += 4;
+    if (s[i] != '-') return false;
+    i += 1;
     // Month: 1-2 digits
     if (i >= s.len or !isAsciiDigit(s[i])) return false;
     i += 1;
@@ -559,10 +608,10 @@ fn isYamlTimestamp(s: []const u8) bool {
     if (i >= s.len or !isAsciiDigit(s[i])) return false;
     i += 1;
     if (i < s.len and isAsciiDigit(s[i])) i += 1;
-    if (i == s.len) return true;
+    if (i == s.len) return !has_neg_year;
     // Optional time part
-    if (s[i] != 'T' and s[i] != 't' and s[i] != ' ') return false;
-    while (i < s.len and s[i] == ' ') : (i += 1) {}
+    if (s[i] != 'T' and s[i] != 't' and s[i] != ' ' and s[i] != '\t') return false;
+    while (i < s.len and (s[i] == ' ' or s[i] == '\t')) : (i += 1) {}
     if (i < s.len and (s[i] == 'T' or s[i] == 't')) i += 1;
     // Hour: 1-2 digits
     if (i >= s.len or !isAsciiDigit(s[i])) return false;
@@ -582,31 +631,35 @@ fn isYamlTimestamp(s: []const u8) bool {
         i += 1;
         while (i < s.len and isAsciiDigit(s[i])) : (i += 1) {}
     }
-    while (i < s.len and s[i] == ' ') : (i += 1) {}
+    while (i < s.len and (s[i] == ' ' or s[i] == '\t')) : (i += 1) {}
     if (i == s.len) return true;
     if (s[i] == 'Z' or s[i] == 'z') return i + 1 == s.len;
     if (s[i] == '+' or s[i] == '-') {
-        i += 1;
-        if (i >= s.len or !isAsciiDigit(s[i])) return false;
-        i += 1;
-        if (i < s.len and isAsciiDigit(s[i])) i += 1;
-        if (i == s.len) return true;
-        if (s[i] != ':') return false;
-        i += 1;
-        if (i + 2 != s.len or !isAsciiDigit(s[i]) or !isAsciiDigit(s[i + 1])) return false;
+        const rem = s[i + 1 ..];
+        if (std.mem.indexOfScalar(u8, rem, ':')) |colon| {
+            if (colon < 1 or colon > 2) return false;
+            if (rem.len - colon - 1 != 2) return false;
+            for (rem[0..colon]) |c| if (!isAsciiDigit(c)) return false;
+            return isAsciiDigit(rem[colon + 1]) and isAsciiDigit(rem[colon + 2]);
+        }
+        // [-+]\d{1,2}(?:\d\d)? -> 1..4 ASCII digits without colon (e.g. +5, +05, +530, +0530)
+        if (rem.len < 1 or rem.len > 4) return false;
+        for (rem) |c| if (!isAsciiDigit(c)) return false;
         return true;
     }
     return false;
 }
 
 /// Returns true if YAML 1.1, YAML 1.2 core schema, or `Psych::ScalarScanner#tokenize`
-/// resolves `s` to a non-string (null, bool, int, float, timestamp, `<<`, `=`).
+/// resolves `s` to a non-string (null, bool, int, float, timestamp, symbol, `<<`, `=`).
 /// Any plain scalar matching this is refused in string fields and as a plain map key,
 /// and is quoted by `writeScalar`.
 pub fn isTypedPlainScalar(s: []const u8) bool {
     if (s.len == 0) return true;
     // Merge / default indicators
     if (std.mem.eql(u8, s, "<<") or std.mem.eql(u8, s, "=")) return true;
+    // Ruby Psych tokenizes plain scalars matching `^:.` (e.g. `:foo`, `:1`) as Symbol.
+    if (s.len >= 2 and s[0] == ':') return true;
     // Nulls and booleans (YAML 1.1 + 1.2 core, case-insensitive)
     const keywords = [_][]const u8{
         "null", "~", "true", "false", "yes", "no", "on", "off", "y", "n",
@@ -614,30 +667,20 @@ pub fn isTypedPlainScalar(s: []const u8) bool {
     for (keywords) |kw| {
         if (std.ascii.eqlIgnoreCase(s, kw)) return true;
     }
-    // Optional leading sign for numeric literals
+    // Integers (decimal, octal, hex, binary, with commas/underscores anywhere as Psych strips them)
+    if (isPsychOrYamlInt(s)) return true;
+    // Optional leading sign for remaining numeric literals
     var body = s;
     if (body[0] == '+' or body[0] == '-') {
         body = body[1..];
         if (body.len == 0) return false;
     }
     if (std.ascii.eqlIgnoreCase(body, ".inf") or std.ascii.eqlIgnoreCase(body, ".nan")) return true;
-    // Prefixed integers: 0x, 0o, 0b (case-insensitive)
-    if (body.len >= 3 and body[0] == '0') {
-        if ((body[1] == 'x' or body[1] == 'X') and isDigitsOrSep(body[2..], isHexDigit)) return true;
-        if ((body[1] == 'o' or body[1] == 'O') and isDigitsOrSep(body[2..], isOctDigit)) return true;
-        if ((body[1] == 'b' or body[1] == 'B') and isDigitsOrSep(body[2..], struct {
-            fn f(c: u8) bool {
-                return c == '0' or c == '1';
-            }
-        }.f)) return true;
-    }
-    // Plain decimal/octal integer (including leading zeros, underscores, commas)
-    if (isAsciiDigit(body[0]) and isDigitsOrSep(body, isAsciiDigit)) return true;
     // Sexagesimal (1:30, 1:30:45, 1:30.5)
     if (isSexagesimal(body)) return true;
     // Floats (1.5, .5, 1., 1e3, 1.5e-3)
     if (isDecimalFloat(body)) return true;
-    // Timestamps (2024-01-01, 2024-01-01T00:00:00Z)
+    // Timestamps (2024-01-01, 2024-01-01T00:00:00Z, -2024-01-01T00:00:00+0530)
     if (isYamlTimestamp(s)) return true;
     return false;
 }
