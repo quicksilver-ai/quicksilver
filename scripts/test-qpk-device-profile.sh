@@ -370,6 +370,87 @@ p = subprocess.run([qd_bin, 'declare', '--file', big_decl, '--no-metal', '--tag'
 assert p.returncode != 0 and 'TooLarge' in p.stderr, (p.returncode, p.stderr)
 assert os.path.getsize(big_decl) == big_len, os.path.getsize(big_decl)
 
+# #503: quickdevice emits scalars through qsyaml's writer so number-like strings ("26.2",
+# "1e3", "0x10"), indicator starts ("-x"), and control bytes round-trip into qpk's loader.
+rt_dir = os.path.join(work, 'qd-yaml-503')
+os.makedirs(rt_dir, exist_ok=True)
+seed_profile = os.path.join(rt_dir, 'seed.yaml')
+with open(seed_profile, 'w') as fh:
+    fh.write(
+        'schema_version: 1\n'
+        'name: "seed"\n'
+        'device_id: "?q"\n'
+        'chip: "- x"\n'
+        'vendor: apple\n'
+        'arch: arm64\n'
+        'os: macos\n'
+        'gpu_family: "-x"\n'
+        'endpoints:\n'
+        '  - metal\n'
+        'runtime_abi: "0x10"\n'
+        'driver_version: "1e3"\n'
+        'os_version: "26.2"\n'
+        'features: []\n'
+        'tags: []\n'
+        'overrides:\n'
+        '  NUM_VER: "26.2"\n'
+    )
+# Use `quickdevice declare` on seed.yaml to also inject control bytes (\x08/\x0c) into `name`
+# and emit the profile through quickdevice's YAML writer.
+p = subprocess.run(
+    [qd_bin, 'declare', '--file', seed_profile, '--no-metal', '--name', 'ctrl\x08\x0cname'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+with open(seed_profile, 'rb') as fh:
+    emitted_bytes = fh.read()
+assert b'os_version: "26.2"\n' in emitted_bytes, emitted_bytes
+assert b'driver_version: "1e3"\n' in emitted_bytes, emitted_bytes
+assert b'runtime_abi: "0x10"\n' in emitted_bytes, emitted_bytes
+assert b'device_id: "?q"\n' in emitted_bytes, emitted_bytes
+assert b'chip: "- x"\n' in emitted_bytes, emitted_bytes
+assert b'\x08' not in emitted_bytes and b'\x0c' not in emitted_bytes, emitted_bytes
+assert b'name: "ctrl\\b\\fname"\n' in emitted_bytes, emitted_bytes
+
+match_recipe = os.path.join(rt_dir, 'match-503.yaml')
+with open(match_recipe, 'w') as fh:
+    fh.write(
+        'recipe:\n'
+        '  name: match-503\n'
+        'target:\n'
+        '  endpoint: metal\n'
+        '  chip: "- x"\n'
+        '  gpu_family: "-x"\n'
+        '  driver_version: "1e3"\n'
+        '  runtime_abi: "0x10"\n'
+    )
+p = subprocess.run(
+    [qpk, 'recipe', 'inspect', match_recipe, '--device', seed_profile],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+combined = p.stdout + p.stderr
+assert p.returncode == 0 and 'Matches current host: YES' in combined, (p.returncode, p.stdout, p.stderr)
+assert 'device=?q, chip=- x, vendor=apple, gpu_family=-x' in combined, combined
+
+# Also check live `quickdevice probe --yaml --no-overlay --no-metal` is accepted by qpk.
+probed_profile = os.path.join(rt_dir, 'probed.yaml')
+p = subprocess.run(
+    [qd_bin, 'probe', '--yaml', '--no-overlay', '--no-metal'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stderr)
+with open(probed_profile, 'w') as fh:
+    fh.write(p.stdout)
+any_recipe = os.path.join(rt_dir, 'any-503.yaml')
+with open(any_recipe, 'w') as fh:
+    fh.write('recipe:\n  name: any-503\ntarget:\n  endpoint: cpu\n')
+p = subprocess.run(
+    [qpk, 'recipe', 'inspect', any_recipe, '--device', probed_profile],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
 print('qpk/quickdevice parity checks passed')
 PY
 echo 'qpk device profile checks passed'
