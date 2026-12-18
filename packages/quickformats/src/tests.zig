@@ -2559,6 +2559,11 @@ test "quickformats.detect: FP8 E5M2 path, U8/F16 scale companions, and invalid s
             "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32], \"scale_fmt\": \"f16\"}}",
         );
         defer cfg_f16.deinit();
+        var cfg_bf16 = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32], \"scale_fmt\": \"bf16\"}}",
+        );
+        defer cfg_bf16.deinit();
 
         const st_u8 =
             \\{
@@ -2590,6 +2595,22 @@ test "quickformats.detect: FP8 E5M2 path, U8/F16 scale companions, and invalid s
             try std.testing.expect(res.isOk());
             const wd = res.findWeight("proj.weight") orelse return error.MissingWeight;
             try std.testing.expectEqual(qf.manifest.ScaleDType.f16, wd.encoding.scale_dtype);
+        }
+
+        const st_bf16 =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "BF16",    "shape": [2, 4],    "data_offsets": [8192, 8208]}
+            \\}
+        ;
+        var h_bf16 = try qf.parseHeaderJson(a, st_bf16, 8208);
+        defer h_bf16.deinit();
+        for ([_]*const qf.config_json.Config{ &cfg_absent, &cfg_bf16 }) |cfg| {
+            var res = try qf.detectSafetensorsSingle(a, &h_bf16, cfg, null);
+            defer res.deinit();
+            try std.testing.expect(res.isOk());
+            const wd = res.findWeight("proj.weight") orelse return error.MissingWeight;
+            try std.testing.expectEqual(qf.manifest.ScaleDType.bf16, wd.encoding.scale_dtype);
         }
     }
 
