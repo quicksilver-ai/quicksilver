@@ -11,12 +11,24 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const devmatch = @import("devmatch");
-const yaml = @import("yaml.zig");
+const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const adapter = @import("adapter.zig");
 const semver = @import("semver.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const recipe_max_bytes: usize = 1 * 1024 * 1024;
+pub const profile_max_bytes: usize = 256 * 1024;
+pub const RECIPE_SCHEMA_VERSION: i64 = 1;
+
+pub const OVERRIDE_SECTION_KEYS = [_][]const u8{
+    "backends", "weights", "kernels", "models", "libs", "assets",
+};
+pub const OVERRIDE_DEP_KEYS = [_][]const u8{
+    "source",  "repo",   "url",  "path",     "files",   "subdir", "version",
+    "tag",     "rev",    "sha256", "build", "endpoints", "adapter", "patches",
+};
 
 /// Projects a qpk `HostProbe` onto the single `devmatch.MatchProfile` device record.
 pub fn probeToMatchProfile(probe: HostProbe) devmatch.MatchProfile {
@@ -262,45 +274,46 @@ fn appendConstUnique(a: Allocator, list: *std.ArrayListUnmanaged([]const u8), it
 
 fn parseStringListOrMapInto(
     a: Allocator,
-    v: *const yaml.Value,
+    v: *const qsyaml.Node,
     out: *std.ArrayListUnmanaged([]const u8),
 ) !void {
     switch (v.*) {
         .null_ => {},
-        .string => |s| try appendConstUnique(a, out, s),
+        .scalar => {
+            const s = v.asString(null, null) catch return error.InvalidDeviceProfile;
+            try appendConstUnique(a, out, s);
+        },
         .list => |arr| {
-            for (arr.items) |item| {
-                const s = item.asString() orelse return error.InvalidDeviceProfile;
+            for (arr.items.items) |item| {
+                const s = item.asString(null, null) catch return error.InvalidDeviceProfile;
                 try appendConstUnique(a, out, s);
             }
         },
         .map => |*m| {
             var it = m.entries.iterator();
             while (it.next()) |kv| {
-                switch (kv.value_ptr.*) {
-                    .bool_ => |b| if (b) try appendConstUnique(a, out, kv.key_ptr.*),
-                    .int => |n| if (n != 0) try appendConstUnique(a, out, kv.key_ptr.*),
-                    .string => |s| if (std.ascii.eqlIgnoreCase(s, "true") or std.mem.eql(u8, s, "1")) {
+                if (kv.value_ptr.asBool(kv.key_ptr.*, null)) |b| {
+                    if (b) try appendConstUnique(a, out, kv.key_ptr.*);
+                } else |_| if (kv.value_ptr.asInt(i64, kv.key_ptr.*, null)) |n| {
+                    if (n != 0) try appendConstUnique(a, out, kv.key_ptr.*);
+                } else |_| if (kv.value_ptr.asString(kv.key_ptr.*, null)) |s| {
+                    if (std.ascii.eqlIgnoreCase(s, "true") or std.mem.eql(u8, s, "1")) {
                         try appendConstUnique(a, out, kv.key_ptr.*);
-                    },
-                    else => {},
-                }
+                    }
+                } else |_| {}
             }
         },
-        else => return error.InvalidDeviceProfile,
     }
 }
 
-fn parseNonNegU64(v: *const yaml.Value) ?u64 {
-    switch (v.*) {
-        .int => |iv| return if (iv >= 0) @intCast(iv) else null,
-        .string => |s| {
-            const trimmed = std.mem.trim(u8, s, " \t");
-            if (trimmed.len == 0) return null;
-            return std.fmt.parseInt(u64, trimmed, 10) catch null;
-        },
-        else => return null,
-    }
+fn parseNonNegU64(v: *const qsyaml.Node) ?u64 {
+    if (v.asInt(u64, null, null)) |iv| return iv else |_| {}
+    if (v.asString(null, null)) |s| {
+        const trimmed = std.mem.trim(u8, s, " \t");
+        if (trimmed.len == 0) return null;
+        return std.fmt.parseInt(u64, trimmed, 10) catch null;
+    } else |_| {}
+    return null;
 }
 
 fn known(value: []const u8) bool {
@@ -315,7 +328,7 @@ fn observe(a: Allocator, slot: *?[]u8, raw: []const u8) !void {
     } else slot.* = try a.dupe(u8, value);
 }
 
-fn observeCount(slot: *?u64, value: *const yaml.Value) !void {
+fn observeCount(slot: *?u64, value: *const qsyaml.Node) !void {
     const n = parseNonNegU64(value) orelse return error.InvalidDeviceProfile;
     if (n > std.math.maxInt(u32)) return error.InvalidDeviceProfile;
     if (n == 0) return;
@@ -323,9 +336,9 @@ fn observeCount(slot: *?u64, value: *const yaml.Value) !void {
     slot.* = n;
 }
 
-fn ingestDeviceMap(a: Allocator, m: *const yaml.Map, out: *OwnedHostProbe, preferred: *?[]u8) !void {
-    if (m.get("schema_version")) |version| {
-        if ((version.asInt() orelse return error.InvalidDeviceProfile) != profile_schema_version)
+fn ingestDeviceMap(a: Allocator, m: *const qsyaml.Map, out: *OwnedHostProbe, preferred: *?[]u8) !void {
+    if (m.getOptionalInt(i64, "schema_version", null) catch return error.InvalidDeviceProfile) |version| {
+        if (version != profile_schema_version)
             return error.UnsupportedDeviceSchema;
     }
     // Overlay-only keys cannot appear in a device profile. A file passed with `--device` is a
@@ -337,8 +350,7 @@ fn ingestDeviceMap(a: Allocator, m: *const yaml.Map, out: *OwnedHostProbe, prefe
         if (m.get(field)) |v| try observeCount(&@field(out, field), v);
     }
     inline for (.{ "name", "os_version", "device_id", "chip", "vendor", "arch", "os", "gpu_family", "driver_version", "runtime_abi" }) |field| {
-        if (m.get(field)) |raw| {
-            const v = raw.asString() orelse return error.InvalidDeviceProfile;
+        if (m.getOptionalString(field, null) catch return error.InvalidDeviceProfile) |v| {
             const canonical = if (std.mem.eql(u8, field, "arch"))
                 normalizeArch(v)
             else if (std.mem.eql(u8, field, "os"))
@@ -350,12 +362,17 @@ fn ingestDeviceMap(a: Allocator, m: *const yaml.Map, out: *OwnedHostProbe, prefe
             try observe(a, &@field(out, field), canonical);
         }
     }
-    if (m.getString("id")) |v| try observe(a, &out.device_id, v);
-    if (m.getString("model")) |v| try observe(a, &out.chip, v);
-    if (m.getString("family")) |v| try observe(a, &out.gpu_family, v);
-    if (m.getString("device")) |v| try observe(a, &out.device, v);
+    if (m.getOptionalString("id", null) catch return error.InvalidDeviceProfile) |v| try observe(a, &out.device_id, v);
+    if (m.getOptionalString("model", null) catch return error.InvalidDeviceProfile) |v| try observe(a, &out.chip, v);
+    if (m.getOptionalString("family", null) catch return error.InvalidDeviceProfile) |v| try observe(a, &out.gpu_family, v);
+    if (m.get("device")) |dev_v| {
+        if (dev_v.* == .scalar) {
+            const v = dev_v.asString("device", null) catch return error.InvalidDeviceProfile;
+            try observe(a, &out.device, v);
+        }
+    }
     inline for (.{ "endpoint", "default_endpoint" }) |key| {
-        if (m.get(key)) |v| try observe(a, preferred, v.asString() orelse return error.InvalidDeviceProfile);
+        if (m.getOptionalString(key, null) catch return error.InvalidDeviceProfile) |v| try observe(a, preferred, v);
     }
     inline for (.{ "endpoints", "supported_endpoints" }) |key| {
         if (m.get(key)) |v| {
@@ -377,23 +394,24 @@ fn ingestDeviceMap(a: Allocator, m: *const yaml.Map, out: *OwnedHostProbe, prefe
     inline for (.{ "gpu_cores", "cores" }) |key| {
         if (m.get(key)) |v| try observeCount(&out.gpu_cores, v);
     }
-    if (m.get("unified_memory")) |v| {
-        if (!v.isNull()) {
-            const value = v.asBool() orelse return error.InvalidDeviceProfile;
-            if (out.unified_memory != null and out.unified_memory.? != value) return error.ConflictingDeviceProfile;
-            out.unified_memory = value;
-        }
+    if (m.getOptionalBool("unified_memory", null) catch return error.InvalidDeviceProfile) |value| {
+        if (out.unified_memory != null and out.unified_memory.? != value) return error.ConflictingDeviceProfile;
+        out.unified_memory = value;
     }
     // `capabilities:` is refused by `quickdevice` profile parsing; refuse it here too so both
     // tools accept and refuse the same profile YAML.
     if (m.get("capabilities") != null) return error.InvalidDeviceProfile;
     if (m.get("features")) |fv| {
-        if (fv.* != .map or fv.asMap().?.get("features") == null)
+        const skip_nested = switch (fv.*) {
+            .map => |*fm| fm.get("features") != null,
+            else => false,
+        };
+        if (!skip_nested)
             try parseStringListOrMapInto(a, fv, &out.features);
     }
     if (m.get("tags")) |v| try parseStringListOrMapInto(a, v, &out.tags);
     if (m.get("overrides")) |raw| {
-        const map = raw.asMap() orelse return error.InvalidDeviceProfile;
+        const map = raw.asMap("overrides", null) catch return error.InvalidDeviceProfile;
         var it = map.entries.iterator();
         while (it.next()) |kv| {
             const key = kv.key_ptr.*;
@@ -422,10 +440,9 @@ pub fn parseDeviceProfileYaml(
     out: *OwnedHostProbe,
     allow_endpoint_override: bool,
 ) !void {
-    var doc = yaml.parse(allocator, text) catch return error.InvalidDeviceProfile;
+    var doc = qsyaml.parse(allocator, text, .{ .max_bytes = profile_max_bytes }) catch return error.InvalidDeviceProfile;
     defer doc.deinit();
-    if (doc.root.isNull()) return error.InvalidDeviceProfile;
-    const root_map = doc.asMap() orelse return error.InvalidDeviceProfile;
+    const root_map = doc.asMap(null) catch return error.InvalidDeviceProfile;
 
     // A file describes a complete target. Never fill missing fields from the build host.
     var next: OwnedHostProbe = .{ .endpoint = try allocator.dupe(u8, if (allow_endpoint_override) "default" else out.endpoint) };
@@ -435,9 +452,11 @@ pub fn parseDeviceProfileYaml(
     try ingestDeviceMap(allocator, root_map, &next, &preferred);
     const sub_sections = [_][]const u8{ "host", "hardware", "device", "gpu", "memory" };
     for (sub_sections) |sec| {
-        if (root_map.getMap(sec)) |sm| try ingestDeviceMap(allocator, sm, &next, &preferred);
+        if (root_map.get(sec)) |sv| {
+            if (sv.* == .map) try ingestDeviceMap(allocator, &sv.map, &next, &preferred);
+        }
     }
-    const wrapped_version = if (root_map.getMap("device")) |wrapped| wrapped.get("schema_version") else null;
+    const wrapped_version = if (root_map.get("device")) |dv| (if (dv.* == .map) dv.map.get("schema_version") else null) else null;
     if (root_map.get("schema_version") != null or wrapped_version != null) {
         if (next.arch) |arch| {
             if (!std.mem.eql(u8, arch, "arm64") and !std.mem.eql(u8, arch, "x86_64")) return error.InvalidDeviceProfile;
@@ -660,13 +679,12 @@ fn setOptDup(a: Allocator, slot: *?[]u8, val: []const u8) Allocator.Error!void {
     slot.* = dup;
 }
 
-fn valueToStringAlloc(a: Allocator, v: *const yaml.Value) ![]u8 {
-    return switch (v.*) {
-        .string => |s| try a.dupe(u8, s),
-        .int => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
-        .bool_ => |b| try a.dupe(u8, if (b) "true" else "false"),
-        else => error.InvalidRecipe,
-    };
+fn valueToStringAlloc(a: Allocator, v: *const qsyaml.Node) ![]u8 {
+    if (v.* != .scalar) return error.InvalidRecipe;
+    if (v.asString(null, null)) |s| return try a.dupe(u8, s) else |_| {}
+    if (v.asInt(u64, null, null)) |n| return try std.fmt.allocPrint(a, "{d}", .{n}) else |_| {}
+    if (v.asBool(null, null)) |b| return try a.dupe(u8, if (b) "true" else "false") else |_| {}
+    return error.InvalidRecipe;
 }
 
 fn resolveRelativeToRecipe(allocator: Allocator, io: ?std.Io, recipe_path: ?[]const u8, raw_rel: []const u8) ![]u8 {
@@ -695,16 +713,17 @@ fn parseDepOverride(
     recipe_path: ?[]const u8,
     name: []const u8,
     kind: manifest.DepKind,
-    tbl: *const yaml.Map,
+    tbl: *const qsyaml.Map,
 ) !DepOverride {
     if (!manifest.isSafeName(name)) return error.InvalidName;
+    tbl.expectOnly(&OVERRIDE_DEP_KEYS, null) catch return error.InvalidRecipe;
     var ov: DepOverride = .{
         .name = try a.dupe(u8, name),
         .kind = kind,
     };
     errdefer ov.deinit(a);
 
-    if (tbl.getString("source")) |ss| {
+    if (tbl.getOptionalString("source", null) catch return error.InvalidSource) |ss| {
         if (manifest.SourceKind.fromString(ss)) |sk| {
             ov.source = sk;
         } else if (manifest.looksLikeShorthandSpec(ss)) {
@@ -724,38 +743,31 @@ fn parseDepOverride(
         }
     }
 
-    if (tbl.getString("repo")) |s| try setOptDup(a, &ov.repo, s);
-    if (tbl.getString("url")) |s| try setOptDup(a, &ov.url, s);
-    if (tbl.getString("path")) |s| try setOptDup(a, &ov.path, s);
-    if (tbl.get("files")) |v| {
-        const list = v.asList() orelse return error.InvalidRecipe;
+    if (tbl.getOptionalString("repo", null) catch return error.InvalidRecipe) |s| try setOptDup(a, &ov.repo, s);
+    if (tbl.getOptionalString("url", null) catch return error.InvalidRecipe) |s| try setOptDup(a, &ov.url, s);
+    if (tbl.getOptionalString("path", null) catch return error.InvalidRecipe) |s| try setOptDup(a, &ov.path, s);
+    if (tbl.getOptionalList("files", null) catch return error.InvalidRecipe) |list| {
         if (list.len == 0 or tbl.get("subdir") != null) return error.InvalidSubdir;
         for (list) |item| {
-            const path = item.asString() orelse return error.InvalidSubdir;
+            const path = item.asString("files", null) catch return error.InvalidSubdir;
             if (!manifest.isSafeSubdir(path)) return error.InvalidSubdir;
             const owned = try a.dupe(u8, path);
             errdefer a.free(owned);
             try ov.files.append(a, owned);
         }
     }
-    if (tbl.get("subdir")) |sv| {
-        if (!sv.isNull()) {
-            const s = sv.asString() orelse return error.InvalidSubdir;
-            if (!manifest.isSafeSubdir(s)) return error.InvalidSubdir;
-            try setOptDup(a, &ov.subdir, s);
-        }
+    if (tbl.getOptionalString("subdir", null) catch return error.InvalidSubdir) |s| {
+        if (!manifest.isSafeSubdir(s)) return error.InvalidSubdir;
+        try setOptDup(a, &ov.subdir, s);
     }
-    if (tbl.get("version")) |vv| {
-        if (!vv.isNull()) {
-            const v = vv.asString() orelse return error.InvalidVersion;
-            var pr = semver.Range.parse(a, v) catch return error.InvalidVersion;
-            pr.deinit(a);
-            try setOptDup(a, &ov.version, v);
-            if (tbl.get("rev") == null) {
-                if (ov.rev) |old_r| {
-                    a.free(old_r);
-                    ov.rev = null;
-                }
+    if (tbl.getOptionalString("version", null) catch return error.InvalidVersion) |v| {
+        var pr = semver.Range.parse(a, v) catch return error.InvalidVersion;
+        pr.deinit(a);
+        try setOptDup(a, &ov.version, v);
+        if (tbl.get("rev") == null) {
+            if (ov.rev) |old_r| {
+                a.free(old_r);
+                ov.rev = null;
             }
         }
     }
@@ -764,7 +776,7 @@ fn parseDepOverride(
         if (ov.version) |prev| a.free(prev);
         ov.version = null;
         ov.rev = tag;
-    } else if (tbl.getString("rev")) |s| {
+    } else if (tbl.getOptionalString("rev", null) catch return error.InvalidVersion) |s| {
         try setOptDup(a, &ov.rev, s);
         if (tbl.get("version") == null) {
             if (ov.version) |old_v| {
@@ -773,32 +785,29 @@ fn parseDepOverride(
             }
         }
     }
-    if (tbl.getString("sha256")) |s| try setOptDup(a, &ov.sha256, s);
-    if (tbl.getString("build")) |s| try setOptDup(a, &ov.build_cmd, s);
+    if (tbl.getOptionalString("sha256", null) catch return error.InvalidRecipe) |s| try setOptDup(a, &ov.sha256, s);
+    if (tbl.getOptionalString("build", null) catch return error.InvalidRecipe) |s| try setOptDup(a, &ov.build_cmd, s);
 
-    if (tbl.get("endpoints")) |ev| {
-        if (!ev.isNull()) {
-            const arr = ev.asList() orelse return error.InvalidEndpoint;
-            var eps: std.ArrayListUnmanaged([]u8) = .empty;
-            errdefer {
-                for (eps.items) |e| a.free(e);
-                eps.deinit(a);
-            }
-            for (arr) |item| {
-                const es = item.asString() orelse return error.InvalidEndpoint;
-                if (!manifest.isSafeEndpointName(es)) return error.InvalidEndpoint;
-                const d = try a.dupe(u8, es);
-                errdefer a.free(d);
-                try eps.append(a, d);
-            }
-            ov.endpoints = eps;
+    if (tbl.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |arr| {
+        var eps: std.ArrayListUnmanaged([]u8) = .empty;
+        errdefer {
+            for (eps.items) |e| a.free(e);
+            eps.deinit(a);
         }
+        for (arr) |item| {
+            const es = item.asString("endpoints", null) catch return error.InvalidEndpoint;
+            if (!manifest.isSafeEndpointName(es)) return error.InvalidEndpoint;
+            const d = try a.dupe(u8, es);
+            errdefer a.free(d);
+            try eps.append(a, d);
+        }
+        ov.endpoints = eps;
     }
 
     if (tbl.get("adapter")) |av| {
         switch (av.*) {
-            .null_ => {},
-            .string => |rec| {
+            .scalar => {
+                const rec = av.asString("adapter", null) catch return error.InvalidAdapter;
                 if (!manifest.isSafeRelPath(rec)) return error.InvalidAdapter;
                 try setOptDup(a, &ov.adapter_recipe, rec);
             },
@@ -809,22 +818,19 @@ fn parseDepOverride(
         }
     }
 
-    if (tbl.get("patches")) |pv| {
-        if (!pv.isNull()) {
-            const arr = pv.asList() orelse return error.InvalidPatch;
-            var raw_patches: std.ArrayListUnmanaged(manifest.PatchRef) = .empty;
-            defer {
-                for (raw_patches.items) |*p| p.deinit(a);
-                raw_patches.deinit(a);
-            }
-            try manifest.parsePatchList(a, arr, &raw_patches);
-            for (raw_patches.items) |*rp| {
-                const resolved_p = try resolveRelativeToRecipe(a, io_opt, recipe_path, rp.path);
-                errdefer a.free(resolved_p);
-                const rep_d = if (rp.replace) |r| try a.dupe(u8, r) else null;
-                errdefer if (rep_d) |r| a.free(r);
-                try ov.patches.append(a, .{ .path = resolved_p, .replace = rep_d });
-            }
+    if (tbl.getOptionalList("patches", null) catch return error.InvalidPatch) |arr| {
+        var raw_patches: std.ArrayListUnmanaged(manifest.PatchRef) = .empty;
+        defer {
+            for (raw_patches.items) |*p| p.deinit(a);
+            raw_patches.deinit(a);
+        }
+        try manifest.parsePatchList(a, arr, &raw_patches);
+        for (raw_patches.items) |*rp| {
+            const resolved_p = try resolveRelativeToRecipe(a, io_opt, recipe_path, rp.path);
+            errdefer a.free(resolved_p);
+            const rep_d = if (rp.replace) |r| try a.dupe(u8, r) else null;
+            errdefer if (rep_d) |r| a.free(r);
+            try ov.patches.append(a, .{ .path = resolved_p, .replace = rep_d });
         }
     }
 
@@ -834,7 +840,7 @@ fn parseDepOverride(
 pub const Recipe = struct {
     allocator: Allocator,
     name: []u8,
-    version: []u8,
+    version: u32 = 1,
     description: ?[]u8 = null,
     source_path: ?[]u8 = null,
     /// Optional parent recipe name in the fallback chain (`fallback: <name>`).
@@ -848,7 +854,6 @@ pub const Recipe = struct {
     pub fn deinit(self: *Recipe) void {
         const a = self.allocator;
         a.free(self.name);
-        a.free(self.version);
         if (self.description) |d| a.free(d);
         if (self.source_path) |sp| a.free(sp);
         if (self.fallback) |fb| a.free(fb);
@@ -879,13 +884,25 @@ pub const Recipe = struct {
         text: []const u8,
         source_path_opt: ?[]const u8,
     ) !Recipe {
-        var doc = try yaml.parse(allocator, text);
+        var doc = qsyaml.parse(allocator, text, .{ .max_bytes = recipe_max_bytes }) catch |err| {
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidRecipe;
+        };
         defer doc.deinit();
 
-        if (doc.root.isNull()) return error.InvalidRecipe;
-        const root_map = doc.asMap() orelse return error.InvalidRecipe;
+        const root_map = doc.asMap(null) catch return error.InvalidRecipe;
 
-        const meta_map = root_map.getMap("recipe") orelse root_map;
+        if (root_map.getOptionalInt(i64, "schema", null) catch return error.InvalidRecipe) |sv| {
+            if (sv > RECIPE_SCHEMA_VERSION) {
+                std.debug.print("qpk: recipe schema {d} requires a newer qpk; upgrade qpk\n", .{sv});
+                return error.InvalidRecipe;
+            }
+            if (sv != RECIPE_SCHEMA_VERSION) return error.InvalidRecipe;
+        }
+
+        const meta_map: *const qsyaml.Map = if (root_map.getOptionalMap("recipe", null) catch return error.InvalidRecipe) |rm|
+            rm
+        else
+            root_map;
 
         // Recipe name, `fallback:`, and target predicates are owned by `devmatch`. Target-less
         // recipes (`recipe:`/`env:` and no `target:`/`match:`) are refused with the same rule as
@@ -905,20 +922,21 @@ pub const Recipe = struct {
         };
         defer parsed.deinit(allocator);
         const resolved_name = try devmatch.resolveEntryName(allocator, &parsed, text);
-        const raw_ver = meta_map.getString("version") orelse "0.1.0";
-        const v_d = allocator.dupe(u8, raw_ver) catch |err| {
-            allocator.free(resolved_name);
-            return err;
-        };
+        errdefer allocator.free(resolved_name);
+        const parsed_ver: u32 = (meta_map.getOptionalInt(u32, "version", null) catch return error.InvalidRecipe) orelse 1;
 
         var r: Recipe = .{
             .allocator = allocator,
             .name = resolved_name,
-            .version = v_d,
+            .version = parsed_ver,
         };
-        errdefer r.deinit();
+        errdefer {
+            // `resolved_name` is already owned by `r`; avoid double-free via `r.deinit()`.
+            r.name = &.{};
+            r.deinit();
+        }
 
-        if (meta_map.getString("description")) |d| {
+        if (meta_map.getOptionalString("description", null) catch return error.InvalidRecipe) |d| {
             r.description = try allocator.dupe(u8, d);
         }
         if (source_path_opt) |sp| {
@@ -931,80 +949,73 @@ pub const Recipe = struct {
             r.fallback = try allocator.dupe(u8, fb);
         }
 
-        if (root_map.get("env")) |ev| {
-            if (!ev.isNull()) {
-                const em = ev.asMap() orelse return error.InvalidRecipe;
-                var it = em.entries.iterator();
-                while (it.next()) |kv| {
-                    if (!manifest.isSafeCIdent(kv.key_ptr.*)) return error.InvalidRecipe;
-                    const val = try valueToStringAlloc(allocator, kv.value_ptr);
-                    errdefer allocator.free(val);
-                    if (!isSafeEnvVal(val)) return error.InvalidRecipe;
-                    const k = try allocator.dupe(u8, kv.key_ptr.*);
-                    errdefer allocator.free(k);
-                    try r.env.put(allocator, k, val);
-                }
+        if (root_map.getOptionalMap("env", null) catch return error.InvalidRecipe) |em| {
+            var it = em.entries.iterator();
+            while (it.next()) |kv| {
+                if (!manifest.isSafeCIdent(kv.key_ptr.*)) return error.InvalidRecipe;
+                const val = try valueToStringAlloc(allocator, kv.value_ptr);
+                errdefer allocator.free(val);
+                if (!isSafeEnvVal(val)) return error.InvalidRecipe;
+                const k = try allocator.dupe(u8, kv.key_ptr.*);
+                errdefer allocator.free(k);
+                try r.env.put(allocator, k, val);
             }
         }
 
-        if (root_map.get("settings")) |sv| {
-            if (!sv.isNull()) {
-                const sm = sv.asMap() orelse return error.InvalidRecipe;
-                var it = sm.entries.iterator();
-                while (it.next()) |kv| {
-                    if (!manifest.isSafeName(kv.key_ptr.*)) return error.InvalidRecipe;
-                    const val = try valueToStringAlloc(allocator, kv.value_ptr);
-                    errdefer allocator.free(val);
-                    if (!isSafeEnvVal(val)) return error.InvalidRecipe;
-                    const k = try allocator.dupe(u8, kv.key_ptr.*);
-                    errdefer allocator.free(k);
-                    try r.settings.put(allocator, k, val);
-                }
+        if (root_map.getOptionalMap("settings", null) catch return error.InvalidRecipe) |sm| {
+            var it = sm.entries.iterator();
+            while (it.next()) |kv| {
+                if (!manifest.isSafeName(kv.key_ptr.*)) return error.InvalidRecipe;
+                const val = try valueToStringAlloc(allocator, kv.value_ptr);
+                errdefer allocator.free(val);
+                if (!isSafeEnvVal(val)) return error.InvalidRecipe;
+                const k = try allocator.dupe(u8, kv.key_ptr.*);
+                errdefer allocator.free(k);
+                try r.settings.put(allocator, k, val);
             }
         }
 
-        if (root_map.get("overrides")) |ov_val| {
-            if (!ov_val.isNull()) {
-                const ov_root = ov_val.asMap() orelse return error.InvalidRecipe;
-                const sections = [_]struct { key: []const u8, kind: manifest.DepKind }{
-                    .{ .key = "backends", .kind = .backend },
-                    .{ .key = "weights", .kind = .weight },
-                    .{ .key = "kernels", .kind = .kernel },
-                    .{ .key = "models", .kind = .model },
-                    .{ .key = "libs", .kind = .lib },
-                    .{ .key = "assets", .kind = .asset },
-                };
-                for (sections) |sec| {
-                    const sec_map = ov_root.getMap(sec.key) orelse continue;
-                    var eit = sec_map.entries.iterator();
-                    while (eit.next()) |ekv| {
-                        switch (ekv.value_ptr.*) {
-                            .map => |*dmap| {
-                                var dov = try parseDepOverride(allocator, io_opt, source_path_opt, ekv.key_ptr.*, sec.kind, dmap);
-                                errdefer dov.deinit(allocator);
-                                try r.overrides.append(allocator, dov);
-                            },
-                            .string => |shorthand| {
-                                var ds = try manifest.parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, sec.kind);
-                                defer ds.deinit(allocator);
-                                var dov: DepOverride = .{
-                                    .name = try allocator.dupe(u8, ds.name),
-                                    .kind = sec.kind,
-                                    .source = ds.source,
-                                };
-                                errdefer dov.deinit(allocator);
-                                if (ds.repo) |x| try setOptDup(allocator, &dov.repo, x);
-                                if (ds.url) |x| try setOptDup(allocator, &dov.url, x);
-                                if (ds.path) |x| try setOptDup(allocator, &dov.path, x);
-                                if (ds.subdir) |x| try setOptDup(allocator, &dov.subdir, x);
-                                if (ds.version) |x| try setOptDup(allocator, &dov.version, x);
-                                if (ds.rev) |x| try setOptDup(allocator, &dov.rev, x);
-                                if (ds.sha256) |x| try setOptDup(allocator, &dov.sha256, x);
-                                if (ds.build_cmd) |x| try setOptDup(allocator, &dov.build_cmd, x);
-                                try r.overrides.append(allocator, dov);
-                            },
-                            else => return error.InvalidRecipe,
-                        }
+        if (root_map.getOptionalMap("overrides", null) catch return error.InvalidRecipe) |ov_root| {
+            ov_root.expectOnly(&OVERRIDE_SECTION_KEYS, null) catch return error.InvalidRecipe;
+            const sections = [_]struct { key: []const u8, kind: manifest.DepKind }{
+                .{ .key = "backends", .kind = .backend },
+                .{ .key = "weights", .kind = .weight },
+                .{ .key = "kernels", .kind = .kernel },
+                .{ .key = "models", .kind = .model },
+                .{ .key = "libs", .kind = .lib },
+                .{ .key = "assets", .kind = .asset },
+            };
+            for (sections) |sec| {
+                const sec_map = (ov_root.getOptionalMap(sec.key, null) catch return error.InvalidRecipe) orelse continue;
+                var eit = sec_map.entries.iterator();
+                while (eit.next()) |ekv| {
+                    switch (ekv.value_ptr.*) {
+                        .map => |*dmap| {
+                            var dov = try parseDepOverride(allocator, io_opt, source_path_opt, ekv.key_ptr.*, sec.kind, dmap);
+                            errdefer dov.deinit(allocator);
+                            try r.overrides.append(allocator, dov);
+                        },
+                        .scalar => {
+                            const shorthand = ekv.value_ptr.asString(ekv.key_ptr.*, null) catch return error.InvalidRecipe;
+                            var ds = try manifest.parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, sec.kind);
+                            defer ds.deinit(allocator);
+                            var dov: DepOverride = .{
+                                .name = try allocator.dupe(u8, ds.name),
+                                .kind = sec.kind,
+                                .source = ds.source,
+                            };
+                            errdefer dov.deinit(allocator);
+                            if (ds.repo) |x| try setOptDup(allocator, &dov.repo, x);
+                            if (ds.url) |x| try setOptDup(allocator, &dov.url, x);
+                            if (ds.path) |x| try setOptDup(allocator, &dov.path, x);
+                            if (ds.subdir) |x| try setOptDup(allocator, &dov.subdir, x);
+                            if (ds.version) |x| try setOptDup(allocator, &dov.version, x);
+                            if (ds.rev) |x| try setOptDup(allocator, &dov.rev, x);
+                            if (ds.sha256) |x| try setOptDup(allocator, &dov.sha256, x);
+                            if (ds.build_cmd) |x| try setOptDup(allocator, &dov.build_cmd, x);
+                            try r.overrides.append(allocator, dov);
+                        },
+                        else => return error.InvalidRecipe,
                     }
                 }
             }
@@ -1014,7 +1025,7 @@ pub const Recipe = struct {
     }
 
     pub fn loadFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Recipe {
-        const text = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(4 * 1024 * 1024)) catch return error.RecipeNotFound;
+        const text = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(recipe_max_bytes)) catch return error.RecipeNotFound;
         defer allocator.free(text);
         return parseFromYamlWithIo(allocator, io, text, file_path);
     }

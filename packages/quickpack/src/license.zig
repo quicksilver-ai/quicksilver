@@ -19,7 +19,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const yaml = @import("yaml.zig");
+const qsyaml = @import("qsyaml");
 
 const Allocator = std.mem.Allocator;
 
@@ -72,51 +72,43 @@ pub const LicensePolicy = struct {
         return false;
     }
 
-    pub fn parseFromMap(a: Allocator, map: *const yaml.Map) !LicensePolicy {
+    pub const POLICY_KEYS = [_][]const u8{ "check", "allow", "deny", "allow_unknown", "allow_copyleft" };
+
+    pub fn parseFromMap(a: Allocator, map: *const qsyaml.Map) !LicensePolicy {
         var pol: LicensePolicy = .{};
         errdefer pol.deinit(a);
 
-        if (map.get("check")) |ck| {
-            if (!ck.isNull()) {
-                pol.check = ck.asBool() orelse return error.InvalidLicensePolicy;
-            }
+        map.expectOnly(&POLICY_KEYS, null) catch return error.InvalidLicensePolicy;
+
+        if (map.getOptionalBool("check", null) catch return error.InvalidLicensePolicy) |ck| {
+            pol.check = ck;
         }
 
-        if (map.get("allow")) |av| {
-            if (!av.isNull()) {
-                const arr = av.asList() orelse return error.InvalidLicensePolicy;
-                for (arr) |item| {
-                    const s = item.asString() orelse return error.InvalidLicensePolicy;
-                    const trimmed = std.mem.trim(u8, s, " \t");
-                    if (trimmed.len == 0) return error.InvalidLicensePolicy;
-                    const dup = try a.dupe(u8, trimmed);
-                    errdefer a.free(dup);
-                    try pol.allow.append(a, dup);
-                }
+        if (map.getOptionalList("allow", null) catch return error.InvalidLicensePolicy) |arr| {
+            for (arr) |item| {
+                const s = item.asString("allow", null) catch return error.InvalidLicensePolicy;
+                const trimmed = std.mem.trim(u8, s, " \t");
+                if (trimmed.len == 0) return error.InvalidLicensePolicy;
+                const dup = try a.dupe(u8, trimmed);
+                errdefer a.free(dup);
+                try pol.allow.append(a, dup);
             }
         }
-        if (map.get("deny")) |dv| {
-            if (!dv.isNull()) {
-                const arr = dv.asList() orelse return error.InvalidLicensePolicy;
-                for (arr) |item| {
-                    const s = item.asString() orelse return error.InvalidLicensePolicy;
-                    const trimmed = std.mem.trim(u8, s, " \t");
-                    if (trimmed.len == 0) return error.InvalidLicensePolicy;
-                    const dup = try a.dupe(u8, trimmed);
-                    errdefer a.free(dup);
-                    try pol.deny.append(a, dup);
-                }
+        if (map.getOptionalList("deny", null) catch return error.InvalidLicensePolicy) |arr| {
+            for (arr) |item| {
+                const s = item.asString("deny", null) catch return error.InvalidLicensePolicy;
+                const trimmed = std.mem.trim(u8, s, " \t");
+                if (trimmed.len == 0) return error.InvalidLicensePolicy;
+                const dup = try a.dupe(u8, trimmed);
+                errdefer a.free(dup);
+                try pol.deny.append(a, dup);
             }
         }
-        if (map.get("allow_unknown")) |uv| {
-            if (!uv.isNull()) {
-                pol.allow_unknown = uv.asBool() orelse return error.InvalidLicensePolicy;
-            }
+        if (map.getOptionalBool("allow_unknown", null) catch return error.InvalidLicensePolicy) |uv| {
+            pol.allow_unknown = uv;
         }
-        if (map.get("allow_copyleft")) |cv| {
-            if (!cv.isNull()) {
-                pol.allow_copyleft = cv.asBool() orelse return error.InvalidLicensePolicy;
-            }
+        if (map.getOptionalBool("allow_copyleft", null) catch return error.InvalidLicensePolicy) |cv| {
+            pol.allow_copyleft = cv;
         }
         return pol;
     }
@@ -144,7 +136,7 @@ pub const LicensePolicy = struct {
             try w.writeAll("  allow:\n");
             for (order) |idx| {
                 try w.writeAll("    - ");
-                try yaml.writeYamlString(w, self.allow.items[idx]);
+                try qsyaml.writeScalar(w, self.allow.items[idx]);
                 try w.writeByte('\n');
             }
         }
@@ -160,7 +152,7 @@ pub const LicensePolicy = struct {
             try w.writeAll("  deny:\n");
             for (order) |idx| {
                 try w.writeAll("    - ");
-                try yaml.writeYamlString(w, self.deny.items[idx]);
+                try qsyaml.writeScalar(w, self.deny.items[idx]);
                 try w.writeByte('\n');
             }
         }
@@ -755,18 +747,18 @@ pub fn checkPackageLicense(
         defer allocator.free(qpk_path);
         if (readRegularPrefixAlloc(allocator, qpk_path, 256 * 1024)) |qtxt| {
             defer allocator.free(qtxt);
-            if (yaml.parse(allocator, qtxt)) |doc_val| {
+            if (qsyaml.parse(allocator, qtxt, .{ .max_bytes = 256 * 1024 })) |doc_val| {
                 var doc = doc_val;
                 defer doc.deinit();
-                if (doc.asMap()) |rm| {
-                    const pkg_m = rm.getMap("package") orelse rm;
-                    if (pkg_m.getString("license")) |lic| {
+                if (doc.asMap(null)) |rm| {
+                    const pkg_m = (rm.getOptionalMap("package", null) catch null) orelse rm;
+                    if (pkg_m.getOptionalString("license", null) catch null) |lic| {
                         const trimmed = std.mem.trim(u8, lic, " \t");
                         if (trimmed.len > 0) {
                             try report.addFinding(qpk_path, trimmed, false);
                         }
                     }
-                }
+                } else |_| {}
             } else |_| {}
         }
     }

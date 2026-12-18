@@ -12,12 +12,44 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const yaml = @import("yaml.zig");
+const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const semver = @import("semver.zig");
 const license = @import("license.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const adapter_max_bytes: usize = 2 * 1024 * 1024;
+pub const ADAPTER_SCHEMA_VERSION: u32 = 1;
+
+const ADAPTER_KEYS = [_][]const u8{
+    "schema",
+    "kind",
+    "language",
+    "build",
+    "library",
+    "symbol",
+    "shutdown_symbol",
+    "include",
+    "header",
+    "shim",
+    "env",
+    "entrypoints",
+    "extra_deps",
+};
+
+const EXTRA_DEP_KEYS = [_][]const u8{
+    "kind",
+    "source",
+    "repo",
+    "url",
+    "path",
+    "subdir",
+    "version",
+    "rev",
+    "sha256",
+    "build",
+};
 
 pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
 
@@ -252,14 +284,15 @@ pub const ExtraDep = struct {
     }
 };
 
-fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const yaml.Map) !ExtraDep {
+fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.Map) !ExtraDep {
+    dmap.expectOnly(&EXTRA_DEP_KEYS, null) catch return error.InvalidAdapter;
     var kind: manifest.DepKind = .lib;
-    if (dmap.getString("kind")) |ks| {
-        kind = manifest.DepKind.fromString(ks) orelse .lib;
+    if (dmap.getOptionalString("kind", null) catch return error.InvalidAdapter) |ks| {
+        kind = manifest.DepKind.fromString(ks) orelse return error.InvalidAdapter;
     }
 
     var ed: ExtraDep = blk_ed: {
-        if (dmap.getString("source")) |ss| {
+        if (dmap.getOptionalString("source", null) catch return error.InvalidSource) |ss| {
             if (manifest.SourceKind.fromString(ss)) |sk| {
                 break :blk_ed .{
                     .name = try a.dupe(u8, dep_name),
@@ -283,51 +316,45 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const yaml.Ma
     };
     errdefer ed.deinit(a);
 
-    if (dmap.getString("repo")) |s| {
+    if (dmap.getOptionalString("repo", null) catch return error.InvalidAdapter) |s| {
         const d = try a.dupe(u8, s);
         if (ed.repo) |old| a.free(old);
         ed.repo = d;
     }
-    if (dmap.getString("url")) |s| {
+    if (dmap.getOptionalString("url", null) catch return error.InvalidAdapter) |s| {
         const d = try a.dupe(u8, s);
         if (ed.url) |old| a.free(old);
         ed.url = d;
     }
-    if (dmap.getString("path")) |s| {
+    if (dmap.getOptionalString("path", null) catch return error.InvalidAdapter) |s| {
         const d = try a.dupe(u8, s);
         if (ed.path) |old| a.free(old);
         ed.path = d;
     }
-    if (dmap.get("subdir")) |sv| {
-        if (!sv.isNull()) {
-            const s = sv.asString() orelse return error.InvalidSubdir;
-            if (!manifest.isSafeSubdir(s)) return error.InvalidSubdir;
-            const d = try a.dupe(u8, s);
-            if (ed.subdir) |old| a.free(old);
-            ed.subdir = d;
-        }
+    if (dmap.getOptionalNullableString("subdir", null) catch return error.InvalidSubdir) |s| {
+        if (!manifest.isSafeSubdir(s)) return error.InvalidSubdir;
+        const d = try a.dupe(u8, s);
+        if (ed.subdir) |old| a.free(old);
+        ed.subdir = d;
     }
-    if (dmap.get("version")) |vv| {
-        if (!vv.isNull()) {
-            const v = vv.asString() orelse return error.InvalidVersion;
-            var r = semver.Range.parse(a, v) catch return error.InvalidVersion;
-            r.deinit(a);
-            const d = try a.dupe(u8, v);
-            if (ed.version) |old| a.free(old);
-            ed.version = d;
-        }
+    if (dmap.getOptionalNullableString("version", null) catch return error.InvalidVersion) |v| {
+        var r = semver.Range.parse(a, v) catch return error.InvalidVersion;
+        r.deinit(a);
+        const d = try a.dupe(u8, v);
+        if (ed.version) |old| a.free(old);
+        ed.version = d;
     }
-    if (dmap.getString("rev")) |s| {
+    if (dmap.getOptionalString("rev", null) catch return error.InvalidAdapter) |s| {
         const d = try a.dupe(u8, s);
         if (ed.rev) |old| a.free(old);
         ed.rev = d;
     }
-    if (dmap.getString("sha256")) |s| {
+    if (dmap.getOptionalString("sha256", null) catch return error.InvalidAdapter) |s| {
         const d = try a.dupe(u8, s);
         if (ed.sha256) |old| a.free(old);
         ed.sha256 = d;
     }
-    if (dmap.getString("build")) |s| {
+    if (dmap.getOptionalString("build", null) catch return error.InvalidAdapter) |s| {
         const d = try a.dupe(u8, s);
         if (ed.build_cmd) |old| a.free(old);
         ed.build_cmd = d;
@@ -412,80 +439,61 @@ pub const AdapterOverlay = struct {
         return out;
     }
 
-    pub fn parseFromMap(a: Allocator, map: *const yaml.Map) !AdapterOverlay {
+    pub fn parseFromMap(a: Allocator, map: *const qsyaml.Map) !AdapterOverlay {
+        map.expectOnly(&ADAPTER_KEYS, null) catch return error.InvalidAdapter;
+        if (map.getOptionalInt(u32, "schema", null) catch return error.InvalidAdapter) |sv| {
+            if (sv == 0 or sv > ADAPTER_SCHEMA_VERSION) {
+                std.debug.print("qpk: unsupported adapter schema {d} (upgrade qpk)\n", .{sv});
+                return error.InvalidAdapter;
+            }
+        }
+
         var ov: AdapterOverlay = .{};
         errdefer ov.deinit(a);
 
-        if (map.get("kind")) |v| {
-            if (!v.isNull()) {
-                const s = v.asString() orelse return error.InvalidAdapter;
-                if (AdapterKind.fromString(s) == null) return error.InvalidAdapter;
-                ov.kind = try a.dupe(u8, s);
-            }
+        if (map.getOptionalNullableString("kind", null) catch return error.InvalidAdapter) |s| {
+            if (AdapterKind.fromString(s) == null) return error.InvalidAdapter;
+            ov.kind = try a.dupe(u8, s);
         }
-        if (map.get("language")) |v| {
-            if (!v.isNull()) {
-                const s = v.asString() orelse return error.InvalidAdapter;
-                if (!isSafeLanguageName(s)) return error.InvalidAdapter;
-                ov.language = try a.dupe(u8, s);
-            }
+        if (map.getOptionalNullableString("language", null) catch return error.InvalidAdapter) |s| {
+            if (!isSafeLanguageName(s)) return error.InvalidAdapter;
+            ov.language = try a.dupe(u8, s);
         }
-        if (map.get("build")) |v| {
-            if (!v.isNull()) {
-                const s = v.asString() orelse return error.InvalidAdapter;
-                ov.build = try a.dupe(u8, s);
-            }
+        if (map.getOptionalNullableString("build", null) catch return error.InvalidAdapter) |s| {
+            ov.build = try a.dupe(u8, s);
         }
-        if (map.get("library")) |v| {
-            if (!v.isNull()) {
-                const s = v.asString() orelse return error.InvalidAdapter;
-                if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
-                ov.library = try a.dupe(u8, s);
-            }
+        if (map.getOptionalNullableString("library", null) catch return error.InvalidAdapter) |s| {
+            if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
+            ov.library = try a.dupe(u8, s);
         }
-        if (map.get("symbol")) |v| {
-            if (!v.isNull()) {
-                const s = v.asString() orelse return error.InvalidAdapter;
-                if (!manifest.isSafeCIdent(s)) return error.InvalidAdapter;
-                ov.symbol = try a.dupe(u8, s);
-            }
+        if (map.getOptionalNullableString("symbol", null) catch return error.InvalidAdapter) |s| {
+            if (!manifest.isSafeCIdent(s)) return error.InvalidAdapter;
+            ov.symbol = try a.dupe(u8, s);
         }
-        if (map.get("shutdown_symbol")) |v| {
-            if (!v.isNull()) {
-                const s = v.asString() orelse return error.InvalidAdapter;
-                if (!manifest.isSafeCIdent(s)) return error.InvalidAdapter;
-                ov.shutdown_symbol = try a.dupe(u8, s);
-            }
+        if (map.getOptionalNullableString("shutdown_symbol", null) catch return error.InvalidAdapter) |s| {
+            if (!manifest.isSafeCIdent(s)) return error.InvalidAdapter;
+            ov.shutdown_symbol = try a.dupe(u8, s);
         }
-        if (map.get("include")) |v| {
-            if (!v.isNull()) {
-                const s = v.asString() orelse return error.InvalidAdapter;
-                if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
-                ov.include = try a.dupe(u8, s);
-            }
+        if (map.getOptionalNullableString("include", null) catch return error.InvalidAdapter) |s| {
+            if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
+            ov.include = try a.dupe(u8, s);
         }
-        if (map.get("header")) |v| {
-            if (!v.isNull()) {
-                const s = v.asString() orelse return error.InvalidAdapter;
-                if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
-                ov.header = try a.dupe(u8, s);
-            }
+        if (map.getOptionalNullableString("header", null) catch return error.InvalidAdapter) |s| {
+            if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
+            ov.header = try a.dupe(u8, s);
         }
-        if (map.get("shim")) |v| {
-            if (!v.isNull()) {
-                const s = v.asString() orelse return error.InvalidAdapter;
-                if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
-                ov.shim = try a.dupe(u8, s);
-            }
+        if (map.getOptionalNullableString("shim", null) catch return error.InvalidAdapter) |s| {
+            if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
+            ov.shim = try a.dupe(u8, s);
         }
         if (map.get("env")) |env_val| {
             if (!env_val.isNull()) {
-                const env_m = env_val.asMap() orelse return error.InvalidAdapter;
+                const env_m = env_val.asMap("env", null) catch return error.InvalidAdapter;
                 var env_it = env_m.entries.iterator();
                 while (env_it.next()) |kv| {
                     const k_raw = kv.key_ptr.*;
                     if (!manifest.isSafeCIdent(k_raw)) return error.InvalidAdapter;
-                    const v_raw = kv.value_ptr.asString() orelse return error.InvalidAdapter;
+                    const v_raw = kv.value_ptr.asString(k_raw, null) catch return error.InvalidAdapter;
                     if (!isSafeEnvValue(v_raw)) return error.InvalidAdapter;
                     const k_dup = try a.dupe(u8, k_raw);
                     errdefer a.free(k_dup);
@@ -497,19 +505,20 @@ pub const AdapterOverlay = struct {
         }
         if (map.get("entrypoints")) |ep_val| {
             if (!ep_val.isNull()) {
-                const ep_m = ep_val.asMap() orelse return error.InvalidEntrypoint;
+                const ep_m = ep_val.asMap("entrypoints", null) catch return error.InvalidEntrypoint;
                 try manifest.parseEntrypointsMap(a, ep_m, &ov.entrypoints);
             }
         }
         if (map.get("extra_deps")) |ed_val| {
             if (!ed_val.isNull()) {
-                const ed_map = ed_val.asMap() orelse return error.InvalidAdapter;
+                const ed_map = ed_val.asMap("extra_deps", null) catch return error.InvalidAdapter;
                 var it = ed_map.entries.iterator();
                 while (it.next()) |kv| {
                     const dep_name = kv.key_ptr.*;
                     if (!manifest.isSafeName(dep_name)) return error.InvalidName;
                     switch (kv.value_ptr.*) {
-                        .string => |shorthand| {
+                        .scalar => {
+                            const shorthand = kv.value_ptr.asString(dep_name, null) catch return error.InvalidAdapter;
                             var ds = try manifest.parseShorthandSpec(a, shorthand, dep_name, .lib);
                             defer ds.deinit(a);
                             var ed = try ExtraDep.fromDepSpec(a, &ds);
@@ -530,12 +539,20 @@ pub const AdapterOverlay = struct {
     }
 
     pub fn parseFromYaml(a: Allocator, text: []const u8) !AdapterOverlay {
-        var doc = try yaml.parse(a, text);
+        var doc = qsyaml.parse(a, text, .{ .max_bytes = adapter_max_bytes }) catch |err| {
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidAdapter;
+        };
         defer doc.deinit();
-        if (doc.root.isNull()) return error.InvalidAdapter;
-        const root_map = doc.asMap() orelse return error.InvalidAdapter;
+        const root_map = doc.asMap(null) catch return error.InvalidAdapter;
+        if (root_map.getOptionalInt(u32, "schema", null) catch return error.InvalidAdapter) |sv| {
+            if (sv == 0 or sv > ADAPTER_SCHEMA_VERSION) {
+                std.debug.print("qpk: unsupported adapter schema {d} (upgrade qpk)\n", .{sv});
+                return error.InvalidAdapter;
+            }
+        }
         if (root_map.get("adapter") != null) {
-            const nested = root_map.getMap("adapter") orelse return error.InvalidAdapter;
+            root_map.expectOnly(&.{ "schema", "adapter" }, null) catch return error.InvalidAdapter;
+            const nested = root_map.getMap("adapter", null) catch return error.InvalidAdapter;
             return parseFromMap(a, nested);
         }
         // A device recipe in the adapter slot must not silently opt into auto-build.
@@ -547,7 +564,7 @@ pub const AdapterOverlay = struct {
     pub fn loadRecipeFile(a: Allocator, io: std.Io, recipe_path: []const u8) !AdapterOverlay {
         if (!manifest.isSafeRelPath(recipe_path)) return error.InvalidAdapter;
         if (!isRegularFileNoFollow(a, recipe_path)) return error.InvalidAdapter;
-        const text = std.Io.Dir.cwd().readFileAlloc(io, recipe_path, a, .limited(2 * 1024 * 1024)) catch return error.InvalidAdapter;
+        const text = std.Io.Dir.cwd().readFileAlloc(io, recipe_path, a, .limited(adapter_max_bytes)) catch return error.InvalidAdapter;
         defer a.free(text);
         return parseFromYaml(a, text);
     }
@@ -555,47 +572,47 @@ pub const AdapterOverlay = struct {
     pub fn serializeInto(self: *const AdapterOverlay, w: *std.Io.Writer, a: Allocator, base_indent: []const u8) !void {
         if (self.kind) |s| {
             try w.print("{s}  kind: ", .{base_indent});
-            try yaml.writeYamlString(w, s);
+            try qsyaml.writeScalar(w, s);
             try w.writeByte('\n');
         }
         if (self.language) |s| {
             try w.print("{s}  language: ", .{base_indent});
-            try yaml.writeYamlString(w, s);
+            try qsyaml.writeScalar(w, s);
             try w.writeByte('\n');
         }
         if (self.build) |s| {
             try w.print("{s}  build: ", .{base_indent});
-            try yaml.writeYamlString(w, s);
+            try qsyaml.writeScalar(w, s);
             try w.writeByte('\n');
         }
         if (self.library) |s| {
             try w.print("{s}  library: ", .{base_indent});
-            try yaml.writeYamlString(w, s);
+            try qsyaml.writeScalar(w, s);
             try w.writeByte('\n');
         }
         if (self.symbol) |s| {
             try w.print("{s}  symbol: ", .{base_indent});
-            try yaml.writeYamlString(w, s);
+            try qsyaml.writeScalar(w, s);
             try w.writeByte('\n');
         }
         if (self.shutdown_symbol) |s| {
             try w.print("{s}  shutdown_symbol: ", .{base_indent});
-            try yaml.writeYamlString(w, s);
+            try qsyaml.writeScalar(w, s);
             try w.writeByte('\n');
         }
         if (self.include) |s| {
             try w.print("{s}  include: ", .{base_indent});
-            try yaml.writeYamlString(w, s);
+            try qsyaml.writeScalar(w, s);
             try w.writeByte('\n');
         }
         if (self.header) |s| {
             try w.print("{s}  header: ", .{base_indent});
-            try yaml.writeYamlString(w, s);
+            try qsyaml.writeScalar(w, s);
             try w.writeByte('\n');
         }
         if (self.shim) |s| {
             try w.print("{s}  shim: ", .{base_indent});
-            try yaml.writeYamlString(w, s);
+            try qsyaml.writeScalar(w, s);
             try w.writeByte('\n');
         }
         if (self.env.count() > 0) {
@@ -615,9 +632,9 @@ pub const AdapterOverlay = struct {
             try w.print("{s}  env:\n", .{base_indent});
             for (keys) |k| {
                 try w.print("{s}    ", .{base_indent});
-                try yaml.writeYamlString(w, k);
+                try qsyaml.writeScalar(w, k);
                 try w.writeAll(": ");
-                try yaml.writeYamlString(w, self.env.get(k).?);
+                try qsyaml.writeScalar(w, self.env.get(k).?);
                 try w.writeByte('\n');
             }
         }
@@ -641,50 +658,50 @@ pub const AdapterOverlay = struct {
             for (order) |idx| {
                 const ed = &self.extra_deps.items[idx];
                 try w.print("{s}    ", .{base_indent});
-                try yaml.writeYamlString(w, ed.name);
+                try qsyaml.writeScalar(w, ed.name);
                 try w.print(":\n{s}      kind: ", .{base_indent});
-                try yaml.writeYamlString(w, ed.kind.sectionPrefix());
+                try qsyaml.writeScalar(w, ed.kind.sectionPrefix());
                 try w.print("\n{s}      source: ", .{base_indent});
-                try yaml.writeYamlString(w, ed.source.asString());
+                try qsyaml.writeScalar(w, ed.source.asString());
                 try w.writeByte('\n');
                 if (ed.repo) |r| {
                     try w.print("{s}      repo: ", .{base_indent});
-                    try yaml.writeYamlString(w, r);
+                    try qsyaml.writeScalar(w, r);
                     try w.writeByte('\n');
                 }
                 if (ed.url) |u| {
                     try w.print("{s}      url: ", .{base_indent});
-                    try yaml.writeYamlString(w, u);
+                    try qsyaml.writeScalar(w, u);
                     try w.writeByte('\n');
                 }
                 if (ed.path) |p| {
                     try w.print("{s}      path: ", .{base_indent});
-                    try yaml.writeYamlString(w, p);
+                    try qsyaml.writeScalar(w, p);
                     try w.writeByte('\n');
                 }
                 if (ed.subdir) |sd| {
                     try w.print("{s}      subdir: ", .{base_indent});
-                    try yaml.writeYamlString(w, sd);
+                    try qsyaml.writeScalar(w, sd);
                     try w.writeByte('\n');
                 }
                 if (ed.version) |ver| {
                     try w.print("{s}      version: ", .{base_indent});
-                    try yaml.writeYamlString(w, ver);
+                    try qsyaml.writeScalar(w, ver);
                     try w.writeByte('\n');
                 }
                 if (ed.rev) |rv| {
                     try w.print("{s}      rev: ", .{base_indent});
-                    try yaml.writeYamlString(w, rv);
+                    try qsyaml.writeScalar(w, rv);
                     try w.writeByte('\n');
                 }
                 if (ed.sha256) |sh| {
                     try w.print("{s}      sha256: ", .{base_indent});
-                    try yaml.writeYamlString(w, sh);
+                    try qsyaml.writeScalar(w, sh);
                     try w.writeByte('\n');
                 }
                 if (ed.build_cmd) |bc| {
                     try w.print("{s}      build: ", .{base_indent});
-                    try yaml.writeYamlString(w, bc);
+                    try qsyaml.writeScalar(w, bc);
                     try w.writeByte('\n');
                 }
             }

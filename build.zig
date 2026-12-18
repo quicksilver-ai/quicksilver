@@ -222,6 +222,12 @@ pub fn build(b: *std.Build) void {
     });
     // Pure-Zig (std-only, zero libc/Metal) unified device matcher module shared across
     // quickdevice, quickpack, and core runtime registries.
+    const qsyaml_mod = b.addModule("qsyaml", .{
+        .root_source_file = b.path("packages/qsyaml/src/qsyaml.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const devmatch_mod = b.addModule("devmatch", .{
         .root_source_file = b.path("packages/quickdevice/src/devmatch.zig"),
         .target = target,
@@ -389,12 +395,53 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_quant.step);
     b.step("quickquant-test", "Run QuickQuant headless tests").dependOn(&run_quant.step);
 
+    const qsyaml_unit_tests = b.addTest(.{
+        .name = "qsyaml-unit-test",
+        .root_module = qsyaml_mod,
+    });
+    const qsyaml_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsyaml/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "qsyaml", .module = qsyaml_mod }},
+    });
+    const qsyaml_suite_tests = b.addTest(.{
+        .name = "qsyaml-test",
+        .root_module = qsyaml_test_mod,
+    });
+    const run_qsyaml_unit = b.addRunArtifact(qsyaml_unit_tests);
+    const run_qsyaml_suite = b.addRunArtifact(qsyaml_suite_tests);
+    const qsyaml_test_step = b.step("qsyaml-test", "Run qsyaml strict-subset unit, fixture, round-trip, and fuzz tests");
+    qsyaml_test_step.dependOn(&run_qsyaml_unit.step);
+    qsyaml_test_step.dependOn(&run_qsyaml_suite.step);
+    test_step.dependOn(qsyaml_test_step);
+
+    const qsyaml_oracle_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsyaml/src/oracle_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "qsyaml", .module = qsyaml_mod }},
+    });
+    const qsyaml_oracle_exe = b.addExecutable(.{
+        .name = "qsyaml-oracle",
+        .root_module = qsyaml_oracle_mod,
+    });
+    const run_qsyaml_oracle = b.addRunArtifact(qsyaml_oracle_exe);
+    run_qsyaml_oracle.addFileArg(b.path("packages/qsyaml/oracle.rb"));
+    run_qsyaml_oracle.addDirectoryArg(b.path("."));
+    const qsyaml_oracle_step = b.step("qsyaml-oracle", "Run 10k-case Ruby Psych event and ScalarScanner oracle against qsyaml");
+    qsyaml_oracle_step.dependOn(&run_qsyaml_oracle.step);
+    test_step.dependOn(qsyaml_oracle_step);
+
     const qpk_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickpack/src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "devmatch", .module = devmatch_mod }},
+        .imports = &.{
+            .{ .name = "devmatch", .module = devmatch_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+        },
     });
     const qpk_tests = b.addTest(.{
         .name = "quickpack-test",
@@ -738,7 +785,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "devmatch", .module = devmatch_mod }},
+        .imports = &.{
+            .{ .name = "devmatch", .module = devmatch_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+        },
     });
     qpk_mod.addAnonymousImport("quickpack_skill", .{
         .root_source_file = b.path("packages/quickpack/skills/quickpack/SKILL.md"),

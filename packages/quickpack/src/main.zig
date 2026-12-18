@@ -3,7 +3,7 @@
 //! and Quicksilver toolchain updates).
 
 const std = @import("std");
-const yaml = @import("yaml.zig");
+const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runner = @import("runner.zig");
@@ -880,23 +880,23 @@ fn cmdResolve(
     errdefer aw.deinit();
     const w = &aw.writer;
     try w.writeAll("endpoint: ");
-    try yaml.writeYamlString(w, active_endpoint);
+    try qsyaml.writeScalar(w, active_endpoint);
     try w.writeAll("\nlibrary: ");
-    try yaml.writeYamlString(w, resolved.library);
+    try qsyaml.writeScalar(w, resolved.library);
     try w.writeByte('\n');
     if (resolved.symbol) |sym| {
         try w.writeAll("symbol: ");
-        try yaml.writeYamlString(w, sym);
+        try qsyaml.writeScalar(w, sym);
         try w.writeByte('\n');
     }
     if (resolved.shutdown_symbol) |sh| {
         try w.writeAll("shutdown_symbol: ");
-        try yaml.writeYamlString(w, sh);
+        try qsyaml.writeScalar(w, sh);
         try w.writeByte('\n');
     }
     if (resolved.build) |bc| {
         try w.writeAll("build: ");
-        try yaml.writeYamlString(w, bc);
+        try qsyaml.writeScalar(w, bc);
         try w.writeByte('\n');
     }
     const out = try aw.toOwnedSlice();
@@ -1112,7 +1112,7 @@ fn cmdRecipe(
     const match_res = recipe.matchTargetSpec(&r.target, probe.asProbe());
     if (match_res.mismatch_predicate) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
 
-    std.debug.print("Recipe: {s}@{s} ({s})\n", .{ r.name, r.version, recipe_path });
+    std.debug.print("Recipe: {s}@{d} ({s})\n", .{ r.name, r.version, recipe_path });
     if (r.description) |desc| std.debug.print("Description: {s}\n", .{desc});
     if (r.fallback) |fb| std.debug.print("Fallback: {s}\n", .{fb});
 

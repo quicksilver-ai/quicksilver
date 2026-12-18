@@ -3,7 +3,7 @@
 //! round-trips, glob matching, and paranoid supply-chain scanning.
 
 const std = @import("std");
-const yaml = @import("yaml.zig");
+const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const scanner = @import("scanner.zig");
@@ -2538,7 +2538,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     const m5u_yaml =
         \\recipe:
         \\  name: m5-ultra-512gb
-        \\  version: 0.1.0
+        \\  version: 1
         \\  description: "M5 Ultra 80-core NAX overrides"
         \\
         \\target:
@@ -2624,7 +2624,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     const cap_recipe_yaml =
         \\recipe:
         \\  name: m5u-nax-cap
-        \\  version: 0.2.0
+        \\  version: 2
         \\target:
         \\  device_id: apple-m5-ultra-80c-512gb
         \\  chip: "Apple M5 Ultra"
@@ -2745,7 +2745,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     const fp8_recipe_yaml =
         \\recipe:
         \\  name: fp8-only
-        \\  version: 0.1.0
+        \\  version: 1
         \\target:
         \\  required_features: [nax_int8, fp8]
         \\
@@ -2798,7 +2798,7 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
     const nax_recipe_yaml =
         \\recipe:
         \\  name: m3-nax
-        \\  version: 0.1.0
+        \\  version: 1
         \\target:
         \\  required_features: [nax]
         \\
@@ -2845,7 +2845,7 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
     const r1_yaml =
         \\recipe:
         \\  name: m5u-base
-        \\  version: 0.1.0
+        \\  version: 1
         \\target:
         \\  endpoint: metal
         \\env:
@@ -2864,7 +2864,7 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
     const r2_yaml =
         \\recipe:
         \\  name: m5u-tuned
-        \\  version: 0.2.0
+        \\  version: 2
         \\target:
         \\  fallback: m5u-base
         \\  endpoint: metal
@@ -2886,7 +2886,7 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
     const r_skip_yaml =
         \\recipe:
         \\  name: rdna4-only
-        \\  version: 0.1.0
+        \\  version: 1
         \\target:
         \\  endpoint: rdna4
         \\  gpu_family: gfx1201
@@ -2901,7 +2901,7 @@ test "quickpack.recipe: ordered overrides mutate in-memory manifest without touc
     const r_skip2_yaml =
         \\recipe:
         \\  name: a-cuda-only
-        \\  version: 0.1.0
+        \\  version: 1
         \\target:
         \\  endpoint: cuda
         \\  vendor: nvidia
@@ -3053,7 +3053,7 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
         .data =
             \\recipe:
             \\  name: m5-ultra-512gb
-            \\  version: 0.1.0
+            \\  version: 1
             \\target:
             \\  endpoint: metal
             \\overrides:
@@ -3825,16 +3825,18 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
             \\  kind: overlay
             \\  language: c
             \\  extra_deps:
-            \\    libs:
-            \\      helper:
-            \\        source: github
-            \\        repo: fixture/helper
-            \\        rev: main
+            \\    helper:
+            \\      kind: lib
+            \\      source: github
+            \\      repo: fixture/helper
+            \\      rev: main
             \\
         );
         defer ov.deinit(alloc);
         var extra_dep = try ov.extra_deps.items[0].toDepSpec(alloc);
         defer extra_dep.deinit(alloc);
+        try std.testing.expectEqualStrings("helper", extra_dep.name);
+        try std.testing.expectEqualStrings("main", extra_dep.rev.?);
         try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(&extra_dep));
     }
 
@@ -4477,8 +4479,222 @@ fn envHasLine(text: []const u8, want: []const u8) bool {
     return false;
 }
 
+test "qsyaml: strict manifest, adapter, and recipe decoding (D3, D7, M01/M05/M06/M07/M11/M13/R17)" {
+    const alloc = std.testing.allocator;
+
+    // Empty / blank / comment-only manifests are refused (no silent default).
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, ""));
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "   \n# comment only\n"));
+
+    // M01: document end marker refused.
+    try std.testing.expectError(error.MultipleDocuments, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\n...\n"));
+
+    // M05: unquoted numeric version refused (not silently defaulted to 0.1.0).
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\n  version: 1\n"));
+
+    // M06: duplicate key refused.
+    try std.testing.expectError(error.DuplicateKey, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: a\n  name: b\n"));
+
+    // M07: tab indentation refused.
+    try std.testing.expectError(error.TabForbidden, manifest.Manifest.parseFromYaml(alloc, "package:\n\tname: demo\n"));
+
+    // M11 (rev 2.2): block scalar `|` in description is parsed as string.
+    {
+        var m = try manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\n  description: |\n    line one\n    line two\n");
+        defer m.deinit();
+        try std.testing.expectEqualStrings("line one\nline two\n", m.description.?);
+    }
+
+    // M13: unquoted integer name refused (not silently defaulted to quicksilver-app).
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: 123\n"));
+
+    // D3: unknown keys refused in manifest root, package, toolchain, licenses, dep, adapter, and recipe overrides.
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\nfuture_field: true\n"));
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\n  unknown_pkg_key: x\n"));
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\ntoolchain:\n  unknown_tc: x\n"));
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\nlicenses:\n  unknown_pol: true\n"));
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\nlibs:\n  a:\n    source: path\n    path: ./a\n    unknown_dep: 1\n"));
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\nscripts:\n  build: 123\n"));
+    try std.testing.expectError(error.InvalidAdapter, adapter.AdapterOverlay.parseFromYaml(alloc, "kind: cmake\nunknown_adapter_key: true\n"));
+
+    // D3 version gates (> supported refused across manifest, lock, adapter, recipe).
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "schema: 2\npackage:\n  name: demo\n"));
+    try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, "version: 3\nresolution: null\npackages: {}\n"));
+    try std.testing.expectError(error.InvalidAdapter, adapter.AdapterOverlay.parseFromYaml(alloc, "schema: 2\nkind: cmake\n"));
+    try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc, "schema: 2\nrecipe:\n  name: r\ntarget:\n  vendor: apple\n", null));
+
+    // D7 / R17: recipe version is an integer; shipped `version: 1` and `version: 2` decode as 1/2, not 0.1.0.
+    {
+        var r1 = try recipe.Recipe.parseFromYaml(alloc, "schema: 1\nrecipe:\n  name: r1\n  version: 1\ntarget:\n  vendor: apple\n", null);
+        defer r1.deinit();
+        try std.testing.expectEqual(@as(u32, 1), r1.version);
+
+        var r2 = try recipe.Recipe.parseFromYaml(alloc, "recipe:\n  name: r2\n  version: 2\ntarget:\n  vendor: apple\n", null);
+        defer r2.deinit();
+        try std.testing.expectEqual(@as(u32, 2), r2.version);
+
+        try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc, "recipe:\n  name: bad\n  version: 0.1.0\ntarget:\n  vendor: apple\n", null));
+        try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc, "recipe:\n  name: bad\n  version: \"1\"\ntarget:\n  vendor: apple\n", null));
+    }
+}
+
+test "qsyaml: lockfile golden key parity (v1 & v2) and N1 null/absent/value contract" {
+    const alloc = std.testing.allocator;
+    const h1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    const h2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    const h3 = "3333333333333333333333333333333333333333333333333333333333333333";
+    const h4 = "4444444444444444444444444444444444444444444444444444444444444444";
+    const h5 = "5555555555555555555555555555555555555555555555555555555555555555";
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    lf.resolution = h1.*;
+
+    var entry: manifest.LockEntry = .{
+        .name = try alloc.dupe(u8, "fullpkg"),
+        .kind = .kernel,
+        .source = .github,
+        .resolved = try alloc.dupe(u8, "github:org/repo"),
+        .subdir = try alloc.dupe(u8, "sub/dir"),
+        .version = try alloc.dupe(u8, "1.2.3"),
+        .commit = try alloc.dupe(u8, commit),
+        .adapter = try alloc.dupe(u8, "cmake"),
+        .license = try alloc.dupe(u8, "Apache-2.0"),
+        .recipe = try alloc.dupe(u8, "m5-ultra-512"),
+        .limits = .{ .entries = 100, .bytes = 1024 * 1024 },
+        .install_path = try alloc.dupe(u8, ".quickpack/kernels/fullpkg"),
+        .sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h2),
+        .source_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h3),
+        .identity_sha256 = h4.*,
+        .request_sha256 = h5.*,
+        .git_ref = try alloc.dupe(u8, "refs/tags/v1.2.3"),
+        .prepared_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h2),
+        .transitive = true,
+    };
+    try entry.patches.append(alloc, .{
+        .path = try alloc.dupe(u8, "patches/fix.patch"),
+        .sha256 = try alloc.dupe(u8, h4),
+    });
+    try entry.addRequester(alloc, "rootpkg");
+    try lf.upsert(entry);
+
+    // Serialize v2 lock and verify emitted key sets == accepted decoder key sets.
+    const v2_bytes = try lf.serialize(alloc);
+    defer alloc.free(v2_bytes);
+
+    var doc = try qsyaml.parse(alloc, v2_bytes, .{ .max_bytes = manifest.lock_max_bytes });
+    defer doc.deinit();
+    const root_map = try doc.asMap(null);
+    try root_map.expectOnly(&manifest.LOCK_V2_ROOT_KEYS, null);
+    try std.testing.expectEqual(manifest.LOCK_V2_ROOT_KEYS.len, root_map.entries.count());
+
+    const pkgs_map = try root_map.getMap("packages", null);
+    const ent_map = try pkgs_map.getMap("fullpkg", null);
+    try ent_map.expectOnly(&manifest.LOCK_ENTRY_KEYS, null);
+    try std.testing.expectEqual(manifest.LOCK_ENTRY_KEYS.len, ent_map.entries.count());
+
+    const patches_list = try ent_map.getList("patches", null);
+    try std.testing.expectEqual(@as(usize, 1), patches_list.len);
+    const patch_map = try patches_list[0].asMap("patches", null);
+    try patch_map.expectOnly(&manifest.LOCK_PATCH_KEYS, null);
+    try std.testing.expectEqual(manifest.LOCK_PATCH_KEYS.len, patch_map.entries.count());
+
+    // Round-trip through Lockfile.parseFromYaml must be byte-identical.
+    var parsed_v2 = try manifest.Lockfile.parseFromYaml(alloc, v2_bytes);
+    defer parsed_v2.deinit();
+    const re_v2 = try parsed_v2.serialize(alloc);
+    defer alloc.free(re_v2);
+    try std.testing.expectEqualStrings(v2_bytes, re_v2);
+
+    // v1 lock golden check: exact v1 root key set accepted, extra root/entry keys refused.
+    const v1_text = "version: 1\npackages:\n  a:\n    kind: libs\n    source: path\n    resolved: path:a\n    install_path: .quickpack/libs/a\n    sha256: \"sha256-tree-v2:" ++ h2 ++ "\"\n";
+    var v1_doc = try qsyaml.parse(alloc, v1_text, .{ .max_bytes = manifest.lock_max_bytes });
+    defer v1_doc.deinit();
+    const v1_root = try v1_doc.asMap(null);
+    try v1_root.expectOnly(&manifest.LOCK_V1_ROOT_KEYS, null);
+    var parsed_v1 = try manifest.Lockfile.parseFromYaml(alloc, v1_text);
+    defer parsed_v1.deinit();
+    try std.testing.expect(parsed_v1.legacy_v1);
+
+    // N1 null/absent/unknown-key refusals.
+    const bad_locks = [_][]const u8{
+        "version: 2\npackages: {}\n",
+        "version: 2\nresolution: null\npackages: {}\nextra: 1\n",
+        "version: 1\nresolution: null\npackages: {}\n",
+        v1_text ++ "    unknown_entry_key: foo\n",
+        v1_text ++ "    source_sha256: null\n",
+        v1_text ++ "    prepared_sha256: null\n",
+        v1_text ++ "    identity_sha256: null\n",
+        v1_text ++ "    request_sha256: null\n",
+        v1_text ++ "    commit: null\n",
+        v1_text ++ "    patches:\n      - path: p.patch\n        sha256: " ++ h4 ++ "\n        extra: 1\n",
+    };
+    for (bad_locks) |bad| {
+        try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, bad));
+    }
+    try std.testing.expectError(error.InvalidSubdir, manifest.Lockfile.parseFromYaml(alloc, v1_text ++ "    subdir: null\n"));
+}
+
+test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const shipped_manifests = [_][]const u8{
+        "quickpack.yaml",
+        "packages/quickpack/quickpack.yaml",
+        "packages/quickdevice/quickpack.yaml",
+        "packages/quickproof/quickpack.yaml",
+        "packages/quickengine/quickpack.yaml",
+        "packages/quickbatch/quickpack.yaml",
+        "packages/quickquant/quickpack.yaml",
+        "packages/quickstream/quickpack.yaml",
+        "packages/groups/common/quickpack.yaml",
+        "packages/backends/quickcuda/quickpack.yaml",
+        "packages/backends/quickhip/quickpack.yaml",
+        "packages/backends/quickrdna4/quickpack.yaml",
+        "recipes/adapters/pinned-example.yaml",
+    };
+    for (shipped_manifests) |p| {
+        const txt = try std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(manifest.manifest_max_bytes));
+        defer alloc.free(txt);
+        var m = try manifest.Manifest.parseFromYaml(alloc, txt);
+        defer m.deinit();
+        try std.testing.expect(m.name.len > 0);
+    }
+
+    const shipped_recipes = [_][]const u8{
+        "recipes/m5-ultra-512.yaml",
+        "recipes/rdna4-gfx1200.yaml",
+        "recipes/rdna4-gfx1201.yaml",
+        "recipes/rtx-3090.yaml",
+    };
+    for (shipped_recipes) |p| {
+        const txt = try std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(recipe.recipe_max_bytes));
+        defer alloc.free(txt);
+        var r = try recipe.Recipe.parseFromYaml(alloc, txt, p);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(u32, 1), r.version);
+    }
+
+    {
+        const txt = try std.Io.Dir.cwd().readFileAlloc(io, "recipes/adapters/mlx-serve-primitives.yaml", alloc, .limited(adapter.adapter_max_bytes));
+        defer alloc.free(txt);
+        var ov = try adapter.AdapterOverlay.parseFromYaml(alloc, txt);
+        defer ov.deinit(alloc);
+        try std.testing.expectEqualStrings("raw_asset", ov.kind.?);
+    }
+
+    {
+        const txt = try std.Io.Dir.cwd().readFileAlloc(io, "packages/quickproof/quickpack.lock", alloc, .limited(manifest.lock_max_bytes));
+        defer alloc.free(txt);
+        var lf = try manifest.Lockfile.parseFromYaml(alloc, txt);
+        defer lf.deinit();
+        try std.testing.expect(lf.entries.items.len >= 3);
+    }
+}
+
 test {
-    std.testing.refAllDecls(yaml);
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
     std.testing.refAllDecls(adapter);

@@ -3,12 +3,48 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const yaml = @import("yaml.zig");
+const qsyaml = @import("qsyaml");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const manifest_max_bytes: usize = 4 * 1024 * 1024;
+pub const lock_max_bytes: usize = 4 * 1024 * 1024;
+pub const MANIFEST_SCHEMA_VERSION: i64 = 1;
+pub const LOCK_MAX_VERSION: i64 = 2;
+
+pub const MANIFEST_ROOT_KEYS = [_][]const u8{
+    "schema",         "package",      "name",         "version",  "description",
+    "license",        "licenses",     "license_policy", "toolchain", "endpoints",
+    "entrypoints",    "scripts",      "backends",     "weights",  "kernels",
+    "models",         "libs",         "assets",       "dependencies",
+};
+pub const PACKAGE_KEYS = [_][]const u8{
+    "name", "version", "description", "license", "kind", "header", "language", "cli",
+};
+pub const TOOLCHAIN_KEYS = [_][]const u8{ "quicksilver", "repo", "sha256" };
+pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
+pub const DEP_KEYS = [_][]const u8{
+    "kind",       "source",      "repo",        "url",                "path",
+    "subdir",     "version",     "tag",         "rev",                "sha256",
+    "build",      "limits",      "endpoints",   "adapter",            "patches",
+    "files",      "entrypoints", "endpoint_overrides",
+};
+pub const PATCH_MAP_KEYS = [_][]const u8{ "path", "src", "replace" };
+pub const LIMITS_KEYS = [_][]const u8{ "entries", "bytes" };
+
+pub const LOCK_V1_ROOT_KEYS = [_][]const u8{ "version", "packages" };
+pub const LOCK_V2_ROOT_KEYS = [_][]const u8{ "version", "resolution", "packages" };
+pub const LOCK_ENTRY_KEYS = [_][]const u8{
+    "kind",          "source",        "resolved",        "subdir",
+    "version",       "identity_sha256", "request_sha256", "git_ref",
+    "commit",        "adapter",       "license",         "recipe",
+    "patches",       "limits",        "install_path",    "sha256",
+    "source_sha256", "prepared_sha256", "transitive",    "required_by",
+};
+pub const LOCK_PATCH_KEYS = [_][]const u8{ "path", "sha256" };
 
 pub const MANIFEST_FILE = "quickpack.yaml";
 pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
@@ -196,10 +232,9 @@ fn decodeFilePath(a: Allocator, path: []const u8) ![]u8 {
 }
 
 /// Exact tags always use the tags namespace, even if a branch shares the name.
-pub fn exactTag(a: Allocator, fields: *const yaml.Map) !?[]u8 {
-    const value = fields.get("tag") orelse return null;
+pub fn exactTag(a: Allocator, fields: *const qsyaml.Map) !?[]u8 {
+    const tag = (fields.getOptionalString("tag", null) catch return error.InvalidVersion) orelse return null;
     if (fields.get("rev") != null or fields.get("version") != null) return error.ConflictingRevision;
-    const tag = value.asString() orelse return error.InvalidVersion;
     if (!isSafeSubdir(tag) or std.mem.indexOf(u8, tag, "..") != null or
         std.mem.indexOfAny(u8, tag, " ~^?*[") != null) return error.InvalidVersion;
     return try std.fmt.allocPrint(a, "refs/tags/{s}", .{tag});
@@ -352,40 +387,30 @@ pub fn detectActiveEndpointAlloc(
     return allocator.dupe(u8, defaultHostEndpoint());
 }
 
-pub fn parseEntrypointsMap(a: Allocator, src_map: *const yaml.Map, dst: *EntrypointMap) !void {
+pub fn parseEntrypointsMap(a: Allocator, src_map: *const qsyaml.Map, dst: *EntrypointMap) !void {
     var it = src_map.entries.iterator();
     while (it.next()) |kv| {
         const ep_name = kv.key_ptr.*;
         if (!isSafeEndpointName(ep_name)) return error.InvalidEndpoint;
         if (dst.contains(ep_name)) return error.DuplicateEndpoint;
-        const ep_tbl = kv.value_ptr.asMap() orelse return error.InvalidEntrypoint;
+        const ep_tbl = kv.value_ptr.asMap(ep_name, null) catch return error.InvalidEntrypoint;
+        ep_tbl.expectOnly(&ENTRYPOINT_KEYS, null) catch return error.InvalidEntrypoint;
 
-        const lib_raw = ep_tbl.getString("library") orelse return error.InvalidEntrypoint;
+        const lib_raw = ep_tbl.getString("library", null) catch return error.InvalidEntrypoint;
         if (!isSafeRelPath(lib_raw)) return error.InvalidEntrypoint;
 
-        var sym_opt: ?[]const u8 = null;
-        if (ep_tbl.get("symbol")) |s_val| {
-            if (!s_val.isNull()) {
-                const s = s_val.asString() orelse return error.InvalidEntrypoint;
-                if (!isSafeCIdent(s)) return error.InvalidEntrypoint;
-                sym_opt = s;
-            }
+        const sym_opt = ep_tbl.getOptionalString("symbol", null) catch return error.InvalidEntrypoint;
+        if (sym_opt) |s| {
+            if (!isSafeCIdent(s)) return error.InvalidEntrypoint;
         }
 
-        var shut_opt: ?[]const u8 = null;
-        if (ep_tbl.get("shutdown_symbol")) |sh_val| {
-            if (!sh_val.isNull()) {
-                const sh = sh_val.asString() orelse return error.InvalidEntrypoint;
-                if (!isSafeCIdent(sh)) return error.InvalidEntrypoint;
-                shut_opt = sh;
-            }
+        const shut_opt = ep_tbl.getOptionalString("shutdown_symbol", null) catch return error.InvalidEntrypoint;
+        if (shut_opt) |sh| {
+            if (!isSafeCIdent(sh)) return error.InvalidEntrypoint;
         }
-        var build_opt: ?[]const u8 = null;
-        if (ep_tbl.get("build")) |b_val| {
-            if (!b_val.isNull()) {
-                build_opt = b_val.asString() orelse return error.InvalidEntrypoint;
-            }
-        }
+        const build_opt = ep_tbl.getOptionalString("build", null) catch return error.InvalidEntrypoint;
+        _ = ep_tbl.getOptionalString("target", null) catch return error.InvalidEntrypoint;
+        _ = ep_tbl.getOptionalString("arch", null) catch return error.InvalidEntrypoint;
 
         const ep_key = try a.dupe(u8, ep_name);
         errdefer a.free(ep_key);
@@ -434,24 +459,24 @@ pub fn writeSortedEntrypoints(
         const spec = map.get(ep_name).?;
         try w.writeAll(base_indent);
         try w.writeAll("  ");
-        try yaml.writeYamlString(w, ep_name);
+        try qsyaml.writeScalar(w, ep_name);
         try w.writeAll(":\n");
         try w.print("{s}    library: ", .{base_indent});
-        try yaml.writeYamlString(w, spec.library);
+        try qsyaml.writeScalar(w, spec.library);
         try w.writeByte('\n');
         if (spec.symbol) |sym| {
             try w.print("{s}    symbol: ", .{base_indent});
-            try yaml.writeYamlString(w, sym);
+            try qsyaml.writeScalar(w, sym);
             try w.writeByte('\n');
         }
         if (spec.shutdown_symbol) |sh| {
             try w.print("{s}    shutdown_symbol: ", .{base_indent});
-            try yaml.writeYamlString(w, sh);
+            try qsyaml.writeScalar(w, sh);
             try w.writeByte('\n');
         }
         if (spec.build) |bc| {
             try w.print("{s}    build: ", .{base_indent});
-            try yaml.writeYamlString(w, bc);
+            try qsyaml.writeScalar(w, bc);
             try w.writeByte('\n');
         }
     }
@@ -463,7 +488,7 @@ fn writeStringList(w: *std.Io.Writer, allocator: Allocator, items: []const []u8,
     if (!sort_lists) {
         for (items) |item| {
             try w.writeAll("      - ");
-            try yaml.writeYamlString(w, item);
+            try qsyaml.writeScalar(w, item);
             try w.writeByte('\n');
         }
         return;
@@ -478,7 +503,7 @@ fn writeStringList(w: *std.Io.Writer, allocator: Allocator, items: []const []u8,
     }.lessThan);
     for (order) |idx| {
         try w.writeAll("      - ");
-        try yaml.writeYamlString(w, items[idx]);
+        try qsyaml.writeScalar(w, items[idx]);
         try w.writeByte('\n');
     }
 }
@@ -514,25 +539,26 @@ pub const LockedPatch = struct {
     }
 };
 
-pub fn parsePatchList(a: Allocator, list: []const yaml.Value, dst: *std.ArrayListUnmanaged(PatchRef)) !void {
+pub fn parsePatchList(a: Allocator, list: []const qsyaml.Node, dst: *std.ArrayListUnmanaged(PatchRef)) !void {
     for (list) |item| {
         switch (item) {
-            .string => |p_str| {
+            .scalar => {
+                const p_str = item.asString("patches", null) catch return error.InvalidPatch;
                 if (!isSafeRelPath(p_str)) return error.InvalidPatch;
                 const p_d = try a.dupe(u8, p_str);
                 errdefer a.free(p_d);
                 try dst.append(a, .{ .path = p_d, .replace = null });
             },
             .map => |*pmap| {
-                const p_str = pmap.getString("path") orelse pmap.getString("src") orelse return error.InvalidPatch;
+                pmap.expectOnly(&PATCH_MAP_KEYS, null) catch return error.InvalidPatch;
+                const p_opt = pmap.getOptionalString("path", null) catch return error.InvalidPatch;
+                const s_opt = pmap.getOptionalString("src", null) catch return error.InvalidPatch;
+                if (p_opt != null and s_opt != null) return error.InvalidPatch;
+                const p_str = p_opt orelse s_opt orelse return error.InvalidPatch;
                 if (!isSafeRelPath(p_str)) return error.InvalidPatch;
-                var rep_opt: ?[]const u8 = null;
-                if (pmap.get("replace")) |rv| {
-                    if (!rv.isNull()) {
-                        const rs = rv.asString() orelse return error.InvalidPatch;
-                        if (!isSafeRelPath(rs)) return error.InvalidPatch;
-                        rep_opt = rs;
-                    }
+                const rep_opt = pmap.getOptionalString("replace", null) catch return error.InvalidPatch;
+                if (rep_opt) |rs| {
+                    if (!isSafeRelPath(rs)) return error.InvalidPatch;
                 }
                 const p_d = try a.dupe(u8, p_str);
                 errdefer a.free(p_d);
@@ -552,20 +578,16 @@ pub const DepLimits = struct {
     bytes: ?u64 = null,
 };
 
-fn parseDepLimitsFromMap(m: *const yaml.Map) error{InvalidLimits}!DepLimits {
+fn parseDepLimitsFromMap(m: *const qsyaml.Map) error{InvalidLimits}!DepLimits {
+    m.expectOnly(&LIMITS_KEYS, null) catch return error.InvalidLimits;
     var limits: DepLimits = .{};
-    var it = m.entries.iterator();
-    while (it.next()) |kv| {
-        const key = kv.key_ptr.*;
-        if (std.mem.eql(u8, key, "entries")) {
-            const n = kv.value_ptr.asInt() orelse return error.InvalidLimits;
-            if (n <= 0) return error.InvalidLimits;
-            limits.entries = @as(u64, @intCast(n));
-        } else if (std.mem.eql(u8, key, "bytes")) {
-            const n = kv.value_ptr.asInt() orelse return error.InvalidLimits;
-            if (n <= 0) return error.InvalidLimits;
-            limits.bytes = @as(u64, @intCast(n));
-        } else return error.InvalidLimits;
+    if (m.getOptionalInt(u64, "entries", null) catch return error.InvalidLimits) |n| {
+        if (n == 0) return error.InvalidLimits;
+        limits.entries = n;
+    }
+    if (m.getOptionalInt(u64, "bytes", null) catch return error.InvalidLimits) |n| {
+        if (n == 0) return error.InvalidLimits;
+        limits.bytes = n;
     }
     if (limits.entries == null and limits.bytes == null) return error.InvalidLimits;
     return limits;
@@ -737,7 +759,9 @@ pub const Manifest = struct {
     }
 
     pub fn parseFromYaml(allocator: Allocator, text: []const u8) !Manifest {
-        var doc = try yaml.parse(allocator, text);
+        var doc = qsyaml.parse(allocator, text, .{ .max_bytes = manifest_max_bytes }) catch |err| {
+            return if (err == error.EmptyDocument) error.InvalidManifest else err;
+        };
         defer doc.deinit();
 
         var m: Manifest = blk: {
@@ -752,46 +776,61 @@ pub const Manifest = struct {
         };
         errdefer m.deinit();
 
-        if (doc.root.isNull()) return m;
-        const root_map = doc.asMap() orelse return error.InvalidManifest;
+        const root_map = doc.asMap(null) catch return error.InvalidManifest;
+        root_map.expectOnly(&MANIFEST_ROOT_KEYS, null) catch return error.InvalidManifest;
 
-        if (root_map.get("schema") != null and (root_map.getInt("schema") orelse 0) != 1)
-            return error.InvalidManifest;
+        if (root_map.getOptionalInt(i64, "schema", null) catch return error.InvalidManifest) |sv| {
+            if (sv > MANIFEST_SCHEMA_VERSION) {
+                std.debug.print("qpk: manifest schema {d} requires a newer qpk; upgrade qpk\n", .{sv});
+                return error.InvalidManifest;
+            }
+            if (sv != MANIFEST_SCHEMA_VERSION) return error.InvalidManifest;
+        }
 
-        // `package:` section (or optional root-level `name`/`version`/`description`).
-        const pkg_map = root_map.getMap("package") orelse root_map;
-        if (pkg_map.getString("name")) |n| {
+        // `package:` section (or optional root-level `name`/`version`/`description`/`license`).
+        const pkg_map: *const qsyaml.Map = if (root_map.getOptionalMap("package", null) catch return error.InvalidManifest) |pm| blk_pm: {
+            pm.expectOnly(&PACKAGE_KEYS, null) catch return error.InvalidManifest;
+            _ = pm.getOptionalString("kind", null) catch return error.InvalidManifest;
+            _ = pm.getOptionalString("header", null) catch return error.InvalidManifest;
+            _ = pm.getOptionalString("language", null) catch return error.InvalidManifest;
+            _ = pm.getOptionalString("cli", null) catch return error.InvalidManifest;
+            break :blk_pm pm;
+        } else root_map;
+
+        if (pkg_map.getOptionalString("name", null) catch return error.InvalidManifest) |n| {
             const dup_n = try allocator.dupe(u8, n);
             allocator.free(m.name);
             m.name = dup_n;
         }
-        if (pkg_map.getString("version")) |v| {
+        if (pkg_map.getOptionalString("version", null) catch return error.InvalidManifest) |v| {
             const dup_v = try allocator.dupe(u8, v);
             allocator.free(m.version);
             m.version = dup_v;
         }
-        if (pkg_map.getString("description")) |d| {
+        if (pkg_map.getOptionalString("description", null) catch return error.InvalidManifest) |d| {
             m.description = try allocator.dupe(u8, d);
         }
-        if (pkg_map.getString("license")) |l| {
+        if (pkg_map.getOptionalString("license", null) catch return error.InvalidManifest) |l| {
             m.license = try allocator.dupe(u8, l);
         }
 
-        if (root_map.get("licenses") orelse root_map.get("license_policy")) |lp_val| {
-            if (!lp_val.isNull()) {
-                const lp_map = lp_val.asMap() orelse return error.InvalidLicensePolicy;
-                m.license_policy = try license.LicensePolicy.parseFromMap(allocator, lp_map);
-            }
+        const lic_a = root_map.get("licenses");
+        const lic_b = root_map.get("license_policy");
+        if (lic_a != null and lic_b != null) return error.InvalidLicensePolicy;
+        if (lic_a orelse lic_b) |lp_val| {
+            const lp_map = lp_val.asMap("licenses", null) catch return error.InvalidLicensePolicy;
+            m.license_policy = try license.LicensePolicy.parseFromMap(allocator, lp_map);
         }
 
-        if (root_map.getMap("toolchain")) |tc| {
-            const qs_ver = tc.getString("quicksilver") orelse "main";
-            const repo = tc.getString("repo") orelse DEFAULT_QS_REPO;
+        if (root_map.getOptionalMap("toolchain", null) catch return error.InvalidManifest) |tc| {
+            tc.expectOnly(&TOOLCHAIN_KEYS, null) catch return error.InvalidManifest;
+            const qs_ver = (tc.getOptionalString("quicksilver", null) catch return error.InvalidManifest) orelse "main";
+            const repo = (tc.getOptionalString("repo", null) catch return error.InvalidManifest) orelse DEFAULT_QS_REPO;
             const qs_d = try allocator.dupe(u8, qs_ver);
             errdefer allocator.free(qs_d);
             const repo_d = try allocator.dupe(u8, repo);
             errdefer allocator.free(repo_d);
-            const sha_d = if (tc.getString("sha256")) |h| try allocator.dupe(u8, h) else null;
+            const sha_d = if (tc.getOptionalString("sha256", null) catch return error.InvalidManifest) |h| try allocator.dupe(u8, h) else null;
             m.toolchain = .{
                 .quicksilver = qs_d,
                 .repo = repo_d,
@@ -799,17 +838,21 @@ pub const Manifest = struct {
             };
         }
 
-        if (root_map.get("entrypoints")) |ep_val| {
-            if (!ep_val.isNull()) {
-                const ep_map = ep_val.asMap() orelse return error.InvalidEntrypoint;
-                try parseEntrypointsMap(allocator, ep_map, &m.entrypoints);
+        if (root_map.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |eps| {
+            for (eps) |item| {
+                const ep_s = item.asString("endpoints", null) catch return error.InvalidEndpoint;
+                if (!isSafeEndpointName(ep_s)) return error.InvalidEndpoint;
             }
         }
 
-        if (root_map.getMap("scripts")) |sc| {
+        if (root_map.getOptionalMap("entrypoints", null) catch return error.InvalidEntrypoint) |ep_map| {
+            try parseEntrypointsMap(allocator, ep_map, &m.entrypoints);
+        }
+
+        if (root_map.getOptionalMap("scripts", null) catch return error.InvalidManifest) |sc| {
             var it = sc.entries.iterator();
             while (it.next()) |kv| {
-                const cmd = kv.value_ptr.asString() orelse continue;
+                const cmd = kv.value_ptr.asString(kv.key_ptr.*, null) catch return error.InvalidManifest;
                 const sn = try allocator.dupe(u8, kv.key_ptr.*);
                 errdefer allocator.free(sn);
                 const sc_cmd = try allocator.dupe(u8, cmd);
@@ -828,11 +871,12 @@ pub const Manifest = struct {
             .{ .key = "dependencies", .kind = .asset },
         };
         for (dep_sections) |sec| {
-            const tbl = root_map.getMap(sec.key) orelse continue;
+            const tbl = (root_map.getOptionalMap(sec.key, null) catch return error.InvalidManifest) orelse continue;
             var ent_it = tbl.entries.iterator();
             while (ent_it.next()) |ekv| {
                 switch (ekv.value_ptr.*) {
-                    .string => |shorthand| {
+                    .scalar => {
+                        const shorthand = ekv.value_ptr.asString(ekv.key_ptr.*, null) catch return error.InvalidManifest;
                         var dep = try parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, sec.kind);
                         errdefer dep.deinit(allocator);
                         if (m.findDepConst(dep.name) != null) return error.InvalidManifest;
@@ -864,18 +908,18 @@ pub const Manifest = struct {
         const w = &aw.writer;
 
         try w.writeAll("schema: 1\npackage:\n  name: ");
-        try yaml.writeYamlString(w, self.name);
+        try qsyaml.writeScalar(w, self.name);
         try w.writeAll("\n  version: ");
-        try yaml.writeYamlString(w, self.version);
+        try qsyaml.writeScalar(w, self.version);
         try w.writeByte('\n');
         if (self.description) |d| {
             try w.writeAll("  description: ");
-            try yaml.writeYamlString(w, d);
+            try qsyaml.writeScalar(w, d);
             try w.writeByte('\n');
         }
         if (self.license) |l| {
             try w.writeAll("  license: ");
-            try yaml.writeYamlString(w, l);
+            try qsyaml.writeScalar(w, l);
             try w.writeByte('\n');
         }
 
@@ -885,13 +929,13 @@ pub const Manifest = struct {
 
         if (self.toolchain) |tc| {
             try w.writeAll("\ntoolchain:\n  quicksilver: ");
-            try yaml.writeYamlString(w, tc.quicksilver);
+            try qsyaml.writeScalar(w, tc.quicksilver);
             try w.writeAll("\n  repo: ");
-            try yaml.writeYamlString(w, tc.repo);
+            try qsyaml.writeScalar(w, tc.repo);
             try w.writeByte('\n');
             if (tc.sha256) |h| {
                 try w.writeAll("  sha256: ");
-                try yaml.writeYamlString(w, h);
+                try qsyaml.writeScalar(w, h);
                 try w.writeByte('\n');
             }
         }
@@ -915,9 +959,9 @@ pub const Manifest = struct {
             for (order) |si| {
                 const s = self.scripts.items[si];
                 try w.writeAll("  ");
-                try yaml.writeYamlString(w, s.name);
+                try qsyaml.writeScalar(w, s.name);
                 try w.writeAll(": ");
-                try yaml.writeYamlString(w, s.cmd);
+                try qsyaml.writeScalar(w, s.cmd);
                 try w.writeByte('\n');
             }
         }
@@ -941,48 +985,48 @@ pub const Manifest = struct {
             for (indices.items) |di| {
                 const d = &self.deps.items[di];
                 try w.writeAll("  ");
-                try yaml.writeYamlString(w, d.name);
+                try qsyaml.writeScalar(w, d.name);
                 try w.writeAll(":\n    source: ");
-                try yaml.writeYamlString(w, d.source.asString());
+                try qsyaml.writeScalar(w, d.source.asString());
                 try w.writeByte('\n');
                 if (d.repo) |r| {
                     try w.writeAll("    repo: ");
-                    try yaml.writeYamlString(w, r);
+                    try qsyaml.writeScalar(w, r);
                     try w.writeByte('\n');
                 }
                 if (d.url) |u| {
                     try w.writeAll("    url: ");
-                    try yaml.writeYamlString(w, u);
+                    try qsyaml.writeScalar(w, u);
                     try w.writeByte('\n');
                 }
                 if (d.path) |p| {
                     try w.writeAll("    path: ");
-                    try yaml.writeYamlString(w, p);
+                    try qsyaml.writeScalar(w, p);
                     try w.writeByte('\n');
                 }
                 if (d.subdir) |sd| {
                     try w.writeAll("    subdir: ");
-                    try yaml.writeYamlString(w, sd);
+                    try qsyaml.writeScalar(w, sd);
                     try w.writeByte('\n');
                 }
                 if (d.version) |ver| {
                     try w.writeAll("    version: ");
-                    try yaml.writeYamlString(w, ver);
+                    try qsyaml.writeScalar(w, ver);
                     try w.writeByte('\n');
                 }
                 if (d.rev) |rv| {
                     try w.writeAll("    rev: ");
-                    try yaml.writeYamlString(w, rv);
+                    try qsyaml.writeScalar(w, rv);
                     try w.writeByte('\n');
                 }
                 if (d.sha256) |h| {
                     try w.writeAll("    sha256: ");
-                    try yaml.writeYamlString(w, h);
+                    try qsyaml.writeScalar(w, h);
                     try w.writeByte('\n');
                 }
                 if (d.build_cmd) |bc| {
                     try w.writeAll("    build: ");
-                    try yaml.writeYamlString(w, bc);
+                    try qsyaml.writeScalar(w, bc);
                     try w.writeByte('\n');
                 }
                 if (d.archive_limits) |limits| {
@@ -996,7 +1040,7 @@ pub const Manifest = struct {
                 }
                 if (d.adapter_recipe) |rec| {
                     try w.writeAll("    adapter: ");
-                    try yaml.writeYamlString(w, rec);
+                    try qsyaml.writeScalar(w, rec);
                     try w.writeByte('\n');
                 } else if (d.adapter_overlay) |*ov| {
                     try w.writeAll("    adapter:\n");
@@ -1007,13 +1051,13 @@ pub const Manifest = struct {
                     for (d.patches.items) |p| {
                         if (p.replace) |rep| {
                             try w.writeAll("      - path: ");
-                            try yaml.writeYamlString(w, p.path);
+                            try qsyaml.writeScalar(w, p.path);
                             try w.writeAll("\n        replace: ");
-                            try yaml.writeYamlString(w, rep);
+                            try qsyaml.writeScalar(w, rep);
                             try w.writeByte('\n');
                         } else {
                             try w.writeAll("      - ");
-                            try yaml.writeYamlString(w, p.path);
+                            try qsyaml.writeScalar(w, p.path);
                             try w.writeByte('\n');
                         }
                     }
@@ -1071,16 +1115,18 @@ fn parseDepFromMap(
     a: Allocator,
     name: []const u8,
     default_kind: DepKind,
-    entries: *const yaml.Map,
+    entries: *const qsyaml.Map,
 ) !DepSpec {
     if (!isSafeName(name)) return error.InvalidName;
+    entries.expectOnly(&DEP_KEYS, null) catch return error.InvalidManifest;
+
     var kind = default_kind;
-    if (entries.getString("kind")) |ks| {
-        kind = DepKind.fromString(ks) orelse default_kind;
+    if (entries.getOptionalString("kind", null) catch return error.InvalidManifest) |ks| {
+        kind = DepKind.fromString(ks) orelse return error.InvalidManifest;
     }
 
     var dep: DepSpec = blk_init: {
-        if (entries.getString("source")) |ss| {
+        if (entries.getOptionalString("source", null) catch return error.InvalidSource) |ss| {
             if (SourceKind.fromString(ss)) |sk| {
                 break :blk_init .{
                     .name = try a.dupe(u8, name),
@@ -1114,14 +1160,14 @@ fn parseDepFromMap(
     };
     errdefer dep.deinit(a);
 
-    if (entries.getString("repo")) |s| {
+    if (entries.getOptionalString("repo", null) catch return error.InvalidManifest) |s| {
         const split = try splitSubdir(s, 0);
         try setOptDup(a, &dep.repo, split.base);
         if (split.subdir) |sd| {
             try setOptDup(a, &dep.subdir, sd);
         }
     }
-    if (entries.getString("url")) |s| {
+    if (entries.getOptionalString("url", null) catch return error.InvalidManifest) |s| {
         const start_pos = if (std.mem.indexOf(u8, s, "://")) |si|
             (std.mem.indexOfScalarPos(u8, s, si + 3, '/') orelse s.len)
         else
@@ -1132,25 +1178,19 @@ fn parseDepFromMap(
             try setOptDup(a, &dep.subdir, sd);
         }
     }
-    if (entries.getString("path")) |s| try setOptDup(a, &dep.path, s);
-    if (entries.get("subdir")) |sub_val| {
-        if (!sub_val.isNull()) {
-            const s = sub_val.asString() orelse return error.InvalidSubdir;
-            if (!isSafeSubdir(s)) return error.InvalidSubdir;
-            try setOptDup(a, &dep.subdir, s);
-        }
+    if (entries.getOptionalString("path", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.path, s);
+    if (entries.getOptionalString("subdir", null) catch return error.InvalidSubdir) |s| {
+        if (!isSafeSubdir(s)) return error.InvalidSubdir;
+        try setOptDup(a, &dep.subdir, s);
     }
-    if (entries.get("version")) |ver_val| {
-        if (!ver_val.isNull()) {
-            const v = ver_val.asString() orelse return error.InvalidVersion;
-            var parsed_range = semver.Range.parse(a, v) catch return error.InvalidVersion;
-            parsed_range.deinit(a);
-            try setOptDup(a, &dep.version, v);
-            if (entries.get("rev") == null) {
-                if (dep.rev) |old_rev| {
-                    a.free(old_rev);
-                    dep.rev = null;
-                }
+    if (entries.getOptionalString("version", null) catch return error.InvalidVersion) |v| {
+        var parsed_range = semver.Range.parse(a, v) catch return error.InvalidVersion;
+        parsed_range.deinit(a);
+        try setOptDup(a, &dep.version, v);
+        if (entries.get("rev") == null) {
+            if (dep.rev) |old_rev| {
+                a.free(old_rev);
+                dep.rev = null;
             }
         }
     }
@@ -1159,31 +1199,25 @@ fn parseDepFromMap(
         if (dep.version) |prev| a.free(prev);
         dep.version = null;
         dep.rev = tag;
-    } else if (entries.getString("rev")) |s| try setOptDup(a, &dep.rev, s);
-    if (entries.getString("sha256")) |s| try setOptDup(a, &dep.sha256, s);
-    if (entries.getString("build")) |s| try setOptDup(a, &dep.build_cmd, s);
-    if (entries.get("limits")) |lim_val| {
-        if (!lim_val.isNull()) {
-            const lim_map = lim_val.asMap() orelse return error.InvalidLimits;
-            dep.archive_limits = try parseDepLimitsFromMap(lim_map);
-        }
+    } else if (entries.getOptionalString("rev", null) catch return error.InvalidVersion) |s| try setOptDup(a, &dep.rev, s);
+    if (entries.getOptionalString("sha256", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.sha256, s);
+    if (entries.getOptionalString("build", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.build_cmd, s);
+    if (entries.getOptionalMap("limits", null) catch return error.InvalidLimits) |lim_map| {
+        dep.archive_limits = try parseDepLimitsFromMap(lim_map);
     }
-    if (entries.get("endpoints")) |eps_val| {
-        if (!eps_val.isNull()) {
-            const arr = eps_val.asList() orelse return error.InvalidEndpoint;
-            for (arr) |item| {
-                const ep_s = item.asString() orelse return error.InvalidEndpoint;
-                if (!isSafeEndpointName(ep_s)) return error.InvalidEndpoint;
-                const ep_dup = try a.dupe(u8, ep_s);
-                errdefer a.free(ep_dup);
-                try dep.endpoints.append(a, ep_dup);
-            }
+    if (entries.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |arr| {
+        for (arr) |item| {
+            const ep_s = item.asString("endpoints", null) catch return error.InvalidEndpoint;
+            if (!isSafeEndpointName(ep_s)) return error.InvalidEndpoint;
+            const ep_dup = try a.dupe(u8, ep_s);
+            errdefer a.free(ep_dup);
+            try dep.endpoints.append(a, ep_dup);
         }
     }
     if (entries.get("adapter")) |ad_val| {
         switch (ad_val.*) {
-            .null_ => {},
-            .string => |recipe| {
+            .scalar => {
+                const recipe = ad_val.asString("adapter", null) catch return error.InvalidAdapter;
                 if (!isSafeRelPath(recipe)) return error.InvalidAdapter;
                 try setOptDup(a, &dep.adapter_recipe, recipe);
             },
@@ -1193,34 +1227,22 @@ fn parseDepFromMap(
             else => return error.InvalidAdapter,
         }
     }
-    if (entries.get("patches")) |pv| {
-        if (!pv.isNull()) {
-            const arr = pv.asList() orelse return error.InvalidPatch;
-            try parsePatchList(a, arr, &dep.patches);
+    if (entries.getOptionalList("patches", null) catch return error.InvalidPatch) |arr| {
+        try parsePatchList(a, arr, &dep.patches);
+    }
+    if (entries.getOptionalList("files", null) catch return error.InvalidManifest) |arr| {
+        for (arr) |item| {
+            const fs = item.asString("files", null) catch return error.InvalidManifest;
+            const f_dup = try a.dupe(u8, fs);
+            errdefer a.free(f_dup);
+            try dep.files.append(a, f_dup);
         }
     }
-    if (entries.get("files")) |files_val| {
-        if (!files_val.isNull()) {
-            const arr = files_val.asList() orelse return error.InvalidManifest;
-            for (arr) |item| {
-                const fs = item.asString() orelse return error.InvalidManifest;
-                const f_dup = try a.dupe(u8, fs);
-                errdefer a.free(f_dup);
-                try dep.files.append(a, f_dup);
-            }
-        }
+    if (entries.getOptionalMap("entrypoints", null) catch return error.InvalidEntrypoint) |ep_m| {
+        try parseEntrypointsMap(a, ep_m, &dep.entrypoints);
     }
-    if (entries.get("entrypoints")) |ep_val| {
-        if (!ep_val.isNull()) {
-            const ep_m = ep_val.asMap() orelse return error.InvalidEntrypoint;
-            try parseEntrypointsMap(a, ep_m, &dep.entrypoints);
-        }
-    }
-    if (entries.get("endpoint_overrides")) |ov_val| {
-        if (!ov_val.isNull()) {
-            const ov_m = ov_val.asMap() orelse return error.InvalidEntrypoint;
-            try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
-        }
+    if (entries.getOptionalMap("endpoint_overrides", null) catch return error.InvalidEntrypoint) |ov_m| {
+        try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
     }
     return dep;
 }
@@ -1653,16 +1675,14 @@ pub fn requireTreeDigestV2(raw: []const u8, pkg_name: []const u8) error{ LegacyD
     return td.hex;
 }
 
-fn optionalLockDigest(a: Allocator, tbl: *const yaml.Map, key: []const u8) !?[]u8 {
-    const value = tbl.get(key) orelse return null;
-    const digest = value.asString() orelse return error.InvalidLockfile;
+fn optionalLockDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8) !?[]u8 {
+    const digest = (tbl.getOptionalString(key, null) catch return error.InvalidLockfile) orelse return null;
     if (!validDigest(digest)) return error.InvalidLockfile;
     return try a.dupe(u8, digest);
 }
 
-fn optionalTreeDigest(a: Allocator, tbl: *const yaml.Map, key: []const u8) !?[]u8 {
-    const value = tbl.get(key) orelse return null;
-    const digest = value.asString() orelse return error.InvalidLockfile;
+fn optionalTreeDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8) !?[]u8 {
+    const digest = (tbl.getOptionalString(key, null) catch return error.InvalidLockfile) orelse return null;
     _ = try parseTreeDigest(digest);
     return try a.dupe(u8, digest);
 }
@@ -1791,92 +1811,84 @@ pub const Lockfile = struct {
     }
 
     pub fn parseFromYaml(allocator: Allocator, text: []const u8) !Lockfile {
-        var doc = try yaml.parse(allocator, text);
+        var doc = qsyaml.parse(allocator, text, .{ .max_bytes = lock_max_bytes }) catch |err| {
+            return if (err == error.EmptyDocument) error.InvalidLockfile else err;
+        };
         defer doc.deinit();
 
         var lf = Lockfile.init(allocator);
         errdefer lf.deinit();
 
-        const root_map = doc.asMap() orelse return error.InvalidLockfile;
-        const version = root_map.getInt("version") orelse return error.InvalidLockfile;
+        const root_map = doc.asMap(null) catch return error.InvalidLockfile;
+        const version = root_map.getInt(i64, "version", null) catch return error.InvalidLockfile;
         if (version == 2) {
-            const value = root_map.get("resolution") orelse return error.InvalidLockfile;
-            if (!value.isNull()) {
-                const digest = value.asString() orelse return error.InvalidLockfile;
+            root_map.expectOnly(&LOCK_V2_ROOT_KEYS, null) catch return error.InvalidLockfile;
+            if (root_map.getNullableString("resolution", null) catch return error.InvalidLockfile) |digest| {
                 if (!validDigest(digest)) return error.InvalidLockfile;
                 lf.resolution = digest[0..64].*;
             }
         } else if (version == 1) {
-            if (root_map.get("resolution") != null) return error.InvalidLockfile;
+            root_map.expectOnly(&LOCK_V1_ROOT_KEYS, null) catch return error.InvalidLockfile;
             lf.legacy_v1 = true;
-        } else return error.InvalidLockfile;
-        const pkgs = root_map.getMap("packages") orelse return error.InvalidLockfile;
+        } else {
+            if (version > LOCK_MAX_VERSION) {
+                std.debug.print("qpk: lockfile version {d} requires a newer qpk; upgrade qpk\n", .{version});
+            }
+            return error.InvalidLockfile;
+        }
+        const pkgs = root_map.getMap("packages", null) catch return error.InvalidLockfile;
 
         var it = pkgs.entries.iterator();
         while (it.next()) |kv| {
             const name = kv.key_ptr.*;
             if (!isSafeName(name)) return error.InvalidName;
-            const tbl = kv.value_ptr.asMap() orelse return error.InvalidLockfile;
-            const kind = DepKind.fromString(tbl.getString("kind") orelse return error.InvalidLockfile) orelse return error.InvalidLockfile;
-            const source = SourceKind.fromString(tbl.getString("source") orelse return error.InvalidLockfile) orelse return error.InvalidLockfile;
+            const tbl = kv.value_ptr.asMap(name, null) catch return error.InvalidLockfile;
+            tbl.expectOnly(&LOCK_ENTRY_KEYS, null) catch return error.InvalidLockfile;
+
+            const kind_s = tbl.getString("kind", null) catch return error.InvalidLockfile;
+            const kind = DepKind.fromString(kind_s) orelse return error.InvalidLockfile;
+            const src_s = tbl.getString("source", null) catch return error.InvalidLockfile;
+            const source = SourceKind.fromString(src_s) orelse return error.InvalidLockfile;
             const n_d = try allocator.dupe(u8, name);
             errdefer allocator.free(n_d);
-            const r_d = try allocator.dupe(u8, tbl.getString("resolved") orelse return error.InvalidLockfile);
+            const r_d = try allocator.dupe(u8, tbl.getString("resolved", null) catch return error.InvalidLockfile);
             errdefer allocator.free(r_d);
 
             var sd_d: ?[]u8 = null;
             errdefer if (sd_d) |s| allocator.free(s);
-            if (tbl.get("subdir")) |sd_val| {
-                if (!sd_val.isNull()) {
-                    const sd = sd_val.asString() orelse return error.InvalidSubdir;
-                    if (!isSafeSubdir(sd)) return error.InvalidSubdir;
-                    sd_d = try allocator.dupe(u8, sd);
-                }
+            if (tbl.getOptionalString("subdir", null) catch return error.InvalidSubdir) |sd| {
+                if (!isSafeSubdir(sd)) return error.InvalidSubdir;
+                sd_d = try allocator.dupe(u8, sd);
             }
 
             var ver_d: ?[]u8 = null;
             errdefer if (ver_d) |s| allocator.free(s);
-            if (tbl.get("version")) |ver_val| {
-                if (!ver_val.isNull()) {
-                    const ver_s = ver_val.asString() orelse return error.InvalidLockfile;
-                    ver_d = try allocator.dupe(u8, ver_s);
-                }
+            if (tbl.getOptionalString("version", null) catch return error.InvalidLockfile) |ver_s| {
+                ver_d = try allocator.dupe(u8, ver_s);
             }
 
             var com_d: ?[]u8 = null;
             errdefer if (com_d) |s| allocator.free(s);
-            if (tbl.get("commit")) |com_val| {
-                if (!com_val.isNull()) {
-                    const com_s = com_val.asString() orelse return error.InvalidLockfile;
-                    com_d = try allocator.dupe(u8, com_s);
-                }
+            if (tbl.getOptionalString("commit", null) catch return error.InvalidLockfile) |com_s| {
+                com_d = try allocator.dupe(u8, com_s);
             }
 
             var ad_d: ?[]u8 = null;
             errdefer if (ad_d) |s| allocator.free(s);
-            if (tbl.get("adapter")) |ad_val| {
-                if (!ad_val.isNull()) {
-                    const ad_s = ad_val.asString() orelse return error.InvalidLockfile;
-                    ad_d = try allocator.dupe(u8, ad_s);
-                }
+            if (tbl.getOptionalString("adapter", null) catch return error.InvalidLockfile) |ad_s| {
+                ad_d = try allocator.dupe(u8, ad_s);
             }
 
             var lic_d: ?[]u8 = null;
             errdefer if (lic_d) |s| allocator.free(s);
-            if (tbl.get("license")) |lic_val| {
-                if (!lic_val.isNull()) {
-                    const lic_s = lic_val.asString() orelse return error.InvalidLockfile;
-                    lic_d = try allocator.dupe(u8, lic_s);
-                }
+            if (tbl.getOptionalString("license", null) catch return error.InvalidLockfile) |lic_s| {
+                lic_d = try allocator.dupe(u8, lic_s);
             }
 
             var rec_d: ?[]u8 = null;
             errdefer if (rec_d) |s| allocator.free(s);
-            if (tbl.get("recipe")) |rec_val| {
-                if (!rec_val.isNull()) {
-                    const rec_s = rec_val.asString() orelse return error.InvalidLockfile;
-                    rec_d = try allocator.dupe(u8, rec_s);
-                }
+            if (tbl.getOptionalString("recipe", null) catch return error.InvalidLockfile) |rec_s| {
+                rec_d = try allocator.dupe(u8, rec_s);
             }
 
             var locked_patches: std.ArrayListUnmanaged(LockedPatch) = .empty;
@@ -1884,35 +1896,30 @@ pub const Lockfile = struct {
                 for (locked_patches.items) |*lp| lp.deinit(allocator);
                 locked_patches.deinit(allocator);
             }
-            if (tbl.get("patches")) |pv| {
-                if (!pv.isNull()) {
-                    const arr = pv.asList() orelse return error.InvalidLockfile;
-                    for (arr) |item| {
-                        const pm = item.asMap() orelse return error.InvalidLockfile;
-                        const pp = pm.getString("path") orelse return error.InvalidLockfile;
-                        if (!isSafePatchSourcePath(pp)) return error.InvalidPatch;
-                        const ps = pm.getString("sha256") orelse return error.InvalidLockfile;
-                        if (!validDigest(ps)) return error.InvalidLockfile;
-                        const pp_d = try allocator.dupe(u8, pp);
-                        errdefer allocator.free(pp_d);
-                        const ps_d = try allocator.dupe(u8, ps);
-                        errdefer allocator.free(ps_d);
-                        try locked_patches.append(allocator, .{ .path = pp_d, .sha256 = ps_d });
-                    }
+            if (tbl.getOptionalList("patches", null) catch return error.InvalidLockfile) |arr| {
+                for (arr) |item| {
+                    const pm = item.asMap("patches", null) catch return error.InvalidLockfile;
+                    pm.expectOnly(&LOCK_PATCH_KEYS, null) catch return error.InvalidLockfile;
+                    const pp = pm.getString("path", null) catch return error.InvalidLockfile;
+                    if (!isSafePatchSourcePath(pp)) return error.InvalidPatch;
+                    const ps = pm.getString("sha256", null) catch return error.InvalidLockfile;
+                    if (!validDigest(ps)) return error.InvalidLockfile;
+                    const pp_d = try allocator.dupe(u8, pp);
+                    errdefer allocator.free(pp_d);
+                    const ps_d = try allocator.dupe(u8, ps);
+                    errdefer allocator.free(ps_d);
+                    try locked_patches.append(allocator, .{ .path = pp_d, .sha256 = ps_d });
                 }
             }
 
             var locked_limits: ?DepLimits = null;
-            if (tbl.get("limits")) |lim_val| {
-                if (!lim_val.isNull()) {
-                    const lim_map = lim_val.asMap() orelse return error.InvalidLockfile;
-                    locked_limits = parseDepLimitsFromMap(lim_map) catch return error.InvalidLockfile;
-                }
+            if (tbl.getOptionalMap("limits", null) catch return error.InvalidLockfile) |lim_map| {
+                locked_limits = parseDepLimitsFromMap(lim_map) catch return error.InvalidLockfile;
             }
 
-            const ip_d = try allocator.dupe(u8, tbl.getString("install_path") orelse return error.InvalidLockfile);
+            const ip_d = try allocator.dupe(u8, tbl.getString("install_path", null) catch return error.InvalidLockfile);
             errdefer allocator.free(ip_d);
-            const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse return error.InvalidLockfile);
+            const s_d = try allocator.dupe(u8, tbl.getString("sha256", null) catch return error.InvalidLockfile);
             errdefer allocator.free(s_d);
 
             if (r_d.len == 0 or ip_d.len == 0) return error.InvalidLockfile;
@@ -1923,31 +1930,23 @@ pub const Lockfile = struct {
             defer if (identity) |digest| allocator.free(digest);
             const request = try optionalLockDigest(allocator, tbl, "request_sha256");
             defer if (request) |digest| allocator.free(digest);
-            const git_ref = if (tbl.getString("git_ref")) |ref| try allocator.dupe(u8, ref) else null;
+            const git_ref = if (tbl.getOptionalString("git_ref", null) catch return error.InvalidLockfile) |ref| try allocator.dupe(u8, ref) else null;
             errdefer if (git_ref) |ref| allocator.free(ref);
             const prepared_digest = try optionalTreeDigest(allocator, tbl, "prepared_sha256");
             errdefer if (prepared_digest) |digest| allocator.free(digest);
-            var transitive = false;
-            if (tbl.get("transitive")) |tr_val| {
-                if (!tr_val.isNull()) {
-                    transitive = tr_val.asBool() orelse return error.InvalidLockfile;
-                }
-            }
+            const transitive = (tbl.getOptionalBool("transitive", null) catch return error.InvalidLockfile) orelse false;
 
             var req_by: std.ArrayListUnmanaged([]u8) = .empty;
             errdefer {
                 for (req_by.items) |r| allocator.free(r);
                 req_by.deinit(allocator);
             }
-            if (tbl.get("required_by")) |rb_val| {
-                if (!rb_val.isNull()) {
-                    const arr = rb_val.asList() orelse return error.InvalidLockfile;
-                    for (arr) |item| {
-                        const rs = item.asString() orelse return error.InvalidLockfile;
-                        const r_dup = try allocator.dupe(u8, rs);
-                        errdefer allocator.free(r_dup);
-                        try req_by.append(allocator, r_dup);
-                    }
+            if (tbl.getOptionalList("required_by", null) catch return error.InvalidLockfile) |arr| {
+                for (arr) |item| {
+                    const rs = item.asString("required_by", null) catch return error.InvalidLockfile;
+                    const r_dup = try allocator.dupe(u8, rs);
+                    errdefer allocator.free(r_dup);
+                    try req_by.append(allocator, r_dup);
                 }
             }
 
@@ -2018,56 +2017,56 @@ pub const Lockfile = struct {
         for (order) |ei| {
             const e = &self.entries.items[ei];
             try w.writeAll("  ");
-            try yaml.writeYamlString(w, e.name);
+            try qsyaml.writeScalar(w, e.name);
             try w.writeAll(":\n    kind: ");
-            try yaml.writeYamlString(w, e.kind.sectionPrefix());
+            try qsyaml.writeScalar(w, e.kind.sectionPrefix());
             try w.writeAll("\n    source: ");
-            try yaml.writeYamlString(w, e.source.asString());
+            try qsyaml.writeScalar(w, e.source.asString());
             try w.writeAll("\n    resolved: ");
-            try yaml.writeYamlString(w, e.resolved);
+            try qsyaml.writeScalar(w, e.resolved);
             if (e.subdir) |sd| {
                 try w.writeAll("\n    subdir: ");
-                try yaml.writeYamlString(w, sd);
+                try qsyaml.writeScalar(w, sd);
             }
             if (e.version) |ver| {
                 try w.writeAll("\n    version: ");
-                try yaml.writeYamlString(w, ver);
+                try qsyaml.writeScalar(w, ver);
             }
             if (e.identity_sha256) |digest| {
                 try w.writeAll("\n    identity_sha256: ");
-                try yaml.writeYamlString(w, &digest);
+                try qsyaml.writeScalar(w, &digest);
             }
             if (e.request_sha256) |digest| {
                 try w.writeAll("\n    request_sha256: ");
-                try yaml.writeYamlString(w, &digest);
+                try qsyaml.writeScalar(w, &digest);
             }
             if (e.git_ref) |ref| {
                 try w.writeAll("\n    git_ref: ");
-                try yaml.writeYamlString(w, ref);
+                try qsyaml.writeScalar(w, ref);
             }
             if (e.commit) |com| {
                 try w.writeAll("\n    commit: ");
-                try yaml.writeYamlString(w, com);
+                try qsyaml.writeScalar(w, com);
             }
             if (e.adapter) |ad| {
                 try w.writeAll("\n    adapter: ");
-                try yaml.writeYamlString(w, ad);
+                try qsyaml.writeScalar(w, ad);
             }
             if (e.license) |lic| {
                 try w.writeAll("\n    license: ");
-                try yaml.writeYamlString(w, lic);
+                try qsyaml.writeScalar(w, lic);
             }
             if (e.recipe) |rec| {
                 try w.writeAll("\n    recipe: ");
-                try yaml.writeYamlString(w, rec);
+                try qsyaml.writeScalar(w, rec);
             }
             if (e.patches.items.len > 0) {
                 try w.writeAll("\n    patches:");
                 for (e.patches.items) |lp| {
                     try w.writeAll("\n      - path: ");
-                    try yaml.writeYamlString(w, lp.path);
+                    try qsyaml.writeScalar(w, lp.path);
                     try w.writeAll("\n        sha256: ");
-                    try yaml.writeYamlString(w, lp.sha256);
+                    try qsyaml.writeScalar(w, lp.sha256);
                 }
             }
             if (e.limits) |limits| {
@@ -2076,16 +2075,16 @@ pub const Lockfile = struct {
                 if (limits.bytes) |n| try w.print("\n      bytes: {d}", .{n});
             }
             try w.writeAll("\n    install_path: ");
-            try yaml.writeYamlString(w, e.install_path);
+            try qsyaml.writeScalar(w, e.install_path);
             try w.writeAll("\n    sha256: ");
-            try yaml.writeYamlString(w, e.sha256);
+            try qsyaml.writeScalar(w, e.sha256);
             if (e.source_sha256) |digest| {
                 try w.writeAll("\n    source_sha256: ");
-                try yaml.writeYamlString(w, digest);
+                try qsyaml.writeScalar(w, digest);
             }
             if (e.prepared_sha256) |digest| {
                 try w.writeAll("\n    prepared_sha256: ");
-                try yaml.writeYamlString(w, digest);
+                try qsyaml.writeScalar(w, digest);
             }
             if (e.transitive) {
                 try w.writeAll("\n    transitive: true");
@@ -2102,7 +2101,7 @@ pub const Lockfile = struct {
                 try w.writeAll("\n    required_by:");
                 for (rb_order) |ri| {
                     try w.writeAll("\n      - ");
-                    try yaml.writeYamlString(w, e.required_by.items[ri]);
+                    try qsyaml.writeScalar(w, e.required_by.items[ri]);
                 }
             }
             try w.writeByte('\n');
