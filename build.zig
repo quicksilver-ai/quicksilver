@@ -972,6 +972,56 @@ pub fn build(b: *std.Build) void {
     const gpu_step = b.step("gpu-test", "Run live Apple Silicon Metal + NAX GPU verification tests");
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
 
+    // The GPU caveat probes under their own runner, which writes the results file Audit.lean reads
+    // as QP_CAVEAT_TESTS (src/caveat_test_runner.zig).
+    const caveat_tests = b.addTest(.{
+        .filters = &.{"gpu: caveat:"},
+        .name = "quicksilver-caveat-test",
+        .root_module = gpu_test_mod,
+        .test_runner = .{ .path = b.path("src/caveat_test_runner.zig"), .mode = .simple },
+    });
+    const run_caveat = b.addRunArtifact(caveat_tests);
+    run_caveat.has_side_effects = true;
+    run_caveat.addArg(b.option([]const u8, "caveat-out", "Absolute path of the results file of `zig build caveat-tests`") orelse "caveat-tests.json");
+    const caveat_step = b.step("caveat-tests", "Run the GPU caveat probes and write their results to -Dcaveat-out");
+    caveat_step.dependOn(&run_caveat.step);
+
+    const caveat_runner_tests = b.addTest(.{
+        .name = "caveat-test-runner",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/caveat_test_runner.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(caveat_runner_tests).step);
+
+    // The runner on fixture probes, one per status: in a CI run every result carries the run's
+    // provenance; outside one, none does.
+    const caveat_fixture = b.addTest(.{
+        .name = "caveat-runner-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/caveat_runner_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .test_runner = .{ .path = b.path("src/caveat_test_runner.zig"), .mode = .simple },
+    });
+    for ([_]struct { []const u8, bool }{ .{ "ci", true }, .{ "local", false } }) |case| {
+        const run_fixture = b.addRunArtifact(caveat_fixture);
+        run_fixture.expectExitCode(1);
+        if (case[1]) {
+            run_fixture.setEnvironmentVariable("GITHUB_RUN_ID", "fixture-run");
+            run_fixture.setEnvironmentVariable("GITHUB_SHA", "0123456789abcdef0123456789abcdef01234567");
+            run_fixture.setEnvironmentVariable("GITHUB_WORKFLOW_REF", "fixture/.github/workflows/ci.yml@refs/heads/main");
+        } else {
+            for ([_][]const u8{ "GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_WORKFLOW_REF" }) |key| run_fixture.removeEnvironmentVariable(key);
+        }
+        const results = run_fixture.addOutputFileArg("caveat-tests.json");
+        const expected = if (case[1]) @embedFile("src/caveat_runner_fixture_ci.json") else @embedFile("src/caveat_runner_fixture_local.json");
+        test_step.dependOn(&b.addCheckFile(results, .{ .expected_exact = expected }).step);
+    }
+
     const cuda_driver_test_mod = b.createModule(.{
         .root_source_file = b.path("src/cuda_driver_test.zig"),
         .target = target,

@@ -1,0 +1,45 @@
+{
+  "schema": "quickproof/caveat-tests/v1",
+  "tests": [
+    {
+      "test_id": "caveat:nan_rmsnorm",
+      "status": "passed",
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "run-20261217",
+        "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "workflow_identity": "quicksilver-ai/quicksilver/.github/workflows/verdict.yml@refs/heads/main"
+      }
+    },
+    {
+      "test_id": "caveat:precision_rmsnorm_H8192",
+      "status": "passed",
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "run-20261217",
+        "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "workflow_identity": "quicksilver-ai/quicksilver/.github/workflows/verdict.yml@refs/heads/main"
+      }
+    },
+    {
+      "test_id": "caveat:air_fmuladd_fusion",
+      "status": "passed",
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "run-20261217",
+        "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "workflow_identity": "quicksilver-ai/quicksilver/.github/workflows/verdict.yml@refs/heads/main"
+      }
+    },
+    {
+      "test_id": "caveat:air_subnormal_flush",
+      "status": "passed",
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "run-20261217",
+        "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "workflow_identity": "quicksilver-ai/quicksilver/.github/workflows/verdict.yml@refs/heads/main"
+      }
+    }
+  ]
+}

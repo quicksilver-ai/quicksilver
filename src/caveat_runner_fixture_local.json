@@ -1,0 +1,24 @@
+{
+  "schema": "quickproof/caveat-tests/v1",
+  "tests": [
+    {
+      "test_id": "caveat:ok",
+      "status": "passed"
+    },
+    {
+      "test_id": "caveat:bad",
+      "status": "failed",
+      "reason": "TestUnexpectedResult"
+    },
+    {
+      "test_id": "caveat:skip",
+      "status": "unverified",
+      "reason": "skipped"
+    },
+    {
+      "test_id": "caveat:leak",
+      "status": "failed",
+      "reason": "leaked memory"
+    }
+  ]
+}
