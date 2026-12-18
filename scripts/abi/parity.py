@@ -9,6 +9,7 @@ provider's headers, runs each in its own process and compares every row's bytes.
   parity.py --check                          check the table and the test map (no GPU)
   parity.py --write                          rewrite docs/METAL-TESTS.tsv
 """
+import math
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,7 @@ here = Path(__file__).resolve().parent
 root = here.parents[1]
 native = set(re.findall(r'"(mlx_\w+)"',(root/'src/mlx_compat/exports.zig').read_text()))
 TABLE = here/'parity-cases.tsv'
-COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
+COLUMNS = ['id','exports','form','param','dtype','shape','input_set','seeds']
 # mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
@@ -29,6 +30,12 @@ ITEM_BYTES = [1, 1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 2, 8]
 # a function f_<form> in parity.c that takes the row.
 GENERIC = {'unary': (1,''), 'binary': (2,''), 'axis': (1,'1,'), 'flag': (1,'true,'),
            'axis_keepdims': (1,'1,true,')}
+# Input sets in parity.c's SET_* order. The seeded sets are table inputs (in() in parity.c); key and
+# fixed rows take none. An `edge` input k takes digit k of its element index in base 16, so a
+# generic edge row needs 16^inputs | elements.
+INPUT_SETS = ['ramp', 'normal', 'wide', 'edge', 'nonzero', 'key', 'fixed']
+SEEDED = {'ramp', 'normal', 'wide', 'edge', 'nonzero'}
+FLOATS = {'float16', 'float32', 'bfloat16'}
 # Exports no row can call on both providers, each with its reason. Every other export must run.
 UNCALLABLE = {'mlx_detail_compile_clear_cache': 'its only consumer input, the empty handle, is a '
               'refusal; the refusal row waits for #546'}
@@ -57,14 +64,10 @@ def load_table():
         exports = row['exports'].split('+')
         seeds = [] if row['seeds'] == '-' else row['seeds'].split(',')
         dims = [] if row['shape'] == '-' else row['shape'].split('x')
-        if not re.fullmatch(r'[\w.]+', rid) or any(r['id'] == rid for r in rows):
-            fail(f'{rid}: ids are unique words')
         if not set(exports) <= native:
             fail(f'{rid}: not native exports: {sorted(set(exports) - native)}')
         if form not in GENERIC and form not in forms:
             fail(f'{rid}: no form {form} (generic, or f_{form} in parity.c)')
-        if row['dtype'] != '-' and row['dtype'] not in DTYPES:
-            fail(f'{rid}: unknown dtype {row["dtype"]}')
         if row['param'] != '-' and row['param'] not in DTYPES and not row['param'].isdigit():
             fail(f'{rid}: param is -, an integer or a dtype')
         if not all(d.isdigit() and int(d) > 0 for d in dims) or len(dims) > 6:
@@ -73,9 +76,29 @@ def load_table():
             fail(f'{rid}: dtype and shape are both - or both set')
         if not all(s.isdigit() for s in seeds) or len(seeds) > 4:
             fail(f'{rid}: seeds are - or up to 4 integers')
-        if form in GENERIC and (len(exports) != 1 or len(seeds) != GENERIC[form][0] or not dims):
-            fail(f'{rid}: a {form} row calls one export on {GENERIC[form][0]} ramp input(s)')
-        rows.append(dict(row, exports=exports, seeds=seeds, dims=dims))
+        # A row with several dtypes or input sets is one case per pair, id <id>.<dtype>.<set>.
+        # `wide` only differs from `normal` for floats, so other dtypes skip it.
+        dtypes, sets = row['dtype'].split(','), row['input_set'].split(',')
+        expand = len(dtypes) > 1 or len(sets) > 1
+        for dtype in dtypes:
+            for input_set in sets:
+                case = f'{rid}.{dtype}.{input_set}' if expand else rid
+                if dtype != '-' and dtype not in DTYPES or input_set not in INPUT_SETS:
+                    fail(f'{case}: dtype is - or one of {DTYPES}, input_set one of {INPUT_SETS}')
+                if input_set == 'wide' and dtype not in FLOATS:
+                    if expand:
+                        continue
+                    fail(f'{case}: wide is for float dtypes')
+                if not re.fullmatch(r'[\w.]+', case) or any(r['id'] == case for r in rows):
+                    fail(f'{case}: ids are unique words')
+                if form in GENERIC:
+                    count = GENERIC[form][0]
+                    elements = math.prod(int(d) for d in dims)
+                    if (len(exports) != 1 or input_set not in SEEDED or len(seeds) != count or not dims
+                            or input_set == 'edge' and elements % 16**count):
+                        fail(f'{case}: a {form} row calls one export on {count} seeded input(s)')
+                rows.append(dict(row, id=case, dtype=dtype, input_set=input_set,
+                                 exports=exports, seeds=seeds, dims=dims))
     if not rows:
         fail('no cases')
     return rows
@@ -88,7 +111,7 @@ def c_value(token):
 def render(rows):
     out = []
     for r in rows:
-        head = (f'BEGIN("{r["id"]}",{c_value(r["dtype"])},{len(r["dims"])},'
+        head = (f'BEGIN("{r["id"]}",{c_value(r["dtype"])},SET_{r["input_set"].upper()},{len(r["dims"])},'
                 f'{{{",".join(r["dims"]) or "0"}}},{{{",".join(r["seeds"]) or "0"}}},{c_value(r["param"])})')
         if r['form'] in GENERIC:
             count, extra = GENERIC[r['form']]
@@ -196,12 +219,15 @@ def run(tmp,inc,lib,provider):
         if not listed <= got or {n for n in got - listed if not scaffold(n)}:
             sys.exit(f'{provider}: {r["id"]} lists {"+".join(r["exports"])} but reaches '
                      f'{"+".join(sorted(n for n in got if not scaffold(n)))}')
-        # The dtype and shape cells name the row's first table input, or the output of a form
-        # that takes none; '-' means the form uses neither.
+        # The dtype, shape and input_set cells name the row's first table input, or for a form
+        # that takes none (key and fixed rows) the dtype and shape of its output; dtype '-' means
+        # the form uses neither.
+        first = inputs[r['id']][0].split() if inputs[r['id']] else None
         listed = '-' if r['dtype'] == '-' else ','.join([str(DTYPES.index(r['dtype']))] + r['dims'])
-        used = inputs[r['id']][0] if inputs[r['id']] else outputs[r['id']][0]
-        if listed != '-' and listed != used or listed == '-' and inputs[r['id']]:
-            sys.exit(f'{provider}: {r["id"]} lists dtype,shape {listed} but uses {used}')
+        used_set, used = first if first else ('none', outputs[r['id']][0])
+        if (listed != '-' and listed != used or listed == '-' and first
+                or (r['input_set'] in SEEDED) != bool(first) or first and used_set != r['input_set']):
+            sys.exit(f'{provider}: {r["id"]} lists {r["input_set"]} {listed} but uses {used_set} {used}')
     return outputs, reached & native, devices[0]
 
 
