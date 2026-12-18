@@ -468,3 +468,43 @@ test "quickformats.decode_cpu: detect GGUF Q4_0 and raw dtype tags" {
     try std.testing.expectError(error.UnsupportedDType, qf.WeightPlan.fromDTypeTag(.f8_e4m3, 2, &.{ 1, 2 }));
     try std.testing.expectError(error.UnsupportedDType, qf.WeightPlan.fromDTypeTag(.float64, 1, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }));
 }
+
+test "golden (pre-fsopen): GgufFile.open loads regular and symlinked GGUF files identically" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const gguf_path = try std.fmt.allocPrint(alloc, "{s}/golden.gguf", .{root});
+    defer alloc.free(gguf_path);
+    const link_path = try std.fmt.allocPrint(alloc, "{s}/golden-link.gguf", .{root});
+    defer alloc.free(link_path);
+
+    var gw = qf.GgufWriter.init(alloc);
+    defer gw.deinit();
+    try gw.addMetadataString("general.architecture", "qwen4");
+    const payload = [_]u8{ 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x40 };
+    const dims = [_]u64{2};
+    try gw.addTensor(.{ .name = "w.weight", .dims = &dims, .ggml_type = .f32, .data = &payload });
+    try gw.writeToFile(alloc, io, gguf_path);
+
+    const c_sym = struct {
+        extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+    };
+    const link_z = try alloc.dupeSentinel(u8, link_path, 0);
+    defer alloc.free(link_z);
+    try std.testing.expectEqual(@as(c_int, 0), c_sym.symlink("golden.gguf", link_z.ptr));
+
+    var f1 = try qf.GgufFile.open(alloc, gguf_path);
+    defer f1.deinit();
+    var f2 = try qf.GgufFile.open(alloc, link_path);
+    defer f2.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), f1.tensorCount());
+    try std.testing.expectEqual(@as(usize, 1), f2.tensorCount());
+    try std.testing.expectEqualStrings("qwen4", f1.getMetadataString("general.architecture").?);
+    try std.testing.expectEqualStrings("qwen4", f2.getMetadataString("general.architecture").?);
+    try std.testing.expectEqualSlices(u8, &payload, f1.tensorBytes("w.weight").?);
+    try std.testing.expectEqualSlices(u8, &payload, f2.tensorBytes("w.weight").?);
+}

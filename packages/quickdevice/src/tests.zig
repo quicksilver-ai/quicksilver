@@ -2935,3 +2935,54 @@ test "M19/M08: shared exact-match language and vendor alias normalization" {
     try testing.expect(dm.accepts(&dev, &.{ .features = &.{"nax_int8"} }).matched);
     try testing.expect(!dm.accepts(&dev, &.{ .features = &.{"nax_bf16_only"} }).matched);
 }
+
+test "golden (pre-fsopen): qs_device_load_file and loadOverlayFileIfExists round-trip regular and symlinked typed paths" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile.yaml", .data = M5_ULTRA_YAML });
+    const prof_path = try std.fmt.allocPrint(a, "{s}/profile.yaml", .{root});
+    defer a.free(prof_path);
+    const prof_path_z = try a.dupeSentinel(u8, prof_path, 0);
+    defer a.free(prof_path_z);
+
+    // Symlink to the profile (typed CLI/C-ABI paths follow symlinks).
+    const link_path = try std.fmt.allocPrint(a, "{s}/profile-link.yaml", .{root});
+    defer a.free(link_path);
+    const link_path_z = try a.dupeSentinel(u8, link_path, 0);
+    defer a.free(link_path_z);
+    const c_sym = struct {
+        extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+    };
+    try testing.expectEqual(@as(c_int, 0), c_sym.symlink("profile.yaml", link_path_z.ptr));
+
+    const h1 = qd.c_abi.qs_device_load_file(prof_path_z.ptr) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free(h1);
+    const h2 = qd.c_abi.qs_device_load_file(link_path_z.ptr) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free(h2);
+
+    var n1: usize = 0;
+    const y1 = qd.c_abi.qs_device_to_yaml(h1, &n1) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free_string(y1);
+    var n2: usize = 0;
+    const y2 = qd.c_abi.qs_device_to_yaml(h2, &n2) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free_string(y2);
+    try testing.expectEqualStrings(y1[0..n1], y2[0..n2]);
+    try testing.expect(std.mem.indexOf(u8, y1[0..n1], "device_id: apple-m5-ultra-80c") != null);
+
+    // Overlay load: regular returns overlay, missing returns null.
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay.yaml", .data = "name: golden-ov\n" });
+    const ov_path = try std.fmt.allocPrint(a, "{s}/overlay.yaml", .{root});
+    defer a.free(ov_path);
+    var ov = (try qd.probe.loadOverlayFileIfExists(a, ov_path)).?;
+    defer ov.deinit(a);
+    try testing.expectEqualStrings("golden-ov", ov.name.?);
+
+    const missing_path = try std.fmt.allocPrint(a, "{s}/does-not-exist.yaml", .{root});
+    defer a.free(missing_path);
+    try testing.expect((try qd.probe.loadOverlayFileIfExists(a, missing_path)) == null);
+}
