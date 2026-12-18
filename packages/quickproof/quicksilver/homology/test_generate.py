@@ -979,15 +979,13 @@ class HomologyGenerateTests(unittest.TestCase):
         ref = "targets/bindings/rms_norm.lean"
         looped_name = "qs_rms_norm_mlx_bf16[path=looped]"
 
-        # The committed export is byte-identical to a fresh regeneration.
         rendered = gen.render_binding_exports(qs_dir, rows)
         self.assertEqual(sorted(rendered), [ref])
         self.assertEqual((qs_dir / ref).read_bytes(), rendered[ref].encode("utf-8"))
         self.assertEqual(gen.sync_binding_exports(qs_dir, rows, write=False), [])
         self.assertEqual(gen.render_binding_exports(qs_dir, rows), rendered)
 
-        # The Lean module: llvmlean's types, one namespace from the binding name, the schema
-        # constant, and nothing but literals and constructors in the values.
+        # llvmlean's types, one namespace, the schema; values are literals and constructors only.
         text = rendered[ref]
         self.assertIn("\nimport Llvmlean.Export\n", text)
         self.assertIn("\nnamespace Bindings.RmsNorm\n", text)
@@ -1002,8 +1000,7 @@ class HomologyGenerateTests(unittest.TestCase):
             '[.binop .div (.var "p.H") (.num 128)]), .num 32], .num 1024],\n',
             text,
         )
-        # The MLX-order single-row entries state the scope atom `lsize * 4 >= p.H` with the QS
-        # kernel's threads_per_threadgroup builtin; the looped entries and the other kernels do not.
+        # Only the MLX-order single-row entries state the scope atom `lsize * 4 >= p.H`.
         atom = '.cmp .ge (.binop .mul (.var "lsize") (.num 4)) (.var "p.H")'
         doc, raw = gen.load_binding_file(qs_dir, src_ref)
         export = gen.build_binding_export(src_ref, doc, raw)
