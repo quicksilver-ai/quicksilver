@@ -61,16 +61,20 @@ pub const NoBinopOnField = struct {
     passing_positions: []const ast.Position = &.{ .container_field_decl, .struct_init_field_name },
 };
 
-/// Requires every `pub fn` in scope taking `*param_type` to enter through the declared route/validate
-/// sequence (or a valid same-file forward to a checked function), failing closed on `anytype`,
-/// same-file type aliases, and non-canonical pointer forms.
+/// Fail-closed (deny-by-default) structural requirement for public op entry points taking
+/// `*param_type` (including `pub const` aliases to private functions, type-returning helper
+/// functions, and generic `comptime T: type` parameters):
+/// - Before `first` (`op_contract.validate`): the encoder parameter appears only as a bare
+///   direct argument of a same-file forward call; every call or `@call` must be on the
+///   init / facts / route / `op_contract` allowlist.
+/// - After `first`: when `require_route_switch` is true, the ONLY post-validate statement is
+///   one `switch (v.route)` (or `return [try] switch (v.route)`) whose prongs are each a single
+///   direct call taking `v` with pure non-call, non-branching arguments.
 pub const FnRequires = struct {
     param_type: []const u8,
     before: []const []const u8 = &.{},
     first: []const u8,
     require_route_switch: bool = true,
-    forbidden_after: []const []const u8 = &.{},
-    forbid_vt_kind_after: bool = true,
 };
 
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.

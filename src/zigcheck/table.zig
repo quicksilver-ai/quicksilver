@@ -1243,9 +1243,13 @@ pub const rows = [_]Row{
             },
         },
     },
-    // Known fail-closed rejections in OA-V2 (tracked alongside the OA-V2b fail-closed rewrite):
-    // - `return switch (v.route) { ... }` (must be a statement-level `switch (v.route)`)
-    // - `anytype` parameters on any `pub fn` in `op_args_scope`, even without `*Encoder`
+    // Fail-closed (deny-by-default) OA-V2b structural rule:
+    // - Selection covers every public binding resolving to an `*Encoder` function, including `pub const`
+    //   aliases to private functions, type-returning helpers, `anytype`, and generic `comptime T: type`.
+    // - Before `op_contract.validate`: `enc` appears only as a bare direct argument of a same-file
+    //   forward call, and every call is on the init / facts / route / `op_contract` allowlist.
+    // - After `op_contract.validate`: the ONLY statement is one `switch (v.route)` (or `return [try] switch (v.route)`)
+    //   whose prongs are each a single direct call taking `v` with pure non-call, non-branching args.
     .{
         .id = "OA-V2",
         .added_by = "op-args-1b",
@@ -1728,13 +1732,6 @@ pub const rows = [_]Row{
                 .before = &.{"rmsNormResidualRoute"},
                 .first = "op_contract.validate",
                 .require_route_switch = true,
-                .forbidden_after = &.{
-                    "isRowContiguous",
-                    "isMlxMathOrder",
-                    "supportsNax",
-                    "getNaxOpPso",
-                },
-                .forbid_vt_kind_after = true,
             },
         },
     },
