@@ -38,8 +38,11 @@ module QuickProof
       policy.tsv
     ].freeze
 
+    # packages/quickproof/gate/ holds the proof gate and its pins (gate/README.md):
+    # a bump of the pinned llvmlean commit or LLVM release is a gate-surface change.
     GATE_SURFACE_PREFIXES = %w[
       .github/workflows/
+      packages/quickproof/gate/
       packages/quickproof/plugins/generators/
     ].freeze
 
