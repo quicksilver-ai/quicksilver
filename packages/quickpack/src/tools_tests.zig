@@ -286,70 +286,126 @@ test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP ser
 
     const commit_sha = "2222222222222222222222222222222222222222";
     const secret_tok = "hf_real_curl_\"quoted\"_\\slash_tok";
-    const port_file = try std.fmt.allocPrint(alloc, "{s}/port", .{abs_root});
-    defer alloc.free(port_file);
-    const server_py = try std.fmt.allocPrint(alloc,
-        \\import http.server, json, sys
-        \\EXPECTED = 'Bearer ' + {s}
-        \\SHA = '{s}'
-        \\class H(http.server.BaseHTTPRequestHandler):
-        \\    def log_message(self, *a): pass
-        \\    def do_GET(self):
-        \\        if self.headers.get('Authorization') != EXPECTED:
-        \\            self.send_response(401); self.end_headers(); return
-        \\        if self.path.startswith('/api/models/org/priv/revision/'):
-        \\            body = json.dumps({{'sha': SHA}}).encode()
-        \\        elif self.path.startswith('/api/models/org/priv/tree/'):
-        \\            body = json.dumps([
-        \\                {{'type': 'file', 'path': 'LICENSE', 'size': 12}},
-        \\                {{'type': 'file', 'path': 'data.bin', 'size': 5}},
-        \\            ]).encode()
-        \\        elif self.path.endswith('/LICENSE'):
-        \\            body = b'MIT License\n'
-        \\        elif self.path.endswith('/data.bin'):
-        \\            body = b'hello'
-        \\        else:
-        \\            self.send_response(404); self.end_headers(); return
-        \\        self.send_response(200)
-        \\        self.send_header('Content-Length', str(len(body)))
-        \\        self.end_headers()
-        \\        self.wfile.write(body)
-        \\srv = http.server.HTTPServer(('127.0.0.1', 0), H)
-        \\with open(sys.argv[1], 'w') as f:
-        \\    f.write(str(srv.server_address[1]))
-        \\for _ in range(4):
-        \\    srv.handle_request()
-        \\
-    , .{ "\"hf_real_curl_\\\"quoted\\\"_\\\\slash_tok\"", commit_sha });
-    defer alloc.free(server_py);
-    try tmp.dir.writeFile(io, .{ .sub_path = "srv.py", .data = server_py });
-    const srv_path = try std.fmt.allocPrint(alloc, "{s}/srv.py", .{abs_root});
-    defer alloc.free(srv_path);
+    const expected_auth = "Bearer " ++ secret_tok;
 
-    var srv_child = try std.process.spawn(io, .{
-        .argv = &.{ "python3", srv_path, port_file },
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .inherit,
-    });
-    defer srv_child.kill(io);
+    // Bind 127.0.0.1:0 in-process before starting curl: zero external processes, zero polling.
+    const bind_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try bind_addr.listen(io, .{ .reuse_address = true });
+    const port = server.socket.address.getPort();
+    try std.testing.expect(port != 0);
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |p| alloc.free(p);
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
-        if (tmp.dir.readFileAlloc(io, "port", alloc, .limited(64))) |p| {
-            if (p.len > 0) {
-                port_str = p;
-                break;
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io_ctx: std.Io,
+        auth_val: []const u8,
+        sha: []const u8,
+        authed_requests: std.atomic.Value(u32) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn writeAllFd(fd: std.posix.fd_t, data: []const u8) void {
+            var off: usize = 0;
+            while (off < data.len) {
+                const rc = std.c.write(fd, data[off..].ptr, data.len - off);
+                if (rc > 0) {
+                    off += @intCast(rc);
+                } else if (rc < 0 and std.posix.errno(rc) == .INTR) {
+                    continue;
+                } else break;
             }
-            alloc.free(p);
-        } else |_| {}
-        var empty: [0]std.posix.pollfd = .{};
-        _ = std.posix.poll(&empty, 20) catch {};
+        }
+
+        fn serve(self: *@This()) void {
+            var served: usize = 0;
+            while (served < 4 and !self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.srv.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&pfd, 100) catch break;
+                if (ready == 0) continue;
+                var stream = self.srv.accept(self.io_ctx) catch break;
+                defer stream.close(self.io_ctx);
+                served += 1;
+                const fd = stream.socket.handle;
+
+                var req_buf: [8192]u8 = undefined;
+                var req_len: usize = 0;
+                while (req_len < req_buf.len) {
+                    const rc = std.c.read(fd, req_buf[req_len..].ptr, req_buf.len - req_len);
+                    if (rc > 0) {
+                        req_len += @intCast(rc);
+                        if (std.mem.indexOf(u8, req_buf[0..req_len], "\r\n\r\n") != null) break;
+                    } else if (rc < 0 and std.posix.errno(rc) == .INTR) {
+                        continue;
+                    } else break;
+                }
+                const req = req_buf[0..req_len];
+                const first_eol = std.mem.indexOf(u8, req, "\r\n") orelse continue;
+                const req_line = req[0..first_eol];
+                var parts = std.mem.splitScalar(u8, req_line, ' ');
+                _ = parts.next(); // method
+                const req_path = parts.next() orelse continue;
+
+                // Verify Authorization header matches exact escaped HF_TOKEN from curl -K - stdin.
+                var auth_ok = false;
+                var lines = std.mem.splitSequence(u8, req[first_eol + 2 ..], "\r\n");
+                while (lines.next()) |line| {
+                    if (line.len == 0) break;
+                    if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                        const hdr_name = std.mem.trim(u8, line[0..colon], " \t");
+                        const hdr_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                        if (std.ascii.eqlIgnoreCase(hdr_name, "authorization") and std.mem.eql(u8, hdr_val, self.auth_val)) {
+                            auth_ok = true;
+                        }
+                    }
+                }
+                if (!auth_ok) {
+                    writeAllFd(fd, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                _ = self.authed_requests.fetchAdd(1, .acq_rel);
+
+                var body_buf: [512]u8 = undefined;
+                const body: []const u8 = if (std.mem.startsWith(u8, req_path, "/api/models/org/priv/revision/"))
+                    std.fmt.bufPrint(&body_buf, "{{\"sha\":\"{s}\"}}", .{self.sha}) catch continue
+                else if (std.mem.startsWith(u8, req_path, "/api/models/org/priv/tree/"))
+                    "[{\"type\":\"file\",\"path\":\"LICENSE\",\"size\":12},{\"type\":\"file\",\"path\":\"data.bin\",\"size\":5}]"
+                else if (std.mem.endsWith(u8, req_path, "/LICENSE"))
+                    "MIT License\n"
+                else if (std.mem.endsWith(u8, req_path, "/data.bin"))
+                    "hello"
+                else {
+                    writeAllFd(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+
+                var hdr_buf: [256]u8 = undefined;
+                const hdr = std.fmt.bufPrint(
+                    &hdr_buf,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                    .{body.len},
+                ) catch continue;
+                writeAllFd(fd, hdr);
+                writeAllFd(fd, body);
+            }
+        }
+    };
+
+    var ctx: ServerCtx = .{
+        .srv = &server,
+        .io_ctx = io,
+        .auth_val = expected_auth,
+        .sha = commit_sha,
+    };
+    const srv_thread = try std.Thread.spawn(.{}, ServerCtx.serve, .{&ctx});
+    defer {
+        ctx.stop.store(true, .release);
+        srv_thread.join();
+        server.deinit(io);
     }
-    try std.testing.expect(port_str != null);
-    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
     defer alloc.free(base_url);
 
     const sys_path = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
@@ -378,7 +434,7 @@ test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP ser
     });
     defer le.deinit(alloc);
     try std.testing.expectEqualStrings(commit_sha, le.commit.?);
-    _ = srv_child.wait(io) catch {};
+    try std.testing.expectEqual(@as(u32, 4), ctx.authed_requests.load(.acquire));
 }
 
 test "tools (T3, I2): untrusted git rows enforce -c flags, GIT_TERMINAL_PROMPT=0, GIT_CEILING_DIRECTORIES, and per-tool env allowlist" {
@@ -574,6 +630,9 @@ test "tools (T6): streaming tar_list accepts 1,000,000 entries (>16 MiB) and ref
         \\  *over_1m.tar)
         \\    awk 'BEGIN { for (i=1; i<=1000001; i++) printf "-rw-r--r-- 0/0 1 2026-01-01 00:00 pkg/f%d\n", i }'
         \\    ;;
+        \\  *long_line.tar)
+        \\    dd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\0' 'a'
+        \\    ;;
         \\  *) exit 2 ;;
         \\esac
         \\
@@ -600,6 +659,14 @@ test "tools (T6): streaming tar_list accepts 1,000,000 entries (>16 MiB) and ref
         .archive_path = "over_1m.tar",
         .archive_verbose = true,
         .max_entries = 1_000_000,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    }));
+
+    // N2: single line >64 KiB without newline -> OutputTooLarge mid-stream.
+    try std.testing.expectError(tools.Error.OutputTooLarge, tools.run(alloc, io, .tar_list, .{
+        .archive_path = "long_line.tar",
+        .archive_verbose = false,
+        .max_entries = 100,
         .env_lookup = tools.EnvLookup.fromMap(&env_map),
     }));
 }
@@ -691,4 +758,86 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
     try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_VALUE_3=/dev/null"));
     try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_KEY_4=submodule.recurse"));
     try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_VALUE_4=false"));
+}
+
+test "tools (B1): failure prints last 8 KiB tail of stderr (20 KiB + FINAL-ERROR) and build_dep inherits stdout/stderr" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    try tmp.dir.createDirPath(io, "scratch_home");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    // Fake git writes 20 KiB of warning text followed by FINAL-ERROR to stderr, then exits 1.
+    try writeExecScript(fakebin_dir, io, "git",
+        \\#!/bin/sh
+        \\awk 'BEGIN { for (i=0; i<320; i++) printf "warning-line-%04d: padding-padding-padding-padding-padding-padding\n", i; print "FINAL-ERROR" }' >&2
+        \\exit 1
+        \\
+    );
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+
+    // Capture fd 2 (stderr) to a temp file around tools.run to assert what qpk actually prints.
+    const stderr_cap_path = try std.fmt.allocPrintSentinel(alloc, "{s}/captured_stderr.txt", .{abs_root}, 0);
+    defer alloc.free(stderr_cap_path);
+    const saved_stderr = std.c.dup(std.posix.STDERR_FILENO);
+    try std.testing.expect(saved_stderr >= 0);
+    defer {
+        _ = std.c.dup2(saved_stderr, std.posix.STDERR_FILENO);
+        _ = std.c.close(saved_stderr);
+    }
+    const cap_fd = try std.posix.openatZ(std.posix.AT.FDCWD, stderr_cap_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    _ = std.c.dup2(cap_fd, std.posix.STDERR_FILENO);
+    _ = std.c.close(cap_fd);
+
+    const run_err = tools.run(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{"status"},
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+
+    // Restore stderr immediately before assertions so test output is visible.
+    _ = std.c.dup2(saved_stderr, std.posix.STDERR_FILENO);
+
+    try std.testing.expectError(tools.Error.Exited, run_err);
+    const captured_err = try tmp.dir.readFileAlloc(io, "captured_stderr.txt", alloc, .limited(128 * 1024));
+    defer alloc.free(captured_err);
+    try std.testing.expect(std.mem.indexOf(u8, captured_err, "FINAL-ERROR") != null);
+
+    // Also verify build_dep inherits stdout and stderr live.
+    const stdout_cap_path = try std.fmt.allocPrintSentinel(alloc, "{s}/captured_stdout.txt", .{abs_root}, 0);
+    defer alloc.free(stdout_cap_path);
+    const saved_stdout = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(saved_stdout >= 0);
+    defer {
+        _ = std.c.dup2(saved_stdout, std.posix.STDOUT_FILENO);
+        _ = std.c.close(saved_stdout);
+    }
+    const out_fd = try std.posix.openatZ(std.posix.AT.FDCWD, stdout_cap_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    _ = std.c.dup2(out_fd, std.posix.STDOUT_FILENO);
+    _ = std.c.close(out_fd);
+
+    const scratch_home = try std.fmt.allocPrint(alloc, "{s}/scratch_home", .{abs_root});
+    defer alloc.free(scratch_home);
+    try tools.runVoid(alloc, io, .build_dep, .{
+        .cwd = .{ .path = abs_root },
+        .build_cmd = "echo BUILD-STDOUT-VISIBLE",
+        .build_home = scratch_home,
+        .ceiling_dir = abs_root,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+
+    _ = std.c.dup2(saved_stdout, std.posix.STDOUT_FILENO);
+    const captured_out = try tmp.dir.readFileAlloc(io, "captured_stdout.txt", alloc, .limited(64 * 1024));
+    defer alloc.free(captured_out);
+    try std.testing.expect(std.mem.indexOf(u8, captured_out, "BUILD-STDOUT-VISIBLE") != null);
 }

@@ -99,13 +99,14 @@ pub const PurposeSpec = struct {
     tool: []const u8,
     env_policy: EnvPolicy,
     uses_hf_secret: bool = false,
+    inherit_stdio: bool = false,
     stdout_mode: StdoutMode = .discard,
     deadline_ms: ?u64 = null,
 };
 
 pub const DEFAULT_STDOUT_CAP: usize = 16 * 1024 * 1024;
-pub const STDERR_CAPTURE_CAP: usize = 2 * 1024 * 1024;
-pub const STDERR_PRINT_CAP: usize = 8 * 1024;
+pub const STDERR_TAIL_CAP: usize = 8 * 1024;
+pub const MAX_ARCHIVE_LINE_BYTES: usize = 64 * 1024;
 pub const NON_DOWNLOAD_DEADLINE_MS: u64 = 120 * 1000;
 pub const MAX_HF_TOKEN_BYTES: usize = 4096;
 const MAX_PARENT_GIT_CONFIG: usize = 256;
@@ -186,6 +187,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .tool = "/bin/sh",
         .env_policy = .build,
         .uses_hf_secret = false,
+        .inherit_stdio = true,
         .stdout_mode = .discard,
         .deadline_ms = null,
     },
@@ -208,6 +210,7 @@ pub const EnvLookup = struct {
         };
     }
 
+    // TODO(ENV-O): route parent environment reads through packages/qsenv Config once ENV-O lands (#518).
     fn defaultGetEnv(_: ?*const anyopaque, key: [:0]const u8) ?[]const u8 {
         const ptr = std.c.getenv(key.ptr) orelse return null;
         return std.mem.span(ptr);
@@ -584,7 +587,67 @@ fn setNonBlocking(fd: std.posix.fd_t) void {
     _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | o_nonblock);
 }
 
-fn printFailureStderr(tool: []const u8, stderr_bytes: []const u8, status: Status) void {
+/// Fixed-size ring buffer retaining the LAST `STDERR_TAIL_CAP` (8 KiB) bytes of stderr
+/// so long warning streams cannot crowd out the final error message.
+const StderrTail = struct {
+    buf: [STDERR_TAIL_CAP]u8 = undefined,
+    len: usize = 0,
+    head: usize = 0,
+    truncated: bool = false,
+
+    fn append(self: *StderrTail, chunk: []const u8) void {
+        if (chunk.len == 0) return;
+        if (chunk.len >= STDERR_TAIL_CAP) {
+            @memcpy(&self.buf, chunk[chunk.len - STDERR_TAIL_CAP ..]);
+            self.len = STDERR_TAIL_CAP;
+            self.head = 0;
+            self.truncated = true;
+            return;
+        }
+        for (chunk) |b| {
+            self.buf[self.head] = b;
+            self.head = (self.head + 1) % STDERR_TAIL_CAP;
+            if (self.len < STDERR_TAIL_CAP) {
+                self.len += 1;
+            } else {
+                self.truncated = true;
+            }
+        }
+    }
+
+    fn toOwnedSlice(self: *const StderrTail, allocator: Allocator) Allocator.Error![]u8 {
+        const out = try allocator.alloc(u8, self.len);
+        if (self.len == 0) return out;
+        if (!self.truncated) {
+            @memcpy(out, self.buf[0..self.len]);
+        } else {
+            const first = STDERR_TAIL_CAP - self.head;
+            @memcpy(out[0..first], self.buf[self.head..STDERR_TAIL_CAP]);
+            @memcpy(out[first..], self.buf[0..self.head]);
+        }
+        return out;
+    }
+
+    fn printTail(self: *const StderrTail) void {
+        if (self.len == 0) return;
+        var flat: [STDERR_TAIL_CAP]u8 = undefined;
+        if (!self.truncated) {
+            @memcpy(flat[0..self.len], self.buf[0..self.len]);
+        } else {
+            const first = STDERR_TAIL_CAP - self.head;
+            @memcpy(flat[0..first], self.buf[self.head..STDERR_TAIL_CAP]);
+            @memcpy(flat[first..self.len], self.buf[0..self.head]);
+        }
+        const trimmed = std.mem.trim(u8, flat[0..self.len], " \t\r\n");
+        if (trimmed.len == 0) return;
+        if (self.truncated) {
+            std.debug.print("... [earlier stderr truncated; showing last {d} bytes]\n", .{trimmed.len});
+        }
+        std.debug.print("{s}\n", .{trimmed});
+    }
+};
+
+fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: Status) void {
     switch (status) {
         .exited => |code| std.debug.print("qpk: {s} exited with code {d}\n", .{ tool, code }),
         .signaled => |sig| std.debug.print("qpk: {s} terminated by signal {d}\n", .{ tool, sig }),
@@ -592,11 +655,7 @@ fn printFailureStderr(tool: []const u8, stderr_bytes: []const u8, status: Status
         .stopped => |sig| std.debug.print("qpk: {s} stopped by signal {d}\n", .{ tool, sig }),
         .unknown => |raw| std.debug.print("qpk: {s} terminated unexpectedly (status {d})\n", .{ tool, raw }),
     }
-    const trimmed = std.mem.trim(u8, stderr_bytes, " \t\r\n");
-    if (trimmed.len > 0) {
-        const shown = trimmed[0..@min(trimmed.len, STDERR_PRINT_CAP)];
-        std.debug.print("{s}\n", .{shown});
-    }
+    stderr_tail.printTail();
 }
 
 fn killHardAndReap(child: *std.process.Child, io: std.Io) void {
@@ -674,9 +733,9 @@ fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96) Er
             return Error.TimedOut;
         }
         const rem_ns = dl - now;
-        const sleep_ms: i32 = @intCast(@min(@divTrunc(rem_ns, std.time.ns_per_ms) + 1, 20));
-        var empty: [0]std.posix.pollfd = .{};
-        _ = std.posix.poll(&empty, sleep_ms) catch {};
+        const sleep_ms: i64 = @intCast(@max(@as(i96, 1), @min(@divTrunc(rem_ns, std.time.ns_per_ms) + 1, 20)));
+        const req: std.c.timespec = .{ .sec = 0, .nsec = @intCast(sleep_ms * std.time.ns_per_ms) };
+        _ = std.c.nanosleep(&req, null);
     }
 }
 
@@ -689,6 +748,7 @@ fn spawnAndRun(
     cwd: Cwd,
     child_env: *const std.process.Environ.Map,
     stdin_data: ?[]const u8,
+    inherit_stdio: bool,
     stdout_mode: StdoutMode,
     max_entries: usize,
     deadline_ms: ?u64,
@@ -704,8 +764,8 @@ fn spawnAndRun(
         .environ_map = child_env,
         .cwd = child_cwd,
         .stdin = if (stdin_data != null) .pipe else .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdout = if (inherit_stdio) .inherit else .pipe,
+        .stderr = if (inherit_stdio) .inherit else .pipe,
     }) catch |err| switch (err) {
         error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.InvalidExe, error.IsDir, error.NotDir => return Error.ToolNotFound,
         error.OutOfMemory => return Error.OutOfMemory,
@@ -725,8 +785,7 @@ fn spawnAndRun(
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer stdout_buf.deinit(allocator);
-    var stderr_buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer stderr_buf.deinit(allocator);
+    var stderr_tail: StderrTail = .{};
 
     var stdin_off: usize = 0;
     const stdin_bytes = stdin_data orelse &.{};
@@ -736,6 +795,7 @@ fn spawnAndRun(
     }
 
     var entry_count: usize = 0;
+    var cur_line_len: usize = 0;
     var has_partial_line = false;
     var scratch: [16384]u8 = undefined;
 
@@ -746,7 +806,7 @@ fn spawnAndRun(
             if (now >= dl) {
                 killHardAndReap(&child, io);
                 if (out_status) |st| st.* = .timed_out;
-                printFailureStderr(tool_label, stderr_buf.items, .timed_out);
+                printFailureStderr(tool_label, &stderr_tail, .timed_out);
                 return Error.TimedOut;
             }
             const rem_ms = @divTrunc(dl - now, std.time.ns_per_ms);
@@ -826,6 +886,8 @@ fn spawnAndRun(
                             .bytes => |cap| {
                                 if (stdout_buf.items.len + chunk.len > cap) {
                                     killHardAndReap(&child, io);
+                                    std.debug.print("qpk: {s} stdout exceeded limit of {d} bytes\n", .{ tool_label, cap });
+                                    stderr_tail.printTail();
                                     return Error.OutputTooLarge;
                                 }
                                 try stdout_buf.appendSlice(allocator, chunk);
@@ -834,13 +896,23 @@ fn spawnAndRun(
                                 for (chunk) |b| {
                                     if (b == '\n') {
                                         entry_count += 1;
+                                        cur_line_len = 0;
                                         has_partial_line = false;
                                         if (entry_count > max_entries) {
                                             killHardAndReap(&child, io);
+                                            std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, max_entries });
+                                            stderr_tail.printTail();
                                             return Error.ArchiveTooLarge;
                                         }
                                     } else {
+                                        cur_line_len += 1;
                                         has_partial_line = true;
+                                        if (cur_line_len > MAX_ARCHIVE_LINE_BYTES) {
+                                            killHardAndReap(&child, io);
+                                            std.debug.print("qpk: {s} archive listing line exceeded {d} bytes\n", .{ tool_label, MAX_ARCHIVE_LINE_BYTES });
+                                            stderr_tail.printTail();
+                                            return Error.OutputTooLarge;
+                                        }
                                     }
                                 }
                                 try stdout_buf.appendSlice(allocator, chunk);
@@ -851,6 +923,8 @@ fn spawnAndRun(
                             entry_count += 1;
                             if (entry_count > max_entries) {
                                 killHardAndReap(&child, io);
+                                std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, max_entries });
+                                stderr_tail.printTail();
                                 return Error.ArchiveTooLarge;
                             }
                         }
@@ -875,11 +949,7 @@ fn spawnAndRun(
                 while (true) {
                     const n_rc = std.c.read(child.stderr.?.handle, &scratch, scratch.len);
                     if (n_rc > 0) {
-                        const chunk = scratch[0..@intCast(n_rc)];
-                        if (stderr_buf.items.len < STDERR_CAPTURE_CAP) {
-                            const take = @min(chunk.len, STDERR_CAPTURE_CAP - stderr_buf.items.len);
-                            try stderr_buf.appendSlice(allocator, chunk[0..take]);
-                        }
+                        stderr_tail.append(scratch[0..@intCast(n_rc)]);
                     } else if (n_rc == 0) {
                         child.stderr.?.close(io);
                         child.stderr = null;
@@ -900,7 +970,7 @@ fn spawnAndRun(
     const status = waitWithDeadline(&child, io, deadline_ns) catch |err| {
         if (err == Error.TimedOut) {
             if (out_status) |st| st.* = .timed_out;
-            printFailureStderr(tool_label, stderr_buf.items, .timed_out);
+            printFailureStderr(tool_label, &stderr_tail, .timed_out);
         }
         return err;
     };
@@ -909,27 +979,27 @@ fn spawnAndRun(
     switch (status) {
         .exited => |code| {
             if (code != 0) {
-                printFailureStderr(tool_label, stderr_buf.items, status);
+                printFailureStderr(tool_label, &stderr_tail, status);
                 return Error.Exited;
             }
         },
         .signaled => {
-            printFailureStderr(tool_label, stderr_buf.items, status);
+            printFailureStderr(tool_label, &stderr_tail, status);
             return Error.Signaled;
         },
         .timed_out => {
-            printFailureStderr(tool_label, stderr_buf.items, status);
+            printFailureStderr(tool_label, &stderr_tail, status);
             return Error.TimedOut;
         },
         .stopped, .unknown => {
-            printFailureStderr(tool_label, stderr_buf.items, status);
+            printFailureStderr(tool_label, &stderr_tail, status);
             return Error.Signaled;
         },
     }
 
     return .{
         .stdout = try stdout_buf.toOwnedSlice(allocator),
-        .stderr = try stderr_buf.toOwnedSlice(allocator),
+        .stderr = try stderr_tail.toOwnedSlice(allocator),
         .status = status,
     };
 }
@@ -1072,6 +1142,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         args.cwd,
         &child_env,
         auth_cfg,
+        spec.inherit_stdio,
         spec.stdout_mode,
         effective_max_entries,
         deadline_ms,
