@@ -17,7 +17,7 @@ scripts:
   test-plugins: ruby plugins/test.rb
   coverage: bash coverage/run.sh
   mlx-coverage: bash quicksilver/abi/generate-coverage.sh --check
-  verify-receipt: ruby plugins/verify-receipt.rb
+  verify-receipt: ruby plugins/verify-receipt.rb --v2-fold
 libs:
   ziglean:
     source: github

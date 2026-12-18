@@ -20,6 +20,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: verdict-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -39,51 +43,56 @@ jobs:
       - name: Run base-branch Receipt v2 and GateSurface unit checks
         run: QUICKPROOF_POLICY="$PWD/base/policy.tsv" ruby base/packages/quickproof/plugins/receipt-test.rb
 
-      - name: Check gate-surface PR isolation and policy.tsv diff
-        if: github.event_name == 'pull_request_target' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request')
+      - name: Fetch exact target commit and check gate-surface PR isolation
         env:
-          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.workflow_run.pull_requests[0].base.sha || github.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
           PR_NUM: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
-        run: |
-          if [[ -n "$PR_NUM" ]]; then
-            git -C base fetch --no-tags origin "+refs/pull/${PR_NUM}/head:refs/remotes/origin/pr-head"
-          else
-            git -C base fetch --no-tags origin "$HEAD_SHA"
-          fi
-          git -C base cat-file -e "${HEAD_SHA}^{commit}"
-          set +e
-          ruby base/packages/quickproof/plugins/gate-surface.rb \
-            --base "$BASE_SHA" \
-            --head "$HEAD_SHA" \
-            --repo base \
-            --json-out gate-surface.json | tee gate-surface.txt
-          rc=$?
-          set -e
-          echo "gate_surface_rc=${rc}" >> "$GITHUB_ENV"
-
-      - name: Collect obligation generators (tokenless)
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || '' }}
           IS_PR: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') }}
         run: |
-          if [[ -f base/packages/quickproof/plugins/generators/collect.rb ]]; then
-            target_dir="base"
-            if [[ "$IS_PR" == "true" && -n "$HEAD_SHA" ]]; then
-              git -C base worktree add --detach "$PWD/pr-tree" "$HEAD_SHA"
-              target_dir="pr-tree"
+          if ! git -C base cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null; then
+            if [[ -n "$PR_NUM" ]]; then
+              git -C base fetch --no-tags origin "+refs/pull/${PR_NUM}/head:refs/remotes/origin/pr-head"
+            else
+              git -C base fetch --no-tags origin "$TARGET_SHA"
             fi
+          fi
+          git -C base cat-file -e "${TARGET_SHA}^{commit}"
+
+          if [[ "$IS_PR" == "true" ]]; then
             set +e
-            ruby base/packages/quickproof/plugins/generators/collect.rb "$target_dir" verdict-generators.json
+            ruby base/packages/quickproof/plugins/gate-surface.rb \
+              --base "$BASE_SHA" \
+              --head "$TARGET_SHA" \
+              --repo base \
+              --json-out gate-surface.json | tee gate-surface.txt
+            rc=$?
+            set -e
+            echo "gate_surface_rc=${rc}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Collect obligation generators on exact target tree (tokenless)
+        env:
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          git -C base worktree add --detach "$PWD/target-tree" "$TARGET_SHA"
+          collect_rc=0
+          if [[ -f base/packages/quickproof/plugins/generators/collect.rb ]]; then
+            set +e
+            ruby base/packages/quickproof/plugins/generators/collect.rb "$PWD/target-tree" verdict-generators.json
+            collect_rc=$?
             set -e
             if [[ ! -s verdict-generators.json ]]; then
-              printf '{"schema":"quickproof/generators/v2","generators":{}}\n' > verdict-generators.json
+              printf '{"schema":"quickproof/generators/v2","generators":{},"ok":false,"errors":["collect.rb produced no output"]}\n' > verdict-generators.json
+              collect_rc=${collect_rc:-1}
+              [[ "$collect_rc" -eq 0 ]] && collect_rc=1
             fi
           else
             # VL0.2 generators not yet merged: emit empty generator set so the ledger records unverified.
             printf '{"schema":"quickproof/generators/v2","generators":{}}\n' > verdict-generators.json
           fi
+          jq -n --arg sha "$TARGET_SHA" --argjson rc "$collect_rc" \
+            '{target_sha: $sha, collect_rc: $rc}' > collect-meta.json
 
       - name: Upload tokenless inputs for base-branch fold
         if: always()
@@ -92,6 +101,7 @@ jobs:
           name: verdict-inputs
           path: |
             verdict-generators.json
+            collect-meta.json
             gate-surface.json
             gate-surface.txt
           if-no-files-found: ignore
@@ -118,6 +128,7 @@ jobs:
 
       - name: Fold verdict ledger from base-branch policy.tsv
         env:
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
           IS_PR: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') }}
         run: |
           gate_failed=0
@@ -132,26 +143,50 @@ jobs:
             fi
           fi
 
+          collect_failed=0
+          collect_reason=""
+          if [[ ! -f collect-meta.json ]]; then
+            collect_failed=1
+            collect_reason="collect metadata missing"
+          else
+            meta_sha=$(jq -r '.target_sha // ""' collect-meta.json 2>/dev/null || echo "")
+            meta_rc=$(jq -r '.collect_rc // 1' collect-meta.json 2>/dev/null || echo "1")
+            if [[ "$meta_sha" != "$TARGET_SHA" ]]; then
+              collect_failed=1
+              collect_reason="collect target_sha mismatch"
+            elif [[ "$meta_rc" != "0" ]]; then
+              collect_failed=1
+              collect_reason="collect.rb exited ${meta_rc}"
+            fi
+          fi
+
           if [[ ! -f verdict-generators.json ]]; then
             printf '{"schema":"quickproof/generators/v2","generators":{}}\n' > verdict-generators.json
           fi
 
-          set +e
-          ruby packages/quickproof/plugins/verify-receipt.rb \
-            --v2-fold verdict-generators.json \
-            --policy policy.tsv \
-            --out verdict-ledger.json \
-            --status-json verdict-status.json \
-            --report > verdict-summary.txt 2> verdict-fold.err
-          fold_rc=$?
-          set -e
-
-          if [[ "$fold_rc" -ne 0 || ! -s verdict-status.json ]]; then
-            fold_err=$(head -n 1 verdict-fold.err 2>/dev/null || echo "verdict fold failed")
+          if [[ "$collect_failed" -ne 0 ]]; then
             ruby packages/quickproof/plugins/verify-receipt.rb \
-              --failure-status "fold error: ${fold_err}" \
+              --failure-status "collect error: ${collect_reason}" \
               --status-json verdict-status.json
-            printf 'fold error: %s\nverdict: unverified (passed=false)\n' "$fold_err" > verdict-summary.txt
+            printf 'collect error: %s\nverdict: unverified (passed=false)\n' "$collect_reason" > verdict-summary.txt
+          else
+            set +e
+            ruby packages/quickproof/plugins/verify-receipt.rb \
+              --v2-fold verdict-generators.json \
+              --policy policy.tsv \
+              --out verdict-ledger.json \
+              --status-json verdict-status.json \
+              --report > verdict-summary.txt 2> verdict-fold.err
+            fold_rc=$?
+            set -e
+
+            if [[ "$fold_rc" -ne 0 || ! -s verdict-status.json ]]; then
+              fold_err=$(head -n 1 verdict-fold.err 2>/dev/null || echo "verdict fold failed")
+              ruby packages/quickproof/plugins/verify-receipt.rb \
+                --failure-status "fold error: ${fold_err}" \
+                --status-json verdict-status.json
+              printf 'fold error: %s\nverdict: unverified (passed=false)\n' "$fold_err" > verdict-summary.txt
+            fi
           fi
 
           if [[ "$gate_failed" -ne 0 ]]; then
@@ -213,5 +248,6 @@ jobs:
           path: |
             verdict-ledger.json
             verdict-status.json
+            collect-meta.json
             gate-surface.json
           if-no-files-found: ignore

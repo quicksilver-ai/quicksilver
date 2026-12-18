@@ -97,9 +97,9 @@ module QuickProof
       raise ArgumentError, "git merge-base #{base} #{head} failed: #{mb_err.strip}" unless mb_st.success?
       mb = mb_out.strip
 
-      diff_out, diff_err, diff_st = Open3.capture3('git', '-C', repo, 'diff', '--name-only', mb, head)
+      diff_out, diff_err, diff_st = Open3.capture3('git', '-C', repo, 'diff', '-z', '--no-renames', '--name-only', mb, head)
       raise ArgumentError, "git diff #{mb}..#{head} failed: #{diff_err.strip}" unless diff_st.success?
-      changed = diff_out.split("\n").map(&:strip).reject(&:empty?)
+      changed = diff_out.split("\0").reject(&:empty?).map { |p| p.dup.force_encoding(Encoding::UTF_8) }
 
       base_pol = git_blob_or_nil(repo, mb, Policy::FILE_NAME)
       head_pol = git_blob_or_nil(repo, head, Policy::FILE_NAME)

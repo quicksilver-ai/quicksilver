@@ -240,6 +240,16 @@ module QuickProof
       data = JSON.parse(json_str)
       raise ArgumentError, 'generators payload must be an object' unless data.is_a?(Hash)
       raise ArgumentError, 'invalid generators schema' unless data['schema'] == GENERATORS_SCHEMA
+      if data.key?('ok') && data['ok'] != true
+        errs = data['errors'].is_a?(Array) ? data['errors'].join('; ') : data['errors'].to_s
+        raise ArgumentError, "generators payload reported ok=#{data['ok'].inspect}#{errs.empty? ? '' : ": #{errs}"}"
+      end
+      if data.key?('errors')
+        unless data['errors'].is_a?(Array) && data['errors'].empty?
+          errs = data['errors'].is_a?(Array) ? data['errors'].join('; ') : data['errors'].inspect
+          raise ArgumentError, "generators payload reported errors: #{errs}"
+        end
+      end
       gens = data['generators']
       raise ArgumentError, 'generators field must be an object' unless gens.is_a?(Hash)
       ledger = new(policy: policy, expected_generators: expected_generators, model_theorems: model_theorems)

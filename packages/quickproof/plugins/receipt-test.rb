@@ -1,4 +1,5 @@
 require "tmpdir"
+require "fileutils"
 require "open3"
 require_relative 'receipt'
 require_relative 'gate-surface'
@@ -309,7 +310,24 @@ drift_cases.each do |label, mut|
   cnt = l.reuse_from_base(proved_doc)
   abort "reuse_from_base must reject drift #{label}" unless cnt == 0 && !l.fold['passed']
 end
+alt_kind_policy = QuickProof::Policy.parse("unit_glob\tclaim_kind\trequired\nreq/*\talt-code-claim\tyes\n")
+l_kind = QuickProof::ReceiptV2.new(policy: alt_kind_policy, expected_generators: ['ast_kernels'])
+l_kind.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_ob('ast_kernels:req', 'req/ast_kernels')])
+abort 'reuse_from_base must reject policy_claim_kind drift' unless l_kind.reuse_from_base(proved_doc) == 0 && !l_kind.fold['passed']
 expect_v2_error('reuse-bad-schema') { reused_ledger.reuse_from_base({'schema' => 'wrong', 'obligations' => []}) }
+
+expect_v2_error('generators-ok-false') do
+  QuickProof::ReceiptV2.from_generators_json(
+    JSON.generate({'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA, 'ok' => false, 'errors' => ['failed metallib'], 'generators' => {}}),
+    policy: test_policy
+  )
+end
+expect_v2_error('generators-non-empty-errors') do
+  QuickProof::ReceiptV2.from_generators_json(
+    JSON.generate({'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA, 'ok' => true, 'errors' => ['partial failure'], 'generators' => {}}),
+    policy: test_policy
+  )
+end
 
 %w[
   .github/workflows/verdict.yml
@@ -395,6 +413,12 @@ Dir.mktmpdir do |dir|
 
   _, _, strict_st = Open3.capture3('ruby', cli, '--v2-fold', gen_file, '--strict')
   abort 'strict fold accepted unverified generators' if strict_st.success?
+
+  bad_ok_file = File.join(dir, 'gens_ok_false.json')
+  File.write(bad_ok_file, JSON.generate(gen_payload.merge('ok' => false, 'errors' => ['collect failed'])))
+  _, bad_ok_err, bad_ok_st = Open3.capture3('ruby', cli, '--v2-fold', bad_ok_file, '--policy', QuickProof::Policy.default_path)
+  abort 'CLI folded generators payload with ok=false' if bad_ok_st.success?
+  abort "missing ok=false error: #{bad_ok_err}" unless bad_ok_err.include?('ok=false')
 
   fail_status_file = File.join(dir, 'fail_status.json')
   _, ferr, fst = Open3.capture3('ruby', cli, '--failure-status', 'fold crashed: bad JSON', '--status-json', fail_status_file)
@@ -512,6 +536,8 @@ Dir.mktmpdir do |dir|
   File.write(File.join(repo_dir, 'policy.tsv'), "unit_glob\tclaim_kind\trequired\nqs_*\tbinary-symbol\tyes\n")
   Dir.mkdir(File.join(repo_dir, 'src'))
   File.write(File.join(repo_dir, 'src/a.zig'), "pub fn a() void {}\n")
+  FileUtils.mkdir_p(File.join(repo_dir, 'packages/quickproof/quicksilver'))
+  File.write(File.join(repo_dir, 'packages/quickproof/quicksilver/Audit.lean'), "def audit := 0\n")
   run_git.call('add', '.')
   run_git.call('commit', '-q', '-m', 'base')
   base_sha = run_git.call('rev-parse', 'HEAD')
@@ -528,5 +554,23 @@ Dir.mktmpdir do |dir|
   mix_sha = run_git.call('rev-parse', 'HEAD')
   _, _, gs_bad_st = Open3.capture3('ruby', gs_cli, '--base', base_sha, '--head', mix_sha, '--repo', repo_dir)
   abort 'gate-surface git mixed PR passed' if gs_bad_st.success?
+
+  run_git.call('checkout', '-q', '-b', 'rename-out', base_sha)
+  run_git.call('mv', 'packages/quickproof/quicksilver/Audit.lean', 'src/Audit_moved.lean')
+  File.write(File.join(repo_dir, 'src/a.zig'), "pub fn a() u32 { return 2; }\n")
+  run_git.call('commit', '-q', '-am', 'rename gate file out')
+  rename_sha = run_git.call('rev-parse', 'HEAD')
+  ren_out, _, ren_st = Open3.capture3('ruby', gs_cli, '--base', base_sha, '--head', rename_sha, '--repo', repo_dir)
+  abort "gate-surface missed renamed-out gate file: #{ren_out}" if ren_st.success? || !ren_out.include?('packages/quickproof/quicksilver/Audit.lean')
+
+  run_git.call('checkout', '-q', '-b', 'non-ascii-wf', base_sha)
+  FileUtils.mkdir_p(File.join(repo_dir, '.github/workflows'))
+  File.write(File.join(repo_dir, ".github/workflows/r\u00e9lease.yml"), "name: x\n")
+  File.write(File.join(repo_dir, 'src/a.zig'), "pub fn a() u32 { return 3; }\n")
+  run_git.call('add', '.')
+  run_git.call('commit', '-q', '-m', 'add non-ascii workflow plus code')
+  utf8_sha = run_git.call('rev-parse', 'HEAD')
+  utf8_out, _, utf8_st = Open3.capture3('ruby', gs_cli, '--base', base_sha, '--head', utf8_sha, '--repo', repo_dir)
+  abort "gate-surface missed non-ASCII workflow path: #{utf8_out}" if utf8_st.success? || !utf8_out.include?(".github/workflows/r\u00e9lease.yml")
 end
 puts 'Receipt v2 ledger checks passed'
