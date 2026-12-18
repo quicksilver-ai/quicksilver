@@ -116,6 +116,9 @@ pub fn acquireReaderLease(
     if (store_dir) |sd| {
         lease.store_fd = acquireShared(sd) catch |err| switch (err) {
             error.FileNotFound => null,
+            // The store folder is a symlink or not a directory: the owner's
+            // no-follow walk reports the same refusal.
+            error.SymLinkLoop, error.NotDir => return error.PathEscape,
             else => return err,
         };
     }

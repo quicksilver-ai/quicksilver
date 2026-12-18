@@ -1,0 +1,355 @@
+#!/bin/sh
+# Store path owner policy (#336): parser refusals, no-follow store walk,
+# missing-package-folder table and in-package symlinks. Local fixtures only.
+set -eu
+qpk=${1:?absolute qpk executable}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+unset QPK_RECIPES
+reject() {
+    if "$@" >log 2>&1; then
+        echo "unexpected success $*" >&2
+        exit 1
+    fi
+}
+reject_code() {
+    want=$1
+    shift
+    code=0
+    "$@" >log 2>&1 || code=$?
+    if [ "$code" -ne "$want" ]; then
+        echo "expected exit $want, got $code: $*" >&2
+        cat log >&2
+        exit 1
+    fi
+}
+fail_escape_reader() {
+    reject "$qpk" verify
+    grep -Fq "qpk verify: $1" log
+    reject "$qpk" licenses
+    grep -Fq "qpk licenses: $1" log
+    reject "$qpk" notices
+    grep -Fq "qpk notices: $2" log
+    reject "$qpk" path fixture
+    grep -Fq "qpk path: $3" log
+    if grep -q OUTSIDE-MARKER log; then
+        echo "reader leaked outside text" >&2
+        exit 1
+    fi
+}
+
+mkdir "$work/outside"
+mkdir -p "$work/outside/libs/fixture"
+printf 'MIT License\nCopyright 2026 OUTSIDE-MARKER\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/outside/libs/fixture/LICENSE"
+
+mkdir "$work/proj"
+cd "$work/proj"
+mkdir upstream home
+export QUICKPACK_HOME="$work/home"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+echo fixture > upstream/data
+cat > quickpack.yaml <<'YAML'
+package:
+  name: demo
+  version: 0.1.0
+  license: MIT
+scripts:
+  hello: echo RAN-HELLO
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+"$qpk" install --endpoint cpu --device dev-a
+cp quickpack.lock good.lock
+
+# Parse refusals: every reader refuses a non-canonical install_path before any
+# filesystem call, so a wrong slot cannot be named.
+for slot in .quickpack/kernels/fixture .quickpack/libs/other/fixture /tmp/abs/fixture ../fixture; do
+    sed "s|install_path: .quickpack/libs/fixture|install_path: $slot|" good.lock > quickpack.lock
+    for cmd in verify licenses notices list tree scan; do
+        reject "$qpk" "$cmd"
+        if grep -q OUTSIDE-MARKER log; then
+            echo "reader $cmd leaked outside text" >&2
+            exit 1
+        fi
+    done
+    reject "$qpk" path fixture
+    reject "$qpk" patch edit fixture data
+done
+cp good.lock quickpack.lock
+
+# Store symlinks: `.quickpack/libs` and `.quickpack/libs/fixture` replaced by
+# links to an outside folder. Every reader fails with PathEscape and prints no
+# outside text.
+cp -Rp .quickpack/libs/fixture "$work/saved-fixture"
+rm -rf .quickpack/libs
+ln -s "$work/outside/libs" .quickpack/libs
+fail_escape_reader "FAIL fixture: package folder is a symlink or wrong type" "package folder for 'fixture' is not accessible (symlink or wrong type)" "package folder for 'fixture' is a symlink or wrong type"
+reject "$qpk" notices --write "$work/notices-a.md"
+test ! -e "$work/notices-a.md"
+reject "$qpk" licenses --write-notices "$work/notices-b.md"
+test ! -e "$work/notices-b.md"
+reject_code 2 "$qpk" scan .quickpack
+grep -Fq "path-escape" log
+reject "$qpk" patch edit fixture data
+grep -q InvalidPath log
+reject "$qpk" install --frozen --offline
+if grep -q OUTSIDE-MARKER log; then
+    echo "symlinked kind folder leaked outside text" >&2
+    exit 1
+fi
+reject "$qpk" run hello
+grep -q PathEscape log
+if grep -q RAN-HELLO log || grep -q OUTSIDE-MARKER log; then
+    echo "qpk run executed or leaked on symlinked kind folder" >&2
+    exit 1
+fi
+rm .quickpack/libs
+mkdir -p .quickpack/libs
+ln -s "$work/outside/libs/fixture" .quickpack/libs/fixture
+fail_escape_reader "FAIL fixture: package folder is a symlink or wrong type" "package folder for 'fixture' is not accessible (symlink or wrong type)" "package folder for 'fixture' is a symlink or wrong type"
+reject "$qpk" run hello
+grep -q PathEscape log
+if grep -q RAN-HELLO log || grep -q OUTSIDE-MARKER log; then
+    echo "qpk run executed or leaked on symlinked package folder" >&2
+    exit 1
+fi
+reject "$qpk" patch edit fixture data
+grep -q InvalidPath log
+reject_code 2 "$qpk" scan .quickpack
+grep -Fq "path-escape" log
+# Publish scans the package directory first and refuses the symlink there;
+# either way it must not read outside text.
+reject "$qpk" publish --dry-run .
+if grep -q OUTSIDE-MARKER log; then
+    echo "publish leaked outside text" >&2
+    exit 1
+fi
+rm .quickpack/libs/fixture
+cp -Rp "$work/saved-fixture" .quickpack/libs/fixture
+# `.quickpack` itself replaced by a symlink. The reader lease refuses it before
+# any store reader opens it.
+cp -Rp .quickpack "$work/outside/quickpack"
+rm -rf .quickpack
+ln -s "$work/outside/quickpack" .quickpack
+for cmd in "verify" "licenses" "notices" "path fixture" "scan .quickpack" "run hello"; do
+    # shellcheck disable=SC2086
+    reject "$qpk" $cmd
+    grep -q PathEscape log
+    if grep -q OUTSIDE-MARKER log || grep -q RAN-HELLO log; then
+        echo "reader $cmd leaked outside text or ran script" >&2
+        exit 1
+    fi
+done
+reject "$qpk" patch edit fixture data
+grep -q InvalidPath log
+if grep -q OUTSIDE-MARKER log; then
+    echo "patch edit leaked outside text" >&2
+    exit 1
+fi
+reject "$qpk" publish --dry-run .
+if grep -q OUTSIDE-MARKER log; then
+    echo "publish leaked outside text" >&2
+    exit 1
+fi
+rm .quickpack
+cp -Rp "$work/outside/quickpack" .quickpack
+"$qpk" verify --endpoint cpu --device dev-a
+"$qpk" run hello >log 2>&1
+grep -Fq "RAN-HELLO" log
+
+# Missing package folder table: verify, publish, patch edit, path, licenses,
+# notices, licenses --write-notices, scan, install --frozen/--offline.
+rm -rf .quickpack/libs/fixture
+"$qpk" run hello >log 2>&1
+grep -Fq "RAN-HELLO" log
+reject "$qpk" verify --endpoint cpu --device dev-a
+grep -Fq "qpk verify: FAIL fixture: package folder is not installed" log
+reject "$qpk" publish --dry-run .
+grep -Fq "qpk publish: package 'fixture' not installed" log
+reject "$qpk" patch edit fixture data
+reject "$qpk" path fixture
+grep -Fq "qpk path: package 'fixture' is not installed" log
+reject_code 2 "$qpk" licenses
+grep -Fq "NOT INSTALLED" log
+reject_code 1 "$qpk" licenses --write-notices "$work/notices-c.md"
+grep -Fq "packages not installed: fixture" log
+test ! -e "$work/notices-c.md"
+reject "$qpk" notices
+grep -Fq "packages not installed: fixture" log
+reject "$qpk" notices --write "$work/notices-d.md"
+test ! -e "$work/notices-d.md"
+reject_code 2 "$qpk" scan .quickpack
+grep -Fq "package-missing" log
+reject "$qpk" install --offline --frozen --endpoint cpu --device dev-a
+grep -Fq "StoreMiss" log
+"$qpk" install --frozen --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device dev-a
+
+# In-package links: the scanner refuses symlinks during install (unchanged);
+# once installed, `qpk verify` and frozen preflight refuse a swapped-in link,
+# whether relative or escaping.
+mkdir "$work/proj2"
+cd "$work/proj2"
+mkdir upstream home
+export QUICKPACK_HOME="$work/home"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+echo payload > upstream/libfoo.dylib
+cat > quickpack.yaml <<'YAML'
+package:
+  name: links
+  version: 0.1.0
+  license: MIT
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+"$qpk" install --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device dev-a
+rm .quickpack/libs/fixture/libfoo.dylib
+ln -s libfoo.dylib .quickpack/libs/fixture/libfoo.1.dylib
+reject "$qpk" verify --endpoint cpu --device dev-a
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+rm .quickpack/libs/fixture/libfoo.1.dylib
+ln -s /tmp/escaping.dylib .quickpack/libs/fixture/libfoo.dylib
+reject "$qpk" verify --endpoint cpu --device dev-a
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+
+# Publish a sub-package with its own lock reads the sub-package's store, not
+# the caller's cwd store; an empty sub lock falls back to the project lock.
+mkdir -p "$work/root/upstream" "$work/root/sub/upstream"
+cd "$work/root"
+mkdir home
+export QUICKPACK_HOME="$work/home"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+echo root > upstream/data
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rootapp
+  version: 0.1.0
+  license: MIT
+libs:
+  rootdep:
+    source: path
+    path: upstream
+YAML
+"$qpk" install --endpoint cpu --device dev-a
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > sub/upstream/LICENSE
+echo sub > sub/upstream/data
+cat > sub/quickpack.yaml <<'YAML'
+package:
+  name: subapp
+  version: 0.1.0
+  license: MIT
+libs:
+  subdep:
+    source: path
+    path: upstream
+YAML
+(cd sub && "$qpk" install --endpoint cpu --device dev-a)
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3\n' > .quickpack/libs/rootdep/LICENSE
+"$qpk" publish --dry-run sub >log 2>&1
+grep -Fq "subapp@0.1.0" log
+if grep -q BLOCKED log; then
+    echo "publish of sub read the cwd store instead of the package store" >&2
+    exit 1
+fi
+printf 'version: 2\nresolution: null\npackages: {}\n' > sub/quickpack.lock
+reject "$qpk" publish --dry-run sub
+grep -Fq "LICENSE BLOCKED" log
+
+# Oversize `qpk patch edit` target (> 16 MiB) fails closed with FileTooBig,
+# writes no truncated patch file, and leaves quickpack.yaml unchanged.
+mkdir -p "$work/bigproj/upstream" "$work/bigproj/home"
+cd "$work/bigproj"
+export QUICKPACK_HOME="$work/bigproj/home"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+dd if=/dev/zero of=upstream/bigdata bs=1048576 count=16 2>/dev/null
+printf 'X' >> upstream/bigdata
+cat > quickpack.yaml <<'YAML'
+package:
+  name: bigpatch
+  version: 0.1.0
+  license: MIT
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+"$qpk" install --endpoint cpu --device dev-a
+cp quickpack.yaml quickpack.yaml.before
+reject "$qpk" patch edit fixture bigdata
+grep -q FileTooBig log
+test ! -e patches/fixture/bigdata
+cmp -s quickpack.yaml quickpack.yaml.before
+
+# 0-package lock with absent .quickpack: `qpk install --frozen [--offline]` is a
+# clean no-op, while a symlinked .quickpack still fails closed with PathEscape.
+mkdir -p "$work/emptyproj/home"
+cd "$work/emptyproj"
+export QUICKPACK_HOME="$work/emptyproj/home"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: emptyapp
+  version: 0.1.0
+  license: MIT
+YAML
+"$qpk" lock --endpoint cpu --device dev-a
+rm -rf .quickpack
+"$qpk" install --frozen --offline --endpoint cpu --device dev-a >log 2>&1
+grep -Fq "verified 0 locked packages" log
+"$qpk" install --frozen --endpoint cpu --device dev-a >log 2>&1
+grep -Fq "verified 0 locked packages" log
+ln -s "$work/outside" .quickpack
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+grep -q PathEscape log
+
+# `qpk run` exports QPK_ENTRY_*_LIB/_SYMBOL from an installed package's own
+# quickpack.yaml (no consumer-side entrypoint override).
+mkdir -p "$work/entryproj/upstream/lib" "$work/entryproj/home"
+cd "$work/entryproj"
+export QUICKPACK_HOME="$work/entryproj/home"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+printf 'stub' > upstream/lib/libfrompkg.dylib
+cat > upstream/quickpack.yaml <<'YAML'
+package:
+  name: fixture
+  version: 0.1.0
+  license: MIT
+entrypoints:
+  cpu:
+    library: lib/libfrompkg.dylib
+    symbol: pkg_entry_sym
+YAML
+cat > quickpack.yaml <<'YAML'
+package:
+  name: entryapp
+  version: 0.1.0
+  license: MIT
+scripts:
+  show_entry: 'printf "%s:%s\n" "$QPK_ENTRY_FIXTURE_LIB" "$QPK_ENTRY_FIXTURE_SYMBOL"'
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+"$qpk" install --endpoint cpu --device dev-a
+"$qpk" run show_entry --endpoint cpu --device dev-a >log 2>&1
+grep -Fq ".quickpack/libs/fixture/lib/libfrompkg.dylib:pkg_entry_sym" log
+
+# Oversize (> 4 MiB) installed dep manifest fails `qpk run` closed instead of
+# swallowing FileTooBig and running with empty QPK_ENTRY_* vars.
+{
+    printf 'package:\n  name: fixture\n  version: 0.1.0\n  license: MIT\n# '
+    dd if=/dev/zero bs=1048576 count=4 2>/dev/null | tr '\0' 'x'
+} > .quickpack/libs/fixture/quickpack.yaml
+reject "$qpk" run show_entry --endpoint cpu --device dev-a
+grep -q FileTooBig log
+if grep -Fq "pkg_entry_sym" log; then
+    echo "qpk run executed script despite oversize dep manifest" >&2
+    exit 1
+fi
+
+echo "Store path owner policy checks passed"

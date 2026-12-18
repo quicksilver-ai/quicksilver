@@ -2,6 +2,7 @@ const std = @import("std");
 const manifest = @import("manifest.zig");
 const patcher = @import("patcher.zig");
 const fetcher = @import("fetcher.zig");
+const store = @import("store.zig");
 const eq = std.mem.eql;
 
 fn capture(a: std.mem.Allocator, io: std.Io, name: []const u8, target: []const u8, path: []const u8) !void {
@@ -11,14 +12,28 @@ fn capture(a: std.mem.Allocator, io: std.Io, name: []const u8, target: []const u
     var lock = try manifest.Lockfile.parseFromYaml(a, bytes);
     defer lock.deinit();
     const entry = lock.findEntry(name) orelse return error.InstallDependencyFirst;
-    if (!std.mem.startsWith(u8, entry.install_path, manifest.STORE_DIR ++ "/")) return error.InvalidPath;
-    const source = try std.fs.path.join(a, &.{ entry.install_path, target });
-    defer a.free(source);
-    try patcher.validateTargetContained(a, ".", source);
+    if (!patcher.isSafePatchTargetRel(target)) return error.InvalidPath;
     const expected_hex = try manifest.validateLockedPin(entry);
-    const hash = try fetcher.sha256Path(a, entry.install_path);
+    var st = store.Store.open(a, ".", .live) catch |err| switch (err) {
+        error.NotInstalled => return error.InstallDependencyFirst,
+        error.PathEscape => return error.InvalidPath,
+        error.IoFailed => return error.IoFailed,
+    };
+    defer st.close();
+    var pkg = st.openPackage(entry.kind, entry.name) catch |err| switch (err) {
+        error.NotInstalled => return error.InstallDependencyFirst,
+        error.PathEscape => return error.InvalidPath,
+        error.IoFailed => return error.IoFailed,
+    };
+    defer pkg.close();
+    // Open the target through the package handle: every intermediate component
+    // and the leaf are opened without following symlinks; depth/dot segments
+    // are refused by the walker.
+    const file_fd = store.openTreeRegular(a, pkg.fd, target) catch return error.InvalidPath;
+    defer _ = std.c.close(file_fd);
+    const hash = try fetcher.hashTreeFd(a, pkg.fd);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &hash)) return error.ModifiedInstallation;
-    const content = try cwd.readFileAlloc(io, source, a, .limited(16 * 1024 * 1024));
+    const content = try store.readFdAlloc(a, file_fd, 16 * 1024 * 1024);
     defer a.free(content);
     try cwd.createDirPath(io, path[0..std.mem.lastIndexOfScalar(u8, path, '/').?]);
     const f = try cwd.createFile(io, path, .{ .exclusive = true });

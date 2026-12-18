@@ -13,6 +13,8 @@ const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const recipe = @import("recipe.zig");
+const store = @import("store.zig");
+const dep_manifest = @import("dep_manifest.zig");
 
 const VERSION = "0.6.0";
 const SKILL_MD = @embedFile("quickpack_skill");
@@ -831,30 +833,48 @@ fn cmdResolve(
             defer rc.deinit(allocator);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
-                const rel = try d.installRelPath(allocator);
-                defer allocator.free(rel);
-                resolved_opt = try manifest.loadDepEntrypoint(allocator, io, d, rel, rc.probe.endpoint);
+                var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
+                    error.NotInstalled => null,
+                    else => return err,
+                };
+                defer if (st) |*s| s.close();
+                if (st) |*s| {
+                    var pkg = s.openPackage(d.kind, d.name) catch |err| switch (err) {
+                        error.NotInstalled => null,
+                        else => return err,
+                    };
+                    defer if (pkg) |*p| p.close();
+                    if (pkg) |*p| {
+                        resolved_opt = try dep_manifest.loadDepEntrypoint(allocator, io, d, p, rc.probe.endpoint);
+                    }
+                }
             }
         } else |_| {}
 
         // If not in root manifest, probe `.quickpack/<kind>/<dep>/quickpack.yaml`.
         if (!found_via_manifest) {
-            for (manifest.DepKind.ALL) |kind| {
-                const cand = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{
-                    manifest.STORE_DIR,
-                    kind.storeSubdir(),
-                    dep_name,
-                });
-                defer allocator.free(cand);
-                if (try manifest.loadDepEntrypoint(allocator, io, null, cand, active_endpoint)) |found_ep| {
-                    resolved_opt = found_ep;
-                    break;
+            var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
+                error.NotInstalled => null,
+                else => return err,
+            };
+            defer if (st) |*s| s.close();
+            if (st) |*s| {
+                for (manifest.DepKind.ALL) |kind| {
+                    var pkg = s.openPackage(kind, dep_name) catch |err| switch (err) {
+                        error.NotInstalled => continue,
+                        else => return err,
+                    };
+                    defer pkg.close();
+                    if (try dep_manifest.loadDepEntrypoint(allocator, io, null, &pkg, active_endpoint)) |found_ep| {
+                        resolved_opt = found_ep;
+                        break;
+                    }
                 }
             }
         }
     } else {
         var m = blk_rm: {
-            if (manifest.loadDepManifest(allocator, io, ".")) |maybe_m| {
+            if (dep_manifest.loadDepManifestAt(allocator, io, ".")) |maybe_m| {
                 if (maybe_m) |loaded| break :blk_rm loaded;
             } else |err| return err;
             break :blk_rm try readManifest(allocator, io);
@@ -984,16 +1004,37 @@ fn cmdVerify(
         }
     }
 
+    // A symlinked store always fails PathEscape. A missing store is fine only
+    // when the lock has no packages (checked before the loop); with entries it
+    // fails as NotInstalled.
+    var st_opt = store.Store.openOptional(allocator, ".", .live) catch |err| switch (err) {
+        error.PathEscape => {
+            std.debug.print("qpk verify: FAIL {s}: store path is a symlink or wrong type\n", .{manifest.STORE_DIR});
+            return error.PathEscape;
+        },
+        error.IoFailed => return error.IoFailed,
+        error.NotInstalled => null,
+    };
+    defer if (st_opt) |*s| s.close();
+
     var ok: usize = 0;
     for (lf.entries.items) |*e| {
-        if (!std.mem.startsWith(u8, e.install_path, manifest.STORE_DIR ++ "/") or !manifest.isSafeRelPath(e.install_path)) {
-            std.debug.print("qpk verify: FAIL {s}: unsafe install_path '{s}'\n", .{ e.name, e.install_path });
-            return error.InvalidPath;
-        }
         const expected_hex = try manifest.validateLockedPin(e);
-        const got = try fetcher.sha256Path(allocator, e.install_path);
+        var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
+            error.NotInstalled => {
+                std.debug.print("qpk verify: FAIL {s}: package folder is not installed\n", .{e.name});
+                return error.NotInstalled;
+            },
+            error.PathEscape => {
+                std.debug.print("qpk verify: FAIL {s}: package folder is a symlink or wrong type\n", .{e.name});
+                return error.PathEscape;
+            },
+            error.IoFailed => return error.IoFailed,
+        };
+        defer pkg.close();
+        const got = try fetcher.hashTreeFd(allocator, pkg.fd);
         if (!std.ascii.eqlIgnoreCase(expected_hex, &got)) {
-            std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, e.install_path, e.sha256, got });
+            std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, e.sha256, got });
             return error.HashMismatch;
         }
         // Verify every locked patch file bit-for-bit so tampered or missing patches fail closed!
@@ -1222,7 +1263,9 @@ fn printTransitiveTree(
             std.debug.print(", cycle)\n", .{});
             continue;
         }
-        std.debug.print(") -> {s}\n", .{le.install_path});
+        const rel_path = store.lockInstallPath(lf.allocator, le.kind, le.name) catch return;
+        defer lf.allocator.free(rel_path);
+        std.debug.print(") -> {s}\n", .{rel_path});
 
         ancestors[anc_len] = le.name;
         printTransitiveTree(lf, le.name, depth + 1, ancestors, anc_len + 1);
@@ -1264,9 +1307,36 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
 
     std.debug.print("License Compliance & Attribution Audit ({d} locked package(s)):\n", .{lf.entries.items.len});
     var blocked_count: usize = 0;
+    var missing_count: usize = 0;
+    var st_opt = store.Store.openOptional(allocator, ".", .live) catch |err| switch (err) {
+        error.PathEscape => {
+            std.debug.print("qpk licenses: store path is a symlink or wrong type\n", .{});
+            return error.PathEscape;
+        },
+        error.IoFailed => return error.IoFailed,
+        error.NotInstalled => null,
+    };
+    defer if (st_opt) |*s| s.close();
     for (lf.entries.items) |*e| {
+        var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
+            error.NotInstalled => {
+                std.debug.print("  [{s}] {s} ({s}): NOT INSTALLED\n", .{
+                    e.kind.sectionPrefix(),
+                    e.name,
+                    if (e.transitive) "transitive" else "direct",
+                });
+                missing_count += 1;
+                continue;
+            },
+            error.PathEscape => {
+                std.debug.print("qpk licenses: FAIL {s}: package folder is a symlink or wrong type\n", .{e.name});
+                return error.PathEscape;
+            },
+            error.IoFailed => return error.IoFailed,
+        };
+        defer pkg.close();
         const is_code = e.kind == .backend or e.kind == .kernel or e.kind == .lib;
-        var rep = try license.checkPackageLicense(allocator, io, e.install_path, is_code, policy_opt);
+        var rep = try license.checkPackageLicense(allocator, io, &pkg, is_code, policy_opt);
         defer rep.deinit();
         const spdx = rep.primary_license orelse (e.license orelse "MISSING");
         const status = if (rep.blocked) "BLOCKED" else "OK";
@@ -1282,7 +1352,7 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
         });
         if (rep.blocked) {
             std.debug.print("    reason ({s}): {s}\n", .{
-                rep.block_path orelse e.install_path,
+                rep.block_path orelse pkg.path,
                 rep.block_reason orelse "disallowed by licenses policy",
             });
             blocked_count += 1;
@@ -1292,7 +1362,11 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
     if (write_notices) {
         const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
         const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
-        const notices_md = try lf.generateNotices(allocator, io, proj_name, proj_ver);
+        const st = if (st_opt) |*s| s else {
+            std.debug.print("qpk licenses: package store not installed; no notices written\n", .{});
+            std.process.exit(2);
+        };
+        const notices_md = try lf.generateNotices(allocator, io, st, proj_name, proj_ver);
         defer allocator.free(notices_md);
         try fetcher.writeFileNoFollow(allocator, notices_path, notices_md);
         std.debug.print("qpk licenses: wrote attribution notices to '{s}'\n", .{notices_path});
@@ -1300,6 +1374,10 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
 
     if (blocked_count > 0) {
         std.debug.print("qpk licenses: FAIL ({d} package(s) blocked by license policy)\n", .{blocked_count});
+        std.process.exit(2);
+    }
+    if (missing_count > 0) {
+        std.debug.print("qpk licenses: FAIL ({d} package(s) not installed)\n", .{missing_count});
         std.process.exit(2);
     }
 }
@@ -1334,7 +1412,19 @@ fn cmdNotices(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
     const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
-    const notices_md = try lf.generateNotices(allocator, io, proj_name, proj_ver);
+    var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
+        error.NotInstalled => {
+            std.debug.print("qpk notices: package store not installed (run `qpk install` first)\n", .{});
+            return error.NotInstalled;
+        },
+        error.PathEscape => {
+            std.debug.print("qpk notices: store path is a symlink or wrong type\n", .{});
+            return error.PathEscape;
+        },
+        error.IoFailed => return error.IoFailed,
+    };
+    defer st.close();
+    const notices_md = try lf.generateNotices(allocator, io, &st, proj_name, proj_ver);
     defer allocator.free(notices_md);
 
     if (write_file) {
@@ -1439,19 +1529,66 @@ fn cmdPublish(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     const resolution = @import("resolution.zig");
     var lf = try resolution.loadReader(allocator, io, lock_path, "qpk publish", true, "");
     defer lf.deinit();
+    var project_root: []const u8 = clean_dir;
     if (lf.entries.items.len == 0 and !std.mem.eql(u8, clean_dir, ".")) {
         const project_lock = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk publish", true, "");
         lf.deinit();
         lf = project_lock;
+        project_root = ".";
+    }
+
+    // Open the project root that owns the loaded lock. An empty lock has no
+    // package folders to read, so a missing store is fine there.
+    var pst: ?store.Store = store.Store.openOptional(allocator, project_root, .live) catch |err| switch (err) {
+        error.PathEscape => {
+            std.debug.print("qpk publish: store path is a symlink or wrong type\n", .{});
+            return error.PathEscape;
+        },
+        error.IoFailed => return error.IoFailed,
+        error.NotInstalled => null,
+    };
+    defer if (pst) |*s| s.close();
+    if (pst == null and lf.entries.items.len > 0) {
+        std.debug.print("qpk publish: package store not installed\n", .{});
+        return error.NotInstalled;
     }
 
     for (lf.entries.items) |*e| {
-        const dep_lic = try fetcher.runLicenseCheck(allocator, io, e.install_path, e.name, e.kind, policy_opt);
-        if (dep_lic) |dl| allocator.free(dl);
+        const s = if (pst) |*ps| ps else {
+            std.debug.print("qpk publish: package store not installed\n", .{});
+            return error.NotInstalled;
+        };
+        var pkg = s.openPackage(e.kind, e.name) catch |err| switch (err) {
+            error.NotInstalled => {
+                std.debug.print("qpk publish: package '{s}' not installed\n", .{e.name});
+                return error.NotInstalled;
+            },
+            error.PathEscape => {
+                std.debug.print("qpk publish: package folder for '{s}' is a symlink or wrong type\n", .{e.name});
+                return error.PathEscape;
+            },
+            error.IoFailed => return error.IoFailed,
+        };
+        defer pkg.close();
+        const is_code = e.kind == .backend or e.kind == .kernel or e.kind == .lib;
+        var rep = try license.checkPackageLicense(allocator, io, &pkg, is_code, policy_opt);
+        defer rep.deinit();
+        if (rep.blocked) {
+            std.debug.print("qpk: [LICENSE BLOCKED] '{s}' ({s}): detected '{s}' — {s}\n", .{
+                e.name,
+                rep.block_path orelse pkg.path,
+                rep.block_spdx orelse "UNKNOWN",
+                rep.block_reason orelse "disallowed license",
+            });
+            return error.LicenseCheckFailed;
+        }
     }
 
     // Gate 3: Auto-generate deterministic THIRD_PARTY_NOTICES.md attribution bundle.
-    const notices_md = try lf.generateNotices(allocator, io, m.name, target_ver);
+    const notices_md = if (pst) |*s|
+        try lf.generateNotices(allocator, io, s, m.name, target_ver)
+    else
+        try lf.generateNoticesEmpty(allocator, io, m.name, target_ver);
     defer allocator.free(notices_md);
     const notices_dest = if (notices_opt) |np|
         try allocator.dupe(u8, np)
@@ -1569,7 +1706,7 @@ fn cmdList(
     }
     std.debug.print("Dependencies ({d}):\n", .{m.deps.items.len});
     for (m.deps.items) |d| {
-        const rel = try d.installRelPath(allocator);
+        const rel = try store.lockInstallPath(allocator, d.kind, d.name);
         defer allocator.free(rel);
         const lock_ent = lf.findEntry(d.name);
 
@@ -1907,12 +2044,56 @@ pub fn main(init: std.process.Init) !void {
                 const resolution = @import("resolution.zig");
                 var lf = try resolution.loadReader(gpa, io, manifest.LOCK_FILE, "qpk scan", true, "");
                 defer lf.deinit();
+                var st = store.Store.open(gpa, ".", .live) catch |err| switch (err) {
+                    error.NotInstalled => {
+                        if (lf.entries.items.len > 0) {
+                            std.debug.print("[HIGH] {s} (package-missing): lock lists packages but the store is not installed\n", .{manifest.STORE_DIR});
+                            total_high += 1;
+                        }
+                        continue;
+                    },
+                    error.PathEscape => {
+                        std.debug.print("[HIGH] {s} (path-escape): store path is a symlink or wrong type\n", .{manifest.STORE_DIR});
+                        total_high += 1;
+                        continue;
+                    },
+                    error.IoFailed => {
+                        std.debug.print("[HIGH] {s} (store-unreadable): failed to open store\n", .{manifest.STORE_DIR});
+                        total_high += 1;
+                        continue;
+                    },
+                };
+                defer st.close();
                 for (lf.entries.items) |*le| {
-                    var lrep = try license.checkPackageLicense(gpa, io, le.install_path, true, policy_opt);
+                    var pkg = st.openPackage(le.kind, le.name) catch |err| switch (err) {
+                        error.NotInstalled => {
+                            const rel = try store.lockInstallPath(gpa, le.kind, le.name);
+                            defer gpa.free(rel);
+                            std.debug.print("[HIGH] {s} (package-missing): locked package folder is not installed\n", .{rel});
+                            total_high += 1;
+                            continue;
+                        },
+                        error.PathEscape => {
+                            const rel = try store.lockInstallPath(gpa, le.kind, le.name);
+                            defer gpa.free(rel);
+                            std.debug.print("[HIGH] {s} (path-escape): package folder is a symlink or wrong type\n", .{rel});
+                            total_high += 1;
+                            continue;
+                        },
+                        error.IoFailed => {
+                            const rel = try store.lockInstallPath(gpa, le.kind, le.name);
+                            defer gpa.free(rel);
+                            std.debug.print("[HIGH] {s} (store-unreadable): failed to open package folder\n", .{rel});
+                            total_high += 1;
+                            continue;
+                        },
+                    };
+                    defer pkg.close();
+                    var lrep = try license.checkPackageLicense(gpa, io, &pkg, true, policy_opt);
                     defer lrep.deinit();
                     if (lrep.blocked) {
                         std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
-                            lrep.block_path orelse le.install_path,
+                            lrep.block_path orelse pkg.path,
                             lrep.block_spdx orelse "UNKNOWN",
                             lrep.block_reason orelse "disallowed license",
                         });
@@ -1920,7 +2101,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
             } else {
-                var lrep = try license.checkPackageLicense(gpa, io, target, true, policy_opt);
+                var lrep = try license.checkPackageLicenseAt(gpa, io, target, true, policy_opt);
                 defer lrep.deinit();
                 if (lrep.blocked) {
                     std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
