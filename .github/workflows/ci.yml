@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
 jobs:
   route:
     uses: ./.github/workflows/darkbloom-route.yml
@@ -37,12 +41,14 @@ jobs:
       - name: License check (root LICENSE and Apache-2.0 in every package manifest)
         run: bash scripts/check-license.sh
 
-      - name: Static checks (zero @cImport)
+      - name: Static checks (zero @cImport, workflow pipefail)
         run: |
           if grep -rn "@cImport(" src/ packages/ build.zig; then
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi
+          ruby scripts/check-workflow-pipefail.rb
+          bash scripts/test-vl-d-c04.sh
 
       - name: Headless unit tests (`zig build test`)
         run: zig build test
@@ -77,7 +83,9 @@ jobs:
           bash scripts/test-qpk-projects.sh
           bash scripts/check-qpk-recovery.sh
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
-          ./zig-out/bin/qpk skill print | head -n 5
+          skill_out=$(./zig-out/bin/qpk skill print)
+          test -n "$skill_out"
+          printf '%s\n' "$skill_out" | sed -n '1,5p'
           ./zig-out/bin/qpk scan src/
           ./zig-out/bin/qpk scan packages/quickformats
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4)
