@@ -708,6 +708,23 @@ test "quickpack.monorepo: shorthand //subdir parsing and strict path-traversal r
     try std.testing.expect(!manifest.isSafeSubdir("-leading-dash"));
     try std.testing.expect(!manifest.isSafeSubdir(".git"));
     try std.testing.expect(!manifest.isSafeSubdir("pkg/.git/hooks"));
+    try std.testing.expect(!manifest.isSafeSubdir(".GIT"));
+    try std.testing.expect(!manifest.isSafeSubdir(".Git/config"));
+    try std.testing.expect(!manifest.isSafeSubdir("a/.gIt/hooks"));
+    try std.testing.expect(!manifest.isSafeSubdir(".git."));
+    try std.testing.expect(!manifest.isSafeSubdir(".git "));
+    try std.testing.expect(!manifest.isSafeSubdir(".GIT. /config"));
+    try std.testing.expect(!manifest.isSafeSubdir("git~1"));
+    try std.testing.expect(!manifest.isSafeSubdir("a/GIT~1/config"));
+    try std.testing.expect(!manifest.isSafeSubdir("git~12"));
+    try std.testing.expect(!manifest.isSafeSubdir("git~1."));
+    try std.testing.expect(!patcher.isSafePatchTargetRel(".GIT/config"));
+    try std.testing.expect(manifest.isSafeSubdir(".github/workflows"));
+    try std.testing.expect(manifest.isSafeSubdir(".gitignore"));
+    try std.testing.expect(manifest.isSafeSubdir("foo.git/src"));
+    try std.testing.expect(manifest.isSafeSubdir("git~foo"));
+    try std.testing.expect(manifest.isSafeSubdir("git~"));
+    try std.testing.expect(manifest.isSafeSubdir("mygit~1"));
     try std.testing.expect(!manifest.isSafeSubdir("C:/win/path"));
 
     // Shorthand specs with traversal subdirs MUST fail with `error.InvalidSubdir`.
