@@ -431,12 +431,31 @@ cat > "$work/proof_gate_mismatch_run.json" <<EOF
   ]
 }
 EOF
-expect_fail reject_pg_mismatched_record_run "!= top-level" \
+expect_fail reject_pg_mismatched_record_run "run_id 'other-run' != top-level" \
   env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_proved.json" QP_GENERATED="$work/ir_gen.json" \
   QP_PROOF_GATE="$work/proof_gate_mismatch_run.json" \
   QP_AUDIT_OUT="$work/ir_bad_pg.audit.json" "$LAKE_BIN" env lean Audit.lean
 test ! -e "$work/ir_bad_pg.audit.json"
 echo "OK reject_pg_mismatched_record_run_writes_no_json"
+
+# pg_case NAME EDIT PATTERN: proof_gate_ok.json with one field changed (EDIT, a Python statement on
+# `doc`) fails the audit with PATTERN.
+pg_case() {
+  python3 - "$work/proof_gate_ok.json" "$work/$1.json" "$2" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+exec(sys.argv[3])
+json.dump(doc, open(sys.argv[2], "w"))
+PY
+  expect_fail "$1" "$3" \
+    env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_proved.json" QP_GENERATED="$work/ir_gen.json" \
+    QP_PROOF_GATE="$work/$1.json" "$LAKE_BIN" env lean Audit.lean
+}
+pg_case reject_pg_bad_top_commit 'doc["commit_sha"] = "not-a-sha"' "invalid top-level commit_sha 'not-a-sha'"
+pg_case reject_pg_mismatched_record_commit 'doc["records"][0]["commit_sha"] = "1" * 40' \
+  "commit_sha '1111111111111111111111111111111111111111' != top-level"
+pg_case reject_pg_mismatched_record_workflow 'doc["records"][0]["workflow_identity"] = "other-wf"' \
+  "workflow_identity 'other-wf' != top-level"
 
 # 11b. Headless CI (no device fragments) -> stays unverified, emits structured JSON with caveats, exits non-zero.
 expect_fail ir_equiv_headless_no_device "INCOMPLETE: 1 obligation(s) unverified" \
