@@ -1,4 +1,5 @@
 """Generate direct calls for compatible native signatures, compare separate Metal processes."""
+import json
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,27 @@ for name in sorted(native):
         inputs='i,j'
     if inputs and name not in {'mlx_expand_dims','mlx_repeat_axis','mlx_topk','mlx_argpartition_axis'}:
         calls.append(f'RUN("{name}",{name}(&y,{inputs},s));')
+
+def rms_proved_shapes():
+    """The RMSNorm launch shapes the pair theorems state (src/rms_proved_shapes.json, written by
+    ProofGate.lean --shapes at the pinned llvmlean commit), as rms_shape(H, M, x_off, has_weight)
+    calls. Both providers choose their own threadgroup size and run every row, so shapes that
+    differ only in lsize or tgid are one call."""
+    proved = json.loads((root/'src/rms_proved_shapes.json').read_text())
+    if proved['schema'] != 'quickproof/proved-shapes/v1':
+        sys.exit('rms_proved_shapes.json: schema '+proved['schema'])
+    out = set()
+    for entry in proved['shapes']:
+        fields = [f.split('=') for f in entry['proved_shape'].split(',')]
+        if [k for k,_ in fields] != ['H','M','lsize','tgid','has_weight','x_align']:
+            sys.exit('rms_proved_shapes.json: fields of '+entry['proved_shape'])
+        v = {k:int(x) for k,x in fields}
+        if v['x_align'] % 2:
+            sys.exit('rms_proved_shapes.json: odd BF16 x_align in '+entry['proved_shape'])
+        out.add((v['H'],v['M'],v['x_align']//2,v['has_weight']))
+    return [f'rms_shape({h},{m},{o},{w});' for h,m,o,w in sorted(out)]
+
+rms_calls = rms_proved_shapes()
 
 def require_coverage(covered, total):
     # Keep both the validated baseline and the ratio as the ABI grows.
@@ -94,6 +116,7 @@ with tempfile.TemporaryDirectory() as path:
         f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
         for name in sorted(native))+'\n')
     (tmp/'generated.inc').write_text('\n'.join(calls))
+    (tmp/'rms_shapes.inc').write_text('\n'.join(rms_calls)+'\n')
     if sys.argv[1]=='--compile':
         subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only','-I'+sys.argv[2],
                         '-I'+str(tmp),str(here/'parity.c')],check=True)
@@ -109,8 +132,9 @@ with tempfile.TemporaryDirectory() as path:
               if 'stock comparison' in line} & native
     if mapped != both:
         sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    if ref.keys()!=actual.keys() or len(ref)!=len(calls)+82:
-        sys.exit(f'Incomplete comparison {len(ref)} for {len(calls)} generated cases')
+    # 83 fixed cases, the generated ones, and a random and an edge case per proved RMSNorm shape.
+    if ref.keys()!=actual.keys() or len(ref)!=len(calls)+2*len(rms_calls)+83:
+        sys.exit(f'Incomplete comparison {len(ref)} for {len(calls)} generated cases and {len(rms_calls)} RMSNorm shapes')
     failed=[]
     for name,(meta,data) in ref.items():
         shape,values=actual[name]

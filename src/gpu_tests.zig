@@ -5784,6 +5784,168 @@ test "gpu: caveat:precision_rmsnorm_H8192 — RMSNorm BF16 MLX-order at proved s
     }
 }
 
+/// One launch shape a pair theorem states (`proved_shape` in src/rms_proved_shapes.json).
+const RmsProvedShape = struct { H: u32, M: u32, lsize: u32, tgid: u32, has_weight: u32, x_align: u32 };
+
+/// Parses `H=..,M=..,lsize=..,tgid=..,has_weight=..,x_align=..`: exactly these fields, in this
+/// order (the proof gate renders llvmlean's `Shape.fields`). Another field set fails, so a new
+/// shape field reaches this probe as a failure, not as a field it ignores.
+fn parseRmsProvedShape(text: []const u8) !RmsProvedShape {
+    const keys = [_][]const u8{ "H", "M", "lsize", "tgid", "has_weight", "x_align" };
+    var vals: [keys.len]u32 = undefined;
+    var it = std.mem.splitScalar(u8, text, ',');
+    for (keys, &vals) |key, *v| {
+        const field = it.next() orelse return error.ProvedShapeFields;
+        const eq = std.mem.indexOfScalar(u8, field, '=') orelse return error.ProvedShapeFields;
+        if (!std.mem.eql(u8, field[0..eq], key)) return error.ProvedShapeFields;
+        v.* = try std.fmt.parseInt(u32, field[eq + 1 ..], 10);
+    }
+    if (it.next() != null) return error.ProvedShapeFields;
+    return .{ .H = vals[0], .M = vals[1], .lsize = vals[2], .tgid = vals[3], .has_weight = vals[4], .x_align = vals[5] };
+}
+
+test "gpu: RMSNorm proved-shape parser takes the gate's field list and nothing else" {
+    const s = try parseRmsProvedShape("H=4097,M=2,lsize=1024,tgid=1,has_weight=1,x_align=6");
+    try std.testing.expectEqual(RmsProvedShape{ .H = 4097, .M = 2, .lsize = 1024, .tgid = 1, .has_weight = 1, .x_align = 6 }, s);
+    for ([_][]const u8{
+        "H=4097,M=2,lsize=1024,tgid=1,has_weight=1",
+        "H=4097,M=2,lsize=1024,tgid=1,has_weight=1,x_align=6,extra=0",
+        "M=2,H=4097,lsize=1024,tgid=1,has_weight=1,x_align=6",
+        "H=4097,M=2,lsize=1024,tgid=1,has_weight=1,x_align=-6",
+        "H=4097,M=2,lsize,tgid=1,has_weight=1,x_align=6",
+    }) |bad| try std.testing.expect(std.meta.isError(parseRmsProvedShape(bad)));
+}
+
+/// Launch alignment of the RMSNorm pairs in bytes: `x_align` is the base address of `x` modulo
+/// this (llvmlean's widest access in the paired kernels, 4 BF16 = 8 bytes).
+const rms_launch_align: usize = 8;
+
+/// Runs the MLX-order BF16 RMSNorm at one proved shape through the public op and checks:
+/// (1) the exact intermediate-BF16-cast witness (x = 3, eps = 16, so 1/rms = 0.2 at every H);
+/// (2) random plus edge inputs: two runs are bit-identical, every row (so every threadgroup
+///     `tgid < M`) is within 1 BF16 ULP of the MLX-order reference, and when `x_align > 0` the
+///     sub-view result is bit-identical to the same data at an aligned base.
+fn runRmsProvedShape(ctx: *qs.Context, arena: anytype, s: RmsProvedShape) !void {
+    const reference = @import("rms_reference.zig");
+    const H: i32 = @intCast(s.H);
+    const M: i32 = @intCast(s.M);
+    const h_u: usize = s.H;
+    const n: usize = h_u * s.M;
+    const bf16_bytes = qs.DType.bfloat16.byteSize();
+    try std.testing.expect(s.x_align % bf16_bytes == 0 and s.x_align < rms_launch_align);
+    const x_off: usize = s.x_align / bf16_bytes;
+
+    // x as a sub-view whose base address is x_align modulo the launch alignment.
+    const x_pad = try arena.allocTensor(&.{@intCast(n + x_off)}, .bfloat16);
+    try std.testing.expectEqual(@as(usize, 0), x_pad.byte_offset % rms_launch_align);
+    const x = try (try x_pad.sliceDim0(x_off, n)).reshape(&.{ M, H });
+    try std.testing.expectEqual(@as(usize, s.x_align), x.byte_offset % rms_launch_align);
+    const w: ?qs.Tensor = if (s.has_weight != 0) try arena.allocTensor(&.{H}, .bfloat16) else null;
+    const y1 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+    const y2 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+    const xs = x.hostSlice(u16).?;
+
+    const Run = struct {
+        fn rms(c: *qs.Context, xx: qs.Tensor, ww: ?qs.Tensor, yy: qs.Tensor, eps: f32) !void {
+            var cb = try c.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.rmsNorm(c.dev, &c.pipelines, &enc, xx, ww, yy, eps);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+    };
+
+    // 1. Witness.
+    @memset(xs, qs.f32ToBf16(3.0));
+    const w_witness: f32 = if (w != null) 1.5 else 1.0;
+    if (w) |wt| @memset(wt.hostSlice(u16).?, qs.f32ToBf16(w_witness));
+    try Run.rms(ctx, x, w, y1, 16.0);
+    const expected = qs.f32ToBf16(reference.weighted(w_witness, 3.0, 0.2));
+    if (w != null) try std.testing.expectEqual(@as(u16, 0x3f67), expected);
+    for (y1.hostSlice(u16).?) |bits| try std.testing.expectEqual(expected, bits);
+
+    // 2. Random plus edge finite inputs.
+    const eps: f32 = 1e-6;
+    var rng: u64 = 0x51a7_298c_0000_0001 ^ (@as(u64, s.H) << 32) ^ (@as(u64, s.M) << 16) ^ s.x_align;
+    for (xs) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -3.0, 3.0));
+    if (w) |wt| for (wt.hostSlice(u16).?) |*v| {
+        v.* = qs.f32ToBf16(randUniform(&rng, 0.25, 2.0));
+    };
+    // Edge entries in the last row: +0, -0, small, and large of both signs.
+    const last = (h_u * (s.M - 1));
+    for ([_]u16{ 0x0000, 0x8000, qs.f32ToBf16(1e-3), qs.f32ToBf16(-16.0), qs.f32ToBf16(16.0) }, 0..) |bits, i| {
+        xs[last + i] = bits;
+    }
+    try Run.rms(ctx, x, w, y1, eps);
+    try Run.rms(ctx, x, w, y2, eps);
+    const y1s = y1.hostSlice(u16).?;
+    try std.testing.expectEqualSlices(u16, y1s, y2.hostSlice(u16).?);
+
+    if (x_off != 0) {
+        const x_aligned = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        try std.testing.expectEqual(@as(usize, 0), x_aligned.byte_offset % rms_launch_align);
+        @memcpy(x_aligned.hostSlice(u16).?, xs);
+        try Run.rms(ctx, x_aligned, w, y2, eps);
+        try std.testing.expectEqualSlices(u16, y1s, y2.hostSlice(u16).?);
+    }
+
+    for (0..s.M) |r| {
+        var sum_sq: f64 = 0.0;
+        for (0..h_u) |c| {
+            const fv: f64 = qs.bf16ToF32(xs[r * h_u + c]);
+            sum_sq += fv * fv;
+        }
+        const inv: f32 = @floatCast(1.0 / @sqrt(sum_sq / @as(f64, @floatFromInt(s.H)) + eps));
+        for (0..h_u) |c| {
+            const idx = r * h_u + c;
+            const wv: f32 = if (w) |wt| qs.bf16ToF32(wt.hostSlice(u16).?[c]) else 1.0;
+            const ref_bits = qs.f32ToBf16(reference.weighted(wv, qs.bf16ToF32(xs[idx]), inv));
+            const got_bits = y1s[idx];
+            const diff = if (got_bits >= ref_bits) got_bits - ref_bits else ref_bits - got_bits;
+            try std.testing.expect(diff <= 1);
+        }
+    }
+}
+
+test "gpu: caveat:precision_rmsnorm_proved_shapes — RMSNorm BF16 MLX-order at every proved launch shape" {
+    // The vendored output of `ProofGate.lean --shapes` at the pinned llvmlean commit: the shapes
+    // the RMSNorm pair theorems state. Fields not in this struct fail the parse.
+    const Entry = struct {
+        proved_shape: []const u8,
+        pair_id: []const u8,
+        op_family: []const u8,
+        name: []const u8,
+        claim_kind: []const u8,
+    };
+    const File = struct { shapes: []const Entry, schema: []const u8, llvmlean_commit: []const u8 };
+    const parsed = try std.json.parseFromSlice(File, std.testing.allocator, @embedFile("rms_proved_shapes.json"), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("quickproof/proved-shapes/v1", parsed.value.schema);
+    try std.testing.expect(parsed.value.shapes.len > 0);
+
+    qs.types.setMathOrder(.mlx);
+    defer qs.types.setMathOrder(null);
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    var ran: usize = 0;
+    for (parsed.value.shapes) |entry| {
+        try std.testing.expectEqualStrings("rms_norm", entry.op_family);
+        try std.testing.expect(std.mem.startsWith(u8, entry.pair_id, "qs_rms_norm_mlx_bf16__"));
+        const s = try parseRmsProvedShape(entry.proved_shape);
+        try std.testing.expect(s.H > 0 and s.M > 0 and s.tgid < s.M);
+        // Production launches one threadgroup size per H. A shape with another lsize is never
+        // dispatched, so no GPU run covers it.
+        if (s.lsize != qs.ops.rmsNormMlxThreads(s.H)) continue;
+        arena.reset();
+        try runRmsProvedShape(&ctx, &arena, s);
+        ran += 1;
+    }
+    try std.testing.expect(ran > 0);
+}
+
 test "gpu: caveat:air_fmuladd_fusion — Apple Metal GPU fmuladd fusion lowering consistency" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();

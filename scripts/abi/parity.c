@@ -147,6 +147,46 @@ static void memory_checks(void) {
     assert(cached==0);
 }
 
+static uint16_t bf16_bits(float f) {
+    union { float f; uint32_t u; } v={f};
+    return (uint16_t)((v.u+0x7fffu+((v.u>>16)&1u))>>16);
+}
+static float uniform(uint64_t *r,float lo,float hi) {
+    *r^=*r<<13; *r^=*r>>7; *r^=*r<<17;
+    return lo+(hi-lo)*(float)((*r>>40)&0xffffff)/16777216.f;
+}
+
+// One RMSNorm launch shape a pair theorem states (src/rms_proved_shapes.json, which parity.py
+// writes into rms_shapes.inc). x is a sub-view whose base lies x_off BF16 elements past the start
+// of its buffer, so its address modulo 8 is the shape's x_align. Random inputs, then the same
+// with edge values (+0, -0, small, large of both signs) at the start of the last row.
+static void rms_shape(int H,int M,int x_off,int has_weight) {
+    int n=M*H;
+    uint64_t r=0x51a7298c00000001ull^((uint64_t)H<<32)^((uint64_t)M<<16)^(uint64_t)x_off;
+    uint16_t *buf=malloc((size_t)(n+x_off)*sizeof(uint16_t)), *wbuf=malloc((size_t)H*sizeof(uint16_t));
+    for(int c=0;c<H;c++) wbuf[c]=bf16_bits(uniform(&r,.25f,2.f));
+    mlx_array w=has_weight?mlx_array_new_data(wbuf,(int[]){H},1,MLX_BFLOAT16):none;
+    free(wbuf);
+    for(int edge=0;edge<2;edge++){
+        for(int i=0;i<x_off;i++) buf[i]=0x5a5a;
+        for(int i=0;i<n;i++) buf[x_off+i]=bf16_bits(uniform(&r,-3.f,3.f));
+        if(edge){
+            uint16_t vals[]={0x0000,0x8000,bf16_bits(1e-3f),bf16_bits(-16.f),bf16_bits(16.f)};
+            for(int i=0;i<5;i++) buf[x_off+(M-1)*H+i]=vals[i];
+        }
+        mlx_array base=mlx_array_new_data(buf,(int[]){n+x_off},1,MLX_BFLOAT16);
+        mlx_array view=mlx_array_new(),x=mlx_array_new(),y=mlx_array_new();
+        OK(mlx_slice(&view,base,(int[]){x_off},1,(int[]){x_off+n},1,(int[]){1},1,s));
+        OK(mlx_reshape(&x,view,(int[]){M,H},2,s));
+        char id[80];
+        snprintf(id,sizeof id,"rms.bf16.proved.H%d.M%d.xoff%d.w%d.%s",H,M,x_off,has_weight,edge?"edge":"random");
+        RUN(id,mlx_fast_rms_norm(&y,x,w,1e-6f,s));
+        OK(mlx_array_free(y));OK(mlx_array_free(x));OK(mlx_array_free(view));OK(mlx_array_free(base));
+    }
+    free(buf);
+    if(has_weight) OK(mlx_array_free(w));
+}
+
 int main(void) {
     setbuf(stdout,NULL);
     s=mlx_default_gpu_stream_new();
@@ -255,9 +295,8 @@ int main(void) {
         RUN(t?"addmm.bf16":"addmm.f32",mlx_addmm(&y,a,a,INPUT(dt,5,64,64),1,1,s));
         RUN(t?"rms.bf16":"rms.f32",mlx_fast_rms_norm(&y,k,weight,1e-5f,s));
         if(t){
-            mlx_array x8192=INPUT(MLX_BFLOAT16,23,2,8192), w8192=INPUT(MLX_BFLOAT16,29,8192);
-            RUN("rms.bf16.H8192",mlx_fast_rms_norm(&y,x8192,w8192,1e-6f,s));
-            OK(mlx_array_free(x8192));
+            #include "rms_shapes.inc"
+            mlx_array w8192=INPUT(MLX_BFLOAT16,29,8192);
             uint16_t *nan_buf=malloc(4*8192*sizeof(uint16_t));
             for(int i=0;i<4*8192;i++) nan_buf[i]=0x3f80;
             nan_buf[0*8192+0]=0x7fc0;

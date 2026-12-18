@@ -1192,7 +1192,8 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{ "GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_WORKFLOW_REF" }, vars) |key, value| {
             if (value) |v| run_fixture.setEnvironmentVariable(key, v) else run_fixture.removeEnvironmentVariable(key);
         }
-        run_fixture.addArg("caveat-tests-incomplete.json");
+        // A path in the cache, never the working directory: these runs must write no file there.
+        _ = run_fixture.addOutputFileArg("caveat-tests-incomplete.json");
         run_fixture.expectStdErrMatch("caveat test runner: GithubProvenanceIncomplete");
         run_fixture.expectExitCode(1);
         test_step.dependOn(&run_fixture.step);
