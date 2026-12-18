@@ -76,9 +76,8 @@ Only `bind()` increments `pins` and only `complete(lease_id, outcome)` decrement
   - `step.pagedAppend`, `step.ropePagedAppend`, and `step.pagedAttention` take `(lease, layer, ...)`. Only `Step.wait` and `Step.deinit` complete a lease; `Step.cmd` is private; `DoubleBufferedScheduler.submitAsync` takes `*Step` and `waitSlot` calls `step.wait`.
   - Contiguous KV is `LedgerConfig.contiguous_mode = true` (one page per sequence, `page_size = capacity`).
   - Raw KV kernels move to private `src/kv/kernels.zig`. `kTensor`, `vTensor`, flat views, `PagedKVCache`, `PagedSequence`, `allocPage`/`freePage`, public `unpin`, and page generations are deleted. `recordCustom` and plugins receive no KV access.
-- **Lane B (Replay & Lean)**:
+- **Lane B (Replay)**:
   - Captured KV graphs tag the three table tensors with reserved patch IDs and record `(B, S, max_pages)`. `graph.replay` refuses KV graphs; only `pool.replay(step, graph, seqs, patches)` replays them by binding a lease with `pad_max_pages = max_pages` and `max_pages_limit = max_pages`. Column padding (`max_pages`) is performed by `Ledger.bind`; batch-row padding (`B` padded to the captured shape with inert rows) belongs to `KvPool.replay`. Arena compaction does not move patch tensors.
-  - Lean 4 verifies the ledger's page-ref/pin bounds, generation monotonicity/retirement, and in-order `len` advance rules.
 - **Lane C (`quickbatch` ABI v2, `quickengine` vtable v2)**:
   - `SlotPool`, `Scheduler`, and `RadixPrefixCache` borrow the same `*Ledger`.
   - `QB_ABI_VERSION` bumps to 2: `qb_ledger_create`/`destroy`, `u64` `SeqHandle` with `QB_ERR_STALE_HANDLE`, `qb_lease_bind`/`qb_lease_complete` for external executors, radix trim returns freed bytes (never raw page IDs).

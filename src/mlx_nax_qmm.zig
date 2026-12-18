@@ -1193,12 +1193,12 @@ test "selectDispatchPlan matches MLX quantized.cpp on 80-core M5 Ultra" {
     try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 8, 4096, 2048, 2));
     try std.testing.expectEqual(@as(u32, 4), qmmNaxKPartitionsFor(80, 8, 4096, 2048));
 
-    // Lean counterexample #12: K == 64 or K == 128 routes to qmv_quad (both Q4 and Q2, M=1 and M=2)
+    // dispatch counterexample #12: K == 64 or K == 128 routes to qmv_quad (both Q4 and Q2, M=1 and M=2)
     try std.testing.expectEqual(DispatchPlan.qmv_quad, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 256, 64, 4));
     try std.testing.expectEqual(DispatchPlan.qmv_quad, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 2, 256, 128, 4));
     try std.testing.expectEqual(DispatchPlan.qmv_quad, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 256, 128, 2));
 
-    // Lean counterexample #13: M == 1 with K % 512 != 0 (and K > 128) routes to qmv_general
+    // dispatch counterexample #13: M == 1 with K % 512 != 0 (and K > 128) routes to qmv_general
     try std.testing.expectEqual(DispatchPlan.qmv_general, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 2048, 256, 4));
     try std.testing.expectEqual(DispatchPlan.qmv_general, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 2048, 384, 2));
 

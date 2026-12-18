@@ -1,8 +1,6 @@
 # Quickpack verification
 
-[Quickpack epic](QUICKPACK-EPIC.md) · [Support and layout](QUICKPACK-SUPPORT.md) · [Lean verification](LEAN-VERIFICATION.md)
-
-The former hand-written Lean protocol models (`Quickpack.lean`, `Protocols.lean`) and `qpk-mutations.py` have been retired in favor of executable native Quickpack tests and automated LLVM IR verification for kernel equivalence (#298).
+[Quickpack epic](QUICKPACK-EPIC.md) · [Support and layout](QUICKPACK-SUPPORT.md)
 
 ## Executable verification
 

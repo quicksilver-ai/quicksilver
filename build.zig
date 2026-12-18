@@ -1147,78 +1147,6 @@ pub fn build(b: *std.Build) void {
     const gpu_step = b.step("gpu-test", "Run live Apple Silicon Metal + NAX GPU verification tests");
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
 
-    // The GPU caveat probes under their own runner, which writes the results file Audit.lean reads
-    // as QP_CAVEAT_TESTS (src/caveat_test_runner.zig).
-    const caveat_tests = b.addTest(.{
-        .filters = &.{"gpu: caveat:"},
-        .name = "quicksilver-caveat-test",
-        .root_module = gpu_test_mod,
-        .test_runner = .{ .path = b.path("src/caveat_test_runner.zig"), .mode = .simple },
-    });
-    const run_caveat = b.addRunArtifact(caveat_tests);
-    run_caveat.has_side_effects = true;
-    run_caveat.addArg(b.option([]const u8, "caveat-out", "Results file of `zig build caveat-tests` (default caveat-tests.json, relative to the run's working directory)") orelse "caveat-tests.json");
-    const caveat_step = b.step("caveat-tests", "Run the GPU caveat probes and write their results to -Dcaveat-out");
-    caveat_step.dependOn(&run_caveat.step);
-
-    const caveat_runner_tests = b.addTest(.{
-        .name = "caveat-test-runner",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/caveat_test_runner.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    test_step.dependOn(&b.addRunArtifact(caveat_runner_tests).step);
-
-    // The runner on fixture probes, one per status: in a CI run every result carries the run's
-    // provenance; outside one, none does. The device block depends on the host, so the check
-    // matches the tests block exactly.
-    const caveat_fixture = b.addTest(.{
-        .name = "caveat-runner-fixture",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/caveat_runner_fixture.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-        .test_runner = .{ .path = b.path("src/caveat_test_runner.zig"), .mode = .simple },
-    });
-    for ([_]struct { []const u8, bool }{ .{ "ci", true }, .{ "local", false } }) |case| {
-        const run_fixture = b.addRunArtifact(caveat_fixture);
-        run_fixture.expectExitCode(1);
-        if (case[1]) {
-            run_fixture.setEnvironmentVariable("GITHUB_RUN_ID", "fixture-run");
-            run_fixture.setEnvironmentVariable("GITHUB_SHA", "0123456789abcdef0123456789abcdef01234567");
-            run_fixture.setEnvironmentVariable("GITHUB_WORKFLOW_REF", "fixture/.github/workflows/ci.yml@refs/heads/main");
-        } else {
-            for ([_][]const u8{ "GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_WORKFLOW_REF" }) |key| run_fixture.removeEnvironmentVariable(key);
-        }
-        const results = run_fixture.addOutputFileArg("caveat-tests.json");
-        const expected_path = b.path(if (case[1]) "src/caveat_runner_fixture_ci.json" else "src/caveat_runner_fixture_local.json");
-        const check_cmd = b.addSystemCommand(&.{
-            "python3",
-            "-c",
-            "import pathlib, sys; got = pathlib.Path(sys.argv[1]).read_bytes(); exp = pathlib.Path(sys.argv[2]).read_bytes(); sys.exit(0 if exp and exp in got else f'caveat fixture mismatch: expected bytes from {sys.argv[2]} not found in {sys.argv[1]}')",
-        });
-        check_cmd.addFileArg(results);
-        check_cmd.addFileArg(expected_path);
-        test_step.dependOn(&check_cmd.step);
-    }
-    // Provenance is all three GITHUB_* variables, non-empty, or none: a run with only some of them,
-    // or one of them empty, stops before any probe runs.
-    for ([_][3]?[]const u8{ .{ "fixture-run", null, null }, .{ "fixture-run", "", "fixture/ci.yml@refs/heads/main" } }) |vars| {
-        const run_fixture = b.addRunArtifact(caveat_fixture);
-        for ([_][]const u8{ "GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_WORKFLOW_REF" }, vars) |key, value| {
-            if (value) |v| run_fixture.setEnvironmentVariable(key, v) else run_fixture.removeEnvironmentVariable(key);
-        }
-        run_fixture.addArg("caveat-tests-incomplete.json");
-        run_fixture.expectStdErrMatch("caveat test runner: GithubProvenanceIncomplete");
-        run_fixture.expectExitCode(1);
-        test_step.dependOn(&run_fixture.step);
-    }
-
     const cuda_driver_test_mod = b.createModule(.{
         .root_source_file = b.path("src/cuda_driver_test.zig"),
         .target = target,
@@ -1514,13 +1442,4 @@ pub fn build(b: *std.Build) void {
         bstep.dependOn(&binstall.step);
         backends_step.dependOn(&binstall.step);
     }
-
-    // Standalone Lean 4 formal verification checks (`zig build quickproof`) + combined gate (`zig build check`).
-    const quickproof_cmd = b.addSystemCommand(&.{ "bash", "packages/quickproof/check.sh" });
-    const quickproof_step = b.step("quickproof", "Run Lean 4 formal equivalence & barrier soundness checks (0 sorry, optional MLX_SRC pin)");
-    quickproof_step.dependOn(&quickproof_cmd.step);
-
-    const check_step = b.step("check", "Run both headless Zig unit tests (`test`) and Lean 4 formal proofs (`quickproof`)");
-    check_step.dependOn(test_step);
-    check_step.dependOn(quickproof_step);
 }

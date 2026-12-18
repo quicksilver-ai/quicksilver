@@ -530,8 +530,14 @@ check_wf_fail() {
 
 check_wf_pass() {
   local label="$1" dir="$2"
-  local out=""
-  if out="$(ruby "$CHECKER" "$dir" 2>&1)"; then
+  local pins="${3:-}"
+  local r=0 out=""
+  if [ -n "$pins" ]; then
+    out="$(ruby "$CHECKER" "$dir" "$pins" 2>&1)" || r=$?
+  else
+    out="$(ruby "$CHECKER" "$dir" 2>&1)" || r=$?
+  fi
+  if [ "$r" -eq 0 ]; then
     pass "$label"
   else
     fail "$label" "$out"
@@ -543,12 +549,13 @@ d_good_linux="$(wf_case fetch-ok-linux '          bash scripts/ci/fetch-pinned.s
 check_wf_pass "F04a fetch-pinned.sh with Linux pin on ubuntu-24.04 passes" "$d_good_linux"
 
 d_good_macos="$(wf_case fetch-ok-macos '          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
-          bash scripts/ci/fetch-pinned.sh lean
-          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 lean)' macos-15)"
-check_wf_pass "F04b fetch-pinned.sh with macOS pins on macos-15 passes" "$d_good_macos"
+          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)' macos-15)"
+check_wf_pass "F04b fetch-pinned.sh with macOS pin on macos-15 passes" "$d_good_macos"
 
-d_host_mismatch="$(wf_case fetch-host-mismatch '          bash scripts/ci/fetch-pinned.sh lean lean.zip' ubuntu-24.04)"
-check_wf_fail "F04c Darwin-only pin on ubuntu-24.04 refused by workflow checker" "$d_host_mismatch" 'has no pins.tsv entry for host "Linux-x86_64"'
+FX_DARWIN_ONLY="$(make_pins_fixture darwin-only-archive)"
+printf 'name\thost\tkind\tsource\tpin\ndarwin-tool\tDarwin-arm64\tarchive\thttps://example.com/darwin-tool.tar.xz\t%s\n' "$GOOD_SHA" > "$FX_DARWIN_ONLY/pins.tsv"
+d_host_mismatch="$(wf_case fetch-host-mismatch '          bash scripts/ci/fetch-pinned.sh darwin-tool tool.tar.xz' ubuntu-24.04)"
+check_wf_fail "F04c Darwin-only pin on ubuntu-24.04 refused by workflow checker" "$d_host_mismatch" 'has no pins.tsv entry for host "Linux-x86_64"' "$FX_DARWIN_ONLY/pins.tsv"
 
 d_url="$(wf_case fetch-inline-url "          bash scripts/ci/fetch-pinned.sh \"https://example.com/a.tar.xz\" \"$GOOD_SHA\" a.tar.xz")"
 check_wf_fail "F04d fetch-pinned.sh inline URL refused" "$d_url" "not an inline URL"
@@ -579,51 +586,10 @@ else
   fail "F04j unreadable workflow prints FAIL without Ruby traceback" "rc=$unreadable_rc out=$unreadable_out"
 fi
 
-GATE_RUN="$ROOT/packages/quickproof/gate/run.sh"
-if [ "$HOST_KEY" = "Darwin-arm64" ]; then
-  PINS_LLVM_SHA="$(bash "$FETCH" --sha256 llvm16)"
-  GATE_LLVM_SHA="$(bash "$GATE_RUN" --pin llvm_sha256)"
-  if [ -n "$PINS_LLVM_SHA" ] && [ "$PINS_LLVM_SHA" = "$GATE_LLVM_SHA" ]; then
-    pass "F04k1 pins.tsv llvm16 matches packages/quickproof/gate/run.sh --pin llvm_sha256"
-  else
-    fail "F04k1 pins.tsv llvm16 vs gate/run.sh --pin llvm_sha256" "pins=$PINS_LLVM_SHA gate=$GATE_LLVM_SHA"
-  fi
-fi
-
-GATE_BAD_DIR="$TMP/gate-malformed"
-mkdir -p "$GATE_BAD_DIR"
-cp "$GATE_RUN" "$GATE_BAD_DIR/run.sh"
-printf 'llvm_sha256 NOTHEX\n' > "$GATE_BAD_DIR/llvmlean.pin"
-rc_k4=0
-out_k4="$(bash "$GATE_BAD_DIR/run.sh" --pin llvm_sha256 2>&1)" || rc_k4=$?
-if [ "$rc_k4" -ne 0 ] && printf '%s' "$out_k4" | grep -Fq "malformed llvm_sha256"; then
-  pass "F04k4 gate/run.sh --pin llvm_sha256 fails closed on malformed sha256"
-else
-  fail "F04k4 gate/run.sh --pin malformed sha256" "rc=$rc_k4 out=$out_k4"
-fi
-
-rc_m1=0
-out_m1="$(CI=true env -u GATE_LLVM_TARBALL GATE_COMMIT_SHA=0000000000000000000000000000000000000000 \
-  GATE_RUN_ID=1 GATE_WORKFLOW_IDENTITY=ci bash "$GATE_RUN" "$TMP/gate-no-tarball.json" 2>&1)" || rc_m1=$?
-if [ "$rc_m1" -ne 0 ] && [ ! -e "$TMP/gate-no-tarball.json" ] && printf '%s' "$out_m1" | grep -Fq "GATE_LLVM_TARBALL is required in CI"; then
-  pass "F04m1 gate/run.sh refuses to run in CI without GATE_LLVM_TARBALL"
-else
-  fail "F04m1 gate/run.sh CI without GATE_LLVM_TARBALL" "rc=$rc_m1 out=$out_m1"
-fi
-
-rc_m2=0
-out_m2="$(CI=true GATE_LLVM_TARBALL="$TMP/no-such-llvm.tar.xz" GATE_COMMIT_SHA=0000000000000000000000000000000000000000 \
-  GATE_RUN_ID=1 GATE_WORKFLOW_IDENTITY=ci bash "$GATE_RUN" "$TMP/gate-missing-tarball.json" 2>&1)" || rc_m2=$?
-if [ "$rc_m2" -ne 0 ] && [ ! -e "$TMP/gate-missing-tarball.json" ] && printf '%s' "$out_m2" | grep -Fq "does not exist"; then
-  pass "F04m2 gate/run.sh refuses nonexistent GATE_LLVM_TARBALL"
-else
-  fail "F04m2 gate/run.sh nonexistent GATE_LLVM_TARBALL" "rc=$rc_m2 out=$out_m2"
-fi
-
-d_llvm_macos="$(wf_case fetch-llvm-macos '          bash scripts/ci/fetch-pinned.sh llvm16 llvm.tar.xz' macos-15)"
-check_wf_pass "F04l1 llvm16 pin passes on macos-15" "$d_llvm_macos"
-d_llvm_linux="$(wf_case fetch-llvm-linux '          bash scripts/ci/fetch-pinned.sh llvm16 llvm.tar.xz' ubuntu-24.04)"
-check_wf_fail "F04l2 Darwin-only llvm16 pin refused on ubuntu-24.04" "$d_llvm_linux" 'has no pins.tsv entry for host "Linux-x86_64"'
+d_darwin_macos="$(wf_case fetch-darwin-macos '          bash scripts/ci/fetch-pinned.sh darwin-tool tool.tar.xz' macos-15)"
+check_wf_pass "F04l1 Darwin-only archive pin passes on macos-15" "$d_darwin_macos" "$FX_DARWIN_ONLY/pins.tsv"
+d_darwin_linux="$(wf_case fetch-darwin-linux '          bash scripts/ci/fetch-pinned.sh darwin-tool tool.tar.xz' ubuntu-24.04)"
+check_wf_fail "F04l2 Darwin-only archive pin refused on ubuntu-24.04" "$d_darwin_linux" 'has no pins.tsv entry for host "Linux-x86_64"' "$FX_DARWIN_ONLY/pins.tsv"
 
 # --- Metal toolchain pin tests (xcode-metal-toolchain) ---
 FX_BAD_KIND="$(make_pins_fixture bad-kind)"

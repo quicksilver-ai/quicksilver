@@ -10,7 +10,6 @@
         "packages/fsopen",
         "packages/qsyaml",
         "packages/quickformats",
-        "packages/quickproof",
         "docs",
         "README.md",
     },

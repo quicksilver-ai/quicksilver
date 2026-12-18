@@ -4737,7 +4737,6 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
         "quickpack.yaml",
         "packages/quickpack/quickpack.yaml",
         "packages/quickdevice/quickpack.yaml",
-        "packages/quickproof/quickpack.yaml",
         "packages/quickengine/quickpack.yaml",
         "packages/quickbatch/quickpack.yaml",
         "packages/quickquant/quickpack.yaml",
@@ -4776,14 +4775,6 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
         var ov = try adapter.AdapterOverlay.parseFromYaml(alloc, txt);
         defer ov.deinit(alloc);
         try std.testing.expectEqualStrings("raw_asset", ov.kind.?);
-    }
-
-    {
-        const txt = try std.Io.Dir.cwd().readFileAlloc(io, "packages/quickproof/quickpack.lock", alloc, .limited(manifest.lock_max_bytes));
-        defer alloc.free(txt);
-        var lf = try manifest.Lockfile.parseFromYaml(alloc, txt);
-        defer lf.deinit();
-        try std.testing.expect(lf.entries.items.len >= 3);
     }
 }
 

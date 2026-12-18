@@ -6,7 +6,7 @@
 
 ## Reading guide
 
-This document preserves the original Metal migration rationale and benchmark context. For new work use the [engineering roadmap](EPIC.md), [Lean verification epic](LEAN-EPIC.md), [Metal execution design](METAL-DESIGN.md) and [Quickpack installation design](QUICKPACK-DESIGN.md). The execution design governs asynchronous lifetime and replay safety where the original walkthrough omits details.
+This document preserves the original Metal migration rationale and benchmark context. For new work use the [engineering roadmap](EPIC.md), [Metal execution design](METAL-DESIGN.md) and [Quickpack installation design](QUICKPACK-DESIGN.md). The execution design governs asynchronous lifetime and replay safety where the original walkthrough omits details.
 
 ## Summary
 

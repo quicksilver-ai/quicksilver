@@ -86,10 +86,6 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .version_module = .{ .label = "quickpack", .version = quickpack_version.VERSION } },
     },
     .{
-        .manifest_rel = "packages/quickproof/quickpack.yaml",
-        .source = .{ .exempt = "Lean 4 proof package; no Zig/C package semver constant" },
-    },
-    .{
         .manifest_rel = "packages/quickquant/quickpack.yaml",
         .source = .{ .version_module = .{ .label = "quickquant", .version = quickquant_version.VERSION } },
     },

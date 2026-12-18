@@ -1330,7 +1330,7 @@ test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches &
     try std.testing.expect(!einfos[6].has_strides); // Q_strides in header helper ignored
 }
 
-test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, and Lean trace fixtures" {
+test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, and trace fixtures" {
     const Mock = struct {
         var fail_commit: bool = false;
         var fail_wait: bool = false;
@@ -1577,7 +1577,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             "complete\t0\t2\t1\t2\tcompleted\n" ++
             "retire\t0\t2\t1\t2\tcompleted\n";
         try std.testing.expectEqualStrings(expected, rec.buf.items);
-        try expectMatchesFixture(alloc, "packages/quickproof/quicksilver/fixtures/scheduler-traces/corrected.tsv", rec.buf.items);
+        try expectMatchesFixture(alloc, "src/fixtures/scheduler-traces/corrected.tsv", rec.buf.items);
     }
 
     // 2. GPU failure poisons timeline until drained + resetTimeline installs a fresh event.
@@ -1623,7 +1623,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             "acquire\t1\t1\t0\t1\tnone\n" ++
             "commit\t1\t1\t0\t1\tnone\n";
         try std.testing.expectEqualStrings(expected_recovery, rec.buf.items);
-        try expectMatchesFixture(alloc, "packages/quickproof/quicksilver/fixtures/scheduler-traces/reset-recovery.tsv", rec.buf.items);
+        try expectMatchesFixture(alloc, "src/fixtures/scheduler-traces/reset-recovery.tsv", rec.buf.items);
     }
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.

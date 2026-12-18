@@ -7,6 +7,5 @@ docs/review-*/
 __pycache__/
 *.pyc
 .build/
-/quickproof-coverage/
 .quickpack/
 .qpk-history/

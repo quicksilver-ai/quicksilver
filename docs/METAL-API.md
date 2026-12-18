@@ -8,7 +8,7 @@
 |---|---:|---|
 | protect-qwen | 134 | Direct model references. Require a native implementation, wrapper coverage and regression evidence. Also protect the Quicksilver extension `mlx_slice_update_inplace` outside the upstream count. |
 | retain-native | 107 | Keep existing exports. Of these, 24 also occur in the pinned TurboNAX tree, 56 more have SDK references and 27 have neither signal. Check external C callers before considering removal. |
-| inference-extension | 15 | Native entry points with targeted Metal tests. See [math order and execution evidence](LEAN-VERIFICATION.md#math-order). |
+| inference-extension | 15 | Native entry points with targeted Metal tests. |
 | mlx-non-llm | 75 | Leave FFT, general linear algebra, signal windows and training transforms with upstream MLX for non-LLM callers. This is a candidate list, not automatic dispatch. |
 | defer | 330 | No demonstrated Qwen4 need. Leave unimplemented for now. Includes container helpers, additional indexing, model I/O, distributed execution and convolutions. Revisit by workload. |
 | outside-metal | 15 | CUDA-specific APIs stay outside the Metal plan. |
@@ -37,4 +37,4 @@ Existing M1 receipts under `~/qwen4-work/run-zero-mlx-smoke1/runs` show identica
 
 ## Native verification
 
-Use the [per-symbol test map](METAL-TESTS.tsv) to find the test sources for each export. The [verification guide](LEAN-VERIFICATION.md#differential-testing) distinguishes generated call sites, device comparisons and Lean claims. The [model receipt](QWEN4-PORT.md#2026-12-15-verification) records the separate end-to-end check. Changing the model or dispatch settings requires a new receipt.
+Use the [per-symbol test map](METAL-TESTS.tsv) to find the test sources for each export. The [model receipt](QWEN4-PORT.md#2026-12-15-verification) records the separate end-to-end check. Changing the model or dispatch settings requires a new receipt.
