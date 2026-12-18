@@ -470,12 +470,17 @@ pub fn rmsNorm(
     try enc.setTensorReadOnly(weight orelse x, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsRmsNormParams, &params, 3);
-    const tg_x: u32 = if (cuda) cuda_threads else if (use_mlx) blk: {
-        const needed = ceilDiv(H, 4);
-        const simd_rounded = ceilDiv(needed, 32) * 32;
-        break :blk @min(@max(simd_rounded, 32), 1024);
-    } else 256;
+    const tg_x: u32 = if (cuda) cuda_threads else if (use_mlx) rmsNormMlxThreads(H) else 256;
     try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ tg_x, 1, 1 });
+}
+
+/// Threads per threadgroup of the MLX-order Metal RMSNorm launch for row length `H`: four
+/// elements per thread, rounded up to whole SIMD groups, from 32 to 1024. The GPU caveat probe
+/// reads this to know which proved launch shapes production dispatches.
+pub fn rmsNormMlxThreads(H: u32) u32 {
+    const needed = ceilDiv(H, 4);
+    const simd_rounded = ceilDiv(needed, 32) * 32;
+    return @min(@max(simd_rounded, 32), 1024);
 }
 
 /// Exact Stock MLX 0.33.0 BF16 dot product (`matmul.cpp:1146-1192`, `dot.h:14-68`)
