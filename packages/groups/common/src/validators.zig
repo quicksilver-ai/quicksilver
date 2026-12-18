@@ -643,6 +643,96 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
     const v_fail_oc_path = try tmp.dir.realPathFileAlloc(io, "v_fail_oc.sh", allocator);
     defer allocator.free(v_fail_oc_path);
     try std.testing.expectError(ValidationError.BitcodeExtractionFailed, extractWithTestVerifier(allocator, io, v_fail_oc_path, dummy_path, "k"));
+
+    // 4. metal-readobj exiting non-zero while printing a valid header/FileSize -> InvalidMetallib.
+    try tmp.dir.createDir(io, "t_ro_nz", .default_dir);
+    const t_ro_nz_dir = try tmp.dir.realPathFileAlloc(io, "t_ro_nz", allocator);
+    defer allocator.free(t_ro_nz_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "t_ro_nz/metal-readobj",
+        .data = "#!/bin/sh\nprintf 'Format: MetalLib\\nMagicWord: MTLB\\nFileSize: 0x10\\n'\nexit 1\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "t_ro_nz/metal-nm",
+        .data = "#!/bin/sh\nprintf 'k\\n'\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const v_ro_nz = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_ro_nz_dir, t_ro_nz_dir, t_ro_nz_dir });
+    defer allocator.free(v_ro_nz);
+    try tmp.dir.writeFile(io, .{ .sub_path = "v_ro_nz.sh", .data = v_ro_nz });
+    const v_ro_nz_path = try tmp.dir.realPathFileAlloc(io, "v_ro_nz.sh", allocator);
+    defer allocator.free(v_ro_nz_path);
+    try std.testing.expectError(ValidationError.InvalidMetallib, validateWithTestVerifier(allocator, io, v_ro_nz_path, dummy_path, &.{"k"}));
+
+    // 5. metal-nm stdout past the 4 MiB limit -> InvalidMetallib (never ToolMissing).
+    try tmp.dir.createDir(io, "t_nm_ovf", .default_dir);
+    const t_nm_ovf_dir = try tmp.dir.realPathFileAlloc(io, "t_nm_ovf", allocator);
+    defer allocator.free(t_nm_ovf_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "t_nm_ovf/metal-readobj",
+        .data = "#!/bin/sh\nprintf 'Format: MetalLib\\nMagicWord: MTLB\\nFileSize: 0x10\\n'\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "t_nm_ovf/metal-nm",
+        .data = "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=5 2>/dev/null\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const v_nm_ovf = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_nm_ovf_dir, t_nm_ovf_dir, t_nm_ovf_dir });
+    defer allocator.free(v_nm_ovf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "v_nm_ovf.sh", .data = v_nm_ovf });
+    const v_nm_ovf_path = try tmp.dir.realPathFileAlloc(io, "v_nm_ovf.sh", allocator);
+    defer allocator.free(v_nm_ovf_path);
+    try std.testing.expectError(ValidationError.InvalidMetallib, validateWithTestVerifier(allocator, io, v_nm_ovf_path, dummy_path, &.{"k"}));
+
+    // 6. Artifact mutated (same size, different bytes) before post-nm hash re-check -> CannotReadArtifact.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mut_bytes.metallib", .data = "0123456789abcdef" });
+    const mut_bytes_path = try tmp.dir.realPathFileAlloc(io, "mut_bytes.metallib", allocator);
+    defer allocator.free(mut_bytes_path);
+    try tmp.dir.createDir(io, "t_mut_bytes", .default_dir);
+    const t_mut_bytes_dir = try tmp.dir.realPathFileAlloc(io, "t_mut_bytes", allocator);
+    defer allocator.free(t_mut_bytes_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "t_mut_bytes/metal-readobj",
+        .data = "#!/bin/sh\nprintf 'Format: MetalLib\\nMagicWord: MTLB\\nFileSize: 0x10\\n'\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "t_mut_bytes/metal-nm",
+        .data = "#!/bin/sh\nprintf 'fedcba9876543210' > \"$4\"\nprintf 'k\\n'\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const v_mut_bytes = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_mut_bytes_dir, t_mut_bytes_dir, t_mut_bytes_dir });
+    defer allocator.free(v_mut_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "v_mut_bytes.sh", .data = v_mut_bytes });
+    const v_mut_bytes_path = try tmp.dir.realPathFileAlloc(io, "v_mut_bytes.sh", allocator);
+    defer allocator.free(v_mut_bytes_path);
+    try std.testing.expectError(ValidationError.CannotReadArtifact, validateWithTestVerifier(allocator, io, v_mut_bytes_path, mut_bytes_path, &.{"k"}));
+
+    // 7. Artifact mutated (size changed) before post-nm re-check -> CannotReadArtifact.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mut_size.metallib", .data = "0123456789abcdef" });
+    const mut_size_path = try tmp.dir.realPathFileAlloc(io, "mut_size.metallib", allocator);
+    defer allocator.free(mut_size_path);
+    try tmp.dir.createDir(io, "t_mut_size", .default_dir);
+    const t_mut_size_dir = try tmp.dir.realPathFileAlloc(io, "t_mut_size", allocator);
+    defer allocator.free(t_mut_size_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "t_mut_size/metal-readobj",
+        .data = "#!/bin/sh\nprintf 'Format: MetalLib\\nMagicWord: MTLB\\nFileSize: 0x10\\n'\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "t_mut_size/metal-nm",
+        .data = "#!/bin/sh\nprintf '0123456789abcdefX' > \"$4\"\nprintf 'k\\n'\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const v_mut_size = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_mut_size_dir, t_mut_size_dir, t_mut_size_dir });
+    defer allocator.free(v_mut_size);
+    try tmp.dir.writeFile(io, .{ .sub_path = "v_mut_size.sh", .data = v_mut_size });
+    const v_mut_size_path = try tmp.dir.realPathFileAlloc(io, "v_mut_size.sh", allocator);
+    defer allocator.free(v_mut_size_path);
+    try std.testing.expectError(ValidationError.CannotReadArtifact, validateWithTestVerifier(allocator, io, v_mut_size_path, mut_size_path, &.{"k"}));
 }
 
 test "validators: Apple Metal toolchain reads real compiled metallib, refuses truncation/trailing bytes, extracts distinct AIR per function" {
