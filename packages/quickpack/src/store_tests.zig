@@ -1,0 +1,218 @@
+//! Tests for the store path owner (#336 PR 1): parser refusals, no-follow
+//! store walk, missing-folder policy and handle-based readers.
+
+const std = @import("std");
+const manifest = @import("manifest.zig");
+const fetcher = @import("fetcher.zig");
+const license = @import("license.zig");
+const store = @import("store.zig");
+
+const posix_c = struct {
+    extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+};
+
+fn symlinkPath(a: std.mem.Allocator, target: []const u8, path: []const u8) !void {
+    const tz = try a.dupeSentinel(u8, target, 0);
+    defer a.free(tz);
+    const pz = try a.dupeSentinel(u8, path, 0);
+    defer a.free(pz);
+    try std.testing.expectEqual(@as(c_int, 0), posix_c.symlink(tz.ptr, pz.ptr));
+}
+
+fn lockWithInstallPath(a: std.mem.Allocator, kind: []const u8, name: []const u8, install_path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a,
+        \\version: 2
+        \\resolution: null
+        \\packages:
+        \\  {s}:
+        \\    kind: {s}
+        \\    source: path
+        \\    resolved: upstream
+        \\    install_path: "{s}"
+        \\    sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        \\
+    , .{ name, kind, install_path });
+}
+
+test "store: parser refuses every non-canonical install_path" {
+    const a = std.testing.allocator;
+    const bad = [_]struct { kind: []const u8, name: []const u8, path: []const u8, want: anyerror }{
+        .{ .kind = "libs", .name = "demo", .path = "/abs/dir/demo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = "../demo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack/../../x/demo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack/demo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack/libs/other/demo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack/kernels/demo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = "demo2", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack/libs/Demo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = "./.quickpack/libs/demo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack//libs/demo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack/libs/demo/", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack\\libs\\demo", .want = error.InvalidEscape },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack/libs/de\x01mo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = "", .want = error.InvalidLockfile },
+    };
+    for (bad) |b| {
+        const text = try lockWithInstallPath(a, b.kind, b.name, b.path);
+        defer a.free(text);
+        try std.testing.expectError(b.want, manifest.Lockfile.parseFromYaml(a, text));
+    }
+    const good = try lockWithInstallPath(a, "libs", "demo", ".quickpack/libs/demo");
+    defer a.free(good);
+    var lf = try manifest.Lockfile.parseFromYaml(a, good);
+    defer lf.deinit();
+    try std.testing.expectEqual(@as(usize, 1), lf.entries.items.len);
+    const out = try lf.serialize(a);
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "    install_path: .quickpack/libs/demo\n") != null);
+}
+
+test "store: symlinked store components give PathEscape and no outside text" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const proj = try std.fmt.allocPrint(a, "{s}/project", .{root});
+    defer a.free(proj);
+    const proj_zp = try std.fmt.allocPrint(a, "{s}/project/.quickpack", .{root});
+    defer a.free(proj_zp);
+    const proj_libs = try std.fmt.allocPrint(a, "{s}/project/.quickpack/libs", .{root});
+    defer a.free(proj_libs);
+    const proj_pkg = try std.fmt.allocPrint(a, "{s}/project/.quickpack/libs/okpkg", .{root});
+    defer a.free(proj_pkg);
+    const outside = try std.fmt.allocPrint(a, "{s}/outside", .{root});
+    defer a.free(outside);
+    const outside_libs = try std.fmt.allocPrint(a, "{s}/outside/libs", .{root});
+    defer a.free(outside_libs);
+    const outside_pkg = try std.fmt.allocPrint(a, "{s}/outside/libs/okpkg", .{root});
+    defer a.free(outside_pkg);
+
+    try tmp.dir.createDirPath(io, "project/.quickpack/libs/okpkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/.quickpack/libs/okpkg/LICENSE",
+        .data = "MIT License\nCopyright 2026 Inside\nPermission is hereby granted, free of charge.\n",
+    });
+    try tmp.dir.createDirPath(io, "outside/libs/okpkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside/libs/okpkg/LICENSE",
+        .data = "MIT License\nCopyright 2026 OUTSIDE-MARKER\nPermission is hereby granted, free of charge.\n",
+    });
+
+    // 1. `.quickpack/libs` replaced by a symlink to outside/libs.
+    try cwd.deleteTree(io, proj_libs);
+    try symlinkPath(a, outside_libs, proj_libs);
+    {
+        var st = try store.Store.open(a, proj, .live);
+        defer st.close();
+        try std.testing.expectError(error.PathEscape, st.openPackage(.lib, "okpkg"));
+        try std.testing.expectError(error.PathEscape, st.openKind(.lib));
+    }
+
+    // 2. `.quickpack/libs/okpkg` symlinked to outside/libs/okpkg.
+    try cwd.deleteTree(io, proj_libs);
+    try tmp.dir.createDirPath(io, "project/.quickpack/libs");
+    try symlinkPath(a, outside_pkg, proj_pkg);
+    {
+        var st = try store.Store.open(a, proj, .live);
+        defer st.close();
+        try std.testing.expectError(error.PathEscape, st.openPackage(.lib, "okpkg"));
+    }
+
+    // 3. `.quickpack` itself replaced by a symlink to an outside folder.
+    try cwd.deleteTree(io, proj_zp);
+    try symlinkPath(a, outside, proj_zp);
+    try std.testing.expectError(error.PathEscape, store.Store.open(a, proj, .live));
+
+    // 4. Clean store reads the real path and the report never shows outside text.
+    try cwd.deleteFile(io, proj_zp);
+    try tmp.dir.createDirPath(io, "project/.quickpack/libs/okpkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/.quickpack/libs/okpkg/LICENSE",
+        .data = "MIT License\nCopyright 2026 Inside\nPermission is hereby granted, free of charge.\n",
+    });
+    {
+        var st = try store.Store.open(a, proj, .live);
+        defer st.close();
+        var pkg = try st.openPackage(.lib, "okpkg");
+        defer pkg.close();
+        try std.testing.expectEqualStrings(".quickpack/libs/okpkg", pkg.path);
+        var rep = try license.checkPackageLicense(a, io, &pkg, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings("MIT", rep.primary_license.?);
+    }
+}
+
+test "store: in-package symlink stays legal, escaping symlink refused by verifyGeneration" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const proj = try std.fmt.allocPrint(a, "{s}/project", .{root});
+    defer a.free(proj);
+    const store_root = try std.fmt.allocPrint(a, "{s}/project/.quickpack", .{root});
+    defer a.free(store_root);
+    const alias = try std.fmt.allocPrint(a, "{s}/project/.quickpack/libs/okpkg/lib/alias.txt", .{root});
+    defer a.free(alias);
+
+    try tmp.dir.createDirPath(io, "project/.quickpack/libs/okpkg/lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/okpkg/data.txt", .data = "v1\n" });
+    try symlinkPath(a, "../data.txt", alias);
+
+    var st = try store.Store.open(a, proj, .live);
+    defer st.close();
+    var pkg = try st.openPackage(.lib, "okpkg");
+    defer pkg.close();
+    const pkg_hex = try fetcher.hashTreeFd(a, pkg.fd);
+    const v2 = try manifest.formatTreeDigestV2(a, &pkg_hex);
+    defer a.free(v2);
+
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    try lf.entries.append(a, .{
+        .name = try a.dupe(u8, "okpkg"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try a.dupe(u8, "path:upstream"),
+        .sha256 = try a.dupe(u8, v2),
+    });
+    // Relative in-package symlink is legal and hashed as link text.
+    try fetcher.verifyGeneration(a, store_root, &lf);
+
+    // A symlink that escapes the package is refused.
+    try cwd.deleteFile(io, alias);
+    try symlinkPath(a, "/tmp/evil.dylib", alias);
+    try std.testing.expectError(error.PathEscape, fetcher.verifyGeneration(a, store_root, &lf));
+}
+
+test "store: missing package folder policy" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const proj = try std.fmt.allocPrint(a, "{s}/project", .{root});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "project/.quickpack/libs");
+
+    var st = try store.Store.open(a, proj, .live);
+    defer st.close();
+    try std.testing.expectError(error.NotInstalled, st.openPackage(.lib, "missing"));
+
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    try lf.entries.append(a, .{
+        .name = try a.dupe(u8, "missing"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try a.dupe(u8, "path:upstream"),
+        .sha256 = try a.dupe(u8, "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    });
+    try std.testing.expectError(error.PackageNotInstalled, lf.generateNotices(a, io, &st, "app", "0.1.0"));
+}

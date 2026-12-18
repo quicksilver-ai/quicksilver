@@ -2,6 +2,7 @@
 const std = @import("std");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
+const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
 pub fn load(a: Allocator, io: std.Io, required: bool) !manifest.Lockfile {
@@ -115,6 +116,7 @@ pub fn preflight(
     expected: [64]u8,
     offline: bool,
 ) !Replay {
+    _ = io;
     const locked = lf.resolution orelse {
         if (lf.legacy_v1) {
             std.debug.print("qpk: run qpk lock to migrate the v1 lock\n", .{});
@@ -132,11 +134,10 @@ pub fn preflight(
             return error.ResolutionDrift;
     }
     var replay: Replay = .warm;
+    var st_opt = try store.Store.openOptional(lf.allocator, ".", .live);
+    defer if (st_opt) |*s| s.close();
     for (lf.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
-        const path = try std.fmt.allocPrint(lf.allocator, "{s}/{s}/{s}", .{ manifest.STORE_DIR, e.kind.storeSubdir(), e.name });
-        defer lf.allocator.free(path);
-        if (!std.mem.eql(u8, path, e.install_path)) return error.InvalidLockfile;
         for (e.patches.items) |patch| {
             const actual = fetcher.sha256File(lf.allocator, patch.path) catch {
                 std.debug.print("qpk: unavailable patch {s} sha256={s} for ", .{ patch.path, patch.sha256 });
@@ -146,18 +147,25 @@ pub fn preflight(
             };
             if (!std.ascii.eqlIgnoreCase(&actual, patch.sha256)) return error.PatchDrift;
         }
-        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
-            if (err != error.FileNotFound) return err;
-            if (offline) {
-                std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
-                try report(lf, e, m.name);
-                std.debug.print("\n", .{});
-                return error.StoreMiss;
-            }
-            replay = .stage;
-            continue;
+        var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
+            error.NotInstalled => {
+                if (offline) {
+                    std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
+                    try report(lf, e, m.name);
+                    std.debug.print("\n", .{});
+                    return error.StoreMiss;
+                }
+                replay = .stage;
+                continue;
+            },
+            error.PathEscape => {
+                std.debug.print("qpk: store path for '{s}' is a symlink or wrong type\n", .{e.name});
+                return error.PathEscape;
+            },
+            error.IoFailed => return error.IoFailed,
         };
-        const got = try fetcher.sha256Path(lf.allocator, path);
+        defer pkg.close();
+        const got = try fetcher.hashTreeFd(lf.allocator, pkg.fd);
         if (!std.ascii.eqlIgnoreCase(&got, expected_hex)) return error.HashMismatch;
     }
     return replay;

@@ -20,6 +20,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qsyaml = @import("qsyaml");
+const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -453,52 +454,8 @@ pub fn extractSpdxFromHeader(header_text: []const u8) ?[]const u8 {
 }
 
 // ── File Helpers (No-Follow / Symlink Safe) ──────────────────────────────────
-
-fn lstatFileTypeZ(path_z: [*:0]const u8) ?u32 {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            std.posix.AT.FDCWD,
-            path_z,
-            std.os.linux.AT.SYMLINK_NOFOLLOW,
-            .{ .TYPE = true },
-            &stx,
-        );
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return stx.mode & std.c.S.IFMT;
-    } else {
-        var st: std.c.Stat = undefined;
-        const rc = std.c.fstatat(std.posix.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW);
-        if (std.posix.errno(rc) != .SUCCESS) return null;
-        return @as(u32, @intCast(st.mode)) & std.c.S.IFMT;
-    }
-}
-
-fn readRegularPrefixAlloc(allocator: Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
-    const pz = allocator.dupeSentinel(u8, path, 0) catch return null;
-    defer allocator.free(pz);
-
-    const fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        pz.ptr,
-        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
-        0,
-    ) catch return null;
-    defer _ = std.c.close(fd);
-
-    const ftype = lstatFileTypeZ(pz.ptr) orelse return null;
-    if (ftype != std.c.S.IFREG) return null;
-
-    const buf = allocator.alloc(u8, max_bytes) catch return null;
-    defer allocator.free(buf);
-    var total: usize = 0;
-    while (total < max_bytes) {
-        const n = std.posix.read(fd, buf[total..]) catch return null;
-        if (n == 0) break;
-        total += n;
-    }
-    return allocator.dupe(u8, buf[0..total]) catch null;
-}
+// All reads go through a `store.Dir` handle: opens use O_NOFOLLOW|O_NONBLOCK and
+// check S_IFREG on the same fd (store.readRegularPrefixAlloc).
 
 const LICENSE_FILENAMES = [_][]const u8{
     "LICENSE",
@@ -679,57 +636,45 @@ pub const LicenseReport = struct {
 fn scanSourceSpdxHeadersRec(
     allocator: Allocator,
     report: *LicenseReport,
-    dir_path: []const u8,
+    dir: *const store.Dir,
     depth: usize,
 ) Allocator.Error!void {
     if (depth > 32) return;
-    const dir_z = try allocator.dupeSentinel(u8, dir_path, 0);
-    defer allocator.free(dir_z);
+    const list = dir.openList() catch return;
+    defer _ = std.c.closedir(list);
 
-    const dir_fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        dir_z.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    ) catch return;
-
-    const dir = std.c.fdopendir(dir_fd) orelse {
-        _ = std.c.close(dir_fd);
-        return;
-    };
-    defer _ = std.c.closedir(dir);
-
-    while (std.c.readdir(dir)) |ent| {
+    while (std.c.readdir(list)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".git")) continue;
-        const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
-        defer allocator.free(child);
-        const child_z = try allocator.dupeSentinel(u8, child, 0);
-        defer allocator.free(child_z);
-
-        const ftype = lstatFileTypeZ(child_z.ptr) orelse continue;
-        if (ftype == std.c.S.IFDIR) {
-            try scanSourceSpdxHeadersRec(allocator, report, child, depth + 1);
-        } else if (ftype == std.c.S.IFREG and isSourceFileForSpdxScan(name)) {
-            if (readRegularPrefixAlloc(allocator, child, 4096)) |hdr| {
+        const child_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, name });
+        defer allocator.free(child_path);
+        const meta = dir.statChild(name) catch continue;
+        if (meta.ftype == std.c.S.IFDIR) {
+            var sub = dir.openSubdir(name) catch continue;
+            defer sub.close();
+            try scanSourceSpdxHeadersRec(allocator, report, &sub, depth + 1);
+        } else if (meta.ftype == std.c.S.IFREG and isSourceFileForSpdxScan(name)) {
+            if (dir.readRegularPrefix(name, 4096)) |hdr| {
                 defer allocator.free(hdr);
                 if (extractSpdxFromHeader(hdr)) |spdx| {
-                    try report.addFinding(child, spdx, true);
+                    try report.addFinding(child_path, spdx, true);
                 }
             }
         }
     }
 }
 
-/// Scans `pkg_dir` for all license declarations (`quickpack.yaml`, `LICENSE*`/`COPYING*`/`NOTICE*`,
-/// `Cargo.toml`, `package.json`, `pyproject.toml`, and per-file `SPDX-License-Identifier:` headers)
-/// and evaluates fail-closed compliance against `policy_opt`.
-/// When `is_code_pkg` is true (`backend`, `kernel`, `lib`), missing license metadata fails closed
-/// unless `policy.allow_unknown == true`.
+/// Scans the package directory behind `dir` for all license declarations
+/// (`quickpack.yaml`, `LICENSE*`/`COPYING*`/`NOTICE*`, `Cargo.toml`,
+/// `package.json`, `pyproject.toml`, and per-file `SPDX-License-Identifier:`
+/// headers) and evaluates fail-closed compliance against `policy_opt`.
+/// Every file is read through the handle; report paths use `dir.path`.
+/// When `is_code_pkg` is true (`backend`, `kernel`, `lib`), missing license
+/// metadata fails closed unless `policy.allow_unknown == true`.
 pub fn checkPackageLicense(
     allocator: Allocator,
     io: std.Io,
-    pkg_dir: []const u8,
+    dir: *const store.Dir,
     is_code_pkg: bool,
     policy_opt: ?*const LicensePolicy,
 ) Allocator.Error!LicenseReport {
@@ -737,15 +682,12 @@ pub fn checkPackageLicense(
     var report = LicenseReport.init(allocator);
     errdefer report.deinit();
 
-    const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
-    if (clean_dir.len == 0) return report;
-
     // 1. Check `quickpack.yaml` and synthesized `.quickpack-adapted.yaml` (`package.license`),
     //    so adapted packages are judged on their post-adapter manifest too.
     for ([_][]const u8{ "quickpack.yaml", ".quickpack-adapted.yaml" }) |manifest_name| {
-        const qpk_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, manifest_name });
+        const qpk_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, manifest_name });
         defer allocator.free(qpk_path);
-        if (readRegularPrefixAlloc(allocator, qpk_path, 256 * 1024)) |qtxt| {
+        if (dir.readRegularPrefix(manifest_name, 256 * 1024)) |qtxt| {
             defer allocator.free(qtxt);
             if (qsyaml.parse(allocator, qtxt, .{ .max_bytes = 256 * 1024 })) |doc_val| {
                 var doc = doc_val;
@@ -767,14 +709,12 @@ pub fn checkPackageLicense(
     var root_has_mit = false;
     var root_has_apache = false;
 
-    const dir_z = try allocator.dupeSentinel(u8, clean_dir, 0);
-    defer allocator.free(dir_z);
-    if (std.c.opendir(dir_z.ptr)) |dir| {
-        defer _ = std.c.closedir(dir);
-        while (std.c.readdir(dir)) |ent| {
+    if (dir.openList()) |list| {
+        defer _ = std.c.closedir(list);
+        while (std.c.readdir(list)) |ent| {
             const name = std.mem.sliceTo(&ent.name, 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, name });
+            const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, name });
             defer allocator.free(child);
 
             if (isNoticeFileName(name)) {
@@ -784,7 +724,7 @@ pub fn checkPackageLicense(
             }
             if (isLicenseFileName(name)) {
                 report.has_license_file = true;
-                if (readRegularPrefixAlloc(allocator, child, 64 * 1024)) |ltxt| {
+                if (dir.readRegularPrefix(name, 64 * 1024)) |ltxt| {
                     defer allocator.free(ltxt);
                     const fp = fingerprintLicenseText(ltxt) orelse "UNKNOWN";
                     try report.addFinding(child, fp, false);
@@ -794,21 +734,21 @@ pub fn checkPackageLicense(
                 continue;
             }
             if (std.mem.eql(u8, name, "Cargo.toml")) {
-                if (readRegularPrefixAlloc(allocator, child, 64 * 1024)) |ctxt| {
+                if (dir.readRegularPrefix(name, 64 * 1024)) |ctxt| {
                     defer allocator.free(ctxt);
                     if (parseTomlLicenseField(ctxt, "[package]")) |lic| {
                         try report.addFinding(child, lic, false);
                     }
                 }
             } else if (std.mem.eql(u8, name, "pyproject.toml")) {
-                if (readRegularPrefixAlloc(allocator, child, 64 * 1024)) |ptxt| {
+                if (dir.readRegularPrefix(name, 64 * 1024)) |ptxt| {
                     defer allocator.free(ptxt);
                     if (parseTomlLicenseField(ptxt, "[project]")) |lic| {
                         try report.addFinding(child, lic, false);
                     }
                 }
             } else if (std.mem.eql(u8, name, "package.json")) {
-                if (readRegularPrefixAlloc(allocator, child, 64 * 1024)) |jtxt| {
+                if (dir.readRegularPrefix(name, 64 * 1024)) |jtxt| {
                     defer allocator.free(jtxt);
                     if (parsePackageJsonLicense(allocator, jtxt)) |lic| {
                         defer allocator.free(lic);
@@ -817,10 +757,10 @@ pub fn checkPackageLicense(
                 }
             }
         }
-    }
+    } else |_| {}
 
     // 3. Scan all source files recursively for `SPDX-License-Identifier:` headers.
-    try scanSourceSpdxHeadersRec(allocator, &report, clean_dir, 0);
+    try scanSourceSpdxHeadersRec(allocator, &report, dir, 0);
 
     // 4. Determine primary license summary (handling dual-license `LICENSE-MIT` + `LICENSE-APACHE` cleanly).
     if (root_has_mit and root_has_apache) {
@@ -907,7 +847,7 @@ pub fn checkPackageLicense(
         if (!report.blocked and report.findings.items.len == 0) {
             if (!pol.allow_unknown and !allow_all) {
                 try report.setBlocked(
-                    clean_dir,
+                    dir.path,
                     "MISSING",
                     "no LICENSE/COPYING file, package.license, or SPDX-License-Identifier found (fail-closed)",
                 );
@@ -926,6 +866,37 @@ pub fn checkPackageLicense(
     return report;
 }
 
+/// Opens a caller-named directory (source adapter dir, staging install dir,
+/// CLI target) and runs `checkPackageLicense` on the handle. A missing
+/// directory produces the same fail-closed MISSING report as before.
+pub fn checkPackageLicenseAt(
+    allocator: Allocator,
+    io: std.Io,
+    pkg_dir: []const u8,
+    is_code_pkg: bool,
+    policy_opt: ?*const LicensePolicy,
+) !LicenseReport {
+    const clean = std.mem.trimEnd(u8, pkg_dir, "/");
+    if (clean.len == 0) return LicenseReport.init(allocator);
+    var dir = store.Dir.openPath(allocator, clean) catch |err| switch (err) {
+        error.NotInstalled => {
+            var report = LicenseReport.init(allocator);
+            const default_pol: LicensePolicy = .{};
+            const pol = policy_opt orelse &default_pol;
+            if (pol.check and !pol.allow_unknown and !pol.allowsWildcard()) {
+                report.setBlocked(clean, "MISSING", "no LICENSE/COPYING file, package.license, or SPDX-License-Identifier found (fail-closed)") catch {
+                    report.deinit();
+                    return error.OutOfMemory;
+                };
+            }
+            return report;
+        },
+        else => return error.IoFailed,
+    };
+    defer dir.close();
+    return checkPackageLicense(allocator, io, &dir, is_code_pkg, policy_opt);
+}
+
 /// Preserves root-level `LICENSE*` / `COPYING*` / `UNLICENSE*` and `NOTICE*` files from a monorepo
 /// staging root into an extracted subdir install directory when the subdir doesn't ship its own copies.
 pub fn preserveMonorepoAttribution(
@@ -938,24 +909,25 @@ pub fn preserveMonorepoAttribution(
     const clean_dst = std.mem.trimEnd(u8, install_dir, "/");
     if (clean_root.len == 0 or clean_dst.len == 0) return;
 
+    var src_dir = store.Dir.openPath(allocator, clean_root) catch return;
+    defer src_dir.close();
+    var dst_dir = store.Dir.openPath(allocator, clean_dst) catch return;
+    defer dst_dir.close();
+
     var dst_has_license = false;
     var dst_has_notice = false;
-    const dst_z = try allocator.dupeSentinel(u8, clean_dst, 0);
-    defer allocator.free(dst_z);
-    if (std.c.opendir(dst_z.ptr)) |d| {
+    if (dst_dir.openList()) |d| {
         defer _ = std.c.closedir(d);
         while (std.c.readdir(d)) |ent| {
             const name = std.mem.sliceTo(&ent.name, 0);
             if (isLicenseFileName(name)) dst_has_license = true;
             if (isNoticeFileName(name)) dst_has_notice = true;
         }
-    }
+    } else |_| {}
 
     if (dst_has_license and dst_has_notice) return;
 
-    const root_z = try allocator.dupeSentinel(u8, clean_root, 0);
-    defer allocator.free(root_z);
-    const root_d = std.c.opendir(root_z.ptr) orelse return;
+    const root_d = src_dir.openList() catch return;
     defer _ = std.c.closedir(root_d);
 
     while (std.c.readdir(root_d)) |ent| {
@@ -963,9 +935,7 @@ pub fn preserveMonorepoAttribution(
         const want = (!dst_has_license and isLicenseFileName(name)) or (!dst_has_notice and isNoticeFileName(name));
         if (!want) continue;
 
-        const src_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_root, name });
-        defer allocator.free(src_path);
-        const data = readRegularPrefixAlloc(allocator, src_path, 256 * 1024) orelse continue;
+        const data = src_dir.readRegularPrefix(name, 256 * 1024) orelse continue;
         defer allocator.free(data);
 
         const dst_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dst, name });
@@ -985,14 +955,13 @@ pub const NoticeEntryInput = struct {
     version: ?[]const u8 = null,
     commit: ?[]const u8 = null,
     license: ?[]const u8 = null,
-    install_path: []const u8,
     sha256: []const u8,
     transitive: bool = false,
 };
 
 fn collectMatchingFilesSorted(
     allocator: Allocator,
-    dir_path: []const u8,
+    dir: *const store.Dir,
     want_notice: bool,
 ) Allocator.Error!std.ArrayListUnmanaged([]u8) {
     var names: std.ArrayListUnmanaged([]u8) = .empty;
@@ -1001,12 +970,10 @@ fn collectMatchingFilesSorted(
         names.deinit(allocator);
     }
 
-    const dir_z = try allocator.dupeSentinel(u8, dir_path, 0);
-    defer allocator.free(dir_z);
-    const dir = std.c.opendir(dir_z.ptr) orelse return names;
-    defer _ = std.c.closedir(dir);
+    const list = dir.openList() catch return names;
+    defer _ = std.c.closedir(list);
 
-    while (std.c.readdir(dir)) |ent| {
+    while (std.c.readdir(list)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
         const match = if (want_notice) isNoticeFileName(name) else isLicenseFileName(name);
         if (!match) continue;
@@ -1038,12 +1005,34 @@ fn writeCopyrightLines(w: *std.Io.Writer, text: []const u8) !void {
     }
 }
 
+/// Notices text for a lock with no entries (no package folder to open).
+pub fn generateNoticesEmpty(allocator: Allocator, project_name: []const u8, project_version: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "# Third-Party Software Notices\n\nGenerated automatically by `quickpack` (`qpk`) for **{s}@{s}**.\n\n_No third-party dependencies locked._\n",
+        .{ project_name, project_version },
+    );
+}
+
+fn openNoticeDir(st: *const store.Store, e: NoticeEntryInput) !store.Dir {
+    return st.openPackageSection(e.kind, e.name) catch |err| switch (err) {
+        error.NotInstalled => return error.PackageNotInstalled,
+        error.PathEscape => {
+            std.debug.print("qpk: package folder for '{s}' is not accessible (symlink or wrong type)\n", .{e.name});
+            return error.PathEscape;
+        },
+        error.IoFailed => return error.IoFailed,
+    };
+}
+
 /// Deterministically generates `THIRD_PARTY_NOTICES.md` covering every direct and transitive
 /// package in `quickpack.lock` (sorted by name, preserving copyright lines and full `NOTICE` /
-/// `LICENSE` file texts).
+/// `LICENSE` file texts). Every package is opened through `st`; when any
+/// package folder is missing, nothing is generated and the missing packages are named.
 pub fn generateNotices(
     allocator: Allocator,
     io: std.Io,
+    st: *const store.Store,
     project_name: []const u8,
     project_version: []const u8,
     entries: []const NoticeEntryInput,
@@ -1061,6 +1050,30 @@ pub fn generateNotices(
     if (entries.len == 0) {
         try w.writeAll("_No third-party dependencies locked._\n");
         return aw.toOwnedSlice();
+    }
+
+    // Fail closed before building any text if a package folder is missing or unsafe.
+    var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer missing.deinit(allocator);
+    for (entries) |e| {
+        var d = st.openPackageSection(e.kind, e.name) catch |err| switch (err) {
+            error.NotInstalled => {
+                try missing.append(allocator, e.name);
+                continue;
+            },
+            error.PathEscape => {
+                std.debug.print("qpk notices: package folder for '{s}' is not accessible (symlink or wrong type)\n", .{e.name});
+                return error.PathEscape;
+            },
+            error.IoFailed => return error.IoFailed,
+        };
+        d.close();
+    }
+    if (missing.items.len > 0) {
+        std.debug.print("qpk notices: packages not installed:", .{});
+        for (missing.items) |n| std.debug.print(" {s}", .{n});
+        std.debug.print("\n", .{});
+        return error.PackageNotInstalled;
     }
 
     const order = try allocator.alloc(usize, entries.len);
@@ -1081,7 +1094,9 @@ pub fn generateNotices(
         var live_lic_owned: ?[]u8 = null;
         defer if (live_lic_owned) |s| allocator.free(s);
         const spdx = e.license orelse blk_l: {
-            var rep = try checkPackageLicense(allocator, io, e.install_path, true, null);
+            var d = try openNoticeDir(st, e);
+            defer d.close();
+            var rep = try checkPackageLicense(allocator, io, &d, true, null);
             defer rep.deinit();
             if (rep.primary_license) |pl| {
                 live_lic_owned = try allocator.dupe(u8, pl);
@@ -1101,10 +1116,12 @@ pub fn generateNotices(
 
     for (order) |idx| {
         const e = entries[idx];
+        var d = try openNoticeDir(st, e);
+        defer d.close();
         var live_lic_owned: ?[]u8 = null;
         defer if (live_lic_owned) |s| allocator.free(s);
         const spdx = e.license orelse blk_l: {
-            var rep = try checkPackageLicense(allocator, io, e.install_path, true, null);
+            var rep = try checkPackageLicense(allocator, io, &d, true, null);
             defer rep.deinit();
             if (rep.primary_license) |pl| {
                 live_lic_owned = try allocator.dupe(u8, pl);
@@ -1122,12 +1139,12 @@ pub fn generateNotices(
         if (e.commit) |cm| try w.print("- Commit: `{s}`\n", .{cm});
         try w.print("- Content SHA-256: `{s}`\n", .{e.sha256});
 
-        var notice_files = try collectMatchingFilesSorted(allocator, e.install_path, true);
+        var notice_files = try collectMatchingFilesSorted(allocator, &d, true);
         defer {
             for (notice_files.items) |n| allocator.free(n);
             notice_files.deinit(allocator);
         }
-        var license_files = try collectMatchingFilesSorted(allocator, e.install_path, false);
+        var license_files = try collectMatchingFilesSorted(allocator, &d, false);
         defer {
             for (license_files.items) |n| allocator.free(n);
             license_files.deinit(allocator);
@@ -1135,17 +1152,13 @@ pub fn generateNotices(
 
         // Emit extracted copyright lines from license/notice files.
         for (license_files.items) |fname| {
-            const fp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.install_path, fname });
-            defer allocator.free(fp);
-            if (readRegularPrefixAlloc(allocator, fp, 64 * 1024)) |txt| {
+            if (d.readRegularPrefix(fname, 64 * 1024)) |txt| {
                 defer allocator.free(txt);
                 try writeCopyrightLines(w, txt);
             }
         }
         for (notice_files.items) |fname| {
-            const fp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.install_path, fname });
-            defer allocator.free(fp);
-            if (readRegularPrefixAlloc(allocator, fp, 64 * 1024)) |txt| {
+            if (d.readRegularPrefix(fname, 64 * 1024)) |txt| {
                 defer allocator.free(txt);
                 try writeCopyrightLines(w, txt);
             }
@@ -1153,9 +1166,7 @@ pub fn generateNotices(
 
         // Embed full NOTICE files.
         for (notice_files.items) |fname| {
-            const fp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.install_path, fname });
-            defer allocator.free(fp);
-            if (readRegularPrefixAlloc(allocator, fp, 128 * 1024)) |txt| {
+            if (d.readRegularPrefix(fname, 128 * 1024)) |txt| {
                 defer allocator.free(txt);
                 const trimmed = std.mem.trim(u8, txt, "\r\n");
                 try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
@@ -1164,9 +1175,7 @@ pub fn generateNotices(
 
         // Embed full LICENSE / COPYING files.
         for (license_files.items) |fname| {
-            const fp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.install_path, fname });
-            defer allocator.free(fp);
-            if (readRegularPrefixAlloc(allocator, fp, 128 * 1024)) |txt| {
+            if (d.readRegularPrefix(fname, 128 * 1024)) |txt| {
                 defer allocator.free(txt);
                 const trimmed = std.mem.trim(u8, txt, "\r\n");
                 try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });

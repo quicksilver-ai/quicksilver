@@ -198,6 +198,9 @@ test "golden: THIRD_PARTY_NOTICES.md output is byte-identical" {
         .sub_path = "store/backends/gamma/COPYING",
         .data = "Copyright (c) 2026 Gamma Authors\nRedistribution in source and binary forms is permitted.\n",
     });
+    try tmp.dir.createDirPath(io, "store/kernels/alpha");
+    try tmp.dir.createDirPath(io, "store/backends/gamma");
+    try tmp.dir.createDirPath(io, "store/weights/delta");
     const store = try std.fmt.allocPrint(a, "{s}/store", .{root});
     defer a.free(store);
     const d0 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -226,7 +229,6 @@ test "golden: THIRD_PARTY_NOTICES.md output is byte-identical" {
             .version = try a.dupe(u8, "1.2.3"),
             .commit = if (e.commit) |c| try a.dupe(u8, c) else null,
             .license = if (e.license) |l| try a.dupe(u8, l) else null,
-            .install_path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ store, e.kind.sectionPrefix(), e.name }),
             .sha256 = try a.dupe(u8, e.sha),
             .transitive = e.transitive,
             .required_by = blk: {
@@ -236,7 +238,10 @@ test "golden: THIRD_PARTY_NOTICES.md output is byte-identical" {
             },
         });
     }
-    const notices = try lf.generateNotices(a, io, "golden-app", "0.4.0");
+    const store_mod = @import("store.zig");
+    var st = try store_mod.Store.openRoot(a, store);
+    defer st.close();
+    const notices = try lf.generateNotices(a, io, &st, "golden-app", "0.4.0");
     defer a.free(notices);
     try std.testing.expectEqualStrings(GOLDEN_NOTICES, notices);
 }
