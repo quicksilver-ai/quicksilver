@@ -1,15 +1,24 @@
-name: Verdict Ledger (Report-Only)
+name: Verdict Ledger (Base-Branch)
 
-# VL0 report-only mode (#239): runs PR-head code for initial bring-up and posts the real
-# `verdict` commit status without blocking merges yet. VL-A (#240) moves execution to
-# base-branch code on `pull_request_target` + `workflow_run`.
+# VL-A (#240): runs strictly from base-branch code with no path filter across
+# pull_request_target, workflow_run of every producer workflow, and pushes to main.
+# PR-head code never holds `statuses: write` and never supplies `policy.tsv`.
 on:
-  pull_request: {}
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows:
+      - Quicksilver CI
+      - Kernel Groups AOT
+      - QuickCUDA
+      - Quickdevice
+      - Release Quickpack
+    types: [completed]
+  push:
+    branches: [main]
   workflow_dispatch: {}
 
-permissions:
-  contents: read
-  statuses: write
+permissions: {}
 
 defaults:
   run:
@@ -18,67 +27,174 @@ defaults:
 jobs:
   collect:
     runs-on: ubuntu-24.04
+    permissions: {}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Checkout base-branch gate code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          path: base
+          fetch-depth: 0
           persist-credentials: false
-      - name: Run Receipt v2 ledger unit checks
-        run: ruby packages/quickproof/plugins/receipt-test.rb
-      - name: Collect VL0 obligation generators
+
+      - name: Run base-branch Receipt v2 and GateSurface unit checks
+        run: QUICKPROOF_POLICY="$PWD/base/policy.tsv" ruby base/packages/quickproof/plugins/receipt-test.rb
+
+      - name: Check gate-surface PR isolation and policy.tsv diff
+        if: github.event_name == 'pull_request_target' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request')
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.workflow_run.pull_requests[0].base.sha || github.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+          PR_NUM: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
         run: |
-          if [[ -f packages/quickproof/plugins/generators/collect.rb ]]; then
-            ruby packages/quickproof/plugins/generators/collect.rb . verdict-generators.json
+          if [[ -n "$PR_NUM" ]]; then
+            git -C base fetch --no-tags origin "+refs/pull/${PR_NUM}/head:refs/remotes/origin/pr-head"
+          else
+            git -C base fetch --no-tags origin "$HEAD_SHA"
+          fi
+          git -C base cat-file -e "${HEAD_SHA}^{commit}"
+          set +e
+          ruby base/packages/quickproof/plugins/gate-surface.rb \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --repo base \
+            --json-out gate-surface.json | tee gate-surface.txt
+          rc=$?
+          set -e
+          echo "gate_surface_rc=${rc}" >> "$GITHUB_ENV"
+
+      - name: Collect obligation generators (tokenless)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || '' }}
+          IS_PR: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') }}
+        run: |
+          if [[ -f base/packages/quickproof/plugins/generators/collect.rb ]]; then
+            target_dir="base"
+            if [[ "$IS_PR" == "true" && -n "$HEAD_SHA" ]]; then
+              git -C base worktree add --detach "$PWD/pr-tree" "$HEAD_SHA"
+              target_dir="pr-tree"
+            fi
+            set +e
+            ruby base/packages/quickproof/plugins/generators/collect.rb "$target_dir" verdict-generators.json
+            set -e
+            if [[ ! -s verdict-generators.json ]]; then
+              printf '{"schema":"quickproof/generators/v2","generators":{}}\n' > verdict-generators.json
+            fi
           else
             # VL0.2 generators not yet merged: emit empty generator set so the ledger records unverified.
             printf '{"schema":"quickproof/generators/v2","generators":{}}\n' > verdict-generators.json
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+
+      - name: Upload tokenless inputs for base-branch fold
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: verdict-generators
-          path: verdict-generators.json
-          if-no-files-found: error
+          name: verdict-inputs
+          path: |
+            verdict-generators.json
+            gate-surface.json
+            gate-surface.txt
+          if-no-files-found: ignore
 
   verdict:
     needs: collect
     if: always()
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      statuses: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Checkout base-branch gate code only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+
+      - name: Download tokenless inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         continue-on-error: true
         with:
-          name: verdict-generators
+          name: verdict-inputs
           path: .
-      - name: Fold verdict ledger from generator output (VL0 report-only)
+
+      - name: Fold verdict ledger from base-branch policy.tsv
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') }}
         run: |
+          gate_failed=0
+          gate_reason=""
+          if [[ "$IS_PR" == "true" ]]; then
+            if [[ ! -f gate-surface.json ]]; then
+              gate_failed=1
+              gate_reason="gate-surface check missing"
+            elif [[ "$(jq -r '.ok' gate-surface.json 2>/dev/null || echo false)" != "true" ]]; then
+              gate_failed=1
+              gate_reason=$(jq -r '.errors[0] // "mixed gate-surface PR"' gate-surface.json 2>/dev/null || echo "mixed gate-surface PR")
+            fi
+          fi
+
           if [[ ! -f verdict-generators.json ]]; then
-            # Missing generator evidence stays unverified, never passed.
             printf '{"schema":"quickproof/generators/v2","generators":{}}\n' > verdict-generators.json
           fi
+
+          set +e
           ruby packages/quickproof/plugins/verify-receipt.rb \
             --v2-fold verdict-generators.json \
             --policy policy.tsv \
             --out verdict-ledger.json \
             --status-json verdict-status.json \
-            --report | tee verdict-summary.txt
+            --report > verdict-summary.txt 2> verdict-fold.err
+          fold_rc=$?
+          set -e
+
+          if [[ "$fold_rc" -ne 0 || ! -s verdict-status.json ]]; then
+            fold_err=$(head -n 1 verdict-fold.err 2>/dev/null || echo "verdict fold failed")
+            ruby packages/quickproof/plugins/verify-receipt.rb \
+              --failure-status "fold error: ${fold_err}" \
+              --status-json verdict-status.json
+            printf 'fold error: %s\nverdict: unverified (passed=false)\n' "$fold_err" > verdict-summary.txt
+          fi
+
+          if [[ "$gate_failed" -ne 0 ]]; then
+            ruby packages/quickproof/plugins/verify-receipt.rb \
+              --failure-status "gate-surface violation: ${gate_reason}" \
+              --status-json verdict-status.json
+          fi
+
           {
-            echo "## Verdict Ledger (VL0 Report-Only)"
+            echo "## Verdict Ledger (Base-Branch)"
             echo ""
-            echo "Job exits 0 only because the \`verdict\` check is not required yet; the posted \`verdict\` commit status carries the real fold result."
-            echo ""
+            if [[ -f gate-surface.txt ]]; then
+              echo '```text'
+              cat gate-surface.txt
+              echo '```'
+              echo ""
+            fi
             echo '```text'
             cat verdict-summary.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Post verdict commit status
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+
+          if [[ "$gate_failed" -ne 0 ]]; then
+            echo "Failing job due to gate-surface violation: ${gate_reason}" >&2
+            exit 1
+          fi
+
+      - name: Post verdict commit status (always, including fork PRs and fold failures)
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          if [[ -z "$TARGET_SHA" ]]; then
+            echo "No TARGET_SHA available; skipping commit status" >&2
+            exit 0
+          fi
+          if [[ ! -s verdict-status.json ]]; then
+            ruby packages/quickproof/plugins/verify-receipt.rb \
+              --failure-status "verdict step failed before producing status" \
+              --status-json verdict-status.json
+          fi
           state=$(jq -r '.state' verdict-status.json)
           context=$(jq -r '.context' verdict-status.json)
           description=$(jq -r '.description' verdict-status.json)
@@ -88,10 +204,14 @@ jobs:
             -f description="$description" \
             -f target_url="$RUN_URL" >/dev/null
           echo "Posted commit status context=${context} state=${state} on ${TARGET_SHA}: ${description}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+
+      - name: Upload verdict ledger artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verdict-ledger
           path: |
             verdict-ledger.json
             verdict-status.json
-          if-no-files-found: error
+            gate-surface.json
+          if-no-files-found: ignore

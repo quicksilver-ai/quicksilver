@@ -5,7 +5,8 @@ require_relative 'policy'
 module QuickProof
   # Verdict ledger (receipt v2): every claim passes only when proved from the
   # hashed artifact by its declared tool. policy.tsv is the sole owner of
-  # `required` — generators must not set it, and any uncovered unit is an error.
+  # `required` and `category` — generators must not set them, and any uncovered
+  # unit is an error.
   class ReceiptV2
     API = 'quickproof/v2'.freeze
     SCHEMA = 'quickproof/receipt/v2'.freeze
@@ -22,20 +23,31 @@ module QuickProof
       registry_entries
     ].freeze
 
-    # Canonical gate-surface paths (#238/#239). A PR touching any gate-surface
+    # Canonical gate-surface paths (#238/#240). A PR touching any gate-surface
     # path must change nothing outside this surface.
     GATE_SURFACE_FILES = %w[
       docs/MLX-COVERAGE.tsv
+      packages/quickproof/check.sh
+      packages/quickproof/extract.sh
+      packages/quickproof/pipeline.json
+      packages/quickproof/plugins/gate-surface.rb
       packages/quickproof/plugins/policy.rb
       packages/quickproof/plugins/receipt.rb
       packages/quickproof/plugins/receipt_v2.rb
       packages/quickproof/plugins/receipt-test.rb
       packages/quickproof/plugins/run.rb
+      packages/quickproof/plugins/test.rb
       packages/quickproof/plugins/verify-receipt.rb
       packages/quickproof/quickpack.lock
       packages/quickproof/quickpack.yaml
       packages/quickproof/quicksilver/Audit.lean
+      packages/quickproof/quicksilver/abi/generate-coverage.sh
+      packages/quickproof/quicksilver/abi/merge-coverage.py
+      packages/quickproof/quicksilver/targets/homology-map.tsv
+      packages/quickproof/quicksilver/verify.sh
+      packages/quickproof/quicksilver/verify_mlx_pin.py
       policy.tsv
+      scripts/abi/check-model.py
     ].freeze
 
     # packages/quickproof/gate/ holds the proof gate and its pins (gate/README.md):
@@ -44,6 +56,7 @@ module QuickProof
       .github/workflows/
       packages/quickproof/gate/
       packages/quickproof/plugins/generators/
+      packages/quickproof/quicksilver/homology/
     ].freeze
 
     attr_reader :generators, :obligations, :expected_generators, :model_theorems, :policy
@@ -55,6 +68,7 @@ module QuickProof
       return true if GATE_SURFACE_PREFIXES.any? { |p| norm.start_with?(p) }
       return true if norm.match?(%r{\A(.*/)?targets/[^/]+\.json\z})
       return true if norm.match?(%r{\A(.*/)?policy\.tsv\z})
+      return true if norm.match?(%r{\A(.*/)?homology-map\.tsv\z})
       false
     end
 
@@ -91,11 +105,13 @@ module QuickProof
       unit_hash = ob['unit_hash']
       claim = ob['claim']
       status = ob['status']
-      category = ob.key?('category') ? ob['category'] : 'code'
       reason = ob['reason']
       raise ArgumentError, 'obligation id must be a non-empty string' unless id.is_a?(String) && !id.empty?
       if ob.key?('required')
         raise ArgumentError, "obligation #{id}: generators must not set required (owned solely by #{Policy::FILE_NAME})"
+      end
+      if ob.key?('category')
+        raise ArgumentError, "obligation #{id}: generators must not set category (owned solely by #{Policy::FILE_NAME})"
       end
       unless unit.is_a?(String) && !unit.empty? && !unit.include?("\n") && !unit.include?("\r")
         raise ArgumentError, "obligation #{id}: unit must be a non-empty single-line string"
@@ -103,9 +119,7 @@ module QuickProof
       raise ArgumentError, "obligation #{id}: unit_hash must be 64 lowercase hex chars" unless unit_hash.is_a?(String) && HEX64.match?(unit_hash)
       raise ArgumentError, "obligation #{id}: claim must be a non-empty string" unless claim.is_a?(String) && !claim.empty?
       raise ArgumentError, "obligation #{id}: invalid status #{status.inspect}" unless STATES.include?(status)
-      raise ArgumentError, "obligation #{id}: invalid category #{category.inspect}" unless CATEGORIES.include?(category)
       raise ArgumentError, "obligation #{id}: generators may not emit proved obligations" if !allow_proved && status == 'proved'
-      raise ArgumentError, "obligation #{id}: device claims are withdrawn and cannot be proved" if category == 'device' && status == 'proved'
       raise ArgumentError, "obligation #{id}: reason must be a string" if !reason.nil? && !reason.is_a?(String)
       tool = validate_tool!(ob['tool'])
       entry = {
@@ -114,8 +128,7 @@ module QuickProof
         'unit_hash' => unit_hash,
         'claim' => claim,
         'tool' => tool,
-        'status' => status,
-        'category' => category
+        'status' => status
       }
       entry['reason'] = reason unless reason.nil?
       entry
@@ -133,7 +146,8 @@ module QuickProof
         @obligations[entry['id']] = entry.merge(
           'generator' => name,
           'required' => policy_row.required,
-          'policy_claim_kind' => policy_row.claim_kind
+          'policy_claim_kind' => policy_row.claim_kind,
+          'category' => policy_row.category
         )
         @settled[entry['id']] = entry['status'] if TERMINAL_STATES.include?(entry['status'])
       end
@@ -183,6 +197,43 @@ module QuickProof
       ob['reason'] = reason
       @settled[id] = 'crashed'
       ob
+    end
+
+    # Reuse a `proved` code obligation from a trusted base-branch ledger only when
+    # unit, unit_hash, tool, claim, and policy_claim_kind are identical and the
+    # obligation is unsettled. Never reuses device/model or overwrites refuted/crashed.
+    def reuse_from_base(base_doc)
+      unless base_doc.is_a?(Hash) && base_doc['schema'] == SCHEMA && base_doc['obligations'].is_a?(Array)
+        raise ArgumentError, 'base ledger must be a valid quickproof/receipt/v2 object'
+      end
+      base_by_id = {}
+      base_doc['obligations'].each do |entry|
+        raise ArgumentError, 'base ledger obligation must be an object' unless entry.is_a?(Hash)
+        id = entry['id']
+        raise ArgumentError, 'base ledger obligation missing id' unless id.is_a?(String) && !id.empty?
+        raise ArgumentError, "duplicate obligation id #{id} in base ledger" if base_by_id.key?(id)
+        base_by_id[id] = entry
+      end
+
+      reused = 0
+      @obligations.each do |id, ob|
+        next if @settled.key?(id)
+        next unless ob['category'] == 'code'
+        prev = base_by_id[id]
+        next unless prev && prev['status'] == 'proved' && prev['category'] == 'code'
+        next unless prev['unit'] == ob['unit'] &&
+                    prev['unit_hash'].is_a?(String) && HEX64.match?(prev['unit_hash']) &&
+                    prev['unit_hash'] == ob['unit_hash'] &&
+                    prev['tool'] == ob['tool'] &&
+                    prev['claim'] == ob['claim'] &&
+                    prev['policy_claim_kind'] == ob['policy_claim_kind']
+        ob['status'] = 'proved'
+        ob['reused_from_base'] = true
+        ob.delete('reason')
+        @settled[id] = 'proved'
+        reused += 1
+      end
+      reused
     end
 
     def self.from_generators_json(json_str, policy:, expected_generators: REQUIRED_GENERATORS, model_theorems: nil)
@@ -289,9 +340,9 @@ module QuickProof
       state = doc.fetch('passed') ? 'success' : 'failure'
       desc = if report_only
                if state == 'success'
-                 "VL0 report-only: verdict=proved (#{proved}/#{total} code proved); check not required yet"
+                 "VL-A report-only: verdict=proved (#{proved}/#{total} code proved); check not required yet"
                else
-                 "VL0 report-only: verdict=#{verdict} (#{proved}/#{total} code proved); job exits 0 only because check is not required yet"
+                 "VL-A report-only: verdict=#{verdict} (#{proved}/#{total} code proved); job exits 0 only because check is not required yet"
                end
              else
                "verdict=#{verdict} (#{proved}/#{total} code proved)"
@@ -300,6 +351,17 @@ module QuickProof
         'context' => 'verdict',
         'state' => state,
         'description' => desc[0, 140]
+      }
+    end
+
+    def self.failure_status_payload(reason:, report_only: true)
+      clean = reason.to_s.gsub(/\s+/, ' ').strip
+      clean = 'verdict fold failed' if clean.empty?
+      prefix = report_only ? 'VL-A report-only: ' : ''
+      {
+        'context' => 'verdict',
+        'state' => 'failure',
+        'description' => "#{prefix}#{clean}"[0, 140]
       }
     end
   end
