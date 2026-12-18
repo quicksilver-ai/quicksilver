@@ -318,6 +318,8 @@ pub const ReplayGraph = struct {
                 c_patches[i] = .{ .mtl_buf = pt.mtl_buf, .byte_offset = pt.byte_offset };
             }
             if (all_buf_patches) {
+                enc.prepareDirectRawEncode();
+                defer enc.invalidateCachedState();
                 const replay_batch_fn = enc.vt.encReplayBatch.?;
                 const mode_u8: u8 = switch (barrier_mode) {
                     .scheduled => 0,
@@ -356,7 +358,7 @@ pub const ReplayGraph = struct {
                 last_pso_raw = cmd.pso.raw;
             }
             if (cmd.tgmem_len > 0) {
-                enc.setThreadgroupMemory(cmd.tgmem_len, cmd.tgmem_idx);
+                try enc.setThreadgroupMemory(cmd.tgmem_len, cmd.tgmem_idx);
             }
             const start = cmd.binding_start;
             const end = start + cmd.binding_count;

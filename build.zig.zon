@@ -8,6 +8,7 @@
         "build.zig.zon",
         "src",
         "packages/fsopen",
+        "packages/qsenv",
         "packages/qsyaml",
         "packages/quickformats",
         "docs",

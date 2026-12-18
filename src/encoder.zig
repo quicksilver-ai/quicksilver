@@ -8,9 +8,11 @@
 //! `CommandBuffer` or `Encoder` are deterministically refused.
 //!
 //! Threading contract: `CommandBuffer` and `Encoder` are single-thread objects (as in
-//! Metal/CUDA command recording); all state reads/writes still go through `SlotTable`
-//! locked transitions (`withLocked`/`retireTake`/`retireIf`) so stale-handle checks never
-//! race on freed or reused state.
+//! Metal/CUDA command recording). Lifecycle state transitions (`begin`, `beginCompute`,
+//! `end`, `commitAsync`, `wait`, `release`) go through `SlotTable` locked operations
+//! (`withLocked`/`retireTake`/`retireIf`). Hot bind/dispatch checks use lock-free
+//! `g_enc_states.resolve()` under the strict invariant: **only the caller thread retires
+//! `g_enc_states`** (never background completion handlers, `event_notify`, or timers).
 //!
 //! Supports optional zero-boilerplate `ReplayGraph` capture (`attachRecorder`) so any
 //! sequence of `ops.*` and `custom_kernel.dispatch` calls both executes AND records into
@@ -42,17 +44,49 @@ pub const Phase = enum(u8) {
 
 const CmdState = struct {
     phase: Phase = .recording,
-    pipeline_set: bool = false,
     active_enc: Handle = Handle.invalid,
+    pipeline_set: bool = false,
 };
 
 const EncState = struct {
     cb: Handle,
     raw: *anyopaque,
+    pipeline_set: std.atomic.Value(bool) = .init(false),
 };
 
 var g_cmd_states: SlotTable(CmdState) = .{};
 var g_enc_states: SlotTable(EncState) = .{};
+
+pub const VerifyLiveStats = struct {
+    fast_hits: u64 = 0,
+    locked_hits: u64 = 0,
+};
+
+const TestVerifyStats = struct {
+    fast_hits: std.atomic.Value(u64) = .init(0),
+    locked_hits: std.atomic.Value(u64) = .init(0),
+};
+
+// Compiled ONLY in test binaries (`builtin.is_test`); zero bytes/symbols in library/CLI builds.
+var g_test_verify_stats: if (builtin.is_test) TestVerifyStats else void = if (builtin.is_test) .{} else {};
+
+pub fn resetVerifyLiveStatsForTest() void {
+    comptime {
+        if (!builtin.is_test) @compileError("resetVerifyLiveStatsForTest is test-only");
+    }
+    g_test_verify_stats.fast_hits.store(0, .release);
+    g_test_verify_stats.locked_hits.store(0, .release);
+}
+
+pub fn verifyLiveStatsForTest() VerifyLiveStats {
+    comptime {
+        if (!builtin.is_test) @compileError("verifyLiveStatsForTest is test-only");
+    }
+    return .{
+        .fast_hits = g_test_verify_stats.fast_hits.load(.acquire),
+        .locked_hits = g_test_verify_stats.locked_hits.load(.acquire),
+    };
+}
 
 pub const CommandBuffer = struct {
     vt: *const hal.VTable,
@@ -128,6 +162,7 @@ pub const CommandBuffer = struct {
         if (st.phase != .recording) return false;
         st.phase = .encoding;
         st.active_enc = Handle.invalid;
+        st.pipeline_set = false;
         return true;
     }
 
@@ -138,6 +173,7 @@ pub const CommandBuffer = struct {
     fn rollbackBeginEncoding(st: *CmdState, _: void) void {
         st.phase = .recording;
         st.active_enc = Handle.invalid;
+        st.pipeline_set = false;
     }
 
     fn beginComputeImpl(self: CommandBuffer, concurrent: bool) Error!Encoder {
@@ -164,7 +200,12 @@ pub const CommandBuffer = struct {
             self.vt.encEnd(enc);
             return Error.UnsupportedOperation;
         }
-        return .{ .vt = self.vt, .raw = enc, .handle = self.handle, .enc_handle = eh };
+        return .{
+            .vt = self.vt,
+            .raw = enc,
+            .handle = self.handle,
+            .enc_handle = eh,
+        };
     }
 
     pub fn beginCompute(self: CommandBuffer) Error!Encoder {
@@ -243,6 +284,11 @@ const StagedSlot = struct {
     bytes_pool_off: u32 = 0,
 };
 
+/// Compute command encoder wrapper.
+///
+/// Ownership contract: `Encoder` carries per-encoder caches (`last_pso_raw`, `bound_tgmem_mask`,
+/// `dispatch_tgmem_mask`) and MUST be passed by pointer (`*Encoder`) — never copied by value
+/// while encoding, or per-encoder cache state can diverge from the underlying backend encoder.
 pub const Encoder = struct {
     vt: *const hal.VTable,
     raw: ?*anyopaque,
@@ -250,6 +296,10 @@ pub const Encoder = struct {
     enc_handle: Handle = Handle.invalid,
     current_max_tg: u32 = 1024,
     dispatch_count: u32 = 0,
+    // Per-encoder caches (always fresh on `beginCompute*`; never carried across encoders).
+    last_pso_raw: ?*anyopaque = null,
+    bound_tgmem_mask: u32 = 0,
+    dispatch_tgmem_mask: u32 = 0,
 
     // Optional automatic ReplayGraph recorder (zero overhead when null).
     recorder: ?*ReplayGraph = null,
@@ -282,6 +332,27 @@ pub const Encoder = struct {
             if (self.recorder != null) return;
             return Error.EncoderBeginFailed;
         }
+        if (device.isEagerV2Enabled()) {
+            // Lock-free fast path (QS_EAGER_V2=1): `EncState` is acquired only in `beginComputeImpl`
+            // and retired ONLY on the caller thread (`Encoder.end` / `CommandBuffer.release`), with
+            // release/acquire publication on `SlotTable.meta`. Zero spinlock acquisitions on live binds.
+            if (comptime builtin.is_test) {
+                _ = g_test_verify_stats.fast_hits.fetchAdd(1, .monotonic);
+            }
+            if (g_enc_states.resolve(self.enc_handle)) |es| {
+                if (require_pipeline and !es.pipeline_set.load(.acquire)) return Error.FunctionNotFound;
+                return;
+            }
+            const res = g_cmd_states.withLocked(self.handle, self.enc_handle, checkActiveLocked) orelse return Error.UnsupportedOperation;
+            return switch (res) {
+                .wrong_state, .active_no_pipe, .active_with_pipe => Error.EncoderBeginFailed,
+            };
+        }
+        // Baseline path (QS_EAGER_V2=0): locked SlotTable validation identical to `origin/main`
+        // (zero `g_enc_states.resolve`, zero atomics).
+        if (comptime builtin.is_test) {
+            _ = g_test_verify_stats.locked_hits.fetchAdd(1, .monotonic);
+        }
         const res = g_cmd_states.withLocked(self.handle, self.enc_handle, checkActiveLocked) orelse return Error.UnsupportedOperation;
         switch (res) {
             .wrong_state => return Error.EncoderBeginFailed,
@@ -290,9 +361,36 @@ pub const Encoder = struct {
         }
     }
 
+    fn resetStaleTgmem(self: *Encoder, raw: *anyopaque) void {
+        var stale = self.bound_tgmem_mask & ~self.dispatch_tgmem_mask;
+        while (stale != 0) {
+            const idx: u32 = @ctz(stale);
+            self.vt.encSetSharedMem(raw, 0, idx);
+            const bit = @as(u32, 1) << @intCast(idx);
+            self.bound_tgmem_mask &= ~bit;
+            stale &= ~bit;
+        }
+    }
+
     /// Public lifecycle gate for callers that encode directly onto `enc.raw` (e.g. `ReplayGraph`).
     pub fn checkLive(self: *const Encoder) Error!void {
         return self.verifyLive(false);
+    }
+
+    /// Flush any pending sticky threadgroup-memory resets before raw backend encoding (e.g. `encReplayBatch`)
+    /// and invalidate per-encoder PSO/tgmem caches since raw encoding mutates backend encoder state directly.
+    pub fn prepareDirectRawEncode(self: *Encoder) void {
+        if (self.raw) |raw| {
+            self.dispatch_tgmem_mask = 0;
+            self.resetStaleTgmem(raw);
+        }
+        self.last_pso_raw = null;
+    }
+
+    pub fn invalidateCachedState(self: *Encoder) void {
+        self.last_pso_raw = null;
+        self.bound_tgmem_mask = 0;
+        self.dispatch_tgmem_mask = 0;
     }
 
     pub fn attachRecorder(self: *Encoder, graph: ?*ReplayGraph) void {
@@ -305,9 +403,26 @@ pub const Encoder = struct {
 
     pub fn setPipeline(self: *Encoder, pso: Pipeline) void {
         if (self.raw) |raw| {
-            const ok = g_cmd_states.withLocked(self.handle, self.enc_handle, markPipelineLocked) orelse return;
-            if (!ok) return;
-            self.vt.encSetKernel(raw, pso.raw);
+            const switched = self.last_pso_raw != pso.raw;
+            if (device.isEagerV2Enabled()) {
+                const es = g_enc_states.resolve(self.enc_handle) orelse return;
+                if (switched) {
+                    // Always-on crash fix: clear stale dynamic tgmem slots on PSO switch.
+                    self.resetStaleTgmem(raw);
+                    self.vt.encSetKernel(raw, pso.raw);
+                    self.last_pso_raw = pso.raw;
+                }
+                es.pipeline_set.store(true, .release);
+            } else {
+                const ok = g_cmd_states.withLocked(self.handle, self.enc_handle, markPipelineLocked) orelse return;
+                if (!ok) return;
+                if (switched) {
+                    // Always-on crash fix: clear stale dynamic tgmem slots on PSO switch.
+                    self.resetStaleTgmem(raw);
+                }
+                self.vt.encSetKernel(raw, pso.raw);
+                self.last_pso_raw = pso.raw;
+            }
         } else if (self.recorder == null) {
             return;
         }
@@ -416,10 +531,19 @@ pub const Encoder = struct {
         }
     }
 
-    pub fn setThreadgroupMemory(self: *Encoder, len: usize, index: u32) void {
-        self.verifyLive(false) catch return;
+    pub fn setThreadgroupMemory(self: *Encoder, len: usize, index: u32) Error!void {
+        try self.verifyLive(false);
+        if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (self.raw) |raw| {
             self.vt.encSetSharedMem(raw, len, index);
+            const bit = @as(u32, 1) << @intCast(index);
+            if (len > 0) {
+                self.bound_tgmem_mask |= bit;
+                self.dispatch_tgmem_mask |= bit;
+            } else {
+                self.bound_tgmem_mask &= ~bit;
+                self.dispatch_tgmem_mask &= ~bit;
+            }
         }
         if (self.recorder != null) {
             self.staged_tgmem_len = len;
@@ -482,7 +606,10 @@ pub const Encoder = struct {
         if (grid_tg[0] == 0 or grid_tg[1] == 0 or grid_tg[2] == 0) return Error.InvalidShape;
         const tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
-        if (self.raw) |raw| self.vt.encLaunchBlocks(raw, grid_tg, tg_threads);
+        if (self.raw) |raw| {
+            self.vt.encLaunchBlocks(raw, grid_tg, tg_threads);
+            self.dispatch_tgmem_mask = 0;
+        }
         try self.flushRecordedCmd(grid_tg, tg_threads, true);
         self.dispatch_count += 1;
     }
@@ -500,7 +627,10 @@ pub const Encoder = struct {
         const tg_total: u64 = @as(u64, cx) *| @as(u64, cy) *| @as(u64, cz);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
         const clamped_tg = [3]u32{ cx, cy, cz };
-        if (self.raw) |raw| self.vt.encLaunchThreads(raw, grid_threads, clamped_tg);
+        if (self.raw) |raw| {
+            self.vt.encLaunchThreads(raw, grid_threads, clamped_tg);
+            self.dispatch_tgmem_mask = 0;
+        }
         try self.flushRecordedCmd(grid_threads, clamped_tg, false);
         self.dispatch_count += 1;
     }
@@ -508,8 +638,8 @@ pub const Encoder = struct {
     fn transitionEndEncoding(st: *CmdState, eh: Handle) bool {
         if (st.phase != .encoding or !st.active_enc.eql(eh)) return false;
         st.phase = .recording;
-        st.pipeline_set = false;
         st.active_enc = Handle.invalid;
+        st.pipeline_set = false;
         return true;
     }
 

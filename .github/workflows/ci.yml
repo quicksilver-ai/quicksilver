@@ -52,8 +52,12 @@ jobs:
           bash scripts/test-vl-d-c04.sh
           bash scripts/ci/test-fetch-pinned.sh
 
-      - name: Headless unit tests (`zig build test`)
-        run: zig build test
+      - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
+        run: |
+          zig build test
+          QS_EAGER_V2=1 zig build qsenv-test test
+          zig build registry-tsan-test
+          QS_EAGER_V2=1 zig build registry-tsan-test
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         run: zig build quickengine-tsan-test

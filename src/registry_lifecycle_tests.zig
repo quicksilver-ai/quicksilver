@@ -40,6 +40,7 @@ extern "c" fn dlclose(handle: ?*anyopaque) c_int;
 extern "c" fn fork() std.c.pid_t;
 extern "c" fn pipe(fds: *[2]std.c.fd_t) c_int;
 extern "c" fn _exit(status: c_int) noreturn;
+extern "c" fn usleep(usec: c_uint) c_int;
 
 const RTLD_NOW: c_int = 0x2;
 const RTLD_LOCAL: c_int = if (builtin.os.tag == .macos) 0x4 else 0x0;
@@ -1528,4 +1529,155 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         }
         try std.testing.expect(!reg.hasLoadFailure(.cuda));
     }
+}
+
+test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while sibling thread encodes lock-free" {
+    const FakeVTable = struct {
+        var fake_cb: u8 = 0;
+        var fake_enc: u8 = 0;
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrCast(&fake_cb);
+        }
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&fake_enc);
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+            return .{};
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+        fn encSetPso(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {}
+        fn encDispatchTG(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encDispatchT(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encEnd(_: *anyopaque) void {}
+    };
+
+    var vt = qs.backend.metal.vtable;
+    vt.cmdBegin = FakeVTable.cmdBegin;
+    vt.cmdBeginCompute = FakeVTable.cmdBeginCompute;
+    vt.cmdCommitAsync = FakeVTable.cmdCommitAsync;
+    vt.cmdWait = FakeVTable.cmdWait;
+    vt.cmdRelease = FakeVTable.cmdRelease;
+    vt.encSetKernel = FakeVTable.encSetPso;
+    vt.encSetBuffer = FakeVTable.encSetBuffer;
+    vt.encSetBytes = FakeVTable.encSetBytes;
+    vt.encSetSharedMem = FakeVTable.encSetSharedMem;
+    vt.encBarrier = FakeVTable.encBarrier;
+    vt.encLaunchBlocks = FakeVTable.encDispatchTG;
+    vt.encLaunchThreads = FakeVTable.encDispatchT;
+    vt.encEnd = FakeVTable.encEnd;
+
+    // Latch the single process-wide QS_EAGER_V2 toggle on the main thread BEFORE spawning
+    // worker threads (single-process rule: workers only read `device.isEagerV2Enabled()`).
+    _ = try qs.device.latchEagerV2FromEnv();
+    var pso_raw: u8 = 0;
+    var buf_raw: u8 = 0;
+    var stream_raw: u8 = 0;
+    const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_raw), .max_tg_threads = 256, .simd_width = 32 };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
+
+    const Worker = struct {
+        fn run(s: qs.Stream, p: qs.Pipeline, b: *anyopaque) void {
+            for (0..128) |_| {
+                var cb = qs.CommandBuffer.begin(s, false) catch unreachable;
+                var enc = cb.beginCompute() catch unreachable;
+                enc.setPipeline(p);
+                for (0..8) |slot| {
+                    enc.setBuffer(b, 0, @intCast(slot)) catch unreachable;
+                }
+                enc.setThreadgroupMemory(4096, 0) catch unreachable;
+                enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 }) catch unreachable;
+                enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 }) catch unreachable;
+                enc.end();
+                cb.commitAsync() catch unreachable;
+                _ = cb.wait() catch unreachable;
+            }
+        }
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ stream, pso, @as(*anyopaque, @ptrCast(&buf_raw)) });
+    }
+    for (&threads) |*t| t.join();
+}
+
+test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips without Metal/residency)" {
+    // Real library-thread TSan check (B3 + B6): drive REAL Metal command buffers +
+    // makeBufferResident while a 1 ms residency refresh timer ACTUALLY FIRES alongside
+    // `ai.quicksilver.event_notify` callbacks. Skips explicitly if Metal or residency
+    // set / Debug test probes are unavailable rather than passing vacuously.
+    var dev = qs.Device.initBackend(.metal) catch |err| switch (err) {
+        qs.Error.InvalidEnvValue => return err,
+        else => return error.SkipZigTest,
+    };
+    defer dev.deinit();
+
+    qs.backend.metal.setResidencyRefreshMsOverrideForTest(1);
+    defer qs.backend.metal.setResidencyRefreshMsOverrideForTest(null);
+
+    var real_stream = try dev.createStream();
+    defer real_stream.deinit();
+    if (qs.backend.metal.residencyStatsForTest(real_stream.raw) == null) return error.SkipZigTest;
+
+    var buf = try qs.Buffer.alloc(dev, 4096);
+    defer buf.deinit();
+    var ev = try dev.createSharedEvent();
+    defer ev.deinit();
+
+    // Mark `buf` resident WITHOUT committing, then wait until the 1 ms refresh timer fires
+    // at least 3 times. Timer MUST NOT commit and MUST NOT clear `dirty`!
+    qs.backend.metal.makeBufferResident(real_stream.raw, buf.raw);
+    var wait_iters: usize = 0;
+    while (wait_iters < 500) : (wait_iters += 1) {
+        const st = qs.backend.metal.residencyStatsForTest(real_stream.raw).?;
+        if (st.timer_fires >= 3) break;
+        _ = usleep(1000);
+    }
+    const before_cb = qs.backend.metal.residencyStatsForTest(real_stream.raw).?;
+    try std.testing.expect(before_cb.timer_fires >= 3);
+    try std.testing.expectEqual(@as(u64, 0), before_cb.commits);
+    try std.testing.expect(before_cb.dirty);
+
+    const NotifyCtx = struct {
+        fired: std.atomic.Value(u32) = .init(0),
+        fn cb(raw: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.fired.fetchAdd(1, .acq_rel);
+        }
+    };
+    var nctx: NotifyCtx = .{};
+    for (1..17) |v| {
+        try std.testing.expect(qs.backend.metal.notifySharedEvent(ev.raw, @intCast(v), NotifyCtx.cb, @ptrCast(&nctx)));
+    }
+
+    // Trigger real event_notify callbacks concurrently with real Metal CB commits (flushing
+    // dirty residency while the 1 ms timer trylocks).
+    const sig_t = try std.Thread.spawn(.{}, struct {
+        fn run(e: qs.Event) void {
+            for (1..17) |v| e.signalCpu(@intCast(v));
+        }
+    }.run, .{ev});
+    for (0..8) |_| {
+        qs.backend.metal.makeBufferResident(real_stream.raw, buf.raw);
+        var rcb = try qs.CommandBuffer.begin(real_stream, false);
+        var renc = try rcb.beginCompute();
+        renc.end();
+        _ = try rcb.commitAndWait();
+    }
+    sig_t.join();
+
+    var spin: usize = 0;
+    while (nctx.fired.load(.acquire) < 16 and spin < 10_000) : (spin += 1) {
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 16), nctx.fired.load(.acquire));
+
+    const after_cb = qs.backend.metal.residencyStatsForTest(real_stream.raw).?;
+    try std.testing.expectEqual(@as(u64, 8), after_cb.commits);
+    try std.testing.expect(!after_cb.dirty);
 }

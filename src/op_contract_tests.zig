@@ -205,6 +205,7 @@ fn makeStridedTensor(buf_addr: usize, offset: usize, dims: []const i32, strides:
 }
 
 test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden aliases with zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
@@ -307,6 +308,7 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
 }
 
 test "op_contract E01 (A8 & single-clause table): every violated clause fails with typed error and zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
@@ -536,6 +538,7 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
     const normed = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
 
     for (std.enums.values(qs.ext.llm.RmsNormResidualRoute)) |route| {
+        _ = try qs.device.latchEagerV2FromEnv();
         const bk: hal.BackendKind = switch (route) {
             .metal => .metal,
         };

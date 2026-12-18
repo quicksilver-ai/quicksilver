@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const types = @import("types.zig");
+const config = @import("config.zig");
 const hal = @import("backend/backend.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -14,7 +15,48 @@ pub const KernelLanguage = hal.KernelLanguage;
 pub const KernelBundle = hal.KernelBundle;
 pub const DeviceInfo = hal.DeviceInfo;
 
+const EagerV2State = enum(u8) {
+    unset = 0,
+    off = 1,
+    on = 2,
+};
+
+// Single-process caller-serialized write-once toggle (plain state, zero atomics/mutex).
+// Every GPU/worker reader executes strictly after top-level Device/test init latches.
+var g_eager_v2_state: EagerV2State = .unset;
+
+/// Single Zig-side reader for the process-wide `QS_EAGER_V2` toggle.
+pub fn isEagerV2Enabled() bool {
+    return g_eager_v2_state == .on;
+}
+
+/// Write-once latch (internal to `device.zig` and headless mock tests).
+/// Latches Metal C FIRST (unconditionally on macOS) and sets Zig `g_eager_v2_state` ONLY on
+/// success. Matching repeats are no-ops; opposite-value calls fail closed with `InvalidEnvValue`
+/// as a returned error only (no second stored error slot).
+pub fn latchEagerV2(enabled: bool) Error!void {
+    const desired: EagerV2State = if (enabled) .on else .off;
+    if (g_eager_v2_state != .unset) {
+        if (g_eager_v2_state == desired) return;
+        return Error.InvalidEnvValue;
+    }
+    if (!hal.metal.latchEagerV2(enabled)) {
+        return Error.InvalidEnvValue;
+    }
+    g_eager_v2_state = desired;
+}
+
+/// Reads `config.envConfig()` once and latches `g_eager_v2_state` for this OS image.
+pub fn latchEagerV2FromEnv() Error!bool {
+    const cfg = try config.envConfig();
+    const on = cfg.get(.eager_v2);
+    try latchEagerV2(on);
+    return on;
+}
+
 pub fn lastError() []const u8 {
+    const env_err = config.lastEnvError();
+    if (env_err.len > 0) return env_err;
     if (hal.defaultVTableChecked()) |vt| return vt.lastError() else |_| {}
     return hal.registry.lastDiscoveryError();
 }
@@ -36,12 +78,22 @@ pub const Device = struct {
         return initWithVTable(try hal.getVTableChecked(kind));
     }
 
+    /// Initializes a `Device` on `vt` and latches the process-wide `QS_EAGER_V2` toggle once
+    /// from `config.envConfig()`.
     pub fn initWithVTable(vt: *const hal.VTable) Error!Device {
-        if (vt.kind == .metal) {
-            hal.metal.registerPrecompiledLibraries();
+        const env_cfg = try config.envConfig();
+        const eager_v2 = env_cfg.get(.eager_v2);
+        const desired: EagerV2State = if (eager_v2) .on else .off;
+        if (g_eager_v2_state != .unset and g_eager_v2_state != desired) {
+            return Error.InvalidEnvValue;
         }
         var info: DeviceInfo = .{};
         const raw = try vt.deviceInitDefault(&info);
+        errdefer vt.deviceRelease(raw);
+        try latchEagerV2(eager_v2);
+        if (vt.kind == .metal) {
+            hal.metal.registerPrecompiledLibraries();
+        }
         return .{ .vt = vt, .raw = raw, .info = info };
     }
 

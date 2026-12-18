@@ -9,6 +9,7 @@
 #include <dispatch/dispatch.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <time.h>
 
@@ -167,18 +168,108 @@ QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap) {
     }
 }
 
-typedef struct QsQueueState {
-    void* queue;         // retained id<MTLCommandQueue>
-    void* rset;          // retained id<MTLResidencySet> (macOS 15+, NULL otherwise)
-    void* refresh_queue; // retained dispatch_queue_t (serial residency refresh queue)
-    void* refresh_timer; // retained dispatch_source_t (1000 ms periodic requestResidency)
+// Single-owner refcounted residency-set wrapper (#392 R01, #481).
+// Primary and secondary queues sharing one MTLResidencySet hold a ref to the exact
+// same QsResidencyState (one mutex, one _Atomic dirty flag, one timer).
+// Teardown runs only when the final queue and all in-flight CBs release their refs.
+typedef struct QsResidencyState {
+    void* rset;               // retained id<MTLResidencySet> (macOS 15+)
+    void* refresh_queue;      // retained dispatch_queue_t
+    void* refresh_timer;      // retained dispatch_source_t
     pthread_mutex_t mu;
-    int dirty;
-    int stop_refresh;
-    int owns_rset;       // 1 = primary queue (calls endResidency on release), 0 = secondary sharing primary's rset
+    _Atomic int dirty;
+    _Atomic int stop_refresh;
+    _Atomic uint32_t refs;
+#ifdef QS_ENABLE_TEST_PROBES
+    _Atomic uint64_t commit_count;
+    _Atomic uint64_t timer_fires;
+#endif
+} QsResidencyState;
+
+// 0 = unset (acts as off), 1 = off, 2 = on. Plain write-once per OS image (single-process rule).
+static int g_eager_v2_state = 0;
+
+static inline int qs_eager_v2_enabled(void) {
+    return g_eager_v2_state == 2;
+}
+
+// Latches g_eager_v2_state once per image. Returns 0 on first latch or matching
+// repeat, -1 if already latched to the opposite value (fails closed).
+QS_HIDDEN int qs_metal_latch_eager_v2(int enabled) {
+    int desired = enabled ? 2 : 1;
+    if (g_eager_v2_state == 0) {
+        g_eager_v2_state = desired;
+        return 0;
+    }
+    return (g_eager_v2_state == desired) ? 0 : -1;
+}
+
+#ifdef QS_ENABLE_TEST_PROBES
+static _Atomic long g_residency_refresh_ms_override = -1;
+static _Atomic uint64_t g_eager_imp_hits = 0;
+
+QS_HIDDEN void qs_metal_set_residency_refresh_ms_override(long ms) {
+    atomic_store_explicit(&g_residency_refresh_ms_override, ms, memory_order_release);
+}
+
+QS_HIDDEN void qs_metal_reset_eager_imp_hits(void) {
+    atomic_store_explicit(&g_eager_imp_hits, 0ULL, memory_order_release);
+}
+
+QS_HIDDEN uint64_t qs_metal_eager_imp_hits(void) {
+    return atomic_load_explicit(&g_eager_imp_hits, memory_order_acquire);
+}
+#endif
+
+typedef struct QsQueueState {
+    void* queue;              // retained id<MTLCommandQueue>
+    QsResidencyState* rs;     // retained refcounted residency owner (NULL if disabled/pre-macOS 15)
 } QsQueueState;
 
+static void qs_residency_release(QsResidencyState* rs) {
+    if (rs == NULL) return;
+    if (atomic_fetch_sub_explicit(&rs->refs, 1u, memory_order_acq_rel) != 1u) {
+        return;
+    }
+    pthread_mutex_lock(&rs->mu);
+    atomic_store_explicit(&rs->stop_refresh, 1, memory_order_release);
+    pthread_mutex_unlock(&rs->mu);
+    @autoreleasepool {
+        if (rs->refresh_timer != NULL) {
+            dispatch_source_t timer = (dispatch_source_t)CFBridgingRelease(rs->refresh_timer);
+            rs->refresh_timer = NULL;
+            dispatch_source_cancel(timer);
+            if (rs->refresh_queue != NULL) {
+                dispatch_queue_t rq = (dispatch_queue_t)CFBridgingRelease(rs->refresh_queue);
+                rs->refresh_queue = NULL;
+                dispatch_sync(rq, ^{});
+                (void)rq;
+            }
+            (void)timer;
+        } else if (rs->refresh_queue != NULL) {
+            dispatch_queue_t rq = (dispatch_queue_t)CFBridgingRelease(rs->refresh_queue);
+            rs->refresh_queue = NULL;
+            (void)rq;
+        }
+        if (rs->rset != NULL) {
+            if (@available(macOS 15, *)) {
+                id<MTLResidencySet> r = (id<MTLResidencySet>)CFBridgingRelease(rs->rset);
+                rs->rset = NULL;
+                [r endResidency];
+            }
+        }
+    }
+    pthread_mutex_destroy(&rs->mu);
+    free(rs);
+}
+
 static long resolve_residency_refresh_ms(void) {
+#ifdef QS_ENABLE_TEST_PROBES
+    long ov = atomic_load_explicit(&g_residency_refresh_ms_override, memory_order_acquire);
+    if (ov >= 0) {
+        return ov > 86400000L ? 86400000L : ov;
+    }
+#endif
     const char* s = getenv("QUICKSILVER_RESIDENCY_REFRESH_MS");
     if (s == NULL || s[0] == '\0') {
         s = getenv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS");
@@ -209,14 +300,8 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
             set_err("qs_queue_create: OOM");
             return NULL;
         }
-        pthread_mutex_init(&st->mu, NULL);
         st->queue = (void*)CFBridgingRetain(q);
-        st->rset = NULL;
-        st->refresh_queue = NULL;
-        st->refresh_timer = NULL;
-        st->dirty = 0;
-        st->stop_refresh = 0;
-        st->owns_rset = 1;
+        st->rs = NULL;
         // Default ON (opt-out via QUICKSILVER_RESIDENCY_SET=0). On macOS 15+/26, IOGPU
         // expires an MTLResidencySet's standing request after ~2 s of GPU idle, causing
         // a 330-650 ms kernel re-wire stall on the next 18K prefill. Mirror MLX's 1000 ms
@@ -229,39 +314,53 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
                 MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
                 rdesc.initialCapacity = 4096;
                 NSError* rerr = nil;
-                id<MTLResidencySet> rs = [d newResidencySetWithDescriptor:rdesc error:&rerr];
-                if (rs != nil) {
-                    [rs requestResidency];
-                    [q addResidencySet:rs];
-                    st->rset = (void*)CFBridgingRetain(rs);
-                    long refresh_ms = resolve_residency_refresh_ms();
-                    if (refresh_ms > 0) {
-                        dispatch_queue_t rq = dispatch_queue_create("ai.quicksilver.residency_refresh", DISPATCH_QUEUE_SERIAL);
-                        dispatch_source_t timer = (rq != nil) ? dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, rq) : nil;
-                        if (timer != nil) {
-                            uint64_t interval_ns = (uint64_t)refresh_ms * NSEC_PER_MSEC;
-                            uint64_t leeway_ns = 50ULL * NSEC_PER_MSEC;
-                            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval_ns), interval_ns, leeway_ns);
-                            dispatch_source_set_event_handler(timer, ^{
-                                pthread_mutex_lock(&st->mu);
-                                if (!st->stop_refresh && st->rset != NULL) {
-                                    if (@available(macOS 15, *)) {
-                                        @autoreleasepool {
-                                            id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)st->rset;
-                                            if (st->dirty) {
-                                                [r commit];
-                                                st->dirty = 0;
+                id<MTLResidencySet> rset = [d newResidencySetWithDescriptor:rdesc error:&rerr];
+                if (rset != nil) {
+                    QsResidencyState* rs = (QsResidencyState*)calloc(1, sizeof(QsResidencyState));
+                    if (rs != NULL) {
+                        pthread_mutex_init(&rs->mu, NULL);
+                        atomic_init(&rs->dirty, 0);
+                        atomic_init(&rs->stop_refresh, 0);
+                        atomic_init(&rs->refs, 1u);
+#ifdef QS_ENABLE_TEST_PROBES
+                        atomic_init(&rs->commit_count, 0ULL);
+                        atomic_init(&rs->timer_fires, 0ULL);
+#endif
+                        [rset requestResidency];
+                        [q addResidencySet:rset];
+                        rs->rset = (void*)CFBridgingRetain(rset);
+                        long refresh_ms = resolve_residency_refresh_ms();
+                        if (refresh_ms > 0) {
+                            dispatch_queue_t rq = dispatch_queue_create("ai.quicksilver.residency_refresh", DISPATCH_QUEUE_SERIAL);
+                            dispatch_source_t timer = (rq != nil) ? dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, rq) : nil;
+                            if (timer != nil) {
+                                uint64_t interval_ns = (uint64_t)refresh_ms * NSEC_PER_MSEC;
+                                uint64_t leeway_ns = interval_ns < (50ULL * NSEC_PER_MSEC) ? (interval_ns / 2ULL) : (50ULL * NSEC_PER_MSEC);
+                                dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval_ns), interval_ns, leeway_ns);
+                                dispatch_source_set_event_handler(timer, ^{
+                                    // Non-blocking trylock: periodic renewal is an idle-gap optimization only.
+                                    // The timer NEVER commits and NEVER clears `dirty`; `qs_residency_commit_if_dirty`
+                                    // is the sole committer of `MTLResidencySet` state.
+                                    if (pthread_mutex_trylock(&rs->mu) != 0) return;
+                                    if (!atomic_load_explicit(&rs->stop_refresh, memory_order_acquire) && rs->rset != NULL) {
+                                        if (@available(macOS 15, *)) {
+                                            @autoreleasepool {
+                                                id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+                                                [r requestResidency];
+#ifdef QS_ENABLE_TEST_PROBES
+                                                atomic_fetch_add_explicit(&rs->timer_fires, 1ULL, memory_order_relaxed);
+#endif
                                             }
-                                            [r requestResidency];
                                         }
                                     }
-                                }
-                                pthread_mutex_unlock(&st->mu);
-                            });
-                            st->refresh_queue = (void*)CFBridgingRetain(rq);
-                            st->refresh_timer = (void*)CFBridgingRetain(timer);
-                            dispatch_resume(timer);
+                                    pthread_mutex_unlock(&rs->mu);
+                                });
+                                rs->refresh_queue = (void*)CFBridgingRetain(rq);
+                                rs->refresh_timer = (void*)CFBridgingRetain(timer);
+                                dispatch_resume(timer);
+                            }
                         }
+                        st->rs = rs;
                     }
                 }
             }
@@ -270,6 +369,8 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
     }
 }
 
+// Caller contract: `primary_queue` must remain live (not concurrently released) for the
+// duration of this call; after return, either queue may be released in any order.
 QS_HIDDEN void* qs_queue_create_sharing_residency(void* dev, void* primary_queue) {
     if (dev == NULL) {
         set_err("qs_queue_create_sharing_residency: null device");
@@ -288,117 +389,160 @@ QS_HIDDEN void* qs_queue_create_sharing_residency(void* dev, void* primary_queue
             set_err("qs_queue_create_sharing_residency: OOM");
             return NULL;
         }
-        pthread_mutex_init(&st->mu, NULL);
         st->queue = (void*)CFBridgingRetain(q);
-        st->rset = NULL;
-        st->refresh_queue = NULL;
-        st->refresh_timer = NULL;
-        st->dirty = 0;
-        st->stop_refresh = 0;
-        st->owns_rset = 0;
+        st->rs = NULL;
         if (primary_queue != NULL) {
             if (@available(macOS 15, *)) {
                 QsQueueState* pst = (QsQueueState*)primary_queue;
-                pthread_mutex_lock(&pst->mu);
-                if (pst->rset != NULL) {
-                    id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)pst->rset;
-                    [q addResidencySet:rs];
-                    st->rset = (void*)CFBridgingRetain(rs);
+                if (pst->rs != NULL) {
+                    QsResidencyState* rs = pst->rs;
+                    pthread_mutex_lock(&rs->mu);
+                    if (rs->rset != NULL) {
+                        id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+                        [q addResidencySet:r];
+                        atomic_fetch_add_explicit(&rs->refs, 1u, memory_order_acq_rel);
+                        st->rs = rs;
+                    }
+                    pthread_mutex_unlock(&rs->mu);
                 }
-                pthread_mutex_unlock(&pst->mu);
             }
         }
         return (void*)st;
     }
 }
 
+// Stores `dirty = 1` BEFORE `addAllocation:` under `rs->mu` so a concurrent lock-free
+// `dirty == 0` check in `qs_residency_commit_if_dirty` cannot miss an in-progress mutation.
+// Skips `@autoreleasepool` only when `QS_EAGER_V2=1` (matching `origin/main` when off).
 QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf) {
     if (queue == NULL || buf == NULL) return;
     QsQueueState* st = (QsQueueState*)queue;
-    if (st->rset == NULL) return;
+    QsResidencyState* rs = st->rs;
+    if (rs == NULL || rs->rset == NULL) return;
     if (@available(macOS 15, *)) {
-        pthread_mutex_lock(&st->mu);
-        @autoreleasepool {
-            id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)st->rset;
+        pthread_mutex_lock(&rs->mu);
+        atomic_store_explicit(&rs->dirty, 1, memory_order_release);
+        if (qs_eager_v2_enabled()) {
+            id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
             id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
-            [rs addAllocation:alloc];
-            st->dirty = 1;
+            [r addAllocation:alloc];
+        } else {
+            @autoreleasepool {
+                id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+                id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
+                [r addAllocation:alloc];
+            }
         }
-        pthread_mutex_unlock(&st->mu);
+        pthread_mutex_unlock(&rs->mu);
     }
 }
 
 QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf) {
     if (queue == NULL || buf == NULL) return;
     QsQueueState* st = (QsQueueState*)queue;
-    if (st->rset == NULL) return;
+    QsResidencyState* rs = st->rs;
+    if (rs == NULL || rs->rset == NULL) return;
     if (@available(macOS 15, *)) {
-        pthread_mutex_lock(&st->mu);
-        @autoreleasepool {
-            id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)st->rset;
+        pthread_mutex_lock(&rs->mu);
+        atomic_store_explicit(&rs->dirty, 1, memory_order_release);
+        if (qs_eager_v2_enabled()) {
+            id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
             id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
-            [rs removeAllocation:alloc];
-            st->dirty = 1;
+            [r removeAllocation:alloc];
+        } else {
+            @autoreleasepool {
+                id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+                id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
+                [r removeAllocation:alloc];
+            }
         }
-        pthread_mutex_unlock(&st->mu);
+        pthread_mutex_unlock(&rs->mu);
+    }
+}
+
+// Lock-free fast path when clean (`dirty == 0`). When dirty, commits synchronously under
+// `rs->mu` so every committed CB sees all resident buffers regardless of timer trylock skips.
+static inline void qs_residency_retain(QsResidencyState* rs) {
+    if (rs == NULL) return;
+    atomic_fetch_add_explicit(&rs->refs, 1u, memory_order_acq_rel);
+}
+
+static void qs_residency_commit_if_dirty(QsResidencyState* rs) {
+    if (rs == NULL || rs->rset == NULL) return;
+    if (atomic_load_explicit(&rs->dirty, memory_order_acquire) == 0) return;
+    if (@available(macOS 15, *)) {
+        pthread_mutex_lock(&rs->mu);
+        if (atomic_load_explicit(&rs->dirty, memory_order_relaxed) && rs->rset != NULL) {
+            if (qs_eager_v2_enabled()) {
+                id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+                [r commit];
+                [r requestResidency];
+            } else {
+                @autoreleasepool {
+                    id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+                    [r commit];
+                    [r requestResidency];
+                }
+            }
+#ifdef QS_ENABLE_TEST_PROBES
+            atomic_fetch_add_explicit(&rs->commit_count, 1ULL, memory_order_relaxed);
+#endif
+            atomic_store_explicit(&rs->dirty, 0, memory_order_release);
+        }
+        pthread_mutex_unlock(&rs->mu);
     }
 }
 
 QS_HIDDEN void qs_queue_commit_residency(void* queue) {
     if (queue == NULL) return;
     QsQueueState* st = (QsQueueState*)queue;
-    if (st->rset == NULL) return;
-    if (@available(macOS 15, *)) {
-        pthread_mutex_lock(&st->mu);
-        if (st->dirty) {
-            @autoreleasepool {
-                id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)st->rset;
-                [rs commit];
-                [rs requestResidency];
-                st->dirty = 0;
-            }
-        }
-        pthread_mutex_unlock(&st->mu);
-    }
+    qs_residency_commit_if_dirty(st->rs);
 }
+
+#ifdef QS_ENABLE_TEST_PROBES
+QS_HIDDEN int qs_queue_residency_stats(
+    void* queue,
+    uint32_t* out_refs,
+    uint64_t* out_commits,
+    uint64_t* out_timer_fires,
+    int* out_dirty) {
+    if (queue == NULL) return -1;
+    QsQueueState* st = (QsQueueState*)queue;
+    QsResidencyState* rs = st->rs;
+    if (rs == NULL) return -1;
+    if (out_refs != NULL) *out_refs = atomic_load_explicit(&rs->refs, memory_order_acquire);
+    if (out_commits != NULL) *out_commits = atomic_load_explicit(&rs->commit_count, memory_order_acquire);
+    if (out_timer_fires != NULL) *out_timer_fires = atomic_load_explicit(&rs->timer_fires, memory_order_acquire);
+    if (out_dirty != NULL) *out_dirty = atomic_load_explicit(&rs->dirty, memory_order_acquire);
+    return 0;
+}
+#endif
+
+typedef struct {
+    void* cb;              // CFBridgingRetain(id<MTLCommandBuffer>)
+    QsResidencyState* rs;  // retained reference; released only after GPU drain
+} QsCmdBufState;
 
 QS_HIDDEN void qs_queue_release(void* queue) {
     if (queue == NULL) return;
     QsQueueState* st = (QsQueueState*)queue;
-    pthread_mutex_lock(&st->mu);
-    st->stop_refresh = 1;
-    pthread_mutex_unlock(&st->mu);
+    QsResidencyState* rs = st->rs;
+    st->rs = NULL;
     @autoreleasepool {
-        if (st->refresh_timer != NULL) {
-            dispatch_source_t timer = (dispatch_source_t)CFBridgingRelease(st->refresh_timer);
-            st->refresh_timer = NULL;
-            dispatch_source_cancel(timer);
-            if (st->refresh_queue != NULL) {
-                dispatch_queue_t rq = (dispatch_queue_t)CFBridgingRelease(st->refresh_queue);
-                st->refresh_queue = NULL;
-                // Drain any in-flight refresh handler before tearing down rset / mutex.
-                dispatch_sync(rq, ^{});
-                (void)rq;
-            }
-            (void)timer;
-        } else if (st->refresh_queue != NULL) {
-            dispatch_queue_t rq = (dispatch_queue_t)CFBridgingRelease(st->refresh_queue);
-            st->refresh_queue = NULL;
-            (void)rq;
-        }
         id<MTLCommandQueue> q = (id<MTLCommandQueue>)CFBridgingRelease(st->queue);
-        if (st->rset != NULL) {
+        if (rs != NULL && rs->rset != NULL) {
             if (@available(macOS 15, *)) {
-                id<MTLResidencySet> rs = (id<MTLResidencySet>)CFBridgingRelease(st->rset);
-                [q removeResidencySet:rs];
-                if (st->owns_rset) {
-                    [rs endResidency];
+                pthread_mutex_lock(&rs->mu);
+                if (rs->rset != NULL) {
+                    id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+                    [q removeResidencySet:r];
                 }
+                pthread_mutex_unlock(&rs->mu);
             }
         }
         (void)q;
     }
-    pthread_mutex_destroy(&st->mu);
+    qs_residency_release(rs);
     free(st);
 }
 
@@ -452,6 +596,10 @@ QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t 
 
 QS_HIDDEN void* qs_buffer_retain(void* buf) {
     if (buf == NULL) return NULL;
+    if (qs_eager_v2_enabled()) {
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+        return (void*)CFBridgingRetain(b);
+    }
     @autoreleasepool {
         id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
         return (void*)CFBridgingRetain(b);
@@ -460,6 +608,11 @@ QS_HIDDEN void* qs_buffer_retain(void* buf) {
 
 QS_HIDDEN void qs_buffer_purge(void* buf) {
     if (buf == NULL) return;
+    if (qs_eager_v2_enabled()) {
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+        [b setPurgeableState:MTLPurgeableStateEmpty];
+        return;
+    }
     @autoreleasepool {
         id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
         [b setPurgeableState:MTLPurgeableStateEmpty];
@@ -468,6 +621,11 @@ QS_HIDDEN void qs_buffer_purge(void* buf) {
 
 QS_HIDDEN void qs_buffer_release(void* buf) {
     if (buf == NULL) return;
+    if (qs_eager_v2_enabled()) {
+        id<MTLBuffer> b = (id<MTLBuffer>)CFBridgingRelease(buf);
+        (void)b;
+        return;
+    }
     @autoreleasepool {
         id<MTLBuffer> b = (id<MTLBuffer>)CFBridgingRelease(buf);
         (void)b;
@@ -1039,14 +1197,23 @@ QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained) {
         return NULL;
     }
     QsQueueState* st = (QsQueueState*)queue;
+    QsCmdBufState* cs = (QsCmdBufState*)malloc(sizeof(QsCmdBufState));
+    if (cs == NULL) {
+        set_err("qs_cmdbuf_begin: OOM");
+        return NULL;
+    }
     @autoreleasepool {
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)st->queue;
         id<MTLCommandBuffer> cb = unretained ? [q commandBufferWithUnretainedReferences] : [q commandBuffer];
         if (cb == nil) {
+            free(cs);
             set_err("commandBuffer allocation failed");
             return NULL;
         }
-        return (void*)CFBridgingRetain(cb);
+        cs->cb = (void*)CFBridgingRetain(cb);
+        cs->rs = st->rs;
+        qs_residency_retain(cs->rs);
+        return (void*)cs;
     }
 }
 
@@ -1055,8 +1222,15 @@ QS_HIDDEN int qs_cmdbuf_wait_shared_event(void* cb, void* shared_event, uint64_t
         set_err("qs_cmdbuf_wait_shared_event: null argument");
         return -1;
     }
+    QsCmdBufState* cs = (QsCmdBufState*)cb;
+    if (qs_eager_v2_enabled()) {
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
+        [b encodeWaitForEvent:ev value:value];
+        return 0;
+    }
     @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
         id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
         [b encodeWaitForEvent:ev value:value];
         return 0;
@@ -1068,78 +1242,17 @@ QS_HIDDEN int qs_cmdbuf_signal_shared_event(void* cb, void* shared_event, uint64
         set_err("qs_cmdbuf_signal_shared_event: null argument");
         return -1;
     }
-    @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+    QsCmdBufState* cs = (QsCmdBufState*)cb;
+    if (qs_eager_v2_enabled()) {
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
         id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
         [b encodeSignalEvent:ev value:value];
         return 0;
     }
-}
-
-QS_HIDDEN int qs_cmdbuf_blit_copy(
-    void* cb,
-    void* src_buf,
-    size_t src_off,
-    void* dst_buf,
-    size_t dst_off,
-    size_t len) {
-    if (cb == NULL || src_buf == NULL || dst_buf == NULL) {
-        set_err("qs_cmdbuf_blit_copy: null argument");
-        return -1;
-    }
-    if (len == 0) return 0;
     @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
-        id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_buf;
-        id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dst_buf;
-        size_t src_len = (size_t)[src length];
-        size_t dst_len = (size_t)[dst length];
-        if (src_off > src_len || len > src_len - src_off ||
-            dst_off > dst_len || len > dst_len - dst_off) {
-            set_err("qs_cmdbuf_blit_copy: out-of-bounds offset or length");
-            return -1;
-        }
-        id<MTLBlitCommandEncoder> blit = [b blitCommandEncoder];
-        if (blit == nil) {
-            set_err("qs_cmdbuf_blit_copy: blitCommandEncoder returned nil");
-            return -1;
-        }
-        [blit copyFromBuffer:src
-                sourceOffset:(NSUInteger)src_off
-                    toBuffer:dst
-           destinationOffset:(NSUInteger)dst_off
-                        size:(NSUInteger)len];
-        [blit endEncoding];
-        return 0;
-    }
-}
-
-QS_HIDDEN int qs_cmdbuf_blit_fill(
-    void* cb,
-    void* dst_buf,
-    size_t dst_off,
-    size_t len,
-    uint8_t value) {
-    if (cb == NULL || dst_buf == NULL) {
-        set_err("qs_cmdbuf_blit_fill: null argument");
-        return -1;
-    }
-    if (len == 0) return 0;
-    @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
-        id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dst_buf;
-        size_t dst_len = (size_t)[dst length];
-        if (dst_off > dst_len || len > dst_len - dst_off) {
-            set_err("qs_cmdbuf_blit_fill: out-of-bounds offset or length");
-            return -1;
-        }
-        id<MTLBlitCommandEncoder> blit = [b blitCommandEncoder];
-        if (blit == nil) {
-            set_err("qs_cmdbuf_blit_fill: blitCommandEncoder returned nil");
-            return -1;
-        }
-        [blit fillBuffer:dst range:NSMakeRange((NSUInteger)dst_off, (NSUInteger)len) value:value];
-        [blit endEncoding];
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
+        [b encodeSignalEvent:ev value:value];
         return 0;
     }
 }
@@ -1149,8 +1262,9 @@ QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb) {
         set_err("qs_cmdbuf_begin_compute: null cb");
         return NULL;
     }
+    QsCmdBufState* cs = (QsCmdBufState*)cb;
     @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
         id<MTLComputeCommandEncoder> enc = [b computeCommandEncoder];
         if (enc == nil) {
             set_err("computeCommandEncoder returned nil");
@@ -1165,8 +1279,9 @@ QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb) {
         set_err("qs_cmdbuf_begin_compute_concurrent: null cb");
         return NULL;
     }
+    QsCmdBufState* cs = (QsCmdBufState*)cb;
     @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
         id<MTLComputeCommandEncoder> enc = [b computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (enc == nil) {
             set_err("computeCommandEncoderWithDispatchType:Concurrent returned nil");
@@ -1176,13 +1291,110 @@ QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb) {
     }
 }
 
+typedef void (*QsBarrierImp)(__unsafe_unretained id, SEL, MTLBarrierScope);
+typedef void (*QsSetPsoImp)(__unsafe_unretained id, SEL, __unsafe_unretained id);
+typedef void (*QsSetTgMemImp)(__unsafe_unretained id, SEL, NSUInteger, NSUInteger);
+typedef void (*QsSetBufImp)(__unsafe_unretained id, SEL, __unsafe_unretained id, NSUInteger, NSUInteger);
+typedef void (*QsSetBufsImp)(__unsafe_unretained id, SEL, const __unsafe_unretained id*, const NSUInteger*, NSRange);
+typedef void (*QsSetBytesImp)(__unsafe_unretained id, SEL, const void*, NSUInteger, NSUInteger);
+typedef void (*QsDispatchImp)(__unsafe_unretained id, SEL, MTLSize, MTLSize);
+
+// Thread-local 1-entry IMP cache strictly keyed by `object_getClass(e)` so Metal API
+// validation (`MTL_DEBUG_LAYER=1`) proxy classes never collide with production encoder classes.
+typedef struct {
+    const void* cls_key;
+    QsBarrierImp fn_barrier;
+    QsSetPsoImp fn_set_pso;
+    QsSetTgMemImp fn_set_tgmem;
+    QsSetBufImp fn_set_buf;
+    QsSetBufsImp fn_set_bufs;
+    QsSetBytesImp fn_set_bytes;
+    QsDispatchImp fn_disp_tg;
+    QsDispatchImp fn_disp_th;
+} QsEncoderImpCache;
+
+static _Thread_local QsEncoderImpCache g_tl_enc_imp = {0};
+
+static inline const QsEncoderImpCache* qs_resolve_enc_imps(__unsafe_unretained id<MTLComputeCommandEncoder> e) {
+    __unsafe_unretained Class cls = object_getClass(e);
+    if (cls == Nil) return NULL;
+    const void* cls_key = (__bridge const void*)cls;
+    if (g_tl_enc_imp.cls_key == cls_key) {
+        return &g_tl_enc_imp;
+    }
+    Method m_barrier = class_getInstanceMethod(cls, @selector(memoryBarrierWithScope:));
+    Method m_set_pso = class_getInstanceMethod(cls, @selector(setComputePipelineState:));
+    Method m_set_tgmem = class_getInstanceMethod(cls, @selector(setThreadgroupMemoryLength:atIndex:));
+    Method m_set_buf = class_getInstanceMethod(cls, @selector(setBuffer:offset:atIndex:));
+    Method m_set_bufs = class_getInstanceMethod(cls, @selector(setBuffers:offsets:withRange:));
+    Method m_set_bytes = class_getInstanceMethod(cls, @selector(setBytes:length:atIndex:));
+    Method m_disp_tg = class_getInstanceMethod(cls, @selector(dispatchThreadgroups:threadsPerThreadgroup:));
+    Method m_disp_th = class_getInstanceMethod(cls, @selector(dispatchThreads:threadsPerThreadgroup:));
+    if (m_barrier == NULL || m_set_pso == NULL || m_set_tgmem == NULL ||
+        m_set_buf == NULL || m_set_bufs == NULL || m_set_bytes == NULL ||
+        m_disp_tg == NULL || m_disp_th == NULL) {
+        return NULL;
+    }
+    const QsBarrierImp lb = (QsBarrierImp)method_getImplementation(m_barrier);
+    const QsSetPsoImp lp = (QsSetPsoImp)method_getImplementation(m_set_pso);
+    const QsSetTgMemImp lt = (QsSetTgMemImp)method_getImplementation(m_set_tgmem);
+    const QsSetBufImp lbuf = (QsSetBufImp)method_getImplementation(m_set_buf);
+    const QsSetBufsImp lbufs = (QsSetBufsImp)method_getImplementation(m_set_bufs);
+    const QsSetBytesImp lbytes = (QsSetBytesImp)method_getImplementation(m_set_bytes);
+    const QsDispatchImp ldtg = (QsDispatchImp)method_getImplementation(m_disp_tg);
+    const QsDispatchImp ldth = (QsDispatchImp)method_getImplementation(m_disp_th);
+    if (lb == NULL || lp == NULL || lt == NULL || lbuf == NULL ||
+        lbufs == NULL || lbytes == NULL || ldtg == NULL || ldth == NULL) {
+        return NULL;
+    }
+    g_tl_enc_imp.cls_key = cls_key;
+    g_tl_enc_imp.fn_barrier = lb;
+    g_tl_enc_imp.fn_set_pso = lp;
+    g_tl_enc_imp.fn_set_tgmem = lt;
+    g_tl_enc_imp.fn_set_buf = lbuf;
+    g_tl_enc_imp.fn_set_bufs = lbufs;
+    g_tl_enc_imp.fn_set_bytes = lbytes;
+    g_tl_enc_imp.fn_disp_tg = ldtg;
+    g_tl_enc_imp.fn_disp_th = ldth;
+    return &g_tl_enc_imp;
+}
+
+// Precondition: caller already checked qs_eager_v2_enabled().
+static inline const QsEncoderImpCache* qs_resolve_eager_enc_imps(__unsafe_unretained id<MTLComputeCommandEncoder> e) {
+    const QsEncoderImpCache* imps = qs_resolve_enc_imps(e);
+#ifdef QS_ENABLE_TEST_PROBES
+    if (imps != NULL) {
+        atomic_fetch_add_explicit(&g_eager_imp_hits, 1ULL, memory_order_relaxed);
+    }
+#endif
+    return imps;
+}
+
 QS_HIDDEN void qs_encoder_set_pso(void* enc, void* pso) {
+    if (qs_eager_v2_enabled()) {
+        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+        __unsafe_unretained id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
+        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+        if (imps != NULL) {
+            imps->fn_set_pso(e, @selector(setComputePipelineState:), p);
+            return;
+        }
+    }
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
     [e setComputePipelineState:p];
 }
 
 QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32_t index) {
+    if (qs_eager_v2_enabled()) {
+        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+        __unsafe_unretained id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+        if (imps != NULL) {
+            imps->fn_set_buf(e, @selector(setBuffer:offset:atIndex:), b, (NSUInteger)offset, (NSUInteger)index);
+            return;
+        }
+    }
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
     [e setBuffer:b offset:(NSUInteger)offset atIndex:(NSUInteger)index];
@@ -1190,6 +1402,7 @@ QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32
 
 QS_HIDDEN int qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_index, uint32_t count) {
     _Static_assert(sizeof(NSUInteger) == sizeof(size_t), "NSUInteger and size_t must match");
+    _Static_assert(sizeof(__unsafe_unretained id) == sizeof(void*), "id and void* must match");
     if (count == 0u) return QS_METAL_RC_OK;
     if (start_index >= QS_METAL_MAX_BUFFERS || count > QS_METAL_MAX_BUFFERS - start_index) {
         set_err("qs_encoder_set_buffers: buffer slot range exceeds QS_METAL_MAX_BUFFERS");
@@ -1199,14 +1412,21 @@ QS_HIDDEN int qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t*
         set_err("qs_encoder_set_buffers: null argument");
         return QS_METAL_RC_BAD_ARG;
     }
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     id<MTLBuffer> __unsafe_unretained tmp[QS_METAL_MAX_BUFFERS];
     for (uint32_t i = 0u; i < count; ++i) {
         tmp[i] = (__bridge id<MTLBuffer>)bufs[i];
     }
-    [e setBuffers:tmp
-          offsets:(const NSUInteger*)offsets
-        withRange:NSMakeRange((NSUInteger)start_index, (NSUInteger)count)];
+    const NSRange range = NSMakeRange((NSUInteger)start_index, (NSUInteger)count);
+    if (qs_eager_v2_enabled()) {
+        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+        if (imps != NULL) {
+            imps->fn_set_bufs(e, @selector(setBuffers:offsets:withRange:), tmp, (const NSUInteger*)offsets, range);
+            return QS_METAL_RC_OK;
+        }
+    }
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    [e setBuffers:tmp offsets:(const NSUInteger*)offsets withRange:range];
     return QS_METAL_RC_OK;
 }
 
@@ -1229,17 +1449,8 @@ QS_HIDDEN int qs_encoder_replay_batch(
     if (n_patches > 0u && patches == NULL) return QS_METAL_RC_BAD_ARG;
 
     __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-    __unsafe_unretained Class cls = object_getClass(e);
-    if (cls == Nil) return QS_METAL_RC_BAD_ARG;
-    const void* cls_key = (__bridge const void*)cls;
-
-    typedef void (*QsBarrierImp)(__unsafe_unretained id, SEL, MTLBarrierScope);
-    typedef void (*QsSetPsoImp)(__unsafe_unretained id, SEL, __unsafe_unretained id);
-    typedef void (*QsSetTgMemImp)(__unsafe_unretained id, SEL, NSUInteger, NSUInteger);
-    typedef void (*QsSetBufImp)(__unsafe_unretained id, SEL, __unsafe_unretained id, NSUInteger, NSUInteger);
-    typedef void (*QsSetBufsImp)(__unsafe_unretained id, SEL, const __unsafe_unretained id*, const NSUInteger*, NSRange);
-    typedef void (*QsSetBytesImp)(__unsafe_unretained id, SEL, const void*, NSUInteger, NSUInteger);
-    typedef void (*QsDispatchImp)(__unsafe_unretained id, SEL, MTLSize, MTLSize);
+    const QsEncoderImpCache* imps = qs_resolve_enc_imps(e);
+    if (imps == NULL) return QS_METAL_RC_BAD_ARG;
 
     const SEL sel_barrier = @selector(memoryBarrierWithScope:);
     const SEL sel_set_pso = @selector(setComputePipelineState:);
@@ -1250,82 +1461,28 @@ QS_HIDDEN int qs_encoder_replay_batch(
     const SEL sel_disp_tg = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
     const SEL sel_disp_th = @selector(dispatchThreads:threadsPerThreadgroup:);
 
-    // Thread-local 1-entry IMP cache keyed on concrete encoder Class pointer (raw void*
-    // for strict -fobjc-arc struct compatibility; zero locks/atomics; avoids 16 Obj-C
-    // runtime method lookups per NativeGraph replay segment).
-    typedef struct {
-        const void* cls_key;
-        QsBarrierImp fn_barrier;
-        QsSetPsoImp fn_set_pso;
-        QsSetTgMemImp fn_set_tgmem;
-        QsSetBufImp fn_set_buf;
-        QsSetBufsImp fn_set_bufs;
-        QsSetBytesImp fn_set_bytes;
-        QsDispatchImp fn_disp_tg;
-        QsDispatchImp fn_disp_th;
-    } QsReplayImpCache;
-    static _Thread_local QsReplayImpCache tl_imp = {0};
-
-    if (tl_imp.cls_key != cls_key) {
-        Method m_barrier = class_getInstanceMethod(cls, sel_barrier);
-        Method m_set_pso = class_getInstanceMethod(cls, sel_set_pso);
-        Method m_set_tgmem = class_getInstanceMethod(cls, sel_set_tgmem);
-        Method m_set_buf = class_getInstanceMethod(cls, sel_set_buf);
-        Method m_set_bufs = class_getInstanceMethod(cls, sel_set_bufs);
-        Method m_set_bytes = class_getInstanceMethod(cls, sel_set_bytes);
-        Method m_disp_tg = class_getInstanceMethod(cls, sel_disp_tg);
-        Method m_disp_th = class_getInstanceMethod(cls, sel_disp_th);
-
-        if (m_barrier == NULL || m_set_pso == NULL || m_set_tgmem == NULL ||
-            m_set_buf == NULL || m_set_bufs == NULL || m_set_bytes == NULL ||
-            m_disp_tg == NULL || m_disp_th == NULL) {
-            return QS_METAL_RC_BAD_ARG;
-        }
-
-        const QsBarrierImp lb = (QsBarrierImp)method_getImplementation(m_barrier);
-        const QsSetPsoImp lp = (QsSetPsoImp)method_getImplementation(m_set_pso);
-        const QsSetTgMemImp lt = (QsSetTgMemImp)method_getImplementation(m_set_tgmem);
-        const QsSetBufImp lbuf = (QsSetBufImp)method_getImplementation(m_set_buf);
-        const QsSetBufsImp lbufs = (QsSetBufsImp)method_getImplementation(m_set_bufs);
-        const QsSetBytesImp lbytes = (QsSetBytesImp)method_getImplementation(m_set_bytes);
-        const QsDispatchImp ldtg = (QsDispatchImp)method_getImplementation(m_disp_tg);
-        const QsDispatchImp ldth = (QsDispatchImp)method_getImplementation(m_disp_th);
-
-        if (lb == NULL || lp == NULL || lt == NULL || lbuf == NULL ||
-            lbufs == NULL || lbytes == NULL || ldtg == NULL || ldth == NULL) {
-            return QS_METAL_RC_BAD_ARG;
-        }
-
-        tl_imp.cls_key = cls_key;
-        tl_imp.fn_barrier = lb;
-        tl_imp.fn_set_pso = lp;
-        tl_imp.fn_set_tgmem = lt;
-        tl_imp.fn_set_buf = lbuf;
-        tl_imp.fn_set_bufs = lbufs;
-        tl_imp.fn_set_bytes = lbytes;
-        tl_imp.fn_disp_tg = ldtg;
-        tl_imp.fn_disp_th = ldth;
-    }
-
-    const QsBarrierImp fn_barrier = tl_imp.fn_barrier;
-    const QsSetPsoImp fn_set_pso = tl_imp.fn_set_pso;
-    const QsSetTgMemImp fn_set_tgmem = tl_imp.fn_set_tgmem;
-    const QsSetBufImp fn_set_buf = tl_imp.fn_set_buf;
-    const QsSetBufsImp fn_set_bufs = tl_imp.fn_set_bufs;
-    const QsSetBytesImp fn_set_bytes = tl_imp.fn_set_bytes;
-    const QsDispatchImp fn_disp_tg = tl_imp.fn_disp_tg;
-    const QsDispatchImp fn_disp_th = tl_imp.fn_disp_th;
+    const QsBarrierImp fn_barrier = imps->fn_barrier;
+    const QsSetPsoImp fn_set_pso = imps->fn_set_pso;
+    const QsSetTgMemImp fn_set_tgmem = imps->fn_set_tgmem;
+    const QsSetBufImp fn_set_buf = imps->fn_set_buf;
+    const QsSetBufsImp fn_set_bufs = imps->fn_set_bufs;
+    const QsSetBytesImp fn_set_bytes = imps->fn_set_bytes;
+    const QsDispatchImp fn_disp_tg = imps->fn_disp_tg;
+    const QsDispatchImp fn_disp_th = imps->fn_disp_th;
 
     void* last_pso = NULL;
+    uint32_t active_tgmem_mask = 0u;
+    int rc = QS_METAL_RC_OK;
     __unsafe_unretained id run_bufs[QS_METAL_MAX_BUFFERS];
     NSUInteger run_offs[QS_METAL_MAX_BUFFERS];
 
     for (uint32_t ci = 0u; ci < n_cmds; ++ci) {
         const QsMetalReplayCmd* cmd = &cmds[ci];
-        if (cmd->pso == NULL) return QS_METAL_RC_BAD_ARG;
+        if (cmd->pso == NULL) { rc = QS_METAL_RC_BAD_ARG; goto cleanup; }
         if (cmd->grid[0] == 0u || cmd->grid[1] == 0u || cmd->grid[2] == 0u ||
             cmd->tg[0] == 0u || cmd->tg[1] == 0u || cmd->tg[2] == 0u) {
-            return QS_METAL_RC_BAD_SHAPE;
+            rc = QS_METAL_RC_BAD_SHAPE;
+            goto cleanup;
         }
 
         int do_barrier = 0;
@@ -1344,26 +1501,40 @@ QS_HIDDEN int qs_encoder_replay_batch(
             last_pso = cmd->pso;
         }
 
+        const uint32_t want_tgmem_mask = (cmd->tgmem_len > 0u && cmd->tgmem_idx < QS_METAL_MAX_BUFFERS)
+            ? (1u << cmd->tgmem_idx) : 0u;
+        uint32_t stale_tgmem = active_tgmem_mask & ~want_tgmem_mask;
+        while (stale_tgmem != 0u) {
+            uint32_t tidx = (uint32_t)__builtin_ctz(stale_tgmem);
+            fn_set_tgmem(e, sel_set_tgmem, 0u, (NSUInteger)tidx);
+            stale_tgmem &= ~(1u << tidx);
+        }
         if (cmd->tgmem_len > 0u) {
+            if (cmd->tgmem_idx >= QS_METAL_MAX_BUFFERS) {
+                active_tgmem_mask = 0u;
+                rc = QS_METAL_RC_SLOT_OVERFLOW;
+                goto cleanup;
+            }
             fn_set_tgmem(e, sel_set_tgmem, (NSUInteger)cmd->tgmem_len, (NSUInteger)cmd->tgmem_idx);
         }
+        active_tgmem_mask = want_tgmem_mask;
 
         const uint64_t b_start = (uint64_t)cmd->binding_start;
         const uint64_t b_end = b_start + (uint64_t)cmd->binding_count;
-        if (b_end > (uint64_t)n_binds) return QS_METAL_RC_BAD_SHAPE;
+        if (b_end > (uint64_t)n_binds) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
 
         uint32_t run_start = 0u;
         uint32_t run_len = 0u;
 
         for (uint64_t bi = b_start; bi < b_end; ++bi) {
             const QsMetalReplayBind* b = &binds[bi];
-            if (b->slot >= QS_METAL_MAX_BUFFERS) return QS_METAL_RC_SLOT_OVERFLOW;
+            if (b->slot >= QS_METAL_MAX_BUFFERS) { rc = QS_METAL_RC_SLOT_OVERFLOW; goto cleanup; }
 
             void* resolved_buf = NULL;
             size_t resolved_off = 0u;
 
             if (b->kind == 0u) {
-                if (b->mtl_buf == NULL) return QS_METAL_RC_BAD_SHAPE;
+                if (b->mtl_buf == NULL) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
                 resolved_buf = b->mtl_buf;
                 resolved_off = b->offset_or_len;
             } else if (b->kind == 1u) {
@@ -1377,19 +1548,21 @@ QS_HIDDEN int qs_encoder_replay_batch(
                 const size_t len = b->offset_or_len;
                 const size_t off = (size_t)b->bytes_pool_off;
                 if (bytes_pool == NULL || len == 0u || len > 4096u || off > bytes_pool_len || len > bytes_pool_len - off) {
-                    return QS_METAL_RC_BAD_SHAPE;
+                    rc = QS_METAL_RC_BAD_SHAPE;
+                    goto cleanup;
                 }
                 fn_set_bytes(e, sel_set_bytes, bytes_pool + off, (NSUInteger)len, (NSUInteger)b->slot);
                 continue;
             } else if (b->kind == 2u) {
-                if ((uint32_t)b->patch_id >= n_patches) return QS_METAL_RC_BAD_SHAPE;
+                if ((uint32_t)b->patch_id >= n_patches) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
                 const QsMetalPatchTensor* pt = &patches[b->patch_id];
-                if (pt->mtl_buf == NULL) return QS_METAL_RC_BAD_SHAPE;
-                if (b->offset_or_len > SIZE_MAX - pt->byte_offset) return QS_METAL_RC_BAD_SHAPE;
+                if (pt->mtl_buf == NULL) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
+                if (b->offset_or_len > SIZE_MAX - pt->byte_offset) { rc = QS_METAL_RC_BAD_SHAPE; goto cleanup; }
                 resolved_buf = pt->mtl_buf;
                 resolved_off = pt->byte_offset + b->offset_or_len;
             } else {
-                return QS_METAL_RC_BAD_SHAPE;
+                rc = QS_METAL_RC_BAD_SHAPE;
+                goto cleanup;
             }
 
             if (run_len > 0u && (uint32_t)b->slot == run_start + run_len && run_len < QS_METAL_MAX_BUFFERS) {
@@ -1423,20 +1596,50 @@ QS_HIDDEN int qs_encoder_replay_batch(
             fn_disp_th(e, sel_disp_th, grid_sz, tg_sz);
         }
     }
-    return QS_METAL_RC_OK;
+cleanup:
+    while (active_tgmem_mask != 0u) {
+        uint32_t tidx = (uint32_t)__builtin_ctz(active_tgmem_mask);
+        fn_set_tgmem(e, sel_set_tgmem, 0u, (NSUInteger)tidx);
+        active_tgmem_mask &= ~(1u << tidx);
+    }
+    return rc;
 }
 
 QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index) {
+    if (qs_eager_v2_enabled()) {
+        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+        if (imps != NULL) {
+            imps->fn_set_bytes(e, @selector(setBytes:length:atIndex:), bytes, (NSUInteger)length, (NSUInteger)index);
+            return;
+        }
+    }
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e setBytes:bytes length:(NSUInteger)length atIndex:(NSUInteger)index];
 }
 
 QS_HIDDEN void qs_encoder_set_tgmem(void* enc, size_t length, uint32_t index) {
+    if (qs_eager_v2_enabled()) {
+        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+        if (imps != NULL) {
+            imps->fn_set_tgmem(e, @selector(setThreadgroupMemoryLength:atIndex:), (NSUInteger)length, (NSUInteger)index);
+            return;
+        }
+    }
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index];
 }
 
 QS_HIDDEN void qs_encoder_barrier_buffers(void* enc) {
+    if (qs_eager_v2_enabled()) {
+        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+        if (imps != NULL) {
+            imps->fn_barrier(e, @selector(memoryBarrierWithScope:), MTLBarrierScopeBuffers);
+            return;
+        }
+    }
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
@@ -1477,25 +1680,55 @@ QS_HIDDEN void qs_encoder_dispatch_threadgroups(
     void* enc,
     uint32_t gx, uint32_t gy, uint32_t gz,
     uint32_t tx, uint32_t ty, uint32_t tz) {
+    const MTLSize g = MTLSizeMake(gx, gy, gz);
+    const MTLSize t = MTLSizeMake(tx, ty, tz);
+    if (qs_eager_v2_enabled()) {
+        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+        if (imps != NULL) {
+            imps->fn_disp_tg(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), g, t);
+            return;
+        }
+    }
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-    [e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+    [e dispatchThreadgroups:g threadsPerThreadgroup:t];
 }
 
 QS_HIDDEN void qs_encoder_dispatch_threads(
     void* enc,
     uint32_t gx, uint32_t gy, uint32_t gz,
     uint32_t tx, uint32_t ty, uint32_t tz) {
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     uint32_t cx = tx < gx ? tx : gx;
     uint32_t cy = ty < gy ? ty : gy;
     uint32_t cz = tz < gz ? tz : gz;
     if (cx > 0 && cy > 0 && cz > 0 &&
         (gx % cx) == 0 && (gy % cy) == 0 && (gz % cz) == 0) {
-        [e dispatchThreadgroups:MTLSizeMake(gx / cx, gy / cy, gz / cz)
-          threadsPerThreadgroup:MTLSizeMake(cx, cy, cz)];
+        const MTLSize g = MTLSizeMake(gx / cx, gy / cy, gz / cz);
+        const MTLSize t = MTLSizeMake(cx, cy, cz);
+        if (qs_eager_v2_enabled()) {
+            __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+            const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+            if (imps != NULL) {
+                imps->fn_disp_tg(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), g, t);
+                return;
+            }
+        }
+        id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+        [e dispatchThreadgroups:g threadsPerThreadgroup:t];
         return;
     }
-    [e dispatchThreads:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(cx, cy, cz)];
+    const MTLSize g = MTLSizeMake(gx, gy, gz);
+    const MTLSize t = MTLSizeMake(cx, cy, cz);
+    if (qs_eager_v2_enabled()) {
+        __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+        const QsEncoderImpCache* imps = qs_resolve_eager_enc_imps(e);
+        if (imps != NULL) {
+            imps->fn_disp_th(e, @selector(dispatchThreads:threadsPerThreadgroup:), g, t);
+            return;
+        }
+    }
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    [e dispatchThreads:g threadsPerThreadgroup:t];
 }
 
 QS_HIDDEN void qs_encoder_end(void* enc) {
@@ -1506,13 +1739,23 @@ QS_HIDDEN void qs_encoder_end(void* enc) {
     }
 }
 
+// Always checks `_Atomic dirty` and commits residency synchronously before `[b commit]`
+// so no committed CB can outrun a pending `addAllocation`/`removeAllocation`.
+// Skips `@autoreleasepool` only when `QS_EAGER_V2=1` (matching `origin/main` when off).
 QS_HIDDEN int qs_cmdbuf_commit(void* cb) {
     if (cb == NULL) {
         set_err("qs_cmdbuf_commit: null cb");
         return -1;
     }
+    QsCmdBufState* cs = (QsCmdBufState*)cb;
+    qs_residency_commit_if_dirty(cs->rs);
+    if (qs_eager_v2_enabled()) {
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
+        [b commit];
+        return 0;
+    }
     @autoreleasepool {
-        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
         [b commit];
         return 0;
     }
@@ -1525,14 +1768,19 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_
         set_err("qs_cmdbuf_wait: null cb");
         return -1;
     }
+    QsCmdBufState* cs = (QsCmdBufState*)cb;
+    void* raw_cb = cs->cb;
+    QsResidencyState* rs = cs->rs;
+    free(cs);
     static dispatch_once_t spin_once;
     static int g_spin_on = 1;
     dispatch_once(&spin_once, ^{
         const char* sv = getenv("QUICKSILVER_SPIN_WAIT");
         g_spin_on = (sv != NULL && strcmp(sv, "0") == 0) ? 0 : 1;
     });
+    int rc = 0;
     @autoreleasepool {
-        id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(cb);
+        id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(raw_cb);
         if (g_spin_on) {
             // Keep the calling P-core awake during synchronous GPU waits so macOS does not
             // downclock the M5 Ultra memory fabric mid-prefill (~320 ms penalty on 18K prompts)
@@ -1559,10 +1807,12 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_
         if (out_gpu_end_s != NULL) *out_gpu_end_s = b.GPUEndTime;
         if (b.status != MTLCommandBufferStatusCompleted) {
             set_err_ns("Metal command buffer failed", b.error);
-            return -1;
+            rc = -1;
         }
-        return 0;
     }
+    // Drop our residency ref strictly AFTER GPU completion drain.
+    qs_residency_release(rs);
+    return rc;
 }
 
 QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s) {
@@ -1575,8 +1825,20 @@ QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, double* out_gpu_start_s, doubl
 
 QS_HIDDEN void qs_cmdbuf_release(void* cb) {
     if (cb == NULL) return;
+    QsCmdBufState* cs = (QsCmdBufState*)cb;
+    void* raw_cb = cs->cb;
+    QsResidencyState* rs = cs->rs;
+    free(cs);
     @autoreleasepool {
-        id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(cb);
+        id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(raw_cb);
+        // Any committed, unfinished CB drains before dropping its residency ref so tearing
+        // down the queue and another completed CB can never free `rs` while this CB runs.
+        if (rs != NULL &&
+            b.status >= MTLCommandBufferStatusCommitted &&
+            b.status < MTLCommandBufferStatusCompleted) {
+            [b waitUntilCompleted];
+        }
         (void)b;
     }
+    qs_residency_release(rs);
 }
