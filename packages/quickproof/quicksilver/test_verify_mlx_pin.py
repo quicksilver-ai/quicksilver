@@ -9,10 +9,12 @@ entries the regex does not match.
 
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 QUICKSILVER_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(QUICKSILVER_DIR))
@@ -119,6 +121,11 @@ class ParsePinsTests(unittest.TestCase):
         bad = '{ relPath := "mlx/bad.cpp", sha256 := "' + HEX_B + '", sha256 := "' + HEX_C + '" }'
         self._assert_rejected(_lean_source(_entry("mlx/ok.cpp", HEX_A) + ", " + bad, count=2), "Duplicate field")
 
+    def test_duplicate_field_before_value_is_skipped_by_regex_is_rejected(self) -> None:
+        # Both fields appear twice with valid syntax; the parser must not take the last one.
+        bad = '{ relPath := "mlx/bad.cpp", sha256 := "' + HEX_B + '", relPath := "mlx/other.cpp" }'
+        self._assert_rejected(_lean_source(_entry("mlx/ok.cpp", HEX_A) + ", " + bad, count=2), "Duplicate field")
+
     def test_unknown_field_is_rejected(self) -> None:
         bad = '{ relPath := "mlx/bad.cpp", sha256 := "' + HEX_B + '", mode := "x" }'
         self._assert_rejected(_lean_source(_entry("mlx/ok.cpp", HEX_A) + ", " + bad, count=2), "Unknown field")
@@ -142,6 +149,23 @@ class ParsePinsTests(unittest.TestCase):
     def test_missing_separator_between_fields_is_rejected(self) -> None:
         bad = '{ relPath := "mlx/bad.cpp"sha256 := "' + HEX_B + '" }'
         self._assert_rejected(_lean_source(_entry("mlx/ok.cpp", HEX_A) + ", " + bad, count=2))
+
+    def test_trailing_comma_in_entry_is_rejected(self) -> None:
+        bad = '{ relPath := "mlx/bad.cpp", sha256 := "' + HEX_B + '", }'
+        self._assert_rejected(_lean_source(_entry("mlx/ok.cpp", HEX_A) + ", " + bad, count=2), "Trailing comma")
+
+    def test_missing_comma_between_entries_is_rejected(self) -> None:
+        entries = _entry("mlx/a.cpp", HEX_A) + "\n  " + _entry("mlx/b.cpp", HEX_B)
+        self._assert_rejected(_lean_source(entries, count=2), "Expected comma")
+
+    def test_trailing_comma_in_list_is_rejected(self) -> None:
+        entries = _entry("mlx/ok.cpp", HEX_A) + ","
+        self._assert_rejected(_lean_source(entries, count=1), "Trailing comma")
+
+    def test_nested_braces_in_entry_are_rejected(self) -> None:
+        bad = '{ relPath := "mlx/bad.cpp", sha256 := "' + HEX_B + '" } }'
+        entries = _entry("mlx/ok.cpp", HEX_A) + ", " + bad
+        self._assert_rejected(_lean_source(entries, count=2))
 
     def test_unparsed_token_in_list_is_rejected(self) -> None:
         entries = _entry("mlx/ok.cpp", HEX_A) + ", garbage"
@@ -177,7 +201,7 @@ class ParsePinsTests(unittest.TestCase):
         self._assert_rejected(text)
 
     def test_entry_count_mismatch_with_theorem_is_rejected(self) -> None:
-        self._assert_rejected(_lean_source(_entry("mlx/ok.cpp", HEX_A), count=2), "expected 2")
+        self._assert_rejected(_lean_source(_entry("mlx/ok.cpp", HEX_A), count=2), "expects 2")
 
     def test_missing_file_count_theorem_is_rejected(self) -> None:
         text = (
@@ -187,6 +211,58 @@ class ParsePinsTests(unittest.TestCase):
             "end QuicksilverProofs\n"
         )
         self._assert_rejected(text, "pin_266a9bd01_file_count")
+
+
+class MainFailClosedTests(unittest.TestCase):
+    PINNED_HEAD = next(iter(vmp.PINNED_COMMITS))
+    PINNED_COMMIT_LINE = f"{next(iter(vmp.PINNED_COMMITS))}\n"
+
+    def _fake_git(self, cmd, **kwargs):
+        if "rev-parse" in cmd:
+            return self.PINNED_COMMIT_LINE
+        return ""
+
+    def test_main_fails_closed_on_malformed_pin_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "mlx"
+            root.mkdir()
+            lean = pathlib.Path(tmp) / "MlxVersion.lean"
+            bad = _entry("mlx/bad.cpp", HEX_B[:63])
+            lean.write_text(
+                _lean_source(_entry("mlx/ok.cpp", HEX_A) + ", " + bad, count=2), encoding="utf-8"
+            )
+            with mock.patch.object(vmp, "MLX_VERSION_LEAN", lean), \
+                 mock.patch.object(vmp.subprocess, "check_output", side_effect=self._fake_git), \
+                 mock.patch.object(sys, "argv", ["verify_mlx_pin.py", "--mlx-root", str(root)]):
+                with self.assertRaises(RuntimeError):
+                    vmp.main()
+
+    def test_main_verifies_all_entries_including_reordered_and_comma_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "mlx"
+            (root / "mlx").mkdir(parents=True)
+            files = {
+                "mlx/a.cpp": b"aaa",
+                "mlx/b.cpp": b"bbb",
+                "mlx/c.cpp": b"ccc",
+            }
+            shas = {}
+            for rel, data in files.items():
+                (root / rel).write_bytes(data)
+                shas[rel] = hashlib.sha256(data).hexdigest()
+            entries = (
+                _entry("mlx/a.cpp", shas["mlx/a.cpp"])
+                + ",\n  "
+                + _entry("mlx/b.cpp", shas["mlx/b.cpp"], comma=True, reorder=True)
+                + ",\n  "
+                + _entry("mlx/c.cpp", shas["mlx/c.cpp"], reorder=True)
+            )
+            lean = pathlib.Path(tmp) / "MlxVersion.lean"
+            lean.write_text(_lean_source(entries, count=3), encoding="utf-8")
+            with mock.patch.object(vmp, "MLX_VERSION_LEAN", lean), \
+                 mock.patch.object(vmp.subprocess, "check_output", side_effect=self._fake_git), \
+                 mock.patch.object(sys, "argv", ["verify_mlx_pin.py", "--mlx-root", str(root)]):
+                self.assertEqual(vmp.main(), 0)
 
 
 if __name__ == "__main__":

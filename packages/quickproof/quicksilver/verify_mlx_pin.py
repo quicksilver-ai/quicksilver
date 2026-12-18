@@ -24,15 +24,126 @@ PINNED_COMMITS = {
 }
 
 
+_MODELED_FILES_DEF = re.compile(r"def\s+mlx_v0_33_0_modeled_files\b[^\n]*:=\s*\[")
+_FILE_COUNT_THEOREM = re.compile(r"theorem\s+pin_266a9bd01_file_count\b[\s\S]*?files\.length\s*=\s*(\d+)")
+_STRUCT_FIELD = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*"([^"\\\n]*)"')
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _parse_digest_struct(body: str, lean_path: pathlib.Path) -> tuple[str, str]:
+    fields: dict[str, str] = {}
+    pos = 0
+    n = len(body)
+    while pos < n and body[pos] in " \t\r\n":
+        pos += 1
+    while pos < n:
+        m = _STRUCT_FIELD.match(body, pos)
+        if not m:
+            raise RuntimeError(
+                f"Malformed MlxFileDigest field in {lean_path} at offset {pos}: {body[pos:pos + 40]!r}"
+            )
+        key, value = m.group(1), m.group(2)
+        if key not in ("relPath", "sha256"):
+            raise RuntimeError(f"Unknown field {key!r} in MlxFileDigest entry in {lean_path}")
+        if key in fields:
+            raise RuntimeError(f"Duplicate field {key!r} in MlxFileDigest entry in {lean_path}")
+        fields[key] = value
+        pos = m.end()
+        saw_newline = False
+        while pos < n and body[pos] in " \t\r":
+            pos += 1
+        if pos < n and body[pos] == "\n":
+            saw_newline = True
+            while pos < n and body[pos] in " \t\r\n":
+                pos += 1
+        if pos >= n:
+            break
+        if body[pos] == "," and not saw_newline:
+            pos += 1
+            while pos < n and body[pos] in " \t\r\n":
+                pos += 1
+            if pos >= n:
+                raise RuntimeError(f"Trailing comma in MlxFileDigest entry in {lean_path}")
+        elif not saw_newline:
+            raise RuntimeError(
+                f"Missing separator between MlxFileDigest fields in {lean_path}: {body[pos:pos + 40]!r}"
+            )
+    if "relPath" not in fields or "sha256" not in fields:
+        raise RuntimeError(
+            f"MlxFileDigest entry missing relPath or sha256 field in {lean_path}: {body.strip()!r}"
+        )
+    if not fields["relPath"]:
+        raise RuntimeError(f"Empty relPath in MlxFileDigest entry in {lean_path}")
+    if not _SHA256.match(fields["sha256"]):
+        raise RuntimeError(
+            f"Malformed sha256 field in MlxFileDigest entry for {fields['relPath']!r} in {lean_path}: "
+            f"expected 64 lowercase hex chars, got {fields['sha256']!r}"
+        )
+    return fields["relPath"], fields["sha256"]
+
+
 def parse_pins(lean_path: pathlib.Path) -> list[tuple[str, str]]:
     text = lean_path.read_text(encoding="utf-8")
-    pattern = re.compile(
-        r'relPath\s*:=\s*"([^"]+)"\s+sha256\s*:=\s*"([0-9a-f]{64})"',
-        re.MULTILINE,
-    )
-    entries = pattern.findall(text)
+    def_match = _MODELED_FILES_DEF.search(text)
+    if not def_match:
+        raise RuntimeError(f"Failed to locate mlx_v0_33_0_modeled_files list in {lean_path}")
+    pos = def_match.end()
+    end = text.find("]", pos)
+    if end == -1:
+        raise RuntimeError(f"Unterminated mlx_v0_33_0_modeled_files list in {lean_path}")
+    list_body = text[pos:end]
+
+    entries: list[tuple[str, str]] = []
+    i = 0
+    n = len(list_body)
+    while i < n and list_body[i] in " \t\r\n":
+        i += 1
+    while i < n:
+        if list_body[i] != "{":
+            raise RuntimeError(
+                f"Unexpected token in mlx_v0_33_0_modeled_files list in {lean_path} at offset {i}: "
+                f"{list_body[i:i + 40]!r}"
+            )
+        close = list_body.find("}", i + 1)
+        if close == -1:
+            raise RuntimeError(f"Unterminated MlxFileDigest entry in {lean_path}")
+        body = list_body[i + 1:close]
+        if "{" in body:
+            raise RuntimeError(f"Nested braces in MlxFileDigest entry in {lean_path}")
+        entries.append(_parse_digest_struct(body, lean_path))
+        i = close + 1
+        while i < n and list_body[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            break
+        if list_body[i] != ",":
+            raise RuntimeError(
+                f"Expected comma between MlxFileDigest entries in {lean_path} at offset {i}: "
+                f"{list_body[i:i + 40]!r}"
+            )
+        i += 1
+        while i < n and list_body[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            raise RuntimeError(f"Trailing comma in mlx_v0_33_0_modeled_files list in {lean_path}")
     if not entries:
         raise RuntimeError(f"Failed to parse any MlxFileDigest entries from {lean_path}")
+
+    seen: set[str] = set()
+    for rel_path, _ in entries:
+        if rel_path in seen:
+            raise RuntimeError(f"Duplicate relPath {rel_path!r} in MlxFileDigest list in {lean_path}")
+        seen.add(rel_path)
+
+    count_match = _FILE_COUNT_THEOREM.search(text)
+    if not count_match:
+        raise RuntimeError(f"Failed to locate pin_266a9bd01_file_count theorem in {lean_path}")
+    expected = int(count_match.group(1))
+    if expected != len(entries):
+        raise RuntimeError(
+            f"Parsed {len(entries)} MlxFileDigest entries from {lean_path}, but "
+            f"pin_266a9bd01_file_count expects {expected}"
+        )
     return entries
 
 
