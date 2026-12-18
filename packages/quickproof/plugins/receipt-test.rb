@@ -614,6 +614,7 @@ Dir.mktmpdir do |dir|
 
   [
     ['workflow_dispatch', ''],
+    ['workflow_run', 'pull_request'],
     ['workflow_run', 'workflow_dispatch'],
     ['workflow_run', 'push'],
     ['push', '']
@@ -650,12 +651,12 @@ Dir.mktmpdir do |dir|
   nonce2 = 'nonce-job-2'
   _, _, ok_gs_st = Open3.capture3('ruby', gs_cli, '--base', base_sha, '--head', gate_sha, '--repo', repo_dir, '--job-nonce', nonce2, '--json-out', ok_gs_json)
   abort 'expected gate-only PR gate-surface to exit 0' unless ok_gs_st.success?
-  _, pr_wf_err, pr_wf_st = Open3.capture3('ruby', pvs_cli, '--event', 'workflow_run', '--workflow-run-event', 'pull_request',
+  _, pr_ok_err, pr_ok_st = Open3.capture3('ruby', pvs_cli, '--event', 'pull_request_target',
                                           '--target-sha', gate_sha, '--status-json', green_status_file,
                                           '--gate-surface-json', ok_gs_json, '--job-nonce', nonce2, '--dry-run-store', status_store)
-  abort "PR workflow_run with same-job gate-surface failed: #{pr_wf_err}" unless pr_wf_st.success?
+  abort "pull_request_target with same-job gate-surface failed: #{pr_ok_err}" unless pr_ok_st.success?
   after_ok = JSON.parse(File.read(status_store))
-  abort 'PR workflow_run did not write verdict=success' unless after_ok.dig(gate_sha, 'verdict', 'state') == 'success'
+  abort 'pull_request_target did not write verdict=success' unless after_ok.dig(gate_sha, 'verdict', 'state') == 'success'
 
   wf_dir = File.expand_path('../../../.github/workflows', __dir__)
   if File.directory?(wf_dir)

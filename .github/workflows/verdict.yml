@@ -1,6 +1,6 @@
 name: Verdict Ledger (Base-Branch)
 
-# VL-A (#240): base-branch verdict; only pull_request runs post `verdict` (others post `verdict/report`).
+# VL-A (#240): base-branch verdict; only pull_request_target posts `verdict` (others post `verdict/report`).
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
@@ -109,10 +109,10 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           WF_RUN_EVENT: ${{ github.event.workflow_run.event || '' }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.workflow_run.pull_requests[0].base.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
           TARGET_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
-          PR_NUM: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
-          IS_PR: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') }}
+          PR_NUM: ${{ github.event.pull_request.number || '' }}
+          IS_PR: ${{ github.event_name == 'pull_request_target' }}
         run: |
           nonce=$(ruby -rsecurerandom -e 'puts SecureRandom.hex(16)')
           echo "GATE_JOB_NONCE=${nonce}" >> "$GITHUB_ENV"

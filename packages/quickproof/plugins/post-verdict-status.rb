@@ -5,19 +5,17 @@ require_relative 'receipt_v2'
 
 module QuickProof
   # Sole owner of posting GitHub commit statuses for the verdict workflow (#240).
-  # Invariant: context `verdict` is written ONLY by a pull_request run where
+  # Invariant: context `verdict` is written ONLY by a pull_request_target run where
   # gate-surface.rb ran in the same job on the exact target SHA. Every other
-  # trigger (workflow_dispatch, push, non-PR workflow_run) writes only
-  # `verdict/report` and can never overwrite a PR's `verdict` status.
+  # trigger (workflow_run, workflow_dispatch, push) writes only `verdict/report`
+  # and can never overwrite a PR's `verdict` status.
   module VerdictStatus
     VERDICT_CONTEXT = 'verdict'.freeze
     REPORT_CONTEXT = 'verdict/report'.freeze
     HEX40 = /\A[0-9a-f]{40}\z/.freeze
 
     def self.pr_trigger?(event_name:, workflow_run_event: nil)
-      return true if event_name == 'pull_request_target'
-      return true if event_name == 'workflow_run' && workflow_run_event == 'pull_request'
-      false
+      event_name == 'pull_request_target'
     end
 
     def self.build_post(event_name:, workflow_run_event:, target_sha:, status_doc:,
