@@ -6,8 +6,8 @@ index 16d63b1..15667da 100644
                   : std::nullopt),
              (mask.ctx ? std::make_optional(mlx_array_get_(mask))
                        : std::nullopt),
-+            std::nullopt, /* state_at: MLX 0.33.0 default */
-+            false, /* intermediate_states: MLX 0.33.0 default */
++            std::nullopt, /* default of mlx/fast.h gated_delta_update(state_at) */
++            false, /* default of mlx/fast.h gated_delta_update(intermediate_states) */
              mlx_stream_get_(s)));
    } catch (std::exception& e) {
      mlx_error(e.what());
@@ -19,7 +19,7 @@ index 50ba9b8..4ebbcb9 100644
              (bits.has_value ? std::make_optional<int>(bits.value)
                              : std::nullopt),
              std::string(mode),
-+            std::nullopt, /* global_scale: MLX 0.33.0 default */
++            std::nullopt, /* default of mlx/ops.h quantized_matmul(global_scale) */
              mlx_stream_get_(s)));
    } catch (std::exception& e) {
      mlx_error(e.what());

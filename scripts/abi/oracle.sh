@@ -9,7 +9,8 @@
 #    to a copy, which is compiled against the wheel's library into <stage>/lib/libmlxc.dylib.
 # <stage>/include and <stage>/lib form the stock provider prefix that parity.py and
 # scripts/check-math-order.sh link against, so the same parity.c case program runs on both sides.
-# <stage>/oracle.txt records the wheel, the profile, the commit and every applied patch.
+# <stage>/oracle.txt records the wheel, the profile, the commit, every C++ default a patch passes
+# (checked against the wheel's headers) and every applied patch.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 profile=quicksilver
@@ -78,6 +79,31 @@ cp -R "$headers" "$stage/include"
   echo "oracle: MLX 0.33.0 from mlx-metal wheel $wheel_sha"
   echo "oracle: profile $profile, mlx-c $commit"
 } > "$stage/oracle.txt"
+
+# A patch line that passes a C++ default carries `/* default of <header> <function>(<param>) */`.
+# The wheel's header must declare that function with that parameter defaulted to the same value.
+patches=()
+while read -r kind path _; do
+  [[ $kind == patch ]] && patches+=("$path")
+done <<<"$plan"
+python3 -I - "$stage/wheel/mlx/include" ${patches[@]+"${patches[@]}"} >> "$stage/oracle.txt" <<'PY'
+import pathlib, re, sys
+include = pathlib.Path(sys.argv[1])
+marker = re.compile(r"\+\s*(.+?),\s*/\* default of (mlx/[\w/]+\.h) (\w+)\((\w+)\) \*/")
+for patch in map(pathlib.Path, sys.argv[2:]):
+    for line in patch.read_text().splitlines():
+        if "/* default of" not in line:
+            continue
+        m = marker.fullmatch(line)
+        if not m:
+            sys.exit(f"oracle: {patch.name}: malformed default marker: {line!r}")
+        value, header, func, param = m.groups()
+        decls = re.findall(rf"MLX_API[^;(]*\b{func}\(([^;]*)\);", (include / header).read_text())
+        found = [d.group(1) for d in (re.search(rf"\b{param} = ([^,]+?),?\s*$", decl, re.M) for decl in decls) if d]
+        if found != [value]:
+            sys.exit(f"oracle: {patch.name}: {header} declares {func}({param}) defaults {found}, the patch passes {value}")
+        print(f"oracle: default {func}({param}) = {value}, as {header} declares")
+PY
 while read -r kind path sha; do
   [[ $kind == patch ]] || continue
   git -C "$stage/include" apply --check "$path"
