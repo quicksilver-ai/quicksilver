@@ -5281,6 +5281,49 @@ test "license (#463): unparseable or oversized quickpack.yaml/.quickpack-adapted
         try std.testing.expect(rep.blocked);
         try std.testing.expect(std.mem.endsWith(u8, rep.block_path.?, "/quickpack.yaml"));
     }
+
+    // 10. Wildcard `allow: ["*"]` + non-empty `deny: ["GPL-3.0-only"]` MUST still block on
+    //     unparseable `quickpack.yaml`, unparseable `Cargo.toml`, and oversized `quickpack.yaml`
+    //     (so a denied license cannot be hidden behind a broken manifest).
+    {
+        var pol_wild_deny: license.LicensePolicy = .{};
+        defer pol_wild_deny.deinit(alloc);
+        try pol_wild_deny.allow.append(alloc, try alloc.dupe(u8, "*"));
+        try pol_wild_deny.deny.append(alloc, try alloc.dupe(u8, "GPL-3.0-only"));
+
+        // 10a. Unparseable quickpack.yaml
+        var rep_yaml = try runCase(alloc, io, &tmp, root, "m_wild_deny_yaml", "quickpack.yaml", "package:\n  name: p\n  license: GPL-3.0-only\n\tbad: [unterminated\n", &pol_wild_deny);
+        defer rep_yaml.deinit();
+        try std.testing.expect(rep_yaml.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep_yaml.block_path.?, "/quickpack.yaml"));
+
+        // 10b. Unparseable Cargo.toml (multi-line string)
+        var rep_cargo = try runCase(alloc, io, &tmp, root, "m_wild_deny_cargo", "Cargo.toml", "[package]\nname = \"p\"\nlicense = \"\"\"GPL-3.0-only\"\"\"\n", &pol_wild_deny);
+        defer rep_cargo.deinit();
+        try std.testing.expect(rep_cargo.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep_cargo.block_path.?, "/Cargo.toml"));
+
+        // 10c. Oversized (>4 MiB) quickpack.yaml
+        var huge2: std.ArrayListUnmanaged(u8) = .empty;
+        defer huge2.deinit(alloc);
+        try huge2.appendSlice(alloc, "package:\n  name: p\n# ");
+        try huge2.appendNTimes(alloc, 'x', 4 * 1024 * 1024 + 64);
+        try huge2.appendSlice(alloc, "\n  license: GPL-3.0-only\n");
+        var rep_huge = try runCase(alloc, io, &tmp, root, "m_wild_deny_huge", "quickpack.yaml", huge2.items, &pol_wild_deny);
+        defer rep_huge.deinit();
+        try std.testing.expect(rep_huge.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep_huge.block_path.?, "/quickpack.yaml"));
+    }
+
+    // 11. Control: wildcard `allow: ["*"]` with EMPTY `deny` on an unparseable manifest does not block.
+    {
+        var pol_wild_only: license.LicensePolicy = .{};
+        defer pol_wild_only.deinit(alloc);
+        try pol_wild_only.allow.append(alloc, try alloc.dupe(u8, "*"));
+        var rep_ctrl = try runCase(alloc, io, &tmp, root, "m_wild_only_ctrl", "quickpack.yaml", "package:\n  name: p\n  bad: \"unterminated\n", &pol_wild_only);
+        defer rep_ctrl.deinit();
+        try std.testing.expect(!rep_ctrl.blocked);
+    }
 }
 
 test {

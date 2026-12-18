@@ -1031,7 +1031,9 @@ pub fn checkPackageLicense(
 
     if (pol.check) {
         if (manifest_err_path) |ep| {
-            if (!allow_all) {
+            // A wildcard allow list only waives manifest errors when `deny` is empty; if any
+            // license is denied, an unparseable/oversized manifest could hide a denied license.
+            if (!allow_all or pol.deny.items.len > 0) {
                 try report.setBlocked(ep, "UNKNOWN", manifest_err_reason.?);
             }
         }
