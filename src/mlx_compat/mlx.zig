@@ -1553,8 +1553,12 @@ const Runtime = struct {
         self.max_armed_eps = ZERO_EPOCHS;
         self.pending_notifies = .init(0);
         self.shutting_down = .init(false);
-        self.memory_limit = .init(defaultMemoryLimit(self.ctx.dev.info.recommended_working_set_bytes));
+        const memory_default = defaultMemoryLimit(self.ctx.dev.info.recommended_working_set_bytes);
+        self.memory_limit = .init(memory_default);
         self.wired_limit = .init(0);
+        // MLX's default cache limit is its memory limit (max_pool_size_ = block_limit_).
+        // QUICKSILVER_POOL_MAX_MB still overrides it.
+        if (root.pool.maxPoolBytesOverride() == null) _ = self.pool.setCacheLimit(memory_default);
         self.any_secondary_active = .init(false);
         inline for (0..MAX_GPU_STREAMS) |k| {
             self.stream_ready[k] = .init(k == 0);

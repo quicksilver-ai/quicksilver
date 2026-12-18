@@ -126,14 +126,16 @@ const PendingFree = struct {
     retired_epochs: EpochVec,
 };
 
+/// The pool cap from `QUICKSILVER_POOL_MAX_MB`, if set and valid.
+pub fn maxPoolBytesOverride() ?usize {
+    const env_p = std.c.getenv("QUICKSILVER_POOL_MAX_MB") orelse return null;
+    const span = std.mem.trim(u8, std.mem.span(env_p), " \t\r\n");
+    const mb = std.fmt.parseInt(usize, span, 10) catch return null;
+    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
+}
+
 fn resolveDefaultMaxPoolBytes() usize {
-    if (std.c.getenv("QUICKSILVER_POOL_MAX_MB")) |env_p| {
-        const span = std.mem.trim(u8, std.mem.span(env_p), " \t\r\n");
-        if (std.fmt.parseInt(usize, span, 10)) |mb| {
-            return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
-        } else |_| {}
-    }
-    return DEFAULT_MAX_POOL_BYTES;
+    return maxPoolBytesOverride() orelse DEFAULT_MAX_POOL_BYTES;
 }
 
 /// Pure testable parser for `QUICKSILVER_WARM_POOL_MB`.
