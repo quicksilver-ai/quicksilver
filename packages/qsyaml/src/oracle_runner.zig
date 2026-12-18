@@ -474,9 +474,22 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // 3. >= 10,000 generated cases: 5,000 fixed seed + 5,000 rotating seed.
+    // Pass QSYAML_ORACLE_SEED=<hex> to replay a specific rotating seed deterministically.
     const fixed_seed: u64 = 0x5153_5941_4D4C_0001;
-    const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
-    const rotating_seed: u64 = @truncate(@as(u96, @bitCast(now_ns)) ^ 0x9E37_79B9_7F4A_7C15);
+    const rotating_seed: u64 = if (init.environ_map.get("QSYAML_ORACLE_SEED")) |raw| blk_seed: {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        const hex = if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X"))
+            trimmed[2..]
+        else
+            trimmed;
+        break :blk_seed std.fmt.parseInt(u64, hex, 16) catch {
+            std.debug.print("qsyaml-oracle: invalid QSYAML_ORACLE_SEED='{s}' (expected hex u64)\n", .{raw});
+            return error.InvalidSeed;
+        };
+    } else blk_rot: {
+        const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+        break :blk_rot @truncate(@as(u96, @bitCast(now_ns)) ^ 0x9E37_79B9_7F4A_7C15);
+    };
     std.debug.print("qsyaml-oracle: seeds fixed=0x{x:0>16} rotating=0x{x:0>16}\n", .{ fixed_seed, rotating_seed });
 
     const seeds = [_]struct { name: []const u8, seed: u64, count: usize }{
@@ -494,7 +507,10 @@ pub fn main(init: std.process.Init) !void {
             defer a.free(sample);
             var lbuf: [48]u8 = undefined;
             const lbl = try std.fmt.bufPrint(&lbuf, "{s}-{d}", .{ sc.name, i });
-            try checkCase(a, io, in_file, out_file, lbl, sample, false, &stats);
+            checkCase(a, io, in_file, out_file, lbl, sample, false, &stats) catch |err| {
+                std.debug.print("qsyaml-oracle: reproduce with QSYAML_ORACLE_SEED=0x{x:0>16} zig build qsyaml-oracle\n", .{rotating_seed});
+                return err;
+            };
         }
     }
 
@@ -508,7 +524,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     std.debug.print(
-        "qsyaml-oracle: PASS shipped={d} total={d} accepted={d} refused={d}\n",
-        .{ shipped_checked, stats.total, stats.accepted, stats.refused },
+        "qsyaml-oracle: PASS shipped={d} total={d} accepted={d} refused={d} fixed=0x{x:0>16} rotating=0x{x:0>16}\n",
+        .{ shipped_checked, stats.total, stats.accepted, stats.refused, fixed_seed, rotating_seed },
     );
 }

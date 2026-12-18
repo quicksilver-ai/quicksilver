@@ -4,6 +4,7 @@ on:
     paths:
       - 'packages/quickpack/**'
       - 'packages/quickdevice/**'
+      - 'packages/qsyaml/**'
       - 'scripts/*qpk*'
       - 'scripts/test-adapters.sh'
       - 'recipes/adapters/**'
@@ -157,7 +158,7 @@ jobs:
           version=${GITHUB_REF_NAME#qpk-v}
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
-          git archive --format=tar.gz HEAD build.zig build.zig.zon packages/quickpack packages/quickdevice scripts/install-qpk.sh > "dist/qpk-$version-source.tar.gz"
+          git archive --format=tar.gz HEAD build.zig build.zig.zon packages/quickpack packages/quickdevice packages/qsyaml scripts/install-qpk.sh > "dist/qpk-$version-source.tar.gz"
           git show HEAD:scripts/install-qpk.sh > dist/install-qpk.sh
           chmod 0755 dist/install-qpk.sh
           cd dist
