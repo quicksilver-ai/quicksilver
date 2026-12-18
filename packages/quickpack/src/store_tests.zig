@@ -255,3 +255,36 @@ test "store: Store.open closes intermediate project fd (no fd leak)" {
     const after = try countOpenFds();
     try std.testing.expectEqual(before, after);
 }
+
+test "store: openBeneath refuses dot, dotdot, empty, and empty-segment rel paths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const proj = try std.fmt.allocPrint(a, "{s}/project", .{root});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "project/.quickpack/a/b");
+    try tmp.dir.createDirPath(io, "project/.quickpack/b");
+
+    var st = try store.Store.open(a, proj, .live);
+    defer st.close();
+
+    // Positive control: valid nested relative path opens cleanly.
+    const ok_fd = try store.openBeneath(a, st.fd, "a/b");
+    _ = std.c.close(ok_fd);
+
+    for ([_][]const u8{
+        "a/../b",
+        ".",
+        "..",
+        "a/./b",
+        "a//b",
+        "",
+        "/a",
+        "a/",
+    }) |bad_rel| {
+        try std.testing.expectError(error.PathEscape, store.openBeneath(a, st.fd, bad_rel));
+    }
+}
