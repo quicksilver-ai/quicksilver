@@ -370,6 +370,9 @@ end
   scripts/check-workflow-pipefail.rb
   scripts/ci/fetch-pinned.sh
   scripts/ci/pins.tsv
+  scripts/precompile_metallibs.sh
+  scripts/read_depfile.zig
+  scripts/test-vl-d-c-gates.sh
 ].each do |p|
   abort "expected gate surface: #{p}" unless QuickProof::ReceiptV2.gate_surface_path?(p)
 end

@@ -50,6 +50,9 @@ module QuickProof
       policy.tsv
       scripts/abi/check-model.py
       scripts/check-workflow-pipefail.rb
+      scripts/precompile_metallibs.sh
+      scripts/read_depfile.zig
+      scripts/test-vl-d-c-gates.sh
     ].freeze
 
     # packages/quickproof/gate/ holds the proof gate and its pins (gate/README.md):
