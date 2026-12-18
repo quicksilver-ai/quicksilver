@@ -1284,7 +1284,7 @@ fn applyShorthandRef(a: Allocator, dep: *DepSpec, ref_opt: ?[]const u8, default_
 
 /// Parses npm/cargo/terraform-style shorthand package specs (with optional `//<subdir>` monorepo subpath
 /// and `@<ref_or_semver_range>`):
-/// - `backend:<metal|cuda>[@rev|^range]` -> Quicksilver GPU backend extension
+/// - `backend:cuda[@rev|^range]` -> Quicksilver GPU backend extension (`backend:metal` refused until PG-V3 / #531)
 /// - `hf://org/model[//subdir][@rev]` -> Hugging Face weight package
 /// - `github:owner/repo[//subdir][@ref|^range]` -> GitHub kernel/lib/backend package
 /// - `git+https://host/org/repo.git[//subdir][@rev|^range]` or `git:https://...` or `git+ssh://...` -> custom Git server
@@ -1315,37 +1315,18 @@ pub fn parseShorthandSpec(
         if (std.mem.eql(u8, bname, "rdna")) {
             return error.UnsupportedBackendRdna;
         }
-        if (!(std.mem.eql(u8, bname, "metal") or std.mem.eql(u8, bname, "cuda"))) {
+        if (std.mem.eql(u8, bname, "metal")) {
+            return error.UnsupportedBackendMetal;
+        }
+        if (!std.mem.eql(u8, bname, "cuda")) {
             return error.InvalidSpec;
         }
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quick{s}", .{bname});
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
-        const metal = std.mem.eql(u8, bname, "metal");
-        try applyShorthandRef(a, &dep, ref_opt, if (metal) "19ced5edd7dd655f4aa33b7bbeadd1a8863790a9" else "main");
-        if (metal) {
-            // Keep the root build layout without importing unrelated packages
-            // or the root manifest (which declares libquicksilver).
-            for ([_][]const u8{ "build.zig", "build.zig.zon", "include", "src", "packages/backends/quickmetal", "scripts/precompile_metallibs.sh", "THIRD-PARTY-MLX.txt" }) |path| {
-                const copy = try a.dupe(u8, path);
-                errdefer a.free(copy);
-                try dep.files.append(a, copy);
-            }
-            const ep = try a.dupe(u8, "metal");
-            errdefer a.free(ep);
-            const lib = try a.dupe(u8, "zig-out/lib/libquickmetal.dylib");
-            errdefer a.free(lib);
-            const symbol = try a.dupe(u8, "qs_backend_plugin_init");
-            errdefer a.free(symbol);
-            // Keep compiler caches out of the installed package and its scan.
-            dep.build_cmd = try a.dupe(u8,
-                \\zig build quickmetal -Doptimize=ReleaseFast --cache-dir "$TMPDIR/zig"
-            );
-            try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
-        } else {
-            dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
-        }
+        try applyShorthandRef(a, &dep, ref_opt, "main");
+        dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }

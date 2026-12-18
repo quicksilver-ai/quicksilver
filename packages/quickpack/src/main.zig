@@ -35,8 +35,8 @@ const USAGE =
     \\  qpk add <spec> [--name <n>] [--kind <k>] [--subdir <p>] [--version <range>] [--sha256 <hex>] [--build <cmd>] [--endpoint <ep>] [--no-install]
     \\                                           Add backend/weight/kernel/model/lib/asset & install
     \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
-    \\      backend:<metal|cuda>[@ref|^range]
-    \\                                           Quicksilver GPU engine backend extension (quickmetal/quickcuda)
+    \\      backend:cuda[@ref|^range]
+    \\                                           Quicksilver GPU engine backend extension (quickcuda; Metal uses built-in backend until #531)
     \\      hf://org/model[//subdir][@rev]       Hugging Face repo (weights)
     \\      github:owner/repo[//subdir][@ref|^range]
     \\                                           GitHub repo, monorepo subdir & SemVer range/tag (kernels/libs/backends)
@@ -117,6 +117,8 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk: AMD backends are excluded from this release\n", .{});
+        } else if (err == error.UnsupportedBackendMetal) {
+            std.debug.print("qpk: backend:metal is refused until the versioned backend vtable lands (PG-V3, #531); use the built-in Metal backend\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected)\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidVersion) {
@@ -265,7 +267,7 @@ fn cmdAdd(
     args: []const []const u8,
 ) !void {
     if (args.len == 0) {
-        std.debug.print("qpk add: missing package spec (e.g. backend:metal, hf://org/model@main, or github:owner/repo@v1)\n", .{});
+        std.debug.print("qpk add: missing package spec (e.g. backend:cuda, hf://org/model@main, or github:owner/repo@v1)\n", .{});
         return error.InvalidArgs;
     }
     const spec_str = args[0];
@@ -326,6 +328,8 @@ fn cmdAdd(
     var dep = manifest.parseShorthandSpec(allocator, spec_str, explicit_name, explicit_kind) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
+        } else if (err == error.UnsupportedBackendMetal) {
+            std.debug.print("qpk add: backend:metal is refused until the versioned backend vtable lands (PG-V3, #531); use the built-in Metal backend\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk add: invalid monorepo subdir in '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{spec_str});
         } else if (err == error.InvalidVersion) {
@@ -549,7 +553,14 @@ fn cmdInstallWithMode(
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(allocator);
         for (inline_specs.items) |spec| {
-            var dep = try manifest.parseShorthandSpec(allocator, spec, null, null);
+            var dep = manifest.parseShorthandSpec(allocator, spec, null, null) catch |err| {
+                if (err == error.UnsupportedBackendRdna) {
+                    std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
+                } else if (err == error.UnsupportedBackendMetal) {
+                    std.debug.print("qpk install: backend:metal is refused until the versioned backend vtable lands (PG-V3, #531); use the built-in Metal backend\n", .{});
+                }
+                return err;
+            };
             errdefer dep.deinit(allocator);
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);

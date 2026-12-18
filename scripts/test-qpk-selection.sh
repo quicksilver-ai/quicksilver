@@ -323,8 +323,14 @@ grep -Fq "git+https://github.com/fixture/scoped.git@$other_150" quickpack.lock
 if grep -Fq "$root_120" quickpack.lock; then echo "root tag selected over scoped tag" >&2; exit 1; fi
 "$qpk" verify
 
-# backend:metal and backend:cuda shorthands require approval before a build,
-# and an approved build runs the declared command once into the store.
+# PG-0Q (#531): root quickpack.yaml must not declare quickmetal / backend:metal;
+# `qpk add backend:metal` and manifests using `backend:metal` must be refused with
+# UnsupportedBackendMetal leaving no files; `backend:cuda` remains unaffected.
+if grep -Fq 'quickmetal' "$root/quickpack.yaml" || grep -Fq 'backend:metal' "$root/quickpack.yaml"; then
+  echo "root quickpack.yaml still declares quickmetal / backend:metal" >&2
+  exit 1
+fi
+
 mkdir -p "$tmp/fakebin"
 cat > "$tmp/fakebin/zig" <<EOF
 #!/bin/sh
@@ -335,7 +341,6 @@ case "\$(uname -s)" in
   *) suffix=so ;;
 esac
 case "\$2" in
-  quickmetal) lib=libquickmetal.dylib ;;
   quickcuda) lib="libquickcuda.\$suffix" ;;
   *) echo "unexpected zig build: \$*" >&2; exit 2 ;;
 esac
@@ -348,22 +353,49 @@ export PATH="$tmp/fakebin:$PATH" QUICKPACK_HOME="$tmp/home"
 mkdir "$tmp/backend-metal"
 cd "$tmp/backend-metal"
 "$qpk" init consumer
-"$qpk" add backend:metal@main --endpoint metal
-"$qpk" resolve quickmetal --endpoint metal > plan 2>&1
-grep -Fq libquickmetal.dylib plan
-if "$qpk" install --endpoint metal --allow-builds > log 2>&1; then
-  echo "unapproved backend:metal build was allowed" >&2
+cp quickpack.yaml quickpack.yaml.before
+if "$qpk" add backend:metal --endpoint metal > log 2>&1; then
+  echo "backend:metal shorthand was unexpectedly accepted" >&2
   exit 1
 fi
-grep -Fq "unapproved build for quickmetal" log
+grep -Fq "UnsupportedBackendMetal" log
+grep -Fq "backend:metal" log
+grep -Fq "#531" log
+cmp quickpack.yaml quickpack.yaml.before
+test ! -e quickpack.lock
+test ! -e .quickpack/backends/quickmetal
 test ! -e "$tmp/fakebin/invoked"
-test ! -e .quickpack/backends/quickmetal/zig-out
-"$qpk" approve quickmetal --endpoint metal
+
+if "$qpk" add backend:metal@main --endpoint metal > log 2>&1; then
+  echo "backend:metal@main shorthand was unexpectedly accepted" >&2
+  exit 1
+fi
+grep -Fq "UnsupportedBackendMetal" log
+cmp quickpack.yaml quickpack.yaml.before
+test ! -e quickpack.lock
+test ! -e .quickpack/backends/quickmetal
+
+mkdir "$tmp/backend-metal-manifest"
+cd "$tmp/backend-metal-manifest"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: metal-consumer
+  version: 0.1.0
+  license: MIT
+backends:
+  quickmetal:
+    source: "backend:metal"
+    endpoints: [metal]
+YAML
+if "$qpk" install --endpoint metal > log 2>&1; then
+  echo "manifest with backend:metal was unexpectedly accepted" >&2
+  exit 1
+fi
+grep -Fq "UnsupportedBackendMetal" log
+grep -Fq "backend:metal" log
+test ! -e quickpack.lock
+test ! -e .quickpack/backends/quickmetal
 test ! -e "$tmp/fakebin/invoked"
-"$qpk" install --endpoint metal --allow-builds
-test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
-grep -Fq "build quickmetal -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
-"$qpk" verify
 
 mkdir "$tmp/backend-cuda"
 cd "$tmp/backend-cuda"
@@ -374,9 +406,9 @@ if "$qpk" install --endpoint cuda --allow-builds > log 2>&1; then
   exit 1
 fi
 grep -Fq "unapproved build for quickcuda" log
-test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
+test ! -e "$tmp/fakebin/invoked"
 "$qpk" approve quickcuda --endpoint cuda
 "$qpk" install --endpoint cuda --allow-builds
-test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 2
+test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
 grep -Fq "build quickcuda -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
 "$qpk" verify
