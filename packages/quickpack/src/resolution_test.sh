@@ -26,21 +26,47 @@ reject_reader() {
             exit 1
         fi
     done
-    reject "$qpk" publish --dry-run "$work/publish"
-    grep -Fq "qpk publish: $fragment" log
-    if grep -Fq '0 locked dep(s)' log; then
+    git -C "$work/publish" reset -q --hard "$publish_base_sha"
+    rm -rf "$work/publish/quickpack.lock"
+    if [ -d quickpack.lock ]; then
+        mkdir "$work/publish/quickpack.lock"
+        printf 'dir-entry\n' > "$work/publish/quickpack.lock/entry"
+    elif [ ! -r quickpack.lock ]; then
+        ln -s /nonexistent/lock "$work/publish/quickpack.lock"
+    else
+        cp quickpack.lock "$work/publish/quickpack.lock"
+    fi
+    git -C "$work/publish" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
+    git -C "$work/publish" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm badlock
+    (cd "$work/publish" && reject "$qpk" publish --check)
+    mv "$work/publish/log" log
+    if [ ! -d quickpack.lock ] && [ ! -r quickpack.lock ]; then
+        # Git ODB cannot represent mode 000; a committed dangling-symlink lock fails closed too.
+        grep -Eiq 'symlink|unreadable|cannot read' log
+    else
+        frag_pre=${fragment%%quickpack.lock*}
+        frag_post=${fragment#*quickpack.lock}
+        grep -Fq "qpk publish: $frag_pre" log
+        grep -Fq "quickpack.lock$frag_post" log
+    fi
+    if grep -Fq 'package manifest(s) valid' log; then
         echo "publish fell back to an empty lock after a bad lock" >&2
         exit 1
     fi
+    git -C "$work/publish" reset -q --hard "$publish_base_sha"
 }
 mkdir "$work/publish"
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/publish/LICENSE"
+printf 'Apache License\nVersion 2.0, January 2004\n' > "$work/publish/LICENSE"
 cat > "$work/publish/quickpack.yaml" <<'YAML'
 package:
   name: publisher
   version: 0.1.0
-  license: MIT
+  license: Apache-2.0
 YAML
+git -C "$work/publish" init -q -b main
+git -C "$work/publish" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
+git -C "$work/publish" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
+publish_base_sha=$(git -C "$work/publish" rev-parse HEAD)
 for dir in a b; do
     mkdir "$work/$dir"
     cd "$work/$dir"

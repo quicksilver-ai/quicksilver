@@ -18,11 +18,11 @@ pub const LOCK_MAX_VERSION: i64 = 2;
 
 pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "schema",         "package",      "name",         "version",  "description",
-    "license",        "licenses",     "license_policy", "toolchain", "endpoints",
+    "license",        "publish",      "licenses",     "license_policy", "toolchain", "endpoints",
     "entrypoints",    "scripts",
 } ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
-    "name", "version", "description", "license", "kind", "header", "language", "cli",
+    "name", "version", "description", "license", "publish", "kind", "header", "language", "cli",
 };
 pub const TOOLCHAIN_KEYS = [_][]const u8{ "quicksilver", "repo", "sha256" };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
@@ -617,6 +617,7 @@ pub const DepSpec = struct {
     subdir: ?[]u8 = null,
     version: ?[]u8 = null,
     rev: ?[]u8 = null,
+    ref_from_default: bool = false,
     sha256: ?[]u8 = null,
     build_cmd: ?[]u8 = null,
     archive_limits: ?DepLimits = null,
@@ -698,6 +699,10 @@ pub const Manifest = struct {
     allocator: Allocator,
     name: []u8,
     version: []u8,
+    has_package_section: bool = false,
+    has_explicit_name: bool = false,
+    has_explicit_version: bool = false,
+    publishable: bool = true,
     description: ?[]u8 = null,
     license: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
@@ -798,7 +803,9 @@ pub const Manifest = struct {
         }
 
         // `package:` section (or optional root-level `name`/`version`/`description`/`license`).
-        const pkg_map: *const qsyaml.Map = if (root_map.getOptionalMap("package", null) catch return error.InvalidManifest) |pm| blk_pm: {
+        const explicit_pkg_map = root_map.getOptionalMap("package", null) catch return error.InvalidManifest;
+        m.has_package_section = explicit_pkg_map != null;
+        const pkg_map: *const qsyaml.Map = if (explicit_pkg_map) |pm| blk_pm: {
             pm.expectOnly(&PACKAGE_KEYS, null) catch return error.InvalidManifest;
             _ = pm.getOptionalString("kind", null) catch return error.InvalidManifest;
             _ = pm.getOptionalString("header", null) catch return error.InvalidManifest;
@@ -811,11 +818,18 @@ pub const Manifest = struct {
             const dup_n = try allocator.dupe(u8, n);
             allocator.free(m.name);
             m.name = dup_n;
+            m.has_explicit_name = explicit_pkg_map != null;
         }
         if (pkg_map.getOptionalString("version", null) catch return error.InvalidManifest) |v| {
             const dup_v = try allocator.dupe(u8, v);
             allocator.free(m.version);
             m.version = dup_v;
+            m.has_explicit_version = explicit_pkg_map != null;
+        }
+        if (pkg_map.getOptionalBool("publish", null) catch return error.InvalidManifest) |pb| {
+            m.publishable = pb;
+        } else if (root_map.getOptionalBool("publish", null) catch return error.InvalidManifest) |pb| {
+            m.publishable = pb;
         }
         if (pkg_map.getOptionalString("description", null) catch return error.InvalidManifest) |d| {
             m.description = try allocator.dupe(u8, d);
@@ -1171,6 +1185,7 @@ fn parseDepFromMap(
                 a.free(old_rev);
                 dep.rev = null;
             }
+            dep.ref_from_default = false;
         }
     }
     if (try exactTag(a, entries)) |tag| {
@@ -1178,7 +1193,11 @@ fn parseDepFromMap(
         if (dep.version) |prev| a.free(prev);
         dep.version = null;
         dep.rev = tag;
-    } else if (entries.getOptionalString("rev", null) catch return error.InvalidVersion) |s| try setOptDup(a, &dep.rev, s);
+        dep.ref_from_default = false;
+    } else if (entries.getOptionalString("rev", null) catch return error.InvalidVersion) |s| {
+        try setOptDup(a, &dep.rev, s);
+        dep.ref_from_default = false;
+    }
     if (entries.getOptionalString("sha256", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.sha256, s);
     if (entries.getOptionalString("build", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.build_cmd, s);
     if (entries.getOptionalMap("limits", null) catch return error.InvalidLimits) |lim_map| {
@@ -1260,9 +1279,11 @@ fn splitSubdir(raw: []const u8, start_pos: usize) !SplitSubdir {
 fn applyShorthandRef(a: Allocator, dep: *DepSpec, ref_opt: ?[]const u8, default_rev: []const u8) !void {
     const ref_str = ref_opt orelse {
         dep.rev = try a.dupe(u8, default_rev);
+        dep.ref_from_default = true;
         return;
     };
     if (ref_str.len == 0) return error.InvalidSpec;
+    dep.ref_from_default = false;
     const kind = semver.classifyShorthandRef(a, ref_str) catch return error.InvalidVersion;
     switch (kind) {
         .version_range => {

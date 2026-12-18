@@ -67,8 +67,7 @@ const USAGE =
     \\  qpk scan [path...]                       Paranoid static supply-chain security + license scan (default: .quickpack)
     \\  qpk licenses [--write-notices [path]]    Audit SPDX licenses & attribution across all installed packages
     \\  qpk notices [--write [path]]             Generate deterministic THIRD_PARTY_NOTICES.md attribution bundle
-    \\  qpk publish [dir] [--version <x.y.z> | --bump <patch|minor|major>] [--notices <path>] [--dry-run] [--tag]
-    \\                                           Validate, scan, license-check, update notices & compute/create SemVer git tag
+    \\  qpk publish --check | --apply            ODB-validate (or locally tag) all publishable packages at current worktree HEAD (never pushes)
     \\  qpk skill [print|install [--global|--local]]
     \\                                           Print or install the bundled paranoid `quickpack` agent skill
     \\  qpk list | ls | status [--endpoint <ep>] [--device <dev>] [--recipe <file>...]
@@ -1455,111 +1454,427 @@ fn cmdNotices(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     }
 }
 
-fn isMonorepoSubdirGit(allocator: std.mem.Allocator, io: std.Io, pkg_dir: []const u8) bool {
-    const res = std.process.run(allocator, io, .{
-        .argv = &.{ "git", "-C", pkg_dir, "rev-parse", "--show-prefix" },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    }) catch return false;
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-    const ok = switch (res.term) {
+fn buildSafeGitEnv(allocator: std.mem.Allocator, base: *const std.process.Environ.Map) !std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(allocator);
+    errdefer env.deinit();
+    const path_val = base.get("PATH") orelse "/usr/bin:/bin";
+    try env.put("PATH", if (path_val.len > 0) path_val else "/usr/bin:/bin");
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    try env.put("GIT_NO_REPLACE_OBJECTS", "1");
+    try env.put("GIT_LITERAL_PATHSPECS", "1");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try env.put("GIT_TEMPLATE_DIR", "");
+    try env.put("HOME", "");
+    try env.put("XDG_CONFIG_HOME", "");
+    return env;
+}
+
+fn buildSafeGitArgv(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    extra_args: []const []const u8,
+) !std.ArrayList([]const u8) {
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{
+        "git",
+        "--no-replace-objects",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.attributesFile=/dev/null",
+        "-c", "init.templateDir=",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.autocrlf=false",
+        "-c", "filter.lfs.smudge=",
+        "-c", "filter.lfs.process=",
+        "-c", "filter.lfs.clean=",
+        "-c", "filter.lfs.required=false",
+        "-c", "tag.gpgSign=false",
+        "-c", "gpg.program=",
+        "-C", dir,
+    });
+    try argv.appendSlice(allocator, extra_args);
+    return argv;
+}
+
+fn runPublishGit(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    base_env: *const std.process.Environ.Map,
+    dir: []const u8,
+    extra_args: []const []const u8,
+    stdout_limit: std.Io.Limit,
+) !std.process.RunResult {
+    var env = try buildSafeGitEnv(allocator, base_env);
+    defer env.deinit();
+    var argv = try buildSafeGitArgv(allocator, dir, extra_args);
+    defer argv.deinit(allocator);
+    return std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .environ_map = &env,
+        .stdout_limit = stdout_limit,
+        .stderr_limit = .limited(64 * 1024),
+    });
+}
+
+fn gitRunSucceeded(res: std.process.RunResult) bool {
+    return switch (res.term) {
         .exited => |code| code == 0,
         else => false,
     };
-    if (!ok) return false;
-    const prefix = std.mem.trim(u8, res.stdout, " \t\r\n/");
-    return prefix.len > 0;
 }
 
-fn cmdPublish(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    var pkg_dir: []const u8 = ".";
-    var pkg_dir_set = false;
-    var explicit_ver: ?[]const u8 = null;
-    var bump_kind: ?semver.BumpKind = null;
-    var notices_opt: ?[]const u8 = null;
-    var dry_run = false;
-    var create_tag = false;
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--version") and i + 1 < args.len) {
-            i += 1;
-            explicit_ver = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--version=")) {
-            explicit_ver = arg["--version=".len..];
-        } else if (std.mem.eql(u8, arg, "--bump") and i + 1 < args.len) {
-            i += 1;
-            bump_kind = semver.BumpKind.fromString(args[i]) orelse return error.InvalidArgs;
-        } else if (std.mem.startsWith(u8, arg, "--bump=")) {
-            bump_kind = semver.BumpKind.fromString(arg["--bump=".len..]) orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--notices") and i + 1 < args.len) {
-            i += 1;
-            notices_opt = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--notices=")) {
-            notices_opt = arg["--notices=".len..];
-        } else if (std.mem.eql(u8, arg, "--dry-run")) {
-            dry_run = true;
-        } else if (std.mem.eql(u8, arg, "--tag")) {
-            create_tag = true;
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("qpk publish: unknown option '{s}'\n", .{arg});
-            return error.InvalidArgs;
-        } else if (!pkg_dir_set) {
-            pkg_dir = arg;
-            pkg_dir_set = true;
-        } else {
-            return error.InvalidArgs;
+fn isSafeTreeRelPath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/') return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or std.mem.eql(u8, seg, ".git")) {
+            return false;
         }
     }
+    return true;
+}
 
-    const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
-    const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, manifest.MANIFEST_FILE });
+fn stripSingleTrailingNewline(s: []const u8) []const u8 {
+    if (s.len > 0 and s[s.len - 1] == '\n') return s[0 .. s.len - 1];
+    return s;
+}
+
+fn isManifestTreePath(path: []const u8) bool {
+    if (std.mem.eql(u8, path, manifest.MANIFEST_FILE)) return true;
+    return std.mem.startsWith(u8, path, "packages/") and
+        std.mem.endsWith(u8, path, "/" ++ manifest.MANIFEST_FILE);
+}
+
+const OdbBlob = struct {
+    mode: []const u8,
+    oid: []const u8,
+    rel_path: []const u8,
+};
+
+fn extractCommitTreeFromOdb(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    repo_dir: []const u8,
+    commit_sha: []const u8,
+    dest_dir: []const u8,
+    discovered_manifests_out: *std.ArrayList([]u8),
+) !void {
+    try std.Io.Dir.cwd().createDirPath(io, dest_dir);
+
+    const ls_res = try runPublishGit(allocator, io, env_map, repo_dir, &.{ "ls-tree", "-r", "-z", commit_sha }, .limited(32 * 1024 * 1024));
+    defer allocator.free(ls_res.stdout);
+    defer allocator.free(ls_res.stderr);
+    if (!gitRunSucceeded(ls_res)) {
+        std.debug.print("qpk publish: git ls-tree failed for commit {s}: {s}\n", .{ commit_sha, std.mem.trim(u8, ls_res.stderr, " \t\r\n") });
+        return error.CommandFailed;
+    }
+
+    var blobs: std.ArrayList(OdbBlob) = .empty;
+    defer blobs.deinit(allocator);
+
+    var records = std.mem.splitScalar(u8, ls_res.stdout, 0);
+    while (records.next()) |rec| {
+        if (rec.len == 0) continue;
+        const tab_idx = std.mem.indexOfScalar(u8, rec, '\t') orelse return error.CommandFailed;
+        const meta = rec[0..tab_idx];
+        const rel_path = rec[tab_idx + 1 ..];
+        if (!isSafeTreeRelPath(rel_path)) {
+            std.debug.print("qpk publish: unsafe path in commit {s}\n", .{commit_sha});
+            return error.CommandFailed;
+        }
+        var meta_it = std.mem.splitScalar(u8, meta, ' ');
+        const mode = meta_it.next() orelse return error.CommandFailed;
+        const obj_type = meta_it.next() orelse return error.CommandFailed;
+        const oid = meta_it.next() orelse return error.CommandFailed;
+        if (meta_it.next() != null) return error.CommandFailed;
+        if (std.mem.eql(u8, obj_type, "commit")) continue;
+        if (!std.mem.eql(u8, obj_type, "blob")) return error.CommandFailed;
+        if (!manifest.isFullCommitSha(oid)) return error.CommandFailed;
+
+        if (isManifestTreePath(rel_path)) {
+            if (!std.unicode.utf8ValidateSlice(rel_path)) {
+                std.debug.print("qpk publish: manifest path is not valid UTF-8\n", .{});
+                return error.CommandFailed;
+            }
+            const pkg_rel = if (std.mem.eql(u8, rel_path, manifest.MANIFEST_FILE))
+                "."
+            else
+                std.fs.path.dirname(rel_path) orelse ".";
+            try discovered_manifests_out.append(allocator, try allocator.dupe(u8, pkg_rel));
+        }
+        try blobs.append(allocator, .{ .mode = mode, .oid = oid, .rel_path = rel_path });
+    }
+
+    if (blobs.items.len == 0) return;
+
+    var env = try buildSafeGitEnv(allocator, env_map);
+    defer env.deinit();
+    var argv = try buildSafeGitArgv(allocator, repo_dir, &.{ "cat-file", "--batch" });
+    defer argv.deinit(allocator);
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var child_waited = false;
+    errdefer if (!child_waited) {
+        if (child.stdin) |*sin| sin.close(io);
+        child.stdin = null;
+        _ = child.wait(io) catch {};
+    };
+
+    var r_buf: [64 * 1024]u8 = undefined;
+    var stdout_r = child.stdout.?.readerStreaming(io, &r_buf);
+    var copy_buf: [32 * 1024]u8 = undefined;
+
+    for (blobs.items) |b| {
+        try child.stdin.?.writeStreamingAll(io, b.oid);
+        try child.stdin.?.writeStreamingAll(io, "\n");
+
+        const hdr = (try stdout_r.interface.takeDelimiter('\n')) orelse return error.CommandFailed;
+        var hdr_it = std.mem.splitScalar(u8, hdr, ' ');
+        const got_oid = hdr_it.next() orelse return error.CommandFailed;
+        const got_type = hdr_it.next() orelse return error.CommandFailed;
+        const size_str = hdr_it.next() orelse return error.CommandFailed;
+        if (hdr_it.next() != null) return error.CommandFailed;
+        if (!std.mem.eql(u8, got_oid, b.oid) or !std.mem.eql(u8, got_type, "blob")) return error.CommandFailed;
+        const blob_size = std.fmt.parseInt(u64, size_str, 10) catch return error.CommandFailed;
+
+        const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, b.rel_path });
+        defer allocator.free(full_path);
+        if (std.fs.path.dirname(full_path)) |parent| {
+            try std.Io.Dir.cwd().createDirPath(io, parent);
+        }
+
+        if (std.mem.eql(u8, b.mode, "120000")) {
+            if (blob_size > 64 * 1024) return error.CommandFailed;
+            const target = try allocator.alloc(u8, @intCast(blob_size));
+            defer allocator.free(target);
+            try stdout_r.interface.readSliceAll(target);
+            try std.Io.Dir.cwd().symLink(io, target, full_path, .{});
+        } else {
+            const perms: std.Io.File.Permissions = if (std.mem.eql(u8, b.mode, "100755")) .executable_file else .default_file;
+            var out_file = try std.Io.Dir.cwd().createFile(io, full_path, .{ .permissions = perms });
+            defer out_file.close(io);
+            var remaining: u64 = blob_size;
+            while (remaining > 0) {
+                const n: usize = @intCast(@min(remaining, copy_buf.len));
+                try stdout_r.interface.readSliceAll(copy_buf[0..n]);
+                try out_file.writeStreamingAll(io, copy_buf[0..n]);
+                remaining -= n;
+            }
+        }
+
+        const trailing_nl = try stdout_r.interface.takeByte();
+        if (trailing_nl != '\n') return error.CommandFailed;
+    }
+
+    child.stdin.?.close(io);
+    child.stdin = null;
+    const term = try child.wait(io);
+    child_waited = true;
+    const ok = switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) return error.CommandFailed;
+}
+
+fn hasLocalGitConfig(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    repo_dir: []const u8,
+    key: []const u8,
+) bool {
+    const res = runPublishGit(allocator, io, env_map, repo_dir, &.{ "config", "--local", "--get", key }, .limited(256)) catch return false;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    return gitRunSucceeded(res) and std.mem.trim(u8, res.stdout, " \t\r\n").len > 0;
+}
+
+fn createAndVerifyReleaseTag(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    repo_dir: []const u8,
+    git_tag: []const u8,
+    target_sha: []const u8,
+) !void {
+    const tag_msg = try std.fmt.allocPrint(allocator, "Release {s}", .{git_tag});
+    defer allocator.free(tag_msg);
+
+    var tag_args: std.ArrayList([]const u8) = .empty;
+    defer tag_args.deinit(allocator);
+    if (!hasLocalGitConfig(allocator, io, env_map, repo_dir, "user.name")) {
+        try tag_args.appendSlice(allocator, &.{ "-c", "user.name=quickpack-release" });
+    }
+    if (!hasLocalGitConfig(allocator, io, env_map, repo_dir, "user.email")) {
+        try tag_args.appendSlice(allocator, &.{ "-c", "user.email=quickpack-release" });
+    }
+    try tag_args.appendSlice(allocator, &.{ "tag", "-a", git_tag, "-m", tag_msg, target_sha });
+
+    const tag_res = try runPublishGit(allocator, io, env_map, repo_dir, tag_args.items, .limited(4096));
+    defer allocator.free(tag_res.stdout);
+    defer allocator.free(tag_res.stderr);
+    if (!gitRunSucceeded(tag_res)) {
+        std.debug.print("qpk publish: git tag failed: {s}\n", .{std.mem.trim(u8, tag_res.stderr, " \t\r\n")});
+        return error.CommandFailed;
+    }
+
+    const tag_ref = try std.fmt.allocPrint(allocator, "refs/tags/{s}^{{commit}}", .{git_tag});
+    defer allocator.free(tag_ref);
+    const verify_res = try runPublishGit(allocator, io, env_map, repo_dir, &.{ "rev-parse", "--verify", "--quiet", tag_ref }, .limited(256));
+    defer allocator.free(verify_res.stdout);
+    defer allocator.free(verify_res.stderr);
+    const tagged_sha = std.mem.trim(u8, verify_res.stdout, " \t\r\n");
+    if (!gitRunSucceeded(verify_res) or !std.mem.eql(u8, tagged_sha, target_sha)) {
+        const del_res = runPublishGit(allocator, io, env_map, repo_dir, &.{ "tag", "-d", git_tag }, .limited(4096)) catch null;
+        if (del_res) |dr| {
+            allocator.free(dr.stdout);
+            allocator.free(dr.stderr);
+        }
+        std.debug.print("qpk publish: created tag '{s}' does not point at validated commit {s}\n", .{ git_tag, target_sha });
+        return error.CommandFailed;
+    }
+}
+
+fn commitHasMonorepoPackages(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    toplevel: []const u8,
+    commit_sha: []const u8,
+) !bool {
+    const res = runPublishGit(allocator, io, env_map, toplevel, &.{ "ls-tree", "-r", "-z", "--name-only", commit_sha, "--", "packages" }, .limited(256 * 1024)) catch |err| {
+        std.debug.print("qpk publish: failed to inspect monorepo packages in commit {s} ({s})\n", .{ commit_sha, @errorName(err) });
+        return error.CommandFailed;
+    };
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (!gitRunSucceeded(res)) {
+        std.debug.print("qpk publish: git ls-tree failed while deciding root tag scope for commit {s}: {s}\n", .{ commit_sha, std.mem.trim(u8, res.stderr, " \t\r\n") });
+        return error.CommandFailed;
+    }
+    var entries = std.mem.splitScalar(u8, res.stdout, 0);
+    while (entries.next()) |entry| {
+        if (entry.len == 0) continue;
+        if (std.mem.endsWith(u8, entry, "/" ++ manifest.MANIFEST_FILE)) return true;
+    }
+    return false;
+}
+
+fn makeTempPublishDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+) ![]u8 {
+    const tmp_base = std.mem.trimEnd(u8, env_map.get("TMPDIR") orelse "/tmp", "/");
+    const tmpl = try std.fmt.allocPrint(allocator, "{s}/qpk-publish.XXXXXX", .{if (tmp_base.len > 0) tmp_base else "/tmp"});
+    defer allocator.free(tmpl);
+    const res = try std.process.run(allocator, io, .{
+        .argv = &.{ "mktemp", "-d", tmpl },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    });
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (!gitRunSucceeded(res)) return error.CommandFailed;
+    const out = std.mem.trim(u8, res.stdout, " \t\r\n");
+    if (out.len == 0) return error.CommandFailed;
+    return allocator.dupe(u8, out);
+}
+
+const PublishValidation = struct {
+    publishable: bool,
+    name: []u8,
+    version: []u8,
+    tag: ?[]u8,
+
+    fn deinit(self: *PublishValidation, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.version);
+        if (self.tag) |s| allocator.free(s);
+    }
+};
+
+fn validatePublishPackage(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    validate_dir: []const u8,
+    is_subdir: bool,
+    is_monorepo_root: bool,
+) !PublishValidation {
+    const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.MANIFEST_FILE });
     defer allocator.free(mpath);
     const mtext = std.Io.Dir.cwd().readFileAlloc(io, mpath, allocator, .limited(4 * 1024 * 1024)) catch {
         std.debug.print("qpk publish: '{s}' not found\n", .{mpath});
         return error.ManifestNotFound;
     };
     defer allocator.free(mtext);
+    if (!std.unicode.utf8ValidateSlice(mtext)) {
+        std.debug.print("qpk publish: '{s}' is not valid UTF-8\n", .{mpath});
+        return error.InvalidManifest;
+    }
     var m = try manifest.Manifest.parseFromYaml(allocator, mtext);
     defer m.deinit();
 
-    const target_ver = if (explicit_ver) |ev| blk_v: {
-        const pv = semver.Version.parse(ev) catch return error.InvalidVersion;
-        break :blk_v try pv.formatAlloc(allocator);
-    } else if (bump_kind) |bk|
-        try semver.bumpVersionAlloc(allocator, m.version, bk)
-    else blk_cur: {
-        const pv = semver.Version.parse(m.version) catch return error.InvalidVersion;
-        break :blk_cur try pv.formatAlloc(allocator);
-    };
-    defer allocator.free(target_ver);
+    if (!m.has_package_section or !m.has_explicit_name) {
+        std.debug.print("qpk publish: '{s}' must declare explicit package.name\n", .{mpath});
+        return error.InvalidName;
+    }
+    if (!manifest.isSafeName(m.name)) {
+        std.debug.print("qpk publish: invalid package.name '{s}'\n", .{m.name});
+        return error.InvalidName;
+    }
+    if (!m.has_explicit_version) {
+        std.debug.print("qpk publish: '{s}' must declare explicit package.version\n", .{mpath});
+        return error.InvalidVersion;
+    }
 
-    // Gate 1: Paranoid security scan on package directory.
-    try fetcher.runParanoidScan(allocator, clean_dir, m.name);
+    const pv = semver.Version.parse(m.version) catch return error.InvalidVersion;
+    const target_ver = try pv.formatAlloc(allocator);
+    errdefer allocator.free(target_ver);
 
-    // Gate 2: Fail-closed license compliance check on package + all locked dependencies!
+    const name_dup = try allocator.dupe(u8, m.name);
+    errdefer allocator.free(name_dup);
+
+    if (!m.publishable) {
+        std.debug.print("qpk publish: package '{s}' has publish: false (not publishable)\n", .{name_dup});
+        return .{
+            .publishable = false,
+            .name = name_dup,
+            .version = target_ver,
+            .tag = null,
+        };
+    }
+
+    for (m.deps.items) |*dep| {
+        if (fetcher.releaseInputError(allocator, dep)) |why| {
+            std.debug.print("qpk publish: dependency '{s}' refused: {s}\n", .{ dep.name, why });
+            return error.UnpinnedDependency;
+        }
+    }
+
+    try fetcher.runParanoidScan(allocator, validate_dir, m.name);
+
     const policy_opt: ?*const license.LicensePolicy = if (m.license_policy) |*lp| lp else null;
-    const pkg_lic = try fetcher.runLicenseCheck(allocator, io, clean_dir, m.name, .lib, policy_opt);
-    defer if (pkg_lic) |pl| allocator.free(pl);
+    const pkg_lic = try fetcher.runLicenseCheck(allocator, io, validate_dir, m.name, .lib, policy_opt);
+    if (pkg_lic) |pl| allocator.free(pl);
 
-    const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, manifest.LOCK_FILE });
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);
     const resolution = @import("resolution.zig");
     var lf = try resolution.loadReader(allocator, io, lock_path, "qpk publish", true, "");
     defer lf.deinit();
-    var project_root: []const u8 = clean_dir;
-    if (lf.entries.items.len == 0 and !std.mem.eql(u8, clean_dir, ".")) {
-        const project_lock = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk publish", true, "");
-        lf.deinit();
-        lf = project_lock;
-        project_root = ".";
-    }
+    try fetcher.validatePublishLock(allocator, &m, &lf);
 
-    // Open the project root that owns the loaded lock. An empty lock has no
-    // package folders to read, so a missing store is fine there.
-    var pst: ?store.Store = store.Store.openOptional(allocator, project_root, .live) catch |err| switch (err) {
+    var pst: ?store.Store = store.Store.openOptional(allocator, validate_dir, .live) catch |err| switch (err) {
         error.PathEscape => {
             std.debug.print("qpk publish: store path is a symlink or wrong type\n", .{});
             return error.PathEscape;
@@ -1604,59 +1919,315 @@ fn cmdPublish(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         }
     }
 
-    // Gate 3: Auto-generate deterministic THIRD_PARTY_NOTICES.md attribution bundle.
+    const lic_s = m.license orelse "";
+    if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
+        std.debug.print("qpk publish: package.license must be Apache-2.0 (found '{s}')\n", .{lic_s});
+        return error.InvalidLicensePolicy;
+    }
+
     const notices_md = if (pst) |*s|
         try lf.generateNotices(allocator, io, s, m.name, target_ver)
     else
         try lf.generateNoticesEmpty(allocator, io, m.name, target_ver);
-    defer allocator.free(notices_md);
-    const notices_dest = if (notices_opt) |np|
-        try allocator.dupe(u8, np)
-    else
-        try std.fmt.allocPrint(allocator, "{s}/THIRD_PARTY_NOTICES.md", .{clean_dir});
-    defer allocator.free(notices_dest);
+    allocator.free(notices_md);
 
-    const is_sub = isMonorepoSubdirGit(allocator, io, clean_dir);
-    const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, target_ver, is_sub);
-    defer allocator.free(git_tag);
+    const is_scoped = is_subdir or is_monorepo_root;
+    const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, target_ver, is_scoped);
+    errdefer allocator.free(git_tag);
 
-    std.debug.print("qpk publish: package={s}@{s}, license={s}, tag={s} ({s})\n", .{
-        m.name,
-        target_ver,
-        pkg_lic orelse "UNKNOWN",
-        git_tag,
-        if (is_sub) "monorepo-subdir" else "repo-root",
-    });
-    std.debug.print("qpk publish: notices={s} ({d} locked dep(s), {d} bytes)\n", .{
-        notices_dest,
-        lf.entries.items.len,
-        notices_md.len,
-    });
+    return .{
+        .publishable = true,
+        .name = name_dup,
+        .version = target_ver,
+        .tag = git_tag,
+    };
+}
 
-    if (dry_run or !create_tag) {
-        std.debug.print("qpk publish: dry-run complete (re-run with `--tag` to write notices and create local annotated git tag; never auto-pushes)\n", .{});
+fn writeStdoutFmt(allocator: std.mem.Allocator, io: std.Io, comptime fmt: []const u8, args: anytype) !void {
+    const line = try std.fmt.allocPrint(allocator, fmt, args);
+    defer allocator.free(line);
+    try std.Io.File.stdout().writeStreamingAll(io, line);
+}
+
+fn lessThanStrings(_: void, a: []u8, b: []u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+const AllPkgEntry = struct {
+    rel: []u8,
+    name: []u8,
+    tag: []u8,
+    skip_existing: bool = false,
+
+    fn deinit(self: *AllPkgEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.rel);
+        allocator.free(self.name);
+        allocator.free(self.tag);
+    }
+};
+
+const PublishWorktree = struct {
+    top: []u8,
+    head: []u8,
+
+    fn deinit(self: *PublishWorktree, allocator: std.mem.Allocator) void {
+        allocator.free(self.top);
+        allocator.free(self.head);
+    }
+};
+
+/// Single owner of publish scope resolution: refuses anything other than the top directory of a
+/// git worktree (rejects `.git`, bare repositories, non-git paths, and subdirectories) and pins
+/// the target commit SHA once. Separate `rev-parse` calls preserve embedded `\r` and avoid
+/// newline ambiguity in repository paths.
+fn resolvePublishWorktree(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+) !PublishWorktree {
+    const inside_res = runPublishGit(allocator, io, env_map, ".", &.{ "rev-parse", "--is-inside-work-tree" }, .limited(64)) catch |err| {
+        std.debug.print("qpk publish: failed to inspect git worktree ({s})\n", .{@errorName(err)});
+        return error.CommandFailed;
+    };
+    defer allocator.free(inside_res.stdout);
+    defer allocator.free(inside_res.stderr);
+    if (!gitRunSucceeded(inside_res) or !std.mem.eql(u8, stripSingleTrailingNewline(inside_res.stdout), "true")) {
+        std.debug.print("qpk publish: current directory is not inside a git worktree\n", .{});
+        return error.CommandFailed;
+    }
+
+    const pref_res = runPublishGit(allocator, io, env_map, ".", &.{ "rev-parse", "--show-prefix" }, .limited(4096)) catch |err| {
+        std.debug.print("qpk publish: failed to inspect worktree prefix ({s})\n", .{@errorName(err)});
+        return error.CommandFailed;
+    };
+    defer allocator.free(pref_res.stdout);
+    defer allocator.free(pref_res.stderr);
+    if (!gitRunSucceeded(pref_res) or stripSingleTrailingNewline(pref_res.stdout).len != 0) {
+        std.debug.print("qpk publish: must run from the top of the git worktree (subdirectory refused)\n", .{});
+        return error.CommandFailed;
+    }
+
+    const top_res = runPublishGit(allocator, io, env_map, ".", &.{ "rev-parse", "--show-toplevel" }, .limited(4096)) catch |err| {
+        std.debug.print("qpk publish: failed to resolve worktree top ({s})\n", .{@errorName(err)});
+        return error.CommandFailed;
+    };
+    defer allocator.free(top_res.stdout);
+    defer allocator.free(top_res.stderr);
+    if (!gitRunSucceeded(top_res)) {
+        std.debug.print("qpk publish: cannot resolve git worktree top: {s}\n", .{std.mem.trim(u8, top_res.stderr, " \t\r\n")});
+        return error.CommandFailed;
+    }
+    const top_val = stripSingleTrailingNewline(top_res.stdout);
+    if (top_val.len == 0) {
+        std.debug.print("qpk publish: empty git worktree top\n", .{});
+        return error.CommandFailed;
+    }
+    const top = try allocator.dupe(u8, top_val);
+    errdefer allocator.free(top);
+
+    const sha_res = runPublishGit(allocator, io, env_map, top, &.{ "rev-parse", "--verify", "HEAD^{commit}" }, .limited(256)) catch |err| {
+        std.debug.print("qpk publish: failed to resolve HEAD commit ({s})\n", .{@errorName(err)});
+        return error.CommandFailed;
+    };
+    defer allocator.free(sha_res.stdout);
+    defer allocator.free(sha_res.stderr);
+    if (!gitRunSucceeded(sha_res)) {
+        std.debug.print("qpk publish: cannot resolve HEAD commit: {s}\n", .{std.mem.trim(u8, sha_res.stderr, " \t\r\n")});
+        return error.CommandFailed;
+    }
+    const head_val = stripSingleTrailingNewline(sha_res.stdout);
+    if (!manifest.isFullCommitSha(head_val)) {
+        std.debug.print("qpk publish: invalid HEAD commit SHA '{s}'\n", .{head_val});
+        return error.CommandFailed;
+    }
+    const head = try allocator.dupe(u8, head_val);
+    errdefer allocator.free(head);
+
+    return .{ .top = top, .head = head };
+}
+
+fn cmdPublish(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    args: []const []const u8,
+) !void {
+    if (args.len != 1) {
+        std.debug.print("qpk publish: expected exactly one mode flag (--check or --apply)\n", .{});
+        return error.InvalidArgs;
+    }
+    const check_only = if (std.mem.eql(u8, args[0], "--check"))
+        true
+    else if (std.mem.eql(u8, args[0], "--apply"))
+        false
+    else {
+        std.debug.print("qpk publish: unknown option '{s}' (expected --check or --apply)\n", .{args[0]});
+        return error.InvalidArgs;
+    };
+
+    var wt = try resolvePublishWorktree(allocator, io, env_map);
+    defer wt.deinit(allocator);
+
+    const is_monorepo = try commitHasMonorepoPackages(allocator, io, env_map, wt.top, wt.head);
+
+    var discovered: std.ArrayList([]u8) = .empty;
+    defer {
+        for (discovered.items) |p| allocator.free(p);
+        discovered.deinit(allocator);
+    }
+
+    const stage_dir = try makeTempPublishDir(allocator, io, env_map);
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, stage_dir) catch {};
+        allocator.free(stage_dir);
+    }
+    const inspect_root = try std.fmt.allocPrint(allocator, "{s}/tree", .{stage_dir});
+    defer allocator.free(inspect_root);
+    try extractCommitTreeFromOdb(allocator, io, env_map, wt.top, wt.head, inspect_root, &discovered);
+
+    if (discovered.items.len == 0) {
+        std.debug.print("error: no tracked quickpack.yaml manifests found\n", .{});
+        return error.ManifestNotFound;
+    }
+    std.mem.sort([]u8, discovered.items, {}, lessThanStrings);
+
+    var packages: std.ArrayList(AllPkgEntry) = .empty;
+    defer {
+        for (packages.items) |*p| p.deinit(allocator);
+        packages.deinit(allocator);
+    }
+    var skipped: std.ArrayList([]u8) = .empty;
+    defer {
+        for (skipped.items) |s| allocator.free(s);
+        skipped.deinit(allocator);
+    }
+    var had_errors = false;
+
+    for (discovered.items) |rel| {
+        const pkg_path = if (std.mem.eql(u8, rel, "."))
+            try allocator.dupe(u8, inspect_root)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inspect_root, rel });
+        defer allocator.free(pkg_path);
+
+        const is_sub = !std.mem.eql(u8, rel, ".");
+        const is_mroot = !is_sub and is_monorepo;
+
+        var vres = validatePublishPackage(allocator, io, pkg_path, is_sub, is_mroot) catch |err| {
+            std.debug.print("error: {s}: qpk publish validation failed ({s})\n", .{ rel, @errorName(err) });
+            had_errors = true;
+            continue;
+        };
+        defer vres.deinit(allocator);
+
+        if (!vres.publishable) {
+            try skipped.append(allocator, try allocator.dupe(u8, rel));
+            continue;
+        }
+
+        for (packages.items) |prev| {
+            if (std.mem.eql(u8, prev.name, vres.name)) {
+                std.debug.print("error: {s}: duplicate package name '{s}' (also in {s})\n", .{ rel, vres.name, prev.rel });
+                had_errors = true;
+            }
+            if (std.mem.eql(u8, prev.tag, vres.tag.?)) {
+                std.debug.print("error: {s}: duplicate tag '{s}' (also in {s})\n", .{ rel, vres.tag.?, prev.rel });
+                had_errors = true;
+            }
+        }
+
+        try packages.append(allocator, .{
+            .rel = try allocator.dupe(u8, rel),
+            .name = try allocator.dupe(u8, vres.name),
+            .tag = try allocator.dupe(u8, vres.tag.?),
+        });
+    }
+
+    if (had_errors) return error.CommandFailed;
+    if (packages.items.len == 0) {
+        std.debug.print("error: no publishable packages found\n", .{});
+        return error.NotPublishable;
+    }
+
+    if (check_only) {
+        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+        for (packages.items) |p| try writeStdoutFmt(allocator, io, "ok {s} ({s})\n", .{ p.tag, p.rel });
+        try writeStdoutFmt(allocator, io, "tag-qpk-packages: {d} package manifest(s) valid\n", .{packages.items.len});
         return;
     }
 
-    // Write attribution notices BEFORE creating the annotated git tag!
-    try fetcher.writeNoticesFile(allocator, notices_dest, notices_md);
-    std.debug.print("qpk publish: wrote '{s}'\n", .{notices_dest});
+    for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+    for (packages.items) |p| try writeStdoutFmt(allocator, io, "publish-check {s}: ok\n", .{p.tag});
 
-    const tag_msg = try std.fmt.allocPrint(allocator, "Release {s}", .{git_tag});
-    defer allocator.free(tag_msg);
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "git", "-C", clean_dir, "tag", "-a", git_tag, "-m", tag_msg },
-        .stdin = .ignore,
-        .stdout = .inherit,
-        .stderr = .inherit,
-    });
-    const term = try child.wait(io);
-    const ok = switch (term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!ok) return error.CommandFailed;
-    std.debug.print("qpk publish: created annotated git tag '{s}' (push manually when ready)\n", .{git_tag});
+    var conflict = false;
+    for (packages.items) |*p| {
+        const peeled_ref = try std.fmt.allocPrint(allocator, "refs/tags/{s}^{{commit}}", .{p.tag});
+        defer allocator.free(peeled_ref);
+        const peeled = try runPublishGit(allocator, io, env_map, wt.top, &.{ "rev-parse", "--verify", "--quiet", peeled_ref }, .limited(256));
+        defer allocator.free(peeled.stdout);
+        defer allocator.free(peeled.stderr);
+        if (gitRunSucceeded(peeled)) {
+            const sha = std.mem.trim(u8, peeled.stdout, " \t\r\n");
+            if (std.mem.eql(u8, sha, wt.head)) {
+                p.skip_existing = true;
+            } else {
+                conflict = true;
+                std.debug.print("error: tag {s} already exists at {s}, not HEAD {s}\n", .{ p.tag, sha, wt.head });
+            }
+        } else {
+            const raw_ref = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{p.tag});
+            defer allocator.free(raw_ref);
+            const exists = try runPublishGit(allocator, io, env_map, wt.top, &.{ "show-ref", "--verify", "--quiet", raw_ref }, .limited(256));
+            defer allocator.free(exists.stdout);
+            defer allocator.free(exists.stderr);
+            if (gitRunSucceeded(exists)) {
+                conflict = true;
+                std.debug.print("error: tag {s} already exists but does not point to a commit\n", .{p.tag});
+            }
+        }
+    }
+    if (conflict) return error.CommandFailed;
+
+    var to_push: std.ArrayList([]const u8) = .empty;
+    defer to_push.deinit(allocator);
+    var created: std.ArrayList([]const u8) = .empty;
+    defer created.deinit(allocator);
+
+    for (packages.items) |p| {
+        if (p.skip_existing) {
+            try writeStdoutFmt(allocator, io, "skip {s} (already points at HEAD)\n", .{p.tag});
+            continue;
+        }
+        createAndVerifyReleaseTag(allocator, io, env_map, wt.top, p.tag, wt.head) catch {
+            var r: usize = created.items.len;
+            while (r > 0) {
+                r -= 1;
+                const del_res = runPublishGit(allocator, io, env_map, wt.top, &.{ "tag", "-d", created.items[r] }, .limited(4096)) catch null;
+                if (del_res) |dr| {
+                    allocator.free(dr.stdout);
+                    allocator.free(dr.stderr);
+                }
+            }
+            return error.CommandFailed;
+        };
+        try created.append(allocator, p.tag);
+        try to_push.append(allocator, p.tag);
+        try writeStdoutFmt(allocator, io, "created annotated tag {s} -> {s}\n", .{ p.tag, wt.head });
+    }
+
+    if (to_push.items.len > 0) {
+        var push_buf: std.ArrayList(u8) = .empty;
+        defer push_buf.deinit(allocator);
+        try push_buf.appendSlice(allocator, "git push origin");
+        for (to_push.items) |t| {
+            try push_buf.append(allocator, ' ');
+            try push_buf.appendSlice(allocator, t);
+        }
+        try push_buf.append(allocator, '\n');
+        try std.Io.File.stdout().writeStreamingAll(io, push_buf.items);
+    } else {
+        try writeStdoutFmt(allocator, io, "all {d} package tag(s) already point at HEAD; nothing to push\n", .{packages.items.len});
+    }
 }
 
 fn cmdList(
@@ -2011,7 +2582,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "publish")) {
-        try cmdPublish(gpa, io, rest);
+        try cmdPublish(gpa, io, init.environ_map, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "scan")) {

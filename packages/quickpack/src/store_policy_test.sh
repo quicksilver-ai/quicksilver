@@ -121,7 +121,7 @@ reject_code 2 "$qpk" scan .quickpack
 grep -Fq "path-escape" log
 # Publish scans the package directory first and refuses the symlink there;
 # either way it must not read outside text.
-reject "$qpk" publish --dry-run .
+reject "$qpk" publish --check
 if grep -q OUTSIDE-MARKER log; then
     echo "publish leaked outside text" >&2
     exit 1
@@ -148,7 +148,7 @@ if grep -q OUTSIDE-MARKER log; then
     echo "patch edit leaked outside text" >&2
     exit 1
 fi
-reject "$qpk" publish --dry-run .
+reject "$qpk" publish --check
 if grep -q OUTSIDE-MARKER log; then
     echo "publish leaked outside text" >&2
     exit 1
@@ -166,7 +166,39 @@ rm -rf .quickpack/libs/fixture
 grep -Fq "RAN-HELLO" log
 reject "$qpk" verify --endpoint cpu --device dev-a
 grep -Fq "qpk verify: FAIL fixture: package folder is not installed" log
-reject "$qpk" publish --dry-run .
+mkdir -p "$work/pub_missing/.quickpack/libs"
+printf 'Apache License\nVersion 2.0, January 2004\n' > "$work/pub_missing/LICENSE"
+printf 'keep\n' > "$work/pub_missing/.quickpack/libs/.keep"
+cat > "$work/pub_missing/quickpack.yaml" <<'YAML'
+package:
+  name: pubmiss
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  fixture:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+YAML
+cat > "$work/pub_missing/quickpack.lock" <<'YAML'
+version: 2
+resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+packages:
+  fixture:
+    kind: libs
+    source: github
+    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    version: 0.1.0
+    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    install_path: .quickpack/libs/fixture
+    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+YAML
+git -C "$work/pub_missing" init -q -b main
+git -C "$work/pub_missing" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
+git -C "$work/pub_missing" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
+(cd "$work/pub_missing" && reject "$qpk" publish --check)
+mv "$work/pub_missing/log" log
 grep -Fq "qpk publish: package 'fixture' not installed" log
 reject "$qpk" patch edit fixture data
 reject "$qpk" path fixture
@@ -218,47 +250,78 @@ reject "$qpk" verify --endpoint cpu --device dev-a
 reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
 
 # Publish a sub-package with its own lock reads the sub-package's store, not
-# the caller's cwd store; an empty sub lock falls back to the project lock.
-mkdir -p "$work/root/upstream" "$work/root/sub/upstream"
+# the caller's cwd store; an empty sub lock is refused (no root-lock fallback).
+mkdir -p "$work/root/.quickpack/libs/rootdep" "$work/root/packages/sub/.quickpack/libs/subdep"
 cd "$work/root"
-mkdir home
-export QUICKPACK_HOME="$work/home"
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
-echo root > upstream/data
+printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3\n' > .quickpack/libs/rootdep/LICENSE
 cat > quickpack.yaml <<'YAML'
 package:
   name: rootapp
   version: 0.1.0
-  license: MIT
+  license: Apache-2.0
+  publish: false
 libs:
   rootdep:
-    source: path
-    path: upstream
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
-"$qpk" install --endpoint cpu --device dev-a
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > sub/upstream/LICENSE
-echo sub > sub/upstream/data
-cat > sub/quickpack.yaml <<'YAML'
+cat > quickpack.lock <<'YAML'
+version: 2
+resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+packages:
+  rootdep:
+    kind: libs
+    source: github
+    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    version: 0.1.0
+    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    install_path: .quickpack/libs/rootdep
+    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+YAML
+printf 'Apache License\nVersion 2.0, January 2004\n' > packages/sub/LICENSE
+printf 'Apache License\nVersion 2.0, January 2004\n' > packages/sub/.quickpack/libs/subdep/LICENSE
+cat > packages/sub/quickpack.yaml <<'YAML'
 package:
   name: subapp
   version: 0.1.0
-  license: MIT
+  license: Apache-2.0
 libs:
   subdep:
-    source: path
-    path: upstream
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
-(cd sub && "$qpk" install --endpoint cpu --device dev-a)
-printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3\n' > .quickpack/libs/rootdep/LICENSE
-"$qpk" publish --dry-run sub >log 2>&1
-grep -Fq "subapp@0.1.0" log
+cat > packages/sub/quickpack.lock <<'YAML'
+version: 2
+resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+packages:
+  subdep:
+    kind: libs
+    source: github
+    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    version: 0.1.0
+    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    install_path: .quickpack/libs/subdep
+    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+YAML
+git init -q -b main
+git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
+git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
+"$qpk" publish --check >log 2>&1
+grep -Fq "ok subapp@0.1.0 (packages/sub)" log
 if grep -q BLOCKED log; then
     echo "publish of sub read the cwd store instead of the package store" >&2
     exit 1
 fi
-printf 'version: 2\nresolution: null\npackages: {}\n' > sub/quickpack.lock
-reject "$qpk" publish --dry-run sub
-grep -Fq "LICENSE BLOCKED" log
+printf 'version: 2\nresolution: null\npackages: {}\n' > packages/sub/quickpack.lock
+git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add packages/sub/quickpack.lock
+git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm empty-sub-lock
+reject "$qpk" publish --check
+grep -Fq "missing entry for required dependency 'subdep'" log
 
 # Oversize `qpk patch edit` target (> 16 MiB) fails closed with FileTooBig,
 # writes no truncated patch file, and leaves quickpack.yaml unchanged.

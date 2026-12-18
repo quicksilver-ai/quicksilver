@@ -868,7 +868,18 @@ fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a.?, b.?);
 }
 
-fn canHonorPinnedLock(
+pub fn depCloneUrlAlloc(allocator: Allocator, dep: *const manifest.DepSpec) FetchError![]u8 {
+    const git_url = if (dep.source == .github) blk_g: {
+        const repo = dep.repo orelse return FetchError.MissingSourceField;
+        if (!manifest.isSafeRelPath(repo)) return FetchError.MissingSourceField;
+        break :blk_g try std.fmt.allocPrint(allocator, "https://github.com/{s}.git", .{repo});
+    } else try allocator.dupe(u8, dep.url orelse return FetchError.MissingSourceField);
+    errdefer allocator.free(git_url);
+    if (!manifest.isSafeGitUrl(git_url)) return FetchError.MissingSourceField;
+    return git_url;
+}
+
+pub fn canHonorPinnedLock(
     allocator: Allocator,
     dep: *const manifest.DepSpec,
     git_url: []const u8,
@@ -890,7 +901,7 @@ fn canHonorPinnedLock(
     return semver.satisfies(allocator, locked_ver, ver_range) catch false;
 }
 
-fn canHonorPinnedHfLock(
+pub fn canHonorPinnedHfLock(
     allocator: Allocator,
     dep: *const manifest.DepSpec,
     repo: []const u8,
@@ -1137,6 +1148,103 @@ pub fn requireContentPin(dep: *const manifest.DepSpec) FetchError!void {
     }
 }
 
+pub fn isBoundedVersionRange(allocator: Allocator, expr: []const u8) bool {
+    var r = semver.Range.parse(allocator, expr) catch return false;
+    defer r.deinit(allocator);
+    if (r.sets.items.len == 0) return false;
+    for (r.sets.items) |set| {
+        var has_upper = false;
+        for (set.comps.items) |c| switch (c.op) {
+            .lt, .lte, .eq => has_upper = true,
+            else => {},
+        };
+        if (!has_upper) return false;
+    }
+    return true;
+}
+
+/// Single-owner release input rule (Option 1), built directly on `requireContentPin`.
+/// Differs from `requireContentPin` in three ways only:
+/// 1. `.path` is refused.
+/// 2. On `.github`/`.git`, a bounded `semver.Range` in `version` is accepted (unless `rev` is also set).
+/// 3. A ref filled in by default (`ref_from_default`, e.g. `backend:metal`) is refused.
+/// Never inspects `url` or `repo` text.
+pub fn releaseInputError(allocator: Allocator, dep: *const manifest.DepSpec) ?[]const u8 {
+    if (dep.source == .path) return "local path dependency is not allowed in a released manifest";
+    if (dep.version != null and dep.rev != null) return "dependency cannot set both version and rev";
+    if (dep.source == .github or dep.source == .git) {
+        if (dep.sha256) |s| {
+            if (!manifest.validContentPin(s)) return "dependency has invalid sha256 pin";
+        }
+        if (dep.version) |v| {
+            return if (isBoundedVersionRange(allocator, v)) null else "dependency version range must have an upper bound";
+        }
+        if (dep.ref_from_default) return "dependency uses a default ref filled in by qpk; specify an explicit bounded version or full commit SHA";
+    }
+    requireContentPin(dep) catch |err| switch (err) {
+        FetchError.HashMismatch => return "dependency has missing or invalid sha256 digest",
+        else => return "dependency must pin a full commit SHA or bounded SemVer version",
+    };
+    return null;
+}
+
+/// Validates a package-local lockfile during `qpk publish`:
+/// 1. Every lock entry passes `manifest.validateLockedPin`.
+/// 2. Every lock entry with a manifest dependency of the same name passes
+///    `canHonorPinnedLock` / `canHonorPinnedHfLock` / exact URL match.
+/// 3. Every manifest dependency without an `endpoints:` list has a lock entry.
+pub fn validatePublishLock(
+    allocator: Allocator,
+    m: *const manifest.Manifest,
+    lf: *const manifest.Lockfile,
+) FetchError!void {
+    for (lf.entries.items) |*entry| {
+        _ = manifest.validateLockedPin(entry) catch return FetchError.UnpinnedDependency;
+    }
+    for (lf.entries.items) |*entry| {
+        const dep: *const manifest.DepSpec = blk_d: {
+            for (m.deps.items) |*d| {
+                if (std.mem.eql(u8, d.name, entry.name)) break :blk_d d;
+            }
+            continue;
+        };
+        if (entry.kind != dep.kind) {
+            std.debug.print("qpk publish: lock entry '{s}' kind does not match manifest dependency\n", .{entry.name});
+            return FetchError.UnpinnedDependency;
+        }
+        switch (dep.source) {
+            .github, .git => {
+                const git_url = try depCloneUrlAlloc(allocator, dep);
+                defer allocator.free(git_url);
+                if (!canHonorPinnedLock(allocator, dep, git_url, entry)) {
+                    std.debug.print("qpk publish: lock entry '{s}' does not match manifest dependency\n", .{entry.name});
+                    return FetchError.UnpinnedDependency;
+                }
+            },
+            .hf => {
+                const repo = dep.repo orelse return FetchError.MissingSourceField;
+                if (!canHonorPinnedHfLock(allocator, dep, repo, entry)) {
+                    std.debug.print("qpk publish: lock entry '{s}' does not match manifest Hugging Face dependency\n", .{entry.name});
+                    return FetchError.UnpinnedDependency;
+                }
+            },
+            .url => {
+                if (entry.source != .url) return FetchError.UnpinnedDependency;
+                const want_url = dep.url orelse return FetchError.MissingSourceField;
+                if (!std.mem.eql(u8, entry.resolved, want_url)) return FetchError.UnpinnedDependency;
+            },
+            .path => return FetchError.UnpinnedDependency,
+        }
+    }
+    for (m.deps.items) |*dep| {
+        if (dep.endpoints.items.len > 0) continue;
+        if (lf.findEntry(dep.name) == null) {
+            std.debug.print("qpk publish: lockfile is missing entry for required dependency '{s}'\n", .{dep.name});
+            return FetchError.UnpinnedDependency;
+        }
+    }
+}
+
 fn validateOptionalSha256Pin(dep: *const manifest.DepSpec) FetchError!void {
     if (dep.source == .url) return requireContentPin(dep);
     if (dep.sha256) |s| {
@@ -1232,7 +1340,7 @@ pub fn installDepWithOptions(
                 const src_z = try allocator.dupeSentinel(u8, src_p, 0);
                 defer allocator.free(src_z);
                 const kind = lstatFileTypeZ(src_z.ptr) orelse {
-                    std.debug.print("qpk: local dependency '{s}' not found or inaccessible at '{s}'\n", .{dep.name, src_p});
+                    std.debug.print("qpk: local dependency '{s}' not found or inaccessible at '{s}'\n", .{ dep.name, src_p });
                     return FetchError.MissingSourceField;
                 };
                 const source_real = try realpathAlloc(allocator, src_p);
@@ -1285,13 +1393,8 @@ pub fn installDepWithOptions(
             }
         },
         .github, .git => {
-            const git_url = if (dep.source == .github) blk_g: {
-                const repo = dep.repo orelse return FetchError.MissingSourceField;
-                if (!manifest.isSafeRelPath(repo)) return FetchError.MissingSourceField;
-                break :blk_g try std.fmt.allocPrint(allocator, "https://github.com/{s}.git", .{repo});
-            } else try allocator.dupe(u8, dep.url orelse return FetchError.MissingSourceField);
+            const git_url = try depCloneUrlAlloc(allocator, dep);
             defer allocator.free(git_url);
-            if (!manifest.isSafeGitUrl(git_url)) return FetchError.MissingSourceField;
 
             var target_ref_owned: ?[]u8 = null;
             defer if (target_ref_owned) |tr| allocator.free(tr);
