@@ -1,6 +1,7 @@
 //! Composable model operations. All views borrow their backing storage.
 //! Keep the context, inputs and exclusive scratch arena alive through completion.
 const std = @import("std");
+const op_contract = @import("op_contract");
 const qs = @import("root.zig");
 const ops = qs.ops;
 const fused = qs.ext.llm;
@@ -111,7 +112,7 @@ fn preflightOne(backend: qs.BackendKind, order: qs.MathOrder, r: Requirement) ?P
         for (r.max_shape.slice()) |d| {
             if (d <= 0) return fail(r, backend, .shape_exceeds_limit, "shape dimensions must be positive");
             elems = std.math.mul(u64, elems, @intCast(d)) catch return fail(r, backend, .shape_exceeds_limit, "shape element count overflows");
-            if (elems > std.math.maxInt(u32)) return fail(r, backend, .shape_exceeds_limit, "shape element count exceeds the 32-bit kernel index limit");
+            if (elems > op_contract.index_limit) return fail(r, backend, .shape_exceeds_limit, "shape element count exceeds the 32-bit kernel index limit");
         }
     }
     return null;

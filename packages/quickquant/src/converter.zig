@@ -462,7 +462,7 @@ pub fn convertSafetensorsBytes(
             rep.tensors_converted += 1;
             rep.dst_bytes +|= packed_buf.len;
         } else {
-            const dt_s = dt.toDTypeTag().name();
+            const dt_s = qs.types.dtypeToTag(dt).name();
             try sw.addTensor(m.name, dt_s, shape_u[0..m.ndim], raw);
             rep.tensors_copied += 1;
             rep.dst_bytes +|= raw.len;

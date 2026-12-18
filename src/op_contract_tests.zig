@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Headless contract tests for `op_contract` and contracted GPU operations using a
+//! counting mock backend that records every compiled and bound pipeline name.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const op_contract = @import("op_contract");
+
+const testing = std.testing;
+const Error = qs.Error;
+const Tensor = qs.Tensor;
+const DType = qs.DType;
+const hal = qs.backend;
+
+/// Counting mock HAL backend that records kernel compilations, bound pipeline names,
+/// and dispatch counts across all backends without touching GPU hardware.
+const CountingMock = struct {
+    const MAX_KERNELS = 64;
+    const MAX_BOUND = 64;
+    const KERNEL_TAG_BASE: usize = 0x100000;
+
+    var compile_calls: usize = 0;
+    var set_kernel_calls: usize = 0;
+    var dispatch_calls: usize = 0;
+
+    var kernel_names: [MAX_KERNELS][]const u8 = @splat("");
+    var kernel_count: usize = 0;
+
+    var bound_names: [MAX_BOUND][]const u8 = @splat("");
+    var bound_count: usize = 0;
+
+    fn resetAll() void {
+        compile_calls = 0;
+        set_kernel_calls = 0;
+        dispatch_calls = 0;
+        kernel_count = 0;
+        bound_count = 0;
+    }
+
+    fn resetCounts() void {
+        compile_calls = 0;
+        set_kernel_calls = 0;
+        dispatch_calls = 0;
+        bound_count = 0;
+    }
+
+    fn boundPipelines() []const []const u8 {
+        return bound_names[0..bound_count];
+    }
+
+    fn deviceInitDefault(_: *hal.DeviceInfo) Error!*anyopaque {
+        return @ptrFromInt(0x1000);
+    }
+    fn deviceRelease(_: *anyopaque) void {}
+    fn streamCreate(_: *anyopaque) Error!*anyopaque {
+        return @ptrFromInt(0x2000);
+    }
+    fn streamRelease(_: *anyopaque) void {}
+    fn bufferAlloc(_: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
+        return .{ .raw = @ptrFromInt(0x3000), .host_ptr = null, .len = len, .domain = domain };
+    }
+    fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) Error!*anyopaque {
+        return @ptrFromInt(0x3100);
+    }
+    fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+        return buf;
+    }
+    fn bufferRelease(_: *anyopaque) void {}
+    fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {}
+    fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {}
+
+    fn kernelCompile(
+        _: *anyopaque,
+        _: hal.KernelLanguage,
+        _: []const u8,
+        fn_name_z: [:0]const u8,
+        _: qs.types.MathMode,
+    ) Error!hal.CompiledKernel {
+        compile_calls += 1;
+        if (kernel_count >= MAX_KERNELS) return Error.OutOfMemory;
+        const idx = kernel_count;
+        kernel_names[idx] = fn_name_z;
+        kernel_count += 1;
+        return .{
+            .raw = @ptrFromInt(KERNEL_TAG_BASE + idx),
+            .max_threads_per_block = 1024,
+            .warp_size = 32,
+        };
+    }
+
+    fn kernelRelease(_: *anyopaque) void {}
+    fn eventCreate(_: *anyopaque) Error!*anyopaque {
+        return @ptrFromInt(0x4000);
+    }
+    fn eventRelease(_: *anyopaque) void {}
+    fn eventValue(_: *anyopaque) u64 {
+        return 0;
+    }
+    fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+    fn cmdBegin(_: *anyopaque, _: bool) Error!*anyopaque {
+        return @ptrFromInt(0x5000);
+    }
+    fn cmdWaitEvent(_: *anyopaque, _: *anyopaque, _: u64) Error!void {}
+    fn cmdSignalEvent(_: *anyopaque, _: *anyopaque, _: u64) Error!void {}
+    fn cmdBeginCompute(_: *anyopaque) Error!*anyopaque {
+        return @ptrFromInt(0x6000);
+    }
+
+    fn encSetKernel(_: *anyopaque, kernel: *anyopaque) void {
+        set_kernel_calls += 1;
+        const addr = @intFromPtr(kernel);
+        if (addr >= KERNEL_TAG_BASE) {
+            const idx = addr - KERNEL_TAG_BASE;
+            if (idx < kernel_count and bound_count < MAX_BOUND) {
+                bound_names[bound_count] = kernel_names[idx];
+                bound_count += 1;
+            }
+        }
+    }
+
+    fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+    fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+    fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+    fn encBarrier(_: *anyopaque) void {}
+    fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+        dispatch_calls += 1;
+    }
+    fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+        dispatch_calls += 1;
+    }
+    fn encEnd(_: *anyopaque) void {}
+    fn cmdCommitAsync(_: *anyopaque) Error!void {}
+    fn cmdWait(_: *anyopaque) Error!hal.Timing {
+        return .{};
+    }
+    fn cmdCommitAndWait(_: *anyopaque) Error!hal.Timing {
+        return .{};
+    }
+    fn cmdRelease(_: *anyopaque) void {}
+    fn lastError() []const u8 {
+        return "";
+    }
+
+    fn makeVTable(kind: hal.BackendKind) hal.VTable {
+        return .{
+            .kind = kind,
+            .deviceInitDefault = deviceInitDefault,
+            .deviceRelease = deviceRelease,
+            .streamCreate = streamCreate,
+            .streamRelease = streamRelease,
+            .bufferAlloc = bufferAlloc,
+            .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
+            .bufferRetain = bufferRetain,
+            .bufferRelease = bufferRelease,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernelCompile,
+            .kernelRelease = kernelRelease,
+            .eventCreate = eventCreate,
+            .eventRelease = eventRelease,
+            .eventValue = eventValue,
+            .eventSignalCpu = eventSignalCpu,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdWaitEvent,
+            .cmdSignalEvent = cmdSignalEvent,
+            .cmdBeginCompute = cmdBeginCompute,
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetSharedMem,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = encEnd,
+            .cmdCommitAsync = cmdCommitAsync,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdCommitAndWait,
+            .cmdRelease = cmdRelease,
+            .lastError = lastError,
+        };
+    }
+};
+
+fn makeBufTensor(buf_addr: usize, offset: usize, dims: []const i32, dtype: DType) Tensor {
+    return Tensor.initContiguous(@ptrFromInt(buf_addr), offset, null, dims, dtype) catch unreachable;
+}
+
+fn makeStridedTensor(buf_addr: usize, offset: usize, dims: []const i32, strides: []const i64, dtype: DType) Tensor {
+    var t = makeBufTensor(buf_addr, offset, dims, dtype);
+    for (strides, 0..) |s, i| t.strides[i] = s;
+    return t;
+}
+
+test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden aliases with zero dispatches" {
+    CountingMock.resetAll();
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    const x = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16);
+    const residual = makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16);
+    const weight = makeBufTensor(0x30000, 0, &.{8}, .bfloat16);
+    const x_out = makeBufTensor(0x40000, 0, &.{ 2, 8 }, .bfloat16);
+    const normed = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
+
+    // A5: strided weight (stride 2) must be refused before any dispatch.
+    {
+        CountingMock.resetCounts();
+        const w_strided = makeStridedTensor(0x30000, 0, &.{8}, &.{2}, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, w_strided, x_out, normed, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Deliberate alias narrowing: x_out == residual, normed == x, normed == x_out, partial overlap with x all refused.
+    {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, residual, normed, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+    {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, x, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+    {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, x_out, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+    {
+        CountingMock.resetCounts();
+        const x_out_partial = makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out_partial, normed, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Valid in-place x_out == x and disjoint slices of one backing buffer succeed.
+    {
+        CountingMock.resetCounts();
+        try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x, normed, 1e-5);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+    {
+        CountingMock.resetCounts();
+        const a0 = makeBufTensor(0x90000, 0, &.{ 2, 8 }, .bfloat16); // [0, 32)
+        const a1 = makeBufTensor(0x90000, 32, &.{ 2, 8 }, .bfloat16); // [32, 64)
+        const a2 = makeBufTensor(0x90000, 64, &.{8}, .bfloat16); // [64, 80)
+        const a3 = makeBufTensor(0x90000, 80, &.{ 2, 8 }, .bfloat16); // [80, 112)
+        const a4 = makeBufTensor(0x90000, 112, &.{ 2, 8 }, .bfloat16); // [112, 144)
+        try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, a0, a1, a2, a3, a4, 1e-5);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+}
+
+test "op_contract E01 (A8 & single-clause table): every violated clause fails with typed error and zero dispatches" {
+    CountingMock.resetAll();
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    const x = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16);
+    const residual = makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16);
+    const weight = makeBufTensor(0x30000, 0, &.{8}, .bfloat16);
+    const x_out = makeBufTensor(0x40000, 0, &.{ 2, 8 }, .bfloat16);
+    const normed = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
+
+    // A8: weight extent `at_least` — 1 element short refused, larger accepted.
+    {
+        CountingMock.resetCounts();
+        const w_short = makeBufTensor(0x30000, 0, &.{7}, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, w_short, x_out, normed, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+    {
+        CountingMock.resetCounts();
+        const w_larger = makeBufTensor(0x30000, 0, &.{12}, .bfloat16);
+        try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, w_larger, x_out, normed, 1e-5);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+
+    // Wrong dtype on each argument -> InvalidDType, 0 dispatches.
+    const x_f32 = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float32);
+    const res_f32 = makeBufTensor(0x20000, 0, &.{ 2, 8 }, .float32);
+    const w_f32 = makeBufTensor(0x30000, 0, &.{8}, .float32);
+    const xo_f32 = makeBufTensor(0x40000, 0, &.{ 2, 8 }, .float32);
+    const n_f32 = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .float32);
+    const dtype_cases = .{
+        .{ x_f32, residual, @as(?Tensor, weight), x_out, normed },
+        .{ x, res_f32, @as(?Tensor, weight), x_out, normed },
+        .{ x, residual, @as(?Tensor, w_f32), x_out, normed },
+        .{ x, residual, @as(?Tensor, weight), xo_f32, normed },
+        .{ x, residual, @as(?Tensor, weight), x_out, n_f32 },
+    };
+    inline for (dtype_cases) |c| {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidDType, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, c[0], c[1], c[2], c[3], c[4], 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Rank 0 on x, H == 0, strided on each tensor, mismatched counts on exact args -> InvalidShape, 0 dispatches.
+    const shape_cases = .{
+        .{ makeBufTensor(0x10000, 0, &.{}, .bfloat16), residual, @as(?Tensor, weight), x_out, normed },
+        .{ makeBufTensor(0x10000, 0, &.{ 2, 0 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 0 }, .bfloat16), @as(?Tensor, null), makeBufTensor(0x40000, 0, &.{ 2, 0 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 2, 0 }, .bfloat16) },
+        .{ makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), residual, @as(?Tensor, weight), x_out, normed },
+        .{ x, makeStridedTensor(0x20000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), @as(?Tensor, weight), x_out, normed },
+        .{ x, residual, @as(?Tensor, weight), makeStridedTensor(0x40000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), normed },
+        .{ x, residual, @as(?Tensor, weight), x_out, makeStridedTensor(0x50000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16) },
+        .{ x, makeBufTensor(0x20000, 0, &.{ 2, 7 }, .bfloat16), @as(?Tensor, weight), x_out, normed },
+        .{ x, residual, @as(?Tensor, weight), makeBufTensor(0x40000, 0, &.{ 2, 9 }, .bfloat16), normed },
+        .{ x, residual, @as(?Tensor, weight), x_out, makeBufTensor(0x50000, 0, &.{ 2, 7 }, .bfloat16) },
+    };
+    inline for (shape_cases) |c| {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, c[0], c[1], c[2], c[3], c[4], 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // M == 0 (empty batch, H > 0) returns OK with 0 dispatches.
+    {
+        CountingMock.resetCounts();
+        const z0 = makeBufTensor(0x10000, 0, &.{ 0, 8 }, .bfloat16);
+        const z1 = makeBufTensor(0x20000, 0, &.{ 0, 8 }, .bfloat16);
+        const z3 = makeBufTensor(0x40000, 0, &.{ 0, 8 }, .bfloat16);
+        const z4 = makeBufTensor(0x50000, 0, &.{ 0, 8 }, .bfloat16);
+        try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, z0, z1, weight, z3, z4, 1e-5);
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Unsupported backends return UnsupportedOperation with 0 compiles and 0 dispatches.
+    for ([_]hal.BackendKind{ .cuda, .hip, .rdna4_hsa }) |bk| {
+        CountingMock.resetCounts();
+        const bvt = CountingMock.makeVTable(bk);
+        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{} };
+        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.rmsNormResidual(bdev, &cache, &enc, x, residual, weight, x_out, normed, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+}
+
+test "op_contract E01 route-to-kernel table: every route binds only a kernel listed for that route" {
+    CountingMock.resetAll();
+    const x = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16);
+    const residual = makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16);
+    const weight = makeBufTensor(0x30000, 0, &.{8}, .bfloat16);
+    const x_out = makeBufTensor(0x40000, 0, &.{ 2, 8 }, .bfloat16);
+    const normed = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
+
+    for (std.enums.values(qs.ext.llm.RmsNormResidualRoute)) |route| {
+        const bk: hal.BackendKind = switch (route) {
+            .metal => .metal,
+        };
+        const vt = CountingMock.makeVTable(bk);
+        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+        const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+        var cache = qs.PipelineCache.init(testing.allocator);
+        defer cache.deinit();
+
+        var cb = try qs.CommandBuffer.begin(stream, true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+
+        CountingMock.resetCounts();
+        try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, normed, 1e-5);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+        const bound = CountingMock.boundPipelines();
+        try testing.expectEqual(@as(usize, 1), bound.len);
+        const allowed = qs.ext.llm.rms_norm_residual_route_kernels.get(route);
+        var matched = false;
+        for (allowed) |kname| {
+            if (std.mem.eql(u8, bound[0], kname)) {
+                matched = true;
+                break;
+            }
+        }
+        try testing.expect(matched);
+    }
+}
+
+test "op_contract: Tensor.facts() and llm.preflightOne index_limit integration" {
+    const t_buf = makeBufTensor(0x12340, 64, &.{ 2, 4 }, .bfloat16);
+    const f_buf = t_buf.facts();
+    try testing.expectEqual(DType.bfloat16, f_buf.dtype);
+    try testing.expectEqual(@as(u8, 2), f_buf.ndim);
+    try testing.expectEqual(@as(usize, 0x12340), f_buf.buffer_id);
+    try testing.expectEqual(@as(usize, 64), f_buf.byte_offset);
+    try testing.expectEqual(@as(i32, 2), f_buf.shape[0]);
+    try testing.expectEqual(@as(i32, 4), f_buf.shape[1]);
+    try testing.expectEqual(@as(i64, 4), f_buf.strides[0]);
+    try testing.expectEqual(@as(i64, 1), f_buf.strides[1]);
+
+    var inline_data = [_]u16{ 0, 1, 2, 3 };
+    const t_inline = try Tensor.initInline(&inline_data, &.{4}, .bfloat16);
+    const f_inline = t_inline.facts();
+    try testing.expectEqual(@intFromPtr(&inline_data), f_inline.buffer_id);
+    try testing.expectEqual(@as(usize, 0), f_inline.byte_offset);
+
+    const t_none = try Tensor.initContiguous(null, 0, null, &.{4}, .float32);
+    try testing.expectEqual(@as(usize, 0), t_none.facts().buffer_id);
+
+    // preflightOne uses op_contract.index_limit (2^32 - 1 accepted; 2^32 refused).
+    const ok_req: qs.llm.Requirement = .{
+        .layer = 0,
+        .op = .rms_norm,
+        .dtype = .bfloat16,
+        .max_shape = try qs.llm.Shape.from(&.{ 65535, 65535 }),
+    };
+    try testing.expectEqual(@as(?qs.llm.PreflightError, null), qs.llm.preflight(.metal, .fast_lossless, &.{ok_req}));
+
+    const over_req: qs.llm.Requirement = .{
+        .layer = 0,
+        .op = .rms_norm,
+        .dtype = .bfloat16,
+        .max_shape = try qs.llm.Shape.from(&.{ 65536, 65536 }),
+    };
+    const err = qs.llm.preflight(.metal, .fast_lossless, &.{over_req}) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(qs.llm.PreflightReason.shape_exceeds_limit, err.reason);
+}

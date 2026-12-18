@@ -175,6 +175,22 @@ pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.Reso
     }
 }
 
+const CoreSharedModules = struct {
+    fsopen: *std.Build.Module,
+    quickformats: *std.Build.Module,
+    cabi_error: *std.Build.Module,
+    op_contract: *std.Build.Module,
+};
+
+/// Single helper attaching the shared leaf imports to a core `quicksilver` module so
+/// `createModule` (downstream consumers) and `addModule("quicksilver")` (root build) never drift.
+pub fn attachCoreSharedModules(mod: *std.Build.Module, shared: CoreSharedModules) void {
+    mod.addImport("fsopen", shared.fsopen);
+    mod.addImport("quickformats", shared.quickformats);
+    mod.addImport("cabi_error", shared.cabi_error);
+    mod.addImport("op_contract", shared.op_contract);
+}
+
 pub fn createModule(
     b: *std.Build,
     dep: *std.Build.Dependency,
@@ -199,16 +215,22 @@ pub fn createModule(
         .target = target,
         .optimize = optimize,
     });
+    const op_contract_mod = b.createModule(.{
+        .root_source_file = dep.path("src/op_contract/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const mod = b.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "quickformats", .module = qf_mod },
-            .{ .name = "cabi_error", .module = cabi_error_mod },
-        },
+    });
+    attachCoreSharedModules(mod, .{
+        .fsopen = fsopen_mod,
+        .quickformats = qf_mod,
+        .cabi_error = cabi_error_mod,
+        .op_contract = op_contract_mod,
     });
     mod.addIncludePath(dep.path("src/c"));
     attachMetalHeader(b, mod, dep.path("src/c/qs_metal.h"), target, optimize);
@@ -255,6 +277,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // Pure-Zig (std-only, zero libc) shared op argument contract & dtype vocabulary module.
+    const op_contract_mod = b.addModule("op_contract", .{
+        .root_source_file = b.path("src/op_contract/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Leaf format library: `quickformats` (depends only on `fsopen`).
     const qf_mod = b.addModule("quickformats", .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
@@ -269,11 +298,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "quickformats", .module = qf_mod },
-            .{ .name = "cabi_error", .module = cabi_error_mod },
-        },
+    });
+    attachCoreSharedModules(qs_mod, .{
+        .fsopen = fsopen_mod,
+        .quickformats = qf_mod,
+        .cabi_error = cabi_error_mod,
+        .op_contract = op_contract_mod,
     });
     attachMetalHeader(b, qs_mod, b.path("src/c/qs_metal.h"), target, optimize);
     attachMetal(b, qs_mod, target);
@@ -384,11 +414,43 @@ pub fn build(b: *std.Build) void {
     const run_lifecycle_handle = b.addRunArtifact(lifecycle_handle_tests);
     test_step.dependOn(&run_lifecycle_handle.step);
 
+    const op_contract_unit_tests = b.addTest(.{
+        .name = "op-contract-unit-test",
+        .filters = filters,
+        .root_module = op_contract_mod,
+    });
+    const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
+    test_step.dependOn(&run_op_contract_unit.step);
+
+    const op_contract_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/op_contract_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "op_contract", .module = op_contract_mod },
+        },
+    });
+    const op_contract_tests = b.addTest(.{
+        .name = "op-contract-test",
+        .filters = filters,
+        .root_module = op_contract_test_mod,
+    });
+    const run_op_contract = b.addRunArtifact(op_contract_tests);
+    test_step.dependOn(&run_op_contract.step);
+
+    const op_contract_step = b.step("op-contract-test", "Run op_contract unit tests and counting-mock op contract table tests");
+    op_contract_step.dependOn(&run_op_contract_unit.step);
+    op_contract_step.dependOn(&run_op_contract.step);
+
     const zc_step = addZigCheck(b, test_step, optimize);
 
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
     qs_test_step.dependOn(&run_cpu.step);
     qs_test_step.dependOn(&run_lifecycle_handle.step);
+    qs_test_step.dependOn(&run_op_contract_unit.step);
+    qs_test_step.dependOn(&run_op_contract.step);
     qs_test_step.dependOn(zc_step);
 
     const registry_test_mod = b.createModule(.{
@@ -420,6 +482,12 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
     });
+    const op_contract_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("src/op_contract/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
     const qf_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
         .target = target,
@@ -434,11 +502,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_tsan_mod },
-            .{ .name = "quickformats", .module = qf_tsan_mod },
-            .{ .name = "cabi_error", .module = cabi_error_tsan_mod },
-        },
+    });
+    attachCoreSharedModules(qs_tsan_mod, .{
+        .fsopen = fsopen_tsan_mod,
+        .quickformats = qf_tsan_mod,
+        .cabi_error = cabi_error_tsan_mod,
+        .op_contract = op_contract_tsan_mod,
     });
     attachMetalHeader(b, qs_tsan_mod, b.path("src/c/qs_metal.h"), target, optimize);
     attachMetal(b, qs_tsan_mod, target);
@@ -859,6 +928,28 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    const fsopen_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/fsopen/src/fsopen.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const qf_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickformats/src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "fsopen", .module = fsopen_host_mod }},
+    });
+    const cabi_error_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/cabi_error.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const op_contract_host_mod = b.createModule(.{
+        .root_source_file = b.path("src/op_contract/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
     const qs_host_types_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = b.graph.host,
@@ -867,10 +958,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qs_metal_c", .module = qs_host_metal_c.createModule() },
         },
     });
-    const qf_host_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickformats/src/root.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
+    attachCoreSharedModules(qs_host_types_mod, .{
+        .fsopen = fsopen_host_mod,
+        .quickformats = qf_host_mod,
+        .cabi_error = cabi_error_host_mod,
+        .op_contract = op_contract_host_mod,
     });
     const kg_fusion_gen = b.addExecutable(.{
         .name = "qs-fusion-gen",
@@ -937,6 +1029,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_neg.addFileArg(b.path("src/root.zig"));
     run_kg_fusion_neg.addFileArg(qs_host_metal_c.getOutput());
     run_kg_fusion_neg.addFileArg(b.path("packages/quickformats/src/root.zig"));
+    run_kg_fusion_neg.addFileArg(b.path("src/op_contract/root.zig"));
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
     run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));

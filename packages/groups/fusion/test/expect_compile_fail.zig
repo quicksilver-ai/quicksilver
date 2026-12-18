@@ -132,9 +132,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 12) {
+    if (args.len != 13) {
         std.debug.print(
-            "usage: qs-fusion-neg-check <zig_exe> <bad_zig> <fusion_root> <qs_root> <qs_metal_c> <qf_root> <common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
+            "usage: qs-fusion-neg-check <zig_exe> <bad_zig> <fusion_root> <qs_root> <qs_metal_c> <qf_root> <op_contract_root> <common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
             .{},
         );
         std.process.exit(2);
@@ -146,11 +146,12 @@ pub fn main(init: std.process.Init) !void {
     const qs_root = args[4];
     const qs_metal_c = args[5];
     const qf_root = args[6];
-    const common_inc = args[7];
-    const gen_dir = args[8];
-    const neg_cpp = args[9];
-    const neg_matrix_cpp = args[10];
-    const stamp_out = args[11];
+    const op_contract_root = args[7];
+    const common_inc = args[8];
+    const gen_dir = args[9];
+    const neg_cpp = args[10];
+    const neg_matrix_cpp = args[11];
+    const stamp_out = args[12];
 
     const work_dir = try std.fmt.allocPrint(allocator, "{s}.work", .{stamp_out});
     defer allocator.free(work_dir);
@@ -172,6 +173,8 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(m_metal_c);
     const m_qf = try std.fmt.allocPrint(allocator, "-Mquickformats={s}", .{qf_root});
     defer allocator.free(m_qf);
+    const m_oc = try std.fmt.allocPrint(allocator, "-Mop_contract={s}", .{op_contract_root});
+    defer allocator.free(m_oc);
 
     // 1. Negative Zig comptime graph check.
     try runExpectFail(
@@ -192,9 +195,12 @@ pub fn main(init: std.process.Init) !void {
             m_fusion,
             "--dep",
             "qs_metal_c",
+            "--dep",
+            "op_contract",
             m_qs,
             m_metal_c,
             m_qf,
+            m_oc,
         },
         &.{ "parent=", "child=", "slot=", "rule=", "reason=" },
     );
