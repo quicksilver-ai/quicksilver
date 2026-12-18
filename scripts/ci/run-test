@@ -1,11 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# Single owner for running shell test scripts (#538).
-# Exports QS_TEST_SCRIPT (canonical real path) and a fresh 128-bit QS_TEST_NONCE,
-# runs the script under bash, and passes ONLY when the script exits 0 AND its
-# exact final stdout line is `QS-TEST-DONE <nonce>` terminated by LF.
-# Marker format (`QS-TEST-DONE <32-hex-nonce>\n`) and nonce regex must stay in
-# step with scripts/ci/test-lib.sh.
+# Single owner for running shell test scripts (#538, silent-test-pass rev 3.1).
+# Runs the script body via eval inside one fresh /bin/bash shell with an
+# unexported guard variable (qs_run_test_shell=1, checked by scripts/ci/test-lib.sh)
+# and writes a per-run done file only after eval returns with status 0.
 set -euo pipefail
 
 if [ "$#" -lt 1 ] || [ -z "$1" ]; then
@@ -27,64 +25,57 @@ if [ ! -f "$script_real" ] || [ ! -r "$script_real" ]; then
   exit 1
 fi
 
-nonce="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n\r\t')"
-if [[ ! "$nonce" =~ ^[0-9a-f]{32}$ ]]; then
-  echo "run-test: failed to generate 32-hex nonce" >&2
+tmp_raw="$(mktemp -d "${TMPDIR:-/tmp}/qs-run-test.XXXXXX")"
+if [ -z "$tmp_raw" ] || [ ! -d "$tmp_raw" ]; then
+  echo "run-test: failed to create temp directory" >&2
   exit 1
 fi
+tmp_dir="$(cd "$tmp_raw" && pwd -P)"
+done_file="$tmp_dir/done"
+child_pid=""
 
-tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/qs-run-test.XXXXXX")"
 cleanup() {
-  rm -rf "$tmp_dir"
+  if [ -n "${tmp_dir:-}" ] && [ -d "$tmp_dir" ]; then
+    rm -rf "$tmp_dir"
+  fi
 }
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
-trap 'cleanup; exit 129' HUP
 
-stdout_file="$tmp_dir/stdout"
-expected_file="$tmp_dir/expected"
-tail_file="$tmp_dir/tail"
+forward_signal() {
+  local sig_rc="$1"
+  if [ -n "$child_pid" ]; then
+    pkill -TERM -P "$child_pid" 2>/dev/null || true
+    kill -TERM "$child_pid" 2>/dev/null || true
+    wait "$child_pid" 2>/dev/null || true
+  fi
+  cleanup
+  exit "$sig_rc"
+}
+
+trap cleanup EXIT
+trap 'forward_signal 130' INT
+trap 'forward_signal 143' TERM
+trap 'forward_signal 129' HUP
+
+unset qs_run_test_shell
+
+runner_cmd='set -euo pipefail; qs_run_test_shell=1; qs_body=$(cat -- "$0"); eval "$qs_body"
+[ "$?" -eq 0 ] || exit 1
+builtin printf "done\n" > '"$(printf %q "$done_file")"
 
 set +e
-QS_TEST_SCRIPT="$script_real" QS_TEST_NONCE="$nonce" /bin/bash -- "$script_real" "$@" | tee "$stdout_file"
-pipe_rc=("${PIPESTATUS[@]}")
+/bin/bash -c "$runner_cmd" "$script_real" "$@" <&0 &
+child_pid=$!
+wait "$child_pid"
+rc=$?
+child_pid=""
 set -e
-rc="${pipe_rc[0]}"
-tee_rc="${pipe_rc[1]:-0}"
-
-size="$(wc -c < "$stdout_file" | tr -d '[:space:]')"
-marker_ok=0
-if [ "$size" -eq 46 ]; then
-  printf 'QS-TEST-DONE %s\n' "$nonce" > "$expected_file"
-  if cmp -s "$stdout_file" "$expected_file"; then
-    marker_ok=1
-  fi
-elif [ "$size" -gt 46 ]; then
-  printf '\nQS-TEST-DONE %s\n' "$nonce" > "$expected_file"
-  tail -c 47 "$stdout_file" > "$tail_file"
-  if cmp -s "$tail_file" "$expected_file"; then
-    marker_ok=1
-  fi
-fi
 
 if [ "$rc" -ne 0 ]; then
-  if [ "$marker_ok" -eq 1 ]; then
-    echo "run-test: FAIL $script_arg (exit $rc despite QS-TEST-DONE marker)" >&2
-  else
-    last_line="$(tail -n 1 "$stdout_file" 2>/dev/null | tr -d '\0\r' || true)"
-    echo "run-test: FAIL $script_arg (exit $rc, last stdout line: ${last_line:-<empty>})" >&2
-  fi
+  echo "run-test: FAIL $script_arg (exit $rc)" >&2
   exit "$rc"
 fi
 
-if [ "$tee_rc" -ne 0 ]; then
-  echo "run-test: FAIL $script_arg (stdout capture failed with exit $tee_rc)" >&2
-  exit 1
-fi
-
-if [ "$marker_ok" -ne 1 ]; then
-  last_line="$(tail -n 1 "$stdout_file" 2>/dev/null | tr -d '\0\r' || true)"
-  echo "run-test: FAIL $script_arg (exited 0 without exact trailing 'QS-TEST-DONE <nonce>' line; last stdout line: ${last_line:-<empty>})" >&2
+if [ ! -f "$done_file" ]; then
+  echo "run-test: FAIL $script_arg (exited 0 without reaching end of script)" >&2
   exit 1
 fi
