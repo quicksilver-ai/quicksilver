@@ -5406,4 +5406,5 @@ test {
     std.testing.refAllDecls(store_mod);
     std.testing.refAllDecls(dep_manifest);
     std.testing.refAllDecls(store_tests);
+    std.testing.refAllDecls(@import("runtime.zig"));
 }

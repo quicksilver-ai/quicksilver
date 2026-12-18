@@ -126,7 +126,7 @@ pub fn runScriptWithOverrides(
     defer allocator.free(local_bin);
     const old_path = env.get("PATH") orelse "/usr/bin:/bin";
     const new_path = if (active_rt) |rt|
-        try std.fmt.allocPrint(allocator, "{s}:{s}/bin:{s}", .{ local_bin, rt, old_path })
+        try std.fmt.allocPrint(allocator, "{s}:{s}/{s}:{s}", .{ local_bin, rt, runtime_mod.BIN_SUBDIR, old_path })
     else
         try std.fmt.allocPrint(allocator, "{s}:{s}", .{ local_bin, old_path });
     defer allocator.free(new_path);

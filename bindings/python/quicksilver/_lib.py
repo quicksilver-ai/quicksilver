@@ -5,6 +5,8 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+import re
+import stat
 import sys
 from enum import IntEnum
 from pathlib import Path
@@ -141,22 +143,117 @@ def _lib_filenames() -> tuple[str, ...]:
     return ("libquicksilver.so",)
 
 
+# Protocol names owned by packages/quickpack/src/runtime.zig (`STATE_MARKER`, `formatRuntimeRecord`).
+_RUNTIME_STATE_MARKER = ".qpk-runtime"
+_RUNTIME_LIB_DIR_PREFIX = "lib_dir="
+_MAX_RUNTIME_MARKER_BYTES = 65536
+
+# Exact match of packages/quickpack/src/manifest.zig `isSafeName`:
+# non-empty, <= 128 ASCII chars in [A-Za-z0-9._-], no leading '-', not '.', and no '..'.
+_SAFE_NAME_RE = re.compile(r"\A(?!-)(?!\.\Z)(?!.*\.\.)[A-Za-z0-9._-]{1,128}\Z", re.ASCII)
+
+
+def _is_safe_name(name: str) -> bool:
+    return _SAFE_NAME_RE.match(name) is not None
+
+
+def _runtime_lib_dir(runtime_root: Path) -> Path | None:
+    """Read the runtime library subdirectory from ``<runtime_root>/.qpk-runtime``,
+    written by ``packages/quickpack/src/runtime.zig`` (the single layout owner)."""
+    marker = runtime_root / _RUNTIME_STATE_MARKER
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(marker, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_RUNTIME_MARKER_BYTES:
+            return None
+        chunks: list[bytes] = []
+        remaining = _MAX_RUNTIME_MARKER_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > _MAX_RUNTIME_MARKER_BYTES:
+            return None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    lib_dir: str | None = None
+    for line in text.split("\n"):
+        if line.startswith(_RUNTIME_LIB_DIR_PREFIX):
+            val = line[len(_RUNTIME_LIB_DIR_PREFIX):]
+            if lib_dir is not None or not _is_safe_name(val):
+                return None
+            lib_dir = val
+    if lib_dir is None:
+        return None
+    return runtime_root / lib_dir
+
+
+def _home_runtime_root() -> Path | None:
+    qpk_home = os.environ.get("QUICKPACK_HOME")
+    if qpk_home:
+        return Path(qpk_home) / "current"
+    try:
+        return Path.home() / ".quickpack" / "current"
+    except RuntimeError:
+        return None
+
+
 def _candidate_paths() -> Iterable[Path]:
     names = _lib_filenames()
     cwd = Path.cwd()
     pkg_file = Path(__file__).resolve()
     # bindings/python/quicksilver/_lib.py -> repo root is parents[3] when in-tree
-    roots: list[Path] = [cwd]
-    if len(pkg_file.parents) >= 4:
-        repo_root = pkg_file.parents[3]
-        if repo_root not in roots:
-            roots.append(repo_root)
+    repo_root = pkg_file.parents[3] if len(pkg_file.parents) >= 4 else None
 
+    seen_dirs: set[Path] = set()
+
+    def _emit_dir(base: Path) -> Iterable[Path]:
+        if base in seen_dirs:
+            return
+        seen_dirs.add(base)
+        for name in names:
+            yield base / name
+
+    # 1. Explicit QUICKSILVER_HOME (exported by `qpk run`).
+    qs_home = os.environ.get("QUICKSILVER_HOME")
+    if qs_home:
+        lib_dir = _runtime_lib_dir(Path(qs_home))
+        if lib_dir is not None:
+            yield from _emit_dir(lib_dir)
+
+    # 2-5. Project-local and in-tree checkout paths:
+    #      cwd/.quickpack/runtime, cwd/zig-out/lib, repo/.quickpack/runtime, repo/zig-out/lib.
+    roots: list[Path] = [cwd]
+    if repo_root is not None and repo_root != cwd:
+        roots.append(repo_root)
     for root in roots:
-        for rel in (Path(".quickpack") / "runtime", Path("zig-out") / "lib"):
-            base = root / rel
-            for name in names:
-                yield base / name
+        rt_lib = _runtime_lib_dir(root / ".quickpack" / "runtime")
+        if rt_lib is not None:
+            yield from _emit_dir(rt_lib)
+        yield from _emit_dir(root / "zig-out" / "lib")
+
+    # 6. Global/home active qpk runtime (`$QUICKPACK_HOME/current` or `~/.quickpack/current`) LAST,
+    #    so an in-tree `zig-out/lib` build is never shadowed by an older global runtime.
+    home_rt = _home_runtime_root()
+    if home_rt is not None:
+        home_lib = _runtime_lib_dir(home_rt)
+        if home_lib is not None:
+            yield from _emit_dir(home_lib)
 
 
 def _bind_signatures(lib: ctypes.CDLL) -> None:

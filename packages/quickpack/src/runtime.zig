@@ -12,6 +12,13 @@ const manifest = @import("manifest.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Single owner of the installed Quicksilver runtime directory layout (`<version>/bin/`, `<version>/lib/`,
+/// and `<version>/.qpk-runtime`). Both the installer and downstream consumers (such as the Python binding
+/// reading `lib_dir=` from `.qpk-runtime`) derive the library directory from these constants.
+pub const BIN_SUBDIR = "bin";
+pub const LIB_SUBDIR = "lib";
+pub const STATE_MARKER = ".qpk-runtime";
+
 pub fn quickpackHome(allocator: Allocator) ![]u8 {
     if (std.c.getenv("QUICKPACK_HOME")) |h| {
         return allocator.dupe(u8, std.mem.span(h));
@@ -88,12 +95,12 @@ fn runtimeJournalConfig(versions: []const u8, installed: []const u8) activation.
     return .{
         .history_dir = versions,
         .live_dir = installed,
-        .marker_name = ".qpk-runtime",
+        .marker_name = STATE_MARKER,
         .external_target = null,
     };
 }
 
-fn formatRuntimeRecord(
+pub fn formatRuntimeRecord(
     a: Allocator,
     version: []const u8,
     commit_sha: []const u8,
@@ -101,10 +108,11 @@ fn formatRuntimeRecord(
     bin_sha: [64]u8,
     lib_sha: [64]u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(a, "v1\nversion={s}\ncommit={s}\nepoch={d}\nbin_sha256={s}\nlib_sha256={s}\n", .{
+    return std.fmt.allocPrint(a, "v1\nversion={s}\ncommit={s}\nepoch={d}\nlib_dir={s}\nbin_sha256={s}\nlib_sha256={s}\n", .{
         version,
         commit_sha,
         epoch,
+        LIB_SUBDIR,
         &bin_sha,
         &lib_sha,
     });
@@ -118,19 +126,25 @@ fn verifyRuntimePayload(ctx: *anyopaque, live_dir: []const u8, payload: []const 
     if (!std.mem.eql(u8, ver, "v1")) return error.InvalidSnapshot;
     var bin_sha: ?[]const u8 = null;
     var lib_sha: ?[]const u8 = null;
+    var lib_dir_seen: ?[]const u8 = null;
     while (it.next()) |line| {
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "bin_sha256=")) {
             bin_sha = line["bin_sha256=".len..];
         } else if (std.mem.startsWith(u8, line, "lib_sha256=")) {
             lib_sha = line["lib_sha256=".len..];
+        } else if (std.mem.startsWith(u8, line, "lib_dir=")) {
+            const val = line["lib_dir=".len..];
+            if (lib_dir_seen != null or !manifest.isSafeName(val)) return error.InvalidSnapshot;
+            lib_dir_seen = val;
         }
     }
+    const lib_dir = lib_dir_seen orelse LIB_SUBDIR;
     const exp_bin = bin_sha orelse return error.InvalidSnapshot;
     const exp_lib = lib_sha orelse return error.InvalidSnapshot;
-    const bin_path = try std.fmt.allocPrint(a, "{s}/bin/qpk", .{live_dir});
+    const bin_path = try std.fmt.allocPrint(a, "{s}/{s}/qpk", .{ live_dir, BIN_SUBDIR });
     defer a.free(bin_path);
-    const lib_path = try std.fmt.allocPrint(a, "{s}/lib", .{live_dir});
+    const lib_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ live_dir, lib_dir });
     defer a.free(lib_path);
     const got_bin = try fetcher.sha256File(a, bin_path);
     if (!std.mem.eql(u8, &got_bin, exp_bin)) return error.HashMismatch;
@@ -254,21 +268,21 @@ pub fn installVersion(
     const dest_cwd: std.process.Child.Cwd = .{ .path = dest };
     try runProc(io, &.{ "zig", "build", "lib", "-Doptimize=ReleaseFast", "-Dexport-mlx-abi=true" }, dest_cwd);
     try runProc(io, &.{ "zig", "build", "qpk", "-Doptimize=ReleaseFast" }, dest_cwd);
-    try runProc(io, &.{ "mkdir", "-p", "bin", "lib" }, dest_cwd);
-    try runProc(io, &.{ "cp", "-f", "--", "zig-out/bin/qpk", "bin/qpk" }, dest_cwd);
-    try runProc(io, &.{ "/bin/sh", "-c", "cp -f zig-out/lib/libquicksilver.* lib/" }, dest_cwd);
+    try runProc(io, &.{ "mkdir", "-p", BIN_SUBDIR, LIB_SUBDIR }, dest_cwd);
+    try runProc(io, &.{ "cp", "-f", "--", "zig-out/bin/qpk", BIN_SUBDIR ++ "/qpk" }, dest_cwd);
+    try runProc(io, &.{ "/bin/sh", "-c", "cp -f zig-out/lib/libquicksilver.* " ++ LIB_SUBDIR ++ "/" }, dest_cwd);
     try fetcher.checkpoint("crash:runtime-built");
     const current_epoch = try activation.readEpoch(allocator, io, versions);
     const next_epoch = current_epoch + 1;
-    const bin_path = try std.fmt.allocPrint(allocator, "{s}/bin/qpk", .{dest});
+    const bin_path = try std.fmt.allocPrint(allocator, "{s}/{s}/qpk", .{ dest, BIN_SUBDIR });
     defer allocator.free(bin_path);
-    const lib_path = try std.fmt.allocPrint(allocator, "{s}/lib", .{dest});
+    const lib_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest, LIB_SUBDIR });
     defer allocator.free(lib_path);
     const bin_sha = try fetcher.sha256File(allocator, bin_path);
     const lib_sha = try fetcher.sha256Path(allocator, lib_path);
     const state_record = try formatRuntimeRecord(allocator, version, actual_commit, next_epoch, bin_sha, lib_sha);
     defer allocator.free(state_record);
-    const state_marker = try std.fmt.allocPrint(allocator, "{s}/.qpk-runtime", .{dest});
+    const state_marker = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest, STATE_MARKER });
     defer allocator.free(state_marker);
     try activation.writeFileDurable(allocator, io, state_marker, state_record);
 
@@ -385,7 +399,7 @@ pub fn rollbackVersion(allocator: Allocator, io: std.Io, version: []const u8) !v
     const previous = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ versions, id }, 0);
     const digest = try fetcher.sha256Path(allocator, previous);
     if (!std.mem.eql(u8, &digest, record[split + 1 ..])) return error.HashMismatch;
-    const prev_state_path = try std.fmt.allocPrint(a, "{s}/.qpk-runtime", .{previous});
+    const prev_state_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ previous, STATE_MARKER });
     const prev_state = cwd.readFileAlloc(io, prev_state_path, a, .limited(4096)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -407,4 +421,29 @@ pub fn rollbackVersion(allocator: Allocator, io: std.Io, version: []const u8) !v
         try activation.writeEpochDurable(a, io, versions, current_epoch + 1);
     }
     try fetcher.checkpoint("crash:runtime-rolled-back");
+}
+
+test "runtime: state record emits LIB_SUBDIR from single layout owner (#502)" {
+    var alloc = std.testing.allocator;
+    const sha: [64]u8 = @splat('a');
+    const rec = try formatRuntimeRecord(alloc, "0.1.0", "1111111111111111111111111111111111111111", 1, sha, sha);
+    defer alloc.free(rec);
+    try std.testing.expectEqualStrings("lib", LIB_SUBDIR);
+    try std.testing.expectEqualStrings("bin", BIN_SUBDIR);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "\nlib_dir=" ++ LIB_SUBDIR ++ "\n") != null);
+
+    // Control byte, leading dash, and '..' in lib_dir= must be refused by manifest.isSafeName.
+    const dummy_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for ([_][]const u8{
+        "v1\nlib_dir=li\x01b\nbin_sha256=" ++ dummy_sha ++ "\nlib_sha256=" ++ dummy_sha ++ "\n",
+        "v1\nlib_dir=a\x0bb\nbin_sha256=" ++ dummy_sha ++ "\nlib_sha256=" ++ dummy_sha ++ "\n",
+        "v1\nlib_dir=lib\r\nbin_sha256=" ++ dummy_sha ++ "\nlib_sha256=" ++ dummy_sha ++ "\n",
+        "v1\nlib_dir=-lib\nbin_sha256=" ++ dummy_sha ++ "\nlib_sha256=" ++ dummy_sha ++ "\n",
+        "v1\nlib_dir=a..b\nbin_sha256=" ++ dummy_sha ++ "\nlib_sha256=" ++ dummy_sha ++ "\n",
+    }) |bad_payload| {
+        try std.testing.expectError(
+            error.InvalidSnapshot,
+            verifyRuntimePayload(@ptrCast(&alloc), "/nonexistent", bad_payload),
+        );
+    }
 }

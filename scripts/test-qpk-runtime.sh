@@ -2,20 +2,31 @@
 # Use real Git, a disposable home and a fixture compiler. No network or external builds.
 set -euo pipefail
 qpk=$1
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 export QUICKPACK_HOME="$PWD/runtime home"
+case "$(uname -s)" in
+  Darwin) lib_name="libquicksilver.dylib" ;;
+  *) lib_name="libquicksilver.so" ;;
+esac
+real_lib="$repo_root/zig-out/lib/$lib_name"
 mkdir tools
-cat > tools/zig <<'SH'
+cat > tools/zig <<SH
 #!/bin/sh
 set -eu
-if [ -n "${QPK_TEST_BUILD_MARKER:-}" ]; then
-  echo built >> "$QPK_TEST_BUILD_MARKER"
+if [ -n "\${QPK_TEST_BUILD_MARKER:-}" ]; then
+  echo built >> "\$QPK_TEST_BUILD_MARKER"
 fi
 mkdir -p zig-out/bin zig-out/lib
 cp generation zig-out/bin/qpk
 cp generation zig-out/lib/libquicksilver.fixture
+if [ -f "$real_lib" ]; then
+  cp "$real_lib" "zig-out/lib/$lib_name"
+else
+  cp generation "zig-out/lib/$lib_name"
+fi
 SH
 chmod +x tools/zig
 export PATH="$PWD/tools:$PATH"
@@ -76,6 +87,65 @@ test -f "$marker"
 check prior
 unset QPK_TEST_BUILD_MARKER
 echo 'PASS R26 commit-bound runtime approval'
+
+# #502: Python binding finds qpk-installed runtime lib/libquicksilver.* with QUICKSILVER_LIB unset.
+grep -q '^lib_dir=lib$' "$installed/.qpk-runtime"
+outside_dir="$work/outside"
+mkdir -p "$outside_dir"
+py_check='
+import os, sys
+from pathlib import Path
+import quicksilver as qs
+want_real = Path(sys.argv[1]).resolve()
+found = Path(qs.find_library()).resolve()
+assert found == want_real, f"expected {want_real}, got {found}"
+if os.environ.get("QPK_TEST_LOAD_REAL") == "1":
+    lib = qs.load_lib()
+    assert int(lib.qs_abi_version()) == qs.QUICKSILVER_ABI_VERSION
+'
+load_real=0
+if [ -f "$real_lib" ]; then load_real=1; fi
+# Copy the Python binding out of the repo tree to simulate an installed package (no repo zig-out/lib).
+site_pkg="$work/site_packages"
+mkdir -p "$site_pkg"
+cp -R "$repo_root/bindings/python/quicksilver" "$site_pkg/quicksilver"
+# (a) Out-of-tree installed package with QUICKPACK_HOME set and QUICKSILVER_LIB unset:
+(cd "$outside_dir" && env -u QUICKSILVER_LIB -u QUICKSILVER_HOME QPK_TEST_LOAD_REAL="$load_real" \
+  PYTHONPATH="$site_pkg" python3 -c "$py_check" "$installed/lib/$lib_name")
+# (b) Inside project dir (.quickpack/runtime) with QUICKPACK_HOME and QUICKSILVER_LIB unset:
+(cd "$work" && env -u QUICKSILVER_LIB -u QUICKSILVER_HOME -u QUICKPACK_HOME QPK_TEST_LOAD_REAL="$load_real" \
+  PYTHONPATH="$repo_root/bindings/python" python3 -c "$py_check" "$installed/lib/$lib_name")
+# (c) Via QUICKSILVER_HOME (as exported by `qpk run`) with QUICKPACK_HOME and QUICKSILVER_LIB unset:
+(cd "$outside_dir" && env -u QUICKSILVER_LIB -u QUICKPACK_HOME QUICKSILVER_HOME="$QUICKPACK_HOME/current" \
+  QPK_TEST_LOAD_REAL="$load_real" PYTHONPATH="$repo_root/bindings/python" \
+  python3 -c "$py_check" "$installed/lib/$lib_name")
+# (d) Inside `qpk run` (exports QUICKSILVER_HOME from runtime.zig) with QUICKSILVER_LIB unset:
+run_proj="$work/run_proj"
+mkdir -p "$run_proj"
+cat > "$run_proj/quickpack.yaml" <<YAML
+package:
+  name: py-runtime-run
+  version: 0.1.0
+  license: MIT
+scripts:
+  check-py: python3 check_lib.py
+YAML
+cat > "$run_proj/check_lib.py" <<'PY'
+import os, sys
+from pathlib import Path
+import quicksilver as qs
+want = Path(os.environ["QPK_TEST_WANT_LIB"]).resolve()
+found = Path(qs.find_library()).resolve()
+assert found == want, f"expected {want}, got {found}"
+assert os.environ.get("QUICKSILVER_HOME"), "QUICKSILVER_HOME not exported by qpk run"
+if os.environ.get("QPK_TEST_LOAD_REAL") == "1":
+    lib = qs.load_lib()
+    assert int(lib.qs_abi_version()) == qs.QUICKSILVER_ABI_VERSION
+PY
+(cd "$run_proj" && env -u QUICKSILVER_LIB -u QUICKSILVER_HOME \
+  QPK_TEST_WANT_LIB="$installed/lib/$lib_name" QPK_TEST_LOAD_REAL="$load_real" \
+  PYTHONPATH="$repo_root/bindings/python" "$qpk" run check-py)
+echo 'PASS #502 Python binding finds qpk-installed runtime library'
 
 # R24: hf deps without immutable commit/sha256 pins fail closed before fetch/build.
 r24_dir="$work/r24"
