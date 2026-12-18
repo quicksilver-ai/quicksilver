@@ -60,17 +60,22 @@ def readManifest (path : String) : IO (Array Entry) := do
 def kindNames : List String := ["all_float_models", "lawful_float_models"]
 
 /-- llvmlean.pin's lines for this program. `kinds`: each kind's claim. `checks`: the check
-  functions a native_decide result may evaluate. `family`: the pair table. `defs`: the pinned
-  definitions and their sha256 (`declHash`), `none` while the pin gives `-`. -/
+  functions a native_decide result may evaluate. `family`: the pair table. `defs`: the sha256 of
+  each claim's and check's closure (`closureText`), `none` while the pin gives `-`. -/
 structure Pin where
   kinds : Array (String × Name)
   checks : Array Name
   family : Name
   defs : Array (Name × Option String)
 
+/-- The keywords of llvmlean.pin's lines: run.sh's four, then this program's four. -/
+def pinKeywords : List String :=
+  ["repo", "commit", "llvm_sha256", "air_manifest_sha256", "claim", "check", "family", "def"]
+
 /-- Reads the `claim KIND CLAIM`, `check FN`, `family TABLE` and `def NAME SHA256` lines of
-  llvmlean.pin; other lines are run.sh's. Every kind of `kindNames` exactly once, at least one
-  check, one family line, and a def line for every claim and check, each name once. -/
+  llvmlean.pin. The pin is a closed format: a line is blank, a `#` comment, or starts with one of
+  `pinKeywords` (run.sh reads the other four). Every kind of `kindNames` exactly once, at least one
+  check, one family line, and exactly one def line for each claim and check, and no other. -/
 def readPin (path : String) : IO Pin := do
   let err (msg : String) : IO.Error := IO.userError s!"llvmlean.pin: {msg}"
   let mut kinds := #[]
@@ -92,7 +97,10 @@ def readPin (path : String) : IO Pin := do
       unless h == "-" || (h.length == 64 && h.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) do
         throw (err s!"the sha256 of {d} is not 64 lowercase hex digits or -")
       defs := defs.push (← name d, if h == "-" then none else some h)
-    | w :: _ => if ["claim", "check", "family", "def"].contains w then throw (err s!"malformed {w} line: {line}")
+    | w :: _ =>
+      if w.startsWith "#" then pure ()
+      else if ["claim", "check", "family", "def"].contains w then throw (err s!"malformed {w} line: {line}")
+      else unless pinKeywords.contains w do throw (err s!"unknown keyword {w}")
     | [] => pure ()
   for k in kindNames do
     unless (kinds.filter (·.1 == k)).size == 1 do throw (err s!"needs exactly one claim line for {k}")
@@ -104,11 +112,12 @@ def readPin (path : String) : IO Pin := do
       throw (err s!"{n} is named twice")
   if let some n := names.find? (fun n => !defs.any (·.1 == n)) then
     throw (err s!"{n} has no def line")
+  if let some (n, _) := defs.find? (fun d => !names.contains d.1) then
+    throw (err s!"def line for {n}, which is no claim or check")
   return { kinds, checks, family := f, defs }
 
-/-- A declaration as text, for its pinned sha256: its kind, universe parameters, type and value
-  (constructors for an inductive), with binder names and metadata left out, so the text changes
-  only when what the declaration says changes. -/
+/-- An expression as text, for a def line's sha256, with binder names and metadata left out, so
+  the text changes only when what the expression says changes. -/
 partial def exprText : Expr → String
   | .bvar i => s!"#{i}"
   | .fvar f => s!"(fvar {f.name})"
@@ -124,14 +133,50 @@ partial def exprText : Expr → String
   | .mdata _ e => exprText e
   | .proj s i e => s!"(proj {s} {i} {exprText e})"
 
+/-- One constant as text: its kind, universe parameters, type, and value where the value is what it
+  means (a definition's or opaque's body; not a theorem's proof). Recursors and quotients are
+  derived from what they come from, so they add only their kind. -/
 def declText (env : Environment) (n : Name) : Option String :=
   match env.find? n with
   | some (.defnInfo d) => some s!"def {d.levelParams} {exprText d.type} {exprText d.value}"
-  | some (.inductInfo i) =>
-    let ctors := i.ctors.map fun c =>
-      s!"ctor {c} {(env.find? c).elim "" (exprText ·.type)}"
-    some s!"inductive {i.levelParams} {i.numParams} {i.numIndices} {exprText i.type} {ctors}"
-  | _ => none
+  | some (.opaqueInfo d) => some s!"opaque {d.levelParams} {exprText d.type} {exprText d.value}"
+  | some (.thmInfo d) => some s!"theorem {d.levelParams} {exprText d.type}"
+  | some (.axiomInfo d) => some s!"axiom {d.levelParams} {exprText d.type}"
+  | some (.inductInfo i) => some s!"inductive {i.levelParams} {i.numParams} {i.numIndices} {exprText i.type} {i.ctors}"
+  | some (.ctorInfo c) => some s!"ctor {c.levelParams} {exprText c.type}"
+  | some (.recInfo _) => some "recursor"
+  | some (.quotInfo _) => some "quotient"
+  | none => none
+
+/-- `n` and every constant it reaches through types, values and constructors whose module is in
+  `pkg` (the package modules: the toolchain pin covers the rest), sorted by name. -/
+def closure (env : Environment) (pkg : Array Name) (n : Name) : Array Name := Id.run do
+  let inPkg (c : Name) : Bool := match env.getModuleIdxFor? c with
+    | some i => (env.header.moduleNames[i]?).any pkg.contains
+    | none => true
+  let mut seen : NameSet := {}
+  let mut todo := #[n]
+  while !todo.isEmpty do
+    let c := todo.back!
+    todo := todo.pop
+    if seen.contains c || (c != n && !inPkg c) then continue
+    seen := seen.insert c
+    todo := todo ++ match env.find? c with
+      | some (.defnInfo v) => v.type.getUsedConstants ++ v.value.getUsedConstants
+      | some (.opaqueInfo v) => v.type.getUsedConstants ++ v.value.getUsedConstants
+      | some (.thmInfo v) => v.type.getUsedConstants
+      | some (.axiomInfo v) => v.type.getUsedConstants
+      | some (.inductInfo v) => v.type.getUsedConstants ++ v.ctors.toArray
+      | some (.ctorInfo v) => v.type.getUsedConstants.push v.induct
+      | _ => #[]
+  return seen.toArray.qsort Name.lt
+
+/-- The text a def line's sha256 is of: every constant of `n`'s closure, by name, as `declText`.
+  So a change to anything a claim or a check means in the package, a named law or a helper
+  included, changes its def line. -/
+def closureText (env : Environment) (pkg : Array Name) (n : Name) : Option String := do
+  let _ ← declText env n
+  return "\n".intercalate ((closure env pkg n).toList.map fun c => s!"{c} {(declText env c).getD ""}")
 
 /-- The sha256 of `s`, by `shasum -a 256` (run.sh uses it for the AIR manifest's). -/
 def sha256 (s : String) : IO String := do
@@ -142,13 +187,13 @@ def sha256 (s : String) : IO String := do
   unless (← child.wait) == 0 do throw (IO.userError "shasum failed")
   return (out.splitOn " ").headD ""
 
-/-- The pin's definitions whose sha256 is not the pinned one: a change to a claim, a check or the
-  law set changes the pin, or the run fails. -/
-def defProblems (env : Environment) (pin : Pin) : IO (Array String) := do
+/-- The claims and checks whose closure sha256 is not the pinned one: a change to a claim, a check
+  or the law set changes the pin, or the run fails. -/
+def defProblems (env : Environment) (pkg : Array Name) (pin : Pin) : IO (Array String) := do
   let mut out := #[]
   for (n, want) in pin.defs do
-    match declText env n, want with
-    | none, _ => out := out.push s!"pinned definition {n} is missing or not a definition or inductive"
+    match closureText env pkg n, want with
+    | none, _ => out := out.push s!"pinned definition {n} is missing"
     | some _, none => out := out.push s!"pinned definition {n} has no sha256 in llvmlean.pin (def {n} -)"
     | some t, some h =>
       let got ← sha256 t
@@ -444,9 +489,10 @@ def printHashes (pinPath : String) (modules : List String) : IO UInt32 := do
   let pin ← readPin pinPath
   initSearchPath (← findSysroot)
   let env ← importModules (modules.map ({ module := ·.toName : Import })).toArray {}
+  let pkg ← packageModules env
   let env := env.setExporting false
   for (n, _) in pin.defs do
-    match declText env n with
+    match closureText env pkg n with
     | some t => IO.println s!"def {n} {← sha256 t}"
     | none => IO.println s!"def {n} -"
   return 0
@@ -498,7 +544,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   let mut table : Table := { pairType := .anonymous, family := {} }
   if let (.ok (some env), none) := (env?, runProblem) then
     let pc := packageCheck env pkg
-    let mut problems := pc.problems ++ (← defProblems (env.setExporting false) pin)
+    let mut problems := pc.problems ++ (← defProblems (env.setExporting false) pkg pin)
     match decodeTable (env.setExporting false) pin.family thmModules with
     | .ok t => table := t
     | .error msg => problems := problems.push msg

@@ -2,7 +2,9 @@
 -- the two claim kinds, each a claim, a soundness theorem and its check, the law set and the pair
 -- table. `check` is true except at H = 3, H = 5 or M = 0; `check_law` is also true at H = 5, so a
 -- false claim exists for both kinds, and H = 5 holds only in lawful models. `checkCopy` is `check`
--- under a name the pin does not give.
+-- under a name the pin does not give. The lawful claim reaches the law set (`LawfulModel`, with the
+-- named law `LawMulOne`), `check_law` has a helper (`lawLane`), and `unrelated` is reached by no
+-- claim or check, for the def lines' closure tests.
 namespace Llvmlean.Equiv
 
 def check (f g lf lg : Nat) : Bool :=
@@ -18,26 +20,34 @@ end Llvmlean.Equiv
 
 namespace Llvmlean.Lawful
 
+def LawMulOne {F : Type} (mul : F → F → F) (one : F) : Prop := ∀ x, mul x one = x
+
 structure LawfulModel (F : Type) where
   mul : F → F → F
   one : F
-  mul_one : ∀ x, mul x one = x
+  mul_one : LawMulOne mul one
   add : F → F → F
   zero : F
   add_zero : ∀ x, add x zero = x
 
-def check_law (f g lf lg : Nat) : Bool := Llvmlean.Equiv.check f g lf lg || lf == 5
+def lawLane (lf : Nat) : Bool := lf == 5
 
-def LawfulPairEquivClaim (f g lf lg : Nat) : Prop := check_law f g lf lg = true
+def check_law (f g lf lg : Nat) : Bool := Llvmlean.Equiv.check f g lf lg || lawLane lf
+
+def LawfulPairEquivClaim (f g lf lg : Nat) : Prop :=
+  (∀ _ : LawfulModel Nat, True) ∧ check_law f g lf lg = true
 
 theorem check_sound_lawful (f g lf lg : Nat) (hc : check_law f g lf lg = true) :
-    LawfulPairEquivClaim f g lf lg := hc
+    LawfulPairEquivClaim f g lf lg := ⟨fun _ => trivial, hc⟩
 
 theorem all_models_implies_lawful (f g lf lg : Nat) (h : Llvmlean.Equiv.PairEquivClaim f g lf lg) :
     LawfulPairEquivClaim f g lf lg := by
-  unfold LawfulPairEquivClaim check_law
+  refine ⟨fun _ => trivial, ?_⟩
+  unfold check_law
   rw [show Llvmlean.Equiv.check f g lf lg = true from h]
   rfl
+
+def unrelated : Nat := 1
 
 end Llvmlean.Lawful
 

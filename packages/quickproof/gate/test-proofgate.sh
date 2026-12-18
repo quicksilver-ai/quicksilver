@@ -29,7 +29,8 @@ PY
 }
 
 # The fixture pin: the pinned library's names as Fixtures/Claim.lean declares them, and the sha256
-# of each pinned definition as `ProofGate.lean --hashes` computes it from that module.
+# of each claim's and check's closure as `ProofGate.lean --hashes` computes it from that module.
+PINNED=(Gen.Pairs.PairClaim Gen.Pairs.LawfulPairClaim Llvmlean.Equiv.check Llvmlean.Lawful.check_law)
 pin_names() {
     printf '%s\n' "# a fixture pin" "claim all_float_models Gen.Pairs.PairClaim" \
         "claim lawful_float_models Gen.Pairs.LawfulPairClaim" "check Llvmlean.Equiv.check" \
@@ -37,13 +38,10 @@ pin_names() {
 }
 {
     pin_names
-    for d in Gen.Pairs.PairClaim Gen.Pairs.LawfulPairClaim Llvmlean.Equiv.PairEquivClaim \
-        Llvmlean.Lawful.LawfulPairEquivClaim Llvmlean.Lawful.LawfulModel Llvmlean.Equiv.check Llvmlean.Lawful.check_law; do
-        echo "def $d -"
-    done
+    for d in "${PINNED[@]}"; do echo "def $d -"; done
 } >"$work/unhashed.pin"
 (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" --hashes "$work/unhashed.pin" Fixtures.Claim) >"$work/defs.txt"
-[[ $(grep -cE '^def [A-Za-z_.]+ [0-9a-f]{64}$' "$work/defs.txt") -eq 7 ]] && echo "ok: --hashes gives every pinned sha256" ||
+[[ $(grep -cE '^def [A-Za-z_.]+ [0-9a-f]{64}$' "$work/defs.txt") -eq 4 ]] && echo "ok: --hashes gives every pinned sha256" ||
     { fail "--hashes"; cat "$work/defs.txt" >&2; }
 # pin NAME [FAMILY]: writes $work/NAME.pin, with FAMILY as the pair table.
 pin() {
@@ -185,26 +183,44 @@ expect heads 1 $F.Heads.weakened ok - $F.Heads.wrapped ok - $F.Heads.anyArgs ok 
     $F.Heads.badId refused "the pair_id qs_bad' is not"
 labels heads $F.Heads.weakened qs_rms__rms_looped rms_norm H=4,M=1 lawful_float_models
 labels heads $F.Heads.wrapped qs_rms__rms_looped rms_norm H=4,M=1 all_float_models
-# The pinned definitions: a pin without their sha256, a pin with another sha256, and a library whose
-# law set lost a law (a copy of the fixtures with one LawfulModel field removed) fail the run.
+# The pinned definitions: a pin without their sha256 and a pin with another sha256 fail the run.
 PIN=$work/unhashed.pin
 run_fails unhashed $F.Plain.plain $F.Plain "pinned definition Gen.Pairs.PairClaim has no sha256 in llvmlean.pin"
-sed -E 's/^(def Llvmlean.Lawful.LawfulModel ).*/\10000000000000000000000000000000000000000000000000000000000000000/' \
+sed -E 's/^(def Gen.Pairs.LawfulPairClaim ).*/\10000000000000000000000000000000000000000000000000000000000000000/' \
     "$work/default.pin" >"$work/edited.pin"
 PIN=$work/edited.pin
-run_fails edited-hash $F.Plain.plain $F.Plain "pinned definition Llvmlean.Lawful.LawfulModel has sha256"
+run_fails edited-hash $F.Plain.plain $F.Plain "pinned definition Gen.Pairs.LawfulPairClaim has sha256"
 PIN=$work/default.pin
-cp -R "$work/fixtures" "$work/dropped"
-grep -v '  add_zero :' "$gate/fixtures/Fixtures/Claim.lean" >"$work/dropped/Fixtures/Claim.lean"
-(cd "$work/dropped" && lake build Fixtures.Plain 2>&1 | tail -1)
-manifest dropped $F.Plain.plain $F.Plain
-rc=0
-(cd "$work/dropped" && lake env lean --run "$gate/ProofGate.lean" "$work/dropped.json" "$work/dropped.out.json" \
-    "$PIN" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/dropped.log" 2>&1 || rc=$?
-[[ $rc -eq 1 ]] && grep -q "package: pinned definition Llvmlean.Lawful.LawfulModel has sha256" "$work/dropped.log" &&
-    [[ $(grep -c "package: pinned definition" "$work/dropped.log") -eq 1 ]] &&
-    echo "ok: a dropped law fails the run (only LawfulModel's sha256 differs)" ||
-    { fail "dropped law: exit $rc"; cat "$work/dropped.log" >&2; }
+# library NAME SED DEFS...: a copy of the fixtures whose Claim.lean has the edit SED, rebuilt and
+# gated with the default pin. The run fails with exactly the def lines DEFS differing, or passes
+# when DEFS is empty: a def line covers everything its claim or check reaches in the package.
+library() {
+    local name=$1 edit=$2
+    shift 2
+    rm -rf "$work/$name"
+    cp -R "$work/fixtures" "$work/$name"
+    sed -E "$edit" "$gate/fixtures/Fixtures/Claim.lean" >"$work/$name/Fixtures/Claim.lean"
+    cmp -s "$gate/fixtures/Fixtures/Claim.lean" "$work/$name/Fixtures/Claim.lean" && { fail "$name: the edit changed nothing"; return; }
+    (cd "$work/$name" && lake build Fixtures.Plain 2>&1 | tail -1)
+    manifest "$name" $F.Plain.plain $F.Plain
+    rc=0
+    (cd "$work/$name" && lake env lean --run "$gate/ProofGate.lean" "$work/$name.json" "$work/$name.out.json" \
+        "$PIN" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$name.log" 2>&1 || rc=$?
+    local got want
+    got=$(sed -nE 's/^proof gate: package: pinned definition ([^ ]+) has sha256 .*/\1/p' "$work/$name.log" | sort | tr '\n' ' ')
+    want=$(printf '%s\n' "$@" | sed '/^$/d' | sort | tr '\n' ' ')
+    if [[ $got == "$want" && $rc -eq $(( $# > 0 ? 1 : 0 )) ]]; then echo "ok: $name changes [${want% }]"
+    else fail "$name: exit $rc, def lines [${got% }], expected [${want% }]"; cat "$work/$name.log" >&2; fi
+}
+# A law dropped from the law set, and a named law's body edited: the lawful claim reaches both.
+library dropped-law '/  add_zero :/d' Gen.Pairs.LawfulPairClaim
+library law-body 's/mul x one = x/mul one x = x/' Gen.Pairs.LawfulPairClaim
+# A helper of check_law edited: check_law and the lawful claim that reaches it.
+library check-helper 's/lf == 5/lf == 6/' Llvmlean.Lawful.check_law Gen.Pairs.LawfulPairClaim
+# check edited: everything that reaches it.
+library check-body 's/ f == g$/ f == g \&\& true/' "${PINNED[@]}"
+# A package constant no claim or check reaches: no def line changes.
+library unrelated 's/def unrelated : Nat := 1/def unrelated : Nat := 2/'
 # The exact axioms Lean 4.32.2 reports for a native_decide proof: its own axiom only (no
 # Lean.trustCompiler or other axiom that would refuse the first real theorem).
 python3 -I - "$work/native-ok.out.json" <<'PY' && echo "ok: nd lists exactly its own native_decide axiom" || fail "nd axioms"
@@ -328,7 +344,9 @@ grep -v '^def Llvmlean.Equiv.check ' "$PIN" >"$work/p-nodef.pin"
 sed 's/^\(def Llvmlean.Equiv.check \).*/\1abc/' "$PIN" >"$work/p-badhash.pin"
 sed 's/^claim lawful_float_models Gen.Pairs.LawfulPairClaim$/& extra/' "$PIN" >"$work/p-long.pin"
 { cat "$PIN"; echo "check Llvmlean.Equiv.check"; } >"$work/p-checktwice.pin"
-for p in nolawful twice unknown nofamily twofamilies nocheck nodef badhash long checktwice; do
+{ cat "$PIN"; echo "def Llvmlean.Lawful.LawfulModel -"; } >"$work/p-extradef.pin"
+{ cat "$PIN"; echo "chekc Llvmlean.Equiv.checkCopy"; } >"$work/p-typo.pin"
+for p in nolawful twice unknown nofamily twofamilies nocheck nodef badhash long checktwice extradef typo; do
     nogate "$work/p-$p.pin" "${RUN[@]}" && echo "ok: pin $p refused" || { fail "pin $p: exit $rc"; cat "$work/no.log" >&2; }
 done
 

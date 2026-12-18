@@ -145,9 +145,12 @@ the only reader of these `llvmlean.pin` lines:
 | `claim lawful_float_models Gen.Pairs.LawfulPairClaim` | claim kind `lawful_float_models`: equal in every float model that satisfies the float laws |
 | `check Llvmlean.Equiv.check`, `check Llvmlean.Lawful.check_law` | the functions a `native_decide` result may evaluate |
 | `family Gen.Pairs.Pair.family` | the pair table: each pair constructor and its op family |
-| `def NAME SHA256` | the sha256 of a pinned definition |
+| `def NAME SHA256` | the sha256 of a claim's or a check's closure |
 
-Each kind has exactly one claim line, and every claim and check has a `def` line. Every generated
+The pin is a closed format: every line is blank, a `#` comment, or starts with one of these
+keywords or run.sh's (`repo`, `commit`, `llvm_sha256`, `air_manifest_sha256`). Each kind has
+exactly one claim line, and each claim and each check has exactly one `def` line, with no `def`
+line for anything else. Every generated
 theorem must state exactly `<claim> <pair> <shape>` for one kind's claim. The gate reads that type
 without reducing it:
 
@@ -166,13 +169,17 @@ The pair table is a definition outside the theorem modules, of type `List (P × 
 an enumeration, whose value is a list literal of `(constructor, "op family")`. It must list every
 constructor of `P` exactly once, and every op family must be a label. Anything else fails the run.
 
-The `def` lines pin what the claims, the checks and the law set say. For each one, `ProofGate.lean`
-writes the declaration as text (its type and value, or an inductive's constructors, without binder
-names) and compares its sha256 with the pin. A run that imports a theorem fails when a pinned
-definition is missing, differs, or has `-` in the pin. So a change to a claim, a check or the
-law set (`Llvmlean.Lawful.LawfulModel`) changes the pin. At today's commit none of these names
-exist, so the pin gives `-`, and the pin bump that brings the first theorems sets the values:
-`lake env lean --run ProofGate.lean --hashes llvmlean.pin <module>...` prints the `def` lines.
+The `def` lines pin what the claims and the checks mean. A def line's sha256 is of the claim's or
+check's closure: the constant and every constant it reaches through types, values and
+constructors whose module is a package module (the toolchain pin covers Lean's own), sorted by
+name, each written as text: its type, and its value for a definition (not a theorem's proof),
+without binder names. So the lawful claim's line covers `LawfulPairEquivClaim`, the law set
+`Llvmlean.Lawful.LawfulModel` and every named law, and a check's line covers the semantics it
+runs. A run that imports a theorem fails when a pinned name is missing, its sha256 differs, or the
+pin gives `-`. So a change to a claim, a check, a law or any helper they reach changes the pin. At
+today's commit none of these names exist, so the pin gives `-`, and the pin bump that brings the
+first theorems sets the values: `lake env lean --run ProofGate.lean --hashes llvmlean.pin
+<module>...` prints the `def` lines, from the same function the check uses.
 
 ## The text guard
 
@@ -259,7 +266,8 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 | `check_sound` with `decide +kernel` (also under `set_option maxRecDepth` and `maxHeartbeats`), `rfl` or core axioms only; the generated `native_decide` form of both kinds, also built by `exact`, wrapped in `id`, on literal arguments, and a lawful claim through `all_models_implies_lawful` | ok, with the labels of the statement |
 | a theorem that reuses another theorem's `native_decide` result; `native_decide` on the claim itself; on a check the pin does not name | refused |
 | a pair whose constructor name has a character outside `[A-Za-z0-9_]` | refused |
-| a pin without the sha256 of its definitions, with another sha256, or a library whose `LawfulModel` lost a law | the run fails |
+| a pin without the sha256s, or with another sha256; a library copy with a law dropped, a named law's body edited, a helper of `check_law` edited, or `check` edited | the run fails, with exactly the def lines whose closure reaches the edit |
+| a library copy with an edit to a package constant no claim or check reaches | ok: no def line changes |
 | a pair table that misses or repeats a constructor, is computed, has an empty op family, is not over an enumeration, or does not exist | the run fails |
 | a hand axiom with `bv_decide`'s name, or with the right name and another type | the run fails |
 | a `native_decide` result with the right name and type for a false claim, declared with the `axiom` keyword or from meta code without it | the run fails: the gate's own evaluation gives false |
@@ -273,7 +281,8 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 
 The test also checks these failures: a manifest that lists a name twice, a manifest with a
 missing field, a v1 manifest, a manifest entry with a label field, an empty run field, and a pin
-that misses or repeats a claim kind, a check, the family line or a `def` line. It checks that
+that misses or repeats a claim kind, a check, the family line or a `def` line, has a `def` line
+for another name, or has an unknown keyword (a typo such as `chekc`). It checks that
 the checked-in pin reads, and that `--hashes` prints every pinned sha256. It also checks
 `check-generated.sh` on an edited copy, a stale copy and a linked copy. The text guard must pass
 a clean copy of the fixtures that uses `maxRecDepth` and `maxHeartbeats`. It must refuse copies

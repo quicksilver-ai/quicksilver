@@ -16,13 +16,11 @@ claim lawful_float_models Gen.Pairs.LawfulPairClaim
 check Llvmlean.Equiv.check
 check Llvmlean.Lawful.check_law
 family Gen.Pairs.Pair.family
-# The sha256 of each pinned definition (ProofGate.lean --hashes), so a change to a claim, a check
-# or the law set changes this file. None exists at this commit, so none is given (-); a run that
-# imports a theorem fails until the pin bump gives them.
+# One def line per claim and check: the sha256 of everything it reaches in the pinned package
+# (ProofGate.lean --hashes), so a change to a claim, a check, the law set or any helper changes
+# this file. None exists at this commit, so none is given (-); a run that imports a theorem fails
+# until the pin bump gives them.
 def Gen.Pairs.PairClaim -
 def Gen.Pairs.LawfulPairClaim -
-def Llvmlean.Equiv.PairEquivClaim -
-def Llvmlean.Lawful.LawfulPairEquivClaim -
-def Llvmlean.Lawful.LawfulModel -
 def Llvmlean.Equiv.check -
 def Llvmlean.Lawful.check_law -
