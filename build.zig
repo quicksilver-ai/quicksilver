@@ -1363,6 +1363,31 @@ pub fn build(b: *std.Build) void {
         qwen4_bench_build_step.dependOn(&missing_mb.step);
     }
 
+    // Self-test verifying both `qwen4-fus-bench-build` and `qwen4-fus-bench` fail closed with
+    // a SHA-256 mismatch error when `-Dmicrobench` points at mismatched files (attached to `test`).
+    const qwen4_pin_selftest_step = b.step(
+        "qwen4-fus-pin-selftest",
+        "Verify qwen4-fus-bench and qwen4-fus-bench-build fail closed on mismatched microbench files",
+    );
+    const pin_selftest_fixture = b.path("packages/groups/qwen4/test/pin_mismatch_fixture");
+    for ([_][]const u8{ "qwen4-fus-bench-build", "qwen4-fus-bench" }) |bench_target| {
+        const cmd = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "build",
+            bench_target,
+            "--cache-dir",
+            b.fmt(".zig-cache/qwen4-pin-selftest-{s}", .{bench_target}),
+        });
+        cmd.setCwd(b.path("."));
+        cmd.addPrefixedDirectoryArg("-Dmicrobench=", pin_selftest_fixture);
+        cmd.addFileInput(b.path("build.zig"));
+        cmd.expectExitCode(1);
+        cmd.expectStdErrMatch("sha256");
+        cmd.has_side_effects = true;
+        qwen4_pin_selftest_step.dependOn(&cmd.step);
+    }
+    test_step.dependOn(qwen4_pin_selftest_step);
+
     const cuda_driver_test_mod = b.createModule(.{
         .root_source_file = b.path("src/cuda_driver_test.zig"),
         .target = target,
