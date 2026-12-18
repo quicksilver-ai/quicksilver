@@ -22,10 +22,6 @@ licenses:
     - GPL-3.0
     - AGPL-3.0
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 entrypoints:
   default:
     library: zig-out/lib/libquicksilver.dylib
