@@ -1352,6 +1352,85 @@ class HomologyGenerateTests(unittest.TestCase):
             self.assertFalse((bdir / "sub/old.parsed.json").exists())
             self.assertEqual(gen.sync_binding_exports(pkg, rows, write=False), [])
 
+    def _package_and_outside(self, td: str) -> tuple[pathlib.Path, pathlib.Path, list[dict[str, str]]]:
+        """A package copy holding the real binding and its fresh export, plus a folder outside it."""
+        import shutil
+
+        qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
+        pkg = pathlib.Path(td) / "pkg"
+        outside = pathlib.Path(td) / "outside"
+        (pkg / "targets/bindings").mkdir(parents=True)
+        outside.mkdir()
+        for name in ("rms_norm.json", "rms_norm.parsed.json"):
+            shutil.copy(qs_dir / "targets/bindings" / name, pkg / "targets/bindings" / name)
+        return pkg, outside, gen.load_homology_map(MAP_PATH)
+
+    def test_orphan_scan_skips_symlinked_folder_and_only_unlinks_symlinked_orphan(self) -> None:
+        """A symlinked folder is never descended into: it is not listed and files behind it stay.
+
+        A symlink whose own name is `*.parsed.json` is an orphan; write mode removes the link
+        only, never its target.
+        """
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            pkg, outside, rows = self._package_and_outside(td)
+            bdir = pkg / "targets/bindings"
+            behind = outside / "old.parsed.json"
+            behind.write_bytes(b"{}\n")
+            (bdir / "ext").symlink_to(outside, target_is_directory=True)
+
+            self.assertEqual(gen.sync_binding_exports(pkg, rows, write=False), [])
+            self.assertEqual(gen.sync_binding_exports(pkg, rows, write=True), [])
+            self.assertTrue((bdir / "ext").is_symlink())
+            self.assertEqual(behind.read_bytes(), b"{}\n")
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["old.parsed.json"])
+
+            (bdir / "ext.parsed.json").symlink_to(outside, target_is_directory=True)
+            orphan_msg = "targets/bindings/ext.parsed.json (orphan: no homology-map row references its source)"
+            self.assertEqual(gen.sync_binding_exports(pkg, rows, write=False), [orphan_msg])
+            self.assertEqual(gen.sync_binding_exports(pkg, rows, write=True), [orphan_msg])
+            self.assertFalse(os.path.lexists(bdir / "ext.parsed.json"))
+            self.assertEqual(behind.read_bytes(), b"{}\n")
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["old.parsed.json"])
+
+    def test_orphan_directory_named_like_an_export_is_refused(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            pkg, _, rows = self._package_and_outside(td)
+            odd = pkg / "targets/bindings/x.parsed.json"
+            odd.mkdir()
+            for write in (False, True):
+                with self.assertRaises(gen.BindingExportRefused) as cm:
+                    gen.sync_binding_exports(pkg, rows, write=write)
+                self.assertIn("targets/bindings/x.parsed.json is not a regular file", str(cm.exception))
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(gen.sync_binding_exports_cli(pkg, rows, write), 1)
+                self.assertIn("REFUSED:", err.getvalue())
+                self.assertTrue(odd.is_dir())
+
+    def test_binding_file_symlinked_outside_the_package_is_refused(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            pkg, outside, rows = self._package_and_outside(td)
+            src = pkg / "targets/bindings/rms_norm.json"
+            escaped = outside / "rms_norm.json"
+            escaped.write_bytes(src.read_bytes())
+            src.unlink()
+            src.symlink_to(escaped)
+            with self.assertRaises(ValueError) as cm:
+                gen.binding_path(pkg, "targets/bindings/rms_norm.json")
+            self.assertIn("Binding path escapes package root", str(cm.exception))
+            with self.assertRaises(RuntimeError) as cm:
+                gen.render_binding_exports(pkg, rows)
+            self.assertIn("Binding path escapes package root: 'targets/bindings/rms_norm.json'", str(cm.exception))
+            self.assertEqual(escaped.read_bytes(), (REPO_ROOT / "packages/quickproof/quicksilver" / "targets/bindings/rms_norm.json").read_bytes())
+
     def test_check_sh_runs_the_single_export_check(self) -> None:
         import inspect
 
