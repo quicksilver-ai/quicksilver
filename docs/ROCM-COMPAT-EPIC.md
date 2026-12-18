@@ -11,4 +11,4 @@ Track the ROCm library calls engines need beyond HIP. Scope individual libraries
 
 ## Evidence
 
-Link the tested commit, host profile, recipe digest, input fixtures and reference output. Use Lean for extracted ordering and state invariants where applicable. Hardware behavior requires executed tests. Track shared architecture in #11.
+Link the tested commit, host profile, recipe digest, input fixtures and reference output. Hardware behavior requires executed tests. Track shared architecture in #11.

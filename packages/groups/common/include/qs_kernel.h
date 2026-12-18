@@ -423,10 +423,6 @@ QS_FUNC QS_FORCEINLINE float qs_fma(float a, float b, float c) {
     return __builtin_fmaf(a, b, c);
 #endif
 }
-#if defined(QS_LLVMLEAN_EXPLICIT_OPS)
-QS_EXTERN_DEVICE float __qs_rsqrt_precise(float x);
-QS_FUNC QS_FORCEINLINE float qs_rsqrt_precise(float x) { return __qs_rsqrt_precise(x); }
-#else
 QS_FUNC QS_FORCEINLINE float qs_rsqrt_precise(float x) {
 #if defined(__CUDACC_RTC__)
     return 1.0f / sqrtf(x);
@@ -434,7 +430,6 @@ QS_FUNC QS_FORCEINLINE float qs_rsqrt_precise(float x) {
     return 1.0f / __builtin_sqrtf(x);
 #endif
 }
-#endif
 
 #endif // __METAL_VERSION__
 
@@ -472,17 +467,6 @@ QS_STATIC_ASSERT(sizeof(qs_bf16) == 2, "qs_bf16 must be 2 bytes");
 QS_STATIC_ASSERT(sizeof(qs_f16) == 2, "qs_f16 must be 2 bytes");
 
 // Bit-identical BF16/FP16 conversions across Metal, CUDA, and AMD (RNE + exact quiet-NaN payload).
-#if defined(QS_LLVMLEAN_EXPLICIT_OPS) && !defined(__METAL_VERSION__)
-QS_EXTERN_DEVICE float  __qs_bf16_round(float x);
-QS_EXTERN_DEVICE float  __qs_bf16_load(qs_u16 bits);
-QS_EXTERN_DEVICE qs_u16 __qs_bf16_store(float v);
-QS_FUNC QS_FORCEINLINE float qs_bf16_to_f32(qs_bf16 v) { return __qs_bf16_load(v.bits); }
-QS_FUNC QS_FORCEINLINE qs_bf16 qs_f32_to_bf16_rne(float v) {
-    qs_bf16 out;
-    out.bits = __qs_bf16_store(__qs_bf16_round(v));
-    return out;
-}
-#else
 QS_FUNC QS_FORCEINLINE float qs_bf16_to_f32(qs_bf16 v) {
     return qs_bits_to_f32(((qs_u32)v.bits) << 16u);
 }
@@ -497,7 +481,6 @@ QS_FUNC QS_FORCEINLINE qs_bf16 qs_f32_to_bf16_rne(float v) {
     out.bits = (qs_u16)((bits + bias) >> 16u);
     return out;
 }
-#endif
 QS_FUNC QS_FORCEINLINE qs_bf16 qs_f32_to_bf16(float v) { return qs_f32_to_bf16_rne(v); }
 QS_FUNC QS_FORCEINLINE qs_bf16 qs_bf16_mul(qs_bf16 a, qs_bf16 b) {
     return qs_f32_to_bf16_rne(qs_bf16_to_f32(a) * qs_bf16_to_f32(b));

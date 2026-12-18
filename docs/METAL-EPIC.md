@@ -4,15 +4,7 @@
 
 ## Gate evidence status
 
-Device verification claims in this epic are withdrawn as gate evidence (rows C32, C33, C35, C45 in #239): there is no GPU CI runner. The specs below remain silent on evidence status; they are qualification targets, narrowed as unverified, not passes.
-
-```text
-code obligations proved: 0 of N
-model theorems: M (not code)
-device: unverified, no GPU runner
-```
-
-`N` and `M` are not generated yet (#239); the placeholders are not static counts, and `verdict.yml` fills them only once the generators land. Zero code obligations are recorded `proved` until node accounting lands.
+Device verification claims in this epic are withdrawn as gate evidence (rows C32, C33, C35, C45 in #239): there is no GPU CI runner. The specs below remain silent on evidence status; they are qualification targets, narrowed as unverified, not passes. GPU bit-exact parity against stock MLX is the correctness gate.
 
 **Outcome** Run Qwen4 on stock mlx-serve with direct Metal execution, bounded memory and repeatable outputs. Metal owns execution safety even when the caller bypasses Quickpack. The original four phases below retain their exact gates. The following work governs promotion of the corresponding paths. These are proposed gates, with no claim of completion.
 
@@ -24,7 +16,7 @@ See the [API scope decisions](METAL-API.md) and [symbol inventory](METAL-API.tsv
 
 ## MLX-C compatibility gate
 
-[Lean L5](LEAN-EPIC.md) tracks ABI evidence. The [macOS check](../scripts/check-mlx-abi.sh) builds a [C consumer](../scripts/mlx-abi-smoke.c) using [pinned upstream headers](https://github.com/ml-explore/mlx-c/tree/3a6834635226a4c3d72135ade8a5cbc8fd2cfd76/mlx/c). The expanded native library exported 257 mlx_* symbols including the local extension `mlx_slice_update_inplace`. Clang identified 256 matching names of 676 (37.9%) and 420 absent. This measures names across the entire API. Qualify Qwen4 separately against the plugin SDK wrapper.
+The [macOS check](../scripts/check-mlx-abi.sh) builds a [C consumer](../scripts/mlx-abi-smoke.c) using [pinned upstream headers](https://github.com/ml-explore/mlx-c/tree/3a6834635226a4c3d72135ade8a5cbc8fd2cfd76/mlx/c). The expanded native library exported 257 mlx_* symbols including the local extension `mlx_slice_update_inplace`. Clang identified 256 matching names of 676 (37.9%) and 420 absent. This measures names across the entire API. Qualify Qwen4 separately against the plugin SDK wrapper.
 
 The C consumer passed managed array creation, shape, size, retention, data access and exactly-once destruction. The linker warned about macOS 27.2 versus 27.2.1. Both Metal kernel destructors now expose void C adapters while retaining integer status for the Zig plugin. The C attention adapter accepts window_size. A targeted Metal check passed four float32 cases with zero queries and keys, three value rows and head dimension 32 (unbounded, windows 1 and 2, and causal window 2).
 
@@ -230,12 +222,10 @@ Every ABI requirement below is a source-reading observation against the `Communi
 | **Hidden nondeterminism (float atomics / unordered reductions)** | Zero float atomics allowed in any promoted kernel; repeat-run determinism gate target (`identical=yes` on 257t & 8192t logits + greedy `text_sha256`), narrowed as unverified (`device: unverified, no GPU runner`). |
 | **Host discipline (`GEMINI.md`)** | **ZERO local builds/tests/benchmarks** — 100% remote on **`qualification-host-1`** (`qualification-host-2` strictly untouched). |
 
-See the [Lean verification plan and pilot results](LEAN-VERIFICATION.md).
-
 ## Inference extensions
 
-All 15 [inference extensions](METAL-API.md) now export native symbols. The [verification matrix](LEAN-VERIFICATION.md#math-order) records proof boundaries, targeted checks and open qualification work. Before promoting an extension into a model, check its actual SDK routing, memory budget, shapes, dtypes and output against the model's reference run. Keep non-LLM fallback with the existing MLX host.
+All 15 [inference extensions](METAL-API.md) now export native symbols. Before promoting an extension into a model, check its actual SDK routing, memory budget, shapes, dtypes and output against the model's reference run. Keep non-LLM fallback with the existing MLX host.
 
 ### Verification gate
 
-[The call inventory](METAL-TESTS.tsv) covers every export. CI rejects stale declarations, missing call sites, stale extracted expressions and incorrect math-order mutations. The [device comparison](LEAN-VERIFICATION.md#differential-testing) is a withdrawn qualification target (`device: unverified, no GPU runner`), not CI gate evidence. Route failures to the affected operation and preserve the stock input and compiler options. Keep optimization work behind these checks.
+[The call inventory](METAL-TESTS.tsv) covers every export. CI rejects stale declarations and missing call sites. Device comparison is a withdrawn qualification target (`device: unverified, no GPU runner`), not CI gate evidence. Route failures to the affected operation and preserve the stock input and compiler options. Keep optimization work behind these checks.

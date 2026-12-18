@@ -1,6 +1,0 @@
-name = "QuicksilverProofs"
-version = "0.1.0"
-defaultTargets = ["QuicksilverProofs"]
-
-[[lean_lib]]
-name = "QuicksilverProofs"

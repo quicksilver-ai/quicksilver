@@ -2,7 +2,7 @@
 //!
 //! Feeds:
 //! 1. Hand-crafted fixtures covering Section 2/4 and block scalars (`|`, `>`, `-`, `+`).
-//! 2. Every shipped YAML file in the repository + `quickpack.lock` (must accept with 0 refusals).
+//! 2. Every shipped YAML file in the repository (must accept with 0 refusals).
 //! 3. >= 10,000 generated cases over a deterministic fixed seed list in default/CI runs
 //!    combining a structure-aware YAML generator with mutations from every Section 2 refuse
 //!    byte class. Pass `QSYAML_ORACLE_SEED=random` or `QSYAML_ORACLE_SEED=<hex>` locally to
@@ -411,8 +411,6 @@ const SHIPPED_FILES = [_][]const u8{
     "packages/quickengine/quickpack.yaml",
     "packages/quickformats/quickpack.yaml",
     "packages/quickpack/quickpack.yaml",
-    "packages/quickproof/quickpack.lock",
-    "packages/quickproof/quickpack.yaml",
     "packages/quickquant/quickpack.yaml",
     "packages/quickstream/quickpack.yaml",
     "quickpack.yaml",
@@ -447,7 +445,7 @@ pub fn main(init: std.process.Init) !void {
 
     var stats: Stats = .{};
 
-    // 1. All 29 shipped repository YAML files + quickpack.lock (MUST exist & accept with 0 refusals).
+    // 1. All 27 shipped repository YAML files (MUST exist & accept with 0 refusals).
     var shipped_checked: usize = 0;
     for (SHIPPED_FILES) |rel| {
         const full = try std.fmt.allocPrint(a, "{s}/{s}", .{ repo_root, rel });

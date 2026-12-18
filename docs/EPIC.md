@@ -6,7 +6,6 @@ These tracks ship independently. Each design describes proposed behavior. The [a
 |---|---|---|
 | Quicksilver Metal | [Epic](METAL-EPIC.md) · [Design](METAL-DESIGN.md) · [Baseline history](DESIGN.md) | Can stock mlx-serve run the workload correctly, safely and within the measured budgets? |
 | Quickpack and Quickdevice | [Epic](QUICKPACK-EPIC.md) · [Design](QUICKPACK-DESIGN.md) | Can a clean host reproduce a trusted installation and recover from an interrupted upgrade? |
-| Lean verification | [Epic](LEAN-EPIC.md) · [Design and evidence](LEAN-VERIFICATION.md) | Which claims are checked against source, proven in a model or still awaiting runtime evidence? |
 
 The [Qwen4 architecture diagram](QWEN4-PORT.md) maps the Metal port to the serving plugin and its runtime modes.
 

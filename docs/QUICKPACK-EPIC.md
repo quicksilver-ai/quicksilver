@@ -12,7 +12,7 @@ The integrated PR stack passed 39 Quickpack unit tests and 11 source tests on qu
 
 The [native qualification run](https://github.com/quicksilver-ai/quicksilver/actions/runs/49725827029) passed all three hosts and matched each downloaded archive to its receipt. The [support matrix](QUICKPACK-SUPPORT.md) records the rehearsal identifiers. The published [qpk-v0.6.0 release](https://github.com/quicksilver-ai/quicksilver/releases/tag/qpk-v0.6.0) is recorded under [Q5](#q5--bootstrap-and-release).
 
-Native filesystem, Git, lock, selection, rollback and subprocess behavior is covered by the [Quickpack executable verification suites](QUICKPACK-VERIFICATION.md); the former hand-written Quickpack Lean models were retired. The [external adapter guide](QUICKPACK-ADAPTERS.md) distinguishes installation evidence from GPU execution.
+Native filesystem, Git, lock, selection, rollback and subprocess behavior is covered by the [Quickpack executable verification suites](QUICKPACK-VERIFICATION.md). The [external adapter guide](QUICKPACK-ADAPTERS.md) distinguishes installation evidence from GPU execution.
 
 ## [Q1](https://github.com/quicksilver-ai/quicksilver/issues/40) · Define reproducibility
 
@@ -65,5 +65,3 @@ Ship a compatibility matrix, upgrade and rollback guide, adapter author guide an
 ## Verification boundaries
 
 The flat installation layout and cycle handling are described in the [graph guide](QUICKPACK-GRAPH.md). Run a full install when migrating legacy locks. An offline install verifies the current project store. Keep the manifest, recipe files and patch sources under version control to reproduce an older generation.
-
-See the [Lean verification plan and pilot results](LEAN-VERIFICATION.md).

@@ -1,8 +1,0 @@
-# Fixture package for test-proofgate.sh. Each module is one case; the test builds a copy of this
-# folder in a scratch directory and runs ProofGate.lean on one module at a time.
-name = "fixtures"
-defaultTargets = ["Fixtures"]
-
-[[lean_lib]]
-name = "Fixtures"
-globs = ["Fixtures.+"]

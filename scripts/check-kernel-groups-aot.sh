@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Headless AOT compile checks for all .qk.hpp group kernels (compile-only; no precision or
-# bit-exact claims — MLX rounding-order evidence comes from Lean IR, dispatch-plan comparison,
-# GPU parity tests, and #274 build lint).
+# bit-exact claims — MLX rounding-order evidence comes from GPU bit-exact parity vs stock MLX,
+# dispatch-plan comparison, and #274 build lint).
 # Modes: --zig-cuda | --metal | default (Linux CI Clang + NVRTC + AMDGPU COv6 + LLVM IR).
 set -euo pipefail
 
@@ -157,7 +157,6 @@ if [ "$MODE" = "zig-cuda" ]; then
         KTAG="k${idx}_$(basename "$KSRC" .qk.hpp)"
         PTX_OUT="${TMP_DIR}/${KTAG}_sm86.ptx"
         LL_O2="${TMP_DIR}/${KTAG}_sm86_o2.ll"
-        LL_O0="${TMP_DIR}/${KTAG}_sm86_o0.ll"
 
         "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 \
             -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
@@ -169,12 +168,6 @@ if [ "$MODE" = "zig-cuda" ]; then
             -std=c++14 -O2 -gline-tables-only -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
             -Wno-unused-command-line-argument -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_O2"
         test -s "$LL_O2"
-
-        "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 \
-            -std=c++14 -O0 -Xclang -disable-O0-optnone -gline-tables-only \
-            -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 -DQS_LLVMLEAN_EXPLICIT_OPS=1 \
-            -Wno-unused-command-line-argument -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_O0"
-        test -s "$LL_O0"
 
         if [ -z "${NVRTC_LIB:-}" ] || [ ! -r "${NVRTC_LIB}" ]; then
             NVRTC_UNVERIFIED=1
@@ -250,13 +243,6 @@ for KSRC in "${KERNEL_SRCS[@]}"; do
         -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_CUDA_O2"
     test -s "$LL_CUDA_O2"
 
-    LL_CUDA_O0="${TMP_DIR}/${KTAG}_sm86_o0.ll"
-    "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc \
-        -std=c++14 -O0 -Xclang -disable-O0-optnone -gline-tables-only \
-        -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 -DQS_LLVMLEAN_EXPLICIT_OPS=1 \
-        -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_CUDA_O0"
-    test -s "$LL_CUDA_O0"
-
     for ARCH_SPEC in "gfx1201:w32:" "gfx1201:w64:-mwavefrontsize64" "gfx942:w64:"; do
         IFS=":" read -r ARCH TAG EXTRA_FLAG <<< "$ARCH_SPEC"
         EXTRA_ARGS=()
@@ -268,14 +254,6 @@ for KSRC in "${KERNEL_SRCS[@]}"; do
             -std=c++14 -O2 -gline-tables-only -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
             -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_HIP_O2"
         test -s "$LL_HIP_O2"
-
-        LL_HIP_O0="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}_o0.ll"
-        "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-            --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
-            -std=c++14 -O0 -Xclang -disable-O0-optnone -gline-tables-only \
-            -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 -DQS_LLVMLEAN_EXPLICIT_OPS=1 \
-            -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_HIP_O0"
-        test -s "$LL_HIP_O0"
     done
 done
 
