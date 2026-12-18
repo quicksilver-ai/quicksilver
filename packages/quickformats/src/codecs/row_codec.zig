@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const registry = @import("../registry.zig");
+const manifest = @import("../containers/manifest.zig");
 const common = @import("common.zig");
 const float_fp8 = @import("float_fp8.zig");
 const ocp_mx = @import("ocp_mx.zig");
@@ -13,6 +14,100 @@ const nf4 = @import("nf4.zig");
 const bitnet = @import("bitnet.zig");
 
 pub const QuantFormat = registry.QuantFormat;
+
+/// Canonical interleaved-block contract implemented by `dequantizeRow` for each `QuantFormat`.
+pub const InterleavedSpec = struct {
+    group_size: u32,
+    scale_dtype: manifest.ScaleDType,
+    zero_point: manifest.ZeroPointKind,
+    transform: manifest.TransformKind,
+    is_dense_float: bool,
+};
+
+/// Single-owner interleaved layout metadata for every `QuantFormat` supported by `dequantizeRow`.
+/// Exhaustive over `QuantFormat` (no `else` branch).
+pub fn interleavedSpec(fmt: QuantFormat) InterleavedSpec {
+    const bs: u32 = @intCast(fmt.blockSize());
+    return switch (fmt) {
+        .fp16, .bf16 => .{
+            .group_size = bs,
+            .scale_dtype = .none,
+            .zero_point = .none,
+            .transform = .none,
+            .is_dense_float = true,
+        },
+        .fp8_e4m3, .fp8_e5m2 => .{
+            .group_size = bs,
+            .scale_dtype = .f32,
+            .zero_point = .none,
+            .transform = .none,
+            .is_dense_float = false,
+        },
+        .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4 => .{
+            .group_size = bs,
+            .scale_dtype = .e8m0,
+            .zero_point = .none,
+            .transform = .none,
+            .is_dense_float = false,
+        },
+        .nvfp4 => .{
+            .group_size = bs,
+            .scale_dtype = .fp8_e4m3,
+            .zero_point = .none,
+            .transform = .none,
+            .is_dense_float = false,
+        },
+        .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 => .{
+            .group_size = bs,
+            .scale_dtype = .f32,
+            .zero_point = .symmetric,
+            .transform = .fwht_256,
+            .is_dense_float = false,
+        },
+        .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q4_g32, .mlx_q3_g64, .mlx_q2_g64 => .{
+            .group_size = bs,
+            .scale_dtype = .bf16,
+            .zero_point = .affine,
+            .transform = .none,
+            .is_dense_float = false,
+        },
+        .gguf_q8_0, .gguf_q6_k, .gguf_q4_0, .gguf_q3_k => .{
+            .group_size = bs,
+            .scale_dtype = .f16,
+            .zero_point = .symmetric,
+            .transform = .none,
+            .is_dense_float = false,
+        },
+        .gguf_q5_k, .gguf_q4_k, .gguf_q2_k => .{
+            .group_size = bs,
+            .scale_dtype = .f16,
+            .zero_point = .affine,
+            .transform = .none,
+            .is_dense_float = false,
+        },
+        .awq_int4_g128 => .{
+            .group_size = bs,
+            .scale_dtype = .f16,
+            .zero_point = .affine,
+            .transform = .none,
+            .is_dense_float = false,
+        },
+        .nf4_g64 => .{
+            .group_size = bs,
+            .scale_dtype = .f16,
+            .zero_point = .symmetric,
+            .transform = .none,
+            .is_dense_float = false,
+        },
+        .bitnet_i2_s => .{
+            .group_size = bs,
+            .scale_dtype = .f32,
+            .zero_point = .symmetric,
+            .transform = .none,
+            .is_dense_float = false,
+        },
+    };
+}
 
 /// Required output byte length for quantizing `num_elems` floats into `fmt`.
 /// Returns `error.InvalidShape` if `num_elems` is not a multiple of `fmt.blockSize()`.

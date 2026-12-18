@@ -35,17 +35,27 @@ pub const WeightPlan = struct {
         return init(layout, std.math.cast(usize, m.dims[0]) orelse return error.InvalidShape, file.tensorBytes(name) orelse return error.InvalidShape);
     }
 
-    /// Construct a `WeightPlan` from a typed `DTypeTag`.
+    /// Single-owner dense `DTypeTag -> WeightPlan.Layout` mapping.
     /// Rejects FP8/F64 with `error.UnsupportedDType` and packed integer/bool tags with `error.AmbiguousFormat`.
-    pub fn fromDTypeTag(tag: safetensors_meta.DTypeTag, width: usize, bytes: []const u8) !WeightPlan {
-        const layout: Layout = switch (tag) {
+    pub fn layoutForDTypeTag(tag: safetensors_meta.DTypeTag) !Layout {
+        return switch (tag) {
             .float32 => .f32_le,
             .float16 => .{ .blocks = .fp16 },
             .bfloat16 => .{ .blocks = .bf16 },
-            .f8_e4m3, .f8_e5m2, .float64 => return error.UnsupportedDType,
-            .bool_, .uint8, .int8, .uint16, .int16, .uint32, .int32, .uint64, .int64 => return error.AmbiguousFormat,
+            .f8_e4m3, .f8_e5m2, .float64 => error.UnsupportedDType,
+            .bool_, .uint8, .int8, .uint16, .int16, .uint32, .int32, .uint64, .int64 => error.AmbiguousFormat,
         };
-        return init(layout, width, bytes);
+    }
+
+    /// True iff `tag` is a dense floating-point dtype directly decodable by `WeightPlan`.
+    pub fn isSupportedDenseTag(tag: safetensors_meta.DTypeTag) bool {
+        return if (layoutForDTypeTag(tag)) |_| true else |_| false;
+    }
+
+    /// Construct a `WeightPlan` from a typed `DTypeTag`.
+    /// Rejects FP8/F64 with `error.UnsupportedDType` and packed integer/bool tags with `error.AmbiguousFormat`.
+    pub fn fromDTypeTag(tag: safetensors_meta.DTypeTag, width: usize, bytes: []const u8) !WeightPlan {
+        return init(try layoutForDTypeTag(tag), width, bytes);
     }
 
     /// Construct a `WeightPlan` from any Safetensors reader exposing `getMeta(name)` (with `raw_dtype: DTypeTag`)

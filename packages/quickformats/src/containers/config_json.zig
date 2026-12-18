@@ -28,6 +28,16 @@ pub const QuantMethod = enum {
     compressed_tensors,
     bitsandbytes,
     hint,
+
+    /// Single-owner parser for `quantization_config.quant_method` strings.
+    pub fn parseQuantMethod(name: []const u8) ?QuantMethod {
+        if (std.mem.eql(u8, name, "fp8")) return .fp8;
+        if (std.mem.eql(u8, name, "gptq")) return .gptq;
+        if (std.mem.eql(u8, name, "awq")) return .awq;
+        if (std.mem.eql(u8, name, "compressed-tensors")) return .compressed_tensors;
+        if (std.mem.eql(u8, name, "bitsandbytes")) return .bitsandbytes;
+        return null;
+    }
 };
 
 pub const MlxLayerKind = enum { inherit, unquantized, quantized };
@@ -57,11 +67,20 @@ pub const MlxQuant = struct {
 pub const Fp8 = struct {
     weight_block_size: ?[2]u32 = null,
     scale_fmt: []const u8 = "f32",
+    scale_fmt_set: bool = false,
     activation_scheme: ?[]const u8 = null,
     expert_dtype: ?[]const u8 = null,
 
     pub fn usesUe8m0Scales(self: *const Fp8) bool {
         return std.mem.eql(u8, self.scale_fmt, "ue8m0");
+    }
+
+    /// Canonical `manifest.ScaleDType` name when `scale_fmt` was explicitly declared in JSON,
+    /// or `null` if `scale_fmt` was omitted (so strict callers can fail closed).
+    pub fn canonicalScaleDTypeName(self: *const Fp8) ?[]const u8 {
+        if (!self.scale_fmt_set) return null;
+        if (self.usesUe8m0Scales()) return "e8m0";
+        return self.scale_fmt;
     }
 
     pub fn has32x32Blocks(self: *const Fp8) bool {
@@ -176,6 +195,9 @@ pub const PleNgramTable = struct {
 pub const Config = struct {
     arena: std.heap.ArenaAllocator,
     quant_method: ?[]const u8 = null,
+    has_quantization_block: bool = false,
+    has_quantization_config_block: bool = false,
+    quantization_config_method: ?[]const u8 = null,
     mlx: ?MlxQuant = null,
     fp8: ?Fp8 = null,
     gptq: ?Gptq = null,
@@ -196,11 +218,7 @@ pub const Config = struct {
     pub fn method(self: *const Config) QuantMethod {
         if (self.mlx != null) return .mlx;
         if (self.quant_method) |name| {
-            if (std.mem.eql(u8, name, "fp8")) return .fp8;
-            if (std.mem.eql(u8, name, "gptq")) return .gptq;
-            if (std.mem.eql(u8, name, "awq")) return .awq;
-            if (std.mem.eql(u8, name, "compressed-tensors")) return .compressed_tensors;
-            if (std.mem.eql(u8, name, "bitsandbytes")) return .bitsandbytes;
+            if (QuantMethod.parseQuantMethod(name)) |qm| return qm;
         }
         if (self.hint4l_quant != null or self.hint8_quant != null or self.hint8_trunk != null or
             self.ple_ngram_quant != null or self.ple_ngram_table != null) return .hint;
@@ -222,13 +240,20 @@ pub const Config = struct {
         const root = &parsed.value.object;
 
         if (findBlock(root, "quantization")) |quant_val| {
+            cfg.has_quantization_block = true;
             cfg.mlx = try parseMlx(a, quant_val);
-        } else if (findBlock(root, "quantization_config")) |qc_val| {
+        }
+        if (findBlock(root, "quantization_config")) |qc_val| {
+            cfg.has_quantization_config_block = true;
             if (qc_val.* != .object) return Error.InvalidConfig;
             if (qc_val.object.getPtr("quant_method")) |method_val| {
-                cfg.quant_method = try dupString(a, method_val);
-                try parseQuantMethodBlock(a, &cfg, &qc_val.object, cfg.quant_method.?);
-            } else {
+                const qm = try dupString(a, method_val);
+                cfg.quantization_config_method = qm;
+                if (!cfg.has_quantization_block) {
+                    cfg.quant_method = qm;
+                    try parseQuantMethodBlock(a, &cfg, &qc_val.object, qm);
+                }
+            } else if (!cfg.has_quantization_block) {
                 cfg.mlx = try parseMlx(a, qc_val);
             }
         }
@@ -382,7 +407,10 @@ fn parseQuantMethodBlock(a: Allocator, cfg: *Config, obj: *const ObjectMap, meth
             if (size.len != 2) return Error.InvalidConfig;
             fp8.weight_block_size = .{ size[0], size[1] };
         }
-        if (try parseOptStr(a, obj, "scale_fmt")) |fmt| fp8.scale_fmt = fmt;
+        if (try parseOptStr(a, obj, "scale_fmt")) |fmt| {
+            fp8.scale_fmt = fmt;
+            fp8.scale_fmt_set = true;
+        }
         fp8.activation_scheme = try parseOptStr(a, obj, "activation_scheme");
         fp8.expert_dtype = try parseOptStr(a, obj, "expert_dtype");
         cfg.fp8 = fp8;

@@ -10,6 +10,7 @@ const registry = @import("registry.zig");
 const safetensors_meta = @import("containers/safetensors_meta.zig");
 const gguf = @import("containers/gguf.zig");
 const manifest = @import("containers/manifest.zig");
+const row_codec = @import("codecs/row_codec.zig");
 const decode_cpu = @import("decode_cpu.zig");
 
 pub const MAX_DIMS: usize = safetensors_meta.MAX_DIMS;
@@ -167,14 +168,31 @@ pub const Encoding = struct {
     }
 
     /// True iff `decode_cpu.WeightPlan` implements CPU reference decoding for this exact
-    /// `(format, storage)` pair. Split MLX/FP8/MXFP/INT8 layouts return `false` until `#183`.
+    /// encoding (format, storage, orientation, group_size, block_m, scale_layout, scale_dtype,
+    /// zero_point, transform, pack_order). Refuses any layout field not implemented by
+    /// `decode_cpu.WeightPlan` / `row_codec.dequantizeRow`, and refuses all split layouts until `#183`.
     pub fn canDecodeCpu(self: Encoding) bool {
+        if (self.orientation != .row_major_nt) return false;
+        if (self.pack_order != .default) return false;
+        if (self.block_m != 1) return false;
         return switch (self.format) {
-            .dense => |tag| self.storage == .raw_dense and switch (tag) {
-                .float32, .float16, .bfloat16 => true,
-                else => false,
+            .dense => |tag| self.storage == .raw_dense and
+                decode_cpu.WeightPlan.isSupportedDenseTag(tag) and
+                self.group_size == 0 and
+                self.scale_layout == .none and
+                self.scale_dtype == .none and
+                self.zero_point == .none and
+                self.transform == .none,
+            .quant => |qf| blk: {
+                if (self.storage != .interleaved_blocks) break :blk false;
+                const spec = row_codec.interleavedSpec(qf);
+                const want_scale_layout: ScaleLayout = if (spec.is_dense_float) .none else .inline_block;
+                break :blk self.group_size == spec.group_size and
+                    self.scale_layout == want_scale_layout and
+                    self.scale_dtype == spec.scale_dtype and
+                    self.zero_point == spec.zero_point and
+                    self.transform == spec.transform;
             },
-            .quant => self.storage == .interleaved_blocks,
             .int8_sym => false,
         };
     }
@@ -195,13 +213,20 @@ pub const WeightDescriptor = struct {
     }
 
     /// Construct a CPU reference `WeightPlan` for this descriptor against shard byte buffers.
-    /// Refuses split layouts (split MLX, split FP8, split MXFP, int8_sym) with
-    /// `error.UnsupportedDecodeLayout` until per-format split decoders land in `#183`.
+    /// Refuses split layouts and any non-canonical orientation, transform, pack_order, zero_point,
+    /// scale_dtype, or external companion slots with `error.UnsupportedDecodeLayout`.
     pub fn toCpuWeightPlan(
         self: *const WeightDescriptor,
         shard_buffers: []const []const u8,
     ) !decode_cpu.WeightPlan {
         if (!self.encoding.canDecodeCpu()) return error.UnsupportedDecodeLayout;
+        if (self.storage.scales != null or
+            self.storage.biases_or_zeros != null or
+            self.storage.aux[0] != null or
+            self.storage.aux[1] != null)
+        {
+            return error.UnsupportedDecodeLayout;
+        }
         if (self.logical_ndim == 0) return error.InvalidShape;
         const data_ref = self.storage.data;
         if (data_ref.shard_idx >= shard_buffers.len) return error.InvalidShardIndex;
@@ -213,12 +238,7 @@ pub const WeightDescriptor = struct {
 
         const width = std.math.cast(usize, self.logical_shape[self.logical_ndim - 1]) orelse return error.InvalidShape;
         const layout: decode_cpu.WeightPlan.Layout = switch (self.encoding.format) {
-            .dense => |tag| switch (tag) {
-                .float32 => .f32_le,
-                .float16 => .{ .blocks = .fp16 },
-                .bfloat16 => .{ .blocks = .bf16 },
-                else => return error.UnsupportedDecodeLayout,
-            },
+            .dense => |tag| decode_cpu.WeightPlan.layoutForDTypeTag(tag) catch return error.UnsupportedDecodeLayout,
             .quant => |qf| .{ .blocks = qf },
             .int8_sym => return error.UnsupportedDecodeLayout,
         };

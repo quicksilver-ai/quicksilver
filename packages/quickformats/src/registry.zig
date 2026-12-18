@@ -164,4 +164,32 @@ pub const QuantFormat = enum {
     pub fn name(self: QuantFormat) []const u8 {
         return @tagName(self);
     }
+
+    pub const MlxAffineParams = struct {
+        bits: u32,
+        group_size: u32,
+    };
+
+    /// Canonical `(bits, group_size)` parameters for MLX affine formats (`null` for other families).
+    pub fn mlxAffineParams(self: QuantFormat) ?MlxAffineParams {
+        const gs: u32 = @intCast(self.blockSize());
+        return switch (self) {
+            .mlx_q8_g64 => .{ .bits = 8, .group_size = gs },
+            .mlx_q6_g64 => .{ .bits = 6, .group_size = gs },
+            .mlx_q4_g64, .mlx_q4_g32 => .{ .bits = 4, .group_size = gs },
+            .mlx_q3_g64 => .{ .bits = 3, .group_size = gs },
+            .mlx_q2_g64 => .{ .bits = 2, .group_size = gs },
+            else => null,
+        };
+    }
+
+    /// Resolve an MLX affine `QuantFormat` from its canonical `(bits, group_size)` pair.
+    pub fn fromMlxAffineParams(bits: u32, group_size: u32) ?QuantFormat {
+        for (ALL) |qf| {
+            if (qf.mlxAffineParams()) |p| {
+                if (p.bits == bits and p.group_size == group_size) return qf;
+            }
+        }
+        return null;
+    }
 };
