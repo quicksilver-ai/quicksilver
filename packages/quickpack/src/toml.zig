@@ -306,7 +306,10 @@ const Parser = struct {
         errdefer self.freeKeyPath(&path);
 
         const first = try self.parseSimpleKey();
-        try path.append(self.allocator, first);
+        path.append(self.allocator, first) catch |e| {
+            self.allocator.free(first);
+            return e;
+        };
 
         while (true) {
             self.skipWs();
@@ -315,7 +318,10 @@ const Parser = struct {
             self.skipWs();
             if (path.items.len >= self.limits.max_depth) return Error.MaxDepthExceeded;
             const seg = try self.parseSimpleKey();
-            try path.append(self.allocator, seg);
+            path.append(self.allocator, seg) catch |e| {
+                self.allocator.free(seg);
+                return e;
+            };
         }
         return path;
     }
@@ -554,8 +560,10 @@ const Parser = struct {
                 return arr;
             }
             var item = try self.parseValue(depth + 1);
-            errdefer item.deinit(self.allocator);
-            try arr.items.append(self.allocator, item);
+            arr.items.append(self.allocator, item) catch |e| {
+                item.deinit(self.allocator);
+                return e;
+            };
 
             self.skipWsAndNewlines();
             if (self.eof()) return Error.InvalidToml;

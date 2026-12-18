@@ -4831,6 +4831,11 @@ test "toml (#453): single owner parser handles sections, arrays, inline tables, 
     try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "[package]\nlicense = MIT\n", .{}));
     try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "[project]\nlicense = { text = \"MIT\", }\n", .{}));
     try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "[package]\nname = \"bad\x00nul\"\n", .{}));
+    // Malformed arrays with heap-owning items must return InvalidToml with zero leaks/double-frees (#492).
+    try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "a = [\"x\"\n", .{}));
+    try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "a = [\"x\"\n \"y\"]\n", .{}));
+    try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "a = [{x=\"y\"}\n", .{}));
+    try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "a = [[\"x\", [\"y\"]\n", .{}));
     try std.testing.expectError(toml.Error.MaxBytesExceeded, toml.parse(alloc, "[package]\nname = \"too-big\"\n", .{ .max_bytes = 8 }));
 
     var deep: std.ArrayListUnmanaged(u8) = .empty;
