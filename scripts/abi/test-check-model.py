@@ -517,6 +517,34 @@ class CheckModelBinary(unittest.TestCase):
         self.assertIn('/usr/bin/xcrun', broken_xcrun.stderr)
         self.assertNotIn('references exported', broken_xcrun.stdout)
 
+    def test_print_exports_single_reader(self):
+        result = run_check(args=('--print-exports', '--exports-lib', self.provider))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ['mlx_add', 'mlx_empty', 'mlx_test_library_only'],
+        )
+        self.assertRegex(result.stderr.splitlines()[0], r'^llvm-nm: /\S+ \(.+\)$')
+
+        nomarker = self.build_library(
+            'nomarker_print',
+            'export fn mlx_add(x: c_int) c_int { return x + 1; }\n',
+            dynamic=True,
+        )
+        bad = run_check(args=('--print-exports', '--exports-lib', nomarker))
+        self.assertNotEqual(bad.returncode, 0, bad.stdout + bad.stderr)
+        self.assertIn('unverified:', bad.stderr)
+        self.assertIn('qs_ext_', bad.stderr)
+        self.assertEqual(bad.stdout.strip(), '')
+
+        obj = self.compile_c_obj('extra_for_print', 'extern int mlx_add(int); int f(int x){return mlx_add(x);}\n')
+        extra = run_check(obj, args=('--print-exports', '--exports-lib', self.provider))
+        self.assertEqual(extra.returncode, 2, extra.stdout + extra.stderr)
+
+        abi_script = (ROOT / 'scripts' / 'check-mlx-abi.sh').read_text()
+        self.assertIn('check-model.py --print-exports --exports-lib', abi_script)
+        self.assertNotIn('nm -gU', abi_script)
+
 
 if __name__ == '__main__':
     unittest.main()

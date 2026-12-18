@@ -25,7 +25,9 @@ import sys
 
 DYNAMIC_LOADERS = {
     'dlopen', 'dlsym', 'dlvsym', 'dlopen_preflight', 'dlopen_from',
-    'dlopen_audited',
+    'dlopen_audited', '__libc_dlsym', '__libc_dlopen_mode',
+    '_dyld_lookup_and_bind', '_dyld_lookup_and_bind_with_hint',
+    '_dyld_lookup_and_bind_fully',
     'NSAddImage', 'NSLookupSymbolInImage', 'NSAddressOfSymbol',
     'NSCreateObjectFileImageFromFile', 'NSLinkModule',
     'NSLookupSymbolInModule',
@@ -158,10 +160,26 @@ def load_lib_exports(llvm_nm, path):
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('binaries', nargs='+', type=Path, help='compiled objects, archives, libraries or executables')
+parser.add_argument('binaries', nargs='*', type=Path, help='compiled objects, archives, libraries or executables')
 parser.add_argument('--exports-lib', type=Path, required=True,
                     help='compiled Quicksilver library whose defined mlx_* symbols form the allowlist')
+parser.add_argument('--print-exports', action='store_true',
+                    help='print the sorted exported mlx_* symbols of --exports-lib (one per line) and exit')
 args = parser.parse_args()
+
+if args.print_exports:
+    if args.binaries:
+        parser.error('--print-exports does not accept positional binaries')
+    llvm_nm = find_llvm_nm()
+    version_line = llvm_nm_version(llvm_nm)
+    print(f'llvm-nm: {llvm_nm} ({version_line})', file=sys.stderr)
+    exports = load_lib_exports(llvm_nm, args.exports_lib)
+    for name in sorted(exports):
+        print(name)
+    sys.exit(0)
+
+if not args.binaries:
+    parser.error('the following arguments are required: binaries')
 
 for binary in args.binaries:
     check_input(binary)
