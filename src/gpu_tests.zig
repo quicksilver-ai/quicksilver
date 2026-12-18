@@ -876,6 +876,217 @@ test "gpu: denseSdpaSplitKBf16 parity vs denseSdpaBf16 + strided KV + 0-ULP repe
     }
 }
 
+test "gpu: denseSdpaSplitKBf16 rejects inconsistent k/v/out shapes" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const B: i32 = 1;
+    const HQ: i32 = 2;
+    const HKV: i32 = 1;
+    const SQ: i32 = 1;
+    const SK: i32 = 512;
+    const D: i32 = 256;
+    const n_splits: u32 = 4;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const k = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const v = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const out = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const pm = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+    const pl = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+    const po = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .float32);
+
+    for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.5);
+    for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.5);
+    for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.25);
+
+    // Each case isolates one clause of the shape guard so that dropping any one clause lets it
+    // through: K/V batch both differ from Q; K/V D both differ from Q; only V differs from K;
+    // only K differs from Q's batch; only out differs from Q in each of its four dimensions.
+    var k_d128 = k;
+    k_d128.shape[3] = 128;
+    var k_b2 = k;
+    k_b2.shape[0] = 2;
+    var v_d128 = v;
+    v_d128.shape[3] = 128;
+    var v_b2 = v;
+    v_b2.shape[0] = 2;
+    var v_bad = v;
+    v_bad.shape[2] = 256;
+    var v_bad_b = v;
+    v_bad_b.shape[0] = 2;
+    var v_bad_hkv = v;
+    v_bad_hkv.shape[1] = 2;
+    var out_bad = out;
+    out_bad.shape[1] = 4;
+    var out_bad_b = out;
+    out_bad_b.shape[0] = 2;
+    var out_bad_sq = out;
+    out_bad_sq.shape[2] = 2;
+    var out_bad_d = out;
+    out_bad_d.shape[3] = 128;
+
+    var accepted = [_]bool{ false, false, false, false, false, false, false, false, false, false };
+    const bad_cases = [_][3]qs.Tensor{
+        // k.shape[0] != q.shape[0] (v matches k and out matches q, so only this clause catches it)
+        .{ k_b2, v_b2, out },
+        // k.shape[3] != q.shape[3] (v matches k and out matches q, so only this clause catches it)
+        .{ k_d128, v_d128, out },
+        // v.shape[0] != k.shape[0] (k and out match q)
+        .{ k, v_bad_b, out },
+        // v.shape[1] != k.shape[1]
+        .{ k, v_bad_hkv, out },
+        // v.shape[2] != k.shape[2]
+        .{ k, v_bad, out },
+        // v.shape[3] != k.shape[3] (k matches q)
+        .{ k, v_d128, out },
+        // out.shape[0] != q.shape[0]
+        .{ k, v, out_bad_b },
+        // out.shape[1] != q.shape[1]
+        .{ k, v, out_bad },
+        // out.shape[2] != q.shape[2]
+        .{ k, v, out_bad_sq },
+        // out.shape[3] != q.shape[3]
+        .{ k, v, out_bad_d },
+    };
+    for (bad_cases, 0..) |c, ci| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, c[0], c[1], pm, pl, po, c[2], scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (res) |_| {
+            accepted[ci] = true;
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidShape, err);
+        }
+    }
+    std.debug.print("\n[denseSdpaSplitKBf16 invalid shape accepted flags] {any}\n", .{accepted});
+    for (accepted) |a| try std.testing.expect(!a);
+}
+
+test "gpu: denseSdpaSplitKBf16 rejects undersized partial buffers instead of writing past them" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const B: i32 = 1;
+    const HQ: i32 = 2;
+    const HKV: i32 = 1;
+    const SQ: i32 = 1;
+    const SK: i32 = 512;
+    const D: i32 = 256;
+    const n_splits: u32 = 4;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const k = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const v = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const out = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const pm = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+    const pl = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+
+    for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.5);
+    for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.5);
+    for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.25);
+
+    // partial_o sized for one split short (B*HQ*SQ*(n_splits-1)*D elements) must be rejected
+    // instead of the GPU kernel writing its last split past the buffer into the following guard.
+    const po_short_count: i32 = B * HQ * SQ * @as(i32, @intCast(n_splits - 1)) * D;
+    const po_short = try arena.allocTensor(&.{po_short_count}, .float32);
+    const guard = try arena.allocTensor(&.{1024}, .uint32);
+    for (guard.hostSlice(u32).?) |*x| x.* = 0xDEAD_BEEF;
+    var accepted = false;
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm, pl, po_short, out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (res) |_| {
+            accepted = true;
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidShape, err);
+        }
+    }
+    var clobbered: usize = 0;
+    for (guard.hostSlice(u32).?) |x| {
+        if (x != 0xDEAD_BEEF) clobbered += 1;
+    }
+    std.debug.print("\n[denseSdpaSplitKBf16 undersized partial_o] accepted={} clobbered_guard_u32={d}\n", .{ accepted, clobbered });
+    try std.testing.expect(!accepted);
+    try std.testing.expectEqual(@as(usize, 0), clobbered);
+
+    // Undersized partial_m and partial_l must also be rejected (the merge stage reads them).
+    const small_pm = try arena.allocTensor(&.{ @as(i32, @intCast(B * HQ * SQ * (n_splits - 1))) }, .float32);
+    const small_pl = try arena.allocTensor(&.{ @as(i32, @intCast(B * HQ * SQ * (n_splits - 1))) }, .float32);
+    const po_full = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .float32);
+    var accepted_ml = [_]bool{ false, false };
+    for ([_][3]qs.Tensor{ .{ small_pm, pl, po_full }, .{ pm, small_pl, po_full } }, 0..) |trio, ti| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const r = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, trio[0], trio[1], trio[2], out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (r) |_| {
+            accepted_ml[ti] = true;
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidShape, err);
+        }
+    }
+    try std.testing.expect(!accepted_ml[0]);
+    try std.testing.expect(!accepted_ml[1]);
+
+    // Wrong dtype for any partial buffer must be rejected with InvalidDType (the kernels read
+    // float32 and write float32 out of the mismatched buffer layout).
+    var pm_bf16 = pm;
+    pm_bf16.dtype = .bfloat16;
+    var pl_bf16 = pl;
+    pl_bf16.dtype = .bfloat16;
+    var po_bf16 = po_full;
+    po_bf16.dtype = .bfloat16;
+    var accepted_dt = [_]bool{ false, false, false };
+    for ([_][3]qs.Tensor{ .{ pm_bf16, pl, po_full }, .{ pm, pl_bf16, po_full }, .{ pm, pl, po_bf16 } }, 0..) |trio, ti| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const r = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, trio[0], trio[1], trio[2], out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (r) |_| {
+            accepted_dt[ti] = true;
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidDType, err);
+        }
+    }
+    for (accepted_dt) |a| try std.testing.expect(!a);
+
+    // Non-row-contiguous partial buffers must be rejected with InvalidShape.
+    var pm_strided = pm;
+    pm_strided.strides[3] = 2;
+    var pl_strided = pl;
+    pl_strided.strides[3] = 2;
+    var po_strided = po_full;
+    po_strided.strides[4] = 2;
+    var accepted_nc = [_]bool{ false, false, false };
+    for ([_][3]qs.Tensor{ .{ pm_strided, pl, po_full }, .{ pm, pl_strided, po_full }, .{ pm, pl, po_strided } }, 0..) |trio, ti| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const r = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, trio[0], trio[1], trio[2], out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (r) |_| {
+            accepted_nc[ti] = true;
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidShape, err);
+        }
+    }
+    for (accepted_nc) |a| try std.testing.expect(!a);
+}
+
 test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_slice_update_inplace, TinyConstRing, takeAxisVec16Bf16)" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
