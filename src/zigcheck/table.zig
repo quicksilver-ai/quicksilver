@@ -990,10 +990,6 @@ pub const rows = [_]Row{
                     .{ .exact = "parseRopeLayout" },
                     .{ .camel_prefix = "validate" },
                 },
-                .exclude = &.{
-                    // Owner helper called by `llm.Step` after PR 2b (`op_contract.validateInputs`).
-                    .{ .exact = "validateInputs" },
-                },
             },
         },
     },
@@ -1163,6 +1159,9 @@ pub const rows = [_]Row{
             },
         },
     },
+    // Known fail-closed rejections in OA-V2 (tracked alongside the OA-V2b fail-closed rewrite):
+    // - `return switch (v.route) { ... }` (must be a statement-level `switch (v.route)`)
+    // - `anytype` parameters on any `pub fn` in `op_args_scope`, even without `*Encoder`
     .{
         .id = "OA-V2",
         .added_by = "op-args-1b",

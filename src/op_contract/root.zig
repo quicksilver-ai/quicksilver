@@ -77,14 +77,13 @@ pub const DType = enum(u8) {
         };
     }
 
-    pub fn bitFromTag(raw: u8) u32 {
-        if (raw >= 32) return 0;
-        return @as(u32, 1) << @as(u5, @intCast(raw));
-    }
-
     pub fn bit(self: DType) u32 {
-        comptime std.debug.assert(std.enums.values(DType).len <= 32);
-        return bitFromTag(@backingInt(self));
+        comptime {
+            for (std.enums.values(DType)) |dt| {
+                std.debug.assert(@backingInt(dt) < 32);
+            }
+        }
+        return @as(u32, 1) << @as(u5, @intCast(@backingInt(self)));
     }
 };
 
@@ -768,12 +767,15 @@ test "op_contract: layoutOf, computeSpan, negative strides, overflow, and overla
     );
     try testing.expectError(Error.InvalidShape, layoutOf(i64_overflow_strided));
 
-    // Guard DType.bit() / bitFromTag() for raw tags >= 32 (fails closed to 0 instead of shifting UB).
+    // Verify every DType enum tag stays < 32 and maps to a unique power-of-two bit.
+    var seen_bits: u32 = 0;
     for (std.enums.values(DType)) |dt| {
-        try testing.expectEqual(dt.bit(), DType.bitFromTag(@backingInt(dt)));
+        try testing.expect(@backingInt(dt) < 32);
+        const b = dt.bit();
+        try testing.expectEqual(@as(u32, 1) << @as(u5, @intCast(@backingInt(dt))), b);
+        try testing.expectEqual(@as(u32, 0), seen_bits & b);
+        seen_bits |= b;
     }
-    try testing.expectEqual(@as(u32, 0), DType.bitFromTag(32));
-    try testing.expectEqual(@as(u32, 0), DType.bitFromTag(255));
 
     // Negative dim and ndim > MAX_DIMS fail closed.
     try testing.expectError(Error.InvalidShape, layoutOf(makeFacts(.bfloat16, &.{ 4, -1 }, null, 0x1000, 0)));

@@ -40,8 +40,6 @@ pub const NON_NAME_BUILTIN_ARGS = [_]NonNameBuiltinArg{
     .{ .builtin = "@as", .arg_index = 1 },
     .{ .builtin = "@TypeOf", .arg_index = null },
     .{ .builtin = "@memcpy", .arg_index = 1 },
-    .{ .builtin = "@Struct", .arg_index = 1 },
-    .{ .builtin = "@call", .arg_index = 1 },
     .{ .builtin = "@call", .arg_index = 2 },
 };
 
@@ -215,8 +213,9 @@ pub fn optionsNameIsLiteral(allocator: std.mem.Allocator, tree: *const Ast, opts
 }
 
 /// Checks whether a name-slice argument (e.g. arg 2 of `@Struct` / `@Union` / `@Enum`) is a
-/// literal tuple or array whose elements are ALL string literals (including empty `&.{}`).
-/// Returns `false` if the slice itself or any element is computed (triggering `ZC-COMPUTED`).
+/// literal tuple or array whose elements are ALL string literals (including untyped empty `&.{}`).
+/// Returns `false` if the slice itself or any element is computed (triggering `ZC-COMPUTED`;
+/// typed empty slices such as `&[_][]const u8{}` also fail closed here).
 pub fn nameSliceIsAllLiteral(allocator: std.mem.Allocator, tree: *const Ast, slice_node: Ast.Node.Index) !bool {
     const unwrapped = unwrapNameSlice(tree, slice_node);
     var abuf: [2]Ast.Node.Index = undefined;
