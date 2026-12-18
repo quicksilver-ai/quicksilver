@@ -1077,6 +1077,9 @@ pub const BatchDraftPool = struct {
             .uniform_width = if (pad_uniform) max_w else 0,
         };
 
+        // Validate every slot and fill all output rows before mutating any slot state so a
+        // failure part-way through leaves the pool untouched.
+        var slot_targets: [MAX_POOL_SLOTS]*PoolSlot = undefined;
         var cursor: usize = 0;
         for (slot_ids, trees, 0..) |sid, t, i| {
             const s = self.findSlotMut(sid) orelse return DrafterError.SlotNotFound;
@@ -1088,7 +1091,7 @@ pub const BatchDraftPool = struct {
             batch.slot_widths[i] = t.len;
             batch.slot_strides[i] = @intCast(stride);
 
-            const base_pos: i32 = @intCast(s.kv_pos);
+            const base_pos: i32 = std.math.cast(i32, s.kv_pos) orelse return DrafterError.InvalidShape;
             _ = t.fillTokenAndPositions(
                 base_pos,
                 out_tokens[cursor .. cursor + n],
@@ -1103,7 +1106,7 @@ pub const BatchDraftPool = struct {
 
             if (pad_uniform and n < stride) {
                 const pad_tok = t.nodes[0].token_id;
-                const pad_pos = base_pos + @as(i32, t.max_depth);
+                const pad_pos = std.math.add(i32, base_pos, @as(i32, t.max_depth)) catch return DrafterError.InvalidShape;
                 for (n..stride) |j| {
                     out_tokens[cursor + j] = pad_tok;
                     out_positions[cursor + j] = pad_pos;
@@ -1111,9 +1114,13 @@ pub const BatchDraftPool = struct {
                 }
             }
 
-            s.pending_width = t.len;
-            s.anchor_token = t.nodes[0].token_id;
+            slot_targets[i] = s;
             cursor += stride;
+        }
+
+        for (slot_ids, trees, 0..) |_, t, i| {
+            slot_targets[i].pending_width = t.len;
+            slot_targets[i].anchor_token = t.nodes[0].token_id;
         }
 
         return batch;

@@ -642,3 +642,92 @@ test "quickdraft.c_abi: extern struct size/offset pins and end-to-end qd_* FFI r
     try std.testing.expectEqual(@as(u32, 19), kv_op.kv_new_pos);
     try std.testing.expectEqual(@as(u16, 2), kv_op.accepted_drafts);
 }
+
+test "quickdraft.drafters: BatchDraftPool.packTrees leaves slots unchanged on failure" {
+    const c = qd.c_abi;
+    var pool = try qd.BatchDraftPool.init(4);
+    try pool.registerSlot(7, 100, 10, 55, .dflash2);
+    try pool.registerSlot(8, 200, 10, 66, .dflash2);
+    var t1 = try qd.TreeDraft.fromLinearDraft(55, &.{ 11, 22 });
+    var t2 = try qd.TreeDraft.fromLinearDraft(66, &.{33});
+    var toks: [16]i32 = undefined;
+    var pos: [16]i32 = undefined;
+
+    // 1. Missing later slot id: SlotNotFound, earlier slot untouched.
+    {
+        const ptrs = [_]*const qd.TreeDraft{ &t1, &t2 };
+        const sids = [_]u32{ 7, 999 };
+        try std.testing.expectError(qd.DrafterError.SlotNotFound, pool.packTrees(&sids, &ptrs, false, &toks, &pos, null));
+        const s7 = pool.slotState(7).?;
+        try std.testing.expectEqual(@as(u16, 0), s7.pending_width);
+        try std.testing.expectEqual(@as(i32, 55), s7.anchor_token);
+        try std.testing.expectEqual(@as(u32, 100), s7.kv_pos);
+    }
+
+    // 2. Mid-loop position overflow (InvalidShape): slot 7 comes before slot 8 whose kv_pos is maxInt(i32).
+    {
+        var pool_ovf = try qd.BatchDraftPool.init(4);
+        try pool_ovf.registerSlot(7, 100, 10, 55, .dflash2);
+        try pool_ovf.registerSlot(8, std.math.maxInt(i32), 10, 66, .dflash2);
+        var deep = try qd.TreeDraft.fromLinearDraft(66, &.{33});
+        const ptrs = [_]*const qd.TreeDraft{ &t1, &deep };
+        const sids = [_]u32{ 7, 8 };
+        try std.testing.expectError(qd.DrafterError.InvalidShape, pool_ovf.packTrees(&sids, &ptrs, false, &toks, &pos, null));
+        const s7 = pool_ovf.slotState(7).?;
+        try std.testing.expectEqual(@as(u16, 0), s7.pending_width);
+        try std.testing.expectEqual(@as(i32, 55), s7.anchor_token);
+    }
+
+    // 3. C ABI: qd_batch_pool_pack_trees with a missing slot returns QD_ERR_NOT_FOUND and leaves slot 7 unchanged.
+    {
+        const cpool = c.qd_batch_pool_create(4) orelse return error.UnexpectedNull;
+        defer c.qd_batch_pool_destroy(cpool);
+        const scfg = c.QdSlotConfig{ .slot_id = 7, .initial_kv_pos = 100, .max_new_tokens = 10, .anchor_token = 55, .drafter_kind = 0 };
+        try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(cpool, &scfg));
+        const ct1 = c.qd_tree_create() orelse return error.UnexpectedNull;
+        defer c.qd_tree_destroy(ct1);
+        const ct2 = c.qd_tree_create() orelse return error.UnexpectedNull;
+        defer c.qd_tree_destroy(ct2);
+        try std.testing.expectEqual(c.QD_OK, c.qd_tree_from_linear(ct1, 55, &.{ 11, 22 }, 2));
+        try std.testing.expectEqual(c.QD_OK, c.qd_tree_from_linear(ct2, 66, &.{33}, 1));
+        const sids = [_]u32{ 7, 999 };
+        const tptrs = [_]?*const c.QdTree{ ct1, ct2 };
+        var ot: [16]i32 = undefined;
+        var op: [16]i32 = undefined;
+        var ooff: [2]u32 = undefined;
+        var owid: [2]u16 = undefined;
+        var info: c.QdPackedBatchInfo = .{};
+        try std.testing.expectEqual(
+            c.QD_ERR_NOT_FOUND,
+            c.qd_batch_pool_pack_trees(cpool, &sids, &tptrs, 2, false, &ot, &op, null, &ooff, &owid, ot.len, &info),
+        );
+        // A subsequent valid pack for slot 7 alone must pack with pending_width 0: rewind_from = kv_new.
+        const ok_sids = [_]u32{7};
+        const ok_tptrs = [_]?*const c.QdTree{ct1};
+        try std.testing.expectEqual(
+            c.QD_OK,
+            c.qd_batch_pool_pack_trees(cpool, &ok_sids, &ok_tptrs, 1, false, &ot, &op, null, &ooff, &owid, ot.len, &info),
+        );
+        var vres: c.QdVerifyResult = .{};
+        const argmax = [_]i32{ 11, 22, 77 };
+        try std.testing.expectEqual(c.QD_OK, c.qd_verify_greedy(ct1, &argmax, argmax.len, null, 0, 0, &vres));
+        var kv_op: c.QdSlotKvOp = .{};
+        try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_commit_slot(cpool, 7, &vres, &kv_op));
+        try std.testing.expectEqual(@as(u32, 100), kv_op.kv_anchor_pos);
+        try std.testing.expectEqual(@as(u32, 103), kv_op.kv_new_pos);
+        try std.testing.expectEqual(@as(u32, 103), kv_op.kv_rewind_from);
+    }
+
+    // 4. Valid multi-slot pack control: both slots get pending_width and anchor_token set.
+    {
+        const ptrs = [_]*const qd.TreeDraft{ &t1, &t2 };
+        const sids = [_]u32{ 7, 8 };
+        const packed_batch = try pool.packTrees(&sids, &ptrs, false, &toks, &pos, null);
+        try std.testing.expectEqual(@as(usize, 2), packed_batch.slot_count);
+        try std.testing.expectEqual(@as(usize, 5), packed_batch.total_tokens);
+        try std.testing.expectEqual(@as(u16, 3), pool.slotState(7).?.pending_width);
+        try std.testing.expectEqual(@as(i32, 55), pool.slotState(7).?.anchor_token);
+        try std.testing.expectEqual(@as(u16, 2), pool.slotState(8).?.pending_width);
+        try std.testing.expectEqual(@as(i32, 66), pool.slotState(8).?.anchor_token);
+    }
+}
