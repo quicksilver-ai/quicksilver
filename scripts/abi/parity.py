@@ -9,6 +9,7 @@ provider's headers, runs each in its own process and compares every row's bytes.
   parity.py --check                          check the table and the test map (no GPU)
   parity.py --write                          rewrite docs/METAL-TESTS.tsv
 """
+import itertools
 import math
 import os
 from pathlib import Path
@@ -43,8 +44,8 @@ def scaffold(name):
 
 
 # What each form reads from its row: (seeds, (min rank, max rank), param). param is None for '-',
-# 'dtype' for a dtype make() builds, or the tuple of integers the form accepts. Rows with dtype '-'
-# have rank 0.
+# 'dtype' for a dtype make() builds, 'int' for a decimal int below 2^31, or the tuple of integers
+# the form accepts. Rows with dtype '-' have rank 0.
 ANY = (1, 6)
 FORMS = {
     'unary': (1, ANY, None), 'binary': (2, ANY, None), 'flag': (1, ANY, None),
@@ -71,9 +72,9 @@ FORMS = {
     'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
     'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
     'gather_mm': (2, (3, 3), None), 'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)),
-    'segmented_mm': (2, (2, 2), None), 'block_masked_mm': (2, (2, 2), None), 'qqmm': (2, (2, 2), None),
+    'segmented_mm': (2, (2, 2), None), 'block_masked_mm': (2, (2, 2), 'int'), 'qqmm': (2, (2, 2), None),
     'gather_qqmm': (2, (3, 3), None), 'gemv': (2, (2, 2), None), 'addmm': (2, (2, 2), None),
-    'rms_norm': (2, (4, 4), None), 'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), None),
+    'rms_norm': (2, (4, 4), None), 'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
     'softmax_last': (1, ANY, None), 'sdpa': (3, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
 }
@@ -121,6 +122,7 @@ def load_table():
         if len(seeds) != count or not low <= len(dims) <= high:
             fail(f'{rid}: form {form} takes {count} seeds and rank {low} to {high}')
         if not (param == '-' if kind is None else param in BUILT if kind == 'dtype'
+                else DECIMAL.fullmatch(param) and int(param) <= MAX_SEED if kind == 'int'
                 else DECIMAL.fullmatch(param) and int(param) in kind):
             fail(f'{rid}: form {form} takes param {kind or "-"}')
         if form in GENERIC and len(exports) != 1:
@@ -250,10 +252,10 @@ def parse(provider, stdout, stderr):
     return outputs, reached & native, devices[0]
 
 
-def build(tmp,inc,lib,provider):
-    binary=tmp/provider
+def build(tmp,inc,lib,provider,defines=()):
+    binary=tmp/(provider+''.join(defines))
     old='window_size' not in (inc/'mlx/c/fast.h').read_text()
-    subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),'-I'+str(inc),'-I'+str(tmp),
+    subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),*defines,'-I'+str(inc),'-I'+str(tmp),
                     str(here/'parity.c'),'-L'+str(lib),'-l'+provider,'-Wl,-rpath,'+str(lib),'-o',str(binary)],check=True)
     return binary
 
@@ -351,8 +353,9 @@ with tempfile.TemporaryDirectory() as path:
         for name in sorted(native))+'\n')
     (tmp/'cases.inc').write_text(render(rows))
     if sys.argv[1]=='--compile':
-        subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only','-I'+sys.argv[2],
-                        '-I'+str(tmp),str(here/'parity.c')],check=True)
+        for defines in ((), ('-DQS_NATIVE_ORDER=0',)):
+            subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only',*defines,'-I'+sys.argv[2],
+                            '-I'+str(tmp),str(here/'parity.c')],check=True)
         sys.exit(0)
     stock=Path(sys.argv[2]).resolve()
     # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
@@ -366,14 +369,21 @@ with tempfile.TemporaryDirectory() as path:
     clean = {k: v for k, v in os.environ.items() if k not in tuning}
     ref,stock_calls,stock_device=run(build(tmp,stock/'include',stock/'lib','mlxc'),'mlxc',clean)
     print(f'mlxc device: {stock_device}')
-    quicksilver = build(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
-    # The mlx_* ABI always runs MLX's order, whatever the process default, so quicksilver runs
-    # once per default and each run must equal MLX.
+    headers = Path(sys.argv[1]).resolve()
+    plain = build(tmp,headers,root/'zig-out/lib','quicksilver')
+    native_set = build(tmp,headers,root/'zig-out/lib','quicksilver',('-DQS_NATIVE_ORDER=0',))
+    # The mlx_* ABI always runs MLX's order, whatever the process default: quicksilver runs once
+    # per way to set that default (the environment, or the native qs_ext_set_math_order), each with
+    # the AOT metallibs on and off, and every run must equal MLX.
+    arms = [('QUICKSILVER_MATH_ORDER=unset', plain, {}),
+            ('QUICKSILVER_MATH_ORDER=mlx', plain, {'QUICKSILVER_MATH_ORDER': 'mlx'}),
+            ('QUICKSILVER_MATH_ORDER=fast_lossless', plain, {'QUICKSILVER_MATH_ORDER': 'fast_lossless'}),
+            ('qs_ext_set_math_order(0)', native_set, {})]
     any_failed = False
-    for order in (None, 'mlx', 'fast_lossless'):
-        env = dict(clean, QUICKSILVER_MATH_ORDER=order) if order else clean
-        actual,native_calls,native_device=run(quicksilver,'quicksilver',env)
-        label = f'QUICKSILVER_MATH_ORDER={order or "unset"}'
+    for (name, binary, order_env), aot in itertools.product(arms, ('on', 'off')):
+        env = dict(clean, **order_env, **({} if aot == 'on' else {'QUICKSILVER_PRECOMPILED': '0'}))
+        actual,native_calls,native_device=run(binary,'quicksilver',env)
+        label = f'{name}, AOT {aot}'
         print(f'{label}: quicksilver device: {native_device}')
         failed = compare(ref, actual, stock_device, native_device)
         both = stock_calls & native_calls
