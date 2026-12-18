@@ -831,6 +831,158 @@ class HomologyGenerateTests(unittest.TestCase):
             expected_err="qs_kernel='qs_other' != 'qs_rms_norm_mlx_bf16'",
         )
 
+        # Blocker 1(a) & 1(b): reject constant-only comparisons and non-canonical env constants.
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"].append("0 == 1"),
+            expected_err="constant-only comparison is forbidden",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"].append("2 + 2 == 5"),
+            expected_err="constant-only comparison is forbidden",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
+                {"preconditions": [
+                    "mlx_max_total_threads_per_threadgroup == 0" if "mlx_max_total" in p else p
+                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
+                ]}
+            ),
+            expected_err="environment constant 'mlx_max_total_threads_per_threadgroup' must equal 1024",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
+                {"preconditions": [
+                    "mlx_max_total_threads_per_threadgroup != 1024" if "mlx_max_total" in p else p
+                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
+                ]}
+            ),
+            expected_err="must use '==' with their required constant value",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
+                {"preconditions": [
+                    "mlx_max_total_threads_per_threadgroup + 0 == 1024" if "mlx_max_total" in p else p
+                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
+                ]}
+            ),
+            expected_err="must appear directly as '<env_const> == <value>'",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
+                {"preconditions": [
+                    "threadgroup_dim_y == 2 && threadgroup_dim_z == 1" if "threadgroup_dim_y" in p else p
+                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
+                ]}
+            ),
+            expected_err="environment constant 'threadgroup_dim_y' must equal 1",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]].update({"domain": "mlx_max_total_threads_per_threadgroup == 1024"}),
+            expected_err="only allowed in preconditions",
+        )
+
+        # Blocker 2 (round 2 mutants N2, N10, N11, N12, N14, N16):
+        # N2: unbound QS device buffer.
+        extra_qs_buf = qs_params + [
+            {"name": "extra_buf", "qual": "const device bfloat16_t *", "desugared": "const device bfloat16_t *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": ["MetalBufferIndexAttr"]}
+        ]
+        with self.assertRaises(RuntimeError) as cm:
+            gen.build_tsv_rows(
+                [row], make_qs_k(extra_qs_buf), {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
+            )
+        self.assertIn("unbound QS device buffer(s): ['extra_buf']", str(cm.exception))
+
+        # N10: qs_unused_param names an already-bound QS device buffer (isolated: QS has only {x, out}; 'out' sorts before 'w').
+        qs_no_w = [p for p in qs_params if p["name"] != "w"]
+        run_with_mutated_binding(
+            lambda d: (
+                d["bindings"][row["qs_kernel"]]["variants"].pop("weighted"),
+                d["bindings"][row["qs_kernel"]]["variants"]["unweighted"]["buffers"]["w"].update({"qs_unused_param": "out"}),
+            ),
+            qk=make_qs_k(qs_no_w),
+            expected_err="qs_unused_param: QS device buffer 'out' already bound in this variant",
+        )
+
+        # N11: unpaired builtin requires non-empty reason (blank and missing).
+        run_with_mutated_binding(
+            lambda d: [
+                b.update({"reason": "   "})
+                for b in d["bindings"][single_row["qs_kernel"]]["builtins"]
+                if b["mlx_param"] is None
+            ],
+            target_row=single_row,
+            expected_err="unpaired builtin requires non-empty reason",
+        )
+        run_with_mutated_binding(
+            lambda d: [
+                b.pop("reason", None)
+                for b in d["bindings"][single_row["qs_kernel"]]["builtins"]
+                if b["mlx_param"] is None
+            ],
+            target_row=single_row,
+            expected_err="unpaired builtin requires non-empty reason",
+        )
+
+        # N12: duplicate argument in disjoint(...).
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
+                {"preconditions": [
+                    "disjoint(x, w, out, x)" if p.startswith("disjoint(") else p
+                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
+                ]}
+            ),
+            expected_err="duplicate buffer argument in disjoint(x, w, out, x)",
+        )
+
+        # N14: dtype mismatch between bound QS and MLX device buffers (same ro multiset {float, bf16}).
+        qs_swap_dtype = [
+            dict(p, qual="const device float *", desugared="const device float *") if p["name"] == "x" else p
+            for p in qs_params
+        ]
+        mlx_swap_dtype = [
+            dict(p, qual="const device float *", desugared="const device float *") if p["name"] == "w" else p
+            for p in mlx_params
+        ]
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"].pop("unweighted"),
+            qk=make_qs_k(qs_swap_dtype),
+            mi=make_mlx_insts(mlx_swap_dtype),
+            expected_err="QS buffer 'x' dtype 'float' != MLX buffer 'x' dtype 'bfloat16_t'",
+        )
+
+        # N16: qs_param null when QS AST has a builtin for that role.
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["builtins"][2].update({"qs_param": None, "reason": "fake"}),
+            expected_err="qs_param is null for role 'threads_per_threadgroup' but QS AST has",
+        )
+
+        # Nit 1: expression kind/type rules and division-by-zero rejection.
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["scalars"]["axis_size"].update({"expr": "x"}),
+            expected_err="device buffer 'x' may only appear inside disjoint(...)",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["scalars"]["axis_size"].update({"expr": "p"}),
+            expected_err="struct param 'p' must select a field",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["scalars"]["axis_size"].update({"expr": "tid"}),
+            expected_err="builtin param 'tid' not allowed in scalar expression",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["scalars"]["w_stride"].update({"expr": "1 / 0"}),
+            expected_err="division or modulo by zero",
+        )
+        run_with_mutated_binding(
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"].append("disjoint(x, w, out) && x == 0"),
+            expected_err="device buffer 'x' may only appear inside disjoint(...)",
+        )
+
+        # Nit 3: missing AST addr_space/is_ptr fields fail closed.
+        with self.assertRaises(RuntimeError) as cm:
+            gen.extract_device_buffers([{"name": "x", "qual": "const device float *", "attrs": []}])
+        self.assertIn("missing required 'addr_space' field", str(cm.exception))
+
         # Binding rejected on non-homologous and adapted rows (kills C5).
         nh_k = {
             ("src/metal/qs_ops.metal", "qs_native_demo"): {

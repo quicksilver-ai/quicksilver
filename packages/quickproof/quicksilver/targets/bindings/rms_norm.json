@@ -1,7 +1,7 @@
 {
   "schema": "quicksilver/homology-binding/v1",
   "family": "norm_rope_softmax",
-  "notes": "Launch-relation argument bindings between Quicksilver RMSNorm Metal kernels and Stock MLX 0.33.0 rms_norm.metal instantiations for automated LLVM-IR equivalence checking (#298).",
+  "notes": "Launch-relation argument bindings between Quicksilver RMSNorm Metal kernels and Stock MLX 0.33.0 rms_norm.metal instantiations for automated LLVM-IR equivalence checking (#298). Consumer contract: the proof consumer MUST evaluate domain and every precondition at each proved launch shape and MUST refuse the row (never emit proved) if any domain or precondition evaluates to false.",
   "bindings": {
     "qs_rms_norm_mlx_bf16[path=looped]": {
       "qs_kernel": "qs_rms_norm_mlx_bf16",

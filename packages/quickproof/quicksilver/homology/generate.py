@@ -65,11 +65,12 @@ BUILTIN_ROLE_ATTRS: dict[str, set[str]] = {
     "simdgroup_index_in_threadgroup": {"MetalSIMDGroupIndexGroupAttr"},
 }
 ALL_BUILTIN_ATTRS: set[str] = set().union(*BUILTIN_ROLE_ATTRS.values())
-ALLOWED_ENV_CONSTS: set[str] = {
-    "mlx_max_total_threads_per_threadgroup",
-    "threadgroup_dim_y",
-    "threadgroup_dim_z",
+ENV_CONST_REQUIRED_VALUES: dict[str, int] = {
+    "mlx_max_total_threads_per_threadgroup": 1024,
+    "threadgroup_dim_y": 1,
+    "threadgroup_dim_z": 1,
 }
+ALLOWED_ENV_CONSTS: set[str] = set(ENV_CONST_REQUIRED_VALUES.keys())
 VALID_THREADGROUP_DIMS: set[str] = {"1D", "2D", "3D"}
 
 # Production inline MSL discovery scope limit: only SPLITK_ACCUM_SOURCE in
@@ -232,20 +233,19 @@ def canon_element_type(raw: str) -> str:
 
 def param_addr_space(p: dict) -> str:
     """Return AST address space ('device'|'constant'|'threadgroup'|'thread'|'')."""
-    if "addr_space" in p:
-        return str(p["addr_space"] or "")
-    q = p.get("desugared") or p.get("qual") or ""
-    for space in ("device", "constant", "threadgroup", "thread"):
-        if re.search(rf"\b{space}\b", q):
-            return space
-    return ""
+    if "addr_space" not in p:
+        raise RuntimeError(
+            f"AST ParmVarDecl {p.get('name')!r} is missing required 'addr_space' field"
+        )
+    return str(p["addr_space"] or "")
 
 
 def param_is_ptr(p: dict) -> bool:
-    if "is_ptr" in p:
-        return bool(p["is_ptr"])
-    q = (p.get("desugared") or p.get("qual") or "").rstrip()
-    return q.endswith("*")
+    if "is_ptr" not in p:
+        raise RuntimeError(
+            f"AST ParmVarDecl {p.get('name')!r} is missing required 'is_ptr' field"
+        )
+    return bool(p["is_ptr"])
 
 
 def classify_param(p: dict) -> str:
@@ -996,9 +996,10 @@ def _tokenize_binding_expr(text: str) -> list[tuple[str, str]]:
 
 
 class _BindingExprParser:
-    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+    def __init__(self, tokens: list[tuple[str, str]], *, allow_env: bool = False) -> None:
         self.tokens = tokens
         self.pos = 0
+        self.allow_env = allow_env
         self.refs: set[str] = set()
         self.disjoint_groups: list[list[str]] = []
         self.eq_consts: set[tuple[str, int]] = set()
@@ -1019,24 +1020,33 @@ class _BindingExprParser:
         self.pos += 1
         return tok
 
-    def parse_arith(self) -> tuple[str, object]:
-        node = self._add_expr()
+    def parse_arith(self) -> tuple:
+        node, refs = self._add_expr()
+        if self.peek() is not None:
+            raise ValueError(f"unexpected trailing token {self.peek()[1]!r}")
+        env_in_arith = sorted(refs & ALLOWED_ENV_CONSTS)
+        if env_in_arith:
+            raise ValueError(
+                f"environment constant(s) {env_in_arith} may not be used in arithmetic expressions"
+            )
+        self.refs.update(refs)
+        return node
+
+    def parse_bool(self) -> tuple:
+        node = self._bool_expr()
         if self.peek() is not None:
             raise ValueError(f"unexpected trailing token {self.peek()[1]!r}")
         return node
 
-    def parse_bool(self) -> None:
-        self._bool_expr()
-        if self.peek() is not None:
-            raise ValueError(f"unexpected trailing token {self.peek()[1]!r}")
-
-    def _bool_expr(self) -> None:
-        self._bool_atom()
+    def _bool_expr(self) -> tuple:
+        node = self._bool_atom()
         while self.peek() == ("op", "&&"):
             self.consume("&&")
-            self._bool_atom()
+            rhs = self._bool_atom()
+            node = ("and", node, rhs)
+        return node
 
-    def _bool_atom(self) -> None:
+    def _bool_atom(self) -> tuple:
         tok = self.peek()
         if tok is None:
             raise ValueError("expected boolean expression")
@@ -1047,9 +1057,9 @@ class _BindingExprParser:
             saved_eq = set(self.eq_consts)
             try:
                 self.consume("(")
-                self._bool_expr()
+                node = self._bool_expr()
                 self.consume(")")
-                return
+                return node
             except ValueError:
                 self.pos = saved
                 self.refs = saved_refs
@@ -1066,7 +1076,6 @@ class _BindingExprParser:
                 if at[0] != "ident" or "." in at[1]:
                     raise ValueError(f"disjoint(...) expects plain buffer parameter name, got {at[1]!r}")
                 args.append(at[1])
-                self.refs.add(at[1])
                 if self.peek() == ("op", ","):
                     self.consume(",")
                     continue
@@ -1077,86 +1086,120 @@ class _BindingExprParser:
             if len(set(args)) != len(args):
                 raise ValueError(f"duplicate buffer argument in disjoint({', '.join(args)})")
             self.disjoint_groups.append(args)
-            return
-        lhs = self._add_expr()
+            return ("disjoint", tuple(args))
+        lhs, lhs_refs = self._add_expr()
         op_tok = self.peek()
         if op_tok is None or op_tok[0] != "op" or op_tok[1] not in ("==", "!=", "<=", ">=", "<", ">"):
             raise ValueError(
                 f"expected comparison operator, got {op_tok[1]!r}" if op_tok else "expected comparison operator"
             )
         op = self.consume()[1]
-        rhs = self._add_expr()
-        if op == "==":
+        rhs, rhs_refs = self._add_expr()
+        comp_refs = lhs_refs | rhs_refs
+        if not comp_refs:
+            raise ValueError("constant-only comparison is forbidden (vacuous hypothesis)")
+        env_refs = comp_refs & ALLOWED_ENV_CONSTS
+        if env_refs:
+            if not self.allow_env:
+                raise ValueError(
+                    f"environment constant(s) {sorted(env_refs)} only allowed in preconditions"
+                )
+            if op != "==":
+                raise ValueError(
+                    f"environment constant(s) {sorted(env_refs)} must use '==' with their required constant value"
+                )
+            if lhs[0] == "ident" and str(lhs[1]) in ENV_CONST_REQUIRED_VALUES and rhs[0] == "num":
+                ec_name, ec_val = str(lhs[1]), int(rhs[1])
+            elif rhs[0] == "ident" and str(rhs[1]) in ENV_CONST_REQUIRED_VALUES and lhs[0] == "num":
+                ec_name, ec_val = str(rhs[1]), int(lhs[1])
+            else:
+                raise ValueError(
+                    f"environment constant(s) {sorted(env_refs)} must appear directly as '<env_const> == <value>'"
+                )
+            req_val = ENV_CONST_REQUIRED_VALUES[ec_name]
+            if ec_val != req_val:
+                raise ValueError(
+                    f"environment constant {ec_name!r} must equal {req_val} (got {ec_val})"
+                )
+            self.eq_consts.add((ec_name, ec_val))
+        elif op == "==":
             if lhs[0] == "ident" and rhs[0] == "num":
                 self.eq_consts.add((str(lhs[1]), int(rhs[1])))
             elif rhs[0] == "ident" and lhs[0] == "num":
                 self.eq_consts.add((str(rhs[1]), int(lhs[1])))
+        self.refs.update(comp_refs)
+        return ("cmp", op, lhs, rhs)
 
-    def _add_expr(self) -> tuple[str, object]:
-        node = self._mul_expr()
+    def _add_expr(self) -> tuple[tuple, set[str]]:
+        node, refs = self._mul_expr()
         while self.peek() in (("op", "+"), ("op", "-")):
-            self.consume()
-            self._mul_expr()
-            node = ("expr", None)
-        return node
+            op = self.consume()[1]
+            rhs, rrefs = self._mul_expr()
+            node = ("binop", op, node, rhs)
+            refs = refs | rrefs
+        return node, refs
 
-    def _mul_expr(self) -> tuple[str, object]:
-        node = self._unary_expr()
+    def _mul_expr(self) -> tuple[tuple, set[str]]:
+        node, refs = self._unary_expr()
         while self.peek() in (("op", "*"), ("op", "/"), ("op", "%")):
-            self.consume()
-            self._unary_expr()
-            node = ("expr", None)
-        return node
+            op = self.consume()[1]
+            rhs, rrefs = self._unary_expr()
+            if op in ("/", "%") and rhs == ("num", 0):
+                raise ValueError("division or modulo by zero")
+            node = ("binop", op, node, rhs)
+            refs = refs | rrefs
+        return node, refs
 
-    def _unary_expr(self) -> tuple[str, object]:
+    def _unary_expr(self) -> tuple[tuple, set[str]]:
         if self.peek() == ("op", "-"):
             self.consume("-")
-            sub = self._unary_expr()
+            sub, refs = self._unary_expr()
             if sub[0] == "num":
-                return ("num", -int(sub[1]))
-            return ("expr", None)
+                return ("num", -int(sub[1])), refs
+            return ("unary", "-", sub), refs
         return self._primary()
 
-    def _primary(self) -> tuple[str, object]:
+    def _primary(self) -> tuple[tuple, set[str]]:
         tok = self.peek()
         if tok is None:
             raise ValueError("expected arithmetic expression")
         if tok[0] == "num":
             self.consume()
-            return ("num", int(tok[1]))
+            return ("num", int(tok[1])), set()
         if tok == ("op", "("):
             self.consume("(")
-            node = self._add_expr()
+            node, refs = self._add_expr()
             self.consume(")")
-            return node
+            return node, refs
         if tok[0] == "ident":
             name = self.consume()[1]
             if self.peek() == ("op", "("):
                 self.consume("(")
                 if name in ("min", "max"):
-                    self._add_expr()
+                    a, arefs = self._add_expr()
                     self.consume(",")
-                    self._add_expr()
+                    b, brefs = self._add_expr()
                     self.consume(")")
-                    return ("expr", None)
+                    return ("call", name, (a, b)), (arefs | brefs)
                 if name == "ceil":
-                    self._add_expr()
+                    a, arefs = self._add_expr()
                     self.consume(")")
-                    return ("expr", None)
+                    return ("call", name, (a,)), arefs
                 raise ValueError(f"unsupported function {name!r} in arithmetic expression")
-            self.refs.add(name)
-            return ("ident", name)
+            return ("ident", name), {name}
         raise ValueError(f"unexpected token {tok[1]!r} in arithmetic expression")
 
 
 def parse_binding_arith_expr(text: str) -> set[str]:
-    parser = _BindingExprParser(_tokenize_binding_expr(text))
+    parser = _BindingExprParser(_tokenize_binding_expr(text), allow_env=False)
     parser.parse_arith()
     return parser.refs
 
 
-def parse_binding_bool_expr(text: str) -> tuple[set[str], list[list[str]], set[tuple[str, int]]]:
-    parser = _BindingExprParser(_tokenize_binding_expr(text))
+def parse_binding_bool_expr(
+    text: str, *, allow_env: bool = False
+) -> tuple[set[str], list[list[str]], set[tuple[str, int]]]:
+    parser = _BindingExprParser(_tokenize_binding_expr(text), allow_env=allow_env)
     parser.parse_bool()
     return parser.refs, parser.disjoint_groups, parser.eq_consts
 
@@ -1321,7 +1364,14 @@ def validate_binding(
         stype = _strip_struct_type_name(p.get("qual", ""))
         return qs_structs.get((qs_file, stype)) or qs_structs.get((qs_file, stype.split("::")[-1]))
 
-    def check_qs_ref(ref: str, ctx: str, *, allow_env: bool = False) -> None:
+    def check_qs_ref(
+        ref: str,
+        ctx: str,
+        *,
+        allow_env: bool = False,
+        allow_buffers: bool = False,
+        allow_builtins: bool = True,
+    ) -> None:
         if allow_env and ref in ALLOWED_ENV_CONSTS:
             return
         if "." in ref:
@@ -1348,6 +1398,18 @@ def validate_binding(
                 errs.append(
                     f"Binding {qs_kernel} ({ctx}): unknown QS param {ref!r} "
                     f"(AST params: {sorted(qs_params)})"
+                )
+            elif ref in qs_dev_bufs and not allow_buffers:
+                errs.append(
+                    f"Binding {qs_kernel} ({ctx}): device buffer {ref!r} may only appear inside disjoint(...)"
+                )
+            elif struct_fields_for_qs_param(ref):
+                errs.append(
+                    f"Binding {qs_kernel} ({ctx}): struct param {ref!r} must select a field (e.g. {ref}.<field>)"
+                )
+            elif ref in qs_builtin_params and not allow_builtins:
+                errs.append(
+                    f"Binding {qs_kernel} ({ctx}): builtin param {ref!r} not allowed in scalar expression"
                 )
 
     entry_refs: set[str] = set()
@@ -1644,7 +1706,9 @@ def validate_binding(
                         sc_refs = parse_binding_arith_expr(sspec["expr"])
                         variant_refs.update(sc_refs)
                         for ref in sorted(sc_refs):
-                            check_qs_ref(ref, f"{vname}.scalars.{msc}")
+                            check_qs_ref(
+                                ref, f"{vname}.scalars.{msc}", allow_builtins=False
+                            )
                     except ValueError as exc:
                         errs.append(f"{sctx}.expr: invalid expression {sspec['expr']!r}: {exc}")
 
@@ -1660,12 +1724,17 @@ def validate_binding(
                         errs.append(f"{pctx}: must be a string expression")
                         continue
                     try:
-                        p_refs, p_disj, p_eqs = parse_binding_bool_expr(pre)
+                        p_refs, p_disj, p_eqs = parse_binding_bool_expr(pre, allow_env=True)
                         variant_refs.update(p_refs)
                         all_disjoint_groups.extend(p_disj)
                         all_eq_consts.update(p_eqs)
                         for ref in sorted(p_refs):
-                            check_qs_ref(ref, f"{vname}.preconditions[{pidx}]", allow_env=True)
+                            check_qs_ref(
+                                ref,
+                                f"{vname}.preconditions[{pidx}]",
+                                allow_env=True,
+                                allow_buffers=False,
+                            )
                         for grp in p_disj:
                             for buf_name in grp:
                                 if buf_name not in qs_dev_bufs:
