@@ -1175,8 +1175,15 @@ pub fn build(b: *std.Build) void {
             for ([_][]const u8{ "GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_WORKFLOW_REF" }) |key| run_fixture.removeEnvironmentVariable(key);
         }
         const results = run_fixture.addOutputFileArg("caveat-tests.json");
-        const expected = if (case[1]) @embedFile("src/caveat_runner_fixture_ci.json") else @embedFile("src/caveat_runner_fixture_local.json");
-        test_step.dependOn(&b.addCheckFile(results, .{ .expected_matches = &.{expected} }).step);
+        const expected_path = b.path(if (case[1]) "src/caveat_runner_fixture_ci.json" else "src/caveat_runner_fixture_local.json");
+        const check_cmd = b.addSystemCommand(&.{
+            "python3",
+            "-c",
+            "import pathlib, sys; got = pathlib.Path(sys.argv[1]).read_bytes(); exp = pathlib.Path(sys.argv[2]).read_bytes(); sys.exit(0 if exp and exp in got else f'caveat fixture mismatch: expected bytes from {sys.argv[2]} not found in {sys.argv[1]}')",
+        });
+        check_cmd.addFileArg(results);
+        check_cmd.addFileArg(expected_path);
+        test_step.dependOn(&check_cmd.step);
     }
     // Provenance is all three GITHUB_* variables, non-empty, or none: a run with only some of them,
     // or one of them empty, stops before any probe runs.
