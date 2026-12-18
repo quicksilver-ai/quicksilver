@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Host generator executable (`qs-fusion-gen`) for `quickgroup-fusion` (FUS-1).
+//! Host & portable device kernel generator executable (`qs-fusion-gen`) for `quickgroup-fusion`.
 //!
 //! Usage:
 //!   qs-fusion-gen --all <output_dir>
+//!   qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>
 //!   qs-fusion-gen <graph_id> <backend> <output_header_path>
 //!
 //! `--all <output_dir>` walks `graphs.PHASE1_AOT_MATRIX` directly, emits `<graph_id>_<backend>.hpp`
 //! for every row, and emits `all_matrix_headers.hpp` plus `QS_FUSION_VERIFY_ALL_MATRIX_ROWS()`.
+//! `--device-msl <output_dir> <kernel.qkh.hpp...>` emits self-contained portable device `.metal`
+//! sources via `quickgroup_common.assemblePortableUnits` plus a build-time `fusion_kernels.zig`
+//! Zig module embedding them (never committed to git).
 
 const std = @import("std");
+const kg_common = @import("quickgroup_common");
 const c = @import("contract.zig");
 const params = @import("params.zig");
 const codegen = @import("codegen.zig");
 const graphs = @import("graphs.zig");
+
+const FUSION_INC_PREFIX = "fusion/";
 
 fn emitByIdAndBackend(
     allocator: std.mem.Allocator,
@@ -88,6 +95,164 @@ fn emitAllMatrixHeaders(
     try cwd.writeFile(io, .{ .sub_path = umbrella_path, .data = umbrella.written() });
 }
 
+const GeneratedFile = struct {
+    fname: []u8,
+    data: []u8,
+};
+
+const KernelModuleEntry = struct {
+    rid: []const u8,
+    be_name: []const u8,
+    flat_fname: []const u8,
+    math_order: c.MathOrder,
+};
+
+fn emitFusionKernelsModule(
+    allocator: std.mem.Allocator,
+    entries: []const KernelModuleEntry,
+) ![]u8 {
+    var zig_mod: std.Io.Writer.Allocating = .init(allocator);
+    defer zig_mod.deinit();
+    const zw = &zig_mod.writer;
+    try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
+    try zw.writeAll("// AUTO-GENERATED build-time module of assembled portable fusion kernels (never committed).\n\n");
+    try zw.writeAll("const fusion = @import(\"quickgroup_fusion\");\n\n");
+    for (entries) |entry| {
+        try zw.print("pub const {s}_{s}_msl: []const u8 = @embedFile(\"{s}\");\n", .{ entry.rid, entry.be_name, entry.flat_fname });
+        try zw.print("pub const {s}_{s}_fn: [:0]const u8 = \"qs_fus__{s}\";\n", .{ entry.rid, entry.be_name, entry.rid });
+        try zw.print("pub const {s}_{s}_math_order: fusion.contract.MathOrder = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.math_order) });
+    }
+    return allocator.dupe(u8, zig_mod.written());
+}
+
+fn loadFusionKernelFiles(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    kernel_paths: []const []const u8,
+) ![]kg_common.PortableUnit {
+    var list: std.ArrayList(kg_common.PortableUnit) = .empty;
+    errdefer {
+        for (list.items) |unit| {
+            allocator.free(unit.name);
+            allocator.free(unit.source);
+        }
+        list.deinit(allocator);
+    }
+
+    for (kernel_paths) |full| {
+        const base = std.fs.path.basename(full);
+        const unit_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ FUSION_INC_PREFIX, base });
+        errdefer allocator.free(unit_name);
+        for (list.items) |prev| {
+            if (std.mem.eql(u8, prev.name, unit_name)) return error.DuplicateKernelFile;
+        }
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(4 * 1024 * 1024));
+        errdefer allocator.free(src);
+        try list.append(allocator, .{ .name = unit_name, .source = src });
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn lookupDiskUnit(disk_units: []const kg_common.PortableUnit, name: []const u8) ?kg_common.PortableUnit {
+    for (disk_units) |unit| {
+        if (std.mem.eql(u8, unit.name, name)) return unit;
+    }
+    return null;
+}
+
+fn emitDeviceMslBundle(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out_dir_path: []const u8,
+    kernel_paths: []const []const u8,
+) !void {
+    @setEvalBranchQuota(200_000);
+    const cwd = std.Io.Dir.cwd();
+
+    // Load and validate all inputs and assemble all device units in memory BEFORE creating
+    // out_dir_path, so any missing/malformed kernel leaves neither an empty directory nor partial files.
+    const disk_units = try loadFusionKernelFiles(allocator, io, kernel_paths);
+    defer {
+        for (disk_units) |unit| {
+            allocator.free(unit.name);
+            allocator.free(unit.source);
+        }
+        allocator.free(disk_units);
+    }
+
+    var outputs: std.ArrayList(GeneratedFile) = .empty;
+    defer {
+        for (outputs.items) |f| {
+            allocator.free(f.fname);
+            allocator.free(f.data);
+        }
+        outputs.deinit(allocator);
+    }
+
+    var mod_entries: std.ArrayList(KernelModuleEntry) = .empty;
+    defer mod_entries.deinit(allocator);
+
+    inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        const root = entry.graph.single;
+        const rid = root.id();
+        const be_name = entry.backend.endpointName();
+        const abi = comptime params.deriveRootAbiLayout(root, entry.backend);
+
+        const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
+        defer allocator.free(abi_hdr_name);
+
+        const dev_qk_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ rid, be_name });
+        defer allocator.free(dev_qk_name);
+
+        const abi_body = try codegen.emitRootHeaderBody(allocator, root, abi, entry.math_order, entry.backend);
+        defer allocator.free(abi_body);
+
+        const req_headers = try codegen.collectUniqueHeaders(allocator, root);
+        defer allocator.free(req_headers);
+
+        const dev_body = try codegen.emitDeviceKernelBody(allocator, root, abi, entry.math_order, entry.backend);
+        defer allocator.free(dev_body);
+
+        var units: std.ArrayList(kg_common.PortableUnit) = .empty;
+        defer units.deinit(allocator);
+        try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
+        try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
+        for (req_headers) |hdr_name| {
+            const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
+            try units.append(allocator, disk_unit);
+        }
+        try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
+
+        const flat_src = try kg_common.assemblePortableUnits(allocator, units.items);
+        errdefer allocator.free(flat_src);
+
+        const flat_fname = try std.fmt.allocPrint(allocator, "{s}_{s}.metal", .{ rid, be_name });
+        errdefer allocator.free(flat_fname);
+
+        try outputs.append(allocator, .{ .fname = flat_fname, .data = flat_src });
+        try mod_entries.append(allocator, .{
+            .rid = rid,
+            .be_name = be_name,
+            .flat_fname = flat_fname,
+            .math_order = entry.math_order,
+        });
+    }
+
+    const zig_mod_src = try emitFusionKernelsModule(allocator, mod_entries.items);
+    defer allocator.free(zig_mod_src);
+
+    try cwd.createDirPath(io, out_dir_path);
+    for (outputs.items) |f| {
+        const flat_full = try std.fs.path.join(allocator, &.{ out_dir_path, f.fname });
+        defer allocator.free(flat_full);
+        try cwd.writeFile(io, .{ .sub_path = flat_full, .data = f.data });
+    }
+
+    const zig_path = try std.fs.path.join(allocator, &.{ out_dir_path, "fusion_kernels.zig" });
+    defer allocator.free(zig_path);
+    try cwd.writeFile(io, .{ .sub_path = zig_path, .data = zig_mod_src });
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const args = try init.minimal.args.toSlice(allocator);
@@ -96,7 +261,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--all")) {
         if (args.len != 3) {
             std.debug.print(
-                "usage:\n  qs-fusion-gen --all <output_dir>\n  qs-fusion-gen <graph_id> <backend> <output_header_path>\n",
+                "usage:\n  qs-fusion-gen --all <output_dir>\n  qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>\n  qs-fusion-gen <graph_id> <backend> <output_header_path>\n",
                 .{},
             );
             std.process.exit(2);
@@ -108,9 +273,27 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "--device-msl")) {
+        if (args.len < 4) {
+            std.debug.print(
+                "usage:\n  qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>\n",
+                .{},
+            );
+            std.process.exit(2);
+        }
+        emitDeviceMslBundle(allocator, init.io, args[2], args[3..]) catch |err| {
+            std.debug.print("[qs-fusion-gen] --device-msl failed dir={s} error={s}\n", .{
+                args[2],
+                @errorName(err),
+            });
+            std.process.exit(1);
+        };
+        return;
+    }
+
     if (args.len != 4) {
         std.debug.print(
-            "usage:\n  qs-fusion-gen --all <output_dir>\n  qs-fusion-gen <graph_id> <backend> <output_header_path>\n",
+            "usage:\n  qs-fusion-gen --all <output_dir>\n  qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>\n  qs-fusion-gen <graph_id> <backend> <output_header_path>\n",
             .{},
         );
         std.process.exit(2);
@@ -137,4 +320,82 @@ pub fn main(init: std.process.Init) !void {
 
     const cwd = std.Io.Dir.cwd();
     try cwd.writeFile(init.io, .{ .sub_path = out_path, .data = header });
+}
+
+test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .fast_lossless)" {
+    const a = std.testing.allocator;
+    const entries = [_]KernelModuleEntry{
+        .{
+            .rid = "synthetic_mlx",
+            .be_name = "metal",
+            .flat_fname = "synthetic_mlx_metal.metal",
+            .math_order = .mlx,
+        },
+        .{
+            .rid = "synthetic_fast",
+            .be_name = "metal",
+            .flat_fname = "synthetic_fast_metal.metal",
+            .math_order = .fast_lossless,
+        },
+    };
+    const emitted = try emitFusionKernelsModule(a, &entries);
+    defer a.free(emitted);
+
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_mlx_metal_math_order: fusion.contract.MathOrder = .mlx;\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_fast_metal_math_order: fusion.contract.MathOrder = .fast_lossless;\n",
+    ) != null);
+}
+
+test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, duplicate basename, or missing header" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    // 1. Missing kernel file -> FileNotFound and out_missing directory is not created.
+    const out_missing = try std.fs.path.join(a, &.{ tmp_abs, "out_missing" });
+    defer a.free(out_missing);
+    const missing_kernel = try std.fs.path.join(a, &.{ tmp_abs, "does_not_exist.qkh.hpp" });
+    defer a.free(missing_kernel);
+    try std.testing.expectError(
+        error.FileNotFound,
+        emitDeviceMslBundle(a, io, out_missing, &.{missing_kernel}),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing", .{}));
+
+    // 2. Duplicate basename -> DuplicateKernelFile and out_dup directory is not created.
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/map_core.qkh.hpp", .data = "// a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/map_core.qkh.hpp", .data = "// b\n" });
+    const k_a = try std.fs.path.join(a, &.{ tmp_abs, "a/map_core.qkh.hpp" });
+    defer a.free(k_a);
+    const k_b = try std.fs.path.join(a, &.{ tmp_abs, "b/map_core.qkh.hpp" });
+    defer a.free(k_b);
+    const out_dup = try std.fs.path.join(a, &.{ tmp_abs, "out_dup" });
+    defer a.free(out_dup);
+    try std.testing.expectError(
+        error.DuplicateKernelFile,
+        emitDeviceMslBundle(a, io, out_dup, &.{ k_a, k_b }),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_dup", .{}));
+
+    // 3. Missing referenced header -> MissingKernelHeader and out_missing_hdr directory is not created.
+    const out_missing_hdr = try std.fs.path.join(a, &.{ tmp_abs, "out_missing_hdr" });
+    defer a.free(out_missing_hdr);
+    try std.testing.expectError(
+        error.MissingKernelHeader,
+        emitDeviceMslBundle(a, io, out_missing_hdr, &.{k_a}),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing_hdr", .{}));
 }

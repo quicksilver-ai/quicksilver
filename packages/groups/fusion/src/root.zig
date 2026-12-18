@@ -753,6 +753,25 @@ test "fusion: single-check refusal tests for every rule, root role/arity, identi
             },
             .ok => return error.ExpectedFailure,
         }
+
+        // T-P1-U64-BAN: `.scalar_u64` is structurally omitted from fusion's `OperandSpec`
+        // (64-bit GPU device pointers are unrepresentable at the type level in fusion `Params`)
+        // and `op_contract.OperandRole.scalar_u64` is explicitly refused by `checkFusionOperandRole`.
+        {
+            comptime std.debug.assert(!@hasField(contract.OperandSpec, "scalar_u64"));
+            const u64_role = try contract.OperandRole.fromInt(6);
+            try std.testing.expectEqual(contract.OperandRole.scalar_u64, u64_role);
+            try std.testing.expectError(
+                contract.FusionRoleError.ScalarU64UnsupportedInFusion,
+                contract.checkFusionOperandRole(u64_role),
+            );
+            try contract.checkFusionOperandRole(.scalar_u32);
+            try contract.checkFusionOperandRole(.scalar_i32);
+            try contract.checkFusionOperandRole(.scalar_f32);
+            try contract.checkFusionOperandRole(.buffer_ro);
+            try contract.checkFusionOperandRole(.buffer_rw);
+            try contract.checkFusionOperandRole(.buffer_wo);
+        }
     }
 
     // ── Rule 6: load_schedule and structural .mlx refusal ──
@@ -899,21 +918,175 @@ test "fusion: codegen refuses threadgroup and writable-constant buffers even on 
     var wc_bufs: [base_abi.buffers.len]params.BufferBinding = undefined;
     @memcpy(&wc_bufs, base_abi.buffers);
     wc_bufs[0].addr_space = .constant;
-    wc_bufs[0].is_const = false;
+    wc_bufs[0].role = .buffer_rw;
     var wc_abi = base_abi;
     wc_abi.buffers = &wc_bufs;
     try std.testing.expectError(
         error.WritableConstantBuffer,
         codegen.emitRootHeader(std.testing.allocator, root, wc_abi, .fast_lossless, .metal),
     );
+    wc_bufs[0].role = .buffer_wo;
+    try std.testing.expectError(
+        error.WritableConstantBuffer,
+        codegen.emitRootHeader(std.testing.allocator, root, wc_abi, .fast_lossless, .metal),
+    );
+
+    // MAX_INLINE_BYTES guard (from runtime owner `qs.types.MAX_INLINE_BYTES`): boundary passes, +1 fails closed.
+    comptime std.debug.assert(contract.MAX_INLINE_BYTES == qs.types.MAX_INLINE_BYTES);
+    try params.checkParamsInlineBytes(contract.MAX_INLINE_BYTES);
+    try std.testing.expectError(
+        error.ParamsExceedMaxInlineBytes,
+        params.checkParamsInlineBytes(contract.MAX_INLINE_BYTES + 1),
+    );
+    var big_abi = base_abi;
+    big_abi.params_size = contract.MAX_INLINE_BYTES + 1;
+    try std.testing.expectError(
+        error.ParamsExceedMaxInlineBytes,
+        codegen.emitRootHeader(std.testing.allocator, root, big_abi, .fast_lossless, .metal),
+    );
 }
 
 test "fusion: single-source Zig HostParams layout matches C++ ABI expectations" {
-    // RopeAppendKvParams has u32 head_dim, u32 seq_len, i32 pos_offset, [4B pad], u64 slot_mapping_ptr -> 24 bytes, 8-byte aligned.
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(graphs.RopeAppendKvParams));
-    try std.testing.expectEqual(@as(usize, 8), @alignOf(graphs.RopeAppendKvParams));
+    // RopeAppendKvParams has u32 head_dim, u32 seq_len, i32 pos_offset -> 12 bytes, 4-byte aligned.
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.RopeAppendKvParams));
+    try std.testing.expectEqual(@as(usize, 4), @alignOf(graphs.RopeAppendKvParams));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(graphs.RopeAppendKvParams, "head_dim"));
     try std.testing.expectEqual(@as(usize, 4), @offsetOf(graphs.RopeAppendKvParams, "seq_len"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(graphs.RopeAppendKvParams, "pos_offset"));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(graphs.RopeAppendKvParams, "slot_mapping_ptr"));
+
+    // SmokeMapIdentityParams (u32 total_elems -> 4B) and SmokeMapScaledParams (u32 total_elems, f32 scale -> 8B).
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(graphs.SmokeMapIdentityParams));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(graphs.SmokeMapScaledParams));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(graphs.SmokeMapScaledParams, "total_elems"));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(graphs.SmokeMapScaledParams, "scale"));
+}
+
+test "fusion: single-owner op_contract.OperandRole identity and exhaustive buffer_wo handling" {
+    // 1. Exact comptime type identity with single owners (zero copied enums).
+    comptime {
+        std.debug.assert(contract.OperandRole == qs.op_contract.OperandRole);
+        std.debug.assert(contract.DType == qs.op_contract.DType);
+        std.debug.assert(contract.MathOrder == qs.types.MathOrder);
+        std.debug.assert(contract.BackendKind == qs.BackendKind);
+    }
+
+    const wo_role = try contract.OperandRole.fromInt(7);
+    try std.testing.expectEqual(contract.OperandRole.buffer_wo, wo_role);
+    try std.testing.expect(wo_role.isBuffer());
+    try std.testing.expect(wo_role.isWritten());
+    try std.testing.expect(!wo_role.isScalar());
+
+    // 2. Valid buffer_wo store node: passes validation, preserves exact role on BufferBinding, derives writable ABI & codegen.
+    const wo_store_ops = [_]contract.OperandDecl{
+        .{
+            .name = "out_buf",
+            .spec = .{ .buffer_wo = .{
+                .value_type = .{ .dtype = .bfloat16 },
+                .addr_space = .device_global,
+                .index_domain = .element,
+            } },
+            .required = true,
+        },
+    };
+    const wo_store_node = comptime blk: {
+        var n = graphs.node_store_bf16_elem;
+        n.contract.operands = &wo_store_ops;
+        break :blk n;
+    };
+    const wo_graph = comptime blk: {
+        var g = graphs.graph_smoke_map_identity;
+        g.single.map.slots.store = &wo_store_node;
+        break :blk g;
+    };
+    switch (tree.validateGraph(wo_graph, .fast_lossless, .metal)) {
+        .ok => |s| try std.testing.expectEqual(@as(usize, 3), s.buffer_count), // x_in, out_buf, Params
+        .err => return error.UnexpectedValidationFailure,
+    }
+    const wo_abi = comptime params.deriveRootAbiLayout(wo_graph.single, .metal);
+    try std.testing.expectEqual(@as(usize, 2), wo_abi.buffers.len);
+    try std.testing.expectEqual(contract.OperandRole.buffer_ro, wo_abi.buffers[0].role);
+    try std.testing.expect(wo_abi.buffers[0].isConst());
+    try std.testing.expectEqual(contract.OperandRole.buffer_wo, wo_abi.buffers[1].role);
+    try std.testing.expect(!wo_abi.buffers[1].isConst());
+
+    const hdr = try codegen.emitRootHeader(std.testing.allocator, wo_graph.single, wo_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(hdr);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_BUF_OUT(qs_bf16, qs__op_out_buf, 1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_GLOBAL_PTR(qs_bf16) qs__op_out_buf;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "out_buf: buffer_wo must be writable") != null);
+
+    // 3. buffer_wo in .constant address space refused (Rule 5).
+    var wo_const_node = wo_store_node;
+    wo_const_node.contract.operands = &.{
+        .{
+            .name = "out_buf",
+            .spec = .{ .buffer_wo = .{
+                .value_type = .{ .dtype = .bfloat16 },
+                .addr_space = .constant,
+                .index_domain = .element,
+            } },
+            .required = true,
+        },
+    };
+    var g_const = graphs.graph_smoke_map_identity;
+    g_const.single.map.slots.store = &wo_const_node;
+    switch (tree.validateGraph(g_const, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule5_operands_and_bindings, f.rule),
+        .ok => return error.ExpectedBufferWoConstantRefusal,
+    }
+
+    // 4. buffer_wo with value_type != node output type refused (Rule 3).
+    var wo_bad_dt_node = wo_store_node;
+    wo_bad_dt_node.contract.operands = &.{
+        .{
+            .name = "out_buf",
+            .spec = .{ .buffer_wo = .{
+                .value_type = .{ .dtype = .float32 },
+                .addr_space = .device_global,
+                .index_domain = .element,
+            } },
+            .required = true,
+        },
+    };
+    var g_bad_dt = graphs.graph_smoke_map_identity;
+    g_bad_dt.single.map.slots.store = &wo_bad_dt_node;
+    switch (tree.validateGraph(g_bad_dt, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, f.rule),
+        .ok => return error.ExpectedBufferWoDTypeMismatchRefusal,
+    }
+}
+
+test "fusion: emitRootHeaderBody, collectUniqueHeaders, and emitDeviceKernelBody are unit-ready" {
+    const root = graphs.graph_smoke_map_scaled.single;
+    const abi = comptime params.deriveRootAbiLayout(root, .metal);
+
+    const abi_body = try codegen.emitRootHeaderBody(std.testing.allocator, root, abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(abi_body);
+    try std.testing.expect(abi_body.len > 0 and abi_body[abi_body.len - 1] == '\n');
+    try std.testing.expect(std.mem.indexOf(u8, abi_body, "#include \"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, abi_body, "#pragma once") == null);
+
+    const headers = try codegen.collectUniqueHeaders(std.testing.allocator, root);
+    defer std.testing.allocator.free(headers);
+    try std.testing.expectEqual(@as(usize, 2), headers.len);
+    try std.testing.expectEqualStrings("fusion/map_core.qkh.hpp", headers[0]);
+    try std.testing.expectEqualStrings("fusion/smoke_bf16_hooks.qkh.hpp", headers[1]);
+
+    const dev_body = try codegen.emitDeviceKernelBody(std.testing.allocator, root, abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(dev_body);
+    try std.testing.expect(dev_body.len > 0 and dev_body[dev_body.len - 1] == '\n');
+    try std.testing.expect(std.mem.indexOf(u8, dev_body, "#include \"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dev_body, "#pragma once") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dev_body, "QS_KERNEL qs_fus__smoke_map_scaled(") != null);
+
+    var big_abi = abi;
+    big_abi.params_size = contract.MAX_INLINE_BYTES + 1;
+    try std.testing.expectError(
+        error.ParamsExceedMaxInlineBytes,
+        codegen.emitRootHeaderBody(std.testing.allocator, root, big_abi, .fast_lossless, .metal),
+    );
+    try std.testing.expectError(
+        error.ParamsExceedMaxInlineBytes,
+        codegen.emitDeviceKernelBody(std.testing.allocator, root, big_abi, .fast_lossless, .metal),
+    );
 }

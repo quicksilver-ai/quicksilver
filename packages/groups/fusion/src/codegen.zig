@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
-//! C++14 host generator (`quickgroup-fusion`, FUS-1, #221/#223).
+//! Portable C++14 host/device generator (`quickgroup-fusion`, FUS-1 / FUS-2 PR 1a, #221/#223).
 //!
 //! Every traversal over root slots and prologue/epilogue chains runs as a Visitor on
 //! `tree.walk(root, visitor)` (single traversal owner; zero local recursion or slot loops).
 //!
-//! Emits a host-check C++14 header (including `qs_kernel.h` as the single owner of scalar
-//! typedefs, buffer macros, `qs_is_same`, `QsIdentityHook`, and `QsChain`):
-//!   - `struct Params` + `QS_STATIC_ASSERT` checks for `sizeof`, `alignof`, and every
-//!     field `__builtin_offsetof` matching Zig's `@Struct(.@"extern", ...)`.
-//!   - Dense `BindingSlots` table + per-row `verify_row_abi` checking exact `const` vs
-//!     writable buffer types, writeability of every `buffer_rw`, dense slot numbers `0..N-1`
-//!     with `Params` at `N`, and exact C++ scalar field types directly against `Root` operands.
-//!   - Narrowed `struct qs_hooks::<Node>__Ctx` containing only the fields declared in `needs_context`.
-//!   - Real C++14 signature checks (`decltype(&Qs__HookT::apply)`) against the exact `TypePair`
-//!     matched by the Zig validator (no hand-written typedef traits).
-//!   - All generated derived identifiers use `qs_`/`QS_` prefixes, `__` separators, `qs__op_<name>`
-//!     operand spellings, and `namespace qs_hooks` scoping so user names cannot collide with
-//!     `qs_kernel.h`, generated symbols, or host standard-library macros/types.
-//!   - `Binding::VerifyHooks<>` instantiating `CheckSig` for every bound hook in the graph.
+//! Emits:
+//! 1. Dual-mode C++14 ABI header (`<id>_<backend>.hpp`, usable on both host and device):
+//!    - `struct Params` + `QS_STATIC_ASSERT` checks for `sizeof`, `alignof`, and every
+//!      field `__builtin_offsetof` matching Zig's `@Struct(.@"extern", ...)`.
+//!    - Dense `BindingSlots`, register-space `Bindings`, and `Coord`.
+//!    - Narrowed `struct qs_hooks::<Node>__Ctx` containing ONLY the coordinates declared in
+//!      `needs_context` plus ONLY the buffer pointers and scalars declared in that node's `operands`.
+//!    - `Inst` + `Binding` with generated zero-overhead `eval_<slot>` methods (empty slots
+//!      collapse inline via `QsIdentityHook`; chains inline in exact composition order).
+//!    - `QS_ARGS__<id>__<backend>` binding macro using `qs_kernel.h` macros directly.
+//!    - Under `#ifdef QS_HOST_ABI_CHECK`: `CheckSig`, `VerifyHooks<>`, and `verify_row_abi`
+//!      (no function pointers on device/Metal).
+//! 2. Portable device kernel body (`emitDeviceKernelBody`) + ordered header collector (`collectUniqueHeaders`):
+//!    - Collects every unique core/hook `.qkh.hpp` path visited by `tree.walk`.
+//!    - Emits `QS_KERNEL qs_fus__<id>(QS_ARGS__<id>__<backend> QS_METAL_ATTRS)` dispatching into
+//!      `::qs_cores::<CoreSym>::template run<Binding>(bindings, qs__params QS_METAL_PASS_ATTRS)`.
+//!    - `qs-fusion-gen --device-msl` concatenates `qs_kernel.h`, `emitRootHeaderBody`, the unique
+//!      `.qkh.hpp` units, and `emitDeviceKernelBody` via `quickgroup_common.assemblePortableUnits`.
 
 const std = @import("std");
 const c = @import("contract.zig");
@@ -29,6 +33,23 @@ fn emitOperandIdent(w: *std.Io.Writer, name: []const u8) !void {
         try w.writeAll(name);
     } else {
         try w.print("qs__op_{s}", .{name});
+    }
+}
+
+fn emitBufferPtrType(w: *std.Io.Writer, is_const: bool, addr_space: c.AddrSpace, elem_type: []const u8) !void {
+    switch (addr_space) {
+        .constant => {
+            if (!is_const) return error.WritableConstantBuffer;
+            try w.print("QS_CONST_PTR({s})", .{elem_type});
+        },
+        .threadgroup => return error.ThreadgroupBufferUnsupportedInHostBindings,
+        .device_global => {
+            if (is_const) {
+                try w.print("QS_GLOBAL_CONST_PTR({s})", .{elem_type});
+            } else {
+                try w.print("QS_GLOBAL_PTR({s})", .{elem_type});
+            }
+        },
     }
 }
 
@@ -63,6 +84,36 @@ const ForwardDeclVisitor = struct {
             if (cf[0]) {
                 try self.w.print("    {s}\n", .{cf[1]});
                 any_ctx = true;
+            }
+        }
+        // Narrowed node-owned operands: this hook can read ONLY the buffers/scalars it declared.
+        for (nc.operands) |op| {
+            switch (op.spec) {
+                .none => {},
+                .buffer_ro => |buf| {
+                    try self.w.writeAll("    ");
+                    try emitBufferPtrType(self.w, true, buf.addr_space, buf.value_type.cppTypeName());
+                    try self.w.print(" qs__op_{s};\n", .{op.name});
+                    any_ctx = true;
+                },
+                .buffer_rw, .buffer_wo => |buf| {
+                    try self.w.writeAll("    ");
+                    try emitBufferPtrType(self.w, false, buf.addr_space, buf.value_type.cppTypeName());
+                    try self.w.print(" qs__op_{s};\n", .{op.name});
+                    any_ctx = true;
+                },
+                .scalar_u32 => {
+                    try self.w.print("    qs_u32 qs__op_{s};\n", .{op.name});
+                    any_ctx = true;
+                },
+                .scalar_i32 => {
+                    try self.w.print("    qs_i32 qs__op_{s};\n", .{op.name});
+                    any_ctx = true;
+                },
+                .scalar_f32 => {
+                    try self.w.print("    float qs__op_{s};\n", .{op.name});
+                    any_ctx = true;
+                },
             }
         }
         if (!any_ctx) {
@@ -118,11 +169,18 @@ const CheckSigVisitor = struct {
                 nc.cpp_symbol,
             });
         }
+        try self.w.writeAll(
+            "    template <typename Qs__H>\n" ++
+                "    static char qs__match_apply(decltype(static_cast<qs__expected_fn_t>(&Qs__H::apply))*);\n" ++
+                "    template <typename Qs__H>\n" ++
+                "    static int qs__match_apply(...);\n" ++
+                "    QS_STATIC_CONSTEXPR bool qs__sig_ok = (sizeof(qs__match_apply<Qs__HookT>(0)) == sizeof(char));\n",
+        );
         try self.w.print(
-            "    QS_STATIC_ASSERT((::qs_is_same<decltype(&Qs__HookT::apply), qs__expected_fn_t>::value), \"{s}: HookT::apply signature mismatch vs matched TypePair\");\n",
+            "    QS_STATIC_ASSERT(qs__sig_ok, \"{s}: HookT::apply signature mismatch vs matched TypePair\");\n",
             .{info.node.id},
         );
-        try self.w.writeAll("    QS_STATIC_CONSTEXPR bool ok = true;\n};\n\n");
+        try self.w.writeAll("    QS_STATIC_CONSTEXPR bool ok = qs__sig_ok;\n};\n\n");
     }
 };
 
@@ -154,6 +212,21 @@ const InstTypedefsVisitor = struct {
         _: ?*const tree.KernelNode,
     ) anyerror!void {
         try self.w.print("    typedef Slot__{s} {s}_t;\n", .{ field_name, field_name });
+    }
+};
+
+const BindingSlotAliasVisitor = struct {
+    w: *std.Io.Writer,
+
+    pub fn onSlot(
+        self: *BindingSlotAliasVisitor,
+        comptime field_name: []const u8,
+        _: usize,
+        comptime _: c.SlotKind,
+        _: c.SlotContract,
+        _: ?*const tree.KernelNode,
+    ) anyerror!void {
+        try self.w.print("    typedef InstBinding::{s}_t {s}_t;\n", .{ field_name, field_name });
     }
 };
 
@@ -224,7 +297,7 @@ const BindingExprVisitor = struct {
 };
 
 /// Visitor that walks the original `Root` operands directly (independent of `params.zig`'s
-/// `BufferBinding.is_const`, `BufferBinding.index`, and `cppTypeForScalar`) to emit per-row
+/// `BufferBinding.role` (`isConst()`), `BufferBinding.index`, and `cppTypeForScalar`) to emit per-row
 /// C++14 verification assertions for const/writable buffers, writable dereference, dense slot
 /// indices, and exact scalar field types across every row in `PHASE1_AOT_MATRIX`.
 const RowAbiVerifyVisitor = struct {
@@ -250,15 +323,16 @@ const RowAbiVerifyVisitor = struct {
                     try self.w.print("    (void)qs__op_{s};\n", .{op.name});
                     self.buf_idx += 1;
                 },
-                .buffer_rw => |buf| {
+                .buffer_rw, .buffer_wo => |buf| {
                     const t = buf.value_type.cppTypeName();
+                    const role_name = @tagName(op.spec.role());
                     try self.w.print(
-                        "    QS_STATIC_ASSERT((::qs_is_same<decltype(qs__op_{s}), {s}*>::value), \"{s}: buffer_rw must be writable\");\n",
-                        .{ op.name, t, op.name },
+                        "    QS_STATIC_ASSERT((::qs_is_same<decltype(qs__op_{s}), {s}*>::value), \"{s}: {s} must be writable\");\n",
+                        .{ op.name, t, op.name, role_name },
                     );
                     try self.w.print(
-                        "    QS_STATIC_ASSERT(::qs_gen__{s}__{s}::BindingSlots::slot__{s} == {d}u, \"{s}: buffer_rw slot must be dense 0..N-1\");\n",
-                        .{ self.rid, self.be_name, op.name, self.buf_idx, op.name },
+                        "    QS_STATIC_ASSERT(::qs_gen__{s}__{s}::BindingSlots::slot__{s} == {d}u, \"{s}: {s} slot must be dense 0..N-1\");\n",
+                        .{ self.rid, self.be_name, op.name, self.buf_idx, op.name, role_name },
                     );
                     try self.w.print("    (void)qs__op_{s};\n", .{op.name});
                     self.buf_idx += 1;
@@ -273,10 +347,6 @@ const RowAbiVerifyVisitor = struct {
                 ),
                 .scalar_f32 => try self.w.print(
                     "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::qs__op_{s}), float>::value), \"{s}: scalar_f32 must be float\");\n",
-                    .{ self.rid, self.be_name, op.name, op.name },
-                ),
-                .scalar_u64 => try self.w.print(
-                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::qs__op_{s}), qs_u64>::value), \"{s}: scalar_u64 must be qs_u64\");\n",
                     .{ self.rid, self.be_name, op.name, op.name },
                 ),
             }
@@ -296,37 +366,236 @@ const RowAbiVerifyVisitor = struct {
     }
 };
 
-/// Emit the complete C++14 generated header for a validated `(Root, BackendKind)` pair.
-pub fn emitRootHeader(
-    allocator: std.mem.Allocator,
+const SlotEvalNode = struct {
+    node: *const tree.KernelNode,
+    pair: c.TypePair,
+};
+
+/// Emits zero-overhead `Binding::eval_<slot>` inline device evaluators via `tree.walk`.
+/// Empty slots collapse to `return qs__v;` (`QsIdentityHook`); populated slots construct
+/// each node's narrowed `<Sym>__Ctx` in registers and invoke `::qs_hooks::<Sym>::apply`.
+const EvalSlotVisitor = struct {
+    w: *std.Io.Writer,
+    pair_stack: [tree.MAX_CHAIN_DEPTH]c.TypePair,
+    slot_nodes: [tree.MAX_CHAIN_DEPTH]SlotEvalNode,
+    slot_count: usize,
+
+    pub fn onOverflow(_: *EvalSlotVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) anyerror!void {
+        return error.TreeDepthExceeded;
+    }
+
+    pub fn onSlot(
+        self: *EvalSlotVisitor,
+        comptime _: []const u8,
+        _: usize,
+        comptime _: c.SlotKind,
+        _: c.SlotContract,
+        _: ?*const tree.KernelNode,
+    ) anyerror!void {
+        self.slot_count = 0;
+    }
+
+    pub fn onNodeEnter(self: *EvalSlotVisitor, info: tree.WalkNodeInfo) anyerror!bool {
+        const nc = info.node.contract;
+        const tp = if (info.is_slot_root)
+            (tree.findMatchingTypePair(nc.type_pairs, info.slot_contract.accepted_type_pairs) orelse
+                return error.NoMatchingTypePair)
+        else if (info.slot_kind == .prologue_chain)
+            (tree.findMatchingPrologueTypePair(
+                nc.type_pairs,
+                info.slot_contract.accepted_type_pairs,
+                self.pair_stack[info.depth - 1].in,
+            ) orelse return error.NoMatchingTypePair)
+        else
+            (tree.findMatchingEpilogueTypePair(
+                nc.type_pairs,
+                info.slot_contract.accepted_type_pairs,
+                self.pair_stack[info.depth - 1].out,
+            ) orelse return error.NoMatchingTypePair);
+        self.pair_stack[info.depth] = tp;
+        return true;
+    }
+
+    pub fn onNodeInOrder(self: *EvalSlotVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        if (self.slot_count >= tree.MAX_CHAIN_DEPTH) return error.TreeDepthExceeded;
+        self.slot_nodes[self.slot_count] = .{
+            .node = info.node,
+            .pair = self.pair_stack[info.depth],
+        };
+        self.slot_count += 1;
+    }
+
+    pub fn onEmptySlot(self: *EvalSlotVisitor, comptime field_name: []const u8, _: usize, comptime _: c.SlotKind) anyerror!void {
+        try self.w.print(
+            "    template <typename Qs__V>\n" ++
+                "    static QS_DEVICE QS_FORCEINLINE Qs__V eval_{s}(Qs__V qs__v, QS_CONST_REF(Bindings), QS_PARAM_REF(Params), QS_CONST_REF(Coord)) {{\n" ++
+                "        return qs__v;\n" ++
+                "    }}\n",
+            .{field_name},
+        );
+    }
+
+    pub fn onSlotEnd(
+        self: *EvalSlotVisitor,
+        comptime field_name: []const u8,
+        _: usize,
+        comptime _: c.SlotKind,
+        _: c.SlotContract,
+        child_opt: ?*const tree.KernelNode,
+    ) anyerror!void {
+        if (child_opt == null) return;
+        if (self.slot_count == 0) return error.EmptyPopulatedSlot;
+
+        const first = self.slot_nodes[0];
+        const last = self.slot_nodes[self.slot_count - 1];
+        const out_t = last.pair.out.cppTypeName();
+        const is_source = (first.node.contract.in_arity == 0);
+
+        if (is_source) {
+            try self.w.print(
+                "    template <typename Qs__Dummy = void>\n" ++
+                    "    static QS_DEVICE QS_FORCEINLINE {s} eval_{s}(QS_CONST_REF(Bindings) qs__b, QS_PARAM_REF(Params) qs__p, QS_CONST_REF(Coord) qs__c) {{\n",
+                .{ out_t, field_name },
+            );
+        } else {
+            try self.w.print(
+                "    template <typename Qs__Dummy = void>\n" ++
+                    "    static QS_DEVICE QS_FORCEINLINE {s} eval_{s}({s} qs__in, QS_CONST_REF(Bindings) qs__b, QS_PARAM_REF(Params) qs__p, QS_CONST_REF(Coord) qs__c) {{\n",
+                .{ out_t, field_name, first.pair.in.cppTypeName() },
+            );
+        }
+        try self.w.writeAll("        (void)qs__b;\n        (void)qs__p;\n        (void)qs__c;\n");
+
+        for (self.slot_nodes[0..self.slot_count], 0..) |sn, idx| {
+            const nc = sn.node.contract;
+            const sym = nc.cpp_symbol;
+            try self.w.print("        ::qs_hooks::{s}__Ctx qs__ctx_{d};\n", .{ sym, idx });
+            var any_field = false;
+            const ctx_fields = .{
+                .{ nc.needs_context.row_idx, "row_idx" },
+                .{ nc.needs_context.col_idx, "col_idx" },
+                .{ nc.needs_context.k_idx, "k_idx" },
+                .{ nc.needs_context.batch_idx, "batch_idx" },
+                .{ nc.needs_context.group_idx, "group_idx" },
+                .{ nc.needs_context.lane_idx, "lane_idx" },
+                .{ nc.needs_context.warp_idx, "warp_idx" },
+                .{ nc.needs_context.row_len, "row_len" },
+                .{ nc.needs_context.head_idx, "head_idx" },
+            };
+            inline for (ctx_fields) |cf| {
+                if (cf[0]) {
+                    try self.w.print("        qs__ctx_{d}.{s} = qs__c.{s};\n", .{ idx, cf[1], cf[1] });
+                    any_field = true;
+                }
+            }
+            for (nc.operands) |op| {
+                switch (op.spec) {
+                    .none => {},
+                    .buffer_ro, .buffer_rw, .buffer_wo => {
+                        try self.w.print("        qs__ctx_{d}.qs__op_{s} = qs__b.qs__op_{s};\n", .{ idx, op.name, op.name });
+                        any_field = true;
+                    },
+                    .scalar_u32, .scalar_i32, .scalar_f32 => {
+                        try self.w.print("        qs__ctx_{d}.qs__op_{s} = qs__p.qs__op_{s};\n", .{ idx, op.name, op.name });
+                        any_field = true;
+                    },
+                }
+            }
+            if (!any_field) {
+                try self.w.print("        qs__ctx_{d}.qs__empty = 0u;\n", .{idx});
+            }
+
+            const step_out_t = sn.pair.out.cppTypeName();
+            if (idx == 0 and is_source) {
+                try self.w.print(
+                    "        const {s} qs__v_{d} = qs__defer<::qs_hooks::{s}, Qs__Dummy>::type::apply(qs__ctx_{d});\n",
+                    .{ step_out_t, idx, sym, idx },
+                );
+            } else if (idx == 0) {
+                try self.w.print(
+                    "        const {s} qs__v_{d} = qs__defer<::qs_hooks::{s}, Qs__Dummy>::type::apply(qs__in, qs__ctx_{d});\n",
+                    .{ step_out_t, idx, sym, idx },
+                );
+            } else {
+                try self.w.print(
+                    "        const {s} qs__v_{d} = qs__defer<::qs_hooks::{s}, Qs__Dummy>::type::apply(qs__v_{d}, qs__ctx_{d});\n",
+                    .{ step_out_t, idx, sym, idx - 1, idx },
+                );
+            }
+        }
+        try self.w.print("        return qs__v_{d};\n    }}\n", .{self.slot_count - 1});
+    }
+};
+
+const HeaderCollectVisitor = struct {
+    seen: [64][]const u8,
+    seen_count: usize,
+
+    fn addUnique(self: *HeaderCollectVisitor, hdr: []const u8) anyerror!void {
+        if (hdr.len == 0) return;
+        for (self.seen[0..self.seen_count]) |prev| {
+            if (std.mem.eql(u8, prev, hdr)) return;
+        }
+        if (self.seen_count >= self.seen.len) return error.TooManyIncludes;
+        self.seen[self.seen_count] = hdr;
+        self.seen_count += 1;
+    }
+
+    pub fn onRoot(self: *HeaderCollectVisitor, root: tree.Root) anyerror!void {
+        try self.addUnique(root.contract().cpp_header);
+    }
+
+    pub fn onOverflow(_: *HeaderCollectVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) anyerror!void {
+        return error.TreeDepthExceeded;
+    }
+
+    pub fn onNodeInOrder(self: *HeaderCollectVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        try self.addUnique(info.node.contract.cpp_header);
+    }
+};
+
+/// Collect unique non-empty core/hook `.qkh.hpp` paths in `tree.walk` order for unit assembly.
+pub fn collectUniqueHeaders(allocator: std.mem.Allocator, root: tree.Root) ![][]const u8 {
+    var v: HeaderCollectVisitor = .{
+        .seen = undefined,
+        .seen_count = 0,
+    };
+    try tree.walk(root, &v);
+    return allocator.dupe([]const u8, v.seen[0..v.seen_count]);
+}
+
+fn writeRootHeader(
+    w: *std.Io.Writer,
     root: tree.Root,
     abi: params.RootAbiLayout,
     order: c.MathOrder,
     backend: c.BackendKind,
-) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
-    const w = &aw.writer;
+    with_host_prelude: bool,
+) !void {
+    try params.checkParamsInlineBytes(abi.params_size);
 
     const rid = root.id();
     const be_name = backend.endpointName();
 
     try w.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
-    try w.print("// AUTO-GENERATED by quickgroup-fusion (FUS-1) from Zig comptime KernelNode graph `{s}` (backend={s}).\n", .{
+    try w.print("// AUTO-GENERATED by quickgroup-fusion from Zig comptime KernelNode graph `{s}` (backend={s}).\n", .{
         rid,
         be_name,
     });
     try w.print("// MathOrder selector: .{s} (no precision or bit-exact claim).\n", .{@tagName(order)});
-    try w.writeAll("#pragma once\n");
-    try w.writeAll("#ifndef QS_HOST_ABI_CHECK\n#error \"Generated fusion ABI header is host-check only; define QS_HOST_ABI_CHECK\"\n#endif\n");
-    try w.writeAll("#include \"qs_kernel.h\"\n\n");
+    if (with_host_prelude) {
+        try w.writeAll("#pragma once\n");
+        try w.writeAll("#include \"qs_kernel.h\"\n\n");
+    } else {
+        try w.writeByte('\n');
+    }
 
-    // Forward-declare compute hook structs and guarded Ctx structs at global scope via tree.walk.
+    // Forward-declare compute hook structs and guarded narrowed Ctx structs via tree.walk.
     var fwd_v: ForwardDeclVisitor = .{ .w = w };
     try tree.walk(root, &fwd_v);
     try w.writeByte('\n');
 
-    // Scope per-(graph, backend) Params, BindingSlots, CheckSig, Inst and Binding in a dedicated namespace.
+    // Scope per-(graph, backend) Params, BindingSlots, Bindings, Coord, CheckSig, Inst and Binding.
     try w.print("namespace qs_gen__{s}__{s} {{\n\n", .{ rid, be_name });
 
     // 1. Generated Params struct + Zig-derived sizeof/alignof/offsetof checks.
@@ -358,48 +627,94 @@ pub fn emitRootHeader(
     try w.print("    QS_STATIC_CONSTEXPR qs_u32 buffer_count = {d}u;\n", .{abi.buffers.len});
     try w.writeAll("};\n\n");
 
-    // 3. Per-node real-signature CheckSig bound to validator-matched TypePairs via tree.walk.
+    // 3. Register-space typed buffer bindings struct + execution coordinates.
+    try w.writeAll("struct Bindings {\n");
+    if (abi.buffers.len == 0) {
+        try w.writeAll("    qs_u32 qs__empty;\n");
+    } else {
+        for (abi.buffers) |b| {
+            try w.writeAll("    ");
+            try emitBufferPtrType(w, b.isConst(), b.addr_space, b.cpp_elem_type);
+            try w.print(" qs__op_{s};\n", .{b.name});
+        }
+    }
+    try w.writeAll("};\n\n");
+
+    try w.writeAll(
+        \\struct Coord {
+        \\    qs_u32 row_idx;
+        \\    qs_u32 col_idx;
+        \\    qs_u32 k_idx;
+        \\    qs_u32 batch_idx;
+        \\    qs_u32 group_idx;
+        \\    qs_u32 lane_idx;
+        \\    qs_u32 warp_idx;
+        \\    qs_u32 row_len;
+        \\    qs_u32 head_idx;
+        \\};
+        \\
+        \\
+    );
+
+    // 4. Host-only CheckSig (uses function-pointer decltype, forbidden on Metal device).
+    try w.writeAll("#ifdef QS_HOST_ABI_CHECK\n");
     var sig_v: CheckSigVisitor = .{ .w = w, .pair_stack = undefined };
     try tree.walk(root, &sig_v);
+    try w.writeAll("#endif // QS_HOST_ABI_CHECK\n\n");
 
-    // 4. Generated Inst template + VerifyHooks<void> + Binding via tree.walk.
+    // 5. Generated Inst template + flat Binding struct (no inheritance: Metal MSL forbids derived classes).
     try w.writeAll("template <");
     var ip_v: InstParamsVisitor = .{ .w = w };
     try tree.walk(root, &ip_v);
     try w.writeAll(">\nstruct Inst {\n");
-
     var td_v: InstTypedefsVisitor = .{ .w = w };
     try tree.walk(root, &td_v);
+    try w.writeAll("};\n\n");
 
+    try w.writeAll("typedef Inst<\n");
+    var be_v: BindingExprVisitor = .{ .w = w };
+    try tree.walk(root, &be_v);
+    try w.writeAll("\n> InstBinding;\n\n");
+
+    try w.writeAll("struct Binding {\n");
+    try w.print("    typedef ::qs_gen__{s}__{s}::Coord Coord;\n", .{ rid, be_name });
+    try w.print("    typedef ::qs_gen__{s}__{s}::Bindings Bindings;\n", .{ rid, be_name });
+    try w.print("    typedef ::qs_gen__{s}__{s}::Params Params;\n", .{ rid, be_name });
+    var td_b: BindingSlotAliasVisitor = .{ .w = w };
+    try tree.walk(root, &td_b);
     try w.writeAll("    template <typename Qs__T, typename> struct qs__defer { typedef Qs__T type; };\n");
+    try w.writeAll("#ifdef QS_HOST_ABI_CHECK\n");
     try w.writeAll("    template <typename Qs__Dummy = void>\n    struct VerifyHooks {\n        QS_STATIC_CONSTEXPR bool ok =\n");
     var vh_v: VerifyHooksVisitor = .{ .w = w, .emitted = false };
     try tree.walk(root, &vh_v);
     if (!vh_v.emitted) {
         try w.writeAll("            true");
     }
-    try w.writeAll(";\n    };\n};\n");
-
-    try w.writeAll("typedef Inst<\n");
-    var be_v: BindingExprVisitor = .{ .w = w };
-    try tree.walk(root, &be_v);
-    try w.writeAll("\n> Binding;\n");
+    try w.writeAll(";\n    };\n#endif // QS_HOST_ABI_CHECK\n");
+    var eval_v: EvalSlotVisitor = .{
+        .w = w,
+        .pair_stack = undefined,
+        .slot_nodes = undefined,
+        .slot_count = 0,
+    };
+    try tree.walk(root, &eval_v);
+    try w.writeAll("};\n");
 
     try w.print("\n}} // namespace qs_gen__{s}__{s}\n\n", .{ rid, be_name });
 
-    // 5. Generated buffer binding macro using qs_kernel.h macros directly.
+    // 6. Generated buffer binding macro using qs_kernel.h macros directly.
     try w.print("#define QS_ARGS__{s}__{s} \\\n", .{ rid, be_name });
     for (abi.buffers) |b| {
         switch (b.addr_space) {
             .constant => {
                 // Defensive check against direct codegen calls with an unvalidated layout.
-                if (!b.is_const) return error.WritableConstantBuffer;
+                if (!b.isConst()) return error.WritableConstantBuffer;
                 try w.print("    QS_BUF_CONST({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
             },
             // Defensive check against direct codegen calls with an unvalidated layout.
             .threadgroup => return error.ThreadgroupBufferUnsupportedInHostBindings,
             .device_global => {
-                if (b.is_const) {
+                if (b.isConst()) {
                     try w.print("    QS_BUF_IN({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
                 } else {
                     try w.print("    QS_BUF_OUT({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
@@ -413,7 +728,8 @@ pub fn emitRootHeader(
         abi.params_buffer_index,
     });
 
-    // 6. Generated per-row constness, writability, dense-slot, and scalar-type verifier via tree.walk.
+    // 7. Host-only per-row constness, writability, dense-slot, and scalar-type verifier.
+    try w.writeAll("#ifdef QS_HOST_ABI_CHECK\n");
     try w.print("namespace qs_gen__{s}__{s} {{\n", .{ rid, be_name });
     try w.print("static inline void verify_row_abi(QS_ARGS__{s}__{s}) {{\n", .{ rid, be_name });
     var abi_v: RowAbiVerifyVisitor = .{ .w = w, .rid = rid, .be_name = be_name, .buf_idx = 0 };
@@ -424,6 +740,86 @@ pub fn emitRootHeader(
     );
     try w.writeAll("    (void)qs__params;\n}\n");
     try w.print("}} // namespace qs_gen__{s}__{s}\n", .{ rid, be_name });
+    try w.writeAll("#endif // QS_HOST_ABI_CHECK\n");
+}
+
+/// Emit the standalone host-includable C++14 generated ABI header (`#pragma once` +
+/// `#include "qs_kernel.h"` + body) for a validated `(Root, BackendKind)` pair.
+pub fn emitRootHeader(
+    allocator: std.mem.Allocator,
+    root: tree.Root,
+    abi: params.RootAbiLayout,
+    order: c.MathOrder,
+    backend: c.BackendKind,
+) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    try writeRootHeader(&aw.writer, root, abi, order, backend, true);
+    return aw.toOwnedSlice();
+}
+
+/// Emit the body-only dual-mode C++14 ABI unit (zero `#pragma once`, zero `#include "qs_kernel.h"`,
+/// trailing `\n`) for concatenation via `quickgroup_common.assemblePortableUnits`.
+pub fn emitRootHeaderBody(
+    allocator: std.mem.Allocator,
+    root: tree.Root,
+    abi: params.RootAbiLayout,
+    order: c.MathOrder,
+    backend: c.BackendKind,
+) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    try writeRootHeader(&aw.writer, root, abi, order, backend, false);
+    return aw.toOwnedSlice();
+}
+
+/// Emit the body-only portable C++14 device kernel entrypoint (`QS_KERNEL qs_fus__<id>`,
+/// zero `#include` directives, trailing `\n`) for concatenation after `qs_kernel.h`,
+/// `emitRootHeaderBody`, and the unique `.qkh.hpp` units from `collectUniqueHeaders`.
+pub fn emitDeviceKernelBody(
+    allocator: std.mem.Allocator,
+    root: tree.Root,
+    abi: params.RootAbiLayout,
+    order: c.MathOrder,
+    backend: c.BackendKind,
+) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    try params.checkParamsInlineBytes(abi.params_size);
+
+    const rid = root.id();
+    const be_name = backend.endpointName();
+    const core_sym = root.contract().cpp_symbol;
+
+    try w.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
+    try w.print("// AUTO-GENERATED portable device kernel for `{s}` (backend={s}, order=.{s}).\n\n", .{
+        rid,
+        be_name,
+        @tagName(order),
+    });
+
+    try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    QS_METAL_ATTRS\n) {{\n", .{
+        rid,
+        rid,
+        be_name,
+    });
+    try w.print("    ::qs_gen__{s}__{s}::Bindings qs__b = {{ ", .{ rid, be_name });
+    if (abi.buffers.len == 0) {
+        try w.writeAll("0u");
+    } else {
+        for (abi.buffers, 0..) |b, i| {
+            if (i > 0) try w.writeAll(", ");
+            try w.print("qs__op_{s}", .{b.name});
+        }
+    }
+    try w.writeAll(" };\n");
+    try w.print(
+        "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params QS_METAL_PASS_ATTRS);\n",
+        .{ core_sym, rid, be_name },
+    );
+    try w.writeAll("}\n");
 
     return aw.toOwnedSlice();
 }

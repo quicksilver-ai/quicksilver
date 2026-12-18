@@ -48,6 +48,7 @@ const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
+const VT_I32: c.ValueType = .{ .dtype = .int32 };
 const VT_HINT8: c.ValueType = .{ .quant = .hint8_h256 };
 
 // ── Composition-order CPU trace stubs (real device/CPU numeric references land in FUS-2) ──
@@ -102,6 +103,14 @@ fn refStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
 
 fn refStoreBf16Elem(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("store_bf16_elem");
+}
+
+fn refBf16ElemLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("bf16_elem_loader");
+}
+
+fn refScaleF32Hook(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("scale_f32_hook");
 }
 
 fn refRopeCore(ctx: *tree.CpuRefContext) anyerror!void {
@@ -376,11 +385,77 @@ pub const node_store_bf16_elem: tree.KernelNode = .{
         .block_m = 1,
         .block_k = 1,
         .cpp_symbol = "StoreBf16Elem",
-        .cpp_header = "fusion/store_bf16_elem.qk.hpp",
+        .cpp_header = "fusion/smoke_bf16_hooks.qkh.hpp",
     },
     .cpu_ref = refStoreBf16Elem,
     .impls = ALL_BACKENDS,
     .prologue = null,
+    .epilogue = null,
+};
+
+/// Portable element-wise BF16 source loader (`in_arity = 0`, reads `x_in[col_idx]` as `f32`).
+pub const node_bf16_elem_loader: tree.KernelNode = .{
+    .id = "bf16_elem_loader",
+    .contract = .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Bf16ElemLoader",
+        .cpp_header = "fusion/smoke_bf16_hooks.qkh.hpp",
+    },
+    .cpu_ref = refBf16ElemLoader,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+/// Portable element-wise F32 scale hook chained after `bf16_elem_loader` (`x * scale`).
+pub const node_scale_f32_hook: tree.KernelNode = .{
+    .id = "scale_f32_hook",
+    .contract = .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "scale", .spec = .scalar_f32, .required = true },
+        },
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "ScaleF32Hook",
+        .cpp_header = "fusion/smoke_bf16_hooks.qkh.hpp",
+    },
+    .cpu_ref = refScaleF32Hook,
+    .impls = ALL_BACKENDS,
+    .prologue = &node_bf16_elem_loader,
     .epilogue = null,
 };
 
@@ -434,7 +509,7 @@ pub const node_append_kv: tree.KernelNode = .{
         .output_transform = .none,
         .operands = &.{
             .{ .name = "kv_cache_dst", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-            .{ .name = "slot_mapping_ptr", .spec = .scalar_u64, .required = true },
+            .{ .name = "slot_mapping", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
         },
         .needs_context = .{
             .row_idx = true,
@@ -597,7 +672,7 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
                 .block_m = 16,
                 .block_k = 16,
                 .cpp_symbol = "MapCore",
-                .cpp_header = "fusion/map_core.qk.hpp",
+                .cpp_header = "fusion/map_core.qkh.hpp",
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .cpu_ref = refMapCore,
@@ -715,10 +790,144 @@ pub const graph_rope_append_kv: tree.Graph = .{
     },
 };
 
+/// Portable device smoke graph 1 (empty-hook zero-overhead proof):
+/// `MapCore(.in = Bf16ElemLoader, .store = StoreBf16Elem)` with all prologue/epilogue chains null.
+pub const graph_smoke_map_identity: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "smoke_map_identity",
+            .contract = .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "MapCore",
+                .cpp_header = "fusion/map_core.qkh.hpp",
+            },
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = ALL_BACKENDS,
+            .slots = .{
+                .in = &node_bf16_elem_loader,
+                .store = &node_store_bf16_elem,
+            },
+            .slot_contracts = .{
+                .in = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{ .{ .in = VT_BF16, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+            },
+        },
+    },
+};
+
+/// Portable device smoke graph 2 (chained prologue hook + `scalar_f32` param):
+/// `MapCore(.in = ScaleF32Hook <- Bf16ElemLoader, .store = StoreBf16Elem)`.
+pub const graph_smoke_map_scaled: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "smoke_map_scaled",
+            .contract = graph_smoke_map_identity.single.map.contract,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = ALL_BACKENDS,
+            .slots = .{
+                .in = &node_scale_f32_hook,
+                .store = &node_store_bf16_elem,
+            },
+            .slot_contracts = graph_smoke_map_identity.single.map.slot_contracts,
+        },
+    },
+};
+
+/// Portable device smoke graph 3 (empty optional slot zero-overhead proof):
+/// `RopeCore(.epilogue = null)` exercises the empty-slot identity evaluator (`eval_epilogue`).
+pub const graph_smoke_rope_empty: tree.Graph = .{
+    .single = .{
+        .rope = .{
+            .id = "smoke_rope_empty",
+            .contract = .{
+                .role = .core_rope,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "q_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                    .{ .name = "q_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                    .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "RopeCore",
+                .cpp_header = "fusion/rope_core.qkh.hpp",
+            },
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refRopeCore,
+            .impls = ALL_BACKENDS,
+            .slots = .{
+                .epilogue = null,
+            },
+            .slot_contracts = .{
+                .epilogue = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+            },
+        },
+    },
+};
+
 pub const AotMatrixEntry = struct {
     graph: tree.Graph,
     math_order: c.MathOrder,
     backend: c.BackendKind,
+};
+
+/// Graphs with complete portable device core + hook `.qkh.hpp` implementations emitted by
+/// `qs-fusion-gen --device-msl` into the build-time generated `qs_fusion_generated` module.
+pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
+    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal },
+    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal },
+    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -737,6 +946,12 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_linear_down_residual, .math_order = .fast_lossless, .backend = .rdna4_hsa },
     .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .metal },
     .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .hip },
+    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal },
+    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .cuda },
+    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal },
+    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .cuda },
+    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal },
+    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .cuda },
 };
 
 // Comptime proof that every Phase 1 AOT matrix entry satisfies all Phase 1 rules & backend availability.
@@ -752,3 +967,6 @@ pub const MapHint8Params = params.HostParamsType(graph_map_hint8_to_bf16.single)
 pub const LinearRmsScaleParams = params.HostParamsType(graph_linear_rms_scale.single);
 pub const LinearDownResidualParams = params.HostParamsType(graph_linear_down_residual.single);
 pub const RopeAppendKvParams = params.HostParamsType(graph_rope_append_kv.single);
+pub const SmokeMapIdentityParams = params.HostParamsType(graph_smoke_map_identity.single);
+pub const SmokeMapScaledParams = params.HostParamsType(graph_smoke_map_scaled.single);
+pub const SmokeRopeEmptyParams = params.HostParamsType(graph_smoke_rope_empty.single);

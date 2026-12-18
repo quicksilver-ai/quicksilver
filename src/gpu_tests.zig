@@ -5816,3 +5816,130 @@ test "gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch" {
         try std.testing.expectEqualSlices(i32, &[_]i32{ 0b0110, 0b0010 }, m.mlx_array_data_int32(out_rsh).?[0..2]);
     }
 }
+
+fn fusionBufSlot(comptime root: anytype, comptime name: []const u8) u32 {
+    return comptime blk: {
+        const kg_fusion = @import("quickgroup_fusion");
+        const abi = kg_fusion.params.deriveRootAbiLayout(root, .metal);
+        for (abi.buffers) |b| {
+            if (std.mem.eql(u8, b.name, name)) break :blk b.index;
+        }
+        @compileError("unknown fusion buffer operand: " ++ name);
+    };
+}
+
+fn fusionParamsSlot(comptime root: anytype) u32 {
+    return comptime blk: {
+        const kg_fusion = @import("quickgroup_fusion");
+        const abi = kg_fusion.params.deriveRootAbiLayout(root, .metal);
+        break :blk abi.params_buffer_index;
+    };
+}
+
+test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCore empty slot)" {
+    const kg_fusion = @import("quickgroup_fusion");
+    const g = kg_fusion.graphs;
+    const fusion_gen = @import("qs_fusion_generated");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // Math mode comes directly from each matrix row's `math_order` (never hard-coded).
+    const pso_id = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.smoke_map_identity_metal_fn,
+        .msl_source = fusion_gen.smoke_map_identity_metal_msl,
+        .math_mode = kg_fusion.contract.pipelineMathMode(fusion_gen.smoke_map_identity_metal_math_order),
+    });
+    const pso_sc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.smoke_map_scaled_metal_fn,
+        .msl_source = fusion_gen.smoke_map_scaled_metal_msl,
+        .math_mode = kg_fusion.contract.pipelineMathMode(fusion_gen.smoke_map_scaled_metal_math_order),
+    });
+    const pso_rope = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.smoke_rope_empty_metal_fn,
+        .msl_source = fusion_gen.smoke_rope_empty_metal_msl,
+        .math_mode = kg_fusion.contract.pipelineMathMode(fusion_gen.smoke_rope_empty_metal_math_order),
+    });
+
+    // Non-multiple-of-64 count exercises threadgroup tail predication (`idx >= total_elems`).
+    const n: usize = 1000;
+    var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
+    defer bx.deinit();
+    var by_id = try qs.Buffer.alloc(ctx.dev, n * 2);
+    defer by_id.deinit();
+    var by_sc = try qs.Buffer.alloc(ctx.dev, n * 2);
+    defer by_sc.deinit();
+    var by_rope = try qs.Buffer.alloc(ctx.dev, n * 2);
+    defer by_rope.deinit();
+
+    const x_u16 = bx.sliceAs(u16, n).?;
+    var st: u64 = 0xF052_1A00;
+    for (x_u16, 0..) |*v, i| {
+        v.* = switch (i) {
+            0 => 0x0000, // +0.0
+            1 => 0x8000, // -0.0 (preserved by identity; tests signed-zero fidelity)
+            2 => 0x0001, // smallest positive bf16 subnormal (FP32 FTZ on Apple GPU mul)
+            3 => 0x8001, // smallest negative bf16 subnormal (FP32 FTZ on Apple GPU mul)
+            else => qs.f32ToBf16(randUniform(&st, -16.0, 16.0)),
+        };
+    }
+
+    const tx = try bx.asTensor(&.{@intCast(n)}, .bfloat16);
+    const ty_id = try by_id.asTensor(&.{@intCast(n)}, .bfloat16);
+    const ty_sc = try by_sc.asTensor(&.{@intCast(n)}, .bfloat16);
+    const ty_rope = try by_rope.asTensor(&.{@intCast(n)}, .bfloat16);
+
+    const p_id: g.SmokeMapIdentityParams = .{ .total_elems = @intCast(n) };
+    const scale: f32 = 1.75;
+    const p_sc: g.SmokeMapScaledParams = .{ .total_elems = @intCast(n), .scale = scale };
+    const p_rope: g.SmokeRopeEmptyParams = .{ .total_elems = @intCast(n) };
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+
+    // 1. Identity MapCore (empty chains): buffer & Params slots derived from RootAbiLayout.
+    enc.setPipeline(pso_id);
+    try enc.setTensorReadOnly(tx, fusionBufSlot(g.graph_smoke_map_identity.single, "x_in"));
+    try enc.setTensor(ty_id, fusionBufSlot(g.graph_smoke_map_identity.single, "out_buf"));
+    try enc.setValue(g.SmokeMapIdentityParams, &p_id, fusionParamsSlot(g.graph_smoke_map_identity.single));
+    try enc.dispatchThreadgroups(.{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
+
+    // 2. Chained ScaleF32Hook <- Bf16ElemLoader MapCore.
+    enc.setPipeline(pso_sc);
+    try enc.setTensorReadOnly(tx, fusionBufSlot(g.graph_smoke_map_scaled.single, "x_in"));
+    try enc.setTensor(ty_sc, fusionBufSlot(g.graph_smoke_map_scaled.single, "out_buf"));
+    try enc.setValue(g.SmokeMapScaledParams, &p_sc, fusionParamsSlot(g.graph_smoke_map_scaled.single));
+    try enc.dispatchThreadgroups(.{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
+
+    // 3. RopeCore with empty optional `.epilogue = null` slot.
+    enc.setPipeline(pso_rope);
+    try enc.setTensorReadOnly(tx, fusionBufSlot(g.graph_smoke_rope_empty.single, "q_in"));
+    try enc.setTensor(ty_rope, fusionBufSlot(g.graph_smoke_rope_empty.single, "q_out"));
+    try enc.setValue(g.SmokeRopeEmptyParams, &p_rope, fusionParamsSlot(g.graph_smoke_rope_empty.single));
+    try enc.dispatchThreadgroups(.{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
+
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // Verify 0-ULP bit-for-bit parity on all three generated kernels.
+    const got_id = by_id.sliceAs(u16, n).?;
+    const got_sc = by_sc.sliceAs(u16, n).?;
+    const got_rope = by_rope.sliceAs(u16, n).?;
+    try std.testing.expectEqualSlices(u16, x_u16, got_id);
+    try std.testing.expectEqualSlices(u16, x_u16, got_rope);
+
+    // Normal values (indices >= 4) and +/-0.0 match CPU RNE bit-for-bit.
+    // Inputs 2 and 3 are BF16 subnormals whose FP32 multiply reflects Apple GPU flush-to-zero (MSL §7.4).
+    for (0..n) |i| {
+        const xf = qs.bf16ToF32(x_u16[i]);
+        const expected = if (i == 2 or i == 3)
+            qs.f32ToBf16(0.0 * scale)
+        else
+            qs.f32ToBf16(xf * scale);
+        if (i == 3) {
+            try std.testing.expect(got_sc[i] == 0x8000 or got_sc[i] == 0x0000);
+        } else {
+            try std.testing.expectEqual(expected, got_sc[i]);
+        }
+    }
+}

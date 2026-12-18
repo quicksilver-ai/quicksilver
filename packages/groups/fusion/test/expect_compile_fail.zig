@@ -281,7 +281,8 @@ pub fn main(init: std.process.Init) !void {
         &.{ "fwht_block_16x16", "HookT::apply signature mismatch" },
     );
 
-    // 4. Negative C++14 checks for QS_HOST_ABI_CHECK #error guards (per-row header and umbrella).
+    // 4. Negative C++14 checks: bare host without QS_HOST_ABI_CHECK fails closed on both
+    //    dual-mode per-row header (via qs_kernel.h target guard) and host-only umbrella header.
     try compileSyntheticCppExpectFail(
         allocator,
         init.io,
@@ -291,7 +292,7 @@ pub fn main(init: std.process.Init) !void {
         work_dir,
         "neg_no_host_guard_row",
         "#include \"linear_rms_scale_metal.hpp\"\n",
-        &.{"Generated fusion ABI header is host-check only"},
+        &.{"Unsupported target for qs_kernel.h"},
     );
     try compileSyntheticCppExpectFail(
         allocator,
@@ -312,8 +313,8 @@ pub fn main(init: std.process.Init) !void {
     var ro_idx: ?usize = null;
     var rw_idx: ?usize = null;
     for (rms_base.buffers, 0..) |b, i| {
-        if (b.is_const and ro_idx == null) ro_idx = i;
-        if (!b.is_const and rw_idx == null) rw_idx = i;
+        if (b.isConst() and ro_idx == null) ro_idx = i;
+        if (!b.isConst() and rw_idx == null) rw_idx = i;
     }
     const ro_i = ro_idx orelse return error.MissingRoBuffer;
     const rw_i = rw_idx orelse return error.MissingRwBuffer;
@@ -322,7 +323,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var bufs: [rms_base.buffers.len]fusion.params.BufferBinding = undefined;
         @memcpy(&bufs, rms_base.buffers);
-        bufs[ro_i].is_const = false;
+        bufs[ro_i].role = .buffer_rw;
         var abi = rms_base;
         abi.buffers = &bufs;
         try emitMutatedHeaderExpectFail(
@@ -342,7 +343,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var bufs: [rms_base.buffers.len]fusion.params.BufferBinding = undefined;
         @memcpy(&bufs, rms_base.buffers);
-        bufs[rw_i].is_const = true;
+        bufs[rw_i].role = .buffer_ro;
         var abi = rms_base;
         abi.buffers = &bufs;
         try emitMutatedHeaderExpectFail(
@@ -415,8 +416,9 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
-    // 5f-5h. Same-size wrong C++ scalar types on rope_append_kv (u32, i32, u64) so sizeof/alignof/offsetof
+    // 5f-5g. Same-size wrong C++ scalar types on rope_append_kv (u32, i32) so sizeof/alignof/offsetof
     //        all pass and ONLY the individual RowAbiVerifyVisitor scalar assert fires.
+    //        (.scalar_u64 is structurally omitted from fusion OperandSpec.)
     const rope_root = fusion.graphs.graph_rope_append_kv.single;
     const rope_base = comptime fusion.params.deriveRootAbiLayout(rope_root, .metal);
     const rope_cases = [_]struct {
@@ -427,7 +429,6 @@ pub fn main(init: std.process.Init) !void {
     }{
         .{ .label = "neg_abi_scalar_u32", .role = .scalar_u32, .wrong_cpp = "qs_i32", .needle = "scalar_u32 must be qs_u32" },
         .{ .label = "neg_abi_scalar_i32", .role = .scalar_i32, .wrong_cpp = "qs_u32", .needle = "scalar_i32 must be qs_i32" },
-        .{ .label = "neg_abi_scalar_u64", .role = .scalar_u64, .wrong_cpp = "qs_i64", .needle = "scalar_u64 must be qs_u64" },
     };
     for (rope_cases) |tc| {
         var fields: [rope_base.param_fields.len]fusion.params.ParamFieldLayout = undefined;
@@ -483,6 +484,100 @@ pub fn main(init: std.process.Init) !void {
             dp_root,
             abi,
             &.{"scalar_f32 must be float"},
+        );
+    }
+
+    // 6. Negative Zig comptime check: oversize Params (> MAX_INLINE_BYTES) fails to compile.
+    {
+        const bad_inline_path = try std.fs.path.join(allocator, &.{ work_dir, "neg_max_inline_bytes.zig" });
+        defer allocator.free(bad_inline_path);
+        const bad_inline_src =
+            \\const fusion = @import("quickgroup_fusion");
+            \\comptime {
+            \\    // RopeAppendKvParams is 12 bytes; limit 8 proves deriveRootAbiLayout's MAX_INLINE_BYTES guard fires.
+            \\    _ = fusion.params.deriveRootAbiLayoutWithLimit(fusion.graphs.graph_rope_append_kv.single, .metal, 8);
+            \\}
+            \\pub export fn trigger() void {}
+            \\
+        ;
+        try cwd.writeFile(init.io, .{ .sub_path = bad_inline_path, .data = bad_inline_src });
+        const m_bad_inline = try std.fmt.allocPrint(allocator, "-Mroot={s}", .{bad_inline_path});
+        defer allocator.free(m_bad_inline);
+        var inline_argv: std.ArrayList([]const u8) = .empty;
+        defer inline_argv.deinit(allocator);
+        try inline_argv.appendSlice(allocator, zig_argv.items);
+        // Replace `-Mroot=<bad_graph_comptime.zig>` (index 5) with our oversize-Params fixture.
+        inline_argv.items[5] = m_bad_inline;
+        try runExpectFail(
+            allocator,
+            init.io,
+            "neg_max_inline_bytes.zig",
+            inline_argv.items,
+            &.{"Root Params struct exceeds qs.types.MAX_INLINE_BYTES"},
+        );
+    }
+
+    // 7. Negative C++14 check on the SHIPPED `smoke_bf16_hooks.qkh.hpp`: mutating
+    //    `ScaleF32Hook::apply` to take `qs_bf16` instead of `float` must fail CheckSig.
+    {
+        const shipped_hooks_src = try cwd.readFileAlloc(
+            init.io,
+            "packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp",
+            allocator,
+            .limited(1024 * 1024),
+        );
+        defer allocator.free(shipped_hooks_src);
+
+        const orig_sig = "static QS_DEVICE QS_FORCEINLINE float apply(float x, QS_CONST_REF(CtxT) ctx)";
+        const bad_sig = "static QS_DEVICE QS_FORCEINLINE float apply(qs_bf16 x, QS_CONST_REF(CtxT) ctx)";
+        if (std.mem.indexOf(u8, shipped_hooks_src, orig_sig) == null) {
+            return error.MissingScaleF32HookAnchor;
+        }
+        const mutated_hooks = try std.mem.replaceOwned(u8, allocator, shipped_hooks_src, orig_sig, bad_sig);
+        defer allocator.free(mutated_hooks);
+
+        const mut_hooks_path = try std.fs.path.join(allocator, &.{ work_dir, "mutated_smoke_bf16_hooks.qkh.hpp" });
+        defer allocator.free(mut_hooks_path);
+        try cwd.writeFile(init.io, .{ .sub_path = mut_hooks_path, .data = mutated_hooks });
+
+        const cpp_src =
+            \\#define QS_HOST_ABI_CHECK 1
+            \\#include "smoke_map_scaled_metal.hpp"
+            \\#include "mutated_smoke_bf16_hooks.qkh.hpp"
+            \\bool check_shipped_scale_hook() {
+            \\    return qs_gen__smoke_map_scaled__metal::Binding::VerifyHooks<void>::ok;
+            \\}
+            \\
+        ;
+        const cpp_path = try std.fs.path.join(allocator, &.{ work_dir, "neg_shipped_scale_hook.cpp" });
+        defer allocator.free(cpp_path);
+        const obj_path = try std.fs.path.join(allocator, &.{ work_dir, "neg_shipped_scale_hook.o" });
+        defer allocator.free(obj_path);
+        try cwd.writeFile(init.io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+        try runExpectFail(
+            allocator,
+            init.io,
+            "neg_shipped_scale_hook.cpp",
+            &.{
+                zig_exe,
+                "c++",
+                "-std=c++14",
+                "-c",
+                "-o",
+                obj_path,
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I",
+                common_inc,
+                "-I",
+                gen_dir,
+                "-I",
+                work_dir,
+                cpp_path,
+            },
+            &.{"HookT::apply signature mismatch"},
         );
     }
 

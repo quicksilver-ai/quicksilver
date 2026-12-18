@@ -50,14 +50,6 @@ struct ResidualAddEpilogue {
     }
 };
 
-struct StoreBf16Elem {
-    static qs_bf16 apply(float x, const StoreBf16Elem__Ctx& ctx) {
-        (void)ctx.row_idx;
-        (void)ctx.col_idx;
-        return qs_f32_to_bf16_rne(x);
-    }
-};
-
 struct StoreBf16 {
     static qs_bf16 apply(float x, const StoreBf16__Ctx& ctx) {
         (void)ctx.row_idx;
@@ -78,6 +70,12 @@ struct AppendKvEpilogue {
 
 } // namespace qs_hooks
 
+// Include the real shipped portable C++14 cores and hooks (zero copies): `CheckSig` and
+// `VerifyHooks` verify the exact shipped definitions across every matrix row in this TU.
+#include "../kernels/map_core.qkh.hpp"
+#include "../kernels/rope_core.qkh.hpp"
+#include "../kernels/smoke_bf16_hooks.qkh.hpp"
+
 static const bool kAllMatrixRowsOk = QS_FUSION_VERIFY_ALL_MATRIX_ROWS();
 
 int main() {
@@ -88,7 +86,6 @@ int main() {
     rp.qs__op_head_dim = 128u;
     rp.qs__op_seq_len = 64u;
     rp.qs__op_pos_offset = -4;
-    rp.qs__op_slot_mapping_ptr = 0x1000ull;
 
-    return (kAllMatrixRowsOk && rp.qs__op_head_dim == 128u && rp.qs__op_pos_offset == -4 && rp.qs__op_slot_mapping_ptr == 0x1000ull) ? 0 : 1;
+    return (kAllMatrixRowsOk && rp.qs__op_head_dim == 128u && rp.qs__op_pos_offset == -4) ? 0 : 1;
 }
