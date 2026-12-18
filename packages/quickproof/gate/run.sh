@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# run.sh OUT: the proof gate (README.md). Writes OUT, the proof-gate.json of this CI run.
+#
+# 1. Fetches the generator pinned in llvmlean.pin into a scratch folder and checks the pins by
+#    value: the commit, the sha256 of LLVM 16.0.4 it names, and the sha256 of its AIR manifest.
+# 2. Fetches LLVM 16.0.4 (llvm16.sh checks the tarball's sha256) and re-runs admission: every AIR
+#    input must have the sha256 and the LLVM verdict its manifest row gives.
+# 3. Regenerates every statement and proof in the scratch folder and builds them there.
+# 4. Diffs the checked-in copies in generated/ against the regenerated files (check-generated.sh).
+# 5. Runs ProofGate.lean on the generator's theorem manifest (lean/proof-gate-manifest.json in the
+#    generator's tree). A generator that writes none has no theorems: the manifest is empty and
+#    OUT has no records. Theorem names, pairs and shapes come only from that manifest.
+# 6. Validates OUT (validate.py). Fails if any step fails or any theorem is refused.
+#
+# Needs GATE_COMMIT_SHA, GATE_RUN_ID and GATE_WORKFLOW_IDENTITY (the CI run), Zig 0.17.1 and
+# Lean 4.32.2 on PATH. GATE_LLVM_TARBALL may name a downloaded copy of the LLVM tarball (its sha256
+# is still checked); GATE_LLVMLEAN_SRC may name another clone to fetch the pinned commit from.
+set -euo pipefail
+gate=$(cd -P "$(dirname "$0")" && pwd)
+out=${1:?usage: run.sh OUT}
+: "${GATE_COMMIT_SHA:?}" "${GATE_RUN_ID:?}" "${GATE_WORKFLOW_IDENTITY:?}"
+mkdir -p "$(dirname "$out")"
+out=$(cd -P "$(dirname "$out")" && pwd)/$(basename "$out")
+rm -f "$out"
+
+pin() {
+    awk -v k="$1" '$1 == k { v = $2; n++ } END { if (n != 1) exit 1; print v }' "$gate/llvmlean.pin" ||
+        { echo "proof gate: llvmlean.pin needs exactly one $1 line" >&2; exit 1; }
+}
+repo=$(pin repo)
+commit=$(pin commit)
+llvm_sha=$(pin llvm_sha256)
+air_sha=$(pin air_manifest_sha256)
+[[ $commit =~ ^[0-9a-f]{40}$ && $llvm_sha =~ ^[0-9a-f]{64}$ && $air_sha =~ ^[0-9a-f]{64}$ ]] ||
+    { echo "proof gate: llvmlean.pin holds a malformed commit or sha256" >&2; exit 1; }
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+src=$scratch/llvmlean
+git init -q "$src"
+git -C "$src" fetch -q --depth 1 "${GATE_LLVMLEAN_SRC:-$repo}" "$commit"
+git -C "$src" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+[[ $(git -C "$src" rev-parse HEAD) == "$commit" ]] || { echo "proof gate: fetched commit is not $commit" >&2; exit 1; }
+
+got=$(awk '$1 == "sha256" { print $2 }' "$src/admission/llvm-16.0.4.txt")
+[[ $got == "$llvm_sha" ]] || { echo "proof gate: llvmlean pins LLVM $got, the gate pins $llvm_sha" >&2; exit 1; }
+got=$(shasum -a 256 "$src/admission/manifest.tsv" | awk '{ print $1 }')
+[[ $got == "$air_sha" ]] || { echo "proof gate: AIR manifest has sha256 $got, the gate pins $air_sha" >&2; exit 1; }
+
+# LLVM 16.0.4 only from the tarball with the pinned sha256, never from a local install.
+unset LLVM16_BIN
+if [[ -n ${GATE_LLVM_TARBALL:-} ]]; then
+    url=$(awk '$1 == "url" { print $2 }' "$src/admission/llvm-16.0.4.txt")
+    mkdir -p "$src/.llvm-cache/download"
+    cp "$GATE_LLVM_TARBALL" "$src/.llvm-cache/download/${url##*/}"
+fi
+echo "proof gate: LLVM 16.0.4 at $(bash "$src/admission/llvm16.sh" --fetch)"
+bash "$src/admission/admission.sh" check
+
+bash "$src/test-lean.sh"
+bash "$gate/check-generated.sh" "$gate/generated" "$src/lean"
+
+manifest=$src/lean/proof-gate-manifest.json
+if [[ ! -f $manifest ]]; then
+    echo "proof gate: the generator at $commit writes no theorem manifest, so there are 0 theorems"
+    manifest=$scratch/empty-manifest.json
+    printf '{"schema": "quickproof/proof-gate-manifest/v1", "theorems": []}\n' >"$manifest"
+fi
+rc=0
+(cd "$src/lean" && lake env lean --run "$gate/ProofGate.lean" "$manifest" "$out" \
+    "$GATE_COMMIT_SHA" "$GATE_RUN_ID" "$GATE_WORKFLOW_IDENTITY" "$commit" "$llvm_sha" "$air_sha") || rc=$?
+[[ -f $out ]] || { echo "proof gate: ProofGate.lean wrote no $out (exit $rc)" >&2; exit 1; }
+python3 -I "$gate/validate.py" "$out" "$GATE_COMMIT_SHA" "$GATE_RUN_ID" "$GATE_WORKFLOW_IDENTITY"
+[[ $rc -eq 0 ]] || { echo "proof gate: FAIL (a theorem is refused, see $out)" >&2; exit 1; }
+echo "proof gate: PASS"

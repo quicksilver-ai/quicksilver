@@ -167,6 +167,30 @@ jobs:
           git -C "$RUNNER_TEMP/qwen4-plugin" fetch --depth 1 origin 14cc232bc1b02387c3b3c9760f0a538486e45145
           git -C "$RUNNER_TEMP/qwen4-plugin" checkout --detach FETCH_HEAD
 
+      - name: Proof gate fixture tests (`packages/quickproof/gate/test-proofgate.sh`)
+        run: bash packages/quickproof/gate/test-proofgate.sh
+
+      # The only source of `proved` for an ir_equiv row (packages/quickproof/gate/README.md):
+      # regenerate from the pinned llvmlean and LLVM 16.0.4, build in scratch, check every
+      # manifest theorem, write proof-gate.json for this run. Later steps read it as QP_PROOF_GATE.
+      - name: Proof gate (`packages/quickproof/gate/run.sh`)
+        env:
+          GATE_COMMIT_SHA: ${{ github.sha }}
+          GATE_RUN_ID: ${{ github.run_id }}
+          GATE_WORKFLOW_IDENTITY: ${{ github.workflow_ref }}
+        run: |
+          out="$RUNNER_TEMP/proof-gate/proof-gate.json"
+          bash packages/quickproof/gate/run.sh "$out"
+          echo "QP_PROOF_GATE=$out" >> "$GITHUB_ENV"
+
+      - name: Upload proof-gate.json
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: proof-gate
+          path: ${{ runner.temp }}/proof-gate/proof-gate.json
+          if-no-files-found: error
+
       - name: Run Lean 4 formal verification & MLX SHA-256 pin checks
         env:
           MLX_SRC: /tmp/mlx-pin

@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Fixture tests of the proof gate (README.md). Needs Lean 4.32.2 on PATH and python3.
+# Builds a copy of fixtures/ in a scratch folder, runs ProofGate.lean on one module at a time,
+# and checks every verdict, plus check-generated.sh on an edited copy.
+set -euo pipefail
+gate=$(cd -P "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp -R "$gate/fixtures" "$work/fixtures"
+(cd "$work/fixtures" && lake build 2>&1 | tail -3)
+
+RUN=(test-commit test-run test-workflow)
+failures=0
+fail() {
+    echo "FAIL: $*" >&2
+    failures=$((failures + 1))
+}
+
+# manifest NAME [THEOREM MODULE]...: writes $work/NAME.json listing those theorems.
+manifest() {
+    local name=$1
+    shift
+    python3 -I - "$work/$name.json" "$@" <<'PY'
+import json, sys
+path, args = sys.argv[1], sys.argv[2:]
+thms = [{"name": args[i], "op_family": "fixture", "proved_shape": "fixture", "module": args[i + 1]}
+        for i in range(0, len(args), 2)]
+json.dump({"schema": "quickproof/proof-gate-manifest/v1", "theorems": thms}, open(path, "w"))
+PY
+}
+
+# gate NAME: runs ProofGate.lean on $work/NAME.json, writes $work/NAME.out.json, sets rc.
+gate() {
+    rm -f "$work/$1.out.json"
+    rc=0
+    (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/$1.json" "$work/$1.out.json" \
+        "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$1.log" 2>&1 || rc=$?
+}
+
+# expect NAME RC [THEOREM VERDICT REASON-PART]...: checks the exit code, that the output is a
+# valid document, and each theorem's verdict and a part of its reason ("-" for an empty reason).
+expect() {
+    local name=$1 want=$2
+    shift 2
+    gate "$name"
+    if [[ $rc -ne $want ]]; then
+        fail "$name: exit $rc, expected $want"
+        cat "$work/$name.log" >&2
+        return
+    fi
+    python3 -I "$gate/validate.py" "$work/$name.out.json" "${RUN[@]}" >/dev/null || { fail "$name: invalid output"; return; }
+    if python3 -I - "$work/$name.out.json" "$@" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+want = sys.argv[2:]
+got = {r["name"]: r for r in doc["records"]}
+bad = len(got) != len(want) // 3
+for i in range(0, len(want), 3):
+    name, verdict, part = want[i:i + 3]
+    r = got.get(name)
+    if r is None or r["verdict"] != verdict or (r["reason"] != "" if part == "-" else part not in r["reason"]):
+        print(f"  {name}: got {r and (r['verdict'], r['reason'])}, expected ({verdict!r}, {part!r})", file=sys.stderr)
+        bad = True
+for r in doc["records"]:
+    print(f"    {r['name']}: {r['verdict']} {r['reason'] or ''} axioms={r['axioms']}")
+sys.exit(1 if bad else 0)
+PY
+    then echo "ok: $name"; else fail "$name: verdicts"; fi
+}
+
+F=Fixtures
+manifest sorry $F.Sorry.leak $F.Sorry
+expect sorry 1 $F.Sorry.leak refused sorryAx
+manifest sorryax $F.SorryAx.leak $F.SorryAx
+expect sorryax 1 $F.SorryAx.leak refused sorryAx
+manifest added-axiom $F.AddedAxiom.leak $F.AddedAxiom
+expect added-axiom 1 $F.AddedAxiom.leak refused $F.AddedAxiom.myAx
+manifest native $F.Native.leak $F.Native
+# Lean 4.32 proves native_decide goals with a new axiom per theorem (`..native_decide.ax_..`).
+expect native 1 $F.Native.leak refused native_decide
+manifest by-as-sorry $F.ByAsSorry.leak $F.ByAsSorry
+expect by-as-sorry 1 $F.ByAsSorry.leak refused sorryAx
+manifest skip-kernel $F.SkipKernel.leak $F.SkipKernel
+expect skip-kernel 1 $F.SkipKernel.leak refused "kernel re-check failed"
+manifest decide-kernel $F.DecideKernel.dk1 $F.DecideKernel $F.DecideKernel.dk2 $F.DecideKernel
+expect decide-kernel 0 $F.DecideKernel.dk1 ok - $F.DecideKernel.dk2 ok -
+manifest plain $F.Plain.plain $F.Plain $F.Plain.em $F.Plain
+expect plain 0 $F.Plain.plain ok - $F.Plain.em ok -
+manifest not-theorem $F.Plain.plain $F.Plain $F.Plain.notThm $F.Plain $F.Plain.nope $F.Plain
+expect not-theorem 1 $F.Plain.plain ok - $F.Plain.notThm refused "not a theorem" \
+    $F.Plain.nope refused "missing from the environment"
+manifest other-module $F.DecideKernel.dk1 $F.Importer $F.Importer.uses $F.Importer
+expect other-module 1 $F.DecideKernel.dk1 refused "declared in module $F.DecideKernel" $F.Importer.uses ok -
+manifest no-module $F.Plain.plain $F.Nope
+expect no-module 1 $F.Plain.plain refused "module import failed"
+manifest empty
+expect empty 0
+
+# The state of the gate until the first ir_equiv theorem: an empty manifest gives a valid file.
+echo "--- the empty-but-valid proof-gate.json:"
+cat "$work/empty.out.json"
+echo "---"
+
+# A manifest the gate cannot read writes nothing.
+manifest twice $F.Plain.plain $F.Plain $F.Plain.plain $F.Plain
+gate twice
+[[ $rc -ne 0 && ! -e $work/twice.out.json ]] && echo "ok: twice" || fail "twice: exit $rc"
+printf '{"schema": "quickproof/proof-gate-manifest/v1", "theorems": [{"name": "x"}]}' >"$work/short.json"
+gate short
+[[ $rc -ne 0 && ! -e $work/short.out.json ]] && echo "ok: short" || fail "short: exit $rc"
+# An empty run field is refused before anything is read.
+rc=0
+(cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/plain.json" "$work/norun.json" \
+    test-commit "" test-workflow a b c) >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 2 && ! -e $work/norun.json ]] && echo "ok: empty run_id" || fail "empty run_id: exit $rc"
+
+# validate.py rejects a record whose run fields are not the top-level ones, and an ok record with
+# a disallowed axiom.
+python3 -I - "$work/plain.out.json" "$work/other-run.json" "$work/ok-sorry.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+doc["records"][0]["run_id"] = "another-run"
+json.dump(doc, open(sys.argv[2], "w"))
+doc = json.load(open(sys.argv[1]))
+doc["records"][0]["axioms"].append("sorryAx")
+json.dump(doc, open(sys.argv[3], "w"))
+PY
+for f in other-run ok-sorry; do
+    python3 -I "$gate/validate.py" "$work/$f.json" "${RUN[@]}" 2>/dev/null && fail "validate.py accepts $f" || echo "ok: validate.py refuses $f"
+done
+python3 -I "$gate/validate.py" "$work/plain.out.json" test-commit other-run test-workflow 2>/dev/null &&
+    fail "validate.py accepts another run" || echo "ok: validate.py refuses another run"
+
+# check-generated.sh: equal copies pass; an edit, a stale file or a link fails; no folder passes.
+regen=$work/regen
+checked=$work/checked
+mkdir -p "$regen/Gen" "$checked/Gen"
+printf 'def a := 1\n' >"$regen/Gen/A.lean"
+printf 'def b := 2\n' >"$regen/Gen/B.lean"
+cp "$regen/Gen/A.lean" "$checked/Gen/A.lean"
+bash "$gate/check-generated.sh" "$checked" "$regen" >/dev/null && echo "ok: generated copy equal" || fail "equal copy"
+printf 'def a := 2\n' >"$checked/Gen/A.lean"
+bash "$gate/check-generated.sh" "$checked" "$regen" 2>/dev/null && fail "edited copy passes" || echo "ok: edited copy fails"
+cp "$regen/Gen/A.lean" "$checked/Gen/A.lean"
+printf 'def c := 3\n' >"$checked/Gen/C.lean"
+bash "$gate/check-generated.sh" "$checked" "$regen" 2>/dev/null && fail "stale copy passes" || echo "ok: stale copy fails"
+rm "$checked/Gen/C.lean"
+ln -s "$regen/Gen/B.lean" "$checked/Gen/B.lean"
+bash "$gate/check-generated.sh" "$checked" "$regen" 2>/dev/null && fail "linked copy passes" || echo "ok: linked copy fails"
+bash "$gate/check-generated.sh" "$work/none" "$regen" >/dev/null && echo "ok: no copies" || fail "no copies"
+
+if [[ $failures -ne 0 ]]; then
+    echo "test-proofgate: $failures failures" >&2
+    exit 1
+fi
+echo "test-proofgate: all cases passed"

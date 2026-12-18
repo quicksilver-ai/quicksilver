@@ -281,6 +281,8 @@ abort "proved status mismatch: #{proved_status.inspect}" unless proved_status['c
   packages/quickproof/plugins/receipt-test.rb
   packages/quickproof/plugins/run.rb
   packages/quickproof/plugins/generators/collect.rb
+  packages/quickproof/gate/llvmlean.pin
+  packages/quickproof/gate/ProofGate.lean
   packages/quickproof/quickpack.yaml
   packages/quickproof/quickpack.lock
   packages/quickproof/quicksilver/Audit.lean
@@ -295,6 +297,7 @@ end
   docs/METAL-EPIC.md
   docs/LEAN-VERIFICATION.md
   packages/quickproof/quicksilver/QuicksilverProofs/MathOrder.lean
+  packages/quickproof/gateway/x.lean
 ].each do |p|
   abort "unexpected gate surface: #{p}" if QuickProof::ReceiptV2.gate_surface_path?(p)
 end
