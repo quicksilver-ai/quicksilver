@@ -49,6 +49,7 @@ module QuickProof
       packages/quickproof/quicksilver/verify_mlx_pin.py
       policy.tsv
       scripts/abi/check-model.py
+      scripts/check-kernel-groups-aot.sh
       scripts/check-workflow-pipefail.rb
       scripts/precompile_metallibs.sh
       scripts/read_depfile.zig

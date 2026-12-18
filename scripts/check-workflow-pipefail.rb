@@ -3,9 +3,11 @@
 # exactly "bash -eo pipefail {0}" and every uses: is an exact allowlist entry.
 # Reads only what the runner loads: real *.yml/*.yaml files in <arg>/workflows.
 
+require "fileutils"
 require "open3"
-require "yaml"
 require "shellwords"
+require "tmpdir"
+require "yaml"
 
 ALLOWED_SHELL = "bash -eo pipefail {0}".freeze
 RUNNER_DEFAULT = "bash -e {0}".freeze
@@ -15,16 +17,22 @@ ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
 FETCH_PINNED_SCRIPT = File.expand_path("ci/fetch-pinned.sh", __dir__).freeze
 DEFAULT_PINS_FILE = File.expand_path("ci/pins.tsv", __dir__).freeze
-FORBIDDEN_FETCH_ENV_VARS = %w[FETCH_PINNED_PINS_FILE FETCH_PINNED_HOST CURL_CA_BUNDLE].freeze
+FORBIDDEN_FETCH_ENV_VARS = %w[CURL_CA_BUNDLE].freeze
 
 def list_pins(pins_path, errs)
   pins = Hash.new { |h, k| h[k] = [] }
-  stdout, stderr, status = Open3.capture3(
-    { "FETCH_PINNED_PINS_FILE" => pins_path },
-    "bash",
-    FETCH_PINNED_SCRIPT,
-    "--list"
-  )
+  stdout, stderr, status =
+    if File.expand_path(pins_path) == DEFAULT_PINS_FILE
+      Open3.capture3("bash", FETCH_PINNED_SCRIPT, "--list")
+    else
+      Dir.mktmpdir("check-pins.") do |td|
+        FileUtils.cp(FETCH_PINNED_SCRIPT, File.join(td, "fetch-pinned.sh"))
+        if File.exist?(pins_path)
+          FileUtils.cp(pins_path, File.join(td, "pins.tsv"))
+        end
+        Open3.capture3("bash", File.join(td, "fetch-pinned.sh"), "--list")
+      end
+    end
   unless status.success?
     msg = stderr.strip
     msg = "fetch-pinned.sh --list failed (exit #{status.exitstatus})" if msg.empty?
@@ -32,9 +40,9 @@ def list_pins(pins_path, errs)
     return {}
   end
   stdout.each_line do |line|
-    name, host = line.chomp.split("\t", 2)
-    next if name.nil? || host.nil? || name.empty? || host.empty?
-    pins[name] << host
+    name, host, kind = line.chomp.split("\t", 3)
+    next if name.nil? || host.nil? || kind.nil? || name.empty? || host.empty? || kind.empty?
+    pins[name] << [host, kind]
   end
   errs << "#{pins_path}: no pin rows returned by fetch-pinned.sh --list" if pins.empty?
   pins
@@ -190,13 +198,29 @@ def check_step_shell(file, key_path, step, job_run, wf_run, job_path, errs)
   errs << "#{file}: #{key_path}.shell: effective shell must equal #{ALLOWED_SHELL.inspect} (got #{got})"
 end
 
-def check_pin_ref(file, key_path, pin_arg, job_host, pins, errs)
+def check_pin_ref(file, key_path, pin_arg, job_host, pins, errs, required_kind: nil)
   if pin_arg.include?("$")
     errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name must be a literal pin from scripts/ci/pins.tsv (got #{pin_arg.inspect})"
-  elsif !pins.key?(pin_arg)
+    return
+  end
+  unless pins.key?(pin_arg)
     errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name #{pin_arg.inspect} is not in scripts/ci/pins.tsv"
-  elsif job_host && !(pins[pin_arg].include?(job_host) || pins[pin_arg].include?("any"))
-    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin #{pin_arg.inspect} has no pins.tsv entry for host #{job_host.inspect} (available: #{pins[pin_arg].join(', ')})"
+    return
+  end
+  rows = pins[pin_arg]
+  hosts = rows.map(&:first)
+  if job_host && !(hosts.include?(job_host) || hosts.include?("any"))
+    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin #{pin_arg.inspect} has no pins.tsv entry for host #{job_host.inspect} (available: #{hosts.join(', ')})"
+    return
+  end
+  matching = if job_host
+               rows.select { |h, _| h == job_host || h == "any" }
+             else
+               rows
+             end
+  if required_kind && matching.none? { |_, k| k == required_kind }
+    kinds = matching.map(&:last).uniq.join(", ")
+    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin #{pin_arg.inspect} has kind #{kinds.inspect}, expected #{required_kind.inspect}"
   end
 end
 
@@ -222,7 +246,7 @@ def check_fetch_pinned_calls(file, key_path, run_script, job_host, pins, errs)
 
       fetch_args = tokens[(script_idx + 1)..] || []
       if fetch_args.empty? || fetch_args.any?(&:empty?)
-        errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires <name> [out] or --sha256 <name> (got #{fetch_args.inspect})"
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires <name> [out], --sha256 <name>, or --verify <name> (got #{fetch_args.inspect})"
       elsif fetch_args.any? { |a| a.include?("://") }
         errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline URL (got #{fetch_args.inspect})"
       elsif fetch_args.any? { |a| a.match?(/\A[0-9a-fA-F]{64}\z/) }
@@ -231,14 +255,20 @@ def check_fetch_pinned_calls(file, key_path, run_script, job_host, pins, errs)
         if fetch_args.length != 2
           errs << "#{file}: #{key_path}.run: fetch-pinned.sh --sha256 requires exactly <name> (got #{fetch_args.inspect})"
         else
-          check_pin_ref(file, key_path, fetch_args[1], job_host, pins, errs)
+          check_pin_ref(file, key_path, fetch_args[1], job_host, pins, errs, required_kind: "archive")
+        end
+      elsif fetch_args[0] == "--verify"
+        if fetch_args.length != 2
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh --verify requires exactly <name> (got #{fetch_args.inspect})"
+        else
+          check_pin_ref(file, key_path, fetch_args[1], job_host, pins, errs, required_kind: "xcode-metal-toolchain")
         end
       elsif fetch_args[0].start_with?("-")
         errs << "#{file}: #{key_path}.run: fetch-pinned.sh unknown option #{fetch_args[0].inspect}"
       elsif fetch_args.length > 2
         errs << "#{file}: #{key_path}.run: fetch-pinned.sh takes only <name> [out] (got #{fetch_args.inspect})"
       else
-        check_pin_ref(file, key_path, fetch_args[0], job_host, pins, errs)
+        check_pin_ref(file, key_path, fetch_args[0], job_host, pins, errs, required_kind: "archive")
       end
     end
   end

@@ -57,25 +57,32 @@ jobs:
           zig build quickgroup-common-test
           bash scripts/check-kernel-groups-aot.sh
 
+  route:
+    uses: ./.github/workflows/darkbloom-route.yml
+    permissions: {}
+    with:
+      require-darkbloom: true
+      lanes: |
+        aot-metal-msl macos_arm64 macos-15
+
   aot-metal-msl:
-    runs-on: macos-15
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)['aot-metal-msl'] }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - name: Install pinned Zig 0.17.1
+      - name: Install pinned Zig 0.17.1 and pinned Metal toolchain
         run: |
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
+          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
-      - name: Verify Metal toolchain and compile all .qk.hpp kernels to Metal 3.2 metallibs
+      - name: Compile all .qk.hpp kernels to Metal 3.2 metallibs
         run: |
-          if ! xcrun -sdk macosx metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
           zig build quickgroup-common-test
           bash scripts/check-kernel-groups-aot.sh --metal

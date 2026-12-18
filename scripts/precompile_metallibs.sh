@@ -578,16 +578,26 @@ while [ "$si" -lt "$s_count" ]; do
     si=$((si + 1))
 done
 
-if ! command -v xcrun >/dev/null 2>&1; then
-    TOOLCHAIN_STATE="absent"
-    TOOLCHAIN_REASON="xcrun not found"
-else
-    METAL_BIN="$(xcrun -sdk macosx --find metal 2>/dev/null || true)"
-    METALLIB_BIN="$(xcrun -sdk macosx --find metallib 2>/dev/null || true)"
-    if [ -z "$METAL_BIN" ] || [ -z "$METALLIB_BIN" ]; then
-        TOOLCHAIN_STATE="absent"
-        TOOLCHAIN_REASON="metal or metallib not found via xcrun"
+FETCH_PINNED="${SCRIPT_DIR}/ci/fetch-pinned.sh"
+if [ ! -f "$FETCH_PINNED" ]; then
+    echo "[quicksilver] ERROR: scripts/ci/fetch-pinned.sh is required to verify the pinned Metal toolchain" >&2
+    exit 1
+fi
+INSTALLED_DIR=""
+verify_rc=0
+verify_out="$(bash "$FETCH_PINNED" --verify metal-toolchain)" || verify_rc=$?
+if [ "$verify_rc" -eq 0 ]; then
+    IFS=$'\t' read -r METAL_BIN METALLIB_BIN ADMITTED_VERSION COMPILER_VERSION INSTALLED_DIR <<< "$verify_out"
+    if [ -z "$METAL_BIN" ] || [ -z "$METALLIB_BIN" ] || [ -z "$ADMITTED_VERSION" ] || [ -z "$COMPILER_VERSION" ]; then
+        echo "[quicksilver] ERROR: fetch-pinned.sh --verify metal-toolchain returned incomplete output" >&2
+        exit 1
     fi
+elif [ "$verify_rc" -eq 3 ]; then
+    TOOLCHAIN_STATE="absent"
+    TOOLCHAIN_REASON="Metal toolchain not installed"
+else
+    echo "[quicksilver] ERROR: INCOMPLETE / unverified — Metal toolchain verification failed against scripts/ci/pins.tsv (rc=${verify_rc}); failing closed." >&2
+    exit 1
 fi
 
 if [ "$TOOLCHAIN_STATE" = "ok" ]; then
@@ -615,15 +625,7 @@ EOF
         fi
         TOOLCHAIN_STATE="absent"
         TOOLCHAIN_REASON="Metal 3.2 probe compile/link failed"
-    fi
-fi
-
-if [ "$TOOLCHAIN_STATE" = "ok" ]; then
-    METAL_VER_FULL="$("$METAL_BIN" --version 2>/dev/null || true)"
-    COMPILER_VERSION="$(printf '%s\n' "$METAL_VER_FULL" | head -n 1 | tr -s '[:space:]' ' ' | sed 's/ $//')"
-    if [ -z "$COMPILER_VERSION" ]; then
-        echo "[quicksilver] ERROR: cannot determine metal compiler version (--version produced no output)" >&2
-        exit 1
+        COMPILER_VERSION="absent"
     fi
 fi
 
@@ -681,7 +683,6 @@ METAL_REAL="$(canonical_path "$METAL_BIN")"
 if TC_ROOT="$(find_xctoolchain_root "$METAL_REAL")"; then
     EXCLUDE_ROOT_ARGS+=(--exclude-root "$TC_ROOT")
 fi
-INSTALLED_DIR="$(printf '%s\n' "$METAL_VER_FULL" | sed -n 's/^InstalledDir:[[:space:]]*//p' | head -n 1)"
 if [ -n "$INSTALLED_DIR" ] && [ -d "$INSTALLED_DIR" ]; then
     INSTALLED_REAL="$(canonical_path "$INSTALLED_DIR")"
     if TC_ROOT2="$(find_xctoolchain_root "$INSTALLED_REAL")"; then
