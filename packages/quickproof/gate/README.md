@@ -82,10 +82,10 @@ compiled `decide` of the goal and adds one axiom that states the result
   statement.
 
 The name and type only bind the axiom to its theorem. They do not decide whether it is true. The
-gate decides that itself: for every such axiom it accepts, it compiles `decide P` and runs it, the
-same way `native_decide` does (`Lean/Meta/Native.lean:44-71`), and the theorem is ok only when the
-result is `true`. So an axiom with the right name and type is refused when `P` is false, however
-it was declared.
+gate decides that itself, in the package check below: it compiles `decide P` and runs it, the same
+way `native_decide` does (`Lean/Meta/Native.lean:44-71`). A theorem's own axiom is allowed only
+when that evaluation gave `true`. So an axiom with the right name and type for a false `P` fails
+the run, however it was declared.
 
 `sorryAx` and every other axiom are refused.
 
@@ -94,13 +94,14 @@ it was declared.
 Compiled evaluation can be changed by code in the package: a `@[csimp]` lemma swaps one function
 for another when code is compiled, and `@[implemented_by]` and `@[extern]` replace a function's
 compiled body. The gate's own evaluation uses the same compiled code, so it would agree with a
-false answer. `package-modules.sh` lists every module of the generator's Lean package, and
-`ProofGate.lean` checks every declaration in those modules, not only the ones the theorems use.
-Lake alone says what the package is: the list is every `.olean` in the library folders of
-`lake env`'s `LEAN_PATH` (the package's build output, and its dependencies' if it has any), without
-the toolchain's own library. No source file name is special, so a module named `lakefile` is in
-the list too. A module that is not built cannot be imported, so the list holds every module a
-theorem can use.
+false answer. `ProofGate.lean` checks every declaration of every package module the import
+loads: the theorem modules and everything they import, not only the declarations the theorems use.
+No list is written or read. The modules are the imported environment's own header (Lean's record
+of what the import loaded), less the toolchain's: a module is the toolchain's when the folder of the
+`.olean` that the search path resolves is in the toolchain's `lib/lean`. So a module cannot escape
+the check by its file name (a module named `lakefile`), by a symlinked `.olean`, or by being
+imported only indirectly. A package module that no theorem imports is not checked: it cannot
+change what is compiled or evaluated for the theorems.
 
 The run fails, and no theorem is ok, when:
 
@@ -112,14 +113,15 @@ The run fails, and no theorem is ok, when:
   the attribute. But a `@[csimp]` lemma can only be unsound through an axiom, and this rule refuses
   that axiom.
 - a `native_decide` axiom that the package reaches evaluates to false, or cannot be evaluated. The
-  gate evaluates every axiom of `native_decide`'s form that the package reaches, not only the
-  theorems' own. It does this only when the rules above find nothing, so package code runs only
-  when nothing can change what it computes. Each axiom is evaluated once; a theorem's verdict reuses
-  the result.
-- a package module or theorem module has an `initialize` procedure. Compiling and running
-  `decide P` needs the environment extensions, and loading them runs the modules' `initialize`
-  procedures (`Lean/Compiler/InitAttr.lean:159-196`). So the gate first imports the modules without
-  extensions, which runs no package code, and refuses the run if any of them has one.
+  gate evaluates every axiom of `native_decide`'s form that the package reaches, the theorems' own
+  included. It does this only when the rules above find nothing, so package code runs only when
+  nothing can change what it computes.
+- a package module has an `initialize` procedure. Compiling and running `decide P` needs the
+  environment extensions, and loading them runs the modules' `initialize` procedures
+  (`Lean/Compiler/InitAttr.lean:159-196`). So the gate first imports the modules without
+  extensions, which runs no package code, and refuses the run if any of them has one. (Building
+  the package also runs an imported module's `initialize`; that happens in the build, from the
+  pinned tree, not in the gate.)
 
 A manifest that the program cannot read writes no file and fails the job. Examples are a wrong
 schema, a missing field, and a name listed twice.
@@ -222,16 +224,16 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 
 | Fixture | Expected verdict |
 |---|---|
-| `sorry`, `sorryAx`, an axiom added through the API, `debug.byAsSorry` | refused for the axiom |
+| `sorry`, `sorryAx`, an axiom added through the API, `debug.byAsSorry`; the same reached only through a lemma of an imported module, one or two steps away | the run fails, naming the axiom |
 | a theorem added with `debug.skipKernelTC` | ok: this documents the limit, and the text guard refuses it |
 | `decide +kernel`, `decide +kernel` under `set_option maxRecDepth` and `maxHeartbeats`, `rfl`, a theorem that uses only the core axioms, `native_decide` on a claim | ok |
-| a theorem that reuses another theorem's `native_decide` result; a hand axiom with `bv_decide`'s name, or with the right name and another type, or with the right name and form but another theorem's (true) statement | refused |
-| a `native_decide` result with the right name and type for a false claim, declared with the `axiom` keyword or from meta code without it | refused: the gate's own evaluation gives false |
+| a theorem that reuses another theorem's `native_decide` result; an axiom with the right name and form but another theorem's (true) statement | refused |
+| a hand axiom with `bv_decide`'s name, or with the right name and another type | the run fails |
+| a `native_decide` result with the right name and type for a false claim, declared with the `axiom` keyword or from meta code without it | the run fails: the gate's own evaluation gives false |
 | the same, declared from meta code for a true claim | ok: the evaluation decides, not the spelling |
-| a package with a sorry-proved `@[csimp]` lemma (also in a module named `lakefile`, listed by `package-modules.sh`); a sound scoped `@[csimp]` lemma; a local `@[csimp]` lemma proved by an axiom declared from meta code; a package declaration with `@[implemented_by]`; a package declaration with `sorry` and no theorem listed; a package module with `initialize` (which must not run); a package that holds a false `native_decide` result next to a true theorem | the run fails |
+| a sorry-proved `@[csimp]` lemma, also in a module named `lakefile` that the theorem's module imports; a sound scoped `@[csimp]` lemma; a local `@[csimp]` lemma proved by an axiom declared from meta code; a declaration with `@[implemented_by]`; a module with `initialize`, also an imported one whose `.olean` is a symlink (it must not run) | the run fails |
 | a manifest label that differs from the statement (H=8192 against H=256, another family); a statement not in claim form; a claim declared in a theorem module | refused |
 | `native_decide` on a false claim | fails to build |
-| an added axiom or `sorry` reached only through a lemma of an imported module, one or two steps away | refused for that axiom |
 | a name that is missing, a definition, a theorem listed under the wrong module, a module that does not exist | refused |
 | an empty manifest | ok, with an empty `records` list |
 
@@ -244,7 +246,7 @@ that add `debug.skipKernelTC`, `debug.byAsSorry`, `pp.all`, `native_decide` with
 option. It must refuse `native_decide` outside a theorem module and pass it inside one. It must
 refuse a symlinked directory, a symlinked file, a theorem module reached through a symlink (to a
 folder outside the tree, or to one inside it), a symlinked `.lake/build`, and a theorem module
-with no source. `package-modules.sh` on the built fixtures must list every fixture module.
+with no source.
 
 To run the tests locally, put Lean 4.32.2 on `PATH` and run `bash test-proofgate.sh`. To run the
 gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID` and

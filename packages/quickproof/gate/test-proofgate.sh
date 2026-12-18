@@ -18,17 +18,13 @@ fail() {
 
 # manifest NAME [THEOREM MODULE]...: writes $work/NAME.json listing those theorems. Each one's
 # op_family and proved_shape are the labels its statement carries (LABELS), or "x" for theorems
-# refused before the label check. THEOREM|FAM|SHAPE gives other labels. It also writes
-# $work/NAME.pkg, the package module list the gate checks: the listed modules plus Fixtures.Claim
-# (a test may overwrite it).
+# refused before the label check. THEOREM|FAM|SHAPE gives other labels.
 manifest() {
     local name=$1
     shift
     python3 -I - "$work/$name.json" "$@" <<'PY'
 import json, sys
 path, args = sys.argv[1], sys.argv[2:]
-mods = sorted({args[i + 1] for i in range(0, len(args), 2)} | {"Fixtures.Claim"})
-open(path[:-len(".json")] + ".pkg", "w").write("\n".join(mods) + "\n")
 LABELS = {
     "Fixtures.Plain.plain": ("rms_norm", "H=4,M=1"),
     "Fixtures.Plain.em": ("gemv", "H=4,M=2"),
@@ -38,6 +34,7 @@ LABELS = {
     "Fixtures.Importer.uses": ("gemv", "H=20,M=1"),
     "Fixtures.NativeOk.nd": ("rms_norm", "H=256,M=1"),
     "Fixtures.NativeOk.borrow": ("rms_norm", "H=256,M=1"),
+    "Fixtures.AxHonest.honest": ("rms_norm", "H=4,M=1"),
 }
 thms = []
 for i in range(0, len(args), 2):
@@ -55,7 +52,7 @@ gate() {
     rm -f "$work/$1.out.json"
     rc=0
     (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/$1.json" "$work/$1.out.json" \
-        "$CLAIM" "$work/$1.pkg" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$1.log" 2>&1 || rc=$?
+        "$CLAIM" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$1.log" 2>&1 || rc=$?
 }
 
 # expect NAME RC [THEOREM VERDICT REASON-PART]...: checks the exit code, that the output is a
@@ -89,64 +86,64 @@ PY
     then echo "ok: $name"; else fail "$name: verdicts"; fi
 }
 
-F=Fixtures
-manifest sorry $F.Sorry.leak $F.Sorry
-expect sorry 1 $F.Sorry.leak refused sorryAx
-manifest sorryax $F.SorryAx.leak $F.SorryAx
-expect sorryax 1 $F.SorryAx.leak refused sorryAx
-manifest added-axiom $F.AddedAxiom.leak $F.AddedAxiom
-expect added-axiom 1 $F.AddedAxiom.leak refused $F.AddedAxiom.myAx
-# Native.leak uses implemented_by to make native_decide prove fls = true. The package check
-# refuses the whole run: a package declaration has @[implemented_by].
-manifest native $F.Native.leak $F.Native
-expect native 1 $F.Native.leak refused "@[implemented_by]"
-# The package check covers every package module: a sorry-proved @[csimp] lemma fails the run even
-# though the listed theorem t is true, and a package with sorry fails it with no theorem listed.
-manifest csimp $F.CSimpSorry.t $F.CSimpSorry
-expect csimp 1 $F.CSimpSorry.t refused "@[csimp]"
-manifest package-sorry
-printf '%s\n' $F.Claim $F.Sorry >"$work/package-sorry.pkg"
-gate package-sorry
-[[ $rc -eq 1 ]] && grep -q "depends on sorryAx" "$work/package-sorry.log" &&
-    echo "ok: a package declaration with sorry fails the run with no theorem listed" ||
-    { fail "package-sorry: exit $rc"; cat "$work/package-sorry.log" >&2; }
-# Lake's list holds every module, Fixtures.lakefile included (without InitRuns, the run reaches
-# the attribute check).
-bash "$gate/package-modules.sh" "$work/fixtures" >"$work/all.pkg"
-(cd "$gate/fixtures" && find Fixtures -name '*.lean') | sed -e 's|\.lean$||' -e 's|/|.|g' | sort >"$work/sources.txt"
-diff -u "$work/sources.txt" "$work/all.pkg" >&2 && echo "ok: package-modules.sh lists every built module" ||
-    fail "package-modules.sh: the list is not every fixture module"
-manifest lakefile-module
-grep -vx $F.InitRuns "$work/all.pkg" >"$work/lakefile-module.pkg"
-gate lakefile-module
-[[ $rc -eq 1 ]] && grep -qF "$F.lakefile.check_eq has @[csimp]" "$work/lakefile-module.log" &&
-    echo "ok: a module named lakefile is in the package and its @[csimp] fails the run" ||
-    { fail "lakefile-module: exit $rc"; cat "$work/lakefile-module.log" >&2; }
-# package_check NAME MODULE PART: the package {Claim, MODULE} fails the run with PART in the log.
-package_check() {
-    manifest "$1"
-    printf '%s\n' $F.Claim "$2" >"$work/$1.pkg"
-    gate "$1"
-    [[ $rc -eq 1 ]] && grep -qF "$3" "$work/$1.log" && echo "ok: $1 fails the run ($3)" ||
-        { fail "$1: exit $rc"; cat "$work/$1.log" >&2; }
+# run_fails NAME THEOREM MODULE PART...: the package check fails the whole run (exit 1, THEOREM
+# refused for it) with every PART among the problems in the log.
+run_fails() {
+    local name=$1 thm=$2 mod=$3
+    shift 3
+    manifest "$name" "$thm" "$mod"
+    expect "$name" 1 "$thm" refused "the generator package fails the gate's check"
+    for part in "$@"; do
+        grep -qF "proof gate: package: $part" "$work/$name.log" ||
+            { fail "$name: no problem '$part'"; cat "$work/$name.log" >&2; }
+    done
 }
-package_check scoped-csimp $F.ScopedCSimp "$F.ScopedCSimp.check_eq has a scoped @[csimp]"
-package_check local-csimp $F.LocalCSimp "$F.LocalCSimp.check_eq depends on $F.LocalCSimp.hidden"
-package_check init $F.InitRuns "$F.InitRuns has an \`initialize\`"
+
+F=Fixtures
+# The package check covers every module the import loads outside the toolchain (Lean's own header):
+# the theorem modules and everything they import.
+run_fails sorry $F.Sorry.leak $F.Sorry "$F.Sorry.leak depends on sorryAx"
+run_fails sorryax $F.SorryAx.leak $F.SorryAx "$F.SorryAx.leak depends on sorryAx"
+run_fails added-axiom $F.AddedAxiom.leak $F.AddedAxiom "$F.AddedAxiom.leak depends on $F.AddedAxiom.myAx"
+run_fails by-as-sorry $F.ByAsSorry.leak $F.ByAsSorry "$F.ByAsSorry.leak depends on sorryAx"
+# An axiom or sorry reached only through a lemma of an imported module, one or two steps away.
+run_fails via-import $F.AxiomUser.viaImport $F.AxiomUser "$F.AxiomUser.viaImport depends on $F.AxiomBase.baseAx" \
+    "$F.AxiomUser.viaImportSorry depends on sorryAx" "$F.AxiomUser.deep depends on $F.AxiomBase.baseAx"
+# Native.leak uses implemented_by to make native_decide prove fls = true.
+run_fails native $F.Native.leak $F.Native "$F.Native.fls has @[implemented_by]"
+run_fails csimp $F.CSimpSorry.t $F.CSimpSorry "$F.CSimpSorry.check_eq has @[csimp]"
+# A module named lakefile, imported by the theorem's module.
+run_fails lakefile-module $F.LakefileUser.t $F.LakefileUser "$F.lakefile.check_eq has @[csimp]"
+run_fails scoped-csimp $F.ScopedCSimp.none $F.ScopedCSimp "$F.ScopedCSimp.check_eq has a scoped @[csimp]"
+run_fails local-csimp $F.LocalCSimp.none $F.LocalCSimp "$F.LocalCSimp.check_eq depends on $F.LocalCSimp.hidden"
+# A package `initialize` is refused before the import that would run it: in a theorem module, and
+# in a module it imports whose .olean is a symlink. (Building InitUser ran it: drop that marker.)
+rm -f "$work/fixtures/init-ran.txt"
+run_fails init $F.InitRuns.none $F.InitRuns "$F.InitRuns has an \`initialize\`"
+olean=$work/fixtures/.lake/build/lib/lean/Fixtures/InitRuns.olean
+mkdir -p "$work/olean-outside"
+mv "$olean" "$work/olean-outside/"
+ln -s "$work/olean-outside/InitRuns.olean" "$olean"
+run_fails init-symlinked $F.InitUser.t $F.InitUser "$F.InitRuns has an \`initialize\`"
 [[ -e $work/fixtures/init-ran.txt ]] && fail "the package initializer ran inside the gate" ||
     echo "ok: the package initializer did not run"
-# The gate evaluates every native_decide result it accepts: one declared from meta code with the
-# right name and type is refused when its statement is false and ok when it is true (per theorem).
-manifest ax-sneak $F.AxSneak.sneak $F.AxSneak "$F.AxSneak.honest|rms_norm|H=4,M=1" $F.AxSneak
-printf '%s\n' $F.Claim >"$work/ax-sneak.pkg"
-expect ax-sneak 1 $F.AxSneak.sneak refused "evaluates to false" $F.AxSneak.honest ok -
-# In the package, the false one fails the run, so the true theorem is refused too.
-manifest package-native "$F.AxSneak.honest|rms_norm|H=4,M=1" $F.AxSneak
-expect package-native 1 $F.AxSneak.honest refused \
-    "$F.AxSneak.sneak._native.native_decide.ax_1: a native_decide axiom's statement evaluates to false"
-# native_decide: a theorem's own axiom is allowed; another theorem's is not.
+# Hand axioms: a bv_decide name or the right name with another type has no native_decide form.
+run_fails forge $F.Forge.wrongName $F.Forge "$F.Forge.wrongName depends on $F.Forge.wrongName._native.bv_decide.ax_1" \
+    "$F.Forge.wrongType depends on $F.Forge.wrongType._native.native_decide.ax_1"
+# The gate evaluates every native_decide axiom the package reaches: the right name and type for a
+# false claim, with the axiom keyword or from meta code, fails the run; from meta code for a true
+# claim, it is ok. The evaluation decides, not the spelling.
+evalfalse="a native_decide axiom's statement evaluates to false"
+run_fails forged $F.Forged.forged $F.Forged "$F.Forged.forged._native.native_decide.ax_1: $evalfalse"
+run_fails ax-sneak $F.AxSneak.sneak $F.AxSneak "$F.AxSneak.sneak._native.native_decide.ax_1: $evalfalse"
+manifest ax-honest $F.AxHonest.honest $F.AxHonest
+expect ax-honest 0 $F.AxHonest.honest ok -
+# native_decide: a theorem's own axiom is allowed; another theorem's is not, nor one of another
+# theorem's statement (true, so the package check passes it).
 manifest native-ok $F.NativeOk.nd $F.NativeOk $F.NativeOk.borrow $F.NativeOk
 expect native-ok 1 $F.NativeOk.nd ok - $F.NativeOk.borrow refused "$F.NativeOk.nd._native.native_decide"
+manifest other-stmt "$F.OtherStmt.otherStmt|rms_norm|H=4,M=1" $F.OtherStmt
+expect other-stmt 1 $F.OtherStmt.otherStmt refused "outside the allowed set"
 # The exact axioms Lean 4.32.2 reports for a native_decide proof: its own axiom only (no
 # Lean.trustCompiler or other axiom that would refuse the first real theorem).
 python3 -I - "$work/native-ok.out.json" <<'PY' && echo "ok: nd lists exactly its own native_decide axiom" || fail "nd axioms"
@@ -157,14 +154,6 @@ if got["Fixtures.NativeOk.nd"] != want:
     print(f"  nd axioms {got['Fixtures.NativeOk.nd']}, expected {want}", file=sys.stderr)
     sys.exit(1)
 PY
-# Hand axioms, per theorem (Forge outside the package list): a bv_decide name, another type, or
-# another theorem's statement is refused; the right name and type for a false claim is refused by
-# the gate's own evaluation.
-manifest forge $F.Forge.wrongName $F.Forge $F.Forge.wrongType $F.Forge $F.Forge.forged $F.Forge \
-    "$F.Forge.otherStmt|rms_norm|H=4,M=1" $F.Forge
-printf '%s\n' $F.Claim >"$work/forge.pkg"
-expect forge 1 $F.Forge.wrongName refused bv_decide $F.Forge.wrongType refused "outside the allowed set" \
-    $F.Forge.forged refused "evaluates to false" $F.Forge.otherStmt refused "outside the allowed set"
 # The label check: the labels come from the statement, never from the manifest.
 manifest labels "$F.NativeOk.nd|rms_norm|H=8192,M=1" $F.NativeOk "$F.Plain.plain|gemv|H=4,M=1" $F.Plain \
     $F.Plain.notClaim $F.Plain
@@ -177,8 +166,6 @@ expect claim-in-module 1 $F.Claim.none refused missing $F.NativeOk.nd refused "d
 printf 'import Fixtures.Claim\nopen Fixtures.Claim\ntheorem bad : PairClaim .rms_norm ⟨3, 1⟩ := by native_decide\n' >"$work/bad.lean"
 (cd "$work/fixtures" && lake env lean "$work/bad.lean") >/dev/null 2>&1 &&
     fail "native_decide proves a false claim" || echo "ok: native_decide on a false claim fails to build"
-manifest by-as-sorry $F.ByAsSorry.leak $F.ByAsSorry
-expect by-as-sorry 1 $F.ByAsSorry.leak refused sorryAx
 # The documented limit: skipKernelTC passes the axiom check (the text guard refuses it, below).
 manifest skip-kernel $F.SkipKernel.leak $F.SkipKernel
 expect skip-kernel 0 $F.SkipKernel.leak ok -
@@ -189,8 +176,7 @@ expect maxrec 0 $F.MaxRec.big ok -
 manifest plain $F.Plain.plain $F.Plain $F.Plain.em $F.Plain
 expect plain 0 $F.Plain.plain ok - $F.Plain.em ok -
 # The axiom walk is transitive: an ok record lists the axioms its lemmas use (Classical.em is
-# proved from propext, Classical.choice and Quot.sound), and an axiom or sorry reached only through
-# a lemma of an imported module is refused.
+# proved from propext, Classical.choice and Quot.sound).
 python3 -I - "$work/plain.out.json" <<'PY' && echo "ok: em lists the axioms of its lemmas" || fail "em axioms"
 import json, sys
 got = {r["name"]: r["axioms"] for r in json.load(open(sys.argv[1]))["records"]}
@@ -199,12 +185,6 @@ if sorted(got["Fixtures.Plain.em"]) != want or got["Fixtures.Plain.plain"] != []
     print(f"  axioms {got}, expected em {want} and plain []", file=sys.stderr)
     sys.exit(1)
 PY
-manifest via-import $F.AxiomUser.viaImport $F.AxiomUser $F.AxiomUser.viaImportSorry $F.AxiomUser \
-    $F.AxiomUser.deep $F.AxiomUser
-# The per-theorem walk, not the package check: AxiomUser stays out of the package list here.
-printf '%s\n' $F.Claim >"$work/via-import.pkg"
-expect via-import 1 $F.AxiomUser.viaImport refused $F.AxiomBase.baseAx \
-    $F.AxiomUser.viaImportSorry refused sorryAx $F.AxiomUser.deep refused $F.AxiomBase.baseAx
 manifest not-theorem $F.Plain.plain $F.Plain $F.Plain.notThm $F.Plain $F.Plain.nope $F.Plain
 expect not-theorem 1 $F.Plain.plain ok - $F.Plain.notThm refused "not a theorem" \
     $F.Plain.nope refused "missing from the environment"
@@ -230,7 +210,7 @@ gate short
 # An empty run field is refused before anything is read.
 rc=0
 (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/plain.json" "$work/norun.json" \
-    "$CLAIM" "$work/plain.pkg" test-commit "" test-workflow a b c) >/dev/null 2>&1 || rc=$?
+    "$CLAIM" test-commit "" test-workflow a b c) >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 2 && ! -e $work/norun.json ]] && echo "ok: empty run_id" || fail "empty run_id: exit $rc"
 
 # validate.py rejects a record whose run fields are not the top-level ones, and an ok record with

@@ -1,6 +1,6 @@
 -- deepseek-27's case: a package module whose file is named lakefile.lean (module Fixtures.lakefile).
--- Lake builds it like any other module, so the package list (package-modules.sh) has it, and the
--- sorry-proved @[csimp] lemma fails the run.
+-- LakefileUser imports it; the gate checks every imported module, and this sorry-proved @[csimp]
+-- lemma fails the run.
 import Fixtures.Claim
 open Fixtures.Claim
 
