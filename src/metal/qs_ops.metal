@@ -283,10 +283,11 @@ kernel void qs_rms_norm_bf16(
 }
 
 // Exact MLX-order RMSNorm for BF16 (`QUICKSILVER_MATH_ORDER=mlx`):
-// matches MLX `rms_norm.metal` (`N_READS=4`, contiguous lane reads, `simd_sum`
-// reduction tree, `metal::precise::rsqrt`, and BF16 cast before weight multiply).
-// Single-pass `vec<bfloat16_t, 4>` register-cached fast path (when `H <= lsize * 4` and 8B-aligned)
-// eliminates the second DRAM read of `x` and skips TG barriers when `lsize <= 32`, staying 0-ULP exact.
+// matches MLX `rms_norm.metal` (`N_READS=4`, `single_row` iff `H <= 4096` matching MLX
+// `normalization.cpp` `RMS_LOOPED_LIMIT` regardless of pointer alignment or `H % 4`,
+// contiguous lane reads, `simd_sum` reduction tree, `metal::precise::rsqrt`, and BF16 cast
+// before weight multiply). Uses vectorized `vec<bfloat16_t, 4>` loads/stores when 8B-aligned
+// with `H % 4 == 0`, and per-element register-cached loads/stores otherwise (still single-row).
 kernel void qs_rms_norm_mlx_bf16(
     const device bfloat16_t* x [[buffer(0)]],
     const device bfloat16_t* w [[buffer(1)]],
@@ -305,21 +306,35 @@ kernel void qs_rms_norm_mlx_bf16(
     threadgroup float local_inv_rms[1];
 
     const uint stride = lsize * 4u;
-    const bool single_pass = (p.H <= stride) && ((p.H & 3u) == 0u) &&
+    const bool single_row = (p.H <= 4096u);
+    const bool vec4_aligned = ((p.H & 3u) == 0u) &&
         ((reinterpret_cast<ulong>(x_row) & 7ul) == 0ul) &&
         ((reinterpret_cast<ulong>(o_row) & 7ul) == 0ul) &&
         ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 7ul) == 0ul));
 
     vec<bfloat16_t, 4> cached_x = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
     float acc = 0.0f;
-    if (single_pass) {
+    if (single_row) {
         const uint base = tid * 4u;
         if (base < p.H) {
-            cached_x = *(const device vec<bfloat16_t, 4>*)(x_row + base);
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i) {
-                const float v = float(cached_x[i]);
-                acc += v * v;
+            if (vec4_aligned) {
+                cached_x = *(const device vec<bfloat16_t, 4>*)(x_row + base);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    const float v = float(cached_x[i]);
+                    acc += v * v;
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint h = base + i;
+                    if (h < p.H) {
+                        const bfloat16_t xv = x_row[h];
+                        cached_x[i] = xv;
+                        const float v = float(xv);
+                        acc += v * v;
+                    }
+                }
             }
         }
     } else {
@@ -353,12 +368,21 @@ kernel void qs_rms_norm_mlx_bf16(
         inv_rms = local_inv_rms[0];
     }
 
-    if (single_pass) {
+    if (single_row) {
         const uint base = tid * 4u;
         if (base < p.H) {
-            vec<bfloat16_t, 4> ov;
+            vec<bfloat16_t, 4> ov = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
             if (p.has_weight != 0u) {
-                const vec<bfloat16_t, 4> wv = *(const device vec<bfloat16_t, 4>*)(w + base);
+                vec<bfloat16_t, 4> wv = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+                if (vec4_aligned) {
+                    wv = *(const device vec<bfloat16_t, 4>*)(w + base);
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const uint h = base + i;
+                        if (h < p.H) wv[i] = w[h];
+                    }
+                }
                 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 4u; ++i) {
                     ov[i] = wv[i] * bfloat16_t(float(cached_x[i]) * inv_rms);
@@ -369,7 +393,15 @@ kernel void qs_rms_norm_mlx_bf16(
                     ov[i] = bfloat16_t(float(cached_x[i]) * inv_rms);
                 }
             }
-            *(device vec<bfloat16_t, 4>*)(o_row + base) = ov;
+            if (vec4_aligned) {
+                *(device vec<bfloat16_t, 4>*)(o_row + base) = ov;
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint h = base + i;
+                    if (h < p.H) o_row[h] = ov[i];
+                }
+            }
         }
     } else if (p.has_weight != 0u) {
         for (uint base = tid * 4u; base < p.H; base += stride) {
@@ -437,8 +469,10 @@ kernel void qs_rms_norm_f32(
 }
 
 // Exact MLX-order RMSNorm for float32 (`QUICKSILVER_MATH_ORDER=mlx`):
-// matches MLX `rms_norm.metal` (`N_READS=4`, contiguous lane reads, non-FMA `acc += v * v`,
-// `simd_sum` reduction tree, `metal::precise::rsqrt`, `w[h] * (x_row[h] * inv_rms)`).
+// matches MLX `rms_norm.metal` (`N_READS=4`, `single_row` iff `H <= 4096` matching MLX
+// `normalization.cpp` `RMS_LOOPED_LIMIT` regardless of pointer alignment or `H % 4`,
+// contiguous lane reads, non-FMA `acc += v * v`, `simd_sum` reduction tree,
+// `metal::precise::rsqrt`, `w[h] * (x_row[h] * inv_rms)`).
 kernel void qs_rms_norm_mlx_f32(
     const device float* x      [[buffer(0)]],
     const device float* w      [[buffer(1)]],
@@ -456,15 +490,46 @@ kernel void qs_rms_norm_mlx_f32(
     threadgroup float local_sums[32];
     threadgroup float local_inv_rms[1];
 
-    float acc = 0.0f;
     const uint stride = lsize * 4u;
-    for (uint base = tid * 4u; base < p.H; base += stride) {
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            const uint h = base + i;
-            if (h < p.H) {
-                const float v = x_row[h];
-                acc += v * v;
+    const bool single_row = (p.H <= 4096u);
+    const bool vec4_aligned = ((p.H & 3u) == 0u) &&
+        ((reinterpret_cast<ulong>(x_row) & 15ul) == 0ul) &&
+        ((reinterpret_cast<ulong>(o_row) & 15ul) == 0ul) &&
+        ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 15ul) == 0ul));
+
+    float4 cached_x = float4(0.0f);
+    float acc = 0.0f;
+    if (single_row) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            if (vec4_aligned) {
+                cached_x = *(const device float4*)(x_row + base);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    const float v = cached_x[i];
+                    acc += v * v;
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint h = base + i;
+                    if (h < p.H) {
+                        const float v = x_row[h];
+                        cached_x[i] = v;
+                        acc += v * v;
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    const float v = x_row[h];
+                    acc += v * v;
+                }
             }
         }
     }
@@ -482,7 +547,42 @@ kernel void qs_rms_norm_mlx_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_rms = local_inv_rms[0];
 
-    if (p.has_weight != 0u) {
+    if (single_row) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            float4 ov = float4(0.0f);
+            if (p.has_weight != 0u) {
+                float4 wv = float4(0.0f);
+                if (vec4_aligned) {
+                    wv = *(const device float4*)(w + base);
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const uint h = base + i;
+                        if (h < p.H) wv[i] = w[h];
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = wv[i] * (cached_x[i] * inv_rms);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = cached_x[i] * inv_rms;
+                }
+            }
+            if (vec4_aligned) {
+                *(device float4*)(o_row + base) = ov;
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint h = base + i;
+                    if (h < p.H) o_row[h] = ov[i];
+                }
+            }
+        }
+    } else if (p.has_weight != 0u) {
         for (uint base = tid * 4u; base < p.H; base += stride) {
             #pragma unroll
             for (uint i = 0u; i < 4u; ++i) {

@@ -2411,6 +2411,167 @@ test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
     }
 }
 
+test "gpu: RMSNorm MLX-order unaligned sub-view bit-exact parity (bf16 and f32)" {
+    const ref = qs.llm_ref;
+    const reference = @import("rms_reference.zig");
+    qs.types.setMathOrder(.mlx);
+    defer qs.types.setMathOrder(null);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(16 * 1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(8 * 1024 * 1024);
+    defer scratch.deinit();
+    var rng: u64 = 0x1357_9bdf_2468_ace0;
+
+    const widths = [_]usize{ 1, 3, 4, 5, 64, 127, 256, 2048, 4095, 4096, 4097 };
+    const M: usize = 3;
+    const eps: f32 = 1e-5;
+    const bf16_sentinel: u16 = 0x5a5a;
+    const f32_sentinel_bits: u32 = 0x3e80_1234;
+
+    for (widths) |H| {
+        data.reset();
+        scratch.reset();
+
+        // --- BF16: aligned vs 1-element unaligned sub-views (weighted and unweighted) ---
+        const x_bf16 = try data.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const w_bf16 = try data.allocTensor(&.{@intCast(H)}, .bfloat16);
+        for (x_bf16.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+        for (w_bf16.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+
+        const x_bf16_pad = try data.allocTensor(&.{@intCast(M * H + 2)}, .bfloat16);
+        @memset(x_bf16_pad.hostSlice(u16).?, bf16_sentinel);
+        const x_bf16_unaligned = try (try x_bf16_pad.sliceDim0(1, M * H)).reshape(&.{ @intCast(M), @intCast(H) });
+        try std.testing.expectEqual(@as(usize, 0), x_bf16.byte_offset % 8);
+        try std.testing.expectEqual(@as(usize, 2), x_bf16_unaligned.byte_offset % 8);
+        @memcpy(x_bf16_unaligned.hostSlice(u16).?, x_bf16.hostSlice(u16).?);
+
+        const w_bf16_pad = try data.allocTensor(&.{@intCast(H + 2)}, .bfloat16);
+        @memset(w_bf16_pad.hostSlice(u16).?, bf16_sentinel);
+        const w_bf16_unaligned = try w_bf16_pad.sliceDim0(1, H);
+        try std.testing.expectEqual(@as(usize, 2), w_bf16_unaligned.byte_offset % 8);
+        @memcpy(w_bf16_unaligned.hostSlice(u16).?, w_bf16.hostSlice(u16).?);
+
+        const out_bf16_w_pad = try data.allocTensor(&.{@intCast(M * H + 2)}, .bfloat16);
+        @memset(out_bf16_w_pad.hostSlice(u16).?, bf16_sentinel);
+        const out_bf16_w_unaligned = try (try out_bf16_w_pad.sliceDim0(1, M * H)).reshape(&.{ @intCast(M), @intCast(H) });
+
+        const out_bf16_u_pad = try data.allocTensor(&.{@intCast(M * H + 2)}, .bfloat16);
+        @memset(out_bf16_u_pad.hostSlice(u16).?, bf16_sentinel);
+        const out_bf16_u_unaligned = try (try out_bf16_u_pad.sliceDim0(1, M * H)).reshape(&.{ @intCast(M), @intCast(H) });
+
+        var step_bf16 = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step_bf16.deinit();
+        const y_bf16_w_aligned = try step_bf16.rmsNorm(x_bf16, w_bf16, eps);
+        const y_bf16_w_xunaligned = try step_bf16.rmsNorm(x_bf16_unaligned, w_bf16, eps);
+        const y_bf16_u_aligned = try step_bf16.rmsNorm(x_bf16, null, eps);
+        const y_bf16_u_xunaligned = try step_bf16.rmsNorm(x_bf16_unaligned, null, eps);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &step_bf16.enc, x_bf16_unaligned, w_bf16_unaligned, out_bf16_w_unaligned, eps);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &step_bf16.enc, x_bf16_unaligned, null, out_bf16_u_unaligned, eps);
+        try step_bf16.submit();
+        _ = try step_bf16.wait();
+
+        // Bit-exact match between aligned and unaligned paths (both weighted and unweighted).
+        try std.testing.expectEqualSlices(u16, y_bf16_w_aligned.hostSlice(u16).?, y_bf16_w_xunaligned.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, y_bf16_w_aligned.hostSlice(u16).?, out_bf16_w_unaligned.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, y_bf16_u_aligned.hostSlice(u16).?, y_bf16_u_xunaligned.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, y_bf16_u_aligned.hostSlice(u16).?, out_bf16_u_unaligned.hostSlice(u16).?);
+        // Guard sentinels around unaligned output sub-views must remain untouched.
+        try std.testing.expectEqual(bf16_sentinel, out_bf16_w_pad.hostSlice(u16).?[0]);
+        try std.testing.expectEqual(bf16_sentinel, out_bf16_w_pad.hostSlice(u16).?[M * H + 1]);
+        try std.testing.expectEqual(bf16_sentinel, out_bf16_u_pad.hostSlice(u16).?[0]);
+        try std.testing.expectEqual(bf16_sentinel, out_bf16_u_pad.hostSlice(u16).?[M * H + 1]);
+
+        const ref_bf16_w = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_bf16_w);
+        const ref_bf16_u = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_bf16_u);
+        try ref.rmsNorm(u16, x_bf16.hostSlice(u16).?, w_bf16.hostSlice(u16).?, ref_bf16_w, M, H, eps);
+        try ref.rmsNorm(u16, x_bf16.hostSlice(u16).?, null, ref_bf16_u, M, H, eps);
+        for (ref_bf16_w, y_bf16_w_xunaligned.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 0, BF16_2ULP_REL);
+        for (ref_bf16_u, y_bf16_u_xunaligned.hostSlice(u16).?) |e, g| try expectBf16Near(e, g, 0, BF16_2ULP_REL);
+
+        // --- F32: aligned vs 1-element unaligned sub-views (weighted and unweighted) ---
+        const x_f32 = try data.allocTensor(&.{ @intCast(M), @intCast(H) }, .float32);
+        const w_f32 = try data.allocTensor(&.{@intCast(H)}, .float32);
+        for (x_f32.hostSlice(f32).?) |*v| v.* = randUniform(&rng, -2.0, 2.0);
+        for (w_f32.hostSlice(f32).?) |*v| v.* = randUniform(&rng, 0.5, 1.5);
+
+        const x_f32_pad = try data.allocTensor(&.{@intCast(M * H + 2)}, .float32);
+        @memset(x_f32_pad.hostSlice(u32).?, f32_sentinel_bits);
+        const x_f32_unaligned = try (try x_f32_pad.sliceDim0(1, M * H)).reshape(&.{ @intCast(M), @intCast(H) });
+        try std.testing.expectEqual(@as(usize, 0), x_f32.byte_offset % 16);
+        try std.testing.expectEqual(@as(usize, 4), x_f32_unaligned.byte_offset % 16);
+        @memcpy(x_f32_unaligned.hostSlice(f32).?, x_f32.hostSlice(f32).?);
+
+        const w_f32_pad = try data.allocTensor(&.{@intCast(H + 2)}, .float32);
+        @memset(w_f32_pad.hostSlice(u32).?, f32_sentinel_bits);
+        const w_f32_unaligned = try w_f32_pad.sliceDim0(1, H);
+        try std.testing.expectEqual(@as(usize, 4), w_f32_unaligned.byte_offset % 16);
+        @memcpy(w_f32_unaligned.hostSlice(f32).?, w_f32.hostSlice(f32).?);
+
+        const out_f32_w_pad = try data.allocTensor(&.{@intCast(M * H + 2)}, .float32);
+        @memset(out_f32_w_pad.hostSlice(u32).?, f32_sentinel_bits);
+        const out_f32_w_unaligned = try (try out_f32_w_pad.sliceDim0(1, M * H)).reshape(&.{ @intCast(M), @intCast(H) });
+
+        const out_f32_u_pad = try data.allocTensor(&.{@intCast(M * H + 2)}, .float32);
+        @memset(out_f32_u_pad.hostSlice(u32).?, f32_sentinel_bits);
+        const out_f32_u_unaligned = try (try out_f32_u_pad.sliceDim0(1, M * H)).reshape(&.{ @intCast(M), @intCast(H) });
+
+        var step_f32 = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step_f32.deinit();
+        const y_f32_w_aligned = try step_f32.rmsNorm(x_f32, w_f32, eps);
+        const y_f32_w_xunaligned = try step_f32.rmsNorm(x_f32_unaligned, w_f32, eps);
+        const y_f32_u_aligned = try step_f32.rmsNorm(x_f32, null, eps);
+        const y_f32_u_xunaligned = try step_f32.rmsNorm(x_f32_unaligned, null, eps);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &step_f32.enc, x_f32_unaligned, w_f32_unaligned, out_f32_w_unaligned, eps);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &step_f32.enc, x_f32_unaligned, null, out_f32_u_unaligned, eps);
+        try step_f32.submit();
+        _ = try step_f32.wait();
+
+        try std.testing.expectEqualSlices(u32, y_f32_w_aligned.hostSlice(u32).?, y_f32_w_xunaligned.hostSlice(u32).?);
+        try std.testing.expectEqualSlices(u32, y_f32_w_aligned.hostSlice(u32).?, out_f32_w_unaligned.hostSlice(u32).?);
+        try std.testing.expectEqualSlices(u32, y_f32_u_aligned.hostSlice(u32).?, y_f32_u_xunaligned.hostSlice(u32).?);
+        try std.testing.expectEqualSlices(u32, y_f32_u_aligned.hostSlice(u32).?, out_f32_u_unaligned.hostSlice(u32).?);
+        try std.testing.expectEqual(f32_sentinel_bits, out_f32_w_pad.hostSlice(u32).?[0]);
+        try std.testing.expectEqual(f32_sentinel_bits, out_f32_w_pad.hostSlice(u32).?[M * H + 1]);
+        try std.testing.expectEqual(f32_sentinel_bits, out_f32_u_pad.hostSlice(u32).?[0]);
+        try std.testing.expectEqual(f32_sentinel_bits, out_f32_u_pad.hostSlice(u32).?[M * H + 1]);
+
+        const ref_f32_w = try std.testing.allocator.alloc(f32, M * H);
+        defer std.testing.allocator.free(ref_f32_w);
+        const ref_f32_u = try std.testing.allocator.alloc(f32, M * H);
+        defer std.testing.allocator.free(ref_f32_u);
+        try ref.rmsNorm(f32, x_f32.hostSlice(f32).?, w_f32.hostSlice(f32).?, ref_f32_w, M, H, eps);
+        try ref.rmsNorm(f32, x_f32.hostSlice(f32).?, null, ref_f32_u, M, H, eps);
+        const rms_rel: f32 = @floatCast(2.0 * @as(f64, fp32Gamma(H)) + 4.0 * FP32_U);
+        for (ref_f32_w, y_f32_w_xunaligned.hostSlice(f32).?) |e, g| try expectF32Near(e, g, 0, rms_rel);
+        for (ref_f32_u, y_f32_u_xunaligned.hostSlice(f32).?) |e, g| try expectF32Near(e, g, 0, rms_rel);
+    }
+
+    // Exact BF16 rounding-order witness on unaligned x across single_row and looped boundaries.
+    const expected_witness = qs.f32ToBf16(reference.weighted(1.5, 3, 0.2));
+    try std.testing.expectEqual(@as(u16, 0x3f67), expected_witness);
+    for ([_]usize{ 127, 128, 4095, 4096, 4097 }) |H| {
+        data.reset();
+        scratch.reset();
+        const x_pad = try data.allocTensor(&.{@intCast(H + 2)}, .bfloat16);
+        @memset(x_pad.hostSlice(u16).?, bf16_sentinel);
+        const x_sub = try (try x_pad.sliceDim0(1, H)).reshape(&.{ 1, @intCast(H) });
+        @memset(x_sub.hostSlice(u16).?, qs.f32ToBf16(3));
+        const w = try data.allocTensor(&.{@intCast(H)}, .bfloat16);
+        @memset(w.hostSlice(u16).?, qs.f32ToBf16(1.5));
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        const out = try step.rmsNorm(x_sub, w, 16);
+        try step.submit();
+        _ = try step.wait();
+        for (out.hostSlice(u16).?) |bits| try std.testing.expectEqual(expected_witness, bits);
+    }
+}
+
 test "native llm: feed-forward prefill and decode match direct dispatch" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
