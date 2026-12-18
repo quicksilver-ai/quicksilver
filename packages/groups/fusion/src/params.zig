@@ -75,22 +75,18 @@ fn collectNodeChain(out: *CollectedOperands, node: *const tree.KernelNode, depth
 
 fn collectRootOperands(out: *CollectedOperands, root: tree.Root) void {
     appendOperands(out, root.contract().operands);
-    switch (root) {
-        .gemv => |g| {
-            if (g.slots.act_prepass) |n| collectNodeChain(out, n, 0);
-            if (g.slots.act) |n| collectNodeChain(out, n, 0);
-            collectNodeChain(out, g.slots.weight, 0);
-            if (g.slots.k_fold) |n| collectNodeChain(out, n, 0);
-            if (g.slots.store) |n| collectNodeChain(out, n, 0);
-        },
-        .map => |m| {
-            collectNodeChain(out, m.slots.in, 0);
-            collectNodeChain(out, m.slots.store, 0);
-        },
-        .rope => |r| {
-            if (r.slots.epilogue) |n| collectNodeChain(out, n, 0);
-        },
-    }
+    tree.forEachRootSlot(root, out, struct {
+        fn visit(
+            o: *CollectedOperands,
+            comptime _: []const u8,
+            comptime _: c.SlotKind,
+            _: c.SlotContract,
+            child_opt: ?*const tree.KernelNode,
+        ) void {
+            const child = child_opt orelse return;
+            collectNodeChain(o, child, 0);
+        }
+    }.visit);
 }
 
 pub fn collectRootOperandsComptime(comptime root: tree.Root) CollectedOperands {

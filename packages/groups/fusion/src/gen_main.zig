@@ -2,11 +2,12 @@
 //! Host generator executable (`qs-fusion-gen`) for `quickgroup-fusion` (FUS-1).
 //!
 //! Usage:
+//!   qs-fusion-gen --all <output_dir>
 //!   qs-fusion-gen <graph_id> <backend> <output_header_path>
 //!
-//! Where `<backend>` is a `BackendKind` endpoint name (`metal`, `cuda`, `hip`, `rdna4`).
-//! Validates at comptime, derives exact Zig host `Params` offsets and backend buffer
-//! bindings, and emits the C++14 header for the exact `(graph_id, backend)` matrix row.
+//! `--all <output_dir>` is the single source of truth for the build matrix: it walks
+//! `graphs.PHASE1_AOT_MATRIX` directly, emits `<graph_id>_<backend>.hpp` for every row,
+//! and emits the umbrella header `all_matrix_headers.hpp` plus `QS_FUSION_VERIFY_ALL_MATRIX_HOOKS()`.
 
 const std = @import("std");
 const c = @import("contract.zig");
@@ -30,13 +31,79 @@ fn emitByIdAndBackend(
     return error.UnknownGraphBackendPair;
 }
 
+fn emitAllMatrixHeaders(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out_dir_path: []const u8,
+) !void {
+    @setEvalBranchQuota(50_000);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, out_dir_path);
+
+    var umbrella: std.Io.Writer.Allocating = .init(allocator);
+    defer umbrella.deinit();
+    const uw = &umbrella.writer;
+
+    try uw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
+    try uw.writeAll("// AUTO-GENERATED umbrella header for EVERY row of graphs.PHASE1_AOT_MATRIX.\n");
+    try uw.writeAll("#pragma once\n");
+    try uw.writeAll("#include \"qs_kernel.h\"\n\n");
+
+    inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
+        const root = entry.graph.single;
+        const abi = comptime params.deriveRootAbiLayout(root, entry.backend);
+        const hdr = try codegen.emitRootHeader(allocator, root, abi, entry.math_order, entry.backend);
+        defer allocator.free(hdr);
+
+        const fname = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{
+            root.id(),
+            entry.backend.endpointName(),
+        });
+        defer allocator.free(fname);
+
+        const full_path = try std.fs.path.join(allocator, &.{ out_dir_path, fname });
+        defer allocator.free(full_path);
+
+        try cwd.writeFile(io, .{ .sub_path = full_path, .data = hdr });
+        try uw.print("#include \"{s}\"\n", .{fname});
+    }
+
+    try uw.writeAll("\n// Instantiates CheckSig for EVERY bound hook in EVERY row of PHASE1_AOT_MATRIX.\n");
+    try uw.writeAll("#define QS_FUSION_VERIFY_ALL_MATRIX_HOOKS() ( \\\n");
+    inline for (graphs.PHASE1_AOT_MATRIX, 0..) |entry, idx| {
+        const root = entry.graph.single;
+        if (idx > 0) try uw.writeAll(" && \\\n");
+        try uw.writeAll("    qs_gen_");
+        try codegen.writeSanitizedIdent(uw, root.id());
+        try uw.writeByte('_');
+        try codegen.writeSanitizedIdent(uw, entry.backend.endpointName());
+        try uw.writeAll("::Binding::VerifyHooks<void>::ok");
+    }
+    try uw.writeAll(" \\\n)\n");
+
+    const umbrella_path = try std.fs.path.join(allocator, &.{ out_dir_path, "all_matrix_headers.hpp" });
+    defer allocator.free(umbrella_path);
+    try cwd.writeFile(io, .{ .sub_path = umbrella_path, .data = umbrella.written() });
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--all")) {
+        emitAllMatrixHeaders(allocator, init.io, args[2]) catch |err| {
+            std.debug.print("[qs-fusion-gen] --all failed dir={s} error={s}\n", .{ args[2], @errorName(err) });
+            std.process.exit(1);
+        };
+        return;
+    }
+
     if (args.len != 4) {
-        std.debug.print("usage: qs-fusion-gen <graph_id> <backend> <output_header_path>\n", .{});
+        std.debug.print(
+            "usage:\n  qs-fusion-gen --all <output_dir>\n  qs-fusion-gen <graph_id> <backend> <output_header_path>\n",
+            .{},
+        );
         std.process.exit(2);
     }
 

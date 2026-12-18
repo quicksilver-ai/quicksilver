@@ -27,14 +27,12 @@ const ALL_VT: c.ValueTypeSet = .{
 };
 
 const ALL_ADDR: c.AddrSpaceSet = .{
-    .none = false,
     .device_global = true,
     .constant = true,
     .threadgroup = false,
 };
 
 const ALL_DOMAINS: c.IndexDomainSet = .{
-    .none = false,
     .element = true,
     .row = true,
     .col = true,
@@ -420,8 +418,17 @@ pub const node_append_kv: tree.KernelNode = .{
 // ── Shared Core Slot Contracts ───────────────────────────────────────────────
 
 pub const GEMV_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
+    .act_prepass = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILE_1x64x16,
+        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = .{ .row_idx = true, .col_idx = false, .k_idx = true, .batch_idx = true, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+        .supports_load_before_prologue = true,
+    },
     .act = .{
-        .kind = .act,
         .accepted_granularity = .element,
         .accepted_tiles = &TILE_1x64x16,
         // Accepts ONLY bf16->bf16 so multi-pair `node_rms_scale_prologue` matches index 1 (M8).
@@ -432,19 +439,7 @@ pub const GEMV_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
         .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
         .supports_load_before_prologue = true,
     },
-    .act_prepass = .{
-        .kind = .act_prepass,
-        .accepted_granularity = .row_segment,
-        .accepted_tiles = &TILE_1x64x16,
-        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
-        .accepted_width_ratio = RATIO_1_1,
-        .accepted_transforms = c.TransformSet.only_none,
-        .available_context = .{ .row_idx = true, .col_idx = false, .k_idx = true, .batch_idx = true, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
-        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
-        .supports_load_before_prologue = true,
-    },
     .weight = .{
-        .kind = .weight,
         .accepted_granularity = .tile_2d,
         .accepted_tiles = &TILE_1x64x16,
         .accepted_type_pairs = &.{
@@ -459,7 +454,6 @@ pub const GEMV_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
         .supports_load_before_prologue = false,
     },
     .k_fold = .{
-        .kind = .k_fold,
         .accepted_granularity = .block_1d,
         .accepted_tiles = &TILE_1x64x16,
         .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
@@ -470,7 +464,6 @@ pub const GEMV_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
         .supports_load_before_prologue = false,
     },
     .store = .{
-        .kind = .store,
         .accepted_granularity = .element,
         .accepted_tiles = &TILE_1x64x16,
         .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_BF16 }, .{ .in = VT_F32, .out = VT_F32 } },
@@ -482,13 +475,14 @@ pub const GEMV_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
     },
 };
 
+/// GEMV core takes `bf16` activation input and produces `f32` accumulator output consumed by `.store`.
 const GEMV_CORE_CONTRACT: c.NodeContract = .{
     .role = .core_gemv,
     .in_arity = 2,
     .out_arity = 1,
     .granularity = .tile_2d,
     .supported_tiles = &TILE_1x64x16,
-    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
     .width_ratio = RATIO_1_1,
     .output_transform = .none,
     .operands = &.{
@@ -517,8 +511,8 @@ pub const graph_down_proj_hint8_residual: tree.Graph = .{
             .cpu_ref = refGemv,
             .impls = ALL_BACKENDS,
             .slots = .{
-                .act = null,
                 .act_prepass = null,
+                .act = null,
                 .weight = &node_dequant_f32,
                 .k_fold = null,
                 .store = &node_residual_add,
@@ -529,6 +523,7 @@ pub const graph_down_proj_hint8_residual: tree.Graph = .{
 };
 
 /// Standalone quickformats decode = MapCore{ .in = LoaderTree, .store = StoreBf16 }.
+/// MapCore passes `f32` from `.in` loader to `.store` epilogue (`store_bf16` rounds to `bf16`).
 pub const graph_map_hint8_to_bf16: tree.Graph = .{
     .single = .{
         .map = .{
@@ -539,7 +534,7 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
                 .out_arity = 1,
                 .granularity = .tile_2d,
                 .supported_tiles = &TILE_16x16x16,
-                .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                 .width_ratio = RATIO_1_1,
                 .output_transform = .none,
                 .operands = &.{
@@ -561,7 +556,6 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
             .slot_contracts = .{
                 .in = GEMV_SLOT_CONTRACTS.weight,
                 .store = .{
-                    .kind = .store,
                     .accepted_granularity = .tile_2d,
                     .accepted_tiles = &TILE_16x16x16,
                     .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
@@ -585,8 +579,8 @@ pub const graph_linear_rms_scale: tree.Graph = .{
             .cpu_ref = refGemv,
             .impls = ALL_BACKENDS,
             .slots = .{
-                .act = &node_rms_scale_prologue,
                 .act_prepass = null,
+                .act = &node_rms_scale_prologue,
                 .weight = &node_bf16_weight_loader,
                 .k_fold = null,
                 .store = null,
@@ -605,8 +599,8 @@ pub const graph_linear_down_residual: tree.Graph = .{
             .cpu_ref = refGemv,
             .impls = ALL_BACKENDS,
             .slots = .{
-                .act = null,
                 .act_prepass = null,
+                .act = null,
                 .weight = &node_bf16_weight_loader,
                 .k_fold = null,
                 .store = &node_residual_add,
@@ -635,6 +629,7 @@ pub const graph_rope_append_kv: tree.Graph = .{
                     .{ .name = "cos_sin_table", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
                     .{ .name = "head_dim", .spec = .scalar_u32, .required = true },
                     .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "pos_offset", .spec = .scalar_i32, .required = true },
                 },
                 .needs_context = c.ContextMask.empty,
                 .load_schedule = .default,
@@ -650,7 +645,6 @@ pub const graph_rope_append_kv: tree.Graph = .{
             },
             .slot_contracts = .{
                 .epilogue = .{
-                    .kind = .store,
                     .accepted_granularity = .element,
                     .accepted_tiles = &TILE_1x64x16,
                     .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
@@ -671,8 +665,9 @@ pub const AotMatrixEntry = struct {
     backend: c.BackendKind,
 };
 
-/// Explicit Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
+/// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
 /// OpContract unfused output dtypes and verdict-ledger parity evidence).
+/// `qs-fusion-gen --all` consumes this table directly to emit all headers and `all_matrix_headers.hpp`.
 pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .metal },
     .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .cuda },

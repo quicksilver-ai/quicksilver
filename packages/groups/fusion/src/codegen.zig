@@ -10,9 +10,10 @@
 //!   - Real C++14 signature checks (`decltype(&HookT::apply)`) against the exact `TypePair`
 //!     matched by the Zig validator (no hand-written typedef traits; blocks implicit
 //!     `qs_bf16 -> float` conversions).
+//!   - `Binding::VerifyHooks<>` instantiating `CheckSig` for every bound hook in the graph.
 //!   - `QsIdentityHook` wiring for every `null` slot.
 //!   - Backend buffer binding macro (`QS_BUF_IN`/`QS_BUF_OUT`/`QS_BUF_CONST`/`QS_PARAM`)
-//!     and nested template instantiation alias.
+//!     and nested template instantiation alias derived from the single `@typeInfo` slot walker.
 //!
 //! Note: `LaneCap` gating returns once G-AIR computes cross-lane facts from compiled AIR.
 
@@ -23,7 +24,7 @@ const params = @import("params.zig");
 
 const MAX_CHAIN_DEPTH: usize = tree.MAX_CHAIN_DEPTH;
 
-fn writeSanitizedIdent(w: *std.Io.Writer, raw: []const u8) !void {
+pub fn writeSanitizedIdent(w: *std.Io.Writer, raw: []const u8) !void {
     for (raw) |ch| {
         if (std.ascii.isAlphanumeric(ch) or ch == '_') {
             try w.writeByte(ch);
@@ -78,22 +79,18 @@ fn emitForwardDeclsForSubtree(
 }
 
 fn emitForwardDecls(w: *std.Io.Writer, root: tree.Root) !void {
-    switch (root) {
-        .gemv => |g| {
-            if (g.slots.act_prepass) |n| try emitForwardDeclsForSubtree(w, n, 0);
-            if (g.slots.act) |n| try emitForwardDeclsForSubtree(w, n, 0);
-            try emitForwardDeclsForSubtree(w, g.slots.weight, 0);
-            if (g.slots.k_fold) |n| try emitForwardDeclsForSubtree(w, n, 0);
-            if (g.slots.store) |n| try emitForwardDeclsForSubtree(w, n, 0);
-        },
-        .map => |m| {
-            try emitForwardDeclsForSubtree(w, m.slots.in, 0);
-            try emitForwardDeclsForSubtree(w, m.slots.store, 0);
-        },
-        .rope => |r| {
-            if (r.slots.epilogue) |n| try emitForwardDeclsForSubtree(w, n, 0);
-        },
-    }
+    try tree.visitRootSlots(root, w, struct {
+        fn visit(
+            writer: *std.Io.Writer,
+            comptime _: []const u8,
+            comptime _: c.SlotKind,
+            _: c.SlotContract,
+            child_opt: ?*const tree.KernelNode,
+        ) anyerror!void {
+            const child = child_opt orelse return;
+            try emitForwardDeclsForSubtree(writer, child, 0);
+        }
+    }.visit);
 }
 
 fn emitNodeSupport(
@@ -111,7 +108,7 @@ fn emitNodeSupport(
             return error.NoMatchingTypePair);
 
     if (node.prologue) |pro| {
-        const pro_slot = tree.chainSlotFor(nc, slot, .prologue_chain);
+        const pro_slot = tree.chainSlotFor(nc, slot);
         const pro_tp = tree.findMatchingPrologueTypePair(
             pro.contract.type_pairs,
             pro_slot.accepted_type_pairs,
@@ -147,7 +144,7 @@ fn emitNodeSupport(
     try w.writeAll("    QS_STATIC_CONSTEXPR bool ok = true;\n};\n\n");
 
     if (node.epilogue) |epi| {
-        const epi_slot = tree.chainSlotFor(nc, slot, .epilogue_chain);
+        const epi_slot = tree.chainSlotFor(nc, slot);
         const epi_tp = tree.findMatchingEpilogueTypePair(
             epi.contract.type_pairs,
             epi_slot.accepted_type_pairs,
@@ -155,6 +152,27 @@ fn emitNodeSupport(
         ) orelse return error.NoMatchingTypePair;
         try emitNodeSupport(w, epi_slot, epi, epi_tp, depth + 1);
     }
+}
+
+fn emitVerifyChecksForSubtree(
+    w: *std.Io.Writer,
+    node: *const tree.KernelNode,
+    emitted_any: *bool,
+    depth: usize,
+) !void {
+    if (depth >= MAX_CHAIN_DEPTH) return error.TreeDepthExceeded;
+    if (node.prologue) |pro| try emitVerifyChecksForSubtree(w, pro, emitted_any, depth + 1);
+    if (emitted_any.*) {
+        try w.writeAll(" &&\n            ");
+    } else {
+        try w.writeAll("            ");
+        emitted_any.* = true;
+    }
+    try writeSanitizedIdent(w, node.contract.cpp_symbol);
+    try w.writeAll("_CheckSig<typename qs_defer<::");
+    try w.writeAll(node.contract.cpp_symbol);
+    try w.writeAll(", Dummy>::type>::ok");
+    if (node.epilogue) |epi| try emitVerifyChecksForSubtree(w, epi, emitted_any, depth + 1);
 }
 
 fn emitChainTypeExpr(
@@ -204,11 +222,11 @@ pub fn emitRootHeader(
     try w.writeAll("#pragma once\n");
     try w.writeAll("#include \"qs_kernel.h\"\n\n");
 
-    // Forward-declare compute hook structs at global scope so hooks can be shared across graphs/backends.
+    // Forward-declare compute hook structs and guarded Ctx structs at global scope.
     try emitForwardDecls(w, root);
     try w.writeByte('\n');
 
-    // Scope per-(graph, backend) Params, Ctx, CheckSig and Binding types cleanly in a dedicated namespace.
+    // Scope per-(graph, backend) Params, CheckSig, Inst and Binding cleanly in a dedicated namespace.
     try w.writeAll("namespace qs_gen_");
     try writeSanitizedIdent(w, root.id());
     try w.writeByte('_');
@@ -234,69 +252,113 @@ pub fn emitRootHeader(
     }
     try w.writeByte('\n');
 
-    // 2. Per-node narrowed Ctx and real-signature CheckSig bound to validator-matched TypePairs.
-    switch (root) {
-        .gemv => |g| {
-            if (g.slots.act_prepass) |n| try emitNodeSupport(w, g.slot_contracts.act_prepass, n, null, 0);
-            if (g.slots.act) |n| try emitNodeSupport(w, g.slot_contracts.act, n, null, 0);
-            try emitNodeSupport(w, g.slot_contracts.weight, g.slots.weight, null, 0);
-            if (g.slots.k_fold) |n| try emitNodeSupport(w, g.slot_contracts.k_fold, n, null, 0);
-            if (g.slots.store) |n| try emitNodeSupport(w, g.slot_contracts.store, n, null, 0);
-        },
-        .map => |m| {
-            try emitNodeSupport(w, m.slot_contracts.in, m.slots.in, null, 0);
-            try emitNodeSupport(w, m.slot_contracts.store, m.slots.store, null, 0);
-        },
-        .rope => |r| {
-            if (r.slots.epilogue) |n| try emitNodeSupport(w, r.slot_contracts.epilogue, n, null, 0);
-        },
+    // Dense buffer binding index table (0..N-1 for buffers, N for Params) + static checks.
+    try w.writeAll("struct BindingSlots {\n");
+    for (abi.buffers) |b| {
+        try w.writeAll("    QS_STATIC_CONSTEXPR qs_u32 slot_");
+        try writeSanitizedIdent(w, b.name);
+        try w.print(" = {d}u;\n", .{b.index});
     }
+    try w.print("    QS_STATIC_CONSTEXPR qs_u32 slot_params = {d}u;\n", .{abi.params_buffer_index});
+    try w.print("    QS_STATIC_CONSTEXPR qs_u32 buffer_count = {d}u;\n", .{abi.buffers.len});
+    try w.writeAll("};\n");
+    for (abi.buffers, 0..) |b, expected_idx| {
+        try w.writeAll("QS_STATIC_ASSERT(BindingSlots::slot_");
+        try writeSanitizedIdent(w, b.name);
+        try w.print(" == {d}u, \"buffer binding index must be dense 0..N-1\");\n", .{expected_idx});
+    }
+    try w.print("QS_STATIC_ASSERT(BindingSlots::slot_params == {d}u, \"Params binding index must equal buffer_count\");\n\n", .{abi.buffers.len});
 
-    // 3. Generated zero-overhead slot type aliases & nested template instantiation descriptor.
-    switch (root) {
-        .gemv => |g| {
-            try w.writeAll("template <typename ActPre, typename Act, typename Weight, typename KFold, typename Store>\n");
-            try w.writeAll("struct Inst {\n");
-            try w.writeAll("    typedef ActPre act_prepass_t;\n");
-            try w.writeAll("    typedef Act act_t;\n");
-            try w.writeAll("    typedef Weight weight_t;\n");
-            try w.writeAll("    typedef KFold k_fold_t;\n");
-            try w.writeAll("    typedef Store store_t;\n");
-            try w.writeAll("};\n");
-            try w.writeAll("typedef Inst<\n    ");
-            try emitChainTypeExpr(w, g.slots.act_prepass, 0);
-            try w.writeAll(",\n    ");
-            try emitChainTypeExpr(w, g.slots.act, 0);
-            try w.writeAll(",\n    ");
-            try emitChainTypeExpr(w, g.slots.weight, 0);
-            try w.writeAll(",\n    ");
-            try emitChainTypeExpr(w, g.slots.k_fold, 0);
-            try w.writeAll(",\n    ");
-            try emitChainTypeExpr(w, g.slots.store, 0);
-            try w.writeAll("\n> Binding;\n");
-        },
-        .map => |m| {
-            try w.writeAll("template <typename InTree, typename StoreTree>\n");
-            try w.writeAll("struct Inst {\n");
-            try w.writeAll("    typedef InTree in_t;\n");
-            try w.writeAll("    typedef StoreTree store_t;\n");
-            try w.writeAll("};\n");
-            try w.writeAll("typedef Inst<\n    ");
-            try emitChainTypeExpr(w, m.slots.in, 0);
-            try w.writeAll(",\n    ");
-            try emitChainTypeExpr(w, m.slots.store, 0);
-            try w.writeAll("\n> Binding;\n");
-        },
-        .rope => |r| {
-            try w.writeAll("template <typename EpiTree>\n");
-            try w.writeAll("struct Inst {\n");
-            try w.writeAll("    typedef EpiTree epilogue_t;\n");
-            try w.writeAll("};\n");
-            try w.writeAll("typedef Inst<\n    ");
-            try emitChainTypeExpr(w, r.slots.epilogue, 0);
-            try w.writeAll("\n> Binding;\n");
-        },
+    // 2. Per-node real-signature CheckSig bound to validator-matched TypePairs (single slot walker).
+    try tree.visitRootSlots(root, w, struct {
+        fn visit(
+            writer: *std.Io.Writer,
+            comptime _: []const u8,
+            comptime _: c.SlotKind,
+            slot_contract: c.SlotContract,
+            child_opt: ?*const tree.KernelNode,
+        ) anyerror!void {
+            const child = child_opt orelse return;
+            try emitNodeSupport(writer, slot_contract, child, null, 0);
+        }
+    }.visit);
+
+    // 3. Generated Inst template + VerifyHooks<void> instantiating CheckSig for EVERY bound hook.
+    const SlotState = struct { w: *std.Io.Writer, idx: usize };
+    try w.writeAll("template <");
+    var tpl_st: SlotState = .{ .w = w, .idx = 0 };
+    try tree.visitRootSlots(root, &tpl_st, struct {
+        fn visit(
+            st: *SlotState,
+            comptime field_name: []const u8,
+            comptime _: c.SlotKind,
+            _: c.SlotContract,
+            _: ?*const tree.KernelNode,
+        ) anyerror!void {
+            if (st.idx > 0) try st.w.writeAll(", ");
+            try st.w.writeAll("typename Slot_");
+            try writeSanitizedIdent(st.w, field_name);
+            st.idx += 1;
+        }
+    }.visit);
+    try w.writeAll(">\nstruct Inst {\n");
+
+    var td_st: SlotState = .{ .w = w, .idx = 0 };
+    try tree.visitRootSlots(root, &td_st, struct {
+        fn visit(
+            st: *SlotState,
+            comptime field_name: []const u8,
+            comptime _: c.SlotKind,
+            _: c.SlotContract,
+            _: ?*const tree.KernelNode,
+        ) anyerror!void {
+            try st.w.writeAll("    typedef Slot_");
+            try writeSanitizedIdent(st.w, field_name);
+            try st.w.writeByte(' ');
+            try writeSanitizedIdent(st.w, field_name);
+            try st.w.writeAll("_t;\n");
+            st.idx += 1;
+        }
+    }.visit);
+
+    try w.writeAll("    template <typename T, typename> struct qs_defer { typedef T type; };\n");
+    try w.writeAll("    template <typename Dummy = void>\n    struct VerifyHooks {\n        QS_STATIC_CONSTEXPR bool ok =\n");
+    const VerifyState = struct { w: *std.Io.Writer, emitted: bool };
+    var v_st: VerifyState = .{ .w = w, .emitted = false };
+    try tree.visitRootSlots(root, &v_st, struct {
+        fn visit(
+            st: *VerifyState,
+            comptime _: []const u8,
+            comptime _: c.SlotKind,
+            _: c.SlotContract,
+            child_opt: ?*const tree.KernelNode,
+        ) anyerror!void {
+            const child = child_opt orelse return;
+            try emitVerifyChecksForSubtree(st.w, child, &st.emitted, 0);
+        }
+    }.visit);
+    if (!v_st.emitted) {
+        try w.writeAll("            true");
     }
+    try w.writeAll(";\n    };\n};\n");
+
+    try w.writeAll("typedef Inst<\n");
+    var arg_st: SlotState = .{ .w = w, .idx = 0 };
+    try tree.visitRootSlots(root, &arg_st, struct {
+        fn visit(
+            st: *SlotState,
+            comptime _: []const u8,
+            comptime _: c.SlotKind,
+            _: c.SlotContract,
+            child_opt: ?*const tree.KernelNode,
+        ) anyerror!void {
+            if (st.idx > 0) try st.w.writeAll(",\n");
+            try st.w.writeAll("    ");
+            try emitChainTypeExpr(st.w, child_opt, 0);
+            st.idx += 1;
+        }
+    }.visit);
+    try w.writeAll("\n> Binding;\n");
 
     try w.writeAll("\n} // namespace qs_gen_");
     try writeSanitizedIdent(w, root.id());
@@ -312,17 +374,20 @@ pub fn emitRootHeader(
     try w.writeAll("_ARGS \\\n");
     for (abi.buffers) |b| {
         switch (b.addr_space) {
-            .constant => try w.print("    QS_BUF_CONST({s}, {s}, {d}), \\\n", .{
-                b.cpp_elem_type,
-                b.name,
-                b.index,
-            }),
+            .constant => {
+                if (!b.is_const) return error.WritableConstantBuffer;
+                try w.print("    QS_BUF_CONST({s}, {s}, {d}), \\\n", .{
+                    b.cpp_elem_type,
+                    b.name,
+                    b.index,
+                });
+            },
             .threadgroup => try w.print("    QS_BUF_SHARED({s}, {s}, {d}), \\\n", .{
                 b.cpp_elem_type,
                 b.name,
                 b.index,
             }),
-            else => {
+            .device_global => {
                 if (b.is_const) {
                     try w.print("    QS_BUF_IN({s}, {s}, {d}), \\\n", .{
                         b.cpp_elem_type,

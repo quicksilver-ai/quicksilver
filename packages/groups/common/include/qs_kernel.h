@@ -47,9 +47,11 @@ using namespace metal;
 typedef unsigned char      qs_u8;
 typedef signed char        qs_i8;
 typedef unsigned short     qs_u16;
+typedef short              qs_i16;
 typedef uint               qs_u32;
 typedef int                qs_i32;
 typedef unsigned long      qs_u64;
+typedef long               qs_i64;
 
 #define QS_DEVICE          inline
 #define QS_FORCEINLINE     __attribute__((always_inline))
@@ -66,7 +68,7 @@ typedef unsigned long      qs_u64;
 #define QS_BUF_IN(T, name, slot)  const device T* name [[buffer(slot)]]
 #define QS_BUF_OUT(T, name, slot) device T* name [[buffer(slot)]]
 #define QS_BUF_CONST(T, name, slot)  constant const T* name [[buffer(slot)]]
-#define QS_BUF_SHARED(T, name, slot) threadgroup T* name [[buffer(slot)]]
+#define QS_BUF_SHARED(T, name, slot) threadgroup T* name [[threadgroup(slot)]]
 #define QS_PARAM(T, name, slot)   constant T& name [[buffer(slot)]]
 #define QS_METAL_ATTRS \
     , uint3 qs_tgid3  [[threadgroup_position_in_grid]] \
@@ -129,9 +131,11 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 typedef unsigned char      qs_u8;
 typedef signed char        qs_i8;
 typedef unsigned short     qs_u16;
+typedef short              qs_i16;
 typedef unsigned int       qs_u32;
 typedef int                qs_i32;
 typedef unsigned long long qs_u64;
+typedef long long          qs_i64;
 
 #define QS_FORCEINLINE         __attribute__((always_inline))
 #define QS_STATIC_CONSTEXPR    static constexpr
@@ -459,9 +463,11 @@ struct qs_bf16 {
 struct qs_f16 {
     qs_u16 bits;
 };
+QS_STATIC_ASSERT(sizeof(qs_i16) == 2, "qs_i16 must be 2 bytes");
 QS_STATIC_ASSERT(sizeof(qs_u32) == 4, "qs_u32 must be 4 bytes");
 QS_STATIC_ASSERT(sizeof(qs_i32) == 4, "qs_i32 must be 4 bytes");
 QS_STATIC_ASSERT(sizeof(qs_u64) == 8, "qs_u64 must be 8 bytes");
+QS_STATIC_ASSERT(sizeof(qs_i64) == 8, "qs_i64 must be 8 bytes");
 QS_STATIC_ASSERT(sizeof(qs_bf16) == 2, "qs_bf16 must be 2 bytes");
 QS_STATIC_ASSERT(sizeof(qs_f16) == 2, "qs_f16 must be 2 bytes");
 

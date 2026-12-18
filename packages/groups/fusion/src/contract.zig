@@ -41,10 +41,11 @@ pub fn dtypeFromInt(v: u8) ParseError!DType {
     return std.enums.fromInt(DType, v) orelse ParseError.UnknownEnumValue;
 }
 
+/// Encoder buffer binding limit taken from the runtime owner (`src/types.zig` `MAX_METAL_BUFFERS`,
+/// which both the Metal and CUDA backends in `src/backend/` enforce as the HAL slot cap).
 pub fn maxBufferBindings(backend: BackendKind) u8 {
     return switch (backend) {
-        .metal => MAX_METAL_BUFFERS,
-        .cuda, .hip, .rdna4_hsa => 64,
+        .metal, .cuda, .hip, .rdna4_hsa => MAX_METAL_BUFFERS,
     };
 }
 
@@ -92,6 +93,16 @@ pub const NodeRole = enum(u8) {
     }
 };
 
+pub const SlotPhase = enum(u8) {
+    pre_core = 0,
+    post_core = 1,
+
+    pub fn fromInt(v: u8) ParseError!SlotPhase {
+        return std.enums.fromInt(SlotPhase, v) orelse ParseError.UnknownEnumValue;
+    }
+};
+
+/// Canonical slot identity derived strictly from the enclosing core's slot field name.
 pub const SlotKind = enum(u8) {
     act = 0,
     act_prepass = 1,
@@ -99,11 +110,19 @@ pub const SlotKind = enum(u8) {
     k_fold = 3,
     store = 4,
     map_in = 5,
-    prologue_chain = 6,
-    epilogue_chain = 7,
+    rope_epilogue = 6,
+    prologue_chain = 7,
+    epilogue_chain = 8,
 
     pub fn fromInt(v: u8) ParseError!SlotKind {
         return std.enums.fromInt(SlotKind, v) orelse ParseError.UnknownEnumValue;
+    }
+
+    pub fn phase(self: SlotKind) SlotPhase {
+        return switch (self) {
+            .act, .act_prepass, .weight, .k_fold, .map_in, .prologue_chain => .pre_core,
+            .store, .rope_epilogue, .epilogue_chain => .post_core,
+        };
     }
 };
 
@@ -136,15 +155,19 @@ pub const ValueType = union(enum) {
         };
     }
 
+    /// Exhaustive C++14 storage type mapping (no catch-all; adding a `DType` or `QuantFormat`
+    /// requires updating this mapping explicitly).
     pub fn cppTypeName(self: ValueType) []const u8 {
         return switch (self) {
             .dtype => |d| switch (d) {
                 .bool_, .uint8 => "qs_u8",
                 .int8 => "qs_i8",
-                .uint16, .int16 => "qs_u16",
+                .uint16 => "qs_u16",
+                .int16 => "qs_i16",
                 .uint32 => "qs_u32",
                 .int32 => "qs_i32",
-                .uint64, .int64 => "qs_u64",
+                .uint64 => "qs_u64",
+                .int64 => "qs_i64",
                 .float16 => "qs_f16",
                 .float32 => "float",
                 .bfloat16 => "qs_bf16",
@@ -153,7 +176,29 @@ pub const ValueType = union(enum) {
                 .fp16 => "qs_f16",
                 .bf16 => "qs_bf16",
                 .hint8_h256, .gguf_q8_0, .bitnet_i2_s => "qs_i8",
-                else => "qs_u8",
+                .fp8_e4m3,
+                .fp8_e5m2,
+                .mxfp8_e4m3,
+                .mxfp6_e3m2,
+                .mxfp4,
+                .nvfp4,
+                .hint4l_g16_h256,
+                .hint4m_g32_h256,
+                .mlx_q8_g64,
+                .mlx_q6_g64,
+                .mlx_q4_g64,
+                .mlx_q4_g32,
+                .mlx_q3_g64,
+                .mlx_q2_g64,
+                .gguf_q6_k,
+                .gguf_q5_k,
+                .gguf_q4_k,
+                .gguf_q4_0,
+                .gguf_q3_k,
+                .gguf_q2_k,
+                .awq_int4_g128,
+                .nf4_g64,
+                => "qs_u8",
             },
         };
     }
@@ -315,8 +360,8 @@ pub const OperandRole = enum(u8) {
     }
 };
 
+/// Buffer address space (`none` is unrepresentable for buffer operands).
 pub const AddrSpace = enum(u8) {
-    none = 0,
     device_global = 1,
     constant = 2,
     threadgroup = 3,
@@ -327,14 +372,12 @@ pub const AddrSpace = enum(u8) {
 };
 
 pub const AddrSpaceSet = struct {
-    none: bool,
     device_global: bool,
     constant: bool,
     threadgroup: bool,
 
     pub fn contains(self: AddrSpaceSet, a: AddrSpace) bool {
         return switch (a) {
-            .none => self.none,
             .device_global => self.device_global,
             .constant => self.constant,
             .threadgroup => self.threadgroup,
@@ -342,8 +385,8 @@ pub const AddrSpaceSet = struct {
     }
 };
 
+/// Buffer index domain (`none` is unrepresentable for buffer operands).
 pub const IndexDomain = enum(u8) {
-    none = 0,
     element = 1,
     row = 2,
     col = 3,
@@ -358,7 +401,6 @@ pub const IndexDomain = enum(u8) {
 };
 
 pub const IndexDomainSet = struct {
-    none: bool,
     element: bool,
     row: bool,
     col: bool,
@@ -369,7 +411,6 @@ pub const IndexDomainSet = struct {
 
     pub fn contains(self: IndexDomainSet, d: IndexDomain) bool {
         return switch (d) {
-            .none => self.none,
             .element => self.element,
             .row => self.row,
             .col => self.col,
@@ -419,6 +460,8 @@ pub const OperandSpec = union(enum) {
 };
 
 /// Single operand declaration owned by a node (buffers and in-struct scalars; zero defaults).
+/// `required` marks host launch-time nullability (consumed by FUS-3); Rule 5 validates EVERY
+/// non-`.none` buffer operand regardless of `required` (#249 R03).
 pub const OperandDecl = struct {
     name: []const u8,
     spec: OperandSpec,
@@ -434,8 +477,8 @@ pub const OperandConstraints = struct {
 };
 
 /// Slot acceptance contract declared by a core or parent link (zero defaults).
+/// Slot identity (`SlotKind`) is derived strictly from the enclosing slot field name.
 pub const SlotContract = struct {
-    kind: SlotKind,
     accepted_granularity: Granularity,
     accepted_tiles: []const TileShape,
     accepted_type_pairs: []const TypePair,
@@ -501,10 +544,13 @@ test "contract: VL-E1 R02 unknown enum integers fail closed (M2)" {
     try std.testing.expectError(ParseError.UnknownEnumValue, backendKindFromInt(99));
     try std.testing.expectError(ParseError.UnknownEnumValue, dtypeFromInt(99));
     try std.testing.expectError(ParseError.UnknownEnumValue, NodeRole.fromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, SlotPhase.fromInt(99));
     try std.testing.expectError(ParseError.UnknownEnumValue, SlotKind.fromInt(99));
     try std.testing.expectError(ParseError.UnknownEnumValue, Granularity.fromInt(99));
     try std.testing.expectError(ParseError.UnknownEnumValue, LoadSchedule.fromInt(99));
     try std.testing.expectError(ParseError.UnknownEnumValue, OperandRole.fromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, AddrSpace.fromInt(0));
     try std.testing.expectError(ParseError.UnknownEnumValue, AddrSpace.fromInt(99));
+    try std.testing.expectError(ParseError.UnknownEnumValue, IndexDomain.fromInt(0));
     try std.testing.expectError(ParseError.UnknownEnumValue, IndexDomain.fromInt(99));
 }

@@ -1,25 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Positive C++14 compile-time ABI & real-signature verification for EVERY (graph, backend)
-// header emitted by `qs-fusion-gen` from `graphs.PHASE1_AOT_MATRIX`.
+// row emitted by `qs-fusion-gen --all` from `graphs.PHASE1_AOT_MATRIX`.
 //
 // Zero hand-defined scalar typedefs or helper macros: all base types come from `qs_kernel.h`.
-// Zero hand-written `in_type`/`out_type` typedef traits: `CheckSig` validates the real
-// C++14 `HookT::apply` signature against the validator-matched `TypePair`.
+// Zero hand-maintained header list: `all_matrix_headers.hpp` is generated directly from
+// `graphs.PHASE1_AOT_MATRIX` and `QS_FUSION_VERIFY_ALL_MATRIX_HOOKS()` instantiates
+// `CheckSig` on the real `HookT::apply` signature for EVERY bound hook in EVERY matrix row.
 #define QS_HOST_ABI_CHECK 1
-#include "qs_kernel.h"
-
-#include "down_proj_hint8_residual_metal.hpp"
-#include "down_proj_hint8_residual_cuda.hpp"
-#include "down_proj_hint8_residual_hip.hpp"
-#include "down_proj_hint8_residual_rdna4.hpp"
-#include "map_hint8_to_bf16_metal.hpp"
-#include "map_hint8_to_bf16_cuda.hpp"
-#include "linear_rms_scale_metal.hpp"
-#include "linear_rms_scale_cuda.hpp"
-#include "linear_down_residual_metal.hpp"
-#include "linear_down_residual_rdna4.hpp"
-#include "rope_append_kv_metal.hpp"
-#include "rope_append_kv_hip.hpp"
+#include "all_matrix_headers.hpp"
 
 // Hook definitions with real C++14 `apply` signatures (zero typedef traits).
 struct QsHint8Loader16x16 {
@@ -83,52 +71,30 @@ struct QsAppendKvEpilogue {
     }
 };
 
-// Verify real-signature CheckSig across all 12 generated (graph, backend) headers.
-static const bool kCheckDownMetal =
-    qs_gen_down_proj_hint8_residual_metal::QsHint8Loader16x16_CheckSig<QsHint8Loader16x16>::ok &&
-    qs_gen_down_proj_hint8_residual_metal::QsFwhtBlock16x16_CheckSig<QsFwhtBlock16x16>::ok &&
-    qs_gen_down_proj_hint8_residual_metal::QsDequantF32_CheckSig<QsDequantF32>::ok &&
-    qs_gen_down_proj_hint8_residual_metal::QsResidualAddEpilogue_CheckSig<QsResidualAddEpilogue>::ok;
+// Instantiate CheckSig for EVERY bound hook in EVERY matrix row (zero skipped nodes).
+static const bool kAllMatrixHooksOk = QS_FUSION_VERIFY_ALL_MATRIX_HOOKS();
 
-static const bool kCheckDownCuda =
-    qs_gen_down_proj_hint8_residual_cuda::QsHint8Loader16x16_CheckSig<QsHint8Loader16x16>::ok &&
-    qs_gen_down_proj_hint8_residual_cuda::QsFwhtBlock16x16_CheckSig<QsFwhtBlock16x16>::ok &&
-    qs_gen_down_proj_hint8_residual_cuda::QsDequantF32_CheckSig<QsDequantF32>::ok &&
-    qs_gen_down_proj_hint8_residual_cuda::QsResidualAddEpilogue_CheckSig<QsResidualAddEpilogue>::ok;
+// Exact C++14 scalar field type checks across all 4 scalar kinds (u32, i32, f32, u64).
+QS_STATIC_ASSERT((qs_is_same<decltype(qs_gen_down_proj_hint8_residual_metal::Params::m_dim), qs_u32>::value), "m_dim must be qs_u32");
+QS_STATIC_ASSERT((qs_is_same<decltype(qs_gen_down_proj_hint8_residual_metal::Params::residual_alpha), float>::value), "residual_alpha must be float");
+QS_STATIC_ASSERT((qs_is_same<decltype(qs_gen_rope_append_kv_metal::Params::pos_offset), qs_i32>::value), "pos_offset must be qs_i32");
+QS_STATIC_ASSERT((qs_is_same<decltype(qs_gen_rope_append_kv_metal::Params::slot_mapping_ptr), qs_u64>::value), "slot_mapping_ptr must be qs_u64");
 
-static const bool kCheckDownHip =
-    qs_gen_down_proj_hint8_residual_hip::QsHint8Loader16x16_CheckSig<QsHint8Loader16x16>::ok &&
-    qs_gen_down_proj_hint8_residual_hip::QsDequantF32_CheckSig<QsDequantF32>::ok;
+// Exact dense binding slot checks (0..N-1 for buffers, N for Params).
+QS_STATIC_ASSERT(qs_gen_down_proj_hint8_residual_metal::BindingSlots::slot_act_in == 0u, "act_in slot 0");
+QS_STATIC_ASSERT(qs_gen_down_proj_hint8_residual_metal::BindingSlots::slot_out_buf == 1u, "out_buf slot 1");
+QS_STATIC_ASSERT(qs_gen_down_proj_hint8_residual_metal::BindingSlots::slot_params == 6u, "params slot 6");
+QS_STATIC_ASSERT(qs_gen_rope_append_kv_metal::BindingSlots::slot_qk_in == 0u, "qk_in slot 0");
+QS_STATIC_ASSERT(qs_gen_rope_append_kv_metal::BindingSlots::slot_kv_cache_dst == 2u, "kv_cache_dst slot 2");
+QS_STATIC_ASSERT(qs_gen_rope_append_kv_metal::BindingSlots::slot_params == 3u, "rope params slot 3");
 
-static const bool kCheckDownRdna4 =
-    qs_gen_down_proj_hint8_residual_rdna4::QsHint8Loader16x16_CheckSig<QsHint8Loader16x16>::ok &&
-    qs_gen_down_proj_hint8_residual_rdna4::QsDequantF32_CheckSig<QsDequantF32>::ok;
-
-static const bool kCheckMap =
-    qs_gen_map_hint8_to_bf16_metal::QsHint8Loader16x16_CheckSig<QsHint8Loader16x16>::ok &&
-    qs_gen_map_hint8_to_bf16_metal::QsStoreBf16_CheckSig<QsStoreBf16>::ok &&
-    qs_gen_map_hint8_to_bf16_cuda::QsStoreBf16_CheckSig<QsStoreBf16>::ok;
-
-// M8 check on both Metal and CUDA headers for the 2nd TypePair (bf16 -> bf16).
-static const bool kCheckRmsScale =
-    qs_gen_linear_rms_scale_metal::QsRmsScalePrologue_CheckSig<QsRmsScalePrologue>::ok &&
-    qs_gen_linear_rms_scale_metal::QsBf16WeightLoader_CheckSig<QsBf16WeightLoader>::ok &&
-    qs_gen_linear_rms_scale_cuda::QsRmsScalePrologue_CheckSig<QsRmsScalePrologue>::ok &&
-    qs_gen_linear_rms_scale_cuda::QsBf16WeightLoader_CheckSig<QsBf16WeightLoader>::ok;
-
-static const bool kCheckDownRes =
-    qs_gen_linear_down_residual_metal::QsBf16WeightLoader_CheckSig<QsBf16WeightLoader>::ok &&
-    qs_gen_linear_down_residual_metal::QsResidualAddEpilogue_CheckSig<QsResidualAddEpilogue>::ok &&
-    qs_gen_linear_down_residual_rdna4::QsResidualAddEpilogue_CheckSig<QsResidualAddEpilogue>::ok;
-
-static const bool kCheckRope =
-    qs_gen_rope_append_kv_metal::QsAppendKvEpilogue_CheckSig<QsAppendKvEpilogue>::ok &&
-    qs_gen_rope_append_kv_hip::QsAppendKvEpilogue_CheckSig<QsAppendKvEpilogue>::ok;
-
-// Verify generated _ARGS macros compile cleanly using qs_kernel.h macros.
+// Verify generated _ARGS macros compile cleanly, enforce const vs mutable buffers, and allow writes to QS_BUF_OUT.
 static void check_down_metal_args(down_proj_hint8_residual_metal_ARGS) {
-    (void)act_in;
-    (void)out_buf;
+    QS_STATIC_ASSERT((qs_is_same<decltype(act_in), const qs_bf16*>::value), "act_in must be const");
+    QS_STATIC_ASSERT((qs_is_same<decltype(out_buf), qs_bf16*>::value), "out_buf must be writable");
+    QS_STATIC_ASSERT((qs_is_same<decltype(w_packed), const qs_i8*>::value), "w_packed must be const");
+    QS_STATIC_ASSERT((qs_is_same<decltype(hint_codebook), const float*>::value), "hint_codebook must be const");
+    out_buf[0] = act_in[0];
     (void)w_packed;
     (void)hint_codebook;
     (void)w_scales;
@@ -137,8 +103,8 @@ static void check_down_metal_args(down_proj_hint8_residual_metal_ARGS) {
 }
 
 static void check_down_cuda_args(down_proj_hint8_residual_cuda_ARGS) {
-    (void)act_in;
-    (void)out_buf;
+    QS_STATIC_ASSERT((qs_is_same<decltype(out_buf), qs_bf16*>::value), "cuda out_buf must be writable");
+    out_buf[0] = act_in[0];
     (void)w_packed;
     (void)hint_codebook;
     (void)w_scales;
@@ -147,8 +113,8 @@ static void check_down_cuda_args(down_proj_hint8_residual_cuda_ARGS) {
 }
 
 static void check_rms_scale_args(linear_rms_scale_metal_ARGS) {
-    (void)act_in;
-    (void)out_buf;
+    QS_STATIC_ASSERT((qs_is_same<decltype(out_buf), qs_bf16*>::value), "rms out_buf must be writable");
+    out_buf[0] = act_in[0];
     (void)inv_rms;
     (void)rms_weight;
     (void)weights_bf16;
@@ -156,9 +122,10 @@ static void check_rms_scale_args(linear_rms_scale_metal_ARGS) {
 }
 
 static void check_rope_metal_args(rope_append_kv_metal_ARGS) {
-    (void)qk_in;
+    QS_STATIC_ASSERT((qs_is_same<decltype(qk_in), const qs_bf16*>::value), "qk_in must be const");
+    QS_STATIC_ASSERT((qs_is_same<decltype(kv_cache_dst), qs_bf16*>::value), "kv_cache_dst must be writable");
+    kv_cache_dst[0] = qk_in[0];
     (void)cos_sin_table;
-    (void)kv_cache_dst;
     (void)params;
 }
 
@@ -171,6 +138,7 @@ int main() {
     qs_gen_rope_append_kv_metal::Params rp;
     rp.head_dim = 128u;
     rp.seq_len = 64u;
+    rp.pos_offset = -4;
     rp.slot_mapping_ptr = 0x1000ull;
 
     (void)check_down_metal_args;
@@ -178,8 +146,5 @@ int main() {
     (void)check_rms_scale_args;
     (void)check_rope_metal_args;
 
-    const bool all_ok = kCheckDownMetal && kCheckDownCuda && kCheckDownHip &&
-        kCheckDownRdna4 && kCheckMap && kCheckRmsScale && kCheckDownRes &&
-        kCheckRope && rp.head_dim == 128u && rp.slot_mapping_ptr == 0x1000ull;
-    return all_ok ? 0 : 1;
+    return (kAllMatrixHooksOk && rp.head_dim == 128u && rp.pos_offset == -4 && rp.slot_mapping_ptr == 0x1000ull) ? 0 : 1;
 }

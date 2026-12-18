@@ -748,27 +748,9 @@ pub fn build(b: *std.Build) void {
     const kg_fusion_gen_step = b.step("qs-fusion-gen", "Build the quickgroup-fusion C++14 host header generator");
     kg_fusion_gen_step.dependOn(&install_kg_fusion_gen.step);
 
-    const kg_fusion_wf = b.addWriteFiles();
-    const fusion_matrix_rows = [_][2][]const u8{
-        .{ "down_proj_hint8_residual", "metal" },
-        .{ "down_proj_hint8_residual", "cuda" },
-        .{ "down_proj_hint8_residual", "hip" },
-        .{ "down_proj_hint8_residual", "rdna4" },
-        .{ "map_hint8_to_bf16", "metal" },
-        .{ "map_hint8_to_bf16", "cuda" },
-        .{ "linear_rms_scale", "metal" },
-        .{ "linear_rms_scale", "cuda" },
-        .{ "linear_down_residual", "metal" },
-        .{ "linear_down_residual", "rdna4" },
-        .{ "rope_append_kv", "metal" },
-        .{ "rope_append_kv", "hip" },
-    };
-    for (fusion_matrix_rows) |row| {
-        const hdr_name = b.fmt("{s}_{s}.hpp", .{ row[0], row[1] });
-        const run_gen = b.addRunArtifact(kg_fusion_gen);
-        run_gen.addArgs(&.{ row[0], row[1] });
-        _ = kg_fusion_wf.addCopyFile(run_gen.addOutputFileArg(hdr_name), hdr_name);
-    }
+    const run_gen_all = b.addRunArtifact(kg_fusion_gen);
+    run_gen_all.addArg("--all");
+    const gen_hdr_dir = run_gen_all.addOutputDirectoryArg("fusion_headers");
 
     const kg_fusion_cpp_mod = b.createModule(.{
         .target = target,
@@ -776,7 +758,7 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/common/include"));
-    kg_fusion_cpp_mod.addIncludePath(kg_fusion_wf.getDirectory());
+    kg_fusion_cpp_mod.addIncludePath(gen_hdr_dir);
     kg_fusion_cpp_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/gen_verify.cpp"),
         .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror" },
@@ -795,6 +777,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_kg_fusion_neg = b.addRunArtifact(kg_fusion_neg_exe);
+    // Never serve neg-check from cache when imported fusion/quicksilver sources change.
+    run_kg_fusion_neg.has_side_effects = true;
     run_kg_fusion_neg.addArg(b.graph.zig_exe);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/bad_graph_comptime.zig"));
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/src/root.zig"));
@@ -802,7 +786,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_neg.addFileArg(qs_host_metal_c.getOutput());
     run_kg_fusion_neg.addFileArg(b.path("packages/quickformats/src/root.zig"));
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
-    run_kg_fusion_neg.addDirectoryArg(kg_fusion_wf.getDirectory());
+    run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));
     _ = run_kg_fusion_neg.addOutputFileArg("neg_check.ok");
 
