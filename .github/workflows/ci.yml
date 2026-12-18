@@ -188,6 +188,7 @@ jobs:
           bash packages/quickproof/coverage/test.sh
           MLX_C_SRC="$RUNNER_TEMP/mlx-c" QWEN4_PLUGIN_SRC="$RUNNER_TEMP/qwen4-plugin" QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quickproof/quicksilver/abi/generate-coverage.sh --check
           python3 -m unittest packages/quickproof/quicksilver/homology/test_generate.py -v
+          python3 -m unittest packages/quickproof/quicksilver/test_verify_mlx_pin.py -v
           bash packages/quickproof/quicksilver/test-vl-d-lean-gates.sh
           ./zig-out/bin/qpk run quickproof
           ./zig-out/bin/qpk verify
