@@ -137,6 +137,7 @@ src/metal/qs_elem_ops.metal	qs_bin_i64[op=3:div]	3	-	elem_binary	mlx/backend/met
 src/metal/qs_elem_ops.metal	qs_bin_i64[op=4:floor_div]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	gn2_FloorDivideint64	homologous	-	qs_elem_ops i64 switch op=4
 src/metal/qs_elem_ops.metal	qs_bin_i64[op=5:maximum]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	gn2_Maximumint64	homologous	-	qs_elem_ops i64 switch op=5
 src/metal/qs_elem_ops.metal	qs_bin_i64[op=6:minimum]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	gn2_Minimumint64	homologous	-	qs_elem_ops i64 switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_i64[op=9:remainder]	9	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Remainder	gn2_Remainderint64	homologous	-	qs_elem_ops i64 switch op=9
 src/metal/qs_elem_ops.metal	qs_bin_i64[op=10:bit_and]	10	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseAnd	gn2_BitwiseAndint64	homologous	-	qs_elem_ops i64 switch op=10
 src/metal/qs_elem_ops.metal	qs_bin_i64[op=11:bit_xor]	11	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseXor	gn2_BitwiseXorint64	homologous	-	qs_elem_ops i64 switch op=11
 src/metal/qs_elem_ops.metal	qs_bin_i64[op=12:lshift]	12	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LeftShift	gn2_LeftShiftint64	homologous	-	qs_elem_ops i64 switch op=12
@@ -149,6 +150,7 @@ src/metal/qs_elem_ops.metal	qs_bin_u64[op=3:div]	3	-	elem_binary	mlx/backend/met
 src/metal/qs_elem_ops.metal	qs_bin_u64[op=4:floor_div]	4	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	FloorDivide	gn2_FloorDivideuint64	homologous	-	qs_elem_ops u64 switch op=4
 src/metal/qs_elem_ops.metal	qs_bin_u64[op=5:maximum]	5	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Maximum	gn2_Maximumuint64	homologous	-	qs_elem_ops u64 switch op=5
 src/metal/qs_elem_ops.metal	qs_bin_u64[op=6:minimum]	6	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Minimum	gn2_Minimumuint64	homologous	-	qs_elem_ops u64 switch op=6
+src/metal/qs_elem_ops.metal	qs_bin_u64[op=9:remainder]	9	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	Remainder	gn2_Remainderuint64	homologous	-	qs_elem_ops u64 switch op=9
 src/metal/qs_elem_ops.metal	qs_bin_u64[op=10:bit_and]	10	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseAnd	gn2_BitwiseAnduint64	homologous	-	qs_elem_ops u64 switch op=10
 src/metal/qs_elem_ops.metal	qs_bin_u64[op=11:bit_xor]	11	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	BitwiseXor	gn2_BitwiseXoruint64	homologous	-	qs_elem_ops u64 switch op=11
 src/metal/qs_elem_ops.metal	qs_bin_u64[op=12:lshift]	12	-	elem_binary	mlx/backend/metal/kernels/binary_ops.h	LeftShift	gn2_LeftShiftuint64	homologous	-	qs_elem_ops u64 switch op=12
