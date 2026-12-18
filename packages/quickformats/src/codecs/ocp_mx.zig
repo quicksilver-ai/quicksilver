@@ -1,6 +1,7 @@
 //! OCP Microscaling (`mxfp8_e4m3`, `mxfp6_e3m2`, `mxfp4`) and Blackwell `nvfp4` CPU reference codecs.
 
 const std = @import("std");
+const registry = @import("../registry.zig");
 const common = @import("common.zig");
 const float_fp8 = @import("float_fp8.zig");
 
@@ -95,6 +96,31 @@ pub const Mxfp4Block = struct {
     packed_bytes: [16]u8,
     e8m0: u8,
 };
+
+pub const MXFP_LAYOUT: common.CodecLayout = .{
+    .group_size = 32,
+    .scale_dtype = .e8m0,
+    .zero_point = .none,
+    .transform = .none,
+};
+
+pub const NVFP4_LAYOUT: common.CodecLayout = .{
+    .group_size = 256,
+    .scale_dtype = .fp8_e4m3,
+    .zero_point = .none,
+    .transform = .none,
+};
+
+/// Packed data-payload bytes per 32-element OCP MXFP block (excluding the 1-byte E8M0 scale).
+/// Returns `null` for non-OCP-MXFP formats.
+pub fn mxfpDataBytesPerBlock(fmt: registry.QuantFormat) ?usize {
+    return switch (fmt) {
+        .mxfp8_e4m3 => @sizeOf(@FieldType(Mxfp8Block, "q")),
+        .mxfp6_e3m2 => @sizeOf(@FieldType(Mxfp6Block, "packed_bytes")),
+        .mxfp4 => @sizeOf(@FieldType(Mxfp4Block, "packed_bytes")),
+        else => null,
+    };
+}
 
 pub fn quantizeMxfp4(src: *const [32]f32) Mxfp4Block {
     const amax = common.finiteAmax(src);

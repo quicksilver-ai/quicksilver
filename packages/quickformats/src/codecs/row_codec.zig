@@ -13,6 +13,33 @@ const nf4 = @import("nf4.zig");
 const bitnet = @import("bitnet.zig");
 
 pub const QuantFormat = registry.QuantFormat;
+pub const InterleavedSpec = common.CodecLayout;
+
+/// Single-owner interleaved layout metadata read directly from each codec module.
+/// Exhaustive over `QuantFormat` (no `else` branch).
+pub fn interleavedSpec(fmt: QuantFormat) InterleavedSpec {
+    return switch (fmt) {
+        .fp16 => float_fp8.FP16_LAYOUT,
+        .bf16 => float_fp8.BF16_LAYOUT,
+        .fp8_e4m3, .fp8_e5m2 => float_fp8.FP8_LAYOUT,
+        .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4 => ocp_mx.MXFP_LAYOUT,
+        .nvfp4 => ocp_mx.NVFP4_LAYOUT,
+        .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 => hint.HINT_LAYOUT,
+        .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q4_g32, .mlx_q3_g64, .mlx_q2_g64 => mlx_affine.layout(fmt).?,
+        .gguf_q8_0, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k => gguf_codecs.layout(fmt).?,
+        .awq_int4_g128 => awq_gptq.LAYOUT,
+        .nf4_g64 => nf4.LAYOUT,
+        .bitnet_i2_s => bitnet.LAYOUT,
+    };
+}
+
+comptime {
+    for (QuantFormat.ALL) |qf| {
+        if (interleavedSpec(qf).group_size != qf.blockSize()) {
+            @compileError("codec layout group_size disagrees with QuantFormat.blockSize");
+        }
+    }
+}
 
 /// Required output byte length for quantizing `num_elems` floats into `fmt`.
 /// Returns `error.InvalidShape` if `num_elems` is not a multiple of `fmt.blockSize()`.
@@ -84,17 +111,12 @@ pub fn quantizeRow(fmt: QuantFormat, src: []const f32, dst_bytes: []u8) !usize {
                 common.pack6BitArray(&blk.mscales, o[128..134]);
                 common.writeF32LE(o[134..138], blk.super_scale);
             },
-            .mlx_q8_g64 => mlx_affine.quantizeAffineBits(8, 64, s[0..64], o),
-            .mlx_q6_g64 => mlx_affine.quantizeAffineBits(6, 64, s[0..64], o),
-            .mlx_q4_g64 => {
-                const blk = mlx_affine.quantizeAffineQ4G64(s[0..64]);
-                for (0..8) |w| std.mem.writeInt(u32, o[w * 4 .. (w + 1) * 4][0..4], blk.packed_u32[w], .little);
-                common.writeU16LE(o[32..34], blk.scale_bf16);
-                common.writeU16LE(o[34..36], blk.bias_bf16);
-            },
-            .mlx_q4_g32 => mlx_affine.quantizeAffineBits(4, 32, s[0..32], o),
-            .mlx_q3_g64 => mlx_affine.quantizeAffineBits(3, 64, s[0..64], o),
-            .mlx_q2_g64 => mlx_affine.quantizeAffineBits(2, 64, s[0..64], o),
+            .mlx_q8_g64 => mlx_affine.quantizeFormatBlock(.mlx_q8_g64, s, o),
+            .mlx_q6_g64 => mlx_affine.quantizeFormatBlock(.mlx_q6_g64, s, o),
+            .mlx_q4_g64 => mlx_affine.quantizeFormatBlock(.mlx_q4_g64, s, o),
+            .mlx_q4_g32 => mlx_affine.quantizeFormatBlock(.mlx_q4_g32, s, o),
+            .mlx_q3_g64 => mlx_affine.quantizeFormatBlock(.mlx_q3_g64, s, o),
+            .mlx_q2_g64 => mlx_affine.quantizeFormatBlock(.mlx_q2_g64, s, o),
             .gguf_q8_0 => {
                 const blk = gguf_codecs.quantizeGgufQ8_0(s[0..32]);
                 common.writeU16LE(o[0..2], blk.d_f16);
@@ -228,20 +250,12 @@ pub fn dequantizeRow(fmt: QuantFormat, src_bytes: []const u8, dst: []f32) !void 
                 common.unpack6BitArray(i[128..134], &blk.mscales);
                 hint.dequantizeHint4mG32H256(blk, d[0..256]);
             },
-            .mlx_q8_g64 => mlx_affine.dequantizeAffineBits(8, 64, i, d[0..64]),
-            .mlx_q6_g64 => mlx_affine.dequantizeAffineBits(6, 64, i, d[0..64]),
-            .mlx_q4_g64 => {
-                var blk: mlx_affine.AffineQ4Block = .{
-                    .packed_u32 = undefined,
-                    .scale_bf16 = common.readU16LE(i[32..34]),
-                    .bias_bf16 = common.readU16LE(i[34..36]),
-                };
-                for (0..8) |w| blk.packed_u32[w] = std.mem.readInt(u32, i[w * 4 .. (w + 1) * 4][0..4], .little);
-                mlx_affine.dequantizeAffineQ4G64(blk, d[0..64]);
-            },
-            .mlx_q4_g32 => mlx_affine.dequantizeAffineBits(4, 32, i, d[0..32]),
-            .mlx_q3_g64 => mlx_affine.dequantizeAffineBits(3, 64, i, d[0..64]),
-            .mlx_q2_g64 => mlx_affine.dequantizeAffineBits(2, 64, i, d[0..64]),
+            .mlx_q8_g64 => mlx_affine.dequantizeFormatBlock(.mlx_q8_g64, i, d),
+            .mlx_q6_g64 => mlx_affine.dequantizeFormatBlock(.mlx_q6_g64, i, d),
+            .mlx_q4_g64 => mlx_affine.dequantizeFormatBlock(.mlx_q4_g64, i, d),
+            .mlx_q4_g32 => mlx_affine.dequantizeFormatBlock(.mlx_q4_g32, i, d),
+            .mlx_q3_g64 => mlx_affine.dequantizeFormatBlock(.mlx_q3_g64, i, d),
+            .mlx_q2_g64 => mlx_affine.dequantizeFormatBlock(.mlx_q2_g64, i, d),
             .gguf_q8_0 => {
                 const scale_h: f16 = @bitCast(common.readU16LE(i[0..2]));
                 var q_i8: [32]i8 = undefined;

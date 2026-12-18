@@ -1,9 +1,78 @@
 //! MLX Affine family CPU reference codecs (`mlx_q8_g64`, `q6_g64`, `q4_g64`, `q4_g32`, `q3_g64`, `q2_g64`).
 
 const std = @import("std");
+const registry = @import("../registry.zig");
 const common = @import("common.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const MlxAffineSpec = struct {
+    bits: u8,
+    group_size: u32,
+};
+
+/// Single-owner MLX affine `(bits, group_size)` parameters for every MLX `QuantFormat`.
+pub fn affineSpec(fmt: registry.QuantFormat) ?MlxAffineSpec {
+    return switch (fmt) {
+        .mlx_q8_g64 => .{ .bits = 8, .group_size = 64 },
+        .mlx_q6_g64 => .{ .bits = 6, .group_size = 64 },
+        .mlx_q4_g64 => .{ .bits = 4, .group_size = 64 },
+        .mlx_q4_g32 => .{ .bits = 4, .group_size = 32 },
+        .mlx_q3_g64 => .{ .bits = 3, .group_size = 64 },
+        .mlx_q2_g64 => .{ .bits = 2, .group_size = 64 },
+        else => null,
+    };
+}
+
+/// Resolve an MLX affine `QuantFormat` from `(bits, group_size)` using `affineSpec`.
+pub fn formatFromParams(bits: u32, group_size: u32) ?registry.QuantFormat {
+    for (registry.QuantFormat.ALL) |qf| {
+        if (affineSpec(qf)) |sp| {
+            if (sp.bits == bits and sp.group_size == group_size) return qf;
+        }
+    }
+    return null;
+}
+
+/// Interleaved layout metadata for MLX affine formats (reads `group_size` from `affineSpec`).
+pub fn layout(fmt: registry.QuantFormat) ?common.CodecLayout {
+    const sp = affineSpec(fmt) orelse return null;
+    return .{
+        .group_size = sp.group_size,
+        .scale_dtype = .bf16,
+        .zero_point = .affine,
+        .transform = .none,
+    };
+}
+
+/// Quantize one MLX affine block for `fmt` using its `affineSpec`.
+pub fn quantizeFormatBlock(comptime fmt: registry.QuantFormat, src: []const f32, out_bytes: []u8) void {
+    const sp = comptime affineSpec(fmt) orelse @compileError("non-MLX QuantFormat");
+    if (fmt == .mlx_q4_g64) {
+        const blk = quantizeAffineQ4G64(src[0..64]);
+        for (0..8) |w| std.mem.writeInt(u32, out_bytes[w * 4 .. (w + 1) * 4][0..4], blk.packed_u32[w], .little);
+        common.writeU16LE(out_bytes[32..34], blk.scale_bf16);
+        common.writeU16LE(out_bytes[34..36], blk.bias_bf16);
+    } else {
+        quantizeAffineBits(sp.bits, sp.group_size, src[0..sp.group_size], out_bytes);
+    }
+}
+
+/// Dequantize one MLX affine block for `fmt` using its `affineSpec`.
+pub fn dequantizeFormatBlock(comptime fmt: registry.QuantFormat, in_bytes: []const u8, dst: []f32) void {
+    const sp = comptime affineSpec(fmt) orelse @compileError("non-MLX QuantFormat");
+    if (fmt == .mlx_q4_g64) {
+        var blk: AffineQ4Block = .{
+            .packed_u32 = undefined,
+            .scale_bf16 = common.readU16LE(in_bytes[32..34]),
+            .bias_bf16 = common.readU16LE(in_bytes[34..36]),
+        };
+        for (0..8) |w| blk.packed_u32[w] = std.mem.readInt(u32, in_bytes[w * 4 .. (w + 1) * 4][0..4], .little);
+        dequantizeAffineQ4G64(blk, dst[0..64]);
+    } else {
+        dequantizeAffineBits(sp.bits, sp.group_size, in_bytes, dst[0..sp.group_size]);
+    }
+}
 
 pub const AffineQ4Block = struct {
     packed_u32: [8]u32,

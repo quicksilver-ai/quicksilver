@@ -28,6 +28,16 @@ pub const QuantMethod = enum {
     compressed_tensors,
     bitsandbytes,
     hint,
+
+    /// Single-owner parser for `quantization_config.quant_method` strings.
+    pub fn parseQuantMethod(name: []const u8) ?QuantMethod {
+        if (std.mem.eql(u8, name, "fp8")) return .fp8;
+        if (std.mem.eql(u8, name, "gptq")) return .gptq;
+        if (std.mem.eql(u8, name, "awq")) return .awq;
+        if (std.mem.eql(u8, name, "compressed-tensors")) return .compressed_tensors;
+        if (std.mem.eql(u8, name, "bitsandbytes")) return .bitsandbytes;
+        return null;
+    }
 };
 
 pub const MlxLayerKind = enum { inherit, unquantized, quantized };
@@ -52,16 +62,33 @@ pub const MlxQuant = struct {
         }
         return null;
     }
+
+    /// True iff two MLX quantization blocks agree on their core parameters (`bits`, `group_size`, `mode`).
+    pub fn eqlCore(a: MlxQuant, b: MlxQuant) bool {
+        if (a.bits != b.bits or a.group_size != b.group_size) return false;
+        if (a.mode == null and b.mode == null) return true;
+        if (a.mode != null and b.mode != null) return std.mem.eql(u8, a.mode.?, b.mode.?);
+        return false;
+    }
 };
 
 pub const Fp8 = struct {
     weight_block_size: ?[2]u32 = null,
     scale_fmt: []const u8 = "f32",
+    scale_fmt_set: bool = false,
     activation_scheme: ?[]const u8 = null,
     expert_dtype: ?[]const u8 = null,
 
     pub fn usesUe8m0Scales(self: *const Fp8) bool {
         return std.mem.eql(u8, self.scale_fmt, "ue8m0");
+    }
+
+    /// Canonical `manifest.ScaleDType` name when `scale_fmt` was explicitly declared in JSON,
+    /// or `null` if `scale_fmt` was omitted (so strict callers can fail closed).
+    pub fn canonicalScaleDTypeName(self: *const Fp8) ?[]const u8 {
+        if (!self.scale_fmt_set) return null;
+        if (self.usesUe8m0Scales()) return "e8m0";
+        return self.scale_fmt;
     }
 
     pub fn has32x32Blocks(self: *const Fp8) bool {
@@ -176,6 +203,10 @@ pub const PleNgramTable = struct {
 pub const Config = struct {
     arena: std.heap.ArenaAllocator,
     quant_method: ?[]const u8 = null,
+    has_quantization_block: bool = false,
+    has_quantization_config_block: bool = false,
+    quantization_config_method: ?[]const u8 = null,
+    quantization_config_mlx: ?MlxQuant = null,
     mlx: ?MlxQuant = null,
     fp8: ?Fp8 = null,
     gptq: ?Gptq = null,
@@ -196,11 +227,7 @@ pub const Config = struct {
     pub fn method(self: *const Config) QuantMethod {
         if (self.mlx != null) return .mlx;
         if (self.quant_method) |name| {
-            if (std.mem.eql(u8, name, "fp8")) return .fp8;
-            if (std.mem.eql(u8, name, "gptq")) return .gptq;
-            if (std.mem.eql(u8, name, "awq")) return .awq;
-            if (std.mem.eql(u8, name, "compressed-tensors")) return .compressed_tensors;
-            if (std.mem.eql(u8, name, "bitsandbytes")) return .bitsandbytes;
+            if (QuantMethod.parseQuantMethod(name)) |qm| return qm;
         }
         if (self.hint4l_quant != null or self.hint8_quant != null or self.hint8_trunk != null or
             self.ple_ngram_quant != null or self.ple_ngram_table != null) return .hint;
@@ -222,14 +249,25 @@ pub const Config = struct {
         const root = &parsed.value.object;
 
         if (findBlock(root, "quantization")) |quant_val| {
+            cfg.has_quantization_block = true;
             cfg.mlx = try parseMlx(a, quant_val);
-        } else if (findBlock(root, "quantization_config")) |qc_val| {
+        }
+        if (findBlock(root, "quantization_config")) |qc_val| {
+            cfg.has_quantization_config_block = true;
             if (qc_val.* != .object) return Error.InvalidConfig;
             if (qc_val.object.getPtr("quant_method")) |method_val| {
-                cfg.quant_method = try dupString(a, method_val);
-                try parseQuantMethodBlock(a, &cfg, &qc_val.object, cfg.quant_method.?);
+                const qm = try dupString(a, method_val);
+                cfg.quantization_config_method = qm;
+                if (!cfg.has_quantization_block) {
+                    cfg.quant_method = qm;
+                    try parseQuantMethodBlock(a, &cfg, &qc_val.object, qm);
+                }
             } else {
-                cfg.mlx = try parseMlx(a, qc_val);
+                const qc_mlx = try parseMlx(a, qc_val);
+                cfg.quantization_config_mlx = qc_mlx;
+                if (!cfg.has_quantization_block) {
+                    cfg.mlx = qc_mlx;
+                }
             }
         }
 
@@ -376,65 +414,76 @@ fn parseMlx(a: Allocator, value: *const std.json.Value) Error!MlxQuant {
 }
 
 fn parseQuantMethodBlock(a: Allocator, cfg: *Config, obj: *const ObjectMap, method: []const u8) Error!void {
-    if (std.mem.eql(u8, method, "fp8")) {
-        var fp8: Fp8 = .{};
-        if (try parseU32List(a, obj, "weight_block_size")) |size| {
-            if (size.len != 2) return Error.InvalidConfig;
-            fp8.weight_block_size = .{ size[0], size[1] };
-        }
-        if (try parseOptStr(a, obj, "scale_fmt")) |fmt| fp8.scale_fmt = fmt;
-        fp8.activation_scheme = try parseOptStr(a, obj, "activation_scheme");
-        fp8.expert_dtype = try parseOptStr(a, obj, "expert_dtype");
-        cfg.fp8 = fp8;
-    } else if (std.mem.eql(u8, method, "gptq")) {
-        cfg.gptq = .{
-            .bits = try parseOptU32(obj, "bits"),
-            .group_size = try parseOptU32(obj, "group_size"),
-            .desc_act = try parseOptBool(obj, "desc_act"),
-            .sym = try parseOptBool(obj, "sym"),
-            .checkpoint_format = try parseOptStr(a, obj, "checkpoint_format"),
-        };
-    } else if (std.mem.eql(u8, method, "awq")) {
-        cfg.awq = .{
-            .bits = try parseOptU32(obj, "bits"),
-            .group_size = try parseOptU32(obj, "group_size"),
-            .zero_point = try parseOptBool(obj, "zero_point"),
-            .version = try parseOptStr(a, obj, "version"),
-        };
-    } else if (std.mem.eql(u8, method, "compressed-tensors")) {
-        var ct: CompressedTensors = .{
-            .ignore = (try parseStringList(a, obj, "ignore")) orelse &.{},
-        };
-        if (obj.getPtr("config_groups")) |groups_val| {
-            if (groups_val.* != .null) {
-                if (groups_val.* != .object) return Error.InvalidConfig;
-                var groups: std.ArrayListUnmanaged(CompressedTensorsGroup) = .empty;
-                var git = groups_val.object.iterator();
-                while (git.next()) |gkv| {
-                    if (gkv.value_ptr.* != .object) return Error.InvalidConfig;
-                    const gobj = &gkv.value_ptr.object;
-                    const gname = a.dupe(u8, gkv.key_ptr.*) catch return Error.OutOfMemory;
-                    var group: CompressedTensorsGroup = .{ .name = gname };
-                    if (gobj.getPtr("weights")) |wv| {
-                        if (wv.* != .null) group.weights = try parseCompressedWeights(a, wv);
-                    }
-                    if (gobj.getPtr("input_activations")) |av| {
-                        if (av.* != .null) group.input_activations = try parseCompressedWeights(a, av);
-                    }
-                    group.targets = try parseStringList(a, gobj, "targets");
-                    groups.append(a, group) catch return Error.OutOfMemory;
-                }
-                ct.groups = groups.items;
+    const parsed_method = QuantMethod.parseQuantMethod(method) orelse return;
+    switch (parsed_method) {
+        .fp8 => {
+            var fp8: Fp8 = .{};
+            if (try parseU32List(a, obj, "weight_block_size")) |size| {
+                if (size.len != 2) return Error.InvalidConfig;
+                fp8.weight_block_size = .{ size[0], size[1] };
             }
-        }
-        cfg.compressed_tensors = ct;
-    } else if (std.mem.eql(u8, method, "bitsandbytes")) {
-        cfg.bitsandbytes = .{
-            .load_in_4bit = try parseOptBool(obj, "load_in_4bit"),
-            .load_in_8bit = try parseOptBool(obj, "load_in_8bit"),
-            .bnb_4bit_quant_type = try parseOptStr(a, obj, "bnb_4bit_quant_type"),
-            .bnb_4bit_use_double_quant = try parseOptBool(obj, "bnb_4bit_use_double_quant"),
-        };
+            if (try parseOptStr(a, obj, "scale_fmt")) |fmt| {
+                fp8.scale_fmt = fmt;
+                fp8.scale_fmt_set = true;
+            }
+            fp8.activation_scheme = try parseOptStr(a, obj, "activation_scheme");
+            fp8.expert_dtype = try parseOptStr(a, obj, "expert_dtype");
+            cfg.fp8 = fp8;
+        },
+        .gptq => {
+            cfg.gptq = .{
+                .bits = try parseOptU32(obj, "bits"),
+                .group_size = try parseOptU32(obj, "group_size"),
+                .desc_act = try parseOptBool(obj, "desc_act"),
+                .sym = try parseOptBool(obj, "sym"),
+                .checkpoint_format = try parseOptStr(a, obj, "checkpoint_format"),
+            };
+        },
+        .awq => {
+            cfg.awq = .{
+                .bits = try parseOptU32(obj, "bits"),
+                .group_size = try parseOptU32(obj, "group_size"),
+                .zero_point = try parseOptBool(obj, "zero_point"),
+                .version = try parseOptStr(a, obj, "version"),
+            };
+        },
+        .compressed_tensors => {
+            var ct: CompressedTensors = .{
+                .ignore = (try parseStringList(a, obj, "ignore")) orelse &.{},
+            };
+            if (obj.getPtr("config_groups")) |groups_val| {
+                if (groups_val.* != .null) {
+                    if (groups_val.* != .object) return Error.InvalidConfig;
+                    var groups: std.ArrayListUnmanaged(CompressedTensorsGroup) = .empty;
+                    var git = groups_val.object.iterator();
+                    while (git.next()) |gkv| {
+                        if (gkv.value_ptr.* != .object) return Error.InvalidConfig;
+                        const gobj = &gkv.value_ptr.object;
+                        const gname = a.dupe(u8, gkv.key_ptr.*) catch return Error.OutOfMemory;
+                        var group: CompressedTensorsGroup = .{ .name = gname };
+                        if (gobj.getPtr("weights")) |wv| {
+                            if (wv.* != .null) group.weights = try parseCompressedWeights(a, wv);
+                        }
+                        if (gobj.getPtr("input_activations")) |av| {
+                            if (av.* != .null) group.input_activations = try parseCompressedWeights(a, av);
+                        }
+                        group.targets = try parseStringList(a, gobj, "targets");
+                        groups.append(a, group) catch return Error.OutOfMemory;
+                    }
+                    ct.groups = groups.items;
+                }
+            }
+            cfg.compressed_tensors = ct;
+        },
+        .bitsandbytes => {
+            cfg.bitsandbytes = .{
+                .load_in_4bit = try parseOptBool(obj, "load_in_4bit"),
+                .load_in_8bit = try parseOptBool(obj, "load_in_8bit"),
+                .bnb_4bit_quant_type = try parseOptStr(a, obj, "bnb_4bit_quant_type"),
+                .bnb_4bit_use_double_quant = try parseOptBool(obj, "bnb_4bit_use_double_quant"),
+            };
+        },
+        .none, .mlx, .hint => unreachable,
     }
 }
 

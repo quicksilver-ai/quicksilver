@@ -3,6 +3,13 @@
 const std = @import("std");
 const common = @import("common.zig");
 
+pub const LAYOUT: common.CodecLayout = .{
+    .group_size = 128,
+    .scale_dtype = .f16,
+    .zero_point = .affine,
+    .transform = .none,
+};
+
 pub const AwqInt4G128Block = struct {
     packed_bytes: [64]u8,
     scale_f16: u16,

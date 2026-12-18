@@ -1,10 +1,63 @@
 //! Float, BF16, OCP FP8 (`E4M3FN`, `E5M2`), and OCP FP6 (`E3M2`) scalar and block-128 codecs.
 
 const std = @import("std");
+const registry = @import("../registry.zig");
+const safetensors_meta = @import("../containers/safetensors_meta.zig");
+const manifest = @import("../containers/manifest.zig");
 const common = @import("common.zig");
 
 pub const f32ToBf16 = common.f32ToBf16;
 pub const bf16ToF32 = common.bf16ToF32;
+
+pub const FP16_LAYOUT: common.CodecLayout = .{
+    .group_size = 1,
+    .scale_dtype = .none,
+    .zero_point = .none,
+    .transform = .none,
+    .is_dense_float = true,
+};
+pub const BF16_LAYOUT: common.CodecLayout = .{
+    .group_size = 1,
+    .scale_dtype = .none,
+    .zero_point = .none,
+    .transform = .none,
+    .is_dense_float = true,
+};
+pub const FP8_LAYOUT: common.CodecLayout = .{
+    .group_size = 128,
+    .scale_dtype = .f32,
+    .zero_point = .none,
+    .transform = .none,
+};
+
+/// Single-owner FP8 Safetensors `DTypeTag -> QuantFormat` mapping.
+pub fn fp8QuantFormatFromDType(tag: safetensors_meta.DTypeTag) ?registry.QuantFormat {
+    return switch (tag) {
+        .f8_e4m3 => .fp8_e4m3,
+        .f8_e5m2 => .fp8_e5m2,
+        else => null,
+    };
+}
+
+/// Single-owner FP8 `QuantFormat -> DTypeTag` mapping.
+pub fn fp8DTypeForQuantFormat(qf: registry.QuantFormat) ?safetensors_meta.DTypeTag {
+    return switch (qf) {
+        .fp8_e4m3 => .f8_e4m3,
+        .fp8_e5m2 => .f8_e5m2,
+        else => null,
+    };
+}
+
+/// Single-owner FP8 scale companion `DTypeTag -> ScaleDType` mapping (artifact header dtype).
+pub fn fp8ScaleDTypeFromTag(tag: safetensors_meta.DTypeTag) ?manifest.ScaleDType {
+    return switch (tag) {
+        .float32 => .f32,
+        .bfloat16 => .bf16,
+        .float16 => .f16,
+        .uint8 => .e8m0,
+        else => null,
+    };
+}
 
 pub const FloatDType = enum {
     float32,

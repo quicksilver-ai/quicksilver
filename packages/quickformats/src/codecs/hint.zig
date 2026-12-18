@@ -4,6 +4,13 @@ const std = @import("std");
 const common = @import("common.zig");
 const hadamard = @import("../transforms/hadamard.zig");
 
+pub const HINT_LAYOUT: common.CodecLayout = .{
+    .group_size = 256,
+    .scale_dtype = .f32,
+    .zero_point = .symmetric,
+    .transform = .fwht_256,
+};
+
 pub const Hint8Block = struct {
     q: [256]i8,
     scale: f32,
