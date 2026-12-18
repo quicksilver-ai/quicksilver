@@ -2277,7 +2277,9 @@ pub fn denseSdpaSplitKBf16(
     if (n_splits <= 1) {
         return denseSdpaBf16(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
     }
-    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16) {
+    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16 or
+        partial_m.dtype != .float32 or partial_l.dtype != .float32 or partial_o.dtype != .float32)
+    {
         return Error.InvalidDType;
     }
     if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4) return Error.InvalidShape;
@@ -2288,7 +2290,18 @@ pub fn denseSdpaSplitKBf16(
     const HKV: u32 = @intCast(k.shape[1]);
     const SK: u32 = @intCast(k.shape[2]);
     if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
-    if (!q.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
+    if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
+    if (v.shape[0] != k.shape[0] or v.shape[1] != k.shape[1] or v.shape[2] != k.shape[2] or v.shape[3] != k.shape[3]) {
+        return Error.InvalidShape;
+    }
+    if (out.shape[0] != q.shape[0] or out.shape[1] != q.shape[1] or out.shape[2] != q.shape[2] or out.shape[3] != q.shape[3]) {
+        return Error.InvalidShape;
+    }
+    if (!q.isRowContiguous() or !out.isRowContiguous() or
+        !partial_m.isRowContiguous() or !partial_l.isRowContiguous() or !partial_o.isRowContiguous())
+    {
+        return Error.InvalidShape;
+    }
     if (k.strides[3] != 1 or v.strides[3] != 1) return Error.InvalidShape;
     if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
     if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
@@ -2296,6 +2309,13 @@ pub fn denseSdpaSplitKBf16(
         return Error.InvalidShape;
     }
     if (B == 0 or HQ == 0 or SQ == 0 or SK == 0) return;
+
+    const bh_sq = std.math.mul(usize, std.math.mul(usize, @as(usize, B), @as(usize, HQ)) catch return Error.InvalidShape, @as(usize, SQ)) catch return Error.InvalidShape;
+    const ml_need = std.math.mul(usize, bh_sq, @as(usize, n_splits)) catch return Error.InvalidShape;
+    const po_need = std.math.mul(usize, ml_need, @as(usize, D)) catch return Error.InvalidShape;
+    if (partial_m.elemCount() < ml_need or partial_l.elemCount() < ml_need or partial_o.elemCount() < po_need) {
+        return Error.InvalidShape;
+    }
 
     const params: QsSdpaParams = .{
         .B = B,
