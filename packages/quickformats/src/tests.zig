@@ -2253,6 +2253,25 @@ test "quickformats.codecs: decoded block zero-point behaviour matches codec-expo
                 // and odd sign symmetry under negation.
                 try std.testing.expect(has_fp_dynamic_range);
                 try std.testing.expect(max_sign_asym < 1e-4);
+
+                // For block-128 FP8 interleaved codecs, verify scale_dtype behaviorally:
+                // blockBytes - blockSize must equal the declared scale byte width, and a
+                // tiny block value (1e-5 => scale 1e-5/448 = 2.23e-8, below F16 min subnormal)
+                // only survives round-trip when the codec stores an F32 scale.
+                if (fmt == .fp8_e4m3 or fmt == .fp8_e5m2) {
+                    const scale_bytes: usize = switch (spec.scale_dtype) {
+                        .f32 => 4,
+                        .bf16, .f16 => 2,
+                        .e8m0, .fp8_e4m3, .u8_lut_sel, .u4_lut_sel => 1,
+                        .none => 0,
+                    };
+                    try std.testing.expectEqual(bb - bs, scale_bytes);
+                    @memset(src, 1e-5);
+                    _ = try qf.codecs.row_codec.quantizeRow(fmt, src, buf);
+                    try qf.codecs.row_codec.dequantizeRow(fmt, buf, out);
+                    const sub_f16_ok = @abs(out[0] - 1e-5) / 1e-5 < 0.05;
+                    try std.testing.expectEqual(spec.scale_dtype == .f32, sub_f16_ok);
+                }
             },
             .symmetric => {
                 // Symmetric codecs have neither floating-point dynamic range nor a per-block affine offset.
@@ -2492,6 +2511,113 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
             defer res.deinit();
             try std.testing.expect(!res.isOk());
             try std.testing.expect(hasDiag(res.diagnostics, "w.weight", c.field));
+        }
+    }
+}
+
+test "quickformats.detect: FP8 E5M2 path, U8/F16 scale companions, and invalid scale_fmt refusal" {
+    const a = std.testing.allocator;
+
+    // 1. F8_E5M2 tensor resolved through resolveFp8Tensor (kills dropping e5m2 in fp8QuantFormatFromDType).
+    {
+        var cfg = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32]}}",
+        );
+        defer cfg.deinit();
+        const st_e5m2 =
+            \\{
+            \\  "proj_e5m2.weight":           {"dtype": "F8_E5M2", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj_e5m2.weight_scale_inv": {"dtype": "F32",     "shape": [2, 4],    "data_offsets": [8192, 8224]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st_e5m2, 8224);
+        defer hdr.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(res.isOk());
+        const wd = res.findWeight("proj_e5m2.weight") orelse return error.MissingWeight;
+        try std.testing.expect(wd.encoding.format.eql(.{ .quant = .fp8_e5m2 }));
+        try std.testing.expectEqual(qf.manifest.ScaleDType.f32, wd.encoding.scale_dtype);
+        try std.testing.expectEqual(qf.ScaleLayout.block_2d, wd.encoding.scale_layout);
+    }
+
+    // 2. FP8 U8 (ue8m0) scale companion and F16 scale companion (kills fp8ScaleDTypeFromTag U8/F16 mutants).
+    {
+        var cfg_absent = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32]}}",
+        );
+        defer cfg_absent.deinit();
+        var cfg_ue8m0 = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32], \"scale_fmt\": \"ue8m0\"}}",
+        );
+        defer cfg_ue8m0.deinit();
+        var cfg_f16 = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32], \"scale_fmt\": \"f16\"}}",
+        );
+        defer cfg_f16.deinit();
+
+        const st_u8 =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "U8",      "shape": [2, 4],    "data_offsets": [8192, 8200]}
+            \\}
+        ;
+        var h_u8 = try qf.parseHeaderJson(a, st_u8, 8200);
+        defer h_u8.deinit();
+        for ([_]*const qf.config_json.Config{ &cfg_absent, &cfg_ue8m0 }) |cfg| {
+            var res = try qf.detectSafetensorsSingle(a, &h_u8, cfg, null);
+            defer res.deinit();
+            try std.testing.expect(res.isOk());
+            const wd = res.findWeight("proj.weight") orelse return error.MissingWeight;
+            try std.testing.expectEqual(qf.manifest.ScaleDType.e8m0, wd.encoding.scale_dtype);
+        }
+
+        const st_f16 =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "F16",     "shape": [2, 4],    "data_offsets": [8192, 8208]}
+            \\}
+        ;
+        var h_f16 = try qf.parseHeaderJson(a, st_f16, 8208);
+        defer h_f16.deinit();
+        for ([_]*const qf.config_json.Config{ &cfg_absent, &cfg_f16 }) |cfg| {
+            var res = try qf.detectSafetensorsSingle(a, &h_f16, cfg, null);
+            defer res.deinit();
+            try std.testing.expect(res.isOk());
+            const wd = res.findWeight("proj.weight") orelse return error.MissingWeight;
+            try std.testing.expectEqual(qf.manifest.ScaleDType.f16, wd.encoding.scale_dtype);
+        }
+    }
+
+    // 3. scale_fmt values that parse as ScaleDType but are invalid for FP8 ("u8_lut_sel", "none")
+    //    must be refused by isValidFp8ScaleDType (field = "scale_fmt"), even with a U8 companion.
+    {
+        const st_u8 =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "U8",      "shape": [2, 4],    "data_offsets": [8192, 8200]}
+            \\}
+        ;
+        var h_u8 = try qf.parseHeaderJson(a, st_u8, 8200);
+        defer h_u8.deinit();
+
+        for ([_][]const u8{ "u8_lut_sel", "none" }) |bad_sfmt| {
+            const cfg_json = try std.fmt.allocPrint(
+                a,
+                "{{\"quantization_config\": {{\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32], \"scale_fmt\": \"{s}\"}}}}",
+                .{bad_sfmt},
+            );
+            defer a.free(cfg_json);
+            var cfg = try qf.config_json.Config.parse(a, cfg_json);
+            defer cfg.deinit();
+            var res = try qf.detectSafetensorsSingle(a, &h_u8, &cfg, null);
+            defer res.deinit();
+            try std.testing.expect(!res.isOk());
+            try std.testing.expect(hasDiag(res.diagnostics, "proj.weight", "scale_fmt"));
         }
     }
 }
