@@ -53,6 +53,8 @@ package:
   name: demo
   version: 0.1.0
   license: MIT
+scripts:
+  hello: echo RAN-HELLO
 libs:
   fixture:
     source: path
@@ -97,10 +99,22 @@ if grep -q OUTSIDE-MARKER log; then
     echo "symlinked kind folder leaked outside text" >&2
     exit 1
 fi
+reject "$qpk" run hello
+grep -q PathEscape log
+if grep -q RAN-HELLO log || grep -q OUTSIDE-MARKER log; then
+    echo "qpk run executed or leaked on symlinked kind folder" >&2
+    exit 1
+fi
 rm .quickpack/libs
 mkdir -p .quickpack/libs
 ln -s "$work/outside/libs/fixture" .quickpack/libs/fixture
 fail_escape_reader "FAIL fixture: package folder is a symlink or wrong type" "package folder for 'fixture' is not accessible (symlink or wrong type)" "package folder for 'fixture' is a symlink or wrong type"
+reject "$qpk" run hello
+grep -q PathEscape log
+if grep -q RAN-HELLO log || grep -q OUTSIDE-MARKER log; then
+    echo "qpk run executed or leaked on symlinked package folder" >&2
+    exit 1
+fi
 reject "$qpk" patch edit fixture data
 grep -q InvalidPath log
 reject_code 2 "$qpk" scan .quickpack
@@ -119,12 +133,12 @@ cp -Rp "$work/saved-fixture" .quickpack/libs/fixture
 cp -Rp .quickpack "$work/outside/quickpack"
 rm -rf .quickpack
 ln -s "$work/outside/quickpack" .quickpack
-for cmd in "verify" "licenses" "notices" "path fixture" "scan .quickpack"; do
+for cmd in "verify" "licenses" "notices" "path fixture" "scan .quickpack" "run hello"; do
     # shellcheck disable=SC2086
     reject "$qpk" $cmd
     grep -q PathEscape log
-    if grep -q OUTSIDE-MARKER log; then
-        echo "reader $cmd leaked outside text" >&2
+    if grep -q OUTSIDE-MARKER log || grep -q RAN-HELLO log; then
+        echo "reader $cmd leaked outside text or ran script" >&2
         exit 1
     fi
 done
@@ -142,10 +156,14 @@ fi
 rm .quickpack
 cp -Rp "$work/outside/quickpack" .quickpack
 "$qpk" verify --endpoint cpu --device dev-a
+"$qpk" run hello >log 2>&1
+grep -Fq "RAN-HELLO" log
 
 # Missing package folder table: verify, publish, patch edit, path, licenses,
 # notices, licenses --write-notices, scan, install --frozen/--offline.
 rm -rf .quickpack/libs/fixture
+"$qpk" run hello >log 2>&1
+grep -Fq "RAN-HELLO" log
 reject "$qpk" verify --endpoint cpu --device dev-a
 grep -Fq "qpk verify: FAIL fixture: package folder is not installed" log
 reject "$qpk" publish --dry-run .

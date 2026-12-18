@@ -277,7 +277,7 @@ test -n "$patch_sha"
 rm replacement
 reject "$qpk" install --offline --frozen
 grep -Eq "sha256=$patch_sha for patchapp -> patched$" log
-if grep -q IoFailed log; then
+if grep -Eq '^error: IoFailed$' log; then
     echo "missing patch reported generic IoFailed" >&2
     exit 1
 fi

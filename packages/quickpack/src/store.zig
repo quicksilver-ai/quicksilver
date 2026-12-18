@@ -378,31 +378,21 @@ pub const Store = struct {
         const proj_named: []const u8 = if (trimmed_proj.len == 0) "." else trimmed_proj;
         const pz = a.dupeSentinel(u8, proj_named, 0) catch return error.IoFailed;
         defer a.free(pz);
-        var cur = std.posix.openatZ(std.posix.AT.FDCWD, pz.ptr, ROOT_FLAGS, 0) catch |err| return mapErr(err);
+        const proj_fd = std.posix.openatZ(std.posix.AT.FDCWD, pz.ptr, ROOT_FLAGS, 0) catch |err| return mapErr(err);
+        defer _ = std.c.close(proj_fd);
         const stage_tail: ?[]u8 = switch (which) {
             .live => null,
             .stage => |slot| blk: {
-                if (!manifest.isSafeName(slot)) {
-                    _ = std.c.close(cur);
-                    return error.PathEscape;
-                }
-                break :blk std.fmt.allocPrint(a, ".qpk-history/{s}/store", .{slot}) catch {
-                    _ = std.c.close(cur);
-                    return error.IoFailed;
-                };
+                if (!manifest.isSafeName(slot)) return error.PathEscape;
+                break :blk std.fmt.allocPrint(a, ".qpk-history/{s}/store", .{slot}) catch return error.IoFailed;
             },
         };
         defer if (stage_tail) |t| a.free(t);
         const tail_s: []const u8 = if (stage_tail) |t| t else manifest.STORE_DIR;
-        cur = openBeneath(a, cur, tail_s) catch |err| {
-            _ = std.c.close(cur);
-            return err;
-        };
-        const root_path = projectPath(a, project, tail_s) catch {
-            _ = std.c.close(cur);
-            return error.IoFailed;
-        };
-        return .{ .allocator = a, .fd = cur, .root_path = root_path };
+        const fd = try openBeneath(a, proj_fd, tail_s);
+        errdefer _ = std.c.close(fd);
+        const root_path = projectPath(a, project, tail_s) catch return error.IoFailed;
+        return .{ .allocator = a, .fd = fd, .root_path = root_path };
     }
 
     /// Opens the live store if it exists; null when it is not installed.
@@ -419,10 +409,9 @@ pub const Store = struct {
     pub fn openRoot(a: Allocator, root_path: []const u8) OpenError!Store {
         const trimmed = std.mem.trimEnd(u8, root_path, "/");
         if (trimmed.len == 0) return error.IoFailed;
-        const p = if (trimmed.len == 0) "/" else trimmed;
-        const slash = std.mem.lastIndexOfScalar(u8, p, '/');
-        const parent: []const u8 = if (slash) |idx| (if (idx == 0) "/" else p[0..idx]) else ".";
-        const base: []const u8 = if (slash) |idx| p[idx + 1 ..] else p;
+        const slash = std.mem.lastIndexOfScalar(u8, trimmed, '/');
+        const parent: []const u8 = if (slash) |idx| (if (idx == 0) "/" else trimmed[0..idx]) else ".";
+        const base: []const u8 = if (slash) |idx| trimmed[idx + 1 ..] else trimmed;
         if (base.len == 0) return error.IoFailed;
         const pz = a.dupeSentinel(u8, parent, 0) catch return error.IoFailed;
         defer a.free(pz);
@@ -430,7 +419,7 @@ pub const Store = struct {
         defer _ = std.c.close(pfd);
         const fd = try openBeneath(a, pfd, base);
         errdefer _ = std.c.close(fd);
-        const owned = a.dupe(u8, p) catch return error.IoFailed;
+        const owned = a.dupe(u8, trimmed) catch return error.IoFailed;
         return .{ .allocator = a, .fd = fd, .root_path = owned };
     }
 

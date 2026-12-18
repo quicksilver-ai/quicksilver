@@ -158,7 +158,7 @@ pub fn runScriptWithOverrides(
         }
     }
 
-    var dep_store_opt = store.Store.openOptional(allocator, ".", .live) catch null;
+    var dep_store_opt = try store.Store.openOptional(allocator, ".", .live);
     defer if (dep_store_opt) |*s| s.close();
     for (m.deps.items) |*d| {
         // Dependencies excluded by the active endpoint are not installed for it,
@@ -180,7 +180,10 @@ pub fn runScriptWithOverrides(
                 var pkg = pkg_val;
                 defer pkg.close();
                 ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, &pkg, active_endpoint) catch null;
-            } else |_| {}
+            } else |err| switch (err) {
+                error.NotInstalled => {},
+                else => return err,
+            }
         }
         if (ep_opt) |ep_val| {
             var ep = ep_val;

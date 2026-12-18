@@ -2,6 +2,7 @@
 //! store walk, missing-folder policy and handle-based readers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const license = @import("license.zig");
@@ -215,4 +216,42 @@ test "store: missing package folder policy" {
         .sha256 = try a.dupe(u8, "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
     });
     try std.testing.expectError(error.PackageNotInstalled, lf.generateNotices(a, io, &st, "app", "0.1.0"));
+}
+
+fn countOpenFds() !usize {
+    const dir_path: [*:0]const u8 = if (builtin.os.tag == .macos) "/dev/fd" else "/proc/self/fd";
+    const dirp = std.c.opendir(dir_path) orelse return error.OpenFdDirFailed;
+    defer _ = std.c.closedir(dirp);
+    var count: usize = 0;
+    while (std.c.readdir(dirp)) |ent| {
+        const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        count += 1;
+    }
+    return count;
+}
+
+test "store: Store.open closes intermediate project fd (no fd leak)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const proj = try std.fmt.allocPrint(a, "{s}/project", .{root});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "project/.quickpack/libs");
+    try tmp.dir.createDirPath(io, "project/.qpk-history/slot1/store/libs");
+
+    const before = try countOpenFds();
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        var live = try store.Store.open(a, proj, .live);
+        live.close();
+        var stage = try store.Store.open(a, proj, .{ .stage = "slot1" });
+        stage.close();
+        try std.testing.expectError(error.NotInstalled, store.Store.open(a, proj, .{ .stage = "missing" }));
+    }
+    const after = try countOpenFds();
+    try std.testing.expectEqual(before, after);
 }
