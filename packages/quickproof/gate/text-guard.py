@@ -13,7 +13,8 @@ pinned Lean library they import. MANIFEST is the theorem manifest. The guard fai
   resolves outside ROOT;
 - any entry under ROOT is a symlink (to a file or a directory) or not a regular file.
 
-Build output in .lake/build is skipped. Comments are not skipped: a refused word in a comment
+The contents of .lake/build (what Lake built from the sources read here) are not read; the entry
+itself is checked like any other, so it cannot be a symlink. Comments are not skipped: a refused word in a comment
 fails too. The guard reads text, so a refusal can only keep a theorem from `proved`, never grant
 it. It does not see an option set any other way, for example by code that runs at build time.
 """
@@ -88,7 +89,6 @@ def problems(root, manifest):
     # because the guard does not follow it and could miss what it points to.
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = pathlib.Path(dirpath)
-        dirnames[:] = sorted(d for d in dirnames if not is_build_output((here / d).relative_to(root)))
         for name in sorted(dirnames + filenames):
             path = here / name
             rel = path.relative_to(root)
@@ -98,7 +98,10 @@ def problems(root, manifest):
                 out += [f"{rel}: {p}" for p in file_problems(path, rel in theorem_sources)]
             elif name in filenames:
                 out.append(f"{rel}: is not a regular file")
-        dirnames[:] = [d for d in dirnames if not (here / d).is_symlink()]
+        # Descend into real directories only, and not into build output: the entry .lake/build
+        # itself is checked above, its contents (what Lake built from the sources read here) not.
+        dirnames[:] = sorted(d for d in dirnames
+                             if not (here / d).is_symlink() and not is_build_output((here / d).relative_to(root)))
     return out
 
 

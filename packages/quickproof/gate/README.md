@@ -94,12 +94,32 @@ it was declared.
 Compiled evaluation can be changed by code in the package: a `@[csimp]` lemma swaps one function
 for another when code is compiled, and `@[implemented_by]` and `@[extern]` replace a function's
 compiled body. The gate's own evaluation uses the same compiled code, so it would agree with a
-false answer. `run.sh` passes the list of every module of the generator's Lean package (every
-`.lean` source outside `.lake`), and `ProofGate.lean` checks every declaration in those modules,
-not only the ones the theorems use. The run fails, and no theorem is ok, when a declaration:
+false answer. `package-modules.sh` lists every module of the generator's Lean package, and
+`ProofGate.lean` checks every declaration in those modules, not only the ones the theorems use.
+Lake alone says what the package is: the list is every `.olean` in the library folders of
+`lake env`'s `LEAN_PATH` (the package's build output, and its dependencies' if it has any), without
+the toolchain's own library. No source file name is special, so a module named `lakefile` is in
+the list too. A module that is not built cannot be imported, so the list holds every module a
+theorem can use.
 
-- depends on `sorryAx`; or
-- has `@[csimp]`, `@[implemented_by]` or `@[extern]`. The allowlist for these attributes is empty.
+The run fails, and no theorem is ok, when:
+
+- a declaration has `@[csimp]`, global or scoped, `@[implemented_by]` or `@[extern]`. The allowlist
+  for these attributes is empty. The gate reads them from the environment's attribute tables: the
+  global csimp table, and the scoped csimp entries of every namespace.
+- a declaration depends on an axiom outside the allowed set (`sorryAx` included) that does not have
+  `native_decide`'s form. A local `@[csimp]` leaves no entry in the .olean, so the gate cannot see
+  the attribute. But a `@[csimp]` lemma can only be unsound through an axiom, and this rule refuses
+  that axiom.
+- a `native_decide` axiom that the package reaches evaluates to false, or cannot be evaluated. The
+  gate evaluates every axiom of `native_decide`'s form that the package reaches, not only the
+  theorems' own. It does this only when the rules above find nothing, so package code runs only
+  when nothing can change what it computes. Each axiom is evaluated once; a theorem's verdict reuses
+  the result.
+- a package module or theorem module has an `initialize` procedure. Compiling and running
+  `decide P` needs the environment extensions, and loading them runs the modules' `initialize`
+  procedures (`Lean/Compiler/InitAttr.lean:159-196`). So the gate first imports the modules without
+  extensions, which runs no package code, and refuses the run if any of them has one.
 
 A manifest that the program cannot read writes no file and fails the job. Examples are a wrong
 schema, a missing field, and a name listed twice.
@@ -129,8 +149,10 @@ from the decoded labels is refused. `proof-gate.json` writes the decoded labels.
 ## The text guard
 
 `text-guard.py` reads the generator's Lean package after regeneration. That is the regenerated
-sources and the pinned Lean library they import. It skips build output in `.lake/build`, but it
-does not skip comments. It fails the job in these cases:
+sources and the pinned Lean library they import. It does not read the contents of `.lake/build`:
+that is what Lake built from the sources the guard reads. It checks the `.lake/build` entry
+itself like every other entry, so it cannot be a symlink. It does not skip comments. It fails the
+job in these cases:
 
 | Rule | Where |
 |---|---|
@@ -203,10 +225,10 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 | `sorry`, `sorryAx`, an axiom added through the API, `debug.byAsSorry` | refused for the axiom |
 | a theorem added with `debug.skipKernelTC` | ok: this documents the limit, and the text guard refuses it |
 | `decide +kernel`, `decide +kernel` under `set_option maxRecDepth` and `maxHeartbeats`, `rfl`, a theorem that uses only the core axioms, `native_decide` on a claim | ok |
-| a theorem that reuses another theorem's `native_decide` result; a hand axiom with `bv_decide`'s name, or with the right name and another type | refused |
+| a theorem that reuses another theorem's `native_decide` result; a hand axiom with `bv_decide`'s name, or with the right name and another type, or with the right name and form but another theorem's (true) statement | refused |
 | a `native_decide` result with the right name and type for a false claim, declared with the `axiom` keyword or from meta code without it | refused: the gate's own evaluation gives false |
 | the same, declared from meta code for a true claim | ok: the evaluation decides, not the spelling |
-| a package with a sorry-proved `@[csimp]` lemma; a package declaration with `@[implemented_by]`; a package declaration with `sorry` and no theorem listed | the run fails |
+| a package with a sorry-proved `@[csimp]` lemma (also in a module named `lakefile`, listed by `package-modules.sh`); a sound scoped `@[csimp]` lemma; a local `@[csimp]` lemma proved by an axiom declared from meta code; a package declaration with `@[implemented_by]`; a package declaration with `sorry` and no theorem listed; a package module with `initialize` (which must not run); a package that holds a false `native_decide` result next to a true theorem | the run fails |
 | a manifest label that differs from the statement (H=8192 against H=256, another family); a statement not in claim form; a claim declared in a theorem module | refused |
 | `native_decide` on a false claim | fails to build |
 | an added axiom or `sorry` reached only through a lemma of an imported module, one or two steps away | refused for that axiom |
@@ -220,8 +242,9 @@ a clean copy of the fixtures that uses `maxRecDepth` and `maxHeartbeats`. It mus
 that add `debug.skipKernelTC`, `debug.byAsSorry`, `pp.all`, `native_decide` with
 `implemented_by`, `unsafe`, `extern`, `axiom`, `skipKernelTC` in a comment, or a lakefile `debug.`
 option. It must refuse `native_decide` outside a theorem module and pass it inside one. It must
-refuse a symlinked directory, a symlinked file, a theorem module reached through a symlink, and a
-theorem module with no source.
+refuse a symlinked directory, a symlinked file, a theorem module reached through a symlink (to a
+folder outside the tree, or to one inside it), a symlinked `.lake/build`, and a theorem module
+with no source. `package-modules.sh` on the built fixtures must list every fixture module.
 
 To run the tests locally, put Lean 4.32.2 on `PATH` and run `bash test-proofgate.sh`. To run the
 gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID` and
@@ -250,5 +273,6 @@ gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID`
   is as sound as the compiled code that evaluated it (David's ruling).
 - The gate evaluates each `native_decide` result with the same compiled code that produced it. The
   package check refuses the ways the package itself can change that code (`@[csimp]`,
-  `@[implemented_by]`, `@[extern]`, `sorry`). Deliberate tampering inside the pinned tree in other
-  ways stays under the trust anchor above.
+  `@[implemented_by]`, `@[extern]`, an unsound axiom, a false `native_decide` result) and refuses
+  package `initialize` code. Deliberate tampering inside the pinned tree in other ways stays under
+  the trust anchor above.

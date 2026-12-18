@@ -72,11 +72,10 @@ if [[ ! -f $manifest ]]; then
     printf '{"schema": "quickproof/proof-gate-manifest/v1", "theorems": []}\n' >"$manifest"
 fi
 python3 -I "$gate/text-guard.py" "$src/lean" "$manifest"
-# Every module of the generator's Lean package (every .lean source outside .lake, lakefiles
-# excepted): ProofGate.lean checks all of them, not only what the theorems use.
+# Every module Lake built for the generator's Lean package: ProofGate.lean checks all of them, not
+# only what the theorems use.
 package=$scratch/package-modules.txt
-(cd "$src/lean" && find . -path ./.lake -prune -o -type f -name '*.lean' ! -name 'lakefile.lean' -print) |
-    sed -e 's|^\./||' -e 's|\.lean$||' -e 's|/|.|g' | sort >"$package"
+bash "$gate/package-modules.sh" "$src/lean" >"$package"
 echo "proof gate: $(wc -l <"$package" | tr -d ' ') package modules"
 rc=0
 (cd "$src/lean" && lake env lean --run "$gate/ProofGate.lean" "$manifest" "$out" "$claim" "$package" \

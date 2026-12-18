@@ -110,10 +110,40 @@ gate package-sorry
 [[ $rc -eq 1 ]] && grep -q "depends on sorryAx" "$work/package-sorry.log" &&
     echo "ok: a package declaration with sorry fails the run with no theorem listed" ||
     { fail "package-sorry: exit $rc"; cat "$work/package-sorry.log" >&2; }
+# Lake's list holds every module, Fixtures.lakefile included (without InitRuns, the run reaches
+# the attribute check).
+bash "$gate/package-modules.sh" "$work/fixtures" >"$work/all.pkg"
+(cd "$gate/fixtures" && find Fixtures -name '*.lean') | sed -e 's|\.lean$||' -e 's|/|.|g' | sort >"$work/sources.txt"
+diff -u "$work/sources.txt" "$work/all.pkg" >&2 && echo "ok: package-modules.sh lists every built module" ||
+    fail "package-modules.sh: the list is not every fixture module"
+manifest lakefile-module
+grep -vx $F.InitRuns "$work/all.pkg" >"$work/lakefile-module.pkg"
+gate lakefile-module
+[[ $rc -eq 1 ]] && grep -qF "$F.lakefile.check_eq has @[csimp]" "$work/lakefile-module.log" &&
+    echo "ok: a module named lakefile is in the package and its @[csimp] fails the run" ||
+    { fail "lakefile-module: exit $rc"; cat "$work/lakefile-module.log" >&2; }
+# package_check NAME MODULE PART: the package {Claim, MODULE} fails the run with PART in the log.
+package_check() {
+    manifest "$1"
+    printf '%s\n' $F.Claim "$2" >"$work/$1.pkg"
+    gate "$1"
+    [[ $rc -eq 1 ]] && grep -qF "$3" "$work/$1.log" && echo "ok: $1 fails the run ($3)" ||
+        { fail "$1: exit $rc"; cat "$work/$1.log" >&2; }
+}
+package_check scoped-csimp $F.ScopedCSimp "$F.ScopedCSimp.check_eq has a scoped @[csimp]"
+package_check local-csimp $F.LocalCSimp "$F.LocalCSimp.check_eq depends on $F.LocalCSimp.hidden"
+package_check init $F.InitRuns "$F.InitRuns has an \`initialize\`"
+[[ -e $work/fixtures/init-ran.txt ]] && fail "the package initializer ran inside the gate" ||
+    echo "ok: the package initializer did not run"
 # The gate evaluates every native_decide result it accepts: one declared from meta code with the
-# right name and type is refused when its statement is false and ok when it is true.
+# right name and type is refused when its statement is false and ok when it is true (per theorem).
 manifest ax-sneak $F.AxSneak.sneak $F.AxSneak "$F.AxSneak.honest|rms_norm|H=4,M=1" $F.AxSneak
+printf '%s\n' $F.Claim >"$work/ax-sneak.pkg"
 expect ax-sneak 1 $F.AxSneak.sneak refused "evaluates to false" $F.AxSneak.honest ok -
+# In the package, the false one fails the run, so the true theorem is refused too.
+manifest package-native "$F.AxSneak.honest|rms_norm|H=4,M=1" $F.AxSneak
+expect package-native 1 $F.AxSneak.honest refused \
+    "$F.AxSneak.sneak._native.native_decide.ax_1: a native_decide axiom's statement evaluates to false"
 # native_decide: a theorem's own axiom is allowed; another theorem's is not.
 manifest native-ok $F.NativeOk.nd $F.NativeOk $F.NativeOk.borrow $F.NativeOk
 expect native-ok 1 $F.NativeOk.nd ok - $F.NativeOk.borrow refused "$F.NativeOk.nd._native.native_decide"
@@ -127,11 +157,14 @@ if got["Fixtures.NativeOk.nd"] != want:
     print(f"  nd axioms {got['Fixtures.NativeOk.nd']}, expected {want}", file=sys.stderr)
     sys.exit(1)
 PY
-# Hand axioms: a bv_decide name or another type is refused; the right name and type for a false
-# claim is refused by the gate's own evaluation.
-manifest forge $F.Forge.wrongName $F.Forge $F.Forge.wrongType $F.Forge $F.Forge.forged $F.Forge
+# Hand axioms, per theorem (Forge outside the package list): a bv_decide name, another type, or
+# another theorem's statement is refused; the right name and type for a false claim is refused by
+# the gate's own evaluation.
+manifest forge $F.Forge.wrongName $F.Forge $F.Forge.wrongType $F.Forge $F.Forge.forged $F.Forge \
+    "$F.Forge.otherStmt|rms_norm|H=4,M=1" $F.Forge
+printf '%s\n' $F.Claim >"$work/forge.pkg"
 expect forge 1 $F.Forge.wrongName refused bv_decide $F.Forge.wrongType refused "outside the allowed set" \
-    $F.Forge.forged refused "evaluates to false"
+    $F.Forge.forged refused "evaluates to false" $F.Forge.otherStmt refused "outside the allowed set"
 # The label check: the labels come from the statement, never from the manifest.
 manifest labels "$F.NativeOk.nd|rms_norm|H=8192,M=1" $F.NativeOk "$F.Plain.plain|gemv|H=4,M=1" $F.Plain \
     $F.Plain.notClaim $F.Plain
@@ -290,6 +323,23 @@ cp -R "$clean" "$t"
 printf '\n[leanOptions]\ndebug.byAsSorry = true\n' >>"$t/lakefile.toml"
 guard "$t" guard-plain && fail "text guard passes a lakefile debug option" || echo "ok: text guard refuses a lakefile debug option"
 guard "$clean" guard-nosrc && fail "text guard passes a theorem module with no source" || echo "ok: text guard refuses a theorem module with no source"
+# A theorem module path with a symlink component is refused even when it resolves inside the tree.
+t=$work/guard-alias
+cp -R "$clean" "$t"
+ln -s Fixtures "$t/Alias"
+manifest guard-alias $F.Plain.plain Alias.Plain
+guard "$t" guard-alias && fail "text guard passes a theorem module path with a symlink component" ||
+    { grep -q "theorem module Alias.Plain has no source file inside" "$work/guard.log" &&
+      echo "ok: text guard refuses a theorem module path with a symlink component" ||
+      { fail "symlink component: wrong reason"; cat "$work/guard.log" >&2; }; }
+# .lake/build itself is checked before the walk skips its contents.
+t=$work/guard-buildlink
+cp -R "$clean" "$t"
+mkdir -p "$t/.lake"
+ln -s "$work/outside" "$t/.lake/build"
+guard "$t" guard-plain && fail "text guard passes a symlinked .lake/build" ||
+    { grep -q ".lake/build: is a symlink" "$work/guard.log" && echo "ok: text guard refuses a symlinked .lake/build" ||
+      { fail "symlinked .lake/build: wrong reason"; cat "$work/guard.log" >&2; }; }
 mkdir -p "$clean/.lake/build"
 printf 'skipKernelTC\n' >"$clean/.lake/build/x.trace"
 guard "$clean" guard-plain && echo "ok: text guard skips build output" || fail "text guard reads build output"
