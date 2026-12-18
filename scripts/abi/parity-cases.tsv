@@ -151,4 +151,6 @@ order.mean.bf16	mlx_mean	flag	-	bfloat16	2x17	23
 order.softmax_axis.bf16	mlx_softmax_axis	axis_keepdims	-	bfloat16	2x17	23
 order.dynamic_far.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	4097	bfloat16	1x1x5x64	11
 order.dynamic_long.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	13	bfloat16	1x4x33x64	11
+order.dynamic_1e5.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	100003	bfloat16	1x1x5x64	11
+order.dynamic_1e6.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	1000003	bfloat16	1x1x5x128	11
 order.block_masked_dot.bf16	mlx_transpose+mlx_block_masked_mm	block_masked_mm	1	bfloat16	1x64	7,11

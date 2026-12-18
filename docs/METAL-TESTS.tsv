@@ -47,7 +47,7 @@ mlx_array_new_data_managed	stock comparison, ABI smoke	-
 mlx_array_new_data_managed_payload	stock comparison, ABI smoke	-
 mlx_array_new_float	stock comparison	mlx_clip,mlx_broadcast_to,mlx_full,transpose.add,mlx_pad,mlx_random_uniform
 mlx_array_new_float32	stock comparison, ABI smoke	-
-mlx_array_new_int	stock comparison	mlx_random_randint,dynamic.f32,dynamic.bf16,order.dynamic_far.bf16,order.dynamic_long.bf16
+mlx_array_new_int	stock comparison	mlx_random_randint,dynamic.f32,dynamic.bf16,order.dynamic_far.bf16,order.dynamic_long.bf16,order.dynamic_1e5.bf16,order.dynamic_1e6.bf16
 mlx_array_set	stock comparison, ABI smoke	-
 mlx_array_set_bool	stock comparison, ABI smoke	-
 mlx_array_set_data	stock comparison, ABI smoke	-
@@ -122,7 +122,7 @@ mlx_fast_metal_kernel_free	stock comparison, Metal checks	custom.add
 mlx_fast_metal_kernel_new	stock comparison, Metal checks	custom.add
 mlx_fast_rms_norm	stock comparison	rms.f32,rms.bf16
 mlx_fast_rope	stock comparison	rope.f32,rope.bf16
-mlx_fast_rope_dynamic	stock comparison	dynamic.f32,dynamic.bf16,order.dynamic_far.bf16,order.dynamic_long.bf16
+mlx_fast_rope_dynamic	stock comparison	dynamic.f32,dynamic.bf16,order.dynamic_far.bf16,order.dynamic_long.bf16,order.dynamic_1e5.bf16,order.dynamic_1e6.bf16
 mlx_fast_scaled_dot_product_attention	stock comparison	attention.f32,attention.bf16
 mlx_floor	stock comparison	mlx_floor
 mlx_floor_divide	stock comparison	mlx_floor_divide
