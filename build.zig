@@ -1216,6 +1216,93 @@ pub fn build(b: *std.Build) void {
     const gpu_step = b.step("gpu-test", "Run live Apple Silicon Metal + NAX GPU verification tests");
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
 
+    // Qwen4 class-A kernel-group acceptance tests (26 rows: 21 Metal controls + 5 MLX-oracle-gated).
+    // Single pinned davidtai/llm-test-infra commit providing MLX-free microbench/core.zig (#18).
+    const qwen4_llm_test_infra_pin = "d2b52a2fb675a1cc707ad5584f52e7485fb70ede";
+    const qwen4_build_opts = b.addOptions();
+    qwen4_build_opts.addOption([]const u8, "pin_llm_test_infra", qwen4_llm_test_infra_pin);
+
+    // `qwen4-fus-parity`: correctness + PROVENANCE.tsv SHA-256 only (zero timing, zero MLX).
+    const qwen4_parity_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/qwen4/parity_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+        },
+    });
+    qwen4_parity_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
+    const qwen4_parity_tests = b.addTest(.{
+        .filters = filters,
+        .name = "qwen4-fus-parity",
+        .root_module = qwen4_parity_mod,
+    });
+    const run_qwen4_parity = b.addRunArtifact(qwen4_parity_tests);
+    run_qwen4_parity.has_side_effects = true;
+    const qwen4_parity_step = b.step("qwen4-fus-parity", "Run Qwen4 26-row bit-exact parity + PROVENANCE SHA-256 suite on Metal GPU (no timing)");
+    qwen4_parity_step.dependOn(&run_qwen4_parity.step);
+    b.step("qwen4-fus-parity-build", "Build the qwen4-fus-parity Metal GPU test binary").dependOn(&b.addInstallArtifact(qwen4_parity_tests, .{}).step);
+
+    // Headless PROVENANCE.tsv SHA-256 verification runs on every `zig build test` (zero GPU work).
+    const qwen4_prov_tests = b.addTest(.{
+        .filters = &.{"PROVENANCE.tsv"},
+        .name = "qwen4-fus-provenance",
+        .root_module = qwen4_parity_mod,
+    });
+    const run_qwen4_prov = b.addRunArtifact(qwen4_prov_tests);
+    test_step.dependOn(&run_qwen4_prov.step);
+
+    // `qwen4-fus-bench`: interleaved A B B A timing + PIPEINFO + bit-exact via pinned MLX-free
+    // `microbench/core.zig` (`-Dmicrobench=<path to llm-test-infra @ d2b52a2>`).
+    const microbench_dir = b.option([]const u8, "microbench", "Path to pinned llm-test-infra checkout providing microbench/core.zig");
+    const qwen4_bench_step = b.step("qwen4-fus-bench", "Run Qwen4 26-row interleaved A/B timing + PIPEINFO suite (requires -Dmicrobench)");
+    const qwen4_bench_build_step = b.step("qwen4-fus-bench-build", "Build the qwen4-fus-bench test binary (requires -Dmicrobench)");
+    if (microbench_dir) |mb_dir| {
+        // Fail closed unless the supplied llm-test-infra checkout is at the exact pinned commit.
+        const check_mb_pin = b.addSystemCommand(&.{ "git", "-C", mb_dir, "rev-parse", "HEAD" });
+        check_mb_pin.expectStdOutEqual(qwen4_llm_test_infra_pin ++ "\n");
+        check_mb_pin.has_side_effects = true;
+
+        const mb_core_mod = b.createModule(.{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ mb_dir, "microbench/core.zig" }) },
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        const qwen4_bench_mod = b.createModule(.{
+            .root_source_file = b.path("packages/groups/qwen4/bench_root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "microbench_core", .module = mb_core_mod },
+            },
+        });
+        qwen4_bench_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
+        if (target.result.os.tag == .macos) {
+            for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |fw| {
+                qwen4_bench_mod.linkFramework(fw, .{});
+            }
+            qwen4_bench_mod.linkSystemLibrary("objc", .{});
+        }
+        const qwen4_bench_tests = b.addTest(.{
+            .filters = filters,
+            .name = "qwen4-fus-bench",
+            .root_module = qwen4_bench_mod,
+        });
+        qwen4_bench_tests.step.dependOn(&check_mb_pin.step);
+        const run_qwen4_bench = b.addRunArtifact(qwen4_bench_tests);
+        run_qwen4_bench.has_side_effects = true;
+        qwen4_bench_step.dependOn(&run_qwen4_bench.step);
+        qwen4_bench_build_step.dependOn(&b.addInstallArtifact(qwen4_bench_tests, .{}).step);
+    } else {
+        const missing_mb = b.addFail("qwen4-fus-bench requires -Dmicrobench=<path to pinned llm-test-infra checkout>");
+        qwen4_bench_step.dependOn(&missing_mb.step);
+        qwen4_bench_build_step.dependOn(&missing_mb.step);
+    }
+
     const cuda_driver_test_mod = b.createModule(.{
         .root_source_file = b.path("src/cuda_driver_test.zig"),
         .target = target,
