@@ -169,6 +169,46 @@ else
   fail "T05 rollback" "rc=$rc5 out=$out5"
 fi
 
+R_MISMATCH="$TMP/verify-mismatch"
+make_monorepo "$R_MISMATCH"
+MIS_BIN="$TMP/mismatch-git-bin"
+MIS_FLAG="$TMP/mismatch-tagged"
+mkdir -p "$MIS_BIN"
+cat > "$MIS_BIN/git" <<SH
+#!/bin/sh
+prev=""
+is_tag_a=0
+is_verify_tag=0
+for a in "\$@"; do
+  if [ "\$prev" = "tag" ] && [ "\$a" = "-a" ]; then is_tag_a=1; fi
+  case "\$a" in
+    refs/tags/*^{commit}) is_verify_tag=1 ;;
+  esac
+  prev="\$a"
+done
+if [ "\$is_tag_a" -eq 1 ]; then
+  "$REAL_GIT" "\$@"
+  rc=\$?
+  if [ "\$rc" -eq 0 ]; then touch "$MIS_FLAG"; fi
+  exit "\$rc"
+fi
+if [ "\$is_verify_tag" -eq 1 ] && [ -e "$MIS_FLAG" ]; then
+  printf '0000000000000000000000000000000000000000\n'
+  exit 0
+fi
+exec "$REAL_GIT" "\$@"
+SH
+chmod 755 "$MIS_BIN/git"
+rc5b=0
+out5b="$(cd "$R_MISMATCH" && PATH="$MIS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc5b=$?
+if [ "$rc5b" -ne 0 ] && [ -e "$MIS_FLAG" ] \
+   && printf '%s\n' "$out5b" | grep -Fq "does not point at validated commit" \
+   && assert_zero_tags "T05b post-create verify mismatch rollback" "$R_MISMATCH"; then
+  pass "T05b --apply refuses post-create tag SHA mismatch and deletes the created tag"
+else
+  fail "T05b post-create verify mismatch" "rc=$rc5b flagged=$(test -e "$MIS_FLAG" && echo yes || echo no) out=$out5b"
+fi
+
 R_VAL="$TMP/validation"
 make_monorepo "$R_VAL"
 cat > "$R_VAL/packages/pkg-a/quickpack.yaml" <<'YAML'

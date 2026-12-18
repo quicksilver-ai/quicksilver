@@ -1925,12 +1925,6 @@ fn validatePublishPackage(
         return error.InvalidLicensePolicy;
     }
 
-    const notices_md = if (pst) |*s|
-        try lf.generateNotices(allocator, io, s, m.name, target_ver)
-    else
-        try lf.generateNoticesEmpty(allocator, io, m.name, target_ver);
-    allocator.free(notices_md);
-
     const is_scoped = is_subdir or is_monorepo_root;
     const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, target_ver, is_scoped);
     errdefer allocator.free(git_tag);
