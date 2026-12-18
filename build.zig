@@ -11,14 +11,20 @@
 
 const std = @import("std");
 
-pub const precompiled_metal_shaders = [_][]const u8{
-    "src/metal/qs_ops.metal",
-    "src/metal/qs_elem_ops.metal",
-    "src/metal/qs_llm.metal",
-    "src/metal/qs_nax_ops.metal",
-    "src/metal/qs_mlx_nax_qmm.metal",
-    "src/metal/qs_mlx_nax_sdpa.metal",
-    "src/metal/qs_mlx_nax_gemm_thin.metal",
+pub const PrecompiledMetalShader = struct {
+    path: []const u8,
+    modes: []const u8,
+    std: []const u8,
+};
+
+pub const precompiled_metal_shaders = [_]PrecompiledMetalShader{
+    .{ .path = "src/metal/qs_ops.metal", .modes = "precise", .std = "metal3.2" },
+    .{ .path = "src/metal/qs_elem_ops.metal", .modes = "precise", .std = "metal3.2" },
+    .{ .path = "src/metal/qs_llm.metal", .modes = "precise", .std = "metal3.2" },
+    .{ .path = "src/metal/qs_nax_ops.metal", .modes = "precise", .std = "metal4" },
+    .{ .path = "src/metal/qs_mlx_nax_qmm.metal", .modes = "precise", .std = "metal4" },
+    .{ .path = "src/metal/qs_mlx_nax_sdpa.metal", .modes = "precise", .std = "metal4" },
+    .{ .path = "src/metal/qs_mlx_nax_gemm_thin.metal", .modes = "precise", .std = "metal4" },
 };
 
 pub fn attachPrecompiledMetallibs(
@@ -34,8 +40,11 @@ pub fn attachPrecompiledMetallibs(
         cmd.setName("precompile-metallibs");
         cmd.addFileArg(qs_root.path(b, "scripts/precompile_metallibs.sh"));
         const out_dir = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
-        for (precompiled_metal_shaders) |rel_path| {
-            cmd.addFileArg(qs_root.path(b, rel_path));
+        for (precompiled_metal_shaders) |shader| {
+            cmd.addArg("--shader");
+            cmd.addFileArg2(qs_root.path(b, shader.path), .{
+                .suffix = b.fmt(":{s}:{s}", .{ shader.modes, shader.std }),
+            });
         }
         const precompiled_mod = b.createModule(.{
             .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),

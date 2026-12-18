@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
-    echo "usage: $0 <out_dir> [--depfile <path>] [--shader <metal_file>:<mode>[,<mode>] ... | <metal_file> ...]" >&2
+    echo "usage: $0 <out_dir> [--depfile <path>] --shader <metal_file>:<mode>[,<mode>]:<std> [...]" >&2
     exit 1
 fi
 
@@ -94,165 +94,6 @@ display_shader_path() {
     printf '%s' "$p"
 }
 
-strip_metal_comments() {
-    LC_ALL=C awk -v sq="'" '
-        BEGIN { in_block = 0 }
-        {
-            line = $0
-            out = ""
-            n = length(line)
-            i = 1
-            in_str = 0
-            in_num = 0
-            quote = ""
-            prev = ""
-            while (i <= n) {
-                c = substr(line, i, 1)
-                if (in_block) {
-                    if (c == "*" && substr(line, i + 1, 1) == "/") {
-                        in_block = 0
-                        i += 2
-                    } else {
-                        i++
-                    }
-                } else if (in_str) {
-                    out = out c
-                    if (c == "\\" && i + 1 <= n) {
-                        out = out substr(line, i + 1, 1)
-                        i += 2
-                    } else {
-                        if (c == quote) in_str = 0
-                        i++
-                    }
-                } else if (c == sq && in_num && substr(line, i + 1, 1) ~ /[0-9A-Fa-f]/) {
-                    # C++14 digit separator inside a numeric literal (never a prefixed char literal like u8'\''/*'\'')
-                    out = out c
-                    prev = c
-                    i++
-                } else if (c == "\"" || c == sq) {
-                    in_str = 1
-                    in_num = 0
-                    quote = c
-                    out = out c
-                    prev = c
-                    i++
-                } else if (c == "/" && substr(line, i + 1, 1) == "/") {
-                    break
-                } else if (c == "/" && substr(line, i + 1, 1) == "*") {
-                    in_block = 1
-                    in_num = 0
-                    out = out " "
-                    prev = " "
-                    i += 2
-                } else {
-                    if (in_num) {
-                        if (c !~ /[0-9A-Fa-fXxBb.]/) in_num = 0
-                    } else if (c ~ /[0-9]/ && prev !~ /[A-Za-z0-9_]/) {
-                        in_num = 1
-                    }
-                    out = out c
-                    prev = c
-                    i++
-                }
-            }
-            print out
-        }
-    ' "$1"
-}
-
-parse_metal_includes() {
-    strip_metal_comments "$1" | LC_ALL=C awk '
-        {
-            line = $0
-            if (match(line, /^[[:space:]]*#[[:space:]]*include[[:space:]]*/)) {
-                rest = substr(line, RLENGTH + 1)
-                if (substr(rest, 1, 1) == "<" && match(rest, /^<[^>]*>/)) {
-                    printf "ANGLE\t%s\n", substr(rest, 2, RLENGTH - 2)
-                } else if (substr(rest, 1, 1) == "\"" && match(rest, /^"[^"]*"/)) {
-                    printf "QUOTE\t%s\n", substr(rest, 2, RLENGTH - 2)
-                } else {
-                    printf "BAD\t%s\n", rest
-                }
-            }
-        }
-    '
-}
-
-INC_PATHS=()
-INC_MISSING=""
-INC_BAD=""
-
-# The compiler gets `-I dirname(src)`, so Clang resolves angle includes and
-# nested quoted includes against that root as well as against the file's dir.
-collect_local_includes() {
-    local file="$1" root_dir="$2" dir kind inc cand resolved i seen
-    dir="$(dirname "$file")"
-    while IFS="$(printf '\t')" read -r kind inc; do
-        if [ "$kind" = "BAD" ]; then
-            INC_BAD="${file}: #include ${inc}"
-            continue
-        fi
-        [ -n "$inc" ] || continue
-        cand=""
-        if [ "$kind" = "QUOTE" ]; then
-            if [ -f "${dir}/${inc}" ]; then
-                cand="${dir}/${inc}"
-            elif [ -f "${root_dir}/${inc}" ]; then
-                cand="${root_dir}/${inc}"
-            else
-                INC_MISSING="${dir}/${inc}"
-                continue
-            fi
-        elif [ "$kind" = "ANGLE" ]; then
-            if [ -f "${root_dir}/${inc}" ] && [ ! -d "${root_dir}/${inc}" ]; then
-                cand="${root_dir}/${inc}"
-            else
-                continue
-            fi
-        else
-            continue
-        fi
-        resolved="$(canonical_path "$cand")"
-        seen=0
-        if [ "${#INC_PATHS[@]}" -gt 0 ]; then
-            for i in "${INC_PATHS[@]}"; do
-                if [ "$i" = "$resolved" ]; then
-                    seen=1
-                    break
-                fi
-            done
-        fi
-        if [ "$seen" -eq 0 ]; then
-            INC_PATHS+=("$resolved")
-            collect_local_includes "$resolved" "$root_dir"
-        fi
-    done <<EOF
-$(parse_metal_includes "$file")
-EOF
-}
-
-detect_requires_metal4() {
-    local file kind name
-    local files=("$1")
-    if [ "${#INC_PATHS[@]}" -gt 0 ]; then
-        files+=("${INC_PATHS[@]}")
-    fi
-    for file in "${files[@]}"; do
-        while IFS="$(printf '\t')" read -r kind name; do
-            [ "$kind" = "ANGLE" ] || continue
-            case "$name" in
-                metal_tensor|MetalPerformancePrimitives/*)
-                    printf '1'
-                    return 0
-                    ;;
-            esac
-        done <<EOF
-$(parse_metal_includes "$file")
-EOF
-    done
-    printf '0'
-}
-
 compute_sha256_hex() {
     if command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | awk '{print $1}'
@@ -292,12 +133,18 @@ valid_modes() {
     esac
 }
 
+valid_std() {
+    case "$1" in
+        metal3.2|metal4) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 S_PATHS=()
 S_DISPLAY=()
 S_NAMES=()
 S_SHA=()
 S_CANON=()
-S_INCLUDES=()
 S_REQUIRES4=()
 S_MODE_LISTS=()
 
@@ -309,6 +156,7 @@ JOB_MODE_INTS=()
 JOB_STD_FLAGS=()
 JOB_LANG_VERS=()
 JOB_FLAGS=()
+JOB_INCLUDES=()
 JOB_STATE=()
 JOB_REASON=()
 JOB_ARTIFACT_SHA=()
@@ -334,14 +182,14 @@ compute_job_content_sha() {
         printf '%s\0' "${S_DISPLAY[$sidx]}"
         cat "$file"
         printf '\0'
-        if [ -n "${S_INCLUDES[$sidx]}" ]; then
+        if [ -n "${JOB_INCLUDES[$j]}" ]; then
             while IFS= read -r p; do
                 [ -n "$p" ] || continue
                 printf '%s\0' "$(display_shader_path "$p")"
                 cat "$p"
                 printf '\0'
             done <<EOF
-${S_INCLUDES[$sidx]}
+${JOB_INCLUDES[$j]}
 EOF
         fi
     } | sha256_stdin_hex
@@ -398,7 +246,7 @@ write_depfile() {
     local src p k esc target_esc item_esc
     mkdir -p "$(dirname "$DEPFILE")"
     if ! target_esc="$(depfile_escape_target "$OUT_ZIG")"; then
-        rm -f "${DEPFILE}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
+        rm -f "${DEPFILE}.tmp" "$DEPFILE" "${OUT_ZIG}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
         exit 1
     fi
     esc=""
@@ -415,15 +263,15 @@ write_depfile() {
             [ "$already" -eq 1 ] && continue
             seen_deps+=("$src")
             if ! item_esc="$(depfile_escape_prereq "$src")"; then
-                rm -f "${DEPFILE}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
+                rm -f "${DEPFILE}.tmp" "$DEPFILE" "${OUT_ZIG}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
                 exit 1
             fi
             esc="${esc} ${item_esc}"
         done
     fi
     k=0
-    while [ "$k" -lt "${#S_INCLUDES[@]}" ]; do
-        if [ -n "${S_INCLUDES[$k]}" ]; then
+    while [ "$k" -lt "${#JOB_INCLUDES[@]}" ]; do
+        if [ -n "${JOB_INCLUDES[$k]}" ]; then
             while IFS= read -r p; do
                 [ -n "$p" ] || continue
                 already=0
@@ -435,12 +283,12 @@ write_depfile() {
                 [ "$already" -eq 1 ] && continue
                 seen_deps+=("$p")
                 if ! item_esc="$(depfile_escape_prereq "$p")"; then
-                    rm -f "${DEPFILE}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
+                    rm -f "${DEPFILE}.tmp" "$DEPFILE" "${OUT_ZIG}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
                     exit 1
                 fi
                 esc="${esc} ${item_esc}"
             done <<EOF
-${S_INCLUDES[$k]}
+${JOB_INCLUDES[$k]}
 EOF
         fi
         k=$((k + 1))
@@ -457,17 +305,30 @@ dep_path, src_path = sys.argv[1], sys.argv[2]
 src_real = os.path.realpath(src_path)
 text = open(dep_path, "r", encoding="utf-8", errors="surrogateescape").read()
 text = text.replace("\\\r\n", " ").replace("\\\n", " ")
-_, sep, rhs = text.partition(":")
-if not sep:
-    sys.exit(0)
 
+colon_idx = -1
+i = 0
+n = len(text)
+while i < n:
+    if text[i] == "\\" and i + 1 < n:
+        i += 2
+        continue
+    if text[i] == ":" and (i + 1 == n or text[i + 1] in (" ", "\t", "\r", "\n")):
+        colon_idx = i
+        break
+    i += 1
+if colon_idx < 0:
+    sys.stderr.write(f"[quicksilver] ERROR: malformed compiler depfile (missing target ':'): {dep_path}\n")
+    sys.exit(1)
+
+rhs = text[colon_idx + 1:]
 tokens = []
 buf = []
 i = 0
 n = len(rhs)
 while i < n:
     c = rhs[i]
-    if c == "\\" and i + 1 < n and rhs[i + 1] in (" ", "#", "\\", "\t"):
+    if c == "\\" and i + 1 < n and rhs[i + 1] in (" ", "#", "\\", "\t", ":"):
         buf.append(rhs[i + 1])
         i += 2
     elif c == "$" and i + 1 < n and rhs[i + 1] == "$":
@@ -488,11 +349,14 @@ skip_prefixes = ("/System/", "/usr/include/", "/Applications/Xcode", "/Library/D
 out = []
 seen = set()
 for tok in tokens:
-    if not tok or not os.path.isfile(tok):
+    if not tok:
         continue
     real = os.path.realpath(tok)
-    if real == src_real or ".xctoolchain/" in real or real.startswith(skip_prefixes):
+    if real == src_real or ".xctoolchain/" in real or ".sdk/" in real or real.startswith(skip_prefixes):
         continue
+    if not os.path.isfile(real):
+        sys.stderr.write(f"[quicksilver] ERROR: compiler depfile references missing prerequisite: {tok}\n")
+        sys.exit(1)
     if real not in seen:
         seen.add(real)
         out.append(real)
@@ -531,7 +395,7 @@ write_receipt() {
                 "$(json_escape "${S_SHA[$sidx]}")" "$(json_escape "${JOB_CONTENT_SHA[$i]}")" \
                 "${JOB_MODES[$i]}" "${JOB_STATE[$i]}" "$(json_escape "${JOB_FLAGS[$i]}")"
             inc_first=1
-            if [ -n "${S_INCLUDES[$sidx]}" ]; then
+            if [ -n "${JOB_INCLUDES[$i]}" ]; then
                 while IFS= read -r inc_path; do
                     [ -n "$inc_path" ] || continue
                     inc_sha="$(compute_sha256_hex "$inc_path")"
@@ -541,7 +405,7 @@ write_receipt() {
                     printf '{"path": "%s", "sha256": "%s"}' "$(json_escape "$(display_shader_path "$inc_path")")" "$inc_sha"
                     inc_first=0
                 done <<EOF
-${S_INCLUDES[$sidx]}
+${JOB_INCLUDES[$i]}
 EOF
             fi
             printf ']'
@@ -571,47 +435,53 @@ fi
 
 S_ARG_PATHS=()
 S_ARG_MODES=()
-if [ "$1" = "--shader" ]; then
-    while [ "$#" -gt 0 ]; do
-        if [ "$1" != "--shader" ]; then
-            echo "[quicksilver] ERROR: precompile arguments must be --shader <path>:<modes> groups; got: $1" >&2
+S_ARG_STDS=()
+while [ "$#" -gt 0 ]; do
+    if [ "$1" != "--shader" ]; then
+        echo "[quicksilver] ERROR: precompile arguments must be --shader <path>:<modes>:<std> groups; got: $1" >&2
+        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+        exit 1
+    fi
+    if [ "$#" -lt 2 ]; then
+        echo "[quicksilver] ERROR: --shader requires <path>:<modes>:<std>" >&2
+        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+        exit 1
+    fi
+    spec="$2"
+    case "$spec" in
+        *:*:*) ;;
+        *)
+            echo "[quicksilver] ERROR: --shader spec must be <path>:<modes>:<std> (missing :<modes>:<std>): $spec" >&2
             rm -f "$OUT_ZIG" "$OUT_RECEIPT"
             exit 1
-        fi
-        if [ "$#" -lt 2 ]; then
-            echo "[quicksilver] ERROR: --shader requires <path>:<modes>" >&2
-            rm -f "$OUT_ZIG" "$OUT_RECEIPT"
-            exit 1
-        fi
-        case "$2" in
-            *:*) ;;
-            *)
-                echo "[quicksilver] ERROR: --shader spec missing :<modes>: $2" >&2
-                rm -f "$OUT_ZIG" "$OUT_RECEIPT"
-                exit 1
-                ;;
-        esac
-        S_ARG_PATHS+=("${2%:*}")
-        S_ARG_MODES+=("${2##*:}")
-        shift 2
-    done
-else
-    for arg in "$@"; do
-        S_ARG_PATHS+=("$arg")
-        S_ARG_MODES+=("precise")
-    done
-fi
+            ;;
+    esac
+    std_spec="${spec##*:}"
+    rem="${spec%:*}"
+    modes_spec="${rem##*:}"
+    path_spec="${rem%:*}"
+    S_ARG_PATHS+=("$path_spec")
+    S_ARG_MODES+=("$modes_spec")
+    S_ARG_STDS+=("$std_spec")
+    shift 2
+done
 
 for idx in "${!S_ARG_PATHS[@]}"; do
     src="${S_ARG_PATHS[$idx]}"
     modes_csv="${S_ARG_MODES[$idx]}"
-    if [ ! -f "$src" ]; then
+    std_spec="${S_ARG_STDS[$idx]}"
+    if [ -z "$src" ] || [ ! -f "$src" ]; then
         echo "[quicksilver] ERROR: precompile input not found: $src" >&2
         rm -f "$OUT_ZIG" "$OUT_RECEIPT"
         exit 1
     fi
     if [ -z "$modes_csv" ]; then
         echo "[quicksilver] ERROR: empty mode list for shader: $src" >&2
+        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+        exit 1
+    fi
+    if ! valid_std "$std_spec"; then
+        echo "[quicksilver] ERROR: unknown shader standard '$std_spec' for $src (allowed: metal3.2, metal4)" >&2
         rm -f "$OUT_ZIG" "$OUT_RECEIPT"
         exit 1
     fi
@@ -642,36 +512,15 @@ for idx in "${!S_ARG_PATHS[@]}"; do
     set +f
     IFS="$old_ifs"
     base="$(basename "$src")"
-    INC_PATHS=()
-    INC_MISSING=""
-    INC_BAD=""
-    collect_local_includes "$src" "$(dirname "$src")"
-    if [ -n "$INC_BAD" ]; then
-        echo "[quicksilver] ERROR: unparsable #include (not <...> or \"...\"): $INC_BAD" >&2
-        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
-        exit 1
-    fi
-    if [ -n "$INC_MISSING" ]; then
-        echo "[quicksilver] ERROR: local include not found for $src: $INC_MISSING" >&2
-        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
-        exit 1
-    fi
-    requires4="$(detect_requires_metal4 "$src")"
-    includes_nl=""
-    if [ "${#INC_PATHS[@]}" -gt 0 ]; then
-        for inc_p in "${INC_PATHS[@]}"; do
-            includes_nl="${includes_nl}${inc_p}
-"
-        done
-        includes_nl="${includes_nl%
-}"
+    requires4=0
+    if [ "$std_spec" = "metal4" ]; then
+        requires4=1
     fi
     S_PATHS+=("$src")
     S_DISPLAY+=("$(display_shader_path "$src")")
     S_NAMES+=("$base")
     S_SHA+=("$(compute_sha256_hex "$src")")
     S_CANON+=("$(canonical_path "$src")")
-    S_INCLUDES+=("$includes_nl")
     S_REQUIRES4+=("$requires4")
     S_MODE_LISTS+=("$modes_norm")
 done
@@ -715,6 +564,7 @@ while [ "$si" -lt "$s_count" ]; do
         JOB_STD_FLAGS+=("")
         JOB_LANG_VERS+=("0")
         JOB_FLAGS+=("")
+        JOB_INCLUDES+=("")
         JOB_STATE+=("pending")
         JOB_REASON+=("")
         JOB_ARTIFACT_SHA+=("")
@@ -734,8 +584,6 @@ else
     fi
 fi
 
-write_depfile
-
 if [ "$TOOLCHAIN_STATE" = "ok" ]; then
     # Prevent inherited MACOSX_DEPLOYMENT_TARGET (e.g. 14.0/15.0) from blocking Metal 4.0 compilation.
     unset MACOSX_DEPLOYMENT_TARGET
@@ -743,7 +591,6 @@ if [ "$TOOLCHAIN_STATE" = "ok" ]; then
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qs_precompile.XXXXXX")"
     trap 'rm -rf "$TMP_DIR"' EXIT
 
-    # Probe 1: verify Metal 3.2 compilation + metallib linking actually work (Metal Toolchain installed).
     cat > "${TMP_DIR}/probe32.metal" <<'EOF'
 #include <metal_stdlib>
 using namespace metal;
@@ -771,11 +618,13 @@ if [ "$TOOLCHAIN_STATE" = "ok" ]; then
     if [ -z "$COMPILER_VERSION" ]; then
         echo "[quicksilver] ERROR: cannot determine metal compiler version (--version produced no output)" >&2
         rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+        [ -n "$DEPFILE" ] && rm -f "$DEPFILE"
         exit 1
     fi
 fi
 
 if [ "$TOOLCHAIN_STATE" = "absent" ]; then
+    write_depfile
     echo "INCOMPLETE: Metal toolchain unavailable — AOT metallib verification unverified (${TOOLCHAIN_REASON})" >&2
     j=0
     while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
@@ -800,13 +649,17 @@ if [ "$TOOLCHAIN_STATE" = "absent" ]; then
     exit 0
 fi
 
-# Probe 2: prefer -fmetal-math-mode=safe / -fmetal-math-mode=fast (exact match to MTLMathModeSafe/Fast),
-# falling back to -fmath-mode=safe / -fno-fast-math on older toolchains. Always pass -O2.
-HAS_METAL_MD=0
-if "$METAL_BIN" $METAL32_STD -MMD -MF "${TMP_DIR}/probe32.d" -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32_md.air" >/dev/null 2>&1 \
-   && [ -s "${TMP_DIR}/probe32.d" ]; then
-    HAS_METAL_MD=1
+if ! "$METAL_BIN" $METAL32_STD -MMD -MF "${TMP_DIR}/probe32.d" -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32_md.air" >"$PROBE32_LOG" 2>&1 \
+   || [ ! -s "${TMP_DIR}/probe32.d" ]; then
+    echo "[quicksilver] ERROR: metal compiler does not support -MMD -MF dependency output; failing closed." >&2
+    if [ -s "$PROBE32_LOG" ]; then
+        head -n 20 "$PROBE32_LOG" >&2 || true
+    fi
+    rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+    [ -n "$DEPFILE" ] && rm -f "$DEPFILE"
+    exit 1
 fi
+
 if "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=safe -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_safe.air" >/dev/null 2>&1 \
    && "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=fast -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_fast.air" >/dev/null 2>&1; then
     PRECISE_FLAG="-O2 -fmetal-math-mode=safe"
@@ -820,9 +673,6 @@ else
     FAST_FLAG="-O2 -ffast-math"
 fi
 
-# Probe 3: check Metal 4.1 / 4.0 + MPP (<metal_tensor> + MetalPerformancePrimitives.h) support.
-# Prefer the exact highest Metal 4.x version supported by the build host toolchain and tag each
-# Metal 4 .metallib with its MTLLanguageVersion so runtime never loads a mismatched MPP ABI.
 cat > "${TMP_DIR}/probe40.metal" <<'EOF'
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -868,6 +718,7 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
         JOB_STATE[$j]="unverified"
         JOB_REASON[$j]="$NO_METAL4_REASON"
         JOB_FLAGS[$j]=""
+        JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
     else
         if [ "${S_REQUIRES4[$sidx]}" -eq 1 ]; then
             JOB_STD_FLAGS[$j]="$METAL4_STD"
@@ -882,7 +733,6 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
             JOB_FLAGS[$j]="${JOB_STD_FLAGS[$j]} $PRECISE_FLAG"
         fi
     fi
-    JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
     j=$((j + 1))
 done
 
@@ -891,31 +741,21 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
     if [ "${JOB_STATE[$j]}" = "pending" ]; then
         sidx="${JOB_SHADER[$j]}"
         src="${S_PATHS[$sidx]}"
-        content_sha="${JOB_CONTENT_SHA[$j]}"
-        mode="${JOB_MODES[$j]}"
-        key="${content_sha}_${mode}"
         inc_dir="$(dirname "$src")"
-        air_path="${TMP_DIR}/${key}.air"
-        lib_file="${key}.metallib"
-        lib_path="${OUT_DIR}/${lib_file}"
-        err_path="${TMP_DIR}/${key}.err"
-        ok_path="${TMP_DIR}/${key}.ok"
-        dep_path="${TMP_DIR}/${key}.d"
-        rm -f "$air_path" "$err_path" "$ok_path" "$lib_path" "$dep_path"
+        air_path="${TMP_DIR}/job_${j}.air"
+        tmp_lib="${TMP_DIR}/job_${j}.metallib"
+        err_path="${TMP_DIR}/job_${j}.err"
+        ok_path="${TMP_DIR}/job_${j}.ok"
+        dep_path="${TMP_DIR}/job_${j}.d"
+        rm -f "$air_path" "$tmp_lib" "$err_path" "$ok_path" "$dep_path"
         (
-            if [ "$HAS_METAL_MD" -eq 1 ]; then
-                metal_ok=0
-                "$METAL_BIN" ${JOB_FLAGS[$j]} -I "$inc_dir" -MMD -MF "$dep_path" -c "$src" -o "$air_path" >"$err_path" 2>&1 && metal_ok=1
-            else
-                metal_ok=0
-                "$METAL_BIN" ${JOB_FLAGS[$j]} -I "$inc_dir" -c "$src" -o "$air_path" >"$err_path" 2>&1 && metal_ok=1
-            fi
-            if [ "$metal_ok" -eq 1 ] \
-               && "$METALLIB_BIN" "$air_path" -o "$lib_path" >>"$err_path" 2>&1 \
-               && [ -s "$lib_path" ]; then
+            if "$METAL_BIN" ${JOB_FLAGS[$j]} -I "$inc_dir" -MMD -MF "$dep_path" -c "$src" -o "$air_path" >"$err_path" 2>&1 \
+               && [ -s "$dep_path" ] \
+               && "$METALLIB_BIN" "$air_path" -o "$tmp_lib" >>"$err_path" 2>&1 \
+               && [ -s "$tmp_lib" ]; then
                 touch "$ok_path"
             else
-                rm -f "$lib_path"
+                rm -f "$tmp_lib"
             fi
         ) &
     fi
@@ -928,31 +768,38 @@ FAILED_SHADERS=""
 j=0
 while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
     if [ "${JOB_STATE[$j]}" = "pending" ]; then
-        key="${JOB_CONTENT_SHA[$j]}_${JOB_MODES[$j]}"
-        lib_path="${OUT_DIR}/${key}.metallib"
-        ok_path="${TMP_DIR}/${key}.ok"
-        err_path="${TMP_DIR}/${key}.err"
-        if [ -f "$ok_path" ] && [ -s "$lib_path" ]; then
-            JOB_STATE[$j]="compiled"
-            JOB_ARTIFACT_SHA[$j]="$(compute_sha256_hex "$lib_path")"
-            dep_path="${TMP_DIR}/${key}.d"
-            if [ "$HAS_METAL_MD" -eq 1 ] && [ -s "$dep_path" ]; then
-                sidx="${JOB_SHADER[$j]}"
-                md_incs="$(parse_compiler_depfile "$dep_path" "${S_PATHS[$sidx]}")"
-                if [ -n "$md_incs" ]; then
-                    merged="$(printf '%s\n%s\n' "${S_INCLUDES[$sidx]}" "$md_incs" | LC_ALL=C awk 'NF && !seen[$0]++' | LC_ALL=C sort)"
-                    S_INCLUDES[$sidx]="$merged"
-                fi
+        sidx="${JOB_SHADER[$j]}"
+        tmp_lib="${TMP_DIR}/job_${j}.metallib"
+        ok_path="${TMP_DIR}/job_${j}.ok"
+        err_path="${TMP_DIR}/job_${j}.err"
+        dep_path="${TMP_DIR}/job_${j}.d"
+        if [ -f "$ok_path" ] && [ -s "$tmp_lib" ] && [ -s "$dep_path" ]; then
+            if ! md_incs="$(parse_compiler_depfile "$dep_path" "${S_PATHS[$sidx]}")"; then
+                NUM_FAILED=$((NUM_FAILED + 1))
+                JOB_STATE[$j]="failed"
+                JOB_REASON[$j]="compiler depfile parse failed"
+                JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
+                FAILED_SHADERS="${FAILED_SHADERS} ${JOB_NAMES[$j]}(${JOB_MODES[$j]})"
+                rm -f "$tmp_lib"
+            else
+                JOB_INCLUDES[$j]="$md_incs"
+                JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
+                key="${JOB_CONTENT_SHA[$j]}_${JOB_MODES[$j]}"
+                lib_path="${OUT_DIR}/${key}.metallib"
+                mv -f "$tmp_lib" "$lib_path"
+                JOB_STATE[$j]="compiled"
+                JOB_ARTIFACT_SHA[$j]="$(compute_sha256_hex "$lib_path")"
             fi
         else
             NUM_FAILED=$((NUM_FAILED + 1))
             JOB_STATE[$j]="failed"
             JOB_REASON[$j]="AOT compile/link failed"
-            echo "[quicksilver] ERROR: AOT precompile failed for ${S_DISPLAY[${JOB_SHADER[$j]}]} (${JOB_MODES[$j]}) [key ${key}]:" >&2
+            JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
+            echo "[quicksilver] ERROR: AOT precompile failed for ${S_DISPLAY[$sidx]} (${JOB_MODES[$j]}):" >&2
             if [ -s "$err_path" ]; then
                 cat "$err_path" >&2
             else
-                echo "  (compiler produced no output; expected non-empty metallib)" >&2
+                echo "  (compiler produced no output; expected non-empty depfile and metallib)" >&2
             fi
             FAILED_SHADERS="${FAILED_SHADERS} ${JOB_NAMES[$j]}(${JOB_MODES[$j]})"
         fi
@@ -962,6 +809,7 @@ done
 
 if [ "$NUM_FAILED" -gt 0 ]; then
     rm -f "$OUT_ZIG"
+    [ -n "$DEPFILE" ] && rm -f "$DEPFILE"
     write_receipt
     echo "[quicksilver] ERROR: ${NUM_FAILED} AOT precompile target(s) failed (${FAILED_SHADERS# }); refusing to omit broken shaders" >&2
     exit 1
@@ -1006,6 +854,6 @@ EOF
     echo "};"
 } > "${OUT_ZIG}.tmp"
 
-mv "${OUT_ZIG}.tmp" "${OUT_ZIG}"
 write_depfile
+mv "${OUT_ZIG}.tmp" "${OUT_ZIG}"
 write_receipt
