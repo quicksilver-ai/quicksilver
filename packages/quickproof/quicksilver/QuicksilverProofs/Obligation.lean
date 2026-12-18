@@ -45,6 +45,25 @@
      - Re-verifies every registered `@[obligation]` and `@[model]` entry across all
        imported modules (theorem-only, core assumptions only, mutual exclusion, and
        global duplicate-ID rejection across non-importing modules).
+  5. Caveats, single caveat registry, and accepted test provenance (`#241`, `#298`):
+     - Every `irEquiv` obligation carries `irDialect` (`"air"` today; dialect-keyed so other
+       IR dialects can plug in later without changing the core check), `opFamily`, optional
+       `provedShape`, and the dialect's required caveats (`"nan_propagation_not_covered"` and
+       `"gpu_lowering_precision_not_covered"` for AIR).
+     - Missing required caveats, unsupported dialects, missing `opFamily`, or unregistered
+       caveat IDs throw `AUDIT INTEGRITY ERROR`.
+     - A candidate `.proved` obligation reaches `.proved` ONLY if every caveat on it has at
+       least one covering unit test registered for its op family (and proved shape when
+       required) AND every covering test passed with accepted provenance for the SAME commit:
+       (a) `sameCiRun` (matching `commitSha`, `expectedWorkflowIdentity`, and `currentRunId`), or
+       (b) `attestedDeviceFragment` (verified artifact attestation binding `runId`,
+           `commitSha`, `testBinarySha256`, and `expectedWorkflowIdentity`).
+       Missing registry coverage, missing/unverified/failed tests, wrong commit/workflow, or
+       unattested device results keep the row `.unverified` (fail closed; never `.proved` and
+       never `.refuted`).
+     - `caveatNotes` (e.g. NaN-only payload differences under a reference model) are
+       preserved on the audit result and never turn a term difference into `.proved` or
+       into `.refuted`.
 -/
 
 import Lean
@@ -58,6 +77,67 @@ def pairEquivClaimName : Name := `Llvmlean.Equiv.PairEquivClaim
 
 /-- Fixed Lean name of the `#298` step 4 reference-model refutation proposition. -/
 def pairRefuteClaimName : Name := `Llvmlean.Equiv.PairRefuteClaim
+
+/-- Required AIR caveat: NaN payload/propagation is outside the theorem's scope. -/
+def nanPropagationCaveat : String := "nan_propagation_not_covered"
+
+/-- Required AIR caveat: GPU lowering/precision below AIR is outside the theorem's scope. -/
+def gpuLoweringPrecisionCaveat : String := "gpu_lowering_precision_not_covered"
+
+/-- Required caveats for an `ir_equiv` obligation keyed by IR dialect.
+    AIR-only today; other dialects (`"ptx"`, `"amdgcn"`, ...) plug in here later. -/
+def requiredCaveatsForDialect : String → Except String (Array String)
+  | "air" => .ok #[nanPropagationCaveat, gpuLoweringPrecisionCaveat]
+  | other => .error s!"unsupported ir_dialect '{other}' (only 'air' is implemented)"
+
+/-- Per-op-family (and optional proved-shape) covering unit test IDs in the caveat registry. -/
+structure CaveatFamilyTests where
+  opFamily : String
+  shape : Option String := none
+  tests : Array String
+  deriving Inhabited, Repr, BEq
+
+/-- Single entry in the caveat registry (`targets/caveats.json`). -/
+structure CaveatRegistryEntry where
+  id : String
+  irDialect : String := "air"
+  requiresOpFamily : Bool := true
+  requiresShape : Bool := false
+  globalTests : Array String := #[]
+  familyTests : Array CaveatFamilyTests := #[]
+  deriving Inhabited, Repr, BEq
+
+/-- Accepted provenance forms for a covering unit test's pass (same commit only). -/
+inductive CaveatTestProvenance where
+  | sameCiRun (runId : String) (commitSha : String) (workflowIdentity : String)
+  | attestedDeviceFragment
+      (runId : String)
+      (commitSha : String)
+      (testBinarySha256 : String)
+      (workflowIdentity : String)
+      (attestationVerified : Bool)
+  deriving Inhabited, Repr, BEq
+
+/-- Same-commit and base-workflow anchor for verifying caveat test provenance. -/
+structure CaveatAuditContext where
+  commitSha : String
+  expectedWorkflowIdentity : String
+  currentRunId : Option String := none
+  deriving Inhabited, Repr, BEq
+
+/-- Execution status of one caveat-covering unit test. -/
+inductive CaveatTestStatus where
+  | passed
+  | failed (reason : String := "")
+  | unverified (reason : String := "")
+  deriving Inhabited, Repr, BEq
+
+/-- Execution result + provenance for one caveat-covering unit test. -/
+structure CaveatTestResult where
+  testId : String
+  status : CaveatTestStatus
+  provenance : Option CaveatTestProvenance := none
+  deriving Inhabited, Repr, BEq
 
 /-- Structured output-cell coordinates for an `unverified` first-difference diagnostic. -/
 structure FirstDiffCell where
@@ -144,6 +224,10 @@ structure GeneratedUnit where
   firstDiffReason : Option String := none
   firstDiff : Option FirstDiff := none
   searchSummaryFile : Option String := none
+  opFamily : Option String := none
+  provedShape : Option String := none
+  caveats : Option (Array String) := none
+  caveatNotes : Array String := #[]
   deriving Inhabited, Repr, BEq
 
 /-- External code obligation supplied by the verdict ledger (never hand-listed in Lean). -/
@@ -155,6 +239,11 @@ structure LedgerObligation where
   wholeUnit : Bool
   qsIrHash : Option String := none
   mlxIrHash : Option String := none
+  irDialect : String := "air"
+  opFamily : Option String := none
+  provedShape : Option String := none
+  caveats : Array String := #[]
+  caveatNotes : Array String := #[]
   deriving Inhabited, Repr, BEq
 
 /-- Audit verdict for one ledger obligation. -/
@@ -180,6 +269,12 @@ structure ObligationAuditResult where
   outTermHashes : Option (String × String) := none
   firstDiff : Option FirstDiff := none
   searchSummaryFile : Option String := none
+  irDialect : Option String := none
+  opFamily : Option String := none
+  provedShape : Option String := none
+  caveats : Array String := #[]
+  caveatNotes : Array String := #[]
+  caveatTestsPassed : Array String := #[]
   deriving Inhabited, Repr, BEq
 
 /-- Full environment-derived audit report over a ledger obligation list. -/
@@ -221,6 +316,11 @@ def isObligationTheorem (env : Environment) (declName : Name) : Bool :=
 /-- True iff `s` is a valid 64-character lowercase hexadecimal SHA-256 digest. -/
 def isValidSha256 (s : String) : Bool :=
   s.length == 64 && s.toList.all fun c =>
+    ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+
+/-- True iff `s` is a valid 40-character lowercase hexadecimal Git commit SHA-1. -/
+def isValidGitSha (s : String) : Bool :=
+  s.length == 40 && s.toList.all fun c =>
     ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
 
 /-- Deterministic 64-bit structural Lean `Expr` fingerprint of a `.defnInfo`'s level params,
@@ -349,6 +449,216 @@ def generateClaimProp (claim : ObligationClaim) : MetaM (Except String (List Nam
     | .error msg => return .error msg
     | .ok () => return .ok ([], prop)
 
+private def pushUnique (arr : Array String) (s : String) : Array String :=
+  if arr.contains s then arr else arr.push s
+
+private def mergeCaveatNotes (a b : Array String) : Except String (Array String) := do
+  let mut out : Array String := #[]
+  for s in a do
+    if s.isEmpty then throw "empty caveat_notes entry"
+    out := pushUnique out s
+  for s in b do
+    if s.isEmpty then throw "empty caveat_notes entry"
+    out := pushUnique out s
+  return out
+
+private def validateCaveatRegistry (registry : Array CaveatRegistryEntry) : Except String Unit := do
+  let mut seen : Array (String × String) := #[]
+  for entry in registry do
+    if entry.id.isEmpty then
+      throw "caveat registry contains an entry with empty id"
+    if entry.irDialect.isEmpty then
+      throw s!"caveat registry entry '{entry.id}' has empty ir_dialect"
+    if seen.contains (entry.id, entry.irDialect) then
+      throw s!"duplicate caveat registry entry '{entry.id}' for ir_dialect '{entry.irDialect}'"
+    seen := seen.push (entry.id, entry.irDialect)
+    for tid in entry.globalTests do
+      if tid.isEmpty then
+        throw s!"caveat registry entry '{entry.id}' has empty global test id"
+    let mut seenKeys : Array (String × Option String) := #[]
+    for ft in entry.familyTests do
+      if ft.opFamily.isEmpty then
+        throw s!"caveat registry entry '{entry.id}' has empty op_family"
+      if ft.shape == some "" then
+        throw s!"caveat registry entry '{entry.id}' op_family '{ft.opFamily}' has empty shape"
+      if seenKeys.contains (ft.opFamily, ft.shape) then
+        throw s!"caveat registry entry '{entry.id}' has duplicate (op_family, shape) entry for '{ft.opFamily}'"
+      seenKeys := seenKeys.push (ft.opFamily, ft.shape)
+      for tid in ft.tests do
+        if tid.isEmpty then
+          throw s!"caveat registry entry '{entry.id}' op_family '{ft.opFamily}' has empty test id"
+
+private def validateCaveatTestResults (results : Array CaveatTestResult) : Except String Unit := do
+  let mut seen : Array String := #[]
+  for r in results do
+    if r.testId.isEmpty then
+      throw "caveat test results contain an entry with empty test_id"
+    if seen.contains r.testId then
+      throw s!"duplicate caveat test result for '{r.testId}'"
+    seen := seen.push r.testId
+
+private def validateCaveatContext (ctx? : Option CaveatAuditContext) : Except String Unit := do
+  if let some ctx := ctx? then
+    unless isValidGitSha ctx.commitSha do
+      throw s!"invalid caveat audit context commit_sha '{ctx.commitSha}' (expected 40-hex Git SHA)"
+    if ctx.expectedWorkflowIdentity.isEmpty then
+      throw "caveat audit context expected_workflow_identity must be non-empty"
+    if ctx.currentRunId == some "" then
+      throw "caveat audit context current_run_id must be non-empty when set"
+
+/-- Structural caveat check run on EVERY obligation (including `unverified` and `refuted`):
+    verifies dialect support, required caveats, `op_family`, no duplicates, and registry membership. -/
+private def validateObligationCaveatStructure
+    (req : LedgerObligation)
+    (registry : Array CaveatRegistryEntry) :
+    Except String Unit := do
+  let isIr := req.claim.isIrEquiv
+  let mut seenCavs : Array String := #[]
+  for c in req.caveats do
+    if c.isEmpty then
+      throw "empty caveat id on obligation"
+    if seenCavs.contains c then
+      throw s!"duplicate caveat id '{c}' on obligation"
+    seenCavs := seenCavs.push c
+  if req.provedShape == some "" then
+    throw "proved_shape must be non-empty when set"
+  if isIr then
+    let reqCavs ← requiredCaveatsForDialect req.irDialect
+    match req.opFamily with
+    | some fam =>
+      if fam.isEmpty then
+        throw "ir_equiv obligation requires non-empty op_family"
+    | none =>
+      throw "ir_equiv obligation requires non-empty op_family"
+    match req.provedShape with
+    | some sh =>
+      if sh.isEmpty then
+        throw "ir_equiv obligation requires non-empty proved_shape"
+    | none =>
+      throw "ir_equiv obligation requires non-empty proved_shape"
+    for rc in reqCavs do
+      unless req.caveats.contains rc do
+        throw s!"missing required caveat '{rc}' for ir_dialect '{req.irDialect}'"
+  for cavId in req.caveats do
+    unless registry.any (fun e => e.id == cavId && e.irDialect == req.irDialect) do
+      throw s!"caveat '{cavId}' is not registered in caveat registry for ir_dialect '{req.irDialect}'"
+
+/-- Resolve covering unit tests required before a candidate `.proved` obligation may count as `.proved`.
+    Missing family/shape coverage returns `.error reason`, keeping the row `.unverified`. -/
+private def resolveCoveringTestsForProved
+    (req : LedgerObligation)
+    (registry : Array CaveatRegistryEntry) :
+    Except String (Array (String × Array String)) := do
+  let mut out : Array (String × Array String) := #[]
+  for cavId in req.caveats do
+    let some entry := registry.find? (fun e => e.id == cavId && e.irDialect == req.irDialect)
+      | throw s!"caveat '{cavId}' missing from caveat registry"
+    let mut tests : Array String := #[]
+    for tid in entry.globalTests do
+      tests := pushUnique tests tid
+    if entry.requiresOpFamily then
+      let some fam := req.opFamily
+        | throw s!"caveat '{cavId}' requires op_family"
+      if fam.isEmpty then
+        throw s!"caveat '{cavId}' requires non-empty op_family"
+      let mut famMatched := false
+      for ft in entry.familyTests do
+        if ft.opFamily == fam && ft.shape == none then
+          for tid in ft.tests do
+            tests := pushUnique tests tid
+          if !ft.tests.isEmpty then
+            famMatched := true
+      if entry.requiresShape then
+        let some sh := req.provedShape
+          | throw s!"caveat '{cavId}' requires proved_shape for op_family '{fam}'"
+        let mut shapeMatched := false
+        for ft in entry.familyTests do
+          if ft.opFamily == fam && ft.shape == some sh then
+            for tid in ft.tests do
+              tests := pushUnique tests tid
+            if !ft.tests.isEmpty then
+              shapeMatched := true
+        unless shapeMatched do
+          throw s!"caveat '{cavId}' has no covering unit tests registered for op_family '{fam}' shape '{sh}'"
+      else
+        if let some sh := req.provedShape then
+          for ft in entry.familyTests do
+            if ft.opFamily == fam && ft.shape == some sh then
+              for tid in ft.tests do
+                tests := pushUnique tests tid
+              if !ft.tests.isEmpty then
+                famMatched := true
+        unless famMatched do
+          throw s!"caveat '{cavId}' has no covering unit tests registered for op_family '{fam}'"
+    else if let some fam := req.opFamily then
+      for ft in entry.familyTests do
+        if ft.opFamily == fam && (ft.shape == none || ft.shape == req.provedShape) then
+          for tid in ft.tests do
+            tests := pushUnique tests tid
+    if tests.isEmpty then
+      throw s!"caveat '{cavId}' has zero covering unit tests registered"
+    out := out.push (cavId, tests)
+  return out
+
+private def checkTestProvenance
+    (cavId tid : String)
+    (ctx : CaveatAuditContext)
+    (prov? : Option CaveatTestProvenance) :
+    Except String Unit := do
+  match prov? with
+  | none =>
+    throw s!"caveat '{cavId}' covering test '{tid}' missing accepted provenance (same_ci_run or attested_device_fragment required)"
+  | some (.sameCiRun runId commitSha wfId) =>
+    if runId.isEmpty then
+      throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run has empty run_id"
+    let some curRun := ctx.currentRunId
+      | throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run requires current_run_id in audit context"
+    unless runId == curRun do
+      throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run run_id '{runId}' != current run '{curRun}'"
+    unless isValidGitSha commitSha && commitSha == ctx.commitSha do
+      throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run commit '{commitSha}' != audit commit '{ctx.commitSha}'"
+    unless wfId == ctx.expectedWorkflowIdentity do
+      throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run workflow '{wfId}' != expected '{ctx.expectedWorkflowIdentity}'"
+  | some (.attestedDeviceFragment runId commitSha binSha wfId verified) =>
+    unless verified do
+      throw s!"caveat '{cavId}' covering test '{tid}' device fragment attestation is not verified"
+    if runId.isEmpty then
+      throw s!"caveat '{cavId}' covering test '{tid}' device fragment has empty run_id"
+    unless isValidGitSha commitSha && commitSha == ctx.commitSha do
+      throw s!"caveat '{cavId}' covering test '{tid}' device fragment commit '{commitSha}' != audit commit '{ctx.commitSha}'"
+    unless isValidSha256 binSha do
+      throw s!"caveat '{cavId}' covering test '{tid}' device fragment has invalid test_binary_sha256 '{binSha}'"
+    unless wfId == ctx.expectedWorkflowIdentity do
+      throw s!"caveat '{cavId}' covering test '{tid}' device fragment workflow '{wfId}' != expected '{ctx.expectedWorkflowIdentity}'"
+
+private def checkCaveatCoverageForProved
+    (req : LedgerObligation)
+    (registry : Array CaveatRegistryEntry)
+    (results : Array CaveatTestResult)
+    (ctx? : Option CaveatAuditContext) :
+    Except String (Array String) := do
+  if req.caveats.isEmpty then
+    return #[]
+  let required ← resolveCoveringTestsForProved req registry
+  let some ctx := ctx?
+    | throw "caveat provenance context missing (commit_sha and expected_workflow_identity required)"
+  let mut passed : Array String := #[]
+  for (cavId, tests) in required do
+    for tid in tests do
+      match results.find? (fun r => r.testId == tid) with
+      | none =>
+        throw s!"caveat '{cavId}' covering test '{tid}' missing from test results"
+      | some { status := .passed, provenance := prov?, .. } =>
+        checkTestProvenance cavId tid ctx prov?
+        passed := pushUnique passed tid
+      | some { status := .unverified reason, .. } =>
+        let suffix := if reason.isEmpty then "" else s!": {reason}"
+        throw s!"caveat '{cavId}' covering test '{tid}' unverified in this run{suffix}"
+      | some { status := .failed reason, .. } =>
+        let suffix := if reason.isEmpty then "" else s!": {reason}"
+        throw s!"caveat '{cavId}' covering test '{tid}' failed in this run{suffix}"
+  return passed
+
 private def checkDefsTermHashes (env : Environment) (gen : GeneratedUnit) (defs : Array Name) :
     Option String := Id.run do
   for dep in defs do
@@ -366,18 +676,33 @@ private def checkDefsTermHashes (env : Environment) (gen : GeneratedUnit) (defs 
 
 /-- Audit-time re-verification of EVERY `@[obligation]` and `@[model]` entry in the
     merged environment against:
-    - `ledger`: the external verdict-ledger obligations (including exact `claim` and hashes);
-    - `generated`: the same-run generator outputs (`unit`, `unitHash`, `wholeUnit`, `termHashes`).
+    - `ledger`: the external verdict-ledger obligations (including exact `claim`, hashes, and caveats);
+    - `generated`: the same-run generator outputs (`unit`, `unitHash`, `wholeUnit`, `termHashes`);
+    - `caveatRegistry`: the single caveat registry mapping caveats to covering unit tests;
+    - `caveatTests`: same-run unit test results required before any caveated obligation counts as `.proved`.
 
     Throws a hard audit error on any global environment integrity violation (duplicate IDs,
     model/obligation collision, non-theorem entry, forbidden assumption, duplicate ledger/generator
-    records) AND on any `irEquiv` integrity or stale-hash error (so `irEquiv` `status = refuted`
-    exclusively denotes a kernel-checked reference-model counterexample witness). -/
-def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUnit) :
+    records, invalid caveat registry/test results) AND on any `irEquiv` integrity or stale-hash
+    error (so `irEquiv` `status = refuted` exclusively denotes a kernel-checked reference-model
+    counterexample witness). -/
+def auditLedger
+    (ledger : Array LedgerObligation)
+    (generated : Array GeneratedUnit)
+    (caveatRegistry : Array CaveatRegistryEntry := #[])
+    (caveatTests : Array CaveatTestResult := #[])
+    (caveatContext? : Option CaveatAuditContext := none) :
     MetaM AuditReport := do
   let env ← getEnv
   let obs := obligationExt.getState env
   let mods := modelExt.getState env
+
+  if let .error msg := validateCaveatRegistry caveatRegistry then
+    throwError "AUDIT INTEGRITY ERROR: {msg}"
+  if let .error msg := validateCaveatTestResults caveatTests then
+    throwError "AUDIT INTEGRITY ERROR: {msg}"
+  if let .error msg := validateCaveatContext caveatContext? then
+    throwError "AUDIT INTEGRITY ERROR: {msg}"
 
   -- 1. Global duplicate-ID and integrity checks on all @[obligation] entries.
   let mut seenObIds : Array (String × Name) := #[]
@@ -420,10 +745,18 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
       throwError "duplicate same-run generator unit \"{g.unit}\""
     seenGenUnits := seenGenUnits.push g.unit
 
-  -- 4. Evaluate each ledger obligation via hash verification + exact claim defeq.
+  -- 4. Evaluate each ledger obligation via caveat/registry checks, hash verification, and exact claim defeq.
   let mut results : Array ObligationAuditResult := #[]
   for req in ledger do
     let isIr := req.claim.isIrEquiv
+    let irDialect? : Option String := if isIr then some req.irDialect else none
+
+    if let .error msg := validateObligationCaveatStructure req caveatRegistry then
+      throwError "AUDIT INTEGRITY ERROR ({req.id}): {msg}"
+
+    let reqNotes ← match mergeCaveatNotes req.caveatNotes #[] with
+      | .ok v => pure v
+      | .error msg => throwError "AUDIT INTEGRITY ERROR ({req.id}): {msg}"
 
     -- 4a. Verify unitHash against same-run generator output.
     unless isValidSha256 req.unitHash do
@@ -433,6 +766,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
       results := results.push {
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
         qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+        irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+        caveats := req.caveats, caveatNotes := reqNotes
         status := .refuted msg
       }
       continue
@@ -441,9 +776,40 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
         results := results.push {
           id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
           qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+          irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+          caveats := req.caveats, caveatNotes := reqNotes
           status := .unverified s!"unit '{req.unit}' absent from same-run generator output"
         }
         continue
+    let mergedNotes ← match mergeCaveatNotes reqNotes gen.caveatNotes with
+      | .ok v => pure v
+      | .error msg => throwError "AUDIT INTEGRITY ERROR ({req.id}): {msg}"
+    if isIr then
+      match gen.opFamily with
+      | some gFam =>
+        if gFam.isEmpty then
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): generator op_family is empty for '{req.unit}'"
+        unless req.opFamily == some gFam do
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): op_family mismatch for '{req.unit}': ledger '{req.opFamily.getD ""}' != generator '{gFam}'"
+      | none =>
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): ir_equiv generator entry requires op_family for '{req.unit}'"
+      match gen.provedShape with
+      | some gShape =>
+        if gShape.isEmpty then
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): generator proved_shape is empty for '{req.unit}'"
+        unless req.provedShape == some gShape do
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): proved_shape mismatch for '{req.unit}': ledger '{req.provedShape.getD ""}' != generator '{gShape}'"
+      | none =>
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): ir_equiv generator entry requires proved_shape for '{req.unit}'"
+      match gen.caveats with
+      | some gc =>
+        unless gc.size == req.caveats.size && req.caveats.all (gc.contains ·) do
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): caveats mismatch between ledger and generator"
+      | none =>
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): ir_equiv generator entry requires caveats for '{req.unit}'"
+    else if let some gc := gen.caveats then
+      unless gc.size == req.caveats.size && req.caveats.all (gc.contains ·) do
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): caveats mismatch between ledger and generator"
     unless isValidSha256 gen.unitHash && req.unitHash == gen.unitHash do
       let msg := s!"unit_hash mismatch for '{req.unit}': ledger '{req.unitHash}' != generator '{gen.unitHash}'"
       if isIr then
@@ -451,6 +817,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
       results := results.push {
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
         qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+        irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+        caveats := req.caveats, caveatNotes := mergedNotes
         status := .refuted msg
       }
       continue
@@ -484,6 +852,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
         qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
         leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+        irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+        caveats := req.caveats, caveatNotes := mergedNotes
         status := .refuted msg
       }
       continue
@@ -507,6 +877,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
         qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
         leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
         firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+        irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+        caveats := req.caveats, caveatNotes := mergedNotes
         status := .unverified defaultReason
       }
     | some e =>
@@ -522,6 +894,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
             qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+            irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            caveats := req.caveats, caveatNotes := mergedNotes
             status := .unverified s!"refutation witness hash check failed: {msg}"
           }
           continue
@@ -536,6 +910,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
             qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+            irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            caveats := req.caveats, caveatNotes := mergedNotes
             status := .unverified s!"invalid refutation claim: {msg}"
           }
         else if isIr then
@@ -546,6 +922,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
             qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+            irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            caveats := req.caveats, caveatNotes := mergedNotes
             status := .refuted msg
           }
       | .ok (expectedLvls, expectedProp) =>
@@ -562,6 +940,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
               qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+              irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+              caveats := req.caveats, caveatNotes := mergedNotes
               status := .unverified s!"refutation theorem '{e.thmName}' type is not definitionally equal to PairRefuteClaim for '{req.id}'"
             }
             continue
@@ -572,6 +952,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
             qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+            irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            caveats := req.caveats, caveatNotes := mergedNotes
             status := .refuted s!"theorem '{e.thmName}' type is not definitionally equal to generated claim for '{req.id}'"
           }
           continue
@@ -583,6 +965,8 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
             qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
+            irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            caveats := req.caveats, caveatNotes := mergedNotes
             status := .unverified "partial/legacy extraction (whole-unit node accounting required)"
           }
           continue
@@ -597,16 +981,35 @@ def auditLedger (ledger : Array LedgerObligation) (generated : Array GeneratedUn
             witnessDef := some ref.witnessDef
             axioms := usedAssumptions
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+            irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            caveats := req.caveats, caveatNotes := mergedNotes
             status := .refuted ref.rhoId
           }
         | none =>
-          results := results.push {
-            id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
-            qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
-            axioms := usedAssumptions
-            leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
-            status := .proved
-          }
+          -- 4f. Caveat test coverage & provenance gate: every covering test for every caveat MUST
+          --     pass in the same CI run OR via a verified same-commit device fragment attestation.
+          match checkCaveatCoverageForProved req caveatRegistry caveatTests caveatContext? with
+          | .error reason =>
+            results := results.push {
+              id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+              qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+              axioms := usedAssumptions
+              leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+              irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+              caveats := req.caveats, caveatNotes := mergedNotes
+              status := .unverified reason
+            }
+          | .ok passedTests =>
+            results := results.push {
+              id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+              qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+              axioms := usedAssumptions
+              leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+              irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+              caveats := req.caveats, caveatNotes := mergedNotes
+              caveatTestsPassed := passedTests
+              status := .proved
+            }
 
   return { obligations := results, models := mods }
 
