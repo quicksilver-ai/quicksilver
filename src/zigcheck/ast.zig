@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single AST child enumerator (`children`) and complete declaration-name extractor
-//! (`collectNameTokens`) for `src/zigcheck/`.
+//! Single AST child enumerator (`children`), parent-role classifier (`position`), and complete
+//! declaration-name extractor (`collectNameTokens`) for `src/zigcheck/`.
 //!
 //! Design invariants:
-//! - `children` is the ONLY exhaustive `switch (tree.nodeTag(node))` in `src/zigcheck/`,
-//!   with no `else` arm: a new `Ast.Node.Tag` in a Zig upgrade fails to compile until handled.
+//! - `children` and `position` are exhaustive `switch (tree.nodeTag(...))` owners with no `else`
+//!   arm: a new `Ast.Node.Tag` in a Zig upgrade fails to compile until handled.
+//! - `position` strips ONLY `.grouped_expression` and classifies every parent role from a
+//!   per-file `ParentMap` built exclusively through `walk` / `children`.
 //! - `collectNameTokens` is deny-by-default on builtins: it yields every `.identifier` token
 //!   (decoded, including `@"..."`) plus every string-literal argument (direct, struct-init field,
 //!   or tuple/array element) of ANY builtin call except `NON_NAME_BUILTIN_ARGS`.
@@ -38,6 +40,8 @@ pub const NON_NAME_BUILTIN_ARGS = [_]NonNameBuiltinArg{
     .{ .builtin = "@as", .arg_index = 1 },
     .{ .builtin = "@TypeOf", .arg_index = null },
     .{ .builtin = "@memcpy", .arg_index = 1 },
+    .{ .builtin = "@Struct", .arg_index = 1 },
+    .{ .builtin = "@call", .arg_index = 1 },
     .{ .builtin = "@call", .arg_index = 2 },
 };
 
@@ -211,21 +215,27 @@ pub fn optionsNameIsLiteral(allocator: std.mem.Allocator, tree: *const Ast, opts
 }
 
 /// Checks whether a name-slice argument (e.g. arg 2 of `@Struct` / `@Union` / `@Enum`) is a
-/// literal tuple or array whose elements are ALL string literals. Returns `false` if the slice
-/// itself or any element is computed (triggering `ZC-COMPUTED`).
+/// literal tuple or array whose elements are ALL string literals (including empty `&.{}`).
+/// Returns `false` if the slice itself or any element is computed (triggering `ZC-COMPUTED`).
 pub fn nameSliceIsAllLiteral(allocator: std.mem.Allocator, tree: *const Ast, slice_node: Ast.Node.Index) !bool {
     const unwrapped = unwrapNameSlice(tree, slice_node);
     var abuf: [2]Ast.Node.Index = undefined;
-    const ai = tree.fullArrayInit(&abuf, unwrapped) orelse return false;
-    for (ai.ast.elements) |elem| {
-        const inner = unwrapNameExpr(tree, elem);
-        if (try decodeStringNode(allocator, tree, inner)) |decoded| {
-            allocator.free(decoded);
-        } else {
-            return false;
+    if (tree.fullArrayInit(&abuf, unwrapped)) |ai| {
+        for (ai.ast.elements) |elem| {
+            const inner = unwrapNameExpr(tree, elem);
+            if (try decodeStringNode(allocator, tree, inner)) |decoded| {
+                allocator.free(decoded);
+            } else {
+                return false;
+            }
         }
+        return true;
     }
-    return true;
+    var sbuf: [2]Ast.Node.Index = undefined;
+    if (tree.fullStructInit(&sbuf, unwrapped)) |si| {
+        return si.ast.type_expr == .none and si.ast.fields.len == 0;
+    }
+    return false;
 }
 
 /// Decodes a Zig identifier token (unquoting `@"..."` via `string_literal.parseAlloc`).
@@ -786,4 +796,397 @@ pub fn checkReachability(allocator: std.mem.Allocator, tree: *const Ast) !Reacha
         }
     }
     return res;
+}
+
+/// Direct syntactic parent role of a node or name token, after stripping ONLY `.grouped_expression`.
+/// Inverted rules (such as `no_binop_on_field` and `no_index_by_field`) treat every position not
+/// on their passing list as a hit (fail-closed by construction).
+pub const Position = enum {
+    root,
+    container_field_decl,
+    container_field_type,
+    container_field_align,
+    container_field_default,
+    struct_init_field_name,
+    struct_init_field_value,
+    struct_init_type,
+    array_init_elem,
+    array_init_type,
+    var_init,
+    var_type_or_attr,
+    assign_lhs,
+    assign_rhs,
+    assign_compound_lhs,
+    assign_compound_rhs,
+    call_callee,
+    call_arg,
+    builtin_arg,
+    field_access_base,
+    index_base,
+    index_key,
+    slice_base,
+    slice_bound,
+    compare,
+    binop_arith,
+    binop_bitwise,
+    binop_bool,
+    binop_other,
+    unary_address_of,
+    unary_deref,
+    unary_try,
+    unary_other,
+    catch_lhs,
+    catch_rhs,
+    return_val,
+    break_or_continue_val,
+    defer_or_errdefer,
+    if_cond,
+    if_branch,
+    while_part,
+    for_part,
+    switch_cond,
+    switch_case,
+    block_stmt,
+    type_expr,
+    destructure,
+    asm_part,
+    decl_other,
+};
+
+/// Per-file parent array and token-to-node resolution map built exclusively via `walk` / `children`.
+pub const ParentMap = struct {
+    parents: []Ast.Node.OptionalIndex,
+    tok_node: []Ast.Node.OptionalIndex,
+    tok_special: []?Position,
+
+    pub fn deinit(self: *ParentMap, allocator: std.mem.Allocator) void {
+        allocator.free(self.parents);
+        allocator.free(self.tok_node);
+        allocator.free(self.tok_special);
+    }
+};
+
+/// Builds a `ParentMap` for `tree` using `walk` and `children`.
+pub fn buildParents(allocator: std.mem.Allocator, tree: *const Ast) !ParentMap {
+    const parents = try allocator.alloc(Ast.Node.OptionalIndex, tree.nodes.len);
+    errdefer allocator.free(parents);
+    @memset(parents, .none);
+
+    const tok_node = try allocator.alloc(Ast.Node.OptionalIndex, tree.tokens.len);
+    errdefer allocator.free(tok_node);
+    @memset(tok_node, .none);
+
+    const tok_special = try allocator.alloc(?Position, tree.tokens.len);
+    errdefer allocator.free(tok_special);
+    @memset(tok_special, null);
+
+    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    defer child_buf.deinit(allocator);
+
+    const Ctx = struct {
+        allocator: std.mem.Allocator,
+        tree: *const Ast,
+        parents: []Ast.Node.OptionalIndex,
+        tok_node: []Ast.Node.OptionalIndex,
+        tok_special: []?Position,
+        child_buf: *std.ArrayListUnmanaged(Ast.Node.Index),
+    };
+    const Hooks = struct {
+        pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+            const kids = try children(ctx.tree, node, ctx.child_buf, ctx.allocator);
+            for (kids) |kid| {
+                const kidx = @backingInt(kid);
+                if (kidx < ctx.parents.len) {
+                    ctx.parents[kidx] = node.toOptional();
+                }
+            }
+
+            switch (ctx.tree.nodeTag(node)) {
+                .identifier => {
+                    const tok: usize = @intCast(ctx.tree.nodeMainToken(node));
+                    if (tok < ctx.tok_node.len) ctx.tok_node[tok] = node.toOptional();
+                },
+                .field_access => {
+                    const tok: usize = @intCast(ctx.tree.nodeData(node).node_and_token[1]);
+                    if (tok < ctx.tok_node.len) ctx.tok_node[tok] = node.toOptional();
+                },
+                .container_field, .container_field_init, .container_field_align => {
+                    const cf = ctx.tree.fullContainerField(node).?;
+                    if (!cf.ast.tuple_like and cf.ast.type_expr != .none and ctx.tree.tokenTag(cf.ast.main_token) == .identifier) {
+                        const tok: usize = @intCast(cf.ast.main_token);
+                        if (tok < ctx.tok_special.len) ctx.tok_special[tok] = .container_field_decl;
+                    }
+                },
+                .struct_init_one,
+                .struct_init_one_comma,
+                .struct_init_dot_two,
+                .struct_init_dot_two_comma,
+                .struct_init_dot,
+                .struct_init_dot_comma,
+                .struct_init,
+                .struct_init_comma,
+                => {
+                    var sbuf: [2]Ast.Node.Index = undefined;
+                    const si = ctx.tree.fullStructInit(&sbuf, node).?;
+                    for (si.ast.fields) |val_node| {
+                        const val_first = ctx.tree.firstToken(val_node);
+                        if (val_first >= 3 and
+                            ctx.tree.tokenTag(val_first - 1) == .equal and
+                            ctx.tree.tokenTag(val_first - 2) == .identifier and
+                            ctx.tree.tokenTag(val_first - 3) == .period)
+                        {
+                            const tok: usize = @intCast(val_first - 2);
+                            if (tok < ctx.tok_special.len) ctx.tok_special[tok] = .struct_init_field_name;
+                        }
+                    }
+                },
+                .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                    const bname = ctx.tree.tokenSlice(ctx.tree.nodeMainToken(node));
+                    if (std.mem.eql(u8, bname, "@field")) {
+                        var pbuf: [2]Ast.Node.Index = undefined;
+                        const params = ctx.tree.builtinCallParams(&pbuf, node) orelse &.{};
+                        if (params.len >= 2) {
+                            const name_node = unwrapNameExpr(ctx.tree, params[1]);
+                            const ntag = ctx.tree.nodeTag(name_node);
+                            if (ntag == .string_literal or ntag == .multiline_string_literal) {
+                                const tok: usize = @intCast(ctx.tree.nodeMainToken(name_node));
+                                if (tok < ctx.tok_node.len) ctx.tok_node[tok] = node.toOptional();
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+
+    var ctx: Ctx = .{
+        .allocator = allocator,
+        .tree = tree,
+        .parents = parents,
+        .tok_node = tok_node,
+        .tok_special = tok_special,
+        .child_buf = &child_buf,
+    };
+    try walk(allocator, tree, &ctx, Hooks);
+
+    return .{
+        .parents = parents,
+        .tok_node = tok_node,
+        .tok_special = tok_special,
+    };
+}
+
+/// Returns the direct syntactic parent role of `node`, after stripping ONLY `.grouped_expression`.
+/// Exhaustive over every `Ast.Node.Tag` (no `else` arm).
+pub fn position(tree: *const Ast, pm: *const ParentMap, node: Ast.Node.Index) Position {
+    var child = node;
+    var parent = pm.parents[@backingInt(child)].unwrap() orelse return .root;
+    while (tree.nodeTag(parent) == .grouped_expression) {
+        child = parent;
+        parent = pm.parents[@backingInt(child)].unwrap() orelse return .root;
+    }
+
+    return switch (tree.nodeTag(parent)) {
+        .root => .root,
+        .test_decl,
+        .fn_decl,
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        => .decl_other,
+        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => blk: {
+            const vd = tree.fullVarDecl(parent).?;
+            break :blk if (vd.ast.init_node.unwrap() == child) .var_init else .var_type_or_attr;
+        },
+        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => .type_expr,
+        .container_field_init, .container_field_align, .container_field => blk: {
+            const cf = tree.fullContainerField(parent).?;
+            if (cf.ast.value_expr.unwrap() == child) break :blk .container_field_default;
+            if (cf.ast.align_expr.unwrap() == child) break :blk .container_field_align;
+            break :blk .container_field_type;
+        },
+        .block_two, .block_two_semicolon, .block, .block_semicolon => .block_stmt,
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => .builtin_arg,
+        .field_access => .field_access_base,
+        .call_one, .call_one_comma, .call, .call_comma => blk: {
+            var cbuf: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&cbuf, parent).?;
+            break :blk if (call.ast.fn_expr == child) .call_callee else .call_arg;
+        },
+        .array_access => blk: {
+            const pair = tree.nodeData(parent).node_and_node;
+            break :blk if (pair[0] == child) .index_base else .index_key;
+        },
+        .@"catch" => blk: {
+            const pair = tree.nodeData(parent).node_and_node;
+            break :blk if (pair[0] == child) .catch_lhs else .catch_rhs;
+        },
+        .if_simple, .@"if" => blk: {
+            const full_if = tree.fullIf(parent).?;
+            break :blk if (full_if.ast.cond_expr == child) .if_cond else .if_branch;
+        },
+        .while_simple, .while_cont, .@"while" => .while_part,
+        .for_simple, .@"for", .for_range => .for_part,
+        .@"switch", .switch_comma => blk: {
+            const sw = tree.fullSwitch(parent).?;
+            break :blk if (sw.ast.condition == child) .switch_cond else .switch_case;
+        },
+        .switch_case_one, .switch_case_inline_one, .switch_case, .switch_case_inline => .switch_case,
+        .struct_init_one,
+        .struct_init_one_comma,
+        .struct_init_dot_two,
+        .struct_init_dot_two_comma,
+        .struct_init_dot,
+        .struct_init_dot_comma,
+        .struct_init,
+        .struct_init_comma,
+        => blk: {
+            var sbuf: [2]Ast.Node.Index = undefined;
+            const si = tree.fullStructInit(&sbuf, parent).?;
+            break :blk if (si.ast.type_expr.unwrap() == child) .struct_init_type else .struct_init_field_value;
+        },
+        .array_init_one,
+        .array_init_one_comma,
+        .array_init_dot_two,
+        .array_init_dot_two_comma,
+        .array_init_dot,
+        .array_init_dot_comma,
+        .array_init,
+        .array_init_comma,
+        => blk: {
+            var abuf: [2]Ast.Node.Index = undefined;
+            const ai = tree.fullArrayInit(&abuf, parent).?;
+            break :blk if (ai.ast.type_expr.unwrap() == child) .array_init_type else .array_init_elem;
+        },
+        .slice_open, .slice, .slice_sentinel => blk: {
+            const sl = tree.fullSlice(parent).?;
+            break :blk if (sl.ast.sliced == child) .slice_base else .slice_bound;
+        },
+        .array_type,
+        .array_type_sentinel,
+        .ptr_type_aligned,
+        .ptr_type_sentinel,
+        .ptr_type,
+        .ptr_type_bit_range,
+        .anyframe_type,
+        => .type_expr,
+        .assign_destructure => .destructure,
+        .asm_simple, .@"asm", .asm_output, .asm_input => .asm_part,
+        .@"defer", .@"errdefer" => .defer_or_errdefer,
+        .address_of => .unary_address_of,
+        .deref => .unary_deref,
+        .@"try" => .unary_try,
+        .bool_not,
+        .negation,
+        .bit_not,
+        .negation_wrap,
+        .optional_type,
+        .@"suspend",
+        .@"resume",
+        .@"comptime",
+        .@"nosuspend",
+        .unwrap_optional,
+        => .unary_other,
+        .@"return" => .return_val,
+        .@"break", .@"continue" => .break_or_continue_val,
+        .grouped_expression => unreachable,
+        .equal_equal,
+        .bang_equal,
+        .less_than,
+        .greater_than,
+        .less_or_equal,
+        .greater_or_equal,
+        => .compare,
+        .assign => blk: {
+            const pair = tree.nodeData(parent).node_and_node;
+            break :blk if (pair[0] == child) .assign_lhs else .assign_rhs;
+        },
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
+        => blk: {
+            const pair = tree.nodeData(parent).node_and_node;
+            break :blk if (pair[0] == child) .assign_compound_lhs else .assign_compound_rhs;
+        },
+        .mul,
+        .div,
+        .mod,
+        .mul_wrap,
+        .mul_sat,
+        .add,
+        .sub,
+        .add_wrap,
+        .sub_wrap,
+        .add_sat,
+        .sub_sat,
+        => .binop_arith,
+        .shl,
+        .shl_sat,
+        .shr,
+        .bit_and,
+        .bit_xor,
+        .bit_or,
+        => .binop_bitwise,
+        .bool_and, .bool_or => .binop_bool,
+        .array_cat,
+        .merge_error_sets,
+        .@"orelse",
+        .switch_range,
+        .error_union,
+        => .binop_other,
+        .identifier,
+        .error_value,
+        .enum_literal,
+        .anyframe_literal,
+        .char_literal,
+        .number_literal,
+        .unreachable_literal,
+        .string_literal,
+        .multiline_string_literal,
+        .error_set_decl,
+        => .decl_other,
+    };
+}
+
+/// Classifies the syntactic `Position` of a `NameToken` yielded by `collectNameTokens`:
+/// - container-field declaration names -> `.container_field_decl`
+/// - struct-init `.field = val` names -> `.struct_init_field_name`
+/// - `.field_access`, bare `.identifier`, and `@field(obj, "lit")` -> `position(tree, pm, expr_node)`
+/// - all other tokens (decl names, params, captures, enum/error literals, other builtins) -> `.decl_other`.
+pub fn tokenPosition(tree: *const Ast, pm: *const ParentMap, tok: Ast.TokenIndex) Position {
+    const idx: usize = @intCast(tok);
+    if (idx < pm.tok_special.len) {
+        if (pm.tok_special[idx]) |sp| return sp;
+    }
+    if (idx < pm.tok_node.len) {
+        if (pm.tok_node[idx].unwrap()) |node| {
+            return position(tree, pm, node);
+        }
+    }
+    return .decl_other;
 }

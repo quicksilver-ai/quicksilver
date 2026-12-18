@@ -29,12 +29,18 @@ const CountingMock = struct {
     var bound_names: [MAX_BOUND][]const u8 = @splat("");
     var bound_count: usize = 0;
 
+    const MAX_SLOTS = 16;
+    var bound_bufs: [MAX_SLOTS]?*anyopaque = @splat(null);
+    var bound_buf_offsets: [MAX_SLOTS]usize = @splat(0);
+
     fn resetAll() void {
         compile_calls = 0;
         set_kernel_calls = 0;
         dispatch_calls = 0;
         kernel_count = 0;
         bound_count = 0;
+        bound_bufs = @splat(null);
+        bound_buf_offsets = @splat(0);
     }
 
     fn resetCounts() void {
@@ -42,6 +48,8 @@ const CountingMock = struct {
         set_kernel_calls = 0;
         dispatch_calls = 0;
         bound_count = 0;
+        bound_bufs = @splat(null);
+        bound_buf_offsets = @splat(0);
     }
 
     fn boundPipelines() []const []const u8 {
@@ -118,7 +126,12 @@ const CountingMock = struct {
         }
     }
 
-    fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+    fn encSetBuffer(_: *anyopaque, buf: *anyopaque, offset: usize, index: u32) void {
+        if (index < MAX_SLOTS) {
+            bound_bufs[index] = buf;
+            bound_buf_offsets[index] = offset;
+        }
+    }
     fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
     fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
     fn encBarrier(_: *anyopaque) void {}
@@ -259,11 +272,27 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // Valid in-place x_out == x and disjoint slices of one backing buffer succeed.
+    // Valid in-place x_out == x, read-only alias residual == x, optional weight == null (binds x at slot 2),
+    // and disjoint slices of one backing buffer succeed.
     {
         CountingMock.resetCounts();
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x, normed, 1e-5);
         try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+    {
+        // E01 residual == x: both are buffer_ro, so aliasing is accepted (kills buffer_ro -> buffer_rw mutant).
+        CountingMock.resetCounts();
+        try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, x, weight, x_out, normed, 1e-5);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
+    {
+        // E01 optional weight = null: accepted under real contract and binds x at slot 2.
+        CountingMock.resetCounts();
+        const x_off = makeBufTensor(0x10000, 128, &.{ 2, 8 }, .bfloat16);
+        try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x_off, residual, null, x_out, normed, 1e-5);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try testing.expectEqual(x_off.mtl_buf, CountingMock.bound_bufs[2]);
+        try testing.expectEqual(@as(usize, 128), CountingMock.bound_buf_offsets[2]);
     }
     {
         CountingMock.resetCounts();
@@ -328,6 +357,63 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         CountingMock.resetCounts();
         try testing.expectError(Error.InvalidDType, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, c[0], c[1], c[2], c[3], c[4], 1e-5));
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Step 4 only through `validate` with a dims fn that does NOT recheck computeSpan:
+    // byte_offset overflow, negative-stride underflow, and elems > index_limit all fail in step 4 with 0 dispatches.
+    {
+        const S4Arg = enum(u8) { x = 0 };
+        const S4Route = enum(u8) { metal = 0 };
+        const s4Dims = struct {
+            fn call(_: *const op_contract.Facts(S4Arg), _: void) op_contract.Error!op_contract.Need(S4Arg, void) {
+                return .{ .dims = {}, .elems = .init(.{ .x = 1 }) };
+            }
+        }.call;
+        const s4_contract: op_contract.OpContract(S4Arg, S4Route, void, void) = comptime .{
+            .args = .init(.{
+                .x = .{
+                    .role = .buffer_ro,
+                    .required = true,
+                    .rank = op_contract.Rank.at_least_1,
+                    .dtypes = op_contract.DTypeSet.only(.bfloat16),
+                    .dtype_as = null,
+                    .layout = .init(.{ .metal = .strided }),
+                    .extent = .at_least,
+                    .in_place_with = null,
+                },
+            }),
+            .dims = s4Dims,
+        };
+        const runS4 = struct {
+            fn call(e: *qs.Encoder, t: Tensor) Error!void {
+                const facts: op_contract.Facts(S4Arg) = .init(.{ .x = t.facts() });
+                _ = try op_contract.validate(&s4_contract, .metal, &facts, {});
+                try e.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+            }
+        }.call;
+
+        // 1. byte_offset overflow past maxInt(u64)
+        CountingMock.resetCounts();
+        const t_off_ovf = makeStridedTensor(0x10000, std.math.maxInt(u64) - 2, &.{2}, &.{std.math.maxInt(i64)}, .bfloat16);
+        try testing.expectError(Error.InvalidShape, runS4(&enc, t_off_ovf));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // 2. negative-stride span underflow below byte 0
+        CountingMock.resetCounts();
+        const t_neg_under = makeStridedTensor(0x10000, 4, &.{4}, &.{-1}, .bfloat16);
+        try testing.expectError(Error.InvalidShape, runS4(&enc, t_neg_under));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // 3. element count > index_limit (2^32) with dims fn that never calls checkedElemCount
+        CountingMock.resetCounts();
+        const t_over_lim = makeBufTensor(0x10000, 0, &.{ 65536, 65536 }, .bfloat16);
+        try testing.expectError(Error.InvalidShape, runS4(&enc, t_over_lim));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Control: valid tensor passes validate and dispatches once.
+        CountingMock.resetCounts();
+        try runS4(&enc, x);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
 
     // Step 4 only (element count > index_limit, valid bf16/rank/layout) -> InvalidShape, 0 dispatches.
@@ -520,4 +606,43 @@ test "op_contract: Tensor.facts() and llm.preflightOne index_limit integration" 
     };
     const err = qs.llm.preflight(.metal, .fast_lossless, &.{over_req}) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(qs.llm.PreflightReason.shape_exceeds_limit, err.reason);
+}
+
+test "op_contract: Tensor.isRowContiguous agrees with op_contract.layoutOf across table" {
+    const Case = struct {
+        t: Tensor,
+        expect_rc: bool,
+    };
+
+    var bad_neg = makeBufTensor(0x10000, 0, &.{ 2, 4 }, .bfloat16);
+    bad_neg.shape[1] = -1;
+
+    var bad_i64_ovf = makeBufTensor(0x10000, 0, &.{ 1, 1, 1, 1 }, .bfloat16);
+    bad_i64_ovf.shape[0] = 2;
+    bad_i64_ovf.shape[1] = 1 << 30;
+    bad_i64_ovf.shape[2] = 1 << 30;
+    bad_i64_ovf.shape[3] = 1 << 30;
+    bad_i64_ovf.strides[0] = 0;
+    bad_i64_ovf.strides[1] = @as(i64, 1) << 60;
+    bad_i64_ovf.strides[2] = @as(i64, 1) << 30;
+    bad_i64_ovf.strides[3] = 1;
+
+    const cases = [_]Case{
+        .{ .t = makeBufTensor(0x10000, 0, &.{}, .bfloat16), .expect_rc = true },
+        .{ .t = makeBufTensor(0x10000, 0, &.{8}, .bfloat16), .expect_rc = true },
+        .{ .t = makeBufTensor(0x10000, 0, &.{ 2, 4 }, .bfloat16), .expect_rc = true },
+        .{ .t = makeStridedTensor(0x10000, 0, &.{ 2, 1, 4 }, &.{ 4, 999, 1 }, .bfloat16), .expect_rc = true },
+        .{ .t = makeStridedTensor(0x10000, 0, &.{ 1, 4 }, &.{ 77, 1 }, .bfloat16), .expect_rc = true },
+        .{ .t = makeStridedTensor(0x10000, 0, &.{ 2, 4 }, &.{ 8, 1 }, .bfloat16), .expect_rc = false },
+        .{ .t = makeStridedTensor(0x10000, 0, &.{ 2, 4 }, &.{ 8, 2 }, .bfloat16), .expect_rc = false },
+        .{ .t = makeStridedTensor(0x10000, 64, &.{ 2, 4 }, &.{ -4, 1 }, .bfloat16), .expect_rc = false },
+        .{ .t = bad_neg, .expect_rc = false },
+        .{ .t = bad_i64_ovf, .expect_rc = false },
+    };
+
+    for (cases) |c| {
+        const from_layout = (op_contract.layoutOf(c.t.facts()) catch null) == .row_contiguous;
+        try testing.expectEqual(c.expect_rc, from_layout);
+        try testing.expectEqual(from_layout, c.t.isRowContiguous());
+    }
 }

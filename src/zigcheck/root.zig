@@ -33,12 +33,16 @@ pub const Allow = struct {
 pub const NameMatcher = union(enum) {
     exact: []const u8,
     prefix: []const u8,
+    /// Matches `prefix` followed by at least one identifier char whose first char is ASCII uppercase
+    /// (e.g. `.camel_prefix = "validate"` matches `validateRope`, not `validate`).
+    camel_prefix: []const u8,
     suffix: []const u8,
 
     pub fn matches(self: NameMatcher, name: []const u8) bool {
         return switch (self) {
             .exact => |s| std.mem.eql(u8, name, s),
             .prefix => |s| std.mem.startsWith(u8, name, s),
+            .camel_prefix => |s| name.len > s.len and std.mem.startsWith(u8, name, s) and std.ascii.isUpper(name[s.len]),
             .suffix => |s| std.mem.endsWith(u8, name, s),
         };
     }
@@ -50,10 +54,31 @@ pub const NamesOnlyInOwners = struct {
     exclude: []const NameMatcher = &.{},
 };
 
+/// Inverted position-based rule: every occurrence of a listed field name (from `ast.collectNameTokens`)
+/// outside owners is a hit unless its `ast.tokenPosition` is in `passing_positions`.
+pub const NoBinopOnField = struct {
+    fields: []const []const u8,
+    passing_positions: []const ast.Position = &.{ .container_field_decl, .struct_init_field_name },
+};
+
+/// Requires every `pub fn` in scope taking `*param_type` to enter through the declared route/validate
+/// sequence (or a valid same-file forward to a checked function), failing closed on `anytype`,
+/// same-file type aliases, and non-canonical pointer forms.
+pub const FnRequires = struct {
+    param_type: []const u8,
+    before: []const []const u8 = &.{},
+    first: []const u8,
+    require_route_switch: bool = true,
+    forbidden_after: []const []const u8 = &.{},
+    forbid_vt_kind_after: bool = true,
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
     names_only_in_owners: NamesOnlyInOwners,
+    no_binop_on_field: NoBinopOnField,
+    fn_requires: FnRequires,
 };
 
 /// One owner-rule row in `table.zig`.
