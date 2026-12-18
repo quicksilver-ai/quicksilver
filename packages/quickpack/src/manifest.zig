@@ -2130,6 +2130,11 @@ test "Q1 distinguishes partial v2 locks from legacy v1" {
     const partial_fp = try partial.fingerprint(&m, "metal", null, true, recipes);
     const v1_fp = try v1.fingerprint(&m, "metal", null, true, recipes);
     try std.testing.expectEqualStrings(&partial_fp, &v1_fp);
+    // Golden resolution fingerprint pinned on unmodified base before digest-framing refactor.
+    try std.testing.expectEqualStrings(
+        "abd605064242a9d5dbbd351773b96bb7fed5133e36208947365c30b8a2f94a3b",
+        &v1_fp,
+    );
 }
 
 test "Q1 migrate v1, bind target and build mode, canonical round trip" {
