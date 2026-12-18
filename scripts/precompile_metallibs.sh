@@ -103,6 +103,7 @@ strip_metal_comments() {
             n = length(line)
             i = 1
             in_str = 0
+            in_num = 0
             quote = ""
             prev = ""
             while (i <= n) {
@@ -123,13 +124,14 @@ strip_metal_comments() {
                         if (c == quote) in_str = 0
                         i++
                     }
-                } else if (c == sq && prev ~ /[0-9A-Za-z_]/) {
-                    # C++14 digit separator such as 1_000 style quotes, not a char literal
+                } else if (c == sq && in_num && substr(line, i + 1, 1) ~ /[0-9A-Fa-f]/) {
+                    # C++14 digit separator inside a numeric literal (never a prefixed char literal like u8'\''/*'\'')
                     out = out c
                     prev = c
                     i++
                 } else if (c == "\"" || c == sq) {
                     in_str = 1
+                    in_num = 0
                     quote = c
                     out = out c
                     prev = c
@@ -138,10 +140,16 @@ strip_metal_comments() {
                     break
                 } else if (c == "/" && substr(line, i + 1, 1) == "*") {
                     in_block = 1
+                    in_num = 0
                     out = out " "
                     prev = " "
                     i += 2
                 } else {
+                    if (in_num) {
+                        if (c !~ /[0-9A-Fa-fXxBb.]/) in_num = 0
+                    } else if (c ~ /[0-9]/ && prev !~ /[A-Za-z0-9_]/) {
+                        in_num = 1
+                    }
                     out = out c
                     prev = c
                     i++
@@ -339,19 +347,78 @@ EOF
     } | sha256_stdin_hex
 }
 
-make_escape() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/ /\\ /g' -e 's/#/\\#/g'
+# Escape a depfile target/prerequisite to match Zig 0.17.1 std/Build/Cache/DepTokenizer.zig.
+# Any path Zig's DepTokenizer cannot round-trip fails closed with an error naming the path.
+depfile_escape_target() {
+    DEP_PATH="$1" LC_ALL=C awk '
+        BEGIN {
+            p = ENVIRON["DEP_PATH"]
+            if (length(p) == 0 || index(p, "\n") > 0 || index(p, "\r") > 0 || index(p, "\t") > 0 || index(p, ":") > 0) {
+                printf "[quicksilver] ERROR: depfile target path cannot round-trip through Zig DepTokenizer: %s\n", p > "/dev/stderr"
+                exit 1
+            }
+            out = ""
+            n = length(p)
+            for (i = 1; i <= n; i++) {
+                c = substr(p, i, 1)
+                if (c == "\\") out = out "\\\\"
+                else if (c == " ") out = out "\\ "
+                else if (c == "#") out = out "\\#"
+                else if (c == "$") out = out "$$"
+                else out = out c
+            }
+            printf "%s", out
+        }
+    '
 }
 
-# Write a Make depfile: <OUT_ZIG>: <source> <include> ... (Make-escaped).
+depfile_escape_prereq() {
+    DEP_PATH="$1" LC_ALL=C awk '
+        BEGIN {
+            p = ENVIRON["DEP_PATH"]
+            if (length(p) == 0 || substr(p, 1, 1) == "\"" || index(p, "\n") > 0 || index(p, "\r") > 0 || index(p, "\t") > 0 || index(p, "\\") > 0) {
+                printf "[quicksilver] ERROR: depfile prerequisite path cannot round-trip through Zig DepTokenizer: %s\n", p > "/dev/stderr"
+                exit 1
+            }
+            out = ""
+            n = length(p)
+            for (i = 1; i <= n; i++) {
+                c = substr(p, i, 1)
+                if (c == " ") out = out "\\ "
+                else out = out c
+            }
+            printf "%s", out
+        }
+    '
+}
+
+# Write a Zig DepTokenizer-exact depfile: <OUT_ZIG>: <source> <include> ...
 write_depfile() {
     [ -n "$DEPFILE" ] || return 0
-    local src p k esc
+    local src p k esc target_esc item_esc
     mkdir -p "$(dirname "$DEPFILE")"
+    if ! target_esc="$(depfile_escape_target "$OUT_ZIG")"; then
+        rm -f "${DEPFILE}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
+        exit 1
+    fi
     esc=""
+    local seen_deps=()
+    local already d
     if [ "${#S_PATHS[@]}" -gt 0 ]; then
         for src in "${S_PATHS[@]}"; do
-            esc="${esc} $(make_escape "$src")"
+            already=0
+            if [ "${#seen_deps[@]}" -gt 0 ]; then
+                for d in "${seen_deps[@]}"; do
+                    [ "$d" = "$src" ] && { already=1; break; }
+                done
+            fi
+            [ "$already" -eq 1 ] && continue
+            seen_deps+=("$src")
+            if ! item_esc="$(depfile_escape_prereq "$src")"; then
+                rm -f "${DEPFILE}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
+                exit 1
+            fi
+            esc="${esc} ${item_esc}"
         done
     fi
     k=0
@@ -359,15 +426,79 @@ write_depfile() {
         if [ -n "${S_INCLUDES[$k]}" ]; then
             while IFS= read -r p; do
                 [ -n "$p" ] || continue
-                esc="${esc} $(make_escape "$p")"
+                already=0
+                if [ "${#seen_deps[@]}" -gt 0 ]; then
+                    for d in "${seen_deps[@]}"; do
+                        [ "$d" = "$p" ] && { already=1; break; }
+                    done
+                fi
+                [ "$already" -eq 1 ] && continue
+                seen_deps+=("$p")
+                if ! item_esc="$(depfile_escape_prereq "$p")"; then
+                    rm -f "${DEPFILE}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
+                    exit 1
+                fi
+                esc="${esc} ${item_esc}"
             done <<EOF
 ${S_INCLUDES[$k]}
 EOF
         fi
         k=$((k + 1))
     done
-    printf '%s:%s\n' "$(make_escape "$OUT_ZIG")" "$esc" > "${DEPFILE}.tmp"
+    printf '%s:%s\n' "$target_esc" "$esc" > "${DEPFILE}.tmp"
     mv "${DEPFILE}.tmp" "$DEPFILE"
+}
+
+parse_compiler_depfile() {
+    python3 - "$1" "$2" <<'PY'
+import os, sys
+
+dep_path, src_path = sys.argv[1], sys.argv[2]
+src_real = os.path.realpath(src_path)
+text = open(dep_path, "r", encoding="utf-8", errors="surrogateescape").read()
+text = text.replace("\\\r\n", " ").replace("\\\n", " ")
+_, sep, rhs = text.partition(":")
+if not sep:
+    sys.exit(0)
+
+tokens = []
+buf = []
+i = 0
+n = len(rhs)
+while i < n:
+    c = rhs[i]
+    if c == "\\" and i + 1 < n and rhs[i + 1] in (" ", "#", "\\", "\t"):
+        buf.append(rhs[i + 1])
+        i += 2
+    elif c == "$" and i + 1 < n and rhs[i + 1] == "$":
+        buf.append("$")
+        i += 2
+    elif c in (" ", "\t", "\r", "\n"):
+        if buf:
+            tokens.append("".join(buf))
+            buf = []
+        i += 1
+    else:
+        buf.append(c)
+        i += 1
+if buf:
+    tokens.append("".join(buf))
+
+skip_prefixes = ("/System/", "/usr/include/", "/Applications/Xcode", "/Library/Developer/")
+out = []
+seen = set()
+for tok in tokens:
+    if not tok or not os.path.isfile(tok):
+        continue
+    real = os.path.realpath(tok)
+    if real == src_real or ".xctoolchain/" in real or real.startswith(skip_prefixes):
+        continue
+    if real not in seen:
+        seen.add(real)
+        out.append(real)
+for item in sorted(out):
+    sys.stdout.write(item + "\n")
+PY
 }
 
 write_receipt() {
@@ -433,9 +564,9 @@ EOF
 }
 
 if [ "$#" -eq 0 ]; then
-    write_stub
-    write_depfile
-    exit 0
+    echo "[quicksilver] ERROR: precompile_metallibs.sh requires at least one shader input" >&2
+    rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+    exit 1
 fi
 
 S_ARG_PATHS=()
@@ -671,6 +802,11 @@ fi
 
 # Probe 2: prefer -fmetal-math-mode=safe / -fmetal-math-mode=fast (exact match to MTLMathModeSafe/Fast),
 # falling back to -fmath-mode=safe / -fno-fast-math on older toolchains. Always pass -O2.
+HAS_METAL_MD=0
+if "$METAL_BIN" $METAL32_STD -MMD -MF "${TMP_DIR}/probe32.d" -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32_md.air" >/dev/null 2>&1 \
+   && [ -s "${TMP_DIR}/probe32.d" ]; then
+    HAS_METAL_MD=1
+fi
 if "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=safe -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_safe.air" >/dev/null 2>&1 \
    && "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=fast -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_fast.air" >/dev/null 2>&1; then
     PRECISE_FLAG="-O2 -fmetal-math-mode=safe"
@@ -764,9 +900,17 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
         lib_path="${OUT_DIR}/${lib_file}"
         err_path="${TMP_DIR}/${key}.err"
         ok_path="${TMP_DIR}/${key}.ok"
-        rm -f "$air_path" "$err_path" "$ok_path" "$lib_path"
+        dep_path="${TMP_DIR}/${key}.d"
+        rm -f "$air_path" "$err_path" "$ok_path" "$lib_path" "$dep_path"
         (
-            if "$METAL_BIN" ${JOB_FLAGS[$j]} -I "$inc_dir" -c "$src" -o "$air_path" >"$err_path" 2>&1 \
+            if [ "$HAS_METAL_MD" -eq 1 ]; then
+                metal_ok=0
+                "$METAL_BIN" ${JOB_FLAGS[$j]} -I "$inc_dir" -MMD -MF "$dep_path" -c "$src" -o "$air_path" >"$err_path" 2>&1 && metal_ok=1
+            else
+                metal_ok=0
+                "$METAL_BIN" ${JOB_FLAGS[$j]} -I "$inc_dir" -c "$src" -o "$air_path" >"$err_path" 2>&1 && metal_ok=1
+            fi
+            if [ "$metal_ok" -eq 1 ] \
                && "$METALLIB_BIN" "$air_path" -o "$lib_path" >>"$err_path" 2>&1 \
                && [ -s "$lib_path" ]; then
                 touch "$ok_path"
@@ -791,6 +935,15 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
         if [ -f "$ok_path" ] && [ -s "$lib_path" ]; then
             JOB_STATE[$j]="compiled"
             JOB_ARTIFACT_SHA[$j]="$(compute_sha256_hex "$lib_path")"
+            dep_path="${TMP_DIR}/${key}.d"
+            if [ "$HAS_METAL_MD" -eq 1 ] && [ -s "$dep_path" ]; then
+                sidx="${JOB_SHADER[$j]}"
+                md_incs="$(parse_compiler_depfile "$dep_path" "${S_PATHS[$sidx]}")"
+                if [ -n "$md_incs" ]; then
+                    merged="$(printf '%s\n%s\n' "${S_INCLUDES[$sidx]}" "$md_incs" | LC_ALL=C awk 'NF && !seen[$0]++' | LC_ALL=C sort)"
+                    S_INCLUDES[$sidx]="$merged"
+                fi
+            fi
         else
             NUM_FAILED=$((NUM_FAILED + 1))
             JOB_STATE[$j]="failed"
@@ -854,4 +1007,5 @@ EOF
 } > "${OUT_ZIG}.tmp"
 
 mv "${OUT_ZIG}.tmp" "${OUT_ZIG}"
+write_depfile
 write_receipt

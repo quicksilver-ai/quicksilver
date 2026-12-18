@@ -671,12 +671,15 @@ dep="$TMP/c06z0/deps.d"
 rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
   /bin/bash "$PRECOMPILE" "$out_dir" --depfile "$dep" >"$TMP/c06z0.out" 2>"$TMP/c06z0.err" || rc=$?
-if [ "$rc" -eq 0 ] && [ -f "$dep" ] && [ -f "$out_dir/precompiled_metallibs.zig" ] \
-   && grep -q 'entries: \[\]const Entry = &.{}' "$out_dir/precompiled_metallibs.zig" \
-   && grep -q "^$out_dir/precompiled_metallibs.zig:\$" "$dep"; then
-  pass "C06z0 zero-shader --depfile succeeds"
+rc_nod=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$TMP/c06z0-nod/out" >"$TMP/c06z0-nod.out" 2>"$TMP/c06z0-nod.err" || rc_nod=$?
+if [ "$rc" -ne 0 ] && [ "$rc_nod" -ne 0 ] && [ ! -f "$dep" ] && [ ! -f "$out_dir/precompiled_metallibs.zig" ] \
+   && grep -q 'requires at least one shader input' "$TMP/c06z0.err" \
+   && grep -q 'requires at least one shader input' "$TMP/c06z0-nod.err"; then
+  pass "C06z0 zero-shader invocation fails closed (with and without --depfile)"
 else
-  fail "C06z0 zero-shader --depfile succeeds" "exit=$rc err=$(cat "$TMP/c06z0.err" 2>/dev/null || true) dep=$(cat "$dep" 2>/dev/null || true)"
+  fail "C06z0 zero-shader invocation fails closed (with and without --depfile)" "exit=$rc/$rc_nod err=$(cat "$TMP/c06z0.err" "$TMP/c06z0-nod.err" 2>/dev/null || true)"
 fi
 
 absent_tools="$TMP/absent-tools"
@@ -784,6 +787,176 @@ then
   pass "C06ac digit separator before Metal 4 include"
 else
   fail "C06ac digit separator before Metal 4 include" "exit=$rc err=$(cat "$TMP/c06ac.err" 2>/dev/null || true)"
+fi
+
+mkdir -p "$TMP/src4ad"
+cat > "$TMP/src4ad/prefix_char.metal" <<'EOF'
+constant int a = u8'/*';
+constant int b = L'/*';
+#include <metal_tensor>
+kernel void k() {}
+EOF
+out_dir="$TMP/c06ad/out"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/src4ad/prefix_char.metal" 2>"$TMP/c06ad.err" || rc=$?
+if [ "$rc" -eq 0 ] && grep -q "unverified: .*prefix_char.metal (Metal 4 SDK" "$TMP/c06ad.err"; then
+  pass "C06ad u8'/*' char literal does not hide following #include"
+else
+  fail "C06ad u8'/*' char literal does not hide following #include" "exit=$rc err=$(cat "$TMP/c06ad.err" 2>/dev/null || true)"
+fi
+
+# Real zig build DepTokenizer round-trip tests on paths with #, $, and spaces.
+dep_mock="$TMP/dep-mock"
+mkdir -p "$dep_mock"
+cp "$mock_tools/xcrun" "$mock_tools/metallib" "$dep_mock/"
+cat > "$dep_mock/metal" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "Apple metal version 32023.1 (mock)"
+  exit 0
+fi
+out=""; src=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -c) src="$2"; shift 2 ;;
+    -I|-MF) shift 2 ;;
+    -std=metal4*) shift ;;
+    *) shift ;;
+  esac
+done
+case "$src" in
+  *probe*) ;;
+  *) [ -n "${MOCK_LOG:-}" ] && printf 'metal %s\n' "$src" >> "$MOCK_LOG" ;;
+esac
+[ -n "$out" ] || exit 1
+printf 'air\n' > "$out"
+exit 0
+EOF
+chmod 755 "$dep_mock/xcrun" "$dep_mock/metal" "$dep_mock/metallib"
+
+run_zig_dep_case() {
+  local label="$1" shader_rel="$2" hdr_rel="$3" cache_dir="$4"
+  local proj="$TMP/zdep-$label"
+  local log="$TMP/zdep-$label.log"
+  mkdir -p "$proj/scripts" "$proj/$(dirname "$shader_rel")" "$proj/$(dirname "$hdr_rel")"
+  cp "$PRECOMPILE" "$proj/scripts/precompile_metallibs.sh"
+  chmod 755 "$proj/scripts/precompile_metallibs.sh"
+  local inc_rel="${hdr_rel#src/}"
+  printf '#include "%s"\nkernel void k() {}\n' "$inc_rel" > "$proj/$shader_rel"
+  printf '// v1\n' > "$proj/$hdr_rel"
+  cat > "$proj/build.zig" <<ZIG
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const cmd = b.addSystemCommand(&.{"bash"});
+    cmd.setName("precompile-metallibs");
+    cmd.addFileArg(b.path("scripts/precompile_metallibs.sh"));
+    _ = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
+    cmd.addArg("--depfile");
+    _ = cmd.addDepFileOutputArg("precompiled_metallibs.d");
+    cmd.addArg("--shader");
+    cmd.addFileArg2(b.path("${shader_rel}"), .{ .suffix = ":precise" });
+    const step = b.step("precompile-only", "depfile roundtrip");
+    step.dependOn(&cmd.step);
+}
+ZIG
+  local rc1=0 rc2=0 rc3=0 n1=0 n2=0 n3=0
+  (cd "$proj" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" MOCK_LOG="$log" \
+    zig build precompile-only --cache-dir "$cache_dir" >"$TMP/zdep-$label-1.out" 2>&1) || rc1=$?
+  [ -f "$log" ] && n1="$(wc -l < "$log" | tr -d ' ')"
+  printf '// v2\n' > "$proj/$hdr_rel"
+  (cd "$proj" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" MOCK_LOG="$log" \
+    zig build precompile-only --cache-dir "$cache_dir" >"$TMP/zdep-$label-2.out" 2>&1) || rc2=$?
+  [ -f "$log" ] && n2="$(wc -l < "$log" | tr -d ' ')"
+  (cd "$proj" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" MOCK_LOG="$log" \
+    zig build precompile-only --cache-dir "$cache_dir" >"$TMP/zdep-$label-3.out" 2>&1) || rc3=$?
+  [ -f "$log" ] && n3="$(wc -l < "$log" | tr -d ' ')"
+  if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$rc3" -eq 0 ] && [ "$n1" -eq 1 ] && [ "$n2" -eq 2 ] && [ "$n3" -eq 2 ]; then
+    pass "C06ae-$label real zig build depfile round-trips and invalidates on header edit"
+  else
+    fail "C06ae-$label real zig build depfile round-trips and invalidates on header edit" \
+      "rc=$rc1/$rc2/$rc3 runs=$n1/$n2/$n3 out1=$(cat "$TMP/zdep-$label-1.out" 2>/dev/null) out2=$(cat "$TMP/zdep-$label-2.out" 2>/dev/null)"
+  fi
+}
+
+run_zig_dep_case "hash" "src/s#1.metal" "src/h#d/hdr#1.h" "$TMP/cache#dir"
+run_zig_dep_case "dollar" "src/s\$1.metal" "src/d\$sub/h\$1.h" "$TMP/cache\$dir2"
+run_zig_dep_case "space" "src/my shader.metal" "src/my dir/my hdr.h" "$TMP/cache space"
+
+# Unrepresentable depfile paths fail closed with a clear error naming the path.
+mkdir -p "$TMP/bad-bs"
+printf 'kernel void k() {}\n' > "$TMP/bad-bs/bad\\shader.metal"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$TMP/c06af-bs/out" --depfile "$TMP/c06af-bs/deps.d" --shader "$TMP/bad-bs/bad\\shader.metal:precise" \
+  2>"$TMP/c06af-bs.err" || rc=$?
+if [ "$rc" -ne 0 ] && grep -Fq 'cannot round-trip through Zig DepTokenizer' "$TMP/c06af-bs.err" \
+   && grep -Fq 'bad\shader.metal' "$TMP/c06af-bs.err" && [ ! -f "$TMP/c06af-bs/deps.d" ]; then
+  pass "C06af1 backslash prerequisite path fails closed naming path"
+else
+  fail "C06af1 backslash prerequisite path fails closed naming path" "exit=$rc err=$(cat "$TMP/c06af-bs.err" 2>/dev/null || true)"
+fi
+
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$TMP/c06af:colon/out" --depfile "$TMP/c06af-colon.d" --shader "$TMP/src/good.metal:precise" \
+  2>"$TMP/c06af-colon.err" || rc=$?
+if [ "$rc" -ne 0 ] && grep -Fq 'cannot round-trip through Zig DepTokenizer' "$TMP/c06af-colon.err" \
+   && grep -Fq 'c06af:colon' "$TMP/c06af-colon.err" && [ ! -f "$TMP/c06af-colon.d" ]; then
+  pass "C06af2 colon target path fails closed naming path"
+else
+  fail "C06af2 colon target path fails closed naming path" "exit=$rc err=$(cat "$TMP/c06af-colon.err" 2>/dev/null || true)"
+fi
+
+# Compiler -MMD -MF header discovery merges into both depfile and receipt.
+md_mock="$TMP/md-mock"
+mkdir -p "$md_mock" "$TMP/src4ag"
+cp "$mock_tools/xcrun" "$mock_tools/metallib" "$md_mock/"
+printf '// discovered via -MMD\n' > "$TMP/src4ag/md_extra.h"
+printf 'kernel void k() {}\n' > "$TMP/src4ag/md_shader.metal"
+cat > "$md_mock/metal" <<EOF
+#!/bin/sh
+if [ "\$1" = "--version" ]; then
+  echo "Apple metal version 32023.1 (mock-md)"
+  exit 0
+fi
+out=""; src=""; mf=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    -c) src="\$2"; shift 2 ;;
+    -MF) mf="\$2"; shift 2 ;;
+    -I) shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "\$out" ] || exit 1
+printf 'air\n' > "\$out"
+if [ -n "\$mf" ]; then
+  case "\$src" in
+    *probe*) printf '%s: %s\n' "\$out" "\$src" > "\$mf" ;;
+    *) printf '%s: %s %s\n' "\$out" "\$src" "$TMP/src4ag/md_extra.h" > "\$mf" ;;
+  esac
+fi
+exit 0
+EOF
+chmod 755 "$md_mock/xcrun" "$md_mock/metal" "$md_mock/metallib"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$md_mock:/usr/bin:/bin" MOCK_TOOLS="$md_mock" \
+  /bin/bash "$PRECOMPILE" "$TMP/c06ag/out" --depfile "$TMP/c06ag/deps.d" --shader "$TMP/src4ag/md_shader.metal:precise" \
+  2>"$TMP/c06ag.err" || rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'md_extra.h' "$TMP/c06ag/deps.d" \
+   && python3 - "$TMP/c06ag/out/precompiled_metallibs.receipt.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+incs = [i["path"] for i in doc["evidence"][0]["includes"]]
+assert any(p.endswith("md_extra.h") for p in incs), incs
+PY
+then
+  pass "C06ag metal -MMD -MF headers merge into depfile and receipt"
+else
+  fail "C06ag metal -MMD -MF headers merge into depfile and receipt" "exit=$rc err=$(cat "$TMP/c06ag.err" 2>/dev/null || true)"
 fi
 
 c18_tools="$TMP/c18-tools"
