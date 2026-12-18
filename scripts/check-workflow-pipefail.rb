@@ -4,6 +4,7 @@
 # Reads only what the runner loads: real *.yml/*.yaml files in <arg>/workflows.
 
 require "yaml"
+require "shellwords"
 
 ALLOWED_SHELL = "bash -eo pipefail {0}".freeze
 RUNNER_DEFAULT = "bash -e {0}".freeze
@@ -11,6 +12,8 @@ ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact)
 ALLOWED_DEFAULTS_KEYS = ["run"].freeze
 ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
+ALLOWED_API_CURL_WORKFLOWS = ["darkbloom-route.yml"].freeze
+SHELL_LEADING_KEYWORDS = %w[if then elif else do while until ! command env exec time sudo].freeze
 
 def real_dir?(path)
   File.lstat(path).directory?
@@ -145,6 +148,120 @@ def check_step_shell(file, key_path, step, job_run, wf_run, job_path, errs)
   errs << "#{file}: #{key_path}.shell: effective shell must equal #{ALLOWED_SHELL.inspect} (got #{got})"
 end
 
+def tokenize_shell_segment(seg)
+  Shellwords.shellsplit(seg)
+rescue ArgumentError
+  seg.scan(/"[^"]*"|'[^']*'|\S+/).map { |t| t.sub(/\A(["'])(.*)\1\z/, '\2') }
+end
+
+def strip_shell_comment(line)
+  in_single = false
+  in_double = false
+  escaped = false
+  line.each_char.with_index do |ch, idx|
+    if escaped
+      escaped = false
+      next
+    end
+    if ch == "\\" && !in_single
+      escaped = true
+      next
+    end
+    if ch == "'" && !in_double
+      in_single = !in_single
+    elsif ch == '"' && !in_single
+      in_double = !in_double
+    elsif ch == "#" && !in_single && !in_double && (idx == 0 || line[idx - 1] =~ /\s/)
+      return line[0...idx]
+    end
+  end
+  line
+end
+
+def check_step_downloads(file, key_path, run_script, errs)
+  return unless run_script.is_a?(String)
+  allow_api_curl = ALLOWED_API_CURL_WORKFLOWS.include?(File.basename(file))
+  joined = run_script.gsub(/\\\r?\n/, " ")
+  empty_vars = {}
+
+  joined.each_line do |raw_line|
+    line = strip_shell_comment(raw_line).strip
+    next if line.empty?
+
+    if line =~ /\A(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(""|''|\s*\z)/
+      empty_vars[Regexp.last_match(1)] = true
+    elsif line =~ /\A(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\S+/
+      empty_vars.delete(Regexp.last_match(1))
+    end
+
+    line.split(/(?:&&|\|\||[;|`]|\$\(|\()/).each do |raw_seg|
+      seg = raw_seg.strip.sub(/\A\)+/, "").sub(/\)+?\z/, "").strip
+      next if seg.empty?
+      tokens = tokenize_shell_segment(seg)
+      next if tokens.empty?
+
+      idx = 0
+      while idx < tokens.length
+        tok = tokens[idx]
+        if tok =~ /\A[A-Za-z_][A-Za-z0-9_]*=/ || SHELL_LEADING_KEYWORDS.include?(tok)
+          idx += 1
+        elsif tok == "-u" && idx > 0 && tokens[idx - 1] == "env"
+          idx += 2
+        else
+          break
+        end
+      end
+      next if idx >= tokens.length
+
+      cmd = tokens[idx]
+      base_cmd = File.basename(cmd)
+      args = tokens[(idx + 1)..] || []
+
+      if base_cmd == "wget"
+        errs << "#{file}: #{key_path}.run: direct wget is forbidden; use scripts/ci/fetch-pinned.sh"
+      elsif base_cmd == "curl" && !allow_api_curl
+        errs << "#{file}: #{key_path}.run: direct curl is forbidden; use scripts/ci/fetch-pinned.sh"
+      elsif %w[bash sh].include?(base_cmd) && (c_idx = args.index { |a| a =~ /\A-[A-Za-z]*c[A-Za-z]*\z/ }) && args[c_idx + 1]
+        check_step_downloads(file, key_path, args[c_idx + 1], errs)
+      elsif base_cmd == "eval" && !args.empty?
+        check_step_downloads(file, key_path, args.join(" "), errs)
+      end
+
+      fetch_args = nil
+      if cmd.end_with?("scripts/ci/fetch-pinned.sh")
+        fetch_args = args
+      elsif %w[bash sh].include?(base_cmd)
+        script_idx = args.index { |a| a.end_with?("scripts/ci/fetch-pinned.sh") }
+        fetch_args = args[(script_idx + 1)..] if script_idx
+      end
+      if fetch_args
+        if fetch_args.length != 3 || fetch_args.any?(&:empty?)
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires URL SHA256 OUT (got #{fetch_args.inspect})"
+        else
+          url_arg, sha_arg, _out_arg = fetch_args
+          if !url_arg.include?("$") && !url_arg.start_with?("https://")
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh URL must start with https:// (got #{url_arg.inspect})"
+          end
+          if !sha_arg.include?("$")
+            unless sha_arg.match?(/\A[0-9a-f]{64}\z/)
+              errs << "#{file}: #{key_path}.run: fetch-pinned.sh SHA256 must be 64 lowercase hex (got #{sha_arg.inspect})"
+            end
+          elsif sha_arg =~ /\A\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?\z/ && empty_vars[Regexp.last_match(1)]
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh SHA256 variable #{sha_arg} is empty"
+          end
+        end
+      end
+
+      is_pip_install =
+        (%w[pip pip3].include?(base_cmd) && args.include?("install")) ||
+        (%w[python python3].include?(base_cmd) && args.each_cons(3).any? { |a, b, c| a == "-m" && b == "pip" && c == "install" })
+      if is_pip_install && !args.include?("--require-hashes")
+        errs << "#{file}: #{key_path}.run: pip install must pass --require-hashes"
+      end
+    end
+  end
+end
+
 def check_workflow(file, doc, names, errs)
   unless doc.is_a?(Hash)
     errs << "#{file}: root: must be a mapping"
@@ -187,6 +304,7 @@ def check_workflow(file, doc, names, errs)
         check_uses(file, sp, step["uses"], :step, names, errs) if step.key?("uses")
         if step.key?("run")
           check_step_shell(file, sp, step, job_run, wf_run, jp, errs)
+          check_step_downloads(file, sp, step["run"], errs)
         elsif step.key?("shell")
           errs << "#{file}: #{sp}.shell: shell on a step without run"
         end

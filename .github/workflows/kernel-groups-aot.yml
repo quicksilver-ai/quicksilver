@@ -25,7 +25,8 @@ jobs:
       - name: Install pinned Zig 0.17.1
         run: |
           ZIG_VER="0.17.1"
-          curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" -o zig.tar.xz
+          ZIG_SHA256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+          bash scripts/ci/fetch-pinned.sh "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" "$ZIG_SHA256" zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-x86_64-linux-${ZIG_VER}/zig" version
@@ -47,7 +48,7 @@ jobs:
 
       - name: Install pinned NVRTC 12.6.85 (no GPU required)
         run: |
-          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/cuda" nvidia-cuda-nvrtc-cu12==12.6.85
+          python3 -m pip install --only-binary=:all: --require-hashes --no-deps -r scripts/ci/nvrtc-12.6.85.requirements.txt --target "$RUNNER_TEMP/cuda"
           echo "NVRTC_LIB=$RUNNER_TEMP/cuda/nvidia/cuda_nvrtc/lib/libnvrtc.so.12" >> "$GITHUB_ENV"
 
       - name: Run quickgroup-common tests and AOT compile checks (CUDA, NVRTC, RDNA 4, CDNA3, IR)
@@ -67,7 +68,8 @@ jobs:
       - name: Install pinned Zig 0.17.1
         run: |
           ZIG_VER="0.17.1"
-          curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-macos-${ZIG_VER}.tar.xz" -o zig.tar.xz
+          ZIG_SHA256="75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
+          bash scripts/ci/fetch-pinned.sh "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-macos-${ZIG_VER}.tar.xz" "$ZIG_SHA256" zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version

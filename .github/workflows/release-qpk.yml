@@ -61,8 +61,7 @@ jobs:
           fi
           cd "$(mktemp -d "$RUNNER_TEMP/qpk.XXXXXX")"
           dist=zig-${{ matrix.zig }}-0.17.1
-          curl -fsSL --proto '=https' "https://ziglang.org/download/0.17.1/$dist.tar.xz" -o zig.tar.xz
-          echo "$SHA256  zig.tar.xz" | shasum -a 256 -c -
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" "https://ziglang.org/download/0.17.1/$dist.tar.xz" "$SHA256" zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/$dist" >> "$GITHUB_PATH"
       - name: Run native Quickpack and Quickdevice tests

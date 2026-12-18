@@ -1,0 +1,5 @@
+# Pinned PyPI wheel hashes for nvidia-cuda-nvrtc-cu12==12.6.85 (no transitive deps).
+nvidia-cuda-nvrtc-cu12==12.6.85 \
+    --hash=sha256:800927308ccc5dd6246d3f61f7fcef2ed7ec4e59e199090d360d3293f78bd5a2 \
+    --hash=sha256:3f3134f50963882373063901657554f230bedf6039d30b09f6be55c64c993a37 \
+    --hash=sha256:a419e2c95e75b88b602f8bb66f82a6c5651e8475a509841c958486b1b71510bf
