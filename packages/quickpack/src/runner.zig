@@ -14,6 +14,8 @@ const std = @import("std");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runtime_mod = @import("runtime.zig");
+const store = @import("store.zig");
+const dep_manifest = @import("dep_manifest.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -166,18 +168,28 @@ pub fn runScriptWithOverrides(
         }
     }
 
+    var dep_store_opt = store.Store.openOptional(allocator, ".", .live) catch null;
+    defer if (dep_store_opt) |*s| s.close();
     for (m.deps.items) |*d| {
         const up = try toEnvIdent(allocator, d.name);
         defer allocator.free(up);
         const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ d.kind.envPrefix(), up });
         defer allocator.free(key);
-        const rel = try d.installRelPath(allocator);
+        const rel = try store.lockInstallPath(allocator, d.kind, d.name);
         defer allocator.free(rel);
         const abs = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd_path, rel });
         defer allocator.free(abs);
         try env.put(key, abs);
 
-        if (manifest.loadDepEntrypoint(allocator, io, d, rel, active_endpoint) catch null) |ep_val| {
+        var ep_opt: ?manifest.EntrypointSpec = null;
+        if (dep_store_opt) |*s| {
+            if (s.openPackage(d.kind, d.name)) |pkg_val| {
+                var pkg = pkg_val;
+                defer pkg.close();
+                ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, &pkg, active_endpoint) catch null;
+            } else |_| {}
+        }
+        if (ep_opt) |ep_val| {
             var ep = ep_val;
             defer ep.deinit(allocator);
             const lib_key = try std.fmt.allocPrint(allocator, "QPK_ENTRY_{s}_LIB", .{up});

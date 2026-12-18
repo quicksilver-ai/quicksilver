@@ -221,14 +221,23 @@ def contention(root):
 
 
 def corrupt_exchanged_restores_prior(root):
-    for mode in ("payload", "marker"):
+    for mode in ("payload", "marker", "noncanonical"):
         old = seed(root, f"corrupt-exchanged-{mode}")
         run(install, "crash:exchanged")
         require(pending.exists() and journal_meta.exists(), "missing journal state after exchange")
         if mode == "payload":
             (Path(".quickpack") / data).write_bytes(b"corrupted\n")
-        else:
+        elif mode == "marker":
             Path(".quickpack/.qpk-lock").write_bytes(b"not-valid-lock\n")
+        else:
+            # A pending lock naming a non-canonical install_path is refused by
+            # the parser during recovery verification, so the prior snapshot returns.
+            bad = pending.read_bytes().replace(
+                b"install_path: .quickpack/kernels/fixture",
+                b"install_path: .quickpack/libs/fixture")
+            require(bad != pending.read_bytes(), "fixture install_path not rewritten")
+            pending.write_bytes(bad)
+            Path(".quickpack/.qpk-lock").write_bytes(bad)
         for _ in range(2):
             run(install, "crash:locked")
             consistent(old)

@@ -18,12 +18,13 @@ const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const approval = @import("approval.zig");
 const patcher = @import("patcher.zig");
+const store = @import("store.zig");
+const dep_manifest = @import("dep_manifest.zig");
 
 const Allocator = std.mem.Allocator;
 
 const c_sys = struct {
     extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
-    extern "c" fn readlink(path: [*:0]const u8, buf: [*]u8, bufsiz: usize) isize;
     extern "c" fn free(ptr: ?*anyopaque) void;
     extern "c" fn getpid() c_int;
     extern "c" fn rmdir(path: [*:0]const u8) c_int;
@@ -109,14 +110,8 @@ fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8,
     }
 }
 
-/// Computes streaming SHA-256 of a single file using constant 64 KiB memory (safe for 50 GB weights!).
-pub fn sha256File(allocator: Allocator, path: []const u8) FetchError![64]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-
-    const fd = std.posix.openatZ(std.posix.AT.FDCWD, path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return FetchError.IoFailed;
-    defer _ = std.c.close(fd);
-
+/// Computes streaming SHA-256 of an already-open file descriptor.
+fn sha256Fd(fd: std.posix.fd_t) FetchError![64]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var buf: [65536]u8 = undefined;
     while (true) {
@@ -127,6 +122,16 @@ pub fn sha256File(allocator: Allocator, path: []const u8) FetchError![64]u8 {
     var digest: [32]u8 = undefined;
     h.final(&digest);
     return formatHex32(digest);
+}
+
+/// Computes streaming SHA-256 of a single file using constant 64 KiB memory (safe for 50 GB weights!).
+pub fn sha256File(allocator: Allocator, path: []const u8) FetchError![64]u8 {
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+
+    const fd = std.posix.openatZ(std.posix.AT.FDCWD, path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return FetchError.IoFailed;
+    defer _ = std.c.close(fd);
+    return sha256Fd(fd);
 }
 
 const TreeEntryKind = enum { reg, symlink, dir };
@@ -137,57 +142,30 @@ const TreeEntry = struct {
     mode: u32,
 };
 
-fn lstatModeZ(path_z: [*:0]const u8) ?u32 {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            std.posix.AT.FDCWD,
-            path_z,
-            std.os.linux.AT.SYMLINK_NOFOLLOW,
-            .{ .TYPE = true, .MODE = true },
-            &stx,
-        );
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return @as(u32, stx.mode);
-    } else {
-        var st: std.c.Stat = undefined;
-        const rc = std.c.fstatat(std.posix.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW);
-        if (std.posix.errno(rc) != .SUCCESS) return null;
-        return @as(u32, @intCast(st.mode));
-    }
+fn hashMapErr(err: store.OpenError) FetchError {
+    return switch (err) {
+        error.NotInstalled => FetchError.IoFailed,
+        error.PathEscape => FetchError.PathEscape,
+        error.IoFailed => FetchError.IoFailed,
+    };
 }
 
 fn readlinkAllocZ(allocator: Allocator, path_z: [*:0]const u8) FetchError![]u8 {
     var buf: [4096]u8 = undefined;
-    const n = c_sys.readlink(path_z, &buf, buf.len);
+    const n = std.c.readlink(path_z, &buf, buf.len);
     if (n < 0) return FetchError.IoFailed;
     const len: usize = @intCast(n);
     if (len >= buf.len) return FetchError.PathEscape;
     return try allocator.dupe(u8, buf[0..len]);
 }
 
-fn sha256RegularFileNoFollowZ(path_z: [*:0]const u8) FetchError![64]u8 {
-    const fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        path_z,
-        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    ) catch return FetchError.IoFailed;
-    defer _ = std.c.close(fd);
-
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = std.posix.read(fd, &buf) catch return FetchError.IoFailed;
-        if (n == 0) break;
-        h.update(buf[0..n]);
-    }
-    var digest: [32]u8 = undefined;
-    h.final(&digest);
-    return formatHex32(digest);
-}
-
 pub var test_fail_readdir: bool = false;
+
+pub fn pathExists(a: Allocator, dir_path: []const u8, name: []const u8) bool {
+    var dir = store.Dir.openPath(a, dir_path) catch return false;
+    defer dir.close();
+    return if (dir.statChild(name)) |_| true else |_| false;
+}
 
 pub fn readDirEntry(dir: *std.c.DIR) FetchError!?*std.c.dirent {
     const err_ptr = std.c._errno();
@@ -205,17 +183,22 @@ pub fn readDirEntry(dir: *std.c.DIR) FetchError!?*std.c.dirent {
 /// or directory. Covers all regular files and directories (with POSIX permission
 /// bits), symlinks (target bytes, never followed), nested `.git`, and fails closed
 /// on unreadable files/dirs, `readdir` errors, depth > 64, or special files.
+/// The directory case delegates to `hashTreeFd` on the opened folder handle.
 pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-
-    const root_mode = lstatModeZ(path_z.ptr) orelse return FetchError.IoFailed;
-    const root_type = root_mode & std.c.S.IFMT;
-    if (root_type == std.c.S.IFREG) {
-        return sha256RegularFileNoFollowZ(path_z.ptr);
+    var pdir = store.Dir.openPath(allocator, activation.parentDir(path)) catch |err| return hashMapErr(err);
+    defer pdir.close();
+    const base = std.fs.path.basename(std.mem.trimEnd(u8, path, "/"));
+    if (base.len == 0) return FetchError.IoFailed;
+    const meta = store.statAtNoFollow(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
+    if (meta.ftype == std.c.S.IFREG) {
+        const fd = store.openRegularAt(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
+        defer _ = std.c.close(fd);
+        return sha256Fd(fd);
     }
-    if (root_type == std.c.S.IFLNK) {
-        const target = try readlinkAllocZ(allocator, path_z.ptr);
+    if (meta.ftype == std.c.S.IFLNK) {
+        const target = store.readlinkAt(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
         defer allocator.free(target);
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         h.update("L\x00");
@@ -225,14 +208,24 @@ pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
         h.final(&digest);
         return formatHex32(digest);
     }
-    if (root_type != std.c.S.IFDIR) return FetchError.PathEscape;
+    if (meta.ftype != std.c.S.IFDIR) return FetchError.PathEscape;
+    const dir_fd = store.openBeneath(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
+    defer _ = std.c.close(dir_fd);
+    return hashTreeFd(allocator, dir_fd);
+}
 
+/// Hash a directory tree through an open directory handle. Every entry is
+/// opened relative to the handle without following symlinks (file opens use
+/// O_NOFOLLOW | O_NONBLOCK and fstat S_IFREG). Fields entering the digest are
+/// identical to the path-based walk: rel, kind, mode & 0o7757, content hash or
+/// link text.
+pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]u8 {
     var entries: std.ArrayListUnmanaged(TreeEntry) = .empty;
     defer {
         for (entries.items) |e| allocator.free(e.rel);
         entries.deinit(allocator);
     }
-    try collectTreeEntriesRec(allocator, path, "", &entries, 0);
+    try collectTreeEntriesFdRec(allocator, root_fd, "", &entries, 0);
     std.mem.sort(TreeEntry, entries.items, {}, struct {
         fn lessThan(_: void, a: TreeEntry, b: TreeEntry) bool {
             return std.mem.lessThan(u8, a.rel, b.rel);
@@ -241,14 +234,13 @@ pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
 
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     for (entries.items) |entry| {
-        const full_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ path, entry.rel }, 0);
-        defer allocator.free(full_z);
         switch (entry.kind) {
             .reg => {
-                const fh = try sha256RegularFileNoFollowZ(full_z.ptr);
+                const rf = try hashRelFile(allocator, root_fd, entry.rel);
                 // Preserve owner/group/other/exec/world-write/special mode bits while
                 // remaining portable across umask 0022 and 0002 (group-write bit 0o020).
-                const norm_mode: u32 = entry.mode & 0o7757;
+                // The mode is the one fstat gives on the opened fd.
+                const norm_mode: u32 = rf.mode & 0o7757;
                 var mbuf: [16]u8 = undefined;
                 const mstr = std.fmt.bufPrint(&mbuf, "{o}", .{norm_mode}) catch unreachable;
                 h.update("F\x00");
@@ -256,11 +248,11 @@ pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
                 h.update("\x00");
                 h.update(mstr);
                 h.update("\x00");
-                h.update(&fh);
+                h.update(&rf.hash);
                 h.update("\n");
             },
             .symlink => {
-                const target = try readlinkAllocZ(allocator, full_z.ptr);
+                const target = store.readlinkTreeAt(allocator, root_fd, entry.rel) catch |err| return hashMapErr(err);
                 defer allocator.free(target);
                 h.update("L\x00");
                 h.update(entry.rel);
@@ -285,30 +277,26 @@ pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
     return formatHex32(digest);
 }
 
-fn collectTreeEntriesRec(
+const RelFileHash = struct { hash: [64]u8, mode: u32 };
+
+fn hashRelFile(allocator: Allocator, root_fd: std.posix.fd_t, rel: []const u8) FetchError!RelFileHash {
+    const fd = store.openTreeRegular(allocator, root_fd, rel) catch |err| return hashMapErr(err);
+    defer _ = std.c.close(fd);
+    const meta = store.fstatMeta(fd) orelse return FetchError.IoFailed;
+    if (meta.ftype != std.c.S.IFREG) return FetchError.PathEscape;
+    const hash = try sha256Fd(fd);
+    return .{ .hash = hash, .mode = meta.mode };
+}
+
+fn collectTreeEntriesFdRec(
     allocator: Allocator,
-    root: []const u8,
+    dir_fd: std.posix.fd_t,
     rel_prefix: []const u8,
     out: *std.ArrayListUnmanaged(TreeEntry),
     depth: usize,
 ) FetchError!void {
     if (depth > 64) return FetchError.PathEscape;
-    const full_dir = if (rel_prefix.len == 0)
-        try allocator.dupeSentinel(u8, root, 0)
-    else
-        try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, rel_prefix }, 0);
-    defer allocator.free(full_dir);
-
-    const dir_fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        full_dir.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    ) catch return FetchError.IoFailed;
-    const dir = std.c.fdopendir(dir_fd) orelse {
-        _ = std.c.close(dir_fd);
-        return FetchError.IoFailed;
-    };
+    const dir = store.listFd(allocator, dir_fd) catch |err| return hashMapErr(err);
     defer _ = std.c.closedir(dir);
 
     while (try readDirEntry(dir)) |ent| {
@@ -321,19 +309,17 @@ fn collectTreeEntriesRec(
         var transferred = false;
         defer if (!transferred) allocator.free(child_rel);
 
-        const child_full = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, child_rel }, 0);
-        defer allocator.free(child_full);
-
-        const mode = lstatModeZ(child_full.ptr) orelse return FetchError.IoFailed;
-        const ftype = mode & std.c.S.IFMT;
-        if (ftype == std.c.S.IFDIR) {
-            try out.append(allocator, .{ .rel = child_rel, .kind = .dir, .mode = mode & 0o7777 });
+        const meta = store.statAtNoFollow(allocator, dir_fd, name) catch |err| return hashMapErr(err);
+        if (meta.ftype == std.c.S.IFDIR) {
+            try out.append(allocator, .{ .rel = child_rel, .kind = .dir, .mode = meta.mode & 0o7777 });
             transferred = true;
-            try collectTreeEntriesRec(allocator, root, child_rel, out, depth + 1);
-        } else if (ftype == std.c.S.IFREG) {
-            try out.append(allocator, .{ .rel = child_rel, .kind = .reg, .mode = mode & 0o7777 });
+            const sub_fd = store.openBeneath(allocator, dir_fd, name) catch |err| return hashMapErr(err);
+            defer _ = std.c.close(sub_fd);
+            try collectTreeEntriesFdRec(allocator, sub_fd, child_rel, out, depth + 1);
+        } else if (meta.ftype == std.c.S.IFREG) {
+            try out.append(allocator, .{ .rel = child_rel, .kind = .reg, .mode = meta.mode & 0o7777 });
             transferred = true;
-        } else if (ftype == std.c.S.IFLNK) {
+        } else if (meta.ftype == std.c.S.IFLNK) {
             try out.append(allocator, .{ .rel = child_rel, .kind = .symlink, .mode = 0 });
             transferred = true;
         } else {
@@ -342,30 +328,15 @@ fn collectTreeEntriesRec(
     }
 }
 
-fn collectFilesRec(
+fn collectFilesFdRec(
     allocator: Allocator,
-    root: []const u8,
+    dir_fd: std.posix.fd_t,
     rel_prefix: []const u8,
     out: *std.ArrayListUnmanaged([]u8),
     depth: usize,
 ) FetchError!void {
     if (depth > 64) return FetchError.PathEscape;
-    const full_dir = if (rel_prefix.len == 0)
-        try allocator.dupeSentinel(u8, root, 0)
-    else
-        try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, rel_prefix }, 0);
-    defer allocator.free(full_dir);
-
-    const dir_fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        full_dir.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    ) catch return FetchError.IoFailed;
-    const dir = std.c.fdopendir(dir_fd) orelse {
-        _ = std.c.close(dir_fd);
-        return FetchError.IoFailed;
-    };
+    const dir = store.listFd(allocator, dir_fd) catch |err| return hashMapErr(err);
     defer _ = std.c.closedir(dir);
 
     while (try readDirEntry(dir)) |ent| {
@@ -378,18 +349,28 @@ fn collectFilesRec(
         var transferred = false;
         defer if (!transferred) allocator.free(child_rel);
 
-        const child_full = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, child_rel }, 0);
-        defer allocator.free(child_full);
-
-        const ftype = lstatFileTypeZ(child_full.ptr) orelse return FetchError.IoFailed;
-        if (ftype == std.c.S.IFLNK) continue;
-        if (ftype == std.c.S.IFDIR) {
-            try collectFilesRec(allocator, root, child_rel, out, depth + 1);
-        } else if (ftype == std.c.S.IFREG) {
+        const meta = store.statAtNoFollow(allocator, dir_fd, name) catch |err| return hashMapErr(err);
+        if (meta.ftype == std.c.S.IFLNK) continue;
+        if (meta.ftype == std.c.S.IFDIR) {
+            const sub = store.openBeneath(allocator, dir_fd, name) catch |err| return hashMapErr(err);
+            defer _ = std.c.close(sub);
+            try collectFilesFdRec(allocator, sub, child_rel, out, depth + 1);
+        } else if (meta.ftype == std.c.S.IFREG) {
             try out.append(allocator, child_rel);
             transferred = true;
         }
     }
+}
+
+/// Files below a directory handle, relative paths (symlinks skipped, depth <= 64).
+pub fn collectFilesInDir(allocator: Allocator, dir: *const store.Dir) FetchError!std.ArrayListUnmanaged([]u8) {
+    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (out.items) |f| allocator.free(f);
+        out.deinit(allocator);
+    }
+    try collectFilesFdRec(allocator, dir.fd, "", &out, 0);
+    return out;
 }
 
 fn lstatFileTypeZ(path_z: [*:0]const u8) ?u32 {
@@ -460,42 +441,48 @@ fn checkNoEscapingSymlinksRec(
     depth: usize,
 ) FetchError!void {
     if (depth > 64) return FetchError.PathEscape;
-    const dir_z = try allocator.dupeSentinel(u8, dir_path, 0);
-    defer allocator.free(dir_z);
+    var dir = store.Dir.openPath(allocator, dir_path) catch |err| return hashMapErr(err);
+    defer dir.close();
+    return checkNoEscapingSymlinksDir(allocator, &dir, real_subdir_root, "", depth);
+}
 
-    const dir_fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        dir_z.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    ) catch |err| {
-        return if (err == error.SymLinkLoop) FetchError.PathEscape else FetchError.IoFailed;
-    };
+/// Rejects any symlink inside `dir` whose target leaves `real_subdir_root`
+/// (or dangles). Handle-based: each entry is classified with fstatat/statx
+/// and symlinks are read with readlinkat relative to the handle. `real_root`
+/// is the real path of the package folder and `rel_prefix` the path below it.
+pub fn checkNoEscapingSymlinksDir(
+    allocator: Allocator,
+    dir: *const store.Dir,
+    real_subdir_root: []const u8,
+    rel_prefix: []const u8,
+    depth: usize,
+) FetchError!void {
+    if (depth > 64) return FetchError.PathEscape;
+    const list = dir.openList() catch |err| return hashMapErr(err);
+    defer _ = std.c.closedir(list);
 
-    const dir = std.c.fdopendir(dir_fd) orelse {
-        _ = std.c.close(dir_fd);
-        return FetchError.IoFailed;
-    };
-    defer _ = std.c.closedir(dir);
-
-    while (std.c.readdir(dir)) |ent| {
+    while (std.c.readdir(list)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
-        defer allocator.free(child);
-        const child_z = try allocator.dupeSentinel(u8, child, 0);
-        defer allocator.free(child_z);
-
-        const ftype = lstatFileTypeZ(child_z.ptr) orelse return FetchError.IoFailed;
-        if (ftype == std.c.S.IFLNK) {
+        const rel_child = if (rel_prefix.len == 0)
+            try allocator.dupe(u8, name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, name });
+        defer allocator.free(rel_child);
+        const meta = dir.statChild(name) catch |err| return hashMapErr(err);
+        if (meta.ftype == std.c.S.IFLNK) {
             // Reject any symlink whose target escapes `real_subdir_root` (or is dangling).
+            const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ real_subdir_root, rel_child });
+            defer allocator.free(child);
             const target_real = realpathAlloc(allocator, child) catch return FetchError.PathEscape;
             defer allocator.free(target_real);
             if (!isSameOrInside(target_real, real_subdir_root)) {
                 return FetchError.PathEscape;
             }
-        } else if (ftype == std.c.S.IFDIR) {
-            try checkNoEscapingSymlinksRec(allocator, child, real_subdir_root, depth + 1);
+        } else if (meta.ftype == std.c.S.IFDIR) {
+            var sub = dir.openSubdir(name) catch return FetchError.IoFailed;
+            defer sub.close();
+            try checkNoEscapingSymlinksDir(allocator, &sub, real_subdir_root, rel_child, depth + 1);
         }
     }
 }
@@ -766,7 +753,7 @@ pub fn runLicenseCheck(
     policy_opt: ?*const license.LicensePolicy,
 ) FetchError!?[]u8 {
     const is_code = dep_kind == .backend or dep_kind == .kernel or dep_kind == .lib;
-    var rep = try license.checkPackageLicense(allocator, io, target_path, is_code, policy_opt);
+    var rep = try license.checkPackageLicenseAt(allocator, io, target_path, is_code, policy_opt);
     defer rep.deinit();
 
     for (rep.warnings.items) |wmsg| {
@@ -811,9 +798,9 @@ pub fn extractSubdirClean(
     try runCmd(io, &.{ "cp", "-R", "-P", "--", src_sub, install_rel }, .inherit);
 
     // Never leave any nested `.git` directory inside an extracted subdir install.
-    const nested_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
-    defer allocator.free(nested_git);
-    if (lstatModeZ(nested_git.ptr) != null) {
+    if (pathExists(allocator, install_rel, ".git")) {
+        const nested_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
+        defer allocator.free(nested_git);
         cwd.deleteTree(io, nested_git) catch return FetchError.IoFailed;
     }
 
@@ -1173,9 +1160,9 @@ fn cloneAndCheckoutGitInStaging(
 
     // Strip checkout `.git` metadata so installed packages are deterministic and
     // cannot retain hooks or config; any `.git` added later breaks `sha256Path`.
-    const top_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
-    defer allocator.free(top_git);
-    if (lstatModeZ(top_git.ptr) != null) {
+    if (pathExists(allocator, install_rel, ".git")) {
+        const top_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
+        defer allocator.free(top_git);
         cwd.deleteTree(io, top_git) catch return FetchError.IoFailed;
     }
 
@@ -1339,22 +1326,19 @@ pub fn installDepWithOptions(
     const store_root = std.mem.trimEnd(u8, options.store_root, "/");
     if (store_root.len == 0) return FetchError.IoFailed;
 
-    const install_rel = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{
-        store_root,
-        dep.kind.storeSubdir(),
-        options.store_name orelse dep.name,
-    });
-    errdefer allocator.free(install_rel);
+    // Writer path under the caller's store root (stage under the writer lock, or a test fixture).
+    const install_rel = try store.packagePath(allocator, store_root, dep.kind, options.store_name orelse dep.name);
+    defer allocator.free(install_rel);
 
-    const parent_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ store_root, dep.kind.storeSubdir() });
+    const parent_dir = try store.kindPath(allocator, store_root, dep.kind);
     defer allocator.free(parent_dir);
-    const backends_dir = try std.fmt.allocPrint(allocator, "{s}/backends", .{store_root});
+    const backends_dir = try store.flatPath(allocator, store_root, .backends);
     defer allocator.free(backends_dir);
-    const plugins_dir = try std.fmt.allocPrint(allocator, "{s}/plugins", .{store_root});
+    const plugins_dir = try store.flatPath(allocator, store_root, .plugins);
     defer allocator.free(plugins_dir);
-    const bin_dir = try std.fmt.allocPrint(allocator, "{s}/bin", .{store_root});
+    const bin_dir = try store.storeSubPath(allocator, store_root, "bin");
     defer allocator.free(bin_dir);
-    const staging_parent = try std.fmt.allocPrint(allocator, "{s}/.staging", .{store_root});
+    const staging_parent = try store.storeSubPath(allocator, store_root, ".staging");
     defer allocator.free(staging_parent);
     defer pruneEmptyDir(allocator, staging_parent);
 
@@ -1826,7 +1810,7 @@ pub fn installDepWithOptions(
 
     // Load effective package manifest (synthesized adapter manifest when adapted, else native `quickpack.yaml`).
     var native_pkg_manifest: ?manifest.Manifest = if (adapted.manifest == null)
-        (manifest.loadDepManifest(allocator, io, install_rel) catch null)
+        (dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch null)
     else
         null;
     defer if (native_pkg_manifest) |*pm| pm.deinit();
@@ -1971,7 +1955,6 @@ pub fn installDepWithOptions(
         .recipe = recipe_dup,
         .patches = applied_patches,
         .limits = dep.archive_limits,
-        .install_path = install_rel,
         .sha256 = sha_dup,
         .source_sha256 = source_sha,
         .prepared_sha256 = prepared_sha,
@@ -2023,13 +2006,11 @@ const ResolvedNode = struct {
     name: []u8,
     kind: manifest.DepKind,
     source: manifest.SourceKind,
-    install_path: []u8,
     resolved_version: ?[]u8 = null,
     requirements: std.ArrayListUnmanaged(DepRequirement) = .empty,
 
     fn deinit(self: *ResolvedNode, a: Allocator) void {
         a.free(self.name);
-        a.free(self.install_path);
         if (self.resolved_version) |rv| a.free(rv);
         for (self.requirements.items) |*r| r.deinit(a);
         self.requirements.deinit(a);
@@ -2211,10 +2192,6 @@ const GraphResolver = struct {
             const name = try a.dupe(u8, e.name);
             var node: ResolvedNode = .{
                 .name = name, .identity = identity, .kind = e.kind, .source = e.source,
-                .install_path = a.dupe(u8, e.install_path) catch |err| {
-                    a.free(name);
-                    return err;
-                },
             };
             errdefer node.deinit(a);
             if (e.version) |v| node.resolved_version = try a.dupe(u8, v);
@@ -2369,21 +2346,18 @@ const GraphResolver = struct {
         var key_transferred = false;
         errdefer if (!key_transferred) self.allocator.free(key_owned);
 
-        const installed_path_copy = try self.allocator.dupe(u8, lock_ent.install_path);
-        defer self.allocator.free(installed_path_copy);
+        const installed_rel = try store.lockInstallPath(self.allocator, lock_ent.kind, lock_ent.name);
+        defer self.allocator.free(installed_rel);
 
         var node: ResolvedNode = blk_node: {
             const node_name = try self.allocator.dupe(u8, dep.name);
             errdefer self.allocator.free(node_name);
-            const node_install_path = try self.allocator.dupe(u8, lock_ent.install_path);
-            errdefer self.allocator.free(node_install_path);
             const node_resolved_ver = if (lock_ent.version) |lv| try self.allocator.dupe(u8, lv) else null;
             break :blk_node .{
                 .identity = identity,
                 .name = node_name,
                 .kind = dep.kind,
                 .source = dep.source,
-                .install_path = node_install_path,
                 .resolved_version = node_resolved_ver,
             };
         };
@@ -2396,13 +2370,13 @@ const GraphResolver = struct {
             std.debug.print("qpk: installed {s}@{s} -> {s} (sha256={s})\n", .{
                 lock_ent.name,
                 ver,
-                lock_ent.install_path,
+                installed_rel,
                 display_hex[0..@min(display_hex.len, 16)],
             });
         } else {
             std.debug.print("qpk: installed {s} -> {s} (sha256={s})\n", .{
                 lock_ent.name,
-                lock_ent.install_path,
+                installed_rel,
                 display_hex[0..@min(display_hex.len, 16)],
             });
         }
@@ -2415,24 +2389,23 @@ const GraphResolver = struct {
         node_transferred = true;
         self.installed_count += 1;
 
-        // Inspect `<installed_dir>/quickpack.yaml` (or `.quickpack-adapted.yaml`, preferring
+        // Inspect the staged package's `quickpack.yaml` (or `.quickpack-adapted.yaml`, preferring
         // `.quickpack-adapted.yaml` when an explicit adapter overlay/recipe was applied) for transitive deps.
         const prefer_adapted = dep.adapter_overlay != null or dep.adapter_recipe != null;
         var child_manifest_opt: ?manifest.Manifest = blk_cm: {
-            if (prefer_adapted) {
-                const apath = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ installed_path_copy, manifest.ADAPTED_MANIFEST_FILE });
-                defer self.allocator.free(apath);
-                if (std.Io.Dir.cwd().readFileAlloc(self.io, apath, self.allocator, .limited(4 * 1024 * 1024))) |atxt| {
-                    defer self.allocator.free(atxt);
-                    break :blk_cm manifest.Manifest.parseFromYaml(self.allocator, atxt) catch |err| switch (err) {
-                        error.OutOfMemory => return FetchError.OutOfMemory,
-                        error.InvalidSubdir => return FetchError.InvalidSubdir,
-                        error.InvalidVersion => return FetchError.InvalidVersion,
-                        else => return FetchError.InvalidTransitiveManifest,
-                    };
-                } else |_| {}
-            }
-            break :blk_cm manifest.loadDepManifest(self.allocator, self.io, installed_path_copy) catch |err| switch (err) {
+            var stage_store = store.Store.openRoot(self.allocator, self.options.store_root) catch |err| switch (err) {
+                error.NotInstalled => return FetchError.IoFailed,
+                error.PathEscape => return FetchError.PathEscape,
+                error.IoFailed => return FetchError.IoFailed,
+            };
+            defer stage_store.close();
+            var pkg_dir = stage_store.openPackage(dep.kind, lock_ent.name) catch |err| switch (err) {
+                error.NotInstalled => return FetchError.IoFailed,
+                error.PathEscape => return FetchError.PathEscape,
+                error.IoFailed => return FetchError.IoFailed,
+            };
+            defer pkg_dir.close();
+            break :blk_cm dep_manifest.loadInstalledManifest(self.allocator, self.io, &pkg_dir, prefer_adapted) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
@@ -2511,12 +2484,13 @@ fn wireSharedLibsIn(
     target_subdir: []const u8,
 ) FetchError!void {
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
-    var files: std.ArrayListUnmanaged([]u8) = .empty;
+    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    var files = try collectFilesInDir(allocator, &pkg);
     defer {
         for (files.items) |f| allocator.free(f);
         files.deinit(allocator);
     }
-    try collectFilesRec(allocator, install_rel, "", &files, 0);
     for (files.items) |rel| {
         if (!std.mem.endsWith(u8, rel, suffix)) continue;
         const base = if (std.mem.lastIndexOfScalar(u8, rel, '/')) |i| rel[i + 1 ..] else rel;
@@ -2953,7 +2927,6 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
         .source = .url,
         .resolved = try a.dupe(u8, "https://example.org/big.tar.gz//pkg"),
         .limits = .{ .entries = 2_000_000, .bytes = 32 * 1024 * 1024 * 1024 },
-        .install_path = try a.dupe(u8, ".quickpack/libs/big"),
         .sha256 = try a.dupe(u8, digest),
     });
     const text = try lf.serialize(a);
@@ -3074,76 +3047,164 @@ fn publish(
     });
 }
 
+fn storeErr(err: store.OpenError) anyerror {
+    return switch (err) {
+        error.NotInstalled => error.NotInstalled,
+        error.PathEscape => error.PathEscape,
+        error.IoFailed => error.IoFailed,
+    };
+}
+
+const LibrarySrc = struct {
+    entry: []const u8,
+    rel: []const u8,
+};
+
 // The loader searches a flat directory. Every name must have exactly one
 // owner, and every copy must match its locked source, including on rollback.
+// Read mode opens every package and the flat folder through handles; write mode
+// (under the writer lock) keeps `cp` on the package paths.
 pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manifest.Lockfile, write_io: ?std.Io) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    var st = store.Store.openRoot(a, root) catch |err| return storeErr(err);
+    defer st.close();
     for ([_]manifest.DepKind{ .backend, .kernel }) |kind| {
-        const folder = try childPath(a, root, if (kind == .backend) "backends" else "plugins");
-        var expected: std.StringArrayHashMapUnmanaged([:0]const u8) = .empty;
+        const flat_kind: store.FlatDir = if (kind == .backend) .backends else .plugins;
+        const folder = try store.flatPath(a, root, flat_kind);
+        var expected: std.StringArrayHashMapUnmanaged(LibrarySrc) = .empty;
+        var open_pkgs: std.StringArrayHashMapUnmanaged(store.Dir) = .empty;
+        defer {
+            var it = open_pkgs.iterator();
+            while (it.next()) |kv| kv.value_ptr.close();
+            open_pkgs.deinit(a);
+        }
         for (lf.entries.items) |e| {
             if (e.kind != kind) continue;
             if (!manifest.isSafeName(e.name)) return error.InvalidPath;
-            const package = try childPath(a, try childPath(a, root, kind.storeSubdir()), e.name);
-            if (lstatFileTypeZ(package.ptr) != std.c.S.IFDIR) return error.HashMismatch;
-            var files: std.ArrayListUnmanaged([]u8) = .empty;
-            try collectFilesRec(a, package, "", &files, 0);
+            var pkg = st.openPackage(kind, e.name) catch |err| switch (err) {
+                error.NotInstalled => return error.HashMismatch,
+                error.PathEscape => return error.PathEscape,
+                error.IoFailed => return error.IoFailed,
+            };
+            var files = try collectFilesInDir(a, &pkg);
+            defer {
+                for (files.items) |rel| a.free(rel);
+                files.deinit(a);
+            }
+            var used = false;
+            var kept = false;
             for (files.items) |rel| {
                 if (!std.mem.endsWith(u8, rel, suffix)) continue;
                 const name = std.fs.path.basename(rel);
-                if (!manifest.isSafeName(name)) return error.InvalidPath;
+                if (!manifest.isSafeName(name)) {
+                    pkg.close();
+                    return error.InvalidPath;
+                }
                 const slot = try expected.getOrPut(a, name);
-                if (slot.found_existing) return error.RuntimeLibraryConflict;
-                slot.value_ptr.* = try childPath(a, package, rel);
+                if (slot.found_existing) {
+                    if (!kept) pkg.close();
+                    return error.RuntimeLibraryConflict;
+                }
+                if (!kept) {
+                    const owner = try open_pkgs.getOrPut(a, e.name);
+                    if (!owner.found_existing) {
+                        owner.value_ptr.* = pkg;
+                        kept = true;
+                    } else pkg.close();
+                }
+                slot.value_ptr.* = .{ .entry = e.name, .rel = try a.dupe(u8, rel) };
+                used = true;
+            }
+            if (!used and !kept) pkg.close();
+        }
+
+        var flat_dir_opt: ?store.Dir = st.openFlat(flat_kind) catch |err| switch (err) {
+            error.NotInstalled => null,
+            error.PathEscape => return error.PathEscape,
+            error.IoFailed => return error.IoFailed,
+        };
+        defer if (flat_dir_opt) |*d| d.close();
+        if (flat_dir_opt == null and expected.count() == 0) continue;
+        if (write_io) |io| try std.Io.Dir.cwd().createDirPath(io, folder);
+
+        if (flat_dir_opt == null) {
+            // Read mode with expected libraries but no flat folder: mismatch.
+            if (write_io == null and expected.count() > 0) return error.HashMismatch;
+        } else {
+            const flat_dir = &flat_dir_opt.?;
+            var stale: std.ArrayListUnmanaged([]const u8) = .empty;
+            if (flat_dir.openList()) |dir| {
+                defer _ = std.c.closedir(dir);
+                while (std.c.readdir(dir)) |ent| {
+                    const name = std.mem.sliceTo(&ent.name, 0);
+                    if (!std.mem.endsWith(u8, name, suffix)) continue;
+                    const path = try childPath(a, folder, name);
+                    const meta = flat_dir.statChild(name) catch continue;
+                    if (kind == .backend and meta.ftype == std.c.S.IFDIR) continue;
+                    if (write_io != null) {
+                        try stale.append(a, path);
+                    } else if (!expected.contains(name)) return error.HashMismatch;
+                }
+            } else |err| return storeErr(err);
+            if (write_io) |io| {
+                for (stale.items) |path| try std.Io.Dir.cwd().deleteFile(io, path);
             }
         }
-        if (lstatFileTypeZ(folder.ptr)) |mode| {
-            if (mode != std.c.S.IFDIR) return error.PathEscape;
-        } else if (expected.count() == 0) continue;
-        if (write_io) |io| try std.Io.Dir.cwd().createDirPath(io, folder);
-        var stale: std.ArrayListUnmanaged([]const u8) = .empty;
-        const dir = std.c.opendir(folder.ptr) orelse return error.HashMismatch;
-        defer _ = std.c.closedir(dir);
-        while (std.c.readdir(dir)) |ent| {
-            const name = std.mem.sliceTo(&ent.name, 0);
-            if (!std.mem.endsWith(u8, name, suffix)) continue;
-            const path = try childPath(a, folder, name);
-            if (kind == .backend and lstatFileTypeZ(path.ptr) == std.c.S.IFDIR) continue;
-            if (write_io != null) {
-                try stale.append(a, path);
-            } else if (!expected.contains(name)) return error.HashMismatch;
-        }
-        if (write_io) |io| {
-            for (stale.items) |path| try std.Io.Dir.cwd().deleteFile(io, path);
-        }
+
         for (expected.keys(), expected.values()) |name, src| {
             const dst = try childPath(a, folder, name);
-            if (lstatFileTypeZ(src.ptr) != std.c.S.IFREG) return error.HashMismatch;
+            const dst_z = try std.fmt.allocPrintSentinel(a, "{s}", .{dst}, 0);
+            defer a.free(dst_z);
+            const pkg = open_pkgs.get(src.entry) orelse return error.HashMismatch;
             if (write_io) |io| {
-                if (lstatFileTypeZ(dst.ptr) != null) return error.RuntimeLibraryConflict;
-                try runCmd(io, &.{ "cp", "--", src, dst }, .inherit);
-            } else if (lstatFileTypeZ(dst.ptr) != std.c.S.IFREG or
-                !std.mem.eql(u8, &try sha256File(a, src), &try sha256File(a, dst))) {
-                std.debug.print("qpk: runtime library mismatch: {s}\n", .{dst});
-                return error.HashMismatch;
+                const src_fs = try store.packagePath(a, root, kind, src.entry);
+                defer a.free(src_fs);
+                const src_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ src_fs, src.rel });
+                defer a.free(src_path);
+                const src_z = try std.fmt.allocPrintSentinel(a, "{s}", .{src_path}, 0);
+                defer a.free(src_z);
+                if (lstatFileTypeZ(src_z.ptr) != std.c.S.IFREG) return error.HashMismatch;
+                if (lstatFileTypeZ(dst_z.ptr) != null) return error.RuntimeLibraryConflict;
+                try runCmd(io, &.{ "cp", "--", src_path, dst }, .inherit);
+            } else {
+                const flat_dir = &flat_dir_opt.?;
+                const dst_fd = store.openRegularAt(a, flat_dir.fd, name) catch return error.HashMismatch;
+                defer _ = std.c.close(dst_fd);
+                const dst_sha = try sha256Fd(dst_fd);
+                const src_fd = store.openTreeRegular(a, pkg.fd, src.rel) catch return error.HashMismatch;
+                defer _ = std.c.close(src_fd);
+                const src_sha = try sha256Fd(src_fd);
+                if (!std.mem.eql(u8, &src_sha, &dst_sha)) {
+                    std.debug.print("qpk: runtime library mismatch: {s}\n", .{dst});
+                    return error.HashMismatch;
+                }
             }
         }
     }
 }
 
 pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
+    var st = store.Store.openRoot(a, root) catch |err| return storeErr(err);
+    defer st.close();
     for (lf.entries.items) |e| {
         const expected_hex = try manifest.validateLockedPin(&e);
-        const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ root, e.kind.storeSubdir(), e.name });
-        defer a.free(path);
-        if (!manifest.isSafeName(e.name)) return error.PathEscape;
-        const real = try realpathAlloc(a, path);
+        var pkg = st.openPackage(e.kind, e.name) catch |err| switch (err) {
+            error.NotInstalled => return error.NotInstalled,
+            error.PathEscape => return error.PathEscape,
+            error.IoFailed => return error.IoFailed,
+        };
+        defer pkg.close();
+        // The realpath of the package folder is the containment root for the
+        // in-package escaping-symlink check (kept; different invariant).
+        const fs_path = try store.packagePath(a, root, e.kind, e.name);
+        defer a.free(fs_path);
+        const real = try realpathAlloc(a, fs_path);
         defer a.free(real);
-        try checkNoEscapingSymlinksRec(a, path, real, 0);
-        const digest = try sha256Path(a, path);
+        try checkNoEscapingSymlinksDir(a, &pkg, real, "", 0);
+        const digest = try hashTreeFd(a, pkg.fd);
         if (!std.ascii.eqlIgnoreCase(&digest, expected_hex)) return error.HashMismatch;
     }
 }
@@ -3155,8 +3216,9 @@ fn pruneStore(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const
     const cwd = std.Io.Dir.cwd();
     for (lf.entries.items) |*e| {
         if (e.required_by.items.len == 0) {
-            const path = try childPath(a, try childPath(a, stage, e.kind.storeSubdir()), e.name);
             if (!manifest.isSafeName(e.name)) return error.InvalidPath;
+            const path = try store.packagePath(a, stage, e.kind, e.name);
+            defer a.free(path);
             try cwd.deleteTree(io, path);
         } else {
             e.transitive = !e.hasRequester(project);
@@ -3211,13 +3273,17 @@ pub fn installTransactional(
 
     // Start from pristine sources on every full install, including local
     // dependencies whose patches have already been applied in the live tree.
+    const live_runtime = try std.fmt.allocPrint(a, "{s}/runtime", .{live});
+    defer a.free(live_runtime);
     if (filter.len != 0 or options.remove_root != null) {
         try runCmd(io, &.{ "cp", "-R", "-P", "--", live, stage }, .inherit);
     } else {
         lf.clearRequesters();
         try cwd.createDirPath(io, stage);
-        if (lstatFileTypeZ(live ++ "/runtime") == std.c.S.IFLNK)
-            try runCmd(io, &.{ "cp", "-P", "--", live ++ "/runtime", stage }, .inherit);
+        const live_runtime_z = try std.fmt.allocPrintSentinel(a, "{s}", .{live_runtime}, 0);
+        defer a.free(live_runtime_z);
+        if (lstatFileTypeZ(live_runtime_z.ptr) == std.c.S.IFLNK)
+            try runCmd(io, &.{ "cp", "-P", "--", live_runtime, stage }, .inherit);
     }
     var opts = options;
     opts.store_root = stage;
@@ -3240,19 +3306,11 @@ pub fn installTransactional(
         return count;
     }
 
-    // Attribute using physical paths, then serialize stable logical paths only.
-    for (lf.entries.items) |*e| {
-        const physical = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ stage, e.kind.storeSubdir(), e.name });
-        allocator.free(e.install_path);
-        e.install_path = physical;
-    }
-    const notices = try lf.generateNotices(a, io, m.name, m.version);
+    // Attribute from the stage store, then serialize the lock with derived canonical paths.
+    var stage_store = store.Store.openRoot(a, stage) catch |err| return storeErr(err);
+    defer stage_store.close();
+    const notices = try lf.generateNotices(a, io, &stage_store, m.name, m.version);
     try activation.writeFileDurable(a, io, try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), notices);
-    for (lf.entries.items) |*e| {
-        const logical = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ live, e.kind.storeSubdir(), e.name });
-        allocator.free(e.install_path);
-        e.install_path = logical;
-    }
     // A filtered operation can still cover the entire active project.
     const no_extra_roots = for (lf.entries.items) |*entry| {
         if (!entry.hasRequester(m.name)) continue;

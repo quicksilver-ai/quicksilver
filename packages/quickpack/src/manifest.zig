@@ -7,6 +7,7 @@ const yaml = @import("yaml.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -604,10 +605,6 @@ pub const DepSpec = struct {
         deinitEntrypointMap(&self.entrypoints, a);
     }
 
-    pub fn installRelPath(self: *const DepSpec, a: Allocator) ![]u8 {
-        return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ STORE_DIR, self.kind.storeSubdir(), self.name });
-    }
-
     pub fn resolveEntrypoint(self: *const DepSpec, endpoint: []const u8) ?EntrypointSpec {
         return resolveEntrypointFromMap(&self.entrypoints, endpoint);
     }
@@ -1022,33 +1019,6 @@ pub const Manifest = struct {
         return aw.toOwnedSlice();
     }
 
-    /// Deterministically generates `THIRD_PARTY_NOTICES.md` for all direct + transitive entries in this lockfile.
-    pub fn generateNotices(
-        self: *const Lockfile,
-        allocator: Allocator,
-        io: std.Io,
-        project_name: []const u8,
-        project_version: []const u8,
-    ) ![]u8 {
-        const inputs = try allocator.alloc(license.NoticeEntryInput, self.entries.items.len);
-        defer allocator.free(inputs);
-        for (self.entries.items, 0..) |*e, i| {
-            inputs[i] = .{
-                .name = e.name,
-                .kind = e.kind.sectionPrefix(),
-                .source = e.source.asString(),
-                .resolved = e.resolved,
-                .subdir = e.subdir,
-                .version = e.version,
-                .commit = e.commit,
-                .license = e.license,
-                .install_path = e.install_path,
-                .sha256 = e.sha256,
-                .transitive = e.transitive,
-            };
-        }
-        return license.generateNotices(allocator, io, project_name, project_version, inputs);
-    }
 };
 
 fn setOptDup(a: Allocator, slot: *?[]u8, value: []const u8) !void {
@@ -1213,61 +1183,6 @@ fn parseDepFromMap(
         }
     }
     return dep;
-}
-
-/// Loads an installed dependency's own `<dep_dir>/quickpack.yaml`, falling back to
-/// `<dep_dir>/.quickpack-adapted.yaml` (synthesized by the Package Adapter Layer), or `null` if absent.
-pub fn loadDepManifest(allocator: Allocator, io: std.Io, dep_dir: []const u8) !?Manifest {
-    const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dep_dir, MANIFEST_FILE });
-    defer allocator.free(mpath);
-    if (std.Io.Dir.cwd().readFileAlloc(io, mpath, allocator, .limited(4 * 1024 * 1024))) |text| {
-        defer allocator.free(text);
-        return try Manifest.parseFromYaml(allocator, text);
-    } else |_| {}
-
-    const apath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dep_dir, ADAPTED_MANIFEST_FILE });
-    defer allocator.free(apath);
-    const atext = std.Io.Dir.cwd().readFileAlloc(io, apath, allocator, .limited(4 * 1024 * 1024)) catch return null;
-    defer allocator.free(atext);
-    return try Manifest.parseFromYaml(allocator, atext);
-}
-
-/// Resolves an entrypoint for a dependency on `endpoint`:
-/// 1. Consumer-side specific match (exact or prefix, excluding fallback `default`)
-/// 2. Installed dependency's `<dep_dir>/quickpack.yaml` specific match
-/// 3. Consumer-side `default` fallback
-/// 4. Installed dependency's `default` fallback
-/// Returns an owned `EntrypointSpec` clone (caller must call `deinit(allocator)`), or `null` if none matched.
-pub fn loadDepEntrypoint(
-    allocator: Allocator,
-    io: std.Io,
-    dep_opt: ?*const DepSpec,
-    dep_dir: []const u8,
-    endpoint: []const u8,
-) !?EntrypointSpec {
-    if (dep_opt) |dep| {
-        if (resolveSpecificEntrypointFromMap(&dep.entrypoints, endpoint)) |override_ep| {
-            return try override_ep.clone(allocator);
-        }
-    }
-    var pkg_m_opt = try loadDepManifest(allocator, io, dep_dir);
-    defer if (pkg_m_opt) |*pm| pm.deinit();
-    if (pkg_m_opt) |*pm| {
-        if (resolveSpecificEntrypointFromMap(&pm.entrypoints, endpoint)) |pkg_ep| {
-            return try pkg_ep.clone(allocator);
-        }
-    }
-    if (dep_opt) |dep| {
-        if (dep.entrypoints.get("default")) |override_def| {
-            return try override_def.clone(allocator);
-        }
-    }
-    if (pkg_m_opt) |*pm| {
-        if (pm.entrypoints.get("default")) |pkg_def| {
-            return try pkg_def.clone(allocator);
-        }
-    }
-    return null;
 }
 
 fn sanitizeName(a: Allocator, raw: []const u8) ![]u8 {
@@ -1497,7 +1412,6 @@ pub const LockEntry = struct {
     recipe: ?[]u8 = null,
     patches: std.ArrayListUnmanaged(LockedPatch) = .empty,
     limits: ?DepLimits = null,
-    install_path: []u8,
     sha256: []u8,
     /// Independently owned hex digests. Legacy locks only record sha256.
     source_sha256: ?[]u8 = null,
@@ -1519,7 +1433,6 @@ pub const LockEntry = struct {
         if (self.recipe) |s| a.free(s);
         for (self.patches.items) |*lp| lp.deinit(a);
         self.patches.deinit(a);
-        a.free(self.install_path);
         a.free(self.sha256);
         if (self.source_sha256) |digest| a.free(digest);
         if (self.git_ref) |ref| a.free(ref);
@@ -1756,8 +1669,7 @@ pub const Lockfile = struct {
             slots.deinit(a);
         }
         for (self.entries.items) |e| {
-            if (!isSafeName(e.name) or !std.mem.eql(u8, e.name, std.fs.path.basename(e.install_path)))
-                return error.InvalidLockfile;
+            if (!isSafeName(e.name)) return error.InvalidLockfile;
             _ = try parseTreeDigest(e.sha256);
             if (e.source_sha256) |digest| {
                 _ = try parseTreeDigest(digest);
@@ -1900,12 +1812,14 @@ pub const Lockfile = struct {
                 }
             }
 
-            const ip_d = try allocator.dupe(u8, tbl.getString("install_path") orelse return error.InvalidLockfile);
-            errdefer allocator.free(ip_d);
+            const ip_given = tbl.getString("install_path") orelse return error.InvalidLockfile;
+            const ip_want = try store.lockInstallPath(allocator, kind, name);
+            defer allocator.free(ip_want);
+            if (!std.mem.eql(u8, ip_want, ip_given)) return error.InvalidLockfile;
             const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse return error.InvalidLockfile);
             errdefer allocator.free(s_d);
 
-            if (r_d.len == 0 or ip_d.len == 0) return error.InvalidLockfile;
+            if (r_d.len == 0) return error.InvalidLockfile;
             _ = try parseTreeDigest(s_d);
             const source_digest = try optionalTreeDigest(allocator, tbl, "source_sha256");
             errdefer if (source_digest) |digest| allocator.free(digest);
@@ -1954,7 +1868,6 @@ pub const Lockfile = struct {
                 .recipe = rec_d,
                 .patches = locked_patches,
                 .limits = locked_limits,
-                .install_path = ip_d,
                 .sha256 = s_d,
                 .source_sha256 = source_digest,
                 .identity_sha256 = if (identity) |digest| digest[0..64].* else null,
@@ -2065,8 +1978,10 @@ pub const Lockfile = struct {
                 if (limits.entries) |n| try w.print("\n      entries: {d}", .{n});
                 if (limits.bytes) |n| try w.print("\n      bytes: {d}", .{n});
             }
+            const derived_path = try store.lockInstallPath(allocator, e.kind, e.name);
+            defer allocator.free(derived_path);
             try w.writeAll("\n    install_path: ");
-            try yaml.writeYamlString(w, e.install_path);
+            try yaml.writeYamlString(w, derived_path);
             try w.writeAll("\n    sha256: ");
             try yaml.writeYamlString(w, e.sha256);
             if (e.source_sha256) |digest| {
@@ -2101,10 +2016,13 @@ pub const Lockfile = struct {
     }
 
     /// Deterministically generates `THIRD_PARTY_NOTICES.md` for all direct + transitive entries in this lockfile.
+    /// Reads every package folder through `st`; a missing package folder fails with
+    /// `error.PackageNotInstalled` after naming the missing packages.
     pub fn generateNotices(
         self: *const Lockfile,
         allocator: Allocator,
         io: std.Io,
+        st: *const store.Store,
         project_name: []const u8,
         project_version: []const u8,
     ) ![]u8 {
@@ -2120,12 +2038,24 @@ pub const Lockfile = struct {
                 .version = e.version,
                 .commit = e.commit,
                 .license = e.license,
-                .install_path = e.install_path,
                 .sha256 = e.sha256,
                 .transitive = e.transitive,
             };
         }
-        return license.generateNotices(allocator, io, project_name, project_version, inputs);
+        return license.generateNotices(allocator, io, st, project_name, project_version, inputs);
+    }
+
+    /// Notices text for a lock with no entries (no package folder to open).
+    pub fn generateNoticesEmpty(
+        self: *const Lockfile,
+        allocator: Allocator,
+        io: std.Io,
+        project_name: []const u8,
+        project_version: []const u8,
+    ) ![]u8 {
+        _ = io;
+        if (self.entries.items.len != 0) return error.NotInstalled;
+        return license.generateNoticesEmpty(allocator, project_name, project_version);
     }
 };
 
