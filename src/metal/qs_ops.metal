@@ -306,34 +306,36 @@ kernel void qs_rms_norm_mlx_bf16(
     threadgroup float local_inv_rms[1];
 
     const uint stride = lsize * 4u;
-    const bool single_row = (p.H <= 4096u);
     const bool vec4_aligned = ((p.H & 3u) == 0u) &&
         ((reinterpret_cast<ulong>(x_row) & 7ul) == 0ul) &&
         ((reinterpret_cast<ulong>(o_row) & 7ul) == 0ul) &&
         ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 7ul) == 0ul));
+    const uint path = (p.H <= 4096u) ? (vec4_aligned ? 0u : 1u) : 2u;
 
-    vec<bfloat16_t, 4> cached_x = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+    vec<bfloat16_t, 4> cached_x;
     float acc = 0.0f;
-    if (single_row) {
+    if (path == 0u) {
         const uint base = tid * 4u;
         if (base < p.H) {
-            if (vec4_aligned) {
-                cached_x = *(const device vec<bfloat16_t, 4>*)(x_row + base);
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    const float v = float(cached_x[i]);
+            cached_x = *(const device vec<bfloat16_t, 4>*)(x_row + base);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const float v = float(cached_x[i]);
+                acc += v * v;
+            }
+        }
+    } else if (path == 1u) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            cached_x = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    const bfloat16_t xv = x_row[h];
+                    cached_x[i] = xv;
+                    const float v = float(xv);
                     acc += v * v;
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    const uint h = base + i;
-                    if (h < p.H) {
-                        const bfloat16_t xv = x_row[h];
-                        cached_x[i] = xv;
-                        const float v = float(xv);
-                        acc += v * v;
-                    }
                 }
             }
         }
@@ -368,21 +370,12 @@ kernel void qs_rms_norm_mlx_bf16(
         inv_rms = local_inv_rms[0];
     }
 
-    if (single_row) {
+    if (path == 0u) {
         const uint base = tid * 4u;
         if (base < p.H) {
-            vec<bfloat16_t, 4> ov = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+            vec<bfloat16_t, 4> ov;
             if (p.has_weight != 0u) {
-                vec<bfloat16_t, 4> wv = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
-                if (vec4_aligned) {
-                    wv = *(const device vec<bfloat16_t, 4>*)(w + base);
-                } else {
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0u; i < 4u; ++i) {
-                        const uint h = base + i;
-                        if (h < p.H) wv[i] = w[h];
-                    }
-                }
+                const vec<bfloat16_t, 4> wv = *(const device vec<bfloat16_t, 4>*)(w + base);
                 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 4u; ++i) {
                     ov[i] = wv[i] * bfloat16_t(float(cached_x[i]) * inv_rms);
@@ -393,13 +386,28 @@ kernel void qs_rms_norm_mlx_bf16(
                     ov[i] = bfloat16_t(float(cached_x[i]) * inv_rms);
                 }
             }
-            if (vec4_aligned) {
-                *(device vec<bfloat16_t, 4>*)(o_row + base) = ov;
+            *(device vec<bfloat16_t, 4>*)(o_row + base) = ov;
+        }
+    } else if (path == 1u) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            if (p.has_weight != 0u) {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint h = base + i;
+                    if (h < p.H) {
+                        const bfloat16_t wi = w[h];
+                        const bfloat16_t out_v = wi * bfloat16_t(float(cached_x[i]) * inv_rms);
+                        o_row[h] = out_v;
+                    }
+                }
             } else {
                 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 4u; ++i) {
                     const uint h = base + i;
-                    if (h < p.H) o_row[h] = ov[i];
+                    if (h < p.H) {
+                        o_row[h] = bfloat16_t(float(cached_x[i]) * inv_rms);
+                    }
                 }
             }
         }
@@ -491,33 +499,35 @@ kernel void qs_rms_norm_mlx_f32(
     threadgroup float local_inv_rms[1];
 
     const uint stride = lsize * 4u;
-    const bool single_row = (p.H <= 4096u);
     const bool vec4_aligned = ((p.H & 3u) == 0u) &&
         ((reinterpret_cast<ulong>(x_row) & 15ul) == 0ul) &&
         ((reinterpret_cast<ulong>(o_row) & 15ul) == 0ul) &&
         ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 15ul) == 0ul));
+    const uint path = (p.H <= 4096u) ? (vec4_aligned ? 0u : 1u) : 2u;
 
-    float4 cached_x = float4(0.0f);
+    float4 cached_x;
     float acc = 0.0f;
-    if (single_row) {
+    if (path == 0u) {
         const uint base = tid * 4u;
         if (base < p.H) {
-            if (vec4_aligned) {
-                cached_x = *(const device float4*)(x_row + base);
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    const float v = cached_x[i];
+            cached_x = *(const device float4*)(x_row + base);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const float v = cached_x[i];
+                acc += v * v;
+            }
+        }
+    } else if (path == 1u) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            cached_x = float4(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    const float v = x_row[h];
+                    cached_x[i] = v;
                     acc += v * v;
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    const uint h = base + i;
-                    if (h < p.H) {
-                        const float v = x_row[h];
-                        cached_x[i] = v;
-                        acc += v * v;
-                    }
                 }
             }
         }
@@ -547,21 +557,12 @@ kernel void qs_rms_norm_mlx_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_rms = local_inv_rms[0];
 
-    if (single_row) {
+    if (path == 0u) {
         const uint base = tid * 4u;
         if (base < p.H) {
-            float4 ov = float4(0.0f);
+            float4 ov;
             if (p.has_weight != 0u) {
-                float4 wv = float4(0.0f);
-                if (vec4_aligned) {
-                    wv = *(const device float4*)(w + base);
-                } else {
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0u; i < 4u; ++i) {
-                        const uint h = base + i;
-                        if (h < p.H) wv[i] = w[h];
-                    }
-                }
+                const float4 wv = *(const device float4*)(w + base);
                 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 4u; ++i) {
                     ov[i] = wv[i] * (cached_x[i] * inv_rms);
@@ -572,13 +573,26 @@ kernel void qs_rms_norm_mlx_f32(
                     ov[i] = cached_x[i] * inv_rms;
                 }
             }
-            if (vec4_aligned) {
-                *(device float4*)(o_row + base) = ov;
+            *(device float4*)(o_row + base) = ov;
+        }
+    } else if (path == 1u) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            if (p.has_weight != 0u) {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint h = base + i;
+                    if (h < p.H) {
+                        o_row[h] = w[h] * (cached_x[i] * inv_rms);
+                    }
+                }
             } else {
                 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 4u; ++i) {
                     const uint h = base + i;
-                    if (h < p.H) o_row[h] = ov[i];
+                    if (h < p.H) {
+                        o_row[h] = cached_x[i] * inv_rms;
+                    }
                 }
             }
         }

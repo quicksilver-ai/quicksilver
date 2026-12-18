@@ -42,5 +42,5 @@ def rotateLeft (op : Arithmetic α) (x0a x0b c0 s0 : α) := (op.T (op.sub (op.mu
 def rotateRight (op : Arithmetic α) (x0a x0b c0 s0 : α) := (op.T (op.add (op.mul x0a s0) (op.mul x0b c0)))
 def softExp (op : Arithmetic α) (ld maxval : α) := (op.ex (op.sub ld maxval))
 def softScale (op : Arithmetic α) (ld normalizer : α) := (op.T (op.mul ld normalizer))
--- Audited source spans SHA-256 83aef960b163b56b592d5dac233eacbe56a8650539f8c781a7a7271be92fc77c
+-- Audited source spans SHA-256 a8c3d054e766477373ad3f98092f9f1adea96eba1dd35ce2c2bf4e2dce01e697
 end QuicksilverProofs.MathOrder
