@@ -1056,19 +1056,25 @@ pub fn build(b: *std.Build) void {
     kg_common_host_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
     kg_common_host_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
 
+    const kg_fusion_gen_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/fusion/src/gen_main.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_host_types_mod },
+            .{ .name = "quickformats", .module = qf_host_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_host_mod },
+        },
+    });
     const kg_fusion_gen = b.addExecutable(.{
         .name = "qs-fusion-gen",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("packages/groups/fusion/src/gen_main.zig"),
-            .target = b.graph.host,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_host_types_mod },
-                .{ .name = "quickformats", .module = qf_host_mod },
-                .{ .name = "quickgroup_common", .module = kg_common_host_mod },
-            },
-        }),
+        .root_module = kg_fusion_gen_mod,
     });
+    const run_kg_fusion_gen_unit = b.addRunArtifact(b.addTest(.{
+        .name = "qs-fusion-gen-unit-test",
+        .filters = filters,
+        .root_module = kg_fusion_gen_mod,
+    }));
     const install_kg_fusion_gen = b.addInstallArtifact(kg_fusion_gen, .{});
     const kg_fusion_gen_step = b.step("qs-fusion-gen", "Build the quickgroup-fusion C++14 host/device generator");
     kg_fusion_gen_step.dependOn(&install_kg_fusion_gen.step);
@@ -1103,20 +1109,30 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const kg_fusion_zo_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/fusion/test/zero_overhead_check.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
     const kg_fusion_zo_exe = b.addExecutable(.{
         .name = "qs-fusion-zero-overhead",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("packages/groups/fusion/test/zero_overhead_check.zig"),
-            .target = b.graph.host,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
-            },
-        }),
+        .root_module = kg_fusion_zo_mod,
     });
+    const run_kg_fusion_zo_unit = b.addRunArtifact(b.addTest(.{
+        .name = "qs-fusion-zero-overhead-unit-test",
+        .filters = filters,
+        .root_module = kg_fusion_zo_mod,
+    }));
     const run_kg_fusion_zo = b.addRunArtifact(kg_fusion_zo_exe);
     // Never serve zero-overhead check from cache across CI env or pinned-toolchain changes.
     run_kg_fusion_zo.has_side_effects = true;
+    // Configure-time invariant: keep zero-overhead check uncached across CI env / toolchain changes.
+    if (!run_kg_fusion_zo.has_side_effects) {
+        @panic("qs-fusion-zero-overhead run step must stay uncached (has_side_effects == true)");
+    }
     run_kg_fusion_zo.addArg(b.graph.zig_exe);
     run_kg_fusion_zo.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_identity_metal.metal"));
@@ -1168,6 +1184,8 @@ pub fn build(b: *std.Build) void {
 
     const kg_fusion_step = b.step("quickgroup-fusion-test", "Run quickgroup-fusion comptime tree, generated C++14 ABI, and zero-overhead IR tests");
     kg_fusion_step.dependOn(&run_kg_fusion.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_gen_unit.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_zo_unit.step);
     kg_fusion_step.dependOn(&run_kg_fusion_cpp.step);
     kg_fusion_step.dependOn(&run_kg_fusion_neg.step);
     kg_fusion_step.dependOn(&run_kg_fusion_zo.step);

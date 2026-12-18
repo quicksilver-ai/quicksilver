@@ -207,6 +207,17 @@ fn buildRopeMutant(allocator: std.mem.Allocator, generated_src: []const u8) ![]u
     return std.mem.replaceOwned(u8, allocator, generated_src, old_stmt, new_stmt);
 }
 
+fn checkMutantDiffers(
+    label: []const u8,
+    ir_gen: []const u8,
+    ir_mutant: []const u8,
+) !void {
+    if (std.mem.eql(u8, ir_gen, ir_mutant)) {
+        std.debug.print("[zero-overhead] FAIL ({s}): +1.0f mutant produced identical IR (diff did not catch it)!\n", .{label});
+        return error.MutantSurvived;
+    }
+}
+
 fn checkPairAndMutant(
     label: []const u8,
     ir_gen: []const u8,
@@ -221,10 +232,7 @@ fn checkPairAndMutant(
         });
         return error.EmptyHookOverheadDetected;
     }
-    if (std.mem.eql(u8, ir_gen, ir_mutant)) {
-        std.debug.print("[zero-overhead] FAIL ({s}): +1.0f mutant produced identical IR (diff did not catch it)!\n", .{label});
-        return error.MutantSurvived;
-    }
+    try checkMutantDiffers(label, ir_gen, ir_mutant);
     std.debug.print("[zero-overhead] PASS ({s}): empty-hook == direct ({d} bytes incl. attrs), +1.0f mutant caught ({d} bytes)\n", .{
         label,
         ir_gen.len,
@@ -246,6 +254,22 @@ const MetalVerifyResult = union(enum) {
     absent: struct { rc: u8, stderr: []u8 },
 };
 
+/// Parses exact 5-field single-line TSV stdout from `fetch-pinned.sh --verify metal-toolchain`:
+/// `metal_bin \t metallib_bin \t admitted_ver \t full_ver \t installed_dir`.
+fn parseMetalVerifyStdout(stdout: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
+    if (std.mem.indexOfAny(u8, trimmed, "\r\n") != null) return error.MalformedMetalVerifyOutput;
+    var fields = std.mem.splitScalar(u8, trimmed, '\t');
+    const metal_bin = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    if (fields.next() != null) return error.MalformedMetalVerifyOutput;
+    if (metal_bin.len == 0) return error.MalformedMetalVerifyOutput;
+    return metal_bin;
+}
+
 fn verifyPinnedMetalToolchain(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -266,17 +290,7 @@ fn verifyPinnedMetalToolchain(
     }
     allocator.free(res.stderr);
 
-    // Exact 5-field single-line TSV: metal_bin \t metallib_bin \t admitted_ver \t full_ver \t installed_dir
-    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-    if (std.mem.indexOfAny(u8, trimmed, "\r\n") != null) return error.MalformedMetalVerifyOutput;
-    var fields = std.mem.splitScalar(u8, trimmed, '\t');
-    const metal_bin = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    if (fields.next() != null) return error.MalformedMetalVerifyOutput;
-    if (metal_bin.len == 0) return error.MalformedMetalVerifyOutput;
+    const metal_bin = try parseMetalVerifyStdout(res.stdout);
     return .{ .ok = try allocator.dupe(u8, metal_bin) };
 }
 
@@ -549,4 +563,96 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try cwd.writeFile(io, .{ .sub_path = out_ok_path, .data = "ok\n" });
+}
+
+test "zero-overhead: mutant detector catches identical IR and passes on differing IR" {
+    const base_ir = "define void @__NORM_FN__() #__ATTR_0__ {\n  ret void\n}\n";
+    const diff_ir = "define void @__NORM_FN__() #__ATTR_0__ {\n  %1 = fadd float 0.0, 1.0\n  ret void\n}\n";
+
+    // Equal IR inputs MUST fail with MutantSurvived.
+    try std.testing.expectError(error.MutantSurvived, checkMutantDiffers("unit-eq", base_ir, base_ir));
+    try std.testing.expectError(error.MutantSurvived, checkPairAndMutant("unit-eq-pair", base_ir, base_ir, base_ir));
+
+    // Different mutant IR passes; differing direct baseline fails with EmptyHookOverheadDetected.
+    try checkMutantDiffers("unit-diff", base_ir, diff_ir);
+    try checkPairAndMutant("unit-ok-pair", base_ir, base_ir, diff_ir);
+    try std.testing.expectError(error.EmptyHookOverheadDetected, checkPairAndMutant("unit-overhead", base_ir, diff_ir, diff_ir));
+}
+
+test "zero-overhead: verifyPinnedMetalToolchain refuses 6-field and multi-line verify stdout" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Direct parser checks: valid 5 fields pass; 4 fields, 6 fields, empty field 0, and multi-line fail.
+    try std.testing.expectEqualStrings(
+        "/usr/bin/true",
+        try parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\n"),
+    );
+    try std.testing.expectError(
+        error.MalformedMetalVerifyOutput,
+        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\n"),
+    );
+    try std.testing.expectError(
+        error.MalformedMetalVerifyOutput,
+        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\tEXTRA\n"),
+    );
+    try std.testing.expectError(
+        error.MalformedMetalVerifyOutput,
+        parseMetalVerifyStdout("\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\n"),
+    );
+    try std.testing.expectError(
+        error.MalformedMetalVerifyOutput,
+        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\nsecond-line\n"),
+    );
+    try std.testing.expectError(
+        error.MalformedMetalVerifyOutput,
+        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\r\nsecond-line\r\n"),
+    );
+
+    // End-to-end verifyPinnedMetalToolchain with fake --verify scripts printing a real executable
+    // path in field 0: 6 fields and multi-line must both fail directly with MalformedMetalVerifyOutput.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake_6fields.sh",
+        .data = "#!/usr/bin/env bash\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\tEXTRA\\n'\n",
+    });
+    const fake_6 = try std.fs.path.join(a, &.{ tmp_abs, "fake_6fields.sh" });
+    defer a.free(fake_6);
+    try std.testing.expectError(
+        error.MalformedMetalVerifyOutput,
+        verifyPinnedMetalToolchain(a, io, fake_6),
+    );
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake_multiline.sh",
+        .data = "#!/usr/bin/env bash\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\nline2\\n'\n",
+    });
+    const fake_ml = try std.fs.path.join(a, &.{ tmp_abs, "fake_multiline.sh" });
+    defer a.free(fake_ml);
+    try std.testing.expectError(
+        error.MalformedMetalVerifyOutput,
+        verifyPinnedMetalToolchain(a, io, fake_ml),
+    );
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake_ok.sh",
+        .data = "#!/usr/bin/env bash\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\n'\n",
+    });
+    const fake_ok = try std.fs.path.join(a, &.{ tmp_abs, "fake_ok.sh" });
+    defer a.free(fake_ok);
+    const res = try verifyPinnedMetalToolchain(a, io, fake_ok);
+    switch (res) {
+        .ok => |p| {
+            defer a.free(p);
+            try std.testing.expectEqualStrings("/usr/bin/true", p);
+        },
+        .absent => |info| {
+            a.free(info.stderr);
+            return error.TestUnexpectedResult;
+        },
+    }
 }

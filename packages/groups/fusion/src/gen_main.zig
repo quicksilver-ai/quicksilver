@@ -100,6 +100,31 @@ const GeneratedFile = struct {
     data: []u8,
 };
 
+const KernelModuleEntry = struct {
+    rid: []const u8,
+    be_name: []const u8,
+    flat_fname: []const u8,
+    math_order: c.MathOrder,
+};
+
+fn emitFusionKernelsModule(
+    allocator: std.mem.Allocator,
+    entries: []const KernelModuleEntry,
+) ![]u8 {
+    var zig_mod: std.Io.Writer.Allocating = .init(allocator);
+    defer zig_mod.deinit();
+    const zw = &zig_mod.writer;
+    try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
+    try zw.writeAll("// AUTO-GENERATED build-time module of assembled portable fusion kernels (never committed).\n\n");
+    try zw.writeAll("const fusion = @import(\"quickgroup_fusion\");\n\n");
+    for (entries) |entry| {
+        try zw.print("pub const {s}_{s}_msl: []const u8 = @embedFile(\"{s}\");\n", .{ entry.rid, entry.be_name, entry.flat_fname });
+        try zw.print("pub const {s}_{s}_fn: [:0]const u8 = \"qs_fus__{s}\";\n", .{ entry.rid, entry.be_name, entry.rid });
+        try zw.print("pub const {s}_{s}_math_order: fusion.contract.MathOrder = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.math_order) });
+    }
+    return allocator.dupe(u8, zig_mod.written());
+}
+
 fn loadFusionKernelFiles(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -164,12 +189,8 @@ fn emitDeviceMslBundle(
         outputs.deinit(allocator);
     }
 
-    var zig_mod: std.Io.Writer.Allocating = .init(allocator);
-    defer zig_mod.deinit();
-    const zw = &zig_mod.writer;
-    try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
-    try zw.writeAll("// AUTO-GENERATED build-time module of assembled portable fusion kernels (never committed).\n\n");
-    try zw.writeAll("const fusion = @import(\"quickgroup_fusion\");\n\n");
+    var mod_entries: std.ArrayList(KernelModuleEntry) = .empty;
+    defer mod_entries.deinit(allocator);
 
     inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
         const root = entry.graph.single;
@@ -209,11 +230,16 @@ fn emitDeviceMslBundle(
         errdefer allocator.free(flat_fname);
 
         try outputs.append(allocator, .{ .fname = flat_fname, .data = flat_src });
-
-        try zw.print("pub const {s}_{s}_msl: []const u8 = @embedFile(\"{s}\");\n", .{ rid, be_name, flat_fname });
-        try zw.print("pub const {s}_{s}_fn: [:0]const u8 = \"qs_fus__{s}\";\n", .{ rid, be_name, rid });
-        try zw.print("pub const {s}_{s}_math_order: fusion.contract.MathOrder = .{s};\n", .{ rid, be_name, @tagName(entry.math_order) });
+        try mod_entries.append(allocator, .{
+            .rid = rid,
+            .be_name = be_name,
+            .flat_fname = flat_fname,
+            .math_order = entry.math_order,
+        });
     }
+
+    const zig_mod_src = try emitFusionKernelsModule(allocator, mod_entries.items);
+    defer allocator.free(zig_mod_src);
 
     try cwd.createDirPath(io, out_dir_path);
     for (outputs.items) |f| {
@@ -224,7 +250,7 @@ fn emitDeviceMslBundle(
 
     const zig_path = try std.fs.path.join(allocator, &.{ out_dir_path, "fusion_kernels.zig" });
     defer allocator.free(zig_path);
-    try cwd.writeFile(io, .{ .sub_path = zig_path, .data = zig_mod.written() });
+    try cwd.writeFile(io, .{ .sub_path = zig_path, .data = zig_mod_src });
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -294,4 +320,82 @@ pub fn main(init: std.process.Init) !void {
 
     const cwd = std.Io.Dir.cwd();
     try cwd.writeFile(init.io, .{ .sub_path = out_path, .data = header });
+}
+
+test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .fast_lossless)" {
+    const a = std.testing.allocator;
+    const entries = [_]KernelModuleEntry{
+        .{
+            .rid = "synthetic_mlx",
+            .be_name = "metal",
+            .flat_fname = "synthetic_mlx_metal.metal",
+            .math_order = .mlx,
+        },
+        .{
+            .rid = "synthetic_fast",
+            .be_name = "metal",
+            .flat_fname = "synthetic_fast_metal.metal",
+            .math_order = .fast_lossless,
+        },
+    };
+    const emitted = try emitFusionKernelsModule(a, &entries);
+    defer a.free(emitted);
+
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_mlx_metal_math_order: fusion.contract.MathOrder = .mlx;\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_fast_metal_math_order: fusion.contract.MathOrder = .fast_lossless;\n",
+    ) != null);
+}
+
+test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, duplicate basename, or missing header" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    // 1. Missing kernel file -> FileNotFound and out_missing directory is not created.
+    const out_missing = try std.fs.path.join(a, &.{ tmp_abs, "out_missing" });
+    defer a.free(out_missing);
+    const missing_kernel = try std.fs.path.join(a, &.{ tmp_abs, "does_not_exist.qkh.hpp" });
+    defer a.free(missing_kernel);
+    try std.testing.expectError(
+        error.FileNotFound,
+        emitDeviceMslBundle(a, io, out_missing, &.{missing_kernel}),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing", .{}));
+
+    // 2. Duplicate basename -> DuplicateKernelFile and out_dup directory is not created.
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/map_core.qkh.hpp", .data = "// a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/map_core.qkh.hpp", .data = "// b\n" });
+    const k_a = try std.fs.path.join(a, &.{ tmp_abs, "a/map_core.qkh.hpp" });
+    defer a.free(k_a);
+    const k_b = try std.fs.path.join(a, &.{ tmp_abs, "b/map_core.qkh.hpp" });
+    defer a.free(k_b);
+    const out_dup = try std.fs.path.join(a, &.{ tmp_abs, "out_dup" });
+    defer a.free(out_dup);
+    try std.testing.expectError(
+        error.DuplicateKernelFile,
+        emitDeviceMslBundle(a, io, out_dup, &.{ k_a, k_b }),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_dup", .{}));
+
+    // 3. Missing referenced header -> MissingKernelHeader and out_missing_hdr directory is not created.
+    const out_missing_hdr = try std.fs.path.join(a, &.{ tmp_abs, "out_missing_hdr" });
+    defer a.free(out_missing_hdr);
+    try std.testing.expectError(
+        error.MissingKernelHeader,
+        emitDeviceMslBundle(a, io, out_missing_hdr, &.{k_a}),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing_hdr", .{}));
 }
