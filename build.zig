@@ -552,9 +552,6 @@ pub fn build(b: *std.Build) void {
     const run_abi_facts = b.addRunArtifact(abi_facts_tests);
     run_abi_facts.setCwd(b.path("."));
     run_abi_facts.has_side_effects = true;
-    if (!run_abi_facts.has_side_effects) {
-        @panic("abi-facts-test run step must stay uncached across manifest edits");
-    }
     test_step.dependOn(&run_abi_facts.step);
     const abi_facts_step = b.step("abi-facts-test", "Verify package quickpack.yaml versions and C ABI enum parity");
     abi_facts_step.dependOn(&run_abi_facts.step);

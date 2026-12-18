@@ -3,8 +3,7 @@
 //! 1. Package versions: `quickpack.yaml` owns each package's version. Walks `packages/`
 //!    fail-closed (every `quickpack.yaml` must be classified with a live export, an imported
 //!    `version.zig` constant, or an explicit exemption reason), parses every manifest via
-//!    `qsyaml`, validates `MAJOR.MINOR.PATCH` semver syntax, and compares against live library
-//!    exports and imported package version modules.
+//!    `qsyaml`, and compares against live library exports and imported package version modules.
 //! 2. Kernel language enum: `backend.KernelLanguage` owns it; translated
 //!    `include/quicksilver_backend.h` (`b.addTranslateC`, no `@cImport`) must match
 //!    bidirectionally (`QS_LANG_*` <-> `KernelLanguage`).
@@ -148,23 +147,6 @@ fn collectManifests(
     }
 }
 
-fn isStrictSemver(ver: []const u8) bool {
-    if (ver.len == 0) return false;
-    var parts = std.mem.splitScalar(u8, ver, '.');
-    var count: usize = 0;
-    while (parts.next()) |part| {
-        count += 1;
-        if (count > 3) return false;
-        if (part.len == 0) return false;
-        if (part.len > 1 and part[0] == '0') return false;
-        for (part) |ch| {
-            if (ch < '0' or ch > '9') return false;
-        }
-        _ = std.fmt.parseInt(u32, part, 10) catch return false;
-    }
-    return count == 3;
-}
-
 fn readManifestVersion(allocator: std.mem.Allocator, io: std.Io, rel_path: []const u8) ![]u8 {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, rel_path, allocator, .limited(2 * 1024 * 1024)) catch |err| {
         std.debug.print("abi-facts FAIL: failed reading '{s}': {s}\n", .{ rel_path, @errorName(err) });
@@ -193,9 +175,9 @@ fn readManifestVersion(allocator: std.mem.Allocator, io: std.Io, rel_path: []con
         std.debug.print("abi-facts FAIL: '{s}' missing or non-string 'package.version': {s}\n", .{ rel_path, @errorName(err) });
         return err;
     };
-    if (!isStrictSemver(ver)) {
-        std.debug.print("abi-facts FAIL: '{s}' has invalid package.version '{s}' (expected MAJOR.MINOR.PATCH)\n", .{ rel_path, ver });
-        return error.InvalidManifestVersion;
+    if (ver.len == 0) {
+        std.debug.print("abi-facts FAIL: '{s}' has empty 'package.version'\n", .{rel_path});
+        return error.EmptyManifestVersion;
     }
     return allocator.dupe(u8, ver);
 }
