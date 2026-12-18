@@ -224,6 +224,8 @@ structure GeneratedUnit where
   firstDiffReason : Option String := none
   firstDiff : Option FirstDiff := none
   searchSummaryFile : Option String := none
+  opFamily : Option String := none
+  provedShape : Option String := none
   caveats : Option (Array String) := none
   caveatNotes : Array String := #[]
   deriving Inhabited, Repr, BEq
@@ -528,6 +530,12 @@ private def validateObligationCaveatStructure
         throw "ir_equiv obligation requires non-empty op_family"
     | none =>
       throw "ir_equiv obligation requires non-empty op_family"
+    match req.provedShape with
+    | some sh =>
+      if sh.isEmpty then
+        throw "ir_equiv obligation requires non-empty proved_shape"
+    | none =>
+      throw "ir_equiv obligation requires non-empty proved_shape"
     for rc in reqCavs do
       unless req.caveats.contains rc do
         throw s!"missing required caveat '{rc}' for ir_dialect '{req.irDialect}'"
@@ -603,13 +611,14 @@ private def checkTestProvenance
   | some (.sameCiRun runId commitSha wfId) =>
     if runId.isEmpty then
       throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run has empty run_id"
+    let some curRun := ctx.currentRunId
+      | throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run requires current_run_id in audit context"
+    unless runId == curRun do
+      throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run run_id '{runId}' != current run '{curRun}'"
     unless isValidGitSha commitSha && commitSha == ctx.commitSha do
       throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run commit '{commitSha}' != audit commit '{ctx.commitSha}'"
     unless wfId == ctx.expectedWorkflowIdentity do
       throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run workflow '{wfId}' != expected '{ctx.expectedWorkflowIdentity}'"
-    if let some curRun := ctx.currentRunId then
-      unless runId == curRun do
-        throw s!"caveat '{cavId}' covering test '{tid}' same_ci_run run_id '{runId}' != current run '{curRun}'"
   | some (.attestedDeviceFragment runId commitSha binSha wfId verified) =>
     unless verified do
       throw s!"caveat '{cavId}' covering test '{tid}' device fragment attestation is not verified"
@@ -775,7 +784,30 @@ def auditLedger
     let mergedNotes ← match mergeCaveatNotes reqNotes gen.caveatNotes with
       | .ok v => pure v
       | .error msg => throwError "AUDIT INTEGRITY ERROR ({req.id}): {msg}"
-    if let some gc := gen.caveats then
+    if isIr then
+      match gen.opFamily with
+      | some gFam =>
+        if gFam.isEmpty then
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): generator op_family is empty for '{req.unit}'"
+        unless req.opFamily == some gFam do
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): op_family mismatch for '{req.unit}': ledger '{req.opFamily.getD ""}' != generator '{gFam}'"
+      | none =>
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): ir_equiv generator entry requires op_family for '{req.unit}'"
+      match gen.provedShape with
+      | some gShape =>
+        if gShape.isEmpty then
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): generator proved_shape is empty for '{req.unit}'"
+        unless req.provedShape == some gShape do
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): proved_shape mismatch for '{req.unit}': ledger '{req.provedShape.getD ""}' != generator '{gShape}'"
+      | none =>
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): ir_equiv generator entry requires proved_shape for '{req.unit}'"
+      match gen.caveats with
+      | some gc =>
+        unless gc.size == req.caveats.size && req.caveats.all (gc.contains ·) do
+          throwError "AUDIT INTEGRITY ERROR ({req.id}): caveats mismatch between ledger and generator"
+      | none =>
+        throwError "AUDIT INTEGRITY ERROR ({req.id}): ir_equiv generator entry requires caveats for '{req.unit}'"
+    else if let some gc := gen.caveats then
       unless gc.size == req.caveats.size && req.caveats.all (gc.contains ·) do
         throwError "AUDIT INTEGRITY ERROR ({req.id}): caveats mismatch between ledger and generator"
     unless isValidSha256 gen.unitHash && req.unitHash == gen.unitHash do
