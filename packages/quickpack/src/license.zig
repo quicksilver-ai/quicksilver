@@ -22,8 +22,10 @@ const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const store = @import("store.zig");
+const toml = @import("toml.zig");
 
 const Allocator = std.mem.Allocator;
+const MANIFEST_MAX_BYTES: usize = toml.default_max_bytes;
 
 pub const LicenseCategory = enum {
     permissive,
@@ -506,53 +508,238 @@ fn isSourceFileForSpdxScan(name: []const u8) bool {
     return false;
 }
 
-fn extractQuotedFieldFromLine(raw: []const u8) ?[]const u8 {
-    const t = std.mem.trim(u8, raw, " \t\r,");
-    if (t.len < 2) return null;
-    if (t[0] == '"') {
-        const end = std.mem.indexOfScalarPos(u8, t, 1, '"') orelse return null;
-        return t[1..end];
+fn recordManifestError(
+    allocator: Allocator,
+    report: *LicenseReport,
+    err_path: *?[]u8,
+    err_reason: *?[]const u8,
+    path: []const u8,
+    reason: []const u8,
+) Allocator.Error!void {
+    try report.addFinding(path, "UNKNOWN", false);
+    if (err_path.* == null) {
+        err_path.* = try allocator.dupe(u8, path);
+        err_reason.* = reason;
     }
-    if (t[0] == '\'') {
-        const end = std.mem.indexOfScalarPos(u8, t, 1, '\'') orelse return null;
-        return t[1..end];
-    }
-    return null;
 }
 
-fn parseTomlLicenseField(text: []const u8, section_name: []const u8) ?[]const u8 {
-    var in_sec = false;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        if (line[0] == '[') {
-            in_sec = std.mem.startsWith(u8, line, section_name);
-            continue;
+fn fingerprintReferencedLicenseFile(
+    allocator: Allocator,
+    report: *LicenseReport,
+    err_path: *?[]u8,
+    err_reason: *?[]const u8,
+    dir: *const store.Dir,
+    manifest_path: []const u8,
+    rel_file: []const u8,
+) Allocator.Error!void {
+    const trimmed = std.mem.trim(u8, rel_file, " \t");
+    if (trimmed.len == 0) {
+        try recordManifestError(allocator, report, err_path, err_reason, manifest_path, "referenced license file path is empty (fail-closed)");
+        return;
+    }
+    const fd = dir.openTreeFile(trimmed) catch {
+        try recordManifestError(allocator, report, err_path, err_reason, manifest_path, "referenced license file is missing, unreadable, or escapes package root (fail-closed)");
+        return;
+    };
+    defer _ = std.c.close(fd);
+    const ltxt = store.readFdPrefixAlloc(allocator, fd, 64 * 1024) orelse {
+        try recordManifestError(allocator, report, err_path, err_reason, manifest_path, "referenced license file could not be read (fail-closed)");
+        return;
+    };
+    defer allocator.free(ltxt);
+    const ref_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, trimmed });
+    defer allocator.free(ref_path);
+    const fp = fingerprintLicenseText(ltxt) orelse "UNKNOWN";
+    try report.addFinding(ref_path, fp, false);
+}
+
+fn collectCargoTomlLicense(
+    allocator: Allocator,
+    report: *LicenseReport,
+    err_path: *?[]u8,
+    err_reason: *?[]const u8,
+    dir: *const store.Dir,
+    child_path: []const u8,
+    text: []const u8,
+) Allocator.Error!void {
+    var doc = toml.parse(allocator, text, .{ .max_bytes = MANIFEST_MAX_BYTES }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml could not be parsed for license verification (fail-closed)");
+            return;
+        },
+    };
+    defer doc.deinit();
+
+    if (doc.field("package", "license")) |val| {
+        switch (val.*) {
+            .string => |s| {
+                const trimmed = std.mem.trim(u8, s, " \t");
+                if (trimmed.len == 0) {
+                    try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license is empty (fail-closed)");
+                } else {
+                    try report.addFinding(child_path, trimmed, false);
+                }
+            },
+            .table => |*lt| {
+                if (lt.entries.count() == 1 and lt.getBool("workspace") == true) {
+                    const ws_val = doc.field("workspace.package", "license") orelse {
+                        try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml declares license.workspace = true without workspace.package.license (fail-closed)");
+                        return;
+                    };
+                    switch (ws_val.*) {
+                        .string => |ws| {
+                            const trimmed = std.mem.trim(u8, ws, " \t");
+                            if (trimmed.len == 0) {
+                                try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license is empty (fail-closed)");
+                            } else {
+                                try report.addFinding(child_path, trimmed, false);
+                            }
+                        },
+                        else => {
+                            try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license is not a string (fail-closed)");
+                        },
+                    }
+                } else {
+                    try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license has unsupported table form (fail-closed)");
+                }
+            },
+            else => {
+                try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license is not a string or workspace inheritance (fail-closed)");
+            },
         }
-        if (!in_sec) continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        const key = std.mem.trim(u8, line[0..eq], " \t");
-        if (!std.mem.eql(u8, key, "license")) continue;
-        const rhs = std.mem.trim(u8, line[eq + 1 ..], " \t");
-        if (extractQuotedFieldFromLine(rhs)) |q| return q;
-        // pyproject.toml inline table: `license = { text = "MIT" }`
-        if (std.mem.indexOf(u8, rhs, "text")) |ti| {
-            if (std.mem.indexOfScalarPos(u8, rhs, ti, '=')) |teq| {
-                if (extractQuotedFieldFromLine(rhs[teq + 1 ..])) |q| return q;
+        return;
+    }
+
+    if (doc.field("package", "license-file")) |lf_val| {
+        switch (lf_val.*) {
+            .string => |lf| {
+                try fingerprintReferencedLicenseFile(allocator, report, err_path, err_reason, dir, child_path, lf);
+            },
+            .table => |*lt| {
+                if (lt.entries.count() == 1 and lt.getBool("workspace") == true) {
+                    const ws_lf = doc.field("workspace.package", "license-file") orelse {
+                        try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml declares license-file.workspace = true without workspace.package.license-file (fail-closed)");
+                        return;
+                    };
+                    switch (ws_lf.*) {
+                        .string => |lf| try fingerprintReferencedLicenseFile(allocator, report, err_path, err_reason, dir, child_path, lf),
+                        else => try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license-file is not a string (fail-closed)"),
+                    }
+                } else {
+                    try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license-file has unsupported table form (fail-closed)");
+                }
+            },
+            else => {
+                try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license-file is not a string (fail-closed)");
+            },
+        }
+        return;
+    }
+
+    // Workspace-root Cargo.toml (no package section, only workspace.package.license).
+    if (doc.table("package") == null) {
+        if (doc.field("workspace.package", "license")) |ws_val| {
+            switch (ws_val.*) {
+                .string => |ws| {
+                    const trimmed = std.mem.trim(u8, ws, " \t");
+                    if (trimmed.len == 0) {
+                        try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license is empty (fail-closed)");
+                    } else {
+                        try report.addFinding(child_path, trimmed, false);
+                    }
+                },
+                else => {
+                    try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license is not a string (fail-closed)");
+                },
             }
         }
     }
-    return null;
 }
 
-fn parsePackageJsonLicense(allocator: Allocator, text: []const u8) ?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch return null;
+fn collectPyprojectTomlLicense(
+    allocator: Allocator,
+    report: *LicenseReport,
+    err_path: *?[]u8,
+    err_reason: *?[]const u8,
+    dir: *const store.Dir,
+    child_path: []const u8,
+    text: []const u8,
+) Allocator.Error!void {
+    var doc = toml.parse(allocator, text, .{ .max_bytes = MANIFEST_MAX_BYTES }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml could not be parsed for license verification (fail-closed)");
+            return;
+        },
+    };
+    defer doc.deinit();
+
+    const val = doc.field("project", "license") orelse return;
+    switch (val.*) {
+        .string => |s| {
+            const trimmed = std.mem.trim(u8, s, " \t");
+            if (trimmed.len == 0) {
+                try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml project.license is empty (fail-closed)");
+            } else {
+                try report.addFinding(child_path, trimmed, false);
+            }
+        },
+        .table => |*lt| {
+            if (lt.entries.count() == 1) {
+                if (lt.getString("text")) |s| {
+                    const trimmed = std.mem.trim(u8, s, " \t");
+                    if (trimmed.len == 0) {
+                        try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml project.license.text is empty (fail-closed)");
+                    } else {
+                        try report.addFinding(child_path, trimmed, false);
+                    }
+                    return;
+                }
+                if (lt.getString("file")) |f| {
+                    try fingerprintReferencedLicenseFile(allocator, report, err_path, err_reason, dir, child_path, f);
+                    return;
+                }
+            }
+            try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml project.license has invalid table form (fail-closed)");
+        },
+        else => {
+            try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml project.license is not a string or table (fail-closed)");
+        },
+    }
+}
+
+fn collectPackageJsonLicense(
+    allocator: Allocator,
+    report: *LicenseReport,
+    err_path: *?[]u8,
+    err_reason: *?[]const u8,
+    child_path: []const u8,
+    text: []const u8,
+) Allocator.Error!void {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try recordManifestError(allocator, report, err_path, err_reason, child_path, "package.json could not be parsed for license verification (fail-closed)");
+            return;
+        },
+    };
     defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const lv = parsed.value.object.get("license") orelse return null;
-    if (lv != .string or lv.string.len == 0) return null;
-    return allocator.dupe(u8, lv.string) catch null;
+    if (parsed.value != .object) {
+        try recordManifestError(allocator, report, err_path, err_reason, child_path, "package.json root must be an object for license verification (fail-closed)");
+        return;
+    }
+    const lv = parsed.value.object.get("license") orelse return;
+    if (lv != .string) {
+        try recordManifestError(allocator, report, err_path, err_reason, child_path, "package.json license field is not a string (fail-closed)");
+        return;
+    }
+    const trimmed = std.mem.trim(u8, lv.string, " \t");
+    if (trimmed.len == 0) {
+        try recordManifestError(allocator, report, err_path, err_reason, child_path, "package.json license field is empty (fail-closed)");
+        return;
+    }
+    try report.addFinding(child_path, trimmed, false);
 }
 
 // ── License Findings, Report & Compliance Evaluation ─────────────────────────
@@ -682,26 +869,55 @@ pub fn checkPackageLicense(
     var report = LicenseReport.init(allocator);
     errdefer report.deinit();
 
+    var manifest_err_path: ?[]u8 = null;
+    defer if (manifest_err_path) |p| allocator.free(p);
+    var manifest_err_reason: ?[]const u8 = null;
+
     // 1. Check `quickpack.yaml` and synthesized `.quickpack-adapted.yaml` (`package.license`),
-    //    so adapted packages are judged on their post-adapter manifest too.
+    //    reading the whole file (up to 4 MiB) and failing closed on any size, read, or parse error.
     for ([_][]const u8{ "quickpack.yaml", ".quickpack-adapted.yaml" }) |manifest_name| {
         const qpk_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, manifest_name });
         defer allocator.free(qpk_path);
-        if (dir.readRegularPrefix(manifest_name, 256 * 1024)) |qtxt| {
-            defer allocator.free(qtxt);
-            if (qsyaml.parse(allocator, qtxt, .{ .max_bytes = 256 * 1024 })) |doc_val| {
-                var doc = doc_val;
-                defer doc.deinit();
-                if (doc.asMap(null)) |rm| {
-                    const pkg_m = (rm.getOptionalMap("package", null) catch null) orelse rm;
-                    if (pkg_m.getOptionalString("license", null) catch null) |lic| {
-                        const trimmed = std.mem.trim(u8, lic, " \t");
-                        if (trimmed.len > 0) {
-                            try report.addFinding(qpk_path, trimmed, false);
-                        }
-                    }
-                } else |_| {}
-            } else |_| {}
+        const qtxt = dir.readRegular(manifest_name, MANIFEST_MAX_BYTES) catch |err| switch (err) {
+            error.NotInstalled => continue,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileTooBig => {
+                try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest exceeds 4 MiB limit for license verification (fail-closed)");
+                continue;
+            },
+            else => {
+                try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest could not be read as a regular file for license verification (fail-closed)");
+                continue;
+            },
+        };
+        defer allocator.free(qtxt);
+        var doc = qsyaml.parse(allocator, qtxt, .{ .max_bytes = MANIFEST_MAX_BYTES }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest could not be parsed for license verification (fail-closed)");
+                continue;
+            },
+        };
+        defer doc.deinit();
+        const rm = doc.asMap(null) catch {
+            try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest root must be a mapping for license verification (fail-closed)");
+            continue;
+        };
+        const pkg_m = (rm.getOptionalMap("package", null) catch {
+            try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest package section is invalid for license verification (fail-closed)");
+            continue;
+        }) orelse rm;
+        const lic_opt = pkg_m.getOptionalString("license", null) catch {
+            try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest package.license field is not a valid string (fail-closed)");
+            continue;
+        };
+        if (lic_opt) |lic| {
+            const trimmed = std.mem.trim(u8, lic, " \t");
+            if (trimmed.len == 0) {
+                try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest package.license is empty (fail-closed)");
+            } else {
+                try report.addFinding(qpk_path, trimmed, false);
+            }
         }
     }
 
@@ -734,27 +950,47 @@ pub fn checkPackageLicense(
                 continue;
             }
             if (std.mem.eql(u8, name, "Cargo.toml")) {
-                if (dir.readRegularPrefix(name, 64 * 1024)) |ctxt| {
-                    defer allocator.free(ctxt);
-                    if (parseTomlLicenseField(ctxt, "[package]")) |lic| {
-                        try report.addFinding(child, lic, false);
-                    }
-                }
+                const ctxt = dir.readRegular(name, MANIFEST_MAX_BYTES) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.FileTooBig => {
+                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "Cargo.toml exceeds 4 MiB limit for license verification (fail-closed)");
+                        continue;
+                    },
+                    else => {
+                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "Cargo.toml could not be read as a regular file for license verification (fail-closed)");
+                        continue;
+                    },
+                };
+                defer allocator.free(ctxt);
+                try collectCargoTomlLicense(allocator, &report, &manifest_err_path, &manifest_err_reason, dir, child, ctxt);
             } else if (std.mem.eql(u8, name, "pyproject.toml")) {
-                if (dir.readRegularPrefix(name, 64 * 1024)) |ptxt| {
-                    defer allocator.free(ptxt);
-                    if (parseTomlLicenseField(ptxt, "[project]")) |lic| {
-                        try report.addFinding(child, lic, false);
-                    }
-                }
+                const ptxt = dir.readRegular(name, MANIFEST_MAX_BYTES) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.FileTooBig => {
+                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "pyproject.toml exceeds 4 MiB limit for license verification (fail-closed)");
+                        continue;
+                    },
+                    else => {
+                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "pyproject.toml could not be read as a regular file for license verification (fail-closed)");
+                        continue;
+                    },
+                };
+                defer allocator.free(ptxt);
+                try collectPyprojectTomlLicense(allocator, &report, &manifest_err_path, &manifest_err_reason, dir, child, ptxt);
             } else if (std.mem.eql(u8, name, "package.json")) {
-                if (dir.readRegularPrefix(name, 64 * 1024)) |jtxt| {
-                    defer allocator.free(jtxt);
-                    if (parsePackageJsonLicense(allocator, jtxt)) |lic| {
-                        defer allocator.free(lic);
-                        try report.addFinding(child, lic, false);
-                    }
-                }
+                const jtxt = dir.readRegular(name, MANIFEST_MAX_BYTES) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.FileTooBig => {
+                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "package.json exceeds 4 MiB limit for license verification (fail-closed)");
+                        continue;
+                    },
+                    else => {
+                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "package.json could not be read as a regular file for license verification (fail-closed)");
+                        continue;
+                    },
+                };
+                defer allocator.free(jtxt);
+                try collectPackageJsonLicense(allocator, &report, &manifest_err_path, &manifest_err_reason, child, jtxt);
             }
         }
     } else |_| {}
@@ -794,6 +1030,11 @@ pub fn checkPackageLicense(
     const allow_all = pol.allowsWildcard();
 
     if (pol.check) {
+        if (manifest_err_path) |ep| {
+            if (!allow_all) {
+                try report.setBlocked(ep, "UNKNOWN", manifest_err_reason.?);
+            }
+        }
         for (report.findings.items) |f| {
             if (pol.isExplicitlyDenied(f.spdx)) {
                 try report.setBlocked(f.path, f.spdx, "explicitly denied by licenses.deny");

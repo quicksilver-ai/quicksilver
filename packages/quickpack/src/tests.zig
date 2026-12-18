@@ -11,6 +11,7 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const toml = @import("toml.zig");
 const patcher = @import("patcher.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
@@ -4769,11 +4770,525 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
     }
 }
 
+test "toml (#453): single owner parser handles sections, arrays, inline tables, escapes, and refuses invalid/unsupported forms" {
+    const alloc = std.testing.allocator;
+
+    const sample =
+        \\# Cargo-like TOML fixture
+        \\[package]
+        \\name = "demo-crate"
+        \\version.workspace = true
+        \\license = 'MIT OR Apache-2.0'
+        \\note = "line1\n\"quoted\" \u0041"
+        \\
+        \\[workspace.package]
+        \\version = "1.2.3"
+        \\license = "Apache-2.0"
+        \\
+        \\[lib]
+        \\name = "demo_lib"
+        \\crate-type = [
+        \\  "cdylib", # trailing comment
+        \\  "staticlib",
+        \\]
+        \\
+        \\[[bin]]
+        \\name = "tool-a"
+        \\
+        \\[[bin]]
+        \\name = "tool-b"
+        \\
+        \\[dependencies]
+        \\serde = { version = "1.0", features = ["derive"] }
+        \\opt = 3
+        \\flag = true
+        \\ts = 2026-12-18 05:00:00Z
+        \\
+    ;
+    var doc = try toml.parse(alloc, sample, .{});
+    defer doc.deinit();
+
+    try std.testing.expectEqualStrings("demo-crate", doc.stringField("package", "name").?);
+    try std.testing.expectEqualStrings("MIT OR Apache-2.0", doc.stringField("package", "license").?);
+    try std.testing.expectEqualStrings("line1\n\"quoted\" A", doc.stringField("package", "note").?);
+    try std.testing.expectEqualStrings("1.2.3", doc.stringField("workspace.package", "version").?);
+    try std.testing.expectEqualStrings("demo_lib", doc.stringField("lib", "name").?);
+    const vtbl = doc.field("package", "version").?.table;
+    try std.testing.expectEqual(true, vtbl.getBool("workspace").?);
+    const ct = doc.field("lib", "crate-type").?.array.items.items;
+    try std.testing.expectEqual(@as(usize, 2), ct.len);
+    try std.testing.expectEqualStrings("cdylib", ct[0].string);
+    try std.testing.expectEqualStrings("staticlib", ct[1].string);
+
+    // Refused forms: multi-line strings, duplicate key, table redefinition after dotted key,
+    // extending inline table, bare unquoted identifier, inline trailing comma, size & depth caps.
+    try std.testing.expectError(toml.Error.UnsupportedToml, toml.parse(alloc, "[package]\nlicense = \"\"\"MIT\"\"\"\n", .{}));
+    try std.testing.expectError(toml.Error.UnsupportedToml, toml.parse(alloc, "[package]\nlicense = '''MIT'''\n", .{}));
+    try std.testing.expectError(toml.Error.DuplicateKey, toml.parse(alloc, "[package]\nname = \"a\"\nname = \"b\"\n", .{}));
+    try std.testing.expectError(toml.Error.DuplicateTable, toml.parse(alloc, "[package]\nname = \"a\"\n[package]\nversion = \"1\"\n", .{}));
+    try std.testing.expectError(toml.Error.DuplicateTable, toml.parse(alloc, "package.license = \"MIT\"\n[package]\nname = \"d\"\n", .{}));
+    try std.testing.expectError(toml.Error.DuplicateTable, toml.parse(alloc, "[dependencies]\na = { v = \"1\" }\na.extra = true\n", .{}));
+    try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "[package]\nlicense = MIT\n", .{}));
+    try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "[project]\nlicense = { text = \"MIT\", }\n", .{}));
+    try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "[package]\nname = \"bad\x00nul\"\n", .{}));
+    try std.testing.expectError(toml.Error.MaxBytesExceeded, toml.parse(alloc, "[package]\nname = \"too-big\"\n", .{ .max_bytes = 8 }));
+
+    var deep: std.ArrayListUnmanaged(u8) = .empty;
+    defer deep.deinit(alloc);
+    try deep.appendSlice(alloc, "a = ");
+    for (0..34) |_| try deep.append(alloc, '[');
+    for (0..34) |_| try deep.append(alloc, ']');
+    try deep.append(alloc, '\n');
+    try std.testing.expectError(toml.Error.MaxDepthExceeded, toml.parse(alloc, deep.items, .{}));
+}
+
+test "license (#453): Cargo.toml workspace inheritance, pyproject.toml, and malformed TOML fail closed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const mit_text = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n";
+    const gpl_text = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    const Case = struct {
+        dir: []const u8,
+        file: []const u8,
+        text: []const u8,
+        extra_file: ?[]const u8 = null,
+        extra_data: ?[]const u8 = null,
+        want_blocked: bool,
+        want_spdx: ?[]const u8 = null,
+    };
+
+    const cases = [_]Case{
+        // Plain Cargo.toml
+        .{
+            .dir = "c_plain",
+            .file = "Cargo.toml",
+            .text = "[package]\nname = \"d\"\nlicense = \"MIT\"\n",
+            .want_blocked = false,
+            .want_spdx = "MIT",
+        },
+        // Workspace inheritance resolving to GPL-3.0-or-later MUST block even alongside MIT LICENSE
+        .{
+            .dir = "c_ws_gpl_with_mit",
+            .file = "Cargo.toml",
+            .text = "[package]\nname = \"d\"\nlicense.workspace = true\n\n[workspace.package]\nlicense = \"GPL-3.0-or-later\"\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "GPL-3.0-or-later",
+        },
+        // Workspace inheritance via inline table `{ workspace = true }`
+        .{
+            .dir = "c_ws_inline_gpl",
+            .file = "Cargo.toml",
+            .text = "[package]\nname = \"d\"\nlicense = { workspace = true }\n\n[workspace.package]\nlicense = \"GPL-3.0-or-later\"\n",
+            .want_blocked = true,
+            .want_spdx = "GPL-3.0-or-later",
+        },
+        // Workspace inheritance resolving to MIT passes default policy
+        .{
+            .dir = "c_ws_mit",
+            .file = "Cargo.toml",
+            .text = "[package]\nname = \"d\"\nlicense.workspace = true\n\n[workspace.package]\nlicense = \"MIT\"\n",
+            .want_blocked = false,
+            .want_spdx = "MIT",
+        },
+        // Unresolved `license.workspace = true` (no [workspace.package]) fails closed even with MIT LICENSE
+        .{
+            .dir = "c_ws_missing",
+            .file = "Cargo.toml",
+            .text = "[package]\nname = \"d\"\nlicense.workspace = true\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "UNKNOWN",
+        },
+        // Workspace-root Cargo.toml with only `[workspace.package] license = "GPL-3.0-or-later"`
+        .{
+            .dir = "c_ws_root_only",
+            .file = "Cargo.toml",
+            .text = "[workspace.package]\nlicense = \"GPL-3.0-or-later\"\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "GPL-3.0-or-later",
+        },
+        // Cargo.toml unsupported inline table `{ text = "MIT" }` fails closed
+        .{
+            .dir = "c_inline_text",
+            .file = "Cargo.toml",
+            .text = "[package]\nname = \"d\"\nlicense = { text = \"MIT\" }\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "UNKNOWN",
+        },
+        // Cargo.toml inline table with both `file` and `text` fails closed
+        .{
+            .dir = "c_inline_both",
+            .file = "Cargo.toml",
+            .text = "[package]\nname = \"d\"\nlicense = { file = \"LICENSE\", text = \"GPL-3.0-or-later\" }\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "UNKNOWN",
+        },
+        // Multi-line string `"""MIT"""` refused fail-closed even alongside MIT LICENSE
+        .{
+            .dir = "c_multiline",
+            .file = "Cargo.toml",
+            .text = "[package]\nname = \"d\"\nlicense = \"\"\"MIT\"\"\"\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "UNKNOWN",
+        },
+        // Dotted `package.license = "MIT"` followed by `[package]` fails closed (TOML 1.0 DuplicateTable)
+        .{
+            .dir = "c_dotted_redef",
+            .file = "Cargo.toml",
+            .text = "package.license = \"MIT\"\n[package]\nname = \"d\"\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "UNKNOWN",
+        },
+        // Standalone dotted `package.license = "GPL-3.0-or-later"` without `[package]` is caught and blocked
+        .{
+            .dir = "c_dotted_gpl",
+            .file = "Cargo.toml",
+            .text = "package.license = \"GPL-3.0-or-later\"\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "GPL-3.0-or-later",
+        },
+        // `[lib]` section has no Cargo license field; MIT LICENSE governs
+        .{
+            .dir = "c_lib_only",
+            .file = "Cargo.toml",
+            .text = "[lib]\nlicense = \"GPL-3.0-or-later\"\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = false,
+            .want_spdx = "MIT",
+        },
+        // pyproject.toml PEP 639 string GPL
+        .{
+            .dir = "py_str_gpl",
+            .file = "pyproject.toml",
+            .text = "[project]\nname = \"d\"\nlicense = \"GPL-3.0-or-later\"\n",
+            .want_blocked = true,
+            .want_spdx = "GPL-3.0-or-later",
+        },
+        // pyproject.toml PEP 621 `{ text = "MIT" }`
+        .{
+            .dir = "py_text_mit",
+            .file = "pyproject.toml",
+            .text = "[project]\nname = \"d\"\nlicense = { text = \"MIT\" }\n",
+            .want_blocked = false,
+            .want_spdx = "MIT",
+        },
+        // pyproject.toml PEP 621 `{ file = "licenses/gpl.txt" }` pointing to nested GPL file
+        // (outside top-level LICENSE*/COPYING* scan, proving `{ file = ... }` is resolved).
+        .{
+            .dir = "py_file_gpl",
+            .file = "pyproject.toml",
+            .text = "[project]\nname = \"d\"\nlicense = { file = \"licenses/gpl.txt\" }\n",
+            .extra_file = "licenses/gpl.txt",
+            .extra_data = gpl_text,
+            .want_blocked = true,
+            .want_spdx = "GPL-3.0",
+        },
+        // pyproject.toml PEP 621 `{ file = "../escape" }` fails closed
+        .{
+            .dir = "py_file_escape",
+            .file = "pyproject.toml",
+            .text = "[project]\nname = \"d\"\nlicense = { file = \"../escape\" }\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "UNKNOWN",
+        },
+        // pyproject.toml invalid `{ file = "LICENSE", text = "MIT" }` fails closed
+        .{
+            .dir = "py_both_file_text",
+            .file = "pyproject.toml",
+            .text = "[project]\nname = \"d\"\nlicense = { file = \"LICENSE\", text = \"MIT\" }\n",
+            .extra_file = "LICENSE",
+            .extra_data = mit_text,
+            .want_blocked = true,
+            .want_spdx = "UNKNOWN",
+        },
+    };
+
+    for (cases) |c| {
+        try tmp.dir.createDirPath(io, c.dir);
+        const fsub = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ c.dir, c.file });
+        defer alloc.free(fsub);
+        try tmp.dir.writeFile(io, .{ .sub_path = fsub, .data = c.text });
+        if (c.extra_file) |ef| {
+            const esub = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ c.dir, ef });
+            defer alloc.free(esub);
+            if (std.fs.path.dirname(esub)) |parent_dir| {
+                try tmp.dir.createDirPath(io, parent_dir);
+            }
+            try tmp.dir.writeFile(io, .{ .sub_path = esub, .data = c.extra_data.? });
+        }
+        const pkg_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, c.dir });
+        defer alloc.free(pkg_path);
+        var h = try store_mod.Dir.openPath(alloc, pkg_path);
+        defer h.close();
+        var rep = try license.checkPackageLicense(alloc, io, &h, true, null);
+        defer rep.deinit();
+        try std.testing.expectEqual(c.want_blocked, rep.blocked);
+        if (c.want_spdx) |want| {
+            var found = false;
+            for (rep.findings.items) |f| {
+                if (std.mem.eql(u8, f.spdx, want)) found = true;
+            }
+            try std.testing.expect(found);
+        }
+    }
+
+    // Explicit deny policy applies to workspace-inherited MIT license.
+    {
+        const pkg_path = try std.fmt.allocPrint(alloc, "{s}/c_ws_mit", .{root});
+        defer alloc.free(pkg_path);
+        var h = try store_mod.Dir.openPath(alloc, pkg_path);
+        defer h.close();
+        var pol: license.LicensePolicy = .{};
+        defer pol.deinit(alloc);
+        try pol.deny.append(alloc, try alloc.dupe(u8, "MIT"));
+        var rep = try license.checkPackageLicense(alloc, io, &h, true, &pol);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expectEqualStrings("MIT", rep.block_spdx.?);
+    }
+
+    // Shipped `bindings/python/pyproject.toml` parses cleanly through the single TOML owner.
+    {
+        var h = try store_mod.Dir.openPath(alloc, "bindings/python");
+        defer h.close();
+        var rep = try license.checkPackageLicense(alloc, io, &h, true, null);
+        defer rep.deinit();
+        try std.testing.expect(!rep.blocked);
+        try std.testing.expectEqualStrings("Apache-2.0", rep.primary_license.?);
+    }
+}
+
+test "adapter (#453 + M18): exact crate-type parsing via toml.zig and std.zon build.zig.zon parsing" {
+    const alloc = std.testing.allocator;
+
+    // Exact crate-type elements (not substring matches in comments or unrelated names).
+    {
+        var meta = try adapter.parseCargoToml(alloc,
+            \\[package]
+            \\name = "sub-test"
+            \\version.workspace = true
+            \\[workspace.package]
+            \\version = "0.9.1"
+            \\[lib]
+            \\crate-type = ["rlib", "not-cdylib", "my_staticlib"] # cdylib dylib staticlib
+            \\
+        );
+        defer meta.deinit(alloc);
+        try std.testing.expectEqualStrings("sub-test", meta.pkg_name.?);
+        try std.testing.expectEqualStrings("0.9.1", meta.version.?);
+        try std.testing.expect(!meta.has_cdylib);
+        try std.testing.expect(!meta.has_dylib);
+        try std.testing.expect(!meta.has_staticlib);
+    }
+    // Multi-line crate-type array with exact matches.
+    {
+        var meta = try adapter.parseCargoToml(alloc,
+            \\[package]
+            \\name = "multi-ct"
+            \\version = "1.0.0"
+            \\[lib]
+            \\crate-type = [
+            \\  "cdylib",
+            \\  "dylib",
+            \\]
+            \\
+        );
+        defer meta.deinit(alloc);
+        try std.testing.expect(meta.has_cdylib);
+        try std.testing.expect(meta.has_dylib);
+        try std.testing.expect(!meta.has_staticlib);
+    }
+    // Malformed / unsupported Cargo.toml fails closed with InvalidAdapter.
+    try std.testing.expectError(error.InvalidAdapter, adapter.parseCargoToml(alloc, "[package]\nname = \"\"\"bad\"\"\"\n"));
+    try std.testing.expectError(error.InvalidAdapter, adapter.parseCargoToml(alloc, "[lib]\ncrate-type = \"cdylib\"\n"));
+
+    // M18: `parseZigZon` uses Zig's ZON parser — nested `.dependencies` fields do not leak into
+    // top-level `.name`/`.version`, supports both `.enum_literal` and `"string"` `.name`, and
+    // refuses malformed ZON.
+    {
+        var zm = try adapter.parseZigZon(alloc,
+            \\.{
+            \\    .dependencies = .{
+            \\        .dep = .{
+            \\            .name = .wrong_nested,
+            \\            .version = "9.9.9",
+            \\        },
+            \\    },
+            \\    .name = .real_pkg,
+            \\    .version = "0.4.2",
+            \\}
+            \\
+        );
+        defer zm.deinit(alloc);
+        try std.testing.expectEqualStrings("real_pkg", zm.name.?);
+        try std.testing.expectEqualStrings("0.4.2", zm.version.?);
+    }
+    {
+        var zm_str = try adapter.parseZigZon(alloc, ".{ .name = \"legacy_str\", .version = \"1.2.0\" }\n");
+        defer zm_str.deinit(alloc);
+        try std.testing.expectEqualStrings("legacy_str", zm_str.name.?);
+        try std.testing.expectEqualStrings("1.2.0", zm_str.version.?);
+    }
+    {
+        var zm_empty = try adapter.parseZigZon(alloc, ".{}\n");
+        defer zm_empty.deinit(alloc);
+        try std.testing.expect(zm_empty.name == null);
+        try std.testing.expect(zm_empty.version == null);
+    }
+    try std.testing.expectError(error.InvalidAdapter, adapter.parseZigZon(alloc, ".{ .name = "));
+}
+
+test "license (#463): unparseable or oversized quickpack.yaml/.quickpack-adapted.yaml fails closed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const mit_text = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    const runCase = struct {
+        fn check(
+            a: std.mem.Allocator,
+            io_val: std.Io,
+            td: *std.testing.TmpDir,
+            root_path: []const u8,
+            dir_name: []const u8,
+            manifest_file: []const u8,
+            manifest_bytes: []const u8,
+            policy_opt: ?*const license.LicensePolicy,
+        ) !license.LicenseReport {
+            try td.dir.createDirPath(io_val, dir_name);
+            const msub = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_name, manifest_file });
+            defer a.free(msub);
+            try td.dir.writeFile(io_val, .{ .sub_path = msub, .data = manifest_bytes });
+            const lsub = try std.fmt.allocPrint(a, "{s}/LICENSE", .{dir_name});
+            defer a.free(lsub);
+            try td.dir.writeFile(io_val, .{ .sub_path = lsub, .data = mit_text });
+            const pkg_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_path, dir_name });
+            defer a.free(pkg_path);
+            var h = try store_mod.Dir.openPath(a, pkg_path);
+            defer h.close();
+            return license.checkPackageLicense(a, io_val, &h, true, policy_opt);
+        }
+    }.check;
+
+    // 1. Valid GPL manifest + MIT LICENSE -> blocked on GPL-3.0-only.
+    {
+        var rep = try runCase(alloc, io, &tmp, root, "m_valid_gpl", "quickpack.yaml", "package:\n  name: p\n  license: GPL-3.0-only\n", null);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expectEqualStrings("GPL-3.0-only", rep.block_spdx.?);
+    }
+
+    // 2. Invalid YAML (tab + unterminated flow) + MIT LICENSE -> MUST block on quickpack.yaml.
+    {
+        var rep = try runCase(alloc, io, &tmp, root, "m_bad_indent", "quickpack.yaml", "package:\n  name: p\n  license: GPL-3.0-only\n\tbad: [unterminated\n", null);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep.block_path.?, "/quickpack.yaml"));
+    }
+
+    // 3. Second doc marker + invalid YAML + MIT LICENSE -> MUST block.
+    {
+        var rep = try runCase(alloc, io, &tmp, root, "m_second_doc", "quickpack.yaml", "package:\n  name: p\n  license: GPL-3.0-only\n---\n: : :\n", null);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep.block_path.?, "/quickpack.yaml"));
+    }
+
+    // 4. Unterminated string + MIT LICENSE -> MUST block.
+    {
+        var rep = try runCase(alloc, io, &tmp, root, "m_unterm_str", "quickpack.yaml", "package:\n  name: p\n  license: GPL-3.0-only\n  bad: \"unterminated\n", null);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep.block_path.?, "/quickpack.yaml"));
+    }
+
+    // 5. Valid >256 KiB manifest (300 KiB comment padding before `license: GPL-3.0-only`) ->
+    //    read in full (4 MiB cap), detects GPL-3.0-only, blocks!
+    {
+        var big: std.ArrayListUnmanaged(u8) = .empty;
+        defer big.deinit(alloc);
+        try big.appendSlice(alloc, "package:\n  name: p\n# ");
+        try big.appendNTimes(alloc, 'x', 300 * 1024);
+        try big.appendSlice(alloc, "\n  license: GPL-3.0-only\n");
+        var rep = try runCase(alloc, io, &tmp, root, "m_over_256k", "quickpack.yaml", big.items, null);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expectEqualStrings("GPL-3.0-only", rep.block_spdx.?);
+    }
+
+    // 6. Oversized >4 MiB manifest + MIT LICENSE -> fails closed on TooLarge!
+    {
+        var huge: std.ArrayListUnmanaged(u8) = .empty;
+        defer huge.deinit(alloc);
+        try huge.appendSlice(alloc, "package:\n  name: p\n# ");
+        try huge.appendNTimes(alloc, 'x', 4 * 1024 * 1024 + 64);
+        try huge.appendSlice(alloc, "\n  license: GPL-3.0-only\n");
+        var rep = try runCase(alloc, io, &tmp, root, "m_over_4m", "quickpack.yaml", huge.items, null);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep.block_path.?, "/quickpack.yaml"));
+    }
+
+    // 7. Invalid `.quickpack-adapted.yaml` + MIT LICENSE -> fails closed!
+    {
+        var rep = try runCase(alloc, io, &tmp, root, "m_adapted_bad", ".quickpack-adapted.yaml", "package:\n  name: p\n  license: \"unterminated\n", null);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep.block_path.?, "/.quickpack-adapted.yaml"));
+    }
+
+    // 8. Non-string `package.license` (sequence) + MIT LICENSE -> fails closed!
+    {
+        var rep = try runCase(alloc, io, &tmp, root, "m_non_str_lic", "quickpack.yaml", "package:\n  name: p\n  license: [GPL-3.0-only]\n", null);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep.block_path.?, "/quickpack.yaml"));
+    }
+
+    // 9. Even with `allow_unknown = true`, an unparseable manifest still blocks fail-closed!
+    {
+        const pol: license.LicensePolicy = .{ .allow_unknown = true };
+        var rep = try runCase(alloc, io, &tmp, root, "m_allow_unknown_bad", "quickpack.yaml", "package:\n  name: p\n  bad: \"unterminated\n", &pol);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expect(std.mem.endsWith(u8, rep.block_path.?, "/quickpack.yaml"));
+    }
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
     std.testing.refAllDecls(adapter);
     std.testing.refAllDecls(license);
+    std.testing.refAllDecls(toml);
     std.testing.refAllDecls(patcher);
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
