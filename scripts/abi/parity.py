@@ -114,6 +114,11 @@ with tempfile.TemporaryDirectory() as path:
                         '-I'+str(tmp),str(here/'parity.c')],check=True)
         sys.exit(0)
     stock=Path(sys.argv[2]).resolve()
+    # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
+    # profile and commit, and every applied patch.
+    if not (stock/'oracle.txt').is_file():
+        sys.exit(f'{stock} has no oracle.txt: build it with scripts/abi/oracle.sh')
+    print((stock/'oracle.txt').read_text(), end='')
     ref,stock_calls=run(tmp,stock/'include',stock/'lib','mlxc')
     actual,native_calls=run(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
     both = stock_calls & native_calls
