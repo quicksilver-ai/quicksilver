@@ -201,10 +201,9 @@ pub fn outputWidth(w: Weight, k: i32) Error!i32 {
 pub const Step = struct {
     ctx: *qs.Context,
     scratch: *qs.Arena,
-    mark: qs.ArenaMark,
+    mark: ?qs.ArenaMark,
     cmd: qs.CommandBuffer,
     enc: qs.Encoder,
-    phase: enum { recording, submitted, complete, failed, closed } = .recording,
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
@@ -213,48 +212,48 @@ pub const Step = struct {
         return .{ .ctx = ctx, .scratch = scratch, .mark = scratch.mark(), .cmd = cmd, .enc = try cmd.beginCompute() };
     }
 
+    fn abortRecording(self: *Step) void {
+        self.enc.end();
+        self.cmd.release();
+    }
+
     /// Submit once. This step remains the owner of the completion handle.
     pub fn submit(self: *Step) Error!void {
-        if (self.phase != .recording) return error.CommandBufferCommitFailed;
+        if (self.cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
         self.enc.end();
-        errdefer self.phase = .failed;
         try self.cmd.commitAsync();
-        self.phase = .submitted;
     }
 
     pub fn wait(self: *Step) Error!qs.GpuTiming {
-        if (self.phase != .submitted) return error.CommandBufferExecutionFailed;
-        errdefer self.phase = .failed;
-        const timing = try self.cmd.wait();
-        self.phase = .complete;
-        return timing;
+        return self.cmd.wait();
     }
 
     /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
     pub fn deinit(self: *Step) void {
-        if (self.phase == .closed) return;
-        if (self.phase == .submitted) _ = self.wait() catch {};
+        if (self.cmd.phase() == .committed) _ = self.cmd.wait() catch {};
         self.enc.end();
         self.cmd.release();
-        self.scratch.restore(self.mark);
-        self.phase = .closed;
+        if (self.mark) |m| {
+            self.mark = null;
+            self.scratch.restore(m);
+        }
     }
 
     fn check(self: *Step, op: Op, x: Tensor) Error!void {
-        if (self.phase != .recording) return error.EncoderBeginFailed;
+        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
         try dense(x);
         if (firstUnsupported(self.ctx.dev.vt.kind, qs.getMathOrder(), &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
     }
 
     /// Zero-copy strided view of a tensor recorded in this step (no device work).
     pub fn view(self: *Step, t: Tensor, dims: []const i32) Error!Tensor {
-        if (self.phase != .recording) return error.EncoderBeginFailed;
+        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
         return viewTensor(t, dims);
     }
 
     /// Zero-copy leading-dimension slice recorded in this step (no device work).
     pub fn slice(self: *Step, t: Tensor, start: usize, count: usize) Error!Tensor {
-        if (self.phase != .recording) return error.EncoderBeginFailed;
+        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
         return sliceTensor(t, start, count);
     }
 
@@ -273,7 +272,7 @@ pub const Step = struct {
             if (w.dtype != x.dtype) return error.InvalidDType;
         }
         const y = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weight, y, eps);
         return y;
     }
@@ -283,7 +282,7 @@ pub const Step = struct {
         const width = try outputWidth(w, x.shape[x.ndim - 1]);
         const input = if (x.ndim == 1) try x.reshape(&.{ 1, x.shape[0] }) else x;
         const y = try self.resized(x, width);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try fused.quantLinear(self.ctx.dev, &self.ctx.pipelines, &self.enc, input, w, y);
         return y;
     }
@@ -293,7 +292,7 @@ pub const Step = struct {
         const width = pair.shape[pair.ndim - 1];
         if (@mod(width, 2) != 0) return error.InvalidShape;
         const y = try self.resized(pair, @divExact(width, 2));
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try fused.fusedGateUp(self.ctx.dev, &self.ctx.pipelines, &self.enc, pair, y, if (activation == .silu) .swiglu else .geglu);
         return y;
     }
@@ -302,7 +301,7 @@ pub const Step = struct {
         try self.check(.add, a);
         try same(a, b);
         const y = try self.scratch.allocTensor(a.shapeSlice(), a.dtype);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, a, b, y, .add);
         return y;
     }
@@ -315,7 +314,7 @@ pub const Step = struct {
         var dims = ids.shape;
         dims[ids.ndim] = table.shape[1];
         const out = try self.scratch.allocTensor(dims[0 .. ids.ndim + 1], table.dtype);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try ops.embedTake(self.ctx.dev, &self.ctx.pipelines, &self.enc, table, ids, out);
         return out;
     }
@@ -325,7 +324,7 @@ pub const Step = struct {
         if (x.dtype == dtype) return x;
         if (dtype != .bfloat16 and dtype != .float32) return error.InvalidDType;
         const out = try self.scratch.allocTensor(x.shapeSlice(), dtype);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try ops.cast(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, out);
         return out;
     }
@@ -334,7 +333,7 @@ pub const Step = struct {
         try self.check(.rope, x);
         if (!std.math.isFinite(config.base) or config.base <= 0 or !std.math.isFinite(config.scale)) return error.InvalidShape;
         const out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try ops.rope(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, out, config.dims, config.traditional, config.base, config.scale, config.offset);
         return out;
     }
@@ -349,7 +348,7 @@ pub const Step = struct {
         const d: u32 = @intCast(x.shape[x.ndim - 1]);
         if (config.dims > d or (config.dims & 1) != 0) return error.InvalidShape;
         const out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try fused.ropePositions(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, positions, out, config);
         return out;
     }
@@ -365,7 +364,7 @@ pub const Step = struct {
         for ([_]Tensor{ k, v }) |src| {
             if (overlap(src, cache.key) or overlap(src, cache.value)) return error.InvalidShape;
         }
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, k, v, cache.key, cache.value, cache.len);
         var next = cache;
         next.len += count;
@@ -392,7 +391,7 @@ pub const Step = struct {
         k.shape[2] = @intCast(cache.len);
         v.shape[2] = @intCast(cache.len);
         const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         if (config.window_size == 0 and config.softcap == 0.0) {
             try ops.sdpa(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, config.scale, config.causal, offset);
         } else {
@@ -428,7 +427,7 @@ pub const Step = struct {
         const n = try outputWidth(sample, k);
         if (ids.elemCount() > std.math.maxInt(u32) / @as(u32, @intCast(n))) return error.InvalidShape;
         const out = try self.scratch.allocTensor(&.{ ids.shape[0], ids.shape[1], n }, .bfloat16);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try fused.dispatchGrouped(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, bank, ids, out);
         return out;
     }
@@ -439,7 +438,7 @@ pub const Step = struct {
         if (weights.dtype != .float32) return error.InvalidDType;
         if (x.ndim != 3 or !std.mem.eql(i32, x.shape[0..2], weights.shapeSlice())) return error.InvalidShape;
         const out = try self.scratch.allocTensor(&.{ x.shape[0], x.shape[2] }, x.dtype);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try fused.dispatchCombine(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weights, out);
         return out;
     }
@@ -450,7 +449,7 @@ pub const Step = struct {
         const dims = [_]i32{ logits.shape[0], @intCast(config.top_k) };
         const ids = try self.scratch.allocTensor(&dims, .int32);
         const weights = try self.scratch.allocTensor(&dims, .float32);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try fused.moeRouteTopK(self.ctx.dev, &self.ctx.pipelines, &self.enc, logits, bias, ids, weights, config);
         return .{ .ids = ids, .weights = weights };
     }
@@ -463,7 +462,7 @@ pub const Step = struct {
         if (state.mtl_buf == null) return error.InvalidShape;
         for ([_]Tensor{ q, k, v, decay, beta }) |t| if (overlap(t, state)) return error.InvalidShape;
         const out = try self.scratch.allocTensor(v.shapeSlice(), v.dtype);
-        errdefer self.phase = .failed;
+        errdefer self.abortRecording();
         try fused.gdnStep(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, decay, beta, state, out);
         return out;
     }

@@ -121,7 +121,11 @@ typedef struct QsBackendVTable {
     uint64_t (*event_value)(void* ev);
     void (*event_signal_cpu)(void* ev, uint64_t value);
 
-    // Command stream & compute encoder
+    // Command stream & compute encoder.
+    // Ownership: `cmd_wait`, `cmd_commit_and_wait`, and `cmd_release` consume `cmd` on every path
+    // (success or error); callers must not use or release `cmd` again afterward.
+    // `cmd_release` after `cmd_commit_async` drops the handle without waiting and does not
+    // guarantee that encoded buffers stay live until GPU completion.
     int (*cmd_begin)(void* stream, int unretained, void** out_cmd);
     int (*cmd_wait_event)(void* cmd, void* ev, uint64_t value);
     int (*cmd_signal_event)(void* cmd, void* ev, uint64_t value);

@@ -133,6 +133,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Pure-Zig (std-only, zero libc) shared generational handle & SlotTable(T) module.
+    const lifecycle_handle_mod = b.addModule("lifecycle_handle", .{
+        .root_source_file = b.path("src/lifecycle/handle.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Leaf format library: `quickformats` (pure std-only; zero dependency on `quicksilver`).
     const qf_mod = b.addModule("quickformats", .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
@@ -236,7 +243,43 @@ pub fn build(b: *std.Build) void {
     });
     const run_cpu = b.addRunArtifact(cpu_tests);
     test_step.dependOn(&run_cpu.step);
-    b.step("qs-test", "Run Quicksilver headless tests").dependOn(&run_cpu.step);
+
+    const lifecycle_handle_tests = b.addTest(.{
+        .name = "lifecycle-handle-unit-test",
+        .root_module = lifecycle_handle_mod,
+    });
+    const run_lifecycle_handle = b.addRunArtifact(lifecycle_handle_tests);
+    test_step.dependOn(&run_lifecycle_handle.step);
+
+    const cmdbuf_audit_mod = b.createModule(.{
+        .root_source_file = b.path("src/lifecycle/cmdbuf_refusal_audit.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const cmdbuf_audit_tests = b.addTest(.{
+        .name = "cmdbuf-refusal-audit-unit-test",
+        .root_module = cmdbuf_audit_mod,
+    });
+    const run_cmdbuf_audit_tests = b.addRunArtifact(cmdbuf_audit_tests);
+    test_step.dependOn(&run_cmdbuf_audit_tests.step);
+
+    const cmdbuf_audit_exe = b.addExecutable(.{
+        .name = "cmdbuf-refusal-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lifecycle/cmdbuf_refusal_audit.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_cmdbuf_audit = b.addRunArtifact(cmdbuf_audit_exe);
+    run_cmdbuf_audit.addDirectoryArg(b.path("src/backend"));
+    test_step.dependOn(&run_cmdbuf_audit.step);
+
+    const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
+    qs_test_step.dependOn(&run_cpu.step);
+    qs_test_step.dependOn(&run_lifecycle_handle.step);
+    qs_test_step.dependOn(&run_cmdbuf_audit_tests.step);
+    qs_test_step.dependOn(&run_cmdbuf_audit.step);
 
     const qd_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/tests.zig"),

@@ -4459,3 +4459,54 @@ test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
         try std.testing.expectEqual(qs.backend.MatrixAccel.apple_nax, ctx.dev.info.matrix_accel);
     }
 }
+
+test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves return typed errors" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // K01: wait before commit returns CommandBufferExecutionFailed instead of hanging forever.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
+    }
+
+    // K02: second commit returns CommandBufferCommitFailed instead of Metal assertion abort.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        try cb.commitAsync();
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        _ = try cb.wait();
+    }
+
+    // K03: second encoder while one is open returns EncoderBeginFailed instead of Metal abort.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginCompute());
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginComputeConcurrent());
+    }
+
+    // K04: commit with an open encoder returns CommandBufferCommitFailed instead of Metal abort.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAndWait());
+    }
+
+    // K05: dispatch with no pipeline set returns FunctionNotFound instead of Metal SIGSEGV.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+    }
+}

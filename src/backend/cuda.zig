@@ -302,7 +302,6 @@ fn signalCpu(p: H,value: u64) void {
 fn signalEvent(p: H,raw: H,value: u64) Error!void {
     const c = as(Command,p);
     const ev = as(Timeline,raw);
-    if (c.submitted or c.encoding) return error.SharedEventOpFailed;
     if (ev.d != c.stream.d) return error.UnsupportedOperation;
     try c.signals.ensureUnusedCapacity(c.arena.allocator(),1);
     if (ev.producer.cmpxchgStrong(null,c.stream,.acq_rel,.acquire)) |owner| {
@@ -314,7 +313,6 @@ fn signalEvent(p: H,raw: H,value: u64) Error!void {
 fn waitEvent(p: H,raw: H,value: u64) Error!void {
     const c = as(Command,p);
     const ev = as(Timeline,raw);
-    if (c.submitted or c.encoding) return error.SharedEventOpFailed;
     if (ev.d != c.stream.d) return error.UnsupportedOperation;
     if (ev.producer.load(.acquire)) |owner| {
         if (owner != c.stream) return error.UnsupportedOperation;
@@ -345,7 +343,6 @@ const Command = struct {
     completed: bool = false,
     launches: std.ArrayList(Launch) = .empty,
     bindings: Bindings = .{},
-    encoding: bool = false,
     submitted: bool = false,
     failure: ?Error = null,
 
@@ -366,7 +363,6 @@ const Command = struct {
     }
     fn drain(c: *Command) Error!void {
         if (c.completed) return;
-        if (!c.submitted) return error.CommandBufferExecutionFailed;
         const s = c.stream;
         try s.d.push();
         defer s.d.pop();
@@ -383,12 +379,10 @@ fn cmdBegin(p: H, _: bool) Error!H {
 }
 fn beginCompute(p: H) Error!H {
     const c = as(Command,p);
-    if (c.submitted or c.encoding) return error.EncoderBeginFailed;
     c.bindings = .{};
-    c.encoding = true;
     return p;
 }
-fn end(p: H) void { as(Command,p).encoding = false; }
+fn end(_: H) void {}
 fn setKernel(p: H, raw: H) void {
     const c = as(Command,p);
     const k = as(Kernel,raw);
@@ -417,7 +411,6 @@ fn setShared(p: H,len: usize,slot: u32) void {
 fn launch(p: H,grid: [3]u32,block: [3]u32) void {
     const c = as(Command,p);
     if (c.failure != null) return;
-    if (!c.encoding or c.submitted) { c.failure = error.EncoderBeginFailed; return; }
     const k = c.bindings.kernel orelse { c.failure = error.FunctionNotFound; return; };
     for (grid,block) |g,b| {
         if (g == 0 or b == 0) { c.failure = error.InvalidShape; return; }
@@ -441,7 +434,6 @@ fn launchThreads(p: H,threads: [3]u32,block: [3]u32) void {
 fn commit(p: H) Error!void {
     const c = as(Command,p);
     if (c.failure) |err| return err;
-    if (c.submitted or c.encoding) return error.CommandBufferCommitFailed;
     const s = c.stream;
     try s.d.push();
     defer s.d.pop();
