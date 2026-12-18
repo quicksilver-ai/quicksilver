@@ -19,16 +19,36 @@
 # is still checked); GATE_LLVMLEAN_SRC may name another clone to fetch the pinned commit from.
 set -euo pipefail
 gate=$(cd -P "$(dirname "$0")" && pwd)
-out=${1:?usage: run.sh OUT}
-: "${GATE_COMMIT_SHA:?}" "${GATE_RUN_ID:?}" "${GATE_WORKFLOW_IDENTITY:?}"
-mkdir -p "$(dirname "$out")"
-out=$(cd -P "$(dirname "$out")" && pwd)/$(basename "$out")
-rm -f "$out"
 
 pin() {
     awk -v k="$1" '$1 == k { v = $2; n++ } END { if (n != 1) exit 1; print v }' "$gate/llvmlean.pin" ||
         { echo "proof gate: llvmlean.pin needs exactly one $1 line" >&2; exit 1; }
 }
+if [[ ${1:-} == "--pin" ]]; then
+    [[ $# -eq 2 ]] || { echo "usage: run.sh --pin <key>" >&2; exit 2; }
+    val=$(pin "$2")
+    case "$2" in
+        commit) [[ $val =~ ^[0-9a-f]{40}$ ]] || { echo "proof gate: malformed commit in llvmlean.pin" >&2; exit 1; } ;;
+        llvm_sha256|air_manifest_sha256) [[ $val =~ ^[0-9a-f]{64}$ ]] || { echo "proof gate: malformed $2 in llvmlean.pin" >&2; exit 1; } ;;
+    esac
+    printf '%s\n' "$val"
+    exit 0
+fi
+
+out=${1:?usage: run.sh OUT}
+: "${GATE_COMMIT_SHA:?}" "${GATE_RUN_ID:?}" "${GATE_WORKFLOW_IDENTITY:?}"
+if [[ -n ${CI:-} && -z ${GATE_LLVM_TARBALL:-} ]]; then
+    echo "proof gate: GATE_LLVM_TARBALL is required in CI (fetch llvm16 via scripts/ci/fetch-pinned.sh; the gate never downloads)" >&2
+    exit 1
+fi
+if [[ -n ${GATE_LLVM_TARBALL:-} && ! -f ${GATE_LLVM_TARBALL} ]]; then
+    echo "proof gate: GATE_LLVM_TARBALL does not exist or is not a regular file: ${GATE_LLVM_TARBALL}" >&2
+    exit 1
+fi
+mkdir -p "$(dirname "$out")"
+out=$(cd -P "$(dirname "$out")" && pwd)/$(basename "$out")
+rm -f "$out"
+
 repo=$(pin repo)
 commit=$(pin commit)
 llvm_sha=$(pin llvm_sha256)

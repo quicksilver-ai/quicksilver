@@ -212,8 +212,10 @@ jobs:
           GATE_RUN_ID: ${{ github.run_id }}
           GATE_WORKFLOW_IDENTITY: ${{ github.workflow_ref }}
         run: |
+          llvm_tarball="$RUNNER_TEMP/clang+llvm-16.0.4-arm64-apple-darwin22.0.tar.xz"
+          bash scripts/ci/fetch-pinned.sh llvm16 "$llvm_tarball"
           out="$RUNNER_TEMP/proof-gate/proof-gate.json"
-          bash packages/quickproof/gate/run.sh "$out"
+          GATE_LLVM_TARBALL="$llvm_tarball" bash packages/quickproof/gate/run.sh "$out"
           echo "QP_PROOF_GATE=$out" >> "$GITHUB_ENV"
 
       - name: Upload proof-gate.json

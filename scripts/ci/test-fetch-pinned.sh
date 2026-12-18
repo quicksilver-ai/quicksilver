@@ -579,5 +579,76 @@ else
   fail "F04j unreadable workflow prints FAIL without Ruby traceback" "rc=$unreadable_rc out=$unreadable_out"
 fi
 
+GATE_RUN="$ROOT/packages/quickproof/gate/run.sh"
+PINS_LLVM_SHA="$(FETCH_PINNED_HOST=Darwin-arm64 bash "$FETCH" --sha256 llvm16)"
+GATE_LLVM_SHA="$(bash "$GATE_RUN" --pin llvm_sha256)"
+if [ -n "$PINS_LLVM_SHA" ] && [ "$PINS_LLVM_SHA" = "$GATE_LLVM_SHA" ]; then
+  pass "F04k1 pins.tsv llvm16 matches packages/quickproof/gate/run.sh --pin llvm_sha256"
+else
+  fail "F04k1 pins.tsv llvm16 vs gate/run.sh --pin llvm_sha256" "pins=$PINS_LLVM_SHA gate=$GATE_LLVM_SHA"
+fi
+
+GATE_DRIFT_DIR="$TMP/gate-drift"
+mkdir -p "$GATE_DRIFT_DIR"
+cp "$GATE_RUN" "$GATE_DRIFT_DIR/run.sh"
+sed "s/${GATE_LLVM_SHA}/${BAD_SHA}/" "$ROOT/packages/quickproof/gate/llvmlean.pin" > "$GATE_DRIFT_DIR/llvmlean.pin"
+drift_gate_sha="$(bash "$GATE_DRIFT_DIR/run.sh" --pin llvm_sha256)"
+if [ "$drift_gate_sha" = "$BAD_SHA" ] && [ "$drift_gate_sha" != "$PINS_LLVM_SHA" ]; then
+  pass "F04k2 gate/run.sh --pin llvm_sha256 detects llvmlean.pin drift vs pins.tsv"
+else
+  fail "F04k2 gate/run.sh --pin drift detection" "got=$drift_gate_sha pins=$PINS_LLVM_SHA"
+fi
+
+BAD_PINS_LLVM="$TMP/bad-pins-llvm.tsv"
+sed "s/${PINS_LLVM_SHA}/${BAD_SHA}/" "$ROOT/scripts/ci/pins.tsv" > "$BAD_PINS_LLVM"
+drift_pins_sha="$(FETCH_PINNED_HOST=Darwin-arm64 FETCH_PINNED_PINS_FILE="$BAD_PINS_LLVM" bash "$FETCH" --sha256 llvm16)"
+if [ "$drift_pins_sha" = "$BAD_SHA" ] && [ "$drift_pins_sha" != "$GATE_LLVM_SHA" ]; then
+  pass "F04k3 fetch-pinned.sh --sha256 llvm16 detects pins.tsv drift vs llvmlean.pin"
+else
+  fail "F04k3 pins.tsv drift detection" "got=$drift_pins_sha gate=$GATE_LLVM_SHA"
+fi
+
+GATE_BAD_DIR="$TMP/gate-malformed"
+mkdir -p "$GATE_BAD_DIR"
+cp "$GATE_RUN" "$GATE_BAD_DIR/run.sh"
+printf 'llvm_sha256 NOTHEX\n' > "$GATE_BAD_DIR/llvmlean.pin"
+rc_k4=0
+out_k4="$(bash "$GATE_BAD_DIR/run.sh" --pin llvm_sha256 2>&1)" || rc_k4=$?
+if [ "$rc_k4" -ne 0 ] && printf '%s' "$out_k4" | grep -Fq "malformed llvm_sha256"; then
+  pass "F04k4 gate/run.sh --pin llvm_sha256 fails closed on malformed sha256"
+else
+  fail "F04k4 gate/run.sh --pin malformed sha256" "rc=$rc_k4 out=$out_k4"
+fi
+
+rc_m1=0
+out_m1="$(CI=true env -u GATE_LLVM_TARBALL GATE_COMMIT_SHA=0000000000000000000000000000000000000000 \
+  GATE_RUN_ID=1 GATE_WORKFLOW_IDENTITY=ci bash "$GATE_RUN" "$TMP/gate-no-tarball.json" 2>&1)" || rc_m1=$?
+if [ "$rc_m1" -ne 0 ] && [ ! -e "$TMP/gate-no-tarball.json" ] && printf '%s' "$out_m1" | grep -Fq "GATE_LLVM_TARBALL is required in CI"; then
+  pass "F04m1 gate/run.sh refuses to run in CI without GATE_LLVM_TARBALL"
+else
+  fail "F04m1 gate/run.sh CI without GATE_LLVM_TARBALL" "rc=$rc_m1 out=$out_m1"
+fi
+
+rc_m2=0
+out_m2="$(CI=true GATE_LLVM_TARBALL="$TMP/no-such-llvm.tar.xz" GATE_COMMIT_SHA=0000000000000000000000000000000000000000 \
+  GATE_RUN_ID=1 GATE_WORKFLOW_IDENTITY=ci bash "$GATE_RUN" "$TMP/gate-missing-tarball.json" 2>&1)" || rc_m2=$?
+if [ "$rc_m2" -ne 0 ] && [ ! -e "$TMP/gate-missing-tarball.json" ] && printf '%s' "$out_m2" | grep -Fq "does not exist"; then
+  pass "F04m2 gate/run.sh refuses nonexistent GATE_LLVM_TARBALL"
+else
+  fail "F04m2 gate/run.sh nonexistent GATE_LLVM_TARBALL" "rc=$rc_m2 out=$out_m2"
+fi
+
+if grep -Eq 'GATE_LLVM_TARBALL=.*bash packages/quickproof/gate/run\.sh' "$ROOT/.github/workflows/ci.yml" \
+   && grep -Eq 'bash scripts/ci/fetch-pinned\.sh llvm16 ' "$ROOT/.github/workflows/ci.yml"; then
+  pass "F04m3 ci.yml fetches llvm16 via fetch-pinned.sh and passes GATE_LLVM_TARBALL to gate/run.sh"
+else
+  fail "F04m3 ci.yml GATE_LLVM_TARBALL wiring" "missing fetch-pinned.sh llvm16 or GATE_LLVM_TARBALL in ci.yml"
+fi
+
+d_llvm_macos="$(wf_case fetch-llvm-macos '          bash scripts/ci/fetch-pinned.sh llvm16 llvm.tar.xz' macos-15)"
+check_wf_pass "F04l1 llvm16 pin passes on macos-15" "$d_llvm_macos"
+d_llvm_linux="$(wf_case fetch-llvm-linux '          bash scripts/ci/fetch-pinned.sh llvm16 llvm.tar.xz' ubuntu-24.04)"
+check_wf_fail "F04l2 Darwin-only llvm16 pin refused on ubuntu-24.04" "$d_llvm_linux" 'has no pins.tsv entry for host "Linux-x86_64"'
+
 echo "CI fetch-pinned checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
