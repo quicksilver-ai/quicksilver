@@ -3749,3 +3749,14 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
     // K06: llm.Step.phase is deleted (runtime expectation so this compiles and fails on main).
     try std.testing.expect(!@hasField(qs.llm.Step, "phase"));
 }
+
+test "K07 (#392): C backend and ext headers document command-buffer consumption and borrowed encoder_raw" {
+    const backend_h = @embedFile("quicksilver_backend.h");
+    const ext_h = @embedFile("quicksilver_ext.h");
+    try std.testing.expect(std.mem.indexOf(u8, backend_h, "consume `cmd`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, backend_h, "cmd_wait") != null);
+    try std.testing.expect(std.mem.indexOf(u8, backend_h, "cmd_commit_and_wait") != null);
+    try std.testing.expect(std.mem.indexOf(u8, backend_h, "cmd_release") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_h, "Borrowed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_h, "encoder_raw") != null);
+}

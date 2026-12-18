@@ -525,11 +525,11 @@ pub const Encoder = struct {
         self.handle = Handle.invalid;
         self.enc_handle = Handle.invalid;
         const ok = g_cmd_states.withLocked(h, eh, transitionEndEncoding) orelse {
-            if (!builtin.is_test) std.debug.assert(false);
+            if (std.debug.runtime_safety and !builtin.is_test) @panic("Encoder.end on a stale or ended encoder");
             return;
         };
         if (!ok) {
-            if (!builtin.is_test) std.debug.assert(false);
+            if (std.debug.runtime_safety and !builtin.is_test) @panic("Encoder.end on a stale or ended encoder");
             return;
         }
         _ = g_enc_states.retire(eh);
