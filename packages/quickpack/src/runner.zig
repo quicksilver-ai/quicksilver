@@ -182,13 +182,13 @@ pub fn runScriptWithOverrides(
                 else => return err,
             };
         }
-        const ep_opt = dep_manifest.loadDepEntrypoint(
+        const ep_opt = try dep_manifest.loadDepEntrypoint(
             allocator,
             io,
             d,
             if (pkg_opt) |*pkg| pkg else null,
             active_endpoint,
-        ) catch null;
+        );
         if (ep_opt) |ep_val| {
             var ep = ep_val;
             defer ep.deinit(allocator);

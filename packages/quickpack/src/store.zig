@@ -244,9 +244,8 @@ pub const ReadError = OpenError || error{ FileTooBig, OutOfMemory };
 /// Reads the entire regular file on `fd`, refusing any file larger than
 /// `max_bytes` with `error.FileTooBig` (never truncates).
 pub fn readFdAlloc(allocator: Allocator, fd: Fd, max_bytes: usize) ReadError![]u8 {
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0) return error.IoFailed;
-    if (st.size > 0 and @as(u64, @intCast(st.size)) > max_bytes) return error.FileTooBig;
+    const meta = fstatMeta(fd) orelse return error.IoFailed;
+    if (meta.size > max_bytes) return error.FileTooBig;
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);

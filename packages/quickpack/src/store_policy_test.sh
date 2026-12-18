@@ -339,4 +339,17 @@ YAML
 "$qpk" run show_entry --endpoint cpu --device dev-a >log 2>&1
 grep -Fq ".quickpack/libs/fixture/lib/libfrompkg.dylib:pkg_entry_sym" log
 
+# Oversize (> 4 MiB) installed dep manifest fails `qpk run` closed instead of
+# swallowing FileTooBig and running with empty QPK_ENTRY_* vars.
+{
+    printf 'package:\n  name: fixture\n  version: 0.1.0\n  license: MIT\n# '
+    dd if=/dev/zero bs=1048576 count=4 2>/dev/null | tr '\0' 'x'
+} > .quickpack/libs/fixture/quickpack.yaml
+reject "$qpk" run show_entry --endpoint cpu --device dev-a
+grep -q FileTooBig log
+if grep -Fq "pkg_entry_sym" log; then
+    echo "qpk run executed script despite oversize dep manifest" >&2
+    exit 1
+fi
+
 echo "Store path owner policy checks passed"
