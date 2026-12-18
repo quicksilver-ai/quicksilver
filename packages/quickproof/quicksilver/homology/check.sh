@@ -16,6 +16,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+python3 "$DIR/generate.py" --binding-exports-only --map "$QS_DIR/targets/homology-map.tsv"
+
 if [[ -z ${MLX_SRC:-} || ! -d ${MLX_SRC:-} ]]; then
     echo "INCOMPLETE: MLX_SRC must point to the pinned Stock MLX 0.33.0 checkout (Metal homology AST generation unverified)" >&2
     exit 1

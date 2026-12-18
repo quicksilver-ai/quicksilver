@@ -1124,29 +1124,43 @@ class HomologyGenerateTests(unittest.TestCase):
             self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [])
             self.assertEqual((bdir / "rms_norm.parsed.json").read_text(encoding="utf-8"), mutated[ref])
 
-            orphan = bdir / "old.parsed.json"
-            orphan.write_text("{}\n", encoding="utf-8")
-            stale = gen.sync_binding_exports(td_path, rows, write=False)
-            self.assertEqual(len(stale), 1)
-            self.assertIn("targets/bindings/old.parsed.json (orphan", stale[0])
-            self.assertTrue(orphan.exists())
-            self.assertEqual(len(gen.sync_binding_exports(td_path, rows, write=True)), 1)
-            self.assertFalse(orphan.exists())
-            self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [])
+            for orphan_ref in ("targets/bindings/old.parsed.json", "targets/bindings/sub/deep/old.parsed.json"):
+                orphan = td_path / orphan_ref
+                orphan.parent.mkdir(parents=True, exist_ok=True)
+                orphan.write_text("{}\n", encoding="utf-8")
+                stale = gen.sync_binding_exports(td_path, rows, write=False)
+                self.assertEqual(stale, [f"{orphan_ref} (orphan: no homology-map row references its source)"])
+                self.assertTrue(orphan.exists())
+                self.assertEqual(len(gen.sync_binding_exports(td_path, rows, write=True)), 1)
+                self.assertFalse(orphan.exists())
+                self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [])
+            shutil.rmtree(bdir / "sub")
 
             # A missing export is stale.
             (bdir / "rms_norm.parsed.json").unlink()
             self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [f"{ref} (missing)"])
             gen.sync_binding_exports(td_path, rows, write=True)
 
-            # A binding ref naming an export file is refused.
-            with self.assertRaises(ValueError) as cm:
-                gen.binding_path(td_path, ref)
-            self.assertIn("Invalid binding path", str(cm.exception))
-            export_rows = [dict(r, binding=ref) if r.get("binding") == src_ref else r for r in rows]
-            with self.assertRaises(RuntimeError) as cm:
-                gen.render_binding_exports(td_path, export_rows)
-            self.assertIn(f"Invalid binding path {ref!r}", str(cm.exception))
+            # Binding refs must be exactly targets/bindings/<name>.json.
+            (bdir / "sub").mkdir()
+            shutil.copy(td_path / src_ref, bdir / "sub/rms_norm.json")
+            for bad_ref in (
+                ref,
+                "targets/bindings/sub/rms_norm.json",
+                "targets/bindings/../bindings/rms_norm.json",
+                "targets/rms_norm.json",
+                "/targets/bindings/rms_norm.json",
+                "targets/bindings/.rms_norm.json",
+                "targets/bindings/rms_norm.yaml",
+            ):
+                with self.assertRaises(ValueError) as cm:
+                    gen.binding_path(td_path, bad_ref)
+                self.assertIn("Invalid binding path", str(cm.exception))
+                bad_rows = [dict(r, binding=bad_ref) if r.get("binding") == src_ref else r for r in rows]
+                with self.assertRaises(RuntimeError) as cm:
+                    gen.render_binding_exports(td_path, bad_rows)
+                self.assertIn(f"Invalid binding path {bad_ref!r}", str(cm.exception))
+            shutil.rmtree(bdir / "sub")
 
             # disjoint(...) needs at least two buffers.
             with self.assertRaises(ValueError) as cm:
@@ -1246,6 +1260,113 @@ class HomologyGenerateTests(unittest.TestCase):
             self.assertFalse(target.exists())
             self.assertEqual(list(outside.iterdir()), [])
             self.assertEqual(sorted(p.name for p in (pkg / "targets/bindings").iterdir()), ["rms_norm.json", "rms_norm.parsed.json"])
+
+            # Flags that only the full generate path uses are refused, not ignored.
+            res = run("--output", str(pkg / "x.tsv"))
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("--output not used with --binding-exports-only", res.stderr)
+            self.assertFalse((pkg / "x.tsv").exists())
+            res = subprocess.run(
+                [sys.executable, str(pkg / "homology/generate.py"), "--write-binding-exports",
+                 "--map", str(MAP_PATH), "--output", str(pkg / "x.tsv")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("--write-binding-exports requires --binding-exports-only", res.stderr)
+
+            # A missing bindings folder fails with a message, not a traceback.
+            shutil.rmtree(pkg / "targets/bindings")
+            res = run()
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("ERROR: Binding export failed", res.stderr)
+            self.assertIn(f"Missing binding file {src_ref!r}", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+
+    def test_binding_export_refusal_precedes_any_write(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+
+        qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
+        src_ref = "targets/bindings/rms_norm.json"
+        looped_name = "qs_rms_norm_mlx_bf16[path=looped]"
+        doc = json.loads((qs_dir / src_ref).read_text(encoding="utf-8"))
+        rows = []
+        for r in gen.load_homology_map(MAP_PATH):
+            if r.get("binding") == src_ref:
+                part = "a" if r["qs_kernel"] == looped_name else "b"
+                r = dict(r, binding=f"targets/bindings/{part}.json")
+            rows.append(r)
+
+        def snapshot(root: pathlib.Path) -> dict[str, object]:
+            out: dict[str, object] = {}
+            for dirpath, dirnames, filenames in os.walk(root):
+                for name in dirnames + filenames:
+                    p = pathlib.Path(dirpath) / name
+                    key = p.relative_to(root).as_posix()
+                    if p.is_symlink():
+                        out[key] = ("link", os.readlink(p))
+                    elif p.is_file():
+                        out[key] = ("file", p.read_bytes())
+                    else:
+                        out[key] = ("dir",)
+            return out
+
+        with tempfile.TemporaryDirectory() as td:
+            pkg = pathlib.Path(td)
+            bdir = pkg / "targets/bindings"
+            (bdir / "sub").mkdir(parents=True)
+            for part, entries in (
+                ("a", {looped_name: doc["bindings"][looped_name]}),
+                ("b", {k: v for k, v in doc["bindings"].items() if k != looped_name}),
+            ):
+                (bdir / f"{part}.json").write_text(json.dumps(dict(doc, bindings=entries)), encoding="utf-8")
+            (bdir / "a.parsed.json").symlink_to("a.json")
+            (bdir / "b.parsed.json").write_text("stale\n", encoding="utf-8")
+            (bdir / "sub/old.parsed.json").write_text("{}\n", encoding="utf-8")
+            before = snapshot(pkg)
+
+            with self.assertRaises(gen.BindingExportRefused) as cm:
+                gen.sync_binding_exports(pkg, rows, write=True)
+            self.assertIn("targets/bindings/a.parsed.json is a symlink", str(cm.exception))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(gen.sync_binding_exports_cli(pkg, rows, True), 1)
+            self.assertIn("REFUSED:", err.getvalue())
+            after = snapshot(pkg)
+            self.assertEqual(after, before)
+            self.assertEqual((bdir / "b.parsed.json").read_text(encoding="utf-8"), "stale\n")
+            self.assertTrue((bdir / "sub/old.parsed.json").is_file())
+            self.assertEqual([p for p in after if p.endswith(".tmp")], [])
+
+            (bdir / "a.parsed.json").unlink()
+            self.assertEqual(
+                gen.sync_binding_exports(pkg, rows, write=True),
+                [
+                    "targets/bindings/a.parsed.json (missing)",
+                    "targets/bindings/b.parsed.json",
+                    "targets/bindings/sub/old.parsed.json (orphan: no homology-map row references its source)",
+                ],
+            )
+            self.assertFalse((bdir / "sub/old.parsed.json").exists())
+            self.assertEqual(gen.sync_binding_exports(pkg, rows, write=False), [])
+
+    def test_check_sh_runs_the_single_export_check(self) -> None:
+        import inspect
+
+        qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
+        text = (qs_dir / "homology/check.sh").read_text(encoding="utf-8")
+        steps = [line.strip() for line in text.splitlines() if line.strip().startswith('python3 "$DIR/generate.py"')]
+        self.assertEqual(len(steps), 2, steps)
+        self.assertIn("--binding-exports-only", steps[0])
+        self.assertNotIn("--write-binding-exports", text)
+        self.assertNotIn("|| true", text)
+        self.assertIn("set -euo pipefail", text)
+        main_src = inspect.getsource(gen.main)
+        self.assertEqual(main_src.count("sync_binding_exports"), 1)
+        exports_only_branch = main_src.split("if args.binding_exports_only:", 1)[1].split("\n    if ", 1)[0]
+        self.assertIn("return sync_binding_exports_cli(", exports_only_branch)
 
     def test_vl_d_fail_closed_gates(self) -> None:
         qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"

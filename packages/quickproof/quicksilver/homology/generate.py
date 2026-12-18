@@ -15,8 +15,10 @@ output with `status = unverified` waiting for automated generated obligations
 Binding expressions: this generator owns the binding grammar. Next to every
 referenced binding file it keeps a committed parse-tree export
 (`<name>.parsed.json`, schema `quicksilver/homology-binding-parsed/v1`, node set
-documented at binding_tree_to_json). A run fails when a committed export is
-stale; `--binding-exports-only --write-binding-exports` regenerates them.
+documented at binding_tree_to_json). `--binding-exports-only` is the one
+freshness check (exit 1 when an export is stale, missing or orphaned; check.sh
+runs it as its own step), and `--binding-exports-only --write-binding-exports`
+regenerates them. Binding files live at exactly `targets/bindings/<name>.json`.
 
 Scope limit on inline MSL discovery:
   Production inline MSL discovery currently scans ONLY `const SPLITK_ACCUM_SOURCE`
@@ -91,6 +93,8 @@ SCALAR_KEYS = ({"expr"}, set())
 
 BINDING_EXPORT_SCHEMA = "quicksilver/homology-binding-parsed/v1"
 BINDING_EXPORT_SUFFIX = ".parsed.json"
+BINDINGS_DIR = "targets/bindings"
+BINDING_REF_RE = re.compile(re.escape(BINDINGS_DIR) + r"/([A-Za-z0-9_][A-Za-z0-9_.-]*)\.json")
 
 # Production inline MSL discovery scope limit: only SPLITK_ACCUM_SOURCE in
 # src/mlx_nax_gemm.zig is scanned; new production inline MSL kernels elsewhere
@@ -1251,15 +1255,16 @@ def _check_closed_keys(
 
 
 def binding_path(qs_dir: pathlib.Path, binding_ref: str) -> pathlib.Path:
-    """Resolve a package-relative binding file reference; raise ValueError if it escapes."""
-    parts = pathlib.PurePosixPath(binding_ref).parts
-    if (
-        binding_ref.startswith("/")
-        or ".." in parts
-        or not binding_ref.endswith(".json")
-        or binding_ref.endswith(BINDING_EXPORT_SUFFIX)
-    ):
-        raise ValueError(f"Invalid binding path {binding_ref!r}")
+    """Resolve a binding file reference, which must be exactly `targets/bindings/<name>.json`.
+
+    Raises ValueError for any other shape (subfolders, `..`, absolute paths,
+    export files) or when the resolved file escapes the package root.
+    """
+    m = BINDING_REF_RE.fullmatch(binding_ref)
+    if not m or m.group(1).endswith(BINDING_EXPORT_SUFFIX[: -len(".json")]):
+        raise ValueError(
+            f"Invalid binding path {binding_ref!r} (must be {BINDINGS_DIR}/<name>.json)"
+        )
     bpath = (qs_dir / binding_ref).resolve()
     try:
         bpath.relative_to(qs_dir.resolve())
@@ -2036,6 +2041,16 @@ def _replace_file(path: pathlib.Path, data: bytes) -> None:
         raise
 
 
+def _export_files_under(root: pathlib.Path) -> list[pathlib.Path]:
+    """Every `*.parsed.json` entry at any depth under `root`, without following symlinks."""
+    found: list[pathlib.Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            if name.endswith(BINDING_EXPORT_SUFFIX):
+                found.append(pathlib.Path(dirpath) / name)
+    return sorted(found)
+
+
 def sync_binding_exports(
     qs_dir: pathlib.Path, map_rows: list[dict[str, str]], *, write: bool
 ) -> list[str]:
@@ -2063,17 +2078,15 @@ def sync_binding_exports(
         elif path.read_bytes() != fresh:
             writes.append((path, fresh))
             stale.append(ref)
-    export_dirs = {(qs_dir / ref).parent for ref in rendered} | {qs_dir / "targets/bindings"}
-    for d in sorted(export_dirs):
-        for path in sorted(d.glob("*" + BINDING_EXPORT_SUFFIX)):
-            ref = path.relative_to(qs_dir).as_posix()
-            if ref in rendered:
-                continue
-            if _non_regular_kind(path) == "not a regular file":
-                refused.append(f"{ref} is not a regular file")
-                continue
-            unlinks.append(path)
-            stale.append(f"{ref} (orphan: no homology-map row references its source)")
+    for path in _export_files_under(qs_dir / BINDINGS_DIR):
+        ref = path.relative_to(qs_dir).as_posix()
+        if ref in rendered:
+            continue
+        if _non_regular_kind(path) == "not a regular file":
+            refused.append(f"{ref} is not a regular file")
+            continue
+        unlinks.append(path)
+        stale.append(f"{ref} (orphan: no homology-map row references its source)")
     if refused:
         raise BindingExportRefused(
             "refusing binding export path(s) that are not regular files: " + "; ".join(refused)
@@ -2403,6 +2416,9 @@ def sync_binding_exports_cli(
     except BindingExportRefused as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 1
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if write:
         for ref in stale:
             print(f"Synced binding export {ref}")
@@ -2439,19 +2455,33 @@ def main() -> int:
     )
     parser.add_argument("--output", type=pathlib.Path, default=None)
     parser.add_argument(
-        "--write-binding-exports",
-        action="store_true",
-        help="rewrite the committed <binding>.parsed.json exports instead of failing when stale",
-    )
-    parser.add_argument(
         "--binding-exports-only",
         action="store_true",
-        help="only parse binding files and check (or write) their exports; skips AST discovery",
+        help="only check the committed <binding>.parsed.json exports against a fresh parse "
+        "(exit 1 when stale); skips AST discovery. check.sh runs this as its own step.",
+    )
+    parser.add_argument(
+        "--write-binding-exports",
+        action="store_true",
+        help="with --binding-exports-only: rewrite stale exports and delete orphans",
     )
     args = parser.parse_args()
 
     if args.binding_exports_only:
+        unused = [
+            flag
+            for flag, value in (
+                ("--output", args.output),
+                ("--metalean", args.metalean),
+                ("--mlx-src", args.mlx_src),
+            )
+            if value is not None
+        ]
+        if unused:
+            parser.error(f"{', '.join(unused)} not used with --binding-exports-only")
         return sync_binding_exports_cli(qs_dir, load_homology_map(args.map), args.write_binding_exports)
+    if args.write_binding_exports:
+        parser.error("--write-binding-exports requires --binding-exports-only")
     if args.output is None:
         parser.error("--output is required unless --binding-exports-only is given")
 
@@ -2487,9 +2517,6 @@ def main() -> int:
     if not out_rows:
         print("ERROR: homology generator produced 0 rows", file=sys.stderr)
         return 1
-    rc = sync_binding_exports_cli(qs_dir, map_rows, args.write_binding_exports)
-    if rc != 0:
-        return rc
     generated = format_tsv(out_rows)
 
     counts = defaultdict(int)
