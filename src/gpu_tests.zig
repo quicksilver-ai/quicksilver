@@ -5634,3 +5634,185 @@ test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves retur
         try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
     }
 }
+
+test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. int64: all four sign combinations, exact multiple, zero numerator, 64-bit extremes,
+    //    INT64_MIN % -1 (no overflow UB), and divide-by-zero guard.
+    {
+        const a_vals = [_]i64{
+            7,
+            -7,
+            7,
+            -7,
+            -6,
+            0,
+            std.math.maxInt(i64),
+            std.math.minInt(i64),
+            std.math.minInt(i64),
+            7,
+        };
+        const b_vals = [_]i64{ 3, 3, -3, -3, 3, 5, 3, 3, -1, 0 };
+        const want = [_]i64{ 1, 2, -2, -1, 0, 0, 1, 1, 0, 0 };
+        const shape = [_]c_int{@intCast(a_vals.len)};
+
+        const a = m.mlx_array_new_data(@ptrCast(&a_vals), &shape, 1, .int64);
+        defer _ = m.mlx_array_free(a);
+        const b = m.mlx_array_new_data(@ptrCast(&b_vals), &shape, 1, .int64);
+        defer _ = m.mlx_array_free(b);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a, b, s));
+        const got = m.mlx_array_data_int64(out).?;
+        try std.testing.expectEqualSlices(i64, &want, got[0..want.len]);
+    }
+
+    // 2. uint64: standard values, > 32-bit values, UINT64_MAX, and divide-by-zero guard.
+    {
+        const a_vals = [_]u64{ 7, 10, 0, std.math.maxInt(u64), 1_000_000_000_007, 7 };
+        const b_vals = [_]u64{ 3, 5, 7, 10, 1_000_000_000_000, 0 };
+        const want = [_]u64{ 1, 0, 0, 5, 7, 0 };
+        const shape = [_]c_int{@intCast(a_vals.len)};
+
+        const a = m.mlx_array_new_data(@ptrCast(&a_vals), &shape, 1, .uint64);
+        defer _ = m.mlx_array_free(a);
+        const b = m.mlx_array_new_data(@ptrCast(&b_vals), &shape, 1, .uint64);
+        defer _ = m.mlx_array_free(b);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a, b, s));
+        const got = m.mlx_array_data_uint64(out).?;
+        try std.testing.expectEqualSlices(u64, &want, got[0..want.len]);
+    }
+
+    // 3. Broadcasted int64 control: [2, 2] % [2].
+    {
+        const a_vals = [_]i64{ 7, -7, 11, -11 };
+        const b_vals = [_]i64{ 3, 4 };
+        const want = [_]i64{ 1, 1, 2, 1 };
+        const a_shape = [_]c_int{ 2, 2 };
+        const b_shape = [_]c_int{2};
+
+        const a = m.mlx_array_new_data(@ptrCast(&a_vals), &a_shape, 2, .int64);
+        defer _ = m.mlx_array_free(a);
+        const b = m.mlx_array_new_data(@ptrCast(&b_vals), &b_shape, 1, .int64);
+        defer _ = m.mlx_array_free(b);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a, b, s));
+        const got = m.mlx_array_data_int64(out).?;
+        try std.testing.expectEqualSlices(i64, &want, got[0..want.len]);
+    }
+}
+
+test "gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch" {
+    const m = qs.mlx;
+    const ext = qs.ext;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    var err_buf: [512]u8 = undefined;
+    _ = m.takeError(&err_buf);
+    defer _ = m.takeError(&err_buf);
+
+    const shape2 = [_]c_int{2};
+    const f32_a_vals = [_]f32{ 3.0, 5.0 };
+    const f32_b_vals = [_]f32{ 2.0, 1.0 };
+    const f32_a = m.mlx_array_new_data(@ptrCast(&f32_a_vals), &shape2, 1, .float32);
+    defer _ = m.mlx_array_free(f32_a);
+    const f32_b = m.mlx_array_new_data(@ptrCast(&f32_b_vals), &shape2, 1, .float32);
+    defer _ = m.mlx_array_free(f32_b);
+
+    const f16_a_vals = [_]f16{ 3.0, 5.0 };
+    const f16_b_vals = [_]f16{ 2.0, 1.0 };
+    const f16_a = m.mlx_array_new_data(@ptrCast(&f16_a_vals), &shape2, 1, .float16);
+    defer _ = m.mlx_array_free(f16_a);
+    const f16_b = m.mlx_array_new_data(@ptrCast(&f16_b_vals), &shape2, 1, .float16);
+    defer _ = m.mlx_array_free(f16_b);
+
+    const bf16_a_vals = [_]u16{ ext.f32ToBf16(3.0), ext.f32ToBf16(5.0) };
+    const bf16_b_vals = [_]u16{ ext.f32ToBf16(2.0), ext.f32ToBf16(1.0) };
+    const bf16_a = m.mlx_array_new_data(@ptrCast(&bf16_a_vals), &shape2, 1, .bfloat16);
+    defer _ = m.mlx_array_free(bf16_a);
+    const bf16_b = m.mlx_array_new_data(@ptrCast(&bf16_b_vals), &shape2, 1, .bfloat16);
+    defer _ = m.mlx_array_free(bf16_b);
+
+    const i32_a_vals = [_]i32{ 0b1100, 0b1010 };
+    const i32_b_vals = [_]i32{ 0b1010, 0b0011 };
+    const i32_a = m.mlx_array_new_data(@ptrCast(&i32_a_vals), &shape2, 1, .int32);
+    defer _ = m.mlx_array_free(i32_a);
+    const i32_b = m.mlx_array_new_data(@ptrCast(&i32_b_vals), &shape2, 1, .int32);
+    defer _ = m.mlx_array_free(i32_b);
+
+    const u64_vals = [_]u64{ 4, 8 };
+    const u64_a = m.mlx_array_new_data(@ptrCast(&u64_vals), &shape2, 1, .uint64);
+    defer _ = m.mlx_array_free(u64_a);
+
+    const shape0 = [_]c_int{0};
+    const f32_empty = m.mlx_array_new_data(@ptrCast(&f32_a_vals), &shape0, 1, .float32);
+    defer _ = m.mlx_array_free(f32_empty);
+
+    const BinFn = *const fn (*m.mlx_array, m.mlx_array, m.mlx_array, m.mlx_stream) callconv(.c) c_int;
+    const ops = [_]BinFn{
+        m.mlx_bitwise_and,
+        m.mlx_bitwise_xor,
+        m.mlx_left_shift,
+        m.mlx_right_shift,
+    };
+    const float_pairs = [_][2]m.mlx_array{
+        .{ f32_a, f32_b },
+        .{ f16_a, f16_b },
+        .{ bf16_a, bf16_b },
+        .{ f32_a, i32_b },
+        .{ u64_a, i32_b }, // promotes to float32
+        .{ f32_empty, f32_empty }, // refused before total == 0 fast return
+    };
+
+    for (ops) |op_fn| {
+        for (float_pairs) |pair| {
+            _ = m.takeError(&err_buf);
+            const ops_before = m.op_count.load(.acquire);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+
+            try std.testing.expectEqual(@as(c_int, -1), op_fn(&out, pair[0], pair[1], s));
+            try std.testing.expectEqual(ops_before, m.op_count.load(.acquire));
+            try std.testing.expect(m.errorPending());
+            const msg = m.takeError(&err_buf) orelse return error.MissingDiagnostic;
+            try std.testing.expect(msg.len > 0);
+        }
+    }
+
+    // Positive integer control: bitwise and shift on int32 still succeed with exact results.
+    {
+        var out_and = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_and);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_bitwise_and(&out_and, i32_a, i32_b, s));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 0b1000, 0b0010 }, m.mlx_array_data_int32(out_and).?[0..2]);
+
+        var out_xor = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_xor);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_bitwise_xor(&out_xor, i32_a, i32_b, s));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 0b0110, 0b1001 }, m.mlx_array_data_int32(out_xor).?[0..2]);
+
+        const sh_vals = [_]i32{ 1, 2 };
+        const sh = m.mlx_array_new_data(@ptrCast(&sh_vals), &shape2, 1, .int32);
+        defer _ = m.mlx_array_free(sh);
+
+        var out_lsh = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_lsh);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_left_shift(&out_lsh, i32_a, sh, s));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 0b11000, 0b101000 }, m.mlx_array_data_int32(out_lsh).?[0..2]);
+
+        var out_rsh = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_rsh);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_right_shift(&out_rsh, i32_a, sh, s));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 0b0110, 0b0010 }, m.mlx_array_data_int32(out_rsh).?[0..2]);
+    }
+}

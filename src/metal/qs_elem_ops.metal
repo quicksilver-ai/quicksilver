@@ -387,7 +387,7 @@ inline float qs_apply_bin_f(float a, float b, uint op) {
         case 7u: return qs_logaddexp(a, b);
         case 8u: return metal::precise::pow(a, b);
         case 9u: return a - metal::floor(a / b) * b;
-        default: return a + b;
+        default: return NAN;
     }
 }
 
@@ -628,12 +628,19 @@ kernel void qs_bin_i64(
         }
         case 5u: r = (x > y) ? x : y; break;
         case 6u: r = (x < y) ? x : y; break;
+        case 9u: {
+            if (y == 0 || y == -1) { r = 0; break; }
+            int64_t rem = x % y;
+            if (rem != 0 && ((rem < 0) != (y < 0))) rem += y;
+            r = rem;
+            break;
+        }
         case 10u: r = x & y; break;
         case 11u: r = x ^ y; break;
         case 12u: r = x << (uint(y) & 63u); break;
         case 13u: r = x >> (uint(y) & 63u); break;
         case 14u: r = x | y; break;
-        default: r = x + y; break;
+        default: r = 0; break;
     }
     out[tid] = r;
 }
@@ -658,12 +665,13 @@ kernel void qs_bin_u64(
         case 4u: r = (y != 0) ? (x / y) : 0; break;
         case 5u: r = (x > y) ? x : y; break;
         case 6u: r = (x < y) ? x : y; break;
+        case 9u: r = (y != 0) ? (x % y) : 0; break;
         case 10u: r = x & y; break;
         case 11u: r = x ^ y; break;
         case 12u: r = x << (uint(y) & 63u); break;
         case 13u: r = x >> (uint(y) & 63u); break;
         case 14u: r = x | y; break;
-        default: r = x + y; break;
+        default: r = 0; break;
     }
     out[tid] = r;
 }
