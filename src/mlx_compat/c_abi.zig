@@ -60,6 +60,18 @@ fn implInitBackend(backend_kind: c_int) AbiError!c_int {
         },
     };
     mlx.initBackend(kind) catch |err| {
+        if (err == ext.Error.InvalidEnvValue) {
+            const diag = qs.lastEnvError();
+            if (diag.len > 0) {
+                Err.setFmtIfEmpty("qs_ext_init_backend({s}): {s}", .{ @tagName(kind), diag });
+                return error.Failed;
+            }
+            Err.setFmtIfEmpty(
+                "qs_ext_init_backend({s}): invalid environment variable QS_EAGER_V2 (expected \"0\" or \"1\")",
+                .{@tagName(kind)},
+            );
+            return error.Failed;
+        }
         Err.setFmtIfEmpty("qs_ext_init_backend({s}): {s}", .{ @tagName(kind), @errorName(err) });
         return error.Failed;
     };

@@ -29,6 +29,7 @@ pub const Error = error{
     ArenaOutOfMemory,
     InvalidShape,
     InvalidDType,
+    InvalidEnvValue,
     UnsupportedDType,
     UnsupportedOperation,
     BackendUnavailable,

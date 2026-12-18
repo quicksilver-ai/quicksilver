@@ -77,18 +77,24 @@ pub fn attachPrecompiledMetallibs(
 
 /// Single helper translating `src/c/qs_metal.h` via `b.addTranslateC` and attaching the
 /// resulting `qs_metal_c` module to a core module on every target (macOS, Linux, CUDA).
+/// `enable_test_probes` is the single source of truth shared with `attachMetal`: Zig checks
+/// `@hasDecl(qs_metal_c, "qs_queue_residency_stats")` instead of duplicating the build-mode check.
 pub fn attachMetalHeader(
     b: *std.Build,
     mod: *std.Build.Module,
     header_path: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    enable_test_probes: bool,
 ) void {
     const tc = b.addTranslateC(.{
         .root_source_file = header_path,
         .target = target,
         .optimize = optimize,
     });
+    if (enable_test_probes) {
+        tc.defineCMacro("QS_ENABLE_TEST_PROBES", "1");
+    }
     mod.addImport("qs_metal_c", tc.createModule());
 }
 
@@ -183,12 +189,21 @@ pub fn addZigCheck(
     return zc_step;
 }
 
-pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+pub fn attachMetal(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    enable_test_probes: bool,
+) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
+        const flags: []const []const u8 = if (enable_test_probes)
+            &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra", "-DQS_ENABLE_TEST_PROBES=1" }
+        else
+            &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra" };
         mod.addCSourceFile(.{
             .file = b.path("src/c/qs_metal.m"),
-            .flags = &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra" },
+            .flags = flags,
         });
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
@@ -197,6 +212,7 @@ pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.Reso
 
 const CoreSharedId = enum {
     fsopen,
+    qsenv,
     quickformats,
     cabi_error,
     op_contract,
@@ -213,6 +229,7 @@ const CoreSharedSpec = struct {
 /// generator, and the `qs-fusion-neg-check` compile-fail runner.
 const CORE_SHARED_SPECS = [_]CoreSharedSpec{
     .{ .id = .fsopen, .name = "fsopen", .path = "packages/fsopen/src/fsopen.zig" },
+    .{ .id = .qsenv, .name = "qsenv", .path = "packages/qsenv/src/qsenv.zig" },
     .{ .id = .quickformats, .name = "quickformats", .path = "packages/quickformats/src/root.zig" },
     .{ .id = .cabi_error, .name = "cabi_error", .path = "packages/quickdevice/src/cabi_error.zig" },
     .{ .id = .op_contract, .name = "op_contract", .path = "src/op_contract/root.zig" },
@@ -220,6 +237,7 @@ const CORE_SHARED_SPECS = [_]CoreSharedSpec{
 
 const CoreSharedModules = struct {
     fsopen: *std.Build.Module,
+    qsenv: *std.Build.Module,
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
     op_contract: *std.Build.Module,
@@ -227,6 +245,7 @@ const CoreSharedModules = struct {
     fn get(self: CoreSharedModules, id: CoreSharedId) *std.Build.Module {
         return switch (id) {
             .fsopen => self.fsopen,
+            .qsenv => self.qsenv,
             .quickformats => self.quickformats,
             .cabi_error => self.cabi_error,
             .op_contract => self.op_contract,
@@ -268,6 +287,12 @@ pub fn createModule(
         .optimize = optimize,
         .link_libc = true,
     });
+    const qsenv_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/qsenv/src/qsenv.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const qf_mod = b.createModule(.{
         .root_source_file = dep.path("packages/quickformats/src/root.zig"),
         .target = target,
@@ -293,12 +318,13 @@ pub fn createModule(
     });
     attachCoreSharedModules(mod, .{
         .fsopen = fsopen_mod,
+        .qsenv = qsenv_mod,
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
         .op_contract = op_contract_mod,
     });
     mod.addIncludePath(dep.path("src/c"));
-    attachMetalHeader(b, mod, dep.path("src/c/qs_metal.h"), target, optimize);
+    attachMetalHeader(b, mod, dep.path("src/c/qs_metal.h"), target, optimize, false);
     if (target.result.os.tag == .macos) {
         mod.addCSourceFile(.{
             .file = dep.path("src/c/qs_metal.m"),
@@ -349,6 +375,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Leaf environment config owner: `qsenv` (std + libc only; zero dependency on other packages).
+    const qsenv_mod = b.addModule("qsenv", .{
+        .root_source_file = b.path("packages/qsenv/src/qsenv.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
     // Leaf format library: `quickformats` (depends only on `fsopen`).
     const qf_mod = b.addModule("quickformats", .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
@@ -366,12 +400,14 @@ pub fn build(b: *std.Build) void {
     });
     attachCoreSharedModules(qs_mod, .{
         .fsopen = fsopen_mod,
+        .qsenv = qsenv_mod,
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
         .op_contract = op_contract_mod,
     });
-    attachMetalHeader(b, qs_mod, b.path("src/c/qs_metal.h"), target, optimize);
-    attachMetal(b, qs_mod, target);
+    const enable_test_probes = (optimize == .debug);
+    attachMetalHeader(b, qs_mod, b.path("src/c/qs_metal.h"), target, optimize, enable_test_probes);
+    attachMetal(b, qs_mod, target, enable_test_probes);
     attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
 
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
@@ -471,6 +507,7 @@ pub fn build(b: *std.Build) void {
         .root_module = cpu_test_mod,
     });
     const run_cpu = b.addRunArtifact(cpu_tests);
+    run_cpu.has_side_effects = true;
     test_step.dependOn(&run_cpu.step);
 
     const lifecycle_handle_tests = b.addTest(.{
@@ -504,6 +541,7 @@ pub fn build(b: *std.Build) void {
         .root_module = op_contract_test_mod,
     });
     const run_op_contract = b.addRunArtifact(op_contract_tests);
+    run_op_contract.has_side_effects = true;
     test_step.dependOn(&run_op_contract.step);
 
     const op_contract_neg_exe = b.addExecutable(.{
@@ -549,8 +587,47 @@ pub fn build(b: *std.Build) void {
         .root_module = registry_test_mod,
     });
     const run_registry = b.addRunArtifact(registry_tests);
+    run_registry.has_side_effects = true;
     test_step.dependOn(&run_registry.step);
     b.step("registry-test", "Run Registry lifecycle & backend write-once tests").dependOn(&run_registry.step);
+
+    // Isolated fresh-process tests for the single-owner write-once QS_EAGER_V2 toggle
+    // (T-TOGGLE-1 and T-TOGGLE-2; zero fork(), each case runs in its own exec()ed process).
+    const toggle_test_step = b.step("eager-v2-toggle-test", "Run isolated fresh-process QS_EAGER_V2 write-once toggle tests");
+    const toggle_cases = [_]struct {
+        name: []const u8,
+        filter: []const u8,
+        env_val: ?[]const u8,
+        macos_only: bool,
+    }{
+        .{ .name = "eager-v2-toggle-latch-off", .filter = "T-TOGGLE-1 latch-off", .env_val = "0", .macos_only = false },
+        .{ .name = "eager-v2-toggle-latch-on", .filter = "T-TOGGLE-1 latch-on", .env_val = "1", .macos_only = false },
+        .{ .name = "eager-v2-toggle-failed-init", .filter = "T-TOGGLE-1 failed-init-no-latch", .env_val = "1", .macos_only = false },
+        .{ .name = "eager-v2-toggle-c-latch-off", .filter = "T-TOGGLE-2 c-latch-off", .env_val = null, .macos_only = true },
+        .{ .name = "eager-v2-toggle-c-latch-on", .filter = "T-TOGGLE-2 c-latch-on", .env_val = null, .macos_only = true },
+    };
+    for (toggle_cases) |tc| {
+        if (tc.macos_only and target.result.os.tag != .macos) continue;
+        const tmod = b.createModule(.{
+            .root_source_file = b.path("src/eager_v2_toggle_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        });
+        const texe = b.addTest(.{
+            .name = tc.name,
+            .filters = &.{tc.filter},
+            .root_module = tmod,
+        });
+        const trun = b.addRunArtifact(texe);
+        if (tc.env_val) |ev| {
+            trun.setEnvironmentVariable("QS_EAGER_V2", ev);
+        }
+        trun.has_side_effects = true;
+        toggle_test_step.dependOn(&trun.step);
+        test_step.dependOn(&trun.step);
+    }
 
     const cabi_error_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdevice/src/cabi_error.zig"),
@@ -571,6 +648,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .sanitize_thread = true,
     });
+    const qsenv_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsenv/src/qsenv.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+    });
     const qf_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
         .target = target,
@@ -588,12 +672,13 @@ pub fn build(b: *std.Build) void {
     });
     attachCoreSharedModules(qs_tsan_mod, .{
         .fsopen = fsopen_tsan_mod,
+        .qsenv = qsenv_tsan_mod,
         .quickformats = qf_tsan_mod,
         .cabi_error = cabi_error_tsan_mod,
         .op_contract = op_contract_tsan_mod,
     });
-    attachMetalHeader(b, qs_tsan_mod, b.path("src/c/qs_metal.h"), target, optimize);
-    attachMetal(b, qs_tsan_mod, target);
+    attachMetalHeader(b, qs_tsan_mod, b.path("src/c/qs_metal.h"), target, optimize, enable_test_probes);
+    attachMetal(b, qs_tsan_mod, target, enable_test_probes);
     attachPrecompiledMetallibs(b, qs_tsan_mod, b.path(""), target, optimize, false);
     const registry_tsan_mod = b.createModule(.{
         .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
@@ -608,7 +693,9 @@ pub fn build(b: *std.Build) void {
         .filters = filters,
         .root_module = registry_tsan_mod,
     });
-    b.step("registry-tsan-test", "Run Registry lifecycle tests under ThreadSanitizer").dependOn(&b.addRunArtifact(registry_tsan_tests).step);
+    const run_registry_tsan = b.addRunArtifact(registry_tsan_tests);
+    run_registry_tsan.has_side_effects = true;
+    b.step("registry-tsan-test", "Run Registry lifecycle tests under ThreadSanitizer").dependOn(&run_registry_tsan.step);
 
     const qd_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/tests.zig"),
@@ -759,6 +846,23 @@ pub fn build(b: *std.Build) void {
     const fsopen_test_step = b.step("fsopen-test", "Run fsopen leaf filesystem owner unit tests");
     fsopen_test_step.dependOn(&run_fsopen.step);
     test_step.dependOn(fsopen_test_step);
+
+    const qsenv_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsenv/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "qsenv", .module = qsenv_mod }},
+    });
+    const qsenv_tests = b.addTest(.{
+        .name = "qsenv-test",
+        .root_module = qsenv_test_mod,
+    });
+    const run_qsenv = b.addRunArtifact(qsenv_tests);
+    run_qsenv.has_side_effects = true;
+    const qsenv_test_step = b.step("qsenv-test", "Run qsenv leaf environment owner unit tests");
+    qsenv_test_step.dependOn(&run_qsenv.step);
+    test_step.dependOn(qsenv_test_step);
 
     const qsyaml_unit_tests = b.addTest(.{
         .name = "qsyaml-unit-test",
@@ -1042,6 +1146,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    const qsenv_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsenv/src/qsenv.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const qf_host_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
         .target = b.graph.host,
@@ -1068,6 +1178,7 @@ pub fn build(b: *std.Build) void {
     });
     attachCoreSharedModules(qs_host_types_mod, .{
         .fsopen = fsopen_host_mod,
+        .qsenv = qsenv_host_mod,
         .quickformats = qf_host_mod,
         .cabi_error = cabi_error_host_mod,
         .op_contract = op_contract_host_mod,

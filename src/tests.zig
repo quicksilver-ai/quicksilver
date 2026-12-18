@@ -1547,6 +1547,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectEqual(@as(u64, 0), t1.wait_value);
         try std.testing.expectEqual(@as(u64, 1), t1.signal_value);
 
+        _ = try qs.device.latchEagerV2FromEnv();
         const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
 
         // Stale aborted ticket t0 MUST be rejected.
@@ -1622,6 +1623,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
+        _ = try qs.device.latchEagerV2FromEnv();
         const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
         const old_ev_raw = sched.event.raw;
         const t0 = try sched.beginRound();
@@ -3329,6 +3331,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         };
     };
 
+    _ = try qs.device.latchEagerV2FromEnv();
     const stream: qs.Stream = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x200) };
     const ev: qs.Event = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x500), .owned = false };
     const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32 };
@@ -3393,7 +3396,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         try enc.setBytes(@ptrCast(&scalar), @sizeOf(u32), 1);
         try enc.setTensor(dummy_tensor, 2);
         try enc.setTensorReadOnly(dummy_tensor, 3);
-        enc.setThreadgroupMemory(256, 0);
+        try enc.setThreadgroupMemory(256, 0);
         enc.memoryBarrierBuffers();
         try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
         try enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -3410,7 +3413,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         try std.testing.expectError(qs.Error.UnsupportedOperation, enc.setBuffer(dummy_buf, 0, 0));
         try std.testing.expectError(qs.Error.UnsupportedOperation, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
         enc.setPipeline(pso);
-        enc.setThreadgroupMemory(64, 0);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, enc.setThreadgroupMemory(64, 0));
         enc.memoryBarrierBuffers();
         enc.end();
         try std.testing.expectEqual(after_rel, Counting.calls);
@@ -3788,6 +3791,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
         };
     };
 
+    _ = try qs.device.latchEagerV2FromEnv();
     const stream: qs.Stream = .{ .vt = &OldApiMock.vt, .raw = @ptrFromInt(0x200) };
 
     // K01: wait before commit returns CommandBufferExecutionFailed with 0 backend calls.
@@ -3947,6 +3951,7 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         try cmd_b.bindBuffer(0, @ptrCast(&fake_buf_val), 0);
         try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
 
+        _ = try qs.device.latchEagerV2FromEnv();
         const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
         var cb = try qs.CommandBuffer.begin(stream, false);
         defer cb.release();
@@ -3974,4 +3979,167 @@ test "#505: mlx.checkBinaryOpDType refuses bitwise and shift ops on float dtypes
             try qs.mlx.checkBinaryOpDType(@intCast(op_usize), dt);
         }
     }
+}
+
+test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while sticky tgmem reset stays always-on" {
+    const Hooks = struct {
+        var fake_cb: u8 = 0;
+        var fake_enc: u8 = 0;
+        var pso_calls: usize = 0;
+        var tgmem_calls: usize = 0;
+        var last_tgmem_len: usize = 9999;
+        var last_tgmem_idx: u32 = 99;
+        var tgmem_zeros: usize = 0;
+
+        fn reset() void {
+            pso_calls = 0;
+            tgmem_calls = 0;
+            last_tgmem_len = 9999;
+            last_tgmem_idx = 99;
+            tgmem_zeros = 0;
+        }
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrCast(&fake_cb);
+        }
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&fake_enc);
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+        fn encSetPso(_: *anyopaque, _: *anyopaque) void {
+            pso_calls += 1;
+        }
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, len: usize, idx: u32) void {
+            tgmem_calls += 1;
+            last_tgmem_len = len;
+            last_tgmem_idx = idx;
+            if (len == 0) tgmem_zeros += 1;
+        }
+        fn encBarrier(_: *anyopaque) void {}
+        fn encDispatchTG(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encDispatchT(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encEnd(_: *anyopaque) void {}
+    };
+
+    var vt = qs.backend.metal.vtable;
+    vt.cmdBegin = Hooks.cmdBegin;
+    vt.cmdBeginCompute = Hooks.cmdBeginCompute;
+    vt.cmdRelease = Hooks.cmdRelease;
+    vt.encSetKernel = Hooks.encSetPso;
+    vt.encSetBuffer = Hooks.encSetBuffer;
+    vt.encSetBytes = Hooks.encSetBytes;
+    vt.encSetSharedMem = Hooks.encSetSharedMem;
+    vt.encBarrier = Hooks.encBarrier;
+    vt.encLaunchBlocks = Hooks.encDispatchTG;
+    vt.encLaunchThreads = Hooks.encDispatchT;
+    vt.encEnd = Hooks.encEnd;
+
+    const eager_v2 = try qs.device.latchEagerV2FromEnv();
+    var pso_a_raw: u8 = 0;
+    var pso_b_raw: u8 = 0;
+    var stream_raw: u8 = 0;
+    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32 };
+    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32 };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
+
+    // Exercises the active process `QS_EAGER_V2` mode (`=0` baseline vs `=1` eager) in `quicksilver-test`;
+    // both modes + write-once conflict refusal are also tested in isolated fresh processes (`T-TOGGLE-1`).
+    Hooks.reset();
+    qs.encoder.resetVerifyLiveStatsForTest();
+    var cb = try qs.CommandBuffer.begin(stream, false);
+    defer cb.release();
+    {
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(qs.Error.BufferSlotOverflow, enc.setThreadgroupMemory(256, qs.types.MAX_METAL_BUFFERS));
+
+        enc.setPipeline(pso_a);
+        enc.setPipeline(pso_a); // deduped when eager_v2=1, re-emitted when eager_v2=0
+        try std.testing.expectEqual(@as(usize, if (eager_v2) 1 else 2), Hooks.pso_calls);
+
+        // Dispatch 1 binds 16 KiB dynamic tgmem at index 0.
+        try enc.setThreadgroupMemory(16384, 0);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try std.testing.expectEqual(@as(usize, 0), Hooks.tgmem_zeros);
+
+        // Dispatch 2 (same PSO, NO setThreadgroupMemory) preserves slot 0 for same-PSO loops.
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try std.testing.expectEqual(@as(usize, 0), Hooks.tgmem_zeros);
+
+        // Switching to pso_b always resets stale slot 0 back to 0.
+        enc.setPipeline(pso_b);
+        try std.testing.expectEqual(@as(usize, if (eager_v2) 2 else 3), Hooks.pso_calls);
+        try std.testing.expectEqual(@as(usize, 1), Hooks.tgmem_zeros);
+        try std.testing.expectEqual(@as(usize, 0), Hooks.last_tgmem_len);
+        try std.testing.expectEqual(@as(u32, 0), Hooks.last_tgmem_idx);
+
+        // Dispatch 3 binds 8 KiB at index 1 on pso_b, then binds 4 KiB at index 2 BEFORE
+        // switching back to pso_a: only stale index 1 resets to 0; freshly-set index 2 stays.
+        try enc.setThreadgroupMemory(8192, 1);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.setThreadgroupMemory(4096, 2);
+        enc.setPipeline(pso_a);
+        try std.testing.expectEqual(@as(usize, if (eager_v2) 3 else 4), Hooks.pso_calls);
+        try std.testing.expectEqual(@as(usize, 2), Hooks.tgmem_zeros);
+        try std.testing.expectEqual(@as(u32, 1), Hooks.last_tgmem_idx);
+    }
+
+    // Encoder 2 on same CB starts with fresh last_pso cache.
+    {
+        var enc2 = try cb.beginCompute();
+        defer enc2.end();
+        enc2.setPipeline(pso_a);
+        try std.testing.expectEqual(@as(usize, if (eager_v2) 4 else 5), Hooks.pso_calls);
+        try enc2.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+    }
+
+    const vstats = qs.encoder.verifyLiveStatsForTest();
+    if (eager_v2) {
+        try std.testing.expect(vstats.fast_hits > 0);
+        try std.testing.expectEqual(@as(u64, 0), vstats.locked_hits);
+    } else {
+        try std.testing.expectEqual(@as(u64, 0), vstats.fast_hits);
+        try std.testing.expect(vstats.locked_hits > 0);
+    }
+}
+
+test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EAGER_V2" {
+    const CountingLookup = struct {
+        val: ?[]const u8,
+        calls: usize = 0,
+
+        fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, name, "QS_EAGER_V2")) {
+                self.calls += 1;
+                return self.val;
+            }
+            return null;
+        }
+    };
+
+    // 1. Valid config read once (memoized; second call performs 0 lookups).
+    var ok_lookup: CountingLookup = .{ .val = "1" };
+    var ok_memo: qs.config.Memo = .{};
+    const cfg1 = try ok_memo.loadFromLookup(&ok_lookup, CountingLookup.lookup);
+    const cfg2 = try ok_memo.loadFromLookup(&ok_lookup, CountingLookup.lookup);
+    try std.testing.expectEqual(true, cfg1.get(.eager_v2));
+    try std.testing.expectEqual(true, cfg2.get(.eager_v2));
+    try std.testing.expectEqual(@as(usize, 1), ok_lookup.calls);
+    try std.testing.expectEqualStrings("", ok_memo.lastError());
+
+    // 2. Malformed value fails closed with InvalidEnvValue, caches sticky error with 0 retries,
+    //    and names both QS_EAGER_V2 and accepted values ("0", "1").
+    var bad_lookup: CountingLookup = .{ .val = "ture" };
+    var bad_memo: qs.config.Memo = .{};
+    try std.testing.expectError(qs.Error.InvalidEnvValue, bad_memo.loadFromLookup(&bad_lookup, CountingLookup.lookup));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, bad_memo.loadFromLookup(&bad_lookup, CountingLookup.lookup));
+    try std.testing.expectEqual(@as(usize, 1), bad_lookup.calls);
+    const diag = bad_memo.lastError();
+    try std.testing.expect(std.mem.indexOf(u8, diag, "QS_EAGER_V2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "ture") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "\"0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "\"1\"") != null);
 }

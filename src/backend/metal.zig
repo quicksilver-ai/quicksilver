@@ -25,6 +25,20 @@ pub const c = struct {
     };
 
     pub extern "c" fn qs_metal_last_error() ?[*:0]const u8;
+    pub extern "c" fn qs_metal_latch_eager_v2(enabled: c_int) c_int;
+    pub const has_test_probes = builtin.is_test and @hasDecl(qs_metal_c, "qs_queue_residency_stats");
+    pub const test_probes = if (has_test_probes) struct {
+        pub extern "c" fn qs_metal_set_residency_refresh_ms_override(ms: c_long) void;
+        pub extern "c" fn qs_metal_reset_eager_imp_hits() void;
+        pub extern "c" fn qs_metal_eager_imp_hits() u64;
+        pub extern "c" fn qs_queue_residency_stats(
+            queue: ?*anyopaque,
+            out_refs: ?*u32,
+            out_commits: ?*u64,
+            out_timer_fires: ?*u64,
+            out_dirty: ?*c_int,
+        ) c_int;
+    } else struct {};
 
     pub extern "c" fn qs_device_default() ?*anyopaque;
     pub extern "c" fn qs_device_release(dev: ?*anyopaque) void;
@@ -89,21 +103,6 @@ pub const c = struct {
     pub extern "c" fn qs_cmdbuf_begin(queue: ?*anyopaque, unretained: c_int) ?*anyopaque;
     pub extern "c" fn qs_cmdbuf_wait_shared_event(cb: ?*anyopaque, shared_event: ?*anyopaque, value: u64) c_int;
     pub extern "c" fn qs_cmdbuf_signal_shared_event(cb: ?*anyopaque, shared_event: ?*anyopaque, value: u64) c_int;
-    pub extern "c" fn qs_cmdbuf_blit_copy(
-        cb: ?*anyopaque,
-        src_buf: ?*anyopaque,
-        src_off: usize,
-        dst_buf: ?*anyopaque,
-        dst_off: usize,
-        len: usize,
-    ) c_int;
-    pub extern "c" fn qs_cmdbuf_blit_fill(
-        cb: ?*anyopaque,
-        dst_buf: ?*anyopaque,
-        dst_off: usize,
-        len: usize,
-        value: u8,
-    ) c_int;
 
     pub extern "c" fn qs_cmdbuf_begin_compute(cb: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_cmdbuf_begin_compute_concurrent(cb: ?*anyopaque) ?*anyopaque;
@@ -240,39 +239,6 @@ pub fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
     return "";
 }
 
-pub fn blitCopy(
-    cb_raw: *anyopaque,
-    src_buf: *anyopaque,
-    src_off: usize,
-    dst_buf: *anyopaque,
-    dst_off: usize,
-    len: usize,
-) Error!void {
-    if (comptime is_macos) {
-        if (c.qs_cmdbuf_blit_copy(cb_raw, src_buf, src_off, dst_buf, dst_off, len) != 0) {
-            return Error.EncoderBeginFailed;
-        }
-        return;
-    }
-    return Error.UnsupportedOperation;
-}
-
-pub fn blitFill(
-    cb_raw: *anyopaque,
-    dst_buf: *anyopaque,
-    dst_off: usize,
-    len: usize,
-    value: u8,
-) Error!void {
-    if (comptime is_macos) {
-        if (c.qs_cmdbuf_blit_fill(cb_raw, dst_buf, dst_off, len, value) != 0) {
-            return Error.EncoderBeginFailed;
-        }
-        return;
-    }
-    return Error.UnsupportedOperation;
-}
-
 pub fn streamCreateSharingResidency(dev_raw: *anyopaque, primary_queue_raw: *anyopaque) Error!*anyopaque {
     if (comptime is_macos) {
         return c.qs_queue_create_sharing_residency(dev_raw, primary_queue_raw) orelse Error.QueueCreateFailed;
@@ -326,6 +292,70 @@ pub fn commitResidency(stream_raw: *anyopaque) void {
     if (comptime is_macos) {
         c.qs_queue_commit_residency(stream_raw);
     }
+}
+
+/// Internal-by-convention write-once mirror latch called by `device.latchEagerV2`.
+/// Returns `true` on first latch, matching repeat, or non-macOS; `false` on conflict.
+pub fn latchEagerV2(enabled: bool) bool {
+    if (comptime is_macos) {
+        return c.qs_metal_latch_eager_v2(if (enabled) 1 else 0) == 0;
+    }
+    return true;
+}
+
+pub const ResidencyStats = struct {
+    refs: u32 = 0,
+    commits: u64 = 0,
+    timer_fires: u64 = 0,
+    dirty: bool = false,
+};
+
+pub fn setResidencyRefreshMsOverrideForTest(ms: ?u32) void {
+    comptime {
+        if (!builtin.is_test) @compileError("setResidencyRefreshMsOverrideForTest is test-only");
+    }
+    if (comptime is_macos and c.has_test_probes) {
+        c.test_probes.qs_metal_set_residency_refresh_ms_override(if (ms) |v| @as(c_long, @intCast(v)) else -1);
+    }
+}
+
+pub fn residencyStatsForTest(stream_raw: *anyopaque) ?ResidencyStats {
+    comptime {
+        if (!builtin.is_test) @compileError("residencyStatsForTest is test-only");
+    }
+    if (comptime is_macos and c.has_test_probes) {
+        var refs: u32 = 0;
+        var commits: u64 = 0;
+        var timer_fires: u64 = 0;
+        var dirty: c_int = 0;
+        if (c.test_probes.qs_queue_residency_stats(stream_raw, &refs, &commits, &timer_fires, &dirty) != 0) return null;
+        return .{
+            .refs = refs,
+            .commits = commits,
+            .timer_fires = timer_fires,
+            .dirty = dirty != 0,
+        };
+    }
+    return null;
+}
+
+pub fn resetEagerImpHitsForTest() void {
+    comptime {
+        if (!builtin.is_test) @compileError("resetEagerImpHitsForTest is test-only");
+    }
+    if (comptime is_macos and c.has_test_probes) {
+        c.test_probes.qs_metal_reset_eager_imp_hits();
+    }
+}
+
+pub fn eagerImpHitsForTest() ?u64 {
+    comptime {
+        if (!builtin.is_test) @compileError("eagerImpHitsForTest is test-only");
+    }
+    if (comptime is_macos and c.has_test_probes) {
+        return c.test_probes.qs_metal_eager_imp_hits();
+    }
+    return null;
 }
 
 fn streamRelease(stream: *anyopaque) void {

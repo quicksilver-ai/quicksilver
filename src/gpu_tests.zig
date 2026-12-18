@@ -5943,3 +5943,420 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
         }
     }
 }
+
+test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dispatches and encoders" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // Kernel A uses dynamic threadgroup memory at index 0 (24 KiB).
+    // Kernel B uses 20 KiB STATIC threadgroup memory and 0 dynamic threadgroup memory.
+    // On PSO switch, Encoder resets stale dynamic slot 0 to 0 while preserving same-PSO loops.
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void dyn_tg_k(
+        \\    device uint* out [[buffer(0)]],
+        \\    threadgroup uint* smem [[threadgroup(0)]],
+        \\    uint tid [[thread_index_in_threadgroup]]) {
+        \\    smem[tid] = tid + 10u;
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (tid == 0u) out[0] = smem[31];
+        \\}
+        \\kernel void static_tg_k(
+        \\    device uint* out [[buffer(0)]],
+        \\    uint tid [[thread_index_in_threadgroup]]) {
+        \\    threadgroup uint big_static[5120]; // 20 KiB static SMEM
+        \\    big_static[tid] = tid + 100u;
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (tid == 0u) out[1] = big_static[31];
+        \\}
+    ;
+
+    const pso_dyn = try ctx.pipelines.getOrCompile(ctx.dev, msl, "dyn_tg_k", .precise);
+    const pso_static = try ctx.pipelines.getOrCompile(ctx.dev, msl, "static_tg_k", .precise);
+    var out_buf = try qs.Buffer.alloc(ctx.dev, 256);
+    defer out_buf.deinit();
+    const out_u32 = out_buf.sliceAs(u32, 4).?;
+    @memset(out_u32[0..4], 0);
+
+    // 1. Same encoder: 24 KiB dynamic tgmem -> repeated same-PSO dispatch -> switch to 20 KiB static.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso_dyn);
+        try enc.setBuffer(out_buf.raw, 0, 0);
+        try enc.setThreadgroupMemory(24 * 1024, 0);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        // Second dispatch on same PSO preserves slot 0 (no MTL_DEBUG_LAYER missing-binding abort).
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_static);
+        try enc.setBuffer(out_buf.raw, 0, 0);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u32, 41), out_u32[0]);
+    try std.testing.expectEqual(@as(u32, 131), out_u32[1]);
+
+    // 2. Two consecutive encoders on one CB with the SAME PSO and different tgmem.
+    @memset(out_u32[0..4], 0);
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        {
+            var enc1 = try cb.beginCompute();
+            enc1.setPipeline(pso_dyn);
+            try enc1.setBuffer(out_buf.raw, 0, 0);
+            try enc1.setThreadgroupMemory(24 * 1024, 0);
+            try enc1.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            enc1.end();
+        }
+        {
+            var enc2 = try cb.beginCompute();
+            enc2.setPipeline(pso_dyn); // must NOT be skipped across encoders!
+            try enc2.setBuffer(out_buf.raw, 0, 0);
+            try enc2.setThreadgroupMemory(4 * 1024, 0);
+            try enc2.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            enc2.end();
+        }
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u32, 41), out_u32[0]);
+
+    // 3. ReplayGraph boundary: 24 KiB dynamic tgmem -> 20 KiB static tgmem inside ReplayGraph,
+    //    followed by eager static_tg_k on the same encoder.
+    @memset(out_u32[0..4], 0);
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        {
+            var c0 = graph.beginCmd();
+            try c0.bindBuffer(0, out_buf.raw, 0);
+            c0.setSharedMem(24 * 1024, 0);
+            try c0.finish(pso_dyn, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        }
+        {
+            var c1 = graph.beginCmd();
+            try c1.bindBuffer(0, out_buf.raw, 0);
+            try c1.finish(pso_static, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, true);
+        }
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try graph.replay(&enc, &.{});
+        enc.setPipeline(pso_static);
+        try enc.setBuffer(out_buf.raw, 0, 0);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u32, 41), out_u32[0]);
+    try std.testing.expectEqual(@as(u32, 131), out_u32[1]);
+}
+
+test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) shared residency refcount survives primary-first release and concurrent commits" {
+    var dev = try qs.Device.initBackend(.metal);
+    defer dev.deinit();
+
+    const q_primary = try dev.createStream();
+    var q_secondary_raw = try qs.backend.metal.streamCreateSharingResidency(dev.raw, q_primary.raw);
+    const q_secondary: qs.Stream = .{ .vt = dev.vt, .raw = q_secondary_raw };
+
+    var b1 = try qs.Buffer.alloc(dev, 4096);
+    defer b1.deinit();
+    var b2 = try qs.Buffer.alloc(dev, 4096);
+    defer b2.deinit();
+
+    // Concurrent make/evict/commit across primary & secondary queues sharing one QsResidencyState.
+    const WorkerCtx = struct {
+        q: *anyopaque,
+        buf: *anyopaque,
+    };
+    const worker_fn = struct {
+        fn run(wctx: WorkerCtx) void {
+            for (0..64) |_| {
+                qs.backend.metal.makeBufferResident(wctx.q, wctx.buf);
+                qs.backend.metal.commitResidency(wctx.q);
+                qs.backend.metal.evictBufferResident(wctx.q, wctx.buf);
+                qs.backend.metal.commitResidency(wctx.q);
+            }
+        }
+    }.run;
+
+    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary.raw, .buf = b1.raw }});
+    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_secondary.raw, .buf = b2.raw }});
+    t1.join();
+    t2.join();
+
+    // Release primary BEFORE secondary: refcounted QsResidencyState stays alive for secondary.
+    // B6: skip explicitly when residency set or Debug test probes are unavailable.
+    const st_both = qs.backend.metal.residencyStatsForTest(q_secondary.raw) orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u32, 2), st_both.refs);
+    var qp = q_primary;
+    qp.deinit();
+    const st_sec = qs.backend.metal.residencyStatsForTest(q_secondary.raw).?;
+    try std.testing.expectEqual(@as(u32, 1), st_sec.refs);
+
+    // Commit-path dirty residency flush + GPU drain test (B3 mutant killer):
+    // Mark `b2` resident WITHOUT calling `commitResidency` manually, verify `refs` rises
+    // to 2 when `cb` begins (CB holds its own ref), commit async (asserting `commits` bumps
+    // by +1 and `dirty` clears to false on CB commit), release `q_secondary` BEFORE `cb.wait()`,
+    // then wait and verify output.
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void rset_write_k(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+        \\    if (tid == 0u) out[0] = 0xCAFEBABEu;
+        \\}
+    ;
+    var pipes = qs.PipelineCache.init(std.testing.allocator);
+    defer pipes.deinit();
+    const pso = try pipes.getOrCompile(dev, msl, "rset_write_k", .precise);
+    const out_u32 = b2.sliceAs(u32, 4).?;
+    out_u32[0] = 0;
+
+    qs.backend.metal.makeBufferResident(q_secondary.raw, b2.raw);
+    const st_dirty = qs.backend.metal.residencyStatsForTest(q_secondary.raw).?;
+    try std.testing.expect(st_dirty.dirty);
+    const commits_before = st_dirty.commits;
+
+    var cb = try qs.CommandBuffer.begin(q_secondary, false);
+    const st_cb = qs.backend.metal.residencyStatsForTest(q_secondary.raw).?;
+    // Kills "release drops before drain": CB retains its own ref on QsResidencyState.
+    try std.testing.expectEqual(@as(u32, 2), st_cb.refs);
+    var enc = try cb.beginCompute();
+    enc.setPipeline(pso);
+    try enc.setBuffer(b2.raw, 0, 0);
+    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.end();
+    try cb.commitAsync();
+
+    // Kills "CB commit skips dirty check": commitAsync synchronously flushed residency.
+    const st_after_commit = qs.backend.metal.residencyStatsForTest(q_secondary.raw).?;
+    try std.testing.expectEqual(commits_before + 1, st_after_commit.commits);
+    try std.testing.expect(!st_after_commit.dirty);
+
+    // Drop the last queue handle while `cb` is in flight: `QsResidencyState` stays alive
+    // until `cb.wait()` drains the GPU!
+    var qs_stream = q_secondary;
+    qs_stream.deinit();
+
+    _ = try cb.wait();
+    try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
+
+    // B4 / R2 regression: two committed CBs (A and B) after queue teardown.
+    // A waits on a shared event signalled by a background thread after ~20 ms, with a flag
+    // set immediately before signalling. Releasing A at refs == 2 MUST block until the event
+    // fires and A completes — asserting `signaled_flag == true` immediately after `cb_a.release()`
+    // kills any `refs == 1` drain mutant!
+    {
+        const DelaySignaler = struct {
+            extern "c" fn usleep(usec: c_uint) c_int;
+            ev: qs.Event,
+            flag: *std.atomic.Value(bool),
+            fn run(self: @This()) void {
+                _ = usleep(20_000);
+                self.flag.store(true, .release);
+                self.ev.signalCpu(1);
+            }
+        };
+
+        var q_two = try dev.createStream();
+        qs.backend.metal.makeBufferResident(q_two.raw, b2.raw);
+        var gate_ev = try dev.createSharedEvent();
+        defer gate_ev.deinit();
+        out_u32[0] = 0;
+
+        var cb_a = try qs.CommandBuffer.begin(q_two, false);
+        try cb_a.waitSharedEvent(gate_ev, 1);
+        var enc_a = try cb_a.beginCompute();
+        enc_a.setPipeline(pso);
+        try enc_a.setBuffer(b2.raw, 0, 0);
+        try enc_a.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc_a.end();
+        try cb_a.commitAsync();
+
+        var cb_b = try qs.CommandBuffer.begin(q_two, false);
+        var enc_b = try cb_b.beginCompute();
+        enc_b.end();
+        try cb_b.commitAsync();
+
+        const st_two = qs.backend.metal.residencyStatsForTest(q_two.raw).?;
+        try std.testing.expectEqual(@as(u32, 3), st_two.refs);
+
+        var signaled_flag: std.atomic.Value(bool) = .init(false);
+        const sig_t = try std.Thread.spawn(.{}, DelaySignaler.run, .{DelaySignaler{
+            .ev = gate_ev,
+            .flag = &signaled_flag,
+        }});
+        defer sig_t.join();
+
+        q_two.deinit();
+        // Release A first (refs 2 -> 1): MUST drain A (blocking until sig_t signals after ~20 ms)
+        // before dropping its residency ref so releasing B next can never free the set under A.
+        cb_a.release();
+        try std.testing.expect(signaled_flag.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
+        cb_b.release();
+    }
+    _ = &q_secondary_raw;
+}
+
+test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary and secondary residency-sharing streams agree on QS_EAGER_V2" {
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void imp_gate_k(
+        \\    device uint* out [[buffer(0)]],
+        \\    constant uint& addend [[buffer(1)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    if (tid == 0u) out[0] = 0x100u + addend;
+        \\}
+    ;
+
+    const process_cfg = try qs.envConfig();
+    const eager_v2 = process_cfg.get(.eager_v2);
+
+    var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx.deinit();
+    try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
+
+    // Build a secondary residency-sharing stream with the exact raw-literal pattern used by
+    // `mlx.zig:1861-1864` (permanent regression gate even after D2 deletes `QUICKSILVER_MULTI_STREAM`).
+    const q_sec_raw = try qs.backend.metal.streamCreateSharingResidency(ctx.dev.raw, ctx.queue.raw);
+    var q_secondary: qs.Stream = .{ .vt = ctx.dev.vt, .raw = q_sec_raw };
+    defer q_secondary.deinit();
+
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "imp_gate_k", .precise);
+    var out_buf = try qs.Buffer.alloc(ctx.dev, 64);
+    defer out_buf.deinit();
+    const out_u32 = out_buf.sliceAs(u32, 4).?;
+
+    const queues = [_]qs.Stream{ ctx.queue, q_secondary };
+    for (queues, 0..) |q, qi| {
+        out_u32[0] = 0;
+        const addend: u32 = @intCast((if (eager_v2) @as(usize, 42) else @as(usize, 7)) + qi);
+
+        qs.encoder.resetVerifyLiveStatsForTest();
+        if (qs.backend.metal.eagerImpHitsForTest() != null) {
+            qs.backend.metal.resetEagerImpHitsForTest();
+        }
+
+        var cb = try qs.CommandBuffer.begin(q, false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        enc.setPipeline(pso); // deduped when eager_v2=1, re-emitted when eager_v2=0
+        try enc.setBuffer(out_buf.raw, 0, 0);
+        try enc.setBytes(&addend, @sizeOf(u32), 1);
+        enc.memoryBarrierBuffers();
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 0x100) + addend, out_u32[0]);
+
+        // Zig Encoder path proof (active in BOTH Debug and ReleaseFast test builds).
+        const vstats = qs.encoder.verifyLiveStatsForTest();
+        if (eager_v2) {
+            try std.testing.expect(vstats.fast_hits > 0);
+            try std.testing.expectEqual(@as(u64, 0), vstats.locked_hits);
+        } else {
+            try std.testing.expectEqual(@as(u64, 0), vstats.fast_hits);
+            try std.testing.expect(vstats.locked_hits > 0);
+        }
+
+        // Metal C eager IMP cache proof (Debug builds with QS_ENABLE_TEST_PROBES=1).
+        if (qs.backend.metal.eagerImpHitsForTest()) |hits| {
+            if (eager_v2) {
+                // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
+                // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
+                try std.testing.expectEqual(@as(u64, 5), hits);
+            } else {
+                try std.testing.expectEqual(@as(u64, 0), hits);
+            }
+        }
+    }
+}
+
+test "gpu: T-P0-MLX-STREAM2 (#481 T-TOGGLE-4) MLX stream sid=2 uses single-owner eager encoder path" {
+    const m = qs.mlx;
+    const gpu_dev = m.mlx_device_new_type(.gpu, 0);
+    defer _ = m.mlx_device_free(gpu_dev);
+    const s0 = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s0);
+
+    // Obtain MLX secondary streams sid=1 and sid=2 via `mlx_stream_new_device`.
+    // Skips cleanly when `QUICKSILVER_MULTI_STREAM` is unset (preserving default `zig build gpu-test`).
+    const s1 = m.mlx_stream_new_device(gpu_dev);
+    defer _ = m.mlx_stream_free(s1);
+    if (m.mlx_stream_equal(s1, s0)) return error.SkipZigTest;
+    const s2 = m.mlx_stream_new_device(gpu_dev);
+    defer _ = m.mlx_stream_free(s2);
+    try std.testing.expect(!m.mlx_stream_equal(s2, s0));
+    try std.testing.expect(!m.mlx_stream_equal(s2, s1));
+
+    const eager_v2 = (try qs.envConfig()).get(.eager_v2);
+
+    var a_vals: [64]f32 = @splat(1.0);
+    var b_vals: [64]f32 = @splat(2.0);
+    var c_vals: [64]f32 = @splat(3.0);
+    var d_vals: [64]f32 = @splat(4.0);
+    const shape = [_]c_int{64};
+    const a = m.mlx_array_new_data(&a_vals, &shape, 1, .float32);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_data(&b_vals, &shape, 1, .float32);
+    defer _ = m.mlx_array_free(b);
+    const c = m.mlx_array_new_data(&c_vals, &shape, 1, .float32);
+    defer _ = m.mlx_array_free(c);
+    const d = m.mlx_array_new_data(&d_vals, &shape, 1, .float32);
+    defer _ = m.mlx_array_free(d);
+
+    // Synchronize stream 0 and reset both probes immediately before dispatching on sid=2.
+    _ = m.mlx_synchronize(s0);
+    qs.encoder.resetVerifyLiveStatsForTest();
+    const has_c_probe = qs.backend.metal.eagerImpHitsForTest() != null;
+    if (has_c_probe) qs.backend.metal.resetEagerImpHitsForTest();
+
+    var out1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out1);
+    var out2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out2);
+
+    // Dispatch two consecutive disjoint identical-PSO `mlx_add` ops on MLX stream sid=2.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out1, a, b, s2));
+    const hits_after_1: u64 = if (has_c_probe) qs.backend.metal.eagerImpHitsForTest().? else 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out2, c, d, s2));
+    const hits_after_2: u64 = if (has_c_probe) qs.backend.metal.eagerImpHitsForTest().? else 0;
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s2));
+    const p1 = m.mlx_array_data_float32(out1).?;
+    const p2 = m.mlx_array_data_float32(out2).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), p1[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 7.0), p2[0], 1e-5);
+
+    // Verify Zig Encoder path on sid=2 (kills `verifyLive` drop mutant).
+    const vstats = qs.encoder.verifyLiveStatsForTest();
+    if (eager_v2) {
+        try std.testing.expect(vstats.fast_hits > 0);
+        try std.testing.expectEqual(@as(u64, 0), vstats.locked_hits);
+    } else {
+        try std.testing.expectEqual(@as(u64, 0), vstats.fast_hits);
+        try std.testing.expect(vstats.locked_hits > 0);
+    }
+
+    // Verify Metal C eager IMP cache + exact PSO-dedup delta on sid=2 (kills `setPipeline` drop mutant).
+    if (has_c_probe) {
+        if (eager_v2) {
+            try std.testing.expect(hits_after_1 >= 2);
+            const hits_second_op = hits_after_2 - hits_after_1;
+            // 2nd identical-PSO `mlx_add` in the same open encoder dedups `setPipeline` (-1 IMP hit).
+            try std.testing.expectEqual(hits_after_1 - 1, hits_second_op);
+        } else {
+            try std.testing.expectEqual(@as(u64, 0), hits_after_1);
+            try std.testing.expectEqual(@as(u64, 0), hits_after_2);
+        }
+    }
+}

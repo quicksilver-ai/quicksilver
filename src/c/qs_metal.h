@@ -51,6 +51,12 @@ enum {
 
 QS_HIDDEN const char* qs_metal_last_error(void);
 QS_HIDDEN uint8_t qs_metal_nax_eligible(uint8_t is_macos_26_2_plus, const char* arch_name);
+QS_HIDDEN int qs_metal_latch_eager_v2(int enabled);
+#ifdef QS_ENABLE_TEST_PROBES
+QS_HIDDEN void qs_metal_set_residency_refresh_ms_override(long ms);
+QS_HIDDEN void qs_metal_reset_eager_imp_hits(void);
+QS_HIDDEN uint64_t qs_metal_eager_imp_hits(void);
+#endif
 
 QS_HIDDEN void* qs_device_default(void);
 QS_HIDDEN void qs_device_release(void* dev);
@@ -63,6 +69,14 @@ QS_HIDDEN void qs_queue_release(void* queue);
 QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf);
 QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf);
 QS_HIDDEN void qs_queue_commit_residency(void* queue);
+#ifdef QS_ENABLE_TEST_PROBES
+QS_HIDDEN int qs_queue_residency_stats(
+    void* queue,
+    uint32_t* out_refs,
+    uint64_t* out_commits,
+    uint64_t* out_timer_fires,
+    int* out_dirty);
+#endif
 
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length);
 QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t page_aligned_len);
@@ -113,8 +127,6 @@ QS_HIDDEN void qs_encoder_update_fence(void* enc, void* fence);
 QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained);
 QS_HIDDEN int qs_cmdbuf_wait_shared_event(void* cb, void* shared_event, uint64_t value);
 QS_HIDDEN int qs_cmdbuf_signal_shared_event(void* cb, void* shared_event, uint64_t value);
-QS_HIDDEN int qs_cmdbuf_blit_copy(void* cb, void* src_buf, size_t src_off, void* dst_buf, size_t dst_off, size_t len);
-QS_HIDDEN int qs_cmdbuf_blit_fill(void* cb, void* dst_buf, size_t dst_off, size_t len, uint8_t value);
 
 QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb);
 QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb);

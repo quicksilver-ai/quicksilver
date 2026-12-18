@@ -11,6 +11,8 @@
 const std = @import("std");
 
 pub const backend = @import("backend/backend.zig");
+pub const qsenv = @import("qsenv");
+pub const config = @import("config.zig");
 pub const ext = @import("ext/root.zig");
 pub const mlx = @import("mlx_compat/mlx.zig");
 pub const op_contract = @import("op_contract");
@@ -66,6 +68,8 @@ pub const Event = device.Event;
 pub const SharedEvent = device.SharedEvent;
 pub const Pipeline = device.Pipeline;
 pub const PipelineCache = device.PipelineCache;
+pub const EnvConfig = qsenv.Config;
+pub const envConfig = config.envConfig;
 pub const Buffer = buffer.Buffer;
 pub const WrapCache = buffer.WrapCache;
 pub const SlabPool = pool.SlabPool;
@@ -79,6 +83,7 @@ pub const GpuTiming = encoder.GpuTiming;
 pub const ReplayGraph = replay.ReplayGraph;
 
 pub const lastError = device.lastError;
+pub const lastEnvError = config.lastEnvError;
 pub const f32ToBf16 = types.f32ToBf16;
 pub const bf16ToF32 = types.bf16ToF32;
 
