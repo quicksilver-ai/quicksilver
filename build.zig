@@ -1374,6 +1374,25 @@ pub fn build(b: *std.Build) void {
     const qpk_step = b.step("qpk", "Build the Quickpack (`qpk`) package manager & script runner CLI");
     qpk_step.dependOn(&b.addInstallArtifact(qpk_exe, .{}).step);
 
+    // Differential-test probe for the patcher (`zig build qpk-patch-probe`, not shipped).
+    const qpk_patch_probe_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickpack/src/patch_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "devmatch", .module = devmatch_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    });
+    const qpk_patch_probe = b.addExecutable(.{
+        .name = "qpk-patch-probe",
+        .root_module = qpk_patch_probe_mod,
+    });
+    const qpk_patch_probe_step = b.step("qpk-patch-probe", "Build the non-shipped patcher differential-test probe");
+    qpk_patch_probe_step.dependOn(&b.addInstallArtifact(qpk_patch_probe, .{}).step);
+
     // Quickquant (`qquant`) CLI binary (`zig build qquant` -> `zig-out/bin/qquant`).
     const qquant_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickquant/src/main.zig"),

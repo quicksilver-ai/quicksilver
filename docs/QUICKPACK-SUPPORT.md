@@ -61,6 +61,8 @@ QPK_RELEASE_KEY=./release.pem bash scripts/install-qpk.sh --version 0.6.0
 
 These checks do not certify execution of arbitrary upstream builds, native AMD or NVIDIA hardware, or isolation between incompatible native libraries in the same process.
 
+Unified diff patches now follow strict `git apply -p1`: paths must use `a/` and `b/` prefixes, and renames, copies, mode changes, binary patches, mid-file `-U0` hunks and hunk-like lines after a complete hunk are refused with a rule id and a fix message. Patches saved as unprefixed paths (for example `--- src/value.txt`) are refused; regenerate them with `git -c diff.noprefix=false -c diff.mnemonicPrefix=false diff` as described in the [patching guide](QUICKPACK-PATCHES.md).
+
 ## Add local and URL dependencies
 
 ```sh
