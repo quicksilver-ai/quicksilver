@@ -146,33 +146,38 @@ fn leanLiteral(a: Allocator, s: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
+/// Hostile strings for a Lean string-literal escaper. The same cases, in the same order, are
+/// HOSTILE_STRINGS in packages/quickproof/quicksilver/homology/test_generate.py (the other
+/// renderer's escaper test); change both together.
+const HOSTILE_STRINGS = [_][]const u8{
+    "",
+    "plain_name",
+    "quote\"inside",
+    "\"",
+    "\"\"",
+    "back\\slash",
+    "\\",
+    "\\\"",
+    "end\"\n#eval IO.println \"pwned\"\n--",
+    "/- block comment opener",
+    "block comment closer -/",
+    "-- line comment",
+    "/-! doc -/ -/ /-",
+    "new\nline",
+    "carriage\rreturn",
+    "tab\there",
+    "nul\x00byte",
+    "bell\x07 del\x7f esc\x1b",
+    "unicode \u{e9} \u{fc} \u{f1} \u{4e2d}\u{6587}",
+    "rtl \u{200f} mark \u{202e} override \u{2066} isolate",
+    "zero width \u{200b}\u{200d} bom \u{feff}",
+    "{interpolation} s!\"{x}\"",
+    "\u{85} next line \u{2028} line separator",
+};
+
 test "quickdevice.lean: hostile strings give one Lean literal that decodes to them" {
     const a = testing.allocator;
-    const hostile = [_][]const u8{
-        "",
-        "plain-name_1",
-        "quote\"inside",
-        "\"",
-        "\"\"",
-        "back\\slash",
-        "\\",
-        "\\\"",
-        "end\"\n#eval IO.println \"pwned\"\n--",
-        "/- block comment opener",
-        "block comment closer -/",
-        "-- line comment",
-        "/-! doc -/ -/ /-",
-        "new\nline",
-        "carriage\rreturn",
-        "tab\there",
-        "nul\x00byte",
-        "bell\x07 del\x7f esc\x1b",
-        "unicode \u{e9} \u{fc} \u{4e2d}\u{6587}",
-        "rtl \u{200f} mark \u{202e} override \u{2066} isolate",
-        "zero width \u{200b}\u{200d} bom \u{feff}",
-        "\u{85} next line \u{2028} line separator",
-    };
-    for (hostile) |s| {
+    for (HOSTILE_STRINGS) |s| {
         const lit = try leanLiteral(a, s);
         defer a.free(lit);
         const back = try leanDecode(a, lit);
@@ -191,28 +196,36 @@ test "quickdevice.lean: hostile strings give one Lean literal that decodes to th
     try testing.expectError(LeanError.InvalidUtf8, writeLeanString(&out, a, "bad \xff byte"));
     try testing.expectError(LeanError.InvalidUtf8, writeLeanString(&out, a, "surrogate \xed\xa0\x80"));
 
-    // A hostile profile: every string reaches the module only as a literal that decodes to it.
-    const evil = "x\"\n-/ /- --\\\x00\u{202e} end QuickdeviceProbe";
-    var p: DeviceProfile = .{
-        .device_id = evil,
-        .chip = evil,
-        .gpu_family = evil,
-        .driver_version = evil,
-        .max_threads_per_group = 1024,
-    };
-    p.provenance.max_threads_per_group = .metal;
-    const text = try toLean(a, &p);
-    defer a.free(text);
-    const evil_lit = try leanLiteral(a, evil);
-    defer a.free(evil_lit);
-    for ([_][]const u8{ "deviceId", "chip", "gpuFamily", "driverVersion" }) |field| {
-        const line = try std.fmt.allocPrint(a, "\n  {s} := {s}\n", .{ field, evil_lit });
-        defer a.free(line);
-        try testing.expect(std.mem.indexOf(u8, text, line) != null);
+    // Hostile profiles: every string field holds `<field>:<case>` for each hostile case (and one
+    // more that names the module's end); each field's line holds one literal that decodes to it.
+    const fields = [_][]const u8{ "deviceId", "chip", "gpuFamily", "driverVersion" };
+    const cases = HOSTILE_STRINGS ++ [_][]const u8{"x\"\n-/ /- --\\\x00\u{202e} end QuickdeviceProbe"};
+    for (cases) |case| {
+        var values: [fields.len][]u8 = undefined;
+        for (fields, 0..) |f, i| values[i] = try std.fmt.allocPrint(a, "{s}:{s}", .{ f, case });
+        defer for (values) |v| a.free(v);
+        var p: DeviceProfile = .{
+            .device_id = values[0],
+            .chip = values[1],
+            .gpu_family = values[2],
+            .driver_version = values[3],
+            .max_threads_per_group = 1024,
+        };
+        p.provenance.max_threads_per_group = .metal;
+        const text = try toLean(a, &p);
+        defer a.free(text);
+        for (fields, values) |f, v| {
+            const prefix = try std.fmt.allocPrint(a, "\n  {s} := ", .{f});
+            defer a.free(prefix);
+            const at = (std.mem.indexOf(u8, text, prefix) orelse return error.MissingField) + prefix.len;
+            const line_end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse return error.MissingField;
+            const back = try leanDecode(a, text[at..line_end]);
+            defer a.free(back);
+            try testing.expectEqualStrings(v, back);
+        }
+        for (text) |c| try testing.expect(c == '\n' or (c >= 0x20 and c < 0x7f));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\nend QuickdeviceProbe\n"));
     }
-    try testing.expect(std.mem.indexOf(u8, text, evil) == null);
-    for (text) |c| try testing.expect(c == '\n' or (c >= 0x20 and c < 0x7f));
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "end QuickdeviceProbe\n"));
 }
 
 test "quickdevice.lean: probe --lean renders the values of the vendored probe" {

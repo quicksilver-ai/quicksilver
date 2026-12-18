@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import unittest
@@ -16,6 +17,97 @@ import generate as gen  # noqa: E402
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
 MAP_PATH = REPO_ROOT / "packages/quickproof/quicksilver/targets/homology-map.tsv"
 PRELUDES_PATH = REPO_ROOT / "packages/quickproof/quicksilver/targets/mlx-preludes.json"
+
+# Hostile strings for a Lean string-literal escaper. The same cases, in the same order, are
+# HOSTILE_STRINGS in packages/quickdevice/src/lean.zig (the other renderer's escaper test); change
+# both together.
+HOSTILE_STRINGS = [
+    "",
+    "plain_name",
+    'quote"inside',
+    '"',
+    '""',
+    "back\\slash",
+    "\\",
+    '\\"',
+    'end"\n#eval IO.println "pwned"\n--',
+    "/- block comment opener",
+    "block comment closer -/",
+    "-- line comment",
+    "/-! doc -/ -/ /-",
+    "new\nline",
+    "carriage\rreturn",
+    "tab\there",
+    "nul\x00byte",
+    "bell\x07 del\x7f esc\x1b",
+    "unicode \u00e9 \u00fc \u00f1 \u4e2d\u6587",
+    "rtl \u200f mark \u202e override \u2066 isolate",
+    "zero width \u200b\u200d bom \ufeff",
+    '{interpolation} s!"{x}"',
+    "\u0085 next line \u2028 line separator",
+]
+# Characters no Lean escape can hold (refused, never emitted raw). The Zig test states its own
+# (a lone surrogate is not UTF-8 there).
+UNESCAPABLE_STRINGS = ["\ud800", "lone \udfff low", "emoji \U0001F600", "tag \U000E0041"]
+
+
+def decode_lean_literal(text: str, start: int) -> tuple[str, int]:
+    """The Lean string literal at `text[start]` (a `"`), decoded, and the index after it.
+
+    The oracle restates Lean's own decoder (decodeStrLitAux / decodeQuotedChar): the literal
+    ends at the first unescaped `"`; escapes are \\\\ \\" \\' \\n \\r \\t \\xHH \\uHHHH. It is stricter
+    than Lean in one way: the escaper only ever emits printable ASCII, so any other raw character
+    inside the literal fails.
+    """
+    if text[start] != '"':
+        raise AssertionError(f"no literal at {start}: {text[start:start + 20]!r}")
+    out = []
+    i = start + 1
+    while True:
+        if i >= len(text):
+            raise AssertionError(f"unterminated literal at {start}: {text[start:start + 40]!r}")
+        c = text[i]
+        if c == '"':
+            return "".join(out), i + 1
+        if not 0x20 <= ord(c) < 0x7F:
+            raise AssertionError(f"raw {c!r} in the literal at {start}: {text[start:i + 1]!r}")
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        e = text[i + 1]
+        if e in ('"', "\\", "'"):
+            out.append(e)
+            i += 2
+        elif e in "nrt":
+            out.append({"n": "\n", "r": "\r", "t": "\t"}[e])
+            i += 2
+        elif e in "xu":
+            n = 2 if e == "x" else 4
+            digits = text[i + 2 : i + 2 + n]
+            if not re.fullmatch(r"[0-9A-Fa-f]{%d}" % n, digits):
+                raise AssertionError(f"bad \\{e} escape in the literal at {start}: {digits!r}")
+            out.append(chr(int(digits, 16)))
+            i += 2 + n
+        else:
+            raise AssertionError(f"unknown escape \\{e} in the literal at {start}")
+
+
+def scan_lean_module(text: str) -> tuple[list[str], str]:
+    """Every string literal of a generated module, decoded, in order; and the code around them,
+    with each literal replaced by `""`. The generator's own comments hold no `"`."""
+    literals: list[str] = []
+    code: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] == '"':
+            value, i = decode_lean_literal(text, i)
+            literals.append(value)
+            code.append('""')
+        else:
+            code.append(text[i])
+            i += 1
+    return literals, "".join(code)
 
 
 class HomologyGenerateTests(unittest.TestCase):
@@ -1179,6 +1271,34 @@ class HomologyGenerateTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as cm:
                 gen.render_binding_exports(td_path, rows)
             self.assertIn("const_buffer.value: 0.1 is not exactly representable in bfloat16_t", str(cm.exception))
+            # 1 + 2^-8 is exact in f32 but not in bf16: only the bf16 entries are refused.
+            write_doc(unweighted_value(1.00390625))
+            with self.assertRaises(RuntimeError) as cm:
+                gen.render_binding_exports(td_path, rows)
+            self.assertIn("const_buffer.value: 1.00390625 is not exactly representable in bfloat16_t", str(cm.exception))
+            self.assertNotIn("representable in float", str(cm.exception))
+            # A builtin a domain reads must be the QS argument of a threads_per_threadgroup row.
+            aligned_name = "qs_rms_norm_mlx_bf16[path=single_row_aligned]"
+            for domain, name, role in (
+                ("p.H <= 4096 && (p.H % 4 == 0) && tid * 4 >= p.H", "tid", "'thread_in_threadgroup'"),
+                ("p.H <= 4096 && (p.H % 4 == 0) && threads * 4 >= p.H", "threads", "None"),
+            ):
+                write_doc(lambda d, domain=domain: d["bindings"][aligned_name].update({"domain": domain}))
+                with self.assertRaises(RuntimeError) as cm:
+                    gen.render_binding_exports(td_path, rows)
+                self.assertIn(
+                    f"domain: `{name}` is not the QS argument of a builtin row with role in "
+                    f"['threads_per_threadgroup'] (row role: {role})",
+                    str(cm.exception),
+                )
+            write_doc(
+                lambda d: d["bindings"][aligned_name].update(
+                    {"builtins": [b for b in d["bindings"][aligned_name]["builtins"] if b["role"] != "threads_per_threadgroup"]}
+                )
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                gen.render_binding_exports(td_path, rows)
+            self.assertIn("domain: `lsize` is not the QS argument of a builtin row", str(cm.exception))
             write_doc(lambda d: None)
             self.assertEqual(gen.sync_binding_exports(td_path, rows, write=True), [ref])
 
@@ -1282,6 +1402,10 @@ class HomologyGenerateTests(unittest.TestCase):
         self.assertEqual(bits(Decimal(2.0**-126), "bfloat16_t"), 0x0080)
         self.assertEqual(bits(Decimal(2.0**-126), "float"), 0x00800000)
         self.assertEqual(bits(Decimal((2 - 2.0**-7) * 2.0**127), "bfloat16_t"), 0x7F7F)
+        self.assertEqual(bits(Decimal((2 - 2.0**-23) * 2.0**127), "float"), 0x7F7FFFFF)
+        self.assertEqual(bits(Decimal(-(2 - 2.0**-23) * 2.0**127), "float"), 0xFF7FFFFF)
+        self.assertEqual(bits(Decimal(1 + 2.0**-23), "float"), 0x3F800001)
+        self.assertEqual(bits(2**127, "float"), 0x7F000000)
         # Refused: not exact in the format (also when a binary64 parse would round to an exact
         # value), subnormal, beyond the range, not finite, not a number, unknown dtype.
         for value, dtype, why in (
@@ -1290,6 +1414,20 @@ class HomologyGenerateTests(unittest.TestCase):
             (Decimal("1.00000000000000000001"), "float", "not exactly representable"),
             (Decimal(2.0**-127), "bfloat16_t", "not a normal number"),
             (Decimal(2.0**128), "float", "not a normal number"),
+            # f32 just past each end: above the largest normal (not exact, then out of range),
+            # below the smallest (the largest and the smallest subnormal, and below those).
+            (Decimal((2 - 2.0**-24) * 2.0**127), "float", "not exactly representable"),
+            (Decimal(2.0**128), "bfloat16_t", "not a normal number"),
+            (Decimal(2.0**-126 - 2.0**-149), "float", "not a normal number"),
+            (Decimal(2.0**-149), "float", "not a normal number"),
+            (Decimal(2.0**-150), "float", "not a normal number"),
+            (Decimal(1 + 2.0**-24), "float", "not exactly representable"),
+            (2**128, "float", "an integer of 129 bits is not a normal number"),
+            # An exponent no format can need is refused before any exact arithmetic.
+            (Decimal("1e999999999"), "float", "not a normal number"),
+            (Decimal("-1e-999999999"), "bfloat16_t", "not a normal number"),
+            (Decimal("1e40"), "float", "not a normal number"),
+            (Decimal("1e-46"), "float", "not a normal number"),
             (Decimal("Infinity"), "float", "not a finite decimal"),
             (Decimal("NaN"), "float", "not a finite decimal"),
             (1.0, "float", "not a finite decimal"),
@@ -1302,100 +1440,94 @@ class HomologyGenerateTests(unittest.TestCase):
         self.assertEqual(bits(Decimal("1.0078125"), "bfloat16_t"), 0x3F81)
 
     def test_lean_string_hostile(self) -> None:
-        """The one escaper gives one well-formed Lean literal that decodes to its input.
-
-        The oracle is Lean's own string-literal decoder (decodeStrLitAux / decodeQuotedChar),
-        restated here: the literal opens with `"`, ends at the first unescaped `"`, which must
-        be its last character, and its escapes decode to the input.
-        """
-
-        def decode(lit: str) -> str:
-            self.assertTrue(lit.startswith('"'), lit)
-            out = []
-            i = 1
-            while True:
-                self.assertLess(i, len(lit), f"unterminated literal {lit!r}")
-                c = lit[i]
-                if c == '"':
-                    self.assertEqual(i, len(lit) - 1, f"literal ends early: {lit!r}")
-                    return "".join(out)
-                # Only printable ASCII is ever emitted: no raw control, newline or non-ASCII.
-                self.assertTrue(0x20 <= ord(c) < 0x7F, f"raw {c!r} in {lit!r}")
-                if c == "\\":
-                    e = lit[i + 1]
-                    if e in ('"', "\\", "'"):
-                        out.append(e)
-                        i += 2
-                    elif e in "nrt":
-                        out.append({"n": "\n", "r": "\r", "t": "\t"}[e])
-                        i += 2
-                    elif e == "x":
-                        out.append(chr(int(lit[i + 2 : i + 4], 16)))
-                        i += 4
-                    elif e == "u":
-                        digits = lit[i + 2 : i + 6]
-                        self.assertRegex(digits, r"^[0-9A-Fa-f]{4}$")
-                        out.append(chr(int(digits, 16)))
-                        i += 6
-                    else:
-                        self.fail(f"unknown escape \\{e} in {lit!r}")
-                else:
-                    out.append(c)
-                    i += 1
-
-        hostile = [
-            "",
-            "plain_name",
-            'quote"inside',
-            '"',
-            '""',
-            "back\\slash",
-            "\\",
-            '\\"',
-            'end"\n#eval IO.println "pwned"\n--',
-            "/- block comment opener",
-            "block comment closer -/",
-            "-- line comment",
-            "/-! doc -/ -/ /-",
-            "new\nline",
-            "carriage\rreturn",
-            "tab\there",
-            "nul\x00byte",
-            "bell\x07 del\x7f esc\x1b",
-            "unicode é ü ñ 中文",
-            "rtl \u200f mark \u202e override \u2066 isolate",
-            "zero width \u200b\u200d bom \ufeff",
-            "{interpolation} s!\"{x}\"",
-            "\u0085 next line \u2028 line separator",
-        ]
-        for s in hostile:
-            # decode checks one literal: it ends at its last character, at the first unescaped `"`.
-            self.assertEqual(decode(gen.lean_string(s)), s, s)
+        """The one escaper gives one Lean literal that decodes to its input (decode_lean_literal,
+        a restatement of Lean's own decoder, is the oracle)."""
+        for s in HOSTILE_STRINGS:
+            lit = gen.lean_string(s)
+            value, end = decode_lean_literal(lit, 0)
+            self.assertEqual((value, end), (s, len(lit)), s)
         self.assertEqual(gen.lean_string('a"b\\c\n\u202e'), '"a\\"b\\\\c\\u000A\\u202E"')
         # No Lean escape exists for these: refused, never emitted raw.
-        for s in ("\ud800", "lone \udfff low", "emoji \U0001F600", "tag \U000E0041"):
+        for s in UNESCAPABLE_STRINGS:
             with self.assertRaises(ValueError):
                 gen.lean_string(s)
         for not_str in (None, 1, b"bytes"):
             with self.assertRaises(ValueError):
                 gen.lean_string(not_str)
 
-        # Hostile names in a binding reach the export only as literals that decode to them.
-        doc, raw = gen.load_binding_file(REPO_ROOT / "packages/quickproof/quicksilver", "targets/bindings/rms_norm.json")
-        export = gen.build_binding_export("targets/bindings/rms_norm.json", doc, raw)
-        evil = 'x"\n-/ /- --\\\x00\u202e'
-        entry = next(iter(export["bindings"].values()))
-        entry["mlx_kernel"] = evil
-        entry["variants"]["weighted"]["buffers"] = {evil: {"qs_param": evil}}
-        entry["variants"]["weighted"]["preconditions"] = [{"disjoint": [evil, "out"]}]
-        text = gen.render_lean_export("targets/bindings/rms_norm.json", export)
-        lit = gen.lean_string(evil)
-        self.assertIn(f"      mlxKernel := {lit},\n", text)
-        self.assertIn(f"            ({lit}, .qs {lit} none)", text)
-        self.assertIn(f"            .disjoint [{lit}, \"out\"]", text)
-        self.assertNotIn(evil, text)
-        for line in text.splitlines():
-            self.assertTrue(all(0x20 <= ord(c) < 0x7F for c in line), line)
+    def test_lean_export_every_string_field_hostile(self) -> None:
+        """Every string field the renderer writes holds a hostile value; each comes back from the
+        module as exactly one literal (decode_lean_literal), and the code around the literals is
+        the same as for plain values."""
+        evil = 'x"\n-/ /- --\\\x00\u202e end Bindings.RmsNorm'
+
+        def export_with(h) -> dict:
+            """An export (the shape build_binding_export returns) with `h(field)` in every string
+            field, one field per place the renderer emits a string."""
+            return {
+                "schema": h("schema"),
+                "source": h("source"),
+                "source_sha256": h("source_sha256"),
+                "family": h("family"),
+                "bindings": {
+                    h("entry_key"): {
+                        "qs_kernel": h("qs_kernel"),
+                        "mlx_kernel": h("mlx_kernel"),
+                        "mlx_host_name": h("mlx_host_name"),
+                        "domain": {"cmp": ">=", "l": {"ident": ["p", h("domain_ident")]}, "r": {"num": 1}},
+                        "launch_grid": {
+                            "threadgroup_dims": h("threadgroup_dims"),
+                            "lsize_expr": {"ident": [h("lsize_ident")]},
+                            "tgid_bound": {"cmp": "<", "l": {"ident": [h("tgid_ident")]}, "r": {"num": 1}},
+                        },
+                        "builtins": [
+                            {"role": h("role"), "qs_param": h("builtin_qs_param"), "mlx_param": h("builtin_mlx_param")},
+                            {"role": h("role_qs_only"), "qs_param": h("builtin_qs_only"), "mlx_param": None},
+                        ],
+                        "variants": {
+                            h("variant"): {
+                                "buffers": {
+                                    h("buffer_qs"): {"qs_param": h("buffer_qs_param"), "row_slice": {"ident": [h("row_slice_ident")]}},
+                                    h("buffer_const"): {
+                                        "const_buffer": {"dtype": "bfloat16_t", "len": 1, "bits": 0x8000},
+                                        "qs_unused_param": h("qs_unused_param"),
+                                    },
+                                },
+                                "scalars": {h("scalar"): {"ident": [h("scalar_ident")]}},
+                                "preconditions": [{"disjoint": [h("disjoint_a"), h("disjoint_b")]}],
+                            }
+                        },
+                    }
+                },
+            }
+
+        fields = [
+            "schema", "source", "source_sha256", "family", "entry_key", "qs_kernel", "mlx_kernel",
+            "mlx_host_name", "domain_ident", "threadgroup_dims", "lsize_ident", "tgid_ident", "role",
+            "builtin_qs_param", "builtin_mlx_param", "role_qs_only", "builtin_qs_only", "variant",
+            "buffer_qs", "buffer_qs_param", "row_slice_ident", "buffer_const", "qs_unused_param",
+            "scalar", "scalar_ident", "disjoint_a", "disjoint_b",
+        ]
+        # `p.<field>` joins its path with `.`.
+        joined = {"domain_ident": "p."}
+        for case in [evil, *HOSTILE_STRINGS]:
+            hostile = export_with(lambda f, case=case: f"{f}:{case}")
+            plain = export_with(lambda f: f)
+            text = gen.render_lean_export("targets/bindings/rms_norm.json", hostile)
+            literals, code = scan_lean_module(text)
+            self.assertEqual(
+                sorted(literals), sorted(joined.get(f, "") + f"{f}:{case}" for f in fields), repr(case)
+            )
+            # Nothing outside the literals depends on their values.
+            self.assertEqual(code, scan_lean_module(gen.render_lean_export("targets/bindings/rms_norm.json", plain))[1])
+            self.assertTrue(all(c == "\n" or 0x20 <= ord(c) < 0x7F for c in text), repr(case))
+        # A value no Lean literal can hold is refused, in any field.
+        for f in fields:
+            with self.assertRaises(ValueError, msg=f):
+                gen.render_lean_export(
+                    "targets/bindings/rms_norm.json",
+                    export_with(lambda g, f=f: f"{g}:emoji \U0001F600" if g == f else g),
+                )
 
     def test_binding_export_cli_exit_codes(self) -> None:
         """Run generate.py as a process on a copied package and check its exit codes."""

@@ -80,6 +80,9 @@ BUILTIN_ROLE_ATTRS: dict[str, set[str]] = {
     "simdgroup_index_in_threadgroup": {"MetalSIMDGroupIndexGroupAttr"},
 }
 ALL_BUILTIN_ATTRS: set[str] = set().union(*BUILTIN_ROLE_ATTRS.values())
+# The builtins a domain may read: the launch's threads per threadgroup. Per-threadgroup and
+# per-thread builtins vary within one launch, so no domain may depend on them.
+DOMAIN_BUILTIN_ROLES: set[str] = {"threads_per_threadgroup"}
 VALID_THREADGROUP_DIMS: set[str] = {"1D", "2D", "3D"}
 
 # Closed (required, optional) key sets shared by the AST validator and the export.
@@ -1815,6 +1818,20 @@ def validate_binding(
     return (None if errs else b_sha), errs
 
 
+def _bare_idents(node: object) -> list[str]:
+    """The one-segment idents (builtin names, not `p.<field>`) a closed-set tree reads."""
+    if not isinstance(node, dict):
+        return []
+    if set(node) == {"ident"}:
+        path = node["ident"]
+        return [path[0]] if isinstance(path, list) and len(path) == 1 else []
+    out: list[str] = []
+    for value in node.values():
+        for child in value if isinstance(value, list) else [value]:
+            out.extend(_bare_idents(child))
+    return out
+
+
 def build_binding_export(binding_ref: str, doc: object, raw_bytes: bytes) -> dict:
     """Parse every expression of a binding file into its export document.
 
@@ -1894,6 +1911,15 @@ def build_binding_export(binding_ref: str, doc: object, raw_bytes: bytes) -> dic
                     }
                 )
         out_entry["builtins"] = out_builtins
+        # A name a domain reads without `p.` must be the QS argument a builtin row gives one of
+        # DOMAIN_BUILTIN_ROLES (validate_binding checks that row's role against the QS AST).
+        roles = {b["qs_param"]: b["role"] for b in out_builtins if b["qs_param"] is not None}
+        for ident in _bare_idents(out_entry["domain"]):
+            if roles.get(ident) not in DOMAIN_BUILTIN_ROLES:
+                errs.append(
+                    f"{ectx}.domain: `{ident}` is not the QS argument of a builtin row with role "
+                    f"in {sorted(DOMAIN_BUILTIN_ROLES)} (row role: {roles.get(ident)!r})"
+                )
 
         variants = entry["variants"]
         out_variants: dict[str, dict] = {}
@@ -1999,16 +2025,28 @@ def float_bits(value: object, dtype: str) -> int:
         raise ValueError(f"{value!r} is not a finite decimal number")
     negative = value.is_signed() if isinstance(value, Decimal) else value < 0
     sign = int(negative) << (mant + expo)
-    q = abs(Fraction(value))
-    if q == 0:
+    if value == 0:
         return sign
+    # Bound the decimal exponent before any exact arithmetic, so a value like 1e999999999 is
+    # refused at once instead of building a huge Fraction: a normal number of the format lies in
+    # [2^(1-bias), 2^(bias+1)), whose decimal exponents are within [lo, hi].
+    bias = 2 ** (expo - 1) - 1
+    lo = math.floor((1 - bias) * math.log10(2)) - 1
+    hi = math.ceil((bias + 1) * math.log10(2))
+    in_range = (
+        lo <= value.adjusted() <= hi if isinstance(value, Decimal) else abs(value).bit_length() <= bias + 1
+    )
+    if not in_range:
+        shown = f"{value:.6g}" if isinstance(value, Decimal) else f"an integer of {abs(value).bit_length()} bits"
+        raise ValueError(f"{shown} is not a normal number of {dtype}")
+    q = abs(Fraction(value))
     k = q.numerator.bit_length() - q.denominator.bit_length()
     if Fraction(2) ** k > q:
         k -= 1
     scaled = q / Fraction(2) ** k * 2**mant  # 2^mant <= scaled < 2^(mant+1)
     if scaled.denominator != 1:
         raise ValueError(f"{value} is not exactly representable in {dtype}")
-    biased = k + 2 ** (expo - 1) - 1
+    biased = k + bias
     if not 1 <= biased <= 2**expo - 2:
         raise ValueError(f"{value} is not a normal number of {dtype}")
     return sign | biased << mant | (scaled.numerator - 2**mant)
