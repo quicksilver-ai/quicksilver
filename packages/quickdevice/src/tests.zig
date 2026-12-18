@@ -3059,3 +3059,12 @@ test "fsopen (#368, #425, D01-D03): qs_device_load_file and loadOverlayFileIfExi
     t.join();
     try testing.expect(!wctx.rescued.load(.acquire));
 }
+
+test "fsopen (Linux sysfs): probe.readSysfsAttr reads /sys/class/net/lo/address despite PAGE_SIZE st_size" {
+    if (@import("builtin").os.tag != .linux) return;
+    const a = testing.allocator;
+    const raw = try qd.probe.readSysfsAttr(a, "/sys/class/net/lo/address");
+    defer a.free(raw);
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    try testing.expectEqualStrings("00:00:00:00:00:00", trimmed);
+}

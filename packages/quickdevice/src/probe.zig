@@ -936,6 +936,11 @@ pub fn preferCard(vendor: u16, index: u32, current: u16, current_index: u32) boo
     return current == 0 or (if (discrete != previous) discrete else index < current_index);
 }
 
+/// Reads a Linux sysfs attribute file through `fsopen`.
+pub fn readSysfsAttr(allocator: Allocator, path: []const u8) ![]u8 {
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 64 });
+}
+
 fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
     if (builtin.os.tag != .linux) return;
 
@@ -974,14 +979,14 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
 
                 const vpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/vendor", .{ename});
                 defer allocator.free(vpath);
-                const vtxt = fsopen.readAlloc(allocator, fsopen.CWD, vpath, .{ .source = .typed, .max_bytes = 64 }) catch continue;
+                const vtxt = readSysfsAttr(allocator, vpath) catch continue;
                 defer allocator.free(vtxt);
                 const vid = parseHexU16(vtxt) orelse continue;
 
                 const dpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/device", .{ename});
                 defer allocator.free(dpath);
                 var did: u16 = 0;
-                if (fsopen.readAlloc(allocator, fsopen.CWD, dpath, .{ .source = .typed, .max_bytes = 64 })) |dtxt| {
+                if (readSysfsAttr(allocator, dpath)) |dtxt| {
                     defer allocator.free(dtxt);
                     did = parseHexU16(dtxt) orelse 0;
                 } else |_| {}
@@ -996,7 +1001,7 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
 
                     const vrampath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/mem_info_vram_total", .{ename});
                     defer allocator.free(vrampath);
-                    if (fsopen.readAlloc(allocator, fsopen.CWD, vrampath, .{ .source = .typed, .max_bytes = 64 })) |vrtxt| {
+                    if (readSysfsAttr(allocator, vrampath)) |vrtxt| {
                         defer allocator.free(vrtxt);
                         const vr_clean = std.mem.trim(u8, vrtxt, " \t\r\n");
                         if (std.fmt.parseInt(u64, vr_clean, 10)) |vbytes| {
