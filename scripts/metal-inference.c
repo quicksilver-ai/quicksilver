@@ -172,6 +172,7 @@ static void runtime(mlx_device dev) {
     OK(mlx_reset_peak_memory());OK(mlx_clear_cache());
     OK(mlx_set_cache_limit(&size,1048576));OK(mlx_set_cache_limit(&size,size));
     OK(mlx_set_memory_limit(&size,1048576));OK(mlx_set_wired_limit(&size,0));
+    assert(mlx_set_wired_limit(&size,SIZE_MAX)!=0); // above the recommended working set: MLX refuses
     int calls=0;
     mlx_closure f=mlx_closure_new_func_payload(identity,&calls,NULL),compiled={0};
     OK(mlx_compile(&compiled,f,false));OK(mlx_closure_free(f));
@@ -179,7 +180,7 @@ static void runtime(mlx_device dev) {
     mlx_vector_array inputs=mlx_vector_array_new_value(x),outputs=mlx_vector_array_new();
     OK(mlx_closure_apply(&outputs,compiled,inputs));assert(calls==1 && mlx_vector_array_size(outputs)==1);
     OK(mlx_async_eval(outputs));OK(mlx_eval(outputs));OK(mlx_closure_free(compiled));
-    OK(mlx_detail_compile_clear_cache((mlx_compile_cache){0}));
+    assert(mlx_detail_compile_clear_cache((mlx_compile_cache){0})!=0); // mlx-c refuses the empty handle
     mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
     mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
     mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_check",in,out,
