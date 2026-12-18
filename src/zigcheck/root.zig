@@ -28,29 +28,9 @@ pub const Allow = struct {
     remover: []const u8,
 };
 
-/// Name matcher for `names_only_in_owners`:
-/// - `name`: bare identifier, dotted suffix (`"ops.deinit"`), or declaration pattern
-///   (`"parse*Yaml"`, `"validate*"`, where `*` is 1+ identifier chars starting with `[A-Z]`).
-/// - `arg`: when set, matches only a call whose callee matches `name` and passes `arg`.
-pub const Name = struct {
-    name: []const u8,
-    arg: ?[]const u8 = null,
-};
-
-/// Configuration for `catch_must_propagate`.
-pub const Propagate = struct {
-    /// Last names of callees whose errors must propagate (`null` = every catch/error-if in scope).
-    callees: ?[]const []const u8 = null,
-    /// Named error-mapper functions allowed in `return mapper(e, ...)`.
-    mappers: []const []const u8 = &.{},
-};
-
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
-    names_only_in_owners: []const Name,
-    catch_must_propagate: Propagate,
-    no_index_by_field: []const []const u8,
 };
 
 /// One owner-rule row in `table.zig`.
@@ -61,7 +41,7 @@ pub const Row = struct {
     scope: []const []const u8,
     owners: []const Site = &.{},
     allow: []const Allow = &.{},
-    /// `test` decls and `*_test.zig` / `*_tests.zig` files are skipped by default.
+    /// `test` decls and `*_test.zig` files are skipped by default.
     include_tests: bool = false,
     /// Advisory lint marker when the primary guarantee is a compile-time form.
     lint: bool = false,
