@@ -73,7 +73,9 @@ fn implBackendLoad(path_z: ?[*:0]const u8) AbiError!c_int {
     };
     const path_slice = std.mem.span(p);
     _ = qs.BackendRegistry.loadBackendPluginRecorded(path_slice) catch |err| {
-        Err.setFmtIfEmpty("qs_backend_load '{s}': {s}", .{ path_slice, @errorName(err) });
+        var diag_buf: [qs.BackendRegistry.MAX_DISCOVERY_DIAG_BYTES]u8 = undefined;
+        const diag = qs.BackendRegistry.formatLoadFailureDiag(&diag_buf, err, path_slice);
+        Err.setIfEmpty(diag);
         return error.Failed;
     };
     return 0;
