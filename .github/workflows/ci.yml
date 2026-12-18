@@ -118,6 +118,22 @@ jobs:
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         run: zig build gpu-test-build -Doptimize=ReleaseFast
 
+      # The only producer of QP_CAVEAT_TESTS (src/caveat_test_runner.zig): run the GPU caveat
+      # probes on this runner's Metal device and write their results with this run's same_ci_run
+      # provenance (GITHUB_RUN_ID, GITHUB_SHA, GITHUB_WORKFLOW_REF) and the device.
+      - name: GPU caveat probes (`zig build caveat-tests`)
+        run: |
+          mkdir -p "$RUNNER_TEMP/caveat-tests"
+          zig build caveat-tests -Doptimize=ReleaseFast -Dcaveat-out="$RUNNER_TEMP/caveat-tests/caveat-tests.json"
+
+      - name: Upload caveat-tests.json
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: caveat-tests
+          path: ${{ runner.temp }}/caveat-tests/caveat-tests.json
+          if-no-files-found: error
+
   fsopen-linux:
     name: fsopen Linux tests
     needs: route

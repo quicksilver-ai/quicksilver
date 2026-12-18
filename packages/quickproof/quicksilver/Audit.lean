@@ -222,14 +222,19 @@ private def parseTestStatus (item : Json) : Except String CaveatTestStatus := do
   | "unverified" => return .unverified reason
   | other => throw s!"unsupported caveat test status '{other}'"
 
-/-- Parse same-CI-run caveat test results (`QP_CAVEAT_TESTS`).
+/-- Parse same-CI-run caveat test results (`QP_CAVEAT_TESTS`, written by src/caveat_test_runner.zig),
+    and the `device` object the probes ran on, when the file has one (recorded, never gated on).
     Rejects any `attested_device_fragment` entry or caller-supplied `attestation_verified` flag;
     device fragments are accepted ONLY from `QP_VERIFIED_DEVICE_FRAGMENTS`. -/
-private def parseSameCiCaveatTestsJson (raw : String) : Except String (Array CaveatTestResult) := do
+private def parseSameCiCaveatTestsJson (raw : String) :
+    Except String (Array CaveatTestResult × Option Json) := do
   let json ← Json.parse raw
   let schema ← getStrField json "schema"
   unless schema == "quickproof/caveat-tests/v1" do
     throw s!"unsupported QP_CAVEAT_TESTS schema '{schema}' (expected 'quickproof/caveat-tests/v1')"
+  let device ← match getOptField json "device" with
+    | none => pure none
+    | some d => do let _ ← d.getObj?; pure (some d)
   let arr ← (← json.getObjVal? "tests").getArr?
   let mut out : Array CaveatTestResult := #[]
   for item in arr do
@@ -253,7 +258,7 @@ private def parseSameCiCaveatTestsJson (raw : String) : Except String (Array Cav
           throw "attested_device_fragment is forbidden in QP_CAVEAT_TESTS; use QP_VERIFIED_DEVICE_FRAGMENTS produced by the trusted attestation verification step"
         | other => throw s!"unsupported provenance kind '{other}' in QP_CAVEAT_TESTS"
     out := out.push { testId, status, provenance }
-  return out
+  return (out, device)
 
 /-- Parse verified device fragment test results (`QP_VERIFIED_DEVICE_FRAGMENTS`). The audit trusts
     this whole file: only the workflow step that verifies the attestations (`gh attestation verify`
@@ -353,7 +358,10 @@ private def firstDiffToJson (fd : FirstDiff) : Json :=
     ("mlx", firstDiffSideToJson fd.mlx)
   ]
 
-private def auditResultToJson (r : ObligationAuditResult) (keyJson : Option Json) : Json :=
+/-- One audit output row. `caveatDevice` is the device of QP_CAVEAT_TESTS, given for a proved row
+    that counted a test from that file: the evidence names the device its coverage came from. -/
+private def auditResultToJson (r : ObligationAuditResult) (keyJson : Option Json)
+    (caveatDevice : Option Json) : Json :=
   let (statusStr, reasonOpt) := match r.status with
     | .proved => ("proved", none)
     | .unverified reason => ("unverified", some reason)
@@ -376,6 +384,7 @@ private def auditResultToJson (r : ObligationAuditResult) (keyJson : Option Json
     ("caveats", Json.arr (r.caveats.map Json.str)),
     ("caveat_notes", Json.arr (r.caveatNotes.map Json.str)),
     ("caveat_tests_passed", Json.arr (r.caveatTestsPassed.map Json.str)),
+    ("caveat_device", caveatDevice.getD Json.null),
     ("status", Json.str statusStr),
     ("refutation_scope", optStrJson r.refutationScope),
     ("reason", optStrJson reasonOpt),
@@ -465,11 +474,15 @@ run_cmd do
     | .error e => throwError "QP_CAVEATS_REGISTRY parse error ({registryPath}): {e}"
 
   let mut caveatTests : Array CaveatTestResult := #[]
+  let mut ciDevice : Option Json := none
   if let some ctPath := (← IO.getEnv "QP_CAVEAT_TESTS").filter (!·.isEmpty) then
     let ctRaw ← IO.FS.readFile ctPath
     match parseSameCiCaveatTestsJson ctRaw with
-    | .ok v => caveatTests := caveatTests ++ v
+    | .ok (v, d) =>
+      caveatTests := caveatTests ++ v
+      ciDevice := d
     | .error e => throwError "QP_CAVEAT_TESTS parse error: {e}"
+  let ciTestIds := caveatTests.map (·.testId)
   if let some dfPath := (← IO.getEnv "QP_VERIFIED_DEVICE_FRAGMENTS").filter (!·.isEmpty) then
     let dfRaw ← IO.FS.readFile dfPath
     match parseVerifiedDeviceFragmentsJson dfRaw with
@@ -525,7 +538,8 @@ run_cmd do
           | .error e => throwError "AUDIT INTEGRITY ERROR ({r.id}): invalid key.mlx_ir_sha256: {e}"
         if r.mlxIrHash != some kmlxStr then
           throwError "AUDIT INTEGRITY ERROR ({r.id}): key.mlx_ir_sha256 '{kmlxStr}' disagrees with mlx_ir_hash"
-    jsonRows := jsonRows.push (auditResultToJson r keyJson)
+    let rowDevice := if r.status == .proved && r.caveatTestsPassed.any ciTestIds.contains then ciDevice else none
+    jsonRows := jsonRows.push (auditResultToJson r keyJson rowDevice)
     let cavSuffix := formatCaveatsSuffix r
     match r.status with
     | .proved =>
