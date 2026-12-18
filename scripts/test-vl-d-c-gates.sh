@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRECOMPILE="$ROOT/scripts/precompile_metallibs.sh"
 READ_DEPFILE="$ROOT/scripts/read_depfile.zig"
 RTX="$ROOT/scripts/test-rtx-3090.sh"
-export ZIG_BIN="${ZIG_BIN:-$(command -v zig)}"
+export ZIG="${ZIG:-$(command -v zig)}"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/vl-d-c-gates.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -18,6 +18,13 @@ fail() { echo "FAIL $1: $2" >&2; FAIL=$((FAIL + 1)); }
 mock_tools="$TMP/mock-tools"
 mkdir -p "$mock_tools"
 
+cat > "$mock_tools/esc_clang.sh" <<'EOF'
+#!/bin/sh
+printf '%s' "$1" | sed -e 's/ /\\ /g' -e 's/#/\\#/g' -e 's/\$/\$\$/g'
+EOF
+chmod 755 "$mock_tools/esc_clang.sh"
+export ESC_HELPER="$mock_tools/esc_clang.sh"
+
 cat > "$mock_tools/xcrun" <<'EOF'
 #!/bin/sh
 if [ "$1" = "-sdk" ] && [ "$2" = "macosx" ] && [ "$3" = "--find" ]; then
@@ -26,6 +33,10 @@ if [ "$1" = "-sdk" ] && [ "$2" = "macosx" ] && [ "$3" = "--find" ]; then
     metallib) printf '%s\n' "$MOCK_TOOLS/metallib" ;;
     *) exit 1 ;;
   esac
+  exit 0
+fi
+if [ "$1" = "-sdk" ] && [ "$2" = "macosx" ] && [ "$3" = "--show-sdk-path" ] && [ -n "${MOCK_SDK_PATH:-}" ]; then
+  printf '%s\n' "$MOCK_SDK_PATH"
   exit 0
 fi
 exit 1
@@ -75,14 +86,18 @@ if [ -n "$mf" ]; then
   case "$src" in
     *probe*) printf '%s: %s\n' "$out" "$src" > "$mf" ;;
     *)
-      esc_clang() {
-        printf '%s' "$1" | sed -e 's/ /\\ /g' -e 's/#/\\#/g' -e 's/\$/\$\$/g'
-      }
-      line="$(esc_clang "$out"): $(esc_clang "$src")"
-      if [ -n "${MOCK_EXTRA_DEP:-}" ]; then
-        line="$line $(esc_clang "$MOCK_EXTRA_DEP")"
+      if [ -n "${MOCK_RAW_DEPFILE:-}" ]; then
+        printf '%b' "$MOCK_RAW_DEPFILE" > "$mf"
+      else
+        line="$("$MOCK_TOOLS/esc_clang.sh" "$out"): $("$MOCK_TOOLS/esc_clang.sh" "$src")"
+        if [ -n "${MOCK_EXTRA_DEP:-}" ]; then
+          line="$line $("$MOCK_TOOLS/esc_clang.sh" "$MOCK_EXTRA_DEP")"
+        fi
+        if [ -n "${MOCK_EXTRA_DEP2:-}" ]; then
+          line="$line $("$MOCK_TOOLS/esc_clang.sh" "$MOCK_EXTRA_DEP2")"
+        fi
+        printf '%s\n' "$line" > "$mf"
       fi
-      printf '%s\n' "$line" > "$mf"
       ;;
   esac
 fi
@@ -602,17 +617,14 @@ esac
 [ -n "$out" ] || exit 1
 printf 'air\n' > "$out"
 if [ -n "$mf" ]; then
-  esc_clang() {
-    printf '%s' "$1" | sed -e 's/ /\\ /g' -e 's/#/\\#/g' -e 's/\$/\$\$/g'
-  }
   case "$src" in
-    *probe*) printf '%s: %s\n' "$(esc_clang "$out")" "$(esc_clang "$src")" > "$mf" ;;
+    *probe*) printf '%s: %s\n' "$("$ESC_HELPER" "$out")" "$("$ESC_HELPER" "$src")" > "$mf" ;;
     *)
       [ -n "${MOCK_SLEEP:-}" ] && sleep "$MOCK_SLEEP"
       if [ -n "${MOCK_HDR:-}" ]; then
-        printf '%s: %s %s\n' "$(esc_clang "$out")" "$(esc_clang "$src")" "$(esc_clang "$MOCK_HDR")" > "$mf"
+        printf '%s: %s %s\n' "$("$ESC_HELPER" "$out")" "$("$ESC_HELPER" "$src")" "$("$ESC_HELPER" "$MOCK_HDR")" > "$mf"
       else
-        printf '%s: %s\n' "$(esc_clang "$out")" "$(esc_clang "$src")" > "$mf"
+        printf '%s: %s\n' "$("$ESC_HELPER" "$out")" "$("$ESC_HELPER" "$src")" > "$mf"
       fi
       ;;
   esac
@@ -636,6 +648,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const cmd = b.addSystemCommand(&.{"bash"});
     cmd.setName("precompile-metallibs");
+    cmd.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     cmd.addFileArg(b.path("scripts/precompile_metallibs.sh"));
     _ = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
     cmd.addArg("--depfile");
@@ -647,7 +660,7 @@ pub fn build(b: *std.Build) void {
 }
 ZIG
   local rc1=0 rc2=0 rc3=0 n1=0 n2=0 n3=0
-  (cd "$proj" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" MOCK_LOG="$log" MOCK_HDR="$proj/$hdr_rel" \
+  (cd "$proj" && env -u ZIG -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" ESC_HELPER="$mock_tools/esc_clang.sh" MOCK_LOG="$log" MOCK_HDR="$proj/$hdr_rel" \
     zig build precompile-only --cache-dir "$cache_dir" >"$TMP/zdep-$label-1.out" 2>&1) || rc1=$?
   if [ "$expect_refusal" -eq 1 ]; then
     if [ "$rc1" -ne 0 ] && grep -Fq 'cannot round-trip through Zig DepTokenizer' "$TMP/zdep-$label-1.out"; then
@@ -660,10 +673,10 @@ ZIG
   fi
   [ -f "$log" ] && n1="$(wc -l < "$log" | tr -d ' ')"
   printf '// v2\n' > "$proj/$hdr_rel"
-  (cd "$proj" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" MOCK_LOG="$log" MOCK_HDR="$proj/$hdr_rel" \
+  (cd "$proj" && env -u ZIG -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" ESC_HELPER="$mock_tools/esc_clang.sh" MOCK_LOG="$log" MOCK_HDR="$proj/$hdr_rel" \
     zig build precompile-only --cache-dir "$cache_dir" >"$TMP/zdep-$label-2.out" 2>&1) || rc2=$?
   [ -f "$log" ] && n2="$(wc -l < "$log" | tr -d ' ')"
-  (cd "$proj" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" MOCK_LOG="$log" MOCK_HDR="$proj/$hdr_rel" \
+  (cd "$proj" && env -u ZIG -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" ESC_HELPER="$mock_tools/esc_clang.sh" MOCK_LOG="$log" MOCK_HDR="$proj/$hdr_rel" \
     zig build precompile-only --cache-dir "$cache_dir" >"$TMP/zdep-$label-3.out" 2>&1) || rc3=$?
   [ -f "$log" ] && n3="$(wc -l < "$log" | tr -d ' ')"
   if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$rc3" -eq 0 ] && [ "$n1" -eq 1 ] && [ "$n2" -eq 2 ] && [ "$n3" -eq 2 ]; then
@@ -905,6 +918,99 @@ if [ "$rc_a" -eq 0 ] && [ "$rc_b" -eq 0 ] && [ "$leftover_tmps" = "0" ] \
 else
   fail "C06ai concurrent runs into shared OUT_DIR use per-run atomic temps with no collision" \
        "rc=$rc_a/$rc_b tmps=$leftover_tmps errA=$(cat "$TMP/c06ai-a.err" 2>/dev/null) errB=$(cat "$TMP/c06ai-b.err" 2>/dev/null)"
+fi
+
+mkdir -p "$TMP/sdk" "$TMP/sdk2"
+printf '// sdk v1\n' > "$TMP/sdk/sys.h"
+printf '// sdk2 v1\n' > "$TMP/sdk2/local.h"
+out_bnd1="$TMP/c06aj1-a/out"
+out_bnd2="$TMP/c06aj1-b/out"
+out_bnd3="$TMP/c06aj1-c/out"
+rc_b1=0; rc_b2=0; rc_b3=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  MOCK_SDK_PATH="$TMP/sdk" MOCK_EXTRA_DEP="$TMP/sdk/sys.h" MOCK_EXTRA_DEP2="$TMP/sdk2/local.h" \
+  /bin/bash "$PRECOMPILE" "$out_bnd1" --depfile "$out_bnd1/deps.d" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06aj1-1.out" 2>"$TMP/c06aj1-1.err" || rc_b1=$?
+printf '// sdk v2\n' > "$TMP/sdk/sys.h"
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  MOCK_SDK_PATH="$TMP/sdk" MOCK_EXTRA_DEP="$TMP/sdk/sys.h" MOCK_EXTRA_DEP2="$TMP/sdk2/local.h" \
+  /bin/bash "$PRECOMPILE" "$out_bnd2" --depfile "$out_bnd2/deps.d" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06aj1-2.out" 2>"$TMP/c06aj1-2.err" || rc_b2=$?
+printf '// sdk2 v2\n' > "$TMP/sdk2/local.h"
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  MOCK_SDK_PATH="$TMP/sdk" MOCK_EXTRA_DEP="$TMP/sdk/sys.h" MOCK_EXTRA_DEP2="$TMP/sdk2/local.h" \
+  /bin/bash "$PRECOMPILE" "$out_bnd3" --depfile "$out_bnd3/deps.d" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06aj1-3.out" 2>"$TMP/c06aj1-3.err" || rc_b3=$?
+if [ "$rc_b1" -eq 0 ] && [ "$rc_b2" -eq 0 ] && [ "$rc_b3" -eq 0 ] \
+   && python3 - "$out_bnd1" "$out_bnd2" "$out_bnd3" <<'PY'
+import json, pathlib, sys
+d1, d2, d3 = [json.loads((pathlib.Path(p) / "precompiled_metallibs.receipt.json").read_text()) for p in sys.argv[1:4]]
+e1, e2, e3 = d1["evidence"][0], d2["evidence"][0], d3["evidence"][0]
+inc = [entry["path"] for entry in e1["includes"]]
+assert any(p.endswith("/sdk2/local.h") for p in inc), inc
+assert not any(p.endswith("/sdk/sys.h") for p in inc), inc
+dep_text = (pathlib.Path(sys.argv[1]) / "deps.d").read_text()
+assert "/sdk2/local.h" in dep_text and "/sdk/sys.h" not in dep_text, dep_text
+assert e1["content_sha256"] == e2["content_sha256"] and e1["key"] == e2["key"], (e1, e2)
+assert e1["content_sha256"] != e3["content_sha256"] and e1["key"] != e3["key"], (e1, e3)
+PY
+then
+  pass "C06aj1 exclude-root enforces / boundary (excludes sdk/, includes sdk2/ in includes, depfile, key)"
+else
+  fail "C06aj1 exclude-root enforces / boundary (excludes sdk/, includes sdk2/ in includes, depfile, key)" \
+       "rc=$rc_b1/$rc_b2/$rc_b3 err=$(cat "$TMP/c06aj1-1.err" 2>/dev/null)"
+fi
+
+check_malformed_depfile() {
+  local label="$1" raw="$2" needle="$3"
+  local m_out="$TMP/c06aj2-$label/out"
+  local m_dep="$TMP/c06aj2-$label/deps.d"
+  local rc_m=0
+  env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+    MOCK_RAW_DEPFILE="$raw" \
+    /bin/bash "$PRECOMPILE" "$m_out" --depfile "$m_dep" --shader "$TMP/src/good.metal:precise:metal3.2" \
+    >"$TMP/c06aj2-$label.out" 2>"$TMP/c06aj2-$label.err" || rc_m=$?
+  if [ "$rc_m" -ne 0 ] && grep -Fq "$needle" "$TMP/c06aj2-$label.err" \
+     && [ ! -e "$m_out/precompiled_metallibs.zig" ] && [ ! -e "$m_dep" ]; then
+    pass "C06aj2-$label malformed compiler depfile fails closed"
+  else
+    fail "C06aj2-$label malformed compiler depfile fails closed" \
+         "rc=$rc_m err=$(cat "$TMP/c06aj2-$label.err" 2>/dev/null)"
+  fi
+}
+check_malformed_depfile "no-colon" "out.air $TMP/src/good.metal\n" "malformed compiler depfile"
+check_malformed_depfile "multi-rule" "a.air: $TMP/src/good.metal\nb.air: $TMP/src/good.metal\n" "compiler depfile contains multiple rules"
+check_malformed_depfile "prereq-before-target" ": $TMP/src/good.metal\n" "malformed compiler depfile"
+check_malformed_depfile "missing-prereq" "out.air: $TMP/src/good.metal $TMP/no-such-hdr.h\n" "missing or unrepresentable prerequisite"
+
+out_nozig="$TMP/c06aj3/out"
+rc_nz=0
+env -u ZIG -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:$(dirname "$ZIG"):/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_nozig" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06aj3.out" 2>"$TMP/c06aj3.err" || rc_nz=$?
+if [ "$rc_nz" -ne 0 ] && grep -Fq 'ZIG' "$TMP/c06aj3.err" \
+   && [ ! -e "$out_nozig/precompiled_metallibs.zig" ]; then
+  pass "C06aj3 unset ZIG fails closed even when zig is on PATH"
+else
+  fail "C06aj3 unset ZIG fails closed even when zig is on PATH" \
+       "rc=$rc_nz err=$(cat "$TMP/c06aj3.err" 2>/dev/null)"
+fi
+
+stale_out="$TMP/c06aj4/out"
+stale_dep="$TMP/c06aj4/deps.d"
+rc_st1=0; rc_st2=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$stale_out" --depfile "$stale_dep" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06aj4-1.out" 2>"$TMP/c06aj4-1.err" || rc_st1=$?
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$stale_out" --depfile "$stale_dep" --shader "$TMP/src/broken.metal:precise:metal3.2" \
+  >"$TMP/c06aj4-2.out" 2>"$TMP/c06aj4-2.err" || rc_st2=$?
+if [ "$rc_st1" -eq 0 ] && [ "$rc_st2" -ne 0 ] \
+   && [ ! -e "$stale_out/precompiled_metallibs.zig" ] && [ ! -e "$stale_dep" ]; then
+  pass "C06aj4 failed run after good run removes stale zig table and depfile"
+else
+  fail "C06aj4 failed run after good run removes stale zig table and depfile" \
+       "rc=$rc_st1/$rc_st2 zig=$(test -e "$stale_out/precompiled_metallibs.zig" && echo exists || echo gone) dep=$(test -e "$stale_dep" && echo exists || echo gone)"
 fi
 
 c18_tools="$TMP/c18-tools"

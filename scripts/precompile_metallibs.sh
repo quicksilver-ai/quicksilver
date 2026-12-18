@@ -26,6 +26,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 READ_DEPFILE_SRC="${SCRIPT_DIR}/read_depfile.zig"
 
+SUCCEEDED=0
 TMP_DIR=""
 RUN_TEMPS=()
 cleanup_temps() {
@@ -38,11 +39,20 @@ cleanup_temps() {
     if [ -n "$TMP_DIR" ]; then
         rm -rf -- "$TMP_DIR"
     fi
+    if [ "${SUCCEEDED:-0}" -ne 1 ]; then
+        [ -n "${OUT_ZIG:-}" ] && rm -f -- "$OUT_ZIG"
+        [ -n "${DEPFILE:-}" ] && rm -f -- "$DEPFILE"
+    fi
 }
 trap cleanup_temps EXIT
 trap 'cleanup_temps; exit 143' TERM
 trap 'cleanup_temps; exit 130' INT
 trap 'cleanup_temps; exit 129' HUP
+
+if [ -z "${ZIG:-}" ] || [ ! -x "$ZIG" ]; then
+    echo "[quicksilver] ERROR: ZIG environment variable must point to an executable zig compiler (no PATH lookup)" >&2
+    exit 1
+fi
 
 LAST_TEMP=""
 make_atomic_temp() {
@@ -613,6 +623,7 @@ if [ "$TOOLCHAIN_STATE" = "absent" ]; then
         exit 1
     fi
     write_stub
+    SUCCEEDED=1
     exit 0
 fi
 
@@ -625,13 +636,12 @@ if ! "$METAL_BIN" $METAL32_STD -MMD -MF "${TMP_DIR}/probe32.d" -c "${TMP_DIR}/pr
     exit 1
 fi
 
-ZIG_BIN="${ZIG_BIN:-$(command -v zig 2>/dev/null || true)}"
-if [ -z "$ZIG_BIN" ] || [ ! -f "$READ_DEPFILE_SRC" ]; then
-    echo "[quicksilver] ERROR: zig and scripts/read_depfile.zig are required to read compiler -MMD depfiles via std.Build.Cache.DepTokenizer" >&2
+if [ ! -f "$READ_DEPFILE_SRC" ]; then
+    echo "[quicksilver] ERROR: scripts/read_depfile.zig is required to read compiler -MMD depfiles via std.Build.Cache.DepTokenizer" >&2
     exit 1
 fi
 READ_DEPFILE_BIN="${TMP_DIR}/read_depfile"
-if ! "$ZIG_BIN" build-exe "$READ_DEPFILE_SRC" --cache-dir "${TMP_DIR}/zig-cache" -femit-bin="$READ_DEPFILE_BIN" >"${TMP_DIR}/read_depfile.log" 2>&1; then
+if ! "$ZIG" build-exe "$READ_DEPFILE_SRC" --cache-dir "${TMP_DIR}/zig-cache" -femit-bin="$READ_DEPFILE_BIN" >"${TMP_DIR}/read_depfile.log" 2>&1; then
     echo "[quicksilver] ERROR: failed to build scripts/read_depfile.zig:" >&2
     cat "${TMP_DIR}/read_depfile.log" >&2 || true
     exit 1
@@ -858,3 +868,4 @@ EOF
 write_depfile
 mv -f -- "$zig_tmp" "$OUT_ZIG"
 write_receipt
+SUCCEEDED=1

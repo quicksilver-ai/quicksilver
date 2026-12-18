@@ -38,6 +38,7 @@ pub fn attachPrecompiledMetallibs(
     if (precompile_metal and target.result.os.tag == .macos) {
         const cmd = b.addSystemCommand(&.{"bash"});
         cmd.setName("precompile-metallibs");
+        cmd.setEnvironmentVariable("ZIG", b.graph.zig_exe);
         cmd.addFileArg(qs_root.path(b, "scripts/precompile_metallibs.sh"));
         const out_dir = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
         for (precompiled_metal_shaders) |shader| {
