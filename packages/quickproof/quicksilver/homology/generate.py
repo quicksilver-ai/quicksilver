@@ -12,6 +12,12 @@ between both ASTs. It computes source spans and SHA-256 digests and emits fresh
 output with `status = unverified` waiting for automated generated obligations
 (#298) and the verdict ledger (#238).
 
+Binding expressions: this generator owns the binding grammar. Next to every
+referenced binding file it keeps a committed parse-tree export
+(`<name>.parsed.json`, schema `quicksilver/homology-binding-parsed/v1`, node set
+documented at binding_tree_to_json). A run fails when a committed export is
+stale; `--binding-exports-only --write-binding-exports` regenerates them.
+
 Scope limit on inline MSL discovery:
   Production inline MSL discovery currently scans ONLY `const SPLITK_ACCUM_SOURCE`
   in `src/mlx_nax_gemm.zig` (all other inline MSL literals in the repo live in
@@ -65,13 +71,24 @@ BUILTIN_ROLE_ATTRS: dict[str, set[str]] = {
     "simdgroup_index_in_threadgroup": {"MetalSIMDGroupIndexGroupAttr"},
 }
 ALL_BUILTIN_ATTRS: set[str] = set().union(*BUILTIN_ROLE_ATTRS.values())
-ENV_CONST_REQUIRED_VALUES: dict[str, int] = {
-    "mlx_max_total_threads_per_threadgroup": 1024,
-    "threadgroup_dim_y": 1,
-    "threadgroup_dim_z": 1,
-}
-ALLOWED_ENV_CONSTS: set[str] = set(ENV_CONST_REQUIRED_VALUES.keys())
 VALID_THREADGROUP_DIMS: set[str] = {"1D", "2D", "3D"}
+
+# Closed (required, optional) key sets shared by the AST validator and the export.
+BINDING_FILE_KEYS = ({"schema", "family", "bindings"}, {"notes"})
+BINDING_ENTRY_KEYS = (
+    {"qs_kernel", "mlx_kernel", "mlx_host_name", "domain", "launch_grid", "builtins", "variants"},
+    set(),
+)
+LAUNCH_GRID_KEYS = ({"threadgroup_dims", "lsize_expr", "tgid_bound"}, set())
+BUILTIN_KEYS = ({"role", "qs_param", "mlx_param"}, {"reason"})
+VARIANT_KEYS = ({"buffers", "scalars", "preconditions"}, set())
+QS_BUFFER_KEYS = ({"qs_param"}, {"row_slice"})
+CONST_BUFFER_BINDING_KEYS = ({"const_buffer"}, {"qs_unused_param"})
+CONST_BUFFER_KEYS = ({"dtype", "len", "value"}, set())
+SCALAR_KEYS = ({"expr"}, set())
+
+BINDING_EXPORT_SCHEMA = "quicksilver/homology-binding-parsed/v1"
+BINDING_EXPORT_SUFFIX = ".parsed.json"
 
 # Production inline MSL discovery scope limit: only SPLITK_ACCUM_SOURCE in
 # src/mlx_nax_gemm.zig is scanned; new production inline MSL kernels elsewhere
@@ -996,13 +1013,11 @@ def _tokenize_binding_expr(text: str) -> list[tuple[str, str]]:
 
 
 class _BindingExprParser:
-    def __init__(self, tokens: list[tuple[str, str]], *, allow_env: bool = False) -> None:
+    def __init__(self, tokens: list[tuple[str, str]]) -> None:
         self.tokens = tokens
         self.pos = 0
-        self.allow_env = allow_env
         self.refs: set[str] = set()
         self.disjoint_groups: list[list[str]] = []
-        self.eq_consts: set[tuple[str, int]] = set()
 
     def peek(self) -> tuple[str, str] | None:
         return self.tokens[self.pos] if self.pos < len(self.tokens) else None
@@ -1024,11 +1039,6 @@ class _BindingExprParser:
         node, refs = self._add_expr()
         if self.peek() is not None:
             raise ValueError(f"unexpected trailing token {self.peek()[1]!r}")
-        env_in_arith = sorted(refs & ALLOWED_ENV_CONSTS)
-        if env_in_arith:
-            raise ValueError(
-                f"environment constant(s) {env_in_arith} may not be used in arithmetic expressions"
-            )
         self.refs.update(refs)
         return node
 
@@ -1039,12 +1049,13 @@ class _BindingExprParser:
         return node
 
     def _bool_expr(self) -> tuple:
-        node = self._bool_atom()
+        operands = [self._bool_atom()]
         while self.peek() == ("op", "&&"):
             self.consume("&&")
-            rhs = self._bool_atom()
-            node = ("and", node, rhs)
-        return node
+            operands.append(self._bool_atom())
+        if len(operands) == 1:
+            return operands[0]
+        return ("and", tuple(operands))
 
     def _bool_atom(self) -> tuple:
         tok = self.peek()
@@ -1054,7 +1065,6 @@ class _BindingExprParser:
             saved = self.pos
             saved_refs = set(self.refs)
             saved_disj = list(self.disjoint_groups)
-            saved_eq = set(self.eq_consts)
             try:
                 self.consume("(")
                 node = self._bool_expr()
@@ -1064,7 +1074,6 @@ class _BindingExprParser:
                 self.pos = saved
                 self.refs = saved_refs
                 self.disjoint_groups = saved_disj
-                self.eq_consts = saved_eq
         if tok == ("ident", "disjoint") and (
             self.pos + 1 < len(self.tokens) and self.tokens[self.pos + 1] == ("op", "(")
         ):
@@ -1098,35 +1107,6 @@ class _BindingExprParser:
         comp_refs = lhs_refs | rhs_refs
         if not comp_refs:
             raise ValueError("constant-only comparison is forbidden (vacuous hypothesis)")
-        env_refs = comp_refs & ALLOWED_ENV_CONSTS
-        if env_refs:
-            if not self.allow_env:
-                raise ValueError(
-                    f"environment constant(s) {sorted(env_refs)} only allowed in preconditions"
-                )
-            if op != "==":
-                raise ValueError(
-                    f"environment constant(s) {sorted(env_refs)} must use '==' with their required constant value"
-                )
-            if lhs[0] == "ident" and str(lhs[1]) in ENV_CONST_REQUIRED_VALUES and rhs[0] == "num":
-                ec_name, ec_val = str(lhs[1]), int(rhs[1])
-            elif rhs[0] == "ident" and str(rhs[1]) in ENV_CONST_REQUIRED_VALUES and lhs[0] == "num":
-                ec_name, ec_val = str(rhs[1]), int(lhs[1])
-            else:
-                raise ValueError(
-                    f"environment constant(s) {sorted(env_refs)} must appear directly as '<env_const> == <value>'"
-                )
-            req_val = ENV_CONST_REQUIRED_VALUES[ec_name]
-            if ec_val != req_val:
-                raise ValueError(
-                    f"environment constant {ec_name!r} must equal {req_val} (got {ec_val})"
-                )
-            self.eq_consts.add((ec_name, ec_val))
-        elif op == "==":
-            if lhs[0] == "ident" and rhs[0] == "num":
-                self.eq_consts.add((str(lhs[1]), int(rhs[1])))
-            elif rhs[0] == "ident" and lhs[0] == "num":
-                self.eq_consts.add((str(rhs[1]), int(lhs[1])))
         self.refs.update(comp_refs)
         return ("cmp", op, lhs, rhs)
 
@@ -1190,18 +1170,56 @@ class _BindingExprParser:
         raise ValueError(f"unexpected token {tok[1]!r} in arithmetic expression")
 
 
-def parse_binding_arith_expr(text: str) -> set[str]:
-    parser = _BindingExprParser(_tokenize_binding_expr(text), allow_env=False)
-    parser.parse_arith()
-    return parser.refs
+def parse_binding_arith_expr(text: str) -> tuple[tuple, set[str]]:
+    """Parse an arithmetic binding expression into (parse tree, referenced names)."""
+    parser = _BindingExprParser(_tokenize_binding_expr(text))
+    node = parser.parse_arith()
+    return node, parser.refs
 
 
-def parse_binding_bool_expr(
-    text: str, *, allow_env: bool = False
-) -> tuple[set[str], list[list[str]], set[tuple[str, int]]]:
-    parser = _BindingExprParser(_tokenize_binding_expr(text), allow_env=allow_env)
-    parser.parse_bool()
-    return parser.refs, parser.disjoint_groups, parser.eq_consts
+def parse_binding_bool_expr(text: str) -> tuple[tuple, set[str], list[list[str]]]:
+    """Parse a boolean binding expression into (parse tree, referenced names, disjoint groups)."""
+    parser = _BindingExprParser(_tokenize_binding_expr(text))
+    node = parser.parse_bool()
+    return node, parser.refs, parser.disjoint_groups
+
+
+def binding_tree_to_json(node: tuple) -> dict:
+    """Serialise a parser tree to the closed node set of BINDING_EXPORT_SCHEMA.
+
+    generate.py owns the binding expression grammar; consumers evaluate these
+    trees and never parse binding expression text. The node set is closed:
+
+      {"num": n}                      integer literal (unary minus on a literal folds in)
+      {"ident": [name, ...]}          QS param path: ["tgid"], or ["p", "H"] for `p.H`
+      {"neg": x}                      unary minus on a non-literal
+      {"binop": op, "l": x, "r": y}   op in + - * / %
+      {"call": f, "args": [x, ...]}   f in min/2, max/2, ceil/1
+      {"cmp": op, "l": x, "r": y}     op in == != < <= > >=
+      {"and": [b, b, ...]}            n-ary conjunction (2+ operands)
+      {"disjoint": [buffer, ...]}     QS device buffer names, pairwise disjoint
+
+    The grammar has no `||` and no `!`, so there are no "or" / "not" nodes. Any
+    other tree shape raises RuntimeError.
+    """
+    tag = node[0] if isinstance(node, tuple) and node else None
+    if tag == "num" and len(node) == 2 and type(node[1]) is int:
+        return {"num": node[1]}
+    if tag == "ident" and len(node) == 2 and isinstance(node[1], str):
+        return {"ident": node[1].split(".")}
+    if tag == "unary" and len(node) == 3 and node[1] == "-":
+        return {"neg": binding_tree_to_json(node[2])}
+    if tag == "binop" and len(node) == 4 and node[1] in ("+", "-", "*", "/", "%"):
+        return {"binop": node[1], "l": binding_tree_to_json(node[2]), "r": binding_tree_to_json(node[3])}
+    if tag == "call" and len(node) == 3 and node[1] in ("min", "max", "ceil"):
+        return {"call": node[1], "args": [binding_tree_to_json(a) for a in node[2]]}
+    if tag == "cmp" and len(node) == 4 and node[1] in ("==", "!=", "<", "<=", ">", ">="):
+        return {"cmp": node[1], "l": binding_tree_to_json(node[2]), "r": binding_tree_to_json(node[3])}
+    if tag == "and" and len(node) == 2 and len(node[1]) >= 2:
+        return {"and": [binding_tree_to_json(a) for a in node[1]]}
+    if tag == "disjoint" and len(node) == 2 and all(isinstance(a, str) for a in node[1]):
+        return {"disjoint": list(node[1])}
+    raise RuntimeError(f"binding parse tree node has no export form: {node!r}")
 
 
 def _strip_struct_type_name(qual: str) -> str:
@@ -1230,6 +1248,36 @@ def _check_closed_keys(
     return not missing and not extra
 
 
+def binding_path(qs_dir: pathlib.Path, binding_ref: str) -> pathlib.Path:
+    """Resolve a package-relative binding file reference; raise ValueError if it escapes."""
+    parts = pathlib.PurePosixPath(binding_ref).parts
+    if (
+        binding_ref.startswith("/")
+        or ".." in parts
+        or not binding_ref.endswith(".json")
+        or binding_ref.endswith(BINDING_EXPORT_SUFFIX)
+    ):
+        raise ValueError(f"Invalid binding path {binding_ref!r}")
+    bpath = (qs_dir / binding_ref).resolve()
+    try:
+        bpath.relative_to(qs_dir.resolve())
+    except ValueError:
+        raise ValueError(f"Binding path escapes package root: {binding_ref!r}") from None
+    return bpath
+
+
+def load_binding_file(qs_dir: pathlib.Path, binding_ref: str) -> tuple[object, bytes]:
+    """Return (parsed JSON document, raw bytes) of a binding file; raise ValueError on failure."""
+    bpath = binding_path(qs_dir, binding_ref)
+    if not bpath.is_file():
+        raise ValueError(f"Missing binding file {binding_ref!r}")
+    raw_bytes = bpath.read_bytes()
+    try:
+        return json.loads(raw_bytes.decode("utf-8")), raw_bytes
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in binding file {binding_ref!r}: {exc}") from None
+
+
 def validate_binding(
     binding_ref: str,
     qs_dir: pathlib.Path,
@@ -1251,29 +1299,15 @@ def validate_binding(
     mlx_kernel = row["mlx_kernel"]
     template_inst = row["template_instantiation"]
 
-    if binding_ref.startswith("/") or ".." in pathlib.PurePosixPath(binding_ref).parts:
-        return None, [f"Invalid binding path {binding_ref!r} for {qs_kernel}"]
-
     if binding_ref not in binding_cache:
-        bpath = (qs_dir / binding_ref).resolve()
-        qs_root = qs_dir.resolve()
         try:
-            bpath.relative_to(qs_root)
-        except ValueError:
-            return None, [f"Binding path escapes package root: {binding_ref!r} ({qs_kernel})"]
-        if not bpath.is_file():
-            return None, [f"Missing binding file {binding_ref!r} for {qs_kernel}"]
-        raw_bytes = bpath.read_bytes()
-        try:
-            doc = json.loads(raw_bytes.decode("utf-8"))
-        except Exception as exc:
-            return None, [f"Invalid JSON in binding file {binding_ref!r}: {exc}"]
+            doc, raw_bytes = load_binding_file(qs_dir, binding_ref)
+        except ValueError as exc:
+            return None, [f"{exc} ({qs_kernel})"]
         binding_cache[binding_ref] = (doc, sha256_bytes([raw_bytes]))
 
     doc, b_sha = binding_cache[binding_ref]
-    _check_closed_keys(
-        doc, {"schema", "family", "bindings"}, {"notes"}, f"Binding file {binding_ref!r}", errs
-    )
+    _check_closed_keys(doc, *BINDING_FILE_KEYS, f"Binding file {binding_ref!r}", errs)
     if isinstance(doc, dict):
         if doc.get("schema") != BINDING_SCHEMA:
             errs.append(
@@ -1291,13 +1325,7 @@ def validate_binding(
         return None, errs + [f"Binding file {binding_ref!r} has no entry for {qs_kernel!r}"]
 
     entry = bindings_map[qs_kernel]
-    if not _check_closed_keys(
-        entry,
-        {"qs_kernel", "mlx_kernel", "mlx_host_name", "domain", "launch_grid", "builtins", "variants"},
-        set(),
-        f"Binding {qs_kernel}",
-        errs,
-    ):
+    if not _check_closed_keys(entry, *BINDING_ENTRY_KEYS, f"Binding {qs_kernel}", errs):
         if not isinstance(entry, dict):
             return None, errs
 
@@ -1368,12 +1396,9 @@ def validate_binding(
         ref: str,
         ctx: str,
         *,
-        allow_env: bool = False,
         allow_buffers: bool = False,
         allow_builtins: bool = True,
     ) -> None:
-        if allow_env and ref in ALLOWED_ENV_CONSTS:
-            return
         if "." in ref:
             pname, fname = ref.split(".", 1)
             if pname not in qs_params:
@@ -1416,7 +1441,7 @@ def validate_binding(
 
     domain = entry.get("domain")
     try:
-        dom_refs, _, _ = parse_binding_bool_expr(domain)
+        _, dom_refs, _ = parse_binding_bool_expr(domain)
         entry_refs.update(dom_refs)
         for ref in sorted(dom_refs):
             check_qs_ref(ref, "domain")
@@ -1425,13 +1450,7 @@ def validate_binding(
 
     launch_grid = entry.get("launch_grid")
     tg_dims = ""
-    if _check_closed_keys(
-        launch_grid,
-        {"threadgroup_dims", "lsize_expr", "tgid_bound"},
-        set(),
-        f"Binding {qs_kernel}.launch_grid",
-        errs,
-    ):
+    if _check_closed_keys(launch_grid, *LAUNCH_GRID_KEYS, f"Binding {qs_kernel}.launch_grid", errs):
         tg_dims = launch_grid.get("threadgroup_dims", "")
         if tg_dims not in VALID_THREADGROUP_DIMS:
             errs.append(
@@ -1439,7 +1458,7 @@ def validate_binding(
                 f"must be one of {sorted(VALID_THREADGROUP_DIMS)}"
             )
         try:
-            ls_refs = parse_binding_arith_expr(launch_grid["lsize_expr"])
+            _, ls_refs = parse_binding_arith_expr(launch_grid["lsize_expr"])
             entry_refs.update(ls_refs)
             for ref in sorted(ls_refs):
                 check_qs_ref(ref, "launch_grid.lsize_expr")
@@ -1449,7 +1468,7 @@ def validate_binding(
                 f"{launch_grid['lsize_expr']!r}: {exc}"
             )
         try:
-            tg_refs, _, _ = parse_binding_bool_expr(launch_grid["tgid_bound"])
+            _, tg_refs, _ = parse_binding_bool_expr(launch_grid["tgid_bound"])
             entry_refs.update(tg_refs)
             for ref in sorted(tg_refs):
                 check_qs_ref(ref, "launch_grid.tgid_bound")
@@ -1469,7 +1488,7 @@ def validate_binding(
         bound_mlx_builtins: set[str] = set()
         for idx, bi in enumerate(builtins):
             bctx = f"Binding {qs_kernel}.builtins[{idx}]"
-            if not _check_closed_keys(bi, {"role", "qs_param", "mlx_param"}, {"reason"}, bctx, errs):
+            if not _check_closed_keys(bi, *BUILTIN_KEYS, bctx, errs):
                 continue
             role = bi["role"]
             qp = bi["qs_param"]
@@ -1567,7 +1586,7 @@ def validate_binding(
     else:
         for vname, vspec in sorted(variants.items()):
             vctx = f"Binding {qs_kernel}[{vname}]"
-            if not _check_closed_keys(vspec, {"buffers", "scalars", "preconditions"}, set(), vctx, errs):
+            if not _check_closed_keys(vspec, *VARIANT_KEYS, vctx, errs):
                 continue
 
             variant_refs: set[str] = set(entry_refs)
@@ -1596,7 +1615,7 @@ def validate_binding(
                         errs.append(f"{bctx}: cannot specify both qs_param and const_buffer")
                         continue
                     if has_qp:
-                        if not _check_closed_keys(bspec, {"qs_param"}, {"row_slice"}, bctx, errs):
+                        if not _check_closed_keys(bspec, *QS_BUFFER_KEYS, bctx, errs):
                             continue
                         qp = bspec["qs_param"]
                         if not isinstance(qp, str) or qp not in qs_dev_bufs:
@@ -1626,7 +1645,7 @@ def validate_binding(
                                     )
                         if "row_slice" in bspec:
                             try:
-                                rs_refs = parse_binding_arith_expr(bspec["row_slice"])
+                                _, rs_refs = parse_binding_arith_expr(bspec["row_slice"])
                                 variant_refs.update(rs_refs)
                                 for ref in sorted(rs_refs):
                                     check_qs_ref(ref, f"{vname}.buffers.{mbuf}.row_slice")
@@ -1636,12 +1655,10 @@ def validate_binding(
                                     f"{bspec['row_slice']!r}: {exc}"
                                 )
                     elif has_cb:
-                        if not _check_closed_keys(
-                            bspec, {"const_buffer"}, {"qs_unused_param"}, bctx, errs
-                        ):
+                        if not _check_closed_keys(bspec, *CONST_BUFFER_BINDING_KEYS, bctx, errs):
                             continue
                         cb = bspec["const_buffer"]
-                        if _check_closed_keys(cb, {"dtype", "len", "value"}, set(), f"{bctx}.const_buffer", errs):
+                        if _check_closed_keys(cb, *CONST_BUFFER_KEYS, f"{bctx}.const_buffer", errs):
                             cb_dtype = cb["dtype"]
                             cb_len = cb["len"]
                             cb_val = cb["value"]
@@ -1700,10 +1717,10 @@ def validate_binding(
                     errs.append(f"{vctx}: unknown MLX scalar param(s): {extra_scalars}")
                 for msc, sspec in sorted(scalars.items()):
                     sctx = f"{vctx}.scalars.{msc}"
-                    if not _check_closed_keys(sspec, {"expr"}, set(), sctx, errs):
+                    if not _check_closed_keys(sspec, *SCALAR_KEYS, sctx, errs):
                         continue
                     try:
-                        sc_refs = parse_binding_arith_expr(sspec["expr"])
+                        _, sc_refs = parse_binding_arith_expr(sspec["expr"])
                         variant_refs.update(sc_refs)
                         for ref in sorted(sc_refs):
                             check_qs_ref(
@@ -1714,7 +1731,6 @@ def validate_binding(
 
             preconditions = vspec["preconditions"]
             all_disjoint_groups: list[list[str]] = []
-            all_eq_consts: set[tuple[str, int]] = set()
             if not isinstance(preconditions, list) or not preconditions:
                 errs.append(f"{vctx}: preconditions must be a non-empty list of expressions")
             else:
@@ -1724,15 +1740,13 @@ def validate_binding(
                         errs.append(f"{pctx}: must be a string expression")
                         continue
                     try:
-                        p_refs, p_disj, p_eqs = parse_binding_bool_expr(pre, allow_env=True)
+                        _, p_refs, p_disj = parse_binding_bool_expr(pre)
                         variant_refs.update(p_refs)
                         all_disjoint_groups.extend(p_disj)
-                        all_eq_consts.update(p_eqs)
                         for ref in sorted(p_refs):
                             check_qs_ref(
                                 ref,
                                 f"{vname}.preconditions[{pidx}]",
-                                allow_env=True,
                                 allow_buffers=False,
                             )
                         for grp in p_disj:
@@ -1744,17 +1758,6 @@ def validate_binding(
                                     )
                     except ValueError as exc:
                         errs.append(f"{pctx}: invalid expression {pre!r}: {exc}")
-
-            if requires_1d_threadgroup:
-                if (
-                    ("threadgroup_dim_y", 1) not in all_eq_consts
-                    or ("threadgroup_dim_z", 1) not in all_eq_consts
-                ):
-                    errs.append(
-                        f"{vctx}: pairing thread_index_in_threadgroup with "
-                        f"thread_position_in_threadgroup requires precondition "
-                        f"threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
-                    )
 
             if len(used_qs_bufs) >= 2:
                 if not any(used_qs_bufs.issubset(set(g)) for g in all_disjoint_groups):
@@ -1778,6 +1781,254 @@ def validate_binding(
                     errs.append(f"{vctx}: unbound QS constant param {cp!r}")
 
     return (None if errs else b_sha), errs
+
+
+def build_binding_export(binding_ref: str, doc: object, raw_bytes: bytes) -> dict:
+    """Parse every expression of a binding file into its export document.
+
+    Fails closed (RuntimeError) on any shape error or any expression the binding
+    grammar cannot parse; raw expression text is never emitted.
+    """
+    errs: list[str] = []
+
+    def tree(text: object, ctx: str, parse) -> dict | None:
+        try:
+            return binding_tree_to_json(parse(text)[0])
+        except ValueError as exc:
+            errs.append(f"{ctx}: invalid expression {text!r}: {exc}")
+            return None
+
+    def arith(text: object, ctx: str) -> dict | None:
+        return tree(text, ctx, parse_binding_arith_expr)
+
+    def boolean(text: object, ctx: str) -> dict | None:
+        return tree(text, ctx, parse_binding_bool_expr)
+
+    def name(value: object, ctx: str, *, nullable: bool = False) -> str | None:
+        if value is None and nullable:
+            return None
+        if not isinstance(value, str) or not value:
+            errs.append(f"{ctx}: must be a non-empty string")
+        return value
+
+    fctx = f"Binding file {binding_ref!r}"
+    if not _check_closed_keys(doc, *BINDING_FILE_KEYS, fctx, errs):
+        raise RuntimeError("Binding export failed:\n  - " + "\n  - ".join(errs))
+    if doc["schema"] != BINDING_SCHEMA:
+        errs.append(f"{fctx}: schema {doc['schema']!r} != {BINDING_SCHEMA!r}")
+    name(doc["family"], f"{fctx}.family")
+    bindings_map = doc["bindings"]
+    if not isinstance(bindings_map, dict) or not bindings_map:
+        errs.append(f"{fctx}: bindings must be a non-empty object")
+        bindings_map = {}
+
+    out_bindings: dict[str, dict] = {}
+    for bname, entry in sorted(bindings_map.items()):
+        ectx = f"Binding {bname}"
+        if not _check_closed_keys(entry, *BINDING_ENTRY_KEYS, ectx, errs):
+            continue
+        out_entry: dict[str, object] = {
+            key: name(entry[key], f"{ectx}.{key}")
+            for key in ("qs_kernel", "mlx_kernel", "mlx_host_name")
+        }
+        out_entry["domain"] = boolean(entry["domain"], f"{ectx}.domain")
+
+        lg = entry["launch_grid"]
+        if _check_closed_keys(lg, *LAUNCH_GRID_KEYS, f"{ectx}.launch_grid", errs):
+            if lg["threadgroup_dims"] not in VALID_THREADGROUP_DIMS:
+                errs.append(f"{ectx}.launch_grid.threadgroup_dims: {lg['threadgroup_dims']!r}")
+            out_entry["launch_grid"] = {
+                "threadgroup_dims": lg["threadgroup_dims"],
+                "lsize_expr": arith(lg["lsize_expr"], f"{ectx}.launch_grid.lsize_expr"),
+                "tgid_bound": boolean(lg["tgid_bound"], f"{ectx}.launch_grid.tgid_bound"),
+            }
+
+        builtins = entry["builtins"]
+        out_builtins: list[dict] = []
+        if not isinstance(builtins, list) or not builtins:
+            errs.append(f"{ectx}.builtins: must be a non-empty list")
+        else:
+            for idx, bi in enumerate(builtins):
+                bctx = f"{ectx}.builtins[{idx}]"
+                if not _check_closed_keys(bi, *BUILTIN_KEYS, bctx, errs):
+                    continue
+                if not isinstance(bi["role"], str) or bi["role"] not in BUILTIN_ROLE_ATTRS:
+                    errs.append(f"{bctx}: unknown builtin role {bi['role']!r}")
+                out_builtins.append(
+                    {
+                        "role": bi["role"],
+                        "qs_param": name(bi["qs_param"], f"{bctx}.qs_param", nullable=True),
+                        "mlx_param": name(bi["mlx_param"], f"{bctx}.mlx_param", nullable=True),
+                    }
+                )
+        out_entry["builtins"] = out_builtins
+
+        variants = entry["variants"]
+        out_variants: dict[str, dict] = {}
+        if not isinstance(variants, dict) or not variants:
+            errs.append(f"{ectx}.variants: must be a non-empty object")
+            variants = {}
+        for vname, vspec in sorted(variants.items()):
+            vctx = f"{ectx}[{vname}]"
+            if not _check_closed_keys(vspec, *VARIANT_KEYS, vctx, errs):
+                continue
+            out_buffers: dict[str, dict] = {}
+            buffers = vspec["buffers"]
+            if not isinstance(buffers, dict) or not buffers:
+                errs.append(f"{vctx}.buffers: must be a non-empty object")
+                buffers = {}
+            for mbuf, bspec in sorted(buffers.items()):
+                bctx = f"{vctx}.buffers.{mbuf}"
+                if isinstance(bspec, dict) and "qs_param" in bspec:
+                    if not _check_closed_keys(bspec, *QS_BUFFER_KEYS, bctx, errs):
+                        continue
+                    out_buf: dict[str, object] = {"qs_param": name(bspec["qs_param"], f"{bctx}.qs_param")}
+                    if "row_slice" in bspec:
+                        out_buf["row_slice"] = arith(bspec["row_slice"], f"{bctx}.row_slice")
+                elif isinstance(bspec, dict) and "const_buffer" in bspec:
+                    if not _check_closed_keys(bspec, *CONST_BUFFER_BINDING_KEYS, bctx, errs):
+                        continue
+                    cb = bspec["const_buffer"]
+                    if not _check_closed_keys(cb, *CONST_BUFFER_KEYS, f"{bctx}.const_buffer", errs):
+                        continue
+                    dtype, length, value = cb["dtype"], cb["len"], cb["value"]
+                    if not isinstance(dtype, str) or not dtype.strip():
+                        errs.append(f"{bctx}.const_buffer.dtype: must be a non-empty string")
+                        dtype = ""
+                    if type(length) is not int or length < 1:
+                        errs.append(f"{bctx}.const_buffer.len: must be an integer >= 1")
+                    if type(value) not in (int, float) or not math.isfinite(value):
+                        errs.append(f"{bctx}.const_buffer.value: must be a finite number")
+                    out_buf = {
+                        "const_buffer": {
+                            "dtype": canon_element_type(dtype),
+                            "len": length,
+                            "value": value,
+                        }
+                    }
+                    if "qs_unused_param" in bspec:
+                        out_buf["qs_unused_param"] = name(
+                            bspec["qs_unused_param"], f"{bctx}.qs_unused_param"
+                        )
+                else:
+                    errs.append(f"{bctx}: must specify qs_param or const_buffer")
+                    continue
+                out_buffers[mbuf] = out_buf
+
+            scalars = vspec["scalars"]
+            out_scalars: dict[str, dict | None] = {}
+            if not isinstance(scalars, dict):
+                errs.append(f"{vctx}.scalars: must be an object")
+                scalars = {}
+            for msc, sspec in sorted(scalars.items()):
+                sctx = f"{vctx}.scalars.{msc}"
+                if _check_closed_keys(sspec, *SCALAR_KEYS, sctx, errs):
+                    out_scalars[msc] = arith(sspec["expr"], f"{sctx}.expr")
+
+            preconditions = vspec["preconditions"]
+            if not isinstance(preconditions, list) or not preconditions:
+                errs.append(f"{vctx}.preconditions: must be a non-empty list")
+                preconditions = []
+            out_variants[vname] = {
+                "buffers": out_buffers,
+                "scalars": out_scalars,
+                "preconditions": [
+                    boolean(pre, f"{vctx}.preconditions[{pidx}]")
+                    for pidx, pre in enumerate(preconditions)
+                ],
+            }
+        out_entry["variants"] = out_variants
+        out_bindings[bname] = out_entry
+
+    if errs:
+        msg = "\n".join(f"  - {e}" for e in errs)
+        raise RuntimeError(f"Binding export failed for {binding_ref!r} ({len(errs)} error(s)):\n{msg}")
+    return {
+        "schema": BINDING_EXPORT_SCHEMA,
+        "source": binding_ref,
+        "source_sha256": sha256_bytes([raw_bytes]),
+        "family": doc["family"],
+        "bindings": out_bindings,
+    }
+
+
+def binding_export_ref(binding_ref: str) -> str:
+    """`targets/bindings/<name>.json` -> `targets/bindings/<name>.parsed.json`."""
+    return binding_ref[: -len(".json")] + BINDING_EXPORT_SUFFIX
+
+
+def render_binding_exports(qs_dir: pathlib.Path, map_rows: list[dict[str, str]]) -> dict[str, str]:
+    """Return {export_ref: deterministic JSON text} for every binding file the map references.
+
+    Every entry of an exported binding file must be referenced by a homologous
+    homology-map row, so every exported entry is also AST-validated by
+    build_tsv_rows.
+    """
+    errs: list[str] = []
+    rows_by_ref: dict[str, set[str]] = defaultdict(set)
+    for row in map_rows:
+        ref = (row.get("binding") or "-").strip()
+        if ref == "-":
+            continue
+        if row["kind"] != "homologous":
+            errs.append(f"{row['kind']} row must not declare a binding: {row['qs_kernel']} ({ref!r})")
+            continue
+        rows_by_ref[ref].add(row["qs_kernel"])
+
+    rendered: dict[str, str] = {}
+    for ref, row_kernels in sorted(rows_by_ref.items()):
+        try:
+            doc, raw_bytes = load_binding_file(qs_dir, ref)
+        except ValueError as exc:
+            errs.append(str(exc))
+            continue
+        export = build_binding_export(ref, doc, raw_bytes)
+        entries = set(export["bindings"])
+        unreferenced = sorted(entries - row_kernels)
+        if unreferenced:
+            errs.append(
+                f"Binding file {ref!r} entries not referenced by any homologous "
+                f"homology-map row (never AST-validated): {unreferenced}"
+            )
+        missing = sorted(row_kernels - entries)
+        if missing:
+            errs.append(f"Binding file {ref!r} has no entry for row(s): {missing}")
+        rendered[binding_export_ref(ref)] = (
+            json.dumps(export, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        )
+
+    if errs:
+        msg = "\n".join(f"  - {e}" for e in errs)
+        raise RuntimeError(f"Binding export failed ({len(errs)} error(s)):\n{msg}")
+    return rendered
+
+
+def sync_binding_exports(
+    qs_dir: pathlib.Path, map_rows: list[dict[str, str]], *, write: bool
+) -> list[str]:
+    """Compare every committed binding export with a fresh render.
+
+    Returns the stale or orphaned export paths (empty when up to date). With
+    write=True, rewrites stale exports and deletes orphans instead.
+    """
+    rendered = render_binding_exports(qs_dir, map_rows)
+    stale: list[str] = []
+    for ref, text in sorted(rendered.items()):
+        path = qs_dir / ref
+        fresh = text.encode("utf-8")
+        if not path.is_file() or path.read_bytes() != fresh:
+            if write:
+                path.write_bytes(fresh)
+            stale.append(ref)
+    export_dirs = {(qs_dir / ref).parent for ref in rendered} | {qs_dir / "targets/bindings"}
+    for d in sorted(export_dirs):
+        for path in sorted(d.glob("*" + BINDING_EXPORT_SUFFIX)):
+            ref = path.relative_to(qs_dir).as_posix()
+            if ref not in rendered:
+                if write:
+                    path.unlink()
+                stale.append(f"{ref} (orphan: no homology-map row references its source)")
+    return stale
 
 
 def load_homology_map(map_path: pathlib.Path) -> list[dict[str, str]]:
@@ -2089,6 +2340,27 @@ def format_tsv(rows: list[list[str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def sync_binding_exports_cli(
+    qs_dir: pathlib.Path, map_rows: list[dict[str, str]], write: bool
+) -> int:
+    stale = sync_binding_exports(qs_dir, map_rows, write=write)
+    if write:
+        for ref in stale:
+            print(f"Rewrote binding export {ref}")
+        return 0
+    if stale:
+        print(
+            "STALE: committed binding parse-tree export(s) differ from a fresh parse: "
+            + ", ".join(stale)
+            + "\n  regenerate with: python3 packages/quickproof/quicksilver/homology/generate.py "
+            "--binding-exports-only --write-binding-exports",
+            file=sys.stderr,
+        )
+        return 1
+    print("Binding parse-tree exports up to date")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate METAL-HOMOLOGY.tsv from compiler ASTs")
     qs_dir = pathlib.Path(__file__).resolve().parent.parent
@@ -2106,12 +2378,23 @@ def main() -> int:
         type=pathlib.Path,
         default=qs_dir / "targets/mlx-preludes.json",
     )
+    parser.add_argument("--output", type=pathlib.Path, default=None)
     parser.add_argument(
-        "--output",
-        type=pathlib.Path,
-        required=True,
+        "--write-binding-exports",
+        action="store_true",
+        help="rewrite the committed <binding>.parsed.json exports instead of failing when stale",
+    )
+    parser.add_argument(
+        "--binding-exports-only",
+        action="store_true",
+        help="only parse binding files and check (or write) their exports; skips AST discovery",
     )
     args = parser.parse_args()
+
+    if args.binding_exports_only:
+        return sync_binding_exports_cli(qs_dir, load_homology_map(args.map), args.write_binding_exports)
+    if args.output is None:
+        parser.error("--output is required unless --binding-exports-only is given")
 
     metalean = args.metalean or (
         pathlib.Path(os.environ["METALEAN"]) if os.environ.get("METALEAN") else None
@@ -2145,6 +2428,9 @@ def main() -> int:
     if not out_rows:
         print("ERROR: homology generator produced 0 rows", file=sys.stderr)
         return 1
+    rc = sync_binding_exports_cli(qs_dir, map_rows, args.write_binding_exports)
+    if rc != 0:
+        return rc
     generated = format_tsv(out_rows)
 
     counts = defaultdict(int)

@@ -34,9 +34,7 @@
           },
           "preconditions": [
             "p.has_weight != 0",
-            "disjoint(x, w, out)",
-            "mlx_max_total_threads_per_threadgroup == 1024",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, w, out)"
           ]
         },
         "unweighted": {
@@ -55,9 +53,7 @@
           },
           "preconditions": [
             "p.has_weight == 0",
-            "disjoint(x, out)",
-            "mlx_max_total_threads_per_threadgroup == 1024",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, out)"
           ]
         }
       }
@@ -98,8 +94,7 @@
           },
           "preconditions": [
             "p.has_weight != 0",
-            "disjoint(x, w, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, w, out)"
           ]
         },
         "unweighted": {
@@ -118,8 +113,7 @@
           },
           "preconditions": [
             "p.has_weight == 0",
-            "disjoint(x, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, out)"
           ]
         }
       }
@@ -160,8 +154,7 @@
           },
           "preconditions": [
             "p.has_weight != 0",
-            "disjoint(x, w, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, w, out)"
           ]
         },
         "unweighted": {
@@ -180,8 +173,7 @@
           },
           "preconditions": [
             "p.has_weight == 0",
-            "disjoint(x, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, out)"
           ]
         }
       }
@@ -217,9 +209,7 @@
           },
           "preconditions": [
             "p.has_weight != 0",
-            "disjoint(x, w, out)",
-            "mlx_max_total_threads_per_threadgroup == 1024",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, w, out)"
           ]
         },
         "unweighted": {
@@ -238,9 +228,7 @@
           },
           "preconditions": [
             "p.has_weight == 0",
-            "disjoint(x, out)",
-            "mlx_max_total_threads_per_threadgroup == 1024",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, out)"
           ]
         }
       }
@@ -281,8 +269,7 @@
           },
           "preconditions": [
             "p.has_weight != 0",
-            "disjoint(x, w, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, w, out)"
           ]
         },
         "unweighted": {
@@ -301,8 +288,7 @@
           },
           "preconditions": [
             "p.has_weight == 0",
-            "disjoint(x, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, out)"
           ]
         }
       }
@@ -337,8 +323,7 @@
           },
           "preconditions": [
             "p.has_weight != 0",
-            "disjoint(x, w, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, w, out)"
           ]
         },
         "unweighted": {
@@ -357,8 +342,7 @@
           },
           "preconditions": [
             "p.has_weight == 0",
-            "disjoint(x, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, out)"
           ]
         }
       }
@@ -393,8 +377,7 @@
           },
           "preconditions": [
             "p.has_weight != 0",
-            "disjoint(x, w, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, w, out)"
           ]
         },
         "unweighted": {
@@ -413,8 +396,7 @@
           },
           "preconditions": [
             "p.has_weight == 0",
-            "disjoint(x, out)",
-            "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
+            "disjoint(x, out)"
           ]
         }
       }

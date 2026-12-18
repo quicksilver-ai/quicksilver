@@ -608,7 +608,6 @@ class HomologyGenerateTests(unittest.TestCase):
         real_binding_bytes = (qs_dir / "targets/bindings/rms_norm.json").read_bytes()
         real_binding_sha = hashlib.sha256(real_binding_bytes).hexdigest()
 
-        # Valid looped + single_row (with QS-only lsize builtin) and exact file sha256 (kills C4).
         out = gen.build_tsv_rows(
             [row, single_row], qs_k, {}, mlx_decls, mlx_insts, qs_structs=qs_structs, qs_dir=qs_dir
         )
@@ -631,7 +630,6 @@ class HomologyGenerateTests(unittest.TestCase):
                 if expected_err:
                     self.assertIn(expected_err, str(cm.exception))
 
-        # Renamed QS struct field.
         renamed_struct = {("src/metal/qs_ops.metal", "QsRmsNormParams"): {"M", "hidden", "eps", "has_weight"}}
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows(
@@ -639,7 +637,6 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("unknown field 'H'", str(cm.exception))
 
-        # Renamed QS parameter (kills C8).
         renamed_qs_p = [dict(p, name="params") if p["name"] == "p" else p for p in qs_params]
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows(
@@ -647,7 +644,6 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("unknown QS param 'p'", str(cm.exception))
 
-        # Unbound MLX scalar param.
         bad_mlx_scalar = [dict(p, name="dim") if p["name"] == "axis_size" else p for p in mlx_params]
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows(
@@ -655,7 +651,6 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("unbound MLX scalar param", str(cm.exception))
 
-        # Unbound MLX device buffer (kills C6).
         extra_mlx_buf = mlx_params + [
             {"name": "bias", "qual": "const device bfloat *", "desugared": "const device bfloat *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": []}
         ]
@@ -665,7 +660,6 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("unbound MLX device buffer(s): ['bias']", str(cm.exception))
 
-        # Wrong QS builtin attr.
         wrong_qs_attr = [
             dict(p, attrs=["MetalThreadIndexSIMDGroupAttr"]) if p["name"] == "tgid" else p
             for p in qs_params
@@ -676,7 +670,6 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("do not match builtin role 'threadgroup_position_in_grid'", str(cm.exception))
 
-        # Wrong MLX builtin attr (kills C2).
         wrong_mlx_attr = [
             dict(p, attrs=["MetalThreadIndexSIMDGroupAttr"]) if p["name"] == "gid" else p
             for p in mlx_params
@@ -687,7 +680,6 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("MLX param 'gid' attrs", str(cm.exception))
 
-        # Path escape.
         with self.assertRaises(RuntimeError) as cm:
             gen.build_tsv_rows(
                 [dict(row, binding="../escape.json")],
@@ -695,7 +687,6 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("Invalid binding path", str(cm.exception))
 
-        # Blocker 1: unbound builtins (dropping simd_lane_id or gid) and unpaired when MLX has it.
         run_with_mutated_binding(
             lambda d: d["bindings"][row["qs_kernel"]]["builtins"].pop(),
             expected_err="unbound MLX builtin param(s): ['simd_group_id']",
@@ -704,7 +695,6 @@ class HomologyGenerateTests(unittest.TestCase):
             lambda d: d["bindings"][row["qs_kernel"]]["builtins"][2].update({"mlx_param": None, "reason": "fake"}),
             expected_err="mlx_param is null for role 'threads_per_threadgroup' but MLX AST has",
         )
-        # Unbound QS builtin on single_row (dropping QS-only lsize).
         run_with_mutated_binding(
             lambda d: d["bindings"][single_row["qs_kernel"]].update(
                 {"builtins": [b for b in d["bindings"][single_row["qs_kernel"]]["builtins"] if b["qs_param"] != "lsize"]}
@@ -713,12 +703,10 @@ class HomologyGenerateTests(unittest.TestCase):
             expected_err="unbound QS builtin param(s): ['lsize']",
         )
 
-        # Blocker 1: aliased buffer map (MLX out -> QS x) and unbound QS device buffer.
         run_with_mutated_binding(
             lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["buffers"]["out"].update({"qs_param": "x"}),
             expected_err="bound more than once",
         )
-        # Writable MLX buffer cannot bind read-only QS buffer (1:1 swap of x <-> out).
         run_with_mutated_binding(
             lambda d: (
                 d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["buffers"]["x"].update({"qs_param": "out"}),
@@ -726,13 +714,11 @@ class HomologyGenerateTests(unittest.TestCase):
             ),
             expected_err="writable MLX buffer 'out' cannot bind read-only QS buffer 'x'",
         )
-        # C7: qs_param naming a non-device-buffer QS param ('p').
         run_with_mutated_binding(
             lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["buffers"]["w"].update({"qs_param": "p"}),
             expected_err="qs_param 'p' is not a QS device buffer",
         )
 
-        # Blocker 2: expression parsing + AST name derivation (no qs_refs) + closed schema + const_buffer.
         run_with_mutated_binding(
             lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["scalars"]["eps"].update({"expr": "p.epsilon"}),
             expected_err="unknown field 'epsilon'",
@@ -797,19 +783,12 @@ class HomologyGenerateTests(unittest.TestCase):
             expected_err="unconstrained QS struct field(s) on 'p': ['has_weight']",
         )
 
-        # Nit 2: 1D threadgroup requirement for thread_index_in_threadgroup <-> thread_position_in_threadgroup.
+        # Pairing thread_index_in_threadgroup with thread_position_in_threadgroup needs a 1D grid.
         run_with_mutated_binding(
             lambda d: d["bindings"][row["qs_kernel"]]["launch_grid"].update({"threadgroup_dims": "2D"}),
             expected_err="requires launch_grid.threadgroup_dims == '1D'",
         )
-        run_with_mutated_binding(
-            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
-                {"preconditions": [p for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"] if "threadgroup_dim_y" not in p]}
-            ),
-            expected_err="requires precondition threadgroup_dim_y == 1 && threadgroup_dim_z == 1",
-        )
 
-        # Kills C9 (schema), Nit 4 (family), C10 (mlx_kernel), mlx_host_name, qs_kernel.
         run_with_mutated_binding(
             lambda d: d.update({"schema": "quicksilver/homology-binding/v999"}),
             expected_err="has schema 'quicksilver/homology-binding/v999'",
@@ -831,7 +810,6 @@ class HomologyGenerateTests(unittest.TestCase):
             expected_err="qs_kernel='qs_other' != 'qs_rms_norm_mlx_bf16'",
         )
 
-        # Blocker 1(a) & 1(b): reject constant-only comparisons and non-canonical env constants.
         run_with_mutated_binding(
             lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"].append("0 == 1"),
             expected_err="constant-only comparison is forbidden",
@@ -840,49 +818,20 @@ class HomologyGenerateTests(unittest.TestCase):
             lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"].append("2 + 2 == 5"),
             expected_err="constant-only comparison is forbidden",
         )
+        # Device facts are not binding names: the grammar has no environment constants.
         run_with_mutated_binding(
-            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
-                {"preconditions": [
-                    "mlx_max_total_threads_per_threadgroup == 0" if "mlx_max_total" in p else p
-                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
-                ]}
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"].append(
+                "threadgroup_dim_y == 1 && threadgroup_dim_z == 1"
             ),
-            expected_err="environment constant 'mlx_max_total_threads_per_threadgroup' must equal 1024",
+            expected_err="unknown QS param 'threadgroup_dim_y'",
         )
         run_with_mutated_binding(
-            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
-                {"preconditions": [
-                    "mlx_max_total_threads_per_threadgroup != 1024" if "mlx_max_total" in p else p
-                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
-                ]}
+            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"].append(
+                "mlx_max_total_threads_per_threadgroup == 1024"
             ),
-            expected_err="must use '==' with their required constant value",
-        )
-        run_with_mutated_binding(
-            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
-                {"preconditions": [
-                    "mlx_max_total_threads_per_threadgroup + 0 == 1024" if "mlx_max_total" in p else p
-                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
-                ]}
-            ),
-            expected_err="must appear directly as '<env_const> == <value>'",
-        )
-        run_with_mutated_binding(
-            lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
-                {"preconditions": [
-                    "threadgroup_dim_y == 2 && threadgroup_dim_z == 1" if "threadgroup_dim_y" in p else p
-                    for p in d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["preconditions"]
-                ]}
-            ),
-            expected_err="environment constant 'threadgroup_dim_y' must equal 1",
-        )
-        run_with_mutated_binding(
-            lambda d: d["bindings"][row["qs_kernel"]].update({"domain": "mlx_max_total_threads_per_threadgroup == 1024"}),
-            expected_err="only allowed in preconditions",
+            expected_err="unknown QS param 'mlx_max_total_threads_per_threadgroup'",
         )
 
-        # Blocker 2 (round 2 mutants N2, N10, N11, N12, N14, N16):
-        # N2: unbound QS device buffer.
         extra_qs_buf = qs_params + [
             {"name": "extra_buf", "qual": "const device bfloat16_t *", "desugared": "const device bfloat16_t *", "addr_space": "device", "is_ptr": True, "is_ref": False, "attrs": ["MetalBufferIndexAttr"]}
         ]
@@ -892,7 +841,7 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("unbound QS device buffer(s): ['extra_buf']", str(cm.exception))
 
-        # N10: qs_unused_param names an already-bound QS device buffer (isolated: QS has only {x, out}; 'out' sorts before 'w').
+        # QS has only {x, out}, so 'out' is already bound when w's qs_unused_param is checked.
         qs_no_w = [p for p in qs_params if p["name"] != "w"]
         run_with_mutated_binding(
             lambda d: (
@@ -903,7 +852,6 @@ class HomologyGenerateTests(unittest.TestCase):
             expected_err="qs_unused_param: QS device buffer 'out' already bound in this variant",
         )
 
-        # N11: unpaired builtin requires non-empty reason (blank and missing).
         run_with_mutated_binding(
             lambda d: [
                 b.update({"reason": "   "})
@@ -923,7 +871,6 @@ class HomologyGenerateTests(unittest.TestCase):
             expected_err="unpaired builtin requires non-empty reason",
         )
 
-        # N12: duplicate argument in disjoint(...).
         run_with_mutated_binding(
             lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"].update(
                 {"preconditions": [
@@ -934,7 +881,7 @@ class HomologyGenerateTests(unittest.TestCase):
             expected_err="duplicate buffer argument in disjoint(x, w, out, x)",
         )
 
-        # N14: dtype mismatch between bound QS and MLX device buffers (same ro multiset {float, bf16}).
+        # Same ro dtype multiset on both sides, but the bound pair x -> x differs.
         qs_swap_dtype = [
             dict(p, qual="const device float *", desugared="const device float *") if p["name"] == "x" else p
             for p in qs_params
@@ -950,13 +897,12 @@ class HomologyGenerateTests(unittest.TestCase):
             expected_err="QS buffer 'x' dtype 'float' != MLX buffer 'x' dtype 'bfloat16_t'",
         )
 
-        # N16: qs_param null when QS AST has a builtin for that role.
         run_with_mutated_binding(
             lambda d: d["bindings"][row["qs_kernel"]]["builtins"][2].update({"qs_param": None, "reason": "fake"}),
             expected_err="qs_param is null for role 'threads_per_threadgroup' but QS AST has",
         )
 
-        # Nit 1: expression kind/type rules and division-by-zero rejection.
+        # Name kinds per expression position, and literal division by zero.
         run_with_mutated_binding(
             lambda d: d["bindings"][row["qs_kernel"]]["variants"]["weighted"]["scalars"]["axis_size"].update({"expr": "x"}),
             expected_err="device buffer 'x' may only appear inside disjoint(...)",
@@ -978,12 +924,10 @@ class HomologyGenerateTests(unittest.TestCase):
             expected_err="device buffer 'x' may only appear inside disjoint(...)",
         )
 
-        # Nit 3: missing AST addr_space/is_ptr fields fail closed.
         with self.assertRaises(RuntimeError) as cm:
             gen.extract_device_buffers([{"name": "x", "qual": "const device float *", "attrs": []}])
         self.assertIn("missing required 'addr_space' field", str(cm.exception))
 
-        # Binding rejected on non-homologous and adapted rows (kills C5).
         nh_k = {
             ("src/metal/qs_ops.metal", "qs_native_demo"): {
                 "span": "1-3",
@@ -1023,6 +967,185 @@ class HomologyGenerateTests(unittest.TestCase):
                 [adapted_row], qs_k, {}, mlx_decls, make_mlx_insts(adapted_mlx_params), qs_structs=qs_structs, qs_dir=qs_dir
             )
         self.assertIn("adapted row must not declare a 1:1 binding", str(cm.exception))
+
+    def test_binding_parse_tree_export(self) -> None:
+        import hashlib
+        import shutil
+        import tempfile
+
+        qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
+        rows = gen.load_homology_map(MAP_PATH)
+        src_ref = "targets/bindings/rms_norm.json"
+        ref = "targets/bindings/rms_norm.parsed.json"
+        looped_name = "qs_rms_norm_mlx_bf16[path=looped]"
+
+        # The committed export is byte-identical to a fresh regeneration.
+        rendered = gen.render_binding_exports(qs_dir, rows)
+        self.assertEqual(sorted(rendered), [ref])
+        self.assertEqual((qs_dir / ref).read_bytes(), rendered[ref].encode("utf-8"))
+        self.assertEqual(gen.sync_binding_exports(qs_dir, rows, write=False), [])
+        self.assertEqual(gen.render_binding_exports(qs_dir, rows), rendered)
+
+        export = json.loads(rendered[ref])
+        self.assertEqual(export["schema"], gen.BINDING_EXPORT_SCHEMA)
+        self.assertEqual(export["source"], src_ref)
+        self.assertEqual(
+            export["source_sha256"], hashlib.sha256((qs_dir / src_ref).read_bytes()).hexdigest()
+        )
+        bound_rows = {r["qs_kernel"] for r in rows if r.get("binding") == src_ref}
+        self.assertEqual(set(export["bindings"]), bound_rows)
+
+        def assert_tree(node: object, kind: str) -> None:
+            self.assertIsInstance(node, dict)
+            if not {"binop", "call", "cmp"} & set(node):
+                self.assertEqual(len(node), 1, f"single-tag node has extra keys: {node!r}")
+            if "num" in node:
+                self.assertEqual(kind, "arith")
+                self.assertIs(type(node["num"]), int)
+            elif "ident" in node:
+                self.assertEqual(kind, "arith")
+                self.assertTrue(node["ident"] and all(isinstance(p, str) and p.isidentifier() for p in node["ident"]))
+            elif "neg" in node:
+                self.assertEqual(kind, "arith")
+                assert_tree(node["neg"], "arith")
+            elif "binop" in node:
+                self.assertEqual(set(node), {"binop", "l", "r"})
+                self.assertIn(node["binop"], {"+", "-", "*", "/", "%"})
+                assert_tree(node["l"], "arith")
+                assert_tree(node["r"], "arith")
+            elif "call" in node:
+                self.assertEqual(set(node), {"call", "args"})
+                self.assertEqual(len(node["args"]), {"min": 2, "max": 2, "ceil": 1}[node["call"]])
+                for a in node["args"]:
+                    assert_tree(a, "arith")
+            elif "cmp" in node:
+                self.assertEqual(kind, "bool")
+                self.assertEqual(set(node), {"cmp", "l", "r"})
+                self.assertIn(node["cmp"], {"==", "!=", "<", "<=", ">", ">="})
+                assert_tree(node["l"], "arith")
+                assert_tree(node["r"], "arith")
+            elif "and" in node:
+                self.assertEqual(kind, "bool")
+                self.assertGreaterEqual(len(node["and"]), 2)
+                for a in node["and"]:
+                    assert_tree(a, "bool")
+            elif "disjoint" in node:
+                self.assertEqual(kind, "bool")
+                self.assertTrue(all(isinstance(b, str) for b in node["disjoint"]))
+            else:
+                self.fail(f"node outside the closed export node set: {node!r}")
+
+        for entry in export["bindings"].values():
+            self.assertEqual(
+                set(entry),
+                {"qs_kernel", "mlx_kernel", "mlx_host_name", "domain", "launch_grid", "builtins", "variants"},
+            )
+            assert_tree(entry["domain"], "bool")
+            assert_tree(entry["launch_grid"]["lsize_expr"], "arith")
+            assert_tree(entry["launch_grid"]["tgid_bound"], "bool")
+            for bi in entry["builtins"]:
+                self.assertEqual(set(bi), {"role", "qs_param", "mlx_param"})
+            for variant in entry["variants"].values():
+                for buf in variant["buffers"].values():
+                    if "row_slice" in buf:
+                        assert_tree(buf["row_slice"], "arith")
+                for scalar in variant["scalars"].values():
+                    assert_tree(scalar, "arith")
+                for pre in variant["preconditions"]:
+                    assert_tree(pre, "bool")
+
+        p_h = {"ident": ["p", "H"]}
+        looped = export["bindings"][looped_name]
+        self.assertEqual(looped["domain"], {"cmp": ">", "l": p_h, "r": {"num": 4096}})
+        self.assertEqual(
+            looped["launch_grid"]["lsize_expr"],
+            {"call": "min", "args": [
+                {"call": "max", "args": [
+                    {"binop": "*", "l": {"num": 32}, "r": {"call": "ceil", "args": [
+                        {"binop": "/", "l": p_h, "r": {"num": 128}}
+                    ]}},
+                    {"num": 32},
+                ]},
+                {"num": 1024},
+            ]},
+        )
+        self.assertEqual(
+            looped["variants"]["weighted"]["preconditions"],
+            [{"cmp": "!=", "l": {"ident": ["p", "has_weight"]}, "r": {"num": 0}}, {"disjoint": ["x", "w", "out"]}],
+        )
+        self.assertEqual(
+            looped["variants"]["weighted"]["buffers"]["x"],
+            {"qs_param": "x", "row_slice": {"binop": "*", "l": {"ident": ["tgid"]}, "r": p_h}},
+        )
+        self.assertEqual(
+            looped["variants"]["unweighted"]["buffers"]["w"],
+            {"const_buffer": {"dtype": "bfloat16_t", "len": 1, "value": 1.0}, "qs_unused_param": "w"},
+        )
+        self.assertEqual(looped["variants"]["unweighted"]["scalars"]["w_stride"], {"num": 0})
+        self.assertEqual(
+            export["bindings"]["qs_rms_norm_mlx_bf16[path=single_row_tail]"]["domain"],
+            {"and": [
+                {"cmp": "<=", "l": p_h, "r": {"num": 4096}},
+                {"cmp": "!=", "l": {"binop": "%", "l": p_h, "r": {"num": 4}}, "r": {"num": 0}},
+            ]},
+        )
+
+        # Unary minus, n-ary conjunction, and fail-closed serialisation of unknown nodes.
+        self.assertEqual(
+            gen.binding_tree_to_json(gen.parse_binding_arith_expr("-p.H + -3")[0]),
+            {"binop": "+", "l": {"neg": p_h}, "r": {"num": -3}},
+        )
+        self.assertEqual(
+            gen.binding_tree_to_json(gen.parse_binding_bool_expr("p.M > 0 && p.H > 0 && tgid < p.M")[0])["and"][2],
+            {"cmp": "<", "l": {"ident": ["tgid"]}, "r": {"ident": ["p", "M"]}},
+        )
+        with self.assertRaises(RuntimeError):
+            gen.binding_tree_to_json(("or", (("ident", "a"), ("ident", "b"))))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            bdir = td_path / "targets/bindings"
+            bdir.mkdir(parents=True)
+            shutil.copy(qs_dir / ref, bdir / "rms_norm.parsed.json")
+            base_doc = json.loads((qs_dir / src_ref).read_text(encoding="utf-8"))
+
+            def write_doc(mutate) -> None:
+                doc = json.loads(json.dumps(base_doc))
+                mutate(doc)
+                (td_path / src_ref).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+            # A mutated binding expression changes the export, and the committed copy goes stale.
+            write_doc(lambda d: d["bindings"][looped_name].update({"domain": "p.H > 4095"}))
+            mutated = gen.render_binding_exports(td_path, rows)
+            self.assertNotEqual(mutated[ref], rendered[ref])
+            self.assertEqual(json.loads(mutated[ref])["bindings"][looped_name]["domain"]["r"], {"num": 4095})
+            self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [ref])
+            self.assertEqual(gen.sync_binding_exports(td_path, rows, write=True), [ref])
+            self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [])
+            self.assertEqual((bdir / "rms_norm.parsed.json").read_text(encoding="utf-8"), mutated[ref])
+
+            (bdir / "old.parsed.json").write_text("{}\n", encoding="utf-8")
+            stale = gen.sync_binding_exports(td_path, rows, write=False)
+            self.assertEqual(len(stale), 1)
+            self.assertIn("targets/bindings/old.parsed.json (orphan", stale[0])
+            (bdir / "old.parsed.json").unlink()
+
+            # An expression the grammar cannot parse fails generation (no raw-text fallback).
+            for bad in ("p.eps || 1", "!p.has_weight", "p.H >> 1", ""):
+                write_doc(
+                    lambda d, bad=bad: d["bindings"][looped_name]["variants"]["weighted"]["scalars"]["eps"].update(
+                        {"expr": bad}
+                    )
+                )
+                with self.assertRaises(RuntimeError) as cm:
+                    gen.render_binding_exports(td_path, rows)
+                self.assertIn("scalars.eps.expr: invalid expression", str(cm.exception))
+
+            # Entries that no homologous row references (never AST-validated) fail generation.
+            write_doc(lambda d: d["bindings"].__setitem__("qs_unrouted", d["bindings"][looped_name]))
+            with self.assertRaises(RuntimeError) as cm:
+                gen.render_binding_exports(td_path, rows)
+            self.assertIn("not referenced by any homologous homology-map row", str(cm.exception))
 
     def test_vl_d_fail_closed_gates(self) -> None:
         qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
