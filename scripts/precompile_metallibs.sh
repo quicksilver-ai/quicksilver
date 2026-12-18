@@ -22,14 +22,47 @@ mkdir -p "$OUT_DIR"
 
 OUT_ZIG="${OUT_DIR}/precompiled_metallibs.zig"
 OUT_RECEIPT="${OUT_DIR}/precompiled_metallibs.receipt.json"
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
+READ_DEPFILE_SRC="${SCRIPT_DIR}/read_depfile.zig"
+
+TMP_DIR=""
+RUN_TEMPS=()
+cleanup_temps() {
+    local t
+    if [ "${#RUN_TEMPS[@]}" -gt 0 ]; then
+        for t in "${RUN_TEMPS[@]}"; do
+            [ -n "$t" ] && rm -f -- "$t"
+        done
+    fi
+    if [ -n "$TMP_DIR" ]; then
+        rm -rf -- "$TMP_DIR"
+    fi
+}
+trap cleanup_temps EXIT
+trap 'cleanup_temps; exit 143' TERM
+trap 'cleanup_temps; exit 130' INT
+trap 'cleanup_temps; exit 129' HUP
+
+LAST_TEMP=""
+make_atomic_temp() {
+    local target="$1" dir base
+    dir="$(dirname -- "$target")"
+    base="$(basename -- "$target")"
+    mkdir -p "$dir"
+    LAST_TEMP="$(mktemp "${dir}/.${base}.XXXXXX")"
+    RUN_TEMPS+=("$LAST_TEMP")
+}
 
 is_ci_or_required() {
     [ -n "${CI:-}" ] || [ "${QS_REQUIRE_METAL_AOT:-}" = "1" ]
 }
 
 write_stub() {
-    cat > "${OUT_ZIG}.tmp" <<'EOF'
+    local zig_tmp
+    make_atomic_temp "$OUT_ZIG"
+    zig_tmp="$LAST_TEMP"
+    cat > "$zig_tmp" <<'EOF'
 //! Auto-generated AOT precompiled Metal library table (stub: Metal toolchain unavailable or disabled).
 pub const Entry = struct {
     name: []const u8,
@@ -41,7 +74,7 @@ pub const Entry = struct {
 
 pub const entries: []const Entry = &.{};
 EOF
-    mv "${OUT_ZIG}.tmp" "${OUT_ZIG}"
+    mv -f -- "$zig_tmp" "$OUT_ZIG"
 }
 
 json_escape() {
@@ -122,6 +155,20 @@ canonical_path() {
     printf '%s/%s' "$dir" "$base"
 }
 
+find_xctoolchain_root() {
+    local cur="$1"
+    while [ -n "$cur" ] && [ "$cur" != "/" ]; do
+        case "$(basename -- "$cur")" in
+            *.xctoolchain)
+                printf '%s' "$cur"
+                return 0
+                ;;
+        esac
+        cur="$(dirname -- "$cur")"
+    done
+    return 1
+}
+
 hex_to_zig_bytes() {
     printf '%s' "$1" | sed 's/../0x&, /g; s/, $//'
 }
@@ -171,6 +218,7 @@ NO_METAL4_REASON="Metal 4 SDK unavailable (metal_tensor / MetalPerformancePrimit
 TOOLCHAIN_STATE="ok"
 TOOLCHAIN_REASON=""
 COMPILER_VERSION="absent"
+EXCLUDE_ROOT_ARGS=()
 
 # Material: flags NUL compiler version NUL, then for each file (source first):
 # path NUL content bytes NUL.
@@ -224,7 +272,7 @@ depfile_escape_prereq() {
     DEP_PATH="$1" LC_ALL=C awk '
         BEGIN {
             p = ENVIRON["DEP_PATH"]
-            if (length(p) == 0 || substr(p, 1, 1) == "\"" || index(p, "\n") > 0 || index(p, "\r") > 0 || index(p, "\t") > 0 || index(p, "\\") > 0) {
+            if (length(p) == 0 || substr(p, 1, 1) == "\"" || index(p, "\n") > 0 || index(p, "\r") > 0 || index(p, "\t") > 0 || index(p, "\\") > 0 || index(p, "#") > 0 || index(p, "$") > 0) {
                 printf "[quicksilver] ERROR: depfile prerequisite path cannot round-trip through Zig DepTokenizer: %s\n", p > "/dev/stderr"
                 exit 1
             }
@@ -243,10 +291,8 @@ depfile_escape_prereq() {
 # Write a Zig DepTokenizer-exact depfile: <OUT_ZIG>: <source> <include> ...
 write_depfile() {
     [ -n "$DEPFILE" ] || return 0
-    local src p k esc target_esc item_esc
-    mkdir -p "$(dirname "$DEPFILE")"
+    local src p k esc target_esc item_esc dep_tmp
     if ! target_esc="$(depfile_escape_target "$OUT_ZIG")"; then
-        rm -f "${DEPFILE}.tmp" "$DEPFILE" "${OUT_ZIG}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
         exit 1
     fi
     esc=""
@@ -263,7 +309,6 @@ write_depfile() {
             [ "$already" -eq 1 ] && continue
             seen_deps+=("$src")
             if ! item_esc="$(depfile_escape_prereq "$src")"; then
-                rm -f "${DEPFILE}.tmp" "$DEPFILE" "${OUT_ZIG}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
                 exit 1
             fi
             esc="${esc} ${item_esc}"
@@ -283,7 +328,6 @@ write_depfile() {
                 [ "$already" -eq 1 ] && continue
                 seen_deps+=("$p")
                 if ! item_esc="$(depfile_escape_prereq "$p")"; then
-                    rm -f "${DEPFILE}.tmp" "$DEPFILE" "${OUT_ZIG}.tmp" "$OUT_ZIG" "$OUT_RECEIPT"
                     exit 1
                 fi
                 esc="${esc} ${item_esc}"
@@ -293,80 +337,14 @@ EOF
         fi
         k=$((k + 1))
     done
-    printf '%s:%s\n' "$target_esc" "$esc" > "${DEPFILE}.tmp"
-    mv "${DEPFILE}.tmp" "$DEPFILE"
-}
-
-parse_compiler_depfile() {
-    python3 - "$1" "$2" <<'PY'
-import os, sys
-
-dep_path, src_path = sys.argv[1], sys.argv[2]
-src_real = os.path.realpath(src_path)
-text = open(dep_path, "r", encoding="utf-8", errors="surrogateescape").read()
-text = text.replace("\\\r\n", " ").replace("\\\n", " ")
-
-colon_idx = -1
-i = 0
-n = len(text)
-while i < n:
-    if text[i] == "\\" and i + 1 < n:
-        i += 2
-        continue
-    if text[i] == ":" and (i + 1 == n or text[i + 1] in (" ", "\t", "\r", "\n")):
-        colon_idx = i
-        break
-    i += 1
-if colon_idx < 0:
-    sys.stderr.write(f"[quicksilver] ERROR: malformed compiler depfile (missing target ':'): {dep_path}\n")
-    sys.exit(1)
-
-rhs = text[colon_idx + 1:]
-tokens = []
-buf = []
-i = 0
-n = len(rhs)
-while i < n:
-    c = rhs[i]
-    if c == "\\" and i + 1 < n and rhs[i + 1] in (" ", "#", "\\", "\t", ":"):
-        buf.append(rhs[i + 1])
-        i += 2
-    elif c == "$" and i + 1 < n and rhs[i + 1] == "$":
-        buf.append("$")
-        i += 2
-    elif c in (" ", "\t", "\r", "\n"):
-        if buf:
-            tokens.append("".join(buf))
-            buf = []
-        i += 1
-    else:
-        buf.append(c)
-        i += 1
-if buf:
-    tokens.append("".join(buf))
-
-skip_prefixes = ("/System/", "/usr/include/", "/Applications/Xcode", "/Library/Developer/")
-out = []
-seen = set()
-for tok in tokens:
-    if not tok:
-        continue
-    real = os.path.realpath(tok)
-    if real == src_real or ".xctoolchain/" in real or ".sdk/" in real or real.startswith(skip_prefixes):
-        continue
-    if not os.path.isfile(real):
-        sys.stderr.write(f"[quicksilver] ERROR: compiler depfile references missing prerequisite: {tok}\n")
-        sys.exit(1)
-    if real not in seen:
-        seen.add(real)
-        out.append(real)
-for item in sorted(out):
-    sys.stdout.write(item + "\n")
-PY
+    make_atomic_temp "$DEPFILE"
+    dep_tmp="$LAST_TEMP"
+    printf '%s:%s\n' "$target_esc" "$esc" > "$dep_tmp"
+    mv -f -- "$dep_tmp" "$DEPFILE"
 }
 
 write_receipt() {
-    local i n_compiled=0 n_unverified=0 n_failed=0 sidx inc_path inc_sha inc_first
+    local i n_compiled=0 n_unverified=0 n_failed=0 sidx inc_path inc_sha inc_first receipt_tmp
     i=0
     while [ "$i" -lt "${#JOB_SHADER[@]}" ]; do
         case "${JOB_STATE[$i]}" in
@@ -376,6 +354,8 @@ write_receipt() {
         esac
         i=$((i + 1))
     done
+    make_atomic_temp "$OUT_RECEIPT"
+    receipt_tmp="$LAST_TEMP"
     {
         printf '{\n'
         printf '  "schema": "quicksilver/metallib-receipt/v3",\n'
@@ -423,13 +403,12 @@ EOF
         done
         printf '  ]\n'
         printf '}\n'
-    } > "${OUT_RECEIPT}.tmp"
-    mv "${OUT_RECEIPT}.tmp" "$OUT_RECEIPT"
+    } > "$receipt_tmp"
+    mv -f -- "$receipt_tmp" "$OUT_RECEIPT"
 }
 
 if [ "$#" -eq 0 ]; then
     echo "[quicksilver] ERROR: precompile_metallibs.sh requires at least one shader input" >&2
-    rm -f "$OUT_ZIG" "$OUT_RECEIPT"
     exit 1
 fi
 
@@ -439,12 +418,10 @@ S_ARG_STDS=()
 while [ "$#" -gt 0 ]; do
     if [ "$1" != "--shader" ]; then
         echo "[quicksilver] ERROR: precompile arguments must be --shader <path>:<modes>:<std> groups; got: $1" >&2
-        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
         exit 1
     fi
     if [ "$#" -lt 2 ]; then
         echo "[quicksilver] ERROR: --shader requires <path>:<modes>:<std>" >&2
-        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
         exit 1
     fi
     spec="$2"
@@ -452,7 +429,6 @@ while [ "$#" -gt 0 ]; do
         *:*:*) ;;
         *)
             echo "[quicksilver] ERROR: --shader spec must be <path>:<modes>:<std> (missing :<modes>:<std>): $spec" >&2
-            rm -f "$OUT_ZIG" "$OUT_RECEIPT"
             exit 1
             ;;
     esac
@@ -472,24 +448,20 @@ for idx in "${!S_ARG_PATHS[@]}"; do
     std_spec="${S_ARG_STDS[$idx]}"
     if [ -z "$src" ] || [ ! -f "$src" ]; then
         echo "[quicksilver] ERROR: precompile input not found: $src" >&2
-        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
         exit 1
     fi
     if [ -z "$modes_csv" ]; then
         echo "[quicksilver] ERROR: empty mode list for shader: $src" >&2
-        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
         exit 1
     fi
     if ! valid_std "$std_spec"; then
         echo "[quicksilver] ERROR: unknown shader standard '$std_spec' for $src (allowed: metal3.2, metal4)" >&2
-        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
         exit 1
     fi
     modes_norm=""
     case "$modes_csv" in
         ,*|*,|*,,*)
             echo "[quicksilver] ERROR: empty mode token in '$modes_csv' for $src" >&2
-            rm -f "$OUT_ZIG" "$OUT_RECEIPT"
             exit 1
             ;;
     esac
@@ -501,7 +473,6 @@ for idx in "${!S_ARG_PATHS[@]}"; do
             set +f
             IFS="$old_ifs"
             echo "[quicksilver] ERROR: unknown shader mode '$m' for $src (allowed: fast, precise)" >&2
-            rm -f "$OUT_ZIG" "$OUT_RECEIPT"
             exit 1
         fi
         case " $modes_norm " in
@@ -540,7 +511,6 @@ while [ "$i" -lt "$s_count" ]; do
         fi
         if [ -n "$dup_kind" ]; then
             echo "[quicksilver] ERROR: duplicate precompile inputs refused: ${S_DISPLAY[$i]} and ${S_DISPLAY[$j]} share a ${dup_kind}" >&2
-            rm -f "$OUT_ZIG" "$OUT_RECEIPT"
             exit 1
         fi
         j=$((j + 1))
@@ -589,7 +559,6 @@ if [ "$TOOLCHAIN_STATE" = "ok" ]; then
     unset MACOSX_DEPLOYMENT_TARGET
 
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qs_precompile.XXXXXX")"
-    trap 'rm -rf "$TMP_DIR"' EXIT
 
     cat > "${TMP_DIR}/probe32.metal" <<'EOF'
 #include <metal_stdlib>
@@ -614,11 +583,10 @@ EOF
 fi
 
 if [ "$TOOLCHAIN_STATE" = "ok" ]; then
-    COMPILER_VERSION="$("$METAL_BIN" --version 2>/dev/null | head -n 1 | tr -s '[:space:]' ' ' | sed 's/ $//' || true)"
+    METAL_VER_FULL="$("$METAL_BIN" --version 2>/dev/null || true)"
+    COMPILER_VERSION="$(printf '%s\n' "$METAL_VER_FULL" | head -n 1 | tr -s '[:space:]' ' ' | sed 's/ $//')"
     if [ -z "$COMPILER_VERSION" ]; then
         echo "[quicksilver] ERROR: cannot determine metal compiler version (--version produced no output)" >&2
-        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
-        [ -n "$DEPFILE" ] && rm -f "$DEPFILE"
         exit 1
     fi
 fi
@@ -642,7 +610,6 @@ if [ "$TOOLCHAIN_STATE" = "absent" ]; then
     write_receipt
     if is_ci_or_required; then
         echo "[quicksilver] ERROR: AOT metallib verification is required (CI=${CI:-unset}, QS_REQUIRE_METAL_AOT=${QS_REQUIRE_METAL_AOT:-unset}); failing closed." >&2
-        rm -f "$OUT_ZIG"
         exit 1
     fi
     write_stub
@@ -655,9 +622,35 @@ if ! "$METAL_BIN" $METAL32_STD -MMD -MF "${TMP_DIR}/probe32.d" -c "${TMP_DIR}/pr
     if [ -s "$PROBE32_LOG" ]; then
         head -n 20 "$PROBE32_LOG" >&2 || true
     fi
-    rm -f "$OUT_ZIG" "$OUT_RECEIPT"
-    [ -n "$DEPFILE" ] && rm -f "$DEPFILE"
     exit 1
+fi
+
+ZIG_BIN="${ZIG_BIN:-$(command -v zig 2>/dev/null || true)}"
+if [ -z "$ZIG_BIN" ] || [ ! -f "$READ_DEPFILE_SRC" ]; then
+    echo "[quicksilver] ERROR: zig and scripts/read_depfile.zig are required to read compiler -MMD depfiles via std.Build.Cache.DepTokenizer" >&2
+    exit 1
+fi
+READ_DEPFILE_BIN="${TMP_DIR}/read_depfile"
+if ! "$ZIG_BIN" build-exe "$READ_DEPFILE_SRC" --cache-dir "${TMP_DIR}/zig-cache" -femit-bin="$READ_DEPFILE_BIN" >"${TMP_DIR}/read_depfile.log" 2>&1; then
+    echo "[quicksilver] ERROR: failed to build scripts/read_depfile.zig:" >&2
+    cat "${TMP_DIR}/read_depfile.log" >&2 || true
+    exit 1
+fi
+
+SDK_PATH="$(xcrun -sdk macosx --show-sdk-path 2>/dev/null || true)"
+if [ -n "$SDK_PATH" ] && [ -d "$SDK_PATH" ]; then
+    EXCLUDE_ROOT_ARGS+=(--exclude-root "$(canonical_path "$SDK_PATH")")
+fi
+METAL_REAL="$(canonical_path "$METAL_BIN")"
+if TC_ROOT="$(find_xctoolchain_root "$METAL_REAL")"; then
+    EXCLUDE_ROOT_ARGS+=(--exclude-root "$TC_ROOT")
+fi
+INSTALLED_DIR="$(printf '%s\n' "$METAL_VER_FULL" | sed -n 's/^InstalledDir:[[:space:]]*//p' | head -n 1)"
+if [ -n "$INSTALLED_DIR" ] && [ -d "$INSTALLED_DIR" ]; then
+    INSTALLED_REAL="$(canonical_path "$INSTALLED_DIR")"
+    if TC_ROOT2="$(find_xctoolchain_root "$INSTALLED_REAL")"; then
+        EXCLUDE_ROOT_ARGS+=(--exclude-root "$TC_ROOT2")
+    fi
 fi
 
 if "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=safe -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_safe.air" >/dev/null 2>&1 \
@@ -774,7 +767,12 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
         err_path="${TMP_DIR}/job_${j}.err"
         dep_path="${TMP_DIR}/job_${j}.d"
         if [ -f "$ok_path" ] && [ -s "$tmp_lib" ] && [ -s "$dep_path" ]; then
-            if ! md_incs="$(parse_compiler_depfile "$dep_path" "${S_PATHS[$sidx]}")"; then
+            if [ "${#EXCLUDE_ROOT_ARGS[@]}" -gt 0 ]; then
+                md_incs="$("$READ_DEPFILE_BIN" "$dep_path" "${S_PATHS[$sidx]}" "${EXCLUDE_ROOT_ARGS[@]}")" && rd_ok=1 || rd_ok=0
+            else
+                md_incs="$("$READ_DEPFILE_BIN" "$dep_path" "${S_PATHS[$sidx]}")" && rd_ok=1 || rd_ok=0
+            fi
+            if [ "$rd_ok" -ne 1 ]; then
                 NUM_FAILED=$((NUM_FAILED + 1))
                 JOB_STATE[$j]="failed"
                 JOB_REASON[$j]="compiler depfile parse failed"
@@ -786,7 +784,10 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
                 JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
                 key="${JOB_CONTENT_SHA[$j]}_${JOB_MODES[$j]}"
                 lib_path="${OUT_DIR}/${key}.metallib"
-                mv -f "$tmp_lib" "$lib_path"
+                make_atomic_temp "$lib_path"
+                lib_tmp="$LAST_TEMP"
+                cp -- "$tmp_lib" "$lib_tmp"
+                mv -f -- "$lib_tmp" "$lib_path"
                 JOB_STATE[$j]="compiled"
                 JOB_ARTIFACT_SHA[$j]="$(compute_sha256_hex "$lib_path")"
             fi
@@ -808,13 +809,13 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
 done
 
 if [ "$NUM_FAILED" -gt 0 ]; then
-    rm -f "$OUT_ZIG"
-    [ -n "$DEPFILE" ] && rm -f "$DEPFILE"
     write_receipt
     echo "[quicksilver] ERROR: ${NUM_FAILED} AOT precompile target(s) failed (${FAILED_SHADERS# }); refusing to omit broken shaders" >&2
     exit 1
 fi
 
+make_atomic_temp "$OUT_ZIG"
+zig_tmp="$LAST_TEMP"
 {
     cat <<'EOF'
 //! Auto-generated AOT precompiled Metal library table.
@@ -852,8 +853,8 @@ EOF
         j=$((j + 1))
     done
     echo "};"
-} > "${OUT_ZIG}.tmp"
+} > "$zig_tmp"
 
 write_depfile
-mv "${OUT_ZIG}.tmp" "${OUT_ZIG}"
+mv -f -- "$zig_tmp" "$OUT_ZIG"
 write_receipt

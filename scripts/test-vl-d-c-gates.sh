@@ -3,7 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRECOMPILE="$ROOT/scripts/precompile_metallibs.sh"
+READ_DEPFILE="$ROOT/scripts/read_depfile.zig"
 RTX="$ROOT/scripts/test-rtx-3090.sh"
+export ZIG_BIN="${ZIG_BIN:-$(command -v zig)}"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/vl-d-c-gates.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -74,7 +76,7 @@ if [ -n "$mf" ]; then
     *probe*) printf '%s: %s\n' "$out" "$src" > "$mf" ;;
     *)
       esc_clang() {
-        printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/ /\\ /g' -e 's/#/\\#/g' -e 's/\$/\$\$/g'
+        printf '%s' "$1" | sed -e 's/ /\\ /g' -e 's/#/\\#/g' -e 's/\$/\$\$/g'
       }
       line="$(esc_clang "$out"): $(esc_clang "$src")"
       if [ -n "${MOCK_EXTRA_DEP:-}" ]; then
@@ -601,11 +603,18 @@ esac
 printf 'air\n' > "$out"
 if [ -n "$mf" ]; then
   esc_clang() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/ /\\ /g' -e 's/#/\\#/g' -e 's/\$/\$\$/g'
+    printf '%s' "$1" | sed -e 's/ /\\ /g' -e 's/#/\\#/g' -e 's/\$/\$\$/g'
   }
   case "$src" in
     *probe*) printf '%s: %s\n' "$(esc_clang "$out")" "$(esc_clang "$src")" > "$mf" ;;
-    *) printf '%s: %s %s\n' "$(esc_clang "$out")" "$(esc_clang "$src")" "$(esc_clang "$MOCK_HDR")" > "$mf" ;;
+    *)
+      [ -n "${MOCK_SLEEP:-}" ] && sleep "$MOCK_SLEEP"
+      if [ -n "${MOCK_HDR:-}" ]; then
+        printf '%s: %s %s\n' "$(esc_clang "$out")" "$(esc_clang "$src")" "$(esc_clang "$MOCK_HDR")" > "$mf"
+      else
+        printf '%s: %s\n' "$(esc_clang "$out")" "$(esc_clang "$src")" > "$mf"
+      fi
+      ;;
   esac
 fi
 exit 0
@@ -613,11 +622,12 @@ EOF
 chmod 755 "$dep_mock/xcrun" "$dep_mock/metal" "$dep_mock/metallib"
 
 run_zig_dep_case() {
-  local label="$1" shader_rel="$2" hdr_rel="$3" cache_dir="$4"
+  local label="$1" shader_rel="$2" hdr_rel="$3" cache_dir="$4" expect_refusal="${5:-0}"
   local proj="$TMP/zdep-$label"
   local log="$TMP/zdep-$label.log"
   mkdir -p "$proj/scripts" "$proj/$(dirname "$shader_rel")" "$proj/$(dirname "$hdr_rel")"
   cp "$PRECOMPILE" "$proj/scripts/precompile_metallibs.sh"
+  cp "$READ_DEPFILE" "$proj/scripts/read_depfile.zig"
   chmod 755 "$proj/scripts/precompile_metallibs.sh"
   printf 'kernel void k() {}\n' > "$proj/$shader_rel"
   printf '// v1\n' > "$proj/$hdr_rel"
@@ -639,6 +649,15 @@ ZIG
   local rc1=0 rc2=0 rc3=0 n1=0 n2=0 n3=0
   (cd "$proj" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" MOCK_LOG="$log" MOCK_HDR="$proj/$hdr_rel" \
     zig build precompile-only --cache-dir "$cache_dir" >"$TMP/zdep-$label-1.out" 2>&1) || rc1=$?
+  if [ "$expect_refusal" -eq 1 ]; then
+    if [ "$rc1" -ne 0 ] && grep -Fq 'cannot round-trip through Zig DepTokenizer' "$TMP/zdep-$label-1.out"; then
+      pass "C06ae-$label real zig build refuses unrepresentable DepTokenizer path"
+    else
+      fail "C06ae-$label real zig build refuses unrepresentable DepTokenizer path" \
+        "rc=$rc1 out=$(cat "$TMP/zdep-$label-1.out" 2>/dev/null)"
+    fi
+    return
+  fi
   [ -f "$log" ] && n1="$(wc -l < "$log" | tr -d ' ')"
   printf '// v2\n' > "$proj/$hdr_rel"
   (cd "$proj" && env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:$PATH" MOCK_TOOLS="$dep_mock" MOCK_LOG="$log" MOCK_HDR="$proj/$hdr_rel" \
@@ -655,9 +674,9 @@ ZIG
   fi
 }
 
-run_zig_dep_case "hash" "src/s#1.metal" "src/h#d/hdr#1.h" "$TMP/cache#dir"
-run_zig_dep_case "dollar" "src/s\$1.metal" "src/d\$sub/h\$1.h" "$TMP/cache\$dir2"
-run_zig_dep_case "space" "src/my shader.metal" "src/my dir/my hdr.h" "$TMP/cache space"
+run_zig_dep_case "hash" "src/s#1.metal" "src/h#d/hdr#1.h" "$TMP/cache#dir" 1
+run_zig_dep_case "dollar" "src/s\$1.metal" "src/d\$sub/h\$1.h" "$TMP/cache\$dir2" 1
+run_zig_dep_case "space" "src/my shader.metal" "src/my dir/my hdr.h" "$TMP/cache space" 0
 
 mkdir -p "$TMP/bad-bs"
 printf 'kernel void k() {}\n' > "$TMP/bad-bs/bad\\shader.metal"
@@ -718,8 +737,8 @@ if ! command -v xcrun >/dev/null 2>&1 || [ -z "$(xcrun -sdk macosx --find metal 
   fail "C06ah real Metal compiler acceptance tests" "xcrun -sdk macosx --find metal unavailable"
 else
   run_real_repro() {
-    local label="$1" shader_name="$2" shader_body="$3"
-    local dir="$TMP/real-$label"
+    local slug="$1" label="$2" shader_name="$3" shader_body="$4"
+    local dir="$TMP/real-$slug"
     mkdir -p "$dir/src"
     printf '#define HIDDEN_MARKER 1\n' > "$dir/src/hidden.h"
     printf '%s\n' "$shader_body" > "$dir/src/$shader_name"
@@ -754,13 +773,13 @@ PY
     fi
   }
 
-  run_real_repro "C06ah1 real metal #import header enters receipt, depfile, and changes key" "import_probe.metal" \
+  run_real_repro "ah1" "C06ah1 real metal #import header enters receipt, depfile, and changes key" "import_probe.metal" \
 '#include <metal_stdlib>
 using namespace metal;
 #import "hidden.h"
 kernel void uses_hidden(device int* o [[buffer(0)]]) { o[0] = HIDDEN_MARKER; }'
 
-  run_real_repro "C06ah2 real metal raw string R\"(/*)\" before #include enters receipt, depfile, and changes key" "raw_string.metal" \
+  run_real_repro "ah2" "C06ah2 real metal raw string R\"(/*)\" before #include enters receipt, depfile, and changes key" "raw_string.metal" \
 '#include <metal_stdlib>
 using namespace metal;
 constant auto s = R"(
@@ -769,7 +788,7 @@ this raw string has a block comment opener /* and no closer
 #include "hidden.h"
 kernel void uses_hidden(device int* o [[buffer(0)]]) { o[0] = HIDDEN_MARKER + int(s[0]); }'
 
-  run_real_repro "C06ah3 real metal backslash-continued string before #include enters receipt, depfile, and changes key" "cont_string.metal" \
+  run_real_repro "ah3" "C06ah3 real metal backslash-continued string before #include enters receipt, depfile, and changes key" "cont_string.metal" \
 '#include <metal_stdlib>
 using namespace metal;
 constant auto s = "line one \
@@ -777,7 +796,7 @@ constant auto s = "line one \
 #include "hidden.h"
 kernel void uses_hidden(device int* o [[buffer(0)]]) { o[0] = HIDDEN_MARKER + int(s[0]); }'
 
-  run_real_repro "C06ah4 real metal macro #include HDR enters receipt, depfile, and changes key" "macro_inc.metal" \
+  run_real_repro "ah4" "C06ah4 real metal macro #include HDR enters receipt, depfile, and changes key" "macro_inc.metal" \
 '#include <metal_stdlib>
 using namespace metal;
 #define HDR "hidden.h"
@@ -800,6 +819,92 @@ EOF
     fail "C06ah5 real metal missing local include fails closed with no zig or depfile" \
          "exit=$rc err=$(cat "$TMP/real-missing.err" 2>/dev/null || true)"
   fi
+
+  for sub_dir in "x.sdk" "y.xctoolchain"; do
+    sdir="$TMP/real-sub-$sub_dir"
+    mkdir -p "$sdir/src/$sub_dir"
+    printf '#define HIDDEN_MARKER 1\n' > "$sdir/src/$sub_dir/hidden.h"
+    cat > "$sdir/src/sub_hdr.metal" <<EOF
+#include <metal_stdlib>
+using namespace metal;
+#include "${sub_dir}/hidden.h"
+kernel void uses_hidden(device int* o [[buffer(0)]]) { o[0] = HIDDEN_MARKER; }
+EOF
+    rc1=0; rc2=0
+    env -u CI -u QS_REQUIRE_METAL_AOT /bin/bash "$PRECOMPILE" "$sdir/out1" --depfile "$sdir/d1.d" \
+      --shader "$sdir/src/sub_hdr.metal:precise:metal3.2" >"$sdir/r1.out" 2>"$sdir/r1.err" || rc1=$?
+    printf '#define HIDDEN_MARKER 2\n' > "$sdir/src/$sub_dir/hidden.h"
+    env -u CI -u QS_REQUIRE_METAL_AOT /bin/bash "$PRECOMPILE" "$sdir/out2" --depfile "$sdir/d2.d" \
+      --shader "$sdir/src/sub_hdr.metal:precise:metal3.2" >"$sdir/r2.out" 2>"$sdir/r2.err" || rc2=$?
+    if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] \
+       && grep -Fq "${sub_dir}/hidden.h" "$sdir/d1.d" \
+       && python3 - "$sdir/out1" "$sdir/out2" "$sdir/src/$sub_dir/hidden.h" <<'PY'
+import json, os, sys
+r1 = json.load(open(os.path.join(sys.argv[1], "precompiled_metallibs.receipt.json")))
+r2 = json.load(open(os.path.join(sys.argv[2], "precompiled_metallibs.receipt.json")))
+e1, e2 = r1["evidence"][0], r2["evidence"][0]
+hdr = os.path.realpath(sys.argv[3])
+assert [i["path"] for i in e1["includes"]] == [hdr], e1["includes"]
+assert e1["content_sha256"] != e2["content_sha256"], (e1, e2)
+assert e1["key"] != e2["key"], (e1, e2)
+assert e1["artifact_sha256"] != e2["artifact_sha256"], (e1, e2)
+PY
+    then
+      pass "C06ah6-${sub_dir} real metal repo header under ${sub_dir}/ is not dropped"
+    else
+      fail "C06ah6-${sub_dir} real metal repo header under ${sub_dir}/ is not dropped" \
+           "exit=$rc1/$rc2 err1=$(cat "$sdir/r1.err" 2>/dev/null) err2=$(cat "$sdir/r2.err" 2>/dev/null)"
+    fi
+  done
+
+  bad_idx=0
+  for bad_sub in "h#dir" "h\$dir"; do
+    bad_idx=$((bad_idx + 1))
+    bdir="$TMP/real-bad-case-$bad_idx"
+    mkdir -p "$bdir/src/$bad_sub"
+    printf '#define HIDDEN_MARKER 1\n' > "$bdir/src/$bad_sub/hidden.h"
+    cat > "$bdir/src/plain.metal" <<EOF
+#include <metal_stdlib>
+using namespace metal;
+#include "${bad_sub}/hidden.h"
+kernel void uses_hidden(device int* o [[buffer(0)]]) { o[0] = HIDDEN_MARKER; }
+EOF
+    rc=0
+    env -u CI -u QS_REQUIRE_METAL_AOT /bin/bash "$PRECOMPILE" "$bdir/out" --depfile "$bdir/deps.d" \
+      --shader "$bdir/src/plain.metal:precise:metal3.2" 2>"$bdir/r.err" || rc=$?
+    if [ "$rc" -ne 0 ] && grep -Fq 'cannot round-trip through Zig DepTokenizer' "$bdir/r.err" \
+       && grep -Fq 'hidden.h' "$bdir/r.err" && [ ! -f "$bdir/out/precompiled_metallibs.zig" ] && [ ! -f "$bdir/deps.d" ]; then
+      pass "C06ah7-${bad_sub} real metal header under ${bad_sub}/ fails closed naming path"
+    else
+      fail "C06ah7-${bad_sub} real metal header under ${bad_sub}/ fails closed naming path" \
+           "exit=$rc err=$(cat "$bdir/r.err" 2>/dev/null || true)"
+    fi
+  done
+fi
+
+par_out="$TMP/c06ai/out"
+mkdir -p "$TMP/c06ai/src" "$par_out"
+printf 'kernel void ka() {}\n' > "$TMP/c06ai/src/a.metal"
+printf 'kernel void kb() {}\n' > "$TMP/c06ai/src/b.metal"
+printf '// shared\n' > "$TMP/c06ai/src/shared.h"
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:/usr/bin:/bin" MOCK_TOOLS="$dep_mock" MOCK_SLEEP="0.25" MOCK_HDR="$TMP/c06ai/src/shared.h" \
+  /bin/bash "$PRECOMPILE" "$par_out" --depfile "$par_out/deps.d" --shader "$TMP/c06ai/src/a.metal:precise:metal3.2" \
+  >"$TMP/c06ai-a.out" 2>"$TMP/c06ai-a.err" &
+pid_a=$!
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$dep_mock:/usr/bin:/bin" MOCK_TOOLS="$dep_mock" MOCK_SLEEP="0.25" MOCK_HDR="$TMP/c06ai/src/shared.h" \
+  /bin/bash "$PRECOMPILE" "$par_out" --depfile "$par_out/deps.d" --shader "$TMP/c06ai/src/b.metal:precise:metal3.2" \
+  >"$TMP/c06ai-b.out" 2>"$TMP/c06ai-b.err" &
+pid_b=$!
+rc_a=0; wait "$pid_a" || rc_a=$?
+rc_b=0; wait "$pid_b" || rc_b=$?
+leftover_tmps="$(find "$par_out" -maxdepth 1 -name '.*' | wc -l | tr -d ' ')"
+if [ "$rc_a" -eq 0 ] && [ "$rc_b" -eq 0 ] && [ "$leftover_tmps" = "0" ] \
+   && [ -s "$par_out/precompiled_metallibs.zig" ] && [ -s "$par_out/deps.d" ] \
+   && python3 -c "import json; d=json.load(open('$par_out/precompiled_metallibs.receipt.json')); assert len(d['evidence']) == 1, d"; then
+  pass "C06ai concurrent runs into shared OUT_DIR use per-run atomic temps with no collision"
+else
+  fail "C06ai concurrent runs into shared OUT_DIR use per-run atomic temps with no collision" \
+       "rc=$rc_a/$rc_b tmps=$leftover_tmps errA=$(cat "$TMP/c06ai-a.err" 2>/dev/null) errB=$(cat "$TMP/c06ai-b.err" 2>/dev/null)"
 fi
 
 c18_tools="$TMP/c18-tools"
