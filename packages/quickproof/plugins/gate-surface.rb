@@ -8,18 +8,39 @@ module QuickProof
   # path must change nothing outside the gate surface, and every change to the
   # policy.tsv required set against base is reported explicitly.
   module GateSurface
+    def self.format_path(raw_bytes)
+      utf8 = raw_bytes.dup.force_encoding(Encoding::UTF_8)
+      return [utf8, true] if utf8.valid_encoding?
+      escaped = raw_bytes.bytes.map do |b|
+        b >= 0x20 && b <= 0x7e && b != 0x5c ? b.chr(Encoding::UTF_8) : format('\\x%02X', b)
+      end.join
+      [escaped, false]
+    end
+
     def self.check(changed_files, base_policy_text: nil, head_policy_text: nil)
       unless changed_files.is_a?(Array) && changed_files.all? { |f| f.is_a?(String) && !f.empty? }
         raise ArgumentError, 'changed_files must be an array of non-empty path strings'
       end
 
-      norm = changed_files.map { |f| f.sub(%r{\A\./}, '') }.uniq.sort
-      gate_files, non_gate_files = norm.partition { |f| ReceiptV2.gate_surface_path?(f) }
+      raw_norm = changed_files.map { |f| f.b.sub(%r{\A\./}n, ''.b) }.uniq.sort
+      raw_gate, raw_non_gate = raw_norm.partition { |f| ReceiptV2.gate_surface_path?(f) }
+      invalid_paths = []
+      gate_files = raw_gate.map do |raw|
+        disp, ok_utf8 = format_path(raw)
+        invalid_paths << disp unless ok_utf8
+        disp
+      end
+      non_gate_files = raw_non_gate.map do |raw|
+        disp, ok_utf8 = format_path(raw)
+        invalid_paths << disp unless ok_utf8
+        disp
+      end
       mixed = !gate_files.empty? && !non_gate_files.empty?
       errors = []
       if mixed
         errors << "PR mixes gate-surface files (#{gate_files.join(', ')}) with non-gate-surface files (#{non_gate_files.join(', ')})"
       end
+      invalid_paths.each { |p| errors << "non-UTF-8 path in diff: #{p}" }
 
       policy_diff = {'added' => [], 'removed' => [], 'changed' => [], 'has_changes' => false}
       if !base_policy_text.nil? && head_policy_text.nil?
@@ -103,7 +124,7 @@ module QuickProof
 
       diff_out, diff_err, diff_st = Open3.capture3('git', '-C', repo, 'diff', '-z', '--no-renames', '--name-only', mb, head_oid)
       raise ArgumentError, "git diff #{mb}..#{head_oid} failed: #{diff_err.strip}" unless diff_st.success?
-      changed = diff_out.split("\0").reject(&:empty?).map { |p| p.dup.force_encoding(Encoding::UTF_8) }
+      changed = diff_out.b.split("\0".b).reject(&:empty?)
 
       base_pol = git_blob_or_nil(repo, mb, Policy::FILE_NAME)
       head_pol = git_blob_or_nil(repo, head_oid, Policy::FILE_NAME)

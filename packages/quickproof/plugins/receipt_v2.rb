@@ -60,16 +60,19 @@ module QuickProof
       packages/quickproof/quicksilver/homology/
     ].freeze
 
+    GATE_SURFACE_FILES_B = GATE_SURFACE_FILES.map(&:b).freeze
+    GATE_SURFACE_PREFIXES_B = GATE_SURFACE_PREFIXES.map(&:b).freeze
+
     attr_reader :generators, :obligations, :expected_generators, :model_theorems, :policy
 
     def self.gate_surface_path?(rel_path)
       return false unless rel_path.is_a?(String) && !rel_path.empty?
-      norm = rel_path.sub(%r{\A\./}, '')
-      return true if GATE_SURFACE_FILES.include?(norm)
-      return true if GATE_SURFACE_PREFIXES.any? { |p| norm.start_with?(p) }
-      return true if norm.match?(%r{\A(.*/)?targets/[^/]+\.json\z})
-      return true if norm.match?(%r{\A(.*/)?policy\.tsv\z})
-      return true if norm.match?(%r{\A(.*/)?homology-map\.tsv\z})
+      norm = rel_path.b.sub(%r{\A\./}n, ''.b)
+      return true if GATE_SURFACE_FILES_B.include?(norm)
+      return true if GATE_SURFACE_PREFIXES_B.any? { |p| norm.start_with?(p) }
+      return true if norm.match?(%r{\A(.*/)?targets/[^/]+\.json\z}n)
+      return true if norm.match?(%r{\A(.*/)?policy\.tsv\z}n)
+      return true if norm.match?(%r{\A(.*/)?homology-map\.tsv\z}n)
       false
     end
 

@@ -594,6 +594,71 @@ Dir.mktmpdir do |dir|
   utf8_out, _, utf8_st = Open3.capture3('ruby', gs_cli, '--base', base_sha, '--head', utf8_sha, '--repo', repo_dir)
   abort "gate-surface missed non-ASCII workflow path: #{utf8_out}" if utf8_st.success? || !utf8_out.include?(".github/workflows/r\u00e9lease.yml")
 
+  mktree = lambda do |entries|
+    payload = entries.map { |mode, type, oid, name| "#{mode} #{type} #{oid}\t".b + name.b + "\0".b }.join
+    o, e, s = Open3.capture3(git_env, 'git', '-C', repo_dir, 'mktree', '-z', stdin_data: payload)
+    abort "git mktree -z failed: #{e}" unless s.success?
+    o.strip
+  end
+  hash_blob = lambda do |content|
+    o, e, s = Open3.capture3(git_env, 'git', '-C', repo_dir, 'hash-object', '-w', '--stdin', stdin_data: content)
+    abort "git hash-object failed: #{e}" unless s.success?
+    o.strip
+  end
+  commit_tree = lambda do |tree_oid, parent_oid, msg|
+    o, e, s = Open3.capture3(git_env, 'git', '-C', repo_dir, 'commit-tree', tree_oid, '-p', parent_oid, '-m', msg)
+    abort "git commit-tree failed: #{e}" unless s.success?
+    o.strip
+  end
+
+  pol_blob = run_git.call('rev-parse', "#{base_sha}:policy.tsv")
+  pkg_tree = run_git.call('rev-parse', "#{base_sha}:packages")
+  a_blob = hash_blob.call("pub fn a() u32 { return 4; }\n")
+  wf_blob = hash_blob.call("name: bad\n")
+
+  bad_wf_tree = mktree.call([['100644', 'blob', wf_blob, "\xFFevil.yml".b]])
+  gh_tree = mktree.call([['040000', 'tree', bad_wf_tree, 'workflows']])
+  src_tree_mix = mktree.call([['100644', 'blob', a_blob, 'a.zig']])
+  mix_raw_tree = mktree.call([
+    ['040000', 'tree', gh_tree, '.github'],
+    ['040000', 'tree', pkg_tree, 'packages'],
+    ['100644', 'blob', pol_blob, 'policy.tsv'],
+    ['040000', 'tree', src_tree_mix, 'src']
+  ])
+  mix_raw_sha = commit_tree.call(mix_raw_tree, base_sha, 'raw 0xff workflow plus code')
+  mix_raw_json = File.join(dir, 'mix_raw_gs.json')
+  raw_mix_out, raw_mix_err, raw_mix_st = Open3.capture3({'LC_ALL' => 'C'}, 'ruby', gs_cli, '--base', base_sha, '--head', mix_raw_sha, '--repo', repo_dir, '--json-out', mix_raw_json)
+  abort "raw 0xff mixed PR unexpectedly succeeded" if raw_mix_st.success?
+  abort "raw 0xff mixed PR aborted without JSON (#{raw_mix_err})" unless File.exist?(mix_raw_json)
+  mix_raw_doc = JSON.parse(File.read(mix_raw_json))
+  unless mix_raw_doc['ok'] == false && mix_raw_doc['classification'] == 'mixed' && mix_raw_doc['mixed'] == true &&
+         mix_raw_doc['gate_files'] == ['.github/workflows/\\xFFevil.yml'] && mix_raw_doc['non_gate_files'] == ['src/a.zig'] &&
+         mix_raw_doc['errors'].any? { |e| e.include?('PR mixes gate-surface files') } &&
+         mix_raw_doc['errors'].any? { |e| e.include?('non-UTF-8 path in diff') }
+    abort "raw 0xff mixed PR JSON mismatch: #{mix_raw_doc.inspect} (out=#{raw_mix_out})"
+  end
+
+  src_tree_bad = mktree.call([
+    ['100644', 'blob', run_git.call('rev-parse', "#{base_sha}:src/a.zig"), 'a.zig'],
+    ['100644', 'blob', a_blob, "\xFFbad.zig".b]
+  ])
+  code_raw_tree = mktree.call([
+    ['040000', 'tree', pkg_tree, 'packages'],
+    ['100644', 'blob', pol_blob, 'policy.tsv'],
+    ['040000', 'tree', src_tree_bad, 'src']
+  ])
+  code_raw_sha = commit_tree.call(code_raw_tree, base_sha, 'raw 0xff non-gate file')
+  code_raw_json = File.join(dir, 'code_raw_gs.json')
+  _, code_raw_err, code_raw_st = Open3.capture3({'LC_ALL' => 'C'}, 'ruby', gs_cli, '--base', base_sha, '--head', code_raw_sha, '--repo', repo_dir, '--json-out', code_raw_json)
+  abort "raw 0xff code PR unexpectedly succeeded" if code_raw_st.success?
+  abort "raw 0xff code PR aborted without JSON (#{code_raw_err})" unless File.exist?(code_raw_json)
+  code_raw_doc = JSON.parse(File.read(code_raw_json))
+  unless code_raw_doc['ok'] == false && code_raw_doc['classification'] == 'non-gate-only' &&
+         code_raw_doc['non_gate_files'] == ['src/\\xFFbad.zig'] &&
+         code_raw_doc['errors'].any? { |e| e.include?('non-UTF-8 path in diff') }
+    abort "raw 0xff code PR JSON mismatch: #{code_raw_doc.inspect}"
+  end
+
   pvs_cli = File.join(__dir__, 'post-verdict-status.rb')
   status_store = File.join(dir, 'status_store.json')
   green_status_file = File.join(dir, 'green_status.json')
