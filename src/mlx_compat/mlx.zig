@@ -7511,6 +7511,14 @@ pub fn mlx_isfinite(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c
     return 0;
 }
 
+/// Refuses bitwise and shift binary ops (10..14) on floating-point dtypes before allocation or
+/// GPU dispatch. General op/dtype kernel-capability enforcement belongs to KA-3.
+pub fn checkBinaryOpDType(op: u32, dt: ext.DType) ext.Error!void {
+    if (op >= 10 and op <= 14 and isFloatDType(dt)) {
+        return ext.Error.InvalidDType;
+    }
+}
+
 fn runBinaryOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float: bool) c_int {
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
@@ -7518,6 +7526,9 @@ fn runBinaryOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float
 
     var dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
     if (force_float and !isFloatDType(dt)) dt = .float32;
+    checkBinaryOpDType(op, dt) catch {
+        return failErr("mlx binary bitwise/shift op is unsupported for floating-point dtype");
+    };
     if (dt == .bool_ or dt == .uint8 or dt == .int8 or dt == .uint16 or dt == .int16) dt = .int32;
 
     const ab = castBox(ab_raw, dt) catch return -1;

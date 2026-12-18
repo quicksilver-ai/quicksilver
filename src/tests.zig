@@ -3924,3 +3924,22 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         try std.testing.expectEqual(@as(usize, 1), OverflowHooks.set_bufs_calls);
     }
 }
+
+test "#505: mlx.checkBinaryOpDType refuses bitwise and shift ops on float dtypes with InvalidDType" {
+    const float_dts = [_]qs.DType{ .float32, .float16, .bfloat16 };
+    const int_dts = [_]qs.DType{ .int32, .uint32, .int64, .uint64 };
+
+    for (float_dts) |dt| {
+        for (0..10) |op_usize| {
+            try qs.mlx.checkBinaryOpDType(@intCast(op_usize), dt);
+        }
+        for (10..15) |op_usize| {
+            try std.testing.expectError(qs.Error.InvalidDType, qs.mlx.checkBinaryOpDType(@intCast(op_usize), dt));
+        }
+    }
+    for (int_dts) |dt| {
+        for (0..15) |op_usize| {
+            try qs.mlx.checkBinaryOpDType(@intCast(op_usize), dt);
+        }
+    }
+}
