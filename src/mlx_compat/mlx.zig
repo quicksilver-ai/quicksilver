@@ -4457,6 +4457,9 @@ pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
 
 pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
     const rt = getRuntime() catch return failErr("mlx_set_wired_limit: no GPU runtime");
+    if (limit > rt.ctx.dev.info.recommended_working_set_bytes) {
+        return failErr("[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.");
+    }
     res.* = rt.wired_limit.swap(limit, .acq_rel);
     return 0;
 }

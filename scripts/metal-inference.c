@@ -172,6 +172,7 @@ static void runtime(mlx_device dev) {
     OK(mlx_reset_peak_memory());OK(mlx_clear_cache());
     OK(mlx_set_cache_limit(&size,1048576));OK(mlx_set_cache_limit(&size,size));
     OK(mlx_set_memory_limit(&size,1048576));OK(mlx_set_wired_limit(&size,0));
+    assert(mlx_set_wired_limit(&size,SIZE_MAX)!=0); // above the recommended working set: MLX refuses
     int calls=0;
     mlx_closure f=mlx_closure_new_func_payload(identity,&calls,NULL),compiled={0};
     OK(mlx_compile(&compiled,f,false));OK(mlx_closure_free(f));
