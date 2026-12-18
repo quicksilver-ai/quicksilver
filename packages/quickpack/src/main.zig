@@ -3,6 +3,7 @@
 //! and Quicksilver toolchain updates).
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
@@ -98,9 +99,19 @@ const INIT_ENTRYPOINTS_COMMENT =
 ;
 
 fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024)) catch {
-        std.debug.print("qpk: '{s}' not found (run `qpk init` first)\n", .{manifest.MANIFEST_FILE});
-        return error.ManifestNotFound;
+    _ = io;
+    const text = fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => {
+            std.debug.print("qpk: '{s}' not found (run `qpk init` first)\n", .{manifest.MANIFEST_FILE});
+            return error.ManifestNotFound;
+        },
+        else => {
+            std.debug.print("qpk: failed to read '{s}': {s}\n", .{ manifest.MANIFEST_FILE, @errorName(err) });
+            return err;
+        },
     };
     defer allocator.free(text);
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
@@ -220,12 +231,6 @@ fn writeManifest(allocator: std.mem.Allocator, io: std.Io, m: *const manifest.Ma
     const out = try m.serialize(allocator);
     defer allocator.free(out);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = out });
-}
-
-fn writeLockfile(allocator: std.mem.Allocator, io: std.Io, lf: *const manifest.Lockfile) !void {
-    const out = try lf.serialize(allocator);
-    defer allocator.free(out);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = out });
 }
 
 fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -1368,7 +1373,7 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
         };
         const notices_md = try lf.generateNotices(allocator, io, st, proj_name, proj_ver);
         defer allocator.free(notices_md);
-        try fetcher.writeFileNoFollow(allocator, notices_path, notices_md);
+        try fetcher.writeNoticesFile(allocator, notices_path, notices_md);
         std.debug.print("qpk licenses: wrote attribution notices to '{s}'\n", .{notices_path});
     }
 
@@ -1428,7 +1433,7 @@ fn cmdNotices(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     defer allocator.free(notices_md);
 
     if (write_file) {
-        try fetcher.writeFileNoFollow(allocator, out_path, notices_md);
+        try fetcher.writeNoticesFile(allocator, out_path, notices_md);
         std.debug.print("qpk notices: wrote '{s}' ({d} package(s))\n", .{ out_path, lf.entries.items.len });
     } else {
         try std.Io.File.stdout().writeStreamingAll(io, notices_md);
@@ -1619,7 +1624,7 @@ fn cmdPublish(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     }
 
     // Write attribution notices BEFORE creating the annotated git tag!
-    try fetcher.writeFileNoFollow(allocator, notices_dest, notices_md);
+    try fetcher.writeNoticesFile(allocator, notices_dest, notices_md);
     std.debug.print("qpk publish: wrote '{s}'\n", .{notices_dest});
 
     const tag_msg = try std.fmt.allocPrint(allocator, "Release {s}", .{git_tag});

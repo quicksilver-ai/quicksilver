@@ -468,3 +468,94 @@ test "quickformats.decode_cpu: detect GGUF Q4_0 and raw dtype tags" {
     try std.testing.expectError(error.UnsupportedDType, qf.WeightPlan.fromDTypeTag(.f8_e4m3, 2, &.{ 1, 2 }));
     try std.testing.expectError(error.UnsupportedDType, qf.WeightPlan.fromDTypeTag(.float64, 1, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }));
 }
+
+test "golden (pre-fsopen): GgufFile.open loads regular and symlinked GGUF files identically" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const gguf_path = try std.fmt.allocPrint(alloc, "{s}/golden.gguf", .{root});
+    defer alloc.free(gguf_path);
+    const link_path = try std.fmt.allocPrint(alloc, "{s}/golden-link.gguf", .{root});
+    defer alloc.free(link_path);
+
+    var gw = qf.GgufWriter.init(alloc);
+    defer gw.deinit();
+    try gw.addMetadataString("general.architecture", "qwen4");
+    const payload = [_]u8{ 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x40 };
+    const dims = [_]u64{2};
+    try gw.addTensor(.{ .name = "w.weight", .dims = &dims, .ggml_type = .f32, .data = &payload });
+    try gw.writeToFile(alloc, io, gguf_path);
+
+    const c_sym = struct {
+        extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+    };
+    const link_z = try alloc.dupeSentinel(u8, link_path, 0);
+    defer alloc.free(link_z);
+    try std.testing.expectEqual(@as(c_int, 0), c_sym.symlink("golden.gguf", link_z.ptr));
+
+    var f1 = try qf.GgufFile.open(alloc, gguf_path);
+    defer f1.deinit();
+    var f2 = try qf.GgufFile.open(alloc, link_path);
+    defer f2.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), f1.tensorCount());
+    try std.testing.expectEqual(@as(usize, 1), f2.tensorCount());
+    try std.testing.expectEqualStrings("qwen4", f1.getMetadataString("general.architecture").?);
+    try std.testing.expectEqualStrings("qwen4", f2.getMetadataString("general.architecture").?);
+    try std.testing.expectEqualSlices(u8, &payload, f1.tensorBytes("w.weight").?);
+    try std.testing.expectEqualSlices(u8, &payload, f2.tensorBytes("w.weight").?);
+}
+
+test "fsopen (#369, Q01): GgufFile.open refuses FIFO without blocking and refuses 0-byte file before mmap" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // 1. 0-byte file refused before mmap.
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.gguf", .data = "" });
+    const empty_path = try std.fmt.allocPrint(alloc, "{s}/empty.gguf", .{root});
+    defer alloc.free(empty_path);
+    try std.testing.expectError(error.NotRegularFile, qf.GgufFile.open(alloc, empty_path));
+
+    // 2. FIFO refused immediately without hanging (watchdog opens writer after 2s).
+    const fifo_path = try std.fmt.allocPrint(alloc, "{s}/trap.gguf", .{root});
+    defer alloc.free(fifo_path);
+    const fifo_z = try alloc.dupeSentinel(u8, fifo_path, 0);
+    defer alloc.free(fifo_z);
+    const c_fn = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+        extern "c" fn usleep(usec: u32) c_int;
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_fn.mkfifo(fifo_z.ptr, 0o600));
+
+    const WCtx = struct {
+        path_z: [*:0]const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        rescued: std.atomic.Value(bool) = .init(false),
+    };
+    var wctx: WCtx = .{ .path_z = fifo_z.ptr };
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *WCtx) void {
+            var i: usize = 0;
+            while (i < 200) : (i += 1) {
+                if (ctx.done.load(.acquire)) return;
+                _ = c_fn.usleep(10_000);
+            }
+            if (ctx.done.load(.acquire)) return;
+            ctx.rescued.store(true, .release);
+            const fd = std.posix.openatZ(std.posix.AT.FDCWD, ctx.path_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, 0) catch return;
+            _ = std.c.close(fd);
+        }
+    }.run, .{&wctx});
+
+    try std.testing.expectError(error.NotRegularFile, qf.GgufFile.open(alloc, fifo_path));
+    wctx.done.store(true, .release);
+    t.join();
+    try std.testing.expect(!wctx.rescued.load(.acquire));
+}

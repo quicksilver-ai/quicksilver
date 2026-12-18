@@ -8,6 +8,7 @@
 //! - Exact alignment padding (default 32 bytes) between header and tensor payloads and between tensors
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const registry = @import("../registry.zig");
 
 const Allocator = std.mem.Allocator;
@@ -463,36 +464,22 @@ pub const GgufFile = struct {
 
     /// Open and zero-copy `mmap(PROT_READ, MAP_PRIVATE)` a `.gguf` file on disk.
     pub fn open(allocator: Allocator, path: []const u8) GgufError!GgufFile {
-        const path_z = allocator.dupeSentinel(u8, path, 0) catch return error.OutOfMemory;
-        defer allocator.free(path_z);
+        var mapped = fsopen.mapReadOnly(allocator, fsopen.CWD, path, .{
+            .source = .typed,
+            .max_bytes = std.math.maxInt(usize),
+        }) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            fsopen.Error.NotRegular => return error.NotRegularFile,
+            fsopen.Error.TooLarge => return error.Overflow,
+            fsopen.Error.NotFound, fsopen.Error.AccessDenied, fsopen.Error.NotDir, fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.OpenFailed,
+            fsopen.Error.Changed, fsopen.Error.Io => return error.MmapFailed,
+        };
+        errdefer mapped.close();
 
-        const fd = std.posix.openatZ(
-            std.posix.AT.FDCWD,
-            path_z,
-            .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
-            0,
-        ) catch return error.OpenFailed;
-        defer _ = std.c.close(fd);
+        if (mapped.data.len < HEADER_BYTES) return error.InvalidHeader;
 
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return error.StatFailed;
-        // Verify regular file before mmap (directories/pipes return EINVAL).
-        if ((st.mode & std.c.S.IFMT) != std.c.S.IFREG) return error.NotRegularFile;
-        if (st.size < HEADER_BYTES) return error.InvalidHeader;
-        const file_len: usize = std.math.cast(usize, st.size) orelse return error.Overflow;
-
-        const mapped = std.posix.mmap(
-            null,
-            file_len,
-            .{ .READ = true },
-            .{ .TYPE = .PRIVATE },
-            fd,
-            0,
-        ) catch return error.MmapFailed;
-        errdefer std.posix.munmap(mapped);
-
-        var file = try parseBuffer(allocator, mapped);
-        file.mapped = mapped;
+        var file = try parseBuffer(allocator, mapped.data);
+        file.mapped = mapped.data;
         return file;
     }
 

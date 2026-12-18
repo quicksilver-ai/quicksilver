@@ -171,11 +171,18 @@ pub fn createModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
+    const fsopen_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/fsopen/src/fsopen.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const qf_mod = b.createModule(.{
         .root_source_file = dep.path("packages/quickformats/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "fsopen", .module = fsopen_mod }},
     });
     const cabi_error_mod = b.createModule(.{
         .root_source_file = dep.path("packages/quickdevice/src/cabi_error.zig"),
@@ -188,6 +195,7 @@ pub fn createModule(
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
@@ -229,12 +237,21 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // Leaf format library: `quickformats` (pure std-only; zero dependency on `quicksilver`).
+    // Leaf filesystem owner: `fsopen` (std + libc only; zero dependency on other packages).
+    const fsopen_mod = b.addModule("fsopen", .{
+        .root_source_file = b.path("packages/fsopen/src/fsopen.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
+    // Leaf format library: `quickformats` (depends only on `fsopen`).
     const qf_mod = b.addModule("quickformats", .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "fsopen", .module = fsopen_mod }},
     });
 
     const qs_mod = b.addModule("quicksilver", .{
@@ -243,6 +260,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
@@ -274,6 +292,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickformats", .module = qf_mod },
         },
@@ -283,7 +302,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+        },
     });
     const qe_mod = b.addModule("quickengine", .{
         .root_source_file = b.path("packages/quickengine/src/root.zig"),
@@ -310,7 +332,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "cabi_error", .module = cabi_error_mod }},
+        .imports = &.{
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
     });
     qdev_mod.addIncludePath(b.path("packages/quickdevice/src/c"));
     if (target.result.os.tag == .macos) {
@@ -378,6 +403,21 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .sanitize_thread = true,
     });
+    const fsopen_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/fsopen/src/fsopen.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+    });
+    const qf_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{.{ .name = "fsopen", .module = fsopen_tsan_mod }},
+    });
     const qs_tsan_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -385,7 +425,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
-            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "fsopen", .module = fsopen_tsan_mod },
+            .{ .name = "quickformats", .module = qf_tsan_mod },
             .{ .name = "cabi_error", .module = cabi_error_tsan_mod },
         },
     });
@@ -469,6 +510,22 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_quant.step);
     b.step("quickquant-test", "Run QuickQuant headless tests").dependOn(&run_quant.step);
 
+    const fsopen_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/fsopen/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "fsopen", .module = fsopen_mod }},
+    });
+    const fsopen_tests = b.addTest(.{
+        .name = "fsopen-test",
+        .root_module = fsopen_test_mod,
+    });
+    const run_fsopen = b.addRunArtifact(fsopen_tests);
+    const fsopen_test_step = b.step("fsopen-test", "Run fsopen leaf filesystem owner unit tests");
+    fsopen_test_step.dependOn(&run_fsopen.step);
+    test_step.dependOn(fsopen_test_step);
+
     const qsyaml_unit_tests = b.addTest(.{
         .name = "qsyaml-unit-test",
         .root_module = qsyaml_mod,
@@ -515,6 +572,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "devmatch", .module = devmatch_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
     const qpk_tests = b.addTest(.{
@@ -974,6 +1032,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "devmatch", .module = devmatch_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
     qpk_mod.addAnonymousImport("quickpack_skill", .{
@@ -993,6 +1052,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "quickquant", .module = qq_mod },
@@ -1011,7 +1071,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickdevice", .module = qdev_mod }},
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
     });
     const qdev_cli_exe = b.addExecutable(.{
         .name = "quickdevice",

@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const store = @import("store.zig");
 
@@ -640,20 +641,19 @@ fn scanSourceSpdxHeadersRec(
     depth: usize,
 ) Allocator.Error!void {
     if (depth > 32) return;
-    const list = dir.openList() catch return;
-    defer _ = std.c.closedir(list);
+    var it = dir.iterate() catch return;
+    defer it.deinit();
 
-    while (std.c.readdir(list)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".git")) continue;
+    while (it.next() catch null) |ent| {
+        const name = ent.name;
+        if (std.mem.eql(u8, name, ".git")) continue;
         const child_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, name });
         defer allocator.free(child_path);
-        const meta = dir.statChild(name) catch continue;
-        if (meta.ftype == std.c.S.IFDIR) {
+        if (ent.kind == .directory) {
             var sub = dir.openSubdir(name) catch continue;
             defer sub.close();
             try scanSourceSpdxHeadersRec(allocator, report, &sub, depth + 1);
-        } else if (meta.ftype == std.c.S.IFREG and isSourceFileForSpdxScan(name)) {
+        } else if (ent.kind == .file and isSourceFileForSpdxScan(name)) {
             if (dir.readRegularPrefix(name, 4096)) |hdr| {
                 defer allocator.free(hdr);
                 if (extractSpdxFromHeader(hdr)) |spdx| {
@@ -709,11 +709,11 @@ pub fn checkPackageLicense(
     var root_has_mit = false;
     var root_has_apache = false;
 
-    if (dir.openList()) |list| {
-        defer _ = std.c.closedir(list);
-        while (std.c.readdir(list)) |ent| {
-            const name = std.mem.sliceTo(&ent.name, 0);
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+    if (dir.iterate()) |it_val| {
+        var it = it_val;
+        defer it.deinit();
+        while (it.next() catch null) |ent| {
+            const name = ent.name;
             const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, name });
             defer allocator.free(child);
 
@@ -914,12 +914,14 @@ pub fn preserveMonorepoAttribution(
     var dst_dir = store.Dir.openPath(allocator, clean_dst) catch return;
     defer dst_dir.close();
 
+    _ = io;
     var dst_has_license = false;
     var dst_has_notice = false;
-    if (dst_dir.openList()) |d| {
-        defer _ = std.c.closedir(d);
-        while (std.c.readdir(d)) |ent| {
-            const name = std.mem.sliceTo(&ent.name, 0);
+    if (dst_dir.iterate()) |it_val| {
+        var dit = it_val;
+        defer dit.deinit();
+        while (dit.next() catch null) |ent| {
+            const name = ent.name;
             if (isLicenseFileName(name)) dst_has_license = true;
             if (isNoticeFileName(name)) dst_has_notice = true;
         }
@@ -927,11 +929,11 @@ pub fn preserveMonorepoAttribution(
 
     if (dst_has_license and dst_has_notice) return;
 
-    const root_d = src_dir.openList() catch return;
-    defer _ = std.c.closedir(root_d);
+    var root_it = src_dir.iterate() catch return;
+    defer root_it.deinit();
 
-    while (std.c.readdir(root_d)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
+    while (root_it.next() catch null) |ent| {
+        const name = ent.name;
         const want = (!dst_has_license and isLicenseFileName(name)) or (!dst_has_notice and isNoticeFileName(name));
         if (!want) continue;
 
@@ -941,9 +943,7 @@ pub fn preserveMonorepoAttribution(
         };
         defer allocator.free(data);
 
-        const dst_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dst, name });
-        defer allocator.free(dst_path);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst_path, .data = data });
+        try fsopen.replaceFile(allocator, dst_dir.fd, name, data, .{ .source = .project, .max_bytes = 0 });
     }
 }
 
@@ -973,11 +973,11 @@ fn collectMatchingFilesSorted(
         names.deinit(allocator);
     }
 
-    const list = dir.openList() catch return names;
-    defer _ = std.c.closedir(list);
+    var it = dir.iterate() catch return names;
+    defer it.deinit();
 
-    while (std.c.readdir(list)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
+    while (it.next() catch null) |ent| {
+        const name = ent.name;
         const match = if (want_notice) isNoticeFileName(name) else isLicenseFileName(name);
         if (!match) continue;
         const dup = try allocator.dupe(u8, name);

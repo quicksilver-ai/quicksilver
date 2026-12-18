@@ -324,6 +324,52 @@ metal_only = write('parity-metal-only.yaml', 'recipe:\n  name: metal-only\ntarge
 chain, _ = assert_parity('endpoint_miss', profile_apple10, 'cpu', [metal_only], 2)
 assert chain == [], chain
 
+# fsopen (#368, #425, D03-D06): quickdevice CLI refuses FIFOs without hanging,
+# refuses symlinked ./quickdevice.yaml, and declare never overwrites an oversize file.
+fs_dir = os.path.join(work, 'qd-fsopen')
+os.makedirs(fs_dir, exist_ok=True)
+fifo_file = os.path.join(fs_dir, 'trap.yaml')
+os.mkfifo(fifo_file)
+clean_env = {k: v for k, v in os.environ.items() if k not in ('QUICKDEVICE_FILE', 'QPK_DEVICE', 'QPK_DEVICE_FILE', 'QUICKSILVER_DEVICE')}
+clean_env['HOME'] = fs_dir
+
+# D04: show --file <fifo>
+p = subprocess.run([qd_bin, 'show', '--file', fifo_file, '--no-metal'],
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+assert p.returncode != 0 and 'NotRegular' in p.stderr, (p.returncode, p.stderr)
+
+# D05: check --recipe <fifo>
+p = subprocess.run([qd_bin, 'check', '--file', profile_apple10, '--recipe', fifo_file, '--no-metal'],
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+assert p.returncode != 0 and 'NotRegular' in p.stderr, (p.returncode, p.stderr)
+
+# D03: implicit ./quickdevice.yaml FIFO and symlink refused by probe
+proj_fifo = os.path.join(fs_dir, 'quickdevice.yaml')
+os.mkfifo(proj_fifo)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'],
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+assert p.returncode != 0 and 'NotRegular' in p.stderr, (p.returncode, p.stderr)
+os.unlink(proj_fifo)
+
+outside_ov = os.path.join(work, 'outside-ov.yaml')
+with open(outside_ov, 'w') as fh:
+    fh.write('name: outside-ov\n')
+os.symlink(outside_ov, proj_fifo)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'],
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+assert p.returncode != 0 and 'IsSymlink' in p.stderr, (p.returncode, p.stderr)
+os.unlink(proj_fifo)
+
+# D06: declare on >2 MiB file fails closed with TooLarge and does NOT overwrite the user's file
+big_decl = os.path.join(fs_dir, 'big-declare.yaml')
+big_len = 2 * 1024 * 1024 + 64
+with open(big_decl, 'wb') as fh:
+    fh.write(b'# ' + b'x' * (big_len - 2))
+p = subprocess.run([qd_bin, 'declare', '--file', big_decl, '--no-metal', '--tag', 'x'],
+                   cwd=fs_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+assert p.returncode != 0 and 'TooLarge' in p.stderr, (p.returncode, p.stderr)
+assert os.path.getsize(big_decl) == big_len, os.path.getsize(big_decl)
+
 print('qpk/quickdevice parity checks passed')
 PY
 echo 'qpk device profile checks passed'

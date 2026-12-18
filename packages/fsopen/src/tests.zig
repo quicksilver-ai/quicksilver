@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Comprehensive unit test suite for `packages/fsopen`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const fsopen = @import("fsopen");
+
+const testing = std.testing;
+
+const c_test = struct {
+    extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
+    extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+    extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+    extern "c" fn bind(sockfd: c_int, addr: *const anyopaque, addrlen: u32) c_int;
+    extern "c" fn usleep(usec: u32) c_int;
+};
+
+fn tmpRoot(a: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    return std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+}
+
+fn symlinkPath(a: std.mem.Allocator, target: []const u8, path: []const u8) !void {
+    const tz = try a.dupeSentinel(u8, target, 0);
+    defer a.free(tz);
+    const pz = try a.dupeSentinel(u8, path, 0);
+    defer a.free(pz);
+    try testing.expectEqual(@as(c_int, 0), c_test.symlink(tz.ptr, pz.ptr));
+}
+
+fn mkfifoPath(a: std.mem.Allocator, path: []const u8) !void {
+    const pz = try a.dupeSentinel(u8, path, 0);
+    defer a.free(pz);
+    try testing.expectEqual(@as(c_int, 0), c_test.mkfifo(pz.ptr, 0o600));
+}
+
+fn chmodPath(a: std.mem.Allocator, path: []const u8, mode: std.c.mode_t) !void {
+    const pz = try a.dupeSentinel(u8, path, 0);
+    defer a.free(pz);
+    try testing.expectEqual(@as(c_int, 0), c_test.chmod(pz.ptr, mode));
+}
+
+test "fsopen: isSafePathComponent rejects traversal, separators, NUL, and empty" {
+    try testing.expect(fsopen.isSafePathComponent("model-00001-of-00002.safetensors"));
+    try testing.expect(fsopen.isSafePathComponent("libquickmetal.dylib"));
+    try testing.expect(!fsopen.isSafePathComponent(""));
+    try testing.expect(!fsopen.isSafePathComponent("."));
+    try testing.expect(!fsopen.isSafePathComponent(".."));
+    try testing.expect(!fsopen.isSafePathComponent("../secret"));
+    try testing.expect(!fsopen.isSafePathComponent("a/b"));
+    try testing.expect(!fsopen.isSafePathComponent("a\\b"));
+    try testing.expect(!fsopen.isSafePathComponent("/etc/passwd"));
+    try testing.expect(!fsopen.isSafePathComponent("a..b"));
+    try testing.expect(!fsopen.isSafePathComponent("bad\x00name"));
+}
+
+test "fsopen: refuses FIFO, /dev/null, /dev/zero, directory, and UNIX socket without blocking" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    // 1. FIFO with watchdog writer thread: open must fail immediately without blocking.
+    const fifo_path = try std.fmt.allocPrint(a, "{s}/trap.fifo", .{root});
+    defer a.free(fifo_path);
+    try mkfifoPath(a, fifo_path);
+
+    const WatchdogCtx = struct {
+        path: []const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        rescued: std.atomic.Value(bool) = .init(false),
+    };
+    var wctx: WatchdogCtx = .{ .path = fifo_path };
+    const watchdog = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *WatchdogCtx) void {
+            var waited: usize = 0;
+            while (waited < 200) : (waited += 1) {
+                if (ctx.done.load(.acquire)) return;
+                _ = c_test.usleep(10_000);
+            }
+            if (ctx.done.load(.acquire)) return;
+            ctx.rescued.store(true, .release);
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (ctx.path.len < buf.len) {
+                @memcpy(buf[0..ctx.path.len], ctx.path);
+                buf[ctx.path.len] = 0;
+                const z: [*:0]const u8 = buf[0..ctx.path.len :0];
+                const fd = std.posix.openatZ(std.posix.AT.FDCWD, z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, 0) catch return;
+                _ = std.c.close(fd);
+            }
+        }
+    }.run, .{&wctx});
+
+    try testing.expectError(
+        fsopen.Error.NotRegular,
+        fsopen.readAlloc(a, fsopen.CWD, fifo_path, .{ .source = .typed, .max_bytes = 4096 }),
+    );
+    wctx.done.store(true, .release);
+    watchdog.join();
+    try testing.expect(!wctx.rescued.load(.acquire));
+
+    // 2. /dev/null and /dev/zero -> NotRegular
+    try testing.expectError(
+        fsopen.Error.NotRegular,
+        fsopen.readAlloc(a, fsopen.CWD, "/dev/null", .{ .source = .typed, .max_bytes = 4096 }),
+    );
+    try testing.expectError(
+        fsopen.Error.NotRegular,
+        fsopen.readAlloc(a, fsopen.CWD, "/dev/zero", .{ .source = .typed, .max_bytes = 4096 }),
+    );
+
+    // 3. Directory -> NotRegular
+    try tmp.dir.createDirPath(io, "subdir");
+    const sub_path = try std.fmt.allocPrint(a, "{s}/subdir", .{root});
+    defer a.free(sub_path);
+    try testing.expectError(
+        fsopen.Error.NotRegular,
+        fsopen.readAlloc(a, fsopen.CWD, sub_path, .{ .source = .typed, .max_bytes = 4096 }),
+    );
+
+    // 4. UNIX domain socket -> NotRegular
+    const sock_path = try std.fmt.allocPrint(a, "{s}/s.sock", .{root});
+    defer a.free(sock_path);
+    const sfd = c_test.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+    try testing.expect(sfd >= 0);
+    defer _ = std.c.close(sfd);
+    var addr = std.mem.zeroes(std.posix.sockaddr.un);
+    addr.family = std.posix.AF.UNIX;
+    if (sock_path.len < addr.path.len) {
+        @memcpy(addr.path[0..sock_path.len], sock_path);
+        try testing.expectEqual(@as(c_int, 0), c_test.bind(sfd, &addr, @sizeOf(std.posix.sockaddr.un)));
+        try testing.expectError(
+            fsopen.Error.NotRegular,
+            fsopen.readAlloc(a, fsopen.CWD, sock_path, .{ .source = .typed, .max_bytes = 4096 }),
+        );
+    }
+}
+
+test "fsopen: link policy per source, symlink loops, dangling links, parent links, and traversal" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "anchor/sub");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "anchor/real.txt", .data = "real-data" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/ext.txt", .data = "outside-data" });
+
+    const anchor_path = try std.fmt.allocPrint(a, "{s}/anchor", .{root});
+    defer a.free(anchor_path);
+    const leaf_link = try std.fmt.allocPrint(a, "{s}/anchor/leaf-link.txt", .{root});
+    defer a.free(leaf_link);
+    try symlinkPath(a, "real.txt", leaf_link);
+
+    const parent_link = try std.fmt.allocPrint(a, "{s}/anchor/dir-link", .{root});
+    defer a.free(parent_link);
+    try symlinkPath(a, "../outside", parent_link);
+
+    const dangling = try std.fmt.allocPrint(a, "{s}/anchor/dangling.txt", .{root});
+    defer a.free(dangling);
+    try symlinkPath(a, "no-such-target.txt", dangling);
+
+    const loop_a = try std.fmt.allocPrint(a, "{s}/anchor/loop-a", .{root});
+    defer a.free(loop_a);
+    const loop_b = try std.fmt.allocPrint(a, "{s}/anchor/loop-b", .{root});
+    defer a.free(loop_b);
+    try symlinkPath(a, "loop-b", loop_a);
+    try symlinkPath(a, "loop-a", loop_b);
+
+    var anchor = try fsopen.openDir(a, fsopen.CWD, anchor_path, .{ .source = .typed, .max_bytes = 0 });
+    defer anchor.close();
+
+    // `.typed`, `.home_config`, `.entry` follow leaf symlinks.
+    for ([_]fsopen.Source{ .typed, .home_config, .entry }) |src| {
+        const got = try fsopen.readAlloc(a, anchor.fd, "leaf-link.txt", .{ .source = src, .max_bytes = 1024 });
+        defer a.free(got);
+        try testing.expectEqualStrings("real-data", got);
+    }
+
+    // `.project`, `.field`, `.walk` refuse leaf symlinks, parent symlinks, dangling symlinks, absolute paths, and `..`.
+    for ([_]fsopen.Source{ .project, .field, .walk }) |src| {
+        try testing.expectError(fsopen.Error.IsSymlink, fsopen.readAlloc(a, anchor.fd, "leaf-link.txt", .{ .source = src, .max_bytes = 1024 }));
+        try testing.expectError(fsopen.Error.IsSymlink, fsopen.readAlloc(a, anchor.fd, "dir-link/ext.txt", .{ .source = src, .max_bytes = 1024 }));
+        try testing.expectError(fsopen.Error.IsSymlink, fsopen.readAlloc(a, anchor.fd, "dangling.txt", .{ .source = src, .max_bytes = 1024 }));
+        try testing.expectError(fsopen.Error.PathEscape, fsopen.readAlloc(a, anchor.fd, "../outside/ext.txt", .{ .source = src, .max_bytes = 1024 }));
+        try testing.expectError(fsopen.Error.PathEscape, fsopen.readAlloc(a, anchor.fd, "/etc/hosts", .{ .source = src, .max_bytes = 1024 }));
+        try testing.expectError(fsopen.Error.PathEscape, fsopen.readAlloc(a, anchor.fd, "", .{ .source = src, .max_bytes = 1024 }));
+    }
+
+    // `.entry` refuses multi-component paths and traversal.
+    try testing.expectError(fsopen.Error.PathEscape, fsopen.readAlloc(a, anchor.fd, "sub/file.txt", .{ .source = .entry, .max_bytes = 1024 }));
+    try testing.expectError(fsopen.Error.PathEscape, fsopen.readAlloc(a, anchor.fd, "../outside/ext.txt", .{ .source = .entry, .max_bytes = 1024 }));
+
+    // Middle component that is a regular file gives NotDir (not NotFound).
+    try testing.expectError(fsopen.Error.NotDir, fsopen.readAlloc(a, anchor.fd, "real.txt/child", .{ .source = .project, .max_bytes = 1024 }));
+    try testing.expectError(fsopen.Error.NotDir, fsopen.readAlloc(a, anchor.fd, "real.txt/child", .{ .source = .typed, .max_bytes = 1024 }));
+
+    // Symlink loop gives IsSymlink; dangling link under `.typed` gives NotFound.
+    try testing.expectError(fsopen.Error.IsSymlink, fsopen.readAlloc(a, anchor.fd, "loop-a", .{ .source = .typed, .max_bytes = 1024 }));
+    try testing.expectError(fsopen.Error.NotFound, fsopen.readAlloc(a, anchor.fd, "dangling.txt", .{ .source = .typed, .max_bytes = 1024 }));
+}
+
+test "fsopen: exact max_bytes succeeds, max_bytes+1 gives TooLarge, O_NONBLOCK cleared, mapReadOnly refuses size 0" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    const exact_len: usize = 65536 + 13;
+    const exact = try a.alloc(u8, exact_len);
+    defer a.free(exact);
+    @memset(exact, 'K');
+    exact[exact_len - 1] = 'Q';
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact.bin", .data = exact });
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.bin", .data = "" });
+
+    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+
+    // Exact cap succeeds; cap-1 gives TooLarge.
+    const got = try fsopen.readAlloc(a, dir.fd, "exact.bin", .{ .source = .project, .max_bytes = exact_len });
+    defer a.free(got);
+    try testing.expectEqualSlices(u8, exact, got);
+    try testing.expectError(fsopen.Error.TooLarge, fsopen.readAlloc(a, dir.fd, "exact.bin", .{ .source = .project, .max_bytes = exact_len - 1 }));
+
+    // openFile clears O_NONBLOCK before returning File.
+    var f = try fsopen.openFile(a, dir.fd, "exact.bin", .{ .source = .project, .max_bytes = exact_len });
+    defer f.close();
+    const fl = c_test.fcntl(f.fd, std.c.F.GETFL);
+    try testing.expect(fl >= 0);
+    const nonblock_u32: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
+    const nonblock_bit: c_int = @intCast(nonblock_u32);
+    try testing.expectEqual(@as(c_int, 0), fl & nonblock_bit);
+
+    // sha256Stream matches sha256Bytes.
+    const h_stream = try fsopen.sha256StreamHex(&f);
+    const h_bytes = fsopen.sha256BytesHex(exact);
+    try testing.expectEqualStrings(&h_bytes, &h_stream);
+
+    // readPrefix explicitly caps without error.
+    var f2 = try fsopen.openFile(a, dir.fd, "exact.bin", .{ .source = .project, .max_bytes = std.math.maxInt(usize) });
+    defer f2.close();
+    const pfx = try fsopen.readPrefix(a, &f2, 32);
+    defer a.free(pfx);
+    try testing.expectEqual(@as(usize, 32), pfx.len);
+    try testing.expectEqualSlices(u8, exact[0..32], pfx);
+
+    // mapReadOnly works on non-empty regular file and refuses size 0 before mmap.
+    var mapped = try fsopen.mapReadOnly(a, dir.fd, "exact.bin", .{ .source = .typed, .max_bytes = std.math.maxInt(usize) });
+    defer mapped.close();
+    try testing.expectEqualSlices(u8, exact, mapped.data);
+    try testing.expectError(
+        fsopen.Error.NotRegular,
+        fsopen.mapReadOnly(a, dir.fd, "empty.bin", .{ .source = .typed, .max_bytes = std.math.maxInt(usize) }),
+    );
+
+    // On Linux, verify size-0 procfs file reads to EOF through readAlloc.
+    if (builtin.os.tag == .linux) {
+        const proc_data = try fsopen.readAlloc(a, fsopen.CWD, "/proc/self/stat", .{ .source = .typed, .max_bytes = 64 * 1024 });
+        defer a.free(proc_data);
+        try testing.expect(proc_data.len > 0);
+    }
+}
+
+test "fsopen: checkLoadable refuses bare names, @-prefixed names, and FIFOs" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try testing.expectError(
+        fsopen.Error.PathEscape,
+        fsopen.checkLoadable(a, "libquickmetal.dylib", .{ .source = .typed, .max_bytes = std.math.maxInt(usize) }),
+    );
+    try testing.expectError(
+        fsopen.Error.PathEscape,
+        fsopen.checkLoadable(a, "@rpath/libquickmetal.dylib", .{ .source = .typed, .max_bytes = std.math.maxInt(usize) }),
+    );
+
+    const fifo_lib = try std.fmt.allocPrint(a, "{s}/libtrap.dylib", .{root});
+    defer a.free(fifo_lib);
+    try mkfifoPath(a, fifo_lib);
+    try testing.expectError(
+        fsopen.Error.NotRegular,
+        fsopen.checkLoadable(a, fifo_lib, .{ .source = .typed, .max_bytes = std.math.maxInt(usize) }),
+    );
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "libok.dylib", .data = "stub" });
+    const ok_lib = try std.fmt.allocPrint(a, "{s}/libok.dylib", .{root});
+    defer a.free(ok_lib);
+    try fsopen.checkLoadable(a, ok_lib, .{ .source = .typed, .max_bytes = std.math.maxInt(usize) });
+}
+
+test "fsopen: replaceFile preserves mode, refuses project symlinks/FIFOs/dirs, follows typed link once, and cleans stale temps" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/victim.txt", .data = "keep-me" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/inside_target.txt", .data = "inside-keep" });
+
+    const proj_path = try std.fmt.allocPrint(a, "{s}/proj", .{root});
+    defer a.free(proj_path);
+    const out_victim = try std.fmt.allocPrint(a, "{s}/outside/victim.txt", .{root});
+    defer a.free(out_victim);
+    const proj_link = try std.fmt.allocPrint(a, "{s}/proj/link.txt", .{root});
+    defer a.free(proj_link);
+    try symlinkPath(a, "../outside/victim.txt", proj_link);
+    const inside_link = try std.fmt.allocPrint(a, "{s}/proj/inside_link.txt", .{root});
+    defer a.free(inside_link);
+    try symlinkPath(a, "inside_target.txt", inside_link);
+    const proj_dir_link = try std.fmt.allocPrint(a, "{s}/proj/dirlink", .{root});
+    defer a.free(proj_dir_link);
+    try symlinkPath(a, "../outside", proj_dir_link);
+    const proj_fifo = try std.fmt.allocPrint(a, "{s}/proj/out.fifo", .{root});
+    defer a.free(proj_fifo);
+    try mkfifoPath(a, proj_fifo);
+    try tmp.dir.createDirPath(io, "proj/adir");
+
+    var proj = try fsopen.openDir(a, fsopen.CWD, proj_path, .{ .source = .typed, .max_bytes = 0 });
+    defer proj.close();
+
+    // 1. Project write creates missing subdirs and writes regular file.
+    try fsopen.replaceFile(a, proj.fd, "sub/a.txt", "v1\n", .{ .source = .project, .max_bytes = 0 });
+    const a_path = try std.fmt.allocPrint(a, "{s}/proj/sub/a.txt", .{root});
+    defer a.free(a_path);
+    try chmodPath(a, a_path, 0o640);
+
+    // 2. Replacing preserves mode (0o640) and replaces contents atomically.
+    try fsopen.replaceFile(a, proj.fd, "sub/a.txt", "v2\n", .{ .source = .project, .max_bytes = 0 });
+    const got_v2 = try fsopen.readAlloc(a, proj.fd, "sub/a.txt", .{ .source = .project, .max_bytes = 1024 });
+    defer a.free(got_v2);
+    try testing.expectEqualStrings("v2\n", got_v2);
+    const st_v2 = try fsopen.statNoFollow(a, proj.fd, "sub/a.txt");
+    try testing.expectEqual(@as(u32, 0o640), st_v2.mode & 0o777);
+
+    // 3. Project write refuses leaf symlinks (both escaping and in-anchor), parent symlink,
+    //    FIFO, and directory; keeps targets and symlinks intact.
+    try testing.expectError(fsopen.Error.IsSymlink, fsopen.replaceFile(a, proj.fd, "link.txt", "bad", .{ .source = .project, .max_bytes = 0 }));
+    try testing.expectError(fsopen.Error.IsSymlink, fsopen.replaceFile(a, proj.fd, "inside_link.txt", "bad", .{ .source = .project, .max_bytes = 0 }));
+    try testing.expectError(fsopen.Error.IsSymlink, fsopen.replaceFile(a, proj.fd, "dirlink/new.txt", "bad", .{ .source = .project, .max_bytes = 0 }));
+    try testing.expectError(fsopen.Error.NotRegular, fsopen.replaceFile(a, proj.fd, "out.fifo", "bad", .{ .source = .project, .max_bytes = 0 }));
+    try testing.expectError(fsopen.Error.NotRegular, fsopen.replaceFile(a, proj.fd, "adir", "bad", .{ .source = .project, .max_bytes = 0 }));
+    const victim_after = try fsopen.readAlloc(a, fsopen.CWD, out_victim, .{ .source = .typed, .max_bytes = 1024 });
+    defer a.free(victim_after);
+    try testing.expectEqualStrings("keep-me", victim_after);
+    const inside_link_st = try fsopen.statNoFollow(a, proj.fd, "inside_link.txt");
+    try testing.expectEqual(fsopen.Kind.symlink, inside_link_st.kind);
+    const inside_after = try fsopen.readAlloc(a, proj.fd, "inside_target.txt", .{ .source = .project, .max_bytes = 1024 });
+    defer a.free(inside_after);
+    try testing.expectEqualStrings("inside-keep", inside_after);
+
+    // 4. `.typed` replaceFile resolves a single symlink and replaces target in target's parent dir.
+    try fsopen.replaceFile(a, proj.fd, "link.txt", "typed-update", .{ .source = .typed, .max_bytes = 0 });
+    const victim_updated = try fsopen.readAlloc(a, fsopen.CWD, out_victim, .{ .source = .typed, .max_bytes = 1024 });
+    defer a.free(victim_updated);
+    try testing.expectEqualStrings("typed-update", victim_updated);
+    // The symlink itself is preserved.
+    const link_st = try fsopen.statNoFollow(a, proj.fd, "link.txt");
+    try testing.expectEqual(fsopen.Kind.symlink, link_st.kind);
+
+    // 5. removeStaleTemps cleans `.<name>.fsopen-*` without touching other files.
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack.yaml.fsopen-123456", .data = "stale" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.other.fsopen-123456", .data = "keep" });
+    const removed = try fsopen.removeStaleTemps(a, proj.fd, "quickpack.yaml");
+    try testing.expectEqual(@as(usize, 1), removed);
+    try testing.expectError(fsopen.Error.NotFound, fsopen.statNoFollow(a, proj.fd, ".quickpack.yaml.fsopen-123456"));
+    _ = try fsopen.statNoFollow(a, proj.fd, ".other.fsopen-123456");
+}
+
+test "fsopen: iterate does not consume dir_fd and reports no-follow kinds" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "walk/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "walk/a.txt", .data = "hi" });
+    const lpath = try std.fmt.allocPrint(a, "{s}/walk/l.txt", .{root});
+    defer a.free(lpath);
+    try symlinkPath(a, "a.txt", lpath);
+
+    const wpath = try std.fmt.allocPrint(a, "{s}/walk", .{root});
+    defer a.free(wpath);
+    var d = try fsopen.openDir(a, fsopen.CWD, wpath, .{ .source = .typed, .max_bytes = 0 });
+    defer d.close();
+
+    // Iterating twice proves d.fd is not consumed by closedir.
+    var pass: usize = 0;
+    while (pass < 2) : (pass += 1) {
+        var saw_file = false;
+        var saw_dir = false;
+        var saw_link = false;
+        var it = try fsopen.iterate(a, d.fd);
+        defer it.deinit();
+        while (try it.next()) |ent| {
+            if (std.mem.eql(u8, ent.name, "a.txt")) saw_file = ent.kind == .file;
+            if (std.mem.eql(u8, ent.name, "sub")) saw_dir = ent.kind == .directory;
+            if (std.mem.eql(u8, ent.name, "l.txt")) saw_link = ent.kind == .symlink;
+        }
+        try testing.expect(saw_file and saw_dir and saw_link);
+    }
+
+    const link_target = try fsopen.readLinkAt(a, d.fd, "l.txt");
+    defer a.free(link_target);
+    try testing.expectEqualStrings("a.txt", link_target);
+}
+
+test "fsopen: replaceFile and removeStaleTemps handle 255-byte leaf names" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "proj");
+    const proj_path = try std.fmt.allocPrint(a, "{s}/proj", .{root});
+    defer a.free(proj_path);
+    var proj = try fsopen.openDir(a, fsopen.CWD, proj_path, .{ .source = .typed, .max_bytes = 0 });
+    defer proj.close();
+
+    const long_leaf: [255]u8 = @splat('a');
+    try fsopen.replaceFile(a, proj.fd, &long_leaf, "long-v1", .{ .source = .project, .max_bytes = 0 });
+    try fsopen.replaceFile(a, proj.fd, &long_leaf, "long-v2", .{ .source = .project, .max_bytes = 0 });
+
+    const got = try fsopen.readAlloc(a, proj.fd, &long_leaf, .{ .source = .project, .max_bytes = 1024 });
+    defer a.free(got);
+    try testing.expectEqualStrings("long-v2", got);
+
+    // Stale temp uses the same 240-byte capped leaf prefix (total 255 bytes).
+    const stale_name = try std.fmt.allocPrint(a, ".{s}.fsopen-abcdef", .{long_leaf[0..240]});
+    defer a.free(stale_name);
+    try testing.expectEqual(@as(usize, 255), stale_name.len);
+    const stale_sub = try std.fmt.allocPrint(a, "proj/{s}", .{stale_name});
+    defer a.free(stale_sub);
+    try tmp.dir.writeFile(io, .{ .sub_path = stale_sub, .data = "stale" });
+
+    const removed = try fsopen.removeStaleTemps(a, proj.fd, &long_leaf);
+    try testing.expectEqual(@as(usize, 1), removed);
+    try testing.expectError(fsopen.Error.NotFound, fsopen.statNoFollow(a, proj.fd, stale_name));
+    const still_there = try fsopen.readAlloc(a, proj.fd, &long_leaf, .{ .source = .project, .max_bytes = 1024 });
+    defer a.free(still_there);
+    try testing.expectEqualStrings("long-v2", still_there);
+}

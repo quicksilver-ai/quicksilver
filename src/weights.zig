@@ -12,6 +12,7 @@
 //!   tensor view sub-slices the same page-aligned shard `MTLBuffer` in `WrapCache`.
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qf = @import("quickformats");
 const types = @import("types.zig");
 const device = @import("device.zig");
@@ -75,15 +76,8 @@ fn headerError(err: qf.safetensors_meta.Error) Error {
 
 /// Validates that a shard filename from `model.safetensors.index.json` is a bare filename
 /// with no path traversal (`..`), path separators (`/` or `\`), or embedded NUL bytes.
-pub fn isSafeShardFilename(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    if (std.mem.indexOf(u8, name, "..") != null) return false;
-    for (name) |ch| {
-        if (ch == '/' or ch == '\\' or ch == 0) return false;
-    }
-    return true;
-}
+/// Delegated to the single owner `fsopen.isSafePathComponent`.
+pub const isSafeShardFilename = fsopen.isSafePathComponent;
 
 /// Computes the largest page-aligned chunk size `<= dev.info.max_buffer_bytes` for wrapping a
 /// mapped shard into one (or more) backend buffers without exceeding device buffer length limits.
@@ -110,45 +104,14 @@ fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
 }
 
 /// Reads a regular file into an allocated buffer bounded by `max_bytes`.
-/// Returns `null` ONLY if the path does not exist (`FileNotFound`).
+/// Returns `null` ONLY if the path does not exist (`NotFound`).
 fn readRegularFileIfExists(allocator: Allocator, path: []const u8, max_bytes: usize) Error!?[]u8 {
-    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.InvalidShape;
-    const path_z = allocator.dupeSentinel(u8, path, 0) catch return Error.OutOfMemory;
-    defer allocator.free(path_z);
-
-    const fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        path_z,
-        .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true },
-        0,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return null,
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = max_bytes }) catch |err| switch (err) {
+        fsopen.Error.NotFound => return null,
+        fsopen.Error.OutOfMemory => return Error.OutOfMemory,
+        fsopen.Error.PathEscape, fsopen.Error.NotRegular, fsopen.Error.TooLarge => return Error.InvalidShape,
         else => return Error.BufferWrapFailed,
     };
-    defer _ = std.c.close(fd);
-
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0) return Error.BufferWrapFailed;
-    if ((st.mode & std.c.S.IFMT) != std.c.S.IFREG) return Error.InvalidShape;
-    if (st.size < 0) return Error.InvalidShape;
-    const hint_len: usize = std.math.cast(usize, st.size) orelse return Error.InvalidShape;
-    if (hint_len > max_bytes) return Error.InvalidShape;
-
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(allocator);
-    if (hint_len > 0) {
-        out.ensureTotalCapacity(allocator, hint_len) catch return Error.OutOfMemory;
-    }
-
-    var chunk: [16384]u8 = undefined;
-    while (true) {
-        const n = std.posix.read(fd, &chunk) catch return Error.BufferWrapFailed;
-        if (n == 0) break;
-        if (n > max_bytes - out.items.len) return Error.InvalidShape;
-        out.appendSlice(allocator, chunk[0..n]) catch return Error.OutOfMemory;
-    }
-    const owned = out.toOwnedSlice(allocator) catch return Error.OutOfMemory;
-    return owned;
 }
 
 /// Memory-mapped `.safetensors` file (or in-memory buffer for unit tests).
@@ -213,43 +176,23 @@ pub const SafetensorsFile = struct {
     }
 
     fn openIfExists(allocator: Allocator, path: []const u8) Error!?SafetensorsFile {
-        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.InvalidShape;
-        const path_z = allocator.dupeSentinel(u8, path, 0) catch return Error.OutOfMemory;
-        defer allocator.free(path_z);
-
-        const fd = std.posix.openatZ(
-            std.posix.AT.FDCWD,
-            path_z,
-            .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true },
-            0,
-        ) catch |err| switch (err) {
-            error.FileNotFound => return null,
+        var mapped = fsopen.mapReadOnly(allocator, fsopen.CWD, path, .{
+            .source = .typed,
+            .max_bytes = std.math.maxInt(usize),
+        }) catch |err| switch (err) {
+            fsopen.Error.NotFound => return null,
+            fsopen.Error.OutOfMemory => return Error.OutOfMemory,
+            fsopen.Error.PathEscape, fsopen.Error.NotRegular, fsopen.Error.TooLarge => return Error.InvalidShape,
             else => return Error.BufferWrapFailed,
         };
-        defer _ = std.c.close(fd);
+        errdefer mapped.close();
 
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return Error.BufferWrapFailed;
-        // Verify regular file before calling mmap (directories/pipes return EINVAL -> panic).
-        if ((st.mode & std.c.S.IFMT) != std.c.S.IFREG) return Error.InvalidShape;
-        if (st.size < 8) return Error.InvalidShape;
-        const file_len: usize = std.math.cast(usize, st.size) orelse return Error.InvalidShape;
-
-        const mapped = std.posix.mmap(
-            null,
-            file_len,
-            .{ .READ = true },
-            .{ .TYPE = .PRIVATE },
-            fd,
-            0,
-        ) catch return Error.BufferWrapFailed;
-        errdefer std.posix.munmap(mapped);
-
+        if (mapped.data.len < 8) return Error.InvalidShape;
         if (resolveMmapWillneedEnabled()) {
-            std.posix.madvise(mapped.ptr, file_len, std.posix.MADV.WILLNEED) catch {};
+            mapped.adviseWillNeed();
         }
 
-        return try parseBuffer(allocator, mapped, true);
+        return try parseBuffer(allocator, mapped.data, true);
     }
 
     /// Open and `mmap(PROT_READ, MAP_PRIVATE)` a `.safetensors` file on disk with zero copy.
@@ -454,25 +397,32 @@ pub const ShardedSafetensors = struct {
         }
 
         // 3. Fall back to a sole `*.safetensors` file in `dir_path`.
-        const dir_z = allocator.dupeSentinel(u8, dir_path, 0) catch return Error.OutOfMemory;
-        defer allocator.free(dir_z);
+        var dir = fsopen.openDir(allocator, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 }) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return Error.OutOfMemory,
+            else => return Error.BufferWrapFailed,
+        };
+        defer dir.close();
 
-        const dir = std.c.opendir(dir_z.ptr) orelse return Error.BufferWrapFailed;
-        defer _ = std.c.closedir(dir);
+        var it = fsopen.iterate(allocator, dir.fd) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return Error.OutOfMemory,
+            else => return Error.BufferWrapFailed,
+        };
+        defer it.deinit();
 
         var found_name: ?[]u8 = null;
         defer if (found_name) |f| allocator.free(f);
 
-        while (std.c.readdir(dir)) |ent| {
-            if (ent.type == std.c.DT.DIR) continue;
-            const entry_name = std.mem.sliceTo(&ent.name, 0);
-            if (std.mem.eql(u8, entry_name, ".") or std.mem.eql(u8, entry_name, "..")) continue;
-            if (!std.mem.endsWith(u8, entry_name, ".safetensors")) continue;
+        while (it.next() catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return Error.OutOfMemory,
+            else => return Error.BufferWrapFailed,
+        }) |ent| {
+            if (ent.kind == .directory) continue;
+            if (!std.mem.endsWith(u8, ent.name, ".safetensors")) continue;
             if (found_name != null) {
                 // Ambiguous multi-shard directory without `model.safetensors.index.json`.
                 return Error.InvalidShape;
             }
-            found_name = allocator.dupe(u8, entry_name) catch return Error.OutOfMemory;
+            found_name = allocator.dupe(u8, ent.name) catch return Error.OutOfMemory;
         }
 
         const single_name = found_name orelse return Error.BufferWrapFailed;

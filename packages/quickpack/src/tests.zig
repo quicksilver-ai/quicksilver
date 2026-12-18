@@ -3,6 +3,7 @@
 //! round-trips, glob matching, and paranoid supply-chain scanning.
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
@@ -3596,23 +3597,15 @@ test "quickpack.fetcher: sha256Path covers symlinks, nested .git, file modes, de
     // both a real kernel EBADF on an invalidated DIR stream and mid-walk `sha256Path`.
     const dir_c = struct {
         extern "c" fn rewinddir(dir: *std.c.DIR) void;
+        extern "c" fn dirfd(dir: *std.c.DIR) c_int;
     };
-    const pkg_z = try alloc.dupeSentinel(u8, pkg, 0);
-    defer alloc.free(pkg_z);
-    const raw_dir_fd = try std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        pkg_z.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    );
-    const raw_dir = std.c.fdopendir(raw_dir_fd) orelse {
-        _ = std.c.close(raw_dir_fd);
-        return error.TestUnexpectedResult;
-    };
-    defer _ = std.c.closedir(raw_dir);
-    _ = std.c.close(raw_dir_fd);
-    dir_c.rewinddir(raw_dir);
-    try std.testing.expectError(fetcher.FetchError.IoFailed, fetcher.readDirEntry(raw_dir));
+    var raw_dir = try fsopen.openDir(alloc, fsopen.CWD, pkg, .{ .source = .typed, .max_bytes = 0 });
+    defer raw_dir.close();
+    var it = try fsopen.iterate(alloc, raw_dir.fd);
+    defer it.deinit();
+    _ = std.c.close(dir_c.dirfd(it.raw));
+    dir_c.rewinddir(it.raw);
+    try std.testing.expectError(fsopen.Error.Io, it.next());
 
     fetcher.test_fail_readdir = true;
     defer fetcher.test_fail_readdir = false;
@@ -4277,7 +4270,7 @@ test "quickpack.fetcher: verifyGeneration enforces full commit SHA via validateL
     try fetcher.verifyGeneration(alloc, store, &lf);
 }
 
-test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked parent dir, and non-regular files" {
+test "quickpack.fetcher: writeNoticesFile refuses symlink target, symlinked parent dir, and non-regular files" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4295,8 +4288,8 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     const rel_link = try std.fmt.allocPrint(alloc, "{s}/THIRD_PARTY_NOTICES.md", .{root});
     defer alloc.free(rel_link);
     try std.testing.expectError(
-        fetcher.FetchError.PathEscape,
-        fetcher.writeFileNoFollow(alloc, rel_link, "# Third-Party Software Notices\n"),
+        fsopen.Error.IsSymlink,
+        fetcher.writeNoticesFile(alloc, rel_link, "# Third-Party Software Notices\n"),
     );
     const secret_after = try tmp.dir.readFileAlloc(io, "outside/secret.txt", alloc, .limited(4096));
     defer alloc.free(secret_after);
@@ -4309,8 +4302,8 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     const dangling_path = try std.fmt.allocPrint(alloc, "{s}/DANGLING.md", .{root});
     defer alloc.free(dangling_path);
     try std.testing.expectError(
-        fetcher.FetchError.PathEscape,
-        fetcher.writeFileNoFollow(alloc, dangling_path, "x\n"),
+        fsopen.Error.IsSymlink,
+        fetcher.writeNoticesFile(alloc, dangling_path, "x\n"),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside/dangling_target.md", .{}));
 
@@ -4322,8 +4315,8 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     const via_dir_link = try std.fmt.allocPrint(alloc, "{s}/outlink/notices.md", .{root});
     defer alloc.free(via_dir_link);
     try std.testing.expectError(
-        fetcher.FetchError.PathEscape,
-        fetcher.writeFileNoFollow(alloc, via_dir_link, "# Third-Party Software Notices\n"),
+        fsopen.Error.IsSymlink,
+        fetcher.writeNoticesFile(alloc, via_dir_link, "# Third-Party Software Notices\n"),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside/notices.md", .{}));
 
@@ -4331,9 +4324,9 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     try tmp.dir.createDirPath(io, "is_a_dir");
     const dir_target = try std.fmt.allocPrint(alloc, "{s}/is_a_dir", .{root});
     defer alloc.free(dir_target);
-    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, dir_target, "x"));
+    try std.testing.expectError(fsopen.Error.NotRegular, fetcher.writeNoticesFile(alloc, dir_target, "x"));
 
-    // 3b. FIFO at the target path: refused immediately (fstatat classifies non-regular) and never opened.
+    // 3b. FIFO at the target path: refused immediately and never opened.
     const c_fifo = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
@@ -4342,16 +4335,16 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     try std.testing.expectEqual(@as(c_int, 0), c_fifo.mkfifo(fifo_path_z.ptr, 0o600));
     const fifo_path = try std.fmt.allocPrint(alloc, "{s}/trap.fifo", .{root});
     defer alloc.free(fifo_path);
-    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, fifo_path, "x"));
+    try std.testing.expectError(fsopen.Error.NotRegular, fetcher.writeNoticesFile(alloc, fifo_path, "x"));
 
     // 4. Parent component '..' is refused.
-    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, "sub/../x.md", "x"));
+    try std.testing.expectError(fsopen.Error.PathEscape, fetcher.writeNoticesFile(alloc, "sub/../x.md", "x"));
 
-    // 5. Regular file is written normally (and overwritten in place).
+    // 5. Regular file is written normally (atomic temp + rename replacement).
     const ok_path = try std.fmt.allocPrint(alloc, "{s}/notices.md", .{root});
     defer alloc.free(ok_path);
-    try fetcher.writeFileNoFollow(alloc, ok_path, "first\n");
-    try fetcher.writeFileNoFollow(alloc, ok_path, "second\n");
+    try fetcher.writeNoticesFile(alloc, ok_path, "first\n");
+    try fetcher.writeNoticesFile(alloc, ok_path, "second\n");
     const got = try tmp.dir.readFileAlloc(io, "notices.md", alloc, .limited(4096));
     defer alloc.free(got);
     try std.testing.expectEqualStrings("second\n", got);
@@ -4362,7 +4355,7 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     defer alloc.free(cwd);
     const abs_ok = try std.fmt.allocPrint(alloc, "{s}/{s}/abs_notices.md", .{ cwd, root });
     defer alloc.free(abs_ok);
-    try fetcher.writeFileNoFollow(alloc, abs_ok, "abs-regular\n");
+    try fetcher.writeNoticesFile(alloc, abs_ok, "abs-regular\n");
     const abs_ok_read = try tmp.dir.readFileAlloc(io, "abs_notices.md", alloc, .limited(4096));
     defer alloc.free(abs_ok_read);
     try std.testing.expectEqualStrings("abs-regular\n", abs_ok_read);
@@ -4372,10 +4365,61 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("outside/secret.txt", abs_link_target.ptr));
     const abs_link = try std.fmt.allocPrint(alloc, "{s}/{s}/ABS_LINK.md", .{ cwd, root });
     defer alloc.free(abs_link);
-    try std.testing.expectError(fetcher.FetchError.PathEscape, fetcher.writeFileNoFollow(alloc, abs_link, "x\n"));
+    try std.testing.expectError(fsopen.Error.IsSymlink, fetcher.writeNoticesFile(alloc, abs_link, "x\n"));
     const abs_secret_after = try tmp.dir.readFileAlloc(io, "outside/secret.txt", alloc, .limited(4096));
     defer alloc.free(abs_secret_after);
     try std.testing.expectEqualStrings("EXTERNAL-SECRET\n", abs_secret_after);
+}
+
+test "fsopen (#451): recipe.loadFromFile and loadDeviceProfileFile refuse FIFO without blocking" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    const fifo_path = try std.fmt.allocPrint(alloc, "{s}/trap.yaml", .{root});
+    defer alloc.free(fifo_path);
+    const fifo_z = try alloc.dupeSentinel(u8, fifo_path, 0);
+    defer alloc.free(fifo_z);
+    const c_fn = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+        extern "c" fn usleep(usec: u32) c_int;
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_fn.mkfifo(fifo_z.ptr, 0o600));
+
+    const WCtx = struct {
+        path_z: [*:0]const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        rescued: std.atomic.Value(bool) = .init(false),
+    };
+    var wctx: WCtx = .{ .path_z = fifo_z.ptr };
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *WCtx) void {
+            var i: usize = 0;
+            while (i < 200) : (i += 1) {
+                if (ctx.done.load(.acquire)) return;
+                _ = c_fn.usleep(10_000);
+            }
+            if (ctx.done.load(.acquire)) return;
+            ctx.rescued.store(true, .release);
+            const fd = std.posix.openatZ(std.posix.AT.FDCWD, ctx.path_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, 0) catch return;
+            _ = std.c.close(fd);
+        }
+    }.run, .{&wctx});
+
+    try std.testing.expectError(fsopen.Error.NotRegular, recipe.Recipe.loadFromFile(alloc, io, fifo_path));
+    var owned: recipe.OwnedHostProbe = .{
+        .endpoint = try alloc.dupe(u8, "cpu"),
+        .device = try alloc.dupe(u8, "dev-a"),
+    };
+    defer owned.deinit(alloc);
+    try std.testing.expectError(fsopen.Error.NotRegular, recipe.loadDeviceProfileFile(alloc, io, fifo_path, &owned, true));
+
+    wctx.done.store(true, .release);
+    t.join();
+    try std.testing.expect(!wctx.rescued.load(.acquire));
 }
 
 test "quickpack.runner: qpk run exports dep env and entrypoints only for dependencies matching active endpoint" {

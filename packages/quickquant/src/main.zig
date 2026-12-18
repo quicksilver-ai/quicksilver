@@ -10,6 +10,7 @@
 //! - `qquant eval-kld <ref.f32> <quant.f32> --vocab <V>`      Evaluate KLD/JSD/top-1/top-5 on logit dumps
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qs = @import("quicksilver");
 const qq = @import("quickquant");
 
@@ -264,9 +265,15 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("qquant eval-kld: --vocab must be > 0\n", .{});
             std.process.exit(1);
         }
-        const ref_raw = try std.Io.Dir.cwd().readFileAlloc(io, args[2], gpa, .limited(512 * 1024 * 1024));
+        const ref_raw = try fsopen.readAlloc(gpa, fsopen.CWD, args[2], .{
+            .source = .typed,
+            .max_bytes = 512 * 1024 * 1024,
+        });
         defer gpa.free(ref_raw);
-        const q_raw = try std.Io.Dir.cwd().readFileAlloc(io, args[3], gpa, .limited(512 * 1024 * 1024));
+        const q_raw = try fsopen.readAlloc(gpa, fsopen.CWD, args[3], .{
+            .source = .typed,
+            .max_bytes = 512 * 1024 * 1024,
+        });
         defer gpa.free(q_raw);
         if (ref_raw.len != q_raw.len or (ref_raw.len % 4) != 0) return error.InvalidShape;
         const n_f32 = ref_raw.len / 4;
