@@ -250,12 +250,16 @@ def parse(provider, stdout, stderr):
     return outputs, reached & native, devices[0]
 
 
-def run(tmp,inc,lib,provider):
+def build(tmp,inc,lib,provider):
     binary=tmp/provider
     old='window_size' not in (inc/'mlx/c/fast.h').read_text()
     subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),'-I'+str(inc),'-I'+str(tmp),
                     str(here/'parity.c'),'-L'+str(lib),'-l'+provider,'-Wl,-rpath,'+str(lib),'-o',str(binary)],check=True)
-    p=subprocess.run([binary],env=child_env,capture_output=True,text=True)
+    return binary
+
+
+def run(binary, provider, env):
+    p=subprocess.run([binary],env=env,capture_output=True,text=True)
     if p.returncode:
         sys.exit(provider+' failed: '+p.stderr[-700:])
     return parse(provider, p.stdout, p.stderr)
@@ -359,22 +363,31 @@ with tempfile.TemporaryDirectory() as path:
     # The providers run with no tuning variables, so a local run tests what CI tests.
     tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
     print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
-    child_env = dict({k: v for k, v in os.environ.items() if k not in tuning}, QUICKSILVER_MATH_ORDER='mlx')
-    ref,stock_calls,stock_device=run(tmp,stock/'include',stock/'lib','mlxc')
-    actual,native_calls,native_device=run(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
-    print(f'mlxc device: {stock_device}\nquicksilver device: {native_device}')
-    failed = compare(ref, actual, stock_device, native_device)
-    both = stock_calls & native_calls
-    print(f'Executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
-    print('Unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
-    if native - both != set(UNCALLABLE):
-        sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
-                 f'unreached: {sorted(native - both)}')
-    mapped = {line.split('\t')[0] for line in test_map.read_text().splitlines()
-              if 'stock comparison' in line.split('\t')[1]} & native
-    if mapped != both:
-        sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    for name, message in failed:
-        print(name, message)
-    print(len(ids)-len(failed),'of',len(ids),'identical cases')
-    sys.exit(bool(failed))
+    clean = {k: v for k, v in os.environ.items() if k not in tuning}
+    ref,stock_calls,stock_device=run(build(tmp,stock/'include',stock/'lib','mlxc'),'mlxc',clean)
+    print(f'mlxc device: {stock_device}')
+    quicksilver = build(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
+    # The mlx_* ABI always runs MLX's order, whatever the process default, so quicksilver runs
+    # once per default and each run must equal MLX.
+    any_failed = False
+    for order in (None, 'mlx', 'fast_lossless'):
+        env = dict(clean, QUICKSILVER_MATH_ORDER=order) if order else clean
+        actual,native_calls,native_device=run(quicksilver,'quicksilver',env)
+        label = f'QUICKSILVER_MATH_ORDER={order or "unset"}'
+        print(f'{label}: quicksilver device: {native_device}')
+        failed = compare(ref, actual, stock_device, native_device)
+        both = stock_calls & native_calls
+        print(f'{label}: executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
+        print(f'{label}: unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
+        if native - both != set(UNCALLABLE):
+            sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
+                     f'unreached: {sorted(native - both)}')
+        mapped = {line.split('\t')[0] for line in test_map.read_text().splitlines()
+                  if 'stock comparison' in line.split('\t')[1]} & native
+        if mapped != both:
+            sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
+        for name, message in failed:
+            print(f'{label}: {name} {message}')
+        print(f'{label}: {len(ids)-len(failed)} of {len(ids)} identical cases')
+        any_failed |= bool(failed)
+    sys.exit(any_failed)
