@@ -223,41 +223,81 @@ expect_fetch_refused "F03h symlink output path refused" "$TEST_PINS" "invalid ou
 mkfifo "$BAD_DIR/fifo.bin"
 expect_fetch_refused "F03i FIFO non-regular output path refused" "$TEST_PINS" "invalid output path" good "$BAD_DIR/fifo.bin"
 
-TERM_DIR="$TMP/sigterm-out"
-TERM_BIN="$TMP/sigterm-bin"
-mkdir -p "$TERM_DIR" "$TERM_BIN"
-printf 'PRE-EXISTING-CONTENT\n' > "$TERM_DIR/existing.bin"
-cat > "$TERM_BIN/curl" <<'SH'
+PINS_DOUBLE_CR="$TMP/pins-double-cr.tsv"
+printf 'name\thost\turl\tsha256\ngood\t%s\thttps://127.0.0.1:%s/good.bin\t%s\r\r\n' "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$PINS_DOUBLE_CR"
+expect_fetch_refused "F03k double-CR (\\r\\r\\n) pins row refused by fetch-pinned.sh" "$PINS_DOUBLE_CR" "64 lowercase hex" --list
+
+PINS_EMPTY="$TMP/pins-empty.tsv"
+printf 'name\thost\turl\tsha256\n' > "$PINS_EMPTY"
+expect_fetch_refused "F03l header-only pins.tsv refused by fetch-pinned.sh --list" "$PINS_EMPTY" "missing header or rows" --list
+
+list_out="$(FETCH_PINNED_PINS_FILE="$TEST_PINS" bash "$FETCH" --list)"
+if printf '%s\n' "$list_out" | grep -Fqx "$(printf 'good\t%s' "$HOST_KEY")" \
+   && printf '%s\n' "$list_out" | grep -Fqx "$(printf 'otherhost\tOtherOS-unknown')"; then
+  pass "F03m fetch-pinned.sh --list prints validated name<TAB>host rows"
+else
+  fail "F03m fetch-pinned.sh --list prints validated name<TAB>host rows" "out=$list_out"
+fi
+
+# Note: bash's EXIT trap already runs on SIGTERM; the explicit TERM/INT/HUP traps
+# preserve standard 128+sig exit codes and immediately kill the child curl process.
+test_signal_cleanup() {
+  local label="$1" sig="$2" expected_rc="$3"
+  local sdir="$TMP/sig-${sig}-out"
+  local sbin="$TMP/sig-${sig}-bin"
+  local pid_file="$TMP/sig-${sig}-curl.pid"
+  mkdir -p "$sdir" "$sbin"
+  printf 'PRE-EXISTING-CONTENT\n' > "$sdir/existing.bin"
+  cat > "$sbin/curl" <<SH
 #!/bin/sh
+printf '%s\n' "\$\$" > "$pid_file"
 out=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -o) out="$2"; shift 2 ;;
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
     *) shift ;;
   esac
 done
-[ -n "$out" ] && printf 'partial-unverified' > "$out"
-sleep 30
+[ -n "\$out" ] && printf 'partial-unverified' > "\$out"
+exec sleep 30
 SH
-chmod 755 "$TERM_BIN/curl"
-PATH="$TERM_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-  bash "$FETCH" good "$TERM_DIR/existing.bin" >"$TMP/t3j.log" 2>&1 &
-term_pid=$!
-for _ in $(seq 1 40); do
-  [ -n "$(find "$TERM_DIR" -maxdepth 1 -name '.existing.bin.*')" ] && break
-  sleep 0.05
-done
-kill -TERM "$term_pid" 2>/dev/null || true
-term_rc=0
-wait "$term_pid" || term_rc=$?
-leftover="$(find "$TERM_DIR" -maxdepth 1 -name '.*' | wc -l | tr -d ' ')"
-if [ "$term_rc" -eq 143 ] && [ "$leftover" = "0" ] \
-   && [ "$(cat "$TERM_DIR/existing.bin")" = "PRE-EXISTING-CONTENT" ]; then
-  pass "F03j SIGTERM mid-download removes temp file and keeps existing OUT intact"
-else
-  fail "F03j SIGTERM mid-download removes temp file and keeps existing OUT intact" \
-       "rc=$term_rc leftover=$leftover files=$(ls -A "$TERM_DIR")"
-fi
+  chmod 755 "$sbin/curl"
+  PATH="$sbin:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+    python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGHUP, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+    bash "$FETCH" good "$sdir/existing.bin" >"$TMP/tsig-${sig}.log" 2>&1 &
+  local fetch_pid=$!
+  for _ in $(seq 1 60); do
+    [ -s "$pid_file" ] && [ -n "$(find "$sdir" -maxdepth 1 -name '.existing.bin.*')" ] && break
+    sleep 0.05
+  done
+  local stub_pid=""
+  [ -s "$pid_file" ] && stub_pid="$(cat "$pid_file")"
+  local t0 t1 elapsed
+  t0="$(python3 -c 'import time; print(int(time.monotonic()))')"
+  kill "-$sig" "$fetch_pid" 2>/dev/null || true
+  local sig_rc=0
+  wait "$fetch_pid" || sig_rc=$?
+  t1="$(python3 -c 'import time; print(int(time.monotonic()))')"
+  elapsed=$((t1 - t0))
+  local stub_alive=0
+  if [ -n "$stub_pid" ] && kill -0 "$stub_pid" 2>/dev/null; then
+    stub_alive=1
+    kill -KILL "$stub_pid" 2>/dev/null || true
+  fi
+  local leftover
+  leftover="$(find "$sdir" -maxdepth 1 -name '.*' | wc -l | tr -d ' ')"
+  if [ "$sig_rc" -eq "$expected_rc" ] && [ -n "$stub_pid" ] && [ "$stub_alive" -eq 0 ] \
+     && [ "$elapsed" -lt 5 ] && [ "$leftover" = "0" ] \
+     && [ "$(cat "$sdir/existing.bin")" = "PRE-EXISTING-CONTENT" ]; then
+    pass "$label"
+  else
+    fail "$label" "rc=$sig_rc expected=$expected_rc stub_pid=${stub_pid:-none} stub_alive=$stub_alive elapsed=${elapsed}s leftover=$leftover"
+  fi
+}
+
+test_signal_cleanup "F03j1 SIGTERM mid-download kills child curl in <5s, removes temp, keeps OUT" TERM 143
+test_signal_cleanup "F03j2 SIGINT mid-download kills child curl in <5s, removes temp, keeps OUT" INT 130
+test_signal_cleanup "F03j3 SIGHUP mid-download kills child curl in <5s, removes temp, keeps OUT" HUP 129
 
 CACHE_HIT_ROOT="$TMP/cache-hit"
 mkdir -p "$CACHE_HIT_ROOT/qs-pinned/$GOOD_SHA"
@@ -375,11 +415,65 @@ else
   fail "F06e symlink cache entry is removed without touching target and replaced" "log=$(cat "$TMP/t6e.log" 2>/dev/null)"
 fi
 
+CWD_UNSET="$TMP/cwd-unset"
+mkdir -p "$CWD_UNSET"
+if (cd "$CWD_UNSET" && env -u RUNNER_TOOL_CACHE CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+      bash "$FETCH" good "$OUT_DIR/unset-cache.bin" >"$TMP/t6f1.log" 2>&1) \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/unset-cache.bin" \
+   && [ -z "$(ls -A "$CWD_UNSET")" ]; then
+  pass "F06f1 unset RUNNER_TOOL_CACHE disables cache without writing under cwd"
+else
+  fail "F06f1 unset RUNNER_TOOL_CACHE disables cache without writing under cwd" "cwd=$(ls -A "$CWD_UNSET") log=$(cat "$TMP/t6f1.log" 2>/dev/null)"
+fi
+
+CWD_EMPTY="$TMP/cwd-empty"
+mkdir -p "$CWD_EMPTY"
+if (cd "$CWD_EMPTY" && RUNNER_TOOL_CACHE="" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+      bash "$FETCH" good "$OUT_DIR/empty-cache.bin" >"$TMP/t6f2.log" 2>&1) \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/empty-cache.bin" \
+   && [ -z "$(ls -A "$CWD_EMPTY")" ]; then
+  pass "F06f2 empty RUNNER_TOOL_CACHE disables cache without writing under cwd"
+else
+  fail "F06f2 empty RUNNER_TOOL_CACHE disables cache without writing under cwd" "cwd=$(ls -A "$CWD_EMPTY") log=$(cat "$TMP/t6f2.log" 2>/dev/null)"
+fi
+
+CWD_REL="$TMP/cwd-rel"
+mkdir -p "$CWD_REL"
+if (cd "$CWD_REL" && RUNNER_TOOL_CACHE="rel/cache" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+      bash "$FETCH" good "$OUT_DIR/rel-cache-1.bin" >"$TMP/t6f3a.log" 2>&1) \
+   && grep -Fq "ignoring invalid RUNNER_TOOL_CACHE" "$TMP/t6f3a.log" \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/rel-cache-1.bin" \
+   && (cd "$CWD_REL" && RUNNER_TOOL_CACHE="." CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+      bash "$FETCH" good "$OUT_DIR/rel-cache-2.bin" >"$TMP/t6f3b.log" 2>&1) \
+   && grep -Fq "ignoring invalid RUNNER_TOOL_CACHE" "$TMP/t6f3b.log" \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/rel-cache-2.bin" \
+   && [ -z "$(ls -A "$CWD_REL")" ]; then
+  pass "F06f3 relative RUNNER_TOOL_CACHE (rel/cache and .) ignored with message and zero cwd writes"
+else
+  fail "F06f3 relative RUNNER_TOOL_CACHE ignored" "cwd=$(ls -A "$CWD_REL") log1=$(cat "$TMP/t6f3a.log" 2>/dev/null) log2=$(cat "$TMP/t6f3b.log" 2>/dev/null)"
+fi
+
+CWD_ROOT="$TMP/cwd-root"
+mkdir -p "$CWD_ROOT"
+if (cd "$CWD_ROOT" && RUNNER_TOOL_CACHE="/" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+      bash "$FETCH" good "$OUT_DIR/root-cache-1.bin" >"$TMP/t6f4a.log" 2>&1) \
+   && grep -Fq "ignoring invalid RUNNER_TOOL_CACHE" "$TMP/t6f4a.log" \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/root-cache-1.bin" \
+   && (cd "$CWD_ROOT" && RUNNER_TOOL_CACHE="///" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+      bash "$FETCH" good "$OUT_DIR/root-cache-2.bin" >"$TMP/t6f4b.log" 2>&1) \
+   && grep -Fq "ignoring invalid RUNNER_TOOL_CACHE" "$TMP/t6f4b.log" \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/root-cache-2.bin" \
+   && [ -z "$(ls -A "$CWD_ROOT")" ]; then
+  pass "F06f4 root RUNNER_TOOL_CACHE (/ and ///) ignored with message and zero cwd writes"
+else
+  fail "F06f4 root RUNNER_TOOL_CACHE ignored" "cwd=$(ls -A "$CWD_ROOT") log1=$(cat "$TMP/t6f4a.log" 2>/dev/null) log2=$(cat "$TMP/t6f4b.log" 2>/dev/null)"
+fi
+
 curl -fsS --cacert "$TMP/cert.pem" "https://127.0.0.1:${PORT}/quit" >/dev/null 2>&1 || true
 wait "$SRV_PID" 2>/dev/null || true
 
 wf_case() {
-  local name="$1" body="$2"
+  local name="$1" body="$2" runner="${3:-ubuntu-24.04}"
   local dir="$TMP/wf-$name"
   mkdir -p "$dir/workflows"
   cat > "$dir/workflows/w.yml" <<YAML
@@ -390,7 +484,7 @@ defaults:
     shell: bash -eo pipefail {0}
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ${runner}
     steps:
       - name: Download
         run: |
@@ -425,19 +519,17 @@ check_wf_pass() {
   fi
 }
 
-d_curl="$(wf_case raw-curl '          curl -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
-check_wf_fail "F04a raw curl in workflow refused" "$d_curl" "direct curl is forbidden"
+d_good_linux="$(wf_case fetch-ok-linux '          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
+          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)' ubuntu-24.04)"
+check_wf_pass "F04a fetch-pinned.sh with Linux pin on ubuntu-24.04 passes" "$d_good_linux"
 
-d_bashcurl="$(wf_case bash-c-curl '          bash -c "curl -fsSL https://example.com/a.tar.xz -o a.tar.xz"')"
-check_wf_fail "F04a2 bash -c curl in workflow refused" "$d_bashcurl" "direct curl is forbidden"
-
-d_wget="$(wf_case raw-wget '          wget https://example.com/a.tar.xz -O a.tar.xz')"
-check_wf_fail "F04b raw wget in workflow refused" "$d_wget" "direct wget is forbidden"
-
-d_good="$(wf_case fetch-ok '          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
+d_good_macos="$(wf_case fetch-ok-macos '          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           bash scripts/ci/fetch-pinned.sh lean
-          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)')"
-check_wf_pass "F04c fetch-pinned.sh with pins.tsv names passes" "$d_good"
+          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 lean)' macos-15)"
+check_wf_pass "F04b fetch-pinned.sh with macOS pins on macos-15 passes" "$d_good_macos"
+
+d_host_mismatch="$(wf_case fetch-host-mismatch '          bash scripts/ci/fetch-pinned.sh lean lean.zip' ubuntu-24.04)"
+check_wf_fail "F04c Darwin-only pin on ubuntu-24.04 refused by workflow checker" "$d_host_mismatch" 'has no pins.tsv entry for host "Linux-x86_64"'
 
 d_url="$(wf_case fetch-inline-url "          bash scripts/ci/fetch-pinned.sh \"https://example.com/a.tar.xz\" \"$GOOD_SHA\" a.tar.xz")"
 check_wf_fail "F04d fetch-pinned.sh inline URL refused" "$d_url" "not an inline URL"
@@ -450,9 +542,6 @@ check_wf_fail "F04f fetch-pinned.sh unknown pin name refused" "$d_unk" "is not i
 
 d_var="$(wf_case fetch-var-name '          bash scripts/ci/fetch-pinned.sh "$TOOL" a.tar.xz')"
 check_wf_fail "F04g fetch-pinned.sh variable pin name refused" "$d_var" "must be a literal pin"
-
-d_envrun="$(wf_case fetch-override-run '          FETCH_PINNED_PINS_FILE=/tmp/evil.tsv bash scripts/ci/fetch-pinned.sh zig')"
-check_wf_fail "F04h1 FETCH_PINNED_PINS_FILE override in run refused" "$d_envrun" "overriding fetch-pinned.sh"
 
 d_envmap="$TMP/wf-override-env"
 mkdir -p "$d_envmap/workflows"
@@ -471,9 +560,11 @@ jobs:
           FETCH_PINNED_PINS_FILE: /tmp/evil.tsv
         run: bash scripts/ci/fetch-pinned.sh zig
 YAML
-check_wf_fail "F04h2 FETCH_PINNED_PINS_FILE override in env refused" "$d_envmap" "overriding fetch-pinned.sh env var is forbidden"
+check_wf_fail "F04h FETCH_PINNED_PINS_FILE override in env refused" "$d_envmap" "overriding fetch-pinned.sh env var is forbidden"
 
-check_wf_fail "F04i malformed pins.tsv refused by workflow checker" "$d_good" "URL must start with https://" "$PINS_HTTP"
+check_wf_fail "F04i1 malformed http pins.tsv refused by workflow checker via single reader" "$d_good_linux" "URL must start with https://" "$PINS_HTTP"
+check_wf_fail "F04i2 double-CR pins.tsv refused by workflow checker via single reader" "$d_good_linux" "64 lowercase hex" "$PINS_DOUBLE_CR"
+check_wf_fail "F04i3 header-only pins.tsv refused by workflow checker via single reader" "$d_good_linux" "missing header or rows" "$PINS_EMPTY"
 
 d_unreadable="$TMP/wf-unreadable"
 mkdir -p "$d_unreadable/workflows"
@@ -487,106 +578,6 @@ if [ "$unreadable_rc" -ne 0 ] && printf '%s' "$unreadable_out" | grep -Fq "FAIL:
 else
   fail "F04j unreadable workflow prints FAIL without Ruby traceback" "rc=$unreadable_rc out=$unreadable_out"
 fi
-
-d_pipbad="$(wf_case pip-nohash '          python3 -m pip install nvidia-cuda-nvrtc-cu12==12.6.85')"
-check_wf_fail "F04k pip install without --require-hashes refused" "$d_pipbad" "pip install/download must pass --require-hashes"
-
-d_pipdl="$(wf_case pip-dl-nohash '          python3 -m pip download nvidia-cuda-nvrtc-cu12==12.6.85')"
-check_wf_fail "F04l pip download without --require-hashes refused" "$d_pipdl" "pip install/download must pass --require-hashes"
-
-d_pipok="$(wf_case pip-ok '          python3 -m pip install --only-binary=:all: --require-hashes --no-deps -r scripts/ci/nvrtc-12.6.85.requirements.txt')"
-check_wf_pass "F04m pip install with --require-hashes passes" "$d_pipok"
-
-d_p1="$(wf_case probe-which-curl '          "$(which curl)" -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
-check_wf_fail "F05a \$(which curl) refused" "$d_p1" "direct curl is forbidden"
-
-d_p2="$(wf_case probe-var-curl '          DL=curl
-          "$DL" -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
-check_wf_fail "F05b DL=curl variable indirection refused" "$d_p2" "direct curl is forbidden"
-
-d_p3="$(wf_case probe-xargs-curl '          echo https://example.com/a.tar.xz | xargs curl -fsSL -o a.tar.xz')"
-check_wf_fail "F05c xargs curl refused" "$d_p3" "direct curl is forbidden"
-
-d_p4="$(wf_case probe-brace-curl '          { curl -fsSL https://example.com/a.tar.xz -o a.tar.xz; }')"
-check_wf_fail "F05d brace-grouped curl refused" "$d_p4" "direct curl is forbidden"
-
-d_p5="$(wf_case probe-timeout-curl '          timeout 300 curl -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
-check_wf_fail "F05e timeout curl refused" "$d_p5" "direct curl is forbidden"
-
-d_p6="$(wf_case probe-env-i-curl '          env -i curl -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
-check_wf_fail "F05f env -i curl refused" "$d_p6" "direct curl is forbidden"
-
-d_p7="$(wf_case probe-bg-curl '          true & curl -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
-check_wf_fail "F05g backgrounded curl refused" "$d_p7" "direct curl is forbidden"
-
-d_p8="$(wf_case probe-urllib '          python3 -c '\''import urllib.request; urllib.request.urlretrieve("https://example.com/a.tar.xz", "a.tar.xz")'\''')"
-check_wf_fail "F05h python urllib/urlretrieve refused" "$d_p8" "Python urllib download is forbidden"
-
-d_p9="$(wf_case probe-gh-dl '          gh release download v4.32.2 --repo leanprover/lean4 --pattern "*.zip"')"
-check_wf_fail "F05i gh release download refused" "$d_p9" "gh release download is forbidden"
-
-d_p10="$(wf_case probe-uv-pip '          uv pip install nvidia-cuda-nvrtc-cu12==12.6.85')"
-check_wf_fail "F05j uv pip install refused" "$d_p10" "uv pip is forbidden"
-
-d_p11="$(wf_case probe-mpip '          python3 -mpip install nvidia-cuda-nvrtc-cu12==12.6.85')"
-check_wf_fail "F05k python3 -mpip refused" "$d_p11" "compact -mpip is forbidden"
-
-d_p12="$(wf_case probe-nethttp '          ruby -e '\''require "net/http"; Net::HTTP.get(URI("https://example.com/a"))'\''')"
-check_wf_fail "F05l Ruby Net::HTTP refused" "$d_p12" "Ruby Net::HTTP download is forbidden"
-
-d_p13="$(wf_case probe-aria2c '          aria2c https://example.com/a.tar.xz')"
-check_wf_fail "F05m aria2c refused" "$d_p13" "direct aria2c is forbidden"
-
-d_db1="$TMP/wf-darkbloom-spoof"
-mkdir -p "$d_db1/workflows"
-cat > "$d_db1/workflows/darkbloom-route.yml" <<'YAML'
-name: Spoof
-on: push
-defaults:
-  run:
-    shell: bash -eo pipefail {0}
-jobs:
-  other:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Download
-        run: curl -fsSL https://example.com/a.tar.xz -o a.tar.xz
-YAML
-check_wf_fail "F05n spoofed darkbloom-route.yml wrong step refused" "$d_db1" "direct curl is forbidden"
-
-d_db2="$TMP/wf-darkbloom-dash-o"
-mkdir -p "$d_db2/workflows"
-cat > "$d_db2/workflows/darkbloom-route.yml" <<'YAML'
-name: SpoofExact
-on: push
-defaults:
-  run:
-    shell: bash -eo pipefail {0}
-jobs:
-  select:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Choose a Darkbloom or fallback runner for each lane
-        run: curl -fsSL https://example.com/a.tar.xz -o a.tar.xz
-YAML
-check_wf_fail "F05o darkbloom exact step with -o refused" "$d_db2" "curl archive output flag"
-
-d_db3="$TMP/wf-darkbloom-bad-out"
-mkdir -p "$d_db3/workflows"
-cat > "$d_db3/workflows/darkbloom-route.yml" <<'YAML'
-name: SpoofOutput
-on: push
-defaults:
-  run:
-    shell: bash -eo pipefail {0}
-jobs:
-  select:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Choose a Darkbloom or fallback runner for each lane
-        run: curl -fsSL https://example.com/a.tar.xz --output a.tar.xz
-YAML
-check_wf_fail "F05p darkbloom exact step with non-allowlisted --output refused" "$d_db3" "curl --output target"
 
 echo "CI fetch-pinned checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

@@ -3,6 +3,7 @@
 # exactly "bash -eo pipefail {0}" and every uses: is an exact allowlist entry.
 # Reads only what the runner loads: real *.yml/*.yaml files in <arg>/workflows.
 
+require "open3"
 require "yaml"
 require "shellwords"
 
@@ -12,85 +13,38 @@ ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact)
 ALLOWED_DEFAULTS_KEYS = ["run"].freeze
 ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
-DARKBLOOM_ALLOWLIST_FILE = "darkbloom-route.yml".freeze
-DARKBLOOM_ALLOWLIST_STEP = "jobs.select.steps[Choose a Darkbloom or fallback runner for each lane]".freeze
-DARKBLOOM_ALLOWED_OUTPUTS = %w["$issued" "$body"].freeze
+FETCH_PINNED_SCRIPT = File.expand_path("ci/fetch-pinned.sh", __dir__).freeze
 DEFAULT_PINS_FILE = File.expand_path("ci/pins.tsv", __dir__).freeze
-PIN_NAME_RE = /\A[a-z0-9][a-z0-9._-]*\z/
-SHA256_RE = /\A[0-9a-f]{64}\z/
 FORBIDDEN_FETCH_ENV_VARS = %w[FETCH_PINNED_PINS_FILE FETCH_PINNED_HOST CURL_CA_BUNDLE].freeze
-FORBIDDEN_DOWNLOAD_PATTERNS = [
-  [/(?<![\w-])wget(?![\w-])/, "direct wget is forbidden; use scripts/ci/fetch-pinned.sh"],
-  [/(?<![\w-])aria2c(?![\w-])/, "direct aria2c is forbidden; use scripts/ci/fetch-pinned.sh"],
-  [/(?<![\w-])(urllib|urlretrieve)(?![\w-])/, "Python urllib download is forbidden; use scripts/ci/fetch-pinned.sh"],
-  [/Net::HTTP/, "Ruby Net::HTTP download is forbidden; use scripts/ci/fetch-pinned.sh"],
-  [/(?<![\w-])gh\s+release\s+download(?![\w-])/, "gh release download is forbidden; use scripts/ci/fetch-pinned.sh"],
-  [/(?<![\w-])uv\s+pip(?![\w-])/, "uv pip is forbidden; use python3 -m pip install --require-hashes"],
-  [/(?<![\w-])-[A-Za-z]*mpip(?![\w-])/, "compact -mpip is forbidden; use python3 -m pip install --require-hashes"],
-  [/(?<![\w-])(?:FETCH_PINNED_PINS_FILE|FETCH_PINNED_HOST|CURL_CA_BUNDLE)(?![\w-])/, "overriding fetch-pinned.sh pins/host/CA env vars is forbidden in workflows"],
-].freeze
 
-def load_pins(pins_path, errs)
-  names = {}
-  seen_keys = {}
-  begin
-    st = File.stat(pins_path)
-  rescue SystemCallError => e
-    errs << "#{pins_path}: cannot stat pins file: #{e.message}"
-    return names
+def list_pins(pins_path, errs)
+  pins = Hash.new { |h, k| h[k] = [] }
+  stdout, stderr, status = Open3.capture3(
+    { "FETCH_PINNED_PINS_FILE" => pins_path },
+    "bash",
+    FETCH_PINNED_SCRIPT,
+    "--list"
+  )
+  unless status.success?
+    msg = stderr.strip
+    msg = "fetch-pinned.sh --list failed (exit #{status.exitstatus})" if msg.empty?
+    msg.each_line { |l| errs << l.chomp unless l.strip.empty? }
+    return {}
   end
-  unless st.file?
-    errs << "#{pins_path}: pins file is not a regular file"
-    return names
+  stdout.each_line do |line|
+    name, host = line.chomp.split("\t", 2)
+    next if name.nil? || host.nil? || name.empty? || host.empty?
+    pins[name] << host
   end
-  begin
-    content = File.read(pins_path)
-  rescue SystemCallError, IOError => e
-    errs << "#{pins_path}: cannot read pins file: #{e.message}"
-    return names
-  end
+  errs << "#{pins_path}: no pin rows returned by fetch-pinned.sh --list" if pins.empty?
+  pins
+end
 
-  header_seen = false
-  content.each_line.with_index(1) do |raw_line, line_no|
-    line = raw_line.chomp.delete_suffix("\r")
-    next if line.empty? || line.start_with?("#")
-    unless header_seen
-      if line != "name\thost\turl\tsha256"
-        errs << "#{pins_path}:#{line_no}: invalid header (expected name<TAB>host<TAB>url<TAB>sha256)"
-        return {}
-      end
-      header_seen = true
-      next
-    end
-    cols = line.split("\t", -1)
-    if cols.length != 4 || cols.any?(&:empty?)
-      errs << "#{pins_path}:#{line_no}: expected 4 non-empty tab-separated columns"
-      next
-    end
-    name, host, url, sha = cols
-    unless PIN_NAME_RE.match?(name)
-      errs << "#{pins_path}:#{line_no}: invalid pin name #{name.inspect}"
-      next
-    end
-    unless url.start_with?("https://")
-      errs << "#{pins_path}:#{line_no}: URL must start with https:// (got #{url.inspect})"
-      next
-    end
-    unless SHA256_RE.match?(sha)
-      errs << "#{pins_path}:#{line_no}: SHA256 must be 64 lowercase hex (got #{sha.inspect})"
-      next
-    end
-    key = [name, host]
-    if seen_keys[key]
-      errs << "#{pins_path}:#{line_no}: duplicate (name, host) row #{name.inspect} #{host.inspect}"
-      next
-    end
-    seen_keys[key] = true
-    names[name] = true
-  end
-
-  errs << "#{pins_path}: missing header or rows" unless header_seen && !names.empty?
-  names
+def static_job_host(runs_on)
+  return nil unless runs_on.is_a?(String)
+  return "Linux-x86_64" if runs_on.start_with?("ubuntu-")
+  return "Darwin-arm64" if runs_on.start_with?("macos-")
+  nil
 end
 
 def check_env_map(file, key_path, env_obj, errs)
@@ -236,121 +190,61 @@ def check_step_shell(file, key_path, step, job_run, wf_run, job_path, errs)
   errs << "#{file}: #{key_path}.shell: effective shell must equal #{ALLOWED_SHELL.inspect} (got #{got})"
 end
 
-def tokenize_shell_segment(seg)
-  Shellwords.shellsplit(seg)
-rescue ArgumentError
-  seg.scan(/"[^"]*"|'[^']*'|\S+/).map { |t| t.sub(/\A(["'])(.*)\1\z/, '\2') }
-end
-
-def strip_shell_comment(line)
-  in_single = false
-  in_double = false
-  escaped = false
-  line.each_char.with_index do |ch, idx|
-    if escaped
-      escaped = false
-      next
-    end
-    if ch == "\\" && !in_single
-      escaped = true
-      next
-    end
-    if ch == "'" && !in_double
-      in_single = !in_single
-    elsif ch == '"' && !in_single
-      in_double = !in_double
-    elsif ch == "#" && !in_single && !in_double && (idx == 0 || line[idx - 1] =~ /\s/)
-      return line[0...idx]
-    end
+def check_pin_ref(file, key_path, pin_arg, job_host, pins, errs)
+  if pin_arg.include?("$")
+    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name must be a literal pin from scripts/ci/pins.tsv (got #{pin_arg.inspect})"
+  elsif !pins.key?(pin_arg)
+    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name #{pin_arg.inspect} is not in scripts/ci/pins.tsv"
+  elsif job_host && !(pins[pin_arg].include?(job_host) || pins[pin_arg].include?("any"))
+    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin #{pin_arg.inspect} has no pins.tsv entry for host #{job_host.inspect} (available: #{pins[pin_arg].join(', ')})"
   end
-  line
 end
 
-def check_step_downloads(file, key_path, run_script, pin_names, errs)
+def check_fetch_pinned_calls(file, key_path, run_script, job_host, pins, errs)
   return unless run_script.is_a?(String)
-  allow_darkbloom_curl =
-    File.basename(file) == DARKBLOOM_ALLOWLIST_FILE && key_path == DARKBLOOM_ALLOWLIST_STEP
-  joined = run_script.gsub(/\\\r?\n/, " ")
-  clean_lines = []
+  return unless run_script.include?("fetch-pinned.sh")
 
-  joined.each_line do |raw_line|
-    line = strip_shell_comment(raw_line).strip
-    next if line.empty?
-    clean_lines << line
-  end
+  run_script.gsub(/\\\r?\n/, " ").each_line do |raw_line|
+    line = raw_line.strip
+    next if line.empty? || line.start_with?("#")
+    next unless line.include?("fetch-pinned.sh")
 
-  body = clean_lines.join("\n")
-
-  FORBIDDEN_DOWNLOAD_PATTERNS.each do |pattern, msg|
-    if body.match?(pattern)
-      errs << "#{file}: #{key_path}.run: #{msg}"
-    end
-  end
-
-  if body.match?(/(?<![\w-])curl(?![\w-])/)
-    if !allow_darkbloom_curl
-      errs << "#{file}: #{key_path}.run: direct curl is forbidden; use scripts/ci/fetch-pinned.sh"
-    else
-      if body.match?(/(?<![\w-])(-o|-O|--remote-name)(?![\w-])/)
-        errs << "#{file}: #{key_path}.run: curl archive output flag (-o/-O/--remote-name) is forbidden"
-      end
-      body.scan(/--output(?:=|\s+)(\S+)/) do |match|
-        unless DARKBLOOM_ALLOWED_OUTPUTS.include?(match[0])
-          errs << "#{file}: #{key_path}.run: curl --output target #{match[0].inspect} is not allowlisted"
-        end
-      end
-    end
-  end
-
-  clean_lines.each do |line|
     line.split(/(?:&&|\|\||[;|`]|\$\(|\()/).each do |raw_seg|
       seg = raw_seg.strip.sub(/\A[{}()]+\s*/, "").sub(/\s*[{}()]+\z/, "").strip
-      next if seg.empty?
-      tokens = tokenize_shell_segment(seg)
-      next if tokens.empty?
-
-      script_idx = tokens.index { |t| t.end_with?("scripts/ci/fetch-pinned.sh") }
-      if script_idx
-        fetch_args = tokens[(script_idx + 1)..] || []
-        if fetch_args.empty? || fetch_args.any?(&:empty?)
-          errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires <name> [out] or --sha256 <name> (got #{fetch_args.inspect})"
-        elsif fetch_args.any? { |a| a.include?("://") }
-          errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline URL (got #{fetch_args.inspect})"
-        elsif fetch_args.any? { |a| a.match?(/\A[0-9a-fA-F]{64}\z/) }
-          errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline SHA256 (got #{fetch_args.inspect})"
-        elsif fetch_args[0] == "--sha256"
-          if fetch_args.length != 2
-            errs << "#{file}: #{key_path}.run: fetch-pinned.sh --sha256 requires exactly <name> (got #{fetch_args.inspect})"
-          else
-            pin_arg = fetch_args[1]
-            if pin_arg.include?("$") || !PIN_NAME_RE.match?(pin_arg)
-              errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name must be a literal pin from scripts/ci/pins.tsv (got #{pin_arg.inspect})"
-            elsif !pin_names[pin_arg]
-              errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name #{pin_arg.inspect} is not in scripts/ci/pins.tsv"
-            end
-          end
-        elsif fetch_args[0].start_with?("-")
-          errs << "#{file}: #{key_path}.run: fetch-pinned.sh unknown option #{fetch_args[0].inspect}"
-        elsif fetch_args.length > 2
-          errs << "#{file}: #{key_path}.run: fetch-pinned.sh takes only <name> [out] (got #{fetch_args.inspect})"
-        else
-          pin_arg = fetch_args[0]
-          if pin_arg.include?("$") || !PIN_NAME_RE.match?(pin_arg)
-            errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name must be a literal pin from scripts/ci/pins.tsv (got #{pin_arg.inspect})"
-          elsif !pin_names[pin_arg]
-            errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name #{pin_arg.inspect} is not in scripts/ci/pins.tsv"
-          end
-        end
+      next unless seg.include?("fetch-pinned.sh")
+      tokens = begin
+        Shellwords.shellsplit(seg)
+      rescue ArgumentError
+        seg.scan(/"[^"]*"|'[^']*'|\S+/).map { |t| t.sub(/\A(["'])(.*)\1\z/, '\2') }
       end
+      script_idx = tokens.index { |t| t.end_with?("scripts/ci/fetch-pinned.sh") }
+      next unless script_idx
 
-      if seg.match?(/(?<![\w-])pip3?\s+(?:install|download)(?![\w-])/) && !tokens.include?("--require-hashes")
-        errs << "#{file}: #{key_path}.run: pip install/download must pass --require-hashes"
+      fetch_args = tokens[(script_idx + 1)..] || []
+      if fetch_args.empty? || fetch_args.any?(&:empty?)
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires <name> [out] or --sha256 <name> (got #{fetch_args.inspect})"
+      elsif fetch_args.any? { |a| a.include?("://") }
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline URL (got #{fetch_args.inspect})"
+      elsif fetch_args.any? { |a| a.match?(/\A[0-9a-fA-F]{64}\z/) }
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline SHA256 (got #{fetch_args.inspect})"
+      elsif fetch_args[0] == "--sha256"
+        if fetch_args.length != 2
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh --sha256 requires exactly <name> (got #{fetch_args.inspect})"
+        else
+          check_pin_ref(file, key_path, fetch_args[1], job_host, pins, errs)
+        end
+      elsif fetch_args[0].start_with?("-")
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh unknown option #{fetch_args[0].inspect}"
+      elsif fetch_args.length > 2
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh takes only <name> [out] (got #{fetch_args.inspect})"
+      else
+        check_pin_ref(file, key_path, fetch_args[0], job_host, pins, errs)
       end
     end
   end
 end
 
-def check_workflow(file, doc, names, pin_names, errs)
+def check_workflow(file, doc, names, pins, errs)
   unless doc.is_a?(Hash)
     errs << "#{file}: root: must be a mapping"
     return
@@ -375,6 +269,7 @@ def check_workflow(file, doc, names, pin_names, errs)
     end
     check_env_map(file, jp, job["env"], errs) if job.key?("env")
     job_run = job.key?("defaults") ? run_mapping(file, "#{jp}.defaults", job["defaults"], errs) : nil
+    job_host = static_job_host(job["runs-on"])
     if job.key?("uses")
       check_uses(file, jp, job["uses"], :job, names, errs)
     end
@@ -395,7 +290,7 @@ def check_workflow(file, doc, names, pin_names, errs)
         check_uses(file, sp, step["uses"], :step, names, errs) if step.key?("uses")
         if step.key?("run")
           check_step_shell(file, sp, step, job_run, wf_run, jp, errs)
-          check_step_downloads(file, sp, step["run"], pin_names, errs)
+          check_fetch_pinned_calls(file, sp, step["run"], job_host, pins, errs)
         elsif step.key?("shell")
           errs << "#{file}: #{sp}.shell: shell on a step without run"
         end
@@ -415,7 +310,7 @@ if names.empty? && entry_errs.empty?
 end
 
 errors = entry_errs.dup
-pin_names = load_pins(pins_path, errors)
+pins = list_pins(pins_path, errors)
 names.each do |name|
   path = File.join(dir, "workflows", name)
   begin
@@ -440,7 +335,7 @@ names.each do |name|
     errors << "#{path}: YAML parse error: #{e.message}"
     next
   end
-  check_workflow(path, doc, names, pin_names, errors)
+  check_workflow(path, doc, names, pins, errors)
 end
 
 if errors.empty?

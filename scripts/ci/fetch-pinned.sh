@@ -3,6 +3,7 @@
 # Usage:
 #   scripts/ci/fetch-pinned.sh <name> [out-path]
 #   scripts/ci/fetch-pinned.sh --sha256 <name>
+#   scripts/ci/fetch-pinned.sh --list
 # Resolves (<name>, <host>) from scripts/ci/pins.tsv, downloads into a 0600 temp
 # file beside OUT, verifies SHA-256, and moves into place atomically.
 set -euo pipefail
@@ -11,31 +12,46 @@ script_dir="$(cd "$(dirname -- "$0")" && pwd)"
 pins_file="${FETCH_PINNED_PINS_FILE:-${script_dir}/pins.tsv}"
 host="${FETCH_PINNED_HOST:-$(uname -s)-$(uname -m)}"
 
-print_sha_only=0
+mode="fetch"
 if [ "$#" -ge 1 ] && [ "$1" = "--sha256" ]; then
-  print_sha_only=1
+  mode="sha256"
+  shift
+elif [ "$#" -ge 1 ] && [ "$1" = "--list" ]; then
+  mode="list"
   shift
 fi
 
-if [ "$print_sha_only" -eq 1 ]; then
-  if [ "$#" -ne 1 ]; then
-    echo "usage: $0 --sha256 <name>" >&2
-    exit 2
-  fi
-  pin_name="$1"
-  out=""
-else
-  if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    echo "usage: $0 <name> [out-path]" >&2
-    exit 2
-  fi
-  pin_name="$1"
-  out="${2:-}"
-fi
+pin_name=""
+out=""
+case "$mode" in
+  list)
+    if [ "$#" -ne 0 ]; then
+      echo "usage: $0 --list" >&2
+      exit 2
+    fi
+    ;;
+  sha256)
+    if [ "$#" -ne 1 ]; then
+      echo "usage: $0 --sha256 <name>" >&2
+      exit 2
+    fi
+    pin_name="$1"
+    ;;
+  fetch)
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+      echo "usage: $0 <name> [out-path]" >&2
+      exit 2
+    fi
+    pin_name="$1"
+    out="${2:-}"
+    ;;
+esac
 
-if [ -z "$pin_name" ] || [[ "$pin_name" == *$'\n'* ]] || [[ ! "$pin_name" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
-  echo "fetch-pinned: invalid pin name: '$pin_name'" >&2
-  exit 2
+if [ "$mode" != "list" ]; then
+  if [ -z "$pin_name" ] || [[ "$pin_name" == *$'\n'* ]] || [[ ! "$pin_name" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+    echo "fetch-pinned: invalid pin name: '$pin_name'" >&2
+    exit 2
+  fi
 fi
 
 if [ ! -f "$pins_file" ] || [ ! -r "$pins_file" ]; then
@@ -45,11 +61,13 @@ fi
 
 tab=$'\t'
 header_seen=0
+row_count=0
 url=""
 sha256=""
 any_url=""
 any_sha256=""
 seen_keys="|"
+list_lines=""
 line_no=0
 
 while IFS= read -r raw_line || [ -n "$raw_line" ]; do
@@ -93,6 +111,10 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
     echo "fetch-pinned: ${pins_file}:${line_no}: invalid pin name '$c1'" >&2
     exit 2
   fi
+  if [[ ! "$c2" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "fetch-pinned: ${pins_file}:${line_no}: invalid host '$c2'" >&2
+    exit 2
+  fi
   case "$c3" in
     https://*) ;;
     *)
@@ -113,8 +135,11 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
       ;;
   esac
   seen_keys="${seen_keys}${key}|"
+  row_count=$((row_count + 1))
 
-  if [ "$c1" = "$pin_name" ] && [ "$c2" = "$host" ]; then
+  if [ "$mode" = "list" ]; then
+    list_lines="${list_lines}${c1}${tab}${c2}"$'\n'
+  elif [ "$c1" = "$pin_name" ] && [ "$c2" = "$host" ]; then
     url="$c3"
     sha256="$c4"
   elif [ "$c1" = "$pin_name" ] && [ "$c2" = "any" ]; then
@@ -123,9 +148,14 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
   fi
 done < "$pins_file"
 
-if [ "$header_seen" -ne 1 ]; then
-  echo "fetch-pinned: ${pins_file}: empty pins file" >&2
+if [ "$header_seen" -ne 1 ] || [ "$row_count" -eq 0 ]; then
+  echo "fetch-pinned: ${pins_file}: missing header or rows" >&2
   exit 2
+fi
+
+if [ "$mode" = "list" ]; then
+  printf '%s' "$list_lines"
+  exit 0
 fi
 
 if [ -z "$url" ] && [ -n "$any_url" ]; then
@@ -138,7 +168,7 @@ if [ -z "$url" ]; then
   exit 2
 fi
 
-if [ "$print_sha_only" -eq 1 ]; then
+if [ "$mode" = "sha256" ]; then
   printf '%s\n' "$sha256"
   exit 0
 fi
@@ -214,27 +244,35 @@ compute_sha256() {
 cache_dir=""
 cache_file=""
 if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
-  cache_dir="${RUNNER_TOOL_CACHE%/}/qs-pinned/${sha256}"
-  mkdir -p "$cache_dir"
-  cache_file="${cache_dir}/${archive_name}"
-  if [ -L "$cache_file" ] || [ -d "$cache_file" ]; then
-    rm -rf -- "$cache_file"
-  elif [ -e "$cache_file" ] && [ ! -f "$cache_file" ]; then
-    rm -f -- "$cache_file"
-  elif [ -f "$cache_file" ]; then
-    cached_sha="$(compute_sha256 "$cache_file")"
-    if [ "$cached_sha" = "$sha256" ]; then
-      cp -f -- "$cache_file" "$tmp"
-      if reject_invalid_out "$out"; then
-        echo "fetch-pinned: output path changed to symlink, directory, or non-regular file: '$out'" >&2
-        exit 1
+  cache_root="$RUNNER_TOOL_CACHE"
+  while [ "$cache_root" != "/" ] && [[ "$cache_root" == */ ]]; do
+    cache_root="${cache_root%/}"
+  done
+  if [[ "$cache_root" == /* ]] && [ "$cache_root" != "/" ]; then
+    cache_dir="${cache_root}/qs-pinned/${sha256}"
+    mkdir -p "$cache_dir"
+    cache_file="${cache_dir}/${archive_name}"
+    if [ -L "$cache_file" ] || [ -d "$cache_file" ]; then
+      rm -rf -- "$cache_file"
+    elif [ -e "$cache_file" ] && [ ! -f "$cache_file" ]; then
+      rm -f -- "$cache_file"
+    elif [ -f "$cache_file" ]; then
+      cached_sha="$(compute_sha256 "$cache_file")"
+      if [ "$cached_sha" = "$sha256" ]; then
+        cp -f -- "$cache_file" "$tmp"
+        if reject_invalid_out "$out"; then
+          echo "fetch-pinned: output path changed to symlink, directory, or non-regular file: '$out'" >&2
+          exit 1
+        fi
+        mv -f -- "$tmp" "$out"
+        tmp=""
+        exit 0
       fi
-      mv -f -- "$tmp" "$out"
-      tmp=""
-      exit 0
+      echo "fetch-pinned: corrupt cache entry for $pin_name ($cache_file: expected $sha256, got $cached_sha); deleting and re-downloading" >&2
+      rm -f -- "$cache_file"
     fi
-    echo "fetch-pinned: corrupt cache entry for $pin_name ($cache_file: expected $sha256, got $cached_sha); deleting and re-downloading" >&2
-    rm -f -- "$cache_file"
+  else
+    echo "fetch-pinned: ignoring invalid RUNNER_TOOL_CACHE (must be an absolute non-root path): '$RUNNER_TOOL_CACHE'" >&2
   fi
 fi
 
@@ -246,11 +284,13 @@ fi
 
 max_attempts=3
 actual=""
+last_failure="download"
 verified=0
 for attempt in $(seq 1 "$max_attempts"); do
   : > "$dl_target"
   curl -fsSL --proto '=https' --tlsv1.2 \
       --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 \
+      --speed-limit 1024 --speed-time 30 --max-time 600 \
       -o "$dl_target" -- "$url" &
   curl_pid=$!
   if wait "$curl_pid"; then
@@ -260,9 +300,11 @@ for attempt in $(seq 1 "$max_attempts"); do
       verified=1
       break
     fi
+    last_failure="sha256"
     echo "fetch-pinned: attempt ${attempt}/${max_attempts}: SHA256 mismatch for $pin_name ($url: expected $sha256, got $actual)" >&2
   else
     curl_pid=""
+    last_failure="download"
     echo "fetch-pinned: attempt ${attempt}/${max_attempts}: download failed for $pin_name ($url)" >&2
   fi
   if [ "$attempt" -lt "$max_attempts" ]; then
@@ -271,10 +313,10 @@ for attempt in $(seq 1 "$max_attempts"); do
 done
 
 if [ "$verified" -ne 1 ]; then
-  if [ -n "$actual" ]; then
+  if [ "$last_failure" = "sha256" ]; then
     echo "fetch-pinned: failed after ${max_attempts} attempts for $pin_name ($url; last SHA256 mismatch: expected $sha256, got $actual)" >&2
   else
-    echo "fetch-pinned: failed after ${max_attempts} attempts for $pin_name ($url; download failed on all attempts)" >&2
+    echo "fetch-pinned: failed after ${max_attempts} attempts for $pin_name ($url; last attempt download failed)" >&2
   fi
   exit 1
 fi
