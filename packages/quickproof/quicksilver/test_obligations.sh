@@ -1205,6 +1205,42 @@ run_cmd do
   let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
 EOF
 
+run_ir_fail reject_pg_anonymous_name "has anonymous theorem name" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with name := Name.anonymous }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_empty_op_family "has empty op_family" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with opFamily := "" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_empty_proved_shape "has empty proved_shape" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with provedShape := "" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_empty_workflow_identity "has empty workflow_identity" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with workflowIdentity := "" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
 expect_fail reject_native_decide_obligation "forbidden assumption" <<'EOF'
 import Lean
 import QuicksilverProofs.Obligation
