@@ -474,7 +474,8 @@ pub const TreeDraft = struct {
         const n: usize = self.len;
         if (n == 0) return TreeError.EmptyTree;
         const min_words = (n + 63) / 64;
-        if (words_per_row < min_words or out_words.len < n * words_per_row) {
+        const total_words = std.math.mul(usize, n, words_per_row) catch return TreeError.InvalidShape;
+        if (words_per_row < min_words or out_words.len < total_words) {
             return TreeError.InvalidShape;
         }
         for (0..n) |i| {
@@ -509,9 +510,10 @@ pub const TreeDraft = struct {
         const n: usize = self.len;
         if (n == 0) return TreeError.EmptyTree;
         const req_stride = @as(usize, self.max_depth) + 1;
-        if (stride < req_stride or out_paths.len < n * stride) return TreeError.InvalidShape;
+        const total_paths = std.math.mul(usize, n, stride) catch return TreeError.InvalidShape;
+        if (stride < req_stride or out_paths.len < total_paths) return TreeError.InvalidShape;
 
-        @memset(out_paths[0 .. n * stride], 0);
+        @memset(out_paths[0..total_paths], 0);
         for (0..n) |r| {
             var cur: ?u16 = @intCast(r);
             while (cur) |idx| {
