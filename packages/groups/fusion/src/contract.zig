@@ -71,18 +71,26 @@ const RESERVED_CPP_IDENTIFIERS = std.StaticStringMap(void).initComptime(.{
     .{ "typeid", {} },           .{ "typename", {} },         .{ "union", {} },            .{ "unsigned", {} },
     .{ "using", {} },            .{ "virtual", {} },          .{ "void", {} },             .{ "volatile", {} },
     .{ "wchar_t", {} },          .{ "while", {} },            .{ "xor", {} },              .{ "xor_eq", {} },
-    // Metal/CUDA/HIP & generator-reserved parameter names
+    // Metal/CUDA/HIP language keywords and built-in scalar types (non-language collisions
+    // with qs_kernel.h and generated symbols are prevented structurally by the `qs_`/`Qs`/`QS_`
+    // prefix and `__` separator rules below).
     .{ "device", {} },           .{ "constant", {} },         .{ "threadgroup", {} },      .{ "kernel", {} },
-    .{ "half", {} },             .{ "bfloat", {} },           .{ "uint", {} },             .{ "params", {} },
-    .{ "_reserved", {} },
+    .{ "half", {} },             .{ "bfloat", {} },           .{ "uint", {} },
 });
 
-/// Returns true iff `name` is a valid, unreserved C++14/Metal/CUDA identifier
-/// (`[A-Za-z_][A-Za-z0-9_]*`, no `__` reserved prefix/sequence, not a keyword or `params`).
-/// Because only ASCII identifier characters are admitted, emitted names need no lossy
-/// sanitization and cannot collide or splice generated C++ diagnostics.
+/// Returns true iff `name` is a valid, unreserved C++14/Metal/CUDA user identifier:
+/// - `[A-Za-z_][A-Za-z0-9_]*`
+/// - does not contain `__` (reserved for generated derived symbols such as `<sym>__Ctx` and `<sym>__CheckSig`)
+/// - does not start with `qs_`, `Qs`, or `QS_` (case-sensitive; owned by `qs_kernel.h` and generated headers)
+/// - is not a C++14 or Metal/CUDA/HIP language keyword.
 pub fn isValidCppIdent(name: []const u8) bool {
     if (name.len == 0) return false;
+    if (std.mem.startsWith(u8, name, "qs_") or
+        std.mem.startsWith(u8, name, "Qs") or
+        std.mem.startsWith(u8, name, "QS_"))
+    {
+        return false;
+    }
     const first = name[0];
     if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z') or first == '_')) return false;
     var prev_underscore = (first == '_');
@@ -606,18 +614,27 @@ test "contract: unknown enum integers fail closed" {
     try std.testing.expectError(ParseError.UnknownEnumValue, IndexDomain.fromInt(99));
 }
 
-test "contract: C++ identifier validator refuses keywords, hyphens, quotes, and reserved names" {
+test "contract: C++ identifier validator refuses keywords, qs_kernel.h prefixes, __ separators, and malformed names" {
     try std.testing.expect(isValidCppIdent("w_packed"));
-    try std.testing.expect(isValidCppIdent("QsRmsScalePrologue"));
+    try std.testing.expect(isValidCppIdent("RmsScalePrologue"));
+    try std.testing.expect(isValidCppIdent("params"));
+    try std.testing.expect(isValidCppIdent("_reserved"));
+    try std.testing.expect(isValidCppIdent("qsAlpha"));
+    try std.testing.expect(isValidCppIdent("QSAlpha"));
     try std.testing.expect(!isValidCppIdent(""));
     try std.testing.expect(!isValidCppIdent("my-buf"));
     try std.testing.expect(!isValidCppIdent("A-B"));
     try std.testing.expect(!isValidCppIdent("0bad"));
-    try std.testing.expect(!isValidCppIdent("params"));
-    try std.testing.expect(!isValidCppIdent("_reserved"));
     try std.testing.expect(!isValidCppIdent("class"));
     try std.testing.expect(!isValidCppIdent("const"));
     try std.testing.expect(!isValidCppIdent("device"));
+    try std.testing.expect(!isValidCppIdent("QsChain"));
+    try std.testing.expect(!isValidCppIdent("QsRmsScalePrologue_Ctx"));
+    try std.testing.expect(!isValidCppIdent("qs_u32"));
+    try std.testing.expect(!isValidCppIdent("qs_fma"));
+    try std.testing.expect(!isValidCppIdent("QS_DEVICE"));
+    try std.testing.expect(!isValidCppIdent("RmsScalePrologue__Ctx"));
+    try std.testing.expect(!isValidCppIdent("RmsScalePrologue__CheckSig"));
     try std.testing.expect(!isValidCppIdent("__reserved"));
     try std.testing.expect(!isValidCppIdent("x\", \"); int injected; //"));
 }

@@ -74,7 +74,7 @@ fn emitAllMatrixHeaders(
         const root = entry.graph.single;
         const be_name = entry.backend.endpointName();
         if (idx > 0) try uw.writeAll(" && \\\n");
-        try uw.print("    (qs_gen_{s}_{s}::Binding::VerifyHooks<void>::ok && ((void)&qs_gen_{s}_{s}::verify_row_abi, true))", .{
+        try uw.print("    (qs_gen__{s}__{s}::Binding::VerifyHooks<void>::ok && ((void)&qs_gen__{s}__{s}::verify_row_abi, true))", .{
             root.id(),
             be_name,
             root.id(),

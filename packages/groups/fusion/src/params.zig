@@ -121,7 +121,7 @@ pub fn HostParamsType(comptime root: tree.Root) type {
     const collected = comptime collectRootOperandsComptime(root);
     if (collected.scalar_count == 0) {
         return extern struct {
-            _reserved: u32,
+            qs__empty: u32,
         };
     }
 
@@ -166,10 +166,10 @@ pub fn deriveRootAbiLayout(comptime root: tree.Root, comptime backend: c.Backend
         var fields: [p_count]ParamFieldLayout = undefined;
         if (collected.scalar_count == 0) {
             fields[0] = .{
-                .name = "_reserved",
+                .name = "qs__empty",
                 .role = .scalar_u32,
                 .cpp_type = "qs_u32",
-                .offset = @offsetOf(P, "_reserved"),
+                .offset = @offsetOf(P, "qs__empty"),
                 .size = @sizeOf(u32),
             };
         } else {

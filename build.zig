@@ -768,12 +768,24 @@ pub fn build(b: *std.Build) void {
         .root_module = kg_fusion_cpp_mod,
     }));
 
+    const kg_fusion_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/fusion/src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_host_types_mod },
+            .{ .name = "quickformats", .module = qf_host_mod },
+        },
+    });
     const kg_fusion_neg_exe = b.addExecutable(.{
         .name = "qs-fusion-neg-check",
         .root_module = b.createModule(.{
             .root_source_file = b.path("packages/groups/fusion/test/expect_compile_fail.zig"),
             .target = b.graph.host,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+            },
         }),
     });
     const run_kg_fusion_neg = b.addRunArtifact(kg_fusion_neg_exe);

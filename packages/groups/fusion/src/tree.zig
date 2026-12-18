@@ -1168,6 +1168,7 @@ const ValidateVisitor = struct {
         self.avail_mask = self.avail_mask.intersect(info.node.impls.mask());
 
         if (info.is_slot_root) {
+            // Defensive guard; comptime slot-count assertion on every Root core guarantees <= MAX_ROOT_SLOTS.
             if (self.edge_count >= MAX_ROOT_SLOTS) {
                 self.failure = .{
                     .parent = self.root_id,

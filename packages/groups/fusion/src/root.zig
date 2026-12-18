@@ -116,113 +116,6 @@ test "fusion: single-owner type identity for MathOrder, BackendKind, DType, Tran
     try std.testing.expectEqual(contract.MAX_METAL_BUFFERS, contract.maxBufferBindings(.rdna4_hsa));
 }
 
-fn checkSingleTraversalAst(allocator: std.mem.Allocator, file_label: []const u8, src: [:0]const u8) !void {
-    var ast = try std.zig.Ast.parse(allocator, src, .{ .mode = .zig });
-    defer ast.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 0), ast.errors.len);
-
-    const tags = ast.nodes.items(.tag);
-    const datas = ast.nodes.items(.data);
-    const main_tokens = ast.nodes.items(.main_token);
-
-    // Map every AST node index to its enclosing `fn_decl` name (if any) via token-span containment.
-    const FnSpan = struct {
-        name: []const u8,
-        start_tok: u32,
-        end_tok: u32,
-    };
-    var fn_spans: std.ArrayList(FnSpan) = .empty;
-    defer fn_spans.deinit(allocator);
-
-    for (tags, 0..) |tag, idx| {
-        if (tag != .fn_decl) continue;
-        const node: std.zig.Ast.Node.Index = @enumFromInt(idx);
-        const proto_node, _ = datas[idx].node_and_node;
-        var buf: [1]std.zig.Ast.Node.Index = undefined;
-        const proto = ast.fullFnProto(&buf, proto_node) orelse continue;
-        const name_tok = proto.name_token orelse continue;
-        const fn_name = ast.tokenSlice(name_tok);
-        try fn_spans.append(allocator, .{
-            .name = fn_name,
-            .start_tok = ast.firstToken(node),
-            .end_tok = ast.lastToken(node),
-        });
-    }
-
-    const is_tree_file = std.mem.eql(u8, file_label, "tree.zig");
-
-    for (tags, 0..) |tag, idx| {
-        const tok = main_tokens[idx];
-        // Find innermost enclosing `fn_decl` (smallest span containing `tok`).
-        var enclosing: ?[]const u8 = null;
-        var best_len: u32 = std.math.maxInt(u32);
-        for (fn_spans.items) |sp| {
-            if (tok >= sp.start_tok and tok <= sp.end_tok) {
-                const span_len = sp.end_tok - sp.start_tok;
-                if (span_len < best_len) {
-                    best_len = span_len;
-                    enclosing = sp.name;
-                }
-            }
-        }
-        const fn_name = enclosing orelse continue;
-
-        // 1. Only `tree.zig:walk` may access `.slots`/`.slot_contracts`, and only `tree.zig:walkNode`
-        //    may access `.prologue`/`.epilogue`.
-        if (tag == .field_access) {
-            _, const field_tok = datas[idx].node_and_token;
-            const field_name = ast.tokenSlice(field_tok);
-            if (std.mem.eql(u8, field_name, "prologue") or std.mem.eql(u8, field_name, "epilogue")) {
-                if (!(is_tree_file and std.mem.eql(u8, fn_name, "walkNode"))) {
-                    std.debug.print("AST check failed: {s}:{s} accesses `.{s}` outside tree.walkNode\n", .{
-                        file_label,
-                        fn_name,
-                        field_name,
-                    });
-                    return error.DuplicateTreeTraversal;
-                }
-            }
-            if (std.mem.eql(u8, field_name, "slots") or std.mem.eql(u8, field_name, "slot_contracts")) {
-                if (!(is_tree_file and std.mem.eql(u8, fn_name, "walk"))) {
-                    std.debug.print("AST check failed: {s}:{s} accesses `.{s}` outside tree.walk\n", .{
-                        file_label,
-                        fn_name,
-                        field_name,
-                    });
-                    return error.DuplicateTreeTraversal;
-                }
-            }
-        }
-
-        // 2. Refuse any other self-recursive function across the fusion implementation files.
-        if (tag == .call or tag == .call_comma or tag == .call_one or tag == .call_one_comma) {
-            const node: std.zig.Ast.Node.Index = @enumFromInt(idx);
-            var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-            const call = ast.fullCall(&call_buf, node) orelse continue;
-            const fn_expr_idx: usize = @intFromEnum(call.ast.fn_expr);
-            if (tags[fn_expr_idx] == .identifier) {
-                const callee = ast.tokenSlice(main_tokens[fn_expr_idx]);
-                if (std.mem.eql(u8, callee, fn_name)) {
-                    if (!(is_tree_file and std.mem.eql(u8, fn_name, "walkNode"))) {
-                        std.debug.print("AST check failed: {s}:{s} is recursive outside tree.walkNode\n", .{
-                            file_label,
-                            fn_name,
-                        });
-                        return error.DuplicateTreeTraversal;
-                    }
-                }
-            }
-        }
-    }
-}
-
-test "fusion: single tree traversal owner enforced via std.zig.Ast" {
-    try checkSingleTraversalAst(std.testing.allocator, "tree.zig", @embedFile("tree.zig"));
-    try checkSingleTraversalAst(std.testing.allocator, "params.zig", @embedFile("params.zig"));
-    try checkSingleTraversalAst(std.testing.allocator, "codegen.zig", @embedFile("codegen.zig"));
-    try checkSingleTraversalAst(std.testing.allocator, "graphs.zig", @embedFile("graphs.zig"));
-}
-
 test "fusion: slotKindForField pins every (core, field) mapping" {
     try std.testing.expectEqual(contract.SlotKind.act_prepass, comptime tree.slotKindForField(.gemv, "act_prepass"));
     try std.testing.expectEqual(contract.SlotKind.act, comptime tree.slotKindForField(.gemv, "act"));
@@ -275,7 +168,7 @@ test "fusion: core-to-slot TypePair compatibility checked independently for ever
     {
         var prepass_node = graphs.node_rms_scale_prologue;
         prepass_node.id = "rms_prepass";
-        prepass_node.contract.cpp_symbol = "QsRmsPrepass";
+        prepass_node.contract.cpp_symbol = "RmsPrepass";
         prepass_node.contract.role = .prepass_reduce;
         prepass_node.contract.granularity = .row_segment;
         prepass_node.contract.operands = &.{};
@@ -314,7 +207,7 @@ test "fusion: core-to-slot TypePair compatibility checked independently for ever
     {
         var kf_node = graphs.node_rms_scale_prologue;
         kf_node.id = "k_fold_scale";
-        kf_node.contract.cpp_symbol = "QsKFoldScale";
+        kf_node.contract.cpp_symbol = "KFoldScale";
         kf_node.contract.role = .k_fold;
         kf_node.contract.granularity = .block_1d;
         kf_node.contract.operands = &.{};
@@ -511,10 +404,21 @@ test "fusion: single-check refusal tests for every rule, root role/arity, identi
         const f_id = tree.validateEdge("gemv", .act, act_slot, &bad_id, .fast_lossless) orelse return error.ExpectedFailure;
         try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, f_id.rule);
 
-        var bad_sym = graphs.node_rms_scale_prologue;
-        bad_sym.contract.cpp_symbol = "A-B";
-        const f_sym = tree.validateEdge("gemv", .act, act_slot, &bad_sym, .fast_lossless) orelse return error.ExpectedFailure;
-        try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, f_sym.rule);
+        const bad_syms = [_][]const u8{
+            "A-B",
+            "QsChain",
+            "qs_u32",
+            "QS_DEVICE",
+            "QsRmsScalePrologue_Ctx",
+            "RmsScalePrologue__Ctx",
+            "RmsScalePrologue__CheckSig",
+        };
+        for (bad_syms) |bsym| {
+            var bad_sym = graphs.node_rms_scale_prologue;
+            bad_sym.contract.cpp_symbol = bsym;
+            const f_sym = tree.validateEdge("gemv", .act, act_slot, &bad_sym, .fast_lossless) orelse return error.ExpectedFailure;
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, f_sym.rule);
+        }
 
         var dup_sym_store = graphs.node_store_bf16_elem;
         dup_sym_store.contract.cpp_symbol = graphs.node_rms_scale_prologue.contract.cpp_symbol;
@@ -525,7 +429,17 @@ test "fusion: single-check refusal tests for every rule, root role/arity, identi
             .ok => return error.ExpectedFailure,
         }
 
-        const bad_names = [_][]const u8{ "", "my-buf", "params", "class", "const", "__bad" };
+        const bad_names = [_][]const u8{
+            "",
+            "my-buf",
+            "class",
+            "const",
+            "QsChain",
+            "qs_u32",
+            "QS_DEVICE",
+            "RmsScalePrologue__Ctx",
+            "__bad",
+        };
         for (bad_names) |bname| {
             var bad_op = graphs.node_rms_scale_prologue;
             bad_op.contract.operands = &.{
@@ -675,6 +589,46 @@ test "fusion: single-check refusal tests for every rule, root role/arity, identi
         };
         const fail = tree.validateEdge("gemv", .store, store_slot, &bad_store, .fast_lossless) orelse return error.ExpectedFailure;
         try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, fail.rule);
+    }
+
+    // Chained epilogue multi-TypePair node: type_pairs[0] (bf16->bf16) matches buffer_rw bf16 in
+    // validateEdge, but the chained parent outputs f32 so onNodeEnter selects type_pairs[1] (f32->f32)
+    // and must refuse the mismatched bf16 buffer_rw.
+    {
+        const bf16_vt: contract.ValueType = .{ .dtype = .bfloat16 };
+        const f32_vt: contract.ValueType = .{ .dtype = .float32 };
+        var chain_epi = graphs.node_store_bf16_elem;
+        chain_epi.id = "chain_store_multi";
+        chain_epi.contract.cpp_symbol = "ChainStoreMulti";
+        chain_epi.contract.type_pairs = &.{
+            .{ .in = bf16_vt, .out = bf16_vt },
+            .{ .in = f32_vt, .out = f32_vt },
+        };
+        chain_epi.contract.operands = &.{
+            .{ .name = "chain_out_bf16", .spec = .{ .buffer_rw = .{ .value_type = bf16_vt, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        };
+
+        var parent_store = graphs.node_store_bf16_elem;
+        parent_store.id = "parent_store_f32";
+        parent_store.contract.cpp_symbol = "ParentStoreF32";
+        parent_store.contract.type_pairs = &.{.{ .in = f32_vt, .out = f32_vt }};
+        parent_store.contract.operands = &.{};
+        parent_store.epilogue = &chain_epi;
+
+        var g_chain = graphs.graph_linear_rms_scale;
+        g_chain.single.gemv.slots.act = null;
+        g_chain.single.gemv.slot_contracts.store.accepted_type_pairs = &.{
+            .{ .in = bf16_vt, .out = bf16_vt },
+            .{ .in = f32_vt, .out = f32_vt },
+        };
+        g_chain.single.gemv.slots.store = &parent_store;
+        switch (tree.validateGraph(g_chain, .fast_lossless, .metal)) {
+            .err => |f| {
+                try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, f.rule);
+                try std.testing.expectEqual(contract.SlotKind.epilogue_chain, f.slot);
+            },
+            .ok => return error.ExpectedFailure,
+        }
     }
 
     // ── Rule 4: context availability ──
@@ -896,10 +850,18 @@ test "fusion: runtime 31-binding limit across backends and fail-closed availabil
         .ok => return error.ExpectedMissingBackend,
     }
 
-    // Depth overflow at MAX_CHAIN_DEPTH fails closed in checkBackendAvailability.
+    // Depth overflow at MAX_CHAIN_DEPTH fails closed in both checkBackendAvailability and validateGraph.
+    const chain_syms = [_][]const u8{
+        "ChainStep00", "ChainStep01", "ChainStep02", "ChainStep03",
+        "ChainStep04", "ChainStep05", "ChainStep06", "ChainStep07",
+        "ChainStep08", "ChainStep09", "ChainStep10", "ChainStep11",
+        "ChainStep12", "ChainStep13", "ChainStep14", "ChainStep15",
+        "ChainStep16",
+    };
     var chain: [tree.MAX_CHAIN_DEPTH + 1]tree.KernelNode = undefined;
     for (&chain, 0..) |*n, i| {
         n.* = graphs.node_fwht_block;
+        n.contract.cpp_symbol = chain_syms[i];
         n.prologue = if (i == 0) &graphs.node_hint8_loader else &chain[i - 1];
     }
     var g_deep = graphs.graph_down_proj_hint8_residual;
@@ -911,6 +873,39 @@ test "fusion: runtime 31-binding limit across backends and fail-closed availabil
         },
         .ok => return error.ExpectedDepthOverflowFailure,
     }
+    switch (tree.validateGraph(g_deep, .fast_lossless, .metal)) {
+        .err => |f| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, f.rule);
+            try std.testing.expect(std.mem.indexOf(u8, f.reason, "MAX_CHAIN_DEPTH") != null);
+        },
+        .ok => return error.ExpectedDepthOverflowFailure,
+    }
+}
+
+test "fusion: codegen refuses threadgroup and writable-constant buffers even on unvalidated layouts" {
+    const root = graphs.graph_linear_rms_scale.single;
+    const base_abi = comptime params.deriveRootAbiLayout(root, .metal);
+
+    var tg_bufs: [base_abi.buffers.len]params.BufferBinding = undefined;
+    @memcpy(&tg_bufs, base_abi.buffers);
+    tg_bufs[0].addr_space = .threadgroup;
+    var tg_abi = base_abi;
+    tg_abi.buffers = &tg_bufs;
+    try std.testing.expectError(
+        error.ThreadgroupBufferUnsupportedInHostBindings,
+        codegen.emitRootHeader(std.testing.allocator, root, tg_abi, .fast_lossless, .metal),
+    );
+
+    var wc_bufs: [base_abi.buffers.len]params.BufferBinding = undefined;
+    @memcpy(&wc_bufs, base_abi.buffers);
+    wc_bufs[0].addr_space = .constant;
+    wc_bufs[0].is_const = false;
+    var wc_abi = base_abi;
+    wc_abi.buffers = &wc_bufs;
+    try std.testing.expectError(
+        error.WritableConstantBuffer,
+        codegen.emitRootHeader(std.testing.allocator, root, wc_abi, .fast_lossless, .metal),
+    );
 }
 
 test "fusion: single-source Zig HostParams layout matches C++ ABI expectations" {

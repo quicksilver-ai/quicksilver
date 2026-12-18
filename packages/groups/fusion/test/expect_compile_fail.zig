@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Host compile-failure verifier for `quickgroup-fusion` negative fixtures:
-//! 1. Verifies `bad_graph_comptime.zig` fails Zig comptime with `parent=`, `child=`,
-//!    `slot=`, `rule=`, and `reason=` in compiler stderr.
-//! 2. Verifies `neg_sig_mismatch.cpp` fails C++14 compilation via `CheckSig`.
+//! 1. Verifies `bad_graph_comptime.zig` fails Zig comptime with structured diagnostics.
+//! 2. Verifies `neg_sig_mismatch.cpp` and `neg_matrix_hook_mismatch.cpp` fail C++14 `CheckSig`.
+//! 3. Verifies both the per-row and umbrella `QS_HOST_ABI_CHECK` `#error` guards fire.
+//! 4. Verifies every generated `verify_row_abi` assertion (`buffer_ro` constness, `buffer_rw`
+//!    writability, dense slot indices, `slot_params`, and all 4 scalar types) fires on its own.
 
 const std = @import("std");
+const fusion = @import("quickgroup_fusion");
 
 fn runExpectFail(
     allocator: std.mem.Allocator,
@@ -41,6 +44,89 @@ fn runExpectFail(
     }
 }
 
+fn compileSyntheticCppExpectFail(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    zig_exe: []const u8,
+    common_inc: []const u8,
+    extra_inc: []const u8,
+    work_dir: []const u8,
+    name: []const u8,
+    cpp_src: []const u8,
+    required_needles: []const []const u8,
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/{s}.cpp", .{ work_dir, name });
+    defer allocator.free(cpp_path);
+    const obj_path = try std.fmt.allocPrint(allocator, "{s}/{s}.o", .{ work_dir, name });
+    defer allocator.free(obj_path);
+
+    try cwd.writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+    try runExpectFail(
+        allocator,
+        io,
+        name,
+        &.{
+            zig_exe,
+            "c++",
+            "-std=c++14",
+            "-c",
+            "-o",
+            obj_path,
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            common_inc,
+            "-I",
+            extra_inc,
+            cpp_path,
+        },
+        required_needles,
+    );
+}
+
+fn emitMutatedHeaderExpectFail(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    zig_exe: []const u8,
+    common_inc: []const u8,
+    work_dir: []const u8,
+    name: []const u8,
+    root: fusion.tree.Root,
+    abi: fusion.params.RootAbiLayout,
+    required_needles: []const []const u8,
+) !void {
+    const hdr = try fusion.codegen.emitRootHeader(allocator, root, abi, .fast_lossless, .metal);
+    defer allocator.free(hdr);
+
+    const cwd = std.Io.Dir.cwd();
+    const hdr_name = try std.fmt.allocPrint(allocator, "{s}.hpp", .{name});
+    defer allocator.free(hdr_name);
+    const hdr_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ work_dir, hdr_name });
+    defer allocator.free(hdr_path);
+    try cwd.writeFile(io, .{ .sub_path = hdr_path, .data = hdr });
+
+    const cpp_src = try std.fmt.allocPrint(
+        allocator,
+        "#define QS_HOST_ABI_CHECK 1\n#include \"{s}\"\n",
+        .{hdr_name},
+    );
+    defer allocator.free(cpp_src);
+
+    try compileSyntheticCppExpectFail(
+        allocator,
+        io,
+        zig_exe,
+        common_inc,
+        work_dir,
+        work_dir,
+        name,
+        cpp_src,
+        required_needles,
+    );
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const args = try init.minimal.args.toSlice(allocator);
@@ -65,9 +151,15 @@ pub fn main(init: std.process.Init) !void {
     const neg_cpp = args[9];
     const neg_matrix_cpp = args[10];
     const stamp_out = args[11];
-    const obj_out = try std.fmt.allocPrint(allocator, "{s}.o", .{stamp_out});
+
+    const work_dir = try std.fmt.allocPrint(allocator, "{s}.work", .{stamp_out});
+    defer allocator.free(work_dir);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(init.io, work_dir);
+
+    const obj_out = try std.fmt.allocPrint(allocator, "{s}/neg_sig.o", .{work_dir});
     defer allocator.free(obj_out);
-    const obj_out2 = try std.fmt.allocPrint(allocator, "{s}.m.o", .{stamp_out});
+    const obj_out2 = try std.fmt.allocPrint(allocator, "{s}/neg_matrix.o", .{work_dir});
     defer allocator.free(obj_out2);
 
     const m_root = try std.fmt.allocPrint(allocator, "-Mroot={s}", .{bad_zig});
@@ -131,7 +223,7 @@ pub fn main(init: std.process.Init) !void {
         &.{"HookT::apply signature mismatch"},
     );
 
-    // 3. Negative C++14 umbrella macro CheckSig check on a non-RmsScale node (QsFwhtBlock16x16).
+    // 3. Negative C++14 umbrella macro CheckSig check on a non-RmsScale node (FwhtBlock16x16).
     try runExpectFail(
         allocator,
         init.io,
@@ -155,6 +247,210 @@ pub fn main(init: std.process.Init) !void {
         &.{ "fwht_block_16x16", "HookT::apply signature mismatch" },
     );
 
-    const cwd = std.Io.Dir.cwd();
+    // 4. Negative C++14 checks for QS_HOST_ABI_CHECK #error guards (per-row header and umbrella).
+    try compileSyntheticCppExpectFail(
+        allocator,
+        init.io,
+        zig_exe,
+        common_inc,
+        gen_dir,
+        work_dir,
+        "neg_no_host_guard_row",
+        "#include \"linear_rms_scale_metal.hpp\"\n",
+        &.{"Generated fusion ABI header is host-check only"},
+    );
+    try compileSyntheticCppExpectFail(
+        allocator,
+        init.io,
+        zig_exe,
+        common_inc,
+        gen_dir,
+        work_dir,
+        "neg_no_host_guard_umbrella",
+        "#include \"all_matrix_headers.hpp\"\n",
+        &.{"Generated fusion ABI umbrella header is host-check only"},
+    );
+
+    // 5. Individual negative C++14 checks for every verify_row_abi assertion.
+    const rms_root = fusion.graphs.graph_linear_rms_scale.single;
+    const rms_base = comptime fusion.params.deriveRootAbiLayout(rms_root, .metal);
+
+    var ro_idx: ?usize = null;
+    var rw_idx: ?usize = null;
+    for (rms_base.buffers, 0..) |b, i| {
+        if (b.is_const and ro_idx == null) ro_idx = i;
+        if (!b.is_const and rw_idx == null) rw_idx = i;
+    }
+    const ro_i = ro_idx orelse return error.MissingRoBuffer;
+    const rw_i = rw_idx orelse return error.MissingRwBuffer;
+
+    // 5a. buffer_ro emitted non-const -> only "buffer_ro must be const" fires.
+    {
+        var bufs: [rms_base.buffers.len]fusion.params.BufferBinding = undefined;
+        @memcpy(&bufs, rms_base.buffers);
+        bufs[ro_i].is_const = false;
+        var abi = rms_base;
+        abi.buffers = &bufs;
+        try emitMutatedHeaderExpectFail(
+            allocator,
+            init.io,
+            zig_exe,
+            common_inc,
+            work_dir,
+            "neg_abi_ro_const",
+            rms_root,
+            abi,
+            &.{"buffer_ro must be const"},
+        );
+    }
+
+    // 5b. buffer_rw emitted const -> only "buffer_rw must be writable" fires.
+    {
+        var bufs: [rms_base.buffers.len]fusion.params.BufferBinding = undefined;
+        @memcpy(&bufs, rms_base.buffers);
+        bufs[rw_i].is_const = true;
+        var abi = rms_base;
+        abi.buffers = &bufs;
+        try emitMutatedHeaderExpectFail(
+            allocator,
+            init.io,
+            zig_exe,
+            common_inc,
+            work_dir,
+            "neg_abi_rw_writable",
+            rms_root,
+            abi,
+            &.{"buffer_rw must be writable"},
+        );
+    }
+
+    // 5c. buffer_ro slot index non-dense -> only "buffer_ro slot must be dense 0..N-1" fires.
+    {
+        var bufs: [rms_base.buffers.len]fusion.params.BufferBinding = undefined;
+        @memcpy(&bufs, rms_base.buffers);
+        bufs[ro_i].index = 99;
+        var abi = rms_base;
+        abi.buffers = &bufs;
+        try emitMutatedHeaderExpectFail(
+            allocator,
+            init.io,
+            zig_exe,
+            common_inc,
+            work_dir,
+            "neg_abi_ro_dense",
+            rms_root,
+            abi,
+            &.{"buffer_ro slot must be dense 0..N-1"},
+        );
+    }
+
+    // 5d. buffer_rw slot index non-dense -> only "buffer_rw slot must be dense 0..N-1" fires.
+    {
+        var bufs: [rms_base.buffers.len]fusion.params.BufferBinding = undefined;
+        @memcpy(&bufs, rms_base.buffers);
+        bufs[rw_i].index = 99;
+        var abi = rms_base;
+        abi.buffers = &bufs;
+        try emitMutatedHeaderExpectFail(
+            allocator,
+            init.io,
+            zig_exe,
+            common_inc,
+            work_dir,
+            "neg_abi_rw_dense",
+            rms_root,
+            abi,
+            &.{"buffer_rw slot must be dense 0..N-1"},
+        );
+    }
+
+    // 5e. slot_params != buffer_count -> only "Params slot must equal buffer_count" fires.
+    {
+        var abi = rms_base;
+        abi.params_buffer_index = 99;
+        try emitMutatedHeaderExpectFail(
+            allocator,
+            init.io,
+            zig_exe,
+            common_inc,
+            work_dir,
+            "neg_abi_params_slot",
+            rms_root,
+            abi,
+            &.{"Params slot must equal buffer_count"},
+        );
+    }
+
+    // 5f-5h. Same-size wrong C++ scalar types on rope_append_kv (u32, i32, u64) so sizeof/alignof/offsetof
+    //        all pass and ONLY the individual RowAbiVerifyVisitor scalar assert fires.
+    const rope_root = fusion.graphs.graph_rope_append_kv.single;
+    const rope_base = comptime fusion.params.deriveRootAbiLayout(rope_root, .metal);
+    const rope_cases = [_]struct {
+        label: []const u8,
+        role: fusion.contract.OperandRole,
+        wrong_cpp: []const u8,
+        needle: []const u8,
+    }{
+        .{ .label = "neg_abi_scalar_u32", .role = .scalar_u32, .wrong_cpp = "qs_i32", .needle = "scalar_u32 must be qs_u32" },
+        .{ .label = "neg_abi_scalar_i32", .role = .scalar_i32, .wrong_cpp = "qs_u32", .needle = "scalar_i32 must be qs_i32" },
+        .{ .label = "neg_abi_scalar_u64", .role = .scalar_u64, .wrong_cpp = "qs_i64", .needle = "scalar_u64 must be qs_u64" },
+    };
+    for (rope_cases) |tc| {
+        var fields: [rope_base.param_fields.len]fusion.params.ParamFieldLayout = undefined;
+        @memcpy(&fields, rope_base.param_fields);
+        var found = false;
+        for (&fields) |*f| {
+            if (f.role == tc.role) {
+                f.cpp_type = tc.wrong_cpp;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return error.MissingScalarField;
+        var abi = rope_base;
+        abi.param_fields = &fields;
+        try emitMutatedHeaderExpectFail(
+            allocator,
+            init.io,
+            zig_exe,
+            common_inc,
+            work_dir,
+            tc.label,
+            rope_root,
+            abi,
+            &.{tc.needle},
+        );
+    }
+
+    // 5i. Same-size wrong C++ scalar type for scalar_f32 (down_proj_hint8_residual.residual_alpha).
+    {
+        const dp_root = fusion.graphs.graph_down_proj_hint8_residual.single;
+        const dp_base = comptime fusion.params.deriveRootAbiLayout(dp_root, .metal);
+        var fields: [dp_base.param_fields.len]fusion.params.ParamFieldLayout = undefined;
+        @memcpy(&fields, dp_base.param_fields);
+        var found = false;
+        for (&fields) |*f| {
+            if (f.role == .scalar_f32) {
+                f.cpp_type = "qs_u32";
+                found = true;
+                break;
+            }
+        }
+        if (!found) return error.MissingScalarField;
+        var abi = dp_base;
+        abi.param_fields = &fields;
+        try emitMutatedHeaderExpectFail(
+            allocator,
+            init.io,
+            zig_exe,
+            common_inc,
+            work_dir,
+            "neg_abi_scalar_f32",
+            dp_root,
+            abi,
+            &.{"scalar_f32 must be float"},
+        );
+    }
+
     try cwd.writeFile(init.io, .{ .sub_path = stamp_out, .data = "ok\n" });
 }
