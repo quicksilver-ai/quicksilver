@@ -55,34 +55,40 @@ const law_probe_msl =
     \\    float v = as_type<float>(in[tid]);
     \\    out[tid] = as_type<ushort>(bfloat(v));
     \\}
-    \\kernel void qs_law_bf16_l1(device const ushort* in [[buffer(0)]], device const float* rt [[buffer(1)]], device ushort* out [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    \\kernel void qs_law_bf16_l1f(device const ushort* in [[buffer(0)]], device const float* rt [[buffer(1)]], device ushort* out [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
     \\    bfloat v = as_type<bfloat>(in[tid]);
     \\    bfloat one = bfloat(rt[0]);
-    \\    out[tid * 2 + 0] = as_type<ushort>(v * one);
-    \\    out[tid * 2 + 1] = as_type<ushort>(one * v);
+    \\    out[tid] = as_type<ushort>(v * one);
+    \\}
+    \\kernel void qs_law_bf16_l1m(device const ushort* in [[buffer(0)]], device const float* rt [[buffer(1)]], device ushort* out [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    \\    bfloat v = as_type<bfloat>(in[tid]);
+    \\    bfloat one = bfloat(rt[0]);
+    \\    out[tid] = as_type<ushort>(one * v);
     \\}
     \\kernel void qs_law_sum(device const uint* vals [[buffer(0)]], device const uint* ks [[buffer(1)]], device const uint* masks [[buffer(2)]], device const uint* inact [[buffer(3)]], device const float* rt [[buffer(4)]], device uint* out [[buffer(5)]], device uint* sink [[buffer(6)]], uint casei [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     \\    uint mask = masks[casei];
-    \\    if ((mask & (1u << lane)) == 0u) {
-    \\        float z = as_type<float>(inact[casei]) * rt[0];
-    \\        sink[casei * 32 + lane] = as_type<uint>(z);
+    \\    uint k = ks[casei];
+    \\    bool active = (mask & (1u << lane)) != 0u;
+    \\    float a = as_type<float>(vals[casei]) * rt[0];
+    \\    float z = as_type<float>(inact[casei]) * rt[0];
+    \\    float term = active ? ((lane == k) ? a : 0.0f) : z;
+    \\    if (!active) {
+    \\        sink[casei * 32 + lane] = as_type<uint>(term);
     \\        return;
     \\    }
-    \\    uint k = ks[casei];
-    \\    float a = as_type<float>(vals[casei]) * rt[0];
-    \\    float term = (lane == k) ? a : 0.0f;
     \\    float s = simd_sum(term);
     \\    if (lane == k) {
     \\        out[casei * 2 + 0] = as_type<uint>(a);
     \\        out[casei * 2 + 1] = as_type<uint>(s);
     \\    }
     \\}
-    \\kernel void qs_law_bcast(device const uint* in [[buffer(0)]], device uint* out [[buffer(1)]], uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    \\    float v = as_type<float>(in[tg * 32 + lane]);
-    \\    for (uint k = 0u; k < 32u; ++k) {
-    \\        float r = simd_broadcast(v, ushort(k));
-    \\        out[k * 32 + lane] = as_type<uint>(r);
-    \\    }
+    \\kernel void qs_law_bcast(device const uint* in [[buffer(0)]], device const uint* masks [[buffer(1)]], device const uint* ks [[buffer(2)]], device uint* out [[buffer(3)]], uint casei [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    \\    uint mask = masks[casei];
+    \\    if ((mask & (1u << lane)) == 0u) return;
+    \\    float v = as_type<float>(in[lane]);
+    \\    uint k = ks[casei];
+    \\    float r = simd_broadcast(v, ushort(k));
+    \\    out[casei * 32 + lane] = as_type<uint>(r);
     \\}
     \\kernel void qs_law_ftz(device const uint* a_in [[buffer(0)]], device const uint* b_in [[buffer(1)]], device const uint* c_in [[buffer(2)]], device uint* out [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
     \\    float a = as_type<float>(a_in[tid]);
@@ -117,9 +123,20 @@ fn isZeroF32(bits: u32) bool {
     return (bits & 0x7fff_ffff) == 0;
 }
 
+fn isSubnormalF32(bits: u32) bool {
+    const mag = bits & 0x7fff_ffff;
+    return mag != 0 and mag < 0x0080_0000;
+}
+
 fn isSubnormalBf16(bits: u16) bool {
     const mag = bits & 0x7fff;
     return mag != 0 and mag < 0x0080;
+}
+
+/// IEEE round-to-nearest-even f32 -> bf16 of a normal (or zero/±inf) f32 bit pattern.
+fn bf16FromF32Rne(bits: u32) u16 {
+    const lsb = (bits >> 16) & 1;
+    return @intCast((bits + 0x7fff + lsb) >> 16);
 }
 
 // Edge values: +-0, the subnormal neighbours, +-max finite, +-inf, a qNaN and an sNaN with
@@ -226,6 +243,13 @@ test "gpu: caveat:float_law_l1_l2_l3 — mul-one (both orders), fma-zero, add-ze
                 try std.testing.expect(isNanF32(l2));
                 try std.testing.expect(isNanF32(l3));
             } else {
+                // Witness: v * one reproduces a normal (or zero/inf) v; a raw subnormal
+                // load is flushed (the L1 negative control below).
+                if (isSubnormalF32(v)) {
+                    try std.testing.expect(isZeroF32(x));
+                } else {
+                    try std.testing.expectEqual(v, x);
+                }
                 try std.testing.expectEqual(x, l1); // L1: x * 1 = x
                 try std.testing.expectEqual(x, l1m); // L1: 1 * x = x
                 if (x == 0x8000_0000) {
@@ -292,6 +316,11 @@ test "gpu: caveat:float_law_l1_l2_l3 — mul-one (both orders), fma-zero, add-ze
                 try std.testing.expect(isNanBf16(l1m));
                 try std.testing.expect(isNanBf16(l3));
             } else {
+                if (isSubnormalBf16(v)) {
+                    try std.testing.expect((x & 0x7fff) == 0);
+                } else {
+                    try std.testing.expectEqual(v, x);
+                }
                 try std.testing.expectEqual(x, l1);
                 try std.testing.expectEqual(x, l1m);
                 if (x == 0x8000) {
@@ -320,35 +349,52 @@ test "gpu: caveat:float_law_l1_fptrunc_bf16 — fptrunc into the bf16 subnormal 
 
     var pipe_fptrunc = try ctx.dev.compileKernel(.msl, law_probe_msl, "qs_law_fptrunc", .precise);
     defer pipe_fptrunc.deinit();
-    var pipe_l1 = try ctx.dev.compileKernel(.msl, law_probe_msl, "qs_law_bf16_l1", .precise);
-    defer pipe_l1.deinit();
+    var pipe_l1f = try ctx.dev.compileKernel(.msl, law_probe_msl, "qs_law_bf16_l1f", .precise);
+    defer pipe_l1f.deinit();
+    var pipe_l1m = try ctx.dev.compileKernel(.msl, law_probe_msl, "qs_law_bf16_l1m", .precise);
+    defer pipe_l1m.deinit();
 
-    // (a) fptrunc float -> bfloat of float32 values that, under IEEE, would round to a bf16
-    // subnormal (2^-133 .. 2^-126): all are float32 subnormals (both formats have the same
-    // exponent range), fed raw as as_type<float>. Rows also include the bf16 rounding
-    // boundaries near 2^-126 and a couple of normal controls. The device result must be a
-    // signed zero or a normal bf16, never a subnormal bf16.
+    // (a) fptrunc float -> bfloat. Rows cover:
+    //   - the bottom of the bf16 subnormal range: 0x00010000 (1 bf16 ulp), 0x00008001 (just
+    //     above the half-ulp midpoint, IEEE rounds up to 0x0001), 0x00018000 (1.5 ulp tie,
+    //     IEEE rounds to even 0x0002), 0x00030000 (3 ulp), and their negatives;
+    //   - the middle/top: 0x00200000, 0x00400000, 0x007f0000 (bf16 0x007f), 0x007f8000 (tie),
+    //     0x007fbfff/0x007fc000 (just under/over the midpoint), 0x007fffff (top; IEEE rounds
+    //     to the normal 0x0080) and their negatives;
+    //   - normal controls: 0x00800000 -> 0x0080, 0x00800001 -> 0x0080, 0x00808000 -> 0x0080,
+    //     0x00808001 -> 0x0081, 0x3f800000 -> 0x3f80, 0xbf800000 -> 0xbf80, ±0 -> ±0.
+    // Every result must be ±0 or a normal bf16, never a subnormal bf16; a zero result keeps
+    // the input's sign; a normal control has its exact bits.
     const fbits = [_]u32{
-        0x0000_0001, // min f32 subnormal: IEEE -> bf16 +0
-        0x8000_0001, // -min f32 subnormal: IEEE -> bf16 -0
-        0x0000_0040, // 64 * 2^-149
-        0x007f_ffff, // max f32 subnormal: IEEE -> bf16 0x007f (subnormal)
-        0x807f_ffff, // -max f32 subnormal
-        0x0040_0000, // 2^-127: IEEE -> bf16 0x0040 (subnormal)
+        0x0000_0001, // min f32 subnormal (IEEE -> bf16 +0)
+        0x8000_0001,
+        0x0000_0040,
+        0x0001_0000, // 1 bf16 ulp (IEEE -> 0x0001 subnormal)
+        0x8001_0000,
+        0x0000_8001, // just over the half-ulp midpoint (IEEE -> 0x0001)
+        0x8000_8001,
+        0x0001_8000, // 1.5 ulp tie (IEEE -> even 0x0002)
+        0x8001_8000,
+        0x0003_0000, // 3 ulp (IEEE -> 0x0003)
+        0x8003_0000,
+        0x0020_0000, // 32 ulp (IEEE -> bf16 0x0020)
+        0x8020_0000,
+        0x0040_0000, // 64 ulp (IEEE -> bf16 0x0040)
         0x8040_0000,
-        0x0020_0000, // 2^-128: IEEE -> bf16 0x0020 (subnormal)
-        0x003f_ffff, // just under 2^-127
-        0x0040_0001, // just over 2^-127
-        0x007f_0000, // bf16 0x007f exactly as f32
-        0x007f_8000, // midpoint bf16 0x007f/0x0080
-        0x007f_ffff, // max f32 subnormal (top of the bf16 subnormal range)
-        0x007f_c000, // just over the midpoint
-        0x007f_bfff, // just under the midpoint
+        0x007f_0000, // bf16 0x007f exactly
+        0x807f_0000,
+        0x007f_8000, // midpoint 0x007f/0x0080 (IEEE -> even 0x0080)
+        0x807f_8000,
+        0x007f_bfff, // just under the midpoint (IEEE -> 0x007f)
+        0x807f_bfff,
+        0x007f_c000, // just over the midpoint (IEEE -> normal 0x0080)
         0x807f_c000,
-        0x0080_0000, // min normal f32 -> bf16 0x0080 (normal control)
-        0x0080_0001, // rounds to bf16 0x0080 (normal)
-        0x0080_8000, // midpoint bf16 0x0080/0x0081 -> 0x0080
-        0x0080_8001, // -> 0x0081 (normal)
+        0x007f_ffff, // max f32 subnormal (IEEE -> normal 0x0080)
+        0x807f_ffff,
+        0x0080_0000, // min normal f32 -> bf16 0x0080
+        0x0080_0001, // -> bf16 0x0080
+        0x0080_8000, // midpoint 0x0080/0x0081, even -> 0x0080
+        0x0080_8001, // -> bf16 0x0081
         0x3f80_0000, // 1.0 -> 0x3f80
         0xbf80_0000, // -1.0 -> 0xbf80
         0x0000_0000, // +0
@@ -371,39 +417,66 @@ test "gpu: caveat:float_law_l1_fptrunc_bf16 — fptrunc into the bf16 subnormal 
 
         const o = out.hostSlice(u16).?;
         for (0..n) |i| {
-            std.debug.print("fptrunc row {d}: f32=0x{x:0>8} -> bf16=0x{x:0>4}\n", .{ i, fbits[i], o[i] });
-            try std.testing.expect(!isSubnormalBf16(o[i])); // never a subnormal bf16
+            const v = fbits[i];
+            const got = o[i];
+            std.debug.print("fptrunc row {d}: f32=0x{x:0>8} -> bf16=0x{x:0>4} (IEEE 0x{x:0>4})\n", .{ i, v, got, bf16FromF32Rne(v) });
+            try std.testing.expect(!isSubnormalBf16(got)); // never a subnormal bf16
+            if (isSubnormalF32(v)) {
+                // Subnormal f32 input: the device returns signed zero (input sign kept); a
+                // normal result is allowed only where IEEE rounds to a normal bf16.
+                if ((got & 0x7fff) == 0) {
+                    try std.testing.expectEqual(got & 0x8000, (v >> 16) & 0x8000);
+                } else {
+                    try std.testing.expectEqual(bf16FromF32Rne(v), got);
+                    try std.testing.expect(!isSubnormalBf16(bf16FromF32Rne(v)));
+                }
+            } else {
+                // Normal controls and ±0: exact bits.
+                try std.testing.expectEqual(bf16FromF32Rne(v), got);
+            }
         }
+        // Explicit normal controls named in the probe's contract.
+        try std.testing.expectEqual(@as(u16, 0x0080), o[25]); // 0x00800000
+        try std.testing.expectEqual(@as(u16, 0x0081), o[28]); // 0x00808001
+        try std.testing.expectEqual(@as(u16, 0x3f80), o[29]); // 1.0
+        try std.testing.expectEqual(@as(u16, 0xbf80), o[30]); // -1.0
     }
 
-    // (b) Native bf16 fmul by runtime one (from a f32 buffer), both orders, on every
-    // non-subnormal bf16 edge value: x * 1.0 and 1.0 * x return x bit for bit. NaN is
-    // checked as NaN with its payload reported; subnormal inputs are recorded and must flush
-    // to signed zero.
+    // (b) Native bf16 fmul by runtime one (from a f32 buffer), both orders, in two separate
+    // kernels (so the compiler cannot CSE one order with the other), on every non-subnormal
+    // bf16 edge value: x * 1.0 and 1.0 * x return x bit for bit. NaN is checked as NaN with
+    // its payload reported; subnormal inputs must flush to signed zero.
     {
         arena.reset();
         const n = edge_bf16.len;
         const inp = try arena.allocTensor(&.{@as(i32, @intCast(n))}, .bfloat16);
         const rt = try arena.allocTensor(&.{1}, .float32);
-        const out = try arena.allocTensor(&.{@as(i32, @intCast(n * 2))}, .bfloat16);
+        const out_f = try arena.allocTensor(&.{@as(i32, @intCast(n))}, .bfloat16);
+        const out_m = try arena.allocTensor(&.{@as(i32, @intCast(n))}, .bfloat16);
         @memcpy(inp.hostSlice(u16).?, &edge_bf16);
         rt.hostSlice(f32).?[0] = 1.0;
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pipe_l1);
+        enc.setPipeline(pipe_l1f);
         try enc.setTensorReadOnly(inp, 0);
         try enc.setTensorReadOnly(rt, 1);
-        try enc.setTensor(out, 2);
+        try enc.setTensor(out_f, 2);
+        try enc.dispatchThreads(.{ @intCast(n), 1, 1 }, .{ 32, 1, 1 });
+        enc.setPipeline(pipe_l1m);
+        try enc.setTensorReadOnly(inp, 0);
+        try enc.setTensorReadOnly(rt, 1);
+        try enc.setTensor(out_m, 2);
         try enc.dispatchThreads(.{ @intCast(n), 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const o = out.hostSlice(u16).?;
+        const of = out_f.hostSlice(u16).?;
+        const om = out_m.hostSlice(u16).?;
         for (0..n) |i| {
             const v = edge_bf16[i];
-            const fwd = o[i * 2 + 0];
-            const mir = o[i * 2 + 1];
+            const fwd = of[i];
+            const mir = om[i];
             std.debug.print("bf16 l1 row {d}: v=0x{x:0>4} v*one=0x{x:0>4} one*v=0x{x:0>4}\n", .{ i, v, fwd, mir });
             if (isSubnormalBf16(v)) {
                 // raw subnormal load: FTZ applies before/at the multiply
@@ -476,8 +549,9 @@ test "gpu: caveat:float_law_l4_simd_sum_one — simd_sum with one nonzero active
     @memcpy(ks_t.hostSlice(u32).?, ks_list.items);
     @memcpy(masks_t.hostSlice(u32).?, mask_list.items);
     @memcpy(vals_t.hostSlice(u32).?, val_list.items);
-    // Inactive lanes hold a NONZERO value (2.0): they never reach simd_sum, and each writes
-    // it to `sink` to prove it was live and excluded.
+    // Inactive lanes compute a NONZERO term (2.0, via runtime one) in the same expression
+    // every lane runs, store it to `sink`, and leave before simd_sum(term): the sum
+    // must exclude them by divergent control flow, not by their value.
     const inactive_val: u32 = 0x4000_0000;
     @memset(inact_t.hostSlice(u32).?, inactive_val);
     @memset(sink.hostSlice(u32).?, 0);
@@ -512,6 +586,7 @@ test "gpu: caveat:float_law_l4_simd_sum_one — simd_sum with one nonzero active
             }
             try std.testing.expect(isNanF32(s));
         } else {
+            try std.testing.expectEqual(v, a); // witness: a = v * one reproduces v
             try std.testing.expectEqual(a, s);
         }
         // Each inactive lane stored its nonzero value (2.0); an active lane did not.
@@ -545,28 +620,63 @@ test "gpu: caveat:float_law_l5_broadcast — simd_broadcast from every active la
             row[i] = if (i % 2 == 0) 0x3f00_0000 | body else 0xbf00_0000 | body;
         }
     }
+
+    // Masks: full simdgroup, halves, a byte, a nibble, the lowest and highest lanes together,
+    // odd lanes and even lanes. For each mask and each active lane k, simd_broadcast from k
+    // on the active lanes returns lane k's value.
+    const masks = [_]u32{
+        0xffff_ffff, 0x0000_ffff, 0xffff_0000, 0x0000_00ff,
+        0x0000_000f, 0x8000_0001, 0xaaaa_aaaa, 0x5555_5555,
+    };
+    const al = std.testing.allocator;
+    var mask_list: std.ArrayListUnmanaged(u32) = .empty;
+    defer mask_list.deinit(al);
+    var ks_list: std.ArrayListUnmanaged(u32) = .empty;
+    defer ks_list.deinit(al);
+    for (masks) |mask| {
+        for (0..32) |k| {
+            if ((mask & (@as(u32, 1) << @intCast(k))) == 0) continue;
+            try mask_list.append(al, mask);
+            try ks_list.append(al, @intCast(k));
+        }
+    }
+    const ncases = ks_list.items.len;
+
     const inp = try arena.allocTensor(&.{32}, .uint32);
-    const out = try arena.allocTensor(&.{32 * 32}, .uint32);
+    const masks_t = try arena.allocTensor(&.{@as(i32, @intCast(ncases))}, .uint32);
+    const ks_t = try arena.allocTensor(&.{@as(i32, @intCast(ncases))}, .uint32);
+    const out = try arena.allocTensor(&.{@as(i32, @intCast(ncases * 32))}, .uint32);
     @memcpy(inp.hostSlice(u32).?, &row);
+    @memcpy(masks_t.hostSlice(u32).?, mask_list.items);
+    @memcpy(ks_t.hostSlice(u32).?, ks_list.items);
+    @memset(out.hostSlice(u32).?, 0);
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     enc.setPipeline(pipe);
     try enc.setTensorReadOnly(inp, 0);
-    try enc.setTensor(out, 1);
-    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+    try enc.setTensorReadOnly(masks_t, 1);
+    try enc.setTensorReadOnly(ks_t, 2);
+    try enc.setTensor(out, 3);
+    try enc.dispatchThreadgroups(.{ @intCast(ncases), 1, 1 }, .{ 32, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
     const o = out.hostSlice(u32).?;
-    for (0..32) |k| {
+    for (0..ncases) |i| {
+        const mask = mask_list.items[i];
+        const k = ks_list.items[i];
         const want = row[k];
         for (0..32) |lane| {
-            const got = o[k * 32 + lane];
+            if ((mask & (@as(u32, 1) << @intCast(lane))) == 0) {
+                try std.testing.expectEqual(@as(u32, 0), o[i * 32 + lane]);
+                continue;
+            }
+            const got = o[i * 32 + lane];
             if (isNanF32(want)) {
                 try std.testing.expect(isNanF32(got));
-                if (lane == 0) {
-                    std.debug.print("law L5 NaN lane={d} in=0x{x:0>8} out=0x{x:0>8}\n", .{ k, want, got });
+                if (lane == k) {
+                    std.debug.print("law L5 NaN mask=0x{x:0>8} lane={d} in=0x{x:0>8} out=0x{x:0>8}\n", .{ mask, k, want, got });
                 }
             } else {
                 try std.testing.expectEqual(want, got);
@@ -594,9 +704,9 @@ test "gpu: caveat:float_ftz_subnormal_results — arithmetic ops return +-0 for 
     // are also printed for the record.
     //
     //   fadd: 0x00800001 + 0x80800000 = +2^-149; 0x80800001 + 0x00800000 = -2^-149;
-    //         0x00800003 + 0x80800000 = +3*2^-149; 0x00800001 + 0x80800001 = +2^-149.
+    //         0x00800003 + 0x80800000 = +3*2^-149; 0x80800003 + 0x00800000 = -3*2^-149.
     //   fsub: 0x00800001 - 0x00800000 = +2^-149; 0x80800001 - 0x80800000 = -2^-149;
-    //         0x00800003 - 0x00800000 = +3*2^-149; 0x00800001 - 0x00800001 = 0 (control).
+    //         0x00800003 - 0x00800000 = +3*2^-149; 0x80800003 - 0x80800000 = -3*2^-149.
     //   fmul: min_normal * 0.5 = 2^-127 (+ and -); 0x00c00000 * 0.5 = 0x00600000 (+ and -).
     //   fdiv: 0x00c00000 / 2 = 0x00600000 (+ and -); min_normal / 2 = 0x00400000 (+ and -).
     //   fma:  fma(1+2^-23, min_normal, -min_normal) = +2^-149;
@@ -604,9 +714,9 @@ test "gpu: caveat:float_ftz_subnormal_results — arithmetic ops return +-0 for 
     //         fma(min_normal, 0.5, 0) = 2^-127; fma(-min_normal, 0.5, 0) = -2^-127.
     const A = [_]u32{
         // fadd rows 0..3
-        0x0080_0001, 0x8080_0001, 0x0080_0003, 0x0080_0001,
+        0x0080_0001, 0x8080_0001, 0x0080_0003, 0x8080_0003,
         // fsub rows 4..7
-        0x0080_0001, 0x8080_0001, 0x0080_0003, 0x0080_0001,
+        0x0080_0001, 0x8080_0001, 0x0080_0003, 0x8080_0003,
         // fmul rows 8..11
         0x0080_0000, 0x8080_0000, 0x00c0_0000, 0x80c0_0000,
         // fdiv rows 12..15
@@ -615,8 +725,8 @@ test "gpu: caveat:float_ftz_subnormal_results — arithmetic ops return +-0 for 
         0x3f80_0001, 0xbf80_0001, 0x0080_0000, 0x8080_0000,
     };
     const B = [_]u32{
-        0x8080_0000, 0x0080_0000, 0x8080_0000, 0x8080_0001,
-        0x0080_0000, 0x8080_0000, 0x0080_0000, 0x0080_0001,
+        0x8080_0000, 0x0080_0000, 0x8080_0000, 0x0080_0000,
+        0x0080_0000, 0x8080_0000, 0x0080_0000, 0x8080_0000,
         0x3f00_0000, 0x3f00_0000, 0x3f00_0000, 0x3f00_0000,
         0x4000_0000, 0x4000_0000, 0x4000_0000, 0x4000_0000,
         0x0080_0000, 0x0080_0000, 0x3f00_0000, 0x3f00_0000,
@@ -654,8 +764,8 @@ test "gpu: caveat:float_ftz_subnormal_results — arithmetic ops return +-0 for 
     }
     // fadd rows 0..3 (column 0).
     for (0..4) |i| try std.testing.expect(isZeroF32(o[i * 5 + 0]));
-    // fsub rows 4..7 (column 1): rows 4..6 are subnormal; row 7 is exact 0 (control).
-    for (4..7) |i| try std.testing.expect(isZeroF32(o[i * 5 + 1]));
+    // fsub rows 4..7 (column 1).
+    for (4..8) |i| try std.testing.expect(isZeroF32(o[i * 5 + 1]));
     // fmul rows 8..11 (column 2).
     for (8..12) |i| try std.testing.expect(isZeroF32(o[i * 5 + 2]));
     // fdiv rows 12..15 (column 3).
