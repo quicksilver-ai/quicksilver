@@ -4168,3 +4168,134 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
         }
     }
 }
+
+test "gpu: ext.llm rejects or honours strided rmsNormResidual weight" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // rmsNormResidual with a strided weight [H] whose elements live every 2nd bf16.
+    {
+        const M: i32 = 2;
+        const H: i32 = 64;
+        const x = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const residual = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const x_out = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const normed = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const w_backing = try arena.allocTensor(&.{ H * 2 }, .bfloat16);
+        var rng: u64 = 0x1234_5678_9abc_def0;
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (residual.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        const wb = w_backing.hostSlice(u16).?;
+        for (wb, 0..) |*v, i| v.* = qs.f32ToBf16(if (i % 2 == 0) @as(f32, @floatFromInt((i / 2) % 5 + 1)) * 0.5 else 100.0);
+        var w_view = w_backing;
+        w_view.ndim = 1;
+        w_view.shape = .{ H, 0, 0, 0, 0, 0, 0, 0 };
+        w_view.strides = .{ 2, 0, 0, 0, 0, 0, 0, 0 };
+        try std.testing.expect(!w_view.isRowContiguous());
+
+        var w_dense: [64]u16 = @splat(0);
+        for (0..64) |hh| w_dense[hh] = wb[hh * 2];
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, residual, w_view, x_out, normed, 1e-5);
+        if (res) |_| {
+            enc.end();
+            _ = try cb.commitAndWait();
+            var ref_xo: [2 * 64]u16 = undefined;
+            var ref_n: [2 * 64]u16 = undefined;
+            try ref.rmsNormResidual(x.hostSlice(u16).?, residual.hostSlice(u16).?, &w_dense, &ref_xo, &ref_n, 2, 64, 1e-5);
+            var diffs: usize = 0;
+            for (ref_n, normed.hostSlice(u16).?) |e, g| {
+                if (e != g) diffs += 1;
+            }
+            std.debug.print("\n[rmsNormResidual strided weight] accepted; mismatched normed={d}/128\n", .{diffs});
+            try std.testing.expect(diffs == 0);
+        } else |_| {
+            enc.end();
+            cb.release();
+            std.debug.print("\n[rmsNormResidual strided weight] rejected\n", .{});
+        }
+    }
+
+}
+
+test "gpu: ext.llm rejects or honours strided gdnStep decay/beta" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // gdnStep with strided decay/beta [B, H] whose values live every 2nd f32.
+    {
+        const B: usize = 1;
+        const H: usize = 2;
+        const DK: usize = 32;
+        const DV: usize = 32;
+        const q = try arena.allocTensor(&.{ 1, 2, 32 }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, 2, 32 }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, 2, 32 }, .bfloat16);
+        const decay_b = try arena.allocTensor(&.{ 4 }, .float32);
+        const beta_b = try arena.allocTensor(&.{ 4 }, .float32);
+        const state = try arena.allocTensor(&.{ 1, 2, 32, 32 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, 2, 32 }, .bfloat16);
+        var rng: u64 = 0xfedc_ba98_7654_3210;
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (state.hostSlice(f32).?) |*x| x.* = randUniform(&rng, -1.0, 1.0);
+        const db = decay_b.hostSlice(f32).?;
+        const bb = beta_b.hostSlice(f32).?;
+        db[0] = 0.25;
+        db[1] = 77.0;
+        db[2] = 0.75;
+        db[3] = 77.0;
+        bb[0] = 0.2;
+        bb[1] = 77.0;
+        bb[2] = 0.8;
+        bb[3] = 77.0;
+        var decay_view = decay_b;
+        decay_view.ndim = 2;
+        decay_view.shape = .{ 1, 2, 0, 0, 0, 0, 0, 0 };
+        decay_view.strides = .{ 4, 2, 0, 0, 0, 0, 0, 0 };
+        var beta_view = beta_b;
+        beta_view.ndim = 2;
+        beta_view.shape = .{ 1, 2, 0, 0, 0, 0, 0, 0 };
+        beta_view.strides = .{ 4, 2, 0, 0, 0, 0, 0, 0 };
+        try std.testing.expect(!decay_view.isRowContiguous());
+        try std.testing.expect(!beta_view.isRowContiguous());
+
+        const decay_s = [_]f32{ db[0], db[2] };
+        const beta_s = [_]f32{ bb[0], bb[2] };
+        var ref_state: [H * DV * DK]f32 = undefined;
+        @memcpy(&ref_state, state.hostSlice(f32).?);
+        var ref_out: [H * DV]u16 = undefined;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q, k, v, decay_view, beta_view, state, out);
+        if (res) |_| {
+            enc.end();
+            _ = try cb.commitAndWait();
+            try ref.gdnStep(q.hostSlice(u16).?, k.hostSlice(u16).?, v.hostSlice(u16).?, &decay_s, &beta_s, &ref_state, &ref_out, B, H, DK, DV);
+            var diffs_out: usize = 0;
+            for (ref_out, out.hostSlice(u16).?) |e, g| {
+                if (e != g) diffs_out += 1;
+            }
+            var diffs_state: usize = 0;
+            for (ref_state, state.hostSlice(f32).?) |e, g| {
+                if (@abs(e - g) > 1e-3 * @max(@as(f32, 1.0), @abs(e))) diffs_state += 1;
+            }
+            std.debug.print("\n[gdnStep strided decay/beta] accepted; mismatched out={d}/64 state={d}/2048\n", .{ diffs_out, diffs_state });
+            try std.testing.expect(diffs_out == 0 and diffs_state == 0);
+        } else |_| {
+            enc.end();
+            cb.release();
+            std.debug.print("\n[gdnStep strided decay/beta] rejected\n", .{});
+        }
+    }
+}
