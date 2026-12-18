@@ -36,6 +36,21 @@
           ]
         }
       ]
+    },
+    {
+      "id": "float_laws_assumed",
+      "ir_dialect": "air",
+      "description": "Lawful float models (rounding-law design): the five float laws L1-L5 and fp32 flush-to-zero on arithmetic results hold on the Apple GPU under the precise build flags. Covered by global GPU probes of each law and of FTZ.",
+      "requires_op_family": false,
+      "requires_shape": false,
+      "global_tests": [
+        "caveat:float_law_l1_l2_l3",
+        "caveat:float_law_l1_fptrunc_bf16",
+        "caveat:float_law_l4_simd_sum_one",
+        "caveat:float_law_l5_broadcast",
+        "caveat:float_ftz_subnormal_results"
+      ],
+      "family_tests": []
     }
   ]
 }
