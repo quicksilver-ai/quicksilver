@@ -118,6 +118,15 @@ jobs:
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         run: zig build gpu-test-build -Doptimize=ReleaseFast
 
+      - name: "[throwaway] GPU-in-CI probe: run one Metal compute test"
+        run: |
+          echo "runner: ${RUNNER_NAME:-?} environment: ${RUNNER_ENVIRONMENT:-?}"
+          uname -a
+          sw_vers
+          system_profiler SPDisplaysDataType || true
+          zig build gpu-test --summary all -Doptimize=ReleaseFast -Dqs-filter="gpu: device info"
+          zig build gpu-test --summary all -Doptimize=ReleaseFast -Dqs-filter="gpu: rmsNorm (M=16, H=2048)"
+
   fsopen-linux:
     name: fsopen Linux tests
     needs: route
