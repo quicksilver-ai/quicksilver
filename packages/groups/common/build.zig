@@ -3,7 +3,7 @@ const std = @import("std");
 
 /// Build options locating the single-owner Metal toolchain verifier (`scripts/ci/fetch-pinned.sh`).
 /// Must be an absolute path; empty or relative values fail closed at runtime before any spawn.
-pub fn addValidatorOptions(
+fn addValidatorOptions(
     b: *std.Build,
     fetch_pinned_path: []const u8,
 ) *std.Build.Step.Options {
@@ -12,8 +12,7 @@ pub fn addValidatorOptions(
     return opts;
 }
 
-/// Shared executable builder for `qs-kg-validate`, used by both root `build.zig` and standalone builds.
-pub fn addValidateCli(
+fn addValidateCli(
     b: *std.Build,
     optimize: std.builtin.OptimizeMode,
     root_source: std.Build.LazyPath,
@@ -31,7 +30,7 @@ pub fn addValidateCli(
     });
 }
 
-pub fn addCliTestOptions(
+fn addCliTestOptions(
     b: *std.Build,
     val_cli: *std.Build.Step.Compile,
 ) *std.Build.Step.Options {
