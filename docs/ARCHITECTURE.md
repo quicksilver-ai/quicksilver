@@ -14,17 +14,17 @@ See [Qwen4 execution and Metal fallback scope](QWEN4-PORT.md) for the plugin int
 
 ## 1. Runtime Layers and Abstractions
 
-Quicksilver separates portable LLM code from hardware APIs using four layers.
+Quicksilver separates portable LLM code from hardware APIs using four layers. The engine-facing contract for LLM operations is the [native LLM interface v1 specification](specs/native-llm-v1.md).
 
 ```mermaid
 flowchart TD
     APP["Model Engine or Plugin\n(Zig, C, Swift, Python, or quickengine)"]
-    ABI["Compatibility and Extension APIs\nquicksilver.mlx | quicksilver.ext | libquicksilver C ABI"]
-    OPS["High-Level Compute Ops\nsrc/ops.zig (36 ops) | src/ext/llm.zig (8 fused LLM ops)"]
+    ABI["Compatibility and Extension APIs\nqs.llm Step | quicksilver.mlx | quicksilver.ext | libquicksilver C ABI"]
+    OPS["High-Level Compute Ops\nsrc/ops.zig (44 functions) | src/ext/llm.zig (fused LLM ops)"]
     RT["Zero-Overhead Execution Runtime\nContext | SlabPool | Arena | Encoder | ReplayGraph | WrapCache"]
     HAL["Backend HAL (src/backend/backend.zig)\nQsBackendVTable (QS_BACKEND_ABI_VERSION = 1)"]
     B1["quickmetal (live)\nApple Metal 3.2 / 4.x NAX"]
-    B2["quickcuda (VTable stub)\nNVIDIA CUDA / NVRTC"]
+    B2["quickcuda (live core)\nCUDA driver + NVRTC\nkernels: RMSNorm BF16/F32, fusedGateUp BF16"]
     B3["quickrdna4 (VTable stub)\nAMD GFX12 HSA-AQL"]
     B4["quickhip (VTable stub)\nAMD ROCm / HIP"]
 
@@ -44,7 +44,7 @@ flowchart TD
 
 Four backend kinds exist (`BackendKind`):
 - `metal` (`quickmetal`): Live production backend for Apple Metal 3.2 and Metal 4.x, including Apple10 Neural Accelerator (NAX) Metal Performance Primitives (MPP).
-- `cuda` (`quickcuda`): Portable VTable contract stub for NVIDIA CUDA and NVIDIA Runtime Compilation (NVRTC). Currently returns `Error.UnsupportedOperation`.
+- `cuda` (`quickcuda`): Live core for NVIDIA GPUs on 64-bit Linux and WSL (`src/backend/cuda.zig`). It loads the CUDA driver and NVIDIA Runtime Compilation (NVRTC) on demand and implements devices, streams, buffers, kernel compilation and launch. Kernels exist for RMSNorm in BF16 and F32 (`src/cuda/rmsnorm.cu`) and for `fusedGateUp` in BF16 (`src/cuda/fused_gate_up.cu`). Other operations return `Error.UnsupportedOperation` until they get kernels under the [CUDA execution backend epic](https://github.com/quicksilver-ai/quicksilver/issues/110). The CUDA tests need an NVIDIA GPU, and CI only compiles the RMSNorm source.
 - `rdna4_hsa` (`quickrdna4`): Portable VTable contract stub for direct AMD RDNA 4 (`gfx1200`/`gfx1201`) `/dev/kfd` HSA-AQL queues and HSACO binaries. Currently returns `Error.UnsupportedOperation`.
 - `hip` (`quickhip`): Portable VTable contract stub for AMD ROCm/HIP and hipRTC. Currently returns `Error.UnsupportedOperation`.
 
@@ -69,15 +69,16 @@ The core runtime avoids per-step heap allocation and lazy graph construction:
 
 ### Layer 3: High-Level Compute and Fused LLM Primitives
 
-Quicksilver separates general tensor operations from fused LLM operations. Today, both modules ship MSL shader sources for the live Metal backend.
+Quicksilver separates general tensor operations from fused LLM operations. Both modules ship MSL shader sources for the live Metal backend. Two operations also ship CUDA C sources: `ops.rmsNorm` and `ext.llm.fusedGateUp`.
 
-1. **General Tensor Ops (`src/ops.zig`, 36 functions):**
-   - Matrix multiply (GEMM): `matmul`, `matmulBf16NN`, `matmulBf16NT`, `bf16GemmNn`, `bf16GemmNt`, `q4G64Gemm`, `q2G64Gemm`.
-   - Attention and KV cache: `sdpa`, `denseSdpaBf16`, `denseSdpaSplitKBf16`, `flashSdpaPrefillBf16`, `kvAppendBf16`, `kvAppendPairBf16`.
-   - Normalization and Rotary Position Embedding (RoPE): `rmsNorm`, `rope`, `ropeDynamic`, `softmaxAxis`.
+1. **General Tensor Ops (`src/ops.zig`, 44 public functions):**
+   - Matrix multiply (GEMM): `matmul`, `matmulBf16NN`, `matmulBf16NT`, `bf16GemmNn`, `bf16GemmNt`, `q4G64Gemm`, `q4G64GemmWithScratch`, `q2G64Gemm`, `q2G64GemmWithScratch`.
+   - MLX-order matrix-vector helpers: `bf16DotProductMlx`, `bf16GemvMlx`, `bf16GemvWideBatchedMlx`, `canUseBf16GemvWideMlx`.
+   - Attention and KV cache: `sdpa`, `denseSdpaBf16`, `denseSdpaMlx2PassBf16`, `denseSdpaSplitKBf16`, `flashSdpaPrefillBf16`, `kvAppendBf16`, `kvAppendPairBf16`.
+   - Normalization and Rotary Position Embedding (RoPE): `rmsNorm`, `rope`, `ropeDynamic`, `softmaxAxis`, `softmaxAxisPrecise`.
    - Indexing, fills, and elementwise ops: `embedTake`, `embedTakeTile`, `takeAxisVec16Bf16`, `sliceUpdate`, `sliceUpdateInplace`, `stridedSliceCopyBf16`, `concatAxis`, `concatAxis2`, `copyStrided`, `tileBf16`, `cast`, `fillAny`, `fillBf16`, `fillU32`, `fillF32`, `sigmoid`, `elemwiseBf16`, `elemwiseBroadcast`, `reduceAxis`.
 
-2. **Fused LLM Primitives (`src/ext/llm.zig`, 8 operations):**
+2. **Fused LLM Primitives (`src/ext/llm.zig`, 10 operations plus the `fusedSwiglu` and `fusedGeglu` aliases):**
    - `rmsNormResidual`: computes `x += residual` and `normed = rms_norm(x, weight, eps)` in one pass.
    - `fusedGateUp`: computes split Gate+Up SwiGLU or GeGLU activation.
    - `ropePagedKvAppend`: fuses QK-RMSNorm, RoPE, and in-place paged KV cache append.
@@ -85,10 +86,21 @@ Quicksilver separates general tensor operations from fused LLM operations. Today
    - `moeRouteTopK`: runs deterministic Softmax or Sigmoid+Bias Mixture-of-Experts (MoE) Top-K routing.
    - `greedyArgmax`: runs deterministic parallel argmax with lowest-index tie breaking.
    - `gdnStep`: updates Gated DeltaNet recurrent state in place.
-   - `quantLinear`: dispatches quantized linear layers.
+   - `quantLinear`: dispatches a linear layer through the `QuantWeight` descriptor (`bf16_nt`, `bf16_nn`, `q4_g64_affine`).
+   - `dispatchGrouped`: runs per-route expert projections for token-major expert assignments.
+   - `dispatchCombine`: sums routed expert rows with route weights in a fixed order.
 
-3. **Serving Extensions (`src/ext/`):**
+3. **Native LLM interface (`qs.llm`, `src/llm.zig`):**
+   - Defines the engine-facing contract of the [native LLM interface v1 specification](specs/native-llm-v1.md). The contract is backend-neutral and targets Metal, CUDA and RDNA.
+   - `Step` borrows a `Context` and a scratch `Arena`, records operations into one command buffer, and exposes `begin`, `submit`, `wait` and `deinit`.
+   - `Step` operations: `gather`, `rmsNorm`, `linear`, `gated`, `add`, `cast`, `rope`, `appendKV`, `attention`, `topK`, `groupedLinear`, `combine` and `recurrent`, plus the zero-copy `Step.view` and `Step.slice`. Each operation validates its inputs and calls an `ops` or `ext.llm` function.
+   - Types and checks: `Weight` (alias of `QuantWeight`), `KV`, `Rope`, `Attention`, `Routes`, `Op`, `Activation`, `outputWidth`, `preflight` with `Requirement`, `PreflightError`, `PreflightReason`, `Shape` and `StateMode`, the compatibility wrapper `firstUnsupported`, and the module-level `view` and `slice`.
+   - CPU reference: `qs.llm_ref` (`src/llm_ref.zig`) is the pure-CPU oracle for every operation; the Metal parity tests in `src/gpu_tests.zig` compare against it.
+   - Current constraints: all operations run on Metal, mostly in BF16. On CUDA, `preflight` accepts only `rmsNorm` (BF16, F32) and `gated` (BF16) under `fast_lossless` order. HIP and RDNA 4 HSA accept none. The specification lists the v1 parts that are still missing.
+
+4. **Serving Extensions (`src/ext/`):**
    - `KvPool` (`src/ext/kv_pool.zig`): manages paged KV cache blocks.
+   - `quicksilver.kv.Ledger` (`src/kv/ledger.zig`): single-owner host ledger for sequence handles, page refs and pins, copy-on-write plans and execution leases; see `docs/specs/kv-ownership.md`. Not yet wired into `KvPool` or `Scheduler`.
    - `DoubleBufferedScheduler` (`src/ext/scheduler.zig`): overlaps CPU and GPU decode steps.
    - `Registry` / `PluginRegistry` (`src/ext/plugin_registry.zig`): phase-disciplined custom-op registry (`build -> freeze -> shutdown` + `deinit`, `qs_ext_*`). Dynamic `qs_plugin_init` plugin loading is removed.
 
