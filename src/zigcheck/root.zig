@@ -172,10 +172,22 @@ pub fn checkTree(
     rows: []const Row,
     computed_allow: []const Allow,
 ) !Report {
+    return checkTreeWithOptions(allocator, io, root_dir, .{}, rows, computed_allow);
+}
+
+/// Walks `root_dir` with explicit `walk.WalkOptions`.
+pub fn checkTreeWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir: []const u8,
+    opts: walk.WalkOptions,
+    rows: []const Row,
+    computed_allow: []const Allow,
+) !Report {
     var report: Report = .{};
     errdefer report.deinit(allocator);
 
-    var files = try walk.collectZigFiles(allocator, io, root_dir, &report);
+    var files = try walk.collectZigFiles(allocator, io, root_dir, opts, &report);
     defer {
         for (files.items) |*f| f.deinit(allocator);
         files.deinit(allocator);

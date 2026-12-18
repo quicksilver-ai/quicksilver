@@ -7,7 +7,8 @@ const root = @import("root.zig");
 const Row = root.Row;
 const Allow = root.Allow;
 
-/// Shrink-only allowlist of existing computed `@field(obj, expr)` sites in the tree.
+/// Shrink-only allowlist of existing computed `@field(obj, expr)` sites in the tree
+/// (32 AST sites across 16 declaration entries in 9 files at `origin/main`).
 /// Every entry is keyed by file and declaration path (never line numbers) with an exact count;
 /// reducing or deleting a site fails with `ZC-STALE` until its count is lowered or removed.
 pub const computed_allow = [_]Allow{
@@ -23,7 +24,7 @@ pub const computed_allow = [_]Allow{
         .name = "@field",
         .count = 1,
         .reason = "generic error-set dispatch in shared C-ABI slot",
-        .remover = "TBD (cabi_error)",
+        .remover = "Class B cabi_error PR",
     },
     .{
         .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "applyCatalogEntry" },
@@ -120,7 +121,7 @@ pub const computed_allow = [_]Allow{
         .site = .{ .path = "src/mlx_compat/c_abi.zig", .decl = "" },
         .name = "@field",
         .count = 1,
-        .reason = "comptime mlx_* @export loop in root comptime block",
+        .reason = "comptime mlx_* @export loop in file-scope root comptime block (decl \"\" keys root comptime only)",
         .remover = "ZC2 / c_abi_symbols",
     },
 };

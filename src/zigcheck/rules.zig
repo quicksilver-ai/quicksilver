@@ -130,7 +130,7 @@ pub const RunState = struct {
 
 fn isTestFilePath(rel_path: []const u8) bool {
     const base = if (std.mem.lastIndexOfScalar(u8, rel_path, '/')) |idx| rel_path[idx + 1 ..] else rel_path;
-    return std.mem.endsWith(u8, base, "_test.zig") or std.mem.endsWith(u8, base, "_tests.zig");
+    return base.len >= 9 and std.ascii.eqlIgnoreCase(base[base.len - 9 ..], "_test.zig");
 }
 
 fn pathInScope(rel_path: []const u8, scope: []const []const u8) bool {
@@ -146,12 +146,9 @@ fn pathInScope(rel_path: []const u8, scope: []const []const u8) bool {
     return false;
 }
 
+/// Exact single-file match (F7): a `Site.path` always names one file, never a folder prefix.
 fn sitePathMatches(rel_path: []const u8, site_path: []const u8) bool {
-    if (std.mem.eql(u8, rel_path, site_path)) return true;
-    if (std.mem.endsWith(u8, site_path, "/")) {
-        return std.mem.startsWith(u8, rel_path, site_path);
-    }
-    return false;
+    return std.mem.eql(u8, rel_path, site_path);
 }
 
 fn declMatches(cur_decl: []const u8, target_decl: []const u8) bool {
@@ -390,6 +387,9 @@ const Walker = struct {
     in_test: bool = false,
     /// When non-null, identifies the direct `fn_expr` node currently in callee position of a call.
     callee_expr: ?Ast.Node.Index = null,
+    /// When non-null, identifies a direct call node whose error union is handled immediately by
+    /// `try`, `catch`, `if ... else |e|`, `while ... else |e|`, or `return` (F2).
+    propagated_call: ?Ast.Node.Index = null,
 
     fn deinit(self: *Walker) void {
         self.decl_stack.deinit(self.scratch);
@@ -515,27 +515,148 @@ const Walker = struct {
         }
     }
 
-    fn checkNameRef(self: *Walker, tok: Ast.TokenIndex, ref_name: []const u8, dotted_opt: ?[]const u8, kind_label: []const u8) !void {
+    fn checkNameRef(
+        self: *Walker,
+        node: ?Ast.Node.Index,
+        tok: Ast.TokenIndex,
+        ref_name: []const u8,
+        dotted_opt: ?[]const u8,
+        kind_label: []const u8,
+    ) !void {
         const dotted = dotted_opt orelse ref_name;
+        const is_direct_callee = if (node) |n| (self.callee_expr != null and self.callee_expr.? == n) else false;
         for (self.rows, 0..) |row, ri| {
             if (!self.rowActiveHere(ri)) continue;
             switch (row.rule) {
                 .names_only_in_owners => |names| {
                     for (names) |n| {
-                        if (n.arg != null) continue;
-                        if (matchDottedSuffix(n.name, dotted) or std.mem.eql(u8, n.name, ref_name)) {
+                        if (!matchDottedSuffix(n.name, dotted) and !std.mem.eql(u8, n.name, ref_name)) continue;
+                        if (n.arg != null) {
+                            // Direct call is checked by the call handler for argument matching;
+                            // any non-call reference (aliasing, @call) fails closed (F1).
+                            if (is_direct_callee) continue;
                             const msg = try std.fmt.allocPrint(
                                 self.allocator,
-                                "{s} '{s}' is restricted to owners",
+                                "{s} '{s}' with arg-restricted rule referenced outside direct call",
                                 .{ kind_label, dotted },
                             );
                             defer self.allocator.free(msg);
                             try self.emitRowHit(ri, tok, n.name, msg);
+                            continue;
                         }
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "{s} '{s}' is restricted to owners",
+                            .{ kind_label, dotted },
+                        );
+                        defer self.allocator.free(msg);
+                        try self.emitRowHit(ri, tok, n.name, msg);
                     }
                 },
                 else => {},
             }
+        }
+    }
+
+    /// Recursively inspects an index, slice-bound, or map-lookup-arg expression for any
+    /// `.field_access` whose field is restricted by `no_index_by_field` (F5).
+    fn checkNoIndexExpr(self: *Walker, expr_in: Ast.Node.Index, context_label: []const u8) anyerror!void {
+        const tree = self.tree;
+        const expr = unwrapParens(tree, expr_in);
+        switch (tree.nodeTag(expr)) {
+            .field_access => {
+                const pair = tree.nodeData(expr).node_and_token;
+                const dec = try decodeIdentBorrowed(self.scratch, tree.tokenSlice(pair[1]));
+                for (self.rows, 0..) |row, ri| {
+                    if (!self.rowActiveHere(ri)) continue;
+                    switch (row.rule) {
+                        .no_index_by_field => |fields| {
+                            if (listContains(fields, dec.slice)) {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "{s} by field '.{s}' is restricted to owners",
+                                    .{ context_label, dec.slice },
+                                );
+                                defer self.allocator.free(msg);
+                                try self.emitRowHit(ri, pair[1], dec.slice, msg);
+                            }
+                        },
+                        else => {},
+                    }
+                }
+                try self.checkNoIndexExpr(pair[0], context_label);
+            },
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                const bname = tree.tokenSlice(tree.nodeMainToken(expr));
+                var pbuf: [2]Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&pbuf, expr) orelse &.{};
+                if (std.mem.eql(u8, bname, "@field") and params.len == 2) {
+                    const name_node = unwrapParens(tree, params[1]);
+                    if (try decodeStringNode(self.allocator, tree, name_node)) |decoded| {
+                        defer self.allocator.free(decoded);
+                        for (self.rows, 0..) |row, ri| {
+                            if (!self.rowActiveHere(ri)) continue;
+                            switch (row.rule) {
+                                .no_index_by_field => |fields| {
+                                    if (listContains(fields, decoded)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            self.allocator,
+                                            "{s} by field '.{s}' is restricted to owners",
+                                            .{ context_label, decoded },
+                                        );
+                                        defer self.allocator.free(msg);
+                                        try self.emitRowHit(ri, tree.nodeMainToken(expr), decoded, msg);
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    }
+                }
+                for (params) |p| try self.checkNoIndexExpr(p, context_label);
+            },
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var cbuf: [1]Ast.Node.Index = undefined;
+                const c = tree.fullCall(&cbuf, expr).?;
+                for (c.ast.params) |p| try self.checkNoIndexExpr(p, context_label);
+            },
+            .add,
+            .sub,
+            .mul,
+            .div,
+            .mod,
+            .add_wrap,
+            .sub_wrap,
+            .mul_wrap,
+            .add_sat,
+            .sub_sat,
+            .mul_sat,
+            .shl,
+            .shl_sat,
+            .shr,
+            .bit_and,
+            .bit_xor,
+            .bit_or,
+            .@"orelse",
+            .@"catch",
+            .array_access,
+            => {
+                const pair = tree.nodeData(expr).node_and_node;
+                try self.checkNoIndexExpr(pair[0], context_label);
+                try self.checkNoIndexExpr(pair[1], context_label);
+            },
+            .negation, .negation_wrap, .bit_not, .@"try", .deref => {
+                try self.checkNoIndexExpr(tree.nodeData(expr).node, context_label);
+            },
+            .unwrap_optional => {
+                try self.checkNoIndexExpr(tree.nodeData(expr).node_and_token[0], context_label);
+            },
+            .if_simple, .@"if" => {
+                const fi = tree.fullIf(expr).?;
+                try self.checkNoIndexExpr(fi.ast.then_expr, context_label);
+                if (fi.ast.else_expr.unwrap()) |el| try self.checkNoIndexExpr(el, context_label);
+            },
+            else => {},
         }
     }
 
@@ -751,17 +872,19 @@ const Walker = struct {
                 const params = tree.builtinCallParams(&pbuf, node) orelse &.{};
 
                 // 1. `no_builtin` rule check
-                for (self.rows, 0..) |row, ri| {
-                    if (!self.rowActiveHere(ri)) continue;
-                    switch (row.rule) {
-                        .no_builtin => |list| {
-                            if (listContains(list, bname)) {
-                                const msg = try std.fmt.allocPrint(self.allocator, "forbidden builtin '{s}'", .{bname});
-                                defer self.allocator.free(msg);
-                                try self.emitRowHit(ri, main_tok, bname, msg);
-                            }
-                        },
-                        else => {},
+                if (self.has_builtin_rule) {
+                    for (self.rows, 0..) |row, ri| {
+                        if (!self.rowActiveHere(ri)) continue;
+                        switch (row.rule) {
+                            .no_builtin => |list| {
+                                if (listContains(list, bname)) {
+                                    const msg = try std.fmt.allocPrint(self.allocator, "forbidden builtin '{s}'", .{bname});
+                                    defer self.allocator.free(msg);
+                                    try self.emitRowHit(ri, main_tok, bname, msg);
+                                }
+                            },
+                            else => {},
+                        }
                     }
                 }
 
@@ -782,7 +905,7 @@ const Walker = struct {
                         else
                             null;
                         defer if (full_dotted) |fd| self.allocator.free(fd);
-                        try self.checkNameRef(main_tok, decoded, full_dotted, "@field");
+                        try self.checkNameRef(null, main_tok, decoded, full_dotted, "@field");
                     } else {
                         try self.emitComputedHit(main_tok, "@field", "computed @field name is forbidden without allow entry");
                     }
@@ -793,16 +916,19 @@ const Walker = struct {
                     const mod_node = unwrapParens(tree, params[0]);
                     if (try decodeStringNode(self.allocator, tree, mod_node)) |decoded| {
                         defer self.allocator.free(decoded);
-                        try self.checkNameRef(main_tok, decoded, decoded, "@import");
+                        try self.checkNameRef(null, main_tok, decoded, decoded, "@import");
                     }
                 }
 
+                const saved_pc = self.propagated_call;
+                self.propagated_call = null;
+                defer self.propagated_call = saved_pc;
                 for (params) |p| try self.visitNode(p, false);
             },
             .identifier => {
                 if (self.has_names_rule or self.has_catch_rule) {
                     const dec = try decodeIdentBorrowed(self.scratch, tree.tokenSlice(main_tok));
-                    if (self.has_names_rule) try self.checkNameRef(main_tok, dec.slice, dec.slice, "identifier");
+                    if (self.has_names_rule) try self.checkNameRef(node, main_tok, dec.slice, dec.slice, "identifier");
                     if (self.has_catch_rule) try self.checkNonCalleeRef(node, main_tok, dec.slice);
                 }
             },
@@ -812,7 +938,7 @@ const Walker = struct {
                     const dec = try decodeIdentBorrowed(self.scratch, tree.tokenSlice(pair[1]));
                     if (self.has_names_rule) {
                         const full_dotted = try extractDottedPath(self.scratch, tree, node);
-                        try self.checkNameRef(pair[1], dec.slice, full_dotted, "field access");
+                        try self.checkNameRef(node, pair[1], dec.slice, full_dotted, "field access");
                     }
                     if (self.has_catch_rule) try self.checkNonCalleeRef(node, pair[1], dec.slice);
                 }
@@ -828,14 +954,14 @@ const Walker = struct {
                     const tok = main_tok + 2;
                     const dec = try decodeIdentBorrowed(self.scratch, tree.tokenSlice(tok));
                     const dotted = try std.fmt.allocPrint(self.scratch, "error.{s}", .{dec.slice});
-                    try self.checkNameRef(tok, dec.slice, dotted, "error value");
+                    try self.checkNameRef(null, tok, dec.slice, dotted, "error value");
                 }
             },
             .enum_literal => {
                 if (self.has_names_rule) {
                     const dec = try decodeIdentBorrowed(self.scratch, tree.tokenSlice(main_tok));
                     const dotted = try std.fmt.allocPrint(self.scratch, ".{s}", .{dec.slice});
-                    try self.checkNameRef(main_tok, dec.slice, dotted, "enum literal");
+                    try self.checkNameRef(null, main_tok, dec.slice, dotted, "enum literal");
                 }
             },
             .call_one, .call_one_comma, .call, .call_comma => {
@@ -879,29 +1005,24 @@ const Walker = struct {
                     }
                 }
 
-                // 2. `no_index_by_field` on map methods: `m.get(x.slot)` etc.
-                if (self.has_index_rule and tree.nodeTag(callee_unwrapped) == .field_access and call.ast.params.len >= 1) {
-                    const method_tok = tree.nodeData(callee_unwrapped).node_and_token[1];
-                    const method_name = try decodeIdent(self.allocator, tree.tokenSlice(method_tok));
-                    defer self.allocator.free(method_name);
-                    if (listContains(&MAP_LOOKUP_METHODS, method_name)) {
-                        const arg0 = unwrapParens(tree, call.ast.params[0]);
-                        if (tree.nodeTag(arg0) == .field_access) {
-                            const ftok = tree.nodeData(arg0).node_and_token[1];
-                            const fname = try decodeIdent(self.allocator, tree.tokenSlice(ftok));
-                            defer self.allocator.free(fname);
+                // 2. `catch_must_propagate`: listed callees must be directly handled (F2).
+                if (self.has_catch_rule) {
+                    if (try calleeLastName(self.scratch, tree, callee_unwrapped)) |last_name| {
+                        const is_handled = self.propagated_call != null and self.propagated_call.? == node;
+                        if (!is_handled) {
                             for (self.rows, 0..) |row, ri| {
                                 if (!self.rowActiveHere(ri)) continue;
                                 switch (row.rule) {
-                                    .no_index_by_field => |fields| {
-                                        if (listContains(fields, fname)) {
+                                    .catch_must_propagate => |prop| {
+                                        const callees = prop.callees orelse continue;
+                                        if (listContains(callees, last_name)) {
                                             const msg = try std.fmt.allocPrint(
                                                 self.allocator,
-                                                "lookup '{s}(...{s})' by field '{s}' is restricted to owners",
-                                                .{ method_name, fname, fname },
+                                                "call to '{s}' must be directly handled by try/catch/if-else/while-else/return",
+                                                .{last_name},
                                             );
                                             defer self.allocator.free(msg);
-                                            try self.emitRowHit(ri, ftok, fname, msg);
+                                            try self.emitRowHit(ri, main_tok, last_name, msg);
                                         }
                                     },
                                     else => {},
@@ -911,8 +1032,20 @@ const Walker = struct {
                     }
                 }
 
+                // 3. `no_index_by_field` on map methods: `m.get(x.slot)`, `m.get(@as(u32, x.slot))`, etc. (F5)
+                if (self.has_index_rule and tree.nodeTag(callee_unwrapped) == .field_access and call.ast.params.len >= 1) {
+                    const method_tok = tree.nodeData(callee_unwrapped).node_and_token[1];
+                    const method_dec = try decodeIdentBorrowed(self.scratch, tree.tokenSlice(method_tok));
+                    if (listContains(&MAP_LOOKUP_METHODS, method_dec.slice)) {
+                        try self.checkNoIndexExpr(call.ast.params[0], "lookup");
+                    }
+                }
+
                 // Visit callee with `callee_expr` set, then visit arguments with `callee_expr = null`.
                 const saved_ce = self.callee_expr;
+                const saved_pc = self.propagated_call;
+                self.propagated_call = null;
+                defer self.propagated_call = saved_pc;
                 self.callee_expr = callee_unwrapped;
                 try self.visitNode(call.ast.fn_expr, false);
                 self.callee_expr = null;
@@ -921,28 +1054,8 @@ const Walker = struct {
             },
             .array_access => {
                 const pair = tree.nodeData(node).node_and_node;
-                const idx_node = unwrapParens(tree, pair[1]);
-                if (tree.nodeTag(idx_node) == .field_access) {
-                    const ftok = tree.nodeData(idx_node).node_and_token[1];
-                    const fname = try decodeIdent(self.allocator, tree.tokenSlice(ftok));
-                    defer self.allocator.free(fname);
-                    for (self.rows, 0..) |row, ri| {
-                        if (!self.rowActiveHere(ri)) continue;
-                        switch (row.rule) {
-                            .no_index_by_field => |fields| {
-                                if (listContains(fields, fname)) {
-                                    const msg = try std.fmt.allocPrint(
-                                        self.allocator,
-                                        "indexing by field '.{s}' is restricted to owners",
-                                        .{fname},
-                                    );
-                                    defer self.allocator.free(msg);
-                                    try self.emitRowHit(ri, ftok, fname, msg);
-                                }
-                            },
-                            else => {},
-                        }
-                    }
+                if (self.has_index_rule) {
+                    try self.checkNoIndexExpr(pair[1], "indexing");
                 }
                 try self.visitNode(pair[0], false);
                 try self.visitNode(pair[1], false);
@@ -955,25 +1068,39 @@ const Walker = struct {
                     cap_name = try decodeIdent(self.allocator, tree.tokenSlice(main_tok + 2));
                 }
                 try self.checkPropagation(main_tok, pair[0], pair[1], cap_name, "catch");
+                const saved_pc = self.propagated_call;
+                self.propagated_call = unwrapParens(tree, pair[0]);
                 try self.visitNode(pair[0], false);
+                self.propagated_call = saved_pc;
                 try self.visitNode(pair[1], false);
             },
             .if_simple, .@"if" => {
                 const full_if = tree.fullIf(node).?;
-                if (full_if.error_token) |etok| {
-                    if (full_if.ast.else_expr.unwrap()) |else_n| {
-                        const cap_name = try decodeIdent(self.allocator, tree.tokenSlice(etok));
-                        defer self.allocator.free(cap_name);
-                        try self.checkPropagation(full_if.else_token, full_if.ast.cond_expr, else_n, cap_name, "if-else error capture");
-                    }
+                const has_err_else = full_if.error_token != null and full_if.ast.else_expr.unwrap() != null;
+                if (has_err_else) {
+                    const cap_name = try decodeIdent(self.allocator, tree.tokenSlice(full_if.error_token.?));
+                    defer self.allocator.free(cap_name);
+                    try self.checkPropagation(full_if.else_token, full_if.ast.cond_expr, full_if.ast.else_expr.unwrap().?, cap_name, "if-else error capture");
                 }
+                const saved_pc = self.propagated_call;
+                self.propagated_call = if (has_err_else) unwrapParens(tree, full_if.ast.cond_expr) else null;
                 try self.visitNode(full_if.ast.cond_expr, false);
+                self.propagated_call = saved_pc;
                 try self.visitNode(full_if.ast.then_expr, false);
                 try self.visitOpt(full_if.ast.else_expr, false);
             },
             .while_simple, .while_cont, .@"while" => {
                 const w = tree.fullWhile(node).?;
+                const has_err_else = w.error_token != null and w.ast.else_expr.unwrap() != null;
+                if (has_err_else) {
+                    const cap_name = try decodeIdent(self.allocator, tree.tokenSlice(w.error_token.?));
+                    defer self.allocator.free(cap_name);
+                    try self.checkPropagation(w.else_token, w.ast.cond_expr, w.ast.else_expr.unwrap().?, cap_name, "while-else error capture");
+                }
+                const saved_pc = self.propagated_call;
+                self.propagated_call = if (has_err_else) unwrapParens(tree, w.ast.cond_expr) else null;
                 try self.visitNode(w.ast.cond_expr, false);
+                self.propagated_call = saved_pc;
                 try self.visitOpt(w.ast.cont_expr, false);
                 try self.visitNode(w.ast.then_expr, false);
                 try self.visitOpt(w.ast.else_expr, false);
@@ -1013,6 +1140,12 @@ const Walker = struct {
             },
             .slice_open, .slice, .slice_sentinel => {
                 const sl = tree.fullSlice(node).?;
+                if (self.has_index_rule) {
+                    try self.checkNoIndexExpr(sl.ast.start, "slicing");
+                    if (sl.ast.end.unwrap()) |end_node| {
+                        try self.checkNoIndexExpr(end_node, "slicing");
+                    }
+                }
                 try self.visitNode(sl.ast.sliced, false);
                 try self.visitNode(sl.ast.start, false);
                 try self.visitOpt(sl.ast.end, false);
@@ -1058,7 +1191,6 @@ const Walker = struct {
             .bit_not,
             .negation_wrap,
             .address_of,
-            .@"try",
             .optional_type,
             .deref,
             .@"suspend",
@@ -1068,8 +1200,20 @@ const Walker = struct {
             => {
                 try self.visitNode(tree.nodeData(node).node, false);
             },
+            .@"try" => {
+                const child = tree.nodeData(node).node;
+                const saved_pc = self.propagated_call;
+                self.propagated_call = unwrapParens(tree, child);
+                defer self.propagated_call = saved_pc;
+                try self.visitNode(child, false);
+            },
             .@"return" => {
-                try self.visitOpt(tree.nodeData(node).opt_node, false);
+                if (tree.nodeData(node).opt_node.unwrap()) |child| {
+                    const saved_pc = self.propagated_call;
+                    self.propagated_call = unwrapParens(tree, child);
+                    defer self.propagated_call = saved_pc;
+                    try self.visitNode(child, false);
+                }
             },
             .@"break" => {
                 try self.visitOpt(tree.nodeData(node).opt_token_and_opt_node[1], false);
@@ -1187,8 +1331,7 @@ pub fn checkBytes(
         return;
     }
 
-    // Track scope hits and file-level owners regardless of parse outcome? Wait: parse must succeed
-    // before walking declarations, but scope hits record that this path exists in the walked tree.
+    // Record scope hits and file-level owners for this path before parsing.
     const is_test_file = isTestFilePath(rel_path);
     for (rows, 0..) |row, ri| {
         if (pathInScope(rel_path, row.scope)) {
@@ -1207,24 +1350,50 @@ pub fn checkBytes(
     defer allocator.free(source_z);
     @memcpy(source_z, bytes);
 
-    // 2. ZC-PARSE: reject any `.invalid` token before AST parse.
-    var tok_check = std.zig.Tokenizer.init(source_z);
-    while (true) {
-        const t = tok_check.next();
-        if (t.tag == .eof) break;
-        if (t.tag == .invalid) {
-            const lc = lineColFromOffset(bytes, t.loc.start);
-            try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", "invalid lexical token in Zig source", "");
-            return;
-        }
-    }
-
     var scratch_arena = std.heap.ArenaAllocator.init(allocator);
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
-    // 3. ZC-PARSE: parse with `std.zig.Ast`.
+    // 2. ZC-PARSE: parse with `std.zig.Ast`.
     var tree = try Ast.parse(scratch, source_z, .{ .mode = .zig });
+
+    // 3. ZC-PARSE: single-pass token validation for `.invalid` tokens and string/quoted-ident escapes.
+    var had_token_err = false;
+    for (0..tree.tokens.len) |ti_usize| {
+        const ti: Ast.TokenIndex = @intCast(ti_usize);
+        const ttag = tree.tokenTag(ti);
+        if (ttag == .invalid) {
+            const lc = tokenLineCol(&tree, ti);
+            try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", "invalid lexical token in Zig source", "");
+            had_token_err = true;
+        } else if (ttag == .string_literal) {
+            const raw = tree.tokenSlice(ti);
+            // Fast path: only string literals containing `\` can have invalid escapes.
+            if (std.mem.indexOfScalar(u8, raw, '\\') != null) {
+                _ = std.zig.string_literal.parseAlloc(scratch, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        const lc = tokenLineCol(&tree, ti);
+                        try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", "invalid escape sequence in string literal", "");
+                        had_token_err = true;
+                    },
+                };
+            }
+        } else if (ttag == .identifier) {
+            const raw = tree.tokenSlice(ti);
+            if (raw.len >= 2 and raw[0] == '@' and raw[1] == '"') {
+                _ = std.zig.string_literal.parseAlloc(scratch, raw[1..]) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        const lc = tokenLineCol(&tree, ti);
+                        try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", "invalid escape sequence in quoted identifier", "");
+                        had_token_err = true;
+                    },
+                };
+            }
+        }
+    }
+    if (had_token_err) return;
 
     if (tree.errors.len > 0) {
         for (tree.errors) |perr| {
@@ -1235,36 +1404,6 @@ pub fn checkBytes(
         }
         return;
     }
-
-    // 4. ZC-PARSE: validate every string literal and `@"..."` quoted identifier escape sequence.
-    var had_bad_literal = false;
-    for (0..tree.tokens.len) |ti_usize| {
-        const ti: Ast.TokenIndex = @intCast(ti_usize);
-        const ttag = tree.tokenTag(ti);
-        if (ttag == .string_literal) {
-            const raw = tree.tokenSlice(ti);
-            // Fast path: only string literals containing `\` can have invalid escapes.
-            if (std.mem.indexOfScalar(u8, raw, '\\') != null) {
-                _ = std.zig.string_literal.parseAlloc(scratch, raw) catch {
-                    const lc = tokenLineCol(&tree, ti);
-                    try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", "invalid escape sequence in string literal", "");
-                    had_bad_literal = true;
-                    continue;
-                };
-            }
-        } else if (ttag == .identifier) {
-            const raw = tree.tokenSlice(ti);
-            if (raw.len >= 2 and raw[0] == '@' and raw[1] == '"') {
-                _ = std.zig.string_literal.parseAlloc(scratch, raw[1..]) catch {
-                    const lc = tokenLineCol(&tree, ti);
-                    try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", "invalid escape sequence in quoted identifier", "");
-                    had_bad_literal = true;
-                    continue;
-                };
-            }
-        }
-    }
-    if (had_bad_literal) return;
 
     var has_names_rule = false;
     var has_catch_rule = false;

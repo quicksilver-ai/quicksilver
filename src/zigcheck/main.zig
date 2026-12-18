@@ -14,19 +14,39 @@ pub fn main(init: std.process.Init) !void {
     defer it.deinit();
     while (it.next()) |a| try args.append(gpa, a);
 
-    if (args.items.len != 2) {
-        std.debug.print("usage: zigcheck <repo_root>\n", .{});
-        std.process.exit(1);
+    var root_dir: ?[]const u8 = null;
+    var walk_opts: zigcheck.walk.WalkOptions = .{};
+
+    var i: usize = 1;
+    while (i < args.items.len) : (i += 1) {
+        const arg = args.items[i];
+        if (std.mem.eql(u8, arg, "--skip-root-dir")) {
+            if (i + 1 >= args.items.len) {
+                std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>]\n", .{});
+                std.process.exit(1);
+            }
+            i += 1;
+            const d = args.items[i];
+            if (d.len == 0 or std.mem.indexOfScalar(u8, d, '/') != null or std.mem.eql(u8, d, ".") or std.mem.eql(u8, d, "..")) {
+                std.debug.print("zigcheck: invalid --skip-root-dir '{s}'\n", .{d});
+                std.process.exit(1);
+            }
+            walk_opts.extra_skip_root_dir = d;
+        } else if (root_dir == null) {
+            root_dir = arg;
+        } else {
+            std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>]\n", .{});
+            std.process.exit(1);
+        }
     }
 
-    const root_dir = args.items[1];
-    var report = try zigcheck.checkTree(gpa, io, root_dir, &zigcheck.table.rows, &zigcheck.table.computed_allow);
+    const dir = root_dir orelse {
+        std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>]\n", .{});
+        std.process.exit(1);
+    };
+
+    var report = try zigcheck.checkTreeWithOptions(gpa, io, dir, walk_opts, &zigcheck.table.rows, &zigcheck.table.computed_allow);
     defer report.deinit(gpa);
-
-    if (report.files_checked == 0) {
-        std.debug.print("{s}:1:1: ZC-SCOPE: no .zig files found under root\n", .{root_dir});
-        std.process.exit(1);
-    }
 
     if (report.findings.items.len > 0) {
         for (report.findings.items) |*f| {
@@ -34,6 +54,11 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(line);
             std.debug.print("{s}\n", .{line});
         }
+        std.process.exit(1);
+    }
+
+    if (report.files_checked == 0) {
+        std.debug.print("{s}:1:1: ZC-SCOPE: no .zig files found under root\n", .{dir});
         std.process.exit(1);
     }
 }

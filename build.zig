@@ -114,7 +114,32 @@ pub fn addZigCheck(
         .root_module = exe_mod,
     });
     const run_check = b.addRunArtifact(exe);
-    run_check.addArg(".");
+    run_check.addDirectoryArg(b.path("."));
+    // In CI, the Zig compiler tarball may be unpacked directly inside the repo root (e.g.
+    // `zig-aarch64-macos-0.17.1/`). Skip only that exact active toolchain directory when it is
+    // a direct child of the build root and not a project source directory.
+    const root_sub = if (b.root.sub_path.len == 0) "." else b.root.sub_path;
+    if (b.root.root_dir.handle.realPathFileAlloc(b.graph.io, root_sub, b.allocator)) |real_root| {
+        if (std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, b.graph.zig_exe, b.allocator)) |real_zig| {
+            if (std.fs.path.dirname(real_zig)) |zig_dir| {
+                if (std.fs.path.dirname(zig_dir)) |zig_parent| {
+                    if (std.mem.eql(u8, zig_parent, real_root)) {
+                        const base = std.fs.path.basename(zig_dir);
+                        const is_source_dir = std.mem.eql(u8, base, "src") or
+                            std.mem.eql(u8, base, "packages") or
+                            std.mem.eql(u8, base, "scripts") or
+                            std.mem.eql(u8, base, "bindings") or
+                            std.mem.eql(u8, base, "include") or
+                            std.mem.eql(u8, base, "docs") or
+                            std.mem.eql(u8, base, "tests");
+                        if (!is_source_dir) {
+                            run_check.addArgs(&.{ "--skip-root-dir", base });
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    } else |_| {}
     run_check.has_side_effects = true;
     // Configure-time invariant: keep zigcheck uncached across file edits (design §5, test 10).
     if (run_check.stdio != .infer_from_args or !run_check.has_side_effects) {

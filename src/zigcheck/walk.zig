@@ -1,21 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed directory walker for `src/zigcheck/`.
 //!
-//! Starts at `root_dir` and skips only `.git`, `zig-out`, `.zig-cache`, and `.quickpack`.
+//! Starts at `root_dir` and skips `.git`, `zig-out`, `.zig-cache`, and `.quickpack` (plus an
+//! optional active Zig toolchain root directory passed by `build.zig`) ONLY at the root level
+//! (`rel_prefix.len == 0`). Nested folders with those names are walked normally.
+//! - `.zig` extensions are matched case-insensitively (e.g. `.ZIG` on APFS is walked).
+//! - `.unknown` entries (`DT_UNKNOWN` on filesystems without `d_type`) are `lstat`-classified via
+//!   `statFile(..., .{ .follow_symlinks = false })` and fail closed with `ZC-READ` if unreadable or
+//!   still `.unknown`.
 //! - Symlinked directories and symlinked `*.zig` files emit `ZC-SYMLINK` (other symlinks ignored).
 //! - Unreadable directories/files or non-regular `*.zig` entries (e.g. FIFOs) emit `ZC-READ`.
-//! - Files over 16 MiB, with NUL bytes, or with invalid UTF-8 emit `ZC-BYTES`.
+//! - Files over 16 MiB emit `ZC-BYTES`.
 
 const std = @import("std");
 const root = @import("root.zig");
 
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
-pub const SKIP_DIRS = [_][]const u8{
+pub const SKIP_ROOT_DIRS = [_][]const u8{
     ".git",
     "zig-out",
     ".zig-cache",
     ".quickpack",
+};
+
+pub const WalkOptions = struct {
+    /// Optional single root-level directory name to skip (used by `build.zig` when the active
+    /// Zig toolchain itself is unpacked directly inside the repo root in CI).
+    extra_skip_root_dir: ?[]const u8 = null,
 };
 
 pub const WalkedFile = struct {
@@ -28,15 +40,33 @@ pub const WalkedFile = struct {
     }
 };
 
-fn isSkippedDir(name: []const u8) bool {
-    for (SKIP_DIRS) |skip| {
+fn isSkippedRootDir(name: []const u8, opts: WalkOptions) bool {
+    for (SKIP_ROOT_DIRS) |skip| {
         if (std.mem.eql(u8, name, skip)) return true;
+    }
+    if (opts.extra_skip_root_dir) |extra| {
+        if (std.mem.eql(u8, name, extra)) return true;
     }
     return false;
 }
 
-fn isZigFilename(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".zig");
+/// Case-insensitive `.zig` suffix check so `.ZIG` / `.Zig` on case-insensitive filesystems
+/// cannot evade the checker while still being resolved by `@import("...zig")`.
+pub fn isZigFilename(name: []const u8) bool {
+    return name.len >= 4 and std.ascii.eqlIgnoreCase(name[name.len - 4 ..], ".zig");
+}
+
+/// Resolves an `.unknown` directory-entry kind via `lstat` (`follow_symlinks = false`).
+/// Exposed for unit testing of filesystems without `d_type` (F4).
+pub fn resolveEntryKind(
+    dir: std.Io.Dir,
+    io: std.Io,
+    name: []const u8,
+    kind: std.Io.File.Kind,
+) !std.Io.File.Kind {
+    if (kind != .unknown) return kind;
+    const st = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    return st.kind;
 }
 
 fn lessThanWalkedFile(_: void, a: WalkedFile, b: WalkedFile) bool {
@@ -48,6 +78,7 @@ fn walkDir(
     io: std.Io,
     root_dir: []const u8,
     rel_prefix: []const u8,
+    opts: WalkOptions,
     out: *std.ArrayListUnmanaged(WalkedFile),
     report: *root.Report,
 ) !void {
@@ -75,20 +106,28 @@ fn walkDir(
         };
         const entry = opt_entry orelse break;
 
-        if (entry.kind == .directory and isSkippedDir(entry.name)) continue;
-
         const child_rel = if (rel_prefix.len == 0)
             try allocator.dupe(u8, entry.name)
         else
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name });
         defer allocator.free(child_rel);
 
+        const kind = resolveEntryKind(dir, io, entry.name, entry.kind) catch |err| {
+            const msg = try std.fmt.allocPrint(allocator, "cannot stat directory entry: {s}", .{@errorName(err)});
+            defer allocator.free(msg);
+            try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", msg, "");
+            continue;
+        };
+
+        // Only skip build/VCS directories at the repository root (F3).
+        if (rel_prefix.len == 0 and kind == .directory and isSkippedRootDir(entry.name, opts)) continue;
+
         const child_fs = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_dir, child_rel });
         defer allocator.free(child_fs);
 
-        switch (entry.kind) {
+        switch (kind) {
             .directory => {
-                try walkDir(allocator, io, root_dir, child_rel, out, report);
+                try walkDir(allocator, io, root_dir, child_rel, opts, out, report);
             },
             .sym_link => {
                 if (isZigFilename(entry.name)) {
@@ -136,9 +175,12 @@ fn walkDir(
                 errdefer allocator.free(rel_owned);
                 try out.append(allocator, .{ .rel_path = rel_owned, .bytes = raw });
             },
+            .unknown => {
+                try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", "directory entry has unknown kind after stat", "");
+            },
             else => {
                 if (isZigFilename(entry.name)) {
-                    const msg = try std.fmt.allocPrint(allocator, "non-regular .zig entry ({s}) is forbidden", .{@tagName(entry.kind)});
+                    const msg = try std.fmt.allocPrint(allocator, "non-regular .zig entry ({s}) is forbidden", .{@tagName(kind)});
                     defer allocator.free(msg);
                     try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", msg, "");
                 }
@@ -153,6 +195,7 @@ pub fn collectZigFiles(
     allocator: std.mem.Allocator,
     io: std.Io,
     root_dir: []const u8,
+    opts: WalkOptions,
     report: *root.Report,
 ) !std.ArrayListUnmanaged(WalkedFile) {
     var files: std.ArrayListUnmanaged(WalkedFile) = .empty;
@@ -161,7 +204,7 @@ pub fn collectZigFiles(
         files.deinit(allocator);
     }
 
-    try walkDir(allocator, io, root_dir, "", &files, report);
+    try walkDir(allocator, io, root_dir, "", opts, &files, report);
     std.mem.sort(WalkedFile, files.items, {}, lessThanWalkedFile);
     return files;
 }

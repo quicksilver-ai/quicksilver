@@ -46,21 +46,20 @@ test "ZC1 test 1a: no_builtin failing (exact line:col) and clean fixtures" {
     defer r_bad.deinit(a);
     try expectSingleFinding(&r_bad, "C1", 2, 11, "c");
 
-    // Clean: comments, doc comments, and string literals do not trigger.
+    // Clean: comments, doc comments, and string literals containing the literal builtin name do not trigger.
     const clean =
-        \\//! @" ++ "cImport in doc comment
-        \\// no builtin call here
-        \\pub const msg = "@c" ++ "Import({})";
-        \\pub fn ok() void {}
-        \\
-    ;
+        "//! @" ++ "cImport({}) in doc comment\n" ++
+        "// @" ++ "cImport({}) in line comment\n" ++
+        "pub const msg = \"@" ++ "cImport({})\";\n" ++
+        "pub fn ok() void {}\n";
     var r_clean = try zc.checkSource(a, "src/foo.zig", clean, &rows, NO_ALLOW);
     defer r_clean.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), r_clean.findings.items.len);
 }
 
-test "ZC1 test 1b: names_only_in_owners (ident, dotted, decl pattern, arg-scoped, owners, allow)" {
+test "ZC1 test 1b: names_only_in_owners (ident, dotted, decl pattern, arg-scoped, F1 non-call, owners, allow)" {
     const a = std.testing.allocator;
+    const io = std.testing.io;
     const bad_rows = [_]zc.Row{.{
         .id = "N1",
         .added_by = "ZC1",
@@ -68,6 +67,7 @@ test "ZC1 test 1b: names_only_in_owners (ident, dotted, decl pattern, arg-scoped
         .owners = &.{.{ .path = "src/foo.zig", .decl = "Registry.deinit" }},
         .rule = .{ .names_only_in_owners = &.{
             .{ .name = "allocator.destroy", .arg = "self" },
+            .{ .name = "std.mem.Allocator.destroy", .arg = "self" },
             .{ .name = "validate*" },
         } },
     }};
@@ -81,6 +81,9 @@ test "ZC1 test 1b: names_only_in_owners (ident, dotted, decl pattern, arg-scoped
         \\    pub fn bad(self: *Other) void {
         \\        self.allocator.destroy(self);
         \\        self.allocator.destroy(other_ptr);
+        \\        const d = std.mem.Allocator.destroy;
+        \\        d(self.allocator, self);
+        \\        @call(.auto, std.mem.Allocator.destroy, .{ self.allocator, self });
         \\    }
         \\};
         \\fn validateRope() void {}
@@ -89,34 +92,52 @@ test "ZC1 test 1b: names_only_in_owners (ident, dotted, decl pattern, arg-scoped
     ;
     var r = try zc.checkSource(a, "src/foo.zig", combined, &bad_rows, NO_ALLOW);
     defer r.deinit(a);
-    // Exactly 2 hits: Other.bad line 8 (`allocator.destroy(self)`) and line 12 (`validateRope`).
+    // 4 hits:
+    //  line 8: direct `self.allocator.destroy(self)`
+    //  line 10: F1 aliasing `std.mem.Allocator.destroy` outside direct call
+    //  line 12: F1 `@call(.auto, std.mem.Allocator.destroy, ...)` outside direct call
+    //  line 15: `validateRope`
     // Registry.deinit (owner), `destroy(other_ptr)` (different arg), and `validate()` (* needs 1+ chars) pass!
-    try std.testing.expectEqual(@as(usize, 2), r.findings.items.len);
+    try std.testing.expectEqual(@as(usize, 4), r.findings.items.len);
     try std.testing.expectEqual(@as(u32, 8), r.findings.items[0].line);
     try std.testing.expectEqualStrings("Other.bad", r.findings.items[0].decl);
-    try std.testing.expectEqual(@as(u32, 12), r.findings.items[1].line);
-    try std.testing.expectEqualStrings("validateRope", r.findings.items[1].decl);
+    try std.testing.expectEqual(@as(u32, 10), r.findings.items[1].line);
+    try std.testing.expectEqualStrings("Other.bad", r.findings.items[1].decl);
+    try std.testing.expectEqual(@as(u32, 12), r.findings.items[2].line);
+    try std.testing.expectEqualStrings("Other.bad", r.findings.items[2].decl);
+    try std.testing.expectEqual(@as(u32, 15), r.findings.items[3].line);
+    try std.testing.expectEqualStrings("validateRope", r.findings.items[3].decl);
 
-    // Documented "cannot decide" gap: an alias declared in another file is not resolved across files.
+    // Documented "cannot decide" gap: an owner file re-exporting an alias `pub const renamedAlias = secretFn;`
+    // is allowed inside the owner, and a caller in another file calling `other.renamedAlias()` is not resolved across files.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "tree/src/other.zig",
+        .data = "pub fn secretFn() void {}\npub const renamedAlias = secretFn;\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "tree/src/caller.zig",
+        .data = "const other = @import(\"other.zig\");\npub fn run() void { other.renamedAlias(); }\n",
+    });
+    const tree_path = try tmp.dir.realPathFileAlloc(io, "tree", a);
+    defer a.free(tree_path);
+
     const gap_rows = [_]zc.Row{.{
         .id = "N-GAP",
         .added_by = "ZC1",
         .scope = &.{"src/"},
+        .owners = &.{.{ .path = "src/other.zig" }},
         .rule = .{ .names_only_in_owners = &.{.{ .name = "secretFn" }} },
     }};
-    const cross_file_alias =
-        \\const other = @import("other.zig");
-        \\pub fn run() void {
-        \\    other.renamedAlias();
-        \\}
-        \\
-    ;
-    var r_gap = try zc.checkSource(a, "src/caller.zig", cross_file_alias, &gap_rows, NO_ALLOW);
+    var r_gap = try zc.checkTree(a, io, tree_path, &gap_rows, NO_ALLOW);
     defer r_gap.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), r_gap.files_checked);
     try std.testing.expectEqual(@as(usize, 0), r_gap.findings.items.len);
 }
 
-test "ZC1 test 1c: no_index_by_field failing, clean, and documented-gap fixtures" {
+test "ZC1 test 1c: no_index_by_field failing (incl. F5 casts/arith/slices/@field), clean, and documented-gap fixtures" {
     const a = std.testing.allocator;
     const rows = [_]zc.Row{.{
         .id = "A6B-6",
@@ -140,6 +161,12 @@ test "ZC1 test 1c: no_index_by_field failing, clean, and documented-gap fixtures
         \\    _ = map.remove(h.slot);
         \\    _ = map.getPtr(h.slot);
         \\    _ = map.fetchRemove(h.slot);
+        \\    _ = arr[@intCast(h.slot)];
+        \\    _ = arr[h.slot + 0];
+        \\    _ = arr[h.slot..][0];
+        \\    _ = arr[0..h.slot];
+        \\    _ = map.get(@as(u32, h.slot));
+        \\    _ = arr[@field(h, "slot")];
         \\    // Clean: indexing by non-listed field or non-map method
         \\    _ = arr[h.index];
         \\    _ = map.otherMethod(h.slot);
@@ -148,10 +175,13 @@ test "ZC1 test 1c: no_index_by_field failing, clean, and documented-gap fixtures
     ;
     var r = try zc.checkSource(a, "src/owner.zig", src, &rows, NO_ALLOW);
     defer r.deinit(a);
-    try std.testing.expectEqual(@as(usize, 7), r.findings.items.len);
-    try std.testing.expectEqual(@as(u32, 7), r.findings.items[0].line);
-    try std.testing.expectEqual(@as(u32, 8), r.findings.items[1].line);
-    try std.testing.expectEqual(@as(u32, 13), r.findings.items[6].line);
+    try std.testing.expectEqual(@as(usize, 13), r.findings.items.len);
+    const want_lines = [_]u32{ 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+    for (want_lines, 0..) |wl, i| {
+        try std.testing.expectEqual(wl, r.findings.items[i].line);
+        try std.testing.expectEqualStrings("A6B-6", r.findings.items[i].row_id);
+        try std.testing.expectEqualStrings("badIdx", r.findings.items[i].decl);
+    }
 
     // Clean + documented gap: extracting `h.slot` into a local variable `const s = h.slot; arr[s]`
     // is outside the syntactic `a[x.f]` check (no types/dataflow).
@@ -317,27 +347,31 @@ test "ZC1 test 4: catch_must_propagate failing and passing forms" {
         } },
     }};
 
-    // All failing forms (no `catch |_|`, which Zig AstGen refuses):
-    const bad_cases = [_][]const u8{
-        "pub fn f(L: anytype) void { L.complete() catch {}; }\n",
-        "pub fn f(L: anytype) void { _ = L.complete() catch .{}; }\n",
-        "pub fn f(L: anytype) void { L.complete() catch return; }\n",
-        "pub fn f(L: anytype) void { L.complete() catch |e| { _ = e; }; }\n",
-        "pub fn f(L: anytype) anyerror!void { L.complete() catch |e| return logAndDrop(e); }\n",
-        "pub fn f(L: anytype) anyerror!void { L.complete() catch |e| switch (e) { else => return error.X }; }\n",
-        "pub fn f(L: anytype) void { if (L.complete()) |_| {} else |_| {} }\n",
-        "pub fn f(L: anytype) void { const g = L.complete; g() catch {}; }\n",
-        "pub fn f(L: anytype) void { while (true) { L.complete() catch continue; } }\n",
-        "pub fn f(L: anytype) void { while (true) { L.complete() catch break; } }\n",
-        "pub fn f(L: anytype) void { _ = L.complete() catch 0; }\n",
-        "pub fn f(L: anytype) anyerror!void { L.complete() catch |e| { _ = e; return mapErr(0); }; }\n",
-        "pub fn f(L: anytype) anyerror!void { L.complete() catch return mapErr(0); }\n",
+    // All failing forms with exact line:col (no `catch |_|`, which Zig AstGen refuses):
+    const BadCase = struct { src: []const u8, line: u32, col: u32 };
+    const bad_cases = [_]BadCase{
+        .{ .src = "pub fn f(L: anytype) void { L.complete() catch {}; }\n", .line = 1, .col = 42 },
+        .{ .src = "pub fn f(L: anytype) void { _ = L.complete() catch .{}; }\n", .line = 1, .col = 46 },
+        .{ .src = "pub fn f(L: anytype) void { L.complete() catch return; }\n", .line = 1, .col = 42 },
+        .{ .src = "pub fn f(L: anytype) void { L.complete() catch |e| { _ = e; }; }\n", .line = 1, .col = 42 },
+        .{ .src = "pub fn f(L: anytype) anyerror!void { L.complete() catch |e| return logAndDrop(e); }\n", .line = 1, .col = 51 },
+        .{ .src = "pub fn f(L: anytype) anyerror!void { L.complete() catch |e| switch (e) { else => return error.X }; }\n", .line = 1, .col = 51 },
+        .{ .src = "pub fn f(L: anytype) void { if (L.complete()) |_| {} else |_| {} }\n", .line = 1, .col = 54 },
+        .{ .src = "pub fn f(L: anytype) void { while (L.complete()) |_| {} else |_| {} }\n", .line = 1, .col = 57 },
+        .{ .src = "pub fn f(L: anytype) void { const r = L.complete(); r catch {}; }\n", .line = 1, .col = 49 },
+        .{ .src = "pub fn f(L: anytype) void { const r = L.complete(); if (r) |_| {} else |_| {} }\n", .line = 1, .col = 49 },
+        .{ .src = "pub fn f(L: anytype) anyerror!void { _ = try wrap(L.complete()); }\n", .line = 1, .col = 61 },
+        .{ .src = "pub fn f(L: anytype) void { const g = L.complete; g() catch {}; }\n", .line = 1, .col = 41 },
+        .{ .src = "pub fn f(L: anytype) void { while (true) { L.complete() catch continue; } }\n", .line = 1, .col = 57 },
+        .{ .src = "pub fn f(L: anytype) void { while (true) { L.complete() catch break; } }\n", .line = 1, .col = 57 },
+        .{ .src = "pub fn f(L: anytype) void { _ = L.complete() catch 0; }\n", .line = 1, .col = 46 },
+        .{ .src = "pub fn f(L: anytype) anyerror!void { L.complete() catch |e| { _ = e; return mapErr(0); }; }\n", .line = 1, .col = 51 },
+        .{ .src = "pub fn f(L: anytype) anyerror!void { L.complete() catch return mapErr(0); }\n", .line = 1, .col = 51 },
     };
-    for (bad_cases) |src| {
-        var r = try zc.checkSource(a, "src/kv.zig", src, &rows, NO_ALLOW);
+    for (bad_cases) |tc| {
+        var r = try zc.checkSource(a, "src/kv.zig", tc.src, &rows, NO_ALLOW);
         defer r.deinit(a);
-        try std.testing.expect(r.findings.items.len >= 1);
-        try std.testing.expectEqualStrings("A6B-5s", r.findings.items[0].row_id);
+        try expectSingleFinding(&r, "A6B-5s", tc.line, tc.col, "f");
     }
 
     // All passing forms:
@@ -362,7 +396,16 @@ test "ZC1 test 4: catch_must_propagate failing and passing forms" {
         \\pub fn f6(L: anytype) anyerror!void {
         \\    if (L.complete()) |_| {} else |e| return e;
         \\}
-        \\pub fn f7(L: anytype) void {
+        \\pub fn f7(L: anytype) anyerror!void {
+        \\    while (L.complete()) |_| {} else |e| return e;
+        \\}
+        \\pub fn f8(L: anytype) anyerror!void {
+        \\    try L.complete();
+        \\}
+        \\pub fn f9(L: anytype) anyerror!void {
+        \\    return L.complete();
+        \\}
+        \\pub fn f10(L: anytype) void {
         \\    // Unlisted callee not affected when callees != null
         \\    L.other() catch {};
         \\}
@@ -373,9 +416,9 @@ test "ZC1 test 4: catch_must_propagate failing and passing forms" {
     try std.testing.expectEqual(@as(usize, 0), r_good.findings.items.len);
 }
 
-// ── Test 5: Violation after a `test` block fails; inside `test` skipped by default ──
+// ── Test 5: Violation after a `test` block fails; inside `test` skipped by default; *_tests.zig checked (F6) ──
 
-test "ZC1 test 5: violation after a test block fails while violation inside test block is skipped" {
+test "ZC1 test 5: violation after a test block fails; *_test.zig skipped while *_tests.zig is checked" {
     const a = std.testing.allocator;
     const rows = [_]zc.Row{.{
         .id = "POST-TEST",
@@ -397,6 +440,25 @@ test "ZC1 test 5: violation after a test block fails while violation inside test
     var r = try zc.checkSource(a, "src/m.zig", src, &rows, NO_ALLOW);
     defer r.deinit(a);
     try expectSingleFinding(&r, "POST-TEST", 5, 5, "afterTest");
+
+    // F6: `*_tests.zig` is NOT exempted when `include_tests = false`; `*_test.zig` IS exempted.
+    var r_tests = try zc.checkSource(a, "src/foo_tests.zig", src, &rows, NO_ALLOW);
+    defer r_tests.deinit(a);
+    try expectSingleFinding(&r_tests, "POST-TEST", 5, 5, "afterTest");
+
+    // `*_test.zig` is skipped for this rule (need a non-test file in scope so ZC-SCOPE doesn't fire).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "tree/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/src/ok.zig", .data = "pub fn ok() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/src/foo_test.zig", .data = src });
+    const tree_path = try tmp.dir.realPathFileAlloc(io, "tree", a);
+    defer a.free(tree_path);
+
+    var r_test = try zc.checkTree(a, io, tree_path, &rows, NO_ALLOW);
+    defer r_test.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_test.findings.items.len);
 }
 
 // ── Test 7: Fail-closed self-test (ZC-PARSE, ZC-BYTES, ZC-SYMLINK, ZC-SCOPE, ZC-STALE, ZC-COMPUTED) ──
@@ -430,6 +492,15 @@ test "ZC1 test 7: fail-closed self-test across parse, bytes, symlinks, scope, st
         defer r.deinit(a);
         try expectSingleFinding(&r, "ZC-BYTES", 1, 17, "");
     }
+    // 7d2: file > 16 MiB -> ZC-BYTES (F8)
+    {
+        const big = try a.alloc(u8, zc.walk.MAX_FILE_BYTES + 1);
+        defer a.free(big);
+        @memset(big, ' ');
+        var r = try zc.checkSource(a, "src/big.zig", big, empty_rows, NO_ALLOW);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "ZC-BYTES", 1, 1, "");
+    }
     // 7e: `@errorFromInt` -> ZC-COMPUTED
     {
         var r = try zc.checkSource(a, "src/bad.zig", "pub fn f(n: u16) anyerror { return @errorFromInt(n); }\n", empty_rows, NO_ALLOW);
@@ -461,7 +532,21 @@ test "ZC1 test 7: fail-closed self-test across parse, bytes, symlinks, scope, st
         defer r.deinit(a);
         try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
     }
-    // 7h: stale allow entry -> ZC-STALE
+    // 7g2: folder-prefix owner path `"src/"` does NOT match `"src/ok.zig"` (F7)
+    {
+        const rows = [_]zc.Row{.{
+            .id = "R-DIR-OWNER",
+            .added_by = "ZC1",
+            .scope = &.{"src/"},
+            .owners = &.{.{ .path = "src/" }},
+            .rule = .{ .names_only_in_owners = &.{.{ .name = "secret" }} },
+        }};
+        var r = try zc.checkSource(a, "src/ok.zig", "pub fn f() void { _ = secret; }\n", &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "R-DIR-OWNER"));
+        try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
+    }
+    // 7h: stale allow entry -> ZC-STALE; hit count > allow.count -> excess reported; stale computed_allow -> ZC-STALE (F8)
     {
         const rows = [_]zc.Row{.{
             .id = "R-STALE",
@@ -479,8 +564,26 @@ test "ZC1 test 7: fail-closed self-test across parse, bytes, symlinks, scope, st
         var r = try zc.checkSource(a, "src/ok.zig", "pub fn f() void {}\n", &rows, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expect(hasFindingId(&r, "ZC-STALE"));
+
+        // 2 hits with allow.count = 1 -> 1st consumed, 2nd reported as R-STALE at line 3.
+        var r_over = try zc.checkSource(a, "src/ok.zig", "pub fn f() void {\n    _ = bad;\n    _ = bad;\n}\n", &rows, NO_ALLOW);
+        defer r_over.deinit(a);
+        try expectSingleFinding(&r_over, "R-STALE", 3, 9, "f");
+
+        // Stale computed_allow -> ZC-STALE.
+        const stale_comp = [_]zc.Allow{.{
+            .site = .{ .path = "src/ok.zig", .decl = "f" },
+            .name = "@field",
+            .count = 1,
+            .reason = "temp",
+            .remover = "PR X",
+        }};
+        var r_comp = try zc.checkSource(a, "src/ok.zig", "pub fn f() void {}\n", empty_rows, &stale_comp);
+        defer r_comp.deinit(a);
+        try std.testing.expect(hasFindingId(&r_comp, "ZC-STALE"));
     }
-    // 7i: temp tree with symlinked folder, symlinked .zig, and symlinked non-.zig file
+    // 7i: temp tree with symlinks, unreadable file & folder, nested zig-out (F3), .ZIG (F9),
+    // `--skip-root-dir` (CI), and `resolveEntryKind(.unknown)` (F4)
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -491,7 +594,7 @@ test "ZC1 test 7: fail-closed self-test across parse, bytes, symlinks, scope, st
         // Symlinked non-.zig file must pass!
         try tmp.dir.symLink(io, "note.txt", "tree/note_link.txt", .{});
 
-        const tree_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/tree", .{&tmp.sub_path});
+        const tree_path = try tmp.dir.realPathFileAlloc(io, "tree", a);
         defer a.free(tree_path);
 
         {
@@ -500,6 +603,67 @@ test "ZC1 test 7: fail-closed self-test across parse, bytes, symlinks, scope, st
             try std.testing.expectEqual(@as(usize, 1), r_clean.files_checked);
             try std.testing.expectEqual(@as(usize, 0), r_clean.findings.items.len);
         }
+
+        // F4: direct test of `resolveEntryKind` when readdir returns `.unknown` (no d_type).
+        {
+            var tdir = try tmp.dir.openDir(io, "tree", .{});
+            defer tdir.close(io);
+            try std.testing.expectEqual(std.Io.File.Kind.directory, try zc.walk.resolveEntryKind(tdir, io, "sub", .unknown));
+            try std.testing.expectEqual(std.Io.File.Kind.file, try zc.walk.resolveEntryKind(tdir, io, "note.txt", .unknown));
+            try std.testing.expectEqual(std.Io.File.Kind.sym_link, try zc.walk.resolveEntryKind(tdir, io, "note_link.txt", .unknown));
+            try std.testing.expectError(error.FileNotFound, zc.walk.resolveEntryKind(tdir, io, "does_not_exist", .unknown));
+        }
+
+        // F3: root `zig-out/` is skipped, but nested `sub/zig-out/evil.zig` MUST be walked and caught.
+        const cimport_rows = [_]zc.Row{.{
+            .id = "C1",
+            .added_by = "ZC1",
+            .scope = &.{"sub/"},
+            .rule = .{ .no_builtin = &.{"@" ++ "cImport"} },
+        }};
+        try tmp.dir.createDirPath(io, "tree/zig-out");
+        try tmp.dir.writeFile(io, .{ .sub_path = "tree/zig-out/ok.zig", .data = "const c = @" ++ "cImport({});\n" });
+        {
+            var r_root_skip = try zc.checkTree(a, io, tree_path, &cimport_rows, NO_ALLOW);
+            defer r_root_skip.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r_root_skip.findings.items.len);
+        }
+        try tmp.dir.createDirPath(io, "tree/sub/zig-out");
+        try tmp.dir.writeFile(io, .{ .sub_path = "tree/sub/zig-out/evil.zig", .data = "const c = @" ++ "cImport({});\n" });
+        {
+            var r_nested = try zc.checkTree(a, io, tree_path, &cimport_rows, NO_ALLOW);
+            defer r_nested.deinit(a);
+            try expectSingleFinding(&r_nested, "C1", 1, 11, "c");
+        }
+        try tmp.dir.deleteTree(io, "tree/sub/zig-out");
+        try tmp.dir.deleteTree(io, "tree/zig-out");
+
+        // CI toolchain dir: `extra_skip_root_dir` skips only at root, never nested.
+        try tmp.dir.createDirPath(io, "tree/zig-toolchain/lib");
+        try tmp.dir.writeFile(io, .{ .sub_path = "tree/zig-toolchain/lib/std.zig", .data = "pub fn f(n: u16) anyerror { return @errorFromInt(n); }\n" });
+        {
+            var r_tc = try zc.checkTreeWithOptions(a, io, tree_path, .{ .extra_skip_root_dir = "zig-toolchain" }, &cimport_rows, NO_ALLOW);
+            defer r_tc.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r_tc.findings.items.len);
+        }
+        try tmp.dir.createDirPath(io, "tree/sub/zig-toolchain");
+        try tmp.dir.writeFile(io, .{ .sub_path = "tree/sub/zig-toolchain/evil.zig", .data = "const c = @" ++ "cImport({});\n" });
+        {
+            var r_tc_nested = try zc.checkTreeWithOptions(a, io, tree_path, .{ .extra_skip_root_dir = "zig-toolchain" }, &cimport_rows, NO_ALLOW);
+            defer r_tc_nested.deinit(a);
+            try expectSingleFinding(&r_tc_nested, "C1", 1, 11, "c");
+        }
+        try tmp.dir.deleteTree(io, "tree/sub/zig-toolchain");
+        try tmp.dir.deleteTree(io, "tree/zig-toolchain");
+
+        // F9 (case-insensitive APFS bypass): `sub/Evil.ZIG` MUST be walked and caught.
+        try tmp.dir.writeFile(io, .{ .sub_path = "tree/sub/Evil.ZIG", .data = "const c = @" ++ "cImport({});\n" });
+        {
+            var r_upper = try zc.checkTree(a, io, tree_path, &cimport_rows, NO_ALLOW);
+            defer r_upper.deinit(a);
+            try expectSingleFinding(&r_upper, "C1", 1, 11, "c");
+        }
+        try tmp.dir.deleteFile(io, "tree/sub/Evil.ZIG");
 
         // Add symlinked .zig file -> ZC-SYMLINK
         try tmp.dir.symLink(io, "sub/a.zig", "tree/link.zig", .{});
@@ -519,7 +683,7 @@ test "ZC1 test 7: fail-closed self-test across parse, bytes, symlinks, scope, st
         }
         try tmp.dir.deleteFile(io, "tree/dir_link");
 
-        // Unreadable .zig file -> ZC-READ (pure std, zero libc; skip if root bypasses chmod 000)
+        // Unreadable .zig file AND unreadable folder -> ZC-READ (pure std, zero libc; skip if root bypasses chmod 000)
         if (@import("builtin").os.tag != .windows) {
             const f = try tmp.dir.openFile(io, "tree/sub/a.zig", .{});
             defer f.close(io);
@@ -532,6 +696,25 @@ test "ZC1 test 7: fail-closed self-test across parse, bytes, symlinks, scope, st
                 var r_unread = try zc.checkTree(a, io, tree_path, empty_rows, NO_ALLOW);
                 defer r_unread.deinit(a);
                 try std.testing.expect(hasFindingId(&r_unread, "ZC-READ"));
+            }
+            try f.setPermissions(io, .fromMode(0o644));
+
+            try tmp.dir.createDirPath(io, "tree/locked_dir");
+            try tmp.dir.writeFile(io, .{ .sub_path = "tree/locked_dir/hidden.zig", .data = "pub const x: u32 = 1;\n" });
+            var ldir = try tmp.dir.openDir(io, "tree/locked_dir", .{});
+            defer {
+                ldir.setPermissions(io, .fromMode(0o755)) catch {};
+                ldir.close(io);
+                tmp.dir.deleteTree(io, "tree/locked_dir") catch {};
+            }
+            try ldir.setPermissions(io, .fromMode(0o000));
+            if (tmp.dir.openDir(io, "tree/locked_dir", .{ .iterate = true })) |opened_dir| {
+                var od = opened_dir;
+                od.close(io);
+            } else |_| {
+                var r_ldir = try zc.checkTree(a, io, tree_path, empty_rows, NO_ALLOW);
+                defer r_ldir.deinit(a);
+                try std.testing.expect(hasFindingId(&r_ldir, "ZC-READ"));
             }
         }
     }
@@ -564,14 +747,23 @@ test "ZC1 test 8: every ZC1 rule kind is exercised and fails its fixture iff act
         },
     };
 
-    for (cases) |tc| {
+    for (cases, 0..) |tc, ci| {
         const single = [_]zc.Row{tc.row};
         var r_on = try zc.checkSource(a, "src/mut.zig", tc.src, &single, NO_ALLOW);
         defer r_on.deinit(a);
-        try std.testing.expect(hasFindingId(&r_on, tc.row.id));
+        try std.testing.expectEqual(@as(usize, 1), r_on.findings.items.len);
+        try std.testing.expectEqualStrings(tc.row.id, r_on.findings.items[0].row_id);
 
-        var r_off = try zc.checkSource(a, "src/mut.zig", tc.src, &.{}, NO_ALLOW);
-        defer r_off.deinit(a);
-        try std.testing.expectEqual(@as(usize, 0), r_off.findings.items.len);
+        // With all OTHER rule kinds active (this kind removed), the fixture must produce zero findings.
+        var others: [cases.len - 1]zc.Row = undefined;
+        var oi: usize = 0;
+        for (cases, 0..) |oc, j| {
+            if (j == ci) continue;
+            others[oi] = oc.row;
+            oi += 1;
+        }
+        var r_others = try zc.checkSource(a, "src/mut.zig", tc.src, &others, NO_ALLOW);
+        defer r_others.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_others.findings.items.len);
     }
 }
