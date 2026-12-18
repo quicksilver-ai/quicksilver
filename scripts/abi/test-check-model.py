@@ -134,12 +134,9 @@ class CheckModelBinary(unittest.TestCase):
         result = run_check(obj)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('--exports-lib', result.stderr)
-        self.assertNotIn('mlx symbols exported', result.stdout)
+        self.assertNotIn('references exported', result.stdout)
 
     def test_unexported_symbols_rejected_in_zig_object(self):
-        # Direct, quoted, @extern, struct-field fn pointer and module path forms
-        # all resolve to undefined symbols in a compiled object, so aliasing or
-        # naming tricks cannot hide them from the symbol table.
         obj = self.compile_zig_obj('bad_zig', (
             'const c = struct {\n'
             '    extern "c" fn @"mlx_unexported_quoted"(c_int) c_int;\n'
@@ -292,7 +289,7 @@ class CheckModelBinary(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('unverified:', result.stderr)
         self.assertIn('dynamic symbol lookup', result.stderr)
-        self.assertNotIn('mlx symbols exported', result.stdout)
+        self.assertNotIn('references exported', result.stdout)
 
     def test_additional_dynamic_loaders_fail_closed(self):
         names = (
@@ -318,7 +315,7 @@ class CheckModelBinary(unittest.TestCase):
                 self.assertIn('unverified:', result.stderr)
                 self.assertIn('dynamic symbol lookup', result.stderr)
                 self.assertIn(name, result.stderr)
-                self.assertNotIn('mlx symbols exported', result.stdout)
+                self.assertNotIn('references exported', result.stdout)
 
     def test_vacuous_binary_fails_closed(self):
         obj = self.compile_c_obj('empty_consumer', 'int use(int x) { return x + 1; }\n')
@@ -340,7 +337,7 @@ class CheckModelBinary(unittest.TestCase):
                 self.assertIn('unverified:', result.stderr)
                 self.assertIn('no undefined mlx_* external symbols', result.stderr)
                 self.assertIn('unrelated_input.o', result.stderr)
-                self.assertNotIn('mlx symbols exported', result.stdout)
+                self.assertNotIn('references exported', result.stdout)
 
     def test_source_and_invalid_inputs_fail_closed(self):
         zig_src = self.write('model.zig', 'export fn use() void { _ = mlx.mlx_add; }\n')
@@ -350,7 +347,16 @@ class CheckModelBinary(unittest.TestCase):
             result = self.check(path)
             self.assertNotEqual(result.returncode, 0, f'{path}: {result.stdout}{result.stderr}')
             self.assertIn('unverified:', result.stderr)
-            self.assertNotIn('mlx symbols exported', result.stdout)
+            self.assertNotIn('references exported', result.stdout)
+        # A FIFO must fail closed immediately as non-regular instead of hanging llvm-nm.
+        fifo = self.tmp / 'input.fifo'
+        os.mkfifo(fifo)
+        fifo_result = self.check(fifo)
+        self.assertNotEqual(fifo_result.returncode, 0, fifo_result.stdout + fifo_result.stderr)
+        self.assertIn('unverified:', fifo_result.stderr)
+        self.assertIn('non-regular file', fifo_result.stderr)
+        self.assertNotIn('references exported', fifo_result.stdout)
+
         # A file with a binary-like extension that is not an object also fails.
         junk = self.write('junk.o', 'not an object file\n')
         result = self.check(junk)
@@ -395,7 +401,39 @@ class CheckModelBinary(unittest.TestCase):
         self.assertNotEqual(nomarker_check.returncode, 0, nomarker_check.stdout + nomarker_check.stderr)
         self.assertIn('unverified:', nomarker_check.stderr)
         self.assertIn('qs_ext_', nomarker_check.stderr)
-        self.assertNotIn('mlx symbols exported', nomarker_check.stdout)
+        self.assertNotIn('references exported', nomarker_check.stdout)
+
+        # Universal --exports-lib must intersect exports across slices and require
+        # a qs_ext_* marker in every slice.
+        lipo = shutil.which('lipo') or '/usr/bin/lipo'
+        if not Path(lipo).is_file():
+            self.fail('lipo not found (required for universal --exports-lib test)')
+        arm_src = self.write('prov_arm.c', (
+            'void qs_ext_test_marker(void) {}\n'
+            'int mlx_add(int x) { return x + 1; }\n'
+            'int mlx_only_one_slice(int x) { return x; }\n'
+        ))
+        x86_src = self.write('prov_x86.c', (
+            'void qs_ext_test_marker(void) {}\n'
+            'int mlx_add(int x) { return x + 1; }\n'
+        ))
+        arm_lib = self.tmp / 'prov_arm.dylib'
+        x86_lib = self.tmp / 'prov_x86.dylib'
+        fat_lib = self.tmp / 'prov_fat.dylib'
+        for arch, src, out in (('arm64', arm_src, arm_lib), ('x86_64', x86_src, x86_lib)):
+            res = subprocess.run([self.cc, '-arch', arch, '-dynamiclib', str(src), '-o', str(out)],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        res = subprocess.run([lipo, '-create', str(arm_lib), str(x86_lib), '-output', str(fat_lib)],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        one_slice_consumer = self.compile_c_obj('one_slice_consumer', (
+            'extern int mlx_only_one_slice(int);\n'
+            'int use(int x) { return mlx_only_one_slice(x); }\n'
+        ))
+        fat_check = run_check(one_slice_consumer, args=('--exports-lib', fat_lib))
+        self.assertNotEqual(fat_check.returncode, 0, fat_check.stdout + fat_check.stderr)
+        self.assertIn('missing native mlx_only_one_slice', fat_check.stderr)
 
     def test_executable_is_checked(self):
         linker = find_linking_cc()
@@ -432,7 +470,7 @@ class CheckModelBinary(unittest.TestCase):
         self.assertIn('unverified:', result.stderr)
         self.assertIn('dynamic symbol lookup', result.stderr)
         self.assertIn('NSLookupSymbolInImage', result.stderr)
-        self.assertNotIn('mlx symbols exported', result.stdout)
+        self.assertNotIn('references exported', result.stdout)
 
     def test_macos_ignores_spoofed_llvm_nm_on_path(self):
         if sys.platform != 'darwin':
@@ -464,6 +502,20 @@ class CheckModelBinary(unittest.TestCase):
         self.assertTrue(first_line.startswith('llvm-nm: /'), first_line)
         self.assertNotIn('fake', first_line)
         self.assertRegex(first_line, r'^llvm-nm: /\S+ \(.+\)$')
+
+        # Even if xcrun fails (e.g. broken DEVELOPER_DIR), macOS must fail closed
+        # rather than falling back to the spoofed llvm-nm on PATH.
+        broken_xcrun = run_check(
+            obj, args=('--exports-lib', self.provider),
+            env={
+                'PATH': f'{fakebin}:{os.environ.get("PATH", "")}',
+                'DEVELOPER_DIR': str(self.tmp / 'no_such_developer_dir'),
+            },
+        )
+        self.assertNotEqual(broken_xcrun.returncode, 0, broken_xcrun.stdout + broken_xcrun.stderr)
+        self.assertIn('unverified:', broken_xcrun.stderr)
+        self.assertIn('/usr/bin/xcrun', broken_xcrun.stderr)
+        self.assertNotIn('references exported', broken_xcrun.stdout)
 
 
 if __name__ == '__main__':

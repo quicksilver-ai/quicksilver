@@ -17,7 +17,9 @@ tools, missing inputs, source files, unreadable objects, and binaries with no
 """
 from pathlib import Path
 import argparse
+import re
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -47,23 +49,26 @@ def fail(message):
 
 
 def find_llvm_nm():
-    # On macOS resolve through /usr/bin/xcrun first so a spoofed llvm-nm or
-    # xcrun earlier on PATH cannot choose the tool that produces the evidence.
+    # On macOS resolve strictly through /usr/bin/xcrun so neither a spoofed
+    # llvm-nm/xcrun earlier on PATH nor a failing xcrun (e.g. invalid
+    # DEVELOPER_DIR) can fall back to an untrusted tool on PATH.
     if sys.platform == 'darwin':
-        xcrun = '/usr/bin/xcrun' if Path('/usr/bin/xcrun').is_file() else 'xcrun'
+        xcrun = '/usr/bin/xcrun'
+        if not Path(xcrun).is_file():
+            fail('/usr/bin/xcrun not found on macOS')
         try:
             result = subprocess.run([xcrun, '-f', 'llvm-nm'], capture_output=True, text=True)
-        except OSError:
-            result = None
-        if result is not None and result.returncode == 0:
-            candidate = result.stdout.strip()
-            if candidate and Path(candidate).is_file():
-                return candidate
+        except OSError as exc:
+            fail(f'/usr/bin/xcrun -f llvm-nm failed: {exc}')
+        if result.returncode != 0:
+            fail(f'/usr/bin/xcrun -f llvm-nm failed: {result.stderr.strip()[-400:]}')
+        candidate = result.stdout.strip()
+        if not candidate or not Path(candidate).is_file():
+            fail(f'/usr/bin/xcrun -f llvm-nm returned missing tool: {candidate!r}')
+        return candidate
     found = shutil.which('llvm-nm')
     if found:
         return found
-    if sys.platform == 'darwin':
-        fail('llvm-nm not found (tried xcrun -f llvm-nm and PATH)')
     fail('llvm-nm not found on PATH')
 
 
@@ -89,38 +94,66 @@ def normalize_symbol(symbol):
 
 
 def check_input(path):
-    if not path.exists():
+    try:
+        st = path.stat()
+    except OSError:
         fail(f'missing input {path}')
-    if path.is_dir():
+    if stat.S_ISDIR(st.st_mode):
         fail(f'directory input is not supported (pass compiled objects): {path}')
+    if not stat.S_ISREG(st.st_mode):
+        fail(f'non-regular file input is not supported: {path}')
     if path.suffix.lower() in SOURCE_SUFFIXES:
         fail(f'source input is not supported (pass a compiled object): {path}')
 
 
-def collect_symbols(llvm_nm, flags, path):
+ARCH_HEADER_RE = re.compile(r'\(for architecture ([^)]+)\):$')
+
+
+def collect_symbols_by_arch(llvm_nm, flags, path):
     result = subprocess.run(
         [llvm_nm, *flags, '--format=just-symbols', '--', str(path)],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
         fail(f'llvm-nm failed on {path}: {result.stderr.strip()[-400:]}')
-    symbols = set()
+    slices = {}
+    current_arch = None
     for line in result.stdout.splitlines():
         text = line.strip()
-        if not text or text.endswith(':'):
+        if not text:
+            continue
+        if text.endswith(':'):
+            match = ARCH_HEADER_RE.search(text)
+            if match:
+                current_arch = match.group(1)
+                slices.setdefault(current_arch, set())
             continue  # archive member or fat-slice header such as `foo.o:`
-        symbols.add(normalize_symbol(text))
+        key = current_arch if current_arch is not None else 'default'
+        slices.setdefault(key, set()).add(normalize_symbol(text))
+    return slices
+
+
+def collect_symbols(llvm_nm, flags, path):
+    slices = collect_symbols_by_arch(llvm_nm, flags, path)
+    symbols = set()
+    for slice_syms in slices.values():
+        symbols.update(slice_syms)
     return symbols
 
 
 def load_lib_exports(llvm_nm, path):
     check_input(path)
-    defined = collect_symbols(llvm_nm, DEFINED_FLAGS, path)
-    if not any(s.startswith('qs_ext_') for s in defined):
-        fail(f'--exports-lib has no qs_ext_* Quicksilver marker symbol: {path}')
-    exports = {s for s in defined if s.startswith('mlx_')}
+    slices = collect_symbols_by_arch(llvm_nm, DEFINED_FLAGS, path)
+    if not slices:
+        fail(f'--exports-lib has no defined symbols: {path}')
+    exports = None
+    for arch, defined in slices.items():
+        if not any(s.startswith('qs_ext_') for s in defined):
+            fail(f'--exports-lib slice {arch} has no qs_ext_* Quicksilver marker symbol: {path}')
+        slice_mlx = {s for s in defined if s.startswith('mlx_')}
+        exports = slice_mlx if exports is None else (exports & slice_mlx)
     if not exports:
-        fail(f'--exports-lib has no defined mlx_* symbols: {path}')
+        fail(f'--exports-lib has no defined mlx_* symbols across all slices: {path}')
     return exports
 
 
