@@ -15,13 +15,16 @@ const BenchRunner = struct {
     pub const is_bench = true;
 
     pub fn beginRow(id: []const u8) !void {
+        try ctl.ensureProvenanceVerifiedOnce();
         h.installRanAtexit();
         if (!mb.init()) return error.SkipZigTest;
         h.printPinsOnce("bench");
+        h.beginRowKeys(id);
         std.debug.print("qwen4_fus_bench {s}: start ({s})\n", .{ id, mb.method });
     }
 
     pub fn endRow(id: []const u8, pairs: usize) !void {
+        try h.endRowKeys(id, pairs);
         try mb.done();
         h.recordRanId(id, pairs);
     }
@@ -34,6 +37,7 @@ const BenchRunner = struct {
         comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
         comptime check_last: fn (@TypeOf(ctx)) h.BitCmp,
     ) !void {
+        try h.recordRowKey(key);
         var pipes_buf: [mb.pipeinfo.max_pipes]mb.pipeinfo.Pipe = undefined;
         const pipes = try mb.pipeinfo.captureSubmit(ctx, run_ctrl, &pipes_buf);
         for (pipes, 0..) |p, pi| {
@@ -78,13 +82,7 @@ const BenchRunner = struct {
             .control_ns = t[0].med,
             .bits = if (wrap.cmp.same) .same else .differ,
         });
-        if (!wrap.cmp.same) {
-            std.debug.print(
-                "BENCH_PARITY_FAIL key={s} first_mismatch_byte={?d}\n",
-                .{ key, wrap.cmp.first_mismatch_byte },
-            );
-            return error.ParityBitMismatch;
-        }
+        try h.verifyBitExactOrFail("BENCH_PARITY_FAIL", key, wrap.cmp, true);
     }
 };
 
@@ -106,7 +104,7 @@ test "qwen4_fus: LIN-03 gemvW8a16B256PreRotated" {
     try R.runLin03(std.testing.allocator);
 }
 
-test "qwen4_fus: MOE-02 routerGemv+moeRouterTopK" {
+test "qwen4_fus: MOE-02 moeRouterTopK" {
     try R.runMoe02(std.testing.allocator);
 }
 
@@ -176,6 +174,10 @@ test "qwen4_fus: QS-01 qsExtLlmFused" {
 
 test "qwen4_fus: QS-02 qsBridgeOps" {
     try R.runQs02(std.testing.allocator);
+}
+
+test "qwen4_fus: MOE-02/gemv routerGemv (mlx_matmul)" {
+    try R.runMlxOracleRow("MOE-02/gemv");
 }
 
 test "qwen4_fus: DRF-01 dflash2Q4Projections" {

@@ -1244,9 +1244,9 @@ pub fn build(b: *std.Build) void {
     qwen4_parity_step.dependOn(&run_qwen4_parity.step);
     b.step("qwen4-fus-parity-build", "Build the qwen4-fus-parity Metal GPU test binary").dependOn(&b.addInstallArtifact(qwen4_parity_tests, .{}).step);
 
-    // Headless PROVENANCE.tsv SHA-256 verification runs on every `zig build test` (zero GPU work).
+    // Headless PROVENANCE.tsv SHA-256 + qwen4 harness unit tests run on every `zig build test` (zero GPU work).
     const qwen4_prov_tests = b.addTest(.{
-        .filters = &.{"PROVENANCE.tsv"},
+        .filters = &.{ "PROVENANCE.tsv", "qwen4_fus_unit:" },
         .name = "qwen4-fus-provenance",
         .root_module = qwen4_parity_mod,
     });

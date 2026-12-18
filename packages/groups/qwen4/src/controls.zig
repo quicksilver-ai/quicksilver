@@ -16,7 +16,7 @@ const sign_lut = @import("../reference/turbonax/sign_lut.zig");
 
 pub const PROVENANCE_TSV: []const u8 = @embedFile("../reference/PROVENANCE.tsv");
 
-// ── Verbatim embedded upstream blobs (30 files, SHA-256 checked vs PROVENANCE.tsv) ──
+// ── Verbatim embedded upstream blobs (29 files, SHA-256 checked vs PROVENANCE.tsv) ──
 
 pub const SRC_SAMPLE_TOPK_SHARD: []const u8 = @embedFile("../reference/plugins/sample_tree_topk_shard.metal");
 pub const SRC_SAMPLE_TOPK_MERGE: []const u8 = @embedFile("../reference/plugins/sample_tree_topk_merge.metal");
@@ -45,7 +45,6 @@ pub const SRC_TNX_HINT8_DECODE: []const u8 = @embedFile("../reference/turbonax/h
 pub const SRC_TNX_QSA: []const u8 = @embedFile("../reference/turbonax/qsa.metal");
 pub const SRC_TNX_INT8_ATTN_QUANT: []const u8 = @embedFile("../reference/turbonax/int8_attn_quant.metal");
 
-pub const SRC_KIT_ROWQMV_ROUTER: []const u8 = @embedFile("../reference/kit/rowqmv_router.metal");
 pub const SRC_KIT_ROUTER_FMT: []const u8 = @embedFile("../reference/kit/router.fmt.metal");
 pub const SRC_KIT_ROUTER_SOFTMAX_SUM: []const u8 = @embedFile("../reference/kit/router_softmax_sum.metal");
 pub const SRC_KIT_ROUTER_GATE_DOT: []const u8 = @embedFile("../reference/kit/router_gate_dot.metal");
@@ -77,12 +76,18 @@ pub const REF_BLOBS = [_]harness.RefBlob{
     .{ .local_path = "reference/turbonax/hint8_decode.metal", .bytes = SRC_TNX_HINT8_DECODE },
     .{ .local_path = "reference/turbonax/qsa.metal", .bytes = SRC_TNX_QSA },
     .{ .local_path = "reference/turbonax/int8_attn_quant.metal", .bytes = SRC_TNX_INT8_ATTN_QUANT },
-    .{ .local_path = "reference/kit/rowqmv_router.metal", .bytes = SRC_KIT_ROWQMV_ROUTER },
     .{ .local_path = "reference/kit/router.fmt.metal", .bytes = SRC_KIT_ROUTER_FMT },
     .{ .local_path = "reference/kit/router_softmax_sum.metal", .bytes = SRC_KIT_ROUTER_SOFTMAX_SUM },
     .{ .local_path = "reference/kit/router_gate_dot.metal", .bytes = SRC_KIT_ROUTER_GATE_DOT },
     .{ .local_path = "reference/kit/router_gate_store.metal", .bytes = SRC_KIT_ROUTER_GATE_STORE },
 };
+
+/// Verifies all 29 embedded reference blobs against `PROVENANCE.tsv` once per process.
+/// Called by both `ParityRunner.beginRow` and `BenchRunner.beginRow` so `-Dqs-filter` runs
+/// cannot bypass provenance checks.
+pub fn ensureProvenanceVerifiedOnce() !void {
+    try harness.ensureGlobalProvenanceVerifiedOnce(&REF_BLOBS, PROVENANCE_TSV);
+}
 
 const LUT_HEADER = sign_lut.SIGN_LUT_HEADER ++ "\n" ++ SRC_TNX_LUT;
 
@@ -317,9 +322,10 @@ pub fn launchGemvW8a16B256PreRotated(
     );
 }
 
-// ── 4. MOE-02: routerGemv + moeRouterTopK (kit) ──────────────────────────────
-// Source (routerGemv): ddalcu/mlx-serve@7fbc9ab:src/sdk/blocks/qmm/rowqmv.zig:L188-L228
-//   Grid: (256, E, 1), TG: (256, 1, 1), SG=8, MAX_ROWS=16.
+// ── 4. MOE-02: moeRouterTopK (kit) ───────────────────────────────────────────
+// Note: unfused router GEMV (`plugins@14cc232:plugins/qwen4_hint8/src/hint8_moe.zig:L4142,L4607,L4694`
+// -> `hint8_linear.zig:L1148-L1155`) dispatches `mlx_matmul` (.mlx-order) across M >= 1 and is gated
+// on `#525`'s stock MLX wheel oracle (`MOE-02/gemv`).
 // Source (moeRouterTopK): ddalcu/mlx-serve@7fbc9ab:src/sdk/blocks/moe/router_kernel.zig:L60-L155,L191-L360
 //   Grid: (TG, rows, 1), TG: (TG, 1, 1) where TG = clamp(ceil(E/32)*32, 32, 256).
 
@@ -348,44 +354,6 @@ const ROUTER_TOPK_SOFTMAX_GATE_SRC: []const u8 = std.fmt.comptimePrint(SRC_KIT_R
     "  w = w / float(TOUT(tot));",
     SRC_KIT_ROUTER_GATE_STORE,
 });
-
-pub fn launchRouterGemv(
-    allocator: std.mem.Allocator,
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    x: qs.Tensor,
-    w: qs.Tensor,
-    rows_scalar: qs.Tensor,
-    y: qs.Tensor,
-    e: i32,
-    d: i32,
-) !void {
-    const desc: ck.KernelDesc = .{
-        .name = "msv_rowqmv_router",
-        .input_names = &.{ "x", "w", "rows" },
-        .output_names = &.{"y"},
-        .source = SRC_KIT_ROWQMV_ROUTER,
-    };
-    const targs = [_]ck.TemplateBinding{
-        .{ .name = "D", .value = .{ .int = d } },
-        .{ .name = "E", .value = .{ .int = e } },
-        .{ .name = "SG", .value = .{ .int = 8 } },
-        .{ .name = "MAX_ROWS", .value = .{ .int = 16 } },
-    };
-    try ck.dispatch(
-        allocator,
-        dev,
-        cache,
-        enc,
-        desc,
-        &.{ x, w, rows_scalar },
-        &.{y},
-        &targs,
-        .{ 256, @intCast(e), 1 },
-        .{ 256, 1, 1 },
-    );
-}
 
 pub fn launchMoeRouterTopK(
     allocator: std.mem.Allocator,

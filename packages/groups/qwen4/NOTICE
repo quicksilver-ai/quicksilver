@@ -95,10 +95,6 @@ Copyright (c) 2026 David Dalcu
 Licensed under the MIT License.
 
 Additional upstream credits carried from mlx-serve NOTICE for copied kit files:
-  - TensorFold (https://github.com/ashhart/TensorFold, Copyright (c) 2026
-    TensorFold contributors, MIT License): `reference/kit/rowqmv_router.metal`
-    (ported into mlx-serve `src/sdk/blocks/qmm/rowqmv.zig` from TensorFold's
-    `rows.py`).
   - MLX (https://github.com/ml-explore/mlx, Copyright (c) 2023-2026 Apple Inc.,
     MIT License): portions of `reference/kit/router_softmax_sum.metal` replicate
     the reduction tree of MLX `softmax_single_row`.

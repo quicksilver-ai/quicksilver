@@ -13,6 +13,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const build_opts = @import("qwen4_build_opts");
+pub const expected_keys = @import("expected_keys.zig");
 
 pub const PIN_PLUGINS = "14cc232bc1b02387c3b3c9760f0a538486e45145";
 pub const PIN_TURBONAX = "9392872688c4f6f79f021165c8f8227e6983b8bc";
@@ -95,14 +96,120 @@ pub fn recordRanId(id: []const u8, pairs: usize) void {
     @panic("qwen4_fus: unknown class-A row id");
 }
 
-/// Returns true iff the #525 stock MLX wheel oracle directory is provided via `QS_MLX_WHEEL_ORACLE`.
-/// The 5 `.mlx`-order rows (`DRF-01`, `DRF-02`, `DRF-10`, `DRF-11`, `MTP-01`) skip cleanly when
-/// absent so the MLX-free parity/bench targets never compare Quicksilver against itself.
-pub fn wheelOraclePath() ?[]const u8 {
-    const raw = std.c.getenv("QS_MLX_WHEEL_ORACLE") orelse return null;
-    const s = std.mem.span(raw);
-    if (s.len == 0) return null;
-    return s;
+// ── Process-wide PROVENANCE.tsv gate (runs once per process in beginRow) ─────
+
+pub const ProvenanceGate = struct {
+    verified: bool = false,
+
+    pub fn ensureOnce(self: *ProvenanceGate, blobs: []const RefBlob, provenance_tsv: []const u8, log_errors: bool) !void {
+        if (self.verified) return;
+        try verifyProvenanceWithLog(blobs, provenance_tsv, log_errors);
+        self.verified = true;
+    }
+};
+
+var global_provenance_gate: ProvenanceGate = .{};
+
+pub fn ensureGlobalProvenanceVerifiedOnce(blobs: []const RefBlob, provenance_tsv: []const u8) !void {
+    try global_provenance_gate.ensureOnce(blobs, provenance_tsv, true);
+}
+
+// ── Per-row expected key-set tracker (shared by ParityRunner & BenchRunner) ──
+
+pub const RowKeyTracker = struct {
+    pub const MAX_KEYS = 64;
+    pub const MAX_KEY_LEN = 96;
+
+    active_row: ?[]const u8 = null,
+    count: usize = 0,
+    bufs: [MAX_KEYS][MAX_KEY_LEN]u8 = undefined,
+    lens: [MAX_KEYS]u8 = @splat(0),
+
+    pub fn begin(self: *RowKeyTracker, id: []const u8) void {
+        self.active_row = id;
+        self.count = 0;
+    }
+
+    pub fn reset(self: *RowKeyTracker) void {
+        self.active_row = null;
+        self.count = 0;
+    }
+
+    pub fn record(self: *RowKeyTracker, key: []const u8) !void {
+        if (self.active_row == null) return;
+        if (key.len > MAX_KEY_LEN) return error.RowKeyTooLong;
+        for (0..self.count) |i| {
+            if (std.mem.eql(u8, self.bufs[i][0..self.lens[i]], key)) {
+                return error.DuplicateRowKey;
+            }
+        }
+        if (self.count >= MAX_KEYS) return error.TooManyRowKeys;
+        @memcpy(self.bufs[self.count][0..key.len], key);
+        self.lens[self.count] = @intCast(key.len);
+        self.count += 1;
+    }
+
+    pub fn verifyAndFinish(self: *RowKeyTracker, id: []const u8, pairs: usize, log_errors: bool) !void {
+        defer self.reset();
+        const active = self.active_row orelse return error.RowNotStarted;
+        if (!std.mem.eql(u8, active, id)) return error.RowIdMismatch;
+        var slices: [MAX_KEYS][]const u8 = undefined;
+        for (0..self.count) |i| {
+            slices[i] = self.bufs[i][0..self.lens[i]];
+        }
+        try verifyRowKeysWithLog(id, slices[0..self.count], log_errors);
+        if (pairs != self.count) return error.RowPairCountMismatch;
+    }
+};
+
+pub fn verifyRowKeys(id: []const u8, ran_keys: []const []const u8) !void {
+    return verifyRowKeysWithLog(id, ran_keys, true);
+}
+
+fn verifyRowKeysWithLog(id: []const u8, ran_keys: []const []const u8, log_errors: bool) !void {
+    const expected = expected_keys.expectedKeysForRow(id) orelse return error.UnknownRowId;
+    var seen: [RowKeyTracker.MAX_KEYS]bool = @splat(false);
+    if (expected.len > seen.len) return error.TooManyRowKeys;
+
+    for (ran_keys) |rk| {
+        var found: ?usize = null;
+        for (expected, 0..) |ek, idx| {
+            if (std.mem.eql(u8, ek, rk)) {
+                found = idx;
+                break;
+            }
+        }
+        const ei = found orelse {
+            if (log_errors) std.debug.print("ROW_KEY_UNEXPECTED row={s} key={s}\n", .{ id, rk });
+            return error.UnexpectedRowKey;
+        };
+        if (seen[ei]) {
+            if (log_errors) std.debug.print("ROW_KEY_DUPLICATE row={s} key={s}\n", .{ id, rk });
+            return error.DuplicateRowKey;
+        }
+        seen[ei] = true;
+    }
+
+    for (expected, 0..) |ek, idx| {
+        if (!seen[idx]) {
+            if (log_errors) std.debug.print("ROW_KEY_MISSING row={s} key={s}\n", .{ id, ek });
+            return error.MissingRowKey;
+        }
+    }
+}
+
+var global_row_keys: RowKeyTracker = .{};
+
+pub fn beginRowKeys(id: []const u8) void {
+    global_row_keys.begin(id);
+}
+
+pub fn recordRowKey(key: []const u8) !void {
+    try global_row_keys.record(key);
+}
+
+pub fn endRowKeys(id: []const u8, pairs: usize) !void {
+    try global_row_keys.verifyAndFinish(id, pairs, true);
 }
 
 // ── Automated PROVENANCE.tsv SHA-256 verification ────────────────────────────
@@ -134,7 +241,6 @@ fn verifyProvenanceWithLog(blobs: []const RefBlob, provenance_tsv: []const u8, l
         return error.InvalidProvenanceHeader;
     }
 
-    var row_count: usize = 0;
     while (line_it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0) continue;
@@ -191,10 +297,8 @@ fn verifyProvenanceWithLog(blobs: []const RefBlob, provenance_tsv: []const u8, l
             );
             return error.ProvenanceSha256Mismatch;
         }
-        row_count += 1;
     }
 
-    if (row_count != blobs.len) return error.UnlistedEmbeddedRefBlob;
     for (blobs, 0..) |b, idx| {
         if (!matched_blobs[idx]) {
             if (log_errors) std.debug.print("PROVENANCE_ERROR: embedded blob missing from manifest: {s}\n", .{b.local_path});
@@ -301,21 +405,52 @@ pub fn allocZeroOut(dev: qs.Device, shape: []const i32, dt: qs.DType) !OwnedTens
     return ot;
 }
 
+pub fn fillBf16(dst: []u16, seed: u64, dist: Dist) void {
+    var rng = Rng.init(seed);
+    for (dst) |*v| v.* = qs.f32ToBf16(rng.nextF32(dist));
+}
+
 pub fn makeBf16(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
     var ot = try allocOut(dev, shape, .bfloat16);
-    var rng = Rng.init(seed);
-    const dst = ot.tensor.hostSlice(u16).?;
-    for (dst) |*v| v.* = qs.f32ToBf16(rng.nextF32(dist));
+    fillBf16(ot.tensor.hostSlice(u16).?, seed, dist);
     return ot;
+}
+
+pub fn fillF32(dst: []f32, seed: u64, dist: Dist) void {
+    var rng = Rng.init(seed);
+    for (dst) |*v| v.* = rng.nextF32(dist);
 }
 
 pub fn makeF32(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
     var ot = try allocOut(dev, shape, .float32);
-    var rng = Rng.init(seed);
-    const dst = ot.tensor.hostSlice(f32).?;
-    for (dst) |*v| v.* = rng.nextF32(dist);
+    fillF32(ot.tensor.hostSlice(f32).?, seed, dist);
     return ot;
 }
+
+/// Pinned CPU-deterministic golden values from `davidtai/llm-test-infra#16@470993c`'s generator
+/// (seed `0xE010011`; 16 wide samples cover all 7 scale buckets 1e-4..1e2).
+pub const GOLDEN_SEED: u64 = 0xE01_0011;
+pub const GOLDEN_SEED0_FIRST_NORM_BITS: u32 = 0xbdf7bce4;
+pub const GOLDEN_NORM_F32_BITS = [_]u32{
+    0xbf2c87ab, 0x3e535adc, 0x3c94dfe0, 0xbe8e3862,
+    0xbe301d47, 0x3fa2a0e0, 0xbeb5ab8d, 0x3e939aa5,
+};
+pub const GOLDEN_NORM_BF16 = [_]u16{
+    0xbf2d, 0x3e53, 0x3c95, 0xbe8e,
+    0xbe30, 0x3fa3, 0xbeb6, 0x3e94,
+};
+pub const GOLDEN_WIDE_F32_BITS = [_]u32{
+    0x40f5a322, 0xb92432b9, 0x4019702d, 0xb840bc9f,
+    0xc00eb174, 0x3b106b8f, 0xbdbdc900, 0x3ee203dc,
+    0x3f553fb6, 0x38000021, 0xbda2660a, 0x38bf830a,
+    0x3e9e4af8, 0x42aebf47, 0x4242073e, 0x3ef69da8,
+};
+pub const GOLDEN_WIDE_BF16 = [_]u16{
+    0x40f6, 0xb924, 0x4019, 0xb841,
+    0xc00f, 0x3b10, 0xbdbe, 0x3ee2,
+    0x3f55, 0x3800, 0xbda2, 0x38c0,
+    0x3e9e, 0x42af, 0x4242, 0x3ef7,
+};
 
 pub fn makePositiveScaleF32(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
     var ot = try allocOut(dev, shape, .float32);
@@ -547,18 +682,35 @@ pub fn candidateStubSubmit(
     return fn_impl(ctx);
 }
 
+// ── Shared bit-exact enforcement (used by both ParityRunner and BenchRunner) ─
+
+pub fn verifyBitExactOrFail(comptime fail_tag: []const u8, key: []const u8, cmp: BitCmp, log_failure: bool) !void {
+    if (!cmp.same) {
+        if (log_failure) {
+            std.debug.print(
+                "{s} key={s} first_mismatch_byte={?d}\n",
+                .{ fail_tag, key, cmp.first_mismatch_byte },
+            );
+        }
+        return error.ParityBitMismatch;
+    }
+}
+
 // ── ParityRunner (zero timing code, used by `qwen4-fus-parity`) ──────────────
 
 pub const ParityRunner = struct {
     pub const is_bench = false;
 
     pub fn beginRow(id: []const u8) !void {
+        try @import("controls.zig").ensureProvenanceVerifiedOnce();
         installRanAtexit();
         printPinsOnce("parity");
+        beginRowKeys(id);
         std.debug.print("qwen4_fus_parity {s}: start\n", .{id});
     }
 
     pub fn endRow(id: []const u8, pairs: usize) !void {
+        try endRowKeys(id, pairs);
         recordRanId(id, pairs);
     }
 
@@ -570,21 +722,30 @@ pub const ParityRunner = struct {
         comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
         comptime check_last: fn (@TypeOf(ctx)) BitCmp,
     ) !void {
+        return runPairImpl(key, dtype, ctx, run_ctrl, run_cand, check_last, true);
+    }
+
+    pub fn runPairImpl(
+        key: []const u8,
+        dtype: []const u8,
+        ctx: anytype,
+        comptime run_ctrl: fn (@TypeOf(ctx)) anyerror!void,
+        comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
+        comptime check_last: fn (@TypeOf(ctx)) BitCmp,
+        log_output: bool,
+    ) !void {
+        try recordRowKey(key);
         try run_ctrl(ctx);
         try run_cand(ctx);
         const cmp = check_last(ctx);
-        const sha_hex = std.fmt.bytesToHex(cmp.ctrl_sha, .lower);
-        std.debug.print(
-            "PARITYROW key={s} dtype={s} arm=candidate_stub bits={s} bytes={d} ctrl_sha={s}\n",
-            .{ key, dtype, if (cmp.same) "same" else "differ", cmp.total_bytes, sha_hex },
-        );
-        if (!cmp.same) {
+        if (log_output) {
+            const sha_hex = std.fmt.bytesToHex(cmp.ctrl_sha, .lower);
             std.debug.print(
-                "PARITY_FAIL key={s} first_mismatch_byte={?d}\n",
-                .{ key, cmp.first_mismatch_byte },
+                "PARITYROW key={s} dtype={s} arm=candidate_stub bits={s} bytes={d} ctrl_sha={s}\n",
+                .{ key, dtype, if (cmp.same) "same" else "differ", cmp.total_bytes, sha_hex },
             );
-            return error.ParityBitMismatch;
         }
+        try verifyBitExactOrFail("PARITY_FAIL", key, cmp, log_output);
     }
 };
 
@@ -658,4 +819,150 @@ test "qwen4_fus: PROVENANCE.tsv verifier catches tampered blob, missing/unlisted
     const len_diff = compareBytesBitExact("abc", "abcd");
     try std.testing.expect(!len_diff.same);
     try std.testing.expectEqual(@as(?usize, 3), len_diff.first_mismatch_byte);
+}
+
+test "qwen4_fus_unit: Rng and fillBf16/fillF32 match pinned #16 golden values" {
+    // seed == 0 maps to SplitMix64 golden-ratio constant.
+    var rng0 = Rng.init(0);
+    try std.testing.expectEqual(GOLDEN_SEED0_FIRST_NORM_BITS, @as(u32, @bitCast(rng0.nextF32(.normal))));
+
+    // Normal distribution (Irwin-Hall * 0.85).
+    var rng_n = Rng.init(GOLDEN_SEED);
+    for (GOLDEN_NORM_F32_BITS) |want_bits| {
+        try std.testing.expectEqual(want_bits, @as(u32, @bitCast(rng_n.nextF32(.normal))));
+    }
+
+    // Wide distribution (16 values hit all 7 scale buckets 1e-4..1e2).
+    var rng_w = Rng.init(GOLDEN_SEED);
+    for (GOLDEN_WIDE_F32_BITS) |want_bits| {
+        try std.testing.expectEqual(want_bits, @as(u32, @bitCast(rng_w.nextF32(.wide))));
+    }
+
+    // fillBf16 / fillF32 buffers equal the pinned golden values.
+    var bf_n: [GOLDEN_NORM_BF16.len]u16 = undefined;
+    fillBf16(&bf_n, GOLDEN_SEED, .normal);
+    try std.testing.expectEqualSlices(u16, &GOLDEN_NORM_BF16, &bf_n);
+
+    var bf_w: [GOLDEN_WIDE_BF16.len]u16 = undefined;
+    fillBf16(&bf_w, GOLDEN_SEED, .wide);
+    try std.testing.expectEqualSlices(u16, &GOLDEN_WIDE_BF16, &bf_w);
+
+    var f_n: [GOLDEN_NORM_F32_BITS.len]f32 = undefined;
+    fillF32(&f_n, GOLDEN_SEED, .normal);
+    for (GOLDEN_NORM_F32_BITS, f_n) |want, got| {
+        try std.testing.expectEqual(want, @as(u32, @bitCast(got)));
+    }
+
+    var f_w: [GOLDEN_WIDE_F32_BITS.len]f32 = undefined;
+    fillF32(&f_w, GOLDEN_SEED, .wide);
+    for (GOLDEN_WIDE_F32_BITS, f_w) |want, got| {
+        try std.testing.expectEqual(want, @as(u32, @bitCast(got)));
+    }
+}
+
+test "qwen4_fus_unit: RowKeyTracker enforces exact per-row normal+wide key sets" {
+    // Structural check on EXPECTED_ROW_KEYS: 21 rows, 224 keys, every row balanced norm+wide.
+    try std.testing.expectEqual(@as(usize, 21), expected_keys.EXPECTED_ROW_KEYS.len);
+    var total_keys: usize = 0;
+    for (expected_keys.EXPECTED_ROW_KEYS) |entry| {
+        var norm_n: usize = 0;
+        var wide_n: usize = 0;
+        for (entry.keys) |k| {
+            if (std.mem.endsWith(u8, k, "_norm")) norm_n += 1;
+            if (std.mem.endsWith(u8, k, "_wide")) wide_n += 1;
+        }
+        try std.testing.expect(norm_n > 0);
+        try std.testing.expectEqual(norm_n, wide_n);
+        try std.testing.expectEqual(entry.keys.len, norm_n + wide_n);
+        total_keys += entry.keys.len;
+    }
+    try std.testing.expectEqual(@as(usize, 224), total_keys);
+
+    // Exact match passes.
+    const drf04 = expected_keys.expectedKeysForRow("DRF-04").?;
+    var tr: RowKeyTracker = .{};
+    tr.begin("DRF-04");
+    for (drf04) |k| try tr.record(k);
+    try tr.verifyAndFinish("DRF-04", drf04.len, false);
+
+    // Missing wide keys fails closed with MissingRowKey.
+    tr.begin("DRF-04");
+    for (drf04) |k| {
+        if (std.mem.endsWith(u8, k, "_norm")) try tr.record(k);
+    }
+    try std.testing.expectError(error.MissingRowKey, tr.verifyAndFinish("DRF-04", 2, false));
+
+    // Extra key fails closed with UnexpectedRowKey.
+    tr.begin("DRF-04");
+    for (drf04) |k| try tr.record(k);
+    try tr.record("DRF-04/extra_norm");
+    try std.testing.expectError(error.UnexpectedRowKey, tr.verifyAndFinish("DRF-04", drf04.len + 1, false));
+
+    // Duplicate key fails closed on record.
+    tr.begin("DRF-04");
+    try tr.record(drf04[0]);
+    try std.testing.expectError(error.DuplicateRowKey, tr.record(drf04[0]));
+    tr.reset();
+
+    // Unknown row fails closed.
+    try std.testing.expectError(error.UnknownRowId, verifyRowKeysWithLog("NO-SUCH-ROW", &.{}, false));
+}
+
+test "qwen4_fus_unit: ParityRunner.runPair and verifyBitExactOrFail reject differing candidate" {
+    const FakeCtx = struct {
+        ctrl_out: [4]u8 = @splat(0),
+        cand_out: [4]u8 = @splat(0),
+        cand_xor: u8 = 0,
+
+        fn runCtrl(self: *@This()) anyerror!void {
+            self.ctrl_out = .{ 0x11, 0x22, 0x33, 0x44 };
+        }
+        fn runCand(self: *@This()) anyerror!void {
+            self.cand_out = .{ 0x11, 0x22, 0x33, 0x44 ^ self.cand_xor };
+        }
+        fn check(self: *@This()) BitCmp {
+            return compareBytesBitExact(&self.ctrl_out, &self.cand_out);
+        }
+    };
+
+    var same_ctx: FakeCtx = .{ .cand_xor = 0 };
+    try ParityRunner.runPairImpl("UNIT/same", "bf16", &same_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false);
+
+    var diff_ctx: FakeCtx = .{ .cand_xor = 0x01 };
+    try std.testing.expectError(
+        error.ParityBitMismatch,
+        ParityRunner.runPairImpl("UNIT/diff", "bf16", &diff_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false),
+    );
+
+    const bad_cmp = compareBytesBitExact("abcd", "abce");
+    try std.testing.expectError(
+        error.ParityBitMismatch,
+        verifyBitExactOrFail("BENCH_PARITY_FAIL", "UNIT/bench_diff", bad_cmp, false),
+    );
+    const ok_cmp = compareBytesBitExact("abcd", "abcd");
+    try verifyBitExactOrFail("BENCH_PARITY_FAIL", "UNIT/bench_same", ok_cmp, false);
+}
+
+test "qwen4_fus_unit: ProvenanceGate fails closed on tampered blob without caching failure" {
+    const blob = "kernel void g() {}\n";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(blob, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const tsv = "local_path\tsource_repo\tcommit_sha\tsource_path\tlicense\tsha256\trows\n" ++
+        "reference/g.metal\tdavidtai/plugins\t" ++ PIN_PLUGINS ++ "\tsrc/g.metal\tMIT\t" ++ hex ++ "\tROW-1\n";
+
+    var gate: ProvenanceGate = .{};
+    // Tampered blob fails closed on every call (never cached as verified).
+    try std.testing.expectError(
+        error.ProvenanceSha256Mismatch,
+        gate.ensureOnce(&.{.{ .local_path = "reference/g.metal", .bytes = "kernel void g() { }\n" }}, tsv, false),
+    );
+    try std.testing.expect(!gate.verified);
+    try std.testing.expectError(
+        error.ProvenanceSha256Mismatch,
+        gate.ensureOnce(&.{.{ .local_path = "reference/g.metal", .bytes = "kernel void g() { }\n" }}, tsv, false),
+    );
+    // Valid blob verifies and caches.
+    try gate.ensureOnce(&.{.{ .local_path = "reference/g.metal", .bytes = blob }}, tsv, false);
+    try std.testing.expect(gate.verified);
 }

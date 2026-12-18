@@ -7,7 +7,7 @@
 //!     (explicit `candidate_stub` until each FUS-2 PR swaps in its DAG kernel) through
 //!     Quicksilver's `PipelineCache` + `Encoder` (zero MLX at build or run time).
 //!   - 5 `.mlx`-order rows (`DRF-01`, `DRF-02`, `DRF-10`, `DRF-11`, `MTP-01`) gated on `#525`'s
-//!     independent stock MLX wheel oracle (`QS_MLX_WHEEL_ORACLE`), skipping cleanly when absent
+//!     independent stock MLX wheel oracle (skipped until `#525` wires the oracle)
 //!     so Quicksilver is never compared against itself.
 
 const std = @import("std");
@@ -304,51 +304,14 @@ pub fn Rows(comptime Runner: type) type {
                     seed_idx += 1;
                     var x = try h.makeBf16(qctx.dev, &.{ m, k_dim }, 0x202_0000 +% seed_idx * 17, dist);
                     defer x.deinit();
-                    var w = try h.makeBf16(qctx.dev, &.{ e_cnt, k_dim }, 0x202_2000 +% seed_idx * 19, dist);
-                    defer w.deinit();
                     var gw = try h.makeBf16(qctx.dev, &.{k_dim}, 0x202_4000 +% seed_idx * 23, dist);
                     defer gw.deinit();
                     var kbuf: [96]u8 = undefined;
 
-                    // Part A: standalone kit rowqmv_router GEMV (supports M <= MAX_ROWS = 16)
-                    if (m <= 16) {
-                        var rows_sc = try h.makeI32Scalar0D(qctx.dev, m);
-                        defer rows_sc.deinit();
-                        var ya = try h.allocZeroOut(qctx.dev, &.{ m, e_cnt }, .bfloat16);
-                        defer ya.deinit();
-                        var yb = try h.allocZeroOut(qctx.dev, &.{ m, e_cnt }, .bfloat16);
-                        defer yb.deinit();
-
-                        const GemvCtx = struct {
-                            alloc: std.mem.Allocator,
-                            q: *qs.Context,
-                            x: qs.Tensor,
-                            w: qs.Tensor,
-                            rs: qs.Tensor,
-                            ya: h.OwnedTensor,
-                            yb: h.OwnedTensor,
-                            fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
-                                try ctl.launchRouterGemv(p.alloc, p.q.dev, &p.q.pipelines, e, p.x, p.w, p.rs, p.ya.tensor, e_cnt, k_dim);
-                            }
-                            fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                                try ctl.launchRouterGemv(p.alloc, p.q.dev, &p.q.pipelines, e, p.x, p.w, p.rs, p.yb.tensor, e_cnt, k_dim);
-                            }
-                            fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                            fn runB(p: *@This()) anyerror!void {
-                                try h.candidateStubSubmit("MOE-02/gemv", p, struct {
-                                    fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                    const P = @TypeOf(p.*);
-                                }.go);
-                            }
-                            fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.ya, p.yb); }
-                        };
-                        var gc: GemvCtx = .{ .alloc = allocator, .q = &qctx, .x = x.tensor, .w = w.tensor, .rs = rows_sc.tensor, .ya = ya, .yb = yb };
-                        const gkey = try std.fmt.bufPrint(&kbuf, "MOE-02/gemv_M{d}_E256_K2048_{s}", .{ m, dist.tag() });
-                        try Runner.runPair(gkey, "bf16", &gc, GemvCtx.runA, GemvCtx.runB, GemvCtx.check);
-                        pairs += 1;
-                    }
-
-                    // Part B: moeRouterTopK (plain + RouterGate)
+                    // Unfused router GEMV (`MOE-02/gemv`) dispatches `mlx_matmul` (.mlx-order) in
+                    // `plugins@14cc232:plugins/qwen4_hint8/src/hint8_moe.zig:L4142,L4607,L4694` ->
+                    // `hint8_linear.zig:L1148-L1155` and is gated on `#525`'s stock MLX wheel oracle.
+                    // Run the 16 bespoke kit `moeRouterTopK` keys (`topk` + `topk_gate`, M in {1,8,16,32}).
                     var logits = try h.makeBf16(qctx.dev, &.{ m, e_cnt }, 0x202_6000 +% seed_idx * 29, dist);
                     defer logits.deinit();
                     for ([_]bool{ false, true }) |with_gate| {
@@ -2646,22 +2609,11 @@ pub fn Rows(comptime Runner: type) type {
             try Runner.endRow("QS-02", pairs);
         }
 
-        // ── 22-26. 5 `.mlx`-order rows gated on #525 stock MLX wheel oracle ──
-        // Never compare Quicksilver against Quicksilver; skip cleanly when QS_MLX_WHEEL_ORACLE is unset.
+        // ── 22-26. `.mlx`-order rows gated on #525 stock MLX wheel oracle ────
+        // Never compare Quicksilver against Quicksilver; skipped until #525 wires the oracle.
         pub fn runMlxOracleRow(comptime row_id: []const u8) !void {
             h.installRanAtexit();
-            if (h.wheelOraclePath() == null) {
-                std.debug.print(
-                    "qwen4_fus {s}: SKIP (requires #525 independent stock MLX wheel oracle via QS_MLX_WHEEL_ORACLE)\n",
-                    .{row_id},
-                );
-                return error.SkipZigTest;
-            }
-            // #525 wheel oracle runner wiring lands once #525 merges onto main.
-            std.debug.print(
-                "qwen4_fus {s}: SKIP (#525 independent stock MLX wheel oracle runner not yet wired on main)\n",
-                .{row_id},
-            );
+            std.debug.print("qwen4_fus {s}: SKIP (#525 not wired)\n", .{row_id});
             return error.SkipZigTest;
         }
     };
