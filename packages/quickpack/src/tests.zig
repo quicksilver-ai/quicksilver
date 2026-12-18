@@ -5560,8 +5560,8 @@ test "quickpack.release: 36-case matrix and 17 oracle extras via releaseInputErr
         .{ .id = "F07", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"refs/heads/main\"\n" },
         .{ .id = "P01", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
         .{ .id = "P02", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: ssh://git@ssh.github.com:443/quicksilver-ai/quicksilver.git\n    rev: \"5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
-        .{ .id = "X01", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"backend:metal\"\n" },
-        .{ .id = "X02", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"backend:metal@19ced5edd7dd655f4aa33b7bbeadd1a8863790a9\"\n" },
+        .{ .id = "X01", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"backend:cuda\"\n" },
+        .{ .id = "X02", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"backend:cuda@19ced5edd7dd655f4aa33b7bbeadd1a8863790a9\"\n" },
         .{ .id = "X03", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"hf://org/model\"\n" },
         .{ .id = "X04", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"hf://org/model@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
         .{ .id = "X05", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    version: \"*\"\n" },
@@ -5617,15 +5617,15 @@ test "quickpack.release: 36-case matrix and 17 oracle extras via releaseInputErr
         try std.testing.expect(fetcher.releaseInputError(alloc, &m_vr.deps.items[0]) != null);
     }
 
-    // Overriding backend:metal shorthand with explicit version or SHA clears ref_from_default.
+    // Overriding backend:cuda shorthand with explicit version or SHA clears ref_from_default.
     {
         var m_ov = try manifest.Manifest.parseFromYaml(alloc,
             \\package:
             \\  name: demo
             \\  version: 0.1.0
             \\backends:
-            \\  quickmetal:
-            \\    source: "backend:metal"
+            \\  quickcuda:
+            \\    source: "backend:cuda"
             \\    rev: "19ced5edd7dd655f4aa33b7bbeadd1a8863790a9"
             \\
         );
