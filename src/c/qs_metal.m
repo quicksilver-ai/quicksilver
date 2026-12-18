@@ -1739,6 +1739,12 @@ QS_HIDDEN void qs_encoder_end(void* enc) {
     }
 }
 
+QS_HIDDEN int qs_metal_map_cmdbuf_status(int mtl_status) {
+    return (mtl_status == (int)MTLCommandBufferStatusCompleted)
+        ? 0
+        : (mtl_status == 0 ? -1 : mtl_status);
+}
+
 QS_HIDDEN int qs_cmdbuf_add_completed_handler(void* cb, QsCmdBufCompletedFn fn, void* ctx) {
     if (cb == NULL || fn == NULL) {
         set_err("qs_cmdbuf_add_completed_handler: null arg");
@@ -1753,9 +1759,7 @@ QS_HIDDEN int qs_cmdbuf_add_completed_handler(void* cb, QsCmdBufCompletedFn fn, 
         id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cs->cb;
         [b addCompletedHandler:^(id<MTLCommandBuffer> done_cb) {
             @autoreleasepool {
-                int status = (done_cb.status == MTLCommandBufferStatusCompleted)
-                    ? 0
-                    : (int)(done_cb.status == 0 ? -1 : done_cb.status);
+                int status = qs_metal_map_cmdbuf_status((int)done_cb.status);
                 if (status != 0) {
                     set_err_ns("Metal command buffer failed", done_cb.error);
                 }

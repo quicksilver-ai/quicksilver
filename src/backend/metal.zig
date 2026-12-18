@@ -145,6 +145,7 @@ pub const c = struct {
     pub extern "c" fn qs_encoder_end(enc: ?*anyopaque) void;
 
     pub const QsCmdBufCompletedFn = hal.CmdCompletedFn;
+    pub extern "c" fn qs_metal_map_cmdbuf_status(mtl_status: c_int) c_int;
     pub extern "c" fn qs_cmdbuf_add_completed_handler(cb: ?*anyopaque, fn_ptr: QsCmdBufCompletedFn, ctx: ?*anyopaque) c_int;
     pub extern "c" fn qs_cmdbuf_commit(cb: ?*anyopaque) c_int;
     pub extern "c" fn qs_cmdbuf_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;

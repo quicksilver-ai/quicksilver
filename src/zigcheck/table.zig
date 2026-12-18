@@ -314,6 +314,28 @@ pub const rows = [_]Row{
         },
     },
     .{
+        .id = "A4A-8",
+        .added_by = "area4-slice-a",
+        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .owners = &.{
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "ActiveStream" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "OpenHolder" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "HandlerCtx" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "InflightCb" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "slice_a_test" },
+        },
+        .include_tests = false,
+        .lint = true,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "epoch" },
+                    .{ .exact = "open" },
+                },
+            },
+        },
+    },
+    .{
         .id = "C1",
         .added_by = "ZC1",
         .scope = &.{""},

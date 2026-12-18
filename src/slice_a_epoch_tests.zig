@@ -1092,3 +1092,134 @@ test "slice A: injected cmdWait failures never return waitForEpochTerminal befor
         try std.testing.expectEqual(!handler_ok, sa.isFailed(&st, 1));
     }
 }
+
+// ── Test 13: Non-handler backend fault after earlier epoch finished without wait ─
+
+test "slice A: non-handler backend fault after unwaited terminal epoch 1 does not hang" {
+    // Part A: commit epochs 1 and 2 on a backend with NO completion handler (`cmdAddCompletedHandler == null`).
+    // Epoch 1 finishes on hardware without any host wait (`isTerminal(1) == true`, `handledThrough() == 0`),
+    // then epoch 2 faults. `waitForEpoch(2)` MUST make epoch 1 terminal+handled, CPU-signal epoch 2 (R2-1),
+    // and return `CommandBufferExecutionFailed` without hanging on `handler_cv`.
+    {
+        var fake: FakeGpuBackend = .{
+            .auto_complete = false,
+            .use_handler_vtable = false,
+        };
+        defer fake.deinit();
+        var st: sa.EpochStream = undefined;
+        try sa.initInPlace(&st, fake.stream(), fake.event());
+        defer sa.deinit(&st);
+        defer fake.finishAllPending();
+
+        const ep1 = try sa.openEager(&st);
+        try std.testing.expectEqual(@as(u64, 1), ep1);
+        try sa.flushAsync(&st);
+
+        const ep2 = try sa.openEager(&st);
+        try std.testing.expectEqual(@as(u64, 2), ep2);
+        try sa.flushAsync(&st);
+
+        // Epoch 1 finishes on hardware without any host wait; epoch 2 faults.
+        fake.finishEpoch(1, true);
+        try std.testing.expect(sa.isTerminal(&st, 1));
+        try std.testing.expectEqual(@as(u64, 0), sa.handledThrough(&st));
+
+        fake.finishEpoch(2, false);
+        try std.testing.expect(!sa.isTerminal(&st, 2));
+
+        // Must NOT hang; returns CommandBufferExecutionFailed with both epochs handled.
+        try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 2));
+        try std.testing.expectEqual(@as(u64, 2), sa.handledThrough(&st));
+        try std.testing.expect(sa.isTerminal(&st, 1));
+        try std.testing.expect(sa.isSucceeded(&st, 1));
+        try std.testing.expect(!sa.isFailed(&st, 1));
+        try std.testing.expect(sa.isTerminal(&st, 2));
+        try std.testing.expect(!sa.isSucceeded(&st, 2));
+        try std.testing.expect(sa.isFailed(&st, 2));
+        try std.testing.expectEqual(@as(u64, 2), fake.event_value.load(.acquire));
+    }
+
+    // Part B: same setup, except epoch 2 aborts with signal-only CB creation failure (CPU-signal fallback).
+    {
+        var fake: FakeGpuBackend = .{
+            .auto_complete = false,
+            .use_handler_vtable = false,
+        };
+        defer fake.deinit();
+        var st: sa.EpochStream = undefined;
+        try sa.initInPlace(&st, fake.stream(), fake.event());
+        defer sa.deinit(&st);
+        defer fake.finishAllPending();
+
+        _ = try sa.openEager(&st);
+        try sa.flushAsync(&st);
+
+        const ext2 = try sa.openExternal(&st, .session, 0);
+        try std.testing.expectEqual(@as(u64, 2), ext2.epoch);
+
+        // Epoch 1 finishes on hardware without host wait.
+        fake.finishEpoch(1, true);
+        try std.testing.expect(sa.isTerminal(&st, 1));
+        try std.testing.expectEqual(@as(u64, 0), sa.handledThrough(&st));
+
+        // Inject cmdBegin failure so abortExternal takes the CPU-signal fallback path.
+        fake.fail_next_cmd_begin = true;
+        try sa.abortExternal(&st, ext2.token);
+        fake.fail_next_cmd_begin = false;
+
+        try std.testing.expectEqual(@as(u64, 2), sa.handledThrough(&st));
+        try std.testing.expect(sa.isSucceeded(&st, 1));
+        try std.testing.expect(sa.isTerminal(&st, 2));
+        try std.testing.expect(sa.isFailed(&st, 2));
+        try std.testing.expectEqual(@as(u64, 2), fake.event_value.load(.acquire));
+    }
+}
+
+// ── Test 14: Wrapping vtable reports positive Metal error status through handler ─
+
+test "slice A: wrapping vtable handler reporting positive error status records sticky fault" {
+    const WrapErrVTable = struct {
+        var inner_fn: ?hal.CmdCompletedFn = null;
+        var inner_ctx: ?*anyopaque = null;
+        var wrapped_vt: hal.VTable = undefined;
+
+        fn interceptHandler(cmd: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) ext.Error!void {
+            inner_fn = fn_ptr;
+            inner_ctx = ctx;
+            return FakeGpuBackend.cmdAddCompletedHandler(cmd, trampoline, null);
+        }
+
+        fn trampoline(_: ?*anyopaque, _: c_int) callconv(.c) void {
+            // Simulate MTLCommandBufferStatusError (= 5) delivered through the handler path.
+            if (inner_fn) |f| {
+                f(inner_ctx, 5);
+            }
+        }
+    };
+
+    var fake: FakeGpuBackend = .{ .auto_complete = true, .use_handler_vtable = true };
+    defer fake.deinit();
+
+    WrapErrVTable.inner_fn = null;
+    WrapErrVTable.inner_ctx = null;
+    WrapErrVTable.wrapped_vt = FakeGpuBackend.VTABLE_WITH_HANDLER;
+    WrapErrVTable.wrapped_vt.cmdAddCompletedHandler = WrapErrVTable.interceptHandler;
+
+    const wrapped_stream: ext.Stream = .{ .raw = @ptrCast(&fake), .vt = &WrapErrVTable.wrapped_vt };
+    const wrapped_event: ext.Event = .{ .raw = @ptrCast(&fake), .vt = &WrapErrVTable.wrapped_vt, .owned = false };
+
+    var st: sa.EpochStream = undefined;
+    try sa.initInPlace(&st, wrapped_stream, wrapped_event);
+    defer sa.deinit(&st);
+
+    const ep1 = try sa.openEager(&st);
+    try std.testing.expectEqual(@as(u64, 1), ep1);
+    try sa.flushAsync(&st);
+
+    try std.testing.expectEqual(@as(u64, 1), sa.handledThrough(&st));
+    try std.testing.expect(sa.isTerminal(&st, 1));
+    try std.testing.expect(sa.isFailed(&st, 1));
+    try std.testing.expect(!sa.isSucceeded(&st, 1));
+    try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 1));
+    try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.sync(&st));
+}

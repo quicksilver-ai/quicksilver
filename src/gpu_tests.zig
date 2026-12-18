@@ -6470,3 +6470,62 @@ test "gpu: #392 slice A S09 NativeGraph capture on top of NativeDirectSession re
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got, out));
     try std.testing.expectEqual(@as(f32, 4.0), got);
 }
+
+test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler path" {
+    const mc = qs.backend.metal.c;
+    // Verify qs_metal_map_cmdbuf_status mapping used by qs_cmdbuf_add_completed_handler:
+    // MTLCommandBufferStatusCompleted (4) -> 0; Error (5) -> 5; NotEnqueued (0) -> -1.
+    try std.testing.expectEqual(@as(c_int, 0), mc.qs_metal_map_cmdbuf_status(4));
+    try std.testing.expectEqual(@as(c_int, 5), mc.qs_metal_map_cmdbuf_status(5));
+    try std.testing.expectEqual(@as(c_int, -1), mc.qs_metal_map_cmdbuf_status(0));
+
+    // Drive ActiveStream's real Metal handler path through a wrapping hal.VTable over
+    // `&qs.backend.metal.vtable` that maps a simulated MTLCommandBufferStatusError (5).
+    const sa = qs.mlx.slice_a_test;
+    const hal = qs.backend;
+    const MetalWrap = struct {
+        var real_fn: ?hal.CmdCompletedFn = null;
+        var real_ctx: ?*anyopaque = null;
+        var vt: hal.VTable = undefined;
+
+        fn wrapAddHandler(cmd: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) qs.ext.Error!void {
+            real_fn = fn_ptr;
+            real_ctx = ctx;
+            const real_hook = hal.metal.vtable.cmdAddCompletedHandler.?;
+            return real_hook(cmd, onRealMetalDone, null);
+        }
+
+        fn onRealMetalDone(_: ?*anyopaque, _: c_int) callconv(.c) void {
+            if (real_fn) |f| {
+                f(real_ctx, mc.qs_metal_map_cmdbuf_status(5));
+            }
+        }
+    };
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    MetalWrap.real_fn = null;
+    MetalWrap.real_ctx = null;
+    MetalWrap.vt = hal.metal.vtable;
+    MetalWrap.vt.cmdAddCompletedHandler = MetalWrap.wrapAddHandler;
+
+    var raw_ev = try ctx.dev.createEvent();
+    defer raw_ev.deinit();
+    const wrapped_stream: qs.ext.Stream = .{ .raw = ctx.queue.raw, .vt = &MetalWrap.vt };
+    const wrapped_event: qs.ext.Event = .{ .raw = raw_ev.raw, .vt = &MetalWrap.vt, .owned = false };
+
+    var st: sa.EpochStream = undefined;
+    try sa.initInPlace(&st, wrapped_stream, wrapped_event);
+    defer sa.deinit(&st);
+
+    const ep = try sa.openEager(&st);
+    try std.testing.expectEqual(@as(u64, 1), ep);
+    try sa.flushAsync(&st);
+
+    try std.testing.expectError(qs.ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, ep));
+    try std.testing.expect(sa.isTerminal(&st, ep));
+    try std.testing.expect(sa.isFailed(&st, ep));
+    try std.testing.expect(!sa.isSucceeded(&st, ep));
+    try std.testing.expectEqual(ep, sa.handledThrough(&st));
+}

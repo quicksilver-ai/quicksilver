@@ -187,6 +187,7 @@ QS_HIDDEN void qs_encoder_end(void* enc);
 
 typedef void (*QsCmdBufCompletedFn)(void* ctx, int status);
 
+QS_HIDDEN int qs_metal_map_cmdbuf_status(int mtl_status);
 QS_HIDDEN int qs_cmdbuf_add_completed_handler(void* cb, QsCmdBufCompletedFn fn, void* ctx);
 QS_HIDDEN int qs_cmdbuf_commit(void* cb);
 QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s);
