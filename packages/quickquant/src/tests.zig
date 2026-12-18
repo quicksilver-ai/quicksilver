@@ -403,3 +403,57 @@ test "quickquant.converter: FP8 and F64 Safetensors tensors are rejected, never 
     try std.testing.expectError(error.UnsupportedDType, qq.converter.convertSafetensorsBytes(a, &sf, null, null));
     try std.testing.expectError(error.UnsupportedDType, qq.converter.buildRecipePlan(a, &sf, qq.builtinRecipe("hint4l-rp").?));
 }
+
+fn convertSingleTensorToGguf(
+    a: std.mem.Allocator,
+    name: []const u8,
+    dtype: []const u8,
+    shape: []const usize,
+    data: []const u8,
+) !void {
+    var sw = qq.SafetensorsWriter.init(a);
+    defer sw.deinit();
+    try sw.addTensor(name, dtype, shape, data);
+    const bytes = try sw.toBytes(a);
+    defer a.free(bytes);
+    const page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), bytes.len);
+    defer a.free(page);
+    @memcpy(page, bytes);
+    var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
+    defer sf.deinit(null);
+    const conv = try qq.converter.convertSafetensorsToGgufBytes(a, &sf, .gguf_q4_k, "demo");
+    defer a.free(conv.bytes);
+}
+
+test "quickquant.converter: GGUF conversion fails closed on 0-D, >4-D, and non-float tensors" {
+    const a = std.testing.allocator;
+
+    // Valid float control: a 2-D BF16 tensor with an unaligned column count is copied intact.
+    try convertSingleTensorToGguf(a, "ok.weight", "BF16", &.{ 2, 2 }, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
+
+    // A 0-D scalar tensor was silently dropped before; it must fail closed.
+    try std.testing.expectError(
+        error.InvalidShape,
+        convertSingleTensorToGguf(a, "scalar", "BF16", &.{}, &[_]u8{ 0x00, 0x3f }),
+    );
+
+    // A 5-D tensor exceeds GGUF's 4-dimension limit and must fail closed.
+    try std.testing.expectError(
+        error.InvalidShape,
+        convertSingleTensorToGguf(a, "rank5", "BF16", &.{ 1, 1, 1, 1, 4 }, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }),
+    );
+
+    // Non-float tensors have no GGUF representation here and must fail closed.
+    try std.testing.expectError(
+        error.UnsupportedDType,
+        convertSingleTensorToGguf(a, "idx", "I32", &.{2}, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }),
+    );
+    try std.testing.expectError(
+        error.UnsupportedDType,
+        convertSingleTensorToGguf(a, "flags", "U8", &.{4}, &[_]u8{ 0, 0, 0, 0 }),
+    );
+    try std.testing.expectError(
+        error.UnsupportedDType,
+        convertSingleTensorToGguf(a, "cond", "BOOL", &.{4}, &[_]u8{ 0, 0, 0, 0 }),
+    );
+}
