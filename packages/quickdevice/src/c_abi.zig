@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const cabi_error = @import("cabi_error");
+const fsopen = @import("fsopen");
 const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const probe = @import("probe.zig");
@@ -183,10 +184,10 @@ fn implLoadFile(path_z: ?[*:0]const u8) AbiError!*QsDeviceHandle {
         return error.InvalidArg;
     }
     const alloc = std.heap.c_allocator;
-    const bytes = probe.readFileAllocPosix(alloc, path, 2 * 1024 * 1024) catch |err| {
+    const bytes = fsopen.readAlloc(alloc, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 }) catch |err| {
         Err.setFmt("qs_device_load_file: read failed ({s})", .{@errorName(err)});
         return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
+            fsopen.Error.OutOfMemory => error.OutOfMemory,
             else => error.IoErr,
         };
     };

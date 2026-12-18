@@ -94,6 +94,12 @@ pub const Dir = struct {
 pub const MappedFile = struct {
     data: []align(std.heap.page_size_min) const u8,
 
+    pub fn adviseWillNeed(self: *const MappedFile) void {
+        if (self.data.len > 0) {
+            std.posix.madvise(@constCast(self.data.ptr), self.data.len, std.posix.MADV.WILLNEED) catch {};
+        }
+    }
+
     pub fn close(self: *MappedFile) void {
         if (self.data.len > 0) {
             std.posix.munmap(self.data);

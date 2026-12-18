@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 
@@ -683,6 +684,10 @@ pub fn registerVTable(vt: *const VTable) void {
 /// Dynamically load a backend extension shared library (`.dylib` / `.so`) exporting
 /// `qs_backend_plugin_init` and register its `QsBackendVTable` into the active registry.
 pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
+    fsopen.checkLoadable(std.heap.c_allocator, path_z, .{
+        .source = .typed,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch return Error.PluginLoadFailed;
     const handle = std.c.dlopen(path_z.ptr, if (comptime builtin.os.tag == .linux) .{ .LAZY = true } else .{ .LAZY = true, .LOCAL = true }) orelse {
         return Error.PluginLoadFailed;
     };
@@ -753,10 +758,10 @@ fn discoverLocked() usize {
         const span = std.mem.span(env_p);
         var it = std.mem.splitScalar(u8, span, ':');
         while (it.next()) |dir| {
-            if (dir.len > 0) loaded += scanBackendDir(dir);
+            if (dir.len > 0) loaded += scanBackendDir(dir, false);
         }
     }
-    loaded += scanBackendDir(".quickpack/backends");
+    loaded += scanBackendDir(".quickpack/backends", true);
     g_discovered = true;
     return loaded;
 }
@@ -813,27 +818,31 @@ fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-fn scanBackendDir(dir_path: []const u8) usize {
+fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const allocator = std.heap.c_allocator;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (dir_path.len >= path_buf.len) return 0;
-    @memcpy(path_buf[0..dir_path.len], dir_path);
-    path_buf[dir_path.len] = 0;
-    const dir = std.c.opendir(@ptrCast(&path_buf)) orelse return 0;
-    defer _ = std.c.closedir(dir);
 
-    const allocator = std.heap.c_allocator;
+    var dir = (if (is_store)
+        fsopen.openDir(allocator, fsopen.CWD, dir_path, .{ .source = .project, .max_bytes = 0 })
+    else
+        fsopen.openDir(allocator, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 })) catch return 0;
+    defer dir.close();
+
+    var it = fsopen.iterate(allocator, dir.fd) catch return 0;
+    defer it.deinit();
+
     var names: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (names.items) |n| allocator.free(n);
         names.deinit(allocator);
     }
 
-    while (std.c.readdir(dir)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (!isBackendLibFilename(name, suffix)) continue;
-        if (dir_path.len + 1 + name.len >= path_buf.len) continue;
-        const dup = allocator.dupe(u8, name) catch {
+    while (it.next() catch null) |ent| {
+        if (!isBackendLibFilename(ent.name, suffix)) continue;
+        if (dir_path.len + 1 + ent.name.len >= path_buf.len) continue;
+        const dup = allocator.dupe(u8, ent.name) catch {
             std.log.warn("backend discovery out of memory while scanning '{s}'", .{dir_path});
             break;
         };
@@ -854,6 +863,14 @@ fn scanBackendDir(dir_path: []const u8) usize {
         @memcpy(path_buf[dir_path.len + 1 .. dir_path.len + 1 + name.len], name);
         path_buf[dir_path.len + 1 + name.len] = 0;
         const full_z: [:0]const u8 = path_buf[0 .. dir_path.len + 1 + name.len :0];
+        const check_res = if (is_store)
+            fsopen.checkLoadableInDir(allocator, dir.fd, name, .{ .source = .walk, .max_bytes = std.math.maxInt(usize) })
+        else
+            fsopen.checkLoadableInDir(allocator, dir.fd, name, .{ .source = .entry, .max_bytes = std.math.maxInt(usize) });
+        if (check_res) |_| {} else |_| {
+            recordLoadFailure(expected_kind, full_z, Error.PluginLoadFailed);
+            continue;
+        }
         if (loadBackendPlugin(full_z)) |loaded_kind| {
             _ = loaded_kind;
             count += 1;
@@ -910,7 +927,7 @@ pub fn clearDiscoveryFailuresForTest() void {
 /// Scans a single backend directory and records any load failures; test seam for
 /// exercising discovery against a temporary directory.
 pub fn scanBackendDirForTest(dir_path: []const u8) usize {
-    return scanBackendDir(dir_path);
+    return scanBackendDir(dir_path, false);
 }
 
 /// Returns a dynamically registered backend VTable for `kind`, if one has been loaded.

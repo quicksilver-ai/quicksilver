@@ -11,6 +11,7 @@
 //!                       [--vram-gb <n>] [--gpu-cores <n>] [--no-metal]
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qd = @import("quickdevice");
 
 const VERSION = "0.1.0";
@@ -57,9 +58,10 @@ fn emitProfile(allocator: std.mem.Allocator, io: std.Io, p: *const qd.DeviceProf
 }
 
 fn loadProfileFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !qd.DeviceProfile {
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024)) catch {
-        std.debug.print("quickdevice: failed to read '{s}'\n", .{path});
-        return error.IoFailed;
+    _ = io;
+    const raw = fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 }) catch |err| {
+        std.debug.print("quickdevice: failed to read '{s}': {s}\n", .{ path, @errorName(err) });
+        return err;
     };
     defer allocator.free(raw);
     return qd.parseProfileYaml(allocator, raw) catch |err| {
@@ -93,7 +95,9 @@ fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 }
 
 fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    _ = io;
     var out_path: []const u8 = "quickdevice.yaml";
+    var out_explicit = false;
     var force = false;
     var query_metal = true;
 
@@ -103,6 +107,7 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
             i += 1;
             out_path = args[i];
+            out_explicit = true;
         } else if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "-f")) {
             force = true;
         } else if (std.mem.eql(u8, arg, "--no-metal")) {
@@ -113,12 +118,21 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         }
     }
 
-    const cwd = std.Io.Dir.cwd();
     if (!force) {
-        if (cwd.statFile(io, out_path, .{})) |_| {
+        const exists_res = if (out_explicit)
+            fsopen.statFollow(allocator, fsopen.CWD, out_path)
+        else
+            fsopen.statNoFollow(allocator, fsopen.CWD, out_path);
+        if (exists_res) |_| {
             std.debug.print("quickdevice init: '{s}' already exists (pass --force to overwrite)\n", .{out_path});
             std.process.exit(1);
-        } else |_| {}
+        } else |err| switch (err) {
+            fsopen.Error.NotFound => {},
+            else => {
+                std.debug.print("quickdevice init: cannot inspect '{s}': {s}\n", .{ out_path, @errorName(err) });
+                std.process.exit(1);
+            },
+        }
     }
 
     var prof = try qd.probeHost(allocator, .{
@@ -130,12 +144,11 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     const rendered = try qd.serializeYaml(allocator, &prof);
     defer allocator.free(rendered);
 
-    if (parentDir(out_path)) |parent| {
-        if (parent.len > 0 and !std.mem.eql(u8, parent, "/")) {
-            cwd.createDirPath(io, parent) catch {};
-        }
+    if (out_explicit) {
+        try fsopen.replaceFile(allocator, fsopen.CWD, out_path, rendered, .{ .source = .typed, .max_bytes = 0 });
+    } else {
+        try fsopen.replaceFile(allocator, fsopen.CWD, out_path, rendered, .{ .source = .project, .max_bytes = 0 });
     }
-    try cwd.writeFile(io, .{ .sub_path = out_path, .data = rendered });
     std.debug.print("quickdevice: wrote '{s}' ({s}, {s})\n", .{ out_path, prof.device_id, prof.chip });
 }
 
@@ -249,8 +262,8 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         allocator.free(entry_names);
     }
     for (paths.items, 0..) |rpath, idx| {
-        const recipe_text = std.Io.Dir.cwd().readFileAlloc(io, rpath, allocator, .limited(2 * 1024 * 1024)) catch {
-            std.debug.print("quickdevice check: failed to read recipe '{s}'\n", .{rpath});
+        const recipe_text = fsopen.readAlloc(allocator, fsopen.CWD, rpath, .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 }) catch |err| {
+            std.debug.print("quickdevice check: failed to read recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
             std.process.exit(1);
         };
         defer allocator.free(recipe_text);
@@ -382,7 +395,9 @@ fn emitDecision(allocator: std.mem.Allocator, io: std.Io, prof: *const qd.Device
 }
 
 fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    _ = io;
     var file_path: []const u8 = "quickdevice.yaml";
+    var file_explicit = false;
     var query_metal = true;
 
     var tags: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -407,6 +422,7 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         if (std.mem.eql(u8, arg, "--file") and i + 1 < args.len) {
             i += 1;
             file_path = args[i];
+            file_explicit = true;
         } else if (std.mem.eql(u8, arg, "--tag") and i + 1 < args.len) {
             i += 1;
             try tags.append(allocator, args[i]);
@@ -451,13 +467,20 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         }
     }
 
-    const cwd = std.Io.Dir.cwd();
     var prof = blk_load: {
-        if (cwd.readFileAlloc(io, file_path, allocator, .limited(2 * 1024 * 1024))) |raw| {
+        const read_res = if (file_explicit)
+            fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 })
+        else
+            fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{ .source = .project, .max_bytes = 2 * 1024 * 1024 });
+        if (read_res) |raw| {
             defer allocator.free(raw);
             break :blk_load try qd.parseProfileYaml(allocator, raw);
-        } else |_| {
-            break :blk_load try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = false });
+        } else |err| switch (err) {
+            fsopen.Error.NotFound => break :blk_load try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = false }),
+            else => {
+                std.debug.print("quickdevice declare: cannot read '{s}': {s}\n", .{ file_path, @errorName(err) });
+                return err;
+            },
         }
     };
     defer prof.deinit(allocator);
@@ -484,12 +507,11 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     const rendered = try qd.serializeYaml(allocator, &prof);
     defer allocator.free(rendered);
 
-    if (parentDir(file_path)) |parent| {
-        if (parent.len > 0 and !std.mem.eql(u8, parent, "/")) {
-            cwd.createDirPath(io, parent) catch {};
-        }
+    if (file_explicit) {
+        try fsopen.replaceFile(allocator, fsopen.CWD, file_path, rendered, .{ .source = .typed, .max_bytes = 0 });
+    } else {
+        try fsopen.replaceFile(allocator, fsopen.CWD, file_path, rendered, .{ .source = .project, .max_bytes = 0 });
     }
-    try cwd.writeFile(io, .{ .sub_path = file_path, .data = rendered });
     std.debug.print("quickdevice: updated '{s}' ({s})\n", .{ file_path, prof.device_id });
 }
 
