@@ -12,10 +12,12 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const semver = @import("semver.zig");
 const license = @import("license.zig");
+const toml = @import("toml.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -711,7 +713,7 @@ pub const AdapterOverlay = struct {
 
 // ── Lightweight Ecosystem Metadata Parsers ───────────────────────────────────
 
-const CargoMeta = struct {
+pub const CargoMeta = struct {
     pkg_name: ?[]u8 = null,
     lib_name: ?[]u8 = null,
     version: ?[]u8 = null,
@@ -719,70 +721,55 @@ const CargoMeta = struct {
     has_dylib: bool = false,
     has_staticlib: bool = false,
 
-    fn deinit(self: *CargoMeta, a: Allocator) void {
+    pub fn deinit(self: *CargoMeta, a: Allocator) void {
         if (self.pkg_name) |s| a.free(s);
         if (self.lib_name) |s| a.free(s);
         if (self.version) |s| a.free(s);
     }
 };
 
-fn extractQuotedValue(raw: []const u8) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r");
-    if (trimmed.len < 2) return null;
-    if (trimmed[0] == '"') {
-        const end = std.mem.indexOfScalarPos(u8, trimmed, 1, '"') orelse return null;
-        return trimmed[1..end];
-    }
-    if (trimmed[0] == '\'') {
-        const end = std.mem.indexOfScalarPos(u8, trimmed, 1, '\'') orelse return null;
-        return trimmed[1..end];
-    }
-    return null;
-}
+pub fn parseCargoToml(a: Allocator, text: []const u8) (Allocator.Error || error{InvalidAdapter})!CargoMeta {
+    var doc = toml.parse(a, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAdapter,
+    };
+    defer doc.deinit();
 
-fn parseCargoToml(a: Allocator, text: []const u8) Allocator.Error!CargoMeta {
     var meta: CargoMeta = .{};
     errdefer meta.deinit(a);
 
-    const Section = enum { other, package, lib };
-    var sec: Section = .other;
-
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        if (line[0] == '[') {
-            if (std.mem.startsWith(u8, line, "[package]")) {
-                sec = .package;
-            } else if (std.mem.startsWith(u8, line, "[lib]")) {
-                sec = .lib;
-            } else {
-                sec = .other;
-            }
-            continue;
+    if (doc.stringField("package", "name")) |pn| {
+        meta.pkg_name = try a.dupe(u8, pn);
+    }
+    if (doc.field("package", "version")) |vf| {
+        switch (vf.*) {
+            .string => |v| meta.version = try a.dupe(u8, v),
+            .table => |*vt| {
+                if (vt.entries.count() == 1 and vt.getBool("workspace") == true) {
+                    if (doc.stringField("workspace.package", "version")) |wv| {
+                        meta.version = try a.dupe(u8, wv);
+                    }
+                }
+            },
+            else => {},
         }
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        const key = std.mem.trim(u8, line[0..eq], " \t");
-        const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
-
-        switch (sec) {
-            .package => {
-                if (std.mem.eql(u8, key, "name") and meta.pkg_name == null) {
-                    if (extractQuotedValue(val)) |q| meta.pkg_name = try a.dupe(u8, q);
-                } else if (std.mem.eql(u8, key, "version") and meta.version == null) {
-                    if (extractQuotedValue(val)) |q| meta.version = try a.dupe(u8, q);
+    }
+    if (doc.stringField("lib", "name")) |ln| {
+        meta.lib_name = try a.dupe(u8, ln);
+    }
+    if (doc.field("lib", "crate-type") orelse doc.field("lib", "crate_type")) |ct| {
+        switch (ct.*) {
+            .array => |*arr| {
+                for (arr.items.items) |*item| {
+                    if (item.* == .string) {
+                        const s = item.string;
+                        if (std.mem.eql(u8, s, "cdylib")) meta.has_cdylib = true;
+                        if (std.mem.eql(u8, s, "dylib")) meta.has_dylib = true;
+                        if (std.mem.eql(u8, s, "staticlib")) meta.has_staticlib = true;
+                    }
                 }
             },
-            .lib => {
-                if (std.mem.eql(u8, key, "name") and meta.lib_name == null) {
-                    if (extractQuotedValue(val)) |q| meta.lib_name = try a.dupe(u8, q);
-                } else if (std.mem.eql(u8, key, "crate-type") or std.mem.eql(u8, key, "crate_type")) {
-                    if (std.mem.indexOf(u8, val, "cdylib") != null) meta.has_cdylib = true;
-                    if (std.mem.indexOf(u8, val, "\"dylib\"") != null or std.mem.indexOf(u8, val, "'dylib'") != null) meta.has_dylib = true;
-                    if (std.mem.indexOf(u8, val, "staticlib") != null) meta.has_staticlib = true;
-                }
-            },
-            .other => {},
+            else => return error.InvalidAdapter,
         }
     }
     return meta;
@@ -834,44 +821,62 @@ fn parseCmakeProject(a: Allocator, text: []const u8) Allocator.Error!CmakeMeta {
     return meta;
 }
 
-const ZigZonMeta = struct {
+pub const ZigZonMeta = struct {
     name: ?[]u8 = null,
     version: ?[]u8 = null,
 
-    fn deinit(self: *ZigZonMeta, a: Allocator) void {
+    pub fn deinit(self: *ZigZonMeta, a: Allocator) void {
         if (self.name) |s| a.free(s);
         if (self.version) |s| a.free(s);
     }
 };
 
-fn parseZigZon(a: Allocator, text: []const u8) Allocator.Error!ZigZonMeta {
+/// Parses top-level `.name` (enum literal or string literal) and `.version` from `build.zig.zon`
+/// using Zig's standard `std.zig.Ast` / `std.zig.ZonGen` ZON parser (no hand line scanning).
+pub fn parseZigZon(a: Allocator, text: []const u8) (Allocator.Error || error{InvalidAdapter})!ZigZonMeta {
+    if (std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidAdapter;
+    const text_z = try a.dupeSentinel(u8, text, 0);
+    defer a.free(text_z);
+
+    var ast = try std.zig.Ast.parse(a, text_z, .{ .mode = .zon });
+    defer ast.deinit(a);
+    var zoir = try std.zig.ZonGen.generate(a, ast, .{ .parse_str_lits = true });
+    defer zoir.deinit(a);
+    if (zoir.hasCompileErrors()) return error.InvalidAdapter;
+
     var meta: ZigZonMeta = .{};
     errdefer meta.deinit(a);
 
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
-        if (std.mem.startsWith(u8, line, ".name") and meta.name == null) {
-            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-            const rhs = std.mem.trim(u8, line[eq + 1 ..], " \t,");
-            if (extractQuotedValue(rhs)) |q| {
-                if (manifest.isSafeName(q)) meta.name = try a.dupe(u8, q);
-            } else if (rhs.len > 1 and rhs[0] == '.') {
-                const ident = std.mem.trim(u8, rhs[1..], " \t,");
-                if (manifest.isSafeName(ident)) meta.name = try a.dupe(u8, ident);
+    switch (std.zig.Zoir.Node.Index.root.get(&zoir)) {
+        .empty_literal => return meta,
+        .struct_literal => |sl| {
+            for (sl.names, 0..) |name_nt, idx| {
+                const fname = name_nt.get(&zoir);
+                const val_node = sl.vals.at(@intCast(idx)).get(&zoir);
+                if (std.mem.eql(u8, fname, "name") and meta.name == null) {
+                    const raw_name: ?[]const u8 = switch (val_node) {
+                        .enum_literal => |el| el.get(&zoir),
+                        .string_literal => |s| s,
+                        else => null,
+                    };
+                    if (raw_name) |rn| {
+                        if (manifest.isSafeName(rn)) meta.name = try a.dupe(u8, rn);
+                    }
+                } else if (std.mem.eql(u8, fname, "version") and meta.version == null) {
+                    switch (val_node) {
+                        .string_literal => |s| {
+                            if (semver.Version.parse(s)) |pv| {
+                                meta.version = try pv.formatAlloc(a);
+                            } else |_| {}
+                        },
+                        else => {},
+                    }
+                }
             }
-        } else if (std.mem.startsWith(u8, line, ".version") and meta.version == null) {
-            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-            const rhs = std.mem.trim(u8, line[eq + 1 ..], " \t,");
-            if (extractQuotedValue(rhs)) |q| {
-                if (semver.Version.parse(q)) |pv| {
-                    meta.version = try pv.formatAlloc(a);
-                } else |_| {}
-            }
-        }
+            return meta;
+        },
+        else => return error.InvalidAdapter,
     }
-    return meta;
 }
 
 fn toSnakeLibNameAlloc(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
@@ -965,12 +970,16 @@ pub fn detectAndSynthesize(
         detected_kind = .cargo;
         const cargo_path = try std.fmt.allocPrint(allocator, "{s}/Cargo.toml", .{clean_dir});
         defer allocator.free(cargo_path);
-        var cmeta: CargoMeta = .{};
+        const cargo_txt = fsopen.readAlloc(allocator, fsopen.CWD, cargo_path, .{
+            .source = .typed,
+            .max_bytes = manifest.manifest_max_bytes,
+        }) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidAdapter,
+        };
+        defer allocator.free(cargo_txt);
+        var cmeta = try parseCargoToml(allocator, cargo_txt);
         defer cmeta.deinit(allocator);
-        if (readRegularFileAlloc(allocator, io, cargo_path)) |cargo_txt| {
-            defer allocator.free(cargo_txt);
-            cmeta = try parseCargoToml(allocator, cargo_txt);
-        }
         const raw_crate = cmeta.lib_name orelse cmeta.pkg_name orelse fallback_base;
         const crate_snake = try toSnakeLibNameAlloc(allocator, raw_crate);
         defer allocator.free(crate_snake);
@@ -1015,9 +1024,16 @@ pub fn detectAndSynthesize(
         defer allocator.free(zon_path);
         var zm: ZigZonMeta = .{};
         defer zm.deinit(allocator);
-        if (readRegularFileAlloc(allocator, io, zon_path)) |zon_txt| {
+        if (fsopen.readAlloc(allocator, fsopen.CWD, zon_path, .{
+            .source = .typed,
+            .max_bytes = manifest.manifest_max_bytes,
+        })) |zon_txt| {
             defer allocator.free(zon_txt);
             zm = try parseZigZon(allocator, zon_txt);
+        } else |err| switch (err) {
+            fsopen.Error.NotFound => {},
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidAdapter,
         }
         const raw_name = zm.name orelse fallback_base;
         const snake = try toSnakeLibNameAlloc(allocator, raw_name);
