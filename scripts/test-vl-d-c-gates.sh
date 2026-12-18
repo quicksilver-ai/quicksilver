@@ -980,7 +980,7 @@ check_malformed_depfile() {
 }
 check_malformed_depfile "no-colon" "out.air $TMP/src/good.metal\n" "malformed compiler depfile"
 check_malformed_depfile "multi-rule" "a.air: $TMP/src/good.metal\nb.air: $TMP/src/good.metal\n" "compiler depfile contains multiple rules"
-check_malformed_depfile "prereq-before-target" ": $TMP/src/good.metal\n" "malformed compiler depfile"
+check_malformed_depfile "empty-target" ": $TMP/src/good.metal\n" "malformed compiler depfile"
 check_malformed_depfile "missing-prereq" "out.air: $TMP/src/good.metal $TMP/no-such-hdr.h\n" "missing or unrepresentable prerequisite"
 
 out_nozig="$TMP/c06aj3/out"
@@ -996,22 +996,51 @@ else
        "rc=$rc_nz err=$(cat "$TMP/c06aj3.err" 2>/dev/null)"
 fi
 
-stale_out="$TMP/c06aj4/out"
-stale_dep="$TMP/c06aj4/deps.d"
-rc_st1=0; rc_st2=0
-env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
-  /bin/bash "$PRECOMPILE" "$stale_out" --depfile "$stale_dep" --shader "$TMP/src/good.metal:precise:metal3.2" \
-  >"$TMP/c06aj4-1.out" 2>"$TMP/c06aj4-1.err" || rc_st1=$?
-env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
-  /bin/bash "$PRECOMPILE" "$stale_out" --depfile "$stale_dep" --shader "$TMP/src/broken.metal:precise:metal3.2" \
-  >"$TMP/c06aj4-2.out" 2>"$TMP/c06aj4-2.err" || rc_st2=$?
-if [ "$rc_st1" -eq 0 ] && [ "$rc_st2" -ne 0 ] \
-   && [ ! -e "$stale_out/precompiled_metallibs.zig" ] && [ ! -e "$stale_dep" ]; then
-  pass "C06aj4 failed run after good run removes stale zig table and depfile"
-else
-  fail "C06aj4 failed run after good run removes stale zig table and depfile" \
-       "rc=$rc_st1/$rc_st2 zig=$(test -e "$stale_out/precompiled_metallibs.zig" && echo exists || echo gone) dep=$(test -e "$stale_dep" && echo exists || echo gone)"
-fi
+check_stale_outputs_removed() {
+  local label="$1"
+  shift
+  local s_out="$TMP/c06aj4-${label}/out"
+  local s_dep="$TMP/c06aj4-${label}/deps.d"
+  local rc1=0 rc2=0
+  env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+    /bin/bash "$PRECOMPILE" "$s_out" --depfile "$s_dep" --shader "$TMP/src/good.metal:precise:metal3.2" \
+    >"$TMP/c06aj4-${label}-1.out" 2>"$TMP/c06aj4-${label}-1.err" || rc1=$?
+  local had_all=0
+  if [ "$rc1" -eq 0 ] && [ -f "$s_out/precompiled_metallibs.zig" ] \
+     && [ -f "$s_out/precompiled_metallibs.receipt.json" ] && [ -f "$s_dep" ]; then
+    had_all=1
+  fi
+  "$@" "$s_out" "$s_dep" >"$TMP/c06aj4-${label}-2.out" 2>"$TMP/c06aj4-${label}-2.err" || rc2=$?
+  if [ "$had_all" -eq 1 ] && [ "$rc2" -ne 0 ] \
+     && [ ! -e "$s_out/precompiled_metallibs.receipt.json" ] \
+     && [ ! -e "$s_out/precompiled_metallibs.zig" ] \
+     && [ ! -e "$s_dep" ]; then
+    pass "C06aj4-${label} failed run after good run leaves no receipt, zig table, or depfile"
+  else
+    fail "C06aj4-${label} failed run after good run leaves no receipt, zig table, or depfile" \
+         "had_all=$had_all rc=$rc1/$rc2 receipt=$(test -e "$s_out/precompiled_metallibs.receipt.json" && echo exists || echo gone) zig=$(test -e "$s_out/precompiled_metallibs.zig" && echo exists || echo gone) dep=$(test -e "$s_dep" && echo exists || echo gone)"
+  fi
+}
+run_fail_compile() {
+  env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+    /bin/bash "$PRECOMPILE" "$1" --depfile "$2" --shader "$TMP/src/broken.metal:precise:metal3.2"
+}
+run_fail_no_zig() {
+  env -u ZIG -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+    /bin/bash "$PRECOMPILE" "$1" --depfile "$2" --shader "$TMP/src/good.metal:precise:metal3.2"
+}
+run_fail_bad_shader() {
+  env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+    /bin/bash "$PRECOMPILE" "$1" --depfile "$2" --shader "not-a-valid-spec"
+}
+run_fail_ci_absent() {
+  env -u CI QS_REQUIRE_METAL_AOT=1 PATH="$min_bin" \
+    /bin/bash "$PRECOMPILE" "$1" --depfile "$2" --shader "$TMP/src/good.metal:precise:metal3.2"
+}
+check_stale_outputs_removed "compile" run_fail_compile
+check_stale_outputs_removed "pre-compile-unset-zig" run_fail_no_zig
+check_stale_outputs_removed "pre-compile-bad-shader" run_fail_bad_shader
+check_stale_outputs_removed "ci-missing-toolchain" run_fail_ci_absent
 
 c18_tools="$TMP/c18-tools"
 mkdir -p "$c18_tools"

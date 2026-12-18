@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
-    echo "usage: $0 <out_dir> [--depfile <path>] --shader <metal_file>:<mode>[,<mode>]:<std> [...]" >&2
+    echo "usage: ZIG=<zig_exe> $0 <out_dir> [--depfile <path>] --shader <metal_file>:<mode>[,<mode>]:<std> [...]" >&2
     exit 1
 fi
 
@@ -29,7 +29,17 @@ READ_DEPFILE_SRC="${SCRIPT_DIR}/read_depfile.zig"
 SUCCEEDED=0
 TMP_DIR=""
 RUN_TEMPS=()
-cleanup_temps() {
+DEP_TMP=""
+ZIG_TMP=""
+RECEIPT_TMP=""
+
+clear_outputs() {
+    if [ -n "${OUT_RECEIPT:-}" ]; then rm -f -- "$OUT_RECEIPT"; fi
+    if [ -n "${OUT_ZIG:-}" ]; then rm -f -- "$OUT_ZIG"; fi
+    if [ -n "${DEPFILE:-}" ]; then rm -f -- "$DEPFILE"; fi
+}
+
+cleanup_outputs() {
     local t
     if [ "${#RUN_TEMPS[@]}" -gt 0 ]; then
         for t in "${RUN_TEMPS[@]}"; do
@@ -40,14 +50,25 @@ cleanup_temps() {
         rm -rf -- "$TMP_DIR"
     fi
     if [ "${SUCCEEDED:-0}" -ne 1 ]; then
-        [ -n "${OUT_ZIG:-}" ] && rm -f -- "$OUT_ZIG"
-        [ -n "${DEPFILE:-}" ] && rm -f -- "$DEPFILE"
+        clear_outputs
     fi
 }
-trap cleanup_temps EXIT
-trap 'cleanup_temps; exit 143' TERM
-trap 'cleanup_temps; exit 130' INT
-trap 'cleanup_temps; exit 129' HUP
+
+commit_outputs() {
+    if [ -n "$DEPFILE" ]; then
+        mv -f -- "$DEP_TMP" "$DEPFILE"
+    fi
+    mv -f -- "$ZIG_TMP" "$OUT_ZIG"
+    mv -f -- "$RECEIPT_TMP" "$OUT_RECEIPT"
+    SUCCEEDED=1
+}
+
+trap cleanup_outputs EXIT
+trap 'cleanup_outputs; exit 143' TERM
+trap 'cleanup_outputs; exit 130' INT
+trap 'cleanup_outputs; exit 129' HUP
+
+clear_outputs
 
 if [ -z "${ZIG:-}" ] || [ ! -x "$ZIG" ]; then
     echo "[quicksilver] ERROR: ZIG environment variable must point to an executable zig compiler (no PATH lookup)" >&2
@@ -68,11 +89,10 @@ is_ci_or_required() {
     [ -n "${CI:-}" ] || [ "${QS_REQUIRE_METAL_AOT:-}" = "1" ]
 }
 
-write_stub() {
-    local zig_tmp
+stage_stub() {
     make_atomic_temp "$OUT_ZIG"
-    zig_tmp="$LAST_TEMP"
-    cat > "$zig_tmp" <<'EOF'
+    ZIG_TMP="$LAST_TEMP"
+    cat > "$ZIG_TMP" <<'EOF'
 //! Auto-generated AOT precompiled Metal library table (stub: Metal toolchain unavailable or disabled).
 pub const Entry = struct {
     name: []const u8,
@@ -84,7 +104,6 @@ pub const Entry = struct {
 
 pub const entries: []const Entry = &.{};
 EOF
-    mv -f -- "$zig_tmp" "$OUT_ZIG"
 }
 
 json_escape() {
@@ -298,10 +317,11 @@ depfile_escape_prereq() {
     '
 }
 
-# Write a Zig DepTokenizer-exact depfile: <OUT_ZIG>: <source> <include> ...
-write_depfile() {
+# Stage a Zig DepTokenizer-exact depfile into a temp file beside DEPFILE.
+stage_depfile() {
+    DEP_TMP=""
     [ -n "$DEPFILE" ] || return 0
-    local src p k esc target_esc item_esc dep_tmp
+    local src p k esc target_esc item_esc
     if ! target_esc="$(depfile_escape_target "$OUT_ZIG")"; then
         exit 1
     fi
@@ -348,13 +368,12 @@ EOF
         k=$((k + 1))
     done
     make_atomic_temp "$DEPFILE"
-    dep_tmp="$LAST_TEMP"
-    printf '%s:%s\n' "$target_esc" "$esc" > "$dep_tmp"
-    mv -f -- "$dep_tmp" "$DEPFILE"
+    DEP_TMP="$LAST_TEMP"
+    printf '%s:%s\n' "$target_esc" "$esc" > "$DEP_TMP"
 }
 
-write_receipt() {
-    local i n_compiled=0 n_unverified=0 n_failed=0 sidx inc_path inc_sha inc_first receipt_tmp
+stage_receipt() {
+    local i n_compiled=0 n_unverified=0 n_failed=0 sidx inc_path inc_sha inc_first
     i=0
     while [ "$i" -lt "${#JOB_SHADER[@]}" ]; do
         case "${JOB_STATE[$i]}" in
@@ -365,7 +384,7 @@ write_receipt() {
         i=$((i + 1))
     done
     make_atomic_temp "$OUT_RECEIPT"
-    receipt_tmp="$LAST_TEMP"
+    RECEIPT_TMP="$LAST_TEMP"
     {
         printf '{\n'
         printf '  "schema": "quicksilver/metallib-receipt/v3",\n'
@@ -413,8 +432,7 @@ EOF
         done
         printf '  ]\n'
         printf '}\n'
-    } > "$receipt_tmp"
-    mv -f -- "$receipt_tmp" "$OUT_RECEIPT"
+    } > "$RECEIPT_TMP"
 }
 
 if [ "$#" -eq 0 ]; then
@@ -602,7 +620,6 @@ if [ "$TOOLCHAIN_STATE" = "ok" ]; then
 fi
 
 if [ "$TOOLCHAIN_STATE" = "absent" ]; then
-    write_depfile
     echo "INCOMPLETE: Metal toolchain unavailable — AOT metallib verification unverified (${TOOLCHAIN_REASON})" >&2
     j=0
     while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
@@ -617,13 +634,14 @@ if [ "$TOOLCHAIN_STATE" = "absent" ]; then
         echo "unverified: ${S_DISPLAY[$i]} (Metal toolchain unavailable (${TOOLCHAIN_REASON}))" >&2
         i=$((i + 1))
     done
-    write_receipt
     if is_ci_or_required; then
         echo "[quicksilver] ERROR: AOT metallib verification is required (CI=${CI:-unset}, QS_REQUIRE_METAL_AOT=${QS_REQUIRE_METAL_AOT:-unset}); failing closed." >&2
         exit 1
     fi
-    write_stub
-    SUCCEEDED=1
+    stage_depfile
+    stage_stub
+    stage_receipt
+    commit_outputs
     exit 0
 fi
 
@@ -819,13 +837,12 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
 done
 
 if [ "$NUM_FAILED" -gt 0 ]; then
-    write_receipt
     echo "[quicksilver] ERROR: ${NUM_FAILED} AOT precompile target(s) failed (${FAILED_SHADERS# }); refusing to omit broken shaders" >&2
     exit 1
 fi
 
 make_atomic_temp "$OUT_ZIG"
-zig_tmp="$LAST_TEMP"
+ZIG_TMP="$LAST_TEMP"
 {
     cat <<'EOF'
 //! Auto-generated AOT precompiled Metal library table.
@@ -863,9 +880,8 @@ EOF
         j=$((j + 1))
     done
     echo "};"
-} > "$zig_tmp"
+} > "$ZIG_TMP"
 
-write_depfile
-mv -f -- "$zig_tmp" "$OUT_ZIG"
-write_receipt
-SUCCEEDED=1
+stage_depfile
+stage_receipt
+commit_outputs

@@ -93,10 +93,6 @@ pub fn main(init: std.process.Init) !void {
                 }
             },
             .prereq, .prereq_must_resolve => {
-                if (target_count == 0) {
-                    std.debug.print("[quicksilver] ERROR: compiler depfile has prerequisite before target: {s}\n", .{dep_path});
-                    std.process.exit(1);
-                }
                 const raw_prereq: []const u8 = switch (token) {
                     .prereq => |b| b,
                     .prereq_must_resolve => blk: {
