@@ -84,6 +84,13 @@ void qs_mlx_commit_residency(void);
 // Tune primary GPU stream eager CB dispatch threshold (0 restores startup/env default). Returns previous value.
 uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 
+// Stream-0 exclusive session holder contract:
+// While a thread holds an open `NativeDirectSession` or `NativeGraph` replay on stream 0,
+// other threads' `mlx_*` opens on stream 0 wait until the holder commits or aborts (no timeout).
+// A session holder must not wait on another thread's `mlx_*` call while holding stream 0.
+// Failed/aborted epochs remain sticky per epoch: `mlx_array_eval`, `mlx_synchronize`, and scalar
+// item reads return non-zero, and `mlx_array_data_*` returns NULL for arrays written in that epoch.
+
 // Static bump-pointer scratch Arena (256-byte aligned, zero per-step malloc).
 void* qs_ext_arena_create(size_t capacity_bytes);
 void qs_ext_arena_destroy(void* arena);

@@ -8,6 +8,7 @@ const op_contract = @import("op_contract");
 pub const MAX_DIMS: usize = op_contract.MAX_DIMS;
 pub const MAX_METAL_BUFFERS: u32 = @intCast(qs_metal_c.QS_METAL_MAX_BUFFERS);
 pub const MIN_METAL_BUFFER_LEN: usize = @intCast(qs_metal_c.QS_METAL_MIN_BUFFER_LEN);
+pub const DEFAULT_MAX_THREADGROUP_THREADS: u32 = 1024;
 pub const MAX_INLINE_BYTES: usize = 4096;
 pub const APPLE_PAGE_SIZE: usize = 16384;
 

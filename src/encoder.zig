@@ -219,6 +219,23 @@ pub const CommandBuffer = struct {
         return self.beginComputeImpl(true);
     }
 
+    /// Installs a GPU completion callback on a `.recording` command buffer if supported by the
+    /// backend vtable. Returns `true` if installed, or `false` when the backend has no handler hook
+    /// (caller falls back to learning the outcome from `wait`).
+    pub fn addCompletedHandler(self: CommandBuffer, cb_fn: hal.CmdCompletedFn, ctx: ?*anyopaque) Error!bool {
+        const raw = self.raw orelse return Error.CommandBufferBeginFailed;
+        const p = g_cmd_states.withLocked(self.handle, {}, readPhase) orelse return Error.UnsupportedOperation;
+        switch (p) {
+            .recording => {
+                const hook = self.vt.cmdAddCompletedHandler orelse return false;
+                try hook(raw, cb_fn, ctx);
+                return true;
+            },
+            .encoding => return Error.EncoderBeginFailed,
+            .committed => return Error.CommandBufferCommitFailed,
+        }
+    }
+
     pub fn commitAsync(self: CommandBuffer) Error!void {
         const raw = self.raw orelse return Error.CommandBufferCommitFailed;
         // Transition `.recording -> .committed` and keep `.committed` on backend error so a later
@@ -294,7 +311,7 @@ pub const Encoder = struct {
     raw: ?*anyopaque,
     handle: Handle = Handle.invalid,
     enc_handle: Handle = Handle.invalid,
-    current_max_tg: u32 = 1024,
+    current_max_tg: u32 = types.DEFAULT_MAX_THREADGROUP_THREADS,
     dispatch_count: u32 = 0,
     // Per-encoder caches (always fresh on `beginCompute*`; never carried across encoders).
     last_pso_raw: ?*anyopaque = null,

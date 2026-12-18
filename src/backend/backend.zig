@@ -156,6 +156,10 @@ pub const Timing = struct {
     }
 };
 
+/// Command-buffer completion callback installed via `VTable.cmdAddCompletedHandler`.
+/// `status == 0` indicates successful GPU completion; any non-zero value indicates a GPU fault.
+pub const CmdCompletedFn = *const fn (ctx: ?*anyopaque, status: c_int) callconv(.c) void;
+
 /// Flat C-ABI replay descriptors for single-call backend batch encoding (`VTable.encReplayBatch`).
 pub const ReplayCmd = extern struct {
     pso: *anyopaque,
@@ -247,6 +251,7 @@ pub const VTable = struct {
     encLaunchBlocks: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
     encLaunchThreads: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
     encEnd: *const fn (enc: *anyopaque) void,
+    cmdAddCompletedHandler: ?*const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void = null,
     cmdCommitAsync: *const fn (cmd: *anyopaque) Error!void,
     cmdWait: *const fn (cmd: *anyopaque) Error!Timing,
     cmdCommitAndWait: *const fn (cmd: *anyopaque) Error!Timing,
