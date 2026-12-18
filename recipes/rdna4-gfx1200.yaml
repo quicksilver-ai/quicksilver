@@ -13,7 +13,6 @@ target:
     - wmma_bf16
 
 env:
-  QUICKSILVER_BACKEND: "rdna4"
   ROCM_TARGET_GFX: "gfx1200"
 
 settings:

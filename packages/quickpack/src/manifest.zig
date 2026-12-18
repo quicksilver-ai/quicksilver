@@ -373,8 +373,7 @@ pub fn normalizeEndpointAlloc(allocator: Allocator, raw: []const u8) ![]u8 {
 /// Determines active endpoint from:
 /// 1. `explicit` (CLI `--endpoint`)
 /// 2. `QUICKSILVER_ENDPOINT` environment variable
-/// 3. `QUICKSILVER_BACKEND` environment variable
-/// 4. Host default (`metal` on macOS, `cpu` otherwise).
+/// 3. Host default (`metal` on macOS, `cpu` otherwise).
 pub fn detectActiveEndpointAlloc(
     allocator: Allocator,
     explicit: ?[]const u8,
@@ -387,17 +386,10 @@ pub fn detectActiveEndpointAlloc(
         if (em.get("QUICKSILVER_ENDPOINT")) |ep| {
             if (ep.len > 0) return normalizeEndpointAlloc(allocator, ep);
         }
-        if (em.get("QUICKSILVER_BACKEND")) |bk| {
-            if (bk.len > 0) return normalizeEndpointAlloc(allocator, bk);
-        }
     } else {
         if (std.c.getenv("QUICKSILVER_ENDPOINT")) |ep_c| {
             const ep = std.mem.span(ep_c);
             if (ep.len > 0) return normalizeEndpointAlloc(allocator, ep);
-        }
-        if (std.c.getenv("QUICKSILVER_BACKEND")) |bk_c| {
-            const bk = std.mem.span(bk_c);
-            if (bk.len > 0) return normalizeEndpointAlloc(allocator, bk);
         }
     }
     return allocator.dupe(u8, defaultHostEndpoint());

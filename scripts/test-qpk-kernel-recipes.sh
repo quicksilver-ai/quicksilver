@@ -27,7 +27,12 @@ kernels:
     version: "^2.0.0"
 YAML
 cp quickpack.yaml original
-export QPK_FEATURES=tuned
+cat > device.yaml <<'YAML'
+schema_version: 1
+endpoints: [metal, cpu]
+features: [tuned]
+YAML
+device="$root/device.yaml"
 recipe() {
   local fallback=${4:-}
   local fallback_line=""
@@ -67,48 +72,48 @@ check() {
   "$qpk" verify
 }
 # P12: `qpk recipe apply` is strictly install-from-lock and refuses moving refs (tag/range) without a lock.
-if "$qpk" recipe apply one.yaml --endpoint metal >bad 2>&1; then
+if "$qpk" recipe apply one.yaml --endpoint metal --device "$device" >bad 2>&1; then
   echo "ERROR: recipe apply resolved unpinned tag without qpk lock" >&2
   exit 1
 fi
 grep -q UnpinnedDependency bad
-if "$qpk" lock --recipe one.yaml --endpoint metal --allow-builds >bad 2>&1; then
+if "$qpk" lock --recipe one.yaml --endpoint metal --device "$device" --allow-builds >bad 2>&1; then
   echo "ERROR: qpk lock accepted --allow-builds" >&2
   exit 1
 fi
-"$qpk" lock --recipe one.yaml --endpoint metal
-"$qpk" recipe apply one.yaml --endpoint metal
+"$qpk" lock --recipe one.yaml --endpoint metal --device "$device"
+"$qpk" recipe apply one.yaml --endpoint metal --device "$device"
 check sky 1.0.0
-"$qpk" recipe inspect one.yaml --endpoint metal >plan 2>&1
+"$qpk" recipe inspect one.yaml --endpoint metal --device "$device" >plan 2>&1
 grep -Fq 'fixture/sky' plan
 # Chain sky -> sea applies root to winner regardless of CLI order (rev 3: CLI order ignored).
-"$qpk" lock --recipe one.yaml --recipe two.yaml --endpoint metal
+"$qpk" lock --recipe one.yaml --recipe two.yaml --endpoint metal --device "$device"
 check sea 2.0.0
-"$qpk" lock --recipe two.yaml --recipe one.yaml --endpoint metal
+"$qpk" lock --recipe two.yaml --recipe one.yaml --endpoint metal --device "$device"
 check sea 2.0.0
 # Two off-chain recipes that accept the same device are refused at seal, naming both.
 cp quickpack.lock lock.before
-if "$qpk" install --recipe one.yaml --recipe range.yaml --endpoint metal >seal.log 2>&1; then exit 1; fi
+if "$qpk" install --recipe one.yaml --recipe range.yaml --endpoint metal --device "$device" >seal.log 2>&1; then exit 1; fi
 grep -Fq AmbiguousOffChain seal.log
 grep -Fq sky seal.log
 grep -Fq sea seal.log
 cmp lock.before quickpack.lock
-if "$qpk" recipe apply range.yaml --endpoint metal >bad 2>&1; then
+if "$qpk" recipe apply range.yaml --endpoint metal --device "$device" >bad 2>&1; then
   echo "ERROR: recipe apply resolved unpinned SemVer range without qpk lock" >&2
   exit 1
 fi
-"$qpk" lock --recipe range.yaml --endpoint metal
-"$qpk" recipe apply range.yaml --endpoint metal
+"$qpk" lock --recipe range.yaml --endpoint metal --device "$device"
+"$qpk" recipe apply range.yaml --endpoint metal --device "$device"
 check sea 1.4.0
 cp quickpack.lock lock
 for recipe in ambiguous missing; do
-  if "$qpk" lock --recipe "$recipe.yaml" --endpoint metal >bad 2>&1; then exit 1; fi
-  if "$qpk" recipe apply "$recipe.yaml" --endpoint metal >bad 2>&1; then exit 1; fi
+  if "$qpk" lock --recipe "$recipe.yaml" --endpoint metal --device "$device" >bad 2>&1; then exit 1; fi
+  if "$qpk" recipe apply "$recipe.yaml" --endpoint metal --device "$device" >bad 2>&1; then exit 1; fi
   cmp lock quickpack.lock
   check sea 1.4.0
 done
-"$qpk" install --offline --recipe range.yaml --endpoint metal
-if "$qpk" install --frozen --recipe one.yaml --endpoint metal; then exit 1; fi
+"$qpk" install --offline --recipe range.yaml --endpoint metal --device "$device"
+if "$qpk" install --frozen --recipe one.yaml --endpoint metal --device "$device"; then exit 1; fi
 cmp lock quickpack.lock
 # Introduce a new kernel, selecting only the files needed by this endpoint.
 echo 'MIT License' > sky.git/LICENSE

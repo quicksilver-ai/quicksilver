@@ -9,7 +9,5 @@ target:
   endpoint: metal
   gpu_family: apple10
   required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
-env:
-  QUICKSILVER_BACKEND: metal
 settings:
   nax: "1"

@@ -430,7 +430,7 @@ fn ingestDeviceMap(a: Allocator, m: *const qsyaml.Map, out: *OwnedHostProbe, pre
 }
 
 fn isEndpointOverride(key: []const u8) bool {
-    return std.mem.eql(u8, key, "QPK_ENDPOINT") or std.mem.eql(u8, key, "QUICKSILVER_ENDPOINT") or std.mem.eql(u8, key, "QUICKSILVER_BACKEND");
+    return std.mem.eql(u8, key, "QUICKSILVER_ENDPOINT");
 }
 
 /// Parses a `quickdevice.yaml` capability profile (supports both flat top-level fields and
@@ -550,7 +550,7 @@ pub fn detectHostProbeWithIoAlloc(
     explicit_device: ?[]const u8,
     env_map: ?*const std.process.Environ.Map,
 ) !OwnedHostProbe {
-    const requested = if (explicit_endpoint != null and explicit_endpoint.?.len != 0) explicit_endpoint else getEnvOpt(env_map, "QPK_ENDPOINT");
+    const requested = if (explicit_endpoint != null and explicit_endpoint.?.len != 0) explicit_endpoint else null;
     const ep = try manifest.detectActiveEndpointAlloc(allocator, requested, env_map);
     var out: OwnedHostProbe = .{ .endpoint = ep };
     errdefer out.deinit(allocator);
@@ -558,8 +558,8 @@ pub fn detectHostProbeWithIoAlloc(
     if (hostDefaultArch()) |da| out.arch = try allocator.dupe(u8, da);
     if (hostDefaultOs()) |do| out.os = try allocator.dupe(u8, do);
 
-    const has_explicit_ep = requested != null or getEnvOpt(env_map, "QUICKSILVER_ENDPOINT") != null or getEnvOpt(env_map, "QUICKSILVER_BACKEND") != null;
-    const device = explicit_device orelse getEnvOpt(env_map, "QPK_DEVICE") orelse getEnvOpt(env_map, "QUICKSILVER_DEVICE");
+    const has_explicit_ep = requested != null or getEnvOpt(env_map, "QUICKSILVER_ENDPOINT") != null;
+    const device = explicit_device orelse getEnvOpt(env_map, "QPK_DEVICE");
     if (device) |raw| {
         const id = std.mem.trim(u8, raw, " \t\r\n");
         if (looksLikeYamlPath(id) or std.mem.indexOfScalar(u8, id, '/') != null) {
@@ -575,7 +575,7 @@ pub fn detectHostProbeWithIoAlloc(
             // project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` on its own.
             // Device profiles and their overlays are owned by `quickdevice`; reading them
             // through a second parser here would bypass its `.project` elevation guard.
-            if (getEnvOpt(env_map, "QPK_DEVICE_FILE") orelse getEnvOpt(env_map, "QUICKDEVICE_FILE")) |df| {
+            if (getEnvOpt(env_map, "QPK_DEVICE_FILE")) |df| {
                 try loadDeviceProfileFile(allocator, io, df, &out, !has_explicit_ep);
             }
             if (out.profile_path != null and device != null) {
@@ -583,34 +583,6 @@ pub fn detectHostProbeWithIoAlloc(
                 try setOptDup(allocator, &out.device, device.?);
             }
         }
-    }
-
-    if (out.profile_path != null) return out;
-    if (getEnvOpt(env_map, "QPK_MEMORY_GIB") orelse getEnvOpt(env_map, "QPK_VRAM_GB")) |ms| {
-        if (std.fmt.parseInt(u64, std.mem.trim(u8, ms, " \t"), 10) catch null) |v| {
-            out.memory_gib = v;
-        }
-    }
-    if (getEnvOpt(env_map, "QPK_GPU_CORES")) |gs| {
-        if (std.fmt.parseInt(u64, std.mem.trim(u8, gs, " \t"), 10) catch null) |v| {
-            out.gpu_cores = v;
-        }
-    }
-    if (getEnvOpt(env_map, "QPK_GPU_FAMILY")) |gf| {
-        try setOptDup(allocator, &out.gpu_family, std.mem.trim(u8, gf, " \t\r\n"));
-    }
-    if (getEnvOpt(env_map, "QPK_VENDOR")) |vn| {
-        try setOptDup(allocator, &out.vendor, std.mem.trim(u8, vn, " \t\r\n"));
-    }
-    if (getEnvOpt(env_map, "QPK_DRIVER_VERSION")) |v| try setOptDup(allocator, &out.driver_version, v);
-    if (getEnvOpt(env_map, "QPK_RUNTIME_ABI")) |v| try setOptDup(allocator, &out.runtime_abi, v);
-    if (getEnvOpt(env_map, "QPK_FEATURES")) |fs| {
-        var it = std.mem.tokenizeAny(u8, fs, ",:");
-        while (it.next()) |tok| try appendConstUnique(allocator, &out.features, tok);
-    }
-    if (getEnvOpt(env_map, "QPK_TAGS")) |ts| {
-        var it = std.mem.tokenizeAny(u8, ts, ",:");
-        while (it.next()) |tok| try appendConstUnique(allocator, &out.tags, tok);
     }
 
     return out;

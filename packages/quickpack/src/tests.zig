@@ -5384,6 +5384,112 @@ test "license (#463): unparseable or oversized quickpack.yaml/.quickpack-adapted
     }
 }
 
+test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_ENDPOINT and deleted env knobs are no-ops" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // V8: parent `qpk run` exports QPK_ENDPOINT, user sets QUICKSILVER_ENDPOINT;
+    // the user's QUICKSILVER_ENDPOINT must win (QPK_ENDPOINT is output-only, never an input).
+    {
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("QPK_ENDPOINT", "metal");
+        try env.put("QUICKSILVER_ENDPOINT", "cuda");
+        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, &env);
+        defer probe.deinit(alloc);
+        try std.testing.expectEqualStrings("cuda", probe.endpoint);
+    }
+
+    // Deleted endpoint alias QUICKSILVER_BACKEND is ignored by manifest.detectActiveEndpointAlloc
+    // and recipe.detectHostProbeAlloc.
+    {
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("QUICKSILVER_BACKEND", "rdna4");
+        try env.put("QPK_ENDPOINT", "cuda");
+        const ep = try manifest.detectActiveEndpointAlloc(alloc, null, &env);
+        defer alloc.free(ep);
+        try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), ep);
+
+        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, &env);
+        defer probe.deinit(alloc);
+        try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), probe.endpoint);
+    }
+
+    // Deleted device alias QUICKSILVER_DEVICE, qpk's second QUICKDEVICE_FILE read, and all
+    // 9 probe-override variables are silent no-ops.
+    const profile_path = try std.fmt.allocPrint(alloc, "{s}/ignored-quickdevice.yaml", .{root});
+    defer alloc.free(profile_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "ignored-quickdevice.yaml",
+        .data =
+            \\schema_version: 1
+            \\device_id: should-not-load
+            \\endpoints: [cuda]
+            \\
+        ,
+    });
+    {
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("QUICKSILVER_DEVICE", "stale-device");
+        try env.put("QUICKDEVICE_FILE", profile_path);
+        try env.put("QPK_MEMORY_GIB", "512");
+        try env.put("QPK_VRAM_GB", "256");
+        try env.put("QPK_GPU_CORES", "80");
+        try env.put("QPK_GPU_FAMILY", "apple10");
+        try env.put("QPK_VENDOR", "apple");
+        try env.put("QPK_DRIVER_VERSION", "99.0");
+        try env.put("QPK_RUNTIME_ABI", "qs-99");
+        try env.put("QPK_FEATURES", "tuned,nax");
+        try env.put("QPK_TAGS", "lab:fast");
+
+        var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, &env);
+        defer probe.deinit(alloc);
+        try std.testing.expect(probe.device == null);
+        try std.testing.expect(probe.profile_path == null);
+        try std.testing.expect(probe.memory_gib == null);
+        try std.testing.expect(probe.gpu_cores == null);
+        try std.testing.expect(probe.gpu_family == null);
+        try std.testing.expect(probe.vendor == null);
+        try std.testing.expect(probe.driver_version == null);
+        try std.testing.expect(probe.runtime_abi == null);
+        try std.testing.expectEqual(@as(usize, 0), probe.features.items.len);
+        try std.testing.expectEqual(@as(usize, 0), probe.tags.items.len);
+    }
+
+    // Device profile `overrides:` keys QPK_ENDPOINT and QUICKSILVER_BACKEND are no longer
+    // treated as endpoint overrides; QUICKSILVER_ENDPOINT still is.
+    {
+        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
+        defer probe.deinit(alloc);
+        try recipe.parseDeviceProfileYaml(alloc,
+            \\schema_version: 1
+            \\endpoints: [metal, cuda]
+            \\overrides:
+            \\  QPK_ENDPOINT: cuda
+            \\  QUICKSILVER_BACKEND: cuda
+            \\
+        , &probe, true);
+        try std.testing.expectEqualStrings("metal", probe.endpoint);
+    }
+    {
+        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
+        defer probe.deinit(alloc);
+        try recipe.parseDeviceProfileYaml(alloc,
+            \\schema_version: 1
+            \\endpoints: [metal, cuda]
+            \\overrides:
+            \\  QUICKSILVER_ENDPOINT: cuda
+            \\
+        , &probe, true);
+        try std.testing.expectEqualStrings("cuda", probe.endpoint);
+    }
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
