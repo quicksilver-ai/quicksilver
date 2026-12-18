@@ -454,7 +454,7 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pip
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = types.d5FastLosslessMathMode(),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -463,7 +463,7 @@ fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Err
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_SOURCE,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = types.d5FastLosslessMathMode(),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }

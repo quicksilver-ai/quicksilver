@@ -1467,6 +1467,49 @@ pub fn build(b: *std.Build) void {
             run_qwen4_bench.has_side_effects = true;
             qwen4_bench_step.dependOn(&run_qwen4_bench.step);
             qwen4_bench_build_step.dependOn(&b.addInstallArtifact(qwen4_bench_tests, .{}).step);
+
+            // Experiment kernel-microbench A/Bs for #520 D5 (.fast vs .precise) and #562 D3 (fast_lossless vs mlx).
+            const d5_bench_mod = b.createModule(.{
+                .root_source_file = b.path("packages/groups/qwen4/d5_bench_root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "microbench_core", .module = mb_core_mod },
+                },
+            });
+            d5_bench_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
+            const d3_bench_mod = b.createModule(.{
+                .root_source_file = b.path("packages/groups/qwen4/d3_bench_root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "microbench_core", .module = mb_core_mod },
+                },
+            });
+            d3_bench_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
+            if (target.result.os.tag == .macos) {
+                for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |fw| {
+                    d5_bench_mod.linkFramework(fw, .{});
+                    d3_bench_mod.linkFramework(fw, .{});
+                }
+                d5_bench_mod.linkSystemLibrary("objc", .{});
+                d3_bench_mod.linkSystemLibrary("objc", .{});
+            }
+            const d5_tests = b.addTest(.{ .filters = filters, .name = "d5-mathmode-bench", .root_module = d5_bench_mod });
+            const run_d5 = b.addRunArtifact(d5_tests);
+            run_d5.has_side_effects = true;
+            b.step("d5-mathmode-bench", "Run #520 D5 kernel microbench A/B (.fast vs .precise)").dependOn(&run_d5.step);
+            b.step("d5-mathmode-bench-build", "Build #520 D5 kernel microbench binary").dependOn(&b.addInstallArtifact(d5_tests, .{}).step);
+
+            const d3_tests = b.addTest(.{ .filters = filters, .name = "d3-order-bench", .root_module = d3_bench_mod });
+            const run_d3 = b.addRunArtifact(d3_tests);
+            run_d3.has_side_effects = true;
+            b.step("d3-order-bench", "Run #562 D3 kernel microbench A/B (fast_lossless vs mlx)").dependOn(&run_d3.step);
+            b.step("d3-order-bench-build", "Build #562 D3 kernel microbench binary").dependOn(&b.addInstallArtifact(d3_tests, .{}).step);
         }
     } else {
         const missing_mb = b.addFail("qwen4-fus-bench requires -Dmicrobench=<path to pinned llm-test-infra checkout>");

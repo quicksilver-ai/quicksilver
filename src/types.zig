@@ -96,6 +96,14 @@ pub fn isMlxMathOrder() bool {
     return getMathOrder() == .mlx;
 }
 
+/// Experiment-only runtime toggle for `#520` D5 kernel microbench A/B:
+/// compiles the 7 `fast_lossless` sites as `.precise` when true while preserving `fast_lossless` routing.
+pub var d5_force_precise_fast_lossless: bool = false;
+
+pub fn d5FastLosslessMathMode() MathMode {
+    return if (isMlxMathOrder() or d5_force_precise_fast_lossless) .precise else .fast;
+}
+
 pub const DType = op_contract.DType;
 
 /// Exhaustive conversion from `DType` to `quickformats.DTypeTag`.

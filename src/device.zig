@@ -134,6 +134,7 @@ pub const Device = struct {
             .raw = ck.raw,
             .max_tg_threads = ck.max_threads_per_block,
             .simd_width = ck.warp_size,
+            .math_mode = math_mode,
         };
     }
 
@@ -207,6 +208,7 @@ pub const Pipeline = struct {
     raw: *anyopaque,
     max_tg_threads: u32,
     simd_width: u32,
+    math_mode: MathMode = .fast,
 
     pub fn deinit(self: *Pipeline) void {
         self.vt.kernelRelease(self.raw);
@@ -429,5 +431,15 @@ pub const PipelineCache = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.map.count();
+    }
+
+    pub fn assertAllMathMode(self: *PipelineCache, expected: MathMode) !void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.map.count() == 0) return error.NoPipelinesCompiled;
+        var it = self.map.valueIterator();
+        while (it.next()) |entry_ptr| {
+            if (entry_ptr.*.pipe.math_mode != expected) return error.MathModeMismatch;
+        }
     }
 };

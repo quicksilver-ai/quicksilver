@@ -11674,7 +11674,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .source = kb.source,
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
-        .math_mode = if (root.types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = root.types.d5FastLosslessMathMode(),
     };
 
     // Fast O(1) specialization cache on KernelBox: skips 30 KB MSL source generation & scanning on hit!
