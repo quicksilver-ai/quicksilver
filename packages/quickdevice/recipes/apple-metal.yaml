@@ -7,7 +7,5 @@ target:
   arch: arm64
   endpoint: metal
   required_features: [simdgroup_matrix]
-env:
-  QUICKSILVER_BACKEND: metal
 settings:
   nax: "0"

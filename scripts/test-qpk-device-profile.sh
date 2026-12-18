@@ -330,7 +330,7 @@ fs_dir = os.path.join(work, 'qd-fsopen')
 os.makedirs(fs_dir, exist_ok=True)
 fifo_file = os.path.join(fs_dir, 'trap.yaml')
 os.mkfifo(fifo_file)
-clean_env = {k: v for k, v in os.environ.items() if k not in ('QUICKDEVICE_FILE', 'QPK_DEVICE', 'QPK_DEVICE_FILE', 'QUICKSILVER_DEVICE')}
+clean_env = {k: v for k, v in os.environ.items() if k not in ('QUICKDEVICE_FILE', 'QPK_DEVICE', 'QPK_DEVICE_FILE')}
 clean_env['HOME'] = fs_dir
 
 # D04: show --file <fifo>
