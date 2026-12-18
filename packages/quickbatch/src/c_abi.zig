@@ -24,9 +24,9 @@ const Scheduler = sched_mod.Scheduler;
 
 pub const QB_ABI_VERSION: u32 = 1;
 pub const QB_VERSION_MAJOR: u32 = 0;
-pub const QB_VERSION_MINOR: u32 = 2;
+pub const QB_VERSION_MINOR: u32 = 1;
 pub const QB_VERSION_PATCH: u32 = 0;
-pub const QB_VERSION_STRING: [:0]const u8 = "0.2.0";
+pub const QB_VERSION_STRING: [:0]const u8 = "0.1.0";
 
 pub const QB_OK: i32 = 0;
 pub const QB_ERR_INVALID_ARG: i32 = -1;

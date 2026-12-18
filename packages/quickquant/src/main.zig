@@ -14,7 +14,7 @@ const fsopen = @import("fsopen");
 const qs = @import("quicksilver");
 const qq = @import("quickquant");
 
-const VERSION = "0.2.0";
+const VERSION = "0.1.0";
 
 const USAGE =
     \\qquant (quickquant) — Complete LLM Quantization, Calibration, Conversion & KLD CLI

@@ -564,7 +564,7 @@ test "quickdraft.c_abi: extern struct size/offset pins and end-to-end qd_* FFI r
     // Version exports.
     try std.testing.expectEqual(@as(u32, 1), c.qd_abi_version());
     try std.testing.expectEqual(c.QD_VERSION_PACKED, c.qd_version());
-    try std.testing.expectEqualStrings("0.2.0", std.mem.span(c.qd_version_string()));
+    try std.testing.expectEqualStrings("0.1.0", std.mem.span(c.qd_version_string()));
 
     // Tree + Verify via C ABI.
     const t = c.qd_tree_create() orelse return error.UnexpectedNull;

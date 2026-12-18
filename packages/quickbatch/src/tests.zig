@@ -607,7 +607,7 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, and scheduler call
     var ver: c_abi.QbVersion = .{};
     try std.testing.expectEqual(c_abi.QB_ABI_VERSION, c_abi.qb_version(&ver));
     try std.testing.expectEqual(c_abi.QB_ABI_VERSION, ver.abi_version);
-    try std.testing.expectEqualStrings("0.2.0", std.mem.span(c_abi.qb_version_string()));
+    try std.testing.expectEqualStrings("0.1.0", std.mem.span(c_abi.qb_version_string()));
 
     // Radix C ABI round-trip.
     const rc = c_abi.qb_radix_create(4, 2048, 0) orelse return error.TestUnexpectedResult;
