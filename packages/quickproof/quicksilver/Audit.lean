@@ -131,11 +131,11 @@ private def parseLedgerJson (raw : String) :
         let cavs ← getStrArrayField item "caveats"
         pure (d, some fam, some sh, cavs)
       else
-        let d := (← getOptStrField item "ir_dialect").getD "air"
+        -- Only ir_equiv rows have a dialect (the report gives other rows none).
         let fam ← getOptStrField item "op_family"
         let sh ← getOptStrField item "proved_shape"
         let cavs := (← getOptStrArrayField item "caveats").getD #[]
-        pure (d, fam, sh, cavs)
+        pure ("", fam, sh, cavs)
     let caveatNotes := (← getOptStrArrayField item "caveat_notes").getD #[]
     let keyJson := getOptField item "key"
     out := out.push (
