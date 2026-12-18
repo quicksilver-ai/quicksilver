@@ -149,6 +149,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         },
     }
+    // Ruled temporary allowlist (#396, Part of #296): `c_abi.mlx_helper_symbols` covers the three
+    // `qs_mlx_*` exports defined in `src/mlx_compat/mlx.zig` until the mlx.zig lane adopts `cabi_error`.
     var offending: []const u8 = "";
     _ = cabi_error.auditNmPortableOutput(gpa, nm_res.stdout, .{
         .strip_leading_underscore = (builtin.os.tag == .macos),

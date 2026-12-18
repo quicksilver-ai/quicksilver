@@ -566,11 +566,11 @@ pub const Registry = struct {
         };
     }
 
-    fn enterFrozenReader(self: *Registry) Error!void {
-        try self.enterReader();
+    fn enterFrozenReader(self: *Registry, op_label: []const u8) Error!void {
+        try self.enterFallibleReader(op_label);
         if (self.phase_state.load(.acquire) != .frozen) {
             self.leaveReader();
-            setLastRegistryErrorFmt("registry is not frozen: call freeze() before invoking ops", .{});
+            setLastRegistryErrorFmt("{s}: registry is not frozen; call freeze() before invoking ops", .{op_label});
             return Error.NotFrozen;
         }
     }
@@ -735,16 +735,18 @@ pub const Registry = struct {
         self.ops.putAssumeCapacity(name_z, entry);
     }
 
-    pub fn hasOp(self: *Registry, name: []const u8) bool {
-        self.enterReader() catch return false;
+    pub fn hasOp(self: *Registry, name: []const u8) Error!bool {
+        clearLastRegistryError();
+        try self.enterFallibleReader("hasOp");
         defer self.leaveReader();
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.ops.contains(name);
     }
 
-    pub fn opCount(self: *Registry) usize {
-        self.enterReader() catch return 0;
+    pub fn opCount(self: *Registry) Error!usize {
+        clearLastRegistryError();
+        try self.enterFallibleReader("opCount");
         defer self.leaveReader();
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -758,10 +760,7 @@ pub const Registry = struct {
     /// - Returns `Error.Closed` if `shutdown()` has closed the registry.
     pub fn listOpNames(self: *Registry, out_buf: []u8, out_count: ?*usize) Error!usize {
         clearLastRegistryError();
-        self.enterReader() catch |err| {
-            setLastRegistryErrorFmt("cannot list ops: registry is closed", .{});
-            return err;
-        };
+        try self.enterFallibleReader("listOpNames");
         defer self.leaveReader();
 
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -793,18 +792,17 @@ pub const Registry = struct {
     /// Returns `Error.NotFrozen` if called before `freeze()`, and takes no mutex on the hot path.
     pub fn invokeOp(self: *Registry, name: []const u8, ctx: *QsOpContext) Error!void {
         clearLastRegistryError();
+        try self.enterFrozenReader("invokeOp");
+        defer self.leaveReader();
+
         if (ctx.abi_version != QS_PLUGIN_ABI_VERSION) {
             setLastRegistryErrorFmt("invokeOp '{s}': ABI mismatch (got {d}, expected {d})", .{ name, ctx.abi_version, QS_PLUGIN_ABI_VERSION });
             return Error.UnsupportedOperation;
         }
-
-        self.enterFrozenReader() catch |err| {
-            if (err == Error.Closed) {
-                setLastRegistryErrorFmt("invokeOp '{s}': registry is closed", .{name});
-            }
-            return err;
-        };
-        defer self.leaveReader();
+        if (ctx._reserved != null) {
+            setLastRegistryErrorFmt("invokeOp '{s}': _reserved must be null", .{name});
+            return Error.InvalidShape;
+        }
 
         // Immutable after `freeze()` (release-acquire synchronized via `phase_state`).
         const snap = self.ops.get(name) orelse {

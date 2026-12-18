@@ -38,9 +38,9 @@ final class QuicksilverTests: XCTestCase {
     }
 
     func testPluginRegistryQueriesAndErrors() throws {
-        XCTAssertEqual(PluginRegistry.opCount, 0)
+        XCTAssertEqual(try PluginRegistry.opCount(), 0)
         XCTAssertEqual(try PluginRegistry.listOps(), [])
-        XCTAssertFalse(PluginRegistry.hasOp("swift.test.missing"))
+        XCTAssertFalse(try PluginRegistry.hasOp("swift.test.missing"))
         XCTAssertThrowsError(try QuicksilverRuntime.loadBackend(at: "/nonexistent/backend.dylib"))
     }
 
@@ -48,7 +48,7 @@ final class QuicksilverTests: XCTestCase {
     /// randomized test ordering) because `QuicksilverRuntime.shutdown()` permanently closes the
     /// process-wide global registry for the rest of the process lifetime (rev 4 addendum 7b).
     func testZ_PluginRegistryFreezeAndPermanentShutdown() throws {
-        XCTAssertEqual(PluginRegistry.opCount, 0)
+        XCTAssertEqual(try PluginRegistry.opCount(), 0)
         try PluginRegistry.freeze()
         // Freezing again is a no-op success.
         try PluginRegistry.freeze()
@@ -59,6 +59,7 @@ final class QuicksilverTests: XCTestCase {
         XCTAssertThrowsError(try QuicksilverRuntime.shutdown())
         XCTAssertThrowsError(try PluginRegistry.freeze())
         XCTAssertThrowsError(try PluginRegistry.listOps())
-        XCTAssertFalse(PluginRegistry.hasOp("swift.test.missing"))
+        XCTAssertThrowsError(try PluginRegistry.opCount())
+        XCTAssertThrowsError(try PluginRegistry.hasOp("swift.test.missing"))
     }
 }

@@ -60,7 +60,9 @@ int qs_ext_init_backend(int backend_kind);
 // Close the global registry first, then shut down the active backend runtime only on success.
 // Returns 0 on success; -1 while readers are still live (leaving both the frozen registry and the
 // active runtime untouched so the call may be safely retried) or if already shut down.
-// On success, the global registry stays permanently Closed; subsequent calls return error / false.
+// On success, the global registry stays permanently Closed; subsequent registry calls
+// (`qs_ext_register_op`, `qs_ext_freeze`, `qs_ext_has_op`, `qs_ext_invoke_op`, `qs_ext_list_ops`,
+// `qs_ext_op_count`) return -1 with `qs_ext_last_error()` set.
 int qs_ext_shutdown(void);
 const char* qs_ext_last_error(void);
 
@@ -148,14 +150,20 @@ typedef struct QsOpContext {
 int qs_ext_register_op(const QsOpDesc* desc);
 // Freeze the global registry, committing all registered ops. Returns 0 on success, -1 on error.
 int qs_ext_freeze(void);
-bool qs_ext_has_op(const char* name);
+// Query whether an op named `name` is registered.
+// Returns 1 if registered, 0 if not registered, or -1 on error (e.g. null name or Closed registry)
+// with `qs_ext_last_error()` populated.
+int qs_ext_has_op(const char* name);
 int qs_ext_invoke_op(const char* name, QsOpContext* ctx);
 // Copy NUL-terminated op names back-to-back into `out_buf` (`buf_cap` bytes).
 // Writes the number of names written (or total count when `out_buf == NULL` / `buf_cap == 0`)
 // to `out_count`, and the total required byte length (including NULs) to `out_required_bytes`.
 // Returns 0 on success, or -1 on error (e.g. registry closed/shutting down).
 int qs_ext_list_ops(char* out_buf, size_t buf_cap, size_t* out_count, size_t* out_required_bytes);
-size_t qs_ext_op_count(void);
+// Write the number of registered ops to `out_count`.
+// Returns 0 on success, or -1 on error (e.g. null `out_count` or Closed registry, setting
+// `*out_count = 0` when non-null and populating `qs_ext_last_error()`).
+int qs_ext_op_count(size_t* out_count);
 
 #ifdef __cplusplus
 }

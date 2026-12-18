@@ -333,8 +333,8 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
         .invoke = &addOp.invoke,
         .deinit = &addOp.deinit,
     });
-    try std.testing.expect(reg.hasOp("acme.add_one"));
-    try std.testing.expectEqual(@as(usize, 1), reg.opCount());
+    try std.testing.expect(try reg.hasOp("acme.add_one"));
+    try std.testing.expectEqual(@as(usize, 1), try reg.opCount());
 
     // Duplicate registration is refused while building.
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg.registerOp(.{
@@ -373,7 +373,7 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
         .invoke = &noopOp.run,
     });
-    try std.testing.expectEqual(@as(usize, 3), reg.opCount());
+    try std.testing.expectEqual(@as(usize, 3), try reg.opCount());
 
     // While building, code readers return NotFrozen.
     const delta: u32 = 4;

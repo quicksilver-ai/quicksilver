@@ -224,7 +224,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     lib.qs_ext_freeze.restype = ctypes.c_int
 
     lib.qs_ext_has_op.argtypes = [ctypes.c_char_p]
-    lib.qs_ext_has_op.restype = ctypes.c_bool
+    lib.qs_ext_has_op.restype = ctypes.c_int
 
     lib.qs_ext_invoke_op.argtypes = [ctypes.c_char_p, ctypes.POINTER(OpContext)]
     lib.qs_ext_invoke_op.restype = ctypes.c_int
@@ -237,8 +237,8 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.qs_ext_list_ops.restype = ctypes.c_int
 
-    lib.qs_ext_op_count.argtypes = []
-    lib.qs_ext_op_count.restype = ctypes.c_size_t
+    lib.qs_ext_op_count.argtypes = [ctypes.POINTER(ctypes.c_size_t)]
+    lib.qs_ext_op_count.restype = ctypes.c_int
 
 
 _LIB: ctypes.CDLL | None = None

@@ -224,13 +224,22 @@ public enum PluginRegistry {
     }
 
     /// Number of currently registered custom ops.
-    public static var opCount: Int {
-        Int(qs_ext_op_count())
+    public static func opCount() throws -> Int {
+        var count = 0
+        let rc = qs_ext_op_count(&count)
+        guard rc == 0 else {
+            throw QuicksilverError.invalidState("Failed to query op count: \(QuicksilverRuntime.lastError)")
+        }
+        return count
     }
 
     /// Returns `true` if a custom op named `name` is registered.
-    public static func hasOp(_ name: String) -> Bool {
-        name.withCString { qs_ext_has_op($0) }
+    public static func hasOp(_ name: String) throws -> Bool {
+        let rc = name.withCString { qs_ext_has_op($0) }
+        guard rc >= 0 else {
+            throw QuicksilverError.invalidState("Failed to query op '\(name)': \(QuicksilverRuntime.lastError)")
+        }
+        return rc != 0
     }
 
     /// Returns the list of all currently registered custom op names.

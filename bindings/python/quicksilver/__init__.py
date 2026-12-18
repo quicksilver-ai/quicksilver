@@ -278,13 +278,24 @@ class PluginRegistry:
     @classmethod
     def op_count(cls) -> int:
         """Return the number of currently registered custom ops."""
-        return int(get_lib().qs_ext_op_count())
+        count = ctypes.c_size_t(0)
+        rc = int(get_lib().qs_ext_op_count(ctypes.byref(count)))
+        if rc != 0:
+            detail = last_error()
+            suffix = f": {detail}" if detail else ""
+            raise QuicksilverError(f"Failed to query op count (rc={rc}){suffix}")
+        return int(count.value)
 
     @classmethod
     def has_op(cls, name: str | bytes) -> bool:
         """Return True if a custom op named ``name`` is registered."""
         raw_name = bytes(name) if isinstance(name, (bytes, bytearray)) else name.encode("utf-8")
-        return bool(get_lib().qs_ext_has_op(raw_name))
+        rc = int(get_lib().qs_ext_has_op(raw_name))
+        if rc < 0:
+            detail = last_error()
+            suffix = f": {detail}" if detail else ""
+            raise QuicksilverError(f"Failed to query op {name!r} (rc={rc}){suffix}")
+        return rc != 0
 
     @classmethod
     def list_ops(cls) -> list[str]:

@@ -1,6 +1,6 @@
 //! Per-export C-ABI last-error tests for every exported symbol in `src/mlx_compat/c_abi.zig`.
 //!
-//! Enforces David's C-ABI last-error rule (errno/GetLastError pattern) via the shared
+//! Enforces the C-ABI last-error contract (#379, errno/GetLastError pattern) via the shared
 //! `cabi_error.Slot` module:
 //! - Every exported function clears the calling thread's last error on entry / success.
 //! - Every failing return records a non-empty, NUL-terminated error message distinct from any
@@ -9,6 +9,7 @@
 //! - Errors are isolated per thread.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const cabi_error = @import("cabi_error");
 const qs = @import("quicksilver");
 const ext = qs.ext;
@@ -68,14 +69,22 @@ test "ext_cabi: 04 qs_ext_init_backend sets fresh error on invalid backend kind"
     try expectFreshError();
 }
 
-test "ext_cabi: 05 qs_backend_load sets fresh error on null and missing path" {
+test "ext_cabi: 05 qs_backend_load sets fresh error and records load failure (R12 / P2)" {
+    qs.BackendRegistry.clearDiscoveryFailuresForTest();
+    defer qs.BackendRegistry.clearDiscoveryFailuresForTest();
+
     seedStale();
     try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_backend_load(null));
     try expectFreshError();
 
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_backend_load("/nonexistent/libmissing_backend.dylib"));
+    const hip_path: [*:0]const u8 = if (builtin.os.tag == .macos)
+        "/nonexistent/libquickhip.dylib"
+    else
+        "/nonexistent/libquickhip.so";
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_backend_load(hip_path));
     try expectFreshError();
+    try std.testing.expect(qs.BackendRegistry.hasLoadFailure(.hip));
 }
 
 test "ext_cabi: 06 qs_backend_discover clears stale error" {
@@ -141,9 +150,13 @@ test "ext_cabi: 11 qs_ext_get_math_order clears stale error" {
     try expectCleared();
 }
 
-test "ext_cabi: 12 qs_ext_arena_create sets fresh error on zero capacity" {
+test "ext_cabi: 12 qs_ext_arena_create sets fresh error on zero capacity and align-up overflow" {
     seedStale();
     try std.testing.expectEqual(@as(?*anyopaque, null), c_abi.qs_ext_arena_create(0));
+    try expectFreshError();
+
+    seedStale();
+    try std.testing.expectEqual(@as(?*anyopaque, null), c_abi.qs_ext_arena_create(std.math.maxInt(usize)));
     try expectFreshError();
 }
 
@@ -240,20 +253,43 @@ test "ext_cabi: 21 qs_ext_freeze clears on success and sets error when closed" {
     try expectFreshError();
 }
 
-test "ext_cabi: 22 qs_ext_has_op clears on valid name and sets error on null" {
+test "ext_cabi: 22 qs_ext_has_op clears on valid name, rejects null, and fails Closed" {
     ensureGlobalBuilding();
     defer ensureGlobalBuilding();
 
     seedStale();
-    try std.testing.expect(!c_abi.qs_ext_has_op("cabi.test.missing"));
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_has_op("cabi.test.missing"));
     try expectCleared();
 
     seedStale();
-    try std.testing.expect(!c_abi.qs_ext_has_op(null));
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_has_op(null));
     try expectFreshError();
+
+    const Dummy = struct {
+        fn invoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+    const desc: ext.QsOpDesc = .{
+        .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+        .backends_mask = ext.QS_BACKEND_MASK_ALL,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .name = "cabi.test.present",
+        .invoke = Dummy.invoke,
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_register_op(&desc));
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_ext_has_op("cabi.test.present"));
+    try expectCleared();
+
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_has_op("cabi.test.present"));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "closed") != null);
 }
 
-test "ext_cabi: 23 qs_ext_invoke_op sets error on null/unfrozen and clears on success" {
+test "ext_cabi: 23 qs_ext_invoke_op sets error on null/unfrozen/reserved/closed and clears on success" {
     ensureGlobalBuilding();
     defer ensureGlobalBuilding();
 
@@ -290,6 +326,19 @@ test "ext_cabi: 23 qs_ext_invoke_op sets error on null/unfrozen and clears on su
     seedStale();
     try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_invoke_op("cabi.test.inv", &ctx));
     try expectCleared();
+
+    var bad_reserved_ctx = ctx;
+    bad_reserved_ctx._reserved = @ptrCast(&ctx);
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_invoke_op("cabi.test.inv", &bad_reserved_ctx));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "_reserved") != null);
+
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_invoke_op("cabi.test.inv", &ctx));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "closed") != null);
 }
 
 test "ext_cabi: 24 qs_ext_list_ops clears on success and sets error when closed" {
@@ -306,14 +355,110 @@ test "ext_cabi: 24 qs_ext_list_ops clears on success and sets error when closed"
     seedStale();
     try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_list_ops(null, 0, &cnt, &req));
     try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "closed") != null);
 }
 
-test "ext_cabi: 25 qs_ext_op_count clears stale error" {
+test "ext_cabi: 25 qs_ext_op_count clears on success, rejects null, and fails Closed" {
     ensureGlobalBuilding();
     defer ensureGlobalBuilding();
 
     seedStale();
-    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_ext_op_count());
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_op_count(null));
+    try expectFreshError();
+
+    var cnt: usize = 999;
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_op_count(&cnt));
+    try std.testing.expectEqual(@as(usize, 0), cnt);
+    try expectCleared();
+
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    cnt = 999;
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_op_count(&cnt));
+    try std.testing.expectEqual(@as(usize, 0), cnt);
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "closed") != null);
+}
+
+test "ext_cabi: Busy qs_ext_shutdown leaves active mlx runtime untouched (kills s2)" {
+    ensureGlobalBuilding();
+    defer ensureGlobalBuilding();
+
+    // Initialize Metal runtime when available (active on Apple Silicon GPU hosts; gracefully
+    // skipped on headless VMs without a GPU device, where Busy registry retention still runs).
+    const has_metal = (c_abi.qs_ext_init_backend(0) == 0);
+    var ctx_before: ?*qs.Context = null;
+    var queue_before: ?*anyopaque = null;
+    var cache_count_before: usize = 0;
+    if (has_metal) {
+        const ctx = try qs.mlx.getContext();
+        _ = try ctx.pipelines.getOrCompile(
+            ctx.dev,
+            "kernel void qs_busy_runtime_probe() {}",
+            "qs_busy_runtime_probe",
+            .precise,
+        );
+        ctx_before = ctx;
+        queue_before = ctx.queue.raw;
+        cache_count_before = ctx.pipelines.count();
+        try std.testing.expect(cache_count_before >= 1);
+    }
+
+    const BusyCheck = struct {
+        ctx_before: ?*qs.Context,
+        queue_before: ?*anyopaque,
+        cache_count_before: usize,
+        busy_rc: c_int = 0,
+        saw_busy_err: bool = false,
+        runtime_intact: bool = false,
+
+        fn invoke(_: *ext.QsOpContext, ud: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.busy_rc = c_abi.qs_ext_shutdown();
+            self.saw_busy_err = std.mem.indexOf(u8, lastErrSlice(), "busy") != null;
+            if (self.ctx_before) |cb| {
+                const ctx_after = qs.mlx.getContext() catch return -1;
+                self.runtime_intact = (ctx_after == cb) and
+                    (ctx_after.queue.raw == self.queue_before.?) and
+                    (ctx_after.pipelines.count() == self.cache_count_before);
+            } else {
+                self.runtime_intact = true;
+            }
+            return 0;
+        }
+    };
+
+    var st: BusyCheck = .{
+        .ctx_before = ctx_before,
+        .queue_before = queue_before,
+        .cache_count_before = cache_count_before,
+    };
+    const desc: ext.QsOpDesc = .{
+        .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+        .backends_mask = ext.QS_BACKEND_MASK_ALL,
+        .min_inputs = 0,
+        .max_inputs = 0,
+        .num_outputs = 0,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .name = "cabi.test.busy_runtime",
+        .userdata = @ptrCast(&st),
+        .invoke = BusyCheck.invoke,
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_register_op(&desc));
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_freeze());
+
+    var ctx: ext.QsOpContext = .{
+        .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+        .backend_kind = 0,
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_invoke_op("cabi.test.busy_runtime", &ctx));
+    try std.testing.expectEqual(@as(c_int, -1), st.busy_rc);
+    try std.testing.expect(st.saw_busy_err);
+    try std.testing.expect(st.runtime_intact);
+
+    // After the live reader exits, shutdown succeeds cleanly and tears down the runtime.
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
     try expectCleared();
 }
 

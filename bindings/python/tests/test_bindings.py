@@ -323,6 +323,8 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                 ("shutdown", qs.shutdown),
                 ("freeze", qs.PluginRegistry.freeze),
                 ("list_ops", qs.PluginRegistry.list_ops),
+                ("op_count", qs.PluginRegistry.op_count),
+                ("has_op", lambda: qs.PluginRegistry.has_op("py.test.perm_closed")),
                 ("register_op", lambda: qs.PluginRegistry.register_op(desc)),
                 ("invoke_op", lambda: qs.PluginRegistry.invoke_op("py.test.perm_closed", ctx)),
             ):
@@ -332,8 +334,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                 except qs.QuicksilverError as exc:
                     assert "closed" in str(exc).lower(), f"{label}: unexpected error {exc!r}"
 
-            assert not qs.PluginRegistry.has_op("py.test.perm_closed")
-            assert qs.PluginRegistry.op_count() == 0
             assert qs.PluginRegistry._registered_ops == {}
             """,
         )

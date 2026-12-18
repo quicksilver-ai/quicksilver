@@ -222,8 +222,8 @@ test "registry_lifecycle: phase discipline, override refusal, and duplicate refu
     }));
 
     // Value queries work during `.building`.
-    try std.testing.expect(reg.hasOp("lc.op1"));
-    try std.testing.expectEqual(@as(usize, 1), reg.opCount());
+    try std.testing.expect(try reg.hasOp("lc.op1"));
+    try std.testing.expectEqual(@as(usize, 1), try reg.opCount());
 
     // Invoking while `.building` returns `Error.NotFrozen`.
     var ctx: ext.QsOpContext = .{
@@ -362,7 +362,7 @@ test "registry_lifecycle: P21 userdata holds, conflicting deinit refused, LIFO, 
         .invoke = StateA.invokeSelfShutdown,
         .deinit = StateA.deinitConflicting,
     }));
-    try std.testing.expect(!reg.hasOp("p21.conflict_deinit"));
+    try std.testing.expect(!(try reg.hasOp("p21.conflict_deinit")));
 
     // Distinct userdata `&st_b` with `deinitB` succeeds.
     try reg.registerOp(.{
@@ -460,7 +460,7 @@ test "registry_lifecycle: Rev 4 P21 + 7c null-userdata refusal and no-deinit bor
             .deinit = NullUd.d1,
         }));
         try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "null userdata") != null);
-        try std.testing.expect(!r.hasOp("nullud.bad_deinit"));
+        try std.testing.expect(!(try r.hasOp("nullud.bad_deinit")));
 
         try r.registerOp(.{
             .abi_version = ext.QS_PLUGIN_ABI_VERSION,
@@ -762,7 +762,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
     const helper_th = try std.Thread.spawn(.{}, Helper.run, .{&hargs});
     helper_th.join();
     try std.testing.expectEqual(@as(?qs.Error, qs.Error.WrongRegistry), hargs.got_err);
-    try std.testing.expect(!reg_b.hasOp("foreign.helper_stolen"));
+    try std.testing.expect(!(try reg_b.hasOp("foreign.helper_stolen")));
 
     // Once reg_a shuts down and releases its image claim, reg_b can register the op cleanly.
     try reg_a.shutdown();
@@ -776,7 +776,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
         .name = "foreign.reclaimed_op",
         .invoke = invoke_fn,
     });
-    try std.testing.expect(reg_b.hasOp("foreign.reclaimed_op"));
+    try std.testing.expect(try reg_b.hasOp("foreign.reclaimed_op"));
 }
 
 test "registry_lifecycle: P38 write-once backend plugin slot returns AlreadyLoaded on second load" {
@@ -948,8 +948,22 @@ test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
                     },
                 }
 
-                _ = self.reg.hasOp("race.op");
-                _ = self.reg.opCount();
+                if (self.reg.hasOp("race.op")) |_| {} else |err| switch (err) {
+                    qs.Error.Closed => {
+                        _ = self.closed_or_not_frozen.fetchAdd(1, .monotonic);
+                    },
+                    else => {
+                        _ = self.unexpected_err.fetchAdd(1, .monotonic);
+                    },
+                }
+                if (self.reg.opCount()) |_| {} else |err| switch (err) {
+                    qs.Error.Closed => {
+                        _ = self.closed_or_not_frozen.fetchAdd(1, .monotonic);
+                    },
+                    else => {
+                        _ = self.unexpected_err.fetchAdd(1, .monotonic);
+                    },
+                }
                 if ((iter & 0x7) == 0) {
                     std.Thread.yield() catch {};
                 }
@@ -1080,10 +1094,11 @@ test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
             }
 
             try std.testing.expectEqual(@as(usize, 0), state.unexpected_err.load(.acquire));
-            // Rev 4 addendum 7b: globalRegistry() stays permanently Closed after shutdown.
+            // Rev 4 addendum 7b: globalRegistry() stays permanently Closed after shutdown,
+            // and every read/write registry entry point refuses with Error.Closed.
             try std.testing.expect(g.isClosedForTest());
-            try std.testing.expectEqual(@as(usize, 0), g.opCount());
-            try std.testing.expect(!g.hasOp("race.op"));
+            try std.testing.expectError(qs.Error.Closed, g.opCount());
+            try std.testing.expectError(qs.Error.Closed, g.hasOp("race.op"));
             try std.testing.expectError(qs.Error.Closed, ext.shutdownGlobalRegistry());
             try std.testing.expectError(qs.Error.Closed, g.freeze());
             try std.testing.expectError(qs.Error.Closed, g.registerOp(.{

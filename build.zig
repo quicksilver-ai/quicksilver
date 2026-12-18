@@ -651,6 +651,31 @@ pub fn build(b: *std.Build) void {
     run_ext_cabi_audit.addDirectoryArg(b.path("src/ext"));
     test_step.dependOn(&run_ext_cabi_audit.step);
 
+    // Negative fixture proving `ext-cabi-audit` executes its `nm` symbol-table check (kills c5).
+    const rogue_audit_wf = b.addWriteFiles();
+    const rogue_audit_src = rogue_audit_wf.add(
+        "rogue_export.zig",
+        "pub export fn qs_rogue_unaudited_symbol() callconv(.c) void {}\n",
+    );
+    const rogue_audit_lib = b.addLibrary(.{
+        .name = "quicksilver_rogue_audit_fixture",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = rogue_audit_src,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ext_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
+    run_ext_cabi_audit_neg.addArtifactArg(rogue_audit_lib);
+    run_ext_cabi_audit_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
+    run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver.h"));
+    run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver_ext.h"));
+    run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver_backend.h"));
+    run_ext_cabi_audit_neg.addDirectoryArg(b.path("src/ext"));
+    run_ext_cabi_audit_neg.expectExitCode(1);
+    test_step.dependOn(&run_ext_cabi_audit_neg.step);
+
     // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`).
     const qpk_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickpack/src/main.zig"),

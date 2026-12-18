@@ -89,10 +89,14 @@ int main(void) {
     assert(qs_abi_version() == QUICKSILVER_ABI_VERSION);
 
     // Optional GPU runtime check: if Metal initializes on this host, hold an arena across Busy
-    // shutdown so reversing `mlx.shutdown()` before registry close is exercised directly.
+    // shutdown and log which path ran (macOS GPU hosts expect Metal to initialize).
+    bool metal_path_ran = false;
     if (qs_ext_init_backend(QS_BACKEND_METAL) == 0) {
         g_live_arena = qs_ext_arena_create(65536);
+        assert(g_live_arena != NULL);
+        metal_path_ran = true;
     }
+    printf("ASan harness: Metal arena path = %s\n", metal_path_ran ? "ACTIVE" : "SKIPPED (no Metal device)");
 
     QsOpDesc d_worker = {0};
     d_worker.abi_version = QS_PLUGIN_ABI_VERSION;
@@ -142,18 +146,28 @@ int main(void) {
     assert(qs_ext_shutdown() == 0);
     assert(atomic_load(&g_deinit_calls) == 1);
 
-    // Rev 4 addendum 7b: global registry stays permanently Closed after shutdown.
+    // Rev 4 addendum 7b + closed-registry last-error contract: global registry stays permanently
+    // Closed after shutdown and every registry read/write call returns -1 with a "closed" error.
     assert(qs_ext_shutdown() == -1);
+    assert(strstr(qs_ext_last_error(), "closed") != NULL);
     assert(qs_ext_freeze() == -1);
-    assert(qs_ext_has_op("asan.worker") == false);
-    assert(qs_ext_op_count() == 0);
+    assert(strstr(qs_ext_last_error(), "closed") != NULL);
+    assert(qs_ext_has_op("asan.worker") == -1);
+    assert(strstr(qs_ext_last_error(), "closed") != NULL);
+    size_t op_cnt = 999;
+    assert(qs_ext_op_count(&op_cnt) == -1);
+    assert(op_cnt == 0);
+    assert(strstr(qs_ext_last_error(), "closed") != NULL);
     size_t cnt = 0, req = 0;
     assert(qs_ext_list_ops(NULL, 0, &cnt, &req) == -1);
+    assert(strstr(qs_ext_last_error(), "closed") != NULL);
     assert(qs_ext_register_op(&d_worker) == -1);
+    assert(strstr(qs_ext_last_error(), "closed") != NULL);
     QsOpContext ctx = {0};
     ctx.abi_version = QS_PLUGIN_ABI_VERSION;
     ctx.backend_kind = QS_BACKEND_METAL;
     assert(qs_ext_invoke_op("asan.worker", &ctx) == -1);
+    assert(strstr(qs_ext_last_error(), "closed") != NULL);
 
     printf("OK: ASan/UBSan Busy-shutdown + permanent-Closed C ABI harness passed.\n");
     return 0;

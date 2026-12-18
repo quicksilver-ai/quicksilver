@@ -149,11 +149,31 @@ else:
         errors.append(f"{c_abi_path}:{qsh_line}: qs_ext_shutdown must delegate to implShutdown")
     sh_line, sh_body = c_abi_fns["implShutdown"]
     reg_pos = sh_body.find("shutdownGlobalRegistry")
-    mlx_pos = sh_body.find("mlx.shutdown")
-    if reg_pos == -1 or mlx_pos == -1 or reg_pos > mlx_pos:
+    mlx_positions = [m.start() for m in re.finditer(r"\bmlx\.shutdown\b", sh_body)]
+    if reg_pos == -1 or len(mlx_positions) != 1 or reg_pos > mlx_positions[0]:
         errors.append(
-            f"{c_abi_path}:{sh_line}: implShutdown must call shutdownGlobalRegistry() BEFORE mlx.shutdown()"
+            f"{c_abi_path}:{sh_line}: implShutdown must call shutdownGlobalRegistry() BEFORE a single mlx.shutdown()"
         )
+    else:
+        # Also verify mlx.shutdown() is NOT inside shutdownGlobalRegistry()'s catch/error block (kills s2).
+        catch_idx = sh_body.find("catch", reg_pos)
+        if catch_idx != -1 and catch_idx < mlx_positions[0]:
+            brace_open = sh_body.find("{", catch_idx)
+            if brace_open != -1:
+                depth = 0
+                brace_close = -1
+                for idx in range(brace_open, len(sh_body)):
+                    if sh_body[idx] == "{":
+                        depth += 1
+                    elif sh_body[idx] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            brace_close = idx
+                            break
+                if brace_close != -1 and mlx_positions[0] < brace_close:
+                    errors.append(
+                        f"{c_abi_path}:{sh_line}: implShutdown must not call mlx.shutdown() inside the shutdownGlobalRegistry() catch branch"
+                    )
 
 backend_code = strip_comments(backend_reg_path.read_text(encoding="utf-8"))
 backend_fns = extract_fns(backend_code)

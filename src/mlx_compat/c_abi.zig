@@ -72,7 +72,7 @@ fn implBackendLoad(path_z: ?[*:0]const u8) AbiError!c_int {
         return error.InvalidArg;
     };
     const path_slice = std.mem.span(p);
-    _ = qs.BackendRegistry.loadBackendPlugin(path_slice) catch |err| {
+    _ = qs.BackendRegistry.loadBackendPluginRecorded(path_slice) catch |err| {
         Err.setFmtIfEmpty("qs_backend_load '{s}': {s}", .{ path_slice, @errorName(err) });
         return error.Failed;
     };
@@ -224,12 +224,16 @@ fn implFreeze() AbiError!c_int {
     return 0;
 }
 
-fn implHasOp(name: ?[*:0]const u8) AbiError!bool {
+fn implHasOp(name: ?[*:0]const u8) AbiError!c_int {
     const nm = name orelse {
         Err.set("qs_ext_has_op: null op name");
         return error.InvalidArg;
     };
-    return ext.globalRegistry().hasOp(std.mem.span(nm));
+    const found = ext.globalRegistry().hasOp(std.mem.span(nm)) catch |err| {
+        Err.setFmtIfEmpty("qs_ext_has_op: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
+    return if (found) 1 else 0;
 }
 
 fn implInvokeOp(name: ?[*:0]const u8, ctx: ?*ext.QsOpContext) AbiError!c_int {
@@ -266,8 +270,18 @@ fn implListOps(
     return 0;
 }
 
-fn implOpCount() usize {
-    return ext.globalRegistry().opCount();
+fn implOpCount(out_count: ?*usize) AbiError!c_int {
+    const out = out_count orelse {
+        Err.set("qs_ext_op_count: null out_count");
+        return error.InvalidArg;
+    };
+    const n = ext.globalRegistry().opCount() catch |err| {
+        out.* = 0;
+        Err.setFmtIfEmpty("qs_ext_op_count: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
+    out.* = n;
+    return 0;
 }
 
 // ── Always-Exported C ABI (`qs_*`, `qs_backend_*`, `qs_ext_*`) ───────────────
@@ -356,8 +370,8 @@ pub export fn qs_ext_freeze() callconv(.c) c_int {
     return Err.callStatus("qs_ext_freeze", mapStatus, implFreeze, .{});
 }
 
-pub export fn qs_ext_has_op(name: ?[*:0]const u8) callconv(.c) bool {
-    return Err.callOrDefault(bool, "qs_ext_has_op", false, implHasOp, .{name});
+pub export fn qs_ext_has_op(name: ?[*:0]const u8) callconv(.c) c_int {
+    return Err.callStatus("qs_ext_has_op", mapStatus, implHasOp, .{name});
 }
 
 pub export fn qs_ext_invoke_op(name: ?[*:0]const u8, ctx: ?*ext.QsOpContext) callconv(.c) c_int {
@@ -373,8 +387,8 @@ pub export fn qs_ext_list_ops(
     return Err.callStatus("qs_ext_list_ops", mapStatus, implListOps, .{ out_buf, buf_cap, out_count, out_required_bytes });
 }
 
-pub export fn qs_ext_op_count() callconv(.c) usize {
-    return Err.callValue(usize, implOpCount, .{});
+pub export fn qs_ext_op_count(out_count: ?*usize) callconv(.c) c_int {
+    return Err.callStatus("qs_ext_op_count", mapStatus, implOpCount, .{out_count});
 }
 
 /// Exhaustive list of always-exported C-ABI functions enforced by `cabi_error.auditExports`
@@ -447,10 +461,10 @@ pub const infallible_symbols = [_][]const u8{
     "qs_ext_arena_destroy",
     "qs_ext_arena_reset",
     "qs_ext_graph_destroy",
-    "qs_ext_op_count",
 };
 
-/// Additional MLX pool/stream helpers retained in `libquicksilver` from `src/mlx_compat/mlx.zig`.
+/// Ruled temporary allowlist (tracked in #396, Part of #296): additional MLX pool/stream helpers
+/// currently exported directly from `src/mlx_compat/mlx.zig`.
 pub const mlx_helper_symbols = [_][]const u8{
     "qs_mlx_prewarm_pool",
     "qs_mlx_commit_residency",

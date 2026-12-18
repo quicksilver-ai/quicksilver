@@ -640,6 +640,8 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     const idx = @intFromEnum(kind);
     if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire) != null) {
+        // Never `dlclose` after `qs_backend_plugin_init` has run: the image may have registered
+        // static state or pointers during init (same process-lifetime residency invariant as #263).
         return Error.AlreadyLoaded;
     }
     @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
@@ -877,25 +879,33 @@ pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
     return null;
 }
 
+/// Shared loader for C-ABI (`qs_backend_load`) and `cBackendLoad`: delegates to
+/// `loadBackendPlugin` and records non-`AlreadyLoaded` failures against the inferred
+/// `BackendKind` so built-in fallbacks stay blocked per the VL-E1 R12 contract.
+pub fn loadBackendPluginRecorded(path_z: [:0]const u8) Error!BackendKind {
+    return loadBackendPlugin(path_z) catch |err| {
+        if (err != Error.AlreadyLoaded) {
+            const basename = if (std.mem.lastIndexOfScalar(u8, path_z, '/')) |slash| path_z[slash + 1 ..] else path_z;
+            const suffix = if (std.mem.endsWith(u8, basename, ".dylib"))
+                ".dylib"
+            else if (std.mem.endsWith(u8, basename, ".so"))
+                ".so"
+            else if (builtin.os.tag == .macos)
+                ".dylib"
+            else
+                ".so";
+            const kind = backendKindForLibFilename(basename, suffix);
+            recordLoadFailure(kind, path_z, err);
+        }
+        return err;
+    };
+}
+
 // ── C ABI Helpers (exported via `src/mlx_compat/c_abi.zig` in `libquicksilver`) ──
 
 pub fn cBackendLoad(path_z: ?[*:0]const u8) c_int {
     const p = path_z orelse return -1;
-    const path = std.mem.span(p);
-    _ = loadBackendPlugin(path) catch |err| {
-        const basename = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| path[slash + 1 ..] else path;
-        const suffix = if (std.mem.endsWith(u8, basename, ".dylib"))
-            ".dylib"
-        else if (std.mem.endsWith(u8, basename, ".so"))
-            ".so"
-        else if (builtin.os.tag == .macos)
-            ".dylib"
-        else
-            ".so";
-        const kind = backendKindForLibFilename(basename, suffix);
-        recordLoadFailure(kind, path, err);
-        return -1;
-    };
+    _ = loadBackendPluginRecorded(std.mem.span(p)) catch return -1;
     return 0;
 }
 
