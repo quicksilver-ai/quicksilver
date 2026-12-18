@@ -1,15 +1,19 @@
 """Check a compiled model binary for MLX-C symbols Quicksilver does not export.
 
-The check runs `llvm-nm` on compiled objects, archives, libraries or
-executables and collects their undefined external symbols. Every `mlx_*`
-symbol the binary needs must be in Quicksilver's native export list. The
-default export list is `docs/MLX-COVERAGE.tsv` (`quicksilver_export ==
-"native"`); `--exports-lib` reads the defined `mlx_*` exports of a compiled
-library instead. Dynamic-loader symbols `dlopen`, `dlsym`, `dlvsym` and the
-macOS `dyld`/`CFBundle` lookup entrypoints fail closed because they resolve
-symbols by name at runtime. Missing tools, missing inputs, source files,
-unreadable objects, and binaries with no `mlx_*` symbols also fail closed as
-`unverified`.
+The check runs `llvm-nm --arch=all` over compiled objects, archives, libraries
+or executables and collects their undefined and defined external symbols across
+every architecture slice. Every `mlx_*` symbol a binary references at link time
+must be in the native export list of the built Quicksilver library passed with
+`--exports-lib <path>`. The library must define a `qs_ext_*` marker symbol so
+a stock MLX library cannot be passed as the allowlist. Each input must
+reference at least one `mlx_*` symbol, and no input may define an external
+`mlx_*` symbol itself (a copy of MLX code in the consumer is not a call into
+Quicksilver). Dynamic-loader symbols (`dlopen`, `dlsym`, `dlvsym` and the macOS
+`dyld`/`CFBundle` lookup entrypoints) fail closed because they resolve symbols
+by name at runtime. This check covers link-time `mlx_*` references only:
+runtime name lookups performed inside other libraries are not checked. Missing
+tools, missing inputs, source files, unreadable objects, and binaries with no
+`mlx_*` symbols also fail closed as `unverified`.
 """
 from pathlib import Path
 import argparse
@@ -17,21 +21,25 @@ import shutil
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-COVERAGE_TSV = ROOT / 'docs' / 'MLX-COVERAGE.tsv'
 DYNAMIC_LOADERS = {
-    'dlopen', 'dlsym', 'dlvsym',
-    'dlopen_preflight',
+    'dlopen', 'dlsym', 'dlvsym', 'dlopen_preflight', 'dlopen_from',
+    'dlopen_audited',
     'NSAddImage', 'NSLookupSymbolInImage', 'NSAddressOfSymbol',
     'NSCreateObjectFileImageFromFile', 'NSLinkModule',
     'NSLookupSymbolInModule',
+    'NSLookupAndBindSymbol', 'NSLookupAndBindSymbolWithHint',
+    'NSIsSymbolNameDefined', 'NSIsSymbolNameDefinedWithHint',
+    'NSIsSymbolNameDefinedInImage',
     'CFBundleGetFunctionPointerForName',
     'CFBundleGetFunctionPointersForNames',
+    'CFBundleGetDataPointerForName', 'CFBundleGetDataPointersForNames',
 }
 SOURCE_SUFFIXES = {
     '.zig', '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.m', '.mm',
     '.swift', '.s', '.txt', '.md',
 }
+UNDEFINED_FLAGS = ('--undefined-only', '--extern-only', '--arch=all')
+DEFINED_FLAGS = ('--defined-only', '--extern-only', '--arch=all')
 
 
 def fail(message):
@@ -39,14 +47,34 @@ def fail(message):
 
 
 def find_llvm_nm():
+    # On macOS resolve through /usr/bin/xcrun first so a spoofed llvm-nm or
+    # xcrun earlier on PATH cannot choose the tool that produces the evidence.
+    if sys.platform == 'darwin':
+        xcrun = '/usr/bin/xcrun' if Path('/usr/bin/xcrun').is_file() else 'xcrun'
+        try:
+            result = subprocess.run([xcrun, '-f', 'llvm-nm'], capture_output=True, text=True)
+        except OSError:
+            result = None
+        if result is not None and result.returncode == 0:
+            candidate = result.stdout.strip()
+            if candidate and Path(candidate).is_file():
+                return candidate
     found = shutil.which('llvm-nm')
     if found:
         return found
     if sys.platform == 'darwin':
-        result = subprocess.run(['xcrun', '-f', 'llvm-nm'], capture_output=True, text=True)
-        if result.returncode == 0 and result.stdout.strip():
-            return result.stdout.strip()
-    fail('llvm-nm not found on PATH (macOS falls back to xcrun -f llvm-nm)')
+        fail('llvm-nm not found (tried xcrun -f llvm-nm and PATH)')
+    fail('llvm-nm not found on PATH')
+
+
+def llvm_nm_version(llvm_nm):
+    result = subprocess.run([llvm_nm, '--version'], capture_output=True, text=True)
+    if result.returncode != 0:
+        fail(f'llvm-nm --version failed for {llvm_nm}: {result.stderr.strip()[-400:]}')
+    lines = result.stdout.strip().splitlines()
+    if not lines:
+        fail(f'llvm-nm --version produced no output for {llvm_nm}')
+    return lines[0].strip()
 
 
 def normalize_symbol(symbol):
@@ -55,7 +83,7 @@ def normalize_symbol(symbol):
         symbol = symbol.split('@', 1)[0]
     if symbol.startswith('_'):
         candidate = symbol[1:]
-        if candidate.startswith('mlx_') or candidate in DYNAMIC_LOADERS:
+        if candidate.startswith(('mlx_', 'qs_ext_')) or candidate in DYNAMIC_LOADERS:
             return candidate
     return symbol
 
@@ -80,42 +108,16 @@ def collect_symbols(llvm_nm, flags, path):
     for line in result.stdout.splitlines():
         text = line.strip()
         if not text or text.endswith(':'):
-            continue  # archive member header such as `foo.o:`
+            continue  # archive member or fat-slice header such as `foo.o:`
         symbols.add(normalize_symbol(text))
     return symbols
 
 
-def load_coverage_exports():
-    if not COVERAGE_TSV.is_file():
-        fail(f'cannot read export list {COVERAGE_TSV}')
-    lines = COVERAGE_TSV.read_text().splitlines()
-    if not lines:
-        fail(f'empty export list {COVERAGE_TSV}')
-    header = lines[0].split('\t')
-    if 'symbol' not in header or 'quicksilver_export' not in header:
-        fail(f'malformed export list header in {COVERAGE_TSV}')
-    symbol_col = header.index('symbol')
-    export_col = header.index('quicksilver_export')
-    exports = set()
-    for line in lines[1:]:
-        if not line.strip():
-            continue
-        fields = line.split('\t')
-        if len(fields) <= max(symbol_col, export_col):
-            fail(f'malformed export list row in {COVERAGE_TSV}')
-        if fields[export_col] == 'native':
-            symbol = fields[symbol_col].strip()
-            if not symbol.startswith('mlx_'):
-                fail(f'non-mlx export row in {COVERAGE_TSV}: {symbol}')
-            exports.add(symbol)
-    if not exports:
-        fail(f'empty native export list in {COVERAGE_TSV}')
-    return exports
-
-
 def load_lib_exports(llvm_nm, path):
     check_input(path)
-    defined = collect_symbols(llvm_nm, ('--defined-only', '--extern-only'), path)
+    defined = collect_symbols(llvm_nm, DEFINED_FLAGS, path)
+    if not any(s.startswith('qs_ext_') for s in defined):
+        fail(f'--exports-lib has no qs_ext_* Quicksilver marker symbol: {path}')
     exports = {s for s in defined if s.startswith('mlx_')}
     if not exports:
         fail(f'--exports-lib has no defined mlx_* symbols: {path}')
@@ -124,28 +126,39 @@ def load_lib_exports(llvm_nm, path):
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('binaries', nargs='+', type=Path, help='compiled objects, archives, libraries or executables')
-parser.add_argument('--exports-lib', type=Path, help='compiled library whose defined mlx_* symbols form the allowlist')
+parser.add_argument('--exports-lib', type=Path, required=True,
+                    help='compiled Quicksilver library whose defined mlx_* symbols form the allowlist')
 args = parser.parse_args()
 
 for binary in args.binaries:
     check_input(binary)
 llvm_nm = find_llvm_nm()
-exports = load_lib_exports(llvm_nm, args.exports_lib) if args.exports_lib else load_coverage_exports()
+version_line = llvm_nm_version(llvm_nm)
+print(f'llvm-nm: {llvm_nm} ({version_line})')
+exports = load_lib_exports(llvm_nm, args.exports_lib)
 
 undefined = set()
+mlx_symbols = set()
 for binary in args.binaries:
-    undefined.update(collect_symbols(llvm_nm, ('--undefined-only', '--extern-only'), binary))
+    defined = collect_symbols(llvm_nm, DEFINED_FLAGS, binary)
+    consumer_defined = sorted(s for s in defined if s.startswith('mlx_'))
+    if consumer_defined:
+        fail(f'consumer defines mlx_* symbols instead of calling Quicksilver: '
+             f'{", ".join(consumer_defined)} in {binary}')
+    input_undefined = collect_symbols(llvm_nm, UNDEFINED_FLAGS, binary)
+    input_mlx = {s for s in input_undefined if s.startswith('mlx_')}
+    if not input_mlx:
+        fail(f'no undefined mlx_* external symbols in {binary} (refusing vacuous pass)')
+    undefined.update(input_undefined)
+    mlx_symbols.update(input_mlx)
 
 loaders = sorted(undefined & DYNAMIC_LOADERS)
 if loaders:
     fail(f'dynamic symbol lookup is not allowed: {", ".join(loaders)}')
 
-mlx_symbols = {s for s in undefined if s.startswith('mlx_')}
-if not mlx_symbols:
-    fail('no undefined mlx_* external symbols found (refusing vacuous pass)')
-
 missing = sorted(mlx_symbols - exports)
 for name in missing:
     print(f'missing native {name}', file=sys.stderr)
-print(f'{len(mlx_symbols)-len(missing)}/{len(mlx_symbols)} mlx symbols exported')
+print(f'{len(mlx_symbols)-len(missing)}/{len(mlx_symbols)} link-time mlx_* references exported '
+      f'(runtime name lookups in other libraries are not checked)')
 sys.exit(bool(missing))

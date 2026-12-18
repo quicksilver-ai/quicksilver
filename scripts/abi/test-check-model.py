@@ -1,11 +1,15 @@
 """Regression tests for scripts/abi/check-model.py (compiled-binary symbol check).
 
-Compiles small consumer objects, archives and libraries in a temporary directory
-and checks their undefined MLX-C symbols with llvm-nm. Requires `zig`, `clang`
-(or `cc`) and `llvm-nm` (macOS resolves it through xcrun).
+Compiles small consumer objects, archives, libraries and executables in a
+temporary directory and checks their undefined and defined MLX-C symbols with
+`llvm-nm --arch=all`. Every check passes `--exports-lib` pointing at a mock
+Quicksilver library built here that exports a `qs_ext_*` marker and the
+expected `mlx_*` symbols. Requires `zig`, `clang` (or `cc`), `lipo` and
+`llvm-nm` (macOS resolves it through `xcrun -f llvm-nm`).
 """
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -14,6 +18,12 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve().parent / 'check-model.py'
+PROVIDER_SOURCE = (
+    'export fn qs_ext_test_marker() void {}\n'
+    'export fn mlx_add(x: c_int) c_int { return x + 1; }\n'
+    'export fn mlx_empty(x: c_int) c_int { return x; }\n'
+    'export fn mlx_test_library_only(x: c_int) c_int { return x; }\n'
+)
 
 
 def run_check(*paths, args=(), env=None):
@@ -27,7 +37,7 @@ def run_check(*paths, args=(), env=None):
 
 
 def find_c_compiler():
-    for candidate in (shutil.which('clang'), shutil.which('cc'), '/usr/bin/clang'):
+    for candidate in ('/usr/bin/clang', shutil.which('clang'), shutil.which('cc')):
         if candidate:
             return candidate
     raise RuntimeError('no clang/cc compiler found')
@@ -45,19 +55,47 @@ def links(candidate):
 
 
 def find_linking_cc():
-    for candidate in (shutil.which('cc'), shutil.which('clang'), '/usr/bin/clang'):
+    for candidate in ('/usr/bin/clang', shutil.which('cc'), shutil.which('clang')):
         if candidate and links(candidate):
             return candidate
     return None
 
 
+def find_zig():
+    zig = shutil.which('zig')
+    if not zig:
+        raise RuntimeError('zig not found on PATH')
+    return zig
+
+
 class CheckModelBinary(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.class_tmp = Path(tmp.name)
+        cls.zig = find_zig()
+        cls.provider = cls.build_library('provider', PROVIDER_SOURCE, dynamic=True)
+
+    @classmethod
+    def build_library(cls, name, source, dynamic=True):
+        src = cls.class_tmp / f'{name}.zig'
+        src.write_text(source)
+        lib = cls.class_tmp / (f'lib{name}.dylib' if dynamic else f'lib{name}.a')
+        result = subprocess.run(
+            [cls.zig, 'build-lib', str(src), '-dynamic' if dynamic else '-static',
+             f'-femit-bin={lib}'],
+            cwd=cls.class_tmp, capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f'cannot build {lib}: {result.stderr[-400:]}')
+        return lib
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.cc = find_c_compiler()
-        self.zig = shutil.which('zig') or 'zig'
 
     def write(self, name, text):
         path = self.tmp / name
@@ -75,15 +113,28 @@ class CheckModelBinary(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return obj
 
-    def compile_c_obj(self, name, text):
+    def compile_c_obj(self, name, text, arch=None):
         src = self.write(name + '.c', text)
         obj = self.tmp / (name + '.o')
-        result = subprocess.run(
-            [self.cc, '-c', str(src), '-o', str(obj)],
-            cwd=self.tmp, capture_output=True, text=True,
-        )
+        cmd = [self.cc, '-c', str(src), '-o', str(obj)]
+        if arch:
+            cmd[1:1] = ['-arch', arch]
+        result = subprocess.run(cmd, cwd=self.tmp, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         return obj
+
+    def check(self, *paths):
+        return run_check(*paths, args=('--exports-lib', self.provider))
+
+    def test_exports_lib_is_required(self):
+        obj = self.compile_c_obj('require_lib', (
+            'extern int mlx_add(int);\n'
+            'int use(int x) { return mlx_add(x); }\n'
+        ))
+        result = run_check(obj)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('--exports-lib', result.stderr)
+        self.assertNotIn('mlx symbols exported', result.stdout)
 
     def test_unexported_symbols_rejected_in_zig_object(self):
         # Direct, quoted, @extern, struct-field fn pointer and module path forms
@@ -103,7 +154,7 @@ class CheckModelBinary(unittest.TestCase):
             '}\n'
             'export const table: *const V = &.{ .f = mlx_unexported_field };\n'
         ))
-        result = run_check(obj)
+        result = self.check(obj)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         for name in (
             'mlx_unexported_quoted',
@@ -126,29 +177,32 @@ class CheckModelBinary(unittest.TestCase):
             '    return f(x) + g(x) + mlx_unexported_c(x) + mlx_add(x);\n'
             '}\n'
         ))
-        result = run_check(obj)
+        result = self.check(obj)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('missing native mlx_unexported_c', result.stderr)
         self.assertIn('missing native mlx_unexported_c_fp', result.stderr)
         self.assertNotIn('missing native mlx_add', result.stderr)
 
-    def test_exported_symbols_pass(self):
+    def test_exported_symbols_pass_and_print_tool_provenance(self):
         zig_obj = self.compile_zig_obj('ok_zig', (
             'extern "c" fn mlx_add(c_int) c_int;\n'
             'extern "c" fn mlx_empty(c_int) c_int;\n'
             'export fn use(x: c_int) c_int { return mlx_add(x) + mlx_empty(x); }\n'
         ))
-        result = run_check(zig_obj)
+        result = self.check(zig_obj)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('2/2 mlx symbols exported', result.stdout)
+        self.assertIn('2/2 link-time mlx_* references exported', result.stdout)
+        self.assertIn('runtime name lookups in other libraries are not checked', result.stdout)
+        first_line = result.stdout.splitlines()[0]
+        self.assertRegex(first_line, r'^llvm-nm: /\S+ \(.+\)$')
 
         c_obj = self.compile_c_obj('ok_c', (
             'extern int mlx_add(int);\n'
             'int use(int x) { return mlx_add(x); }\n'
         ))
-        result = run_check(c_obj)
+        result = self.check(c_obj)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('1/1 mlx symbols exported', result.stdout)
+        self.assertIn('1/1 link-time mlx_* references exported', result.stdout)
 
     def test_archive_members_are_checked(self):
         obj = self.compile_c_obj('member', (
@@ -159,9 +213,70 @@ class CheckModelBinary(unittest.TestCase):
         ar = shutil.which('ar') or '/usr/bin/ar'
         result = subprocess.run([ar, 'rcs', str(archive), str(obj)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        check = run_check(archive)
+        check = self.check(archive)
         self.assertNotEqual(check.returncode, 0, check.stdout + check.stderr)
         self.assertIn('missing native mlx_unexported_archive', check.stderr)
+
+    def test_universal_binary_non_host_slice_is_checked(self):
+        # A fat file must be inspected in every architecture slice, not only
+        # the host slice that llvm-nm prints by default.
+        lipo = shutil.which('lipo') or '/usr/bin/lipo'
+        if not Path(lipo).is_file():
+            self.fail('lipo not found (required for universal binary test)')
+        host = platform.machine()
+        other = 'x86_64' if host != 'x86_64' else 'arm64'
+        ok_src = 'extern int mlx_add(int);\nint use(int x) { return mlx_add(x); }\n'
+        bad_src = (
+            'extern int mlx_add(int);\n'
+            'extern int mlx_unexported_fat(int);\n'
+            'int use(int x) { return mlx_unexported_fat(x) + mlx_add(x); }\n'
+        )
+        host_ok = self.compile_c_obj('fat_host_ok', ok_src, arch=host)
+        other_ok = self.compile_c_obj('fat_other_ok', ok_src, arch=other)
+        good_fat = self.tmp / 'good_fat.o'
+        result = subprocess.run(
+            [lipo, '-create', str(host_ok), str(other_ok), '-output', str(good_fat)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        good_check = self.check(good_fat)
+        self.assertEqual(good_check.returncode, 0, good_check.stdout + good_check.stderr)
+        self.assertIn('1/1 link-time mlx_* references exported', good_check.stdout)
+
+        other_bad = self.compile_c_obj('fat_other_bad', bad_src, arch=other)
+        bad_fat = self.tmp / 'bad_fat.o'
+        result = subprocess.run(
+            [lipo, '-create', str(host_ok), str(other_bad), '-output', str(bad_fat)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bad_check = self.check(bad_fat)
+        self.assertNotEqual(bad_check.returncode, 0, bad_check.stdout + bad_check.stderr)
+        self.assertIn('missing native mlx_unexported_fat', bad_check.stderr)
+        self.assertNotIn('missing native mlx_add', bad_check.stderr)
+
+    def test_consumer_defined_mlx_symbols_rejected(self):
+        # A consumer that carries its own copy of MLX code defines mlx_* itself.
+        obj = self.compile_c_obj('defines_mlx', (
+            'int mlx_consumer_copy(int x) { return x + 1; }\n'
+            'extern int mlx_add(int);\n'
+            'int use(int x) { return mlx_consumer_copy(x) + mlx_add(x); }\n'
+        ))
+        result = self.check(obj)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('unverified:', result.stderr)
+        self.assertIn('consumer defines mlx_* symbols', result.stderr)
+        self.assertIn('mlx_consumer_copy', result.stderr)
+        self.assertNotIn('missing native mlx_add', result.stderr)
+
+        archive = self.tmp / 'libdefines.a'
+        ar = shutil.which('ar') or '/usr/bin/ar'
+        added = subprocess.run([ar, 'rcs', str(archive), str(obj)], capture_output=True, text=True)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        archive_check = self.check(archive)
+        self.assertNotEqual(archive_check.returncode, 0, archive_check.stdout + archive_check.stderr)
+        self.assertIn('consumer defines mlx_* symbols', archive_check.stderr)
+        self.assertIn('mlx_consumer_copy', archive_check.stderr)
 
     def test_dynamic_loader_fails_closed(self):
         obj = self.compile_c_obj('loader', (
@@ -173,81 +288,114 @@ class CheckModelBinary(unittest.TestCase):
             '    return dlsym(h, "mlx_add") != 0 && mlx_add(x) > 0;\n'
             '}\n'
         ))
-        result = run_check(obj)
+        result = self.check(obj)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('unverified:', result.stderr)
         self.assertIn('dynamic symbol lookup', result.stderr)
         self.assertNotIn('mlx symbols exported', result.stdout)
 
+    def test_additional_dynamic_loaders_fail_closed(self):
+        names = (
+            'NSLookupAndBindSymbol',
+            'NSLookupAndBindSymbolWithHint',
+            'NSIsSymbolNameDefined',
+            'NSIsSymbolNameDefinedWithHint',
+            'NSIsSymbolNameDefinedInImage',
+            'CFBundleGetDataPointerForName',
+            'CFBundleGetDataPointersForNames',
+            'dlopen_from',
+            'dlopen_audited',
+        )
+        for name in names:
+            with self.subTest(loader=name):
+                obj = self.compile_c_obj(f'loader_{name}', (
+                    'extern int mlx_add(int);\n'
+                    f'extern void *{name}(void);\n'
+                    f'int use(int x) {{ return {name}() != 0 && mlx_add(x) > 0; }}\n'
+                ))
+                result = self.check(obj)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('unverified:', result.stderr)
+                self.assertIn('dynamic symbol lookup', result.stderr)
+                self.assertIn(name, result.stderr)
+                self.assertNotIn('mlx symbols exported', result.stdout)
+
     def test_vacuous_binary_fails_closed(self):
         obj = self.compile_c_obj('empty_consumer', 'int use(int x) { return x + 1; }\n')
-        result = run_check(obj)
+        result = self.check(obj)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('unverified:', result.stderr)
         self.assertIn('no undefined mlx_* external symbols', result.stderr)
+
+    def test_each_input_must_reference_mlx_symbols(self):
+        good = self.compile_c_obj('good_input', (
+            'extern int mlx_add(int);\n'
+            'int use(int x) { return mlx_add(x); }\n'
+        ))
+        unrelated = self.compile_c_obj('unrelated_input', 'int use(int x) { return x + 1; }\n')
+        for order in ((good, unrelated), (unrelated, good)):
+            with self.subTest(order=[p.name for p in order]):
+                result = self.check(*order)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('unverified:', result.stderr)
+                self.assertIn('no undefined mlx_* external symbols', result.stderr)
+                self.assertIn('unrelated_input.o', result.stderr)
+                self.assertNotIn('mlx symbols exported', result.stdout)
 
     def test_source_and_invalid_inputs_fail_closed(self):
         zig_src = self.write('model.zig', 'export fn use() void { _ = mlx.mlx_add; }\n')
         c_src = self.write('model.c', 'extern int mlx_unexported_src(int);\nint use(void) { return mlx_unexported_src(1); }\n')
         missing = self.tmp / 'does_not_exist.o'
         for path in (zig_src, c_src, missing, self.tmp):
-            result = run_check(path)
+            result = self.check(path)
             self.assertNotEqual(result.returncode, 0, f'{path}: {result.stdout}{result.stderr}')
             self.assertIn('unverified:', result.stderr)
             self.assertNotIn('mlx symbols exported', result.stdout)
         # A file with a binary-like extension that is not an object also fails.
         junk = self.write('junk.o', 'not an object file\n')
-        result = run_check(junk)
+        result = self.check(junk)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('unverified:', result.stderr)
         self.assertIn('llvm-nm failed', result.stderr)
 
     def test_exports_lib_allowlist(self):
-        provider_src = self.write('provider.zig', (
-            'export fn mlx_test_library_only(x: c_int) c_int { return x; }\n'
-            'export fn mlx_add(x: c_int) c_int { return x + 1; }\n'
-        ))
-        provider = self.tmp / 'libprovider.dylib'
-        result = subprocess.run(
-            [self.zig, 'build-lib', str(provider_src), '-dynamic', f'-femit-bin={provider}'],
-            cwd=self.tmp, capture_output=True, text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-
         consumer_ok = self.compile_c_obj('consumer_lib_ok', (
             'extern int mlx_test_library_only(int);\n'
             'extern int mlx_add(int);\n'
             'int use(int x) { return mlx_test_library_only(x) + mlx_add(x); }\n'
         ))
-        # Library-only symbol is not in the default coverage allowlist.
-        default_check = run_check(consumer_ok)
-        self.assertNotEqual(default_check.returncode, 0, default_check.stdout + default_check.stderr)
-        self.assertIn('missing native mlx_test_library_only', default_check.stderr)
-        lib_check = run_check(consumer_ok, args=('--exports-lib', provider))
+        lib_check = self.check(consumer_ok)
         self.assertEqual(lib_check.returncode, 0, lib_check.stdout + lib_check.stderr)
-        self.assertIn('2/2 mlx symbols exported', lib_check.stdout)
+        self.assertIn('2/2 link-time mlx_* references exported', lib_check.stdout)
 
         consumer_bad = self.compile_c_obj('consumer_lib_bad', (
             'extern int mlx_test_library_only(int);\n'
             'extern int mlx_unexported_op(int);\n'
             'int use(int x) { return mlx_test_library_only(x) + mlx_unexported_op(x); }\n'
         ))
-        bad_check = run_check(consumer_bad, args=('--exports-lib', provider))
+        bad_check = self.check(consumer_bad)
         self.assertNotEqual(bad_check.returncode, 0, bad_check.stdout + bad_check.stderr)
         self.assertIn('missing native mlx_unexported_op', bad_check.stderr)
         self.assertNotIn('missing native mlx_test_library_only', bad_check.stderr)
 
         # A library with no mlx_* exports fails closed instead of allowing nothing.
-        plain_src = self.write('plain.c', 'int plain_fn(int x) { return x; }\n')
-        plain_lib = self.tmp / 'libplain.a'
-        result = subprocess.run(
-            [self.zig, 'build-lib', str(plain_src), '-static', f'-femit-bin={plain_lib}'],
-            cwd=self.tmp, capture_output=True, text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        plain_lib = self.build_library('plain', 'export fn plain_fn(x: c_int) c_int { return x; }\n', dynamic=False)
         empty_check = run_check(consumer_ok, args=('--exports-lib', plain_lib))
         self.assertNotEqual(empty_check.returncode, 0, empty_check.stdout + empty_check.stderr)
         self.assertIn('unverified:', empty_check.stderr)
+
+        # A stock MLX-like library defining mlx_* without a qs_ext_* marker is
+        # not a Quicksilver library and must fail closed.
+        nomarker = self.build_library(
+            'nomarker',
+            'export fn mlx_add(x: c_int) c_int { return x + 1; }\n',
+            dynamic=True,
+        )
+        nomarker_check = run_check(consumer_ok, args=('--exports-lib', nomarker))
+        self.assertNotEqual(nomarker_check.returncode, 0, nomarker_check.stdout + nomarker_check.stderr)
+        self.assertIn('unverified:', nomarker_check.stderr)
+        self.assertIn('qs_ext_', nomarker_check.stderr)
+        self.assertNotIn('mlx symbols exported', nomarker_check.stdout)
 
     def test_executable_is_checked(self):
         linker = find_linking_cc()
@@ -264,7 +412,7 @@ class CheckModelBinary(unittest.TestCase):
         )
         if result.returncode != 0:
             self.fail(f'cannot link executable with dynamic lookup: {result.stderr[-200:]}')
-        check = run_check(exe)
+        check = self.check(exe)
         self.assertNotEqual(check.returncode, 0, check.stdout + check.stderr)
         self.assertIn('missing native mlx_unexported_exe', check.stderr)
 
@@ -279,12 +427,43 @@ class CheckModelBinary(unittest.TestCase):
             '    return NSLookupSymbolInImage(image, "_mlx_add", 0) != 0 && mlx_add(x) > 0;\n'
             '}\n'
         ))
-        result = run_check(obj)
+        result = self.check(obj)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('unverified:', result.stderr)
         self.assertIn('dynamic symbol lookup', result.stderr)
         self.assertIn('NSLookupSymbolInImage', result.stderr)
         self.assertNotIn('mlx symbols exported', result.stdout)
+
+    def test_macos_ignores_spoofed_llvm_nm_on_path(self):
+        if sys.platform != 'darwin':
+            self.fail('xcrun -f llvm-nm resolution is macOS-only; run this suite on macOS')
+        fakebin = self.tmp / 'fakebin'
+        fakebin.mkdir()
+        fake_nm = fakebin / 'llvm-nm'
+        fake_nm.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "--version" ]; then echo "llvm-nm fake"; exit 0; fi\n'
+            'echo _mlx_add\n'
+        )
+        fake_nm.chmod(0o755)
+        fake_xcrun = fakebin / 'xcrun'
+        fake_xcrun.write_text(f'#!/bin/sh\necho {fake_nm}\n')
+        fake_xcrun.chmod(0o755)
+        obj = self.compile_c_obj('spoof_consumer', (
+            'extern int mlx_add(int);\n'
+            'extern int mlx_unexported_spoof(int);\n'
+            'int use(int x) { return mlx_add(x) + mlx_unexported_spoof(x); }\n'
+        ))
+        result = run_check(
+            obj, args=('--exports-lib', self.provider),
+            env={'PATH': f'{fakebin}:{os.environ.get("PATH", "")}'},
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('missing native mlx_unexported_spoof', result.stderr)
+        first_line = result.stdout.splitlines()[0]
+        self.assertTrue(first_line.startswith('llvm-nm: /'), first_line)
+        self.assertNotIn('fake', first_line)
+        self.assertRegex(first_line, r'^llvm-nm: /\S+ \(.+\)$')
 
 
 if __name__ == '__main__':
