@@ -45,6 +45,7 @@
       "requires_shape": false,
       "global_tests": [
         "caveat:float_law_l1_l2_l3",
+        "caveat:float_law_l1_fptrunc_bf16",
         "caveat:float_law_l4_simd_sum_one",
         "caveat:float_law_l5_broadcast",
         "caveat:float_ftz_subnormal_results"

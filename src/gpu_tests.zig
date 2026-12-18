@@ -5630,6 +5630,6 @@ test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves retur
     }
 }
 
-test {
+comptime {
     _ = @import("law_probes.zig");
 }
