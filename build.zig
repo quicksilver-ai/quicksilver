@@ -10,12 +10,9 @@
 //! - `zig build gpu-test-build`: builds `zig-out/bin/quicksilver-gpu-test` without running it
 
 const std = @import("std");
+const metallibs = @import("build/metallibs.zig");
 
-pub const PrecompiledMetalShader = struct {
-    path: []const u8,
-    /// Comma-separated math modes to precompile for this shader.
-    modes: []const u8,
-};
+pub const PrecompiledMetalShader = metallibs.PrecompiledMetalShader;
 
 pub const precompiled_metal_shaders = [_]PrecompiledMetalShader{
     .{ .path = "src/metal/qs_ops.metal", .modes = "fast,precise" },
@@ -36,18 +33,9 @@ pub fn attachPrecompiledMetallibs(
     precompile_metal: bool,
 ) void {
     if (precompile_metal and target.result.os.tag == .macos) {
-        const cmd = b.addSystemCommand(&.{"bash"});
-        cmd.setName("precompile-metallibs");
-        cmd.addFileArg(qs_root.path(b, "scripts/precompile_metallibs.sh"));
-        const out_dir = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
-        cmd.addArg("--depfile");
-        _ = cmd.addDepFileOutputArg("precompiled_metallibs.d");
-        for (precompiled_metal_shaders) |shader| {
-            cmd.addArg("--shader");
-            cmd.addFileArg2(qs_root.path(b, shader.path), .{ .suffix = b.fmt(":{s}", .{shader.modes}) });
-        }
+        const precompile = metallibs.addPrecompileStep(b, qs_root, &precompiled_metal_shaders);
         const precompiled_mod = b.createModule(.{
-            .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
+            .root_source_file = precompile.out_dir.path(b, "precompiled_metallibs.zig"),
             .target = target,
             .optimize = optimize,
         });
