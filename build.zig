@@ -238,6 +238,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_cpu.step);
     b.step("qs-test", "Run Quicksilver headless tests").dependOn(&run_cpu.step);
 
+    // Command buffer lifecycle refusals belong to src/encoder.zig only (#392 slice B).
+    const cmdbuf_refusal_cmd = b.addSystemCommand(&.{"bash"});
+    cmdbuf_refusal_cmd.setName("check-cmdbuf-refusals");
+    cmdbuf_refusal_cmd.addFileArg(b.path("scripts/check-cmdbuf-refusals.sh"));
+    test_step.dependOn(&cmdbuf_refusal_cmd.step);
+
     const qd_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/tests.zig"),
         .target = target,

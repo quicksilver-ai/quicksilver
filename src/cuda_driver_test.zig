@@ -119,6 +119,91 @@ test "CUDA driver: synchronous dispatch retains encoded resources" {
     try expect(result.sliceAs(u32, 1).?[0] == 123456);
 }
 
+test "CUDA driver: cmd lifecycle refusals are identical to every other backend (K01-K05)" {
+    // Owners audit area 4 (#392), slice B: CUDA used to own its own copy of these refusals
+    // (cuda.zig submitted/encoding flags). They now come from src/encoder.zig before any driver
+    // call, so the same illegal moves return the same typed errors here as on Metal.
+    errdefer std.debug.print("CUDA: {s}\n", .{cuda.vtable.lastError()});
+    var dev = try Device.initBackend(.cuda);
+    defer dev.deinit();
+    var stream = try dev.createStream();
+    defer stream.deinit();
+    var ev = try dev.createEvent();
+    defer ev.deinit();
+    var pool = try @import("pool.zig").SlabPool.init(std.testing.allocator, dev, stream);
+    defer pool.deinit();
+    const source =
+        \\extern "C" __global__ void noop(unsigned* out) {
+        \\  out[0] = 1;
+        \\}
+    ;
+    var pipeline = try dev.compileKernel(.cuda_c, source, "noop", .precise);
+    defer pipeline.deinit();
+    var result = try Buffer.allocDomain(dev, 4, .unified_shared);
+    defer result.deinit();
+
+    // K01: wait before commit.
+    {
+        var cb = try Command.begin(stream, false);
+        try expectError(error.CommandBufferExecutionFailed, cb.wait());
+        cb.release();
+    }
+    // K02: second commit (returns CommandBufferCommitFailed instead of CUDA's own flag check).
+    {
+        var cb = try Command.begin(stream, false);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pipeline);
+        try enc.setBuffer(result.raw, 0, 0);
+        enc.end();
+        try cb.signalSharedEvent(ev, 1);
+        try cb.commitAsync();
+        try expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        _ = try cb.wait();
+    }
+    // K03: second encoder while one is open.
+    {
+        var cb = try Command.begin(stream, false);
+        var enc = try cb.beginCompute();
+        try expectError(error.EncoderBeginFailed, cb.beginCompute());
+        try expectError(error.EncoderBeginFailed, cb.beginComputeConcurrent());
+        try expectError(error.EncoderBeginFailed, cb.signalSharedEvent(ev, 1));
+        enc.end();
+        try expectError(error.CommandBufferExecutionFailed, cb.wait());
+        cb.release();
+    }
+    // K04: commit with an open encoder.
+    {
+        var cb = try Command.begin(stream, false);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pipeline);
+        try expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        try expectError(error.CommandBufferCommitFailed, cb.commitAndWait());
+        enc.end();
+        cb.release();
+    }
+    // K05: dispatch with no pipeline.
+    {
+        var cb = try Command.begin(stream, false);
+        var enc = try cb.beginCompute();
+        try expectError(error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try expectError(error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        enc.setPipeline(pipeline);
+        enc.end();
+        cb.release();
+    }
+    // A failed backend commit stays committed, so release drains, and a stale copy is refused.
+    {
+        var cb = try Command.begin(stream, false);
+        var copy = cb;
+        var moved = cb.move();
+        cb.release(); // moved-from copy: no-op
+        try expect(moved.lifecycle() != null);
+        moved.release();
+        copy.release(); // stale copy after done: no-op
+        try expect(copy.lifecycle() == null);
+    }
+}
+
 test "CUDA unavailable: missing driver returns a diagnostic" {
     if (std.c.getenv("QS_TEST_NO_CUDA") == null) return error.SkipZigTest;
     try expectError(error.UnsupportedOperation, Device.initBackend(.cuda));

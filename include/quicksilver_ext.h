@@ -140,6 +140,9 @@ typedef struct QsOpContext {
     uint32_t abi_version;
     int32_t backend_kind;
     void* device_raw;
+    // Borrowed: the encoder of the host's open command buffer for the duration of this invoke
+    // call only. A plugin must encode through it and must NOT end it or commit/release its
+    // command buffer; the host owner does that.
     void* encoder_raw;
     void* arena_raw;
     void* replay_graph_raw;

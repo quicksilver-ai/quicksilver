@@ -366,7 +366,6 @@ const Command = struct {
     }
     fn drain(c: *Command) Error!void {
         if (c.completed) return;
-        if (!c.submitted) return error.CommandBufferExecutionFailed;
         const s = c.stream;
         try s.d.push();
         defer s.d.pop();
@@ -383,7 +382,6 @@ fn cmdBegin(p: H, _: bool) Error!H {
 }
 fn beginCompute(p: H) Error!H {
     const c = as(Command,p);
-    if (c.submitted or c.encoding) return error.EncoderBeginFailed;
     c.bindings = .{};
     c.encoding = true;
     return p;
@@ -417,7 +415,6 @@ fn setShared(p: H,len: usize,slot: u32) void {
 fn launch(p: H,grid: [3]u32,block: [3]u32) void {
     const c = as(Command,p);
     if (c.failure != null) return;
-    if (!c.encoding or c.submitted) { c.failure = error.EncoderBeginFailed; return; }
     const k = c.bindings.kernel orelse { c.failure = error.FunctionNotFound; return; };
     for (grid,block) |g,b| {
         if (g == 0 or b == 0) { c.failure = error.InvalidShape; return; }
@@ -441,7 +438,6 @@ fn launchThreads(p: H,threads: [3]u32,block: [3]u32) void {
 fn commit(p: H) Error!void {
     const c = as(Command,p);
     if (c.failure) |err| return err;
-    if (c.submitted or c.encoding) return error.CommandBufferCommitFailed;
     const s = c.stream;
     try s.d.push();
     defer s.d.pop();

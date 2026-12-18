@@ -298,6 +298,7 @@ pub const ReplayGraph = struct {
         barrier_mode: BarrierMode,
     ) Error!void {
         if (self.baked_valid and
+            enc.isEncoding() and
             enc.raw != null and
             enc.recorder == null and
             enc.vt.encReplayBatch != null and
@@ -358,7 +359,7 @@ pub const ReplayGraph = struct {
             }
             const start = cmd.binding_start;
             const end = start + cmd.binding_count;
-            if (enc.raw != null and enc.recorder == null and enc.vt.encSetBuffers != null) {
+            if (enc.isEncoding() and enc.raw != null and enc.recorder == null and enc.vt.encSetBuffers != null) {
                 const raw_enc = enc.raw.?;
                 const set_bufs_fn = enc.vt.encSetBuffers.?;
                 var run_bufs: [types.MAX_METAL_BUFFERS]*anyopaque = undefined;

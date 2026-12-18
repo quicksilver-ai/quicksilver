@@ -4459,3 +4459,99 @@ test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
         try std.testing.expectEqual(qs.backend.MatrixAccel.apple_nax, ctx.dev.info.matrix_accel);
     }
 }
+
+test "gpu: cmd lifecycle K01-K07 return typed errors instead of hanging, aborting or segfaulting" {
+    // Owners audit area 4 (#392), slice B rows K01-K07. On origin/main K01 hangs, K02/K03/K04
+    // abort the process and K05 segfaults; each must now return its typed error from
+    // src/encoder.zig before any backend call.
+    const allocator = std.testing.allocator;
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_cmd_lifecycle_noop(device uint* out [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+        \\    if (id == 0) out[0] = 1;
+        \\}
+    ;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    var pipe = try ctx.dev.compileKernel(.msl, msl, "qs_cmd_lifecycle_noop", .precise);
+    defer pipe.deinit();
+    var arena = try ctx.createArena(4096);
+    defer arena.deinit();
+    const buf = try arena.allocTensor(&.{ 1, 1 }, .uint32);
+    var ev = try ctx.dev.createEvent();
+    defer ev.deinit();
+
+    // K01: wait before commit returns CommandBufferExecutionFailed (previously hung forever).
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
+        cb.release();
+    }
+
+    // K02: second commit returns CommandBufferCommitFailed (previously aborted the process).
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pipe);
+        try enc.setBuffer(buf.host_ptr.?, 0, 0);
+        enc.end();
+        try cb.signalSharedEvent(ev, 1);
+        try cb.commitAsync();
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        _ = try cb.wait();
+    }
+
+    // K03: second encoder while one is open returns EncoderBeginFailed (previously aborted).
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginCompute());
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginComputeConcurrent());
+        // K09-adjacent: an event while an encoder is open is refused on every backend.
+        try std.testing.expectError(error.EncoderBeginFailed, cb.signalSharedEvent(ev, 2));
+        enc.end();
+        try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
+        cb.release();
+    }
+
+    // K04: commit with an open encoder returns CommandBufferCommitFailed (previously aborted).
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pipe);
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAndWait());
+        enc.end();
+        cb.release();
+    }
+
+    // K05: dispatch with no pipeline returns FunctionNotFound (previously segfaulted).
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        // A pipeline bound after the refusal makes the same encoder usable.
+        enc.setPipeline(pipe);
+        enc.end();
+        cb.release();
+    }
+
+    // K06: llm.Step has no phase field; its state is the command buffer's.
+    {
+        var scratch = try ctx.createArena(64 * 1024);
+        defer scratch.deinit();
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        const mark = scratch.mark();
+        try step.submit();
+        try std.testing.expectError(error.CommandBufferCommitFailed, step.submit());
+        try std.testing.expectError(error.EncoderBeginFailed, step.add(buf, buf));
+        _ = try step.wait();
+        try std.testing.expectError(error.CommandBufferExecutionFailed, step.wait());
+        step.deinit();
+        step.deinit(); // second deinit: restore is a no-op, mark is null
+        try std.testing.expectEqual(mark.offset, scratch.mark().offset);
+    }
+}

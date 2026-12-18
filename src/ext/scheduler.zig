@@ -10,8 +10,9 @@
 //!   `abortRound()` is rejected so two tickets can never share a `signal_value`.
 //! - `committed_timeline` only advances inside `submitAsync` AFTER `cb.commitAsync()` succeeds,
 //!   and checks against `u64` overflow (`maxInt(u64)`), so `abortRound()` leaves no dangling wait.
-//! - `submitAsync` takes `cb: *CommandBuffer`, moves ownership into `inflight[slot]`, and clears
-//!   `cb.raw = null` so caller `errdefer cb.release()` can never double-release.
+//! - `submitAsync` takes `cb: *CommandBuffer`, moves ownership into `inflight[slot]` with
+//!   `cb.move()` (clears `raw`, `state` and `gen`), so caller `errdefer cb.release()` can never
+//!   double-release or touch the scheduler's in-flight buffer.
 //! - `waitSlot` always clears `inflight[slot] = null` (even on execution error); GPU execution
 //!   failure marks the timeline `poisoned = true`, blocking new acquisitions/commits until all
 //!   in-flight work is drained and `resetTimeline(dev)` installs a fresh event timeline.
@@ -164,8 +165,8 @@ pub const DoubleBufferedScheduler = struct {
     }
 
     /// Submit `cb` asynchronously for `ticket.slot`, consuming the active recording reservation,
-    /// transferring command buffer ownership into the scheduler (`cb.raw` is nulled on success),
-    /// and advancing `committed_timeline` strictly by 1.
+    /// transferring command buffer ownership into the scheduler (`cb.move()` clears the caller's
+    /// handle on success), and advancing `committed_timeline` strictly by 1.
     pub fn submitAsync(self: *DoubleBufferedScheduler, ticket: RoundTicket, cb: *CommandBuffer) Error!void {
         if (self.poisoned) return Error.UnsupportedOperation;
         const rec = self.recording_slot orelse return Error.UnsupportedOperation;
@@ -180,8 +181,7 @@ pub const DoubleBufferedScheduler = struct {
         if (cb.raw == null) return Error.CommandBufferCommitFailed;
         try cb.commitAsync();
         self.recording_slot = null;
-        self.inflight[ticket.slot] = cb.*;
-        cb.raw = null;
+        self.inflight[ticket.slot] = cb.move();
         self.committed_timeline = ticket.signal_value;
         self.emitTrace(.{
             .op = .commit,

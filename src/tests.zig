@@ -1449,18 +1449,18 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectEqual(@as(u64, 1), t1.signal_value);
 
         // Stale aborted ticket t0 MUST be rejected.
-        var cb_stale: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4001) };
+        var cb_stale = qs.CommandBuffer.makeForTest(&Mock.vtable, @ptrFromInt(0x4001));
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &cb_stale));
         try std.testing.expect(cb_stale.raw != null);
 
         // Commit slot 1 -> committed_timeline advances to 1.
-        var cb1: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4002) };
+        var cb1 = qs.CommandBuffer.makeForTest(&Mock.vtable, @ptrFromInt(0x4002));
         try sched.submitAsync(t1, &cb1);
         try std.testing.expect(cb1.raw == null);
         try std.testing.expectEqual(@as(u64, 1), sched.committed_timeline);
 
         // Double commit of t1 MUST be rejected.
-        var cb_dup: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4003) };
+        var cb_dup = qs.CommandBuffer.makeForTest(&Mock.vtable, @ptrFromInt(0x4003));
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t1, &cb_dup));
 
         // Overlapped acquisition on slot 0 while slot 1 is still in flight.
@@ -1473,11 +1473,11 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         // Forged repeated signal_value=1 MUST be rejected.
         var forged = t2;
         forged.signal_value = 1;
-        var cb_forged: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4004) };
+        var cb_forged = qs.CommandBuffer.makeForTest(&Mock.vtable, @ptrFromInt(0x4004));
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(forged, &cb_forged));
 
         // Commit slot 0 -> committed_timeline advances to 2.
-        var cb2: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4005) };
+        var cb2 = qs.CommandBuffer.makeForTest(&Mock.vtable, @ptrFromInt(0x4005));
         try sched.submitAsync(t2, &cb2);
         try std.testing.expectEqual(@as(u64, 2), sched.committed_timeline);
 
@@ -1514,7 +1514,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
         const old_ev_raw = sched.event.raw;
         const t0 = try sched.beginRound();
-        var cb0: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4010) };
+        var cb0 = qs.CommandBuffer.makeForTest(&Mock.vtable, @ptrFromInt(0x4010));
         try sched.submitAsync(t0, &cb0);
 
         Mock.fail_wait = true;
@@ -1530,7 +1530,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expect(sched.event.raw != old_ev_raw);
 
         const t1 = try sched.beginRound();
-        var cb1: qs.CommandBuffer = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x4011) };
+        var cb1 = qs.CommandBuffer.makeForTest(&Mock.vtable, @ptrFromInt(0x4011));
         try sched.submitAsync(t1, &cb1);
 
         const expected_recovery =
@@ -1551,6 +1551,26 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         defer sched.deinit();
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
+    }
+
+    // 4. R2-5 moved-from copy: `submitAsync` moves the buffer, and the caller's
+    //    `errdefer cb.release()` runs on the moved-from copy. It must be a no-op, and the
+    //    scheduler's in-flight buffer must stay committed and wait correctly.
+    {
+        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        defer sched.deinit();
+        const t = try sched.beginRound();
+        var cb = qs.CommandBuffer.makeForTest(&Mock.vtable, @ptrFromInt(0x4020));
+        try sched.submitAsync(t, &cb);
+        try std.testing.expect(cb.raw == null);
+        try std.testing.expect(cb.state == null);
+        try std.testing.expect(cb.lifecycle() == null);
+        try std.testing.expectEqual(qs.encoder.Lifecycle.committed, sched.inflight[t.slot].?.lifecycle().?);
+        cb.release(); // no-op: the caller's errdefer on the moved-from copy
+        try std.testing.expectEqual(qs.encoder.Lifecycle.committed, sched.inflight[t.slot].?.lifecycle().?);
+        try std.testing.expectEqual(qs.encoder.Lifecycle.committed, sched.inflight[t.slot].?.lifecycle().?);
+        _ = try sched.waitSlot(t.slot);
+        try std.testing.expect(sched.inflight[t.slot] == null);
     }
 }
 
@@ -2990,4 +3010,392 @@ test "D09 (#302): Metal NAX eligibility matches MLX rule (macOS 26.2+ and arch g
     try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "999"));
     try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g2?s"));
     try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g17"));
+}
+
+test "cmd lifecycle: full state table, zero backend calls on refusals, stale and moved-from copies, failed backend calls" {
+    const FakeVt = struct {
+        var calls: usize = 0;
+        var enc_ended: usize = 0;
+        var released: usize = 0;
+        var fail_begin_compute: bool = false;
+        var fail_commit_async: bool = false;
+        var fail_commit_and_wait: bool = false;
+        var fail_wait: bool = false;
+
+        fn reset() void {
+            calls = 0;
+            enc_ended = 0;
+            released = 0;
+            fail_begin_compute = false;
+            fail_commit_async = false;
+            fail_commit_and_wait = false;
+            fail_wait = false;
+        }
+        fn deviceInitDefault(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+            calls += 1;
+            return @ptrFromInt(0x3000);
+        }
+        fn deviceRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x3100);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            return .{ .raw = @ptrFromInt(0x1000), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return @ptrFromInt(0x1100);
+        }
+        fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+            return buf;
+        }
+        fn bufferRelease(_: *anyopaque) void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return .{ .raw = @ptrFromInt(0x1200), .max_threads_per_block = 1024, .warp_size = 32 };
+        }
+        fn kernelRelease(_: *anyopaque) void {}
+        fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x2000);
+        }
+        fn eventRelease(_: *anyopaque) void {}
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            calls += 1;
+            return @ptrFromInt(0x4000);
+        }
+        fn cmdWaitEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {
+            calls += 1;
+        }
+        fn cmdSignalEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {
+            calls += 1;
+        }
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            calls += 1;
+            if (fail_begin_compute) return qs.Error.EncoderBeginFailed;
+            return @ptrFromInt(0x4100);
+        }
+        fn encSetKernel(_: *anyopaque, _: *anyopaque) void {
+            calls += 1;
+        }
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {
+            calls += 1;
+        }
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {
+            calls += 1;
+        }
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {
+            calls += 1;
+        }
+        fn encBarrier(_: *anyopaque) void {
+            calls += 1;
+        }
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            calls += 1;
+        }
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            calls += 1;
+        }
+        fn encEnd(_: *anyopaque) void {
+            calls += 1;
+            enc_ended += 1;
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
+            calls += 1;
+            if (fail_commit_async) return qs.Error.CommandBufferCommitFailed;
+        }
+        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            calls += 1;
+            if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
+            return .{};
+        }
+        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+            calls += 1;
+            if (fail_commit_and_wait) return qs.Error.CommandBufferCommitFailed;
+            return .{};
+        }
+        fn cmdRelease(_: *anyopaque) void {
+            calls += 1;
+            released += 1;
+        }
+        fn lastError() []const u8 {
+            return "";
+        }
+
+        const vtable: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = deviceInitDefault,
+            .deviceRelease = deviceRelease,
+            .streamCreate = streamCreate,
+            .streamRelease = streamRelease,
+            .bufferAlloc = bufferAlloc,
+            .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
+            .bufferRetain = bufferRetain,
+            .bufferRelease = bufferRelease,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernelCompile,
+            .kernelRelease = kernelRelease,
+            .eventCreate = eventCreate,
+            .eventRelease = eventRelease,
+            .eventValue = eventValue,
+            .eventSignalCpu = eventSignalCpu,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdWaitEvent,
+            .cmdSignalEvent = cmdSignalEvent,
+            .cmdBeginCompute = cmdBeginCompute,
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetSharedMem,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = encEnd,
+            .cmdCommitAsync = cmdCommitAsync,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdCommitAndWait,
+            .cmdRelease = cmdRelease,
+            .lastError = lastError,
+        };
+    };
+
+    const vt = &FakeVt.vtable;
+    const stream: qs.Stream = .{ .vt = vt, .raw = @ptrFromInt(0x7000) };
+    const ev = qs.Event{ .vt = vt, .raw = @ptrFromInt(0x7010), .owned = false };
+    const pso = qs.Pipeline{ .vt = vt, .raw = @ptrFromInt(0x7020), .max_tg_threads = 1024, .simd_width = 32 };
+    const buf: *anyopaque = @ptrFromInt(0x7030);
+    const bytes_val: u32 = 7;
+    const Lifecycle = qs.encoder.Lifecycle;
+
+    // ---- recording: events ok; encoder calls refused with zero backend calls ----
+    {
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        try std.testing.expectEqual(Lifecycle.recording, cb.lifecycle().?);
+        FakeVt.calls = 0;
+        try cb.waitSharedEvent(ev, 1);
+        try cb.signalSharedEvent(ev, 2);
+        try std.testing.expectEqual(@as(usize, 2), FakeVt.calls);
+        // Illegal in recording: wait (K01). Encoder-only calls need an encoder, checked below.
+        FakeVt.calls = 0;
+        try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+        // release from recording: nothing ran, only cmdRelease.
+        cb.release();
+        try std.testing.expectEqual(@as(usize, 1), FakeVt.released);
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.enc_ended);
+        try std.testing.expect(cb.lifecycle() == null);
+    }
+
+    // ---- encoding: every cell of the table ----
+    {
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        var enc = try cb.beginCompute();
+        try std.testing.expectEqual(Lifecycle.encoding, cb.lifecycle().?);
+        try std.testing.expectEqual(Lifecycle.encoding, enc.lifecycle().?);
+        FakeVt.calls = 0;
+        // Refused while encoding: events (Metal forbids events while an encoder is open), K03, K04, wait.
+        try std.testing.expectError(error.EncoderBeginFailed, cb.waitSharedEvent(ev, 1));
+        try std.testing.expectError(error.EncoderBeginFailed, cb.signalSharedEvent(ev, 2));
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginCompute());
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginComputeConcurrent());
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAndWait());
+        try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
+        // K05: dispatch without a pipeline.
+        try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+
+        // Allowed while encoding, one backend call each.
+        enc.setPipeline(pso);
+        try enc.setBuffer(buf, 0, 0);
+        try enc.setBytes(&bytes_val, @sizeOf(u32), 1);
+        enc.setThreadgroupMemory(64, 0);
+        enc.memoryBarrierBuffers();
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try std.testing.expectEqual(@as(usize, 7), FakeVt.calls);
+        // A second beginCompute refuses without touching the backend, and the encoder stays live.
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginCompute());
+        try std.testing.expectEqual(Lifecycle.encoding, enc.lifecycle().?);
+
+        // end: -> recording, clears pipeline_set, so dispatch is refused again.
+        enc.end();
+        try std.testing.expectEqual(Lifecycle.recording, cb.lifecycle().?);
+        try std.testing.expect(enc.lifecycle() == null);
+        const calls_after_end = FakeVt.calls;
+        try std.testing.expectError(error.EncoderBeginFailed, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(error.EncoderBeginFailed, enc.setBuffer(buf, 0, 0));
+        // A second end is a no-op (no backend call).
+        enc.end();
+        try std.testing.expectEqual(calls_after_end, FakeVt.calls);
+
+        // New encoder works again; release while encoding ends the encoder then releases.
+        var enc2 = try cb.beginCompute();
+        enc2.setPipeline(pso);
+        const ended_before_release = FakeVt.enc_ended;
+        cb.release();
+        try std.testing.expectEqual(ended_before_release + 1, FakeVt.enc_ended);
+        try std.testing.expectEqual(@as(usize, 1), FakeVt.released);
+        try std.testing.expect(cb.lifecycle() == null);
+    }
+
+    // ---- committed: K02, all encoder calls refused, then wait -> done ----
+    {
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        enc.end();
+        try cb.commitAsync();
+        try std.testing.expectEqual(Lifecycle.committed, cb.lifecycle().?);
+        var stale_enc = enc;
+        FakeVt.calls = 0;
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.waitSharedEvent(ev, 1));
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.signalSharedEvent(ev, 2));
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginCompute());
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginComputeConcurrent());
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync()); // K02
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAndWait());
+        try std.testing.expectError(error.EncoderBeginFailed, stale_enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(error.EncoderBeginFailed, stale_enc.setBuffer(buf, 0, 0));
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+
+        // wait -> done, one backend call; stale copies are refused, release is a no-op.
+        var copy = cb;
+        var enc_copy = stale_enc;
+        _ = try cb.wait();
+        try std.testing.expectEqual(@as(usize, 1), FakeVt.calls);
+        try std.testing.expect(cb.lifecycle() == null);
+        try std.testing.expect(copy.lifecycle() == null);
+        try std.testing.expect(enc_copy.lifecycle() == null);
+        FakeVt.calls = 0;
+        try std.testing.expectError(error.UnsupportedOperation, copy.wait());
+        try std.testing.expectError(error.UnsupportedOperation, copy.commitAsync());
+        try std.testing.expectError(error.UnsupportedOperation, copy.beginCompute());
+        try std.testing.expectError(error.UnsupportedOperation, enc_copy.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(error.UnsupportedOperation, enc_copy.setBuffer(buf, 0, 0));
+        copy.release(); // no-op on a stale copy
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+
+        // The slot is reused for a new buffer with a new generation; the stale copy stays refused.
+        var fresh = try qs.CommandBuffer.begin(stream, false);
+        try std.testing.expectEqual(Lifecycle.recording, fresh.lifecycle().?);
+        FakeVt.calls = 0;
+        try std.testing.expectError(error.UnsupportedOperation, copy.commitAsync());
+        try std.testing.expectError(error.UnsupportedOperation, enc_copy.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+        // The new buffer is unaffected by the stale copy's release.
+        fresh.release();
+        try std.testing.expectEqual(@as(usize, 1), FakeVt.released);
+    }
+
+    // ---- committed + release: drops the handle, one cmdRelease, no encEnd ----
+    {
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        try cb.commitAsync();
+        FakeVt.calls = 0;
+        cb.release();
+        try std.testing.expectEqual(@as(usize, 1), FakeVt.released);
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.enc_ended);
+        try std.testing.expectEqual(@as(usize, 1), FakeVt.calls);
+        cb.release(); // second release is a no-op
+        try std.testing.expectEqual(@as(usize, 1), FakeVt.calls);
+    }
+
+    // ---- commitAndWait from recording -> done ----
+    {
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        var copy = cb;
+        _ = try cb.commitAndWait();
+        try std.testing.expect(FakeVt.calls >= 1);
+        try std.testing.expect(cb.lifecycle() == null);
+        try std.testing.expectError(error.UnsupportedOperation, copy.wait());
+    }
+
+    // ---- moved-from copy (R2-5): release on the moved-from copy is a no-op ----
+    {
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        try cb.commitAsync();
+        var moved = cb.move();
+        try std.testing.expect(cb.raw == null);
+        try std.testing.expect(cb.state == null);
+        try std.testing.expect(cb.lifecycle() == null);
+        FakeVt.calls = 0;
+        cb.release(); // errdefer cb.release() on the moved-from copy
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+        try std.testing.expectEqual(Lifecycle.committed, moved.lifecycle().?);
+        // And a non-release call on the moved-from copy is refused without a backend call.
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+        moved.release();
+        try std.testing.expectEqual(@as(usize, 1), FakeVt.released);
+    }
+
+    // ---- failed backend calls (R2-5) ----
+    {
+        // commitAsync fails after submit: state is committed, a later release drains (cmdRelease).
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        FakeVt.fail_commit_async = true;
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        try std.testing.expectEqual(Lifecycle.committed, cb.lifecycle().?);
+        FakeVt.fail_commit_async = false;
+        FakeVt.calls = 0;
+        cb.release();
+        try std.testing.expectEqual(@as(usize, 1), FakeVt.released);
+        try std.testing.expect(cb.lifecycle() == null);
+    }
+    {
+        // commitAndWait fails: state is done, the backend consumed the buffer.
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        var copy = cb;
+        FakeVt.fail_commit_and_wait = true;
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAndWait());
+        FakeVt.fail_commit_and_wait = false;
+        try std.testing.expect(cb.lifecycle() == null);
+        FakeVt.calls = 0;
+        try std.testing.expectError(error.UnsupportedOperation, copy.wait());
+        copy.release();
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+    }
+    {
+        // wait fails: state is done, the error is returned.
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        var copy = cb;
+        try cb.commitAsync();
+        FakeVt.fail_wait = true;
+        try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
+        FakeVt.fail_wait = false;
+        try std.testing.expect(cb.lifecycle() == null);
+        FakeVt.calls = 0;
+        try std.testing.expectError(error.UnsupportedOperation, copy.commitAsync());
+        copy.release();
+        try std.testing.expectEqual(@as(usize, 0), FakeVt.calls);
+    }
+    {
+        // beginCompute fails: state stays recording, a later beginCompute can succeed.
+        FakeVt.reset();
+        var cb = try qs.CommandBuffer.begin(stream, false);
+        FakeVt.fail_begin_compute = true;
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginCompute());
+        try std.testing.expectEqual(Lifecycle.recording, cb.lifecycle().?);
+        FakeVt.fail_begin_compute = false;
+        var enc = try cb.beginCompute();
+        try std.testing.expectEqual(Lifecycle.encoding, enc.lifecycle().?);
+        cb.release();
+    }
 }
