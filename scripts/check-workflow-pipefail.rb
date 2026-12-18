@@ -3,7 +3,9 @@
 # exactly "bash -eo pipefail {0}" and every uses: is an exact allowlist entry.
 # Reads only what the runner loads: real *.yml/*.yaml files in <arg>/workflows.
 
+require "open3"
 require "yaml"
+require "shellwords"
 
 ALLOWED_SHELL = "bash -eo pipefail {0}".freeze
 RUNNER_DEFAULT = "bash -e {0}".freeze
@@ -11,6 +13,49 @@ ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact)
 ALLOWED_DEFAULTS_KEYS = ["run"].freeze
 ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
+FETCH_PINNED_SCRIPT = File.expand_path("ci/fetch-pinned.sh", __dir__).freeze
+DEFAULT_PINS_FILE = File.expand_path("ci/pins.tsv", __dir__).freeze
+FORBIDDEN_FETCH_ENV_VARS = %w[FETCH_PINNED_PINS_FILE FETCH_PINNED_HOST CURL_CA_BUNDLE].freeze
+
+def list_pins(pins_path, errs)
+  pins = Hash.new { |h, k| h[k] = [] }
+  stdout, stderr, status = Open3.capture3(
+    { "FETCH_PINNED_PINS_FILE" => pins_path },
+    "bash",
+    FETCH_PINNED_SCRIPT,
+    "--list"
+  )
+  unless status.success?
+    msg = stderr.strip
+    msg = "fetch-pinned.sh --list failed (exit #{status.exitstatus})" if msg.empty?
+    msg.each_line { |l| errs << l.chomp unless l.strip.empty? }
+    return {}
+  end
+  stdout.each_line do |line|
+    name, host = line.chomp.split("\t", 2)
+    next if name.nil? || host.nil? || name.empty? || host.empty?
+    pins[name] << host
+  end
+  errs << "#{pins_path}: no pin rows returned by fetch-pinned.sh --list" if pins.empty?
+  pins
+end
+
+def static_job_host(runs_on)
+  return nil unless runs_on.is_a?(String)
+  return "Linux-x86_64" if runs_on.start_with?("ubuntu-")
+  return "Darwin-arm64" if runs_on.start_with?("macos-")
+  nil
+end
+
+def check_env_map(file, key_path, env_obj, errs)
+  return unless env_obj.is_a?(Hash)
+  env_obj.each_key do |k|
+    ks = k.to_s
+    if FORBIDDEN_FETCH_ENV_VARS.include?(ks)
+      errs << "#{file}: #{key_path}.env.#{ks}: overriding fetch-pinned.sh env var is forbidden"
+    end
+  end
+end
 
 def real_dir?(path)
   File.lstat(path).directory?
@@ -145,12 +190,67 @@ def check_step_shell(file, key_path, step, job_run, wf_run, job_path, errs)
   errs << "#{file}: #{key_path}.shell: effective shell must equal #{ALLOWED_SHELL.inspect} (got #{got})"
 end
 
-def check_workflow(file, doc, names, errs)
+def check_pin_ref(file, key_path, pin_arg, job_host, pins, errs)
+  if pin_arg.include?("$")
+    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name must be a literal pin from scripts/ci/pins.tsv (got #{pin_arg.inspect})"
+  elsif !pins.key?(pin_arg)
+    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name #{pin_arg.inspect} is not in scripts/ci/pins.tsv"
+  elsif job_host && !(pins[pin_arg].include?(job_host) || pins[pin_arg].include?("any"))
+    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin #{pin_arg.inspect} has no pins.tsv entry for host #{job_host.inspect} (available: #{pins[pin_arg].join(', ')})"
+  end
+end
+
+def check_fetch_pinned_calls(file, key_path, run_script, job_host, pins, errs)
+  return unless run_script.is_a?(String)
+  return unless run_script.include?("fetch-pinned.sh")
+
+  run_script.gsub(/\\\r?\n/, " ").each_line do |raw_line|
+    line = raw_line.strip
+    next if line.empty? || line.start_with?("#")
+    next unless line.include?("fetch-pinned.sh")
+
+    line.split(/(?:&&|\|\||[;|`]|\$\(|\()/).each do |raw_seg|
+      seg = raw_seg.strip.sub(/\A[{}()]+\s*/, "").sub(/\s*[{}()]+\z/, "").strip
+      next unless seg.include?("fetch-pinned.sh")
+      tokens = begin
+        Shellwords.shellsplit(seg)
+      rescue ArgumentError
+        seg.scan(/"[^"]*"|'[^']*'|\S+/).map { |t| t.sub(/\A(["'])(.*)\1\z/, '\2') }
+      end
+      script_idx = tokens.index { |t| t.end_with?("scripts/ci/fetch-pinned.sh") }
+      next unless script_idx
+
+      fetch_args = tokens[(script_idx + 1)..] || []
+      if fetch_args.empty? || fetch_args.any?(&:empty?)
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires <name> [out] or --sha256 <name> (got #{fetch_args.inspect})"
+      elsif fetch_args.any? { |a| a.include?("://") }
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline URL (got #{fetch_args.inspect})"
+      elsif fetch_args.any? { |a| a.match?(/\A[0-9a-fA-F]{64}\z/) }
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline SHA256 (got #{fetch_args.inspect})"
+      elsif fetch_args[0] == "--sha256"
+        if fetch_args.length != 2
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh --sha256 requires exactly <name> (got #{fetch_args.inspect})"
+        else
+          check_pin_ref(file, key_path, fetch_args[1], job_host, pins, errs)
+        end
+      elsif fetch_args[0].start_with?("-")
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh unknown option #{fetch_args[0].inspect}"
+      elsif fetch_args.length > 2
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh takes only <name> [out] (got #{fetch_args.inspect})"
+      else
+        check_pin_ref(file, key_path, fetch_args[0], job_host, pins, errs)
+      end
+    end
+  end
+end
+
+def check_workflow(file, doc, names, pins, errs)
   unless doc.is_a?(Hash)
     errs << "#{file}: root: must be a mapping"
     return
   end
   expression_key_errors(file, doc, "", errs)
+  check_env_map(file, "root", doc["env"], errs) if doc.key?("env")
 
   wf_run = if doc.key?("defaults")
              run_mapping(file, "defaults", doc["defaults"], errs)
@@ -167,7 +267,9 @@ def check_workflow(file, doc, names, errs)
       errs << "#{file}: #{jp}: must be a mapping"
       next
     end
+    check_env_map(file, jp, job["env"], errs) if job.key?("env")
     job_run = job.key?("defaults") ? run_mapping(file, "#{jp}.defaults", job["defaults"], errs) : nil
+    job_host = static_job_host(job["runs-on"])
     if job.key?("uses")
       check_uses(file, jp, job["uses"], :job, names, errs)
     end
@@ -184,9 +286,11 @@ def check_workflow(file, doc, names, errs)
         end
         label = step["name"] || step["id"] || "index #{idx}"
         sp = "#{jp}.steps[#{label}]"
+        check_env_map(file, sp, step["env"], errs) if step.key?("env")
         check_uses(file, sp, step["uses"], :step, names, errs) if step.key?("uses")
         if step.key?("run")
           check_step_shell(file, sp, step, job_run, wf_run, jp, errs)
+          check_fetch_pinned_calls(file, sp, step["run"], job_host, pins, errs)
         elsif step.key?("shell")
           errs << "#{file}: #{sp}.shell: shell on a step without run"
         end
@@ -198,6 +302,7 @@ def check_workflow(file, doc, names, errs)
 end
 
 dir = ARGV[0] || ".github"
+pins_path = ARGV[1] || DEFAULT_PINS_FILE
 names, entry_errs = entries(dir)
 if names.empty? && entry_errs.empty?
   warn "ERROR: no workflow files found under #{File.join(dir, 'workflows')}"
@@ -205,9 +310,15 @@ if names.empty? && entry_errs.empty?
 end
 
 errors = entry_errs.dup
+pins = list_pins(pins_path, errors)
 names.each do |name|
   path = File.join(dir, "workflows", name)
-  text = File.read(path)
+  begin
+    text = File.read(path)
+  rescue SystemCallError, IOError => e
+    errors << "#{path}: cannot read workflow: #{e.message}"
+    next
+  end
   begin
     stream = Psych.parse_stream(text, filename: path)
   rescue StandardError => e
@@ -224,7 +335,7 @@ names.each do |name|
     errors << "#{path}: YAML parse error: #{e.message}"
     next
   end
-  check_workflow(path, doc, names, errors)
+  check_workflow(path, doc, names, pins, errors)
 end
 
 if errors.empty?

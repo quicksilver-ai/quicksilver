@@ -1,0 +1,7 @@
+# Single owner of pinned CI archive downloads.
+# Columns: name	host	url	sha256
+name	host	url	sha256
+zig	Darwin-arm64	https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz	75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+zig	Linux-x86_64	https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz	3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+zig	Linux-aarch64	https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz	a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+lean	Darwin-arm64	https://github.com/leanprover/lean4/releases/download/v4.32.2/lean-4.32.2-darwin_aarch64.zip	fb62ba1a932ac2266c91d0f14ab5620a7e13823a751eae79bb9a776c707a9cdc
