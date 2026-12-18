@@ -14,5 +14,6 @@ bash scripts/test-qpk-selection.sh
 bash scripts/test-qpk-kernel-recipes.sh
 bash scripts/test-qpk-device-profile.sh
 bash scripts/test-tag-qpk-packages.sh
+bash scripts/test-qpk-notices-symlink.sh "$qpk"
 python3 scripts/test-qpk-sources.py
 python3 packages/quickpack/src/gc_test.py "$qpk"
