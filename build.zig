@@ -82,6 +82,52 @@ pub fn attachMetalHeader(
     mod.addImport("qs_metal_c", tc.createModule());
 }
 
+/// Single helper wiring `src/zigcheck/` (std.zig.Ast owner-rule checker) into `test_step`.
+/// The runner walks the repo without declared file inputs, so it must NEVER be cached:
+/// leaves `stdio = .infer_from_args` with no output args, sets `has_side_effects = true`,
+/// never calls `expectExitCode` or `addCheck`, and asserts both invariants at configure time.
+pub fn addZigCheck(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step {
+    const host = b.graph.host;
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/zigcheck/tests.zig"),
+        .target = host,
+        .optimize = optimize,
+    });
+    const unit_tests = b.addTest(.{
+        .name = "zigcheck-unit-test",
+        .root_module = test_mod,
+    });
+    const run_unit = b.addRunArtifact(unit_tests);
+    test_step.dependOn(&run_unit.step);
+
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/zigcheck/main.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+    });
+    const exe = b.addExecutable(.{
+        .name = "zigcheck",
+        .root_module = exe_mod,
+    });
+    const run_check = b.addRunArtifact(exe);
+    run_check.addArg(".");
+    run_check.has_side_effects = true;
+    // Configure-time invariant: keep zigcheck uncached across file edits (design §5, test 10).
+    if (run_check.stdio != .infer_from_args or !run_check.has_side_effects) {
+        @panic("zigcheck run step must stay uncached (stdio == .infer_from_args and has_side_effects == true)");
+    }
+    test_step.dependOn(&run_check.step);
+
+    const zc_step = b.step("zigcheck", "Run std.zig.Ast source owner-rule checker and unit tests");
+    zc_step.dependOn(&run_unit.step);
+    zc_step.dependOn(&run_check.step);
+    return zc_step;
+}
+
 pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -278,9 +324,12 @@ pub fn build(b: *std.Build) void {
     const run_lifecycle_handle = b.addRunArtifact(lifecycle_handle_tests);
     test_step.dependOn(&run_lifecycle_handle.step);
 
+    const zc_step = addZigCheck(b, test_step, optimize);
+
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
     qs_test_step.dependOn(&run_cpu.step);
     qs_test_step.dependOn(&run_lifecycle_handle.step);
+    qs_test_step.dependOn(zc_step);
 
     const registry_test_mod = b.createModule(.{
         .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
