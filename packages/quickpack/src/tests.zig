@@ -2229,10 +2229,7 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### NOTICE") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### LICENSE") != null);
 
-    // Publish SemVer bump & monorepo-subdir vs repo-root tag formatting.
-    const bumped = try semver.bumpVersionAlloc(alloc, "0.2.5", .minor);
-    defer alloc.free(bumped);
-    try std.testing.expectEqualStrings("0.3.0", bumped);
+    // Publish monorepo-subdir vs repo-root tag formatting.
     const sub_tag = try semver.formatPublishTagAlloc(alloc, "quickmetal", "0.2.5", true);
     defer alloc.free(sub_tag);
     try std.testing.expectEqualStrings("quickmetal@0.2.5", sub_tag);
@@ -5521,6 +5518,259 @@ test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_EN
         , &probe, true);
         try std.testing.expectEqualStrings("cuda", probe.endpoint);
     }
+}
+
+test "quickpack.release: 36-case matrix and 17 oracle extras via releaseInputError" {
+    const alloc = std.testing.allocator;
+    const Case = struct { id: []const u8, expect_accept: bool, text: []const u8 };
+    const cases = [_]Case{
+        .{ .id = "U01", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
+        .{ .id = "U02", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: http://github.com/quicksilver-ai/quicksilver\n    rev: \"main\"\n" },
+        .{ .id = "U03", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: ssh://git@github.com/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
+        .{ .id = "U04", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: git@github.com:quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
+        .{ .id = "U05", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git/\n    rev: \"main\"\n" },
+        .{ .id = "U06", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/Quicksilver-AI/QuickSilver\n    rev: \"main\"\n" },
+        .{ .id = "U07", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://user@github.com/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
+        .{ .id = "U08", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com:443/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
+        .{ .id = "U09", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: ssh://git@ssh.github.com:443/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
+        .{ .id = "U10", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://www.github.com/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
+        .{ .id = "U11", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: git://github.com/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
+        .{ .id = "U12", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: ssh://git@github.com:22/quicksilver-ai/quicksilver.git\n    rev: \"main\"\n" },
+        .{ .id = "U13", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://GitHub.com/quicksilver-ai/quicksilver\n    rev: \"main\"\n" },
+        .{ .id = "U14", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: ssh://git@github.com/quicksilver-ai/quicksilver/\n    rev: \"main\"\n" },
+        .{ .id = "U15", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n" },
+        .{ .id = "S01", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"git+https://github.com/quicksilver-ai/quicksilver.git@main\"\n" },
+        .{ .id = "S02", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"git+ssh://git@github.com/quicksilver-ai/quicksilver.git@main\"\n" },
+        .{ .id = "S03", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"git+git@github.com:quicksilver-ai/quicksilver.git@main\"\n" },
+        .{ .id = "S04", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"git+ssh://git@ssh.github.com:443/quicksilver-ai/quicksilver.git@main\"\n" },
+        .{ .id = "S05", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"git+https://www.github.com/quicksilver-ai/quicksilver.git@main\"\n" },
+        .{ .id = "S06", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"git+https://github.com/quicksilver-ai/quicksilver.git\"\n" },
+        .{ .id = "S07", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"github:quicksilver-ai/quicksilver@main\"\n" },
+        .{ .id = "S08", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"github:Quicksilver-AI/quicksilver@develop\"\n" },
+        .{ .id = "S09", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"github:quicksilver-ai/quicksilver\"\n" },
+        .{ .id = "S10", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"git:https://github.com/quicksilver-ai/quicksilver.git/@main\"\n" },
+        .{ .id = "R01", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: github\n    repo: quicksilver-ai/quicksilver\n    rev: \"main\"\n" },
+        .{ .id = "R02", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: github\n    repo: Quicksilver-AI/QuickSilver.git\n    rev: \"main\"\n" },
+        .{ .id = "F01", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"develop\"\n" },
+        .{ .id = "F02", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"v0.1.0\"\n" },
+        .{ .id = "F03", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"^0.1.0\"\n" },
+        .{ .id = "F04", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    tag: \"v0.1.0\"\n" },
+        .{ .id = "F05", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    version: \"^0.1\"\n" },
+        .{ .id = "F06", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"abc1234\"\n" },
+        .{ .id = "F07", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"refs/heads/main\"\n" },
+        .{ .id = "P01", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
+        .{ .id = "P02", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: ssh://git@ssh.github.com:443/quicksilver-ai/quicksilver.git\n    rev: \"5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
+        .{ .id = "X01", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"backend:cuda\"\n" },
+        .{ .id = "X02", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"backend:cuda@19ced5edd7dd655f4aa33b7bbeadd1a8863790a9\"\n" },
+        .{ .id = "X03", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"hf://org/model\"\n" },
+        .{ .id = "X04", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"hf://org/model@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
+        .{ .id = "X05", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    version: \"*\"\n" },
+        .{ .id = "X06", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    version: \">=0.1.0\"\n" },
+        .{ .id = "X07", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    version: \"^0.1.0 || >=2.0.0\"\n" },
+        .{ .id = "X08", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    version: \"0.1.0\"\n" },
+        .{ .id = "X09", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    version: \"1.x\"\n" },
+        .{ .id = "X10", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: github\n    repo: davidtai/turbonax\n    rev: \"9392872688c4f6f79f021165c8f8227e6983b8bc\"\n" },
+        .{ .id = "X11", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: github\n    repo: davidtai/turbonax\n    rev: \"main\"\n" },
+        .{ .id = "X12", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"git+https://github.com/quicksilver-ai/quicksilver.git@^0.1.0\"\n" },
+        .{ .id = "X13", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"github:quicksilver-ai/quicksilver@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
+        .{ .id = "X14", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"path:../quickbatch\"\n" },
+        .{ .id = "X15", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: github\n    repo: quicksilver-ai/quicksilver\n    version: \"^0.1.0\"\n" },
+        .{ .id = "X16", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"https://example.com/a.tar.gz\"\n" },
+        .{ .id = "X17", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"https://example.com/a.tar.gz#sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" },
+    };
+
+    for (cases) |c| {
+        var m = try manifest.Manifest.parseFromYaml(alloc, c.text);
+        defer m.deinit();
+        try std.testing.expectEqual(@as(usize, 1), m.deps.items.len);
+        const err_msg = fetcher.releaseInputError(alloc, &m.deps.items[0]);
+        if (c.expect_accept) {
+            if (err_msg) |why| {
+                std.debug.print("case {s} unexpectedly refused: {s}\n", .{ c.id, why });
+                return error.TestUnexpectedResult;
+            }
+        } else {
+            if (err_msg == null) {
+                std.debug.print("case {s} unexpectedly accepted\n", .{c.id});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+
+    // version + rev together stays parseable (install unchanged) and is refused by releaseInputError.
+    {
+        var m_vr = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: demo
+            \\  version: 0.1.0
+            \\libs:
+            \\  quickbatch:
+            \\    source: github
+            \\    repo: quicksilver-ai/quicksilver
+            \\    version: "^0.1.0"
+            \\    rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+            \\
+        );
+        defer m_vr.deinit();
+        try std.testing.expect(m_vr.deps.items[0].version != null);
+        try std.testing.expect(m_vr.deps.items[0].rev != null);
+        try std.testing.expect(fetcher.releaseInputError(alloc, &m_vr.deps.items[0]) != null);
+    }
+
+    // Overriding backend:cuda shorthand with explicit version or SHA clears ref_from_default.
+    {
+        var m_ov = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: demo
+            \\  version: 0.1.0
+            \\backends:
+            \\  quickcuda:
+            \\    source: "backend:cuda"
+            \\    rev: "19ced5edd7dd655f4aa33b7bbeadd1a8863790a9"
+            \\
+        );
+        defer m_ov.deinit();
+        try std.testing.expect(!m_ov.deps.items[0].ref_from_default);
+        try std.testing.expect(fetcher.releaseInputError(alloc, &m_ov.deps.items[0]) == null);
+    }
+
+    // Explicit package.name, package.version, unsafe name, and publish: false.
+    {
+        var m_missing = try manifest.Manifest.parseFromYaml(alloc, "libs:\n  a: \"path:../a\"\n");
+        defer m_missing.deinit();
+        try std.testing.expect(!m_missing.has_package_section);
+        try std.testing.expect(!m_missing.has_explicit_name);
+        try std.testing.expect(!m_missing.has_explicit_version);
+
+        var m_unsafe = try manifest.Manifest.parseFromYaml(alloc, "package:\n  name: bad/name\n  version: 0.1.0\n");
+        defer m_unsafe.deinit();
+        try std.testing.expect(!manifest.isSafeName(m_unsafe.name));
+
+        var m_priv = try manifest.Manifest.parseFromYaml(alloc, "package:\n  name: ws\n  version: 0.1.0\n  publish: false\n");
+        defer m_priv.deinit();
+        try std.testing.expect(!m_priv.publishable);
+    }
+}
+
+test "quickpack.release: validatePublishLock enforces pin, manifest match, and non-endpoint coverage" {
+    const alloc = std.testing.allocator;
+    const sha = "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8";
+    const tree = "sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\  license: Apache-2.0
+        \\libs:
+        \\  core:
+        \\    source: github
+        \\    repo: quicksilver-ai/quicksilver
+        \\    subdir: packages/quickbatch
+        \\    version: "^0.1.0"
+        \\backends:
+        \\  optmetal:
+        \\    source: github
+        \\    repo: quicksilver-ai/quicksilver
+        \\    subdir: packages/backends/quickmetal
+        \\    version: "^0.1.0"
+        \\    endpoints: [metal]
+        \\
+    );
+    defer m.deinit();
+
+    // Valid lock covering non-endpoint dep `core`, omitting endpoint-only `optmetal` -> accepted.
+    const res_hex = "0000000000000000000000000000000000000000000000000000000000000000";
+    const valid_lock_yaml = std.fmt.comptimePrint(
+        \\version: 2
+        \\resolution: "{s}"
+        \\packages:
+        \\  core:
+        \\    kind: libs
+        \\    source: github
+        \\    subdir: packages/quickbatch
+        \\    resolved: git+https://github.com/quicksilver-ai/quicksilver.git//packages/quickbatch@{s}
+        \\    version: 0.1.2
+        \\    commit: {s}
+        \\    install_path: .quickpack/libs/core
+        \\    sha256: {s}
+        \\
+    , .{ res_hex, sha, sha, tree });
+    var lf_ok = try manifest.Lockfile.parseFromYaml(alloc, valid_lock_yaml);
+    defer lf_ok.deinit();
+    try fetcher.validatePublishLock(alloc, &m, &lf_ok);
+
+    // Branch commit in lock -> refused.
+    const branch_lock_yaml = std.fmt.comptimePrint(
+        \\version: 2
+        \\resolution: "{s}"
+        \\packages:
+        \\  core:
+        \\    kind: libs
+        \\    source: github
+        \\    subdir: packages/quickbatch
+        \\    resolved: git+https://github.com/quicksilver-ai/quicksilver.git//packages/quickbatch@main
+        \\    version: 0.1.2
+        \\    commit: main
+        \\    install_path: .quickpack/libs/core
+        \\    sha256: {s}
+        \\
+    , .{ res_hex, tree });
+    var lf_branch = try manifest.Lockfile.parseFromYaml(alloc, branch_lock_yaml);
+    defer lf_branch.deinit();
+    try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.validatePublishLock(alloc, &m, &lf_branch));
+
+    // Valid full-SHA lock entry whose subdir differs from manifest dep -> refused (canHonorPinnedLock).
+    const mismatch_lock_yaml = std.fmt.comptimePrint(
+        \\version: 2
+        \\resolution: "{s}"
+        \\packages:
+        \\  core:
+        \\    kind: libs
+        \\    source: github
+        \\    subdir: packages/other
+        \\    resolved: git+https://github.com/quicksilver-ai/quicksilver.git//packages/other@{s}
+        \\    version: 0.1.2
+        \\    commit: {s}
+        \\    install_path: .quickpack/libs/core
+        \\    sha256: {s}
+        \\
+    , .{ res_hex, sha, sha, tree });
+    var lf_mismatch = try manifest.Lockfile.parseFromYaml(alloc, mismatch_lock_yaml);
+    defer lf_mismatch.deinit();
+    try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.validatePublishLock(alloc, &m, &lf_mismatch));
+
+    // Transitive lock entry not in manifest with a branch commit -> refused (validateLockedPin).
+    const trans_branch_yaml = std.fmt.comptimePrint(
+        \\version: 2
+        \\resolution: "{s}"
+        \\packages:
+        \\  core:
+        \\    kind: libs
+        \\    source: github
+        \\    subdir: packages/quickbatch
+        \\    resolved: git+https://github.com/quicksilver-ai/quicksilver.git//packages/quickbatch@{s}
+        \\    version: 0.1.2
+        \\    commit: {s}
+        \\    install_path: .quickpack/libs/core
+        \\    sha256: {s}
+        \\  extra:
+        \\    kind: libs
+        \\    source: github
+        \\    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@main
+        \\    version: 0.1.0
+        \\    commit: main
+        \\    install_path: .quickpack/libs/extra
+        \\    sha256: {s}
+        \\
+    , .{ res_hex, sha, sha, tree, tree });
+    var lf_trans = try manifest.Lockfile.parseFromYaml(alloc, trans_branch_yaml);
+    defer lf_trans.deinit();
+    try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.validatePublishLock(alloc, &m, &lf_trans));
+
+    // Lock missing non-endpoint dep `core` -> refused.
+    var lf_empty = try manifest.Lockfile.parseFromYaml(alloc, "version: 2\nresolution: null\npackages: {}\n");
+    defer lf_empty.deinit();
+    try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.validatePublishLock(alloc, &m, &lf_empty));
 }
 
 test {

@@ -1,221 +1,624 @@
 #!/usr/bin/env bash
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
-script="$root/scripts/tag-qpk-packages.sh"
-qpk="$root/zig-out/bin/qpk"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
-export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
-export GIT_TERMINAL_PROMPT=0
 
-git_fx() {
-  local repo=$1
-  shift
-  git -C "$repo" -c commit.gpgsign=false -c tag.gpgsign=false \
-    -c user.name=fixture -c user.email=fixture@example.invalid "$@"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+QPK_BIN="${ROOT}/zig-out/bin/qpk"
+WRAPPER="${ROOT}/scripts/tag-qpk-packages.sh"
+
+if [ ! -x "$QPK_BIN" ]; then
+  echo "error: ${QPK_BIN} not found; run 'zig build qpk' first" >&2
+  exit 1
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-tag-qpk.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+pass() { PASS=$((PASS + 1)); echo "PASS $1"; }
+fail() { FAIL=$((FAIL + 1)); echo "FAIL $1: $2" >&2; }
+
+APACHE_TEXT="Apache License
+Version 2.0, January 2004
+http://www.apache.org/licenses/"
+
+git_f() {
+  local dir="$1"; shift
+  git -C "$dir" -c commit.gpgsign=false -c tag.gpgsign=false \
+      -c user.name="Fixture Author" -c user.email="fixture@example.invalid" "$@"
 }
 
-git_bare() {
-  local repo=$1
-  shift
-  git --git-dir="$repo" -c commit.gpgsign=false -c tag.gpgsign=false \
-    -c user.name=fixture -c user.email=fixture@example.invalid "$@"
-}
-
-pkg_manifest() {
-  local dir=$1 name=$2 version=$3 license=${4:-Apache-2.0}
-  mkdir -p "$dir"
-  {
-    echo 'package:'
-    echo "  name: $name"
-    echo "  version: $version"
-    echo '  kind: lib'
-    [ -n "$license" ] && echo "  license: $license"
-    echo 'scripts:'
-    echo '  build: "true"'
-  } > "$dir/quickpack.yaml"
-}
-
-base=$work/base
-pkg_manifest "$base" quicksilver 0.1.0
-cat >> "$base/quickpack.yaml" <<'YAML'
-entrypoints:
-  default:
-    library: zig-out/lib/libquicksilver.so
-    symbol: qs_ext_init_backend
-    build: zig build lib -Doptimize=ReleaseFast
-libs:
-  quickbatch:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/quickbatch
-    version: "^0.1.0"
-backends:
-  quickmetal:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/backends/quickmetal
-    version: "^0.1.0"
-    endpoints: [metal]
+make_monorepo() {
+  local dir="$1"
+  mkdir -p "$dir/packages/pkg-a" "$dir/packages/backends/pkg-b"
+  printf '%s\n' "$APACHE_TEXT" > "$dir/LICENSE"
+  printf '%s\n' "$APACHE_TEXT" > "$dir/packages/pkg-a/LICENSE"
+  printf '%s\n' "$APACHE_TEXT" > "$dir/packages/backends/pkg-b/LICENSE"
+  cat > "$dir/quickpack.yaml" <<'YAML'
+package:
+  name: demo-root
+  version: 0.1.0
+  license: Apache-2.0
+  publish: false
 YAML
-pkg_manifest "$base/packages/quickbatch" quickbatch 0.1.0
-pkg_manifest "$base/packages/backends/quickmetal" quickmetal 0.1.0
+  cat > "$dir/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: Apache-2.0
+YAML
+  cat > "$dir/packages/backends/pkg-b/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-b
+  version: 0.2.0
+  license: Apache-2.0
+YAML
+  git_f "$dir" init -q -b main
+  git_f "$dir" add -A
+  git_f "$dir" commit -qm "init monorepo"
+}
 
-out=$(bash "$script" --check --root "$base")
-grep -Fq 'ok quicksilver@0.1.0 (.)' <<<"$out"
-grep -Fq 'ok quickbatch@0.1.0 (packages/quickbatch)' <<<"$out"
-grep -Fq 'ok quickmetal@0.1.0 (packages/backends/quickmetal)' <<<"$out"
-grep -Fq '3 package manifest(s) valid' <<<"$out"
-echo 'check discovery passed'
+assert_zero_tags() {
+  local label="$1"; shift
+  for repo in "$@"; do
+    local tags
+    tags="$(git -C "$repo" tag -l)"
+    if [ -n "$tags" ]; then
+      fail "$label" "expected 0 tags in $repo, found: $tags"
+      return 1
+    fi
+  done
+  return 0
+}
 
-expect_check_fail() {
-  local desc=$1 dir=$2 needle=$3
-  if out=$(bash "$script" --check --root "$dir" 2>&1); then
-    echo "expected check failure: $desc" >&2
+R1="$TMP/monorepo"
+make_monorepo "$R1"
+printf 'corrupt: [\n' > "$R1/packages/pkg-a/quickpack.yaml"
+out1="$(cd "$R1" && "$QPK_BIN" publish --check 2>&1)"
+if printf '%s\n' "$out1" | grep -Fq "skip . (publish: false)" \
+   && printf '%s\n' "$out1" | grep -Fq "ok pkg-a@0.1.0 (packages/pkg-a)" \
+   && printf '%s\n' "$out1" | grep -Fq "ok pkg-b@0.2.0 (packages/backends/pkg-b)" \
+   && printf '%s\n' "$out1" | grep -Fq "2 package manifest(s) valid" \
+   && assert_zero_tags "T01 --check" "$R1"; then
+  pass "T01 --check validates ODB HEAD (ignores working-tree tampering) and creates zero tags"
+else
+  fail "T01 --check" "out=$out1"
+fi
+
+git -C "$R1" config --unset user.name || true
+git -C "$R1" config --unset user.email || true
+HEAD1="$(git -C "$R1" rev-parse HEAD)"
+out2="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)"
+tag_a_obj="$(git -C "$R1" cat-file -p refs/tags/pkg-a@0.1.0)"
+if printf '%s\n' "$out2" | grep -Fq "created annotated tag pkg-a@0.1.0 -> ${HEAD1}" \
+   && printf '%s\n' "$out2" | grep -Fq "created annotated tag pkg-b@0.2.0 -> ${HEAD1}" \
+   && printf '%s\n' "$out2" | grep -Fq "git push origin pkg-b@0.2.0 pkg-a@0.1.0" \
+   && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$HEAD1" ] \
+   && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-b@0.2.0^{commit}')" = "$HEAD1" ] \
+   && printf '%s\n' "$tag_a_obj" | grep -Eq '^tagger quickpack-release <quickpack-release> [0-9]+ [+-][0-9]{4}$'; then
+  pass "T02 --apply creates annotated tags at HEAD with exact quickpack-release tagger fallback"
+else
+  fail "T02 --apply" "out=$out2 tag_a=$tag_a_obj"
+fi
+
+out3="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)"
+if printf '%s\n' "$out3" | grep -Fq "skip pkg-a@0.1.0 (already points at HEAD)" \
+   && printf '%s\n' "$out3" | grep -Fq "nothing to push"; then
+  pass "T03 --apply is idempotent when tags already point at HEAD"
+else
+  fail "T03 idempotency" "out=$out3"
+fi
+
+git_f "$R1" checkout -- packages/pkg-a/quickpack.yaml
+printf '# bump commit\n' >> "$R1/packages/pkg-a/quickpack.yaml"
+git_f "$R1" add packages/pkg-a/quickpack.yaml
+git_f "$R1" commit -qm "second commit"
+rc4=0
+out4="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)" || rc4=$?
+if [ "$rc4" -ne 0 ] && printf '%s\n' "$out4" | grep -Fq "already exists at ${HEAD1}" \
+   && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$HEAD1" ]; then
+  pass "T04 --apply refuses tag already pointing at an earlier commit and leaves it untouched"
+else
+  fail "T04 existing tag conflict" "rc=$rc4 out=$out4"
+fi
+
+R_BLOB="$TMP/blob-conflict"
+make_monorepo "$R_BLOB"
+blob_oid="$(git -C "$R_BLOB" hash-object -w --stdin <<< 'not-a-commit')"
+git -C "$R_BLOB" update-ref refs/tags/pkg-a@0.1.0 "$blob_oid"
+rc4b=0
+out4b="$(cd "$R_BLOB" && "$QPK_BIN" publish --apply 2>&1)" || rc4b=$?
+if [ "$rc4b" -ne 0 ] && printf '%s\n' "$out4b" | grep -Fq "does not point to a commit" \
+   && [ "$(git -C "$R_BLOB" rev-parse refs/tags/pkg-a@0.1.0)" = "$blob_oid" ] \
+   && [ -z "$(git -C "$R_BLOB" tag -l 'pkg-b@0.2.0')" ]; then
+  pass "T04b --apply refuses pre-existing non-commit tag and creates no other tags"
+else
+  fail "T04b non-commit tag conflict" "rc=$rc4b out=$out4b"
+fi
+
+R_ROLL="$TMP/rollback"
+make_monorepo "$R_ROLL"
+REAL_GIT="$(command -v git)"
+ROLL_BIN="$TMP/roll-git-bin"
+ROLL_COUNT="$TMP/roll-count"
+mkdir -p "$ROLL_BIN"
+printf '0\n' > "$ROLL_COUNT"
+cat > "$ROLL_BIN/git" <<SH
+#!/bin/sh
+prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "tag" ] && [ "\$a" = "-a" ]; then
+    c=\$(cat "$ROLL_COUNT")
+    c=\$((c + 1))
+    printf '%s\n' "\$c" > "$ROLL_COUNT"
+    if [ "\$c" -eq 2 ]; then
+      echo "simulated 2nd tag failure" >&2
+      exit 1
+    fi
+  fi
+  prev="\$a"
+done
+exec "$REAL_GIT" "\$@"
+SH
+chmod 755 "$ROLL_BIN/git"
+rc5=0
+out5="$(cd "$R_ROLL" && PATH="$ROLL_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc5=$?
+if [ "$rc5" -ne 0 ] && assert_zero_tags "T05 rollback" "$R_ROLL"; then
+  pass "T05 --apply rolls back 1st tag when 2nd tag create fails"
+else
+  fail "T05 rollback" "rc=$rc5 out=$out5"
+fi
+
+R_MISMATCH="$TMP/verify-mismatch"
+make_monorepo "$R_MISMATCH"
+MIS_BIN="$TMP/mismatch-git-bin"
+MIS_FLAG="$TMP/mismatch-tagged"
+mkdir -p "$MIS_BIN"
+cat > "$MIS_BIN/git" <<SH
+#!/bin/sh
+prev=""
+is_tag_a=0
+is_verify_tag=0
+for a in "\$@"; do
+  if [ "\$prev" = "tag" ] && [ "\$a" = "-a" ]; then is_tag_a=1; fi
+  case "\$a" in
+    refs/tags/*^{commit}) is_verify_tag=1 ;;
+  esac
+  prev="\$a"
+done
+if [ "\$is_tag_a" -eq 1 ]; then
+  "$REAL_GIT" "\$@"
+  rc=\$?
+  if [ "\$rc" -eq 0 ]; then touch "$MIS_FLAG"; fi
+  exit "\$rc"
+fi
+if [ "\$is_verify_tag" -eq 1 ] && [ -e "$MIS_FLAG" ]; then
+  printf '0000000000000000000000000000000000000000\n'
+  exit 0
+fi
+exec "$REAL_GIT" "\$@"
+SH
+chmod 755 "$MIS_BIN/git"
+rc5b=0
+out5b="$(cd "$R_MISMATCH" && PATH="$MIS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc5b=$?
+if [ "$rc5b" -ne 0 ] && [ -e "$MIS_FLAG" ] \
+   && printf '%s\n' "$out5b" | grep -Fq "does not point at validated commit" \
+   && assert_zero_tags "T05b post-create verify mismatch rollback" "$R_MISMATCH"; then
+  pass "T05b --apply refuses post-create tag SHA mismatch and deletes the created tag"
+else
+  fail "T05b post-create verify mismatch" "rc=$rc5b flagged=$(test -e "$MIS_FLAG" && echo yes || echo no) out=$out5b"
+fi
+
+R_VAL="$TMP/validation"
+make_monorepo "$R_VAL"
+cat > "$R_VAL/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  bad:
+    source: git
+    url: https://github.com/quicksilver-ai/quicksilver.git
+    rev: "main"
+YAML
+git_f "$R_VAL" add -A && git_f "$R_VAL" commit -qm "branch dep"
+rc6a=0
+out6a="$(cd "$R_VAL" && "$QPK_BIN" publish --apply 2>&1)" || rc6a=$?
+if [ "$rc6a" -ne 0 ] && printf '%s\n' "$out6a" | grep -Fq "UnpinnedDependency" && assert_zero_tags "T06a branch dep" "$R_VAL"; then
+  pass "T06a unpinned branch dependency refused with zero tags"
+else
+  fail "T06a branch dep" "rc=$rc6a out=$out6a"
+fi
+
+cat > "$R_VAL/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  dep1:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+YAML
+cat > "$R_VAL/quickpack.lock" <<'YAML'
+version: 2
+resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+packages:
+  dep1:
+    kind: libs
+    source: github
+    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    version: 0.1.0
+    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    install_path: .quickpack/libs/dep1
+    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+YAML
+git_f "$R_VAL" add -A && git_f "$R_VAL" commit -qm "root lock only"
+rc6b=0
+out6b="$(cd "$R_VAL" && "$QPK_BIN" publish --apply 2>&1)" || rc6b=$?
+if [ "$rc6b" -ne 0 ] && printf '%s\n' "$out6b" | grep -Fq "missing entry for required dependency" && assert_zero_tags "T06b root lock only" "$R_VAL"; then
+  pass "T06b package with only root lock refused with zero tags"
+else
+  fail "T06b root lock only" "rc=$rc6b out=$out6b"
+fi
+
+cat > "$R_VAL/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  dep1:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+    endpoints: [cuda]
+YAML
+git_f "$R_VAL" add -A && git_f "$R_VAL" commit -qm "endpoint only"
+if (cd "$R_VAL" && "$QPK_BIN" publish --check >/dev/null 2>&1); then
+  pass "T06c endpoint-only dependency without own lock accepted"
+else
+  fail "T06c endpoint-only dep" "expected --check pass"
+fi
+
+expect_validation_refused() {
+  local label="$1" repo="$2" needle="$3"
+  local rc_c=0 out_c="" rc_a=0 out_a=""
+  out_c="$(cd "$repo" && "$QPK_BIN" publish --check 2>&1)" || rc_c=$?
+  out_a="$(cd "$repo" && "$QPK_BIN" publish --apply 2>&1)" || rc_a=$?
+  if [ "$rc_c" -ne 0 ] && printf '%s\n' "$out_c" | grep -Fq "$needle" \
+     && [ "$rc_a" -ne 0 ] && printf '%s\n' "$out_a" | grep -Fq "$needle" \
+     && assert_zero_tags "$label" "$repo"; then
+    pass "$label"
+  else
+    fail "$label" "rc_c=$rc_c rc_a=$rc_a want='$needle' check=$out_c apply=$out_a"
+  fi
+}
+
+R_M1="$TMP/val-non-apache"
+make_monorepo "$R_M1"
+cat > "$R_M1/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: MIT
+YAML
+git_f "$R_M1" add -A && git_f "$R_M1" commit -qm "non-apache"
+expect_validation_refused "T06d non-Apache license refused with exact message and zero tags" "$R_M1" "package.license must be Apache-2.0"
+
+R_M2="$TMP/val-missing-lic"
+make_monorepo "$R_M2"
+cat > "$R_M2/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+YAML
+git_f "$R_M2" add -A && git_f "$R_M2" commit -qm "missing-lic"
+expect_validation_refused "T06e missing license refused with exact message and zero tags" "$R_M2" "package.license must be Apache-2.0"
+
+R_M3="$TMP/val-bad-semver"
+make_monorepo "$R_M3"
+cat > "$R_M3/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: "1.2"
+  license: Apache-2.0
+YAML
+git_f "$R_M3" add -A && git_f "$R_M3" commit -qm "bad-semver"
+expect_validation_refused "T06f invalid SemVer refused with exact message and zero tags" "$R_M3" "invalid SemVer package.version"
+
+R_M4="$TMP/val-bad-name"
+make_monorepo "$R_M4"
+cat > "$R_M4/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: bad/name
+  version: 0.1.0
+  license: Apache-2.0
+YAML
+git_f "$R_M4" add -A && git_f "$R_M4" commit -qm "bad-name"
+expect_validation_refused "T06g invalid package name refused with exact message and zero tags" "$R_M4" "invalid package.name"
+
+R_M5="$TMP/val-missing-name"
+make_monorepo "$R_M5"
+cat > "$R_M5/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  version: 0.1.0
+  license: Apache-2.0
+YAML
+git_f "$R_M5" add -A && git_f "$R_M5" commit -qm "missing-name"
+expect_validation_refused "T06h missing explicit package.name refused with exact message and zero tags" "$R_M5" "must declare explicit package.name"
+
+R_M6="$TMP/val-missing-ver"
+make_monorepo "$R_M6"
+cat > "$R_M6/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  license: Apache-2.0
+YAML
+git_f "$R_M6" add -A && git_f "$R_M6" commit -qm "missing-ver"
+expect_validation_refused "T06i missing explicit package.version refused with exact message and zero tags" "$R_M6" "must declare explicit package.version"
+
+R_M7="$TMP/val-dup-name"
+make_monorepo "$R_M7"
+cat > "$R_M7/packages/backends/pkg-b/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.2.0
+  license: Apache-2.0
+YAML
+git_f "$R_M7" add -A && git_f "$R_M7" commit -qm "dup-name"
+expect_validation_refused "T06j duplicate package name refused with exact message and zero tags" "$R_M7" "duplicate package name 'pkg-a'"
+
+R_ISO="$TMP/isolated"
+R_OTHER="$TMP/other-poison-repo"
+make_monorepo "$R_ISO"
+printf '* filter=evil\n' > "$R_ISO/.gitattributes"
+git_f "$R_ISO" add .gitattributes && git_f "$R_ISO" commit -qm "add gitattributes filter"
+make_monorepo "$R_OTHER"
+HOOK_SENTINEL="$TMP/hook-ran"
+SMUDGE_SENTINEL="$TMP/smudge-ran"
+mkdir -p "$TMP/poison-hooks" "$TMP/poison-tmpl/hooks" "$R_ISO/.git/hooks"
+cat > "$TMP/poison-hooks/reference-transaction" <<SH
+#!/bin/sh
+touch "$HOOK_SENTINEL"
+SH
+cp "$TMP/poison-hooks/reference-transaction" "$TMP/poison-tmpl/hooks/reference-transaction"
+chmod 755 "$TMP/poison-hooks/reference-transaction" "$TMP/poison-tmpl/hooks/reference-transaction"
+cat > "$TMP/poison-global.cfg" <<EOF
+[filter "evil"]
+  smudge = touch "$SMUDGE_SENTINEL" && cat
+[core]
+  hooksPath = $TMP/poison-hooks
+[tag]
+  gpgSign = true
+[gpg]
+  program = /bin/false
+EOF
+ISO_HEAD="$(git -C "$R_ISO" rev-parse HEAD)"
+R_BAD_COMMIT_REPO="$TMP/bad-replace-src"
+make_monorepo "$R_BAD_COMMIT_REPO"
+printf 'package:\n  name: broken\n  version: 0.1.0\n  license: MIT\n' > "$R_BAD_COMMIT_REPO/packages/pkg-a/quickpack.yaml"
+git_f "$R_BAD_COMMIT_REPO" add -A && git_f "$R_BAD_COMMIT_REPO" commit -qm "bad replace"
+BAD_SHA="$(git -C "$R_BAD_COMMIT_REPO" rev-parse HEAD)"
+git -C "$R_ISO" fetch -q "$R_BAD_COMMIT_REPO" "$BAD_SHA"
+git -C "$R_ISO" update-ref "refs/replace/${ISO_HEAD}" "$BAD_SHA"
+cp "$TMP/poison-hooks/reference-transaction" "$R_ISO/.git/hooks/reference-transaction"
+chmod 755 "$R_ISO/.git/hooks/reference-transaction"
+
+if (cd "$R_ISO" && \
+    GIT_DIR="$R_OTHER/.git" \
+    GIT_OBJECT_DIRECTORY="$R_OTHER/.git/objects" \
+    GIT_CONFIG_GLOBAL="$TMP/poison-global.cfg" \
+    GIT_CONFIG_SYSTEM="$TMP/poison-global.cfg" \
+    GIT_TEMPLATE_DIR="$TMP/poison-tmpl" \
+    GIT_CONFIG_PARAMETERS="'tag.gpgSign=true' 'gpg.program=/bin/false'" \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=tag.gpgSign GIT_CONFIG_VALUE_0=true \
+    "$QPK_BIN" publish --check >"$TMP/iso-check.log" 2>&1) \
+   && (cd "$R_ISO" && \
+    GIT_DIR="$R_OTHER/.git" \
+    GIT_OBJECT_DIRECTORY="$R_OTHER/.git/objects" \
+    GIT_CONFIG_GLOBAL="$TMP/poison-global.cfg" \
+    GIT_CONFIG_SYSTEM="$TMP/poison-global.cfg" \
+    GIT_TEMPLATE_DIR="$TMP/poison-tmpl" \
+    GIT_CONFIG_PARAMETERS="'tag.gpgSign=true' 'gpg.program=/bin/false'" \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=tag.gpgSign GIT_CONFIG_VALUE_0=true \
+    "$QPK_BIN" publish --apply >"$TMP/iso-apply.log" 2>&1) \
+   && [ ! -e "$HOOK_SENTINEL" ] && [ ! -e "$SMUDGE_SENTINEL" ] \
+   && [ "$(git -C "$R_ISO" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$ISO_HEAD" ] \
+   && assert_zero_tags "T07 poisoned env leaves other repo untouched" "$R_OTHER"; then
+  pass "T07 poisoned GIT_DIR/OBJECT_DIRECTORY/CONFIG_*/TEMPLATE_DIR/refs/replace ignored on successful --check and --apply"
+else
+  fail "T07 poisoned env isolation" "check=$(cat "$TMP/iso-check.log" 2>/dev/null) apply=$(cat "$TMP/iso-apply.log" 2>/dev/null)"
+fi
+
+R_SUB="$TMP/subdir-refuse"
+make_monorepo "$R_SUB"
+rc_s1=0
+out_s1="$(cd "$R_SUB/packages/pkg-a" && "$QPK_BIN" publish --apply 2>&1)" || rc_s1=$?
+if [ "$rc_s1" -ne 0 ] && printf '%s\n' "$out_s1" | grep -Eiq "top of the git worktree|subdirectory" \
+   && assert_zero_tags "T08 subdir refused" "$R_SUB"; then
+  pass "T08 design#1: qpk publish --apply from subdirectory refused with zero tags"
+else
+  fail "T08 design#1 subdir refused" "rc=$rc_s1 out=$out_s1"
+fi
+
+R_DOTGIT="$TMP/dotgit-refuse"
+make_monorepo "$R_DOTGIT"
+R_BARE="$TMP/bare-refuse.git"
+git clone -q --bare "$R_DOTGIT" "$R_BARE"
+rc_s2a=0
+out_s2a="$(cd "$R_DOTGIT/.git" && "$QPK_BIN" publish --apply 2>&1)" || rc_s2a=$?
+rc_s2b=0
+out_s2b="$(cd "$R_BARE" && "$QPK_BIN" publish --apply 2>&1)" || rc_s2b=$?
+if [ "$rc_s2a" -ne 0 ] && printf '%s\n' "$out_s2a" | grep -Fq "not inside a git worktree" \
+   && [ "$rc_s2b" -ne 0 ] && printf '%s\n' "$out_s2b" | grep -Fq "not inside a git worktree" \
+   && assert_zero_tags "T09 .git and bare refused" "$R_DOTGIT" "$R_BARE"; then
+  pass "T09 design#2: qpk publish --apply inside .git and inside bare repo refused with zero tags"
+else
+  fail "T09 design#2 .git/bare refused" "rc_dot=$rc_s2a out_dot=$out_s2a rc_bare=$rc_s2b out_bare=$out_s2b"
+fi
+
+R_ARGS="$TMP/deleted-args"
+make_monorepo "$R_ARGS"
+check_refused_qpk_args() {
+  local label="$1"; shift
+  local rc=0 out=""
+  out="$(cd "$R_ARGS" && "$QPK_BIN" publish "$@" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -Eiq "unknown option|expected exactly one mode flag" \
+     && assert_zero_tags "$label" "$R_ARGS"; then
+    pass "$label"
+  else
+    fail "$label" "rc=$rc out=$out"
+  fi
+}
+check_refused_qpk_args "T10a design#3: --all refused" --all
+check_refused_qpk_args "T10b design#3: --root x refused" --root x
+check_refused_qpk_args "T10c design#3: --root= refused" --root=
+check_refused_qpk_args "T10d design#3: --repo x refused" --repo x
+check_refused_qpk_args "T10e design#3: --dry-run refused" --dry-run
+check_refused_qpk_args "T10f design#3: --tag refused" --tag
+check_refused_qpk_args "T10g design#3: path arg '.' refused" .
+check_refused_qpk_args "T10h design#3: two mode flags refused" --check --apply
+check_refused_qpk_args "T10i design#3: zero mode flags refused"
+check_refused_qpk_args "T10k design#3: --all --apply refused" --all --apply
+check_refused_qpk_args "T10l design#3: --all --check refused" --all --check
+
+R_WARGS="$TMP/wrapper-deleted-args"
+make_monorepo "$R_WARGS"
+mkdir -p "$R_WARGS/scripts" "$R_WARGS/zig-out/bin"
+cp "$WRAPPER" "$R_WARGS/scripts/tag-qpk-packages.sh"
+chmod 755 "$R_WARGS/scripts/tag-qpk-packages.sh"
+cp "$QPK_BIN" "$R_WARGS/zig-out/bin/qpk"
+chmod 755 "$R_WARGS/zig-out/bin/qpk"
+rc_w1=0; out_w1="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" --root x 2>&1)" || rc_w1=$?
+rc_w2=0; out_w2="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" 2>&1)" || rc_w2=$?
+rc_w3=0; out_w3="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" --dry-run 2>&1)" || rc_w3=$?
+rc_w4=0; out_w4="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" --all --apply 2>&1)" || rc_w4=$?
+if [ "$rc_w1" -ne 0 ] && printf '%s\n' "$out_w1" | grep -Fq "usage:" \
+   && [ "$rc_w2" -ne 0 ] && printf '%s\n' "$out_w2" | grep -Fq "usage:" \
+   && [ "$rc_w3" -ne 0 ] && printf '%s\n' "$out_w3" | grep -Fq "usage:" \
+   && [ "$rc_w4" -ne 0 ] && printf '%s\n' "$out_w4" | grep -Fq "usage:" \
+   && assert_zero_tags "T10j wrapper deleted args" "$R_WARGS"; then
+  pass "T10j design#3: wrapper refuses --root x, no argument, --dry-run, and --all --apply with zero tags"
+else
+  fail "T10j wrapper deleted args" "rc1=$rc_w1 rc2=$rc_w2 rc3=$rc_w3 rc4=$rc_w4 out1=$out_w1 out2=$out_w2 out3=$out_w3 out4=$out_w4"
+fi
+
+R_ROOTTAG="$TMP/root-tag-fail-closed"
+make_monorepo "$R_ROOTTAG"
+cat > "$R_ROOTTAG/quickpack.yaml" <<'YAML'
+package:
+  name: root-pub
+  version: 1.0.0
+  license: Apache-2.0
+YAML
+git_f "$R_ROOTTAG" add -A && git_f "$R_ROOTTAG" commit -qm "publishable root in monorepo"
+FAIL_LS_BIN="$TMP/fail-ls-packages"
+mkdir -p "$FAIL_LS_BIN"
+cat > "$FAIL_LS_BIN/git" <<SH
+#!/bin/sh
+prev=""
+is_ls=0
+for a in "\$@"; do
+  if [ "\$a" = "ls-tree" ]; then is_ls=1; fi
+  if [ "\$is_ls" -eq 1 ] && [ "\$prev" = "--" ] && [ "\$a" = "packages" ]; then
+    echo "simulated ls-tree -- packages failure" >&2
     exit 1
   fi
-  grep -Fq "$needle" <<<"$out" || { echo "missing '$needle' for $desc:" >&2; echo "$out" >&2; exit 1; }
-}
-
-bad=$work/bad
-mutate() {
-  rm -rf "$bad"
-  cp -R "$base" "$bad"
-  eval "$1"
-  expect_check_fail "$2" "$bad" "$3"
-}
-mutate 'sed -i.bak "s/^  license: Apache-2.0/  license: MIT/" "$bad/packages/quickbatch/quickpack.yaml"' 'non-Apache license' 'package.license must be Apache-2.0'
-mutate 'sed -i.bak "s/^  license: Apache-2.0//" "$bad/packages/quickbatch/quickpack.yaml"' 'missing license' 'package.license must be Apache-2.0'
-mutate 'sed -i.bak "s/version: 0.1.0/version: 1.2/" "$bad/packages/quickbatch/quickpack.yaml"' 'invalid semver' 'invalid SemVer package.version'
-mutate 'sed -i.bak "s/name: quickbatch/name: bad\/name/" "$bad/packages/quickbatch/quickpack.yaml"' 'invalid name' 'invalid package.name'
-mutate 'printf "libs:\n  sibling:\n    source: path\n    path: ../x\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'source: path' 'source: path is not allowed'
-mutate 'printf "libs:\n  sibling:\n    source: github\n    repo: quicksilver-ai/quicksilver\n    subdir: packages/quickdraft\n    rev: main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'rev: main sibling' "floating rev 'main'"
-mutate 'printf "libs:\n  sibling:\n    source: github\n    repo: https://github.com/quicksilver-ai/quicksilver.git\n    subdir: packages/quickdraft\n    rev: main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'rev: main sibling url' "floating rev 'main'"
-mutate 'printf "libs:\n  quickdraft: github:quicksilver-ai/quicksilver//packages/quickdraft@main\n" >> "$bad/packages/quickbatch/quickpack.yaml"' 'shorthand floating sibling' "floating ref 'main'"
-mutate 'rm "$bad/packages/quickbatch/quickpack.yaml"' 'missing manifest' 'packages/quickbatch: missing quickpack.yaml'
-mutate 'mkdir -p "$bad/packages/quickformats"' 'empty package dir' 'packages/quickformats: missing quickpack.yaml'
-mutate 'mkdir -p "$bad/packages/backends/quickcuda"' 'empty backend dir' 'packages/backends/quickcuda: missing quickpack.yaml'
-mutate 'sed -i.bak "s/name: quickmetal/name: quickbatch/" "$bad/packages/backends/quickmetal/quickpack.yaml"' 'duplicate package name' "duplicate package name 'quickbatch'"
-echo 'check validation passed'
-
-other=$work/other
-cp -R "$base" "$other"
-printf 'libs:\n  other:\n    source: github\n    repo: davidtai/turbonax\n    rev: main\n' >> "$other/packages/quickbatch/quickpack.yaml"
-bash "$script" --check --root "$other" >/dev/null
-echo 'non-sibling deps passed'
-
-repo=$work/repo
-cp -R "$base" "$repo"
-git_fx "$repo" init -q -b main
-git_fx "$repo" add .
-git_fx "$repo" commit -qm 'initial packages'
-head_sha=$(git_fx "$repo" rev-parse HEAD)
-out=$(QPK="$qpk" bash "$script" --root "$repo")
-grep -Fq "would create quicksilver@0.1.0 -> $head_sha" <<<"$out"
-grep -Fq "would create quickbatch@0.1.0 -> $head_sha" <<<"$out"
-grep -Fq "would create quickmetal@0.1.0 -> $head_sha" <<<"$out"
-grep -Fq 'git push origin quicksilver@0.1.0 quickbatch@0.1.0 quickmetal@0.1.0' <<<"$out"
-test -z "$(git_fx "$repo" tag -l)"
-echo 'dry run passed'
-
-mirror=$work/mirror.git
-git_bare "$mirror" init -q --bare
-git_fx "$repo" push -q "$mirror" main:refs/heads/main
-git_bare "$mirror" symbolic-ref HEAD refs/heads/main
-out=$(QPK="$qpk" bash "$script" --apply --root "$repo" --repo "$mirror")
-grep -Fq "created annotated tag quicksilver@0.1.0 -> $head_sha" <<<"$out"
-for tag in quicksilver@0.1.0 quickbatch@0.1.0 quickmetal@0.1.0; do
-  test "$(git_bare "$mirror" cat-file -t "refs/tags/$tag")" = tag
-  test "$(git_bare "$mirror" rev-parse "$tag^{commit}")" = "$head_sha"
-  git_bare "$mirror" cat-file -p "refs/tags/$tag" | grep -Fq "Release $tag"
+  prev="\$a"
 done
-grep -Fq 'git push origin quicksilver@0.1.0 quickbatch@0.1.0 quickmetal@0.1.0' <<<"$out"
-test -z "$(git_fx "$repo" tag -l)"
-test -z "$(git_bare "$mirror" for-each-ref --format='%(refname)' refs/remotes)"
-echo 'apply on bare mirror passed'
+exec "$REAL_GIT" "\$@"
+SH
+chmod 755 "$FAIL_LS_BIN/git"
+rc_s4=0
+out_s4="$(cd "$R_ROOTTAG" && PATH="$FAIL_LS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc_s4=$?
+if [ "$rc_s4" -ne 0 ] && printf '%s\n' "$out_s4" | grep -Fq "root tag scope" \
+   && assert_zero_tags "T11 root tag scope fail closed" "$R_ROOTTAG"; then
+  pass "T11 design#4: root tag-name check git failure refuses run with zero tags (no unscoped v1.0.0)"
+else
+  fail "T11 design#4 root tag-name fail closed" "rc=$rc_s4 out=$out_s4"
+fi
 
-out=$(QPK="$qpk" bash "$script" --apply --root "$repo" --repo "$mirror")
-grep -Fq 'skip quicksilver@0.1.0 (already points at HEAD)' <<<"$out"
-grep -Fq 'all 3 package tag(s) already point at HEAD; nothing to push' <<<"$out"
-echo 'idempotency passed'
+R_WRAP="$TMP/wrapper-checkout"
+make_monorepo "$R_WRAP"
+mkdir -p "$R_WRAP/scripts" "$R_WRAP/zig-out/bin"
+cp "$WRAPPER" "$R_WRAP/scripts/tag-qpk-packages.sh"
+chmod 755 "$R_WRAP/scripts/tag-qpk-packages.sh"
+cp "$QPK_BIN" "$R_WRAP/zig-out/bin/qpk"
+chmod 755 "$R_WRAP/zig-out/bin/qpk"
+FAKE_QPK_BIN="$TMP/fake-qpk-bin"
+FAKE_QPK_SENTINEL="$TMP/fake-qpk-called"
+mkdir -p "$FAKE_QPK_BIN"
+cat > "$FAKE_QPK_BIN/qpk" <<SH
+#!/bin/sh
+touch "$FAKE_QPK_SENTINEL"
+echo "fake qpk must never run" >&2
+exit 99
+SH
+chmod 755 "$FAKE_QPK_BIN/qpk"
+WRAP_HEAD="$(git -C "$R_WRAP" rev-parse HEAD)"
+if (cd "$TMP" && QPK="$FAKE_QPK_BIN/qpk" PATH="$FAKE_QPK_BIN:$PATH" bash "$R_WRAP/scripts/tag-qpk-packages.sh" --check >"$TMP/wrap-check.log" 2>&1) \
+   && (cd "$TMP" && QPK="$FAKE_QPK_BIN/qpk" PATH="$FAKE_QPK_BIN:$PATH" bash "$R_WRAP/scripts/tag-qpk-packages.sh" --apply >"$TMP/wrap-apply.log" 2>&1) \
+   && [ ! -e "$FAKE_QPK_SENTINEL" ] \
+   && [ "$(git -C "$R_WRAP" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$WRAP_HEAD" ]; then
+  pass "T12 design#5: wrapper runs its checkout's zig-out/bin/qpk, ignoring QPK env and PATH"
+else
+  fail "T12 design#5 wrapper qpk pinning" "sentinel=$(test -e "$FAKE_QPK_SENTINEL" && echo yes || echo no) log=$(cat "$TMP/wrap-check.log" "$TMP/wrap-apply.log" 2>/dev/null)"
+fi
 
-git_fx "$repo" checkout -q -b next
-sed -i.bak 's/version: 0.1.0/version: 0.2.0/' "$repo/packages/quickbatch/quickpack.yaml"
-rm "$repo/packages/quickbatch/quickpack.yaml.bak"
-git_fx "$repo" add .
-git_fx "$repo" commit -qm 'bump quickbatch'
-git_fx "$repo" push -q "$mirror" next:refs/heads/main
-new_sha=$(git_fx "$repo" rev-parse HEAD)
-git_bare "$mirror" tag -a 'quickbatch@0.2.0' -m 'Release quickbatch@0.2.0' "$new_sha"
-if out=$(QPK="$qpk" bash "$script" --apply --root "$repo" --repo "$mirror" 2>&1); then
-  echo 'expected fail-closed on shifted tags' >&2
-  exit 1
+rm -f "$R_WRAP/zig-out/bin/qpk"
+rc_wmiss=0
+out_wmiss="$(QPK="$QPK_BIN" PATH="$(dirname "$QPK_BIN"):$PATH" bash "$R_WRAP/scripts/tag-qpk-packages.sh" --check 2>&1)" || rc_wmiss=$?
+if [ "$rc_wmiss" -ne 0 ] && printf '%s\n' "$out_wmiss" | grep -Fq "zig build qpk"; then
+  pass "T12b design#5: wrapper refuses when checkout zig-out/bin/qpk is missing"
+else
+  fail "T12b wrapper missing qpk" "rc=$rc_wmiss out=$out_wmiss"
 fi
-grep -Fq "tag quicksilver@0.1.0 already exists at $head_sha, not HEAD $new_sha" <<<"$out"
-test "$(git_bare "$mirror" rev-parse 'quickbatch@0.2.0^{commit}')" = "$new_sha"
-test "$(git_bare "$mirror" rev-parse 'quickmetal@0.1.0^{commit}')" = "$head_sha"
-test -z "$(git_bare "$mirror" tag -l 'quickmetal@0.2.0')"
-if out=$(QPK="$qpk" bash "$script" --root "$repo" --repo "$mirror" 2>&1); then
-  echo 'expected dry-run fail-closed on shifted tags' >&2
-  exit 1
-fi
-grep -Fq "tag quicksilver@0.1.0 already exists at $head_sha, not HEAD $new_sha" <<<"$out"
-echo 'fail-closed passed'
 
-plain=$work/plain
-cp -R "$base" "$plain"
-git_fx "$plain" init -q -b main
-git_fx "$plain" add .
-git_fx "$plain" commit -qm 'plain'
-out=$(QPK="$qpk" bash "$script" --apply --root "$plain")
-grep -Fq 'created annotated tag quickbatch@0.1.0' <<<"$out"
-test "$(git_fx "$plain" cat-file -t 'refs/tags/quickbatch@0.1.0')" = tag
-echo 'default repo apply passed'
+R_CR="$(printf '%s/repo-cr\r' "$TMP")"
+make_monorepo "$R_CR"
+CR_HEAD="$(git -C "$R_CR" rev-parse HEAD)"
+out_cr="$(cd "$R_CR" && "$QPK_BIN" publish --apply 2>&1)"
+if [ "$(git -C "$R_CR" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$CR_HEAD" ] \
+   && [ "$(git -C "$R_CR" rev-parse 'refs/tags/pkg-b@0.2.0^{commit}')" = "$CR_HEAD" ]; then
+  pass "T13 design#6: repository whose top path ends in \\r is tagged by --apply"
+else
+  fail "T13 design#6 trailing CR repo" "out=$out_cr"
+fi
 
-out=$(QPK="$qpk" bash "$script" --root "$plain" --dry-run)
-grep -Fq 'publish-check quicksilver@0.1.0: ok' <<<"$out"
-grep -Fq 'publish-check quickbatch@0.1.0: ok' <<<"$out"
-grep -Fq 'publish-check quickmetal@0.1.0: ok' <<<"$out"
-grep -Fq 'all 3 package tag(s) already point at HEAD; nothing to push' <<<"$out"
-failing_qpk=$work/failing-qpk
-printf '#!/bin/sh\nexit 3\n' > "$failing_qpk"
-chmod 755 "$failing_qpk"
-if out=$(QPK="$failing_qpk" bash "$script" --root "$plain" 2>&1); then
-  echo 'expected qpk publish gate failure' >&2
-  exit 1
+R_MONO_MIX="$TMP/monorepo-root-skip-unlocked"
+make_monorepo "$R_MONO_MIX"
+cat > "$R_MONO_MIX/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  dep1:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+YAML
+git_f "$R_MONO_MIX" add -A && git_f "$R_MONO_MIX" commit -qm "unlocked pkg-a"
+mkdir -p "$R_MONO_MIX/scripts" "$R_MONO_MIX/zig-out/bin"
+cp "$WRAPPER" "$R_MONO_MIX/scripts/tag-qpk-packages.sh"
+chmod 755 "$R_MONO_MIX/scripts/tag-qpk-packages.sh"
+cp "$QPK_BIN" "$R_MONO_MIX/zig-out/bin/qpk"
+chmod 755 "$R_MONO_MIX/zig-out/bin/qpk"
+rc_mix=0
+out_mix="$(bash "$R_MONO_MIX/scripts/tag-qpk-packages.sh" --check 2>&1)" || rc_mix=$?
+if [ "$rc_mix" -ne 0 ] \
+   && printf '%s\n' "$out_mix" | grep -Fq "package 'demo-root' has publish: false (not publishable)" \
+   && printf '%s\n' "$out_mix" | grep -Fq "missing entry for required dependency 'dep1'" \
+   && printf '%s\n' "$out_mix" | grep -Fq "error: packages/pkg-a: qpk publish validation failed" \
+   && assert_zero_tags "T14 mixed monorepo --check" "$R_MONO_MIX"; then
+  pass "T14 wrapper --check skips publish:false root and refuses unlocked package with exact reason"
+else
+  fail "T14 mixed monorepo --check" "rc=$rc_mix out=$out_mix"
 fi
-grep -Fq 'qpk publish --dry-run failed for quicksilver@0.1.0' <<<"$out"
-nobin=$work/nobin
-mkdir -p "$nobin"
-ln -s "$(command -v python3)" "$nobin/python3"
-ln -s "$(command -v git)" "$nobin/git"
-if out=$(env -u QPK PATH="$nobin" /bin/bash "$script" --root "$plain" 2>&1); then
-  echo 'expected missing-qpk failure' >&2
-  exit 1
-fi
-grep -Fq 'qpk executable not found' <<<"$out"
 
-# --skip-publish-check must never silently pass.
-if out=$(bash "$script" --apply --root "$plain" --skip-publish-check 2>&1); then
-  echo 'expected --apply --skip-publish-check to be refused' >&2
-  exit 1
-fi
-grep -Fq -e '--skip-publish-check is refused with --apply' <<<"$out"
-if out=$(bash "$script" --root "$plain" --skip-publish-check 2>&1); then
-  echo 'expected unverified dry-run to exit non-zero' >&2
-  exit 1
-fi
-grep -Fq 'publish check skipped; result is unverified' <<<"$out"
-grep -Fq 'dry-run result is unverified' <<<"$out"
-out=$(bash "$script" --root "$plain" --skip-publish-check --allow-skip-publish-check-for-tests 2>&1)
-grep -Fq 'publish check skipped; result is unverified' <<<"$out"
-grep -Fq 'all 3 package tag(s) already point at HEAD; nothing to push' <<<"$out"
-if out=$(bash "$script" --check --root "$plain" --skip-publish-check 2>&1); then
-  echo 'expected --check --skip-publish-check to be rejected' >&2
-  exit 1
-fi
-echo 'publish gate passed'
-
-echo 'tag-qpk-packages tests passed'
+echo "tag-qpk-packages tests: ${PASS} passed, ${FAIL} failed"
+[ "$FAIL" -eq 0 ]

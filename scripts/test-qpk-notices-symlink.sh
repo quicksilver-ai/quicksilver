@@ -75,16 +75,16 @@ if [ -e "$work/outside_dir/new_notices.md" ]; then
     exit 1
 fi
 
-# 5. publish --tag through a symlink at the default notices path in the package dir.
+# 5. publish --apply is ODB-only and never writes through a working-tree symlink at THIRD_PARTY_NOTICES.md.
 mkdir -p "$work/pub"
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/pub/LICENSE"
+printf 'Apache License\nVersion 2.0, January 2004\n' > "$work/pub/LICENSE"
 echo 'x' > "$work/pub/src.c"
 cat > "$work/pub/quickpack.yaml" <<'YAML'
 package:
   name: pubdemo
   version: 1.0.0
   kind: lib
-  license: MIT
+  license: Apache-2.0
 YAML
 (
     cd "$work/pub"
@@ -95,10 +95,14 @@ YAML
     git commit -q -m init
     printf 'EXTERNAL-SECRET-4\n' > "$work/outside/outside4.md"
     ln -s "$work/outside/outside4.md" THIRD_PARTY_NOTICES.md
-    expect_refused "publish --tag (symlink target)" "$qpk" publish --tag
+    "$qpk" publish --apply >/dev/null 2>&1
     expect_unchanged "$work/outside/outside4.md" 'EXTERNAL-SECRET-4'
-    if git tag -l | grep -q .; then
-        echo "FAIL: publish created a tag after refusing the notices write" >&2
+    if [ ! -L THIRD_PARTY_NOTICES.md ]; then
+        echo "FAIL: publish replaced working-tree symlink THIRD_PARTY_NOTICES.md" >&2
+        exit 1
+    fi
+    if [ "$(git tag -l)" != "v1.0.0" ]; then
+        echo "FAIL: publish --apply did not create expected tag v1.0.0" >&2
         exit 1
     fi
 )
@@ -131,41 +135,41 @@ ln -s "$work/outside/outside5.md" "$work/abs_symlink.md"
 expect_refused "notices --write (absolute symlink target)" "$qpk" notices --write "$work/abs_symlink.md"
 expect_unchanged "$work/outside/outside5.md" 'EXTERNAL-SECRET-5'
 
-# 10. Absolute `publish --tag` (invoked with an absolute package dir):
-#     refuses a symlinked notices file without tagging, succeeds when regular.
-mkdir -p "$work/pubabs"
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/pubabs/LICENSE"
-echo 'x' > "$work/pubabs/src.c"
-cat > "$work/pubabs/quickpack.yaml" <<'YAML'
+# 10. publish --apply refuses a committed symlinked `.quickpack` store without creating any tag
+#     or touching the outside target, and succeeds when the symlink is removed.
+mkdir -p "$work/pubsym"
+printf 'Apache License\nVersion 2.0, January 2004\n' > "$work/pubsym/LICENSE"
+echo 'x' > "$work/pubsym/src.c"
+cat > "$work/pubsym/quickpack.yaml" <<'YAML'
 package:
-  name: pubabs
+  name: pubsym
   version: 1.0.0
   kind: lib
-  license: MIT
+  license: Apache-2.0
 YAML
+printf 'EXTERNAL-SECRET-6\n' > "$work/outside/outside6.md"
+ln -s "$work/outside" "$work/pubsym/.quickpack"
 (
-    cd "$work/pubabs"
+    cd "$work/pubsym"
     git init -q .
     git config user.email test@example.invalid
     git config user.name Test
     git add -A
     git commit -q -m init
+    expect_refused "publish --apply (committed symlink store)" "$qpk" publish --apply
+    expect_unchanged "$work/outside/outside6.md" 'EXTERNAL-SECRET-6'
+    if git tag -l | grep -q .; then
+        echo "FAIL: publish created a tag after refusing committed symlink store" >&2
+        exit 1
+    fi
+    git rm -q .quickpack
+    git commit -q -m remove-symlink
+    "$qpk" publish --apply >/dev/null 2>&1
+    if [ "$(git tag -l)" != "v1.0.0" ]; then
+        echo "FAIL: publish --apply created no tag after removing symlink store" >&2
+        exit 1
+    fi
 )
-printf 'EXTERNAL-SECRET-6\n' > "$work/outside/outside6.md"
-ln -s "$work/outside/outside6.md" "$work/pubabs/THIRD_PARTY_NOTICES.md"
-expect_refused "publish absolute path --tag (symlink target)" "$qpk" publish "$work/pubabs" --tag
-expect_unchanged "$work/outside/outside6.md" 'EXTERNAL-SECRET-6'
-if git -C "$work/pubabs" tag -l | grep -q .; then
-    echo "FAIL: absolute publish created a tag after refusing the notices write" >&2
-    exit 1
-fi
-rm -f "$work/pubabs/THIRD_PARTY_NOTICES.md"
-"$qpk" publish "$work/pubabs" --tag >/dev/null 2>&1
-grep -q '^# Third-Party Software Notices' "$work/pubabs/THIRD_PARTY_NOTICES.md"
-if ! git -C "$work/pubabs" tag -l | grep -q .; then
-    echo "FAIL: absolute publish created no tag for a regular notices file" >&2
-    exit 1
-fi
 
 # 11. In-project leaf symlink (target is inside the project root):
 #     must still be refused, leaving the symlink and its in-project target untouched.

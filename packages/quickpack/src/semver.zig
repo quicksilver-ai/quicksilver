@@ -915,30 +915,6 @@ pub fn selectSharedTag(
     };
 }
 
-pub const BumpKind = enum {
-    patch,
-    minor,
-    major,
-
-    pub fn fromString(s: []const u8) ?BumpKind {
-        if (std.mem.eql(u8, s, "patch")) return .patch;
-        if (std.mem.eql(u8, s, "minor")) return .minor;
-        if (std.mem.eql(u8, s, "major")) return .major;
-        return null;
-    }
-};
-
-/// Bumps a SemVer 2.0 version (`patch`, `minor`, or `major`) cleanly.
-pub fn bumpVersionAlloc(allocator: Allocator, current_ver: []const u8, bump: BumpKind) SemverError![]u8 {
-    const v = try Version.parse(current_ver);
-    const next: Version = switch (bump) {
-        .patch => .{ .major = v.major, .minor = v.minor, .patch = try checkedInc(v.patch) },
-        .minor => .{ .major = v.major, .minor = try checkedInc(v.minor), .patch = 0 },
-        .major => .{ .major = try checkedInc(v.major), .minor = 0, .patch = 0 },
-    };
-    return next.formatAlloc(allocator);
-}
-
 /// Computes the canonical `qpk publish` git tag:
 /// - `<pkg_name>@<version>` when publishing a monorepo subdirectory package
 /// - `v<version>` when publishing a repository-root package

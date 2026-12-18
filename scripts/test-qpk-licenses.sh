@@ -84,7 +84,7 @@ test "$rc" -eq 2 || fail "$logs/licenses.log"
 grep -Fq 'BLOCKED' "$logs/licenses.log" || fail "$logs/licenses.log"
 grep -Fq 'FAIL (1 package(s) blocked by license policy)' "$logs/licenses.log" || fail "$logs/licenses.log"
 
-# --- qpk publish: dry-run writes nothing; --tag names tags by layout and blocks GPL ---
+# --- qpk publish: --check writes nothing; --apply names tags by layout and blocks GPL ---
 mkdir "$work/publish"
 cd "$work/publish"
 git init -q root
@@ -93,102 +93,102 @@ cat > quickpack.yaml <<'YAML'
 package:
   name: rootpkg
   version: 1.2.3
-  license: MIT
+  license: Apache-2.0
 YAML
-printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > LICENSE
+printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
 git_fixture . add quickpack.yaml LICENSE
 git_fixture . commit -qm init
-"$qpk" publish --dry-run >"$logs/dry.log" 2>&1 || fail "$logs/dry.log"
-grep -Fq 'tag=v1.2.3 (repo-root)' "$logs/dry.log" || fail "$logs/dry.log"
-grep -Fq 'dry-run complete' "$logs/dry.log" || fail "$logs/dry.log"
+"$qpk" publish --check >"$logs/dry.log" 2>&1 || fail "$logs/dry.log"
+grep -Fq 'ok v1.2.3 (.)' "$logs/dry.log" || fail "$logs/dry.log"
 test ! -e THIRD_PARTY_NOTICES.md
 test -z "$(git tag -l)"
 test -z "$(git status --porcelain)"
-publish_qpk publish --tag >"$logs/tag.log" 2>&1 || fail "$logs/tag.log"
-grep -Fq "created annotated git tag 'v1.2.3'" "$logs/tag.log" || fail "$logs/tag.log"
-grep -Fq 'rootpkg' THIRD_PARTY_NOTICES.md || fail THIRD_PARTY_NOTICES.md
+publish_qpk publish --apply >"$logs/tag.log" 2>&1 || fail "$logs/tag.log"
+grep -Fq 'created annotated tag v1.2.3' "$logs/tag.log" || fail "$logs/tag.log"
 test "$(git tag -l)" = 'v1.2.3'
 test "$(git cat-file -t v1.2.3)" = 'tag'
 
 cd "$work/publish"
 git init -q mono
 cd mono
-mkdir -p pkg
-cat > pkg/quickpack.yaml <<'YAML'
+mkdir -p packages/pkg
+cat > packages/pkg/quickpack.yaml <<'YAML'
 package:
   name: subpkg
   version: 0.2.5
-  license: MIT
+  license: Apache-2.0
 YAML
-printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > pkg/LICENSE
-git_fixture . add pkg
+printf 'Apache License\nVersion 2.0, January 2004\n' > packages/pkg/LICENSE
+git_fixture . add packages/pkg
 git_fixture . commit -qm init
-publish_qpk publish pkg --tag >"$logs/sub.log" 2>&1 || fail "$logs/sub.log"
-grep -Fq 'tag=subpkg@0.2.5 (monorepo-subdir)' "$logs/sub.log" || fail "$logs/sub.log"
-grep -Fq 'subpkg' pkg/THIRD_PARTY_NOTICES.md || fail pkg/THIRD_PARTY_NOTICES.md
+publish_qpk publish --apply >"$logs/sub.log" 2>&1 || fail "$logs/sub.log"
+grep -Fq 'created annotated tag subpkg@0.2.5' "$logs/sub.log" || fail "$logs/sub.log"
 test "$(git tag -l)" = 'subpkg@0.2.5'
 test "$(git cat-file -t 'subpkg@0.2.5')" = 'tag'
 
 cd "$work/publish"
 git init -q gplrepo
 cd gplrepo
-mkdir -p gpl
-cat > gpl/quickpack.yaml <<'YAML'
+mkdir -p packages/gpl
+cat > packages/gpl/quickpack.yaml <<'YAML'
 package:
   name: gplpkg
   version: 0.1.0
   license: GPL-3.0
 YAML
-printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > gpl/COPYING
-git_fixture . add gpl
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > packages/gpl/COPYING
+git_fixture . add packages/gpl
 git_fixture . commit -qm init
 rc=0
-publish_qpk publish gpl --tag >"$logs/gpl.log" 2>&1 || rc=$?
+publish_qpk publish --apply >"$logs/gpl.log" 2>&1 || rc=$?
 test "$rc" -ne 0 || fail "$logs/gpl.log"
 grep -Fq 'LICENSE BLOCKED' "$logs/gpl.log" || fail "$logs/gpl.log"
-test ! -e gpl/THIRD_PARTY_NOTICES.md
 test -z "$(git tag -l)"
 
-# Publish fails closed on a GPL package that is a locked dependency of an MIT package.
+# Publish fails closed on a GPL package that is a locked dependency of an Apache-2.0 package.
 cd "$work/publish"
 git init -q lockedgpl
 cd lockedgpl
-mkdir -p deps/gpl
-printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > deps/gpl/COPYING
-printf 'pub const value = 1;\n' > deps/gpl/lib.zig
-cat > quickpack.yaml <<'YAML'
+mkdir -p .quickpack/libs/gpl
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > .quickpack/libs/gpl/COPYING
+printf 'pub const value = 1;\n' > .quickpack/libs/gpl/lib.zig
+printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
+GPL_SHA="5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+RES_SHA="0000000000000000000000000000000000000000000000000000000000000000"
+TREE_SHA="sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+cat > quickpack.yaml <<YAML
 package:
   name: locked-app
   version: 1.0.0
-  license: MIT
-licenses:
-  allow: [GPL-3.0]
+  license: Apache-2.0
 libs:
   gpl:
-    source: path
-    path: deps/gpl
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "${GPL_SHA}"
 YAML
-printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > LICENSE
-"$qpk" install --endpoint metal --no-build >"$logs/locked-install.log" 2>&1 || fail "$logs/locked-install.log"
-grep -Fq 'license: GPL-3.0' quickpack.lock || fail quickpack.lock
-cat > quickpack.yaml <<'YAML'
-package:
-  name: locked-app
-  version: 1.0.0
-  license: MIT
-libs:
+cat > quickpack.lock <<YAML
+version: 2
+resolution: "${RES_SHA}"
+packages:
   gpl:
-    source: path
-    path: deps/gpl
+    kind: libs
+    source: github
+    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@${GPL_SHA}
+    version: 0.1.0
+    git_ref: ${GPL_SHA}
+    commit: ${GPL_SHA}
+    license: GPL-3.0
+    install_path: .quickpack/libs/gpl
+    sha256: ${TREE_SHA}
 YAML
-git_fixture . add quickpack.yaml LICENSE
+git_fixture . add quickpack.yaml quickpack.lock LICENSE .quickpack/libs/gpl
 git_fixture . commit -qm init
 rc=0
-publish_qpk publish --tag >"$logs/locked.log" 2>&1 || rc=$?
+publish_qpk publish --apply >"$logs/locked.log" 2>&1 || rc=$?
 test "$rc" -ne 0 || fail "$logs/locked.log"
 grep -Fq 'LICENSE BLOCKED' "$logs/locked.log" || fail "$logs/locked.log"
 grep -Fq "gpl" "$logs/locked.log" || fail "$logs/locked.log"
-test ! -e THIRD_PARTY_NOTICES.md
 test -z "$(git tag -l)"
 
 echo 'qpk licenses and publish checks passed'
