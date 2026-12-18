@@ -900,6 +900,57 @@ test "registry_lifecycle: scanBackendDir loads backend extensions in lexicograph
     try std.testing.expectEqualStrings("fake_rdna4_first", qs.BackendRegistry.loadedBackendName(.rdna4_hsa).?);
 }
 
+test "registry_lifecycle (#427): real dlopen loadBackendPluginRecorded supersedes earlier kind load failure" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    const bad_cuda: [:0]const u8 = if (@import("builtin").os.tag == .macos)
+        "/nonexistent/path/libquickcuda.dylib"
+    else
+        "/nonexistent/path/libquickcuda.so";
+    try std.testing.expectEqual(@as(c_int, -1), reg.cBackendLoad(bad_cuda.ptr));
+    try std.testing.expect(reg.hasLoadFailure(.cuda));
+    try std.testing.expect(reg.failedDynamicVTable(.cuda) != null);
+    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.resolveVTable(.cuda));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "libquickcuda") != null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+
+    const cuda_src =
+        \\#include "quicksilver_backend.h"
+        \\static const char* dummy_err(void) { return ""; }
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "fake_cuda_427",
+        \\    .version = "0.1.0",
+        \\    .last_error = dummy_err,
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const path = try compileSharedC(allocator, &tmp, root, "fake_backend_cuda_427", cuda_src);
+    defer allocator.free(path);
+
+    const loaded_kind = try reg.loadBackendPluginRecorded(path);
+    try std.testing.expectEqual(qs.BackendKind.cuda, loaded_kind);
+    try std.testing.expect(reg.isDynamicallyLoaded(.cuda));
+    try std.testing.expectEqualStrings("fake_cuda_427", reg.loadedBackendName(.cuda).?);
+    try std.testing.expect(!reg.hasLoadFailure(.cuda));
+    try std.testing.expect(reg.failedDynamicVTable(.cuda) == null);
+    const vt = try reg.resolveVTable(.cuda);
+    try std.testing.expectEqual(reg.lookupRegistered(.cuda).?, vt);
+    try std.testing.expectEqualStrings("", reg.lastDiscoveryError());
+}
+
 test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
     const Race = struct {
         reg: *ext.Registry,

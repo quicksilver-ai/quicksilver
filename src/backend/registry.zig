@@ -115,9 +115,10 @@ var g_c_vtables: [NUM_KINDS]?*const QsBackendVTable = @splat(null);
 var g_dl_handles: [NUM_KINDS]?*anyopaque = @splat(null);
 var g_registered_vtables: [NUM_KINDS]?*const VTable = @splat(null);
 
-const MAX_DISCOVERY_DIAG_BYTES = 512;
+pub const MAX_DISCOVERY_DIAG_BYTES = 512;
 
 const LoadFailure = struct {
+    kind: ?BackendKind = null,
     err: Error = Error.PluginLoadFailed,
     diag_buf: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0),
     diag_len: usize = 0,
@@ -129,6 +130,8 @@ const LoadFailure = struct {
 
 var g_discovery_failures: usize = 0;
 var g_kind_failures: [NUM_KINDS]?LoadFailure = @splat(null);
+var g_kind_failure_counts: [NUM_KINDS]usize = @splat(0);
+var g_unclassified_failure: ?LoadFailure = null;
 var g_last_failure: ?LoadFailure = null;
 var g_first_failure: ?LoadFailure = null;
 
@@ -138,9 +141,42 @@ threadlocal var tl_diag_buf: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
 /// after releasing `g_mu` without racing a concurrent failure write.
 fn copyDiagToThreadlocal(f: *const LoadFailure) []const u8 {
     const d = f.diag();
-    const n = @min(d.len, tl_diag_buf.len);
+    const n = @min(d.len, tl_diag_buf.len - 1);
     @memcpy(tl_diag_buf[0..n], d[0..n]);
+    tl_diag_buf[n] = 0;
     return tl_diag_buf[0..n];
+}
+
+/// Formats a non-empty, NUL-terminated backend load failure diagnostic into `out`.
+/// When `path` does not fit alongside the prefix, truncates the leading directory portion
+/// with `"..."` so the error name and trailing filename are always preserved.
+pub fn formatLoadFailureDiag(out: *[MAX_DISCOVERY_DIAG_BYTES]u8, err: Error, path: []const u8) []const u8 {
+    const max_len = MAX_DISCOVERY_DIAG_BYTES - 1;
+    const prefix = std.fmt.bufPrint(out[0..max_len], "backend plugin load failed ({s}): ", .{@errorName(err)}) catch blk: {
+        const fallback = "backend plugin load failed: ";
+        @memcpy(out[0..fallback.len], fallback);
+        break :blk out[0..fallback.len];
+    };
+    const rem = max_len - prefix.len;
+    var total = prefix.len;
+    if (path.len <= rem) {
+        @memcpy(out[total .. total + path.len], path);
+        total += path.len;
+    } else if (rem > 3) {
+        @memcpy(out[total .. total + 3], "...");
+        total += 3;
+        const tail_len = rem - 3;
+        @memcpy(out[total .. total + tail_len], path[path.len - tail_len ..]);
+        total += tail_len;
+    } else if (rem > 0) {
+        @memcpy(out[total .. total + rem], path[path.len - rem ..]);
+        total += rem;
+    }
+    for (out[0..total]) |*ch| {
+        if (ch.* == 0) ch.* = ' ';
+    }
+    out[total] = 0;
+    return out[0..total];
 }
 
 fn kindFailureErr(idx: usize) ?Error {
@@ -157,25 +193,63 @@ fn kindFailureDiag(idx: usize) ?[]const u8 {
     return null;
 }
 
+fn findRemainingFailureLocked() ?LoadFailure {
+    for (g_kind_failures) |opt_f| {
+        if (opt_f) |f| return f;
+    }
+    return g_unclassified_failure;
+}
+
+/// Clears any recorded per-kind failure when a plugin of `kind` loads successfully.
+/// Caller must hold `g_mu`.
+fn clearKindFailureLocked(kind: BackendKind) void {
+    const idx = @intFromEnum(kind);
+    g_kind_failures[idx] = null;
+    g_discovery_failures -|= g_kind_failure_counts[idx];
+    g_kind_failure_counts[idx] = 0;
+    if (g_first_failure) |f| {
+        if (f.kind == kind) g_first_failure = findRemainingFailureLocked();
+    }
+    if (g_last_failure) |f| {
+        if (f.kind == kind) g_last_failure = findRemainingFailureLocked();
+    }
+}
+
+/// Single commit point for registering a loaded backend plugin VTable under `g_mu`.
+/// Supersedes any earlier failure record for `kind` atomically with publishing the VTable.
+fn commitLoadedVTableLocked(kind: BackendKind, c_vt: *const QsBackendVTable, handle: ?*anyopaque) void {
+    const idx = @intFromEnum(kind);
+    @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
+    g_registered_vtables[idx] = &g_dyn_vtables[idx];
+    if (handle) |h| g_dl_handles[idx] = h;
+    clearKindFailureLocked(kind);
+}
+
 fn recordLoadFailure(kind: ?BackendKind, path: []const u8, err: Error) void {
-    var tmp: [MAX_DISCOVERY_DIAG_BYTES * 2]u8 = undefined;
-    const full = std.fmt.bufPrint(&tmp, "backend plugin load failed ({s}): {s}", .{ @errorName(err), path }) catch tmp[0..0];
-    // Keep the trailing segment (the filename) when the path is long.
-    const kept = if (full.len > MAX_DISCOVERY_DIAG_BYTES - 1) full[full.len - (MAX_DISCOVERY_DIAG_BYTES - 1) ..] else full;
-    var failure: LoadFailure = .{ .err = err };
-    @memcpy(failure.diag_buf[0..kept.len], kept);
-    failure.diag_len = kept.len;
+    var failure: LoadFailure = .{ .kind = kind, .err = err };
+    const diag = formatLoadFailureDiag(&failure.diag_buf, err, path);
+    failure.diag_len = diag.len;
     {
         _ = std.c.pthread_mutex_lock(&g_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_mu);
-        g_discovery_failures += 1;
-        // Write-once slots: the first failure for a kind (and the overall first failure)
-        // stay stable for concurrent readers.
-        if (g_first_failure == null) g_first_failure = failure;
-        g_last_failure = failure;
         if (kind) |k| {
             const idx = @intFromEnum(k);
-            if (g_kind_failures[idx] == null) g_kind_failures[idx] = failure;
+            // A failed load attempt for a kind that is already loaded must not poison
+            // the live backend slot; keep only the most recent diagnostic.
+            if (g_registered_vtables[idx] != null) {
+                g_last_failure = failure;
+            } else {
+                g_discovery_failures += 1;
+                g_kind_failure_counts[idx] += 1;
+                if (g_first_failure == null) g_first_failure = failure;
+                g_last_failure = failure;
+                if (g_kind_failures[idx] == null) g_kind_failures[idx] = failure;
+            }
+        } else {
+            g_discovery_failures += 1;
+            if (g_first_failure == null) g_first_failure = failure;
+            if (g_unclassified_failure == null) g_unclassified_failure = failure;
+            g_last_failure = failure;
         }
     }
     std.debug.print("[quicksilver] {s}\n", .{failure.diag()});
@@ -644,10 +718,8 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         // static state or pointers during init (same process-lifetime residency invariant as #263).
         return Error.AlreadyLoaded;
     }
-    @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
-    g_registered_vtables[idx] = &g_dyn_vtables[idx];
     // Keep handle resident for the lifetime of the process (GPUs may hold async callbacks/strings).
-    g_dl_handles[idx] = handle;
+    commitLoadedVTableLocked(kind, c_vt, handle);
     return kind;
 }
 
@@ -812,9 +884,13 @@ pub fn failedDynamicVTable(kind: BackendKind) ?*const VTable {
 pub fn registerCBridgeForTest(kind: BackendKind, c_vt: ?*const QsBackendVTable) void {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    const idx = @intFromEnum(kind);
-    @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
-    g_registered_vtables[idx] = if (c_vt != null) &g_dyn_vtables[idx] else null;
+    if (c_vt) |vt| {
+        commitLoadedVTableLocked(kind, vt, null);
+    } else {
+        const idx = @intFromEnum(kind);
+        @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], null, .release);
+        g_registered_vtables[idx] = null;
+    }
 }
 
 /// Clears recorded load-failure diagnostics between tests.
@@ -825,6 +901,8 @@ pub fn clearDiscoveryFailuresForTest() void {
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     g_discovery_failures = 0;
     g_kind_failures = @splat(null);
+    g_kind_failure_counts = @splat(0);
+    g_unclassified_failure = null;
     g_last_failure = null;
     g_first_failure = null;
 }

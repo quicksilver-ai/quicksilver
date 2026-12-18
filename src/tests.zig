@@ -939,6 +939,104 @@ test "VL-E1 R12: backend discovery records failed plugin loads and refuses silen
     try std.testing.expect(!reg.hasLoadFailure(.hip));
 }
 
+test "backend.registry (#427): successful load supersedes earlier per-kind failure record" {
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer {
+        reg.registerCBridgeForTest(.metal, null);
+        reg.clearDiscoveryFailuresForTest();
+    }
+
+    const metal_bad: [:0]const u8 = if (@import("builtin").os.tag == .macos)
+        "/nonexistent/path/libquickmetal.dylib"
+    else
+        "/nonexistent/path/libquickmetal.so";
+    const hip_bad: [:0]const u8 = if (@import("builtin").os.tag == .macos)
+        "/nonexistent/path/libquickhip.dylib"
+    else
+        "/nonexistent/path/libquickhip.so";
+
+    // Step 1: fail .metal and .hip explicitly.
+    try std.testing.expectEqual(@as(c_int, -1), reg.cBackendLoad(metal_bad.ptr));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(reg.failedDynamicVTable(.metal) != null);
+    try std.testing.expectError(error.PluginLoadFailed, reg.resolveVTable(.metal));
+    try std.testing.expectEqual(@as(c_int, -1), reg.cBackendLoad(hip_bad.ptr));
+    try std.testing.expect(reg.hasLoadFailure(.hip));
+    try std.testing.expectEqual(@as(usize, 2), reg.discoveryFailureCount());
+
+    // Step 2: load a valid .metal backend -> supersedes only .metal's failure record.
+    const c_vt = reg.exportZigVTable(&qs.backend.metal.vtable, "quickmetal-427", "0.1.0");
+    reg.registerCBridgeForTest(.metal, &c_vt);
+
+    try std.testing.expect(!reg.hasLoadFailure(.metal));
+    try std.testing.expectEqual(@as(?qs.Error, null), reg.loadFailureError(.metal));
+    try std.testing.expect(reg.failedDynamicVTable(.metal) == null);
+    try std.testing.expect(reg.isDynamicallyLoaded(.metal));
+    const resolved = try reg.resolveVTable(.metal);
+    try std.testing.expectEqual(reg.lookupRegistered(.metal).?, resolved);
+    try std.testing.expectEqual(resolved, try qs.backend.getVTableChecked(.metal));
+    // Unrelated .hip failure stays recorded.
+    try std.testing.expect(reg.hasLoadFailure(.hip));
+    try std.testing.expectEqual(@as(usize, 1), reg.discoveryFailureCount());
+    try std.testing.expectError(error.PluginLoadFailed, reg.resolveVTable(.hip));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "libquickhip") != null);
+
+    // Step 3: a subsequent failed load for an already-loaded kind returns -1 without re-poisoning it.
+    try std.testing.expectEqual(@as(c_int, -1), reg.cBackendLoad(metal_bad.ptr));
+    try std.testing.expect(!reg.hasLoadFailure(.metal));
+    try std.testing.expectEqual(resolved, try reg.resolveVTable(.metal));
+
+    // Step 4: solo failure cleared completely -> discoveryFailureCount == 0 and lastDiscoveryError empty.
+    reg.registerCBridgeForTest(.metal, null);
+    reg.clearDiscoveryFailuresForTest();
+    try std.testing.expectEqual(@as(c_int, -1), reg.cBackendLoad(metal_bad.ptr));
+    try std.testing.expectEqual(@as(usize, 1), reg.discoveryFailureCount());
+    reg.registerCBridgeForTest(.metal, &c_vt);
+    try std.testing.expectEqual(@as(usize, 0), reg.discoveryFailureCount());
+    try std.testing.expectEqualStrings("", reg.lastDiscoveryError());
+}
+
+test "backend.registry (#428): long plugin path produces non-empty truncated diagnostic preserving filename" {
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    const a = std.testing.allocator;
+    const lib_name = if (@import("builtin").os.tag == .macos) "libquickmetal.dylib" else "libquickmetal.so";
+
+    // Build a ~1000-byte path (reproduces the >975-byte bufPrint overflow on main) and a 4096-byte path.
+    for ([_]usize{ 6, 25 }) |segs| {
+        var list: std.ArrayListUnmanaged(u8) = .empty;
+        defer list.deinit(a);
+        for (0..segs) |_| {
+            try list.append(a, '/');
+            try list.appendNTimes(a, 'n', 160);
+        }
+        try list.append(a, '/');
+        try list.appendSlice(a, lib_name);
+        const path_z = try a.allocSentinel(u8, list.items.len, 0);
+        defer a.free(path_z);
+        @memcpy(path_z, list.items);
+
+        reg.clearDiscoveryFailuresForTest();
+        try std.testing.expectEqual(@as(c_int, -1), reg.cBackendLoad(path_z.ptr));
+        try std.testing.expect(reg.hasLoadFailure(.metal));
+        const diag = reg.lastDiscoveryError();
+        try std.testing.expect(diag.len > 0);
+        try std.testing.expect(diag.len < reg.MAX_DISCOVERY_DIAG_BYTES);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "PluginLoadFailed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "...") != null);
+        try std.testing.expect(std.mem.endsWith(u8, diag, lib_name));
+    }
+
+    // Direct formatter check: short path fits intact; embedded NUL is scrubbed; NUL-terminated.
+    var buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = undefined;
+    const short_d = reg.formatLoadFailureDiag(&buf, error.PluginAbiMismatch, "/opt/libquickmetal.dylib");
+    try std.testing.expectEqualStrings("backend plugin load failed (PluginAbiMismatch): /opt/libquickmetal.dylib", short_d);
+    try std.testing.expectEqual(@as(u8, 0), buf[short_d.len]);
+}
+
 test "native llm: projection contracts and backend preflight" {
     const llm = qs.llm;
     const w = try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 64 }, .bfloat16);

@@ -494,3 +494,33 @@ test "ext_cabi: static cabi_error.auditExports covers all 25 exports" {
     try std.testing.expectEqual(c_abi.exported_symbols.len, report.export_count);
     try std.testing.expect(report.getter_found);
 }
+
+test "ext_cabi (#428): qs_backend_load long path keeps non-empty diagnostic with filename in qs_ext_last_error" {
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    const a = std.testing.allocator;
+    const lib_name = if (@import("builtin").os.tag == .macos) "libquickmetal.dylib" else "libquickmetal.so";
+    var list: std.ArrayListUnmanaged(u8) = .empty;
+    defer list.deinit(a);
+    for (0..6) |_| {
+        try list.append(a, '/');
+        try list.appendNTimes(a, 'n', 160);
+    }
+    try list.append(a, '/');
+    try list.appendSlice(a, lib_name);
+    const path_z = try a.allocSentinel(u8, list.items.len, 0);
+    defer a.free(path_z);
+    @memcpy(path_z, list.items);
+
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_backend_load(path_z.ptr));
+    const err_msg = lastErrSlice();
+    try std.testing.expect(err_msg.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, err_msg, "PluginLoadFailed") != null);
+    try std.testing.expect(std.mem.endsWith(u8, err_msg, lib_name));
+
+    const disc_msg = reg.lastDiscoveryError();
+    try std.testing.expect(disc_msg.len > 0);
+    try std.testing.expect(std.mem.endsWith(u8, disc_msg, lib_name));
+}
