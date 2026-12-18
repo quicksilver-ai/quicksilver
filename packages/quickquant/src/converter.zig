@@ -312,7 +312,8 @@ fn dtypeToSafetensorsStr(dt: qs.DType) ?[]const u8 {
 
 /// Convert a mapped `SafetensorsFile` into a quantized GGUF v3 binary buffer using `target_fmt`
 /// (must be a GGUF-native format: `fp16`, `bf16`, `gguf_q8_0`, `gguf_q6_k`, `gguf_q5_k`, `gguf_q4_k`,
-/// `gguf_q4_0`, `gguf_q3_k`, `gguf_q2_k`). Non-2D or unaligned tensors are preserved as F16/BF16.
+/// `gguf_q4_0`, `gguf_q3_k`, `gguf_q2_k`). Non-2D or unaligned float tensors are preserved as F32/F16/BF16.
+/// Fails closed with `InvalidShape` for 0-D or >4-D tensors and `UnsupportedDType` for non-float tensors.
 pub fn convertSafetensorsToGgufBytes(
     allocator: Allocator,
     st: *const qs.SafetensorsFile,
@@ -356,7 +357,7 @@ pub fn convertSafetensorsToGgufBytes(
         const raw = st.getBytes(tname) orelse continue;
         rep.src_bytes +|= raw.len;
 
-        if (m.ndim == 0 or m.ndim > gguf.MAX_GGUF_DIMS) continue;
+        if (m.ndim == 0 or m.ndim > gguf.MAX_GGUF_DIMS) return error.InvalidShape;
         var elems: usize = 1;
         for (0..m.ndim) |i| elems = std.math.mul(usize, elems, @intCast(m.shape[i])) catch return error.InvalidShape;
 
@@ -416,6 +417,8 @@ pub fn convertSafetensorsToGgufBytes(
             });
             rep.tensors_copied += 1;
             rep.dst_bytes +|= raw.len;
+        } else {
+            return error.UnsupportedDType;
         }
     }
 
