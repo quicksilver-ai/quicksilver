@@ -1,9 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 const std = @import("std");
 
+/// Build options locating the single-owner Metal toolchain verifier (`scripts/ci/fetch-pinned.sh`).
+/// Must be an absolute path; empty or relative values fail closed at runtime before any spawn.
+fn addValidatorOptions(
+    b: *std.Build,
+    fetch_pinned_path: []const u8,
+) *std.Build.Step.Options {
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "fetch_pinned_path", fetch_pinned_path);
+    return opts;
+}
+
+fn addValidateCli(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    root_source: std.Build.LazyPath,
+    val_opts: *std.Build.Step.Options,
+) *std.Build.Step.Compile {
+    const cli_mod = b.createModule(.{
+        .root_source_file = root_source,
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    cli_mod.addOptions("kg_val_opts", val_opts);
+    return b.addExecutable(.{
+        .name = "qs-kg-validate",
+        .root_module = cli_mod,
+    });
+}
+
+fn addCliTestOptions(
+    b: *std.Build,
+    val_cli: *std.Build.Step.Compile,
+) *std.Build.Step.Options {
+    const opts = b.addOptions();
+    opts.addOptionPath("validate_cli_path", val_cli.getEmittedBin());
+    return opts;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const fetch_pinned_opt = b.option([]const u8, "fetch_pinned_path", "Path to scripts/ci/fetch-pinned.sh") orelse "";
 
     const ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
     ptx_cmd.setName("quickgroup-common-smoke-ptx");
@@ -13,6 +52,8 @@ pub fn build(b: *std.Build) void {
     ptx_cmd.addArg("-o");
     const ptx_out = ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
 
+    const val_opts = addValidatorOptions(b, fetch_pinned_opt);
+
     const mod = b.addModule("quickgroup_common", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -21,6 +62,11 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("qs_kernel.h", .{ .root_source_file = b.path("include/qs_kernel.h") });
     mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("include/qs_smoke_kernel.qk.hpp") });
     mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = ptx_out });
+    mod.addOptions("kg_val_opts", val_opts);
+
+    const val_cli = addValidateCli(b, optimize, b.path("src/validate_cli.zig"), val_opts);
+    b.installArtifact(val_cli);
+    mod.addOptions("kg_cli_test_opts", addCliTestOptions(b, val_cli));
 
     const unit_tests = b.addTest(.{
         .name = "quickgroup-common-test",

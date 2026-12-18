@@ -937,6 +937,27 @@ pub fn build(b: *std.Build) void {
     kg_ptx_cmd.addArg("-o");
     const kg_ptx_out = kg_ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
 
+    const kg_fetch_pinned_joined = b.root.join(b.allocator, "scripts/ci/fetch-pinned.sh") catch @panic("OOM");
+    const kg_fetch_pinned_abs = kg_fetch_pinned_joined.root_dir.handle.realPathFileAlloc(
+        b.graph.io,
+        kg_fetch_pinned_joined.sub_path,
+        b.allocator,
+    ) catch "";
+    const kg_val_opts = b.addOptions();
+    kg_val_opts.addOption([]const u8, "fetch_pinned_path", kg_fetch_pinned_abs);
+    const kg_val_cli_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/src/validate_cli.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    kg_val_cli_mod.addOptions("kg_val_opts", kg_val_opts);
+    const kg_val_exe = b.addExecutable(.{
+        .name = "qs-kg-validate",
+        .root_module = kg_val_cli_mod,
+    });
+    const install_kg_val = b.addInstallArtifact(kg_val_exe, .{});
+    b.step("qs-kg-validate", "Build the quickgroup-common AOT artifact validator CLI").dependOn(&install_kg_val.step);
+
     const kg_common_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/common/src/root.zig"),
         .target = target,
@@ -945,6 +966,10 @@ pub fn build(b: *std.Build) void {
     kg_common_mod.addAnonymousImport("qs_kernel.h", .{ .root_source_file = b.path("packages/groups/common/include/qs_kernel.h") });
     kg_common_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
     kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
+    kg_common_mod.addOptions("kg_val_opts", kg_val_opts);
+    const kg_cli_test_opts = b.addOptions();
+    kg_cli_test_opts.addOptionPath("validate_cli_path", kg_val_exe.getEmittedBin());
+    kg_common_mod.addOptions("kg_cli_test_opts", kg_cli_test_opts);
 
     const kg_common_tests = b.addTest(.{
         .name = "quickgroup-common-test",
