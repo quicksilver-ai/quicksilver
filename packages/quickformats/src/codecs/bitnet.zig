@@ -3,6 +3,13 @@
 const std = @import("std");
 const common = @import("common.zig");
 
+pub const LAYOUT: common.CodecLayout = .{
+    .group_size = 256,
+    .scale_dtype = .f32,
+    .zero_point = .symmetric,
+    .transform = .none,
+};
+
 /// BitNet b1.58 ternary (`{-1, 0, +1}` encoded as `{0, 1, 2}` in 2-bit slots + F32 absmean `gamma`).
 pub const BitNetI2SBlock = struct {
     packed_bytes: [64]u8,

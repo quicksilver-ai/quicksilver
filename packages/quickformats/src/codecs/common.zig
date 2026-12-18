@@ -1,6 +1,16 @@
 //! Shared numeric and bit-packing helpers for `quickformats` CPU reference codecs.
 
 const std = @import("std");
+const manifest = @import("../containers/manifest.zig");
+
+/// Single-owner interleaved layout metadata exported by each codec module.
+pub const CodecLayout = struct {
+    group_size: u32,
+    scale_dtype: manifest.ScaleDType,
+    zero_point: manifest.ZeroPointKind,
+    transform: manifest.TransformKind,
+    is_dense_float: bool = false,
+};
 
 /// Exact IEEE-754 RNE float32 -> bfloat16 (uint16 bit representation).
 pub inline fn f32ToBf16(x: f32) u16 {

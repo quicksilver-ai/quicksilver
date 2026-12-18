@@ -1,7 +1,37 @@
 //! GGUF / llama.cpp legacy and K-quant CPU reference codecs (`Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q3_K`, `Q2_K`).
 
 const std = @import("std");
+const registry = @import("../registry.zig");
 const common = @import("common.zig");
+
+pub const SYMMETRIC_32_LAYOUT: common.CodecLayout = .{
+    .group_size = 32,
+    .scale_dtype = .f16,
+    .zero_point = .symmetric,
+    .transform = .none,
+};
+pub const SYMMETRIC_256_LAYOUT: common.CodecLayout = .{
+    .group_size = 256,
+    .scale_dtype = .f16,
+    .zero_point = .symmetric,
+    .transform = .none,
+};
+pub const AFFINE_256_LAYOUT: common.CodecLayout = .{
+    .group_size = 256,
+    .scale_dtype = .f16,
+    .zero_point = .affine,
+    .transform = .none,
+};
+
+/// Single-owner interleaved layout metadata for GGUF / llama.cpp block formats.
+pub fn layout(fmt: registry.QuantFormat) ?common.CodecLayout {
+    return switch (fmt) {
+        .gguf_q8_0, .gguf_q4_0 => SYMMETRIC_32_LAYOUT,
+        .gguf_q6_k, .gguf_q3_k => SYMMETRIC_256_LAYOUT,
+        .gguf_q5_k, .gguf_q4_k, .gguf_q2_k => AFFINE_256_LAYOUT,
+        else => null,
+    };
+}
 
 pub const GgufQ8_0Block = struct {
     d_f16: u16,

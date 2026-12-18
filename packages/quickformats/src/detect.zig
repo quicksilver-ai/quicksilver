@@ -21,6 +21,8 @@ const safetensors_meta = @import("containers/safetensors_meta.zig");
 const config_json = @import("containers/config_json.zig");
 const manifest = @import("containers/manifest.zig");
 const row_codec = @import("codecs/row_codec.zig");
+const float_fp8 = @import("codecs/float_fp8.zig");
+const mlx_affine = @import("codecs/mlx_affine.zig");
 const ocp_mx = @import("codecs/ocp_mx.zig");
 const decode_cpu = @import("decode_cpu.zig");
 const desc = @import("descriptor.zig");
@@ -324,8 +326,17 @@ fn validateConfigCheckpoint(
     cfg: *const config_json.Config,
 ) !bool {
     if (cfg.has_quantization_block and cfg.has_quantization_config_block) {
-        try addDiag(a, diags, "", "config", "conflicting quantization and quantization_config blocks in config.json");
-        return false;
+        // mlx-lm writes identical `quantization` and `quantization_config` blocks (no `quant_method`)
+        // on standard quantized checkpoints. Accept only when both blocks are MLX and agree on
+        // method, bits, group_size, and mode; refuse any disagreement.
+        const agrees = cfg.quantization_config_method == null and
+            cfg.mlx != null and
+            cfg.quantization_config_mlx != null and
+            cfg.mlx.?.eqlCore(cfg.quantization_config_mlx.?);
+        if (!agrees) {
+            try addDiag(a, diags, "", "config", "conflicting quantization and quantization_config blocks in config.json");
+            return false;
+        }
     }
 
     const has_mlx = cfg.mlx != null;
@@ -656,6 +667,10 @@ fn resolveManifestTensor(
                 return;
             }
             if (!try refuseUnexpectedCompanions(a, diags, t.name, ov, .{ .scales = true })) return;
+            if (ov.block_size != 1) {
+                try addDiag(a, diags, t.name, "block_size", "int8_sym does not use 2D block_size");
+                return;
+            }
             if (ov.scale_dtype == .none) {
                 try addDiag(a, diags, t.name, "scale_dtype", "int8_sym manifest entry must declare explicit scale_dtype");
                 return;
@@ -794,6 +809,10 @@ fn resolveManifestTensor(
                         try addDiag(a, diags, t.name, "group_size", "manifest group_size disagrees with format blockSize");
                         return;
                     }
+                    if (ov.block_size != 1 and ov.block_size != bs) {
+                        try addDiag(a, diags, t.name, "block_size", "manifest block_size disagrees with format blockSize");
+                        return;
+                    }
                     const row_bytes = t.shape[t.shape.len - 1];
                     if (row_bytes == 0 or row_bytes % bb != 0) {
                         try addDiag(a, diags, t.name, "byte_len", "interleaved_blocks row byte width is not a multiple of format blockBytes");
@@ -889,9 +908,9 @@ fn resolveManifestTensor(
 
                     // Enforce permitted companion slots before claiming anything.
                     const is_mxfp = ocp_mx.mxfpDataBytesPerBlock(qf) != null;
-                    const is_fp8 = (qf == .fp8_e4m3 or qf == .fp8_e5m2);
-                    const mlx_params = qf.mlxAffineParams();
-                    if (is_mxfp or is_fp8) {
+                    const fp8_want_tag = float_fp8.fp8DTypeForQuantFormat(qf);
+                    const mlx_params = mlx_affine.affineSpec(qf);
+                    if (is_mxfp or fp8_want_tag != null) {
                         if (!try refuseUnexpectedCompanions(a, diags, t.name, ov, .{ .scales = true })) return;
                     } else if (mlx_params != null) {
                         if (!try refuseUnexpectedCompanions(a, diags, t.name, ov, .{ .scales = true, .biases_or_zeros = true })) return;
@@ -946,6 +965,10 @@ fn resolveManifestTensor(
                     if (ocp_mx.mxfpDataBytesPerBlock(qf)) |data_bytes_per_block_usize| {
                         const mxfp_bs: u64 = @intCast(qf.blockSize());
                         const data_bytes_per_block: u64 = @intCast(data_bytes_per_block_usize);
+                        if (ov.block_size != 1) {
+                            try addDiag(a, diags, t.name, "block_size", "MXFP split format does not use 2D block_size");
+                            return;
+                        }
                         if (ov.group_size != mxfp_bs) {
                             try addDiag(a, diags, t.name, "group_size", "MXFP group_size disagrees with format blockSize");
                             return;
@@ -993,8 +1016,7 @@ fn resolveManifestTensor(
                             return;
                         }
                         logical_fixed.dims[logical_fixed.ndim - 1] = logical_k;
-                    } else if (is_fp8) {
-                        const want_tag: safetensors_meta.DTypeTag = if (qf == .fp8_e4m3) .f8_e4m3 else .f8_e5m2;
+                    } else if (fp8_want_tag) |want_tag| {
                         if (t.dtype != want_tag) {
                             try addDiag(a, diags, t.name, "dtype", "FP8 manifest format disagrees with tensor dtype");
                             return;
@@ -1019,6 +1041,10 @@ fn resolveManifestTensor(
                             return;
                         }
                     } else if (mlx_params) |mb| {
+                        if (ov.block_size != 1) {
+                            try addDiag(a, diags, t.name, "block_size", "MLX split format does not use 2D block_size");
+                            return;
+                        }
                         if (ov.group_size != mb.group_size) {
                             try addDiag(a, diags, t.name, "group_size", "MLX manifest group_size disagrees with format");
                             return;
@@ -1177,6 +1203,8 @@ fn resolveMlxTensor(
         try addDiag(a, diags, t.name, "group_size", "MLX quantization missing group_size field");
         return;
     };
+    // Apple mlx-lm (`mlx.nn.quantize`) documents `mode="affine"` as the default when omitted
+    // in `config.json`; any explicitly specified mode other than `"affine"` is refused.
     const mode = (if (layer_ov) |ov| ov.mode else null) orelse mlx.mode;
     if (mode) |m| {
         if (!std.mem.eql(u8, m, "affine")) {
@@ -1184,7 +1212,7 @@ fn resolveMlxTensor(
             return;
         }
     }
-    const qf = registry.QuantFormat.fromMlxAffineParams(bits, group_size) orelse {
+    const qf = mlx_affine.formatFromParams(bits, group_size) orelse {
         try addDiag(a, diags, t.name, "bits", "unsupported MLX (bits, group_size) combination");
         return;
     };
@@ -1290,7 +1318,7 @@ fn resolveFp8Tensor(
     const entry = entries[primary_idx];
     const t = entry.header;
 
-    if (!t.dtype.isFp8()) {
+    const qf = float_fp8.fp8QuantFormatFromDType(t.dtype) orelse {
         if (decode_cpu.WeightPlan.isSupportedDenseTag(t.dtype)) {
             const wd = (try makeDenseDescriptor(a, entry, .row_major_nt, true)) orelse {
                 try addDiag(a, diags, t.name, "shape", "tensor rank exceeds MAX_DIMS");
@@ -1301,7 +1329,7 @@ fn resolveFp8Tensor(
         }
         try addDiag(a, diags, t.name, "encoding", "non-float non-FP8 tensor in FP8 checkpoint has no encoding metadata");
         return;
-    }
+    };
 
     const stem = stripWeightSuffix(t.name);
     const scale_idx = switch (try findSingleScaleCompanion(a, index, stem, &.{ ".weight_scale_inv", ".weight_scale", ".scale_inv" })) {
@@ -1318,21 +1346,25 @@ fn resolveFp8Tensor(
     if (!try claimEntry(a, diags, entries, scale_idx, t.name)) return;
     const sc = entries[scale_idx].header;
 
-    const canonical_scale_name = fp8.canonicalScaleDTypeName() orelse {
-        try addDiag(a, diags, t.name, "scale_fmt", "FP8 config.json missing explicit scale_fmt");
+    // Derive scale dtype from the artifact (companion tensor's safetensors header dtype);
+    // when config.json explicitly declares `scale_fmt`, require exact agreement.
+    const scale_dt = float_fp8.fp8ScaleDTypeFromTag(sc.dtype) orelse {
+        try addDiag(a, diags, t.name, "scales.dtype", "unsupported FP8 scale companion dtype");
         return;
     };
-    const want_scale_dt = manifest.ScaleDType.parse(canonical_scale_name) orelse {
-        try addDiag(a, diags, t.name, "scale_fmt", "unsupported FP8 scale_fmt in config.json");
-        return;
-    };
-    if (!isValidFp8ScaleDType(want_scale_dt)) {
-        try addDiag(a, diags, t.name, "scale_fmt", "unsupported FP8 scale_fmt in config.json");
-        return;
-    }
-    if (!desc.scaleDTypeMatchesSafetensors(want_scale_dt, sc.dtype)) {
-        try addDiag(a, diags, t.name, "scale_dtype", "FP8 scale companion dtype disagrees with config scale_fmt");
-        return;
+    if (fp8.canonicalScaleDTypeName()) |canonical_scale_name| {
+        const want_scale_dt = manifest.ScaleDType.parse(canonical_scale_name) orelse {
+            try addDiag(a, diags, t.name, "scale_fmt", "unsupported FP8 scale_fmt in config.json");
+            return;
+        };
+        if (!isValidFp8ScaleDType(want_scale_dt)) {
+            try addDiag(a, diags, t.name, "scale_fmt", "unsupported FP8 scale_fmt in config.json");
+            return;
+        }
+        if (want_scale_dt != scale_dt) {
+            try addDiag(a, diags, t.name, "scale_dtype", "FP8 scale companion dtype disagrees with config scale_fmt");
+            return;
+        }
     }
 
     var scale_layout: desc.ScaleLayout = .none;
@@ -1376,7 +1408,6 @@ fn resolveFp8Tensor(
         try addDiag(a, diags, t.name, "byte_len", "descriptor byte total overflow");
         return;
     };
-    const qf: registry.QuantFormat = if (t.dtype == .f8_e4m3) .fp8_e4m3 else .fp8_e5m2;
     try weights.append(a, .{
         .name = data_ref.name,
         .logical_shape = fixed.dims,
@@ -1388,7 +1419,7 @@ fn resolveFp8Tensor(
             .group_size = group_size,
             .block_m = block_m,
             .scale_layout = scale_layout,
-            .scale_dtype = want_scale_dt,
+            .scale_dtype = scale_dt,
             .zero_point = .none,
             .transform = .none,
             .pack_order = .default,
@@ -1587,10 +1618,10 @@ fn resolveCompressedTensorsTensor(
     }
 
     if (std.mem.eql(u8, wtype, "float") and nbits == 8) {
-        if (!t.dtype.isFp8()) {
+        const qf = float_fp8.fp8QuantFormatFromDType(t.dtype) orelse {
             try addDiag(a, diags, t.name, "dtype", "compressed-tensors FP8 weight must have FP8 dtype");
             return;
-        }
+        };
         var scale_layout: desc.ScaleLayout = .none;
         var block_m: u32 = 1;
         var group_size: u32 = 0;
@@ -1643,7 +1674,6 @@ fn resolveCompressedTensorsTensor(
             try addDiag(a, diags, t.name, "byte_len", "descriptor byte total overflow");
             return;
         };
-        const qf: registry.QuantFormat = if (t.dtype == .f8_e4m3) .fp8_e4m3 else .fp8_e5m2;
         try weights.append(a, .{
             .name = data_ref.name,
             .logical_shape = fixed.dims,

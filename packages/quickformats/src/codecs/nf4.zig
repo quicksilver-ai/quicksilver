@@ -3,6 +3,13 @@
 const std = @import("std");
 const common = @import("common.zig");
 
+pub const LAYOUT: common.CodecLayout = .{
+    .group_size = 64,
+    .scale_dtype = .f16,
+    .zero_point = .symmetric,
+    .transform = .none,
+};
+
 /// Exact bitsandbytes / QLoRA 16-level NormalFloat4 (NF4) codebook.
 pub const NF4_LUT = [16]f32{
     -1.0,
