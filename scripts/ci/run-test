@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Single owner for running shell test scripts (#538).
+# Exports QS_TEST_SCRIPT (canonical real path) and a fresh 128-bit QS_TEST_NONCE,
+# runs the script under bash, and passes ONLY when the script exits 0 AND its
+# exact final stdout line is `QS-TEST-DONE <nonce>` terminated by LF.
+set -euo pipefail
+
+if [ "$#" -lt 1 ] || [ -z "$1" ]; then
+  echo "usage: scripts/ci/run-test <script> [args...]" >&2
+  exit 2
+fi
+
+script_arg="$1"
+shift
+
+if [ ! -f "$script_arg" ] || [ ! -r "$script_arg" ]; then
+  echo "run-test: script not found or not a readable regular file: $script_arg" >&2
+  exit 1
+fi
+
+script_real="$(realpath -- "$script_arg")"
+if [ ! -f "$script_real" ] || [ ! -r "$script_real" ]; then
+  echo "run-test: resolved script is not a readable regular file: $script_real" >&2
+  exit 1
+fi
+
+nonce="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n\r\t')"
+if [[ ! "$nonce" =~ ^[0-9a-f]{32}$ ]]; then
+  echo "run-test: failed to generate 32-hex nonce" >&2
+  exit 1
+fi
+
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/qs-run-test.XXXXXX")"
+cleanup() {
+  rm -rf "$tmp_dir"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
+stdout_file="$tmp_dir/stdout"
+expected_file="$tmp_dir/expected"
+tail_file="$tmp_dir/tail"
+
+rc=0
+QS_TEST_SCRIPT="$script_real" QS_TEST_NONCE="$nonce" bash -- "$script_real" "$@" >"$stdout_file" || rc=$?
+
+cat "$stdout_file"
+
+size="$(wc -c < "$stdout_file" | tr -d '[:space:]')"
+marker_ok=0
+if [ "$size" -eq 46 ]; then
+  printf 'QS-TEST-DONE %s\n' "$nonce" > "$expected_file"
+  if cmp -s "$stdout_file" "$expected_file"; then
+    marker_ok=1
+  fi
+elif [ "$size" -gt 46 ]; then
+  printf '\nQS-TEST-DONE %s\n' "$nonce" > "$expected_file"
+  tail -c 47 "$stdout_file" > "$tail_file"
+  if cmp -s "$tail_file" "$expected_file"; then
+    marker_ok=1
+  fi
+fi
+
+if [ "$rc" -ne 0 ]; then
+  if [ "$marker_ok" -eq 1 ]; then
+    echo "run-test: FAIL $script_arg (exit $rc despite QS-TEST-DONE marker)" >&2
+  else
+    last_line="$(tail -n 1 "$stdout_file" 2>/dev/null | tr -d '\0\r' || true)"
+    echo "run-test: FAIL $script_arg (exit $rc, last stdout line: ${last_line:-<empty>})" >&2
+  fi
+  exit "$rc"
+fi
+
+if [ "$marker_ok" -ne 1 ]; then
+  last_line="$(tail -n 1 "$stdout_file" 2>/dev/null | tr -d '\0\r' || true)"
+  echo "run-test: FAIL $script_arg (exited 0 without exact trailing 'QS-TEST-DONE <nonce>' line; last stdout line: ${last_line:-<empty>})" >&2
+  exit 1
+fi

@@ -4,8 +4,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 headers=${1:?provide a clean mlx-c checkout}
 pin=3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
-[[ $(git -C "$headers" rev-parse HEAD) == "$pin" ]]
-[[ -z $(git -C "$headers" status --porcelain -- mlx/c) ]]
+actual_pin=$(git -C "$headers" rev-parse HEAD)
+[[ "$actual_pin" == "$pin" ]] || {
+  echo "check-mlx-abi: mlx-c HEAD '$actual_pin' does not match pin '$pin'" >&2
+  exit 1
+}
+dirty_headers=$(git -C "$headers" status --porcelain -- mlx/c)
+[[ -z "$dirty_headers" ]] || {
+  echo "check-mlx-abi: mlx-c checkout has dirty mlx/c tree" >&2
+  exit 1
+}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 clang -std=c11 -Wall -Werror -I"$headers" scripts/mlx-abi-smoke.c \
