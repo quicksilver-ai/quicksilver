@@ -278,9 +278,9 @@ test "backend.rdna4_hsa: strict GFX12 ISA guard accepts RDNA 4 and rejects RDNA 
     try std.testing.expect(!rdna4.isSupportedRdna4Isa("GFX1201"));
 }
 
-test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/determinism guards, deinit" {
+test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/backend/determinism guards, shutdown+deinit" {
     const ext = qs.ext;
-    var reg = ext.PluginRegistry.init(std.testing.allocator);
+    const reg = try ext.Registry.create(std.testing.allocator);
     defer reg.deinit();
 
     const State = struct {
@@ -308,8 +308,8 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
     };
 
     const compositeOp = struct {
-        fn invoke(ctx: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
-            const host = ctx.host orelse return -1;
+        fn invoke(ctx: *ext.QsOpContext, ud: ?*anyopaque) callconv(.c) c_int {
+            const target: *ext.Registry = @ptrCast(@alignCast(ud orelse return -1));
             var sub_in: [1]ext.QsTensorView = .{.{}};
             var sub_out: [1]ext.QsTensorView = .{.{}};
             var sub_ctx = ctx.*;
@@ -317,7 +317,8 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
             sub_ctx.num_inputs = 1;
             sub_ctx.outputs = &sub_out;
             sub_ctx.num_outputs = 1;
-            return host.invoke_op(host.registry, "acme.add_one", &sub_ctx);
+            target.invokeOp("acme.add_one", &sub_ctx) catch return -1;
+            return 0;
         }
     };
 
@@ -332,16 +333,49 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
         .invoke = &addOp.invoke,
         .deinit = &addOp.deinit,
     });
-    try std.testing.expect(reg.hasOp("acme.add_one"));
-    try std.testing.expectEqual(@as(usize, 1), reg.opCount());
+    try std.testing.expect(try reg.hasOp("acme.add_one"));
+    try std.testing.expectEqual(@as(usize, 1), try reg.opCount());
 
-    // Duplicate registration without ALLOW_OVERRIDE fails.
+    // Duplicate registration is refused while building.
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg.registerOp(.{
         .name = "acme.add_one",
         .invoke = &addOp.invoke,
     }));
 
-    // Invoke with matching arity + backend + params.
+    // The reserved override bit (1 << 3) is refused while building.
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.registerOp(.{
+        .name = "acme.add_one",
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC | (@as(u32, 1) << 3),
+        .invoke = &addOp.invoke,
+    }));
+
+    // A second op written before freeze can re-entrantly invoke the first while frozen.
+    try reg.registerOp(.{
+        .name = "acme.composite",
+        .backends_mask = ext.QS_BACKEND_MASK_ALL,
+        .min_inputs = 0,
+        .max_inputs = 4,
+        .num_outputs = 1,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .userdata = @ptrCast(reg),
+        .invoke = &compositeOp.invoke,
+    });
+    const noopOp = struct {
+        fn run(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+    try reg.registerOp(.{
+        .name = "acme.tensor_noop",
+        .min_inputs = 1,
+        .max_inputs = 1,
+        .num_outputs = 1,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .invoke = &noopOp.run,
+    });
+    try std.testing.expectEqual(@as(usize, 3), try reg.opCount());
+
+    // While building, code readers return NotFrozen.
     const delta: u32 = 4;
     var in_tvs: [1]ext.QsTensorView = .{.{}};
     var out_tvs: [1]ext.QsTensorView = .{.{}};
@@ -354,6 +388,18 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
         .params_ptr = @ptrCast(&delta),
         .params_len = @sizeOf(u32),
     };
+    try std.testing.expectError(qs.Error.NotFrozen, reg.invokeOp("acme.add_one", &ctx));
+
+    // Freeze commits the registry to code readers.
+    try reg.freeze();
+
+    // After freeze, registration is refused.
+    try std.testing.expectError(qs.Error.Frozen, reg.registerOp(.{
+        .name = "acme.late",
+        .invoke = &addOp.invoke,
+    }));
+
+    // Invoke with matching arity + backend + params.
     try reg.invokeOp("acme.add_one", &ctx);
     try std.testing.expectEqual(@as(usize, 5), st.calls);
 
@@ -366,15 +412,6 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
     try std.testing.expectError(qs.Error.BackendUnavailable, reg.invokeOp("acme.add_one", &bad_be));
 
     // Re-entrant composite op invoking another registered op must not deadlock.
-    try reg.registerOp(.{
-        .name = "acme.composite",
-        .backends_mask = ext.QS_BACKEND_MASK_ALL,
-        .min_inputs = 0,
-        .max_inputs = 4,
-        .num_outputs = 1,
-        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .invoke = &compositeOp.invoke,
-    });
     var comp_ctx: ext.QsOpContext = .{
         .backend_kind = @intFromEnum(ext.BackendKind.metal),
         .num_inputs = 0,
@@ -384,20 +421,38 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
     try reg.invokeOp("acme.composite", &comp_ctx);
     try std.testing.expectEqual(@as(usize, 6), st.calls);
 
-    // Determinism policy rejects nondeterministic ops.
-    reg.require_deterministic = true;
-    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.registerOp(.{
-        .name = "acme.nondet",
-        .flags = 0,
-        .invoke = &compositeOp.invoke,
-    }));
+    // List op names: the buffer copy returns total bytes required, writes the count, and leaves
+    // the caller's buffer self-contained (no pointers into registry-owned storage).
+    const expected_bytes: usize = "acme.add_one".len + 1 + "acme.composite".len + 1 + "acme.tensor_noop".len + 1;
+    var list_buf: [5]u8 = @splat(0xAA);
+    var listed: usize = 99;
+    const required = try reg.listOpNames(&list_buf, &listed);
+    try std.testing.expectEqual(@as(usize, 0), listed);
+    try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xAA, 0xAA, 0xAA, 0xAA }, &list_buf);
+    try std.testing.expect(required >= expected_bytes);
+    var full_buf: [64]u8 = undefined;
+    var full_count: usize = 0;
+    const total = try reg.listOpNames(&full_buf, &full_count);
+    try std.testing.expectEqual(required, total);
+    try std.testing.expectEqual(@as(usize, 3), full_count);
+    // The copied buffer holds three NUL-terminated names naming the registered ops.
+    var seen: [3]bool = .{ false, false, false };
+    var names_it = std.mem.tokenizeScalar(u8, full_buf[0..total], 0);
+    var name_total: usize = 0;
+    while (names_it.next()) |op_name| {
+        name_total += 1;
+        if (std.mem.eql(u8, op_name, "acme.add_one")) seen[0] = true;
+        if (std.mem.eql(u8, op_name, "acme.composite")) seen[1] = true;
+        if (std.mem.eql(u8, op_name, "acme.tensor_noop")) seen[2] = true;
+    }
+    try std.testing.expectEqual(@as(usize, 3), name_total);
+    try std.testing.expectEqual([_]bool{ true, true, true }, seen);
 
-    // List op names & verify unregister invokes `deinit`.
-    var names: [4][*:0]const u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 2), reg.listOpNames(&names));
-    try std.testing.expect(reg.unregisterOp("acme.add_one"));
-    try std.testing.expectEqual(@as(usize, 1), st.deinit_calls);
-    try std.testing.expect(!reg.hasOp("acme.add_one"));
+    // Zero-length buffer queries the total count without writing names.
+    var probe_count: usize = 0;
+    const probe_total = try reg.listOpNames(&.{}, &probe_count);
+    try std.testing.expectEqual(@as(usize, 3), probe_count);
+    try std.testing.expectEqual(required, probe_total);
 
     // Verify `QsTensorView.fromTensor`/`toTensor` round-trip, negative shape rejection, and `invokeTensors`.
     const sample_t = try qs.Tensor.initContiguous(@ptrFromInt(0x4000), 64, null, &.{ 2, 8 }, .bfloat16);
@@ -413,107 +468,21 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
     bad_sh.shape[0] = -1;
     try std.testing.expectError(qs.Error.InvalidShape, bad_sh.toTensor());
 
+    // Unregistered op is rejected while frozen.
     var out_t = sample_t;
     out_t.patch_id = 3;
     out_t.patch_rel_offset = 128;
-    const noopOp = struct {
-        fn run(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
-            return 0;
-        }
-    };
-    try reg.registerOp(.{
-        .name = "acme.tensor_noop",
-        .min_inputs = 1,
-        .max_inputs = 1,
-        .num_outputs = 1,
-        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .invoke = &noopOp.run,
-    });
     var outs = [_]qs.Tensor{out_t};
+    try std.testing.expectError(qs.Error.FunctionNotFound, reg.invokeTensors("acme.missing", null, null, null, null, &.{sample_t}, &outs, null));
+
+    // A registered op invoked via invokeTensors preserves the caller's output patch fields.
     try reg.invokeTensors("acme.tensor_noop", null, null, null, null, &.{sample_t}, &outs, null);
     try std.testing.expectEqual(@as(?u16, 3), outs[0].patch_id);
     try std.testing.expectEqual(@as(usize, 128), outs[0].patch_rel_offset);
-}
 
-test "ext.plugin_registry: per-backend and hierarchical endpoint symbol resolution" {
-    const ext = qs.ext;
-    const allocator = std.testing.allocator;
-
-    try std.testing.expectEqualStrings("qs_plugin_init_metal", ext.initSymbolForBackend(.metal));
-    try std.testing.expectEqualStrings("qs_plugin_init_cuda", ext.initSymbolForBackend(.cuda));
-    try std.testing.expectEqualStrings("qs_plugin_init_hip", ext.initSymbolForBackend(.hip));
-    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", ext.initSymbolForBackend(.rdna4_hsa));
-
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_metal", ext.shutdownSymbolForBackend(.metal));
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_cuda", ext.shutdownSymbolForBackend(.cuda));
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_hip", ext.shutdownSymbolForBackend(.hip));
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4", ext.shutdownSymbolForBackend(.rdna4_hsa));
-
-    const cpu_init = try ext.initSymbolForEndpoint(allocator, "cpu");
-    defer allocator.free(cpu_init);
-    try std.testing.expectEqualStrings("qs_plugin_init_cpu", cpu_init);
-
-    const nax_init = try ext.initSymbolForEndpoint(allocator, "metal-nax");
-    defer allocator.free(nax_init);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal_nax", nax_init);
-
-    const nax_shut = try ext.shutdownSymbolForEndpoint(allocator, "metal-nax");
-    defer allocator.free(nax_shut);
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_metal_nax", nax_shut);
-
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, ""));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "Metal-NAX"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "-metal"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "metal-"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "metal--nax"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "rdna4_-gfx1201"));
-    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "metal/nax"));
-
-    // Hierarchical fallback chain: rdna4-gfx1201 -> rdna4 -> default
-    const cands = try ext.resolveEndpointCandidates(allocator, "rdna4-gfx1201");
-    defer ext.freeEndpointCandidates(allocator, cands);
-    try std.testing.expectEqual(@as(usize, 3), cands.len);
-    try std.testing.expectEqualStrings("rdna4-gfx1201", cands[0].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init_rdna4_gfx1201", cands[0].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4_gfx1201", cands[0].shutdown_symbol);
-    try std.testing.expectEqualStrings("rdna4", cands[1].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", cands[1].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4", cands[1].shutdown_symbol);
-    try std.testing.expectEqualStrings("default", cands[2].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init", cands[2].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_shutdown", cands[2].shutdown_symbol);
-
-    // Single-level endpoint: metal -> default
-    const m_cands = try ext.resolveEndpointCandidates(allocator, "metal");
-    defer ext.freeEndpointCandidates(allocator, m_cands);
-    try std.testing.expectEqual(@as(usize, 2), m_cands.len);
-    try std.testing.expectEqualStrings("metal", m_cands[0].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal", m_cands[0].init_symbol);
-    try std.testing.expectEqualStrings("default", m_cands[1].endpoint);
-    try std.testing.expectEqualStrings("qs_plugin_init", m_cands[1].init_symbol);
-
-    // 3-level hierarchy: metal-apple10-nax -> metal-apple10 -> metal -> default
-    const deep = try ext.resolveEndpointCandidates(allocator, "metal-apple10-nax");
-    defer ext.freeEndpointCandidates(allocator, deep);
-    try std.testing.expectEqual(@as(usize, 4), deep.len);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal_apple10_nax", deep[0].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal_apple10", deep[1].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_init_metal", deep[2].init_symbol);
-    try std.testing.expectEqualStrings("qs_plugin_init", deep[3].init_symbol);
-
-    // Headless loader guard paths (invalid args / nonexistent library).
-    var reg = ext.PluginRegistry.init(allocator);
-    defer reg.deinit();
-    var inspect_buf: [64]u8 = undefined;
-    try std.testing.expectEqual(@as(?[]const u8, null), reg.pluginEndpoint(0, &inspect_buf));
-    try std.testing.expectEqual(@as(?[]const u8, null), reg.pluginEntrySymbol(0, &inspect_buf));
-
-    try std.testing.expectError(qs.Error.InvalidShape, reg.loadPluginWithEntrypoint("/nonexistent.dylib", "", null));
-    try std.testing.expectError(qs.Error.InvalidShape, reg.loadPluginWithEntrypoint("/nonexistent.dylib", "qs_plugin_init", ""));
-    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadPluginWithEntrypoint("/nonexistent/qs_missing.dylib", "qs_plugin_init_rdna4", null));
-    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadPluginForBackend("/nonexistent/qs_missing.dylib", .rdna4_hsa));
-    try std.testing.expectError(qs.Error.InvalidShape, reg.loadPluginForEndpoint("/nonexistent/qs_missing.dylib", "INVALID!"));
-    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadPluginForEndpoint("/nonexistent/qs_missing.dylib", "rdna4-gfx1201"));
+    // Shutdown runs each distinct (deinit fn, userdata) once.
+    try reg.shutdown();
+    try std.testing.expectEqual(@as(usize, 1), st.deinit_calls);
 }
 
 test "mlx_compat: exact mlx-c enum values and optional struct ABI layout" {

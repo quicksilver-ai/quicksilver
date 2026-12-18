@@ -639,6 +639,11 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     const idx = @intFromEnum(kind);
+    if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire) != null) {
+        // Never `dlclose` after `qs_backend_plugin_init` has run: the image may have registered
+        // static state or pointers during init (same process-lifetime residency invariant as #263).
+        return Error.AlreadyLoaded;
+    }
     @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
     g_registered_vtables[idx] = &g_dyn_vtables[idx];
     // Keep handle resident for the lifetime of the process (GPUs may hold async callbacks/strings).
@@ -732,6 +737,10 @@ pub fn isBackendLibFilename(name: []const u8, suffix: []const u8) bool {
     return backendKindForLibFilename(name, suffix) != null;
 }
 
+fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
 fn scanBackendDir(dir_path: []const u8) usize {
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -741,11 +750,33 @@ fn scanBackendDir(dir_path: []const u8) usize {
     const dir = std.c.opendir(@ptrCast(&path_buf)) orelse return 0;
     defer _ = std.c.closedir(dir);
 
-    var count: usize = 0;
+    const allocator = std.heap.c_allocator;
+    var names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+
     while (std.c.readdir(dir)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
-        const expected_kind = backendKindForLibFilename(name, suffix) orelse continue;
+        if (!isBackendLibFilename(name, suffix)) continue;
         if (dir_path.len + 1 + name.len >= path_buf.len) continue;
+        const dup = allocator.dupe(u8, name) catch {
+            std.log.warn("backend discovery out of memory while scanning '{s}'", .{dir_path});
+            break;
+        };
+        names.append(allocator, dup) catch {
+            allocator.free(dup);
+            std.log.warn("backend discovery out of memory while scanning '{s}'", .{dir_path});
+            break;
+        };
+    }
+
+    std.mem.sort([]u8, names.items, {}, lessThanBackendName);
+
+    var count: usize = 0;
+    for (names.items) |name| {
+        const expected_kind = backendKindForLibFilename(name, suffix) orelse continue;
         @memcpy(path_buf[0..dir_path.len], dir_path);
         path_buf[dir_path.len] = '/';
         @memcpy(path_buf[dir_path.len + 1 .. dir_path.len + 1 + name.len], name);
@@ -755,7 +786,11 @@ fn scanBackendDir(dir_path: []const u8) usize {
             _ = loaded_kind;
             count += 1;
         } else |err| {
-            recordLoadFailure(expected_kind, full_z, err);
+            if (err == Error.AlreadyLoaded) {
+                std.log.warn("backend discovery skipped '{s}': {t}", .{ full_z, err });
+            } else {
+                recordLoadFailure(expected_kind, full_z, err);
+            }
         }
     }
     return count;
@@ -844,25 +879,33 @@ pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
     return null;
 }
 
+/// Shared loader for C-ABI (`qs_backend_load`) and `cBackendLoad`: delegates to
+/// `loadBackendPlugin` and records non-`AlreadyLoaded` failures against the inferred
+/// `BackendKind` so built-in fallbacks stay blocked per the VL-E1 R12 contract.
+pub fn loadBackendPluginRecorded(path_z: [:0]const u8) Error!BackendKind {
+    return loadBackendPlugin(path_z) catch |err| {
+        if (err != Error.AlreadyLoaded) {
+            const basename = if (std.mem.lastIndexOfScalar(u8, path_z, '/')) |slash| path_z[slash + 1 ..] else path_z;
+            const suffix = if (std.mem.endsWith(u8, basename, ".dylib"))
+                ".dylib"
+            else if (std.mem.endsWith(u8, basename, ".so"))
+                ".so"
+            else if (builtin.os.tag == .macos)
+                ".dylib"
+            else
+                ".so";
+            const kind = backendKindForLibFilename(basename, suffix);
+            recordLoadFailure(kind, path_z, err);
+        }
+        return err;
+    };
+}
+
 // ── C ABI Helpers (exported via `src/mlx_compat/c_abi.zig` in `libquicksilver`) ──
 
 pub fn cBackendLoad(path_z: ?[*:0]const u8) c_int {
     const p = path_z orelse return -1;
-    const path = std.mem.span(p);
-    _ = loadBackendPlugin(path) catch |err| {
-        const basename = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| path[slash + 1 ..] else path;
-        const suffix = if (std.mem.endsWith(u8, basename, ".dylib"))
-            ".dylib"
-        else if (std.mem.endsWith(u8, basename, ".so"))
-            ".so"
-        else if (builtin.os.tag == .macos)
-            ".dylib"
-        else
-            ".so";
-        const kind = backendKindForLibFilename(basename, suffix);
-        recordLoadFailure(kind, path, err);
-        return -1;
-    };
+    _ = loadBackendPluginRecorded(std.mem.span(p)) catch return -1;
     return 0;
 }
 

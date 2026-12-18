@@ -78,19 +78,15 @@ Packages and kernel/backend plugins can declare per-endpoint native libraries, i
 ```yaml
 entrypoints:
   default:
-    library: zig-out/lib/libturbonax_qs.dylib
-    symbol: qs_plugin_init
-    shutdown_symbol: qs_plugin_shutdown
+    library: zig-out/lib/libquickmetal.dylib
+    symbol: qs_backend_plugin_init
   metal:
-    library: zig-out/lib/libturbonax_qs.dylib
-    symbol: qs_plugin_init_metal
-    build: zig build quicksilver-plugin -Doptimize=ReleaseFast
+    library: zig-out/lib/libquickmetal.dylib
+    symbol: qs_backend_plugin_init
+    build: zig build -Doptimize=ReleaseFast
   cuda:
-    library: zig-out/lib/libturbonax_cuda.so
-    symbol: qs_plugin_init_cuda
-  cpu:
-    library: zig-out/lib/libturbonax_qs.dylib
-    symbol: qs_plugin_init_cpu
+    library: zig-out/lib/libquickcuda.so
+    symbol: qs_backend_plugin_init
 ```
 
 Resolution order (`qpk resolve [dep] [--endpoint <ep>]` and `qpk run`):
@@ -101,7 +97,6 @@ Resolution order (`qpk resolve [dep] [--endpoint <ep>]` and `qpk run`):
 Environment variables automatically injected by `qpk run`:
 - `QUICKPACK_ROOT=<cwd>/.quickpack`
 - `QUICKSILVER_BACKEND_PATH=<cwd>/.quickpack/backends[:existing]`
-- `QUICKSILVER_PLUGIN_PATH=<cwd>/.quickpack/plugins[:existing]`
 - `QUICKSILVER_HOME=<active runtime dir>`
 - `QPK_ENDPOINT=<active_endpoint>`
 - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>`
@@ -166,9 +161,8 @@ Before running ANY `build` command, loading ANY `.dylib`/`.so`, or invoking `qpk
 5. **Filesystem escape**: symlinks (`DT_LNK`) pointing outside `.quickpack/`, `..` path traversal, destructive `rm -rf` outside build scratch dirs.
 6. **GPU kernel safety & determinism**: for Metal/CUDA/RDNA 4/HIP kernels, verify bounds checks on all buffer indices, zero OOB writes, and **zero float atomics / nondeterministic reductions** in promoted inference paths.
 
-### Gate 5 — Check Plugin, Backend & Entrypoint ABI Boundaries
+### Gate 5 — Check Backend & Entrypoint ABI Boundaries
 - Verify `qpk resolve <dep> --endpoint <ep>` resolves ONLY a safe store-relative `library` path and expected C `symbol` / `shutdown_symbol` identifiers.
-- For Quicksilver kernel extensions (`kind: kernel`): verify the resolved init symbol (e.g. `qs_plugin_init*`) only registers expected ops via `host->register_op` and does not spawn background threads, touch the network, or open arbitrary files.
 - For Quicksilver GPU backends (`kind: backend`): verify `qs_backend_plugin_init` matches `QS_BACKEND_ABI_VERSION == 1` and only links sanctioned system GPU APIs (`Metal.framework`, `libcuda`).
 
 ### Gate 6 — Lockfile & Hash Integrity

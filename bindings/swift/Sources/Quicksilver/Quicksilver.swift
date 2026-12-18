@@ -80,9 +80,18 @@ public enum QuicksilverRuntime {
         }
     }
 
-    /// Shut down the active backend and unload all plugins.
-    public static func shutdown() {
-        qs_ext_shutdown()
+    /// Close the global custom-op registry first, then shut down the active backend runtime.
+    /// Throws while readers (for example a live op invocation) are still using the registry,
+    /// leaving both the frozen registry and the active runtime untouched.
+    /// Once shutdown succeeds, the global registry remains permanently closed for the rest
+    /// of the process lifetime; subsequent registry calls and repeated `shutdown()` throw.
+    public static func shutdown() throws {
+        let rc = qs_ext_shutdown()
+        guard rc == 0 else {
+            let detail = lastError
+            let suffix = detail.isEmpty ? "" : ": \(detail)"
+            throw QuicksilverError.invalidState("Failed to shut down Quicksilver runtime (rc=\(rc))\(suffix)")
+        }
     }
 
     /// Dynamically load a modular GPU backend extension (`.dylib` / `.so`).
@@ -204,107 +213,73 @@ public final class ReplayGraph {
     }
 }
 
-/// Interface to the global Quicksilver dynamic plugin and custom-op registry.
+/// Interface to the global Quicksilver custom-op registry.
 public enum PluginRegistry {
-    /// Load a dynamic plugin shared library (`.dylib` / `.so`).
-    public static func loadPlugin(at path: String) throws {
-        let rc = path.withCString { qs_ext_load_plugin($0) }
+    /// Freeze the global registry, committing all registered ops for invocation.
+    public static func freeze() throws {
+        let rc = qs_ext_freeze()
         guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(path: path, message: QuicksilverRuntime.lastError)
+            throw QuicksilverError.invalidState("Failed to freeze op registry: \(QuicksilverRuntime.lastError)")
         }
-    }
-
-    /// Load a dynamic plugin shared library using an explicit init symbol (and optional shutdown symbol).
-    public static func loadPlugin(
-        at path: String,
-        entrypoint initSymbol: String,
-        shutdownSymbol: String? = nil
-    ) throws {
-        let rc: Int32 = path.withCString { pathC in
-            initSymbol.withCString { initC in
-                if let shutdownSymbol {
-                    return shutdownSymbol.withCString { shutC in
-                        qs_ext_load_plugin_entrypoint(pathC, initC, shutC)
-                    }
-                } else {
-                    return qs_ext_load_plugin_entrypoint(pathC, initC, nil)
-                }
-            }
-        }
-        guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(path: path, message: QuicksilverRuntime.lastError)
-        }
-    }
-
-    /// Load a dynamic plugin trying `qs_plugin_init_<backend>` (`metal`, `cuda`, `hip`, `rdna4`),
-    /// falling back to `qs_plugin_init`.
-    public static func loadPlugin(at path: String, for backend: BackendKind) throws {
-        let rc = path.withCString { qs_ext_load_plugin_for_backend($0, backend.rawValue) }
-        guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(path: path, message: QuicksilverRuntime.lastError)
-        }
-    }
-
-    /// Load a dynamic plugin using hierarchical endpoint resolution
-    /// (e.g. `"rdna4-gfx1201"` -> `qs_plugin_init_rdna4_gfx1201` -> `qs_plugin_init_rdna4` -> `qs_plugin_init`).
-    public static func loadPlugin(at path: String, endpoint: String) throws {
-        let rc = path.withCString { pathC in
-            endpoint.withCString { epC in
-                qs_ext_load_plugin_for_endpoint(pathC, epC)
-            }
-        }
-        guard rc == 0 else {
-            throw QuicksilverError.pluginLoadFailed(path: path, message: QuicksilverRuntime.lastError)
-        }
-    }
-
-    /// Load all plugins from a directory and return the count loaded.
-    @discardableResult
-    public static func loadPlugins(inDirectory dirPath: String) -> Int {
-        Int(dirPath.withCString { qs_ext_load_plugins_dir($0) })
-    }
-
-    /// Load plugins from `QUICKSILVER_PLUGIN_PATH` and return the count loaded.
-    @discardableResult
-    public static func loadPluginsFromEnv() -> Int {
-        Int(qs_ext_load_plugins_env())
-    }
-
-    /// Number of currently loaded dynamic plugins.
-    public static var pluginCount: Int {
-        Int(qs_ext_plugin_count())
     }
 
     /// Number of currently registered custom ops.
-    public static var opCount: Int {
-        Int(qs_ext_op_count())
+    public static func opCount() throws -> Int {
+        var count = 0
+        let rc = qs_ext_op_count(&count)
+        guard rc == 0 else {
+            throw QuicksilverError.invalidState("Failed to query op count: \(QuicksilverRuntime.lastError)")
+        }
+        return count
     }
 
     /// Returns `true` if a custom op named `name` is registered.
-    public static func hasOp(_ name: String) -> Bool {
-        name.withCString { qs_ext_has_op($0) }
+    public static func hasOp(_ name: String) throws -> Bool {
+        let rc = name.withCString { qs_ext_has_op($0) }
+        guard rc >= 0 else {
+            throw QuicksilverError.invalidState("Failed to query op '\(name)': \(QuicksilverRuntime.lastError)")
+        }
+        return rc != 0
     }
 
     /// Returns the list of all currently registered custom op names.
-    public static func listOps() -> [String] {
-        let count = opCount
-        guard count > 0 else { return [] }
-        var ptrs = [UnsafePointer<CChar>?](repeating: nil, count: count)
-        let written = ptrs.withUnsafeMutableBufferPointer { buf -> Int in
-            Int(qs_ext_list_ops(buf.baseAddress, buf.count))
+    public static func listOps() throws -> [String] {
+        var total = 0
+        var required = 0
+        guard qs_ext_list_ops(nil, 0, &total, &required) == 0 else {
+            throw QuicksilverError.invalidState("Failed to list ops: \(QuicksilverRuntime.lastError)")
         }
-        var names: [String] = []
-        names.reserveCapacity(written)
-        for i in 0..<min(written, ptrs.count) {
-            if let cstr = ptrs[i] {
-                names.append(String(cString: cstr))
+        while required > 0 {
+            var buf = [CChar](repeating: 0, count: required)
+            var count = 0
+            var needed = 0
+            let rc = buf.withUnsafeMutableBufferPointer { ptr -> Int32 in
+                qs_ext_list_ops(ptr.baseAddress, ptr.count, &count, &needed)
             }
+            guard rc == 0 else {
+                throw QuicksilverError.invalidState("Failed to list ops: \(QuicksilverRuntime.lastError)")
+            }
+            if needed == 0 {
+                return []
+            }
+            if needed <= required {
+                var names: [String] = []
+                names.reserveCapacity(count)
+                var offset = 0
+                for _ in 0..<count {
+                    let start = offset
+                    while offset < needed && buf[offset] != 0 {
+                        offset += 1
+                    }
+                    let slice = buf[start..<offset].map { UInt8(bitPattern: $0) }
+                    names.append(String(decoding: slice, as: UTF8.self))
+                    offset += 1
+                }
+                return names
+            }
+            // Names were added between the sizing call and the copy; retry with the larger size.
+            required = needed
         }
-        return names
-    }
-
-    /// Unregister all custom ops and unload all dynamic plugins in LIFO order.
-    public static func unloadAll() {
-        qs_ext_unload_plugins()
+        return []
     }
 }

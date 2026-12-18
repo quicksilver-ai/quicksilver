@@ -1,229 +1,475 @@
-//! Exportable C ABI for `libquicksilver.a` / `libquicksilver.dylib`.
-//! Always exports `qs_ext_*` symbols; exports drop-in `mlx_*` symbols when compiled with
-//! `-Dexport-mlx-abi=true` (so plugins linking host `libmlxc` never hit duplicate symbols).
+//! Exportable C ABI for `libquicksilver.a` / `libquicksilver.dylib` / `libquicksilver.so`.
+//! Always exports `qs_*` (`qs_abi_version`, `qs_version_string`, `qs_backend_*`, `qs_ext_*`)
+//! symbols; exports drop-in `mlx_*` symbols when compiled with `-Dexport-mlx-abi=true` (so plugins
+//! linking host `libmlxc` never hit duplicate symbols).
+//!
+//! Every exported C function (except `qs_ext_last_error`) enters through the shared
+//! `cabi_error.Slot` wrapper so the calling thread's last error is cleared on entry and
+//! guaranteed non-empty on every failing return.
 
 const std = @import("std");
+const cabi_error = @import("cabi_error");
 const qs = @import("quicksilver");
 const mlx = qs.mlx;
 const ext = qs.ext;
 const build_opts = @import("build_options");
 
+/// Shared thread-local last-error slot for the `ext` C ABI (identical generic type to `ext.Err`).
+pub const Err = cabi_error.Slot(ext.ExtCabiErrorTag, 1024);
+
+comptime {
+    if (Err != ext.Err) {
+        @compileError("c_abi.Err must be the exact same Slot type as ext.Err");
+    }
+}
+
 // ── Versioned C ABI Metadata ─────────────────────────────────────────────────
 
-pub const QUICKSILVER_ABI_VERSION: u32 = 1;
+pub const QUICKSILVER_ABI_VERSION: u32 = 2;
 pub const QUICKSILVER_VERSION_STRING: [:0]const u8 = "0.1.0";
 
-export fn qs_abi_version() callconv(.c) u32 {
+const AbiError = error{
+    InvalidArg,
+    Failed,
+    OutOfMemory,
+};
+
+fn mapStatus(_: AbiError) c_int {
+    return -1;
+}
+
+// ── Inner Implementations ────────────────────────────────────────────────────
+
+fn implAbiVersion() u32 {
     return QUICKSILVER_ABI_VERSION;
 }
 
-export fn qs_version_string() callconv(.c) [*:0]const u8 {
+fn implVersionString() [*:0]const u8 {
     return QUICKSILVER_VERSION_STRING.ptr;
 }
 
-// ── Always-Exported `qs_ext_*` C ABI ─────────────────────────────────────────
-
-export fn qs_ext_init_backend(backend_kind: c_int) callconv(.c) c_int {
+fn implInitBackend(backend_kind: c_int) AbiError!c_int {
     const kind: ext.BackendKind = switch (backend_kind) {
         0 => .metal,
         1 => .cuda,
         2 => .hip,
         3 => .rdna4_hsa,
-        else => return -1,
+        else => {
+            Err.setFmt("qs_ext_init_backend: invalid backend kind {d}", .{backend_kind});
+            return error.InvalidArg;
+        },
     };
-    mlx.initBackend(kind) catch return -1;
+    mlx.initBackend(kind) catch |err| {
+        Err.setFmtIfEmpty("qs_ext_init_backend({s}): {s}", .{ @tagName(kind), @errorName(err) });
+        return error.Failed;
+    };
     return 0;
 }
 
-export fn qs_backend_load(path_z: ?[*:0]const u8) callconv(.c) c_int {
-    return qs.BackendRegistry.cBackendLoad(path_z);
+fn implBackendLoad(path_z: ?[*:0]const u8) AbiError!c_int {
+    const p = path_z orelse {
+        Err.set("qs_backend_load: null path");
+        return error.InvalidArg;
+    };
+    const path_slice = std.mem.span(p);
+    _ = qs.BackendRegistry.loadBackendPluginRecorded(path_slice) catch |err| {
+        Err.setFmtIfEmpty("qs_backend_load '{s}': {s}", .{ path_slice, @errorName(err) });
+        return error.Failed;
+    };
+    return 0;
 }
 
-export fn qs_backend_discover() callconv(.c) c_int {
+fn implBackendDiscover() c_int {
     return qs.BackendRegistry.cBackendDiscover();
 }
 
-export fn qs_backend_is_loaded(kind_u: u8) callconv(.c) c_int {
-    return qs.BackendRegistry.cBackendIsLoaded(kind_u);
+fn implBackendIsLoaded(kind_u: u8) AbiError!c_int {
+    const kind = std.enums.fromInt(ext.BackendKind, kind_u) orelse {
+        Err.setFmt("qs_backend_is_loaded: invalid backend kind {d}", .{kind_u});
+        return error.InvalidArg;
+    };
+    return if (qs.BackendRegistry.isDynamicallyLoaded(kind)) 1 else 0;
 }
 
-export fn qs_backend_name(kind_u: u8) callconv(.c) ?[*:0]const u8 {
-    return qs.BackendRegistry.cBackendName(kind_u);
+fn implBackendName(kind_u: u8) AbiError![*:0]const u8 {
+    const kind = std.enums.fromInt(ext.BackendKind, kind_u) orelse {
+        Err.setFmt("qs_backend_name: invalid backend kind {d}", .{kind_u});
+        return error.InvalidArg;
+    };
+    return qs.BackendRegistry.cBackendName(@intFromEnum(kind)) orelse {
+        Err.setFmt("qs_backend_name: backend {d} is not dynamically loaded", .{kind_u});
+        return error.Failed;
+    };
 }
 
-export fn qs_ext_shutdown() callconv(.c) void {
-    ext.shutdownGlobalRegistry();
+fn implShutdown() AbiError!c_int {
+    // Close the global registry FIRST so a Busy return leaves both the frozen registry and the
+    // active mlx runtime untouched (no use-after-free window for live op readers).
+    ext.shutdownGlobalRegistry() catch |err| {
+        Err.setFmtIfEmpty("qs_ext_shutdown: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
     mlx.shutdown();
+    return 0;
 }
 
-export fn qs_ext_last_error() callconv(.c) [*:0]const u8 {
-    const s = ext.lastError();
-    if (s.len == 0) return "";
-    return @ptrCast(s.ptr);
-}
-
-export fn qs_ext_set_math_order(math_order: c_int) callconv(.c) c_int {
+fn implSetMathOrder(math_order: c_int) AbiError!c_int {
     switch (math_order) {
         -1 => qs.types.setMathOrder(null),
         0 => qs.types.setMathOrder(.fast_lossless),
         1 => qs.types.setMathOrder(.mlx),
-        else => return -1,
+        else => {
+            Err.setFmt("qs_ext_set_math_order: invalid math order {d}", .{math_order});
+            return error.InvalidArg;
+        },
     }
     return 0;
 }
 
-export fn qs_ext_get_math_order() callconv(.c) c_int {
+fn implGetMathOrder() c_int {
     return @intCast(@intFromEnum(qs.types.getMathOrder()));
 }
 
-export fn qs_ext_arena_create(capacity_bytes: usize) callconv(.c) ?*anyopaque {
-    const ctx = mlx.getContext() catch return null;
-    const a = std.heap.c_allocator.create(ext.Arena) catch return null;
-    a.* = ctx.createArena(capacity_bytes) catch {
+fn implArenaCreate(capacity_bytes: usize) AbiError!*anyopaque {
+    if (capacity_bytes == 0) {
+        Err.set("qs_ext_arena_create: capacity_bytes must be > 0");
+        return error.InvalidArg;
+    }
+    const ctx = mlx.getContext() catch |err| {
+        Err.setFmtIfEmpty("qs_ext_arena_create: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
+    const a = std.heap.c_allocator.create(ext.Arena) catch {
+        Err.set("qs_ext_arena_create: out of memory");
+        return error.OutOfMemory;
+    };
+    a.* = ctx.createArena(capacity_bytes) catch |err| {
         std.heap.c_allocator.destroy(a);
-        return null;
+        Err.setFmtIfEmpty("qs_ext_arena_create: {s}", .{@errorName(err)});
+        return error.Failed;
     };
     return @ptrCast(a);
 }
 
-export fn qs_ext_arena_destroy(raw: ?*anyopaque) callconv(.c) void {
+fn implArenaDestroy(raw: ?*anyopaque) void {
     const a: *ext.Arena = @ptrCast(@alignCast(raw orelse return));
     a.deinit();
     std.heap.c_allocator.destroy(a);
 }
 
-export fn qs_ext_arena_reset(raw: ?*anyopaque) callconv(.c) void {
+fn implArenaReset(raw: ?*anyopaque) void {
     const a: *ext.Arena = @ptrCast(@alignCast(raw orelse return));
     a.reset();
 }
 
-export fn qs_ext_arena_used(raw: ?*anyopaque) callconv(.c) usize {
-    const a: *ext.Arena = @ptrCast(@alignCast(raw orelse return 0));
+fn implArenaUsed(raw: ?*anyopaque) AbiError!usize {
+    const ptr = raw orelse {
+        Err.set("qs_ext_arena_used: null arena handle");
+        return error.InvalidArg;
+    };
+    const a: *ext.Arena = @ptrCast(@alignCast(ptr));
     return a.used();
 }
 
-export fn qs_ext_arena_high_water(raw: ?*anyopaque) callconv(.c) usize {
-    const a: *ext.Arena = @ptrCast(@alignCast(raw orelse return 0));
+fn implArenaHighWater(raw: ?*anyopaque) AbiError!usize {
+    const ptr = raw orelse {
+        Err.set("qs_ext_arena_high_water: null arena handle");
+        return error.InvalidArg;
+    };
+    const a: *ext.Arena = @ptrCast(@alignCast(ptr));
     return a.high_water;
 }
 
-export fn qs_ext_graph_create() callconv(.c) ?*anyopaque {
-    const g = std.heap.c_allocator.create(ext.ReplayGraph) catch return null;
+fn implGraphCreate() AbiError!*anyopaque {
+    const g = std.heap.c_allocator.create(ext.ReplayGraph) catch {
+        Err.set("qs_ext_graph_create: out of memory");
+        return error.OutOfMemory;
+    };
     g.* = ext.ReplayGraph.init(std.heap.c_allocator);
     return @ptrCast(g);
 }
 
-export fn qs_ext_graph_destroy(raw: ?*anyopaque) callconv(.c) void {
+fn implGraphDestroy(raw: ?*anyopaque) void {
     const g: *ext.ReplayGraph = @ptrCast(@alignCast(raw orelse return));
     g.deinit();
     std.heap.c_allocator.destroy(g);
 }
 
-export fn qs_ext_graph_cmd_count(raw: ?*anyopaque) callconv(.c) usize {
-    const g: *ext.ReplayGraph = @ptrCast(@alignCast(raw orelse return 0));
+fn implGraphCmdCount(raw: ?*anyopaque) AbiError!usize {
+    const ptr = raw orelse {
+        Err.set("qs_ext_graph_cmd_count: null graph handle");
+        return error.InvalidArg;
+    };
+    const g: *ext.ReplayGraph = @ptrCast(@alignCast(ptr));
     return g.cmdCount();
 }
 
-// ── Dynamic Plugin & Custom Op Registry C ABI ────────────────────────────────
-
-export fn qs_ext_register_op(desc: ?*const ext.QsOpDesc) callconv(.c) c_int {
-    const d = desc orelse return -1;
-    ext.globalRegistry().registerOp(d.*) catch return -1;
-    return 0;
-}
-
-export fn qs_ext_unregister_op(name: ?[*:0]const u8) callconv(.c) c_int {
-    const nm = name orelse return -1;
-    return if (ext.globalRegistry().unregisterOp(std.mem.span(nm))) 0 else -1;
-}
-
-export fn qs_ext_has_op(name: ?[*:0]const u8) callconv(.c) bool {
-    const nm = name orelse return false;
-    return ext.globalRegistry().hasOp(std.mem.span(nm));
-}
-
-export fn qs_ext_invoke_op(name: ?[*:0]const u8, ctx: ?*ext.QsOpContext) callconv(.c) c_int {
-    const nm = name orelse return -1;
-    const c = ctx orelse return -1;
-    ext.globalRegistry().invokeOp(std.mem.span(nm), c) catch return -1;
-    return 0;
-}
-
-export fn qs_ext_list_ops(out_names: ?[*][*:0]const u8, max_names: usize) callconv(.c) usize {
-    if (out_names == null or max_names == 0) {
-        return ext.globalRegistry().opCount();
-    }
-    return ext.globalRegistry().listOpNames(out_names.?[0..max_names]);
-}
-
-export fn qs_ext_op_count() callconv(.c) usize {
-    return ext.globalRegistry().opCount();
-}
-
-export fn qs_ext_load_plugin(path: ?[*:0]const u8) callconv(.c) c_int {
-    const p = path orelse return -1;
-    ext.globalRegistry().loadPlugin(std.mem.span(p)) catch return -1;
-    return 0;
-}
-
-export fn qs_ext_load_plugin_entrypoint(
-    path: ?[*:0]const u8,
-    init_symbol: ?[*:0]const u8,
-    shutdown_symbol: ?[*:0]const u8,
-) callconv(.c) c_int {
-    const p = path orelse return -1;
-    const init_sym = init_symbol orelse return -1;
-    const shut_sym: ?[:0]const u8 = if (shutdown_symbol) |s| std.mem.span(s) else null;
-    ext.globalRegistry().loadPluginWithEntrypoint(
-        std.mem.span(p),
-        std.mem.span(init_sym),
-        shut_sym,
-    ) catch return -1;
-    return 0;
-}
-
-export fn qs_ext_load_plugin_for_backend(
-    path: ?[*:0]const u8,
-    backend_kind: c_int,
-) callconv(.c) c_int {
-    const p = path orelse return -1;
-    const kind: ext.BackendKind = switch (backend_kind) {
-        0 => .metal,
-        1 => .cuda,
-        2 => .hip,
-        3 => .rdna4_hsa,
-        else => return -1,
+fn implRegisterOp(desc: ?*const ext.QsOpDesc) AbiError!c_int {
+    const d = desc orelse {
+        Err.set("qs_ext_register_op: null descriptor");
+        return error.InvalidArg;
     };
-    ext.globalRegistry().loadPluginForBackend(std.mem.span(p), kind) catch return -1;
+    ext.globalRegistry().registerOp(d.*) catch |err| {
+        Err.setFmtIfEmpty("qs_ext_register_op: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
     return 0;
 }
 
-export fn qs_ext_load_plugin_for_endpoint(
-    path: ?[*:0]const u8,
-    endpoint: ?[*:0]const u8,
+fn implFreeze() AbiError!c_int {
+    ext.globalRegistry().freeze() catch |err| {
+        Err.setFmtIfEmpty("qs_ext_freeze: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
+    return 0;
+}
+
+fn implHasOp(name: ?[*:0]const u8) AbiError!c_int {
+    const nm = name orelse {
+        Err.set("qs_ext_has_op: null op name");
+        return error.InvalidArg;
+    };
+    const found = ext.globalRegistry().hasOp(std.mem.span(nm)) catch |err| {
+        Err.setFmtIfEmpty("qs_ext_has_op: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
+    return if (found) 1 else 0;
+}
+
+fn implInvokeOp(name: ?[*:0]const u8, ctx: ?*ext.QsOpContext) AbiError!c_int {
+    const nm = name orelse {
+        Err.set("qs_ext_invoke_op: null op name");
+        return error.InvalidArg;
+    };
+    const c = ctx orelse {
+        Err.set("qs_ext_invoke_op: null context");
+        return error.InvalidArg;
+    };
+    ext.globalRegistry().invokeOp(std.mem.span(nm), c) catch |err| {
+        Err.setFmtIfEmpty("qs_ext_invoke_op: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
+    return 0;
+}
+
+fn implListOps(
+    out_buf: ?[*]u8,
+    buf_cap: usize,
+    out_count: ?*usize,
+    out_required_bytes: ?*usize,
+) AbiError!c_int {
+    const reg = ext.globalRegistry();
+    const buf: []u8 = if (out_buf == null or buf_cap == 0) &.{} else out_buf.?[0..buf_cap];
+    const req = reg.listOpNames(buf, out_count) catch |err| {
+        if (out_count) |cnt| cnt.* = 0;
+        if (out_required_bytes) |r| r.* = 0;
+        Err.setFmtIfEmpty("qs_ext_list_ops: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
+    if (out_required_bytes) |r| r.* = req;
+    return 0;
+}
+
+fn implOpCount(out_count: ?*usize) AbiError!c_int {
+    const out = out_count orelse {
+        Err.set("qs_ext_op_count: null out_count");
+        return error.InvalidArg;
+    };
+    const n = ext.globalRegistry().opCount() catch |err| {
+        out.* = 0;
+        Err.setFmtIfEmpty("qs_ext_op_count: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
+    out.* = n;
+    return 0;
+}
+
+// ── Always-Exported C ABI (`qs_*`, `qs_backend_*`, `qs_ext_*`) ───────────────
+
+pub export fn qs_abi_version() callconv(.c) u32 {
+    return Err.callValue(u32, implAbiVersion, .{});
+}
+
+pub export fn qs_version_string() callconv(.c) [*:0]const u8 {
+    return Err.callValue([*:0]const u8, implVersionString, .{});
+}
+
+pub export fn qs_ext_init_backend(backend_kind: c_int) callconv(.c) c_int {
+    return Err.callStatus("qs_ext_init_backend", mapStatus, implInitBackend, .{backend_kind});
+}
+
+pub export fn qs_backend_load(path_z: ?[*:0]const u8) callconv(.c) c_int {
+    return Err.callStatus("qs_backend_load", mapStatus, implBackendLoad, .{path_z});
+}
+
+pub export fn qs_backend_discover() callconv(.c) c_int {
+    return Err.callValue(c_int, implBackendDiscover, .{});
+}
+
+pub export fn qs_backend_is_loaded(kind_u: u8) callconv(.c) c_int {
+    return Err.callOrDefault(c_int, "qs_backend_is_loaded", 0, implBackendIsLoaded, .{kind_u});
+}
+
+pub export fn qs_backend_name(kind_u: u8) callconv(.c) ?[*:0]const u8 {
+    return Err.callPtr([*:0]const u8, "qs_backend_name", implBackendName, .{kind_u});
+}
+
+pub export fn qs_ext_shutdown() callconv(.c) c_int {
+    return Err.callStatus("qs_ext_shutdown", mapStatus, implShutdown, .{});
+}
+
+pub export fn qs_ext_last_error() callconv(.c) [*:0]const u8 {
+    return Err.getCString();
+}
+
+pub export fn qs_ext_set_math_order(math_order: c_int) callconv(.c) c_int {
+    return Err.callStatus("qs_ext_set_math_order", mapStatus, implSetMathOrder, .{math_order});
+}
+
+pub export fn qs_ext_get_math_order() callconv(.c) c_int {
+    return Err.callValue(c_int, implGetMathOrder, .{});
+}
+
+pub export fn qs_ext_arena_create(capacity_bytes: usize) callconv(.c) ?*anyopaque {
+    return Err.callPtr(*anyopaque, "qs_ext_arena_create", implArenaCreate, .{capacity_bytes});
+}
+
+pub export fn qs_ext_arena_destroy(raw: ?*anyopaque) callconv(.c) void {
+    Err.callValue(void, implArenaDestroy, .{raw});
+}
+
+pub export fn qs_ext_arena_reset(raw: ?*anyopaque) callconv(.c) void {
+    Err.callValue(void, implArenaReset, .{raw});
+}
+
+pub export fn qs_ext_arena_used(raw: ?*anyopaque) callconv(.c) usize {
+    return Err.callOrDefault(usize, "qs_ext_arena_used", 0, implArenaUsed, .{raw});
+}
+
+pub export fn qs_ext_arena_high_water(raw: ?*anyopaque) callconv(.c) usize {
+    return Err.callOrDefault(usize, "qs_ext_arena_high_water", 0, implArenaHighWater, .{raw});
+}
+
+pub export fn qs_ext_graph_create() callconv(.c) ?*anyopaque {
+    return Err.callPtr(*anyopaque, "qs_ext_graph_create", implGraphCreate, .{});
+}
+
+pub export fn qs_ext_graph_destroy(raw: ?*anyopaque) callconv(.c) void {
+    Err.callValue(void, implGraphDestroy, .{raw});
+}
+
+pub export fn qs_ext_graph_cmd_count(raw: ?*anyopaque) callconv(.c) usize {
+    return Err.callOrDefault(usize, "qs_ext_graph_cmd_count", 0, implGraphCmdCount, .{raw});
+}
+
+pub export fn qs_ext_register_op(desc: ?*const ext.QsOpDesc) callconv(.c) c_int {
+    return Err.callStatus("qs_ext_register_op", mapStatus, implRegisterOp, .{desc});
+}
+
+pub export fn qs_ext_freeze() callconv(.c) c_int {
+    return Err.callStatus("qs_ext_freeze", mapStatus, implFreeze, .{});
+}
+
+pub export fn qs_ext_has_op(name: ?[*:0]const u8) callconv(.c) c_int {
+    return Err.callStatus("qs_ext_has_op", mapStatus, implHasOp, .{name});
+}
+
+pub export fn qs_ext_invoke_op(name: ?[*:0]const u8, ctx: ?*ext.QsOpContext) callconv(.c) c_int {
+    return Err.callStatus("qs_ext_invoke_op", mapStatus, implInvokeOp, .{ name, ctx });
+}
+
+pub export fn qs_ext_list_ops(
+    out_buf: ?[*]u8,
+    buf_cap: usize,
+    out_count: ?*usize,
+    out_required_bytes: ?*usize,
 ) callconv(.c) c_int {
-    const p = path orelse return -1;
-    const ep = endpoint orelse return -1;
-    ext.globalRegistry().loadPluginForEndpoint(std.mem.span(p), std.mem.span(ep)) catch return -1;
-    return 0;
+    return Err.callStatus("qs_ext_list_ops", mapStatus, implListOps, .{ out_buf, buf_cap, out_count, out_required_bytes });
 }
 
-export fn qs_ext_load_plugins_dir(dir_path: ?[*:0]const u8) callconv(.c) usize {
-    const dp = dir_path orelse return 0;
-    return ext.globalRegistry().loadPluginsFromDir(std.mem.span(dp));
+pub export fn qs_ext_op_count(out_count: ?*usize) callconv(.c) c_int {
+    return Err.callStatus("qs_ext_op_count", mapStatus, implOpCount, .{out_count});
 }
 
-export fn qs_ext_load_plugins_env() callconv(.c) usize {
-    return ext.globalRegistry().loadFromEnv();
-}
+/// Exhaustive list of always-exported C-ABI functions enforced by `cabi_error.auditExports`
+/// and the build-time `ext-cabi-audit` binary symbol check.
+pub const exported_symbols = [_][]const u8{
+    "qs_abi_version",
+    "qs_version_string",
+    "qs_ext_init_backend",
+    "qs_backend_load",
+    "qs_backend_discover",
+    "qs_backend_is_loaded",
+    "qs_backend_name",
+    "qs_ext_shutdown",
+    "qs_ext_last_error",
+    "qs_ext_set_math_order",
+    "qs_ext_get_math_order",
+    "qs_ext_arena_create",
+    "qs_ext_arena_destroy",
+    "qs_ext_arena_reset",
+    "qs_ext_arena_used",
+    "qs_ext_arena_high_water",
+    "qs_ext_graph_create",
+    "qs_ext_graph_destroy",
+    "qs_ext_graph_cmd_count",
+    "qs_ext_register_op",
+    "qs_ext_freeze",
+    "qs_ext_has_op",
+    "qs_ext_invoke_op",
+    "qs_ext_list_ops",
+    "qs_ext_op_count",
+};
 
-export fn qs_ext_plugin_count() callconv(.c) usize {
-    return ext.globalRegistry().pluginCount();
-}
+/// Subset of `exported_symbols` declared with prefix `qs_ext_` in `include/quicksilver_ext.h`.
+pub const ext_header_symbols = [_][]const u8{
+    "qs_ext_init_backend",
+    "qs_ext_shutdown",
+    "qs_ext_last_error",
+    "qs_ext_set_math_order",
+    "qs_ext_get_math_order",
+    "qs_ext_arena_create",
+    "qs_ext_arena_destroy",
+    "qs_ext_arena_reset",
+    "qs_ext_arena_used",
+    "qs_ext_arena_high_water",
+    "qs_ext_graph_create",
+    "qs_ext_graph_destroy",
+    "qs_ext_graph_cmd_count",
+    "qs_ext_register_op",
+    "qs_ext_freeze",
+    "qs_ext_has_op",
+    "qs_ext_invoke_op",
+    "qs_ext_list_ops",
+    "qs_ext_op_count",
+};
 
-export fn qs_ext_unload_plugins() callconv(.c) void {
-    ext.globalRegistry().unloadAll();
-}
+/// Subset of `exported_symbols` declared with prefix `qs_backend_` in `include/quicksilver_backend.h`.
+pub const backend_header_symbols = [_][]const u8{
+    "qs_backend_load",
+    "qs_backend_discover",
+    "qs_backend_is_loaded",
+    "qs_backend_name",
+};
+
+/// Explicit allowlist of strictly infallible / void exports permitted to use `Err.callValue`.
+pub const infallible_symbols = [_][]const u8{
+    "qs_abi_version",
+    "qs_version_string",
+    "qs_backend_discover",
+    "qs_ext_get_math_order",
+    "qs_ext_arena_destroy",
+    "qs_ext_arena_reset",
+    "qs_ext_graph_destroy",
+};
+
+/// Ruled temporary allowlist (tracked in #396, Part of #296): additional MLX pool/stream helpers
+/// currently exported directly from `src/mlx_compat/mlx.zig`.
+pub const mlx_helper_symbols = [_][]const u8{
+    "qs_mlx_prewarm_pool",
+    "qs_mlx_commit_residency",
+    "qs_mlx_set_stream_cb_dispatches",
+};
 
 // ── Optional Drop-In `mlx-c` C ABI Exports (`-Dexport-mlx-abi=true`) ─────────
 
@@ -248,53 +494,4 @@ comptime {
         @export(&mlx.mlx_slice_update_inplace, .{ .name = "mlx_slice_update_inplace" });
         @export(&mlx.mlx_empty, .{ .name = "mlx_empty" });
     }
-}
-
-test "c_abi: qs_ext_arena_create rejects align-up overflow and returns null" {
-    const Mock = struct {
-        var alloc_calls: usize = 0;
-        var last_len: usize = 0;
-
-        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
-            alloc_calls += 1;
-            last_len = len;
-            return .{ .raw = @ptrFromInt(0x2000), .host_ptr = null, .len = len, .domain = domain };
-        }
-    };
-
-    var vt = qs.backend.hip.vtable;
-    vt.bufferAlloc = Mock.bufAlloc;
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
-    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x1100) };
-    var ctx: qs.Context = .{
-        .allocator = std.testing.allocator,
-        .dev = dev,
-        .queue = stream,
-        .pipelines = .{ .allocator = std.testing.allocator },
-        .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &vt),
-    };
-    defer ctx.deinit();
-    var enc: qs.Encoder = .{ .vt = &vt, .raw = null };
-    var sess: mlx.ActiveSession = .{ .ctx = &ctx, .enc = &enc };
-    const prev_sess = mlx.beginSession(&sess);
-    defer mlx.endSession(prev_sess);
-
-    const max_usize = std.math.maxInt(usize);
-    // capacity > maxInt(usize) - (APPLE_PAGE_SIZE - 1) overflows alignUp(val, APPLE_PAGE_SIZE).
-    Mock.alloc_calls = 0;
-    try std.testing.expect(qs_ext_arena_create(max_usize) == null);
-    try std.testing.expect(qs_ext_arena_create(max_usize - 16382) == null);
-    try std.testing.expectEqual(@as(usize, 0), Mock.alloc_calls);
-
-    // Largest non-overflowing capacity (2^64 - 16384) is accepted and aligned through untouched.
-    const boundary = qs_ext_arena_create(max_usize - 16383) orelse return error.TestUnexpectedResult;
-    defer qs_ext_arena_destroy(boundary);
-    try std.testing.expectEqual(@as(usize, 1), Mock.alloc_calls);
-    try std.testing.expectEqual(max_usize - 16383, Mock.last_len);
-
-    // Normal arena creation still works.
-    Mock.last_len = 0;
-    const handle = qs_ext_arena_create(16384) orelse return error.TestUnexpectedResult;
-    defer qs_ext_arena_destroy(handle);
-    try std.testing.expectEqual(@as(usize, 16384), Mock.last_len);
 }

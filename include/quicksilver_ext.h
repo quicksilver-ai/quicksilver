@@ -1,4 +1,4 @@
-// Quicksilver Public C ABI — `ext.` Extensions, Multi-Backend Selection & Dynamic Plugin Registry (`libquicksilver`).
+// Quicksilver Public C ABI — `ext.` Extensions, Multi-Backend Selection & Custom Op Registry (`libquicksilver`).
 // Drop-in `mlx_*` C ABI symbols are exported alongside `qs_ext_*` when built with `-Dexport-mlx-abi=true`.
 #ifndef QUICKSILVER_EXT_H
 #define QUICKSILVER_EXT_H
@@ -53,11 +53,17 @@ typedef enum QsMathOrder {
 #define QS_OP_FLAG_DETERMINISTIC  (1u << 0)
 #define QS_OP_FLAG_INPLACE        (1u << 1)
 #define QS_OP_FLAG_REPLAYABLE     (1u << 2)
-#define QS_OP_FLAG_ALLOW_OVERRIDE (1u << 3)
+/* Bit (1u << 3) is reserved and forbidden: ops cannot override an existing name. */
 
 // Select active backend before first op (`QS_BACKEND_METAL`, `QS_BACKEND_CUDA`, `QS_BACKEND_HIP`, `QS_BACKEND_RDNA4_HSA`).
 int qs_ext_init_backend(int backend_kind);
-void qs_ext_shutdown(void);
+// Close the global registry first, then shut down the active backend runtime only on success.
+// Returns 0 on success; -1 while readers are still live (leaving both the frozen registry and the
+// active runtime untouched so the call may be safely retried) or if already shut down.
+// On success, the global registry stays permanently Closed; subsequent registry calls
+// (`qs_ext_register_op`, `qs_ext_freeze`, `qs_ext_has_op`, `qs_ext_invoke_op`, `qs_ext_list_ops`,
+// `qs_ext_op_count`) return -1 with `qs_ext_last_error()` set.
+int qs_ext_shutdown(void);
 const char* qs_ext_last_error(void);
 
 // Runtime math-order selection (`QS_MATH_ORDER_FAST_LOSSLESS = 0`, `QS_MATH_ORDER_MLX = 1`, or `-1` to restore `QUICKSILVER_MATH_ORDER` env default).
@@ -86,7 +92,7 @@ void* qs_ext_graph_create(void);
 void qs_ext_graph_destroy(void* graph);
 size_t qs_ext_graph_cmd_count(void* graph);
 
-// ── Dynamic Plugin & Custom Op Registry (`quicksilver.ext.PluginRegistry`) ───
+// ── Custom Op Registry (`quicksilver.ext.Registry`) ──────────────────────────
 
 typedef struct QsTensorView {
     void* mtl_buf;
@@ -100,17 +106,13 @@ typedef struct QsTensorView {
     uint8_t _pad[6];
 } QsTensorView;
 
-typedef struct QsPluginInfo {
-    uint32_t abi_version;
-    uint32_t supported_backends_mask;
-    const char* name;
-    const char* version;
-    const char* vendor;
-} QsPluginInfo;
-
 struct QsOpContext;
-struct QsHostApi;
 
+// Op teardown callback (`QsOpDesc.deinit`):
+// - Runs once per distinct non-null `userdata` across all registries when the last op referencing
+//   that `userdata` shuts down (including ops registered with `deinit == NULL`).
+// - Registering a different non-null `deinit` for an already-held `userdata` is refused.
+// - Registering `deinit != NULL` with `userdata == NULL` is refused (`InvalidShape`).
 typedef int (*QsOpInvokeFn)(struct QsOpContext* ctx, void* userdata);
 typedef void (*QsOpDeinitFn)(void* userdata);
 
@@ -127,15 +129,6 @@ typedef struct QsOpDesc {
     QsOpDeinitFn deinit;
 } QsOpDesc;
 
-typedef struct QsHostApi {
-    uint32_t abi_version;
-    void* registry;
-    int (*register_op)(void* registry, const QsOpDesc* desc);
-    int (*unregister_op)(void* registry, const char* name);
-    bool (*has_op)(void* registry, const char* name);
-    int (*invoke_op)(void* registry, const char* name, struct QsOpContext* ctx);
-} QsHostApi;
-
 typedef struct QsOpContext {
     uint32_t abi_version;
     int32_t backend_kind;
@@ -149,35 +142,28 @@ typedef struct QsOpContext {
     size_t num_outputs;
     const void* params_ptr;
     size_t params_len;
-    const QsHostApi* host;
+    const void* _reserved;
 } QsOpContext;
 
-// Entry symbols implemented by external `.dylib` / `.so` plugins loaded via `qs_ext_load_plugin`.
-// Note: `host` is call-scoped; copy `*host` by value if the plugin needs to retain it after init.
-typedef int (*QsPluginInitFn)(const QsHostApi* host, QsPluginInfo* out_info);
-typedef void (*QsPluginShutdownFn)(void);
-
 // Register / query / invoke custom ops in the global Quicksilver registry.
-// Note: name pointers written by `qs_ext_list_ops` remain valid until the op is unregistered or unloaded.
+// Registration is allowed only while building; `qs_ext_freeze` commits the build and is idempotent.
 int qs_ext_register_op(const QsOpDesc* desc);
-int qs_ext_unregister_op(const char* name);
-bool qs_ext_has_op(const char* name);
+// Freeze the global registry, committing all registered ops. Returns 0 on success, -1 on error.
+int qs_ext_freeze(void);
+// Query whether an op named `name` is registered.
+// Returns 1 if registered, 0 if not registered, or -1 on error (e.g. null name or Closed registry)
+// with `qs_ext_last_error()` populated.
+int qs_ext_has_op(const char* name);
 int qs_ext_invoke_op(const char* name, QsOpContext* ctx);
-size_t qs_ext_list_ops(const char** out_names, size_t max_names);
-size_t qs_ext_op_count(void);
-
-// Dynamic plugin discovery & lifecycle (`.dylib` on macOS, `.so` on Linux).
-int qs_ext_load_plugin(const char* path);
-// Load a plugin using an explicit init symbol (and optional NULL-able shutdown symbol).
-int qs_ext_load_plugin_entrypoint(const char* path, const char* init_symbol, const char* shutdown_symbol);
-// Load a plugin trying `qs_plugin_init_<backend>` (`metal`, `cuda`, `hip`, `rdna4`), falling back to `qs_plugin_init`.
-int qs_ext_load_plugin_for_backend(const char* path, int backend_kind);
-// Load a plugin resolving hierarchical endpoint symbols (e.g. `rdna4-gfx1201` -> `qs_plugin_init_rdna4_gfx1201` -> `qs_plugin_init_rdna4` -> `qs_plugin_init`).
-int qs_ext_load_plugin_for_endpoint(const char* path, const char* endpoint);
-size_t qs_ext_load_plugins_dir(const char* dir_path);
-size_t qs_ext_load_plugins_env(void);
-size_t qs_ext_plugin_count(void);
-void qs_ext_unload_plugins(void);
+// Copy NUL-terminated op names back-to-back into `out_buf` (`buf_cap` bytes).
+// Writes the number of names written (or total count when `out_buf == NULL` / `buf_cap == 0`)
+// to `out_count`, and the total required byte length (including NULs) to `out_required_bytes`.
+// Returns 0 on success, or -1 on error (e.g. registry closed/shutting down).
+int qs_ext_list_ops(char* out_buf, size_t buf_cap, size_t* out_count, size_t* out_required_bytes);
+// Write the number of registered ops to `out_count`.
+// Returns 0 on success, or -1 on error (e.g. null `out_count` or Closed registry, setting
+// `*out_count = 0` when non-null and populating `qs_ext_last_error()`).
+int qs_ext_op_count(size_t* out_count);
 
 #ifdef __cplusplus
 }
