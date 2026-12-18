@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exercise the GitHub fetch path without outbound traffic.
 set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
 qpk=$PWD/zig-out/bin/qpk
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -326,6 +327,7 @@ if grep -Fq "$root_120" quickpack.lock; then echo "root tag selected over scoped
 # PG-0Q (#531): root quickpack.yaml must not declare quickmetal / backend:metal;
 # `qpk add backend:metal` and manifests using `backend:metal` must be refused with
 # UnsupportedBackendMetal leaving no files; `backend:cuda` remains unaffected.
+test -f "$root/quickpack.yaml"
 if grep -Fq 'quickmetal' "$root/quickpack.yaml" || grep -Fq 'backend:metal' "$root/quickpack.yaml"; then
   echo "root quickpack.yaml still declares quickmetal / backend:metal" >&2
   exit 1
