@@ -642,3 +642,36 @@ test "quickdraft.c_abi: extern struct size/offset pins and end-to-end qd_* FFI r
     try std.testing.expectEqual(@as(u32, 19), kv_op.kv_new_pos);
     try std.testing.expectEqual(@as(u16, 2), kv_op.accepted_drafts);
 }
+
+test "quickdraft.tree: buildCausalMaskBitset and buildAncestorPaths reject overflowing row size" {
+    const c = qd.c_abi;
+    const t = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(t);
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(t, 10));
+    var child: u16 = 0;
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_add_child(t, 0, 20, 0.7, &child));
+
+    const huge: usize = @as(usize, 1) << 63;
+    var one_word: [1]u64 = undefined;
+    // n = 2; n * (1 << 63) overflows usize and must be refused, not wrap.
+    try std.testing.expectEqual(c.QD_ERR_INVALID_SHAPE, c.qd_tree_build_mask_bitset(t, &one_word, huge, one_word.len));
+
+    // Valid controls around the exact n * words_per_row boundary (n = 2).
+    var three_words: [3]u64 = @splat(0xdead);
+    try std.testing.expectEqual(c.QD_ERR_INVALID_SHAPE, c.qd_tree_build_mask_bitset(t, &three_words, 2, three_words.len));
+    var four_words: [4]u64 = @splat(0xdead);
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_build_mask_bitset(t, &four_words, 2, four_words.len));
+    try std.testing.expectEqual(@as(u64, 0b01), four_words[0]);
+    try std.testing.expectEqual(@as(u64, 0), four_words[1]);
+    try std.testing.expectEqual(@as(u64, 0b11), four_words[2]);
+    try std.testing.expectEqual(@as(u64, 0), four_words[3]);
+
+    var tree = qd.TreeDraft.initRoot(10);
+    _ = try tree.addChild(0, 20, 0.7);
+    var one_path: [1]i32 = undefined;
+    try std.testing.expectError(qd.TreeError.InvalidShape, tree.buildAncestorPaths(&one_path, huge));
+    try std.testing.expectError(qd.TreeError.InvalidShape, tree.buildAncestorPaths(&one_path, 2)); // stride ok but n * stride = 4 > 1
+    var four_paths: [4]i32 = @splat(9);
+    try tree.buildAncestorPaths(&four_paths, 2);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 0, 0, 1 }, &four_paths);
+}
