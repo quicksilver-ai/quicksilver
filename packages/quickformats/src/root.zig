@@ -64,7 +64,6 @@ pub const f32ToBf16 = codecs.float_fp8.f32ToBf16;
 pub const bf16ToF32 = codecs.float_fp8.bf16ToF32;
 pub const FloatDType = codecs.float_fp8.FloatDType;
 pub const decodeFloatBytesToF32 = codecs.float_fp8.decodeFloatBytesToF32;
-pub const safetensorsDTypeName = codecs.float_fp8.safetensorsDTypeName;
 
 pub const encodeFp8E4M3 = codecs.float_fp8.encodeFp8E4M3;
 pub const decodeFp8E4M3 = codecs.float_fp8.decodeFp8E4M3;

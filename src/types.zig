@@ -133,6 +133,24 @@ pub const DType = enum(u8) {
             .bfloat16 => "bfloat16_t",
         };
     }
+
+    /// Exhaustive conversion from `DType` to `quickformats.DTypeTag`.
+    pub fn toDTypeTag(self: DType) qf.DTypeTag {
+        return switch (self) {
+            .bool_ => .bool_,
+            .uint8 => .uint8,
+            .uint16 => .uint16,
+            .uint32 => .uint32,
+            .uint64 => .uint64,
+            .int8 => .int8,
+            .int16 => .int16,
+            .int32 => .int32,
+            .int64 => .int64,
+            .float16 => .float16,
+            .float32 => .float32,
+            .bfloat16 => .bfloat16,
+        };
+    }
 };
 
 /// Lightweight non-owning view of a Metal buffer (or small inline bytes `<= 4096 B`) + tensor metadata.

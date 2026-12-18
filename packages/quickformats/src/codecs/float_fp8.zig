@@ -44,23 +44,6 @@ pub fn decodeFloatBytesToF32(dtype: FloatDType, raw: []const u8, dst: []f32) !vo
     }
 }
 
-/// Map a Zig scalar dtype tag name (such as `@tagName(qs.DType)`) to a Safetensors header string.
-pub fn safetensorsDTypeName(dtype_tag: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, dtype_tag, "bfloat16")) return "BF16";
-    if (std.mem.eql(u8, dtype_tag, "float16")) return "F16";
-    if (std.mem.eql(u8, dtype_tag, "float32")) return "F32";
-    if (std.mem.eql(u8, dtype_tag, "int32")) return "I32";
-    if (std.mem.eql(u8, dtype_tag, "uint32")) return "U32";
-    if (std.mem.eql(u8, dtype_tag, "int8")) return "I8";
-    if (std.mem.eql(u8, dtype_tag, "uint8")) return "U8";
-    if (std.mem.eql(u8, dtype_tag, "int16")) return "I16";
-    if (std.mem.eql(u8, dtype_tag, "uint16")) return "U16";
-    if (std.mem.eql(u8, dtype_tag, "int64")) return "I64";
-    if (std.mem.eql(u8, dtype_tag, "uint64")) return "U64";
-    if (std.mem.eql(u8, dtype_tag, "bool_")) return "BOOL";
-    return null;
-}
-
 /// Decode OCP FP8 E4M3FN (`1 sign, 4 exp bias=7, 3 mant, no Inf, 0x7F/0xFF=NaN`).
 pub fn decodeFp8E4M3(bits: u8) f32 {
     const sign: f32 = if ((bits & 0x80) != 0) -1.0 else 1.0;

@@ -3,6 +3,7 @@
 const std = @import("std");
 const registry = @import("registry.zig");
 const gguf = @import("containers/gguf.zig");
+const safetensors_meta = @import("containers/safetensors_meta.zig");
 const float_fp8 = @import("codecs/float_fp8.zig");
 const row_codec = @import("codecs/row_codec.zig");
 
@@ -34,28 +35,27 @@ pub const WeightPlan = struct {
         return init(layout, std.math.cast(usize, m.dims[0]) orelse return error.InvalidShape, file.tensorBytes(name) orelse return error.InvalidShape);
     }
 
-    /// Construct a `WeightPlan` from a scalar dtype tag (`"float32"`, `"float16"`, `"bfloat16"`,
-    /// or Safetensors strings `"F32"`, `"F16"`, `"BF16"`). Rejects packed/integer dtypes as ambiguous.
-    pub fn fromDTypeTag(dtype_tag: []const u8, width: usize, bytes: []const u8) !WeightPlan {
-        const layout: Layout = if (std.mem.eql(u8, dtype_tag, "float32") or std.mem.eql(u8, dtype_tag, "F32"))
-            .f32_le
-        else if (std.mem.eql(u8, dtype_tag, "float16") or std.mem.eql(u8, dtype_tag, "F16"))
-            .{ .blocks = .fp16 }
-        else if (std.mem.eql(u8, dtype_tag, "bfloat16") or std.mem.eql(u8, dtype_tag, "BF16"))
-            .{ .blocks = .bf16 }
-        else
-            return error.AmbiguousFormat;
+    /// Construct a `WeightPlan` from a typed `DTypeTag`.
+    /// Rejects FP8/F64 with `error.UnsupportedDType` and packed integer/bool tags with `error.AmbiguousFormat`.
+    pub fn fromDTypeTag(tag: safetensors_meta.DTypeTag, width: usize, bytes: []const u8) !WeightPlan {
+        const layout: Layout = switch (tag) {
+            .float32 => .f32_le,
+            .float16 => .{ .blocks = .fp16 },
+            .bfloat16 => .{ .blocks = .bf16 },
+            .f8_e4m3, .f8_e5m2, .float64 => return error.UnsupportedDType,
+            .bool_, .uint8, .int8, .uint16, .int16, .uint32, .int32, .uint64, .int64 => return error.AmbiguousFormat,
+        };
         return init(layout, width, bytes);
     }
 
-    /// Construct a `WeightPlan` from any Safetensors reader exposing `getMeta(name)` and `getBytes(name)`.
+    /// Construct a `WeightPlan` from any Safetensors reader exposing `getMeta(name)` (with `raw_dtype: DTypeTag`)
+    /// and `getBytes(name)`.
     pub fn fromSafetensors(file: anytype, name: []const u8) !WeightPlan {
         const m = file.getMeta(name) orelse return error.MissingTensor;
         if (m.ndim == 0) return error.InvalidShape;
-        const dt = m.dtype orelse return error.UnsupportedDType;
         const raw = file.getBytes(name) orelse return error.InvalidShape;
         const width = std.math.cast(usize, m.shape[m.ndim - 1]) orelse return error.InvalidShape;
-        return fromDTypeTag(@tagName(dt), width, raw);
+        return fromDTypeTag(m.raw_dtype, width, raw);
     }
 
     fn unpack(self: WeightPlan, row: usize, tmp: []f32) ![]f32 {
