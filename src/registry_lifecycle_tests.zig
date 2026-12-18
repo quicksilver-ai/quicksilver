@@ -1361,6 +1361,74 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         try std.testing.expect(std.mem.indexOf(u8, diag, "custom_backend_opaque") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "versioned vtable") != null);
         reg.clearDiscoveryFailuresForTest();
+
+        // Metal-kind library at a non-Metal filename whose init_rc, ABI version, or struct_size
+        // is wrong MUST still return `PluginRefused` (never `PluginAbiMismatch`).
+        const metal_bad_abi_src =
+            \\#include "quicksilver_backend.h"
+            \\static const char* dummy_err(void) { return ""; }
+            \\static const QsBackendVTable g_vt = {
+            \\    .struct_size = sizeof(QsBackendVTable),
+            \\    .kind = QS_BACKEND_METAL,
+            \\    .name = "metal_wrong_abi",
+            \\    .version = "0.1.0",
+            \\    .last_error = dummy_err,
+            \\};
+            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+            \\    *out_vt = &g_vt;
+            \\    *out_abi = 99;
+            \\    return 0;
+            \\}
+        ;
+        const metal_bad_abi_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_abi", metal_bad_abi_src);
+        defer allocator.free(metal_bad_abi_path);
+        try std.testing.expectError(qs.Error.PluginRefused, reg.loadBackendPluginRecorded(metal_bad_abi_path));
+        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+        reg.clearDiscoveryFailuresForTest();
+
+        const metal_bad_size_src =
+            \\#include "quicksilver_backend.h"
+            \\static const char* dummy_err(void) { return ""; }
+            \\static const QsBackendVTable g_vt = {
+            \\    .struct_size = (uint32_t)(sizeof(QsBackendVTable) - 8),
+            \\    .kind = QS_BACKEND_METAL,
+            \\    .name = "metal_wrong_size",
+            \\    .version = "0.1.0",
+            \\    .last_error = dummy_err,
+            \\};
+            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+            \\    *out_vt = &g_vt;
+            \\    *out_abi = QS_BACKEND_ABI_VERSION;
+            \\    return 0;
+            \\}
+        ;
+        const metal_bad_size_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_size", metal_bad_size_src);
+        defer allocator.free(metal_bad_size_path);
+        try std.testing.expectError(qs.Error.PluginRefused, reg.loadBackendPluginRecorded(metal_bad_size_path));
+        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+        reg.clearDiscoveryFailuresForTest();
+
+        const metal_bad_rc_src =
+            \\#include "quicksilver_backend.h"
+            \\static const char* dummy_err(void) { return ""; }
+            \\static const QsBackendVTable g_vt = {
+            \\    .struct_size = sizeof(QsBackendVTable),
+            \\    .kind = QS_BACKEND_METAL,
+            \\    .name = "metal_bad_rc",
+            \\    .version = "0.1.0",
+            \\    .last_error = dummy_err,
+            \\};
+            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+            \\    *out_vt = &g_vt;
+            \\    *out_abi = QS_BACKEND_ABI_VERSION;
+            \\    return -1;
+            \\}
+        ;
+        const metal_bad_rc_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_rc", metal_bad_rc_src);
+        defer allocator.free(metal_bad_rc_path);
+        try std.testing.expectError(qs.Error.PluginRefused, reg.loadBackendPluginRecorded(metal_bad_rc_path));
+        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+        reg.clearDiscoveryFailuresForTest();
     }
 
     // T0c: ABI version mismatch and struct_size mismatch diagnostics name path, plugin name,
