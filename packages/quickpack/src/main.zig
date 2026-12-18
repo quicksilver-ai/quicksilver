@@ -1804,6 +1804,8 @@ const PublishValidation = struct {
 fn validatePublishPackage(
     allocator: std.mem.Allocator,
     io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    repo_top: []const u8,
     validate_dir: []const u8,
     is_subdir: bool,
     is_monorepo_root: bool,
@@ -1928,6 +1930,19 @@ fn validatePublishPackage(
     const is_scoped = is_subdir or is_monorepo_root;
     const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, target_ver, is_scoped);
     errdefer allocator.free(git_tag);
+
+    const ref_name = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{git_tag});
+    defer allocator.free(ref_name);
+    const ref_res = runPublishGit(allocator, io, env_map, repo_top, &.{ "check-ref-format", ref_name }, .limited(256)) catch |err| {
+        std.debug.print("qpk publish: failed to validate git tag '{s}' for package '{s}' ({s})\n", .{ git_tag, m.name, @errorName(err) });
+        return error.InvalidName;
+    };
+    defer allocator.free(ref_res.stdout);
+    defer allocator.free(ref_res.stderr);
+    if (!gitRunSucceeded(ref_res)) {
+        std.debug.print("qpk publish: invalid git tag '{s}' for package '{s}' (git check-ref-format refused '{s}')\n", .{ git_tag, m.name, ref_name });
+        return error.InvalidName;
+    }
 
     return .{
         .publishable = true,
@@ -2106,7 +2121,7 @@ fn cmdPublish(
         const is_sub = !std.mem.eql(u8, rel, ".");
         const is_mroot = !is_sub and is_monorepo;
 
-        var vres = validatePublishPackage(allocator, io, pkg_path, is_sub, is_mroot) catch |err| {
+        var vres = validatePublishPackage(allocator, io, env_map, wt.top, pkg_path, is_sub, is_mroot) catch |err| {
             std.debug.print("error: {s}: qpk publish validation failed ({s})\n", .{ rel, @errorName(err) });
             had_errors = true;
             continue;

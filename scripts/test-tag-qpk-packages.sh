@@ -372,6 +372,28 @@ YAML
 git_f "$R_M7" add -A && git_f "$R_M7" commit -qm "dup-name"
 expect_validation_refused "T06j duplicate package name refused with exact message and zero tags" "$R_M7" "duplicate package name 'pkg-a'"
 
+R_M8="$TMP/val-dot-name"
+make_monorepo "$R_M8"
+cat > "$R_M8/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: .bad
+  version: 0.2.0
+  license: Apache-2.0
+YAML
+git_f "$R_M8" add -A && git_f "$R_M8" commit -qm "dot-name"
+expect_validation_refused "T06k leading-dot package name (.bad) refused by git check-ref-format on --check and --apply with zero tags" "$R_M8" "invalid git tag '.bad@0.2.0' for package '.bad'"
+
+R_M9="$TMP/val-lock-tag"
+make_monorepo "$R_M9"
+cat > "$R_M9/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0-rc.lock
+  license: Apache-2.0
+YAML
+git_f "$R_M9" add -A && git_f "$R_M9" commit -qm "lock-tag"
+expect_validation_refused "T06l .lock tag suffix refused by git check-ref-format on --check and --apply with zero tags" "$R_M9" "invalid git tag 'pkg-a@0.1.0-rc.lock' for package 'pkg-a'"
+
 R_ISO="$TMP/isolated"
 R_OTHER="$TMP/other-poison-repo"
 make_monorepo "$R_ISO"
