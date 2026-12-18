@@ -24,7 +24,7 @@ import Lean
 open Lean
 
 /-- The axioms a `proved` theorem may depend on. -/
-def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
+def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound, ``Lean.ofReduceBool]
 
 structure Entry where
   name : String
@@ -80,27 +80,114 @@ def axiomsOf (env : Environment) (n : Name) : Array Name := Id.run do
     todo := todo ++ uses
   return axs.toArray.qsort Name.lt
 
-/-- The verdict on one theorem: the axioms found, and the reason it is refused (empty when ok). -/
-def judge (env : Environment) (e : Entry) : Array Name × String :=
+/-- Whether axiom `a` is the axiom `native_decide` added for theorem `thm` (Lean 4.32,
+  Lean/Meta/Native.lean:75-82): named `thm._native.native_decide.ax_*`, so a theorem cannot use
+  another theorem's evaluation, and of type exactly `@Eq Bool (@Decidable.decide P _) true` with
+  `P` the theorem's own statement. -/
+def isOwnNativeDecideAxiom (env : Environment) (thm : Name) (stmt : Expr) (a : Name) : Bool :=
+  match a with
+  | .str p s =>
+    p == thm ++ `_native.native_decide && s.startsWith "ax_" &&
+      match env.find? a with
+      | some (.axiomInfo v) =>
+        match v.type.getAppFnArgs with
+        | (``Eq, #[.const ``Bool [], d, .const ``Bool.true []]) =>
+          match d.getAppFnArgs with
+          | (``Decidable.decide, #[p, _]) => p == stmt
+          | _ => false
+        | _ => false
+      | _ => false
+  | _ => false
+
+/-- A Nat literal as a statement holds it: a raw literal, or `@OfNat.ofNat Nat n (instOfNatNat n)`
+  (what `256` elaborates to). -/
+def natLit? (e : Expr) : Option Nat :=
+  match e with
+  | .lit (.natVal n) => some n
+  | _ =>
+    match e.getAppFnArgs with
+    | (``OfNat.ofNat, #[.const ``Nat [], .lit (.natVal n), inst]) =>
+      if inst == mkApp (.const ``instOfNatNat []) (.lit (.natVal n)) then some n else none
+    | _ => none
+
+/-- Reads the op family and the proved shape from a statement of the form `claim fam shape`, with
+  no reduction. `fam` must be a field-less constructor of `claim`'s first parameter type, and
+  `shape` the constructor of the structure that is `claim`'s second parameter type, applied to a
+  Nat literal for every field. The op family is the constructor's last name component; the proved
+  shape is `field=value` joined by `,` in field order. Any other form is refused. -/
+def decodeClaim (env : Environment) (claim : Name) (claimModules : Array Name) (stmt : Expr) :
+    Except String (String × String) := do
+  let bad (why : String) : Except String (String × String) :=
+    .error s!"statement is not in {claim} form: {why}"
+  let (head, args) := stmt.getAppFnArgs
+  unless stmt.getAppFn.isConst && head == claim do return ← bad "another head"
+  let some (.defnInfo ci) := env.find? claim | return ← bad s!"{claim} is not a definition"
+  if let some m := (env.getModuleIdxFor? claim).bind (env.header.moduleNames[·]?) then
+    if claimModules.contains m then return ← bad s!"{claim} is declared in a theorem module"
+  let .forallE _ (.const famInd []) (.forallE _ (.const shapeInd []) _ _) _ := ci.type
+    | return ← bad s!"{claim} does not take an inductive and a structure"
+  let #[fam, shape] := args | return ← bad "not exactly 2 arguments"
+  let .const famCtor [] := fam | return ← bad "the op family is not a constructor"
+  let some (.ctorInfo fc) := env.find? famCtor | return ← bad "the op family is not a constructor"
+  unless fc.induct == famInd && fc.numParams == 0 && fc.numFields == 0 do
+    return ← bad "the op family is not a field-less constructor of the family type"
+  let .str _ famStr := famCtor | return ← bad "the op family constructor has no name"
+  let (shapeCtor, vals) := shape.getAppFnArgs
+  let some (.ctorInfo sc) := env.find? shapeCtor | return ← bad "the shape is not a constructor"
+  let some info := getStructureInfo? env shapeInd | return ← bad "the shape type is not a structure"
+  unless sc.induct == shapeInd && sc.numParams == 0 && vals.size == info.fieldNames.size do
+    return ← bad "the shape is not the shape structure's constructor with every field"
+  let mut fields := #[]
+  let mut ty := sc.type
+  for f in info.fieldNames, v in vals do
+    let .forallE _ (.const ``Nat []) rest _ := ty | return ← bad s!"shape field {f} is not a Nat"
+    ty := rest
+    let some n := natLit? v | return ← bad s!"shape field {f} is not a Nat literal"
+    fields := fields.push s!"{f}={n}"
+  return (famStr, ",".intercalate fields.toList)
+
+structure Verdict where
+  axioms : Array Name := #[]
+  reason : String := ""
+  opFamily : String
+  provedShape : String
+
+/-- The verdict on one theorem. `reason` is empty when it is ok. Its op family and proved shape
+  are the ones decoded from the statement; a manifest label that differs is refused. -/
+def judge (env : Environment) (claim : Name) (claimModules : Array Name) (e : Entry) : Verdict :=
+  let refuse (why : String) : Verdict :=
+    { reason := why, opFamily := e.opFamily, provedShape := e.provedShape }
   let n := e.name.toName
   let env := env.setExporting false
   match env.find? n with
-  | none => (#[], "missing from the environment")
-  | some (.thmInfo _) =>
+  | none => refuse "missing from the environment"
+  | some (.thmInfo t) =>
     let declaredIn := (env.getModuleIdxFor? n).bind (env.header.moduleNames[·]?)
     if declaredIn != some e.module.toName then
-      (#[], s!"declared in module {declaredIn.getD .anonymous}, not in the listed module {e.module}")
+      refuse s!"declared in module {declaredIn.getD .anonymous}, not in the listed module {e.module}"
     else
       let axs := axiomsOf env n
-      match axs.toList.filter (fun a => !allowedAxioms.contains a) with
-      | [] => (axs, "")
-      | bad => (axs, s!"depends on axioms outside propext, Classical.choice, Quot.sound: {bad}")
-  | some _ => (#[], "not a theorem")
+      let allowed (a : Name) := allowedAxioms.contains a || isOwnNativeDecideAxiom env n t.type a
+      match axs.toList.filter (!allowed ·) with
+      | bad@(_ :: _) => { refuse s!"depends on axioms outside the allowed set: {bad}" with axioms := axs }
+      | [] =>
+        match decodeClaim env claim claimModules t.type with
+        | .error why => { refuse why with axioms := axs }
+        | .ok (fam, shape) =>
+          if fam != e.opFamily || shape != e.provedShape then
+            { refuse s!"the manifest says {e.opFamily} {e.provedShape}, the statement says {fam} {shape}" with axioms := axs }
+          else
+            { axioms := axs, opFamily := fam, provedShape := shape }
+  | some _ => refuse "not a theorem"
 
 def main (args : List String) : IO UInt32 := do
-  let [manifest, outPath, commitSha, runId, workflowIdentity, llvmleanCommit, llvmSha, airSha] := args
-    | IO.eprintln "usage: ProofGate MANIFEST OUT COMMIT_SHA RUN_ID WORKFLOW_IDENTITY LLVMLEAN_COMMIT LLVM_SHA256 AIR_MANIFEST_SHA256"
+  let [manifest, outPath, claimArg, commitSha, runId, workflowIdentity, llvmleanCommit, llvmSha, airSha] := args
+    | IO.eprintln "usage: ProofGate MANIFEST OUT CLAIM COMMIT_SHA RUN_ID WORKFLOW_IDENTITY LLVMLEAN_COMMIT LLVM_SHA256 AIR_MANIFEST_SHA256"
       return 2
+  let claim := claimArg.toName
+  if claim.isAnonymous then
+    IO.eprintln "proof gate: empty claim"
+    return 2
   for (v, what) in [(commitSha, "commit_sha"), (runId, "run_id"), (workflowIdentity, "workflow_identity")] do
     if v.isEmpty then
       IO.eprintln s!"proof gate: empty {what}"
@@ -109,23 +196,25 @@ def main (args : List String) : IO UInt32 := do
   let modules := entries.foldl (fun acc e => if acc.contains e.module then acc else acc.push e.module) #[]
   initSearchPath (← findSysroot)
   -- Every listed module is imported, or every theorem is refused with the import error.
-  let mut judgeAll : Entry → Array Name × String := fun _ => (#[], "missing from the environment")
+  let mut judgeAll : Entry → Verdict := fun e =>
+    { reason := "missing from the environment", opFamily := e.opFamily, provedShape := e.provedShape }
   if !modules.isEmpty then
     try
       let env ← importModules (modules.map fun m => { module := m.toName }) {}
-      judgeAll := judge env
+      judgeAll := judge env claim (modules.map (·.toName))
     catch err =>
       let msg := err.toString
-      judgeAll := fun _ => (#[], s!"module import failed: {msg}")
+      judgeAll := fun e =>
+        { reason := s!"module import failed: {msg}", opFamily := e.opFamily, provedShape := e.provedShape }
   let mut records := #[]
   let mut refused := 0
   for e in entries do
-    let (axs, reason) := judgeAll e
-    if !reason.isEmpty then refused := refused + 1
+    let v := judgeAll e
+    if !v.reason.isEmpty then refused := refused + 1
     records := records.push <| Json.mkObj [
-      ("name", e.name), ("op_family", e.opFamily), ("proved_shape", e.provedShape),
-      ("axioms", toJson (axs.map toString)),
-      ("verdict", if reason.isEmpty then "ok" else "refused"), ("reason", reason),
+      ("name", e.name), ("op_family", v.opFamily), ("proved_shape", v.provedShape),
+      ("axioms", toJson (v.axioms.map toString)),
+      ("verdict", if v.reason.isEmpty then "ok" else "refused"), ("reason", v.reason),
       ("commit_sha", commitSha), ("run_id", runId), ("workflow_identity", workflowIdentity)]
   let doc := Json.mkObj [
     ("schema", "quickproof/proof-gate/v1"),

@@ -16,25 +16,42 @@ fail() {
     failures=$((failures + 1))
 }
 
-# manifest NAME [THEOREM MODULE]...: writes $work/NAME.json listing those theorems.
+# manifest NAME [THEOREM MODULE]...: writes $work/NAME.json listing those theorems. Each one's
+# op_family and proved_shape are the labels its statement carries (LABELS), or "x" for theorems
+# refused before the label check. THEOREM|FAM|SHAPE gives other labels.
 manifest() {
     local name=$1
     shift
     python3 -I - "$work/$name.json" "$@" <<'PY'
 import json, sys
 path, args = sys.argv[1], sys.argv[2:]
-thms = [{"name": args[i], "op_family": "fixture", "proved_shape": "fixture", "module": args[i + 1]}
-        for i in range(0, len(args), 2)]
+LABELS = {
+    "Fixtures.Plain.plain": ("rms_norm", "H=4,M=1"),
+    "Fixtures.Plain.em": ("gemv", "H=4,M=2"),
+    "Fixtures.DecideKernel.dk1": ("rms_norm", "H=50,M=1"),
+    "Fixtures.DecideKernel.dk2": ("gemv", "H=20,M=1"),
+    "Fixtures.MaxRec.big": ("rms_norm", "H=100,M=1"),
+    "Fixtures.Importer.uses": ("gemv", "H=20,M=1"),
+    "Fixtures.NativeOk.nd": ("rms_norm", "H=256,M=1"),
+    "Fixtures.NativeOk.borrow": ("rms_norm", "H=256,M=1"),
+}
+thms = []
+for i in range(0, len(args), 2):
+    name, *labels = args[i].split("|")
+    fam, shape = labels if labels else LABELS.get(name, ("rms_norm", "H=3,M=1"))
+    thms.append({"name": name, "op_family": fam, "proved_shape": shape, "module": args[i + 1]})
 json.dump({"schema": "quickproof/proof-gate-manifest/v1", "theorems": thms}, open(path, "w"))
 PY
 }
+
+CLAIM=Fixtures.Claim.PairClaim
 
 # gate NAME: runs ProofGate.lean on $work/NAME.json, writes $work/NAME.out.json, sets rc.
 gate() {
     rm -f "$work/$1.out.json"
     rc=0
     (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/$1.json" "$work/$1.out.json" \
-        "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$1.log" 2>&1 || rc=$?
+        "$CLAIM" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$1.log" 2>&1 || rc=$?
 }
 
 # expect NAME RC [THEOREM VERDICT REASON-PART]...: checks the exit code, that the output is a
@@ -75,9 +92,30 @@ manifest sorryax $F.SorryAx.leak $F.SorryAx
 expect sorryax 1 $F.SorryAx.leak refused sorryAx
 manifest added-axiom $F.AddedAxiom.leak $F.AddedAxiom
 expect added-axiom 1 $F.AddedAxiom.leak refused $F.AddedAxiom.myAx
+# Native.leak's native_decide axiom is its own, but its statement (fls = true) is not a claim. With a
+# claim statement it would pass: implemented_by is refused only by the text guard (below).
 manifest native $F.Native.leak $F.Native
-# Lean 4.32 proves native_decide goals with a new axiom per theorem (`..native_decide.ax_..`).
-expect native 1 $F.Native.leak refused native_decide
+expect native 1 $F.Native.leak refused "not in $CLAIM form"
+# native_decide: a theorem's own axiom is allowed; another theorem's is not.
+manifest native-ok $F.NativeOk.nd $F.NativeOk $F.NativeOk.borrow $F.NativeOk
+expect native-ok 1 $F.NativeOk.nd ok - $F.NativeOk.borrow refused "$F.NativeOk.nd._native.native_decide"
+# Hand axioms: a bv_decide name or another type is refused. The right name and type passes: only
+# the text guard (the word axiom, below) and the regeneration exclude it.
+manifest forge $F.Forge.wrongName $F.Forge $F.Forge.wrongType $F.Forge $F.Forge.forged $F.Forge
+expect forge 1 $F.Forge.wrongName refused bv_decide $F.Forge.wrongType refused "outside the allowed set" \
+    $F.Forge.forged ok -
+# The label check: the labels come from the statement, never from the manifest.
+manifest labels "$F.NativeOk.nd|rms_norm|H=8192,M=1" $F.NativeOk "$F.Plain.plain|gemv|H=4,M=1" $F.Plain \
+    $F.Plain.notClaim $F.Plain
+expect labels 1 $F.NativeOk.nd refused "the statement says rms_norm H=256,M=1" \
+    $F.Plain.plain refused "the statement says rms_norm H=4,M=1" $F.Plain.notClaim refused "not in $CLAIM form"
+# The claim must come from the library, not from a theorem module.
+manifest claim-in-module $F.Claim.none $F.Claim $F.NativeOk.nd $F.NativeOk
+expect claim-in-module 1 $F.Claim.none refused missing $F.NativeOk.nd refused "declared in a theorem module"
+# native_decide on a false claim does not build.
+printf 'import Fixtures.Claim\nopen Fixtures.Claim\ntheorem bad : PairClaim .rms_norm ⟨3, 1⟩ := by native_decide\n' >"$work/bad.lean"
+(cd "$work/fixtures" && lake env lean "$work/bad.lean") >/dev/null 2>&1 &&
+    fail "native_decide proves a false claim" || echo "ok: native_decide on a false claim fails to build"
 manifest by-as-sorry $F.ByAsSorry.leak $F.ByAsSorry
 expect by-as-sorry 1 $F.ByAsSorry.leak refused sorryAx
 # The documented limit: skipKernelTC passes the axiom check (the text guard refuses it, below).
@@ -129,7 +167,7 @@ gate short
 # An empty run field is refused before anything is read.
 rc=0
 (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/plain.json" "$work/norun.json" \
-    test-commit "" test-workflow a b c) >/dev/null 2>&1 || rc=$?
+    "$CLAIM" test-commit "" test-workflow a b c) >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 2 && ! -e $work/norun.json ]] && echo "ok: empty run_id" || fail "empty run_id: exit $rc"
 
 # validate.py rejects a record whose run fields are not the top-level ones, and an ok record with
@@ -157,8 +195,11 @@ guard() {
 clean=$work/guard-clean
 mkdir -p "$clean/Fixtures"
 cp "$gate/fixtures/lakefile.toml" "$clean/"
-cp "$gate/fixtures/Fixtures/"{Plain,DecideKernel,Importer,Sorry,MaxRec}.lean "$clean/Fixtures/"
+cp "$gate/fixtures/Fixtures/"{Claim,Plain,DecideKernel,Importer,Sorry,MaxRec}.lean "$clean/Fixtures/"
 manifest guard-plain $F.Plain.plain $F.Plain $F.Importer.uses $F.Importer $F.MaxRec.big $F.MaxRec
+manifest guard-native $F.Plain.plain $F.Plain $F.Importer.uses $F.Importer $F.MaxRec.big $F.MaxRec \
+    $F.NativeOk.nd $F.NativeOk
+manifest guard-native-ib $F.Plain.plain $F.Plain $F.Native.leak $F.Native
 manifest guard-nosrc $F.Nope.x $F.Nope
 guard "$clean" guard-plain && echo "ok: text guard passes a clean tree (maxRecDepth and maxHeartbeats allowed)" ||
     { fail "text guard on a clean tree"; cat "$work/guard.log" >&2; }
@@ -174,6 +215,21 @@ refused() {
 refused SkipKernel ""
 refused ByAsSorry ""
 refused Native ""
+refused Forge ""
+refused AxiomWord "axiom a : True"
+# native_decide passes in a theorem module only; implemented_by stays refused there.
+t=$work/guard-nd
+rm -rf "$t"
+cp -R "$clean" "$t"
+cp "$gate/fixtures/Fixtures/NativeOk.lean" "$t/Fixtures/"
+guard "$t" guard-native && echo "ok: text guard allows native_decide in a theorem module" ||
+    { fail "native_decide in a theorem module"; cat "$work/guard.log" >&2; }
+guard "$t" guard-plain && fail "text guard passes native_decide outside theorem modules" ||
+    echo "ok: text guard refuses native_decide outside theorem modules"
+cp "$gate/fixtures/Fixtures/Native.lean" "$t/Fixtures/"
+rm "$t/Fixtures/NativeOk.lean"
+guard "$t" guard-native-ib && fail "text guard passes implemented_by next to native_decide" ||
+    echo "ok: text guard refuses implemented_by next to native_decide in a theorem module"
 refused PpAll "set_option pp.all true in theorem t : True := trivial"
 refused Unsafe "unsafe def u : Nat := 1"
 refused Extern "@[extern \"c_fn\"] opaque e : Nat → Nat"

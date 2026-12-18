@@ -4,16 +4,24 @@
 
 Fails (exit 1) unless the file is a valid document for that CI run: the schema, the three run
 fields at the top equal to the arguments, and every record well formed, with unique names and
-the same run fields as the top. An `ok` record has an empty reason and only allowed axioms; a
+the same run fields as the top. An `ok` record has an empty reason and only allowed axioms (the
+core set, Lean.ofReduceBool, and the theorem's own native_decide axiom); a
 `refused` record has a reason. Readers apply the same rules; an empty `records` list is valid.
 """
 import json
 import sys
 
-ALLOWED = {"propext", "Classical.choice", "Quot.sound"}
+ALLOWED = {"propext", "Classical.choice", "Quot.sound", "Lean.ofReduceBool"}
 RUN_FIELDS = ("commit_sha", "run_id", "workflow_identity")
 TOP_KEYS = {"schema", "generator", "records", *RUN_FIELDS}
 RECORD_KEYS = {"name", "op_family", "proved_shape", "axioms", "verdict", "reason", *RUN_FIELDS}
+
+
+def allowed_axiom(theorem, axiom):
+    """An allowed axiom, or the theorem's own native_decide axiom (`<theorem>._native.native_decide.ax_*`).
+    ProofGate.lean also checks that axiom's type; a reader can only check its name."""
+    own = f"{theorem}._native.native_decide.ax_"
+    return axiom in ALLOWED or (axiom.startswith(own) and "." not in axiom[len(own):])
 
 
 def problems(doc, run):
@@ -52,8 +60,9 @@ def problems(doc, run):
         if r["verdict"] == "ok":
             if r["reason"]:
                 out.append(f"{where}: ok with a reason")
-            if not set(axioms) <= ALLOWED:
-                out.append(f"{where}: ok with axioms {sorted(set(axioms) - ALLOWED)}")
+            bad = [a for a in axioms if not allowed_axiom(r["name"], a)]
+            if bad:
+                out.append(f"{where}: ok with axioms {sorted(bad)}")
         elif r["verdict"] == "refused":
             if not r["reason"]:
                 out.append(f"{where}: refused without a reason")

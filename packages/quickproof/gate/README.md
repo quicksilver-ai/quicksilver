@@ -62,12 +62,26 @@ a theorem when one of these is true:
 - The theorem is missing from the environment.
 - The name is not a theorem.
 - The theorem is declared in another module than the one the manifest lists.
-- The theorem depends on an axiom outside `propext`, `Classical.choice` and `Quot.sound`.
+- The theorem depends on an axiom that is not allowed (see below).
+- The statement is not in claim form, or its labels differ from the manifest's (see "The label
+  check").
 
 The axiom list comes from a walk over the type and body of every constant the theorem uses. Lean's
 own `collectAxioms` takes the axioms of an imported constant from a table in its .olean file, so
-the gate does not use it. `sorryAx`, `Lean.ofReduceBool` and the axiom that `native_decide` adds
-are all outside the allowed set.
+the gate does not use it.
+
+The allowed axioms are `propext`, `Classical.choice`, `Quot.sound` and `Lean.ofReduceBool`, plus
+the theorem's own `native_decide` axiom. David ruled that Lean's compiled evaluator certifies
+`proved`, so a theorem may be proved with `native_decide`. In Lean 4.32, `native_decide` runs the
+compiled `decide` of the goal and adds one axiom that states the result
+(`Lean/Meta/Native.lean:75-82`). The gate allows that axiom only when both of these are true:
+
+- Its name is `<theorem>._native.native_decide.ax_<n>`, under the theorem's own name. A theorem
+  cannot use another theorem's evaluation, and `bv_decide`'s axioms are not allowed.
+- Its type is exactly `@Eq Bool (@Decidable.decide P _) true`, where `P` is the theorem's own
+  statement.
+
+`sorryAx` and every other axiom are refused.
 
 A manifest that the program cannot read writes no file and fails the job. Examples are a wrong
 schema, a missing field, and a name listed twice.
@@ -76,6 +90,23 @@ schema, a missing field, and a name listed twice.
 would re-run every `decide +kernel` check. So a declaration added with the kernel check off
 (`debug.skipKernelTC`) passes the axiom check. Two things exclude it. The built text comes only
 from the pinned generator, and the text guard refuses the option.
+
+## The label check
+
+The gate reads a theorem's op family and proved shape from its statement, never from the manifest.
+The pin file names the claim, for example `claim Llvmlean.PairClaim`. The claim is a definition in
+the pinned library whose parameters are an inductive type of op families and a structure of
+`Nat` fields (the shape). Every generated theorem must state exactly `<claim> <family> <shape>`.
+The gate reads that type without reducing it:
+
+- `<family>` must be a field-less constructor of the family type. The op family is the
+  constructor's last name component, for example `rms_norm` for `OpFamily.rms_norm`.
+- `<shape>` must be the shape structure's constructor applied to a `Nat` literal for every field.
+  The proved shape is `<field>=<value>` joined by `,` in field order, for example `H=256,M=1`.
+- The claim must not be declared in a theorem module.
+
+A statement in any other form is refused. A manifest whose `op_family` or `proved_shape` differs
+from the decoded labels is refused. `proof-gate.json` writes the decoded labels.
 
 ## The text guard
 
@@ -86,7 +117,8 @@ does not skip comments. It fails the job in these cases:
 | Rule | Where |
 |---|---|
 | `set_option` with any option outside the allow-list below | every Lean file |
-| the words `unsafe`, `implemented_by`, `extern`, `native_decide` | every Lean file |
+| the words `unsafe`, `implemented_by`, `extern`, `axiom` | every Lean file |
+| the word `native_decide` | every Lean file except the manifest's theorem modules |
 | `skipKernelTC` | every file |
 | a `debug.` option | lakefiles |
 | a manifest module with no source file in the package | the manifest |
@@ -95,6 +127,10 @@ The allowed options are `maxRecDepth`, `maxHeartbeats` and `synthInstance.maxHea
 only raise elaboration limits, and generated `decide +kernel` proofs need them. None of them can
 turn a check off. Every other option is refused, `debug.skipKernelTC` and `debug.byAsSorry`
 included. A change to either list is a gate-surface change.
+
+`implemented_by` and `extern` stay refused next to `native_decide`, because they would swap the
+compiled body that `native_decide` runs. The word `axiom` is refused because a hand-declared axiom
+with the right name and type would pass the gate's `native_decide` rule.
 
 The guard reads text, so it can only keep a theorem from `proved`, never grant it. It does not see
 an option that is set in another way, for example by code that runs at build time. The threat it
@@ -142,9 +178,13 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 
 | Fixture | Expected verdict |
 |---|---|
-| `sorry`, `sorryAx`, an axiom added through the API, `native_decide`, `debug.byAsSorry` | refused for the axiom |
+| `sorry`, `sorryAx`, an axiom added through the API, `debug.byAsSorry` | refused for the axiom |
 | a theorem added with `debug.skipKernelTC` | ok: this documents the limit, and the text guard refuses it |
-| `decide +kernel`, `decide +kernel` under `set_option maxRecDepth` and `maxHeartbeats`, a plain theorem, a theorem that uses only the allowed axioms | ok |
+| `decide +kernel`, `decide +kernel` under `set_option maxRecDepth` and `maxHeartbeats`, `rfl`, a theorem that uses only the core axioms, `native_decide` on a claim | ok |
+| a theorem that reuses another theorem's `native_decide` result; a hand axiom with `bv_decide`'s name, or with the right name and another type | refused |
+| a hand axiom with `native_decide`'s name and type | ok: this documents the limit, and the text guard refuses the word `axiom` |
+| a manifest label that differs from the statement (H=8192 against H=256, another family); a statement not in claim form; a claim declared in a theorem module | refused |
+| `native_decide` on a false claim | fails to build |
 | an added axiom or `sorry` reached only through a lemma of an imported module, one or two steps away | refused for that axiom |
 | a name that is missing, a definition, a theorem listed under the wrong module, a module that does not exist | refused |
 | an empty manifest | ok, with an empty `records` list |
@@ -154,8 +194,9 @@ missing field, an empty run field, and `validate.py` on a record from another ru
 `check-generated.sh` on an edited copy, a stale copy and a linked copy. The text guard must pass
 a clean copy of the fixtures that uses `maxRecDepth` and `maxHeartbeats`. It must refuse copies
 that add `debug.skipKernelTC`, `debug.byAsSorry`, `pp.all`, `native_decide` with
-`implemented_by`, `unsafe`, `extern`, `skipKernelTC` in a comment, or a lakefile `debug.` option.
-It must also refuse a theorem module with no source.
+`implemented_by`, `unsafe`, `extern`, `axiom`, `skipKernelTC` in a comment, or a lakefile `debug.`
+option. It must refuse `native_decide` outside a theorem module and pass it inside one. It must also
+refuse a theorem module with no source.
 
 To run the tests locally, put Lean 4.32.2 on `PATH` and run `bash test-proofgate.sh`. To run the
 gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID` and
@@ -180,4 +221,8 @@ gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID`
   is the check that catches it.
 - The AIR inputs are llvmlean's own `admission/air` files at the pinned commit, not the metallib
   this repository builds. The link from a theorem to the built artifact is the readers' job.
-- The Lean release itself is trusted.
+- The Lean release itself is trusted, and so are its compiler and runtime: a `native_decide` proof
+  is as sound as the compiled code that evaluated it (David's ruling).
+- The gate checks the name and type of a `native_decide` axiom, not that an evaluation produced
+  it. A hand-declared axiom with that name and type passes the gate. Only the text guard (the word
+  `axiom`) and the regeneration exclude it.
