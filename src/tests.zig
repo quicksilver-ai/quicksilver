@@ -2946,3 +2946,48 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         qs.backend.metal.vtable.kernelCompile(fake_dev, .metallib, "MTLB_UNKNOWN", "k_mtl", .precise),
     );
 }
+
+test "D09 (#302): Metal NAX eligibility matches MLX rule (macOS 26.2+ and arch gen >= 17)" {
+    if (@import("builtin").os.tag != .macos) return;
+    const metal_c = struct {
+        extern "c" fn qs_metal_nax_eligible(is_macos_26_2_plus: u8, arch_name: ?[*:0]const u8) u8;
+    };
+
+    // Apple9 (M3/M4: g15/g16) MUST NOT enable NAX even on macOS 26.2+ (fixes #296 D09).
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g15g"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g15s"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g15d"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g16g"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g16s"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g16d"));
+
+    // Apple7 (M1) and Apple8 (M2) MUST NOT enable NAX.
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g13g"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g14g"));
+
+    // Apple10 (M5: g17) requires macOS 26.2+ (macOS 26.0/26.1 MUST NOT enable NAX).
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(0, "applegpu_g17g"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(0, "applegpu_g17s"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(0, "applegpu_g17d"));
+
+    // Apple10+ (M5 base/Pro/Max/Ultra and future gen 18) on macOS 26.2+ enable NAX.
+    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g17g"));
+    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g17s"));
+    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g17d"));
+    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g18g"));
+
+    // Phone suffix 'p' requires gen >= 18 (matches MLX device.cpp).
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g17p"));
+    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g18p"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(0, "applegpu_g18p"));
+
+    // Missing or malformed architecture names fail closed.
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, null));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, ""));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "ab"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_unknown"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "paravirtual"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "999"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g2?s"));
+    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g17"));
+}

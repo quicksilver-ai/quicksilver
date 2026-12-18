@@ -71,6 +71,28 @@ QS_HIDDEN void qs_device_release(void* dev) {
     }
 }
 
+QS_HIDDEN uint8_t qs_metal_nax_eligible(uint8_t is_macos_26_2_plus, const char* arch_name) {
+    if (!is_macos_26_2_plus || arch_name == NULL) {
+        return 0;
+    }
+    size_t len = strlen(arch_name);
+    if (len < 3) {
+        return 0;
+    }
+    unsigned char tens_c = (unsigned char)arch_name[len - 3];
+    unsigned char ones_c = (unsigned char)arch_name[len - 2];
+    unsigned char suffix = (unsigned char)arch_name[len - 1];
+    if (tens_c < '0' || tens_c > '9' || ones_c < '0' || ones_c > '9') {
+        return 0;
+    }
+    if (!((suffix >= 'a' && suffix <= 'z') || (suffix >= 'A' && suffix <= 'Z'))) {
+        return 0;
+    }
+    int gen = (int)(tens_c - '0') * 10 + (int)(ones_c - '0');
+    int min_gen = (suffix == 'p') ? 18 : 17;
+    return (gen >= min_gen) ? 1u : 0u;
+}
+
 QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info) {
     if (dev == NULL || out_info == NULL) {
         set_err("qs_device_info: null argument");
@@ -87,14 +109,19 @@ QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info) {
         out_info->max_threads_per_threadgroup = (uint32_t)d.maxThreadsPerThreadgroup.width;
         out_info->language_version = (uint32_t)detect_metal_version();
         out_info->has_unified_memory = d.hasUnifiedMemory ? 1 : 0;
-        // Metal 4.0 (macOS 26+) + Apple GPU family 9/10+ supports MPP / NAX tensor ops.
-        uint8_t nax = 0;
-        if (out_info->language_version >= (4u << 16)) {
-            if ([d supportsFamily:MTLGPUFamilyApple9]) {
-                nax = 1;
+        // Match MLX is_nax_available() (mlx/backend/metal/device.cpp): macOS 26.2+ and
+        // observed MTLDevice.architecture.name generation >= 17 (>= 18 for phone suffix 'p').
+        uint8_t is_macos_26_2_plus = 0;
+        if (@available(macOS 26.2, *)) {
+            is_macos_26_2_plus = 1;
+        }
+        const char* arch_name = NULL;
+        if (@available(macOS 14, *)) {
+            if (d.architecture != nil && d.architecture.name != nil) {
+                arch_name = d.architecture.name.UTF8String;
             }
         }
-        out_info->supports_nax = nax;
+        out_info->supports_nax = qs_metal_nax_eligible(is_macos_26_2_plus, arch_name);
         return 0;
     }
 }
