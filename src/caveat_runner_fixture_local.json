@@ -17,6 +17,11 @@
       "test_id": "caveat:leak",
       "status": "failed",
       "reason": "leaked memory"
+    },
+    {
+      "test_id": "caveat:logs",
+      "status": "failed",
+      "reason": "logged errors"
     }
   ]
 }

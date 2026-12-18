@@ -15,3 +15,7 @@ test "gpu: caveat:skip \u{2014} is skipped" {
 test "gpu: caveat:leak \u{2014} leaks" {
     _ = try std.testing.allocator.alloc(u8, 1);
 }
+
+test "gpu: caveat:logs \u{2014} logs an error and returns" {
+    std.log.err("a logged error", .{});
+}

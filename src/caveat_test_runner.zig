@@ -55,6 +55,20 @@ pub fn render(gpa: std.mem.Allocator, device: Device, results: []const Result) !
     });
 }
 
+/// The run's `same_ci_run` provenance: GITHUB_RUN_ID, GITHUB_SHA and GITHUB_WORKFLOW_REF all set
+/// and non-empty, or none of them set (outside CI: no provenance). Anything between stops the run
+/// before a test runs, so no file is written.
+fn readProvenance(env: std.process.Environ) !?Provenance {
+    const run_id = env.getPosix("GITHUB_RUN_ID");
+    const sha = env.getPosix("GITHUB_SHA");
+    const workflow = env.getPosix("GITHUB_WORKFLOW_REF");
+    if (run_id == null and sha == null and workflow == null) return null;
+    for ([_]?[:0]const u8{ run_id, sha, workflow }) |v| {
+        if (v == null or v.?.len == 0) return error.GithubProvenanceIncomplete;
+    }
+    return .{ .run_id = run_id.?, .commit_sha = sha.?, .workflow_identity = workflow.? };
+}
+
 fn readDevice(gpa: std.mem.Allocator) Device {
     if (builtin.os.tag != .macos) return .{};
     return .{
@@ -94,12 +108,7 @@ fn run(init: std.process.Init.Minimal) !void {
     const gpa = std.heap.page_allocator;
     const args = try init.args.toSlice(gpa);
     if (args.len != 2) std.process.fatal("usage: {s} OUT", .{args[0]});
-    const env = init.environ;
-    const provenance: ?Provenance = if (env.getPosix("GITHUB_RUN_ID")) |run_id| .{
-        .run_id = run_id,
-        .commit_sha = env.getPosix("GITHUB_SHA") orelse return error.GithubShaMissing,
-        .workflow_identity = env.getPosix("GITHUB_WORKFLOW_REF") orelse return error.GithubWorkflowRefMissing,
-    } else null;
+    const provenance = try readProvenance(init.environ);
 
     var results: std.ArrayList(Result) = .empty;
     var failed = false;

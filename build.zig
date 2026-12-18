@@ -982,7 +982,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_caveat = b.addRunArtifact(caveat_tests);
     run_caveat.has_side_effects = true;
-    run_caveat.addArg(b.option([]const u8, "caveat-out", "Absolute path of the results file of `zig build caveat-tests`") orelse "caveat-tests.json");
+    run_caveat.addArg(b.option([]const u8, "caveat-out", "Results file of `zig build caveat-tests` (default caveat-tests.json, relative to the run's working directory)") orelse "caveat-tests.json");
     const caveat_step = b.step("caveat-tests", "Run the GPU caveat probes and write their results to -Dcaveat-out");
     caveat_step.dependOn(&run_caveat.step);
 
@@ -1023,6 +1023,18 @@ pub fn build(b: *std.Build) void {
         const results = run_fixture.addOutputFileArg("caveat-tests.json");
         const expected = if (case[1]) @embedFile("src/caveat_runner_fixture_ci.json") else @embedFile("src/caveat_runner_fixture_local.json");
         test_step.dependOn(&b.addCheckFile(results, .{ .expected_matches = &.{expected} }).step);
+    }
+    // Provenance is all three GITHUB_* variables, non-empty, or none: a run with only some of them,
+    // or one of them empty, stops before any probe runs.
+    for ([_][3]?[]const u8{ .{ "fixture-run", null, null }, .{ "fixture-run", "", "fixture/ci.yml@refs/heads/main" } }) |vars| {
+        const run_fixture = b.addRunArtifact(caveat_fixture);
+        for ([_][]const u8{ "GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_WORKFLOW_REF" }, vars) |key, value| {
+            if (value) |v| run_fixture.setEnvironmentVariable(key, v) else run_fixture.removeEnvironmentVariable(key);
+        }
+        run_fixture.addArg("caveat-tests-incomplete.json");
+        run_fixture.expectStdErrMatch("caveat test runner: GithubProvenanceIncomplete");
+        run_fixture.expectExitCode(1);
+        test_step.dependOn(&run_fixture.step);
     }
 
     const cuda_driver_test_mod = b.createModule(.{
