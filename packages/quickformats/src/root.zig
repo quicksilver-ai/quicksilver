@@ -11,6 +11,9 @@
 //! - `containers/manifest`: per-tensor override manifests and `ple_ngram_table.json`
 //! - `codecs`: Canonical scalar BF16/FP8/FP6/FP4 helpers, all 27 CPU reference block/row codecs, and scalar grids
 //! - `decode_cpu`: Borrowed weight row decoder to BF16 and symmetric grouped INT8
+//! - `descriptor`: Single-owner `WeightDescriptor`, `ExpertCollectionDescriptor`, `Encoding`, `StorageRefs`, `Diagnostic`
+//! - `detect`: Per-tensor mixed-format detection for GGUF and single/sharded Safetensors
+//! - `collections`: Explicit-spec MoE expert-collection grouping and intra-collection uniformity validation
 
 pub const registry = @import("registry.zig");
 pub const hadamard = @import("transforms/hadamard.zig");
@@ -20,6 +23,9 @@ pub const config_json = @import("containers/config_json.zig");
 pub const manifest = @import("containers/manifest.zig");
 pub const codecs = @import("codecs/root.zig");
 pub const decode_cpu = @import("decode_cpu.zig");
+pub const descriptor = @import("descriptor.zig");
+pub const detect = @import("detect.zig");
+pub const collections = @import("collections.zig");
 pub const grid = codecs.grid;
 
 pub const containers = struct {
@@ -145,3 +151,27 @@ pub const quantizeRow = codecs.row_codec.quantizeRow;
 pub const dequantizeRow = codecs.row_codec.dequantizeRow;
 pub const repackRowWithScratch = codecs.row_codec.repackRowWithScratch;
 pub const WeightPlan = decode_cpu.WeightPlan;
+
+pub const Diagnostic = descriptor.Diagnostic;
+pub const FormatSpec = descriptor.FormatSpec;
+pub const StorageDType = descriptor.StorageDType;
+pub const ScaleLayout = descriptor.ScaleLayout;
+pub const AuxRole = descriptor.AuxRole;
+pub const TensorSliceRef = descriptor.TensorSliceRef;
+pub const StorageRefs = descriptor.StorageRefs;
+pub const Encoding = descriptor.Encoding;
+pub const WeightDescriptor = descriptor.WeightDescriptor;
+pub const ExpertCollectionStorage = descriptor.ExpertCollectionStorage;
+pub const ExpertCollectionDescriptor = descriptor.ExpertCollectionDescriptor;
+
+pub const DetectResult = detect.DetectResult;
+pub const detectGguf = detect.detectGguf;
+pub const detectSafetensors = detect.detectSafetensors;
+pub const detectSafetensorsSingle = detect.detectSafetensorsSingle;
+
+pub const PerExpertMember = collections.PerExpertMember;
+pub const StackedSpec = collections.StackedSpec;
+pub const PerExpertSpec = collections.PerExpertSpec;
+pub const CollectionSpec = collections.CollectionSpec;
+pub const GroupCollectionsResult = collections.GroupCollectionsResult;
+pub const groupExpertCollections = collections.groupExpertCollections;

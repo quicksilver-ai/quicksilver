@@ -131,6 +131,7 @@ pub const TensorOverride = struct {
     pack_order: ?PackOrder = null,
     rate_x8: u8 = 0,
     precision_sensitive: bool = false,
+    precision_sensitive_set: bool = false,
     version: u32 = 0,
     source_version: u32 = 0,
     scales: ?[]const u8 = null,
@@ -219,6 +220,7 @@ fn parseOverride(a: Allocator, name: []const u8, value: *const std.json.Value) E
         } else if (std.mem.eql(u8, key, "precision_sensitive")) {
             if (v.* != .bool) return Error.InvalidManifest;
             entry.precision_sensitive = v.bool;
+            entry.precision_sensitive_set = true;
         } else if (std.mem.eql(u8, key, "version")) {
             entry.version = try parseU32Field(v, Error.InvalidVersion);
         } else if (std.mem.eql(u8, key, "source_version")) {

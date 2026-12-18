@@ -559,3 +559,811 @@ test "fsopen (#369, Q01): GgufFile.open refuses FIFO without blocking and refuse
     t.join();
     try std.testing.expect(!wctx.rescued.load(.acquire));
 }
+
+// ── #181: WeightDescriptor, mixed-format detection, and expert collections ──
+
+fn hasDiag(
+    diags: []const qf.Diagnostic,
+    tensor_name: []const u8,
+    field: []const u8,
+) bool {
+    for (diags) |d| {
+        if (std.mem.eql(u8, d.tensor_name, tensor_name) and std.mem.eql(u8, d.field, field)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn makeTestWeight(
+    name: []const u8,
+    shape: []const u64,
+    enc: qf.Encoding,
+    byte_len: u64,
+) qf.WeightDescriptor {
+    var logical: [qf.descriptor.MAX_DIMS]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (shape, 0..) |d, i| logical[i] = d;
+    return .{
+        .name = name,
+        .logical_shape = logical,
+        .logical_ndim = @intCast(shape.len),
+        .encoding = enc,
+        .storage = .{
+            .data = .{
+                .name = name,
+                .shard_idx = 0,
+                .byte_offset = 0,
+                .byte_len = byte_len,
+                .storage_dtype = .{ .safetensors = .bfloat16 },
+                .storage_shape = logical,
+                .ndim = @intCast(shape.len),
+            },
+        },
+        .total_bytes = byte_len,
+    };
+}
+
+test "quickformats.detect: raw U8, I8, and U32 tensors without metadata are refused" {
+    const a = std.testing.allocator;
+    const json =
+        \\{
+        \\  "raw_u8":  {"dtype": "U8",  "shape": [4, 16], "data_offsets": [0, 64]},
+        \\  "raw_i8":  {"dtype": "I8",  "shape": [4, 16], "data_offsets": [64, 128]},
+        \\  "raw_u32": {"dtype": "U32", "shape": [4, 4],  "data_offsets": [128, 192]},
+        \\  "norm_bf": {"dtype": "BF16","shape": [16],    "data_offsets": [192, 224]}
+        \\}
+    ;
+    var hdr = try qf.parseHeaderJson(a, json, 224);
+    defer hdr.deinit();
+
+    var res = try qf.detectSafetensorsSingle(a, &hdr, null, null);
+    defer res.deinit();
+
+    try std.testing.expect(!res.isOk());
+    try std.testing.expect(hasDiag(res.diagnostics, "raw_u8", "encoding"));
+    try std.testing.expect(hasDiag(res.diagnostics, "raw_i8", "encoding"));
+    try std.testing.expect(hasDiag(res.diagnostics, "raw_u32", "encoding"));
+
+    const norm = res.findWeight("norm_bf") orelse return error.MissingWeight;
+    try std.testing.expect(norm.encoding.format.eql(.{ .dense = .bfloat16 }));
+    try std.testing.expect(norm.encoding.precision_sensitive);
+    try std.testing.expect(norm.encoding.canDecodeCpu());
+}
+
+test "quickformats.detect: unknown quant_method, conflicting configs, and unsupported families refused" {
+    const a = std.testing.allocator;
+    const st_json =
+        \\{"w.weight": {"dtype": "BF16", "shape": [4, 8], "data_offsets": [0, 64]}}
+    ;
+    var hdr = try qf.parseHeaderJson(a, st_json, 64);
+    defer hdr.deinit();
+
+    // Unknown quant_method ("hqq") refused at checkpoint level.
+    {
+        var cfg = try qf.config_json.Config.parse(a, "{\"quantization_config\": {\"quant_method\": \"hqq\"}}");
+        defer cfg.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "", "quant_method"));
+    }
+
+    // Conflicting config blocks (MLX + HINT) refused.
+    {
+        var cfg = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization\": {\"bits\": 4, \"group_size\": 64}, \"hint8_quant\": {\"format\": \"hint8\"}}",
+        );
+        defer cfg.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "", "config"));
+    }
+
+    // GPTQ, AWQ, bitsandbytes, and HINT are refused by name.
+    const refused_configs = [_]struct { json: []const u8, field: []const u8 }{
+        .{ .json = "{\"quantization_config\": {\"quant_method\": \"gptq\", \"bits\": 4, \"group_size\": 128}}", .field = "quant_method" },
+        .{ .json = "{\"quantization_config\": {\"quant_method\": \"awq\", \"bits\": 4, \"group_size\": 128}}", .field = "quant_method" },
+        .{ .json = "{\"quantization_config\": {\"quant_method\": \"bitsandbytes\", \"load_in_4bit\": true}}", .field = "quant_method" },
+        .{ .json = "{\"hint8_quant\": {\"format\": \"hint8\"}}", .field = "hint" },
+    };
+    for (refused_configs) |rc| {
+        var cfg = try qf.config_json.Config.parse(a, rc.json);
+        defer cfg.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "", rc.field));
+    }
+}
+
+test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 byte checks, and conflicts" {
+    const a = std.testing.allocator;
+
+    // Exact manifest format parser refuses aliases ("gptq", "fp4", "q4", "f16").
+    try std.testing.expect(qf.FormatSpec.parseExactManifest("gptq") == null);
+    try std.testing.expect(qf.FormatSpec.parseExactManifest("fp4") == null);
+    try std.testing.expect(qf.FormatSpec.parseExactManifest("q4") == null);
+    try std.testing.expect(qf.FormatSpec.parseExactManifest("f16") == null);
+    try std.testing.expect(qf.FormatSpec.parseExactManifest("int8_sym").?.eql(.int8_sym));
+    try std.testing.expect(qf.FormatSpec.parseExactManifest("mxfp4").?.eql(.{ .quant = .mxfp4 }));
+
+    // Manifest "gptq" and "fp4" refused through detectSafetensors.
+    {
+        const st_json =
+            \\{
+            \\  "a.weight": {"dtype": "U8", "shape": [4, 67], "data_offsets": [0, 268]},
+            \\  "b.weight": {"dtype": "U8", "shape": [4, 17], "data_offsets": [268, 336]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st_json, 336);
+        defer hdr.deinit();
+        var ov = try qf.manifest.parseOverrides(
+            a,
+            \\{
+            \\  "a.weight": {"format": "gptq", "storage": "interleaved_blocks"},
+            \\  "b.weight": {"format": "fp4", "storage": "interleaved_blocks"}
+            \\}
+        );
+        defer ov.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, null, &ov);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "a.weight", "format"));
+        try std.testing.expect(hasDiag(res.diagnostics, "b.weight", "format"));
+    }
+
+    // Manifest int8_sym on F16 tensor refused (field = "dtype").
+    {
+        const st_json =
+            \\{
+            \\  "w.weight": {"dtype": "F16", "shape": [4, 64], "data_offsets": [0, 512]},
+            \\  "w.scales": {"dtype": "F32", "shape": [4, 2],  "data_offsets": [512, 544]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st_json, 544);
+        defer hdr.deinit();
+        var ov = try qf.manifest.parseOverrides(
+            a,
+            \\{"w.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32"}}
+        );
+        defer ov.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, null, &ov);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "w.weight", "dtype"));
+    }
+
+    // Manifest int8_sym scale count must use ceil(K/G): K=65, G=32 requires 3 scales/row; 2 (floor) refused.
+    {
+        const st_bad =
+            \\{
+            \\  "w.weight": {"dtype": "I8",  "shape": [4, 65], "data_offsets": [0, 260]},
+            \\  "w.scales": {"dtype": "F32", "shape": [4, 2],  "data_offsets": [260, 292]}
+            \\}
+        ;
+        var hdr_bad = try qf.parseHeaderJson(a, st_bad, 292);
+        defer hdr_bad.deinit();
+        var ov = try qf.manifest.parseOverrides(
+            a,
+            \\{"w.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32"}}
+        );
+        defer ov.deinit();
+        var res_bad = try qf.detectSafetensorsSingle(a, &hdr_bad, null, &ov);
+        defer res_bad.deinit();
+        try std.testing.expect(!res_bad.isOk());
+        try std.testing.expect(hasDiag(res_bad.diagnostics, "w.weight", "scales.shape"));
+
+        const st_ok =
+            \\{
+            \\  "w.weight": {"dtype": "I8",  "shape": [4, 65], "data_offsets": [0, 260]},
+            \\  "w.scales": {"dtype": "F32", "shape": [4, 3],  "data_offsets": [260, 308]}
+            \\}
+        ;
+        var hdr_ok = try qf.parseHeaderJson(a, st_ok, 308);
+        defer hdr_ok.deinit();
+        var res_ok = try qf.detectSafetensorsSingle(a, &hdr_ok, null, &ov);
+        defer res_ok.deinit();
+        try std.testing.expect(res_ok.isOk());
+        const wd = res_ok.findWeight("w.weight") orelse return error.MissingWeight;
+        try std.testing.expect(wd.encoding.format.eql(.int8_sym));
+        try std.testing.expectEqual(@as(u32, 32), wd.encoding.group_size);
+        try std.testing.expect(!wd.encoding.canDecodeCpu());
+    }
+
+    // Manifest scale_dtype "bf16" with F32 companion refused (field = "scale_dtype").
+    {
+        const st_json =
+            \\{
+            \\  "w.weight": {"dtype": "I8",  "shape": [4, 64], "data_offsets": [0, 256]},
+            \\  "w.scales": {"dtype": "F32", "shape": [4, 2],  "data_offsets": [256, 288]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st_json, 288);
+        defer hdr.deinit();
+        var ov = try qf.manifest.parseOverrides(
+            a,
+            \\{"w.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "bf16"}}
+        );
+        defer ov.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, null, &ov);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "w.weight", "scale_dtype"));
+    }
+
+    // Manifest mxfp4 split_tensors: wrong byte width (17 != multiple of 16) refused; exact width passes.
+    {
+        const st_bad =
+            \\{
+            \\  "w.weight": {"dtype": "U8", "shape": [4, 17], "data_offsets": [0, 68]},
+            \\  "w.scales": {"dtype": "U8", "shape": [4, 1],  "data_offsets": [68, 72]}
+            \\}
+        ;
+        var hdr_bad = try qf.parseHeaderJson(a, st_bad, 72);
+        defer hdr_bad.deinit();
+        var ov = try qf.manifest.parseOverrides(
+            a,
+            \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "group_size": 32, "scale_dtype": "e8m0"}}
+        );
+        defer ov.deinit();
+        var res_bad = try qf.detectSafetensorsSingle(a, &hdr_bad, null, &ov);
+        defer res_bad.deinit();
+        try std.testing.expect(!res_bad.isOk());
+        try std.testing.expect(hasDiag(res_bad.diagnostics, "w.weight", "byte_len"));
+
+        const st_ok =
+            \\{
+            \\  "w.weight": {"dtype": "U8", "shape": [4, 32], "data_offsets": [0, 128]},
+            \\  "w.scales": {"dtype": "U8", "shape": [4, 2],  "data_offsets": [128, 136]}
+            \\}
+        ;
+        var hdr_ok = try qf.parseHeaderJson(a, st_ok, 136);
+        defer hdr_ok.deinit();
+        var res_ok = try qf.detectSafetensorsSingle(a, &hdr_ok, null, &ov);
+        defer res_ok.deinit();
+        try std.testing.expect(res_ok.isOk());
+        const wd = res_ok.findWeight("w.weight") orelse return error.MissingWeight;
+        try std.testing.expectEqualSlices(u64, &.{ 4, 64 }, wd.shapeSlice());
+        try std.testing.expect(!wd.encoding.canDecodeCpu());
+    }
+
+    // Missing storage, missing split group_size, and manifest-vs-config conflict are refused.
+    {
+        const st_json =
+            \\{
+            \\  "w.weight": {"dtype": "U8", "shape": [4, 32], "data_offsets": [0, 128]},
+            \\  "w.scales": {"dtype": "U8", "shape": [4, 2],  "data_offsets": [128, 136]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st_json, 136);
+        defer hdr.deinit();
+
+        var ov_no_storage = try qf.manifest.parseOverrides(
+            a,
+            \\{"w.weight": {"format": "mxfp4", "group_size": 32, "scale_dtype": "e8m0"}}
+        );
+        defer ov_no_storage.deinit();
+        var r1 = try qf.detectSafetensorsSingle(a, &hdr, null, &ov_no_storage);
+        defer r1.deinit();
+        try std.testing.expect(hasDiag(r1.diagnostics, "w.weight", "storage"));
+
+        var ov_no_gs = try qf.manifest.parseOverrides(
+            a,
+            \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "scale_dtype": "e8m0"}}
+        );
+        defer ov_no_gs.deinit();
+        var r2 = try qf.detectSafetensorsSingle(a, &hdr, null, &ov_no_gs);
+        defer r2.deinit();
+        try std.testing.expect(hasDiag(r2.diagnostics, "w.weight", "group_size"));
+
+        var ov_ok = try qf.manifest.parseOverrides(
+            a,
+            \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "group_size": 32, "scale_dtype": "e8m0"}}
+        );
+        defer ov_ok.deinit();
+        var cfg = try qf.config_json.Config.parse(a, "{\"quantization\": {\"bits\": 4, \"group_size\": 64}}");
+        defer cfg.deinit();
+        var r3 = try qf.detectSafetensorsSingle(a, &hdr, &cfg, &ov_ok);
+        defer r3.deinit();
+        try std.testing.expect(hasDiag(r3.diagnostics, "w.weight", "manifest"));
+    }
+
+    // Interleaved manifest checks serializedBytes (bad width refused, exact passes) and fails closed on precision_sensitive.
+    {
+        const st_bad =
+            \\{"w.weight": {"dtype": "U8", "shape": [2, 35], "data_offsets": [0, 70]}}
+        ;
+        var hdr_bad = try qf.parseHeaderJson(a, st_bad, 70);
+        defer hdr_bad.deinit();
+        var ov_bad = try qf.manifest.parseOverrides(
+            a,
+            \\{"w.weight": {"format": "mxfp4", "storage": "interleaved_blocks"}}
+        );
+        defer ov_bad.deinit();
+        var r_bad = try qf.detectSafetensorsSingle(a, &hdr_bad, null, &ov_bad);
+        defer r_bad.deinit();
+        try std.testing.expect(!r_bad.isOk());
+        try std.testing.expect(hasDiag(r_bad.diagnostics, "w.weight", "byte_len"));
+
+        const st_ok =
+            \\{"w.weight": {"dtype": "U8", "shape": [2, 34], "data_offsets": [0, 68]}}
+        ;
+        var hdr_ok = try qf.parseHeaderJson(a, st_ok, 68);
+        defer hdr_ok.deinit();
+        var ov = try qf.manifest.parseOverrides(
+            a,
+            \\{"w.weight": {"format": "mxfp4", "storage": "interleaved_blocks", "pack_order": "gemv"}}
+        );
+        defer ov.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr_ok, null, &ov);
+        defer res.deinit();
+        try std.testing.expect(res.isOk());
+        const wd = res.findWeight("w.weight") orelse return error.MissingWeight;
+        try std.testing.expectEqualSlices(u64, &.{ 2, 64 }, wd.shapeSlice());
+        try std.testing.expectEqual(qf.manifest.PackOrder.gemv, wd.encoding.pack_order);
+        try std.testing.expect(wd.encoding.precision_sensitive);
+        try std.testing.expect(wd.encoding.canDecodeCpu());
+    }
+}
+
+test "quickformats.detect: MLX cross-shard companions, biases mismatch, U32 width mismatch, and layer overrides" {
+    const a = std.testing.allocator;
+
+    // Cross-shard companions (weight in shard 0, scales & biases in shard 1) + layer overrides (q8 & false).
+    {
+        const shard0_json =
+            \\{
+            \\  "layers.0.q_proj.weight":   {"dtype": "U32",  "shape": [4, 16], "data_offsets": [0, 256]},
+            \\  "layers.0.k_proj.weight":   {"dtype": "U32",  "shape": [4, 32], "data_offsets": [256, 768]},
+            \\  "layers.0.lm_head.weight":  {"dtype": "BF16", "shape": [4, 128],"data_offsets": [768, 1792]}
+            \\}
+        ;
+        const shard1_json =
+            \\{
+            \\  "layers.0.q_proj.scales": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [0, 16]},
+            \\  "layers.0.q_proj.biases": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [16, 32]},
+            \\  "layers.0.k_proj.scales": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [32, 48]},
+            \\  "layers.0.k_proj.biases": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [48, 64]}
+            \\}
+        ;
+        var h0 = try qf.parseHeaderJson(a, shard0_json, 1792);
+        defer h0.deinit();
+        var h1 = try qf.parseHeaderJson(a, shard1_json, 64);
+        defer h1.deinit();
+
+        const cfg_json =
+            \\{
+            \\  "quantization": {
+            \\    "bits": 4,
+            \\    "group_size": 64,
+            \\    "layers.0.k_proj": {"bits": 8, "group_size": 64},
+            \\    "layers.0.lm_head": false
+            \\  }
+            \\}
+        ;
+        var cfg = try qf.config_json.Config.parse(a, cfg_json);
+        defer cfg.deinit();
+
+        const shards = [_]*const qf.SafetensorsHeader{ &h0, &h1 };
+        var res = try qf.detectSafetensors(a, &shards, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(res.isOk());
+
+        const q_proj = res.findWeight("layers.0.q_proj.weight") orelse return error.MissingWeight;
+        try std.testing.expect(q_proj.encoding.format.eql(.{ .quant = .mlx_q4_g64 }));
+        try std.testing.expectEqualSlices(u64, &.{ 4, 128 }, q_proj.shapeSlice());
+        try std.testing.expectEqual(@as(u32, 0), q_proj.storage.data.shard_idx);
+        try std.testing.expectEqual(@as(u32, 1), q_proj.storage.scales.?.shard_idx);
+        try std.testing.expectEqual(@as(u32, 1), q_proj.storage.biases_or_zeros.?.shard_idx);
+        // Split MLX decode is refused until per-format split decoders land.
+        try std.testing.expect(!q_proj.encoding.canDecodeCpu());
+        var dummy_buf: [2048]u8 = @splat(0);
+        try std.testing.expectError(error.UnsupportedDecodeLayout, q_proj.toCpuWeightPlan(&.{ &dummy_buf, &dummy_buf }));
+
+        const k_proj = res.findWeight("layers.0.k_proj.weight") orelse return error.MissingWeight;
+        try std.testing.expect(k_proj.encoding.format.eql(.{ .quant = .mlx_q8_g64 }));
+        try std.testing.expectEqualSlices(u64, &.{ 4, 128 }, k_proj.shapeSlice());
+
+        const lm_head = res.findWeight("layers.0.lm_head.weight") orelse return error.MissingWeight;
+        try std.testing.expect(lm_head.encoding.format.eql(.{ .dense = .bfloat16 }));
+        try std.testing.expectEqual(qf.manifest.StorageLayout.raw_dense, lm_head.encoding.storage);
+    }
+
+    // MLX .biases dtype mismatch AND shape mismatch vs .scales both refused.
+    {
+        const st_dt =
+            \\{
+            \\  "p.weight": {"dtype": "U32",  "shape": [4, 16], "data_offsets": [0, 256]},
+            \\  "p.scales": {"dtype": "BF16", "shape": [4, 2],  "data_offsets": [256, 272]},
+            \\  "p.biases": {"dtype": "F16",  "shape": [4, 2],  "data_offsets": [272, 288]}
+            \\}
+        ;
+        var hdr_dt = try qf.parseHeaderJson(a, st_dt, 288);
+        defer hdr_dt.deinit();
+        var cfg = try qf.config_json.Config.parse(a, "{\"quantization\": {\"bits\": 4, \"group_size\": 64}}");
+        defer cfg.deinit();
+        var r_dt = try qf.detectSafetensorsSingle(a, &hdr_dt, &cfg, null);
+        defer r_dt.deinit();
+        try std.testing.expect(!r_dt.isOk());
+        try std.testing.expect(hasDiag(r_dt.diagnostics, "p.weight", "biases"));
+
+        const st_sh =
+            \\{
+            \\  "p.weight": {"dtype": "U32",  "shape": [4, 16], "data_offsets": [0, 256]},
+            \\  "p.scales": {"dtype": "BF16", "shape": [4, 2],  "data_offsets": [256, 272]},
+            \\  "p.biases": {"dtype": "BF16", "shape": [4, 1],  "data_offsets": [272, 280]}
+            \\}
+        ;
+        var hdr_sh = try qf.parseHeaderJson(a, st_sh, 280);
+        defer hdr_sh.deinit();
+        var r_sh = try qf.detectSafetensorsSingle(a, &hdr_sh, &cfg, null);
+        defer r_sh.deinit();
+        try std.testing.expect(!r_sh.isOk());
+        try std.testing.expect(hasDiag(r_sh.diagnostics, "p.weight", "biases"));
+    }
+
+    // MLX packed U32 width mismatch refused (expected 16 u32s for 128 4-bit elements, given 15).
+    {
+        const st_json =
+            \\{
+            \\  "p.weight": {"dtype": "U32",  "shape": [4, 15], "data_offsets": [0, 240]},
+            \\  "p.scales": {"dtype": "BF16", "shape": [4, 2],  "data_offsets": [240, 256]},
+            \\  "p.biases": {"dtype": "BF16", "shape": [4, 2],  "data_offsets": [256, 272]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st_json, 272);
+        defer hdr.deinit();
+        var cfg = try qf.config_json.Config.parse(a, "{\"quantization\": {\"bits\": 4, \"group_size\": 64}}");
+        defer cfg.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "p.weight", "shape"));
+    }
+}
+
+test "quickformats.detect: FP8 block grids, missing block_size shape checks, ambiguous scales, orphans, and shard duplicates" {
+    const a = std.testing.allocator;
+
+    // FP8 [64, 128] with 32x32 blocks: [2, 4] accepted, [4, 2] refused.
+    {
+        var cfg = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32]}}",
+        );
+        defer cfg.deinit();
+
+        const ok_json =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "F32",     "shape": [2, 4],    "data_offsets": [8192, 8224]}
+            \\}
+        ;
+        var h_ok = try qf.parseHeaderJson(a, ok_json, 8224);
+        defer h_ok.deinit();
+        var r_ok = try qf.detectSafetensorsSingle(a, &h_ok, &cfg, null);
+        defer r_ok.deinit();
+        try std.testing.expect(r_ok.isOk());
+        const wd = r_ok.findWeight("proj.weight") orelse return error.MissingWeight;
+        try std.testing.expectEqual(qf.ScaleLayout.block_2d, wd.encoding.scale_layout);
+        try std.testing.expectEqual(@as(u32, 32), wd.encoding.block_m);
+        try std.testing.expectEqual(@as(u32, 32), wd.encoding.group_size);
+        try std.testing.expect(!wd.encoding.canDecodeCpu());
+
+        const swapped_json =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "F32",     "shape": [4, 2],    "data_offsets": [8192, 8224]}
+            \\}
+        ;
+        var h_bad = try qf.parseHeaderJson(a, swapped_json, 8224);
+        defer h_bad.deinit();
+        var r_bad = try qf.detectSafetensorsSingle(a, &h_bad, &cfg, null);
+        defer r_bad.deinit();
+        try std.testing.expect(!r_bad.isOk());
+        try std.testing.expect(hasDiag(r_bad.diagnostics, "proj.weight", "scales.shape"));
+    }
+
+    // FP8 with no weight_block_size: scalar [1] and per-row [64] accepted; shape [3] on N=64 refused.
+    {
+        var cfg = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\"}}",
+        );
+        defer cfg.deinit();
+        const scalar_json =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "F32",     "shape": [1],       "data_offsets": [8192, 8196]}
+            \\}
+        ;
+        var h_sc = try qf.parseHeaderJson(a, scalar_json, 8196);
+        defer h_sc.deinit();
+        var r_sc = try qf.detectSafetensorsSingle(a, &h_sc, &cfg, null);
+        defer r_sc.deinit();
+        try std.testing.expect(r_sc.isOk());
+        try std.testing.expectEqual(qf.ScaleLayout.per_tensor, r_sc.findWeight("proj.weight").?.encoding.scale_layout);
+
+        const row_json =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "F32",     "shape": [64],      "data_offsets": [8192, 8448]}
+            \\}
+        ;
+        var h_rw = try qf.parseHeaderJson(a, row_json, 8448);
+        defer h_rw.deinit();
+        var r_rw = try qf.detectSafetensorsSingle(a, &h_rw, &cfg, null);
+        defer r_rw.deinit();
+        try std.testing.expect(r_rw.isOk());
+        try std.testing.expectEqual(qf.ScaleLayout.per_row, r_rw.findWeight("proj.weight").?.encoding.scale_layout);
+
+        const bad_json =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "F32",     "shape": [3],       "data_offsets": [8192, 8204]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, bad_json, 8204);
+        defer hdr.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "proj.weight", "scales.shape"));
+    }
+
+    // Both .weight_scale_inv and .weight_scale present -> refused.
+    {
+        var cfg = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32]}}",
+        );
+        defer cfg.deinit();
+        const ambig_json =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "F32",     "shape": [2, 4],    "data_offsets": [8192, 8224]},
+            \\  "proj.weight_scale":     {"dtype": "F32",     "shape": [2, 4],    "data_offsets": [8224, 8256]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, ambig_json, 8256);
+        defer hdr.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "proj.weight", "scales"));
+    }
+
+    // Orphan .g_idx and orphan .scales (even when parent dense tensor exists) emit diagnostics.
+    {
+        const orphan_json =
+            \\{
+            \\  "proj.weight": {"dtype": "BF16", "shape": [4, 8], "data_offsets": [0, 64]},
+            \\  "proj.g_idx":  {"dtype": "I32",  "shape": [8],    "data_offsets": [64, 96]},
+            \\  "ghost.scales":{"dtype": "F32",  "shape": [4],    "data_offsets": [96, 112]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, orphan_json, 112);
+        defer hdr.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, null, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "proj.g_idx", "companion"));
+        try std.testing.expect(hasDiag(res.diagnostics, "ghost.scales", "companion"));
+    }
+
+    // Duplicate tensor across shards produces a diagnostic naming the duplicate tensor.
+    {
+        const s0_json =
+            \\{"dup.weight": {"dtype": "BF16", "shape": [4, 8], "data_offsets": [0, 64]}}
+        ;
+        const s1_json =
+            \\{"dup.weight": {"dtype": "BF16", "shape": [4, 8], "data_offsets": [0, 64]}}
+        ;
+        var h0 = try qf.parseHeaderJson(a, s0_json, 64);
+        defer h0.deinit();
+        var h1 = try qf.parseHeaderJson(a, s1_json, 64);
+        defer h1.deinit();
+        const shards = [_]*const qf.SafetensorsHeader{ &h0, &h1 };
+        var res = try qf.detectSafetensors(a, &shards, null, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "dup.weight", "shard"));
+    }
+
+    // Compressed-tensors multi-group without target resolution refused; single-group INT8 scale count checked.
+    {
+        const ct_multi_json =
+            \\{
+            \\  "quantization_config": {
+            \\    "quant_method": "compressed-tensors",
+            \\    "config_groups": {
+            \\      "g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "channel"}},
+            \\      "g1": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "group", "group_size": 32}}
+            \\    }
+            \\  }
+            \\}
+        ;
+        var cfg_multi = try qf.config_json.Config.parse(a, ct_multi_json);
+        defer cfg_multi.deinit();
+        const st_json =
+            \\{
+            \\  "w.weight":       {"dtype": "I8",  "shape": [4, 64], "data_offsets": [0, 256]},
+            \\  "w.weight_scale": {"dtype": "F32", "shape": [4],     "data_offsets": [256, 272]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st_json, 272);
+        defer hdr.deinit();
+        var r_multi = try qf.detectSafetensorsSingle(a, &hdr, &cfg_multi, null);
+        defer r_multi.deinit();
+        try std.testing.expect(!r_multi.isOk());
+        try std.testing.expect(hasDiag(r_multi.diagnostics, "w.weight", "config_groups"));
+
+        const ct_one_json =
+            \\{
+            \\  "quantization_config": {
+            \\    "quant_method": "compressed-tensors",
+            \\    "config_groups": {
+            \\      "g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "channel"}}
+            \\    }
+            \\  }
+            \\}
+        ;
+        var cfg_one = try qf.config_json.Config.parse(a, ct_one_json);
+        defer cfg_one.deinit();
+        var r_ok = try qf.detectSafetensorsSingle(a, &hdr, &cfg_one, null);
+        defer r_ok.deinit();
+        try std.testing.expect(r_ok.isOk());
+        try std.testing.expect(r_ok.findWeight("w.weight").?.encoding.format.eql(.int8_sym));
+
+        const st_bad_scale =
+            \\{
+            \\  "w.weight":       {"dtype": "I8",  "shape": [4, 64], "data_offsets": [0, 256]},
+            \\  "w.weight_scale": {"dtype": "F32", "shape": [3],     "data_offsets": [256, 268]}
+            \\}
+        ;
+        var hdr_bad_sc = try qf.parseHeaderJson(a, st_bad_scale, 268);
+        defer hdr_bad_sc.deinit();
+        var r_bad_sc = try qf.detectSafetensorsSingle(a, &hdr_bad_sc, &cfg_one, null);
+        defer r_bad_sc.deinit();
+        try std.testing.expect(!r_bad_sc.isOk());
+        try std.testing.expect(hasDiag(r_bad_sc.diagnostics, "w.weight", "scales.shape"));
+    }
+}
+
+test "quickformats.detect: GGUF reverses dims, preserves GgmlType, and refuses unsupported Q4_1" {
+    const a = std.testing.allocator;
+    var gw = qf.GgufWriter.init(a);
+    defer gw.deinit();
+
+    // dims = {256, 4} in GGUF -> logical [4, 256] (8 Q4_0 blocks/row * 4 rows = 32 blocks * 18B = 576B).
+    var q4_0_data: [32 * 18]u8 = @splat(0);
+    // Q4_1: 32 elems/block, 20B/block -> 1 block = 20B.
+    var q4_1_data: [20]u8 = @splat(0);
+    try gw.addTensor(.{ .name = "blk.0.ffn_down.weight", .dims = &.{ 256, 4 }, .ggml_type = .q4_0, .data = &q4_0_data });
+    try gw.addTensor(.{ .name = "blk.0.legacy.weight", .dims = &.{ 32, 1 }, .ggml_type = .q4_1, .data = &q4_1_data });
+
+    const raw = try gw.toBytes(a);
+    defer a.free(raw);
+    var gf = try qf.GgufFile.parseBuffer(a, raw);
+    defer gf.deinit();
+
+    var res = try qf.detectGguf(a, &gf);
+    defer res.deinit();
+
+    try std.testing.expect(!res.isOk());
+    try std.testing.expect(hasDiag(res.diagnostics, "blk.0.legacy.weight", "ggml_type"));
+
+    const wd = res.findWeight("blk.0.ffn_down.weight") orelse return error.MissingWeight;
+    try std.testing.expectEqualSlices(u64, &.{ 4, 256 }, wd.shapeSlice());
+    try std.testing.expect(wd.encoding.format.eql(.{ .quant = .gguf_q4_0 }));
+    try std.testing.expect(wd.storage.data.storage_dtype.eql(.{ .ggml = .q4_0 }));
+    try std.testing.expect(wd.encoding.canDecodeCpu());
+    const plan = try wd.toCpuWeightPlan(&.{raw});
+    try std.testing.expectEqual(@as(usize, 4), plan.rows);
+    try std.testing.expectEqual(@as(usize, 256), plan.width);
+}
+
+test "quickformats.collections: uniformity checks every Encoding field, duplicates/gaps name tensor, shared/3D rules" {
+    const a = std.testing.allocator;
+    const base_enc: qf.Encoding = .{
+        .format = .{ .quant = .mxfp4 },
+        .storage = .split_tensors,
+        .orientation = .row_major_nt,
+        .group_size = 32,
+        .block_m = 1,
+        .scale_layout = .per_group,
+        .scale_dtype = .e8m0,
+        .zero_point = .none,
+        .transform = .none,
+        .pack_order = .default,
+        .precision_sensitive = true,
+    };
+
+    // Every single Encoding field mutated on expert 1 must report expert 1's tensor and exact field name.
+    const MutCase = struct { field: []const u8, enc: qf.Encoding };
+    const mut_cases = [_]MutCase{
+        .{ .field = "format", .enc = blk: { var e = base_enc; e.format = .{ .quant = .mxfp8_e4m3 }; break :blk e; } },
+        .{ .field = "storage", .enc = blk: { var e = base_enc; e.storage = .interleaved_blocks; break :blk e; } },
+        .{ .field = "orientation", .enc = blk: { var e = base_enc; e.orientation = .col_major_nn; break :blk e; } },
+        .{ .field = "group_size", .enc = blk: { var e = base_enc; e.group_size = 64; break :blk e; } },
+        .{ .field = "block_m", .enc = blk: { var e = base_enc; e.block_m = 32; break :blk e; } },
+        .{ .field = "scale_layout", .enc = blk: { var e = base_enc; e.scale_layout = .per_row; break :blk e; } },
+        .{ .field = "scale_dtype", .enc = blk: { var e = base_enc; e.scale_dtype = .f32; break :blk e; } },
+        .{ .field = "zero_point", .enc = blk: { var e = base_enc; e.zero_point = .symmetric; break :blk e; } },
+        .{ .field = "transform", .enc = blk: { var e = base_enc; e.transform = .fwht_256; break :blk e; } },
+        .{ .field = "pack_order", .enc = blk: { var e = base_enc; e.pack_order = .gemv; break :blk e; } },
+        .{ .field = "precision_sensitive", .enc = blk: { var e = base_enc; e.precision_sensitive = false; break :blk e; } },
+    };
+    comptime {
+        if (mut_cases.len != @typeInfo(qf.Encoding).@"struct".field_names.len) {
+            @compileError("mut_cases must cover every field of Encoding");
+        }
+    }
+
+    for (mut_cases) |mc| {
+        const weights = [_]qf.WeightDescriptor{
+            makeTestWeight("l0.e0.w", &.{ 8, 64 }, base_enc, 256),
+            makeTestWeight("l0.e1.w", &.{ 8, 64 }, mc.enc, 256),
+        };
+        const members = [_]qf.PerExpertMember{
+            .{ .expert_idx = 0, .tensor_name = "l0.e0.w" },
+            .{ .expert_idx = 1, .tensor_name = "l0.e1.w" },
+        };
+        const specs = [_]qf.CollectionSpec{.{ .per_expert = .{
+            .collection_name = "l0.gate",
+            .num_experts = 2,
+            .members = &members,
+        } }};
+        var res = try qf.groupExpertCollections(a, &weights, &specs);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "l0.e1.w", mc.field));
+    }
+
+    // Duplicate index and gap both name the offending tensor (not expert 0).
+    {
+        const weights = [_]qf.WeightDescriptor{
+            makeTestWeight("l0.e0.w", &.{ 8, 64 }, base_enc, 256),
+            makeTestWeight("l0.e1_dup.w", &.{ 8, 64 }, base_enc, 256),
+            makeTestWeight("l0.e2_after_gap.w", &.{ 8, 64 }, base_enc, 256),
+        };
+        const dup_members = [_]qf.PerExpertMember{
+            .{ .expert_idx = 0, .tensor_name = "l0.e0.w" },
+            .{ .expert_idx = 0, .tensor_name = "l0.e1_dup.w" },
+            .{ .expert_idx = 2, .tensor_name = "l0.e2_after_gap.w" },
+        };
+        const specs = [_]qf.CollectionSpec{.{ .per_expert = .{
+            .collection_name = "l0.gate",
+            .num_experts = 3,
+            .members = &dup_members,
+        } }};
+        var res = try qf.groupExpertCollections(a, &weights, &specs);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expect(hasDiag(res.diagnostics, "l0.e1_dup.w", "expert_idx"));
+        try std.testing.expect(hasDiag(res.diagnostics, "l0.e2_after_gap.w", "expert_idx"));
+    }
+
+    // Shared expert stays standalone; stacked 3D routed succeeds; unclassified 3D tensor is refused.
+    {
+        const weights = [_]qf.WeightDescriptor{
+            makeTestWeight("l0.shared.w", &.{ 8, 64 }, base_enc, 256),
+            makeTestWeight("l0.stacked.w", &.{ 4, 8, 64 }, base_enc, 1024),
+            makeTestWeight("l0.mystery_3d.w", &.{ 4, 8, 64 }, base_enc, 1024),
+        };
+        const specs = [_]qf.CollectionSpec{
+            .{ .standalone = "l0.shared.w" },
+            .{ .stacked = .{ .collection_name = "l0.routed", .tensor_name = "l0.stacked.w", .num_experts = 4 } },
+        };
+        var res = try qf.groupExpertCollections(a, &weights, &specs);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+        try std.testing.expectEqual(@as(usize, 1), res.collections.len);
+        try std.testing.expectEqualStrings("l0.routed", res.collections[0].collection_name);
+        try std.testing.expectEqual(@as(usize, 1), res.standalone_weights.len);
+        try std.testing.expectEqualStrings("l0.shared.w", res.standalone_weights[0].name);
+        try std.testing.expect(hasDiag(res.diagnostics, "l0.mystery_3d.w", "collection"));
+    }
+}
