@@ -1,4 +1,14 @@
-"""Generate direct calls for compatible native signatures, compare separate Metal processes."""
+"""Bit-exact parity of libquicksilver's mlx_* exports against stock MLX.
+
+scripts/abi/parity-cases.tsv is the one case table. Each row is one compared output. This script
+renders the table into cases.inc for parity.c, compiles parity.c once per provider against that
+provider's headers, runs each in its own process and compares every row's bytes.
+
+  parity.py <mlx-c checkout> <oracle stage>  run both providers (scripts/abi/oracle.sh) and compare
+  parity.py --compile <mlx-c checkout>       syntax-check parity.c with the rendered table
+  parity.py --check                          check the table and the test map (no GPU)
+  parity.py --write                          rewrite docs/METAL-TESTS.tsv
+"""
 import os
 from pathlib import Path
 import re
@@ -9,19 +19,88 @@ import tempfile
 here = Path(__file__).resolve().parent
 root = here.parents[1]
 native = set(re.findall(r'"(mlx_\w+)"',(root/'src/mlx_compat/exports.zig').read_text()))
-headers = dict(line.split('\t') for line in (here/'mlx-c.tsv').read_text().splitlines())
-calls = []
-for name in sorted(native):
-    args = headers[name].removeprefix('int (mlx_array *, const mlx_array, ').removesuffix('const mlx_stream)')
-    if not headers[name].startswith('int (mlx_array *, const mlx_array, '):
-        continue
-    if name in {'mlx_matmul','mlx_take'}:
-        continue
-    inputs = {'':'x','const mlx_array, ':'x,b','int, bool, ':'x,1,true','bool, ':'x,true','int, ':'x,1'}.get(args)
-    if name in {'mlx_left_shift','mlx_right_shift','mlx_bitwise_xor','mlx_bitwise_and'}:
-        inputs='i,j'
-    if inputs and name not in {'mlx_expand_dims','mlx_repeat_axis','mlx_topk','mlx_argpartition_axis'}:
-        calls.append(f'RUN("{name}",{name}(&y,{inputs},s));')
+TABLE = here/'parity-cases.tsv'
+COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
+# mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
+DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
+          'float16','float32','float64','bfloat16','complex64']
+ITEM_BYTES = [1, 1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 2, 8]
+# Forms parity.py writes as a direct call: (ramp inputs, arguments after them). Every other form is
+# a function f_<form> in parity.c that takes the row.
+GENERIC = {'unary': (1,''), 'binary': (2,''), 'axis': (1,'1,'), 'flag': (1,'true,'),
+           'axis_keepdims': (1,'1,true,')}
+# Exports no row can call on both providers, each with its reason. Every other export must run.
+UNCALLABLE = {'mlx_detail_compile_clear_cache': 'its only consumer input, the empty handle, is a '
+              'refusal; the refusal row waits for #546'}
+# Input construction and emit() reach these in every row; a row lists everything else it reaches.
+SCAFFOLD = {'mlx_array_new','mlx_array_new_data','mlx_array_free','mlx_array_eval','mlx_contiguous',
+            'mlx_array_dtype','mlx_array_ndim','mlx_array_dim','mlx_array_nbytes'}
+
+
+def scaffold(name):
+    return name in SCAFFOLD or name.startswith('mlx_array_data_')
+
+
+def load_table():
+    lines = [l for l in TABLE.read_text().splitlines() if l and not l.startswith('#')]
+    fail = lambda msg: sys.exit(f'{TABLE.name}: {msg}')
+    if not lines or lines[0].split('\t') != COLUMNS:
+        fail('the header must be: ' + '\t'.join(COLUMNS))
+    forms = set(re.findall(r'^static void f_(\w+)\(const row \*r\)', (here/'parity.c').read_text(), re.M))
+    forms |= set(re.findall(r'^X?B?_FORM\(f_(\w+),', (here/'parity.c').read_text(), re.M))
+    rows = []
+    for line in lines[1:]:
+        row = dict(zip(COLUMNS, line.split('\t')))
+        if len(line.split('\t')) != len(COLUMNS) or not all(row.values()):
+            fail(f'expected {len(COLUMNS)} non-empty columns: {line!r}')
+        rid, form = row['id'], row['form']
+        exports = row['exports'].split('+')
+        seeds = [] if row['seeds'] == '-' else row['seeds'].split(',')
+        dims = [] if row['shape'] == '-' else row['shape'].split('x')
+        if not re.fullmatch(r'[\w.]+', rid) or any(r['id'] == rid for r in rows):
+            fail(f'{rid}: ids are unique words')
+        if not set(exports) <= native:
+            fail(f'{rid}: not native exports: {sorted(set(exports) - native)}')
+        if form not in GENERIC and form not in forms:
+            fail(f'{rid}: no form {form} (generic, or f_{form} in parity.c)')
+        if row['dtype'] != '-' and row['dtype'] not in DTYPES:
+            fail(f'{rid}: unknown dtype {row["dtype"]}')
+        if row['param'] != '-' and row['param'] not in DTYPES and not row['param'].isdigit():
+            fail(f'{rid}: param is -, an integer or a dtype')
+        if not all(d.isdigit() and int(d) > 0 for d in dims) or len(dims) > 6:
+            fail(f'{rid}: shape is - or up to 6 positive dims joined by x')
+        if (row['dtype'] == '-') != (not dims):
+            fail(f'{rid}: dtype and shape are both - or both set')
+        if not all(s.isdigit() for s in seeds) or len(seeds) > 4:
+            fail(f'{rid}: seeds are - or up to 4 integers')
+        if form in GENERIC and (len(exports) != 1 or len(seeds) != GENERIC[form][0] or not dims):
+            fail(f'{rid}: a {form} row calls one export on {GENERIC[form][0]} ramp input(s)')
+        rows.append(dict(row, exports=exports, seeds=seeds, dims=dims))
+    if not rows:
+        fail('no cases')
+    return rows
+
+
+def c_value(token):
+    return f'MLX_{token.upper()}' if token in DTYPES else '0' if token == '-' else token
+
+
+def render(rows):
+    out = []
+    for r in rows:
+        head = (f'BEGIN("{r["id"]}",{c_value(r["dtype"])},{len(r["dims"])},'
+                f'{{{",".join(r["dims"]) or "0"}}},{{{",".join(r["seeds"]) or "0"}}},{c_value(r["param"])})')
+        if r['form'] in GENERIC:
+            count, extra = GENERIC[r['form']]
+            inputs = [f'a{k}' for k in range(count)]
+            body = (f'mlx_array {",".join(f"{a}=in(r,{k})" for k,a in enumerate(inputs))}; '
+                    f'RUN({r["exports"][0]}(&y,{",".join(inputs)},{extra}s)); '
+                    + ' '.join(f'release({a});' for a in inputs))
+        else:
+            body = f'f_{r["form"]}(r);'
+        out.append(f'{head} {body} END')
+    return '\n'.join(out)+'\n'
+
 
 def require_coverage(covered, total):
     # Keep both the validated baseline and the ratio as the ABI grows.
@@ -29,13 +108,14 @@ def require_coverage(covered, total):
         sys.exit(f'Need at least 244 shared exports and >=95% coverage, got {covered}/{total}')
 
 
-def inventory():
+def inventory(rows):
     shared = (here/'values.h').read_text()
-    sources = {'stock comparison': shared+(here/'parity.c').read_text()+'\n'+'\n'.join(calls),
+    sources = {'stock comparison': shared+(here/'parity.c').read_text()+'\n'+render(rows),
                'ABI smoke': shared+(here.parent/'mlx-abi-smoke.c').read_text(),
                'Metal checks': (here.parent/'metal-inference.c').read_text()}
-    rows = ['symbol\ttest_sources']
+    lines = ['symbol\ttest_sources\tparity_cases']
     missing = []
+    covered = 0
     for name in sorted(native | {'mlx_slice_update_inplace', 'mlx_empty'}):
         tests = [label for label,text in sources.items() if re.search(r'\b'+name+r'\s*\(',text)]
         for suffix in re.findall(r'^    SCALAR\(\w+,(\w+),',sources['ABI smoke'],re.M):
@@ -43,19 +123,22 @@ def inventory():
                 tests.extend(['stock comparison','ABI smoke'])
         if not tests:
             missing.append(name)
-        rows.append(name+'\t'+', '.join(dict.fromkeys(tests)))
+        covered += name in native and 'stock comparison' in tests
+        cases = [r['id'] for r in rows if name in r['exports']]
+        lines.append(name+'\t'+', '.join(dict.fromkeys(tests))+'\t'+(','.join(cases) or '-'))
     if missing:
         sys.exit('Missing test calls: '+', '.join(missing))
-    covered = sum('stock comparison' in row for row in rows if row.split('\t')[0] in native)
     require_coverage(covered, len(native))
-    return '\n'.join(rows)+'\n'
+    return '\n'.join(lines)+'\n'
 
 
-path = root/'docs/METAL-TESTS.tsv'
+rows = load_table()
+ids = [r['id'] for r in rows]
+test_map = root/'docs/METAL-TESTS.tsv'
 if sys.argv[1:] == ['--write']:
-    path.write_text(inventory())
+    test_map.write_text(inventory(rows))
     sys.exit(0)
-if path.read_text() != inventory():
+if test_map.read_text() != inventory(rows):
     sys.exit('Stale test map. Review new cases and run scripts/abi/parity.py --write')
 if sys.argv[1:] == ['--check']:
     # Exercise boundary conditions even in jobs without a GPU.
@@ -67,7 +150,7 @@ if sys.argv[1:] == ['--check']:
         except SystemExit:
             continue
         sys.exit(f'Coverage gate accepted regression {count}/{total}')
-    print('All native exports have test call sites. Coverage guard passed.')
+    print(f'{len(rows)} parity cases. All native exports have test call sites. Coverage guard passed.')
     sys.exit(0)
 
 
@@ -76,22 +159,51 @@ def run(tmp,inc,lib,provider):
     old='window_size' not in (inc/'mlx/c/fast.h').read_text()
     subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),'-I'+str(inc),'-I'+str(tmp),
                     str(here/'parity.c'),'-L'+str(lib),'-l'+provider,'-Wl,-rpath,'+str(lib),'-o',str(binary)],check=True)
-    p=subprocess.run([binary],env=dict(os.environ,QUICKSILVER_MATH_ORDER='mlx'),capture_output=True,text=True)
+    p=subprocess.run([binary],env=child_env,capture_output=True,text=True)
     if p.returncode:
         sys.exit(provider+' failed: '+p.stderr[-700:])
-    rows={}
+    outputs={}
     for line in p.stdout.splitlines():
         name,meta,*data=line.split()
-        rows[name]=(meta,data)
+        if name in outputs:
+            sys.exit(f'{provider}: {name} has two outputs')
+        outputs[name]=(meta,data)
+    # Each traced export and input belongs to the CASE line before it.
+    traced, inputs, devices, current = {}, {}, [], None
+    for line in p.stderr.splitlines():
+        if line == 'CASES END':
+            current = None
+        elif line.startswith('CASE '):
+            current = line[5:]
+            traced[current], inputs[current] = set(), []
+        elif line.startswith('TRACE ') and current:
+            traced[current].add(line[6:])
+        elif line.startswith('INPUT ') and current:
+            inputs[current].append(line[6:])
+        elif line.startswith('DEVICE '):
+            devices.append(line[7:])
     reached = {line[6:] for line in p.stderr.splitlines() if line.startswith('TRACE ')}
-    devices = [line[7:] for line in p.stderr.splitlines() if line.startswith('DEVICE ')]
     if len(devices) != 1:
         sys.exit(f'{provider} reported {len(devices)} devices')
     print(f'{provider} device: {devices[0]}')
-    return rows, reached & native
+    if list(traced) != ids or list(outputs) != ids:
+        missing = [i for i in ids if i not in outputs]
+        sys.exit(f'{provider}: rows without output {missing}, outputs not in the table '
+                 f'{sorted(set(outputs) - set(ids))}, case order {list(traced) == ids}')
+    for r in rows:
+        got = traced[r['id']] & native
+        listed = set(r['exports'])
+        if not listed <= got or {n for n in got - listed if not scaffold(n)}:
+            sys.exit(f'{provider}: {r["id"]} lists {"+".join(r["exports"])} but reaches '
+                     f'{"+".join(sorted(n for n in got if not scaffold(n)))}')
+        # The dtype and shape cells name the row's first table input, or the output of a form
+        # that takes none; '-' means the form uses neither.
+        listed = '-' if r['dtype'] == '-' else ','.join([str(DTYPES.index(r['dtype']))] + r['dims'])
+        used = inputs[r['id']][0] if inputs[r['id']] else outputs[r['id']][0]
+        if listed != '-' and listed != used or listed == '-' and inputs[r['id']]:
+            sys.exit(f'{provider}: {r["id"]} lists dtype,shape {listed} but uses {used}')
+    return outputs, reached & native, devices[0]
 
-# Bytes per element of each mlx_dtype, in enum order (mlx/c/array.h).
-ITEM_BYTES = [1, 1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 2, 8]
 
 def first_diff(meta, ref, got):
     """The first differing element: its flat index and both bit patterns (little-endian bytes as
@@ -108,7 +220,7 @@ with tempfile.TemporaryDirectory() as path:
     (tmp/'trace.inc').write_text('\n'.join(
         f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
         for name in sorted(native))+'\n')
-    (tmp/'generated.inc').write_text('\n'.join(calls))
+    (tmp/'cases.inc').write_text(render(rows))
     if sys.argv[1]=='--compile':
         subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only','-I'+sys.argv[2],
                         '-I'+str(tmp),str(here/'parity.c')],check=True)
@@ -119,21 +231,27 @@ with tempfile.TemporaryDirectory() as path:
     if not (stock/'oracle.txt').is_file():
         sys.exit(f'{stock} has no oracle.txt: build it with scripts/abi/oracle.sh')
     print((stock/'oracle.txt').read_text(), end='')
-    ref,stock_calls=run(tmp,stock/'include',stock/'lib','mlxc')
-    actual,native_calls=run(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
+    # The providers run with no tuning variables, so a local run tests what CI tests.
+    tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
+    print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
+    child_env = dict({k: v for k, v in os.environ.items() if k not in tuning}, QUICKSILVER_MATH_ORDER='mlx')
+    ref,stock_calls,stock_device=run(tmp,stock/'include',stock/'lib','mlxc')
+    actual,native_calls,native_device=run(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
+    if stock_device != native_device:
+        sys.exit('The providers ran on different devices, so their bytes are not comparable')
     both = stock_calls & native_calls
     print(f'Executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
-    print('Unreached:', ', '.join(sorted(native - both)))
-    require_coverage(len(both), len(native))
-    mapped = {line.split('\t')[0] for line in (root/'docs/METAL-TESTS.tsv').read_text().splitlines()
-              if 'stock comparison' in line} & native
+    print('Unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
+    if native - both != set(UNCALLABLE):
+        sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
+                 f'unreached: {sorted(native - both)}')
+    mapped = {line.split('\t')[0] for line in test_map.read_text().splitlines()
+              if 'stock comparison' in line.split('\t')[1]} & native
     if mapped != both:
         sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    if ref.keys()!=actual.keys() or len(ref)!=len(calls)+82:
-        sys.exit(f'Incomplete comparison {len(ref)} for {len(calls)} generated cases')
     failed=[]
-    for name,(meta,data) in ref.items():
-        shape,values=actual[name]
+    for name in ids:
+        (meta,data),(shape,values)=ref[name],actual[name]
         if meta!=shape or len(values)!=len(data) or not data:
             failed.append(name)
             print(name,'metadata mismatch',meta,shape)
@@ -141,5 +259,5 @@ with tempfile.TemporaryDirectory() as path:
             failed.append(name)
             delta=[i for i,(a,b) in enumerate(zip(data,values)) if a!=b]
             print(name,len(delta),'of',len(data),'bytes differ, first at',first_diff(meta,data,values))
-    print(len(ref)-len(failed),'of',len(ref),'identical cases')
+    print(len(ids)-len(failed),'of',len(ids),'identical cases')
     sys.exit(bool(failed))
