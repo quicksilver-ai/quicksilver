@@ -595,7 +595,6 @@ fn ensureMockRegistered() void {
 
 test "quickengine e2e: exported symbols, probe, load_bytes, context_for, and Caps contract" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     const alias: *const abi.Engine = qe.qs_engine_get_v1();
@@ -645,7 +644,6 @@ test "quickengine e2e: exported symbols, probe, load_bytes, context_for, and Cap
 
 test "quickengine e2e: chunked prefill -> tokens* -> finished ordering, progress balance, and logprobs" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     var th: TestHost = .{};
@@ -695,7 +693,6 @@ test "quickengine e2e: chunked prefill -> tokens* -> finished ordering, progress
 
 test "quickengine e2e: concurrent multi-request batching + status/memory safe during callbacks" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.qs_engine_v1;
     var th: TestHost = .{};
@@ -768,7 +765,6 @@ test "quickengine e2e: concurrent multi-request batching + status/memory safe du
 
 test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap refusals" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     var th: TestHost = .{};
@@ -869,7 +865,6 @@ test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap
 
 test "quickengine e2e: greedy & seeded stochastic determinism + speculative draft/verify exactness" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     var th: TestHost = .{};
@@ -965,7 +960,6 @@ test "quickengine e2e: greedy & seeded stochastic determinism + speculative draf
 
 test "quickengine e2e: repetition-loop detector terminates cycling generation cleanly" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     var th: TestHost = .{};
@@ -1005,7 +999,6 @@ test "quickengine e2e: repetition-loop detector terminates cycling generation cl
 
 test "E07: speculative EOS mid-accept and max_tokens truncation donate only committed keep_len" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     var th: TestHost = .{};
@@ -1098,7 +1091,6 @@ test "E07: speculative EOS mid-accept and max_tokens truncation donate only comm
 
 test "T01: trim from another thread runs on the worker thread and updates atomic snapshots" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     var th: TestHost = .{};
@@ -1193,7 +1185,6 @@ test "T01: trim from another thread runs on the worker thread and updates atomic
 
 test "T01: trim mid-prefill waits for step boundary and callback-originated trim defers to loop top" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     var th: TestHost = .{};
@@ -1308,7 +1299,6 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
 
 test "E07: repetition-loop stop donates only keep_len up to loop_trim_start" {
     ensureMockRegistered();
-    defer _ = qe.qs_engine_unregister_model("mock-qwen", "mock-qwen".len);
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     var th: TestHost = .{};
@@ -1395,6 +1385,293 @@ test "quickengine: qs_engine_register_model rejects model_abi_version 1 vtable" 
     var v1_vt = MockModel.vtable;
     v1_vt.version = 1;
     v1_vt.name = abi.Str.of("mock-v1-rejected");
-    try testing.expectEqual(@as(c_int, -1), qe.qs_engine_register_model(&v1_vt));
+    try testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&v1_vt));
     try testing.expectEqual(before, qe.qs_engine_registered_model_count());
+}
+
+// ── ModelRegistry lifecycle tests (#339) ─────────────────────────────────────
+
+test "quickengine registry R02: engine uses the registry copy after the caller frees its vtable and strings" {
+    ensureMockRegistered();
+
+    const heap_vt = try std.heap.page_allocator.create(mv.QsModelVtable);
+    const heap_name = try std.heap.page_allocator.dupe(u8, "heap-r02-model");
+    const heap_version = try std.heap.page_allocator.dupe(u8, "9.9.9");
+    heap_vt.* = MockModel.vtable;
+    heap_vt.name = abi.span(u8, heap_name);
+    heap_vt.model_version = abi.span(u8, heap_version);
+    heap_vt.probe = struct {
+        fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
+            if (std.mem.eql(u8, abi.items(u8, model_dir), "heap://r02")) {
+                out.* = abi.Verdict.ok;
+                return true;
+            }
+            out.* = abi.Verdict.refuse(.unsupported, "not heap r02");
+            return false;
+        }
+    }.probe;
+
+    try testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(heap_vt));
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("heap://r02"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 32,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    // Open the engine BEFORE freeing caller memory so the live EngineRuntime is also
+    // proven not to borrow the caller's vtable or strings.
+    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+
+    // Poison then free the caller's copy: probes and the engine must use the registry slot.
+    @memset(heap_name, 0x55);
+    @memset(heap_version, 0x55);
+    @memset(std.mem.asBytes(heap_vt), 0x55);
+    std.heap.page_allocator.free(heap_name);
+    std.heap.page_allocator.free(heap_version);
+    std.heap.page_allocator.destroy(heap_vt);
+
+    try testing.expect(eng.probe(abi.Str.of("heap://r02"), .{}, &v));
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    var col: CollectedReq = .{};
+    const req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 3,
+        .sampling = .{ .temperature = 0.0 },
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+    };
+    try testing.expect(eng.submit(handle, 1, &req, col.sink()).isOk());
+    col.waitFinished();
+    try testing.expectEqual(abi.Reason.length, col.reason);
+    try testing.expectEqualSlices(u32, &.{ 4, 5, 6 }, col.emittedTokens());
+    eng.close(handle);
+    try testing.expect(MockModel.last_close_on_owner.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), MockModel.last_total_cross_thread.load(.acquire));
+}
+
+test "quickengine registry: register_model slot string bounds, invalid args, and exact 256-byte limit" {
+    ensureMockRegistered();
+    const before = qe.qs_engine_registered_model_count();
+
+    try testing.expectEqual(qe.QS_ENGINE_ERR_ALREADY_REGISTERED, qe.qs_engine_register_model(&MockModel.vtable));
+    try testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(null));
+    try testing.expectEqual(before, qe.qs_engine_registered_model_count());
+
+    const long_name: [mv.max_slot_str_bytes + 1]u8 = @splat('n');
+    var name_vt = MockModel.vtable;
+    name_vt.name = abi.Str.of(&long_name);
+    try testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&name_vt));
+    try testing.expectEqual(before, qe.qs_engine_registered_model_count());
+
+    const long_version: [mv.max_slot_str_bytes + 1]u8 = @splat('v');
+    var version_vt = MockModel.vtable;
+    version_vt.name = abi.Str.of("mock-long-version");
+    version_vt.model_version = abi.Str.of(&long_version);
+    try testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&version_vt));
+    try testing.expectEqual(before, qe.qs_engine_registered_model_count());
+
+    var null_name_vt = MockModel.vtable;
+    null_name_vt.name = .{ .ptr = null, .len = 4 };
+    try testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&null_name_vt));
+    try testing.expectEqual(before, qe.qs_engine_registered_model_count());
+
+    var null_version_vt = MockModel.vtable;
+    null_version_vt.name = abi.Str.of("mock-null-version");
+    null_version_vt.model_version = .{ .ptr = null, .len = 3 };
+    try testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&null_version_vt));
+    try testing.expectEqual(before, qe.qs_engine_registered_model_count());
+
+    // Exact max_slot_str_bytes limit is accepted for both name and model_version.
+    const exact_name: [mv.max_slot_str_bytes]u8 = @splat('e');
+    const exact_version: [mv.max_slot_str_bytes]u8 = @splat('f');
+    var exact_vt = MockModel.vtable;
+    exact_vt.name = abi.Str.of(&exact_name);
+    exact_vt.model_version = abi.Str.of(&exact_version);
+    try testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(&exact_vt));
+    try testing.expectEqual(before + 1, qe.qs_engine_registered_model_count());
+}
+
+const RegistryRace = struct {
+    const State = struct {
+        start: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        full_seen: std.atomic.Value(bool) = .init(false),
+        reader_errors: std.atomic.Value(u32) = .init(0),
+        readers_ready: std.atomic.Value(u32) = .init(0),
+        reader_iters: std.atomic.Value(u32) = .init(0),
+    };
+
+    fn refusingProbe(_: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
+        out.* = abi.Verdict.refuse(.unsupported, "tsan refusing model");
+        return false;
+    }
+
+    const base_vt: mv.QsModelVtable = blk: {
+        var vt = MockModel.vtable;
+        vt.probe = refusingProbe;
+        break :blk vt;
+    };
+
+    fn reader(st: *State) void {
+        const e: *const abi.Engine = &qe.mlx_serve_engine_v1;
+        while (!st.start.load(.acquire)) std.atomic.spinLoopHint();
+        _ = st.readers_ready.fetchAdd(1, .release);
+        while (!st.done.load(.acquire)) {
+            var v: abi.Verdict = .{};
+            if (!e.probe(abi.Str.of("mock://default"), .{}, &v)) {
+                _ = st.reader_errors.fetchAdd(1, .monotonic);
+            }
+            if (e.probe(abi.Str.of("tsan://unknown"), .{}, &v)) {
+                _ = st.reader_errors.fetchAdd(1, .monotonic);
+            }
+            var th: TestHost = .{};
+            const host = th.host();
+            const o: abi.Open = .{
+                .model_dir = abi.Str.of("mock://nodraft"),
+                .model_type = .{},
+                .config_json = .{},
+                .context = 16,
+                .max_concurrent = 1,
+                .memory_budget = 0,
+                .settings_json = .{},
+                .options_json = .{},
+                .host = &host,
+            };
+            var bytes: u64 = 0;
+            if (!e.load_bytes(&o, &bytes).isOk()) _ = st.reader_errors.fetchAdd(1, .monotonic);
+            if (e.contextFor()) |cf| {
+                var ctx: u32 = 0;
+                if (!cf(&o, &ctx).isOk()) _ = st.reader_errors.fetchAdd(1, .monotonic);
+            }
+            var info: abi.Info = undefined;
+            if (e.open(&o, &info, &v)) |h| {
+                e.close(h);
+            } else {
+                _ = st.reader_errors.fetchAdd(1, .monotonic);
+            }
+            _ = st.reader_iters.fetchAdd(1, .release);
+        }
+    }
+
+    fn registrar(st: *State) void {
+        while (!st.start.load(.acquire)) std.atomic.spinLoopHint();
+        // Wait until every reader has entered and completed at least one iteration so
+        // registrations overlap live probes, open/close and engine reads.
+        while (st.readers_ready.load(.acquire) < 4 or st.reader_iters.load(.acquire) < 4) {
+            std.atomic.spinLoopHint();
+        }
+        var i: usize = 0;
+        var name_buf: [64]u8 = undefined;
+        while (true) : (i += 1) {
+            const name = std.fmt.bufPrint(&name_buf, "tsan-model-{d}", .{i}) catch break;
+            var vt = base_vt;
+            vt.name = abi.span(u8, name);
+            const rc = qe.qs_engine_register_model(&vt);
+            if (rc == qe.QS_ENGINE_ERR_REGISTRY_FULL) {
+                st.full_seen.store(true, .release);
+                break;
+            }
+            if (rc != qe.QS_ENGINE_OK) {
+                _ = st.reader_errors.fetchAdd(1, .monotonic);
+                break;
+            }
+            for (0..20_000) |_| std.atomic.spinLoopHint();
+        }
+        st.done.store(true, .release);
+    }
+};
+
+test "quickengine registry R04/R05: probes and engines race register until the registry is full" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var state: RegistryRace.State = .{};
+
+    var readers: [4]std.Thread = undefined;
+    for (&readers) |*t| t.* = try std.Thread.spawn(.{}, RegistryRace.reader, .{&state});
+    const registrar = try std.Thread.spawn(.{}, RegistryRace.registrar, .{&state});
+    state.start.store(true, .release);
+    registrar.join();
+    for (readers) |t| t.join();
+
+    try testing.expect(state.full_seen.load(.acquire));
+    try testing.expectEqual(@as(u32, 4), state.readers_ready.load(.acquire));
+    try testing.expect(state.reader_iters.load(.acquire) > 0);
+    try testing.expectEqual(@as(u32, 0), state.reader_errors.load(.acquire));
+
+    var v: abi.Verdict = .{};
+    try testing.expect(eng.probe(abi.Str.of("mock://default"), .{}, &v));
+    var full_vt = RegistryRace.base_vt;
+    full_vt.name = abi.Str.of("tsan-model-full");
+    try testing.expectEqual(qe.QS_ENGINE_ERR_REGISTRY_FULL, qe.qs_engine_register_model(&full_vt));
+}
+
+test "quickengine header: quickengine.h compiles cleanly and QS_ENGINE_* codes match Zig constants" {
+    const qe_build_options = @import("build_options");
+    const header = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        qe_build_options.quickengine_header,
+        testing.allocator,
+        .limited(1024 * 1024),
+    );
+    defer testing.allocator.free(header);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "quickengine.h", .data = header });
+
+    const checks = std.fmt.comptimePrint(
+        \\#include "quickengine.h"
+        \\_Static_assert(QS_ENGINE_OK == {d}, "QS_ENGINE_OK mismatch");
+        \\_Static_assert(QS_ENGINE_ERR_INVALID_ARG == {d}, "QS_ENGINE_ERR_INVALID_ARG mismatch");
+        \\_Static_assert(QS_ENGINE_ERR_ALREADY_REGISTERED == {d}, "QS_ENGINE_ERR_ALREADY_REGISTERED mismatch");
+        \\_Static_assert(QS_ENGINE_ERR_REGISTRY_FULL == {d}, "QS_ENGINE_ERR_REGISTRY_FULL mismatch");
+        \\_Static_assert(QS_MODEL_ABI_VERSION == {d}, "QS_MODEL_ABI_VERSION mismatch");
+        \\_Static_assert(MLX_SERVE_ENGINE_ABI_VERSION == {d}, "MLX_SERVE_ENGINE_ABI_VERSION mismatch");
+        \\
+    , .{
+        qe.QS_ENGINE_OK,
+        qe.QS_ENGINE_ERR_INVALID_ARG,
+        qe.QS_ENGINE_ERR_ALREADY_REGISTERED,
+        qe.QS_ENGINE_ERR_REGISTRY_FULL,
+        qe.model_abi_version,
+        qe.version,
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "check_codes.c", .data = checks });
+
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+
+    const header_argv: []const []const u8 = &.{ "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", "quickengine.h" };
+    const codes_argv: []const []const u8 = &.{ "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", "-I.", "check_codes.c" };
+    for ([_][]const []const u8{ header_argv, codes_argv }, 0..) |argv, idx| {
+        const res = std.process.run(testing.allocator, std.testing.io, .{
+            .argv = argv,
+            .cwd = .{ .path = dir_path },
+        }) catch |err| {
+            std.debug.print("quickengine header check: cc spawn failed ({t}) at step {d}\n", .{ err, idx });
+            return err;
+        };
+        defer testing.allocator.free(res.stdout);
+        defer testing.allocator.free(res.stderr);
+        const ok = switch (res.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!ok) {
+            std.debug.print("quickengine header check step {d} failed:\n{s}\n", .{ idx, res.stderr });
+        }
+        try testing.expect(ok);
+    }
 }

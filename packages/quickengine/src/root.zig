@@ -91,24 +91,32 @@ pub export fn qs_engine_get_v1() callconv(.c) *const Engine {
     return &qs_engine_v1;
 }
 
-/// Registers a `QsModelVtable` backend into the process-wide `quickengine` registry.
-/// Returns `0` on success, `-1` if null/invalid, `-2` if already registered, `-3` if full.
-pub export fn qs_engine_register_model(vtable: ?*const QsModelVtable) callconv(.c) c_int {
-    const vt = vtable orelse return -1;
-    model_vtable.global_registry.register(vt) catch |err| return switch (err) {
-        error.InvalidVtable => -1,
-        error.AlreadyRegistered => -2,
-        error.RegistryFull => -3,
-    };
-    return 0;
-}
+/// Return codes for `qs_engine_register_model`; the single source of truth mirrored in
+/// `include/quickengine.h` and checked against it by the header-code test.
+pub const QS_ENGINE_OK: c_int = 0;
+pub const QS_ENGINE_ERR_INVALID_ARG: c_int = -1;
+pub const QS_ENGINE_ERR_ALREADY_REGISTERED: c_int = -2;
+pub const QS_ENGINE_ERR_REGISTRY_FULL: c_int = -3;
 
-/// Unregisters a previously registered model backend by name.
-/// Returns `0` if removed, `-1` if not found or invalid args.
-pub export fn qs_engine_unregister_model(name_ptr: ?[*]const u8, name_len: usize) callconv(.c) c_int {
-    const p = name_ptr orelse return -1;
-    if (name_len == 0) return -1;
-    return if (model_vtable.global_registry.unregister(p[0..name_len])) 0 else -1;
+/// Registers a `QsModelVtable` backend into the process-wide `quickengine` registry.
+///
+/// The registry copies the vtable and its `name` / `model_version` bytes into its own
+/// append-only slots, so the caller may free its copy after this call returns. The code the
+/// function pointers point to must stay resident for the life of the process: never `dlclose`
+/// a library that registered a model.
+///
+/// Returns `QS_ENGINE_OK` (0) on success, `QS_ENGINE_ERR_INVALID_ARG` (-1) if the vtable is
+/// null, fails `validate()`, or carries a string longer than the slot buffer,
+/// `QS_ENGINE_ERR_ALREADY_REGISTERED` (-2) for a duplicate name, or
+/// `QS_ENGINE_ERR_REGISTRY_FULL` (-3) when the registry is full.
+pub export fn qs_engine_register_model(vtable: ?*const QsModelVtable) callconv(.c) c_int {
+    const vt = vtable orelse return QS_ENGINE_ERR_INVALID_ARG;
+    model_vtable.global_registry.register(vt) catch |err| return switch (err) {
+        error.InvalidVtable => QS_ENGINE_ERR_INVALID_ARG,
+        error.AlreadyRegistered => QS_ENGINE_ERR_ALREADY_REGISTERED,
+        error.RegistryFull => QS_ENGINE_ERR_REGISTRY_FULL,
+    };
+    return QS_ENGINE_OK;
 }
 
 /// Returns the number of currently registered `QsModelVtable` backends.

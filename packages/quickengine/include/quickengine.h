@@ -515,8 +515,24 @@ extern const MlxServeEngine qs_engine_v1;
 
 const MlxServeEngine* qs_engine_get_v1(void);
 
+/* Return codes for `qs_engine_register_model` (mirrors the constants in src/root.zig). */
+#define QS_ENGINE_OK                     0
+#define QS_ENGINE_ERR_INVALID_ARG       (-1) /* NULL vtable, failed validate(), or a name / model_version longer than 256 bytes */
+#define QS_ENGINE_ERR_ALREADY_REGISTERED (-2) /* duplicate model name */
+#define QS_ENGINE_ERR_REGISTRY_FULL     (-3) /* registry full */
+
+/* Registers a model backend into the process-wide quickengine registry.
+ *
+ * Caller rule: the registry copies the QsModelVtable and its `name` and `model_version`
+ * bytes (each at most 256 bytes; longer strings are refused with
+ * QS_ENGINE_ERR_INVALID_ARG) into its own append-only slots, so the caller may free its
+ * copy after this call returns. The code the function pointers point to must stay resident
+ * for the life of the process: never dlclose a library that registered a model.
+ *
+ * Returns QS_ENGINE_OK on success, or one of the QS_ENGINE_ERR_* codes above.
+ * Package 0.2.0: `qs_engine_unregister_model` was removed; registered models live for the
+ * life of the process. */
 int qs_engine_register_model(const QsModelVtable* vtable);
-int qs_engine_unregister_model(const char* name_ptr, size_t name_len);
 size_t qs_engine_registered_model_count(void);
 
 /* ── Compile-Time 64-Bit ABI Size Assertions ───────────────────────────────── */

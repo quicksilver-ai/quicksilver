@@ -52,12 +52,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
+    const e2e_build_opts = b.addOptions();
+    e2e_build_opts.addOptionPath("quickengine_header", b.path("include/quickengine.h"));
     const e2e_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickengine", .module = qe_mod }},
+        .imports = &.{
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "build_options", .module = e2e_build_opts.createModule() },
+        },
     });
     const e2e_tests = b.addTest(.{
         .name = "quickengine-e2e-test",
@@ -68,4 +73,28 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run headless CPU unit and end-to-end contract tests for quickengine");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
+
+    const tsan_qe_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+    });
+    const tsan_e2e_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "quickengine", .module = tsan_qe_mod },
+            .{ .name = "build_options", .module = e2e_build_opts.createModule() },
+        },
+    });
+    const tsan_e2e_tests = b.addTest(.{
+        .name = "quickengine-e2e-tsan-test",
+        .root_module = tsan_e2e_mod,
+    });
+    b.step("quickengine-tsan-test", "Run quickengine ModelRegistry lifecycle tests under ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_e2e_tests).step);
 }
