@@ -666,6 +666,64 @@ else
   fail "C06z depfile lists sources and nested/angle headers" "exit=$rc err=$(cat "$TMP/c06z.err" 2>/dev/null || true)"
 fi
 
+out_dir="$TMP/c06z0/out"
+dep="$TMP/c06z0/deps.d"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" --depfile "$dep" >"$TMP/c06z0.out" 2>"$TMP/c06z0.err" || rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$dep" ] && [ -f "$out_dir/precompiled_metallibs.zig" ] \
+   && grep -q 'entries: \[\]const Entry = &.{}' "$out_dir/precompiled_metallibs.zig" \
+   && grep -q "^$out_dir/precompiled_metallibs.zig:\$" "$dep"; then
+  pass "C06z0 zero-shader --depfile succeeds"
+else
+  fail "C06z0 zero-shader --depfile succeeds" "exit=$rc err=$(cat "$TMP/c06z0.err" 2>/dev/null || true) dep=$(cat "$dep" 2>/dev/null || true)"
+fi
+
+absent_tools="$TMP/absent-tools"
+mkdir -p "$absent_tools"
+cat > "$absent_tools/xcrun" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-sdk" ] && [ "$2" = "macosx" ] && [ "$3" = "--find" ]; then
+  case "$4" in
+    metal) printf '%s\n' "$MOCK_TOOLS/metal" ;;
+    metallib) printf '%s\n' "$MOCK_TOOLS/metallib" ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+exit 1
+EOF
+cat > "$absent_tools/metal" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "error: MetalToolchain not installed" >&2
+  exit 1
+fi
+echo "error: MetalToolchain not installed" >&2
+exit 1
+EOF
+cp "$mock_tools/metallib" "$absent_tools/metallib"
+chmod 755 "$absent_tools/xcrun" "$absent_tools/metal" "$absent_tools/metallib"
+out_dir="$TMP/c06z1/out"
+rc=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$absent_tools:/usr/bin:/bin" MOCK_TOOLS="$absent_tools" \
+  /bin/bash "$PRECOMPILE" "$out_dir" "$TMP/src/good.metal" >"$TMP/c06z1.out" 2>"$TMP/c06z1.err" || rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'INCOMPLETE' "$TMP/c06z1.err" \
+   && python3 - "$out_dir/precompiled_metallibs.receipt.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["toolchain"]["metal_version"] == "absent", r["toolchain"]
+assert r["toolchain"]["metal_toolchain"] == "absent", r["toolchain"]
+e = r["evidence"][0]
+assert e["status"] == "unverified", e
+PY
+then
+  pass "C06z1 failed probe with empty --version goes through absent path"
+else
+  fail "C06z1 failed probe with empty --version goes through absent path" \
+       "exit=$rc err=$(cat "$TMP/c06z1.err" 2>/dev/null || true)"
+fi
+
 out1="$TMP/c06aa/out1"
 out2="$TMP/c06aa/out2"
 rc=0

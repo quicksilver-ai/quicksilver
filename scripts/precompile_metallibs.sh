@@ -124,6 +124,7 @@ strip_metal_comments() {
                         i++
                     }
                 } else if (c == sq && prev ~ /[0-9A-Za-z_]/) {
+                    # C++14 digit separator such as 1_000 style quotes, not a char literal
                     out = out c
                     prev = c
                     i++
@@ -348,9 +349,11 @@ write_depfile() {
     local src p k esc
     mkdir -p "$(dirname "$DEPFILE")"
     esc=""
-    for src in "${S_PATHS[@]}"; do
-        esc="${esc} $(make_escape "$src")"
-    done
+    if [ "${#S_PATHS[@]}" -gt 0 ]; then
+        for src in "${S_PATHS[@]}"; do
+            esc="${esc} $(make_escape "$src")"
+        done
+    fi
     k=0
     while [ "$k" -lt "${#S_INCLUDES[@]}" ]; do
         if [ -n "${S_INCLUDES[$k]}" ]; then
@@ -600,15 +603,6 @@ else
     fi
 fi
 
-if [ "$TOOLCHAIN_STATE" = "ok" ]; then
-    COMPILER_VERSION="$("$METAL_BIN" --version 2>/dev/null | head -n 1 | tr -s '[:space:]' ' ' | sed 's/ $//' || true)"
-    if [ -z "$COMPILER_VERSION" ]; then
-        echo "[quicksilver] ERROR: cannot determine metal compiler version (--version produced no output)" >&2
-        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
-        exit 1
-    fi
-fi
-
 write_depfile
 
 if [ "$TOOLCHAIN_STATE" = "ok" ]; then
@@ -638,6 +632,15 @@ EOF
         fi
         TOOLCHAIN_STATE="absent"
         TOOLCHAIN_REASON="Metal 3.2 probe compile/link failed"
+    fi
+fi
+
+if [ "$TOOLCHAIN_STATE" = "ok" ]; then
+    COMPILER_VERSION="$("$METAL_BIN" --version 2>/dev/null | head -n 1 | tr -s '[:space:]' ' ' | sed 's/ $//' || true)"
+    if [ -z "$COMPILER_VERSION" ]; then
+        echo "[quicksilver] ERROR: cannot determine metal compiler version (--version produced no output)" >&2
+        rm -f "$OUT_ZIG" "$OUT_RECEIPT"
+        exit 1
     fi
 fi
 
