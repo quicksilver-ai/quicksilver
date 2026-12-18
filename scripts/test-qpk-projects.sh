@@ -18,14 +18,16 @@ bash scripts/test-qpk-metal.sh --headless
 python3 scripts/test-qpk-sources.py
 python3 packages/quickpack/src/gc_test.py "$qpk"
 
-# Runtime startup and script setup must never fetch or build: trap git,
-# curl, wget and zig first on PATH, run the runtime and resolve paths, and
-# require an empty call log.
+# Runtime startup and script setup must never fetch or build: trap the
+# bare-name tools qpk can spawn (git, curl, wget, zig, tar, unzip, cmake,
+# make) first on PATH, run the runtime and resolve paths, and require an
+# empty call log. A spawn through an absolute path or /bin/sh -c is outside
+# a PATH trap's reach.
 runtime_trap=$(mktemp -d)
 (
   cd "$runtime_trap"
   mkdir -p bin home/toolchains/quicksilver/main/bin home/toolchains/quicksilver/main/lib project
-  for tool in git curl wget zig; do
+  for tool in git curl wget zig tar unzip cmake make; do
     cat > "bin/$tool" <<EOF
 #!/bin/sh
 printf '%s %s\n' "$tool" "\$*" >> "$runtime_trap/calls.log"

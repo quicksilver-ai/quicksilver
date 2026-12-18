@@ -39,7 +39,9 @@ if $headless; then
     git -C "$mirror" init -q -b main
     git -C "$mirror" add .
     git -C "$mirror" -c commit.gpgsign=false -c core.autocrlf=false commit -q -m "fixture: quicksilver layout"
+    git -C "$mirror" config uploadpack.allowAnySHA1InWant true
   )
+  mirror_sha=$(git -C "$mirror" rev-parse HEAD)
   export GIT_CONFIG_COUNT=1 GIT_ALLOW_PROTOCOL=file
   export GIT_CONFIG_KEY_0="url.file://$mirror.insteadOf"
   export GIT_CONFIG_VALUE_0=https://github.com/quicksilver-ai/quicksilver.git
@@ -62,8 +64,9 @@ fi
 mkdir "$tmp/root"
 cd "$tmp/root"
 if $headless; then
-  sed 's|source: "backend:metal"|source: "backend:metal@main"|' "$root/quickpack.yaml" > quickpack.yaml
-  grep -Fq 'source: "backend:metal@main"' quickpack.yaml
+  # Pin the fixture's own commit so the run never depends on moving-ref resolution.
+  sed "s|source: \"backend:metal\"|source: \"backend:metal@$mirror_sha\"|" "$root/quickpack.yaml" > quickpack.yaml
+  grep -Fq "source: \"backend:metal@$mirror_sha\"" quickpack.yaml
 else
   cp "$root/quickpack.yaml" .
 fi
@@ -75,7 +78,7 @@ mkdir "$tmp/consumer"
 cd "$tmp/consumer"
 "$qpk" init consumer
 if $headless; then
-  "$qpk" add backend:metal@main --endpoint metal
+  "$qpk" add "backend:metal@$mirror_sha" --endpoint metal
 else
   "$qpk" add backend:metal
 fi
@@ -88,6 +91,12 @@ grep -Fq libquickmetal.dylib plan
 "$qpk" verify
 case "$(uname -s)" in
   Darwin) cmp .quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib .quickpack/backends/libquickmetal.dylib ;;
+  *)
+    # The backend:metal shorthand entrypoint is a .dylib, so on Linux nothing is wired
+    # into .quickpack/backends; state that explicitly instead of a vacuous remove check.
+    echo "test-qpk-metal: Darwin-only wiring check skipped on $(uname -s)"
+    test ! -e .quickpack/backends/libquickmetal.so
+    ;;
 esac
 if ! $headless; then
   cc -Wall -Werror -std=c11 -I"$root/include" "$root/scripts/qpk-quickmetal.c" -o "$tmp/probe"
@@ -95,6 +104,7 @@ if ! $headless; then
 fi
 "$qpk" remove quickmetal
 test ! -e .quickpack/backends/libquickmetal.dylib
+test ! -e .quickpack/backends/libquickmetal.so
 "$qpk" rollback
 "$qpk" verify
 if ! $headless; then

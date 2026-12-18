@@ -573,6 +573,15 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     return kind;
 }
 
+/// Test-only helper to re-arm the once-per-process discovery flag so a test
+/// can exercise `discoverBackends` after earlier tests in the same binary ran it.
+pub fn resetDiscoveryForTest() void {
+    if (!builtin.is_test) @compileError("resetDiscoveryForTest is only available in tests");
+    _ = std.c.pthread_mutex_lock(&g_discover_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
+    g_discovered = false;
+}
+
 /// Discover and load backend extensions from `QUICKSILVER_BACKEND_PATH` (colon-separated dirs)
 /// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends.
 pub fn discoverBackends() usize {

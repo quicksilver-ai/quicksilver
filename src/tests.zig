@@ -2360,9 +2360,13 @@ const TestEnvGuard = struct {
     }
 };
 
-test "runtime startup: resolve and load paths invoke no git, curl, wget or zig" {
+// PATH trap: every external tool placed first on PATH records its argv and
+// fails. A spawn by absolute path (e.g. /usr/bin/git) or through /bin/sh -c
+// is outside a PATH trap's reach.
+test "runtime startup: resolve and load paths invoke no git, curl, wget, zig, tar, unzip, cmake or make" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
+    const builtin = @import("builtin");
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2373,9 +2377,17 @@ test "runtime startup: resolve and load paths invoke no git, curl, wget or zig" 
     try tmp.dir.createDirPath(io, "bin");
     try tmp.dir.createDirPath(io, "backends");
     try tmp.dir.createDirPath(io, "plugins");
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    // Stub extension files make the per-file scan and plugin load paths run.
+    const backend_stub = try std.fmt.allocPrint(allocator, "backends/libquickmetal{s}", .{suffix});
+    defer allocator.free(backend_stub);
+    const plugin_stub = try std.fmt.allocPrint(allocator, "plugins/stub_plugin{s}", .{suffix});
+    defer allocator.free(plugin_stub);
+    try tmp.dir.writeFile(io, .{ .sub_path = backend_stub, .data = "not a shared library" });
+    try tmp.dir.writeFile(io, .{ .sub_path = plugin_stub, .data = "not a shared library" });
     const log_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/calls.log", .{root}, 0);
     defer allocator.free(log_path_z);
-    for ([_][]const u8{ "git", "curl", "wget", "zig" }) |tool| {
+    for ([_][]const u8{ "git", "curl", "wget", "zig", "tar", "unzip", "cmake", "make" }) |tool| {
         const script = try std.fmt.allocPrint(allocator, "#!/bin/sh\nprintf '%s\\n' {s} >> '{s}'\nexit 97\n", .{ tool, log_path_z });
         defer allocator.free(script);
         const sub = try std.fmt.allocPrint(allocator, "bin/{s}", .{tool});
@@ -2409,7 +2421,10 @@ test "runtime startup: resolve and load paths invoke no git, curl, wget or zig" 
     const cands = try qs.ext.resolveEndpointCandidates(allocator, "metal");
     defer qs.ext.freeEndpointCandidates(allocator, cands);
     try std.testing.expectEqualStrings("qs_plugin_init_metal", cands[0].init_symbol);
-    _ = qs.discoverBackends();
+    // Re-arm the once-per-process discovery flag so the scan of the trapped
+    // directories runs in the full suite, not only in a filtered run.
+    qs.BackendRegistry.resetDiscoveryForTest();
+    try std.testing.expectEqual(@as(usize, 0), qs.discoverBackends());
     _ = qs.BackendRegistry.lookupRegistered(.metal);
     _ = qs.backend.defaultVTable();
     _ = qs.backend.getVTable(.metal);
