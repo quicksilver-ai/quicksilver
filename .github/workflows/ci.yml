@@ -90,6 +90,8 @@ jobs:
         run: |
           zig build qpk -Doptimize=ReleaseFast
           bash scripts/test-qpk-projects.sh
+          zig build qpk-patch-probe
+          python3 scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
           bash scripts/check-qpk-recovery.sh
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
           skill_out=$(./zig-out/bin/qpk skill print)

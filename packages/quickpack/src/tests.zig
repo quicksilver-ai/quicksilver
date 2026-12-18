@@ -5408,3 +5408,7 @@ test {
     std.testing.refAllDecls(store_tests);
     std.testing.refAllDecls(@import("runtime.zig"));
 }
+
+comptime {
+    _ = @import("patcher_table_test.zig");
+}
