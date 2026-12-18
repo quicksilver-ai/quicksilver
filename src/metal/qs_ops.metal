@@ -506,23 +506,24 @@ kernel void qs_rms_norm_mlx_f32(
 }
 
 // Single-row MLX-order RMSNorm template (`H <= 4096`, selected on the host by `ops.rmsNorm`).
-// Each dedicated entry point instantiates one compile-time path with zero runtime path branching.
+// Each dedicated entry point is an explicit `[[kernel]]` instantiation with zero runtime path branching.
 template <typename T, bool VEC4, bool SINGLE_SIMD_BROADCAST>
-inline void rms_mlx_single_row(
-    const device T* x,
-    const device T* w,
-    device T* out,
-    constant QsRmsNormParams& p,
-    threadgroup float* local_sums,
-    threadgroup float* local_inv_rms,
-    uint tgid,
-    uint tid,
-    uint lsize,
-    uint lane,
-    uint sgi) {
+[[kernel]] void rms_mlx_single_row(
+    const device T* x [[buffer(0)]],
+    const device T* w [[buffer(1)]],
+    device T* out     [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid         [[threadgroup_position_in_grid]],
+    uint tid          [[thread_index_in_threadgroup]],
+    uint lsize        [[threads_per_threadgroup]],
+    uint lane         [[thread_index_in_simdgroup]],
+    uint sgi          [[simdgroup_index_in_threadgroup]]) {
     if (tgid >= p.M) return;
     const device T* x_row = x + size_t(tgid) * size_t(p.H);
     device T* o_row = out + size_t(tgid) * size_t(p.H);
+
+    threadgroup float local_sums[32];
+    threadgroup float local_inv_rms[1];
 
     const uint base = tid * 4u;
     T cached_x[4];
@@ -623,50 +624,14 @@ inline void rms_mlx_single_row(
     }
 }
 
-kernel void qs_rms_norm_mlx_bf16_row(
-    const device bfloat16_t* x [[buffer(0)]],
-    const device bfloat16_t* w [[buffer(1)]],
-    device bfloat16_t* out     [[buffer(2)]],
-    constant QsRmsNormParams& p [[buffer(3)]],
-    uint tgid                  [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]],
-    uint lsize                 [[threads_per_threadgroup]],
-    uint lane                  [[thread_index_in_simdgroup]],
-    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float local_sums[32];
-    threadgroup float local_inv_rms[1];
-    rms_mlx_single_row<bfloat16_t, false, true>(x, w, out, p, local_sums, local_inv_rms, tgid, tid, lsize, lane, sgi);
-}
+template [[host_name("qs_rms_norm_mlx_bf16_row")]] [[kernel]]
+decltype(rms_mlx_single_row<bfloat16_t, false, true>) rms_mlx_single_row<bfloat16_t, false, true>;
 
-kernel void qs_rms_norm_mlx_f32_row_vec4(
-    const device float* x      [[buffer(0)]],
-    const device float* w      [[buffer(1)]],
-    device float* out          [[buffer(2)]],
-    constant QsRmsNormParams& p [[buffer(3)]],
-    uint tgid                  [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]],
-    uint lsize                 [[threads_per_threadgroup]],
-    uint lane                  [[thread_index_in_simdgroup]],
-    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float local_sums[32];
-    threadgroup float local_inv_rms[1];
-    rms_mlx_single_row<float, true, false>(x, w, out, p, local_sums, local_inv_rms, tgid, tid, lsize, lane, sgi);
-}
+template [[host_name("qs_rms_norm_mlx_f32_row_vec4")]] [[kernel]]
+decltype(rms_mlx_single_row<float, true, false>) rms_mlx_single_row<float, true, false>;
 
-kernel void qs_rms_norm_mlx_f32_row(
-    const device float* x      [[buffer(0)]],
-    const device float* w      [[buffer(1)]],
-    device float* out          [[buffer(2)]],
-    constant QsRmsNormParams& p [[buffer(3)]],
-    uint tgid                  [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]],
-    uint lsize                 [[threads_per_threadgroup]],
-    uint lane                  [[thread_index_in_simdgroup]],
-    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float local_sums[32];
-    threadgroup float local_inv_rms[1];
-    rms_mlx_single_row<float, false, false>(x, w, out, p, local_sums, local_inv_rms, tgid, tid, lsize, lane, sgi);
-}
+template [[host_name("qs_rms_norm_mlx_f32_row")]] [[kernel]]
+decltype(rms_mlx_single_row<float, false, false>) rms_mlx_single_row<float, false, false>;
 
 // ---------------------------------------------------------------------------
 // 3. Deterministic BF16 GEMV/GEMM (`qs_bf16_gemm_nt`, `qs_bf16_gemm_nt_bm8`,
