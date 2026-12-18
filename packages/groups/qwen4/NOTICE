@@ -1,0 +1,118 @@
+Quicksilver `packages/groups/qwen4` — Qwen4 Kernel-Group Acceptance Tests
+Copyright 2026 Quicksilver Contributors
+Licensed under the Apache License, Version 2.0 (see repository LICENSE).
+
+This package includes verbatim reference Metal and Zig kernel sources under
+`reference/` copied for bit-exact acceptance parity and A/B benchmarking against
+Quicksilver's kernel-group candidates.
+
+Every file under `reference/` is tracked in `reference/PROVENANCE.tsv` with its
+exact upstream repository, 40-hex commit SHA, upstream path (and exact ordered
+line sets for extracted Zig multiline-string blocks), license, and the SHA-256
+digest of the local file. For range-extracted entries (those whose `source_path`
+contains `:L...`), the local file is the evaluated Zig multiline string value
+from the cited lines in order, plus a single trailing LF (`\n`).
+
+--------------------------------------------------------------------------------
+davidtai/plugins (`qwen4_hint8`)
+Commit: 14cc232bc1b02387c3b3c9760f0a538486e45145
+Files:  reference/plugins/*
+Copyright (c) 2026 CommunityServe
+Licensed under the MIT License.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+davidtai/turbonax
+Commit: 9392872688c4f6f79f021165c8f8227e6983b8bc
+Copyright (c) 2026 David Tai
+
+Apache-2.0 files (original TurboNAX sources):
+  - reference/turbonax/mpp.metal
+  - reference/turbonax/sign_lut.zig
+  - reference/turbonax/lut.metal
+  - reference/turbonax/h4l_fast_header.metal
+  - reference/turbonax/epilogue.metal
+  - reference/turbonax/hint8_gemv.metal
+  - reference/turbonax/hint8_w8a16_b256.metal
+  - reference/turbonax/hint8_moe_fused.metal
+  - reference/turbonax/hint4l_moe.metal
+  - reference/turbonax/hint8_decode.metal
+  - reference/turbonax/qsa.metal
+
+Licensed under the Apache License, Version 2.0.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+
+MIT file carried via davidtai/turbonax:
+  - reference/turbonax/int8_attn_quant.metal (from `src/dit/int8_attn_quant.metal`
+    at `9392872`, moved from `ddalcu/mlx-serve` under MIT, Copyright (c) 2026
+    David Dalcu, with the `clamp(..., -127, 127)` modification at line 36 added
+    in `davidtai/turbonax` commit `aa85acf`; this `turbonax@9392872` version is
+    the served `ATT-04` control invoked by `qsa.zig:L2015-L2031`).
+
+Applicable attribution notices reproduced from davidtai/turbonax NOTICE
+(Apache License, Version 2.0, Section 4(d)):
+
+    TurboNAX
+    Copyright (c) 2026 David Tai
+
+    TurboNAX is distributed under the Apache License, Version 2.0 (see LICENSE). It
+    incorporates or is derived from the material listed below, which remains under
+    its own license. Those licenses continue to apply to those portions.
+
+    mlx-serve
+    https://github.com/ddalcu/mlx-serve
+    Copyright (c) 2026 David Dalcu
+    Licensed under the MIT License.
+
+    Moved from mlx-serve (MIT), unchanged but for their imports:
+      * src/dit/int8_attn.zig (and src/dit/int8_attn_quant.metal): the media DiTs'
+        int8 attention (from src/sdk/blocks/dit/int8_attn.zig). Its recipe follows
+        the SageAttention papers (https://github.com/thu-ml/SageAttention,
+        Apache-2.0); the kernels are mlx-serve's own.
+
+--------------------------------------------------------------------------------
+mlx-serve (https://github.com/ddalcu/mlx-serve)
+Commit: 7fbc9abe35457b0450fd84c66c46d2a3fc8049d1
+Files:  reference/kit/*
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License.
+
+Additional upstream credits carried from mlx-serve NOTICE for copied kit files:
+  - MLX (https://github.com/ml-explore/mlx, Copyright (c) 2023-2026 Apple Inc.,
+    MIT License): portions of `reference/kit/router_softmax_sum.metal` replicate
+    the reduction tree of MLX `softmax_single_row`.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
