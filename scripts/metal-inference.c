@@ -179,7 +179,7 @@ static void runtime(mlx_device dev) {
     mlx_vector_array inputs=mlx_vector_array_new_value(x),outputs=mlx_vector_array_new();
     OK(mlx_closure_apply(&outputs,compiled,inputs));assert(calls==1 && mlx_vector_array_size(outputs)==1);
     OK(mlx_async_eval(outputs));OK(mlx_eval(outputs));OK(mlx_closure_free(compiled));
-    OK(mlx_detail_compile_clear_cache((mlx_compile_cache){0}));
+    assert(mlx_detail_compile_clear_cache((mlx_compile_cache){0})!=0); // mlx-c refuses the empty handle
     mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
     mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
     mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_check",in,out,

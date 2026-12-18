@@ -1532,6 +1532,9 @@ const Runtime = struct {
     max_armed_eps: EpochVec,
     pending_notifies: std.atomic.Value(u32),
     shutting_down: std.atomic.Value(bool),
+    // MLX's allocator limits. Each setter stores the new value and returns the previous one.
+    memory_limit: std.atomic.Value(usize),
+    wired_limit: std.atomic.Value(usize),
 
     fn initInPlace(self: *Runtime, ctx_val: root.Context) ext.Error!void {
         self.ctx = ctx_val;
@@ -1550,6 +1553,8 @@ const Runtime = struct {
         self.max_armed_eps = ZERO_EPOCHS;
         self.pending_notifies = .init(0);
         self.shutting_down = .init(false);
+        self.memory_limit = .init(defaultMemoryLimit(self.ctx.dev.info.recommended_working_set_bytes));
+        self.wired_limit = .init(0);
         self.any_secondary_active = .init(false);
         inline for (0..MAX_GPU_STREAMS) |k| {
             self.stream_ready[k] = .init(k == 0);
@@ -4423,22 +4428,36 @@ pub fn mlx_clear_cache() callconv(.c) c_int {
     return 0;
 }
 
-pub fn mlx_set_cache_limit(res: *usize, limit: usize) callconv(.c) c_int {
-    if (g_rt) |rt| {
-        res.* = rt.pool.setCacheLimit(limit);
-    } else {
-        res.* = root.pool.DEFAULT_MAX_POOL_BYTES;
+/// MLX's default memory limit: min(1.5 * recommended working set, 0.95 * physical memory).
+fn defaultMemoryLimit(recommended: u64) usize {
+    var limit = 1.5 * @as(f64, @floatFromInt(recommended));
+    if (builtin.os.tag.isDarwin()) {
+        var memsize: u64 = 0;
+        var len: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &memsize, &len, null, 0) == 0) {
+            limit = @min(limit, 0.95 * @as(f64, @floatFromInt(memsize)));
+        }
     }
+    return std.math.lossyCast(usize, limit);
+}
+
+// The limit setters create the runtime, as MLX creates its allocator, so a limit set before the
+// first array is kept and the previous value is always the one returned.
+pub fn mlx_set_cache_limit(res: *usize, limit: usize) callconv(.c) c_int {
+    const rt = getRuntime() catch return failErr("mlx_set_cache_limit: no GPU runtime");
+    res.* = rt.pool.setCacheLimit(limit);
     return 0;
 }
 
 pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
-    res.* = limit;
+    const rt = getRuntime() catch return failErr("mlx_set_memory_limit: no GPU runtime");
+    res.* = rt.memory_limit.swap(limit, .acq_rel);
     return 0;
 }
 
 pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
-    res.* = limit;
+    const rt = getRuntime() catch return failErr("mlx_set_wired_limit: no GPU runtime");
+    res.* = rt.wired_limit.swap(limit, .acq_rel);
     return 0;
 }
 
@@ -5158,7 +5177,9 @@ pub fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) callcon
     return 0;
 }
 
-pub fn mlx_detail_compile_clear_cache(_: mlx_compile_cache) callconv(.c) c_int {
+pub fn mlx_detail_compile_clear_cache(cache: mlx_compile_cache) callconv(.c) c_int {
+    // mlx-c refuses the empty handle, the only one a consumer can pass here.
+    if (cache.ctx == null) return failErr("expected a non-empty mlx_compile_cache");
     return 0;
 }
 
