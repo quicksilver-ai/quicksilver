@@ -99,6 +99,16 @@ expect native 1 $F.Native.leak refused "not in $CLAIM form"
 # native_decide: a theorem's own axiom is allowed; another theorem's is not.
 manifest native-ok $F.NativeOk.nd $F.NativeOk $F.NativeOk.borrow $F.NativeOk
 expect native-ok 1 $F.NativeOk.nd ok - $F.NativeOk.borrow refused "$F.NativeOk.nd._native.native_decide"
+# The exact axioms Lean 4.32.2 reports for a native_decide proof: its own axiom only (no
+# Lean.trustCompiler or other axiom that would refuse the first real theorem).
+python3 -I - "$work/native-ok.out.json" <<'PY' && echo "ok: nd lists exactly its own native_decide axiom" || fail "nd axioms"
+import json, sys
+got = {r["name"]: r["axioms"] for r in json.load(open(sys.argv[1]))["records"]}
+want = ["Fixtures.NativeOk.nd._native.native_decide.ax_1_1"]
+if got["Fixtures.NativeOk.nd"] != want:
+    print(f"  nd axioms {got['Fixtures.NativeOk.nd']}, expected {want}", file=sys.stderr)
+    sys.exit(1)
+PY
 # Hand axioms: a bv_decide name or another type is refused. The right name and type passes: only
 # the text guard (the word axiom, below) and the regeneration exclude it.
 manifest forge $F.Forge.wrongName $F.Forge $F.Forge.wrongType $F.Forge $F.Forge.forged $F.Forge
