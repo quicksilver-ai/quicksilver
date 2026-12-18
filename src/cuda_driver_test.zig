@@ -1,9 +1,10 @@
 //! Opt-in hardware test. Requires the CUDA driver and NVRTC on the loader path.
 const std = @import("std");
-const Device = @import("device.zig").Device;
-const Buffer = @import("buffer.zig").Buffer;
-const Command = @import("encoder.zig").CommandBuffer;
-const cuda = @import("backend/backend.zig").cuda;
+const qs = @import("quicksilver");
+const Device = qs.Device;
+const Buffer = qs.Buffer;
+const Command = qs.CommandBuffer;
+const cuda = qs.backend.cuda;
 const expect = std.testing.expect;
 const expectError = std.testing.expectError;
 
@@ -14,7 +15,7 @@ test "CUDA driver: deferred launches, argument snapshots and managed readback" {
     std.debug.print("CUDA device: {s}\n", .{dev.info.name()});
     var stream = try dev.createStream();
     defer stream.deinit();
-    var pool = try @import("pool.zig").SlabPool.init(std.testing.allocator, dev, stream);
+    var pool = try qs.SlabPool.init(std.testing.allocator, dev, stream);
     defer pool.deinit();
     const epoch = pool.nextEpoch();
     try expectError(error.UnsupportedOperation, dev.compileKernel(.msl, "", "bad", .fast));

@@ -228,7 +228,7 @@ pub const VTable = struct {
     cmdBeginComputeConcurrent: ?*const fn (cmd: *anyopaque) Error!*anyopaque = null,
     encSetKernel: *const fn (enc: *anyopaque, kernel: *anyopaque) void,
     encSetBuffer: *const fn (enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void,
-    encSetBuffers: ?*const fn (enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) void = null,
+    encSetBuffers: ?*const fn (enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void = null,
     encReplayBatch: ?*const fn (
         enc: *anyopaque,
         cmds: [*]const ReplayCmd,

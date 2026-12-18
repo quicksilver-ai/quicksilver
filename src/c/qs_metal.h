@@ -10,6 +10,24 @@
 #define QS_HIDDEN __attribute__((visibility("hidden")))
 #endif
 
+// Single source of truth for Metal runtime limits, replay codes, and barrier modes.
+// Plain C (no ObjC/Metal includes) so Zig imports via `b.addTranslateC` on all targets.
+#define QS_METAL_MAX_BUFFERS 31u
+#define QS_METAL_MIN_BUFFER_LEN 16u
+
+typedef enum QsMetalReplayRc {
+    QS_METAL_RC_OK = 0,
+    QS_METAL_RC_BAD_ARG = -1,
+    QS_METAL_RC_SLOT_OVERFLOW = -2,
+    QS_METAL_RC_BAD_SHAPE = -3,
+} QsMetalReplayRc;
+
+typedef enum QsMetalBarrierMode {
+    QS_METAL_BARRIER_SCHEDULED = 0,
+    QS_METAL_BARRIER_NONE = 1,
+    QS_METAL_BARRIER_ALL = 2,
+} QsMetalBarrierMode;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -130,7 +148,7 @@ typedef struct {
 
 QS_HIDDEN void qs_encoder_set_pso(void* enc, void* pso);
 QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32_t index);
-QS_HIDDEN void qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_index, uint32_t count);
+QS_HIDDEN int qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_index, uint32_t count);
 QS_HIDDEN int qs_encoder_replay_batch(
     void* enc,
     const QsMetalReplayCmd* cmds,
