@@ -1,0 +1,10 @@
+# Inputs of the stock MLX oracle (scripts/abi/oracle.sh), one profile per mlx-c variant compiled
+# against the pinned mlx-metal wheel: step 0 is the mlx-c commit; steps 1.. are patch files under
+# scripts/abi/mlx-c-patches/, applied in step order, each checked against its SHA-256.
+# `quicksilver` is the mlx-c that scripts/check-mlx-abi.sh pins; its one patch passes MLX 0.33.0's
+# defaults at the two call sites where 0.33.0 added C++ parameters (mlx-c 3a68346 targets v0.32.5).
+# oracle.sh checks each `/* default of <header> <function>(<param>) */` in a patch against the wheel.
+# Columns: profile	step	kind	value	sha256
+profile	step	kind	value	sha256
+quicksilver	0	mlx-c	3a6834635226a4c3d72135ade8a5cbc8fd2cfd76	-
+quicksilver	1	patch	mlx-c-patches/3a68346-mlx-0.33.0-defaults.patch	4ebae5e474d774dcc8183cc32c7d10906ef7a8df567ac9c0c8505a9149e6f2ed
