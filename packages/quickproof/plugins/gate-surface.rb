@@ -92,18 +92,26 @@ module QuickProof
       out
     end
 
-    def self.check_git(repo:, base:, head:)
-      mb_out, mb_err, mb_st = Open3.capture3('git', '-C', repo, 'merge-base', base, head)
-      raise ArgumentError, "git merge-base #{base} #{head} failed: #{mb_err.strip}" unless mb_st.success?
+    def self.check_git(repo:, base:, head:, job_nonce: nil)
+      head_out, head_err, head_st = Open3.capture3('git', '-C', repo, 'rev-parse', '--verify', "#{head}^{commit}")
+      raise ArgumentError, "git rev-parse #{head} failed: #{head_err.strip}" unless head_st.success?
+      head_oid = head_out.strip
+
+      mb_out, mb_err, mb_st = Open3.capture3('git', '-C', repo, 'merge-base', base, head_oid)
+      raise ArgumentError, "git merge-base #{base} #{head_oid} failed: #{mb_err.strip}" unless mb_st.success?
       mb = mb_out.strip
 
-      diff_out, diff_err, diff_st = Open3.capture3('git', '-C', repo, 'diff', '-z', '--no-renames', '--name-only', mb, head)
-      raise ArgumentError, "git diff #{mb}..#{head} failed: #{diff_err.strip}" unless diff_st.success?
+      diff_out, diff_err, diff_st = Open3.capture3('git', '-C', repo, 'diff', '-z', '--no-renames', '--name-only', mb, head_oid)
+      raise ArgumentError, "git diff #{mb}..#{head_oid} failed: #{diff_err.strip}" unless diff_st.success?
       changed = diff_out.split("\0").reject(&:empty?).map { |p| p.dup.force_encoding(Encoding::UTF_8) }
 
       base_pol = git_blob_or_nil(repo, mb, Policy::FILE_NAME)
-      head_pol = git_blob_or_nil(repo, head, Policy::FILE_NAME)
-      check(changed, base_policy_text: base_pol, head_policy_text: head_pol)
+      head_pol = git_blob_or_nil(repo, head_oid, Policy::FILE_NAME)
+      res = check(changed, base_policy_text: base_pol, head_policy_text: head_pol)
+      res['base_sha'] = mb
+      res['head_sha'] = head_oid
+      res['job_nonce'] = job_nonce if job_nonce && !job_nonce.empty?
+      res
     end
   end
 end
@@ -124,6 +132,7 @@ if $PROGRAM_NAME == __FILE__
   base_policy_path = nil
   head_policy_path = nil
   json_out = nil
+  job_nonce = ENV['GATE_JOB_NONCE']
 
   until ARGV.empty?
     arg = ARGV.shift
@@ -135,6 +144,7 @@ if $PROGRAM_NAME == __FILE__
     when '--base-policy' then base_policy_path = ARGV.shift or gs_usage!
     when '--head-policy' then head_policy_path = ARGV.shift or gs_usage!
     when '--json-out' then json_out = ARGV.shift or gs_usage!
+    when '--job-nonce' then job_nonce = ARGV.shift or gs_usage!
     else gs_usage!
     end
   end
@@ -147,7 +157,7 @@ if $PROGRAM_NAME == __FILE__
             hp = head_policy_path ? File.read(head_policy_path) : nil
             QuickProof::GateSurface.check(files, base_policy_text: bp, head_policy_text: hp)
           elsif base && head
-            QuickProof::GateSurface.check_git(repo: repo, base: base, head: head)
+            QuickProof::GateSurface.check_git(repo: repo, base: base, head: head, job_nonce: job_nonce)
           else
             gs_usage!
           end

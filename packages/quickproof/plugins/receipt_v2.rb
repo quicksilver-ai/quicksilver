@@ -32,6 +32,7 @@ module QuickProof
       packages/quickproof/pipeline.json
       packages/quickproof/plugins/gate-surface.rb
       packages/quickproof/plugins/policy.rb
+      packages/quickproof/plugins/post-verdict-status.rb
       packages/quickproof/plugins/receipt.rb
       packages/quickproof/plugins/receipt_v2.rb
       packages/quickproof/plugins/receipt-test.rb
@@ -240,9 +241,9 @@ module QuickProof
       data = JSON.parse(json_str)
       raise ArgumentError, 'generators payload must be an object' unless data.is_a?(Hash)
       raise ArgumentError, 'invalid generators schema' unless data['schema'] == GENERATORS_SCHEMA
-      if data.key?('ok') && data['ok'] != true
+      unless data['ok'] == true
         errs = data['errors'].is_a?(Array) ? data['errors'].join('; ') : data['errors'].to_s
-        raise ArgumentError, "generators payload reported ok=#{data['ok'].inspect}#{errs.empty? ? '' : ": #{errs}"}"
+        raise ArgumentError, "generators payload must have ok=true (got #{data['ok'].inspect})#{errs.empty? ? '' : ": #{errs}"}"
       end
       if data.key?('errors')
         unless data['errors'].is_a?(Array) && data['errors'].empty?

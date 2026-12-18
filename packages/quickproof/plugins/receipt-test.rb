@@ -3,6 +3,7 @@ require "fileutils"
 require "open3"
 require_relative 'receipt'
 require_relative 'gate-surface'
+require_relative 'post-verdict-status'
 Dir.mktmpdir do |dir|
   bytes = File.binread(File.join(__dir__,'example/pipeline.json'))
   spec = JSON.parse(bytes)
@@ -316,6 +317,12 @@ l_kind.register_generator('ast_kernels', tool: tool_meta, obligations: [make_v2_
 abort 'reuse_from_base must reject policy_claim_kind drift' unless l_kind.reuse_from_base(proved_doc) == 0 && !l_kind.fold['passed']
 expect_v2_error('reuse-bad-schema') { reused_ledger.reuse_from_base({'schema' => 'wrong', 'obligations' => []}) }
 
+expect_v2_error('generators-absent-ok') do
+  QuickProof::ReceiptV2.from_generators_json(
+    JSON.generate({'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA, 'generators' => {}}),
+    policy: test_policy
+  )
+end
 expect_v2_error('generators-ok-false') do
   QuickProof::ReceiptV2.from_generators_json(
     JSON.generate({'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA, 'ok' => false, 'errors' => ['failed metallib'], 'generators' => {}}),
@@ -336,6 +343,7 @@ end
   packages/quickproof/pipeline.json
   packages/quickproof/plugins/gate-surface.rb
   packages/quickproof/plugins/policy.rb
+  packages/quickproof/plugins/post-verdict-status.rb
   packages/quickproof/plugins/receipt.rb
   packages/quickproof/plugins/receipt_v2.rb
   packages/quickproof/plugins/verify-receipt.rb
@@ -391,6 +399,7 @@ abort 'deleted policy.tsv passed' if gs_deleted_pol['ok']
 
 gen_payload = {
   'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+  'ok' => true,
   'generators' => QuickProof::ReceiptV2::REQUIRED_GENERATORS.each_with_object({}) do |g, h|
     h[g] = {'tool' => tool_meta, 'count' => 1, 'obligations' => [make_v2_ob("#{g}:u1", "qs_#{g}_u1")]}
   end
@@ -418,7 +427,14 @@ Dir.mktmpdir do |dir|
   File.write(bad_ok_file, JSON.generate(gen_payload.merge('ok' => false, 'errors' => ['collect failed'])))
   _, bad_ok_err, bad_ok_st = Open3.capture3('ruby', cli, '--v2-fold', bad_ok_file, '--policy', QuickProof::Policy.default_path)
   abort 'CLI folded generators payload with ok=false' if bad_ok_st.success?
-  abort "missing ok=false error: #{bad_ok_err}" unless bad_ok_err.include?('ok=false')
+  abort "missing ok=false error: #{bad_ok_err}" unless bad_ok_err.include?('ok=true')
+
+  no_ok_file = File.join(dir, 'gens_no_ok.json')
+  no_ok_payload = gen_payload.reject { |k, _| k == 'ok' }
+  File.write(no_ok_file, JSON.generate(no_ok_payload))
+  _, no_ok_err, no_ok_st = Open3.capture3('ruby', cli, '--v2-fold', no_ok_file, '--policy', QuickProof::Policy.default_path)
+  abort 'CLI folded generators payload with absent ok' if no_ok_st.success?
+  abort "missing absent-ok error: #{no_ok_err}" unless no_ok_err.include?('ok=true')
 
   fail_status_file = File.join(dir, 'fail_status.json')
   _, ferr, fst = Open3.capture3('ruby', cli, '--failure-status', 'fold crashed: bad JSON', '--status-json', fail_status_file)
@@ -433,6 +449,7 @@ Dir.mktmpdir do |dir|
   reuse_gen_file = File.join(dir, 'reuse_gens.json')
   File.write(reuse_gen_file, JSON.generate({
     'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+    'ok' => true,
     'generators' => QuickProof::ReceiptV2::REQUIRED_GENERATORS.each_with_object({}) do |g, h|
       h[g] = {'tool' => tool_meta, 'obligations' => [make_v2_ob("#{g}:req", "req/#{g}"), make_v2_ob("#{g}:opt", "opt/#{g}"), make_v2_ob("#{g}:dev", "dev_opt/#{g}")]}
     end
@@ -461,6 +478,7 @@ Dir.mktmpdir do |dir|
   gen_req_file = File.join(dir, 'gens_with_required.json')
   bad_req_payload = {
     'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+    'ok' => true,
     'generators' => {'ast_kernels' => {'tool' => tool_meta, 'obligations' => [make_v2_ob('k1', 'qs_a').merge('required' => false)]}}
   }
   File.write(gen_req_file, JSON.generate(bad_req_payload))
@@ -471,6 +489,7 @@ Dir.mktmpdir do |dir|
   gen_cat_file = File.join(dir, 'gens_with_category.json')
   bad_cat_payload = {
     'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+    'ok' => true,
     'generators' => {'ast_kernels' => {'tool' => tool_meta, 'obligations' => [make_v2_ob('k1', 'qs_a').merge('category' => 'code')]}}
   }
   File.write(gen_cat_file, JSON.generate(bad_cat_payload))
@@ -481,6 +500,7 @@ Dir.mktmpdir do |dir|
   uncov_file = File.join(dir, 'gens_uncovered.json')
   uncov_payload = {
     'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+    'ok' => true,
     'generators' => {'ast_kernels' => {'tool' => tool_meta, 'obligations' => [make_v2_ob('k1', 'uncovered_unit')]}}
   }
   File.write(uncov_file, JSON.generate(uncov_payload))
@@ -492,6 +512,7 @@ Dir.mktmpdir do |dir|
   File.write(opt_policy_file, "unit_glob\tclaim_kind\trequired\nopt/*\toptional\tno\n")
   opt_gen_payload = {
     'schema' => QuickProof::ReceiptV2::GENERATORS_SCHEMA,
+    'ok' => true,
     'generators' => QuickProof::ReceiptV2::REQUIRED_GENERATORS.each_with_object({}) do |g, h|
       h[g] = {'tool' => tool_meta, 'count' => 1, 'obligations' => [make_v2_ob("#{g}:opt", "opt/#{g}")]}
     end
@@ -572,5 +593,77 @@ Dir.mktmpdir do |dir|
   utf8_sha = run_git.call('rev-parse', 'HEAD')
   utf8_out, _, utf8_st = Open3.capture3('ruby', gs_cli, '--base', base_sha, '--head', utf8_sha, '--repo', repo_dir)
   abort "gate-surface missed non-ASCII workflow path: #{utf8_out}" if utf8_st.success? || !utf8_out.include?(".github/workflows/r\u00e9lease.yml")
+
+  pvs_cli = File.join(__dir__, 'post-verdict-status.rb')
+  status_store = File.join(dir, 'status_store.json')
+  green_status_file = File.join(dir, 'green_status.json')
+  File.write(green_status_file, JSON.generate({'context' => 'verdict', 'state' => 'success', 'description' => 'proved (5/5 code proved)'}))
+
+  mix_gs_json = File.join(dir, 'mix_gs.json')
+  nonce1 = 'nonce-job-1'
+  _, _, mix_gs_st = Open3.capture3('ruby', gs_cli, '--base', base_sha, '--head', mix_sha, '--repo', repo_dir, '--job-nonce', nonce1, '--json-out', mix_gs_json)
+  abort 'expected mixed PR gate-surface to exit 1' if mix_gs_st.success?
+
+  _, p1_err, p1_st = Open3.capture3('ruby', pvs_cli, '--event', 'pull_request_target', '--target-sha', mix_sha,
+                                    '--status-json', green_status_file, '--gate-surface-json', mix_gs_json,
+                                    '--job-nonce', nonce1, '--dry-run-store', status_store)
+  abort "PR post-verdict-status failed: #{p1_err}" unless p1_st.success?
+  stored = JSON.parse(File.read(status_store))
+  abort "mixed PR must force verdict=failure: #{stored.inspect}" unless stored.dig(mix_sha, 'verdict', 'state') == 'failure'
+  pr_verdict_before = stored.dig(mix_sha, 'verdict').dup
+
+  [
+    ['workflow_dispatch', ''],
+    ['workflow_run', 'workflow_dispatch'],
+    ['workflow_run', 'push'],
+    ['push', '']
+  ].each do |ev, wf_ev|
+    _, np_err, np_st = Open3.capture3('ruby', pvs_cli, '--event', ev, '--workflow-run-event', wf_ev,
+                                      '--target-sha', mix_sha, '--status-json', green_status_file,
+                                      '--dry-run-store', status_store)
+    abort "non-PR trigger #{ev}/#{wf_ev} failed: #{np_err}" unless np_st.success?
+    after = JSON.parse(File.read(status_store))
+    abort "non-PR trigger #{ev}/#{wf_ev} altered PR verdict status!" unless after.dig(mix_sha, 'verdict') == pr_verdict_before
+    abort "non-PR trigger #{ev}/#{wf_ev} did not use verdict/report" unless after.dig(mix_sha, 'verdict/report', 'state') == 'success'
+
+    _, _, forced_st = Open3.capture3('ruby', pvs_cli, '--event', ev, '--workflow-run-event', wf_ev,
+                                     '--target-sha', mix_sha, '--status-json', green_status_file,
+                                     '--context', 'verdict', '--dry-run-store', status_store)
+    abort "non-PR trigger #{ev}/#{wf_ev} allowed explicit verdict context" if forced_st.success?
+  end
+
+  _, _, no_gs_st = Open3.capture3('ruby', pvs_cli, '--event', 'pull_request_target', '--target-sha', mix_sha,
+                                  '--status-json', green_status_file, '--job-nonce', nonce1, '--dry-run-store', status_store)
+  abort 'PR post-verdict-status accepted missing gate-surface.json' if no_gs_st.success?
+
+  _, _, bad_nonce_st = Open3.capture3('ruby', pvs_cli, '--event', 'pull_request_target', '--target-sha', mix_sha,
+                                      '--status-json', green_status_file, '--gate-surface-json', mix_gs_json,
+                                      '--job-nonce', 'wrong-nonce', '--dry-run-store', status_store)
+  abort 'PR post-verdict-status accepted stale job_nonce' if bad_nonce_st.success?
+
+  _, _, bad_sha_st = Open3.capture3('ruby', pvs_cli, '--event', 'pull_request_target', '--target-sha', gate_sha,
+                                    '--status-json', green_status_file, '--gate-surface-json', mix_gs_json,
+                                    '--job-nonce', nonce1, '--dry-run-store', status_store)
+  abort 'PR post-verdict-status accepted gate-surface for wrong SHA' if bad_sha_st.success?
+
+  ok_gs_json = File.join(dir, 'ok_gs.json')
+  nonce2 = 'nonce-job-2'
+  _, _, ok_gs_st = Open3.capture3('ruby', gs_cli, '--base', base_sha, '--head', gate_sha, '--repo', repo_dir, '--job-nonce', nonce2, '--json-out', ok_gs_json)
+  abort 'expected gate-only PR gate-surface to exit 0' unless ok_gs_st.success?
+  _, pr_wf_err, pr_wf_st = Open3.capture3('ruby', pvs_cli, '--event', 'workflow_run', '--workflow-run-event', 'pull_request',
+                                          '--target-sha', gate_sha, '--status-json', green_status_file,
+                                          '--gate-surface-json', ok_gs_json, '--job-nonce', nonce2, '--dry-run-store', status_store)
+  abort "PR workflow_run with same-job gate-surface failed: #{pr_wf_err}" unless pr_wf_st.success?
+  after_ok = JSON.parse(File.read(status_store))
+  abort 'PR workflow_run did not write verdict=success' unless after_ok.dig(gate_sha, 'verdict', 'state') == 'success'
+
+  wf_dir = File.expand_path('../../../.github/workflows', __dir__)
+  if File.directory?(wf_dir)
+    Dir.glob(File.join(wf_dir, '*.yml')).sort.each do |wf|
+      next if File.basename(wf) == 'verdict.yml'
+      body = File.read(wf)
+      abort "non-verdict workflow #{File.basename(wf)} writes commit statuses" if body.include?('statuses/') || body =~ /statuses:\s*write/
+    end
+  end
 end
 puts 'Receipt v2 ledger checks passed'
