@@ -110,8 +110,14 @@ BF16_ERR_RE="invalid operands to binary expression|no match for .operator\\*"
 FAST_PRECISE_ERR_RE="QS_FAST_MATH is forbidden when QS_REQUIRE_PRECISE is set"
 
 if [ "$MODE" = "metal" ]; then
-    METAL_BIN="$(xcrun -sdk macosx --find metal)"
-    METALLIB_BIN="$(xcrun -sdk macosx --find metallib)"
+    FETCH_PINNED="${ROOT_DIR}/scripts/ci/fetch-pinned.sh"
+    VERIFY_OUT="$(bash "$FETCH_PINNED" --verify metal-toolchain)"
+    IFS=$'\t' read -r METAL_BIN METALLIB_BIN _ METAL_FULL_VER _ <<< "$VERIFY_OUT"
+    if [ -z "$METAL_BIN" ] || [ -z "$METALLIB_BIN" ] || [ -z "$METAL_FULL_VER" ]; then
+        echo "[kg-aot] ERROR: fetch-pinned.sh --verify metal-toolchain returned incomplete output" >&2
+        exit 1
+    fi
+    echo "[kg-aot] Metal toolchain verified: ${METAL_FULL_VER} (${METAL_BIN})"
     idx=0
     for KSRC in "${KERNEL_SRCS[@]}"; do
         idx=$((idx + 1))

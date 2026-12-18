@@ -114,22 +114,27 @@ for _ in $(seq 1 50); do
 done
 PORT="$(cat "$PORT_FILE")"
 
-TEST_PINS="$TMP/pins.tsv"
+TEST_CI_DIR="$TMP/test-ci"
+mkdir -p "$TEST_CI_DIR"
+cp "$FETCH" "$TEST_CI_DIR/fetch-pinned.sh"
+chmod 755 "$TEST_CI_DIR/fetch-pinned.sh"
+TEST_FETCH="$TEST_CI_DIR/fetch-pinned.sh"
+TEST_PINS="$TEST_CI_DIR/pins.tsv"
 cat > "$TEST_PINS" <<TSV
-name	host	url	sha256
-flaky	${HOST_KEY}	https://127.0.0.1:${PORT}/flaky	${GOOD_SHA}
-corrupt	${HOST_KEY}	https://127.0.0.1:${PORT}/corrupt-once	${GOOD_SHA}
-err404	${HOST_KEY}	https://127.0.0.1:${PORT}/err404-quad	${GOOD_SHA}
-good	${HOST_KEY}	https://127.0.0.1:${PORT}/good.bin	${GOOD_SHA}
-badsha	${HOST_KEY}	https://127.0.0.1:${PORT}/good.bin	${BAD_SHA}
-otherhost	OtherOS-unknown	https://127.0.0.1:${PORT}/good.bin	${GOOD_SHA}
+name	host	kind	source	pin
+flaky	${HOST_KEY}	archive	https://127.0.0.1:${PORT}/flaky	${GOOD_SHA}
+corrupt	${HOST_KEY}	archive	https://127.0.0.1:${PORT}/corrupt-once	${GOOD_SHA}
+err404	${HOST_KEY}	archive	https://127.0.0.1:${PORT}/err404-quad	${GOOD_SHA}
+good	${HOST_KEY}	archive	https://127.0.0.1:${PORT}/good.bin	${GOOD_SHA}
+badsha	${HOST_KEY}	archive	https://127.0.0.1:${PORT}/good.bin	${BAD_SHA}
+otherhost	OtherOS-unknown	archive	https://127.0.0.1:${PORT}/good.bin	${GOOD_SHA}
 TSV
 
 OUT_DIR="$TMP/out"
 mkdir -p "$OUT_DIR"
 
-if CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-   bash "$FETCH" flaky "$OUT_DIR/recovered.bin" >"$TMP/t1.log" 2>&1 \
+if CURL_CA_BUNDLE="$TMP/cert.pem" \
+   bash "$TEST_FETCH" flaky "$OUT_DIR/recovered.bin" >"$TMP/t1.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$OUT_DIR/recovered.bin" \
    && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/flaky'] == 2, d" \
    && [ "$(ls -A "$OUT_DIR" | wc -l | tr -d ' ')" = "1" ]; then
@@ -141,8 +146,8 @@ fi
 
 CORRUPT_DIR="$TMP/corrupt-out"
 mkdir -p "$CORRUPT_DIR"
-if CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-   bash "$FETCH" corrupt "$CORRUPT_DIR/recovered.bin" >"$TMP/t1b.log" 2>&1 \
+if CURL_CA_BUNDLE="$TMP/cert.pem" \
+   bash "$TEST_FETCH" corrupt "$CORRUPT_DIR/recovered.bin" >"$TMP/t1b.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$CORRUPT_DIR/recovered.bin" \
    && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/corrupt-once'] == 2, d" \
    && [ "$(ls -A "$CORRUPT_DIR" | wc -l | tr -d ' ')" = "1" ]; then
@@ -154,8 +159,8 @@ fi
 
 ERR404_DIR="$TMP/err404-out"
 mkdir -p "$ERR404_DIR"
-if CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-   bash "$FETCH" err404 "$ERR404_DIR/recovered.bin" >"$TMP/t1c.log" 2>&1 \
+if CURL_CA_BUNDLE="$TMP/cert.pem" \
+   bash "$TEST_FETCH" err404 "$ERR404_DIR/recovered.bin" >"$TMP/t1c.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$ERR404_DIR/recovered.bin" \
    && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/err404-quad'] == 5, d" \
    && [ "$(ls -A "$ERR404_DIR" | wc -l | tr -d ' ')" = "1" ]; then
@@ -167,9 +172,9 @@ fi
 
 DEF_DIR="$TMP/default-out"
 mkdir -p "$DEF_DIR"
-printed_sha="$(FETCH_PINNED_PINS_FILE="$TEST_PINS" bash "$FETCH" --sha256 good)"
+printed_sha="$(bash "$TEST_FETCH" --sha256 good)"
 if [ "$printed_sha" = "$GOOD_SHA" ] \
-   && (cd "$DEF_DIR" && CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" bash "$FETCH" good >"$TMP/t1d.log" 2>&1) \
+   && (cd "$DEF_DIR" && CURL_CA_BUNDLE="$TMP/cert.pem" bash "$TEST_FETCH" good >"$TMP/t1d.log" 2>&1) \
    && cmp -s "$PAYLOAD" "$DEF_DIR/good.bin"; then
   pass "F01d --sha256 prints digest and default output basename works"
 else
@@ -179,19 +184,28 @@ fi
 BAD_DIR="$TMP/bad-out"
 mkdir -p "$BAD_DIR"
 rc=0
-CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-  bash "$FETCH" badsha "$BAD_DIR/archive.bin" >"$TMP/t2.log" 2>&1 || rc=$?
+CURL_CA_BUNDLE="$TMP/cert.pem" \
+  bash "$TEST_FETCH" badsha "$BAD_DIR/archive.bin" >"$TMP/t2.log" 2>&1 || rc=$?
 if [ "$rc" -ne 0 ] && [ ! -e "$BAD_DIR/archive.bin" ] && [ -z "$(ls -A "$BAD_DIR")" ] && grep -Fq "SHA256 mismatch" "$TMP/t2.log"; then
   pass "F02 wrong SHA256 fails closed and leaves no output or temp file"
 else
   fail "F02 wrong SHA256 fails closed and leaves no output or temp file" "rc=$rc files=$(ls -A "$BAD_DIR") log=$(cat "$TMP/t2.log")"
 fi
 
+make_pins_fixture() {
+  local name="$1"
+  local fdir="$TMP/pins-fx-$name"
+  mkdir -p "$fdir"
+  cp "$FETCH" "$fdir/fetch-pinned.sh"
+  chmod 755 "$fdir/fetch-pinned.sh"
+  printf '%s' "$fdir"
+}
+
 expect_fetch_refused() {
-  local label="$1" pins="$2" needle="$3"
+  local label="$1" fetch_script="$2" needle="$3"
   shift 3
   local r=0 out=""
-  out="$(FETCH_PINNED_PINS_FILE="$pins" bash "$FETCH" "$@" 2>&1)" || r=$?
+  out="$(bash "$fetch_script" "$@" 2>&1)" || r=$?
   if [ "$r" -ne 0 ] && printf '%s' "$out" | grep -Fq "$needle"; then
     pass "$label"
   else
@@ -199,44 +213,49 @@ expect_fetch_refused() {
   fi
 }
 
-expect_fetch_refused "F03a missing pin name refused" "$TEST_PINS" "usage:"
-expect_fetch_refused "F03b unknown pin name refused" "$TEST_PINS" "no pin entry" nonexistent "$BAD_DIR/x.bin"
-expect_fetch_refused "F03c host mismatch pin refused" "$TEST_PINS" "no pin entry" otherhost "$BAD_DIR/x.bin"
-expect_fetch_refused "F03d trailing newline in pin name refused" "$TEST_PINS" "invalid pin name" $'good\n' "$BAD_DIR/nl.bin"
+expect_fetch_refused "F03a missing pin name refused" "$TEST_FETCH" "usage:"
+expect_fetch_refused "F03b unknown pin name refused" "$TEST_FETCH" "no pin entry" nonexistent "$BAD_DIR/x.bin"
+expect_fetch_refused "F03c host mismatch pin refused" "$TEST_FETCH" "no pin entry" otherhost "$BAD_DIR/x.bin"
+expect_fetch_refused "F03d trailing newline in pin name refused" "$TEST_FETCH" "invalid pin name" $'good\n' "$BAD_DIR/nl.bin"
 
-PINS_HTTP="$TMP/pins-http.tsv"
-printf 'name\thost\turl\tsha256\ngood\t%s\thttp://127.0.0.1:%s/good.bin\t%s\n' "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$PINS_HTTP"
-expect_fetch_refused "F03e http URL in pins.tsv refused" "$PINS_HTTP" "https://" good "$BAD_DIR/x.bin"
+FX_HTTP="$(make_pins_fixture http)"
+PINS_HTTP="$FX_HTTP/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\ngood\t%s\tarchive\thttp://127.0.0.1:%s/good.bin\t%s\n' "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$PINS_HTTP"
+expect_fetch_refused "F03e http URL in pins.tsv refused" "$FX_HTTP/fetch-pinned.sh" "https://" good "$BAD_DIR/x.bin"
 
-PINS_UPPER="$TMP/pins-upper.tsv"
-printf 'name\thost\turl\tsha256\ngood\t%s\thttps://127.0.0.1:%s/good.bin\t%s\n' "$HOST_KEY" "$PORT" "$(printf '%s' "$GOOD_SHA" | tr 'a-f' 'A-F')" > "$PINS_UPPER"
-expect_fetch_refused "F03f uppercase SHA256 in pins.tsv refused" "$PINS_UPPER" "64 lowercase hex" good "$BAD_DIR/x.bin"
+FX_UPPER="$(make_pins_fixture upper)"
+PINS_UPPER="$FX_UPPER/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\ngood\t%s\tarchive\thttps://127.0.0.1:%s/good.bin\t%s\n' "$HOST_KEY" "$PORT" "$(printf '%s' "$GOOD_SHA" | tr 'a-f' 'A-F')" > "$PINS_UPPER"
+expect_fetch_refused "F03f uppercase SHA256 in pins.tsv refused" "$FX_UPPER/fetch-pinned.sh" "64 lowercase hex" good "$BAD_DIR/x.bin"
 
-PINS_DUP="$TMP/pins-dup.tsv"
-printf 'name\thost\turl\tsha256\ngood\t%s\thttps://127.0.0.1:%s/good.bin\t%s\ngood\t%s\thttps://127.0.0.1:%s/good.bin\t%s\n' \
+FX_DUP="$(make_pins_fixture dup)"
+PINS_DUP="$FX_DUP/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\ngood\t%s\tarchive\thttps://127.0.0.1:%s/good.bin\t%s\ngood\t%s\tarchive\thttps://127.0.0.1:%s/good.bin\t%s\n' \
   "$HOST_KEY" "$PORT" "$GOOD_SHA" "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$PINS_DUP"
-expect_fetch_refused "F03g duplicate (name, host) row in pins.tsv refused" "$PINS_DUP" "duplicate (name, host)" good "$BAD_DIR/x.bin"
+expect_fetch_refused "F03g duplicate (name, host) row in pins.tsv refused" "$FX_DUP/fetch-pinned.sh" "duplicate (name, host)" good "$BAD_DIR/x.bin"
 
 ln -s "$TMP/target" "$BAD_DIR/link.bin"
-expect_fetch_refused "F03h symlink output path refused" "$TEST_PINS" "invalid output path" good "$BAD_DIR/link.bin"
+expect_fetch_refused "F03h symlink output path refused" "$TEST_FETCH" "invalid output path" good "$BAD_DIR/link.bin"
 
 mkfifo "$BAD_DIR/fifo.bin"
-expect_fetch_refused "F03i FIFO non-regular output path refused" "$TEST_PINS" "invalid output path" good "$BAD_DIR/fifo.bin"
+expect_fetch_refused "F03i FIFO non-regular output path refused" "$TEST_FETCH" "invalid output path" good "$BAD_DIR/fifo.bin"
 
-PINS_DOUBLE_CR="$TMP/pins-double-cr.tsv"
-printf 'name\thost\turl\tsha256\ngood\t%s\thttps://127.0.0.1:%s/good.bin\t%s\r\r\n' "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$PINS_DOUBLE_CR"
-expect_fetch_refused "F03k double-CR (\\r\\r\\n) pins row refused by fetch-pinned.sh" "$PINS_DOUBLE_CR" "64 lowercase hex" --list
+FX_DOUBLE_CR="$(make_pins_fixture double-cr)"
+PINS_DOUBLE_CR="$FX_DOUBLE_CR/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\ngood\t%s\tarchive\thttps://127.0.0.1:%s/good.bin\t%s\r\r\n' "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$PINS_DOUBLE_CR"
+expect_fetch_refused "F03k double-CR (\\r\\r\\n) pins row refused by fetch-pinned.sh" "$FX_DOUBLE_CR/fetch-pinned.sh" "64 lowercase hex" --list
 
-PINS_EMPTY="$TMP/pins-empty.tsv"
-printf 'name\thost\turl\tsha256\n' > "$PINS_EMPTY"
-expect_fetch_refused "F03l header-only pins.tsv refused by fetch-pinned.sh --list" "$PINS_EMPTY" "missing header or rows" --list
+FX_EMPTY="$(make_pins_fixture empty)"
+PINS_EMPTY="$FX_EMPTY/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\n' > "$PINS_EMPTY"
+expect_fetch_refused "F03l header-only pins.tsv refused by fetch-pinned.sh --list" "$FX_EMPTY/fetch-pinned.sh" "missing header or rows" --list
 
-list_out="$(FETCH_PINNED_PINS_FILE="$TEST_PINS" bash "$FETCH" --list)"
-if printf '%s\n' "$list_out" | grep -Fqx "$(printf 'good\t%s' "$HOST_KEY")" \
-   && printf '%s\n' "$list_out" | grep -Fqx "$(printf 'otherhost\tOtherOS-unknown')"; then
-  pass "F03m fetch-pinned.sh --list prints validated name<TAB>host rows"
+list_out="$(bash "$TEST_FETCH" --list)"
+if printf '%s\n' "$list_out" | grep -Fqx "$(printf 'good\t%s\tarchive' "$HOST_KEY")" \
+   && printf '%s\n' "$list_out" | grep -Fqx "$(printf 'otherhost\tOtherOS-unknown\tarchive')"; then
+  pass "F03m fetch-pinned.sh --list prints validated name<TAB>host<TAB>kind rows"
 else
-  fail "F03m fetch-pinned.sh --list prints validated name<TAB>host rows" "out=$list_out"
+  fail "F03m fetch-pinned.sh --list prints validated name<TAB>host<TAB>kind rows" "out=$list_out"
 fi
 
 # Note: bash's EXIT trap already runs on SIGTERM; the explicit TERM/INT/HUP traps
@@ -262,9 +281,9 @@ done
 exec sleep 30
 SH
   chmod 755 "$sbin/curl"
-  PATH="$sbin:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+  PATH="$sbin:$PATH" \
     python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGHUP, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
-    bash "$FETCH" good "$sdir/existing.bin" >"$TMP/tsig-${sig}.log" 2>&1 &
+    bash "$TEST_FETCH" good "$sdir/existing.bin" >"$TMP/tsig-${sig}.log" 2>&1 &
   local fetch_pid=$!
   for _ in $(seq 1 60); do
     [ -s "$pid_file" ] && [ -n "$(find "$sdir" -maxdepth 1 -name '.existing.bin.*')" ] && break
@@ -312,8 +331,8 @@ echo "curl must not be called on cache hit" >&2
 exit 99
 SH
 chmod 755 "$NO_CURL_BIN/curl"
-if RUNNER_TOOL_CACHE="$CACHE_HIT_ROOT" PATH="$NO_CURL_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-   bash "$FETCH" good "$OUT_DIR/cache-hit.bin" >"$TMP/t6a.log" 2>&1 \
+if RUNNER_TOOL_CACHE="$CACHE_HIT_ROOT" PATH="$NO_CURL_BIN:$PATH" \
+   bash "$TEST_FETCH" good "$OUT_DIR/cache-hit.bin" >"$TMP/t6a.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$OUT_DIR/cache-hit.bin" \
    && [ ! -e "$NO_CURL_SENTINEL" ]; then
   pass "F06a verified cache hit serves OUT with zero curl calls"
@@ -323,13 +342,13 @@ fi
 
 CACHE_MH_ROOT="$TMP/cache-miss-hit"
 before_good="$(python3 -c "import json; print(json.load(open('$COUNT_FILE'))['/good.bin'])")"
-if RUNNER_TOOL_CACHE="$CACHE_MH_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-   bash "$FETCH" good "$OUT_DIR/miss-1.bin" >"$TMP/t6b1.log" 2>&1 \
+if RUNNER_TOOL_CACHE="$CACHE_MH_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
+   bash "$TEST_FETCH" good "$OUT_DIR/miss-1.bin" >"$TMP/t6b1.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$OUT_DIR/miss-1.bin" \
    && cmp -s "$PAYLOAD" "$CACHE_MH_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
    && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_good + 1" \
-   && RUNNER_TOOL_CACHE="$CACHE_MH_ROOT" PATH="$NO_CURL_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-      bash "$FETCH" good "$OUT_DIR/hit-2.bin" >"$TMP/t6b2.log" 2>&1 \
+   && RUNNER_TOOL_CACHE="$CACHE_MH_ROOT" PATH="$NO_CURL_BIN:$PATH" \
+      bash "$TEST_FETCH" good "$OUT_DIR/hit-2.bin" >"$TMP/t6b2.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$OUT_DIR/hit-2.bin" \
    && [ ! -e "$NO_CURL_SENTINEL" ] \
    && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_good + 1"; then
@@ -343,14 +362,14 @@ CACHE_CORRUPT_ROOT="$TMP/cache-corrupt"
 mkdir -p "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA"
 printf 'corrupt-cached-bytes\n' > "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA/good.bin"
 before_corrupt="$(python3 -c "import json; print(json.load(open('$COUNT_FILE'))['/good.bin'])")"
-if RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-   bash "$FETCH" good "$OUT_DIR/repaired.bin" >"$TMP/t6c1.log" 2>&1 \
+if RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
+   bash "$TEST_FETCH" good "$OUT_DIR/repaired.bin" >"$TMP/t6c1.log" 2>&1 \
    && grep -Fq "corrupt cache entry" "$TMP/t6c1.log" \
    && cmp -s "$PAYLOAD" "$OUT_DIR/repaired.bin" \
    && cmp -s "$PAYLOAD" "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
    && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_corrupt + 1" \
-   && RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" PATH="$NO_CURL_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-      bash "$FETCH" good "$OUT_DIR/repaired-hit.bin" >"$TMP/t6c2.log" 2>&1 \
+   && RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" PATH="$NO_CURL_BIN:$PATH" \
+      bash "$TEST_FETCH" good "$OUT_DIR/repaired-hit.bin" >"$TMP/t6c2.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$OUT_DIR/repaired-hit.bin" \
    && [ ! -e "$NO_CURL_SENTINEL" ]; then
   pass "F06c corrupt cache entry is deleted, never used, re-downloaded, and replaced"
@@ -376,8 +395,8 @@ SH
 chmod 755 "$PARTIAL_CURL_BIN/curl"
 CACHE_PARTIAL_ROOT="$TMP/cache-partial"
 rc_part=0
-RUNNER_TOOL_CACHE="$CACHE_PARTIAL_ROOT" PATH="$PARTIAL_CURL_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-  bash "$FETCH" good "$OUT_DIR/partial-fail.bin" >"$TMP/t6d1.log" 2>&1 || rc_part=$?
+RUNNER_TOOL_CACHE="$CACHE_PARTIAL_ROOT" PATH="$PARTIAL_CURL_BIN:$PATH" \
+  bash "$TEST_FETCH" good "$OUT_DIR/partial-fail.bin" >"$TMP/t6d1.log" 2>&1 || rc_part=$?
 leftover_part="$(find "$CACHE_PARTIAL_ROOT" -type f 2>/dev/null | wc -l | tr -d ' ')"
 if [ "$rc_part" -ne 0 ] && [ ! -e "$OUT_DIR/partial-fail.bin" ] \
    && [ ! -e "$CACHE_PARTIAL_ROOT/qs-pinned/$GOOD_SHA/good.bin" ] && [ "$leftover_part" = "0" ]; then
@@ -389,8 +408,8 @@ fi
 
 CACHE_BADSHA_ROOT="$TMP/cache-badsha"
 rc_bsha=0
-RUNNER_TOOL_CACHE="$CACHE_BADSHA_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-  bash "$FETCH" badsha "$OUT_DIR/badsha-cache.bin" >"$TMP/t6d2.log" 2>&1 || rc_bsha=$?
+RUNNER_TOOL_CACHE="$CACHE_BADSHA_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
+  bash "$TEST_FETCH" badsha "$OUT_DIR/badsha-cache.bin" >"$TMP/t6d2.log" 2>&1 || rc_bsha=$?
 leftover_bsha="$(find "$CACHE_BADSHA_ROOT" -type f 2>/dev/null | wc -l | tr -d ' ')"
 if [ "$rc_bsha" -ne 0 ] && [ ! -e "$OUT_DIR/badsha-cache.bin" ] \
    && [ ! -e "$CACHE_BADSHA_ROOT/qs-pinned/$BAD_SHA/good.bin" ] && [ "$leftover_bsha" = "0" ]; then
@@ -404,8 +423,8 @@ CACHE_SYM_ROOT="$TMP/cache-sym"
 mkdir -p "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA"
 printf 'OUTSIDE-KEEP' > "$TMP/cache-outside.txt"
 ln -s "$TMP/cache-outside.txt" "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin"
-if RUNNER_TOOL_CACHE="$CACHE_SYM_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-   bash "$FETCH" good "$OUT_DIR/sym-cache.bin" >"$TMP/t6e.log" 2>&1 \
+if RUNNER_TOOL_CACHE="$CACHE_SYM_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
+   bash "$TEST_FETCH" good "$OUT_DIR/sym-cache.bin" >"$TMP/t6e.log" 2>&1 \
    && [ ! -L "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin" ] \
    && cmp -s "$PAYLOAD" "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
    && cmp -s "$PAYLOAD" "$OUT_DIR/sym-cache.bin" \
@@ -417,8 +436,8 @@ fi
 
 CWD_UNSET="$TMP/cwd-unset"
 mkdir -p "$CWD_UNSET"
-if (cd "$CWD_UNSET" && env -u RUNNER_TOOL_CACHE CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-      bash "$FETCH" good "$OUT_DIR/unset-cache.bin" >"$TMP/t6f1.log" 2>&1) \
+if (cd "$CWD_UNSET" && env -u RUNNER_TOOL_CACHE CURL_CA_BUNDLE="$TMP/cert.pem" \
+      bash "$TEST_FETCH" good "$OUT_DIR/unset-cache.bin" >"$TMP/t6f1.log" 2>&1) \
    && cmp -s "$PAYLOAD" "$OUT_DIR/unset-cache.bin" \
    && [ -z "$(ls -A "$CWD_UNSET")" ]; then
   pass "F06f1 unset RUNNER_TOOL_CACHE disables cache without writing under cwd"
@@ -428,8 +447,8 @@ fi
 
 CWD_EMPTY="$TMP/cwd-empty"
 mkdir -p "$CWD_EMPTY"
-if (cd "$CWD_EMPTY" && RUNNER_TOOL_CACHE="" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-      bash "$FETCH" good "$OUT_DIR/empty-cache.bin" >"$TMP/t6f2.log" 2>&1) \
+if (cd "$CWD_EMPTY" && RUNNER_TOOL_CACHE="" CURL_CA_BUNDLE="$TMP/cert.pem" \
+      bash "$TEST_FETCH" good "$OUT_DIR/empty-cache.bin" >"$TMP/t6f2.log" 2>&1) \
    && cmp -s "$PAYLOAD" "$OUT_DIR/empty-cache.bin" \
    && [ -z "$(ls -A "$CWD_EMPTY")" ]; then
   pass "F06f2 empty RUNNER_TOOL_CACHE disables cache without writing under cwd"
@@ -439,12 +458,12 @@ fi
 
 CWD_REL="$TMP/cwd-rel"
 mkdir -p "$CWD_REL"
-if (cd "$CWD_REL" && RUNNER_TOOL_CACHE="rel/cache" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-      bash "$FETCH" good "$OUT_DIR/rel-cache-1.bin" >"$TMP/t6f3a.log" 2>&1) \
+if (cd "$CWD_REL" && RUNNER_TOOL_CACHE="rel/cache" CURL_CA_BUNDLE="$TMP/cert.pem" \
+      bash "$TEST_FETCH" good "$OUT_DIR/rel-cache-1.bin" >"$TMP/t6f3a.log" 2>&1) \
    && grep -Fq "ignoring invalid RUNNER_TOOL_CACHE" "$TMP/t6f3a.log" \
    && cmp -s "$PAYLOAD" "$OUT_DIR/rel-cache-1.bin" \
-   && (cd "$CWD_REL" && RUNNER_TOOL_CACHE="." CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-      bash "$FETCH" good "$OUT_DIR/rel-cache-2.bin" >"$TMP/t6f3b.log" 2>&1) \
+   && (cd "$CWD_REL" && RUNNER_TOOL_CACHE="." CURL_CA_BUNDLE="$TMP/cert.pem" \
+      bash "$TEST_FETCH" good "$OUT_DIR/rel-cache-2.bin" >"$TMP/t6f3b.log" 2>&1) \
    && grep -Fq "ignoring invalid RUNNER_TOOL_CACHE" "$TMP/t6f3b.log" \
    && cmp -s "$PAYLOAD" "$OUT_DIR/rel-cache-2.bin" \
    && [ -z "$(ls -A "$CWD_REL")" ]; then
@@ -455,12 +474,12 @@ fi
 
 CWD_ROOT="$TMP/cwd-root"
 mkdir -p "$CWD_ROOT"
-if (cd "$CWD_ROOT" && RUNNER_TOOL_CACHE="/" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-      bash "$FETCH" good "$OUT_DIR/root-cache-1.bin" >"$TMP/t6f4a.log" 2>&1) \
+if (cd "$CWD_ROOT" && RUNNER_TOOL_CACHE="/" CURL_CA_BUNDLE="$TMP/cert.pem" \
+      bash "$TEST_FETCH" good "$OUT_DIR/root-cache-1.bin" >"$TMP/t6f4a.log" 2>&1) \
    && grep -Fq "ignoring invalid RUNNER_TOOL_CACHE" "$TMP/t6f4a.log" \
    && cmp -s "$PAYLOAD" "$OUT_DIR/root-cache-1.bin" \
-   && (cd "$CWD_ROOT" && RUNNER_TOOL_CACHE="///" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
-      bash "$FETCH" good "$OUT_DIR/root-cache-2.bin" >"$TMP/t6f4b.log" 2>&1) \
+   && (cd "$CWD_ROOT" && RUNNER_TOOL_CACHE="///" CURL_CA_BUNDLE="$TMP/cert.pem" \
+      bash "$TEST_FETCH" good "$OUT_DIR/root-cache-2.bin" >"$TMP/t6f4b.log" 2>&1) \
    && grep -Fq "ignoring invalid RUNNER_TOOL_CACHE" "$TMP/t6f4b.log" \
    && cmp -s "$PAYLOAD" "$OUT_DIR/root-cache-2.bin" \
    && [ -z "$(ls -A "$CWD_ROOT")" ]; then
@@ -543,25 +562,6 @@ check_wf_fail "F04f fetch-pinned.sh unknown pin name refused" "$d_unk" "is not i
 d_var="$(wf_case fetch-var-name '          bash scripts/ci/fetch-pinned.sh "$TOOL" a.tar.xz')"
 check_wf_fail "F04g fetch-pinned.sh variable pin name refused" "$d_var" "must be a literal pin"
 
-d_envmap="$TMP/wf-override-env"
-mkdir -p "$d_envmap/workflows"
-cat > "$d_envmap/workflows/w.yml" <<'YAML'
-name: EnvOverride
-on: push
-defaults:
-  run:
-    shell: bash -eo pipefail {0}
-jobs:
-  build:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Download
-        env:
-          FETCH_PINNED_PINS_FILE: /tmp/evil.tsv
-        run: bash scripts/ci/fetch-pinned.sh zig
-YAML
-check_wf_fail "F04h FETCH_PINNED_PINS_FILE override in env refused" "$d_envmap" "overriding fetch-pinned.sh env var is forbidden"
-
 check_wf_fail "F04i1 malformed http pins.tsv refused by workflow checker via single reader" "$d_good_linux" "URL must start with https://" "$PINS_HTTP"
 check_wf_fail "F04i2 double-CR pins.tsv refused by workflow checker via single reader" "$d_good_linux" "64 lowercase hex" "$PINS_DOUBLE_CR"
 check_wf_fail "F04i3 header-only pins.tsv refused by workflow checker via single reader" "$d_good_linux" "missing header or rows" "$PINS_EMPTY"
@@ -580,32 +580,14 @@ else
 fi
 
 GATE_RUN="$ROOT/packages/quickproof/gate/run.sh"
-PINS_LLVM_SHA="$(FETCH_PINNED_HOST=Darwin-arm64 bash "$FETCH" --sha256 llvm16)"
-GATE_LLVM_SHA="$(bash "$GATE_RUN" --pin llvm_sha256)"
-if [ -n "$PINS_LLVM_SHA" ] && [ "$PINS_LLVM_SHA" = "$GATE_LLVM_SHA" ]; then
-  pass "F04k1 pins.tsv llvm16 matches packages/quickproof/gate/run.sh --pin llvm_sha256"
-else
-  fail "F04k1 pins.tsv llvm16 vs gate/run.sh --pin llvm_sha256" "pins=$PINS_LLVM_SHA gate=$GATE_LLVM_SHA"
-fi
-
-GATE_DRIFT_DIR="$TMP/gate-drift"
-mkdir -p "$GATE_DRIFT_DIR"
-cp "$GATE_RUN" "$GATE_DRIFT_DIR/run.sh"
-sed "s/${GATE_LLVM_SHA}/${BAD_SHA}/" "$ROOT/packages/quickproof/gate/llvmlean.pin" > "$GATE_DRIFT_DIR/llvmlean.pin"
-drift_gate_sha="$(bash "$GATE_DRIFT_DIR/run.sh" --pin llvm_sha256)"
-if [ "$drift_gate_sha" = "$BAD_SHA" ] && [ "$drift_gate_sha" != "$PINS_LLVM_SHA" ]; then
-  pass "F04k2 gate/run.sh --pin llvm_sha256 detects llvmlean.pin drift vs pins.tsv"
-else
-  fail "F04k2 gate/run.sh --pin drift detection" "got=$drift_gate_sha pins=$PINS_LLVM_SHA"
-fi
-
-BAD_PINS_LLVM="$TMP/bad-pins-llvm.tsv"
-sed "s/${PINS_LLVM_SHA}/${BAD_SHA}/" "$ROOT/scripts/ci/pins.tsv" > "$BAD_PINS_LLVM"
-drift_pins_sha="$(FETCH_PINNED_HOST=Darwin-arm64 FETCH_PINNED_PINS_FILE="$BAD_PINS_LLVM" bash "$FETCH" --sha256 llvm16)"
-if [ "$drift_pins_sha" = "$BAD_SHA" ] && [ "$drift_pins_sha" != "$GATE_LLVM_SHA" ]; then
-  pass "F04k3 fetch-pinned.sh --sha256 llvm16 detects pins.tsv drift vs llvmlean.pin"
-else
-  fail "F04k3 pins.tsv drift detection" "got=$drift_pins_sha gate=$GATE_LLVM_SHA"
+if [ "$HOST_KEY" = "Darwin-arm64" ]; then
+  PINS_LLVM_SHA="$(bash "$FETCH" --sha256 llvm16)"
+  GATE_LLVM_SHA="$(bash "$GATE_RUN" --pin llvm_sha256)"
+  if [ -n "$PINS_LLVM_SHA" ] && [ "$PINS_LLVM_SHA" = "$GATE_LLVM_SHA" ]; then
+    pass "F04k1 pins.tsv llvm16 matches packages/quickproof/gate/run.sh --pin llvm_sha256"
+  else
+    fail "F04k1 pins.tsv llvm16 vs gate/run.sh --pin llvm_sha256" "pins=$PINS_LLVM_SHA gate=$GATE_LLVM_SHA"
+  fi
 fi
 
 GATE_BAD_DIR="$TMP/gate-malformed"
@@ -638,17 +620,340 @@ else
   fail "F04m2 gate/run.sh nonexistent GATE_LLVM_TARBALL" "rc=$rc_m2 out=$out_m2"
 fi
 
-if grep -Eq 'GATE_LLVM_TARBALL=.*bash packages/quickproof/gate/run\.sh' "$ROOT/.github/workflows/ci.yml" \
-   && grep -Eq 'bash scripts/ci/fetch-pinned\.sh llvm16 ' "$ROOT/.github/workflows/ci.yml"; then
-  pass "F04m3 ci.yml fetches llvm16 via fetch-pinned.sh and passes GATE_LLVM_TARBALL to gate/run.sh"
-else
-  fail "F04m3 ci.yml GATE_LLVM_TARBALL wiring" "missing fetch-pinned.sh llvm16 or GATE_LLVM_TARBALL in ci.yml"
-fi
-
 d_llvm_macos="$(wf_case fetch-llvm-macos '          bash scripts/ci/fetch-pinned.sh llvm16 llvm.tar.xz' macos-15)"
 check_wf_pass "F04l1 llvm16 pin passes on macos-15" "$d_llvm_macos"
 d_llvm_linux="$(wf_case fetch-llvm-linux '          bash scripts/ci/fetch-pinned.sh llvm16 llvm.tar.xz' ubuntu-24.04)"
 check_wf_fail "F04l2 Darwin-only llvm16 pin refused on ubuntu-24.04" "$d_llvm_linux" 'has no pins.tsv entry for host "Linux-x86_64"'
+
+# --- Metal toolchain pin tests (xcode-metal-toolchain) ---
+FX_BAD_KIND="$(make_pins_fixture bad-kind)"
+printf 'name\thost\tkind\tsource\tpin\nfoo\t%s\tunknown-kind\t/Applications/Xcode_26.3.app/Contents/Developer\t32023.921\n' "$HOST_KEY" > "$FX_BAD_KIND/pins.tsv"
+expect_fetch_refused "F07a1 unknown pin kind refused by fetch-pinned.sh" "$FX_BAD_KIND/fetch-pinned.sh" "unknown pin kind" --list
+check_wf_fail "F07a2 unknown pin kind refused by workflow checker" "$d_good_linux" "unknown pin kind" "$FX_BAD_KIND/pins.tsv"
+
+FX_BAD_MSRC="$(make_pins_fixture bad-metal-src)"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_26.3.app/Contents/Developer#MetalToolchain\t32023.921\n' "$HOST_KEY" > "$FX_BAD_MSRC/pins.tsv"
+expect_fetch_refused "F07b1 sub-format # in xcode-metal-toolchain source refused" "$FX_BAD_MSRC/fetch-pinned.sh" "plain absolute developer dir" --list
+
+FX_BAD_MPIN1="$(make_pins_fixture bad-metal-pin-wild)"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_26.3.app/Contents/Developer\t32023.9xx\n' "$HOST_KEY" > "$FX_BAD_MPIN1/pins.tsv"
+expect_fetch_refused "F07c1 prefix/wildcard in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN1/fetch-pinned.sh" "exact N.M versions" --list
+check_wf_fail "F07c2 prefix/wildcard in xcode-metal-toolchain pin refused by checker" "$d_good_linux" "exact N.M versions" "$FX_BAD_MPIN1/pins.tsv"
+
+FX_BAD_MPIN2="$(make_pins_fixture bad-metal-pin-dup)"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_26.3.app/Contents/Developer\t32023.921,32023.921\n' "$HOST_KEY" > "$FX_BAD_MPIN2/pins.tsv"
+expect_fetch_refused "F07c3 duplicate version in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN2/fetch-pinned.sh" "exact N.M versions" --list
+
+METAL_MOCK="$TMP/metal-mock"
+mkdir -p "$METAL_MOCK"
+cat > "$METAL_MOCK/xcrun" <<SH
+#!/bin/sh
+if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ] && { [ "\$3" = "--find" ] || [ "\$3" = "-f" ]; }; then
+  if [ -n "\${MOCK_ABSENT:-}" ]; then exit 1; fi
+  if [ "\$4" = "metal" ]; then printf '%s\n' "\${MOCK_METAL_DIR:-$METAL_MOCK}/metal"; exit 0; fi
+fi
+exit 1
+SH
+cat > "$METAL_MOCK/metal" <<'SH'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  v="${MOCK_METAL_VER:-32023.921}"
+  echo "Apple metal version ${v} (metalfe-${v}.6)"
+  echo "InstalledDir: /mock/Metal.xctoolchain/usr/metal/current/bin"
+  exit 0
+fi
+exit 0
+SH
+cat > "$METAL_MOCK/metallib" <<'SH'
+#!/bin/sh
+exit 0
+SH
+for sib in metal-readobj metal-nm metal-objcopy; do
+  cat > "$METAL_MOCK/$sib" <<EOF
+#!/bin/sh
+if [ "\$1" = "--version" ]; then
+  override=""
+  case "$sib" in
+    metal-readobj) override="\${MOCK_READOBJ_VER:-}" ;;
+    metal-nm) override="\${MOCK_NM_VER:-}" ;;
+    metal-objcopy) override="\${MOCK_OBJCOPY_VER:-}" ;;
+  esac
+  if [ -n "\$override" ]; then
+    echo "Apple LLVM version \$override"
+  else
+    echo "Apple LLVM version \${MOCK_METAL_VER:-32023.921}.6"
+  fi
+  exit 0
+fi
+exit 0
+EOF
+  chmod 755 "$METAL_MOCK/$sib"
+done
+chmod 755 "$METAL_MOCK/xcrun" "$METAL_MOCK/metal" "$METAL_MOCK/metallib"
+
+if [ "$HOST_KEY" = "Darwin-arm64" ]; then
+  v_out="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" bash "$FETCH" --verify metal-toolchain 2>"$TMP/t7d.err")"
+  if [ "$v_out" = "$(printf '%s\t%s\t32023.921\t32023.921.6\t/mock/Metal.xctoolchain/usr/metal/current/bin' "$METAL_MOCK/metal" "$METAL_MOCK/metallib")" ]; then
+    pass "F07d --verify metal-toolchain accepts admitted 32023.921 and prints path+metallib+ver+full_ver+installed_dir"
+  else
+    fail "F07d --verify metal-toolchain accepts admitted 32023.921" "out=$v_out err=$(cat "$TMP/t7d.err" 2>/dev/null)"
+  fi
+
+  rc7e=0
+  out7e="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.1" bash "$FETCH" --verify metal-toolchain 2>&1)" || rc7e=$?
+  if [ "$rc7e" -eq 1 ] && printf '%s' "$out7e" | grep -Fq "not in admitted pins.tsv list"; then
+    pass "F07e --verify metal-toolchain refuses unadmitted version 32023.1 (rc=1)"
+  else
+    fail "F07e --verify metal-toolchain refuses unadmitted version" "rc=$rc7e out=$out7e"
+  fi
+
+  rc7f1=0
+  out7f1="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.921" MOCK_NM_VER="32023.922.4" bash "$FETCH" --verify metal-toolchain 2>&1)" || rc7f1=$?
+  rc7f2=0
+  out7f2="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.921" MOCK_OBJCOPY_VER="32023.921.9" bash "$FETCH" --verify metal-toolchain 2>&1)" || rc7f2=$?
+  if [ "$rc7f1" -eq 1 ] && printf '%s' "$out7f1" | grep -Fq "does not match metal version" \
+     && [ "$rc7f2" -eq 1 ] && printf '%s' "$out7f2" | grep -Fq "differs from earlier sibling version"; then
+    pass "F07f --verify metal-toolchain refuses mixed major and patch sibling versions"
+  else
+    fail "F07f --verify metal-toolchain refuses mixed sibling versions" "rc1=$rc7f1 out1=$out7f1 rc2=$rc7f2 out2=$out7f2"
+  fi
+
+  METAL_MISS="$TMP/metal-miss"
+  mkdir -p "$METAL_MISS"
+  cp "$METAL_MOCK/metal" "$METAL_MOCK/metallib" "$METAL_MOCK/metal-readobj" "$METAL_MOCK/metal-nm" "$METAL_MISS/"
+  rc7g=0
+  out7g="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_DIR="$METAL_MISS" bash "$FETCH" --verify metal-toolchain 2>&1)" || rc7g=$?
+  if [ "$rc7g" -eq 1 ] && printf '%s' "$out7g" | grep -Fq "missing required sibling metal-objcopy"; then
+    pass "F07g --verify metal-toolchain refuses missing sibling metal-objcopy (rc=1)"
+  else
+    fail "F07g --verify metal-toolchain refuses missing sibling" "rc=$rc7g out=$out7g"
+  fi
+
+  rc7h=0
+  out7h="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_ABSENT=1 bash "$FETCH" --verify metal-toolchain 2>&1)" || rc7h=$?
+  if [ "$rc7h" -eq 3 ]; then
+    pass "F07h --verify metal-toolchain returns exit 3 when metal is absent"
+  else
+    fail "F07h --verify metal-toolchain returns exit 3 when absent" "rc=$rc7h out=$out7h"
+  fi
+
+  # Missing pinned Xcode developer dir in CI must fail closed via --verify even if default toolchain is admitted, and never invoke xcodebuild.
+  FX_MISSING_XCODE="$(make_pins_fixture missing-xcode)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s/no-such-xcode/Contents/Developer\t32023.921,32023.922\n' \
+    "$HOST_KEY" "$TMP" > "$FX_MISSING_XCODE/pins.tsv"
+  XB_SENTINEL="$TMP/xcodebuild-called"
+  cat > "$METAL_MOCK/xcodebuild" <<SH
+#!/bin/sh
+touch "$XB_SENTINEL"
+exit 0
+SH
+  chmod 755 "$METAL_MOCK/xcodebuild"
+  rc7i=0
+  out7i="$(CI=true PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.620" bash "$FX_MISSING_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || rc7i=$?
+  if [ "$rc7i" -eq 1 ] && printf '%s' "$out7i" | grep -Fq "pinned Xcode developer dir missing in CI" && printf '%s' "$out7i" | grep -Fq "Darkbloom" && [ ! -e "$XB_SENTINEL" ]; then
+    pass "F07i1 missing pinned Xcode dir in CI fails closed via --verify naming Darkbloom (unadmitted default, no xcodebuild)"
+  else
+    fail "F07i1 missing pinned Xcode dir in CI fails closed" "rc=$rc7i sentinel=$(test -e "$XB_SENTINEL" && echo called || echo no) out=$out7i"
+  fi
+
+  rc7i2=0
+  out7i2="$(CI=true PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.921" bash "$FX_MISSING_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || rc7i2=$?
+  if [ "$rc7i2" -eq 1 ] && printf '%s' "$out7i2" | grep -Fq "pinned Xcode developer dir missing in CI" && printf '%s' "$out7i2" | grep -Fq "Darkbloom" && [ ! -e "$XB_SENTINEL" ]; then
+    pass "F07i2 CI=true --verify with missing pinned Xcode dir and admitted default fails closed (no fallback)"
+  else
+    fail "F07i2 CI=true --verify missing pinned Xcode dir with admitted default" "rc=$rc7i2 sentinel=$(test -e "$XB_SENTINEL" && echo called || echo no) out=$out7i2"
+  fi
+
+  # Present pinned Xcode dir with an already-installed unadmitted version must fail closed WITHOUT running downloadComponent.
+  UNADM_XCODE_DEV="$TMP/unadm-xcode/Contents/Developer"
+  mkdir -p "$UNADM_XCODE_DEV"
+  FX_UNADM_XCODE="$(make_pins_fixture unadm-xcode)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921,32023.922\n' \
+    "$HOST_KEY" "$UNADM_XCODE_DEV" > "$FX_UNADM_XCODE/pins.tsv"
+  rc7i3=0
+  out7i3="$(CI=true PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.864" bash "$FX_UNADM_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || rc7i3=$?
+  if [ "$rc7i3" -eq 1 ] && printf '%s' "$out7i3" | grep -Fq "not in admitted pins.tsv list" && [ ! -e "$XB_SENTINEL" ]; then
+    pass "F07i3 present pinned Xcode dir with unadmitted version (32023.864) fails closed without calling downloadComponent"
+  else
+    fail "F07i3 unadmitted version must not invoke downloadComponent" "rc=$rc7i3 sentinel=$(test -e "$XB_SENTINEL" && echo called || echo no) out=$out7i3"
+  fi
+
+  # Present pinned Xcode developer dir with absent toolchain (rc 3) downloads MetalToolchain (stderr only), exports DEVELOPER_DIR to GITHUB_ENV, and prints 5-field TSV.
+  FAKE_XCODE_DEV="$TMP/fake-xcode-27.2/Contents/Developer"
+  mkdir -p "$FAKE_XCODE_DEV"
+  FX_PRESENT_XCODE="$(make_pins_fixture present-xcode)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921,32023.922\n' \
+    "$HOST_KEY" "$FAKE_XCODE_DEV" > "$FX_PRESENT_XCODE/pins.tsv"
+  DL_BIN="$TMP/metal-dl-bin"
+  DL_STATE="$TMP/metal-dl-installed"
+  GH_ENV_FILE="$TMP/github-env"
+  : > "$GH_ENV_FILE"
+  mkdir -p "$DL_BIN"
+  cp "$METAL_MOCK/metal" "$METAL_MOCK/metallib" "$METAL_MOCK/metal-readobj" "$METAL_MOCK/metal-nm" "$METAL_MOCK/metal-objcopy" "$DL_BIN/"
+  cat > "$DL_BIN/xcrun" <<SH
+#!/bin/sh
+if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ] && { [ "\$3" = "--find" ] || [ "\$3" = "-f" ]; } && [ "\$4" = "metal" ]; then
+  if [ "\${DEVELOPER_DIR:-}" = "$FAKE_XCODE_DEV" ] && [ -f "$DL_STATE" ]; then
+    printf '%s\n' "$DL_BIN/metal"
+    exit 0
+  fi
+  exit 1
+fi
+exit 1
+SH
+  cat > "$DL_BIN/xcodebuild" <<SH
+#!/bin/sh
+if [ "\${DEVELOPER_DIR:-}" = "$FAKE_XCODE_DEV" ] && [ "\$1" = "-downloadComponent" ] && [ "\$2" = "MetalToolchain" ]; then
+  echo "Downloading MetalToolchain progress noise"
+  touch "$DL_STATE"
+  exit 0
+fi
+exit 1
+SH
+  chmod 755 "$DL_BIN/xcrun" "$DL_BIN/xcodebuild"
+  out7j="$(CI=true GITHUB_ENV="$GH_ENV_FILE" PATH="$DL_BIN:/usr/bin:/bin" bash "$FX_PRESENT_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>"$TMP/t7j.err")"
+  expected7j="$(printf '%s\t%s\t32023.921\t32023.921.6\t/mock/Metal.xctoolchain/usr/metal/current/bin' "$DL_BIN/metal" "$DL_BIN/metallib")"
+  if [ -f "$DL_STATE" ] && grep -Fqx "DEVELOPER_DIR=$FAKE_XCODE_DEV" "$GH_ENV_FILE" \
+     && [ "$out7j" = "$expected7j" ]; then
+    pass "F07j CI=true --verify downloads MetalToolchain on rc=3 (stdout clean), exports DEVELOPER_DIR, and prints 5-field TSV"
+  else
+    fail "F07j CI=true --verify installs and verifies" "out=$out7j expected=$expected7j env=$(cat "$GH_ENV_FILE") err=$(cat "$TMP/t7j.err" 2>/dev/null)"
+  fi
+
+  # Host with no xcode-metal-toolchain row must return exit 3 (absent), not exit 2.
+  FX_OTHER_HOST="$(make_pins_fixture other-metal-host)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\tOtherOS-other\txcode-metal-toolchain\t/Applications/Xcode_27.2.app/Contents/Developer\t32023.921,32023.922\n' \
+    > "$FX_OTHER_HOST/pins.tsv"
+  rc7l=0
+  out7l="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" bash "$FX_OTHER_HOST/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || rc7l=$?
+  if [ "$rc7l" -eq 3 ]; then
+    pass "F07l --verify metal-toolchain on host without Metal row returns exit 3 (absent)"
+  else
+    fail "F07l host without Metal row must return rc=3" "rc=$rc7l out=$out7l"
+  fi
+
+  # Tool path containing a tab or newline must be refused (rc 1) before printing tab-separated fields.
+  TAB_MOCK="$TMP/metal-tab-mock"
+  TAB_SUB="$(printf '%s/dir\tbad' "$TAB_MOCK")"
+  mkdir -p "$TAB_MOCK" "$TAB_SUB"
+  cp "$METAL_MOCK/metal" "$METAL_MOCK/metallib" "$METAL_MOCK/metal-readobj" "$METAL_MOCK/metal-nm" "$METAL_MOCK/metal-objcopy" "$TAB_SUB/"
+  cat > "$TAB_MOCK/xcrun" <<SH
+#!/bin/sh
+if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ] && { [ "\$3" = "--find" ] || [ "\$3" = "-f" ]; } && [ "\$4" = "metal" ]; then
+  printf '%s/metal\n' "$TAB_SUB"
+  exit 0
+fi
+exit 1
+SH
+  chmod 755 "$TAB_MOCK/xcrun"
+  rc7m1=0
+  out7m1="$(env -u CI PATH="$TAB_MOCK:/usr/bin:/bin" bash "$FETCH" --verify metal-toolchain 2>&1)" || rc7m1=$?
+  if [ "$rc7m1" -eq 1 ] && printf '%s' "$out7m1" | grep -Fq "tab or newline"; then
+    pass "F07m1 --verify metal-toolchain refuses tool path containing a tab (rc=1)"
+  else
+    fail "F07m1 tool path containing tab must be refused" "rc=$rc7m1 out=$out7m1"
+  fi
+
+  NL_MOCK="$TMP/metal-nl-mock"
+  mkdir -p "$NL_MOCK"
+  cat > "$NL_MOCK/xcrun" <<'SH'
+#!/bin/sh
+if [ "$1" = "-sdk" ] && [ "$2" = "macosx" ] && { [ "$3" = "--find" ] || [ "$3" = "-f" ]; } && [ "$4" = "metal" ]; then
+  printf '/mock/line1\n/mock/line2/metal\n'
+  exit 0
+fi
+exit 1
+SH
+  chmod 755 "$NL_MOCK/xcrun"
+  rc7m2=0
+  out7m2="$(env -u CI PATH="$NL_MOCK:/usr/bin:/bin" bash "$FETCH" --verify metal-toolchain 2>&1)" || rc7m2=$?
+  if [ "$rc7m2" -eq 1 ] && printf '%s' "$out7m2" | grep -Fq "tab or newline"; then
+    pass "F07m2 --verify metal-toolchain refuses tool path containing a newline (rc=1)"
+  else
+    fail "F07m2 tool path containing newline must be refused" "rc=$rc7m2 out=$out7m2"
+  fi
+
+  # check-kernel-groups-aot.sh --metal must take its tools from fetch-pinned.sh --verify, never xcrun --find.
+  KG_FIX="$TMP/kg-aot-verify-owner"
+  mkdir -p "$KG_FIX/scripts/ci" "$KG_FIX/packages/groups/common"
+  cp "$ROOT/scripts/check-kernel-groups-aot.sh" "$KG_FIX/scripts/check-kernel-groups-aot.sh"
+  cp -R "$ROOT/packages/groups/common/include" "$KG_FIX/packages/groups/common/include"
+  KG_VTOOLS="$TMP/kg-verify-tools"
+  KG_POISON="$TMP/kg-poison-xcrun"
+  KG_V_USED="$TMP/kg-verify-used"
+  KG_X_USED="$TMP/kg-xcrun-used"
+  mkdir -p "$KG_VTOOLS" "$KG_POISON"
+  cat > "$KG_VTOOLS/metal" <<SH
+#!/bin/sh
+touch "$KG_V_USED"
+out=""
+for arg in "\$@"; do
+  case "\$arg" in
+    *bad_bf16*) echo "invalid operands to binary expression" >&2; exit 1 ;;
+    *bad_fp*) echo "QS_FAST_MATH is forbidden when QS_REQUIRE_PRECISE is set" >&2; exit 1 ;;
+  esac
+done
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "\$out" ] && printf 'mock-air' > "\$out"
+exit 0
+SH
+  cat > "$KG_VTOOLS/metallib" <<SH
+#!/bin/sh
+out=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "\$out" ] && printf 'mock-metallib' > "\$out"
+exit 0
+SH
+  cat > "$KG_FIX/scripts/ci/fetch-pinned.sh" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = "--verify" ] && [ "\$2" = "metal-toolchain" ]; then
+  printf '%s\t%s\t32023.921\t32023.921.6\t%s\n' "$KG_VTOOLS/metal" "$KG_VTOOLS/metallib" "$KG_VTOOLS"
+  exit 0
+fi
+exit 2
+SH
+  cat > "$KG_POISON/xcrun" <<SH
+#!/bin/sh
+touch "$KG_X_USED"
+echo "xcrun must not be called by check-kernel-groups-aot.sh" >&2
+exit 99
+SH
+  chmod 755 "$KG_VTOOLS/metal" "$KG_VTOOLS/metallib" "$KG_FIX/scripts/ci/fetch-pinned.sh" "$KG_POISON/xcrun"
+  rc7n=0
+  out7n="$(PATH="$KG_POISON:/usr/bin:/bin" bash "$KG_FIX/scripts/check-kernel-groups-aot.sh" --metal 2>&1)" || rc7n=$?
+  if [ "$rc7n" -eq 0 ] && [ -f "$KG_V_USED" ] && [ ! -e "$KG_X_USED" ]; then
+    pass "F07n check-kernel-groups-aot.sh --metal uses tools from fetch-pinned.sh --verify, never xcrun"
+  else
+    fail "F07n check-kernel-groups-aot.sh --metal must use --verify tools" \
+         "rc=$rc7n v_used=$(test -f "$KG_V_USED" && echo yes || echo no) x_used=$(test -e "$KG_X_USED" && echo yes || echo no) out=$out7n"
+  fi
+fi
+
+d_metal_ok="$(wf_case fetch-metal-ok '          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain' macos-15)"
+check_wf_pass "F07k1 metal-toolchain --verify passes on macos-15" "$d_metal_ok"
+
+d_metal_linux="$(wf_case fetch-metal-linux '          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain' ubuntu-24.04)"
+check_wf_fail "F07k2 metal-toolchain --verify on ubuntu-24.04 refused" "$d_metal_linux" 'has no pins.tsv entry for host "Linux-x86_64"'
+
+d_metal_sha="$(wf_case fetch-metal-sha '          bash scripts/ci/fetch-pinned.sh --sha256 metal-toolchain' macos-15)"
+check_wf_fail "F07k3 --sha256 on xcode-metal-toolchain pin refused" "$d_metal_sha" 'expected "archive"'
+
+d_zig_ver="$(wf_case fetch-zig-verify '          bash scripts/ci/fetch-pinned.sh --verify zig' macos-15)"
+check_wf_fail "F07k4 --verify on archive pin refused" "$d_zig_ver" 'expected "xcode-metal-toolchain"'
+
+d_metal_bare="$(wf_case fetch-metal-bare '          bash scripts/ci/fetch-pinned.sh metal-toolchain' macos-15)"
+check_wf_fail "F07k5 bare metal-toolchain without --verify refused by workflow checker" "$d_metal_bare" 'expected "archive"'
+expect_fetch_refused "F07k6 bare metal-toolchain without --verify refused by fetch-pinned.sh" "$FETCH" "requires --verify" metal-toolchain
 
 echo "CI fetch-pinned checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

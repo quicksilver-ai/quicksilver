@@ -367,6 +367,7 @@ end
   policy.tsv
   docs/MLX-COVERAGE.tsv
   scripts/abi/check-model.py
+  scripts/check-kernel-groups-aot.sh
   scripts/check-workflow-pipefail.rb
   scripts/ci/fetch-pinned.sh
   scripts/ci/pins.tsv

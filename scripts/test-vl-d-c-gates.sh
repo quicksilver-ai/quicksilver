@@ -27,7 +27,7 @@ export ESC_HELPER="$mock_tools/esc_clang.sh"
 
 cat > "$mock_tools/xcrun" <<'EOF'
 #!/bin/sh
-if [ "$1" = "-sdk" ] && [ "$2" = "macosx" ] && [ "$3" = "--find" ]; then
+if [ "$1" = "-sdk" ] && [ "$2" = "macosx" ] && { [ "$3" = "--find" ] || [ "$3" = "-f" ]; }; then
   case "$4" in
     metal) printf '%s\n' "$MOCK_TOOLS/metal" ;;
     metallib) printf '%s\n' "$MOCK_TOOLS/metallib" ;;
@@ -45,7 +45,9 @@ EOF
 cat > "$mock_tools/metal" <<'EOF'
 #!/bin/sh
 if [ "$1" = "--version" ]; then
-  echo "Apple metal version 32023.1 (mock${MOCK_METAL_VERSION:-})"
+  v="${MOCK_METAL_VER:-32023.921}"
+  p="${MOCK_METAL_PATCH:-6}"
+  echo "Apple metal version ${v} (metalfe-${v}.${p})"
   exit 0
 fi
 out=""; src=""; std=""; mf=""; mmd=0
@@ -121,6 +123,27 @@ fi
 /bin/cp "$in" "$out"
 exit 0
 EOF
+for sib in metal-readobj metal-nm metal-objcopy; do
+  cat > "$mock_tools/$sib" <<EOF
+#!/bin/sh
+if [ "\$1" = "--version" ]; then
+  override=""
+  case "$sib" in
+    metal-readobj) override="\${MOCK_READOBJ_VER:-}" ;;
+    metal-nm) override="\${MOCK_NM_VER:-}" ;;
+    metal-objcopy) override="\${MOCK_OBJCOPY_VER:-}" ;;
+  esac
+  if [ -n "\$override" ]; then
+    echo "Apple LLVM version \$override"
+  else
+    echo "Apple LLVM version \${MOCK_METAL_VER:-32023.921}.\${MOCK_METAL_PATCH:-6}"
+  fi
+  exit 0
+fi
+exit 0
+EOF
+  chmod 755 "$mock_tools/$sib"
+done
 chmod 755 "$mock_tools/xcrun" "$mock_tools/metal" "$mock_tools/metallib"
 
 mkdir -p "$TMP/src"
@@ -129,7 +152,7 @@ printf 'kernel void broken() { this does not compile }\n' > "$TMP/src/broken.met
 
 min_bin="$TMP/min-bin"
 mkdir -p "$min_bin"
-for cmd in mkdir rm cat mv mktemp head sed awk basename dirname touch shasum cp grep; do
+for cmd in bash uname mkdir rm cat mv mktemp head sed awk basename dirname touch shasum cp grep; do
   p="$(command -v "$cmd" || true)"
   if [ -n "$p" ]; then
     ln -s "$p" "$min_bin/$cmd"
@@ -321,7 +344,7 @@ assert e["source_path"].endswith("good.metal") and e["source_sha256"] == sha, e
 assert e["mode"] == "precise" and e["status"] == "compiled", e
 assert e["flags"] == "-std=metal3.2 -O2 -fmetal-math-mode=safe", e
 assert e["includes"] == [], e
-assert r["toolchain"]["metal_version"] == "Apple metal version 32023.1 (mock)", r["toolchain"]
+assert r["toolchain"]["metal_version"] == "32023.921.6", r["toolchain"]
 material = e["flags"].encode() + b"\0" + r["toolchain"]["metal_version"].encode() + b"\0" + e["source_path"].encode() + b"\0" + open(sys.argv[3], "rb").read() + b"\0"
 assert e["content_sha256"] == hashlib.sha256(material).hexdigest(), (e, material)
 assert len(e["artifact_sha256"]) == 64, e
@@ -569,7 +592,7 @@ rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
   /bin/bash "$PRECOMPILE" "$out1" --shader "$TMP/src/good.metal:precise:metal3.2" >"$TMP/c06aa1.out" 2>"$TMP/c06aa1.err" || rc=$?
 rc2=0
-env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VERSION=" v2" \
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.922" \
   /bin/bash "$PRECOMPILE" "$out2" --shader "$TMP/src/good.metal:precise:metal3.2" >"$TMP/c06aa2.out" 2>"$TMP/c06aa2.err" || rc2=$?
 if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] \
    && python3 - "$out1/precompiled_metallibs.receipt.json" "$out2/precompiled_metallibs.receipt.json" <<'PY'
@@ -578,8 +601,8 @@ r1 = json.load(open(sys.argv[1]))
 r2 = json.load(open(sys.argv[2]))
 e1 = r1["evidence"][0]
 e2 = r2["evidence"][0]
-assert r1["toolchain"]["metal_version"] == "Apple metal version 32023.1 (mock)"
-assert r2["toolchain"]["metal_version"] == "Apple metal version 32023.1 (mock v2)"
+assert r1["toolchain"]["metal_version"] == "32023.921.6", r1["toolchain"]
+assert r2["toolchain"]["metal_version"] == "32023.922.6", r2["toolchain"]
 assert e1["source_sha256"] == e2["source_sha256"]
 assert e1["content_sha256"] != e2["content_sha256"], (e1, e2)
 assert e1["key"] != e2["key"], (e1, e2)
@@ -590,13 +613,39 @@ else
   fail "C06aa compiler version change alters content key" "exit=$rc/$rc2 err=$(cat "$TMP/c06aa1.err" "$TMP/c06aa2.err" 2>/dev/null || true)"
 fi
 
+out_p1="$TMP/c06aa2/out1"
+out_p2="$TMP/c06aa2/out2"
+rc_p1=0; rc_p2=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.921" MOCK_METAL_PATCH="6" \
+  /bin/bash "$PRECOMPILE" "$out_p1" --shader "$TMP/src/good.metal:precise:metal3.2" >"$TMP/c06aa2-1.out" 2>"$TMP/c06aa2-1.err" || rc_p1=$?
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.921" MOCK_METAL_PATCH="7" \
+  /bin/bash "$PRECOMPILE" "$out_p2" --shader "$TMP/src/good.metal:precise:metal3.2" >"$TMP/c06aa2-2.out" 2>"$TMP/c06aa2-2.err" || rc_p2=$?
+if [ "$rc_p1" -eq 0 ] && [ "$rc_p2" -eq 0 ] \
+   && python3 - "$out_p1/precompiled_metallibs.receipt.json" "$out_p2/precompiled_metallibs.receipt.json" <<'PY'
+import json, sys
+r1 = json.load(open(sys.argv[1]))
+r2 = json.load(open(sys.argv[2]))
+e1 = r1["evidence"][0]
+e2 = r2["evidence"][0]
+assert r1["toolchain"]["metal_version"] == "32023.921.6", r1["toolchain"]
+assert r2["toolchain"]["metal_version"] == "32023.921.7", r2["toolchain"]
+assert e1["source_sha256"] == e2["source_sha256"]
+assert e1["content_sha256"] != e2["content_sha256"], (e1, e2)
+assert e1["key"] != e2["key"], (e1, e2)
+PY
+then
+  pass "C06aa2 patch-level compiler version change (32023.921.6 vs 32023.921.7) alters receipt and content key"
+else
+  fail "C06aa2 patch-level compiler version change" "exit=$rc_p1/$rc_p2 err=$(cat "$TMP/c06aa2-1.err" "$TMP/c06aa2-2.err" 2>/dev/null || true)"
+fi
+
 dep_mock="$TMP/dep-mock"
 mkdir -p "$dep_mock"
-cp "$mock_tools/xcrun" "$mock_tools/metallib" "$dep_mock/"
+cp "$mock_tools/xcrun" "$mock_tools/metallib" "$mock_tools/metal-readobj" "$mock_tools/metal-nm" "$mock_tools/metal-objcopy" "$dep_mock/"
 cat > "$dep_mock/metal" <<'EOF'
 #!/bin/sh
 if [ "$1" = "--version" ]; then
-  echo "Apple metal version 32023.1 (mock)"
+  echo "Apple metal version 32023.921 (metalfe-32023.921.6)"
   exit 0
 fi
 out=""; src=""; mf=""
@@ -637,10 +686,11 @@ run_zig_dep_case() {
   local label="$1" shader_rel="$2" hdr_rel="$3" cache_dir="$4" expect_refusal="${5:-0}"
   local proj="$TMP/zdep-$label"
   local log="$TMP/zdep-$label.log"
-  mkdir -p "$proj/scripts" "$proj/$(dirname "$shader_rel")" "$proj/$(dirname "$hdr_rel")"
+  mkdir -p "$proj/scripts/ci" "$proj/$(dirname "$shader_rel")" "$proj/$(dirname "$hdr_rel")"
   cp "$PRECOMPILE" "$proj/scripts/precompile_metallibs.sh"
   cp "$READ_DEPFILE" "$proj/scripts/read_depfile.zig"
-  chmod 755 "$proj/scripts/precompile_metallibs.sh"
+  cp "$ROOT/scripts/ci/fetch-pinned.sh" "$ROOT/scripts/ci/pins.tsv" "$proj/scripts/ci/"
+  chmod 755 "$proj/scripts/precompile_metallibs.sh" "$proj/scripts/ci/fetch-pinned.sh"
   printf 'kernel void k() {}\n' > "$proj/$shader_rel"
   printf '// v1\n' > "$proj/$hdr_rel"
   cat > "$proj/build.zig" <<ZIG
@@ -1091,6 +1141,61 @@ if [ "$rc_tm" -eq 143 ] && [ "$leftover_tm" = "0" ] \
 else
   fail "C06aj4-term-between-renames removes depfile, zig table, receipt, and temps on SIGTERM" \
        "rc=$rc_tm leftover=$leftover_tm receipt=$(test -e "$t_out/precompiled_metallibs.receipt.json" && echo exists || echo gone) zig=$(test -e "$t_out/precompiled_metallibs.zig" && echo exists || echo gone) dep=$(test -e "$t_dep" && echo exists || echo gone)"
+fi
+
+unadm_out="$TMP/c06ak1/out"
+rc_ak1=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.1" \
+  /bin/bash "$PRECOMPILE" "$unadm_out" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06ak1.out" 2>"$TMP/c06ak1.err" || rc_ak1=$?
+if [ "$rc_ak1" -ne 0 ] && grep -Fq "not in admitted pins.tsv list" "$TMP/c06ak1.err" \
+   && [ ! -e "$unadm_out/precompiled_metallibs.zig" ] && [ ! -e "$unadm_out/precompiled_metallibs.receipt.json" ]; then
+  pass "C06ak1 unadmitted Metal compiler version (32023.1) fails closed everywhere"
+else
+  fail "C06ak1 unadmitted Metal compiler version (32023.1) fails closed everywhere" \
+       "rc=$rc_ak1 err=$(cat "$TMP/c06ak1.err" 2>/dev/null)"
+fi
+
+mixed_out="$TMP/c06ak2/out"
+rc_ak2=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.921" MOCK_NM_VER="32023.922.4" \
+  /bin/bash "$PRECOMPILE" "$mixed_out" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06ak2.out" 2>"$TMP/c06ak2.err" || rc_ak2=$?
+if [ "$rc_ak2" -ne 0 ] && grep -Fq "does not match metal version" "$TMP/c06ak2.err" \
+   && [ ! -e "$mixed_out/precompiled_metallibs.zig" ] && [ ! -e "$mixed_out/precompiled_metallibs.receipt.json" ]; then
+  pass "C06ak2 mixed Metal sibling version (metal-nm 32023.922.4 vs metal 32023.921) fails closed"
+else
+  fail "C06ak2 mixed Metal sibling version fails closed" \
+       "rc=$rc_ak2 err=$(cat "$TMP/c06ak2.err" 2>/dev/null)"
+fi
+
+miss_sib_tools="$TMP/miss-sib-tools"
+mkdir -p "$miss_sib_tools"
+cp "$mock_tools/xcrun" "$mock_tools/metal" "$mock_tools/metallib" "$mock_tools/metal-nm" "$mock_tools/metal-objcopy" "$miss_sib_tools/"
+miss_out="$TMP/c06ak3/out"
+rc_ak3=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$miss_sib_tools:/usr/bin:/bin" MOCK_TOOLS="$miss_sib_tools" \
+  /bin/bash "$PRECOMPILE" "$miss_out" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06ak3.out" 2>"$TMP/c06ak3.err" || rc_ak3=$?
+if [ "$rc_ak3" -ne 0 ] && grep -Fq "missing required sibling metal-readobj" "$TMP/c06ak3.err" \
+   && [ ! -e "$miss_out/precompiled_metallibs.zig" ] && [ ! -e "$miss_out/precompiled_metallibs.receipt.json" ]; then
+  pass "C06ak3 missing required Metal sibling (metal-readobj) fails closed everywhere"
+else
+  fail "C06ak3 missing required Metal sibling fails closed everywhere" \
+       "rc=$rc_ak3 err=$(cat "$TMP/c06ak3.err" 2>/dev/null)"
+fi
+
+patch_out="$TMP/c06ak4/out"
+rc_ak4=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.921" MOCK_METAL_PATCH="6" \
+  MOCK_READOBJ_VER="32023.921.7" MOCK_NM_VER="32023.921.7" MOCK_OBJCOPY_VER="32023.921.7" \
+  /bin/bash "$PRECOMPILE" "$patch_out" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06ak4.out" 2>"$TMP/c06ak4.err" || rc_ak4=$?
+if [ "$rc_ak4" -ne 0 ] && grep -Fq "metalfe version '32023.921.6' differs from sibling LLVM version '32023.921.7'" "$TMP/c06ak4.err" \
+   && [ ! -e "$patch_out/precompiled_metallibs.zig" ] && [ ! -e "$patch_out/precompiled_metallibs.receipt.json" ]; then
+  pass "C06ak4 metalfe vs sibling patch version mismatch (32023.921.6 vs 32023.921.7) fails closed"
+else
+  fail "C06ak4 metalfe vs sibling patch mismatch" "rc=$rc_ak4 err=$(cat "$TMP/c06ak4.err" 2>/dev/null)"
 fi
 
 c18_tools="$TMP/c18-tools"

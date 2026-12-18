@@ -18,10 +18,10 @@ jobs:
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
+      require-darkbloom: true
       lanes: |
         build-and-test-macos macos_arm64 macos-15
         lean-proofs macos_arm64 macos-15
-        fsopen-linux linux_arm64 ubuntu-24.04-arm
 
   build-and-test-macos:
     needs: route
@@ -31,13 +31,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Zig 0.17.1
+      - name: Install Zig 0.17.1 and pinned Metal toolchain
         run: |
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
+          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
       - name: License check (root LICENSE and Apache-2.0 in every package manifest)
         run: bash scripts/check-license.sh
@@ -120,9 +121,8 @@ jobs:
 
   fsopen-linux:
     name: fsopen Linux tests
-    needs: route
     timeout-minutes: 20
-    runs-on: ${{ fromJSON(needs.route.outputs.routes)['fsopen-linux'] }}
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -153,14 +153,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Zig and verify Metal frontend
+      - name: Install Zig and verify pinned Metal toolchain
         run: |
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
-          if ! xcrun -sdk macosx metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
+          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
           jq --version
 
       - name: Install pinned Lean 4 release
