@@ -1,0 +1,57 @@
+  "tests": [
+    {
+      "test_id": "caveat:ok",
+      "status": "passed",
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "fixture-run",
+        "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "workflow_identity": "fixture/.github/workflows/ci.yml@refs/heads/main"
+      }
+    },
+    {
+      "test_id": "caveat:bad",
+      "status": "failed",
+      "reason": "TestUnexpectedResult",
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "fixture-run",
+        "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "workflow_identity": "fixture/.github/workflows/ci.yml@refs/heads/main"
+      }
+    },
+    {
+      "test_id": "caveat:skip",
+      "status": "unverified",
+      "reason": "skipped",
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "fixture-run",
+        "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "workflow_identity": "fixture/.github/workflows/ci.yml@refs/heads/main"
+      }
+    },
+    {
+      "test_id": "caveat:leak",
+      "status": "failed",
+      "reason": "leaked memory",
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "fixture-run",
+        "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "workflow_identity": "fixture/.github/workflows/ci.yml@refs/heads/main"
+      }
+    },
+    {
+      "test_id": "caveat:logs",
+      "status": "failed",
+      "reason": "logged errors",
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "fixture-run",
+        "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "workflow_identity": "fixture/.github/workflows/ci.yml@refs/heads/main"
+      }
+    }
+  ]
+}

@@ -380,6 +380,22 @@ assert r["key"] == {"qs_ir_sha256": "1" * 64, "mlx_ir_sha256": "2" * 64}, r
 PY
 echo "OK ir_equiv_proved_with_proof_gate_and_caveats"
 
+# 11a1. The caveat-test producer's own format as the only caveat source: src/caveat_tests_golden.json
+# is what src/caveat_test_runner.zig renders byte for byte (its unit test), with no device
+# fragments. Every covering test passed in this run, so the row is proved.
+env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_proved.json" QP_GENERATED="$work/ir_gen.json" \
+  QP_PROOF_GATE="$work/proof_gate_ok.json" QP_CAVEAT_TESTS="$DIR/../../../src/caveat_tests_golden.json" \
+  QP_AUDIT_COMMIT_SHA="$COMMIT_SHA" QP_AUDIT_WORKFLOW_IDENTITY="$WF_ID" QP_AUDIT_RUN_ID="$RUN_ID" \
+  QP_AUDIT_OUT="$work/ir_producer.audit.json" "$LAKE_BIN" env lean Audit.lean > "$work/ir_producer.log" 2>&1
+python3 - "$work/ir_producer.audit.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))[0]
+assert r["status"] == "proved", r
+assert sorted(r["caveat_tests_passed"]) == ["caveat:air_fmuladd_fusion", "caveat:air_subnormal_flush",
+                                            "caveat:nan_rmsnorm", "caveat:precision_rmsnorm_H8192"], r
+PY
+echo "OK ir_equiv_proved_from_producer_format"
+
 # 11a2. Unset QP_PROOF_GATE or empty records: [] MUST keep ir_equiv unverified even when all caveat tests pass.
 expect_fail ir_equiv_no_proof_gate "INCOMPLETE: 1 obligation(s) unverified" \
   env -u QP_PROOF_GATE QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_proved.json" QP_GENERATED="$work/ir_gen.json" \
