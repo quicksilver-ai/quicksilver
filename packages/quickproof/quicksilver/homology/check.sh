@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generate METAL-HOMOLOGY.tsv fresh from compiler ASTs (L46 / #238).
 # Fails closed when MLX_SRC is missing; status column stays unverified until the verdict ledger folds it.
-# Also fails when a committed binding parse-tree export (targets/bindings/*.parsed.json) is stale.
+# Also fails when a committed binding Lean export (targets/bindings/*.lean) is stale.
 set -euo pipefail
 
 DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -62,7 +62,7 @@
       "qs_kernel": "qs_rms_norm_mlx_bf16",
       "mlx_kernel": "rms_single_row",
       "mlx_host_name": "rmsbfloat16",
-      "domain": "p.H <= 4096 && (p.H % 4 == 0)",
+      "domain": "p.H <= 4096 && (p.H % 4 == 0) && lsize * 4 >= p.H",
       "launch_grid": {
         "threadgroup_dims": "1D",
         "lsize_expr": "min(max(32 * ceil(p.H / 128), 32), 1024)",
@@ -122,7 +122,7 @@
       "qs_kernel": "qs_rms_norm_mlx_bf16",
       "mlx_kernel": "rms_single_row",
       "mlx_host_name": "rmsbfloat16",
-      "domain": "p.H <= 4096 && (p.H % 4 != 0)",
+      "domain": "p.H <= 4096 && (p.H % 4 != 0) && lsize * 4 >= p.H",
       "launch_grid": {
         "threadgroup_dims": "1D",
         "lsize_expr": "min(max(32 * ceil(p.H / 128), 32), 1024)",
@@ -237,7 +237,7 @@
       "qs_kernel": "qs_rms_norm_mlx_f32",
       "mlx_kernel": "rms_single_row",
       "mlx_host_name": "rmsfloat32",
-      "domain": "p.H <= 4096",
+      "domain": "p.H <= 4096 && lsize * 4 >= p.H",
       "launch_grid": {
         "threadgroup_dims": "1D",
         "lsize_expr": "min(max(32 * ceil(p.H / 128), 32), 1024)",

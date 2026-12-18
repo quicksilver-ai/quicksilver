@@ -1,8 +1,8 @@
 //! `quickdevice` CLI — Probe, initialize, inspect, declare, and recipe-check device profiles.
 //!
 //! Subcommands:
-//!   quickdevice probe   [--json|--yaml] [--no-overlay] [--no-metal]
-//!   quickdevice init    [--out quickdevice.yaml] [--force] [--no-metal]
+//!   quickdevice probe   [--json|--yaml|--lean] [--no-overlay] [--no-metal]
+//!   quickdevice init   [--out quickdevice.yaml] [--force] [--no-metal]
 //!   quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
 //!   quickdevice check   --recipe <file>... [--file <device.yaml>] [--endpoint <ep>] [--json] [--no-metal]
 //!   quickdevice declare [--file quickdevice.yaml] [--tag <t>]... [--feature <f>]...
@@ -20,8 +20,9 @@ const USAGE =
     \\quickdevice — Hardware capability probe, profile declaration & recipe matcher for Quicksilver
     \\
     \\Usage:
-    \\  quickdevice probe   [--json|--yaml] [--no-overlay] [--no-metal]
-    \\                      Probe local hardware (with optional ~/.quickdevice/device.yaml & ./quickdevice.yaml overlays)
+    \\  quickdevice probe   [--json|--yaml|--lean] [--no-overlay] [--no-metal]
+    \\                      Probe local hardware (with optional ~/.quickdevice/device.yaml & ./quickdevice.yaml overlays);
+    \\                      --lean prints a Lean module (Llvmlean.Binding.Device) for llvmlean
     \\  quickdevice init    [--out <path>] [--force] [--no-metal]
     \\                      Probe hardware and write a quickdevice.yaml profile (default: quickdevice.yaml)
     \\  quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
@@ -36,7 +37,7 @@ const USAGE =
     \\
 ;
 
-const Format = enum { yaml, json };
+const Format = enum { yaml, json, lean };
 
 fn writeStdout(io: std.Io, bytes: []const u8) !void {
     try std.Io.File.stdout().writeStreamingAll(io, bytes);
@@ -52,6 +53,7 @@ fn emitProfile(allocator: std.mem.Allocator, io: std.Io, p: *const qd.DeviceProf
     const out = switch (fmt) {
         .yaml => try qd.serializeYaml(allocator, p),
         .json => try qd.toJson(allocator, p),
+        .lean => try qd.toLean(allocator, p),
     };
     defer allocator.free(out);
     try writeStdout(io, out);
@@ -79,6 +81,8 @@ fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             fmt = .json;
         } else if (std.mem.eql(u8, arg, "--yaml")) {
             fmt = .yaml;
+        } else if (std.mem.eql(u8, arg, "--lean")) {
+            fmt = .lean;
         } else if (std.mem.eql(u8, arg, "--no-overlay")) {
             opts.load_overlays = false;
         } else if (std.mem.eql(u8, arg, "--no-metal")) {

@@ -7,6 +7,7 @@
 
 pub const profile = @import("profile.zig");
 pub const yaml = @import("yaml.zig");
+pub const lean = @import("lean.zig");
 pub const probe = @import("probe.zig");
 pub const devmatch = @import("devmatch.zig");
 pub const matcher = @import("matcher.zig");
@@ -29,6 +30,7 @@ pub const mergeDeclared = yaml.mergeDeclared;
 pub const mergeDeclaredYaml = yaml.mergeDeclaredYaml;
 pub const serializeYaml = yaml.serializeYaml;
 pub const toJson = yaml.toJson;
+pub const toLean = lean.toLean;
 
 pub const ProbeOptions = probe.ProbeOptions;
 pub const CatalogEntry = probe.CatalogEntry;
@@ -59,6 +61,7 @@ comptime {
 test {
     _ = profile;
     _ = yaml;
+    _ = lean;
     _ = probe;
     _ = devmatch;
     _ = matcher;
