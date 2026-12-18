@@ -5,8 +5,9 @@
 //!
 //! - Size classes: power-of-2 + half-step (`1.0x`, `1.5x`) from 4 KiB up to 1 GiB (37 classes).
 //! - Buffers `> 1 GiB` bypass pooling and are freed directly once their GPU epoch completes.
-//! - Newly allocated Metal buffers `<= 768 MiB` are registered with the queue's `MTLResidencySet`
-//!   and evicted prior to release so zero-overhead residency tracking never leaks allocations.
+//! - Newly allocated Metal buffers are registered with the queue's bounded multi-set
+//!   `MTLResidencySet` (respecting `wired_limit_bytes <= recommendedMaxWorkingSetSize`) and
+//!   evicted prior to release so zero-overhead residency tracking never leaks allocations.
 //! - GPU acquires use barrier-aware FIFO selection (`acquireForGpuAvoiding`) to avoid handing
 //!   out slabs still referenced in an open `MTLDispatchTypeConcurrent` encoder's `dirty_writes`
 //!   or `recent_reads` sets (eliminating false GPU-wide WAR/WAW `memoryBarrierBuffers()` stalls).
@@ -18,10 +19,9 @@ const buffer = @import("buffer.zig");
 const metal = @import("backend/metal.zig");
 
 pub const MIN_CLASS_SHIFT: u6 = 12; // 4 KiB
-pub const MAX_CLASS_SHIFT: u6 = 30; // 1 GiB (covers S=18K..1M QSA/prefill slabs; >1 GiB exact unpooled)
+pub const MAX_CLASS_SHIFT: u6 = 31; // 2 GiB (covers S=18K..1M QSA/DS4.1 prefill slabs; >2 GiB exact unpooled)
 pub const MIN_CLASS_BYTES: usize = @as(usize, 1) << MIN_CLASS_SHIFT;
 pub const MAX_POOLED_BYTES: usize = @as(usize, 1) << MAX_CLASS_SHIFT;
-pub const RESIDENCY_MAX_BYTES: usize = 768 * 1024 * 1024; // 768 MiB (keeps 18K prefill slabs resident)
 pub const HAZARD_FRESH_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap for barrier-avoidance fresh alloc
 pub const CROSS_STREAM_FRESH_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap for cross-stream fresh alloc; huge slabs reuse with GPU event fence
 pub const HAZARD_FRESH_MAX_BUCKET_LEN: usize = 8; // max pooled slabs/class before oldest-FIFO fallback
@@ -32,7 +32,24 @@ pub const BACKPRESSURE_MIN_RECLAIM_BYTES: usize = 1024 * 1024; // Prefer waiting
 pub const MAX_BACKPRESSURE_WAITS: usize = 8; // Upper bound on backpressure waits per miss
 pub const DEFAULT_WARM_POOL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB default startup warmbuffer budget
 pub const WARM_PAGE_STRIDE: usize = 16 * 1024; // 16 KiB Apple Silicon VM page stride
+pub const WIDE_RESERVE_CLASS: u8 = 0xFE;
 pub const UNPOOLED_CLASS: u8 = 0xFF;
+
+pub const WideReserveStats = struct {
+    floor: usize = 0,
+    buffers: usize = 0,
+    bytes: usize = 0,
+    idle: usize = 0,
+    hits: usize = 0,
+    misses: usize = 0,
+    missed_bytes: usize = 0,
+};
+
+pub const WideReserveArmResult = struct {
+    rc: c_int = 0,
+    freed_bytes: usize = 0,
+    armed_bytes: usize = 0,
+};
 
 pub const BackpressureWaitFn = *const fn (ctx: *anyopaque, target_epochs: EpochVec) void;
 
@@ -112,6 +129,10 @@ pub const PooledBuf = struct {
     /// Non-zero entries indicate cross-stream GPU epochs that MUST be waited on
     /// (`encodeWaitForEvent`) before the acquiring stream writes to `buf`.
     retired_epochs: EpochVec = ZERO_EPOCHS,
+    /// Generation tag for `WIDE_RESERVE_CLASS` buffers (0 for normal/unpooled buffers).
+    wide_gen: u64 = 0,
+    /// Planted test-only alias flag (`mlx_metal_wide_reserve_plant`): do not re-insert or free on release.
+    is_wide_alias: bool = false,
 };
 
 const BucketEntry = struct {
@@ -203,12 +224,25 @@ pub const SlabPool = struct {
     cached_completed: EpochVec = ZERO_EPOCHS,
     reap_probe_counter: u32 = 0,
     max_pool_bytes: usize = DEFAULT_MAX_POOL_BYTES,
+    memory_limit_bytes: usize = std.math.maxInt(usize),
+    gc_limit_bytes: usize = std.math.maxInt(usize),
+    active_bytes_ptr: ?*const std.atomic.Value(usize) = null,
     live_pooled_bytes: usize = 0,
     pending_free_bytes: usize = 0,
     backpressure_wait_count: u64 = 0,
     lru_counter: u64 = 0,
     buckets: [NUM_CLASSES]std.ArrayListUnmanaged(BucketEntry) = @splat(.empty),
     pending_free: std.ArrayListUnmanaged(PendingFree) = .empty,
+    wide_floor: usize = 0,
+    wide_total_buffers: usize = 0,
+    wide_total_bytes: usize = 0,
+    wide_idle_bytes: usize = 0,
+    wide_hits: usize = 0,
+    wide_misses: usize = 0,
+    wide_missed_bytes: usize = 0,
+    wide_generation: u64 = 0,
+    wide_plant_alias: bool = false,
+    wide_idle: std.ArrayListUnmanaged(BucketEntry) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, dev: device.Device, queue: device.Stream) types.Error!SlabPool {
         var ev = try dev.createEvent();
@@ -220,6 +254,10 @@ pub const SlabPool = struct {
         var stream_evs: [MAX_STREAMS]?device.Event = @splat(null);
         stream_evs[0] = ev;
 
+        const rec = dev.info.recommended_working_set_bytes;
+        const mem_lim: usize = if (rec > 0) @intCast(@min(rec, std.math.maxInt(usize))) else std.math.maxInt(usize);
+        const gc_lim: usize = if (rec > 0) @intCast(@min((rec / 100) * 95, std.math.maxInt(usize))) else std.math.maxInt(usize);
+
         return .{
             .allocator = allocator,
             .dev = dev,
@@ -227,8 +265,32 @@ pub const SlabPool = struct {
             .event = ev,
             .stream_events = stream_evs,
             .max_pool_bytes = resolveDefaultMaxPoolBytes(),
+            .memory_limit_bytes = mem_lim,
+            .gc_limit_bytes = gc_lim,
             .pending_free = pending,
         };
+    }
+
+    /// Attach a non-owning pointer to the runtime's live active GPU byte counter so `gc_limit_bytes`
+    /// mirrors MLX `MetalAllocator` (`active + cached >= 0.95 * recommendedMaxWorkingSetSize`).
+    pub fn setActiveBytesPtr(self: *SlabPool, ptr: ?*const std.atomic.Value(usize)) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.active_bytes_ptr = ptr;
+    }
+
+    inline fn effPoolCapLocked(self: *const SlabPool) usize {
+        const active: usize = if (self.active_bytes_ptr) |p| p.load(.monotonic) else 0;
+        const gc_room: usize = self.gc_limit_bytes -| (active +| self.pending_free_bytes);
+        return @min(self.max_pool_bytes, gc_room);
+    }
+
+    inline fn effTargetForMissLocked(self: *const SlabPool, class_opt: ?u8, min_bytes: usize) usize {
+        const miss_bytes: usize = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
+        const base_target: usize = self.max_pool_bytes -| miss_bytes;
+        const active: usize = if (self.active_bytes_ptr) |p| p.load(.monotonic) else 0;
+        const gc_room: usize = self.gc_limit_bytes -| (active +| miss_bytes);
+        return @min(base_target, gc_room);
     }
 
     /// Register a secondary stream's `Event` (non-owning) so cross-stream slab reuse and
@@ -238,6 +300,7 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.stream_events[stream_id] = ev;
+        self.cached_completed[stream_id] = ev.signaledValue();
         self.has_secondary_streams = true;
     }
 
@@ -249,6 +312,17 @@ pub const SlabPool = struct {
         self.stream_events[stream_id] = null;
         self.stream_submitted_epochs[stream_id] = null;
         self.cached_completed[stream_id] = std.math.maxInt(u64);
+        for (&self.buckets) |*bucket| {
+            for (bucket.items) |*ent| {
+                ent.retired_epochs[stream_id] = 0;
+            }
+        }
+        for (self.pending_free.items) |*pf| {
+            pf.retired_epochs[stream_id] = 0;
+        }
+        for (self.wide_idle.items) |*ent| {
+            ent.retired_epochs[stream_id] = 0;
+        }
     }
 
     /// Register an atomic submitted-epoch pointer for `stream_id` (`0..MAX_STREAMS-1`) so GPU
@@ -307,12 +381,30 @@ pub const SlabPool = struct {
                 batch_len = 0;
             }
         }
+        for (self.wide_idle.items) |*ent| {
+            if (self.shouldRegisterResidency(ent.buf.len)) {
+                metal.evictBufferResident(self.queue.raw, ent.buf.raw);
+                evicted_residency = true;
+            }
+            batch[batch_len] = ent.buf;
+            purge_ok[batch_len] = (self.dev.info.backend == .metal) and allCompleted(ent.retired_epochs, completed);
+            batch_len += 1;
+            if (batch_len == batch.len) {
+                self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
+                batch_len = 0;
+            }
+        }
+        self.wide_idle.deinit(self.allocator);
         if (batch_len > 0 or evicted_residency) {
             self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
         }
         self.pending_free.deinit(self.allocator);
         self.live_pooled_bytes = 0;
         self.pending_free_bytes = 0;
+        self.wide_floor = 0;
+        self.wide_total_buffers = 0;
+        self.wide_total_bytes = 0;
+        self.wide_idle_bytes = 0;
         self.event.deinit();
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = std.c.pthread_mutex_destroy(&self.mu);
@@ -525,8 +617,9 @@ pub const SlabPool = struct {
                         // Pass 3: every ready entry is either avoided by the open concurrent encoder
                         // or still in-flight on another stream.
                         const class_bytes = CLASS_SIZES[cidx];
-                        const has_headroom = self.live_pooled_bytes <= self.max_pool_bytes and
-                            (self.max_pool_bytes - self.live_pooled_bytes) >= class_bytes;
+                        const eff_cap = self.effPoolCapLocked();
+                        const has_headroom = self.live_pooled_bytes <= eff_cap and
+                            (eff_cap - self.live_pooled_bytes) >= class_bytes;
                         const fresh_cap = if (any_non_avoided_cross_busy)
                             CROSS_STREAM_FRESH_MAX_BYTES
                         else
@@ -612,17 +705,26 @@ pub const SlabPool = struct {
                 }
             }
 
+            // Bucket miss (or unpooled > MAX_POOLED_BYTES): try the dedicated wide-buffer reserve
+            // (`PF_KEEP_WIDE` / `mlx_metal_wide_reserve`) BEFORE fresh allocation or pool eviction,
+            // matching MLX's exact order (cache hit first, then smallest idle reserve buffer >= min_bytes).
+            if (self.wide_floor > 0 and min_bytes >= self.wide_floor) {
+                if (self.tryAcquireWideLocked(min_bytes, same_serial_gpu_only, stream_id, avoid_a, avoid_b, &refreshed, &completed)) |wpb| {
+                    return wpb;
+                }
+                self.wide_misses += 1;
+                self.wide_missed_bytes += min_bytes;
+            }
+
             // Bucket miss (or unpooled > MAX_POOLED_BYTES): reap completed deferred frees before allocating.
             if (self.pending_free.items.len > 0) {
                 self.reapPendingLazyLocked(&refreshed, &completed, true);
             }
 
-            // Cache miss: trim idle completed entries if adding this class would exceed max_pool_bytes,
-            // or for huge unpooled (>1 GiB) KV allocations trim idle slabs above the 4 GiB hot floor.
-            var target: usize = if (class_opt) |cidx| blk_t: {
-                const alloc_size_t = CLASS_SIZES[cidx];
-                break :blk_t self.max_pool_bytes -| alloc_size_t;
-            } else @min(self.max_pool_bytes, UNPOOLED_TRIM_FLOOR_BYTES);
+            // Cache miss: trim idle completed entries if adding this class would exceed max_pool_bytes
+            // or MLX-style gc_limit_bytes (0.95 * memory_limit_bytes), or for huge unpooled (>1 GiB)
+            // KV allocations trim idle slabs above the 4 GiB hot floor.
+            var target: usize = self.effTargetForMissLocked(class_opt, min_bytes);
 
             const evict_target0 = target -| self.pending_free_bytes;
             if (self.live_pooled_bytes > evict_target0) {
@@ -672,11 +774,8 @@ pub const SlabPool = struct {
                     wfn(wctx, wait_eps);
                     _ = std.c.pthread_mutex_lock(&self.mu);
 
-                    // Recompute target under lock in case `setCacheLimit` changed concurrently.
-                    target = if (class_opt) |cidx|
-                        self.max_pool_bytes -| CLASS_SIZES[cidx]
-                    else
-                        @min(self.max_pool_bytes, UNPOOLED_TRIM_FLOOR_BYTES);
+                    // Recompute target under lock in case `setCacheLimit` or `setMemoryLimit` changed concurrently.
+                    target = self.effTargetForMissLocked(class_opt, min_bytes);
 
                     completed = self.refreshCompletedLocked();
                     refreshed = true;
@@ -791,16 +890,38 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
+        if (local_pb.class_idx == WIDE_RESERVE_CLASS) {
+            if (local_pb.is_wide_alias) return;
+            if (local_pb.wide_gen == self.wide_generation) {
+                self.lru_counter += 1;
+                const entry: BucketEntry = .{
+                    .buf = local_pb.buf,
+                    .capacity = local_pb.capacity,
+                    .retired_epochs = retired_epochs,
+                    .lru_seq = self.lru_counter,
+                };
+                self.insertWideIdleSortedLocked(entry) catch {
+                    self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
+                    return;
+                };
+                self.wide_idle_bytes += local_pb.capacity;
+                return;
+            }
+            self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
+            return;
+        }
+
+        const eff_max = self.effPoolCapLocked();
         const is_poolable = local_pb.class_idx < NUM_CLASSES and
             local_pb.capacity <= MAX_POOLED_BYTES and
-            local_pb.capacity <= self.max_pool_bytes;
+            local_pb.capacity <= eff_max;
 
         if (!is_poolable) {
             self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
             return;
         }
 
-        const target = self.max_pool_bytes - local_pb.capacity;
+        const target = eff_max - local_pb.capacity;
         var completed = self.cached_completed;
         if (self.live_pooled_bytes > target) {
             self.evictToLimitLocked(target, completed);
@@ -809,11 +930,12 @@ pub const SlabPool = struct {
                 if (self.pending_free.items.len > 0) {
                     self.reapCompletedLocked(completed);
                 }
-                self.evictToLimitLocked(target, completed);
+                const target_after = self.effPoolCapLocked() -| local_pb.capacity;
+                self.evictToLimitLocked(target_after, completed);
             }
         }
 
-        if (self.live_pooled_bytes > target) {
+        if (self.live_pooled_bytes > (self.effPoolCapLocked() -| local_pb.capacity)) {
             // Pool still at capacity with only in-flight slabs: free immediately if completed,
             // otherwise defer to `pending_free` so backpressure reclaims dead growth buffers cleanly.
             self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
@@ -894,19 +1016,56 @@ pub const SlabPool = struct {
         }
     }
 
+    /// Update the MLX-style memory limit (`gc_limit_bytes = 0.95 * limit`) and return the previous
+    /// limit. Immediately reaps completed deferred frees and evicts cached slabs if over budget.
+    pub fn setMemoryLimit(self: *SlabPool, limit_bytes: usize) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        const prev = self.memory_limit_bytes;
+        self.memory_limit_bytes = limit_bytes;
+        self.gc_limit_bytes = (limit_bytes / 100) * 95;
+        if (self.pending_free.items.len > 0) {
+            const completed = self.refreshCompletedLocked();
+            self.reapCompletedLocked(completed);
+        }
+        const allowed_cache = self.effPoolCapLocked();
+        if (self.live_pooled_bytes > allowed_cache) {
+            self.evictToLimitLocked(allowed_cache, self.cached_completed);
+            if (self.live_pooled_bytes > allowed_cache) {
+                const completed = self.refreshCompletedLocked();
+                if (self.pending_free.items.len > 0) self.reapCompletedLocked(completed);
+                self.evictToLimitLocked(self.effPoolCapLocked(), completed);
+            }
+        }
+        return prev;
+    }
+
+    pub fn memoryLimit(self: *SlabPool) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.memory_limit_bytes;
+    }
+
     /// Update the maximum pooled byte budget and return the previous limit.
-    /// Immediately evicts oldest completed entries if `live_pooled_bytes > limit_bytes`.
+    /// Immediately reaps completed deferred frees and evicts oldest completed entries if over budget.
     pub fn setCacheLimit(self: *SlabPool, limit_bytes: usize) usize {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
         const prev = self.max_pool_bytes;
         self.max_pool_bytes = limit_bytes;
-        if (self.live_pooled_bytes > limit_bytes) {
-            self.evictToLimitLocked(limit_bytes, self.cached_completed);
-            if (self.live_pooled_bytes > limit_bytes) {
+        if (self.pending_free.items.len > 0) {
+            const completed = self.refreshCompletedLocked();
+            self.reapCompletedLocked(completed);
+        }
+        const allowed_cache = self.effPoolCapLocked();
+        if (self.live_pooled_bytes > allowed_cache) {
+            self.evictToLimitLocked(allowed_cache, self.cached_completed);
+            if (self.live_pooled_bytes > allowed_cache) {
                 const completed = self.refreshCompletedLocked();
-                self.evictToLimitLocked(limit_bytes, completed);
+                if (self.pending_free.items.len > 0) self.reapCompletedLocked(completed);
+                self.evictToLimitLocked(self.effPoolCapLocked(), completed);
             }
         }
         return prev;
@@ -955,8 +1114,9 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
-        const cap = @min(budget_bytes, self.max_pool_bytes);
-        if (cap == 0 or self.live_pooled_bytes >= self.max_pool_bytes) return .{};
+        const eff_max = self.effPoolCapLocked();
+        const cap = @min(budget_bytes, eff_max);
+        if (cap == 0 or self.live_pooled_bytes >= eff_max) return .{};
 
         var warmed: usize = 0;
         var warmed_slabs: usize = 0;
@@ -985,9 +1145,10 @@ pub const SlabPool = struct {
 
             var i: usize = 0;
             while (i < need_count) : (i += 1) {
+                const cur_eff = self.effPoolCapLocked();
                 if (slab_bytes > cap - warmed) break;
-                if (self.live_pooled_bytes > self.max_pool_bytes or
-                    slab_bytes > self.max_pool_bytes - self.live_pooled_bytes)
+                if (self.live_pooled_bytes > cur_eff or
+                    slab_bytes > cur_eff - self.live_pooled_bytes)
                 {
                     break;
                 }
@@ -996,10 +1157,15 @@ pub const SlabPool = struct {
                 // host OOM never creates dirty residency churn.
                 self.buckets[cidx].ensureUnusedCapacity(self.allocator, 1) catch break :outer;
 
-                var buf = buffer.Buffer.alloc(self.dev, slab_bytes) catch break :outer;
+                var buf = if (self.dev.info.backend == .cuda)
+                    buffer.Buffer.allocDomain(self.dev, slab_bytes, .unified_shared) catch break :outer
+                else
+                    buffer.Buffer.alloc(self.dev, slab_bytes) catch break :outer;
                 const actual_bytes = buf.len;
+                const post_eff = self.effPoolCapLocked();
                 if (actual_bytes > cap - warmed or
-                    actual_bytes > self.max_pool_bytes - self.live_pooled_bytes)
+                    self.live_pooled_bytes > post_eff or
+                    actual_bytes > post_eff - self.live_pooled_bytes)
                 {
                     buf.deinit();
                     break;
@@ -1035,8 +1201,306 @@ pub const SlabPool = struct {
         return self.warmSpecs(&DEFAULT_WARM_SPECS, budget_bytes);
     }
 
+    fn insertWideIdleSortedLocked(self: *SlabPool, ent: BucketEntry) !void {
+        var idx: usize = 0;
+        while (idx < self.wide_idle.items.len and self.wide_idle.items[idx].capacity < ent.capacity) : (idx += 1) {}
+        try self.wide_idle.insert(self.allocator, idx, ent);
+    }
+
+    fn wideReserveDisarmLocked(self: *SlabPool) usize {
+        const prev_bytes = self.wide_total_bytes;
+        self.wide_generation +%= 1;
+        if (self.wide_idle.items.len > 0) {
+            const completed = self.refreshCompletedLocked();
+            var batch: [64]buffer.Buffer = undefined;
+            var purge_ok: [64]bool = undefined;
+            var batch_len: usize = 0;
+            var evicted_residency = false;
+            for (self.wide_idle.items) |*ent| {
+                if (allCompleted(ent.retired_epochs, completed)) {
+                    if (self.shouldRegisterResidency(ent.buf.len)) {
+                        metal.evictBufferResident(self.queue.raw, ent.buf.raw);
+                        evicted_residency = true;
+                    }
+                    batch[batch_len] = ent.buf;
+                    purge_ok[batch_len] = (self.dev.info.backend == .metal);
+                    batch_len += 1;
+                    if (batch_len == batch.len) {
+                        self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
+                        batch_len = 0;
+                    }
+                } else {
+                    self.freeOrDeferLocked(&ent.buf, ent.retired_epochs);
+                }
+            }
+            if (batch_len > 0 or evicted_residency) {
+                self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
+            }
+            self.wide_idle.clearRetainingCapacity();
+        }
+        self.wide_floor = 0;
+        self.wide_total_buffers = 0;
+        self.wide_total_bytes = 0;
+        self.wide_idle_bytes = 0;
+        self.wide_hits = 0;
+        self.wide_misses = 0;
+        self.wide_missed_bytes = 0;
+        return prev_bytes;
+    }
+
+    /// Arm or disarm the dedicated wide-buffer reserve (`mlx_metal_wide_reserve` semantics).
+    /// Disarms any existing reserve first; when `min_bytes == 0` or `sizes.len == 0`, leaves disarmed.
+    /// Pre-faults every 16 KiB VM page and registers residency with a single commit.
+    pub fn wideReserveSet(self: *SlabPool, min_bytes: usize, sizes: []const usize) WideReserveArmResult {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        const freed_bytes = self.wideReserveDisarmLocked();
+        if (min_bytes == 0 or sizes.len == 0) {
+            return .{ .rc = 0, .freed_bytes = freed_bytes, .armed_bytes = 0 };
+        }
+
+        self.wide_idle.ensureTotalCapacity(self.allocator, sizes.len) catch {
+            return .{ .rc = -1, .freed_bytes = freed_bytes, .armed_bytes = 0 };
+        };
+
+        self.wide_floor = min_bytes;
+        var rc: c_int = 0;
+        var residency_dirty = false;
+        defer if (residency_dirty) {
+            metal.commitResidency(self.queue.raw);
+        };
+
+        for (sizes) |sz| {
+            if (sz == 0) continue;
+            const buf = if (self.dev.info.backend == .cuda)
+                buffer.Buffer.allocDomain(self.dev, sz, .unified_shared) catch {
+                    rc = -1;
+                    continue;
+                }
+            else
+                buffer.Buffer.alloc(self.dev, sz) catch {
+                    rc = -1;
+                    continue;
+                };
+            touchBufferPages(buf);
+            if (self.shouldRegisterResidency(buf.len)) {
+                metal.makeBufferResident(self.queue.raw, buf.raw);
+                residency_dirty = true;
+            }
+            self.lru_counter += 1;
+            self.insertWideIdleSortedLocked(.{
+                .buf = buf,
+                .capacity = buf.len,
+                .retired_epochs = ZERO_EPOCHS,
+                .lru_seq = self.lru_counter,
+            }) catch {
+                var b_fail = buf;
+                if (self.shouldRegisterResidency(b_fail.len)) {
+                    metal.evictBufferResident(self.queue.raw, b_fail.raw);
+                    residency_dirty = true;
+                }
+                b_fail.deinit();
+                rc = -1;
+                continue;
+            };
+            self.wide_total_buffers += 1;
+            self.wide_total_bytes += buf.len;
+            self.wide_idle_bytes += buf.len;
+        }
+
+        if (self.wide_total_buffers == 0) {
+            self.wide_floor = 0;
+        }
+        return .{ .rc = rc, .freed_bytes = freed_bytes, .armed_bytes = self.wide_total_bytes };
+    }
+
+    pub fn wideReserveStats(self: *SlabPool) WideReserveStats {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return .{
+            .floor = self.wide_floor,
+            .buffers = self.wide_total_buffers,
+            .bytes = self.wide_total_bytes,
+            .idle = self.wide_idle_bytes,
+            .hits = self.wide_hits,
+            .misses = self.wide_misses,
+            .missed_bytes = self.wide_missed_bytes,
+        };
+    }
+
+    pub fn wideReservePlant(self: *SlabPool, alias: bool) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.wide_plant_alias = alias;
+    }
+
+    fn tryAcquireWideLocked(
+        self: *SlabPool,
+        min_bytes: usize,
+        same_serial_gpu_only: bool,
+        stream_id: u8,
+        avoid_a: []const *anyopaque,
+        avoid_b: []const *anyopaque,
+        refreshed: *bool,
+        completed: *EpochVec,
+    ) ?PooledBuf {
+        const items = self.wide_idle.items;
+        if (items.len == 0) return null;
+
+        if (self.wide_plant_alias) {
+            const last = items[items.len - 1];
+            if (last.capacity >= min_bytes) {
+                self.wide_hits += 1;
+                return .{
+                    .buf = last.buf,
+                    .class_idx = WIDE_RESERVE_CLASS,
+                    .capacity = last.capacity,
+                    .from_pool = true,
+                    .retired_epochs = uncompletedEpochs(last.retired_epochs, completed.*),
+                    .wide_gen = self.wide_generation,
+                    .is_wide_alias = true,
+                };
+            }
+            return null;
+        }
+
+        var first_fit: usize = items.len;
+        for (items, 0..) |ent, idx| {
+            if (ent.capacity >= min_bytes) {
+                first_fit = idx;
+                break;
+            }
+        }
+        if (first_fit == items.len) return null;
+
+        if (same_serial_gpu_only) {
+            const has_avoid = (avoid_a.len > 0 or avoid_b.len > 0);
+            const multi = self.has_secondary_streams;
+
+            var any_non_avoided_cross_busy = false;
+            for (items[first_fit..], first_fit..) |ent, idx| {
+                if (has_avoid and isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
+                if (!multi or otherStreamsCompleted(ent.retired_epochs, completed.*, stream_id)) {
+                    const picked = self.wide_idle.orderedRemove(idx);
+                    self.wide_idle_bytes -= picked.capacity;
+                    self.wide_hits += 1;
+                    if (self.pending_free.items.len > 0) {
+                        self.reapPendingLazyLocked(refreshed, completed, false);
+                    }
+                    return .{
+                        .buf = picked.buf,
+                        .class_idx = WIDE_RESERVE_CLASS,
+                        .capacity = picked.capacity,
+                        .from_pool = true,
+                        .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed.*),
+                        .wide_gen = self.wide_generation,
+                    };
+                }
+                any_non_avoided_cross_busy = true;
+            }
+
+            if (any_non_avoided_cross_busy and !refreshed.*) {
+                completed.* = self.refreshCompletedLocked();
+                refreshed.* = true;
+                for (self.wide_idle.items[first_fit..], first_fit..) |ent, idx| {
+                    if (has_avoid and isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
+                    if (otherStreamsCompleted(ent.retired_epochs, completed.*, stream_id)) {
+                        const picked = self.wide_idle.orderedRemove(idx);
+                        self.wide_idle_bytes -= picked.capacity;
+                        self.wide_hits += 1;
+                        if (self.pending_free.items.len > 0) {
+                            self.reapCompletedLocked(completed.*);
+                        }
+                        return .{
+                            .buf = picked.buf,
+                            .class_idx = WIDE_RESERVE_CLASS,
+                            .capacity = picked.capacity,
+                            .from_pool = true,
+                            .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed.*),
+                            .wide_gen = self.wide_generation,
+                        };
+                    }
+                }
+            }
+
+            // Fallback: pick smallest fitting non-avoided entry (carries cross-stream wait fence),
+            // else smallest fitting entry overall (barrier tracker emits memoryBarrierBuffers).
+            var pick_idx: usize = first_fit;
+            if (any_non_avoided_cross_busy) {
+                for (self.wide_idle.items[first_fit..], first_fit..) |ent, idx| {
+                    if (!has_avoid or !isAvoided(ent.buf.raw, avoid_a, avoid_b)) {
+                        pick_idx = idx;
+                        break;
+                    }
+                }
+            } else if (multi) {
+                for (self.wide_idle.items[first_fit..], first_fit..) |ent, idx| {
+                    if (otherStreamsCompleted(ent.retired_epochs, completed.*, stream_id)) {
+                        pick_idx = idx;
+                        break;
+                    }
+                }
+            }
+            const fallback = self.wide_idle.orderedRemove(pick_idx);
+            self.wide_idle_bytes -= fallback.capacity;
+            self.wide_hits += 1;
+            if (self.pending_free.items.len > 0) {
+                self.reapPendingLazyLocked(refreshed, completed, false);
+            }
+            return .{
+                .buf = fallback.buf,
+                .class_idx = WIDE_RESERVE_CLASS,
+                .capacity = fallback.capacity,
+                .from_pool = true,
+                .retired_epochs = uncompletedEpochs(fallback.retired_epochs, completed.*),
+                .wide_gen = self.wide_generation,
+            };
+        } else {
+            for (items[first_fit..], first_fit..) |ent, idx| {
+                if (allCompleted(ent.retired_epochs, completed.*)) {
+                    const picked = self.wide_idle.orderedRemove(idx);
+                    self.wide_idle_bytes -= picked.capacity;
+                    self.wide_hits += 1;
+                    if (self.pending_free.items.len > 0) {
+                        self.reapPendingLazyLocked(refreshed, completed, false);
+                    }
+                    return .{
+                        .buf = picked.buf,
+                        .class_idx = WIDE_RESERVE_CLASS,
+                        .capacity = picked.capacity,
+                        .from_pool = true,
+                        .wide_gen = self.wide_generation,
+                    };
+                }
+            }
+            if (!refreshed.*) {
+                completed.* = self.refreshCompletedLocked();
+                refreshed.* = true;
+                for (self.wide_idle.items[first_fit..], first_fit..) |ent, idx| {
+                    if (allCompleted(ent.retired_epochs, completed.*)) {
+                        const picked = self.wide_idle.orderedRemove(idx);
+                        self.wide_idle_bytes -= picked.capacity;
+                        self.wide_hits += 1;
+                        if (self.pending_free.items.len > 0) {
+                            self.reapCompletedLocked(completed.*);
+                        }
+                        return .{
+                            .buf = picked.buf,
+                            .class_idx = WIDE_RESERVE_CLASS,
+                            .capacity = picked.capacity,
+                            .from_pool = true,
+                            .wide_gen = self.wide_generation,
+                        };
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
     inline fn shouldRegisterResidency(self: *const SlabPool, byte_len: usize) bool {
-        return self.dev.info.backend == .metal and byte_len <= RESIDENCY_MAX_BYTES;
+        return self.dev.info.backend == .metal and byte_len > 0;
     }
 
     fn freeImmediateLocked(self: *SlabPool, buf: *buffer.Buffer) void {
@@ -1051,11 +1515,21 @@ pub const SlabPool = struct {
     fn freeOrDeferLocked(self: *SlabPool, buf: *buffer.Buffer, retired_epochs: EpochVec) void {
         if (allCompleted(retired_epochs, self.cached_completed)) {
             self.freeImmediateLocked(buf);
+            if (self.pending_free.items.len >= 8 or self.pending_free_bytes >= 256 * 1024 * 1024) {
+                const completed = self.refreshCompletedLocked();
+                self.reapCompletedLocked(completed);
+            }
             return;
         }
-        if (buf.len >= 64 * 1024 * 1024 and allCompleted(retired_epochs, self.refreshCompletedLocked())) {
-            self.freeImmediateLocked(buf);
-            return;
+        if (buf.len >= 64 * 1024 * 1024 or self.pending_free.items.len >= 8 or self.pending_free_bytes >= 256 * 1024 * 1024) {
+            const completed = self.refreshCompletedLocked();
+            if (self.pending_free.items.len > 0) {
+                self.reapCompletedLocked(completed);
+            }
+            if (allCompleted(retired_epochs, completed)) {
+                self.freeImmediateLocked(buf);
+                return;
+            }
         }
         self.pending_free.append(self.allocator, .{
             .buf = buf.*,
