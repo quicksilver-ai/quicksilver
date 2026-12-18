@@ -47,6 +47,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // Single strict-subset YAML owner (`qsyaml`: std-only).
+    const qsyaml_mod = b.addModule("qsyaml", .{
+        .root_source_file = b.path("../qsyaml/src/qsyaml.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const qd_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -55,6 +62,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
         },
     });
     attachMetal(b, qd_mod, target);

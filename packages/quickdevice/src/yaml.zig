@@ -9,6 +9,7 @@
 //! - RFC 8259 JSON emitter (`toJson`)
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const prof = @import("profile.zig");
 
 const Allocator = std.mem.Allocator;
@@ -788,144 +789,104 @@ pub fn mergeDeclaredYaml(
     return mergeDeclared(allocator, probed, &ov);
 }
 
-// ── YAML Emitter ─────────────────────────────────────────────────────────────
+// ── YAML Emitter (delegates all scalar quoting to `qsyaml.writeScalar`) ─────
 
-fn needsYamlQuoting(s: []const u8) bool {
-    if (s.len == 0) return true;
-    if (s[0] == ' ' or s[s.len - 1] == ' ') return true;
-    if (std.ascii.eqlIgnoreCase(s, "true") or
-        std.ascii.eqlIgnoreCase(s, "false") or
-        std.ascii.eqlIgnoreCase(s, "null") or
-        std.ascii.eqlIgnoreCase(s, "yes") or
-        std.ascii.eqlIgnoreCase(s, "no") or
-        std.mem.eql(u8, s, "~"))
-    {
-        return true;
-    }
-    for (s) |ch| {
-        if (ch < 0x20 or ch == '"' or ch == '\'' or ch == ':' or ch == '#' or
-            ch == '[' or ch == ']' or ch == '{' or ch == '}' or ch == ',' or
-            ch == '&' or ch == '*' or ch == '!' or ch == '|' or ch == '>' or
-            ch == '%' or ch == '@' or ch == '`')
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-pub fn writeYamlString(out: *std.ArrayListUnmanaged(u8), allocator: Allocator, s: []const u8) !void {
-    if (!needsYamlQuoting(s)) {
-        try out.appendSlice(allocator, s);
+fn writeYamlListField(
+    w: *std.Io.Writer,
+    key: []const u8,
+    items: []const []const u8,
+) !void {
+    try w.writeAll(key);
+    if (items.len == 0) {
+        try w.writeAll(": []\n");
         return;
     }
-    try out.append(allocator, '"');
-    for (s) |ch| {
-        switch (ch) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            else => try out.append(allocator, ch),
+    try w.writeAll(":\n");
+    for (items) |it| {
+        try w.writeAll("  - ");
+        try qsyaml.writeScalar(w, it);
+        try w.writeByte('\n');
+    }
+}
+
+/// Deterministic `quickdevice.yaml` serializer using the single repo-wide scalar
+/// quoting rule (`qsyaml.writeScalar`).
+pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    try w.print("schema_version: {d}\n", .{p.schema_version});
+
+    try w.writeAll("name: ");
+    try qsyaml.writeScalar(w, p.name);
+    try w.writeByte('\n');
+
+    try w.writeAll("device_id: ");
+    try qsyaml.writeScalar(w, p.device_id);
+    try w.writeByte('\n');
+
+    try w.writeAll("chip: ");
+    try qsyaml.writeScalar(w, p.chip);
+    try w.writeByte('\n');
+
+    try w.print("vendor: {s}\n", .{p.vendor.asString()});
+    try w.print("arch: {s}\n", .{p.arch.asString()});
+    try w.print("os: {s}\n", .{p.os.asString()});
+
+    try w.writeAll("gpu_family: ");
+    try qsyaml.writeScalar(w, p.gpu_family);
+    try w.writeByte('\n');
+
+    try writeYamlListField(w, "endpoints", p.endpoints);
+
+    try w.print("gpu_cores: {d}\n", .{p.gpu_cores});
+    try w.print("cpu_cores: {d}\n", .{p.cpu_cores});
+    try w.print("vram_gb: {d}\n", .{p.vram_gb});
+    if (p.unified_memory or p.provenance.unified_memory != .missing) {
+        try w.print("unified_memory: {s}\n", .{if (p.unified_memory) "true" else "false"});
+    }
+    try w.print("memory_bandwidth_gbs: {d}\n", .{p.memory_bandwidth_gbs});
+    try w.print("shared_mem_kb: {d}\n", .{p.shared_mem_kb});
+    try w.print("max_threads_per_group: {d}\n", .{p.max_threads_per_group});
+
+    try w.writeAll("runtime_abi: ");
+    try qsyaml.writeScalar(w, p.runtime_abi);
+    try w.writeByte('\n');
+    try w.writeAll("driver_version: ");
+    try qsyaml.writeScalar(w, p.driver_version);
+    try w.writeByte('\n');
+
+    try w.writeAll("os_version: ");
+    try qsyaml.writeScalar(w, p.os_version);
+    try w.writeByte('\n');
+
+    try writeYamlListField(w, "features", p.features);
+    try writeYamlListField(w, "tags", p.tags);
+
+    if (p.overrides.len == 0) {
+        try w.writeAll("overrides: {}\n");
+    } else {
+        try w.writeAll("overrides:\n");
+        for (p.overrides) |kv| {
+            try w.writeAll("  ");
+            try qsyaml.writeScalar(w, kv.key);
+            try w.writeAll(": ");
+            try qsyaml.writeScalar(w, kv.value);
+            try w.writeByte('\n');
         }
     }
-    try out.append(allocator, '"');
+
+    return aw.toOwnedSlice();
 }
+
+// ── JSON Emitter ─────────────────────────────────────────────────────────────
 
 fn appendFmt(out: *std.ArrayListUnmanaged(u8), allocator: Allocator, comptime fmt: []const u8, args: anytype) !void {
     const tmp = try std.fmt.allocPrint(allocator, fmt, args);
     defer allocator.free(tmp);
     try out.appendSlice(allocator, tmp);
 }
-
-fn writeYamlListField(
-    out: *std.ArrayListUnmanaged(u8),
-    allocator: Allocator,
-    key: []const u8,
-    items: []const []const u8,
-) !void {
-    try out.appendSlice(allocator, key);
-    if (items.len == 0) {
-        try out.appendSlice(allocator, ": []\n");
-        return;
-    }
-    try out.appendSlice(allocator, ":\n");
-    for (items) |it| {
-        try out.appendSlice(allocator, "  - ");
-        try writeYamlString(out, allocator, it);
-        try out.append(allocator, '\n');
-    }
-}
-
-/// Deterministic `quickdevice.yaml` serializer that round-trips byte-for-byte identically.
-pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    try appendFmt(&out, allocator, "schema_version: {d}\n", .{p.schema_version});
-
-    try out.appendSlice(allocator, "name: ");
-    try writeYamlString(&out, allocator, p.name);
-    try out.append(allocator, '\n');
-
-    try out.appendSlice(allocator, "device_id: ");
-    try writeYamlString(&out, allocator, p.device_id);
-    try out.append(allocator, '\n');
-
-    try out.appendSlice(allocator, "chip: ");
-    try writeYamlString(&out, allocator, p.chip);
-    try out.append(allocator, '\n');
-
-    try appendFmt(&out, allocator, "vendor: {s}\n", .{p.vendor.asString()});
-    try appendFmt(&out, allocator, "arch: {s}\n", .{p.arch.asString()});
-    try appendFmt(&out, allocator, "os: {s}\n", .{p.os.asString()});
-
-    try out.appendSlice(allocator, "gpu_family: ");
-    try writeYamlString(&out, allocator, p.gpu_family);
-    try out.append(allocator, '\n');
-
-    try writeYamlListField(&out, allocator, "endpoints", p.endpoints);
-
-    try appendFmt(&out, allocator, "gpu_cores: {d}\n", .{p.gpu_cores});
-    try appendFmt(&out, allocator, "cpu_cores: {d}\n", .{p.cpu_cores});
-    try appendFmt(&out, allocator, "vram_gb: {d}\n", .{p.vram_gb});
-    if (p.unified_memory or p.provenance.unified_memory != .missing) try appendFmt(&out, allocator, "unified_memory: {s}\n", .{if (p.unified_memory) "true" else "false"});
-    try appendFmt(&out, allocator, "memory_bandwidth_gbs: {d}\n", .{p.memory_bandwidth_gbs});
-    try appendFmt(&out, allocator, "shared_mem_kb: {d}\n", .{p.shared_mem_kb});
-    try appendFmt(&out, allocator, "max_threads_per_group: {d}\n", .{p.max_threads_per_group});
-
-    try out.appendSlice(allocator, "runtime_abi: ");
-    try writeYamlString(&out, allocator, p.runtime_abi);
-    try out.append(allocator, '\n');
-    try out.appendSlice(allocator, "driver_version: ");
-    try writeYamlString(&out, allocator, p.driver_version);
-    try out.append(allocator, '\n');
-
-    try out.appendSlice(allocator, "os_version: ");
-    try writeYamlString(&out, allocator, p.os_version);
-    try out.append(allocator, '\n');
-
-    try writeYamlListField(&out, allocator, "features", p.features);
-    try writeYamlListField(&out, allocator, "tags", p.tags);
-
-    if (p.overrides.len == 0) {
-        try out.appendSlice(allocator, "overrides: {}\n");
-    } else {
-        try out.appendSlice(allocator, "overrides:\n");
-        for (p.overrides) |kv| {
-            try out.appendSlice(allocator, "  ");
-            try writeYamlString(&out, allocator, kv.key);
-            try out.appendSlice(allocator, ": ");
-            try writeYamlString(&out, allocator, kv.value);
-            try out.append(allocator, '\n');
-        }
-    }
-
-    return out.toOwnedSlice(allocator);
-}
-
-// ── JSON Emitter ─────────────────────────────────────────────────────────────
 
 pub fn writeJsonString(out: *std.ArrayListUnmanaged(u8), allocator: Allocator, s: []const u8) !void {
     try out.append(allocator, '"');
@@ -1068,4 +1029,71 @@ pub fn toJson(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try out.appendSlice(allocator, "}\n");
 
     return out.toOwnedSlice(allocator);
+}
+
+test "serializeYaml: quotes typed scalars, indicator starts, and control bytes via qsyaml (#503)" {
+    const alloc = std.testing.allocator;
+    var p: DeviceProfile = .{
+        .name = "ctrl\x08\x0cname",
+        .device_id = "?q",
+        .chip = "-x",
+        .vendor = .apple,
+        .arch = .arm64,
+        .os = .macos,
+        .gpu_family = "true",
+        .endpoints = &.{"metal"},
+        .runtime_abi = "0x10",
+        .driver_version = "1e3",
+        .os_version = "26.2",
+        .features = &.{ "26.2", "0x10", "-x" },
+        .tags = &.{ "1e3", "ctrl\x08tag" },
+        .overrides = &.{
+            .{ .key = "-k", .value = "26.2" },
+            .{ .key = "0x10", .value = "ctrl\x0cval" },
+        },
+    };
+    const emitted = try serializeYaml(alloc, &p);
+    defer alloc.free(emitted);
+
+    // Raw control bytes must never appear unescaped in emitted YAML.
+    try std.testing.expect(std.mem.indexOfScalar(u8, emitted, 0x08) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, emitted, 0x0C) == null);
+
+    // Parse back through qsyaml (the exact parser qpk uses for device profiles) and verify
+    // every string field round-trips with identical bytes.
+    var doc = try qsyaml.parse(alloc, emitted, .{});
+    defer doc.deinit();
+    const root_map = switch (doc.root) {
+        .map => |*m| m,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("ctrl\x08\x0cname", (try root_map.getOptionalString("name", null)).?);
+    try std.testing.expectEqualStrings("?q", (try root_map.getOptionalString("device_id", null)).?);
+    try std.testing.expectEqualStrings("-x", (try root_map.getOptionalString("chip", null)).?);
+    try std.testing.expectEqualStrings("true", (try root_map.getOptionalString("gpu_family", null)).?);
+    try std.testing.expectEqualStrings("0x10", (try root_map.getOptionalString("runtime_abi", null)).?);
+    try std.testing.expectEqualStrings("1e3", (try root_map.getOptionalString("driver_version", null)).?);
+    try std.testing.expectEqualStrings("26.2", (try root_map.getOptionalString("os_version", null)).?);
+
+    const feat_list = try root_map.getList("features", null);
+    try std.testing.expectEqual(@as(usize, 3), feat_list.len);
+    try std.testing.expectEqualStrings("26.2", try feat_list[0].asString("features[0]", null));
+    try std.testing.expectEqualStrings("0x10", try feat_list[1].asString("features[1]", null));
+    try std.testing.expectEqualStrings("-x", try feat_list[2].asString("features[2]", null));
+
+    const tag_list = try root_map.getList("tags", null);
+    try std.testing.expectEqual(@as(usize, 2), tag_list.len);
+    try std.testing.expectEqualStrings("1e3", try tag_list[0].asString("tags[0]", null));
+    try std.testing.expectEqualStrings("ctrl\x08tag", try tag_list[1].asString("tags[1]", null));
+
+    const ov_map = try root_map.getMap("overrides", null);
+    try std.testing.expectEqualStrings("26.2", (try ov_map.getOptionalString("-k", null)).?);
+    try std.testing.expectEqualStrings("ctrl\x0cval", (try ov_map.getOptionalString("0x10", null)).?);
+
+    // Other C0 control bytes (e.g. 0x01) are also escaped as \uXXXX, never written raw.
+    var p_c0: DeviceProfile = .{ .name = "a\x01b" };
+    const emitted_c0 = try serializeYaml(alloc, &p_c0);
+    defer alloc.free(emitted_c0);
+    try std.testing.expect(std.mem.indexOfScalar(u8, emitted_c0, 0x01) == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted_c0, "name: \"a\\u0001b\"\n") != null);
 }

@@ -420,6 +420,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
         },
     });
     qdev_mod.addIncludePath(b.path("packages/quickdevice/src/c"));
