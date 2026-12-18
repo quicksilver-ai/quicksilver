@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Positive C++14 compile-time ABI and real-signature check across all matrix rows.
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+
 #define QS_HOST_ABI_CHECK 1
 #include "all_matrix_headers.hpp"
+
+namespace qs_hooks {
 
 struct Hint8Loader16x16 {
     static float apply(const Hint8Loader16x16__Ctx& ctx) {
@@ -69,6 +76,8 @@ struct AppendKvEpilogue {
     }
 };
 
+} // namespace qs_hooks
+
 static const bool kAllMatrixRowsOk = QS_FUSION_VERIFY_ALL_MATRIX_ROWS();
 
 int main() {
@@ -76,10 +85,10 @@ int main() {
     (void)act_id.is_identity;
 
     qs_gen__rope_append_kv__metal::Params rp;
-    rp.head_dim = 128u;
-    rp.seq_len = 64u;
-    rp.pos_offset = -4;
-    rp.slot_mapping_ptr = 0x1000ull;
+    rp.qs__op_head_dim = 128u;
+    rp.qs__op_seq_len = 64u;
+    rp.qs__op_pos_offset = -4;
+    rp.qs__op_slot_mapping_ptr = 0x1000ull;
 
-    return (kAllMatrixRowsOk && rp.head_dim == 128u && rp.pos_offset == -4 && rp.slot_mapping_ptr == 0x1000ull) ? 0 : 1;
+    return (kAllMatrixRowsOk && rp.qs__op_head_dim == 128u && rp.qs__op_pos_offset == -4 && rp.qs__op_slot_mapping_ptr == 0x1000ull) ? 0 : 1;
 }

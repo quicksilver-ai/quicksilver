@@ -6,6 +6,7 @@
 #define QS_HOST_ABI_CHECK 1
 #include "all_matrix_headers.hpp"
 
+namespace qs_hooks {
 struct Hint8Loader16x16 {
     static float apply(const Hint8Loader16x16__Ctx& ctx) { return (float)ctx.col_idx; }
 };
@@ -34,5 +35,6 @@ struct StoreBf16 {
 struct AppendKvEpilogue {
     static qs_bf16 apply(qs_bf16 x, const AppendKvEpilogue__Ctx& ctx) { (void)ctx.row_idx; return x; }
 };
+} // namespace qs_hooks
 
 bool check_matrix_hooks() { return QS_FUSION_VERIFY_ALL_MATRIX_ROWS(); }

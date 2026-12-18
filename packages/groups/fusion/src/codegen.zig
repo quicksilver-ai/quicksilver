@@ -11,17 +11,26 @@
 //!   - Dense `BindingSlots` table + per-row `verify_row_abi` checking exact `const` vs
 //!     writable buffer types, writeability of every `buffer_rw`, dense slot numbers `0..N-1`
 //!     with `Params` at `N`, and exact C++ scalar field types directly against `Root` operands.
-//!   - Narrowed `struct <Node>__Ctx` containing only the fields declared in `needs_context`.
+//!   - Narrowed `struct qs_hooks::<Node>__Ctx` containing only the fields declared in `needs_context`.
 //!   - Real C++14 signature checks (`decltype(&Qs__HookT::apply)`) against the exact `TypePair`
 //!     matched by the Zig validator (no hand-written typedef traits).
-//!   - All generated derived identifiers use the `qs_`/`QS_` prefix or `__` separator so they
-//!     cannot collide with any legal user identifier.
+//!   - All generated derived identifiers use `qs_`/`QS_` prefixes, `__` separators, `qs__op_<name>`
+//!     operand spellings, and `namespace qs_hooks` scoping so user names cannot collide with
+//!     `qs_kernel.h`, generated symbols, or host standard-library macros/types.
 //!   - `Binding::VerifyHooks<>` instantiating `CheckSig` for every bound hook in the graph.
 
 const std = @import("std");
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
 const params = @import("params.zig");
+
+fn emitOperandIdent(w: *std.Io.Writer, name: []const u8) !void {
+    if (std.mem.startsWith(u8, name, "qs__")) {
+        try w.writeAll(name);
+    } else {
+        try w.print("qs__op_{s}", .{name});
+    }
+}
 
 const ForwardDeclVisitor = struct {
     w: *std.Io.Writer,
@@ -32,7 +41,7 @@ const ForwardDeclVisitor = struct {
 
     pub fn onNodeInOrder(self: *ForwardDeclVisitor, info: tree.WalkNodeInfo) anyerror!void {
         const nc = info.node.contract;
-        try self.w.print("struct {s};\n", .{nc.cpp_symbol});
+        try self.w.print("namespace qs_hooks {{\nstruct {s};\n", .{nc.cpp_symbol});
         try self.w.print("#ifndef QS_NODE_CTX__{s}__DEFINED\n#define QS_NODE_CTX__{s}__DEFINED\nstruct {s}__Ctx {{\n", .{
             nc.cpp_symbol,
             nc.cpp_symbol,
@@ -59,7 +68,7 @@ const ForwardDeclVisitor = struct {
         if (!any_ctx) {
             try self.w.writeAll("    qs_u32 qs__empty;\n");
         }
-        try self.w.writeAll("};\n#endif\n");
+        try self.w.writeAll("};\n#endif\n} // namespace qs_hooks\n");
     }
 };
 
@@ -98,12 +107,12 @@ const CheckSigVisitor = struct {
         try self.w.print("// Node: {s}\n", .{info.node.id});
         try self.w.print("template <typename Qs__HookT>\nstruct {s}__CheckSig {{\n", .{nc.cpp_symbol});
         if (nc.in_arity == 0) {
-            try self.w.print("    typedef {s} (*qs__expected_fn_t)(const ::{s}__Ctx&);\n", .{
+            try self.w.print("    typedef {s} (*qs__expected_fn_t)(const ::qs_hooks::{s}__Ctx&);\n", .{
                 tp.out.cppTypeName(),
                 nc.cpp_symbol,
             });
         } else {
-            try self.w.print("    typedef {s} (*qs__expected_fn_t)({s}, const ::{s}__Ctx&);\n", .{
+            try self.w.print("    typedef {s} (*qs__expected_fn_t)({s}, const ::qs_hooks::{s}__Ctx&);\n", .{
                 tp.out.cppTypeName(),
                 tp.in.cppTypeName(),
                 nc.cpp_symbol,
@@ -164,7 +173,7 @@ const VerifyHooksVisitor = struct {
             self.emitted = true;
         }
         const sym = info.node.contract.cpp_symbol;
-        try self.w.print("{s}__CheckSig<typename qs__defer<::{s}, Qs__Dummy>::type>::ok", .{ sym, sym });
+        try self.w.print("{s}__CheckSig<typename qs__defer<::qs_hooks::{s}, Qs__Dummy>::type>::ok", .{ sym, sym });
     }
 };
 
@@ -206,7 +215,7 @@ const BindingExprVisitor = struct {
 
     pub fn onNodeInOrder(self: *BindingExprVisitor, info: tree.WalkNodeInfo) anyerror!void {
         if (info.slot_kind == .epilogue_chain) try self.w.writeAll(", ");
-        try self.w.print("::{s}", .{info.node.contract.cpp_symbol});
+        try self.w.print("::qs_hooks::{s}", .{info.node.contract.cpp_symbol});
     }
 
     pub fn onChainClose(self: *BindingExprVisitor, _: tree.WalkNodeInfo) anyerror!void {
@@ -231,43 +240,43 @@ const RowAbiVerifyVisitor = struct {
                 .buffer_ro => |buf| {
                     const t = buf.value_type.cppTypeName();
                     try self.w.print(
-                        "    QS_STATIC_ASSERT((::qs_is_same<decltype({s}), const {s}*>::value), \"{s}: buffer_ro must be const\");\n",
+                        "    QS_STATIC_ASSERT((::qs_is_same<decltype(qs__op_{s}), const {s}*>::value), \"{s}: buffer_ro must be const\");\n",
                         .{ op.name, t, op.name },
                     );
                     try self.w.print(
                         "    QS_STATIC_ASSERT(::qs_gen__{s}__{s}::BindingSlots::slot__{s} == {d}u, \"{s}: buffer_ro slot must be dense 0..N-1\");\n",
                         .{ self.rid, self.be_name, op.name, self.buf_idx, op.name },
                     );
-                    try self.w.print("    (void){s};\n", .{op.name});
+                    try self.w.print("    (void)qs__op_{s};\n", .{op.name});
                     self.buf_idx += 1;
                 },
                 .buffer_rw => |buf| {
                     const t = buf.value_type.cppTypeName();
                     try self.w.print(
-                        "    QS_STATIC_ASSERT((::qs_is_same<decltype({s}), {s}*>::value), \"{s}: buffer_rw must be writable\");\n",
+                        "    QS_STATIC_ASSERT((::qs_is_same<decltype(qs__op_{s}), {s}*>::value), \"{s}: buffer_rw must be writable\");\n",
                         .{ op.name, t, op.name },
                     );
                     try self.w.print(
                         "    QS_STATIC_ASSERT(::qs_gen__{s}__{s}::BindingSlots::slot__{s} == {d}u, \"{s}: buffer_rw slot must be dense 0..N-1\");\n",
                         .{ self.rid, self.be_name, op.name, self.buf_idx, op.name },
                     );
-                    try self.w.print("    (void){s};\n", .{op.name});
+                    try self.w.print("    (void)qs__op_{s};\n", .{op.name});
                     self.buf_idx += 1;
                 },
                 .scalar_u32 => try self.w.print(
-                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::{s}), qs_u32>::value), \"{s}: scalar_u32 must be qs_u32\");\n",
+                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::qs__op_{s}), qs_u32>::value), \"{s}: scalar_u32 must be qs_u32\");\n",
                     .{ self.rid, self.be_name, op.name, op.name },
                 ),
                 .scalar_i32 => try self.w.print(
-                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::{s}), qs_i32>::value), \"{s}: scalar_i32 must be qs_i32\");\n",
+                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::qs__op_{s}), qs_i32>::value), \"{s}: scalar_i32 must be qs_i32\");\n",
                     .{ self.rid, self.be_name, op.name, op.name },
                 ),
                 .scalar_f32 => try self.w.print(
-                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::{s}), float>::value), \"{s}: scalar_f32 must be float\");\n",
+                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::qs__op_{s}), float>::value), \"{s}: scalar_f32 must be float\");\n",
                     .{ self.rid, self.be_name, op.name, op.name },
                 ),
                 .scalar_u64 => try self.w.print(
-                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::{s}), qs_u64>::value), \"{s}: scalar_u64 must be qs_u64\");\n",
+                    "    QS_STATIC_ASSERT((::qs_is_same<decltype(::qs_gen__{s}__{s}::Params::qs__op_{s}), qs_u64>::value), \"{s}: scalar_u64 must be qs_u64\");\n",
                     .{ self.rid, self.be_name, op.name, op.name },
                 ),
             }
@@ -323,14 +332,17 @@ pub fn emitRootHeader(
     // 1. Generated Params struct + Zig-derived sizeof/alignof/offsetof checks.
     try w.writeAll("struct Params {\n");
     for (abi.param_fields) |f| {
-        try w.print("    {s} {s};\n", .{ f.cpp_type, f.name });
+        try w.print("    {s} ", .{f.cpp_type});
+        try emitOperandIdent(w, f.name);
+        try w.writeAll(";\n");
     }
     try w.writeAll("};\n");
     try w.print("QS_STATIC_ASSERT(sizeof(Params) == {d}u, \"Params size mismatch vs Zig HostParams\");\n", .{abi.params_size});
     try w.print("QS_STATIC_ASSERT(alignof(Params) == {d}u, \"Params align mismatch vs Zig HostParams\");\n", .{abi.params_align});
     for (abi.param_fields) |f| {
-        try w.print("QS_STATIC_ASSERT(__builtin_offsetof(Params, {s}) == {d}u, \"Params.{s} offset mismatch vs Zig HostParams\");\n", .{
-            f.name,
+        try w.writeAll("QS_STATIC_ASSERT(__builtin_offsetof(Params, ");
+        try emitOperandIdent(w, f.name);
+        try w.print(") == {d}u, \"Params.{s} offset mismatch vs Zig HostParams\");\n", .{
             f.offset,
             f.name,
         });
@@ -382,15 +394,15 @@ pub fn emitRootHeader(
             .constant => {
                 // Defensive check against direct codegen calls with an unvalidated layout.
                 if (!b.is_const) return error.WritableConstantBuffer;
-                try w.print("    QS_BUF_CONST({s}, {s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
+                try w.print("    QS_BUF_CONST({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
             },
             // Defensive check against direct codegen calls with an unvalidated layout.
             .threadgroup => return error.ThreadgroupBufferUnsupportedInHostBindings,
             .device_global => {
                 if (b.is_const) {
-                    try w.print("    QS_BUF_IN({s}, {s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
+                    try w.print("    QS_BUF_IN({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
                 } else {
-                    try w.print("    QS_BUF_OUT({s}, {s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
+                    try w.print("    QS_BUF_OUT({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
                 }
             },
         }

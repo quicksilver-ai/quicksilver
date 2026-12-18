@@ -6,6 +6,7 @@
 #include "qs_kernel.h"
 #include "linear_rms_scale_metal.hpp"
 
+namespace qs_hooks {
 struct RmsScalePrologue {
     static float apply(float x, const RmsScalePrologue__Ctx& ctx) {
         (void)ctx.row_idx;
@@ -13,6 +14,7 @@ struct RmsScalePrologue {
         return x;
     }
 };
+} // namespace qs_hooks
 
 static const bool kMustFail =
-    qs_gen__linear_rms_scale__metal::RmsScalePrologue__CheckSig<RmsScalePrologue>::ok;
+    qs_gen__linear_rms_scale__metal::RmsScalePrologue__CheckSig<qs_hooks::RmsScalePrologue>::ok;
