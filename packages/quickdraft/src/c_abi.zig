@@ -16,8 +16,8 @@ const planner_mod = @import("planner.zig");
 const drafters_mod = @import("drafters.zig");
 
 pub const QD_ABI_VERSION: u32 = 1;
-pub const QD_VERSION_PACKED: u32 = (0 << 16) | (2 << 8) | 0; // 0.2.0
-pub const QD_VERSION_STR: [:0]const u8 = "0.2.0";
+pub const QD_VERSION_PACKED: u32 = (0 << 16) | (1 << 8) | 0; // 0.1.0
+pub const QD_VERSION_STR: [:0]const u8 = "0.1.0";
 
 pub const QD_OK: i32 = 0;
 pub const QD_ERR_INVALID_ARG: i32 = -1;

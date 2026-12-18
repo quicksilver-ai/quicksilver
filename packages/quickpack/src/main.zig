@@ -17,7 +17,7 @@ const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 
-const VERSION = "0.6.0";
+const VERSION = @import("version.zig").VERSION;
 const SKILL_MD = @embedFile("quickpack_skill");
 
 const USAGE =

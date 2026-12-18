@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Package version and backend C ABI enum parity tests:
+//! 1. Package versions: `quickpack.yaml` owns each package's version. Walks `packages/`
+//!    fail-closed (every `quickpack.yaml` must be classified with a live export, an imported
+//!    `version.zig` constant, or an explicit exemption reason), parses every manifest via
+//!    `qsyaml`, and compares against live library exports and imported package version modules.
+//! 2. Kernel language enum: `backend.KernelLanguage` owns it; translated
+//!    `include/quicksilver_backend.h` (`b.addTranslateC`, no `@cImport`) must match
+//!    bidirectionally (`QS_LANG_*` <-> `KernelLanguage`).
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const qb = @import("quickbatch");
+const qd = @import("quickdraft");
+const qsyaml = @import("qsyaml");
+const c_backend = @import("c_backend_h");
+
+const quickquant_version = @import("quickquant_version");
+const quickpack_version = @import("quickpack_version");
+const quickdevice_version = @import("quickdevice_version");
+const quickcuda_version = @import("quickcuda_version");
+const quickhip_version = @import("quickhip_version");
+const quickmetal_version = @import("quickmetal_version");
+const quickrdna4_version = @import("quickrdna4_version");
+
+const testing = std.testing;
+
+const VersionSource = union(enum) {
+    quickbatch_live,
+    quickdraft_live,
+    version_module: struct {
+        label: []const u8,
+        version: []const u8,
+    },
+    exempt: []const u8,
+};
+
+const PackageSpec = struct {
+    manifest_rel: []const u8,
+    source: VersionSource,
+};
+
+/// Exhaustive classification of every `packages/**/quickpack.yaml` manifest in the repository.
+/// Adding a new package without classifying it here fails `abi-facts-test`.
+const PACKAGE_SPECS = [_]PackageSpec{
+    .{
+        .manifest_rel = "packages/backends/quickcuda/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickcuda", .version = quickcuda_version.VERSION } },
+    },
+    .{
+        .manifest_rel = "packages/backends/quickhip/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickhip", .version = quickhip_version.VERSION } },
+    },
+    .{
+        .manifest_rel = "packages/backends/quickmetal/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickmetal", .version = quickmetal_version.VERSION } },
+    },
+    .{
+        .manifest_rel = "packages/backends/quickrdna4/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickrdna4", .version = quickrdna4_version.VERSION } },
+    },
+    .{
+        .manifest_rel = "packages/groups/common/quickpack.yaml",
+        .source = .{ .exempt = "header-only kernel group primitives; no Zig/C package semver constant" },
+    },
+    .{
+        .manifest_rel = "packages/groups/fusion/quickpack.yaml",
+        .source = .{ .exempt = "kernel group graph/codegen package; no Zig/C package semver constant" },
+    },
+    .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
+    .{
+        .manifest_rel = "packages/quickdevice/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickdevice", .version = quickdevice_version.VERSION } },
+    },
+    .{ .manifest_rel = "packages/quickdraft/quickpack.yaml", .source = .quickdraft_live },
+    .{
+        .manifest_rel = "packages/quickengine/quickpack.yaml",
+        .source = .{ .exempt = "engine_abi.version is an integer ABI version (1), not a package semver constant" },
+    },
+    .{
+        .manifest_rel = "packages/quickformats/quickpack.yaml",
+        .source = .{ .exempt = "no package semver constant in code" },
+    },
+    .{
+        .manifest_rel = "packages/quickpack/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickpack", .version = quickpack_version.VERSION } },
+    },
+    .{
+        .manifest_rel = "packages/quickproof/quickpack.yaml",
+        .source = .{ .exempt = "Lean 4 proof package; no Zig/C package semver constant" },
+    },
+    .{
+        .manifest_rel = "packages/quickquant/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickquant", .version = quickquant_version.VERSION } },
+    },
+    .{
+        .manifest_rel = "packages/quickstream/quickpack.yaml",
+        .source = .{ .exempt = "no package semver constant in code" },
+    },
+};
+
+fn isIgnoredWalkDir(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".git") or
+        std.mem.eql(u8, name, ".zig-cache") or
+        std.mem.eql(u8, name, "zig-out") or
+        std.mem.eql(u8, name, ".lake");
+}
+
+fn resolveEntryKind(io: std.Io, dir: std.Io.Dir, entry: std.Io.Dir.Entry) !std.Io.File.Kind {
+    if (entry.kind != .unknown) return entry.kind;
+    const st = try dir.statFile(io, entry.name, .{ .follow_symlinks = false });
+    return st.kind;
+}
+
+fn collectManifests(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    rel_prefix: []const u8,
+    out: *std.ArrayListUnmanaged([]u8),
+) !void {
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (isIgnoredWalkDir(entry.name)) continue;
+        const kind = try resolveEntryKind(io, dir, entry);
+        switch (kind) {
+            .directory => {
+                var sub = try dir.openDir(io, entry.name, .{ .iterate = true });
+                defer sub.close(io);
+                const next_prefix = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name });
+                defer allocator.free(next_prefix);
+                try collectManifests(allocator, io, sub, next_prefix, out);
+            },
+            .file => {
+                // Exact manifest filename matching `packages/quickpack/src/manifest.zig` (`MANIFEST_FILE`).
+                if (std.mem.eql(u8, entry.name, "quickpack.yaml")) {
+                    const rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name });
+                    try out.append(allocator, rel);
+                }
+            },
+            .sym_link => {
+                std.debug.print("abi-facts FAIL: unexpected symlink '{s}/{s}' under packages/\n", .{ rel_prefix, entry.name });
+                return error.UnexpectedSymlink;
+            },
+            else => {},
+        }
+    }
+}
+
+fn readManifestVersion(allocator: std.mem.Allocator, io: std.Io, rel_path: []const u8) ![]u8 {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, rel_path, allocator, .limited(2 * 1024 * 1024)) catch |err| {
+        std.debug.print("abi-facts FAIL: failed reading '{s}': {s}\n", .{ rel_path, @errorName(err) });
+        return err;
+    };
+    defer allocator.free(bytes);
+
+    var doc = qsyaml.parse(allocator, bytes, .{}) catch |err| {
+        std.debug.print("abi-facts FAIL: invalid YAML in '{s}': {s}\n", .{ rel_path, @errorName(err) });
+        return err;
+    };
+    defer doc.deinit();
+
+    const root_map = switch (doc.root) {
+        .map => |*m| m,
+        else => {
+            std.debug.print("abi-facts FAIL: '{s}' root must be a YAML mapping\n", .{rel_path});
+            return error.InvalidManifest;
+        },
+    };
+    const pkg_map = root_map.getMap("package", null) catch |err| {
+        std.debug.print("abi-facts FAIL: '{s}' missing 'package' mapping: {s}\n", .{ rel_path, @errorName(err) });
+        return err;
+    };
+    const ver = pkg_map.getString("version", null) catch |err| {
+        std.debug.print("abi-facts FAIL: '{s}' missing or non-string 'package.version': {s}\n", .{ rel_path, @errorName(err) });
+        return err;
+    };
+    if (ver.len == 0) {
+        std.debug.print("abi-facts FAIL: '{s}' has empty 'package.version'\n", .{rel_path});
+        return error.EmptyManifestVersion;
+    }
+    return allocator.dupe(u8, ver);
+}
+
+test "package versions agree with quickpack.yaml" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var pkgs_dir = try std.Io.Dir.cwd().openDir(io, "packages", .{ .iterate = true });
+    defer pkgs_dir.close(io);
+
+    var found: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (found.items) |p| a.free(p);
+        found.deinit(a);
+    }
+    try collectManifests(a, io, pkgs_dir, "packages", &found);
+    try testing.expect(found.items.len > 0);
+
+    var seen: [PACKAGE_SPECS.len]bool = @splat(false);
+    var mismatches: usize = 0;
+
+    for (found.items) |manifest_rel| {
+        var matched_idx: ?usize = null;
+        for (PACKAGE_SPECS, 0..) |spec, si| {
+            if (std.mem.eql(u8, spec.manifest_rel, manifest_rel)) {
+                matched_idx = si;
+                break;
+            }
+        }
+        const si = matched_idx orelse {
+            std.debug.print("abi-facts FAIL: unclassified package manifest '{s}' (add to PACKAGE_SPECS)\n", .{manifest_rel});
+            mismatches += 1;
+            continue;
+        };
+        seen[si] = true;
+
+        const manifest_ver = try readManifestVersion(a, io, manifest_rel);
+        defer a.free(manifest_ver);
+
+        switch (PACKAGE_SPECS[si].source) {
+            .quickbatch_live => {
+                var ver: qb.c_abi.QbVersion = undefined;
+                const abi_v = qb.c_abi.qb_version(&ver);
+                try testing.expectEqual(qb.c_abi.QB_ABI_VERSION, abi_v);
+                const numeric_str = try std.fmt.allocPrint(a, "{d}.{d}.{d}", .{ ver.major, ver.minor, ver.patch });
+                defer a.free(numeric_str);
+                const exported_str = std.mem.span(qb.c_abi.qb_version_string());
+                if (!std.mem.eql(u8, manifest_ver, exported_str) or !std.mem.eql(u8, manifest_ver, numeric_str)) {
+                    std.debug.print(
+                        "abi-facts FAIL: {s} has version '{s}', but libquickbatch exports string '{s}' and numeric '{s}'\n",
+                        .{ manifest_rel, manifest_ver, exported_str, numeric_str },
+                    );
+                    mismatches += 1;
+                }
+            },
+            .quickdraft_live => {
+                const packed_v = qd.c_abi.qd_version();
+                const maj = (packed_v >> 16) & 0xff;
+                const min = (packed_v >> 8) & 0xff;
+                const pat = packed_v & 0xff;
+                const numeric_str = try std.fmt.allocPrint(a, "{d}.{d}.{d}", .{ maj, min, pat });
+                defer a.free(numeric_str);
+                const exported_str = std.mem.span(qd.c_abi.qd_version_string());
+                if (!std.mem.eql(u8, manifest_ver, exported_str) or !std.mem.eql(u8, manifest_ver, numeric_str)) {
+                    std.debug.print(
+                        "abi-facts FAIL: {s} has version '{s}', but libquickdraft exports string '{s}' and numeric '{s}'\n",
+                        .{ manifest_rel, manifest_ver, exported_str, numeric_str },
+                    );
+                    mismatches += 1;
+                }
+            },
+            .version_module => |vm| {
+                if (!std.mem.eql(u8, manifest_ver, vm.version)) {
+                    std.debug.print(
+                        "abi-facts FAIL: {s} has version '{s}', but {s} VERSION is '{s}'\n",
+                        .{ manifest_rel, manifest_ver, vm.label, vm.version },
+                    );
+                    mismatches += 1;
+                }
+            },
+            .exempt => |reason| {
+                try testing.expect(reason.len > 0);
+            },
+        }
+    }
+
+    for (PACKAGE_SPECS, 0..) |spec, si| {
+        if (!seen[si]) {
+            std.debug.print("abi-facts FAIL: PACKAGE_SPECS entry '{s}' not found on disk\n", .{spec.manifest_rel});
+            mismatches += 1;
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 0), mismatches);
+}
+
+fn cLangOrdinal(lang: qs.KernelLanguage) u32 {
+    // Exhaustive switch: adding a field to `backend.KernelLanguage` fails to compile until
+    // mapped to its `QS_LANG_*` constant in `include/quicksilver_backend.h`.
+    return switch (lang) {
+        .msl => @intCast(c_backend.QS_LANG_MSL),
+        .cuda_c => @intCast(c_backend.QS_LANG_CUDA_C),
+        .ptx => @intCast(c_backend.QS_LANG_PTX),
+        .hip_c => @intCast(c_backend.QS_LANG_HIP_C),
+        .hsaco => @intCast(c_backend.QS_LANG_HSACO),
+        .metallib => @intCast(c_backend.QS_LANG_METALLIB),
+    };
+}
+
+test "KernelLanguage matches translated include/quicksilver_backend.h QsKernelLang bidirectionally" {
+    const enum_info = @typeInfo(qs.KernelLanguage).@"enum";
+
+    // Direction 1 (Zig -> C): every `KernelLanguage` variant matches its `QS_LANG_*` ordinal.
+    inline for (enum_info.field_values) |val| {
+        const lang: qs.KernelLanguage = @fromBackingInt(@intCast(val));
+        try testing.expectEqual(@as(u32, @intCast(val)), cLangOrdinal(lang));
+    }
+
+    // Direction 2 (C -> Zig): every `QS_LANG_*` declaration in translated `quicksilver_backend.h`
+    // corresponds to an uppercase `KernelLanguage` field name, with exact 1-to-1 count.
+    const prefix = "QS_LANG_";
+    var c_lang_count: usize = 0;
+    const c_decls: []const [:0]const u8 = @typeInfo(c_backend).@"struct".decl_names;
+    const zig_names: []const [:0]const u8 = enum_info.field_names;
+    for (c_decls) |decl_name| {
+        if (std.mem.startsWith(u8, decl_name, prefix)) {
+            c_lang_count += 1;
+            const suffix = decl_name[prefix.len..];
+            var found_zig = false;
+            for (zig_names) |fname| {
+                if (std.ascii.eqlIgnoreCase(fname, suffix)) {
+                    found_zig = true;
+                    break;
+                }
+            }
+            if (!found_zig) {
+                std.debug.print("abi-facts FAIL: C constant '{s}' has no matching KernelLanguage variant\n", .{decl_name});
+                try testing.expect(false);
+            }
+        }
+    }
+    try testing.expectEqual(zig_names.len, c_lang_count);
+}

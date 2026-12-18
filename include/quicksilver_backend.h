@@ -51,6 +51,7 @@ typedef enum QsKernelLang {
     QS_LANG_PTX = 2,
     QS_LANG_HIP_C = 3,
     QS_LANG_HSACO = 4,
+    QS_LANG_METALLIB = 5,
 } QsKernelLang;
 
 typedef struct QsBackendDeviceInfo {

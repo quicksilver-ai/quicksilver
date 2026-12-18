@@ -4,7 +4,9 @@
 const qs = @import("quicksilver");
 const reg = qs.BackendRegistry;
 
-const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.hip.vtable, "quickhip", "0.1.0");
+const version = @import("version.zig");
+
+const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.hip.vtable, "quickhip", version.VERSION);
 
 pub export fn qs_backend_plugin_init(
     out_vt: *?*const reg.QsBackendVTable,

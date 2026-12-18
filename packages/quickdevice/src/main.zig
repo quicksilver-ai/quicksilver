@@ -14,7 +14,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const qd = @import("quickdevice");
 
-const VERSION = "0.1.0";
+const VERSION = @import("version.zig").VERSION;
 
 const USAGE =
     \\quickdevice — Hardware capability probe, profile declaration & recipe matcher for Quicksilver

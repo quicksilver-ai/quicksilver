@@ -13,7 +13,6 @@ case "$target" in
 esac
 version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-grep -Fqx "const VERSION = \"$version\";" packages/quickpack/src/main.zig
 out="$PWD/zig-out/packages"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/build.XXXXXX")
@@ -32,7 +31,12 @@ done
 if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 && "$target" == darwin-arm64 ]] ||
    [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 && "$target" == linux-x86_64 ]] ||
    [[ "$(uname -s)-$(uname -m)" == Linux-aarch64 && "$target" == linux-arm64 ]]; then
-  "$stage/extracted/qpk" --version
+  qpk_ver=$("$stage/extracted/qpk" --version 2>&1)
+  echo "$qpk_ver"
+  [[ "$qpk_ver" == "qpk $version "* ]] || {
+    echo "qpk --version mismatch: got '$qpk_ver', expected prefix 'qpk $version '" >&2
+    exit 1
+  }
   "$stage/extracted/quickdevice" --version
   "$stage/extracted/quickdevice" probe --no-overlay --no-metal --json | python3 -m json.tool >/dev/null
 fi
