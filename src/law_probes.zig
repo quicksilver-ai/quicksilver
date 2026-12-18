@@ -133,7 +133,8 @@ fn isSubnormalBf16(bits: u16) bool {
     return mag != 0 and mag < 0x0080;
 }
 
-/// IEEE round-to-nearest-even f32 -> bf16 of a normal (or zero/±inf) f32 bit pattern.
+/// IEEE round-to-nearest-even f32 -> bf16 of a f32 bit pattern outside the subnormal range
+/// (normal, ±0 or ±inf).
 fn bf16FromF32Rne(bits: u32) u16 {
     const lsb = (bits >> 16) & 1;
     return @intCast((bits + 0x7fff + lsb) >> 16);
@@ -236,8 +237,9 @@ test "gpu: caveat:float_law_l1_l2_l3 — mul-one (both orders), fma-zero, add-ze
             const l1m = om[i];
             const l2 = o[i * 4 + 2];
             const l3 = o[i * 4 + 3];
-            if (isNanF32(x)) {
+            if (isNanF32(v)) {
                 std.debug.print("law f32 NaN v=0x{x:0>8} x=0x{x:0>8} l1=0x{x:0>8} l1m=0x{x:0>8} l2=0x{x:0>8} l3=0x{x:0>8}\n", .{ v, x, l1, l1m, l2, l3 });
+                try std.testing.expect(isNanF32(x));
                 try std.testing.expect(isNanF32(l1));
                 try std.testing.expect(isNanF32(l1m));
                 try std.testing.expect(isNanF32(l2));
@@ -310,8 +312,9 @@ test "gpu: caveat:float_law_l1_l2_l3 — mul-one (both orders), fma-zero, add-ze
             const l1 = o[i * 3 + 1];
             const l1m = om[i];
             const l3 = o[i * 3 + 2];
-            if (isNanBf16(x)) {
+            if (isNanBf16(v)) {
                 std.debug.print("law bf16 NaN v=0x{x:0>4} x=0x{x:0>4} l1=0x{x:0>4} l1m=0x{x:0>4} l3=0x{x:0>4}\n", .{ v, x, l1, l1m, l3 });
+                try std.testing.expect(isNanBf16(x));
                 try std.testing.expect(isNanBf16(l1));
                 try std.testing.expect(isNanBf16(l1m));
                 try std.testing.expect(isNanBf16(l3));
@@ -358,9 +361,11 @@ test "gpu: caveat:float_law_l1_fptrunc_bf16 — fptrunc into the bf16 subnormal 
     //   - the bottom of the bf16 subnormal range: 0x00010000 (1 bf16 ulp), 0x00008001 (just
     //     above the half-ulp midpoint, IEEE rounds up to 0x0001), 0x00018000 (1.5 ulp tie,
     //     IEEE rounds to even 0x0002), 0x00030000 (3 ulp), and their negatives;
-    //   - the middle/top: 0x00200000, 0x00400000, 0x007f0000 (bf16 0x007f), 0x007f8000 (tie),
-    //     0x007fbfff/0x007fc000 (just under/over the midpoint), 0x007fffff (top; IEEE rounds
-    //     to the normal 0x0080) and their negatives;
+    //   - the middle/top: 0x00200000, 0x00400000, 0x007f0000 (bf16 0x007f), 0x007f7fff (just
+    //     under the midpoint, IEEE rounds to 0x007f), 0x007f8000 (tie, IEEE rounds to even
+    //     0x0080), 0x007fbfff and 0x007fc000 (both above the midpoint, IEEE rounds to the
+    //     normal 0x0080), 0x007fffff (top; IEEE rounds to the normal 0x0080) and their
+    //     negatives;
     //   - normal controls: 0x00800000 -> 0x0080, 0x00800001 -> 0x0080, 0x00808000 -> 0x0080,
     //     0x00808001 -> 0x0081, 0x3f800000 -> 0x3f80, 0xbf800000 -> 0xbf80, ±0 -> ±0.
     // Every result must be ±0 or a normal bf16, never a subnormal bf16; a zero result keeps
@@ -383,11 +388,13 @@ test "gpu: caveat:float_law_l1_fptrunc_bf16 — fptrunc into the bf16 subnormal 
         0x8040_0000,
         0x007f_0000, // bf16 0x007f exactly
         0x807f_0000,
-        0x007f_8000, // midpoint 0x007f/0x0080 (IEEE -> even 0x0080)
+        0x007f_7fff, // just under the midpoint 0x007f8000 (IEEE -> 0x007f subnormal)
+        0x807f_7fff,
+        0x007f_8000, // midpoint 0x007f/0x0080 (tie, IEEE -> even 0x0080)
         0x807f_8000,
-        0x007f_bfff, // just under the midpoint (IEEE -> 0x007f)
+        0x007f_bfff, // above the midpoint (IEEE -> normal 0x0080)
         0x807f_bfff,
-        0x007f_c000, // just over the midpoint (IEEE -> normal 0x0080)
+        0x007f_c000, // above the midpoint (IEEE -> normal 0x0080)
         0x807f_c000,
         0x007f_ffff, // max f32 subnormal (IEEE -> normal 0x0080)
         0x807f_ffff,
@@ -435,11 +442,11 @@ test "gpu: caveat:float_law_l1_fptrunc_bf16 — fptrunc into the bf16 subnormal 
                 try std.testing.expectEqual(bf16FromF32Rne(v), got);
             }
         }
-        // Explicit normal controls named in the probe's contract.
-        try std.testing.expectEqual(@as(u16, 0x0080), o[25]); // 0x00800000
-        try std.testing.expectEqual(@as(u16, 0x0081), o[28]); // 0x00808001
-        try std.testing.expectEqual(@as(u16, 0x3f80), o[29]); // 1.0
-        try std.testing.expectEqual(@as(u16, 0xbf80), o[30]); // -1.0
+        // Explicit normal controls named in the probe's contract (row indices into fbits).
+        try std.testing.expectEqual(@as(u16, 0x0080), o[27]); // 0x00800000
+        try std.testing.expectEqual(@as(u16, 0x0081), o[30]); // 0x00808001
+        try std.testing.expectEqual(@as(u16, 0x3f80), o[31]); // 1.0
+        try std.testing.expectEqual(@as(u16, 0xbf80), o[32]); // -1.0
     }
 
     // (b) Native bf16 fmul by runtime one (from a f32 buffer), both orders, in two separate
@@ -580,16 +587,18 @@ test "gpu: caveat:float_law_l4_simd_sum_one — simd_sum with one nonzero active
         const v = val_list.items[i];
         const a = o[i * 2 + 0];
         const s = o[i * 2 + 1];
-        if (isNanF32(a)) {
+        if (isNanF32(v)) {
             if (mask != prev_mask) {
                 std.debug.print("law L4 NaN mask=0x{x:0>8} lane={d} v=0x{x:0>8} a=0x{x:0>8} sum=0x{x:0>8}\n", .{ mask, k, v, a, s });
             }
+            try std.testing.expect(isNanF32(a));
             try std.testing.expect(isNanF32(s));
         } else {
             try std.testing.expectEqual(v, a); // witness: a = v * one reproduces v
             try std.testing.expectEqual(a, s);
         }
-        // Each inactive lane stored its nonzero value (2.0); an active lane did not.
+        // Exclusion from simd_sum is by control flow: the inactive lanes return before
+        // simd_sum(term), so their nonzero term only reaches sink.
         for (0..32) |lane| {
             if ((mask & (@as(u32, 1) << @intCast(lane))) == 0) {
                 try std.testing.expectEqual(inactive_val, sk[i * 32 + lane]);
