@@ -85,6 +85,8 @@ manifest skip-kernel $F.SkipKernel.leak $F.SkipKernel
 expect skip-kernel 0 $F.SkipKernel.leak ok -
 manifest decide-kernel $F.DecideKernel.dk1 $F.DecideKernel $F.DecideKernel.dk2 $F.DecideKernel
 expect decide-kernel 0 $F.DecideKernel.dk1 ok - $F.DecideKernel.dk2 ok -
+manifest maxrec $F.MaxRec.big $F.MaxRec
+expect maxrec 0 $F.MaxRec.big ok -
 manifest plain $F.Plain.plain $F.Plain $F.Plain.em $F.Plain
 expect plain 0 $F.Plain.plain ok - $F.Plain.em ok -
 manifest not-theorem $F.Plain.plain $F.Plain $F.Plain.notThm $F.Plain $F.Plain.nope $F.Plain
@@ -140,26 +142,31 @@ guard() {
 clean=$work/guard-clean
 mkdir -p "$clean/Fixtures"
 cp "$gate/fixtures/lakefile.toml" "$clean/"
-cp "$gate/fixtures/Fixtures/"{Plain,DecideKernel,Importer,Sorry}.lean "$clean/Fixtures/"
-manifest guard-plain $F.Plain.plain $F.Plain $F.Importer.uses $F.Importer
-manifest guard-native $F.Native.leak $F.Native
+cp "$gate/fixtures/Fixtures/"{Plain,DecideKernel,Importer,Sorry,MaxRec}.lean "$clean/Fixtures/"
+manifest guard-plain $F.Plain.plain $F.Plain $F.Importer.uses $F.Importer $F.MaxRec.big $F.MaxRec
 manifest guard-nosrc $F.Nope.x $F.Nope
-guard "$clean" guard-plain && echo "ok: text guard passes a clean tree" || { fail "text guard on a clean tree"; cat "$work/guard.log" >&2; }
-for case in SkipKernel ByAsSorry; do
-    t=$work/guard-$case
+guard "$clean" guard-plain && echo "ok: text guard passes a clean tree (maxRecDepth and maxHeartbeats allowed)" ||
+    { fail "text guard on a clean tree"; cat "$work/guard.log" >&2; }
+# refused FILE TEXT: the clean tree plus Fixtures/FILE holding TEXT (or a fixture's text) must fail.
+refused() {
+    local t=$work/guard-$1
+    rm -rf "$t"
     cp -R "$clean" "$t"
-    cp "$gate/fixtures/Fixtures/$case.lean" "$t/Fixtures/"
-    guard "$t" guard-plain && fail "text guard passes $case" || echo "ok: text guard refuses $case.lean in the tree"
-done
+    if [[ -f $gate/fixtures/Fixtures/$1.lean ]]; then cp "$gate/fixtures/Fixtures/$1.lean" "$t/Fixtures/"
+    else printf '%s\n' "$2" >"$t/Fixtures/$1.lean"; fi
+    guard "$t" guard-plain && fail "text guard passes $1" || echo "ok: text guard refuses $1 (${2:-fixture})"
+}
+refused SkipKernel ""
+refused ByAsSorry ""
+refused Native ""
+refused PpAll "set_option pp.all true in theorem t : True := trivial"
+refused Unsafe "unsafe def u : Nat := 1"
+refused Extern "@[extern \"c_fn\"] opaque e : Nat → Nat"
+refused Comment "-- skipKernelTC in a comment still fails"
 t=$work/guard-lakefile
 cp -R "$clean" "$t"
 printf '\n[leanOptions]\ndebug.byAsSorry = true\n' >>"$t/lakefile.toml"
 guard "$t" guard-plain && fail "text guard passes a lakefile debug option" || echo "ok: text guard refuses a lakefile debug option"
-t=$work/guard-native
-cp -R "$clean" "$t"
-cp "$gate/fixtures/Fixtures/Native.lean" "$t/Fixtures/"
-guard "$t" guard-plain && echo "ok: text guard allows implemented_by outside theorem modules" || fail "implemented_by outside theorem modules"
-guard "$t" guard-native && fail "text guard passes implemented_by in a theorem module" || echo "ok: text guard refuses implemented_by in a theorem module"
 guard "$clean" guard-nosrc && fail "text guard passes a theorem module with no source" || echo "ok: text guard refuses a theorem module with no source"
 mkdir -p "$clean/.lake/build"
 printf 'skipKernelTC\n' >"$clean/.lake/build/x.trace"

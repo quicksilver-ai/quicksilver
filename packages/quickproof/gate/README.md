@@ -78,17 +78,27 @@ from the pinned generator, and the text guard refuses the option.
 ## The text guard
 
 `text-guard.py` reads the generator's Lean package after regeneration. That is the regenerated
-sources and the pinned Lean library they import. It fails the job in these cases:
+sources and the pinned Lean library they import. It skips build output in `.lake/build`, but it
+does not skip comments. It fails the job in these cases:
 
-- A file contains `skipKernelTC`.
-- A Lean file contains `set_option debug.`.
-- A lakefile names a `debug.` option.
-- A manifest module has no source file in the package.
-- A manifest module's source contains `implemented_by` or `extern`.
+| Rule | Where |
+|---|---|
+| `set_option` with any option outside the allow-list below | every Lean file |
+| the words `unsafe`, `implemented_by`, `extern`, `native_decide` | every Lean file |
+| `skipKernelTC` | every file |
+| a `debug.` option | lakefiles |
+| a manifest module with no source file in the package | the manifest |
 
-It skips build output in `.lake/build`. The guard reads text, so it can only keep a theorem from
-`proved`, never grant it. It does not see an option that is set in another way, for example by
-code that runs at build time.
+The allowed options are `maxRecDepth`, `maxHeartbeats` and `synthInstance.maxHeartbeats`. They
+only raise elaboration limits, and generated `decide +kernel` proofs need them. None of them can
+turn a check off. Every other option is refused, `debug.skipKernelTC` and `debug.byAsSorry`
+included. A change to either list is a gate-surface change.
+
+The guard reads text, so it can only keep a theorem from `proved`, never grant it. It does not see
+an option that is set in another way, for example by code that runs at build time. The threat it
+covers is a generator that emits an escape by mistake. The generated text comes only from the
+pinned generator, so a hand-written forgery would have to come in through a pin bump, which is
+reviewed as a gate-surface change.
 
 ## proof-gate.json
 
@@ -132,15 +142,17 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 |---|---|
 | `sorry`, `sorryAx`, an axiom added through the API, `native_decide`, `debug.byAsSorry` | refused for the axiom |
 | a theorem added with `debug.skipKernelTC` | ok: this documents the limit, and the text guard refuses it |
-| `decide +kernel`, a plain theorem, a theorem that uses only the allowed axioms | ok |
+| `decide +kernel`, `decide +kernel` under `set_option maxRecDepth` and `maxHeartbeats`, a plain theorem, a theorem that uses only the allowed axioms | ok |
 | a name that is missing, a definition, a theorem listed under the wrong module, a module that does not exist | refused |
 | an empty manifest | ok, with an empty `records` list |
 
 The test also checks these failures: a manifest that lists a name twice, a manifest with a
 missing field, an empty run field, and `validate.py` on a record from another run. It also checks
-`check-generated.sh` on an edited copy, a stale copy and a linked copy. It runs the text guard on
-a clean copy of the fixtures, and on copies that add `skipKernelTC`, `debug.byAsSorry`, a lakefile
-`debug.` option, `implemented_by` in a theorem module, and a theorem module with no source.
+`check-generated.sh` on an edited copy, a stale copy and a linked copy. The text guard must pass
+a clean copy of the fixtures that uses `maxRecDepth` and `maxHeartbeats`. It must refuse copies
+that add `debug.skipKernelTC`, `debug.byAsSorry`, `pp.all`, `native_decide` with
+`implemented_by`, `unsafe`, `extern`, `skipKernelTC` in a comment, or a lakefile `debug.` option.
+It must also refuse a theorem module with no source.
 
 To run the tests locally, put Lean 4.32.2 on `PATH` and run `bash test-proofgate.sh`. To run the
 gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID` and

@@ -5,23 +5,28 @@
 ROOT is the generator's Lean package folder after regeneration: the regenerated sources and the
 pinned Lean library they import. MANIFEST is the theorem manifest. The guard fails (exit 1) when:
 
-- any file under ROOT (build output in .lake/build excepted) contains `skipKernelTC`, or a Lean
-  file contains `set_option debug.`, or a lakefile names a `debug.` option;
-- a manifest module has no source file under ROOT;
-- a manifest module's source contains `implemented_by` or `extern`.
+- a Lean file has a `set_option` whose option is not in ALLOWED_OPTIONS;
+- a Lean file contains one of REFUSED_WORDS;
+- any file contains `skipKernelTC`, or a lakefile names a `debug.` option;
+- a manifest module has no source file under ROOT.
 
-It reads text, so a refusal can only keep a theorem from `proved`, never grant it. It does not see
-an option set any other way, for example from code that runs at build time.
+Build output in .lake/build is skipped. Comments are not skipped: a refused word in a comment
+fails too. The guard reads text, so a refusal can only keep a theorem from `proved`, never grant
+it. It does not see an option set any other way, for example by code that runs at build time.
 """
 import json
 import pathlib
 import re
 import sys
 
-EVERY_FILE = [re.compile(rb"skipKernelTC")]
-LEAN_FILE = [re.compile(rb"\bset_option\s+debug\.")]
-LAKEFILE = [re.compile(rb"\bdebug\.[A-Za-z]")]
-THEOREM_MODULE = [re.compile(rb"\b(implemented_by|extern)\b")]
+# Options that only raise elaboration limits; none of them turns a check off.
+ALLOWED_OPTIONS = {"maxRecDepth", "maxHeartbeats", "synthInstance.maxHeartbeats"}
+REFUSED_WORDS = ["unsafe", "implemented_by", "extern", "native_decide"]
+
+SET_OPTION = re.compile(rb"\bset_option\s+(\S+)")
+WORDS = [(w, re.compile(rb"\b" + w.encode() + rb"\b")) for w in REFUSED_WORDS]
+EVERY_FILE = re.compile(rb"skipKernelTC")
+LAKEFILE = re.compile(rb"\bdebug\.[A-Za-z]")
 
 
 def is_build_output(rel):
@@ -29,9 +34,20 @@ def is_build_output(rel):
     return any(parts[i] == ".lake" and parts[i + 1] == "build" for i in range(len(parts) - 1))
 
 
-def hits(path, patterns):
+def file_problems(path):
     data = path.read_bytes()
-    return [p.pattern.decode() for p in patterns if p.search(data)]
+    out = []
+    if EVERY_FILE.search(data):
+        out.append("contains skipKernelTC")
+    if path.name.startswith("lakefile") and LAKEFILE.search(data):
+        out.append("lakefile names a debug. option")
+    if path.suffix == ".lean":
+        for m in SET_OPTION.finditer(data):
+            opt = m.group(1).decode(errors="replace")
+            if opt not in ALLOWED_OPTIONS:
+                out.append(f"set_option {opt} is not in {sorted(ALLOWED_OPTIONS)}")
+        out += [f"contains {w}" for w, p in WORDS if p.search(data)]
+    return out
 
 
 def problems(root, manifest):
@@ -40,20 +56,13 @@ def problems(root, manifest):
         rel = path.relative_to(root)
         if path.is_symlink() or not path.is_file() or is_build_output(rel):
             continue
-        patterns = list(EVERY_FILE)
-        if path.suffix == ".lean":
-            patterns += LEAN_FILE
-        if path.name.startswith("lakefile"):
-            patterns += LAKEFILE
-        out += [f"{rel}: contains /{p}/" for p in hits(path, patterns)]
+        out += [f"{rel}: {p}" for p in file_problems(path)]
     with open(manifest, encoding="utf-8") as f:
         modules = sorted({t["module"] for t in json.load(f)["theorems"]})
     for m in modules:
         src = root.joinpath(*m.split(".")).with_suffix(".lean")
         if src.is_symlink() or not src.is_file():
             out.append(f"theorem module {m} has no source file in the regenerated tree")
-            continue
-        out += [f"theorem module {m}: contains /{p}/" for p in hits(src, THEOREM_MODULE)]
     return out
 
 
@@ -67,7 +76,7 @@ def main(argv):
     if found:
         print("text guard: FAIL (no theorem from this tree can be proved)", file=sys.stderr)
         return 1
-    print("text guard: no kernel-check or compiler escape found")
+    print("text guard: no refused option or word found")
     return 0
 
 
