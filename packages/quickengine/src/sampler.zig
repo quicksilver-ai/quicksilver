@@ -316,10 +316,12 @@ fn candidateDesc(_: void, a: Candidate, b: Candidate) bool {
 pub const SamplerScratch = struct {
     candidates: std.ArrayListUnmanaged(Candidate) = .empty,
     probs: std.ArrayListUnmanaged(f64) = .empty,
+    q_sums: std.ArrayListUnmanaged(f64) = .empty,
 
     pub fn deinit(self: *SamplerScratch, gpa: Allocator) void {
         self.candidates.deinit(gpa);
         self.probs.deinit(gpa);
+        self.q_sums.deinit(gpa);
     }
 };
 
@@ -569,8 +571,10 @@ pub fn verifySpeculative(
     for (0..k + 1) |ri| {
         if (target_logits_rows[ri].len == 0) return error.EmptyLogits;
     }
+    scratch.q_sums.clearRetainingCapacity();
     if (draft_probs_rows) |rows_q| {
         if (rows_q.len < k) return error.InvalidDraftDistribution;
+        try scratch.q_sums.ensureTotalCapacity(gpa, k);
         for (0..k) |i| {
             const q_row = rows_q[i];
             if (q_row.len != target_logits_rows[i].len) return error.InvalidDraftDistribution;
@@ -586,6 +590,7 @@ pub fn verifySpeculative(
             if (draft_tok >= q_row.len or q_row[draft_tok] <= 0.0) {
                 return error.InvalidDraftDistribution;
             }
+            scratch.q_sums.appendAssumeCapacity(q_sum);
         }
     }
 
@@ -627,11 +632,7 @@ pub fn verifySpeculative(
                     break;
                 }
             }
-            const q_sum: f64 = if (draft_probs_rows) |rows_q| blk: {
-                var sum_q: f64 = 0.0;
-                for (rows_q[i]) |qv| sum_q += @as(f64, qv);
-                break :blk sum_q;
-            } else 1.0;
+            const q_sum: f64 = if (draft_probs_rows != null) scratch.q_sums.items[i] else 1.0;
             const q_draft: f64 = if (draft_probs_rows) |rows_q|
                 @as(f64, rows_q[i][draft_tok]) / q_sum
             else
@@ -667,7 +668,7 @@ pub fn verifySpeculative(
                         cum += p;
                         if (u_res < cum) break;
                     }
-                } else if (draft_tok < row.len) {
+                } else if (p_draft > 0.0) {
                     corrected = draft_tok;
                 }
                 out_tokens[i] = corrected;
@@ -1014,6 +1015,70 @@ test "sampler (#465): stochastic speculative verify matches exact target p with 
             testing.allocator,
             &.{0},
             empty_q,
+            &rows,
+            .{ .temperature = 1.0 },
+            &hist,
+            &rng,
+            &scratch,
+            &out,
+        ));
+        // F1: zero residual mass when `top_k = 1` excludes `draft_tok` (p_draft == 0,
+        // q = [1, 0, 1e-30], draft_tok = 2) must emit active candidate 0, NEVER excluded draft_tok 2.
+        {
+            var r_f1_0 = [_]f32{ 10.0, 1.0, 0.0 };
+            var r_f1_1 = [_]f32{ 10.0, 1.0, 0.0 };
+            const rows_f1 = [_][]f32{ &r_f1_0, &r_f1_1 };
+            const q_f1 = [_]f32{ 1.0, 0.0, 1e-30 };
+            const q_f1_rows = [_][]const f32{&q_f1};
+            const res_f1 = try verifySpeculative(
+                testing.allocator,
+                &.{2},
+                &q_f1_rows,
+                &rows_f1,
+                .{ .temperature = 1.0, .top_k = 1 },
+                &hist,
+                &rng,
+                &scratch,
+                &out,
+            );
+            try testing.expectEqual(@as(usize, 0), res_f1.accepted);
+            try testing.expectEqual(@as(usize, 1), res_f1.emitted);
+            try testing.expectEqual(@as(u32, 0), out[0]);
+        }
+        // F2: normalized wrong-width rows (`[1.0]`, `[0.5, 0.5]`, and 4-wide `[0.25, ...]` against
+        // vocab 3) must fail row-width validation even though their sums equal 1.0.
+        const norm_short1 = [_]f32{1.0};
+        const norm_short1_rows = [_][]const f32{&norm_short1};
+        try testing.expectError(error.InvalidDraftDistribution, verifySpeculative(
+            testing.allocator,
+            &.{0},
+            &norm_short1_rows,
+            &rows,
+            .{ .temperature = 1.0 },
+            &hist,
+            &rng,
+            &scratch,
+            &out,
+        ));
+        const norm_short2 = [_]f32{ 0.5, 0.5 };
+        const norm_short2_rows = [_][]const f32{&norm_short2};
+        try testing.expectError(error.InvalidDraftDistribution, verifySpeculative(
+            testing.allocator,
+            &.{0},
+            &norm_short2_rows,
+            &rows,
+            .{ .temperature = 1.0 },
+            &hist,
+            &rng,
+            &scratch,
+            &out,
+        ));
+        const norm_long4 = [_]f32{ 0.25, 0.25, 0.25, 0.25 };
+        const norm_long4_rows = [_][]const f32{&norm_long4};
+        try testing.expectError(error.InvalidDraftDistribution, verifySpeculative(
+            testing.allocator,
+            &.{0},
+            &norm_long4_rows,
             &rows,
             .{ .temperature = 1.0 },
             &hist,

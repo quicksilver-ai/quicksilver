@@ -492,7 +492,8 @@ typedef struct QsModelVtable {
     /* optional speculative drafting & verify (engine worker thread only).
        `out_draft_probs` is optional scalar metadata per drafted token; because v1 `draft_step`
        does not return full draft distributions over the vocabulary, stochastic verification uses
-       exact point-mass verification (never building a rejection residual from a scalar). */
+       exact point-mass verification (at a lower acceptance rate than full-row verification, never
+       building a rejection residual from a scalar). */
     QsVerdict (*draft_step)(void* model, uint64_t seq, uint32_t last_token, uint32_t max_draft,
                             uint32_t* out_draft_tokens, float* out_draft_probs, uint32_t* out_n_draft);
     QsVerdict (*verify_step)(void* model, uint64_t seq, uint32_t root_token,
