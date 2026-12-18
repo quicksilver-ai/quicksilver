@@ -62,6 +62,7 @@ typedef long               qs_i64;
 #define QS_GLOBAL_CONST_PTR(T) const device T*
 #define QS_CONST_PTR(T)        constant const T*
 #define QS_CONST_REF(T)        const T
+#define QS_PARAM_REF(T)        constant const T&
 #define QS_SHARED_PTR(T)       threadgroup T*
 #define QS_SHARED(T, name, N)  threadgroup T name[N]
 #define QS_BUF_ATTR(idx)          [[buffer(idx)]]
@@ -145,6 +146,7 @@ typedef long long          qs_i64;
 #define QS_GLOBAL_CONST_PTR(T) const T*
 #define QS_CONST_PTR(T)        const T*
 #define QS_CONST_REF(T)        const T&
+#define QS_PARAM_REF(T)        const T&
 #define QS_BUF_ATTR(idx)
 #define QS_BUF_IN(T, name, slot)  const T* name
 #define QS_BUF_OUT(T, name, slot) T* name

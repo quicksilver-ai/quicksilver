@@ -1047,6 +1047,15 @@ pub fn build(b: *std.Build) void {
         .cabi_error = cabi_error_host_mod,
         .op_contract = op_contract_host_mod,
     });
+    const kg_common_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    kg_common_host_mod.addAnonymousImport("qs_kernel.h", .{ .root_source_file = b.path("packages/groups/common/include/qs_kernel.h") });
+    kg_common_host_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
+    kg_common_host_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
+
     const kg_fusion_gen = b.addExecutable(.{
         .name = "qs-fusion-gen",
         .root_module = b.createModule(.{
@@ -1056,16 +1065,42 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_host_types_mod },
                 .{ .name = "quickformats", .module = qf_host_mod },
+                .{ .name = "quickgroup_common", .module = kg_common_host_mod },
             },
         }),
     });
     const install_kg_fusion_gen = b.addInstallArtifact(kg_fusion_gen, .{});
-    const kg_fusion_gen_step = b.step("qs-fusion-gen", "Build the quickgroup-fusion C++14 host header generator");
+    const kg_fusion_gen_step = b.step("qs-fusion-gen", "Build the quickgroup-fusion C++14 host/device generator");
     kg_fusion_gen_step.dependOn(&install_kg_fusion_gen.step);
 
     const run_gen_all = b.addRunArtifact(kg_fusion_gen);
     run_gen_all.addArg("--all");
     const gen_hdr_dir = run_gen_all.addOutputDirectoryArg("fusion_headers");
+
+    const run_gen_dev = b.addRunArtifact(kg_fusion_gen);
+    run_gen_dev.addArg("--device-msl");
+    const gen_dev_dir = run_gen_dev.addOutputDirectoryArg("fusion_device");
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/map_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
+
+    const kg_fusion_generated_mod = b.createModule(.{
+        .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const kg_fusion_zo_exe = b.addExecutable(.{
+        .name = "qs-fusion-zero-overhead",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/groups/fusion/test/zero_overhead_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_kg_fusion_zo = b.addRunArtifact(kg_fusion_zo_exe);
+    run_kg_fusion_zo.addArg(b.graph.zig_exe);
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_identity_metal.metal"));
+    _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{
         .target = target,
@@ -1118,10 +1153,11 @@ pub fn build(b: *std.Build) void {
     _ = run_kg_fusion_neg.addOutputFileArg("neg_check.ok");
     addCoreSharedDepArgs(b, run_kg_fusion_neg);
 
-    const kg_fusion_step = b.step("quickgroup-fusion-test", "Run quickgroup-fusion comptime tree and generated C++14 ABI tests");
+    const kg_fusion_step = b.step("quickgroup-fusion-test", "Run quickgroup-fusion comptime tree, generated C++14 ABI, and zero-overhead IR tests");
     kg_fusion_step.dependOn(&run_kg_fusion.step);
     kg_fusion_step.dependOn(&run_kg_fusion_cpp.step);
     kg_fusion_step.dependOn(&run_kg_fusion_neg.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_zo.step);
     test_step.dependOn(kg_fusion_step);
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
@@ -1133,6 +1169,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_mod },
         },
     });
     const gpu_tests = b.addTest(.{

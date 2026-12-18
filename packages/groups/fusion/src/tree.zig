@@ -264,6 +264,7 @@ fn visitorHasErrorReturn(comptime VPtr: type) bool {
         "onRoot",
         "onCore",
         "onSlot",
+        "onSlotEnd",
         "onEmptySlot",
         "onNodeEnter",
         "onNodeInOrder",
@@ -437,6 +438,10 @@ pub fn walk(root: Root, visitor: anytype) WalkReturnType(@TypeOf(visitor)) {
                     const r = invokeVoid(fallible, visitor.onEmptySlot(fname, slot_idx, kind));
                     if (comptime fallible) try r;
                 }
+                if (comptime @hasDecl(V, "onSlotEnd")) {
+                    const r = invokeVoid(fallible, visitor.onSlotEnd(fname, slot_idx, kind, slot_contract, child_opt));
+                    if (comptime fallible) try r;
+                }
             }
             if (!core_invoked) {
                 if (comptime @hasDecl(V, "onCore")) {
@@ -599,7 +604,8 @@ fn corePairCompatibleWithSlot(core_tp: c.TypePair, slot_kind: c.SlotKind, child_
     };
 }
 
-/// Check that every `buffer_rw` operand declared on a node matches the node's output `ValueType`.
+/// Check that every writable buffer (`buffer_rw` or `buffer_wo`) operand declared on a node
+/// matches the node's output `ValueType`.
 fn checkWritableBuffersMatchOutputType(
     parent_id: []const u8,
     node_id: []const u8,
@@ -608,14 +614,15 @@ fn checkWritableBuffersMatchOutputType(
     output_type: c.ValueType,
 ) ?ValidationFailure {
     for (operands) |op| {
-        if (op.spec == .buffer_rw) {
-            if (!op.spec.buffer_rw.value_type.eql(output_type)) {
+        if (op.spec.role().isWritten()) {
+            const buf = op.spec.buffer() orelse unreachable;
+            if (!buf.value_type.eql(output_type)) {
                 return .{
                     .parent = parent_id,
                     .child = node_id,
                     .slot = slot_kind,
                     .rule = .rule3_type_pair_width_transform,
-                    .reason = "buffer_rw operand value_type disagrees with node output type",
+                    .reason = "writable buffer operand value_type disagrees with node output type",
                 };
             }
         }
@@ -625,7 +632,7 @@ fn checkWritableBuffersMatchOutputType(
 
 /// Validate intrinsic Rule 5 operand invariants on any node (root cores and children alike):
 /// - Non-`.none` operand names must be valid unreserved C++ identifiers and unique within the node.
-/// - `buffer_rw` can never reside in read-only `.constant` address space.
+/// - Writable buffers (`buffer_rw`, `buffer_wo`) can never reside in read-only `.constant` address space.
 /// - Host-bound buffers cannot use `.threadgroup` address space (no separate threadgroup binding namespace).
 fn validateNodeOperandInvariants(
     parent_id: []const u8,
@@ -656,14 +663,17 @@ fn validateNodeOperandInvariants(
                 };
             }
         }
-        if (op.spec == .buffer_rw and op.spec.buffer_rw.addr_space == .constant) {
-            return .{
-                .parent = parent_id,
-                .child = node_id,
-                .slot = slot_kind,
-                .rule = .rule5_operands_and_bindings,
-                .reason = "buffer_rw operand cannot reside in constant address space",
-            };
+        if (op.spec.role().isWritten()) {
+            const buf = op.spec.buffer() orelse unreachable;
+            if (buf.addr_space == .constant) {
+                return .{
+                    .parent = parent_id,
+                    .child = node_id,
+                    .slot = slot_kind,
+                    .rule = .rule5_operands_and_bindings,
+                    .reason = "writable buffer operand cannot reside in constant address space",
+                };
+            }
         }
         if (op.spec.buffer()) |buf| {
             if (buf.addr_space == .threadgroup) {

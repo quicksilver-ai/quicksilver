@@ -5816,3 +5816,91 @@ test "gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch" {
         try std.testing.expectEqualSlices(i32, &[_]i32{ 0b0110, 0b0010 }, m.mlx_array_data_int32(out_rsh).?[0..2]);
     }
 }
+
+test "gpu: quickgroup-fusion device-mode MapCore smoke (identity + scaled)" {
+    const kg_fusion = @import("quickgroup_fusion");
+    const fusion_gen = @import("qs_fusion_generated");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const pso_id = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.smoke_map_identity_metal_fn,
+        .msl_source = fusion_gen.smoke_map_identity_metal_msl,
+        .math_mode = .precise,
+    });
+    const pso_sc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.smoke_map_scaled_metal_fn,
+        .msl_source = fusion_gen.smoke_map_scaled_metal_msl,
+        .math_mode = .precise,
+    });
+
+    const n: usize = 1024;
+    var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
+    defer bx.deinit();
+    var by_id = try qs.Buffer.alloc(ctx.dev, n * 2);
+    defer by_id.deinit();
+    var by_sc = try qs.Buffer.alloc(ctx.dev, n * 2);
+    defer by_sc.deinit();
+
+    const x_u16 = bx.sliceAs(u16, n).?;
+    var st: u64 = 0xF052_1A00;
+    for (x_u16, 0..) |*v, i| {
+        v.* = switch (i) {
+            0 => 0x0000, // +0.0
+            1 => 0x8000, // -0.0 (preserved by identity; tests signed-zero fidelity)
+            2 => 0x0001, // smallest positive bf16 subnormal
+            3 => 0x8001, // smallest negative bf16 subnormal
+            else => qs.f32ToBf16(randUniform(&st, -16.0, 16.0)),
+        };
+    }
+
+    const tx = try bx.asTensor(&.{@intCast(n)}, .bfloat16);
+    const ty_id = try by_id.asTensor(&.{@intCast(n)}, .bfloat16);
+    const ty_sc = try by_sc.asTensor(&.{@intCast(n)}, .bfloat16);
+
+    const p_id: kg_fusion.graphs.SmokeMapIdentityParams = .{ .total_elems = @intCast(n) };
+    const scale: f32 = 1.75;
+    const p_sc: kg_fusion.graphs.SmokeMapScaledParams = .{ .total_elems = @intCast(n), .scale = scale };
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+
+    // 1. Identity MapCore (empty hooks): slot 0 = x_in, slot 1 = out_buf, slot 2 = Params.
+    enc.setPipeline(pso_id);
+    try enc.setTensorReadOnly(tx, 0);
+    try enc.setTensor(ty_id, 1);
+    try enc.setValue(kg_fusion.graphs.SmokeMapIdentityParams, &p_id, 2);
+    try enc.dispatchThreadgroups(.{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
+
+    // 2. Chained ScaleF32Hook <- Bf16ElemLoader MapCore: slot 0 = x_in, slot 1 = out_buf, slot 2 = Params.
+    enc.setPipeline(pso_sc);
+    try enc.setTensorReadOnly(tx, 0);
+    try enc.setTensor(ty_sc, 1);
+    try enc.setValue(kg_fusion.graphs.SmokeMapScaledParams, &p_sc, 2);
+    try enc.dispatchThreadgroups(.{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
+
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // Verify 0-ULP bit-for-bit parity on both generated kernels.
+    const got_id = by_id.sliceAs(u16, n).?;
+    const got_sc = by_sc.sliceAs(u16, n).?;
+    try std.testing.expectEqualSlices(u16, x_u16, got_id);
+
+    // Note: normal values (indices >= 4) and +/-0.0 match CPU RNE bit-for-bit;
+    // Metal FP32 ALU flushes subnormals on `x * scale` (MSL Spec §7.4), so check exact RNE on normal inputs.
+    for (0..n) |i| {
+        const xf = qs.bf16ToF32(x_u16[i]);
+        const expected = if (i == 2 or i == 3)
+            qs.f32ToBf16(0.0 * scale) // Apple GPU FTZ on subnormal FP32 mul
+        else
+            qs.f32ToBf16(xf * scale);
+        if (i == 3) {
+            // -0.0 or +0.0 after FTZ on negative subnormal
+            try std.testing.expect(got_sc[i] == 0x8000 or got_sc[i] == 0x0000);
+        } else {
+            try std.testing.expectEqual(expected, got_sc[i]);
+        }
+    }
+}

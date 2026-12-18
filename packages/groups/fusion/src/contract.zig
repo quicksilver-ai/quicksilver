@@ -6,8 +6,8 @@
 //!
 //! Invariants:
 //! - Reuses single-owner enums from `quicksilver` (`MathOrder`, `DType`, `BackendKind`,
-//!   `MAX_METAL_BUFFERS`) and `quickformats` (`manifest.TransformKind`, `QuantFormat`)
-//!   with zero copied enums.
+//!   `MAX_METAL_BUFFERS`, `op_contract.OperandRole`) and `quickformats` (`manifest.TransformKind`,
+//!   `QuantFormat`) with zero copied enums.
 //! - Zero default field values on any contract, slot, or node struct: omitting any
 //!   field is a Zig compile error, and unknown enum integers fail closed (`fromInt`).
 //! - Carries no declared precision, fast-math, tail-safety, or cross-lane kernel facts;
@@ -24,7 +24,9 @@ pub const ParseError = error{UnknownEnumValue};
 pub const MathOrder = qs.types.MathOrder;
 pub const DType = qs.types.DType;
 pub const BackendKind = qs.BackendKind;
+pub const OperandRole = qs.op_contract.OperandRole;
 pub const MAX_METAL_BUFFERS: u8 = @intCast(qs.types.MAX_METAL_BUFFERS);
+pub const MAX_INLINE_BYTES: usize = qs.types.MAX_INLINE_BYTES;
 pub const TransformKind = qf.manifest.TransformKind;
 pub const QuantFormat = qf.QuantFormat;
 
@@ -390,35 +392,6 @@ pub const LoadSchedule = enum(u8) {
     }
 };
 
-/// Temporary home until `src/op_contract/` takes ownership of op argument roles.
-pub const OperandRole = enum(u8) {
-    none = 0,
-    buffer_ro = 1,
-    buffer_rw = 2,
-    scalar_u32 = 3,
-    scalar_i32 = 4,
-    scalar_f32 = 5,
-    scalar_u64 = 6,
-
-    pub fn fromInt(v: u8) ParseError!OperandRole {
-        return std.enums.fromInt(OperandRole, v) orelse ParseError.UnknownEnumValue;
-    }
-
-    pub fn isBuffer(self: OperandRole) bool {
-        return switch (self) {
-            .buffer_ro, .buffer_rw => true,
-            .none, .scalar_u32, .scalar_i32, .scalar_f32, .scalar_u64 => false,
-        };
-    }
-
-    pub fn isScalar(self: OperandRole) bool {
-        return switch (self) {
-            .scalar_u32, .scalar_i32, .scalar_f32, .scalar_u64 => true,
-            .none, .buffer_ro, .buffer_rw => false,
-        };
-    }
-};
-
 /// Buffer address space (`none` is unrepresentable for buffer operands).
 pub const AddrSpace = enum(u8) {
     device_global = 1,
@@ -488,32 +461,62 @@ pub const BufferOperand = struct {
     index_domain: IndexDomain,
 };
 
+pub const FusionRoleError = error{
+    ScalarU64UnsupportedInFusion,
+};
+
+/// Verify that an `op_contract.OperandRole` is supported in fusion graphs.
+/// `.scalar_u64` is structurally banned from fusion `OperandSpec` so 64-bit GPU device
+/// addresses are unrepresentable in fusion `Params`.
+pub fn checkFusionOperandRole(r: OperandRole) FusionRoleError!void {
+    if (r == .scalar_u64) return FusionRoleError.ScalarU64UnsupportedInFusion;
+}
+
+/// Fusion operand specification: mirrors every `op_contract.OperandRole` except `.scalar_u64`
+/// (structurally omitted so 64-bit device pointers cannot be represented in fusion `Params`).
+/// Note: `.buffer_wo` is treated conservatively as writable (`QS_BUF_OUT`, same as `.buffer_rw`)
+/// until AIR verification proves store-only access.
 pub const OperandSpec = union(enum) {
     none: void,
     buffer_ro: BufferOperand,
     buffer_rw: BufferOperand,
+    buffer_wo: BufferOperand,
     scalar_u32: void,
     scalar_i32: void,
     scalar_f32: void,
-    scalar_u64: void,
+
+    comptime {
+        // Compile-time 1-to-1 sync with `op_contract.OperandRole` minus the banned `.scalar_u64`.
+        for (std.enums.values(OperandRole)) |r| {
+            const name = @tagName(r);
+            if (r == .scalar_u64) {
+                if (@hasField(@This(), name)) {
+                    @compileError("OperandSpec must not declare banned .scalar_u64 field");
+                }
+            } else {
+                if (!@hasField(@This(), name)) {
+                    @compileError("OperandSpec missing op_contract.OperandRole variant: " ++ name);
+                }
+            }
+        }
+    }
 
     pub fn role(self: OperandSpec) OperandRole {
         return switch (self) {
             .none => .none,
             .buffer_ro => .buffer_ro,
             .buffer_rw => .buffer_rw,
+            .buffer_wo => .buffer_wo,
             .scalar_u32 => .scalar_u32,
             .scalar_i32 => .scalar_i32,
             .scalar_f32 => .scalar_f32,
-            .scalar_u64 => .scalar_u64,
         };
     }
 
     pub fn buffer(self: OperandSpec) ?BufferOperand {
         return switch (self) {
-            .buffer_ro => |b| b,
-            .buffer_rw => |b| b,
-            .none, .scalar_u32, .scalar_i32, .scalar_f32, .scalar_u64 => null,
+            .buffer_ro, .buffer_rw, .buffer_wo => |b| b,
+            .none, .scalar_u32, .scalar_i32, .scalar_f32 => null,
         };
     }
 };

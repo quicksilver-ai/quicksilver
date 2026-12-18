@@ -281,7 +281,8 @@ pub fn main(init: std.process.Init) !void {
         &.{ "fwht_block_16x16", "HookT::apply signature mismatch" },
     );
 
-    // 4. Negative C++14 checks for QS_HOST_ABI_CHECK #error guards (per-row header and umbrella).
+    // 4. Negative C++14 checks: bare host without QS_HOST_ABI_CHECK fails closed on both
+    //    dual-mode per-row header (via qs_kernel.h target guard) and host-only umbrella header.
     try compileSyntheticCppExpectFail(
         allocator,
         init.io,
@@ -291,7 +292,7 @@ pub fn main(init: std.process.Init) !void {
         work_dir,
         "neg_no_host_guard_row",
         "#include \"linear_rms_scale_metal.hpp\"\n",
-        &.{"Generated fusion ABI header is host-check only"},
+        &.{"Unsupported target for qs_kernel.h"},
     );
     try compileSyntheticCppExpectFail(
         allocator,
@@ -312,8 +313,8 @@ pub fn main(init: std.process.Init) !void {
     var ro_idx: ?usize = null;
     var rw_idx: ?usize = null;
     for (rms_base.buffers, 0..) |b, i| {
-        if (b.is_const and ro_idx == null) ro_idx = i;
-        if (!b.is_const and rw_idx == null) rw_idx = i;
+        if (b.isConst() and ro_idx == null) ro_idx = i;
+        if (!b.isConst() and rw_idx == null) rw_idx = i;
     }
     const ro_i = ro_idx orelse return error.MissingRoBuffer;
     const rw_i = rw_idx orelse return error.MissingRwBuffer;
@@ -322,7 +323,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var bufs: [rms_base.buffers.len]fusion.params.BufferBinding = undefined;
         @memcpy(&bufs, rms_base.buffers);
-        bufs[ro_i].is_const = false;
+        bufs[ro_i].role = .buffer_rw;
         var abi = rms_base;
         abi.buffers = &bufs;
         try emitMutatedHeaderExpectFail(
@@ -342,7 +343,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var bufs: [rms_base.buffers.len]fusion.params.BufferBinding = undefined;
         @memcpy(&bufs, rms_base.buffers);
-        bufs[rw_i].is_const = true;
+        bufs[rw_i].role = .buffer_ro;
         var abi = rms_base;
         abi.buffers = &bufs;
         try emitMutatedHeaderExpectFail(
@@ -415,8 +416,9 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
-    // 5f-5h. Same-size wrong C++ scalar types on rope_append_kv (u32, i32, u64) so sizeof/alignof/offsetof
+    // 5f-5g. Same-size wrong C++ scalar types on rope_append_kv (u32, i32) so sizeof/alignof/offsetof
     //        all pass and ONLY the individual RowAbiVerifyVisitor scalar assert fires.
+    //        (.scalar_u64 is structurally omitted from fusion OperandSpec.)
     const rope_root = fusion.graphs.graph_rope_append_kv.single;
     const rope_base = comptime fusion.params.deriveRootAbiLayout(rope_root, .metal);
     const rope_cases = [_]struct {
@@ -427,7 +429,6 @@ pub fn main(init: std.process.Init) !void {
     }{
         .{ .label = "neg_abi_scalar_u32", .role = .scalar_u32, .wrong_cpp = "qs_i32", .needle = "scalar_u32 must be qs_u32" },
         .{ .label = "neg_abi_scalar_i32", .role = .scalar_i32, .wrong_cpp = "qs_u32", .needle = "scalar_i32 must be qs_i32" },
-        .{ .label = "neg_abi_scalar_u64", .role = .scalar_u64, .wrong_cpp = "qs_i64", .needle = "scalar_u64 must be qs_u64" },
     };
     for (rope_cases) |tc| {
         var fields: [rope_base.param_fields.len]fusion.params.ParamFieldLayout = undefined;

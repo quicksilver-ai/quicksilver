@@ -58,6 +58,18 @@ struct StoreBf16Elem {
     }
 };
 
+struct Bf16ElemLoader {
+    static float apply(const Bf16ElemLoader__Ctx& ctx) {
+        return qs_bf16_to_f32(ctx.qs__op_x_in[ctx.col_idx]);
+    }
+};
+
+struct ScaleF32Hook {
+    static float apply(float x, const ScaleF32Hook__Ctx& ctx) {
+        return x * ctx.qs__op_scale;
+    }
+};
+
 struct StoreBf16 {
     static qs_bf16 apply(float x, const StoreBf16__Ctx& ctx) {
         (void)ctx.row_idx;
@@ -88,7 +100,6 @@ int main() {
     rp.qs__op_head_dim = 128u;
     rp.qs__op_seq_len = 64u;
     rp.qs__op_pos_offset = -4;
-    rp.qs__op_slot_mapping_ptr = 0x1000ull;
 
-    return (kAllMatrixRowsOk && rp.qs__op_head_dim == 128u && rp.qs__op_pos_offset == -4 && rp.qs__op_slot_mapping_ptr == 0x1000ull) ? 0 : 1;
+    return (kAllMatrixRowsOk && rp.qs__op_head_dim == 128u && rp.qs__op_pos_offset == -4) ? 0 : 1;
 }

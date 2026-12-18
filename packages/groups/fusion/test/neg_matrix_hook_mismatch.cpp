@@ -35,6 +35,12 @@ struct StoreBf16 {
 struct AppendKvEpilogue {
     static qs_bf16 apply(qs_bf16 x, const AppendKvEpilogue__Ctx& ctx) { (void)ctx.row_idx; return x; }
 };
+struct Bf16ElemLoader {
+    static float apply(const Bf16ElemLoader__Ctx& ctx) { return qs_bf16_to_f32(ctx.qs__op_x_in[ctx.col_idx]); }
+};
+struct ScaleF32Hook {
+    static float apply(float x, const ScaleF32Hook__Ctx& ctx) { return x * ctx.qs__op_scale; }
+};
 } // namespace qs_hooks
 
 bool check_matrix_hooks() { return QS_FUSION_VERIFY_ALL_MATRIX_ROWS(); }
