@@ -968,7 +968,7 @@ class HomologyGenerateTests(unittest.TestCase):
             )
         self.assertIn("adapted row must not declare a 1:1 binding", str(cm.exception))
 
-    def test_binding_parse_tree_export(self) -> None:
+    def test_binding_lean_export(self) -> None:
         import hashlib
         import shutil
         import tempfile
@@ -976,7 +976,7 @@ class HomologyGenerateTests(unittest.TestCase):
         qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
         rows = gen.load_homology_map(MAP_PATH)
         src_ref = "targets/bindings/rms_norm.json"
-        ref = "targets/bindings/rms_norm.parsed.json"
+        ref = "targets/bindings/rms_norm.lean"
         looped_name = "qs_rms_norm_mlx_bf16[path=looped]"
 
         # The committed export is byte-identical to a fresh regeneration.
@@ -986,7 +986,35 @@ class HomologyGenerateTests(unittest.TestCase):
         self.assertEqual(gen.sync_binding_exports(qs_dir, rows, write=False), [])
         self.assertEqual(gen.render_binding_exports(qs_dir, rows), rendered)
 
-        export = json.loads(rendered[ref])
+        # The Lean module: llvmlean's types, one namespace from the binding name, the schema
+        # constant, and nothing but literals and constructors in the values.
+        text = rendered[ref]
+        self.assertIn("\nimport Llvmlean.Export\n", text)
+        self.assertIn("\nnamespace Bindings.RmsNorm\n", text)
+        self.assertIn("\ndef exported : Llvmlean.Binding.Export where\n", text)
+        self.assertIn(f'\n  schema := "{gen.BINDING_EXPORT_SCHEMA}"\n', text)
+        self.assertIn('\n  source := "targets/bindings/rms_norm.json"\n', text)
+        self.assertTrue(text.endswith("\nend Bindings.RmsNorm\n"))
+        self.assertIn('("w", .const (.bf16 0x3F80) 1 (some "w"))', text)
+        self.assertIn('("w", .const (.f32 0x3F800000) 1 (some "w"))', text)
+        self.assertIn(
+            '      lsizeExpr := .call .min [.call .max [.binop .mul (.num 32) (.call .ceil '
+            '[.binop .div (.var "p.H") (.num 128)]), .num 32], .num 1024],\n',
+            text,
+        )
+        # The MLX-order single-row entries state the scope atom `lsize * 4 >= p.H` with the QS
+        # kernel's threads_per_threadgroup builtin; the looped entries and the other kernels do not.
+        atom = '.cmp .ge (.binop .mul (.var "lsize") (.num 4)) (.var "p.H")'
+        doc, raw = gen.load_binding_file(qs_dir, src_ref)
+        export = gen.build_binding_export(src_ref, doc, raw)
+        for key in export["bindings"]:
+            entry_text = text.split(f'    ("{key}", {{\n', 1)[1].split("\n      launchGrid", 1)[0]
+            single_mlx = key.startswith("qs_rms_norm_mlx_") and "single_row" in key
+            self.assertEqual(atom in entry_text, single_mlx, key)
+            if single_mlx:
+                bi = {b["role"]: b["qs_param"] for b in export["bindings"][key]["builtins"]}
+                self.assertEqual(bi["threads_per_threadgroup"], "lsize")
+
         self.assertEqual(export["schema"], gen.BINDING_EXPORT_SCHEMA)
         self.assertEqual(export["source"], src_ref)
         self.assertEqual(
@@ -1079,7 +1107,7 @@ class HomologyGenerateTests(unittest.TestCase):
         )
         self.assertEqual(
             looped["variants"]["unweighted"]["buffers"]["w"],
-            {"const_buffer": {"dtype": "bfloat16_t", "len": 1, "value": 1.0}, "qs_unused_param": "w"},
+            {"const_buffer": {"dtype": "bfloat16_t", "len": 1, "bits": 0x3F80}, "qs_unused_param": "w"},
         )
         self.assertEqual(looped["variants"]["unweighted"]["scalars"]["w_stride"], {"num": 0})
         self.assertEqual(
@@ -1087,6 +1115,7 @@ class HomologyGenerateTests(unittest.TestCase):
             {"and": [
                 {"cmp": "<=", "l": p_h, "r": {"num": 4096}},
                 {"cmp": "!=", "l": {"binop": "%", "l": p_h, "r": {"num": 4}}, "r": {"num": 0}},
+                {"cmp": ">=", "l": {"binop": "*", "l": {"ident": ["lsize"]}, "r": {"num": 4}}, "r": p_h},
             ]},
         )
 
@@ -1101,12 +1130,20 @@ class HomologyGenerateTests(unittest.TestCase):
         )
         with self.assertRaises(RuntimeError):
             gen.binding_tree_to_json(("or", (("ident", "a"), ("ident", "b"))))
+        # In Lean, a negative literal is a negated natural; an unknown node or operator has no form.
+        self.assertEqual(
+            gen.lean_tree(gen.binding_tree_to_json(gen.parse_binding_arith_expr("-p.H + -3")[0])),
+            '.binop .add (.neg (.var "p.H")) (.neg (.num 3))',
+        )
+        for bad_node in ({"or": []}, {"binop": "^", "l": {"num": 1}, "r": {"num": 2}}, {"num": True}, {"num": 1, "x": 2}):
+            with self.assertRaises(RuntimeError):
+                gen.lean_tree(bad_node)
 
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
             bdir = td_path / "targets/bindings"
             bdir.mkdir(parents=True)
-            shutil.copy(qs_dir / ref, bdir / "rms_norm.parsed.json")
+            shutil.copy(qs_dir / ref, bdir / "rms_norm.lean")
             base_doc = json.loads((qs_dir / src_ref).read_text(encoding="utf-8"))
 
             def write_doc(mutate) -> None:
@@ -1118,13 +1155,37 @@ class HomologyGenerateTests(unittest.TestCase):
             write_doc(lambda d: d["bindings"][looped_name].update({"domain": "p.H > 4095"}))
             mutated = gen.render_binding_exports(td_path, rows)
             self.assertNotEqual(mutated[ref], rendered[ref])
-            self.assertEqual(json.loads(mutated[ref])["bindings"][looped_name]["domain"]["r"], {"num": 4095})
+            self.assertIn('      domain := .cmp .gt (.var "p.H") (.num 4095),\n', mutated[ref])
             self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [ref])
             self.assertEqual(gen.sync_binding_exports(td_path, rows, write=True), [ref])
             self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [])
-            self.assertEqual((bdir / "rms_norm.parsed.json").read_text(encoding="utf-8"), mutated[ref])
+            self.assertEqual((bdir / "rms_norm.lean").read_text(encoding="utf-8"), mutated[ref])
 
-            for orphan_ref in ("targets/bindings/old.parsed.json", "targets/bindings/sub/deep/old.parsed.json"):
+            # -0.0 keeps its sign end to end: the binding's decimal, the bits, the Lean literal.
+            def unweighted_value(value):
+                def mutate(d) -> None:
+                    for entry in d["bindings"].values():
+                        entry["variants"]["unweighted"]["buffers"]["w"]["const_buffer"]["value"] = value
+                return mutate
+
+            write_doc(unweighted_value(-0.0))
+            neg_zero = gen.render_binding_exports(td_path, rows)[ref]
+            self.assertIn('("w", .const (.bf16 0x8000) 1 (some "w"))', neg_zero)
+            self.assertIn('("w", .const (.f32 0x80000000) 1 (some "w"))', neg_zero)
+            self.assertNotIn("0x3F80", neg_zero)
+            write_doc(unweighted_value(0.0))
+            pos_zero = gen.render_binding_exports(td_path, rows)[ref]
+            self.assertIn('("w", .const (.bf16 0x0000) 1 (some "w"))', pos_zero)
+            self.assertIn('("w", .const (.f32 0x00000000) 1 (some "w"))', pos_zero)
+            # A decimal that bf16 cannot hold exactly is refused at export time, not rounded.
+            write_doc(unweighted_value(0.1))
+            with self.assertRaises(RuntimeError) as cm:
+                gen.render_binding_exports(td_path, rows)
+            self.assertIn("const_buffer.value: 0.1 is not exactly representable in bfloat16_t", str(cm.exception))
+            write_doc(lambda d: None)
+            self.assertEqual(gen.sync_binding_exports(td_path, rows, write=True), [ref])
+
+            for orphan_ref in ("targets/bindings/old.lean", "targets/bindings/sub/deep/old.lean"):
                 orphan = td_path / orphan_ref
                 orphan.parent.mkdir(parents=True, exist_ok=True)
                 orphan.write_text("{}\n", encoding="utf-8")
@@ -1137,7 +1198,7 @@ class HomologyGenerateTests(unittest.TestCase):
             shutil.rmtree(bdir / "sub")
 
             # A missing export is stale.
-            (bdir / "rms_norm.parsed.json").unlink()
+            (bdir / "rms_norm.lean").unlink()
             self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [f"{ref} (missing)"])
             gen.sync_binding_exports(td_path, rows, write=True)
 
@@ -1190,6 +1251,155 @@ class HomologyGenerateTests(unittest.TestCase):
                 gen.render_binding_exports(td_path, rows)
             self.assertIn("not referenced by any homologous homology-map row", str(cm.exception))
 
+            # A binding whose name gives no Lean identifier is refused; no name reaches code.
+            write_doc(lambda d: None)
+            for bad_name in ("Upper_case", "rms-norm", "rms.norm", "rms__norm", "_rms", "2rms", "rms_"):
+                shutil.copy(td_path / src_ref, bdir / f"{bad_name}.json")
+                bad_ref = f"targets/bindings/{bad_name}.json"
+                bad_rows = [dict(r, binding=bad_ref) if r.get("binding") == src_ref else r for r in rows]
+                with self.assertRaises(RuntimeError) as cm:
+                    gen.render_binding_exports(td_path, bad_rows)
+                self.assertIn(f"name {bad_name!r} has no Lean module name", str(cm.exception))
+            self.assertEqual(gen.lean_module_name("targets/bindings/rms_norm.json"), "RmsNorm")
+            self.assertEqual(gen.lean_module_name("targets/bindings/layer_norm2_x.json"), "LayerNorm2X")
+
+    def test_float_bits(self) -> None:
+        from decimal import Decimal
+
+        bits = gen.float_bits
+        self.assertEqual(bits(Decimal("1.0"), "bfloat16_t"), 0x3F80)
+        self.assertEqual(bits(1, "float"), 0x3F800000)
+        self.assertEqual(bits(Decimal("-2"), "bfloat16_t"), 0xC000)
+        self.assertEqual(bits(Decimal("0.5"), "bfloat16_t"), 0x3F00)
+        self.assertEqual(bits(Decimal("0.5"), "float"), 0x3F000000)
+        self.assertEqual(bits(Decimal("1.5e1"), "float"), 0x41700000)
+        self.assertEqual(bits(Decimal("0"), "bfloat16_t"), 0x0000)
+        self.assertEqual(bits(0, "float"), 0x00000000)
+        # The sign of zero is kept, from a decimal or from the JSON integer `-0`.
+        self.assertEqual(bits(Decimal("-0.0"), "bfloat16_t"), 0x8000)
+        self.assertEqual(bits(Decimal("-0.0"), "float"), 0x80000000)
+        self.assertEqual(bits(Decimal("-0"), "float"), 0x80000000)
+        self.assertEqual(gen._json_int("-0").is_signed(), True)
+        self.assertEqual(gen._json_int("-7"), -7)
+        # The smallest and largest normals of each format (Decimal(float) is exact).
+        self.assertEqual(bits(Decimal(2.0**-126), "bfloat16_t"), 0x0080)
+        self.assertEqual(bits(Decimal(2.0**-126), "float"), 0x00800000)
+        self.assertEqual(bits(Decimal((2 - 2.0**-7) * 2.0**127), "bfloat16_t"), 0x7F7F)
+        # Refused: not exact in the format (also when a binary64 parse would round to an exact
+        # value), subnormal, beyond the range, not finite, not a number, unknown dtype.
+        for value, dtype, why in (
+            (Decimal("0.1"), "float", "not exactly representable"),
+            (Decimal("1.00390625"), "bfloat16_t", "not exactly representable"),
+            (Decimal("1.00000000000000000001"), "float", "not exactly representable"),
+            (Decimal(2.0**-127), "bfloat16_t", "not a normal number"),
+            (Decimal(2.0**128), "float", "not a normal number"),
+            (Decimal("Infinity"), "float", "not a finite decimal"),
+            (Decimal("NaN"), "float", "not a finite decimal"),
+            (1.0, "float", "not a finite decimal"),
+            (True, "float", "not a finite decimal"),
+            (Decimal("1.0"), "half", "has no exact float encoding"),
+        ):
+            with self.assertRaises(ValueError) as cm:
+                bits(value, dtype)
+            self.assertIn(why, str(cm.exception), (value, dtype))
+        self.assertEqual(bits(Decimal("1.0078125"), "bfloat16_t"), 0x3F81)
+
+    def test_lean_string_hostile(self) -> None:
+        """The one escaper gives one well-formed Lean literal that decodes to its input.
+
+        The oracle is Lean's own string-literal decoder (decodeStrLitAux / decodeQuotedChar),
+        restated here: the literal opens with `"`, ends at the first unescaped `"`, which must
+        be its last character, and its escapes decode to the input.
+        """
+
+        def decode(lit: str) -> str:
+            self.assertTrue(lit.startswith('"'), lit)
+            out = []
+            i = 1
+            while True:
+                self.assertLess(i, len(lit), f"unterminated literal {lit!r}")
+                c = lit[i]
+                if c == '"':
+                    self.assertEqual(i, len(lit) - 1, f"literal ends early: {lit!r}")
+                    return "".join(out)
+                # Only printable ASCII is ever emitted: no raw control, newline or non-ASCII.
+                self.assertTrue(0x20 <= ord(c) < 0x7F, f"raw {c!r} in {lit!r}")
+                if c == "\\":
+                    e = lit[i + 1]
+                    if e in ('"', "\\", "'"):
+                        out.append(e)
+                        i += 2
+                    elif e in "nrt":
+                        out.append({"n": "\n", "r": "\r", "t": "\t"}[e])
+                        i += 2
+                    elif e == "x":
+                        out.append(chr(int(lit[i + 2 : i + 4], 16)))
+                        i += 4
+                    elif e == "u":
+                        digits = lit[i + 2 : i + 6]
+                        self.assertRegex(digits, r"^[0-9A-Fa-f]{4}$")
+                        out.append(chr(int(digits, 16)))
+                        i += 6
+                    else:
+                        self.fail(f"unknown escape \\{e} in {lit!r}")
+                else:
+                    out.append(c)
+                    i += 1
+
+        hostile = [
+            "",
+            "plain_name",
+            'quote"inside',
+            '"',
+            '""',
+            "back\\slash",
+            "\\",
+            '\\"',
+            'end"\n#eval IO.println "pwned"\n--',
+            "/- block comment opener",
+            "block comment closer -/",
+            "-- line comment",
+            "/-! doc -/ -/ /-",
+            "new\nline",
+            "carriage\rreturn",
+            "tab\there",
+            "nul\x00byte",
+            "bell\x07 del\x7f esc\x1b",
+            "unicode é ü ñ 中文",
+            "rtl \u200f mark \u202e override \u2066 isolate",
+            "zero width \u200b\u200d bom \ufeff",
+            "{interpolation} s!\"{x}\"",
+            "\u0085 next line \u2028 line separator",
+        ]
+        for s in hostile:
+            # decode checks one literal: it ends at its last character, at the first unescaped `"`.
+            self.assertEqual(decode(gen.lean_string(s)), s, s)
+        self.assertEqual(gen.lean_string('a"b\\c\n\u202e'), '"a\\"b\\\\c\\u000A\\u202E"')
+        # No Lean escape exists for these: refused, never emitted raw.
+        for s in ("\ud800", "lone \udfff low", "emoji \U0001F600", "tag \U000E0041"):
+            with self.assertRaises(ValueError):
+                gen.lean_string(s)
+        for not_str in (None, 1, b"bytes"):
+            with self.assertRaises(ValueError):
+                gen.lean_string(not_str)
+
+        # Hostile names in a binding reach the export only as literals that decode to them.
+        doc, raw = gen.load_binding_file(REPO_ROOT / "packages/quickproof/quicksilver", "targets/bindings/rms_norm.json")
+        export = gen.build_binding_export("targets/bindings/rms_norm.json", doc, raw)
+        evil = 'x"\n-/ /- --\\\x00\u202e'
+        entry = next(iter(export["bindings"].values()))
+        entry["mlx_kernel"] = evil
+        entry["variants"]["weighted"]["buffers"] = {evil: {"qs_param": evil}}
+        entry["variants"]["weighted"]["preconditions"] = [{"disjoint": [evil, "out"]}]
+        text = gen.render_lean_export("targets/bindings/rms_norm.json", export)
+        lit = gen.lean_string(evil)
+        self.assertIn(f"      mlxKernel := {lit},\n", text)
+        self.assertIn(f"            ({lit}, .qs {lit} none)", text)
+        self.assertIn(f"            .disjoint [{lit}, \"out\"]", text)
+        self.assertNotIn(evil, text)
+        for line in text.splitlines():
+            self.assertTrue(all(0x20 <= ord(c) < 0x7F for c in line), line)
+
     def test_binding_export_cli_exit_codes(self) -> None:
         """Run generate.py as a process on a copied package and check its exit codes."""
         import shutil
@@ -1197,7 +1407,7 @@ class HomologyGenerateTests(unittest.TestCase):
 
         qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
         src_ref = "targets/bindings/rms_norm.json"
-        ref = "targets/bindings/rms_norm.parsed.json"
+        ref = "targets/bindings/rms_norm.lean"
 
         with tempfile.TemporaryDirectory() as td:
             pkg = pathlib.Path(td) / "pkg"
@@ -1224,10 +1434,10 @@ class HomologyGenerateTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("up to date", res.stdout)
 
-            export.write_bytes(fresh_bytes.replace(b'"num": 4096', b'"num": 4097', 1))
+            export.write_bytes(fresh_bytes.replace(b".num 4096", b".num 4097", 1))
             res = run()
             self.assertEqual(res.returncode, 1)
-            self.assertIn(f"STALE: committed binding parse-tree export(s) differ from a fresh parse: {ref}", res.stderr)
+            self.assertIn(f"STALE: committed binding Lean export(s) differ from a fresh parse: {ref}", res.stderr)
 
             export.unlink()
             res = run()
@@ -1259,7 +1469,7 @@ class HomologyGenerateTests(unittest.TestCase):
             self.assertIn(f"{ref} is a symlink", res.stderr)
             self.assertFalse(target.exists())
             self.assertEqual(list(outside.iterdir()), [])
-            self.assertEqual(sorted(p.name for p in (pkg / "targets/bindings").iterdir()), ["rms_norm.json", "rms_norm.parsed.json"])
+            self.assertEqual(sorted(p.name for p in (pkg / "targets/bindings").iterdir()), ["rms_norm.json", "rms_norm.lean"])
 
             # Flags that only the full generate path uses are refused, not ignored.
             res = run("--output", str(pkg / "x.tsv"))
@@ -1322,34 +1532,34 @@ class HomologyGenerateTests(unittest.TestCase):
                 ("b", {k: v for k, v in doc["bindings"].items() if k != looped_name}),
             ):
                 (bdir / f"{part}.json").write_text(json.dumps(dict(doc, bindings=entries)), encoding="utf-8")
-            (bdir / "a.parsed.json").symlink_to("a.json")
-            (bdir / "b.parsed.json").write_text("stale\n", encoding="utf-8")
-            (bdir / "sub/old.parsed.json").write_text("{}\n", encoding="utf-8")
+            (bdir / "a.lean").symlink_to("a.json")
+            (bdir / "b.lean").write_text("stale\n", encoding="utf-8")
+            (bdir / "sub/old.lean").write_text("{}\n", encoding="utf-8")
             before = snapshot(pkg)
 
             with self.assertRaises(gen.BindingExportRefused) as cm:
                 gen.sync_binding_exports(pkg, rows, write=True)
-            self.assertIn("targets/bindings/a.parsed.json is a symlink", str(cm.exception))
+            self.assertIn("targets/bindings/a.lean is a symlink", str(cm.exception))
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 self.assertEqual(gen.sync_binding_exports_cli(pkg, rows, True), 1)
             self.assertIn("REFUSED:", err.getvalue())
             after = snapshot(pkg)
             self.assertEqual(after, before)
-            self.assertEqual((bdir / "b.parsed.json").read_text(encoding="utf-8"), "stale\n")
-            self.assertTrue((bdir / "sub/old.parsed.json").is_file())
+            self.assertEqual((bdir / "b.lean").read_text(encoding="utf-8"), "stale\n")
+            self.assertTrue((bdir / "sub/old.lean").is_file())
             self.assertEqual([p for p in after if p.endswith(".tmp")], [])
 
-            (bdir / "a.parsed.json").unlink()
+            (bdir / "a.lean").unlink()
             self.assertEqual(
                 gen.sync_binding_exports(pkg, rows, write=True),
                 [
-                    "targets/bindings/a.parsed.json (missing)",
-                    "targets/bindings/b.parsed.json",
-                    "targets/bindings/sub/old.parsed.json (orphan: no homology-map row references its source)",
+                    "targets/bindings/a.lean (missing)",
+                    "targets/bindings/b.lean",
+                    "targets/bindings/sub/old.lean (orphan: no homology-map row references its source)",
                 ],
             )
-            self.assertFalse((bdir / "sub/old.parsed.json").exists())
+            self.assertFalse((bdir / "sub/old.lean").exists())
             self.assertEqual(gen.sync_binding_exports(pkg, rows, write=False), [])
 
     def _package_and_outside(self, td: str) -> tuple[pathlib.Path, pathlib.Path, list[dict[str, str]]]:
@@ -1361,14 +1571,14 @@ class HomologyGenerateTests(unittest.TestCase):
         outside = pathlib.Path(td) / "outside"
         (pkg / "targets/bindings").mkdir(parents=True)
         outside.mkdir()
-        for name in ("rms_norm.json", "rms_norm.parsed.json"):
+        for name in ("rms_norm.json", "rms_norm.lean"):
             shutil.copy(qs_dir / "targets/bindings" / name, pkg / "targets/bindings" / name)
         return pkg, outside, gen.load_homology_map(MAP_PATH)
 
     def test_orphan_scan_skips_symlinked_folder_and_only_unlinks_symlinked_orphan(self) -> None:
         """A symlinked folder is never descended into: it is not listed and files behind it stay.
 
-        A symlink whose own name is `*.parsed.json` is an orphan; write mode removes the link
+        A symlink whose own name is `*.lean` is an orphan; write mode removes the link
         only, never its target.
         """
         import tempfile
@@ -1376,7 +1586,7 @@ class HomologyGenerateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             pkg, outside, rows = self._package_and_outside(td)
             bdir = pkg / "targets/bindings"
-            behind = outside / "old.parsed.json"
+            behind = outside / "old.lean"
             behind.write_bytes(b"{}\n")
             (bdir / "ext").symlink_to(outside, target_is_directory=True)
 
@@ -1384,15 +1594,15 @@ class HomologyGenerateTests(unittest.TestCase):
             self.assertEqual(gen.sync_binding_exports(pkg, rows, write=True), [])
             self.assertTrue((bdir / "ext").is_symlink())
             self.assertEqual(behind.read_bytes(), b"{}\n")
-            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["old.parsed.json"])
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["old.lean"])
 
-            (bdir / "ext.parsed.json").symlink_to(outside, target_is_directory=True)
-            orphan_msg = "targets/bindings/ext.parsed.json (orphan: no homology-map row references its source)"
+            (bdir / "ext.lean").symlink_to(outside, target_is_directory=True)
+            orphan_msg = "targets/bindings/ext.lean (orphan: no homology-map row references its source)"
             self.assertEqual(gen.sync_binding_exports(pkg, rows, write=False), [orphan_msg])
             self.assertEqual(gen.sync_binding_exports(pkg, rows, write=True), [orphan_msg])
-            self.assertFalse(os.path.lexists(bdir / "ext.parsed.json"))
+            self.assertFalse(os.path.lexists(bdir / "ext.lean"))
             self.assertEqual(behind.read_bytes(), b"{}\n")
-            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["old.parsed.json"])
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["old.lean"])
 
     def test_orphan_directory_named_like_an_export_is_refused(self) -> None:
         import contextlib
@@ -1401,12 +1611,12 @@ class HomologyGenerateTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             pkg, _, rows = self._package_and_outside(td)
-            odd = pkg / "targets/bindings/x.parsed.json"
+            odd = pkg / "targets/bindings/x.lean"
             odd.mkdir()
             for write in (False, True):
                 with self.assertRaises(gen.BindingExportRefused) as cm:
                     gen.sync_binding_exports(pkg, rows, write=write)
-                self.assertIn("targets/bindings/x.parsed.json is not a regular file", str(cm.exception))
+                self.assertIn("targets/bindings/x.lean is not a regular file", str(cm.exception))
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     self.assertEqual(gen.sync_binding_exports_cli(pkg, rows, write), 1)

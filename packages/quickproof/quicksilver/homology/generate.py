@@ -13,12 +13,15 @@ output with `status = unverified` waiting for automated generated obligations
 (#298) and the verdict ledger (#238).
 
 Binding expressions: this generator owns the binding grammar. Next to every
-referenced binding file it keeps a committed parse-tree export
-(`<name>.parsed.json`, schema `quicksilver/homology-binding-parsed/v1`, node set
-documented at binding_tree_to_json). `--binding-exports-only` is the one
-freshness check (exit 1 when an export is stale, missing or orphaned; check.sh
-runs it as its own step), and `--binding-exports-only --write-binding-exports`
-regenerates them. Binding files live at exactly `targets/bindings/<name>.json`.
+referenced binding file it keeps a committed Lean export (`<name>.lean`, schema
+`quicksilver/homology-binding-lean/v1`): a Lean module that builds the parse
+trees as values of llvmlean's typed input structures (`Llvmlean.Export`, node
+set documented at binding_tree_to_json). Every string goes through one escaper
+(lean_string) into a string literal; every float is exact bits (float_bits).
+`--binding-exports-only` is the one freshness check (exit 1 when an export is
+stale, missing or orphaned; check.sh runs it as its own step), and
+`--binding-exports-only --write-binding-exports` regenerates them. Binding files
+live at exactly `targets/bindings/<name>.json`.
 
 Scope limit on inline MSL discovery:
   Production inline MSL discovery currently scans ONLY `const SPLITK_ACCUM_SOURCE`
@@ -44,6 +47,8 @@ import sys
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 
 TSV_HEADER = [
     "qs_kernel",
@@ -91,9 +96,20 @@ CONST_BUFFER_BINDING_KEYS = ({"const_buffer"}, {"qs_unused_param"})
 CONST_BUFFER_KEYS = ({"dtype", "len", "value"}, set())
 SCALAR_KEYS = ({"expr"}, set())
 
-BINDING_EXPORT_SCHEMA = "quicksilver/homology-binding-parsed/v1"
-BINDING_EXPORT_SUFFIX = ".parsed.json"
+BINDING_EXPORT_SCHEMA = "quicksilver/homology-binding-lean/v1"
+BINDING_EXPORT_SUFFIX = ".lean"
 BINDINGS_DIR = "targets/bindings"
+# The llvmlean module that defines the export's types (Llvmlean.Binding.Export).
+LEAN_EXPORT_IMPORT = "Llvmlean.Export"
+# A binding name whose Lean module name (`rms_norm` -> `RmsNorm`) is an identifier.
+LEAN_MODULE_NAME_RE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
+# The closed node set's operators, by llvmlean constructor (Llvmlean.Expr.BinOp, CmpOp, Fn).
+LEAN_BINOPS = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "mod"}
+LEAN_CMPS = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}
+LEAN_CALLS = {"min": "min", "max": "max", "ceil": "ceil"}
+# Float formats of a const_buffer, by canonical dtype: (FloatBits constructor, mantissa bits,
+# exponent bits).
+FLOAT_FORMATS = {"bfloat16_t": ("bf16", 7, 8), "float": ("f32", 23, 8)}
 BINDING_REF_RE = re.compile(re.escape(BINDINGS_DIR) + r"/([A-Za-z0-9_][A-Za-z0-9_.-]*)\.json")
 
 # Production inline MSL discovery scope limit: only SPLITK_ACCUM_SOURCE in
@@ -1258,10 +1274,10 @@ def binding_path(qs_dir: pathlib.Path, binding_ref: str) -> pathlib.Path:
     """Resolve a binding file reference, which must be exactly `targets/bindings/<name>.json`.
 
     Raises ValueError for any other shape (subfolders, `..`, absolute paths,
-    export files) or when the resolved file escapes the package root.
+    other suffixes) or when the resolved file escapes the package root.
     """
     m = BINDING_REF_RE.fullmatch(binding_ref)
-    if not m or m.group(1).endswith(BINDING_EXPORT_SUFFIX[: -len(".json")]):
+    if not m:
         raise ValueError(
             f"Invalid binding path {binding_ref!r} (must be {BINDINGS_DIR}/<name>.json)"
         )
@@ -1273,14 +1289,23 @@ def binding_path(qs_dir: pathlib.Path, binding_ref: str) -> pathlib.Path:
     return bpath
 
 
+def _json_int(text: str) -> int | Decimal:
+    """A JSON integer: an int, except `-0`, which keeps its sign as Decimal('-0')."""
+    return Decimal(text) if text == "-0" else int(text)
+
+
 def load_binding_file(qs_dir: pathlib.Path, binding_ref: str) -> tuple[object, bytes]:
-    """Return (parsed JSON document, raw bytes) of a binding file; raise ValueError on failure."""
+    """Return (parsed JSON document, raw bytes) of a binding file; raise ValueError on failure.
+
+    A JSON number with a fraction or exponent is read as an exact Decimal (never rounded to a
+    binary float), so float_bits sees the decimal the file states, sign of zero included.
+    """
     bpath = binding_path(qs_dir, binding_ref)
     if not bpath.is_file():
         raise ValueError(f"Missing binding file {binding_ref!r}")
     raw_bytes = bpath.read_bytes()
     try:
-        return json.loads(raw_bytes.decode("utf-8")), raw_bytes
+        return json.loads(raw_bytes.decode("utf-8"), parse_float=Decimal, parse_int=_json_int), raw_bytes
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid JSON in binding file {binding_ref!r}: {exc}") from None
 
@@ -1685,7 +1710,7 @@ def validate_binding(
                                 )
                             if (
                                 isinstance(cb_val, bool)
-                                or not isinstance(cb_val, (int, float))
+                                or not isinstance(cb_val, (int, float, Decimal))
                                 or not math.isfinite(cb_val)
                             ):
                                 errs.append(
@@ -1904,15 +1929,13 @@ def build_binding_export(binding_ref: str, doc: object, raw_bytes: bytes) -> dic
                         dtype = ""
                     if type(length) is not int or length < 1:
                         errs.append(f"{bctx}.const_buffer.len: must be an integer >= 1")
-                    if type(value) not in (int, float) or not math.isfinite(value):
-                        errs.append(f"{bctx}.const_buffer.value: must be a finite number")
-                    out_buf = {
-                        "const_buffer": {
-                            "dtype": canon_element_type(dtype),
-                            "len": length,
-                            "value": value,
-                        }
-                    }
+                    canon = canon_element_type(dtype)
+                    try:
+                        bits = float_bits(value, canon)
+                    except ValueError as exc:
+                        errs.append(f"{bctx}.const_buffer.value: {exc}")
+                        bits = 0
+                    out_buf = {"const_buffer": {"dtype": canon, "len": length, "bits": bits}}
                     if "qs_unused_param" in bspec:
                         out_buf["qs_unused_param"] = name(
                             bspec["qs_unused_param"], f"{bctx}.qs_unused_param"
@@ -1959,13 +1982,196 @@ def build_binding_export(binding_ref: str, doc: object, raw_bytes: bytes) -> dic
     }
 
 
+def float_bits(value: object, dtype: str) -> int:
+    """The exact bit pattern of the decimal `value` in the float format of `dtype`.
+
+    The one owner of decimal-to-bits: the value must be exactly representable as a normal
+    number or as zero (a decimal that would round, a subnormal, or a value beyond the format's
+    range raises ValueError). The sign of zero is kept, so -0.0 gives the sign bit alone.
+    """
+    fmt = FLOAT_FORMATS.get(dtype)
+    if fmt is None:
+        raise ValueError(f"dtype {dtype!r} has no exact float encoding (known: {sorted(FLOAT_FORMATS)})")
+    _, mant, expo = fmt
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)) or (
+        isinstance(value, Decimal) and not value.is_finite()
+    ):
+        raise ValueError(f"{value!r} is not a finite decimal number")
+    negative = value.is_signed() if isinstance(value, Decimal) else value < 0
+    sign = int(negative) << (mant + expo)
+    q = abs(Fraction(value))
+    if q == 0:
+        return sign
+    k = q.numerator.bit_length() - q.denominator.bit_length()
+    if Fraction(2) ** k > q:
+        k -= 1
+    scaled = q / Fraction(2) ** k * 2**mant  # 2^mant <= scaled < 2^(mant+1)
+    if scaled.denominator != 1:
+        raise ValueError(f"{value} is not exactly representable in {dtype}")
+    biased = k + 2 ** (expo - 1) - 1
+    if not 1 <= biased <= 2**expo - 2:
+        raise ValueError(f"{value} is not a normal number of {dtype}")
+    return sign | biased << mant | (scaled.numerator - 2**mant)
+
+
+def lean_string(s: object) -> str:
+    """The one escaper of the Lean export: `s` as one Lean string literal that decodes to `s`.
+
+    Printable ASCII stays, except `"` and `\\`, which are escaped; every other character is
+    `\\uXXXX` (Lean's escape has exactly four hex digits). A lone surrogate or a character
+    above U+FFFF has no such escape and raises ValueError. The result never ends a literal
+    early and never leaves anything in code position.
+    """
+    if not isinstance(s, str):
+        raise ValueError(f"{s!r} is not a string")
+    out = ['"']
+    for ch in s:
+        o = ord(ch)
+        if ch in ('"', "\\"):
+            out.append("\\" + ch)
+        elif 0x20 <= o < 0x7F:
+            out.append(ch)
+        elif 0xD800 <= o < 0xE000:
+            raise ValueError(f"{s!r} holds a lone surrogate U+{o:04X}, which no Lean string holds")
+        elif o > 0xFFFF:
+            raise ValueError(f"{s!r} holds U+{o:X}, above U+FFFF, which has no Lean escape")
+        else:
+            out.append(f"\\u{o:04X}")
+    out.append('"')
+    return "".join(out)
+
+
+def lean_module_name(binding_ref: str) -> str:
+    """The Lean module (and namespace) name of a binding's export: `rms_norm` -> `RmsNorm`.
+
+    Only binding names of lowercase words joined by `_` have one; any other name raises
+    ValueError, so no input text reaches code position.
+    """
+    m = BINDING_REF_RE.fullmatch(binding_ref)
+    name = m.group(1) if m else ""
+    if not LEAN_MODULE_NAME_RE.fullmatch(name):
+        raise ValueError(
+            f"Binding {binding_ref!r}: name {name!r} has no Lean module name "
+            "(lowercase letters and digits in words joined by '_', starting with a letter)"
+        )
+    return "".join(w[0].upper() + w[1:] for w in name.split("_"))
+
+
+def lean_tree(node: object) -> str:
+    """A tree of the closed node set (binding_tree_to_json) as a Llvmlean.Expr.Ex term.
+
+    Operators come from fixed tables, names go through lean_string, a negative literal is
+    `.neg (.num n)`; any other node raises RuntimeError.
+    """
+    if not isinstance(node, dict):
+        raise RuntimeError(f"binding tree node is not an object: {node!r}")
+    keys = set(node)
+    if keys == {"num"} and type(node["num"]) is int:
+        n = node["num"]
+        return f".num {n}" if n >= 0 else f".neg (.num {-n})"
+    if keys == {"ident"} and isinstance(node["ident"], list) and node["ident"]:
+        return f".var {lean_string('.'.join(node['ident']))}"
+    if keys == {"neg"}:
+        return f".neg ({lean_tree(node['neg'])})"
+    if keys == {"binop", "l", "r"} and node["binop"] in LEAN_BINOPS:
+        return f".binop .{LEAN_BINOPS[node['binop']]} ({lean_tree(node['l'])}) ({lean_tree(node['r'])})"
+    if keys == {"call", "args"} and node["call"] in LEAN_CALLS and isinstance(node["args"], list):
+        args = ", ".join(lean_tree(a) for a in node["args"])
+        return f".call .{LEAN_CALLS[node['call']]} [{args}]"
+    if keys == {"cmp", "l", "r"} and node["cmp"] in LEAN_CMPS:
+        return f".cmp .{LEAN_CMPS[node['cmp']]} ({lean_tree(node['l'])}) ({lean_tree(node['r'])})"
+    if keys == {"and"} and isinstance(node["and"], list):
+        return f".and [{', '.join(lean_tree(a) for a in node['and'])}]"
+    if keys == {"disjoint"} and isinstance(node["disjoint"], list):
+        return f".disjoint [{', '.join(lean_string(b) for b in node['disjoint'])}]"
+    raise RuntimeError(f"binding tree node has no Lean form: {node!r}")
+
+
+def _lean_opt(value: str | None) -> str:
+    return "none" if value is None else f"(some {lean_string(value)})"
+
+
+def _lean_buffer(buf: dict) -> str:
+    if "const_buffer" in buf:
+        cb = buf["const_buffer"]
+        ctor, mant, expo = FLOAT_FORMATS[cb["dtype"]]
+        digits = (1 + mant + expo) // 4
+        return (
+            f".const (.{ctor} 0x{cb['bits']:0{digits}X}) {cb['len']} "
+            f"{_lean_opt(buf.get('qs_unused_param'))}"
+        )
+    row_slice = buf.get("row_slice")
+    rs = "none" if row_slice is None else f"(some ({lean_tree(row_slice)}))"
+    return f".qs {lean_string(buf['qs_param'])} {rs}"
+
+
+def render_lean_export(binding_ref: str, export: dict) -> str:
+    """The Lean module of an export (build_binding_export): one `Llvmlean.Binding.Export` value.
+
+    Deterministic: entries, variants, buffers and scalars in the export's (sorted) order. Every
+    string is a lean_string literal inside a constructor or a field; nothing taken from the
+    binding is ever in code position (the module name is lean_module_name's identifier).
+    """
+    q = lean_string
+    module = lean_module_name(binding_ref)
+    entries: list[str] = []
+    for key, e in export["bindings"].items():
+        lg = e["launch_grid"]
+        builtins = ",\n".join(
+            f"        {{ role := {q(b['role'])}, qsParam := {_lean_opt(b['qs_param'])}, "
+            f"mlxParam := {_lean_opt(b['mlx_param'])} }}"
+            for b in e["builtins"]
+        )
+        variants: list[str] = []
+        for vname, v in e["variants"].items():
+            bufs = ",\n".join(f"            ({q(n)}, {_lean_buffer(b)})" for n, b in v["buffers"].items())
+            scalars = ",\n".join(f"            ({q(n)}, {lean_tree(t)})" for n, t in v["scalars"].items())
+            pres = ",\n".join(f"            {lean_tree(p)}" for p in v["preconditions"])
+            variants.append(
+                f"        ({q(vname)}, {{\n"
+                f"          buffers := [\n{bufs}],\n"
+                f"          scalars := [\n{scalars}],\n"
+                f"          preconditions := [\n{pres}] }})"
+            )
+        entries.append(
+            f"    ({q(key)}, {{\n"
+            f"      qsKernel := {q(e['qs_kernel'])},\n"
+            f"      mlxKernel := {q(e['mlx_kernel'])},\n"
+            f"      mlxHostName := {q(e['mlx_host_name'])},\n"
+            f"      domain := {lean_tree(e['domain'])},\n"
+            f"      launchGrid := {{\n"
+            f"        threadgroupDims := {q(lg['threadgroup_dims'])},\n"
+            f"        lsizeExpr := {lean_tree(lg['lsize_expr'])},\n"
+            f"        tgidBound := {lean_tree(lg['tgid_bound'])} }},\n"
+            f"      builtins := [\n{builtins}],\n"
+            f"      variants := [\n" + ",\n".join(variants) + "] })"
+        )
+    return (
+        "-- Generated by quicksilver packages/quickproof/quicksilver/homology/generate.py\n"
+        "-- (--binding-exports-only --write-binding-exports). Do not edit.\n"
+        f"import {LEAN_EXPORT_IMPORT}\n"
+        "\n"
+        f"namespace Bindings.{module}\n"
+        "\n"
+        "/-- The binding export: every expression of the binding file as a parse tree. -/\n"
+        "def exported : Llvmlean.Binding.Export where\n"
+        f"  schema := {q(export['schema'])}\n"
+        f"  source := {q(export['source'])}\n"
+        f"  sourceSha256 := {q(export['source_sha256'])}\n"
+        f"  family := {q(export['family'])}\n"
+        "  entries := [\n" + ",\n".join(entries) + "]\n"
+        "\n"
+        f"end Bindings.{module}\n"
+    )
+
+
 def binding_export_ref(binding_ref: str) -> str:
-    """`targets/bindings/<name>.json` -> `targets/bindings/<name>.parsed.json`."""
+    """`targets/bindings/<name>.json` -> `targets/bindings/<name>.lean`."""
     return binding_ref[: -len(".json")] + BINDING_EXPORT_SUFFIX
 
 
 def render_binding_exports(qs_dir: pathlib.Path, map_rows: list[dict[str, str]]) -> dict[str, str]:
-    """Return {export_ref: deterministic JSON text} for every binding file the map references.
+    """Return {export_ref: deterministic Lean text} for every binding file the map references.
 
     Every entry of an exported binding file must be referenced by a homologous
     homology-map row, so every exported entry is also AST-validated by
@@ -2000,9 +2206,10 @@ def render_binding_exports(qs_dir: pathlib.Path, map_rows: list[dict[str, str]])
         missing = sorted(row_kernels - entries)
         if missing:
             errs.append(f"Binding file {ref!r} has no entry for row(s): {missing}")
-        rendered[binding_export_ref(ref)] = (
-            json.dumps(export, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-        )
+        try:
+            rendered[binding_export_ref(ref)] = render_lean_export(ref, export)
+        except ValueError as exc:
+            errs.append(f"Binding file {ref!r}: {exc}")
 
     if errs:
         msg = "\n".join(f"  - {e}" for e in errs)
@@ -2042,7 +2249,7 @@ def _replace_file(path: pathlib.Path, data: bytes) -> None:
 
 
 def _export_files_under(root: pathlib.Path) -> list[pathlib.Path]:
-    """Every `*.parsed.json` entry at any depth under `root`, without following symlinks."""
+    """Every `*.lean` entry at any depth under `root`, without following symlinks."""
     found: list[pathlib.Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         for name in dirnames + filenames:
@@ -2425,14 +2632,14 @@ def sync_binding_exports_cli(
         return 0
     if stale:
         print(
-            "STALE: committed binding parse-tree export(s) differ from a fresh parse: "
+            "STALE: committed binding Lean export(s) differ from a fresh parse: "
             + ", ".join(stale)
             + "\n  regenerate with: python3 packages/quickproof/quicksilver/homology/generate.py "
             "--binding-exports-only --write-binding-exports",
             file=sys.stderr,
         )
         return 1
-    print("Binding parse-tree exports up to date")
+    print("Binding Lean exports up to date")
     return 0
 
 
@@ -2457,7 +2664,7 @@ def main() -> int:
     parser.add_argument(
         "--binding-exports-only",
         action="store_true",
-        help="only check the committed <binding>.parsed.json exports against a fresh parse "
+        help="only check the committed <binding>.lean exports against a fresh parse "
         "(exit 1 when stale); skips AST discovery. check.sh runs this as its own step.",
     )
     parser.add_argument(
