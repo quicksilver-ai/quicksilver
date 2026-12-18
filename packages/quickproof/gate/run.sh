@@ -7,10 +7,12 @@
 #    input must have the sha256 and the LLVM verdict its manifest row gives.
 # 3. Regenerates every statement and proof in the scratch folder and builds them there.
 # 4. Diffs the checked-in copies in generated/ against the regenerated files (check-generated.sh).
-# 5. Runs ProofGate.lean on the generator's theorem manifest (lean/proof-gate-manifest.json in the
-#    generator's tree). A generator that writes none has no theorems: the manifest is empty and
-#    OUT has no records. Theorem names, pairs and shapes come only from that manifest.
-# 6. Validates OUT (validate.py). Fails if any step fails or any theorem is refused.
+# 5. Reads the generator's theorem manifest (lean/theorems.json in the generator's tree). A
+#    generator that writes none has no theorems: the manifest is empty and OUT has no records.
+#    Theorem names, pairs and shapes come only from that manifest.
+# 6. Runs the text guard (text-guard.py) on the generator's Lean package and theorem modules.
+# 7. Runs ProofGate.lean on the manifest, then validates OUT (validate.py).
+# Fails if any step fails or any theorem is refused. A failure before step 7 writes no OUT.
 #
 # Needs GATE_COMMIT_SHA, GATE_RUN_ID and GATE_WORKFLOW_IDENTITY (the CI run), Zig 0.17.1 and
 # Lean 4.32.2 on PATH. GATE_LLVM_TARBALL may name a downloaded copy of the LLVM tarball (its sha256
@@ -60,12 +62,13 @@ bash "$src/admission/admission.sh" check
 bash "$src/test-lean.sh"
 bash "$gate/check-generated.sh" "$gate/generated" "$src/lean"
 
-manifest=$src/lean/proof-gate-manifest.json
+manifest=$src/lean/theorems.json
 if [[ ! -f $manifest ]]; then
-    echo "proof gate: the generator at $commit writes no theorem manifest, so there are 0 theorems"
-    manifest=$scratch/empty-manifest.json
+    echo "proof gate: the generator at $commit writes no theorems.json, so there are 0 theorems"
+    manifest=$scratch/empty-theorems.json
     printf '{"schema": "quickproof/proof-gate-manifest/v1", "theorems": []}\n' >"$manifest"
 fi
+python3 -I "$gate/text-guard.py" "$src/lean" "$manifest"
 rc=0
 (cd "$src/lean" && lake env lean --run "$gate/ProofGate.lean" "$manifest" "$out" \
     "$GATE_COMMIT_SHA" "$GATE_RUN_ID" "$GATE_WORKFLOW_IDENTITY" "$commit" "$llvm_sha" "$air_sha") || rc=$?

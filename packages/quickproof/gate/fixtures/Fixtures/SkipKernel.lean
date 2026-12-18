@@ -1,5 +1,6 @@
--- Must be refused: an ill-typed theorem added with the kernel check off. It uses no axiom at
--- all, so only the kernel re-check catches it.
+-- Documents a limit: an ill-typed theorem added with the kernel check off uses no axiom, so it
+-- PASSES ProofGate.lean's axiom check. It is excluded only because the gate builds regenerated
+-- text from the pinned generator, and the text guard (text-guard.py) refuses `skipKernelTC`.
 import Lean
 open Lean Elab Command
 

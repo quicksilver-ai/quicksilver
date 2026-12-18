@@ -80,8 +80,9 @@ manifest native $F.Native.leak $F.Native
 expect native 1 $F.Native.leak refused native_decide
 manifest by-as-sorry $F.ByAsSorry.leak $F.ByAsSorry
 expect by-as-sorry 1 $F.ByAsSorry.leak refused sorryAx
+# The documented limit: skipKernelTC passes the axiom check (the text guard refuses it, below).
 manifest skip-kernel $F.SkipKernel.leak $F.SkipKernel
-expect skip-kernel 1 $F.SkipKernel.leak refused "kernel re-check failed"
+expect skip-kernel 0 $F.SkipKernel.leak ok -
 manifest decide-kernel $F.DecideKernel.dk1 $F.DecideKernel $F.DecideKernel.dk2 $F.DecideKernel
 expect decide-kernel 0 $F.DecideKernel.dk1 ok - $F.DecideKernel.dk2 ok -
 manifest plain $F.Plain.plain $F.Plain $F.Plain.em $F.Plain
@@ -130,6 +131,39 @@ for f in other-run ok-sorry; do
 done
 python3 -I "$gate/validate.py" "$work/plain.out.json" test-commit other-run test-workflow 2>/dev/null &&
     fail "validate.py accepts another run" || echo "ok: validate.py refuses another run"
+
+# text-guard.py on a copy of the fixture sources (no build output). The clean tree holds only the
+# modules with no escape; each case adds one file or one manifest module.
+guard() {
+    python3 -I "$gate/text-guard.py" "$1" "$work/$2.json" >"$work/guard.log" 2>&1
+}
+clean=$work/guard-clean
+mkdir -p "$clean/Fixtures"
+cp "$gate/fixtures/lakefile.toml" "$clean/"
+cp "$gate/fixtures/Fixtures/"{Plain,DecideKernel,Importer,Sorry}.lean "$clean/Fixtures/"
+manifest guard-plain $F.Plain.plain $F.Plain $F.Importer.uses $F.Importer
+manifest guard-native $F.Native.leak $F.Native
+manifest guard-nosrc $F.Nope.x $F.Nope
+guard "$clean" guard-plain && echo "ok: text guard passes a clean tree" || { fail "text guard on a clean tree"; cat "$work/guard.log" >&2; }
+for case in SkipKernel ByAsSorry; do
+    t=$work/guard-$case
+    cp -R "$clean" "$t"
+    cp "$gate/fixtures/Fixtures/$case.lean" "$t/Fixtures/"
+    guard "$t" guard-plain && fail "text guard passes $case" || echo "ok: text guard refuses $case.lean in the tree"
+done
+t=$work/guard-lakefile
+cp -R "$clean" "$t"
+printf '\n[leanOptions]\ndebug.byAsSorry = true\n' >>"$t/lakefile.toml"
+guard "$t" guard-plain && fail "text guard passes a lakefile debug option" || echo "ok: text guard refuses a lakefile debug option"
+t=$work/guard-native
+cp -R "$clean" "$t"
+cp "$gate/fixtures/Fixtures/Native.lean" "$t/Fixtures/"
+guard "$t" guard-plain && echo "ok: text guard allows implemented_by outside theorem modules" || fail "implemented_by outside theorem modules"
+guard "$t" guard-native && fail "text guard passes implemented_by in a theorem module" || echo "ok: text guard refuses implemented_by in a theorem module"
+guard "$clean" guard-nosrc && fail "text guard passes a theorem module with no source" || echo "ok: text guard refuses a theorem module with no source"
+mkdir -p "$clean/.lake/build"
+printf 'skipKernelTC\n' >"$clean/.lake/build/x.trace"
+guard "$clean" guard-plain && echo "ok: text guard skips build output" || fail "text guard reads build output"
 
 # check-generated.sh: equal copies pass; an edit, a stale file or a link fails; no folder passes.
 regen=$work/regen

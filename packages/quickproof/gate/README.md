@@ -36,31 +36,30 @@ changes it must change nothing outside the gate surface.
    and builds the Lean package. Every statement and proof that the gate checks comes from this
    build.
 4. It runs `check-generated.sh` (see "Checked-in copies").
-5. It reads the generator's theorem manifest, `lean/proof-gate-manifest.json` in the generator's
-   tree. When the generator writes no manifest, the gate uses an empty one. Theorem names, op
-   families and proved shapes come only from this manifest.
-6. It runs `ProofGate.lean` in the scratch build (see the next section).
-7. It validates `OUT` with `validate.py`. The job fails if any step fails or any theorem is
-   refused.
+5. It reads the generator's theorem manifest, `lean/theorems.json` in the generator's tree. When
+   the generator writes no manifest, the gate uses an empty one. Theorem names, op families and
+   proved shapes come only from this manifest. Each entry gives `name`, `op_family`,
+   `proved_shape` and `module`, under the schema `quickproof/proof-gate-manifest/v1`.
+6. It runs the text guard, `text-guard.py` (see "The text guard").
+7. It runs `ProofGate.lean` in the scratch build (see the next section).
+8. It validates `OUT` with `validate.py`. The job fails if any step fails or any theorem is
+   refused. A failure before step 7 writes no `OUT`, so every row stays `unverified`.
+
+The job runs on the `macos_arm64` lane of `lean-proofs`. The LLVM it uses is the pinned macOS
+arm64 build of 16.0.4.
 
 CI uploads `OUT` as the artifact `proof-gate` and sets `QP_PROOF_GATE` to its path for the later
 steps of the job.
 
 ## The theorem check
 
-`ProofGate.lean` imports every module that the manifest lists. Then it does two checks.
-
-First, it re-checks in the kernel every declaration of every imported module that does not come
-from the Lean release. It replays each module into the environment that the module's own imports
-give. The release's `leanchecker` uses the same method. This check catches a theorem that was
-added with the kernel check off (`debug.skipKernelTC`).
-
-Second, it judges each manifest theorem. It refuses a theorem when one of these is true:
+The Lean kernel checks every declaration when step 3 builds the regenerated modules.
+`ProofGate.lean` imports every module that the manifest lists and judges each theorem. It refuses
+a theorem when one of these is true:
 
 - The theorem is missing from the environment.
 - The name is not a theorem.
 - The theorem is declared in another module than the one the manifest lists.
-- The kernel re-check failed.
 - The theorem depends on an axiom outside `propext`, `Classical.choice` and `Quot.sound`.
 
 The axiom list comes from a walk over the type and body of every constant the theorem uses. Lean's
@@ -70,6 +69,26 @@ are all outside the allowed set.
 
 A manifest that the program cannot read writes no file and fails the job. Examples are a wrong
 schema, a missing field, and a name listed twice.
+
+`ProofGate.lean` does not replay the modules through the kernel a second time, because a replay
+would re-run every `decide +kernel` check. So a declaration added with the kernel check off
+(`debug.skipKernelTC`) passes the axiom check. Two things exclude it. The built text comes only
+from the pinned generator, and the text guard refuses the option.
+
+## The text guard
+
+`text-guard.py` reads the generator's Lean package after regeneration. That is the regenerated
+sources and the pinned Lean library they import. It fails the job in these cases:
+
+- A file contains `skipKernelTC`.
+- A Lean file contains `set_option debug.`.
+- A lakefile names a `debug.` option.
+- A manifest module has no source file in the package.
+- A manifest module's source contains `implemented_by` or `extern`.
+
+It skips build output in `.lake/build`. The guard reads text, so it can only keep a theorem from
+`proved`, never grant it. It does not see an option that is set in another way, for example by
+code that runs at build time.
 
 ## proof-gate.json
 
@@ -112,14 +131,16 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 | Fixture | Expected verdict |
 |---|---|
 | `sorry`, `sorryAx`, an axiom added through the API, `native_decide`, `debug.byAsSorry` | refused for the axiom |
-| a theorem added with `debug.skipKernelTC` | refused by the kernel re-check |
+| a theorem added with `debug.skipKernelTC` | ok: this documents the limit, and the text guard refuses it |
 | `decide +kernel`, a plain theorem, a theorem that uses only the allowed axioms | ok |
 | a name that is missing, a definition, a theorem listed under the wrong module, a module that does not exist | refused |
 | an empty manifest | ok, with an empty `records` list |
 
 The test also checks these failures: a manifest that lists a name twice, a manifest with a
 missing field, an empty run field, and `validate.py` on a record from another run. It also checks
-`check-generated.sh` on an edited copy, a stale copy and a linked copy.
+`check-generated.sh` on an edited copy, a stale copy and a linked copy. It runs the text guard on
+a clean copy of the fixtures, and on copies that add `skipKernelTC`, `debug.byAsSorry`, a lakefile
+`debug.` option, `implemented_by` in a theorem module, and a theorem module with no source.
 
 To run the tests locally, put Lean 4.32.2 on `PATH` and run `bash test-proofgate.sh`. To run the
 gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID` and
@@ -129,4 +150,7 @@ gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID`
 
 - The gate checks the kernel and the axioms. It does not check that a theorem's statement says what
   the obligation means. The pinned generator owns the statement.
-- The Lean release itself is trusted. Its modules are not replayed.
+- The gate does not replay the built modules through the kernel. A declaration added with the
+  kernel check off is excluded only by regeneration and the text guard. A replay in the job would
+  close this, at the cost of a second kernel check of every proof.
+- The Lean release itself is trusted.
