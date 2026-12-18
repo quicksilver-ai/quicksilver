@@ -21,7 +21,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | Command | Purpose |
 | --- | --- |
 | `qpk init [name]` | Initialize `quickpack.yaml` (with commented `entrypoints:` template) and `.quickpack/{backends,plugins,bin}/` |
-| `qpk add backend:<metal\|cuda>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension (`quickmetal`, `quickcuda`; generic `backend:rdna` is rejected) |
+| `qpk add backend:cuda[@ref\|^range]` | Add a modular Quicksilver GPU backend extension (`quickcuda`; `backend:metal` is refused until PG-V3 / #531 and generic `backend:rdna` is rejected) |
 | `qpk add hf://<org>/<repo>[//subdir][@rev][#sha256=<hex>]` | Add Hugging Face model weights (prefer Safetensors / GGUF ONLY) |
 | `qpk add github:<owner>/<repo>[//subdir][@ref\|^range] [--subdir <p>] [--version <r>]` | Add a GitHub kernel plugin, backend, or monorepo subdir (supports SemVer ranges & sparse-checkout) |
 | `qpk add git:https://<host>/<repo>.git[//subdir][@ref\|^range]` | Add a custom Git server package (also accepts `git+https://` / `git+ssh://`) |

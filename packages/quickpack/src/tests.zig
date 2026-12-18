@@ -287,15 +287,29 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
     try std.testing.expectEqualStrings("ssh://git@myserver.local/ml/kernels.git", d3.url.?);
     try std.testing.expectEqualStrings("abc123", d3.rev.?);
 
-    var d_metal = try manifest.parseShorthandSpec(std.testing.allocator, "backend:metal@v0.1.0", null, null);
-    defer d_metal.deinit(std.testing.allocator);
-    try std.testing.expectEqual(manifest.DepKind.backend, d_metal.kind);
-    try std.testing.expectEqual(manifest.SourceKind.github, d_metal.source);
-    try std.testing.expectEqualStrings("quickmetal", d_metal.name);
-    try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", d_metal.repo.?);
-    try std.testing.expect(std.mem.indexOf(u8, d_metal.build_cmd.?, "zig build quickmetal -Doptimize=ReleaseFast") != null);
-    try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", d_metal.resolveEntrypoint("metal").?.library);
-    try std.testing.expectEqualStrings("qs_backend_plugin_init", d_metal.resolveEntrypoint("metal").?.symbol.?);
+    // PG-0Q (#531): `backend:metal` shorthand is refused until PG-V3; `backend:cuda` is unaffected.
+    try std.testing.expectError(
+        error.UnsupportedBackendMetal,
+        manifest.parseShorthandSpec(std.testing.allocator, "backend:metal", null, null),
+    );
+    try std.testing.expectError(
+        error.UnsupportedBackendMetal,
+        manifest.parseShorthandSpec(std.testing.allocator, "backend:metal@v0.1.0", null, null),
+    );
+    try std.testing.expectError(
+        error.UnsupportedBackendMetal,
+        manifest.Manifest.parseFromYaml(
+            std.testing.allocator,
+            "package:\n  name: app\n  version: 0.1.0\nbackends:\n  quickmetal:\n    source: \"backend:metal\"\n",
+        ),
+    );
+    var d_cuda = try manifest.parseShorthandSpec(std.testing.allocator, "backend:cuda@v0.1.0", null, null);
+    defer d_cuda.deinit(std.testing.allocator);
+    try std.testing.expectEqual(manifest.DepKind.backend, d_cuda.kind);
+    try std.testing.expectEqual(manifest.SourceKind.github, d_cuda.source);
+    try std.testing.expectEqualStrings("quickcuda", d_cuda.name);
+    try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", d_cuda.repo.?);
+    try std.testing.expectEqualStrings("zig build quickcuda -Doptimize=ReleaseFast", d_cuda.build_cmd.?);
 
     for ([_][]const u8{ "backend:rdna4", "backend:hip@v1" }) |spec| {
         try std.testing.expectError(error.InvalidSpec, manifest.parseShorthandSpec(std.testing.allocator, spec, null, null));

@@ -54,7 +54,10 @@ libs:
     version: "^0.1.0"
 backends:
   quickmetal:
-    source: "backend:metal"
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/backends/quickmetal
+    version: "^0.1.0"
     endpoints: [metal]
 YAML
 pkg_manifest "$base/packages/quickbatch" quickbatch 0.1.0
