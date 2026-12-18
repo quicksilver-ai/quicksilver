@@ -547,6 +547,24 @@ test "quickdraft.drafters: B=64 BatchDraftPool ragged & padded pack, batch verif
 
 // ── 5. Pinned C ABI Struct Layout & End-to-End FFI Verification ──────────────
 
+test "quickdraft.c_abi: QdPlannerConfig defaults match SpecPlanner.init(.{})" {
+    const c = qd.c_abi;
+    const expected = qd.planner.SpecPlanner.init(.{});
+
+    const cfg: c.QdPlannerConfig = .{};
+    const p_cfg = c.qd_planner_create(&cfg) orelse return error.UnexpectedNull;
+    defer c.qd_planner_destroy(p_cfg);
+    const p_null = c.qd_planner_create(null) orelse return error.UnexpectedNull;
+    defer c.qd_planner_destroy(p_null);
+
+    for ([_]*qd.planner.SpecPlanner{ @ptrCast(@alignCast(p_cfg)), @ptrCast(@alignCast(p_null)) }) |got| {
+        try std.testing.expectEqual(expected.tracker.alpha, got.tracker.alpha);
+        try std.testing.expect(std.meta.eql(expected.width_plan, got.width_plan));
+        try std.testing.expect(std.meta.eql(expected.group_planner.knee, got.group_planner.knee));
+        try std.testing.expectEqual(expected.group_planner.hysteresis, got.group_planner.hysteresis);
+    }
+}
+
 test "quickdraft.c_abi: extern struct size/offset pins and end-to-end qd_* FFI round-trip" {
     const c = qd.c_abi;
 

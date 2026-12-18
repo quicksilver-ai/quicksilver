@@ -289,3 +289,40 @@ test "quickquant.converter: GGUF conversion fails closed on 0-D, >4-D, and non-f
         convertSingleTensorToGguf(a, "cond", "BOOL", &.{4}, &[_]u8{ 0, 0, 0, 0 }),
     );
 }
+
+test "quickquant.json: std.json.Stringify.encodeJsonString matches legacy escaper byte-for-byte across all 256 bytes" {
+    const a = std.testing.allocator;
+
+    for (0..256) |byte_val| {
+        const b: u8 = @intCast(byte_val);
+        const input = [_]u8{b};
+
+        var std_aw: std.Io.Writer.Allocating = .init(a);
+        defer std_aw.deinit();
+        try std.json.Stringify.encodeJsonString(&input, .{}, &std_aw.writer);
+
+        var exp_aw: std.Io.Writer.Allocating = .init(a);
+        defer exp_aw.deinit();
+        const ew = &exp_aw.writer;
+        try ew.writeByte('"');
+        switch (b) {
+            '"' => try ew.writeAll("\\\""),
+            '\\' => try ew.writeAll("\\\\"),
+            0x08 => try ew.writeAll("\\b"),
+            0x0c => try ew.writeAll("\\f"),
+            '\n' => try ew.writeAll("\\n"),
+            '\r' => try ew.writeAll("\\r"),
+            '\t' => try ew.writeAll("\\t"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => try ew.print("\\u00{x:0>2}", .{b}),
+            else => try ew.writeByte(b),
+        }
+        try ew.writeByte('"');
+
+        try std.testing.expectEqualSlices(u8, exp_aw.written(), std_aw.written());
+    }
+
+    var mixed_aw: std.Io.Writer.Allocating = .init(a);
+    defer mixed_aw.deinit();
+    try std.json.Stringify.encodeJsonString("a\"b\\c", .{}, &mixed_aw.writer);
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\"", mixed_aw.written());
+}

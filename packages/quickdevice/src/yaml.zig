@@ -889,26 +889,10 @@ fn appendFmt(out: *std.ArrayListUnmanaged(u8), allocator: Allocator, comptime fm
 }
 
 pub fn writeJsonString(out: *std.ArrayListUnmanaged(u8), allocator: Allocator, s: []const u8) !void {
-    try out.append(allocator, '"');
-    for (s) |ch| {
-        switch (ch) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            0x08 => try out.appendSlice(allocator, "\\b"),
-            0x0c => try out.appendSlice(allocator, "\\f"),
-            else => {
-                if (ch < 0x20) {
-                    try appendFmt(out, allocator, "\\u{x:0>4}", .{ch});
-                } else {
-                    try out.append(allocator, ch);
-                }
-            },
-        }
-    }
-    try out.append(allocator, '"');
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try std.json.Stringify.encodeJsonString(s, .{}, &aw.writer);
+    try out.appendSlice(allocator, aw.written());
 }
 
 fn writeJsonStrArray(

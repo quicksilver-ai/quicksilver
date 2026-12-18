@@ -2,6 +2,7 @@
 //! tensor format resolution, and deterministic JSON plan serialization (`quick-quant`).
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const formats = @import("quickformats");
 
 const Allocator = std.mem.Allocator;
@@ -38,35 +39,6 @@ pub const PlanEntry = struct {
     use_gptq: bool = false,
     use_awq: bool = false,
 };
-
-/// Non-recursive glob matcher supporting `*` (0+ bytes) and `?` (any 1 byte).
-/// Guaranteed O(N*M) worst-case time and O(1) stack/heap space (never stack-overflows).
-pub fn matchGlob(pattern: []const u8, text: []const u8) bool {
-    var pi: usize = 0;
-    var ti: usize = 0;
-    var star_pi: ?usize = null;
-    var star_ti: usize = 0;
-
-    while (ti < text.len) {
-        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
-            pi += 1;
-            ti += 1;
-        } else if (pi < pattern.len and pattern[pi] == '*') {
-            star_pi = pi;
-            pi += 1;
-            star_ti = ti;
-        } else if (star_pi) |sp| {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-
-    while (pi < pattern.len and pattern[pi] == '*') : (pi += 1) {}
-    return pi == pattern.len;
-}
 
 const hint4l_rp_rules = [_]TensorRule{
     .{ .pattern = "*norm*", .format = .bf16 },
@@ -340,7 +312,7 @@ pub fn resolveTensorFormat(
 
     var decision: TensorDecision = .{ .format = recipe.default_format };
     for (recipe.rules) |rule| {
-        if (matchGlob(rule.pattern, tensor_name)) {
+        if (fsopen.globMatch(rule.pattern, tensor_name)) {
             decision = .{
                 .format = rule.format,
                 .use_gptq = rule.use_gptq,
@@ -364,29 +336,6 @@ pub fn estimateTensorBytes(fmt: formats.QuantFormat, num_params: u64) u64 {
     const bb: u64 = @intCast(fmt.blockBytes());
     const blocks = (num_params +| (bs - 1)) / bs;
     return blocks *| bb;
-}
-
-fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
-    for (s) |ch| {
-        switch (ch) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            else => {
-                if (ch < 0x20) {
-                    try w.print("\\u{x:0>4}", .{ch});
-                } else {
-                    try w.writeByte(ch);
-                }
-            },
-        }
-    }
-    try w.writeByte('"');
 }
 
 /// Serializes a quantization plan to clean, deterministic JSON suitable for `qquant plan`.
@@ -414,7 +363,7 @@ pub fn serializePlanJson(
         (@as(f64, @floatFromInt(total_dst_bytes)) * 8.0) / @as(f64, @floatFromInt(total_params));
 
     try w.writeAll("{\n  \"recipe\": ");
-    try writeJsonString(w, recipe_name);
+    try std.json.Stringify.encodeJsonString(recipe_name, .{}, w);
     try w.print(",\n  \"num_tensors\": {d},\n", .{entries.len});
     try w.print("  \"total_params\": {d},\n", .{total_params});
     try w.print("  \"total_src_bytes\": {d},\n", .{total_src_bytes});
@@ -425,14 +374,14 @@ pub fn serializePlanJson(
     for (entries, 0..) |entry, idx| {
         if (idx > 0) try w.writeByte(',');
         try w.writeAll("\n    {\"name\": ");
-        try writeJsonString(w, entry.name);
+        try std.json.Stringify.encodeJsonString(entry.name, .{}, w);
         try w.print(", \"ndim\": {d}, \"num_params\": {d}, \"src_bytes\": {d}, \"dst_bytes\": {d}, \"format\": ", .{
             entry.ndim,
             entry.num_params,
             entry.src_bytes,
             entry.dst_bytes,
         });
-        try writeJsonString(w, entry.format.name());
+        try std.json.Stringify.encodeJsonString(entry.format.name(), .{}, w);
         try w.print(", \"bpw\": {d:.3}, \"use_gptq\": {s}, \"use_awq\": {s}}}", .{
             entry.format.bitsPerWeight(),
             if (entry.use_gptq) "true" else "false",

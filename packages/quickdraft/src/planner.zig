@@ -45,6 +45,9 @@ pub const min_width: u8 = 1;
 pub const min_samples: u32 = 3;
 pub const ring_len: usize = 5;
 pub const ewma_alpha: f32 = 0.25;
+pub const default_ema_alpha: f32 = 0.20;
+pub const default_fallback_base_ms: f32 = 9.0;
+pub const default_fallback_step_ms: f32 = 1.4;
 pub const default_hysteresis_margin: f32 = 0.05;
 pub const reprobe_interval: u32 = 64;
 pub const outlier_clamp_ratio: f32 = 2.5;
@@ -91,14 +94,14 @@ pub fn sigmoidF32(x_val: f32) f32 {
 // ── Per-Slot & Per-Depth Online EMA Acceptance Tracker ───────────────────────
 
 pub const AcceptanceTracker = struct {
-    alpha: f32 = 0.20,
+    alpha: f32 = default_ema_alpha,
     depth_ema: [MAX_TRACKED_DEPTH]f32 = @splat(0.65),
     depth_samples: [MAX_TRACKED_DEPTH]u32 = @splat(0),
     slot_ema_accepted: [MAX_TRACKED_SLOTS]f32 = @splat(0.0),
     slot_rounds: [MAX_TRACKED_SLOTS]u32 = @splat(0),
 
     pub fn init(alpha: f32) AcceptanceTracker {
-        const a = if (std.math.isFinite(alpha) and alpha > 0.0 and alpha <= 1.0) alpha else 0.20;
+        const a = if (std.math.isFinite(alpha) and alpha > 0.0 and alpha <= 1.0) alpha else default_ema_alpha;
         return .{ .alpha = a };
     }
 
@@ -663,8 +666,8 @@ pub const AdaptiveWidthResult = struct {
 };
 
 pub const AdaptiveWidthPlan = struct {
-    fallback_base_ms: f32 = 9.0,
-    fallback_step_ms: f32 = 1.4,
+    fallback_base_ms: f32 = default_fallback_base_ms,
+    fallback_step_ms: f32 = default_fallback_step_ms,
     hysteresis: f32 = default_hysteresis_margin,
     knee: ComputeKneeConfig = .{},
 
@@ -1361,9 +1364,9 @@ pub fn allocateSplashTreeBudget(
 // ── Unified `SpecPlanner` Facade (Zig + C ABI) ───────────────────────────────
 
 pub const SpecPlannerConfig = struct {
-    ema_alpha: f32 = 0.20,
-    fallback_base_ms: f32 = 9.0,
-    fallback_step_ms: f32 = 1.4,
+    ema_alpha: f32 = default_ema_alpha,
+    fallback_base_ms: f32 = default_fallback_base_ms,
+    fallback_step_ms: f32 = default_fallback_step_ms,
     hysteresis: f32 = default_hysteresis_margin,
     knee: ComputeKneeConfig = .{},
 };

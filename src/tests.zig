@@ -87,6 +87,33 @@ test "types: alignUpChecked rounds up, rejects invalid alignments and overflow" 
     try std.testing.expectEqual(@as(?usize, null), qs.types.alignUpChecked(1, 12));
 }
 
+test "types: ceilDiv and alignUp match boundary and non-wrapping semantics" {
+    const max32 = std.math.maxInt(u32);
+    const ceil_cases = [_]struct { a: u32, b: u32, expected: u32 }{
+        .{ .a = 0, .b = 1, .expected = 0 },
+        .{ .a = 0, .b = 0, .expected = 0 },
+        .{ .a = 1, .b = 1, .expected = 1 },
+        .{ .a = 7, .b = 8, .expected = 1 },
+        .{ .a = 8, .b = 8, .expected = 1 },
+        .{ .a = 9, .b = 8, .expected = 2 },
+        .{ .a = 0xFFFF_FFF8, .b = 8, .expected = 0x1FFF_FFFF },
+        .{ .a = 0xFFFF_FFF9, .b = 8, .expected = 0x2000_0000 },
+        .{ .a = max32, .b = 1, .expected = max32 },
+        .{ .a = max32, .b = 2, .expected = 0x8000_0000 },
+        .{ .a = max32, .b = max32, .expected = 1 },
+    };
+    for (ceil_cases) |c| {
+        try std.testing.expectEqual(c.expected, qs.types.ceilDiv(c.a, c.b));
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), qs.types.alignUp(0, 256));
+    try std.testing.expectEqual(@as(usize, 256), qs.types.alignUp(1, 256));
+    try std.testing.expectEqual(@as(usize, 256), qs.types.alignUp(256, 256));
+    try std.testing.expectEqual(@as(usize, 512), qs.types.alignUp(257, 256));
+    try std.testing.expectEqual(@as(usize, 42), qs.types.alignUp(42, 1));
+    try std.testing.expectEqual(qs.types.APPLE_PAGE_SIZE, qs.types.alignUp(qs.types.APPLE_PAGE_SIZE, qs.types.APPLE_PAGE_SIZE));
+}
+
 test "types: Arena.init and allocBytes refuse align-up overflow without panicking" {
     const Mock = struct {
         var alloc_calls: usize = 0;

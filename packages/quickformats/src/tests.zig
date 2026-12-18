@@ -2642,3 +2642,68 @@ test "quickformats.detect: FP8 E5M2 path, U8/F16 scale companions, and invalid s
         }
     }
 }
+
+test "quickformats.detect: zero-K and zero block/group dimensions fail closed via public detect" {
+    const a = std.testing.allocator;
+
+    // 1. FP8 2D block scale with bm=0 (weight_block_size [0, 32]) is refused cleanly without panic.
+    {
+        const st =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]},
+            \\  "proj.weight_scale_inv": {"dtype": "F32",     "shape": [2, 4],    "data_offsets": [8192, 8224]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st, 8224);
+        defer hdr.deinit();
+        var cfg = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [0, 32]}}",
+        );
+        defer cfg.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+    }
+
+    // 2. Zero inner dimension (k=0) with group scale fails closed without division error or panic.
+    {
+        const st =
+            \\{
+            \\  "proj.weight":           {"dtype": "F8_E4M3", "shape": [64, 0], "data_offsets": [0, 0]},
+            \\  "proj.weight_scale_inv": {"dtype": "F32",     "shape": [2, 1],  "data_offsets": [0, 8]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st, 8);
+        defer hdr.deinit();
+        var cfg = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"weight_block_size\": [32, 32]}}",
+        );
+        defer cfg.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+    }
+
+    // 3. AWQ/GPTQ group_size=0 is refused cleanly without division by zero.
+    {
+        const st =
+            \\{
+            \\  "proj.qweight": {"dtype": "I32", "shape": [64, 16], "data_offsets": [0, 4096]},
+            \\  "proj.scales":  {"dtype": "F16", "shape": [2, 128], "data_offsets": [4096, 4608]},
+            \\  "proj.qzeros":  {"dtype": "I32", "shape": [2, 16],  "data_offsets": [4608, 4736]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st, 4736);
+        defer hdr.deinit();
+        var cfg = try qf.config_json.Config.parse(
+            a,
+            "{\"quantization_config\": {\"quant_method\": \"awq\", \"bits\": 4, \"group_size\": 0}}",
+        );
+        defer cfg.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(!res.isOk());
+    }
+}

@@ -271,9 +271,7 @@ comptime {
     if (@sizeOf(QsMlxSplitKAccumParams) != 16) @compileError("QsMlxSplitKAccumParams ABI size mismatch");
 }
 
-inline fn ceilDiv(a: u32, b: u32) u32 {
-    return if (a == 0) 0 else (a - 1) / b + 1;
-}
+const ceilDiv = types.ceilDiv;
 
 /// Exact MLX `steel_gemm_splitk_axpby_nax` (`matmul.cpp:697-732`) tile selection.
 pub fn selectSplitkTile(dev_class: DeviceClass, M: u32, N: u32, K: u32) SplitkTileInfo {

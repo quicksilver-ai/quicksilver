@@ -23,9 +23,7 @@ pub const recipe_max_bytes: usize = 1 * 1024 * 1024;
 pub const profile_max_bytes: usize = 256 * 1024;
 pub const RECIPE_SCHEMA_VERSION: i64 = 1;
 
-pub const OVERRIDE_SECTION_KEYS = [_][]const u8{
-    "backends", "weights", "kernels", "models", "libs", "assets",
-};
+pub const OVERRIDE_SECTION_KEYS = manifest.DepKind.SECTION_KEYS;
 pub const OVERRIDE_DEP_KEYS = [_][]const u8{
     "source",  "repo",   "url",  "path",     "files",   "subdir", "version",
     "tag",     "rev",    "sha256", "build", "endpoints", "adapter", "patches",
@@ -985,31 +983,23 @@ pub const Recipe = struct {
 
         if (root_map.getOptionalMap("overrides", null) catch return error.InvalidRecipe) |ov_root| {
             ov_root.expectOnly(&OVERRIDE_SECTION_KEYS, null) catch return error.InvalidRecipe;
-            const sections = [_]struct { key: []const u8, kind: manifest.DepKind }{
-                .{ .key = "backends", .kind = .backend },
-                .{ .key = "weights", .kind = .weight },
-                .{ .key = "kernels", .kind = .kernel },
-                .{ .key = "models", .kind = .model },
-                .{ .key = "libs", .kind = .lib },
-                .{ .key = "assets", .kind = .asset },
-            };
-            for (sections) |sec| {
-                const sec_map = (ov_root.getOptionalMap(sec.key, null) catch return error.InvalidRecipe) orelse continue;
+            for (manifest.DepKind.ALL) |kind| {
+                const sec_map = (ov_root.getOptionalMap(kind.sectionPrefix(), null) catch return error.InvalidRecipe) orelse continue;
                 var eit = sec_map.entries.iterator();
                 while (eit.next()) |ekv| {
                     switch (ekv.value_ptr.*) {
                         .map => |*dmap| {
-                            var dov = try parseDepOverride(allocator, io_opt, source_path_opt, ekv.key_ptr.*, sec.kind, dmap);
+                            var dov = try parseDepOverride(allocator, io_opt, source_path_opt, ekv.key_ptr.*, kind, dmap);
                             errdefer dov.deinit(allocator);
                             try r.overrides.append(allocator, dov);
                         },
                         .scalar => {
                             const shorthand = ekv.value_ptr.asString(ekv.key_ptr.*, null) catch return error.InvalidRecipe;
-                            var ds = try manifest.parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, sec.kind);
+                            var ds = try manifest.parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, kind);
                             defer ds.deinit(allocator);
                             var dov: DepOverride = .{
                                 .name = try allocator.dupe(u8, ds.name),
-                                .kind = sec.kind,
+                                .kind = kind,
                                 .source = ds.source,
                             };
                             errdefer dov.deinit(allocator);

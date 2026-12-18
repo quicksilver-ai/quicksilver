@@ -330,10 +330,10 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
 }
 
 test "quickpack.fetcher: wildcard glob matching" {
-    try std.testing.expect(fetcher.globMatch("*.safetensors", "model-00001-of-00010.safetensors"));
-    try std.testing.expect(!fetcher.globMatch("*.safetensors", "README.md"));
-    try std.testing.expect(fetcher.globMatch("config.json", "config.json"));
-    try std.testing.expect(fetcher.globMatch("model-?????.safetensors", "model-00001.safetensors"));
+    try std.testing.expect(fsopen.globMatch("*.safetensors", "model-00001-of-00010.safetensors"));
+    try std.testing.expect(!fsopen.globMatch("*.safetensors", "README.md"));
+    try std.testing.expect(fsopen.globMatch("config.json", "config.json"));
+    try std.testing.expect(fsopen.globMatch("model-?????.safetensors", "model-00001.safetensors"));
 }
 
 test "quickpack.manifest: path traversal, git argument-injection, endpoint, and C identifier validators" {
@@ -4242,6 +4242,25 @@ test "quickpack.approval: R26 runtimeDigest binds commit SHA, repo, and version"
     try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_b));
     try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_repo));
     try std.testing.expect(!std.mem.eql(u8, &tok_a, &tok_ver));
+
+    // Exact framing oracle: u64 LE length prefix + raw bytes for each field.
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_][]const u8{
+        "qpk-runtime-v1",
+        approval.buildPath(),
+        "https://github.com/fixture/quicksilver.git",
+        "main",
+        commit_hex_lo,
+    }) |part| {
+        var len_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_le, part.len, .little);
+        h.update(&len_le);
+        h.update(part);
+    }
+    var raw: [32]u8 = undefined;
+    h.final(&raw);
+    const oracle_hex = std.fmt.bytesToHex(raw, .lower);
+    try std.testing.expectEqualStrings(&oracle_hex, &tok_lo);
 }
 
 test "quickpack.fetcher: verifyGeneration enforces full commit SHA via validateLockedPin" {

@@ -160,14 +160,6 @@ pub fn validateTargetContained(allocator: Allocator, pkg_dir: []const u8, rel_pa
     try validateTargetContainedInDir(allocator, pkg_root.fd, rel_path);
 }
 
-fn sha256BytesHex(data: []const u8) [64]u8 {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update(data);
-    var digest: [32]u8 = undefined;
-    h.final(&digest);
-    return std.fmt.bytesToHex(digest, .lower);
-}
-
 fn scanPatchFileParanoid(allocator: Allocator, patch_path: []const u8, dep_name: []const u8) PatchError!void {
     var rep = scanner.scanPath(allocator, patch_path) catch |err| switch (err) {
         error.OutOfMemory => return PatchError.OutOfMemory,
@@ -1209,7 +1201,7 @@ pub fn applyPatchRef(
     // Paranoid scan on the patch/overlay file BEFORE applying!
     try scanPatchFileParanoid(allocator, patch_ref.path, dep_name);
 
-    const patch_sha = sha256BytesHex(patch_bytes);
+    const patch_sha = fsopen.sha256BytesHex(patch_bytes);
 
     if (patch_ref.replace) |dest_rel| {
         if (!isSafePatchTargetRel(dest_rel)) return PatchError.PatchTargetEscape;

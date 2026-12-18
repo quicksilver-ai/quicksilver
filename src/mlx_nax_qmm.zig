@@ -149,13 +149,7 @@ comptime {
     if (@sizeOf(QsMlxCopyParams) != 8) @compileError("QsMlxCopyParams ABI size mismatch");
 }
 
-inline fn ceilDiv(a: u32, b: u32) u32 {
-    return if (a == 0) 0 else (a - 1) / b + 1;
-}
-
-inline fn alignUpUsize(v: usize, align_bytes: usize) usize {
-    return (v + align_bytes - 1) & ~(align_bytes - 1);
-}
+const ceilDiv = types.ceilDiv;
 
 /// Classify Apple Silicon SKU matching MLX `d.get_architecture().back()` (`'d'`, `'s'`, `'c'`, `'g'`).
 pub fn detectDeviceClass(dev: Device) DeviceClass {
@@ -406,22 +400,22 @@ pub fn scratchBytesNeededFor(
         bits,
     );
     const copy_x_bytes: usize = if (d.copy_x)
-        alignUpUsize(@as(usize, M) *| @as(usize, K) *| 2, 256)
+        types.alignUp(@as(usize, M) *| @as(usize, K) *| 2, 256)
     else
         0;
     return switch (d.plan) {
         .qmm_int_nax => blk: {
             const rows: usize = @as(usize, ceilDiv(M, 64)) *| 64;
-            const xq_bytes = alignUpUsize(rows *| @as(usize, K), 256);
-            const xs_bytes = alignUpUsize(rows *| (@as(usize, 2) *| (@as(usize, K) / 64)) *| @sizeOf(f32), 256);
+            const xq_bytes = types.alignUp(rows *| @as(usize, K), 256);
+            const xs_bytes = types.alignUp(rows *| (@as(usize, 2) *| (@as(usize, K) / 64)) *| @sizeOf(f32), 256);
             const inter_bytes: usize = if (d.split_k > 1)
-                alignUpUsize(@as(usize, d.split_k) *| @as(usize, M) *| @as(usize, N) *| @sizeOf(f32), 256)
+                types.alignUp(@as(usize, d.split_k) *| @as(usize, M) *| @as(usize, N) *| @sizeOf(f32), 256)
             else
                 0;
             break :blk xq_bytes +| xs_bytes +| inter_bytes;
         },
         .qmm_splitk_nax => blk: {
-            const inter_bytes = alignUpUsize(@as(usize, d.split_k) *| @as(usize, M) *| @as(usize, N) *| @sizeOf(f32), 256);
+            const inter_bytes = types.alignUp(@as(usize, d.split_k) *| @as(usize, M) *| @as(usize, N) *| @sizeOf(f32), 256);
             break :blk copy_x_bytes +| inter_bytes;
         },
         .qmm_nax_staged => copy_x_bytes,
@@ -890,10 +884,10 @@ fn dispatchQ4IntNax(
 ) Error!void {
     const rows: usize = std.math.mul(usize, @as(usize, ceilDiv(M, 64)), 64) catch return Error.InvalidShape;
     const xq_raw = std.math.mul(usize, rows, @as(usize, K)) catch return Error.InvalidShape;
-    const xq_bytes = alignUpUsize(xq_raw, 256);
+    const xq_bytes = types.alignUp(xq_raw, 256);
     const xs_elems = std.math.mul(usize, rows, @as(usize, 2) * (@as(usize, K) / 64)) catch return Error.InvalidShape;
     const xs_raw = std.math.mul(usize, xs_elems, @sizeOf(f32)) catch return Error.InvalidShape;
-    const xs_bytes = alignUpUsize(xs_raw, 256);
+    const xs_bytes = types.alignUp(xs_raw, 256);
     const inter_raw: usize = if (split_k > 1) blk: {
         const mn = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
         const elems = std.math.mul(usize, @as(usize, split_k), mn) catch return Error.InvalidShape;
@@ -1082,7 +1076,7 @@ fn dispatchMlxQmmCommon(
         const x_copy_view = try sliceScratchView(scratch, 0, x_bytes);
         try dispatchCopyXAligned(dev, cache, enc, x, x_copy_view, M, K);
         eff_x = x_copy_view;
-        inter_off = alignUpUsize(x_bytes, 256);
+        inter_off = types.alignUp(x_bytes, 256);
     }
 
     switch (details.plan) {
@@ -1210,5 +1204,5 @@ test "selectDispatchPlan matches MLX quantized.cpp on 80-core M5 Ultra" {
     // Unaligned x_byte_offset % 8 != 0 on split-K path adds aligned x copy bytes
     const aligned_sk = scratchBytesNeededFor(.ultra, true, true, 80, 26, 2048, 10240, 4, 0, 0, 0);
     const unaligned_sk = scratchBytesNeededFor(.ultra, true, true, 80, 26, 2048, 10240, 4, 2, 0, 0);
-    try std.testing.expectEqual(aligned_sk + alignUpUsize(26 * 10240 * 2, 256), unaligned_sk);
+    try std.testing.expectEqual(aligned_sk + types.alignUp(26 * 10240 * 2, 256), unaligned_sk);
 }

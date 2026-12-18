@@ -298,9 +298,7 @@ fn getNaxOpPsoPrecise(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-inline fn ceilDiv(a: u32, b: u32) u32 {
-    return if (a == 0) 0 else (a - 1) / b + 1;
-}
+const ceilDiv = types.ceilDiv;
 
 /// Embedding gather (`table [V, H]`, `ids [M] i32` -> `out [M, tile_copies * H]`).
 pub fn embedTakeTile(

@@ -240,10 +240,29 @@ test "fsopen: exact max_bytes succeeds, max_bytes+1 gives TooLarge, O_NONBLOCK c
     const nonblock_bit: c_int = @intCast(nonblock_u32);
     try testing.expectEqual(@as(c_int, 0), fl & nonblock_bit);
 
-    // sha256Stream matches sha256Bytes.
+    // sha256Stream matches sha256Bytes, and sha256Fd matches NIST SHA-256("abc").
     const h_stream = try fsopen.sha256StreamHex(&f);
     const h_bytes = fsopen.sha256BytesHex(exact);
     try testing.expectEqualStrings(&h_bytes, &h_stream);
+    try tmp.dir.writeFile(io, .{ .sub_path = "abc.bin", .data = "abc" });
+    var f_abc = try fsopen.openFile(a, dir.fd, "abc.bin", .{ .source = .project, .max_bytes = 16 });
+    defer f_abc.close();
+    const abc_hex = std.fmt.bytesToHex(try fsopen.sha256Fd(f_abc.fd), .lower);
+    try testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &abc_hex);
+
+    // globMatch semantics (exact byte *, ?, no escapes, O(N*M) pathological input).
+    try testing.expect(fsopen.globMatch("*.safetensors", "model-00001-of-00010.safetensors"));
+    try testing.expect(!fsopen.globMatch("*.safetensors", "README.md"));
+    try testing.expect(fsopen.globMatch("config.json", "config.json"));
+    try testing.expect(fsopen.globMatch("model-?????.safetensors", "model-00001.safetensors"));
+    try testing.expect(fsopen.globMatch("*", ""));
+    try testing.expect(!fsopen.globMatch("?", ""));
+    try testing.expect(fsopen.globMatch("a*b", "a/x/b"));
+    try testing.expect(fsopen.globMatch("**", "x"));
+    try testing.expect(!fsopen.globMatch("a\\*", "a*"));
+    try testing.expect(fsopen.globMatch("", ""));
+    var aaa: [512]u8 = @splat('a');
+    try testing.expect(!fsopen.globMatch("*a*a*a*b", &aaa));
 
     // readPrefix explicitly caps without error.
     var f2 = try fsopen.openFile(a, dir.fd, "exact.bin", .{ .source = .project, .max_bytes = std.math.maxInt(usize) });
