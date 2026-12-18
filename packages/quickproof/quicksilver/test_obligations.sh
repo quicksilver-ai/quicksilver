@@ -987,6 +987,22 @@ run_cmd do
   let pgWrongWf := rmsProofGateOk.map fun r => { r with workflowIdentity := "fork/evil/.github/workflows/ci.yml@refs/heads/evil" }
   expectUnverified "8i_pg_wrong_workflow" "proof-gate workflow_identity"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgWrongWf))
+
+  -- 8j. The ledger does not judge axioms: the proof gate owns that, and `verdict == ok` decides.
+  --     An ok record listing Lean.ofReduceBool and the theorem's own native_decide axiom gives
+  --     `.proved`. The row's `axioms` come from the audit's own walk of the theorem, never from
+  --     the record.
+  let pgNative := rmsProofGateOk.map fun r =>
+    { r with axioms := #[`Lean.ofReduceBool, `IrEquivTest.equiv_rms_looped._native.native_decide.ax_1_1,
+                         `Classical.choice] }
+  let own ← Elab.Command.liftTermElabM (collectAxioms `IrEquivTest.equiv_rms_looped)
+  let repNative ← Elab.Command.liftTermElabM
+    (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgNative)
+  match repNative.obligations[0]? with
+  | some r =>
+    unless r.status == .proved && r.axioms == own && !r.axioms.contains `Lean.ofReduceBool do
+      throwError "8j_pg_ok_decides: expected proved with the theorem's own axioms {own}, got {repr r}"
+  | none => throwError "8j_pg_ok_decides: missing result"
 EOF
 
 run_ir_fail reject_ir_spoofed_op_family "op_family mismatch" <<'EOF'
@@ -1167,15 +1183,6 @@ open Lean QuicksilverProofs.Obligation IrEquivTest
 run_cmd do
   let dupPg := rmsProofGateOk.push rmsProofGateOk[0]!
   let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none dupPg)
-EOF
-
-run_ir_fail reject_pg_forbidden_axiom_on_ok "lists forbidden axiom 'sorryAx'" <<'EOF'
-import Lean
-import IrEquivFixture
-open Lean QuicksilverProofs.Obligation IrEquivTest
-run_cmd do
-  let badPg := rmsProofGateOk.map fun r => { r with axioms := #[`sorryAx] }
-  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
 EOF
 
 run_ir_fail reject_pg_bad_commit_sha "has invalid commit_sha" <<'EOF'

@@ -696,10 +696,8 @@ private def validateProofGateRecords (records : Array ProofGateRecord) : Except 
       throw s!"proof-gate record for '{r.name}' has empty run_id"
     if r.workflowIdentity.isEmpty then
       throw s!"proof-gate record for '{r.name}' has empty workflow_identity"
-    if r.verdict == .ok then
-      for ax in r.axioms do
-        unless allowedCoreAssumptions.contains ax do
-          throw s!"proof-gate ok record for '{r.name}' lists forbidden axiom '{ax}'"
+    -- No axiom judgment here: the proof gate (packages/quickproof/gate/ProofGate.lean) is its only
+    -- owner, and its `verdict` decides. The record's `axioms` are the gate's evidence only.
 
 /-- Require a matching `verdict == .ok` record in `proof-gate.json` for `ir_equiv` obligations.
     Deletes the direct Lean-env -> `.proved` path for `ir_equiv`: any missing, refused, or
@@ -1069,23 +1067,20 @@ def auditLedger
         | none =>
           -- 4f. For `irEquiv`, `proof-gate.json` is the SOLE source of `.proved`: require a
           --     matching `verdict == .ok` ProofGateRecord for this commit, run, and workflow.
-          let verifiedAxioms ←
-            if isIr then
-              match checkProofGateForIrEquiv e.thmName req proofGateRecords caveatContext? with
-              | .error reason =>
-                results := results.push {
-                  id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
-                  qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
-                  axioms := usedAssumptions
-                  leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
-                  irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
-                  caveats := req.caveats, caveatNotes := mergedNotes
-                  status := .unverified reason
-                }
-                continue
-              | .ok pgRec => pure pgRec.axioms
-            else
-              pure usedAssumptions
+          --     The row's `axioms` always come from this audit's own walk of the theorem, never from
+          --     the record, so no field of the row is taken from caller input.
+          if isIr then
+            if let .error reason := checkProofGateForIrEquiv e.thmName req proofGateRecords caveatContext? then
+              results := results.push {
+                id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+                qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+                axioms := usedAssumptions
+                leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+                irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+                caveats := req.caveats, caveatNotes := mergedNotes
+                status := .unverified reason
+              }
+              continue
 
           -- 4g. Caveat test coverage & provenance gate: every covering test for every caveat MUST
           --     pass in the same CI run OR via a verified same-commit device fragment attestation.
@@ -1094,7 +1089,7 @@ def auditLedger
             results := results.push {
               id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
               qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
-              axioms := verifiedAxioms
+              axioms := usedAssumptions
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
               caveats := req.caveats, caveatNotes := mergedNotes
@@ -1104,7 +1099,7 @@ def auditLedger
             results := results.push {
               id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
               qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
-              axioms := verifiedAxioms
+              axioms := usedAssumptions
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
               caveats := req.caveats, caveatNotes := mergedNotes
