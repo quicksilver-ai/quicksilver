@@ -4,6 +4,8 @@
 # Exports QS_TEST_SCRIPT (canonical real path) and a fresh 128-bit QS_TEST_NONCE,
 # runs the script under bash, and passes ONLY when the script exits 0 AND its
 # exact final stdout line is `QS-TEST-DONE <nonce>` terminated by LF.
+# Marker format (`QS-TEST-DONE <32-hex-nonce>\n`) and nonce regex must stay in
+# step with scripts/ci/test-lib.sh.
 set -euo pipefail
 
 if [ "$#" -lt 1 ] || [ -z "$1" ]; then
@@ -44,10 +46,12 @@ stdout_file="$tmp_dir/stdout"
 expected_file="$tmp_dir/expected"
 tail_file="$tmp_dir/tail"
 
-rc=0
-QS_TEST_SCRIPT="$script_real" QS_TEST_NONCE="$nonce" bash -- "$script_real" "$@" >"$stdout_file" || rc=$?
-
-cat "$stdout_file"
+set +e
+QS_TEST_SCRIPT="$script_real" QS_TEST_NONCE="$nonce" /bin/bash -- "$script_real" "$@" | tee "$stdout_file"
+pipe_rc=("${PIPESTATUS[@]}")
+set -e
+rc="${pipe_rc[0]}"
+tee_rc="${pipe_rc[1]:-0}"
 
 size="$(wc -c < "$stdout_file" | tr -d '[:space:]')"
 marker_ok=0
@@ -72,6 +76,11 @@ if [ "$rc" -ne 0 ]; then
     echo "run-test: FAIL $script_arg (exit $rc, last stdout line: ${last_line:-<empty>})" >&2
   fi
   exit "$rc"
+fi
+
+if [ "$tee_rc" -ne 0 ]; then
+  echo "run-test: FAIL $script_arg (stdout capture failed with exit $tee_rc)" >&2
+  exit 1
 fi
 
 if [ "$marker_ok" -ne 1 ]; then

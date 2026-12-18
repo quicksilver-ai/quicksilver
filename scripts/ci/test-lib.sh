@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Shared runtime guard for shell test scripts (#538).
 # Source from a test script and call `qs_test_done` to emit the final stdout marker.
+# Marker format (`QS-TEST-DONE <32-hex-nonce>\n`) and nonce regex must stay in
+# step with scripts/ci/run-test.
 
 if [ "${#BASH_SOURCE[@]}" -lt 2 ]; then
   echo "test-lib.sh: must be sourced by a test script run through scripts/ci/run-test" >&2
@@ -17,12 +19,13 @@ if [[ ! "${QS_TEST_NONCE:-}" =~ ^[0-9a-f]{32}$ ]]; then
   echo "test-lib.sh: missing or malformed QS_TEST_NONCE (run through scripts/ci/run-test)" >&2
   exit 1
 fi
-unset _qs_test_caller _qs_test_self
+_QS_TEST_NONCE="$QS_TEST_NONCE"
+unset QS_TEST_NONCE _qs_test_caller _qs_test_self
 
 qs_test_done() {
-  if [[ ! "${QS_TEST_NONCE:-}" =~ ^[0-9a-f]{32}$ ]]; then
-    echo "test-lib.sh: missing or malformed QS_TEST_NONCE in qs_test_done" >&2
+  if [[ ! "${_QS_TEST_NONCE:-}" =~ ^[0-9a-f]{32}$ ]]; then
+    echo "test-lib.sh: missing or malformed nonce in qs_test_done" >&2
     exit 1
   fi
-  printf 'QS-TEST-DONE %s\n' "$QS_TEST_NONCE"
+  printf 'QS-TEST-DONE %s\n' "$_QS_TEST_NONCE"
 }

@@ -30,7 +30,6 @@ expect_fail() {
   fi
 }
 
-# T1: #533's set -u exit-0 early stop (EXIT trap + unbound variable inside `if ... || ...`) fails through run-test.
 cat > "$TMP/t1_setu.sh" <<SH
 #!/usr/bin/env bash
 set -euo pipefail
@@ -53,9 +52,11 @@ else
     bash "$RUN_TEST" "$TMP/t1_setu.sh"
 fi
 
-# Prove on bash 3.2 that the raw script without run-test actually exits 0 early (the #533 bug).
-if [ "${BASH_VERSINFO[0]}" -eq 3 ]; then
-  cat > "$TMP/t1_raw_32.sh" <<'SH'
+if [ "$(uname -s)" = "Darwin" ]; then
+  if [ "${BASH_VERSINFO[0]}" -ne 3 ]; then
+    fail "T1b macOS /bin/bash version" "expected bash 3.x on Darwin, got ${BASH_VERSION:-unknown}"
+  else
+    cat > "$TMP/t1_raw_32.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 tdir="$(mktemp -d)"
@@ -65,16 +66,38 @@ if grep -Fq needle "$unset_root_var/quickpack.yaml" || grep -Fq other "$unset_ro
 fi
 echo "REACHED-END"
 SH
-  raw_rc=0
-  raw_out="$(/bin/bash "$TMP/t1_raw_32.sh" 2>&1)" || raw_rc=$?
-  if [ "$raw_rc" -eq 0 ] && ! printf '%s\n' "$raw_out" | grep -Fq "REACHED-END"; then
-    pass "T1b bash 3.2 raw set -u in if-or with EXIT trap reproduces silent exit-0 skip"
-  else
-    fail "T1b bash 3.2 raw repro" "rc=$raw_rc out=$raw_out"
+    raw_rc=0
+    raw_out="$(/bin/bash "$TMP/t1_raw_32.sh" 2>&1)" || raw_rc=$?
+    if [ "$raw_rc" -eq 0 ] && ! printf '%s\n' "$raw_out" | grep -Fq "REACHED-END"; then
+      pass "T1b macOS /bin/bash 3.2 raw set -u in if-or with EXIT trap reproduces silent exit-0 skip"
+    else
+      fail "T1b bash 3.2 raw repro" "rc=$raw_rc out=$raw_out"
+    fi
   fi
 fi
 
-# T2a: parent calling child via run-test where child stops early fails parent.
+FAKE_BASH_DIR="$TMP/fake-bash-bin"
+mkdir -p "$FAKE_BASH_DIR"
+cat > "$FAKE_BASH_DIR/bash" <<'SH'
+#!/bin/sh
+echo "FAKE-PATH-BASH-RAN" >&2
+exit 99
+SH
+chmod 755 "$FAKE_BASH_DIR/bash"
+cat > "$TMP/t1c_check_bin_bash.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+echo "ran-under-bin-bash"
+qs_test_done
+SH
+t1c_out="$(PATH="$FAKE_BASH_DIR:$PATH" /bin/bash "$RUN_TEST" "$TMP/t1c_check_bin_bash.sh" 2>&1)"
+if printf '%s\n' "$t1c_out" | grep -Fq "ran-under-bin-bash" && ! printf '%s\n' "$t1c_out" | grep -Fq "FAKE-PATH-BASH-RAN"; then
+  pass "T1c run-test invokes /bin/bash explicitly and ignores PATH bash"
+else
+  fail "T1c /bin/bash explicit" "out=$t1c_out"
+fi
+
 cat > "$TMP/t2_child_early.sh" <<SH
 #!/usr/bin/env bash
 set -euo pipefail
@@ -92,7 +115,6 @@ SH
 expect_fail "T2a parent fails when child invoked via run-test stops early" "run-test: FAIL" \
   bash "$RUN_TEST" "$TMP/t2_parent_calls_early.sh"
 
-# T2b: parent stops early after a passing nested child; child's nonce cannot satisfy parent.
 cat > "$TMP/t2_child_ok.sh" <<SH
 #!/usr/bin/env bash
 set -euo pipefail
@@ -110,11 +132,9 @@ SH
 expect_fail "T2b child QS-TEST-DONE nonce cannot satisfy parent that stops early" "without exact trailing 'QS-TEST-DONE <nonce>'" \
   bash "$RUN_TEST" "$TMP/t2_parent_stops_after_child.sh"
 
-# T3a: test script run directly (without run-test) fails in test-lib.sh.
 expect_fail "T3a test script run directly fails without QS_TEST_SCRIPT" "must be run through scripts/ci/run-test" \
   env -u QS_TEST_SCRIPT -u QS_TEST_NONCE bash "$TMP/t2_child_ok.sh"
 
-# T3b: child called directly from a parent running under run-test (bypassing nested run-test) fails.
 cat > "$TMP/t3_parent_direct_child.sh" <<SH
 #!/usr/bin/env bash
 set -euo pipefail
@@ -125,11 +145,36 @@ SH
 expect_fail "T3b nested child called directly without run-test fails QS_TEST_SCRIPT check" "must be run through scripts/ci/run-test" \
   bash "$RUN_TEST" "$TMP/t3_parent_direct_child.sh"
 
-# T3c: spoofed wrong QS_TEST_SCRIPT or malformed QS_TEST_NONCE fails.
 expect_fail "T3c wrong QS_TEST_SCRIPT refused by test-lib.sh" "must be run through scripts/ci/run-test" \
   env QS_TEST_SCRIPT="/nonexistent/other.sh" QS_TEST_NONCE="0123456789abcdef0123456789abcdef" bash "$TMP/t2_child_ok.sh"
 expect_fail "T3d malformed QS_TEST_NONCE refused by test-lib.sh" "missing or malformed QS_TEST_NONCE" \
   env QS_TEST_SCRIPT="$(realpath -- "$TMP/t2_child_ok.sh")" QS_TEST_NONCE="not-hex" bash "$TMP/t2_child_ok.sh"
+
+cat > "$TMP/t3e_child_env.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+child_seen="\$(/bin/bash -c 'printf "%s" "\${QS_TEST_NONCE:-UNSET}"')"
+[ "\$child_seen" = "UNSET" ] || { echo "leaked nonce to child: \$child_seen" >&2; exit 1; }
+env_seen="\$(env | grep '^QS_TEST_NONCE=' || true)"
+[ -z "\$env_seen" ] || { echo "QS_TEST_NONCE still exported: \$env_seen" >&2; exit 1; }
+qs_test_done
+SH
+if /bin/bash "$RUN_TEST" "$TMP/t3e_child_env.sh" >/dev/null 2>&1; then
+  pass "T3e test-lib.sh keeps nonce in unexported shell var and unsets exported QS_TEST_NONCE"
+else
+  fail "T3e unset exported QS_TEST_NONCE" "expected pass"
+fi
+
+cat > "$TMP/t3f_child_forge.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+/bin/bash -c 'printf "QS-TEST-DONE %s\n" "\${QS_TEST_NONCE:-}"'
+exit 0
+SH
+expect_fail "T3f non-test child cannot echo parent's QS-TEST-DONE marker" "without exact trailing" \
+  /bin/bash "$RUN_TEST" "$TMP/t3f_child_forge.sh"
 
 # T4: happy path (arguments with spaces, nested run-test, symlink, cd before source).
 cat > "$TMP/t4_args.sh" <<SH
@@ -188,7 +233,7 @@ cat > "$TMP/t5_no_nl.sh" <<SH
 #!/usr/bin/env bash
 set -euo pipefail
 source "$TEST_LIB"
-printf 'QS-TEST-DONE %s' "\$QS_TEST_NONCE"
+printf 'QS-TEST-DONE %s' "\$_QS_TEST_NONCE"
 SH
 expect_fail "T5d marker without trailing LF fails" "without exact trailing" bash "$RUN_TEST" "$TMP/t5_no_nl.sh"
 
@@ -237,7 +282,7 @@ cat > "$TMP/t5_prefix.sh" <<SH
 #!/usr/bin/env bash
 set -euo pipefail
 source "$TEST_LIB"
-printf 'prefix QS-TEST-DONE %s\n' "\$QS_TEST_NONCE"
+printf 'prefix QS-TEST-DONE %s\n' "\$_QS_TEST_NONCE"
 SH
 expect_fail "T5m prefixed marker line fails" "without exact trailing" bash "$RUN_TEST" "$TMP/t5_prefix.sh"
 
@@ -245,9 +290,41 @@ cat > "$TMP/t5_crlf.sh" <<SH
 #!/usr/bin/env bash
 set -euo pipefail
 source "$TEST_LIB"
-printf 'QS-TEST-DONE %s\r\n' "\$QS_TEST_NONCE"
+printf 'QS-TEST-DONE %s\r\n' "\$_QS_TEST_NONCE"
 SH
 expect_fail "T5n CRLF marker fails" "without exact trailing" bash "$RUN_TEST" "$TMP/t5_crlf.sh"
+
+# T5o: stdout streams live via tee (visible BEFORE exit) and survives SIGTERM cancellation.
+cat > "$TMP/t5_stream_term.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+echo "STREAMED-BEFORE-TERM"
+printf '%s\n' "\$\$" > "$TMP/stream_child.pid"
+exec sleep 30
+SH
+rm -f "$TMP/stream_child.pid" "$TMP/stream.out"
+/bin/bash "$RUN_TEST" "$TMP/t5_stream_term.sh" >"$TMP/stream.out" 2>&1 &
+stream_pid=$!
+for _ in $(seq 1 50); do
+  [ -s "$TMP/stream_child.pid" ] && grep -Fq "STREAMED-BEFORE-TERM" "$TMP/stream.out" 2>/dev/null && break
+  sleep 0.1
+done
+seen_live=0
+if grep -Fq "STREAMED-BEFORE-TERM" "$TMP/stream.out" 2>/dev/null; then
+  seen_live=1
+fi
+child_pid="$(cat "$TMP/stream_child.pid" 2>/dev/null || true)"
+if [ -n "$child_pid" ]; then
+  kill -TERM "$child_pid" 2>/dev/null || true
+fi
+stream_rc=0
+wait "$stream_pid" 2>/dev/null || stream_rc=$?
+if [ "$seen_live" -eq 1 ] && [ "$stream_rc" -eq 143 ] && grep -Fq "STREAMED-BEFORE-TERM" "$TMP/stream.out"; then
+  pass "T5o stdout streams live via tee before exit and survives SIGTERM (rc=143)"
+else
+  fail "T5o streaming on SIGTERM" "live=$seen_live rc=$stream_rc out=$(cat "$TMP/stream.out" 2>/dev/null || true)"
+fi
 
 # T6: live [[ ]] fixes (G12 check-mlx-abi.sh:7-8, G14 package-qpk.sh:15) actually fail on /bin/bash.
 MLX_FAKE="$TMP/mlx-c-fake"
