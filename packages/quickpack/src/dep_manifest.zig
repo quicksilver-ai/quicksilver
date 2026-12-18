@@ -39,7 +39,7 @@ pub fn loadDepEntrypoint(
     allocator: Allocator,
     io: std.Io,
     dep_opt: ?*const manifest.DepSpec,
-    dir: *const store.Dir,
+    dir: ?*const store.Dir,
     endpoint: []const u8,
 ) !?manifest.EntrypointSpec {
     if (dep_opt) |dep| {
@@ -47,7 +47,7 @@ pub fn loadDepEntrypoint(
             return try override_ep.clone(allocator);
         }
     }
-    var pkg_m_opt = try loadDepManifest(allocator, io, dir);
+    var pkg_m_opt = if (dir) |d_h| try loadDepManifest(allocator, io, d_h) else null;
     defer if (pkg_m_opt) |*pm| pm.deinit();
     if (pkg_m_opt) |*pm| {
         if (manifest.resolveSpecificEntrypointFromMap(&pm.entrypoints, endpoint)) |pkg_ep| {

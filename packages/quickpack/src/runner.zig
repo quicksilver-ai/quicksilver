@@ -174,17 +174,21 @@ pub fn runScriptWithOverrides(
         defer allocator.free(abs);
         try env.put(key, abs);
 
-        var ep_opt: ?manifest.EntrypointSpec = null;
+        var pkg_opt: ?store.Dir = null;
+        defer if (pkg_opt) |*pkg| pkg.close();
         if (dep_store_opt) |*s| {
-            if (s.openPackage(d.kind, d.name)) |pkg_val| {
-                var pkg = pkg_val;
-                defer pkg.close();
-                ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, &pkg, active_endpoint) catch null;
-            } else |err| switch (err) {
-                error.NotInstalled => {},
+            pkg_opt = s.openPackage(d.kind, d.name) catch |err| switch (err) {
+                error.NotInstalled => null,
                 else => return err,
-            }
+            };
         }
+        const ep_opt = dep_manifest.loadDepEntrypoint(
+            allocator,
+            io,
+            d,
+            if (pkg_opt) |*pkg| pkg else null,
+            active_endpoint,
+        ) catch null;
         if (ep_opt) |ep_val| {
             var ep = ep_val;
             defer ep.deinit(allocator);
