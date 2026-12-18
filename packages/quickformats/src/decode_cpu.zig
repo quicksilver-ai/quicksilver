@@ -1,11 +1,14 @@
-//! One borrowed weight matrix. Callers supply one row of scratch space.
+//! One borrowed weight matrix CPU reference decoder. Callers supply one row of scratch space.
+
 const std = @import("std");
-const fmt = @import("formats.zig");
-const gguf = @import("quickformats").gguf;
-const qs = @import("quicksilver");
+const registry = @import("registry.zig");
+const gguf = @import("containers/gguf.zig");
+const safetensors_meta = @import("containers/safetensors_meta.zig");
+const float_fp8 = @import("codecs/float_fp8.zig");
+const row_codec = @import("codecs/row_codec.zig");
 
 pub const WeightPlan = struct {
-    pub const Layout = union(enum) { f32_le, blocks: fmt.QuantFormat };
+    pub const Layout = union(enum) { f32_le, blocks: registry.QuantFormat };
     layout: Layout,
     bytes: []const u8,
     width: usize,
@@ -16,7 +19,7 @@ pub const WeightPlan = struct {
         if (width == 0 or bytes.len == 0) return error.InvalidShape;
         const stride = switch (layout) {
             .f32_le => std.math.mul(usize, width, 4) catch return error.InvalidShape,
-            .blocks => |f| try fmt.serializedBytes(f, width),
+            .blocks => |f| try row_codec.serializedBytes(f, width),
         };
         if (bytes.len % stride != 0) return error.InvalidShape;
         return .{ .layout = layout, .width = width, .bytes = bytes, .rows = bytes.len / stride, .row_bytes = stride };
@@ -25,21 +28,34 @@ pub const WeightPlan = struct {
     pub fn fromGguf(file: *const gguf.GgufFile, name: []const u8) !WeightPlan {
         const m = file.getTensor(name) orelse return error.MissingTensor;
         if (m.n_dims == 0) return error.InvalidShape;
-        const layout: Layout = if (m.ggml_type == .f32) .f32_le else .{ .blocks = m.ggml_type.toQuantFormat() orelse return error.UnsupportedFormat };
+        const layout: Layout = if (m.ggml_type == .f32)
+            .f32_le
+        else
+            .{ .blocks = m.ggml_type.toQuantFormat() orelse return error.UnsupportedFormat };
         return init(layout, std.math.cast(usize, m.dims[0]) orelse return error.InvalidShape, file.tensorBytes(name) orelse return error.InvalidShape);
     }
 
-    pub fn fromSafetensors(file: *const qs.SafetensorsFile, name: []const u8) !WeightPlan {
-        const m = file.getMeta(name) orelse return error.MissingTensor;
-        if (m.ndim == 0) return error.InvalidShape;
-        const dt = m.dtype orelse return error.UnsupportedDType;
-        const layout: Layout = switch (dt) {
+    /// Construct a `WeightPlan` from a typed `DTypeTag`.
+    /// Rejects FP8/F64 with `error.UnsupportedDType` and packed integer/bool tags with `error.AmbiguousFormat`.
+    pub fn fromDTypeTag(tag: safetensors_meta.DTypeTag, width: usize, bytes: []const u8) !WeightPlan {
+        const layout: Layout = switch (tag) {
             .float32 => .f32_le,
             .float16 => .{ .blocks = .fp16 },
             .bfloat16 => .{ .blocks = .bf16 },
-            else => return error.AmbiguousFormat,
+            .f8_e4m3, .f8_e5m2, .float64 => return error.UnsupportedDType,
+            .bool_, .uint8, .int8, .uint16, .int16, .uint32, .int32, .uint64, .int64 => return error.AmbiguousFormat,
         };
-        return init(layout, @intCast(m.shape[m.ndim - 1]), file.getBytes(name) orelse return error.InvalidShape);
+        return init(layout, width, bytes);
+    }
+
+    /// Construct a `WeightPlan` from any Safetensors reader exposing `getMeta(name)` (with `raw_dtype: DTypeTag`)
+    /// and `getBytes(name)`.
+    pub fn fromSafetensors(file: anytype, name: []const u8) !WeightPlan {
+        const m = file.getMeta(name) orelse return error.MissingTensor;
+        if (m.ndim == 0) return error.InvalidShape;
+        const raw = file.getBytes(name) orelse return error.InvalidShape;
+        const width = std.math.cast(usize, m.shape[m.ndim - 1]) orelse return error.InvalidShape;
+        return fromDTypeTag(m.raw_dtype, width, raw);
     }
 
     fn unpack(self: WeightPlan, row: usize, tmp: []f32) ![]f32 {
@@ -47,7 +63,7 @@ pub const WeightPlan = struct {
         const src = self.bytes[row * self.row_bytes ..][0..self.row_bytes];
         const out = tmp[0..self.width];
         switch (self.layout) {
-            .blocks => |f| try fmt.dequantizeRow(f, src, out),
+            .blocks => |f| try row_codec.dequantizeRow(f, src, out),
             .f32_le => for (out, 0..) |*v, i| {
                 v.* = @bitCast(std.mem.readInt(u32, src[4 * i ..][0..4], .little));
             },
@@ -57,7 +73,7 @@ pub const WeightPlan = struct {
 
     pub fn bf16(self: WeightPlan, row: usize, dst: []u16, scratch: []f32) !void {
         if (dst.len != self.width) return error.InvalidShape;
-        for (try self.unpack(row, scratch), dst) |v, *b| b.* = qs.f32ToBf16(v);
+        for (try self.unpack(row, scratch), dst) |v, *b| b.* = float_fp8.f32ToBf16(v);
     }
 
     /// Symmetric groups with zero point 0 and nearest-even codes in [-127,127].

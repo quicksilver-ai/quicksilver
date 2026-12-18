@@ -2,7 +2,7 @@
 //! tensor format resolution, and deterministic JSON plan serialization (`quick-quant`).
 
 const std = @import("std");
-const formats = @import("formats.zig");
+const formats = @import("quickformats");
 
 const Allocator = std.mem.Allocator;
 

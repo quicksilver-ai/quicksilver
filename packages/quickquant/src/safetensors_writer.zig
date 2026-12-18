@@ -8,6 +8,7 @@
 //! - Duplicate tensor name rejection
 
 const std = @import("std");
+const qf = @import("quickformats");
 
 const Allocator = std.mem.Allocator;
 
@@ -25,16 +26,11 @@ pub const SafetensorsWriterError = error{
     OutOfMemory,
 };
 
-/// Return the element byte size for a standard Safetensors v1 dtype string.
+/// Return the element byte size for a standard Safetensors v1 dtype string
+/// (delegated to `quickformats.DTypeTag` so there is a single source of truth).
 pub fn dtypeByteSize(dtype_str: []const u8) ?usize {
-    if (std.mem.eql(u8, dtype_str, "BOOL")) return 1;
-    if (std.mem.eql(u8, dtype_str, "U8") or std.mem.eql(u8, dtype_str, "I8")) return 1;
-    if (std.mem.eql(u8, dtype_str, "F8_E4M3") or std.mem.eql(u8, dtype_str, "F8_E5M2")) return 1;
-    if (std.mem.eql(u8, dtype_str, "U16") or std.mem.eql(u8, dtype_str, "I16")) return 2;
-    if (std.mem.eql(u8, dtype_str, "F16") or std.mem.eql(u8, dtype_str, "BF16")) return 2;
-    if (std.mem.eql(u8, dtype_str, "U32") or std.mem.eql(u8, dtype_str, "I32") or std.mem.eql(u8, dtype_str, "F32")) return 4;
-    if (std.mem.eql(u8, dtype_str, "U64") or std.mem.eql(u8, dtype_str, "I64") or std.mem.eql(u8, dtype_str, "F64")) return 8;
-    return null;
+    const tag = qf.DTypeTag.parse(dtype_str) orelse return null;
+    return tag.byteSize();
 }
 
 /// Write a JSON-escaped quoted string (RFC 8259).
