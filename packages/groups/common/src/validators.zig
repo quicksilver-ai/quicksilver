@@ -138,7 +138,9 @@ pub const MetalToolchain = struct {
         io: std.Io,
         fetch_pinned_path: []const u8,
     ) ValidationError!MetalToolchain {
-        if (fetch_pinned_path.len == 0) return ValidationError.MetalToolchainVersionMismatch;
+        if (fetch_pinned_path.len == 0 or !std.fs.path.isAbsolute(fetch_pinned_path)) {
+            return ValidationError.MetalToolchainVersionMismatch;
+        }
 
         const res = std.process.run(allocator, io, .{
             .argv = &.{ "/bin/bash", fetch_pinned_path, "--verify", "metal-toolchain" },
@@ -581,6 +583,22 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
         try std.testing.expectError(sc.expected, resolveWithTestVerifier(allocator, io, p));
     }
 
+    // Empty and relative verifier paths must fail closed BEFORE any spawn (CWD-independent).
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_abs);
+    const sentinel_abs = try std.fmt.allocPrint(allocator, "{s}/rel_spawned", .{tmp_abs});
+    defer allocator.free(sentinel_abs);
+    const rel_script_body = try std.fmt.allocPrint(allocator, "#!/bin/bash\ntouch '{s}'\nprintf '/tc/metal\\t/tc/metallib\\t32023.921\\t32023.921.6\\t/tc\\n'\n", .{sentinel_abs});
+    defer allocator.free(rel_script_body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rel_verifier.sh", .data = rel_script_body, .flags = .{ .permissions = .executable_file } });
+    const rel_script_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/rel_verifier.sh", .{&tmp.sub_path});
+    defer allocator.free(rel_script_path);
+    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, resolveWithTestVerifier(allocator, io, ""));
+    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, resolveWithTestVerifier(allocator, io, "scripts/ci/fetch-pinned.sh"));
+    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, resolveWithTestVerifier(allocator, io, "./rel_verifier.sh"));
+    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, resolveWithTestVerifier(allocator, io, rel_script_path));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "rel_spawned", .{}));
+
     // Post-verify tool failures must NEVER map to ToolMissing (exit 3).
     try tmp.dir.writeFile(io, .{ .sub_path = "dummy.metallib", .data = "0123456789abcdef" });
     const dummy_path = try tmp.dir.realPathFileAlloc(io, "dummy.metallib", allocator);
@@ -739,8 +757,8 @@ test "validators: Apple Metal toolchain reads real compiled metallib, refuses tr
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    if (kg_val_opts.fetch_pinned_path.len == 0) {
-        // Standalone package build without -Dfetch_pinned_path must fail closed.
+    if (kg_val_opts.fetch_pinned_path.len == 0 or !std.fs.path.isAbsolute(kg_val_opts.fetch_pinned_path)) {
+        // Standalone package build without an absolute -Dfetch_pinned_path must fail closed.
         try std.testing.expectError(
             ValidationError.MetalToolchainVersionMismatch,
             MetalToolchain.resolve(allocator, io),

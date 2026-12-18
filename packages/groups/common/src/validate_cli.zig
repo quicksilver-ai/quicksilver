@@ -137,13 +137,46 @@ test "validate_cli: CLI exit codes 0, 1, 2, 3 and stdout/stderr separation" {
         try std.testing.expect(std.mem.indexOf(u8, r_csv.stderr, "MissingEntryPoint") != null);
     }
 
-    if (fetch_pinned_path.len == 0) return;
+    if (fetch_pinned_path.len == 0 or !std.fs.path.isAbsolute(fetch_pinned_path)) {
+        const r_unconf = try std.process.run(allocator, io, .{
+            .argv = &.{ cli_path, "metallib", "/usr/bin/true", "k" },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        });
+        defer allocator.free(r_unconf.stdout);
+        defer allocator.free(r_unconf.stderr);
+        try std.testing.expect(r_unconf.term == .exited and r_unconf.term.exited == 1);
+        try std.testing.expect(std.mem.indexOf(u8, r_unconf.stderr, "MetalToolchainVersionMismatch") != null);
+        return;
+    }
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "dummy.metallib", .data = "not-a-metallib" });
     const dummy_path = try tmp.dir.realPathFileAlloc(io, "dummy.metallib", allocator);
     defer allocator.free(dummy_path);
+
+    // CWD independence: a planted relative scripts/ci/fetch-pinned.sh in the caller's CWD is never run.
+    if (builtin.os.tag == .macos) {
+        try tmp.dir.createDirPath(io, "hostile/scripts/ci");
+        const hostile_abs = try tmp.dir.realPathFileAlloc(io, "hostile", allocator);
+        defer allocator.free(hostile_abs);
+        const planted_body = try std.fmt.allocPrint(allocator, "#!/bin/sh\ntouch '{s}/planted_ran'\nprintf '{s}/m\\t{s}/ml\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ hostile_abs, hostile_abs, hostile_abs, hostile_abs });
+        defer allocator.free(planted_body);
+        try tmp.dir.writeFile(io, .{ .sub_path = "hostile/scripts/ci/fetch-pinned.sh", .data = planted_body, .flags = .{ .permissions = .executable_file } });
+        const cli_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, cli_path, allocator);
+        defer allocator.free(cli_abs);
+        const r_cwd = try std.process.run(allocator, io, .{
+            .argv = &.{ "/bin/sh", "-c", "cd \"$1\" && exec \"$2\" metallib \"$3\" k", "--", hostile_abs, cli_abs, dummy_path },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        });
+        defer allocator.free(r_cwd.stdout);
+        defer allocator.free(r_cwd.stderr);
+        try std.testing.expect(r_cwd.term == .exited and r_cwd.term.exited == 1);
+        try std.testing.expect(std.mem.indexOf(u8, r_cwd.stderr, "InvalidMetallib") != null);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "hostile/planted_ran", .{}));
+    }
 
     // Exit 3: absent toolchain (`env -u CI DEVELOPER_DIR=/nonexistent` on macOS, or non-macOS host).
     {

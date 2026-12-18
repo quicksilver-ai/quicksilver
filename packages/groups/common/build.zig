@@ -2,19 +2,13 @@
 const std = @import("std");
 
 /// Build options locating the single-owner Metal toolchain verifier (`scripts/ci/fetch-pinned.sh`).
-/// Root `build.zig` supplies `fetch_pinned_lazy`; standalone package builds pass `-Dfetch_pinned_path=...`
-/// (or omit it, failing closed at runtime when unconfigured).
+/// Must be an absolute path; empty or relative values fail closed at runtime before any spawn.
 pub fn addValidatorOptions(
     b: *std.Build,
-    fetch_pinned_lazy: ?std.Build.LazyPath,
-    fetch_pinned_str: []const u8,
+    fetch_pinned_path: []const u8,
 ) *std.Build.Step.Options {
     const opts = b.addOptions();
-    if (fetch_pinned_lazy) |lp| {
-        opts.addOptionPath("fetch_pinned_path", lp);
-    } else {
-        opts.addOption([]const u8, "fetch_pinned_path", fetch_pinned_str);
-    }
+    opts.addOption([]const u8, "fetch_pinned_path", fetch_pinned_path);
     return opts;
 }
 
@@ -59,7 +53,7 @@ pub fn build(b: *std.Build) void {
     ptx_cmd.addArg("-o");
     const ptx_out = ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
 
-    const val_opts = addValidatorOptions(b, null, fetch_pinned_opt);
+    const val_opts = addValidatorOptions(b, fetch_pinned_opt);
 
     const mod = b.addModule("quickgroup_common", .{
         .root_source_file = b.path("src/root.zig"),

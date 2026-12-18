@@ -938,7 +938,10 @@ pub fn build(b: *std.Build) void {
     kg_ptx_cmd.addArg("-o");
     const kg_ptx_out = kg_ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
 
-    const kg_val_opts = kg_common_build.addValidatorOptions(b, b.path("scripts/ci/fetch-pinned.sh"), "");
+    const kg_fetch_pinned_joined = b.root.join(b.allocator, "scripts/ci/fetch-pinned.sh") catch @panic("OOM");
+    const kg_fetch_pinned_abs = kg_fetch_pinned_joined.root_dir.handle.realPathFileAlloc(b.graph.io, kg_fetch_pinned_joined.sub_path, b.allocator) catch |err|
+        std.debug.panic("failed to resolve scripts/ci/fetch-pinned.sh: {s}", .{@errorName(err)});
+    const kg_val_opts = kg_common_build.addValidatorOptions(b, kg_fetch_pinned_abs);
     const kg_val_exe = kg_common_build.addValidateCli(b, optimize, b.path("packages/groups/common/src/validate_cli.zig"), kg_val_opts);
     const install_kg_val = b.addInstallArtifact(kg_val_exe, .{});
     b.step("qs-kg-validate", "Build the quickgroup-common AOT artifact validator CLI").dependOn(&install_kg_val.step);
