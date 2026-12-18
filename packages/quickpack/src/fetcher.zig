@@ -800,6 +800,138 @@ pub fn extractArchiveSubdirInStagingWithLimits(
     return try extractSubdirClean(allocator, io, stage_dir, subdir, install_rel, dep_name);
 }
 
+const MAX_HF_TOKEN_BYTES: usize = 4096;
+
+/// Formats a curl `-K -` stdin config line (`header = "Authorization: Bearer <escaped>"\n`)
+/// for `HF_TOKEN`, refusing control characters (including CR/LF) and oversized values so
+/// stdin writes cannot inject curl config directives, split HTTP headers, or block a pipe.
+/// Returns `null` when `raw_token` is empty.
+fn buildCurlAuthConfig(allocator: Allocator, raw_token: []const u8) FetchError!?[]u8 {
+    if (raw_token.len == 0) return null;
+    if (raw_token.len > MAX_HF_TOKEN_BYTES) return FetchError.CommandFailed;
+    var extra: usize = 0;
+    for (raw_token) |c| {
+        if (c < 0x20 or c == 0x7f) return FetchError.CommandFailed;
+        if (c == '"' or c == '\\') extra += 1;
+    }
+    const prefix = "header = \"Authorization: Bearer ";
+    const suffix = "\"\n";
+    const out = try allocator.alloc(u8, prefix.len + raw_token.len + extra + suffix.len);
+    errdefer allocator.free(out);
+    var pos: usize = 0;
+    @memcpy(out[pos .. pos + prefix.len], prefix);
+    pos += prefix.len;
+    for (raw_token) |c| {
+        if (c == '"' or c == '\\') {
+            out[pos] = '\\';
+            pos += 1;
+        }
+        out[pos] = c;
+        pos += 1;
+    }
+    @memcpy(out[pos .. pos + suffix.len], suffix);
+    return out;
+}
+
+fn buildHfCurlArgv(
+    allocator: Allocator,
+    silent: bool,
+    out_path: ?[]const u8,
+    is_loopback: bool,
+    has_stdin_cfg: bool,
+    url: []const u8,
+) FetchError!std.ArrayListUnmanaged([]const u8) {
+    var args: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer args.deinit(allocator);
+    // `-q` MUST be the very first argument so curl disables ~/.curlrc.
+    try args.appendSlice(allocator, &.{
+        "curl",
+        "-q",
+        if (silent) "-fsSL" else "-fL",
+        "--proto",
+        "=http,https",
+        "--retry",
+        "3",
+    });
+    if (out_path) |p| try args.appendSlice(allocator, &.{ "-o", p });
+    if (is_loopback) try args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
+    if (has_stdin_cfg) try args.appendSlice(allocator, &.{ "-K", "-" });
+    try args.appendSlice(allocator, &.{ "--", url });
+    return args;
+}
+
+fn writeChildStdin(io: std.Io, child: *std.process.Child, data: []const u8) FetchError!void {
+    const in_file = child.stdin orelse return FetchError.CommandFailed;
+    defer {
+        in_file.close(io);
+        child.stdin = null;
+    }
+    in_file.writeStreamingAll(io, data) catch return FetchError.CommandFailed;
+}
+
+fn runCmdWithStdin(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd, stdin_data: ?[]const u8) FetchError!void {
+    if (stdin_data == null) return runCmd(io, argv, cwd);
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = cwd,
+        .stdin = .pipe,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    }) catch return FetchError.CommandFailed;
+    defer child.kill(io);
+    try writeChildStdin(io, &child, stdin_data.?);
+    const term = child.wait(io) catch return FetchError.CommandFailed;
+    switch (term) {
+        .exited => |code| if (code != 0) return FetchError.CommandFailed,
+        else => return FetchError.CommandFailed,
+    }
+}
+
+fn runCmdCaptureWithStdin(allocator: Allocator, io: std.Io, argv: []const []const u8, stdin_data: ?[]const u8) FetchError![]u8 {
+    if (stdin_data == null) return runCmdCapture(allocator, io, argv);
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch return FetchError.CommandFailed;
+    defer child.kill(io);
+
+    try writeChildStdin(io, &child, stdin_data.?);
+
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(allocator, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    const stdout_reader = multi_reader.reader(0);
+    const stderr_reader = multi_reader.reader(1);
+    const stdout_limit: usize = 16 * 1024 * 1024;
+    const stderr_limit: usize = 2 * 1024 * 1024;
+
+    while (multi_reader.fill(64, .none)) |_| {
+        if (stdout_reader.buffered().len > stdout_limit or
+            stderr_reader.buffered().len > stderr_limit)
+        {
+            return FetchError.CommandFailed;
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return FetchError.CommandFailed,
+    }
+    multi_reader.checkAnyError() catch |err| return switch (err) {
+        error.OutOfMemory => FetchError.OutOfMemory,
+        else => FetchError.CommandFailed,
+    };
+
+    const term = child.wait(io) catch return FetchError.CommandFailed;
+    switch (term) {
+        .exited => |code| if (code != 0) return FetchError.CommandFailed,
+        else => return FetchError.CommandFailed,
+    }
+    return multi_reader.toOwnedSlice(0) catch return FetchError.OutOfMemory;
+}
+
 fn runCmd(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd) FetchError!void {
     return runWithEnvironment(io, argv, cwd, null);
 }
@@ -1474,10 +1606,13 @@ pub fn installDepWithOptions(
                 try requireContentPin(dep);
             }
 
-            var auth_hdr: ?[]u8 = null;
-            defer if (auth_hdr) |h| allocator.free(h);
+            var auth_cfg: ?[]u8 = null;
+            defer if (auth_cfg) |cfg| {
+                @memset(cfg, 0);
+                allocator.free(cfg);
+            };
             if (std.c.getenv("HF_TOKEN")) |tok| {
-                auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
+                auth_cfg = try buildCurlAuthConfig(allocator, std.mem.span(tok));
             }
 
             const is_loopback_hf = std.mem.startsWith(u8, hf_base, "http://127.0.0.1:");
@@ -1486,13 +1621,9 @@ pub fn installDepWithOptions(
             if (!manifest.isFullCommitSha(rev)) {
                 const rev_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/revision/{s}", .{ hf_base, repo, rev });
                 defer allocator.free(rev_url);
-                var rev_args: std.ArrayListUnmanaged([]const u8) = .empty;
+                var rev_args = try buildHfCurlArgv(allocator, true, null, is_loopback_hf, auth_cfg != null, rev_url);
                 defer rev_args.deinit(allocator);
-                try rev_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
-                if (is_loopback_hf) try rev_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
-                if (auth_hdr) |ah| try rev_args.appendSlice(allocator, &.{ "-H", ah });
-                try rev_args.appendSlice(allocator, &.{ "--", rev_url });
-                const rev_json = try runCmdCapture(allocator, io, rev_args.items);
+                const rev_json = try runCmdCaptureWithStdin(allocator, io, rev_args.items, auth_cfg);
                 defer allocator.free(rev_json);
                 var rev_parsed = std.json.parseFromSlice(std.json.Value, allocator, rev_json, .{}) catch return FetchError.IoFailed;
                 defer rev_parsed.deinit();
@@ -1510,14 +1641,10 @@ pub fn installDepWithOptions(
             const api_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
             defer allocator.free(api_url);
 
-            var curl_args: std.ArrayListUnmanaged([]const u8) = .empty;
+            var curl_args = try buildHfCurlArgv(allocator, true, null, is_loopback_hf, auth_cfg != null, api_url);
             defer curl_args.deinit(allocator);
-            try curl_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
-            if (is_loopback_hf) try curl_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
-            if (auth_hdr) |ah| try curl_args.appendSlice(allocator, &.{ "-H", ah });
-            try curl_args.appendSlice(allocator, &.{ "--", api_url });
 
-            const tree_json = try runCmdCapture(allocator, io, curl_args.items);
+            const tree_json = try runCmdCaptureWithStdin(allocator, io, curl_args.items, auth_cfg);
             defer allocator.free(tree_json);
 
             var parsed = std.json.parseFromSlice(std.json.Value, allocator, tree_json, .{}) catch return FetchError.IoFailed;
@@ -1557,13 +1684,9 @@ pub fn installDepWithOptions(
                 if (std.mem.lastIndexOfScalar(u8, out_path, '/')) |slash| {
                     cwd.createDirPath(io, out_path[0..slash]) catch return FetchError.IoFailed;
                 }
-                var dl_args: std.ArrayListUnmanaged([]const u8) = .empty;
+                var dl_args = try buildHfCurlArgv(allocator, false, out_path, is_loopback_hf, auth_cfg != null, dl_url);
                 defer dl_args.deinit(allocator);
-                try dl_args.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "-o", out_path });
-                if (is_loopback_hf) try dl_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
-                if (auth_hdr) |ah| try dl_args.appendSlice(allocator, &.{ "-H", ah });
-                try dl_args.appendSlice(allocator, &.{ "--", dl_url });
-                try runCmd(io, dl_args.items, .inherit);
+                try runCmdWithStdin(io, dl_args.items, .inherit, auth_cfg);
 
                 if (item.object.get("lfs")) |lfs_val| {
                     if (lfs_val != .null) {

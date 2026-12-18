@@ -5393,6 +5393,441 @@ test "license (#463): unparseable or oversized quickpack.yaml/.quickpack-adapted
     }
 }
 
+test "quickpack.fetcher: HF_TOKEN passes via curl -K - stdin only, never argv, with -q and --proto (#504)" {
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+        extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd_path = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd_path);
+    const abs_root = try std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+    defer alloc.free(abs_root);
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.createDirPath(io, "logs");
+
+    const commit_a = "1111111111111111111111111111111111111111";
+    const shim_script = try std.fmt.allocPrint(
+        alloc,
+        \\#!/bin/sh
+        \\set -eu
+        \\LOG_DIR="{s}/logs"
+        \\COUNT_FILE="$LOG_DIR/count"
+        \\N=0
+        \\if [ -f "$COUNT_FILE" ]; then
+        \\  N=$(cat "$COUNT_FILE")
+        \\fi
+        \\N=$((N + 1))
+        \\printf '%s' "$N" > "$COUNT_FILE"
+        \\ARGV_FILE="$LOG_DIR/call_${{N}}.argv"
+        \\STDIN_FILE="$LOG_DIR/call_${{N}}.stdin"
+        \\: > "$ARGV_FILE"
+        \\OUT=""
+        \\LAST=""
+        \\EXPECT_OUT=0
+        \\for arg in "$@"; do
+        \\  printf '%s\n' "$arg" >> "$ARGV_FILE"
+        \\  if [ "$EXPECT_OUT" -eq 1 ]; then
+        \\    OUT="$arg"
+        \\    EXPECT_OUT=0
+        \\  elif [ "$arg" = "-o" ]; then
+        \\    EXPECT_OUT=1
+        \\  fi
+        \\  LAST="$arg"
+        \\done
+        \\cat > "$STDIN_FILE"
+        \\case "$LAST" in
+        \\  */api/models/*/revision/*)
+        \\    printf '{{"sha":"{s}"}}'
+        \\    ;;
+        \\  */api/models/*/tree/*)
+        \\    printf '[{{"type":"file","path":"LICENSE"}}]'
+        \\    ;;
+        \\  */resolve/*)
+        \\    printf 'MIT License\nPermission is hereby granted, free of charge.\n' > "$OUT"
+        \\    ;;
+        \\  *)
+        \\    exit 22
+        \\    ;;
+        \\esac
+        \\
+    ,
+        .{ abs_root, commit_a },
+    );
+    defer alloc.free(shim_script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/curl", .data = shim_script });
+
+    const shim_path_z = try std.fmt.allocPrintSentinel(alloc, "{s}/bin/curl", .{abs_root}, 0);
+    defer alloc.free(shim_path_z);
+    try std.testing.expectEqual(@as(c_int, 0), c_env.chmod(shim_path_z.ptr, 0o755));
+
+    const orig_path: ?[:0]u8 = if (std.c.getenv("PATH")) |p| try alloc.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer {
+        if (orig_path) |op| {
+            _ = c_env.setenv("PATH", op.ptr, 1);
+            alloc.free(op);
+        } else {
+            _ = c_env.unsetenv("PATH");
+        }
+    }
+    const orig_tok: ?[:0]u8 = if (std.c.getenv("HF_TOKEN")) |t| try alloc.dupeSentinel(u8, std.mem.span(t), 0) else null;
+    defer {
+        if (orig_tok) |ot| {
+            _ = c_env.setenv("HF_TOKEN", ot.ptr, 1);
+            alloc.free(ot);
+        } else {
+            _ = c_env.unsetenv("HF_TOKEN");
+        }
+    }
+
+    const new_path = if (orig_path) |op|
+        try std.fmt.allocPrintSentinel(alloc, "{s}/bin:{s}", .{ abs_root, op }, 0)
+    else
+        try std.fmt.allocPrintSentinel(alloc, "{s}/bin", .{abs_root}, 0);
+    defer alloc.free(new_path);
+    try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("PATH", new_path.ptr, 1));
+
+    const checkCall = struct {
+        fn run(a: std.mem.Allocator, io_in: std.Io, base_root: []const u8, idx: usize, expected_stdin: ?[]const u8) !void {
+            const argv_rel = try std.fmt.allocPrint(a, "{s}/logs/call_{d}.argv", .{ base_root, idx });
+            defer a.free(argv_rel);
+            const stdin_rel = try std.fmt.allocPrint(a, "{s}/logs/call_{d}.stdin", .{ base_root, idx });
+            defer a.free(stdin_rel);
+
+            const argv_text = try std.Io.Dir.cwd().readFileAlloc(io_in, argv_rel, a, .limited(65536));
+            defer a.free(argv_text);
+            const stdin_text = try std.Io.Dir.cwd().readFileAlloc(io_in, stdin_rel, a, .limited(65536));
+            defer a.free(stdin_text);
+
+            var lines: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer lines.deinit(a);
+            var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, argv_text, "\n"), '\n');
+            while (it.next()) |line| try lines.append(a, line);
+
+            // -q MUST be the very first argument so curl disables ~/.curlrc.
+            try std.testing.expect(lines.items.len >= 4);
+            try std.testing.expectEqualStrings("-q", lines.items[0]);
+
+            var saw_proto = false;
+            var saw_k_stdin = false;
+            for (lines.items, 0..) |arg, i| {
+                // Token and -H header must NEVER appear in argv.
+                try std.testing.expect(std.mem.indexOf(u8, arg, "hf_secret_tok") == null);
+                try std.testing.expect(std.mem.indexOf(u8, arg, "Authorization") == null);
+                try std.testing.expect(!std.mem.eql(u8, arg, "-H"));
+                try std.testing.expect(!std.mem.eql(u8, arg, "--header"));
+                if (std.mem.eql(u8, arg, "--proto") and i + 1 < lines.items.len and
+                    std.mem.eql(u8, lines.items[i + 1], "=http,https"))
+                {
+                    saw_proto = true;
+                }
+                if (std.mem.eql(u8, arg, "-K") and i + 1 < lines.items.len and
+                    std.mem.eql(u8, lines.items[i + 1], "-"))
+                {
+                    saw_k_stdin = true;
+                }
+            }
+            try std.testing.expect(saw_proto);
+            if (expected_stdin) |want| {
+                try std.testing.expect(saw_k_stdin);
+                try std.testing.expectEqualStrings(want, stdin_text);
+            } else {
+                try std.testing.expect(!saw_k_stdin);
+                try std.testing.expectEqualStrings("", stdin_text);
+            }
+        }
+    }.run;
+
+    // Case A: HF_TOKEN set (with quotes and backslash) -> all 3 curl calls pass it only via -K - stdin.
+    const secret_tok = "hf_secret_tok_98765\"with\\quotes";
+    try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("HF_TOKEN", secret_tok, 1));
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "hf_auth"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/priv"),
+            .rev = try alloc.dupe(u8, "main"),
+        };
+        defer dep.deinit(alloc);
+        const store_a = try std.fmt.allocPrint(alloc, "{s}/store_a", .{root});
+        defer alloc.free(store_a);
+        var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .store_root = store_a,
+            .hf_api_base = "https://hf.example",
+            .allow_resolution = true,
+        });
+        defer le.deinit(alloc);
+        try std.testing.expectEqualStrings(commit_a, le.commit.?);
+    }
+    const want_cfg = "header = \"Authorization: Bearer hf_secret_tok_98765\\\"with\\\\quotes\"\n";
+    try checkCall(alloc, io, root, 1, want_cfg);
+    try checkCall(alloc, io, root, 2, want_cfg);
+    try checkCall(alloc, io, root, 3, want_cfg);
+    const count_path = try std.fmt.allocPrint(alloc, "{s}/logs/count", .{root});
+    defer alloc.free(count_path);
+    {
+        const cnt = try std.Io.Dir.cwd().readFileAlloc(io, count_path, alloc, .limited(32));
+        defer alloc.free(cnt);
+        try std.testing.expectEqualStrings("3", cnt);
+    }
+
+    // Case B: HF_TOKEN unset -> all 3 calls still pass -q and --proto =http,https, no -K -.
+    _ = c_env.unsetenv("HF_TOKEN");
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "hf_anon"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/pub"),
+            .rev = try alloc.dupe(u8, "main"),
+        };
+        defer dep.deinit(alloc);
+        const store_b = try std.fmt.allocPrint(alloc, "{s}/store_b", .{root});
+        defer alloc.free(store_b);
+        var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .store_root = store_b,
+            .hf_api_base = "https://hf.example",
+            .allow_resolution = true,
+        });
+        defer le.deinit(alloc);
+    }
+    try checkCall(alloc, io, root, 4, null);
+    try checkCall(alloc, io, root, 5, null);
+    try checkCall(alloc, io, root, 6, null);
+
+    // Case C: empty HF_TOKEN="" -> treated as unset (no -K -, still -q and --proto =http,https).
+    try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("HF_TOKEN", "", 1));
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "hf_empty"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/pub"),
+            .rev = try alloc.dupe(u8, "main"),
+        };
+        defer dep.deinit(alloc);
+        const store_c = try std.fmt.allocPrint(alloc, "{s}/store_c", .{root});
+        defer alloc.free(store_c);
+        var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .store_root = store_c,
+            .hf_api_base = "https://hf.example",
+            .allow_resolution = true,
+        });
+        defer le.deinit(alloc);
+    }
+    try checkCall(alloc, io, root, 7, null);
+    try checkCall(alloc, io, root, 8, null);
+    try checkCall(alloc, io, root, 9, null);
+
+    // Case D: newline / CR / control char injection in HF_TOKEN -> refused before spawning curl.
+    const bad_tokens = [_][:0]const u8{
+        "tok\nurl = file:///etc/passwd",
+        "tok\r\nX-Injected: 1",
+        "tok\tbad",
+    };
+    for (bad_tokens) |bt| {
+        try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("HF_TOKEN", bt.ptr, 1));
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "hf_bad_tok"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/priv"),
+            .rev = try alloc.dupe(u8, "main"),
+        };
+        defer dep.deinit(alloc);
+        const store_d = try std.fmt.allocPrint(alloc, "{s}/store_d", .{root});
+        defer alloc.free(store_d);
+        try std.testing.expectError(
+            fetcher.FetchError.CommandFailed,
+            fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .store_root = store_d,
+                .hf_api_base = "https://hf.example",
+                .allow_resolution = true,
+            }),
+        );
+    }
+
+    // Case E: oversized HF_TOKEN (> 4096 bytes) -> refused before spawning curl.
+    {
+        const huge_tok = try alloc.allocSentinel(u8, 4097, 0);
+        defer alloc.free(huge_tok);
+        @memset(huge_tok, 'a');
+        try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("HF_TOKEN", huge_tok.ptr, 1));
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "hf_huge_tok"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/priv"),
+            .rev = try alloc.dupe(u8, "main"),
+        };
+        defer dep.deinit(alloc);
+        const store_e = try std.fmt.allocPrint(alloc, "{s}/store_e", .{root});
+        defer alloc.free(store_e);
+        try std.testing.expectError(
+            fetcher.FetchError.CommandFailed,
+            fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .store_root = store_e,
+                .hf_api_base = "https://hf.example",
+                .allow_resolution = true,
+            }),
+        );
+    }
+
+    // Confirm Cases D & E spawned zero additional curl processes (count remains 9).
+    {
+        const cnt = try std.Io.Dir.cwd().readFileAlloc(io, count_path, alloc, .limited(32));
+        defer alloc.free(cnt);
+        try std.testing.expectEqualStrings("9", cnt);
+    }
+
+    // Case F: child exits non-zero immediately without reading stdin while HF_TOKEN is set -> CommandFailed, no SIGPIPE/leak.
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/curl", .data = "#!/bin/sh\nexit 22\n" });
+    try std.testing.expectEqual(@as(c_int, 0), c_env.chmod(shim_path_z.ptr, 0o755));
+    try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("HF_TOKEN", "hf_fail_fast_tok", 1));
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "hf_early_exit"),
+            .kind = .weight,
+            .source = .hf,
+            .repo = try alloc.dupe(u8, "org/fail"),
+            .rev = try alloc.dupe(u8, "main"),
+        };
+        defer dep.deinit(alloc);
+        const store_f = try std.fmt.allocPrint(alloc, "{s}/store_f", .{root});
+        defer alloc.free(store_f);
+        try std.testing.expectError(
+            fetcher.FetchError.CommandFailed,
+            fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .store_root = store_f,
+                .hf_api_base = "https://hf.example",
+                .allow_resolution = true,
+            }),
+        );
+    }
+}
+
+test "quickpack.fetcher: real curl sends HF_TOKEN Authorization header via -K - stdin over loopback (#504)" {
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const port_file = try std.fmt.allocPrint(alloc, "{s}/port.txt", .{root});
+    defer alloc.free(port_file);
+    const server_py = try std.fmt.allocPrint(alloc, "{s}/hf_auth_server.py", .{root});
+    defer alloc.free(server_py);
+
+    const commit_a = "2222222222222222222222222222222222222222";
+    const script =
+        \\import http.server, json, os, socketserver, sys
+        \\port_file = sys.argv[1]
+        \\COMMIT = "2222222222222222222222222222222222222222"
+        \\WANT_AUTH = 'Bearer hf_live_tok_"a\\b'
+        \\
+        \\class H(http.server.BaseHTTPRequestHandler):
+        \\    def log_message(self, *args): pass
+        \\    def send_raw(self, code, data):
+        \\        self.send_response(code)
+        \\        self.send_header("Content-Length", str(len(data)))
+        \\        self.end_headers()
+        \\        self.wfile.write(data)
+        \\    def do_GET(self):
+        \\        if self.headers.get("Authorization") != WANT_AUTH:
+        \\            self.send_raw(401, b"unauthorized")
+        \\            return
+        \\        if self.path == "/api/models/org/priv/revision/main":
+        \\            self.send_raw(200, json.dumps({"sha": COMMIT}).encode())
+        \\        elif self.path.startswith(f"/api/models/org/priv/tree/{COMMIT}"):
+        \\            self.send_raw(200, json.dumps([{"type": "file", "path": "LICENSE"}]).encode())
+        \\        elif self.path == f"/org/priv/resolve/{COMMIT}/LICENSE":
+        \\            self.send_raw(200, b"MIT License\nPermission is hereby granted, free of charge.\n")
+        \\        else:
+        \\            self.send_raw(404, b"not found")
+        \\
+        \\class FastHTTPServer(http.server.ThreadingHTTPServer):
+        \\    def server_bind(self):
+        \\        socketserver.TCPServer.server_bind(self)
+        \\        self.server_name = "127.0.0.1"
+        \\        self.server_port = self.server_address[1]
+        \\
+        \\srv = FastHTTPServer(("127.0.0.1", 0), H)
+        \\with open(port_file + ".tmp", "w") as f:
+        \\    f.write(str(srv.server_address[1]))
+        \\os.replace(port_file + ".tmp", port_file)
+        \\srv.serve_forever()
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_auth_server.py", .data = script });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "python3", server_py, port_file },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    });
+    defer child.kill(io);
+
+    var port_str: ?[]u8 = null;
+    defer if (port_str) |ps| alloc.free(ps);
+    var tries: usize = 0;
+    while (tries < 600) : (tries += 1) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, alloc, .limited(32))) |s| {
+            port_str = s;
+            break;
+        } else |_| {
+            std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+        }
+    }
+    try std.testing.expect(port_str != null);
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    defer alloc.free(base_url);
+
+    const orig_tok: ?[:0]u8 = if (std.c.getenv("HF_TOKEN")) |t| try alloc.dupeSentinel(u8, std.mem.span(t), 0) else null;
+    defer {
+        if (orig_tok) |ot| {
+            _ = c_env.setenv("HF_TOKEN", ot.ptr, 1);
+            alloc.free(ot);
+        } else {
+            _ = c_env.unsetenv("HF_TOKEN");
+        }
+    }
+    try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("HF_TOKEN", "hf_live_tok_\"a\\b", 1));
+
+    var dep: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "priv_hf"),
+        .kind = .weight,
+        .source = .hf,
+        .repo = try alloc.dupe(u8, "org/priv"),
+        .rev = try alloc.dupe(u8, "main"),
+    };
+    defer dep.deinit(alloc);
+    const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store);
+    var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+        .store_root = store,
+        .hf_api_base = base_url,
+        .allow_resolution = true,
+    });
+    defer le.deinit(alloc);
+    try std.testing.expectEqualStrings(commit_a, le.commit.?);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
