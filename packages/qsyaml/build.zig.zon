@@ -1,0 +1,12 @@
+.{
+    .name = .qsyaml,
+    .version = "0.1.0",
+    .fingerprint = 0x7b93c5d821a4e601,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+    .dependencies = .{},
+}
