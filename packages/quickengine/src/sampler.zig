@@ -1000,6 +1000,121 @@ test "sampler (#465): stochastic speculative verify matches exact target p with 
         }
     }
 
+    // 3c. Unnormalized draft rows within the 1e-3 tolerance still produce exact target p
+    //     and normalize q_draft by q_sum (kills row_q_norm_forced_1 mutant).
+    {
+        // Statistical check with q_sum = 0.9995 (within 1e-3 tolerance).
+        const q_unnorm_tol = [_]f32{ 0.0999, 0.6996, 0.2000 };
+        const q_unnorm_sum: f64 = 0.0999 + 0.6996 + 0.2000;
+        var draft_rng = Philox4x32.init(0x465_0009);
+        var verify_rng = Philox4x32.init(0x465_000A);
+        var counts = [_]usize{ 0, 0, 0 };
+        var accepted_total: usize = 0;
+
+        for (0..trials) |_| {
+            const u_q = draft_rng.nextUniformF64() * q_unnorm_sum;
+            const draft_tok: u32 = if (u_q < 0.0999) 0 else if (u_q < 0.0999 + 0.6996) 1 else 2;
+            var r0 = p_logits;
+            var r1 = p_logits;
+            const rows = [_][]f32{ &r0, &r1 };
+            const q_rows = [_][]const f32{&q_unnorm_tol};
+            var out: [2]u32 = undefined;
+            const res = try verifySpeculative(
+                testing.allocator,
+                &.{draft_tok},
+                &q_rows,
+                &rows,
+                .{ .temperature = 1.0 },
+                &hist,
+                &verify_rng,
+                &scratch,
+                &out,
+            );
+            counts[out[0]] += 1;
+            accepted_total += res.accepted;
+        }
+        for (0..3) |t| {
+            const emp = @as(f64, @floatFromInt(counts[t])) / @as(f64, @floatFromInt(trials));
+            try testing.expectApproxEqAbs(target_p[t], emp, tol);
+        }
+        const emp_acc = @as(f64, @floatFromInt(accepted_total)) / @as(f64, @floatFromInt(trials));
+        try testing.expectApproxEqAbs(0.6, emp_acc, tol);
+
+        // Deterministic mutant killer: p = [0.5, 0.5], q = [0.5004, 0.5004] (sum = 1.0008).
+        // Normalized q_draft == 0.5 == p_draft -> accept_prob == 1.0 -> 100% acceptance;
+        // skipping / q_sum gives accept_prob = 0.5 / 0.5004 < 1 and rejects ~48/60000 trials.
+        const eq_logits = [_]f32{ 0.0, 0.0 };
+        const q_over_tol = [_]f32{ 0.5004, 0.5004 };
+        var eq_rng = Philox4x32.init(0x465_000B);
+        var eq_accepts: usize = 0;
+        for (0..trials) |step| {
+            const dtok: u32 = @intCast(step & 1);
+            var r0 = eq_logits;
+            var r1 = eq_logits;
+            const rows = [_][]f32{ &r0, &r1 };
+            const q_rows = [_][]const f32{&q_over_tol};
+            var out: [2]u32 = undefined;
+            const res = try verifySpeculative(
+                testing.allocator,
+                &.{dtok},
+                &q_rows,
+                &rows,
+                .{ .temperature = 1.0 },
+                &hist,
+                &eq_rng,
+                &scratch,
+                &out,
+            );
+            eq_accepts += res.accepted;
+        }
+        try testing.expectEqual(trials, eq_accepts);
+    }
+
+    // 3d. Seeded k = 2 null-mode statistical test with dependent drafter (d1 = (d0 + 1) % 3).
+    {
+        var draft_rng = Philox4x32.init(0x465_000C);
+        var verify_rng = Philox4x32.init(0x465_000D);
+        var counts0 = [_]usize{ 0, 0, 0 };
+        var counts1 = [_]usize{ 0, 0, 0 };
+        var pos1_total: usize = 0;
+
+        for (0..trials) |_| {
+            const u_d0 = draft_rng.nextUniformF64();
+            const d0: u32 = if (u_d0 < 0.1) 0 else if (u_d0 < 0.8) 1 else 2;
+            const d1: u32 = (d0 + 1) % 3;
+            var r0 = p_logits;
+            var r1 = p_logits;
+            var r2 = p_logits;
+            const rows = [_][]f32{ &r0, &r1, &r2 };
+            var out: [3]u32 = undefined;
+            const res = try verifySpeculative(
+                testing.allocator,
+                &.{ d0, d1 },
+                null,
+                &rows,
+                .{ .temperature = 1.0 },
+                &hist,
+                &verify_rng,
+                &scratch,
+                &out,
+            );
+            counts0[out[0]] += 1;
+            if (res.emitted >= 2) {
+                counts1[out[1]] += 1;
+                pos1_total += 1;
+            }
+        }
+        for (0..3) |t| {
+            const emp0 = @as(f64, @floatFromInt(counts0[t])) / @as(f64, @floatFromInt(trials));
+            try testing.expectApproxEqAbs(target_p[t], emp0, tol);
+        }
+        try testing.expect(pos1_total >= 15_000);
+        for (0..3) |t| {
+            const emp1 = @as(f64, @floatFromInt(counts1[t])) / @as(f64, @floatFromInt(pos1_total));
+            try testing.expectApproxEqAbs(target_p[t], emp1, 0.012);
+        }
+    }
+
     // 4. Fail-closed validation on invalid draft distributions (short slice, wrong vocab len,
     //    unnormalized, negative, NaN, zero prob at drafted token).
     {
@@ -1150,6 +1265,45 @@ test "sampler (#465): stochastic speculative verify matches exact target p with 
             &.{0},
             &zero_draft_rows,
             &rows,
+            .{ .temperature = 1.0 },
+            &hist,
+            &rng,
+            &scratch,
+            &out,
+        ));
+        // Out-of-bounds drafted token (`draft_tok >= q_row.len`) in full-row mode
+        const full_valid_rows = [_][]const f32{&q_dist};
+        try testing.expectError(error.InvalidDraftDistribution, verifySpeculative(
+            testing.allocator,
+            &.{3},
+            &full_valid_rows,
+            &rows,
+            .{ .temperature = 1.0 },
+            &hist,
+            &rng,
+            &scratch,
+            &out,
+        ));
+        // Empty target row and empty bonus row -> EmptyLogits
+        var empty_row = [_]f32{};
+        const empty_target_rows = [_][]f32{ &empty_row, &r1 };
+        try testing.expectError(error.EmptyLogits, verifySpeculative(
+            testing.allocator,
+            &.{0},
+            null,
+            &empty_target_rows,
+            .{ .temperature = 1.0 },
+            &hist,
+            &rng,
+            &scratch,
+            &out,
+        ));
+        const empty_bonus_rows = [_][]f32{ &r0, &empty_row };
+        try testing.expectError(error.EmptyLogits, verifySpeculative(
+            testing.allocator,
+            &.{0},
+            null,
+            &empty_bonus_rows,
             .{ .temperature = 1.0 },
             &hist,
             &rng,
