@@ -9,8 +9,8 @@
 //! - Comptime declaration validation refuses invalid contracts (including
 //!   `in_place_with != null` on any role other than `.buffer_rw`).
 //! - `Validated(Route, Dims)` is returned by `validate` / `validateInputs` to carry
-//!   the checked route and dimensions to the dispatch helper; a follow-up `zigcheck`
-//!   rule refuses `Validated` literals outside `src/op_contract/`.
+//!   the checked route and dimensions to the dispatch helper; `zigcheck` row `OA-V1-W`
+//!   refuses constructing `Validated` literals outside `src/op_contract/root.zig`.
 //! - `OperandRole.buffer_wo` is a declaration claim (store-only; never loaded).
 //!   Consumers must not act on `buffer_wo` until verified against compiled AIR;
 //!   until then `.buffer_rw` is the conservative declaration.
@@ -78,6 +78,11 @@ pub const DType = enum(u8) {
     }
 
     pub fn bit(self: DType) u32 {
+        comptime {
+            for (std.enums.values(DType)) |dt| {
+                std.debug.assert(@backingInt(dt) < 32);
+            }
+        }
         return @as(u32, 1) << @as(u5, @intCast(@backingInt(self)));
     }
 };
@@ -278,8 +283,8 @@ const ValidateWitness = struct {
 };
 
 /// Result returned by `validate` / `validateInputs`, carrying the checked route and dims.
-/// `_witness` marks validated results; Zig has no private struct fields, so a follow-up
-/// `zigcheck` rule refuses constructing `Validated` literals outside `src/op_contract/`.
+/// `_witness` marks validated results; Zig has no private struct fields, so `zigcheck`
+/// row `OA-V1-W` refuses constructing `Validated` literals outside `src/op_contract/root.zig`.
 pub fn Validated(comptime Route: type, comptime Dims: type) type {
     return struct {
         route: Route,
@@ -347,12 +352,8 @@ pub fn layoutOf(f: ArgFacts) Error!Layout {
         i -= 1;
         if (f.shape[i] != 1 and f.strides[i] != expected) {
             is_rc = false;
-            break;
         }
-        expected = std.math.mul(i64, expected, @as(i64, f.shape[i])) catch {
-            is_rc = false;
-            break;
-        };
+        expected = std.math.mul(i64, expected, @as(i64, f.shape[i])) catch return Error.InvalidShape;
     }
     if (is_rc) return .row_contiguous;
 
@@ -739,6 +740,42 @@ test "op_contract: layoutOf, computeSpan, negative strides, overflow, and overla
     // Negative outer stride is not inner_unit.
     const neg_outer = makeFacts(.bfloat16, &.{ 4, 8 }, &.{ -8, 1 }, 0x1000, 64);
     try testing.expectEqual(Layout.strided, try layoutOf(neg_outer));
+
+    // Shape-1 dimensions ignore arbitrary odd strides for row_contiguous classification.
+    const unit_mid = makeFacts(.bfloat16, &.{ 2, 1, 4 }, &.{ 4, 999, 1 }, 0x1000, 0);
+    try testing.expectEqual(Layout.row_contiguous, try layoutOf(unit_mid));
+    const unit_outer = makeFacts(.bfloat16, &.{ 1, 4 }, &.{ 77, 1 }, 0x1000, 0);
+    try testing.expectEqual(Layout.row_contiguous, try layoutOf(unit_outer));
+    const unit_inner = makeFacts(.bfloat16, &.{ 4, 1 }, &.{ 1, 55 }, 0x1000, 0);
+    try testing.expectEqual(Layout.row_contiguous, try layoutOf(unit_inner));
+
+    // Shape product overflowing i64 must be refused (kills wrapping *%= mutant where 2^90 wraps to 0).
+    const i64_overflow_wrap_match = makeFacts(
+        .bfloat16,
+        &.{ 2, 1 << 30, 1 << 30, 1 << 30 },
+        &.{ 0, @as(i64, 1) << 60, @as(i64, 1) << 30, 1 },
+        0x1000,
+        0,
+    );
+    try testing.expectError(Error.InvalidShape, layoutOf(i64_overflow_wrap_match));
+    const i64_overflow_strided = makeFacts(
+        .bfloat16,
+        &.{ 1 << 30, 1 << 30, 1 << 30 },
+        &.{ 99, 7, 1 },
+        0x1000,
+        0,
+    );
+    try testing.expectError(Error.InvalidShape, layoutOf(i64_overflow_strided));
+
+    // Verify every DType enum tag stays < 32 and maps to a unique power-of-two bit.
+    var seen_bits: u32 = 0;
+    for (std.enums.values(DType)) |dt| {
+        try testing.expect(@backingInt(dt) < 32);
+        const b = dt.bit();
+        try testing.expectEqual(@as(u32, 1) << @as(u5, @intCast(@backingInt(dt))), b);
+        try testing.expectEqual(@as(u32, 0), seen_bits & b);
+        seen_bits |= b;
+    }
 
     // Negative dim and ndim > MAX_DIMS fail closed.
     try testing.expectError(Error.InvalidShape, layoutOf(makeFacts(.bfloat16, &.{ 4, -1 }, null, 0x1000, 0)));

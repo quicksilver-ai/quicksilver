@@ -655,6 +655,29 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
             try std.testing.expectEqual(@as(usize, 0), r_ex.findings.items.len);
         }
         try std.testing.expectEqual(zc.ast.NON_NAME_BUILTIN_ARGS.len, exception_cases.len);
+
+        // Empty literal field lists `&.{}` in `@Struct` / `@Union` / `@Enum` pass (no false ZC-COMPUTED),
+        // while non-empty struct-init `&.{ .a = "ok" }` still fails closed with ZC-COMPUTED.
+        const empty_name_slices = [_][]const u8{
+            "pub const EmptyS = @Struct(.auto, null, &.{}, &.{}, &.{});\n",
+            "pub const EmptyU = @Union(.auto, null, &.{}, &.{}, &.{});\n",
+            "pub const EmptyE = @Enum(u8, .exhaustive, &.{}, &.{});\n",
+        };
+        const no_rows: []const zc.Row = &.{};
+        for (empty_name_slices) |es| {
+            try expectCleanParse(a, es);
+            var r_es = try zc.checkSource(a, "src/empty_meta.zig", es, no_rows, NO_ALLOW);
+            defer r_es.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r_es.findings.items.len);
+        }
+        {
+            const bad_struct_slice = "pub const BadS = @Struct(.auto, null, &.{ .a = \"ok\" }, &.{u32}, &.{.{}});\n";
+            try expectCleanParse(a, bad_struct_slice);
+            var r_bs = try zc.checkSource(a, "src/bad_meta.zig", bad_struct_slice, no_rows, NO_ALLOW);
+            defer r_bs.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r_bs.findings.items.len);
+            try std.testing.expectEqualStrings("ZC-COMPUTED", r_bs.findings.items[0].row_id);
+        }
     }
 
     // Non-literal argument in ANY builtin name position fails closed with ZC-COMPUTED.
@@ -1318,5 +1341,572 @@ test "robustness: iterative walk on deep nesting, single ZC-PARSE finding per fi
         var r_over = try zc.checkTree(a, io, over_path, empty_rows, NO_ALLOW);
         defer r_over.deinit(a);
         try expectSingleFinding(&r_over, "ZC-BYTES", 1, 1, "");
+    }
+}
+
+// ── Test 12: `ast.position` & `ast.tokenPosition` — parent classification & grouping rules ──
+
+fn expectTokenPos(a: std.mem.Allocator, src: []const u8, target_name: []const u8, want: zc.ast.Position) !void {
+    const src_z = try a.allocSentinel(u8, src.len, 0);
+    defer a.free(src_z);
+    @memcpy(src_z, src);
+    var tree = try std.zig.Ast.parse(a, src_z, .{ .mode = .zig });
+    defer tree.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+
+    var pm = try zc.ast.buildParents(a, &tree);
+    defer pm.deinit(a);
+
+    var toks = try zc.ast.collectNameTokens(a, &tree);
+    defer {
+        for (toks.items) |nt| a.free(nt.name);
+        toks.deinit(a);
+    }
+
+    var found: usize = 0;
+    for (toks.items) |nt| {
+        if (std.mem.eql(u8, nt.name, target_name)) {
+            found += 1;
+            const got = zc.ast.tokenPosition(&tree, &pm, nt.tok);
+            try std.testing.expectEqual(want, got);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), found);
+}
+
+test "ast.position: classifies parent roles, strips ONLY grouped_expression, distinguishes tuple vs named container fields" {
+    const a = std.testing.allocator;
+
+    try expectTokenPos(a, "pub const S = struct { tgt: usize = 0 };\n", "tgt", .container_field_decl);
+    try expectTokenPos(a, "pub const S = struct { x: tgt };\n", "tgt", .container_field_type);
+    try expectTokenPos(a, "pub const S = struct { tgt };\n", "tgt", .container_field_type);
+    try expectTokenPos(a, "pub const S = struct { x: usize align(tgt) };\n", "tgt", .container_field_align);
+    try expectTokenPos(a, "pub const S = struct { x: usize = tgt };\n", "tgt", .container_field_default);
+    try expectTokenPos(a, "pub const s = .{ .tgt = 0 };\n", "tgt", .struct_init_field_name);
+    try expectTokenPos(a, "pub const s = .{ .x = a.tgt };\n", "tgt", .struct_init_field_value);
+    try expectTokenPos(a, "pub const s = tgt{ .x = 0 };\n", "tgt", .struct_init_type);
+    try expectTokenPos(a, "pub const arr = .{a.tgt};\n", "tgt", .array_init_elem);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { const v = a.tgt; _ = v; }\n", "tgt", .var_init);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { a.tgt = 1; }\n", "tgt", .assign_lhs);
+    try expectTokenPos(a, "pub fn f(a: anytype, v: *usize) void { v.* = a.tgt; }\n", "tgt", .assign_rhs);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { a.tgt +|= 1; }\n", "tgt", .assign_compound_lhs);
+    try expectTokenPos(a, "pub fn f(a: anytype, v: *usize) void { v.* +|= a.tgt; }\n", "tgt", .assign_compound_rhs);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { a.tgt(); }\n", "tgt", .call_callee);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { g(a.tgt); }\n", "tgt", .call_arg);
+    try expectTokenPos(a, "pub fn f(a: anytype) usize { return @as(usize, a.tgt); }\n", "tgt", .builtin_arg);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { _ = a.tgt.sub; }\n", "tgt", .field_access_base);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { _ = a.tgt[0]; }\n", "tgt", .index_base);
+    try expectTokenPos(a, "pub fn f(a: anytype, arr: []u8) u8 { return arr[a.tgt]; }\n", "tgt", .index_key);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { _ = a.tgt[0..1]; }\n", "tgt", .slice_base);
+    try expectTokenPos(a, "pub fn f(a: anytype, arr: []u8) []u8 { return arr[0..a.tgt]; }\n", "tgt", .slice_bound);
+    try expectTokenPos(a, "pub fn f(a: anytype) bool { return a.tgt < 10; }\n", "tgt", .compare);
+    try expectTokenPos(a, "pub fn f(a: anytype) bool { return (((a.tgt))) >= 10; }\n", "tgt", .compare);
+    try expectTokenPos(a, "pub fn f(a: anytype) usize { return a.tgt +| 1; }\n", "tgt", .binop_arith);
+    try expectTokenPos(a, "pub fn f(a: anytype) usize { return (((@field(a, \"tgt\")))) +| 1; }\n", "tgt", .binop_arith);
+    try expectTokenPos(a, "pub fn f(a: anytype) usize { return a.tgt & 15; }\n", "tgt", .binop_bitwise);
+    try expectTokenPos(a, "pub fn f(a: anytype) bool { return a.tgt and true; }\n", "tgt", .binop_bool);
+    try expectTokenPos(a, "pub fn f(a: anytype) usize { return a.tgt orelse 0; }\n", "tgt", .binop_other);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { _ = &a.tgt; }\n", "tgt", .unary_address_of);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { _ = a.tgt.*; }\n", "tgt", .unary_deref);
+    try expectTokenPos(a, "pub fn f(a: anytype) !void { _ = try a.tgt; }\n", "tgt", .unary_try);
+    try expectTokenPos(a, "pub fn f(a: anytype) bool { return !a.tgt; }\n", "tgt", .unary_other);
+    try expectTokenPos(a, "pub fn f(a: anytype) usize { return (a.tgt catch 0); }\n", "tgt", .catch_lhs);
+    try expectTokenPos(a, "pub fn f(a: anytype, e: anytype) usize { return e catch a.tgt; }\n", "tgt", .catch_rhs);
+    try expectTokenPos(a, "pub fn f(a: anytype) usize { return (a.tgt); }\n", "tgt", .return_val);
+    try expectTokenPos(a, "pub fn f(a: anytype) usize { return blk: { break :blk a.tgt; }; }\n", "tgt", .break_or_continue_val);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { defer a.tgt; }\n", "tgt", .defer_or_errdefer);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { if (a.tgt) {} }\n", "tgt", .if_cond);
+    try expectTokenPos(a, "pub fn f(a: anytype, c: bool) usize { return if (c) a.tgt else 0; }\n", "tgt", .if_branch);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { while (a.tgt) break; }\n", "tgt", .while_part);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { for (a.tgt) |_| {} }\n", "tgt", .for_part);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { switch (a.tgt) { else => {} } }\n", "tgt", .switch_cond);
+    try expectTokenPos(a, "pub fn f(a: anytype, k: u8) usize { return switch (k) { else => a.tgt }; }\n", "tgt", .switch_case);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { a.tgt; }\n", "tgt", .block_stmt);
+    try expectTokenPos(a, "pub fn f() type { return *tgt; }\n", "tgt", .type_expr);
+    try expectTokenPos(a, "pub fn f(a: anytype) void { var x: usize = 0; x, _ = a.tgt; }\n", "tgt", .destructure);
+    try expectTokenPos(a, "pub fn f(tgt: usize) void {}\n", "tgt", .decl_other);
+
+    // Non-grouping wrapper is NEVER stripped: `@as(usize, a.tgt) >= 10` is `.builtin_arg`, NOT `.compare`.
+    try expectTokenPos(a, "pub fn f(a: anytype) bool { return @as(usize, a.tgt) >= 10; }\n", "tgt", .builtin_arg);
+}
+
+// ── Test 13: Inverted `no_binop_on_field` fixtures + template property test ──
+
+test "no_binop_on_field: inverted position checks, exact line:col, passing controls, and template property test" {
+    const a = std.testing.allocator;
+    const rows = [_]zc.Row{.{
+        .id = "BO-1",
+        .added_by = "op-args-1b",
+        .scope = &.{"src/"},
+        .owners = &.{.{ .path = "src/owner.zig" }},
+        .rule = .{ .no_binop_on_field = .{ .fields = &.{"byte_offset"} } },
+    }};
+
+    const Case = struct { src: []const u8, line: u32, col: u32, decl: []const u8 };
+    const cases = [_]Case{
+        .{ .src = "pub fn f(a: anytype, n: usize) usize {\n    return a.byte_offset +| n;\n}\n", .line = 2, .col = 14, .decl = "f" },
+        .{ .src = "pub fn f(a: anytype, n: usize) void {\n    a.byte_offset +|= n;\n}\n", .line = 2, .col = 7, .decl = "f" },
+        .{ .src = "pub fn f(a: anytype, n: usize) usize {\n    return (((a.byte_offset))) +| n;\n}\n", .line = 2, .col = 17, .decl = "f" },
+        .{ .src = "pub fn f(a: anytype, n: usize) usize {\n    return @field(a, \"byte_offset\") +| n;\n}\n", .line = 2, .col = 22, .decl = "f" },
+        .{ .src = "pub fn f(a: anytype, n: usize) usize {\n    return a.@\"byte_offset\" +| n;\n}\n", .line = 2, .col = 14, .decl = "f" },
+        .{ .src = "pub fn f(a: anytype) usize {\n    const o = a.byte_offset;\n    return o;\n}\n", .line = 2, .col = 17, .decl = "f" },
+        .{ .src = "pub fn f(a: anytype) usize {\n    return addSat(a.byte_offset, 1);\n}\n", .line = 2, .col = 21, .decl = "f" },
+        .{ .src = "pub fn f(a: anytype) usize {\n    return (a.byte_offset & 0xff) +| 1;\n}\n", .line = 2, .col = 15, .decl = "f" },
+        .{ .src = "pub fn f(a: anytype) usize {\n    const s = .{ .other = a.byte_offset };\n    return s.other;\n}\n", .line = 2, .col = 29, .decl = "f" },
+        .{ .src = "pub const BadTuple = struct {\n    byte_offset,\n};\n", .line = 2, .col = 5, .decl = "BadTuple" },
+    };
+
+    const owner_src = "pub fn compute(a: anytype, n: usize) usize { return a.byte_offset +| n; }\n";
+    for (cases) |c| {
+        try expectCleanParse(a, c.src);
+        var state = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer state.deinit(a);
+        var report: zc.Report = .{};
+        defer report.deinit(a);
+        try zc.rules.checkBytes(a, "src/owner.zig", owner_src, &rows, NO_ALLOW, &state, &report);
+        try zc.rules.checkBytes(a, "src/bad.zig", c.src, &rows, NO_ALLOW, &state, &report);
+        try state.finalize(a, &rows, NO_ALLOW, &report);
+        try expectSingleFinding(&report, "BO-1", c.line, c.col, c.decl);
+    }
+
+    // Passing controls: container field decl, struct-init field name (including grouped struct init & quoted ident), comments, strings, owner.
+    {
+        const clean =
+            \\// a.byte_offset +| n
+            \\pub const S = struct {
+            \\    byte_offset: usize = 0,
+            \\};
+            \\pub fn initView() S {
+            \\    const s1: S = .{ .byte_offset = (0) };
+            \\    const s2: S = (.{ .@"byte_offset" = 4 });
+            \\    _ = "byte_offset";
+            \\    return if (true) s1 else s2;
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, clean);
+        var state = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer state.deinit(a);
+        var report: zc.Report = .{};
+        defer report.deinit(a);
+        try zc.rules.checkBytes(a, "src/owner.zig", owner_src, &rows, NO_ALLOW, &state, &report);
+        try zc.rules.checkBytes(a, "src/clean.zig", clean, &rows, NO_ALLOW, &state, &report);
+        try state.finalize(a, &rows, NO_ALLOW, &report);
+        try std.testing.expectEqual(@as(usize, 0), report.findings.items.len);
+    }
+
+    // Positive grouping property: when `.compare` is explicitly in `passing_positions`,
+    // `(((x.byte_offset))) >= max` passes while `@as(usize, x.byte_offset) >= max` fails.
+    {
+        const cmp_rows = [_]zc.Row{.{
+            .id = "BO-CMP",
+            .added_by = "op-args-1b",
+            .scope = &.{"src/"},
+            .rule = .{ .no_binop_on_field = .{
+                .fields = &.{"byte_offset"},
+                .passing_positions = &.{ .container_field_decl, .struct_init_field_name, .compare },
+            } },
+        }};
+        const ok_grp = "pub fn f(x: anytype, max: usize) bool { return (((x.byte_offset))) >= max; }\n";
+        try expectCleanParse(a, ok_grp);
+        var r_ok = try zc.checkSource(a, "src/ok.zig", ok_grp, &cmp_rows, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+        const bad_cast = "pub fn f(x: anytype, max: usize) bool { return @as(usize, x.byte_offset) >= max; }\n";
+        try expectCleanParse(a, bad_cast);
+        var r_bad = try zc.checkSource(a, "src/bad.zig", bad_cast, &cmp_rows, NO_ALLOW);
+        defer r_bad.deinit(a);
+        try expectSingleFinding(&r_bad, "BO-CMP", 1, 61, "f");
+
+        // Under the default `no_binop_on_field` passing_positions (no `.compare`), a compare fails.
+        const def_rows = [_]zc.Row{.{
+            .id = "BO-DEF",
+            .added_by = "op-args-1b",
+            .scope = &.{"src/"},
+            .rule = .{ .no_binop_on_field = .{ .fields = &.{"byte_offset"} } },
+        }};
+        var r_def_cmp = try zc.checkSource(a, "src/bad_cmp.zig", ok_grp, &def_rows, NO_ALLOW);
+        defer r_def_cmp.deinit(a);
+        try expectSingleFinding(&r_def_cmp, "BO-DEF", 1, 53, "f");
+    }
+
+    // Template property test across operand wrappers E, receiver wrappers R, position slots P, and aliases.
+    {
+        const prop_rows = [_]zc.Row{.{
+            .id = "PROP-BO",
+            .added_by = "op-args-1b",
+            .scope = &.{"src/"},
+            .rule = .{ .no_binop_on_field = .{ .fields = &.{"byte_offset"} } },
+        }};
+
+        const e_wrappers = [_][]const u8{
+            "({s})",
+            "{s}.*",
+            "{s}.?",
+            "&{s}",
+            "comptime {s}",
+            "nosuspend {s}",
+            "@as(usize, {s})",
+            "@intCast({s})",
+            "@truncate({s})",
+            "@bitCast({s})",
+            "blk: {{ break :blk {s}; }}",
+            "if (c) {s} else other",
+            "switch (tag) {{ 0 => {s}, else => other }}",
+            "opt orelse {s}",
+            "err_v catch {s}",
+            ".{{{s}}}",
+            "{s} +| n",
+            "{s} + n",
+        };
+        inline for (e_wrappers) |wrap| {
+            const expr = try std.fmt.allocPrint(a, wrap, .{"a.byte_offset"});
+            defer a.free(expr);
+            const src = try std.fmt.allocPrint(a, "pub fn t(a: anytype) void {{ _ = {s}; }}\n", .{expr});
+            defer a.free(src);
+            try expectCleanParse(a, src);
+            var r = try zc.checkSource(a, "src/prop_bo.zig", src, &prop_rows, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("PROP-BO", r.findings.items[0].row_id);
+        }
+
+        const r_wrappers = [_][]const u8{
+            "getT().byte_offset",
+            "arr[0].byte_offset",
+            "(if (c) t1 else t2).byte_offset",
+            "(opt orelse t1).byte_offset",
+            "(try getErr()).byte_offset",
+            "@field(getT(), \"byte_offset\")",
+            "@field(arr[0], \"byte_offset\")",
+        };
+        for (r_wrappers) |rexpr| {
+            const src = try std.fmt.allocPrint(a, "pub fn t() !void {{ _ = {s} +| 1; }}\n", .{rexpr});
+            defer a.free(src);
+            try expectCleanParse(a, src);
+            var r = try zc.checkSource(a, "src/prop_bo_r.zig", src, &prop_rows, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("PROP-BO", r.findings.items[0].row_id);
+        }
+
+        const p_templates = [_][]const u8{
+            "pub fn t(a: anytype) void {{ const v = {s}; _ = v; }}\n",
+            "pub fn t(a: anytype) void {{ var v = {s}; _ = v; }}\n",
+            "pub fn t(a: anytype) void {{ var v: usize = 0; v = {s}; _ = v; }}\n",
+            "pub fn t(a: anytype) void {{ sink({s}); }}\n",
+            "pub fn t(a: anytype) void {{ const s = .{{ .f = {s} }}; _ = s; }}\n",
+            "pub fn t(a: anytype) void {{ const arr2 = .{{{s}}}; _ = arr2; }}\n",
+            "pub fn t(a: anytype) void {{ _ = {s}; }}\n",
+            "pub fn t(a: anytype) void {{ defer _ = {s}; }}\n",
+            "pub fn t(a: anytype) void {{ errdefer _ = {s}; }}\n",
+            "pub fn t(a: anytype) void {{ switch ({s}) {{ else => {{}} }} }}\n",
+            "pub fn t(a: anytype) void {{ _ = outer: {{ break :outer {s}; }}; }}\n",
+            "pub fn t(a: anytype) void {{ @call(.auto, sink, .{{{s}}}); }}\n",
+            "pub fn t(a: anytype) void {{ const al = {s}; sink(al); }}\n",
+            "pub fn t(a: anytype) void {{ if ({s}) |al| sink(al); }}\n",
+            "pub fn t(a: anytype) void {{ const al, const b = .{{ {s}, 0 }}; sink(al); _ = b; }}\n",
+        };
+        inline for (p_templates) |ptmpl| {
+            const src = try std.fmt.allocPrint(a, ptmpl, .{"a.byte_offset"});
+            defer a.free(src);
+            try expectCleanParse(a, src);
+            var r = try zc.checkSource(a, "src/prop_bo_p.zig", src, &prop_rows, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("PROP-BO", r.findings.items[0].row_id);
+        }
+    }
+}
+
+// ── Test 14: `fn_requires` (change 4b + OA-V2 forms and fail-closed checks) ──
+
+test "fn_requires: valid forms pass; fail-closed on anytype, aliases, pointer forms, missing validate, post-validate predicates, and bad forwards" {
+    const a = std.testing.allocator;
+    const rows = [_]zc.Row{.{
+        .id = "FN-REQ",
+        .added_by = "op-args-1b",
+        .scope = &.{"src/"},
+        .rule = .{
+            .fn_requires = .{
+                .param_type = "Encoder",
+                .before = &.{"pickRoute"},
+                .first = "op_contract.validate",
+                .require_route_switch = true,
+                .forbidden_after = &.{ "isRowContiguous", "isMlxMathOrder", "supportsNax", "getNaxOpPso" },
+                .forbid_vt_kind_after = true,
+            },
+        },
+    }};
+
+    // 1. Passing forms: Form 1 (route + facts + validate + 1 switch(v.route)), Form 1 without `before`,
+    //    Form 2 (direct + transitive same-file forward), Form 3 (guarded forward inline & block),
+    //    plus unselected pub fn and `const Step = struct { enc: *Encoder };` (NOT a type alias).
+    {
+        const ok_src =
+            \\const op_contract = @import("op_contract");
+            \\const Encoder = @import("encoder.zig").Encoder;
+            \\pub const Step = struct { enc: *Encoder };
+            \\pub fn helperNoEnc(x: u32) u32 { return x + 1; }
+            \\pub fn validDirect(dev: u32, enc: *Encoder, x: u32) !void {
+            \\    const r = try pickRoute(dev);
+            \\    const facts: op_contract.Facts(Arg) = .init(.{
+            \\        .x = x.facts(),
+            \\        .w = if (x != 0) x.facts() else null,
+            \\    });
+            \\    const v = try op_contract.validate(&c, r, &facts, {});
+            \\    switch (v.route) {
+            \\        .metal => try dispatchMetal(dev, enc, v),
+            \\    }
+            \\}
+            \\pub fn validNoBefore(enc: *Encoder, x: u32) !void {
+            \\    const facts = op_contract.Facts(Arg).init(.{ .x = x.facts() });
+            \\    const v = try op_contract.validate(&c, .metal, &facts, {});
+            \\    switch (v.route) {
+            \\        .metal => try dispatchMetal(enc, v),
+            \\    }
+            \\}
+            \\pub fn validForward(dev: u32, enc: *Encoder, x: u32) !void {
+            \\    return validDirect(dev, enc, x);
+            \\}
+            \\pub fn validTransitiveForward(dev: u32, enc: *Encoder, x: u32) !void {
+            \\    return try validForward(dev, enc, x);
+            \\}
+            \\pub fn validGuardedBlock(dev: u32, enc: *Encoder, x: u32, n: u32) !void {
+            \\    if (n <= 1) {
+            \\        return validDirect(dev, enc, x);
+            \\    }
+            \\    const r = try pickRoute(dev);
+            \\    const v = try op_contract.validate(&c, r, &facts, {});
+            \\    switch (v.route) {
+            \\        .metal => try dispatchMetal(dev, enc, v),
+            \\    }
+            \\}
+            \\pub fn validGuardedInline(dev: u32, enc: *Encoder, x: u32, n: u32) !void {
+            \\    if (n <= 1) return try validDirect(dev, enc, x);
+            \\    const v = try op_contract.validate(&c, .metal, &facts, {});
+            \\    switch (v.route) {
+            \\        .metal => try dispatchMetal(dev, enc, v),
+            \\    }
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, ok_src);
+        var r = try zc.checkSource(a, "src/ok.zig", ok_src, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Fail-closed parameter checks: anytype, aliases (direct/transitive/@field), and non-canonical pointers.
+    //    Every case has an otherwise valid validate+switch body and asserts the parameter-refusal diagnostic
+    //    so none can pass by tripping a body check instead.
+    const valid_body =
+        " { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v) } }\n";
+    const BadParamCase = struct { src: []const u8, msg_sub: []const u8 };
+    const bad_param_cases = [_]BadParamCase{
+        .{ .src = "pub fn badAnytype(x: anytype) !void { _ = x; }\n", .msg_sub = "anytype" },
+        .{ .src = "const E = Encoder;\npub fn badAlias(enc: *E) !void" ++ valid_body, .msg_sub = "alias" },
+        .{ .src = "const E = Encoder;\nconst E2 = *E;\npub fn badTransAlias(enc: E2) !void" ++ valid_body, .msg_sub = "alias" },
+        .{ .src = "const E = @field(enc_mod, \"Encoder\");\npub fn badFieldAlias(enc: *E) !void" ++ valid_body, .msg_sub = "alias" },
+        .{ .src = "const E = if (true) Encoder else void;\npub fn badIfAlias(enc: *E) !void" ++ valid_body, .msg_sub = "alias" },
+        .{ .src = "pub fn badConstPtr(enc: *const Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badQualPtr(enc: *metal.Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badOptPtr(enc: ?*Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badManyPtr(enc: [*]Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badSlice(enc: []Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badByVal(enc: Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badAlignPtr(enc: *align(8) Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
+        .{ .src = "pub extern fn badExtern(enc: *Encoder) void;\n", .msg_sub = "body" },
+    };
+    for (bad_param_cases) |tc| {
+        try expectCleanParse(a, tc.src);
+        var r = try zc.checkSource(a, "src/bad_p.zig", tc.src, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("FN-REQ", r.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, tc.msg_sub) != null);
+    }
+
+    // 3. Failing body checks: missing validate, aliased op_contract, mismatched route var, unlisted pre-validate
+    //    call/var, missing/duplicate/wrong switch, post-validate predicates, `.vt.kind`, and forbidden forwards.
+    const valid_helper =
+        "pub fn okTarget(enc: *Encoder) !void {\n" ++
+        "    const v = try op_contract.validate(&c, .metal, &facts, {});\n" ++
+        "    switch (v.route) { .metal => try run(enc, v) }\n" ++
+        "}\n";
+
+    const bad_body_cases = [_][]const u8{
+        // Missing validate
+        "pub fn bad(enc: *Encoder) void { _ = enc; }\n",
+        // Import alias for op_contract
+        "const oc = op_contract;\npub fn bad(enc: *Encoder) !void { const v = try oc.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => _ = enc } }\n",
+        // Route variable mismatch between route fn and validate (enum literal and different identifier)
+        "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => _ = enc } _ = r; }\n",
+        "pub fn bad(dev: u32, enc: *Encoder, other: u32) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, other, &facts, {}); switch (v.route) { .metal => _ = enc } _ = r; }\n",
+        // Unlisted call / `.vt` access / enc reference / mutable var before validate
+        "pub fn bad(enc: *Encoder) !void { sneaky(enc); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
+        "pub fn bad(dev: u32, enc: *Encoder) !void { const vt = dev.vt; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => { _ = enc; _ = vt; } } }\n",
+        "pub fn bad(enc: *Encoder) !void { const x = enc; _ = x; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
+        "pub fn bad(enc: *Encoder) !void { var x: u32 = 0; x = 1; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => _ = enc } }\n",
+        // Unbound validate (no `const v = ...`)
+        "pub fn bad(enc: *Encoder) !void { _ = try op_contract.validate(&c, .metal, &facts, {}); _ = enc; }\n",
+        // Zero switch(v.route)
+        "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = enc; _ = v; }\n",
+        // Switch on unvalidated route `r` instead of `v.route`
+        "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, r, &facts, {}); switch (r) { .metal => _ = enc } _ = v; }\n",
+        // Two top-level switch(v.route) statements, and one top-level plus a nested second switch(v.route)
+        "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } switch (v.route) { .metal => _ = enc } }\n",
+        "pub fn bad(enc: *Encoder, flag: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => { if (flag) { switch (v.route) { .metal => _ = enc } } } } }\n",
+        // Nested switch(v.route) inside if
+        "pub fn bad(enc: *Encoder, c: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (c) { switch (v.route) { .metal => _ = enc } } }\n",
+        // Post-validate route predicates & dev.vt.kind
+        "pub fn bad(enc: *Encoder, x: anytype) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (x.isRowContiguous()) {} switch (v.route) { .metal => _ = enc } }\n",
+        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (isMlxMathOrder(dev)) {} switch (v.route) { .metal => _ = enc } }\n",
+        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (supportsNax(dev)) {} switch (v.route) { .metal => _ = enc } }\n",
+        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = getNaxOpPso(dev); switch (v.route) { .metal => _ = enc } }\n",
+        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (dev.vt.kind == .metal) {} switch (v.route) { .metal => _ = enc } }\n",
+        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); const vt = dev.vt; if (vt.kind == .metal) {} switch (v.route) { .metal => _ = enc } }\n",
+        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = @field(dev, \"vt\"); switch (v.route) { .metal => _ = enc } }\n",
+        // Guarded forward with forbidden predicate / .vt in condition
+        valid_helper ++ "pub fn bad(enc: *Encoder, dev: u32) !void { if (dev.vt.kind == .cuda) return okTarget(enc); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
+        // Cross-file forward, method forward, private-helper forward, guarded forward with else
+        "pub fn bad(enc: *Encoder) !void { return other.okTarget(enc); }\n",
+        "pub fn bad(self: *S, enc: *Encoder) !void { return self.okTarget(enc); }\n",
+        "fn priv(enc: *Encoder) void { _ = enc; }\npub fn bad(enc: *Encoder) void { return priv(enc); }\n",
+        valid_helper ++ "pub fn bad(enc: *Encoder, c: bool) !void { if (c) return okTarget(enc) else return; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
+    };
+
+    for (bad_body_cases) |src| {
+        try expectCleanParse(a, src);
+        var r = try zc.checkSource(a, "src/bad_b.zig", src, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        // Check that `bad` failed with `FN-REQ` (ignore any extra findings if none expected; exact 1 finding).
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("FN-REQ", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("bad", r.findings.items[0].decl);
+    }
+
+    // Cyclic forward chain `a -> b -> a` fails both functions (no infinite loop).
+    {
+        const cycle_src =
+            \\pub fn cycA(enc: *Encoder) !void { return cycB(enc); }
+            \\pub fn cycB(enc: *Encoder) !void { return cycA(enc); }
+            \\
+        ;
+        try expectCleanParse(a, cycle_src);
+        var r = try zc.checkSource(a, "src/cycle.zig", cycle_src, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), r.findings.items.len);
+        try std.testing.expectEqualStrings("FN-REQ", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("FN-REQ", r.findings.items[1].row_id);
+    }
+}
+
+// ── Test 15: Live OA-V1 / OA-V1-W / OA-V2 row checks ──
+
+test "OA-V1, OA-V1-W, OA-V2: validate* camel_prefix semantics and witness construction refusal" {
+    const a = std.testing.allocator;
+
+    // 1. OA-V1 `camel_prefix = "validate"` passes `validate` and non-uppercase continuations
+    //    (`validated`, `validate_X`, `validate2X`), and catches both `validateRope` and `validateInputs`.
+    {
+        var oa_v1: ?zc.Row = null;
+        for (zc.table.rows) |row| {
+            if (std.mem.eql(u8, row.id, "OA-V1")) {
+                oa_v1 = row;
+                break;
+            }
+        }
+        var row_no_allow = oa_v1.?;
+        row_no_allow.allow = &.{};
+        const single = [_]zc.Row{row_no_allow};
+
+        const src_ok =
+            \\pub fn f() !void {
+            \\    _ = try op_contract.validate(&c, r, &facts, {});
+            \\    const validated = true;
+            \\    const validate_X = 1;
+            \\    const validate2X = 2;
+            \\    _ = .{ validated, validate_X, validate2X };
+            \\}
+            \\
+        ;
+        var st_ok = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st_ok.deinit(a);
+        var rep_ok: zc.Report = .{};
+        defer rep_ok.deinit(a);
+        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub fn validate() void {}\n", &single, NO_ALLOW, &st_ok, &rep_ok);
+        try zc.rules.checkBytes(a, "src/ops.zig", src_ok, &single, NO_ALLOW, &st_ok, &rep_ok);
+        try st_ok.finalize(a, &single, NO_ALLOW, &rep_ok);
+        try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
+
+        for ([_][]const u8{ "validateRope", "validateInputs" }) |bad_name| {
+            const src_bad = try std.fmt.allocPrint(a, "pub fn {s}() void {{}}\n", .{bad_name});
+            defer a.free(src_bad);
+            var st_bad = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st_bad.deinit(a);
+            var rep_bad: zc.Report = .{};
+            defer rep_bad.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub fn validate() void {}\n", &single, NO_ALLOW, &st_bad, &rep_bad);
+            try zc.rules.checkBytes(a, "src/ops.zig", src_bad, &single, NO_ALLOW, &st_bad, &rep_bad);
+            try st_bad.finalize(a, &single, NO_ALLOW, &rep_bad);
+            try expectSingleFinding(&rep_bad, "OA-V1", 1, 8, bad_name);
+        }
+    }
+
+    // 2. OA-V1-W refuses forging `._witness = .{}` outside `src/op_contract/root.zig`.
+    {
+        var oa_w: ?zc.Row = null;
+        for (zc.table.rows) |row| {
+            if (std.mem.eql(u8, row.id, "OA-V1-W")) {
+                oa_w = row;
+                break;
+            }
+        }
+        const single = [_]zc.Row{oa_w.?};
+        const forge = "pub fn forge() V { return .{ .route = .metal, .dims = .{}, ._witness = .{} }; }\n";
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "const ValidateWitness = struct {};\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/ext/llm.zig", forge, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try expectSingleFinding(&rep, "OA-V1-W", 1, 61, "forge");
+    }
+
+    // 3. Live OA-V2 row accepts a valid E01-shaped op in `src/ops.zig` and refuses a missing-validate op.
+    {
+        var oa_v2: ?zc.Row = null;
+        for (zc.table.rows) |row| {
+            if (std.mem.eql(u8, row.id, "OA-V2")) {
+                oa_v2 = row;
+                break;
+            }
+        }
+        var row_no_allow = oa_v2.?;
+        row_no_allow.allow = &.{};
+        const single = [_]zc.Row{row_no_allow};
+
+        const valid_op =
+            \\pub fn okOp(dev: u32, enc: *Encoder, x: u32) !void {
+            \\    const r = try rmsNormResidualRoute(dev, x);
+            \\    const facts: op_contract.Facts(Arg) = .init(.{ .x = x.facts() });
+            \\    const v = try op_contract.validate(&c, r, &facts, {});
+            \\    switch (v.route) {
+            \\        .metal => try run(dev, enc, v),
+            \\    }
+            \\}
+            \\
+        ;
+        var r_ok = try zc.checkSource(a, "src/ops.zig", valid_op, &single, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+        const bad_op = "pub fn badOp(enc: *Encoder) void { _ = enc; }\n";
+        var r_bad = try zc.checkSource(a, "src/ops.zig", bad_op, &single, NO_ALLOW);
+        defer r_bad.deinit(a);
+        try expectSingleFinding(&r_bad, "OA-V2", 1, 8, "badOp");
     }
 }
