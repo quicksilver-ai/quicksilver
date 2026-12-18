@@ -15,6 +15,10 @@ LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
 DARKBLOOM_ALLOWLIST_FILE = "darkbloom-route.yml".freeze
 DARKBLOOM_ALLOWLIST_STEP = "jobs.select.steps[Choose a Darkbloom or fallback runner for each lane]".freeze
 DARKBLOOM_ALLOWED_OUTPUTS = %w["$issued" "$body"].freeze
+DEFAULT_PINS_FILE = File.expand_path("ci/pins.tsv", __dir__).freeze
+PIN_NAME_RE = /\A[a-z0-9][a-z0-9._-]*\z/
+SHA256_RE = /\A[0-9a-f]{64}\z/
+FORBIDDEN_FETCH_ENV_VARS = %w[FETCH_PINNED_PINS_FILE FETCH_PINNED_HOST CURL_CA_BUNDLE].freeze
 FORBIDDEN_DOWNLOAD_PATTERNS = [
   [/(?<![\w-])wget(?![\w-])/, "direct wget is forbidden; use scripts/ci/fetch-pinned.sh"],
   [/(?<![\w-])aria2c(?![\w-])/, "direct aria2c is forbidden; use scripts/ci/fetch-pinned.sh"],
@@ -23,7 +27,81 @@ FORBIDDEN_DOWNLOAD_PATTERNS = [
   [/(?<![\w-])gh\s+release\s+download(?![\w-])/, "gh release download is forbidden; use scripts/ci/fetch-pinned.sh"],
   [/(?<![\w-])uv\s+pip(?![\w-])/, "uv pip is forbidden; use python3 -m pip install --require-hashes"],
   [/(?<![\w-])-[A-Za-z]*mpip(?![\w-])/, "compact -mpip is forbidden; use python3 -m pip install --require-hashes"],
+  [/(?<![\w-])(?:FETCH_PINNED_PINS_FILE|FETCH_PINNED_HOST|CURL_CA_BUNDLE)(?![\w-])/, "overriding fetch-pinned.sh pins/host/CA env vars is forbidden in workflows"],
 ].freeze
+
+def load_pins(pins_path, errs)
+  names = {}
+  seen_keys = {}
+  begin
+    st = File.stat(pins_path)
+  rescue SystemCallError => e
+    errs << "#{pins_path}: cannot stat pins file: #{e.message}"
+    return names
+  end
+  unless st.file?
+    errs << "#{pins_path}: pins file is not a regular file"
+    return names
+  end
+  begin
+    content = File.read(pins_path)
+  rescue SystemCallError, IOError => e
+    errs << "#{pins_path}: cannot read pins file: #{e.message}"
+    return names
+  end
+
+  header_seen = false
+  content.each_line.with_index(1) do |raw_line, line_no|
+    line = raw_line.chomp.delete_suffix("\r")
+    next if line.empty? || line.start_with?("#")
+    unless header_seen
+      if line != "name\thost\turl\tsha256"
+        errs << "#{pins_path}:#{line_no}: invalid header (expected name<TAB>host<TAB>url<TAB>sha256)"
+        return {}
+      end
+      header_seen = true
+      next
+    end
+    cols = line.split("\t", -1)
+    if cols.length != 4 || cols.any?(&:empty?)
+      errs << "#{pins_path}:#{line_no}: expected 4 non-empty tab-separated columns"
+      next
+    end
+    name, host, url, sha = cols
+    unless PIN_NAME_RE.match?(name)
+      errs << "#{pins_path}:#{line_no}: invalid pin name #{name.inspect}"
+      next
+    end
+    unless url.start_with?("https://")
+      errs << "#{pins_path}:#{line_no}: URL must start with https:// (got #{url.inspect})"
+      next
+    end
+    unless SHA256_RE.match?(sha)
+      errs << "#{pins_path}:#{line_no}: SHA256 must be 64 lowercase hex (got #{sha.inspect})"
+      next
+    end
+    key = [name, host]
+    if seen_keys[key]
+      errs << "#{pins_path}:#{line_no}: duplicate (name, host) row #{name.inspect} #{host.inspect}"
+      next
+    end
+    seen_keys[key] = true
+    names[name] = true
+  end
+
+  errs << "#{pins_path}: missing header or rows" unless header_seen && !names.empty?
+  names
+end
+
+def check_env_map(file, key_path, env_obj, errs)
+  return unless env_obj.is_a?(Hash)
+  env_obj.each_key do |k|
+    ks = k.to_s
+    if FORBIDDEN_FETCH_ENV_VARS.include?(ks)
+      errs << "#{file}: #{key_path}.env.#{ks}: overriding fetch-pinned.sh env var is forbidden"
+    end
+  end
+end
 
 def real_dir?(path)
   File.lstat(path).directory?
@@ -188,24 +266,17 @@ def strip_shell_comment(line)
   line
 end
 
-def check_step_downloads(file, key_path, run_script, errs)
+def check_step_downloads(file, key_path, run_script, pin_names, errs)
   return unless run_script.is_a?(String)
   allow_darkbloom_curl =
     File.basename(file) == DARKBLOOM_ALLOWLIST_FILE && key_path == DARKBLOOM_ALLOWLIST_STEP
   joined = run_script.gsub(/\\\r?\n/, " ")
   clean_lines = []
-  empty_vars = {}
 
   joined.each_line do |raw_line|
     line = strip_shell_comment(raw_line).strip
     next if line.empty?
     clean_lines << line
-
-    if line =~ /\A(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(""|''|\s*\z)/
-      empty_vars[Regexp.last_match(1)] = true
-    elsif line =~ /\A(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\S+/
-      empty_vars.delete(Regexp.last_match(1))
-    end
   end
 
   body = clean_lines.join("\n")
@@ -241,36 +312,51 @@ def check_step_downloads(file, key_path, run_script, errs)
       script_idx = tokens.index { |t| t.end_with?("scripts/ci/fetch-pinned.sh") }
       if script_idx
         fetch_args = tokens[(script_idx + 1)..] || []
-        if fetch_args.length != 3 || fetch_args.any?(&:empty?)
-          errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires URL SHA256 OUT (got #{fetch_args.inspect})"
-        else
-          url_arg, sha_arg, _out_arg = fetch_args
-          if !url_arg.include?("$") && !url_arg.start_with?("https://")
-            errs << "#{file}: #{key_path}.run: fetch-pinned.sh URL must start with https:// (got #{url_arg.inspect})"
-          end
-          if !sha_arg.include?("$")
-            unless sha_arg.match?(/\A[0-9a-f]{64}\z/)
-              errs << "#{file}: #{key_path}.run: fetch-pinned.sh SHA256 must be 64 lowercase hex (got #{sha_arg.inspect})"
+        if fetch_args.empty? || fetch_args.any?(&:empty?)
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires <name> [out] or --sha256 <name> (got #{fetch_args.inspect})"
+        elsif fetch_args.any? { |a| a.include?("://") }
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline URL (got #{fetch_args.inspect})"
+        elsif fetch_args.any? { |a| a.match?(/\A[0-9a-fA-F]{64}\z/) }
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline SHA256 (got #{fetch_args.inspect})"
+        elsif fetch_args[0] == "--sha256"
+          if fetch_args.length != 2
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh --sha256 requires exactly <name> (got #{fetch_args.inspect})"
+          else
+            pin_arg = fetch_args[1]
+            if pin_arg.include?("$") || !PIN_NAME_RE.match?(pin_arg)
+              errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name must be a literal pin from scripts/ci/pins.tsv (got #{pin_arg.inspect})"
+            elsif !pin_names[pin_arg]
+              errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name #{pin_arg.inspect} is not in scripts/ci/pins.tsv"
             end
-          elsif sha_arg =~ /\A\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?\z/ && empty_vars[Regexp.last_match(1)]
-            errs << "#{file}: #{key_path}.run: fetch-pinned.sh SHA256 variable #{sha_arg} is empty"
+          end
+        elsif fetch_args[0].start_with?("-")
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh unknown option #{fetch_args[0].inspect}"
+        elsif fetch_args.length > 2
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh takes only <name> [out] (got #{fetch_args.inspect})"
+        else
+          pin_arg = fetch_args[0]
+          if pin_arg.include?("$") || !PIN_NAME_RE.match?(pin_arg)
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name must be a literal pin from scripts/ci/pins.tsv (got #{pin_arg.inspect})"
+          elsif !pin_names[pin_arg]
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin name #{pin_arg.inspect} is not in scripts/ci/pins.tsv"
           end
         end
       end
 
-      if seg.match?(/(?<![\w-])pip3?\s+install(?![\w-])/) && !tokens.include?("--require-hashes")
-        errs << "#{file}: #{key_path}.run: pip install must pass --require-hashes"
+      if seg.match?(/(?<![\w-])pip3?\s+(?:install|download)(?![\w-])/) && !tokens.include?("--require-hashes")
+        errs << "#{file}: #{key_path}.run: pip install/download must pass --require-hashes"
       end
     end
   end
 end
 
-def check_workflow(file, doc, names, errs)
+def check_workflow(file, doc, names, pin_names, errs)
   unless doc.is_a?(Hash)
     errs << "#{file}: root: must be a mapping"
     return
   end
   expression_key_errors(file, doc, "", errs)
+  check_env_map(file, "root", doc["env"], errs) if doc.key?("env")
 
   wf_run = if doc.key?("defaults")
              run_mapping(file, "defaults", doc["defaults"], errs)
@@ -287,6 +373,7 @@ def check_workflow(file, doc, names, errs)
       errs << "#{file}: #{jp}: must be a mapping"
       next
     end
+    check_env_map(file, jp, job["env"], errs) if job.key?("env")
     job_run = job.key?("defaults") ? run_mapping(file, "#{jp}.defaults", job["defaults"], errs) : nil
     if job.key?("uses")
       check_uses(file, jp, job["uses"], :job, names, errs)
@@ -304,10 +391,11 @@ def check_workflow(file, doc, names, errs)
         end
         label = step["name"] || step["id"] || "index #{idx}"
         sp = "#{jp}.steps[#{label}]"
+        check_env_map(file, sp, step["env"], errs) if step.key?("env")
         check_uses(file, sp, step["uses"], :step, names, errs) if step.key?("uses")
         if step.key?("run")
           check_step_shell(file, sp, step, job_run, wf_run, jp, errs)
-          check_step_downloads(file, sp, step["run"], errs)
+          check_step_downloads(file, sp, step["run"], pin_names, errs)
         elsif step.key?("shell")
           errs << "#{file}: #{sp}.shell: shell on a step without run"
         end
@@ -319,6 +407,7 @@ def check_workflow(file, doc, names, errs)
 end
 
 dir = ARGV[0] || ".github"
+pins_path = ARGV[1] || DEFAULT_PINS_FILE
 names, entry_errs = entries(dir)
 if names.empty? && entry_errs.empty?
   warn "ERROR: no workflow files found under #{File.join(dir, 'workflows')}"
@@ -326,9 +415,15 @@ if names.empty? && entry_errs.empty?
 end
 
 errors = entry_errs.dup
+pin_names = load_pins(pins_path, errors)
 names.each do |name|
   path = File.join(dir, "workflows", name)
-  text = File.read(path)
+  begin
+    text = File.read(path)
+  rescue SystemCallError, IOError => e
+    errors << "#{path}: cannot read workflow: #{e.message}"
+    next
+  end
   begin
     stream = Psych.parse_stream(text, filename: path)
   rescue StandardError => e
@@ -345,7 +440,7 @@ names.each do |name|
     errors << "#{path}: YAML parse error: #{e.message}"
     next
   end
-  check_workflow(path, doc, names, errors)
+  check_workflow(path, doc, names, pin_names, errors)
 end
 
 if errors.empty?

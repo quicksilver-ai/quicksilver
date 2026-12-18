@@ -33,8 +33,7 @@ jobs:
       - name: Install Zig 0.17.1
         run: |
           ZIG_VER="0.17.1"
-          ZIG_SHA256="75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
-          bash scripts/ci/fetch-pinned.sh "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-macos-${ZIG_VER}.tar.xz" "$ZIG_SHA256" zig.tar.xz
+          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
@@ -129,8 +128,7 @@ jobs:
 
       - name: Install Zig and verify Metal frontend
         run: |
-          ZIG_SHA256="75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
-          bash scripts/ci/fetch-pinned.sh "https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz" "$ZIG_SHA256" zig.tar.xz
+          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
           if ! xcrun -sdk macosx metal --version; then
@@ -144,7 +142,7 @@ jobs:
           [[ "$pin" == "leanprover/lean4:v4.32.2" ]] || { echo "Update the Lean release and digest together"; exit 1; }
           archive=lean-4.32.2-darwin_aarch64
           cd "$RUNNER_TEMP"
-          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" "https://github.com/leanprover/lean4/releases/download/v4.32.2/$archive.zip" "fb62ba1a932ac2266c91d0f14ab5620a7e13823a751eae79bb9a776c707a9cdc" "$archive.zip"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" lean "$archive.zip"
           unzip -q "$archive.zip"
           echo "$RUNNER_TEMP/$archive/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/$archive/bin/lean" --version

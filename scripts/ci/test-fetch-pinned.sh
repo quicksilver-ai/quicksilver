@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FETCH="$ROOT/scripts/ci/fetch-pinned.sh"
 CHECKER="$ROOT/scripts/check-workflow-pipefail.rb"
+HOST_KEY="$(uname -s)-$(uname -m)"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ci-fetch-pinned.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -38,7 +39,7 @@ from pathlib import Path
 
 cert_path, key_path, payload_path, port_file, count_file = sys.argv[1:6]
 payload = Path(payload_path).read_bytes()
-counts = {"/flaky": 0, "/corrupt-once": 0, "/good": 0}
+counts = {"/flaky": 0, "/corrupt-once": 0, "/err404-quad": 0, "/good.bin": 0}
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
@@ -47,11 +48,11 @@ srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", 0))
 srv.listen(8)
-srv.settimeout(30.0)
+srv.settimeout(45.0)
 Path(port_file).write_text(str(srv.getsockname()[1]))
 
 try:
-    for _ in range(16):
+    for _ in range(32):
         try:
             raw_conn, _ = srv.accept()
         except socket.timeout:
@@ -83,8 +84,16 @@ try:
                     body = b"corrupted-mirror-body\n" if counts["/corrupt-once"] == 1 else payload
                     hdr = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
                     conn.sendall(hdr + body)
-                elif path == "/good":
-                    counts["/good"] += 1
+                elif path == "/err404-quad":
+                    counts["/err404-quad"] += 1
+                    Path(count_file).write_text(json.dumps(counts))
+                    if counts["/err404-quad"] <= 4:
+                        conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    else:
+                        hdr = f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                        conn.sendall(hdr + payload)
+                elif path == "/good.bin":
+                    counts["/good.bin"] += 1
                     Path(count_file).write_text(json.dumps(counts))
                     hdr = f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
                     conn.sendall(hdr + payload)
@@ -104,11 +113,22 @@ for _ in $(seq 1 50); do
 done
 PORT="$(cat "$PORT_FILE")"
 
+TEST_PINS="$TMP/pins.tsv"
+cat > "$TEST_PINS" <<TSV
+name	host	url	sha256
+flaky	${HOST_KEY}	https://127.0.0.1:${PORT}/flaky	${GOOD_SHA}
+corrupt	${HOST_KEY}	https://127.0.0.1:${PORT}/corrupt-once	${GOOD_SHA}
+err404	${HOST_KEY}	https://127.0.0.1:${PORT}/err404-quad	${GOOD_SHA}
+good	${HOST_KEY}	https://127.0.0.1:${PORT}/good.bin	${GOOD_SHA}
+badsha	${HOST_KEY}	https://127.0.0.1:${PORT}/good.bin	${BAD_SHA}
+otherhost	OtherOS-unknown	https://127.0.0.1:${PORT}/good.bin	${GOOD_SHA}
+TSV
+
 OUT_DIR="$TMP/out"
 mkdir -p "$OUT_DIR"
 
-# 1. Truncated transfer (exit 18) followed by good transfer recovers via retry.
-if CURL_CA_BUNDLE="$TMP/cert.pem" bash "$FETCH" "https://127.0.0.1:${PORT}/flaky" "$GOOD_SHA" "$OUT_DIR/recovered.bin" >"$TMP/t1.log" 2>&1 \
+if CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+   bash "$FETCH" flaky "$OUT_DIR/recovered.bin" >"$TMP/t1.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$OUT_DIR/recovered.bin" \
    && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/flaky'] == 2, d" \
    && [ "$(ls -A "$OUT_DIR" | wc -l | tr -d ' ')" = "1" ]; then
@@ -118,10 +138,10 @@ else
   fail "F01 truncated transfer retries and recovers with exact SHA256" "counts=$(cat "$COUNT_FILE" 2>/dev/null || echo none)"
 fi
 
-# 1b. HTTP 200 with corrupted body once, then valid body, recovers via outer verify-and-retry loop.
 CORRUPT_DIR="$TMP/corrupt-out"
 mkdir -p "$CORRUPT_DIR"
-if CURL_CA_BUNDLE="$TMP/cert.pem" bash "$FETCH" "https://127.0.0.1:${PORT}/corrupt-once" "$GOOD_SHA" "$CORRUPT_DIR/recovered.bin" >"$TMP/t1b.log" 2>&1 \
+if CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+   bash "$FETCH" corrupt "$CORRUPT_DIR/recovered.bin" >"$TMP/t1b.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$CORRUPT_DIR/recovered.bin" \
    && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/corrupt-once'] == 2, d" \
    && [ "$(ls -A "$CORRUPT_DIR" | wc -l | tr -d ' ')" = "1" ]; then
@@ -131,23 +151,46 @@ else
   fail "F01b HTTP 200 wrong body retries and recovers with exact SHA256" "counts=$(cat "$COUNT_FILE" 2>/dev/null || echo none)"
 fi
 
-# 2. Wrong SHA256 fails closed and leaves no OUT or temp files.
+ERR404_DIR="$TMP/err404-out"
+mkdir -p "$ERR404_DIR"
+if CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+   bash "$FETCH" err404 "$ERR404_DIR/recovered.bin" >"$TMP/t1c.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$ERR404_DIR/recovered.bin" \
+   && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/err404-quad'] == 5, d" \
+   && [ "$(ls -A "$ERR404_DIR" | wc -l | tr -d ' ')" = "1" ]; then
+  pass "F01c four HTTP 404s then 200 OK recovers via --retry-all-errors"
+else
+  cat "$TMP/t1c.log" >&2 || true
+  fail "F01c four HTTP 404s then 200 OK recovers via --retry-all-errors" "counts=$(cat "$COUNT_FILE" 2>/dev/null || echo none)"
+fi
+
+DEF_DIR="$TMP/default-out"
+mkdir -p "$DEF_DIR"
+printed_sha="$(FETCH_PINNED_PINS_FILE="$TEST_PINS" bash "$FETCH" --sha256 good)"
+if [ "$printed_sha" = "$GOOD_SHA" ] \
+   && (cd "$DEF_DIR" && CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" bash "$FETCH" good >"$TMP/t1d.log" 2>&1) \
+   && cmp -s "$PAYLOAD" "$DEF_DIR/good.bin"; then
+  pass "F01d --sha256 prints digest and default output basename works"
+else
+  fail "F01d --sha256 prints digest and default output basename works" "sha=$printed_sha"
+fi
+
 BAD_DIR="$TMP/bad-out"
 mkdir -p "$BAD_DIR"
 rc=0
-CURL_CA_BUNDLE="$TMP/cert.pem" bash "$FETCH" "https://127.0.0.1:${PORT}/good" "$BAD_SHA" "$BAD_DIR/archive.bin" >"$TMP/t2.log" 2>&1 || rc=$?
+CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+  bash "$FETCH" badsha "$BAD_DIR/archive.bin" >"$TMP/t2.log" 2>&1 || rc=$?
 if [ "$rc" -ne 0 ] && [ ! -e "$BAD_DIR/archive.bin" ] && [ -z "$(ls -A "$BAD_DIR")" ] && grep -Fq "SHA256 mismatch" "$TMP/t2.log"; then
   pass "F02 wrong SHA256 fails closed and leaves no output or temp file"
 else
   fail "F02 wrong SHA256 fails closed and leaves no output or temp file" "rc=$rc files=$(ls -A "$BAD_DIR") log=$(cat "$TMP/t2.log")"
 fi
 
-# 3. Malformed inputs refused before network fetch.
 expect_fetch_refused() {
-  local label="$1" needle="$2"
-  shift 2
+  local label="$1" pins="$2" needle="$3"
+  shift 3
   local r=0 out=""
-  out="$(bash "$FETCH" "$@" 2>&1)" || r=$?
+  out="$(FETCH_PINNED_PINS_FILE="$pins" bash "$FETCH" "$@" 2>&1)" || r=$?
   if [ "$r" -ne 0 ] && printf '%s' "$out" | grep -Fq "$needle"; then
     pass "$label"
   else
@@ -155,19 +198,69 @@ expect_fetch_refused() {
   fi
 }
 
-expect_fetch_refused "F03a missing SHA256 arg refused" "usage:" "https://127.0.0.1:${PORT}/good" "$BAD_DIR/x.bin"
-expect_fetch_refused "F03b empty SHA256 refused" "64 lowercase hex" "https://127.0.0.1:${PORT}/good" "" "$BAD_DIR/x.bin"
-expect_fetch_refused "F03c uppercase SHA256 refused" "64 lowercase hex" "https://127.0.0.1:${PORT}/good" "$(printf '%s' "$GOOD_SHA" | tr 'a-f' 'A-F')" "$BAD_DIR/x.bin"
-expect_fetch_refused "F03d http URL refused" "https://" "http://127.0.0.1:${PORT}/good" "$GOOD_SHA" "$BAD_DIR/x.bin"
+expect_fetch_refused "F03a missing pin name refused" "$TEST_PINS" "usage:"
+expect_fetch_refused "F03b unknown pin name refused" "$TEST_PINS" "no pin entry" nonexistent "$BAD_DIR/x.bin"
+expect_fetch_refused "F03c host mismatch pin refused" "$TEST_PINS" "no pin entry" otherhost "$BAD_DIR/x.bin"
+expect_fetch_refused "F03d trailing newline in pin name refused" "$TEST_PINS" "invalid pin name" $'good\n' "$BAD_DIR/nl.bin"
+
+PINS_HTTP="$TMP/pins-http.tsv"
+printf 'name\thost\turl\tsha256\ngood\t%s\thttp://127.0.0.1:%s/good.bin\t%s\n' "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$PINS_HTTP"
+expect_fetch_refused "F03e http URL in pins.tsv refused" "$PINS_HTTP" "https://" good "$BAD_DIR/x.bin"
+
+PINS_UPPER="$TMP/pins-upper.tsv"
+printf 'name\thost\turl\tsha256\ngood\t%s\thttps://127.0.0.1:%s/good.bin\t%s\n' "$HOST_KEY" "$PORT" "$(printf '%s' "$GOOD_SHA" | tr 'a-f' 'A-F')" > "$PINS_UPPER"
+expect_fetch_refused "F03f uppercase SHA256 in pins.tsv refused" "$PINS_UPPER" "64 lowercase hex" good "$BAD_DIR/x.bin"
+
+PINS_DUP="$TMP/pins-dup.tsv"
+printf 'name\thost\turl\tsha256\ngood\t%s\thttps://127.0.0.1:%s/good.bin\t%s\ngood\t%s\thttps://127.0.0.1:%s/good.bin\t%s\n' \
+  "$HOST_KEY" "$PORT" "$GOOD_SHA" "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$PINS_DUP"
+expect_fetch_refused "F03g duplicate (name, host) row in pins.tsv refused" "$PINS_DUP" "duplicate (name, host)" good "$BAD_DIR/x.bin"
 
 ln -s "$TMP/target" "$BAD_DIR/link.bin"
-expect_fetch_refused "F03e symlink output path refused" "invalid output path" "https://127.0.0.1:${PORT}/good" "$GOOD_SHA" "$BAD_DIR/link.bin"
-expect_fetch_refused "F03f trailing newline in SHA256 refused" "64 lowercase hex" "https://127.0.0.1:${PORT}/good" "${GOOD_SHA}"$'\n' "$BAD_DIR/nl.bin"
+expect_fetch_refused "F03h symlink output path refused" "$TEST_PINS" "invalid output path" good "$BAD_DIR/link.bin"
+
+mkfifo "$BAD_DIR/fifo.bin"
+expect_fetch_refused "F03i FIFO non-regular output path refused" "$TEST_PINS" "invalid output path" good "$BAD_DIR/fifo.bin"
+
+TERM_DIR="$TMP/sigterm-out"
+TERM_BIN="$TMP/sigterm-bin"
+mkdir -p "$TERM_DIR" "$TERM_BIN"
+printf 'PRE-EXISTING-CONTENT\n' > "$TERM_DIR/existing.bin"
+cat > "$TERM_BIN/curl" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] && printf 'partial-unverified' > "$out"
+sleep 30
+SH
+chmod 755 "$TERM_BIN/curl"
+PATH="$TERM_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+  bash "$FETCH" good "$TERM_DIR/existing.bin" >"$TMP/t3j.log" 2>&1 &
+term_pid=$!
+for _ in $(seq 1 40); do
+  [ -n "$(find "$TERM_DIR" -maxdepth 1 -name '.existing.bin.*')" ] && break
+  sleep 0.05
+done
+kill -TERM "$term_pid" 2>/dev/null || true
+term_rc=0
+wait "$term_pid" || term_rc=$?
+leftover="$(find "$TERM_DIR" -maxdepth 1 -name '.*' | wc -l | tr -d ' ')"
+if [ "$term_rc" -eq 143 ] && [ "$leftover" = "0" ] \
+   && [ "$(cat "$TERM_DIR/existing.bin")" = "PRE-EXISTING-CONTENT" ]; then
+  pass "F03j SIGTERM mid-download removes temp file and keeps existing OUT intact"
+else
+  fail "F03j SIGTERM mid-download removes temp file and keeps existing OUT intact" \
+       "rc=$term_rc leftover=$leftover files=$(ls -A "$TERM_DIR")"
+fi
 
 curl -fsS --cacert "$TMP/cert.pem" "https://127.0.0.1:${PORT}/quit" >/dev/null 2>&1 || true
 wait "$SRV_PID" 2>/dev/null || true
 
-# 4. Workflow enforcement fixtures in scripts/check-workflow-pipefail.rb.
 wf_case() {
   local name="$1" body="$2"
   local dir="$TMP/wf-$name"
@@ -191,8 +284,13 @@ YAML
 
 check_wf_fail() {
   local label="$1" dir="$2" needle="$3"
+  local pins="${4:-}"
   local r=0 out=""
-  out="$(ruby "$CHECKER" "$dir" 2>&1)" || r=$?
+  if [ -n "$pins" ]; then
+    out="$(ruby "$CHECKER" "$dir" "$pins" 2>&1)" || r=$?
+  else
+    out="$(ruby "$CHECKER" "$dir" 2>&1)" || r=$?
+  fi
   if [ "$r" -ne 0 ] && printf '%s' "$out" | grep -Fq "$needle"; then
     pass "$label"
   else
@@ -219,23 +317,68 @@ check_wf_fail "F04a2 bash -c curl in workflow refused" "$d_bashcurl" "direct cur
 d_wget="$(wf_case raw-wget '          wget https://example.com/a.tar.xz -O a.tar.xz')"
 check_wf_fail "F04b raw wget in workflow refused" "$d_wget" "direct wget is forbidden"
 
-d_good="$(wf_case fetch-ok "          bash scripts/ci/fetch-pinned.sh \"https://example.com/a.tar.xz\" \"$GOOD_SHA\" a.tar.xz")"
-check_wf_pass "F04c fetch-pinned.sh with valid SHA256 passes" "$d_good"
+d_good="$(wf_case fetch-ok '          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
+          bash scripts/ci/fetch-pinned.sh lean
+          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)')"
+check_wf_pass "F04c fetch-pinned.sh with pins.tsv names passes" "$d_good"
 
-d_nosha="$(wf_case fetch-nosha '          bash scripts/ci/fetch-pinned.sh "https://example.com/a.tar.xz" a.tar.xz')"
-check_wf_fail "F04d fetch-pinned.sh missing SHA256 refused" "$d_nosha" "fetch-pinned.sh requires URL SHA256 OUT"
+d_url="$(wf_case fetch-inline-url "          bash scripts/ci/fetch-pinned.sh \"https://example.com/a.tar.xz\" \"$GOOD_SHA\" a.tar.xz")"
+check_wf_fail "F04d fetch-pinned.sh inline URL refused" "$d_url" "not an inline URL"
 
-d_emptysha="$(wf_case fetch-emptysha '          bash scripts/ci/fetch-pinned.sh "https://example.com/a.tar.xz" "" a.tar.xz')"
-check_wf_fail "F04e fetch-pinned.sh empty SHA256 refused" "$d_emptysha" "fetch-pinned.sh requires URL SHA256 OUT"
+d_sha="$(wf_case fetch-inline-sha "          bash scripts/ci/fetch-pinned.sh zig \"$GOOD_SHA\"")"
+check_wf_fail "F04e fetch-pinned.sh inline SHA256 refused" "$d_sha" "not an inline SHA256"
 
-d_badsha="$(wf_case fetch-badsha '          bash scripts/ci/fetch-pinned.sh "https://example.com/a.tar.xz" "notasha" a.tar.xz')"
-check_wf_fail "F04f fetch-pinned.sh malformed literal SHA256 refused" "$d_badsha" "SHA256 must be 64 lowercase hex"
+d_unk="$(wf_case fetch-unknown '          bash scripts/ci/fetch-pinned.sh nonexistent a.tar.xz')"
+check_wf_fail "F04f fetch-pinned.sh unknown pin name refused" "$d_unk" "is not in scripts/ci/pins.tsv"
+
+d_var="$(wf_case fetch-var-name '          bash scripts/ci/fetch-pinned.sh "$TOOL" a.tar.xz')"
+check_wf_fail "F04g fetch-pinned.sh variable pin name refused" "$d_var" "must be a literal pin"
+
+d_envrun="$(wf_case fetch-override-run '          FETCH_PINNED_PINS_FILE=/tmp/evil.tsv bash scripts/ci/fetch-pinned.sh zig')"
+check_wf_fail "F04h1 FETCH_PINNED_PINS_FILE override in run refused" "$d_envrun" "overriding fetch-pinned.sh"
+
+d_envmap="$TMP/wf-override-env"
+mkdir -p "$d_envmap/workflows"
+cat > "$d_envmap/workflows/w.yml" <<'YAML'
+name: EnvOverride
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download
+        env:
+          FETCH_PINNED_PINS_FILE: /tmp/evil.tsv
+        run: bash scripts/ci/fetch-pinned.sh zig
+YAML
+check_wf_fail "F04h2 FETCH_PINNED_PINS_FILE override in env refused" "$d_envmap" "overriding fetch-pinned.sh env var is forbidden"
+
+check_wf_fail "F04i malformed pins.tsv refused by workflow checker" "$d_good" "URL must start with https://" "$PINS_HTTP"
+
+d_unreadable="$TMP/wf-unreadable"
+mkdir -p "$d_unreadable/workflows"
+printf 'name: Locked\n' > "$d_unreadable/workflows/w.yml"
+chmod 000 "$d_unreadable/workflows/w.yml"
+unreadable_rc=0
+unreadable_out="$(ruby "$CHECKER" "$d_unreadable" 2>&1)" || unreadable_rc=$?
+chmod 644 "$d_unreadable/workflows/w.yml"
+if [ "$unreadable_rc" -ne 0 ] && printf '%s' "$unreadable_out" | grep -Fq "FAIL:" && ! printf '%s' "$unreadable_out" | grep -Fq "from "; then
+  pass "F04j unreadable workflow prints FAIL without Ruby traceback"
+else
+  fail "F04j unreadable workflow prints FAIL without Ruby traceback" "rc=$unreadable_rc out=$unreadable_out"
+fi
 
 d_pipbad="$(wf_case pip-nohash '          python3 -m pip install nvidia-cuda-nvrtc-cu12==12.6.85')"
-check_wf_fail "F04g pip install without --require-hashes refused" "$d_pipbad" "pip install must pass --require-hashes"
+check_wf_fail "F04k pip install without --require-hashes refused" "$d_pipbad" "pip install/download must pass --require-hashes"
+
+d_pipdl="$(wf_case pip-dl-nohash '          python3 -m pip download nvidia-cuda-nvrtc-cu12==12.6.85')"
+check_wf_fail "F04l pip download without --require-hashes refused" "$d_pipdl" "pip install/download must pass --require-hashes"
 
 d_pipok="$(wf_case pip-ok '          python3 -m pip install --only-binary=:all: --require-hashes --no-deps -r scripts/ci/nvrtc-12.6.85.requirements.txt')"
-check_wf_pass "F04h pip install with --require-hashes passes" "$d_pipok"
+check_wf_pass "F04m pip install with --require-hashes passes" "$d_pipok"
 
 d_p1="$(wf_case probe-which-curl '          "$(which curl)" -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
 check_wf_fail "F05a \$(which curl) refused" "$d_p1" "direct curl is forbidden"
