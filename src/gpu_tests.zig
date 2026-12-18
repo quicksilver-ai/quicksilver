@@ -5629,3 +5629,7 @@ test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves retur
         try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
     }
 }
+
+test {
+    _ = @import("law_probes.zig");
+}
