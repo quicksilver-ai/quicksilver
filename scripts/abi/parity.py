@@ -84,7 +84,22 @@ def run(tmp,inc,lib,provider):
         name,meta,*data=line.split()
         rows[name]=(meta,data)
     reached = {line[6:] for line in p.stderr.splitlines() if line.startswith('TRACE ')}
+    devices = [line[7:] for line in p.stderr.splitlines() if line.startswith('DEVICE ')]
+    if len(devices) != 1:
+        sys.exit(f'{provider} reported {len(devices)} devices')
+    print(f'{provider} device: {devices[0]}')
     return rows, reached & native
+
+# Bytes per element of each mlx_dtype, in enum order (mlx/c/array.h).
+ITEM_BYTES = [1, 1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 2, 8]
+
+def first_diff(meta, ref, got):
+    """The first differing element: its flat index and both bit patterns (little-endian bytes as
+    one hex word), so a reader can decode the two values."""
+    size = ITEM_BYTES[int(meta.split(',')[0])]
+    i = next(k for k,(a,b) in enumerate(zip(ref,got)) if a!=b) // size
+    word = lambda data: ''.join(reversed(data[i*size:(i+1)*size]))
+    return f'element {i}: mlx 0x{word(ref)} quicksilver 0x{word(got)}'
 
 with tempfile.TemporaryDirectory() as path:
     tmp=Path(path)
@@ -120,6 +135,6 @@ with tempfile.TemporaryDirectory() as path:
         elif data!=values:
             failed.append(name)
             delta=[i for i,(a,b) in enumerate(zip(data,values)) if a!=b]
-            print(name,len(delta),'of',len(data),'bytes differ, first offset',delta[0])
+            print(name,len(delta),'of',len(data),'bytes differ, first at',first_diff(meta,data,values))
     print(len(ref)-len(failed),'of',len(ref),'identical cases')
     sys.exit(bool(failed))
