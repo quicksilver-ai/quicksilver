@@ -10,15 +10,18 @@
 //! - `zig build gpu-test-build`: builds `zig-out/bin/quicksilver-gpu-test` without running it
 
 const std = @import("std");
+const metallibs = @import("build/metallibs.zig");
 
-pub const precompiled_metal_shaders = [_][]const u8{
-    "src/metal/qs_ops.metal",
-    "src/metal/qs_elem_ops.metal",
-    "src/metal/qs_llm.metal",
-    "src/metal/qs_nax_ops.metal",
-    "src/metal/qs_mlx_nax_qmm.metal",
-    "src/metal/qs_mlx_nax_sdpa.metal",
-    "src/metal/qs_mlx_nax_gemm_thin.metal",
+pub const PrecompiledMetalShader = metallibs.PrecompiledMetalShader;
+
+pub const precompiled_metal_shaders = [_]PrecompiledMetalShader{
+    .{ .path = "src/metal/qs_ops.metal", .modes = "fast,precise" },
+    .{ .path = "src/metal/qs_elem_ops.metal", .modes = "fast,precise" },
+    .{ .path = "src/metal/qs_llm.metal", .modes = "precise" },
+    .{ .path = "src/metal/qs_nax_ops.metal", .modes = "fast,precise" },
+    .{ .path = "src/metal/qs_mlx_nax_qmm.metal", .modes = "fast,precise" },
+    .{ .path = "src/metal/qs_mlx_nax_sdpa.metal", .modes = "fast,precise" },
+    .{ .path = "src/metal/qs_mlx_nax_gemm_thin.metal", .modes = "fast,precise" },
 };
 
 pub fn attachPrecompiledMetallibs(
@@ -28,22 +31,16 @@ pub fn attachPrecompiledMetallibs(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     precompile_metal: bool,
-) void {
+) ?metallibs.PrecompileStep {
     if (precompile_metal and target.result.os.tag == .macos) {
-        const cmd = b.addSystemCommand(&.{"bash"});
-        cmd.setName("precompile-metallibs");
-        cmd.addFileArg(qs_root.path(b, "scripts/precompile_metallibs.sh"));
-        const out_dir = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
-        for (precompiled_metal_shaders) |rel_path| {
-            cmd.addFileArg(qs_root.path(b, rel_path));
-        }
+        const precompile = metallibs.addPrecompileStep(b, qs_root, &precompiled_metal_shaders);
         const precompiled_mod = b.createModule(.{
-            .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
+            .root_source_file = precompile.out_dir.path(b, "precompiled_metallibs.zig"),
             .target = target,
             .optimize = optimize,
         });
         mod.addImport("precompiled_metallibs", precompiled_mod);
-        return;
+        return precompile;
     }
     const wf = b.addWriteFiles();
     const stub = wf.add("precompiled_metallibs.zig",
@@ -63,6 +60,7 @@ pub fn attachPrecompiledMetallibs(
         .optimize = optimize,
     });
     mod.addImport("precompiled_metallibs", precompiled_mod);
+    return null;
 }
 
 /// Single helper translating `src/c/qs_metal.h` via `b.addTranslateC` and attaching the
@@ -210,7 +208,7 @@ pub fn createModule(
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
     }
-    attachPrecompiledMetallibs(b, mod, dep.path(""), target, optimize, target.result.os.tag == .macos);
+    _ = attachPrecompiledMetallibs(b, mod, dep.path(""), target, optimize, target.result.os.tag == .macos);
     return mod;
 }
 
@@ -267,7 +265,16 @@ pub fn build(b: *std.Build) void {
     });
     attachMetalHeader(b, qs_mod, b.path("src/c/qs_metal.h"), target, optimize);
     attachMetal(b, qs_mod, target);
-    attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
+    const precompile_opt = attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
+    const precompile_step = b.step("precompile-metallibs", "Precompile static Metal shaders and emit build receipt");
+    if (precompile_opt) |precompile| {
+        const install_precompile = b.addInstallDirectory(.{
+            .source_dir = precompile.out_dir,
+            .install_dir = .prefix,
+            .install_subdir = "precompile-metallibs",
+        });
+        precompile_step.dependOn(&install_precompile.step);
+    }
 
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
     // `quickbatch` (continuous batching + radix prefix KV cache), and `quickquant`
