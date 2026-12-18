@@ -10,6 +10,7 @@ bash scripts/test-qpk-migration.sh "$qpk"
 bash scripts/test-qpk-patches.sh
 bash scripts/test-qpk-graph.sh
 bash scripts/test-adapters.sh
+bash scripts/test-qpk-licenses.sh
 bash scripts/test-qpk-selection.sh
 bash scripts/test-qpk-kernel-recipes.sh
 bash scripts/test-qpk-device-profile.sh

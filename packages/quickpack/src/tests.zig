@@ -2349,6 +2349,184 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     try std.testing.expect(std.mem.indexOf(u8, notices_md, "| `adapted_apache` | `1.0.0` | `Apache-2.0` | direct |") != null);
 }
 
+test "quickpack.license: dual LICENSE files, ecosystem manifests, deny/allow precedence, wildcard and allow_unknown policies, and adapt denial" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    const mit_text = "MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n";
+    const apache_text = "Apache License\nVersion 2.0, January 2004\nhttp://www.apache.org/licenses/LICENSE-2.0\n";
+    const gpl_text = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n";
+
+    // 1. `LICENSE-MIT` + `LICENSE-APACHE` summarize as `MIT OR Apache-2.0`.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/dual_lic");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/dual_lic/LICENSE-MIT", .data = mit_text });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/dual_lic/LICENSE-APACHE", .data = apache_text });
+    const dual_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/dual_lic", .{root});
+    defer alloc.free(dual_dir);
+    var rep_dual = try license.checkPackageLicense(alloc, std.testing.io, dual_dir, true, null);
+    defer rep_dual.deinit();
+    try std.testing.expect(!rep_dual.blocked);
+    try std.testing.expectEqualStrings("MIT OR Apache-2.0", rep_dual.primary_license.?);
+    try std.testing.expectEqual(license.LicenseCategory.permissive, rep_dual.primary_category);
+
+    // 2. Ecosystem manifests: `Cargo.toml`, `package.json`, `pyproject.toml`.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/cargo_pkg");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/cargo_pkg/Cargo.toml",
+        .data = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nlicense = \"MIT OR Apache-2.0\"\n",
+    });
+    const cargo_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/cargo_pkg", .{root});
+    defer alloc.free(cargo_dir);
+    var rep_cargo = try license.checkPackageLicense(alloc, std.testing.io, cargo_dir, true, null);
+    defer rep_cargo.deinit();
+    try std.testing.expect(!rep_cargo.blocked);
+    try std.testing.expectEqualStrings("MIT OR Apache-2.0", rep_cargo.primary_license.?);
+
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/npm_pkg");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/npm_pkg/package.json",
+        .data = "{\"name\":\"demo\",\"license\":\"BSD-3-Clause\"}\n",
+    });
+    const npm_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/npm_pkg", .{root});
+    defer alloc.free(npm_dir);
+    var rep_npm = try license.checkPackageLicense(alloc, std.testing.io, npm_dir, true, null);
+    defer rep_npm.deinit();
+    try std.testing.expect(!rep_npm.blocked);
+    try std.testing.expectEqualStrings("BSD-3-Clause", rep_npm.primary_license.?);
+
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/py_pkg");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/py_pkg/pyproject.toml",
+        .data = "[project]\nname = \"demo\"\nlicense = { text = \"ISC\" }\n",
+    });
+    const py_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/py_pkg", .{root});
+    defer alloc.free(py_dir);
+    var rep_py = try license.checkPackageLicense(alloc, std.testing.io, py_dir, true, null);
+    defer rep_py.deinit();
+    try std.testing.expect(!rep_py.blocked);
+    try std.testing.expectEqualStrings("ISC", rep_py.primary_license.?);
+
+    // 3. GPL and missing-license fixtures.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/gpl_pkg");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/gpl_pkg/COPYING", .data = gpl_text });
+    const gpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl_pkg", .{root});
+    defer alloc.free(gpl_dir);
+
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/bare_pkg");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkgs/bare_pkg/lib.c",
+        .data = "int bare(void) { return 0; }\n",
+    });
+    const bare_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/bare_pkg", .{root});
+    defer alloc.free(bare_dir);
+
+    // 4. `deny:` overrides `allow:`.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/mit_only");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/mit_only/LICENSE", .data = mit_text });
+    const mit_only_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/mit_only", .{root});
+    defer alloc.free(mit_only_dir);
+    var m_deny = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: deny-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow: [MIT, GPL-3.0]
+        \\  deny: [GPL-3.0]
+        \\
+    );
+    defer m_deny.deinit();
+    var rep_deny = try license.checkPackageLicense(alloc, std.testing.io, gpl_dir, true, &m_deny.license_policy.?);
+    defer rep_deny.deinit();
+    try std.testing.expect(rep_deny.blocked);
+    try std.testing.expect(std.mem.indexOf(u8, rep_deny.block_reason.?, "deny") != null);
+    var rep_deny_mit = try license.checkPackageLicense(alloc, std.testing.io, mit_only_dir, true, &m_deny.license_policy.?);
+    defer rep_deny_mit.deinit();
+    try std.testing.expect(!rep_deny_mit.blocked);
+
+    // 5. `allow: ["*"]` permits copyleft and missing licenses.
+    var m_wild = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: wildcard-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow: ["*"]
+        \\
+    );
+    defer m_wild.deinit();
+    try std.testing.expect(m_wild.license_policy.?.allowsWildcard());
+    try std.testing.expectEqual(@as(usize, 1), m_wild.license_policy.?.allow.items.len);
+    var rep_wild_gpl = try license.checkPackageLicense(alloc, std.testing.io, gpl_dir, true, &m_wild.license_policy.?);
+    defer rep_wild_gpl.deinit();
+    try std.testing.expect(!rep_wild_gpl.blocked);
+    var rep_wild_bare = try license.checkPackageLicense(alloc, std.testing.io, bare_dir, true, &m_wild.license_policy.?);
+    defer rep_wild_bare.deinit();
+    try std.testing.expect(!rep_wild_bare.blocked);
+
+    // 6. `allow_unknown: true` permits missing license metadata but still blocks strong copyleft.
+    var m_unknown = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: unknown-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow_unknown: true
+        \\
+    );
+    defer m_unknown.deinit();
+    var rep_unknown_bare = try license.checkPackageLicense(alloc, std.testing.io, bare_dir, true, &m_unknown.license_policy.?);
+    defer rep_unknown_bare.deinit();
+    try std.testing.expect(!rep_unknown_bare.blocked);
+    var rep_unknown_gpl = try license.checkPackageLicense(alloc, std.testing.io, gpl_dir, true, &m_unknown.license_policy.?);
+    defer rep_unknown_gpl.deinit();
+    try std.testing.expect(rep_unknown_gpl.blocked);
+
+    // 7. `license_policy:` root alias parses into the same policy struct and applies it at check time:
+    // MIT is permitted by default, so denying MIT through the alias can only block if the alias was parsed.
+    var m_alias = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: alias-app
+        \\  version: 0.1.0
+        \\license_policy:
+        \\  deny: [MIT]
+        \\
+    );
+    defer m_alias.deinit();
+    try std.testing.expect(m_alias.license_policy != null);
+    try std.testing.expect(m_alias.license_policy.?.isExplicitlyDenied("MIT"));
+    var rep_alias_ok = try license.checkPackageLicense(alloc, std.testing.io, mit_only_dir, true, null);
+    defer rep_alias_ok.deinit();
+    try std.testing.expect(!rep_alias_ok.blocked);
+    var rep_alias = try license.checkPackageLicense(alloc, std.testing.io, mit_only_dir, true, &m_alias.license_policy.?);
+    defer rep_alias.deinit();
+    try std.testing.expect(rep_alias.blocked);
+
+    // 8. `qpk adapt` denial: adapting a permissive upstream under a project that denies MIT fails closed.
+    try tmp.dir.createDirPath(std.testing.io, "pkgs/adaptable");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adaptable/LICENSE", .data = mit_text });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adaptable/lib.c", .data = "int upstream(void) { return 0; }\n" });
+    const adapt_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/adaptable", .{root});
+    defer alloc.free(adapt_dir);
+    var m_adapt = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: adapt-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: [MIT]
+        \\
+    );
+    defer m_adapt.deinit();
+    try std.testing.expectError(
+        fetcher.FetchError.LicenseCheckFailed,
+        fetcher.runLicenseCheck(alloc, std.testing.io, adapt_dir, "adaptable", .lib, &m_adapt.license_policy.?),
+    );
+    // The same upstream adapts cleanly with no deny policy.
+    const lic = try fetcher.runLicenseCheck(alloc, std.testing.io, adapt_dir, "adaptable", .lib, null);
+    defer if (lic) |l| alloc.free(l);
+    try std.testing.expectEqualStrings("MIT", lic.?);
+}
+
 test "quickpack.recipe: device target matching, quickdevice.yaml capability schema & skipping" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
