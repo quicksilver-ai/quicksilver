@@ -234,14 +234,14 @@ private def parseSameCiCaveatTestsJson (raw : String) : Except String (Array Cav
   let mut out : Array CaveatTestResult := #[]
   for item in arr do
     if hasField item "attestation_verified" then
-      throw "caller-supplied 'attestation_verified' field is forbidden in QP_CAVEAT_TESTS"
+      throw "caller-supplied 'attestation_verified' field is forbidden on a QP_CAVEAT_TESTS test"
     let testId ← getStrField item "test_id"
     let status ← parseTestStatus item
     let provenance ← match getOptField item "provenance" with
       | none => pure none
       | some pj =>
         if hasField pj "attestation_verified" then
-          throw "caller-supplied 'attestation_verified' field is forbidden in QP_CAVEAT_TESTS"
+          throw "caller-supplied 'attestation_verified' field is forbidden in a QP_CAVEAT_TESTS provenance"
         let kind ← getStrField pj "kind"
         match kind with
         | "same_ci_run" =>
@@ -255,9 +255,10 @@ private def parseSameCiCaveatTestsJson (raw : String) : Except String (Array Cav
     out := out.push { testId, status, provenance }
   return out
 
-/-- Parse verified device fragment test results (`QP_VERIFIED_DEVICE_FRAGMENTS`), produced solely
-    by the workflow's attestation-verification step (`gh attestation verify` against base workflow
-    identity). Never accepts a caller-supplied `attestation_verified` boolean. -/
+/-- Parse verified device fragment test results (`QP_VERIFIED_DEVICE_FRAGMENTS`). The audit trusts
+    this whole file: only the workflow step that verifies the attestations (`gh attestation verify`
+    against the base workflow identity) may ever write it. Never accepts a caller-supplied
+    `attestation_verified` boolean. -/
 private def parseVerifiedDeviceFragmentsJson (raw : String) :
     Except String (Array CaveatTestResult) := do
   let json ← Json.parse raw
@@ -409,10 +410,21 @@ private def emitMutationTarget (thmName : Name) : CoreM Unit := do
     throwError "missing declaration range for theorem '{thmName}'"
 
 run_cmd do
+  let registryPath := ((← IO.getEnv "QP_CAVEATS_REGISTRY").filter (!·.isEmpty)).getD "targets/caveats.json"
   -- Clear any pre-existing QP_AUDIT_OUT file up front so a stale output from an earlier run
-  -- can never survive a hard error or parse failure.
+  -- can never survive a hard error or parse failure. An output path that is one of the inputs is
+  -- refused first: clearing it would delete that input.
   let auditOutPath? := (← IO.getEnv "QP_AUDIT_OUT").filter (!·.isEmpty)
   if let some outPath := auditOutPath? then
+    if ← System.FilePath.pathExists outPath then
+      let outReal ← IO.FS.realPath outPath
+      let mut inputs := #[("QP_CAVEATS_REGISTRY", registryPath)]
+      for var in ["QP_INPUT", "QP_LEDGER", "QP_GENERATED", "QP_CAVEAT_TESTS",
+          "QP_VERIFIED_DEVICE_FRAGMENTS", "QP_PROOF_GATE"] do
+        if let some p := (← IO.getEnv var).filter (!·.isEmpty) then inputs := inputs.push (var, p)
+      for (var, p) in inputs do
+        if (← System.FilePath.pathExists p) && (← IO.FS.realPath p) == outReal then
+          throwError "AUDIT INTEGRITY ERROR: QP_AUDIT_OUT '{outPath}' is the input {var}; not deleting it"
     try
       IO.FS.removeFile outPath
     catch _ =>
@@ -466,7 +478,6 @@ run_cmd do
   let ledger := ledgerWithKeys.map Prod.fst
   let generated := genWithKeys.map Prod.fst
 
-  let registryPath := ((← IO.getEnv "QP_CAVEATS_REGISTRY").filter (!·.isEmpty)).getD "targets/caveats.json"
   let registryRaw ← IO.FS.readFile registryPath
   let caveatRegistry ← match parseCaveatRegistryJson registryRaw with
     | .ok v => pure v

@@ -490,10 +490,9 @@ cat > "$work/forged_ci_tests.json" <<EOF
       "test_id": "caveat:nan_rmsnorm",
       "status": "passed",
       "provenance": {
-        "kind": "attested_device_fragment",
-        "run_id": "dev-run-42",
+        "kind": "same_ci_run",
+        "run_id": "$RUN_ID",
         "commit_sha": "$COMMIT_SHA",
-        "test_binary_sha256": "$BIN_SHA",
         "workflow_identity": "$WF_ID",
         "attestation_verified": true
       }
@@ -501,11 +500,48 @@ cat > "$work/forged_ci_tests.json" <<EOF
   ]
 }
 EOF
-expect_fail reject_caller_attestation_in_ci_tests "attestation_verified" \
+expect_fail reject_caller_attestation_in_ci_tests "forbidden in a QP_CAVEAT_TESTS provenance" \
   env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_proved.json" QP_GENERATED="$work/ir_gen.json" \
   QP_CAVEAT_TESTS="$work/forged_ci_tests.json" \
   QP_AUDIT_COMMIT_SHA="$COMMIT_SHA" QP_AUDIT_WORKFLOW_IDENTITY="$WF_ID" QP_AUDIT_RUN_ID="$RUN_ID" \
   "$LAKE_BIN" env lean Audit.lean
+
+cat > "$work/forged_ci_item.json" <<EOF
+{
+  "schema": "quickproof/caveat-tests/v1",
+  "tests": [
+    {
+      "test_id": "caveat:nan_rmsnorm",
+      "status": "passed",
+      "attestation_verified": true,
+      "provenance": {
+        "kind": "same_ci_run",
+        "run_id": "$RUN_ID",
+        "commit_sha": "$COMMIT_SHA",
+        "workflow_identity": "$WF_ID"
+      }
+    }
+  ]
+}
+EOF
+expect_fail reject_caller_attestation_on_ci_test "forbidden on a QP_CAVEAT_TESTS test" \
+  env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_proved.json" QP_GENERATED="$work/ir_gen.json" \
+  QP_CAVEAT_TESTS="$work/forged_ci_item.json" \
+  QP_AUDIT_COMMIT_SHA="$COMMIT_SHA" QP_AUDIT_WORKFLOW_IDENTITY="$WF_ID" QP_AUDIT_RUN_ID="$RUN_ID" \
+  "$LAKE_BIN" env lean Audit.lean
+
+# QP_AUDIT_OUT naming an input (directly or through a symlink) is refused before anything is
+# deleted, and the input survives.
+cp "$work/ir_ledger_proved.json" "$work/ledger_as_out.json"
+ln -s "$work/ledger_as_out.json" "$work/ledger_link.json"
+for out in ledger_as_out.json ledger_link.json; do
+  expect_fail "reject_audit_out_is_input_$out" "QP_AUDIT_OUT '$work/$out' is the input QP_LEDGER" \
+    env QP_INPUT="$work" QP_LEDGER="$work/ledger_as_out.json" QP_GENERATED="$work/ir_gen.json" \
+    QP_AUDIT_OUT="$work/$out" "$LAKE_BIN" env lean Audit.lean
+  cmp -s "$work/ir_ledger_proved.json" "$work/ledger_as_out.json" ||
+    { echo "FAIL ($out): QP_AUDIT_OUT deleted or changed the input" >&2; exit 1; }
+done
+echo "OK audit_out_input_survives"
 
 cat > "$work/forged_ci_device_kind.json" <<EOF
 {
