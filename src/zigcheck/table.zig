@@ -12,6 +12,13 @@ const Allow = root.Allow;
 /// reducing or deleting a site fails with `ZC-STALE` until its count is lowered or removed.
 pub const computed_allow = [_]Allow{
     .{
+        .site = .{ .path = "packages/groups/fusion/src/params.zig", .decl = "deriveRootAbiLayout" },
+        .name = "@offsetOf",
+        .count = 1,
+        .reason = "comptime host Params struct ABI offset derivation over @typeInfo fields",
+        .remover = "none: fusion comptime ABI layout derivation",
+    },
+    .{
         .site = .{ .path = "packages/groups/fusion/src/root.zig", .decl = "assertModuleZeroDefaults" },
         .name = "@field",
         .count = 1,
@@ -37,6 +44,13 @@ pub const computed_allow = [_]Allow{
         .name = "@field",
         .count = 1,
         .reason = "comptime visitor hook return-type inspection in single traversal owner",
+        .remover = "none: fusion traversal owner comptime reflection",
+    },
+    .{
+        .site = .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "visitorHasErrorReturn" },
+        .name = "@hasDecl",
+        .count = 1,
+        .reason = "comptime visitor hook existence inspection in single traversal owner",
         .remover = "none: fusion traversal owner comptime reflection",
     },
     .{
@@ -117,10 +131,31 @@ pub const computed_allow = [_]Allow{
         .remover = "quickengine refactor",
     },
     .{
+        .site = .{ .path = "packages/quickengine/src/engine_abi.zig", .decl = "assertLayoutComptime" },
+        .name = "@offsetOf",
+        .count = 1,
+        .reason = "comptime ABI offset verification against expected table",
+        .remover = "quickengine refactor",
+    },
+    .{
         .site = .{ .path = "packages/quickengine/src/engine_abi.zig", .decl = "expectLayout" },
         .name = "@field",
         .count = 1,
         .reason = "test-only ABI offset verification against expected table",
+        .remover = "quickengine refactor",
+    },
+    .{
+        .site = .{ .path = "packages/quickengine/src/engine_abi.zig", .decl = "expectLayout" },
+        .name = "@offsetOf",
+        .count = 1,
+        .reason = "test-only ABI offset verification against expected table",
+        .remover = "quickengine refactor",
+    },
+    .{
+        .site = .{ .path = "packages/quickengine/src/engine_abi.zig", .decl = "test:engine_abi: Caps bit positions and enum tags are pinned" },
+        .name = "@bitOffsetOf",
+        .count = 1,
+        .reason = "test-only ABI bit-offset verification over packed Caps struct fields",
         .remover = "quickengine refactor",
     },
     .{
@@ -145,6 +180,27 @@ pub const computed_allow = [_]Allow{
         .remover = "cuda-rdna track",
     },
     .{
+        .site = .{ .path = "src/backend/metal.zig", .decl = "comptimeAssertSameLayout" },
+        .name = "@hasField",
+        .count = 1,
+        .reason = "comptime Zig-vs-C-header ABI layout parity check over @typeInfo fields",
+        .remover = "none: translate-c ABI parity check",
+    },
+    .{
+        .site = .{ .path = "src/backend/metal.zig", .decl = "comptimeAssertSameLayout" },
+        .name = "@offsetOf",
+        .count = 2,
+        .reason = "comptime Zig-vs-C-header ABI offset parity check over @typeInfo fields",
+        .remover = "none: translate-c ABI parity check",
+    },
+    .{
+        .site = .{ .path = "src/backend/metal.zig", .decl = "comptimeAssertSameLayout" },
+        .name = "@FieldType",
+        .count = 4,
+        .reason = "comptime Zig-vs-C-header ABI field size/align parity check over @typeInfo fields",
+        .remover = "none: translate-c ABI parity check",
+    },
+    .{
         .site = .{ .path = "src/llm.zig", .decl = "Step.groupedLinear" },
         .name = "@field",
         .count = 2,
@@ -154,6 +210,13 @@ pub const computed_allow = [_]Allow{
     .{
         .site = .{ .path = "src/mlx_compat/c_abi.zig", .decl = "" },
         .name = "@field",
+        .count = 1,
+        .reason = "comptime mlx_* @export loop in file-scope root comptime block (decl \"\" keys root comptime only)",
+        .remover = "ZC2 / c_abi_symbols",
+    },
+    .{
+        .site = .{ .path = "src/mlx_compat/c_abi.zig", .decl = "" },
+        .name = "@export",
         .count = 1,
         .reason = "comptime mlx_* @export loop in file-scope root comptime block (decl \"\" keys root comptime only)",
         .remover = "ZC2 / c_abi_symbols",
@@ -267,6 +330,12 @@ pub const rows = [_]Row{
                 .count = 4,
                 .reason = "static Graph literal initializing .slots, .slot_contracts, and Rope .epilogue fields",
                 .remover = "none: static fusion graph declaration",
+            },
+            .{
+                .site = .{ .path = "packages/groups/fusion/src/tree.zig", .decl = "" },
+                .count = 2,
+                .reason = "file-scope comptime proof verifying slots and slot_contracts field parity via @FieldType",
+                .remover = "none: fusion traversal owner comptime proof",
             },
         },
         .include_tests = false,

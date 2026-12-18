@@ -560,6 +560,16 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
         .{ .src = "pub fn f(T: type) bool {\n    return @hasDecl(T, \"prologue\");\n}\n", .line = 2, .col = 24, .decl = "f" },
         // @hasField(T, "prologue")
         .{ .src = "pub fn f(T: type) bool {\n    return @hasField(T, \"prologue\");\n}\n", .line = 2, .col = 25, .decl = "f" },
+        // @offsetOf(T, "prologue") — caught by deny-by-default builtin rule
+        .{ .src = "pub fn f(T: type) usize {\n    return @offsetOf(T, \"prologue\");\n}\n", .line = 2, .col = 25, .decl = "f" },
+        // @bitOffsetOf(T, "prologue") — caught by deny-by-default builtin rule
+        .{ .src = "pub fn f(T: type) usize {\n    return @bitOffsetOf(T, \"prologue\");\n}\n", .line = 2, .col = 28, .decl = "f" },
+        // @FieldType(T, "prologue") — caught by deny-by-default builtin rule
+        .{ .src = "pub fn f(T: type) type {\n    return @FieldType(T, \"prologue\");\n}\n", .line = 2, .col = 26, .decl = "f" },
+        // @unionInit(T, "prologue", 1) — caught by deny-by-default builtin rule
+        .{ .src = "pub fn f(T: type) T {\n    return @unionInit(T, \"prologue\", 1);\n}\n", .line = 2, .col = 26, .decl = "f" },
+        // @fieldParentPtr("prologue", p) — caught by deny-by-default builtin rule
+        .{ .src = "pub fn f(p: anytype) *u8 {\n    return @fieldParentPtr(\"prologue\", p);\n}\n", .line = 2, .col = 28, .decl = "f" },
         // @export(&fn, .{ .name = "prologue" })
         .{ .src = "fn h() callconv(.c) void {}\ncomptime {\n    @export(&h, .{ .name = \"prologue\" });\n}\n", .line = 3, .col = 28, .decl = "" },
         // @export with quoted field name .@"name"
@@ -619,6 +629,53 @@ test "names_only_in_owners: all bypass forms caught at exact line:col with passi
         var r_ct = try zc.checkSource(a, "src/owner.zig", ok_ct, &rows, NO_ALLOW);
         defer r_ct.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), r_ct.findings.items.len);
+    }
+
+    // Proven non-name builtin exceptions (`ast.NON_NAME_BUILTIN_ARGS`): each exception takes a
+    // file path, diagnostic message, or runtime/value operand (NOT a Zig name) and produces 0 hits.
+    {
+        const exception_cases = [_][]const u8{
+            "pub const Owner = struct { pub fn allowed() void {} };\npub const data = @embedFile(\"prologue\");\n",
+            "pub const Owner = struct { pub fn allowed() void {} };\npub fn f() void { @compileError(\"prologue\"); }\n",
+            "pub const Owner = struct { pub fn allowed() void {} };\npub fn f() void { @compileLog(\"prologue\"); }\n",
+            "pub const Owner = struct { pub fn allowed() void {} };\npub fn f() void { @panic(\"prologue\"); }\n",
+            "pub const Owner = struct { pub fn allowed() void {} };\npub fn f() []const u8 { return @as([]const u8, \"prologue\"); }\n",
+            "pub const Owner = struct { pub fn allowed() void {} };\npub fn f() type { return @TypeOf(\"prologue\"); }\n",
+            "pub const Owner = struct { pub fn allowed() void {} };\npub fn f(dst: []u8) void { @memcpy(dst, \"prologue\"); }\n",
+            "pub const Owner = struct { pub fn allowed() void {} };\npub fn f(g: anytype) void { @call(.auto, g, .{\"prologue\"}); }\n",
+        };
+        try std.testing.expectEqual(zc.ast.NON_NAME_BUILTIN_ARGS.len, exception_cases.len);
+        for (exception_cases) |ex_src| {
+            try expectCleanParse(a, ex_src);
+            var r_ex = try zc.checkSource(a, "src/owner.zig", ex_src, &rows, NO_ALLOW);
+            defer r_ex.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r_ex.findings.items.len);
+        }
+    }
+
+    // Non-literal argument in ANY builtin name position fails closed with ZC-COMPUTED.
+    {
+        const empty_rows: []const zc.Row = &.{};
+        const computed_cases = [_][]const u8{
+            "pub fn f(T: type, comptime n: []const u8) usize { return @offsetOf(T, n); }\n",
+            "pub fn f(T: type, comptime n: []const u8) usize { return @bitOffsetOf(T, n); }\n",
+            "pub fn f(T: type, comptime n: []const u8) type { return @FieldType(T, n); }\n",
+            "pub fn f(T: type, comptime n: []const u8) T { return @unionInit(T, n, 1); }\n",
+            "pub fn f(T: type, comptime n: []const u8) bool { return @hasDecl(T, n); }\n",
+            "pub fn f(T: type, comptime n: []const u8) bool { return @hasField(T, n); }\n",
+            "pub fn f(comptime n: []const u8, p: anytype) *u8 { return @fieldParentPtr(n, p); }\n",
+            "pub fn f(comptime n: []const u8) type { return @import(n); }\n",
+            "fn h() callconv(.c) void {}\npub fn f(comptime n: []const u8) void { @export(&h, .{ .name = n }); }\n",
+            "fn h() callconv(.c) void {}\npub fn f(comptime opts: anytype) void { @export(&h, opts); }\n",
+            "pub fn f(comptime n: []const u8) *const u32 { return @extern(*const u32, .{ .name = n }); }\n",
+        };
+        for (computed_cases) |comp_src| {
+            try expectCleanParse(a, comp_src);
+            var r_comp = try zc.checkSource(a, "src/comp.zig", comp_src, empty_rows, NO_ALLOW);
+            defer r_comp.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r_comp.findings.items.len);
+            try std.testing.expectEqualStrings("ZC-COMPUTED", r_comp.findings.items[0].row_id);
+        }
     }
 
     // Passing controls: comments, doc comments, plain strings, inside owner decl, inside test block.
@@ -1111,12 +1168,12 @@ test "robustness: iterative walk on deep nesting, single ZC-PARSE finding per fi
     const io = std.testing.io;
     const empty_rows: []const zc.Row = &.{};
 
-    // 11a: Deep `+` chain (3,500 terms) walks iteratively with zero stack overflow.
+    // 11a: Deep unbracketed `+` chain (50,000 terms) walks iteratively in Debug build without crash.
     {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(a);
         try buf.appendSlice(a, "pub fn deepAdd(x: u32) u32 {\n    return x");
-        for (0..3500) |_| {
+        for (0..50_000) |_| {
             try buf.appendSlice(a, " + 1");
         }
         try buf.appendSlice(a, ";\n}\n");
@@ -1132,29 +1189,73 @@ test "robustness: iterative walk on deep nesting, single ZC-PARSE finding per fi
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
 
-    // 11b: Deeply nested blocks (5,000 levels) with a forbidden name at the bottom — walks
-    //      iteratively via `ast.walk` and still catches the violation at exact decl.
+    // 11b: Deep unbracketed field chain (50,000 accesses `a.b.b...b.prologue`) walks iteratively in
+    //      Debug build without crash and still catches the forbidden name at the tail.
     {
-        const depth: usize = 5000;
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(a);
-        try buf.appendSlice(a, "pub fn deepBlocks() void {\n");
-        for (0..depth) |_| try buf.appendSlice(a, "{ ");
-        try buf.appendSlice(a, "_ = prologue;");
-        for (0..depth) |_| try buf.appendSlice(a, " }");
-        try buf.appendSlice(a, "\n}\n");
+        try buf.appendSlice(a, "pub fn deepField(x: anytype) void {\n    _ = x");
+        for (0..50_000) |_| {
+            try buf.appendSlice(a, ".b");
+        }
+        try buf.appendSlice(a, ".prologue;\n}\n");
 
         const name_rows = [_]zc.Row{.{
-            .id = "DEEP-BLK",
+            .id = "DEEP-FLD",
             .added_by = "ZC1b",
             .scope = &.{"src/"},
             .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "prologue" }} } },
         }};
-        var r = try zc.checkSource(a, "src/deep_blocks.zig", buf.items, &name_rows, NO_ALLOW);
+        var r = try zc.checkSource(a, "src/deep_field.zig", buf.items, &name_rows, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
-        try std.testing.expectEqualStrings("DEEP-BLK", r.findings.items[0].row_id);
-        try std.testing.expectEqualStrings("deepBlocks", r.findings.items[0].decl);
+        try std.testing.expectEqualStrings("DEEP-FLD", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("deepField", r.findings.items[0].decl);
+    }
+
+    // 11c: Tokenizer nesting-depth pre-scan before Ast.parse:
+    //      exact `MAX_NESTING_DEPTH` (512) passes; `MAX_NESTING_DEPTH + 1` (513) and 10,000-deep
+    //      paren/call nesting fail closed with ZC-PARSE "nesting depth exceeds 512" without crashing.
+    {
+        // Exact depth 512: `pub fn f() u32 { return (` -> 1 `{` + 511 `(` = 512 -> passes.
+        var ok_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer ok_buf.deinit(a);
+        try ok_buf.appendSlice(a, "pub fn f() u32 { return ");
+        for (0..zc.rules.MAX_NESTING_DEPTH - 1) |_| try ok_buf.append(a, '(');
+        try ok_buf.append(a, '1');
+        for (0..zc.rules.MAX_NESTING_DEPTH - 1) |_| try ok_buf.append(a, ')');
+        try ok_buf.appendSlice(a, "; }\n");
+        var r_ok = try zc.checkSource(a, "src/depth_ok.zig", ok_buf.items, empty_rows, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+        // Depth 513: 1 `{` + 512 `(` = 513 -> refused with ZC-PARSE before Ast.parse.
+        var over_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer over_buf.deinit(a);
+        try over_buf.appendSlice(a, "pub fn f() u32 { return ");
+        for (0..zc.rules.MAX_NESTING_DEPTH) |_| try over_buf.append(a, '(');
+        try over_buf.append(a, '1');
+        for (0..zc.rules.MAX_NESTING_DEPTH) |_| try over_buf.append(a, ')');
+        try over_buf.appendSlice(a, "; }\n");
+        var r_over = try zc.checkSource(a, "src/depth_over.zig", over_buf.items, empty_rows, NO_ALLOW);
+        defer r_over.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_over.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-PARSE", r_over.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r_over.findings.items[0].message, "nesting depth exceeds") != null);
+
+        // 10,000-deep call chain `f(f(...))` (previously crashed std.zig.Parse) -> clean ZC-PARSE.
+        var call_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer call_buf.deinit(a);
+        try call_buf.appendSlice(a, "pub const x = ");
+        for (0..10_000) |_| try call_buf.appendSlice(a, "f(");
+        try call_buf.append(a, '1');
+        for (0..10_000) |_| try call_buf.append(a, ')');
+        try call_buf.appendSlice(a, ";\n");
+        var r_call = try zc.checkSource(a, "src/depth_call.zig", call_buf.items, empty_rows, NO_ALLOW);
+        defer r_call.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_call.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-PARSE", r_call.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r_call.findings.items[0].message, "nesting depth exceeds") != null);
     }
 
     // 11c: Parse-error cap — 250 invalid tokens produce exactly ONE ZC-PARSE finding with count.

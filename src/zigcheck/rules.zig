@@ -17,6 +17,11 @@ const ast = @import("ast.zig");
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
 
+/// Maximum delimiter nesting depth (`(`, `{`, `[`) accepted before invoking `std.zig.Ast.parse`.
+/// Chosen well below `std.zig.Parse`'s Debug-build stack-overflow threshold so deeply nested
+/// inputs fail closed with `ZC-PARSE` instead of crashing the checker.
+pub const MAX_NESTING_DEPTH: u32 = 512;
+
 /// Mutable cross-file state tracking matched scopes, seen owners, and allowlist hit counts.
 pub const RunState = struct {
     row_file_hits: []usize,
@@ -514,20 +519,37 @@ const Walker = struct {
                     }
                 }
 
-                // 2. `@errorFromInt` -> ZC-COMPUTED.
-                if (std.mem.eql(u8, bname, "@errorFromInt")) {
-                    try self.emitComputedHit(main_tok, "@errorFromInt", "computed @errorFromInt is forbidden without allow entry");
-                }
-
-                // 3. `@field(obj, name_expr)` with non-literal name -> ZC-COMPUTED.
-                // Uses the same `ast.unwrapNameExpr` helper as `ast.collectNameTokens`.
-                if (std.mem.eql(u8, bname, "@field") and params.len == 2) {
-                    const name_node = ast.unwrapNameExpr(tree, params[1]);
-                    if (try ast.decodeStringNode(self.allocator, tree, name_node)) |decoded| {
-                        self.allocator.free(decoded);
-                    } else {
-                        try self.emitComputedHit(main_tok, "@field", "computed @field name is forbidden without allow entry");
-                    }
+                // 2. Non-literal argument in any builtin name position (or `@errorFromInt`) -> ZC-COMPUTED.
+                // Uses `ast.builtinNamePosition` (exhaustive over `std.zig.BuiltinFn.Tag`) and the
+                // same `ast.unwrapNameExpr` helper as `ast.collectNameTokens`.
+                switch (ast.builtinNamePosition(bname)) {
+                    .none => {},
+                    .always => {
+                        const msg = try std.fmt.allocPrint(self.allocator, "computed {s} is forbidden without allow entry", .{bname});
+                        defer self.allocator.free(msg);
+                        try self.emitComputedHit(main_tok, bname, msg);
+                    },
+                    .arg => |arg_idx| {
+                        if (arg_idx < params.len) {
+                            const name_node = ast.unwrapNameExpr(tree, params[arg_idx]);
+                            if (try ast.decodeStringNode(self.allocator, tree, name_node)) |decoded| {
+                                self.allocator.free(decoded);
+                            } else {
+                                const msg = try std.fmt.allocPrint(self.allocator, "computed {s} name is forbidden without allow entry", .{bname});
+                                defer self.allocator.free(msg);
+                                try self.emitComputedHit(main_tok, bname, msg);
+                            }
+                        }
+                    },
+                    .options_name => |arg_idx| {
+                        if (arg_idx < params.len) {
+                            if (!try ast.optionsNameIsLiteral(self.allocator, tree, params[arg_idx])) {
+                                const msg = try std.fmt.allocPrint(self.allocator, "computed {s} name is forbidden without allow entry", .{bname});
+                                defer self.allocator.free(msg);
+                                try self.emitComputedHit(main_tok, bname, msg);
+                            }
+                        }
+                    },
                 }
             },
             else => {},
@@ -620,11 +642,38 @@ pub fn checkBytes(
     defer allocator.free(source_z);
     @memcpy(source_z, bytes);
 
+    // 2a. ZC-PARSE: iterative token pre-scan for delimiter nesting depth (`(`, `{`, `[`) BEFORE
+    // `std.zig.Ast.parse`, preventing stack overflow inside Zig's recursive parser on deeply nested input.
+    {
+        var tokenizer = std.zig.Tokenizer.init(source_z);
+        var depth: u32 = 0;
+        while (true) {
+            const tok = tokenizer.next();
+            switch (tok.tag) {
+                .eof => break,
+                .l_paren, .l_brace, .l_bracket => {
+                    depth += 1;
+                    if (depth > MAX_NESTING_DEPTH) {
+                        const lc = lineColFromOffset(bytes, tok.loc.start);
+                        const msg = try std.fmt.allocPrint(allocator, "nesting depth exceeds {d}", .{MAX_NESTING_DEPTH});
+                        defer allocator.free(msg);
+                        try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", msg, "");
+                        return;
+                    }
+                },
+                .r_paren, .r_brace, .r_bracket => {
+                    depth -|= 1;
+                },
+                else => {},
+            }
+        }
+    }
+
     var scratch_arena = std.heap.ArenaAllocator.init(allocator);
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
-    // 2. ZC-PARSE: parse with `std.zig.Ast`.
+    // 2b. ZC-PARSE: parse with `std.zig.Ast`.
     var tree = try Ast.parse(scratch, source_z, .{ .mode = .zig });
 
     // 3. ZC-PARSE: single-pass token validation for `.invalid` tokens and string/quoted-ident escapes.

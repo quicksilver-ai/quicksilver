@@ -11,11 +11,202 @@
 
 const std = @import("std");
 const Ast = std.zig.Ast;
+const BuiltinFn = std.zig.BuiltinFn;
 
 pub const NameToken = struct {
     name: []u8,
     tok: Ast.TokenIndex,
 };
+
+/// Builtin argument positions proven to take a non-name string (file path, diagnostic message,
+/// or runtime/value operand) rather than a Zig identifier/declaration/field/symbol name.
+/// Every entry has a unit test proving the argument is not a Zig name.
+pub const NonNameBuiltinArg = struct {
+    builtin: []const u8,
+    /// `null` means every argument position of this builtin is non-name.
+    arg_index: ?usize,
+};
+
+pub const NON_NAME_BUILTIN_ARGS = [_]NonNameBuiltinArg{
+    .{ .builtin = "@embedFile", .arg_index = 0 },
+    .{ .builtin = "@compileError", .arg_index = 0 },
+    .{ .builtin = "@compileLog", .arg_index = null },
+    .{ .builtin = "@panic", .arg_index = 0 },
+    .{ .builtin = "@as", .arg_index = 1 },
+    .{ .builtin = "@TypeOf", .arg_index = null },
+    .{ .builtin = "@memcpy", .arg_index = 1 },
+    .{ .builtin = "@call", .arg_index = 2 },
+};
+
+pub fn isNonNameBuiltinArg(bname: []const u8, arg_index: usize) bool {
+    for (NON_NAME_BUILTIN_ARGS) |ex| {
+        if (!std.mem.eql(u8, ex.builtin, bname)) continue;
+        if (ex.arg_index == null or ex.arg_index.? == arg_index) return true;
+    }
+    return false;
+}
+
+pub const ComputedNamePos = union(enum) {
+    none,
+    arg: usize,
+    options_name: usize,
+    always,
+};
+
+/// Exhaustive classification over `std.zig.BuiltinFn.Tag` (no `else` arm) identifying which
+/// builtin arguments are Zig name positions where a non-literal expression must trigger `ZC-COMPUTED`.
+pub fn builtinNamePosition(bname: []const u8) ComputedNamePos {
+    const bfn = BuiltinFn.list.get(bname) orelse return .none;
+    return switch (bfn.tag) {
+        .import, .field_parent_ptr => .{ .arg = 0 },
+        .field, .has_decl, .has_field, .offset_of, .bit_offset_of, .FieldType, .union_init => .{ .arg = 1 },
+        .@"export", .@"extern" => .{ .options_name = 1 },
+        .error_from_int => .always,
+        .add_with_overflow,
+        .addrspace_cast,
+        .align_cast,
+        .align_of,
+        .as,
+        .atomic_load,
+        .atomic_rmw,
+        .atomic_store,
+        .bit_cast,
+        .int_from_bool,
+        .bit_size_of,
+        .branch_hint,
+        .breakpoint,
+        .disable_instrumentation,
+        .disable_intrinsics,
+        .mul_add,
+        .byte_swap,
+        .bit_reverse,
+        .call,
+        .clz,
+        .cmpxchg_strong,
+        .cmpxchg_weak,
+        .compile_error,
+        .compile_log,
+        .const_cast,
+        .ctz,
+        .c_va_arg,
+        .c_va_copy,
+        .c_va_end,
+        .c_va_start,
+        .div_ceil,
+        .div_exact,
+        .div_floor,
+        .div_trunc,
+        .embed_file,
+        .int_from_enum,
+        .error_name,
+        .error_return_trace,
+        .int_from_error,
+        .error_cast,
+        .float_cast,
+        .int_from_float,
+        .frame,
+        .Frame,
+        .frame_address,
+        .in_comptime,
+        .int_cast,
+        .backing_int,
+        .from_backing_int,
+        .enum_from_int,
+        .float_from_int,
+        .ptr_from_int,
+        .max,
+        .memcpy,
+        .memset,
+        .memmove,
+        .min,
+        .wasm_memory_size,
+        .wasm_memory_grow,
+        .mod,
+        .mul_with_overflow,
+        .panic,
+        .pop_count,
+        .prefetch,
+        .ptr_cast,
+        .int_from_ptr,
+        .rem,
+        .return_address,
+        .select,
+        .set_eval_branch_quota,
+        .set_float_mode,
+        .set_runtime_safety,
+        .shl_exact,
+        .shl_with_overflow,
+        .shr_exact,
+        .shuffle,
+        .size_of,
+        .splat,
+        .reduce,
+        .src,
+        .sqrt,
+        .sin,
+        .cos,
+        .tan,
+        .exp,
+        .exp2,
+        .log,
+        .log2,
+        .log10,
+        .abs,
+        .floor,
+        .ceil,
+        .trunc,
+        .round,
+        .sub_with_overflow,
+        .tag_name,
+        .This,
+        .trap,
+        .truncate,
+        .EnumLiteral,
+        .Int,
+        .Tuple,
+        .Pointer,
+        .Fn,
+        .Struct,
+        .Union,
+        .Enum,
+        .SpirvType,
+        .type_info,
+        .type_name,
+        .TypeOf,
+        .Vector,
+        .volatile_cast,
+        .work_item_id,
+        .work_group_size,
+        .work_group_id,
+        => .none,
+    };
+}
+
+/// Checks whether a struct-init options argument (e.g. `@export` / `@extern`) supplies a literal
+/// string for its `.name` field. Returns `false` if `opts_node` is not a struct init or its
+/// `.name` field is present with a non-literal expression (triggering `ZC-COMPUTED`).
+pub fn optionsNameIsLiteral(allocator: std.mem.Allocator, tree: *const Ast, opts_node: Ast.Node.Index) !bool {
+    const unwrapped = unwrapNameExpr(tree, opts_node);
+    var sbuf: [2]Ast.Node.Index = undefined;
+    const si = tree.fullStructInit(&sbuf, unwrapped) orelse return false;
+    for (si.ast.fields) |val_node| {
+        const val_first = tree.firstToken(val_node);
+        if (val_first < 2) continue;
+        if (tree.tokenTag(val_first - 1) != .equal) continue;
+        const field_tok = val_first - 2;
+        if (tree.tokenTag(field_tok) != .identifier) continue;
+        const field_name = try decodeIdent(allocator, tree.tokenSlice(field_tok));
+        defer allocator.free(field_name);
+        if (!std.mem.eql(u8, field_name, "name")) continue;
+        const inner_val = unwrapNameExpr(tree, val_node);
+        if (try decodeStringNode(allocator, tree, inner_val)) |decoded| {
+            allocator.free(decoded);
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
 
 /// Decodes a Zig identifier token (unquoting `@"..."` via `string_literal.parseAlloc`).
 pub fn decodeIdent(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
@@ -413,24 +604,15 @@ pub fn children(
     return out.items;
 }
 
-fn collectExportExternName(
+fn collectStructInitStrings(
     allocator: std.mem.Allocator,
     tree: *const Ast,
-    opts_node: Ast.Node.Index,
+    node: Ast.Node.Index,
     out: *std.ArrayListUnmanaged(NameToken),
 ) !void {
-    const unwrapped = unwrapNameExpr(tree, opts_node);
     var sbuf: [2]Ast.Node.Index = undefined;
-    const si = tree.fullStructInit(&sbuf, unwrapped) orelse return;
+    const si = tree.fullStructInit(&sbuf, node) orelse return;
     for (si.ast.fields) |val_node| {
-        const val_first = tree.firstToken(val_node);
-        if (val_first < 2) continue;
-        if (tree.tokenTag(val_first - 1) != .equal) continue;
-        const field_tok = val_first - 2;
-        if (tree.tokenTag(field_tok) != .identifier) continue;
-        const field_name = try decodeIdent(allocator, tree.tokenSlice(field_tok));
-        defer allocator.free(field_name);
-        if (!std.mem.eql(u8, field_name, "name")) continue;
         const inner_val = unwrapNameExpr(tree, val_node);
         if (try decodeStringNode(allocator, tree, inner_val)) |decoded| {
             try out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(inner_val) });
@@ -438,10 +620,10 @@ fn collectExportExternName(
     }
 }
 
-/// Complete declaration-name extractor:
+/// Complete declaration-name extractor (deny by default on builtins):
 /// 1. Every `.identifier` token in `0..tree.tokens.len` (decoded, including `@"..."`).
-/// 2. Every string literal naming a declaration in `@field`, `@import`, `@hasDecl`,
-///    `@hasField`, `@export` (`.name`), and `@extern` (`.name`), discovered via `children`.
+/// 2. Every string-literal argument (direct or inside a struct-init argument) of ANY builtin call
+///    not listed in `NON_NAME_BUILTIN_ARGS`, discovered via `walk` / `children`.
 pub fn collectNameTokens(allocator: std.mem.Allocator, tree: *const Ast) !std.ArrayListUnmanaged(NameToken) {
     var out: std.ArrayListUnmanaged(NameToken) = .empty;
     errdefer {
@@ -458,34 +640,27 @@ pub fn collectNameTokens(allocator: std.mem.Allocator, tree: *const Ast) !std.Ar
         }
     }
 
-    // 2. Iterative AST walk via `walk` for string-named declaration builtins.
+    // 2. Iterative AST walk via `walk`: every string-literal argument of ANY non-exempt builtin.
     const CollectCtx = struct {
         allocator: std.mem.Allocator,
         tree: *const Ast,
         out: *std.ArrayListUnmanaged(NameToken),
     };
     const CollectHooks = struct {
-        fn enter(ctx: *CollectCtx, node: Ast.Node.Index) !bool {
+        pub fn enter(ctx: *CollectCtx, node: Ast.Node.Index) !bool {
             switch (ctx.tree.nodeTag(node)) {
                 .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                     const bname = ctx.tree.tokenSlice(ctx.tree.nodeMainToken(node));
                     var pbuf: [2]Ast.Node.Index = undefined;
                     const params = ctx.tree.builtinCallParams(&pbuf, node) orelse &.{};
-                    if ((std.mem.eql(u8, bname, "@field") or
-                        std.mem.eql(u8, bname, "@hasDecl") or
-                        std.mem.eql(u8, bname, "@hasField")) and params.len == 2)
-                    {
-                        const arg = unwrapNameExpr(ctx.tree, params[1]);
-                        if (try decodeStringNode(ctx.allocator, ctx.tree, arg)) |decoded| {
-                            try ctx.out.append(ctx.allocator, .{ .name = decoded, .tok = ctx.tree.nodeMainToken(arg) });
+                    for (params, 0..) |param, arg_i| {
+                        if (isNonNameBuiltinArg(bname, arg_i)) continue;
+                        const unwrapped = unwrapNameExpr(ctx.tree, param);
+                        if (try decodeStringNode(ctx.allocator, ctx.tree, unwrapped)) |decoded| {
+                            try ctx.out.append(ctx.allocator, .{ .name = decoded, .tok = ctx.tree.nodeMainToken(unwrapped) });
+                        } else {
+                            try collectStructInitStrings(ctx.allocator, ctx.tree, unwrapped, ctx.out);
                         }
-                    } else if (std.mem.eql(u8, bname, "@import") and params.len == 1) {
-                        const arg = unwrapNameExpr(ctx.tree, params[0]);
-                        if (try decodeStringNode(ctx.allocator, ctx.tree, arg)) |decoded| {
-                            try ctx.out.append(ctx.allocator, .{ .name = decoded, .tok = ctx.tree.nodeMainToken(arg) });
-                        }
-                    } else if ((std.mem.eql(u8, bname, "@export") or std.mem.eql(u8, bname, "@extern")) and params.len == 2) {
-                        try collectExportExternName(ctx.allocator, ctx.tree, params[1], ctx.out);
                     }
                 },
                 else => {},
