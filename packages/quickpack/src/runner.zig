@@ -6,13 +6,14 @@
 //! - `QUICKSILVER_HOME=<toolchain_dir>`
 //! - `QPK_ENDPOINT=<active_endpoint>`
 //! - `PATH=<cwd>/.quickpack/bin:<toolchain_dir>/bin:$PATH`
-//! - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>` for every declared dependency
-//! - `QPK_ENTRY_<UPPER_NAME>_LIB` and `QPK_ENTRY_<UPPER_NAME>_SYMBOL` for every installed dependency with a resolvable entrypoint!
+//! - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>` for every declared dependency that matches the active endpoint
+//! - `QPK_ENTRY_<UPPER_NAME>_LIB` and `QPK_ENTRY_<UPPER_NAME>_SYMBOL` for every installed dependency matching the active endpoint with a resolvable entrypoint!
 
 const std = @import("std");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runtime_mod = @import("runtime.zig");
+const recipe = @import("recipe.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -129,11 +130,11 @@ pub fn runScriptWithOverrides(
     defer allocator.free(new_path);
     try env.put("PATH", new_path);
 
-    const active_endpoint = manifest.detectActiveEndpointAlloc(allocator, explicit_endpoint, &env) catch
-        try allocator.dupe(u8, manifest.defaultHostEndpoint());
-    defer allocator.free(active_endpoint);
+    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_endpoint, explicit_device, &env);
+    defer probe.deinit(allocator);
+    const active_endpoint = probe.endpoint;
     try env.put("QPK_ENDPOINT", active_endpoint);
-    if (explicit_device) |dev| {
+    if (probe.device_id orelse probe.device) |dev| {
         if (dev.len > 0) try env.put("QPK_DEVICE", dev);
     }
 
@@ -156,6 +157,9 @@ pub fn runScriptWithOverrides(
     }
 
     for (m.deps.items) |*d| {
+        // Dependencies excluded by the active endpoint are not installed for it,
+        // so their env vars and entrypoints must not be exported either.
+        if (!d.matchesEndpoint(active_endpoint)) continue;
         const up = try toEnvIdent(allocator, d.name);
         defer allocator.free(up);
         const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ d.kind.envPrefix(), up });
