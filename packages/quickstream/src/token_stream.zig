@@ -379,24 +379,6 @@ pub const StopSequenceMatcher = struct {
     }
 };
 
-fn writeJsonString(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            0x08 => try w.writeAll("\\b"),
-            0x0C => try w.writeAll("\\f"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x00...0x07, 0x0B, 0x0E...0x1F => try w.print("\\u00{x:0>2}", .{c}),
-            else => try w.writeByte(c),
-        }
-    }
-    try w.writeByte('"');
-}
-
 /// Format an OpenAI-compatible Server-Sent Events (SSE) chat completion chunk:
 /// `data: {"id":...,"object":"chat.completion.chunk","model":...,"choices":[{"index":0,"delta":{"content":...},"finish_reason":...}]}\n\n`
 ///
@@ -413,19 +395,19 @@ pub fn formatSseDelta(
     const w = &aw.writer;
 
     w.writeAll("data: {\"id\":") catch return error.OutOfMemory;
-    writeJsonString(w, id) catch return error.OutOfMemory;
+    std.json.Stringify.encodeJsonString(id, .{}, w) catch return error.OutOfMemory;
     w.writeAll(",\"object\":\"chat.completion.chunk\",\"model\":") catch return error.OutOfMemory;
-    writeJsonString(w, model) catch return error.OutOfMemory;
+    std.json.Stringify.encodeJsonString(model, .{}, w) catch return error.OutOfMemory;
     w.writeAll(",\"choices\":[{\"index\":0,\"delta\":{") catch return error.OutOfMemory;
 
     if (content) |text| {
         w.writeAll("\"content\":") catch return error.OutOfMemory;
-        writeJsonString(w, text) catch return error.OutOfMemory;
+        std.json.Stringify.encodeJsonString(text, .{}, w) catch return error.OutOfMemory;
     }
 
     w.writeAll("},\"finish_reason\":") catch return error.OutOfMemory;
     if (finish_reason.toOpenAiString()) |fr_str| {
-        writeJsonString(w, fr_str) catch return error.OutOfMemory;
+        std.json.Stringify.encodeJsonString(fr_str, .{}, w) catch return error.OutOfMemory;
     } else {
         w.writeAll("null") catch return error.OutOfMemory;
     }

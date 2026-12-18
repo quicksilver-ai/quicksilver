@@ -330,10 +330,10 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
 }
 
 test "quickpack.fetcher: wildcard glob matching" {
-    try std.testing.expect(fetcher.globMatch("*.safetensors", "model-00001-of-00010.safetensors"));
-    try std.testing.expect(!fetcher.globMatch("*.safetensors", "README.md"));
-    try std.testing.expect(fetcher.globMatch("config.json", "config.json"));
-    try std.testing.expect(fetcher.globMatch("model-?????.safetensors", "model-00001.safetensors"));
+    try std.testing.expect(fsopen.globMatch("*.safetensors", "model-00001-of-00010.safetensors"));
+    try std.testing.expect(!fsopen.globMatch("*.safetensors", "README.md"));
+    try std.testing.expect(fsopen.globMatch("config.json", "config.json"));
+    try std.testing.expect(fsopen.globMatch("model-?????.safetensors", "model-00001.safetensors"));
 }
 
 test "quickpack.manifest: path traversal, git argument-injection, endpoint, and C identifier validators" {

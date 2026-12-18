@@ -3,18 +3,14 @@
 const std = @import("std");
 const Sha = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
+const manifest = @import("manifest.zig");
 
 pub const Request = struct {
     name: []const u8,
     digest: ?[64]u8 = null,
 };
 
-fn field(h: *Sha, bytes: []const u8) void {
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, bytes.len, .little);
-    h.update(&len);
-    h.update(bytes);
-}
+const field = manifest.hashField;
 
 pub fn buildPath() []const u8 {
     return if (std.c.getenv("PATH")) |path| std.mem.span(path) else "/usr/bin:/bin";
@@ -50,7 +46,7 @@ pub fn digest(project: []const u8, name: []const u8, command: []const u8, source
 /// Computes a machine-local permit token binding a Quicksilver runtime build to an exact
 /// full commit SHA (40 or 64 hex chars), repository URL, target version label, and toolchain PATH.
 pub fn runtimeDigest(repo_url: []const u8, version: []const u8, commit_sha: []const u8) error{InvalidCommitPin}![64]u8 {
-    if (!@import("manifest.zig").isFullCommitSha(commit_sha)) return error.InvalidCommitPin;
+    if (!manifest.isFullCommitSha(commit_sha)) return error.InvalidCommitPin;
     var lower_commit: [64]u8 = undefined;
     for (0..commit_sha.len) |i| lower_commit[i] = std.ascii.toLower(commit_sha[i]);
     var hash = Sha.init(.{});

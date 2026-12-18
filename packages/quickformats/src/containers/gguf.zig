@@ -207,19 +207,11 @@ fn isPowerOfTwo(v: u32) bool {
     return v != 0 and (v & (v - 1)) == 0;
 }
 
-fn alignUpUsize(val: usize, alignment: u32) GgufError!usize {
+fn alignUpChecked(comptime T: type, val: T, alignment: u32) GgufError!T {
     if (!isPowerOfTwo(alignment)) return error.InvalidAlignment;
-    const align_usize: usize = @intCast(alignment);
-    const mask = align_usize - 1;
-    const bumped = std.math.add(usize, val, mask) catch return error.Overflow;
-    return bumped & ~mask;
-}
-
-fn alignUpU64(val: u64, alignment: u32) GgufError!u64 {
-    if (!isPowerOfTwo(alignment)) return error.InvalidAlignment;
-    const align_u64: u64 = @intCast(alignment);
-    const mask = align_u64 - 1;
-    const bumped = std.math.add(u64, val, mask) catch return error.Overflow;
+    const align_t: T = @intCast(alignment);
+    const mask = align_t - 1;
+    const bumped = std.math.add(T, val, mask) catch return error.Overflow;
     return bumped & ~mask;
 }
 
@@ -442,7 +434,7 @@ pub const GgufFile = struct {
         }
 
         // 3. Compute aligned tensor data base offset.
-        const aligned_pos = try alignUpUsize(reader.pos, self.alignment);
+        const aligned_pos = try alignUpChecked(usize, reader.pos, self.alignment);
         if (tensor_count > 0) {
             if (aligned_pos > buf.len) return error.TruncatedFile;
             self.data_offset = aligned_pos;
@@ -783,7 +775,7 @@ pub const GgufWriter = struct {
         var rel_offset: u64 = 0;
         for (self.tensors.items, 0..) |t, idx| {
             offsets[idx] = rel_offset;
-            const padded = try alignUpU64(@intCast(t.data.len), effective_alignment);
+            const padded = try alignUpChecked(u64, @intCast(t.data.len), effective_alignment);
             rel_offset = std.math.add(u64, rel_offset, padded) catch return error.Overflow;
         }
         const total_payload_bytes: usize = std.math.cast(usize, rel_offset) orelse return error.Overflow;
@@ -819,7 +811,7 @@ pub const GgufWriter = struct {
 
         // 3. Assemble aligned output buffer with zero padding between header and tensors, and between tensors.
         const header_raw_len = aw.written().len;
-        const data_offset = try alignUpUsize(header_raw_len, effective_alignment);
+        const data_offset = try alignUpChecked(usize, header_raw_len, effective_alignment);
         const total_bytes = std.math.add(usize, data_offset, total_payload_bytes) catch return error.Overflow;
 
         const out = try allocator.alloc(u8, total_bytes);
@@ -831,7 +823,7 @@ pub const GgufWriter = struct {
         for (self.tensors.items, 0..) |t, idx| {
             const start = data_offset + @as(usize, @intCast(offsets[idx]));
             const end = start + t.data.len;
-            const padded_len = try alignUpUsize(t.data.len, effective_alignment);
+            const padded_len = try alignUpChecked(usize, t.data.len, effective_alignment);
             @memcpy(out[start..end], t.data);
             @memset(out[end .. start + padded_len], 0);
         }

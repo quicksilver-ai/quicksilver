@@ -19,9 +19,8 @@ pub const LOCK_MAX_VERSION: i64 = 2;
 pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "schema",         "package",      "name",         "version",  "description",
     "license",        "licenses",     "license_policy", "toolchain", "endpoints",
-    "entrypoints",    "scripts",      "backends",     "weights",  "kernels",
-    "models",         "libs",         "assets",       "dependencies",
-};
+    "entrypoints",    "scripts",
+} ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
     "name", "version", "description", "license", "kind", "header", "language", "cli",
 };
@@ -63,13 +62,20 @@ pub const DepKind = enum {
 
     pub const ALL = [_]DepKind{ .backend, .weight, .kernel, .model, .lib, .asset };
 
+    pub const SECTION_KEYS: [ALL.len][]const u8 = blk: {
+        var keys: [ALL.len][]const u8 = undefined;
+        for (ALL, 0..) |k, i| keys[i] = k.sectionPrefix();
+        break :blk keys;
+    };
+
+    comptime {
+        std.debug.assert(SECTION_KEYS.len == ALL.len);
+    }
+
     pub fn fromString(s: []const u8) ?DepKind {
-        if (std.mem.eql(u8, s, "backend") or std.mem.eql(u8, s, "backends")) return .backend;
-        if (std.mem.eql(u8, s, "weight") or std.mem.eql(u8, s, "weights")) return .weight;
-        if (std.mem.eql(u8, s, "kernel") or std.mem.eql(u8, s, "kernels")) return .kernel;
-        if (std.mem.eql(u8, s, "model") or std.mem.eql(u8, s, "models")) return .model;
-        if (std.mem.eql(u8, s, "lib") or std.mem.eql(u8, s, "libs")) return .lib;
-        if (std.mem.eql(u8, s, "asset") or std.mem.eql(u8, s, "assets")) return .asset;
+        inline for (ALL) |k| {
+            if (std.mem.eql(u8, s, @tagName(k)) or std.mem.eql(u8, s, k.sectionPrefix())) return k;
+        }
         return null;
     }
 
@@ -873,39 +879,35 @@ pub const Manifest = struct {
             }
         }
 
-        const dep_sections = [_]struct { key: []const u8, kind: DepKind }{
-            .{ .key = "backends", .kind = .backend },
-            .{ .key = "weights", .kind = .weight },
-            .{ .key = "kernels", .kind = .kernel },
-            .{ .key = "models", .kind = .model },
-            .{ .key = "libs", .kind = .lib },
-            .{ .key = "assets", .kind = .asset },
-            .{ .key = "dependencies", .kind = .asset },
-        };
-        for (dep_sections) |sec| {
-            const tbl = (root_map.getOptionalMap(sec.key, null) catch return error.InvalidManifest) orelse continue;
-            var ent_it = tbl.entries.iterator();
-            while (ent_it.next()) |ekv| {
-                switch (ekv.value_ptr.*) {
-                    .scalar => {
-                        const shorthand = ekv.value_ptr.asString(ekv.key_ptr.*, null) catch return error.InvalidManifest;
-                        var dep = try parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, sec.kind);
-                        errdefer dep.deinit(allocator);
-                        if (m.findDepConst(dep.name) != null) return error.InvalidManifest;
-                        try m.deps.append(allocator, dep);
-                    },
-                    .map => |*dmap| {
-                        var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, sec.kind, dmap);
-                        errdefer dep.deinit(allocator);
-                        if (m.findDepConst(dep.name) != null) return error.InvalidManifest;
-                        try m.deps.append(allocator, dep);
-                    },
-                    else => return error.InvalidManifest,
-                }
-            }
+        for (DepKind.ALL) |kind| {
+            try m.parseDepSection(allocator, root_map, kind.sectionPrefix(), kind);
         }
+        try m.parseDepSection(allocator, root_map, "dependencies", .asset);
 
         return m;
+    }
+
+    fn parseDepSection(self: *Manifest, allocator: Allocator, root_map: *const qsyaml.Map, key: []const u8, kind: DepKind) !void {
+        const tbl = (root_map.getOptionalMap(key, null) catch return error.InvalidManifest) orelse return;
+        var ent_it = tbl.entries.iterator();
+        while (ent_it.next()) |ekv| {
+            switch (ekv.value_ptr.*) {
+                .scalar => {
+                    const shorthand = ekv.value_ptr.asString(ekv.key_ptr.*, null) catch return error.InvalidManifest;
+                    var dep = try parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, kind);
+                    errdefer dep.deinit(allocator);
+                    if (self.findDepConst(dep.name) != null) return error.InvalidManifest;
+                    try self.deps.append(allocator, dep);
+                },
+                .map => |*dmap| {
+                    var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, kind, dmap);
+                    errdefer dep.deinit(allocator);
+                    if (self.findDepConst(dep.name) != null) return error.InvalidManifest;
+                    try self.deps.append(allocator, dep);
+                },
+                else => return error.InvalidManifest,
+            }
+        }
     }
 
     pub fn serialize(self: *const Manifest, allocator: Allocator) ![]u8 {
@@ -1615,6 +1617,15 @@ fn optionalTreeDigest(a: Allocator, tbl: *const qsyaml.Map, key: []const u8) !?[
     return try a.dupe(u8, digest);
 }
 
+/// Frames a single field into a SHA-256 stream as a little-endian u64 byte length
+/// followed by the raw bytes. Shared by lockfile resolution fingerprints and approval digests.
+pub fn hashField(h: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
+    var size: [8]u8 = undefined;
+    std.mem.writeInt(u64, &size, bytes.len, .little);
+    h.update(&size);
+    h.update(bytes);
+}
+
 pub const Lockfile = struct {
     allocator: Allocator,
     entries: std.ArrayListUnmanaged(LockEntry) = .empty,
@@ -1640,10 +1651,7 @@ pub const Lockfile = struct {
         defer a.free(packages);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         for ([_][]const u8{ "qpk-resolution-v2", project, endpoint, device orelse "", if (builds) "build" else "no-build", &recipes, packages }) |field| {
-            var size: [8]u8 = undefined;
-            std.mem.writeInt(u64, &size, field.len, .little);
-            hash.update(&size);
-            hash.update(field);
+            hashField(&hash, field);
         }
         var digest: [32]u8 = undefined;
         hash.final(&digest);
@@ -2208,4 +2216,56 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, parseTreeDigest("sha256-tree-v9:" ++ prepared));
     const bad_algo_lock = "version: 2\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: upstream\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v9:" ++ prepared ++ "\"\n";
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, Lockfile.parseFromYaml(a, bad_algo_lock));
+}
+
+test "hashField frames u64 little-endian length then bytes" {
+    var actual_h = std.crypto.hash.sha2.Sha256.init(.{});
+    hashField(&actual_h, "ab");
+    var actual: [32]u8 = undefined;
+    actual_h.final(&actual);
+
+    var expected_h = std.crypto.hash.sha2.Sha256.init(.{});
+    expected_h.update("\x02\x00\x00\x00\x00\x00\x00\x00ab");
+    var expected: [32]u8 = undefined;
+    expected_h.final(&expected);
+
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+}
+
+test "DepKind.SECTION_KEYS drives manifest sections, recipe overrides, and fromString" {
+    const a = std.testing.allocator;
+    const recipe_mod = @import("recipe.zig");
+    comptime std.debug.assert(DepKind.SECTION_KEYS.len == DepKind.ALL.len);
+
+    inline for (DepKind.ALL) |kind| {
+        const sec = kind.sectionPrefix();
+        try std.testing.expectEqual(kind, DepKind.fromString(@tagName(kind)).?);
+        try std.testing.expectEqual(kind, DepKind.fromString(sec).?);
+
+        const m_yaml = try std.fmt.allocPrint(a, "{s}:\n  x: path:../x\n", .{sec});
+        defer a.free(m_yaml);
+        var m = try Manifest.parseFromYaml(a, m_yaml);
+        defer m.deinit();
+        try std.testing.expectEqual(@as(usize, 1), m.deps.items.len);
+        try std.testing.expectEqual(kind, m.deps.items[0].kind);
+
+        const r_yaml = try std.fmt.allocPrint(a, "name: sec-test\nmatch:\n  os: macos\noverrides:\n  {s}:\n    x: path:../x\n", .{sec});
+        defer a.free(r_yaml);
+        var r = try recipe_mod.Recipe.parseFromYaml(a, r_yaml, null);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r.overrides.items.len);
+        try std.testing.expectEqual(kind, r.overrides.items[0].kind);
+    }
+
+    // `dependencies:` is a manifest-only alias for `.asset` and refused under recipe `overrides:`.
+    var dep_m = try Manifest.parseFromYaml(a, "dependencies:\n  x: path:../x\n");
+    defer dep_m.deinit();
+    try std.testing.expectEqual(@as(usize, 1), dep_m.deps.items.len);
+    try std.testing.expectEqual(DepKind.asset, dep_m.deps.items[0].kind);
+
+    try std.testing.expectError(
+        error.InvalidRecipe,
+        recipe_mod.Recipe.parseFromYaml(a, "name: sec-test\nmatch:\n  os: macos\noverrides:\n  dependencies:\n    x: path:../x\n", null),
+    );
+    try std.testing.expect(DepKind.fromString("dependencies") == null);
 }

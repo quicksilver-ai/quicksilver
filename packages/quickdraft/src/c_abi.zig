@@ -41,15 +41,17 @@ pub const QdVerifyResult = extern struct {
     emitted_tokens: [tree_mod.MAX_TREE_NODES]i32 = @splat(0),
 };
 
+const planner_defaults: planner_mod.SpecPlannerConfig = .{};
+
 pub const QdPlannerConfig = extern struct {
-    ema_alpha: f32 = 0.20,
-    fallback_base_ms: f32 = 9.0,
-    fallback_step_ms: f32 = 1.4,
-    hysteresis: f32 = planner_mod.default_hysteresis_margin,
-    max_batch_tokens_knee: u32 = 512,
-    max_step_jump_ratio: f32 = 1.60,
-    max_pooled_width: u8 = planner_mod.MAX_GROUP_WIDTH,
-    max_solo_width: u8 = planner_mod.MAX_SOLO_WIDTH,
+    ema_alpha: f32 = planner_defaults.ema_alpha,
+    fallback_base_ms: f32 = planner_defaults.fallback_base_ms,
+    fallback_step_ms: f32 = planner_defaults.fallback_step_ms,
+    hysteresis: f32 = planner_defaults.hysteresis,
+    max_batch_tokens_knee: u32 = planner_defaults.knee.max_batch_tokens_knee,
+    max_step_jump_ratio: f32 = planner_defaults.knee.max_step_jump_ratio,
+    max_pooled_width: u8 = planner_defaults.knee.max_pooled_width,
+    max_solo_width: u8 = planner_defaults.knee.max_solo_width,
     _pad: [2]u8 = @splat(0),
 };
 

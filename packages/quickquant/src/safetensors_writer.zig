@@ -33,25 +33,6 @@ pub fn dtypeByteSize(dtype_str: []const u8) ?usize {
     return tag.byteSize();
 }
 
-/// Write a JSON-escaped quoted string (RFC 8259).
-pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    try w.writeByte('"');
-    for (s) |ch| {
-        switch (ch) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x00...0x07, 0x0b, 0x0e...0x1f => try w.print("\\u00{x:0>2}", .{ch}),
-            else => try w.writeByte(ch),
-        }
-    }
-    try w.writeByte('"');
-}
-
 const MetadataItem = struct {
     key: []u8,
     value: []u8,
@@ -187,9 +168,9 @@ pub const SafetensorsWriter = struct {
             for (meta_order, 0..) |m_idx, pos| {
                 if (pos > 0) try w.writeByte(',');
                 const m = self.metadata.items[m_idx];
-                try writeJsonString(w, m.key);
+                try std.json.Stringify.encodeJsonString(m.key, .{}, w);
                 try w.writeByte(':');
-                try writeJsonString(w, m.value);
+                try std.json.Stringify.encodeJsonString(m.value, .{}, w);
             }
             try w.writeByte('}');
             need_comma = true;
@@ -205,9 +186,9 @@ pub const SafetensorsWriter = struct {
             if (need_comma) try w.writeByte(',');
             need_comma = true;
 
-            try writeJsonString(w, t.name);
+            try std.json.Stringify.encodeJsonString(t.name, .{}, w);
             try w.writeAll(":{\"dtype\":");
-            try writeJsonString(w, t.dtype_str);
+            try std.json.Stringify.encodeJsonString(t.dtype_str, .{}, w);
             try w.writeAll(",\"shape\":[");
             for (t.shape, 0..) |dim_v, d_pos| {
                 if (d_pos > 0) try w.writeByte(',');

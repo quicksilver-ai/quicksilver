@@ -707,12 +707,12 @@ pub fn sha256BytesHex(bytes: []const u8) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-/// Computes SHA-256 by streaming an open `File` (use for unparsed binary/tree files).
-pub fn sha256Stream(file: *const File) Error![32]u8 {
+/// Computes SHA-256 by streaming an already-open file descriptor (64 KiB buffer).
+pub fn sha256Fd(fd: Fd) Error![32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var buf: [64 * 1024]u8 = undefined;
     while (true) {
-        const n = std.posix.read(file.fd, &buf) catch return Error.Io;
+        const n = std.posix.read(fd, &buf) catch return Error.Io;
         if (n == 0) break;
         h.update(buf[0..n]);
     }
@@ -721,10 +721,42 @@ pub fn sha256Stream(file: *const File) Error![32]u8 {
     return out;
 }
 
+/// Computes SHA-256 by streaming an open `File` (use for unparsed binary/tree files).
+pub fn sha256Stream(file: *const File) Error![32]u8 {
+    return sha256Fd(file.fd);
+}
+
 /// Lowercase hex SHA-256 by streaming an open `File`.
 pub fn sha256StreamHex(file: *const File) Error![64]u8 {
     const digest = try sha256Stream(file);
     return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Non-recursive glob matcher supporting `*` (0+ bytes, including `/`) and `?` (any 1 byte).
+/// Guaranteed O(N*M) worst-case time and O(1) stack/heap space; no `[...]` or backslash escapes.
+pub fn globMatch(pattern: []const u8, text: []const u8) bool {
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star_pi: ?usize = null;
+    var star_ti: usize = 0;
+    while (ti < text.len) {
+        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if (pi < pattern.len and pattern[pi] == '*') {
+            star_pi = pi;
+            pi += 1;
+            star_ti = ti;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.len and pattern[pi] == '*') : (pi += 1) {}
+    return pi == pattern.len;
 }
 
 /// Opens a regular file via `openFile`, refuses size 0 before mapping, and returns

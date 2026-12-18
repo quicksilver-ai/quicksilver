@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const types = @import("../types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -279,10 +280,7 @@ const AtomicSnapshot = struct {
     active_leases: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
 
-fn ceilDiv(a: u32, b: u32) u32 {
-    if (a == 0) return 0;
-    return @intCast((@as(u64, a) + @as(u64, b) - 1) / @as(u64, b));
-}
+const ceilDiv = types.ceilDiv;
 
 pub const Ledger = struct {
     allocator: Allocator,

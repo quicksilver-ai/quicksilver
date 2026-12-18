@@ -348,8 +348,12 @@ pub const f32ToBf16 = qf.f32ToBf16;
 /// Exact bfloat16 (uint16) -> float32 (canonical implementation in `quickformats`).
 pub const bf16ToF32 = qf.bf16ToF32;
 
+pub inline fn ceilDiv(a: u32, b: u32) u32 {
+    return if (a == 0) 0 else (a - 1) / b + 1;
+}
+
 pub inline fn alignUp(val: usize, alignment: usize) usize {
-    return (val + alignment - 1) & ~(alignment - 1);
+    return std.mem.alignForward(usize, val, alignment);
 }
 
 /// Overflow-checked `alignUp`. Returns `null` when `alignment` is not a positive power of two

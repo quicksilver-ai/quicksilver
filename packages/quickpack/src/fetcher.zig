@@ -98,10 +98,6 @@ pub const InstallOptions = struct {
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
 };
 
-fn formatHex32(digest: [32]u8) [64]u8 {
-    return std.fmt.bytesToHex(digest, .lower);
-}
-
 fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8, expected: []const u8) FetchError!void {
     try runCmd(io, &.{ "curl", "-q", "-fL", "--proto", "=http,https", "--retry", "3", "-o", path, "--", url }, .inherit);
     const digest = try sha256File(a, path);
@@ -111,20 +107,6 @@ fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8,
     }
 }
 
-/// Computes streaming SHA-256 of an already-open file descriptor.
-fn sha256Fd(fd: std.posix.fd_t) FetchError![64]u8 {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = std.posix.read(fd, &buf) catch return FetchError.IoFailed;
-        if (n == 0) break;
-        h.update(buf[0..n]);
-    }
-    var digest: [32]u8 = undefined;
-    h.final(&digest);
-    return formatHex32(digest);
-}
-
 /// Computes streaming SHA-256 of a single file using constant 64 KiB memory (safe for 50 GB weights!).
 pub fn sha256File(allocator: Allocator, path: []const u8) FetchError![64]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
@@ -132,7 +114,7 @@ pub fn sha256File(allocator: Allocator, path: []const u8) FetchError![64]u8 {
 
     const fd = std.posix.openatZ(std.posix.AT.FDCWD, path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return FetchError.IoFailed;
     defer _ = std.c.close(fd);
-    return sha256Fd(fd);
+    return std.fmt.bytesToHex(fsopen.sha256Fd(fd) catch return FetchError.IoFailed, .lower);
 }
 
 const TreeEntryKind = enum { reg, symlink, dir };
@@ -206,7 +188,7 @@ pub fn sha256Path(allocator: Allocator, path: []const u8) FetchError![64]u8 {
         h.update("\n");
         var digest: [32]u8 = undefined;
         h.final(&digest);
-        return formatHex32(digest);
+        return std.fmt.bytesToHex(digest, .lower);
     }
     if (meta.ftype != std.c.S.IFDIR) return FetchError.PathEscape;
     const dir_fd = store.openBeneath(allocator, pdir.fd, base) catch |err| return hashMapErr(err);
@@ -282,7 +264,7 @@ pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]
     }
     var digest: [32]u8 = undefined;
     h.final(&digest);
-    return formatHex32(digest);
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 const RelFileHash = struct { hash: [64]u8, mode: u32 };
@@ -840,37 +822,11 @@ fn runCmdCapture(allocator: Allocator, io: std.Io, argv: []const []const u8) Fet
     return res.stdout;
 }
 
-/// Simple wildcard glob matcher (`*` matches any sequence, `?` matches one char).
-pub fn globMatch(pattern: []const u8, text: []const u8) bool {
-    var pi: usize = 0;
-    var ti: usize = 0;
-    var star_pi: ?usize = null;
-    var star_ti: usize = 0;
-    while (ti < text.len) {
-        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
-            pi += 1;
-            ti += 1;
-        } else if (pi < pattern.len and pattern[pi] == '*') {
-            star_pi = pi;
-            pi += 1;
-            star_ti = ti;
-        } else if (star_pi) |sp| {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while (pi < pattern.len and pattern[pi] == '*') pi += 1;
-    return pi == pattern.len;
-}
-
 fn matchesAnyPattern(patterns: []const []u8, path: []const u8) bool {
     if (patterns.len == 0) return true;
     const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path;
     for (patterns) |pat| {
-        if (globMatch(pat, path) or globMatch(pat, base)) return true;
+        if (fsopen.globMatch(pat, path) or fsopen.globMatch(pat, base)) return true;
     }
     return false;
 }

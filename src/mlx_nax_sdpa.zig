@@ -70,9 +70,7 @@ comptime {
     std.debug.assert(@offsetOf(QsMlxSplitReduceParams, "out_strides") == 8);
 }
 
-inline fn ceilDiv(a: u32, b: u32) u32 {
-    return if (a == 0) 0 else (a - 1) / b + 1;
-}
+const ceilDiv = types.ceilDiv;
 
 fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{

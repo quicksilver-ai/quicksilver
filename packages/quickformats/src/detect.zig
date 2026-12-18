@@ -124,12 +124,6 @@ fn outerRows(shape: []const u64) ?u64 {
     return elemCount(shape[0 .. shape.len - 1]);
 }
 
-fn ceilDivU64(num: u64, den: u64) ?u64 {
-    if (den == 0) return null;
-    if (num == 0) return 0;
-    return (num - 1) / den + 1;
-}
-
 fn sameShape(a: []const u64, b: []const u64) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
@@ -525,7 +519,7 @@ fn checkScaleShapeMatchesPerRowOrGroup(
         return false;
     }
 
-    const groups_per_row = ceilDivU64(k, group_size) orelse return false;
+    const groups_per_row = std.math.divCeil(u64, k, group_size) catch return false;
     const expected_elems = std.math.mul(u64, rows, groups_per_row) catch return false;
     if (scale_elems != expected_elems) return false;
     if (scale_shape.len != weight_shape.len) return false;
@@ -552,8 +546,8 @@ fn checkFp8Block2dScaleShape(
     if (!sameShape(weight_shape[0 .. nd - 2], scale_shape[0 .. nd - 2])) return false;
     const n = weight_shape[nd - 2];
     const k = weight_shape[nd - 1];
-    const exp_m = ceilDivU64(n, bm) orelse return false;
-    const exp_k = ceilDivU64(k, bk) orelse return false;
+    const exp_m = std.math.divCeil(u64, n, bm) catch return false;
+    const exp_k = std.math.divCeil(u64, k, bk) catch return false;
     return scale_shape[nd - 2] == exp_m and scale_shape[nd - 1] == exp_k;
 }
 
