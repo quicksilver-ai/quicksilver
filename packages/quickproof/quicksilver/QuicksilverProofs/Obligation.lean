@@ -139,6 +139,25 @@ structure CaveatTestResult where
   provenance : Option CaveatTestProvenance := none
   deriving Inhabited, Repr, BEq
 
+/-- Verdict emitted by the proof-gate job (`proof-gate.json`, `quickproof/proof-gate/v1`). -/
+inductive ProofGateVerdict where
+  | ok
+  | refused (reason : String := "")
+  deriving Inhabited, Repr, BEq
+
+/-- One per-theorem record from `proof-gate.json` (`quickproof/proof-gate/v1`).
+    `proof-gate.json` is the sole source of `proved` for `ir_equiv` obligations. -/
+structure ProofGateRecord where
+  name : Name
+  opFamily : String
+  provedShape : String
+  axioms : Array Name := #[]
+  verdict : ProofGateVerdict
+  commitSha : String
+  runId : String
+  workflowIdentity : String
+  deriving Inhabited, Repr, BEq
+
 /-- Structured output-cell coordinates for an `unverified` first-difference diagnostic. -/
 structure FirstDiffCell where
   buf : String
@@ -659,6 +678,63 @@ private def checkCaveatCoverageForProved
         throw s!"caveat '{cavId}' covering test '{tid}' failed in this run{suffix}"
   return passed
 
+private def validateProofGateRecords (records : Array ProofGateRecord) : Except String Unit := do
+  let mut seen : Array Name := #[]
+  for r in records do
+    if r.name == Name.anonymous then
+      throw "proof-gate record has anonymous theorem name"
+    if seen.contains r.name then
+      throw s!"duplicate proof-gate record for theorem '{r.name}'"
+    seen := seen.push r.name
+    if r.opFamily.isEmpty then
+      throw s!"proof-gate record for '{r.name}' has empty op_family"
+    if r.provedShape.isEmpty then
+      throw s!"proof-gate record for '{r.name}' has empty proved_shape"
+    unless isValidGitSha r.commitSha do
+      throw s!"proof-gate record for '{r.name}' has invalid commit_sha '{r.commitSha}'"
+    if r.runId.isEmpty then
+      throw s!"proof-gate record for '{r.name}' has empty run_id"
+    if r.workflowIdentity.isEmpty then
+      throw s!"proof-gate record for '{r.name}' has empty workflow_identity"
+    -- No axiom judgment here: the proof gate (packages/quickproof/gate/ProofGate.lean) is its only
+    -- owner, and its `verdict` decides. The record's `axioms` are the gate's evidence only.
+
+/-- Require a matching `verdict == .ok` record in `proof-gate.json` for `ir_equiv` obligations.
+    Deletes the direct Lean-env -> `.proved` path for `ir_equiv`: any missing, refused, or
+    mismatched record keeps the obligation `.unverified`. -/
+private def checkProofGateForIrEquiv
+    (thmName : Name)
+    (req : LedgerObligation)
+    (records : Array ProofGateRecord)
+    (ctx? : Option CaveatAuditContext) :
+    Except String ProofGateRecord := do
+  let some ctx := ctx?
+    | throw "proof-gate check requires audit context (commit_sha, workflow_identity, current_run_id)"
+  let some curRun := ctx.currentRunId
+    | throw "proof-gate check requires current_run_id in audit context"
+  let some rec := records.find? (fun r => r.name == thmName)
+    | throw s!"ir_equiv theorem '{thmName}' has no matching record in proof-gate.json"
+  match rec.verdict with
+  | .refused reason =>
+    let suffix := if reason.isEmpty then "" else s!": {reason}"
+    throw s!"proof-gate refused theorem '{thmName}'{suffix}"
+  | .ok =>
+    let some reqFam := req.opFamily
+      | throw s!"ir_equiv obligation '{req.id}' missing op_family for proof-gate match"
+    let some reqShape := req.provedShape
+      | throw s!"ir_equiv obligation '{req.id}' missing proved_shape for proof-gate match"
+    unless rec.opFamily == reqFam do
+      throw s!"proof-gate op_family '{rec.opFamily}' != '{reqFam}' for '{thmName}'"
+    unless rec.provedShape == reqShape do
+      throw s!"proof-gate proved_shape '{rec.provedShape}' != '{reqShape}' for '{thmName}'"
+    unless rec.commitSha == ctx.commitSha do
+      throw s!"proof-gate commit_sha '{rec.commitSha}' != audit commit '{ctx.commitSha}' for '{thmName}'"
+    unless rec.runId == curRun do
+      throw s!"proof-gate run_id '{rec.runId}' != current run '{curRun}' for '{thmName}'"
+    unless rec.workflowIdentity == ctx.expectedWorkflowIdentity do
+      throw s!"proof-gate workflow_identity '{rec.workflowIdentity}' != expected '{ctx.expectedWorkflowIdentity}' for '{thmName}'"
+    return rec
+
 private def checkDefsTermHashes (env : Environment) (gen : GeneratedUnit) (defs : Array Name) :
     Option String := Id.run do
   for dep in defs do
@@ -691,7 +767,8 @@ def auditLedger
     (generated : Array GeneratedUnit)
     (caveatRegistry : Array CaveatRegistryEntry := #[])
     (caveatTests : Array CaveatTestResult := #[])
-    (caveatContext? : Option CaveatAuditContext := none) :
+    (caveatContext? : Option CaveatAuditContext := none)
+    (proofGateRecords : Array ProofGateRecord := #[]) :
     MetaM AuditReport := do
   let env ← getEnv
   let obs := obligationExt.getState env
@@ -702,6 +779,8 @@ def auditLedger
   if let .error msg := validateCaveatTestResults caveatTests then
     throwError "AUDIT INTEGRITY ERROR: {msg}"
   if let .error msg := validateCaveatContext caveatContext? then
+    throwError "AUDIT INTEGRITY ERROR: {msg}"
+  if let .error msg := validateProofGateRecords proofGateRecords then
     throwError "AUDIT INTEGRITY ERROR: {msg}"
 
   -- 1. Global duplicate-ID and integrity checks on all @[obligation] entries.
@@ -986,14 +1065,37 @@ def auditLedger
             status := .refuted ref.rhoId
           }
         | none =>
-          -- 4f. Caveat test coverage & provenance gate: every covering test for every caveat MUST
+          -- 4f. For `irEquiv`, `proof-gate.json` is the SOLE source of `.proved`: require a
+          --     matching `verdict == .ok` ProofGateRecord for this commit, run, and workflow.
+          --     The generated theorem lives only in the gate's scratch build, so the gate is its only
+          --     judge. An `irEquiv` row's `axioms` are the matching record's list: the gate's own walk,
+          --     trusted because the record is from this commit, this run and this workflow.
+          let rowAxioms ←
+            if isIr then
+              match checkProofGateForIrEquiv e.thmName req proofGateRecords caveatContext? with
+              | .error reason =>
+                results := results.push {
+                  id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
+                  qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
+                  axioms := usedAssumptions
+                  leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
+                  irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+                  caveats := req.caveats, caveatNotes := mergedNotes
+                  status := .unverified reason
+                }
+                continue
+              | .ok pgRec => pure pgRec.axioms
+            else
+              pure usedAssumptions
+
+          -- 4g. Caveat test coverage & provenance gate: every covering test for every caveat MUST
           --     pass in the same CI run OR via a verified same-commit device fragment attestation.
           match checkCaveatCoverageForProved req caveatRegistry caveatTests caveatContext? with
           | .error reason =>
             results := results.push {
               id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
               qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
-              axioms := usedAssumptions
+              axioms := rowAxioms
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
               caveats := req.caveats, caveatNotes := mergedNotes
@@ -1003,7 +1105,7 @@ def auditLedger
             results := results.push {
               id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := some e.thmName
               qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
-              axioms := usedAssumptions
+              axioms := rowAxioms
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
               caveats := req.caveats, caveatNotes := mergedNotes

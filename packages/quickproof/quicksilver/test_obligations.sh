@@ -543,6 +543,17 @@ def rmsCaveatTestsPassed : Array CaveatTestResult := #[
   { testId := "caveat:air_subnormal_flush", status := .passed, provenance := some ciProv }
 ]
 
+def rmsProofGateOk : Array ProofGateRecord := #[
+  { name := `IrEquivTest.equiv_rms_looped
+    opFamily := "rms_norm"
+    provedShape := "H8192_ls1024_w1_res0"
+    axioms := #[`propext, `Quot.sound]
+    verdict := .ok
+    commitSha := testCommitSha
+    runId := "run-1001"
+    workflowIdentity := testWorkflowId }
+]
+
 def mkRmsOb : LedgerObligation := {
   id := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
   unit := "rms_norm_bf16/looped/H8192_ls1024_w1_res0"
@@ -667,7 +678,7 @@ run_cmd do
   ]
 
   let report ← Elab.Command.liftTermElabM
-    (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx))
+    (auditLedger ledger gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) rmsProofGateOk)
   let findRes (id : String) : Elab.Command.CommandElabM ObligationAuditResult := do
     match report.obligations.find? (fun r => r.id == id) with
     | some r => pure r
@@ -818,102 +829,104 @@ run_cmd do
 
   -- 7a. Missing caveat test results (e.g. headless CI) MUST block `.proved` -> `.unverified`.
   expectUnverified "7a_empty_tests" "missing from test results"
-    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry #[] (some testCaveatCtx)))
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry #[] (some testCaveatCtx) rmsProofGateOk))
 
   -- 7b. Missing provenance context MUST block `.proved` -> `.unverified`.
-  expectUnverified "7b_missing_ctx" "caveat provenance context missing"
-    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed none))
+  expectUnverified "7b_missing_ctx" "audit context"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed none rmsProofGateOk))
 
   -- 7c. An `unverified` covering test MUST block `.proved` -> `.unverified`.
   let testsUnv := rmsCaveatTestsPassed.map fun t =>
     if t.testId == "caveat:precision_rmsnorm_H8192" then { t with status := .unverified "no GPU runner" } else t
   expectUnverified "7c_unverified_test" "caveat:precision_rmsnorm_H8192"
-    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsUnv (some testCaveatCtx)))
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsUnv (some testCaveatCtx) rmsProofGateOk))
 
   -- 7d. A `failed` covering test MUST block `.proved` -> `.unverified` (never `.refuted`).
   let testsFail := rmsCaveatTestsPassed.map fun t =>
     if t.testId == "caveat:nan_rmsnorm" then { t with status := .failed "bit mismatch on quiet NaN" } else t
   expectUnverified "7d_failed_test" "failed in this run"
-    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsFail (some testCaveatCtx)))
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsFail (some testCaveatCtx) rmsProofGateOk))
 
   -- 7e. Passing test WITHOUT provenance MUST block `.proved` -> `.unverified`.
   let testsNoProv := rmsCaveatTestsPassed.map fun t => { t with provenance := none }
   expectUnverified "7e_no_provenance" "missing accepted provenance"
-    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsNoProv (some testCaveatCtx)))
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry testsNoProv (some testCaveatCtx) rmsProofGateOk))
 
   -- 7f. Device fragment for a DIFFERENT commit MUST NOT count -> `.unverified`.
   expectUnverified "7f_device_wrong_commit" "!= audit commit"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry
       (withProv "caveat:nan_rmsnorm" (some (.attestedDeviceFragment "dev-run-42" otherCommitSha testBinSha testWorkflowId true)))
-      (some testCaveatCtx)))
+      (some testCaveatCtx) rmsProofGateOk))
 
   -- 7g. Unverified device fragment attestation MUST NOT count -> `.unverified`.
   expectUnverified "7g_unverified_attestation" "attestation is not verified"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry
       (withProv "caveat:nan_rmsnorm" (some (.attestedDeviceFragment "dev-run-42" testCommitSha testBinSha testWorkflowId false)))
-      (some testCaveatCtx)))
+      (some testCaveatCtx) rmsProofGateOk))
 
   -- 7h. Wrong workflow identity on `same_ci_run` MUST NOT count -> `.unverified`.
   expectUnverified "7h_ci_wrong_workflow" "same_ci_run workflow"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry
       (withProv "caveat:air_subnormal_flush" (some (.sameCiRun "run-1001" testCommitSha "fork/evil/.github/workflows/verdict.yml@refs/heads/evil")))
-      (some testCaveatCtx)))
+      (some testCaveatCtx) rmsProofGateOk))
 
   -- 7i. Wrong workflow identity on `attested_device_fragment` (kills M2).
   expectUnverified "7i_device_wrong_workflow" "device fragment workflow"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry
       (withProv "caveat:nan_rmsnorm" (some (.attestedDeviceFragment "dev-run-42" testCommitSha testBinSha "fork/evil/.github/workflows/verdict.yml@refs/heads/evil" true)))
-      (some testCaveatCtx)))
+      (some testCaveatCtx) rmsProofGateOk))
 
   -- 7j. Invalid `test_binary_sha256` on `attested_device_fragment` (kills M3).
   expectUnverified "7j_device_bad_bin_sha" "invalid test_binary_sha256"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry
       (withProv "caveat:nan_rmsnorm" (some (.attestedDeviceFragment "dev-run-42" testCommitSha "not-a-sha256" testWorkflowId true)))
-      (some testCaveatCtx)))
+      (some testCaveatCtx) rmsProofGateOk))
 
   -- 7k. `same_ci_run` with missing `ctx.currentRunId` MUST NOT count (Blocking #2).
   let ctxNoRunId : CaveatAuditContext := { testCaveatCtx with currentRunId := none }
   let allCiOldRun := rmsCaveatTestsPassed.map fun t =>
     { t with provenance := some (.sameCiRun "old-run-7" testCommitSha testWorkflowId) }
   expectUnverified "7k_ci_no_ctx_run_id" "requires current_run_id"
-    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry allCiOldRun (some ctxNoRunId)))
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry allCiOldRun (some ctxNoRunId) rmsProofGateOk))
 
   -- 7l. `same_ci_run` with mismatched `run_id` MUST NOT count (Blocking #2 / kills M1).
   expectUnverified "7l_ci_wrong_run_id" "!= current run"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry
       (withProv "caveat:air_subnormal_flush" (some (.sameCiRun "old-run-7" testCommitSha testWorkflowId)))
-      (some testCaveatCtx)))
+      (some testCaveatCtx) rmsProofGateOk))
 
   -- 7m. `same_ci_run` with wrong `commit_sha` MUST NOT count (kills M13).
   expectUnverified "7m_ci_wrong_commit" "same_ci_run commit"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry
       (withProv "caveat:air_subnormal_flush" (some (.sameCiRun "run-1001" otherCommitSha testWorkflowId)))
-      (some testCaveatCtx)))
+      (some testCaveatCtx) rmsProofGateOk))
 
   -- 7n. Empty `run_id` on `same_ci_run` (kills M4) and `attested_device_fragment` (kills M5).
   expectUnverified "7n_ci_empty_run_id" "same_ci_run has empty run_id"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry
       (withProv "caveat:air_subnormal_flush" (some (.sameCiRun "" testCommitSha testWorkflowId)))
-      (some testCaveatCtx)))
+      (some testCaveatCtx) rmsProofGateOk))
 
   expectUnverified "7n_device_empty_run_id" "device fragment has empty run_id"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry
       (withProv "caveat:nan_rmsnorm" (some (.attestedDeviceFragment "" testCommitSha testBinSha testWorkflowId true)))
-      (some testCaveatCtx)))
+      (some testCaveatCtx) rmsProofGateOk))
 
   -- 7o. Proved candidate with generator-bound unmapped op_family (`gemv`) or unmapped proved_shape (`H4096`)
   --     MUST NOT count as `.proved` (even when `globalTests` are present).
   let genGemv := gen.map fun g =>
     if g.unit == obProved.unit then { g with opFamily := some "gemv", provedShape := some "H4096" } else g
   let obGemv := { obProved with opFamily := some "gemv", provedShape := some "H4096" }
+  let pgGemv := rmsProofGateOk.map fun r => { r with opFamily := "gemv", provedShape := "H4096" }
   expectUnverified "7o_unmapped_family" "has no covering unit tests registered for op_family 'gemv'"
-    (← Elab.Command.liftTermElabM (auditLedger #[obGemv] genGemv rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx)))
+    (← Elab.Command.liftTermElabM (auditLedger #[obGemv] genGemv rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgGemv))
 
   let genOtherShape := gen.map fun g =>
     if g.unit == obProved.unit then { g with provedShape := some "H4096_ls1024_w1_res0" } else g
   let obOtherShape := { obProved with provedShape := some "H4096_ls1024_w1_res0" }
+  let pgOtherShape := rmsProofGateOk.map fun r => { r with provedShape := "H4096_ls1024_w1_res0" }
   expectUnverified "7o_unmapped_shape" "shape 'H4096_ls1024_w1_res0'"
-    (← Elab.Command.liftTermElabM (auditLedger #[obOtherShape] genOtherShape rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx)))
+    (← Elab.Command.liftTermElabM (auditLedger #[obOtherShape] genOtherShape rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgOtherShape))
 
   -- 7p. Generator `caveat_notes` merge (kills M10) and NaN-only note on term diff stays `.unverified`
   --     (never turns into `.proved` and never becomes `.refuted`).
@@ -928,7 +941,7 @@ run_cmd do
     claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop none
   }
   let repNan ← Elab.Command.liftTermElabM
-    (auditLedger #[obNanNote] genWithNote rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx))
+    (auditLedger #[obNanNote] genWithNote rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) rmsProofGateOk)
   match repNan.obligations[0]? with
   | some r =>
     match r.status with
@@ -937,6 +950,61 @@ run_cmd do
         throwError "unexpected merged caveat_notes on NaN-note row: {repr r}"
     | other => throwError "NaN-only note must never turn term diff into proved/refuted, got {repr other}"
   | none => throwError "missing result for repNan"
+
+  -- 8. Proof-gate sole-source checks: ir_equiv MUST stay `.unverified` without a matching `ok`
+  --    record in `proof-gate.json` (direct Lean-env -> `.proved` path deleted).
+  expectUnverified "8a_no_proof_gate_records" "no matching record in proof-gate.json"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx)))
+
+  let pgWrongName := rmsProofGateOk.map fun r => { r with name := `IrEquivTest.other_thm }
+  expectUnverified "8b_pg_wrong_name" "no matching record in proof-gate.json"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgWrongName))
+
+  let pgRefused := rmsProofGateOk.map fun r => { r with verdict := .refused "forbidden axiom sorryAx" }
+  expectUnverified "8c_pg_refused" "proof-gate refused"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgRefused))
+
+  let pgWrongFam := rmsProofGateOk.map fun r => { r with opFamily := "softmax" }
+  expectUnverified "8d_pg_wrong_op_family" "proof-gate op_family"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgWrongFam))
+
+  let pgWrongShape := rmsProofGateOk.map fun r => { r with provedShape := "H256" }
+  expectUnverified "8e_pg_wrong_shape" "proof-gate proved_shape"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgWrongShape))
+
+  let pgWrongCommit := rmsProofGateOk.map fun r => { r with commitSha := otherCommitSha }
+  expectUnverified "8f_pg_wrong_commit" "proof-gate commit_sha"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgWrongCommit))
+
+  let pgWrongRun := rmsProofGateOk.map fun r => { r with runId := "old-run-9" }
+  expectUnverified "8g_pg_wrong_run_id" "proof-gate run_id"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgWrongRun))
+
+  let allDeviceTests := rmsCaveatTestsPassed.map fun t => { t with provenance := some deviceProv }
+  expectUnverified "8h_pg_missing_ctx_run_id" "proof-gate check requires current_run_id"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry allDeviceTests (some ctxNoRunId) rmsProofGateOk))
+
+  let pgWrongWf := rmsProofGateOk.map fun r => { r with workflowIdentity := "fork/evil/.github/workflows/ci.yml@refs/heads/evil" }
+  expectUnverified "8i_pg_wrong_workflow" "proof-gate workflow_identity"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgWrongWf))
+
+  -- 8j. The ledger does not judge axioms: the proof gate is the only judge of a generated theorem
+  --     (which lives only in the gate's build), and `verdict == ok` decides. An ok record of this
+  --     run listing Lean.ofReduceBool and the theorem's own native_decide axiom gives `.proved`,
+  --     and the row's `axioms` are the record's list (trusted by same-run provenance). The same
+  --     record from another run stays unverified (8g).
+  let nativeAxioms := #[`Lean.ofReduceBool, `IrEquivTest.equiv_rms_looped._native.native_decide.ax_1_1]
+  let pgNative := rmsProofGateOk.map fun r => { r with axioms := nativeAxioms }
+  let repNative ← Elab.Command.liftTermElabM
+    (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) pgNative)
+  match repNative.obligations[0]? with
+  | some r =>
+    unless r.status == .proved && r.axioms == nativeAxioms do
+      throwError "8j_pg_ok_decides: expected proved with the record's axioms {nativeAxioms}, got {repr r}"
+  | none => throwError "8j_pg_ok_decides: missing result"
+  expectUnverified "8j_pg_ok_other_run" "proof-gate run_id"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed
+      (some testCaveatCtx) (pgNative.map fun r => { r with runId := "old-run-9" })))
 EOF
 
 run_ir_fail reject_ir_spoofed_op_family "op_family mismatch" <<'EOF'
@@ -1108,6 +1176,69 @@ open Lean QuicksilverProofs.Obligation IrEquivTest
 run_cmd do
   let dupTests := rmsCaveatTestsPassed.push rmsCaveatTestsPassed[0]!
   let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry dupTests)
+EOF
+
+run_ir_fail reject_pg_duplicate_name "duplicate proof-gate record" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let dupPg := rmsProofGateOk.push rmsProofGateOk[0]!
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none dupPg)
+EOF
+
+run_ir_fail reject_pg_bad_commit_sha "has invalid commit_sha" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with commitSha := "not-a-sha" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_empty_run_id "has empty run_id" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with runId := "" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_anonymous_name "has anonymous theorem name" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with name := Name.anonymous }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_empty_op_family "has empty op_family" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with opFamily := "" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_empty_proved_shape "has empty proved_shape" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with provedShape := "" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_empty_workflow_identity "has empty workflow_identity" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with workflowIdentity := "" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
 EOF
 
 expect_fail reject_native_decide_obligation "forbidden assumption" <<'EOF'
