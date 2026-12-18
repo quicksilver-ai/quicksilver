@@ -4425,12 +4425,54 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     try std.testing.expect(!envHasKey(dump, "QPK_LIB_CUDALIB"));
     try std.testing.expect(!envHasKey(dump, "QPK_ENTRY_CUDALIB_LIB"));
     try std.testing.expect(!envHasKey(dump, "QPK_ENTRY_CUDALIB_SYMBOL"));
+
+    // With no explicit endpoint, a device profile selecting `cuda` (via QPK_DEVICE_FILE) must
+    // feed both QPK_ENDPOINT and the dep filter through the same probe owner as `qpk install`.
+    const cuda_profile =
+        \\schema_version: 1
+        \\device_id: test-cuda-gpu
+        \\vendor: nvidia
+        \\endpoints: [cuda]
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "cuda-device.yaml", .data = cuda_profile });
+    const cuda_profile_path = try std.fmt.allocPrint(alloc, "{s}/cuda-device.yaml", .{project_dir});
+    defer alloc.free(cuda_profile_path);
+
+    var cuda_env = std.process.Environ.Map.init(alloc);
+    defer cuda_env.deinit();
+    try cuda_env.put("HOME", root);
+    try cuda_env.put("QPK_DEVICE_FILE", cuda_profile_path);
+
+    const cuda_rc = try runner.runScript(alloc, io, &cuda_env, &m, "dump", &.{});
+    try std.testing.expectEqual(@as(u8, 0), cuda_rc);
+
+    const cuda_dump = try std.Io.Dir.cwd().readFileAlloc(io, dump_path, alloc, .limited(256 * 1024));
+    defer alloc.free(cuda_dump);
+
+    try std.testing.expect(envHasLine(cuda_dump, "QPK_ENDPOINT=cuda"));
+    try std.testing.expect(envHasLine(cuda_dump, "QPK_DEVICE=test-cuda-gpu"));
+    try std.testing.expect(envHasKey(cuda_dump, "QPK_LIB_CUDALIB"));
+    try std.testing.expect(envHasKey(cuda_dump, "QPK_ENTRY_CUDALIB_LIB"));
+    try std.testing.expect(envHasKey(cuda_dump, "QPK_ENTRY_CUDALIB_SYMBOL"));
+    try std.testing.expect(envHasKey(cuda_dump, "QPK_LIB_COMMONLIB"));
+    try std.testing.expect(!envHasKey(cuda_dump, "QPK_KERNEL_TURBONAX"));
+    try std.testing.expect(!envHasKey(cuda_dump, "QPK_ENTRY_TURBONAX_LIB"));
+    try std.testing.expect(!envHasKey(cuda_dump, "QPK_ENTRY_TURBONAX_SYMBOL"));
 }
 
 fn envHasKey(text: []const u8, key: []const u8) bool {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, key) and line.len > key.len and line[key.len] == '=') return true;
+    }
+    return false;
+}
+
+fn envHasLine(text: []const u8, want: []const u8) bool {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (std.mem.eql(u8, line, want)) return true;
     }
     return false;
 }

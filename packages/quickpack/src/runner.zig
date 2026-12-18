@@ -13,6 +13,7 @@ const std = @import("std");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runtime_mod = @import("runtime.zig");
+const recipe = @import("recipe.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -129,11 +130,11 @@ pub fn runScriptWithOverrides(
     defer allocator.free(new_path);
     try env.put("PATH", new_path);
 
-    const active_endpoint = manifest.detectActiveEndpointAlloc(allocator, explicit_endpoint, &env) catch
-        try allocator.dupe(u8, manifest.defaultHostEndpoint());
-    defer allocator.free(active_endpoint);
+    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_endpoint, explicit_device, &env);
+    defer probe.deinit(allocator);
+    const active_endpoint = probe.endpoint;
     try env.put("QPK_ENDPOINT", active_endpoint);
-    if (explicit_device) |dev| {
+    if (probe.device_id orelse probe.device) |dev| {
         if (dev.len > 0) try env.put("QPK_DEVICE", dev);
     }
 

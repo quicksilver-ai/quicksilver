@@ -2077,8 +2077,8 @@ pub fn main(init: std.process.Init) !void {
             &m,
             script_name,
             extra_args.items,
-            rc.probe.endpoint,
-            rc.probe.device_id orelse rc.probe.device,
+            explicit_ep,
+            explicit_dev,
             if (rc.applied.env.count() > 0) &rc.applied.env else null,
             if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
         );
@@ -2134,8 +2134,8 @@ pub fn main(init: std.process.Init) !void {
                 &m,
                 cmd,
                 extra_args.items,
-                rc.probe.endpoint,
-                rc.probe.device_id orelse rc.probe.device,
+                explicit_ep,
+                explicit_dev,
                 if (rc.applied.env.count() > 0) &rc.applied.env else null,
                 if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
             );
