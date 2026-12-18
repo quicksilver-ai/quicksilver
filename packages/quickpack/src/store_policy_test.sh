@@ -259,4 +259,84 @@ fi
 printf 'version: 2\nresolution: null\npackages: {}\n' > sub/quickpack.lock
 reject "$qpk" publish --dry-run sub
 grep -Fq "LICENSE BLOCKED" log
+
+# Oversize `qpk patch edit` target (> 16 MiB) fails closed with FileTooBig,
+# writes no truncated patch file, and leaves quickpack.yaml unchanged.
+mkdir -p "$work/bigproj/upstream" "$work/bigproj/home"
+cd "$work/bigproj"
+export QUICKPACK_HOME="$work/bigproj/home"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+dd if=/dev/zero of=upstream/bigdata bs=1048576 count=16 2>/dev/null
+printf 'X' >> upstream/bigdata
+cat > quickpack.yaml <<'YAML'
+package:
+  name: bigpatch
+  version: 0.1.0
+  license: MIT
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+"$qpk" install --endpoint cpu --device dev-a
+cp quickpack.yaml quickpack.yaml.before
+reject "$qpk" patch edit fixture bigdata
+grep -q FileTooBig log
+test ! -e patches/fixture/bigdata
+cmp -s quickpack.yaml quickpack.yaml.before
+
+# 0-package lock with absent .quickpack: `qpk install --frozen [--offline]` is a
+# clean no-op, while a symlinked .quickpack still fails closed with PathEscape.
+mkdir -p "$work/emptyproj/home"
+cd "$work/emptyproj"
+export QUICKPACK_HOME="$work/emptyproj/home"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: emptyapp
+  version: 0.1.0
+  license: MIT
+YAML
+"$qpk" lock --endpoint cpu --device dev-a
+rm -rf .quickpack
+"$qpk" install --frozen --offline --endpoint cpu --device dev-a >log 2>&1
+grep -Fq "verified 0 locked packages" log
+"$qpk" install --frozen --endpoint cpu --device dev-a >log 2>&1
+grep -Fq "verified 0 locked packages" log
+ln -s "$work/outside" .quickpack
+reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+grep -q PathEscape log
+
+# `qpk run` exports QPK_ENTRY_*_LIB/_SYMBOL from an installed package's own
+# quickpack.yaml (no consumer-side entrypoint override).
+mkdir -p "$work/entryproj/upstream/lib" "$work/entryproj/home"
+cd "$work/entryproj"
+export QUICKPACK_HOME="$work/entryproj/home"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+printf 'stub' > upstream/lib/libfrompkg.dylib
+cat > upstream/quickpack.yaml <<'YAML'
+package:
+  name: fixture
+  version: 0.1.0
+  license: MIT
+entrypoints:
+  cpu:
+    library: lib/libfrompkg.dylib
+    symbol: pkg_entry_sym
+YAML
+cat > quickpack.yaml <<'YAML'
+package:
+  name: entryapp
+  version: 0.1.0
+  license: MIT
+scripts:
+  show_entry: 'printf "%s:%s\n" "$QPK_ENTRY_FIXTURE_LIB" "$QPK_ENTRY_FIXTURE_SYMBOL"'
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+"$qpk" install --endpoint cpu --device dev-a
+"$qpk" run show_entry --endpoint cpu --device dev-a >log 2>&1
+grep -Fq ".quickpack/libs/fixture/lib/libfrompkg.dylib:pkg_entry_sym" log
+
 echo "Store path owner policy checks passed"

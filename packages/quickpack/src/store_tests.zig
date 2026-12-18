@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const manifest = @import("manifest.zig");
+const dep_manifest = @import("dep_manifest.zig");
 const fetcher = @import("fetcher.zig");
 const license = @import("license.zig");
 const store = @import("store.zig");
@@ -50,7 +51,7 @@ test "store: parser refuses every non-canonical install_path" {
         .{ .kind = "libs", .name = "demo", .path = ".quickpack//libs/demo", .want = error.InvalidLockfile },
         .{ .kind = "libs", .name = "demo", .path = ".quickpack/libs/demo/", .want = error.InvalidLockfile },
         .{ .kind = "libs", .name = "demo", .path = ".quickpack\\libs\\demo", .want = error.InvalidEscape },
-        .{ .kind = "libs", .name = "demo", .path = ".quickpack/libs/de\x01mo", .want = error.InvalidLockfile },
+        .{ .kind = "libs", .name = "demo", .path = ".quickpack/libs/de\x01mo", .want = error.ForbiddenCharacter },
         .{ .kind = "libs", .name = "demo", .path = "", .want = error.InvalidLockfile },
     };
     for (bad) |b| {
@@ -287,4 +288,172 @@ test "store: openBeneath refuses dot, dotdot, empty, and empty-segment rel paths
     }) |bad_rel| {
         try std.testing.expectError(error.PathEscape, store.openBeneath(a, st.fd, bad_rel));
     }
+}
+
+test "store: readFdAlloc and readRegular refuse oversize at cap+1 without truncation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+
+    const exact_len: usize = 65536 + 7;
+    const exact_buf = try a.alloc(u8, exact_len);
+    defer a.free(exact_buf);
+    @memset(exact_buf, 'A');
+    exact_buf[exact_len - 1] = 'Z';
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact.bin", .data = exact_buf });
+
+    const over_buf = try a.alloc(u8, exact_len + 1);
+    defer a.free(over_buf);
+    @memset(over_buf, 'B');
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.bin", .data = over_buf });
+
+    var dir = try store.Dir.openPath(a, root);
+    defer dir.close();
+
+    const got = try dir.readRegular("exact.bin", exact_len);
+    defer a.free(got);
+    try std.testing.expectEqualSlices(u8, exact_buf, got);
+    try std.testing.expectError(error.FileTooBig, dir.readRegular("over.bin", exact_len));
+    try std.testing.expectError(error.FileTooBig, dir.readRegular("exact.bin", exact_len - 1));
+}
+
+test "store: dep_manifest refuses oversize quickpack.yaml and .quickpack-adapted.yaml at cap+1" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+
+    const cap: usize = 4 * 1024 * 1024;
+    const header = "package:\n  name: bigdep\n  version: 0.1.0\n  license: MIT\n# ";
+    const over = try a.alloc(u8, cap + 1);
+    defer a.free(over);
+    @memcpy(over[0..header.len], header);
+    @memset(over[header.len..], 'x');
+
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = over });
+    {
+        var dir = try store.Dir.openPath(a, root);
+        defer dir.close();
+        try std.testing.expectError(error.FileTooBig, dep_manifest.loadDepManifest(a, io, &dir));
+    }
+
+    try tmp.dir.deleteFile(io, manifest.MANIFEST_FILE);
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest.ADAPTED_MANIFEST_FILE, .data = over });
+    {
+        var dir = try store.Dir.openPath(a, root);
+        defer dir.close();
+        try std.testing.expectError(error.FileTooBig, dep_manifest.loadDepManifest(a, io, &dir));
+        try std.testing.expectError(error.FileTooBig, dep_manifest.loadInstalledManifest(a, io, &dir, true));
+    }
+}
+
+test "store: preserveMonorepoAttribution refuses oversize LICENSE at cap+1 without copying" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const src = try std.fmt.allocPrint(a, "{s}/src", .{root});
+    defer a.free(src);
+    const dst = try std.fmt.allocPrint(a, "{s}/dst", .{root});
+    defer a.free(dst);
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "dst");
+
+    const over = try a.alloc(u8, 256 * 1024 + 1);
+    defer a.free(over);
+    @memset(over, 'L');
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/LICENSE", .data = over });
+
+    try std.testing.expectError(error.FileTooBig, license.preserveMonorepoAttribution(a, io, src, dst));
+    const dst_lic = tmp.dir.openFile(io, "dst/LICENSE", .{});
+    if (dst_lic) |f| {
+        f.close(io);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+test "store: generateNotices refuses oversize LICENSE and NOTICE at cap+1" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const proj = try std.fmt.allocPrint(a, "{s}/project", .{root});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "project/.quickpack/libs/biglic");
+
+    const over = try a.alloc(u8, 128 * 1024 + 1);
+    defer a.free(over);
+    @memset(over, 'M');
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/biglic/LICENSE", .data = over });
+
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    try lf.entries.append(a, .{
+        .name = try a.dupe(u8, "biglic"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try a.dupe(u8, "path:upstream"),
+        .license = try a.dupe(u8, "MIT"),
+        .sha256 = try a.dupe(u8, "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    });
+
+    var st = try store.Store.open(a, proj, .live);
+    defer st.close();
+    try std.testing.expectError(error.FileTooBig, lf.generateNotices(a, io, &st, "app", "0.1.0"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/biglic/LICENSE", .data = "MIT License\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/biglic/NOTICE", .data = over });
+    try std.testing.expectError(error.FileTooBig, lf.generateNotices(a, io, &st, "app", "0.1.0"));
+}
+
+test "store: runtimeLibraries and verifyGeneration handle empty lock with absent store and fail closed otherwise" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const missing_store = try std.fmt.allocPrint(a, "{s}/absent/.quickpack", .{root});
+    defer a.free(missing_store);
+    const outside = try std.fmt.allocPrint(a, "{s}/outside", .{root});
+    defer a.free(outside);
+    const sym_store = try std.fmt.allocPrint(a, "{s}/sym/.quickpack", .{root});
+    defer a.free(sym_store);
+
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "sym");
+    try symlinkPath(a, outside, sym_store);
+
+    var empty_lf = manifest.Lockfile.init(a);
+    defer empty_lf.deinit();
+
+    // Absent store + 0-package lock: no-op.
+    try fetcher.runtimeLibraries(a, missing_store, &empty_lf, null);
+    try fetcher.verifyGeneration(a, missing_store, &empty_lf);
+
+    // Symlinked store + 0-package lock: still fails closed with PathEscape.
+    try std.testing.expectError(error.PathEscape, fetcher.runtimeLibraries(a, sym_store, &empty_lf, null));
+    try std.testing.expectError(error.PathEscape, fetcher.verifyGeneration(a, sym_store, &empty_lf));
+
+    // Absent store + expected backend package: HashMismatch.
+    var backend_lf = manifest.Lockfile.init(a);
+    defer backend_lf.deinit();
+    try backend_lf.entries.append(a, .{
+        .name = try a.dupe(u8, "mybe"),
+        .kind = .backend,
+        .source = .path,
+        .resolved = try a.dupe(u8, "path:upstream"),
+        .sha256 = try a.dupe(u8, "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    });
+    try std.testing.expectError(error.HashMismatch, fetcher.runtimeLibraries(a, missing_store, &backend_lf, null));
+    try std.testing.expectError(error.HashMismatch, fetcher.verifyGeneration(a, missing_store, &backend_lf));
 }

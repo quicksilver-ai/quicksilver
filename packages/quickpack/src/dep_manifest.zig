@@ -12,11 +12,17 @@ const Allocator = std.mem.Allocator;
 /// symlinks below the root; the manifest files are opened no-follow regular.
 pub fn loadDepManifest(a: Allocator, io: std.Io, dir: *const store.Dir) !?manifest.Manifest {
     _ = io;
-    if (dir.readRegularPrefix(manifest.MANIFEST_FILE, 4 * 1024 * 1024)) |text| {
+    if (dir.readRegular(manifest.MANIFEST_FILE, 4 * 1024 * 1024)) |text| {
         defer a.free(text);
         return try manifest.Manifest.parseFromYaml(a, text);
+    } else |err| switch (err) {
+        error.NotInstalled => {},
+        else => return err,
     }
-    const atext = dir.readRegularPrefix(manifest.ADAPTED_MANIFEST_FILE, 4 * 1024 * 1024) orelse return null;
+    const atext = dir.readRegular(manifest.ADAPTED_MANIFEST_FILE, 4 * 1024 * 1024) catch |err| switch (err) {
+        error.NotInstalled => return null,
+        else => return err,
+    };
     defer a.free(atext);
     return try manifest.Manifest.parseFromYaml(a, atext);
 }
@@ -85,9 +91,12 @@ pub fn loadDepEntrypointAt(
 /// install applied an explicit adapter overlay/recipe.
 pub fn loadInstalledManifest(a: Allocator, io: std.Io, dir: *const store.Dir, prefer_adapted: bool) !?manifest.Manifest {
     if (prefer_adapted) {
-        if (dir.readRegularPrefix(manifest.ADAPTED_MANIFEST_FILE, 4 * 1024 * 1024)) |atxt| {
+        if (dir.readRegular(manifest.ADAPTED_MANIFEST_FILE, 4 * 1024 * 1024)) |atxt| {
             defer a.free(atxt);
             return try manifest.Manifest.parseFromYaml(a, atxt);
+        } else |err| switch (err) {
+            error.NotInstalled => {},
+            else => return err,
         }
     }
     return loadDepManifest(a, io, dir);

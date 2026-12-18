@@ -33,7 +33,7 @@ fn capture(a: std.mem.Allocator, io: std.Io, name: []const u8, target: []const u
     defer _ = std.c.close(file_fd);
     const hash = try fetcher.hashTreeFd(a, pkg.fd);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &hash)) return error.ModifiedInstallation;
-    const content = store.readFdPrefixAlloc(a, file_fd, 16 * 1024 * 1024) orelse return error.IoFailed;
+    const content = try store.readFdAlloc(a, file_fd, 16 * 1024 * 1024);
     defer a.free(content);
     try cwd.createDirPath(io, path[0..std.mem.lastIndexOfScalar(u8, path, '/').?]);
     const f = try cwd.createFile(io, path, .{ .exclusive = true });

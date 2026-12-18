@@ -3069,8 +3069,19 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
     defer arena.deinit();
     const a = arena.allocator();
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
-    var st = store.Store.openRoot(a, root) catch |err| return storeErr(err);
-    defer st.close();
+    var st_opt: ?store.Store = store.Store.openRoot(a, root) catch |err| switch (err) {
+        error.NotInstalled => null,
+        error.PathEscape => return error.PathEscape,
+        error.IoFailed => return error.IoFailed,
+    };
+    defer if (st_opt) |*st| st.close();
+    if (st_opt == null) {
+        for (lf.entries.items) |e| {
+            if (e.kind == .backend or e.kind == .kernel) return error.HashMismatch;
+        }
+        return;
+    }
+    const st = &st_opt.?;
     for ([_]manifest.DepKind{ .backend, .kernel }) |kind| {
         const flat_kind: store.FlatDir = if (kind == .backend) .backends else .plugins;
         const folder = try store.flatPath(a, root, flat_kind);
@@ -3187,8 +3198,17 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
 }
 
 pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
-    var st = store.Store.openRoot(a, root) catch |err| return storeErr(err);
-    defer st.close();
+    var st_opt: ?store.Store = store.Store.openRoot(a, root) catch |err| switch (err) {
+        error.NotInstalled => null,
+        error.PathEscape => return error.PathEscape,
+        error.IoFailed => return error.IoFailed,
+    };
+    defer if (st_opt) |*st| st.close();
+    if (st_opt == null) {
+        if (lf.entries.items.len > 0) return error.HashMismatch;
+        return;
+    }
+    const st = &st_opt.?;
     for (lf.entries.items) |e| {
         const expected_hex = try manifest.validateLockedPin(&e);
         var pkg = st.openPackage(e.kind, e.name) catch |err| switch (err) {

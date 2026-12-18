@@ -935,7 +935,10 @@ pub fn preserveMonorepoAttribution(
         const want = (!dst_has_license and isLicenseFileName(name)) or (!dst_has_notice and isNoticeFileName(name));
         if (!want) continue;
 
-        const data = src_dir.readRegularPrefix(name, 256 * 1024) orelse continue;
+        const data = src_dir.readRegular(name, 256 * 1024) catch |err| switch (err) {
+            error.NotInstalled, error.PathEscape => continue,
+            else => return err,
+        };
         defer allocator.free(data);
 
         const dst_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dst, name });
@@ -1166,20 +1169,24 @@ pub fn generateNotices(
 
         // Embed full NOTICE files.
         for (notice_files.items) |fname| {
-            if (d.readRegularPrefix(fname, 128 * 1024)) |txt| {
-                defer allocator.free(txt);
-                const trimmed = std.mem.trim(u8, txt, "\r\n");
-                try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
-            }
+            const txt = d.readRegular(fname, 128 * 1024) catch |err| switch (err) {
+                error.NotInstalled, error.PathEscape => continue,
+                else => return err,
+            };
+            defer allocator.free(txt);
+            const trimmed = std.mem.trim(u8, txt, "\r\n");
+            try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
         }
 
         // Embed full LICENSE / COPYING files.
         for (license_files.items) |fname| {
-            if (d.readRegularPrefix(fname, 128 * 1024)) |txt| {
-                defer allocator.free(txt);
-                const trimmed = std.mem.trim(u8, txt, "\r\n");
-                try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
-            }
+            const txt = d.readRegular(fname, 128 * 1024) catch |err| switch (err) {
+                error.NotInstalled, error.PathEscape => continue,
+                else => return err,
+            };
+            defer allocator.free(txt);
+            const trimmed = std.mem.trim(u8, txt, "\r\n");
+            try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
         }
     }
 

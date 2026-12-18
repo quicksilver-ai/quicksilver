@@ -239,9 +239,43 @@ pub fn readlinkAt(a: Allocator, dir_fd: Fd, name: []const u8) OpenError![]u8 {
     return out;
 }
 
+pub const ReadError = OpenError || error{ FileTooBig, OutOfMemory };
+
+/// Reads the entire regular file on `fd`, refusing any file larger than
+/// `max_bytes` with `error.FileTooBig` (never truncates).
+pub fn readFdAlloc(allocator: Allocator, fd: Fd, max_bytes: usize) ReadError![]u8 {
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.IoFailed;
+    if (st.size > 0 and @as(u64, @intCast(st.size)) > max_bytes) return error.FileTooBig;
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        const remaining = max_bytes - out.items.len;
+        const want: usize = if (remaining < chunk.len) remaining + 1 else chunk.len;
+        const n = std.posix.read(fd, chunk[0..want]) catch return error.IoFailed;
+        if (n == 0) break;
+        if (n > remaining) return error.FileTooBig;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Opens a regular child file without following symlinks and reads its entire
+/// contents up to `max_bytes`. Returns `error.FileTooBig` if the file exceeds
+/// `max_bytes` (never truncates).
+pub fn readRegularAlloc(allocator: Allocator, dir_fd: Fd, name: []const u8, max_bytes: usize) ReadError![]u8 {
+    const fd = try openRegularAt(allocator, dir_fd, name);
+    defer _ = std.c.close(fd);
+    return readFdAlloc(allocator, fd, max_bytes);
+}
+
 /// Reads at most `max_bytes` of a regular child file. Opens with
 /// O_NOFOLLOW | O_NONBLOCK and checks S_IFREG on the same fd; a symlink,
-/// directory or special file reads as absent.
+/// directory or special file reads as absent. Intended only for prefix/header
+/// inspection (e.g. SPDX/copyright header scans); whole-file reads must use
+/// `readRegularAlloc` / `readFdAlloc`.
 pub fn readRegularPrefixAlloc(allocator: Allocator, dir_fd: Fd, name: []const u8, max_bytes: usize) ?[]u8 {
     const fd = openRegularAt(allocator, dir_fd, name) catch return null;
     defer _ = std.c.close(fd);
@@ -343,6 +377,10 @@ pub const Dir = struct {
 
     pub fn statChild(self: *const Dir, name: []const u8) OpenError!StatMeta {
         return statAtNoFollow(self.allocator, self.fd, name);
+    }
+
+    pub fn readRegular(self: *const Dir, name: []const u8, max_bytes: usize) ReadError![]u8 {
+        return readRegularAlloc(self.allocator, self.fd, name, max_bytes);
     }
 
     pub fn readRegularPrefix(self: *const Dir, name: []const u8, max_bytes: usize) ?[]u8 {
