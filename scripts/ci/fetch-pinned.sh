@@ -241,14 +241,48 @@ compute_sha256() {
   fi
 }
 
+resolve_cache_root() {
+  local raw="$1"
+  [[ "$raw" == /* ]] || return 1
+  case "/${raw}/" in
+    */../*) return 1 ;;
+  esac
+  if [ -d "$raw" ]; then
+    local phys
+    phys="$(cd -P -- "$raw" 2>/dev/null && pwd -P)" || return 1
+    [ "$phys" != "/" ] || return 1
+    printf '%s' "$phys"
+    return 0
+  fi
+  local cur="$raw" suffix=""
+  while [ "$cur" != "/" ] && [[ "$cur" == */ ]]; do
+    cur="${cur%/}"
+  done
+  while [ ! -d "$cur" ] && [ "$cur" != "/" ]; do
+    local base="${cur##*/}"
+    if [ "$base" = "." ] || [ "$base" = ".." ] || [ -z "$base" ]; then
+      return 1
+    fi
+    suffix="/${base}${suffix}"
+    cur="${cur%/*}"
+    [ -n "$cur" ] || cur="/"
+  done
+  local phys_anc
+  phys_anc="$(cd -P -- "$cur" 2>/dev/null && pwd -P)" || return 1
+  local resolved
+  if [ "$phys_anc" = "/" ]; then
+    resolved="$suffix"
+  else
+    resolved="${phys_anc}${suffix}"
+  fi
+  [ -n "$resolved" ] && [ "$resolved" != "/" ] || return 1
+  printf '%s' "$resolved"
+}
+
 cache_dir=""
 cache_file=""
 if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
-  cache_root="$RUNNER_TOOL_CACHE"
-  while [ "$cache_root" != "/" ] && [[ "$cache_root" == */ ]]; do
-    cache_root="${cache_root%/}"
-  done
-  if [[ "$cache_root" == /* ]] && [ "$cache_root" != "/" ]; then
+  if cache_root="$(resolve_cache_root "$RUNNER_TOOL_CACHE")"; then
     cache_dir="${cache_root}/qs-pinned/${sha256}"
     mkdir -p "$cache_dir"
     cache_file="${cache_dir}/${archive_name}"

@@ -49,6 +49,8 @@ git -C "$src" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
 
 got=$(awk '$1 == "sha256" { print $2 }' "$src/admission/llvm-16.0.4.txt")
 [[ $got == "$llvm_sha" ]] || { echo "proof gate: llvmlean pins LLVM $got, the gate pins $llvm_sha" >&2; exit 1; }
+repo_root=$(cd -P "$gate/../../.." && pwd)
+bash "$repo_root/scripts/ci/check-llvm-pin-sync.sh" "$gate/llvmlean.pin" "$src/admission/llvm-16.0.4.txt" >/dev/null
 got=$(shasum -a 256 "$src/admission/manifest.tsv" | awk '{ print $1 }')
 [[ $got == "$air_sha" ]] || { echo "proof gate: AIR manifest has sha256 $got, the gate pins $air_sha" >&2; exit 1; }
 

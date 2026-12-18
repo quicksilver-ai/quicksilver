@@ -469,6 +469,26 @@ else
   fail "F06f4 root RUNNER_TOOL_CACHE ignored" "cwd=$(ls -A "$CWD_ROOT") log1=$(cat "$TMP/t6f4a.log" 2>/dev/null) log2=$(cat "$TMP/t6f4b.log" 2>/dev/null)"
 fi
 
+CWD_CANON="$TMP/cwd-canon"
+mkdir -p "$CWD_CANON"
+ln -s / "$TMP/sym-to-root"
+canon_ok=1
+for bad_cache in "/." "/usr/.." "/tmp/.." "/tmp/./.." "$TMP/no-such-dir/.." "$TMP/sym-to-root"; do
+  clog="$TMP/t6f5-$(printf '%s' "$bad_cache" | tr '/.' '__').log"
+  if ! (cd "$CWD_CANON" && RUNNER_TOOL_CACHE="$bad_cache" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+        bash "$FETCH" good "$OUT_DIR/canon-cache.bin" >"$clog" 2>&1) \
+     || ! grep -Fq "ignoring invalid RUNNER_TOOL_CACHE" "$clog" \
+     || ! cmp -s "$PAYLOAD" "$OUT_DIR/canon-cache.bin"; then
+    canon_ok=0
+    echo "F06f5 failed on bad_cache=$bad_cache log=$(cat "$clog" 2>/dev/null)" >&2
+  fi
+done
+if [ "$canon_ok" -eq 1 ] && [ -z "$(ls -A "$CWD_CANON")" ]; then
+  pass "F06f5 canonicalized-to-root RUNNER_TOOL_CACHE (/. /tmp/.. /tmp/./.. missing/.. symlink-to-/) ignored"
+else
+  fail "F06f5 canonicalized-to-root RUNNER_TOOL_CACHE ignored" "cwd=$(ls -A "$CWD_CANON")"
+fi
+
 curl -fsS --cacert "$TMP/cert.pem" "https://127.0.0.1:${PORT}/quit" >/dev/null 2>&1 || true
 wait "$SRV_PID" 2>/dev/null || true
 
@@ -578,6 +598,53 @@ if [ "$unreadable_rc" -ne 0 ] && printf '%s' "$unreadable_out" | grep -Fq "FAIL:
 else
   fail "F04j unreadable workflow prints FAIL without Ruby traceback" "rc=$unreadable_rc out=$unreadable_out"
 fi
+
+LLVM_SYNC="$ROOT/scripts/ci/check-llvm-pin-sync.sh"
+if sync_out="$(bash "$LLVM_SYNC" 2>&1)"; then
+  pass "F04k1 real repo pins.tsv llvm16 matches packages/quickproof/gate/llvmlean.pin"
+else
+  fail "F04k1 real repo llvm16 pin sync" "$sync_out"
+fi
+
+REAL_LLVM_SHA="$(FETCH_PINNED_HOST=Darwin-arm64 bash "$FETCH" --sha256 llvm16)"
+BAD_GATE_PIN="$TMP/bad-llvmlean.pin"
+sed "s/${REAL_LLVM_SHA}/${BAD_SHA}/" "$ROOT/packages/quickproof/gate/llvmlean.pin" > "$BAD_GATE_PIN"
+rc_k2=0
+out_k2="$(bash "$LLVM_SYNC" "$BAD_GATE_PIN" 2>&1)" || rc_k2=$?
+if [ "$rc_k2" -ne 0 ] && printf '%s' "$out_k2" | grep -Fq "SHA256 mismatch"; then
+  pass "F04k2 check-llvm-pin-sync fails closed when llvmlean.pin differs from pins.tsv"
+else
+  fail "F04k2 check-llvm-pin-sync mismatch on llvmlean.pin" "rc=$rc_k2 out=$out_k2"
+fi
+
+GOOD_ADM="$TMP/good-llvm-16.0.4.txt"
+BAD_ADM="$TMP/bad-llvm-16.0.4.txt"
+printf 'url https://github.com/llvm/llvm-project/releases/download/llvmorg-16.0.4/clang+llvm-16.0.4-arm64-apple-darwin22.0.tar.xz\nsha256 %s\n' "$REAL_LLVM_SHA" > "$GOOD_ADM"
+printf 'url https://github.com/llvm/llvm-project/releases/download/llvmorg-16.0.4/clang+llvm-16.0.4-arm64-apple-darwin22.0.tar.xz\nsha256 %s\n' "$BAD_SHA" > "$BAD_ADM"
+rc_k3a=0
+out_k3a="$(bash "$LLVM_SYNC" "$ROOT/packages/quickproof/gate/llvmlean.pin" "$GOOD_ADM" 2>&1)" || rc_k3a=$?
+rc_k3b=0
+out_k3b="$(bash "$LLVM_SYNC" "$ROOT/packages/quickproof/gate/llvmlean.pin" "$BAD_ADM" 2>&1)" || rc_k3b=$?
+if [ "$rc_k3a" -eq 0 ] && [ "$rc_k3b" -ne 0 ] && printf '%s' "$out_k3b" | grep -Fq "SHA256 mismatch"; then
+  pass "F04k3 check-llvm-pin-sync passes matching admission file and fails closed on mismatch"
+else
+  fail "F04k3 check-llvm-pin-sync admission file check" "rc_a=$rc_k3a out_a=$out_k3a rc_b=$rc_k3b out_b=$out_k3b"
+fi
+
+BAD_PINS_LLVM="$TMP/bad-pins-llvm.tsv"
+sed "s/${REAL_LLVM_SHA}/${BAD_SHA}/" "$ROOT/scripts/ci/pins.tsv" > "$BAD_PINS_LLVM"
+rc_k4=0
+out_k4="$(FETCH_PINNED_PINS_FILE="$BAD_PINS_LLVM" bash "$LLVM_SYNC" "$ROOT/packages/quickproof/gate/llvmlean.pin" "$GOOD_ADM" 2>&1)" || rc_k4=$?
+if [ "$rc_k4" -ne 0 ] && printf '%s' "$out_k4" | grep -Fq "SHA256 mismatch"; then
+  pass "F04k4 check-llvm-pin-sync fails closed when pins.tsv drifts from admission/llvm-16.0.4.txt"
+else
+  fail "F04k4 check-llvm-pin-sync pins.tsv drift" "rc=$rc_k4 out=$out_k4"
+fi
+
+d_llvm_macos="$(wf_case fetch-llvm-macos '          bash scripts/ci/fetch-pinned.sh llvm16 llvm.tar.xz' macos-15)"
+check_wf_pass "F04l1 llvm16 pin passes on macos-15" "$d_llvm_macos"
+d_llvm_linux="$(wf_case fetch-llvm-linux '          bash scripts/ci/fetch-pinned.sh llvm16 llvm.tar.xz' ubuntu-24.04)"
+check_wf_fail "F04l2 Darwin-only llvm16 pin refused on ubuntu-24.04" "$d_llvm_linux" 'has no pins.tsv entry for host "Linux-x86_64"'
 
 echo "CI fetch-pinned checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
