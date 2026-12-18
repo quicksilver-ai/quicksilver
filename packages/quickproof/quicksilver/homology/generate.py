@@ -28,6 +28,7 @@ Scope limit on inline MSL discovery:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import hashlib
 import json
@@ -35,6 +36,7 @@ import math
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2003,31 +2005,84 @@ def render_binding_exports(qs_dir: pathlib.Path, map_rows: list[dict[str, str]])
     return rendered
 
 
+class BindingExportRefused(RuntimeError):
+    """An export path exists but is not a regular file (for example a symlink)."""
+
+
+def _non_regular_kind(path: pathlib.Path) -> str | None:
+    """Describe an existing non-regular file at `path` (never following links); None otherwise."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(mode):
+        return "a symlink"
+    if not stat.S_ISREG(mode):
+        return "not a regular file"
+    return None
+
+
+def _replace_file(path: pathlib.Path, data: bytes) -> None:
+    """Write `data` to a temp file beside `path`, then atomically rename it over `path`."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
 def sync_binding_exports(
     qs_dir: pathlib.Path, map_rows: list[dict[str, str]], *, write: bool
 ) -> list[str]:
     """Compare every committed binding export with a fresh render.
 
-    Returns the stale or orphaned export paths (empty when up to date). With
-    write=True, rewrites stale exports and deletes orphans instead.
+    Returns the stale, missing or orphaned export paths (empty when up to
+    date). With write=True, rewrites stale exports and deletes orphans instead.
+    Raises BindingExportRefused, before touching any file, when an export path
+    exists but is not a regular file: writes never follow a symlink.
     """
     rendered = render_binding_exports(qs_dir, map_rows)
     stale: list[str] = []
+    refused: list[str] = []
+    writes: list[tuple[pathlib.Path, bytes]] = []
+    unlinks: list[pathlib.Path] = []
     for ref, text in sorted(rendered.items()):
         path = qs_dir / ref
         fresh = text.encode("utf-8")
-        if not path.is_file() or path.read_bytes() != fresh:
-            if write:
-                path.write_bytes(fresh)
+        kind = _non_regular_kind(path)
+        if kind:
+            refused.append(f"{ref} is {kind}")
+        elif not path.exists():
+            writes.append((path, fresh))
+            stale.append(f"{ref} (missing)")
+        elif path.read_bytes() != fresh:
+            writes.append((path, fresh))
             stale.append(ref)
     export_dirs = {(qs_dir / ref).parent for ref in rendered} | {qs_dir / "targets/bindings"}
     for d in sorted(export_dirs):
         for path in sorted(d.glob("*" + BINDING_EXPORT_SUFFIX)):
             ref = path.relative_to(qs_dir).as_posix()
-            if ref not in rendered:
-                if write:
-                    path.unlink()
-                stale.append(f"{ref} (orphan: no homology-map row references its source)")
+            if ref in rendered:
+                continue
+            if _non_regular_kind(path) == "not a regular file":
+                refused.append(f"{ref} is not a regular file")
+                continue
+            unlinks.append(path)
+            stale.append(f"{ref} (orphan: no homology-map row references its source)")
+    if refused:
+        raise BindingExportRefused(
+            "refusing binding export path(s) that are not regular files: " + "; ".join(refused)
+        )
+    if write:
+        for path, data in writes:
+            _replace_file(path, data)
+        for path in unlinks:
+            path.unlink()
     return stale
 
 
@@ -2343,10 +2398,14 @@ def format_tsv(rows: list[list[str]]) -> str:
 def sync_binding_exports_cli(
     qs_dir: pathlib.Path, map_rows: list[dict[str, str]], write: bool
 ) -> int:
-    stale = sync_binding_exports(qs_dir, map_rows, write=write)
+    try:
+        stale = sync_binding_exports(qs_dir, map_rows, write=write)
+    except BindingExportRefused as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 1
     if write:
         for ref in stale:
-            print(f"Rewrote binding export {ref}")
+            print(f"Synced binding export {ref}")
         return 0
     if stale:
         print(

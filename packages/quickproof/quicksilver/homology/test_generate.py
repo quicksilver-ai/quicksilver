@@ -1124,11 +1124,40 @@ class HomologyGenerateTests(unittest.TestCase):
             self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [])
             self.assertEqual((bdir / "rms_norm.parsed.json").read_text(encoding="utf-8"), mutated[ref])
 
-            (bdir / "old.parsed.json").write_text("{}\n", encoding="utf-8")
+            orphan = bdir / "old.parsed.json"
+            orphan.write_text("{}\n", encoding="utf-8")
             stale = gen.sync_binding_exports(td_path, rows, write=False)
             self.assertEqual(len(stale), 1)
             self.assertIn("targets/bindings/old.parsed.json (orphan", stale[0])
-            (bdir / "old.parsed.json").unlink()
+            self.assertTrue(orphan.exists())
+            self.assertEqual(len(gen.sync_binding_exports(td_path, rows, write=True)), 1)
+            self.assertFalse(orphan.exists())
+            self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [])
+
+            # A missing export is stale.
+            (bdir / "rms_norm.parsed.json").unlink()
+            self.assertEqual(gen.sync_binding_exports(td_path, rows, write=False), [f"{ref} (missing)"])
+            gen.sync_binding_exports(td_path, rows, write=True)
+
+            # A binding ref naming an export file is refused.
+            with self.assertRaises(ValueError) as cm:
+                gen.binding_path(td_path, ref)
+            self.assertIn("Invalid binding path", str(cm.exception))
+            export_rows = [dict(r, binding=ref) if r.get("binding") == src_ref else r for r in rows]
+            with self.assertRaises(RuntimeError) as cm:
+                gen.render_binding_exports(td_path, export_rows)
+            self.assertIn(f"Invalid binding path {ref!r}", str(cm.exception))
+
+            # disjoint(...) needs at least two buffers.
+            with self.assertRaises(ValueError) as cm:
+                gen.parse_binding_bool_expr("disjoint(x)")
+            self.assertIn("requires at least 2 buffer arguments", str(cm.exception))
+            write_doc(
+                lambda d: d["bindings"][looped_name]["variants"]["weighted"]["preconditions"].append("disjoint(x)")
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                gen.render_binding_exports(td_path, rows)
+            self.assertIn("requires at least 2 buffer arguments", str(cm.exception))
 
             # An expression the grammar cannot parse fails generation (no raw-text fallback).
             for bad in ("p.eps || 1", "!p.has_weight", "p.H >> 1", ""):
@@ -1146,6 +1175,77 @@ class HomologyGenerateTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as cm:
                 gen.render_binding_exports(td_path, rows)
             self.assertIn("not referenced by any homologous homology-map row", str(cm.exception))
+
+    def test_binding_export_cli_exit_codes(self) -> None:
+        """Run generate.py as a process on a copied package and check its exit codes."""
+        import shutil
+        import tempfile
+
+        qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
+        src_ref = "targets/bindings/rms_norm.json"
+        ref = "targets/bindings/rms_norm.parsed.json"
+
+        with tempfile.TemporaryDirectory() as td:
+            pkg = pathlib.Path(td) / "pkg"
+            outside = pathlib.Path(td) / "outside"
+            (pkg / "homology").mkdir(parents=True)
+            (pkg / "targets/bindings").mkdir(parents=True)
+            outside.mkdir()
+            shutil.copy(qs_dir / "homology/generate.py", pkg / "homology/generate.py")
+            shutil.copy(qs_dir / src_ref, pkg / src_ref)
+            shutil.copy(qs_dir / ref, pkg / ref)
+            binding_bytes = (pkg / src_ref).read_bytes()
+            fresh_bytes = (pkg / ref).read_bytes()
+            export = pkg / ref
+
+            def run(*extra: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, str(pkg / "homology/generate.py"), "--binding-exports-only",
+                     "--map", str(MAP_PATH), *extra],
+                    capture_output=True,
+                    text=True,
+                )
+
+            res = run()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("up to date", res.stdout)
+
+            export.write_bytes(fresh_bytes.replace(b'"num": 4096', b'"num": 4097', 1))
+            res = run()
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(f"STALE: committed binding parse-tree export(s) differ from a fresh parse: {ref}", res.stderr)
+
+            export.unlink()
+            res = run()
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(f"{ref} (missing)", res.stderr)
+
+            res = run("--write-binding-exports")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(export.is_symlink())
+            self.assertEqual(export.read_bytes(), fresh_bytes)
+            self.assertEqual(run().returncode, 0)
+
+            # A symlinked export is never written through, in either mode.
+            export.unlink()
+            export.symlink_to("rms_norm.json")
+            for extra in ((), ("--write-binding-exports",)):
+                res = run(*extra)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn(f"REFUSED: refusing binding export path(s) that are not regular files: {ref} is a symlink", res.stderr)
+                self.assertEqual((pkg / src_ref).read_bytes(), binding_bytes)
+                self.assertTrue(export.is_symlink())
+
+            # A dangling symlink pointing outside the package writes nothing there.
+            export.unlink()
+            target = outside / "escaped.json"
+            export.symlink_to(target)
+            res = run("--write-binding-exports")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(f"{ref} is a symlink", res.stderr)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual(sorted(p.name for p in (pkg / "targets/bindings").iterdir()), ["rms_norm.json", "rms_norm.parsed.json"])
 
     def test_vl_d_fail_closed_gates(self) -> None:
         qs_dir = REPO_ROOT / "packages/quickproof/quicksilver"
