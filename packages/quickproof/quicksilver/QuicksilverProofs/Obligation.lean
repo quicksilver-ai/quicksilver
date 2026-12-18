@@ -90,6 +90,15 @@ def requiredCaveatsForDialect : String → Except String (Array String)
   | "air" => .ok #[nanPropagationCaveat, gpuLoweringPrecisionCaveat]
   | other => .error s!"unsupported ir_dialect '{other}' (only 'air' is implemented)"
 
+/-- The claim kinds the proof gate reads from a theorem's statement (gate/ProofGate.lean,
+    `kindNames`): equal in every float model, or in every lawful float model. -/
+def allFloatModels : String := "all_float_models"
+def lawfulFloatModels : String := "lawful_float_models"
+
+/-- Required caveat of a `lawful_float_models` row, and only of one: the float laws the lawful
+    models assume hold on the GPU. -/
+def floatLawsCaveat : String := "float_laws_assumed"
+
 /-- Per-op-family (and optional proved-shape) covering unit test IDs in the caveat registry. -/
 structure CaveatFamilyTests where
   opFamily : String
@@ -139,18 +148,21 @@ structure CaveatTestResult where
   provenance : Option CaveatTestProvenance := none
   deriving Inhabited, Repr, BEq
 
-/-- Verdict emitted by the proof-gate job (`proof-gate.json`, `quickproof/proof-gate/v1`). -/
+/-- Verdict emitted by the proof-gate job (`proof-gate.json`, `quickproof/proof-gate/v2`). -/
 inductive ProofGateVerdict where
   | ok
   | refused (reason : String := "")
   deriving Inhabited, Repr, BEq
 
-/-- One per-theorem record from `proof-gate.json` (`quickproof/proof-gate/v1`).
-    `proof-gate.json` is the sole source of `proved` for `ir_equiv` obligations. -/
+/-- One per-theorem record from `proof-gate.json` (`quickproof/proof-gate/v2`).
+    `proof-gate.json` is the sole source of `proved` for `ir_equiv` obligations. The gate reads
+    the labels from the theorem's statement; a refused record has none (empty strings). -/
 structure ProofGateRecord where
   name : Name
+  pairId : String
   opFamily : String
   provedShape : String
+  claimKind : String
   axioms : Array Name := #[]
   verdict : ProofGateVerdict
   commitSha : String
@@ -261,6 +273,8 @@ structure LedgerObligation where
   irDialect : String := "air"
   opFamily : Option String := none
   provedShape : Option String := none
+  pairId : Option String := none
+  claimKind : Option String := none
   caveats : Array String := #[]
   caveatNotes : Array String := #[]
   deriving Inhabited, Repr, BEq
@@ -291,6 +305,8 @@ structure ObligationAuditResult where
   irDialect : Option String := none
   opFamily : Option String := none
   provedShape : Option String := none
+  pairId : Option String := none
+  claimKind : Option String := none
   caveats : Array String := #[]
   caveatNotes : Array String := #[]
   caveatTestsPassed : Array String := #[]
@@ -558,6 +574,14 @@ private def validateObligationCaveatStructure
     for rc in reqCavs do
       unless req.caveats.contains rc do
         throw s!"missing required caveat '{rc}' for ir_dialect '{req.irDialect}'"
+    unless req.pairId.any (!·.isEmpty) do
+      throw "ir_equiv obligation requires non-empty pair_id"
+    let some kind := req.claimKind
+      | throw "ir_equiv obligation requires claim_kind"
+    unless kind == allFloatModels || kind == lawfulFloatModels do
+      throw s!"unknown claim_kind '{kind}' (expected '{allFloatModels}' or '{lawfulFloatModels}')"
+    if (kind == lawfulFloatModels) != req.caveats.contains floatLawsCaveat then
+      throw s!"caveat '{floatLawsCaveat}' is required exactly when claim_kind is '{lawfulFloatModels}' (claim_kind '{kind}')"
   for cavId in req.caveats do
     unless registry.any (fun e => e.id == cavId && e.irDialect == req.irDialect) do
       throw s!"caveat '{cavId}' is not registered in caveat registry for ir_dialect '{req.irDialect}'"
@@ -686,10 +710,12 @@ private def validateProofGateRecords (records : Array ProofGateRecord) : Except 
     if seen.contains r.name then
       throw s!"duplicate proof-gate record for theorem '{r.name}'"
     seen := seen.push r.name
-    if r.opFamily.isEmpty then
-      throw s!"proof-gate record for '{r.name}' has empty op_family"
-    if r.provedShape.isEmpty then
-      throw s!"proof-gate record for '{r.name}' has empty proved_shape"
+    if r.verdict == .ok then
+      for (label, v) in [("pair_id", r.pairId), ("op_family", r.opFamily), ("proved_shape", r.provedShape)] do
+        if v.isEmpty then
+          throw s!"proof-gate record for '{r.name}' has empty {label}"
+      unless r.claimKind == allFloatModels || r.claimKind == lawfulFloatModels do
+        throw s!"proof-gate record for '{r.name}' has unknown claim_kind '{r.claimKind}'"
     unless isValidGitSha r.commitSha do
       throw s!"proof-gate record for '{r.name}' has invalid commit_sha '{r.commitSha}'"
     if r.runId.isEmpty then
@@ -727,6 +753,10 @@ private def checkProofGateForIrEquiv
       throw s!"proof-gate op_family '{rec.opFamily}' != '{reqFam}' for '{thmName}'"
     unless rec.provedShape == reqShape do
       throw s!"proof-gate proved_shape '{rec.provedShape}' != '{reqShape}' for '{thmName}'"
+    unless some rec.pairId == req.pairId do
+      throw s!"proof-gate pair_id '{rec.pairId}' != '{req.pairId.getD ""}' for '{thmName}'"
+    unless some rec.claimKind == req.claimKind do
+      throw s!"proof-gate claim_kind '{rec.claimKind}' != '{req.claimKind.getD ""}' for '{thmName}'"
     unless rec.commitSha == ctx.commitSha do
       throw s!"proof-gate commit_sha '{rec.commitSha}' != audit commit '{ctx.commitSha}' for '{thmName}'"
     unless rec.runId == curRun do
@@ -846,6 +876,7 @@ def auditLedger
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
         qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
         irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+        pairId := req.pairId, claimKind := req.claimKind
         caveats := req.caveats, caveatNotes := reqNotes
         status := .refuted msg
       }
@@ -856,6 +887,7 @@ def auditLedger
           id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
           qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
           irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+          pairId := req.pairId, claimKind := req.claimKind
           caveats := req.caveats, caveatNotes := reqNotes
           status := .unverified s!"unit '{req.unit}' absent from same-run generator output"
         }
@@ -897,6 +929,7 @@ def auditLedger
         id := req.id, unit := req.unit, unitHash := req.unitHash, thmName := none
         qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
         irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+        pairId := req.pairId, claimKind := req.claimKind
         caveats := req.caveats, caveatNotes := mergedNotes
         status := .refuted msg
       }
@@ -932,6 +965,7 @@ def auditLedger
         qsIrHash := req.qsIrHash, mlxIrHash := req.mlxIrHash
         leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
         irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+        pairId := req.pairId, claimKind := req.claimKind
         caveats := req.caveats, caveatNotes := mergedNotes
         status := .refuted msg
       }
@@ -957,6 +991,7 @@ def auditLedger
         leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
         firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
         irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+        pairId := req.pairId, claimKind := req.claimKind
         caveats := req.caveats, caveatNotes := mergedNotes
         status := .unverified defaultReason
       }
@@ -974,6 +1009,7 @@ def auditLedger
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
             irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            pairId := req.pairId, claimKind := req.claimKind
             caveats := req.caveats, caveatNotes := mergedNotes
             status := .unverified s!"refutation witness hash check failed: {msg}"
           }
@@ -990,6 +1026,7 @@ def auditLedger
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
             irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            pairId := req.pairId, claimKind := req.claimKind
             caveats := req.caveats, caveatNotes := mergedNotes
             status := .unverified s!"invalid refutation claim: {msg}"
           }
@@ -1002,6 +1039,7 @@ def auditLedger
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
             irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            pairId := req.pairId, claimKind := req.claimKind
             caveats := req.caveats, caveatNotes := mergedNotes
             status := .refuted msg
           }
@@ -1020,6 +1058,7 @@ def auditLedger
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
               irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+              pairId := req.pairId, claimKind := req.claimKind
               caveats := req.caveats, caveatNotes := mergedNotes
               status := .unverified s!"refutation theorem '{e.thmName}' type is not definitionally equal to PairRefuteClaim for '{req.id}'"
             }
@@ -1032,6 +1071,7 @@ def auditLedger
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
             irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            pairId := req.pairId, claimKind := req.claimKind
             caveats := req.caveats, caveatNotes := mergedNotes
             status := .refuted s!"theorem '{e.thmName}' type is not definitionally equal to generated claim for '{req.id}'"
           }
@@ -1045,6 +1085,7 @@ def auditLedger
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             firstDiff := gen.firstDiff, searchSummaryFile := gen.searchSummaryFile
             irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            pairId := req.pairId, claimKind := req.claimKind
             caveats := req.caveats, caveatNotes := mergedNotes
             status := .unverified "partial/legacy extraction (whole-unit node accounting required)"
           }
@@ -1061,6 +1102,7 @@ def auditLedger
             axioms := usedAssumptions
             leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
             irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+            pairId := req.pairId, claimKind := req.claimKind
             caveats := req.caveats, caveatNotes := mergedNotes
             status := .refuted ref.rhoId
           }
@@ -1080,6 +1122,7 @@ def auditLedger
                   axioms := usedAssumptions
                   leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
                   irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+                  pairId := req.pairId, claimKind := req.claimKind
                   caveats := req.caveats, caveatNotes := mergedNotes
                   status := .unverified reason
                 }
@@ -1098,6 +1141,7 @@ def auditLedger
               axioms := rowAxioms
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+              pairId := req.pairId, claimKind := req.claimKind
               caveats := req.caveats, caveatNotes := mergedNotes
               status := .unverified reason
             }
@@ -1108,6 +1152,7 @@ def auditLedger
               axioms := rowAxioms
               leanFileSha256 := gen.leanFileSha256, outTermHashes := gen.outTermHashes
               irDialect := irDialect?, opFamily := req.opFamily, provedShape := req.provedShape
+              pairId := req.pairId, claimKind := req.claimKind
               caveats := req.caveats, caveatNotes := mergedNotes
               caveatTestsPassed := passedTests
               status := .proved

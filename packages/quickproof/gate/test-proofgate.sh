@@ -16,47 +16,51 @@ fail() {
     failures=$((failures + 1))
 }
 
-# manifest NAME [THEOREM MODULE]...: writes $work/NAME.json listing those theorems. Each one's
-# op_family and proved_shape are the labels its statement carries (LABELS), or "x" for theorems
-# refused before the label check. THEOREM|FAM|SHAPE gives other labels.
+# manifest NAME [THEOREM MODULE]...: writes $work/NAME.json listing those theorems.
 manifest() {
     local name=$1
     shift
     python3 -I - "$work/$name.json" "$@" <<'PY'
 import json, sys
 path, args = sys.argv[1], sys.argv[2:]
-LABELS = {
-    "Fixtures.Plain.plain": ("rms_norm", "H=4,M=1"),
-    "Fixtures.Plain.em": ("gemv", "H=4,M=2"),
-    "Fixtures.DecideKernel.dk1": ("rms_norm", "H=50,M=1"),
-    "Fixtures.DecideKernel.dk2": ("gemv", "H=20,M=1"),
-    "Fixtures.MaxRec.big": ("rms_norm", "H=100,M=1"),
-    "Fixtures.Importer.uses": ("gemv", "H=20,M=1"),
-    "Fixtures.NativeOk.nd": ("rms_norm", "H=256,M=1"),
-    "Fixtures.NativeOk.borrow": ("rms_norm", "H=256,M=1"),
-    "Fixtures.AxHonest.honest": ("rms_norm", "H=4,M=1"),
-}
-thms = []
-for i in range(0, len(args), 2):
-    name, *labels = args[i].split("|")
-    fam, shape = labels if labels else LABELS.get(name, ("rms_norm", "H=3,M=1"))
-    thms.append({"name": name, "op_family": fam, "proved_shape": shape, "module": args[i + 1]})
-json.dump({"schema": "quickproof/proof-gate-manifest/v1", "theorems": thms}, open(path, "w"))
+thms = [{"name": args[i], "module": args[i + 1]} for i in range(0, len(args), 2)]
+json.dump({"schema": "quickproof/proof-gate-manifest/v2", "theorems": thms}, open(path, "w"))
 PY
 }
 
-CLAIM=Fixtures.Claim.PairClaim
+# The fixture pin: the pinned library's names as Fixtures/Claim.lean declares them, and the sha256
+# of each claim's and check's closure as `ProofGate.lean --hashes` computes it from that module.
+PINNED=(Gen.Pairs.PairClaim Gen.Pairs.LawfulPairClaim Llvmlean.Equiv.check Llvmlean.Lawful.check_law)
+pin_names() {
+    printf '%s\n' "# a fixture pin" "claim all_float_models Gen.Pairs.PairClaim" \
+        "claim lawful_float_models Gen.Pairs.LawfulPairClaim" "check Llvmlean.Equiv.check" \
+        "check Llvmlean.Lawful.check_law" "family ${1:-Gen.Pairs.Pair.family}"
+}
+{
+    pin_names
+    for d in "${PINNED[@]}"; do echo "def $d -"; done
+} >"$work/unhashed.pin"
+(cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" --hashes "$work/unhashed.pin" Fixtures.Claim) >"$work/defs.txt"
+[[ $(grep -cE '^def [A-Za-z_.]+ [0-9a-f]{64}$' "$work/defs.txt") -eq 4 ]] && echo "ok: --hashes gives every pinned sha256" ||
+    { fail "--hashes"; cat "$work/defs.txt" >&2; }
+# pin NAME [FAMILY]: writes $work/NAME.pin, with FAMILY as the pair table.
+pin() {
+    { pin_names "${2:-}"; cat "$work/defs.txt"; } >"$work/$1.pin"
+}
+pin default
+PIN=$work/default.pin
 
-# gate NAME: runs ProofGate.lean on $work/NAME.json, writes $work/NAME.out.json, sets rc.
+# gate NAME: runs ProofGate.lean on $work/NAME.json with $PIN, writes $work/NAME.out.json, sets rc.
 gate() {
     rm -f "$work/$1.out.json"
     rc=0
     (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/$1.json" "$work/$1.out.json" \
-        "$CLAIM" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$1.log" 2>&1 || rc=$?
+        "$PIN" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$1.log" 2>&1 || rc=$?
 }
 
-# expect NAME RC [THEOREM VERDICT REASON-PART]...: checks the exit code, that the output is a
-# valid document, and each theorem's verdict and a part of its reason ("-" for an empty reason).
+# expect NAME RC [THEOREM VERDICT REASON-PART]...: checks the exit code, that the output is a v2
+# document of this run whose ok records carry every label and whose refused records carry none,
+# and each theorem's verdict and a part of its reason ("-" for an empty reason).
 expect() {
     local name=$1 want=$2
     shift 2
@@ -66,13 +70,21 @@ expect() {
         cat "$work/$name.log" >&2
         return
     fi
-    python3 -I "$gate/validate.py" "$work/$name.out.json" "${RUN[@]}" >/dev/null || { fail "$name: invalid output"; return; }
-    if python3 -I - "$work/$name.out.json" "$@" <<'PY'
+    if python3 -I - "$work/$name.out.json" "${RUN[@]}" "$@" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1]))
-want = sys.argv[2:]
+run = dict(zip(["commit_sha", "run_id", "workflow_identity"], sys.argv[2:5]))
+want = sys.argv[5:]
+LABELS = ["pair_id", "op_family", "proved_shape", "claim_kind"]
+KEYS = {"name", *LABELS, "axioms", "verdict", "reason", *run}
+bad = doc["schema"] != "quickproof/proof-gate/v2" or any(doc[k] != v for k, v in run.items())
+for r in doc["records"]:
+    if set(r) != KEYS or any(r[k] != v for k, v in run.items()) or \
+            any((r[k] != "") != (r["verdict"] == "ok") for k in LABELS):
+        print(f"  malformed record {r}", file=sys.stderr)
+        bad = True
 got = {r["name"]: r for r in doc["records"]}
-bad = len(got) != len(want) // 3
+bad = bad or len(got) != len(want) // 3
 for i in range(0, len(want), 3):
     name, verdict, part = want[i:i + 3]
     r = got.get(name)
@@ -84,6 +96,19 @@ for r in doc["records"]:
 sys.exit(1 if bad else 0)
 PY
     then echo "ok: $name"; else fail "$name: verdicts"; fi
+}
+
+# labels NAME THEOREM PAIR_ID OP_FAMILY PROVED_SHAPE CLAIM_KIND: the labels of THEOREM's record.
+labels() {
+    python3 -I - "$work/$1.out.json" "${@:2}" <<'PY' && echo "ok: $1 labels of ${2##*.}" || fail "$1: labels of $2"
+import json, sys
+path, name, *want = sys.argv[1:]
+r = {r["name"]: r for r in json.load(open(path))["records"]}[name]
+got = [r[k] for k in ["pair_id", "op_family", "proved_shape", "claim_kind"]]
+if got != want:
+    print(f"  {name}: labels {got}, expected {want}", file=sys.stderr)
+    sys.exit(1)
+PY
 }
 
 # run_fails NAME THEOREM MODULE PART...: the package check fails the whole run (exit 1, THEOREM
@@ -138,12 +163,64 @@ run_fails forged $F.Forged.forged $F.Forged "$F.Forged.forged._native.native_dec
 run_fails ax-sneak $F.AxSneak.sneak $F.AxSneak "$F.AxSneak.sneak._native.native_decide.ax_1: $evalfalse"
 manifest ax-honest $F.AxHonest.honest $F.AxHonest
 expect ax-honest 0 $F.AxHonest.honest ok -
-# native_decide: a theorem's own axiom is allowed; another theorem's is not, nor one of another
-# theorem's statement (true, so the package check passes it).
-manifest native-ok $F.NativeOk.nd $F.NativeOk $F.NativeOk.borrow $F.NativeOk
-expect native-ok 1 $F.NativeOk.nd ok - $F.NativeOk.borrow refused "$F.NativeOk.nd._native.native_decide"
-manifest other-stmt "$F.OtherStmt.otherStmt|rms_norm|H=4,M=1" $F.OtherStmt
-expect other-stmt 1 $F.OtherStmt.otherStmt refused "outside the allowed set"
+# The generated forms of both claim kinds pass, and each record's labels come from the statement:
+# pair_id (the constructor), op_family (the pair table), proved_shape and claim_kind (the claim).
+# A theorem's own native_decide axiom is allowed; another theorem's is not.
+manifest native-ok $F.NativeOk.nd $F.NativeOk $F.NativeOk.law $F.NativeOk $F.NativeOk.viaExact $F.NativeOk \
+    $F.NativeOk.borrow $F.NativeOk
+expect native-ok 1 $F.NativeOk.nd ok - $F.NativeOk.law ok - $F.NativeOk.viaExact ok - \
+    $F.NativeOk.borrow refused "$F.NativeOk.nd._native.native_decide"
+labels native-ok $F.NativeOk.nd qs_rms__rms_looped rms_norm H=256,M=1 all_float_models
+labels native-ok $F.NativeOk.law qs_gemv_op0__gemv_t gemv H=5,M=1 lawful_float_models
+labels native-ok $F.NativeOk.viaExact qs_rms__rms_looped rms_norm H=8,M=1 all_float_models
+# The kind comes from the statement alone, whatever the proof's form; a native_decide result is
+# allowed only of a pinned check: not of the claim itself, nor of a check the pin does not give.
+manifest heads $F.Heads.weakened $F.Heads $F.Heads.wrapped $F.Heads $F.Heads.anyArgs $F.Heads \
+    $F.Heads.direct $F.Heads $F.Heads.unpinned $F.Heads $F.Heads.badId $F.Heads
+expect heads 1 $F.Heads.weakened ok - $F.Heads.wrapped ok - $F.Heads.anyArgs ok - \
+    $F.Heads.direct refused "outside the allowed set" \
+    $F.Heads.unpinned refused "outside the allowed set" \
+    $F.Heads.badId refused "the pair_id qs_bad' is not"
+labels heads $F.Heads.weakened qs_rms__rms_looped rms_norm H=4,M=1 lawful_float_models
+labels heads $F.Heads.wrapped qs_rms__rms_looped rms_norm H=4,M=1 all_float_models
+# The pinned definitions: a pin without their sha256 and a pin with another sha256 fail the run.
+PIN=$work/unhashed.pin
+run_fails unhashed $F.Plain.plain $F.Plain "pinned definition Gen.Pairs.PairClaim has no sha256 in llvmlean.pin"
+sed -E 's/^(def Gen.Pairs.LawfulPairClaim ).*/\10000000000000000000000000000000000000000000000000000000000000000/' \
+    "$work/default.pin" >"$work/edited.pin"
+PIN=$work/edited.pin
+run_fails edited-hash $F.Plain.plain $F.Plain "pinned definition Gen.Pairs.LawfulPairClaim has sha256"
+PIN=$work/default.pin
+# library NAME SED DEFS...: a copy of the fixtures whose Claim.lean has the edit SED, rebuilt and
+# gated with the default pin. The run fails with exactly the def lines DEFS differing, or passes
+# when DEFS is empty: a def line covers everything its claim or check reaches in the package.
+library() {
+    local name=$1 edit=$2
+    shift 2
+    rm -rf "$work/$name"
+    cp -R "$work/fixtures" "$work/$name"
+    sed -E "$edit" "$gate/fixtures/Fixtures/Claim.lean" >"$work/$name/Fixtures/Claim.lean"
+    cmp -s "$gate/fixtures/Fixtures/Claim.lean" "$work/$name/Fixtures/Claim.lean" && { fail "$name: the edit changed nothing"; return; }
+    (cd "$work/$name" && lake build Fixtures.Plain 2>&1 | tail -1)
+    manifest "$name" $F.Plain.plain $F.Plain
+    rc=0
+    (cd "$work/$name" && lake env lean --run "$gate/ProofGate.lean" "$work/$name.json" "$work/$name.out.json" \
+        "$PIN" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$name.log" 2>&1 || rc=$?
+    local got want
+    got=$(sed -nE 's/^proof gate: package: pinned definition ([^ ]+) has sha256 .*/\1/p' "$work/$name.log" | sort | tr '\n' ' ')
+    want=$(printf '%s\n' "$@" | sed '/^$/d' | sort | tr '\n' ' ')
+    if [[ $got == "$want" && $rc -eq $(( $# > 0 ? 1 : 0 )) ]]; then echo "ok: $name changes [${want% }]"
+    else fail "$name: exit $rc, def lines [${got% }], expected [${want% }]"; cat "$work/$name.log" >&2; fi
+}
+# A law dropped from the law set, and a named law's body edited: the lawful claim reaches both.
+library dropped-law '/  add_zero :/d' Gen.Pairs.LawfulPairClaim
+library law-body 's/mul x one = x/mul one x = x/' Gen.Pairs.LawfulPairClaim
+# A helper of check_law edited: check_law and the lawful claim that reaches it.
+library check-helper 's/lf == 5/lf == 6/' Llvmlean.Lawful.check_law Gen.Pairs.LawfulPairClaim
+# check edited: everything that reaches it.
+library check-body 's/ f == g$/ f == g \&\& true/' "${PINNED[@]}"
+# A package constant no claim or check reaches: no def line changes.
+library unrelated 's/def unrelated : Nat := 1/def unrelated : Nat := 2/'
 # The exact axioms Lean 4.32.2 reports for a native_decide proof: its own axiom only (no
 # Lean.trustCompiler or other axiom that would refuse the first real theorem).
 python3 -I - "$work/native-ok.out.json" <<'PY' && echo "ok: nd lists exactly its own native_decide axiom" || fail "nd axioms"
@@ -154,18 +231,44 @@ if got["Fixtures.NativeOk.nd"] != want:
     print(f"  nd axioms {got['Fixtures.NativeOk.nd']}, expected {want}", file=sys.stderr)
     sys.exit(1)
 PY
-# The label check: the labels come from the statement, never from the manifest.
-manifest labels "$F.NativeOk.nd|rms_norm|H=8192,M=1" $F.NativeOk "$F.Plain.plain|gemv|H=4,M=1" $F.Plain \
-    $F.Plain.notClaim $F.Plain
-expect labels 1 $F.NativeOk.nd refused "the statement says rms_norm H=256,M=1" \
-    $F.Plain.plain refused "the statement says rms_norm H=4,M=1" $F.Plain.notClaim refused "not in $CLAIM form"
-# The claim must come from the library, not from a theorem module.
-manifest claim-in-module $F.Claim.none $F.Claim $F.NativeOk.nd $F.NativeOk
-expect claim-in-module 1 $F.Claim.none refused missing $F.NativeOk.nd refused "declared in a theorem module"
-# native_decide on a false claim does not build.
-printf 'import Fixtures.Claim\nopen Fixtures.Claim\ntheorem bad : PairClaim .rms_norm ⟨3, 1⟩ := by native_decide\n' >"$work/bad.lean"
-(cd "$work/fixtures" && lake env lean "$work/bad.lean") >/dev/null 2>&1 &&
-    fail "native_decide proves a false claim" || echo "ok: native_decide on a false claim fails to build"
+manifest not-claim $F.Plain.notClaim $F.Plain
+expect not-claim 1 $F.Plain.notClaim refused "statement is not in claim form"
+# The claim and the pair table must come from the library, not from a theorem module.
+pin copy-table $F.BadFam.copy
+PIN=$work/copy-table.pin
+manifest claim-in-module $F.Claim.none $F.Claim $F.FamUser.t $F.FamUser
+expect claim-in-module 1 $F.Claim.none refused missing $F.FamUser.t refused "Gen.Pairs.PairClaim is declared in a theorem module"
+PIN=$work/default.pin
+manifest table-in-module $F.Claim.none $F.Claim $F.FamUser.t $F.FamUser
+expect table-in-module 1 $F.Claim.none refused "generator package" $F.FamUser.t refused \
+    "the pair table Gen.Pairs.Pair.family is declared in a theorem module"
+# The pair table is a list literal of (constructor, "op family") that lists every constructor once,
+# or the run fails.
+for t in "missing does not list Gen.Pairs.Pair.qs_bad'" \
+    "twice lists Gen.Pairs.Pair.qs_rms__rms_looped twice" \
+    "computed is not a list literal" \
+    "emptyFamily: the op family \"\" of Gen.Pairs.Pair.qs_rms__rms_looped is not a label" \
+    "otherType: Nat is not an enumeration" \
+    "nope is not a definition"; do
+    table=${t%%[ :]*}
+    pin "table-$table" "$F.BadFam.$table"
+    PIN=$work/table-$table.pin
+    run_fails "table-$table" $F.FamUser.t $F.FamUser "the pair table $F.BadFam.$t"
+done
+# A good table over another pair type than the claim takes: the statement is refused.
+pin table-otherPairs $F.BadFam.otherPairs
+PIN=$work/table-otherPairs.pin
+manifest table-otherPairs $F.FamUser.t $F.FamUser
+expect table-otherPairs 1 $F.FamUser.t refused "does not take the pair type $F.BadFam.OtherPair"
+PIN=$work/default.pin
+# A statement that cannot be proved in the generated form does not build: native_decide on a false
+# check, and a lawful proof of the all-models claim.
+for stmt in "PairClaim .qs_rms__rms_looped ⟨3, 1⟩ := check_sound _ _ _ _ (by native_decide)" \
+    "PairClaim .qs_rms__rms_looped ⟨5, 1⟩ := check_sound_lawful _ _ _ _ (by native_decide)"; do
+    printf 'import Fixtures.Claim\nopen Gen.Pairs Llvmlean.Equiv Llvmlean.Lawful\ntheorem bad : %s\n' "$stmt" >"$work/bad.lean"
+    (cd "$work/fixtures" && lake env lean "$work/bad.lean") >/dev/null 2>&1 &&
+        fail "builds: $stmt" || echo "ok: does not build: $stmt"
+done
 # The documented limit: skipKernelTC passes the axiom check (the text guard refuses it, below).
 manifest skip-kernel $F.SkipKernel.leak $F.SkipKernel
 expect skip-kernel 0 $F.SkipKernel.leak ok -
@@ -194,6 +297,10 @@ manifest no-module $F.Plain.plain $F.Nope
 expect no-module 1 $F.Plain.plain refused "module import failed"
 manifest empty
 expect empty 0
+# The checked-in pin reads, and with no theorem (today's pin) its unset sha256s fail nothing.
+PIN=$gate/llvmlean.pin
+expect empty 0
+PIN=$work/default.pin
 
 # The state of the gate until the first ir_equiv theorem: an empty manifest gives a valid file.
 echo "--- the empty-but-valid proof-gate.json:"
@@ -204,31 +311,44 @@ echo "---"
 manifest twice $F.Plain.plain $F.Plain $F.Plain.plain $F.Plain
 gate twice
 [[ $rc -ne 0 && ! -e $work/twice.out.json ]] && echo "ok: twice" || fail "twice: exit $rc"
-printf '{"schema": "quickproof/proof-gate-manifest/v1", "theorems": [{"name": "x"}]}' >"$work/short.json"
-gate short
-[[ $rc -ne 0 && ! -e $work/short.out.json ]] && echo "ok: short" || fail "short: exit $rc"
-# An empty run field is refused before anything is read.
-rc=0
-(cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/plain.json" "$work/norun.json" \
-    "$CLAIM" test-commit "" test-workflow a b c) >/dev/null 2>&1 || rc=$?
-[[ $rc -eq 2 && ! -e $work/norun.json ]] && echo "ok: empty run_id" || fail "empty run_id: exit $rc"
-
-# validate.py rejects a record whose run fields are not the top-level ones, and an ok record with
-# a disallowed axiom.
-python3 -I - "$work/plain.out.json" "$work/other-run.json" "$work/ok-sorry.json" <<'PY'
-import json, sys
-doc = json.load(open(sys.argv[1]))
-doc["records"][0]["run_id"] = "another-run"
-json.dump(doc, open(sys.argv[2], "w"))
-doc = json.load(open(sys.argv[1]))
-doc["records"][0]["axioms"].append("sorryAx")
-json.dump(doc, open(sys.argv[3], "w"))
-PY
-for f in other-run ok-sorry; do
-    python3 -I "$gate/validate.py" "$work/$f.json" "${RUN[@]}" 2>/dev/null && fail "validate.py accepts $f" || echo "ok: validate.py refuses $f"
+# A v1 manifest, an entry without its module, and an entry with a label field: the labels come only
+# from the theorems.
+printf '{"schema": "quickproof/proof-gate-manifest/v2", "theorems": [{"name": "x"}]}' >"$work/short.json"
+printf '{"schema": "quickproof/proof-gate-manifest/v1", "theorems": [{"name": "%s", "module": "%s"}]}' \
+    $F.Plain.plain $F.Plain >"$work/v1.json"
+for k in op_family proved_shape pair_id claim_kind; do
+    printf '{"schema": "quickproof/proof-gate-manifest/v2", "theorems": [{"name": "%s", "module": "%s", "%s": "x"}]}' \
+        $F.Plain.plain $F.Plain $k >"$work/label-$k.json"
 done
-python3 -I "$gate/validate.py" "$work/plain.out.json" test-commit other-run test-workflow 2>/dev/null &&
-    fail "validate.py accepts another run" || echo "ok: validate.py refuses another run"
+for m in short v1 label-op_family label-proved_shape label-pair_id label-claim_kind; do
+    gate $m
+    [[ $rc -ne 0 && ! -e $work/$m.out.json ]] && echo "ok: manifest $m refused" || fail "manifest $m: exit $rc"
+done
+# An empty run field, or a pin without one line per claim kind and one family line, is refused
+# before anything is read.
+nogate() {
+    rm -f "$work/no.json"
+    rc=0
+    (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/plain.json" "$work/no.json" \
+        "$@" a b c) >"$work/no.log" 2>&1 || rc=$?
+    [[ $rc -eq 2 && ! -e $work/no.json ]]
+}
+nogate "$PIN" test-commit "" test-workflow && echo "ok: empty run_id" || fail "empty run_id: exit $rc"
+grep -v '^claim lawful' "$PIN" >"$work/p-nolawful.pin"
+sed 's/^claim lawful_float_models/claim all_float_models/' "$PIN" >"$work/p-twice.pin"
+sed 's/^claim lawful_float_models/claim some_float_models/' "$PIN" >"$work/p-unknown.pin"
+grep -v '^family' "$PIN" >"$work/p-nofamily.pin"
+{ cat "$PIN"; echo "family $F.BadFam.copy"; } >"$work/p-twofamilies.pin"
+grep -v '^check' "$PIN" >"$work/p-nocheck.pin"
+grep -v '^def Llvmlean.Equiv.check ' "$PIN" >"$work/p-nodef.pin"
+sed 's/^\(def Llvmlean.Equiv.check \).*/\1abc/' "$PIN" >"$work/p-badhash.pin"
+sed 's/^claim lawful_float_models Gen.Pairs.LawfulPairClaim$/& extra/' "$PIN" >"$work/p-long.pin"
+{ cat "$PIN"; echo "check Llvmlean.Equiv.check"; } >"$work/p-checktwice.pin"
+{ cat "$PIN"; echo "def Llvmlean.Lawful.LawfulModel -"; } >"$work/p-extradef.pin"
+{ cat "$PIN"; echo "chekc Llvmlean.Equiv.checkCopy"; } >"$work/p-typo.pin"
+for p in nolawful twice unknown nofamily twofamilies nocheck nodef badhash long checktwice extradef typo; do
+    nogate "$work/p-$p.pin" "${RUN[@]}" && echo "ok: pin $p refused" || { fail "pin $p: exit $rc"; cat "$work/no.log" >&2; }
+done
 
 # text-guard.py on a copy of the fixture sources (no build output). The clean tree holds only the
 # modules with no escape; each case adds one file or one manifest module.

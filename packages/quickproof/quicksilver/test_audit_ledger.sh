@@ -316,6 +316,8 @@ cat > "$work/ir_ledger_proved.json" <<EOF
   "ir_dialect": "air",
   "op_family": "rms_norm",
   "proved_shape": "H8192_ls1024_w1_res0",
+  "pair_id": "qs_rms__rms_looped",
+  "claim_kind": "all_float_models",
   "caveats": ["nan_propagation_not_covered", "gpu_lowering_precision_not_covered"],
   "whole_unit": true,
   "claim": {
@@ -330,7 +332,7 @@ EOF
 
 cat > "$work/proof_gate_ok.json" <<EOF
 {
-  "schema": "quickproof/proof-gate/v1",
+  "schema": "quickproof/proof-gate/v2",
   "commit_sha": "$COMMIT_SHA",
   "run_id": "$RUN_ID",
   "workflow_identity": "$WF_ID",
@@ -342,8 +344,10 @@ cat > "$work/proof_gate_ok.json" <<EOF
   "records": [
     {
       "name": "QuicksilverProofs.AuditProbe.ir_equiv_ok",
+      "pair_id": "qs_rms__rms_looped",
       "op_family": "rms_norm",
       "proved_shape": "H8192_ls1024_w1_res0",
+      "claim_kind": "all_float_models",
       "axioms": ["propext", "Quot.sound"],
       "verdict": "ok",
       "reason": "",
@@ -371,6 +375,7 @@ assert r["status"] == "proved", r
 assert r["ir_dialect"] == "air", r
 assert r["op_family"] == "rms_norm", r
 assert r["proved_shape"] == "H8192_ls1024_w1_res0", r
+assert r["pair_id"] == "qs_rms__rms_looped" and r["claim_kind"] == "all_float_models", r
 assert r["caveats"] == ["nan_propagation_not_covered", "gpu_lowering_precision_not_covered"], r
 assert len(r["caveat_tests_passed"]) == 4, r
 assert r["axioms"] == ["propext", "Quot.sound"], r
@@ -412,7 +417,7 @@ echo "OK ir_equiv_unset_proof_gate_stays_unverified"
 
 cat > "$work/proof_gate_empty.json" <<EOF
 {
-  "schema": "quickproof/proof-gate/v1",
+  "schema": "quickproof/proof-gate/v2",
   "commit_sha": "$COMMIT_SHA",
   "run_id": "$RUN_ID",
   "workflow_identity": "$WF_ID",
@@ -428,15 +433,17 @@ expect_fail ir_equiv_empty_proof_gate "INCOMPLETE: 1 obligation(s) unverified" \
 
 cat > "$work/proof_gate_mismatch_run.json" <<EOF
 {
-  "schema": "quickproof/proof-gate/v1",
+  "schema": "quickproof/proof-gate/v2",
   "commit_sha": "$COMMIT_SHA",
   "run_id": "$RUN_ID",
   "workflow_identity": "$WF_ID",
   "records": [
     {
       "name": "QuicksilverProofs.AuditProbe.ir_equiv_ok",
+      "pair_id": "qs_rms__rms_looped",
       "op_family": "rms_norm",
       "proved_shape": "H8192_ls1024_w1_res0",
+      "claim_kind": "all_float_models",
       "axioms": ["propext"],
       "verdict": "ok",
       "reason": "",
@@ -472,6 +479,41 @@ pg_case reject_pg_mismatched_record_commit 'doc["records"][0]["commit_sha"] = "1
   "commit_sha '1111111111111111111111111111111111111111' != top-level"
 pg_case reject_pg_mismatched_record_workflow 'doc["records"][0]["workflow_identity"] = "other-wf"' \
   "workflow_identity 'other-wf' != top-level"
+pg_case reject_pg_v1 'doc["schema"] = "quickproof/proof-gate/v1"' \
+  "unsupported QP_PROOF_GATE schema 'quickproof/proof-gate/v1'"
+pg_case reject_pg_record_without_pair_id 'del doc["records"][0]["pair_id"]' "pair_id"
+pg_case reject_pg_record_without_claim_kind 'del doc["records"][0]["claim_kind"]' "claim_kind"
+
+# 11a3. A lawful row: targets/caveats.json does not register float_laws_assumed until its GPU
+# probes land, so the audit fails and nothing is proved. A row without claim_kind fails the parse.
+python3 - "$work/ir_ledger_proved.json" "$work/ir_ledger_lawful.json" "$work/ir_ledger_no_kind.json" \
+  "$work/proof_gate_ok.json" "$work/proof_gate_lawful.json" "$work/ir_gen.json" "$work/ir_gen_lawful.json" <<'PY'
+import json, sys
+rows = json.load(open(sys.argv[1]))
+rows[0]["claim_kind"] = "lawful_float_models"
+rows[0]["caveats"].append("float_laws_assumed")
+json.dump(rows, open(sys.argv[2], "w"))
+rows = json.load(open(sys.argv[1]))
+del rows[0]["claim_kind"]
+json.dump(rows, open(sys.argv[3], "w"))
+doc = json.load(open(sys.argv[4]))
+doc["records"][0]["claim_kind"] = "lawful_float_models"
+json.dump(doc, open(sys.argv[5], "w"))
+gen = json.load(open(sys.argv[6]))
+gen[0]["caveats"].append("float_laws_assumed")
+json.dump(gen, open(sys.argv[7], "w"))
+PY
+expect_fail ir_equiv_lawful_unregistered_caveat "caveat 'float_laws_assumed' is not registered" \
+  env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_lawful.json" QP_GENERATED="$work/ir_gen_lawful.json" \
+  QP_PROOF_GATE="$work/proof_gate_lawful.json" \
+  QP_CAVEAT_TESTS="$work/ci_tests.json" QP_VERIFIED_DEVICE_FRAGMENTS="$work/device_fragments.json" \
+  QP_AUDIT_COMMIT_SHA="$COMMIT_SHA" QP_AUDIT_WORKFLOW_IDENTITY="$WF_ID" QP_AUDIT_RUN_ID="$RUN_ID" \
+  QP_AUDIT_OUT="$work/ir_lawful.audit.json" "$LAKE_BIN" env lean Audit.lean
+test ! -e "$work/ir_lawful.audit.json"
+echo "OK ir_equiv_lawful_unregistered_caveat_writes_no_json"
+expect_fail ir_equiv_row_without_claim_kind "claim_kind" \
+  env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_no_kind.json" QP_GENERATED="$work/ir_gen.json" \
+  QP_PROOF_GATE="$work/proof_gate_ok.json" "$LAKE_BIN" env lean Audit.lean
 
 # 11b. Headless CI (no device fragments) -> stays unverified, emits structured JSON with caveats, exits non-zero.
 expect_fail ir_equiv_headless_no_device "INCOMPLETE: 1 obligation(s) unverified" \
@@ -499,6 +541,8 @@ cat > "$work/ir_ledger_no_dialect.json" <<EOF
   "mlx_ir_hash": "$MLX_IR",
   "op_family": "rms_norm",
   "proved_shape": "H8192_ls1024_w1_res0",
+  "pair_id": "qs_rms__rms_looped",
+  "claim_kind": "all_float_models",
   "caveats": ["nan_propagation_not_covered", "gpu_lowering_precision_not_covered"],
   "whole_unit": true,
   "claim": {
@@ -674,6 +718,8 @@ cat > "$work/ir_ledger_refute.json" <<EOF
   "ir_dialect": "air",
   "op_family": "rms_norm",
   "proved_shape": "H256_diff",
+  "pair_id": "qs_rms__rms_looped",
+  "claim_kind": "all_float_models",
   "caveats": ["nan_propagation_not_covered", "gpu_lowering_precision_not_covered"],
   "whole_unit": true,
   "claim": {
@@ -718,6 +764,8 @@ cat > "$work/ir_ledger_unver.json" <<EOF
   "ir_dialect": "air",
   "op_family": "rms_norm",
   "proved_shape": "H256_diff",
+  "pair_id": "qs_rms__rms_looped",
+  "claim_kind": "all_float_models",
   "caveats": ["nan_propagation_not_covered", "gpu_lowering_precision_not_covered"],
   "whole_unit": true,
   "claim": {
@@ -759,6 +807,8 @@ cat > "$work/ir_ledger_bad_ir.json" <<EOF
   "ir_dialect": "air",
   "op_family": "rms_norm",
   "proved_shape": "H8192_ls1024_w1_res0",
+  "pair_id": "qs_rms__rms_looped",
+  "claim_kind": "all_float_models",
   "caveats": ["nan_propagation_not_covered", "gpu_lowering_precision_not_covered"],
   "whole_unit": true,
   "claim": {
@@ -786,6 +836,8 @@ cat > "$work/ir_ledger_bad_key.json" <<EOF
   "ir_dialect": "air",
   "op_family": "rms_norm",
   "proved_shape": "H8192_ls1024_w1_res0",
+  "pair_id": "qs_rms__rms_looped",
+  "claim_kind": "all_float_models",
   "caveats": ["nan_propagation_not_covered", "gpu_lowering_precision_not_covered"],
   "whole_unit": true,
   "key": {"qs_ir_sha256": "$BAD_IR", "mlx_ir_sha256": "$MLX_IR"},

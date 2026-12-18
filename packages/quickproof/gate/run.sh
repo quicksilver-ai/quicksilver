@@ -11,8 +11,9 @@
 #    generator that writes none has no theorems: the manifest is empty and OUT has no records.
 #    Theorem names, pairs and shapes come only from that manifest.
 # 6. Runs the text guard (text-guard.py) on the generator's Lean package and theorem modules.
-# 7. Runs ProofGate.lean on the manifest, then validates OUT (validate.py).
+# 7. Runs ProofGate.lean on the manifest, with llvmlean.pin's claim kinds and pair table.
 # Fails if any step fails or any theorem is refused. A failure before step 7 writes no OUT.
+# Audit.lean is the only reader of OUT.
 #
 # Needs GATE_COMMIT_SHA, GATE_RUN_ID and GATE_WORKFLOW_IDENTITY (the CI run), Zig 0.17.1 and
 # Lean 4.32.2 on PATH. GATE_LLVM_TARBALL may name a downloaded copy of the LLVM tarball (its sha256
@@ -53,11 +54,8 @@ repo=$(pin repo)
 commit=$(pin commit)
 llvm_sha=$(pin llvm_sha256)
 air_sha=$(pin air_manifest_sha256)
-claim=$(pin claim)
 [[ $commit =~ ^[0-9a-f]{40}$ && $llvm_sha =~ ^[0-9a-f]{64}$ && $air_sha =~ ^[0-9a-f]{64}$ ]] ||
     { echo "proof gate: llvmlean.pin holds a malformed commit or sha256" >&2; exit 1; }
-[[ $claim =~ ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$ ]] ||
-    { echo "proof gate: llvmlean.pin holds a malformed claim name" >&2; exit 1; }
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -89,13 +87,12 @@ manifest=$src/lean/theorems.json
 if [[ ! -f $manifest ]]; then
     echo "proof gate: the generator at $commit writes no theorems.json, so there are 0 theorems"
     manifest=$scratch/empty-theorems.json
-    printf '{"schema": "quickproof/proof-gate-manifest/v1", "theorems": []}\n' >"$manifest"
+    printf '{"schema": "quickproof/proof-gate-manifest/v2", "theorems": []}\n' >"$manifest"
 fi
 python3 -I "$gate/text-guard.py" "$src/lean" "$manifest"
 rc=0
-(cd "$src/lean" && lake env lean --run "$gate/ProofGate.lean" "$manifest" "$out" "$claim" \
+(cd "$src/lean" && lake env lean --run "$gate/ProofGate.lean" "$manifest" "$out" "$gate/llvmlean.pin" \
     "$GATE_COMMIT_SHA" "$GATE_RUN_ID" "$GATE_WORKFLOW_IDENTITY" "$commit" "$llvm_sha" "$air_sha") || rc=$?
 [[ -f $out ]] || { echo "proof gate: ProofGate.lean wrote no $out (exit $rc)" >&2; exit 1; }
-python3 -I "$gate/validate.py" "$out" "$GATE_COMMIT_SHA" "$GATE_RUN_ID" "$GATE_WORKFLOW_IDENTITY"
 [[ $rc -eq 0 ]] || { echo "proof gate: FAIL (a theorem is refused, see $out)" >&2; exit 1; }
 echo "proof gate: PASS"

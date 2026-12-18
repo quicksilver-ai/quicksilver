@@ -123,24 +123,26 @@ private def parseLedgerJson (raw : String) :
     let claim ← parseClaimJson claimJson
     let qsIrHash ← getOptStrField item "qs_ir_hash"
     let mlxIrHash ← getOptStrField item "mlx_ir_hash"
-    let (irDialect, opFamily, provedShape, caveats) ←
+    let (irDialect, opFamily, provedShape, pairId, claimKind, caveats) ←
       if claim.isIrEquiv then
         let d ← getStrField item "ir_dialect"
         let fam ← getStrField item "op_family"
         let sh ← getStrField item "proved_shape"
+        let pair ← getStrField item "pair_id"
+        let kind ← getStrField item "claim_kind"
         let cavs ← getStrArrayField item "caveats"
-        pure (d, some fam, some sh, cavs)
+        pure (d, some fam, some sh, some pair, some kind, cavs)
       else
-        -- Only ir_equiv rows have a dialect (the report gives other rows none).
+        -- Only ir_equiv rows have a dialect, a pair and a claim kind.
         let fam ← getOptStrField item "op_family"
         let sh ← getOptStrField item "proved_shape"
         let cavs := (← getOptStrArrayField item "caveats").getD #[]
-        pure ("", fam, sh, cavs)
+        pure ("", fam, sh, none, none, cavs)
     let caveatNotes := (← getOptStrArrayField item "caveat_notes").getD #[]
     let keyJson := getOptField item "key"
     out := out.push (
       { id, unit, unitHash, claim, wholeUnit, qsIrHash, mlxIrHash,
-        irDialect, opFamily, provedShape, caveats, caveatNotes },
+        irDialect, opFamily, provedShape, pairId, claimKind, caveats, caveatNotes },
       keyJson)
   return out
 
@@ -286,14 +288,14 @@ private def parseVerifiedDeviceFragmentsJson (raw : String) :
     out := out.push { testId, status, provenance }
   return out
 
-/-- Parse `proof-gate.json` (`QP_PROOF_GATE`, schema `quickproof/proof-gate/v1`).
+/-- Parse `proof-gate.json` (`QP_PROOF_GATE`, schema `quickproof/proof-gate/v2`; v1 is refused).
     Verifies top-level run fields match every record; empty `records: []` is valid and leaves
     every `ir_equiv` obligation `unverified`. -/
 private def parseProofGateJson (raw : String) : Except String (Array ProofGateRecord) := do
   let json ← Json.parse raw
   let schema ← getStrField json "schema"
-  unless schema == "quickproof/proof-gate/v1" do
-    throw s!"unsupported QP_PROOF_GATE schema '{schema}' (expected 'quickproof/proof-gate/v1')"
+  unless schema == "quickproof/proof-gate/v2" do
+    throw s!"unsupported QP_PROOF_GATE schema '{schema}' (expected 'quickproof/proof-gate/v2')"
   let topCommit ← getStrField json "commit_sha"
   let topRun ← getStrField json "run_id"
   let topWf ← getStrField json "workflow_identity"
@@ -307,8 +309,10 @@ private def parseProofGateJson (raw : String) : Except String (Array ProofGateRe
   let mut out : Array ProofGateRecord := #[]
   for item in arr do
     let name ← parseDottedName (← getStrField item "name")
+    let pairId ← getStrField item "pair_id"
     let opFamily ← getStrField item "op_family"
     let provedShape ← getStrField item "proved_shape"
+    let claimKind ← getStrField item "claim_kind"
     let axStrs ← getStrArrayField item "axioms"
     let mut axioms : Array Name := #[]
     for a in axStrs do
@@ -328,7 +332,7 @@ private def parseProofGateJson (raw : String) : Except String (Array ProofGateRe
       throw s!"proof-gate record '{name}' run_id '{runId}' != top-level '{topRun}'"
     unless workflowIdentity == topWf do
       throw s!"proof-gate record '{name}' workflow_identity '{workflowIdentity}' != top-level '{topWf}'"
-    out := out.push { name, opFamily, provedShape, axioms, verdict, commitSha, runId, workflowIdentity }
+    out := out.push { name, pairId, opFamily, provedShape, claimKind, axioms, verdict, commitSha, runId, workflowIdentity }
   return out
 
 private def optStrJson : Option String → Json
@@ -373,6 +377,8 @@ private def auditResultToJson (r : ObligationAuditResult) (keyJson : Option Json
     ("ir_dialect", optStrJson r.irDialect),
     ("op_family", optStrJson r.opFamily),
     ("proved_shape", optStrJson r.provedShape),
+    ("pair_id", optStrJson r.pairId),
+    ("claim_kind", optStrJson r.claimKind),
     ("caveats", Json.arr (r.caveats.map Json.str)),
     ("caveat_notes", Json.arr (r.caveatNotes.map Json.str)),
     ("caveat_tests_passed", Json.arr (r.caveatTestsPassed.map Json.str)),

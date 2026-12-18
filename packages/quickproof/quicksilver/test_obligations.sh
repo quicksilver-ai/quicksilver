@@ -545,8 +545,10 @@ def rmsCaveatTestsPassed : Array CaveatTestResult := #[
 
 def rmsProofGateOk : Array ProofGateRecord := #[
   { name := `IrEquivTest.equiv_rms_looped
+    pairId := "qs_rms__rms_looped"
     opFamily := "rms_norm"
     provedShape := "H8192_ls1024_w1_res0"
+    claimKind := allFloatModels
     axioms := #[`propext, `Quot.sound]
     verdict := .ok
     commitSha := testCommitSha
@@ -560,9 +562,18 @@ def mkRmsOb : LedgerObligation := {
   unitHash := testUnitHash, wholeUnit := true
   qsIrHash := some testQsHash, mlxIrHash := some testMlxHash
   opFamily := some "rms_norm", provedShape := some "H8192_ls1024_w1_res0"
+  pairId := some "qs_rms__rms_looped", claimKind := some allFloatModels
   caveats := rmsCaveats
   claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none
 }
+
+/-- A lawful_float_models row: the same pair, with the float-laws caveat. The test registry gives
+    that caveat one covering probe; the real registry gives none until the probe PR. -/
+def lawRegistry : Array CaveatRegistryEntry := rmsCaveatRegistry.push
+  { id := floatLawsCaveat, irDialect := "air", requiresOpFamily := false, globalTests := #["caveat:float_laws_probe"] }
+def lawCaveats : Array String := rmsCaveats.push floatLawsCaveat
+def lawfulOb : LedgerObligation := { mkRmsOb with claimKind := some lawfulFloatModels, caveats := lawCaveats }
+def lawProofGateOk : Array ProofGateRecord := rmsProofGateOk.map fun r => { r with claimKind := lawfulFloatModels }
 
 def mkBaseGen (env : Lean.Environment) (unitHash qsHash mlxHash fileHash outHash : String)
     (fd : FirstDiff) : Lean.Elab.Command.CommandElabM (Array GeneratedUnit) := do
@@ -600,6 +611,11 @@ def mkBaseGen (env : Lean.Environment) (unitHash qsHash mlxHash fileHash outHash
 
 def mkDefaultGen (env : Lean.Environment) : Lean.Elab.Command.CommandElabM (Array GeneratedUnit) :=
   mkBaseGen env testUnitHash testQsHash testMlxHash testQsHash testQsHash testEmptyFd
+
+/-- The default generator output with the lawful row's caveats on its unit. -/
+def mkLawfulGen (env : Lean.Environment) : Lean.Elab.Command.CommandElabM (Array GeneratedUnit) := do
+  return (← mkDefaultGen env).map fun g =>
+    if g.unit == lawfulOb.unit then { g with caveats := some lawCaveats } else g
 
 end IrEquivTest
 EOF
@@ -658,22 +674,27 @@ run_cmd do
     { id := "rms_norm_bf16/single/H256_diff", unit := "rms_norm_bf16/single/H256_diff"
       unitHash := testUnitHash, wholeUnit := true, qsIrHash := some testQsHash, mlxIrHash := some testMlxHash
       opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats
+      pairId := some "qs_rms__rms_looped", claimKind := some allFloatModels
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop (some refOk) },
     { id := "rms_norm_bf16/missing_witness", unit := "rms_norm_bf16/unverified_pair"
       unitHash := testUnitHash, wholeUnit := true, qsIrHash := some testQsHash, mlxIrHash := some testMlxHash
       opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats
+      pairId := some "qs_rms__rms_looped", claimKind := some allFloatModels
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop (some refOk) },
     { id := "rms_norm_bf16/forged_refute", unit := "rms_norm_bf16/single/H256_diff"
       unitHash := testUnitHash, wholeUnit := true, qsIrHash := some testQsHash, mlxIrHash := some testMlxHash
       opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats
+      pairId := some "qs_rms__rms_looped", claimKind := some allFloatModels
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop (some refOk) },
     { id := "rms_norm_bf16/bad_rho_refute", unit := "rms_norm_bf16/single/H256_diff"
       unitHash := testUnitHash, wholeUnit := true, qsIrHash := some testQsHash, mlxIrHash := some testMlxHash
       opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats
+      pairId := some "qs_rms__rms_looped", claimKind := some allFloatModels
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop (some refBadRho) },
     { id := "rms_norm_bf16/absent_unit", unit := "rms_norm_bf16/not_generated"
       unitHash := testUnitHash, wholeUnit := true, qsIrHash := some testQsHash, mlxIrHash := some testMlxHash
       opFamily := some "gemv", provedShape := some "H4096", caveats := rmsCaveats
+      pairId := some "qs_rms__rms_looped", claimKind := some allFloatModels
       claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxLoop `IrEquivTest.relRms `IrEquivTest.caseLoop none }
   ]
 
@@ -938,6 +959,7 @@ run_cmd do
     id := "rms_norm_bf16/nan_note_diff", unit := "rms_norm_bf16/unverified_pair"
     unitHash := testUnitHash, wholeUnit := true, qsIrHash := some testQsHash, mlxIrHash := some testMlxHash
     opFamily := some "rms_norm", provedShape := some "H256_diff", caveats := rmsCaveats, caveatNotes := #[ledgerNote]
+    pairId := some "qs_rms__rms_looped", claimKind := some allFloatModels
     claim := .irEquiv `IrEquivTest.qsLoop `IrEquivTest.mlxDiff `IrEquivTest.relRms `IrEquivTest.caseLoop none
   }
   let repNan ← Elab.Command.liftTermElabM
@@ -1005,6 +1027,47 @@ run_cmd do
   expectUnverified "8j_pg_ok_other_run" "proof-gate run_id"
     (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed
       (some testCaveatCtx) (pgNative.map fun r => { r with runId := "old-run-9" })))
+
+  -- 9. Proof-gate v2 labels: the record's pair_id and claim_kind must equal the row's. A refused
+  --    record carries no labels and is still valid. A lawful row is proved only when the
+  --    float-laws caveat's covering probe passed in this run.
+  expectUnverified "9a_pg_wrong_pair_id" "proof-gate pair_id"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed
+      (some testCaveatCtx) (rmsProofGateOk.map fun r => { r with pairId := "qs_other__rms_looped" })))
+  expectUnverified "9b_pg_lawful_for_all_row" "proof-gate claim_kind"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed
+      (some testCaveatCtx) lawProofGateOk))
+  let pgRefusedBare := rmsProofGateOk.map fun r =>
+    { r with verdict := .refused "statement is not in claim form", pairId := "", opFamily := "", provedShape := "", claimKind := "" }
+  expectUnverified "9c_pg_refused_without_labels" "proof-gate refused"
+    (← Elab.Command.liftTermElabM (auditLedger #[obProved] gen rmsCaveatRegistry rmsCaveatTestsPassed
+      (some testCaveatCtx) pgRefusedBare))
+  let genLaw ← mkLawfulGen (← getEnv)
+  let probe (status : CaveatTestStatus) : CaveatTestResult :=
+    { testId := "caveat:float_laws_probe", status, provenance := some ciProv }
+  let expectLawUnverified (label substr : String) (rep : AuditReport) : Elab.Command.CommandElabM Unit := do
+    let some r := rep.obligations[0]? | throwError "{label}: missing result"
+    let .unverified reason := r.status | throwError "{label}: expected unverified, got {repr r.status}"
+    unless hasSubstr reason substr && r.caveats == lawCaveats && r.claimKind == some lawfulFloatModels do
+      throwError "{label}: expected unverified lawful row containing '{substr}', got {reason}"
+  expectLawUnverified "9d_lawful_probe_missing" "covering test 'caveat:float_laws_probe' missing"
+    (← Elab.Command.liftTermElabM (auditLedger #[lawfulOb] genLaw lawRegistry rmsCaveatTestsPassed
+      (some testCaveatCtx) lawProofGateOk))
+  expectLawUnverified "9e_lawful_probe_failed" "covering test 'caveat:float_laws_probe' failed"
+    (← Elab.Command.liftTermElabM (auditLedger #[lawfulOb] genLaw lawRegistry
+      (rmsCaveatTestsPassed.push (probe (.failed "L2 at -0"))) (some testCaveatCtx) lawProofGateOk))
+  expectLawUnverified "9f_all_record_for_lawful_row" "proof-gate claim_kind"
+    (← Elab.Command.liftTermElabM (auditLedger #[lawfulOb] genLaw lawRegistry
+      (rmsCaveatTestsPassed.push (probe .passed)) (some testCaveatCtx) rmsProofGateOk))
+  let repLaw ← Elab.Command.liftTermElabM (auditLedger #[lawfulOb] genLaw lawRegistry
+    (rmsCaveatTestsPassed.push (probe .passed)) (some testCaveatCtx) lawProofGateOk)
+  match repLaw.obligations[0]? with
+  | some r =>
+    unless r.status == .proved && r.claimKind == some lawfulFloatModels && r.pairId == some "qs_rms__rms_looped" &&
+        r.caveatTestsPassed.contains "caveat:float_laws_probe" do
+      throwError "9g_lawful_proved: expected proved, lawful, with the probe passed, got {repr r}"
+  | none => throwError "9g_lawful_proved: missing result"
+  IO.println "PASS: 9g_lawful_proved"
 EOF
 
 run_ir_fail reject_ir_spoofed_op_family "op_family mismatch" <<'EOF'
@@ -1115,6 +1178,62 @@ run_cmd do
   let _ ← Elab.Command.liftTermElabM (auditLedger #[{ mkRmsOb with caveats := rmsCaveats.push "mystery_caveat" }] gen rmsCaveatRegistry rmsCaveatTestsPassed)
 EOF
 
+# The float-laws caveat is not in the real registry until its probes land: a lawful row then names
+# an unregistered caveat and the audit fails, so nothing is proved.
+run_ir_fail reject_ir_lawful_unregistered_caveat "caveat 'float_laws_assumed' is not registered" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let gen ← mkLawfulGen (← getEnv)
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[lawfulOb] gen rmsCaveatRegistry rmsCaveatTestsPassed (some testCaveatCtx) lawProofGateOk)
+EOF
+
+run_ir_fail reject_ir_lawful_without_caveat "is required exactly when claim_kind is 'lawful_float_models'" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let gen ← mkDefaultGen (← getEnv)
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[{ mkRmsOb with claimKind := some lawfulFloatModels }] gen lawRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_ir_all_models_with_float_laws "is required exactly when claim_kind is 'lawful_float_models'" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let gen ← mkLawfulGen (← getEnv)
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[{ mkRmsOb with caveats := lawCaveats }] gen lawRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_ir_missing_pair_id "requires non-empty pair_id" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let gen ← mkDefaultGen (← getEnv)
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[{ mkRmsOb with pairId := none }] gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_ir_missing_claim_kind "requires claim_kind" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let gen ← mkDefaultGen (← getEnv)
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[{ mkRmsOb with claimKind := none }] gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
+run_ir_fail reject_ir_unknown_claim_kind "unknown claim_kind 'some_float_models'" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let gen ← mkDefaultGen (← getEnv)
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[{ mkRmsOb with claimKind := some "some_float_models" }] gen rmsCaveatRegistry rmsCaveatTestsPassed)
+EOF
+
 run_ir_fail reject_invalid_caveat_context "invalid caveat audit context commit_sha" <<'EOF'
 import Lean
 import IrEquivFixture
@@ -1220,6 +1339,24 @@ import IrEquivFixture
 open Lean QuicksilverProofs.Obligation IrEquivTest
 run_cmd do
   let badPg := rmsProofGateOk.map fun r => { r with opFamily := "" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_empty_pair_id "has empty pair_id" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with pairId := "" }
+  let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
+EOF
+
+run_ir_fail reject_pg_unknown_claim_kind "has unknown claim_kind ''" <<'EOF'
+import Lean
+import IrEquivFixture
+open Lean QuicksilverProofs.Obligation IrEquivTest
+run_cmd do
+  let badPg := rmsProofGateOk.map fun r => { r with claimKind := "" }
   let _ ← Elab.Command.liftTermElabM (auditLedger #[] #[] rmsCaveatRegistry #[] none badPg)
 EOF
 

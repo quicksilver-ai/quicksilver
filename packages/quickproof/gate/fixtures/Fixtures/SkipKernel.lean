@@ -8,6 +8,7 @@ open Lean Elab Command
 set_option debug.skipKernelTC true in
 run_cmd liftCoreM <| addDecl (.thmDecl {
   name := `Fixtures.SkipKernel.leak, levelParams := []
-  type := mkApp2 (mkConst `Fixtures.Claim.PairClaim) (mkConst `Fixtures.Claim.Fam.rms_norm)
-    (mkApp2 (mkConst `Fixtures.Claim.Shape.mk) (mkNatLit 3) (mkNatLit 1))
-  value := mkConst ``True.intro })
+  type := mkApp2 (mkConst `Gen.Pairs.PairClaim) (mkConst `Gen.Pairs.Pair.qs_rms__rms_looped)
+    (mkApp2 (mkConst `Gen.Pairs.Shape.mk) (mkNatLit 3) (mkNatLit 1))
+  value := mkAppN (mkConst `Llvmlean.Equiv.check_sound)
+    #[mkNatLit 0, mkNatLit 0, mkNatLit 3, mkNatLit 1, mkConst ``True.intro] })

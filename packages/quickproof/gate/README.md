@@ -39,13 +39,13 @@ changes it must change nothing outside the gate surface.
    build.
 4. It runs `check-generated.sh` (see "Checked-in copies").
 5. It reads the generator's theorem manifest, `lean/theorems.json` in the generator's tree. When
-   the generator writes no manifest, the gate uses an empty one. Theorem names, op families and
-   proved shapes come only from this manifest. Each entry gives `name`, `op_family`,
-   `proved_shape` and `module`, under the schema `quickproof/proof-gate-manifest/v1`.
+   the generator writes no manifest, the gate uses an empty one. Each entry gives only `name` and
+   `module`, under the schema `quickproof/proof-gate-manifest/v2`; an entry with any other field
+   is refused. The labels come only from the theorems (see "The label check").
 6. It runs the text guard, `text-guard.py` (see "The text guard").
-7. It runs `ProofGate.lean` in the scratch build (see the next section).
-8. It validates `OUT` with `validate.py`. The job fails if any step fails or any theorem is
-   refused. A failure before step 7 writes no `OUT`, so every row stays `unverified`.
+7. It runs `ProofGate.lean` in the scratch build, with `llvmlean.pin` (see the next section).
+   The job fails if any step fails or any theorem is refused. A failure before step 7 writes no
+   `OUT`, so every row stays `unverified`. `Audit.lean` is the only reader of `OUT`.
 
 The job runs on the `macos_arm64` lane of `lean-proofs`. The LLVM it uses is the pinned macOS
 arm64 build of 16.0.4.
@@ -63,8 +63,7 @@ a theorem when one of these is true:
 - The name is not a theorem.
 - The theorem is declared in another module than the one the manifest lists.
 - The theorem depends on an axiom that is not allowed (see below).
-- The statement is not in claim form, or its labels differ from the manifest's (see "The label
-  check").
+- The statement is not in claim form (see "The label check").
 
 The axiom list comes from a walk over the type and body of every constant the theorem uses. Lean's
 own `collectAxioms` takes the axioms of an imported constant from a table in its .olean file, so
@@ -74,14 +73,18 @@ The allowed axioms are `propext`, `Classical.choice`, `Quot.sound` and `Lean.ofR
 the theorem's own `native_decide` axiom. David ruled that Lean's compiled evaluator certifies
 `proved`, so a theorem may be proved with `native_decide`. In Lean 4.32, `native_decide` runs the
 compiled `decide` of the goal and adds one axiom that states the result
-(`Lean/Meta/Native.lean:75-82`). The gate allows that axiom only when both of these are true:
+(`Lean/Meta/Native.lean:75-82`). A generated theorem is
+`check_sound _ _ _ _ (by native_decide)`, so the goal is the check, not the statement. The gate
+allows the axiom only when both of these are true:
 
 - Its name is `<theorem>._native.native_decide.ax_<n>`, under the theorem's own name. A theorem
   cannot use another theorem's evaluation, and `bv_decide`'s axioms are not allowed.
-- Its type is exactly `@Eq Bool (@Decidable.decide P _) true`, where `P` is the theorem's own
-  statement.
+- Its type is exactly `@Eq Bool (@Decidable.decide P _) true`, where `P` is
+  `@Eq Bool (c args) true` for a check function `c` the pin names (`check` lines), on any
+  arguments.
 
-The name and type only bind the axiom to its theorem. They do not decide whether it is true. The
+The kernel checked that the theorem derives its statement from the axiom, whatever lemma sits at
+the head of the proof. The name and type do not decide whether the axiom is true. The
 gate decides that itself, in the package check below: it compiles `decide P` and runs it, the same
 way `native_decide` does (`Lean/Meta/Native.lean:44-71`). A theorem's own axiom is allowed only
 when that evaluation gave `true`. So an axiom with the right name and type for a false `P` fails
@@ -133,20 +136,50 @@ from the pinned generator, and the text guard refuses the option.
 
 ## The label check
 
-The gate reads a theorem's op family and proved shape from its statement, never from the manifest.
-The pin file names the claim, for example `claim Llvmlean.PairClaim`. The claim is a definition in
-the pinned library whose parameters are an inductive type of op families and a structure of
-`Nat` fields (the shape). Every generated theorem must state exactly `<claim> <family> <shape>`.
-The gate reads that type without reducing it:
+The gate reads a theorem's labels from its statement, never from the manifest. `ProofGate.lean` is
+the only reader of these `llvmlean.pin` lines:
 
-- `<family>` must be a field-less constructor of the family type. The op family is the
-  constructor's last name component, for example `rms_norm` for `OpFamily.rms_norm`.
+| Line | Meaning |
+|---|---|
+| `claim all_float_models Gen.Pairs.PairClaim` | a theorem stating this claim has claim kind `all_float_models`: equal in every float model |
+| `claim lawful_float_models Gen.Pairs.LawfulPairClaim` | claim kind `lawful_float_models`: equal in every float model that satisfies the float laws |
+| `check Llvmlean.Equiv.check`, `check Llvmlean.Lawful.check_law` | the functions a `native_decide` result may evaluate |
+| `family Gen.Pairs.Pair.family` | the pair table: each pair constructor and its op family |
+| `def NAME SHA256` | the sha256 of a claim's or a check's closure |
+
+The pin is a closed format: every line is blank, a `#` comment, or starts with one of these
+keywords or run.sh's (`repo`, `commit`, `llvm_sha256`, `air_manifest_sha256`). Each kind has
+exactly one claim line, and each claim and each check has exactly one `def` line, with no `def`
+line for anything else. Every generated
+theorem must state exactly `<claim> <pair> <shape>` for one kind's claim. The gate reads that type
+without reducing it:
+
+- The claim gives `claim_kind`. Any other head is refused, `Llvmlean.Equiv.PairEquivClaim` stated
+  directly included. The claim must take the pair type and a structure, and must not be declared
+  in a theorem module.
+- `<pair>` must be a field-less constructor of the pair type. `pair_id` is its last name
+  component, which must be `[A-Za-z0-9_]` starting with a letter, for example
+  `qs_rms_norm_mlx_bf16__rms_loopedbfloat16`. `op_family` is the pair table's entry for it.
 - `<shape>` must be the shape structure's constructor applied to a `Nat` literal for every field.
   The proved shape is `<field>=<value>` joined by `,` in field order, for example `H=256,M=1`.
-- The claim must not be declared in a theorem module.
 
-A statement in any other form is refused. A manifest whose `op_family` or `proved_shape` differs
-from the decoded labels is refused. `proof-gate.json` writes the decoded labels.
+A statement in any other form is refused. `proof-gate.json` writes the decoded labels.
+
+The pair table is a definition outside the theorem modules, of type `List (P × String)` with `P`
+an enumeration, whose value is a list literal of `(constructor, "op family")`. It must list every
+constructor of `P` exactly once, and every op family must be a label. Anything else fails the run.
+
+The `def` lines pin what the claims and the checks mean. A def line's sha256 is of the claim's or
+check's closure: the constant and every constant it reaches through types, values and
+constructors whose module is a package module (the toolchain pin covers Lean's own), sorted by
+name, each written as text: its type, and its value for a definition (not a theorem's proof),
+without binder names. So the lawful claim's line covers `LawfulPairEquivClaim`, the law set
+`Llvmlean.Lawful.LawfulModel` and every named law, and a check's line covers the semantics it
+runs. A run that imports a theorem fails when a pinned name is missing, its sha256 differs, or the
+pin gives `-`. So a change to a claim, a check, a law or any helper they reach changes the pin. At
+today's commit none of these names exist, so the pin gives `-`, and the pin bump that brings the
+first theorems sets the values: `lake env lean --run ProofGate.lean --hashes llvmlean.pin
+<module>...` prints the `def` lines, from the same function the check uses.
 
 ## The text guard
 
@@ -186,28 +219,32 @@ reviewed as a gate-surface change.
 
 ## proof-gate.json
 
-The file has the schema `quickproof/proof-gate/v1`. These field names were agreed with the ledger
-readers (`Obligation.lean` and the ledger writer):
+The file has the schema `quickproof/proof-gate/v2`. `Audit.lean` is its only reader, and refuses
+v1:
 
 ```json
 {
-  "schema": "quickproof/proof-gate/v1",
+  "schema": "quickproof/proof-gate/v2",
   "commit_sha": "<github.sha>",
   "run_id": "<github.run_id>",
   "workflow_identity": "<github.workflow_ref>",
   "generator": {"llvmlean_commit": "...", "llvm_sha256": "...", "air_manifest_sha256": "..."},
   "records": [
-    {"name": "...", "op_family": "...", "proved_shape": "...", "axioms": ["propext"],
-     "verdict": "ok", "reason": "",
+    {"name": "...", "pair_id": "...", "op_family": "...", "proved_shape": "...",
+     "claim_kind": "all_float_models", "axioms": ["propext"], "verdict": "ok", "reason": "",
      "commit_sha": "...", "run_id": "...", "workflow_identity": "..."}
   ]
 }
 ```
 
-`verdict` is `ok` or `refused`. A refused record gives its `reason`. The writer and every reader
-apply two rules and fail closed on a break. Each record `name` is unique. Each record's
-`commit_sha`, `run_id` and `workflow_identity` equal the top-level fields. A reader takes `proved`
-only from an `ok` record whose name, op family, proved shape and three run fields match its row.
+`verdict` is `ok` or `refused`. A refused record gives its `reason` and empty labels. The reader
+fails closed when a record `name` is not unique, when a record's `commit_sha`, `run_id` or
+`workflow_identity` differs from the top-level fields, or when an `ok` record has an empty label
+or an unknown `claim_kind`. A row is `proved` only from an `ok` record whose name, pair_id, op
+family, proved shape, claim kind and three run fields match it. A `lawful_float_models` row must
+carry the caveat `float_laws_assumed`, and only such a row may; its covering tests (the GPU
+probes of the float laws) must pass like every caveat's. Until those probes are registered in
+`targets/caveats.json`, a lawful row names an unregistered caveat and the audit fails.
 
 ## Checked-in copies
 
@@ -226,19 +263,27 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 |---|---|
 | `sorry`, `sorryAx`, an axiom added through the API, `debug.byAsSorry`; the same reached only through a lemma of an imported module, one or two steps away | the run fails, naming the axiom |
 | a theorem added with `debug.skipKernelTC` | ok: this documents the limit, and the text guard refuses it |
-| `decide +kernel`, `decide +kernel` under `set_option maxRecDepth` and `maxHeartbeats`, `rfl`, a theorem that uses only the core axioms, `native_decide` on a claim | ok |
-| a theorem that reuses another theorem's `native_decide` result; an axiom with the right name and form but another theorem's (true) statement | refused |
+| `check_sound` with `decide +kernel` (also under `set_option maxRecDepth` and `maxHeartbeats`), `rfl` or core axioms only; the generated `native_decide` form of both kinds, also built by `exact`, wrapped in `id`, on literal arguments, and a lawful claim through `all_models_implies_lawful` | ok, with the labels of the statement |
+| a theorem that reuses another theorem's `native_decide` result; `native_decide` on the claim itself; on a check the pin does not name | refused |
+| a pair whose constructor name has a character outside `[A-Za-z0-9_]` | refused |
+| a pin without the sha256s, or with another sha256; a library copy with a law dropped, a named law's body edited, a helper of `check_law` edited, or `check` edited | the run fails, with exactly the def lines whose closure reaches the edit |
+| a library copy with an edit to a package constant no claim or check reaches | ok: no def line changes |
+| a pair table that misses or repeats a constructor, is computed, has an empty op family, is not over an enumeration, or does not exist | the run fails |
 | a hand axiom with `bv_decide`'s name, or with the right name and another type | the run fails |
 | a `native_decide` result with the right name and type for a false claim, declared with the `axiom` keyword or from meta code without it | the run fails: the gate's own evaluation gives false |
 | the same, declared from meta code for a true claim | ok: the evaluation decides, not the spelling |
 | a sorry-proved `@[csimp]` lemma, also in a module named `lakefile` that the theorem's module imports; a sound scoped `@[csimp]` lemma; a local `@[csimp]` lemma proved by an axiom declared from meta code; a declaration with `@[implemented_by]`; a module with `initialize`, also an imported one whose `.olean` is a symlink (it must not run) | the run fails |
-| a manifest label that differs from the statement (H=8192 against H=256, another family); a statement not in claim form; a claim declared in a theorem module | refused |
-| `native_decide` on a false claim | fails to build |
+| a statement not in claim form; a claim declared in a theorem module | refused |
+| a pair table declared in a theorem module | the run fails |
+| `native_decide` on a false check; a lawful proof of the all-models claim | fails to build |
 | a name that is missing, a definition, a theorem listed under the wrong module, a module that does not exist | refused |
 | an empty manifest | ok, with an empty `records` list |
 
 The test also checks these failures: a manifest that lists a name twice, a manifest with a
-missing field, an empty run field, and `validate.py` on a record from another run. It also checks
+missing field, a v1 manifest, a manifest entry with a label field, an empty run field, and a pin
+that misses or repeats a claim kind, a check, the family line or a `def` line, has a `def` line
+for another name, or has an unknown keyword (a typo such as `chekc`). It checks that
+the checked-in pin reads, and that `--hashes` prints every pinned sha256. It also checks
 `check-generated.sh` on an edited copy, a stale copy and a linked copy. The text guard must pass
 a clean copy of the fixtures that uses `maxRecDepth` and `maxHeartbeats`. It must refuse copies
 that add `debug.skipKernelTC`, `debug.byAsSorry`, `pp.all`, `native_decide` with
