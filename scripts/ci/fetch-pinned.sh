@@ -143,8 +143,15 @@ if [ "$print_sha_only" -eq 1 ]; then
   exit 0
 fi
 
+url_path="${url%%\?*}"
+url_path="${url_path%%#*}"
+archive_name="$(basename -- "$url_path")"
+if [ -z "$archive_name" ] || [ "$archive_name" = "." ] || [ "$archive_name" = ".." ] || [[ "$archive_name" == */* ]]; then
+  archive_name="archive.bin"
+fi
+
 if [ -z "$out" ]; then
-  out="$(basename -- "${url%%\?*}")"
+  out="$archive_name"
 fi
 
 reject_invalid_out() {
@@ -171,6 +178,7 @@ if [ ! -d "$out_dir" ]; then
 fi
 
 tmp="$(mktemp "${out_dir}/.${out_base}.XXXXXX")"
+cache_tmp=""
 curl_pid=""
 cleanup() {
   if [ -n "${curl_pid:-}" ]; then
@@ -181,6 +189,10 @@ cleanup() {
   if [ -n "${tmp:-}" ]; then
     rm -f -- "$tmp"
     tmp=""
+  fi
+  if [ -n "${cache_tmp:-}" ]; then
+    rm -f -- "$cache_tmp"
+    cache_tmp=""
   fi
 }
 trap cleanup EXIT
@@ -199,18 +211,51 @@ compute_sha256() {
   fi
 }
 
+cache_dir=""
+cache_file=""
+if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
+  cache_dir="${RUNNER_TOOL_CACHE%/}/qs-pinned/${sha256}"
+  mkdir -p "$cache_dir"
+  cache_file="${cache_dir}/${archive_name}"
+  if [ -L "$cache_file" ] || [ -d "$cache_file" ]; then
+    rm -rf -- "$cache_file"
+  elif [ -e "$cache_file" ] && [ ! -f "$cache_file" ]; then
+    rm -f -- "$cache_file"
+  elif [ -f "$cache_file" ]; then
+    cached_sha="$(compute_sha256 "$cache_file")"
+    if [ "$cached_sha" = "$sha256" ]; then
+      cp -f -- "$cache_file" "$tmp"
+      if reject_invalid_out "$out"; then
+        echo "fetch-pinned: output path changed to symlink, directory, or non-regular file: '$out'" >&2
+        exit 1
+      fi
+      mv -f -- "$tmp" "$out"
+      tmp=""
+      exit 0
+    fi
+    echo "fetch-pinned: corrupt cache entry for $pin_name ($cache_file: expected $sha256, got $cached_sha); deleting and re-downloading" >&2
+    rm -f -- "$cache_file"
+  fi
+fi
+
+dl_target="$tmp"
+if [ -n "$cache_file" ]; then
+  cache_tmp="$(mktemp "${cache_dir}/.${archive_name}.XXXXXX")"
+  dl_target="$cache_tmp"
+fi
+
 max_attempts=3
 actual=""
 verified=0
 for attempt in $(seq 1 "$max_attempts"); do
-  : > "$tmp"
+  : > "$dl_target"
   curl -fsSL --proto '=https' --tlsv1.2 \
       --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 \
-      -o "$tmp" -- "$url" &
+      -o "$dl_target" -- "$url" &
   curl_pid=$!
   if wait "$curl_pid"; then
     curl_pid=""
-    actual="$(compute_sha256 "$tmp")"
+    actual="$(compute_sha256 "$dl_target")"
     if [ "$actual" = "$sha256" ]; then
       verified=1
       break
@@ -232,6 +277,12 @@ if [ "$verified" -ne 1 ]; then
     echo "fetch-pinned: failed after ${max_attempts} attempts for $pin_name ($url; download failed on all attempts)" >&2
   fi
   exit 1
+fi
+
+if [ -n "$cache_file" ]; then
+  mv -f -- "$cache_tmp" "$cache_file"
+  cache_tmp=""
+  cp -f -- "$cache_file" "$tmp"
 fi
 
 if reject_invalid_out "$out"; then

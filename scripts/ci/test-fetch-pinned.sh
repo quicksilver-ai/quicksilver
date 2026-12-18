@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FETCH="$ROOT/scripts/ci/fetch-pinned.sh"
 CHECKER="$ROOT/scripts/check-workflow-pipefail.rb"
 HOST_KEY="$(uname -s)-$(uname -m)"
+unset RUNNER_TOOL_CACHE
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ci-fetch-pinned.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -52,7 +53,7 @@ srv.settimeout(45.0)
 Path(port_file).write_text(str(srv.getsockname()[1]))
 
 try:
-    for _ in range(32):
+    for _ in range(64):
         try:
             raw_conn, _ = srv.accept()
         except socket.timeout:
@@ -256,6 +257,122 @@ if [ "$term_rc" -eq 143 ] && [ "$leftover" = "0" ] \
 else
   fail "F03j SIGTERM mid-download removes temp file and keeps existing OUT intact" \
        "rc=$term_rc leftover=$leftover files=$(ls -A "$TERM_DIR")"
+fi
+
+CACHE_HIT_ROOT="$TMP/cache-hit"
+mkdir -p "$CACHE_HIT_ROOT/qs-pinned/$GOOD_SHA"
+cp "$PAYLOAD" "$CACHE_HIT_ROOT/qs-pinned/$GOOD_SHA/good.bin"
+NO_CURL_BIN="$TMP/no-curl-bin"
+NO_CURL_SENTINEL="$TMP/no-curl-called"
+mkdir -p "$NO_CURL_BIN"
+cat > "$NO_CURL_BIN/curl" <<SH
+#!/bin/sh
+touch "$NO_CURL_SENTINEL"
+echo "curl must not be called on cache hit" >&2
+exit 99
+SH
+chmod 755 "$NO_CURL_BIN/curl"
+if RUNNER_TOOL_CACHE="$CACHE_HIT_ROOT" PATH="$NO_CURL_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+   bash "$FETCH" good "$OUT_DIR/cache-hit.bin" >"$TMP/t6a.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/cache-hit.bin" \
+   && [ ! -e "$NO_CURL_SENTINEL" ]; then
+  pass "F06a verified cache hit serves OUT with zero curl calls"
+else
+  fail "F06a verified cache hit serves OUT with zero curl calls" "log=$(cat "$TMP/t6a.log" 2>/dev/null)"
+fi
+
+CACHE_MH_ROOT="$TMP/cache-miss-hit"
+before_good="$(python3 -c "import json; print(json.load(open('$COUNT_FILE'))['/good.bin'])")"
+if RUNNER_TOOL_CACHE="$CACHE_MH_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+   bash "$FETCH" good "$OUT_DIR/miss-1.bin" >"$TMP/t6b1.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/miss-1.bin" \
+   && cmp -s "$PAYLOAD" "$CACHE_MH_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
+   && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_good + 1" \
+   && RUNNER_TOOL_CACHE="$CACHE_MH_ROOT" PATH="$NO_CURL_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+      bash "$FETCH" good "$OUT_DIR/hit-2.bin" >"$TMP/t6b2.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/hit-2.bin" \
+   && [ ! -e "$NO_CURL_SENTINEL" ] \
+   && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_good + 1"; then
+  pass "F06b cache miss populates verified cache and next run hits with no network"
+else
+  fail "F06b cache miss populates verified cache and next run hits with no network" \
+       "log1=$(cat "$TMP/t6b1.log" 2>/dev/null) log2=$(cat "$TMP/t6b2.log" 2>/dev/null)"
+fi
+
+CACHE_CORRUPT_ROOT="$TMP/cache-corrupt"
+mkdir -p "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA"
+printf 'corrupt-cached-bytes\n' > "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA/good.bin"
+before_corrupt="$(python3 -c "import json; print(json.load(open('$COUNT_FILE'))['/good.bin'])")"
+if RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+   bash "$FETCH" good "$OUT_DIR/repaired.bin" >"$TMP/t6c1.log" 2>&1 \
+   && grep -Fq "corrupt cache entry" "$TMP/t6c1.log" \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/repaired.bin" \
+   && cmp -s "$PAYLOAD" "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
+   && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_corrupt + 1" \
+   && RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" PATH="$NO_CURL_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+      bash "$FETCH" good "$OUT_DIR/repaired-hit.bin" >"$TMP/t6c2.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/repaired-hit.bin" \
+   && [ ! -e "$NO_CURL_SENTINEL" ]; then
+  pass "F06c corrupt cache entry is deleted, never used, re-downloaded, and replaced"
+else
+  fail "F06c corrupt cache entry is deleted, never used, re-downloaded, and replaced" \
+       "log1=$(cat "$TMP/t6c1.log" 2>/dev/null) log2=$(cat "$TMP/t6c2.log" 2>/dev/null)"
+fi
+
+PARTIAL_CURL_BIN="$TMP/partial-curl-bin"
+mkdir -p "$PARTIAL_CURL_BIN"
+cat > "$PARTIAL_CURL_BIN/curl" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] && printf 'truncated-partial-payload' > "$out"
+exit 18
+SH
+chmod 755 "$PARTIAL_CURL_BIN/curl"
+CACHE_PARTIAL_ROOT="$TMP/cache-partial"
+rc_part=0
+RUNNER_TOOL_CACHE="$CACHE_PARTIAL_ROOT" PATH="$PARTIAL_CURL_BIN:$PATH" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+  bash "$FETCH" good "$OUT_DIR/partial-fail.bin" >"$TMP/t6d1.log" 2>&1 || rc_part=$?
+leftover_part="$(find "$CACHE_PARTIAL_ROOT" -type f 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$rc_part" -ne 0 ] && [ ! -e "$OUT_DIR/partial-fail.bin" ] \
+   && [ ! -e "$CACHE_PARTIAL_ROOT/qs-pinned/$GOOD_SHA/good.bin" ] && [ "$leftover_part" = "0" ]; then
+  pass "F06d1 partial download (curl exit 18) never lands in cache or leaves temp files"
+else
+  fail "F06d1 partial download (curl exit 18) never lands in cache or leaves temp files" \
+       "rc=$rc_part leftover=$leftover_part log=$(cat "$TMP/t6d1.log" 2>/dev/null)"
+fi
+
+CACHE_BADSHA_ROOT="$TMP/cache-badsha"
+rc_bsha=0
+RUNNER_TOOL_CACHE="$CACHE_BADSHA_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+  bash "$FETCH" badsha "$OUT_DIR/badsha-cache.bin" >"$TMP/t6d2.log" 2>&1 || rc_bsha=$?
+leftover_bsha="$(find "$CACHE_BADSHA_ROOT" -type f 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$rc_bsha" -ne 0 ] && [ ! -e "$OUT_DIR/badsha-cache.bin" ] \
+   && [ ! -e "$CACHE_BADSHA_ROOT/qs-pinned/$BAD_SHA/good.bin" ] && [ "$leftover_bsha" = "0" ]; then
+  pass "F06d2 SHA256 mismatch never lands in cache or leaves temp files"
+else
+  fail "F06d2 SHA256 mismatch never lands in cache or leaves temp files" \
+       "rc=$rc_bsha leftover=$leftover_bsha log=$(cat "$TMP/t6d2.log" 2>/dev/null)"
+fi
+
+CACHE_SYM_ROOT="$TMP/cache-sym"
+mkdir -p "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA"
+printf 'OUTSIDE-KEEP' > "$TMP/cache-outside.txt"
+ln -s "$TMP/cache-outside.txt" "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin"
+if RUNNER_TOOL_CACHE="$CACHE_SYM_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" FETCH_PINNED_PINS_FILE="$TEST_PINS" \
+   bash "$FETCH" good "$OUT_DIR/sym-cache.bin" >"$TMP/t6e.log" 2>&1 \
+   && [ ! -L "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin" ] \
+   && cmp -s "$PAYLOAD" "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/sym-cache.bin" \
+   && [ "$(cat "$TMP/cache-outside.txt")" = "OUTSIDE-KEEP" ]; then
+  pass "F06e symlink cache entry is removed without touching target and replaced"
+else
+  fail "F06e symlink cache entry is removed without touching target and replaced" "log=$(cat "$TMP/t6e.log" 2>/dev/null)"
 fi
 
 curl -fsS --cacert "$TMP/cert.pem" "https://127.0.0.1:${PORT}/quit" >/dev/null 2>&1 || true
