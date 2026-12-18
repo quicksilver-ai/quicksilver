@@ -12,8 +12,18 @@ ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact)
 ALLOWED_DEFAULTS_KEYS = ["run"].freeze
 ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
-ALLOWED_API_CURL_WORKFLOWS = ["darkbloom-route.yml"].freeze
-SHELL_LEADING_KEYWORDS = %w[if then elif else do while until ! command env exec time sudo].freeze
+DARKBLOOM_ALLOWLIST_FILE = "darkbloom-route.yml".freeze
+DARKBLOOM_ALLOWLIST_STEP = "jobs.select.steps[Choose a Darkbloom or fallback runner for each lane]".freeze
+DARKBLOOM_ALLOWED_OUTPUTS = %w["$issued" "$body"].freeze
+FORBIDDEN_DOWNLOAD_PATTERNS = [
+  [/(?<![\w-])wget(?![\w-])/, "direct wget is forbidden; use scripts/ci/fetch-pinned.sh"],
+  [/(?<![\w-])aria2c(?![\w-])/, "direct aria2c is forbidden; use scripts/ci/fetch-pinned.sh"],
+  [/(?<![\w-])(urllib|urlretrieve)(?![\w-])/, "Python urllib download is forbidden; use scripts/ci/fetch-pinned.sh"],
+  [/Net::HTTP/, "Ruby Net::HTTP download is forbidden; use scripts/ci/fetch-pinned.sh"],
+  [/(?<![\w-])gh\s+release\s+download(?![\w-])/, "gh release download is forbidden; use scripts/ci/fetch-pinned.sh"],
+  [/(?<![\w-])uv\s+pip(?![\w-])/, "uv pip is forbidden; use python3 -m pip install --require-hashes"],
+  [/(?<![\w-])-[A-Za-z]*mpip(?![\w-])/, "compact -mpip is forbidden; use python3 -m pip install --require-hashes"],
+].freeze
 
 def real_dir?(path)
   File.lstat(path).directory?
@@ -180,61 +190,57 @@ end
 
 def check_step_downloads(file, key_path, run_script, errs)
   return unless run_script.is_a?(String)
-  allow_api_curl = ALLOWED_API_CURL_WORKFLOWS.include?(File.basename(file))
+  allow_darkbloom_curl =
+    File.basename(file) == DARKBLOOM_ALLOWLIST_FILE && key_path == DARKBLOOM_ALLOWLIST_STEP
   joined = run_script.gsub(/\\\r?\n/, " ")
+  clean_lines = []
   empty_vars = {}
 
   joined.each_line do |raw_line|
     line = strip_shell_comment(raw_line).strip
     next if line.empty?
+    clean_lines << line
 
     if line =~ /\A(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(""|''|\s*\z)/
       empty_vars[Regexp.last_match(1)] = true
     elsif line =~ /\A(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\S+/
       empty_vars.delete(Regexp.last_match(1))
     end
+  end
 
+  body = clean_lines.join("\n")
+
+  FORBIDDEN_DOWNLOAD_PATTERNS.each do |pattern, msg|
+    if body.match?(pattern)
+      errs << "#{file}: #{key_path}.run: #{msg}"
+    end
+  end
+
+  if body.match?(/(?<![\w-])curl(?![\w-])/)
+    if !allow_darkbloom_curl
+      errs << "#{file}: #{key_path}.run: direct curl is forbidden; use scripts/ci/fetch-pinned.sh"
+    else
+      if body.match?(/(?<![\w-])(-o|-O|--remote-name)(?![\w-])/)
+        errs << "#{file}: #{key_path}.run: curl archive output flag (-o/-O/--remote-name) is forbidden"
+      end
+      body.scan(/--output(?:=|\s+)(\S+)/) do |match|
+        unless DARKBLOOM_ALLOWED_OUTPUTS.include?(match[0])
+          errs << "#{file}: #{key_path}.run: curl --output target #{match[0].inspect} is not allowlisted"
+        end
+      end
+    end
+  end
+
+  clean_lines.each do |line|
     line.split(/(?:&&|\|\||[;|`]|\$\(|\()/).each do |raw_seg|
-      seg = raw_seg.strip.sub(/\A\)+/, "").sub(/\)+?\z/, "").strip
+      seg = raw_seg.strip.sub(/\A[{}()]+\s*/, "").sub(/\s*[{}()]+\z/, "").strip
       next if seg.empty?
       tokens = tokenize_shell_segment(seg)
       next if tokens.empty?
 
-      idx = 0
-      while idx < tokens.length
-        tok = tokens[idx]
-        if tok =~ /\A[A-Za-z_][A-Za-z0-9_]*=/ || SHELL_LEADING_KEYWORDS.include?(tok)
-          idx += 1
-        elsif tok == "-u" && idx > 0 && tokens[idx - 1] == "env"
-          idx += 2
-        else
-          break
-        end
-      end
-      next if idx >= tokens.length
-
-      cmd = tokens[idx]
-      base_cmd = File.basename(cmd)
-      args = tokens[(idx + 1)..] || []
-
-      if base_cmd == "wget"
-        errs << "#{file}: #{key_path}.run: direct wget is forbidden; use scripts/ci/fetch-pinned.sh"
-      elsif base_cmd == "curl" && !allow_api_curl
-        errs << "#{file}: #{key_path}.run: direct curl is forbidden; use scripts/ci/fetch-pinned.sh"
-      elsif %w[bash sh].include?(base_cmd) && (c_idx = args.index { |a| a =~ /\A-[A-Za-z]*c[A-Za-z]*\z/ }) && args[c_idx + 1]
-        check_step_downloads(file, key_path, args[c_idx + 1], errs)
-      elsif base_cmd == "eval" && !args.empty?
-        check_step_downloads(file, key_path, args.join(" "), errs)
-      end
-
-      fetch_args = nil
-      if cmd.end_with?("scripts/ci/fetch-pinned.sh")
-        fetch_args = args
-      elsif %w[bash sh].include?(base_cmd)
-        script_idx = args.index { |a| a.end_with?("scripts/ci/fetch-pinned.sh") }
-        fetch_args = args[(script_idx + 1)..] if script_idx
-      end
-      if fetch_args
+      script_idx = tokens.index { |t| t.end_with?("scripts/ci/fetch-pinned.sh") }
+      if script_idx
+        fetch_args = tokens[(script_idx + 1)..] || []
         if fetch_args.length != 3 || fetch_args.any?(&:empty?)
           errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires URL SHA256 OUT (got #{fetch_args.inspect})"
         else
@@ -252,10 +258,7 @@ def check_step_downloads(file, key_path, run_script, errs)
         end
       end
 
-      is_pip_install =
-        (%w[pip pip3].include?(base_cmd) && args.include?("install")) ||
-        (%w[python python3].include?(base_cmd) && args.each_cons(3).any? { |a, b, c| a == "-m" && b == "pip" && c == "install" })
-      if is_pip_install && !args.include?("--require-hashes")
+      if seg.match?(/(?<![\w-])pip3?\s+install(?![\w-])/) && !tokens.include?("--require-hashes")
         errs << "#{file}: #{key_path}.run: pip install must pass --require-hashes"
       end
     end

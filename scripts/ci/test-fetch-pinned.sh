@@ -38,7 +38,7 @@ from pathlib import Path
 
 cert_path, key_path, payload_path, port_file, count_file = sys.argv[1:6]
 payload = Path(payload_path).read_bytes()
-counts = {"/flaky": 0, "/good": 0}
+counts = {"/flaky": 0, "/corrupt-once": 0, "/good": 0}
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
@@ -51,7 +51,7 @@ srv.settimeout(30.0)
 Path(port_file).write_text(str(srv.getsockname()[1]))
 
 try:
-    for _ in range(10):
+    for _ in range(16):
         try:
             raw_conn, _ = srv.accept()
         except socket.timeout:
@@ -77,6 +77,12 @@ try:
                         conn.sendall(hdr + payload[:32])
                     else:
                         conn.sendall(hdr + payload)
+                elif path == "/corrupt-once":
+                    counts["/corrupt-once"] += 1
+                    Path(count_file).write_text(json.dumps(counts))
+                    body = b"corrupted-mirror-body\n" if counts["/corrupt-once"] == 1 else payload
+                    hdr = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    conn.sendall(hdr + body)
                 elif path == "/good":
                     counts["/good"] += 1
                     Path(count_file).write_text(json.dumps(counts))
@@ -112,6 +118,19 @@ else
   fail "F01 truncated transfer retries and recovers with exact SHA256" "counts=$(cat "$COUNT_FILE" 2>/dev/null || echo none)"
 fi
 
+# 1b. HTTP 200 with corrupted body once, then valid body, recovers via outer verify-and-retry loop.
+CORRUPT_DIR="$TMP/corrupt-out"
+mkdir -p "$CORRUPT_DIR"
+if CURL_CA_BUNDLE="$TMP/cert.pem" bash "$FETCH" "https://127.0.0.1:${PORT}/corrupt-once" "$GOOD_SHA" "$CORRUPT_DIR/recovered.bin" >"$TMP/t1b.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$CORRUPT_DIR/recovered.bin" \
+   && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/corrupt-once'] == 2, d" \
+   && [ "$(ls -A "$CORRUPT_DIR" | wc -l | tr -d ' ')" = "1" ]; then
+  pass "F01b HTTP 200 wrong body retries and recovers with exact SHA256"
+else
+  cat "$TMP/t1b.log" >&2 || true
+  fail "F01b HTTP 200 wrong body retries and recovers with exact SHA256" "counts=$(cat "$COUNT_FILE" 2>/dev/null || echo none)"
+fi
+
 # 2. Wrong SHA256 fails closed and leaves no OUT or temp files.
 BAD_DIR="$TMP/bad-out"
 mkdir -p "$BAD_DIR"
@@ -143,6 +162,7 @@ expect_fetch_refused "F03d http URL refused" "https://" "http://127.0.0.1:${PORT
 
 ln -s "$TMP/target" "$BAD_DIR/link.bin"
 expect_fetch_refused "F03e symlink output path refused" "invalid output path" "https://127.0.0.1:${PORT}/good" "$GOOD_SHA" "$BAD_DIR/link.bin"
+expect_fetch_refused "F03f trailing newline in SHA256 refused" "64 lowercase hex" "https://127.0.0.1:${PORT}/good" "${GOOD_SHA}"$'\n' "$BAD_DIR/nl.bin"
 
 curl -fsS --cacert "$TMP/cert.pem" "https://127.0.0.1:${PORT}/quit" >/dev/null 2>&1 || true
 wait "$SRV_PID" 2>/dev/null || true
@@ -216,6 +236,97 @@ check_wf_fail "F04g pip install without --require-hashes refused" "$d_pipbad" "p
 
 d_pipok="$(wf_case pip-ok '          python3 -m pip install --only-binary=:all: --require-hashes --no-deps -r scripts/ci/nvrtc-12.6.85.requirements.txt')"
 check_wf_pass "F04h pip install with --require-hashes passes" "$d_pipok"
+
+d_p1="$(wf_case probe-which-curl '          "$(which curl)" -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
+check_wf_fail "F05a \$(which curl) refused" "$d_p1" "direct curl is forbidden"
+
+d_p2="$(wf_case probe-var-curl '          DL=curl
+          "$DL" -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
+check_wf_fail "F05b DL=curl variable indirection refused" "$d_p2" "direct curl is forbidden"
+
+d_p3="$(wf_case probe-xargs-curl '          echo https://example.com/a.tar.xz | xargs curl -fsSL -o a.tar.xz')"
+check_wf_fail "F05c xargs curl refused" "$d_p3" "direct curl is forbidden"
+
+d_p4="$(wf_case probe-brace-curl '          { curl -fsSL https://example.com/a.tar.xz -o a.tar.xz; }')"
+check_wf_fail "F05d brace-grouped curl refused" "$d_p4" "direct curl is forbidden"
+
+d_p5="$(wf_case probe-timeout-curl '          timeout 300 curl -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
+check_wf_fail "F05e timeout curl refused" "$d_p5" "direct curl is forbidden"
+
+d_p6="$(wf_case probe-env-i-curl '          env -i curl -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
+check_wf_fail "F05f env -i curl refused" "$d_p6" "direct curl is forbidden"
+
+d_p7="$(wf_case probe-bg-curl '          true & curl -fsSL https://example.com/a.tar.xz -o a.tar.xz')"
+check_wf_fail "F05g backgrounded curl refused" "$d_p7" "direct curl is forbidden"
+
+d_p8="$(wf_case probe-urllib '          python3 -c '\''import urllib.request; urllib.request.urlretrieve("https://example.com/a.tar.xz", "a.tar.xz")'\''')"
+check_wf_fail "F05h python urllib/urlretrieve refused" "$d_p8" "Python urllib download is forbidden"
+
+d_p9="$(wf_case probe-gh-dl '          gh release download v4.32.2 --repo leanprover/lean4 --pattern "*.zip"')"
+check_wf_fail "F05i gh release download refused" "$d_p9" "gh release download is forbidden"
+
+d_p10="$(wf_case probe-uv-pip '          uv pip install nvidia-cuda-nvrtc-cu12==12.6.85')"
+check_wf_fail "F05j uv pip install refused" "$d_p10" "uv pip is forbidden"
+
+d_p11="$(wf_case probe-mpip '          python3 -mpip install nvidia-cuda-nvrtc-cu12==12.6.85')"
+check_wf_fail "F05k python3 -mpip refused" "$d_p11" "compact -mpip is forbidden"
+
+d_p12="$(wf_case probe-nethttp '          ruby -e '\''require "net/http"; Net::HTTP.get(URI("https://example.com/a"))'\''')"
+check_wf_fail "F05l Ruby Net::HTTP refused" "$d_p12" "Ruby Net::HTTP download is forbidden"
+
+d_p13="$(wf_case probe-aria2c '          aria2c https://example.com/a.tar.xz')"
+check_wf_fail "F05m aria2c refused" "$d_p13" "direct aria2c is forbidden"
+
+d_db1="$TMP/wf-darkbloom-spoof"
+mkdir -p "$d_db1/workflows"
+cat > "$d_db1/workflows/darkbloom-route.yml" <<'YAML'
+name: Spoof
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  other:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download
+        run: curl -fsSL https://example.com/a.tar.xz -o a.tar.xz
+YAML
+check_wf_fail "F05n spoofed darkbloom-route.yml wrong step refused" "$d_db1" "direct curl is forbidden"
+
+d_db2="$TMP/wf-darkbloom-dash-o"
+mkdir -p "$d_db2/workflows"
+cat > "$d_db2/workflows/darkbloom-route.yml" <<'YAML'
+name: SpoofExact
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Choose a Darkbloom or fallback runner for each lane
+        run: curl -fsSL https://example.com/a.tar.xz -o a.tar.xz
+YAML
+check_wf_fail "F05o darkbloom exact step with -o refused" "$d_db2" "curl archive output flag"
+
+d_db3="$TMP/wf-darkbloom-bad-out"
+mkdir -p "$d_db3/workflows"
+cat > "$d_db3/workflows/darkbloom-route.yml" <<'YAML'
+name: SpoofOutput
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Choose a Darkbloom or fallback runner for each lane
+        run: curl -fsSL https://example.com/a.tar.xz --output a.tar.xz
+YAML
+check_wf_fail "F05p darkbloom exact step with non-allowlisted --output refused" "$d_db3" "curl --output target"
 
 echo "CI fetch-pinned checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
