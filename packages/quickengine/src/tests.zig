@@ -44,6 +44,8 @@ const MockModel = struct {
     max_draft_tokens: u32 = 3,
     draft_mismatch_pos: u32 = 2, // intentionally mismatch at draft index 2 to exercise rewind_slot
     cycle_mod: u32 = 0, // if > 0, next token cycles mod `cycle_mod` (for repetition-loop test)
+    bias_465_mode: bool = false, // target p=[0.3,0.3,0.4] on {0,1,2}, stochastic draft q=[0.1,0.7,0.2]
+    draft_rng: sampler.Philox4x32 = sampler.Philox4x32.init(0x465_E2E1),
 
     // Thread-ownership & v2 handle verification (asserted in tests)
     owner_tid: std.Thread.Id = undefined,
@@ -101,6 +103,13 @@ const MockModel = struct {
     }
 
     fn fillLogits(self: *const MockModel, prev_tok: u32, out: *[vocab_size]f32) void {
+        if (self.bias_465_mode) {
+            @memset(out, -1e9);
+            out[0] = @floatCast(@log(@as(f64, 0.3)));
+            out[1] = @floatCast(@log(@as(f64, 0.3)));
+            out[2] = @floatCast(@log(@as(f64, 0.4)));
+            return;
+        }
         const primary: u32 = if (self.cycle_mod > 0)
             (prev_tok + 1) % self.cycle_mod
         else
@@ -164,6 +173,9 @@ const MockModel = struct {
         } else if (std.mem.eql(u8, dir, "mock://e07")) {
             m.max_draft_tokens = 4;
             m.draft_mismatch_pos = std.math.maxInt(u32); // accept all 4 drafts
+        } else if (std.mem.eql(u8, dir, "mock://bias-465")) {
+            m.bias_465_mode = true;
+            m.max_draft_tokens = 1;
         }
         last_close_on_owner.store(false, .release);
         last_total_cross_thread.store(0, .release);
@@ -349,6 +361,19 @@ const MockModel = struct {
         m.checkOwnerThread();
         _ = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
         _ = m.draft_calls.fetchAdd(1, .monotonic);
+        if (m.bias_465_mode) {
+            if (max_draft == 0) {
+                out_n_draft.* = 0;
+                return abi.Verdict.ok;
+            }
+            const q_dist = [3]f32{ 0.1, 0.7, 0.2 };
+            const u = m.draft_rng.nextUniformF64();
+            const tok: u32 = if (u < 0.1) 0 else if (u < 0.8) 1 else 2;
+            out_draft_tokens[0] = tok;
+            if (out_draft_probs) |dp| dp[0] = q_dist[tok];
+            out_n_draft.* = 1;
+            return abi.Verdict.ok;
+        }
         var cur = last_token;
         const n = @min(max_draft, m.max_draft_tokens);
         for (0..n) |i| {
@@ -1673,5 +1698,61 @@ test "quickengine header: quickengine.h compiles cleanly and QS_ENGINE_* codes m
             std.debug.print("quickengine header check step {d} failed:\n{s}\n", .{ idx, res.stderr });
         }
         try testing.expect(ok);
+    }
+}
+
+test "quickengine e2e (#465): runtime stochastic speculative verify ignores scalar out_draft_probs and matches target p" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://bias-465"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 256,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close(handle);
+
+    const target_p = [3]f64{ 0.3, 0.3, 0.4 };
+    const prompt = [_]u32{0};
+    var counts = [_]usize{ 0, 0, 0 };
+    var total_spec_tokens: usize = 0;
+    const n_reqs: u64 = 200;
+    const max_toks: u32 = 129; // 1 prefill token + 128 speculative decode tokens
+
+    for (0..n_reqs) |ri| {
+        var col: CollectedReq = .{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt),
+            .max_tokens = max_toks,
+            .sampling = .{ .temperature = 1.0, .seed = 0x4650_0000 + ri, .seeded = true },
+            .no_drafts = false,
+            .cache = .{ .cold = true, .keep = false },
+        };
+        try testing.expect(eng.submit(handle, 10_000 + ri, &req, col.sink()).isOk());
+        col.waitFinished();
+        try testing.expect(col.stats.drafted > 0);
+        const toks = col.emittedTokens();
+        // Skip token 0 (sampled from prefill), count only speculative decode tokens.
+        for (toks[1..]) |tok| {
+            try testing.expect(tok < 3);
+            counts[tok] += 1;
+            total_spec_tokens += 1;
+        }
+    }
+    try testing.expect(total_spec_tokens >= 20_000);
+    for (0..3) |t| {
+        const emp = @as(f64, @floatFromInt(counts[t])) / @as(f64, @floatFromInt(total_spec_tokens));
+        try testing.expectApproxEqAbs(target_p[t], emp, 0.010);
     }
 }

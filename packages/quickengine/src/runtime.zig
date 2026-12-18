@@ -1370,20 +1370,14 @@ pub const EngineRuntime = struct {
             };
         }
 
-        // Check if drafter supplied valid positive probabilities for stochastic rejection.
-        var has_probs = true;
-        for (draft_probs[0..k]) |p| {
-            if (!(p > 0.0 and p <= 1.0)) {
-                has_probs = false;
-                break;
-            }
-        }
-
+        // v1 `draft_step` only returns a scalar per drafted token (not a full draft distribution),
+        // so pass `null` for exact point-mass verification rather than biasing the rejection
+        // residual with a scalar probability.
         var out_toks: [max_draft_cap + 1]u32 = undefined;
         const outcome = sampler.verifySpeculative(
             self.gpa,
             draft_toks[0..k],
-            if (has_probs) draft_probs[0..k] else null,
+            null,
             row_slices[0 .. k + 1],
             req.sampling,
             &lane.history,
