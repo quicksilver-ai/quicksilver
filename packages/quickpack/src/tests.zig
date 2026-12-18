@@ -2481,19 +2481,23 @@ test "quickpack.license: dual LICENSE files, ecosystem manifests, deny/allow pre
     defer rep_unknown_gpl.deinit();
     try std.testing.expect(rep_unknown_gpl.blocked);
 
-    // 7. `license_policy:` root alias parses into the same policy struct.
+    // 7. `license_policy:` root alias parses into the same policy struct and applies it at check time:
+    // MIT is permitted by default, so denying MIT through the alias can only block if the alias was parsed.
     var m_alias = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
         \\  name: alias-app
         \\  version: 0.1.0
         \\license_policy:
-        \\  deny: [GPL-3.0]
+        \\  deny: [MIT]
         \\
     );
     defer m_alias.deinit();
     try std.testing.expect(m_alias.license_policy != null);
-    try std.testing.expect(m_alias.license_policy.?.isExplicitlyDenied("GPL-3.0"));
-    var rep_alias = try license.checkPackageLicense(alloc, std.testing.io, gpl_dir, true, &m_alias.license_policy.?);
+    try std.testing.expect(m_alias.license_policy.?.isExplicitlyDenied("MIT"));
+    var rep_alias_ok = try license.checkPackageLicense(alloc, std.testing.io, mit_only_dir, true, null);
+    defer rep_alias_ok.deinit();
+    try std.testing.expect(!rep_alias_ok.blocked);
+    var rep_alias = try license.checkPackageLicense(alloc, std.testing.io, mit_only_dir, true, &m_alias.license_policy.?);
     defer rep_alias.deinit();
     try std.testing.expect(rep_alias.blocked);
 

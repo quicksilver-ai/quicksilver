@@ -531,10 +531,11 @@ licenses:
   deny: [MIT]
 YAML
   rc=0
-  "$qpk" adapt upstream --name denied_dep >deny.log 2>&1 || rc=$?
+  "$qpk" adapt upstream --name denied_dep --write >deny.log 2>&1 || rc=$?
   test "$rc" -ne 0 || { cat deny.log; exit 1; }
   grep -Fq 'LICENSE BLOCKED' deny.log || { cat deny.log; exit 1; }
-  test ! -e upstream/.quickpack-adapted.yaml
+  test ! -e upstream/quickpack.yaml
+  ! grep -Eq '^(schema|package):' deny.log || { cat deny.log; exit 1; }
 fi
 
 

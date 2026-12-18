@@ -149,4 +149,46 @@ grep -Fq 'LICENSE BLOCKED' "$logs/gpl.log" || fail "$logs/gpl.log"
 test ! -e gpl/THIRD_PARTY_NOTICES.md
 test -z "$(git tag -l)"
 
+# Publish fails closed on a GPL package that is a locked dependency of an MIT package.
+cd "$work/publish"
+git init -q lockedgpl
+cd lockedgpl
+mkdir -p deps/gpl
+printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > deps/gpl/COPYING
+printf 'pub const value = 1;\n' > deps/gpl/lib.zig
+cat > quickpack.yaml <<'YAML'
+package:
+  name: locked-app
+  version: 1.0.0
+  license: MIT
+licenses:
+  allow: [GPL-3.0]
+libs:
+  gpl:
+    source: path
+    path: deps/gpl
+YAML
+printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > LICENSE
+"$qpk" install --endpoint metal --no-build >"$logs/locked-install.log" 2>&1 || fail "$logs/locked-install.log"
+grep -Fq 'license: GPL-3.0' quickpack.lock || fail quickpack.lock
+cat > quickpack.yaml <<'YAML'
+package:
+  name: locked-app
+  version: 1.0.0
+  license: MIT
+libs:
+  gpl:
+    source: path
+    path: deps/gpl
+YAML
+git_fixture . add quickpack.yaml LICENSE
+git_fixture . commit -qm init
+rc=0
+publish_qpk publish --tag >"$logs/locked.log" 2>&1 || rc=$?
+test "$rc" -ne 0 || fail "$logs/locked.log"
+grep -Fq 'LICENSE BLOCKED' "$logs/locked.log" || fail "$logs/locked.log"
+grep -Fq "gpl" "$logs/locked.log" || fail "$logs/locked.log"
+test ! -e THIRD_PARTY_NOTICES.md
+test -z "$(git tag -l)"
+
 echo 'qpk licenses and publish checks passed'
