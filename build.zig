@@ -31,7 +31,7 @@ pub fn attachPrecompiledMetallibs(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     precompile_metal: bool,
-) void {
+) ?metallibs.PrecompileStep {
     if (precompile_metal and target.result.os.tag == .macos) {
         const precompile = metallibs.addPrecompileStep(b, qs_root, &precompiled_metal_shaders);
         const precompiled_mod = b.createModule(.{
@@ -40,7 +40,7 @@ pub fn attachPrecompiledMetallibs(
             .optimize = optimize,
         });
         mod.addImport("precompiled_metallibs", precompiled_mod);
-        return;
+        return precompile;
     }
     const wf = b.addWriteFiles();
     const stub = wf.add("precompiled_metallibs.zig",
@@ -60,6 +60,7 @@ pub fn attachPrecompiledMetallibs(
         .optimize = optimize,
     });
     mod.addImport("precompiled_metallibs", precompiled_mod);
+    return null;
 }
 
 pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
@@ -110,7 +111,7 @@ pub fn createModule(
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
     }
-    attachPrecompiledMetallibs(b, mod, dep.path(""), target, optimize, target.result.os.tag == .macos);
+    _ = attachPrecompiledMetallibs(b, mod, dep.path(""), target, optimize, target.result.os.tag == .macos);
     return mod;
 }
 
@@ -149,7 +150,16 @@ pub fn build(b: *std.Build) void {
         },
     });
     attachMetal(b, qs_mod, target);
-    attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
+    const precompile_opt = attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
+    const precompile_step = b.step("precompile-metallibs", "Precompile static Metal shaders and emit build receipt");
+    if (precompile_opt) |precompile| {
+        const install_precompile = b.addInstallDirectory(.{
+            .source_dir = precompile.out_dir,
+            .install_dir = .prefix,
+            .install_subdir = "precompile-metallibs",
+        });
+        precompile_step.dependOn(&install_precompile.step);
+    }
 
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
     // `quickbatch` (continuous batching + radix prefix KV cache), `quickformats` (weight-format
