@@ -44,8 +44,9 @@ if [[ ${QS_METAL_TESTS:-0} == 1 ]]; then
   clang -std=c11 -Wall -Werror -I"$headers" scripts/metal-inference.c \
     -Lzig-out/lib -lquicksilver -Wl,-rpath,"$PWD/zig-out/lib" -o "$tmp/inference"
   "$tmp/inference"
-  if [[ -n ${QS_STOCK_MLX:-} ]]; then
-    python3 scripts/abi/parity.py "$headers" "$QS_STOCK_MLX"
-    bash scripts/check-math-order.sh "$headers" "$QS_STOCK_MLX/lib"
-  fi
+  # Stock MLX 0.33.0 from the pinned mlx-metal wheel plus the pinned mlx-c (scripts/abi/oracle.sh);
+  # no MLX source build.
+  bash scripts/abi/oracle.sh "$headers" "$tmp/oracle"
+  python3 scripts/abi/parity.py "$headers" "$tmp/oracle"
+  bash scripts/check-math-order.sh "$headers" "$tmp/oracle/lib"
 fi

@@ -85,12 +85,12 @@ Run these targeted checks on a queued Metal machine with the ABI library built. 
 
 ```sh
 MLX_SRC=/path/to/pinned/mlx bash packages/quickproof/check.sh
-QS_METAL_TESTS=1 QS_STOCK_MLX=/stock/prefix bash scripts/check-mlx-abi.sh /path/to/mlx-c
+QS_METAL_TESTS=1 bash scripts/check-mlx-abi.sh /path/to/mlx-c
 ```
 
 ## Differential testing
 
-The [test map](METAL-TESTS.tsv) includes all 256 shared exports and the in-place slice extension. The [case generator](../scripts/abi/parity.py) derives calls from compatible signatures. Handwritten cases supply shapes, keys, quantized inputs and streams for the rest. After reviewing new cases, regenerate the map with `python3 scripts/abi/parity.py --write`. CI checks the inventory, compiles the probes and runs the C smoke and Lean gates. Device comparisons require Metal and the separate stock prefix with `include/mlx/c` and `lib/libmlxc.dylib`.
+The [test map](METAL-TESTS.tsv) includes all 256 shared exports and the in-place slice extension. The [case generator](../scripts/abi/parity.py) derives calls from compatible signatures. Handwritten cases supply shapes, keys, quantized inputs and streams for the rest. After reviewing new cases, regenerate the map with `python3 scripts/abi/parity.py --write`. CI checks the inventory, compiles the probes and runs the C smoke and Lean gates. Device comparisons require Metal. The stock side is [the oracle](../scripts/abi/oracle.sh): stock MLX 0.33.0 from the prebuilt `mlx-metal` wheel pinned in `scripts/ci/pins.tsv`, with the pinned mlx-c compiled against it. There is no MLX source build. `parity.py` prints each provider's device and, for a mismatch, the first differing element with both bit patterns.
 
 Device results in this section are withdrawn as gate evidence: `device: unverified, no GPU runner`. The historical-qualification text below records targets and past runs, not a passing CI verdict; rows C08, C09, C13, C16, C32, C33, C35, C45, X08 and X25 in #239 cover paths where CI could report parity or coverage without running a device check.
 

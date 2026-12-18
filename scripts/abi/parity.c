@@ -63,6 +63,7 @@ static void runtime_checks(void) {
     const char *name=NULL;
     size_t size=0;
     OK(mlx_device_info_get_string(&name,info,"device_name"));assert(name && *name);
+    fprintf(stderr,"DEVICE %s\n",name); // parity.py records each provider's device
     OK(mlx_device_info_get_size(&size,info,"max_buffer_length"));assert(size>0);
     OK(mlx_device_info_free(info));
     mlx_stream cpu=mlx_default_cpu_stream_new(),a=mlx_stream_new_device(dev),b=mlx_stream_new();

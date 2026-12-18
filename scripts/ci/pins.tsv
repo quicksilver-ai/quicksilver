@@ -6,4 +6,5 @@ zig	Linux-x86_64	archive	https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.
 zig	Linux-aarch64	archive	https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz	a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
 lean	Darwin-arm64	archive	https://github.com/leanprover/lean4/releases/download/v4.32.2/lean-4.32.2-darwin_aarch64.zip	fb62ba1a932ac2266c91d0f14ab5620a7e13823a751eae79bb9a776c707a9cdc
 llvm16	Darwin-arm64	archive	https://github.com/llvm/llvm-project/releases/download/llvmorg-16.0.4/clang+llvm-16.0.4-arm64-apple-darwin22.0.tar.xz	429b8061d620108fee636313df55a0602ea0d14458c6d3873989e6b130a074bd
+mlx-metal	Darwin-arm64	archive	https://files.pythonhosted.org/packages/ca/61/cf1053951a27d0026b634f4ad46b860ff082404c44836e24a6af7ea80d0e/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl	a9d7fdb8586e99280ab25e3d9b978a00951f8147e8f23e2cec54c85bbd299fb7
 metal-toolchain	Darwin-arm64	xcode-metal-toolchain	/Applications/Xcode_27.2.app/Contents/Developer	32023.921,32023.922
