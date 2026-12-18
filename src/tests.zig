@@ -3924,3 +3924,46 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         try std.testing.expectEqual(@as(usize, 1), OverflowHooks.set_bufs_calls);
     }
 }
+
+test "ops.selectRmsNormMlxKernel: host selection across H, alignment (x/out/w), and dtype" {
+    const sel = qs.ops.selectRmsNormMlxKernel;
+
+    // BF16: aligned H <= 4096 (including boundary H == 4096) keeps main entry point.
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16", try sel(.bfloat16, 256, 0, 0, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16", try sel(.bfloat16, 4096, 8, 16, 24));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16", try sel(.bfloat16, 4096, 0, 0, null));
+
+    // BF16: H <= 4096 with H % 4 != 0 or any of x, out, w misaligned (<8B) selects _row.
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16_row", try sel(.bfloat16, 4095, 0, 0, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16_row", try sel(.bfloat16, 4096, 2, 0, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16_row", try sel(.bfloat16, 4096, 0, 2, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16_row", try sel(.bfloat16, 4096, 0, 0, 2));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16_row", try sel(.bfloat16, 256, 0, 0, 6));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16_row", try sel(.bfloat16, 256, 4, 0, null));
+
+    // BF16: H > 4096 always uses main looped entry point regardless of alignment.
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16", try sel(.bfloat16, 4097, 0, 0, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16", try sel(.bfloat16, 4097, 2, 2, 2));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_bf16", try sel(.bfloat16, 8192, 2, 0, 0));
+
+    // F32: aligned H <= 4096 (16B offsets on x, out, and w when present) selects _row_vec4.
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32_row_vec4", try sel(.float32, 256, 0, 0, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32_row_vec4", try sel(.float32, 4096, 16, 32, 48));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32_row_vec4", try sel(.float32, 4096, 0, 0, null));
+
+    // F32: H <= 4096 with H % 4 != 0 or any of x, out, w misaligned (<16B) selects _row.
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32_row", try sel(.float32, 4095, 0, 0, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32_row", try sel(.float32, 4096, 4, 0, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32_row", try sel(.float32, 4096, 0, 8, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32_row", try sel(.float32, 4096, 0, 0, 4));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32_row", try sel(.float32, 256, 0, 0, 12));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32_row", try sel(.float32, 256, 8, 0, null));
+
+    // F32: H > 4096 always uses main looped entry point regardless of alignment.
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32", try sel(.float32, 4097, 0, 0, 0));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32", try sel(.float32, 4097, 4, 4, 4));
+    try std.testing.expectEqualStrings("qs_rms_norm_mlx_f32", try sel(.float32, 8192, 0, 0, 0));
+
+    // Unsupported dtype fails closed.
+    try std.testing.expectError(qs.Error.InvalidDType, sel(.float16, 256, 0, 0, 0));
+}

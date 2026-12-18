@@ -412,6 +412,40 @@ pub fn embedTake(
 }
 
 /// Deterministic RMSNorm over last dimension (`x [..., M, H]`, optional `weight [H]` -> `out`).
+/// Stock MLX `RMS_LOOPED_LIMIT` threshold for single-row vs looped RMSNorm.
+pub const RMS_MLX_LOOPED_LIMIT: u32 = 4096;
+
+/// Single host selector for MLX-order RMSNorm Metal entry points.
+/// Existing kernels (`qs_rms_norm_mlx_bf16`, `qs_rms_norm_mlx_f32`) keep their
+/// exact source; single-row unaligned / f32-single-row paths dispatch dedicated
+/// entry points so unrelated paths share zero register/branch pressure.
+pub fn selectRmsNormMlxKernel(
+    dtype: types.DType,
+    H: u32,
+    x_byte_offset: usize,
+    out_byte_offset: usize,
+    w_byte_offset: ?usize,
+) Error![:0]const u8 {
+    const vec_align: usize = switch (dtype) {
+        .bfloat16 => 8,
+        .float32 => 16,
+        else => return Error.InvalidDType,
+    };
+    const single_row = H <= RMS_MLX_LOOPED_LIMIT;
+    const vec4 = (H % 4 == 0) and
+        (x_byte_offset % vec_align == 0) and
+        (out_byte_offset % vec_align == 0) and
+        (if (w_byte_offset) |wo| wo % vec_align == 0 else true);
+    return switch (dtype) {
+        .bfloat16 => if (single_row and !vec4) "qs_rms_norm_mlx_bf16_row" else "qs_rms_norm_mlx_bf16",
+        .float32 => if (single_row)
+            (if (vec4) "qs_rms_norm_mlx_f32_row_vec4" else "qs_rms_norm_mlx_f32_row")
+        else
+            "qs_rms_norm_mlx_f32",
+        else => unreachable,
+    };
+}
+
 pub fn rmsNorm(
     dev: Device,
     cache: *PipelineCache,
@@ -440,9 +474,11 @@ pub fn rmsNorm(
         .has_weight = if (weight != null) 1 else 0,
     };
     const use_mlx = types.isMlxMathOrder();
-    const fn_name: [:0]const u8 = switch (x.dtype) {
-        .bfloat16 => if (use_mlx) "qs_rms_norm_mlx_bf16" else "qs_rms_norm_bf16",
-        .float32 => if (use_mlx) "qs_rms_norm_mlx_f32" else "qs_rms_norm_f32",
+    const fn_name: [:0]const u8 = if (use_mlx)
+        try selectRmsNormMlxKernel(x.dtype, H, x.byte_offset, out.byte_offset, if (weight) |w| w.byte_offset else null)
+    else switch (x.dtype) {
+        .bfloat16 => "qs_rms_norm_bf16",
+        .float32 => "qs_rms_norm_f32",
         else => return Error.InvalidDType,
     };
     const cuda = dev.vt.kind == .cuda;

@@ -996,7 +996,7 @@
         }
       }
     },
-    "qs_rms_norm_mlx_bf16[path=single_row_tail]": {
+    "qs_rms_norm_mlx_bf16_row": {
       "builtins": [
         {
           "mlx_param": "gid",
@@ -1025,38 +1025,16 @@
         }
       ],
       "domain": {
-        "and": [
-          {
-            "cmp": "<=",
-            "l": {
-              "ident": [
-                "p",
-                "H"
-              ]
-            },
-            "r": {
-              "num": 4096
-            }
-          },
-          {
-            "cmp": "!=",
-            "l": {
-              "binop": "%",
-              "l": {
-                "ident": [
-                  "p",
-                  "H"
-                ]
-              },
-              "r": {
-                "num": 4
-              }
-            },
-            "r": {
-              "num": 0
-            }
-          }
-        ]
+        "cmp": "<=",
+        "l": {
+          "ident": [
+            "p",
+            "H"
+          ]
+        },
+        "r": {
+          "num": 4096
+        }
       },
       "launch_grid": {
         "lsize_expr": {
@@ -1116,7 +1094,7 @@
       },
       "mlx_host_name": "rmsbfloat16",
       "mlx_kernel": "rms_single_row",
-      "qs_kernel": "qs_rms_norm_mlx_bf16",
+      "qs_kernel": "qs_rms_norm_mlx_bf16_row",
       "variants": {
         "unweighted": {
           "buffers": {
@@ -1546,7 +1524,7 @@
         }
       }
     },
-    "qs_rms_norm_mlx_f32[path=single_row_aligned]": {
+    "qs_rms_norm_mlx_f32_row": {
       "builtins": [
         {
           "mlx_param": "gid",
@@ -1644,7 +1622,293 @@
       },
       "mlx_host_name": "rmsfloat32",
       "mlx_kernel": "rms_single_row",
-      "qs_kernel": "qs_rms_norm_mlx_f32",
+      "qs_kernel": "qs_rms_norm_mlx_f32_row",
+      "variants": {
+        "unweighted": {
+          "buffers": {
+            "out": {
+              "qs_param": "out",
+              "row_slice": {
+                "binop": "*",
+                "l": {
+                  "ident": [
+                    "tgid"
+                  ]
+                },
+                "r": {
+                  "ident": [
+                    "p",
+                    "H"
+                  ]
+                }
+              }
+            },
+            "w": {
+              "const_buffer": {
+                "dtype": "float",
+                "len": 1,
+                "value": 1.0
+              },
+              "qs_unused_param": "w"
+            },
+            "x": {
+              "qs_param": "x",
+              "row_slice": {
+                "binop": "*",
+                "l": {
+                  "ident": [
+                    "tgid"
+                  ]
+                },
+                "r": {
+                  "ident": [
+                    "p",
+                    "H"
+                  ]
+                }
+              }
+            }
+          },
+          "preconditions": [
+            {
+              "cmp": "==",
+              "l": {
+                "ident": [
+                  "p",
+                  "has_weight"
+                ]
+              },
+              "r": {
+                "num": 0
+              }
+            },
+            {
+              "disjoint": [
+                "x",
+                "out"
+              ]
+            }
+          ],
+          "scalars": {
+            "axis_size": {
+              "ident": [
+                "p",
+                "H"
+              ]
+            },
+            "eps": {
+              "ident": [
+                "p",
+                "eps"
+              ]
+            },
+            "w_stride": {
+              "num": 0
+            }
+          }
+        },
+        "weighted": {
+          "buffers": {
+            "out": {
+              "qs_param": "out",
+              "row_slice": {
+                "binop": "*",
+                "l": {
+                  "ident": [
+                    "tgid"
+                  ]
+                },
+                "r": {
+                  "ident": [
+                    "p",
+                    "H"
+                  ]
+                }
+              }
+            },
+            "w": {
+              "qs_param": "w"
+            },
+            "x": {
+              "qs_param": "x",
+              "row_slice": {
+                "binop": "*",
+                "l": {
+                  "ident": [
+                    "tgid"
+                  ]
+                },
+                "r": {
+                  "ident": [
+                    "p",
+                    "H"
+                  ]
+                }
+              }
+            }
+          },
+          "preconditions": [
+            {
+              "cmp": "!=",
+              "l": {
+                "ident": [
+                  "p",
+                  "has_weight"
+                ]
+              },
+              "r": {
+                "num": 0
+              }
+            },
+            {
+              "disjoint": [
+                "x",
+                "w",
+                "out"
+              ]
+            }
+          ],
+          "scalars": {
+            "axis_size": {
+              "ident": [
+                "p",
+                "H"
+              ]
+            },
+            "eps": {
+              "ident": [
+                "p",
+                "eps"
+              ]
+            },
+            "w_stride": {
+              "num": 1
+            }
+          }
+        }
+      }
+    },
+    "qs_rms_norm_mlx_f32_row_vec4": {
+      "builtins": [
+        {
+          "mlx_param": "gid",
+          "qs_param": "tgid",
+          "role": "threadgroup_position_in_grid"
+        },
+        {
+          "mlx_param": "lid",
+          "qs_param": "tid",
+          "role": "thread_in_threadgroup"
+        },
+        {
+          "mlx_param": null,
+          "qs_param": "lsize",
+          "role": "threads_per_threadgroup"
+        },
+        {
+          "mlx_param": "simd_lane_id",
+          "qs_param": "lane",
+          "role": "thread_index_in_simdgroup"
+        },
+        {
+          "mlx_param": "simd_group_id",
+          "qs_param": "sgi",
+          "role": "simdgroup_index_in_threadgroup"
+        }
+      ],
+      "domain": {
+        "and": [
+          {
+            "cmp": "<=",
+            "l": {
+              "ident": [
+                "p",
+                "H"
+              ]
+            },
+            "r": {
+              "num": 4096
+            }
+          },
+          {
+            "cmp": "==",
+            "l": {
+              "binop": "%",
+              "l": {
+                "ident": [
+                  "p",
+                  "H"
+                ]
+              },
+              "r": {
+                "num": 4
+              }
+            },
+            "r": {
+              "num": 0
+            }
+          }
+        ]
+      },
+      "launch_grid": {
+        "lsize_expr": {
+          "args": [
+            {
+              "args": [
+                {
+                  "binop": "*",
+                  "l": {
+                    "num": 32
+                  },
+                  "r": {
+                    "args": [
+                      {
+                        "binop": "/",
+                        "l": {
+                          "ident": [
+                            "p",
+                            "H"
+                          ]
+                        },
+                        "r": {
+                          "num": 128
+                        }
+                      }
+                    ],
+                    "call": "ceil"
+                  }
+                },
+                {
+                  "num": 32
+                }
+              ],
+              "call": "max"
+            },
+            {
+              "num": 1024
+            }
+          ],
+          "call": "min"
+        },
+        "tgid_bound": {
+          "cmp": "<",
+          "l": {
+            "ident": [
+              "tgid"
+            ]
+          },
+          "r": {
+            "ident": [
+              "p",
+              "M"
+            ]
+          }
+        },
+        "threadgroup_dims": "1D"
+      },
+      "mlx_host_name": "rmsfloat32",
+      "mlx_kernel": "rms_single_row",
+      "qs_kernel": "qs_rms_norm_mlx_f32_row_vec4",
       "variants": {
         "unweighted": {
           "buffers": {
@@ -1814,5 +2078,5 @@
   "family": "norm_rope_softmax",
   "schema": "quicksilver/homology-binding-parsed/v1",
   "source": "targets/bindings/rms_norm.json",
-  "source_sha256": "3afe51520df52f9b0e01cfcd345bd912c5c0ea96b11f8a096cb8c8b69d4edb06"
+  "source_sha256": "f41a9c7098b9f033a1021b35deeb8d701809ee5cddfc76d0e7c4e4f9d90567ae"
 }

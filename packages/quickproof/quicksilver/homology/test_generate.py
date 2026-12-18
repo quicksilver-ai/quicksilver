@@ -1083,11 +1083,19 @@ class HomologyGenerateTests(unittest.TestCase):
         )
         self.assertEqual(looped["variants"]["unweighted"]["scalars"]["w_stride"], {"num": 0})
         self.assertEqual(
-            export["bindings"]["qs_rms_norm_mlx_bf16[path=single_row_tail]"]["domain"],
+            export["bindings"]["qs_rms_norm_mlx_f32_row_vec4"]["domain"],
             {"and": [
                 {"cmp": "<=", "l": p_h, "r": {"num": 4096}},
-                {"cmp": "!=", "l": {"binop": "%", "l": p_h, "r": {"num": 4}}, "r": {"num": 0}},
+                {"cmp": "==", "l": {"binop": "%", "l": p_h, "r": {"num": 4}}, "r": {"num": 0}},
             ]},
+        )
+        self.assertEqual(
+            export["bindings"]["qs_rms_norm_mlx_bf16_row"]["domain"],
+            {"cmp": "<=", "l": p_h, "r": {"num": 4096}},
+        )
+        self.assertEqual(
+            export["bindings"]["qs_rms_norm_mlx_f32_row"]["domain"],
+            {"cmp": "<=", "l": p_h, "r": {"num": 4096}},
         )
 
         # Unary minus, n-ary conjunction, and fail-closed serialisation of unknown nodes.

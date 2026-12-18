@@ -283,11 +283,10 @@ kernel void qs_rms_norm_bf16(
 }
 
 // Exact MLX-order RMSNorm for BF16 (`QUICKSILVER_MATH_ORDER=mlx`):
-// matches MLX `rms_norm.metal` (`N_READS=4`, `single_row` iff `H <= 4096` matching MLX
-// `normalization.cpp` `RMS_LOOPED_LIMIT` regardless of pointer alignment or `H % 4`,
-// contiguous lane reads, `simd_sum` reduction tree, `metal::precise::rsqrt`, and BF16 cast
-// before weight multiply). Uses vectorized `vec<bfloat16_t, 4>` loads/stores when 8B-aligned
-// with `H % 4 == 0`, and per-element register-cached loads/stores otherwise (still single-row).
+// matches MLX `rms_norm.metal` (`N_READS=4`, contiguous lane reads, `simd_sum`
+// reduction tree, `metal::precise::rsqrt`, and BF16 cast before weight multiply).
+// Single-pass `vec<bfloat16_t, 4>` register-cached fast path (when `H <= lsize * 4` and 8B-aligned)
+// eliminates the second DRAM read of `x` and skips TG barriers when `lsize <= 32`, staying 0-ULP exact.
 kernel void qs_rms_norm_mlx_bf16(
     const device bfloat16_t* x [[buffer(0)]],
     const device bfloat16_t* w [[buffer(1)]],
@@ -306,15 +305,14 @@ kernel void qs_rms_norm_mlx_bf16(
     threadgroup float local_inv_rms[1];
 
     const uint stride = lsize * 4u;
-    const bool vec4_aligned = ((p.H & 3u) == 0u) &&
+    const bool single_pass = (p.H <= stride) && ((p.H & 3u) == 0u) &&
         ((reinterpret_cast<ulong>(x_row) & 7ul) == 0ul) &&
         ((reinterpret_cast<ulong>(o_row) & 7ul) == 0ul) &&
         ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 7ul) == 0ul));
-    const uint path = (p.H <= 4096u) ? (vec4_aligned ? 0u : 1u) : 2u;
 
-    vec<bfloat16_t, 4> cached_x;
+    vec<bfloat16_t, 4> cached_x = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
     float acc = 0.0f;
-    if (path == 0u) {
+    if (single_pass) {
         const uint base = tid * 4u;
         if (base < p.H) {
             cached_x = *(const device vec<bfloat16_t, 4>*)(x_row + base);
@@ -322,21 +320,6 @@ kernel void qs_rms_norm_mlx_bf16(
             for (uint i = 0u; i < 4u; ++i) {
                 const float v = float(cached_x[i]);
                 acc += v * v;
-            }
-        }
-    } else if (path == 1u) {
-        const uint base = tid * 4u;
-        if (base < p.H) {
-            cached_x = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i) {
-                const uint h = base + i;
-                if (h < p.H) {
-                    const bfloat16_t xv = x_row[h];
-                    cached_x[i] = xv;
-                    const float v = float(xv);
-                    acc += v * v;
-                }
             }
         }
     } else {
@@ -370,7 +353,7 @@ kernel void qs_rms_norm_mlx_bf16(
         inv_rms = local_inv_rms[0];
     }
 
-    if (path == 0u) {
+    if (single_pass) {
         const uint base = tid * 4u;
         if (base < p.H) {
             vec<bfloat16_t, 4> ov;
@@ -387,29 +370,6 @@ kernel void qs_rms_norm_mlx_bf16(
                 }
             }
             *(device vec<bfloat16_t, 4>*)(o_row + base) = ov;
-        }
-    } else if (path == 1u) {
-        const uint base = tid * 4u;
-        if (base < p.H) {
-            if (p.has_weight != 0u) {
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    const uint h = base + i;
-                    if (h < p.H) {
-                        const bfloat16_t wi = w[h];
-                        const bfloat16_t out_v = wi * bfloat16_t(float(cached_x[i]) * inv_rms);
-                        o_row[h] = out_v;
-                    }
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    const uint h = base + i;
-                    if (h < p.H) {
-                        o_row[h] = bfloat16_t(float(cached_x[i]) * inv_rms);
-                    }
-                }
-            }
         }
     } else if (p.has_weight != 0u) {
         for (uint base = tid * 4u; base < p.H; base += stride) {
@@ -477,10 +437,8 @@ kernel void qs_rms_norm_f32(
 }
 
 // Exact MLX-order RMSNorm for float32 (`QUICKSILVER_MATH_ORDER=mlx`):
-// matches MLX `rms_norm.metal` (`N_READS=4`, `single_row` iff `H <= 4096` matching MLX
-// `normalization.cpp` `RMS_LOOPED_LIMIT` regardless of pointer alignment or `H % 4`,
-// contiguous lane reads, non-FMA `acc += v * v`, `simd_sum` reduction tree,
-// `metal::precise::rsqrt`, `w[h] * (x_row[h] * inv_rms)`).
+// matches MLX `rms_norm.metal` (`N_READS=4`, contiguous lane reads, non-FMA `acc += v * v`,
+// `simd_sum` reduction tree, `metal::precise::rsqrt`, `w[h] * (x_row[h] * inv_rms)`).
 kernel void qs_rms_norm_mlx_f32(
     const device float* x      [[buffer(0)]],
     const device float* w      [[buffer(1)]],
@@ -498,48 +456,15 @@ kernel void qs_rms_norm_mlx_f32(
     threadgroup float local_sums[32];
     threadgroup float local_inv_rms[1];
 
-    const uint stride = lsize * 4u;
-    const bool vec4_aligned = ((p.H & 3u) == 0u) &&
-        ((reinterpret_cast<ulong>(x_row) & 15ul) == 0ul) &&
-        ((reinterpret_cast<ulong>(o_row) & 15ul) == 0ul) &&
-        ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 15ul) == 0ul));
-    const uint path = (p.H <= 4096u) ? (vec4_aligned ? 0u : 1u) : 2u;
-
-    float4 cached_x;
     float acc = 0.0f;
-    if (path == 0u) {
-        const uint base = tid * 4u;
-        if (base < p.H) {
-            cached_x = *(const device float4*)(x_row + base);
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i) {
-                const float v = cached_x[i];
+    const uint stride = lsize * 4u;
+    for (uint base = tid * 4u; base < p.H; base += stride) {
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint h = base + i;
+            if (h < p.H) {
+                const float v = x_row[h];
                 acc += v * v;
-            }
-        }
-    } else if (path == 1u) {
-        const uint base = tid * 4u;
-        if (base < p.H) {
-            cached_x = float4(0.0f);
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i) {
-                const uint h = base + i;
-                if (h < p.H) {
-                    const float v = x_row[h];
-                    cached_x[i] = v;
-                    acc += v * v;
-                }
-            }
-        }
-    } else {
-        for (uint base = tid * 4u; base < p.H; base += stride) {
-            #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                const uint h = base + i;
-                if (h < p.H) {
-                    const float v = x_row[h];
-                    acc += v * v;
-                }
             }
         }
     }
@@ -557,46 +482,7 @@ kernel void qs_rms_norm_mlx_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_rms = local_inv_rms[0];
 
-    if (path == 0u) {
-        const uint base = tid * 4u;
-        if (base < p.H) {
-            float4 ov;
-            if (p.has_weight != 0u) {
-                const float4 wv = *(const device float4*)(w + base);
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    ov[i] = wv[i] * (cached_x[i] * inv_rms);
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    ov[i] = cached_x[i] * inv_rms;
-                }
-            }
-            *(device float4*)(o_row + base) = ov;
-        }
-    } else if (path == 1u) {
-        const uint base = tid * 4u;
-        if (base < p.H) {
-            if (p.has_weight != 0u) {
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    const uint h = base + i;
-                    if (h < p.H) {
-                        o_row[h] = w[h] * (cached_x[i] * inv_rms);
-                    }
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    const uint h = base + i;
-                    if (h < p.H) {
-                        o_row[h] = cached_x[i] * inv_rms;
-                    }
-                }
-            }
-        }
-    } else if (p.has_weight != 0u) {
+    if (p.has_weight != 0u) {
         for (uint base = tid * 4u; base < p.H; base += stride) {
             #pragma unroll
             for (uint i = 0u; i < 4u; ++i) {
@@ -617,6 +503,169 @@ kernel void qs_rms_norm_mlx_f32(
             }
         }
     }
+}
+
+// Single-row MLX-order RMSNorm template (`H <= 4096`, selected on the host by `ops.rmsNorm`).
+// Each dedicated entry point instantiates one compile-time path with zero runtime path branching.
+template <typename T, bool VEC4, bool SINGLE_SIMD_BROADCAST>
+inline void rms_mlx_single_row(
+    const device T* x,
+    const device T* w,
+    device T* out,
+    constant QsRmsNormParams& p,
+    threadgroup float* local_sums,
+    threadgroup float* local_inv_rms,
+    uint tgid,
+    uint tid,
+    uint lsize,
+    uint lane,
+    uint sgi) {
+    if (tgid >= p.M) return;
+    const device T* x_row = x + size_t(tgid) * size_t(p.H);
+    device T* o_row = out + size_t(tgid) * size_t(p.H);
+
+    const uint base = tid * 4u;
+    T cached_x[4];
+    float acc = 0.0f;
+    if (VEC4) {
+        if (base < p.H) {
+            const vec<T, 4> xv = *(const device vec<T, 4>*)(x_row + base);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                cached_x[i] = xv[i];
+                const float v = float(xv[i]);
+                acc += v * v;
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint h = base + i;
+            if (h < p.H) {
+                const T xv = x_row[h];
+                cached_x[i] = xv;
+                const float v = float(xv);
+                acc += v * v;
+            }
+        }
+    }
+
+    acc = simd_sum(acc);
+    float inv_rms;
+    if (SINGLE_SIMD_BROADCAST) {
+        if (lsize <= 32u) {
+            inv_rms = simd_broadcast(metal::precise::rsqrt(acc / float(p.H) + p.eps), 0u);
+        } else {
+            if (sgi == 0u) local_sums[lane] = 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0u) local_sums[sgi] = acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgi == 0u) {
+                const float total = simd_sum(local_sums[lane]);
+                if (lane == 0u) {
+                    local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            inv_rms = local_inv_rms[0];
+        }
+    } else {
+        (void)lsize;
+        if (sgi == 0u) local_sums[lane] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) local_sums[sgi] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            const float total = simd_sum(local_sums[lane]);
+            if (lane == 0u) {
+                local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv_rms = local_inv_rms[0];
+    }
+
+    if (VEC4) {
+        if (base < p.H) {
+            vec<T, 4> ov;
+            if (p.has_weight != 0u) {
+                const vec<T, 4> wv = *(const device vec<T, 4>*)(w + base);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = wv[i] * T(float(cached_x[i]) * inv_rms);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = T(float(cached_x[i]) * inv_rms);
+                }
+            }
+            *(device vec<T, 4>*)(o_row + base) = ov;
+        }
+    } else {
+        if (p.has_weight != 0u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    o_row[h] = w[h] * T(float(cached_x[i]) * inv_rms);
+                }
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    o_row[h] = T(float(cached_x[i]) * inv_rms);
+                }
+            }
+        }
+    }
+}
+
+kernel void qs_rms_norm_mlx_bf16_row(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device bfloat16_t* w [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lsize                 [[threads_per_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float local_sums[32];
+    threadgroup float local_inv_rms[1];
+    rms_mlx_single_row<bfloat16_t, false, true>(x, w, out, p, local_sums, local_inv_rms, tgid, tid, lsize, lane, sgi);
+}
+
+kernel void qs_rms_norm_mlx_f32_row_vec4(
+    const device float* x      [[buffer(0)]],
+    const device float* w      [[buffer(1)]],
+    device float* out          [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lsize                 [[threads_per_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float local_sums[32];
+    threadgroup float local_inv_rms[1];
+    rms_mlx_single_row<float, true, false>(x, w, out, p, local_sums, local_inv_rms, tgid, tid, lsize, lane, sgi);
+}
+
+kernel void qs_rms_norm_mlx_f32_row(
+    const device float* x      [[buffer(0)]],
+    const device float* w      [[buffer(1)]],
+    device float* out          [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lsize                 [[threads_per_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float local_sums[32];
+    threadgroup float local_inv_rms[1];
+    rms_mlx_single_row<float, false, false>(x, w, out, p, local_sums, local_inv_rms, tgid, tid, lsize, lane, sgi);
 }
 
 // ---------------------------------------------------------------------------
