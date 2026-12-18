@@ -192,9 +192,24 @@ pub fn isSafeRelPath(p: []const u8) bool {
     return true;
 }
 
+/// Matches `.git` metadata directory aliases refused by git itself on case-insensitive / NTFS filesystems:
+/// case-insensitive `.git` (with any trailing dots or ASCII spaces, e.g. `.GIT`, `.git.`, `.git `)
+/// and 8.3 short names `git~<digits>` (case-insensitive, with optional trailing dots or spaces).
+fn isGitMetadataSegment(seg: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, seg, ". ");
+    if (std.ascii.eqlIgnoreCase(trimmed, ".git")) return true;
+    if (trimmed.len >= 5 and std.ascii.eqlIgnoreCase(trimmed[0..4], "git~")) {
+        for (trimmed[4..]) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 /// Validates safe monorepo/archive `subdir` paths strictly against path traversal and git pathspec injection:
 /// rejects empty/overlong paths, leading `/` or `-`, `\`, NUL/control chars, `:`, empty segments (`//` or trailing `/`),
-/// `.` / `..` segments, and `.git` metadata directory targeting.
+/// `.` / `..` segments, and `.git` metadata directory targeting (case-insensitive, trailing dots/spaces, and `git~<digits>`).
 pub fn isSafeSubdir(p: []const u8) bool {
     if (p.len == 0 or p.len > 512) return false;
     if (p[0] == '/' or p[0] == '-') return false;
@@ -206,7 +221,7 @@ pub fn isSafeSubdir(p: []const u8) bool {
         if (seg.len == 0 or
             std.mem.eql(u8, seg, ".") or
             std.mem.eql(u8, seg, "..") or
-            std.mem.eql(u8, seg, ".git"))
+            isGitMetadataSegment(seg))
         {
             return false;
         }
