@@ -410,27 +410,7 @@ private def emitMutationTarget (thmName : Name) : CoreM Unit := do
     throwError "missing declaration range for theorem '{thmName}'"
 
 run_cmd do
-  let registryPath := ((← IO.getEnv "QP_CAVEATS_REGISTRY").filter (!·.isEmpty)).getD "targets/caveats.json"
-  -- Clear any pre-existing QP_AUDIT_OUT file up front so a stale output from an earlier run
-  -- can never survive a hard error or parse failure. An output path that is one of the inputs is
-  -- refused first: clearing it would delete that input.
   let auditOutPath? := (← IO.getEnv "QP_AUDIT_OUT").filter (!·.isEmpty)
-  if let some outPath := auditOutPath? then
-    if ← System.FilePath.pathExists outPath then
-      let outReal ← IO.FS.realPath outPath
-      let mut inputs := #[("QP_CAVEATS_REGISTRY", registryPath)]
-      for var in ["QP_INPUT", "QP_LEDGER", "QP_GENERATED", "QP_CAVEAT_TESTS",
-          "QP_VERIFIED_DEVICE_FRAGMENTS", "QP_PROOF_GATE"] do
-        if let some p := (← IO.getEnv var).filter (!·.isEmpty) then inputs := inputs.push (var, p)
-      for (var, p) in inputs do
-        if (← System.FilePath.pathExists p) && (← IO.FS.realPath p) == outReal then
-          throwError "AUDIT INTEGRITY ERROR: QP_AUDIT_OUT '{outPath}' is the input {var}; not deleting it"
-    try
-      IO.FS.removeFile outPath
-    catch _ =>
-      pure ()
-    if ← System.FilePath.pathExists outPath then
-      throwError "AUDIT INTEGRITY ERROR: unable to clear pre-existing QP_AUDIT_OUT '{outPath}'"
 
   let env ← getEnv
   let allowed := [`propext, `Classical.choice, `Quot.sound]
@@ -478,6 +458,7 @@ run_cmd do
   let ledger := ledgerWithKeys.map Prod.fst
   let generated := genWithKeys.map Prod.fst
 
+  let registryPath := ((← IO.getEnv "QP_CAVEATS_REGISTRY").filter (!·.isEmpty)).getD "targets/caveats.json"
   let registryRaw ← IO.FS.readFile registryPath
   let caveatRegistry ← match parseCaveatRegistryJson registryRaw with
     | .ok v => pure v
@@ -571,7 +552,13 @@ run_cmd do
   -- Write structured JSON audit output only after all integrity checks pass, before exiting
   -- non-zero on unverified/refuted rows so receipt_v2.rb gets full structured metadata.
   if let some outPath := auditOutPath? then
-    IO.FS.writeFile outPath ((Json.arr jsonRows).pretty ++ "\n")
+    -- The audit only ever creates a new file (O_CREAT | O_EXCL). Anything already at the path (a
+    -- stale output, an input, a hardlink or symlink to one, a directory) fails the run and is never
+    -- opened, deleted or truncated.
+    try
+      IO.FS.withFile outPath .writeNew (·.putStr ((Json.arr jsonRows).pretty ++ "\n"))
+    catch e =>
+      throwError "AUDIT INTEGRITY ERROR: QP_AUDIT_OUT '{outPath}' must be a new path: {e.toMessageData}"
 
   if refutedCount > 0 then
     throwError "REFUTED: {refutedCount} obligation(s) failed claim or hash check ({provedCount} of {report.obligations.size} proved, {unverifiedCount} unverified)"

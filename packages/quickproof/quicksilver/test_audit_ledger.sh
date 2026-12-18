@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fail-closed regression suite for Audit.lean (L03, ledger/caveat/provenance gates, stale QP_AUDIT_OUT removal).
+# Fail-closed regression suite for Audit.lean (L03, ledger/caveat/provenance gates, QP_AUDIT_OUT is only ever a new file).
 set -euo pipefail
 
 DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,13 +36,12 @@ expect_fail() {
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# 1 & 2. L03 checks directly on repo tree (plus stale QP_AUDIT_OUT cleanup on early error).
-echo '[{"status":"proved","stale":true}]' > "$work/stale_early.audit.json"
+# 1 & 2. L03 checks directly on repo tree. An early error writes no QP_AUDIT_OUT.
 expect_fail l03_unset_qp_input "INCOMPLETE: QP_INPUT unset" \
-  env -u QP_INPUT -u QP_LEDGER -u QP_GENERATED QP_AUDIT_OUT="$work/stale_early.audit.json" \
+  env -u QP_INPUT -u QP_LEDGER -u QP_GENERATED QP_AUDIT_OUT="$work/early.audit.json" \
   "$LAKE_BIN" env lean Audit.lean
-test ! -e "$work/stale_early.audit.json"
-echo "OK stale_audit_out_removed_on_early_error"
+test ! -e "$work/early.audit.json"
+echo "OK early_error_writes_no_audit_out"
 
 expect_fail l03_missing_stock "missing theorem QuicksilverProofs.MathOrder.stock_rms_order" \
   env -u QP_LEDGER -u QP_GENERATED QP_INPUT="$work" "$LAKE_BIN" env lean Audit.lean
@@ -432,13 +431,12 @@ cat > "$work/proof_gate_mismatch_run.json" <<EOF
   ]
 }
 EOF
-cp "$work/ir_proved.audit.json" "$work/ir_bad_pg.audit.json"
 expect_fail reject_pg_mismatched_record_run "!= top-level" \
   env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_proved.json" QP_GENERATED="$work/ir_gen.json" \
   QP_PROOF_GATE="$work/proof_gate_mismatch_run.json" \
   QP_AUDIT_OUT="$work/ir_bad_pg.audit.json" "$LAKE_BIN" env lean Audit.lean
 test ! -e "$work/ir_bad_pg.audit.json"
-echo "OK reject_pg_mismatched_record_run_removes_stale_json"
+echo "OK reject_pg_mismatched_record_run_writes_no_json"
 
 # 11b. Headless CI (no device fragments) -> stays unverified, emits structured JSON with caveats, exits non-zero.
 expect_fail ir_equiv_headless_no_device "INCOMPLETE: 1 obligation(s) unverified" \
@@ -530,18 +528,27 @@ expect_fail reject_caller_attestation_on_ci_test "forbidden on a QP_CAVEAT_TESTS
   QP_AUDIT_COMMIT_SHA="$COMMIT_SHA" QP_AUDIT_WORKFLOW_IDENTITY="$WF_ID" QP_AUDIT_RUN_ID="$RUN_ID" \
   "$LAKE_BIN" env lean Audit.lean
 
-# QP_AUDIT_OUT naming an input (directly or through a symlink) is refused before anything is
-# deleted, and the input survives.
-cp "$work/ir_ledger_proved.json" "$work/ledger_as_out.json"
-ln -s "$work/ledger_as_out.json" "$work/ledger_link.json"
-for out in ledger_as_out.json ledger_link.json; do
-  expect_fail "reject_audit_out_is_input_$out" "QP_AUDIT_OUT '$work/$out' is the input QP_LEDGER" \
-    env QP_INPUT="$work" QP_LEDGER="$work/ledger_as_out.json" QP_GENERATED="$work/ir_gen.json" \
-    QP_AUDIT_OUT="$work/$out" "$LAKE_BIN" env lean Audit.lean
-  cmp -s "$work/ir_ledger_proved.json" "$work/ledger_as_out.json" ||
-    { echo "FAIL ($out): QP_AUDIT_OUT deleted or changed the input" >&2; exit 1; }
+# The audit only ever creates a new QP_AUDIT_OUT. Whatever already exists there fails the run and
+# is left exactly as it was: a stale output, the ledger itself, a hardlink or symlink to it, a file
+# inside QP_INPUT, a dangling symlink, a directory.
+out_forms=$work/out_forms
+mkdir -p "$out_forms/dir"
+cp "$work/ir_ledger_proved.json" "$out_forms/ledger.json"
+echo '[{"status":"proved","stale":true}]' > "$out_forms/stale.json"
+ln "$out_forms/ledger.json" "$out_forms/hardlink.json"
+ln -s "$out_forms/ledger.json" "$out_forms/symlink.json"
+ln -s "$out_forms/nowhere.json" "$out_forms/dangling.json"
+cp QuicksilverProofs/MathOrder.lean "$out_forms/MathOrder.lean"
+snapshot() { (cd "$out_forms" && ls -l && shasum -a 256 ledger.json stale.json MathOrder.lean); }
+before=$(snapshot)
+for out in stale.json ledger.json hardlink.json symlink.json dangling.json MathOrder.lean dir; do
+  expect_fail "audit_out_exists_$out" "QP_AUDIT_OUT '$out_forms/$out' must be a new path" \
+    env QP_INPUT="$out_forms" QP_LEDGER="$out_forms/ledger.json" QP_GENERATED="$work/ir_gen.json" \
+    QP_AUDIT_OUT="$out_forms/$out" "$LAKE_BIN" env lean Audit.lean
+  [[ $(snapshot) == "$before" ]] ||
+    { echo "FAIL ($out): an existing QP_AUDIT_OUT path or an input changed" >&2; exit 1; }
 done
-echo "OK audit_out_input_survives"
+echo "OK audit_out_existing_paths_untouched"
 
 cat > "$work/forged_ci_device_kind.json" <<EOF
 {
@@ -706,7 +713,7 @@ assert r["caveat_notes"] == ["nan_only_difference: payload differs under ref:rho
 PY
 echo "OK ir_equiv_unverified_first_diff_json"
 
-# 11g. Stale QP_AUDIT_OUT MUST be deleted when a subsequent run hits a hard error (#329 blocker).
+# 11g. A hard error writes no QP_AUDIT_OUT.
 cat > "$work/ir_ledger_bad_ir.json" <<EOF
 [{
   "id": "rms_norm_bf16/looped/H8192_ls1024_w1_res0",
@@ -728,13 +735,11 @@ cat > "$work/ir_ledger_bad_ir.json" <<EOF
   }
 }]
 EOF
-cp "$work/ir_proved.audit.json" "$work/ir_bad.audit.json"
-test -s "$work/ir_bad.audit.json"
 expect_fail ir_equiv_qs_hash_mismatch "STALE HASH / RE-CHECK REQUIRED" \
   env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_bad_ir.json" QP_GENERATED="$work/ir_gen.json" \
   QP_AUDIT_OUT="$work/ir_bad.audit.json" "$LAKE_BIN" env lean Audit.lean
 test ! -e "$work/ir_bad.audit.json"
-echo "OK ir_equiv_qs_hash_mismatch_removes_stale_json"
+echo "OK ir_equiv_qs_hash_mismatch_writes_no_json"
 
 cat > "$work/ir_ledger_bad_key.json" <<EOF
 [{
@@ -758,11 +763,10 @@ cat > "$work/ir_ledger_bad_key.json" <<EOF
   }
 }]
 EOF
-cp "$work/ir_proved.audit.json" "$work/ir_bad_key.audit.json"
 expect_fail ir_equiv_key_hash_mismatch "key.qs_ir_sha256" \
   env QP_INPUT="$work" QP_LEDGER="$work/ir_ledger_bad_key.json" QP_GENERATED="$work/ir_gen.json" \
   QP_AUDIT_OUT="$work/ir_bad_key.audit.json" "$LAKE_BIN" env lean Audit.lean
 test ! -e "$work/ir_bad_key.audit.json"
-echo "OK ir_equiv_key_hash_mismatch_removes_stale_json"
+echo "OK ir_equiv_key_hash_mismatch_writes_no_json"
 
 echo "ALL AUDIT.LEAN FAIL-CLOSED CHECKS OK"
