@@ -4344,6 +4344,97 @@ test "quickpack.fetcher: writeFileNoFollow refuses symlink target, symlinked par
     try std.testing.expectEqualStrings("EXTERNAL-SECRET\n", abs_secret_after);
 }
 
+test "quickpack.runner: qpk run exports dep env and entrypoints only for dependencies matching active endpoint" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const runner = @import("runner.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // Project manifest: one dep restricted to `metal` (with entrypoints), one unrestricted dep
+    // (`cpu` matches all endpoints), and one dep restricted to `cuda`.
+    const manifest_yaml =
+        \\package:
+        \\  name: runner-consumer
+        \\  version: 0.1.0
+        \\scripts:
+        \\  dump: 'env | sort > dump.env'
+        \\kernels:
+        \\  turbonax:
+        \\    source: path
+        \\    path: ./fixtures/turbonax
+        \\    endpoints: [metal]
+        \\    entrypoints:
+        \\      metal:
+        \\        library: zig-out/lib/libturbonax.dylib
+        \\        symbol: qs_plugin_init
+        \\libs:
+        \\  commonlib:
+        \\    source: path
+        \\    path: ./fixtures/commonlib
+        \\    entrypoints:
+        \\      cpu:
+        \\        library: zig-out/lib/libcommonlib.so
+        \\        symbol: qs_common_init
+        \\  cudalib:
+        \\    source: path
+        \\    path: ./fixtures/cudalib
+        \\    endpoints: [cuda]
+        \\    entrypoints:
+        \\      cuda:
+        \\        library: zig-out/lib/libcudalib.so
+        \\        symbol: qs_cuda_init
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = manifest_yaml });
+    var m = try manifest.Manifest.parseFromYaml(alloc, manifest_yaml);
+    defer m.deinit();
+
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const project_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cwd, root });
+    defer alloc.free(project_dir);
+    const group = try alloc.dupeSentinel(u8, project_dir, 0);
+    defer alloc.free(group);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(group.ptr));
+    defer _ = std.c.chdir(cwd.ptr);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", root);
+
+    // Run `qpk run --endpoint cpu dump`: only deps matching `cpu` may be exported.
+    const rc = try runner.runScriptWithOverrides(alloc, io, &env, &m, "dump", &.{}, "cpu", null, null, null);
+    try std.testing.expectEqual(@as(u8, 0), rc);
+
+    const dump_path = try std.fmt.allocPrint(alloc, "{s}/dump.env", .{project_dir});
+    defer alloc.free(dump_path);
+    const dump = try std.Io.Dir.cwd().readFileAlloc(io, dump_path, alloc, .limited(256 * 1024));
+    defer alloc.free(dump);
+
+    // Control: the dep matching `cpu` IS exported (and resolves its entrypoint).
+    try std.testing.expect(envHasKey(dump, "QPK_LIB_COMMONLIB"));
+    try std.testing.expect(envHasKey(dump, "QPK_ENTRY_COMMONLIB_LIB"));
+    try std.testing.expect(envHasKey(dump, "QPK_ENTRY_COMMONLIB_SYMBOL"));
+    // Excluded deps: restricted to `metal` / `cuda`, so none of their vars may be exported.
+    try std.testing.expect(!envHasKey(dump, "QPK_KERNEL_TURBONAX"));
+    try std.testing.expect(!envHasKey(dump, "QPK_ENTRY_TURBONAX_LIB"));
+    try std.testing.expect(!envHasKey(dump, "QPK_ENTRY_TURBONAX_SYMBOL"));
+    try std.testing.expect(!envHasKey(dump, "QPK_LIB_CUDALIB"));
+    try std.testing.expect(!envHasKey(dump, "QPK_ENTRY_CUDALIB_LIB"));
+    try std.testing.expect(!envHasKey(dump, "QPK_ENTRY_CUDALIB_SYMBOL"));
+}
+
+fn envHasKey(text: []const u8, key: []const u8) bool {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, key) and line.len > key.len and line[key.len] == '=') return true;
+    }
+    return false;
+}
+
 test {
     std.testing.refAllDecls(yaml);
     std.testing.refAllDecls(scanner);
