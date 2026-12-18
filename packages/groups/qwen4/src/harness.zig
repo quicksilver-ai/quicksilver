@@ -92,7 +92,7 @@ pub fn recordRanId(id: []const u8, pairs: usize) void {
             return;
         }
     }
-    unreachable;
+    @panic("qwen4_fus: unknown class-A row id");
 }
 
 /// Returns true iff the #525 stock MLX wheel oracle directory is provided via `QS_MLX_WHEEL_ORACLE`.
@@ -232,20 +232,20 @@ pub const Rng = struct {
         return z ^ (z >> 31);
     }
 
-    /// Deterministic float in `[-1, 1]` (normal) or wide dynamic range `[-50, 50]` with sub-unit entries.
+    pub fn nextUnitF32(self: *Rng) f32 {
+        const bits = self.nextU64() >> 40; // 24-bit mantissa
+        const u: f32 = @as(f32, @floatFromInt(bits)) / @as(f32, @floatFromInt(@as(u32, 1) << 24));
+        return u * 2.0 - 1.0;
+    }
+
+    /// Deterministic float matching `llm-test-infra#16` (`470993c`): Irwin-Hall normal or wide [1e-4..1e2].
     pub fn nextF32(self: *Rng, dist: Dist) f32 {
-        const u: u32 = @truncate(self.nextU64() >> 40);
-        const unit = (@as(f32, @floatFromInt(u)) / 16777216.0) * 2.0 - 1.0;
         return switch (dist) {
-            .normal => unit,
+            .normal => (self.nextUnitF32() + self.nextUnitF32() + self.nextUnitF32()) * 0.85,
             .wide => blk: {
-                const bucket = self.nextU64() & 7;
-                break :blk switch (bucket) {
-                    0 => unit * 48.0,
-                    1 => unit * 1e-3,
-                    2 => 0.0,
-                    else => unit * 6.5,
-                };
+                const exp_pick: u32 = @intCast(self.nextU64() % 7);
+                const scales = [_]f32{ 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0 };
+                break :blk self.nextUnitF32() * scales[exp_pick];
             },
         };
     }
@@ -322,8 +322,8 @@ pub fn makePositiveScaleF32(dev: qs.Device, shape: []const i32, seed: u64, dist:
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(f32).?;
     for (dst) |*v| {
-        const raw = @abs(rng.nextF32(dist));
-        v.* = if (dist == .wide) (0.005 + raw * 0.25) else (0.01 + raw * 0.05);
+        const mag = @abs(rng.nextF32(dist));
+        v.* = @max(mag * 0.05, 1e-4);
     }
     return ot;
 }
@@ -355,11 +355,34 @@ pub fn makeU64(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
     return ot;
 }
 
+pub fn makeU32(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .uint32);
+    var rng = Rng.init(seed);
+    const dst = ot.tensor.hostSlice(u32).?;
+    for (dst) |*v| v.* = @truncate(rng.nextU64());
+    return ot;
+}
+
 pub fn makeU32Mod(dev: qs.Device, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
     var ot = try allocOut(dev, shape, .uint32);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(u32).?;
     for (dst) |*v| v.* = @intCast(rng.nextU64() % mod);
+    return ot;
+}
+
+pub fn makeI32Mod(dev: qs.Device, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .int32);
+    var rng = Rng.init(seed);
+    const dst = ot.tensor.hostSlice(i32).?;
+    for (dst) |*v| v.* = @intCast(rng.nextU64() % mod);
+    return ot;
+}
+
+pub fn makeF32Fill(dev: qs.Device, shape: []const i32, val: f32) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .float32);
+    const dst = ot.tensor.hostSlice(f32).?;
+    for (dst) |*v| v.* = val;
     return ot;
 }
 
@@ -418,7 +441,7 @@ pub fn makeBoolMask(dev: qs.Device, len: i32, seed: u64) !OwnedTensor {
     var ot = try allocOut(dev, &.{len}, .bool_);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(u8).?;
-    for (dst) |*v| v.* = if ((rng.nextU64() & 15) == 0) 1 else 0;
+    for (dst) |*v| v.* = if ((rng.nextU64() % 20) == 0) 1 else 0;
     return ot;
 }
 
@@ -463,18 +486,21 @@ pub const BitCmp = struct {
     same: bool,
     first_mismatch_byte: ?usize = null,
     total_bytes: usize = 0,
+    ctrl_sha: [32]u8 = @splat(0),
 };
 
 pub fn compareBytesBitExact(a: []const u8, b: []const u8) BitCmp {
+    var ctrl_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(a, &ctrl_sha, .{});
     if (a.len != b.len) {
-        return .{ .same = false, .first_mismatch_byte = @min(a.len, b.len), .total_bytes = @max(a.len, b.len) };
+        return .{ .same = false, .first_mismatch_byte = @min(a.len, b.len), .total_bytes = @max(a.len, b.len), .ctrl_sha = ctrl_sha };
     }
     for (a, b, 0..) |ba, bb, idx| {
         if (ba != bb) {
-            return .{ .same = false, .first_mismatch_byte = idx, .total_bytes = a.len };
+            return .{ .same = false, .first_mismatch_byte = idx, .total_bytes = a.len, .ctrl_sha = ctrl_sha };
         }
     }
-    return .{ .same = true, .first_mismatch_byte = null, .total_bytes = a.len };
+    return .{ .same = true, .first_mismatch_byte = null, .total_bytes = a.len, .ctrl_sha = ctrl_sha };
 }
 
 pub fn compareTensorsBitExact(a: OwnedTensor, b: OwnedTensor) BitCmp {
@@ -482,10 +508,16 @@ pub fn compareTensorsBitExact(a: OwnedTensor, b: OwnedTensor) BitCmp {
 }
 
 pub fn mergeCmp(a: BitCmp, b: BitCmp) BitCmp {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(&a.ctrl_sha);
+    h.update(&b.ctrl_sha);
+    var merged_sha: [32]u8 = undefined;
+    h.final(&merged_sha);
     return .{
         .same = a.same and b.same,
         .first_mismatch_byte = a.first_mismatch_byte orelse b.first_mismatch_byte,
         .total_bytes = a.total_bytes + b.total_bytes,
+        .ctrl_sha = merged_sha,
     };
 }
 
@@ -541,9 +573,10 @@ pub const ParityRunner = struct {
         try run_ctrl(ctx);
         try run_cand(ctx);
         const cmp = check_last(ctx);
+        const sha_hex = std.fmt.bytesToHex(cmp.ctrl_sha, .lower);
         std.debug.print(
-            "PARITYROW key={s} dtype={s} arm=candidate_stub bits={s} bytes={d}\n",
-            .{ key, dtype, if (cmp.same) "same" else "differ", cmp.total_bytes },
+            "PARITYROW key={s} dtype={s} arm=candidate_stub bits={s} bytes={d} ctrl_sha={s}\n",
+            .{ key, dtype, if (cmp.same) "same" else "differ", cmp.total_bytes, sha_hex },
         );
         if (!cmp.same) {
             std.debug.print(

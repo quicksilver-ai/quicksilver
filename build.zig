@@ -1259,10 +1259,15 @@ pub fn build(b: *std.Build) void {
     const qwen4_bench_step = b.step("qwen4-fus-bench", "Run Qwen4 26-row interleaved A/B timing + PIPEINFO suite (requires -Dmicrobench)");
     const qwen4_bench_build_step = b.step("qwen4-fus-bench-build", "Build the qwen4-fus-bench test binary (requires -Dmicrobench)");
     if (microbench_dir) |mb_dir| {
-        // Fail closed unless the supplied llm-test-infra checkout is at the exact pinned commit.
+        // Fail closed unless the supplied llm-test-infra checkout is at the exact pinned commit
+        // AND has a clean microbench/ tree (no modified tracked files under microbench/).
         const check_mb_pin = b.addSystemCommand(&.{ "git", "-C", mb_dir, "rev-parse", "HEAD" });
         check_mb_pin.expectStdOutEqual(qwen4_llm_test_infra_pin ++ "\n");
         check_mb_pin.has_side_effects = true;
+        const check_mb_clean = b.addSystemCommand(&.{ "git", "-C", mb_dir, "status", "--porcelain", "--untracked-files=no", "--", "microbench" });
+        check_mb_clean.expectStdOutEqual("");
+        check_mb_clean.has_side_effects = true;
+        check_mb_clean.step.dependOn(&check_mb_pin.step);
 
         const mb_core_mod = b.createModule(.{
             .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ mb_dir, "microbench/core.zig" }) },
@@ -1292,7 +1297,7 @@ pub fn build(b: *std.Build) void {
             .name = "qwen4-fus-bench",
             .root_module = qwen4_bench_mod,
         });
-        qwen4_bench_tests.step.dependOn(&check_mb_pin.step);
+        qwen4_bench_tests.step.dependOn(&check_mb_clean.step);
         const run_qwen4_bench = b.addRunArtifact(qwen4_bench_tests);
         run_qwen4_bench.has_side_effects = true;
         qwen4_bench_step.dependOn(&run_qwen4_bench.step);

@@ -187,15 +187,16 @@ pub fn launchGemvH8PreRotatedServed(
     n: i32,
     k: i32,
     nsg: i32,
+    row_scale: bool,
 ) !void {
-    // Matches resolveGemvFastMode(raw_mode=4, m, n, k, from_env=true) at hint8_gemv.zig:L228-L245.
+    // Matches resolveGemvFastMode(raw_mode=4, m, n, k, from_env=true) + resolveRowBBlk at hint8_gemv.zig:L228-L245,L539-L544.
     const fast_mode: u8 = blk: {
         if (m < 1 or m > 8 or n < 2048 or k < 2048) break :blk 0;
         if (n >= 65536 and m <= 6) break :blk 1;
         if (m == 1 and n < 65536) break :blk 3;
         break :blk 0;
     };
-    const b_blk: i32 = 256;
+    const b_blk: i32 = if (row_scale and m >= 4 and @rem(k, 128) == 0) 128 else 256;
     const eff_nsg: i32 = switch (fast_mode) {
         1, 3 => 4,
         else => nsg,
@@ -206,7 +207,14 @@ pub fn launchGemvH8PreRotatedServed(
     const tg_x: i32 = eff_nsg * 32;
     const grid_x: i32 = @divTrunc(n + bn - 1, bn) * tg_x;
 
-    const src: []const u8 = switch (fast_mode) {
+    const src: []const u8 = if (row_scale) switch (fast_mode) {
+        1 => "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n#define GEMV_NSG 4\n#define GEMV_RPT 2\n#define GEMV_PAIR 0\n#define GEMV_SMEM_X 0\n" ++ SRC_TNX_HINT8_GEMV,
+        3 => "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n#define GEMV_NSG 4\n#define GEMV_RPT 1\n#define GEMV_PAIR 1\n#define GEMV_SMEM_X 0\n" ++ SRC_TNX_HINT8_GEMV,
+        else => if (nsg == 2)
+            "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n#define GEMV_NSG 2\n" ++ SRC_TNX_HINT8_GEMV
+        else
+            "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n#define GEMV_NSG 4\n" ++ SRC_TNX_HINT8_GEMV,
+    } else switch (fast_mode) {
         1 => "#define HINT8_STEP 2\n#define IS_ROW_MODE 0\n#define GEMV_NSG 4\n#define GEMV_RPT 2\n#define GEMV_PAIR 0\n#define GEMV_SMEM_X 0\n" ++ SRC_TNX_HINT8_GEMV,
         3 => "#define HINT8_STEP 2\n#define IS_ROW_MODE 0\n#define GEMV_NSG 4\n#define GEMV_RPT 1\n#define GEMV_PAIR 1\n#define GEMV_SMEM_X 0\n" ++ SRC_TNX_HINT8_GEMV,
         else => if (nsg == 2)
@@ -214,7 +222,11 @@ pub fn launchGemvH8PreRotatedServed(
         else
             "#define HINT8_STEP 2\n#define IS_ROW_MODE 0\n#define GEMV_NSG 4\n" ++ SRC_TNX_HINT8_GEMV,
     };
-    const kname: []const u8 = switch (fast_mode) {
+    const kname: []const u8 = if (row_scale) switch (fast_mode) {
+        1 => "tnx_hint8_gemv_row_fast1",
+        3 => "tnx_hint8_gemv_row_fast3",
+        else => if (nsg == 2) "tnx_hint8_gemv_row_nsg2" else "tnx_hint8_gemv_row_nsg4",
+    } else switch (fast_mode) {
         1 => "tnx_hint8_gemv_blk_fast1",
         3 => "tnx_hint8_gemv_blk_fast3",
         else => if (nsg == 2) "tnx_hint8_gemv_blk_nsg2" else "tnx_hint8_gemv_blk_nsg4",
@@ -248,8 +260,8 @@ pub fn launchGemvH8PreRotatedServed(
 
 // ── 3. LIN-03: gemvW8a16B256PreRotated (NAX MPP, served w8a16CfgForShape) ────
 // Source: davidtai/turbonax@9392872:src/w8a8/hint8_w8a16_b256.zig:L24-L26,L168-L224,L387-L408
-// Served config (plugins/qwen4_hint8/src/hint8_linear.zig:L294-L303):
-//   N <= 2048 -> bn=32, ks=4; else -> bn=64, ks=2 (bm=16 default).
+// Served config (plugins/qwen4_hint8/src/hint8_linear.zig:L337-L341):
+//   N <= 4096 -> bn=32, ks=4; else -> bn=64, ks=2 (bm=16 default).
 // Grid: (ceil(N/bn) * (bn/32)*ks*32, ceil(M/16), 1), TG: ((bn/32)*ks*32, 1, 1).
 
 pub fn launchGemvW8a16B256PreRotated(
@@ -264,8 +276,8 @@ pub fn launchGemvW8a16B256PreRotated(
     m: i32,
     n: i32,
 ) !void {
-    const bn: i32 = if (n <= 2048) 32 else 64;
-    const ks: i32 = if (n <= 2048) 4 else 2;
+    const bn: i32 = if (n <= 4096) 32 else 64;
+    const ks: i32 = if (n <= 4096) 4 else 2;
     const bm: i32 = 16;
     const cb_per_tg: i32 = @divExact(bn, 32);
     const tg_threads: i32 = cb_per_tg * ks * 32;
@@ -514,7 +526,7 @@ pub fn launchMoeGemvStage1B256(
 // Source (group): davidtai/turbonax@9392872:src/w8a8/hint8_moe_fused.zig:L1591-L1615,L2045-L2147
 //   Grid: (256, 1, 1), TG: (256, 1, 1).
 // Source (gemv): davidtai/turbonax@9392872:src/hint4l/moe.zig:L2693-L2750,L7557-L7725
-//   Served: GRP_FAST=1, S2_REUSE=2 (for !is_stage1, K=512), M17_CNT1_FAST=1.
+//   Served: GRP_FAST=1, GRP_S2_ITERS=2, S2_REUSE=2 (for !is_stage1, K=512, total_pairs>=32), S1_REUSE=0, M17_CNT1_FAST=0.
 //   Grid: (32, ceil(N / (sgs * 2 * s2_iters)) * sgs, max_u), TG: (32, 8, 1).
 
 pub fn launchMoeGroupSmallM(
@@ -571,22 +583,25 @@ pub fn launchMoeGroupedGemvHint4lB256Served(
     n: i32,
     k: i32,
     topk: i32,
+    total_pairs: i32,
     max_u: i32,
     is_stage1: bool,
     apply_score: bool,
 ) !void {
-    // Served env: TNX_H4L_GRP_FAST=1, TNX_H4L_S2_REUSE=2 (k==512,!is_stage1 -> variant 2), TNX_H4L_M17_CNT1_FAST=1.
+    // Served env (`qwen4_hint4l.env` at pin 14cc232):
+    //   TNX_H4L_GRP_FAST=1, TNX_H4L_GRP_S2_ITERS=2, TNX_H4L_S2_REUSE=2,
+    //   TNX_H4L_S2_REUSE_MIN_P=32, TNX_H4L_S1_REUSE=0, TNX_H4L_M17_CNT1_FAST=0.
     const sgs: i32 = 8;
     const s2_iters: i32 = if (k == 512 and @rem(n, sgs * 4) == 0) 2 else 1;
-    const use_s2_reuse2 = (!is_stage1 and k == 512);
-    const cols_per_tg: i32 = if (use_s2_reuse2) (sgs * 2 * s2_iters) else (sgs * 2);
+    const use_s2_reuse2 = (!is_stage1 and k == 512 and total_pairs >= 32);
+    const cols_per_tg: i32 = sgs * 2 * s2_iters;
     const n_blocks: i32 = @divTrunc(n + cols_per_tg - 1, cols_per_tg);
 
-    const kname: []const u8 = if (use_s2_reuse2) "hint4l_moe_s2_reuse2_cnt1f" else "hint4l_moe_grouped_gemv_fast_cnt1f";
+    const kname: []const u8 = if (use_s2_reuse2) "hint4l_moe_s2_reuse2" else "hint4l_moe_grouped_gemv_fast";
     const hdr: []const u8 = if (use_s2_reuse2)
-        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ SRC_TNX_H4L_FAST_HDR
+        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n" ++ LUT_HEADER ++ "\n" ++ SRC_TNX_H4L_FAST_HDR
     else
-        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ SRC_TNX_H4L_FAST_HDR;
+        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n" ++ LUT_HEADER ++ "\n" ++ SRC_TNX_H4L_FAST_HDR;
 
     const desc: ck.KernelDesc = .{
         .name = kname,
