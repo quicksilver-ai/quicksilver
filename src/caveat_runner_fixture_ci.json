@@ -1,5 +1,3 @@
-{
-  "schema": "quickproof/caveat-tests/v1",
   "tests": [
     {
       "test_id": "caveat:ok",

@@ -1,5 +1,10 @@
 {
   "schema": "quickproof/caveat-tests/v1",
+  "device": {
+    "name": "Apple Paravirtual device",
+    "os_build": "26B123",
+    "host_chip": "Apple M5 Max (Virtual)"
+  },
   "tests": [
     {
       "test_id": "caveat:nan_rmsnorm",

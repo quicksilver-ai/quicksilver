@@ -992,18 +992,21 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/caveat_test_runner.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
     test_step.dependOn(&b.addRunArtifact(caveat_runner_tests).step);
 
     // The runner on fixture probes, one per status: in a CI run every result carries the run's
-    // provenance; outside one, none does.
+    // provenance; outside one, none does. The device block depends on the host, so the check
+    // matches the tests block exactly.
     const caveat_fixture = b.addTest(.{
         .name = "caveat-runner-fixture",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/caveat_runner_fixture.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         }),
         .test_runner = .{ .path = b.path("src/caveat_test_runner.zig"), .mode = .simple },
     });
@@ -1019,7 +1022,7 @@ pub fn build(b: *std.Build) void {
         }
         const results = run_fixture.addOutputFileArg("caveat-tests.json");
         const expected = if (case[1]) @embedFile("src/caveat_runner_fixture_ci.json") else @embedFile("src/caveat_runner_fixture_local.json");
-        test_step.dependOn(&b.addCheckFile(results, .{ .expected_exact = expected }).step);
+        test_step.dependOn(&b.addCheckFile(results, .{ .expected_matches = &.{expected} }).step);
     }
 
     const cuda_driver_test_mod = b.createModule(.{

@@ -19,6 +19,15 @@ pub const Provenance = struct {
     workflow_identity: []const u8,
 };
 
+/// The device the probes ran on (lead ruling 1797606094328): the GPU's name as Metal reports it,
+/// the OS build, and the CPU brand the host reports (a VM's own view when it runs in one). A field
+/// that cannot be read is left out; nothing is typed in.
+pub const Device = struct {
+    name: ?[]const u8 = null,
+    os_build: ?[]const u8 = null,
+    host_chip: ?[]const u8 = null,
+};
+
 pub const Result = struct {
     test_id: []const u8,
     status: []const u8,
@@ -39,11 +48,42 @@ pub fn testId(name: []const u8) ?[]const u8 {
 }
 
 /// The results file.
-pub fn render(gpa: std.mem.Allocator, results: []const Result) ![]u8 {
-    return std.json.Stringify.valueAlloc(gpa, .{ .schema = "quickproof/caveat-tests/v1", .tests = results }, .{
+pub fn render(gpa: std.mem.Allocator, device: Device, results: []const Result) ![]u8 {
+    return std.json.Stringify.valueAlloc(gpa, .{ .schema = "quickproof/caveat-tests/v1", .device = device, .tests = results }, .{
         .whitespace = .indent_2,
         .emit_null_optional_fields = false,
     });
+}
+
+fn readDevice(gpa: std.mem.Allocator) Device {
+    if (builtin.os.tag != .macos) return .{};
+    return .{
+        .name = metalName(),
+        .os_build = sysctlString(gpa, "kern.osversion"),
+        .host_chip = sysctlString(gpa, "machdep.cpu.brand_string"),
+    };
+}
+
+fn sysctlString(gpa: std.mem.Allocator, name: [*:0]const u8) ?[]const u8 {
+    var len: usize = 0;
+    if (std.c.sysctlbyname(name, null, &len, null, 0) != 0 or len == 0) return null;
+    const buf = gpa.alloc(u8, len) catch return null;
+    if (std.c.sysctlbyname(name, buf.ptr, &len, null, 0) != 0) return null;
+    return std.mem.sliceTo(buf[0..len], 0);
+}
+
+/// `MTLCreateSystemDefaultDevice().name`, through the Objective-C runtime, loaded at run time so a
+/// runner binary without Metal still links.
+fn metalName() ?[]const u8 {
+    const metal = std.c.dlopen("/System/Library/Frameworks/Metal.framework/Metal", .{ .LAZY = true }) orelse return null;
+    const objc = std.c.dlopen("/usr/lib/libobjc.A.dylib", .{ .LAZY = true }) orelse return null;
+    const create: *const fn () callconv(.c) ?*anyopaque = @ptrCast(@alignCast(std.c.dlsym(metal, "MTLCreateSystemDefaultDevice") orelse return null));
+    const sel: *const fn ([*:0]const u8) callconv(.c) ?*anyopaque = @ptrCast(@alignCast(std.c.dlsym(objc, "sel_registerName") orelse return null));
+    const send = std.c.dlsym(objc, "objc_msgSend") orelse return null;
+    const msg: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque = @ptrCast(@alignCast(send));
+    const utf8: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?[*:0]const u8 = @ptrCast(@alignCast(send));
+    const ns_name = msg(create() orelse return null, sel("name")) orelse return null;
+    return std.mem.span(utf8(ns_name, sel("UTF8String")) orelse return null);
 }
 
 pub fn main(init: std.process.Init.Minimal) void {
@@ -98,7 +138,7 @@ fn run(init: std.process.Init.Minimal) !void {
         try results.append(gpa, .{ .test_id = id, .status = status, .reason = reason, .provenance = provenance });
     }
     const io = std.Io.Threaded.global_single_threaded.io();
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[1], .data = try render(gpa, results.items) });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[1], .data = try render(gpa, readDevice(gpa), results.items) });
     if (failed) std.process.exit(1);
 }
 
@@ -136,7 +176,8 @@ test "render writes the file Audit.lean reads (the same golden file test_audit_l
         .{ .test_id = "caveat:air_fmuladd_fusion", .status = "passed", .provenance = prov },
         .{ .test_id = "caveat:air_subnormal_flush", .status = "passed", .provenance = prov },
     };
-    const got = try render(testing.allocator, &results);
+    const device: Device = .{ .name = "Apple Paravirtual device", .os_build = "26B123", .host_chip = "Apple M5 Max (Virtual)" };
+    const got = try render(testing.allocator, device, &results);
     defer testing.allocator.free(got);
     try testing.expectEqualStrings(@embedFile("caveat_tests_golden.json"), got);
 }
@@ -146,11 +187,12 @@ test "render: a failed or skipped probe keeps its reason, and no provenance outs
         .{ .test_id = "caveat:a", .status = "failed", .reason = "TestUnexpectedResult", .provenance = null },
         .{ .test_id = "caveat:b", .status = "unverified", .reason = "skipped", .provenance = null },
     };
-    const got = try render(testing.allocator, &results);
+    const got = try render(testing.allocator, .{}, &results);
     defer testing.allocator.free(got);
     try testing.expectEqualStrings(
         \\{
         \\  "schema": "quickproof/caveat-tests/v1",
+        \\  "device": {},
         \\  "tests": [
         \\    {
         \\      "test_id": "caveat:a",
