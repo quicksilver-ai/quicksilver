@@ -58,6 +58,10 @@ typedef enum QsMathOrder {
 // Select active backend before first op (`QS_BACKEND_METAL`, `QS_BACKEND_CUDA`, `QS_BACKEND_HIP`, `QS_BACKEND_RDNA4_HSA`).
 int qs_ext_init_backend(int backend_kind);
 // Close the global registry first, then shut down the active backend runtime only on success.
+// Concurrency contract: `qs_ext_register_op`, `qs_ext_freeze`, and `qs_ext_shutdown` must not
+// run concurrently with each other or with `qs_ext_invoke_op`; the caller serializes them
+// (normally one thread for setup and teardown). `deinit` runs once per `userdata` under that
+// contract.
 // Returns 0 on success; -1 while readers are still live (leaving both the frozen registry and the
 // active runtime untouched so the call may be safely retried) or if already shut down.
 // On success, the global registry stays permanently Closed; subsequent registry calls
@@ -109,8 +113,11 @@ typedef struct QsTensorView {
 struct QsOpContext;
 
 // Op teardown callback (`QsOpDesc.deinit`):
-// - Runs once per distinct non-null `userdata` across all registries when the last op referencing
-//   that `userdata` shuts down (including ops registered with `deinit == NULL`).
+// - Under the caller-serialized registry lifecycle contract (`qs_ext_register_op`,
+//   `qs_ext_freeze`, and `qs_ext_shutdown` must not run concurrently with each other or with
+//   `qs_ext_invoke_op`), runs once per distinct non-null `userdata` across all registries when
+//   the last op referencing that `userdata` shuts down (including ops registered with
+//   `deinit == NULL`).
 // - Registering a different non-null `deinit` for an already-held `userdata` is refused.
 // - Registering `deinit != NULL` with `userdata == NULL` is refused (`InvalidShape`).
 typedef int (*QsOpInvokeFn)(struct QsOpContext* ctx, void* userdata);
@@ -148,6 +155,10 @@ typedef struct QsOpContext {
 } QsOpContext;
 
 // Register / query / invoke custom ops in the global Quicksilver registry.
+// Concurrency contract: `qs_ext_register_op`, `qs_ext_freeze`, and `qs_ext_shutdown` must not
+// run concurrently with each other or with `qs_ext_invoke_op`; the caller serializes them
+// (normally one thread for setup and teardown). `deinit` runs once per `userdata` under that
+// contract.
 // Registration is allowed only while building; `qs_ext_freeze` commits the build and is idempotent.
 int qs_ext_register_op(const QsOpDesc* desc);
 // Freeze the global registry, committing all registered ops. Returns 0 on success, -1 on error.
