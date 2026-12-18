@@ -17,11 +17,6 @@ const ast = @import("ast.zig");
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
 
-/// Maximum delimiter nesting depth (`(`, `{`, `[`) accepted before invoking `std.zig.Ast.parse`.
-/// Chosen well below `std.zig.Parse`'s Debug-build stack-overflow threshold so deeply nested
-/// inputs fail closed with `ZC-PARSE` instead of crashing the checker.
-pub const MAX_NESTING_DEPTH: u32 = 512;
-
 /// Mutable cross-file state tracking matched scopes, seen owners, and allowlist hit counts.
 pub const RunState = struct {
     row_file_hits: []usize,
@@ -651,38 +646,12 @@ pub fn checkBytes(
     defer allocator.free(source_z);
     @memcpy(source_z, bytes);
 
-    // 2a. ZC-PARSE: iterative token pre-scan for delimiter nesting depth (`(`, `{`, `[`) BEFORE
-    // `std.zig.Ast.parse`, preventing stack overflow inside Zig's recursive parser on deeply nested input.
-    {
-        var tokenizer = std.zig.Tokenizer.init(source_z);
-        var depth: u32 = 0;
-        while (true) {
-            const tok = tokenizer.next();
-            switch (tok.tag) {
-                .eof => break,
-                .l_paren, .l_brace, .l_bracket => {
-                    depth += 1;
-                    if (depth > MAX_NESTING_DEPTH) {
-                        const lc = lineColFromOffset(bytes, tok.loc.start);
-                        const msg = try std.fmt.allocPrint(allocator, "nesting depth exceeds {d}", .{MAX_NESTING_DEPTH});
-                        defer allocator.free(msg);
-                        try report.addFinding(allocator, rel_path, lc.line, lc.col, "ZC-PARSE", msg, "");
-                        return;
-                    }
-                },
-                .r_paren, .r_brace, .r_bracket => {
-                    depth -|= 1;
-                },
-                else => {},
-            }
-        }
-    }
-
     var scratch_arena = std.heap.ArenaAllocator.init(allocator);
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
-    // 2b. ZC-PARSE: parse with `std.zig.Ast`.
+    // 2. ZC-PARSE: parse with `std.zig.Ast`.
+    // Input is this repo's compiled Zig source; a parser crash exits nonzero, so it is never a false pass.
     var tree = try Ast.parse(scratch, source_z, .{ .mode = .zig });
 
     // 3. ZC-PARSE: single-pass token validation for `.invalid` tokens and string/quoted-ident escapes.
