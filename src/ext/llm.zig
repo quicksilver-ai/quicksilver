@@ -124,7 +124,7 @@ pub const RmsNormResidualDims = struct {
 };
 
 /// Kernel entry points dispatched by each `RmsNormResidualRoute` (verified by the route-to-kernel table test).
-pub const rms_norm_residual_route_kernels = std.enums.EnumArray(RmsNormResidualRoute, []const []const u8).init(.{
+pub const rms_norm_residual_route_kernels = std.enums.EnumArray(RmsNormResidualRoute, []const [:0]const u8).init(.{
     .metal = &.{"qs_llm_rmsnorm_residual_bf16"},
 });
 
@@ -152,7 +152,7 @@ fn rmsNormResidualDims(
 
 /// Argument contract for `rmsNormResidual` (`src/metal/qs_llm.metal:24-72`):
 /// - `x_out` is `buffer_rw` (`qs_llm.metal:47` stores `xo[h]`, `:65/:69` loads `xo[h]`) with `in_place_with = .x`.
-/// - `normed` is `buffer_wo` (`qs_llm.metal:40, :65, :69` stores `no[h]` only, never loads it).
+/// - `normed` is `buffer_wo` (`qs_llm.metal:65, :69` stores `no[h]` only, never loads it).
 /// - `weight` is optional, `row_contiguous` on `.metal` (`qs_llm.metal:65` reads `w[h]`), with `extent = .at_least`.
 pub const rms_norm_residual_contract: op_contract.OpContract(
     RmsNormResidualArg,
@@ -241,7 +241,7 @@ fn dispatchRmsNormResidualMetal(
         .eps = eps,
         .has_weight = if (weight != null) 1 else 0,
     };
-    const pso = try getLlmPso(dev, cache, "qs_llm_rmsnorm_residual_bf16");
+    const pso = try getLlmPso(dev, cache, rms_norm_residual_route_kernels.get(v.route)[0]);
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(residual, 1);

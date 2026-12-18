@@ -175,20 +175,65 @@ pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.Reso
     }
 }
 
+const CoreSharedId = enum {
+    fsopen,
+    quickformats,
+    cabi_error,
+    op_contract,
+};
+
+const CoreSharedSpec = struct {
+    id: CoreSharedId,
+    name: []const u8,
+    path: []const u8,
+};
+
+/// Single authoritative list of shared leaf modules attached to every `src/root.zig`
+/// (`quicksilver`) module site: `createModule`, root `quicksilver`, TSan, host fusion
+/// generator, and the `qs-fusion-neg-check` compile-fail runner.
+const CORE_SHARED_SPECS = [_]CoreSharedSpec{
+    .{ .id = .fsopen, .name = "fsopen", .path = "packages/fsopen/src/fsopen.zig" },
+    .{ .id = .quickformats, .name = "quickformats", .path = "packages/quickformats/src/root.zig" },
+    .{ .id = .cabi_error, .name = "cabi_error", .path = "packages/quickdevice/src/cabi_error.zig" },
+    .{ .id = .op_contract, .name = "op_contract", .path = "src/op_contract/root.zig" },
+};
+
 const CoreSharedModules = struct {
     fsopen: *std.Build.Module,
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
     op_contract: *std.Build.Module,
+
+    fn get(self: CoreSharedModules, id: CoreSharedId) *std.Build.Module {
+        return switch (id) {
+            .fsopen => self.fsopen,
+            .quickformats => self.quickformats,
+            .cabi_error => self.cabi_error,
+            .op_contract => self.op_contract,
+        };
+    }
 };
 
 /// Single helper attaching the shared leaf imports to a core `quicksilver` module so
-/// `createModule` (downstream consumers) and `addModule("quicksilver")` (root build) never drift.
+/// all `src/root.zig` module sites never drift.
 pub fn attachCoreSharedModules(mod: *std.Build.Module, shared: CoreSharedModules) void {
-    mod.addImport("fsopen", shared.fsopen);
-    mod.addImport("quickformats", shared.quickformats);
-    mod.addImport("cabi_error", shared.cabi_error);
-    mod.addImport("op_contract", shared.op_contract);
+    comptime {
+        if (std.enums.values(CoreSharedId).len != CORE_SHARED_SPECS.len) {
+            @compileError("CORE_SHARED_SPECS must list every CoreSharedId 1-to-1");
+        }
+    }
+    inline for (CORE_SHARED_SPECS) |spec| {
+        mod.addImport(spec.name, shared.get(spec.id));
+    }
+}
+
+/// Appends `--core-dep <name> <path>` arguments derived from `CORE_SHARED_SPECS` to a host
+/// compile-fail runner so its synthetic `src/root.zig` module stays in sync with `attachCoreSharedModules`.
+fn addCoreSharedDepArgs(b: *std.Build, run_step: *std.Build.Step.Run) void {
+    inline for (CORE_SHARED_SPECS) |spec| {
+        run_step.addArgs(&.{ "--core-dep", spec.name });
+        run_step.addFileArg(b.path(spec.path));
+    }
 }
 
 pub fn createModule(
@@ -440,9 +485,25 @@ pub fn build(b: *std.Build) void {
     const run_op_contract = b.addRunArtifact(op_contract_tests);
     test_step.dependOn(&run_op_contract.step);
 
-    const op_contract_step = b.step("op-contract-test", "Run op_contract unit tests and counting-mock op contract table tests");
+    const op_contract_neg_exe = b.addExecutable(.{
+        .name = "op-contract-neg-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/op_contract/neg_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_op_contract_neg = b.addRunArtifact(op_contract_neg_exe);
+    run_op_contract_neg.has_side_effects = true;
+    run_op_contract_neg.addArg(b.graph.zig_exe);
+    run_op_contract_neg.addFileArg(b.path("src/op_contract/root.zig"));
+    _ = run_op_contract_neg.addOutputFileArg("op_contract_neg.ok");
+    test_step.dependOn(&run_op_contract_neg.step);
+
+    const op_contract_step = b.step("op-contract-test", "Run op_contract unit tests, comptime-refusal checks, and counting-mock op contract table tests");
     op_contract_step.dependOn(&run_op_contract_unit.step);
     op_contract_step.dependOn(&run_op_contract.step);
+    op_contract_step.dependOn(&run_op_contract_neg.step);
 
     const zc_step = addZigCheck(b, test_step, optimize);
 
@@ -451,6 +512,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(&run_lifecycle_handle.step);
     qs_test_step.dependOn(&run_op_contract_unit.step);
     qs_test_step.dependOn(&run_op_contract.step);
+    qs_test_step.dependOn(&run_op_contract_neg.step);
     qs_test_step.dependOn(zc_step);
 
     const registry_test_mod = b.createModule(.{
@@ -1028,13 +1090,12 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/src/root.zig"));
     run_kg_fusion_neg.addFileArg(b.path("src/root.zig"));
     run_kg_fusion_neg.addFileArg(qs_host_metal_c.getOutput());
-    run_kg_fusion_neg.addFileArg(b.path("packages/quickformats/src/root.zig"));
-    run_kg_fusion_neg.addFileArg(b.path("src/op_contract/root.zig"));
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
     run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_matrix_hook_mismatch.cpp"));
     _ = run_kg_fusion_neg.addOutputFileArg("neg_check.ok");
+    addCoreSharedDepArgs(b, run_kg_fusion_neg);
 
     const kg_fusion_step = b.step("quickgroup-fusion-test", "Run quickgroup-fusion comptime tree and generated C++14 ABI tests");
     kg_fusion_step.dependOn(&run_kg_fusion.step);

@@ -218,7 +218,8 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // Deliberate alias narrowing: x_out == residual, normed == x, normed == x_out, partial overlap with x all refused.
+    // Deliberate alias narrowing: x_out == residual, normed == x, normed == x_out, normed == residual,
+    // x_out/normed overlapping weight, and partial overlap with x all refused with 0 dispatches.
     {
         CountingMock.resetCounts();
         try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, residual, normed, 1e-5));
@@ -232,6 +233,23 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
     {
         CountingMock.resetCounts();
         try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, x_out, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+    {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, residual, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+    {
+        CountingMock.resetCounts();
+        const x_out_on_w = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out_on_w, normed, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+    {
+        CountingMock.resetCounts();
+        const normed_on_w = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, normed_on_w, 1e-5));
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
     {
@@ -292,7 +310,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
 
-    // Wrong dtype on each argument -> InvalidDType, 0 dispatches.
+    // Wrong dtype on each argument AND all-five-f32 (breaks DTypeSet only; dtype_as passes) -> InvalidDType, 0 dispatches.
     const x_f32 = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float32);
     const res_f32 = makeBufTensor(0x20000, 0, &.{ 2, 8 }, .float32);
     const w_f32 = makeBufTensor(0x30000, 0, &.{8}, .float32);
@@ -304,10 +322,82 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         .{ x, residual, @as(?Tensor, w_f32), x_out, normed },
         .{ x, residual, @as(?Tensor, weight), xo_f32, normed },
         .{ x, residual, @as(?Tensor, weight), x_out, n_f32 },
+        .{ x_f32, res_f32, @as(?Tensor, w_f32), xo_f32, n_f32 },
     };
     inline for (dtype_cases) |c| {
         CountingMock.resetCounts();
         try testing.expectError(Error.InvalidDType, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, c[0], c[1], c[2], c[3], c[4], 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Step 4 only (element count > index_limit, valid bf16/rank/layout) -> InvalidShape, 0 dispatches.
+    {
+        CountingMock.resetCounts();
+        const big_x = makeBufTensor(0x10000, 0, &.{ 65536, 65536 }, .bfloat16);
+        const big_res = makeBufTensor(0x20000, 0, &.{ 65536, 65536 }, .bfloat16);
+        const big_w = makeBufTensor(0x30000, 0, &.{65536}, .bfloat16);
+        const big_xo = makeBufTensor(0x40000, 0, &.{ 65536, 65536 }, .bfloat16);
+        const big_n = makeBufTensor(0x50000, 0, &.{ 65536, 65536 }, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, big_x, big_res, big_w, big_xo, big_n, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Step 1 only on E01 contract (missing required `normed`) -> InvalidShape, 0 dispatches.
+    {
+        CountingMock.resetCounts();
+        const missing_normed: op_contract.Facts(qs.ext.llm.RmsNormResidualArg) = .init(.{
+            .x = x.facts(),
+            .residual = residual.facts(),
+            .weight = weight.facts(),
+            .x_out = x_out.facts(),
+            .normed = null,
+        });
+        try testing.expectError(Error.InvalidShape, op_contract.validate(&qs.ext.llm.rms_norm_residual_contract, .metal, &missing_normed, {}));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Only `dtype_as` violated (both args are inside DTypeSet.all_floats, but disagree) -> InvalidDType, 0 dispatches.
+    {
+        const PairArg = enum(u8) { src = 0, dst = 1 };
+        const PairRoute = enum(u8) { metal = 0 };
+        const pairDims = struct {
+            fn call(f: *const op_contract.Facts(PairArg), _: void) op_contract.Error!op_contract.Need(PairArg, void) {
+                const sf = f.get(.src) orelse return error.InvalidShape;
+                const n = try op_contract.checkedElemCount(sf);
+                return .{ .dims = {}, .elems = .init(.{ .src = n, .dst = n }) };
+            }
+        }.call;
+        const pair_contract: op_contract.OpContract(PairArg, PairRoute, void, void) = comptime .{
+            .args = .init(.{
+                .src = .{
+                    .role = .buffer_ro,
+                    .required = true,
+                    .rank = op_contract.Rank.at_least_1,
+                    .dtypes = op_contract.DTypeSet.all_floats,
+                    .dtype_as = null,
+                    .layout = .init(.{ .metal = .row_contiguous }),
+                    .extent = .exact,
+                    .in_place_with = null,
+                },
+                .dst = .{
+                    .role = .buffer_wo,
+                    .required = true,
+                    .rank = op_contract.Rank.at_least_1,
+                    .dtypes = op_contract.DTypeSet.all_floats,
+                    .dtype_as = @backingInt(PairArg.src),
+                    .layout = .init(.{ .metal = .row_contiguous }),
+                    .extent = .exact,
+                    .in_place_with = null,
+                },
+            }),
+            .dims = pairDims,
+        };
+        CountingMock.resetCounts();
+        const bad_pair: op_contract.Facts(PairArg) = .init(.{
+            .src = x.facts(), // bfloat16 (in all_floats)
+            .dst = n_f32.facts(), // float32 (also in all_floats, violates dtype_as only)
+        });
+        try testing.expectError(Error.InvalidDType, op_contract.validate(&pair_contract, .metal, &bad_pair, {}));
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 

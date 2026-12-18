@@ -8,9 +8,9 @@
 //!   `OpContract`, `Rank`, `DTypeSet`): omitting any field is a compile error.
 //! - Comptime declaration validation refuses invalid contracts (including
 //!   `in_place_with != null` on any role other than `.buffer_rw`).
-//! - `Validated(Route, Dims)` carries a private witness and can only be
-//!   constructed by `validate` / `validateInputs`, binding the checked route
-//!   to the dispatched route.
+//! - `Validated(Route, Dims)` is returned by `validate` / `validateInputs` to carry
+//!   the checked route and dimensions to the dispatch helper; a follow-up `zigcheck`
+//!   rule refuses `Validated` literals outside `src/op_contract/`.
 //! - `OperandRole.buffer_wo` is a declaration claim (store-only; never loaded).
 //!   Consumers must not act on `buffer_wo` until verified against compiled AIR;
 //!   until then `.buffer_rw` is the conservative declaration.
@@ -222,11 +222,6 @@ pub fn LayoutCap(comptime Route: type) type {
     return std.enums.EnumArray(Route, Layout);
 }
 
-/// One-value route enum for runtime slice callers (e.g. plugin C ABI validation).
-pub const SingleRoute = enum(u8) {
-    default = 0,
-};
-
 /// Per-argument contract parameterized by an op family's `Route` enum (zero defaults).
 pub fn ArgContract(comptime Route: type) type {
     return struct {
@@ -282,7 +277,9 @@ const ValidateWitness = struct {
     _: void = {},
 };
 
-/// Proof value returned only by `validate` / `validateInputs`, binding the checked route and dims.
+/// Result returned by `validate` / `validateInputs`, carrying the checked route and dims.
+/// `_witness` marks validated results; Zig has no private struct fields, so a follow-up
+/// `zigcheck` rule refuses constructing `Validated` literals outside `src/op_contract/`.
 pub fn Validated(comptime Route: type, comptime Dims: type) type {
     return struct {
         route: Route,
@@ -445,6 +442,12 @@ pub fn assertValidDecl(comptime contract_ptr: anytype) void {
     const contract = contract_ptr.*;
 
     if (arg_vals.len > 255) @compileError("OpContract supports at most 255 arguments");
+
+    inline for (arg_vals, 0..) |arg, i| {
+        if (@backingInt(arg) != i) {
+            @compileError("OpContract Arg enum values must be contiguous 0..N-1");
+        }
+    }
 
     inline for (arg_vals) |arg| {
         const idx: u8 = @backingInt(arg);
@@ -624,87 +627,6 @@ pub fn validateInputs(
     @typeInfo(@TypeOf(contract_ptr)).pointer.child.DimsType,
 ) {
     return validateImpl(contract_ptr, route, facts, scalars, .{ .allow_absent_outputs = true });
-}
-
-/// Runtime slice validation for plugin/C-ABI callers using `SingleRoute` without a `dims` callback.
-pub fn validateRuntime(
-    specs: []const ArgContract(SingleRoute),
-    facts: []const ?ArgFacts,
-) Error!void {
-    if (specs.len != facts.len or specs.len > 64) return Error.InvalidShape;
-
-    // Runtime declaration sanity check (same invariants as comptime `assertValidDecl`).
-    for (specs, 0..) |spec, i| {
-        if (!spec.role.isBuffer()) return Error.InvalidShape;
-        if (spec.rank.min > spec.rank.max or spec.rank.max > MAX_DIMS) return Error.InvalidShape;
-        if (spec.dtypes.isEmpty() or (spec.dtypes.mask & ~DTypeSet.valid_bits) != 0) return Error.InvalidShape;
-        if (spec.dtype_as) |t| {
-            if (t >= specs.len or t == i) return Error.InvalidShape;
-        }
-        if (spec.in_place_with) |t| {
-            if (spec.role != .buffer_rw) return Error.InvalidShape;
-            if (t >= specs.len or t == i) return Error.InvalidShape;
-            if (specs[t].role != .buffer_ro) return Error.InvalidShape;
-        }
-    }
-
-    // Step 1: Presence.
-    for (specs, facts) |spec, maybe_f| {
-        if (maybe_f == null and spec.required) return Error.InvalidShape;
-    }
-
-    // Step 2: Dtype.
-    for (specs, facts) |spec, maybe_f| {
-        if (maybe_f) |f| {
-            if (!spec.dtypes.contains(f.dtype)) return Error.InvalidDType;
-        }
-    }
-    for (specs, facts) |spec, maybe_f| {
-        if (maybe_f) |f| {
-            if (spec.dtype_as) |t| {
-                if (facts[t]) |tf| {
-                    if (f.dtype != tf.dtype) return Error.InvalidDType;
-                }
-            }
-        }
-    }
-
-    // Step 3: Rank and layout.
-    for (specs, facts) |spec, maybe_f| {
-        if (maybe_f) |f| {
-            if (!spec.rank.contains(f.ndim)) return Error.InvalidShape;
-            const actual = try layoutOf(f);
-            if (!actual.satisfies(spec.layout.get(.default))) return Error.InvalidShape;
-        }
-    }
-
-    // Step 4: Count and span.
-    var spans: [64]?Span = @splat(null);
-    for (facts, 0..) |maybe_f, i| {
-        if (maybe_f) |f| {
-            spans[i] = try computeSpan(f);
-        }
-    }
-
-    // Step 7: Alias check on all written arguments (`buffer_rw` and `buffer_wo`).
-    for (specs, 0..) |spec, i| {
-        if (!spec.role.isWritten()) continue;
-        const f = facts[i] orelse continue;
-        const sp = spans[i].?;
-        for (facts, 0..) |maybe_of, j| {
-            if (i == j) continue;
-            const of = maybe_of orelse continue;
-            const osp = spans[j].?;
-            if (spanOverlaps(f, sp, of, osp)) {
-                const allowed_in_place =
-                    spec.role == .buffer_rw and
-                    spec.in_place_with != null and
-                    spec.in_place_with.? == j and
-                    isExactSameView(f, of);
-                if (!allowed_in_place) return Error.InvalidShape;
-            }
-        }
-    }
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
@@ -950,6 +872,16 @@ test "op_contract: validate checks all 7 steps in exact order, per-route LayoutC
         _ = try validate(&contract, .contig_only, &f, {});
     }
 
+    // Step 2: all args share one dtype outside DTypeSet (dtype_as passes; only DTypeSet catches it).
+    {
+        const all_i32: Facts(Arg) = .init(.{
+            .x = makeFacts(.int32, &.{ 2, 4 }, null, 0x1000, 0),
+            .w = makeFacts(.int32, &.{4}, null, 0x2000, 0),
+            .rw = makeFacts(.int32, &.{ 2, 4 }, null, 0x3000, 0),
+            .wo = makeFacts(.int32, &.{ 2, 4 }, null, 0x4000, 0),
+        });
+        try testing.expectError(Error.InvalidDType, validate(&contract, .contig_only, &all_i32, {}));
+    }
     // Step 2 precedence: wrong dtype + bad rank must return InvalidDType (not InvalidShape).
     {
         var f = base;
@@ -1081,45 +1013,4 @@ test "op_contract: Rank max bound and 3x3 LayoutCap matrix (row_contiguous, inne
     try testing.expectError(Error.InvalidShape, validate(&contract, .rc, &f_st, {}));
     try testing.expectError(Error.InvalidShape, validate(&contract, .iu, &f_st, {}));
     _ = try validate(&contract, .st, &f_st, {});
-}
-
-test "op_contract: validateRuntime enforces presence, dtype, layout, span, alias, and refuses buffer_wo in_place_with" {
-    const specs = [_]ArgContract(SingleRoute){
-        .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = Rank.at_least_1,
-            .dtypes = DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .default = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = Rank.at_least_1,
-            .dtypes = DTypeSet.only(.bfloat16),
-            .dtype_as = 0,
-            .layout = .init(.{ .default = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    };
-    const ok_facts = [_]?ArgFacts{
-        makeFacts(.bfloat16, &.{4}, null, 0x1000, 0),
-        makeFacts(.bfloat16, &.{4}, null, 0x2000, 0),
-    };
-    try validateRuntime(&specs, &ok_facts);
-
-    const alias_facts = [_]?ArgFacts{
-        makeFacts(.bfloat16, &.{4}, null, 0x1000, 0),
-        makeFacts(.bfloat16, &.{4}, null, 0x1000, 0),
-    };
-    try testing.expectError(Error.InvalidShape, validateRuntime(&specs, &alias_facts));
-
-    // buffer_wo with in_place_with must be refused fail-closed at runtime too.
-    var bad_specs = specs;
-    bad_specs[1].in_place_with = 0;
-    try testing.expectError(Error.InvalidShape, validateRuntime(&bad_specs, &ok_facts));
 }

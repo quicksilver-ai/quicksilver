@@ -216,15 +216,7 @@ pub const Tensor = struct {
     }
 
     pub fn isRowContiguous(self: Tensor) bool {
-        if (self.ndim == 0) return true;
-        var expected: i64 = 1;
-        var i: usize = self.ndim;
-        while (i > 0) {
-            i -= 1;
-            if (self.shape[i] != 1 and self.strides[i] != expected) return false;
-            expected *%= @as(i64, self.shape[i]);
-        }
-        return true;
+        return (op_contract.layoutOf(self.facts()) catch return false) == .row_contiguous;
     }
 
     /// Zero-copy reshape of a row-contiguous tensor.
