@@ -156,35 +156,15 @@ static float uniform(uint64_t *r,float lo,float hi) {
     return lo+(hi-lo)*(float)((*r>>40)&0xffffff)/16777216.f;
 }
 
-// One RMSNorm launch shape a pair theorem states (src/rms_proved_shapes.json, which parity.py
-// writes into rms_shapes.inc). x is a sub-view whose base lies x_off BF16 elements past the start
-// of its buffer, so its address modulo 8 is the shape's x_align. Random inputs, then the same
-// with edge values (+0, -0, small, large of both signs) at the start of the last row.
-static void rms_shape(int H,int M,int x_off,int has_weight) {
-    int n=M*H;
-    uint64_t r=0x51a7298c00000001ull^((uint64_t)H<<32)^((uint64_t)M<<16)^(uint64_t)x_off;
-    uint16_t *buf=malloc((size_t)(n+x_off)*sizeof(uint16_t)), *wbuf=malloc((size_t)H*sizeof(uint16_t));
-    for(int c=0;c<H;c++) wbuf[c]=bf16_bits(uniform(&r,.25f,2.f));
-    mlx_array w=has_weight?mlx_array_new_data(wbuf,(int[]){H},1,MLX_BFLOAT16):none;
-    free(wbuf);
-    for(int edge=0;edge<2;edge++){
-        for(int i=0;i<x_off;i++) buf[i]=0x5a5a;
-        for(int i=0;i<n;i++) buf[x_off+i]=bf16_bits(uniform(&r,-3.f,3.f));
-        if(edge){
-            uint16_t vals[]={0x0000,0x8000,bf16_bits(1e-3f),bf16_bits(-16.f),bf16_bits(16.f)};
-            for(int i=0;i<5;i++) buf[x_off+(M-1)*H+i]=vals[i];
-        }
-        mlx_array base=mlx_array_new_data(buf,(int[]){n+x_off},1,MLX_BFLOAT16);
-        mlx_array view=mlx_array_new(),x=mlx_array_new(),y=mlx_array_new();
-        OK(mlx_slice(&view,base,(int[]){x_off},1,(int[]){x_off+n},1,(int[]){1},1,s));
-        OK(mlx_reshape(&x,view,(int[]){M,H},2,s));
-        char id[80];
-        snprintf(id,sizeof id,"rms.bf16.proved.H%d.M%d.xoff%d.w%d.%s",H,M,x_off,has_weight,edge?"edge":"random");
-        RUN(id,mlx_fast_rms_norm(&y,x,w,1e-6f,s));
-        OK(mlx_array_free(y));OK(mlx_array_free(x));OK(mlx_array_free(view));OK(mlx_array_free(base));
+// Host inputs of one proved RMSNorm shape: x_off guard elements, then M*H random values in
+// [-3, 3]; the edge case puts +0, -0, small, and large of both signs at the start of the last row.
+static void rms_shape_x(uint16_t *buf,int H,int M,int x_off,int edge,uint64_t *r) {
+    for(int i=0;i<x_off;i++) buf[i]=0x5a5a;
+    for(int i=0;i<M*H;i++) buf[x_off+i]=bf16_bits(uniform(r,-3.f,3.f));
+    if(edge){
+        uint16_t vals[]={0x0000,0x8000,bf16_bits(1e-3f),bf16_bits(-16.f),bf16_bits(16.f)};
+        for(int i=0;i<5;i++) buf[x_off+(M-1)*H+i]=vals[i];
     }
-    free(buf);
-    if(has_weight) OK(mlx_array_free(w));
 }
 
 int main(void) {
@@ -295,7 +275,33 @@ int main(void) {
         RUN(t?"addmm.bf16":"addmm.f32",mlx_addmm(&y,a,a,INPUT(dt,5,64,64),1,1,s));
         RUN(t?"rms.bf16":"rms.f32",mlx_fast_rms_norm(&y,k,weight,1e-5f,s));
         if(t){
-            #include "rms_shapes.inc"
+            // Every RMSNorm launch shape a pair theorem states, {H, M, x_off, has_weight}: the
+            // checked-in rms_shapes.inc, which parity.py derives from src/rms_proved_shapes.json
+            // (--check compares it). x is a sub-view x_off BF16 elements past its buffer's start,
+            // so its address modulo 8 is the shape's x_align. A random case, then an edge case.
+            static const int rms_shapes[][4]={
+#include "rms_shapes.inc"
+            };
+            for(size_t si=0;si<sizeof rms_shapes/sizeof rms_shapes[0];si++){
+                int H=rms_shapes[si][0],M=rms_shapes[si][1],x_off=rms_shapes[si][2],has_weight=rms_shapes[si][3];
+                uint64_t r=0x51a7298c00000001ull^((uint64_t)H<<32)^((uint64_t)M<<16)^(uint64_t)x_off;
+                uint16_t *buf=malloc((size_t)(M*H+x_off)*sizeof(uint16_t));
+                for(int c=0;c<H;c++) buf[c]=bf16_bits(uniform(&r,.25f,2.f));
+                mlx_array rw=has_weight?mlx_array_new_data(buf,(int[]){H},1,MLX_BFLOAT16):none;
+                for(int edge=0;edge<2;edge++){
+                    rms_shape_x(buf,H,M,x_off,edge,&r);
+                    // Like the rest of main, these arrays live until the process exits: a free
+                    // here would add a main call site to docs/MLX-COVERAGE.tsv (gate surface).
+                    mlx_array rbase=mlx_array_new_data(buf,(int[]){M*H+x_off},1,MLX_BFLOAT16);
+                    mlx_array view=mlx_array_new(),rx=mlx_array_new();
+                    OK(mlx_slice(&view,rbase,(int[]){x_off},1,(int[]){x_off+M*H},1,(int[]){1},1,s));
+                    OK(mlx_reshape(&rx,view,(int[]){M,H},2,s));
+                    char id[80];
+                    snprintf(id,sizeof id,"rms.bf16.proved.H%d.M%d.xoff%d.w%d.%s",H,M,x_off,has_weight,edge?"edge":"random");
+                    RUN(id,mlx_fast_rms_norm(&y,rx,rw,1e-6f,s));
+                }
+                free(buf);
+            }
             mlx_array w8192=INPUT(MLX_BFLOAT16,29,8192);
             uint16_t *nan_buf=malloc(4*8192*sizeof(uint16_t));
             for(int i=0;i<4*8192;i++) nan_buf[i]=0x3f80;
@@ -306,8 +312,6 @@ int main(void) {
             mlx_array xnan=mlx_array_new_data(nan_buf,(int[]){4,8192},2,MLX_BFLOAT16);
             free(nan_buf);
             RUN("rms.bf16.H8192.nan",mlx_fast_rms_norm(&y,xnan,w8192,1e-6f,s));
-            OK(mlx_array_free(xnan));
-            OK(mlx_array_free(w8192));
         }
         mlx_optional_float base={10000,true};
         RUN(t?"rope.bf16":"rope.f32",mlx_fast_rope(&y,k,64,false,base,1,13,none,s));

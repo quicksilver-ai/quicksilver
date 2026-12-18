@@ -5798,7 +5798,11 @@ fn parseRmsProvedShape(text: []const u8) !RmsProvedShape {
         const field = it.next() orelse return error.ProvedShapeFields;
         const eq = std.mem.indexOfScalar(u8, field, '=') orelse return error.ProvedShapeFields;
         if (!std.mem.eql(u8, field[0..eq], key)) return error.ProvedShapeFields;
-        v.* = try std.fmt.parseInt(u32, field[eq + 1 ..], 10);
+        // A plain decimal: parseInt alone would also take a sign and '_' separators.
+        const digits = field[eq + 1 ..];
+        if (digits.len == 0) return error.ProvedShapeFields;
+        for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.ProvedShapeFields;
+        v.* = try std.fmt.parseInt(u32, digits, 10);
     }
     if (it.next() != null) return error.ProvedShapeFields;
     return .{ .H = vals[0], .M = vals[1], .lsize = vals[2], .tgid = vals[3], .has_weight = vals[4], .x_align = vals[5] };
@@ -5813,6 +5817,10 @@ test "gpu: RMSNorm proved-shape parser takes the gate's field list and nothing e
         "M=2,H=4097,lsize=1024,tgid=1,has_weight=1,x_align=6",
         "H=4097,M=2,lsize=1024,tgid=1,has_weight=1,x_align=-6",
         "H=4097,M=2,lsize,tgid=1,has_weight=1,x_align=6",
+        "H=+4097,M=2,lsize=1024,tgid=1,has_weight=1,x_align=6",
+        "H=4_097,M=2,lsize=1024,tgid=1,has_weight=1,x_align=6",
+        "H= 4097,M=2,lsize=1024,tgid=1,has_weight=1,x_align=6",
+        "H=4097,M=2,lsize=1024,tgid=1,has_weight=1,x_align=",
     }) |bad| try std.testing.expect(std.meta.isError(parseRmsProvedShape(bad)));
 }
 
@@ -5876,6 +5884,10 @@ fn runRmsProvedShape(ctx: *qs.Context, arena: anytype, s: RmsProvedShape) !void 
     for ([_]u16{ 0x0000, 0x8000, qs.f32ToBf16(1e-3), qs.f32ToBf16(-16.0), qs.f32ToBf16(16.0) }, 0..) |bits, i| {
         xs[last + i] = bits;
     }
+    // Outputs start as a sentinel, so a launch that writes nothing cannot match an earlier run.
+    const sentinel: u16 = 0x5a5a;
+    @memset(y1.hostSlice(u16).?, sentinel);
+    @memset(y2.hostSlice(u16).?, sentinel);
     try Run.rms(ctx, x, w, y1, eps);
     try Run.rms(ctx, x, w, y2, eps);
     const y1s = y1.hostSlice(u16).?;
@@ -5885,6 +5897,7 @@ fn runRmsProvedShape(ctx: *qs.Context, arena: anytype, s: RmsProvedShape) !void 
         const x_aligned = try arena.allocTensor(&.{ M, H }, .bfloat16);
         try std.testing.expectEqual(@as(usize, 0), x_aligned.byte_offset % rms_launch_align);
         @memcpy(x_aligned.hostSlice(u16).?, xs);
+        @memset(y2.hostSlice(u16).?, sentinel);
         try Run.rms(ctx, x_aligned, w, y2, eps);
         try std.testing.expectEqualSlices(u16, y1s, y2.hostSlice(u16).?);
     }
@@ -5931,18 +5944,25 @@ test "gpu: caveat:precision_rmsnorm_proved_shapes — RMSNorm BF16 MLX-order at 
     defer arena.deinit();
 
     var ran: usize = 0;
+    var skipped: usize = 0;
     for (parsed.value.shapes) |entry| {
         try std.testing.expectEqualStrings("rms_norm", entry.op_family);
         try std.testing.expect(std.mem.startsWith(u8, entry.pair_id, "qs_rms_norm_mlx_bf16__"));
         const s = try parseRmsProvedShape(entry.proved_shape);
         try std.testing.expect(s.H > 0 and s.M > 0 and s.tgid < s.M);
         // Production launches one threadgroup size per H. A shape with another lsize is never
-        // dispatched, so no GPU run covers it.
-        if (s.lsize != qs.ops.rmsNormMlxThreads(s.H)) continue;
+        // dispatched, so no GPU run covers it: it is named here, never dropped silently.
+        if (s.lsize != qs.ops.rmsNormMlxThreads(s.H)) {
+            std.debug.print("caveat:precision_rmsnorm_proved_shapes: not launched, not covered: {s} ({s})\n", .{ entry.name, entry.proved_shape });
+            skipped += 1;
+            continue;
+        }
         arena.reset();
         try runRmsProvedShape(&ctx, &arena, s);
         ran += 1;
     }
+    std.debug.print("caveat:precision_rmsnorm_proved_shapes: {d} shapes covered, {d} not launched\n", .{ ran, skipped });
+    try std.testing.expectEqual(parsed.value.shapes.len, ran + skipped);
     try std.testing.expect(ran > 0);
 }
 
