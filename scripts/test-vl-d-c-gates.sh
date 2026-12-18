@@ -325,7 +325,7 @@ assert r["toolchain"]["metal_version"] == "Apple metal version 32023.1 (mock)", 
 material = e["flags"].encode() + b"\0" + r["toolchain"]["metal_version"].encode() + b"\0" + e["source_path"].encode() + b"\0" + open(sys.argv[3], "rb").read() + b"\0"
 assert e["content_sha256"] == hashlib.sha256(material).hexdigest(), (e, material)
 assert len(e["artifact_sha256"]) == 64, e
-assert r["summary"] == {"compiled": 1, "unverified": 0, "failed": 0}, r
+assert r["summary"] == {"compiled": 1, "unverified": 0}, r
 assert '"good.metal"' in open(sys.argv[2]).read()
 PY
 then
@@ -422,7 +422,7 @@ for e in r["evidence"]:
     by.setdefault(e["source_path"].rsplit("/", 1)[-1], []).append(e["mode"])
 assert sorted(by["any_name.metal"]) == ["fast", "precise"], by
 assert by["qs_ops.metal"] == ["precise"], by
-assert r["summary"] == {"compiled": 3, "unverified": 0, "failed": 0}, r
+assert r["summary"] == {"compiled": 3, "unverified": 0}, r
 PY
 then
   pass "C06q explicit --shader path:modes:std from build record respected"
@@ -1041,6 +1041,57 @@ check_stale_outputs_removed "compile" run_fail_compile
 check_stale_outputs_removed "pre-compile-unset-zig" run_fail_no_zig
 check_stale_outputs_removed "pre-compile-bad-shader" run_fail_bad_shader
 check_stale_outputs_removed "ci-missing-toolchain" run_fail_ci_absent
+
+s_md_out="$TMP/c06aj4-missing-depfile/out"
+rc_md1=0; rc_md2=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$s_md_out" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06aj4-md-1.out" 2>"$TMP/c06aj4-md-1.err" || rc_md1=$?
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$s_md_out" --depfile \
+  >"$TMP/c06aj4-md-2.out" 2>"$TMP/c06aj4-md-2.err" || rc_md2=$?
+if [ "$rc_md1" -eq 0 ] && [ "$rc_md2" -ne 0 ] \
+   && [ ! -e "$s_md_out/precompiled_metallibs.receipt.json" ] \
+   && [ ! -e "$s_md_out/precompiled_metallibs.zig" ]; then
+  pass "C06aj4-missing-depfile-path after good run leaves no receipt or zig table"
+else
+  fail "C06aj4-missing-depfile-path after good run leaves no receipt or zig table" \
+       "rc=$rc_md1/$rc_md2 receipt=$(test -e "$s_md_out/precompiled_metallibs.receipt.json" && echo exists || echo gone) zig=$(test -e "$s_md_out/precompiled_metallibs.zig" && echo exists || echo gone)"
+fi
+
+term_mv_bin="$TMP/c06aj4-term-mv-bin"
+t_out="$TMP/c06aj4-term/out"
+t_dep="$TMP/c06aj4-term/deps.d"
+mkdir -p "$term_mv_bin"
+cat > "$term_mv_bin/mv" <<'SH'
+#!/bin/sh
+/bin/mv "$@"
+rc=$?
+for arg in "$@"; do
+  case "$arg" in
+    */precompiled_metallibs.zig)
+      kill -TERM "$PPID"
+      sleep 1
+      ;;
+  esac
+done
+exit "$rc"
+SH
+chmod 755 "$term_mv_bin/mv"
+rc_tm=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$term_mv_bin:$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$t_out" --depfile "$t_dep" --shader "$TMP/src/good.metal:precise:metal3.2" \
+  >"$TMP/c06aj4-term.out" 2>"$TMP/c06aj4-term.err" || rc_tm=$?
+leftover_tm="$(find "$t_out" -maxdepth 1 -name '.*' 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$rc_tm" -eq 143 ] && [ "$leftover_tm" = "0" ] \
+   && [ ! -e "$t_out/precompiled_metallibs.receipt.json" ] \
+   && [ ! -e "$t_out/precompiled_metallibs.zig" ] \
+   && [ ! -e "$t_dep" ]; then
+  pass "C06aj4-term-between-renames removes depfile, zig table, receipt, and temps on SIGTERM"
+else
+  fail "C06aj4-term-between-renames removes depfile, zig table, receipt, and temps on SIGTERM" \
+       "rc=$rc_tm leftover=$leftover_tm receipt=$(test -e "$t_out/precompiled_metallibs.receipt.json" && echo exists || echo gone) zig=$(test -e "$t_out/precompiled_metallibs.zig" && echo exists || echo gone) dep=$(test -e "$t_dep" && echo exists || echo gone)"
+fi
 
 c18_tools="$TMP/c18-tools"
 mkdir -p "$c18_tools"

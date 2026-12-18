@@ -9,19 +9,9 @@ fi
 
 OUT_DIR="$1"
 shift
-DEPFILE=""
-if [ "$#" -ge 1 ] && [ "$1" = "--depfile" ]; then
-    if [ "$#" -lt 2 ]; then
-        echo "[quicksilver] ERROR: --depfile requires a path" >&2
-        exit 1
-    fi
-    DEPFILE="$2"
-    shift 2
-fi
-mkdir -p "$OUT_DIR"
-
 OUT_ZIG="${OUT_DIR}/precompiled_metallibs.zig"
 OUT_RECEIPT="${OUT_DIR}/precompiled_metallibs.receipt.json"
+DEPFILE=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 READ_DEPFILE_SRC="${SCRIPT_DIR}/read_depfile.zig"
@@ -34,16 +24,20 @@ ZIG_TMP=""
 RECEIPT_TMP=""
 
 clear_outputs() {
-    if [ -n "${OUT_RECEIPT:-}" ]; then rm -f -- "$OUT_RECEIPT"; fi
-    if [ -n "${OUT_ZIG:-}" ]; then rm -f -- "$OUT_ZIG"; fi
-    if [ -n "${DEPFILE:-}" ]; then rm -f -- "$DEPFILE"; fi
+    if [ -d "${OUT_DIR:-}" ]; then
+        if [ -n "${OUT_RECEIPT:-}" ]; then rm -f -- "$OUT_RECEIPT"; fi
+        if [ -n "${OUT_ZIG:-}" ]; then rm -f -- "$OUT_ZIG"; fi
+    fi
+    if [ -n "${DEPFILE:-}" ] && { [ -e "$DEPFILE" ] || [ -L "$DEPFILE" ]; }; then
+        rm -f -- "$DEPFILE"
+    fi
 }
 
 cleanup_outputs() {
     local t
     if [ "${#RUN_TEMPS[@]}" -gt 0 ]; then
         for t in "${RUN_TEMPS[@]}"; do
-            [ -n "$t" ] && rm -f -- "$t"
+            if [ -n "$t" ]; then rm -f -- "$t"; fi
         done
     fi
     if [ -n "$TMP_DIR" ]; then
@@ -69,6 +63,17 @@ trap 'cleanup_outputs; exit 130' INT
 trap 'cleanup_outputs; exit 129' HUP
 
 clear_outputs
+
+if [ "$#" -ge 1 ] && [ "$1" = "--depfile" ]; then
+    if [ "$#" -lt 2 ]; then
+        echo "[quicksilver] ERROR: --depfile requires a path" >&2
+        exit 1
+    fi
+    DEPFILE="$2"
+    shift 2
+    clear_outputs
+fi
+mkdir -p "$OUT_DIR"
 
 if [ -z "${ZIG:-}" ] || [ ! -x "$ZIG" ]; then
     echo "[quicksilver] ERROR: ZIG environment variable must point to an executable zig compiler (no PATH lookup)" >&2
@@ -373,13 +378,16 @@ EOF
 }
 
 stage_receipt() {
-    local i n_compiled=0 n_unverified=0 n_failed=0 sidx inc_path inc_sha inc_first
+    local i n_compiled=0 n_unverified=0 sidx inc_path inc_sha inc_first
     i=0
     while [ "$i" -lt "${#JOB_SHADER[@]}" ]; do
         case "${JOB_STATE[$i]}" in
             compiled) n_compiled=$((n_compiled + 1)) ;;
             unverified) n_unverified=$((n_unverified + 1)) ;;
-            *) n_failed=$((n_failed + 1)) ;;
+            *)
+                echo "[quicksilver] ERROR: unexpected job state '${JOB_STATE[$i]}' in stage_receipt" >&2
+                exit 1
+                ;;
         esac
         i=$((i + 1))
     done
@@ -393,8 +401,8 @@ stage_receipt() {
             "$(json_escape "$TOOLCHAIN_STATE")" \
             "$(json_escape "$COMPILER_VERSION")" \
             "$( [ -n "$TOOLCHAIN_REASON" ] && printf ', "reason": "%s"' "$(json_escape "$TOOLCHAIN_REASON")" || true )"
-        printf '  "summary": {"compiled": %d, "unverified": %d, "failed": %d},\n' \
-            "$n_compiled" "$n_unverified" "$n_failed"
+        printf '  "summary": {"compiled": %d, "unverified": %d},\n' \
+            "$n_compiled" "$n_unverified"
         printf '  "evidence": [\n'
         i=0
         while [ "$i" -lt "${#JOB_SHADER[@]}" ]; do
@@ -802,9 +810,6 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
             fi
             if [ "$rd_ok" -ne 1 ]; then
                 NUM_FAILED=$((NUM_FAILED + 1))
-                JOB_STATE[$j]="failed"
-                JOB_REASON[$j]="compiler depfile parse failed"
-                JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
                 FAILED_SHADERS="${FAILED_SHADERS} ${JOB_NAMES[$j]}(${JOB_MODES[$j]})"
                 rm -f "$tmp_lib"
             else
@@ -821,9 +826,6 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
             fi
         else
             NUM_FAILED=$((NUM_FAILED + 1))
-            JOB_STATE[$j]="failed"
-            JOB_REASON[$j]="AOT compile/link failed"
-            JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
             echo "[quicksilver] ERROR: AOT precompile failed for ${S_DISPLAY[$sidx]} (${JOB_MODES[$j]}):" >&2
             if [ -s "$err_path" ]; then
                 cat "$err_path" >&2
