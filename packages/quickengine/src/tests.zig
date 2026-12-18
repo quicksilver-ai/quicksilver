@@ -1756,3 +1756,124 @@ test "quickengine e2e (#465): runtime stochastic speculative verify ignores scal
         try testing.expectApproxEqAbs(target_p[t], emp, 0.010);
     }
 }
+
+test "quickengine e2e (#465): worker-path speculative with penalties, bias, and EOS matches plain greedy bit-for-bit" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://spec"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 256,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close(handle);
+
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    const biases = [_]abi.Bias{
+        .{ .token = 7, .bias = 6.0 },
+        .{ .token = 9, .bias = -8.0 },
+    };
+    const greedy_shaped: abi.Sampling = .{
+        .temperature = 0.0,
+        .repeat_penalty = 1.6,
+        .frequency_penalty = 0.3,
+        .presence_penalty = 0.2,
+        .logit_bias = abi.span(abi.Bias, &biases),
+    };
+
+    // 1. Greedy speculative vs plain decode with penalties and bias must match bit-for-bit.
+    var plain: CollectedReq = .{};
+    var spec: CollectedReq = .{};
+    const req_plain: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 24,
+        .sampling = greedy_shaped,
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+    };
+    const req_spec: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 24,
+        .sampling = greedy_shaped,
+        .no_drafts = false,
+        .cache = .{ .cold = true, .keep = false },
+    };
+    try testing.expect(eng.submit(handle, 20_001, &req_plain, plain.sink()).isOk());
+    plain.waitFinished();
+    try testing.expect(eng.submit(handle, 20_002, &req_spec, spec.sink()).isOk());
+    spec.waitFinished();
+    try testing.expectEqual(@as(usize, 24), plain.emittedTokens().len);
+    try testing.expectEqualSlices(u32, plain.emittedTokens(), spec.emittedTokens());
+    try testing.expect(spec.stats.drafted > 0);
+
+    // 2. Same shaping with custom EOS {8, 12}: both stop with .stop and emit identical prefix.
+    const eos_toks = [_]u32{ 8, 12 };
+    var plain_eos: CollectedReq = .{};
+    var spec_eos: CollectedReq = .{};
+    const req_plain_eos: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 24,
+        .sampling = greedy_shaped,
+        .eos = abi.span(u32, &eos_toks),
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+    };
+    const req_spec_eos: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 24,
+        .sampling = greedy_shaped,
+        .eos = abi.span(u32, &eos_toks),
+        .no_drafts = false,
+        .cache = .{ .cold = true, .keep = false },
+    };
+    try testing.expect(eng.submit(handle, 20_003, &req_plain_eos, plain_eos.sink()).isOk());
+    plain_eos.waitFinished();
+    try testing.expect(eng.submit(handle, 20_004, &req_spec_eos, spec_eos.sink()).isOk());
+    spec_eos.waitFinished();
+    try testing.expectEqual(abi.Reason.stop, plain_eos.reason);
+    try testing.expectEqual(abi.Reason.stop, spec_eos.reason);
+    try testing.expectEqualSlices(u32, plain_eos.emittedTokens(), spec_eos.emittedTokens());
+    try testing.expect(spec_eos.stats.drafted > 0);
+
+    // 3. Seeded stochastic with strong negative bias (-1e9 on token 9): never emits token 9.
+    const ban_bias = [_]abi.Bias{.{ .token = 9, .bias = -1e9 }};
+    var total_toks: usize = 0;
+    for (0..80) |ri| {
+        var col: CollectedReq = .{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt),
+            .max_tokens = 17,
+            .sampling = .{
+                .temperature = 1.0,
+                .repeat_penalty = 1.6,
+                .frequency_penalty = 0.3,
+                .presence_penalty = 0.2,
+                .logit_bias = abi.span(abi.Bias, &ban_bias),
+                .seed = 0x4655_0000 + ri,
+                .seeded = true,
+            },
+            .no_drafts = false,
+            .cache = .{ .cold = true, .keep = false },
+        };
+        try testing.expect(eng.submit(handle, 21_000 + ri, &req, col.sink()).isOk());
+        col.waitFinished();
+        try testing.expect(col.stats.drafted > 0);
+        for (col.emittedTokens()) |tok| {
+            try testing.expect(tok != 9);
+            try testing.expect(tok < 32);
+            total_toks += 1;
+        }
+    }
+    try testing.expect(total_toks > 0);
+}

@@ -129,8 +129,7 @@ pub const QsModelVtable = extern struct {
     ) callconv(.c) abi.Verdict,
 
     // Optional speculative drafting & target verification (engine worker thread only).
-    // `out_draft_probs` is optional scalar metadata; v1 `draft_step` does not carry full draft
-    // distributions, so stochastic verification uses exact point-mass verification.
+    // `out_draft_probs` is optional ranking metadata only and is never read by the verifier.
     draft_step: ?*const fn (
         model: *anyopaque,
         seq: u64,
