@@ -1,6 +1,8 @@
 # Proof gate
 
-The proof gate is the only source of `proved` for an `ir_equiv` obligation. An `ir_equiv` theorem
+The proof gate is meant to be the only source of `proved` for an `ir_equiv` obligation. It becomes
+the only source when the ledger readers take `proved` from it; until then, `Obligation.lean` still
+marks an `irEquiv` claim on its own. An `ir_equiv` theorem
 states that a kernel's LLVM IR (Apple AIR) means what its Lean model says. A CI job regenerates
 every such statement and proof from a pinned generator, builds them in a scratch folder, and checks
 each theorem in the Lean kernel and for axioms. It writes one record per theorem to
@@ -143,6 +145,7 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 | `sorry`, `sorryAx`, an axiom added through the API, `native_decide`, `debug.byAsSorry` | refused for the axiom |
 | a theorem added with `debug.skipKernelTC` | ok: this documents the limit, and the text guard refuses it |
 | `decide +kernel`, `decide +kernel` under `set_option maxRecDepth` and `maxHeartbeats`, a plain theorem, a theorem that uses only the allowed axioms | ok |
+| an added axiom or `sorry` reached only through a lemma of an imported module, one or two steps away | refused for that axiom |
 | a name that is missing, a definition, a theorem listed under the wrong module, a module that does not exist | refused |
 | an empty manifest | ok, with an empty `records` list |
 
@@ -162,7 +165,19 @@ gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID`
 
 - The gate checks the kernel and the axioms. It does not check that a theorem's statement says what
   the obligation means. The pinned generator owns the statement.
+- The gate trusts the pinned generator commit. Code in that tree can disable kernel checking; pin
+  bumps are gate-surface changes and are reviewed for it.
 - The gate does not replay the built modules through the kernel. A declaration added with the
   kernel check off is excluded only by regeneration and the text guard. A replay in the job would
-  close this, at the cost of a second kernel check of every proof.
+  close this, at the cost of a second kernel check of every proof. Two known cases get an `ok`
+  record for `theorem leak : False`, and both need hand-written code in the pinned generator tree:
+  - Code that turns the kernel check off through the options API, with the option name built at
+    elaboration time (for example `"skip" ++ "KernelTC"`), so the text guard does not see it.
+  - A forged .olean that stores `P : False := P` as a partial definition and proves a theorem
+    from `P`.
+
+  The gate is expected to give `ok` in both cases. The review of the pin bump that brings such code
+  is the check that catches it.
+- The AIR inputs are llvmlean's own `admission/air` files at the pinned commit, not the metallib
+  this repository builds. The link from a theorem to the built artifact is the readers' job.
 - The Lean release itself is trusted.

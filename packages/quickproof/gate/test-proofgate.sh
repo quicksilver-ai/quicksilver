@@ -89,6 +89,21 @@ manifest maxrec $F.MaxRec.big $F.MaxRec
 expect maxrec 0 $F.MaxRec.big ok -
 manifest plain $F.Plain.plain $F.Plain $F.Plain.em $F.Plain
 expect plain 0 $F.Plain.plain ok - $F.Plain.em ok -
+# The axiom walk is transitive: an ok record lists the axioms its lemmas use (Classical.em is
+# proved from propext, Classical.choice and Quot.sound), and an axiom or sorry reached only through
+# a lemma of an imported module is refused.
+python3 -I - "$work/plain.out.json" <<'PY' && echo "ok: em lists the axioms of its lemmas" || fail "em axioms"
+import json, sys
+got = {r["name"]: r["axioms"] for r in json.load(open(sys.argv[1]))["records"]}
+want = ["Classical.choice", "Quot.sound", "propext"]
+if sorted(got["Fixtures.Plain.em"]) != want or got["Fixtures.Plain.plain"] != []:
+    print(f"  axioms {got}, expected em {want} and plain []", file=sys.stderr)
+    sys.exit(1)
+PY
+manifest via-import $F.AxiomUser.viaImport $F.AxiomUser $F.AxiomUser.viaImportSorry $F.AxiomUser \
+    $F.AxiomUser.deep $F.AxiomUser
+expect via-import 1 $F.AxiomUser.viaImport refused $F.AxiomBase.baseAx \
+    $F.AxiomUser.viaImportSorry refused sorryAx $F.AxiomUser.deep refused $F.AxiomBase.baseAx
 manifest not-theorem $F.Plain.plain $F.Plain $F.Plain.notThm $F.Plain $F.Plain.nope $F.Plain
 expect not-theorem 1 $F.Plain.plain ok - $F.Plain.notThm refused "not a theorem" \
     $F.Plain.nope refused "missing from the environment"
