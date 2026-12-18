@@ -489,6 +489,41 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const quickquant_ver_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickquant/src/version.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quickpack_ver_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickpack/src/version.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quickdevice_ver_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/version.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quickcuda_ver_mod = b.createModule(.{
+        .root_source_file = b.path("packages/backends/quickcuda/src/version.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quickhip_ver_mod = b.createModule(.{
+        .root_source_file = b.path("packages/backends/quickhip/src/version.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quickmetal_ver_mod = b.createModule(.{
+        .root_source_file = b.path("packages/backends/quickmetal/src/version.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quickrdna4_ver_mod = b.createModule(.{
+        .root_source_file = b.path("packages/backends/quickrdna4/src/version.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const abi_facts_mod = b.createModule(.{
         .root_source_file = b.path("src/abi_facts_tests.zig"),
         .target = target,
@@ -500,6 +535,13 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickdraft", .module = qd_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "c_backend_h", .module = c_backend_h.createModule() },
+            .{ .name = "quickquant_version", .module = quickquant_ver_mod },
+            .{ .name = "quickpack_version", .module = quickpack_ver_mod },
+            .{ .name = "quickdevice_version", .module = quickdevice_ver_mod },
+            .{ .name = "quickcuda_version", .module = quickcuda_ver_mod },
+            .{ .name = "quickhip_version", .module = quickhip_ver_mod },
+            .{ .name = "quickmetal_version", .module = quickmetal_ver_mod },
+            .{ .name = "quickrdna4_version", .module = quickrdna4_ver_mod },
         },
     });
     const abi_facts_tests = b.addTest(.{
@@ -510,6 +552,9 @@ pub fn build(b: *std.Build) void {
     const run_abi_facts = b.addRunArtifact(abi_facts_tests);
     run_abi_facts.setCwd(b.path("."));
     run_abi_facts.has_side_effects = true;
+    if (!run_abi_facts.has_side_effects) {
+        @panic("abi-facts-test run step must stay uncached across manifest edits");
+    }
     test_step.dependOn(&run_abi_facts.step);
     const abi_facts_step = b.step("abi-facts-test", "Verify package quickpack.yaml versions and C ABI enum parity");
     abi_facts_step.dependOn(&run_abi_facts.step);

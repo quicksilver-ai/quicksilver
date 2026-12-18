@@ -10,7 +10,9 @@ const reg = qs.BackendRegistry;
 
 pub const isSupportedRdna4Isa = qs.backend.rdna4_hsa.isSupportedRdna4Isa;
 
-const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "quickrdna4", "0.1.0");
+const version = @import("version.zig");
+
+const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "quickrdna4", version.VERSION);
 
 pub export fn qs_backend_plugin_init(
     out_vt: *?*const reg.QsBackendVTable,

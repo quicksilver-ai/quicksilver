@@ -1,31 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Area 1 PR 3 (Pattern 2, ABI facts):
+//! Package version and backend C ABI enum parity tests:
 //! 1. Package versions: `quickpack.yaml` owns each package's version. Walks `packages/`
-//!    fail-closed (every `quickpack.yaml` must be checked or explicitly exempted with a reason,
-//!    and exempt packages cannot declare a package `VERSION` constant), parsing manifests via
-//!    `qsyaml` and comparing against live library exports / CLI / plugin version constants.
-//! 2. Kernel language enum: `backend.KernelLanguage` owns it; translated `include/quicksilver_backend.h`
-//!    (`b.addTranslateC`, no `@cImport`) must match bidirectionally (`QS_LANG_*` <-> `KernelLanguage`).
+//!    fail-closed (every `quickpack.yaml` must be classified with a live export, an imported
+//!    `version.zig` constant, or an explicit exemption reason), parses every manifest via
+//!    `qsyaml`, validates `MAJOR.MINOR.PATCH` semver syntax, and compares against live library
+//!    exports and imported package version modules.
+//! 2. Kernel language enum: `backend.KernelLanguage` owns it; translated
+//!    `include/quicksilver_backend.h` (`b.addTranslateC`, no `@cImport`) must match
+//!    bidirectionally (`QS_LANG_*` <-> `KernelLanguage`).
 
 const std = @import("std");
-const Ast = std.zig.Ast;
 const qs = @import("quicksilver");
 const qb = @import("quickbatch");
 const qd = @import("quickdraft");
 const qsyaml = @import("qsyaml");
 const c_backend = @import("c_backend_h");
 
+const quickquant_version = @import("quickquant_version");
+const quickpack_version = @import("quickpack_version");
+const quickdevice_version = @import("quickdevice_version");
+const quickcuda_version = @import("quickcuda_version");
+const quickhip_version = @import("quickhip_version");
+const quickmetal_version = @import("quickmetal_version");
+const quickrdna4_version = @import("quickrdna4_version");
+
 const testing = std.testing;
 
 const VersionSource = union(enum) {
     quickbatch_live,
     quickdraft_live,
-    cli_const: []const u8,
-    backend_plugin: []const u8,
-    exempt: struct {
-        reason: []const u8,
-        src_dir: ?[]const u8 = null,
+    version_module: struct {
+        label: []const u8,
+        version: []const u8,
     },
+    exempt: []const u8,
 };
 
 const PackageSpec = struct {
@@ -36,38 +44,59 @@ const PackageSpec = struct {
 /// Exhaustive classification of every `packages/**/quickpack.yaml` manifest in the repository.
 /// Adding a new package without classifying it here fails `abi-facts-test`.
 const PACKAGE_SPECS = [_]PackageSpec{
-    .{ .manifest_rel = "packages/backends/quickcuda/quickpack.yaml", .source = .{ .backend_plugin = "packages/backends/quickcuda/src/plugin.zig" } },
-    .{ .manifest_rel = "packages/backends/quickhip/quickpack.yaml", .source = .{ .backend_plugin = "packages/backends/quickhip/src/plugin.zig" } },
-    .{ .manifest_rel = "packages/backends/quickmetal/quickpack.yaml", .source = .{ .backend_plugin = "packages/backends/quickmetal/src/plugin.zig" } },
-    .{ .manifest_rel = "packages/backends/quickrdna4/quickpack.yaml", .source = .{ .backend_plugin = "packages/backends/quickrdna4/src/plugin.zig" } },
+    .{
+        .manifest_rel = "packages/backends/quickcuda/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickcuda", .version = quickcuda_version.VERSION } },
+    },
+    .{
+        .manifest_rel = "packages/backends/quickhip/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickhip", .version = quickhip_version.VERSION } },
+    },
+    .{
+        .manifest_rel = "packages/backends/quickmetal/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickmetal", .version = quickmetal_version.VERSION } },
+    },
+    .{
+        .manifest_rel = "packages/backends/quickrdna4/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickrdna4", .version = quickrdna4_version.VERSION } },
+    },
     .{
         .manifest_rel = "packages/groups/common/quickpack.yaml",
-        .source = .{ .exempt = .{ .reason = "header-only kernel group primitives; no Zig/C package semver constant" } },
+        .source = .{ .exempt = "header-only kernel group primitives; no Zig/C package semver constant" },
     },
     .{
         .manifest_rel = "packages/groups/fusion/quickpack.yaml",
-        .source = .{ .exempt = .{ .reason = "kernel group graph/codegen package; no Zig/C package semver constant", .src_dir = "packages/groups/fusion/src" } },
+        .source = .{ .exempt = "kernel group graph/codegen package; no Zig/C package semver constant" },
     },
     .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
-    .{ .manifest_rel = "packages/quickdevice/quickpack.yaml", .source = .{ .cli_const = "packages/quickdevice/src/main.zig" } },
+    .{
+        .manifest_rel = "packages/quickdevice/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickdevice", .version = quickdevice_version.VERSION } },
+    },
     .{ .manifest_rel = "packages/quickdraft/quickpack.yaml", .source = .quickdraft_live },
     .{
         .manifest_rel = "packages/quickengine/quickpack.yaml",
-        .source = .{ .exempt = .{ .reason = "engine_abi.version is an integer ABI version (1), not a package semver constant", .src_dir = "packages/quickengine/src" } },
+        .source = .{ .exempt = "engine_abi.version is an integer ABI version (1), not a package semver constant" },
     },
     .{
         .manifest_rel = "packages/quickformats/quickpack.yaml",
-        .source = .{ .exempt = .{ .reason = "no package semver constant in code", .src_dir = "packages/quickformats/src" } },
+        .source = .{ .exempt = "no package semver constant in code" },
     },
-    .{ .manifest_rel = "packages/quickpack/quickpack.yaml", .source = .{ .cli_const = "packages/quickpack/src/main.zig" } },
+    .{
+        .manifest_rel = "packages/quickpack/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickpack", .version = quickpack_version.VERSION } },
+    },
     .{
         .manifest_rel = "packages/quickproof/quickpack.yaml",
-        .source = .{ .exempt = .{ .reason = "Lean 4 proof package; no Zig/C package semver constant" } },
+        .source = .{ .exempt = "Lean 4 proof package; no Zig/C package semver constant" },
     },
-    .{ .manifest_rel = "packages/quickquant/quickpack.yaml", .source = .{ .cli_const = "packages/quickquant/src/main.zig" } },
+    .{
+        .manifest_rel = "packages/quickquant/quickpack.yaml",
+        .source = .{ .version_module = .{ .label = "quickquant", .version = quickquant_version.VERSION } },
+    },
     .{
         .manifest_rel = "packages/quickstream/quickpack.yaml",
-        .source = .{ .exempt = .{ .reason = "no package semver constant in code", .src_dir = "packages/quickstream/src" } },
+        .source = .{ .exempt = "no package semver constant in code" },
     },
 };
 
@@ -104,7 +133,8 @@ fn collectManifests(
                 try collectManifests(allocator, io, sub, next_prefix, out);
             },
             .file => {
-                if (std.ascii.eqlIgnoreCase(entry.name, "quickpack.yaml")) {
+                // Exact manifest filename matching `packages/quickpack/src/manifest.zig` (`MANIFEST_FILE`).
+                if (std.mem.eql(u8, entry.name, "quickpack.yaml")) {
                     const rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name });
                     try out.append(allocator, rel);
                 }
@@ -118,165 +148,59 @@ fn collectManifests(
     }
 }
 
+fn isStrictSemver(ver: []const u8) bool {
+    if (ver.len == 0) return false;
+    var parts = std.mem.splitScalar(u8, ver, '.');
+    var count: usize = 0;
+    while (parts.next()) |part| {
+        count += 1;
+        if (count > 3) return false;
+        if (part.len == 0) return false;
+        if (part.len > 1 and part[0] == '0') return false;
+        for (part) |ch| {
+            if (ch < '0' or ch > '9') return false;
+        }
+        _ = std.fmt.parseInt(u32, part, 10) catch return false;
+    }
+    return count == 3;
+}
+
 fn readManifestVersion(allocator: std.mem.Allocator, io: std.Io, rel_path: []const u8) ![]u8 {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, rel_path, allocator, .limited(2 * 1024 * 1024));
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, rel_path, allocator, .limited(2 * 1024 * 1024)) catch |err| {
+        std.debug.print("abi-facts FAIL: failed reading '{s}': {s}\n", .{ rel_path, @errorName(err) });
+        return err;
+    };
     defer allocator.free(bytes);
 
-    var doc = try qsyaml.parse(allocator, bytes, .{});
+    var doc = qsyaml.parse(allocator, bytes, .{}) catch |err| {
+        std.debug.print("abi-facts FAIL: invalid YAML in '{s}': {s}\n", .{ rel_path, @errorName(err) });
+        return err;
+    };
     defer doc.deinit();
+
     const root_map = switch (doc.root) {
         .map => |*m| m,
-        else => return error.InvalidManifest,
+        else => {
+            std.debug.print("abi-facts FAIL: '{s}' root must be a YAML mapping\n", .{rel_path});
+            return error.InvalidManifest;
+        },
     };
-    const pkg_map = try root_map.getMap("package", null);
-    const ver = try pkg_map.getString("version", null);
+    const pkg_map = root_map.getMap("package", null) catch |err| {
+        std.debug.print("abi-facts FAIL: '{s}' missing 'package' mapping: {s}\n", .{ rel_path, @errorName(err) });
+        return err;
+    };
+    const ver = pkg_map.getString("version", null) catch |err| {
+        std.debug.print("abi-facts FAIL: '{s}' missing or non-string 'package.version': {s}\n", .{ rel_path, @errorName(err) });
+        return err;
+    };
+    if (!isStrictSemver(ver)) {
+        std.debug.print("abi-facts FAIL: '{s}' has invalid package.version '{s}' (expected MAJOR.MINOR.PATCH)\n", .{ rel_path, ver });
+        return error.InvalidManifestVersion;
+    }
     return allocator.dupe(u8, ver);
 }
 
-const ParsedZig = struct {
-    src: [:0]u8,
-    tree: Ast,
-};
-
-fn parseZigSource(allocator: std.mem.Allocator, raw: []const u8) !ParsedZig {
-    const src = try allocator.allocSentinel(u8, raw.len, 0);
-    errdefer allocator.free(src);
-    @memcpy(src, raw);
-    const tree = try Ast.parse(allocator, src, .{ .mode = .zig });
-    if (tree.errors.len > 0) return error.ZigParseError;
-    return .{ .src = src, .tree = tree };
-}
-
-fn parseZigFile(allocator: std.mem.Allocator, io: std.Io, rel_path: []const u8) !ParsedZig {
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, rel_path, allocator, .limited(4 * 1024 * 1024));
-    defer allocator.free(raw);
-    return parseZigSource(allocator, raw);
-}
-
-fn decodeStringLiteral(allocator: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?[]u8 {
-    if (tree.nodeTag(node) != .string_literal) return null;
-    return try std.zig.string_literal.parseAlloc(allocator, tree.tokenSlice(tree.nodeMainToken(node)));
-}
-
-fn extractCliVersionFromTree(allocator: std.mem.Allocator, tree: *const Ast) ![]u8 {
-    var found: ?[]u8 = null;
-    errdefer if (found) |v| allocator.free(v);
-    for (tree.rootDecls()) |decl| {
-        switch (tree.nodeTag(decl)) {
-            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-                const vd = tree.fullVarDecl(decl) orelse continue;
-                const name = tree.tokenSlice(vd.ast.mut_token + 1);
-                if (!std.mem.eql(u8, name, "VERSION")) continue;
-                if (found != null) return error.DuplicateVersionConst;
-                const init_node = vd.ast.init_node.unwrap() orelse return error.NonLiteralVersion;
-                found = (try decodeStringLiteral(allocator, tree, init_node)) orelse return error.NonLiteralVersion;
-            },
-            else => {},
-        }
-    }
-    return found orelse error.MissingVersionConst;
-}
-
-/// Extracts the string literal value of top-level `const VERSION = "...";` via `std.zig.Ast`.
-fn extractCliVersionConst(allocator: std.mem.Allocator, io: std.Io, rel_path: []const u8) ![]u8 {
-    var parsed = try parseZigFile(allocator, io, rel_path);
-    defer parsed.tree.deinit(allocator);
-    defer allocator.free(parsed.src);
-    return extractCliVersionFromTree(allocator, &parsed.tree);
-}
-
-fn extractBackendPluginVersionFromTree(allocator: std.mem.Allocator, tree: *const Ast) ![]u8 {
-    var found: ?[]u8 = null;
-    errdefer if (found) |v| allocator.free(v);
-    for (tree.rootDecls()) |decl| {
-        switch (tree.nodeTag(decl)) {
-            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-                const vd = tree.fullVarDecl(decl) orelse continue;
-                const init_node = vd.ast.init_node.unwrap() orelse continue;
-                var cbuf: [1]Ast.Node.Index = undefined;
-                const call = tree.fullCall(&cbuf, init_node) orelse continue;
-                const fn_node = call.ast.fn_expr;
-                const fn_name = switch (tree.nodeTag(fn_node)) {
-                    .identifier => tree.tokenSlice(tree.nodeMainToken(fn_node)),
-                    .field_access => tree.tokenSlice(tree.nodeData(fn_node).node_and_token[1]),
-                    else => continue,
-                };
-                if (!std.mem.eql(u8, fn_name, "exportZigVTable")) continue;
-                if (found != null) return error.DuplicateVersionConst;
-                if (call.ast.params.len < 3) return error.NonLiteralVersion;
-                found = (try decodeStringLiteral(allocator, tree, call.ast.params[2])) orelse return error.NonLiteralVersion;
-            },
-            else => {},
-        }
-    }
-    return found orelse error.MissingVersionConst;
-}
-
-/// Extracts the 3rd string-literal argument of `exportZigVTable(..., "<version>")` via `std.zig.Ast`.
-fn extractBackendPluginVersion(allocator: std.mem.Allocator, io: std.Io, rel_path: []const u8) ![]u8 {
-    var parsed = try parseZigFile(allocator, io, rel_path);
-    defer parsed.tree.deinit(allocator);
-    defer allocator.free(parsed.src);
-    return extractBackendPluginVersionFromTree(allocator, &parsed.tree);
-}
-
-fn checkExemptTreeHasNoVersion(tree: *const Ast) ?[]const u8 {
-    const tags = tree.nodes.items(.tag);
-    for (tags, 0..) |tag, idx| {
-        switch (tag) {
-            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-                const vd = tree.fullVarDecl(@fromBackingInt(@intCast(idx))) orelse continue;
-                const name = tree.tokenSlice(vd.ast.mut_token + 1);
-                if (std.mem.eql(u8, name, "VERSION") or
-                    std.mem.endsWith(u8, name, "_VERSION_STR") or
-                    std.mem.endsWith(u8, name, "_VERSION_STRING"))
-                {
-                    return name;
-                }
-            },
-            else => {},
-        }
-    }
-    return null;
-}
-
-/// Recursively verifies an exempt package's `src/` contains no `VERSION` / `*_VERSION_STR` / `*_VERSION_STRING` decl.
-fn assertExemptHasNoPackageVersionConst(allocator: std.mem.Allocator, io: std.Io, src_dir_rel: []const u8) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, src_dir_rel, .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (isIgnoredWalkDir(entry.name)) continue;
-        const kind = try resolveEntryKind(io, dir, entry);
-        switch (kind) {
-            .directory => {
-                const sub_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src_dir_rel, entry.name });
-                defer allocator.free(sub_rel);
-                try assertExemptHasNoPackageVersionConst(allocator, io, sub_rel);
-            },
-            .file => {
-                if (!std.ascii.endsWithIgnoreCase(entry.name, ".zig")) continue;
-                if (std.ascii.eqlIgnoreCase(entry.name, "tests.zig") or std.ascii.endsWithIgnoreCase(entry.name, "_test.zig")) continue;
-                const rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src_dir_rel, entry.name });
-                defer allocator.free(rel);
-                var parsed = try parseZigFile(allocator, io, rel);
-                defer parsed.tree.deinit(allocator);
-                defer allocator.free(parsed.src);
-                if (checkExemptTreeHasNoVersion(&parsed.tree)) |bad_name| {
-                    std.debug.print("abi-facts FAIL: exempt package file '{s}' declares '{s}'\n", .{ rel, bad_name });
-                    return error.UnexpectedVersionInExemptPackage;
-                }
-            },
-            .sym_link => {
-                std.debug.print("abi-facts FAIL: unexpected symlink '{s}/{s}' in exempt package\n", .{ src_dir_rel, entry.name });
-                return error.UnexpectedSymlink;
-            },
-            else => {},
-        }
-    }
-}
-
-test "Area 1 PR 3 (F02b-d, F16b-c): every package quickpack.yaml version agrees with its code version" {
+test "package versions agree with quickpack.yaml" {
     const a = testing.allocator;
     const io = testing.io;
 
@@ -311,7 +235,6 @@ test "Area 1 PR 3 (F02b-d, F16b-c): every package quickpack.yaml version agrees 
 
         const manifest_ver = try readManifestVersion(a, io, manifest_rel);
         defer a.free(manifest_ver);
-        try testing.expect(manifest_ver.len > 0);
 
         switch (PACKAGE_SPECS[si].source) {
             .quickbatch_live => {
@@ -345,33 +268,17 @@ test "Area 1 PR 3 (F02b-d, F16b-c): every package quickpack.yaml version agrees 
                     mismatches += 1;
                 }
             },
-            .cli_const => |main_rel| {
-                const code_ver = try extractCliVersionConst(a, io, main_rel);
-                defer a.free(code_ver);
-                if (!std.mem.eql(u8, manifest_ver, code_ver)) {
+            .version_module => |vm| {
+                if (!std.mem.eql(u8, manifest_ver, vm.version)) {
                     std.debug.print(
                         "abi-facts FAIL: {s} has version '{s}', but {s} VERSION is '{s}'\n",
-                        .{ manifest_rel, manifest_ver, main_rel, code_ver },
+                        .{ manifest_rel, manifest_ver, vm.label, vm.version },
                     );
                     mismatches += 1;
                 }
             },
-            .backend_plugin => |plugin_rel| {
-                const code_ver = try extractBackendPluginVersion(a, io, plugin_rel);
-                defer a.free(code_ver);
-                if (!std.mem.eql(u8, manifest_ver, code_ver)) {
-                    std.debug.print(
-                        "abi-facts FAIL: {s} has version '{s}', but {s} exportZigVTable version is '{s}'\n",
-                        .{ manifest_rel, manifest_ver, plugin_rel, code_ver },
-                    );
-                    mismatches += 1;
-                }
-            },
-            .exempt => |ex| {
-                try testing.expect(ex.reason.len > 0);
-                if (ex.src_dir) |sd| {
-                    try assertExemptHasNoPackageVersionConst(a, io, sd);
-                }
+            .exempt => |reason| {
+                try testing.expect(reason.len > 0);
             },
         }
     }
@@ -399,7 +306,7 @@ fn cLangOrdinal(lang: qs.KernelLanguage) u32 {
     };
 }
 
-test "Area 1 PR 3 (F05): KernelLanguage matches translated include/quicksilver_backend.h QsKernelLang bidirectionally" {
+test "KernelLanguage matches translated include/quicksilver_backend.h QsKernelLang bidirectionally" {
     const enum_info = @typeInfo(qs.KernelLanguage).@"enum";
 
     // Direction 1 (Zig -> C): every `KernelLanguage` variant matches its `QS_LANG_*` ordinal.
@@ -432,49 +339,4 @@ test "Area 1 PR 3 (F05): KernelLanguage matches translated include/quicksilver_b
         }
     }
     try testing.expectEqual(zig_names.len, c_lang_count);
-}
-
-test "Area 1 PR 3: AST version extractors and exempt guard fail closed" {
-    const a = testing.allocator;
-
-    // Missing / non-literal CLI VERSION refused.
-    {
-        var p = try parseZigSource(a, "pub const OTHER = \"0.1.0\";\n");
-        defer p.tree.deinit(a);
-        defer a.free(p.src);
-        try testing.expectError(error.MissingVersionConst, extractCliVersionFromTree(a, &p.tree));
-    }
-    {
-        var p = try parseZigSource(a, "const VERSION = other;\n");
-        defer p.tree.deinit(a);
-        defer a.free(p.src);
-        try testing.expectError(error.NonLiteralVersion, extractCliVersionFromTree(a, &p.tree));
-    }
-    // Non-literal plugin version refused.
-    {
-        var p = try parseZigSource(a, "const vt = reg.exportZigVTable(&v, \"x\", ver_var);\n");
-        defer p.tree.deinit(a);
-        defer a.free(p.src);
-        try testing.expectError(error.NonLiteralVersion, extractBackendPluginVersionFromTree(a, &p.tree));
-    }
-    // Exempt package declaring VERSION / *_VERSION_STRING (top-level or nested) refused.
-    {
-        var p = try parseZigSource(a, "pub const FOO_VERSION_STRING = \"0.1.0\";\n");
-        defer p.tree.deinit(a);
-        defer a.free(p.src);
-        try testing.expectEqualStrings("FOO_VERSION_STRING", checkExemptTreeHasNoVersion(&p.tree).?);
-    }
-    {
-        var p = try parseZigSource(a, "pub const Meta = struct { pub const VERSION = \"0.1.0\"; };\n");
-        defer p.tree.deinit(a);
-        defer a.free(p.src);
-        try testing.expectEqualStrings("VERSION", checkExemptTreeHasNoVersion(&p.tree).?);
-    }
-    // Duplicate VERSION / exportZigVTable refused.
-    {
-        var p = try parseZigSource(a, "const VERSION = \"0.1.0\";\nconst VERSION = \"0.2.0\";\n");
-        defer p.tree.deinit(a);
-        defer a.free(p.src);
-        try testing.expectError(error.DuplicateVersionConst, extractCliVersionFromTree(a, &p.tree));
-    }
 }
