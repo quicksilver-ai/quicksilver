@@ -119,13 +119,6 @@ reject "$qpk" patch edit fixture data
 grep -q InvalidPath log
 reject_code 2 "$qpk" scan .quickpack
 grep -Fq "path-escape" log
-# Publish scans the package directory first and refuses the symlink there;
-# either way it must not read outside text.
-reject "$qpk" publish --check
-if grep -q OUTSIDE-MARKER log; then
-    echo "publish leaked outside text" >&2
-    exit 1
-fi
 rm .quickpack/libs/fixture
 cp -Rp "$work/saved-fixture" .quickpack/libs/fixture
 # `.quickpack` itself replaced by a symlink. The reader lease refuses it before
@@ -148,16 +141,76 @@ if grep -q OUTSIDE-MARKER log; then
     echo "patch edit leaked outside text" >&2
     exit 1
 fi
-reject "$qpk" publish --check
-if grep -q OUTSIDE-MARKER log; then
-    echo "publish leaked outside text" >&2
-    exit 1
-fi
 rm .quickpack
 cp -Rp "$work/outside/quickpack" .quickpack
 "$qpk" verify --endpoint cpu --device dev-a
 "$qpk" run hello >log 2>&1
 grep -Fq "RAN-HELLO" log
+
+# Publish symlink refusals in a git worktree: `.quickpack/libs`, `.quickpack/libs/fixture`,
+# and `.quickpack` itself as committed symlinks to outside folders must reach the symlink
+# scanner / store refusal (never stop early at "not inside a git worktree") and leak no outside text.
+make_pub_symlink_repo() {
+    pub_dir="$1"
+    rm -rf "$pub_dir"
+    mkdir -p "$pub_dir"
+    printf 'Apache License\nVersion 2.0, January 2004\n' > "$pub_dir/LICENSE"
+    cat > "$pub_dir/quickpack.yaml" <<'YAML'
+package:
+  name: pubsym
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  fixture:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+YAML
+    cat > "$pub_dir/quickpack.lock" <<'YAML'
+version: 2
+resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+packages:
+  fixture:
+    kind: libs
+    source: github
+    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    version: 0.1.0
+    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    install_path: .quickpack/libs/fixture
+    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+YAML
+}
+
+check_pub_symlink_case() {
+    pub_dir="$1"
+    git -C "$pub_dir" init -q -b main
+    git -C "$pub_dir" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
+    git -C "$pub_dir" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
+    (cd "$pub_dir" && reject "$qpk" publish --check)
+    mv "$pub_dir/log" log
+    grep -Fq "symlink-detected" log
+    grep -Fq "paranoid security scan blocked 'pubsym'" log
+    if grep -q "not inside a git worktree" log || grep -q OUTSIDE-MARKER log; then
+        echo "publish symlink refusal stopped early or leaked outside text" >&2
+        cat log >&2
+        exit 1
+    fi
+}
+
+make_pub_symlink_repo "$work/pub_sym_kind"
+mkdir -p "$work/pub_sym_kind/.quickpack"
+ln -s "$work/outside/libs" "$work/pub_sym_kind/.quickpack/libs"
+check_pub_symlink_case "$work/pub_sym_kind"
+
+make_pub_symlink_repo "$work/pub_sym_pkg"
+mkdir -p "$work/pub_sym_pkg/.quickpack/libs"
+ln -s "$work/outside/libs/fixture" "$work/pub_sym_pkg/.quickpack/libs/fixture"
+check_pub_symlink_case "$work/pub_sym_pkg"
+
+make_pub_symlink_repo "$work/pub_sym_root"
+ln -s "$work/outside/quickpack" "$work/pub_sym_root/.quickpack"
+check_pub_symlink_case "$work/pub_sym_root"
 
 # Missing package folder table: verify, publish, patch edit, path, licenses,
 # notices, licenses --write-notices, scan, install --frozen/--offline.

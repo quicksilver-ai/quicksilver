@@ -1793,12 +1793,10 @@ fn makeTempPublishDir(
 const PublishValidation = struct {
     publishable: bool,
     name: []u8,
-    version: []u8,
     tag: ?[]u8,
 
     fn deinit(self: *PublishValidation, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
-        allocator.free(self.version);
         if (self.tag) |s| allocator.free(s);
     }
 };
@@ -1837,9 +1835,12 @@ fn validatePublishPackage(
         return error.InvalidVersion;
     }
 
-    const pv = semver.Version.parse(m.version) catch return error.InvalidVersion;
+    const pv = semver.Version.parse(m.version) catch {
+        std.debug.print("qpk publish: invalid SemVer package.version '{s}'\n", .{m.version});
+        return error.InvalidVersion;
+    };
     const target_ver = try pv.formatAlloc(allocator);
-    errdefer allocator.free(target_ver);
+    defer allocator.free(target_ver);
 
     const name_dup = try allocator.dupe(u8, m.name);
     errdefer allocator.free(name_dup);
@@ -1849,7 +1850,6 @@ fn validatePublishPackage(
         return .{
             .publishable = false,
             .name = name_dup,
-            .version = target_ver,
             .tag = null,
         };
     }
@@ -1938,7 +1938,6 @@ fn validatePublishPackage(
     return .{
         .publishable = true,
         .name = name_dup,
-        .version = target_ver,
         .tag = git_tag,
     };
 }

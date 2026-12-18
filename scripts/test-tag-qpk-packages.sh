@@ -244,19 +244,109 @@ else
   fail "T06c endpoint-only dep" "expected --check pass"
 fi
 
+expect_validation_refused() {
+  local label="$1" repo="$2" needle="$3"
+  local rc_c=0 out_c="" rc_a=0 out_a=""
+  out_c="$(cd "$repo" && "$QPK_BIN" publish --check 2>&1)" || rc_c=$?
+  out_a="$(cd "$repo" && "$QPK_BIN" publish --apply 2>&1)" || rc_a=$?
+  if [ "$rc_c" -ne 0 ] && printf '%s\n' "$out_c" | grep -Fq "$needle" \
+     && [ "$rc_a" -ne 0 ] && printf '%s\n' "$out_a" | grep -Fq "$needle" \
+     && assert_zero_tags "$label" "$repo"; then
+    pass "$label"
+  else
+    fail "$label" "rc_c=$rc_c rc_a=$rc_a want='$needle' check=$out_c apply=$out_a"
+  fi
+}
+
+R_M1="$TMP/val-non-apache"
+make_monorepo "$R_M1"
+cat > "$R_M1/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: MIT
+YAML
+git_f "$R_M1" add -A && git_f "$R_M1" commit -qm "non-apache"
+expect_validation_refused "T06d non-Apache license refused with exact message and zero tags" "$R_M1" "package.license must be Apache-2.0"
+
+R_M2="$TMP/val-missing-lic"
+make_monorepo "$R_M2"
+cat > "$R_M2/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+YAML
+git_f "$R_M2" add -A && git_f "$R_M2" commit -qm "missing-lic"
+expect_validation_refused "T06e missing license refused with exact message and zero tags" "$R_M2" "package.license must be Apache-2.0"
+
+R_M3="$TMP/val-bad-semver"
+make_monorepo "$R_M3"
+cat > "$R_M3/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: "1.2"
+  license: Apache-2.0
+YAML
+git_f "$R_M3" add -A && git_f "$R_M3" commit -qm "bad-semver"
+expect_validation_refused "T06f invalid SemVer refused with exact message and zero tags" "$R_M3" "invalid SemVer package.version"
+
+R_M4="$TMP/val-bad-name"
+make_monorepo "$R_M4"
+cat > "$R_M4/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: bad/name
+  version: 0.1.0
+  license: Apache-2.0
+YAML
+git_f "$R_M4" add -A && git_f "$R_M4" commit -qm "bad-name"
+expect_validation_refused "T06g invalid package name refused with exact message and zero tags" "$R_M4" "invalid package.name"
+
+R_M5="$TMP/val-missing-name"
+make_monorepo "$R_M5"
+cat > "$R_M5/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  version: 0.1.0
+  license: Apache-2.0
+YAML
+git_f "$R_M5" add -A && git_f "$R_M5" commit -qm "missing-name"
+expect_validation_refused "T06h missing explicit package.name refused with exact message and zero tags" "$R_M5" "must declare explicit package.name"
+
+R_M6="$TMP/val-missing-ver"
+make_monorepo "$R_M6"
+cat > "$R_M6/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  license: Apache-2.0
+YAML
+git_f "$R_M6" add -A && git_f "$R_M6" commit -qm "missing-ver"
+expect_validation_refused "T06i missing explicit package.version refused with exact message and zero tags" "$R_M6" "must declare explicit package.version"
+
+R_M7="$TMP/val-dup-name"
+make_monorepo "$R_M7"
+cat > "$R_M7/packages/backends/pkg-b/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.2.0
+  license: Apache-2.0
+YAML
+git_f "$R_M7" add -A && git_f "$R_M7" commit -qm "dup-name"
+expect_validation_refused "T06j duplicate package name refused with exact message and zero tags" "$R_M7" "duplicate package name 'pkg-a'"
+
 R_ISO="$TMP/isolated"
 R_OTHER="$TMP/other-poison-repo"
 make_monorepo "$R_ISO"
+printf '* filter=evil\n' > "$R_ISO/.gitattributes"
+git_f "$R_ISO" add .gitattributes && git_f "$R_ISO" commit -qm "add gitattributes filter"
 make_monorepo "$R_OTHER"
 HOOK_SENTINEL="$TMP/hook-ran"
 SMUDGE_SENTINEL="$TMP/smudge-ran"
-mkdir -p "$TMP/poison-hooks" "$TMP/poison-tmpl/hooks"
-cat > "$TMP/poison-hooks/post-checkout" <<SH
+mkdir -p "$TMP/poison-hooks" "$TMP/poison-tmpl/hooks" "$R_ISO/.git/hooks"
+cat > "$TMP/poison-hooks/reference-transaction" <<SH
 #!/bin/sh
 touch "$HOOK_SENTINEL"
 SH
-cp "$TMP/poison-hooks/post-checkout" "$TMP/poison-tmpl/hooks/post-checkout"
-chmod 755 "$TMP/poison-hooks/post-checkout" "$TMP/poison-tmpl/hooks/post-checkout"
+cp "$TMP/poison-hooks/reference-transaction" "$TMP/poison-tmpl/hooks/reference-transaction"
+chmod 755 "$TMP/poison-hooks/reference-transaction" "$TMP/poison-tmpl/hooks/reference-transaction"
 cat > "$TMP/poison-global.cfg" <<EOF
 [filter "evil"]
   smudge = touch "$SMUDGE_SENTINEL" && cat
@@ -275,6 +365,8 @@ git_f "$R_BAD_COMMIT_REPO" add -A && git_f "$R_BAD_COMMIT_REPO" commit -qm "bad 
 BAD_SHA="$(git -C "$R_BAD_COMMIT_REPO" rev-parse HEAD)"
 git -C "$R_ISO" fetch -q "$R_BAD_COMMIT_REPO" "$BAD_SHA"
 git -C "$R_ISO" update-ref "refs/replace/${ISO_HEAD}" "$BAD_SHA"
+cp "$TMP/poison-hooks/reference-transaction" "$R_ISO/.git/hooks/reference-transaction"
+chmod 755 "$R_ISO/.git/hooks/reference-transaction"
 
 if (cd "$R_ISO" && \
     GIT_DIR="$R_OTHER/.git" \
@@ -351,16 +443,28 @@ check_refused_qpk_args "T10f design#3: --tag refused" --tag
 check_refused_qpk_args "T10g design#3: path arg '.' refused" .
 check_refused_qpk_args "T10h design#3: two mode flags refused" --check --apply
 check_refused_qpk_args "T10i design#3: zero mode flags refused"
+check_refused_qpk_args "T10k design#3: --all --apply refused" --all --apply
+check_refused_qpk_args "T10l design#3: --all --check refused" --all --check
 
-rc_w1=0; out_w1="$(bash "$WRAPPER" --root x 2>&1)" || rc_w1=$?
-rc_w2=0; out_w2="$(bash "$WRAPPER" 2>&1)" || rc_w2=$?
-rc_w3=0; out_w3="$(bash "$WRAPPER" --dry-run 2>&1)" || rc_w3=$?
+R_WARGS="$TMP/wrapper-deleted-args"
+make_monorepo "$R_WARGS"
+mkdir -p "$R_WARGS/scripts" "$R_WARGS/zig-out/bin"
+cp "$WRAPPER" "$R_WARGS/scripts/tag-qpk-packages.sh"
+chmod 755 "$R_WARGS/scripts/tag-qpk-packages.sh"
+cp "$QPK_BIN" "$R_WARGS/zig-out/bin/qpk"
+chmod 755 "$R_WARGS/zig-out/bin/qpk"
+rc_w1=0; out_w1="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" --root x 2>&1)" || rc_w1=$?
+rc_w2=0; out_w2="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" 2>&1)" || rc_w2=$?
+rc_w3=0; out_w3="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" --dry-run 2>&1)" || rc_w3=$?
+rc_w4=0; out_w4="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" --all --apply 2>&1)" || rc_w4=$?
 if [ "$rc_w1" -ne 0 ] && printf '%s\n' "$out_w1" | grep -Fq "usage:" \
    && [ "$rc_w2" -ne 0 ] && printf '%s\n' "$out_w2" | grep -Fq "usage:" \
-   && [ "$rc_w3" -ne 0 ] && printf '%s\n' "$out_w3" | grep -Fq "usage:"; then
-  pass "T10j design#3: wrapper refuses --root x, no argument, and --dry-run"
+   && [ "$rc_w3" -ne 0 ] && printf '%s\n' "$out_w3" | grep -Fq "usage:" \
+   && [ "$rc_w4" -ne 0 ] && printf '%s\n' "$out_w4" | grep -Fq "usage:" \
+   && assert_zero_tags "T10j wrapper deleted args" "$R_WARGS"; then
+  pass "T10j design#3: wrapper refuses --root x, no argument, --dry-run, and --all --apply with zero tags"
 else
-  fail "T10j wrapper deleted args" "rc1=$rc_w1 rc2=$rc_w2 rc3=$rc_w3 out1=$out_w1 out2=$out_w2 out3=$out_w3"
+  fail "T10j wrapper deleted args" "rc1=$rc_w1 rc2=$rc_w2 rc3=$rc_w3 rc4=$rc_w4 out1=$out_w1 out2=$out_w2 out3=$out_w3 out4=$out_w4"
 fi
 
 R_ROOTTAG="$TMP/root-tag-fail-closed"
@@ -445,15 +549,35 @@ else
   fail "T13 design#6 trailing CR repo" "out=$out_cr"
 fi
 
-rc_real=0
-out_real="$(bash "$WRAPPER" --check 2>&1)" || rc_real=$?
-if [ "$rc_real" -ne 0 ] \
-   && printf '%s\n' "$out_real" | grep -Fq "package 'quicksilver' has publish: false (not publishable)" \
-   && printf '%s\n' "$out_real" | grep -Fq "missing entry for required dependency" \
-   && printf '%s\n' "$out_real" | grep -Fq "error: packages/quickengine: qpk publish validation failed"; then
-  pass "T14 real Quicksilver repository --check skips publish:false root and refuses unlocked packages"
+R_MONO_MIX="$TMP/monorepo-root-skip-unlocked"
+make_monorepo "$R_MONO_MIX"
+cat > "$R_MONO_MIX/packages/pkg-a/quickpack.yaml" <<'YAML'
+package:
+  name: pkg-a
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  dep1:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+YAML
+git_f "$R_MONO_MIX" add -A && git_f "$R_MONO_MIX" commit -qm "unlocked pkg-a"
+mkdir -p "$R_MONO_MIX/scripts" "$R_MONO_MIX/zig-out/bin"
+cp "$WRAPPER" "$R_MONO_MIX/scripts/tag-qpk-packages.sh"
+chmod 755 "$R_MONO_MIX/scripts/tag-qpk-packages.sh"
+cp "$QPK_BIN" "$R_MONO_MIX/zig-out/bin/qpk"
+chmod 755 "$R_MONO_MIX/zig-out/bin/qpk"
+rc_mix=0
+out_mix="$(bash "$R_MONO_MIX/scripts/tag-qpk-packages.sh" --check 2>&1)" || rc_mix=$?
+if [ "$rc_mix" -ne 0 ] \
+   && printf '%s\n' "$out_mix" | grep -Fq "package 'demo-root' has publish: false (not publishable)" \
+   && printf '%s\n' "$out_mix" | grep -Fq "missing entry for required dependency 'dep1'" \
+   && printf '%s\n' "$out_mix" | grep -Fq "error: packages/pkg-a: qpk publish validation failed" \
+   && assert_zero_tags "T14 mixed monorepo --check" "$R_MONO_MIX"; then
+  pass "T14 wrapper --check skips publish:false root and refuses unlocked package with exact reason"
 else
-  fail "T14 real repo --check" "rc=$rc_real out=$out_real"
+  fail "T14 mixed monorepo --check" "rc=$rc_mix out=$out_mix"
 fi
 
 echo "tag-qpk-packages tests: ${PASS} passed, ${FAIL} failed"

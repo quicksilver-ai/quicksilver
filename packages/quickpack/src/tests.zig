@@ -2229,10 +2229,7 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### NOTICE") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### LICENSE") != null);
 
-    // Publish SemVer bump & monorepo-subdir vs repo-root tag formatting.
-    const bumped = try semver.bumpVersionAlloc(alloc, "0.2.5", .minor);
-    defer alloc.free(bumped);
-    try std.testing.expectEqualStrings("0.3.0", bumped);
+    // Publish monorepo-subdir vs repo-root tag formatting.
     const sub_tag = try semver.formatPublishTagAlloc(alloc, "quickmetal", "0.2.5", true);
     defer alloc.free(sub_tag);
     try std.testing.expectEqualStrings("quickmetal@0.2.5", sub_tag);
