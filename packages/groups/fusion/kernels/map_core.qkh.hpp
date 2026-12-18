@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Portable C++14 MapCore template for quickgroup-fusion (Metal MSL, CUDA/NVPTX, AMD HIP).
 // Strictly C++14: zero runtime branches, zero function pointers, zero-overhead empty hooks.
-#pragma once
-#include "qs_kernel.h"
+// Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
 namespace qs_cores {
 

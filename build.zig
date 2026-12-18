@@ -1115,6 +1115,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_kg_fusion_zo = b.addRunArtifact(kg_fusion_zo_exe);
+    // Never serve zero-overhead check from cache across CI env or pinned-toolchain changes.
+    run_kg_fusion_zo.has_side_effects = true;
     run_kg_fusion_zo.addArg(b.graph.zig_exe);
     run_kg_fusion_zo.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_identity_metal.metal"));

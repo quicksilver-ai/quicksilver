@@ -2,8 +2,7 @@
 // Portable C++14 smoke hooks for quickgroup-fusion (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
 // Each hook is templated on its narrowed `CtxT` so hooks never vanish when multiple graphs
 // share a translation unit, while `CheckSig` still enforces exact value types and Ctx fields.
-#pragma once
-#include "qs_kernel.h"
+// Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
 namespace qs_hooks {
 

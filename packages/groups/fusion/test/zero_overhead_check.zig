@@ -266,14 +266,16 @@ fn verifyPinnedMetalToolchain(
     }
     allocator.free(res.stderr);
 
-    // 5-field TSV: metal_bin \t metallib_bin \t admitted_ver \t full_ver \t installed_dir
+    // Exact 5-field single-line TSV: metal_bin \t metallib_bin \t admitted_ver \t full_ver \t installed_dir
     const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+    if (std.mem.indexOfAny(u8, trimmed, "\r\n") != null) return error.MalformedMetalVerifyOutput;
     var fields = std.mem.splitScalar(u8, trimmed, '\t');
     const metal_bin = fields.next() orelse return error.MalformedMetalVerifyOutput;
     _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
     _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
     _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
     _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    if (fields.next() != null) return error.MalformedMetalVerifyOutput;
     if (metal_bin.len == 0) return error.MalformedMetalVerifyOutput;
     return .{ .ok = try allocator.dupe(u8, metal_bin) };
 }

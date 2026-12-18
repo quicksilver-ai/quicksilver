@@ -19,320 +19,193 @@ comptime {
     if (@sizeOf(SmokeParams) != 16) @compileError("SmokeParams ABI size mismatch");
 }
 
-pub const NamedInclude = struct {
-    path: []const u8,
+pub const PortableUnit = struct {
+    name: []const u8,
     source: []const u8,
 };
 
 pub const AssembleError = error{
     OutOfMemory,
-    UnresolvedInclude,
-    DuplicateInclude,
-    IncludeCycle,
-    IncludeDepthExceeded,
-    ConditionalLocalInclude,
+    EmptyUnitName,
+    InvalidUnitName,
+    DuplicateUnitName,
+    MissingTrailingNewline,
+    TrailingBackslash,
+    ForbiddenLocalInclude,
+    ForbiddenPragmaOnce,
 };
 
-const MAX_INCLUDE_DEPTH: usize = 8;
-
-fn lookupInclude(path: []const u8, header_src: []const u8, includes: []const NamedInclude) ?NamedInclude {
-    if (std.mem.eql(u8, path, "qs_kernel.h")) return .{ .path = "qs_kernel.h", .source = header_src };
-    for (includes) |inc| {
-        if (std.mem.eql(u8, inc.path, path)) return inc;
-    }
-    return null;
-}
-
-/// Parse a local quoted preprocessor include (`#include "path"`, allowing optional spaces/tabs
-/// after `#` and after `include`). Returns `null` for non-include lines and `<...>` system includes,
-/// or `AssembleError.UnresolvedInclude` for a malformed quoted include without a closing `"`.
-fn parseQuotedInclude(trimmed: []const u8) AssembleError!?[]const u8 {
-    if (trimmed.len == 0 or trimmed[0] != '#') return null;
-    const after_hash = std.mem.trimStart(u8, trimmed[1..], " \t");
-    if (!std.mem.startsWith(u8, after_hash, "include")) return null;
-    const after_kw = after_hash["include".len..];
-    if (after_kw.len == 0 or (after_kw[0] != ' ' and after_kw[0] != '\t' and after_kw[0] != '"')) return null;
-    const after_ws = std.mem.trimStart(u8, after_kw, " \t");
-    if (after_ws.len == 0 or after_ws[0] != '"') return null;
-    const rest = after_ws[1..];
-    const end_quote = std.mem.indexOfScalar(u8, rest, '"') orelse return AssembleError.UnresolvedInclude;
-    const inc_path = rest[0..end_quote];
-    if (inc_path.len == 0) return AssembleError.UnresolvedInclude;
-    return inc_path;
-}
-
-fn containsStr(list: []const []const u8, target: []const u8) bool {
-    for (list) |item| {
-        if (std.mem.eql(u8, item, target)) return true;
-    }
-    return false;
-}
-
-fn parseDirectiveKeyword(trimmed: []const u8) ?[]const u8 {
-    if (trimmed.len == 0 or trimmed[0] != '#') return null;
-    const after_hash = std.mem.trimStart(u8, trimmed[1..], " \t");
-    var end: usize = 0;
-    while (end < after_hash.len and ((after_hash[end] >= 'a' and after_hash[end] <= 'z') or
-        (after_hash[end] >= 'A' and after_hash[end] <= 'Z') or after_hash[end] == '_')) : (end += 1)
-    {}
-    if (end == 0) return null;
-    return after_hash[0..end];
-}
-
-/// Strip block comments (`/* ... */`) and line comments (`// ...`) from a single source line
-/// while updating `in_block_comment` across lines, returning whether any non-comment code
-/// precedes a preprocessor `#` on this line and the stripped code slice for directive checks.
-fn scanLineForDirective(line: []const u8, in_block_comment: *bool, scratch: []u8) []const u8 {
-    var out_len: usize = 0;
-    var i: usize = 0;
-    var in_str = false;
-    while (i < line.len) {
-        if (in_block_comment.*) {
-            if (i + 1 < line.len and line[i] == '*' and line[i + 1] == '/') {
-                in_block_comment.* = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if (in_str) {
-            if (out_len < scratch.len) {
-                scratch[out_len] = line[i];
-                out_len += 1;
-            }
-            if (line[i] == '\\' and i + 1 < line.len) {
-                i += 1;
-                if (out_len < scratch.len) {
-                    scratch[out_len] = line[i];
-                    out_len += 1;
-                }
-            } else if (line[i] == '"') {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if (i + 1 < line.len and line[i] == '/' and line[i + 1] == '/') {
-            break;
-        }
-        if (i + 1 < line.len and line[i] == '/' and line[i + 1] == '*') {
-            in_block_comment.* = true;
-            i += 2;
-            continue;
-        }
-        if (line[i] == '"') in_str = true;
-        if (out_len < scratch.len) {
-            scratch[out_len] = line[i];
-            out_len += 1;
-        }
-        i += 1;
-    }
-    return std.mem.trim(u8, scratch[0..out_len], " \t");
-}
-
-fn expandIncludesRecursive(
+/// Concatenate pre-ordered portable C++14/Metal source units into a single self-contained
+/// translation unit (no include flattener, no C preprocessor lexing).
+/// Refuses empty/duplicate/malformed unit names, units without a trailing `\n` or ending in a
+/// line-continuation `\`, and any raw occurrence of `#include "` or `#pragma once`.
+pub fn assemblePortableUnits(
     allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    active: *std.ArrayList([]const u8),
-    done: *std.ArrayList([]const u8),
-    header_src: []const u8,
-    includes: []const NamedInclude,
-    src: []const u8,
-    depth: usize,
-) AssembleError!void {
-    if (depth >= MAX_INCLUDE_DEPTH) return AssembleError.IncludeDepthExceeded;
-
-    var lines = std.mem.splitScalar(u8, src, '\n');
-    var first = true;
-    var in_block_comment = false;
-    var cond_depth: usize = 0;
-    var dir_buf: [512]u8 = undefined;
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        const code_trimmed = scanLineForDirective(line, &in_block_comment, &dir_buf);
-
-        if (parseDirectiveKeyword(code_trimmed)) |kw| {
-            if (std.mem.eql(u8, kw, "if") or std.mem.eql(u8, kw, "ifdef") or std.mem.eql(u8, kw, "ifndef")) {
-                cond_depth += 1;
-            } else if (std.mem.eql(u8, kw, "endif")) {
-                if (cond_depth > 0) cond_depth -= 1;
-            }
-        }
-
-        if (try parseQuotedInclude(code_trimmed)) |inc_path| {
-            if (cond_depth > 0) return AssembleError.ConditionalLocalInclude;
-            if (containsStr(active.items, inc_path)) return AssembleError.IncludeCycle;
-            if (!containsStr(done.items, inc_path)) {
-                const inc = lookupInclude(inc_path, header_src, includes) orelse
-                    return AssembleError.UnresolvedInclude;
-                try active.append(allocator, inc.path);
-                defer _ = active.pop();
-                if (!first) try out.append(allocator, '\n');
-                first = false;
-                try expandIncludesRecursive(allocator, out, active, done, header_src, includes, inc.source, depth + 1);
-                try done.append(allocator, inc.path);
-            }
-            continue;
-        }
-        // Strip `#pragma once` when flattening into a single translation unit.
-        if (std.mem.eql(u8, code_trimmed, "#pragma once")) continue;
-        if (!first) try out.append(allocator, '\n');
-        first = false;
-        try out.appendSlice(allocator, line);
-    }
-}
-
-/// Inline `qs_kernel.h` and all named local `"..."` includes into a single self-contained
-/// portable Metal MSL source (single include-resolution owner for both `quickgroup-common`
-/// and `quickgroup-fusion`). Fails closed on unresolved, duplicate, cyclic, conditional
-/// (`#if`-guarded), or overly deep local includes, and ignores commented-out includes.
-pub fn assemblePortableMslWithIncludes(
-    allocator: std.mem.Allocator,
-    header_src: []const u8,
-    includes: []const NamedInclude,
-    kernel_src: []const u8,
+    units: []const PortableUnit,
 ) AssembleError![]u8 {
-    for (includes, 0..) |inc, i| {
-        if (std.mem.eql(u8, inc.path, "qs_kernel.h")) return AssembleError.DuplicateInclude;
-        for (includes[0..i]) |prev| {
-            if (std.mem.eql(u8, prev.path, inc.path)) return AssembleError.DuplicateInclude;
+    for (units, 0..) |unit, i| {
+        if (unit.name.len == 0) return AssembleError.EmptyUnitName;
+        for (unit.name) |ch| {
+            if (ch == '\\' or ch == '"' or ch == '\n' or ch == '\r') {
+                return AssembleError.InvalidUnitName;
+            }
+        }
+        for (units[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.name, unit.name)) return AssembleError.DuplicateUnitName;
+        }
+        if (unit.source.len == 0 or unit.source[unit.source.len - 1] != '\n') {
+            return AssembleError.MissingTrailingNewline;
+        }
+        const line_end = if (unit.source.len >= 2 and unit.source[unit.source.len - 2] == '\r')
+            unit.source.len - 2
+        else
+            unit.source.len - 1;
+        if (line_end > 0 and unit.source[line_end - 1] == '\\') {
+            return AssembleError.TrailingBackslash;
+        }
+        if (std.mem.indexOf(u8, unit.source, "#include \"") != null) {
+            return AssembleError.ForbiddenLocalInclude;
+        }
+        if (std.mem.indexOf(u8, unit.source, "#pragma once") != null) {
+            return AssembleError.ForbiddenPragmaOnce;
         }
     }
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    var active: std.ArrayList([]const u8) = .empty;
-    defer active.deinit(allocator);
-    var done: std.ArrayList([]const u8) = .empty;
-    defer done.deinit(allocator);
-
-    try expandIncludesRecursive(allocator, &out, &active, &done, header_src, includes, kernel_src, 0);
+    for (units) |unit| {
+        try out.appendSlice(allocator, "#line 1 \"");
+        try out.appendSlice(allocator, unit.name);
+        try out.appendSlice(allocator, "\"\n");
+        try out.appendSlice(allocator, unit.source);
+    }
     return out.toOwnedSlice(allocator);
 }
 
 /// Inline `qs_kernel.h` into a portable `.qk.hpp` source for Metal runtime compilation
-/// (`PipelineCache.getOrCompileBundle`) with zero AST translator, delegating to the single
-/// `assemblePortableMslWithIncludes` expander. Prepends `header_src` when `kernel_src` does
-/// not contain an explicit top-level `#include "qs_kernel.h"`.
+/// (`MTLDevice.newLibraryWithSource:`) with zero AST translator.
 pub fn assemblePortableMsl(
     allocator: std.mem.Allocator,
     header_src: []const u8,
     kernel_src: []const u8,
-) AssembleError![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var active: std.ArrayList([]const u8) = .empty;
-    defer active.deinit(allocator);
-    var done: std.ArrayList([]const u8) = .empty;
-    defer done.deinit(allocator);
-
-    try expandIncludesRecursive(allocator, &out, &active, &done, header_src, &.{}, kernel_src, 0);
-    if (!containsStr(done.items, "qs_kernel.h")) {
-        const body = try out.toOwnedSlice(allocator);
-        defer allocator.free(body);
-        return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ header_src, body });
+) error{OutOfMemory}![]u8 {
+    const marker = "#include \"qs_kernel.h\"";
+    if (std.mem.indexOf(u8, kernel_src, marker)) |idx| {
+        return std.fmt.allocPrint(allocator, "{s}{s}\n{s}", .{
+            kernel_src[0..idx],
+            header_src,
+            kernel_src[idx + marker.len ..],
+        });
     }
-    return out.toOwnedSlice(allocator);
+    return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ header_src, kernel_src });
 }
 
-pub fn assembleSmokeMsl(allocator: std.mem.Allocator) AssembleError![]u8 {
+pub fn assembleSmokeMsl(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
     return assemblePortableMsl(allocator, QS_KERNEL_HEADER, QS_SMOKE_KERNEL_SRC);
 }
 
-test "quickgroup-common: assemblePortableMslWithIncludes flattens, deduplicates, and fails closed" {
-    const hdr = "// QS_HDR\n";
-    const inc_a = "#pragma once\n#  include   \"qs_kernel.h\"\nstruct A {};\n";
-    const inc_b = "#pragma once\n#include \"a.hpp\"\nstruct B { A a; };\n";
-    const kern = "#include \"qs_kernel.h\"\n#include \"a.hpp\"\n#include \"b.hpp\"\nB make_b() { return {}; }\n";
+test "quickgroup-common: assemblePortableUnits concatenates with #line and fails closed" {
+    const unit_a = "#if defined(__METAL_VERSION__)\n#include <metal_stdlib>\n#endif\nstruct A {};\n";
+    const unit_b = "struct B { A a; };\n";
+    const joined = try assemblePortableUnits(std.testing.allocator, &.{
+        .{ .name = "qs_kernel.h", .source = QS_KERNEL_HEADER },
+        .{ .name = "a.qkh.hpp", .source = unit_a },
+        .{ .name = "b.qkh.hpp", .source = unit_b },
+    });
+    defer std.testing.allocator.free(joined);
 
-    const flat = try assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{
-        .{ .path = "a.hpp", .source = inc_a },
-        .{ .path = "b.hpp", .source = inc_b },
-    }, kern);
-    defer std.testing.allocator.free(flat);
+    try std.testing.expect(std.mem.startsWith(u8, joined, "#line 1 \"qs_kernel.h\"\n"));
+    try std.testing.expect(std.mem.indexOf(u8, joined, "#line 1 \"a.qkh.hpp\"\n" ++ unit_a) != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "#line 1 \"b.qkh.hpp\"\n" ++ unit_b) != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "#include <metal_stdlib>") != null);
 
-    try std.testing.expect(std.mem.indexOf(u8, flat, "#include \"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, flat, "#pragma once") == null);
-    try std.testing.expect(std.mem.indexOf(u8, flat, "struct A {};") != null);
-    try std.testing.expect(std.mem.indexOf(u8, flat, "struct B { A a; };") != null);
-    // Include-once deduplication: `struct A {};` appears exactly once.
-    const first_a = std.mem.indexOf(u8, flat, "struct A {};").?;
-    try std.testing.expect(std.mem.indexOf(u8, flat[first_a + 1 ..], "struct A {};") == null);
-
-    // Fail closed on unresolved quoted include (and malformed unclosed quote).
+    // Empty, duplicate, and malformed unit names fail closed.
     try std.testing.expectError(
-        AssembleError.UnresolvedInclude,
-        assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{}, "#include \"missing_header.hpp\"\n"),
+        AssembleError.EmptyUnitName,
+        assemblePortableUnits(std.testing.allocator, &.{.{ .name = "", .source = "int x;\n" }}),
     );
     try std.testing.expectError(
-        AssembleError.UnresolvedInclude,
-        assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{}, "#include \"unclosed.hpp\n"),
+        AssembleError.DuplicateUnitName,
+        assemblePortableUnits(std.testing.allocator, &.{
+            .{ .name = "dup.hpp", .source = "int a;\n" },
+            .{ .name = "dup.hpp", .source = "int b;\n" },
+        }),
     );
+    for ([_][]const u8{ "a\\b.hpp", "a\"b.hpp", "a\nb.hpp", "a\rb.hpp" }) |bad_name| {
+        try std.testing.expectError(
+            AssembleError.InvalidUnitName,
+            assemblePortableUnits(std.testing.allocator, &.{.{ .name = bad_name, .source = "int x;\n" }}),
+        );
+    }
 
-    // Fail closed on duplicate include path or overriding qs_kernel.h.
+    // Missing trailing newline and trailing line-continuation backslash fail closed.
     try std.testing.expectError(
-        AssembleError.DuplicateInclude,
-        assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{
-            .{ .path = "a.hpp", .source = "" },
-            .{ .path = "a.hpp", .source = "" },
-        }, kern),
+        AssembleError.MissingTrailingNewline,
+        assemblePortableUnits(std.testing.allocator, &.{.{ .name = "empty.hpp", .source = "" }}),
     );
     try std.testing.expectError(
-        AssembleError.DuplicateInclude,
-        assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{
-            .{ .path = "qs_kernel.h", .source = "" },
-        }, kern),
+        AssembleError.MissingTrailingNewline,
+        assemblePortableUnits(std.testing.allocator, &.{.{ .name = "nonl.hpp", .source = "int x;" }}),
     );
-
-    // Fail closed on cyclic include (a -> b -> a).
     try std.testing.expectError(
-        AssembleError.IncludeCycle,
-        assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{
-            .{ .path = "c1.hpp", .source = "#include \"c2.hpp\"\n" },
-            .{ .path = "c2.hpp", .source = "#include \"c1.hpp\"\n" },
-        }, "#include \"c1.hpp\"\n"),
+        AssembleError.TrailingBackslash,
+        assemblePortableUnits(std.testing.allocator, &.{.{ .name = "bs_lf.hpp", .source = "#define X 1 \\\n" }}),
     );
-
-    // Fail closed on include nesting depth >= MAX_INCLUDE_DEPTH.
     try std.testing.expectError(
-        AssembleError.IncludeDepthExceeded,
-        assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{
-            .{ .path = "d1.hpp", .source = "#include \"d2.hpp\"\n" },
-            .{ .path = "d2.hpp", .source = "#include \"d3.hpp\"\n" },
-            .{ .path = "d3.hpp", .source = "#include \"d4.hpp\"\n" },
-            .{ .path = "d4.hpp", .source = "#include \"d5.hpp\"\n" },
-            .{ .path = "d5.hpp", .source = "#include \"d6.hpp\"\n" },
-            .{ .path = "d6.hpp", .source = "#include \"d7.hpp\"\n" },
-            .{ .path = "d7.hpp", .source = "#include \"d8.hpp\"\n" },
-            .{ .path = "d8.hpp", .source = "int leaf;\n" },
-        }, "#include \"d1.hpp\"\n"),
+        AssembleError.TrailingBackslash,
+        assemblePortableUnits(std.testing.allocator, &.{.{ .name = "bs_crlf.hpp", .source = "#define X 1 \\\r\n" }}),
     );
 
-    // Commented-out #include inside `/* ... */` or `//` is NOT expanded and must not suppress
-    // the later real `#include "a.hpp"`.
-    const commented = try assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{
-        .{ .path = "a.hpp", .source = "struct RealA {};\n" },
-    }, "/*\n#include \"a.hpp\"\n*/\n// #include \"a.hpp\"\n#include \"a.hpp\"\n");
-    defer std.testing.allocator.free(commented);
-    try std.testing.expect(std.mem.indexOf(u8, commented, "struct RealA {};") != null);
-
-    // Fail closed on local `#include "..."` inside `#if`/`#ifdef`/`#ifndef` (while system
-    // `#include <...>` inside `#if` stays untouched).
+    // Raw-byte `#include "` refusal covers all former flattener bypass shapes (F1-F4):
+    // F1a raw string, F1b backslash-continued string, F2 char-literal quote + block comment,
+    // F3 same-line after code/directive, F4 >512-byte padded line.
     try std.testing.expectError(
-        AssembleError.ConditionalLocalInclude,
-        assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{
-            .{ .path = "a.hpp", .source = "struct A {};\n" },
-        }, "#if 0\n#include \"a.hpp\"\n#endif\n#include \"a.hpp\"\n"),
+        AssembleError.ForbiddenLocalInclude,
+        assemblePortableUnits(std.testing.allocator, &.{.{
+            .name = "f1_raw.hpp",
+            .source = "const char* s = R\"(\n#include \"a.hpp\"\n)\";\n",
+        }}),
     );
-    const sys_inc = try assemblePortableMslWithIncludes(std.testing.allocator, hdr, &.{}, "#if defined(__METAL_VERSION__)\n#include <metal_stdlib>\n#endif\n");
-    defer std.testing.allocator.free(sys_inc);
-    try std.testing.expect(std.mem.indexOf(u8, sys_inc, "#include <metal_stdlib>") != null);
+    try std.testing.expectError(
+        AssembleError.ForbiddenLocalInclude,
+        assemblePortableUnits(std.testing.allocator, &.{.{
+            .name = "f1_cont.hpp",
+            .source = "const char* s = \"hello \\\n#include \\\"a.hpp\\\"\\n\";\n#include \"a.hpp\"\n",
+        }}),
+    );
+    try std.testing.expectError(
+        AssembleError.ForbiddenLocalInclude,
+        assemblePortableUnits(std.testing.allocator, &.{.{
+            .name = "f2_char.hpp",
+            .source = "const char q = '\"'; /*\n#include \"a.hpp\"\n*/\n",
+        }}),
+    );
+    try std.testing.expectError(
+        AssembleError.ForbiddenLocalInclude,
+        assemblePortableUnits(std.testing.allocator, &.{.{
+            .name = "f3_sameline.hpp",
+            .source = "#if 1\n#endif #include \"a.hpp\"\n",
+        }}),
+    );
+    var f4_buf: [620]u8 = @splat(' ');
+    const f4_tail = "#include \"a.hpp\"\n";
+    @memcpy(f4_buf[600 .. 600 + f4_tail.len], f4_tail);
+    try std.testing.expectError(
+        AssembleError.ForbiddenLocalInclude,
+        assemblePortableUnits(std.testing.allocator, &.{.{
+            .name = "f4_long.hpp",
+            .source = f4_buf[0 .. 600 + f4_tail.len],
+        }}),
+    );
 
-    // assemblePortableMsl prepends header_src when `#include "qs_kernel.h"` is absent.
-    const prepended = try assemblePortableMsl(std.testing.allocator, "// PREPENDED_HDR", "void k() {}\n");
-    defer std.testing.allocator.free(prepended);
-    try std.testing.expect(std.mem.startsWith(u8, prepended, "// PREPENDED_HDR\nvoid k() {}"));
+    // `#pragma once` fails closed anywhere in a unit.
+    try std.testing.expectError(
+        AssembleError.ForbiddenPragmaOnce,
+        assemblePortableUnits(std.testing.allocator, &.{.{
+            .name = "pragma.hpp",
+            .source = "#pragma once\nstruct P {};\n",
+        }}),
+    );
 }
 
 test "quickgroup-common: assemblePortableMsl and AOT sm_86 PTX emission" {

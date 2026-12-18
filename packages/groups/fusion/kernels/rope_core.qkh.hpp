@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Portable C++14 RopeCore template for quickgroup-fusion (Metal MSL, CUDA/NVPTX, AMD HIP).
 // Exercises the optional `.epilogue` slot (including `.epilogue = null` empty-slot zero-overhead proof).
-#pragma once
-#include "qs_kernel.h"
+// Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
 namespace qs_cores {
 

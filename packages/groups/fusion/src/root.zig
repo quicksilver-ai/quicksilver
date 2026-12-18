@@ -1055,3 +1055,38 @@ test "fusion: single-owner op_contract.OperandRole identity and exhaustive buffe
         .ok => return error.ExpectedBufferWoDTypeMismatchRefusal,
     }
 }
+
+test "fusion: emitRootHeaderBody, collectUniqueHeaders, and emitDeviceKernelBody are unit-ready" {
+    const root = graphs.graph_smoke_map_scaled.single;
+    const abi = comptime params.deriveRootAbiLayout(root, .metal);
+
+    const abi_body = try codegen.emitRootHeaderBody(std.testing.allocator, root, abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(abi_body);
+    try std.testing.expect(abi_body.len > 0 and abi_body[abi_body.len - 1] == '\n');
+    try std.testing.expect(std.mem.indexOf(u8, abi_body, "#include \"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, abi_body, "#pragma once") == null);
+
+    const headers = try codegen.collectUniqueHeaders(std.testing.allocator, root);
+    defer std.testing.allocator.free(headers);
+    try std.testing.expectEqual(@as(usize, 2), headers.len);
+    try std.testing.expectEqualStrings("fusion/map_core.qkh.hpp", headers[0]);
+    try std.testing.expectEqualStrings("fusion/smoke_bf16_hooks.qkh.hpp", headers[1]);
+
+    const dev_body = try codegen.emitDeviceKernelBody(std.testing.allocator, root, abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(dev_body);
+    try std.testing.expect(dev_body.len > 0 and dev_body[dev_body.len - 1] == '\n');
+    try std.testing.expect(std.mem.indexOf(u8, dev_body, "#include \"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dev_body, "#pragma once") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dev_body, "QS_KERNEL qs_fus__smoke_map_scaled(") != null);
+
+    var big_abi = abi;
+    big_abi.params_size = contract.MAX_INLINE_BYTES + 1;
+    try std.testing.expectError(
+        error.ParamsExceedMaxInlineBytes,
+        codegen.emitRootHeaderBody(std.testing.allocator, root, big_abi, .fast_lossless, .metal),
+    );
+    try std.testing.expectError(
+        error.ParamsExceedMaxInlineBytes,
+        codegen.emitDeviceKernelBody(std.testing.allocator, root, big_abi, .fast_lossless, .metal),
+    );
+}

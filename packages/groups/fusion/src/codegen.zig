@@ -16,10 +16,12 @@
 //!    - `QS_ARGS__<id>__<backend>` binding macro using `qs_kernel.h` macros directly.
 //!    - Under `#ifdef QS_HOST_ABI_CHECK`: `CheckSig`, `VerifyHooks<>`, and `verify_row_abi`
 //!      (no function pointers on device/Metal).
-//! 2. Portable device kernel translation unit (`emitDeviceKernel`, `<id>_<backend>.qk.hpp`):
-//!    - Includes `qs_kernel.h`, the generated ABI header, and every unique core/hook `.qkh.hpp`.
+//! 2. Portable device kernel body (`emitDeviceKernelBody`) + ordered header collector (`collectUniqueHeaders`):
+//!    - Collects every unique core/hook `.qkh.hpp` path visited by `tree.walk`.
 //!    - Emits `QS_KERNEL qs_fus__<id>(QS_ARGS__<id>__<backend> QS_METAL_ATTRS)` dispatching into
 //!      `::qs_cores::<CoreSym>::template run<Binding>(bindings, qs__params QS_METAL_PASS_ATTRS)`.
+//!    - `qs-fusion-gen --device-msl` concatenates `qs_kernel.h`, `emitRootHeaderBody`, the unique
+//!      `.qkh.hpp` units, and `emitDeviceKernelBody` via `quickgroup_common.assemblePortableUnits`.
 
 const std = @import("std");
 const c = @import("contract.zig");
@@ -525,12 +527,11 @@ const EvalSlotVisitor = struct {
     }
 };
 
-const HeaderIncludeVisitor = struct {
-    w: *std.Io.Writer,
+const HeaderCollectVisitor = struct {
     seen: [64][]const u8,
     seen_count: usize,
 
-    fn emitUnique(self: *HeaderIncludeVisitor, hdr: []const u8) anyerror!void {
+    fn addUnique(self: *HeaderCollectVisitor, hdr: []const u8) anyerror!void {
         if (hdr.len == 0) return;
         for (self.seen[0..self.seen_count]) |prev| {
             if (std.mem.eql(u8, prev, hdr)) return;
@@ -538,35 +539,39 @@ const HeaderIncludeVisitor = struct {
         if (self.seen_count >= self.seen.len) return error.TooManyIncludes;
         self.seen[self.seen_count] = hdr;
         self.seen_count += 1;
-        try self.w.print("#include \"{s}\"\n", .{hdr});
     }
 
-    pub fn onRoot(self: *HeaderIncludeVisitor, root: tree.Root) anyerror!void {
-        try self.emitUnique(root.contract().cpp_header);
+    pub fn onRoot(self: *HeaderCollectVisitor, root: tree.Root) anyerror!void {
+        try self.addUnique(root.contract().cpp_header);
     }
 
-    pub fn onOverflow(_: *HeaderIncludeVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) anyerror!void {
+    pub fn onOverflow(_: *HeaderCollectVisitor, _: []const u8, _: c.SlotKind, _: *const tree.KernelNode) anyerror!void {
         return error.TreeDepthExceeded;
     }
 
-    pub fn onNodeInOrder(self: *HeaderIncludeVisitor, info: tree.WalkNodeInfo) anyerror!void {
-        try self.emitUnique(info.node.contract.cpp_header);
+    pub fn onNodeInOrder(self: *HeaderCollectVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        try self.addUnique(info.node.contract.cpp_header);
     }
 };
 
-/// Emit the complete dual-mode C++14 generated header (host ABI check + portable device)
-/// for a validated `(Root, BackendKind)` pair.
-pub fn emitRootHeader(
-    allocator: std.mem.Allocator,
+/// Collect unique non-empty core/hook `.qkh.hpp` paths in `tree.walk` order for unit assembly.
+pub fn collectUniqueHeaders(allocator: std.mem.Allocator, root: tree.Root) ![][]const u8 {
+    var v: HeaderCollectVisitor = .{
+        .seen = undefined,
+        .seen_count = 0,
+    };
+    try tree.walk(root, &v);
+    return allocator.dupe([]const u8, v.seen[0..v.seen_count]);
+}
+
+fn writeRootHeader(
+    w: *std.Io.Writer,
     root: tree.Root,
     abi: params.RootAbiLayout,
     order: c.MathOrder,
     backend: c.BackendKind,
-) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-
+    with_host_prelude: bool,
+) !void {
     try params.checkParamsInlineBytes(abi.params_size);
 
     const rid = root.id();
@@ -578,8 +583,12 @@ pub fn emitRootHeader(
         be_name,
     });
     try w.print("// MathOrder selector: .{s} (no precision or bit-exact claim).\n", .{@tagName(order)});
-    try w.writeAll("#pragma once\n");
-    try w.writeAll("#include \"qs_kernel.h\"\n\n");
+    if (with_host_prelude) {
+        try w.writeAll("#pragma once\n");
+        try w.writeAll("#include \"qs_kernel.h\"\n\n");
+    } else {
+        try w.writeByte('\n');
+    }
 
     // Forward-declare compute hook structs and guarded narrowed Ctx structs via tree.walk.
     var fwd_v: ForwardDeclVisitor = .{ .w = w };
@@ -732,20 +741,47 @@ pub fn emitRootHeader(
     try w.writeAll("    (void)qs__params;\n}\n");
     try w.print("}} // namespace qs_gen__{s}__{s}\n", .{ rid, be_name });
     try w.writeAll("#endif // QS_HOST_ABI_CHECK\n");
-
-    return aw.toOwnedSlice();
 }
 
-/// Emit a portable C++14 device kernel translation unit (`<id>_<backend>.qk.hpp`) that
-/// includes `qs_kernel.h`, the generated dual-mode ABI header, and every unique core/hook
-/// header visited by `tree.walk`, and defines `QS_KERNEL qs_fus__<id>`.
-pub fn emitDeviceKernel(
+/// Emit the standalone host-includable C++14 generated ABI header (`#pragma once` +
+/// `#include "qs_kernel.h"` + body) for a validated `(Root, BackendKind)` pair.
+pub fn emitRootHeader(
     allocator: std.mem.Allocator,
     root: tree.Root,
     abi: params.RootAbiLayout,
     order: c.MathOrder,
     backend: c.BackendKind,
-    abi_header_name: []const u8,
+) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    try writeRootHeader(&aw.writer, root, abi, order, backend, true);
+    return aw.toOwnedSlice();
+}
+
+/// Emit the body-only dual-mode C++14 ABI unit (zero `#pragma once`, zero `#include "qs_kernel.h"`,
+/// trailing `\n`) for concatenation via `quickgroup_common.assemblePortableUnits`.
+pub fn emitRootHeaderBody(
+    allocator: std.mem.Allocator,
+    root: tree.Root,
+    abi: params.RootAbiLayout,
+    order: c.MathOrder,
+    backend: c.BackendKind,
+) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    try writeRootHeader(&aw.writer, root, abi, order, backend, false);
+    return aw.toOwnedSlice();
+}
+
+/// Emit the body-only portable C++14 device kernel entrypoint (`QS_KERNEL qs_fus__<id>`,
+/// zero `#include` directives, trailing `\n`) for concatenation after `qs_kernel.h`,
+/// `emitRootHeaderBody`, and the unique `.qkh.hpp` units from `collectUniqueHeaders`.
+pub fn emitDeviceKernelBody(
+    allocator: std.mem.Allocator,
+    root: tree.Root,
+    abi: params.RootAbiLayout,
+    order: c.MathOrder,
+    backend: c.BackendKind,
 ) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
@@ -758,21 +794,11 @@ pub fn emitDeviceKernel(
     const core_sym = root.contract().cpp_symbol;
 
     try w.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
-    try w.print("// AUTO-GENERATED portable device kernel for `{s}` (backend={s}, order=.{s}).\n", .{
+    try w.print("// AUTO-GENERATED portable device kernel for `{s}` (backend={s}, order=.{s}).\n\n", .{
         rid,
         be_name,
         @tagName(order),
     });
-    try w.writeAll("#include \"qs_kernel.h\"\n");
-    try w.print("#include \"{s}\"\n", .{abi_header_name});
-
-    var inc_v: HeaderIncludeVisitor = .{
-        .w = w,
-        .seen = undefined,
-        .seen_count = 0,
-    };
-    try tree.walk(root, &inc_v);
-    try w.writeByte('\n');
 
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    QS_METAL_ATTRS\n) {{\n", .{
         rid,
