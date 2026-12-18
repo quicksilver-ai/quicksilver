@@ -5,9 +5,9 @@
 //! `qs-run.sh "$PWD" zig build qwen4-fus-parity`.
 //! Verifies:
 //!   1. Automated SHA-256 provenance of all 29 copied reference blobs against `reference/PROVENANCE.tsv`.
-//!   2. All 21 non-`.mlx` class-A rows bit-for-bit on Metal GPU through Quicksilver's `PipelineCache` + `Encoder`.
-//!   3. All 5 `.mlx`-order rows (`DRF-01`, `DRF-02`, `DRF-10`, `DRF-11`, `MTP-01`) plus `MOE-02/gemv`
-//!      gated on `#525`'s independent stock MLX wheel oracle.
+//!   2. All 21 non-`.mlx` class-A rows bit-for-bit on Metal GPU through Quicksilver's `PipelineCache` + `Encoder`
+//!      (the 5 `.mlx`-order rows + `MOE-02/gemv` remain listed in `ALL_CLASS_A_IDS` / `QWEN4_FUS_MISSING`
+//!      until `#525`'s stock MLX wheel oracle is wired).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -126,28 +126,4 @@ test "qwen4_fus: QS-01 qsExtLlmFused" {
 
 test "qwen4_fus: QS-02 qsBridgeOps" {
     try R.runQs02(std.testing.allocator);
-}
-
-test "qwen4_fus: MOE-02/gemv routerGemv (mlx_matmul)" {
-    try R.runMlxOracleRow("MOE-02/gemv");
-}
-
-test "qwen4_fus: DRF-01 dflash2Q4Projections" {
-    try R.runMlxOracleRow("DRF-01");
-}
-
-test "qwen4_fus: DRF-02 dflash2Bf16SmallLinears" {
-    try R.runMlxOracleRow("DRF-02");
-}
-
-test "qwen4_fus: DRF-10 drafterRmsNorms" {
-    try R.runMlxOracleRow("DRF-10");
-}
-
-test "qwen4_fus: DRF-11 embeddingTake" {
-    try R.runMlxOracleRow("DRF-11");
-}
-
-test "qwen4_fus: MTP-01 mtpHeadLayer" {
-    try R.runMlxOracleRow("MTP-01");
 }

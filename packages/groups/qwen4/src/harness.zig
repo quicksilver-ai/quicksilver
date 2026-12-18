@@ -11,9 +11,15 @@
 //!   - `ParityRunner` (correctness-only runner used by `qwen4-fus-parity`, zero timing imports).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const build_opts = @import("qwen4_build_opts");
 pub const expected_keys = @import("expected_keys.zig");
+
+/// Per-GPU-family control-fidelity golden table (224 keys per verified family).
+/// Any update to `reference/CTRL_FIDELITY.tsv` requires a fresh `#16` bespoke receipt proving
+/// the updated control wrappers match upstream bespoke kernels on identical inputs.
+pub const CTRL_FIDELITY_TSV = @embedFile("../reference/CTRL_FIDELITY.tsv");
 
 pub const PIN_PLUGINS = "14cc232bc1b02387c3b3c9760f0a538486e45145";
 pub const PIN_TURBONAX = "9392872688c4f6f79f021165c8f8227e6983b8bc";
@@ -27,14 +33,31 @@ pub const ALL_CLASS_A_IDS = [_][]const u8{
     "SMP-07", "MTP-01", "KIT-02", "QS-01",  "QS-02",
 };
 
-// ── Process-wide 26-ID coverage ledger ───────────────────────────────────────
+// ── Process-wide 26-ID coverage ledger (diagnostic summary only) ─────────────
 
-var ran_mask: u32 = 0;
+pub const RanIdTracker = struct {
+    mask: u32 = 0,
+
+    pub fn record(self: *RanIdTracker, id: []const u8) !void {
+        for (ALL_CLASS_A_IDS, 0..) |known, i| {
+            if (std.mem.eql(u8, known, id)) {
+                const bit = @as(u32, 1) << @intCast(i);
+                if ((self.mask & bit) != 0) return error.DuplicateRowId;
+                self.mask |= bit;
+                return;
+            }
+        }
+        return error.UnknownRowId;
+    }
+};
+
+var global_ran_ids: RanIdTracker = .{};
 var ran_atexit_installed: bool = false;
 var pins_printed: bool = false;
 extern "c" fn atexit(f: *const fn () callconv(.c) void) c_int;
 
 fn printRanSummary() callconv(.c) void {
+    const ran_mask = global_ran_ids.mask;
     var count: usize = 0;
     for (0..ALL_CLASS_A_IDS.len) |i| {
         if ((ran_mask & (@as(u32, 1) << @intCast(i))) != 0) count += 1;
@@ -84,16 +107,11 @@ pub fn printPinsOnce(mode_tag: []const u8) void {
     }
 }
 
-pub fn recordRanId(id: []const u8, pairs: usize) void {
+// Private: reachable only through `endRowKeys` after per-row key-set verification succeeds.
+fn recordRanId(id: []const u8, pairs: usize) !void {
     installRanAtexit();
-    for (ALL_CLASS_A_IDS, 0..) |known, i| {
-        if (std.mem.eql(u8, known, id)) {
-            ran_mask |= (@as(u32, 1) << @intCast(i));
-            std.debug.print("QWEN4_FUS_ID {s} status=ok pairs={d}\n", .{ id, pairs });
-            return;
-        }
-    }
-    @panic("qwen4_fus: unknown class-A row id");
+    try global_ran_ids.record(id);
+    std.debug.print("QWEN4_FUS_ID {s} status=ok pairs={d}\n", .{ id, pairs });
 }
 
 // ── Process-wide PROVENANCE.tsv gate (runs once per process in beginRow) ─────
@@ -136,7 +154,7 @@ pub const RowKeyTracker = struct {
     }
 
     pub fn record(self: *RowKeyTracker, key: []const u8) !void {
-        if (self.active_row == null) return;
+        if (self.active_row == null) return error.RowNotStarted;
         if (key.len > MAX_KEY_LEN) return error.RowKeyTooLong;
         for (0..self.count) |i| {
             if (std.mem.eql(u8, self.bufs[i][0..self.lens[i]], key)) {
@@ -149,7 +167,7 @@ pub const RowKeyTracker = struct {
         self.count += 1;
     }
 
-    pub fn verifyAndFinish(self: *RowKeyTracker, id: []const u8, pairs: usize, log_errors: bool) !void {
+    pub fn verifyAndFinish(self: *RowKeyTracker, id: []const u8, log_errors: bool) !usize {
         defer self.reset();
         const active = self.active_row orelse return error.RowNotStarted;
         if (!std.mem.eql(u8, active, id)) return error.RowIdMismatch;
@@ -158,7 +176,7 @@ pub const RowKeyTracker = struct {
             slices[i] = self.bufs[i][0..self.lens[i]];
         }
         try verifyRowKeysWithLog(id, slices[0..self.count], log_errors);
-        if (pairs != self.count) return error.RowPairCountMismatch;
+        return self.count;
     }
 };
 
@@ -208,9 +226,204 @@ pub fn recordRowKey(key: []const u8) !void {
     try global_row_keys.record(key);
 }
 
-pub fn endRowKeys(id: []const u8, pairs: usize) !void {
-    try global_row_keys.verifyAndFinish(id, pairs, true);
+pub fn endRowKeys(id: []const u8) !void {
+    const verified_count = try global_row_keys.verifyAndFinish(id, true);
+    try recordRanId(id, verified_count);
 }
+
+// ── Per-GPU-family control-fidelity golden verifier (CTRL_FIDELITY.tsv) ──────
+
+pub fn formatGpuFamily(buf: []u8, device_name: []const u8, os_product_version: []const u8) []const u8 {
+    const major_end = std.mem.indexOfScalar(u8, os_product_version, '.') orelse os_product_version.len;
+    const major = if (major_end > 0) os_product_version[0..major_end] else "unknown";
+    return std.fmt.bufPrint(buf, "{s};macos={s}", .{ device_name, major }) catch device_name[0..@min(device_name.len, buf.len)];
+}
+
+fn readMacOsProductVersion(buf: []u8) []const u8 {
+    if (builtin.os.tag != .macos) return "unknown";
+    var len: usize = buf.len;
+    const rc = std.c.sysctlbyname("kern.osproductversion", buf.ptr, &len, null, 0);
+    if (rc != 0 or len == 0) return "unknown";
+    return std.mem.sliceTo(buf[0..len], 0);
+}
+
+var host_family_buf: [192]u8 = undefined;
+var host_family_len: usize = 0;
+var host_family_ready: bool = false;
+
+fn detectHostGpuFamilyOnce() ![]const u8 {
+    if (!host_family_ready) {
+        var dev = try qs.Device.initDefault();
+        defer dev.deinit();
+        var ver_buf: [64]u8 = undefined;
+        const ver = readMacOsProductVersion(&ver_buf);
+        const fam = formatGpuFamily(&host_family_buf, dev.info.name(), ver);
+        host_family_len = fam.len;
+        host_family_ready = true;
+    }
+    return host_family_buf[0..host_family_len];
+}
+
+pub const FidelityExpected = struct {
+    bytes: usize,
+    sha: [64]u8,
+};
+
+pub const FidelityLookup = union(enum) {
+    unverified_family,
+    missing_key,
+    expected: FidelityExpected,
+};
+
+fn isLowerHex(s: []const u8) bool {
+    for (s) |c| {
+        const ok = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn lookupControlFidelity(tsv: []const u8, family: []const u8, key: []const u8) !FidelityLookup {
+    var line_it = std.mem.splitScalar(u8, tsv, '\n');
+    const header = line_it.next() orelse return error.InvalidControlFidelityHeader;
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, header, "\r"), "family\tkey\tbytes\tctrl_sha")) {
+        return error.InvalidControlFidelityHeader;
+    }
+
+    var family_seen = false;
+    while (line_it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const row_family = fields.next() orelse return error.MalformedControlFidelityRow;
+        const row_key = fields.next() orelse return error.MalformedControlFidelityRow;
+        const bytes_s = fields.next() orelse return error.MalformedControlFidelityRow;
+        const sha_s = fields.next() orelse return error.MalformedControlFidelityRow;
+        if (fields.next() != null) return error.MalformedControlFidelityRow;
+        if (row_family.len == 0 or row_key.len == 0 or sha_s.len != 64 or !isLowerHex(sha_s)) {
+            return error.MalformedControlFidelityRow;
+        }
+        const bytes = std.fmt.parseInt(usize, bytes_s, 10) catch return error.MalformedControlFidelityRow;
+
+        if (std.mem.eql(u8, row_family, family)) {
+            family_seen = true;
+            if (std.mem.eql(u8, row_key, key)) {
+                var sha: [64]u8 = undefined;
+                @memcpy(&sha, sha_s);
+                return .{ .expected = .{ .bytes = bytes, .sha = sha } };
+            }
+        }
+    }
+
+    return if (family_seen) .missing_key else .unverified_family;
+}
+
+pub fn validateControlFidelityTable(tsv: []const u8) !usize {
+    var line_it = std.mem.splitScalar(u8, tsv, '\n');
+    const header = line_it.next() orelse return error.InvalidControlFidelityHeader;
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, header, "\r"), "family\tkey\tbytes\tctrl_sha")) {
+        return error.InvalidControlFidelityHeader;
+    }
+
+    // Collect distinct families (up to 16) and validate every family covers all 224 expected keys.
+    var families: [16][]const u8 = undefined;
+    var fam_count: usize = 0;
+    var row_total: usize = 0;
+    while (line_it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const row_family = fields.next() orelse return error.MalformedControlFidelityRow;
+        const row_key = fields.next() orelse return error.MalformedControlFidelityRow;
+        const bytes_s = fields.next() orelse return error.MalformedControlFidelityRow;
+        const sha_s = fields.next() orelse return error.MalformedControlFidelityRow;
+        if (fields.next() != null) return error.MalformedControlFidelityRow;
+        if (row_family.len == 0 or row_key.len == 0 or sha_s.len != 64 or !isLowerHex(sha_s)) {
+            return error.MalformedControlFidelityRow;
+        }
+        _ = std.fmt.parseInt(usize, bytes_s, 10) catch return error.MalformedControlFidelityRow;
+
+        var known_fam = false;
+        for (families[0..fam_count]) |f| {
+            if (std.mem.eql(u8, f, row_family)) {
+                known_fam = true;
+                break;
+            }
+        }
+        if (!known_fam) {
+            if (fam_count >= families.len) return error.TooManyControlFidelityFamilies;
+            families[fam_count] = row_family;
+            fam_count += 1;
+        }
+        row_total += 1;
+    }
+    if (fam_count == 0) return error.EmptyControlFidelityTable;
+
+    for (families[0..fam_count]) |fam| {
+        var matched_for_fam: usize = 0;
+        for (expected_keys.EXPECTED_ROW_KEYS) |row_set| {
+            for (row_set.keys) |ek| {
+                const res = try lookupControlFidelity(tsv, fam, ek);
+                switch (res) {
+                    .expected => matched_for_fam += 1,
+                    .missing_key, .unverified_family => return error.ControlFidelityMissingKey,
+                }
+            }
+        }
+        // Check no extra or duplicate rows exist for this family.
+        var fam_rows: usize = 0;
+        var check_it = std.mem.splitScalar(u8, tsv, '\n');
+        _ = check_it.next();
+        while (check_it.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) continue;
+            var fields = std.mem.splitScalar(u8, line, '\t');
+            const row_family = fields.next().?;
+            if (std.mem.eql(u8, row_family, fam)) fam_rows += 1;
+        }
+        if (fam_rows != matched_for_fam) return error.ControlFidelityExtraOrDuplicateKey;
+    }
+    return row_total;
+}
+
+pub const ControlFidelityGate = struct {
+    unverified_logged: bool = false,
+
+    pub fn check(self: *ControlFidelityGate, tsv: []const u8, family: []const u8, key: []const u8, cmp: BitCmp, log_output: bool) !void {
+        const res = try lookupControlFidelity(tsv, family, key);
+        switch (res) {
+            .unverified_family => {
+                if (!self.unverified_logged) {
+                    self.unverified_logged = true;
+                    if (log_output) {
+                        std.debug.print("CTRL_FIDELITY unverified family={s}\n", .{family});
+                    }
+                }
+            },
+            .missing_key => {
+                if (log_output) {
+                    std.debug.print("CTRL_FIDELITY_MISSING family={s} key={s}\n", .{ family, key });
+                }
+                return error.ControlFidelityMissingKey;
+            },
+            .expected => |exp| {
+                const got_hex = std.fmt.bytesToHex(cmp.ctrl_sha, .lower);
+                if (cmp.total_bytes != exp.bytes or !std.mem.eql(u8, &got_hex, &exp.sha)) {
+                    if (log_output) {
+                        std.debug.print(
+                            "CTRL_FIDELITY_MISMATCH key={s} want={s} (bytes={d}) got={s} (bytes={d})\n",
+                            .{ key, exp.sha, exp.bytes, got_hex, cmp.total_bytes },
+                        );
+                    }
+                    return error.ControlFidelityMismatch;
+                }
+            },
+        }
+    }
+};
+
+var global_ctrl_fidelity: ControlFidelityGate = .{};
 
 // ── Automated PROVENANCE.tsv SHA-256 verification ────────────────────────────
 
@@ -703,15 +916,15 @@ pub const ParityRunner = struct {
 
     pub fn beginRow(id: []const u8) !void {
         try @import("controls.zig").ensureProvenanceVerifiedOnce();
+        _ = try detectHostGpuFamilyOnce();
         installRanAtexit();
         printPinsOnce("parity");
         beginRowKeys(id);
         std.debug.print("qwen4_fus_parity {s}: start\n", .{id});
     }
 
-    pub fn endRow(id: []const u8, pairs: usize) !void {
-        try endRowKeys(id, pairs);
-        recordRanId(id, pairs);
+    pub fn endRow(id: []const u8) !void {
+        try endRowKeys(id);
     }
 
     pub fn runPair(
@@ -722,7 +935,7 @@ pub const ParityRunner = struct {
         comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
         comptime check_last: fn (@TypeOf(ctx)) BitCmp,
     ) !void {
-        return runPairImpl(key, dtype, ctx, run_ctrl, run_cand, check_last, true);
+        return runPairImpl(key, dtype, ctx, run_ctrl, run_cand, check_last, true, true);
     }
 
     pub fn runPairImpl(
@@ -733,8 +946,9 @@ pub const ParityRunner = struct {
         comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
         comptime check_last: fn (@TypeOf(ctx)) BitCmp,
         log_output: bool,
+        enforce_row_guards: bool,
     ) !void {
-        try recordRowKey(key);
+        if (enforce_row_guards) try recordRowKey(key);
         try run_ctrl(ctx);
         try run_cand(ctx);
         const cmp = check_last(ctx);
@@ -746,6 +960,10 @@ pub const ParityRunner = struct {
             );
         }
         try verifyBitExactOrFail("PARITY_FAIL", key, cmp, log_output);
+        if (enforce_row_guards) {
+            const family = try detectHostGpuFamilyOnce();
+            try global_ctrl_fidelity.check(CTRL_FIDELITY_TSV, family, key, cmp, log_output);
+        }
     }
 };
 
@@ -878,25 +1096,29 @@ test "qwen4_fus_unit: RowKeyTracker enforces exact per-row normal+wide key sets"
     }
     try std.testing.expectEqual(@as(usize, 224), total_keys);
 
-    // Exact match passes.
     const drf04 = expected_keys.expectedKeysForRow("DRF-04").?;
+    // Recording without begin() fails closed with RowNotStarted.
+    var unstarted: RowKeyTracker = .{};
+    try std.testing.expectError(error.RowNotStarted, unstarted.record(drf04[0]));
+
+    // Exact match passes.
     var tr: RowKeyTracker = .{};
     tr.begin("DRF-04");
     for (drf04) |k| try tr.record(k);
-    try tr.verifyAndFinish("DRF-04", drf04.len, false);
+    try std.testing.expectEqual(drf04.len, try tr.verifyAndFinish("DRF-04", false));
 
     // Missing wide keys fails closed with MissingRowKey.
     tr.begin("DRF-04");
     for (drf04) |k| {
         if (std.mem.endsWith(u8, k, "_norm")) try tr.record(k);
     }
-    try std.testing.expectError(error.MissingRowKey, tr.verifyAndFinish("DRF-04", 2, false));
+    try std.testing.expectError(error.MissingRowKey, tr.verifyAndFinish("DRF-04", false));
 
     // Extra key fails closed with UnexpectedRowKey.
     tr.begin("DRF-04");
     for (drf04) |k| try tr.record(k);
     try tr.record("DRF-04/extra_norm");
-    try std.testing.expectError(error.UnexpectedRowKey, tr.verifyAndFinish("DRF-04", drf04.len + 1, false));
+    try std.testing.expectError(error.UnexpectedRowKey, tr.verifyAndFinish("DRF-04", false));
 
     // Duplicate key fails closed on record.
     tr.begin("DRF-04");
@@ -926,12 +1148,12 @@ test "qwen4_fus_unit: ParityRunner.runPair and verifyBitExactOrFail reject diffe
     };
 
     var same_ctx: FakeCtx = .{ .cand_xor = 0 };
-    try ParityRunner.runPairImpl("UNIT/same", "bf16", &same_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false);
+    try ParityRunner.runPairImpl("UNIT/same", "bf16", &same_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false, false);
 
     var diff_ctx: FakeCtx = .{ .cand_xor = 0x01 };
     try std.testing.expectError(
         error.ParityBitMismatch,
-        ParityRunner.runPairImpl("UNIT/diff", "bf16", &diff_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false),
+        ParityRunner.runPairImpl("UNIT/diff", "bf16", &diff_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false, false),
     );
 
     const bad_cmp = compareBytesBitExact("abcd", "abce");
@@ -965,4 +1187,48 @@ test "qwen4_fus_unit: ProvenanceGate fails closed on tampered blob without cachi
     // Valid blob verifies and caches.
     try gate.ensureOnce(&.{.{ .local_path = "reference/g.metal", .bytes = blob }}, tsv, false);
     try std.testing.expect(gate.verified);
+}
+
+test "qwen4_fus_unit: RanIdTracker refuses duplicate and unknown row ids" {
+    var ids: RanIdTracker = .{};
+    try ids.record("EPI-01");
+    try std.testing.expectError(error.DuplicateRowId, ids.record("EPI-01"));
+    try std.testing.expectError(error.UnknownRowId, ids.record("NO-SUCH-ROW"));
+}
+
+test "qwen4_fus_unit: CTRL_FIDELITY.tsv golden table validates 224 keys and per-family check" {
+    // 1. Embedded CTRL_FIDELITY.tsv covers all 224 canonical keys with valid 64-hex SHA-256s.
+    const total_rows = try validateControlFidelityTable(CTRL_FIDELITY_TSV);
+    try std.testing.expect(total_rows >= 224 and (total_rows % 224) == 0);
+
+    // 2. Family formatting helper extracts macOS major cleanly.
+    var fbuf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("Apple M5 Max;macos=27", formatGpuFamily(&fbuf, "Apple M5 Max", "27.2.1"));
+    try std.testing.expectEqualStrings("Apple M3 Ultra;macos=15", formatGpuFamily(&fbuf, "Apple M3 Ultra", "15.4"));
+
+    // 3. Matching family + matching sha passes; mutated sha or byte length fails closed.
+    const sample_bytes = "ctrl-output-bytes";
+    const ok_cmp = compareBytesBitExact(sample_bytes, sample_bytes);
+    const ok_hex = std.fmt.bytesToHex(ok_cmp.ctrl_sha, .lower);
+    const mini_tsv = "family\tkey\tbytes\tctrl_sha\n" ++
+        "TestGPU;macos=27\tEPI-01/M1_H16_S9856_norm\t17\t" ++ ok_hex ++ "\n";
+
+    var fg: ControlFidelityGate = .{};
+    try fg.check(mini_tsv, "TestGPU;macos=27", "EPI-01/M1_H16_S9856_norm", ok_cmp, false);
+
+    // Mutated control output (simulating wrong grid/TG/constant) -> ControlFidelityMismatch.
+    const bad_cmp = compareBytesBitExact("ctrl-output-MUTAT", "ctrl-output-MUTAT");
+    try std.testing.expectError(
+        error.ControlFidelityMismatch,
+        fg.check(mini_tsv, "TestGPU;macos=27", "EPI-01/M1_H16_S9856_norm", bad_cmp, false),
+    );
+    // Missing key on a verified family -> ControlFidelityMissingKey.
+    try std.testing.expectError(
+        error.ControlFidelityMissingKey,
+        fg.check(mini_tsv, "TestGPU;macos=27", "EPI-01/missing_key", ok_cmp, false),
+    );
+    // Unverified GPU family -> does not fail, sets unverified_logged once.
+    try std.testing.expect(!fg.unverified_logged);
+    try fg.check(mini_tsv, "OtherGPU;macos=26", "EPI-01/M1_H16_S9856_norm", bad_cmp, false);
+    try std.testing.expect(fg.unverified_logged);
 }

@@ -23,10 +23,9 @@ const BenchRunner = struct {
         std.debug.print("qwen4_fus_bench {s}: start ({s})\n", .{ id, mb.method });
     }
 
-    pub fn endRow(id: []const u8, pairs: usize) !void {
-        try h.endRowKeys(id, pairs);
+    pub fn endRow(id: []const u8) !void {
+        try h.endRowKeys(id);
         try mb.done();
-        h.recordRanId(id, pairs);
     }
 
     pub fn runPair(
@@ -174,28 +173,4 @@ test "qwen4_fus: QS-01 qsExtLlmFused" {
 
 test "qwen4_fus: QS-02 qsBridgeOps" {
     try R.runQs02(std.testing.allocator);
-}
-
-test "qwen4_fus: MOE-02/gemv routerGemv (mlx_matmul)" {
-    try R.runMlxOracleRow("MOE-02/gemv");
-}
-
-test "qwen4_fus: DRF-01 dflash2Q4Projections" {
-    try R.runMlxOracleRow("DRF-01");
-}
-
-test "qwen4_fus: DRF-02 dflash2Bf16SmallLinears" {
-    try R.runMlxOracleRow("DRF-02");
-}
-
-test "qwen4_fus: DRF-10 drafterRmsNorms" {
-    try R.runMlxOracleRow("DRF-10");
-}
-
-test "qwen4_fus: DRF-11 embeddingTake" {
-    try R.runMlxOracleRow("DRF-11");
-}
-
-test "qwen4_fus: MTP-01 mtpHeadLayer" {
-    try R.runMlxOracleRow("MTP-01");
 }

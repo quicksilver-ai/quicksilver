@@ -6,9 +6,9 @@
 //!   - 21 non-`.mlx` rows running copied bespoke Metal controls AND Quicksilver candidates
 //!     (explicit `candidate_stub` until each FUS-2 PR swaps in its DAG kernel) through
 //!     Quicksilver's `PipelineCache` + `Encoder` (zero MLX at build or run time).
-//!   - 5 `.mlx`-order rows (`DRF-01`, `DRF-02`, `DRF-10`, `DRF-11`, `MTP-01`) gated on `#525`'s
-//!     independent stock MLX wheel oracle (skipped until `#525` wires the oracle)
-//!     so Quicksilver is never compared against itself.
+//!   - 5 `.mlx`-order rows (`DRF-01`, `DRF-02`, `DRF-10`, `DRF-11`, `MTP-01`) + `MOE-02/gemv`
+//!     remain listed in `ALL_CLASS_A_IDS` / `QWEN4_FUS_MISSING` until `#525` wires the
+//!     independent stock MLX wheel oracle (no placeholder skip tests).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -25,7 +25,6 @@ pub fn Rows(comptime Runner: type) type {
 
             const h_count: i32 = 16;
             const q_stride: i32 = 9856;
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]i32{ 1, 8, 16, 32 }) |m_rows| {
@@ -88,10 +87,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "EPI-01/M{d}_H{d}_S{d}_{s}", .{ m_rows, h_count, q_stride, dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("EPI-01", pairs);
+            try Runner.endRow("EPI-01");
         }
 
         // ── 2. LIN-01: rotateH8X + gemvH8PreRotated (served FAST=4) ──────────
@@ -100,7 +98,6 @@ pub fn Rows(comptime Runner: type) type {
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
 
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             // Part A: rotateH8X at served K in {1024, 2048, 4096}, M in {1, 8, 16}
@@ -142,7 +139,6 @@ pub fn Rows(comptime Runner: type) type {
                         var kbuf: [96]u8 = undefined;
                         const key = try std.fmt.bufPrint(&kbuf, "LIN-01/rotate_M{d}_K{d}_{s}", .{ m_rows, k_dim, dist.tag() });
                         try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                        pairs += 1;
                     }
                 }
             }
@@ -215,10 +211,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [112]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "LIN-01/gemv_{s}_M{d}_N{d}_K{d}_fast4_{s}", .{ gs.tag, gs.m, gs.n, gs.k, dist.tag() });
                     try Runner.runPair(key, if (gs.row_scale) "hint8_rf" else "hint8_b256f", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("LIN-01", pairs);
+            try Runner.endRow("LIN-01");
         }
 
         // ── 3. LIN-03: gemvW8a16B256PreRotated (NAX MPP) ─────────────────────
@@ -227,7 +222,6 @@ pub fn Rows(comptime Runner: type) type {
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
 
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
             for ([_]struct { tag: []const u8, m: i32, n: i32, k: i32 }{
                 .{ .tag = "qkvi", .m = 16, .n = 9856, .k = 2048 },
@@ -281,10 +275,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "LIN-03/{s}_M{d}_N{d}_K{d}_bn{d}_ks{d}_{s}", .{ sh.tag, sh.m, sh.n, sh.k, bn, ks, dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("LIN-03", pairs);
+            try Runner.endRow("LIN-03");
         }
 
         // ── 4. MOE-02: routerGemv + moeRouterTopK (kit) ──────────────────────
@@ -296,7 +289,6 @@ pub fn Rows(comptime Runner: type) type {
             const e_cnt: i32 = 256;
             const k_dim: i32 = 2048;
             const topk: i32 = 8;
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]i32{ 1, 8, 16, 32 }) |m| {
@@ -378,11 +370,10 @@ pub fn Rows(comptime Runner: type) type {
                         };
                         const tkey = try std.fmt.bufPrint(&kbuf, "MOE-02/{s}_M{d}_E256_{s}", .{ if (with_gate) "topk_gate" else "topk", m, dist.tag() });
                         try Runner.runPair(tkey, "bf16", &tc, TopkCtx.runA, TopkCtx.runB, TopkCtx.check);
-                        pairs += 1;
                     }
                 }
             }
-            try Runner.endRow("MOE-02", pairs);
+            try Runner.endRow("MOE-02");
         }
 
         // ── 5. MOE-06: moeGemvStage1B256 ─────────────────────────────────────
@@ -398,7 +389,6 @@ pub fn Rows(comptime Runner: type) type {
             var w_gu = try h.makeInt8(qctx.dev, &.{ e_cnt, n_out, k_dim }, 0x606_1111);
             defer w_gu.deinit();
 
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]h.Dist{ .normal, .wide }) |dist| {
@@ -445,10 +435,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [112]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "MOE-06/M{d}_E{d}_N{d}_K{d}_nsg8_rsg1_{s}", .{ m_rows, e_cnt, n_out, k_dim, dist.tag() });
                     try Runner.runPair(key, "hint8_b256f", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("MOE-06", pairs);
+            try Runner.endRow("MOE-06");
         }
 
         // ── 6. MOE-15: moeGroupedGemvHint4lB256 (served GRP_FAST=1/S2_REUSE=2/CNT1) ──
@@ -459,7 +448,6 @@ pub fn Rows(comptime Runner: type) type {
 
             const e_cnt: i32 = 256;
             const topk: i32 = 8;
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             const Stage = struct { tag: []const u8, n: i32, k: i32, is_s1: bool };
@@ -584,11 +572,10 @@ pub fn Rows(comptime Runner: type) type {
                         var kbuf: [112]u8 = undefined;
                         const key = try std.fmt.bufPrint(&kbuf, "MOE-15/{s}_M{d}_N{d}_K{d}_gf1_r2_i2_{s}", .{ st.tag, m_rows, st.n, st.k, dist.tag() });
                         try Runner.runPair(key, "hint4l_g16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                        pairs += 1;
                     }
                 }
             }
-            try Runner.endRow("MOE-15", pairs);
+            try Runner.endRow("MOE-15");
         }
 
         // ── 7. MOE-19: unpackHint4lMoeToI8 (served UNPACK_V4=3) ──────────────
@@ -597,7 +584,6 @@ pub fn Rows(comptime Runner: type) type {
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
 
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
             for ([_]struct { tag: []const u8, e: i32, n: i32, k: i32 }{
                 .{ .tag = "gate_up", .e = 256, .n = 1024, .k = 2048 },
@@ -643,10 +629,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "MOE-19/{s}_E{d}_N{d}_K{d}_v4_3_{s}", .{ sh.tag, sh.e, sh.n, sh.k, dist.tag() });
                     try Runner.runPair(key, "i8", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("MOE-19", pairs);
+            try Runner.endRow("MOE-19");
         }
 
         // ── 8. ATT-02: qsaPrepIdxQ ───────────────────────────────────────────
@@ -657,7 +642,6 @@ pub fn Rows(comptime Runner: type) type {
 
             const theta_bits: i32 = @bitCast(@as(f32, 10_000_000.0));
             const eps_bits: i32 = @bitCast(@as(f32, 1e-6));
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]struct { tag: []const u8, n_q: i32, use_pos: bool, offset: i32 }{
@@ -714,10 +698,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "ATT-02/{s}_Q{d}_{s}", .{ cs.tag, cs.n_q, dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("ATT-02", pairs);
+            try Runner.endRow("ATT-02");
         }
 
         // ── 9. ATT-04: qsaQuantPooledK ───────────────────────────────────────
@@ -728,7 +711,6 @@ pub fn Rows(comptime Runner: type) type {
 
             var eps_sc = try h.makeF32Scalar0D(qctx.dev, 1e-20);
             defer eps_sc.deinit();
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]i32{ 64, 512, 2048 }) |num_blk| {
@@ -776,10 +758,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "ATT-04/B{d}_D128_{s}", .{ num_blk, dist.tag() });
                     try Runner.runPair(key, "i8_f32", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("ATT-04", pairs);
+            try Runner.endRow("ATT-04");
         }
 
         // ── 10. ATT-17: qsaTailCommitBatch ───────────────────────────────────
@@ -791,7 +772,6 @@ pub fn Rows(comptime Runner: type) type {
             const ratio: i32 = 4;
             const dim: i32 = 128;
             const tail_cap: i32 = ratio - 1;
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]i32{ 8, 24 }) |n_lanes| {
@@ -929,10 +909,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "ATT-17/L{d}_R{d}_D{d}_{s}", .{ n_lanes, ratio, dim, dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("ATT-17", pairs);
+            try Runner.endRow("ATT-17");
         }
 
         // ── 11. HEAD-04: h8ToQ2Q4G64 ─────────────────────────────────────────
@@ -945,7 +924,6 @@ pub fn Rows(comptime Runner: type) type {
             const k_dim: i32 = 2048;
             var wq = try h.makeInt8(qctx.dev, &.{ vocab, k_dim }, 0x404_1111);
             defer wq.deinit();
-            var pairs: usize = 0;
 
             for ([_]h.Dist{ .normal, .wide }) |dist| {
                 var ws = try h.makePositiveScaleF32(qctx.dev, &.{ @divExact(k_dim, 256), vocab }, 0x404_2222 +% @as(u64, @intFromEnum(dist)), dist);
@@ -997,7 +975,6 @@ pub fn Rows(comptime Runner: type) type {
                 var kbuf: [96]u8 = undefined;
                 const k2 = try std.fmt.bufPrint(&kbuf, "HEAD-04/q2_g64_V{d}_K{d}_{s}", .{ vocab, k_dim, dist.tag() });
                 try Runner.runPair(k2, "u8_f16", &c2, Q2Ctx.runA, Q2Ctx.runB, Q2Ctx.check);
-                pairs += 1;
 
                 // Q4-G64
                 var q4a = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 2) }, .uint8);
@@ -1038,9 +1015,8 @@ pub fn Rows(comptime Runner: type) type {
                 var c4: Q4Ctx = .{ .alloc = allocator, .q = &qctx, .wq = wq.tensor, .ws = ws.tensor, .qa = q4a, .qb = q4b, .sa = s4a, .sb = s4b };
                 const k4 = try std.fmt.bufPrint(&kbuf, "HEAD-04/q4_g64_V{d}_K{d}_{s}", .{ vocab, k_dim, dist.tag() });
                 try Runner.runPair(k4, "u8_f16", &c4, Q4Ctx.runA, Q4Ctx.runB, Q4Ctx.check);
-                pairs += 1;
             }
-            try Runner.endRow("HEAD-04", pairs);
+            try Runner.endRow("HEAD-04");
         }
 
         // ── 12. KIT-02: cacheOpsAppend ───────────────────────────────────────
@@ -1053,7 +1029,6 @@ pub fn Rows(comptime Runner: type) type {
             const d_dim: i32 = 256;
             const cap: i32 = 256;
             const prefix_len: i32 = 64;
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]i32{ 1, 8, 16 }) |t_new| {
@@ -1160,10 +1135,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "KIT-02/trunk_H{d}_D{d}_T{d}_{s}", .{ hkv, d_dim, t_new, dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("KIT-02", pairs);
+            try Runner.endRow("KIT-02");
         }
 
         // ── 13. SMP-05: sampleTopkShard ──────────────────────────────────────
@@ -1189,7 +1163,6 @@ pub fn Rows(comptime Runner: type) type {
                 .{ .dt = .float32, .dt_name = "f32", .rows = 1, .use_mask = false },
                 .{ .dt = .float32, .dt_name = "f32", .rows = 8, .use_mask = true },
             };
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for (variants) |v| {
@@ -1254,10 +1227,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "SMP-05/{s}_W{d}_M{d}_{s}", .{ v.dt_name, v.rows, if (v.use_mask) @as(u8, 1) else 0, dist.tag() });
                     try Runner.runPair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("SMP-05", pairs);
+            try Runner.endRow("SMP-05");
         }
 
         // ── 14. SMP-06: sampleTopkMerge ──────────────────────────────────────
@@ -1275,7 +1247,6 @@ pub fn Rows(comptime Runner: type) type {
             defer mask_off.deinit();
 
             const Variant = struct { rows: i32, has_draft: i32 };
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]Variant{ .{ .rows = 1, .has_draft = 0 }, .{ .rows = 8, .has_draft = 1 } }) |v| {
@@ -1378,10 +1349,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "SMP-06/W{d}_D{d}_{s}", .{ v.rows, v.has_draft, dist.tag() });
                     try Runner.runPair(key, "f32_i32", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("SMP-06", pairs);
+            try Runner.endRow("SMP-06");
         }
 
         // ── 15. SMP-07: sampleMass ───────────────────────────────────────────
@@ -1400,7 +1370,6 @@ pub fn Rows(comptime Runner: type) type {
             defer mask_on.deinit();
 
             const Variant = struct { dt: qs.DType, dt_name: []const u8, rows: i32, use_mask: bool };
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]Variant{
@@ -1459,10 +1428,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "SMP-07/{s}_W{d}_M{d}_{s}", .{ v.dt_name, v.rows, if (v.use_mask) @as(u8, 1) else 0, dist.tag() });
                     try Runner.runPair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("SMP-07", pairs);
+            try Runner.endRow("SMP-07");
         }
 
         // ── 16. DRF-04: q4dflash2Swiglu ──────────────────────────────────────
@@ -1472,7 +1440,6 @@ pub fn Rows(comptime Runner: type) type {
             defer qctx.deinit();
 
             const inter: i32 = 6144;
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]i32{ 1, 8 }) |b_len| {
@@ -1511,10 +1478,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "DRF-04/B{d}_I{d}_{s}", .{ b_len, inter, dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("DRF-04", pairs);
+            try Runner.endRow("DRF-04");
         }
 
         // ── 17. DRF-05: q4dflash2QkvNormRope (solo + batch) ──────────────────
@@ -1531,7 +1497,6 @@ pub fn Rows(comptime Runner: type) type {
             defer fmeta.deinit();
 
             const Mode = struct { tag: []const u8, batch: i32, is_batch: bool };
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]Mode{ .{ .tag = "solo", .batch = 1, .is_batch = false }, .{ .tag = "batch", .batch = 4, .is_batch = true } }) |m| {
@@ -1612,10 +1577,9 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "DRF-05/{s}_B{d}_Q{d}_{s}", .{ m.tag, m.batch, q_len, dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("DRF-05", pairs);
+            try Runner.endRow("DRF-05");
         }
 
         // ── 18. DRF-06: q4dflash2KvNormRopeRing ──────────────────────────────
@@ -1632,7 +1596,6 @@ pub fn Rows(comptime Runner: type) type {
             var dep_in = try h.makeI32Scalar(qctx.dev, 5);
             defer dep_in.deinit();
 
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             // Sub-test 1 & 2: seq + posarr at B in {1, 8}
@@ -1697,7 +1660,6 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "DRF-06/{s}_B{d}_{s}", .{ m.tag, m.b_len, dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
 
@@ -1747,7 +1709,6 @@ pub fn Rows(comptime Runner: type) type {
                     var kbuf: [96]u8 = undefined;
                     const ku = try std.fmt.bufPrint(&kbuf, "DRF-06/posarr_u_B{d}_{s}", .{ b_len, dist.tag() });
                     try Runner.runPair(ku, "bf16", &uc, UCtx.runA, UCtx.runB, UCtx.check);
-                    pairs += 1;
 
                     // ring_write_inplace
                     var kv_in = try h.makeBf16(qctx.dev, &.{ 2, hkv, b_len, d_dim }, 0xD06_7000 +% seed_idx * 23, dist);
@@ -1792,10 +1753,9 @@ pub fn Rows(comptime Runner: type) type {
                     var rc: RCtx = .{ .alloc = allocator, .q = &qctx, .b_len = b_len, .kv_in = kv_in.tensor, .ra = ring_a, .rb = ring_b, .dep_in = dep_in.tensor, .meta = meta.tensor, .da = dep_a, .db = dep_b };
                     const kr = try std.fmt.bufPrint(&kbuf, "DRF-06/ring_write_inplace_B{d}_{s}", .{ b_len, dist.tag() });
                     try Runner.runPair(kr, "bf16", &rc, RCtx.runA, RCtx.runB, RCtx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("DRF-06", pairs);
+            try Runner.endRow("DRF-06");
         }
 
         // ── 19. DRF-07: q4dflash2RingWriteBatch + pool import/export ─────────
@@ -1809,7 +1769,6 @@ pub fn Rows(comptime Runner: type) type {
             const n_slots: i32 = 4;
             const ring_cap: i32 = 2048;
             const m_acc: i32 = 8;
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             var dep = try h.makeI32Scalar(qctx.dev, 7);
@@ -1867,7 +1826,6 @@ pub fn Rows(comptime Runner: type) type {
                 var kbuf: [96]u8 = undefined;
                 const kw = try std.fmt.bufPrint(&kbuf, "DRF-07/ring_write_M{d}_{s}", .{ m_acc, dist.tag() });
                 try Runner.runPair(kw, "bf16", &wbc, WBCtx.runA, WBCtx.runB, WBCtx.check);
-                pairs += 1;
 
                 // 2. pool_import_row
                 var src_kv = try h.makeBf16(qctx.dev, &.{ 2, hkv, 256, d_dim }, 0xD07_4000 +% seed_idx * 23, dist);
@@ -1902,7 +1860,6 @@ pub fn Rows(comptime Runner: type) type {
                 var ic: ImpCtx = .{ .alloc = allocator, .q = &qctx, .src = src_kv.tensor, .pa = pa, .pb = pb, .dep = dep.tensor, .meta = imp_meta.tensor, .sa = sa, .sb = sb };
                 const ki = try std.fmt.bufPrint(&kbuf, "DRF-07/pool_import_L128_{s}", .{dist.tag()});
                 try Runner.runPair(ki, "bf16", &ic, ImpCtx.runA, ImpCtx.runB, ImpCtx.check);
-                pairs += 1;
 
                 // 3. pool_export_row
                 var oa = try h.allocZeroOut(qctx.dev, &.{ 2, hkv, ring_cap, d_dim }, .bfloat16);
@@ -1935,9 +1892,8 @@ pub fn Rows(comptime Runner: type) type {
                 var ec: ExpCtx = .{ .alloc = allocator, .q = &qctx, .pool = pa.tensor, .dep = dep.tensor, .meta = exp_meta.tensor, .oa = oa, .ob = ob };
                 const ke = try std.fmt.bufPrint(&kbuf, "DRF-07/pool_export_R{d}_{s}", .{ ring_cap, dist.tag() });
                 try Runner.runPair(ke, "bf16", &ec, ExpCtx.runA, ExpCtx.runB, ExpCtx.check);
-                pairs += 1;
             }
-            try Runner.endRow("DRF-07", pairs);
+            try Runner.endRow("DRF-07");
         }
 
         // ── 20. QS-01: qsExtLlmFused (Quicksilver production ext.llm ops) ────
@@ -1949,7 +1905,6 @@ pub fn Rows(comptime Runner: type) type {
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
 
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]h.Dist{ .normal, .wide }) |dist| {
@@ -1996,7 +1951,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .x = x.tensor, .r = r.tensor, .w = w.tensor, .ax = ax, .bx = bx, .an = an, .bn = bn };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/rmsnorm_residual_M8_H2048_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 2. fusedGateUp (SwiGLU + GeGLU, [1, 8, 12288] -> [1, 8, 6144])
@@ -2032,7 +1986,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .gu = gu.tensor, .oa = oa, .ob = ob, .geglu = is_geglu };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/{s}_M8_I6144_{s}", .{ if (is_geglu) "fused_geglu" else "fused_swiglu", dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 3. ropePagedKvAppend (HQ=16, HKV=2, D=256, M=8)
@@ -2095,7 +2048,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .qkv = qkv.tensor, .qn = qn.tensor, .kn = kn.tensor, .pos = pos.tensor, .slot = slot.tensor, .qa = qa, .qb = qb, .ka = ka, .kb = kb, .va = va, .vb = vb, .cfg = rcfg };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/rope_paged_kv_M8_D256_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 4. pagedGqaAttention (B=1, SQ=1, HQ=16, HKV=2, D=256, page_size=16, seq=64)
@@ -2141,7 +2093,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .qt = qt.tensor, .kp = kp.tensor, .vp = vp.tensor, .bt = bt.tensor, .sl = sl.tensor, .oa = oa, .ob = ob, .cfg = pcfg };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/paged_gqa_attn_S64_D256_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 5. moeRouteTopK ([8, 256] bf16 -> ids [8, 8] i32 + weights [8, 8] f32)
@@ -2180,7 +2131,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .l = logits.tensor, .ia = ia, .ib = ib, .wa = wa, .wb = wb, .cfg = mcfg };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/moe_route_topk_M8_E256_{s}", .{dist.tag()});
                     try Runner.runPair(key, "i32_f32", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 6. greedyArgmax ([8, 248320] bf16)
@@ -2217,7 +2167,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .l = logits.tensor, .ia = ia, .ib = ib, .va = va, .vb = vb };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/greedy_argmax_M8_V248320_{s}", .{dist.tag()});
                     try Runner.runPair(key, "i32_f32", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 7. gdnStep (H=32, D=128)
@@ -2275,7 +2224,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .qt = qt.tensor, .kt = kt.tensor, .vt = vt.tensor, .dec = dec.tensor, .bet = bet.tensor, .s_init = s_init.bytes(), .sa = sa, .sb = sb, .oa = oa, .ob = ob };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/gdn_step_H32_D128_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16_f32", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 8. dispatchCombine (M=8, K=8, H=2048)
@@ -2309,10 +2257,9 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .x = x.tensor, .w = w.tensor, .oa = oa, .ob = ob };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/combine_M8_K8_H2048_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("QS-01", pairs);
+            try Runner.endRow("QS-01");
         }
 
         // ── 21. QS-02: qsBridgeOps (Quicksilver core ops) ────────────────────
@@ -2321,7 +2268,6 @@ pub fn Rows(comptime Runner: type) type {
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
 
-            var pairs: usize = 0;
             var seed_idx: u64 = 0;
 
             for ([_]h.Dist{ .normal, .wide }) |dist| {
@@ -2360,7 +2306,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .tab = tab.tensor, .ids = ids.tensor, .oa = oa, .ob = ob };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-02/embed_take_M8_V248320_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 2. rmsNorm (M=8, H=2048)
@@ -2394,7 +2339,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .x = x.tensor, .w = w.tensor, .oa = oa, .ob = ob };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-02/rms_norm_M8_H2048_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 3. q4G64Gemm + q2G64Gemm (served DFlash2 qkv/o + Qwen4 LM head)
@@ -2447,7 +2391,6 @@ pub fn Rows(comptime Runner: type) type {
                     var qkbuf: [112]u8 = undefined;
                     const key = try std.fmt.bufPrint(&qkbuf, "QS-02/{s}_M{d}_N{d}_K{d}_{s}", .{ cs.tag, cs.m, cs.n, cs.k, dist.tag() });
                     try Runner.runPair(key, if (cs.is_q2) "q2_g64_affine" else "q4_g64_affine", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 4. denseSdpaBf16 (SQ=8, SK=64, HQ=16, HKV=2, D=256)
@@ -2486,7 +2429,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .qt = qt.tensor, .kt = kt.tensor, .vt = vt.tensor, .oa = oa, .ob = ob, .scale = scale };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-02/dense_sdpa_SQ8_SK64_D256_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 5. elemwiseBf16 (add + silu_mul, M=8, H=2048)
@@ -2521,7 +2463,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .a = a.tensor, .b = b.tensor, .oa = oa, .ob = ob, .silu = is_silu };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-02/elemwise_{s}_M8_H2048_{s}", .{ if (is_silu) "silu_mul" else "add", dist.tag() });
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 6. gather_qmm_affine (qs.ext.llm.dispatchGrouped Q4-G64, E=256, N=1024, K=2048, M=8, topk=8)
@@ -2569,7 +2510,6 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .x = x.tensor, .bank = bank, .ids = ids.tensor, .oa = oa, .ob = ob };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-02/gather_qmm_affine_M8_E256_N1024_{s}", .{dist.tag()});
                     try Runner.runPair(key, "q4_g64_affine", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
 
                 // 7. NAX GEMM (M=16, N=2048, K=4096)
@@ -2603,18 +2543,10 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .q = &qctx, .x = x.tensor, .w = w.tensor, .oa = oa, .ob = ob };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-02/nax_gemm_M16_N2048_K4096_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
-                    pairs += 1;
                 }
             }
-            try Runner.endRow("QS-02", pairs);
+            try Runner.endRow("QS-02");
         }
 
-        // ── 22-26. `.mlx`-order rows gated on #525 stock MLX wheel oracle ────
-        // Never compare Quicksilver against Quicksilver; skipped until #525 wires the oracle.
-        pub fn runMlxOracleRow(comptime row_id: []const u8) !void {
-            h.installRanAtexit();
-            std.debug.print("qwen4_fus {s}: SKIP (#525 not wired)\n", .{row_id});
-            return error.SkipZigTest;
-        }
     };
 }

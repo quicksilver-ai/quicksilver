@@ -1217,10 +1217,20 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
 
     // Qwen4 class-A kernel-group acceptance tests (26 rows: 21 Metal controls + 5 MLX-oracle-gated).
-    // Single pinned davidtai/llm-test-infra commit providing MLX-free microbench/core.zig (#18).
-    const qwen4_llm_test_infra_pin = "d2b52a2fb675a1cc707ad5584f52e7485fb70ede";
+    // Single pinned davidtai/llm-test-infra import closure providing MLX-free microbench/core.zig (#18).
+    // The commit SHA is documentation only; every compiled file is verified by SHA-256 and copied
+    // into a content-addressed WriteFiles directory before compilation.
+    const qwen4_microbench_pin = struct {
+        const commit = "d2b52a2fb675a1cc707ad5584f52e7485fb70ede";
+        const File = struct { rel_path: []const u8, sha256: *const [64]u8 };
+        const files = [_]File{
+            .{ .rel_path = "microbench/core.zig", .sha256 = "8f2bf0ece75f5284f66b61d1c856b86817842d6a9a761e7adaedd7c0b95ca584" },
+            .{ .rel_path = "microbench/gputime.zig", .sha256 = "edaf835f25bd6c9dc485a2759d23431cc9691246327e35a89ffd07097ccba40d" },
+            .{ .rel_path = "microbench/pipeinfo_core.zig", .sha256 = "cf28ceba0fe85e816f71294ee949c8c4593b6f889a8b2278c67b4bba39760c11" },
+        };
+    };
     const qwen4_build_opts = b.addOptions();
-    qwen4_build_opts.addOption([]const u8, "pin_llm_test_infra", qwen4_llm_test_infra_pin);
+    qwen4_build_opts.addOption([]const u8, "pin_llm_test_infra", qwen4_microbench_pin.commit);
 
     // `qwen4-fus-parity`: correctness + PROVENANCE.tsv SHA-256 only (zero timing, zero MLX).
     const qwen4_parity_mod = b.createModule(.{
@@ -1259,49 +1269,69 @@ pub fn build(b: *std.Build) void {
     const qwen4_bench_step = b.step("qwen4-fus-bench", "Run Qwen4 26-row interleaved A/B timing + PIPEINFO suite (requires -Dmicrobench)");
     const qwen4_bench_build_step = b.step("qwen4-fus-bench-build", "Build the qwen4-fus-bench test binary (requires -Dmicrobench)");
     if (microbench_dir) |mb_dir| {
-        // Fail closed unless the supplied llm-test-infra checkout is at the exact pinned commit
-        // AND has a clean microbench/ tree (no modified tracked files under microbench/).
-        const check_mb_pin = b.addSystemCommand(&.{ "git", "-C", mb_dir, "rev-parse", "HEAD" });
-        check_mb_pin.expectStdOutEqual(qwen4_llm_test_infra_pin ++ "\n");
-        check_mb_pin.has_side_effects = true;
-        const check_mb_clean = b.addSystemCommand(&.{ "git", "-C", mb_dir, "status", "--porcelain", "--untracked-files=no", "--", "microbench" });
-        check_mb_clean.expectStdOutEqual("");
-        check_mb_clean.has_side_effects = true;
-        check_mb_clean.step.dependOn(&check_mb_pin.step);
-
-        const mb_core_mod = b.createModule(.{
-            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ mb_dir, "microbench/core.zig" }) },
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        const qwen4_bench_mod = b.createModule(.{
-            .root_source_file = b.path("packages/groups/qwen4/bench_root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_mod },
-                .{ .name = "microbench_core", .module = mb_core_mod },
-            },
-        });
-        qwen4_bench_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
-        if (target.result.os.tag == .macos) {
-            for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |fw| {
-                qwen4_bench_mod.linkFramework(fw, .{});
+        // Never reuse a cached configure graph when `-Dmicrobench` is set: always re-read and
+        // re-hash the full 3-file import closure on disk, then compile only from the verified
+        // content-addressed WriteFiles copy.
+        b.graph.poisonCache();
+        var mb_fail_msg: ?[]const u8 = null;
+        var verified_bytes: [qwen4_microbench_pin.files.len][]const u8 = undefined;
+        for (qwen4_microbench_pin.files, 0..) |entry, idx| {
+            const full = b.pathJoin(&.{ mb_dir, entry.rel_path });
+            const bytes = std.Io.Dir.cwd().readFileAlloc(b.graph.io, full, b.allocator, .limited(4 * 1024 * 1024)) catch |err| {
+                mb_fail_msg = b.fmt("microbench {s}: read failed ({s})", .{ entry.rel_path, @errorName(err) });
+                break;
+            };
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            const actual_hex = std.fmt.bytesToHex(digest, .lower);
+            if (!std.mem.eql(u8, &actual_hex, entry.sha256)) {
+                mb_fail_msg = b.fmt("microbench {s}: sha256 {s} != pinned {s}", .{ entry.rel_path, actual_hex, entry.sha256 });
+                break;
             }
-            qwen4_bench_mod.linkSystemLibrary("objc", .{});
+            verified_bytes[idx] = bytes;
         }
-        const qwen4_bench_tests = b.addTest(.{
-            .filters = filters,
-            .name = "qwen4-fus-bench",
-            .root_module = qwen4_bench_mod,
-        });
-        qwen4_bench_tests.step.dependOn(&check_mb_clean.step);
-        const run_qwen4_bench = b.addRunArtifact(qwen4_bench_tests);
-        run_qwen4_bench.has_side_effects = true;
-        qwen4_bench_step.dependOn(&run_qwen4_bench.step);
-        qwen4_bench_build_step.dependOn(&b.addInstallArtifact(qwen4_bench_tests, .{}).step);
+        if (mb_fail_msg) |msg| {
+            const fail_step = b.addFail(msg);
+            qwen4_bench_step.dependOn(&fail_step.step);
+            qwen4_bench_build_step.dependOn(&fail_step.step);
+        } else {
+            const mb_wf = b.addWriteFiles();
+            for (qwen4_microbench_pin.files, verified_bytes) |entry, bytes| {
+                _ = mb_wf.add(entry.rel_path, bytes);
+            }
+            const mb_core_mod = b.createModule(.{
+                .root_source_file = mb_wf.getDirectory().path(b, "microbench/core.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            });
+            const qwen4_bench_mod = b.createModule(.{
+                .root_source_file = b.path("packages/groups/qwen4/bench_root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "microbench_core", .module = mb_core_mod },
+                },
+            });
+            qwen4_bench_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
+            if (target.result.os.tag == .macos) {
+                for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |fw| {
+                    qwen4_bench_mod.linkFramework(fw, .{});
+                }
+                qwen4_bench_mod.linkSystemLibrary("objc", .{});
+            }
+            const qwen4_bench_tests = b.addTest(.{
+                .filters = filters,
+                .name = "qwen4-fus-bench",
+                .root_module = qwen4_bench_mod,
+            });
+            const run_qwen4_bench = b.addRunArtifact(qwen4_bench_tests);
+            run_qwen4_bench.has_side_effects = true;
+            qwen4_bench_step.dependOn(&run_qwen4_bench.step);
+            qwen4_bench_build_step.dependOn(&b.addInstallArtifact(qwen4_bench_tests, .{}).step);
+        }
     } else {
         const missing_mb = b.addFail("qwen4-fus-bench requires -Dmicrobench=<path to pinned llm-test-infra checkout>");
         qwen4_bench_step.dependOn(&missing_mb.step);
