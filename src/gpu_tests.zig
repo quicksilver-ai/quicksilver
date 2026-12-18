@@ -876,6 +876,92 @@ test "gpu: denseSdpaSplitKBf16 parity vs denseSdpaBf16 + strided KV + 0-ULP repe
     }
 }
 
+test "gpu: fusedGateUp rejects out overlapping gate_up and accepts disjoint same-Arena slices" {
+    const ref = qs.llm_ref;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: i32 = 4;
+    const I: i32 = 8;
+
+    // 1. Overlapping: gate_up [M, 2I] and a compact out [M, I] over the same region. The CUDA path
+    //    rejects this with UnsupportedOperation because writes overwrite unread gate/up values;
+    //    the Metal path must reject it the same way.
+    const gu = try arena.allocTensor(&.{ M * 2 * I }, .bfloat16);
+    for (gu.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@floatFromInt((i % 13) + 1));
+    var alias_out = gu;
+    alias_out.ndim = 2;
+    alias_out.shape[0] = M;
+    alias_out.shape[1] = I;
+    alias_out.strides[0] = I;
+    alias_out.strides[1] = 1;
+
+    const orig = try std.testing.allocator.dupe(u16, gu.hostSlice(u16).?);
+    defer std.testing.allocator.free(orig);
+    var ref_out: [4 * 8]u16 = undefined;
+    try ref.gated(orig, &ref_out, M, I, .silu);
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = qs.ext.llm.fusedGateUp(ctx.dev, &ctx.pipelines, &enc, gu, alias_out, .swiglu);
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (res) |_| {
+            var n_diff: usize = 0;
+            for (alias_out.hostSlice(u16).?, ref_out) |g, e| {
+                if (g != e) n_diff += 1;
+            }
+            std.debug.print("\n[fusedGateUp overlap] accepted; mismatched outputs={d}/{d}\n", .{ n_diff, ref_out.len });
+            try std.testing.expectEqual(@as(usize, 0), n_diff);
+        } else |err| {
+            try std.testing.expect(err == error.UnsupportedOperation or err == error.InvalidShape);
+        }
+    }
+
+    // 2. Partial overlap: out starts inside gate_up and extends past its end, same buffer.
+    const gu2 = try arena.allocTensor(&.{ M, 2 * I }, .bfloat16);
+    for (gu2.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@floatFromInt((i % 13) + 1));
+    var tail_out = gu2;
+    tail_out.byte_offset += 2 * I * 2; // two rows into the gate_up buffer
+    tail_out.ndim = 2;
+    tail_out.shape[0] = M;
+    tail_out.shape[1] = I;
+    tail_out.strides[0] = I;
+    tail_out.strides[1] = 1;
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = qs.ext.llm.fusedGateUp(ctx.dev, &ctx.pipelines, &enc, gu2, tail_out, .swiglu);
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (res) |_| {
+            // Accepted only if computed exactly before the overlap corrupted input; must not happen.
+            std.debug.print("\n[fusedGateUp partial overlap] accepted\n", .{});
+            try std.testing.expect(false);
+        } else |err| {
+            try std.testing.expect(err == error.UnsupportedOperation or err == error.InvalidShape);
+        }
+    }
+
+    // 3. Disjoint slices in the same Arena buffer must still be accepted and exact: the guard must
+    //    compare byte ranges, not just the buffer handle.
+    const disjoint_gu = try arena.allocTensor(&.{ M, 2 * I }, .bfloat16);
+    for (disjoint_gu.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@floatFromInt((i % 13) + 1));
+    const disjoint_out = try arena.allocTensor(&.{ M, I }, .bfloat16);
+    try std.testing.expect(disjoint_gu.mtl_buf == disjoint_out.mtl_buf);
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.fusedGateUp(ctx.dev, &ctx.pipelines, &enc, disjoint_gu, disjoint_out, .swiglu);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqualSlices(u16, &ref_out, disjoint_out.hostSlice(u16).?);
+}
+
 test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_slice_update_inplace, TinyConstRing, takeAxisVec16Bf16)" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
