@@ -18,13 +18,17 @@ fail() {
 
 # manifest NAME [THEOREM MODULE]...: writes $work/NAME.json listing those theorems. Each one's
 # op_family and proved_shape are the labels its statement carries (LABELS), or "x" for theorems
-# refused before the label check. THEOREM|FAM|SHAPE gives other labels.
+# refused before the label check. THEOREM|FAM|SHAPE gives other labels. It also writes
+# $work/NAME.pkg, the package module list the gate checks: the listed modules plus Fixtures.Claim
+# (a test may overwrite it).
 manifest() {
     local name=$1
     shift
     python3 -I - "$work/$name.json" "$@" <<'PY'
 import json, sys
 path, args = sys.argv[1], sys.argv[2:]
+mods = sorted({args[i + 1] for i in range(0, len(args), 2)} | {"Fixtures.Claim"})
+open(path[:-len(".json")] + ".pkg", "w").write("\n".join(mods) + "\n")
 LABELS = {
     "Fixtures.Plain.plain": ("rms_norm", "H=4,M=1"),
     "Fixtures.Plain.em": ("gemv", "H=4,M=2"),
@@ -51,7 +55,7 @@ gate() {
     rm -f "$work/$1.out.json"
     rc=0
     (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/$1.json" "$work/$1.out.json" \
-        "$CLAIM" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$1.log" 2>&1 || rc=$?
+        "$CLAIM" "$work/$1.pkg" "${RUN[@]}" llvmlean-commit llvm-sha air-sha) >"$work/$1.log" 2>&1 || rc=$?
 }
 
 # expect NAME RC [THEOREM VERDICT REASON-PART]...: checks the exit code, that the output is a
@@ -92,10 +96,24 @@ manifest sorryax $F.SorryAx.leak $F.SorryAx
 expect sorryax 1 $F.SorryAx.leak refused sorryAx
 manifest added-axiom $F.AddedAxiom.leak $F.AddedAxiom
 expect added-axiom 1 $F.AddedAxiom.leak refused $F.AddedAxiom.myAx
-# Native.leak's native_decide axiom is its own, but its statement (fls = true) is not a claim. With a
-# claim statement it would pass: implemented_by is refused only by the text guard (below).
+# Native.leak uses implemented_by to make native_decide prove fls = true. The package check
+# refuses the whole run: a package declaration has @[implemented_by].
 manifest native $F.Native.leak $F.Native
-expect native 1 $F.Native.leak refused "not in $CLAIM form"
+expect native 1 $F.Native.leak refused "@[implemented_by]"
+# The package check covers every package module: a sorry-proved @[csimp] lemma fails the run even
+# though the listed theorem t is true, and a package with sorry fails it with no theorem listed.
+manifest csimp $F.CSimpSorry.t $F.CSimpSorry
+expect csimp 1 $F.CSimpSorry.t refused "@[csimp]"
+manifest package-sorry
+printf '%s\n' $F.Claim $F.Sorry >"$work/package-sorry.pkg"
+gate package-sorry
+[[ $rc -eq 1 ]] && grep -q "depends on sorryAx" "$work/package-sorry.log" &&
+    echo "ok: a package declaration with sorry fails the run with no theorem listed" ||
+    { fail "package-sorry: exit $rc"; cat "$work/package-sorry.log" >&2; }
+# The gate evaluates every native_decide result it accepts: one declared from meta code with the
+# right name and type is refused when its statement is false and ok when it is true.
+manifest ax-sneak $F.AxSneak.sneak $F.AxSneak "$F.AxSneak.honest|rms_norm|H=4,M=1" $F.AxSneak
+expect ax-sneak 1 $F.AxSneak.sneak refused "evaluates to false" $F.AxSneak.honest ok -
 # native_decide: a theorem's own axiom is allowed; another theorem's is not.
 manifest native-ok $F.NativeOk.nd $F.NativeOk $F.NativeOk.borrow $F.NativeOk
 expect native-ok 1 $F.NativeOk.nd ok - $F.NativeOk.borrow refused "$F.NativeOk.nd._native.native_decide"
@@ -109,11 +127,11 @@ if got["Fixtures.NativeOk.nd"] != want:
     print(f"  nd axioms {got['Fixtures.NativeOk.nd']}, expected {want}", file=sys.stderr)
     sys.exit(1)
 PY
-# Hand axioms: a bv_decide name or another type is refused. The right name and type passes: only
-# the text guard (the word axiom, below) and the regeneration exclude it.
+# Hand axioms: a bv_decide name or another type is refused; the right name and type for a false
+# claim is refused by the gate's own evaluation.
 manifest forge $F.Forge.wrongName $F.Forge $F.Forge.wrongType $F.Forge $F.Forge.forged $F.Forge
 expect forge 1 $F.Forge.wrongName refused bv_decide $F.Forge.wrongType refused "outside the allowed set" \
-    $F.Forge.forged ok -
+    $F.Forge.forged refused "evaluates to false"
 # The label check: the labels come from the statement, never from the manifest.
 manifest labels "$F.NativeOk.nd|rms_norm|H=8192,M=1" $F.NativeOk "$F.Plain.plain|gemv|H=4,M=1" $F.Plain \
     $F.Plain.notClaim $F.Plain
@@ -150,6 +168,8 @@ if sorted(got["Fixtures.Plain.em"]) != want or got["Fixtures.Plain.plain"] != []
 PY
 manifest via-import $F.AxiomUser.viaImport $F.AxiomUser $F.AxiomUser.viaImportSorry $F.AxiomUser \
     $F.AxiomUser.deep $F.AxiomUser
+# The per-theorem walk, not the package check: AxiomUser stays out of the package list here.
+printf '%s\n' $F.Claim >"$work/via-import.pkg"
 expect via-import 1 $F.AxiomUser.viaImport refused $F.AxiomBase.baseAx \
     $F.AxiomUser.viaImportSorry refused sorryAx $F.AxiomUser.deep refused $F.AxiomBase.baseAx
 manifest not-theorem $F.Plain.plain $F.Plain $F.Plain.notThm $F.Plain $F.Plain.nope $F.Plain
@@ -177,7 +197,7 @@ gate short
 # An empty run field is refused before anything is read.
 rc=0
 (cd "$work/fixtures" && lake env lean --run "$gate/ProofGate.lean" "$work/plain.json" "$work/norun.json" \
-    "$CLAIM" test-commit "" test-workflow a b c) >/dev/null 2>&1 || rc=$?
+    "$CLAIM" "$work/plain.pkg" test-commit "" test-workflow a b c) >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 2 && ! -e $work/norun.json ]] && echo "ok: empty run_id" || fail "empty run_id: exit $rc"
 
 # validate.py rejects a record whose run fields are not the top-level ones, and an ok record with
@@ -244,6 +264,27 @@ refused PpAll "set_option pp.all true in theorem t : True := trivial"
 refused Unsafe "unsafe def u : Nat := 1"
 refused Extern "@[extern \"c_fn\"] opaque e : Nat → Nat"
 refused Comment "-- skipKernelTC in a comment still fails"
+# Symlinks: a symlinked directory inside the tree (it could hide a theorem module from the guard)
+# and a theorem module reached through one are refused; so is a symlink to a file outside the tree.
+t=$work/guard-symdir
+rm -rf "$t" "$work/outside"
+cp -R "$clean" "$t"
+mkdir -p "$work/outside/Fixtures"
+cp "$gate/fixtures/Fixtures/NativeOk.lean" "$work/outside/Fixtures/"
+ln -s "$work/outside/Fixtures" "$t/Hidden"
+guard "$t" guard-plain && fail "text guard passes a symlinked directory" ||
+    { grep -q "Hidden: is a symlink" "$work/guard.log" && echo "ok: text guard refuses a symlinked directory" ||
+      { fail "symlinked directory: wrong reason"; cat "$work/guard.log" >&2; }; }
+manifest guard-hidden $F.Plain.plain $F.Plain Hidden.NativeOk.nd Hidden.NativeOk
+guard "$t" guard-hidden && fail "text guard passes a theorem module behind a symlink" ||
+    { grep -q "theorem module Hidden.NativeOk has no source file inside" "$work/guard.log" &&
+      echo "ok: text guard refuses a theorem module behind a symlink" ||
+      { fail "module behind a symlink: wrong reason"; cat "$work/guard.log" >&2; }; }
+t=$work/guard-symfile
+rm -rf "$t"
+cp -R "$clean" "$t"
+ln -s "$work/outside/Fixtures/NativeOk.lean" "$t/Fixtures/Linked.lean"
+guard "$t" guard-plain && fail "text guard passes a symlinked file" || echo "ok: text guard refuses a symlinked file"
 t=$work/guard-lakefile
 cp -R "$clean" "$t"
 printf '\n[leanOptions]\ndebug.byAsSorry = true\n' >>"$t/lakefile.toml"

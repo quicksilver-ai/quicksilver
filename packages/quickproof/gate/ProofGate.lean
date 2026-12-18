@@ -1,8 +1,12 @@
 /-
   The proof gate's theorem check (gate/README.md). Run inside the regenerated build:
 
-    lake env lean --run ProofGate.lean MANIFEST OUT COMMIT_SHA RUN_ID WORKFLOW_IDENTITY \
-      LLVMLEAN_COMMIT LLVM_SHA256 AIR_MANIFEST_SHA256
+    lake env lean --run ProofGate.lean MANIFEST OUT CLAIM PACKAGE COMMIT_SHA RUN_ID \
+      WORKFLOW_IDENTITY LLVMLEAN_COMMIT LLVM_SHA256 AIR_MANIFEST_SHA256
+
+  CLAIM is the claim every theorem states (README, "The label check"). PACKAGE is a file listing
+  every module of the generator's Lean package; every declaration in them is checked (README,
+  "The package check"), and a problem fails the run.
 
   MANIFEST is the generator's theorem manifest (`quickproof/proof-gate-manifest/v1`): one entry
   per theorem with its name, op_family, proved_shape and module. The program imports every listed
@@ -80,24 +84,87 @@ def axiomsOf (env : Environment) (n : Name) : Array Name := Id.run do
     todo := todo ++ uses
   return axs.toArray.qsort Name.lt
 
-/-- Whether axiom `a` is the axiom `native_decide` added for theorem `thm` (Lean 4.32,
-  Lean/Meta/Native.lean:75-82): named `thm._native.native_decide.ax_*`, so a theorem cannot use
-  another theorem's evaluation, and of type exactly `@Eq Bool (@Decidable.decide P _) true` with
-  `P` the theorem's own statement. -/
-def isOwnNativeDecideAxiom (env : Environment) (thm : Name) (stmt : Expr) (a : Name) : Bool :=
+/-- If axiom `a` has the form of the axiom `native_decide` adds for theorem `thm` (Lean 4.32,
+  Lean/Meta/Native.lean:75-82), its `decide P` term: named `thm._native.native_decide.ax_*`, so a
+  theorem cannot use another theorem's evaluation, of type exactly
+  `@Eq Bool (@Decidable.decide P _) true` with `P` the theorem's own statement, and with no
+  universe parameters. The form alone does not decide: the gate evaluates that term itself
+  (`evalDecide`) and accepts the axiom only when it is `true`. -/
+def ownNativeDecide? (env : Environment) (thm : Name) (stmt : Expr) (a : Name) : Option Expr :=
   match a with
   | .str p s =>
-    p == thm ++ `_native.native_decide && s.startsWith "ax_" &&
-      match env.find? a with
-      | some (.axiomInfo v) =>
-        match v.type.getAppFnArgs with
-        | (``Eq, #[.const ``Bool [], d, .const ``Bool.true []]) =>
-          match d.getAppFnArgs with
-          | (``Decidable.decide, #[p, _]) => p == stmt
-          | _ => false
-        | _ => false
-      | _ => false
-  | _ => false
+    if p != thm ++ `_native.native_decide || !s.startsWith "ax_" then none else
+    match env.find? a with
+    | some (.axiomInfo v) =>
+      if !v.levelParams.isEmpty then none else
+      match v.type.getAppFnArgs with
+      | (``Eq, #[.const ``Bool [], d, .const ``Bool.true []]) =>
+        match d.getAppFnArgs with
+        | (``Decidable.decide, #[p, _]) => if p == stmt && !d.hasLevelParam then some d else none
+        | _ => none
+      | _ => none
+    | _ => none
+  | _ => none
+
+/-- Compiles and runs the closed Bool term `d` in `env`, the way `native_decide` does
+  (Lean/Meta/Native.lean:44-71). This is the compiled evaluation David ruled certifies `proved`,
+  run by the gate itself, so an axiom with native_decide's name and type but a false `P` is
+  refused however it was declared. -/
+unsafe def evalDecide (env : Environment) (d : Expr) : IO (Except String Bool) := do
+  let name := `_proofGate.evalDecide
+  let decl := Declaration.defnDecl {
+    name, levelParams := [], type := mkConst ``Bool, value := d, hints := .abbrev, safety := .safe }
+  let act : CoreM Bool := do
+    modifyEnv (markMeta · name)
+    withOptions (Elab.async.set · false) do
+    withOptions (Compiler.compiler.postponeCompile.set · false) do
+    withOptions (Compiler.compiler.relaxedMetaCheck.set · true) do
+      addAndCompile decl
+    evalConst Bool name
+  try
+    let (b, _) ← act.toIO { fileName := "<proof-gate>", fileMap := default } { env }
+    return .ok b
+  catch err => return .error (toString err)
+
+/-- Problems in the generator's own Lean package, `pkg` (every module it builds, not only what
+  the theorems use): a declaration that depends on sorryAx, or one with `@[csimp]`,
+  `@[implemented_by]` or `@[extern]`. Each of those can change what native_decide's compiled
+  evaluation computes, and the gate's own evaluation uses the same compiled code. No attribute is
+  allowed today. -/
+def packageProblems (env : Environment) (pkg : Array Name) : Array String := Id.run do
+  let env := env.setExporting false
+  let mut out := #[]
+  let mut decls := #[]
+  for m in pkg do
+    match (env.getModuleIdx? m).bind (env.header.moduleData[·]?) with
+    | none => out := out.push s!"package module {m} is not in the environment"
+    | some md => decls := decls ++ md.constNames
+  for n in decls do
+    if Compiler.hasCSimpAttribute env n then out := out.push s!"{n} has @[csimp]"
+    if (Compiler.getImplementedBy? env n).isSome then out := out.push s!"{n} has @[implemented_by]"
+    if isExtern env n then out := out.push s!"{n} has @[extern]"
+  -- One walk over everything the package reaches; only when it reaches sorryAx, find which
+  -- declarations do.
+  let mut seen : NameSet := {}
+  let mut todo := decls
+  while !todo.isEmpty do
+    let c := todo.back!
+    todo := todo.pop
+    if seen.contains c then continue
+    seen := seen.insert c
+    todo := todo ++ match env.find? c with
+      | some (.axiomInfo v) => v.type.getUsedConstants
+      | some (.defnInfo v) => v.type.getUsedConstants ++ v.value.getUsedConstants
+      | some (.thmInfo v) => v.type.getUsedConstants ++ v.value.getUsedConstants
+      | some (.opaqueInfo v) => v.type.getUsedConstants ++ v.value.getUsedConstants
+      | some (.inductInfo v) => v.type.getUsedConstants ++ v.ctors.toArray
+      | some (.ctorInfo v) => v.type.getUsedConstants
+      | some (.recInfo v) => v.type.getUsedConstants
+      | some (.quotInfo _) | none => #[]
+  if seen.contains ``sorryAx then
+    for n in decls do
+      if (axiomsOf env n).contains ``sorryAx then out := out.push s!"{n} depends on sorryAx"
+  return out
 
 /-- A Nat literal as a statement holds it: a raw literal, or `@OfNat.ofNat Nat n (instOfNatNat n)`
   (what `256` elaborates to). -/
@@ -151,6 +218,9 @@ structure Verdict where
   reason : String := ""
   opFamily : String
   provedShape : String
+  /-- The `decide P` terms of the theorem's own native_decide axioms, which the gate must evaluate
+    to `true` before the verdict is ok. -/
+  evals : Array Expr := #[]
 
 /-- The verdict on one theorem. `reason` is empty when it is ok. Its op family and proved shape
   are the ones decoded from the statement; a manifest label that differs is refused. -/
@@ -167,7 +237,8 @@ def judge (env : Environment) (claim : Name) (claimModules : Array Name) (e : En
       refuse s!"declared in module {declaredIn.getD .anonymous}, not in the listed module {e.module}"
     else
       let axs := axiomsOf env n
-      let allowed (a : Name) := allowedAxioms.contains a || isOwnNativeDecideAxiom env n t.type a
+      let evals := axs.filterMap (ownNativeDecide? env n t.type)
+      let allowed (a : Name) := allowedAxioms.contains a || (ownNativeDecide? env n t.type a).isSome
       match axs.toList.filter (!allowed ·) with
       | bad@(_ :: _) => { refuse s!"depends on axioms outside the allowed set: {bad}" with axioms := axs }
       | [] =>
@@ -177,12 +248,12 @@ def judge (env : Environment) (claim : Name) (claimModules : Array Name) (e : En
           if fam != e.opFamily || shape != e.provedShape then
             { refuse s!"the manifest says {e.opFamily} {e.provedShape}, the statement says {fam} {shape}" with axioms := axs }
           else
-            { axioms := axs, opFamily := fam, provedShape := shape }
+            { axioms := axs, opFamily := fam, provedShape := shape, evals }
   | some _ => refuse "not a theorem"
 
-def main (args : List String) : IO UInt32 := do
-  let [manifest, outPath, claimArg, commitSha, runId, workflowIdentity, llvmleanCommit, llvmSha, airSha] := args
-    | IO.eprintln "usage: ProofGate MANIFEST OUT CLAIM COMMIT_SHA RUN_ID WORKFLOW_IDENTITY LLVMLEAN_COMMIT LLVM_SHA256 AIR_MANIFEST_SHA256"
+unsafe def main (args : List String) : IO UInt32 := do
+  let [manifest, outPath, claimArg, packageArg, commitSha, runId, workflowIdentity, llvmleanCommit, llvmSha, airSha] := args
+    | IO.eprintln "usage: ProofGate MANIFEST OUT CLAIM PACKAGE COMMIT_SHA RUN_ID WORKFLOW_IDENTITY LLVMLEAN_COMMIT LLVM_SHA256 AIR_MANIFEST_SHA256"
       return 2
   let claim := claimArg.toName
   if claim.isAnonymous then
@@ -193,23 +264,49 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"proof gate: empty {what}"
       return 2
   let entries ← readManifest manifest
+  -- PACKAGE lists every module of the generator's Lean package, one per line.
+  let pkg := ((← IO.FS.readFile packageArg).splitOn "\n").filterMap fun l =>
+    let l := l.trimAscii.toString
+    if l.isEmpty then none else some l.toName
   let modules := entries.foldl (fun acc e => if acc.contains e.module then acc else acc.push e.module) #[]
+  let imports := pkg.foldl (fun acc m => if acc.contains m then acc else acc.push m) (modules.map (·.toName))
   initSearchPath (← findSysroot)
-  -- Every listed module is imported, or every theorem is refused with the import error.
-  let mut judgeAll : Entry → Verdict := fun e =>
-    { reason := "missing from the environment", opFamily := e.opFamily, provedShape := e.provedShape }
-  if !modules.isEmpty then
+  -- Compiling and running native_decide terms needs the environment extensions loaded.
+  enableInitializersExecution
+  -- Every module is imported, or every theorem is refused with the import error.
+  let mut env? : Except String (Option Environment) := .ok none
+  if !imports.isEmpty then
     try
-      let env ← importModules (modules.map fun m => { module := m.toName }) {}
-      judgeAll := judge env claim (modules.map (·.toName))
-    catch err =>
-      let msg := err.toString
-      judgeAll := fun e =>
-        { reason := s!"module import failed: {msg}", opFamily := e.opFamily, provedShape := e.provedShape }
+      env? := .ok (some (← importModules (imports.map fun m => { module := m }) {} (loadExts := true)))
+    catch err => env? := .error err.toString
+  -- The package check refuses the whole run: no theorem is ok, and the job fails.
+  let mut runProblem : Option String := none
+  match env? with
+  | .ok (some env) =>
+    let problems := packageProblems env pkg.toArray
+    for p in problems do IO.eprintln s!"proof gate: package: {p}"
+    if h : 0 < problems.size then
+      let more := if problems.size > 1 then s!" (and {problems.size - 1} more)" else ""
+      runProblem := some s!"the generator package fails the gate's check: {problems[0]}{more}"
+  | .error msg => if !pkg.isEmpty && modules.isEmpty then runProblem := some s!"module import failed: {msg}"
+  | .ok none => pure ()
   let mut records := #[]
   let mut refused := 0
   for e in entries do
-    let v := judgeAll e
+    let refuse (why : String) : Verdict := { reason := why, opFamily := e.opFamily, provedShape := e.provedShape }
+    let mut v := match env?, runProblem with
+      | _, some why => refuse why
+      | .error msg, none => refuse s!"module import failed: {msg}"
+      | .ok none, none => refuse "missing from the environment"
+      | .ok (some env), none => judge env claim (modules.map String.toName) e
+    -- The gate evaluates every native_decide term it accepted, and requires true.
+    if v.reason.isEmpty then
+      if let .ok (some env) := env? then
+        for d in v.evals do
+          match ← evalDecide env d with
+          | .ok true => pure ()
+          | .ok false => v := { v with reason := "a native_decide axiom's statement evaluates to false" }
+          | .error msg => v := { v with reason := s!"could not evaluate a native_decide axiom's statement: {msg}" }
     if !v.reason.isEmpty then refused := refused + 1
     records := records.push <| Json.mkObj [
       ("name", e.name), ("op_family", v.opFamily), ("proved_shape", v.provedShape),
@@ -223,4 +320,7 @@ def main (args : List String) : IO UInt32 := do
     ("records", Json.arr records)]
   IO.FS.writeFile outPath (doc.pretty ++ "\n")
   IO.println s!"proof gate: {entries.size} theorems, {entries.size - refused} ok, {refused} refused"
+  if let some why := runProblem then
+    IO.eprintln s!"proof gate: FAIL: {why}"
+    return 1
   return if refused == 0 then 0 else 1

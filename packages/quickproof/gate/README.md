@@ -81,7 +81,25 @@ compiled `decide` of the goal and adds one axiom that states the result
 - Its type is exactly `@Eq Bool (@Decidable.decide P _) true`, where `P` is the theorem's own
   statement.
 
+The name and type only bind the axiom to its theorem. They do not decide whether it is true. The
+gate decides that itself: for every such axiom it accepts, it compiles `decide P` and runs it, the
+same way `native_decide` does (`Lean/Meta/Native.lean:44-71`), and the theorem is ok only when the
+result is `true`. So an axiom with the right name and type is refused when `P` is false, however
+it was declared.
+
 `sorryAx` and every other axiom are refused.
+
+### The package check
+
+Compiled evaluation can be changed by code in the package: a `@[csimp]` lemma swaps one function
+for another when code is compiled, and `@[implemented_by]` and `@[extern]` replace a function's
+compiled body. The gate's own evaluation uses the same compiled code, so it would agree with a
+false answer. `run.sh` passes the list of every module of the generator's Lean package (every
+`.lean` source outside `.lake`), and `ProofGate.lean` checks every declaration in those modules,
+not only the ones the theorems use. The run fails, and no theorem is ok, when a declaration:
+
+- depends on `sorryAx`; or
+- has `@[csimp]`, `@[implemented_by]` or `@[extern]`. The allowlist for these attributes is empty.
 
 A manifest that the program cannot read writes no file and fails the job. Examples are a wrong
 schema, a missing field, and a name listed twice.
@@ -121,7 +139,8 @@ does not skip comments. It fails the job in these cases:
 | the word `native_decide` | every Lean file except the manifest's theorem modules |
 | `skipKernelTC` | every file |
 | a `debug.` option | lakefiles |
-| a manifest module with no source file in the package | the manifest |
+| a symlink, to a file or a directory, or an entry that is not a regular file | every entry under the package folder |
+| a manifest module with no source file in the package, or whose path has a symlink component or resolves outside the folder | the manifest |
 
 The allowed options are `maxRecDepth`, `maxHeartbeats` and `synthInstance.maxHeartbeats`. They
 only raise elaboration limits, and generated `decide +kernel` proofs need them. None of them can
@@ -129,10 +148,13 @@ turn a check off. Every other option is refused, `debug.skipKernelTC` and `debug
 included. A change to either list is a gate-surface change.
 
 `implemented_by` and `extern` stay refused next to `native_decide`, because they would swap the
-compiled body that `native_decide` runs. The word `axiom` is refused because a hand-declared axiom
-with the right name and type would pass the gate's `native_decide` rule.
+compiled body that `native_decide` runs. The word `axiom` is refused because generated text never
+needs to declare an axiom. The guard does not follow symlinks, so it refuses them: a symlinked
+directory could hide a module from it.
 
-The guard reads text, so it can only keep a theorem from `proved`, never grant it. It does not see
+The guard is defence in depth. The decisions that make a theorem `proved` are in `ProofGate.lean`:
+its own evaluation of each `native_decide` result and its package check. The guard reads text, so
+it can only keep a theorem from `proved`, never grant it. It does not see
 an option that is set in another way, for example by code that runs at build time. The threat it
 covers is a generator that emits an escape by mistake. The generated text comes only from the
 pinned generator, so a hand-written forgery would have to come in through a pin bump, which is
@@ -182,7 +204,9 @@ scratch folder and runs `ProofGate.lean` on one module at a time.
 | a theorem added with `debug.skipKernelTC` | ok: this documents the limit, and the text guard refuses it |
 | `decide +kernel`, `decide +kernel` under `set_option maxRecDepth` and `maxHeartbeats`, `rfl`, a theorem that uses only the core axioms, `native_decide` on a claim | ok |
 | a theorem that reuses another theorem's `native_decide` result; a hand axiom with `bv_decide`'s name, or with the right name and another type | refused |
-| a hand axiom with `native_decide`'s name and type | ok: this documents the limit, and the text guard refuses the word `axiom` |
+| a `native_decide` result with the right name and type for a false claim, declared with the `axiom` keyword or from meta code without it | refused: the gate's own evaluation gives false |
+| the same, declared from meta code for a true claim | ok: the evaluation decides, not the spelling |
+| a package with a sorry-proved `@[csimp]` lemma; a package declaration with `@[implemented_by]`; a package declaration with `sorry` and no theorem listed | the run fails |
 | a manifest label that differs from the statement (H=8192 against H=256, another family); a statement not in claim form; a claim declared in a theorem module | refused |
 | `native_decide` on a false claim | fails to build |
 | an added axiom or `sorry` reached only through a lemma of an imported module, one or two steps away | refused for that axiom |
@@ -195,8 +219,9 @@ missing field, an empty run field, and `validate.py` on a record from another ru
 a clean copy of the fixtures that uses `maxRecDepth` and `maxHeartbeats`. It must refuse copies
 that add `debug.skipKernelTC`, `debug.byAsSorry`, `pp.all`, `native_decide` with
 `implemented_by`, `unsafe`, `extern`, `axiom`, `skipKernelTC` in a comment, or a lakefile `debug.`
-option. It must refuse `native_decide` outside a theorem module and pass it inside one. It must also
-refuse a theorem module with no source.
+option. It must refuse `native_decide` outside a theorem module and pass it inside one. It must
+refuse a symlinked directory, a symlinked file, a theorem module reached through a symlink, and a
+theorem module with no source.
 
 To run the tests locally, put Lean 4.32.2 on `PATH` and run `bash test-proofgate.sh`. To run the
 gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID` and
@@ -223,6 +248,7 @@ gate itself, also put Zig 0.17.1 on `PATH`, set `GATE_COMMIT_SHA`, `GATE_RUN_ID`
   this repository builds. The link from a theorem to the built artifact is the readers' job.
 - The Lean release itself is trusted, and so are its compiler and runtime: a `native_decide` proof
   is as sound as the compiled code that evaluated it (David's ruling).
-- The gate checks the name and type of a `native_decide` axiom, not that an evaluation produced
-  it. A hand-declared axiom with that name and type passes the gate. Only the text guard (the word
-  `axiom`) and the regeneration exclude it.
+- The gate evaluates each `native_decide` result with the same compiled code that produced it. The
+  package check refuses the ways the package itself can change that code (`@[csimp]`,
+  `@[implemented_by]`, `@[extern]`, `sorry`). Deliberate tampering inside the pinned tree in other
+  ways stays under the trust anchor above.

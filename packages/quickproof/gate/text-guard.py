@@ -9,13 +9,16 @@ pinned Lean library they import. MANIFEST is the theorem manifest. The guard fai
 - a Lean file contains one of REFUSED_WORDS (`native_decide` is allowed in manifest theorem
   modules only: the gate accepts a theorem's own native_decide axiom, see ProofGate.lean);
 - any file contains `skipKernelTC`, or a lakefile names a `debug.` option;
-- a manifest module has no source file under ROOT.
+- a manifest module has no source file under ROOT, or its path has a symlink component or
+  resolves outside ROOT;
+- any entry under ROOT is a symlink (to a file or a directory) or not a regular file.
 
 Build output in .lake/build is skipped. Comments are not skipped: a refused word in a comment
 fails too. The guard reads text, so a refusal can only keep a theorem from `proved`, never grant
 it. It does not see an option set any other way, for example by code that runs at build time.
 """
 import json
+import os
 import pathlib
 import re
 import sys
@@ -55,22 +58,47 @@ def file_problems(path, theorem_module):
     return out
 
 
+def module_source(root, m):
+    """The source file of module m under root, or None. Every path component from root down must
+    be a real directory or file (no symlink), and the file must resolve inside root."""
+    rel = pathlib.Path(*m.split(".")).with_suffix(".lean")
+    path = root
+    for part in rel.parts:
+        path = path / part
+        if path.is_symlink():
+            return None
+    real_root = root.resolve()
+    if not path.is_file() or real_root not in path.resolve().parents:
+        return None
+    return rel
+
+
 def problems(root, manifest):
     out = []
     with open(manifest, encoding="utf-8") as f:
         modules = sorted({t["module"] for t in json.load(f)["theorems"]})
     theorem_sources = set()
     for m in modules:
-        src = root.joinpath(*m.split(".")).with_suffix(".lean")
-        if src.is_symlink() or not src.is_file():
-            out.append(f"theorem module {m} has no source file in the regenerated tree")
+        rel = module_source(root, m)
+        if rel is None:
+            out.append(f"theorem module {m} has no source file inside the regenerated tree (or its path has a symlink)")
         else:
-            theorem_sources.add(src.relative_to(root))
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root)
-        if path.is_symlink() or not path.is_file() or is_build_output(rel):
-            continue
-        out += [f"{rel}: {p}" for p in file_problems(path, rel in theorem_sources)]
+            theorem_sources.add(rel)
+    # Every entry under root is read or refused: a symlink (to a file or a directory) is refused,
+    # because the guard does not follow it and could miss what it points to.
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        here = pathlib.Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if not is_build_output((here / d).relative_to(root)))
+        for name in sorted(dirnames + filenames):
+            path = here / name
+            rel = path.relative_to(root)
+            if path.is_symlink():
+                out.append(f"{rel}: is a symlink")
+            elif name in filenames and path.is_file():
+                out += [f"{rel}: {p}" for p in file_problems(path, rel in theorem_sources)]
+            elif name in filenames:
+                out.append(f"{rel}: is not a regular file")
+        dirnames[:] = [d for d in dirnames if not (here / d).is_symlink()]
     return out
 
 

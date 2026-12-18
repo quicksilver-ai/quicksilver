@@ -1,7 +1,7 @@
 -- Hand-declared axioms that imitate native_decide's, each for the false claim H = 3.
 -- `wrongName` uses bv_decide's name and `wrongType` the right name with another type: the gate
--- refuses both. `forged` has the right name and type: the gate gives ok, and only the text guard
--- (it refuses the word `axiom`) and the regeneration exclude it.
+-- refuses both. `forged` has the right name and type: the gate's own evaluation of its statement
+-- gives false, so it is refused too (the text guard also refuses the keyword).
 import Fixtures.Claim
 open Fixtures.Claim
 
