@@ -13,14 +13,13 @@ clang -std=c11 -Wall -Werror -I"$headers" scripts/mlx-abi-smoke.c \
 "$tmp/smoke"
 echo 'C consumer passed'
 clang -std=c11 -I"$headers" -Xclang -ast-dump=json -fsyntax-only scripts/mlx-abi-smoke.c > "$tmp/ast"
-nm -gU zig-out/lib/libquicksilver.dylib > "$tmp/nm"
+python3 scripts/abi/check-model.py --print-exports --exports-lib zig-out/lib/libquicksilver.dylib > "$tmp/exports"
 python3 - "$tmp" <<'PY'
 import json, pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 api = {node['name'] for node in json.loads((root/'ast').read_text())['inner']
        if node['kind'] == 'FunctionDecl' and node.get('name','').startswith('mlx_')}
-exports = {line.split()[-1][1:] for line in (root/'nm').read_text().splitlines()
-           if line.split() and line.split()[-1].startswith('_mlx_')}
+exports = {line.strip() for line in (root/'exports').read_text().splitlines() if line.strip()}
 print('Headers', len(api), 'exports', len(exports), 'shared', len(api & exports),
       'missing', len(api - exports), 'extensions', sorted(exports - api))
 expected = set(re.findall(r'"(mlx_\w+)"',pathlib.Path('src/mlx_compat/exports.zig').read_text()))
