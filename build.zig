@@ -1056,6 +1056,9 @@ pub fn build(b: *std.Build) void {
             .root_module = qpk_dep.module("quickpack_tests"),
         });
         const run_qpk = b.addRunArtifact(qpk_tests);
+        // quickpack-test reads repo manifests, recipes, and fixtures at run time without declaring
+        // them as build inputs, so it must never return a cached pass after a data-only edit.
+        run_qpk.has_side_effects = true;
         test_step.dependOn(&run_qpk.step);
         qpk_test_step.dependOn(&run_qpk.step);
     } else {
