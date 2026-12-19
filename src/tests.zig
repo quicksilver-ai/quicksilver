@@ -1668,7 +1668,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     // 2. SlabPool warmSpecs, acquire, evictToLimitLocked, freeImmediateLocked, reapCompletedLocked,
     //    clearCache, and deinit (with both completed cached and in-flight pending_free buffers).
-    var pool = try qs.SlabPool.init(std.testing.allocator, dev, queue);
+    const pool_hc = try qs.HoldContext.create();
+    defer pool_hc.destroy();
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, pool_hc);
     const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
     const warmed = pool.warmSpecs(&warm_specs, 64 * 1024);
     try std.testing.expectEqual(@as(usize, 2 * 4096), warmed);
@@ -1744,7 +1746,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     null_ctx.invalidateExternalRange(backing.ptr, backing.len);
     try std.testing.expectEqual(@as(usize, 0), null_ctx.wraps.count());
 
-    var null_pool = try qs.SlabPool.init(std.testing.allocator, null_dev, null_queue);
+    var null_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, null_dev, null_queue, pool_hc);
     const null_pb = try null_pool.acquire(4096);
     null_pool.release(null_pb);
     null_pool.clearCache();
@@ -1796,7 +1798,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         p_ctx.invalidateExternalRange(backing.ptr, backing.len);
         try std.testing.expectEqual(@as(usize, 0), p_ctx.wraps.count());
 
-        var p_pool = try qs.SlabPool.init(std.testing.allocator, p_dev, p_queue);
+        var p_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, p_dev, p_queue, pool_hc);
         const p_pb = try p_pool.acquire(4096);
         p_pool.release(p_pb);
         p_pool.clearCache();

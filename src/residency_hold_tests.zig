@@ -201,9 +201,10 @@ const FakeBackend = struct {
         _ = g_residency_commits.fetchAdd(1, .acq_rel);
     }
     fn bufferAlloc(_: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
-        const alloc_len: usize = if (g_virtual_alloc.load(.acquire)) 64 else @max(len, 16);
+        const is_virt = g_virtual_alloc.load(.acquire);
+        const alloc_len: usize = if (is_virt) 64 else @max(len, 16);
         const mem = std.heap.c_allocator.alloc(u8, alloc_len) catch return Error.OutOfMemory;
-        return .{ .raw = @ptrCast(mem.ptr), .host_ptr = mem.ptr, .len = @max(len, 16), .domain = domain };
+        return .{ .raw = @ptrCast(mem.ptr), .host_ptr = if (is_virt) null else mem.ptr, .len = @max(len, 16), .domain = domain };
     }
     fn bufferWrap(_: *anyopaque, ptr: *anyopaque, _: usize) Error!*anyopaque {
         return ptr;
@@ -1753,7 +1754,7 @@ test "residency #528: commitAsync waitForCapacity bounds in-flight CBs to MAX_IN
 
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda } };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
-    var pool = try qs.pool.SlabPool.init(std.testing.allocator, dev, stream);
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
     const PoolBox = struct {
@@ -2638,10 +2639,13 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
             FakeBackend.fireCb(raw_cb, 0);
             cb.release();
         }
-        pool.release(pb);
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
         const purge_before = FakeBackend.g_buf_purges.load(.acquire);
+        pool.release(pb);
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+
         _ = pool.setCacheLimit(0);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
         try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
@@ -2672,10 +2676,13 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
             FakeBackend.fireCb(raw_cb, 0);
             cb.release();
         }
-        pool.release(pb);
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
         const purge_before = FakeBackend.g_buf_purges.load(.acquire);
+        pool.release(pb);
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+
         pool.clearCache();
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
         try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
@@ -3074,8 +3081,11 @@ test "residency rev3.0 T9 (G038): faulted context refuses timeline reuse and dei
 
 // ── Test 36 (T10 / G039, V9): backpressure never waits on open uncommitted binds ──
 
-test "residency rev3.0 T10 (G039, V9): backpressure does not wait on open uncommitted binds or hang with only an open CB" {
+test "residency rev3.0 T10 (G039, V9): backpressure enters loop at >=16 MiB, waits only on committed CBs, never hangs on open CB" {
     FakeBackend.reset();
+    FakeBackend.g_virtual_alloc.store(true, .release);
+    defer FakeBackend.g_virtual_alloc.store(false, .release);
+
     const hc = try HoldContext.create();
     defer hc.destroy();
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
@@ -3084,24 +3094,65 @@ test "residency rev3.0 T10 (G039, V9): backpressure does not wait on open uncomm
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
-    var active_bytes = std.atomic.Value(usize).init(1024 * 1024);
-    var mem_limit = std.atomic.Value(usize).init(4096); // Way below active_bytes!
-    pool.setBackpressure(hc, &active_bytes, &mem_limit, null, null);
+    const FlushProbe = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn flush(_: *anyopaque) void {
+            _ = calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    FlushProbe.calls.store(0, .release);
 
-    // Bind a slab in an OPEN (uncommitted) CB and return it to MemPool (`open_holds == 1, inflight_handlers == 0`).
-    const pb_x = try pool.acquireForGpuTimeline(4096);
+    const BIG: usize = 16 * 1024 * 1024; // >= BACKPRESSURE_MIN_ALLOC_BYTES (16 MiB)
+    var active_bytes = std.atomic.Value(usize).init(64 * 1024 * 1024);
+    var mem_limit = std.atomic.Value(usize).init(16 * 1024 * 1024); // Strictly over pressure!
+    var dummy_ctx: u8 = 0;
+    pool.setBackpressure(hc, &active_bytes, &mem_limit, @ptrCast(&dummy_ctx), FlushProbe.flush);
+
+    // 10a. ONLY an open (uncommitted) CB holds a 16 MiB slab (`open_holds == 1, inflight_handlers == 0`).
+    //      A 16 MiB miss enters the backpressure loop, calls `flush_fn` once, sees `inflight_handlers == 0`,
+    //      and exits cleanly without waiting or hanging.
+    const pb_open = try pool.acquireForGpuTimeline(BIG);
     var cb_open = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
     const raw_cb_open = FakeBackend.g_last_cb.load(.acquire).?;
     defer std.heap.c_allocator.destroy(raw_cb_open);
-    var enc = try cb_open.beginCompute();
-    try enc.setTensor(try pb_x.buf.asTensor(&.{16}, .float32), 0);
-    pool.release(pb_x);
+    var enc_open = try cb_open.beginCompute();
+    try enc_open.setTensor(try pb_open.buf.asTensor(&.{16}, .float32), 0);
+    pool.release(pb_open);
 
-    // Acquiring under memory pressure with ONLY an open CB MUST NOT hang!
-    const pb_new = try pool.acquireForGpu(4096);
-    pool.release(pb_new);
+    FlushProbe.calls.store(0, .release);
+    const pb_a = try pool.acquireForGpu(BIG);
+    pool.release(pb_a);
+    try std.testing.expectEqual(@as(u32, 1), FlushProbe.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), pool.backpressureWaitCount());
 
-    enc.end();
+    // 10b. With BOTH `cb_open` still open (`open_holds == 1`) AND a committed in-flight CB (`inflight_handlers == 1`),
+    //      a 16 MiB miss waits ONLY for the committed CB's drop and does NOT hang on `cb_open`!
+    pool.clearCache();
+    const worker = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(worker);
+    FakeBackend.g_wait_delay_us.store(10_000, .release);
+
+    const pb_inflight = try pool.acquireForGpuTimeline(BIG);
+    var cb_in = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb_in = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_in);
+    {
+        var enc_in = try cb_in.beginCompute();
+        try enc_in.setTensor(try pb_inflight.buf.asTensor(&.{16}, .float32), 0);
+        enc_in.end();
+    }
+    try cb_in.commitAsync();
+    pool.release(pb_inflight);
+    pool.clearCache(); // drop into inflight_dead_bytes so acquireForGpu must miss & wait
+
+    const pb_b = try pool.acquireForGpu(BIG);
+    pool.release(pb_b);
+    try std.testing.expect(pool.backpressureWaitCount() >= 1);
+    try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+    try std.testing.expectEqual(@as(u32, 1), pb_open.buf.ownerHold().?.openCount());
+
+    cb_in.release();
+    enc_open.end();
     cb_open.release();
 }
 
@@ -3175,4 +3226,174 @@ test "residency rev3.0 T12 (V12): MemPool pins MAX_STREAMS == 1 at comptime" {
         std.debug.assert(qs.pool.MAX_STREAMS == 1);
     }
     try std.testing.expectEqual(@as(usize, 1), qs.pool.MAX_STREAMS);
+}
+
+// ── Test 39 (Rule 5a / kills mutants v6 & v6b): inflight_dead_bytes enforces both pressure check and pool budget ──
+
+test "residency rev3.0 Rule 5a: inflight_dead_bytes triggers backpressure wait on both memory_limit (v6) and pool budget (v6b)" {
+    const MiB: usize = 1024 * 1024;
+
+    // Subcase A (kills v6): `active_bytes + miss <= memory_limit`, pool budget is huge, ONLY
+    // `inflight_dead_bytes` pushes `active + dead + miss > memory_limit`. Backpressure MUST wait.
+    {
+        FakeBackend.reset();
+        FakeBackend.g_virtual_alloc.store(true, .release);
+        defer FakeBackend.g_virtual_alloc.store(false, .release);
+
+        const worker = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(worker);
+        FakeBackend.g_wait_delay_us.store(10_000, .release);
+
+        const hc = try HoldContext.create();
+        defer hc.destroy();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+        defer pool.deinit();
+        _ = pool.setCacheLimit(512 * MiB); // Large budget so `live_pooled + dead <= target` is always false
+
+        var active_bytes = std.atomic.Value(usize).init(0);
+        var mem_limit = std.atomic.Value(usize).init(40 * MiB);
+        pool.setBackpressure(hc, &active_bytes, &mem_limit, null, null);
+
+        // Pin a 32 MiB slab in an in-flight CB, then drop it from MemPool -> 32 MiB dead bytes, 0 pooled.
+        const pb_dead = try pool.acquireForGpuTimeline(32 * MiB);
+        var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        {
+            var enc = try cb.beginCompute();
+            try enc.setTensor(try pb_dead.buf.asTensor(&.{16}, .float32), 0);
+            enc.end();
+        }
+        try cb.commitAsync();
+        defer {
+            hc.waitForInflightHandlers();
+            cb.release();
+        }
+        pool.release(pb_dead);
+        pool.clearCache();
+        try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+        try std.testing.expectEqual(@as(usize, 32 * MiB), hc.inflightDeadBytes());
+
+        // 16 MiB miss: `0 + 16 MiB <= 40 MiB`, but `0 + 32 MiB + 16 MiB = 48 MiB > 40 MiB` -> MUST wait!
+        const pb_new = try pool.acquireForGpu(16 * MiB);
+        pool.release(pb_new);
+        try std.testing.expect(pool.backpressureWaitCount() >= 1);
+        try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
+    }
+
+    // Subcase B (kills v6b): `memory_limit == 0` (pressure check disabled), `live_pooled == 0 <= target`,
+    // ONLY `inflight_dead_bytes` pushes `live_pooled + dead > target`. Backpressure MUST wait.
+    {
+        FakeBackend.reset();
+        FakeBackend.g_virtual_alloc.store(true, .release);
+        defer FakeBackend.g_virtual_alloc.store(false, .release);
+
+        const worker = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(worker);
+        FakeBackend.g_wait_delay_us.store(10_000, .release);
+
+        const hc = try HoldContext.create();
+        defer hc.destroy();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+        defer pool.deinit();
+        _ = pool.setCacheLimit(40 * MiB); // For a 16 MiB miss, target = 24 MiB
+
+        var active_bytes = std.atomic.Value(usize).init(0);
+        var mem_limit = std.atomic.Value(usize).init(0); // Pressure check disabled; isolates pool budget!
+        pool.setBackpressure(hc, &active_bytes, &mem_limit, null, null);
+
+        const pb_dead = try pool.acquireForGpuTimeline(32 * MiB);
+        var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        {
+            var enc = try cb.beginCompute();
+            try enc.setTensor(try pb_dead.buf.asTensor(&.{16}, .float32), 0);
+            enc.end();
+        }
+        try cb.commitAsync();
+        defer {
+            hc.waitForInflightHandlers();
+            cb.release();
+        }
+        pool.release(pb_dead);
+        pool.clearCache();
+        try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+        try std.testing.expectEqual(@as(usize, 32 * MiB), hc.inflightDeadBytes());
+
+        // 16 MiB miss: `live_pooled (0) <= target (24 MiB)`, but `0 + 32 MiB > 24 MiB` -> MUST wait!
+        const pb_new = try pool.acquireForGpu(16 * MiB);
+        pool.release(pb_new);
+        try std.testing.expect(pool.backpressureWaitCount() >= 1);
+        try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
+    }
+}
+
+// ── Test 40 (Rule 2 / V2 headless, kills mutant v5 in CI): wrapPooledBox binds BufferHold, not box.hold ──
+
+test "residency rev3.0 Rule 2 (V2 headless): wrapPooledBox binds slab BufferHold so CPU release returns slab for FIFO reuse while CB holds buffer" {
+    FakeBackend.reset();
+    FakeBackend.g_virtual_alloc.store(true, .release);
+    defer FakeBackend.g_virtual_alloc.store(false, .release);
+
+    const hc = try HoldContext.create();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    const ctx_val: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+        .hold_ctx = hc,
+    };
+    const rt = try qs.mlx.slice_a_test.createHeadlessRuntimeForTest(ctx_val);
+    defer qs.mlx.slice_a_test.destroyHeadlessRuntimeForTest(rt);
+
+    const pool = qs.mlx.slice_a_test.runtimePoolForTest(rt);
+    pool.clearCache();
+    _ = pool.setCacheLimit(64 * 1024 * 1024);
+
+    const pb = try pool.acquireForGpuTimeline(4096);
+    const slab_raw = pb.buf.raw;
+    const slab_cap = pb.capacity;
+    const slab_hold = pb.buf.ownerHold().?;
+
+    var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    var box: *@import("quicksilver").mlx.ArrayBox = undefined;
+    {
+        var enc = try cb.beginCompute();
+        box = try qs.mlx.slice_a_test.wrapPooledBoxAndBindForTest(rt, pb, &enc);
+        enc.end();
+    }
+    try cb.commitAsync();
+    defer {
+        FakeBackend.fireCb(raw_cb, 0);
+        cb.release();
+    }
+
+    // CPU refcount drops to 0 while `cb` is still in flight.
+    // Under Rule 2 (`tensor.owner = pb.buf.ownerHold()`): `ArrayBox.dropHold` fires immediately,
+    // returning `pb` to MemPool while `cb` still holds `slab_hold` (`gpuCount == 1`).
+    // Under mutant v5 (`tensor.owner = &box.hold`): `cb` pins `box.hold`, so `dropHold` does NOT
+    // run, `slab_hold.gpuCount() == 0`, `pool.pooledBytes() == 0`, and FIFO reuse misses!
+    qs.mlx.slice_a_test.releaseArrayBoxForTest(box);
+    try std.testing.expectEqual(@as(u32, 1), slab_hold.gpuCount());
+    try std.testing.expectEqual(slab_cap, pool.pooledBytes());
+
+    const pb_reused = try pool.acquireForGpuTimeline(4096);
+    defer pool.release(pb_reused);
+    try std.testing.expectEqual(slab_raw, pb_reused.buf.raw);
+
+    FakeBackend.fireCb(raw_cb, 0);
+    try std.testing.expectEqual(@as(u32, 0), slab_hold.gpuCount());
 }

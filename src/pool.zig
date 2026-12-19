@@ -198,9 +198,9 @@ pub const SlabPool = struct {
     dev: device.Device,
     queue: device.Stream,
     event: device.Event,
-    /// Owning `HoldContext` for all slabs allocated by this MemPool (Rule 6 / V3: never the
-    /// static fallback when constructed by a `Runtime`/`Context`).
-    alloc_hold_ctx: *hold.HoldContext = hold.fallbackContext(),
+    /// Owning `HoldContext` for all slabs allocated by this MemPool (Rule 6 / V3: mandatory
+    /// per-Context `HoldContext`, never defaulted to the process-wide static fallback).
+    alloc_hold_ctx: *hold.HoldContext,
     hold_ctx: ?*hold.HoldContext = null,
     active_bytes_ptr: ?*const std.atomic.Value(usize) = null,
     memory_limit_ptr: ?*const std.atomic.Value(usize) = null,
@@ -212,18 +212,6 @@ pub const SlabPool = struct {
     backpressure_wait_count: u64 = 0,
     lru_counter: u64 = 0,
     buckets: [NUM_CLASSES]std.ArrayListUnmanaged(BucketEntry) = @splat(.empty),
-
-    pub fn init(allocator: std.mem.Allocator, dev: device.Device, queue: device.Stream) types.Error!SlabPool {
-        const ev = try dev.createEvent();
-        return .{
-            .allocator = allocator,
-            .dev = dev,
-            .queue = queue,
-            .event = ev,
-            .alloc_hold_ctx = hold.fallbackContext(),
-            .max_pool_bytes = resolveDefaultMaxPoolBytes(),
-        };
-    }
 
     pub fn initWithHoldContext(
         allocator: std.mem.Allocator,
@@ -276,19 +264,11 @@ pub const SlabPool = struct {
             std.debug.assert(hc.inflightHandlers() == 0);
         }
         _ = std.c.pthread_mutex_lock(&self.mu);
-        var batch: [64]buffer.Buffer = undefined;
-        var purge_ok: [64]bool = undefined;
-        var batch_len: usize = 0;
-        var evicted_residency = false;
-
         for (&self.buckets) |*bucket| {
             for (bucket.items) |*ent| {
-                self.releaseOrDeferSlabLocked(&ent.buf, &batch, &purge_ok, &batch_len, &evicted_residency);
+                self.releaseSlabLocked(&ent.buf);
             }
             bucket.deinit(self.allocator);
-        }
-        if (batch_len > 0 or evicted_residency) {
-            self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
         }
         self.live_pooled_bytes = 0;
         self.event.deinit();
@@ -344,6 +324,13 @@ pub const SlabPool = struct {
             return h.foreignCount() == 0;
         }
         return h.isIdle();
+    }
+
+    /// Single owner predicate deciding whether MemPool may synchronously evict, purge, and free
+    /// a slab now (Residency rev 3.0 Rule 5): sole reference (`refCount() == 1`) and GPU-idle.
+    inline fn isSlabSoleIdleForFree(buf: *const buffer.Buffer) bool {
+        const h = buf.ownerHold() orelse return true;
+        return h.refCount() == 1 and h.isIdle();
     }
 
     inline fn isAvoided(raw: *anyopaque, avoid_a: []const *anyopaque, avoid_b: []const *anyopaque) bool {
@@ -584,7 +571,7 @@ pub const SlabPool = struct {
             local_pb.capacity <= self.max_pool_bytes;
 
         if (!is_poolable) {
-            self.freeOrDeferSingleLocked(&local_pb.buf);
+            self.releaseSlabLocked(&local_pb.buf);
             return;
         }
 
@@ -594,7 +581,7 @@ pub const SlabPool = struct {
         }
 
         if (self.live_pooled_bytes > target) {
-            self.freeOrDeferSingleLocked(&local_pb.buf);
+            self.releaseSlabLocked(&local_pb.buf);
             return;
         }
 
@@ -605,7 +592,7 @@ pub const SlabPool = struct {
             .lru_seq = self.lru_counter,
         };
         self.buckets[local_pb.class_idx].append(self.allocator, entry) catch {
-            self.freeOrDeferSingleLocked(&local_pb.buf);
+            self.releaseSlabLocked(&local_pb.buf);
             return;
         };
         self.live_pooled_bytes += local_pb.capacity;
@@ -617,19 +604,12 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
-        var batch: [64]buffer.Buffer = undefined;
-        var purge_ok: [64]bool = undefined;
-        var batch_len: usize = 0;
-        var evicted_residency = false;
         for (&self.buckets) |*bucket| {
             while (bucket.pop()) |ent_val| {
                 var ent = ent_val;
                 self.live_pooled_bytes -= ent.capacity;
-                self.releaseOrDeferSlabLocked(&ent.buf, &batch, &purge_ok, &batch_len, &evicted_residency);
+                self.releaseSlabLocked(&ent.buf);
             }
-        }
-        if (batch_len > 0 or evicted_residency) {
-            self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
         }
     }
 
@@ -770,81 +750,18 @@ pub const SlabPool = struct {
         return self.queue.supportsResidency() and byte_len <= RESIDENCY_MAX_BYTES;
     }
 
-    /// Release MemPool's reference on a single slab (unpooled >1 GiB, over-budget, or OOM).
-    /// Idle slabs with sole reference are evicted, purged, and freed immediately; busy slabs
-    /// are NEVER purged, count into `HoldContext.inflight_dead_bytes` (with `Hold.counted` set
-    /// before releasing — zero race), and defer residency eviction + free to `BufferHold.drop`.
-    fn freeOrDeferSingleLocked(self: *SlabPool, buf: *buffer.Buffer) void {
-        const is_sole_idle = if (buf.ownerHold()) |h| (h.refCount() == 1 and h.isIdle()) else true;
-        if (is_sole_idle) {
-            buf.setResidencyQueue(null);
-            if (self.shouldRegisterResidency(buf.len)) {
-                self.queue.evictBufferResident(buf.raw);
-                self.queue.commitResidency();
-            }
-            if (self.dev.supportsBufferPurge()) {
-                self.dev.purgeBuffer(buf.raw);
-            }
-            buf.deinit();
+    /// Single owner of MemPool slab release/eviction (Residency rev 3.0 Rule 5/5a):
+    /// sole-idle slabs route through `Buffer.deinitSoleIdlePurge` (which evicts residency via
+    /// the single `BufferHold.evictResidencyOnce` owner, purges, and frees); busy slabs are
+    /// NEVER purged, mark `Hold.counted` + add `inflight_dead_bytes` before `buf.deinit()`,
+    /// and defer residency eviction + free to `BufferHold.drop`.
+    fn releaseSlabLocked(_: *SlabPool, buf: *buffer.Buffer) void {
+        if (isSlabSoleIdleForFree(buf)) {
+            buf.deinitSoleIdlePurge();
         } else {
             if (buf.ownerHold()) |h| {
                 h.counted.store(true, .release);
                 h.ctx.addInflightDeadBytes(buf.len);
-            }
-            buf.deinit();
-        }
-    }
-
-    /// Batched variant of `freeOrDeferSingleLocked` for `evictToLimitLocked`, `clearCache`, and
-    /// `deinit`: batches residency removal + purge + release for sole-idle slabs while busy slabs
-    /// defer to `BufferHold.drop` without ever purging.
-    fn releaseOrDeferSlabLocked(
-        self: *SlabPool,
-        buf: *buffer.Buffer,
-        batch: *[64]buffer.Buffer,
-        purge_ok: *[64]bool,
-        batch_len: *usize,
-        evicted_residency: *bool,
-    ) void {
-        const is_sole_idle = if (buf.ownerHold()) |h| (h.refCount() == 1 and h.isIdle()) else true;
-        if (is_sole_idle) {
-            buf.setResidencyQueue(null);
-            if (self.shouldRegisterResidency(buf.len)) {
-                self.queue.evictBufferResident(buf.raw);
-                evicted_residency.* = true;
-            }
-            batch[batch_len.*] = buf.*;
-            purge_ok[batch_len.*] = self.dev.supportsBufferPurge();
-            batch_len.* += 1;
-            if (batch_len.* == batch.len) {
-                self.flushReleaseBatchLocked(batch[0..batch_len.*], purge_ok[0..batch_len.*], evicted_residency);
-                batch_len.* = 0;
-            }
-        } else {
-            if (buf.ownerHold()) |h| {
-                h.counted.store(true, .release);
-                h.ctx.addInflightDeadBytes(buf.len);
-            }
-            buf.deinit();
-        }
-    }
-
-    /// Commit any staged residency removals STRICTLY BEFORE calling `dev.purgeBuffer`
-    /// (`MTLPurgeableStateEmpty`) and `buf.deinit()`, so a buffer is never purged while still
-    /// committed in an active queue's residency set.
-    fn flushReleaseBatchLocked(
-        self: *SlabPool,
-        batch: []buffer.Buffer,
-        purge_ok: []const bool,
-        evicted_residency: *bool,
-    ) void {
-        if (evicted_residency.*) {
-            self.queue.commitResidency();
-            evicted_residency.* = false;
-        }
-        for (batch, 0..) |*buf, idx| {
-            if (purge_ok[idx]) {
-                self.dev.purgeBuffer(buf.raw);
             }
             buf.deinit();
         }
@@ -858,10 +775,6 @@ pub const SlabPool = struct {
     /// without purging.
     fn evictToLimitLocked(self: *SlabPool, target_bytes: usize) void {
         const HUGE_EVICT_MIN_BYTES: usize = 64 * 1024 * 1024;
-        var batch: [64]buffer.Buffer = undefined;
-        var purge_ok: [64]bool = undefined;
-        var batch_len: usize = 0;
-        var evicted_residency = false;
         while (self.live_pooled_bytes > target_bytes) {
             var best_huge_class: ?usize = null;
             var best_huge_idx: usize = 0;
@@ -894,10 +807,7 @@ pub const SlabPool = struct {
             const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
             var ent = self.buckets[cidx].swapRemove(victim_idx);
             self.live_pooled_bytes -= ent.capacity;
-            self.releaseOrDeferSlabLocked(&ent.buf, &batch, &purge_ok, &batch_len, &evicted_residency);
-        }
-        if (batch_len > 0 or evicted_residency) {
-            self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
+            self.releaseSlabLocked(&ent.buf);
         }
     }
 };

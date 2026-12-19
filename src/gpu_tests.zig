@@ -3005,7 +3005,7 @@ test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 
 test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_pool hits" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     // budget == 0 is a strict no-op.
@@ -3057,7 +3057,7 @@ test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_
 test "gpu: SlabPool custom warmSpecs respects counts, budget, and cache limit" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     const specs = [_]qs.SlabPool.WarmSpec{
@@ -3097,7 +3097,7 @@ test "gpu: SlabPool custom warmSpecs respects counts, budget, and cache limit" {
     try std.testing.expect(b1.from_pool);
 
     // Verify `max_pool_bytes` cap is strictly respected even when `budget_bytes` is larger.
-    var capped = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var capped = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer capped.deinit();
     _ = capped.setCacheLimit(3 * 1024 * 1024);
     const cap_specs = [_]qs.SlabPool.WarmSpec{
@@ -3240,7 +3240,7 @@ test "gpu: Wave 20 SlabPool purge-on-evict, hold-based backpressure, and residen
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     const MiB: usize = 1024 * 1024;
@@ -3312,7 +3312,7 @@ test "gpu: Wave 20 SlabPool purge-on-evict, hold-based backpressure, and residen
     try std.testing.expectEqual(s_held.buf.raw, s4.buf.raw);
 
     // Verify `topUpSpecs` sums colliding same-class specs minus initial existing slabs.
-    var topup = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var topup = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer topup.deinit();
     _ = topup.warmSpecs(&.{.{ .bytes = 1 * MiB, .count = 1 }}, 8 * MiB);
     // Both 900 KiB and 1 MiB round to the 1 MiB class; total target = 2 + 3 = 5, existing = 1 -> need 4.
@@ -3346,7 +3346,7 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
 
     // 1. Huge-first eviction: an older 1 MiB small slab MUST survive when a newer 64 MiB huge
     //    slab is evicted to satisfy a 32 MiB cache limit.
-    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
     _ = pool.setCacheLimit(96 * MiB);
 

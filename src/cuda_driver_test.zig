@@ -21,7 +21,9 @@ test "CUDA driver: allocations, copies, and NVRTC compile work; commits refuse c
     std.debug.print("CUDA device: {s}\n", .{dev.info.name()});
     var stream = try dev.createStream();
     defer stream.deinit();
-    var pool = try qs.SlabPool.init(std.testing.allocator, dev, stream);
+    const hc = try HoldContext.create();
+    defer hc.destroy();
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
     try expectError(error.UnsupportedOperation, dev.compileKernel(.msl, "", "bad", .fast));
     try expectError(error.PipelineCompileFailed, dev.compileKernel(.cuda_c, "broken CUDA", "bad", .fast));
@@ -51,8 +53,6 @@ test "CUDA driver: allocations, copies, and NVRTC compile work; commits refuse c
 
     // D3: built-in CUDA refuses commitAsync and commitAndWait with UnsupportedOperation,
     // leaving 0 open holds, 0 GPU holds, 0 in-flight handlers, and 0 leaked CmdState slots.
-    const hc = try HoldContext.create();
-    defer hc.destroy();
     const slots_before = qs.encoder.cmdStatesLiveCountForTest();
     const tt = qs.op_contract.mintTestTicket();
     {

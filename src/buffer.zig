@@ -28,18 +28,25 @@ pub const BufferHold = struct {
     len: usize = 0,
     residency_queue_raw: ?*anyopaque = null,
 
-    fn drop(h: *Hold) void {
-        const self: *BufferHold = @fieldParentPtr("hold", h);
-        if (self.hold.counted.load(.acquire)) {
-            self.hold.ctx.subInflightDeadBytes(self.len);
-        }
+    /// Single owner of buffer residency eviction (ordered `residency_mu -> rs->mu`, never holding
+    /// `hc.mu`). Idempotent: clears `residency_queue_raw` so a buffer is evicted at most once.
+    fn evictResidencyOnce(self: *BufferHold) void {
         if (self.residency_queue_raw) |qraw| {
+            self.residency_queue_raw = null;
             if (self.vt.residencyRemove) |rm| {
                 if (self.vt.residencyCommit) |cm| {
                     self.hold.ctx.evictResidencyIfOpen(qraw, self.raw, rm, cm);
                 }
             }
         }
+    }
+
+    fn drop(h: *Hold) void {
+        const self: *BufferHold = @fieldParentPtr("hold", h);
+        if (self.hold.counted.load(.acquire)) {
+            self.hold.ctx.subInflightDeadBytes(self.len);
+        }
+        self.evictResidencyOnce();
         self.vt.bufferRelease(self.raw);
         std.heap.c_allocator.destroy(self);
     }
@@ -122,6 +129,20 @@ pub const Buffer = struct {
         }
         self.len = 0;
         self.ptr = null;
+    }
+
+    /// Synchronously evict residency (via the single `BufferHold.evictResidencyOnce` owner),
+    /// purge backing pages if supported (strictly after residency commit), and drop the sole ref.
+    /// Caller MUST have verified sole-idle ownership (`refCount() == 1 and isIdle()`).
+    pub fn deinitSoleIdlePurge(self: *Buffer) void {
+        if (self.hold) |bh| {
+            std.debug.assert(bh.hold.refCount() == 1 and bh.hold.isIdle());
+            bh.evictResidencyOnce();
+        }
+        if (self.vt.bufferPurge) |purge| {
+            purge(self.raw);
+        }
+        self.deinit();
     }
 
     pub fn retainRaw(self: Buffer) ?*anyopaque {

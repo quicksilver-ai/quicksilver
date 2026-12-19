@@ -1960,6 +1960,7 @@ const Runtime = struct {
     }
 
     fn deinitInPlace(self: *Runtime) void {
+        root.lifecycle.hold.dumpMemDiagOnce();
         self.pool.setBackpressure(null, null, null, null, null);
         // 1. Stop new commits.
         self.shutting_down.store(true, .release);
@@ -12277,6 +12278,45 @@ pub const slice_a_test = struct {
         try rt.initInPlace(ctx_val);
         defer rt.deinitInPlace();
         return rt.streams[0].residency_stream;
+    }
+
+    pub fn createHeadlessRuntimeForTest(ctx_val: root.Context) ext.Error!*Runtime {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const rt = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
+        errdefer std.heap.c_allocator.destroy(rt);
+        try rt.initInPlace(ctx_val);
+        return rt;
+    }
+
+    pub fn destroyHeadlessRuntimeForTest(rt: *Runtime) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        rt.deinitInPlace();
+        std.heap.c_allocator.destroy(rt);
+    }
+
+    pub fn runtimePoolForTest(rt: *Runtime) *root.pool.SlabPool {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        return &rt.pool;
+    }
+
+    /// Headless Rule-2 (V2) verification: invokes the real `wrapPooledBox` and binds
+    /// `box.tensor` onto `enc` so headless CI tests can verify `box.release()` returns the slab
+    /// to MemPool immediately while the CB retains `pb.buf.ownerHold()` (kills mutant v5).
+    pub fn wrapPooledBoxAndBindForTest(
+        rt: *Runtime,
+        pb: root.pool.PooledBuf,
+        enc: *root.Encoder,
+    ) ext.Error!*ArrayBox {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const box = try wrapPooledBox(rt, pb, &.{16}, .float32);
+        errdefer box.release();
+        try enc.setTensor(box.tensor, 0);
+        return box;
+    }
+
+    pub fn releaseArrayBoxForTest(box: *ArrayBox) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        box.release();
     }
 
     pub fn deinit(self: *EpochStream) void {

@@ -132,9 +132,10 @@ pub const Hold = struct {
         return self.open_holds.load(.acquire) == 0 and self.gpu_holds.load(.acquire) == 0;
     }
 
-    /// Called by `CommandBuffer` when a resource is first added to a recording/encoding CB.
+    /// Called by `HoldList` when a resource is first added to a recording/encoding CB.
     /// Foreign (non-timeline) CBs also raise `foreign_holds` until completion/abort.
-    pub fn acquireOpenWithKind(self: *Hold, is_timeline: bool) void {
+    /// Private so external callers cannot pass a literal `true` to bypass `MP-2`.
+    fn acquireOpenWithKind(self: *Hold, is_timeline: bool) void {
         self.retain();
         _ = self.open_holds.fetchAdd(1, .acq_rel);
         if (!is_timeline) {
@@ -146,8 +147,8 @@ pub const Hold = struct {
         self.acquireOpenWithKind(false);
     }
 
-    /// Called by `CommandBuffer.release` when an uncommitted CB is discarded.
-    pub fn releaseOpenWithKind(self: *Hold, is_timeline: bool) void {
+    /// Called by `HoldList.releaseAllOpen` when an uncommitted CB is discarded.
+    fn releaseOpenWithKind(self: *Hold, is_timeline: bool) void {
         const prev = self.open_holds.fetchSub(1, .acq_rel);
         std.debug.assert(prev > 0);
         if (!is_timeline) {
@@ -173,7 +174,7 @@ pub const Hold = struct {
     /// Returns `true` if `gpu_holds` reached 0 (caller wakes `self.ctx`).
     /// Note: `self` may be freed by `self.release()` if this was the last reference, so callers
     /// must capture and retain `self.ctx` BEFORE calling `releaseGpuWithKind()`.
-    pub fn releaseGpuWithKind(self: *Hold, is_timeline: bool) bool {
+    fn releaseGpuWithKind(self: *Hold, is_timeline: bool) bool {
         const prev_gpu = self.gpu_holds.fetchSub(1, .acq_rel);
         std.debug.assert(prev_gpu > 0);
         if (!is_timeline) {
@@ -224,6 +225,7 @@ pub const HoldContext = struct {
     inflight_dead_bytes: std.atomic.Value(usize) = .init(0),
 
     pub fn create() Error!*HoldContext {
+        registerDiagAtexit();
         const hc = std.heap.c_allocator.create(HoldContext) catch return Error.OutOfMemory;
         hc.* = .{};
         return hc;
@@ -248,7 +250,8 @@ pub const HoldContext = struct {
     }
 
     pub fn addInflightDeadBytes(self: *HoldContext, bytes: usize) void {
-        _ = self.inflight_dead_bytes.fetchAdd(bytes, .acq_rel);
+        const cur = self.inflight_dead_bytes.fetchAdd(bytes, .acq_rel) + bytes;
+        _ = g_diag_dead_bytes_hwm.fetchMax(cur, .monotonic);
     }
 
     pub fn subInflightDeadBytes(self: *HoldContext, bytes: usize) void {
@@ -323,8 +326,11 @@ pub const HoldContext = struct {
                 }
             }
         } else {
-            while (self.inflight_handlers > MAX_INFLIGHT_CBS) {
-                _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+            if (self.inflight_handlers > MAX_INFLIGHT_CBS) {
+                _ = g_diag_wait_cap_blocks.fetchAdd(1, .monotonic);
+                while (self.inflight_handlers > MAX_INFLIGHT_CBS) {
+                    _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+                }
             }
         }
     }
@@ -345,7 +351,10 @@ pub const HoldContext = struct {
         self.retain();
         _ = std.c.pthread_mutex_lock(&self.mu);
         self.inflight_handlers += 1;
+        const depth = self.inflight_handlers;
         _ = std.c.pthread_mutex_unlock(&self.mu);
+        _ = g_diag_committed_cbs.fetchAdd(1, .monotonic);
+        _ = g_diag_inflight_hwm.fetchMax(depth, .monotonic);
     }
 
     /// Notify reuse/backpressure waiters after a batch of holds has been dropped.
@@ -579,3 +588,46 @@ pub const HoldList = struct {
         }
     }
 };
+
+// ── Lightweight process-wide `[qs-mem-diag]` high-water counters (zero new types, non-test only) ──
+
+extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+
+var g_diag_atexit_registered: std.atomic.Value(bool) = .init(false);
+var g_diag_dumped: std.atomic.Value(bool) = .init(false);
+var g_diag_dead_bytes_hwm: std.atomic.Value(usize) = .init(0);
+var g_diag_inflight_hwm: std.atomic.Value(u32) = .init(0);
+var g_diag_committed_cbs: std.atomic.Value(u64) = .init(0);
+var g_diag_wait_cap_blocks: std.atomic.Value(u64) = .init(0);
+
+fn registerDiagAtexit() void {
+    if (comptime builtin.is_test) return;
+    if (!g_diag_atexit_registered.swap(true, .acq_rel)) {
+        _ = atexit(&dumpDiagOnceC);
+    }
+}
+
+fn dumpDiagOnceC() callconv(.c) void {
+    dumpMemDiagOnce();
+}
+
+/// Print MemPool dead-bytes high-water and in-flight CB depth counters once at runtime teardown or
+/// process exit in non-test builds.
+pub fn dumpMemDiagOnce() void {
+    if (comptime builtin.is_test) return;
+    const cbs = g_diag_committed_cbs.load(.monotonic);
+    const dead_hwm = g_diag_dead_bytes_hwm.load(.monotonic);
+    if (cbs == 0 and dead_hwm == 0) return;
+    if (g_diag_dumped.swap(true, .acq_rel)) return;
+    const dead_mib = @as(f64, @floatFromInt(dead_hwm)) / (1024.0 * 1024.0);
+    std.debug.print(
+        "[qs-mem-diag] MemPool: dead_pinned_hwm={d:.1} MiB ({d} B) | CBs: committed={d} inflight_hwm={d} wait_cap_blocks={d}\n",
+        .{
+            dead_mib,
+            dead_hwm,
+            cbs,
+            g_diag_inflight_hwm.load(.monotonic),
+            g_diag_wait_cap_blocks.load(.monotonic),
+        },
+    );
+}
