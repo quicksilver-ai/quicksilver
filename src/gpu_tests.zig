@@ -5338,68 +5338,59 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
 
     // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
     const bundle: qs.KernelBundle = .{
-        .fn_name_z = "qs_embed_take_f32",
+        .fn_name_z = "qs_rms_norm_f32",
         .metallib_binary = metallib,
         .math_mode = .fast,
     };
     var pipe = try ctx.dev.compileBundle(bundle);
     defer pipe.deinit();
 
-    const EmbedParams = extern struct {
+    const RmsNormParams = extern struct {
         M: u32,
         H: u32,
-        V: u32,
-        tile_copies: u32,
+        eps: f32,
+        has_weight: u32,
     };
     var arena = try ctx.createArena(1024 * 1024);
     defer arena.deinit();
 
-    const v_rows: usize = 4;
-    const h_cols: usize = 8;
-    const m_ids: usize = 3;
-    const table = try arena.allocTensor(&.{ @intCast(v_rows), @intCast(h_cols) }, .float32);
-    const ids = try arena.allocTensor(&.{@intCast(m_ids)}, .int32);
-    const out = try arena.allocTensor(&.{ @intCast(m_ids), @intCast(h_cols) }, .float32);
+    const m_rows: usize = 2;
+    const h_cols: usize = 4;
+    const x = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(h_cols) }, .float32);
+    const w = try arena.allocTensor(&.{@intCast(h_cols)}, .float32);
+    const out = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(h_cols) }, .float32);
 
-    const table_s = table.hostSlice(f32).?;
-    for (0..v_rows) |r| {
-        for (0..h_cols) |c| {
-            table_s[r * h_cols + c] = @as(f32, @floatFromInt(r)) * 10.0 + @as(f32, @floatFromInt(c)) + 0.5;
-        }
-    }
-    const ids_s = ids.hostSlice(i32).?;
-    ids_s[0] = 2;
-    ids_s[1] = -1; // wraps to V - 1 = 3
-    ids_s[2] = 0;
+    // Exact power-of-two RMS: row 0 = [2,2,2,2] (inv_rms = 0.5), row 1 = [-4,4,-4,4] (inv_rms = 0.25).
+    const x_s = x.hostSlice(f32).?;
+    @memcpy(x_s[0..4], &[_]f32{ 2.0, 2.0, 2.0, 2.0 });
+    @memcpy(x_s[4..8], &[_]f32{ -4.0, 4.0, -4.0, 4.0 });
+    const w_s = w.hostSlice(f32).?;
+    @memcpy(w_s[0..4], &[_]f32{ 2.0, 4.0, 0.5, -1.0 });
     @memset(out.hostSlice(f32).?, -999.0);
 
-    const params: EmbedParams = .{
-        .M = @intCast(m_ids),
+    const params: RmsNormParams = .{
+        .M = @intCast(m_rows),
         .H = @intCast(h_cols),
-        .V = @intCast(v_rows),
-        .tile_copies = 1,
+        .eps = 0.0,
+        .has_weight = 1,
     };
 
     const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pipe);
-    try enc.setTensorReadOnly(table, 0);
-    try enc.setTensorReadOnly(ids, 1);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(w, 1);
     try enc.setTensor(out, 2);
-    try enc.setValue(EmbedParams, &params, 3);
-    try enc.launchThreads(tt, .{ @intCast(h_cols), @intCast(m_ids), 1 }, .{ @intCast(h_cols), @intCast(m_ids), 1 });
+    try enc.setValue(RmsNormParams, &params, 3);
+    try enc.launchThreadgroups(tt, .{ @intCast(m_rows), 1, 1 }, .{ 256, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
-    const expected_rows = [_]usize{ 2, 3, 0 };
+    const expected = [_]f32{ 2.0, 4.0, 0.5, -1.0, -2.0, 4.0, -0.5, -1.0 };
     const out_s = out.hostSlice(f32).?;
-    for (expected_rows, 0..) |src_row, m| {
-        for (0..h_cols) |c| {
-            const expected = table_s[src_row * h_cols + c];
-            const got = out_s[m * h_cols + c];
-            try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got)));
-        }
+    for (expected, 0..) |exp, i| {
+        try std.testing.expectEqual(@as(u32, @bitCast(exp)), @as(u32, @bitCast(out_s[i])));
     }
 }
 
@@ -6281,22 +6272,22 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
 
     // Concurrent make/evict/commit on one queue's QsResidencyState.
     const WorkerCtx = struct {
-        q: *anyopaque,
+        q: qs.Stream,
         buf: *anyopaque,
     };
     const worker_fn = struct {
         fn run(wctx: WorkerCtx) void {
             for (0..64) |_| {
-                qs.backend.metal.makeBufferResident(wctx.q, wctx.buf);
-                qs.backend.metal.commitResidency(wctx.q);
-                qs.backend.metal.evictBufferResident(wctx.q, wctx.buf);
-                qs.backend.metal.commitResidency(wctx.q);
+                wctx.q.makeBufferResident(wctx.buf);
+                wctx.q.commitResidency();
+                wctx.q.evictBufferResident(wctx.buf);
+                wctx.q.commitResidency();
             }
         }
     }.run;
 
-    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary.raw, .buf = b1.raw }});
-    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary.raw, .buf = b2.raw }});
+    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b1.raw }});
+    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b2.raw }});
     t1.join();
     t2.join();
 
@@ -6322,7 +6313,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const out_u32 = b2.sliceAs(u32, 4).?;
     out_u32[0] = 0;
 
-    qs.backend.metal.makeBufferResident(q_primary.raw, b2.raw);
+    q_primary.makeBufferResident(b2.raw);
     const st_dirty = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     try std.testing.expect(st_dirty.dirty);
     const commits_before = st_dirty.commits;
@@ -6370,7 +6361,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         };
 
         var q_two = try dev.createStream();
-        qs.backend.metal.makeBufferResident(q_two.raw, b2.raw);
+        q_two.makeBufferResident(b2.raw);
         var gate_ev = try dev.createSharedEvent();
         defer gate_ev.deinit();
         out_u32[0] = 0;

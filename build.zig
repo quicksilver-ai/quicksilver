@@ -34,7 +34,7 @@ const CoreModulesOpts = struct {
     test_probes: bool = false,
     precompile: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
-    /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`) via `b.addModule` for R0 and dependency consumers.
+    /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`) via `b.addModule` for R0 and dependency consumers.
     export_modules: bool = false,
 };
 
@@ -52,6 +52,7 @@ const CoreModules = struct {
     quickgroup_common_header: *std.Build.Module,
     quickgroup_elem: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
+    quickgroup_ops: *std.Build.Module,
     qs_metal_c: *std.Build.Module,
     precompiled_metallibs: *std.Build.Module,
 };
@@ -141,6 +142,16 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(kg_llm_create);
 
+    const kg_ops_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("packages/groups/ops/root.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    };
+    const kg_ops_mod = if (opts.export_modules)
+        b.addModule("quickgroup_ops", kg_ops_create)
+    else
+        b.createModule(kg_ops_create);
+
     const tc = b.addTranslateC(.{
         .root_source_file = b.path("src/c/qs_metal.h"),
         .target = opts.target,
@@ -204,6 +215,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
             .{ .name = "precompiled_metallibs", .module = precompiled_mod },
         },
@@ -243,6 +255,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_common_header = kg_common_hdr_mod,
         .quickgroup_elem = kg_elem_mod,
         .quickgroup_llm = kg_llm_mod,
+        .quickgroup_ops = kg_ops_mod,
         .qs_metal_c = qs_metal_c_mod,
         .precompiled_metallibs = precompiled_mod,
     };
@@ -734,6 +747,7 @@ pub fn build(b: *std.Build) void {
     const kg_common_hdr_mod = core.quickgroup_common_header;
     const kg_elem_mod = core.quickgroup_elem;
     const kg_llm_mod = core.quickgroup_llm;
+    const kg_ops_mod = core.quickgroup_ops;
     const qs_mod = core.root;
 
     // Pure-Zig (std-only, zero libc) shared generational handle & SlotTable(T) module.
@@ -1688,6 +1702,26 @@ pub fn build(b: *std.Build) void {
     const kg_llm_step = b.step("quickgroup-llm-test", "Run quickgroup-llm portable .qk.hpp ABI and CPU reference tests");
     kg_llm_step.dependOn(&run_kg_llm.step);
     test_step.dependOn(kg_llm_step);
+
+    // Single-owner foundation ops kernel group conformance tests.
+    const kg_ops_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/ops/test/conformance_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+        },
+    });
+    const kg_ops_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-ops-test",
+        .root_module = kg_ops_test_mod,
+    });
+    const run_kg_ops = b.addRunArtifact(kg_ops_tests);
+    const kg_ops_step = b.step("quickgroup-ops-test", "Run quickgroup-ops single-owner manifest and entry conformance tests");
+    kg_ops_step.dependOn(&run_kg_ops.step);
+    test_step.dependOn(kg_ops_step);
     // Portable .qk.hpp quickformats decode kernels (OCP FP8 E5M2, GGUF Q4_0, Q8_0, Q4_K).
     const kg_formats_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/src/root.zig"),

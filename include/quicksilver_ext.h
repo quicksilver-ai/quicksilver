@@ -150,6 +150,9 @@ typedef struct QsOpContext {
     void* device_raw;
     // Borrowed from the caller's open command buffer (not guarded by CommandBuffer lifecycle);
     // a plugin op must not end `encoder_raw` or commit/wait/release its parent command buffer.
+    // `encoder_raw`, `arena_raw`, and `replay_graph_raw` are host-image-private opaque pointers:
+    // foreign or separately core-linked images must treat them strictly as opaque and must never
+    // cast or dereference them as internal Zig struct pointers across image boundaries.
     void* encoder_raw;
     void* arena_raw;
     void* replay_graph_raw;
