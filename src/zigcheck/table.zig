@@ -319,6 +319,13 @@ pub const computed_allow = [_]Allow{
         .reason = "maps bounded reduce op code (op <= 4) to ext.ops.ReduceOp",
         .remover = "KA-3 launch-contract op enum",
     },
+    .{
+        .site = .{ .path = "src/tests.zig", .decl = "test:PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot when NULL per kind" },
+        .name = "@field",
+        .count = 2,
+        .reason = "comptime SLOT_MAP sweep nulling each C vtable slot per kind in validator test",
+        .remover = "none: SLOT_MAP per-slot null validation test",
+    },
 };
 
 const op_args_scope = [_][]const u8{

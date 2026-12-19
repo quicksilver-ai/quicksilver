@@ -128,27 +128,22 @@ pub const Context = struct {
     }
 
     pub fn makeBufferResident(self: *Context, buf_raw: *anyopaque) void {
-        if (self.dev.info.backend == .metal) {
-            backend.metal.makeBufferResident(self.queue.raw, buf_raw);
-        }
+        self.queue.makeBufferResident(buf_raw);
     }
 
     pub fn evictBufferResident(self: *Context, buf_raw: *anyopaque) void {
-        if (self.dev.info.backend == .metal) {
-            backend.metal.evictBufferResident(self.queue.raw, buf_raw);
-        }
+        self.queue.evictBufferResident(buf_raw);
     }
 
     pub fn commitResidency(self: *Context) void {
-        if (self.dev.info.backend == .metal) {
-            backend.metal.commitResidency(self.queue.raw);
-        }
+        self.queue.commitResidency();
     }
 
     pub fn invalidateExternalRange(self: *Context, ptr: *const anyopaque, nbytes: usize) void {
-        if (self.dev.info.backend == .metal) {
-            self.wraps.invalidateRangeWithCallback(ptr, nbytes, self.queue.raw, backend.metal.evictBufferResident);
-            backend.metal.commitResidency(self.queue.raw);
+        if (self.queue.supportsResidency()) {
+            const evict_fn = self.queue.vt.residencyRemove.?;
+            self.wraps.invalidateRangeWithCallback(ptr, nbytes, self.queue.raw, evict_fn);
+            self.queue.commitResidency();
         } else {
             self.wraps.invalidateRange(ptr, nbytes);
         }
@@ -159,9 +154,6 @@ pub const Context = struct {
     }
 
     pub fn deviceArchName(self: *const Context, out: []u8) []const u8 {
-        if (self.dev.info.backend == .metal) {
-            return backend.metal.deviceArchName(self.dev.raw, out);
-        }
-        return "";
+        return self.dev.archName(out);
     }
 };

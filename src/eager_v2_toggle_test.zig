@@ -263,30 +263,52 @@ test "T-TOGGLE-1 failed-init-no-latch" {
 
 test "T-TOGGLE-2 c-latch-off" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    // Latch Metal C mirror directly to `false`.
-    try std.testing.expect(qs.backend.metal.latchEagerV2(false));
-    try std.testing.expect(qs.backend.metal.latchEagerV2(false));
-    try std.testing.expect(!qs.backend.metal.latchEagerV2(true));
+    // Verify the test environment parsed QS_EAGER_V2=1 cleanly before probing device conflict.
+    const cfg = try qs.envConfig();
+    try std.testing.expect(cfg.get(.eager_v2));
+    try std.testing.expectEqualStrings("", qs.lastEnvError());
 
-    // C-first ordering: attempting to latch Zig `true` fails closed WITHOUT corrupting Zig state!
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.device.latchEagerV2(true));
+    // Skip cleanly on headless macOS without a Metal device rather than swallowing NoMetalDevice.
+    const probe_dev = qs.backend.metal.c.qs_device_default() orelse return error.SkipZigTest;
+    qs.backend.metal.c.qs_device_release(probe_dev);
+
+    // Latch Metal C mirror directly to `false` (headless backend-internal helper).
+    try std.testing.expect(qs.backend.metal.latchEagerV2ForTest(false));
+    try std.testing.expect(qs.backend.metal.latchEagerV2ForTest(false));
+    try std.testing.expect(!qs.backend.metal.latchEagerV2ForTest(true));
+
+    // Built-in Metal `Device.initWithVTable` (under QS_EAGER_V2=1) must fail closed with
+    // `InvalidEnvValue` via `deviceInitDefault` WITHOUT latching host state.
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&qs.backend.metal.vtable));
+    try std.testing.expectEqualStrings("", qs.lastEnvError());
     try std.testing.expect(!qs.device.isEagerV2Enabled());
-    // Matching `false` still succeeds cleanly.
+    // Host remained unlatched, so latching matching `false` succeeds cleanly.
     try qs.device.latchEagerV2(false);
     try std.testing.expect(!qs.device.isEagerV2Enabled());
 }
 
 test "T-TOGGLE-2 c-latch-on" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    // Latch Metal C mirror directly to `true`.
-    try std.testing.expect(qs.backend.metal.latchEagerV2(true));
-    try std.testing.expect(qs.backend.metal.latchEagerV2(true));
-    try std.testing.expect(!qs.backend.metal.latchEagerV2(false));
+    // Verify the test environment parsed QS_EAGER_V2=0 cleanly before probing device conflict.
+    const cfg = try qs.envConfig();
+    try std.testing.expect(!cfg.get(.eager_v2));
+    try std.testing.expectEqualStrings("", qs.lastEnvError());
 
-    // C-first ordering: attempting to latch Zig `false` fails closed WITHOUT corrupting Zig state!
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.device.latchEagerV2(false));
+    // Skip cleanly on headless macOS without a Metal device rather than swallowing NoMetalDevice.
+    const probe_dev = qs.backend.metal.c.qs_device_default() orelse return error.SkipZigTest;
+    qs.backend.metal.c.qs_device_release(probe_dev);
+
+    // Latch Metal C mirror directly to `true` (headless backend-internal helper).
+    try std.testing.expect(qs.backend.metal.latchEagerV2ForTest(true));
+    try std.testing.expect(qs.backend.metal.latchEagerV2ForTest(true));
+    try std.testing.expect(!qs.backend.metal.latchEagerV2ForTest(false));
+
+    // Built-in Metal `Device.initWithVTable` (under QS_EAGER_V2=0) must fail closed with
+    // `InvalidEnvValue` via `deviceInitDefault` WITHOUT latching host state.
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&qs.backend.metal.vtable));
+    try std.testing.expectEqualStrings("", qs.lastEnvError());
     try std.testing.expect(!qs.device.isEagerV2Enabled());
-    // Matching `true` still succeeds cleanly and brings Zig into lockstep with C.
+    // Host remained unlatched, so latching matching `true` succeeds cleanly.
     try qs.device.latchEagerV2(true);
     try std.testing.expect(qs.device.isEagerV2Enabled());
 }

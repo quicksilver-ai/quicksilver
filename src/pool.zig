@@ -15,7 +15,6 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
-const metal = @import("backend/metal.zig");
 
 pub const MIN_CLASS_SHIFT: u6 = 12; // 4 KiB
 pub const MAX_CLASS_SHIFT: u6 = 30; // 1 GiB (covers S=18K..1M QSA/prefill slabs; >1 GiB exact unpooled)
@@ -283,11 +282,11 @@ pub const SlabPool = struct {
         for (&self.buckets) |*bucket| {
             for (bucket.items) |*ent| {
                 if (self.shouldRegisterResidency(ent.buf.len)) {
-                    metal.evictBufferResident(self.queue.raw, ent.buf.raw);
+                    self.queue.evictBufferResident(ent.buf.raw);
                     evicted_residency = true;
                 }
                 batch[batch_len] = ent.buf;
-                purge_ok[batch_len] = (self.dev.info.backend == .metal) and allCompleted(ent.retired_epochs, completed);
+                purge_ok[batch_len] = self.dev.supportsBufferPurge() and allCompleted(ent.retired_epochs, completed);
                 batch_len += 1;
                 if (batch_len == batch.len) {
                     self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
@@ -298,11 +297,11 @@ pub const SlabPool = struct {
         }
         for (self.pending_free.items) |*pf| {
             if (self.shouldRegisterResidency(pf.buf.len)) {
-                metal.evictBufferResident(self.queue.raw, pf.buf.raw);
+                self.queue.evictBufferResident(pf.buf.raw);
                 evicted_residency = true;
             }
             batch[batch_len] = pf.buf;
-            purge_ok[batch_len] = (self.dev.info.backend == .metal) and allCompleted(pf.retired_epochs, completed);
+            purge_ok[batch_len] = self.dev.supportsBufferPurge() and allCompleted(pf.retired_epochs, completed);
             batch_len += 1;
             if (batch_len == batch.len) {
                 self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
@@ -769,7 +768,7 @@ pub const SlabPool = struct {
         if (self.shouldRegisterResidency(buf.len)) {
             // Mark residency dirty only — ActiveStream.flushAsyncLocked commits the
             // MTLResidencySet once per command buffer instead of issuing an IOGPU ioctl per alloc!
-            metal.makeBufferResident(self.queue.raw, buf.raw);
+            self.queue.makeBufferResident(buf.raw);
         }
         return .{
             .buf = buf,
@@ -866,11 +865,11 @@ pub const SlabPool = struct {
                     const ent = bucket.swapRemove(i);
                     self.live_pooled_bytes -= ent.capacity;
                     if (self.shouldRegisterResidency(ent.buf.len)) {
-                        metal.evictBufferResident(self.queue.raw, ent.buf.raw);
+                        self.queue.evictBufferResident(ent.buf.raw);
                         evicted_residency = true;
                     }
                     batch[batch_len] = ent.buf;
-                    purge_ok[batch_len] = (self.dev.info.backend == .metal);
+                    purge_ok[batch_len] = self.dev.supportsBufferPurge();
                     batch_len += 1;
                     if (batch_len == batch.len) {
                         self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
@@ -964,7 +963,7 @@ pub const SlabPool = struct {
         var warmed_slabs: usize = 0;
         var residency_dirty = false;
         defer if (residency_dirty) {
-            metal.commitResidency(self.queue.raw);
+            self.queue.commitResidency();
         };
 
         // Snapshot pre-existing bucket lengths once so multiple specs mapping to the same size
@@ -1010,7 +1009,7 @@ pub const SlabPool = struct {
                 touchBufferPages(buf);
 
                 if (self.shouldRegisterResidency(buf.len)) {
-                    metal.makeBufferResident(self.queue.raw, buf.raw);
+                    self.queue.makeBufferResident(buf.raw);
                     residency_dirty = true;
                 }
 
@@ -1038,15 +1037,15 @@ pub const SlabPool = struct {
     }
 
     inline fn shouldRegisterResidency(self: *const SlabPool, byte_len: usize) bool {
-        return self.dev.info.backend == .metal and byte_len <= RESIDENCY_MAX_BYTES;
+        return self.queue.supportsResidency() and byte_len <= RESIDENCY_MAX_BYTES;
     }
 
     fn freeImmediateLocked(self: *SlabPool, buf: *buffer.Buffer) void {
         if (self.shouldRegisterResidency(buf.len)) {
-            metal.evictBufferResident(self.queue.raw, buf.raw);
-            metal.commitResidency(self.queue.raw);
+            self.queue.evictBufferResident(buf.raw);
+            self.queue.commitResidency();
         }
-        if (self.dev.info.backend == .metal) metal.purgeBuffer(buf.raw);
+        self.dev.purgeBuffer(buf.raw);
         buf.deinit();
     }
 
@@ -1167,7 +1166,7 @@ pub const SlabPool = struct {
         return null;
     }
 
-    /// Commit any staged `MTLResidencySet` removals STRICTLY BEFORE calling `metal.purgeBuffer`
+    /// Commit any staged residency removals STRICTLY BEFORE calling `dev.purgeBuffer`
     /// (`MTLPurgeableStateEmpty`) and `buf.deinit()`, so a buffer is never purged while still
     /// committed in an active queue's residency set.
     fn flushReleaseBatchLocked(
@@ -1177,12 +1176,12 @@ pub const SlabPool = struct {
         evicted_residency: *bool,
     ) void {
         if (evicted_residency.*) {
-            metal.commitResidency(self.queue.raw);
+            self.queue.commitResidency();
             evicted_residency.* = false;
         }
         for (batch, 0..) |*buf, idx| {
             if (purge_ok[idx]) {
-                metal.purgeBuffer(buf.raw);
+                self.dev.purgeBuffer(buf.raw);
             }
             buf.deinit();
         }
@@ -1200,11 +1199,11 @@ pub const SlabPool = struct {
                 const pf = self.pending_free.swapRemove(i);
                 self.pending_free_bytes -= pf.buf.len;
                 if (self.shouldRegisterResidency(pf.buf.len)) {
-                    metal.evictBufferResident(self.queue.raw, pf.buf.raw);
+                    self.queue.evictBufferResident(pf.buf.raw);
                     evicted_residency = true;
                 }
                 batch[batch_len] = pf.buf;
-                purge_ok[batch_len] = (self.dev.info.backend == .metal);
+                purge_ok[batch_len] = self.dev.supportsBufferPurge();
                 batch_len += 1;
                 if (batch_len == batch.len) {
                     self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
@@ -1263,11 +1262,11 @@ pub const SlabPool = struct {
             const ent = self.buckets[cidx].swapRemove(victim_idx);
             self.live_pooled_bytes -= ent.capacity;
             if (self.shouldRegisterResidency(ent.buf.len)) {
-                metal.evictBufferResident(self.queue.raw, ent.buf.raw);
+                self.queue.evictBufferResident(ent.buf.raw);
                 evicted_residency = true;
             }
             batch[batch_len] = ent.buf;
-            purge_ok[batch_len] = (self.dev.info.backend == .metal);
+            purge_ok[batch_len] = self.dev.supportsBufferPurge();
             batch_len += 1;
             if (batch_len == batch.len) {
                 self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
