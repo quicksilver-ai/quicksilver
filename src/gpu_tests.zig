@@ -9971,6 +9971,46 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
             1, -1, -1, -1,
             3, 1, -1, -1,
         }, b_ids.sliceAs(i32, rows * max_k).?);
+
+        // Enforce kMaxBoundedK = 64 cap: with width = 80, max_k = 80, row_k_bounds[0] = 80,
+        // slots 0..63 return the top 64 indices (79..16) and slots 64..79 pad with -1.
+        {
+            const cap_width: usize = 80;
+            const cap_max_k: usize = 80;
+            var b_sc_cap = try qs.Buffer.alloc(ctx.dev, cap_width * 2);
+            defer b_sc_cap.deinit();
+            var b_bnd_cap = try qs.Buffer.alloc(ctx.dev, 4);
+            defer b_bnd_cap.deinit();
+            var b_ids_cap = try qs.Buffer.alloc(ctx.dev, cap_max_k * 4);
+            defer b_ids_cap.deinit();
+
+            const sc_cap = b_sc_cap.sliceAs(u16, cap_width).?;
+            for (0..cap_width) |j| {
+                sc_cap[j] = qs.f32ToBf16(@floatFromInt(j));
+            }
+            b_bnd_cap.sliceAs(u32, 1).?[0] = cap_max_k;
+            @memset(b_ids_cap.sliceAs(i32, cap_max_k).?, -99);
+
+            const p_cap: g.X15BoundedTopKParams = .{ .num_rows = 1, .row_width = cap_width, .max_k = cap_max_k };
+            var cb_cap = try ctx.beginCommandBuffer(true);
+            var enc_cap = try cb_cap.beginCompute();
+            enc_cap.setPipeline(pso);
+            try enc_cap.setBuffer(b_sc_cap.raw, 0, 0);
+            try enc_cap.setBuffer(b_bnd_cap.raw, 0, 1);
+            try enc_cap.setBuffer(b_ids_cap.raw, 0, 2);
+            try enc_cap.setValue(g.X15BoundedTopKParams, &p_cap, 3);
+            try enc_cap.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc_cap.end();
+            _ = try cb_cap.commitAndWait();
+
+            const got_cap = b_ids_cap.sliceAs(i32, cap_max_k).?;
+            for (0..64) |slot| {
+                try std.testing.expectEqual(@as(i32, @intCast(cap_width - 1 - slot)), got_cap[slot]);
+            }
+            for (64..cap_max_k) |slot| {
+                try std.testing.expectEqual(@as(i32, -1), got_cap[slot]);
+            }
+        }
     }
 
     // X16: int8 attention operand with per-head per-channel scales and means (num_heads=2, head_dim=8).
