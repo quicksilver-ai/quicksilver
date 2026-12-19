@@ -444,11 +444,32 @@ RUNNER_TOOL_CACHE="rel/path" bash "$TEST_FETCH" --cache-dir good >"$TMP/t6g-rel.
 rc_cd_root=0
 RUNNER_TOOL_CACHE="/" bash "$TEST_FETCH" --cache-dir good >"$TMP/t6g-root.log" 2>&1 || rc_cd_root=$?
 cd_good="$(RUNNER_TOOL_CACHE="$TMP/cd-root///" bash "$TEST_FETCH" --cache-dir good)"
+cd_other="$(RUNNER_TOOL_CACHE="$TMP/cd-root///" bash "$TEST_FETCH" --cache-dir badsha)"
 if [ "$rc_cd_unset" -ne 0 ] && [ "$rc_cd_rel" -ne 0 ] && [ "$rc_cd_root" -ne 0 ] \
-   && [ "$cd_good" = "$TMP/cd-root/qs-pinned/$GOOD_SHA" ]; then
-  pass "F06g1 --cache-dir returns canonical qs-pinned/<sha256> and refuses unset/relative/root RUNNER_TOOL_CACHE"
+   && [ "$cd_good" = "$TMP/cd-root/qs-pinned/$GOOD_SHA" ] \
+   && [ "$cd_other" = "$TMP/cd-root/qs-pinned/$BAD_SHA" ] \
+   && [ "$cd_good" != "$cd_other" ]; then
+  pass "F06g1 --cache-dir returns canonical qs-pinned/<sha256>, changes with pin, and refuses unset/relative/root RUNNER_TOOL_CACHE"
 else
-  fail "F06g1 --cache-dir validation" "unset=$rc_cd_unset rel=$rc_cd_rel root=$rc_cd_root got=$cd_good"
+  fail "F06g1 --cache-dir validation" "unset=$rc_cd_unset rel=$rc_cd_rel root=$rc_cd_root got=$cd_good other=$cd_other"
+fi
+
+# F06g3: cache hit against an unreachable URL serves verified cached wheel with zero network traffic.
+FX_UNREACH="$TMP/fx-unreach"
+mkdir -p "$FX_UNREACH"
+cp "$FETCH" "$FX_UNREACH/fetch-pinned.sh"
+chmod 755 "$FX_UNREACH/fetch-pinned.sh"
+printf 'name\thost\tkind\tsource\tpin\nmlx-metal\t%s\tarchive\thttps://127.0.0.1:1/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl\t%s\n' \
+  "$HOST_KEY" "$GOOD_SHA" > "$FX_UNREACH/pins.tsv"
+UNREACH_CACHE="$TMP/unreach-cache"
+unreach_cd="$(RUNNER_TOOL_CACHE="$UNREACH_CACHE" bash "$FX_UNREACH/fetch-pinned.sh" --cache-dir mlx-metal)"
+mkdir -p "$unreach_cd"
+cp "$PAYLOAD" "$unreach_cd/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl"
+if RUNNER_TOOL_CACHE="$UNREACH_CACHE" bash "$FX_UNREACH/fetch-pinned.sh" mlx-metal "$OUT_DIR/unreach-hit.whl" >"$TMP/t6g3.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/unreach-hit.whl"; then
+  pass "F06g3 cache hit serves verified wheel with unreachable URL (zero network request)"
+else
+  fail "F06g3 cache hit with unreachable URL" "log=$(cat "$TMP/t6g3.log" 2>/dev/null)"
 fi
 
 if [ "$HOST_KEY" = "Darwin-arm64" ]; then
