@@ -19,7 +19,7 @@
     .dependencies = .{
         .fsopen = .{ .path = "packages/fsopen" },
         .qsyaml = .{ .path = "packages/qsyaml" },
-        .quickdevice = .{ .path = "packages/quickdevice", .lazy = true },
+        .quickdevice = .{ .path = "packages/quickdevice" },
         .quickpack = .{ .path = "packages/quickpack", .lazy = true },
     },
 }
