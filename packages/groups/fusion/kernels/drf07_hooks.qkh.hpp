@@ -51,13 +51,12 @@ struct RingCopyCore {
             const qs_i32 src_cap = b.qs__op_ring_meta[3];
             const qs_i32 ring_cap = b.qs__op_ring_meta[4];
             if ((qs_i32)m >= src_len) return;
-            const QsRingSrcPos sp = qs_ring_src_pos(src_head, m, src_cap);
+            const qs_i32 sp = src_head + (qs_i32)m;
+            const qs_i32 src_pos = (sp >= src_cap) ? (sp - src_cap) : sp;
+            src_linear_row = kh * (qs_u32)src_cap + (qs_u32)src_pos;
             dst_linear_row = ((qs_u32)dst_row * hkv2 + kh) * (qs_u32)ring_cap + m;
+            valid_src = 1u;
             valid_dst = 1u;
-            if (sp.valid) {
-                src_linear_row = kh * (qs_u32)src_cap + (qs_u32)sp.pos;
-                valid_src = 1u;
-            }
         } else if (mode == 2u) {
             const qs_i32 src_row = b.qs__op_ring_meta[0];
             const qs_i32 src_head = b.qs__op_ring_meta[1];
@@ -67,11 +66,10 @@ struct RingCopyCore {
             dst_linear_row = kh * (qs_u32)ring_cap + m;
             valid_dst = 1u;
             if ((qs_i32)m < src_len) {
-                const QsRingSrcPos sp = qs_ring_src_pos(src_head, m, ring_cap);
-                if (sp.valid) {
-                    src_linear_row = ((qs_u32)src_row * hkv2 + kh) * (qs_u32)ring_cap + (qs_u32)sp.pos;
-                    valid_src = 1u;
-                }
+                const qs_i32 sp = src_head + (qs_i32)m;
+                const qs_i32 src_pos = (sp >= ring_cap) ? (sp - ring_cap) : sp;
+                src_linear_row = ((qs_u32)src_row * hkv2 + kh) * (qs_u32)ring_cap + (qs_u32)src_pos;
+                valid_src = 1u;
             }
         } else {
             const qs_i32 write_start = b.qs__op_ring_meta[0];

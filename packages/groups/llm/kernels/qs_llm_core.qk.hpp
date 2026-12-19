@@ -58,7 +58,7 @@ QS_KERNEL qs_llm_greedy_argmax_bf16(
             best_i = v;
         }
     }
-    qs_greedy_argmax_reduce_tg256(have, best_v, best_i, tid, tg_val, tg_idx);
+    QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx);
 
     if (tid == 0u) {
         out_ids[tgid] = (qs_i32)tg_idx[0];
@@ -91,7 +91,7 @@ QS_KERNEL qs_llm_greedy_argmax_f32(
             best_i = v;
         }
     }
-    qs_greedy_argmax_reduce_tg256(have, best_v, best_i, tid, tg_val, tg_idx);
+    QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx);
 
     if (tid == 0u) {
         out_ids[tgid] = (qs_i32)tg_idx[0];

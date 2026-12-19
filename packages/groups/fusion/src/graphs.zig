@@ -5121,8 +5121,8 @@ const MASKED_ROW_SOFTMAX_CORE_CONTRACT: c.NodeContract = .{
     .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
 };
 
-// X11: Dense u8 mask predicate hook calling single-owner `qs_sdpa_mask_active_u8`, wired into
-// 2-D `MaskedRowSoftmaxCore` (weight 0 on masked keys and exact 0.0f on fully masked rows).
+// X11: Dense u8 mask predicate hook (copy pending elem migration of `qs_sdpa_mask_active`), wired into
+// 2-D `MaskedRowSoftmaxCore` (weight 0 on masked keys, unmasked NaN propagates, exact 0.0f on fully masked rows).
 pub const node_x11_tree_window_mask: tree.KernelNode = tree.KernelNode.init(
     "x11_tree_window_mask",
     .{
@@ -5305,7 +5305,7 @@ const ROW_BOUNDED_TOPK_CORE_CONTRACT: c.NodeContract = .{
     .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
 };
 
-// X14: Deterministic lowest-index-wins Argmax epilogue across N (calls single-owner `qs_greedy_argmax_reduce_tg256`).
+// X14: Deterministic lowest-index-wins Argmax epilogue across N (calls single-owner `QS_GREEDY_ARGMAX_REDUCE_TG256`).
 pub const node_x14_row_argmax: tree.KernelNode = tree.KernelNode.init(
     "x14_row_argmax_store",
     .{
@@ -5351,7 +5351,9 @@ pub const graph_x14_row_argmax: tree.Graph = .{
     },
 };
 
-// X15: Per-row bounded top-k store (calls single-owner `qs_f32_to_ord`, skips NaN and -inf).
+// X15: Per-row bounded top-k store (`max_k <= 64`, O(max_k * ceil(width/256)) selection passes;
+// calls single-owner `qs_f32_to_ord`, skips NaN and -inf). For large-k use SMP-05 `SamplingTopkShardCore`.
+pub const X15_MAX_BOUNDED_K: u32 = 64;
 pub const node_x15_bounded_topk: tree.KernelNode = tree.KernelNode.init(
     "x15_bounded_topk_store",
     .{
@@ -5448,7 +5450,7 @@ pub const graph_x16_int8_per_channel: tree.Graph = .{
     },
 };
 
-// X17: Ring KV loader calling single-owner `qs_ring_src_pos` with `min(valid_len, ring_capacity)`.
+// X17: D=1 scalar ring KV loader (`kv_ring[cap]`, 64-bit wrap, clamps `min(valid_len, ring_capacity)`).
 pub const node_x17_ring_kv_loader: tree.KernelNode = tree.KernelNode.init(
     "x17_ring_kv_segment_loader",
     .{

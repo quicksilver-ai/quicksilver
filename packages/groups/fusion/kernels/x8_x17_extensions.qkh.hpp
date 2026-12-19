@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable C++14 Class-B Fusion Extensions X8, X9, X11-X17 (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
+// Metal MSL (METAL_ONLY_BACKEND) Class-B Fusion Extensions X8, X9, X11-X17.
 // - X8: RouteHistogramLoader + RouteHistogramStore + IntMapCore (O(N) single atomic pass per route)
 // - X9: FixedPointScatterU32 (served DET_I32_MODE == 2 Q31.22 hi/lo split + per-row ovf bitmask)
-// - X11: TreeWindowMaskHook + MaskedRowSoftmaxCore (calls single-owner `qs_sdpa_mask_active_u8`; 0 on fully masked row)
+// - X11: TreeWindowMaskHook + MaskedRowSoftmaxCore (dense u8 bool mask copy pending elem migration; 0 on fully masked row)
 // - X12: CausalConvStencilLoader (k=4 channel-major [C, 4] weights + time-major BF16 [3, C] state carry)
 // - X13: DualStreamLoaderBf16 (two read-only weight/activation loaders in one grouped launch)
-// - X14: RowArgmaxMapCore + RowArgmaxStore (calls single-owner `qs_greedy_argmax_reduce_tg256` from `qs_kernel.h`)
-// - X15: RowBoundedTopKMapCore + BoundedTopKStore (calls single-owner `qs_f32_to_ord`; skips NaN and -inf)
+// - X14: RowArgmaxMapCore + RowArgmaxStore (calls single-owner `QS_GREEDY_ARGMAX_REDUCE_TG256` from `qs_kernel.h`)
+// - X15: RowBoundedTopKMapCore + BoundedTopKStore (calls single-owner `qs_f32_to_ord`; capped `max_k <= 64`, skips NaN and -inf)
 // - X16: Int8PerChannelDequantLoader (int8 attention operand with per-head per-channel scale & mean)
-// - X17: RingKvSegmentLoaderBf16 (calls single-owner `qs_ring_src_pos` with `min(valid_len, ring_capacity)`)
+// - X17: RingKvSegmentLoaderBf16 (D=1 scalar ring slot loader; 64-bit wrap with `min(valid_len, ring_capacity)`)
 // All new cores in this header use minimal Metal system attributes (`QS_METAL_MIN_ATTRS`).
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
@@ -21,6 +21,26 @@ QS_FUNC QS_FORCEINLINE bool qs_ext_is_nan(float x) {
 
 QS_FUNC QS_FORCEINLINE bool qs_ext_is_neg_inf(float x) {
     return qs_f32_to_bits(x) == 0xFF800000u;
+}
+
+// Local D=1 ring source slot wrap helper for X17 (64-bit safe, bounds-checked `[0, cap)`).
+struct QsExtRingSrcPos {
+    qs_i32 pos;
+    bool valid;
+};
+
+QS_FUNC QS_FORCEINLINE QsExtRingSrcPos qs_ext_ring_src_pos(qs_i32 src_head, qs_u32 m, qs_i32 cap) {
+    QsExtRingSrcPos out;
+    if (cap <= 0) {
+        out.pos = 0;
+        out.valid = false;
+        return out;
+    }
+    const qs_i64 sp = (qs_i64)src_head + (qs_i64)m;
+    const qs_i64 wrapped = (sp >= (qs_i64)cap) ? (sp - (qs_i64)cap) : sp;
+    out.pos = (qs_i32)wrapped;
+    out.valid = (wrapped >= 0 && wrapped < (qs_i64)cap);
+    return out;
 }
 
 } // namespace qs_ext
@@ -70,7 +90,7 @@ struct FixedPointScatterU32 {
             (void)qs_atomic_add_u32(&ctx.qs__op_dst_fp_acc[idx], q_bits);
             return q_bits;
         }
-        const float fc = (v > 2147483648.0f) ? 2147483648.0f : ((v < -2147483648.0f) ? -2147483648.0f : v);
+        const float fc = qs_clamp_f32(v, -2147483648.0f, 2147483648.0f);
         const qs_i32 hi = (qs_i32)(fc * 0.03125f);
         const qs_i32 lo = (qs_i32)qs_rint_rne((fc - (float)hi * 32.0f) * 4194304.0f);
         (void)qs_atomic_add_u32(&ctx.qs__op_dst_fp_acc[idx], (qs_u32)lo);
@@ -82,15 +102,16 @@ struct FixedPointScatterU32 {
     }
 };
 
-// ── X11: Dense u8 mask predicate hook calling single-owner `qs_sdpa_mask_active_u8` ──
-// Returns `1.0f` when active and `0.0f` when masked; paired with `MaskedRowSoftmaxCore` so
-// partially masked rows assign weight 0 to masked keys and fully masked rows yield exact 0.0f (never NaN).
+// ── X11: Dense u8 mask predicate hook (copy pending elem migration of `qs_sdpa_mask_active`) ──
+// Returns `v` when active (`attn_mask[mask_pos] != 0`) and `-inf` when masked; paired with
+// `MaskedRowSoftmaxCore` so masked keys get weight 0, unmasked NaN propagates like production SDPA,
+// and fully masked rows yield exact 0.0f (never NaN).
 
 struct TreeWindowMaskHook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
         const qs_u64 mask_pos = (qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
-        return qs_sdpa_mask_active_u8(ctx.qs__op_attn_mask, mask_pos) ? v : qs_bits_to_f32(0xFF800000u);
+        return (ctx.qs__op_attn_mask[mask_pos] != 0u) ? v : qs_bits_to_f32(0xFF800000u);
     }
 };
 
@@ -174,7 +195,8 @@ struct Int8PerChannelDequantLoader {
     }
 };
 
-// ── X17: Ring KV loader calling single-owner `qs_ring_src_pos` with bounded `valid_len` ──
+// ── X17: D=1 scalar ring KV loader with 64-bit wrap and bounded `valid_len` ──
+// Reads one scalar element per ring slot (`kv_ring[cap]`, D=1 only).
 
 struct RingKvSegmentLoaderBf16 {
     template <typename CtxT>
@@ -182,7 +204,7 @@ struct RingKvSegmentLoaderBf16 {
         const qs_u32 cap = ctx.qs__op_ring_capacity;
         const qs_u32 eff_valid = (ctx.qs__op_valid_len < cap) ? ctx.qs__op_valid_len : cap;
         if (cap == 0u || ctx.col_idx >= eff_valid) return 0.0f;
-        const QsRingSrcPos sp = qs_ring_src_pos((qs_i32)ctx.qs__op_ring_head, ctx.col_idx, (qs_i32)cap);
+        const qs_ext::QsExtRingSrcPos sp = qs_ext::qs_ext_ring_src_pos((qs_i32)ctx.qs__op_ring_head, ctx.col_idx, (qs_i32)cap);
         if (!sp.valid) return 0.0f;
         return qs_bf16_to_f32(ctx.qs__op_kv_ring[(qs_u32)sp.pos]);
     }
@@ -219,9 +241,12 @@ struct IntMapCore {
 };
 
 // ── X11 MaskedRowSoftmaxCore: 2-D per-row masked softmax matching `qs_sdpa_masked_bf16` ──
-// Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 256 (`float[64]`).
-// Evaluates the declared `.mask_hook` (calling single-owner `qs_sdpa_mask_active_u8`), skips masked
-// (`-inf`) entries, and emits exact `0.0f` across every column when a row is fully masked (never NaN).
+// Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 256:
+//   - sm_vals [0..31]:  per-SG max and broadcast `row_max`
+//   - sm_any  [64..95]: per-SG active flag and broadcast `row_has_active`
+//   - sm_sums [128..159]: per-SG exp sums and broadcast `inv_sum` (disjoint from `sm_vals` -> zero race)
+// Skips masked (`-inf`) entries, lets unmasked NaN propagate like production SDPA, and emits exact
+// `0.0f` across every column when a row is fully masked (never NaN).
 struct MaskedRowSoftmaxCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -250,13 +275,13 @@ struct MaskedRowSoftmaxCore {
         coord.row_len = width;
         coord.head_idx = 0u;
 
-        // Pass 1: find max over active (non-`-inf`) entries in this row.
+        // Pass 1: find max over unmasked (non-`-inf`) entries in this row.
         bool local_any = false;
         float local_max = qs_bits_to_f32(0xFF800000u);
         for (qs_u32 col = tid; col < width; col += 256u) {
             coord.col_idx = col;
             const float v = Binding::eval_in(b, p, coord);
-            if (!qs_ext::qs_ext_is_neg_inf(v) && !qs_ext::qs_ext_is_nan(v)) {
+            if (!qs_ext::qs_ext_is_neg_inf(v)) {
                 if (!local_any || v > local_max) local_max = v;
                 local_any = true;
             }
@@ -264,6 +289,7 @@ struct MaskedRowSoftmaxCore {
 
         QS_SHARED_PTR(float) sm_vals = reinterpret_cast<QS_SHARED_PTR(float)>(smem);
         QS_SHARED_PTR(qs_u32) sm_any = reinterpret_cast<QS_SHARED_PTR(qs_u32)>(smem + 64u);
+        QS_SHARED_PTR(float) sm_sums = reinterpret_cast<QS_SHARED_PTR(float)>(smem + 128u);
         const float sg_max = qs_simd_max_fast(local_max);
         const qs_u32 sg_any = qs_simd32_or_u32_precise(local_any ? 1u : 0u);
         if (lane == 0u) {
@@ -289,36 +315,36 @@ struct MaskedRowSoftmaxCore {
         const bool row_has_active = (sm_any[0] != 0u);
         const float row_max = sm_vals[0];
 
-        // Pass 2: sum exp(v - row_max) over active entries.
+        // Pass 2: sum exp(v - row_max) over unmasked entries (uses disjoint `sm_sums`).
         float local_sum = 0.0f;
         if (row_has_active) {
             for (qs_u32 col = tid; col < width; col += 256u) {
                 coord.col_idx = col;
                 const float v = Binding::eval_in(b, p, coord);
-                if (!qs_ext::qs_ext_is_neg_inf(v) && !qs_ext::qs_ext_is_nan(v)) {
+                if (!qs_ext::qs_ext_is_neg_inf(v)) {
                     local_sum += qs_exp_f32(v - row_max);
                 }
             }
         }
         const float sg_sum = qs_simd_sum_fast(local_sum);
-        if (lane == 0u) sm_vals[sgi] = sg_sum;
+        if (lane == 0u) sm_sums[sgi] = sg_sum;
         QS_BARRIER_TG();
 
         if (tid == 0u) {
             float total = 0.0f;
-            for (qs_u32 s = 0u; s < 8u; ++s) total += sm_vals[s];
-            sm_vals[0] = (row_has_active && total > 0.0f) ? (1.0f / total) : 0.0f;
+            for (qs_u32 s = 0u; s < 8u; ++s) total += sm_sums[s];
+            sm_sums[0] = row_has_active ? ((total == 0.0f) ? 0.0f : (1.0f / total)) : 0.0f;
         }
         QS_BARRIER_TG();
-        const float inv_sum = sm_vals[0];
+        const float inv_sum = sm_sums[0];
 
         // Pass 3: write normalized weights (exact 0.0f for masked keys and fully masked rows).
         for (qs_u32 col = tid; col < width; col += 256u) {
             coord.col_idx = col;
             float out_w = 0.0f;
-            if (row_has_active && inv_sum > 0.0f) {
+            if (row_has_active) {
                 const float v = Binding::eval_in(b, p, coord);
-                if (!qs_ext::qs_ext_is_neg_inf(v) && !qs_ext::qs_ext_is_nan(v)) {
+                if (!qs_ext::qs_ext_is_neg_inf(v)) {
                     out_w = qs_exp_f32(v - row_max) * inv_sum;
                 }
             }
@@ -327,7 +353,7 @@ struct MaskedRowSoftmaxCore {
     }
 };
 
-// ── X14 RowArgmaxMapCore: calls single-owner `qs_greedy_argmax_reduce_tg256` from `qs_kernel.h` ──
+// ── X14 RowArgmaxMapCore: calls single-owner `QS_GREEDY_ARGMAX_REDUCE_TG256` from `qs_kernel.h` ──
 // Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 2048 (`float[256] + u32[256]`).
 struct RowArgmaxMapCore {
     template <typename Binding, typename Bindings, typename Params>
@@ -370,7 +396,7 @@ struct RowArgmaxMapCore {
 
         QS_SHARED_PTR(float) tg_val = reinterpret_cast<QS_SHARED_PTR(float)>(smem);
         QS_SHARED_PTR(qs_u32) tg_idx = reinterpret_cast<QS_SHARED_PTR(qs_u32)>(smem + 1024u);
-        qs_greedy_argmax_reduce_tg256(have, best_v, best_i, tid, tg_val, tg_idx);
+        QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx);
 
         if (tid == 0u) {
             const qs_u32 win = tg_idx[0];
@@ -380,12 +406,15 @@ struct RowArgmaxMapCore {
     }
 };
 
-// ── X15 RowBoundedTopKMapCore: 256-thread parallel bounded top-k selection per row ──
+// ── X15 RowBoundedTopKMapCore: 256-thread bounded top-k selection per row (max_k <= 64) ──
 // Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 2048 (`u32 ord[256] + u32 idx[256]`).
-// Calls single-owner `qs_f32_to_ord` from `qs_kernel.h` (shared with `SamplingTopkShardCore` in
-// `pr2_sampling_cores.qkh.hpp`, which owns large-vocab 64-bin shard top-k). Selects `+inf` first,
-// skips both `NaN` and `-inf` (matching SMP-05), and pads remaining slots with `-1` on exhaustion.
+// Precondition & cost: `max_k` is capped at `kMaxBoundedK = 64` (remaining slots padded with `-1`);
+// performs `min(row_k_bounds[row], min(max_k, 64))` passes of `O(ceil(width / 256))` with a 9-step
+// barrier reduction per pass. For large vocab / large-k selection use `SamplingTopkShardCore` (SMP-05).
+// Calls single-owner `qs_f32_to_ord` from `qs_kernel.h`, selects `+inf` first, skips both `NaN` and
+// `-inf` (matching SMP-05), and pads remaining slots with `-1` on exhaustion.
 struct RowBoundedTopKMapCore {
+    enum { kMaxBoundedK = 64 };
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
@@ -400,8 +429,9 @@ struct RowBoundedTopKMapCore {
 
         const qs_u32 width = p.qs__op_row_width;
         const qs_u32 max_k = p.qs__op_max_k;
+        const qs_u32 cap_k = (max_k <= (qs_u32)kMaxBoundedK) ? max_k : (qs_u32)kMaxBoundedK;
         const qs_u32 req_k = b.qs__op_row_k_bounds[row];
-        const qs_u32 k = (req_k < max_k) ? req_k : max_k;
+        const qs_u32 k = (req_k < cap_k) ? req_k : cap_k;
 
         typename Binding::Coord coord;
         coord.row_idx = row;

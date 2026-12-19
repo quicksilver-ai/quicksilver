@@ -9664,10 +9664,11 @@ test "fusion X8-X17: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         try std.testing.expectEqual(@as(u32, 0b10), row_ovf_h[0]); // row 1 overflowed, row 0 clean
     }
 
-    // X11: 2-D MaskedRowSoftmaxCore with TreeWindowMaskHook (partial mask, full active, fully masked -> exact 0.0f).
+    // X11: 2-D MaskedRowSoftmaxCore with TreeWindowMaskHook at width=2048 (multi-stride > 256 exposes smem races):
+    // row 0 partial mask, row 1 all active, row 2 fully masked -> exact 0.0f, row 3 unmasked NaN propagates.
     {
-        const rows: usize = 3;
-        const width: usize = 16;
+        const rows: usize = 4;
+        const width: usize = 2048;
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.x11_tree_window_mask_metal_fn,
             .msl_source = fusion_gen.x11_tree_window_mask_metal_msl,
@@ -9684,14 +9685,18 @@ test "fusion X8-X17: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const m_h = bm.sliceAs(u8, rows * width).?;
         for (0..rows) |r| {
             for (0..width) |c| {
-                x_h[r * width + c] = qs.f32ToBf16(@as(f32, @floatFromInt(c)) * 0.25 - 1.0);
+                // Keep logits in [-4, 4] across 2048 cols so softmax sums stay well-conditioned in bf16.
+                x_h[r * width + c] = qs.f32ToBf16(@as(f32, @floatFromInt(c % 32)) * 0.25 - 4.0);
                 m_h[r * width + c] = switch (r) {
-                    0 => if ((c % 2) == 0) 1 else 0, // partially masked
+                    0 => if ((c % 3) == 0) 1 else 0, // partially masked
                     1 => 1, // all active
-                    else => 0, // fully masked -> exact 0.0f, never NaN
+                    2 => 0, // fully masked -> exact 0.0f, never NaN
+                    else => 1, // unmasked NaN propagates (matching production SDPA)
                 };
             }
         }
+        x_h[3 * width + 777] = 0x7FC0; // unmasked qNaN in row 3
+
         const p: g.X11TreeWindowMaskParams = .{ .num_rows = rows, .row_width = width };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -9705,7 +9710,7 @@ test "fusion X8-X17: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         _ = try cb.commitAndWait();
 
         const o_h = bo.sliceAs(u16, rows * width).?;
-        for (0..rows) |r| {
+        for (0..3) |r| {
             var row_max: f32 = -std.math.inf(f32);
             var any_active = false;
             for (0..width) |c| {
@@ -9730,10 +9735,12 @@ test "fusion X8-X17: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
                 } else {
                     const ref = @exp(qs.bf16ToF32(x_h[r * width + c]) - row_max) / sum_exp;
                     const got = qs.bf16ToF32(got_bf);
-                    try std.testing.expectApproxEqAbs(ref, got, 1e-2);
+                    try std.testing.expectApproxEqAbs(ref, got, 1e-3);
                 }
             }
         }
+        // Row 3: unmasked NaN propagates to output (not silently treated as masked).
+        try std.testing.expect(std.math.isNan(qs.bf16ToF32(o_h[3 * width + 777])));
     }
 
     // X12: Causal-conv k=4 stencil with channel-major [C, 4] weights + time-major BF16 [3, C] state carry.
