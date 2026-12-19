@@ -28,7 +28,7 @@ pub fn preflightCompile(lang: hal.KernelLanguage) Error!void {
 }
 
 fn unimplDevice(cfg: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
-    if ((cfg.flags & ~hal.BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return Error.InvalidEnvValue;
+    _ = try hal.backendConfigEagerV2(cfg);
     return Error.UnsupportedOperation;
 }
 fn noopRelease(_: *anyopaque) void {}
@@ -124,6 +124,7 @@ pub const vtable: hal.VTable = .{
     .encLaunchBlocks = noopLaunch,
     .encLaunchThreads = noopLaunch,
     .encEnd = noopRelease,
+    .cmdAddCompletedHandler = null,
     .cmdCommitAsync = unimplCommit,
     .cmdWait = unimplWait,
     .cmdCommitAndWait = unimplWait,

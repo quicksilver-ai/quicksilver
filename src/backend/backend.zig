@@ -168,6 +168,14 @@ pub const BackendConfig = extern struct {
     flags: u32 = 0,
 };
 
+/// Single validator for `BackendConfig.flags` across all built-in backends.
+/// Refuses any unknown/reserved flag bit with `Error.InvalidEnvValue` and returns whether
+/// `BACKEND_CONFIG_FLAG_EAGER_V2` is set.
+pub fn backendConfigEagerV2(cfg: BackendConfig) Error!bool {
+    if ((cfg.flags & ~BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return Error.InvalidEnvValue;
+    return (cfg.flags & BACKEND_CONFIG_FLAG_EAGER_V2) != 0;
+}
+
 /// Flat C-ABI replay descriptors for single-call backend batch encoding (`VTable.encReplayBatch`).
 pub const ReplayCmd = extern struct {
     pso: *anyopaque,
@@ -267,7 +275,7 @@ pub const VTable = struct {
     encLaunchBlocks: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
     encLaunchThreads: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
     encEnd: *const fn (enc: *anyopaque) void,
-    cmdAddCompletedHandler: ?*const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void = null,
+    cmdAddCompletedHandler: ?*const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void,
     cmdCommitAsync: *const fn (cmd: *anyopaque) Error!void,
     cmdWait: *const fn (cmd: *anyopaque) Error!Timing,
     cmdCommitAndWait: *const fn (cmd: *anyopaque) Error!Timing,

@@ -9,7 +9,7 @@ See [NEON’s Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, exec
 ## Core Runtime and MLX-Compatible ABI
 
 - **`quicksilver`** (`src/root.zig`, `libquicksilver`):
-  - **Multi-Backend Hardware Abstraction Layer (HAL, `src/backend/`)**: Portable `QsBackendVTable` (`QS_BACKEND_ABI_VERSION = 1`) with dynamic backend discovery.
+  - **Multi-Backend Hardware Abstraction Layer (HAL, `src/backend/`)**: Portable `QsBackendVTable` (`QS_BACKEND_ABI_VERSION = 2`) with dynamic backend discovery.
   - **Zero-Overhead Execution**: `SlabPool`, 256-byte-aligned `Arena`, 16 KB zero-copy `WrapCache`, `Encoder`, `ReplayGraph`, `custom_kernel` (`KernelDesc`/`GeneratedKernel`), `KernelBundle`, and zero-copy `mmap` Safetensors loaders (`SafetensorsFile`, `ShardedSafetensors`).
   - **High-Level Ops**: 36 tensor ops (`src/ops.zig`) plus 8 fused LLM primitives (`src/ext/llm.zig`: `rmsNormResidual`, `fusedGateUp`, `ropePagedKvAppend`, `pagedGqaAttention`, `moeRouteTopK`, `greedyArgmax`, `gdnStep`, `quantLinear`).
   - **MLX-Compatible ABI**:

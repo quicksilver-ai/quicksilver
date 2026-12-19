@@ -5,27 +5,29 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "../../include/quicksilver_backend.h"
 
 #ifndef QS_HIDDEN
 #define QS_HIDDEN __attribute__((visibility("hidden")))
 #endif
 
-// Single source of truth for Metal runtime limits, replay codes, and barrier modes.
+// Single source of truth for Metal runtime limits; replay codes, barrier modes, and
+// descriptor structs are defined once in `include/quicksilver_backend.h` and aliased here.
 // Plain C (no ObjC/Metal includes) so Zig imports via `b.addTranslateC` on all targets.
 #define QS_METAL_MAX_BUFFERS 31u
 #define QS_METAL_MIN_BUFFER_LEN 16u
 
 typedef enum QsMetalReplayRc {
-    QS_METAL_RC_OK = 0,
-    QS_METAL_RC_BAD_ARG = -1,
-    QS_METAL_RC_SLOT_OVERFLOW = -2,
-    QS_METAL_RC_BAD_SHAPE = -3,
+    QS_METAL_RC_OK = QS_BACKEND_RC_OK,
+    QS_METAL_RC_BAD_ARG = QS_BACKEND_RC_BAD_ARG,
+    QS_METAL_RC_SLOT_OVERFLOW = QS_BACKEND_RC_SLOT_OVERFLOW,
+    QS_METAL_RC_BAD_SHAPE = QS_BACKEND_RC_BAD_SHAPE,
 } QsMetalReplayRc;
 
 typedef enum QsMetalBarrierMode {
-    QS_METAL_BARRIER_SCHEDULED = 0,
-    QS_METAL_BARRIER_NONE = 1,
-    QS_METAL_BARRIER_ALL = 2,
+    QS_METAL_BARRIER_SCHEDULED = QS_BACKEND_BARRIER_SCHEDULED,
+    QS_METAL_BARRIER_NONE = QS_BACKEND_BARRIER_NONE,
+    QS_METAL_BARRIER_ALL = QS_BACKEND_BARRIER_ALL,
 } QsMetalBarrierMode;
 
 #ifdef __cplusplus
@@ -131,33 +133,9 @@ QS_HIDDEN int qs_cmdbuf_signal_shared_event(void* cb, void* shared_event, uint64
 
 QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb);
 QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb);
-typedef struct {
-    void*    pso;
-    uint32_t binding_start;
-    uint8_t  binding_count;
-    uint8_t  barrier_before;
-    uint8_t  use_threadgroups;
-    uint8_t  _pad0;
-    uint32_t grid[3];
-    uint32_t tg[3];
-    size_t   tgmem_len;
-    uint32_t tgmem_idx;
-    uint32_t _pad1;
-} QsMetalReplayCmd;
-
-typedef struct {
-    void*    mtl_buf;
-    size_t   offset_or_len;
-    uint32_t bytes_pool_off;
-    uint16_t patch_id;
-    uint8_t  slot;
-    uint8_t  kind; // 0=buffer, 1=inline_bytes, 2=patch_tensor
-} QsMetalReplayBind;
-
-typedef struct {
-    void*  mtl_buf;
-    size_t byte_offset;
-} QsMetalPatchTensor;
+typedef QsBackendReplayCmd QsMetalReplayCmd;
+typedef QsBackendReplayBind QsMetalReplayBind;
+typedef QsBackendReplayPatchTensor QsMetalPatchTensor;
 
 QS_HIDDEN void qs_encoder_set_pso(void* enc, void* pso);
 QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32_t index);
@@ -186,7 +164,7 @@ QS_HIDDEN void qs_encoder_dispatch_threads(
     uint32_t tx, uint32_t ty, uint32_t tz);
 QS_HIDDEN void qs_encoder_end(void* enc);
 
-typedef void (*QsCmdBufCompletedFn)(void* ctx, int status);
+typedef QsBackendCmdCompletedFn QsCmdBufCompletedFn;
 
 QS_HIDDEN int qs_metal_map_cmdbuf_status(int mtl_status);
 QS_HIDDEN int qs_cmdbuf_add_completed_handler(void* cb, QsCmdBufCompletedFn fn, void* ctx);

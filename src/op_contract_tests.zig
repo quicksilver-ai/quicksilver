@@ -193,6 +193,7 @@ const CountingMock = struct {
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,

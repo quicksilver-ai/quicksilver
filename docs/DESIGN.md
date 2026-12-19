@@ -42,7 +42,7 @@ Separating compatibility from modern features shrinks downstream model code. Exi
 
 ### Layer 1: Multi-Backend Hardware Abstraction Layer (`src/backend/`)
 
-This layer runs on the host CPU and maps one portable `VTable` (`src/backend/backend.zig`) onto four GPU targets. The `VTable` includes three optional native graph hooks (`graphInstantiate`, `graphLaunch`, `graphRelease`) alongside per-dispatch encoding hooks.
+This layer runs on the host CPU and maps one portable `VTable` (`src/backend/backend.zig`) onto four GPU targets, covering core device/memory/compute encoding hooks plus optional residency, purge, concurrent-compute, and flat replay-batch hooks.
 
 | Backend | Target Hardware | Native Runtime and Graph Replay | Status |
 |---|---|---|---|

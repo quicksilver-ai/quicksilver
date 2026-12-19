@@ -53,7 +53,7 @@ fn attribute(cu: *const api.Driver, ordinal: c_int, id: c_int) Error!u32 {
     return @intCast(value);
 }
 fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
-    if ((cfg.flags & ~hal.BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return error.InvalidEnvValue;
+    _ = try hal.backendConfigEagerV2(cfg);
     const lib = try api.open(&.{"libcuda.so.1"});
     errdefer api.close(lib);
     const cu = try api.bind(api.Driver,lib);
@@ -495,6 +495,7 @@ pub const vtable: hal.VTable = .{
     .encSetKernel=setKernel,.encSetBuffer=setBuffer,.encSetBuffers=null,.encReplayBatch=null,.encSetBytes=setBytes,.encSetSharedMem=setShared,
     .encBarrier=noop, // CUDA stream order serializes these launches.
     .encLaunchBlocks=launch,.encLaunchThreads=launchThreads,.encEnd=end,
+    .cmdAddCompletedHandler=null,
     .cmdCommitAsync=commit,.cmdWait=wait,.cmdCommitAndWait=commitWait,.cmdRelease=cmdRelease,
     .lastError=api.lastError,
 };

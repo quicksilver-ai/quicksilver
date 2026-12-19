@@ -1526,6 +1526,7 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         const bad_abi_path = try compileSharedC(allocator, &tmp, root, "pg0_bad_abi", bad_abi_src);
         defer allocator.free(bad_abi_path);
 
+        const cuda_loaded_before = reg.isDynamicallyLoaded(.cuda);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(bad_abi_path));
         const diag = reg.lastDiscoveryError();
         try std.testing.expect(std.mem.indexOf(u8, diag, "wrong_abi_plugin") != null);
@@ -1535,6 +1536,39 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "pg0_bad_abi") != null);
+        try std.testing.expectEqual(cuda_loaded_before, reg.isDynamicallyLoaded(.cuda));
+        if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "wrong_abi_plugin"));
+        reg.clearDiscoveryFailuresForTest();
+
+        // Explicit ABI-1 plugin reporting the full current struct_size must be refused on ABI 2.
+        const abi1_src =
+            \\#include "quicksilver_backend.h"
+            \\static const char* dummy_err(void) { return ""; }
+            \\static const QsBackendVTable g_vt = {
+            \\    .struct_size = sizeof(QsBackendVTable),
+            \\    .kind = QS_BACKEND_CUDA,
+            \\    .name = "legacy_abi1_plugin",
+            \\    .version = "1.0.0",
+            \\    .last_error = dummy_err,
+            \\};
+            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+            \\    *out_vt = &g_vt;
+            \\    *out_abi = 1;
+            \\    return 0;
+            \\}
+        ;
+        const abi1_path = try compileSharedC(allocator, &tmp, root, "pg_v1_legacy_abi1", abi1_src);
+        defer allocator.free(abi1_path);
+
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi1_path));
+        const abi1_diag = reg.lastDiscoveryError();
+        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "legacy_abi1_plugin") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "1.0.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "plugin_abi=1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "host_abi=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "pg_v1_legacy_abi1") != null);
+        try std.testing.expectEqual(cuda_loaded_before, reg.isDynamicallyLoaded(.cuda));
+        if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "legacy_abi1_plugin"));
         reg.clearDiscoveryFailuresForTest();
 
         const bad_size_src =
@@ -1615,7 +1649,7 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
     // is refused by `validatePluginVTable` with `PluginAbiMismatch` naming the exact slot.
     if (comptime builtin.os.tag == .macos) {
         var metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "quickmetal_t2", "0.2.0");
-        try reg.validatePluginVTable(&metal_c, .metal, null);
+        try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&metal_c, .metal, null));
 
         metal_c.residency_add = null;
         var diag_buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);

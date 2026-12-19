@@ -9,7 +9,7 @@
 // Returning 0 registers the backend's VTable into Quicksilver's BackendRegistry.
 //
 // Metal backend plugins remain refused with PluginRefused until host-direct
-// Metal call sites finish migrating onto the versioned vtable (PG-V2/PG-V3):
+// Metal call sites finish migrating onto the versioned vtable:
 // a library with a Metal plugin filename (libquickmetal.dylib / libquickmetal.so)
 // is refused before it is loaded; any other library that reports QS_BACKEND_METAL
 // is refused after qs_backend_plugin_init returns and is never registered.
@@ -151,6 +151,10 @@ typedef struct QsBackendReplayPatchTensor {
     size_t byte_offset;
 } QsBackendReplayPatchTensor;
 
+// Command-buffer completion callback installed via `cmd_add_completed_handler`.
+// `status == 0` indicates successful GPU completion; non-zero indicates a GPU fault.
+typedef void (*QsBackendCmdCompletedFn)(void* ctx, int status);
+
 typedef struct QsBackendVTable {
     uint32_t struct_size;
     uint8_t kind;          // QsBackendKind
@@ -233,6 +237,8 @@ typedef struct QsBackendVTable {
     void (*enc_launch_blocks)(void* enc, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz);
     void (*enc_launch_threads)(void* enc, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz);
     void (*enc_end)(void* enc);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused).
+    int (*cmd_add_completed_handler)(void* cmd, QsBackendCmdCompletedFn fn, void* ctx);
     int (*cmd_commit_async)(void* cmd);
     int (*cmd_wait)(void* cmd, QsBackendTiming* out_timing);
     int (*cmd_commit_and_wait)(void* cmd, QsBackendTiming* out_timing);

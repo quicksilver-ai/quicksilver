@@ -208,8 +208,7 @@ pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
 }
 
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
-    if ((cfg.flags & ~hal.BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return Error.InvalidEnvValue;
-    const eager_v2 = (cfg.flags & hal.BACKEND_CONFIG_FLAG_EAGER_V2) != 0;
+    const eager_v2 = try hal.backendConfigEagerV2(cfg);
 
     registerPrecompiledLibraries();
     const raw = c_impl.qs_device_default() orelse return Error.NoMetalDevice;
@@ -560,6 +559,20 @@ comptime {
     comptimeAssertSameLayout(hal.ReplayBind, qs_metal_c.QsMetalReplayBind);
     comptimeAssertSameLayout(hal.ReplayPatchTensor, qs_metal_c.QsMetalPatchTensor);
 
+    if (qs_metal_c.QS_METAL_RC_OK != qs_metal_c.QS_BACKEND_RC_OK or
+        qs_metal_c.QS_METAL_RC_BAD_ARG != qs_metal_c.QS_BACKEND_RC_BAD_ARG or
+        qs_metal_c.QS_METAL_RC_SLOT_OVERFLOW != qs_metal_c.QS_BACKEND_RC_SLOT_OVERFLOW or
+        qs_metal_c.QS_METAL_RC_BAD_SHAPE != qs_metal_c.QS_BACKEND_RC_BAD_SHAPE)
+    {
+        @compileError("QsMetalReplayRc mismatch with QsBackendReplayRc");
+    }
+    if (qs_metal_c.QS_METAL_BARRIER_SCHEDULED != qs_metal_c.QS_BACKEND_BARRIER_SCHEDULED or
+        qs_metal_c.QS_METAL_BARRIER_NONE != qs_metal_c.QS_BACKEND_BARRIER_NONE or
+        qs_metal_c.QS_METAL_BARRIER_ALL != qs_metal_c.QS_BACKEND_BARRIER_ALL)
+    {
+        @compileError("QsMetalBarrierMode mismatch with QsBackendBarrierMode");
+    }
+
     for (@typeInfo(qs_metal_c).@"struct".decl_names) |dname| {
         if (std.mem.startsWith(u8, dname, "QS_METAL_RC_")) {
             const known = std.mem.eql(u8, dname, "QS_METAL_RC_OK") or
@@ -643,7 +656,7 @@ fn encEnd(enc: *anyopaque) void {
 }
 
 fn cmdAddCompletedHandler(cmd: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) Error!void {
-    if (c.qs_cmdbuf_add_completed_handler(cmd, fn_ptr, ctx) != 0) return Error.CommandBufferCommitFailed;
+    if (c_impl.qs_cmdbuf_add_completed_handler(cmd, fn_ptr, ctx) != 0) return Error.CommandBufferCommitFailed;
 }
 
 fn cmdCommitAsync(cmd: *anyopaque) Error!void {
@@ -718,7 +731,7 @@ pub const vtable: hal.VTable = if (is_macos) .{
 } else stub_vtable;
 
 fn stubDevice(cfg: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
-    if ((cfg.flags & ~hal.BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return Error.InvalidEnvValue;
+    _ = try hal.backendConfigEagerV2(cfg);
     return Error.UnsupportedOperation;
 }
 fn stubRelease(_: *anyopaque) void {}
@@ -813,9 +826,78 @@ const stub_vtable: hal.VTable = .{
     .encLaunchBlocks = stubLaunch,
     .encLaunchThreads = stubLaunch,
     .encEnd = stubRelease,
+    .cmdAddCompletedHandler = null,
     .cmdCommitAsync = stubCommit,
     .cmdWait = stubWait,
     .cmdCommitAndWait = stubWait,
     .cmdRelease = stubRelease,
     .lastError = stubLastError,
 };
+
+// Shrink-only comptime enforcement of the `pub` surface of `backend.metal`.
+// Adding any new `pub` declaration fails compilation immediately; removing a temporary
+// migration function requires shrinking `TEMP_MIGRATION_PUB_DECLS` in the same PR.
+const PERMANENT_PUB_DECLS = [_][]const u8{
+    "vtable",
+    "comptimeAssertSameLayout",
+    "c",
+    "precompiledMetallibBytes",
+    "ResidencyStats",
+    "setResidencyRefreshMsOverrideForTest",
+    "residencyStatsForTest",
+    "resetEagerImpHitsForTest",
+    "eagerImpHitsForTest",
+};
+
+const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{
+    // PG-V2a/b
+    "registerPrecompiledLibraries",
+    "deviceArchName",
+    "makeBufferResident",
+    "purgeBuffer",
+    "evictBufferResident",
+    "commitResidency",
+    "latchEagerV2",
+    // ENV-D1 / ENV-D1b
+    "streamCreateSharingResidency",
+    "fenceCreate",
+    "fenceRelease",
+    "encoderWaitFence",
+    "encoderUpdateFence",
+    // #528
+    "notifySharedEvent",
+};
+
+comptime {
+    @setEvalBranchQuota(10_000);
+    const allowed = PERMANENT_PUB_DECLS ++ TEMP_MIGRATION_PUB_DECLS;
+    const decl_names = @typeInfo(@This()).@"struct".decl_names;
+
+    for (decl_names) |dname| {
+        var found = false;
+        for (allowed) |name| {
+            if (std.mem.eql(u8, dname, name)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            @compileError("unexpected pub decl in backend.metal: '" ++ dname ++ "'; add new backend ops to hal.VTable instead");
+        }
+    }
+    for (allowed) |name| {
+        var found = false;
+        for (decl_names) |dname| {
+            if (std.mem.eql(u8, dname, name)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            @compileError("stale entry in backend.metal pub allow-list: '" ++ name ++ "'; remove it now that the decl is gone");
+        }
+    }
+    if (decl_names.len != allowed.len) {
+        @compileError("backend.metal pub decl count mismatch against shrink-only allow-list");
+    }
+}

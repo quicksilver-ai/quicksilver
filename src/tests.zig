@@ -791,6 +791,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -928,6 +929,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -1078,7 +1080,8 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     const reg = qs.BackendRegistry;
     const hal = qs.backend;
 
-    // T1: Bijection table covers all 41 slots and zero deleted `graph_*` fields remain.
+    // T1: Bijection table covers every hal.VTable slot (derived, no hardcoded count) and zero
+    // deleted `graph_*` fields remain.
     comptime {
         if (@hasField(hal.VTable, "graphInstantiate") or
             @hasField(hal.VTable, "graphLaunch") or
@@ -1092,8 +1095,15 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
         {
             @compileError("graph_* slots must remain deleted from QsBackendVTable (PG-V1 / F9d)");
         }
-        if (reg.SLOT_MAP.len != 41) @compileError("expected 41 slots in SLOT_MAP");
+        const hal_slots = @typeInfo(hal.VTable).@"struct".field_names.len - 1;
+        if (reg.SLOT_MAP.len != hal_slots) @compileError("SLOT_MAP must match hal.VTable slot count");
     }
+
+    // Single config-bits validator rejects every unknown bit and decodes EAGER_V2 cleanly.
+    try std.testing.expectEqual(false, try hal.backendConfigEagerV2(.{ .flags = 0 }));
+    try std.testing.expectEqual(true, try hal.backendConfigEagerV2(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 }));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.backendConfigEagerV2(.{ .flags = 1 << 1 }));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.backendConfigEagerV2(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 | (1 << 31) }));
 
     // T3 + T4: Recording C vtable observes every new slot and config flag through `makeDynamicVTable`,
     // and round-trips faithfully through `exportZigVTable`.
@@ -1121,6 +1131,9 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
         var replay_n_binds: u32 = 0;
         var replay_barrier: u8 = 0;
         var replay_rc: c_int = reg.QS_BACKEND_RC_OK;
+        var completed_calls: usize = 0;
+        var completed_ctx: ?*anyopaque = null;
+        var completed_rc: c_int = 0;
 
         fn reset() void {
             dev_init_flags = 0xffff_ffff;
@@ -1146,6 +1159,9 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             replay_n_binds = 0;
             replay_barrier = 0;
             replay_rc = reg.QS_BACKEND_RC_OK;
+            completed_calls = 0;
+            completed_ctx = null;
+            completed_rc = 0;
         }
 
         fn devInit(cfg_opt: ?*const reg.QsBackendConfig, out_info: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
@@ -1213,6 +1229,12 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             replay_barrier = barrier_mode;
             return replay_rc;
         }
+        fn addCompleted(_: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+            completed_calls += 1;
+            completed_ctx = ctx;
+            if (completed_rc == 0) fn_ptr(ctx, 0);
+            return completed_rc;
+        }
     };
     Rec.reset();
 
@@ -1226,9 +1248,10 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     rec_c.cmd_begin_compute_concurrent = Rec.beginConc;
     rec_c.enc_set_buffers = Rec.setBufs;
     rec_c.enc_replay_batch = Rec.replayBatch;
+    rec_c.cmd_add_completed_handler = Rec.addCompleted;
 
     // Complete Metal table passes `validatePluginVTable`; null header strings are refused naming field.
-    try reg.validatePluginVTable(&rec_c, .metal, null);
+    try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&rec_c, .metal, null));
     {
         var null_name = rec_c;
         null_name.name = null;
@@ -1334,10 +1357,26 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     try std.testing.expectError(qs.Error.InvalidShape, vt.encReplayBatch.?(enc_raw, &dummy_cmd, 1, &dummy_bind, 1, null, 0, null, 0, 99));
     Rec.replay_rc = reg.QS_BACKEND_RC_OK;
 
+    const CbProbe = struct {
+        var fired: usize = 0;
+        fn onDone(_: ?*anyopaque, status: c_int) callconv(.c) void {
+            if (status == 0) fired += 1;
+        }
+    };
+    CbProbe.fired = 0;
+    const cb_ctx: *anyopaque = @ptrFromInt(0x7070);
+    try vt.cmdAddCompletedHandler.?(@ptrFromInt(0x5050), CbProbe.onDone, cb_ctx);
+    try std.testing.expectEqual(@as(usize, 1), Rec.completed_calls);
+    try std.testing.expectEqual(@as(?*anyopaque, cb_ctx), Rec.completed_ctx);
+    try std.testing.expectEqual(@as(usize, 1), CbProbe.fired);
+    Rec.completed_rc = -1;
+    try std.testing.expectError(qs.Error.CommandBufferCommitFailed, vt.cmdAddCompletedHandler.?(@ptrFromInt(0x5050), CbProbe.onDone, cb_ctx));
+    Rec.completed_rc = 0;
+
     // 3. Round-trip through `exportZigVTable` preserves null vs non-null optional slots and
     //    rejects NULL `QsBackendConfig*` with `QS_BACKEND_INIT_ERR_CONFIG`.
     const cuda_c = reg.exportZigVTable(&hal.cuda.vtable, "cuda_opt_check", "0.1.0");
-    try reg.validatePluginVTable(&cuda_c, .cuda, null);
+    try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_c, .cuda, null));
     try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.residency_add)));
     try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.cmd_begin_compute_concurrent)));
     var ci: reg.QsBackendDeviceInfo = .{};
@@ -1806,6 +1845,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -3365,6 +3405,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .encLaunchBlocks = encLaunch,
                 .encLaunchThreads = encLaunch,
                 .encEnd = noopRel,
+                .cmdAddCompletedHandler = null,
                 .cmdCommitAsync = cmdCommit,
                 .cmdWait = cmdWait,
                 .cmdCommitAndWait = cmdWait,
@@ -3678,6 +3719,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -4145,6 +4187,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .encLaunchBlocks = encLaunch,
             .encLaunchThreads = encLaunch,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdWait,
