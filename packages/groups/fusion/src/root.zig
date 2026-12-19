@@ -1118,17 +1118,19 @@ test "fusion: MatmulCore tile_config validation, X7 TwoStage validation, and NAX
 
     // Invalid tile_config checks (every guard in MatmulTileConfig.isValid refused by Rule 2).
     const bad_tiles = [_]contract.MatmulTileConfig{
-        .{ .bm = 0, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 0, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 0, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 0, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 0, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 0, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 5, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 30, .bn = 30, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0 }, // 900 % 256 != 0
-        .{ .bm = 256, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0 }, // CAP=256 > 64
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 128 }, // comptime_k % fg != 0
-        .{ .bm = 32, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 4, .mode2_pipe = false, .paired_n = true, .split_k = 1, .swz = 0, .comptime_n = 128, .comptime_k = 2048 }, // paired_n comptime_n < 256
+        .{ .bm = 0, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 },
+        .{ .bm = 64, .bn = 0, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 },
+        .{ .bm = 64, .bn = 128, .fg = 0, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 0, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 0, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 0, .swz = 2, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 5, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 },
+        .{ .bm = 30, .bn = 30, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 }, // 900 % 256 != 0
+        .{ .bm = 256, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 }, // CAP=256 > 64
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 128, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 4, .ks_in_tg = 1 }, // comptime_k % fg != 0
+        .{ .bm = 32, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 4, .mode2_pipe = false, .paired_n = true, .split_k = 1, .swz = 0, .comptime_n = 128, .comptime_k = 2048, .transpose_b = true, .align_m = false, .align_n = true, .align_k = true, .wm = 1, .wn = 8, .ks_in_tg = 1 }, // paired_n comptime_n < 256
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 2, .wn = 2, .ks_in_tg = 1 }, // wm*wn*ks_in_tg != nsg
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .transpose_b = true, .align_m = false, .align_n = false, .align_k = true, .wm = 0, .wn = 4, .ks_in_tg = 1 }, // zero wm
     };
     for (bad_tiles) |tc| {
         try std.testing.expect(!tc.isValid());
@@ -1206,10 +1208,16 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     // Single-owner groupMathMode table.
     try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.smoke));
     try std.testing.expectEqual(@as(?contract.MathMode, .mlx_safe), contract.groupMathMode(.qwen4));
+    try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.nax_bf16));
+    try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.nax_int8));
 
     // Global MathOrder default unchanged (D5/MM-2 owns any global fast_lossless flip).
     try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .smoke));
     try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .smoke));
+    try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .nax_bf16));
+    try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .nax_bf16));
+    try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .nax_int8));
+    try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .nax_int8));
     try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.fast_lossless, .qwen4));
     try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.mlx, .qwen4));
 
@@ -1230,7 +1238,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         try std.testing.expectEqual(want, mode);
         switch (entry.group) {
             .qwen4 => dev_qwen4 += 1,
-            .smoke => dev_smoke += 1,
+            .smoke, .nax_bf16, .nax_int8 => dev_smoke += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
@@ -1247,7 +1255,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         try std.testing.expectEqual(want, mode);
         switch (entry.group) {
             .qwen4 => aot_qwen4 += 1,
-            .smoke => aot_smoke += 1,
+            .smoke, .nax_bf16, .nax_int8 => aot_smoke += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
@@ -1431,4 +1439,99 @@ test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {
         .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
         .ok => return error.ExpectedOversizedSmemRefusal,
     }
+}
+
+test "composable NAX DAG contracts: K-quantum guard, .act source_loader, mixed W8A16 weight pair, and Tile codegen" {
+    // 1. General K-quantum guard accepts valid multiples across 16/32/64/256 and refuses 0 / non-multiples.
+    for ([_]u32{ 16, 32, 64, 256 }) |q| {
+        try contract.validateNaxKQuantum(q, q);
+        try contract.validateNaxKQuantum(q * 3, q);
+        try std.testing.expectError(error.InvalidNaxKDim, contract.validateNaxKQuantum(0, q));
+        try std.testing.expectError(error.InvalidNaxKDim, contract.validateNaxKQuantum(q + 1, q));
+    }
+    try std.testing.expectError(error.InvalidNaxKDim, contract.validateNaxKQuantum(256, 0));
+
+    // 2. .act slot accepts role=.source_loader (in_arity == 0) for swappable activation tile loaders,
+    //    and refuses source_loader with in_arity != 0.
+    const act_loader = tree.KernelNode.init(
+        "test_i8_act_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.contract.supported_tiles,
+            .type_pairs = &.{.{ .in = .{ .dtype = .int8 }, .out = .{ .dtype = .int8 } }},
+            .width_ratio = .{ .in_width = 1, .out_width = 1 },
+            .output_transform = .none,
+            .operands = &.{},
+            .needs_context = contract.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = 16,
+            .block_k = 32,
+            .cpp_symbol = "TestI8ActLoader",
+            .cpp_header = "nax_int8/nax_int8_matmul_core.qkh.hpp",
+        },
+        graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.cpu_ref,
+        graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.impls,
+        null,
+        null,
+    );
+    var act_slot = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.slot_contracts.act;
+    act_slot.accepted_granularity = .tile_2d;
+    act_slot.accepted_tiles = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.contract.supported_tiles;
+    act_slot.accepted_type_pairs = &.{.{ .in = .{ .dtype = .int8 }, .out = .{ .dtype = .int8 } }};
+    try std.testing.expect(tree.validateEdge("nax_act", .act, act_slot, &act_loader, .fast_lossless) == null);
+
+    var bad_act_loader = act_loader;
+    bad_act_loader.contract.in_arity = 1;
+    try std.testing.expectEqual(
+        tree.RuleId.rule1_role_and_arity,
+        (tree.validateEdge("nax_act_bad", .act, act_slot, &bad_act_loader, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // 3. Mixed-precision W8A16 MatmulCore (bf16 -> f32) accepts an int8 -> int8 weight loader directly
+    //    without requiring a fake int8 -> f32 type pair.
+    const w8a16_w_loader = tree.KernelNode.init(
+        "test_w8a16_i8_weight",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = graphs.graph_nax_w8a16_b256f_bf16.single.matmul.contract.supported_tiles,
+            .type_pairs = &.{.{ .in = .{ .dtype = .int8 }, .out = .{ .dtype = .int8 } }},
+            .width_ratio = .{ .in_width = 1, .out_width = 1 },
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = .{ .dtype = .int8 }, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            },
+            .needs_context = contract.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = 16,
+            .block_k = 32,
+            .cpp_symbol = "TestW8a16WeightLoader",
+            .cpp_header = "nax_int8/nax_int8_matmul_core.qkh.hpp",
+        },
+        graphs.graph_nax_w8a16_b256f_bf16.single.matmul.cpu_ref,
+        graphs.graph_nax_w8a16_b256f_bf16.single.matmul.impls,
+        null,
+        null,
+    );
+    var w8a16_graph = graphs.graph_nax_w8a16_b256f_bf16;
+    w8a16_graph.single.matmul.slots.weight = &w8a16_w_loader;
+    switch (tree.validateGraph(w8a16_graph, .fast_lossless, .metal)) {
+        .ok => {},
+        .err => return error.UnexpectedW8a16ValidationFailure,
+    }
+
+    // 4. Binding::Tile codegen emits the new composable NAX tile traits.
+    const nax_root = graphs.graph_nax_gemm_i8_b256f_bf16.single;
+    const abi = comptime params.deriveRootAbiLayout(nax_root, .metal);
+    const hdr = try codegen.emitRootHeaderBody(std.testing.allocator, nax_root, abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(hdr);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_CONSTEXPR bool TRANSPOSE_B = true;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_CONSTEXPR qs_u32 WM = 2u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_CONSTEXPR qs_u32 WN = 4u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_CONSTEXPR qs_u32 KS_IN_TG = 1u;") != null);
 }

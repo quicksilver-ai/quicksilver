@@ -653,13 +653,14 @@ pub const AvailabilityResult = union(enum) {
     missing: AvailabilityFailure,
 };
 
-fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
+fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind, slot_granularity: c.Granularity) bool {
     return switch (slot) {
         .weight, .map_in => (role == .source_loader and in_arity == 0) or
             (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
             (role == .indexed_gather and (in_arity == 0 or in_arity == 1)),
-        .act => (role == .hook_prologue and in_arity == 1) or
+        .act => (role == .source_loader and in_arity == 0 and slot_granularity == .tile_2d) or
+            (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
             (role == .indexed_gather and in_arity == 1),
         .act_prepass => role == .prepass_reduce and in_arity == 1,
@@ -749,12 +750,17 @@ pub fn findMatchingEpilogueTypePair(
 }
 
 /// Check that a core's `(in -> out)` TypePair is compatible with an attached slot's matched pair.
-/// For `.weight`, the weight loader outputs into the core's compute/accumulator type (`core_tp.out`).
+/// For `.weight`, accepts `core_tp.out` (accumulator type), `core_tp.in` (symmetric compute type),
+/// or `int8` when `core_tp` is mixed-precision `bf16/fp16 -> f32` (W8A16 NAX matmul).
 fn corePairCompatibleWithSlot(core_tp: c.TypePair, slot_kind: c.SlotKind, child_tp: c.TypePair) bool {
     return switch (slot_kind) {
         .act, .map_in => child_tp.out.eql(core_tp.in),
         .act_prepass => child_tp.in.eql(core_tp.in),
-        .weight => child_tp.out.eql(core_tp.out) or child_tp.out.eql(core_tp.in),
+        .weight => child_tp.out.eql(core_tp.out) or
+            child_tp.out.eql(core_tp.in) or
+            ((core_tp.in.eql(.{ .dtype = .bfloat16 }) or core_tp.in.eql(.{ .dtype = .float16 })) and
+                core_tp.out.eql(.{ .dtype = .float32 }) and
+                child_tp.out.eql(.{ .dtype = .int8 })),
         .k_fold => child_tp.in.eql(core_tp.out) and child_tp.out.eql(core_tp.out),
         .store, .rope_epilogue => child_tp.in.eql(core_tp.out),
         .prologue_chain, .epilogue_chain, .root_core => unreachable,
@@ -1019,7 +1025,7 @@ pub fn validateEdge(
     const nc = child.contract;
 
     // Rule 1: slot role & arity.
-    if (!roleAllowedInSlot(nc.role, nc.in_arity, slot_kind)) {
+    if (!roleAllowedInSlot(nc.role, nc.in_arity, slot_kind, slot.accepted_granularity)) {
         return .{
             .parent = parent_id,
             .child = child.id,
