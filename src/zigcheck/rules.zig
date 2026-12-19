@@ -17,10 +17,19 @@ const ast = @import("ast.zig");
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
 
-/// Mutable cross-file state tracking matched scopes, seen owners, and allowlist hit counts.
+fn ruleTargetDecls(rule: root.Rule) []const []const u8 {
+    return switch (rule) {
+        .forbid_names_in_decls => |s| s.decls,
+        .no_self_after_rmw => |s| s.decls,
+        else => &.{},
+    };
+}
+
+/// Mutable cross-file state tracking matched scopes, seen owners, seen rule target decls, and allowlist hit counts.
 pub const RunState = struct {
     row_file_hits: []usize,
     owner_seen: [][]bool,
+    rule_decl_seen: [][]bool,
     allow_hits: [][]u32,
     computed_hits: []u32,
 
@@ -43,6 +52,17 @@ pub const RunState = struct {
             init_owners += 1;
         }
 
+        const rule_decl_seen = try allocator.alloc([]bool, rows.len);
+        errdefer allocator.free(rule_decl_seen);
+        var init_rule_decls: usize = 0;
+        errdefer for (rule_decl_seen[0..init_rule_decls]) |s| allocator.free(s);
+        for (rows, 0..) |row, i| {
+            const decls = ruleTargetDecls(row.rule);
+            rule_decl_seen[i] = try allocator.alloc(bool, decls.len);
+            @memset(rule_decl_seen[i], false);
+            init_rule_decls += 1;
+        }
+
         const allow_hits = try allocator.alloc([]u32, rows.len);
         errdefer allocator.free(allow_hits);
         var init_allows: usize = 0;
@@ -60,6 +80,7 @@ pub const RunState = struct {
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
+            .rule_decl_seen = rule_decl_seen,
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
         };
@@ -69,13 +90,16 @@ pub const RunState = struct {
         allocator.free(self.row_file_hits);
         for (self.owner_seen) |s| allocator.free(s);
         allocator.free(self.owner_seen);
+        for (self.rule_decl_seen) |s| allocator.free(s);
+        allocator.free(self.rule_decl_seen);
         for (self.allow_hits) |s| allocator.free(s);
         allocator.free(self.allow_hits);
         allocator.free(self.computed_hits);
     }
 
-    /// Emits `ZC-SCOPE` for empty scopes or unseen owners, and `ZC-STALE` for allowlist
-    /// entries whose hit count fell below their configured `count`.
+    /// Emits `ZC-SCOPE` for empty scopes, unseen owners, or unseen rule target decls (preventing
+    /// `forbid_names_in_decls` and `no_self_after_rmw` from failing open on renames), and
+    /// `ZC-STALE` for allowlist entries whose hit count fell below their configured `count`.
     pub fn finalize(
         self: *const RunState,
         allocator: std.mem.Allocator,
@@ -84,10 +108,10 @@ pub const RunState = struct {
         report: *root.Report,
     ) !void {
         for (rows, 0..) |row, ri| {
+            const scope_path = if (row.scope.len > 0 and row.scope[0].len > 0) row.scope[0] else ".";
             if (self.row_file_hits[ri] == 0) {
                 const msg = try std.fmt.allocPrint(allocator, "row '{s}' scope matched zero files", .{row.id});
                 defer allocator.free(msg);
-                const scope_path = if (row.scope.len > 0 and row.scope[0].len > 0) row.scope[0] else ".";
                 try report.addFinding(allocator, scope_path, 1, 1, "ZC-SCOPE", msg, "");
             }
             for (row.owners, 0..) |owner, oi| {
@@ -98,6 +122,17 @@ pub const RunState = struct {
                         try std.fmt.allocPrint(allocator, "row '{s}' owner path not found", .{row.id});
                     defer allocator.free(msg);
                     try report.addFinding(allocator, owner.path, 1, 1, "ZC-SCOPE", msg, owner.decl orelse "");
+                }
+            }
+            for (ruleTargetDecls(row.rule), 0..) |target_decl, di| {
+                if (!self.rule_decl_seen[ri][di]) {
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "row '{s}' target declaration '{s}' not found",
+                        .{ row.id, target_decl },
+                    );
+                    defer allocator.free(msg);
+                    try report.addFinding(allocator, scope_path, 1, 1, "ZC-SCOPE", msg, target_decl);
                 }
             }
             for (row.allow, 0..) |a, ai| {
@@ -344,6 +379,18 @@ const Walker = struct {
                     }
                 } else if (sitePathMatches(self.rel_path, owner.path)) {
                     self.state.owner_seen[ri][oi] = true;
+                }
+            }
+            if (self.rowActiveHere(ri, self.in_test)) {
+                switch (row.rule) {
+                    .forbid_names_in_decls => |spec| {
+                        for (spec.decls, 0..) |d, di| {
+                            if (!self.state.rule_decl_seen[ri][di] and std.mem.eql(u8, cur_decl, d)) {
+                                self.state.rule_decl_seen[ri][di] = true;
+                            }
+                        }
+                    },
+                    else => {},
                 }
             }
         }
@@ -737,8 +784,12 @@ const Walker = struct {
 
             for (self.all_fns.items) |f| {
                 if (!row.include_tests and f.in_test) continue;
-                if (!listContains(spec.decls, f.decl_path)) continue;
+                const matched_idx: ?usize = for (spec.decls, 0..) |d, di| {
+                    if (std.mem.eql(u8, f.decl_path, d)) break di;
+                } else null;
+                const di = matched_idx orelse continue;
                 const body = f.body_node orelse continue;
+                self.state.rule_decl_seen[ri][di] = true;
 
                 var sbuf: [2]Ast.Node.Index = undefined;
                 const stmts = self.tree.blockStatements(&sbuf, body) orelse continue;
@@ -1575,7 +1626,11 @@ pub fn checkBytes(
         if (!row.include_tests and is_test_file) continue;
         switch (row.rule) {
             .no_builtin => has_builtin_rule = true,
-            .names_only_in_owners, .forbid_names_in_decls => has_name_rule = true,
+            .names_only_in_owners => has_name_rule = true,
+            .forbid_names_in_decls => {
+                has_name_rule = true;
+                has_decl_owners = true;
+            },
             .no_binop_on_field => {
                 has_name_rule = true;
                 has_position_rule = true;
