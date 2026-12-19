@@ -1512,6 +1512,28 @@ pub fn build(b: *std.Build) void {
     const kg_llm_step = b.step("quickgroup-llm-test", "Run quickgroup-llm portable .qk.hpp ABI and CPU reference tests");
     kg_llm_step.dependOn(&run_kg_llm.step);
     test_step.dependOn(kg_llm_step);
+    // Portable .qk.hpp quickformats decode kernels (FP8, MLX affine, GGUF, HINT).
+    const kg_formats_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/formats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    kg_formats_mod.addAnonymousImport("qs_formats_decode.qk.hpp", .{
+        .root_source_file = b.path("packages/groups/formats/kernels/qs_formats_decode.qk.hpp"),
+    });
+    const kg_formats_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-formats-test",
+        .root_module = kg_formats_mod,
+    });
+    const run_kg_formats = b.addRunArtifact(kg_formats_tests);
+    const kg_formats_step = b.step("quickgroup-formats-test", "Run quickgroup-formats portable .qk.hpp ABI and support-matrix tests");
+    kg_formats_step.dependOn(&run_kg_formats.step);
+    test_step.dependOn(kg_formats_step);
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
@@ -1524,6 +1546,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "quickgroup_formats", .module = kg_formats_mod },
+            .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_mod },
         },
     });
