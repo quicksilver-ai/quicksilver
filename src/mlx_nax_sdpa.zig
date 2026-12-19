@@ -409,7 +409,7 @@ fn dispatchFullSdpaNaxMetal(
 
 /// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
 /// with explicit `causal_offset` (`qL_off`, allowing key `k <= causal_offset + q`).
-/// Single owner shared by `ops.flashSdpaPrefillBf16` (native `fast_lossless`) and `fullSdpaMlxNax`.
+/// Called by `ops.flashSdpaPrefillBf16` (native `fast_lossless`); shares `fullSdpaMlxNaxImpl` with `fullSdpaMlxNax`.
 pub fn fullSdpaMlxNaxWithOffset(
     dev: Device,
     cache: *PipelineCache,
