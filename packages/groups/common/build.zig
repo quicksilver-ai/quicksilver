@@ -74,7 +74,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_smoke_msl", .module = smoke_msl_mod },
         },
     });
-    mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("include/qs_smoke_kernel.qk.hpp") });
     mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = ptx_out });
     mod.addOptions("kg_val_opts", val_opts);
 
