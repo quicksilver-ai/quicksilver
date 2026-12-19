@@ -185,22 +185,9 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
 }
 
 fn formatSealConflict(allocator: std.mem.Allocator, err: anyerror, conflict: qd.devmatch.SealConflict) ![]u8 {
-    if (err == error.MissingFallback and conflict.second_name.len > 0) {
-        return std.fmt.allocPrint(allocator, "{s}: '{s}' requires fallback '{s}', which is missing from the recipe set", .{
-            @errorName(err), conflict.first_name, conflict.second_name,
-        });
-    }
-    if (conflict.second_name.len > 0) {
-        if (conflict.field) |f| {
-            return std.fmt.allocPrint(allocator, "{s}: '{s}' conflicts with '{s}' on field {s}", .{
-                @errorName(err), conflict.first_name, conflict.second_name, f,
-            });
-        }
-        return std.fmt.allocPrint(allocator, "{s}: '{s}' conflicts with '{s}'", .{
-            @errorName(err), conflict.first_name, conflict.second_name,
-        });
-    }
-    return std.fmt.allocPrint(allocator, "{s}: '{s}'", .{ @errorName(err), conflict.first_name });
+    const detail = try qd.devmatch.describeSealConflict(allocator, conflict);
+    defer allocator.free(detail);
+    return std.fmt.allocPrint(allocator, "{s}: {s}", .{ @errorName(err), detail });
 }
 
 const Mismatch = struct {
