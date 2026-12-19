@@ -18,10 +18,22 @@ fn addValidateCli(
     root_source: std.Build.LazyPath,
     val_opts: *std.Build.Step.Options,
 ) *std.Build.Step.Compile {
+    const cli_hdr_mod = b.createModule(.{
+        .root_source_file = b.path("header.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const cli_smoke_msl_mod = b.createModule(.{
+        .root_source_file = b.path("smoke_msl.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = cli_hdr_mod }},
+    });
     const cli_mod = b.createModule(.{
         .root_source_file = root_source,
         .target = b.graph.host,
         .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_smoke_msl", .module = cli_smoke_msl_mod }},
     });
     cli_mod.addOptions("kg_val_opts", val_opts);
     return b.addExecutable(.{

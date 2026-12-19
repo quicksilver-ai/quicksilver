@@ -1429,6 +1429,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/groups/common/src/validate_cli.zig"),
         .target = b.graph.host,
         .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl }},
     });
     kg_val_cli_mod.addOptions("kg_val_opts", kg_val_opts);
     const kg_val_exe = b.addExecutable(.{
