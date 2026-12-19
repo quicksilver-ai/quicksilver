@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Host compile-failure verifier for `quickgroup-fusion` negative fixtures:
-//! 1. Verifies `bad_graph_comptime.zig` fails Zig comptime with structured diagnostics.
-//! 2. Verifies `neg_sig_mismatch.cpp` and `neg_matrix_hook_mismatch.cpp` fail C++14 `CheckSig`.
-//! 3. Verifies both the per-row and umbrella `QS_HOST_ABI_CHECK` `#error` guards fire.
-//! 4. Verifies every generated `verify_row_abi` assertion (`buffer_ro` constness, `buffer_rw`
+//! Host C++14 compile-failure verifier for `quickgroup-fusion` negative fixtures
+//! (Zig-side comptime checks run directly as `Compile.expect_errors` steps in `build.zig`):
+//! 1. Verifies `neg_sig_mismatch.cpp` and `neg_matrix_hook_mismatch.cpp` fail C++14 `CheckSig`.
+//! 2. Verifies both the per-row and umbrella `QS_HOST_ABI_CHECK` `#error` guards fire.
+//! 3. Verifies every generated `verify_row_abi` assertion (`buffer_ro` constness, `buffer_rw`
 //!    writability, dense slot indices, `slot_params`, and all 4 scalar types) fires on its own.
+//! 4. Verifies mutating shipped `smoke_bf16_hooks.qkh.hpp` fails `CheckSig`.
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -132,44 +133,20 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len < 11 or ((args.len - 11) % 3) != 0) {
+    if (args.len != 7) {
         std.debug.print(
-            "usage: qs-fusion-neg-check <zig_exe> <bad_zig> <fusion_root> <qs_root> <qs_metal_c> <common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out> [--core-dep <name> <path>]...\n",
+            "usage: qs-fusion-neg-check <zig_exe> <common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
             .{},
         );
         std.process.exit(2);
     }
 
     const zig_exe = args[1];
-    const bad_zig = args[2];
-    const fusion_root = args[3];
-    const qs_root = args[4];
-    const qs_metal_c = args[5];
-    const common_inc = args[6];
-    const gen_dir = args[7];
-    const neg_cpp = args[8];
-    const neg_matrix_cpp = args[9];
-    const stamp_out = args[10];
-
-    const CoreDep = struct {
-        name: []const u8,
-        path: []const u8,
-    };
-    var core_deps: std.ArrayListUnmanaged(CoreDep) = .empty;
-    defer core_deps.deinit(allocator);
-    var has_fsopen = false;
-    var has_kg_hdr = false;
-    var arg_i: usize = 11;
-    while (arg_i < args.len) : (arg_i += 3) {
-        if (!std.mem.eql(u8, args[arg_i], "--core-dep")) {
-            std.debug.print("unexpected flag '{s}' (expected --core-dep)\n", .{args[arg_i]});
-            std.process.exit(2);
-        }
-        const dep_name = args[arg_i + 1];
-        if (std.mem.eql(u8, dep_name, "fsopen")) has_fsopen = true;
-        if (std.mem.eql(u8, dep_name, "quickgroup_common_header")) has_kg_hdr = true;
-        try core_deps.append(allocator, .{ .name = dep_name, .path = args[arg_i + 2] });
-    }
+    const common_inc = args[2];
+    const gen_dir = args[3];
+    const neg_cpp = args[4];
+    const neg_matrix_cpp = args[5];
+    const stamp_out = args[6];
 
     const work_dir = try std.fmt.allocPrint(allocator, "{s}.work", .{stamp_out});
     defer allocator.free(work_dir);
@@ -181,64 +158,7 @@ pub fn main(init: std.process.Init) !void {
     const obj_out2 = try std.fmt.allocPrint(allocator, "{s}/neg_matrix.o", .{work_dir});
     defer allocator.free(obj_out2);
 
-    const m_root = try std.fmt.allocPrint(allocator, "-Mroot={s}", .{bad_zig});
-    defer allocator.free(m_root);
-    const m_fusion = try std.fmt.allocPrint(allocator, "-Mquickgroup_fusion={s}", .{fusion_root});
-    defer allocator.free(m_fusion);
-    const m_qs = try std.fmt.allocPrint(allocator, "-Mquicksilver={s}", .{qs_root});
-    defer allocator.free(m_qs);
-    const m_metal_c = try std.fmt.allocPrint(allocator, "-Mqs_metal_c={s}", .{qs_metal_c});
-    defer allocator.free(m_metal_c);
-
-    var owned_flags: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (owned_flags.items) |s| allocator.free(s);
-        owned_flags.deinit(allocator);
-    }
-    var zig_argv: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer zig_argv.deinit(allocator);
-
-    try zig_argv.appendSlice(allocator, &.{
-        zig_exe,
-        "build-obj",
-        "-fno-emit-bin",
-        "--dep",
-        "quickgroup_fusion",
-        m_root,
-        "--dep",
-        "quicksilver",
-        "--dep",
-        "quickformats",
-        m_fusion,
-        "--dep",
-        "qs_metal_c",
-    });
-    for (core_deps.items) |d| {
-        try zig_argv.appendSlice(allocator, &.{ "--dep", d.name });
-    }
-    try zig_argv.appendSlice(allocator, &.{ m_qs, m_metal_c });
-    for (core_deps.items) |d| {
-        if (has_fsopen and std.mem.eql(u8, d.name, "quickformats")) {
-            try zig_argv.appendSlice(allocator, &.{ "--dep", "fsopen" });
-        }
-        if (has_kg_hdr and std.mem.eql(u8, d.name, "quickgroup_llm")) {
-            try zig_argv.appendSlice(allocator, &.{ "--dep", "quickgroup_common_header" });
-        }
-        const m_flag = try std.fmt.allocPrint(allocator, "-M{s}={s}", .{ d.name, d.path });
-        try owned_flags.append(allocator, m_flag);
-        try zig_argv.append(allocator, m_flag);
-    }
-
-    // 1. Negative Zig comptime graph check.
-    try runExpectFail(
-        allocator,
-        init.io,
-        "bad_graph_comptime.zig",
-        zig_argv.items,
-        &.{ "parent=", "child=", "slot=", "rule=", "reason=" },
-    );
-
-    // 2. Negative C++14 CheckSig mismatch check.
+    // 1. Negative C++14 CheckSig mismatch check.
     try runExpectFail(
         allocator,
         init.io,
@@ -492,37 +412,7 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
-    // 6. Negative Zig comptime check: oversize Params (> MAX_INLINE_BYTES) fails to compile.
-    {
-        const bad_inline_path = try std.fs.path.join(allocator, &.{ work_dir, "neg_max_inline_bytes.zig" });
-        defer allocator.free(bad_inline_path);
-        const bad_inline_src =
-            \\const fusion = @import("quickgroup_fusion");
-            \\comptime {
-            \\    // RopeAppendKvParams is 12 bytes; limit 8 proves deriveRootAbiLayout's MAX_INLINE_BYTES guard fires.
-            \\    _ = fusion.params.deriveRootAbiLayoutWithLimit(fusion.graphs.graph_rope_append_kv.single, .metal, 8);
-            \\}
-            \\pub export fn trigger() void {}
-            \\
-        ;
-        try cwd.writeFile(init.io, .{ .sub_path = bad_inline_path, .data = bad_inline_src });
-        const m_bad_inline = try std.fmt.allocPrint(allocator, "-Mroot={s}", .{bad_inline_path});
-        defer allocator.free(m_bad_inline);
-        var inline_argv: std.ArrayList([]const u8) = .empty;
-        defer inline_argv.deinit(allocator);
-        try inline_argv.appendSlice(allocator, zig_argv.items);
-        // Replace `-Mroot=<bad_graph_comptime.zig>` (index 5) with our oversize-Params fixture.
-        inline_argv.items[5] = m_bad_inline;
-        try runExpectFail(
-            allocator,
-            init.io,
-            "neg_max_inline_bytes.zig",
-            inline_argv.items,
-            &.{"Root Params struct exceeds qs.types.MAX_INLINE_BYTES"},
-        );
-    }
-
-    // 7. Negative C++14 check on the SHIPPED `smoke_bf16_hooks.qkh.hpp`: mutating
+    // 5. Negative C++14 check on the SHIPPED `smoke_bf16_hooks.qkh.hpp`: mutating
     //    `ScaleF32Hook::apply` to take `qs_bf16` instead of `float` must fail CheckSig.
     {
         const shipped_hooks_src = try cwd.readFileAlloc(
@@ -583,38 +473,6 @@ pub fn main(init: std.process.Init) !void {
                 cpp_path,
             },
             &.{"HookT::apply signature mismatch"},
-        );
-    }
-
-    // 8. Negative Zig comptime check: tee_store with out_arity == 3 fails assertValidGraph at comptime.
-    {
-        const bad_tee_path = try std.fs.path.join(allocator, &.{ work_dir, "neg_tee_arity.zig" });
-        defer allocator.free(bad_tee_path);
-        const bad_tee_src =
-            \\const fusion = @import("quickgroup_fusion");
-            \\comptime {
-            \\    var bad_store = fusion.graphs.node_x3_bf16_tee_store;
-            \\    bad_store.contract.out_arity = 3;
-            \\    var bad_graph = fusion.graphs.graph_x3_tee_store;
-            \\    bad_graph.single.map.slots.store = &bad_store;
-            \\    fusion.tree.assertValidGraph(bad_graph, .fast_lossless, .metal);
-            \\}
-            \\pub export fn trigger() void {}
-            \\
-        ;
-        try cwd.writeFile(init.io, .{ .sub_path = bad_tee_path, .data = bad_tee_src });
-        const m_bad_tee = try std.fmt.allocPrint(allocator, "-Mroot={s}", .{bad_tee_path});
-        defer allocator.free(m_bad_tee);
-        var tee_argv: std.ArrayList([]const u8) = .empty;
-        defer tee_argv.deinit(allocator);
-        try tee_argv.appendSlice(allocator, zig_argv.items);
-        tee_argv.items[5] = m_bad_tee;
-        try runExpectFail(
-            allocator,
-            init.io,
-            "neg_tee_arity.zig",
-            tee_argv.items,
-            &.{"tee_store (X3) must declare out_arity == 2"},
         );
     }
 
