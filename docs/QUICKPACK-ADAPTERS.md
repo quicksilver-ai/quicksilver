@@ -89,4 +89,4 @@ Use your repository and a published tag. Choose one selector. `tag` resolves an 
 
 `qpk add backend:metal`, `qpk install backend:metal`, and manifests declaring `backend:metal` fail closed before fetching or writing any files, and the root `quickpack.yaml` does not declare a `quickmetal` dependency.
 
-Run `bash scripts/test-qpk-metal.sh` from the checkout after building `qpk` to verify the refusal paths and that the root manifest has no `quickmetal` entry.
+Run `scripts/ci/run-test scripts/test-qpk-metal.sh` from the checkout after building `qpk` to verify the refusal paths and that the root manifest has no `quickmetal` entry.

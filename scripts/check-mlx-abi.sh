@@ -58,5 +58,5 @@ if [[ ${QS_METAL_TESTS:-0} == 1 ]]; then
   # no MLX source build.
   bash scripts/abi/oracle.sh "$headers" "$tmp/oracle"
   python3 scripts/abi/parity.py "$headers" "$tmp/oracle"
-  bash scripts/check-math-order.sh "$headers" "$tmp/oracle/lib"
+  scripts/ci/run-test scripts/check-math-order.sh "$headers" "$tmp/oracle/lib"
 fi

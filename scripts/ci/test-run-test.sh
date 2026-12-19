@@ -557,6 +557,167 @@ else
   fail "T5j PTY stdin read" "PTY stdin probe failed or hung"
 fi
 
+cat > "$TMP/t5k_trivial.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+:
+SH
+if python3 - "$RUN_TEST" "$TMP/t5k_trivial.sh" <<'PY'
+import signal, subprocess, sys
+
+run_test, script = sys.argv[1:3]
+for i in range(1, 101):
+    p = subprocess.run(
+        ["/bin/bash", run_test, script],
+        preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_DFL),
+        restore_signals=True,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    if p.returncode != 0 or p.stderr != "":
+        raise SystemExit(f"run {i}/100 failed: rc={p.returncode} stderr={p.stderr!r}")
+PY
+then
+  pass "T5k 100 consecutive trivial runs exit 0 with strictly empty stderr (#594)"
+else
+  fail "T5k 100 clean-stderr runs" "stderr noise or non-zero exit during 100 runs"
+fi
+
+if python3 - "$RUN_TEST" "$TEST_LIB" "$TMP" <<'PY'
+import os, signal, subprocess, sys, time
+
+run_test, test_lib, tmp = sys.argv[1:4]
+for sig_name, sig, expected_rc in [("TERM", signal.SIGTERM, 143), ("INT", signal.SIGINT, 130)]:
+    gc_pid_file = os.path.join(tmp, f"t5l_gc_{sig_name}.pid")
+    script = os.path.join(tmp, f"t5l_gc_{sig_name}.sh")
+    with open(script, "w") as f:
+        f.write(
+            f"#!/usr/bin/env bash\n"
+            f"set -euo pipefail\n"
+            f"source {test_lib!r}\n"
+            f"( sleep 30 & echo \"$!\" > {gc_pid_file!r}; wait ) &\n"
+            f"wait\n"
+        )
+    def reset_sigs():
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    p = subprocess.Popen(
+        ["/bin/bash", run_test, script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        preexec_fn=reset_sigs,
+    )
+    gc_pid = None
+    try:
+        t0 = time.monotonic()
+        while not (os.path.exists(gc_pid_file) and os.path.getsize(gc_pid_file) > 0):
+            if time.monotonic() - t0 > 5.0:
+                p.kill()
+                raise SystemExit(f"{sig_name}: grandchild pid file timeout")
+            time.sleep(0.05)
+        gc_pid = int(open(gc_pid_file).read().strip())
+        p.send_signal(sig)
+        rc = p.wait(timeout=5.0)
+        if rc != expected_rc:
+            raise SystemExit(f"{sig_name}: rc={rc}, expected {expected_rc}")
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        if alive:
+            raise SystemExit(f"{sig_name}: grandchild pid {gc_pid} still alive after 2s")
+    finally:
+        if gc_pid is not None:
+            try:
+                os.kill(gc_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+PY
+then
+  pass "T5l TERM (143) and INT (130) kill background sleep grandchildren within 2s"
+else
+  fail "T5l grandchild cleanup" "grandchild survived TERM or INT or wrong exit code"
+fi
+
+HUP_TMP="$TMP/hup-tmpdir"
+mkdir -p "$HUP_TMP"
+if python3 - "$RUN_TEST" "$TEST_LIB" "$TMP" "$HUP_TMP" <<'PY'
+import os, signal, subprocess, sys, time
+
+run_test, test_lib, tmp, hup_tmp = sys.argv[1:5]
+body_pid_file = os.path.join(tmp, "t5m_hup.pid")
+script = os.path.join(tmp, "t5m_hup.sh")
+with open(script, "w") as f:
+    f.write(
+        f"#!/usr/bin/env bash\n"
+        f"set -euo pipefail\n"
+        f"source {test_lib!r}\n"
+        f"echo \"$$\" > {body_pid_file!r}\n"
+        f"sleep 30\n"
+    )
+env = os.environ.copy()
+env["TMPDIR"] = hup_tmp
+def reset_sigs():
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+p = subprocess.Popen(
+    ["/bin/bash", run_test, script],
+    env=env,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    preexec_fn=reset_sigs,
+)
+body_pid = None
+try:
+    t0 = time.monotonic()
+    while not (os.path.exists(body_pid_file) and os.path.getsize(body_pid_file) > 0):
+        if time.monotonic() - t0 > 5.0:
+            p.kill()
+            raise SystemExit("HUP: body pid file timeout")
+        time.sleep(0.05)
+    body_pid = int(open(body_pid_file).read().strip())
+    time.sleep(0.1)
+    p.send_signal(signal.SIGHUP)
+    rc = p.wait(timeout=5.0)
+    if rc != 129:
+        raise SystemExit(f"HUP: rc={rc}, expected 129")
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(body_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    if alive:
+        raise SystemExit(f"HUP: body pid {body_pid} still alive after 2s")
+finally:
+    if body_pid is not None:
+        try:
+            os.kill(body_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+PY
+then
+  left_hup="$(find "$HUP_TMP" -mindepth 1 -name 'qs-run-test.*' | wc -l | tr -d ' ')"
+  if [ "$left_hup" = "0" ]; then
+    pass "T5m SIGHUP (129) stops eval body and leaves zero qs-run-test.* temp dirs"
+  else
+    fail "T5m SIGHUP forwarding" "leftover temp dirs: $left_hup"
+  fi
+else
+  fail "T5m SIGHUP forwarding" "HUP forwarding probe failed"
+fi
+
 # T6: live [[ ]] fixes (G12 check-mlx-abi.sh:7-8, G14 package-qpk.sh:15) fail closed on /bin/bash.
 MLX_FAKE="$TMP/mlx-c-fake"
 mkdir -p "$MLX_FAKE/mlx/c"
@@ -584,6 +745,23 @@ if [ "$(uname -s)-$(uname -m)" = "Darwin-arm64" ]; then
 fi
 expect_fail "T6c package-qpk.sh fails closed on invalid SemVer version under /bin/bash" "invalid version 'not-a-semver'" \
   /bin/bash "$TMP/pkg-repo/scripts/package-qpk.sh" "$target_arg"
+
+# T7: static check — no workflow or script starts a shell test script with plain bash or sh.
+t7_re='(^|[[:space:];|&(])((/bin/|/usr/bin/env[[:space:]]+)?(ba)?sh)[[:space:]]+["'\'']?([^[:space:]"'\'']*/)?(test-[^[:space:]"'\'']*\.sh|[^[:space:]"'\'']*_test\.sh|check-qpk-recovery\.sh|check-math-order\.sh)([[:space:]"'\'';|&]|$)'
+t7_rc=0
+t7_raw="$(git -C "$ROOT" grep -n -E "$t7_re" -- .github/workflows scripts 2>&1)" || t7_rc=$?
+if [ "$t7_rc" -eq 1 ]; then
+  t7_hits=""
+elif [ "$t7_rc" -eq 0 ]; then
+  t7_hits="$(grep -Ev '^[^:]+:[0-9]+:[[:space:]]*#' <<< "$t7_raw" || true)"
+else
+  t7_hits="git grep error (rc=$t7_rc): $t7_raw"
+fi
+if [ -z "$t7_hits" ]; then
+  pass "T7 static check: zero plain bash/sh invocations of shell test scripts in .github/workflows and scripts"
+else
+  fail "T7 direct test invocation static check" "$t7_hits"
+fi
 
 echo "run-test suite: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

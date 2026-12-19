@@ -69,14 +69,26 @@ set +e
 # without leaving SIGPIPE ignored or invoking any PATH interpreter. Detach TTY
 # stdin so a background process group reading stdin gets EOF instead of stopping
 # on SIGTTIN; piped and redirected stdin remain connected.
+#
+# On macOS bash 3.2, both parent and child call setpgid(child, child) under
+# `set -m`; when the child loses the race it prints `child setpgid (...):
+# Operation not permitted` to its inherited fd 2 before applying its own
+# redirections (#594). Redirect the group's fd 2 to /dev/null at fork time and
+# restore the real stderr via fd 9 inside the child (`2>&9 9>&-`) so that
+# job-control noise is dropped while all body stderr is preserved. Note: the
+# test body does not inherit any caller-supplied fd 9.
+exec 9>&2
 set -m
-if [ -t 0 ]; then
-  /bin/bash -c "$runner_cmd" "$script_real" "$@" </dev/null &
-else
-  /bin/bash -c "$runner_cmd" "$script_real" "$@" <&0 &
-fi
+{
+  if [ -t 0 ]; then
+    /bin/bash -c "$runner_cmd" "$script_real" "$@" </dev/null 2>&9 9>&- &
+  else
+    /bin/bash -c "$runner_cmd" "$script_real" "$@" <&0 2>&9 9>&- &
+  fi
+} 2>/dev/null
 child_pid=$!
 set +m
+exec 9>&-
 wait "$child_pid"
 rc=$?
 child_pid=""
