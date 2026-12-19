@@ -488,7 +488,7 @@ pub const vtable: hal.VTable = .{
     .bufferAlloc=bufferAlloc,.bufferWrapHostNoCopy=unsupportedWrap,
     .bufferRetain=bufferRetain,.bufferPurge=null,.bufferRelease=bufferRelease,
     .copyH2D=copyH2D,.copyD2H=copyD2H,
-    .kernelCompile=compile,.kernelRelease=kernelRelease,
+    .kernelCompile=compile,.kernelCompileFc=null,.kernelRelease=kernelRelease,
     .eventCreate=eventCreate,.eventRelease=eventRelease,.eventValue=eventValue,.eventSignalCpu=signalCpu,
     .cmdBegin=cmdBegin,.cmdWaitEvent=waitEvent,.cmdSignalEvent=signalEvent,.cmdBeginCompute=beginCompute,
     .cmdBeginComputeConcurrent=null,

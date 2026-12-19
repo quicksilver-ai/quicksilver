@@ -82,6 +82,8 @@ const c_impl = struct {
         source_len: usize,
         fn_name: [*:0]const u8,
         math_mode: c_int,
+        constants: ?[*]const hal.FnConstant,
+        n_constants: u32,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
     ) ?*anyopaque;
@@ -421,6 +423,29 @@ fn kernelCompile(
     fn_name_z: [:0]const u8,
     math_mode: MathMode,
 ) Error!hal.CompiledKernel {
+    return compileWithConstants(dev, lang, source, fn_name_z, math_mode, &.{});
+}
+
+fn kernelCompileFc(
+    dev: *anyopaque,
+    lang: hal.KernelLanguage,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: MathMode,
+    constants: []const hal.FnConstant,
+) Error!hal.CompiledKernel {
+    if (constants.len == 0 or lang != .msl) return Error.UnsupportedOperation;
+    return compileWithConstants(dev, lang, source, fn_name_z, math_mode, constants);
+}
+
+fn compileWithConstants(
+    dev: *anyopaque,
+    lang: hal.KernelLanguage,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: MathMode,
+    constants: []const hal.FnConstant,
+) Error!hal.CompiledKernel {
     var max_tg: u32 = 0;
     var simd_w: u32 = 0;
     const pso = switch (lang) {
@@ -431,7 +456,9 @@ fn kernelCompile(
                 source.ptr,
                 source.len,
                 fn_name_z.ptr,
-                @intFromEnum(math_mode),
+                @backingInt(math_mode),
+                constants.ptr,
+                @intCast(constants.len),
                 &max_tg,
                 &simd_w,
             );
@@ -540,6 +567,13 @@ comptime {
     comptimeAssertSameLayout(hal.ReplayCmd, qs_metal_c.QsMetalReplayCmd);
     comptimeAssertSameLayout(hal.ReplayBind, qs_metal_c.QsMetalReplayBind);
     comptimeAssertSameLayout(hal.ReplayPatchTensor, qs_metal_c.QsMetalPatchTensor);
+    comptimeAssertSameLayout(hal.FnConstant, qs_metal_c.QsBackendFnConstant);
+    if (@backingInt(hal.FnConstantKind.bool) != qs_metal_c.QS_BACKEND_FN_CONSTANT_BOOL or
+        @backingInt(hal.FnConstantKind.int32) != qs_metal_c.QS_BACKEND_FN_CONSTANT_INT32 or
+        @backingInt(hal.FnConstantKind.uint32) != qs_metal_c.QS_BACKEND_FN_CONSTANT_UINT32)
+    {
+        @compileError("FnConstantKind mismatch with QsBackendFnConstantKind");
+    }
 
     if (qs_metal_c.QS_METAL_RC_OK != qs_metal_c.QS_BACKEND_RC_OK or
         qs_metal_c.QS_METAL_RC_BAD_ARG != qs_metal_c.QS_BACKEND_RC_BAD_ARG or
@@ -702,6 +736,7 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .copyH2D = copyH2D,
     .copyD2H = copyD2H,
     .kernelCompile = kernelCompile,
+    .kernelCompileFc = kernelCompileFc,
     .kernelRelease = kernelRelease,
     .eventCreate = eventCreate,
     .eventRelease = eventRelease,
@@ -806,6 +841,7 @@ const stub_vtable: hal.VTable = .{
     .copyH2D = stubCopyH2D,
     .copyD2H = stubCopyD2H,
     .kernelCompile = stubCompile,
+    .kernelCompileFc = null,
     .kernelRelease = stubRelease,
     .eventCreate = stubEvent,
     .eventRelease = stubRelease,

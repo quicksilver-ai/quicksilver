@@ -1,4 +1,4 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 2`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 3`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define QS_BACKEND_ABI_VERSION 2u
+#define QS_BACKEND_ABI_VERSION 3u
 
 // Configuration flags passed to `device_init_default`.
 // Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
@@ -118,6 +118,20 @@ typedef struct QsBackendCompiledKernel {
     uint32_t warp_size;
 } QsBackendCompiledKernel;
 
+typedef enum QsBackendFnConstantKind {
+    QS_BACKEND_FN_CONSTANT_BOOL = 0,
+    QS_BACKEND_FN_CONSTANT_INT32 = 1,
+    QS_BACKEND_FN_CONSTANT_UINT32 = 2,
+} QsBackendFnConstantKind;
+
+// One Metal `[[function_constant(index)]]` value. A bool holds 0 or 1.
+typedef struct QsBackendFnConstant {
+    uint16_t index;
+    uint8_t kind; // QsBackendFnConstantKind
+    uint8_t _pad;
+    uint32_t value;
+} QsBackendFnConstant;
+
 typedef struct QsBackendTiming {
     double start_s;
     double end_s;
@@ -198,6 +212,19 @@ typedef struct QsBackendVTable {
         size_t source_len,
         const char* fn_name_z,
         int32_t math_mode,
+        QsBackendCompiledKernel* out_kernel);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): `kernel_compile` with
+    // function-constant values. `constants` holds `n_constants` >= 1 entries (at most 8),
+    // with no index repeated.
+    int (*kernel_compile_fc)(
+        void* dev,
+        uint8_t lang,
+        const char* source,
+        size_t source_len,
+        const char* fn_name_z,
+        int32_t math_mode,
+        const QsBackendFnConstant* constants,
+        uint32_t n_constants,
         QsBackendCompiledKernel* out_kernel);
     void (*kernel_release)(void* kernel);
 

@@ -1532,7 +1532,7 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         try std.testing.expect(std.mem.indexOf(u8, diag, "wrong_abi_plugin") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "1.2.3") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_abi=99") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=3") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "pg0_bad_abi") != null);
@@ -1540,7 +1540,7 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "wrong_abi_plugin"));
         reg.clearDiscoveryFailuresForTest();
 
-        // Explicit ABI-1 plugin reporting the full current struct_size must be refused on ABI 2.
+        // Explicit ABI-2 plugin reporting the full current struct_size must be refused on ABI 3.
         const abi1_src =
             \\#include "quicksilver_backend.h"
             \\static const char* dummy_err(void) { return ""; }
@@ -1553,7 +1553,7 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
             \\};
             \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
             \\    *out_vt = &g_vt;
-            \\    *out_abi = 1;
+            \\    *out_abi = 2;
             \\    return 0;
             \\}
         ;
@@ -1564,8 +1564,8 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         const abi1_diag = reg.lastDiscoveryError();
         try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "legacy_abi1_plugin") != null);
         try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "1.0.0") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "plugin_abi=1") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "host_abi=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "plugin_abi=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "host_abi=3") != null);
         try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "pg_v1_legacy_abi1") != null);
         try std.testing.expectEqual(cuda_loaded_before, reg.isDynamicallyLoaded(.cuda));
         if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "legacy_abi1_plugin"));

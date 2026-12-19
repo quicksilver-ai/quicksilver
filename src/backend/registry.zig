@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 2`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 3`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -25,9 +25,10 @@ const ReplayCmd = hal.ReplayCmd;
 const ReplayBind = hal.ReplayBind;
 const ReplayPatchTensor = hal.ReplayPatchTensor;
 const CmdCompletedFn = hal.CmdCompletedFn;
+const FnConstant = hal.FnConstant;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 2;
+pub const QS_BACKEND_ABI_VERSION: u32 = 3;
 
 pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 
@@ -76,12 +77,19 @@ pub const QsBackendCompiledKernel = extern struct {
     warp_size: u32 = 0,
 };
 
+pub const QsBackendFnConstant = extern struct {
+    index: u16 = 0,
+    kind: u8 = 0,
+    _pad: u8 = 0,
+    value: u32 = 0,
+};
+
 pub const QsBackendTiming = extern struct {
     start_s: f64 = 0.0,
     end_s: f64 = 0.0,
 };
 
-/// Versioned C ABI backend vtable (`QS_BACKEND_ABI_VERSION = 2`).
+/// Versioned C ABI backend vtable (`QS_BACKEND_ABI_VERSION = 3`).
 /// Every function slot is nullable for safe validation of external C plugins, and NO field
 /// carries a `= null` default so every Zig literal must name every slot explicitly.
 pub const QsBackendVTable = extern struct {
@@ -109,6 +117,7 @@ pub const QsBackendVTable = extern struct {
     copy_d2h: ?*const fn (*anyopaque, [*]u8, usize, *anyopaque, usize) callconv(.c) c_int,
 
     kernel_compile: ?*const fn (*anyopaque, u8, [*]const u8, usize, [*:0]const u8, i32, *QsBackendCompiledKernel) callconv(.c) c_int,
+    kernel_compile_fc: ?*const fn (*anyopaque, u8, [*]const u8, usize, [*:0]const u8, i32, ?[*]const QsBackendFnConstant, u32, *QsBackendCompiledKernel) callconv(.c) c_int,
     kernel_release: ?*const fn (*anyopaque) callconv(.c) void,
 
     event_create: ?*const fn (*anyopaque, *?*anyopaque) callconv(.c) c_int,
@@ -163,6 +172,7 @@ pub const SlotShape = enum {
     copy_h2d,
     copy_d2h,
     kernel_compile,
+    kernel_compile_fc,
     event_value,
     event_signal_cpu,
     cmd_begin,
@@ -207,6 +217,7 @@ pub const SLOT_MAP = [_]SlotMapping{
     .{ .hal_name = "copyH2D", .c_name = "copy_h2d", .shape = .copy_h2d },
     .{ .hal_name = "copyD2H", .c_name = "copy_d2h", .shape = .copy_d2h },
     .{ .hal_name = "kernelCompile", .c_name = "kernel_compile", .shape = .kernel_compile },
+    .{ .hal_name = "kernelCompileFc", .c_name = "kernel_compile_fc", .shape = .kernel_compile_fc },
     .{ .hal_name = "kernelRelease", .c_name = "kernel_release", .shape = .void_1 },
     .{ .hal_name = "eventCreate", .c_name = "event_create", .shape = .create_handle, .fail_err = Error.SharedEventCreateFailed },
     .{ .hal_name = "eventRelease", .c_name = "event_release", .shape = .void_1 },
@@ -732,6 +743,20 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
                 .warp_size = ck.warp_size,
             };
         }
+        fn callKernelCompileFc(dev: *anyopaque, lang: KernelLanguage, src: []const u8, fn_z: [:0]const u8, mm: MathMode, constants: []const FnConstant) Error!CompiledKernel {
+            const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
+            var ck: QsBackendCompiledKernel = .{};
+            const raw: [*]const QsBackendFnConstant = @ptrCast(constants.ptr);
+            if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), raw, @intCast(constants.len), &ck) != 0) {
+                return Error.PipelineCompileFailed;
+            }
+            return .{
+                .raw = ck.raw orelse return Error.PipelineCompileFailed,
+                .max_threads_per_block = ck.max_threads_per_block,
+                .warp_size = ck.warp_size,
+            };
+        }
         fn callEventValue(ev: *anyopaque) u64 {
             const c = cvt() orelse return 0;
             const f = slotFn(c) orelse return 0;
@@ -833,6 +858,7 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
         .copy_h2d => S.callCopyH2D,
         .copy_d2h => S.callCopyD2H,
         .kernel_compile => S.callKernelCompile,
+        .kernel_compile_fc => S.callKernelCompileFc,
         .event_value => S.callEventValue,
         .event_signal_cpu => S.callEventSignalCpu,
         .cmd_begin => S.callCmdBegin,
@@ -953,6 +979,20 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
             return 0;
         }
+        fn callKernelCompileFc(d: *anyopaque, lang_u: u8, src: [*]const u8, src_len: usize, fn_z: [*:0]const u8, mm_i: i32, cs_opt: ?[*]const QsBackendFnConstant, n_cs: u32, out_k: *QsBackendCompiledKernel) callconv(.c) c_int {
+            const lang = std.enums.fromInt(KernelLanguage, lang_u) orelse return -1;
+            const mm = std.enums.fromInt(MathMode, mm_i) orelse return -1;
+            const cs = cs_opt orelse return -1;
+            if (n_cs == 0) return -1;
+            var fc: hal.FnConstants = .{};
+            for (cs[0..n_cs]) |c| {
+                const kind = std.enums.fromInt(hal.FnConstantKind, c.kind) orelse return -1;
+                fc.put(.{ .index = c.index, .kind = kind, .value = c.value }) catch return -1;
+            }
+            const ck = hal_fn(d, lang, src[0..src_len], std.mem.span(fn_z), mm, fc.slice()) catch return -1;
+            out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
+            return 0;
+        }
         fn callEventValue(e: *anyopaque) callconv(.c) u64 {
             return hal_fn(e);
         }
@@ -1047,6 +1087,7 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
         .copy_h2d => S.callCopyH2D,
         .copy_d2h => S.callCopyD2H,
         .kernel_compile => S.callKernelCompile,
+        .kernel_compile_fc => S.callKernelCompileFc,
         .event_value => S.callEventValue,
         .event_signal_cpu => S.callEventSignalCpu,
         .cmd_begin => S.callCmdBegin,

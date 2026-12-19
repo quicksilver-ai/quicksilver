@@ -15,6 +15,7 @@ pub const MemoryDomain = hal.MemoryDomain;
 pub const KernelLanguage = hal.KernelLanguage;
 pub const KernelBundle = hal.KernelBundle;
 pub const DeviceInfo = hal.DeviceInfo;
+pub const FnConstants = hal.FnConstants;
 
 const EagerV2State = enum(u8) {
     unset = 0,
@@ -140,7 +141,24 @@ pub const Device = struct {
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
     ) Error!Pipeline {
-        const ck = try self.vt.kernelCompile(self.raw, lang, source, fn_name_z, math_mode);
+        return self.compileKernelFc(lang, source, fn_name_z, math_mode, &.none);
+    }
+
+    /// A non-empty `fc` needs a backend with `kernelCompileFc`; any other backend refuses it.
+    pub fn compileKernelFc(
+        self: Device,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        const ck = if (fc.len == 0)
+            try self.vt.kernelCompile(self.raw, lang, source, fn_name_z, math_mode)
+        else blk: {
+            const compile = self.vt.kernelCompileFc orelse return Error.UnsupportedOperation;
+            break :blk try compile(self.raw, lang, source, fn_name_z, math_mode, fc.slice());
+        };
         return .{
             .vt = self.vt,
             .raw = ck.raw,
@@ -319,6 +337,18 @@ pub const PipelineCache = struct {
         fn_name: []const u8,
         math_mode: MathMode,
     ) u64 {
+        return hashStaticKeyFc(kind, lang, source, fn_name, math_mode, &.none);
+    }
+
+    /// `hashStaticKey` plus the function-constant values; the empty set gives `hashStaticKey`.
+    pub fn hashStaticKeyFc(
+        kind: BackendKind,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name: []const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) u64 {
         var h = std.hash.Wyhash.init(0x5153_5053_4f53_0001); // "QSPSOS" (disjoint from "QSPSO2")
         const meta: [3]u8 = .{ @intFromEnum(kind), @intFromEnum(lang), @intCast(@intFromEnum(math_mode)) };
         h.update(&meta);
@@ -330,6 +360,7 @@ pub const PipelineCache = struct {
         const fn_len: u64 = fn_name.len;
         h.update(std.mem.asBytes(&fn_len));
         h.update(fn_name);
+        h.update(std.mem.sliceAsBytes(fc.slice()));
         return h.final();
     }
 
@@ -379,6 +410,7 @@ pub const PipelineCache = struct {
         source: []const u8,
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
+        fc: *const FnConstants,
     ) Error!Pipeline {
         if (self.fastLookup(key)) |cached| return cached;
         {
@@ -389,7 +421,7 @@ pub const PipelineCache = struct {
                 return entry.pipe;
             }
         }
-        var compiled = try dev.compileKernel(lang, source, fn_name_z, math_mode);
+        var compiled = try dev.compileKernelFc(lang, source, fn_name_z, math_mode, fc);
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.map.get(key)) |existing| {
@@ -423,7 +455,7 @@ pub const PipelineCache = struct {
         math_mode: MathMode,
     ) Error!Pipeline {
         const key = hashKey(dev.vt.kind, lang, source, fn_name_z, math_mode);
-        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode);
+        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, &.none);
     }
 
     /// Zero-full-source-hash lookup/compile for immutable static / `@embedFile` shader sources.
@@ -437,8 +469,21 @@ pub const PipelineCache = struct {
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
     ) Error!Pipeline {
-        const key = hashStaticKey(dev.vt.kind, lang, source, fn_name_z, math_mode);
-        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode);
+        return self.getOrCompileStaticFc(dev, lang, source, fn_name_z, math_mode, &.none);
+    }
+
+    /// `getOrCompileStatic` for a function specialized with `fc`; each distinct set is its own entry.
+    pub fn getOrCompileStaticFc(
+        self: *PipelineCache,
+        dev: Device,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        const key = hashStaticKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
+        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, fc);
     }
 
     pub fn getOrCompileBundle(

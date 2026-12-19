@@ -411,6 +411,7 @@ const FakeGpuBackend = struct {
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
         .kernelCompile = kernelCompile,
+        .kernelCompileFc = null,
         .kernelRelease = kernelRelease,
         .eventCreate = eventCreate,
         .eventRelease = eventRelease,

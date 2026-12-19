@@ -104,6 +104,7 @@ pub const vtable: hal.VTable = .{
     .copyH2D = unimplCopyH2D,
     .copyD2H = unimplCopyD2H,
     .kernelCompile = unimplCompile,
+    .kernelCompileFc = null,
     .kernelRelease = noopRelease,
     .eventCreate = unimplEvent,
     .eventRelease = noopRelease,

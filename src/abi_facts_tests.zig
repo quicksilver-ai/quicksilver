@@ -348,6 +348,14 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
         assertSameLayout(reg.QsBackendRawBuffer, c_backend.QsBackendRawBuffer);
         assertSameLayout(reg.QsBackendCompiledKernel, c_backend.QsBackendCompiledKernel);
         assertSameLayout(reg.QsBackendTiming, c_backend.QsBackendTiming);
+        assertSameLayout(reg.QsBackendFnConstant, c_backend.QsBackendFnConstant);
+        assertSameLayout(hal.FnConstant, c_backend.QsBackendFnConstant);
+        if (@intFromEnum(hal.FnConstantKind.bool) != c_backend.QS_BACKEND_FN_CONSTANT_BOOL or
+            @intFromEnum(hal.FnConstantKind.int32) != c_backend.QS_BACKEND_FN_CONSTANT_INT32 or
+            @intFromEnum(hal.FnConstantKind.uint32) != c_backend.QS_BACKEND_FN_CONSTANT_UINT32)
+        {
+            @compileError("QsBackendFnConstantKind mismatch between backend.zig and quicksilver_backend.h");
+        }
         assertSameLayout(hal.ReplayCmd, c_backend.QsBackendReplayCmd);
         assertSameLayout(hal.ReplayBind, c_backend.QsBackendReplayBind);
         assertSameLayout(hal.ReplayPatchTensor, c_backend.QsBackendReplayPatchTensor);
@@ -383,7 +391,7 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
         }
     }
 
-    try testing.expectEqual(@as(u32, 2), reg.QS_BACKEND_ABI_VERSION);
+    try testing.expectEqual(@as(u32, 3), reg.QS_BACKEND_ABI_VERSION);
     try testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
     try testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, @sizeOf(u32)));
 }

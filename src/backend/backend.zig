@@ -141,6 +141,59 @@ pub const CompiledKernel = struct {
     warp_size: u32,
 };
 
+pub const FnConstantKind = enum(u8) {
+    bool = 0,
+    int32 = 1,
+    uint32 = 2,
+};
+
+/// One Metal function-constant value (`[[function_constant(index)]]`). A bool holds 0 or 1.
+pub const FnConstant = extern struct {
+    index: u16,
+    kind: FnConstantKind,
+    _pad: u8 = 0,
+    value: u32,
+};
+
+/// Function-constant values for one pipeline, kept sorted by index with no duplicates, so equal
+/// sets have equal bytes. The empty set compiles exactly as `kernelCompile` does.
+pub const FnConstants = struct {
+    pub const capacity = 8;
+    pub const none: FnConstants = .{};
+
+    items: [capacity]FnConstant = undefined,
+    len: u8 = 0,
+
+    pub fn slice(self: *const FnConstants) []const FnConstant {
+        return self.items[0..self.len];
+    }
+
+    pub fn putBool(self: *FnConstants, index: u16, value: bool) Error!void {
+        return self.put(.{ .index = index, .kind = .bool, .value = @intFromBool(value) });
+    }
+
+    pub fn putInt32(self: *FnConstants, index: u16, value: i32) Error!void {
+        return self.put(.{ .index = index, .kind = .int32, .value = @bitCast(value) });
+    }
+
+    pub fn putUint32(self: *FnConstants, index: u16, value: u32) Error!void {
+        return self.put(.{ .index = index, .kind = .uint32, .value = value });
+    }
+
+    /// The one validator for a constant set: refuses a full set, a repeated index and a bool
+    /// that isn't 0 or 1.
+    pub fn put(self: *FnConstants, c: FnConstant) Error!void {
+        if (self.len == capacity) return Error.PipelineCompileFailed;
+        if (c.kind == .bool and c.value > 1) return Error.PipelineCompileFailed;
+        var at: usize = self.len;
+        while (at > 0 and self.items[at - 1].index > c.index) : (at -= 1) {}
+        if (at > 0 and self.items[at - 1].index == c.index) return Error.PipelineCompileFailed;
+        std.mem.copyBackwards(FnConstant, self.items[at + 1 .. self.len + 1], self.items[at..self.len]);
+        self.items[at] = .{ .index = c.index, .kind = c.kind, .value = c.value };
+        self.len += 1;
+    }
+};
+
 pub const RawBuffer = struct {
     raw: *anyopaque,
     host_ptr: ?[*]u8, // non-null for unified_shared / host_pinned; null for discrete device_local
@@ -239,6 +292,15 @@ pub const VTable = struct {
         source: []const u8,
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
+    ) Error!CompiledKernel,
+    // Optional: compile with function-constant values (sorted by index, never empty).
+    kernelCompileFc: ?*const fn (
+        dev: *anyopaque,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        constants: []const FnConstant,
     ) Error!CompiledKernel,
     kernelRelease: *const fn (kernel: *anyopaque) void,
 

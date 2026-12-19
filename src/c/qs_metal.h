@@ -29,7 +29,6 @@ typedef enum QsMetalBarrierMode {
     QS_METAL_BARRIER_NONE = QS_BACKEND_BARRIER_NONE,
     QS_METAL_BARRIER_ALL = QS_BACKEND_BARRIER_ALL,
 } QsMetalBarrierMode;
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -111,6 +110,8 @@ QS_HIDDEN void* qs_pipeline_compile(
     size_t source_len,
     const char* fn_name,
     int math_mode,
+    const QsBackendFnConstant* constants,
+    uint32_t n_constants,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width);
 QS_HIDDEN void* qs_pipeline_compile_metallib(

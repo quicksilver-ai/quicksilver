@@ -10358,3 +10358,102 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
 }
+
+test "gpu: function constants specialize one function into separate cached pipelines" {
+    const msl: []const u8 =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\constant bool fc_flip [[function_constant(0)]];
+        \\constant uint fc_mul [[function_constant(1)]];
+        \\constant uint fc_add [[function_constant(2)]];
+        \\constant bool fc_has_add = is_function_constant_defined(fc_add);
+        \\kernel void fc_probe_k(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+        \\    if (tid == 0u) out[0] = (fc_flip ? fc_mul * 3u : fc_mul + 1u) + (fc_has_add ? fc_add : 0u);
+        \\}
+    ;
+    var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx.deinit();
+
+    var a: qs.FnConstants = .{};
+    try a.putBool(0, true);
+    try a.putUint32(1, 5);
+    var b: qs.FnConstants = .{};
+    try b.putUint32(1, 5);
+    try b.putBool(0, false);
+    // fc_add is optional, so a and b compile without it.
+    var c = a;
+    try c.putUint32(2, 100);
+
+    const before = ctx.pipelines.count();
+    const pa = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, msl, "fc_probe_k", .precise, &a);
+    const pb = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, msl, "fc_probe_k", .precise, &b);
+    const pc = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, msl, "fc_probe_k", .precise, &c);
+    const pa_again = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, msl, "fc_probe_k", .precise, &a);
+    try std.testing.expect(pa.raw != pb.raw);
+    try std.testing.expectEqual(pa.raw, pa_again.raw);
+    try std.testing.expectEqual(before + 3, ctx.pipelines.count());
+
+    var out_buf = try qs.Buffer.alloc(ctx.dev, 64);
+    defer out_buf.deinit();
+    const out_u32 = out_buf.sliceAs(u32, 1).?;
+    const tt = qs.op_contract.mintTestTicket();
+    for ([_]qs.Pipeline{ pa, pb, pc }, [_]u32{ 15, 6, 115 }) |pso, want| {
+        out_u32[0] = 0;
+        var cb = try qs.CommandBuffer.begin(ctx.queue, false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso);
+        try enc.setBuffer(out_buf.raw, 0, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(want, out_u32[0]);
+    }
+
+    // Without values the function can't become a pipeline: no silent default for a missing constant.
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, msl, "fc_probe_k", .precise),
+    );
+    // A partial set, a value of the wrong kind, or a value at an undeclared index is refused too.
+    var only_flip: qs.FnConstants = .{};
+    try only_flip.putBool(0, true);
+    var only_mul: qs.FnConstants = .{};
+    try only_mul.putUint32(1, 5);
+    var wrong_kind: qs.FnConstants = .{};
+    try wrong_kind.putUint32(0, 1);
+    try wrong_kind.putUint32(1, 5);
+    var undeclared = a;
+    try undeclared.putUint32(3, 7);
+    for ([_]*const qs.FnConstants{ &only_flip, &only_mul, &wrong_kind, &undeclared }) |fc| {
+        try std.testing.expectError(
+            qs.Error.PipelineCompileFailed,
+            ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, msl, "fc_probe_k", .precise, fc),
+        );
+    }
+    try std.testing.expectEqual(before + 3, ctx.pipelines.count());
+}
+
+test "gpu: a refused function-constant set leaves the precompiled library cached" {
+    const precompiled_metallibs = @import("precompiled_metallibs");
+    if (!precompiled_metallibs.precompile_enabled) return error.SkipZigTest;
+    const kg_ops = @import("quickgroup_ops");
+    const src = kg_ops.COPY_MSL;
+    const fn_z = "qs_embed_take_bf16";
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const mm = @backingInt(qs.metal_units.MathMode.precise);
+
+    _ = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, src, fn_z, .precise);
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(ctx.dev.raw, src.ptr, src.len, mm));
+
+    // The function declares no constants, so the set is refused without a source recompile.
+    var fc: qs.FnConstants = .{};
+    try fc.putBool(0, true);
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, src, fn_z, .precise, &fc),
+    );
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(ctx.dev.raw, src.ptr, src.len, mm));
+}

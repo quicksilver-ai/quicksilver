@@ -768,15 +768,91 @@ QS_HIDDEN int qs_library_is_precompiled(
 }
 #endif
 
+static MTLDataType fn_constant_type(uint8_t kind) {
+    switch (kind) {
+        case QS_BACKEND_FN_CONSTANT_BOOL: return MTLDataTypeBool;
+        case QS_BACKEND_FN_CONSTANT_INT32: return MTLDataTypeInt;
+        case QS_BACKEND_FN_CONSTANT_UINT32: return MTLDataTypeUInt;
+        default: return MTLDataTypeNone;
+    }
+}
+
+// Looks up `name` and specializes it with `constants`; `*out_missing` is set only when the library
+// has no such function. The set is checked against the function's declared constants first: every
+// required constant needs a value, and every value must name a declared constant. Metal leaves a
+// missing required constant undefined and ignores an undeclared one; it refuses a wrong type itself.
+static id<MTLFunction> new_function(
+    id<MTLLibrary> lib,
+    NSString* name,
+    const QsBackendFnConstant* constants,
+    uint32_t n_constants,
+    int* out_missing,
+    NSError** out_err) {
+    *out_missing = 0;
+    id<MTLFunction> base = [lib newFunctionWithName:name];
+    if (base == nil) {
+        *out_missing = 1;
+        return nil;
+    }
+    NSDictionary<NSString*, MTLFunctionConstant*>* declared = base.functionConstantsDictionary;
+    for (uint32_t i = 0; i < n_constants; ++i) {
+        const QsBackendFnConstant* c = &constants[i];
+        if (fn_constant_type(c->kind) == MTLDataTypeNone) {
+            snprintf(g_qs_err, sizeof(g_qs_err), "function constant %u has unknown kind %u", c->index, c->kind);
+            return nil;
+        }
+        MTLFunctionConstant* decl = nil;
+        for (NSString* key in declared) {
+            if (declared[key].index == c->index) {
+                decl = declared[key];
+                break;
+            }
+        }
+        if (decl == nil) {
+            snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' declares no function constant at index %u",
+                     name.UTF8String, c->index);
+            return nil;
+        }
+    }
+    for (NSString* key in declared) {
+        MTLFunctionConstant* decl = declared[key];
+        if (!decl.required) continue;
+        bool supplied = false;
+        for (uint32_t i = 0; i < n_constants && !supplied; ++i) {
+            supplied = constants[i].index == decl.index;
+        }
+        if (!supplied) {
+            snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' needs a value for function constant '%s'",
+                     name.UTF8String, key.UTF8String);
+            return nil;
+        }
+    }
+    if (n_constants == 0) return base;
+    MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+    for (uint32_t i = 0; i < n_constants; ++i) {
+        const QsBackendFnConstant* c = &constants[i];
+        if (c->kind == QS_BACKEND_FN_CONSTANT_BOOL) {
+            const bool b = c->value != 0;
+            [values setConstantValue:&b type:MTLDataTypeBool atIndex:c->index];
+        } else {
+            [values setConstantValue:&c->value type:fn_constant_type(c->kind) atIndex:c->index];
+        }
+    }
+    return [lib newFunctionWithName:name constantValues:values error:out_err];
+}
+
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,
     const char* source,
     size_t source_len,
     const char* fn_name,
     int math_mode,
+    const QsBackendFnConstant* constants,
+    uint32_t n_constants,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width) {
-    if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL) {
+    if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL ||
+        (constants == NULL && n_constants != 0)) {
         set_err("qs_pipeline_compile: invalid argument");
         return NULL;
     }
@@ -849,10 +925,13 @@ QS_HIDDEN void* qs_pipeline_compile(
             set_err("qs_pipeline_compile: invalid UTF-8 function name");
             return NULL;
         }
-        id<MTLFunction> fn = [lib newFunctionWithName:ns_fn];
-        if (fn == nil && loaded_from_precompiled) {
+        set_err(NULL);
+        int fn_missing = 0;
+        id<MTLFunction> fn = new_function(lib, ns_fn, constants, n_constants, &fn_missing, &err);
+        if (fn == nil && fn_missing && loaded_from_precompiled) {
             // Graceful degradation if a precompiled .metallib lacks a function gated on a newer
-            // Metal version: recompile from source and replace the cache entry.
+            // Metal version: recompile from source and replace the cache entry. A refused constant
+            // set is the caller's error and leaves the precompiled entry in place.
             err = nil;
             set_err(NULL);
             id<MTLLibrary> src_lib = compile_library_from_source(d, lang_ver, math_mode, source, source_len, &err);
@@ -860,7 +939,7 @@ QS_HIDDEN void* qs_pipeline_compile(
                 lib = src_lib;
                 loaded_from_precompiled = 0;
                 lib_cache_put(dev, (uint32_t)lang_ver, (int32_t)math_mode, src_sha, lib, 0, 1);
-                fn = [lib newFunctionWithName:ns_fn];
+                fn = new_function(lib, ns_fn, constants, n_constants, &fn_missing, &err);
             } else {
                 if (g_qs_err[0] == '\0' || err != nil) {
                     set_err_ns("MSL compile failed", err);
@@ -869,7 +948,11 @@ QS_HIDDEN void* qs_pipeline_compile(
             }
         }
         if (fn == nil) {
-            snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' not found in compiled library", fn_name);
+            if (err != nil) {
+                set_err_ns("newFunctionWithName:constantValues: failed", err);
+            } else if (g_qs_err[0] == '\0') {
+                snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' not found in compiled library", fn_name);
+            }
             return NULL;
         }
 
