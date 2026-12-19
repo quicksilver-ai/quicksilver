@@ -228,6 +228,21 @@ pub fn dispatchKeyPairForTest(
     };
 }
 
+fn lookupDispatchCache(
+    h1: u64,
+    h2: u64,
+    dev_raw: *anyopaque,
+    cache_ptr: usize,
+    inputs_len: usize,
+) ?*const CachedDispatch {
+    for (dispatch_cache[0..dispatch_cache_len]) |*entry| {
+        if (entry.h1 == h1 and entry.h2 == h2 and entry.dev_raw == dev_raw and entry.cache_ptr == cache_ptr and entry.shape_infos_len == inputs_len) {
+            return entry;
+        }
+    }
+    return null;
+}
+
 fn dispatchCached(
     allocator: std.mem.Allocator,
     dev: qs.Device,
@@ -244,22 +259,20 @@ fn dispatchCached(
     const cache_ptr = @intFromPtr(cache);
     const h1 = hashDispatchKey(0x5153_4354_4C31, dev_raw, cache_ptr, desc, inputs, outputs, template_args);
     const h2 = hashDispatchKey(0x9E37_79B9_7F4A, dev_raw, cache_ptr, desc, inputs, outputs, template_args);
-    for (dispatch_cache[0..dispatch_cache_len]) |*entry| {
-        if (entry.h1 == h1 and entry.h2 == h2 and entry.dev_raw == dev.raw and entry.cache_ptr == cache_ptr and entry.shape_infos_len == inputs.len) {
-            return ck.dispatchPsoRw(
-                dev,
-                cache,
-                enc,
-                entry.pso,
-                entry.shape_infos[0..entry.shape_infos_len],
-                inputs,
-                outputs,
-                grid_threads,
-                tg_threads,
-                null,
-                entry.write_in_mask,
-            );
-        }
+    if (lookupDispatchCache(h1, h2, dev.raw, cache_ptr, inputs.len)) |entry| {
+        return ck.dispatchPsoRw(
+            dev,
+            cache,
+            enc,
+            entry.pso,
+            entry.shape_infos[0..entry.shape_infos_len],
+            inputs,
+            outputs,
+            grid_threads,
+            tg_threads,
+            null,
+            entry.write_in_mask,
+        );
     }
 
     var gen = try ck.generateSource(allocator, desc, inputs, outputs, template_args);
@@ -2396,4 +2409,44 @@ test "qwen4_fus_unit: dispatchCached key distinguishes constant (<8) vs device (
     try std.testing.expect(!std.meta.eql(k_scalar, k_1));
     try std.testing.expectEqual(k_1, k_7);
     try std.testing.expectEqual(k_8, k_16);
+}
+
+test "qwen4_fus_unit: clearDispatchCache forces lookup miss after prior cached entry" {
+    clearDispatchCache();
+    defer clearDispatchCache();
+
+    var dummy_dev: u8 = 0;
+    const dev_ptr: *anyopaque = @ptrCast(&dummy_dev);
+    const cache_ptr: usize = 0x2000;
+    const desc: ck.KernelDesc = .{
+        .name = "probe_clear_cache",
+        .input_names = &.{"x"},
+        .output_names = &.{"y"},
+        .source = "y[0] = x[0];",
+    };
+    const x = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .bfloat16);
+    const y = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .bfloat16);
+    const h1 = hashDispatchKey(0x5153_4354_4C31, @intFromPtr(dev_ptr), cache_ptr, desc, &.{x}, &.{y}, &.{});
+    const h2 = hashDispatchKey(0x9E37_79B9_7F4A, @intFromPtr(dev_ptr), cache_ptr, desc, &.{x}, &.{y}, &.{});
+
+    try std.testing.expect(lookupDispatchCache(h1, h2, dev_ptr, cache_ptr, 1) == null);
+
+    var entry: CachedDispatch = .{
+        .h1 = h1,
+        .h2 = h2,
+        .dev_raw = dev_ptr,
+        .cache_ptr = cache_ptr,
+        .pso = undefined,
+        .write_in_mask = 0,
+        .shape_infos_len = 1,
+        .shape_infos = @splat(.{}),
+    };
+    dispatch_cache[0] = entry;
+    dispatch_cache_len = 1;
+    _ = &entry;
+
+    try std.testing.expect(lookupDispatchCache(h1, h2, dev_ptr, cache_ptr, 1) != null);
+    clearDispatchCache();
+    try std.testing.expectEqual(@as(usize, 0), dispatch_cache_len);
+    try std.testing.expect(lookupDispatchCache(h1, h2, dev_ptr, cache_ptr, 1) == null);
 }

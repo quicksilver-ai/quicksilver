@@ -1623,6 +1623,9 @@ pub const rows = [_]Row{
                 .name = "slot_contracts",
                 .count = 1,
                 .reason = "static Graph literal initializing .slot_contracts field",
+                .remover = "none: static fusion graph declaration",
+            },
+            .{
                 .site = .{ .path = "packages/groups/fusion/src/graphs.zig", .decl = "pr2HookNode" },
                 .name = "prologue",
                 .count = 1,

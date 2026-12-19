@@ -130,6 +130,28 @@ comptime {
     for (modes) |mm| {
         if (mm != .mlx_safe) @compileError("PR 2 generated candidate must resolve to MathMode.mlx_safe");
     }
+    const g = kg_fusion.graphs;
+    const params_checks = [_]struct { root: kg_fusion.tree.Root, emitted: bool }{
+        .{ .root = g.graph_qwen4_kit02_kv_pair_append_d256.single, .emitted = fusion_gen.qwen4_kit02_kv_pair_append_d256_metal_has_params },
+        .{ .root = g.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single, .emitted = fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_has_params },
+        .{ .root = g.graph_qwen4_head04_hint8_to_q2_g64_k2048.single, .emitted = fusion_gen.qwen4_head04_hint8_to_q2_g64_k2048_metal_has_params },
+        .{ .root = g.graph_qwen4_head04_hint8_to_q4_g64_k2048.single, .emitted = fusion_gen.qwen4_head04_hint8_to_q4_g64_k2048_metal_has_params },
+        .{ .root = g.graph_qwen4_smp05_bf16_w1_m0.single, .emitted = fusion_gen.qwen4_smp05_bf16_w1_m0_metal_has_params },
+        .{ .root = g.graph_qwen4_smp05_bf16_w8_m1.single, .emitted = fusion_gen.qwen4_smp05_bf16_w8_m1_metal_has_params },
+        .{ .root = g.graph_qwen4_smp05_f32_w1_m0.single, .emitted = fusion_gen.qwen4_smp05_f32_w1_m0_metal_has_params },
+        .{ .root = g.graph_qwen4_smp05_f32_w8_m1.single, .emitted = fusion_gen.qwen4_smp05_f32_w8_m1_metal_has_params },
+        .{ .root = g.graph_qwen4_smp06_w1_d0.single, .emitted = fusion_gen.qwen4_smp06_w1_d0_metal_has_params },
+        .{ .root = g.graph_qwen4_smp06_w8_d1.single, .emitted = fusion_gen.qwen4_smp06_w8_d1_metal_has_params },
+        .{ .root = g.graph_qwen4_smp07_bf16_w1_m0.single, .emitted = fusion_gen.qwen4_smp07_bf16_w1_m0_metal_has_params },
+        .{ .root = g.graph_qwen4_smp07_bf16_w8_m1.single, .emitted = fusion_gen.qwen4_smp07_bf16_w8_m1_metal_has_params },
+        .{ .root = g.graph_qwen4_smp07_f32_w8_m1.single, .emitted = fusion_gen.qwen4_smp07_f32_w8_m1_metal_has_params },
+    };
+    for (params_checks) |chk| {
+        const expected = kg_fusion.params.deriveRootAbiLayout(chk.root, .metal).hasParamsBinding();
+        if (chk.emitted != expected) {
+            @compileError("PR 2 generated _metal_has_params disagrees with deriveRootAbiLayout().hasParamsBinding()");
+        }
+    }
 }
 
 fn fusionBufSlot(comptime root: kg_fusion.tree.Root, comptime name: []const u8) u32 {
