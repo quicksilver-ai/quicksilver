@@ -3266,11 +3266,12 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
             var kept = false;
             for (files.items) |rel| {
                 if (!std.mem.endsWith(u8, rel, suffix)) continue;
-                const name = std.fs.path.basename(rel);
-                if (!manifest.isSafeName(name)) {
+                const base = std.fs.path.basename(rel);
+                if (!manifest.isSafeName(base)) {
                     pkg.close();
                     return error.InvalidPath;
                 }
+                const name = try a.dupe(u8, base);
                 const slot = try expected.getOrPut(a, name);
                 if (slot.found_existing) {
                     if (!kept) pkg.close();

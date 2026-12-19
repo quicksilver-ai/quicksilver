@@ -457,3 +457,55 @@ test "store: runtimeLibraries and verifyGeneration handle empty lock with absent
     try std.testing.expectError(error.HashMismatch, fetcher.runtimeLibraries(a, missing_store, &backend_lf, null));
     try std.testing.expectError(error.HashMismatch, fetcher.verifyGeneration(a, missing_store, &backend_lf));
 }
+
+test "store (#586): runtimeLibraries write and verify modes preserve exact flat library names across entries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const store_root = try std.fmt.allocPrint(a, "{s}/.quickpack", .{root});
+    defer a.free(store_root);
+
+    const alpha_lib = "libalpha" ++ suffix;
+    const beta_lib = "libbeta" ++ suffix;
+
+    try tmp.dir.createDirPath(io, ".quickpack/backends/be_alpha/lib");
+    try tmp.dir.createDirPath(io, ".quickpack/backends/be_beta/lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/backends/be_alpha/lib/" ++ alpha_lib, .data = "ALPHA_PAYLOAD\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/backends/be_beta/lib/" ++ beta_lib, .data = "BETA_PAYLOAD\n" });
+
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    const dummy_sha = "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try lf.entries.append(a, .{
+        .name = try a.dupe(u8, "be_alpha"),
+        .kind = .backend,
+        .source = .path,
+        .resolved = try a.dupe(u8, "path:alpha"),
+        .sha256 = try a.dupe(u8, dummy_sha),
+    });
+    try lf.entries.append(a, .{
+        .name = try a.dupe(u8, "be_beta"),
+        .kind = .backend,
+        .source = .path,
+        .resolved = try a.dupe(u8, "path:beta"),
+        .sha256 = try a.dupe(u8, dummy_sha),
+    });
+
+    try fetcher.runtimeLibraries(a, store_root, &lf, io);
+
+    const got_alpha = try tmp.dir.readFileAlloc(io, ".quickpack/backends/" ++ alpha_lib, a, .limited(1024));
+    defer a.free(got_alpha);
+    try std.testing.expectEqualStrings("ALPHA_PAYLOAD\n", got_alpha);
+
+    const got_beta = try tmp.dir.readFileAlloc(io, ".quickpack/backends/" ++ beta_lib, a, .limited(1024));
+    defer a.free(got_beta);
+    try std.testing.expectEqualStrings("BETA_PAYLOAD\n", got_beta);
+
+    // Read-verify mode must also succeed against the flat copies.
+    try fetcher.runtimeLibraries(a, store_root, &lf, null);
+}
