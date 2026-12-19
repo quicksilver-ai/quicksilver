@@ -19,5 +19,6 @@ scripts/ci/run-test scripts/test-qpk-kernel-recipes.sh
 scripts/ci/run-test scripts/test-qpk-device-profile.sh
 scripts/ci/run-test scripts/test-tag-qpk-packages.sh
 scripts/ci/run-test scripts/test-qpk-notices-symlink.sh "$qpk"
+scripts/ci/run-test scripts/test-package-qpk.sh
 python3 scripts/test-qpk-sources.py
 python3 packages/quickpack/src/gc_test.py "$qpk"
