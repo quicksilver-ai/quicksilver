@@ -844,6 +844,33 @@ pub fn build(b: *std.Build) void {
     });
     b.step("slice-a-tsan-test", "Run Area 4 Slice A epoch & teardown-under-handler tests under ThreadSanitizer").dependOn(&b.addRunArtifact(slice_a_tsan_tests).step);
 
+    // Test-only fake-device HAL harness (#307); never exported from the public library root.
+    const fake_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/backend/fake_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
+        },
+    });
+    fake_test_mod.addAnonymousImport("fixture_apple10_yaml", .{
+        .root_source_file = b.path("packages/quickdevice/src/fixtures/apple10.yaml"),
+    });
+    fake_test_mod.addAnonymousImport("fixture_gfx1201_yaml", .{
+        .root_source_file = b.path("packages/quickdevice/src/fixtures/gfx1201.yaml"),
+    });
+    const fake_tests = b.addTest(.{
+        .name = "quicksilver-fake-test",
+        .filters = filters,
+        .root_module = fake_test_mod,
+    });
+    const run_fake = b.addRunArtifact(fake_tests);
+    const fake_step = b.step("fake-test", "Run headless fake-device HAL harness tests (#307)");
+    fake_step.dependOn(&run_fake.step);
+    test_step.dependOn(&run_fake.step);
+
     const qd_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/tests.zig"),
         .target = target,
