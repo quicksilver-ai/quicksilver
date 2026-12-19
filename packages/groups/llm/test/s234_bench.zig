@@ -47,15 +47,15 @@ const BenchRunner = struct {
             }
         };
         var wrap: Wrapper = .{ .inner = ctx };
-        const t = try mb.timePairSubmit(.{ .reference, .candidate }, &wrap, Wrapper.runA, Wrapper.runB, Wrapper.last);
+        const res = try mb.timePairSubmitWithNull(.{ .reference, .candidate }, &wrap, Wrapper.runA, Wrapper.runB, Wrapper.last);
 
         mb.row(.{
             .shape = key,
             .arm = "control",
             .format = dtype,
             .status = .timed,
-            .t = t[0],
-            .control_ns = t[0].med,
+            .t = res.t[0],
+            .control_ns = res.t[0].med,
             .bits = .same,
         });
         mb.row(.{
@@ -63,9 +63,10 @@ const BenchRunner = struct {
             .arm = "candidate",
             .format = dtype,
             .status = .timed,
-            .t = t[1],
-            .control_ns = t[0].med,
+            .t = res.t[1],
+            .control_ns = res.t[0].med,
             .bits = if (wrap.cmp.same) .same else .differ,
+            .self_race = res.null_race,
         });
         try std.testing.expect(wrap.cmp.same);
     }
