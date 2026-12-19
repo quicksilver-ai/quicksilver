@@ -564,7 +564,7 @@ pub fn pathMode(allocator: Allocator, path: []const u8) ?u32 {
     }
 }
 
-fn realpathAlloc(allocator: Allocator, path: []const u8) FetchError![]u8 {
+pub fn realpathAlloc(allocator: Allocator, path: []const u8) FetchError![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const resolved_ptr = c_sys.realpath(path_z.ptr, null) orelse return FetchError.PathEscape;
@@ -3210,11 +3210,96 @@ const LibrarySrc = struct {
     rel: []const u8,
 };
 
-// The loader searches a flat directory. Every name must have exactly one
-// owner, and every copy must match its locked source, including on rollback.
-// Read mode opens every package and the flat folder through handles; write mode
-// (under the writer lock) keeps `cp` on the package paths.
-pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manifest.Lockfile, write_io: ?std.Io) !void {
+pub const WiredLibrary = struct {
+    kind: manifest.DepKind,
+    flat_kind: store.FlatDir,
+    name: []const u8,
+    entry: []const u8,
+    rel: []const u8,
+};
+
+const KindWiring = struct {
+    expected: std.StringArrayHashMapUnmanaged(LibrarySrc) = .empty,
+    open_pkgs: std.StringArrayHashMapUnmanaged(store.Dir) = .empty,
+
+    fn deinit(self: *KindWiring, a: Allocator) void {
+        var it = self.open_pkgs.iterator();
+        while (it.next()) |kv| kv.value_ptr.close();
+        self.open_pkgs.deinit(a);
+        self.expected.deinit(a);
+    }
+};
+
+/// Single owner of the runtime library wiring map for a given `kind` (`.backend` or `.kernel`).
+/// Used by `runtimeLibraries` write mode, read mode, and `qpk scan` verified-store native trust.
+fn collectKindWiringMap(
+    a: Allocator,
+    st: *const store.Store,
+    lf: *const manifest.Lockfile,
+    kind: manifest.DepKind,
+    suffix: []const u8,
+) !KindWiring {
+    var wiring: KindWiring = .{};
+    errdefer wiring.deinit(a);
+
+    for (lf.entries.items) |e| {
+        if (e.kind != kind) continue;
+        if (!manifest.isSafeName(e.name)) return error.InvalidPath;
+        var pkg = st.openPackage(kind, e.name) catch |err| switch (err) {
+            error.NotInstalled => return error.HashMismatch,
+            error.PathEscape => return error.PathEscape,
+            error.IoFailed => return error.IoFailed,
+        };
+        var files = try collectFilesInDir(a, &pkg);
+        defer {
+            for (files.items) |rel| a.free(rel);
+            files.deinit(a);
+        }
+        var used = false;
+        var kept = false;
+        for (files.items) |rel| {
+            if (!std.mem.endsWith(u8, rel, suffix)) continue;
+            const base = std.fs.path.basename(rel);
+            if (!manifest.isSafeName(base)) {
+                if (!kept) pkg.close();
+                return error.InvalidPath;
+            }
+            const name = try a.dupe(u8, base);
+            const slot = try wiring.expected.getOrPut(a, name);
+            if (slot.found_existing) {
+                if (!kept) pkg.close();
+                return error.RuntimeLibraryConflict;
+            }
+            if (!kept) {
+                const owner = try wiring.open_pkgs.getOrPut(a, e.name);
+                if (!owner.found_existing) {
+                    owner.value_ptr.* = pkg;
+                    kept = true;
+                } else pkg.close();
+            }
+            slot.value_ptr.* = .{ .entry = e.name, .rel = try a.dupe(u8, rel) };
+            used = true;
+        }
+        if (!used and !kept) pkg.close();
+    }
+    return wiring;
+}
+
+fn insertTrustedPath(allocator: Allocator, out_trusted: *std.StringHashMapUnmanaged(void), path: []const u8) !void {
+    const gop = try out_trusted.getOrPut(allocator, path);
+    if (!gop.found_existing) {
+        gop.key_ptr.* = try allocator.dupe(u8, path);
+        gop.value_ptr.* = {};
+    }
+}
+
+fn runtimeLibrariesImpl(
+    allocator: Allocator,
+    root: []const u8,
+    lf: *const manifest.Lockfile,
+    write_io: ?std.Io,
+    out_trusted: ?*std.StringHashMapUnmanaged(void),
+) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3232,56 +3317,13 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
         return;
     }
     const st = &st_opt.?;
+    const real_root: ?[]u8 = if (out_trusted != null) try realpathAlloc(a, root) else null;
+
     for ([_]manifest.DepKind{ .backend, .kernel }) |kind| {
         const flat_kind: store.FlatDir = if (kind == .backend) .backends else .plugins;
         const folder = try store.flatPath(a, root, flat_kind);
-        var expected: std.StringArrayHashMapUnmanaged(LibrarySrc) = .empty;
-        var open_pkgs: std.StringArrayHashMapUnmanaged(store.Dir) = .empty;
-        defer {
-            var it = open_pkgs.iterator();
-            while (it.next()) |kv| kv.value_ptr.close();
-            open_pkgs.deinit(a);
-        }
-        for (lf.entries.items) |e| {
-            if (e.kind != kind) continue;
-            if (!manifest.isSafeName(e.name)) return error.InvalidPath;
-            var pkg = st.openPackage(kind, e.name) catch |err| switch (err) {
-                error.NotInstalled => return error.HashMismatch,
-                error.PathEscape => return error.PathEscape,
-                error.IoFailed => return error.IoFailed,
-            };
-            var files = try collectFilesInDir(a, &pkg);
-            defer {
-                for (files.items) |rel| a.free(rel);
-                files.deinit(a);
-            }
-            var used = false;
-            var kept = false;
-            for (files.items) |rel| {
-                if (!std.mem.endsWith(u8, rel, suffix)) continue;
-                const base = std.fs.path.basename(rel);
-                if (!manifest.isSafeName(base)) {
-                    pkg.close();
-                    return error.InvalidPath;
-                }
-                const name = try a.dupe(u8, base);
-                const slot = try expected.getOrPut(a, name);
-                if (slot.found_existing) {
-                    if (!kept) pkg.close();
-                    return error.RuntimeLibraryConflict;
-                }
-                if (!kept) {
-                    const owner = try open_pkgs.getOrPut(a, e.name);
-                    if (!owner.found_existing) {
-                        owner.value_ptr.* = pkg;
-                        kept = true;
-                    } else pkg.close();
-                }
-                slot.value_ptr.* = .{ .entry = e.name, .rel = try a.dupe(u8, rel) };
-                used = true;
-            }
-            if (!used and !kept) pkg.close();
-        }
+        var wiring = try collectKindWiringMap(a, st, lf, kind, suffix);
+        defer wiring.deinit(a);
 
         var flat_dir_opt: ?store.Dir = st.openFlat(flat_kind) catch |err| switch (err) {
             error.NotInstalled => null,
@@ -3289,12 +3331,12 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
             error.IoFailed => return error.IoFailed,
         };
         defer if (flat_dir_opt) |*d| d.close();
-        if (flat_dir_opt == null and expected.count() == 0) continue;
+        if (flat_dir_opt == null and wiring.expected.count() == 0) continue;
         if (write_io) |io| try std.Io.Dir.cwd().createDirPath(io, folder);
 
         if (flat_dir_opt == null) {
             // Read mode with expected libraries but no flat folder: mismatch.
-            if (write_io == null and expected.count() > 0) return error.HashMismatch;
+            if (write_io == null and wiring.expected.count() > 0) return error.HashMismatch;
         } else {
             const flat_dir = &flat_dir_opt.?;
             var stale: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -3308,7 +3350,7 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
                     if (kind == .backend and ent.kind == .directory) continue;
                     if (write_io != null) {
                         try stale.append(a, path);
-                    } else if (!expected.contains(name)) return error.HashMismatch;
+                    } else if (!wiring.expected.contains(name)) return error.HashMismatch;
                 }
             } else |err| return storeErr(err);
             if (write_io) |io| {
@@ -3316,11 +3358,11 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
             }
         }
 
-        for (expected.keys(), expected.values()) |name, src| {
+        for (wiring.expected.keys(), wiring.expected.values()) |name, src| {
             const dst = try childPath(a, folder, name);
             const dst_z = try std.fmt.allocPrintSentinel(a, "{s}", .{dst}, 0);
             defer a.free(dst_z);
-            const pkg = open_pkgs.get(src.entry) orelse return error.HashMismatch;
+            const pkg = wiring.open_pkgs.get(src.entry) orelse return error.HashMismatch;
             if (write_io) |io| {
                 const src_fs = try store.packagePath(a, root, kind, src.entry);
                 defer a.free(src_fs);
@@ -3353,12 +3395,58 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
                     std.debug.print("qpk: runtime library mismatch: {s}\n", .{dst});
                     return error.HashMismatch;
                 }
+                if (out_trusted) |trusted| {
+                    const rr = real_root.?;
+                    const flat_real_dir = try store.flatPath(a, rr, flat_kind);
+                    const flat_real = try std.fmt.allocPrint(a, "{s}/{s}", .{ flat_real_dir, name });
+                    const pkg_real_dir = try store.packagePath(a, rr, kind, src.entry);
+                    const src_real = try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg_real_dir, src.rel });
+                    try insertTrustedPath(allocator, trusted, flat_real);
+                    try insertTrustedPath(allocator, trusted, src_real);
+                }
             }
         }
     }
 }
 
+// The loader searches a flat directory. Every name must have exactly one
+// owner, and every copy must match its locked source, including on rollback.
+// Read mode opens every package and the flat folder through handles; write mode
+// (under the writer lock) keeps `cp` on the package paths.
+pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manifest.Lockfile, write_io: ?std.Io) !void {
+    return runtimeLibrariesImpl(allocator, root, lf, write_io, null);
+}
+
+/// Verifies every wired runtime library in read mode and populates `out_trusted` with
+/// the exact real paths of each flat-folder copy and its package source file.
+/// Caller owns all inserted keys (allocated with `allocator`).
+pub fn verifyRuntimeLibrariesTrusted(
+    allocator: Allocator,
+    root: []const u8,
+    lf: *const manifest.Lockfile,
+    out_trusted: *std.StringHashMapUnmanaged(void),
+) !void {
+    return runtimeLibrariesImpl(allocator, root, lf, null, out_trusted);
+}
+
+fn kindMatchesFilter(kind: manifest.DepKind, kinds: ?[]const manifest.DepKind) bool {
+    const filter = kinds orelse return true;
+    for (filter) |k| {
+        if (k == kind) return true;
+    }
+    return false;
+}
+
 pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
+    return verifyGenerationKinds(a, root, lf, null);
+}
+
+pub fn verifyGenerationKinds(
+    a: Allocator,
+    root: []const u8,
+    lf: *const manifest.Lockfile,
+    kinds: ?[]const manifest.DepKind,
+) !void {
     var st_opt: ?store.Store = store.Store.openRoot(a, root) catch |err| switch (err) {
         error.NotInstalled => null,
         error.PathEscape => return error.PathEscape,
@@ -3366,11 +3454,14 @@ pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lock
     };
     defer if (st_opt) |*st| st.close();
     if (st_opt == null) {
-        if (lf.entries.items.len > 0) return error.HashMismatch;
+        for (lf.entries.items) |e| {
+            if (kindMatchesFilter(e.kind, kinds)) return error.HashMismatch;
+        }
         return;
     }
     const st = &st_opt.?;
     for (lf.entries.items) |e| {
+        if (!kindMatchesFilter(e.kind, kinds)) continue;
         const expected_hex = try manifest.validateLockedPin(&e);
         var pkg = st.openPackage(e.kind, e.name) catch |err| switch (err) {
             error.NotInstalled => return error.NotInstalled,
