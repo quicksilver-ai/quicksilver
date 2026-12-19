@@ -99,6 +99,59 @@ validate_backends_list() {
     return 0
 }
 
+# Single-owner per-group `.qk.hpp` backend declarations (`packages/groups/<group>/backends.tsv`).
+# Fail closed: any `.qk.hpp` with no declaration compiles on ALL backends (`metal,cuda,hip,rdna4_hsa`).
+DECL_QK_PATHS=()
+DECL_QK_BACKENDS=()
+while IFS= read -r btsv; do
+    [ -n "$btsv" ] || continue
+    bdir="$(dirname "$btsv")"
+    while IFS=$'\t' read -r rel_path backends extra; do
+        case "$rel_path" in
+            ""|\#*) continue ;;
+        esac
+        if [ -n "${extra:-}" ] || [ -z "$backends" ]; then
+            echo "ERROR: malformed backends.tsv row in ${btsv}: ${rel_path}" >&2
+            exit 1
+        fi
+        if ! validate_backends_list "$backends"; then
+            echo "ERROR: invalid backend token in ${btsv} for ${rel_path}: '${backends}'" >&2
+            exit 1
+        fi
+        full_qk="${bdir}/${rel_path}"
+        if [ ! -f "$full_qk" ]; then
+            echo "ERROR: ${btsv} declares missing .qk.hpp file: ${full_qk}" >&2
+            exit 1
+        fi
+        for prev in "${DECL_QK_PATHS[@]+"${DECL_QK_PATHS[@]}"}"; do
+            if [ "$prev" = "$full_qk" ]; then
+                echo "ERROR: duplicate declaration in ${btsv}: ${full_qk}" >&2
+                exit 1
+            fi
+        done
+        DECL_QK_PATHS+=("$full_qk")
+        DECL_QK_BACKENDS+=("$backends")
+    done < "$btsv"
+done < <(find "${ROOT_DIR}/packages/groups" -type f -name 'backends.tsv' | sort)
+
+lookup_qk_backends() {
+    local target="$1"
+    local i
+    for i in "${!DECL_QK_PATHS[@]}"; do
+        if [ "${DECL_QK_PATHS[$i]}" = "$target" ]; then
+            printf '%s\n' "${DECL_QK_BACKENDS[$i]}"
+            return 0
+        fi
+    done
+    # Fail closed: undeclared `.qk.hpp` compiles on every backend.
+    printf '%s\n' "metal,cuda,hip,rdna4_hsa"
+}
+
+KERNEL_BACKENDS=()
+for KSRC in "${KERNEL_SRCS[@]}"; do
+    KERNEL_BACKENDS+=("$(lookup_qk_backends "$KSRC")")
+done
+
 QKH_PATHS=()
 QKH_BACKENDS=()
 QKH_MSTDS=()
@@ -317,9 +370,20 @@ QS_KERNEL bad_metal_portable(QS_BUF_IN(float, x, 0), QS_BUF_OUT(float, y, 1) QS_
 }
 EOF
 
+# Negative portability fixture: an undeclared `.qk.hpp` (which fails closed to ALL_BACKENDS)
+# calling a freestanding-deleted transcendental (`qs_exp_f32`) must fail CUDA/NVPTX compile.
+BAD_UNDECLARED_TRANSCENDENTAL="${TMP_DIR}/bad_undeclared_transcendental.qk.hpp"
+cat > "$BAD_UNDECLARED_TRANSCENDENTAL" <<'EOF'
+#include "qs_kernel.h"
+QS_KERNEL bad_undeclared_exp(QS_BUF_IN(float, x, 0), QS_BUF_OUT(float, y, 1) QS_METAL_ATTRS) {
+    y[0] = qs_exp_f32(x[0]);
+}
+EOF
+
 BF16_ERR_RE="invalid operands to binary expression|no match for .operator\\*"
 FAST_PRECISE_ERR_RE="QS_FAST_MATH is forbidden when QS_REQUIRE_PRECISE is set"
 METAL_PORTABLE_ERR_RE="use of undeclared identifier 'metal'|'metal' is not a class, namespace, or enumeration"
+DELETED_EXP_ERR_RE="call to deleted function 'qs_exp_f32'"
 
 if [ "$MODE" = "metal" ]; then
     FETCH_PINNED="${ROOT_DIR}/scripts/ci/fetch-pinned.sh"
@@ -330,11 +394,16 @@ if [ "$MODE" = "metal" ]; then
         exit 1
     fi
     echo "[kg-aot] Metal toolchain verified: ${METAL_FULL_VER} (${METAL_BIN})"
-    idx=0
-    for KSRC in "${KERNEL_SRCS[@]}"; do
-        idx=$((idx + 1))
+    METAL_QK_COUNT=0
+    for i in "${!KERNEL_SRCS[@]}"; do
+        KSRC="${KERNEL_SRCS[$i]}"
+        KBE="${KERNEL_BACKENDS[$i]}"
         KDIR="$(dirname "$KSRC")"
-        KTAG="k${idx}_$(basename "$KSRC" .qk.hpp)"
+        KTAG="k$((i + 1))_$(basename "$KSRC" .qk.hpp)"
+        if ! backends_has "$KBE" metal; then
+            echo "[kg-aot] manifest backends=${KBE} kernel=${KTAG} (no metal target)"
+            continue
+        fi
         MSL_FILE="${TMP_DIR}/${KTAG}.metal"
         AIR_FILE="${TMP_DIR}/${KTAG}.air"
         LIB_FILE="${TMP_DIR}/${KTAG}.metallib"
@@ -343,6 +412,7 @@ if [ "$MODE" = "metal" ]; then
             -I"$INC_DIR" -I"$KDIR" -c "$MSL_FILE" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
         test -s "$LIB_FILE"
+        METAL_QK_COUNT=$((METAL_QK_COUNT + 1))
         echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=unknown"
     done
 
@@ -394,16 +464,23 @@ if [ "$MODE" = "metal" ]; then
     expect_compile_error "Metal QS_FAST_MATH+QS_REQUIRE_PRECISE" "$FAST_PRECISE_ERR_RE" \
         "$METAL_BIN" -std=metal3.2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -I"$INC_DIR" -c "${TMP_DIR}/bad_fp.metal" -o "${TMP_DIR}/bad_fp.air"
 
-    echo "[kg-aot] Metal AOT compile finished (${#KERNEL_SRCS[@]} .qk.hpp, ${METAL_QKH_COUNT} .qkh.hpp, ${METAL_UNIT_COUNT} generated fusion kernel(s); compile-only, no precision claim)"
+    echo "[kg-aot] Metal AOT compile finished (${METAL_QK_COUNT} .qk.hpp, ${METAL_QKH_COUNT} .qkh.hpp, ${METAL_UNIT_COUNT} generated fusion kernel(s); compile-only, no precision claim)"
 elif [ "$MODE" = "zig-cuda" ]; then
     NVRTC_UNVERIFIED=0
     ALL_SRCS=()
     ALL_TAGS=()
-    idx=0
-    for KSRC in "${KERNEL_SRCS[@]}"; do
-        idx=$((idx + 1))
+    PORTABLE_QK_COUNT=0
+    for i in "${!KERNEL_SRCS[@]}"; do
+        KSRC="${KERNEL_SRCS[$i]}"
+        KBE="${KERNEL_BACKENDS[$i]}"
+        KTAG="k$((i + 1))_$(basename "$KSRC" .qk.hpp)"
+        if ! backends_has "$KBE" cuda; then
+            echo "[kg-aot] manifest backends=${KBE} kernel=${KTAG} (no cuda target; verified by aot-metal-msl)"
+            continue
+        fi
         ALL_SRCS+=("$KSRC")
-        ALL_TAGS+=("k${idx}_$(basename "$KSRC" .qk.hpp)")
+        ALL_TAGS+=("$KTAG")
+        PORTABLE_QK_COUNT=$((PORTABLE_QK_COUNT + 1))
     done
 
     PORTABLE_QKH_COUNT=0
@@ -476,27 +553,42 @@ elif [ "$MODE" = "zig-cuda" ]; then
         "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_FAST_IN_PRECISE" -o "${TMP_DIR}/bad_fp.ptx"
     expect_compile_error "NVPTX rejects metal:: in portable unit" "$METAL_PORTABLE_ERR_RE" \
         "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_METAL_IN_PORTABLE" -o "${TMP_DIR}/bad_metal.ptx"
+    expect_compile_error "NVPTX rejects undeclared transcendental .qk.hpp" "$DELETED_EXP_ERR_RE" \
+        "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_UNDECLARED_TRANSCENDENTAL" -o "${TMP_DIR}/bad_exp.ptx"
 
     if [ "$NVRTC_UNVERIFIED" -ne 0 ]; then
         echo "[kg-aot] status=unverified component=nvrtc reason=NVRTC_LIB_unset_or_unreadable" >&2
         echo "[kg-aot] INCOMPLETE: NVRTC verification was unverified (never treated as pass)" >&2
         exit 3
     fi
-    echo "[kg-aot] NVPTX + NVRTC AOT compile finished (${#KERNEL_SRCS[@]} .qk.hpp, ${PORTABLE_QKH_COUNT} CUDA-portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} CUDA-portable fusion kernel(s); compile-only, no precision claim)"
+    echo "[kg-aot] NVPTX + NVRTC AOT compile finished (${PORTABLE_QK_COUNT} CUDA-portable .qk.hpp, ${PORTABLE_QKH_COUNT} CUDA-portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} CUDA-portable fusion kernel(s); compile-only, no precision claim)"
 else
     NVRTC_UNVERIFIED=0
     CUDA_SRCS=()
     CUDA_TAGS=()
     AMDGPU_SRCS=()
     AMDGPU_TAGS=()
-    idx=0
-    for KSRC in "${KERNEL_SRCS[@]}"; do
-        idx=$((idx + 1))
-        KTAG="k${idx}_$(basename "$KSRC" .qk.hpp)"
-        CUDA_SRCS+=("$KSRC")
-        CUDA_TAGS+=("$KTAG")
-        AMDGPU_SRCS+=("$KSRC")
-        AMDGPU_TAGS+=("$KTAG")
+    PORTABLE_QK_COUNT=0
+    for i in "${!KERNEL_SRCS[@]}"; do
+        KSRC="${KERNEL_SRCS[$i]}"
+        KBE="${KERNEL_BACKENDS[$i]}"
+        KTAG="k$((i + 1))_$(basename "$KSRC" .qk.hpp)"
+        added=0
+        if backends_has "$KBE" cuda; then
+            CUDA_SRCS+=("$KSRC")
+            CUDA_TAGS+=("$KTAG")
+            added=1
+        fi
+        if backends_has "$KBE" hip || backends_has "$KBE" rdna4_hsa; then
+            AMDGPU_SRCS+=("$KSRC")
+            AMDGPU_TAGS+=("$KTAG")
+            added=1
+        fi
+        if [ "$added" -eq 1 ]; then
+            PORTABLE_QK_COUNT=$((PORTABLE_QK_COUNT + 1))
+        else
+            echo "[kg-aot] manifest backends=${KBE} kernel=${KTAG} (metal-only; verified by aot-metal-msl)"
+        fi
     done
 
     PORTABLE_QKH_COUNT=0
@@ -564,6 +656,8 @@ else
         "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_FAST_IN_PRECISE" -o "${TMP_DIR}/bad_fp.ptx"
     expect_compile_error "Clang CUDA rejects metal:: in portable unit" "$METAL_PORTABLE_ERR_RE" \
         "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_METAL_IN_PORTABLE" -o "${TMP_DIR}/bad_metal.ptx"
+    expect_compile_error "Clang CUDA rejects undeclared transcendental .qk.hpp" "$DELETED_EXP_ERR_RE" \
+        "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_UNDECLARED_TRANSCENDENTAL" -o "${TMP_DIR}/bad_exp.ptx"
 
     for i in "${!CUDA_SRCS[@]}"; do
         KSRC="${CUDA_SRCS[$i]}"
@@ -629,5 +723,5 @@ else
         echo "[kg-aot] INCOMPLETE: NVRTC verification was unverified (never treated as pass)" >&2
         exit 3
     fi
-    echo "[kg-aot] AOT compile finished (${#KERNEL_SRCS[@]} .qk.hpp, ${PORTABLE_QKH_COUNT} portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} portable fusion kernel(s); compile-only, no precision claim)"
+    echo "[kg-aot] AOT compile finished (${PORTABLE_QK_COUNT} portable .qk.hpp, ${PORTABLE_QKH_COUNT} portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} portable fusion kernel(s); compile-only, no precision claim)"
 fi

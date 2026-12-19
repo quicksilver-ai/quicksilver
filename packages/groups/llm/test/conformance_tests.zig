@@ -10,20 +10,64 @@ const qs = @import("quicksilver");
 const kg_common = @import("quickgroup_common");
 const kg_llm = @import("quickgroup_llm");
 
-test "quickgroup-llm: static CORE_MSL matches assemblePortableMsl and exports all portable entries" {
-    const assembled = try kg_common.assemblePortableMsl(
+test "quickgroup-llm: static MSL units match assemblePortableMsl, export all portable entries, and match quickpack.yaml endpoints" {
+    const core_assembled = try kg_common.assemblePortableMsl(
         std.testing.allocator,
         kg_common.QS_KERNEL_HEADER,
         kg_llm.CORE_SOURCE,
     );
-    defer std.testing.allocator.free(assembled);
-    try std.testing.expectEqualStrings(assembled, kg_llm.CORE_MSL);
+    defer std.testing.allocator.free(core_assembled);
+    try std.testing.expectEqualStrings(core_assembled, kg_llm.CORE_MSL);
+
+    const trans_assembled = try kg_common.assemblePortableMsl(
+        std.testing.allocator,
+        kg_common.QS_KERNEL_HEADER,
+        kg_llm.TRANSCENDENTAL_SOURCE,
+    );
+    defer std.testing.allocator.free(trans_assembled);
+    try std.testing.expectEqualStrings(trans_assembled, kg_llm.TRANSCENDENTAL_MSL);
 
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "metal::") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "metal::") == null);
     for (kg_llm.CORE_ENTRIES) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, entry) != null);
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_MSL, entry) != null);
     }
+    for (kg_llm.TRANSCENDENTAL_ENTRIES) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, entry) != null);
+        try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_MSL, entry) != null);
+    }
+
+    // Verify `backends.tsv` declares both units and its backend union matches `quickpack.yaml` endpoints.
+    var seen_core = false;
+    var seen_trans = false;
+    var u_metal = false;
+    var u_cuda = false;
+    var u_hip = false;
+    var u_rdna4 = false;
+    var lines = std.mem.splitScalar(u8, kg_llm.BACKENDS_MANIFEST, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.MalformedBackendsManifest;
+        const rel = line[0..tab];
+        const bes = line[tab + 1 ..];
+        if (std.mem.eql(u8, rel, "kernels/qs_llm_core.qk.hpp")) seen_core = true;
+        if (std.mem.eql(u8, rel, "kernels/qs_llm_transcendental.qk.hpp")) {
+            seen_trans = true;
+            try std.testing.expectEqualStrings("metal", bes);
+        }
+        var toks = std.mem.splitScalar(u8, bes, ',');
+        while (toks.next()) |tok| {
+            if (std.mem.eql(u8, tok, "metal")) u_metal = true else if (std.mem.eql(u8, tok, "cuda")) u_cuda = true else if (std.mem.eql(u8, tok, "hip")) u_hip = true else if (std.mem.eql(u8, tok, "rdna4_hsa")) u_rdna4 = true else return error.UnknownBackendToken;
+        }
+    }
+    try std.testing.expect(seen_core);
+    try std.testing.expect(seen_trans);
+    try std.testing.expectEqual(u_metal, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - metal\n") != null);
+    try std.testing.expectEqual(u_cuda, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - cuda\n") != null);
+    try std.testing.expectEqual(u_hip, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - hip\n") != null);
+    try std.testing.expectEqual(u_rdna4, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - rdna4\n") != null);
 }
 
 test "quickgroup-llm: host CPU reference greedyArgmax (bf16 & f32, tie-breaking, negatives, multi-batch)" {
@@ -112,4 +156,109 @@ test "quickgroup-llm: host CPU reference combine accumulates in route order" {
             try std.testing.expectEqual(qs.f32ToBf16(acc), out[t * width + c]);
         }
     }
+}
+
+test "quickgroup-llm: host CPU reference rmsNormResidual (weighted, unweighted, in-place)" {
+    const M: usize = 2;
+    const H: usize = 4;
+    const x = [_]u16{
+        qs.f32ToBf16(1.0), qs.f32ToBf16(1.0), qs.f32ToBf16(1.0), qs.f32ToBf16(1.0),
+        qs.f32ToBf16(2.0), qs.f32ToBf16(0.0), qs.f32ToBf16(2.0), qs.f32ToBf16(0.0),
+    };
+    const res = [_]u16{
+        qs.f32ToBf16(1.0), qs.f32ToBf16(1.0), qs.f32ToBf16(1.0), qs.f32ToBf16(1.0),
+        qs.f32ToBf16(0.0), qs.f32ToBf16(2.0), qs.f32ToBf16(0.0), qs.f32ToBf16(2.0),
+    };
+    const w = [_]u16{
+        qs.f32ToBf16(2.0), qs.f32ToBf16(0.5), qs.f32ToBf16(1.0), qs.f32ToBf16(4.0),
+    };
+    var x_out: [M * H]u16 = undefined;
+    var normed: [M * H]u16 = undefined;
+
+    // Both rows sum to all-2.0 -> rms = 2.0, inv_rms = 0.5 -> normed[h] = 1.0 * w[h].
+    try qs.llm_ref.rmsNormResidual(&x, &res, &w, &x_out, &normed, M, H, 0.0);
+    for (0..M) |m| {
+        for (0..H) |h| {
+            try std.testing.expectEqual(qs.f32ToBf16(2.0), x_out[m * H + h]);
+            try std.testing.expectEqual(w[h], normed[m * H + h]);
+        }
+    }
+
+    // Unweighted in-place (`x_out` aliases `x`).
+    var x_ip = x;
+    try qs.llm_ref.rmsNormResidual(&x_ip, &res, null, &x_ip, &normed, M, H, 0.0);
+    for (0..M * H) |i| {
+        try std.testing.expectEqual(qs.f32ToBf16(2.0), x_ip[i]);
+        try std.testing.expectEqual(qs.f32ToBf16(1.0), normed[i]);
+    }
+}
+
+test "quickgroup-llm: host CPU reference gated (SwiGLU & GeGLU)" {
+    const M: usize = 1;
+    const I: usize = 3;
+    // split [gate | up]: gate = [0.0, 2.0, -90.0], up = [1.0, 2.0, 3.0]
+    const pair = [_]u16{
+        qs.f32ToBf16(0.0), qs.f32ToBf16(2.0), qs.f32ToBf16(-90.0),
+        qs.f32ToBf16(1.0), qs.f32ToBf16(2.0), qs.f32ToBf16(3.0),
+    };
+    var out_sw: [M * I]u16 = undefined;
+    var out_ge: [M * I]u16 = undefined;
+    try qs.llm_ref.gated(&pair, &out_sw, M, I, .silu);
+    try qs.llm_ref.gated(&pair, &out_ge, M, I, .geglu);
+
+    // g=0 -> 0; g=-90 -> 0 (clamped); g=2 -> positive and finite.
+    try std.testing.expectEqual(qs.f32ToBf16(0.0), out_sw[0]);
+    try std.testing.expect(qs.bf16ToF32(out_sw[1]) > 3.0);
+    try std.testing.expectEqual(qs.f32ToBf16(0.0), out_sw[2]);
+    try std.testing.expectEqual(qs.f32ToBf16(0.0), out_ge[0]);
+    try std.testing.expect(qs.bf16ToF32(out_ge[1]) > 3.5);
+    try std.testing.expectEqual(@as(f32, 0.0), qs.bf16ToF32(out_ge[2]));
+}
+
+test "quickgroup-llm: host CPU reference moeRouteTopK (softmax, sigmoid+bias, bf16 weights)" {
+    const M: usize = 1;
+    const E: usize = 6;
+    const K: usize = 2;
+    // Exact tie at indices 1 and 4 -> lowest index (1) wins first, then 4.
+    const logits = [_]u16{
+        qs.f32ToBf16(-1.0), qs.f32ToBf16(3.0), qs.f32ToBf16(0.5),
+        qs.f32ToBf16(-2.0), qs.f32ToBf16(3.0), qs.f32ToBf16(1.0),
+    };
+    var ids: [M * K]i32 = undefined;
+    var wf32: [M * K]f32 = undefined;
+    var wbf16: [M * K]u16 = undefined;
+
+    try qs.llm_ref.moeRouteTopK(&logits, null, &ids, &wf32, M, E, .{
+        .top_k = K,
+        .use_sigmoid = false,
+        .renorm = true,
+        .route_scale = 1.0,
+    });
+    try std.testing.expectEqual(@as(i32, 1), ids[0]);
+    try std.testing.expectEqual(@as(i32, 4), ids[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), wf32[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), wf32[1], 1e-5);
+
+    // Sigmoid + bias promoting expert 2 to rank 0.
+    const bias = [_]f32{ 0.0, 0.0, 5.0, 0.0, 0.0, 0.0 };
+    try qs.llm_ref.moeRouteTopK(&logits, &bias, &ids, &wf32, M, E, .{
+        .top_k = K,
+        .use_sigmoid = true,
+        .renorm = true,
+        .route_scale = 2.0,
+    });
+    try std.testing.expectEqual(@as(i32, 2), ids[0]);
+    try std.testing.expectEqual(@as(i32, 1), ids[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), wf32[0] + wf32[1], 1e-5);
+
+    try qs.llm_ref.moeRouteTopKBf16Weights(&logits, null, &ids, &wbf16, M, E, .{
+        .top_k = K,
+        .use_sigmoid = false,
+        .renorm = true,
+        .route_scale = 1.0,
+    });
+    try std.testing.expectEqual(@as(i32, 1), ids[0]);
+    try std.testing.expectEqual(@as(i32, 4), ids[1]);
+    try std.testing.expectEqual(qs.f32ToBf16(0.5), wbf16[0]);
+    try std.testing.expectEqual(qs.f32ToBf16(0.5), wbf16[1]);
 }

@@ -28,31 +28,21 @@ QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, H) == 4, "QsGdnStepParams.H offset
 QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, DK) == 8, "QsGdnStepParams.DK offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, DV) == 12, "QsGdnStepParams.DV offset");
 
-struct QsCombineParams {
-    qs_u32 tokens;
-    qs_u32 routes;
-    qs_u32 width;
-};
-QS_STATIC_ASSERT(sizeof(QsCombineParams) == 12, "QsCombineParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsCombineParams, tokens) == 0, "QsCombineParams.tokens offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsCombineParams, routes) == 4, "QsCombineParams.routes offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsCombineParams, width) == 8, "QsCombineParams.width offset");
-
 // ---------------------------------------------------------------------------
 // 1. Deterministic Parallel Greedy Argmax (`qs_llm_greedy_argmax_bf16`, `_f32`)
 //    1 TG (256 threads) per row b; strict lowest-index tie breaking.
 // ---------------------------------------------------------------------------
 
 QS_KERNEL qs_llm_greedy_argmax_bf16(
-    QS_BUF_IN(qs_bf16, logits, 0),
+    QS_BUF_IN(qs_native_bf16, logits, 0),
     QS_BUF_OUT(qs_i32, out_ids, 1),
     QS_BUF_OUT(float, out_vals, 2),
     QS_PARAM(QsArgmaxParams, p, 3)
-    QS_METAL_ATTRS) {
-    const qs_u32 tgid = QS_BLOCK_IDX_X();
+    QS_METAL_TG1_TID_ATTRS) {
+    const qs_u32 tgid = QS_TG1_IDX();
     const qs_u32 tid = QS_THREAD_IDX_FLAT();
     if (tgid >= p.B || p.V == 0u) return;
-    QS_GLOBAL_CONST_PTR(qs_bf16) row = logits + (qs_u64)tgid * (qs_u64)p.V;
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) row = logits + (qs_u64)tgid * (qs_u64)p.V;
 
     QS_SHARED(float, tg_val, 256);
     QS_SHARED(qs_u32, tg_idx, 256);
@@ -61,7 +51,7 @@ QS_KERNEL qs_llm_greedy_argmax_bf16(
     float best_v = 0.0f;
     qs_u32 best_i = 0u;
     for (qs_u32 v = tid; v < p.V; v += 256u) {
-        const float fv = qs_f32_from_bf16_hw(row[v]);
+        const float fv = qs_nbf16_to_f32(row[v]);
         if (!have || fv > best_v || (fv == best_v && v < best_i)) {
             have = true;
             best_v = fv;
@@ -99,8 +89,8 @@ QS_KERNEL qs_llm_greedy_argmax_f32(
     QS_BUF_OUT(qs_i32, out_ids, 1),
     QS_BUF_OUT(float, out_vals, 2),
     QS_PARAM(QsArgmaxParams, p, 3)
-    QS_METAL_ATTRS) {
-    const qs_u32 tgid = QS_BLOCK_IDX_X();
+    QS_METAL_TG1_TID_ATTRS) {
+    const qs_u32 tgid = QS_TG1_IDX();
     const qs_u32 tid = QS_THREAD_IDX_FLAT();
     if (tgid >= p.B || p.V == 0u) return;
     QS_GLOBAL_CONST_PTR(float) row = logits + (qs_u64)tgid * (qs_u64)p.V;
@@ -156,25 +146,25 @@ QS_KERNEL qs_llm_greedy_argmax_f32(
 // ---------------------------------------------------------------------------
 
 QS_KERNEL qs_llm_gdn_step_bf16(
-    QS_BUF_IN(qs_bf16, Q, 0),
-    QS_BUF_IN(qs_bf16, K, 1),
-    QS_BUF_IN(qs_bf16, V, 2),
+    QS_BUF_IN(qs_native_bf16, Q, 0),
+    QS_BUF_IN(qs_native_bf16, K, 1),
+    QS_BUF_IN(qs_native_bf16, V, 2),
     QS_BUF_IN(float, decay, 3),
     QS_BUF_IN(float, beta, 4),
     QS_BUF_OUT(float, state, 5),
-    QS_BUF_OUT(qs_bf16, out, 6),
+    QS_BUF_OUT(qs_native_bf16, out, 6),
     QS_PARAM(QsGdnStepParams, p, 7)
-    QS_METAL_ATTRS) {
-    const qs_u32 dv = QS_BLOCK_IDX_X();
-    const qs_u32 h = QS_BLOCK_IDX_Y();
-    const qs_u32 b = QS_BLOCK_IDX_Z();
-    const qs_u32 lane = QS_LANE_ID();
+    QS_METAL_TG3_LANE_ATTRS) {
+    const qs_u32 dv = QS_TG3_X();
+    const qs_u32 h = QS_TG3_Y();
+    const qs_u32 b = QS_TG3_Z();
+    const qs_u32 lane = QS_HW_LANE_ID();
     if (dv >= p.DV || h >= p.H || b >= p.B) return;
 
     const qs_u64 bh = (qs_u64)b * (qs_u64)p.H + (qs_u64)h;
-    QS_GLOBAL_CONST_PTR(qs_bf16) q_ptr = Q + bh * (qs_u64)p.DK;
-    QS_GLOBAL_CONST_PTR(qs_bf16) k_ptr = K + bh * (qs_u64)p.DK;
-    const float v_val = qs_f32_from_bf16_hw(V[bh * (qs_u64)p.DV + (qs_u64)dv]);
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) q_ptr = Q + bh * (qs_u64)p.DK;
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) k_ptr = K + bh * (qs_u64)p.DK;
+    const float v_val = qs_nbf16_to_f32(V[bh * (qs_u64)p.DV + (qs_u64)dv]);
     const float g_val = decay[bh];
     const float b_val = beta[bh];
     QS_GLOBAL_PTR(float) s_row = state + (bh * (qs_u64)p.DV + (qs_u64)dv) * (qs_u64)p.DK;
@@ -183,20 +173,20 @@ QS_KERNEL qs_llm_gdn_step_bf16(
     for (qs_u32 dk = lane; dk < p.DK; dk += 32u) {
         const float s_dec = s_row[dk] * g_val;
         s_row[dk] = s_dec;
-        pred = qs_fma(s_dec, qs_f32_from_bf16_hw(k_ptr[dk]), pred);
+        pred = qs_fma(s_dec, qs_nbf16_to_f32(k_ptr[dk]), pred);
     }
     pred = qs_simd_sum_fast(pred);
     const float delta = b_val * (v_val - pred);
 
     float out_v = 0.0f;
     for (qs_u32 dk = lane; dk < p.DK; dk += 32u) {
-        const float s_new = qs_fma(qs_f32_from_bf16_hw(k_ptr[dk]), delta, s_row[dk]);
+        const float s_new = qs_fma(qs_nbf16_to_f32(k_ptr[dk]), delta, s_row[dk]);
         s_row[dk] = s_new;
-        out_v = qs_fma(s_new, qs_f32_from_bf16_hw(q_ptr[dk]), out_v);
+        out_v = qs_fma(s_new, qs_nbf16_to_f32(q_ptr[dk]), out_v);
     }
     out_v = qs_simd_sum_fast(out_v);
     if (lane == 0u) {
-        out[bh * (qs_u64)p.DV + (qs_u64)dv] = qs_bf16_from_f32_hw(out_v);
+        out[bh * (qs_u64)p.DV + (qs_u64)dv] = qs_f32_to_nbf16(out_v);
     }
 }
 
@@ -207,18 +197,18 @@ QS_KERNEL qs_llm_gdn_step_bf16(
 // ---------------------------------------------------------------------------
 
 QS_KERNEL qs_llm_combine_bf16(
-    QS_BUF_IN(qs_bf16, x, 0),
+    QS_BUF_IN(qs_native_bf16, x, 0),
     QS_BUF_IN(float, weights, 1),
-    QS_BUF_OUT(qs_bf16, out, 2),
-    QS_PARAM(QsCombineParams, p, 3)
-    QS_METAL_ATTRS) {
-    const qs_u32 col = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X();
-    const qs_u32 row = QS_BLOCK_IDX_Y() * QS_BLOCK_DIM_Y() + QS_THREAD_IDX_Y();
-    if (col >= p.width || row >= p.tokens) return;
+    QS_BUF_OUT(qs_native_bf16, out, 2),
+    QS_BUF_CONST(qs_u32, dims, 3)
+    QS_METAL_GRID2_ATTRS) {
+    if (QS_GRID2_X() >= dims[2] || QS_GRID2_Y() >= dims[0]) return;
+    const qs_u32 col = QS_GRID2_X();
+    const qs_u32 row = QS_GRID2_Y();
     float sum = 0.0f;
-    for (qs_u32 i = 0u; i < p.routes; ++i) {
-        const qs_u64 route = (qs_u64)row * (qs_u64)p.routes + (qs_u64)i;
-        sum = qs_fma(qs_f32_from_bf16_hw(x[route * (qs_u64)p.width + (qs_u64)col]), weights[route], sum);
+    for (qs_u32 i = 0u; i < dims[1]; ++i) {
+        const qs_u64 route = (qs_u64)row * (qs_u64)dims[1] + (qs_u64)i;
+        sum = qs_fma(qs_nbf16_to_f32(x[route * (qs_u64)dims[2] + (qs_u64)col]), weights[route], sum);
     }
-    out[(qs_u64)row * (qs_u64)p.width + (qs_u64)col] = qs_bf16_from_f32_hw(sum);
+    out[(qs_u64)row * (qs_u64)dims[2] + (qs_u64)col] = qs_f32_to_nbf16(sum);
 }
