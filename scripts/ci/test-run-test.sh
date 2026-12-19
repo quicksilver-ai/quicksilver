@@ -457,11 +457,53 @@ ps0="\${PIPESTATUS[0]}"
 set -e
 echo "PIPE_RC=\$ps0"
 SH
-rc_5i=0; out_5i="$(/bin/bash "$RUN_TEST" "$TMP/t5i_sigpipe.sh" 2>&1)" || rc_5i=$?
-if [ "$rc_5i" -eq 0 ] && [ "$out_5i" = "PIPE_RC=141" ]; then
-  pass "T5i SIGPIPE stays default (yes | head -n 1 reports 141) with zero spurious job output"
+if python3 - "$RUN_TEST" "$TMP/t5i_sigpipe.sh" <<'PY'
+import signal, subprocess, sys
+
+run_test, script = sys.argv[1:3]
+
+p_dfl = subprocess.run(
+    ["/bin/bash", run_test, script],
+    preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_DFL),
+    restore_signals=True,
+    capture_output=True,
+    text=True,
+    timeout=5.0,
+)
+if p_dfl.returncode != 0 or p_dfl.stdout != "PIPE_RC=141\n" or p_dfl.stderr != "":
+    raise SystemExit(f"SIG_DFL failed: rc={p_dfl.returncode} out={p_dfl.stdout!r} err={p_dfl.stderr!r}")
+
+p_bash_ign = subprocess.run(
+    ["/bin/bash", "-c", 'set +e; yes | head -n 1 >/dev/null; echo "PIPE_RC=${PIPESTATUS[0]}"'],
+    preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN),
+    restore_signals=False,
+    capture_output=True,
+    text=True,
+    timeout=5.0,
+)
+p_ign = subprocess.run(
+    ["/bin/bash", run_test, script],
+    preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN),
+    restore_signals=False,
+    capture_output=True,
+    text=True,
+    timeout=5.0,
+)
+if (
+    p_ign.returncode != 0
+    or p_ign.stdout != p_bash_ign.stdout
+    or p_ign.stdout == "PIPE_RC=141\n"
+    or "Broken pipe" not in p_ign.stderr
+):
+    raise SystemExit(
+        f"SIG_IGN failed: rc={p_ign.returncode} out={p_ign.stdout!r} "
+        f"bash_out={p_bash_ign.stdout!r} err={p_ign.stderr!r}"
+    )
+PY
+then
+  pass "T5i SIGPIPE disposition preserved in both directions (SIG_DFL -> 141 clean stderr; SIG_IGN -> 1 EPIPE)"
 else
-  fail "T5i SIGPIPE preserved" "rc=$rc_5i out=$out_5i"
+  fail "T5i SIGPIPE preserved" "two-way SIGPIPE preservation probe failed"
 fi
 
 # T6: live [[ ]] fixes (G12 check-mlx-abi.sh:7-8, G14 package-qpk.sh:15) fail closed on /bin/bash.

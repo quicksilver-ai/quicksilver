@@ -79,6 +79,6 @@ Direct HTTP and HTTPS assets require a 64-digit SHA-256 from the publisher. For 
 
 ## Reproduce acceptance
 
-Run `bash scripts/test-qpk-acceptance.sh` after building both tools. To test an unpacked pair, set QPK and QUICKDEVICE to their absolute paths. The script uses a temporary home and project, prints the evidence directory, and records executable digests, versions, source inventories, manifest and lock hashes, build decisions, failed operations and rollback. The CI rehearsal uploads a separate receipt per platform. Staging uses throwaway signing keys and never publishes a release.
+Run `scripts/ci/run-test scripts/test-qpk-acceptance.sh` after building both tools. To test an unpacked pair, set QPK and QUICKDEVICE to their absolute paths. The script uses a temporary home and project, prints the evidence directory, and records executable digests, versions, source inventories, manifest and lock hashes, build decisions, failed operations and rollback. The CI rehearsal uploads a separate receipt per platform. Staging uses throwaway signing keys and never publishes a release.
 
-Use `qpk gc --dry-run` to inspect unreachable history before `qpk gc`. An active rollback chain remains protected. To keep an unrelated history generation, place a `.pin` marker in that slot. Test crash and disk-full handling with `bash scripts/check-qpk-recovery.sh`, which builds a separate executable with fault injection.
+Use `qpk gc --dry-run` to inspect unreachable history before `qpk gc`. An active rollback chain remains protected. To keep an unrelated history generation, place a `.pin` marker in that slot. Test crash and disk-full handling with `scripts/ci/run-test scripts/check-qpk-recovery.sh`, which builds a separate executable with fault injection.
