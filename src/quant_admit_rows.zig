@@ -45,6 +45,8 @@ const Case = struct {
     dtype: ?m.mlx_dtype = null,
     /// Result dtype of a known-answer row; null means the call must be refused.
     want: ?m.mlx_dtype = null,
+    /// Rows the call must dequantize (gather_qmm's non-bf16 path: min(count, E) * N).
+    want_dequant_rows: ?u64 = null,
 };
 
 const Row = struct {
@@ -202,7 +204,8 @@ const rows = [_]Row{
     c("G24 uint8 indices", .{ .op = .gather, .lead = &.{ 4, 8 }, .x_shape = &.{ 4, 1, 64 }, .rhs = .{ .dt = .uint8, .shape = &.{4}, .vals = &.{ 2, 3, 0, 1 } }, .want = .bfloat16 }),
     c("G25 int64 indices", .{ .op = .gather, .lead = &.{ 4, 8 }, .x_shape = &.{ 4, 1, 64 }, .rhs = .{ .dt = .int64, .shape = &.{4}, .vals = &.{ 1, 3, 2, 0 } }, .want = .bfloat16 }),
     c("G29 int32 x gives bf16", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_dt = .int32, .rhs = .{ .shape = &.{2}, .vals = &.{ 1, 0 } }, .want = .bfloat16 }),
-    c("G30 f32 x, bf16 scales gives f32", .{ .op = .gather, .lead = &.{ 4, 8 }, .bits = 3, .x_dt = .float32, .x_shape = &.{ 3, 1, 1, 64 }, .rhs = .{ .shape = &.{ 3, 2 }, .vals = &.{ 0, 3, 2, 1, 3, 0 } }, .want = .float32 }),
+    c("G30 f32 x, bf16 scales gives f32 (count >= E dequantizes every expert once)", .{ .op = .gather, .lead = &.{ 4, 8 }, .bits = 3, .x_dt = .float32, .x_shape = &.{ 3, 1, 1, 64 }, .rhs = .{ .shape = &.{ 3, 2 }, .vals = &.{ 0, 3, 2, 1, 3, 0 } }, .want = .float32, .want_dequant_rows = 4 * 8 }),
+    c("G-ok f32 x, E=16 with 2 indices dequantizes only the 2 experts", .{ .op = .gather, .lead = &.{ 16, 8 }, .x_dt = .float32, .rhs = .{ .shape = &.{2}, .vals = &.{ 13, 5 } }, .want = .float32, .want_dequant_rows = 2 * 8 }),
     c("G-ok f32 x, f32 scales gives f32 (#585 bug 3)", .{ .op = .gather, .lead = &.{ 3, 8 }, .x_dt = .float32, .s_dt = .float32, .b_dt = .float32, .x_shape = &.{ 2, 1, 1, 64 }, .rhs = .{ .shape = &.{ 2, 2 }, .vals = &.{ 0, 1, 2, 0 } }, .want = .float32 }),
     c("G-ok MoE b4 T=4 topk=4 E=6 (#585 bug 1)", .{ .op = .gather, .lead = &.{ 6, 16 }, .x_shape = &.{ 4, 1, 1, 64 }, .rhs = .{ .dt = .uint32, .shape = &.{ 4, 4 }, .vals = &.{ 0, 1, 2, 3, 3, 4, 5, 0, 0, 1, 2, 3, 3, 4, 5, 0 } }, .want = .bfloat16 }),
 };
@@ -412,6 +415,12 @@ fn xValues(n: usize, dt: m.mlx_dtype, seed: u64) []f64 {
 
 // ── One case ────────────────────────────────────────────────────────────────
 
+/// The library's count of dequantized rows; null on a build without it (main before quantAdmit).
+fn dequantizedRows() ?u64 {
+    if (comptime !@hasDecl(m, "quant_dequantized_rows")) return null;
+    return m.quant_dequantized_rows.load(.monotonic);
+}
+
 fn fail(comptime fmt: []const u8, args: anytype) error{RowFailed} {
     std.debug.print("[quant-admit] " ++ fmt ++ "\n", args);
     return error.RowFailed;
@@ -459,6 +468,7 @@ fn runCase(cs: Case, id: []const u8, s: m.mlx_stream) !void {
     const before = out.ctx;
     var vec = m.mlx_vector_array_new();
     const vec_before = vec.ctx;
+    const dequant_before = dequantizedRows();
     const rc = switch (cs.op) {
         .quantize => m.mlx_quantize(&vec, w, gs, bits, cs.mode, none, s),
         .dequantize => m.mlx_dequantize(&out, w, sc, bi, gs, bits, cs.mode, none, if (cs.dtype) |d| m.mlx_optional_dtype.some(d) else m.mlx_optional_dtype.none(), s),
@@ -473,6 +483,11 @@ fn runCase(cs: Case, id: []const u8, s: m.mlx_stream) !void {
         return;
     };
     if (rc != 0) return fail("'{s}': rc {d}: {s}", .{ id, rc, m.takeError(&err_buf) orelse "(no diagnostic)" });
+    if (cs.want_dequant_rows) |want_rows| {
+        const after = dequantizedRows() orelse return fail("'{s}': this build counts no dequantized rows", .{id});
+        const rows_done = after - dequant_before.?;
+        if (rows_done != want_rows) return fail("'{s}': dequantized {d} rows, want {d}", .{ id, rows_done, want_rows });
+    }
     if (m.mlx_array_eval(out) != 0) return fail("'{s}': eval failed", .{id});
 
     // Host reference in f64; the inputs make it exact, so it rounds once to the result dtype.
