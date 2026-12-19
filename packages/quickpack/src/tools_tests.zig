@@ -10,7 +10,6 @@ const manifest = @import("manifest.zig");
 const runtime_mod = @import("runtime.zig");
 const runner = @import("runner.zig");
 const publish_odb = @import("publish_odb.zig");
-const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1404,7 +1403,7 @@ test "tools (TL-2): openBatch deinit without finish kills child and background g
     }
 }
 
-test "tools (TL-2): build_dep sets GIT_TERMINAL_PROMPT=0 and no non-test file outside tools.zig calls std.process.spawn or std.process.run" {
+test "tools (TL-2): build_dep sets GIT_TERMINAL_PROMPT=0" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1422,41 +1421,6 @@ test "tools (TL-2): build_dep sets GIT_TERMINAL_PROMPT=0 and no non-test file ou
         .build_home = scratch,
         .ceiling_dir = abs_root,
     });
-
-    // Source audit: no non-test `.zig` file under `packages/quickpack/src/` outside `tools.zig`
-    // may call `std.process.spawn` or `std.process.run`.
-    const src_dir_path: []const u8 = if (std.Io.Dir.cwd().statFile(io, "packages/quickpack/src/tools.zig", .{})) |_|
-        "packages/quickpack/src"
-    else |_|
-        "src";
-    var src_dir = try store.Dir.openPath(alloc, src_dir_path);
-    defer src_dir.close();
-    var it = try src_dir.iterate();
-    defer it.deinit();
-    var audited: usize = 0;
-    while (try it.next()) |ent| {
-        if (ent.kind != .file) continue;
-        if (!std.mem.endsWith(u8, ent.name, ".zig")) continue;
-        if (std.mem.eql(u8, ent.name, "tools.zig")) continue;
-        if (std.mem.eql(u8, ent.name, "tests.zig") or
-            std.mem.endsWith(u8, ent.name, "_tests.zig") or
-            std.mem.endsWith(u8, ent.name, "_test.zig"))
-        {
-            continue;
-        }
-        const fpath = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ src_dir_path, ent.name });
-        defer alloc.free(fpath);
-        const body = try std.Io.Dir.cwd().readFileAlloc(io, fpath, alloc, .limited(2 * 1024 * 1024));
-        defer alloc.free(body);
-        if (std.mem.indexOf(u8, body, "std.process.spawn(") != null or
-            std.mem.indexOf(u8, body, "std.process.run(") != null)
-        {
-            std.debug.print("TL-2 audit FAIL: {s} calls std.process.spawn/run outside tools.zig\n", .{fpath});
-            return error.DirectProcessSpawnOutsideTools;
-        }
-        audited += 1;
-    }
-    try std.testing.expect(audited >= 10);
 }
 
 test "runtime (#614): runtime install succeeds on repo content containing scanner.zig while third-party package is still refused" {

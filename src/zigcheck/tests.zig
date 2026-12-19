@@ -1223,6 +1223,60 @@ test "live rows FUS-1 and VER-1: kill unauthorized KernelNode traversal and vers
         try zc.rules.checkBytes(a, "packages/quickengine/src/root.zig", ok_schema, &ver_rows, NO_ALLOW, &state_ok, &report_ok);
         try std.testing.expectEqual(@as(usize, 0), report_ok.findings.items.len);
     }
+
+    // TL-1: every process-spawn entry point (std.process.spawn, std.process.run, std.process.Child /
+    // Child.init, std.process.replace, processSpawn, execve, fork, posix_spawn, popen, and @field
+    // indirections) is caught outside packages/quickpack/src/tools.zig across both packages/ and src/,
+    // while allowed inside the sole owner packages/quickpack/src/tools.zig.
+    {
+        var tl_row: ?zc.Row = null;
+        for (zc.table.rows) |row| {
+            if (std.mem.eql(u8, row.id, "TL-1")) tl_row = row;
+        }
+        const tl = tl_row orelse return error.MissingTlRow;
+        const tl_rows = [_]zc.Row{tl};
+
+        const bad_spawns = [_][]const u8{
+            "const std = @import(\"std\");\npub fn f(io: std.Io) !void { _ = try std.process.spawn(io, .{ .argv = &.{\"sh\"} }); }\n",
+            "const std = @import(\"std\");\npub fn f(a: std.mem.Allocator, io: std.Io) !void { _ = try std.process.run(a, io, .{ .argv = &.{\"sh\"} }); }\n",
+            "const std = @import(\"std\");\npub fn f(a: std.mem.Allocator) void { _ = std.process.Child.init(&.{\"sh\"}, a); }\n",
+            "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = std.process.replace(io, .{ .argv = &.{\"sh\"} }); }\n",
+            "pub fn f(opts: anytype) void { _ = opts.processSpawn; }\n",
+            "extern \"c\" fn execve(p: [*:0]const u8, a: anytype, e: anytype) c_int;\npub fn f() void { _ = execve; }\n",
+            "extern \"c\" fn fork() c_int;\npub fn f() void { _ = fork(); }\n",
+            "extern \"c\" fn posix_spawn() c_int;\npub fn f() void { _ = posix_spawn(); }\n",
+            "extern \"c\" fn popen(cmd: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;\npub fn f() void { _ = popen; }\n",
+            "const std = @import(\"std\");\npub fn f() void { _ = @field(std.process, \"spawn\"); }\n",
+            "const std = @import(\"std\");\npub fn f() void { _ = @field(std.process, \"Child\"); }\n",
+        };
+        const target_paths = [_][]const u8{
+            "packages/quickpack/src/rogue_spawn.zig",
+            "src/rogue_spawn.zig",
+        };
+        for (target_paths) |tpath| {
+            for (bad_spawns) |src_code| {
+                var st = try zc.rules.RunState.init(a, &tl_rows, NO_ALLOW);
+                defer st.deinit(a);
+                var rep: zc.Report = .{};
+                defer rep.deinit(a);
+                try zc.rules.checkBytes(a, tpath, src_code, &tl_rows, NO_ALLOW, &st, &rep);
+                try std.testing.expect(rep.findings.items.len >= 1);
+                for (rep.findings.items) |f| {
+                    try std.testing.expectEqualStrings("TL-1", f.row_id);
+                }
+            }
+        }
+
+        // Same spawn forms inside the sole owner packages/quickpack/src/tools.zig produce 0 findings.
+        for (bad_spawns) |src_code| {
+            var st_ok = try zc.rules.RunState.init(a, &tl_rows, NO_ALLOW);
+            defer st_ok.deinit(a);
+            var rep_ok: zc.Report = .{};
+            defer rep_ok.deinit(a);
+            try zc.rules.checkBytes(a, "packages/quickpack/src/tools.zig", src_code, &tl_rows, NO_ALLOW, &st_ok, &rep_ok);
+            try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
+        }
+    }
 }
 
 // ── Test 11: Robustness — iterative walk on deep nesting, capped ZC-PARSE, and exact 16 MiB boundary ──
