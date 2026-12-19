@@ -54,9 +54,15 @@ pub fn setTestEndHandlerHook(hook: ?TestEndHandlerHook) void {
 
 /// Intrusive atomic reference count and GPU in-use gate embedded in every GPU-visible resource.
 pub const Hold = struct {
-    refs: std.atomic.Value(u32) = .init(1),
-    open_holds: std.atomic.Value(u32) = .init(0),
-    gpu_holds: std.atomic.Value(u32) = .init(0),
+    const REF_ONE: u64 = 1;
+    const OPEN_ONE: u64 = @as(u64, 1) << 32;
+    const GPU_ONE: u64 = @as(u64, 1) << 48;
+
+    /// Packs `refs` (bits 0..31), `open_holds` (bits 32..47), and `gpu_holds` (bits 48..63) in
+    /// one 64-bit atomic so `acquireOpenWithKind`, `promoteOpenToGpu`, `releaseOpenWithKind`, and
+    /// `releaseGpuWithKind` each execute as a SINGLE atomic RMW on the timeline path, and
+    /// `isIdle`/`waitForReuse` execute as a single atomic load.
+    state: std.atomic.Value(u64) = .init(REF_ONE),
     /// Number of non-timeline (foreign) CBs currently holding this resource (from first bind
     /// through completion/abort; never decremented at promotion).
     foreign_holds: std.atomic.Value(u32) = .init(0),
@@ -71,9 +77,7 @@ pub const Hold = struct {
     pub fn init(drop_fn: DropFn, ctx: *HoldContext) Hold {
         ctx.retain();
         return .{
-            .refs = .init(1),
-            .open_holds = .init(0),
-            .gpu_holds = .init(0),
+            .state = .init(REF_ONE),
             .foreign_holds = .init(0),
             .counted = .init(false),
             .drop_fn = drop_fn,
@@ -84,9 +88,7 @@ pub const Hold = struct {
     /// Comptime-usable initializer bound to the static fallback `HoldContext` (which is never freed).
     pub fn initFallback(drop_fn: DropFn) Hold {
         return .{
-            .refs = .init(1),
-            .open_holds = .init(0),
-            .gpu_holds = .init(0),
+            .state = .init(REF_ONE),
             .foreign_holds = .init(0),
             .counted = .init(false),
             .drop_fn = drop_fn,
@@ -96,16 +98,17 @@ pub const Hold = struct {
 
     /// Increment total reference count (CPU or command-buffer ownership).
     pub fn retain(self: *Hold) void {
-        const prev = self.refs.fetchAdd(1, .monotonic);
-        std.debug.assert(prev > 0);
+        const prev = self.state.fetchAdd(REF_ONE, .monotonic);
+        std.debug.assert(@as(u32, @truncate(prev)) > 0);
     }
 
     /// Decrement total reference count; invokes `drop_fn(self)` on the 1 -> 0 transition and
     /// releases this hold's reference on `self.ctx` strictly afterwards.
     pub fn release(self: *Hold) void {
-        const prev = self.refs.fetchSub(1, .acq_rel);
-        std.debug.assert(prev > 0);
-        if (prev == 1) {
+        const prev = self.state.fetchSub(REF_ONE, .acq_rel);
+        const prev_refs: u32 = @truncate(prev);
+        std.debug.assert(prev_refs > 0);
+        if (prev_refs == 1) {
             const hc = self.ctx;
             self.drop_fn(self);
             hc.unref();
@@ -113,15 +116,15 @@ pub const Hold = struct {
     }
 
     pub fn refCount(self: *const Hold) u32 {
-        return self.refs.load(.acquire);
+        return @truncate(self.state.load(.acquire));
     }
 
     pub fn openCount(self: *const Hold) u32 {
-        return self.open_holds.load(.acquire);
+        return @as(u16, @truncate(self.state.load(.acquire) >> 32));
     }
 
     pub fn gpuCount(self: *const Hold) u32 {
-        return self.gpu_holds.load(.acquire);
+        return @as(u16, @truncate(self.state.load(.acquire) >> 48));
     }
 
     pub fn foreignCount(self: *const Hold) u32 {
@@ -129,17 +132,18 @@ pub const Hold = struct {
     }
 
     pub fn isIdle(self: *const Hold) bool {
-        return self.open_holds.load(.acquire) == 0 and self.gpu_holds.load(.acquire) == 0;
+        return (self.state.load(.acquire) >> 32) == 0;
     }
 
     /// Called by `HoldList` when a resource is first added to a recording/encoding CB.
     /// Foreign (non-timeline) CBs also raise `foreign_holds` until completion/abort.
     /// Private so external callers cannot pass a literal `true` to bypass `MP-2`.
     fn acquireOpenWithKind(self: *Hold, is_timeline: bool) void {
-        self.retain();
-        _ = self.open_holds.fetchAdd(1, .acq_rel);
+        const prev = self.state.fetchAdd(REF_ONE + OPEN_ONE, .monotonic);
+        std.debug.assert(@as(u32, @truncate(prev)) > 0);
+        std.debug.assert(@as(u16, @truncate(prev >> 32)) < std.math.maxInt(u16));
         if (!is_timeline) {
-            _ = self.foreign_holds.fetchAdd(1, .acq_rel);
+            _ = self.foreign_holds.fetchAdd(1, .release);
         }
     }
 
@@ -149,13 +153,19 @@ pub const Hold = struct {
 
     /// Called by `HoldList.releaseAllOpen` when an uncommitted CB is discarded.
     fn releaseOpenWithKind(self: *Hold, is_timeline: bool) void {
-        const prev = self.open_holds.fetchSub(1, .acq_rel);
-        std.debug.assert(prev > 0);
+        const prev = self.state.fetchSub(REF_ONE + OPEN_ONE, .acq_rel);
+        const prev_refs: u32 = @truncate(prev);
+        const prev_open: u16 = @truncate(prev >> 32);
+        std.debug.assert(prev_refs > 0 and prev_open > 0);
         if (!is_timeline) {
             const prev_f = self.foreign_holds.fetchSub(1, .acq_rel);
             std.debug.assert(prev_f > 0);
         }
-        self.release();
+        if (prev_refs == 1) {
+            const hc = self.ctx;
+            self.drop_fn(self);
+            hc.unref();
+        }
     }
 
     pub fn releaseOpen(self: *Hold) void {
@@ -163,26 +173,32 @@ pub const Hold = struct {
     }
 
     /// Called by `CommandBuffer.commitAsync` to transfer an open hold into an
-    /// in-flight GPU hold (keeps `refs` and `foreign_holds` unchanged).
+    /// in-flight GPU hold in one atomic RMW (keeps `refs` and `foreign_holds` unchanged).
     pub fn promoteOpenToGpu(self: *Hold) void {
-        _ = self.gpu_holds.fetchAdd(1, .acq_rel);
-        const prev = self.open_holds.fetchSub(1, .acq_rel);
-        std.debug.assert(prev > 0);
+        const prev = self.state.fetchAdd(GPU_ONE - OPEN_ONE, .release);
+        std.debug.assert(@as(u16, @truncate(prev >> 32)) > 0);
+        std.debug.assert(@as(u16, @truncate(prev >> 48)) < std.math.maxInt(u16));
     }
 
     /// Called by the completion trampoline after a terminal GPU completion (`status != CMD_STATUS_NOT_TERMINAL`).
     /// Returns `true` if `gpu_holds` reached 0 (caller wakes `self.ctx`).
-    /// Note: `self` may be freed by `self.release()` if this was the last reference, so callers
-    /// must capture and retain `self.ctx` BEFORE calling `releaseGpuWithKind()`.
+    /// Note: `self` may be freed on the 1 -> 0 ref transition, so callers must retain any foreign
+    /// `self.ctx` BEFORE calling `releaseGpuWithKind()`.
     fn releaseGpuWithKind(self: *Hold, is_timeline: bool) bool {
-        const prev_gpu = self.gpu_holds.fetchSub(1, .acq_rel);
-        std.debug.assert(prev_gpu > 0);
+        const prev = self.state.fetchSub(GPU_ONE + REF_ONE, .acq_rel);
+        const prev_refs: u32 = @truncate(prev);
+        const prev_gpu: u16 = @truncate(prev >> 48);
+        std.debug.assert(prev_refs > 0 and prev_gpu > 0);
         if (!is_timeline) {
             const prev_f = self.foreign_holds.fetchSub(1, .acq_rel);
             std.debug.assert(prev_f > 0);
         }
         const hit_zero = (prev_gpu == 1);
-        self.release();
+        if (prev_refs == 1) {
+            const hc = self.ctx;
+            self.drop_fn(self);
+            hc.unref();
+        }
         return hit_zero;
     }
 
@@ -196,10 +212,11 @@ pub const Hold = struct {
     /// - Otherwise waits on `self.ctx` until all committed GPU CBs holding this resource finish
     ///   (`gpu_holds == 0`), or returns `Error.CommandBufferExecutionFailed` if `self.ctx` is faulted.
     pub fn waitForReuse(self: *const Hold) Error!void {
-        if (self.open_holds.load(.acquire) > 0) return Error.Busy;
-        if (self.gpu_holds.load(.acquire) == 0) return;
+        const s = self.state.load(.acquire);
+        if (@as(u16, @truncate(s >> 32)) > 0) return Error.Busy;
+        if (@as(u16, @truncate(s >> 48)) == 0) return;
         try self.ctx.waitGpuHoldsZero(self);
-        if (self.open_holds.load(.acquire) > 0) return Error.Busy;
+        if (self.openCount() > 0) return Error.Busy;
     }
 };
 
@@ -219,7 +236,9 @@ pub const HoldContext = struct {
     is_static: bool = false,
     inflight_handlers: u32 = 0,
     drop_epoch: u64 = 0,
-    faulted: bool = false,
+    /// One-way monotonic flag: written ONLY under `mu` in `markFaulted()` (`.release`), read
+    /// lock-free via `isFaulted()` (`.acquire`) so MemPool's hot acquire path never locks `hc.mu`.
+    faulted: std.atomic.Value(bool) = .init(false),
     /// Bytes of MemPool-evicted/unpooled slabs still kept alive by in-flight CB holds
     /// (added before pool drop when `Hold.counted` is set, subtracted in `BufferHold.drop`).
     inflight_dead_bytes: std.atomic.Value(usize) = .init(0),
@@ -341,13 +360,11 @@ pub const HoldContext = struct {
         return self.drop_epoch;
     }
 
-    pub fn isFaulted(self: *HoldContext) bool {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        return self.faulted;
+    pub fn isFaulted(self: *const HoldContext) bool {
+        return self.faulted.load(.acquire);
     }
 
-    pub fn beginHandler(self: *HoldContext) void {
+    pub fn beginHandler(self: *HoldContext) u32 {
         self.retain();
         _ = std.c.pthread_mutex_lock(&self.mu);
         self.inflight_handlers += 1;
@@ -355,6 +372,7 @@ pub const HoldContext = struct {
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = g_diag_committed_cbs.fetchAdd(1, .monotonic);
         _ = g_diag_inflight_hwm.fetchMax(depth, .monotonic);
+        return depth;
     }
 
     /// Notify reuse/backpressure waiters after a batch of holds has been dropped.
@@ -369,7 +387,7 @@ pub const HoldContext = struct {
     /// waiter in `waitGpuHoldsZero` / `waitForDropAfter` wakes immediately instead of hanging.
     pub fn markFaulted(self: *HoldContext) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
-        self.faulted = true;
+        self.faulted.store(true, .release);
         self.drop_epoch += 1;
         _ = std.c.pthread_cond_broadcast(&self.cv);
         _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -396,8 +414,8 @@ pub const HoldContext = struct {
     pub fn waitGpuHoldsZero(self: *HoldContext, hold: *const Hold) Error!void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        while (hold.gpu_holds.load(.acquire) > 0) {
-            if (self.faulted) return Error.CommandBufferExecutionFailed;
+        while (hold.gpuCount() > 0) {
+            if (self.faulted.load(.acquire)) return Error.CommandBufferExecutionFailed;
             _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
         }
     }
@@ -407,7 +425,7 @@ pub const HoldContext = struct {
     pub fn waitForDropAfter(self: *HoldContext, seen_epoch: u64) bool {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        while (self.drop_epoch == seen_epoch and self.inflight_handlers > 0 and !self.faulted) {
+        while (self.drop_epoch == seen_epoch and self.inflight_handlers > 0 and !self.faulted.load(.acquire)) {
             _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
         }
         return self.drop_epoch != seen_epoch;
@@ -433,23 +451,33 @@ pub fn fallbackContext() *HoldContext {
 }
 
 /// Inline-fast, heap-spilling deduplicated list of `*Hold` owned by a `CommandBuffer`.
-/// Typical command buffers hold <= 32 unique resources with zero heap allocation; larger CBs
-/// spill cleanly to `c_allocator`.
+/// Typical decode command buffers hold <= 64 unique resources with zero heap allocation; larger CBs
+/// spill cleanly to `c_allocator`. A 64-bit 2-bit bloom filter skips linear scans on distinct adds.
 pub const HoldList = struct {
-    pub const INLINE_CAP: usize = 32;
+    pub const INLINE_CAP: usize = 64;
 
     inline_items: [INLINE_CAP]*Hold = undefined,
     len: usize = 0,
+    bloom: u64 = 0,
     overflow: std.ArrayListUnmanaged(*Hold) = .empty,
     /// True iff this CB was begun on `ActiveStream`'s timeline (`beginTimelineWithHoldContext`).
     /// Foreign CBs (`false`) raise/lower `Hold.foreign_holds` from first bind to completion/abort.
     is_timeline: bool = false,
+
+    inline fn bloomMask(h: *const Hold) u64 {
+        const x = @intFromPtr(h);
+        const b1: u6 = @truncate((x >> 5) ^ (x >> 13));
+        const b2: u6 = @truncate((x >> 9) ^ (x >> 19));
+        return (@as(u64, 1) << b1) | (@as(u64, 1) << b2);
+    }
 
     pub fn count(self: *const HoldList) usize {
         return self.len + self.overflow.items.len;
     }
 
     pub fn contains(self: *const HoldList, h: *Hold) bool {
+        const mask = bloomMask(h);
+        if ((self.bloom & mask) != mask) return false;
         for (self.inline_items[0..self.len]) |it| {
             if (it == h) return true;
         }
@@ -461,14 +489,38 @@ pub const HoldList = struct {
 
     /// Deduplicated append; calls `h.acquireOpenWithKind(self.is_timeline)` only on first insertion.
     pub fn appendOpen(self: *HoldList, h: *Hold) Error!void {
-        if (self.contains(h)) return;
+        const mask = bloomMask(h);
+        if ((self.bloom & mask) == mask) {
+            for (self.inline_items[0..self.len]) |it| {
+                if (it == h) return;
+            }
+            for (self.overflow.items) |it| {
+                if (it == h) return;
+            }
+        }
         if (self.len < INLINE_CAP) {
             self.inline_items[self.len] = h;
             self.len += 1;
         } else {
             self.overflow.append(std.heap.c_allocator, h) catch return Error.OutOfMemory;
         }
+        self.bloom |= mask;
         h.acquireOpenWithKind(self.is_timeline);
+    }
+
+    /// Move populated entries (`0..len`) into `dst` without copying unused inline slots.
+    pub fn moveInto(self: *HoldList, dst: *HoldList) void {
+        if (self.len > 0) {
+            @memcpy(dst.inline_items[0..self.len], self.inline_items[0..self.len]);
+        }
+        dst.len = self.len;
+        dst.bloom = self.bloom;
+        dst.overflow = self.overflow;
+        dst.is_timeline = self.is_timeline;
+        self.len = 0;
+        self.bloom = 0;
+        self.overflow = .empty;
+        self.is_timeline = false;
     }
 
     pub fn promoteAllOpenToGpu(self: *HoldList) void {
@@ -481,20 +533,32 @@ pub const HoldList = struct {
         for (self.inline_items[0..self.len]) |h| h.releaseOpenWithKind(self.is_timeline);
         for (self.overflow.items) |h| h.releaseOpenWithKind(self.is_timeline);
         self.len = 0;
+        self.bloom = 0;
         self.overflow.deinit(std.heap.c_allocator);
         self.overflow = .empty;
     }
 
-    /// Drop all committed GPU holds and free any overflow storage.
-    /// Retains each touched `HoldContext` before releasing its hold so `notifyDrops()` always
-    /// runs on a live `HoldContext`, and releases that ref strictly AFTER the wake (no cap).
+    /// Drop all committed GPU holds and free any overflow storage, notifying `hc` and every
+    /// foreign touched `HoldContext`.
     pub fn releaseAllGpu(self: *HoldList, hc: *HoldContext) void {
+        self.releaseAllGpuImpl(hc, true);
+    }
+
+    /// Completion-trampoline variant: drops all committed GPU holds and notifies any *foreign*
+    /// `HoldContext` (`hctx != hc`), while deferring `hc`'s own wake to `hc.endHandler()` (which
+    /// runs immediately after and wakes waiters ONCE with `inflight_handlers` already decremented,
+    /// avoiding a guaranteed spurious wakeup on `waitForCapacity()`).
+    pub fn releaseAllGpuDeferOwnerNotify(self: *HoldList, hc: *HoldContext) void {
+        self.releaseAllGpuImpl(hc, false);
+    }
+
+    fn releaseAllGpuImpl(self: *HoldList, hc: *HoldContext, notify_owner: bool) void {
         const had_any = (self.len > 0 or self.overflow.items.len > 0);
         const is_tl = self.is_timeline;
         var seen: [8]*HoldContext = undefined;
         var n_seen: usize = 0;
 
-        if (had_any) {
+        if (had_any and notify_owner) {
             hc.retain();
             seen[0] = hc;
             n_seen = 1;
@@ -502,23 +566,34 @@ pub const HoldList = struct {
 
         for (self.inline_items[0..self.len]) |h| {
             const hctx = h.ctx;
-            hctx.retain();
-            if (h.releaseGpuWithKind(is_tl)) {
-                recordOrNotifyAndUnref(&seen, &n_seen, hctx);
+            if (hctx == hc) {
+                // `hc` is already retained by caller (`beginHandler` or `commitAsync`); skip
+                // redundant retain/unref atomics on the dominant same-context decode path.
+                _ = h.releaseGpuWithKind(is_tl);
             } else {
-                hctx.unref();
+                hctx.retain();
+                if (h.releaseGpuWithKind(is_tl)) {
+                    recordOrNotifyAndUnref(&seen, &n_seen, hctx);
+                } else {
+                    hctx.unref();
+                }
             }
         }
         for (self.overflow.items) |h| {
             const hctx = h.ctx;
-            hctx.retain();
-            if (h.releaseGpuWithKind(is_tl)) {
-                recordOrNotifyAndUnref(&seen, &n_seen, hctx);
+            if (hctx == hc) {
+                _ = h.releaseGpuWithKind(is_tl);
             } else {
-                hctx.unref();
+                hctx.retain();
+                if (h.releaseGpuWithKind(is_tl)) {
+                    recordOrNotifyAndUnref(&seen, &n_seen, hctx);
+                } else {
+                    hctx.unref();
+                }
             }
         }
         self.len = 0;
+        self.bloom = 0;
         self.overflow.deinit(std.heap.c_allocator);
         self.overflow = .empty;
 
@@ -550,6 +625,7 @@ pub const HoldList = struct {
 
         // Discard only our pointer list without dropping the holds themselves.
         self.len = 0;
+        self.bloom = 0;
         self.overflow.deinit(std.heap.c_allocator);
         self.overflow = .empty;
 

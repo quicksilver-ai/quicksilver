@@ -56,7 +56,60 @@ const HandlerPayload = struct {
     user_fn: ?hal.CmdCompletedFn,
     user_ctx: ?*anyopaque,
     holds: HoldList,
+    /// Release-acquire handoff fence for uninstrumented OS completion threads (e.g. Metal's
+    /// `MTLDispatchListApply` under TSan) when `PayloadPool` reuses payload nodes.
+    ready: std.atomic.Value(u32) = .init(0),
+    next: ?*HandlerPayload = null,
 };
+
+/// Bounded lock-protected intrusive freelist for `HandlerPayload` so decode commits and Metal
+/// completion handlers reuse payload nodes without cross-thread `malloc`/`free` churn.
+const PayloadPool = struct {
+    const MAX_CACHED: usize = 64;
+    locked: std.atomic.Value(u32) = .init(0),
+    head: ?*HandlerPayload = null,
+    count: usize = 0,
+
+    inline fn lock(self: *PayloadPool) void {
+        while (self.locked.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    inline fn unlock(self: *PayloadPool) void {
+        self.locked.store(0, .release);
+    }
+
+    fn acquire(self: *PayloadPool) Error!*HandlerPayload {
+        self.lock();
+        if (self.head) |node| {
+            self.head = node.next;
+            self.count -= 1;
+            self.unlock();
+            node.next = null;
+            return node;
+        }
+        self.unlock();
+        const created = std.heap.c_allocator.create(HandlerPayload) catch return Error.OutOfMemory;
+        created.next = null;
+        return created;
+    }
+
+    fn release(self: *PayloadPool, node: *HandlerPayload) void {
+        self.lock();
+        if (self.count < MAX_CACHED) {
+            node.next = self.head;
+            self.head = node;
+            self.count += 1;
+            self.unlock();
+            return;
+        }
+        self.unlock();
+        std.heap.c_allocator.destroy(node);
+    }
+};
+
+var g_payload_pool: PayloadPool = .{};
 
 // Test-only hook invoked inside `CommandBuffer.commitAsync` strictly after `prepareCommitAsyncLocked`
 // promotes open holds to GPU holds and before `vt.cmdCommitAsync` executes (V5 / T3).
@@ -84,16 +137,19 @@ fn runCompletionSequence(
     user_fn: ?hal.CmdCompletedFn,
     user_ctx: ?*anyopaque,
     status: c_int,
+    payload_to_release: *HandlerPayload,
 ) void {
     if (status == hal.CMD_STATUS_NOT_TERMINAL) {
         holds.markAllFaulted(hc);
     } else {
         // 1. Drop all GPU holds FIRST (leaf locks: pool.mu, ring mu, WrapCache.mu, hc.mu; plus
         //    `residency_mu -> rs->mu` for deferred slab residency eviction; never `ActiveStream.mu`).
-        //    Running drops BEFORE `user_fn` guarantees that once `ActiveStream.sync()` observes
-        //    `handled_through` advanced by `user_fn`, all freed slabs/bytes are already reclaimed.
-        holds.releaseAllGpu(hc);
+        //    Foreign HoldContexts are notified here; `hc` itself is notified ONCE in `hc.endHandler()`
+        //    immediately after `inflight_handlers` is decremented (eliminating spurious wakeups on
+        //    `waitForCapacity()`).
+        holds.releaseAllGpuDeferOwnerNotify(hc);
     }
+    g_payload_pool.release(payload_to_release);
 
     // 2. Run optional registered completion callback (e.g. `ActiveStream.onCmdBufCompleted`).
     if (user_fn) |uf| {
@@ -103,13 +159,12 @@ fn runCompletionSequence(
 
 fn onCmdBufCompletedTrampoline(ctx_raw: ?*anyopaque, status: c_int) callconv(.c) void {
     const payload: *HandlerPayload = @ptrCast(@alignCast(ctx_raw orelse return));
+    _ = payload.ready.load(.acquire);
     const hc = payload.hold_ctx;
     const user_fn = payload.user_fn;
     const user_ctx = payload.user_ctx;
-    var holds = payload.holds;
-    std.heap.c_allocator.destroy(payload);
 
-    runCompletionSequence(&holds, hc, user_fn, user_ctx, status);
+    runCompletionSequence(&payload.holds, hc, user_fn, user_ctx, status, payload);
 
     // 3. Decrement `inflight_handlers` under `mu`, broadcast, unlock, and unref `hc` as the VERY
     //    LAST statement so teardown never frees `hc` or any Context-owned resource while running.
@@ -344,8 +399,9 @@ pub const CommandBuffer = struct {
         return true;
     }
 
-    fn finishBeginEncoding(st: *CmdState, eh: Handle) void {
+    fn finishBeginEncoding(st: *CmdState, eh: Handle) *HoldList {
         st.active_enc = eh;
+        return &st.holds;
     }
 
     fn rollbackBeginEncoding(st: *CmdState, _: void) void {
@@ -373,16 +429,17 @@ pub const CommandBuffer = struct {
             _ = g_cmd_states.withLocked(self.handle, {}, rollbackBeginEncoding);
             return Error.OutOfMemory;
         };
-        if (g_cmd_states.withLocked(self.handle, eh, finishBeginEncoding) == null) {
+        const holds_ptr = g_cmd_states.withLocked(self.handle, eh, finishBeginEncoding) orelse {
             _ = g_enc_states.retire(eh);
             self.vt.encEnd(enc);
             return Error.UnsupportedOperation;
-        }
+        };
         return .{
             .vt = self.vt,
             .raw = enc,
             .handle = self.handle,
             .enc_handle = eh,
+            .cmd_holds = if (device.isEagerV2Enabled() and !DEBUG_VERIFY_HOLDS) holds_ptr else null,
         };
     }
 
@@ -434,13 +491,13 @@ pub const CommandBuffer = struct {
         };
     }
 
-    const CommitPrepResult = union(enum) {
+    const CommitPrepResult = enum {
         wrong_phase,
         unheld_buffer,
-        ok: HandlerPayload,
+        ok,
     };
 
-    fn prepareCommitAsyncLocked(st: *CmdState, _: void) CommitPrepResult {
+    fn prepareCommitAsyncLocked(st: *CmdState, dst: *HandlerPayload) CommitPrepResult {
         if (st.phase != .recording) return .wrong_phase;
         if (comptime DEBUG_VERIFY_HOLDS) {
             if (!st.verifyHoldsCovered()) {
@@ -458,43 +515,45 @@ pub const CommandBuffer = struct {
         // Every committed command buffer installs the mandatory completion hook, even with
         // no holds and no user callback, so `inflight_handlers` and stream reaps observe every CB.
         st.holds.promoteAllOpenToGpu();
-        const moved: HandlerPayload = .{
-            .hold_ctx = st.hold_ctx,
-            .user_fn = user_fn,
-            .user_ctx = user_ctx,
-            .holds = st.holds,
-        };
-        st.holds = .{};
-        return .{ .ok = moved };
+        dst.hold_ctx = st.hold_ctx;
+        dst.user_fn = user_fn;
+        dst.user_ctx = user_ctx;
+        st.holds.moveInto(&dst.holds);
+        return .ok;
     }
 
     pub fn commitAsync(self: CommandBuffer) Error!void {
         const raw = self.raw orelse return Error.CommandBufferCommitFailed;
-        const prep = g_cmd_states.withLocked(self.handle, {}, prepareCommitAsyncLocked) orelse
+        const payload = try g_payload_pool.acquire();
+        const prep = g_cmd_states.withLocked(self.handle, payload, prepareCommitAsyncLocked) orelse {
+            g_payload_pool.release(payload);
             return Error.UnsupportedOperation;
-
-        const moved_val = switch (prep) {
-            .wrong_phase => return Error.CommandBufferCommitFailed,
-            .unheld_buffer => return Error.UnsupportedOperation,
-            .ok => |m| m,
         };
 
-        const hc = moved_val.hold_ctx;
-        hc.retain();
-        defer hc.unref();
+        switch (prep) {
+            .wrong_phase => {
+                g_payload_pool.release(payload);
+                return Error.CommandBufferCommitFailed;
+            },
+            .unheld_buffer => {
+                g_payload_pool.release(payload);
+                return Error.UnsupportedOperation;
+            },
+            .ok => {},
+        }
 
-        const payload = std.heap.c_allocator.create(HandlerPayload) catch {
-            var tmp = moved_val.holds;
-            tmp.releaseAllGpu(hc);
-            return Error.OutOfMemory;
-        };
-        payload.* = moved_val;
-        hc.beginHandler();
+        const hc = payload.hold_ctx;
+        payload.ready.store(1, .release);
+        const depth = hc.beginHandler();
+        const need_cap_wait = (depth > HoldContext.MAX_INFLIGHT_CBS);
+        // Only take an extra `hc` ref if we will call `waitForCapacity()` after `cmdCommitAsync`
+        // (otherwise `beginHandler`'s ref keeps `hc` alive until `endHandler()` runs).
+        if (need_cap_wait) hc.retain();
+        defer if (need_cap_wait) hc.unref();
 
         self.vt.cmdAddCompletedHandler(raw, onCmdBufCompletedTrampoline, payload) catch |e| {
-            var tmp = payload.holds;
-            std.heap.c_allocator.destroy(payload);
-            tmp.releaseAllGpu(hc);
+            payload.holds.releaseAllGpu(hc);
+            g_payload_pool.release(payload);
             hc.endHandler();
             return e;
         };
@@ -505,16 +564,17 @@ pub const CommandBuffer = struct {
 
         self.vt.cmdCommitAsync(raw) catch |e| {
             // Backend refused commit; handler will never execute. Drop holds & end handler cleanly.
-            var tmp = payload.holds;
-            std.heap.c_allocator.destroy(payload);
-            tmp.releaseAllGpu(hc);
+            payload.holds.releaseAllGpu(hc);
+            g_payload_pool.release(payload);
             hc.endHandler();
             return e;
         };
 
         // Bound in-flight command buffers to `HoldContext.MAX_INFLIGHT_CBS` (10) so fast
         // CPU encoders cannot accumulate unbounded intermediate buffers ahead of the GPU.
-        hc.waitForCapacity();
+        if (need_cap_wait) {
+            hc.waitForCapacity();
+        }
     }
 
     pub fn wait(self: *CommandBuffer) Error!GpuTiming {
@@ -592,6 +652,10 @@ pub const Encoder = struct {
     bound_kernel_id: u64 = 0,
     bound_tgmem_mask: u32 = 0,
     dispatch_tgmem_mask: u32 = 0,
+    /// Direct-mapped repeat-bind cache + cached `CmdState.holds` pointer (populated only when
+    /// `QS_EAGER_V2=1` and `!DEBUG_VERIFY_HOLDS`, cleared on `end()`; `SlotTable` slabs never move).
+    cmd_holds: ?*HoldList = null,
+    seen_holds: [16]?*Hold = @splat(null),
 
     // Optional automatic ReplayGraph recorder (zero overhead when null).
     recorder: ?*ReplayGraph = null,
@@ -734,10 +798,34 @@ pub const Encoder = struct {
         }
     }
 
+    inline fn seenHoldSlot(h: *const Hold) usize {
+        const x = @intFromPtr(h);
+        return @intCast(((x >> 5) ^ (x >> 11)) & 15);
+    }
+
+    fn addHoldFast(self: *Encoder, h: *Hold, buf_raw: ?*anyopaque) Error!void {
+        if (self.raw == null) return;
+        const slot = seenHoldSlot(h);
+        if (comptime !DEBUG_VERIFY_HOLDS) {
+            if (self.seen_holds[slot] == h) return;
+            if (self.cmd_holds) |hl| {
+                try hl.appendOpen(h);
+                self.seen_holds[slot] = h;
+                return;
+            }
+        }
+        try self.addHoldForBuf(h, buf_raw);
+        self.seen_holds[slot] = h;
+    }
+
     /// Attach a resource `Hold` to the command buffer owning this encoder (e.g. `invokeTensors`).
     pub fn addHold(self: *const Encoder, h: *Hold) Error!void {
         if (self.raw == null) return;
         const AddCtx = struct { h: *Hold, buf: ?*anyopaque, graph: bool };
+        if (device.isEagerV2Enabled()) {
+            const st = g_cmd_states.resolve(self.handle) orelse return Error.UnsupportedOperation;
+            return CommandBuffer.addHoldLocked(st, AddCtx{ .h = h, .buf = null, .graph = false });
+        }
         const res = g_cmd_states.withLocked(self.handle, AddCtx{ .h = h, .buf = null, .graph = false }, CommandBuffer.addHoldLocked) orelse
             return Error.UnsupportedOperation;
         return res;
@@ -747,6 +835,10 @@ pub const Encoder = struct {
     pub fn addHoldForBuf(self: *const Encoder, h: *Hold, buf_raw: ?*anyopaque) Error!void {
         if (self.raw == null) return;
         const AddCtx = struct { h: *Hold, buf: ?*anyopaque, graph: bool };
+        if (device.isEagerV2Enabled()) {
+            const st = g_cmd_states.resolve(self.handle) orelse return Error.UnsupportedOperation;
+            return CommandBuffer.addHoldLocked(st, AddCtx{ .h = h, .buf = buf_raw, .graph = false });
+        }
         const res = g_cmd_states.withLocked(self.handle, AddCtx{ .h = h, .buf = buf_raw, .graph = false }, CommandBuffer.addHoldLocked) orelse
             return Error.UnsupportedOperation;
         return res;
@@ -806,7 +898,7 @@ pub const Encoder = struct {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (self.raw) |raw| {
-            try self.addHoldForBuf(owner_hold, buf_handle);
+            try self.addHoldFast(owner_hold, buf_handle);
             self.vt.encSetBuffer(raw, buf_handle, offset, index);
         }
         if (self.recorder != null) {
@@ -874,7 +966,7 @@ pub const Encoder = struct {
         if (tensor.mtl_buf) |b| {
             if (self.raw) |raw| {
                 if (tensor.owner) |own| {
-                    try self.addHoldForBuf(own, b);
+                    try self.addHoldFast(own, b);
                 } else if (comptime DEBUG_VERIFY_HOLDS) {
                     _ = g_cmd_states.withLocked(self.handle, b, CommandBuffer.recordUnboundBufLocked);
                 }
@@ -1068,6 +1160,7 @@ pub const Encoder = struct {
 
     pub fn end(self: *Encoder) void {
         self.bound_kernel_id = 0;
+        self.cmd_holds = null;
         const raw = self.raw orelse {
             self.handle = Handle.invalid;
             self.enc_handle = Handle.invalid;

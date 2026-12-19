@@ -3276,7 +3276,7 @@ test "gpu: Wave 20 SlabPool purge-on-evict, hold-based backpressure, and residen
         fn onFlush(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.flushed.swap(true, .acq_rel)) return;
-            self.hc.beginHandler();
+            _ = self.hc.beginHandler();
             self.worker = std.Thread.spawn(.{}, runHandler, .{self}) catch {
                 self.hc.endHandler();
                 return;
