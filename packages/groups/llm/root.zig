@@ -74,6 +74,7 @@ pub const CORE_ENTRIES = [_][:0]const u8{
     "qs_llm_greedy_argmax_f32",
     "qs_llm_gdn_step_bf16",
     "qs_llm_combine_bf16",
+    "qs_llm_rmsnorm_residual_bf16",
 };
 
 pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
@@ -83,6 +84,8 @@ pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
     "qs_llm_rope_paged_kv_bf16",
     "qs_llm_rope_positions_bf16",
     "qs_llm_rope_positions_f32",
+    "qs_llm_paged_gqa_attn_bf16",
+    "qs_llm_dense_gqa_attn_bf16",
 };
 
 // ── Single-source ABI param structs matching `.qk.hpp` kernels (zero defaults) ──
@@ -99,6 +102,12 @@ pub const GdnStepParams = extern struct {
     DV: u32,
 };
 
+pub const RmsResParams = extern struct {
+    M: u32,
+    H: u32,
+    eps: f32,
+    has_weight: u32,
+};
 pub const GateUpParams = extern struct {
     M: u32,
     I: u32,
@@ -150,6 +159,42 @@ pub const RopePositionsParams = extern struct {
     pos_sb: u64,
 };
 
+pub const PagedAttnParams = extern struct {
+    B: u32,
+    SQ: u32,
+    HQ: u32,
+    HKV: u32,
+    D: u32,
+    page_size: u32,
+    max_pages: u32,
+    is_causal: u32,
+    window_size: u32,
+    scale: f32,
+    softcap: f32,
+    num_pages: u32,
+};
+
+pub const DenseAttnParams = extern struct {
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    causal_offset: u32,
+    is_causal: u32,
+    window_size: u32,
+    scale: f32,
+    softcap: f32,
+    _pad: u32,
+    k_sb: u64,
+    k_sh: u64,
+    k_ss: u64,
+    v_sb: u64,
+    v_sh: u64,
+    v_ss: u64,
+};
+
 comptime {
     if (@sizeOf(ArgmaxParams) != 8) @compileError("ArgmaxParams ABI size mismatch");
     if (@offsetOf(ArgmaxParams, "B") != 0) @compileError("ArgmaxParams.B offset mismatch");
@@ -161,6 +206,11 @@ comptime {
     if (@offsetOf(GdnStepParams, "DK") != 8) @compileError("GdnStepParams.DK offset mismatch");
     if (@offsetOf(GdnStepParams, "DV") != 12) @compileError("GdnStepParams.DV offset mismatch");
 
+    if (@sizeOf(RmsResParams) != 16) @compileError("RmsResParams ABI size mismatch");
+    if (@offsetOf(RmsResParams, "M") != 0) @compileError("RmsResParams.M offset mismatch");
+    if (@offsetOf(RmsResParams, "H") != 4) @compileError("RmsResParams.H offset mismatch");
+    if (@offsetOf(RmsResParams, "eps") != 8) @compileError("RmsResParams.eps offset mismatch");
+    if (@offsetOf(RmsResParams, "has_weight") != 12) @compileError("RmsResParams.has_weight offset mismatch");
     if (@sizeOf(GateUpParams) != 16) @compileError("GateUpParams ABI size mismatch");
     if (@offsetOf(GateUpParams, "M") != 0) @compileError("GateUpParams.M offset mismatch");
     if (@offsetOf(GateUpParams, "I") != 4) @compileError("GateUpParams.I offset mismatch");
@@ -207,4 +257,38 @@ comptime {
     if (@offsetOf(RopePositionsParams, "o_sh") != 64) @compileError("RopePositionsParams.o_sh offset mismatch");
     if (@offsetOf(RopePositionsParams, "o_ss") != 72) @compileError("RopePositionsParams.o_ss offset mismatch");
     if (@offsetOf(RopePositionsParams, "pos_sb") != 80) @compileError("RopePositionsParams.pos_sb offset mismatch");
+
+    if (@sizeOf(PagedAttnParams) != 48) @compileError("PagedAttnParams ABI size mismatch");
+    if (@offsetOf(PagedAttnParams, "B") != 0) @compileError("PagedAttnParams.B offset mismatch");
+    if (@offsetOf(PagedAttnParams, "SQ") != 4) @compileError("PagedAttnParams.SQ offset mismatch");
+    if (@offsetOf(PagedAttnParams, "HQ") != 8) @compileError("PagedAttnParams.HQ offset mismatch");
+    if (@offsetOf(PagedAttnParams, "HKV") != 12) @compileError("PagedAttnParams.HKV offset mismatch");
+    if (@offsetOf(PagedAttnParams, "D") != 16) @compileError("PagedAttnParams.D offset mismatch");
+    if (@offsetOf(PagedAttnParams, "page_size") != 20) @compileError("PagedAttnParams.page_size offset mismatch");
+    if (@offsetOf(PagedAttnParams, "max_pages") != 24) @compileError("PagedAttnParams.max_pages offset mismatch");
+    if (@offsetOf(PagedAttnParams, "is_causal") != 28) @compileError("PagedAttnParams.is_causal offset mismatch");
+    if (@offsetOf(PagedAttnParams, "window_size") != 32) @compileError("PagedAttnParams.window_size offset mismatch");
+    if (@offsetOf(PagedAttnParams, "scale") != 36) @compileError("PagedAttnParams.scale offset mismatch");
+    if (@offsetOf(PagedAttnParams, "softcap") != 40) @compileError("PagedAttnParams.softcap offset mismatch");
+    if (@offsetOf(PagedAttnParams, "num_pages") != 44) @compileError("PagedAttnParams.num_pages offset mismatch");
+
+    if (@sizeOf(DenseAttnParams) != 96) @compileError("DenseAttnParams ABI size mismatch");
+    if (@offsetOf(DenseAttnParams, "B") != 0) @compileError("DenseAttnParams.B offset mismatch");
+    if (@offsetOf(DenseAttnParams, "HQ") != 4) @compileError("DenseAttnParams.HQ offset mismatch");
+    if (@offsetOf(DenseAttnParams, "HKV") != 8) @compileError("DenseAttnParams.HKV offset mismatch");
+    if (@offsetOf(DenseAttnParams, "SQ") != 12) @compileError("DenseAttnParams.SQ offset mismatch");
+    if (@offsetOf(DenseAttnParams, "SK") != 16) @compileError("DenseAttnParams.SK offset mismatch");
+    if (@offsetOf(DenseAttnParams, "D") != 20) @compileError("DenseAttnParams.D offset mismatch");
+    if (@offsetOf(DenseAttnParams, "causal_offset") != 24) @compileError("DenseAttnParams.causal_offset offset mismatch");
+    if (@offsetOf(DenseAttnParams, "is_causal") != 28) @compileError("DenseAttnParams.is_causal offset mismatch");
+    if (@offsetOf(DenseAttnParams, "window_size") != 32) @compileError("DenseAttnParams.window_size offset mismatch");
+    if (@offsetOf(DenseAttnParams, "scale") != 36) @compileError("DenseAttnParams.scale offset mismatch");
+    if (@offsetOf(DenseAttnParams, "softcap") != 40) @compileError("DenseAttnParams.softcap offset mismatch");
+    if (@offsetOf(DenseAttnParams, "_pad") != 44) @compileError("DenseAttnParams._pad offset mismatch");
+    if (@offsetOf(DenseAttnParams, "k_sb") != 48) @compileError("DenseAttnParams.k_sb offset mismatch");
+    if (@offsetOf(DenseAttnParams, "k_sh") != 56) @compileError("DenseAttnParams.k_sh offset mismatch");
+    if (@offsetOf(DenseAttnParams, "k_ss") != 64) @compileError("DenseAttnParams.k_ss offset mismatch");
+    if (@offsetOf(DenseAttnParams, "v_sb") != 72) @compileError("DenseAttnParams.v_sb offset mismatch");
+    if (@offsetOf(DenseAttnParams, "v_sh") != 80) @compileError("DenseAttnParams.v_sh offset mismatch");
+    if (@offsetOf(DenseAttnParams, "v_ss") != 88) @compileError("DenseAttnParams.v_ss offset mismatch");
 }
