@@ -18,9 +18,7 @@ mkdir tools
 cat > tools/zig <<SH
 #!/bin/sh
 set -eu
-if [ -n "\${QPK_TEST_BUILD_MARKER:-}" ]; then
-  echo built >> "\$QPK_TEST_BUILD_MARKER"
-fi
+echo built >> "$work/zig-ran"
 mkdir -p zig-out/bin zig-out/lib
 cp generation zig-out/bin/qpk
 cp generation zig-out/lib/libquicksilver.fixture
@@ -70,7 +68,6 @@ fault() {
 
 # R26: runtime build approval must be bound to an exact 40-char commit SHA.
 marker="$work/zig-ran"
-export QPK_TEST_BUILD_MARKER="$marker"
 if "$qpk" runtime install latest --repo "$url" >log 2>&1; then exit 1; fi
 test ! -e "$installed"
 test ! -e "$marker"
@@ -96,7 +93,6 @@ git -C upstream reset --hard -q "$prior_sha"
 "$qpk" runtime install latest --repo "$url" --allow-builds
 test -f "$marker"
 check prior
-unset QPK_TEST_BUILD_MARKER
 echo 'PASS R26 commit-bound runtime approval'
 
 # #502: Python binding finds qpk-installed runtime lib/libquicksilver.* with QUICKSILVER_LIB unset.

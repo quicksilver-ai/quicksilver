@@ -7,6 +7,10 @@ const std = @import("std");
 const tools = @import("tools.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
+const runtime_mod = @import("runtime.zig");
+const runner = @import("runner.zig");
+const publish_odb = @import("publish_odb.zig");
+const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -861,4 +865,475 @@ test "tools (B1): failure prints last 8 KiB tail of stderr (20 KiB + FINAL-ERROR
     const captured_out = try tmp.dir.readFileAlloc(io, "captured_stdout.txt", alloc, .limited(64 * 1024));
     defer alloc.free(captured_out);
     try std.testing.expect(std.mem.indexOf(u8, captured_out, "BUILD-STDOUT-VISIBLE") != null);
+}
+
+test "tools (TL-2 T4): runtime install routes git and zig build through tools.zig with scrubbed .build env, ZIG_GLOBAL_CACHE_DIR, and Zig lib copy" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    try tmp.dir.createDirPath(io, "rec");
+    try tmp.dir.createDirPath(io, "user_home");
+    try tmp.dir.createDirPath(io, "qp_home");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    const commit_sha = "2222222222222222222222222222222222222222";
+    const secret_tok = "hf_runtime_secret_must_not_leak";
+
+    const fake_git = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\set -eu
+        \\rec_dir="{s}/rec"
+        \\idx=1
+        \\while [ -e "$rec_dir/git_$idx.argv" ]; do idx=$((idx + 1)); done
+        \\: > "$rec_dir/git_$idx.argv"
+        \\for a in "$@"; do printf '%s\n' "$a" >> "$rec_dir/git_$idx.argv"; done
+        \\env | sort > "$rec_dir/git_$idx.env"
+        \\dest=""
+        \\is_clone=0
+        \\is_revparse=0
+        \\for a in "$@"; do
+        \\  if [ "$a" = "clone" ]; then is_clone=1; fi
+        \\  if [ "$a" = "rev-parse" ]; then is_revparse=1; fi
+        \\  dest="$a"
+        \\done
+        \\if [ "$is_clone" -eq 1 ]; then
+        \\  mkdir -p "$dest"
+        \\  printf 'runtime-src\n' > "$dest/README.md"
+        \\elif [ "$is_revparse" -eq 1 ]; then
+        \\  printf '{s}\n'
+        \\fi
+        \\
+    , .{ abs_root, commit_sha });
+    defer alloc.free(fake_git);
+    try writeExecScript(fakebin_dir, io, "git", fake_git);
+
+    const fake_zig = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\set -eu
+        \\rec_dir="{s}/rec"
+        \\idx=1
+        \\while [ -e "$rec_dir/zig_$idx.argv" ]; do idx=$((idx + 1)); done
+        \\: > "$rec_dir/zig_$idx.argv"
+        \\for a in "$@"; do printf '%s\n' "$a" >> "$rec_dir/zig_$idx.argv"; done
+        \\env | sort > "$rec_dir/zig_$idx.env"
+        \\mkdir -p zig-out/bin zig-out/lib
+        \\printf 'fake-qpk-bin\n' > zig-out/bin/qpk
+        \\printf 'fake-qs-dylib\n' > zig-out/lib/libquicksilver.dylib
+        \\printf 'fake-qs-extra\n' > zig-out/lib/libquicksilver.fixture
+        \\printf 'unrelated-lib\n' > zig-out/lib/libother.dylib
+        \\
+    , .{abs_root});
+    defer alloc.free(fake_zig);
+    try writeExecScript(fakebin_dir, io, "zig", fake_zig);
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    const user_home = try std.fmt.allocPrint(alloc, "{s}/user_home", .{abs_root});
+    defer alloc.free(user_home);
+    const qp_home = try std.fmt.allocPrint(alloc, "{s}/qp_home", .{abs_root});
+    defer alloc.free(qp_home);
+    const expected_zig_cache = try std.fmt.allocPrint(alloc, "ZIG_GLOBAL_CACHE_DIR={s}/zig-cache", .{qp_home});
+    defer alloc.free(expected_zig_cache);
+    const forbidden_home = try std.fmt.allocPrint(alloc, "HOME={s}", .{user_home});
+    defer alloc.free(forbidden_home);
+
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+    try env_map.put(alloc, "HOME", user_home);
+    try env_map.put(alloc, "QUICKPACK_HOME", qp_home);
+    try env_map.put(alloc, "HF_TOKEN", secret_tok);
+    try env_map.put(alloc, "UNRELATED_SECRET", "must_not_leak");
+
+    const installed = try runtime_mod.installVersionWithToolEnv(
+        alloc,
+        io,
+        "v0.9.9",
+        "https://github.com/example/quicksilver.git",
+        commit_sha,
+        tools.EnvLookup.fromMap(&env_map),
+    );
+    defer alloc.free(installed);
+
+    // Every git call (clone, fetch, checkout, rev-parse) must carry full untrusted hardening and zero secrets.
+    for (1..5) |i| {
+        const argv_name = try std.fmt.allocPrint(alloc, "rec/git_{d}.argv", .{i});
+        defer alloc.free(argv_name);
+        const env_name = try std.fmt.allocPrint(alloc, "rec/git_{d}.env", .{i});
+        defer alloc.free(env_name);
+        const argv_txt = try tmp.dir.readFileAlloc(io, argv_name, alloc, .limited(64 * 1024));
+        defer alloc.free(argv_txt);
+        const env_txt = try tmp.dir.readFileAlloc(io, env_name, alloc, .limited(64 * 1024));
+        defer alloc.free(env_txt);
+
+        try std.testing.expect(containsLine(argv_txt, "core.hooksPath=/dev/null"));
+        try std.testing.expect(containsLine(argv_txt, "core.fsmonitor=false"));
+        try std.testing.expect(containsLine(argv_txt, "submodule.recurse=false"));
+        try std.testing.expect(containsLine(argv_txt, "safe.bareRepository=explicit"));
+        try std.testing.expect(containsLine(argv_txt, "filter.lfs.required=false"));
+        try std.testing.expect(containsLine(env_txt, "GIT_TERMINAL_PROMPT=0"));
+        try std.testing.expect(containsKeyPrefix(env_txt, "GIT_CEILING_DIRECTORIES="));
+        try std.testing.expect(std.mem.indexOf(u8, env_txt, secret_tok) == null);
+        try std.testing.expect(!containsKeyPrefix(env_txt, "HF_TOKEN="));
+        try std.testing.expect(!containsKeyPrefix(env_txt, "UNRELATED_SECRET="));
+    }
+
+    // Both zig build calls (`lib` and `qpk`) must run with scrubbed `.build` env.
+    for (1..3) |i| {
+        const env_name = try std.fmt.allocPrint(alloc, "rec/zig_{d}.env", .{i});
+        defer alloc.free(env_name);
+        const env_txt = try tmp.dir.readFileAlloc(io, env_name, alloc, .limited(64 * 1024));
+        defer alloc.free(env_txt);
+
+        try std.testing.expect(std.mem.indexOf(u8, env_txt, secret_tok) == null);
+        try std.testing.expect(!containsKeyPrefix(env_txt, "HF_TOKEN="));
+        try std.testing.expect(!containsKeyPrefix(env_txt, "UNRELATED_SECRET="));
+        try std.testing.expect(containsLine(env_txt, "GIT_TERMINAL_PROMPT=0"));
+        try std.testing.expect(containsLine(env_txt, expected_zig_cache));
+        try std.testing.expect(containsKeyPrefix(env_txt, "HOME="));
+        try std.testing.expect(!containsLine(env_txt, forbidden_home));
+        try std.testing.expect(containsKeyPrefix(env_txt, "TMPDIR="));
+        try std.testing.expect(containsKeyPrefix(env_txt, "GIT_CEILING_DIRECTORIES="));
+        try std.testing.expect(containsKeyPrefix(env_txt, "GIT_CONFIG_COUNT="));
+        try std.testing.expect(std.mem.indexOf(u8, env_txt, "safe.bareRepository") != null);
+        try std.testing.expect(std.mem.indexOf(u8, env_txt, "core.fsmonitor") != null);
+        try std.testing.expect(std.mem.indexOf(u8, env_txt, "core.hooksPath") != null);
+        try std.testing.expect(std.mem.indexOf(u8, env_txt, "submodule.recurse") != null);
+    }
+
+    // Only `libquicksilver.*` libraries (not `libother.dylib`) were copied into `lib/`.
+    const lib1 = try tmp.dir.readFileAlloc(io, "qp_home/toolchains/quicksilver/v0.9.9/lib/libquicksilver.dylib", alloc, .limited(1024));
+    defer alloc.free(lib1);
+    try std.testing.expectEqualStrings("fake-qs-dylib\n", lib1);
+    const lib2 = try tmp.dir.readFileAlloc(io, "qp_home/toolchains/quicksilver/v0.9.9/lib/libquicksilver.fixture", alloc, .limited(1024));
+    defer alloc.free(lib2);
+    try std.testing.expectEqualStrings("fake-qs-extra\n", lib2);
+    try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "qp_home/toolchains/quicksilver/v0.9.9/lib/libother.dylib", .{}),
+    );
+}
+
+test "tools (TL-2 T8): runner maps signals to 128+sig and script_env is refused on non-script rows" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Unit checks on POSIX signal-to-exit mapping.
+    try std.testing.expectEqual(@as(u8, 0), tools.statusToExitCode(.{ .exited = 0 }));
+    try std.testing.expectEqual(@as(u8, 7), tools.statusToExitCode(.{ .exited = 7 }));
+    try std.testing.expectEqual(@as(u8, 143), tools.statusToExitCode(.{ .signaled = 15 }));
+    try std.testing.expectEqual(@as(u8, 137), tools.statusToExitCode(.{ .signaled = 9 }));
+    try std.testing.expectEqual(@as(u8, 124), tools.statusToExitCode(.timed_out));
+    try std.testing.expectEqual(@as(u8, 1), tools.statusToExitCode(.{ .unknown = 42 }));
+
+    var base_env = std.process.Environ.Map.init(alloc);
+    defer base_env.deinit();
+    try base_env.put("PATH", "/usr/bin:/bin");
+    try base_env.put("USER_SCRIPT_MARKER", "present");
+
+    // Non-script rows must refuse `script_env` with `ReservedEnvKey`.
+    try std.testing.expectError(
+        tools.Error.ReservedEnvKey,
+        tools.run(alloc, io, .build_dep, .{
+            .build_cmd = "true",
+            .script_env = &base_env,
+        }),
+    );
+
+    // End-to-end through `runner.runScript`: signal -> 128+15 (143), exit 7 -> 7, ok -> 0.
+    var m = try manifest.Manifest.parseFromYaml(
+        alloc,
+        \\package:
+        \\  name: sig-test
+        \\  version: 0.1.0
+        \\scripts:
+        \\  kill-term: "exec /bin/sh -c 'kill -TERM $$'"
+        \\  exit-seven: "exit 7"
+        \\  ok-env: "test \"$USER_SCRIPT_MARKER\" = present && test -n \"$QUICKPACK_ROOT\""
+        \\
+    );
+    defer m.deinit();
+
+    const sig_rc = try runner.runScript(alloc, io, &base_env, &m, "kill-term", &.{});
+    try std.testing.expectEqual(@as(u8, 143), sig_rc);
+
+    const exit_rc = try runner.runScript(alloc, io, &base_env, &m, "exit-seven", &.{});
+    try std.testing.expectEqual(@as(u8, 7), exit_rc);
+
+    const ok_rc = try runner.runScript(alloc, io, &base_env, &m, "ok-env", &.{});
+    try std.testing.expectEqual(@as(u8, 0), ok_rc);
+}
+
+test "tools (TL-2): deadline timeout kills child process group including background grandchildren" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    // Fake git spawns a background grandchild `sleep 30`, records its PID, then sleeps past deadline.
+    const pg_script = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\sleep 30 </dev/null >/dev/null 2>&1 &
+        \\gc=$!
+        \\printf '%d\n' "$gc" > "{s}/gc.pid"
+        \\sleep 30
+        \\
+    , .{abs_root});
+    defer alloc.free(pg_script);
+    try writeExecScript(fakebin_dir, io, "git", pg_script);
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+
+    var st: tools.Status = .{ .exited = 0 };
+    try std.testing.expectError(
+        tools.Error.TimedOut,
+        tools.run(alloc, io, .git_publish, .{
+            .git_args = &.{"status"},
+            .env_lookup = tools.EnvLookup.fromMap(&env_map),
+            .test_deadline_ms = 300,
+            .out_status = &st,
+        }),
+    );
+    try std.testing.expectEqual(tools.Status.timed_out, st);
+
+    const pid_txt = try tmp.dir.readFileAlloc(io, "gc.pid", alloc, .limited(64));
+    defer alloc.free(pid_txt);
+    const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_txt, " \t\r\n"), 10);
+    // Give the kernel a brief slice to finalize SIGKILL delivery to the grandchild.
+    var alive = true;
+    var tries: usize = 0;
+    while (tries < 20) : (tries += 1) {
+        const rc = std.posix.system.kill(gc_pid, @enumFromInt(0));
+        if (rc != 0 and std.posix.errno(rc) == .SRCH) {
+            alive = false;
+            break;
+        }
+        const req: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = std.c.nanosleep(&req, null);
+    }
+    if (alive) {
+        _ = std.posix.system.kill(gc_pid, .KILL);
+    }
+    try std.testing.expect(!alive);
+}
+
+test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusal plus large-blob streaming" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    try tmp.dir.createDirPath(io, "rec");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    const commit_sha = "3333333333333333333333333333333333333333";
+    const blob1_oid = "4444444444444444444444444444444444444444";
+    const blob2_oid = "5555555555555555555555555555555555555555";
+
+    // Fake git implements `mktag`, `ls-tree`, and `cat-file --batch` with a mode file controlling
+    // valid large-blob streaming vs truncated reply vs garbled header.
+    const fake_git = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\set -eu
+        \\rec_dir="{s}/rec"
+        \\mode=$(cat "{s}/mode.txt" 2>/dev/null || echo "ok")
+        \\cmd=""
+        \\for a in "$@"; do
+        \\  case "$a" in
+        \\    mktag|ls-tree|cat-file) cmd="$a" ;;
+        \\  esac
+        \\done
+        \\: > "$rec_dir/${{cmd:-other}}.argv"
+        \\for a in "$@"; do printf '%s\n' "$a" >> "$rec_dir/${{cmd:-other}}.argv"; done
+        \\env | sort > "$rec_dir/${{cmd:-other}}.env"
+        \\case "$cmd" in
+        \\  mktag)
+        \\    cat > "$rec_dir/mktag.stdin"
+        \\    printf '{s}\n'
+        \\    ;;
+        \\  ls-tree)
+        \\    printf '100644 blob {s}\tquickpack.yaml\000100644 blob {s}\tbig.bin\000'
+        \\    ;;
+        \\  cat-file)
+        \\    while IFS= read -r oid; do
+        \\      if [ "$oid" = "{s}" ]; then
+        \\        body="package:\n  name: demo\n  version: 0.1.0\n"
+        \\        printf '%s blob %d\n' "$oid" "$(printf '%b' "$body" | wc -c | tr -d ' ')"
+        \\        printf '%b\n' "$body"
+        \\      elif [ "$oid" = "{s}" ]; then
+        \\        if [ "$mode" = "truncated" ]; then
+        \\          printf '%s blob 1000\n' "$oid"
+        \\          printf 'short'
+        \\          exit 0
+        \\        elif [ "$mode" = "garbled" ]; then
+        \\          printf 'not-an-oid garbage header\n'
+        \\          exit 0
+        \\        else
+        \\          # 4 MiB blob streamed cleanly without holding the whole commit in RAM.
+        \\          printf '%s blob 4194304\n' "$oid"
+        \\          dd if=/dev/zero bs=65536 count=64 2>/dev/null | tr '\000' 'A'
+        \\          printf '\n'
+        \\        fi
+        \\      fi
+        \\    done
+        \\    ;;
+        \\esac
+        \\
+    , .{ abs_root, abs_root, commit_sha, blob1_oid, blob2_oid, blob1_oid, blob2_oid });
+    defer alloc.free(fake_git);
+    try writeExecScript(fakebin_dir, io, "git", fake_git);
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+    try env_map.put(alloc, "HF_TOKEN", "must_not_reach_publish_git");
+
+    // 1. `.git_publish` stdin + hardened env/argv check (`mktag`).
+    var mk_res = try tools.run(alloc, io, .git_publish, .{
+        .git_dir = abs_root,
+        .git_args = &.{"mktag"},
+        .stdin_data = "object 3333\n",
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+    defer mk_res.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 0), mk_res.status.exited);
+    const mk_argv = try tmp.dir.readFileAlloc(io, "rec/mktag.argv", alloc, .limited(64 * 1024));
+    defer alloc.free(mk_argv);
+    const mk_env = try tmp.dir.readFileAlloc(io, "rec/mktag.env", alloc, .limited(64 * 1024));
+    defer alloc.free(mk_env);
+    const mk_stdin = try tmp.dir.readFileAlloc(io, "rec/mktag.stdin", alloc, .limited(64 * 1024));
+    defer alloc.free(mk_stdin);
+    try std.testing.expectEqualStrings("object 3333\n", mk_stdin);
+    try std.testing.expect(containsLine(mk_argv, "--no-replace-objects"));
+    try std.testing.expect(containsLine(mk_argv, "safe.bareRepository=explicit"));
+    try std.testing.expect(containsLine(mk_argv, "tag.gpgSign=false"));
+    try std.testing.expect(containsLine(mk_env, "GIT_TERMINAL_PROMPT=0"));
+    try std.testing.expect(containsLine(mk_env, "GIT_NO_REPLACE_OBJECTS=1"));
+    try std.testing.expect(containsLine(mk_env, "GIT_CONFIG_GLOBAL=/dev/null"));
+    try std.testing.expect(!containsKeyPrefix(mk_env, "HF_TOKEN="));
+
+    // 2. Truncated batch reply -> returns error AND leaves no partial extracted tree.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "truncated" });
+    const trunc_dest = try std.fmt.allocPrint(alloc, "{s}/out_trunc", .{abs_root});
+    defer alloc.free(trunc_dest);
+    var trunc_manifests: std.ArrayList([]u8) = .empty;
+    defer {
+        for (trunc_manifests.items) |p| alloc.free(p);
+        trunc_manifests.deinit(alloc);
+    }
+    try std.testing.expectError(
+        error.EndOfStream,
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, trunc_dest, &trunc_manifests),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_trunc", .{}));
+
+    // 3. Garbled batch header -> returns error AND leaves no partial extracted tree.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "garbled" });
+    const garb_dest = try std.fmt.allocPrint(alloc, "{s}/out_garb", .{abs_root});
+    defer alloc.free(garb_dest);
+    var garb_manifests: std.ArrayList([]u8) = .empty;
+    defer {
+        for (garb_manifests.items) |p| alloc.free(p);
+        garb_manifests.deinit(alloc);
+    }
+    try std.testing.expectError(
+        error.CommandFailed,
+        publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, garb_dest, &garb_manifests),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out_garb", .{}));
+
+    // 4. Large 4 MiB blob streams cleanly to disk with exact size and hardened batch env.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "ok" });
+    const ok_dest = try std.fmt.allocPrint(alloc, "{s}/out_ok", .{abs_root});
+    defer alloc.free(ok_dest);
+    var ok_manifests: std.ArrayList([]u8) = .empty;
+    defer {
+        for (ok_manifests.items) |p| alloc.free(p);
+        ok_manifests.deinit(alloc);
+    }
+    try publish_odb.extractCommitTreeFromOdb(alloc, io, tools.EnvLookup.fromMap(&env_map), abs_root, commit_sha, ok_dest, &ok_manifests);
+    try std.testing.expectEqual(@as(usize, 1), ok_manifests.items.len);
+    const st_big = try tmp.dir.statFile(io, "out_ok/big.bin", .{});
+    try std.testing.expectEqual(@as(u64, 4 * 1024 * 1024), st_big.size);
+    const batch_env = try tmp.dir.readFileAlloc(io, "rec/cat-file.env", alloc, .limited(64 * 1024));
+    defer alloc.free(batch_env);
+    try std.testing.expect(containsLine(batch_env, "GIT_CONFIG_GLOBAL=/dev/null"));
+    try std.testing.expect(!containsKeyPrefix(batch_env, "HF_TOKEN="));
+}
+
+test "tools (TL-2): build_dep sets GIT_TERMINAL_PROMPT=0 and no non-test file outside tools.zig calls std.process.spawn or std.process.run" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "scratch");
+    const scratch = try std.fmt.allocPrint(alloc, "{s}/scratch", .{abs_root});
+    defer alloc.free(scratch);
+
+    try tools.runVoid(alloc, io, .build_dep, .{
+        .cwd = .{ .path = abs_root },
+        .build_cmd = "test \"$GIT_TERMINAL_PROMPT\" = 0",
+        .build_home = scratch,
+        .ceiling_dir = abs_root,
+    });
+
+    // Source audit: no non-test `.zig` file under `packages/quickpack/src/` outside `tools.zig`
+    // may call `std.process.spawn` or `std.process.run`.
+    const src_dir_path: []const u8 = if (std.Io.Dir.cwd().statFile(io, "packages/quickpack/src/tools.zig", .{})) |_|
+        "packages/quickpack/src"
+    else |_|
+        "src";
+    var src_dir = try store.Dir.openPath(alloc, src_dir_path);
+    defer src_dir.close();
+    var it = try src_dir.iterate();
+    defer it.deinit();
+    var audited: usize = 0;
+    while (try it.next()) |ent| {
+        if (ent.kind != .file) continue;
+        if (!std.mem.endsWith(u8, ent.name, ".zig")) continue;
+        if (std.mem.eql(u8, ent.name, "tools.zig")) continue;
+        if (std.mem.eql(u8, ent.name, "tests.zig") or
+            std.mem.endsWith(u8, ent.name, "_tests.zig") or
+            std.mem.endsWith(u8, ent.name, "_test.zig"))
+        {
+            continue;
+        }
+        const fpath = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ src_dir_path, ent.name });
+        defer alloc.free(fpath);
+        const body = try std.Io.Dir.cwd().readFileAlloc(io, fpath, alloc, .limited(2 * 1024 * 1024));
+        defer alloc.free(body);
+        if (std.mem.indexOf(u8, body, "std.process.spawn(") != null or
+            std.mem.indexOf(u8, body, "std.process.run(") != null)
+        {
+            std.debug.print("TL-2 audit FAIL: {s} calls std.process.spawn/run outside tools.zig\n", .{fpath});
+            return error.DirectProcessSpawnOutsideTools;
+        }
+        audited += 1;
+    }
+    try std.testing.expect(audited >= 10);
 }
