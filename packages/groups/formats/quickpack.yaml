@@ -1,0 +1,20 @@
+package:
+  name: quickgroup-formats
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Portable C++14 quickformats BF16 decode kernels (OCP FP8 E5M2, GGUF Q4_0, GGUF Q8_0, GGUF Q4_K)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+  - cuda
+  - rdna4
+  - hip
+
+scripts:
+  test: zig build quickgroup-formats-test

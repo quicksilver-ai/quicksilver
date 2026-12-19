@@ -8420,3 +8420,191 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
     }
     try std.testing.expectEqual(@as(usize, 0), total_disc_diff);
 }
+
+test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against quickformats CPU reference" {
+    const kg_fmt = @import("quickgroup_formats");
+    const qf = @import("quickformats");
+    const allocator = std.testing.allocator;
+    const msl = try kg_fmt.assembleFormatsMsl(allocator);
+    defer allocator.free(msl);
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    // Served LLM weight matrix shape: 4 rows x 2048 cols = 8192 elements (64 FP8-128 blocks,
+    // 256 GGUF Q4_0/Q8_0 blocks, 32 GGUF Q4_K super-blocks).
+    const rows: usize = 4;
+    const cols: usize = 2048;
+    const n_served: usize = rows * cols;
+    const src_f32 = try allocator.alloc(f32, n_served);
+    defer allocator.free(src_f32);
+    for (0..n_served) |i| {
+        const centered: i32 = @as(i32, @intCast((i * 37 + 11) % 257)) - 128;
+        src_f32[i] = @as(f32, @floatFromInt(centered)) * 0.03125;
+    }
+
+    // 1. OCP FP8 E5M2 -> BF16 (served 4x2048, non-multiple-of-4 tail 515, and gs not multiple of 4)
+    {
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_fmt_decode_fp8_e5m2_bf16",
+            .msl_source = msl,
+            .math_mode = .precise,
+        });
+        const cases = [_]struct { n: usize, gs: usize }{
+            .{ .n = n_served, .gs = 128 },
+            .{ .n = 515, .gs = 128 },
+            .{ .n = 135, .gs = 6 },
+        };
+        for (cases) |tc| {
+            const n_groups = (tc.n + tc.gs - 1) / tc.gs;
+            var b_raw = try qs.Buffer.alloc(ctx.dev, tc.n);
+            defer b_raw.deinit();
+            var b_sc = try qs.Buffer.alloc(ctx.dev, n_groups * 4);
+            defer b_sc.deinit();
+            var b_out = try qs.Buffer.alloc(ctx.dev, tc.n * 2);
+            defer b_out.deinit();
+
+            const raw_h = b_raw.sliceAs(u8, tc.n).?;
+            for (0..tc.n) |i| {
+                const v: u8 = @intCast((i * 5 + 3) & 0xFF);
+                // Keep all finite normals, subnormals, signed zeros; avoid Inf/NaN * scale ambiguity.
+                raw_h[i] = if (((v >> 2) & 0x1F) == 0x1F) (v & 0x80) | 0x7B else v;
+            }
+            const sc_h = b_sc.sliceAs(f32, n_groups).?;
+            for (0..n_groups) |g| sc_h[g] = 0.125 * @as(f32, @floatFromInt((g % 7) + 1));
+
+            const p: kg_fmt.Fp8E5M2DecodeParams = .{
+                .num_elems = @intCast(tc.n),
+                .group_size = @intCast(tc.gs),
+            };
+            const geo = kg_fmt.launchGeometryFp8E5M2(@intCast(tc.n));
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso);
+            try enc.setBuffer(b_raw.raw, 0, 0);
+            try enc.setBuffer(b_sc.raw, 0, 1);
+            try enc.setBuffer(b_out.raw, 0, 2);
+            try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
+            try enc.dispatchThreads(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const out_h = b_out.sliceAs(u16, tc.n).?;
+            for (0..tc.n) |i| {
+                const fv = qf.codecs.float_fp8.decodeFp8E5M2(raw_h[i]) * sc_h[i / tc.gs];
+                try std.testing.expectEqual(qs.f32ToBf16(fv), out_h[i]);
+            }
+        }
+    }
+
+    // 2-4. GGUF Q4_0, Q8_0, Q4_K -> BF16 (bit-exact against quickformats.decode_cpu.WeightPlan.bf16 on 4x2048)
+    const gguf_cases = [_]struct {
+        fmt: qf.QuantFormat,
+        entry: [:0]const u8,
+        geo: kg_fmt.LaunchGeometry,
+    }{
+        .{ .fmt = .gguf_q4_0, .entry = "qs_fmt_decode_gguf_q4_0_bf16", .geo = kg_fmt.launchGeometryGgufQ4_0(n_served) },
+        .{ .fmt = .gguf_q8_0, .entry = "qs_fmt_decode_gguf_q8_0_bf16", .geo = kg_fmt.launchGeometryGgufQ8_0(n_served) },
+        .{ .fmt = .gguf_q4_k, .entry = "qs_fmt_decode_gguf_q4_k_bf16", .geo = kg_fmt.launchGeometryGgufQ4K(n_served) },
+    };
+    const scratch = try allocator.alloc(f32, cols);
+    defer allocator.free(scratch);
+    const ref_row_bf16 = try allocator.alloc(u16, cols);
+    defer allocator.free(ref_row_bf16);
+
+    for (gguf_cases) |gc| {
+        const total_bytes = try qf.codecs.row_codec.serializedBytes(gc.fmt, n_served);
+        const packed_bytes = try allocator.alloc(u8, total_bytes);
+        defer allocator.free(packed_bytes);
+        _ = try qf.codecs.row_codec.quantizeRow(gc.fmt, src_f32, packed_bytes);
+
+        const plan = try qf.decode_cpu.WeightPlan.init(.{ .blocks = gc.fmt }, cols, packed_bytes);
+        try std.testing.expectEqual(rows, plan.rows);
+
+        var b_in = try qs.Buffer.alloc(ctx.dev, total_bytes);
+        defer b_in.deinit();
+        var b_out = try qs.Buffer.alloc(ctx.dev, n_served * 2);
+        defer b_out.deinit();
+        @memcpy(b_in.sliceAs(u8, total_bytes).?, packed_bytes);
+
+        const p: kg_fmt.GgufDecodeParams = .{
+            .num_elems = n_served,
+        };
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = gc.entry,
+            .msl_source = msl,
+            .math_mode = .precise,
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBuffer(b_in.raw, 0, 0);
+        try enc.setBuffer(b_out.raw, 0, 1);
+        try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
+        switch (gc.geo.kind) {
+            .threads => try enc.dispatchThreads(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
+            .threadgroups => try enc.dispatchThreadgroups(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const out_h = b_out.sliceAs(u16, n_served).?;
+        for (0..rows) |r| {
+            try plan.bf16(r, ref_row_bf16, scratch);
+            for (0..cols) |c| {
+                try std.testing.expectEqual(ref_row_bf16[c], out_h[r * cols + c]);
+            }
+        }
+    }
+
+    // 5. GGUF Q4_K discriminating fixture: raw-packed super-block with distinct high bits
+    //    (sc[j] >> 4 != mn[j] >> 4 for all sub-blocks j = 4..7) so swapping scale/min high bits fails.
+    {
+        var sb: [144]u8 = @splat(0);
+        // d = 0.5 (f16 0x3800), dmin = 0.25 (f16 0x3400)
+        std.mem.writeInt(u16, sb[0..2], 0x3800, .little);
+        std.mem.writeInt(u16, sb[2..4], 0x3400, .little);
+        const sc = [8]u8{ 11, 22, 33, 44, 0b110101, 0b101011, 0b010110, 0b001101 };
+        const mn = [8]u8{ 5, 19, 27, 41, 0b011010, 0b000101, 0b111001, 0b100010 };
+        for (0..4) |j| {
+            sb[4 + j] = (sc[j] & 63) | (((sc[j + 4] >> 4) & 3) << 6);
+            sb[4 + j + 4] = (mn[j] & 63) | (((mn[j + 4] >> 4) & 3) << 6);
+            sb[4 + j + 8] = (sc[j + 4] & 0x0F) | ((mn[j + 4] & 0x0F) << 4);
+        }
+        for (0..128) |i| {
+            sb[16 + i] = @intCast(((i * 7 + 3) & 0x0F) | (((i * 11 + 5) & 0x0F) << 4));
+        }
+
+        const plan = try qf.decode_cpu.WeightPlan.init(.{ .blocks = .gguf_q4_k }, 256, &sb);
+        var ref_sb: [256]u16 = undefined;
+        try plan.bf16(0, &ref_sb, scratch[0..256]);
+
+        var b_in = try qs.Buffer.alloc(ctx.dev, sb.len);
+        defer b_in.deinit();
+        var b_out = try qs.Buffer.alloc(ctx.dev, 256 * 2);
+        defer b_out.deinit();
+        @memcpy(b_in.sliceAs(u8, sb.len).?, &sb);
+
+        const p: kg_fmt.GgufDecodeParams = .{ .num_elems = 256 };
+        const geo = kg_fmt.launchGeometryGgufQ4K(256);
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_fmt_decode_gguf_q4_k_bf16",
+            .msl_source = msl,
+            .math_mode = .precise,
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBuffer(b_in.raw, 0, 0);
+        try enc.setBuffer(b_out.raw, 0, 1);
+        try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
+        try enc.dispatchThreadgroups(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const out_h = b_out.sliceAs(u16, 256).?;
+        for (0..256) |i| {
+            try std.testing.expectEqual(ref_sb[i], out_h[i]);
+        }
+    }
+}
