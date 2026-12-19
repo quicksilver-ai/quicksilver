@@ -371,6 +371,13 @@ pub const full_sdpa_nax_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .kernels = .init(.{
+        .metal_nax = &.{
+            "qs_mlx_attn_nax_dsplit_bf16_d256",
+            "qs_mlx_attn_nax_bf16_d128",
+            "qs_mlx_attn_nax_bf16_d64",
+        },
+    }),
     .dims = fullSdpaNaxDims,
 };
 
