@@ -6280,22 +6280,22 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
 
     // Concurrent make/evict/commit on one queue's QsResidencyState.
     const WorkerCtx = struct {
-        q: *anyopaque,
+        q: qs.Stream,
         buf: *anyopaque,
     };
     const worker_fn = struct {
         fn run(wctx: WorkerCtx) void {
             for (0..64) |_| {
-                qs.backend.metal.makeBufferResident(wctx.q, wctx.buf);
-                qs.backend.metal.commitResidency(wctx.q);
-                qs.backend.metal.evictBufferResident(wctx.q, wctx.buf);
-                qs.backend.metal.commitResidency(wctx.q);
+                wctx.q.makeBufferResident(wctx.buf);
+                wctx.q.commitResidency();
+                wctx.q.evictBufferResident(wctx.buf);
+                wctx.q.commitResidency();
             }
         }
     }.run;
 
-    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary.raw, .buf = b1.raw }});
-    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary.raw, .buf = b2.raw }});
+    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b1.raw }});
+    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b2.raw }});
     t1.join();
     t2.join();
 
@@ -6321,7 +6321,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const out_u32 = b2.sliceAs(u32, 4).?;
     out_u32[0] = 0;
 
-    qs.backend.metal.makeBufferResident(q_primary.raw, b2.raw);
+    q_primary.makeBufferResident(b2.raw);
     const st_dirty = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     try std.testing.expect(st_dirty.dirty);
     const commits_before = st_dirty.commits;
@@ -6369,7 +6369,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         };
 
         var q_two = try dev.createStream();
-        qs.backend.metal.makeBufferResident(q_two.raw, b2.raw);
+        q_two.makeBufferResident(b2.raw);
         var gate_ev = try dev.createSharedEvent();
         defer gate_ev.deinit();
         out_u32[0] = 0;

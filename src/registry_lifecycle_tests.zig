@@ -1829,7 +1829,7 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips with
 
     // Mark `buf` resident WITHOUT committing, then wait until the 1 ms refresh timer fires
     // at least 3 times. Timer MUST NOT commit and MUST NOT clear `dirty`!
-    qs.backend.metal.makeBufferResident(real_stream.raw, buf.raw);
+    real_stream.makeBufferResident(buf.raw);
     var wait_iters: usize = 0;
     while (wait_iters < 500) : (wait_iters += 1) {
         const st = qs.backend.metal.residencyStatsForTest(real_stream.raw).?;
@@ -1861,7 +1861,7 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips with
         }
     }.run, .{ev});
     for (0..8) |_| {
-        qs.backend.metal.makeBufferResident(real_stream.raw, buf.raw);
+        real_stream.makeBufferResident(buf.raw);
         var rcb = try qs.CommandBuffer.begin(real_stream, false);
         var renc = try rcb.beginCompute();
         renc.end();
