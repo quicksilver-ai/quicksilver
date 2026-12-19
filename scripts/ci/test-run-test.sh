@@ -866,20 +866,120 @@ expect_fail "T6c package-qpk.sh fails closed on invalid SemVer version under /bi
   /bin/bash "$TMP/pkg-repo/scripts/package-qpk.sh" "$target_arg"
 
 # T7: static check — no workflow or script starts a shell test script with plain bash or sh.
-t7_re='(^|[[:space:];|&(])((/bin/|/usr/bin/env[[:space:]]+)?(ba)?sh)[[:space:]]+["'\'']?([^[:space:]"'\'']*/)?(test-[^[:space:]"'\'']*\.sh|[^[:space:]"'\'']*_test\.sh|check-qpk-recovery\.sh|check-math-order\.sh)([[:space:]"'\'';|&]|$)'
+# Single-owner scanner used by both T7 (real repo) and T7a (fixture self-test).
+# Joins POSIX backslash-newline continuations and accepts shell flags between the shell and path.
+t7_scan_repo() {
+  local repo_dir="$1"
+  python3 - "$repo_dir" <<'PY'
+import os, re, subprocess, sys
+
+root = sys.argv[1]
+t7_re = re.compile(
+    r"""(?:^|[\s;|&('"`])"""
+    r"""(?:(?:(?:/usr/bin/)?env\s+(?:(?:-S|-i|-u\s+\S+|--[^\s=]+(?:=\S+)?|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*)?)"""
+    r"""(?:(?:/bin/|/usr/bin/)?(?:ba)?sh)\s+"""
+    r"""(?:(?:-[a-zA-Z]*[oO]|\+[a-zA-Z]*[oO])\s+\S+\s+|(?:--[^\s;|&]*|-(?![a-zA-Z]*c(?:\s|$))[^\s;|&]+|\+[^\s;|&]+)\s+)*"""
+    r"""["']?(?:[^\s"'`;|&]*/)?(?:test-[^\s"'`;|&]*\.sh|[^\s"'`;|&]*_test\.sh|check-qpk-recovery\.sh|check-math-order\.sh)(?:[\s"'`;|&]|$)"""
+)
+
+def has_continuation(s: str) -> bool:
+    return (len(s) - len(s.rstrip("\\"))) % 2 == 1
+
+out = subprocess.check_output(
+    ["git", "-C", root, "ls-files", "-z", "--", ".github/workflows", "scripts"]
+)
+for raw_path in out.split(b"\0"):
+    if not raw_path:
+        continue
+    rel = raw_path.decode("utf-8", errors="surrogateescape")
+    full = os.path.join(root, rel)
+    with open(full, "r", encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
+    i = 0
+    while i < len(lines):
+        start = i + 1
+        line = lines[i]
+        i += 1
+        if line.lstrip().startswith("#"):
+            continue
+        logical = line
+        while has_continuation(logical) and i < len(lines):
+            logical = logical[:-1] + lines[i]
+            i += 1
+        if t7_re.search(logical):
+            print(f"{rel}:{start}:{logical.strip()}")
+PY
+}
+
 t7_rc=0
-t7_raw="$(git -C "$ROOT" grep -n -E "$t7_re" -- .github/workflows scripts 2>&1)" || t7_rc=$?
-if [ "$t7_rc" -eq 1 ]; then
-  t7_hits=""
-elif [ "$t7_rc" -eq 0 ]; then
-  t7_hits="$(grep -Ev '^[^:]+:[0-9]+:[[:space:]]*#' <<< "$t7_raw" || true)"
-else
-  t7_hits="git grep error (rc=$t7_rc): $t7_raw"
-fi
-if [ -z "$t7_hits" ]; then
+t7_hits="$(t7_scan_repo "$ROOT" 2>&1)" || t7_rc=$?
+if [ "$t7_rc" -eq 0 ] && [ -z "$t7_hits" ]; then
   pass "T7 static check: zero plain bash/sh invocations of shell test scripts in .github/workflows and scripts"
 else
-  fail "T7 direct test invocation static check" "$t7_hits"
+  fail "T7 direct test invocation static check" "rc=$t7_rc hits=$t7_hits"
+fi
+
+# T7a: self-test the T7 matcher on a synthetic repo covering plain, env, quoted, flags,
+# backslash-newline continuations, and allowed (non-matching) lines.
+T7_FX="$TMP/t7-fixture"
+mkdir -p "$T7_FX/scripts" "$T7_FX/.github/workflows"
+git -C "$T7_FX" init -q -b main
+python3 - "$T7_FX" <<'PY'
+import os, sys
+
+fx = sys.argv[1]
+sh_b = "ba" + "sh"
+sh_s = "s" + "h"
+bad_cases = [
+    f"{sh_b} scripts/test-plain.sh",
+    f"/usr/bin/env {sh_b} scripts/x_test.sh",
+    f'{sh_b} "$ROOT/scripts/test-quoted.sh"',
+    f"{sh_b} -x scripts/test-flag-x.sh",
+    f"{sh_b} -euo pipefail scripts/test-flag-euo.sh",
+    f"{sh_b} --norc -- scripts/check-math-order.sh",
+    f"{sh_b} \\\n  scripts/test-cont.sh",
+    f"{sh_b} -x \\\n  scripts/test-cont-flag.sh",
+    f"{sh_s} -e \\\n  scripts/check-qpk-recovery.sh",
+]
+with open(os.path.join(fx, "scripts", "bad.sh"), "w") as f:
+    f.write("#!/usr/bin/env bash\n" + "\n".join(bad_cases) + "\n")
+
+with open(os.path.join(fx, ".github", "workflows", "good.yml"), "w") as f:
+    f.write(
+        "jobs:\n  t:\n    steps:\n      - run: |\n"
+        "          scripts/ci/run-test scripts/test-ok.sh\n"
+        f"          # {sh_b} -x scripts/test-comment.sh\n"
+        f"          {sh_b} scripts/ci/fetch-pinned.sh zig zig.tar.xz\n"
+        f"          {sh_b} -ec 'scripts/ci/run-test scripts/test-ok.sh'\n"
+    )
+PY
+git -C "$T7_FX" add -A
+git -C "$T7_FX" -c commit.gpgsign=false -c user.name=fx -c user.email=fx commit -qm init
+t7a_rc=0
+t7a_hits="$(t7_scan_repo "$T7_FX" 2>&1)" || t7a_rc=$?
+t7a_expected=(
+  "scripts/bad.sh:2:"
+  "scripts/bad.sh:3:"
+  "scripts/bad.sh:4:"
+  "scripts/bad.sh:5:"
+  "scripts/bad.sh:6:"
+  "scripts/bad.sh:7:"
+  "scripts/bad.sh:8:"
+  "scripts/bad.sh:10:"
+  "scripts/bad.sh:12:"
+)
+t7a_missing=""
+for prefix in "${t7a_expected[@]}"; do
+  if ! grep -Fq "$prefix" <<< "$t7a_hits"; then
+    t7a_missing="${t7a_missing} ${prefix}"
+  fi
+done
+t7a_count="$(grep -c . <<< "$t7a_hits" || true)"
+if [ "$t7a_rc" -eq 0 ] && [ -z "$t7a_missing" ] && [ "$t7a_count" -eq "${#t7a_expected[@]}" ] \
+   && ! grep -Fq "good.yml" <<< "$t7a_hits"; then
+  pass "T7a static check self-test catches plain, env, quoted, flag, and line-continued forms without false positives"
+else
+  fail "T7a static check self-test" "rc=$t7a_rc count=$t7a_count missing=[$t7a_missing] hits=$t7a_hits"
 fi
 
 echo "run-test suite: ${PASS} passed, ${FAIL} failed"
