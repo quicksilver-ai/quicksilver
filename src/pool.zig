@@ -10,9 +10,13 @@
 //!     open CB in the same call, allowed iff `foreign_holds == 0` and context is not faulted.
 //!   - `.idle`: every other acquirer (CPU host writes, `mlx_empty`, sessions, `NativeGraph.replay`,
 //!     `llm.Step`, scheduler, or faulted context), requiring `open_holds == 0 and gpu_holds == 0`.
-//! - Every eviction, trim, `clearCache`, `deinit`, OOM, and `> 1 GiB` unpooled release drops
-//!   MemPool's reference without purging busy slabs; `BufferHold.drop` frees the backend buffer
-//!   and evicts residency under `HoldContext.residency_mu` on the final hold drop.
+//! - Every eviction, trim, `clearCache`, `closeAndRelease`, OOM, and `> 1 GiB` unpooled release
+//!   drops MemPool's reference without purging busy slabs; `BufferHold.drop` frees the backend
+//!   buffer and evicts residency through `HoldContext.evictResident` (owner-gated via `withOwner`)
+//!   on the final hold drop.
+//! - The heap MemPool core (`createForContext`) is reference-counted by `checked_out` under
+//!   `pool.mu` (zero new atomics): after `closeAndRelease()`, late `release()` calls free their
+//!   slabs immediately without re-pooling, and the last release destroys the core (Teardown Clause 2).
 //! - Newly allocated Metal buffers `<= 768 MiB` are registered with the queue's `MTLResidencySet`
 //!   and evicted prior to release so zero-overhead residency tracking never leaks allocations.
 //! - Timeline GPU acquires use barrier-aware FIFO selection (`acquireForGpuAvoidingTimeline`) to
@@ -20,10 +24,12 @@
 //!   `dirty_writes` or `recent_reads` sets.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
 const hold = @import("lifecycle/hold.zig");
+const root = @import("root.zig");
 
 pub const MIN_CLASS_SHIFT: u6 = 12; // 4 KiB
 pub const MAX_CLASS_SHIFT: u6 = 30; // 1 GiB (covers S=18K..1M QSA/prefill slabs; >1 GiB exact unpooled)
@@ -198,27 +204,72 @@ pub const SlabPool = struct {
     dev: device.Device,
     queue: device.Stream,
     event: device.Event,
-    /// Owning `HoldContext` for all slabs allocated by this MemPool (Rule 6 / V3: mandatory
-    /// per-Context `HoldContext`, never defaulted to the process-wide static fallback).
+    /// Owning `HoldContext` for all slabs allocated by this MemPool (Rule 6 / Clause 1a: bound
+    /// at init to the same `Context` as `dev` and `queue`, never defaulted to the static fallback).
     alloc_hold_ctx: *hold.HoldContext,
-    hold_ctx: ?*hold.HoldContext = null,
+    backpressure_enabled: bool = false,
     active_bytes_ptr: ?*const std.atomic.Value(usize) = null,
     memory_limit_ptr: ?*const std.atomic.Value(usize) = null,
     flush_ctx: ?*anyopaque = null,
     flush_fn: ?BackpressureFlushFn = null,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    /// Number of checked-out `PooledBuf`s currently outstanding (guarded by `mu`; zero atomics).
+    /// Keeps a heap core (`is_heap_core == true`) alive past `closeAndRelease()` until the last
+    /// late `release()` finishes (Teardown Clause 2 / P08 / P11).
+    checked_out: usize = 0,
+    closed: bool = false,
+    is_heap_core: bool = false,
     max_pool_bytes: usize = DEFAULT_MAX_POOL_BYTES,
     live_pooled_bytes: usize = 0,
     backpressure_wait_count: u64 = 0,
     lru_counter: u64 = 0,
     buckets: [NUM_CLASSES]std.ArrayListUnmanaged(BucketEntry) = @splat(.empty),
 
+    /// Production constructor (Teardown Clause 1a & Clause 2): creates a refcounted heap MemPool
+    /// core bound to a single `*Context` (`dev`, `queue`, and `holdContext()` cannot diverge).
+    pub fn createForContext(
+        allocator: std.mem.Allocator,
+        ctx: *root.Context,
+    ) types.Error!*SlabPool {
+        return createHeapCore(allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    }
+
+    fn createHeapCore(
+        allocator: std.mem.Allocator,
+        dev: device.Device,
+        queue: device.Stream,
+        alloc_hc: *hold.HoldContext,
+    ) types.Error!*SlabPool {
+        if (!alloc_hc.matchesQueue(queue.raw)) return types.Error.UnsupportedOperation;
+        var ev = try dev.createEvent();
+        errdefer ev.deinit();
+        const core = std.heap.c_allocator.create(SlabPool) catch return types.Error.OutOfMemory;
+        core.* = .{
+            .allocator = allocator,
+            .dev = dev,
+            .queue = queue,
+            .event = ev,
+            .alloc_hold_ctx = alloc_hc,
+            .is_heap_core = true,
+            .max_pool_bytes = resolveDefaultMaxPoolBytes(),
+        };
+        return core;
+    }
+
+    /// Test-only stack initializer for headless unit tests that construct a bare fake
+    /// `(dev, queue, hc)` without a full `Context`. Still enforces `hc.matchesQueue(queue.raw)` (T07).
     pub fn initWithHoldContext(
         allocator: std.mem.Allocator,
         dev: device.Device,
         queue: device.Stream,
         alloc_hc: *hold.HoldContext,
     ) types.Error!SlabPool {
+        comptime {
+            if (!builtin.is_test) {
+                @compileError("SlabPool.initWithHoldContext is test-only; use Context.createPool or SlabPool.createForContext");
+            }
+        }
+        if (!alloc_hc.matchesQueue(queue.raw)) return types.Error.UnsupportedOperation;
         const ev = try dev.createEvent();
         return .{
             .allocator = allocator,
@@ -230,14 +281,36 @@ pub const SlabPool = struct {
         };
     }
 
-    /// Configure hold-based GPU memory backpressure for large cache misses.
-    /// When `active_bytes + inflight_dead_bytes + miss_bytes > memory_limit` (or
-    /// `live_pooled_bytes + inflight_dead_bytes > target`) and command buffers are in flight
-    /// (or flushed via `flush_fn`), `acquire*` waits on `hold_ctx.waitForDropAfter` for a
-    /// completion handler to drop its holds before allocating fresh memory.
+    /// Test-only heap constructor for headless core-lifetime tests (H7).
+    pub fn createHeapForTest(
+        allocator: std.mem.Allocator,
+        dev: device.Device,
+        queue: device.Stream,
+        alloc_hc: *hold.HoldContext,
+    ) types.Error!*SlabPool {
+        comptime {
+            if (!builtin.is_test) @compileError("createHeapForTest is test-only");
+        }
+        return createHeapCore(allocator, dev, queue, alloc_hc);
+    }
+
+    /// Test-only helper: returns true iff a heap `SlabPool` core has been destroyed and poisoned.
+    pub fn isPoisonedForTest(self: *const SlabPool) bool {
+        comptime {
+            if (!builtin.is_test) @compileError("isPoisonedForTest is test-only");
+        }
+        const bytes: [*]const u8 = @ptrCast(self);
+        for (bytes[0..@min(16, @sizeOf(SlabPool))]) |b| {
+            if (b != 0xDD) return false;
+        }
+        return true;
+    }
+
+    /// Configure hold-based GPU memory backpressure for large cache misses using this pool's
+    /// owning `alloc_hold_ctx` (Clause 1a: no separate `hold_ctx` parameter).
+    /// Pass all `null`s to disable backpressure.
     pub fn setBackpressure(
         self: *SlabPool,
-        hold_ctx: ?*hold.HoldContext,
         active_bytes_ptr: ?*const std.atomic.Value(usize),
         memory_limit_ptr: ?*const std.atomic.Value(usize),
         flush_ctx: ?*anyopaque,
@@ -245,32 +318,76 @@ pub const SlabPool = struct {
     ) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        self.hold_ctx = hold_ctx;
-        if (hold_ctx) |hc| {
-            self.alloc_hold_ctx = hc;
-        }
         self.active_bytes_ptr = active_bytes_ptr;
         self.memory_limit_ptr = memory_limit_ptr;
         self.flush_ctx = flush_ctx;
         self.flush_fn = flush_fn;
+        self.backpressure_enabled = (active_bytes_ptr != null or memory_limit_ptr != null or flush_fn != null);
     }
 
     pub fn inflightDeadBytes(self: *const SlabPool) usize {
         return self.alloc_hold_ctx.inflightDeadBytes();
     }
 
-    pub fn deinit(self: *SlabPool) void {
-        if (self.hold_ctx) |hc| {
-            std.debug.assert(hc.inflightHandlers() == 0);
+    fn destroyCore(self: *SlabPool) void {
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+        if (comptime builtin.is_test) {
+            // Poison and quarantine destroyed heap cores in test builds so any UAF traps
+            // deterministically instead of silently reading reused heap memory.
+            const bytes: [*]u8 = @ptrCast(self);
+            @memset(bytes[0..@sizeOf(SlabPool)], 0xDD);
+            return;
         }
+        std.heap.c_allocator.destroy(self);
+    }
+
+    /// Owner teardown (Clause 2 / OG-2): drains all idle bucketed slabs (evicting residency
+    /// directly through `self.queue` because `HoldContext.closeOwner()` has already run), frees
+    /// bucket arrays and `event`, sets `closed = true`, and drops the owner's reference. If
+    /// `checked_out == 0`, destroys the heap core immediately; otherwise the last late `release()`
+    /// destroys it.
+    pub fn closeAndRelease(self: *SlabPool) void {
+        std.debug.assert(self.alloc_hold_ctx.inflightHandlers() == 0);
+        var destroy_now = false;
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            for (&self.buckets) |*bucket| {
+                for (bucket.items) |*ent| {
+                    self.deinitBucketSlabLocked(&ent.buf);
+                }
+                bucket.deinit(self.allocator);
+            }
+            self.live_pooled_bytes = 0;
+            self.backpressure_enabled = false;
+            self.active_bytes_ptr = null;
+            self.memory_limit_ptr = null;
+            self.flush_ctx = null;
+            self.flush_fn = null;
+            self.event.deinit();
+            self.closed = true;
+            destroy_now = self.is_heap_core and (self.checked_out == 0);
+        }
+        if (destroy_now) {
+            self.destroyCore();
+        }
+    }
+
+    pub fn deinit(self: *SlabPool) void {
+        if (self.is_heap_core) {
+            self.closeAndRelease();
+            return;
+        }
+        std.debug.assert(self.alloc_hold_ctx.inflightHandlers() == 0);
         _ = std.c.pthread_mutex_lock(&self.mu);
         for (&self.buckets) |*bucket| {
             for (bucket.items) |*ent| {
-                self.releaseSlabLocked(&ent.buf);
+                self.deinitBucketSlabLocked(&ent.buf);
             }
             bucket.deinit(self.allocator);
         }
         self.live_pooled_bytes = 0;
+        self.closed = true;
         self.event.deinit();
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = std.c.pthread_mutex_destroy(&self.mu);
@@ -446,17 +563,19 @@ pub const SlabPool = struct {
         avoid_b: []const *anyopaque,
     ) types.Error!PooledBuf {
         const class_opt = sizeClassFor(min_bytes);
-        var alloc_hc: *hold.HoldContext = hold.fallbackContext();
+        var alloc_hc: *hold.HoldContext = undefined;
 
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
+            if (self.closed) return types.Error.OutOfMemory;
             alloc_hc = self.alloc_hold_ctx;
             const is_faulted = alloc_hc.isFaulted();
 
             if (class_opt) |cidx| {
                 if (self.tryPopFromBucketLocked(cidx, mode, is_faulted, avoid_a, avoid_b)) |hit| {
+                    self.checked_out += 1;
                     return hit;
                 }
             }
@@ -477,14 +596,16 @@ pub const SlabPool = struct {
             // bytes exceed `memory_limit` OR `live_pooled + inflight_dead` exceeds `target`:
             // wait ONLY while handlers are in flight (never on open uncommitted binds — V9 / T10).
             const miss_bytes = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
-            if (miss_bytes >= BACKPRESSURE_MIN_ALLOC_BYTES and self.hold_ctx != null) {
+            if (miss_bytes >= BACKPRESSURE_MIN_ALLOC_BYTES and self.backpressure_enabled) {
                 var flushed_once = false;
                 var waits: usize = 0;
                 while (waits < MAX_BACKPRESSURE_WAITS and
+                    self.backpressure_enabled and
+                    !self.closed and
                     (self.overMemoryPressureLocked(miss_bytes) or
                         (self.live_pooled_bytes +| alloc_hc.inflightDeadBytes()) > target))
                 {
-                    const hc = self.hold_ctx orelse break;
+                    const hc = self.alloc_hold_ctx;
                     if (hc.inflightHandlers() == 0) {
                         if (!flushed_once) {
                             if (self.flush_fn) |ffn| {
@@ -493,8 +614,10 @@ pub const SlabPool = struct {
                                     _ = std.c.pthread_mutex_unlock(&self.mu);
                                     ffn(fctx);
                                     _ = std.c.pthread_mutex_lock(&self.mu);
+                                    if (self.closed) return types.Error.OutOfMemory;
                                     if (class_opt) |cidx| {
                                         if (self.tryPopFromBucketLocked(cidx, mode, hc.isFaulted(), avoid_a, avoid_b)) |hit| {
+                                            self.checked_out += 1;
                                             return hit;
                                         }
                                     }
@@ -511,6 +634,7 @@ pub const SlabPool = struct {
                     const dropped = hc.waitForDropAfter(seen);
                     hc.unref();
                     _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.closed) return types.Error.OutOfMemory;
 
                     waits += 1;
                     if (dropped) {
@@ -524,6 +648,7 @@ pub const SlabPool = struct {
 
                     if (class_opt) |cidx| {
                         if (self.tryPopFromBucketLocked(cidx, mode, alloc_hc.isFaulted(), avoid_a, avoid_b)) |hit| {
+                            self.checked_out += 1;
                             return hit;
                         }
                     }
@@ -534,6 +659,21 @@ pub const SlabPool = struct {
                     if (!dropped) break;
                 }
             }
+
+            // Account for the fresh checkout while still holding `mu` (zero second mutex acquire;
+            // rolled back in `errdefer` if allocation fails).
+            self.checked_out += 1;
+        }
+        errdefer {
+            var destroy_core = false;
+            {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                defer _ = std.c.pthread_mutex_unlock(&self.mu);
+                std.debug.assert(self.checked_out > 0);
+                self.checked_out -= 1;
+                destroy_core = self.is_heap_core and self.closed and (self.checked_out == 0);
+            }
+            if (destroy_core) self.destroyCore();
         }
 
         const alloc_size = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
@@ -548,7 +688,7 @@ pub const SlabPool = struct {
             // Mark residency dirty only — qs_cmdbuf_commit commits the MTLResidencySet
             // once per command buffer instead of issuing an IOGPU ioctl per alloc.
             self.queue.makeBufferResident(buf.raw);
-            buf.setResidencyQueue(self.queue.raw);
+            buf.markResident();
         }
         return .{
             .buf = buf,
@@ -558,45 +698,59 @@ pub const SlabPool = struct {
         };
     }
 
-    /// Return a buffer to MemPool at CPU refcount 0 (or drop MemPool's reference if unpoolable /
-    /// over budget / OOM, deferring backend buffer free + residency eviction to `BufferHold.drop`
-    /// while any CB still holds the slab).
+    /// Return a buffer to MemPool at CPU refcount 0 (or drop MemPool's reference if closed /
+    /// unpoolable / over budget / OOM, deferring backend buffer free + residency eviction to
+    /// `BufferHold.drop` while any CB still holds the slab). If the pool is already closed and
+    /// this was the last checked-out slab, destroys the heap core after unlocking `mu` (Clause 2).
     pub fn release(self: *SlabPool, pb: PooledBuf) void {
         var local_pb = pb;
+        var destroy_core = false;
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            std.debug.assert(self.checked_out > 0);
+            self.checked_out -= 1;
 
-        const is_poolable = local_pb.class_idx < NUM_CLASSES and
-            local_pb.capacity <= MAX_POOLED_BYTES and
-            local_pb.capacity <= self.max_pool_bytes;
+            if (self.closed) {
+                self.releaseSlabLocked(&local_pb.buf);
+                destroy_core = self.is_heap_core and (self.checked_out == 0);
+            } else {
+                const is_poolable = local_pb.class_idx < NUM_CLASSES and
+                    local_pb.capacity <= MAX_POOLED_BYTES and
+                    local_pb.capacity <= self.max_pool_bytes;
 
-        if (!is_poolable) {
-            self.releaseSlabLocked(&local_pb.buf);
-            return;
+                if (!is_poolable) {
+                    self.releaseSlabLocked(&local_pb.buf);
+                    return;
+                }
+
+                const target = self.max_pool_bytes - local_pb.capacity;
+                if (self.live_pooled_bytes > target) {
+                    self.evictToLimitLocked(target);
+                }
+
+                if (self.live_pooled_bytes > target) {
+                    self.releaseSlabLocked(&local_pb.buf);
+                    return;
+                }
+
+                self.lru_counter += 1;
+                const entry: BucketEntry = .{
+                    .buf = local_pb.buf,
+                    .capacity = local_pb.capacity,
+                    .lru_seq = self.lru_counter,
+                };
+                self.buckets[local_pb.class_idx].append(self.allocator, entry) catch {
+                    self.releaseSlabLocked(&local_pb.buf);
+                    return;
+                };
+                self.live_pooled_bytes += local_pb.capacity;
+            }
         }
-
-        const target = self.max_pool_bytes - local_pb.capacity;
-        if (self.live_pooled_bytes > target) {
-            self.evictToLimitLocked(target);
+        if (destroy_core) {
+            self.destroyCore();
         }
-
-        if (self.live_pooled_bytes > target) {
-            self.releaseSlabLocked(&local_pb.buf);
-            return;
-        }
-
-        self.lru_counter += 1;
-        const entry: BucketEntry = .{
-            .buf = local_pb.buf,
-            .capacity = local_pb.capacity,
-            .lru_seq = self.lru_counter,
-        };
-        self.buckets[local_pb.class_idx].append(self.allocator, entry) catch {
-            self.releaseSlabLocked(&local_pb.buf);
-            return;
-        };
-        self.live_pooled_bytes += local_pb.capacity;
     }
 
     /// Evict all pooled buffers across every size-class bucket (busy slabs defer backend free and
@@ -721,7 +875,7 @@ pub const SlabPool = struct {
 
                 if (self.shouldRegisterResidency(buf.len)) {
                     self.queue.makeBufferResident(buf.raw);
-                    buf.setResidencyQueue(self.queue.raw);
+                    buf.markResident();
                     residency_dirty = true;
                 }
 
@@ -751,9 +905,30 @@ pub const SlabPool = struct {
         return self.queue.supportsResidency() and byte_len <= RESIDENCY_MAX_BYTES;
     }
 
+    /// Owner-teardown slab drain (OG-2): evicts + commits residency directly through `self.queue`
+    /// BEFORE `deinitSoleIdlePurge()` (preserving Metal's commit-before-purge invariant even after
+    /// `HoldContext.closeOwner()` has run) and clears the resident bit. Busy slabs are never purged
+    /// and defer cleanup to `BufferHold.drop` (Rule 5).
+    fn deinitBucketSlabLocked(self: *SlabPool, buf: *buffer.Buffer) void {
+        if (isSlabSoleIdleForFree(buf)) {
+            if (buf.isResident()) {
+                self.queue.evictBufferResident(buf.raw);
+                self.queue.commitResidency();
+                buf.clearResident();
+            }
+            buf.deinitSoleIdlePurge();
+        } else {
+            if (buf.ownerHold()) |h| {
+                h.counted.store(true, .release);
+                h.ctx.addInflightDeadBytes(buf.len);
+            }
+            buf.deinit();
+        }
+    }
+
     /// Single owner of MemPool slab release/eviction (Residency rev 3.0 Rule 5/5a):
     /// sole-idle slabs route through `Buffer.deinitSoleIdlePurge` (which evicts residency via
-    /// the single `BufferHold.evictResidencyOnce` owner, purges, and frees); busy slabs are
+    /// `HoldContext.evictResident` inside `withOwner`, purges, and frees); busy slabs are
     /// NEVER purged, mark `Hold.counted` + add `inflight_dead_bytes` before `buf.deinit()`,
     /// and defer residency eviction + free to `BufferHold.drop`.
     fn releaseSlabLocked(_: *SlabPool, buf: *buffer.Buffer) void {

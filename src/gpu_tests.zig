@@ -615,7 +615,7 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
     var graph = ext.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
 
-    // Retained CB for `ActiveSession` so overwriting an `.owned_buf` array keeps its `MTLBuffer` alive until completion.
+    // Retained CB for `ActiveSession` so overwriting a pooled array keeps its `MTLBuffer` alive until completion.
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     enc.attachRecorder(&graph);
@@ -3298,9 +3298,9 @@ test "gpu: Wave 20 SlabPool purge-on-evict, hold-based backpressure, and residen
         .active = &active_bytes,
         .slab = s_held,
     };
-    pool.setBackpressure(ctx.hold_ctx, &active_bytes, &mem_limit, &sim, &BackpressureSim.onFlush);
+    pool.setBackpressure(&active_bytes, &mem_limit, &sim, &BackpressureSim.onFlush);
     defer {
-        pool.setBackpressure(null, null, null, null, null);
+        pool.setBackpressure(null, null, null, null);
         if (sim.worker) |w| w.join();
     }
 
@@ -9803,14 +9803,14 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
         }
     };
 
-    const hc = try qs.HoldContext.create();
-    defer hc.destroy();
-
     // Primary queue holds the residency set alive until after handler drain; CB queue
     // is released BEFORE the CB finishes.
     var q_primary = try dev.createStream();
     defer q_primary.deinit();
     var q_cb = try dev.createStream();
+
+    const hc = try qs.HoldContext.createForQueue(q_cb.raw, q_cb.vt.residencyAdd, q_cb.vt.residencyRemove, q_cb.vt.residencyCommit);
+    defer hc.destroy();
 
     const buf = try qs.Buffer.alloc(dev, 4096);
     q_primary.makeBufferResident(buf.raw);
@@ -10153,7 +10153,8 @@ test "gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evict
     while (fail_idx < 64) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
         var ng = m.NativeGraph.init(fa.allocator());
-        defer ng.deinit();
+        var ng_deinited = false;
+        defer if (!ng_deinited) ng.deinit();
 
         try ng.beginCapture(1024 * 1024, 64 * 1024);
         const dyn_a = try ng.bindDynamic(a);
@@ -10165,22 +10166,30 @@ test "gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evict
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp, dyn_a, b, gs));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, tmp, b, gs));
 
-        const refs_before = (qs.backend.metal.residencyStatsForTest(q_raw) orelse return error.MissingResidencyProbe).refs;
         // Arm `FailingAllocator` to fail on `fail_idx`-th allocation inside `finalizeCapture`.
         fa.fail_index = fa.alloc_index + fail_idx;
         const fin_res = ng.finalizeCapture(&.{out});
         fa.fail_index = std.math.maxInt(usize);
 
         if (fin_res) |_| {
-            // Reached clean success; we already tested every failing allocation index inside `finalizeCapture`.
+            // Reached clean success; verify `exec_arena` IS resident while finalized and leaves
+            // the residency set on `ng.deinit()`.
+            if (ng.last_exec_arena_raw_for_test) |exec_raw| {
+                const resident_while_live = qs.backend.metal.residencyContainsForTest(q_raw, exec_raw) orelse return error.MissingResidencyProbe;
+                try std.testing.expect(resident_while_live);
+                ng.deinit();
+                ng_deinited = true;
+                const resident_after_deinit = qs.backend.metal.residencyContainsForTest(q_raw, exec_raw) orelse return error.MissingResidencyProbe;
+                try std.testing.expect(!resident_after_deinit);
+            }
             break;
         } else |err| {
             try std.testing.expectEqual(qs.Error.OutOfMemory, err);
-            const refs_after = (qs.backend.metal.residencyStatsForTest(q_raw) orelse return error.MissingResidencyProbe).refs;
-            if (ng.compacted_bytes > 0) {
+            if (ng.last_exec_arena_raw_for_test) |exec_raw| {
                 triggered_oom_after_exec_arena = true;
                 // Critical (#668): `exec_arena` MUST be evicted from `MTLResidencySet` on failure!
-                try std.testing.expectEqual(refs_before, refs_after);
+                const still_resident = qs.backend.metal.residencyContainsForTest(q_raw, exec_raw) orelse return error.MissingResidencyProbe;
+                try std.testing.expect(!still_resident);
             }
         }
     }
@@ -10311,4 +10320,364 @@ test "gpu: residency rev3.0 T1 (G035 characterization probe): 1000 rounds of FIF
     }
     // Verify FIFO slab reuse actually exercised the cross-CB hazard path!
     try std.testing.expect(reuse_hits >= ROUNDS / 2);
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Teardown Design r3 live Metal GPU tests: G1 through G5 (run with MallocScribble=1)
+// ══════════════════════════════════════════════════════════════════════════════
+
+test "gpu: teardown r3 G1 (P07): tiny-const array in foreign CB and CPU free survive mlx.shutdown" {
+    const m = qs.mlx;
+    const tt = qs.op_contract.mintTestTicket();
+    defer m.shutdown();
+
+    const copy_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void copy_f32_g1(
+        \\    const device float* inp [[buffer(0)]],
+        \\    device float* out [[buffer(1)]],
+        \\    uint gid [[thread_position_in_grid]])
+        \\{
+        \\    if (gid == 0) out[0] = inp[0];
+        \\}
+    ;
+
+    // Variant 1: tiny-const array bound in a foreign standalone Context CB, CPU freed,
+    // `mlx.shutdown()` destroys and poisons Runtime + closes ConstRing, THEN foreign CB runs!
+    {
+        const a = m.mlx_array_new_float(42.5);
+        try std.testing.expect(m.tinyConstSlotIdxForTest(a) != null);
+        const a_tensor = m.arrayTensorForTest(a) orelse return error.TestUnexpectedResult;
+
+        var ctx_b = try qs.Context.initBackend(std.testing.allocator, .metal);
+        defer ctx_b.deinit();
+        var pso = try ctx_b.dev.compileKernel(.msl, copy_src, "copy_f32_g1", .fast);
+        defer pso.deinit();
+        var out_buf = try ctx_b.allocBuffer(16);
+        defer out_buf.deinit();
+        out_buf.sliceAs(f32, 4).?[0] = -1.0;
+
+        var cb_b = try ctx_b.beginCommandBuffer(false);
+        {
+            var enc = try cb_b.beginCompute();
+            try enc.bindPipeline(tt, pso);
+            try enc.setTensor(a_tensor, 0);
+            try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 1);
+            try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+            enc.end();
+        }
+
+        // Drop CPU ref on `a` (foreign CB holds the last ref!) and shut down the mlx Runtime.
+        _ = m.mlx_array_free(a);
+        m.shutdown();
+
+        // Now execute the foreign CB on Metal and drain its handler.
+        _ = try cb_b.commitAndWait();
+        ctx_b.waitForInflightHandlers();
+        try std.testing.expectApproxEqAbs(@as(f32, 42.5), out_buf.sliceAs(f32, 4).?[0], 1e-5);
+    }
+
+    // Variant 2: CPU free of a tiny-const array AFTER `mlx.shutdown()`.
+    {
+        const a2 = m.mlx_array_new_float(7.25);
+        try std.testing.expect(m.tinyConstSlotIdxForTest(a2) != null);
+        m.shutdown();
+        _ = m.mlx_array_free(a2);
+    }
+}
+
+test "gpu: teardown r3 G2 (P17): ConstRing buffer free ordered strictly after foreign unretained CB completion" {
+    const m = qs.mlx;
+    const tt = qs.op_contract.mintTestTicket();
+    defer m.shutdown();
+
+    const Probe = struct {
+        var ring_destroyed: std.atomic.Value(bool) = .init(false);
+        fn onRingDestroy() void {
+            ring_destroyed.store(true, .release);
+        }
+    };
+    Probe.ring_destroyed.store(false, .release);
+    m.setTestConstRingDestroyHookForTest(Probe.onRingDestroy);
+    defer m.setTestConstRingDestroyHookForTest(null);
+
+    const copy_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void copy_f32_g2(
+        \\    const device float* inp [[buffer(0)]],
+        \\    device float* out [[buffer(1)]],
+        \\    uint gid [[thread_position_in_grid]])
+        \\{
+        \\    if (gid == 0) out[0] = inp[0];
+        \\}
+    ;
+
+    const a = m.mlx_array_new_float(3.25);
+    try std.testing.expect(m.tinyConstSlotIdxForTest(a) != null);
+    const a_tensor = m.arrayTensorForTest(a) orelse return error.TestUnexpectedResult;
+
+    var ctx_b = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx_b.deinit();
+    var pso = try ctx_b.dev.compileKernel(.msl, copy_src, "copy_f32_g2", .fast);
+    defer pso.deinit();
+    var out_buf = try ctx_b.allocBuffer(16);
+    defer out_buf.deinit();
+    out_buf.sliceAs(f32, 4).?[0] = -9.0;
+
+    // Unretained CB (exercises P17: Metal does NOT retain the ring MTLBuffer; only ConstRingCore does!).
+    var cb_b = try ctx_b.beginCommandBuffer(true);
+    {
+        var enc = try cb_b.beginCompute();
+        try enc.bindPipeline(tt, pso);
+        try enc.setTensor(a_tensor, 0);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 1);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.end();
+    }
+
+    // Drop CPU ref on `a` and shut down Runtime: ConstRingCore MUST NOT destroy its buffer yet!
+    _ = m.mlx_array_free(a);
+    // Reset `ring_destroyed`? Note: `med_ring` had 0 live slots so `med_ring` destroyed during shutdown;
+    // keep a live med_ring array too OR count destroys? Better: hold one tier-1 (med) array across
+    // shutdown or count `destroy_count`! Let's hold a tier-0 array AND check `a`'s buffer stays valid!
+    const med_pin = blk: {
+        var buf: [128]f32 = @splat(1.0);
+        const sh = [_]c_int{128};
+        break :blk m.mlx_array_new_data(&buf, &sh, 1, .float32);
+    };
+    defer _ = m.mlx_array_free(med_pin);
+
+    Probe.ring_destroyed.store(false, .release);
+    m.shutdown();
+    // Neither `tiny_ring` (pinned by foreign CB) nor `med_ring` (pinned by `med_pin`) may be freed yet!
+    try std.testing.expect(!Probe.ring_destroyed.load(.acquire));
+
+    // Commit and complete foreign unretained CB -> reads valid ring buffer AND triggers `tiny_ring` destroy!
+    _ = try cb_b.commitAndWait();
+    ctx_b.waitForInflightHandlers();
+    try std.testing.expectApproxEqAbs(@as(f32, 3.25), out_buf.sliceAs(f32, 4).?[0], 1e-5);
+    try std.testing.expect(Probe.ring_destroyed.load(.acquire));
+}
+
+test "gpu: teardown r3 G3 (P08, P11): pooled array, view, and graph-retained pooled array freed after mlx.shutdown" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const sh = [_]c_int{1024};
+    var data_a: [1024]f32 = @splat(1.5);
+    var data_b: [1024]f32 = @splat(2.5);
+
+    // Variant 1: pooled array + view (`P08` / `P11`) freed on CPU after `mlx.shutdown()`.
+    {
+        const a = m.mlx_array_new_data(&data_a, &sh, 1, .float32);
+        const b = m.mlx_array_new_data(&data_b, &sh, 1, .float32);
+        var p = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&p, a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+
+        // Probe residency membership while Runtime is alive.
+        if (m.runtimeQueueForTest()) |q_stream| {
+            if (m.arrayTensorForTest(p)) |pt| {
+                if (pt.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
+                        try std.testing.expect(is_res);
+                    }
+                }
+            }
+        }
+
+        // Create view `v` of `p`, drop `p`/`a`/`b`, shut down Runtime, then free `v`!
+        var v = m.mlx_array_new();
+        const vsh = [_]c_int{ 32, 32 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&v, p, &vsh, 2, gs));
+        _ = m.mlx_array_free(p);
+        _ = m.mlx_array_free(a);
+        _ = m.mlx_array_free(b);
+
+        m.shutdown();
+        _ = m.mlx_array_free(v);
+    }
+
+    // Variant 2: graph-retained pooled array freed via `NativeGraph.deinit()` after `mlx.shutdown()`.
+    {
+        const a = m.mlx_array_new_data(&data_a, &sh, 1, .float32);
+        defer _ = m.mlx_array_free(a);
+        const b = m.mlx_array_new_data(&data_b, &sh, 1, .float32);
+        var p2 = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&p2, a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        _ = m.mlx_array_free(b);
+
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, dyn_a, p2, gs));
+        try ng.finalizeCapture(&.{out});
+        _ = m.mlx_array_free(p2); // Graph holds the last ref on pooled `p2`!
+
+        m.shutdown();
+        ng.deinit(); // Cascades `GraphResources.dropHold` -> `p2.release()` -> closed MemPool core!
+    }
+}
+
+test "gpu: teardown r3 G4 (P09, P18): resident managed-payload array survives qs_ext_shutdown, initBackend swap, and cross-Runtime use" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const DtorProbe = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn onDtor(_: ?*anyopaque) callconv(.c) void {
+            _ = calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    const sh = [_]c_int{4096};
+    const backing = try std.testing.allocator.alignedAlloc(f32, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), 4096);
+    defer std.testing.allocator.free(backing);
+    @memset(backing, 3.0);
+
+    // Variant 1 (L5): `mlx_array_free` after `qs_ext_shutdown()` (via `shutdownWithGlobalRegistry`).
+    {
+        DtorProbe.calls.store(0, .release);
+        const w1 = m.mlx_array_new_data_managed_payload(backing.ptr, &sh, 1, .float32, null, DtorProbe.onDtor);
+        try std.testing.expect(w1.ctx != null);
+        m.makeArrayResident(w1);
+        m.commitResidency();
+        if (m.runtimeQueueForTest()) |q_stream| {
+            if (m.arrayTensorForTest(w1)) |wt| {
+                if (qs.backend.metal.residencyContainsForTest(q_stream.raw, wt.mtl_buf.?)) |is_res| {
+                    try std.testing.expect(is_res);
+                }
+            }
+        }
+        try m.shutdownWithGlobalRegistry();
+        qs.ext.resetGlobalRegistryForTest();
+        _ = m.mlx_array_free(w1);
+        try std.testing.expectEqual(@as(u32, 1), DtorProbe.calls.load(.acquire));
+    }
+
+    // Variant 2: `mlx_array_free` after `initBackend(.metal)` Runtime swap (destroys & poisons old Runtime).
+    {
+        DtorProbe.calls.store(0, .release);
+        const w2 = m.mlx_array_new_data_managed_payload(backing.ptr, &sh, 1, .float32, null, DtorProbe.onDtor);
+        try std.testing.expect(w2.ctx != null);
+        m.makeArrayResident(w2);
+        m.commitResidency();
+        try m.initBackend(.metal);
+        _ = m.mlx_array_free(w2);
+        try std.testing.expectEqual(@as(u32, 1), DtorProbe.calls.load(.acquire));
+    }
+
+    // Variant 3 (P18): managed-payload created on old Runtime (NOT yet resident):
+    // (a) after `mlx.shutdown()` (old queue freed & scribbled), `makeArrayResident(w3)` skips
+    //     the closed gate without touching the dead queue and leaves `resident == false`;
+    // (b) after `initBackend(.metal)` swaps to a new Runtime, using `w3` in a GPU op on the new
+    //     Runtime skips adding to the closed old queue, leaves `resident == false`, and computes
+    //     the exact output.
+    {
+        DtorProbe.calls.store(0, .release);
+        const w3 = m.mlx_array_new_data_managed_payload(backing.ptr, &sh, 1, .float32, null, DtorProbe.onDtor);
+        try std.testing.expect(w3.ctx != null);
+        try std.testing.expect(!m.arrayIsResidentForTest(w3));
+        m.shutdown();
+        m.makeArrayResident(w3);
+        try std.testing.expect(!m.arrayIsResidentForTest(w3));
+
+        try m.initBackend(.metal);
+
+        const ones = m.mlx_array_new_float(1.0);
+        defer _ = m.mlx_array_free(ones);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, w3, ones, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        try std.testing.expect(!m.arrayIsResidentForTest(w3));
+        const op = m.mlx_array_data_float32(out).?;
+        try std.testing.expectApproxEqAbs(@as(f32, 4.0), op[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 4.0), op[4095], 1e-5);
+
+        _ = m.mlx_array_free(w3);
+        try std.testing.expectEqual(@as(u32, 1), DtorProbe.calls.load(.acquire));
+    }
+}
+
+test "gpu: teardown r3 G5 (P12, P13): graph capture, abort, finalize, and deinit after mlx.shutdown with residency probe" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const sh = [_]c_int{256};
+    var data_a: [256]f32 = @splat(1.0);
+    var data_b: [256]f32 = @splat(2.0);
+    const a = m.mlx_array_new_data(&data_a, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_data(&data_b, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(b);
+
+    const q_raw = (m.runtimeQueueForTest() orelse return error.TestUnexpectedResult).raw;
+
+    // 1. Live capture + finalize -> `exec_arena` enters residency set, then leaves on `deinit()`.
+    {
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var tmp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tmp);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp, dyn_a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, tmp, b, gs));
+        try ng.finalizeCapture(&.{out});
+        const exec_raw = ng.last_exec_arena_raw_for_test orelse return error.TestUnexpectedResult;
+        if (qs.backend.metal.residencyContainsForTest(q_raw, exec_raw)) |is_res| {
+            try std.testing.expect(is_res);
+        }
+        ng.deinit();
+        if (qs.backend.metal.residencyContainsForTest(q_raw, exec_raw)) |is_res| {
+            try std.testing.expect(!is_res);
+        }
+    }
+
+    // 2. Capture + abort while Runtime is alive -> clean eviction, zero leak.
+    {
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var tmp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tmp);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp, dyn_a, b, gs));
+        ng.abortCapture();
+    }
+
+    // 3. Finalized graph deinited AFTER `mlx.shutdown()` (P13 -> SAFE via `withOwner` gate).
+    {
+        var ng2 = m.NativeGraph.init(std.testing.allocator);
+        try ng2.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng2.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var tmp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tmp);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp, dyn_a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, tmp, b, gs));
+        try ng2.finalizeCapture(&.{out});
+
+        // Also start an unfinalized capture `ng3` (record_only session, not `.external`), then shut down!
+        var ng3 = m.NativeGraph.init(std.testing.allocator);
+        try ng3.beginCapture(512 * 1024, 64 * 1024);
+
+        m.shutdown();
+        ng3.deinit(); // Exercises `abortCapture` after shutdown via `withOwner`!
+        ng2.deinit(); // Exercises `GraphResources.dropHold` after shutdown via `withOwner`!
+    }
 }

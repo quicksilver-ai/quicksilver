@@ -20,24 +20,20 @@ const HoldContext = hold_mod.HoldContext;
 
 /// Heap-allocated refcounted owner for a `Buffer`'s backend handle so GPU completed handlers
 /// can retain the buffer past `Buffer.deinit()` and defer residency eviction + buffer release
-/// to the last hold drop (`residency_mu -> rs->mu`, never holding `hc.mu`).
+/// to the last hold drop (gated by `HoldContext.evictResident` / `withOwner`, never holding `hc.mu`).
 pub const BufferHold = struct {
     hold: Hold,
     vt: *const hal.VTable,
     raw: *anyopaque,
     len: usize = 0,
-    residency_queue_raw: ?*anyopaque = null,
+    resident: bool = false,
 
-    /// Single owner of buffer residency eviction (ordered `residency_mu -> rs->mu`, never holding
-    /// `hc.mu`). Idempotent: clears `residency_queue_raw` so a buffer is evicted at most once.
+    /// Single owner of late buffer residency eviction (routed through `HoldContext.evictResident`
+    /// inside `withOwner`). Idempotent: clears `resident` so a buffer is evicted at most once.
     fn evictResidencyOnce(self: *BufferHold) void {
-        if (self.residency_queue_raw) |qraw| {
-            self.residency_queue_raw = null;
-            if (self.vt.residencyRemove) |rm| {
-                if (self.vt.residencyCommit) |cm| {
-                    self.hold.ctx.evictResidencyIfOpen(qraw, self.raw, rm, cm);
-                }
-            }
+        if (self.resident) {
+            self.resident = false;
+            self.hold.ctx.evictResident(self.raw);
         }
     }
 
@@ -112,12 +108,24 @@ pub const Buffer = struct {
         return if (self.hold) |h| &h.hold else null;
     }
 
-    /// Record (or clear with `null`) the owning queue handle whose residency set tracks this
-    /// buffer so `BufferHold.drop` evicts residency under `HoldContext.residency_mu` on last drop.
-    pub fn setResidencyQueue(self: *Buffer, queue_raw: ?*anyopaque) void {
+    /// Mark this buffer as registered in its owning `HoldContext`'s residency set so late drop
+    /// or sole-idle free evicts it through `HoldContext.evictResident`.
+    pub fn markResident(self: *Buffer) void {
         if (self.hold) |bh| {
-            bh.residency_queue_raw = queue_raw;
+            bh.resident = true;
         }
+    }
+
+    /// Clear the resident flag after owner-teardown eviction (used by `SlabPool.closeAndRelease`
+    /// after `closeOwner()` when evicting directly through its own queue).
+    pub fn clearResident(self: *Buffer) void {
+        if (self.hold) |bh| {
+            bh.resident = false;
+        }
+    }
+
+    pub fn isResident(self: *const Buffer) bool {
+        return if (self.hold) |bh| bh.resident else false;
     }
 
     pub fn deinit(self: *Buffer) void {
@@ -222,13 +230,12 @@ pub const WrapEntry = struct {
     hold: Hold,
     vt: *const hal.VTable,
     raw: *anyopaque,
-    evict_ctx: ?*anyopaque = null,
-    evict_fn: ?*const fn (*anyopaque, *anyopaque) void = null,
+    resident: bool = false,
 
     fn drop(h: *Hold) void {
         const self: *WrapEntry = @fieldParentPtr("hold", h);
-        if (self.evict_fn) |ef| {
-            if (self.evict_ctx) |ec| ef(ec, self.raw);
+        if (self.resident) {
+            self.hold.ctx.evictResident(self.raw);
         }
         self.vt.bufferRelease(self.raw);
         std.heap.c_allocator.destroy(self);
@@ -373,13 +380,13 @@ pub const WrapCache = struct {
 
     /// Evict and release EVERY cached wrapper whose page span overlaps `[ptr, ptr + nbytes)`.
     /// Drains completely (no 64-entry cap) so multi-page dynamic KV pools never leave stale wrappers.
-    /// Entries still held by in-flight GPU CBs stay alive until the completed handler drops the last ref.
-    pub fn invalidateRangeWithCallback(
+    /// Entries still held by in-flight GPU CBs stay alive until the completed handler drops the last ref;
+    /// when `evict` is true, `WrapEntry.drop` evicts and commits through `self.hold_ctx.evictResident`.
+    pub fn invalidateRange(
         self: *WrapCache,
         ptr: *const anyopaque,
         nbytes: usize,
-        evict_ctx: ?*anyopaque,
-        evict_fn: ?*const fn (*anyopaque, *anyopaque) void,
+        evict: bool,
     ) void {
         const range_start = @intFromPtr(ptr);
         const range_end = range_start +| @max(nbytes, 1);
@@ -403,8 +410,7 @@ pub const WrapCache = struct {
                 }
                 for (to_remove[0..n_keys]) |k| {
                     if (self.map.fetchRemove(k)) |kv| {
-                        kv.value.evict_ctx = evict_ctx;
-                        kv.value.evict_fn = evict_fn;
+                        kv.value.resident = evict;
                         removed[n_rem] = kv.value;
                         n_rem += 1;
                     }
@@ -417,12 +423,8 @@ pub const WrapCache = struct {
         }
     }
 
-    pub fn invalidateRange(self: *WrapCache, ptr: *const anyopaque, nbytes: usize) void {
-        self.invalidateRangeWithCallback(ptr, nbytes, null, null);
-    }
-
     pub fn invalidatePtr(self: *WrapCache, ptr: *const anyopaque) void {
-        self.invalidateRange(ptr, 1);
+        self.invalidateRange(ptr, 1, false);
     }
 
     pub fn count(self: *WrapCache) usize {

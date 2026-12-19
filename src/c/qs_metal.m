@@ -167,10 +167,12 @@ QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap) {
     }
 }
 
-// Single-owner refcounted residency-set wrapper (#392 R01, #481).
-// The command queue and its in-flight CBs hold refs to one QsResidencyState
-// (one mutex, one _Atomic dirty flag, one timer).
-// Teardown runs only when the queue and all in-flight CBs release their refs.
+// Single-owner residency-set wrapper (#392 R01, #481, #575).
+// The command queue owns one QsResidencyState (one mutex, one _Atomic dirty flag,
+// one timer). Command buffers hold NO `rs` reference: Zig's `CommandBuffer` enforces
+// at begin time that every CB on a queue carries that queue's `HoldContext`, and
+// teardown closes the owner gate (`closeOwner`) and drains `waitForInflightHandlers()`
+// before releasing the queue, so no `qs_cmdbuf_commit` can touch `rs` after teardown.
 typedef struct QsResidencyState {
     void* rset;               // retained id<MTLResidencySet> (macOS 15+)
     void* refresh_queue;      // retained dispatch_queue_t

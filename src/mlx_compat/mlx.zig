@@ -317,102 +317,165 @@ const MAX_GPU_STREAMS: usize = root.pool.MAX_STREAMS;
 const EpochVec = root.pool.EpochVec;
 const ZERO_EPOCHS = root.pool.ZERO_EPOCHS;
 
-/// Pre-registered shared Metal ring buffer for host-created metadata arrays (tier 0: <= 256 B, tier 1: <= 4 KiB).
-/// Slots are returned via `releaseSlot` only after every GPU command buffer holding the owning
-/// `ArrayBox` has completed and dropped its hold, so freed slots are immediately reusable.
-fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
+// Test-only hook invoked inside `ConstRingCore.destroyCore` immediately before freeing the
+// backing ring `Buffer` so G2 / H7 can verify exact teardown ordering (P17).
+pub const TestConstRingDestroyHook = *const fn () void;
+var g_test_const_ring_destroy_hook: if (@import("builtin").is_test) std.atomic.Value(?TestConstRingDestroyHook) else void =
+    if (@import("builtin").is_test) .init(null) else {};
+
+pub fn setTestConstRingDestroyHookForTest(hook: ?TestConstRingDestroyHook) void {
     comptime {
+        if (!@import("builtin").is_test) @compileError("setTestConstRingDestroyHookForTest is test-only");
+    }
+    g_test_const_ring_destroy_hook.store(hook, .release);
+}
+
+/// Refcounted heap core for pre-registered shared Metal ring buffers (tier 0: <= 256 B,
+/// tier 1: <= 4 KiB). Guarded by `mu` (zero new atomics, Teardown Clause 2):
+/// - `live` starts at 1 for the owning `Runtime` and increments by 1 per checked-out slot.
+/// - Owner teardown (`closeAndRelease`) evicts the buffer from its queue (OG-2), sets `closed`,
+///   and drops the owner's ref. If any slot is still checked out (e.g. a CPU array surviving
+///   `mlx.shutdown` or a box bound in a foreign CB), the backing `MTLBuffer` and core stay alive
+///   until the last `releaseSlot` drops `live` to 0 (closing P07 & P17).
+pub const ConstRingCore = struct {
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    buf: ?ext.Buffer = null,
+    slot_bytes: usize,
+    num_slots: usize,
+    cursor: usize = 0,
+    live: usize = 1,
+    closed: bool = false,
+    slot_in_use: []bool,
+
+    fn create(ctx: *root.Context, slot_bytes: usize, num_slots: usize) ?*ConstRingCore {
         std.debug.assert(num_slots > 0 and (num_slots & (num_slots - 1)) == 0);
         std.debug.assert(num_slots <= std.math.maxInt(u16) + 1);
-    }
-    const ring_bytes: usize = slot_bytes * num_slots;
-    return struct {
-        const Self = @This();
-        mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-        buf: ?ext.Buffer = null,
-        queue: ?ext.Stream = null,
-        hold_ctx: ?*ext.HoldContext = null,
-        cursor: usize = 0,
-        slot_in_use: [num_slots]bool = @splat(false),
-
-        fn initInPlace(self: *Self, ctx: *root.Context) void {
-            self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
-            self.buf = null;
-            self.queue = ctx.queue;
-            self.hold_ctx = ctx.hold_ctx;
-            self.cursor = 0;
-            @memset(&self.slot_in_use, false);
-            if (!ctx.dev.info.has_unified_memory) return;
-            const b = ext.Buffer.alloc(ctx.dev, ring_bytes) catch return;
-            if (b.ptr == null) {
-                var tmp = b;
-                tmp.deinit();
-                return;
-            }
-            ctx.queue.makeBufferResident(b.raw);
-            ctx.queue.commitResidency();
-            self.buf = b;
-        }
-
-        fn deinit(self: *Self) void {
-            if (self.hold_ctx) |hc| {
-                std.debug.assert(hc.inflightHandlers() == 0);
-            }
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            if (self.buf) |*b| {
-                if (self.queue) |q| {
-                    q.evictBufferResident(b.raw);
-                    q.commitResidency();
-                }
-                b.deinit();
-                self.buf = null;
-            }
-            self.queue = null;
-            _ = std.c.pthread_mutex_unlock(&self.mu);
-            _ = std.c.pthread_mutex_destroy(&self.mu);
-        }
-
-        fn allocSlot(self: *Self) ?TinyConstSlot {
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            defer _ = std.c.pthread_mutex_unlock(&self.mu);
-            const b = self.buf orelse return null;
-            const base_ptr = b.ptr orelse return null;
-
-            const start = self.cursor;
-            var probe: usize = 0;
-            while (probe < TINY_CONST_PROBE_LIMIT) : (probe += 1) {
-                const idx = (start + probe) & (num_slots - 1);
-                if (!self.slot_in_use[idx]) {
-                    self.slot_in_use[idx] = true;
-                    self.cursor = (idx + 1) & (num_slots - 1);
-                    const off = idx * slot_bytes;
-                    return .{
-                        .slot_idx = @intCast(idx),
-                        .byte_offset = off,
-                        .mtl_buf = b.raw,
-                        .host_ptr = base_ptr + off,
-                    };
-                }
-            }
-            // Advance cursor past a contiguous pinned/in-flight block so immediate retry and
-            // subsequent allocations scan free regions instead of re-probing the same 64 busy slots.
-            self.cursor = (start + TINY_CONST_PROBE_LIMIT) & (num_slots - 1);
+        if (!ctx.dev.info.has_unified_memory) return null;
+        const ring_bytes = slot_bytes * num_slots;
+        const b = ext.Buffer.allocWithHoldContext(ctx.dev, ring_bytes, ctx.holdContext()) catch return null;
+        if (b.ptr == null) {
+            var tmp = b;
+            tmp.deinit();
             return null;
         }
+        const slots = std.heap.c_allocator.alloc(bool, num_slots) catch {
+            var tmp = b;
+            tmp.deinit();
+            return null;
+        };
+        @memset(slots, false);
+        const core = std.heap.c_allocator.create(ConstRingCore) catch {
+            std.heap.c_allocator.free(slots);
+            var tmp = b;
+            tmp.deinit();
+            return null;
+        };
+        ctx.queue.makeBufferResident(b.raw);
+        ctx.queue.commitResidency();
+        core.* = .{
+            .buf = b,
+            .slot_bytes = slot_bytes,
+            .num_slots = num_slots,
+            .slot_in_use = slots,
+        };
+        return core;
+    }
 
-        fn releaseSlot(self: *Self, slot_idx: u16) void {
+    fn destroyCore(self: *ConstRingCore) void {
+        if (comptime @import("builtin").is_test) {
+            if (g_test_const_ring_destroy_hook.load(.acquire)) |hook| hook();
+        }
+        if (self.buf) |*b| {
+            // Residency was already evicted on owner teardown (`closeAndRelease`), so this drops
+            // only the backing buffer without touching any queue.
+            b.deinit();
+            self.buf = null;
+        }
+        std.heap.c_allocator.free(self.slot_in_use);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+        if (comptime @import("builtin").is_test) {
+            const bytes: [*]u8 = @ptrCast(self);
+            @memset(bytes[0..@sizeOf(ConstRingCore)], 0xDD);
+            return;
+        }
+        std.heap.c_allocator.destroy(self);
+    }
+
+    pub fn isPoisonedForTest(self: *const ConstRingCore) bool {
+        comptime {
+            if (!@import("builtin").is_test) @compileError("isPoisonedForTest is test-only");
+        }
+        const bytes: [*]const u8 = @ptrCast(self);
+        for (bytes[0..@min(16, @sizeOf(ConstRingCore))]) |b| {
+            if (b != 0xDD) return false;
+        }
+        return true;
+    }
+
+    fn closeAndRelease(self: *ConstRingCore, ctx: *root.Context) void {
+        std.debug.assert(ctx.holdContext().inflightHandlers() == 0);
+        var destroy_now = false;
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (self.buf) |*b| {
+                ctx.queue.evictBufferResident(b.raw);
+                ctx.queue.commitResidency();
+            }
+            self.closed = true;
+            std.debug.assert(self.live > 0);
+            self.live -= 1;
+            destroy_now = (self.live == 0);
+        }
+        if (destroy_now) self.destroyCore();
+    }
+
+    fn allocSlot(self: *ConstRingCore) ?TinyConstSlot {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.closed) return null;
+        const b = self.buf orelse return null;
+        const base_ptr = b.ptr orelse return null;
+        const mask = self.num_slots - 1;
+        const start = self.cursor;
+        var probe: usize = 0;
+        while (probe < TINY_CONST_PROBE_LIMIT) : (probe += 1) {
+            const idx = (start + probe) & mask;
+            if (!self.slot_in_use[idx]) {
+                self.slot_in_use[idx] = true;
+                self.live += 1;
+                self.cursor = (idx + 1) & mask;
+                const off = idx * self.slot_bytes;
+                return .{
+                    .slot_idx = @intCast(idx),
+                    .byte_offset = off,
+                    .mtl_buf = b.raw,
+                    .host_ptr = base_ptr + off,
+                };
+            }
+        }
+        // Advance cursor past a contiguous pinned/in-flight block so immediate retry and
+        // subsequent allocations scan free regions instead of re-probing the same 64 busy slots.
+        self.cursor = (start + TINY_CONST_PROBE_LIMIT) & mask;
+        return null;
+    }
+
+    fn releaseSlot(self: *ConstRingCore, slot_idx: u16) void {
+        var destroy_now = false;
+        {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             const idx: usize = slot_idx;
-            if (idx < num_slots) {
+            if (idx < self.num_slots) {
                 self.slot_in_use[idx] = false;
             }
+            std.debug.assert(self.live > 0);
+            self.live -= 1;
+            destroy_now = self.closed and (self.live == 0);
         }
-    };
-}
-
-const TinyConstRing = ConstRing(TINY_CONST_SLOT_BYTES, TINY_CONST_NUM_SLOTS);
-const MedConstRing = ConstRing(MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
+        if (destroy_now) self.destroyCore();
+    }
+};
 
 const InflightCb = struct {
     epoch: u64 = EPOCH_NONE,
@@ -854,7 +917,8 @@ const ActiveStream = struct {
     queue: ext.Stream = undefined,
     residency_stream: ?ext.Stream = null,
     event: ext.Event = undefined,
-    hold_ctx: ?*ext.HoldContext = null,
+    hold_ctx: *ext.HoldContext = undefined,
+    owns_test_hold_ctx: bool = false,
     next_epoch_counter: std.atomic.Value(u64) = .init(EPOCH_NONE),
     open: OpenSlot = .none,
     open_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
@@ -896,7 +960,7 @@ const ActiveStream = struct {
         queue: ext.Stream,
         residency_stream: ?ext.Stream,
         event: ext.Event,
-        hold_ctx: ?*ext.HoldContext,
+        hold_ctx: *ext.HoldContext,
     ) void {
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
@@ -904,6 +968,7 @@ const ActiveStream = struct {
         self.residency_stream = residency_stream;
         self.event = event;
         self.hold_ctx = hold_ctx;
+        self.owns_test_hold_ctx = false;
         self.next_epoch_counter = .init(EPOCH_NONE);
         self.open = .none;
         self.open_epoch = .init(EPOCH_NONE);
@@ -940,6 +1005,16 @@ const ActiveStream = struct {
         self.session_total_dispatches = 0;
     }
 
+    /// P15 debug check: caller contract forbids leaving an `.external` session open across teardown.
+    fn assertNoExternalOpenForTeardown(self: *ActiveStream) void {
+        if (comptime @import("builtin").mode == .debug) {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            const is_ext = (self.open == .external);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            std.debug.assert(!is_ext);
+        }
+    }
+
     /// Precondition: the owning `Context` / `Runtime` has already synced streams terminal and
     /// drained all in-flight handlers via `HoldContext.waitForInflightHandlers()`.
     fn deinit(self: *ActiveStream) void {
@@ -948,9 +1023,7 @@ const ActiveStream = struct {
         _ = std.c.pthread_mutex_unlock(&self.mu);
 
         std.debug.assert(self.handled_through.load(.acquire) >= self.submitted_epoch.load(.acquire));
-        if (self.hold_ctx) |hc| {
-            std.debug.assert(hc.inflightHandlers() == 0);
-        }
+        std.debug.assert(self.hold_ctx.inflightHandlers() == 0);
 
         self.failed_epochs.deinit(std.heap.c_allocator);
         _ = std.c.pthread_cond_destroy(&self.handler_cv);
@@ -1911,9 +1984,9 @@ const ActiveStream = struct {
 
 const Runtime = struct {
     ctx: root.Context,
-    pool: root.pool.SlabPool,
-    tiny_ring: TinyConstRing,
-    med_ring: MedConstRing,
+    pool: *root.pool.SlabPool,
+    tiny_ring: ?*ConstRingCore = null,
+    med_ring: ?*ConstRingCore = null,
     streams: [MAX_GPU_STREAMS]ActiveStream,
     shutting_down: std.atomic.Value(bool),
     // MLX's allocator limits. Each setter stores the new value and returns the previous one.
@@ -1923,13 +1996,13 @@ const Runtime = struct {
     fn initInPlace(self: *Runtime, ctx_val: root.Context) ext.Error!void {
         self.ctx = ctx_val;
         errdefer self.ctx.deinit();
-        self.pool = try root.pool.SlabPool.initWithHoldContext(std.heap.c_allocator, self.ctx.dev, self.ctx.queue, self.ctx.holdContext());
-        errdefer self.pool.deinit();
+        self.pool = try self.ctx.createPool(std.heap.c_allocator);
+        errdefer self.pool.closeAndRelease();
         _ = self.pool.warmBufferPool(root.pool.resolveDefaultWarmPoolBytes());
-        self.tiny_ring.initInPlace(&self.ctx);
-        errdefer self.tiny_ring.deinit();
-        self.med_ring.initInPlace(&self.ctx);
-        errdefer self.med_ring.deinit();
+        self.tiny_ring = ConstRingCore.create(&self.ctx, TINY_CONST_SLOT_BYTES, TINY_CONST_NUM_SLOTS);
+        errdefer if (self.tiny_ring) |tr| tr.closeAndRelease(&self.ctx);
+        self.med_ring = ConstRingCore.create(&self.ctx, MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
+        errdefer if (self.med_ring) |mr| mr.closeAndRelease(&self.ctx);
         self.shutting_down = .init(false);
         const memory_default = defaultMemoryLimit(self.ctx.dev.info.recommended_working_set_bytes);
         self.memory_limit = .init(memory_default);
@@ -1941,10 +2014,9 @@ const Runtime = struct {
             self.ctx.queue,
             self.ctx.queue,
             self.pool.event,
-            self.ctx.hold_ctx,
+            self.ctx.holdContext(),
         );
         self.pool.setBackpressure(
-            self.ctx.hold_ctx,
             &g_active_bytes,
             &self.memory_limit,
             self,
@@ -1959,23 +2031,54 @@ const Runtime = struct {
         self.streams[0].flushAsync() catch {};
     }
 
-    fn deinitInPlace(self: *Runtime) void {
-        root.lifecycle.hold.dumpMemDiagOnce();
-        self.pool.setBackpressure(null, null, null, null, null);
-        // 1. Stop new commits.
+    fn quiesceForTeardown(self: *Runtime) void {
+        // 1. Clear backpressure, stop new commits, and debug-assert no `.external` session is
+        //    still open across teardown (P15).
+        self.pool.setBackpressure(null, null, null, null);
         self.shutting_down.store(true, .release);
-        // 2. Sync all streams terminal.
+        for (&self.streams) |*st| {
+            st.assertNoExternalOpenForTeardown();
+        }
+        // 2. Sync all streams terminal while the owner gate is still open.
         self.syncAllStreamsTerminal();
-        // 3. The ONE Context-wide handler wait BEFORE destroying ANY stream, ring, pool,
-        //    wrap, pipeline, queue, or device primitive.
+        // 3. Close the owner gate (blocks until any active `withOwner` exits, and refuses all
+        //    subsequent `withOwner` / `beginHandler` entries).
+        self.ctx.holdContext().closeOwner();
+        // 4. Wait for every completion handler admitted before step 3.
         self.ctx.waitForInflightHandlers();
+    }
 
-        // 4. Destroy stream, rings, slab pool, and Context (which unrefs HoldContext last).
+    fn finishDestroyAfterQuiesce(self: *Runtime) void {
+        // 5. Dump `[qs-mem-diag]` once per Runtime after all handlers have drained.
+        root.lifecycle.hold.dumpMemDiagForRuntime();
+        // 6. Destroy stream, ring cores, MemPool core, and Context (owner teardown).
         self.streams[0].deinit();
-        self.med_ring.deinit();
-        self.tiny_ring.deinit();
-        self.pool.deinit();
+        if (self.med_ring) |mr| {
+            mr.closeAndRelease(&self.ctx);
+            self.med_ring = null;
+        }
+        if (self.tiny_ring) |tr| {
+            tr.closeAndRelease(&self.ctx);
+            self.tiny_ring = null;
+        }
+        self.pool.closeAndRelease();
         self.ctx.deinit();
+    }
+
+    fn deinitInPlace(self: *Runtime) void {
+        self.quiesceForTeardown();
+        self.finishDestroyAfterQuiesce();
+    }
+
+    fn destroyHeap(self: *Runtime) void {
+        if (comptime @import("builtin").is_test) {
+            // Poison and quarantine destroyed Runtimes in test builds so any UAF traps
+            // deterministically instead of silently reading reused heap memory.
+            const bytes: [*]u8 = @ptrCast(self);
+            @memset(bytes[0..@sizeOf(Runtime)], 0xDD);
+            return;
+        }
+        std.heap.c_allocator.destroy(self);
     }
 
     fn syncAllStreamsTerminal(self: *Runtime) void {
@@ -2141,7 +2244,7 @@ pub fn initBackend(kind: ext.BackendKind) ext.Error!void {
     g_rt = next;
     if (old_opt) |old| {
         old.deinitInPlace();
-        std.heap.c_allocator.destroy(old);
+        old.destroyHeap();
     }
 }
 
@@ -2151,7 +2254,28 @@ pub fn shutdown() void {
     if (g_rt) |old| {
         g_rt = null;
         old.deinitInPlace();
-        std.heap.c_allocator.destroy(old);
+        old.destroyHeap();
+    }
+}
+
+/// T01 unified shutdown sequence under `g_mu`:
+/// 1. Global registry CAS (`Busy`/`Closed` leaves both registry and Runtime untouched).
+/// 2. Runtime quiesce (`syncAllStreamsTerminal` -> `closeOwner` -> `waitForInflightHandlers`).
+/// 3. Global registry content teardown (`deinit_fn(userdata)` runs strictly after all Runtime CBs).
+/// 4. Runtime resource destruction.
+pub fn shutdownWithGlobalRegistry() ext.Error!void {
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    try ext.beginShutdownGlobalRegistry();
+    const old_opt = g_rt;
+    g_rt = null;
+    if (old_opt) |old| {
+        old.quiesceForTeardown();
+    }
+    ext.finishShutdownGlobalRegistry();
+    if (old_opt) |old| {
+        old.finishDestroyAfterQuiesce();
+        old.destroyHeap();
     }
 }
 
@@ -2170,16 +2294,12 @@ const Storage = union(enum) {
     empty: void,
     pooled_buf: struct {
         pb: root.pool.PooledBuf,
-        rt: *Runtime,
+        pool: *root.pool.SlabPool,
     },
     tiny_const: struct {
         slot_idx: u16,
         tier: u8 = 0,
-        rt: *Runtime,
-    },
-    owned_buf: struct {
-        buf: ext.Buffer,
-        rt: ?*Runtime = null,
+        ring: *ConstRingCore,
     },
     arena_ref: void,
     view_of: *ArrayBox,
@@ -2188,7 +2308,6 @@ const Storage = union(enum) {
         dtor: ?*const fn (?*anyopaque) callconv(.c) void,
         wrapped_raw: ?*anyopaque,
         vt: *const ext.backend.VTable,
-        rt: ?*Runtime,
     },
 };
 
@@ -2196,7 +2315,7 @@ pub const ArrayBox = struct {
     hold: ext.Hold = ext.Hold.initFallback(ArrayBox.dropHold),
     use_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
     write_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
-    resident_rt: std.atomic.Value(?*Runtime) = .init(null),
+    resident: std.atomic.Value(bool) = .init(false),
     tensor: ext.Tensor = .{},
     strides_u: [ext.types.MAX_DIMS]usize = @splat(0),
     storage: Storage = .empty,
@@ -2226,25 +2345,21 @@ pub const ArrayBox = struct {
         return false;
     }
 
-    /// Lazily wires `.managed_payload` (mmap'd model weights) and `.owned_buf` buffers into
-    /// the queue's `MTLResidencySet` on first GPU touch (zero per-CB IOGPU re-wiring, zero
-    /// wiring of CPU-only mmap tables like PLE n-gram). Single atomic load on subsequent hits.
+    /// Lazily wires `.managed_payload` (mmap'd model weights) buffers into the owning queue's
+    /// `MTLResidencySet` through `HoldContext.addResident` (owner-gated via `withOwner`, P18) on
+    /// first GPU touch (zero per-CB IOGPU re-wiring, zero wiring of CPU-only mmap tables like PLE
+    /// n-gram). Single atomic load on subsequent hits; safely skips after owner teardown.
     fn ensureGpuResident(self: *ArrayBox) void {
-        if (self.resident_rt.load(.acquire) != null) return;
+        if (self.resident.load(.acquire)) return;
         switch (self.storage) {
             .managed_payload => |m| {
                 const raw = m.wrapped_raw orelse return;
-                const rt = m.rt orelse return;
                 if (self.tensor.nbytes() == 0 or self.tensor.nbytes() > WEIGHT_RESIDENCY_MAX_BYTES) return;
-                if (self.resident_rt.cmpxchgStrong(null, rt, .acq_rel, .acquire) == null) {
-                    rt.ctx.makeBufferResident(raw);
-                }
-            },
-            .owned_buf => |ob| {
-                const rt = ob.rt orelse return;
-                if (ob.buf.len == 0 or ob.buf.len > WEIGHT_RESIDENCY_MAX_BYTES) return;
-                if (self.resident_rt.cmpxchgStrong(null, rt, .acq_rel, .acquire) == null) {
-                    rt.ctx.makeBufferResident(ob.buf.raw);
+                if (!self.hold.ctx.hasOwnerResidency()) return;
+                if (self.resident.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+                    if (!self.hold.ctx.addResident(raw)) {
+                        self.resident.store(false, .release);
+                    }
                 }
             },
             else => {},
@@ -2285,8 +2400,8 @@ pub const ArrayBox = struct {
 
     /// Final resource drop when `hold.refs` reaches 0 (either on the caller thread when GPU-idle,
     /// or inside a Metal command-buffer completion handler). Takes leaf locks only (`pool.mu`,
-    /// ring `mu`, or `residency_mu -> rs->mu`; never `hc.mu` and never `g_rt`) and never waits on
-    /// the GPU.
+    /// ring `mu`, or owner-gated `withOwner -> rs->mu`; never `hc.mu` and never `g_rt`), holds no
+    /// raw `*Runtime`, and never waits on the GPU.
     fn dropHold(h: *ext.Hold) void {
         const self: *ArrayBox = @fieldParentPtr("hold", h);
         switch (self.storage) {
@@ -2294,28 +2409,13 @@ pub const ArrayBox = struct {
             .view_of => |parent| parent.release(),
             .pooled_buf => |p| {
                 noteFreeBytes(p.pb.capacity);
-                p.rt.pool.release(p.pb);
+                p.pool.release(p.pb);
             },
-            .tiny_const => |tc| {
-                if (tc.tier == 1) {
-                    tc.rt.med_ring.releaseSlot(tc.slot_idx);
-                } else {
-                    tc.rt.tiny_ring.releaseSlot(tc.slot_idx);
-                }
-            },
-            .owned_buf => |*ob| {
-                if (self.resident_rt.load(.acquire)) |res_rt| {
-                    res_rt.ctx.evictBufferResident(ob.buf.raw);
-                    res_rt.ctx.commitResidency();
-                }
-                noteFreeBytes(ob.buf.len);
-                ob.buf.deinit();
-            },
+            .tiny_const => |tc| tc.ring.releaseSlot(tc.slot_idx),
             .managed_payload => |m| {
                 if (m.wrapped_raw) |raw| {
-                    if (self.resident_rt.load(.acquire)) |res_rt| {
-                        res_rt.ctx.evictBufferResident(raw);
-                        res_rt.ctx.commitResidency();
+                    if (self.resident.load(.acquire)) {
+                        self.hold.ctx.evictResident(raw);
                     }
                     m.vt.bufferRelease(raw);
                 }
@@ -2398,7 +2498,7 @@ fn wrapPooledBox(
     box.* = .{
         .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
         .tensor = t,
-        .storage = .{ .pooled_buf = .{ .pb = pb, .rt = rt } },
+        .storage = .{ .pooled_buf = .{ .pb = pb, .pool = rt.pool } },
     };
     // Rule 2 (V2): CB binds retain the slab's own `BufferHold`, while `ArrayBox.dropHold` returns
     // the slab to MemPool immediately at CPU refcount 0 for same-stream timeline FIFO reuse.
@@ -2509,7 +2609,7 @@ fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, w
         const rb = b.rootBox();
         rb.ensureGpuResident();
         switch (rb.storage) {
-            .tiny_const, .pooled_buf, .owned_buf, .managed_payload => {
+            .tiny_const, .pooled_buf, .managed_payload => {
                 if (rb.storage == .managed_payload) {
                     sess.capture_saw_managed_read = true;
                     if (isWriteInputSlot(write_mask, idx)) {
@@ -2944,7 +3044,6 @@ pub const NativeDirectSession = struct {
 /// `NativeGraph.deinit` when idle, or the last replay CB's completion handler).
 const GraphResources = struct {
     hold: ext.Hold,
-    rt: *Runtime,
     exec_arena: ?ext.Arena = null,
     const_arena: ?ext.Arena = null,
     retained_boxes: std.ArrayListUnmanaged(*ArrayBox) = .empty,
@@ -2953,19 +3052,13 @@ const GraphResources = struct {
         const self: *GraphResources = @fieldParentPtr("hold", h);
         for (self.retained_boxes.items) |rb| rb.release();
         self.retained_boxes.deinit(std.heap.c_allocator);
-        var evicted = false;
         if (self.exec_arena) |*ea| {
-            self.rt.ctx.evictBufferResident(ea.buf.raw);
-            evicted = true;
+            self.hold.ctx.evictResident(ea.buf.raw);
             ea.deinit();
         }
         if (self.const_arena) |*ca| {
-            self.rt.ctx.evictBufferResident(ca.buf.raw);
-            evicted = true;
+            self.hold.ctx.evictResident(ca.buf.raw);
             ca.deinit();
-        }
-        if (evicted) {
-            self.rt.ctx.commitResidency();
         }
         std.heap.c_allocator.destroy(self);
     }
@@ -3014,6 +3107,10 @@ pub const NativeGraph = struct {
     ext_write_has_managed: bool = false,
     retained_is_write: std.ArrayListUnmanaged(bool) = .empty,
     cap_state: ?*CaptureState = null,
+    /// Test-only: records the last `exec_arena.buf.raw` created inside `finalizeCapture` so
+    /// T13 / G5 can probe `MTLResidencySet` membership directly with `residencyContainsForTest`.
+    last_exec_arena_raw_for_test: if (@import("builtin").is_test) ?*anyopaque else void =
+        if (@import("builtin").is_test) null else {},
 
     pub fn init(allocator: std.mem.Allocator) NativeGraph {
         return .{
@@ -3111,7 +3208,7 @@ pub const NativeGraph = struct {
         };
         cs.rec_enc.attachRecorder(&self.graph);
 
-        rt.ctx.makeBufferResident(cs.const_arena.?.buf.raw);
+        _ = rt.ctx.holdContext().addResident(cs.const_arena.?.buf.raw);
 
         const const_ar_ptr: *ext.Arena = &cs.const_arena.?;
         cs.session = .{
@@ -3173,9 +3270,8 @@ pub const NativeGraph = struct {
         cs.in_bufs.deinit(self.allocator);
         cs.allocs.deinit(std.heap.c_allocator);
         if (cs.const_arena) |*ca| {
-            if (self.rt) |rt| {
-                rt.ctx.evictBufferResident(ca.buf.raw);
-                rt.ctx.commitResidency();
+            if (ca.buf.ownerHold()) |h| {
+                h.ctx.evictResident(ca.buf.raw);
             }
             ca.deinit();
             cs.const_arena = null;
@@ -3210,9 +3306,8 @@ pub const NativeGraph = struct {
             cs.in_bufs.deinit(self.allocator);
             cs.allocs.deinit(std.heap.c_allocator);
             if (cs.const_arena) |*ca| {
-                if (self.rt) |rt| {
-                    rt.ctx.evictBufferResident(ca.buf.raw);
-                    rt.ctx.commitResidency();
+                if (ca.buf.ownerHold()) |h| {
+                    h.ctx.evictResident(ca.buf.raw);
                 }
                 ca.deinit();
                 cs.const_arena = null;
@@ -3383,14 +3478,16 @@ pub const NativeGraph = struct {
         const gr = std.heap.c_allocator.create(GraphResources) catch return ext.Error.OutOfMemory;
         gr.* = .{
             .hold = ext.Hold.init(GraphResources.dropHold, rt.ctx.holdContext()),
-            .rt = rt,
         };
         errdefer gr.hold.release();
 
         if (compacted_hw > 0) {
             const exec_ar = try rt.ctx.createArena(compacted_hw);
-            rt.ctx.makeBufferResident(exec_ar.buf.raw);
-            rt.ctx.commitResidency();
+            if (comptime @import("builtin").is_test) {
+                self.last_exec_arena_raw_for_test = exec_ar.buf.raw;
+            }
+            _ = gr.hold.ctx.addResident(exec_ar.buf.raw);
+            gr.hold.ctx.commitResident();
             const real_raw = exec_ar.buf.raw;
             const real_ptr = exec_ar.buf.ptr;
             for (self.graph.bindings.items) |*b| {
@@ -3406,7 +3503,7 @@ pub const NativeGraph = struct {
             }
             gr.exec_arena = exec_ar;
         } else {
-            rt.ctx.commitResidency();
+            gr.hold.ctx.commitResident();
         }
         // Any non-null copy-out / constant output spec points into `GraphResources`-owned buffers.
         for (self.out_specs.items) |*os| {
@@ -3588,32 +3685,6 @@ pub const NativeGraph = struct {
             }
         }
         return false;
-    }
-
-    pub fn replayOnEncoder(
-        self: *const NativeGraph,
-        enc: *ext.Encoder,
-        dynamic_inputs: []const mlx_array,
-    ) ext.Error!void {
-        if (self.direct_out_count > 0) return ext.Error.UnsupportedOperation;
-        var stack_pts: [128]ext.Tensor = undefined;
-        var heap_pts: ?[]ext.Tensor = null;
-        defer if (heap_pts) |hp| self.allocator.free(hp);
-        var stack_boxes: [128]*ArrayBox = undefined;
-        var heap_boxes: ?[]*ArrayBox = null;
-        defer if (heap_boxes) |hb| self.allocator.free(hb);
-        const resolved = try self.resolvePatchTensors(dynamic_inputs, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
-        if (self.enable_concurrent and self.hasUnmodeledReplayAlias(resolved.pts)) {
-            return ext.Error.UnsupportedOperation;
-        }
-        if (self.resources) |gr| {
-            try enc.addGraphHold(&gr.hold);
-        }
-        for (resolved.in_boxes) |ib| {
-            ib.rootBox().ensureGpuResident();
-            if (ib.tensor.owner) |oh| try enc.addHoldForBuf(oh, ib.tensor.mtl_buf);
-        }
-        try self.graph.replayWithMode(enc, resolved.pts, .scheduled);
     }
 
     /// Replays this `NativeGraph` directly into `ActiveStream`'s already-open concurrent
@@ -4463,9 +4534,9 @@ pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
     return prewarmPool(budget_bytes);
 }
 
-/// Eagerly register an array's underlying `.managed_payload` or `.owned_buf` GPU buffer into
-/// Metal's `MTLResidencySet` (respecting `WEIGHT_RESIDENCY_MAX_BYTES`), without waiting for
-/// first GPU dispatch. Follow with `commitResidency()` once after registering model weights.
+/// Eagerly register an array's underlying `.managed_payload` GPU buffer into Metal's
+/// `MTLResidencySet` (respecting `WEIGHT_RESIDENCY_MAX_BYTES`), without waiting for first GPU
+/// dispatch. Follow with `commitResidency()` once after registering model weights.
 pub fn makeArrayResident(arr: mlx_array) void {
     const box = boxFromArr(arr) orelse return;
     if (box.storage == .empty) return;
@@ -4478,7 +4549,7 @@ pub fn makeArrayResident(arr: mlx_array) void {
 /// weight slabs, and prewarmed pool slabs wired across idle/cool gaps before Request #1.
 pub fn commitResidency() void {
     if (g_rt) |rt| {
-        rt.ctx.commitResidency();
+        rt.ctx.holdContext().commitResident();
     }
 }
 
@@ -4631,29 +4702,27 @@ pub fn mlx_array_new_data(
         if (getRuntime()) |rt| {
             const use_med = (nb > TINY_CONST_MAX_BYTES);
             const tier: u8 = if (use_med) 1 else 0;
-            const slot_opt = if (use_med)
-                rt.med_ring.allocSlot()
-            else
-                rt.tiny_ring.allocSlot();
-            if (slot_opt) |slot| {
-                if (ext.Tensor.initContiguous(slot.mtl_buf, slot.byte_offset, slot.host_ptr, dims[0..nd], dt)) |tt| {
-                    if (nb > 0) {
-                        @memcpy(slot.host_ptr[0..nb], src_ptr.?[0..nb]);
+            if (if (use_med) rt.med_ring else rt.tiny_ring) |ring| {
+                if (ring.allocSlot()) |slot| {
+                    if (ext.Tensor.initContiguous(slot.mtl_buf, slot.byte_offset, slot.host_ptr, dims[0..nd], dt)) |tt| {
+                        if (nb > 0) {
+                            @memcpy(slot.host_ptr[0..nb], src_ptr.?[0..nb]);
+                        }
+                        const box = std.heap.c_allocator.create(ArrayBox) catch {
+                            ring.releaseSlot(slot.slot_idx);
+                            return .{ .ctx = null };
+                        };
+                        box.* = .{
+                            .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
+                            .tensor = tt,
+                            .storage = .{ .tiny_const = .{ .slot_idx = slot.slot_idx, .tier = tier, .ring = ring } },
+                        };
+                        box.tensor.owner = &box.hold;
+                        box.syncStridesU();
+                        return arrFromBox(box);
+                    } else |_| {
+                        ring.releaseSlot(slot.slot_idx);
                     }
-                    const box = std.heap.c_allocator.create(ArrayBox) catch {
-                        if (use_med) rt.med_ring.releaseSlot(slot.slot_idx) else rt.tiny_ring.releaseSlot(slot.slot_idx);
-                        return .{ .ctx = null };
-                    };
-                    box.* = .{
-                        .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
-                        .tensor = tt,
-                        .storage = .{ .tiny_const = .{ .slot_idx = slot.slot_idx, .tier = tier, .rt = rt } },
-                    };
-                    box.tensor.owner = &box.hold;
-                    box.syncStridesU();
-                    return arrFromBox(box);
-                } else |_| {
-                    if (use_med) rt.med_ring.releaseSlot(slot.slot_idx) else rt.tiny_ring.releaseSlot(slot.slot_idx);
                 }
             }
         } else |_| {}
@@ -4729,7 +4798,7 @@ pub fn mlx_array_new_data_managed_payload(
     box.* = .{
         .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
         .tensor = t,
-        .storage = .{ .managed_payload = .{ .payload = payload, .dtor = dtor, .wrapped_raw = raw, .vt = ctx.dev.vt, .rt = rt } },
+        .storage = .{ .managed_payload = .{ .payload = payload, .dtor = dtor, .wrapped_raw = raw, .vt = ctx.dev.vt } },
     };
     box.tensor.owner = &box.hold;
     box.syncStridesU();
@@ -5885,7 +5954,6 @@ fn isColContiguous(t: ext.Tensor) bool {
 fn boxBufferBytes(box: *ArrayBox) usize {
     const rb = box.rootBox();
     return switch (rb.storage) {
-        .owned_buf => |ob| @max(ob.buf.len, rb.tensor.nbytes()),
         .pooled_buf, .tiny_const, .arena_ref, .managed_payload => rb.tensor.nbytes(),
         .empty, .view_of => 0,
     };
@@ -12244,12 +12312,30 @@ pub const slice_a_test = struct {
 
     pub fn initInPlace(self: *EpochStream, queue: ext.Stream, event: ext.Event) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        self.initInPlace(queue, null, event, null);
+        const hc = try ext.HoldContext.createForQueue(
+            queue.raw,
+            queue.vt.residencyAdd,
+            queue.vt.residencyRemove,
+            queue.vt.residencyCommit,
+        );
+        self.initInPlace(queue, null, event, hc);
+        self.owns_test_hold_ctx = true;
     }
 
     pub fn initInPlaceWithHoldContext(self: *EpochStream, queue: ext.Stream, event: ext.Event, hold_ctx: ?*ext.HoldContext) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        self.initInPlace(queue, null, event, hold_ctx);
+        if (hold_ctx) |hc| {
+            self.initInPlace(queue, null, event, hc);
+        } else {
+            const hc = try ext.HoldContext.createForQueue(
+                queue.raw,
+                queue.vt.residencyAdd,
+                queue.vt.residencyRemove,
+                queue.vt.residencyCommit,
+            );
+            self.initInPlace(queue, null, event, hc);
+            self.owns_test_hold_ctx = true;
+        }
     }
 
     pub fn initInPlaceWithResidency(
@@ -12259,25 +12345,52 @@ pub const slice_a_test = struct {
         event: ext.Event,
     ) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        self.initInPlace(queue, residency_stream, event, null);
+        const hc = try ext.HoldContext.createForQueue(
+            queue.raw,
+            queue.vt.residencyAdd,
+            queue.vt.residencyRemove,
+            queue.vt.residencyCommit,
+        );
+        self.initInPlace(queue, residency_stream, event, hc);
+        self.owns_test_hold_ctx = true;
     }
 
     pub fn exerciseConstRingForTest(ctx: *root.Context) bool {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        var ring: ConstRing(256, 8) = .{};
-        ring.initInPlace(ctx);
-        const allocated = (ring.buf != null);
-        ring.deinit();
-        return allocated;
+        const ring = ConstRingCore.create(ctx, 256, 8) orelse return false;
+        ring.closeAndRelease(ctx);
+        return true;
+    }
+
+    pub fn createConstRingCoreForTest(ctx: *root.Context, slot_bytes: usize, num_slots: usize) ?*ConstRingCore {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        return ConstRingCore.create(ctx, slot_bytes, num_slots);
+    }
+
+    pub fn allocConstRingSlotForTest(core: *ConstRingCore) ?u16 {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const s = core.allocSlot() orelse return null;
+        return s.slot_idx;
+    }
+
+    pub fn releaseConstRingSlotForTest(core: *ConstRingCore, slot_idx: u16) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        core.releaseSlot(slot_idx);
+    }
+
+    pub fn closeConstRingCoreForTest(core: *ConstRingCore, ctx: *root.Context) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        core.closeAndRelease(ctx);
     }
 
     pub fn exerciseRuntimeInitResidencyForTest(ctx_val: root.Context) ext.Error!?ext.Stream {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         const rt = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
-        defer std.heap.c_allocator.destroy(rt);
         try rt.initInPlace(ctx_val);
-        defer rt.deinitInPlace();
-        return rt.streams[0].residency_stream;
+        const res = rt.streams[0].residency_stream;
+        rt.deinitInPlace();
+        rt.destroyHeap();
+        return res;
     }
 
     pub fn createHeadlessRuntimeForTest(ctx_val: root.Context) ext.Error!*Runtime {
@@ -12288,15 +12401,27 @@ pub const slice_a_test = struct {
         return rt;
     }
 
+    pub fn installGlobalHeadlessRuntimeForTest(ctx_val: root.Context) ext.Error!*Runtime {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        _ = std.c.pthread_mutex_lock(&g_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_mu);
+        std.debug.assert(g_rt == null);
+        const rt = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
+        errdefer std.heap.c_allocator.destroy(rt);
+        try rt.initInPlace(ctx_val);
+        g_rt = rt;
+        return rt;
+    }
+
     pub fn destroyHeadlessRuntimeForTest(rt: *Runtime) void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         rt.deinitInPlace();
-        std.heap.c_allocator.destroy(rt);
+        rt.destroyHeap();
     }
 
     pub fn runtimePoolForTest(rt: *Runtime) *root.pool.SlabPool {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        return &rt.pool;
+        return rt.pool;
     }
 
     /// Headless Rule-2 (V2) verification: invokes the real `wrapPooledBox` and binds
@@ -12322,9 +12447,11 @@ pub const slice_a_test = struct {
     pub fn deinit(self: *EpochStream) void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         self.syncTerminal();
-        const hc = self.hold_ctx orelse root.lifecycle.hold.fallbackContext();
+        const hc = self.hold_ctx;
+        const owns_hc = self.owns_test_hold_ctx;
         hc.waitForInflightHandlers();
         ActiveStream.deinit(self);
+        if (owns_hc) hc.destroy();
     }
 
     pub fn openEager(self: *EpochStream) ext.Error!u64 {
@@ -12532,6 +12659,13 @@ pub fn arrayTensorForTest(arr: mlx_array) ?ext.Tensor {
     return box.tensor;
 }
 
+/// Test-only helper: reports whether `arr`'s root box is marked GPU-resident (`P18` test).
+pub fn arrayIsResidentForTest(arr: mlx_array) bool {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const box = boxFromArr(arr) orelse return false;
+    return box.rootBox().resident.load(.acquire);
+}
+
 /// Test-only helper: returns the active Runtime's `Stream` (for residency probes).
 pub fn runtimeQueueForTest() ?ext.Stream {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
@@ -12560,7 +12694,8 @@ pub fn tinyConstSlotIdxForTest(arr: mlx_array) ?u16 {
 pub fn isTinyConstSlotInUseForTest(slot_idx: u16) bool {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const rt = g_rt orelse return false;
-    _ = std.c.pthread_mutex_lock(&rt.tiny_ring.mu);
-    defer _ = std.c.pthread_mutex_unlock(&rt.tiny_ring.mu);
-    return rt.tiny_ring.slot_in_use[slot_idx];
+    const ring = rt.tiny_ring orelse return false;
+    _ = std.c.pthread_mutex_lock(&ring.mu);
+    defer _ = std.c.pthread_mutex_unlock(&ring.mu);
+    return if (slot_idx < ring.num_slots) ring.slot_in_use[slot_idx] else false;
 }

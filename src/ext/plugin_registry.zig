@@ -1101,17 +1101,11 @@ pub const Registry = struct {
         self.phase_state.store(.frozen, .release);
     }
 
-    /// Fallible content teardown and deallocation (matches `qs_ext_shutdown`).
-    /// CASes `readers` from `0` to `CLOSED_BIT`; if any reader or build call is live, returns
-    /// `Error.Busy` without modifying or freeing any state. If already closed, returns `Error.Closed`.
-    /// On success: drops process-wide userdata holds (running `deinit_fn(userdata)` outside locks
-    /// only when a hold reaches 0), tears down `kernel_state`, releases image claims, and frees all
-    /// owned content containers without ever unloading mapped images.
-    /// Leaves `CLOSED_BIT` set permanently on both heap and global registries so late racing
-    /// readers and subsequent calls receive `Error.Closed` (rev 4 addendum 7b). For heap
-    /// registries, keeps `self` intact until infallible `deinit()` is called after all threads
-    /// that can reach `self` have joined.
-    pub fn shutdown(self: *Registry) Error!void {
+    /// Phase 1 of fallible registry shutdown (T01): CASes `readers` from `0` to `CLOSED_BIT`.
+    /// If any reader or build call is live, returns `Error.Busy` without modifying or freeing any
+    /// state. If already closed, returns `Error.Closed`. On success, caller MUST invoke
+    /// `finishShutdownContent()` (optionally after quiescing GPU streams/handlers first).
+    pub fn beginShutdown(self: *Registry) Error!void {
         clearLastRegistryError();
         if (self.readers.cmpxchgStrong(0, CLOSED_BIT, .acq_rel, .acquire)) |observed| {
             if ((observed & CLOSED_BIT) != 0) {
@@ -1121,6 +1115,14 @@ pub const Registry = struct {
             setLastRegistryErrorFmt("registry is busy: active readers prevent shutdown", .{});
             return Error.Busy;
         }
+    }
+
+    /// Phase 2 of registry shutdown (T01): drops userdata holds in LIFO order (running
+    /// `deinit_fn(userdata)` outside locks at zero), tears down `kernel_state`, releases image
+    /// ownership claims, and frees op entries without unloading mapped images.
+    /// Precondition: `beginShutdown()` succeeded on `self` (`readers == CLOSED_BIT`).
+    pub fn finishShutdownContent(self: *Registry) void {
+        std.debug.assert(self.readers.load(.acquire) == CLOSED_BIT);
 
         // 1. Drop userdata holds in LIFO order; run `deinit_fn(userdata)` outside locks at zero.
         const values = self.ops.values();
@@ -1147,6 +1149,12 @@ pub const Registry = struct {
 
         // 5. Both heap and global registries remain permanently CLOSED after `shutdown()` (rev 4
         //    addendum 7b). Heap registries are freed via `deinit()` after threads join.
+    }
+
+    /// Combined fallible content teardown and deallocation (for standalone/heap registries).
+    pub fn shutdown(self: *Registry) Error!void {
+        try self.beginShutdown();
+        self.finishShutdownContent();
     }
 
     /// Infallibly frees a heap-allocated `Registry` struct after `shutdown()` has succeeded and
@@ -1526,6 +1534,20 @@ pub fn globalRegistry() *Registry {
         };
     }
     return &g_reg.?;
+}
+
+/// Phase 1 of global registry teardown (T01): CASes `readers` from `0` to `CLOSED_BIT`.
+/// Returns `Error.Busy` if any reader is live or `Error.Closed` if already shut down.
+pub fn beginShutdownGlobalRegistry() Error!void {
+    const reg_ptr = globalRegistry();
+    try reg_ptr.beginShutdown();
+}
+
+/// Phase 2 of global registry teardown (T01): invokes plugin `deinit_fn`s and frees registry
+/// content strictly after `beginShutdownGlobalRegistry()` and Runtime GPU quiesce.
+pub fn finishShutdownGlobalRegistry() void {
+    const reg_ptr = globalRegistry();
+    reg_ptr.finishShutdownContent();
 }
 
 /// Tears down the global registry via `shutdown()`, returning `Error.Busy` if any reader is live

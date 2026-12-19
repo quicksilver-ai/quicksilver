@@ -261,6 +261,7 @@ const Walker = struct {
     has_name_rule: bool = false,
     has_position_rule: bool = false,
     has_fn_requires_rule: bool = false,
+    has_no_self_after_rmw_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -272,6 +273,8 @@ const Walker = struct {
     // Collected for `fn_requires` when `has_fn_requires_rule == true`.
     type_aliases: std.ArrayListUnmanaged(TypeAliasDecl) = .empty,
     pub_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
+    // Collected for `no_self_after_rmw` when `has_no_self_after_rmw_rule == true`.
+    all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn initTokenTables(self: *Walker) !void {
         if (!self.has_name_rule) return;
@@ -288,6 +291,7 @@ const Walker = struct {
         self.decl_names.deinit(self.scratch);
         self.type_aliases.deinit(self.scratch);
         self.pub_fns.deinit(self.scratch);
+        self.all_fns.deinit(self.scratch);
     }
 
     fn currentDeclAlloc(self: *const Walker) ![]u8 {
@@ -518,6 +522,18 @@ const Walker = struct {
                             .in_test = self.in_test,
                         });
                     }
+                    if (self.has_no_self_after_rmw_rule) {
+                        const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
+                        try self.all_fns.append(self.scratch, .{
+                            .proto_node = pair[0],
+                            .body_node = pair[1],
+                            .name_tok = ntok,
+                            .fn_name = try self.scratch.dupe(u8, fn_name),
+                            .decl_path = decl_path,
+                            .is_file_scope = is_file_scope,
+                            .in_test = self.in_test,
+                        });
+                    }
                 }
             },
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
@@ -581,7 +597,7 @@ const Walker = struct {
                                     try self.emitRowHit(ri, main_tok, bname, msg);
                                 }
                             },
-                            .names_only_in_owners, .no_binop_on_field, .fn_requires => {},
+                            .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw => {},
                         }
                     }
                 }
@@ -684,7 +700,105 @@ const Walker = struct {
                             }
                         }
                     },
-                    .no_builtin, .fn_requires => {},
+                    .forbid_names_in_decls => |spec| {
+                        var in_target_decl = false;
+                        for (spec.decls) |target_decl| {
+                            if (declMatches(cur_decl, target_decl)) {
+                                in_target_decl = true;
+                                break;
+                            }
+                        }
+                        if (in_target_decl and matchersMatch(spec.names, nt.name)) {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "forbidden name '{s}' inside restricted declaration '{s}'",
+                                .{ nt.name, cur_decl },
+                            );
+                            defer self.allocator.free(msg);
+                            try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
+                        }
+                    },
+                    .no_builtin, .fn_requires, .no_self_after_rmw => {},
+                }
+            }
+        }
+    }
+
+    fn evalNoSelfAfterRmwRules(self: *Walker) !void {
+        if (!self.has_no_self_after_rmw_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .no_self_after_rmw => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+            if (!row.include_tests and self.is_test_file) continue;
+
+            for (self.all_fns.items) |f| {
+                if (!row.include_tests and f.in_test) continue;
+                if (!listContains(spec.decls, f.decl_path)) continue;
+                const body = f.body_node orelse continue;
+
+                var sbuf: [2]Ast.Node.Index = undefined;
+                const stmts = self.tree.blockStatements(&sbuf, body) orelse continue;
+
+                var rmw_idx: ?usize = null;
+                for (stmts, 0..) |stmt, si| {
+                    if (subtreeContainsMethodAccess(self.tree, stmt, spec.rmw_method)) {
+                        rmw_idx = si;
+                        break;
+                    }
+                }
+                const start_after = (rmw_idx orelse {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "release function '{s}' missing atomic RMW '{s}'",
+                        .{ f.decl_path, spec.rmw_method },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.emitRowHitAtDecl(ri, f.name_tok, f.decl_path, spec.rmw_method, msg);
+                    continue;
+                }) + 1;
+
+                for (stmts[start_after..]) |stmt| {
+                    if (self.tree.fullIf(stmt)) |full_if| {
+                        if (isDropGuardCondition(self.tree, full_if.ast.cond_expr, spec.drop_guard_var)) {
+                            // Sole-drop branch (`if (prev_refs == 1) { ... }`): allow `then_expr`,
+                            // but still forbid `self` in `cond_expr` or any `else_expr`.
+                            if (findFirstIdentInSubtree(self.tree, full_if.ast.cond_expr, spec.receiver)) |bad_tok| {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "forbidden '{s}' access in post-RMW condition",
+                                    .{spec.receiver},
+                                );
+                                defer self.allocator.free(msg);
+                                try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                            }
+                            if (full_if.ast.else_expr.unwrap()) |else_node| {
+                                if (findFirstIdentInSubtree(self.tree, else_node, spec.receiver)) |bad_tok| {
+                                    const msg = try std.fmt.allocPrint(
+                                        self.allocator,
+                                        "forbidden '{s}' access in post-RMW else branch",
+                                        .{spec.receiver},
+                                    );
+                                    defer self.allocator.free(msg);
+                                    try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    if (findFirstIdentInSubtree(self.tree, stmt, spec.receiver)) |bad_tok| {
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "forbidden '{s}' access after release RMW outside '{s} == 1' drop branch",
+                            .{ spec.receiver, spec.drop_guard_var },
+                        );
+                        defer self.allocator.free(msg);
+                        try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                    }
                 }
             }
         }
@@ -1451,6 +1565,7 @@ pub fn checkBytes(
     var has_name_rule = false;
     var has_position_rule = false;
     var has_fn_requires_rule = false;
+    var has_no_self_after_rmw_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
@@ -1460,16 +1575,17 @@ pub fn checkBytes(
         if (!row.include_tests and is_test_file) continue;
         switch (row.rule) {
             .no_builtin => has_builtin_rule = true,
-            .names_only_in_owners => has_name_rule = true,
+            .names_only_in_owners, .forbid_names_in_decls => has_name_rule = true,
             .no_binop_on_field => {
                 has_name_rule = true;
                 has_position_rule = true;
             },
             .fn_requires => has_fn_requires_rule = true,
+            .no_self_after_rmw => has_no_self_after_rmw_rule = true,
         }
     }
 
-    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/fn_requires rules.
+    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/fn_requires/rmw rules.
     var walker: Walker = .{
         .allocator = allocator,
         .scratch = scratch,
@@ -1484,6 +1600,7 @@ pub fn checkBytes(
         .has_name_rule = has_name_rule,
         .has_position_rule = has_position_rule,
         .has_fn_requires_rule = has_fn_requires_rule,
+        .has_no_self_after_rmw_rule = has_no_self_after_rmw_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -1492,4 +1609,49 @@ pub fn checkBytes(
     try ast.walk(scratch, &tree, &walker, Walker);
     try walker.evalNameRules();
     try walker.evalFnRequiresRules();
+    try walker.evalNoSelfAfterRmwRules();
+}
+
+fn subtreeContainsMethodAccess(tree: *const Ast, node: Ast.Node.Index, method_name: []const u8) bool {
+    const first: usize = @intCast(tree.firstToken(node));
+    const last: usize = @intCast(tree.lastToken(node));
+    if (first >= tree.tokens.len) return false;
+    const end = @min(last + 1, tree.tokens.len);
+    var ti: usize = first;
+    while (ti + 1 < end) : (ti += 1) {
+        if (tree.tokenTag(@intCast(ti)) == .period and tree.tokenTag(@intCast(ti + 1)) == .identifier) {
+            if (std.mem.eql(u8, tree.tokenSlice(@intCast(ti + 1)), method_name)) return true;
+        }
+    }
+    return false;
+}
+
+fn findFirstIdentInSubtree(tree: *const Ast, node: Ast.Node.Index, ident_name: []const u8) ?Ast.TokenIndex {
+    const first: usize = @intCast(tree.firstToken(node));
+    const last: usize = @intCast(tree.lastToken(node));
+    if (first >= tree.tokens.len) return null;
+    const end = @min(last + 1, tree.tokens.len);
+    var ti: usize = first;
+    while (ti < end) : (ti += 1) {
+        const tok: Ast.TokenIndex = @intCast(ti);
+        if (tree.tokenTag(tok) == .identifier) {
+            // Skip `.field` names (`x.self`) — only match standalone identifier references.
+            if (ti > 0 and tree.tokenTag(@intCast(ti - 1)) == .period) continue;
+            if (std.mem.eql(u8, tree.tokenSlice(tok), ident_name)) return tok;
+        }
+    }
+    return null;
+}
+
+fn isDropGuardCondition(tree: *const Ast, cond: Ast.Node.Index, var_name: []const u8) bool {
+    if (tree.nodeTag(cond) != .equal_equal) return false;
+    const pair = tree.nodeData(cond).node_and_node;
+    const lhs = pair[0];
+    const rhs = pair[1];
+    const lhs_var = tree.nodeTag(lhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), var_name);
+    const rhs_one = tree.nodeTag(rhs) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "1");
+    if (lhs_var and rhs_one) return true;
+    const rhs_var = tree.nodeTag(rhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), var_name);
+    const lhs_one = tree.nodeTag(lhs) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "1");
+    return rhs_var and lhs_one;
 }

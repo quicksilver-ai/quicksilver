@@ -122,13 +122,13 @@ fn implBackendName(kind_u: u8) AbiError![*:0]const u8 {
 }
 
 fn implShutdown() AbiError!c_int {
-    // Close the global registry FIRST so a Busy return leaves both the frozen registry and the
-    // active mlx runtime untouched (no use-after-free window for live op readers).
-    ext.shutdownGlobalRegistry() catch |err| {
+    // T01 unified shutdown sequence under `g_mu`: registry CAS (`Busy` leaves everything
+    // untouched) -> Runtime stream/handler quiesce -> plugin `deinit_fn` content teardown ->
+    // Runtime destroy, so no in-flight GPU CB can read plugin userdata freed by `deinit_fn`.
+    mlx.shutdownWithGlobalRegistry() catch |err| {
         Err.setFmtIfEmpty("qs_ext_shutdown: {s}", .{@errorName(err)});
         return error.Failed;
     };
-    mlx.shutdown();
     return 0;
 }
 

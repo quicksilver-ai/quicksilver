@@ -39,6 +39,9 @@ const Error = types.Error;
 
 pub const DropFn = *const fn (*Hold) void;
 pub const TestEndHandlerHook = *const fn () void;
+pub const TestWithOwnerHook = *const fn () void;
+pub const ResidencyMutFn = *const fn (*anyopaque, *anyopaque) void;
+pub const ResidencyCommitFn = *const fn (*anyopaque) void;
 
 // Test-only hook invoked inside `HoldContext.endHandler` strictly between decrement+broadcast
 // and `pthread_mutex_unlock`, to verify teardown waits never race a still-locked mutex under TSan.
@@ -51,6 +54,20 @@ pub fn setTestEndHandlerHook(hook: ?TestEndHandlerHook) void {
     }
     g_test_end_handler_hook.store(hook, .release);
 }
+
+// Test-only hook invoked inside `HoldContext.withOwner` strictly after acquiring the reader
+// count and before calling `f(ctx)` (for H4 deterministic pause during `closeOwner`).
+var g_test_with_owner_hook: if (builtin.is_test) std.atomic.Value(?TestWithOwnerHook) else void =
+    if (builtin.is_test) .init(null) else {};
+
+pub fn setTestWithOwnerHookForTest(hook: ?TestWithOwnerHook) void {
+    comptime {
+        if (!builtin.is_test) @compileError("setTestWithOwnerHookForTest is test-only");
+    }
+    g_test_with_owner_hook.store(hook, .release);
+}
+
+threadlocal var tls_in_owner_section: u32 = 0;
 
 /// Intrusive atomic reference count and GPU in-use gate embedded in every GPU-visible resource.
 pub const Hold = struct {
@@ -256,12 +273,15 @@ pub const Hold = struct {
 /// `HoldContext` is the single owner of "handlers in flight": `inflight_handlers` is a plain
 /// `u32` accessed exclusively under `mu` with zero lock-free fast paths.
 pub const HoldContext = struct {
+    const OWNER_CLOSED: u32 = @as(u32, 1) << 31;
+    const OWNER_COUNT_MASK: u32 = ~OWNER_CLOSED;
+
+    /// Killable-reader owner gate (own cache line): MSB `OWNER_CLOSED` + 31-bit active reader count.
+    /// `withOwner` increments via CAS while CLOSED is clear; `closeOwner` sets CLOSED and waits
+    /// under `mu` until readers hit 0. Replaces `residency_mu` / `residency_open`.
+    owner_users: std.atomic.Value(u32) align(64) = .init(0),
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
-    /// Dedicated lock solely for the shutdown (`closeResidency`) / deferred-drop
-    /// (`evictResidencyIfOpen`) pair, ordered `residency_mu -> rs->mu`, so `hc.mu` stays a leaf.
-    residency_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    residency_open: bool = true,
     refs: std.atomic.Value(u32) = .init(1),
     is_static: bool = false,
     inflight_handlers: u32 = 0,
@@ -272,12 +292,53 @@ pub const HoldContext = struct {
     /// Bytes of MemPool-evicted/unpooled slabs still kept alive by in-flight CB holds
     /// (added before pool drop when `Hold.counted` is set, subtracted in `BufferHold.drop`).
     inflight_dead_bytes: std.atomic.Value(usize) = .init(0),
+    /// Owner queue handle & residency callbacks recorded once at `createForQueue` (Teardown Clause 1a).
+    /// Static fallback has `owner_queue_raw == null`.
+    owner_queue_raw: ?*anyopaque = null,
+    owner_residency_add: ?ResidencyMutFn = null,
+    owner_residency_remove: ?ResidencyMutFn = null,
+    owner_residency_commit: ?ResidencyCommitFn = null,
 
+    /// Production constructor binding this `HoldContext` to its single owning queue and residency
+    /// callbacks (Teardown Clause 1a/1c).
+    pub fn createForQueue(
+        queue_raw: *anyopaque,
+        add_fn: ?ResidencyMutFn,
+        remove_fn: ?ResidencyMutFn,
+        commit_fn: ?ResidencyCommitFn,
+    ) Error!*HoldContext {
+        registerDiagAtexit();
+        const hc = std.heap.c_allocator.create(HoldContext) catch return Error.OutOfMemory;
+        hc.* = .{
+            .owner_queue_raw = queue_raw,
+            .owner_residency_add = add_fn,
+            .owner_residency_remove = remove_fn,
+            .owner_residency_commit = commit_fn,
+        };
+        return hc;
+    }
+
+    /// Test-only constructor without an owner queue (unit tests that do not begin CBs or bind
+    /// queue residency). Production code MUST use `createForQueue`.
     pub fn create() Error!*HoldContext {
+        comptime {
+            if (!builtin.is_test) @compileError("HoldContext.create() without a queue is test-only; use createForQueue");
+        }
         registerDiagAtexit();
         const hc = std.heap.c_allocator.create(HoldContext) catch return Error.OutOfMemory;
         hc.* = .{};
         return hc;
+    }
+
+    pub fn matchesQueue(self: *const HoldContext, queue_raw: *anyopaque) bool {
+        return self.owner_queue_raw != null and self.owner_queue_raw.? == queue_raw;
+    }
+
+    pub fn hasOwnerResidency(self: *const HoldContext) bool {
+        return self.owner_queue_raw != null and
+            self.owner_residency_add != null and
+            self.owner_residency_remove != null and
+            self.owner_residency_commit != null;
     }
 
     pub fn retain(self: *HoldContext) void {
@@ -293,7 +354,6 @@ pub const HoldContext = struct {
         if (prev == 1) {
             _ = std.c.pthread_cond_destroy(&self.cv);
             _ = std.c.pthread_mutex_destroy(&self.mu);
-            _ = std.c.pthread_mutex_destroy(&self.residency_mu);
             std.heap.c_allocator.destroy(self);
         }
     }
@@ -312,32 +372,101 @@ pub const HoldContext = struct {
         return self.inflight_dead_bytes.load(.acquire);
     }
 
-    /// Called during `Context.deinit` strictly before releasing the queue/residency set so any
-    /// later foreign-CB `BufferHold.drop` skips residency eviction and never touches freed state.
-    pub fn closeResidency(self: *HoldContext) void {
-        _ = std.c.pthread_mutex_lock(&self.residency_mu);
-        self.residency_open = false;
-        _ = std.c.pthread_mutex_unlock(&self.residency_mu);
+    /// Sole entry gate for late paths touching owner state (Teardown Clause 1b, OG-1).
+    /// Increments `owner_users` via CAS while `OWNER_CLOSED` is clear, runs `f(ctx)`, and
+    /// decrements (waking `closeOwner` if closing and count hits 0). Returns `false` if closed.
+    /// Owner sections MUST NOT block on GPU, take `g_mu`, or invoke host callbacks (`dtor`/`deinit_fn`).
+    pub fn withOwner(self: *HoldContext, ctx: anytype, comptime f: fn (@TypeOf(ctx)) void) bool {
+        var cur = self.owner_users.load(.acquire);
+        while (true) {
+            if ((cur & OWNER_CLOSED) != 0) return false;
+            std.debug.assert((cur & OWNER_COUNT_MASK) < OWNER_COUNT_MASK);
+            if (self.owner_users.cmpxchgWeak(cur, cur + 1, .acquire, .acquire)) |observed| {
+                cur = observed;
+                continue;
+            }
+            break;
+        }
+        if (comptime builtin.mode == .debug) {
+            tls_in_owner_section += 1;
+        }
+        defer {
+            if (comptime builtin.mode == .debug) {
+                tls_in_owner_section -= 1;
+            }
+            const prev = self.owner_users.fetchSub(1, .acq_rel);
+            if ((prev & OWNER_CLOSED) != 0 and (prev & OWNER_COUNT_MASK) == 1) {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                _ = std.c.pthread_cond_broadcast(&self.cv);
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+            }
+        }
+        if (comptime builtin.is_test) {
+            if (g_test_with_owner_hook.load(.acquire)) |hook| hook();
+        }
+        f(ctx);
+        return true;
     }
 
-    /// Evict and commit a slab's residency entry iff the owning queue's residency state is still
-    /// open (ordered `residency_mu -> rs->mu`; never acquires `hc.mu`).
-    pub fn evictResidencyIfOpen(
-        self: *HoldContext,
-        queue_raw: *anyopaque,
-        buf_raw: *anyopaque,
-        remove_fn: *const fn (*anyopaque, *anyopaque) void,
-        commit_fn: *const fn (*anyopaque) void,
-    ) void {
-        _ = std.c.pthread_mutex_lock(&self.residency_mu);
-        if (self.residency_open) {
-            remove_fn(queue_raw, buf_raw);
-            commit_fn(queue_raw);
+    /// Idempotently closes the owner gate and blocks under `hc.mu` until all active `withOwner`
+    /// readers exit. Must NOT be called from inside a `withOwner` section (OG-1).
+    pub fn closeOwner(self: *HoldContext) void {
+        if (comptime builtin.mode == .debug) {
+            std.debug.assert(tls_in_owner_section == 0);
         }
-        _ = std.c.pthread_mutex_unlock(&self.residency_mu);
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        _ = self.owner_users.fetchOr(OWNER_CLOSED, .acq_rel);
+        while ((self.owner_users.load(.acquire) & OWNER_COUNT_MASK) > 0) {
+            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+        }
+    }
+
+    pub fn isOwnerClosed(self: *const HoldContext) bool {
+        return (self.owner_users.load(.acquire) & OWNER_CLOSED) != 0;
+    }
+
+    /// Late residency add gated by `withOwner` (Teardown Clause 1a/1b).
+    /// Returns `true` iff the owner gate was open and the queue supports residency.
+    /// Does not commit residency (caller batches via `commitResident()` or the next CB commit).
+    pub fn addResident(self: *HoldContext, buf_raw: *anyopaque) bool {
+        if (!self.hasOwnerResidency()) return false;
+        const AddArgs = struct { hc: *HoldContext, buf: *anyopaque };
+        return self.withOwner(AddArgs{ .hc = self, .buf = buf_raw }, struct {
+            fn run(a: AddArgs) void {
+                const q = a.hc.owner_queue_raw.?;
+                a.hc.owner_residency_add.?(q, a.buf);
+            }
+        }.run);
+    }
+
+    /// Late residency commit gated by `withOwner` (Teardown Clause 1a/1b).
+    pub fn commitResident(self: *HoldContext) void {
+        if (!self.hasOwnerResidency()) return;
+        const CommitArgs = struct { hc: *HoldContext };
+        _ = self.withOwner(CommitArgs{ .hc = self }, struct {
+            fn run(a: CommitArgs) void {
+                const q = a.hc.owner_queue_raw.?;
+                a.hc.owner_residency_commit.?(q);
+            }
+        }.run);
+    }
+
+    /// Late residency remove + commit gated by `withOwner` (Teardown Clause 1a/1b).
+    pub fn evictResident(self: *HoldContext, buf_raw: *anyopaque) void {
+        if (!self.hasOwnerResidency()) return;
+        const EvictArgs = struct { hc: *HoldContext, buf: *anyopaque };
+        _ = self.withOwner(EvictArgs{ .hc = self, .buf = buf_raw }, struct {
+            fn run(a: EvictArgs) void {
+                const q = a.hc.owner_queue_raw.?;
+                a.hc.owner_residency_remove.?(q, a.buf);
+                a.hc.owner_residency_commit.?(q);
+            }
+        }.run);
     }
 
     pub fn destroy(self: *HoldContext) void {
+        self.closeOwner();
         self.waitForInflightHandlers();
         self.unref();
     }
@@ -394,9 +523,16 @@ pub const HoldContext = struct {
         return self.faulted.load(.acquire);
     }
 
-    pub fn beginHandler(self: *HoldContext) u32 {
-        self.retain();
+    /// Admit a new in-flight completion handler under `hc.mu`.
+    /// Returns `null` if the owner gate is already `OWNER_CLOSED` (refusing late commits after
+    /// teardown begins, Teardown Clause 1b/1c — zero extra lock or atomic on the hot path).
+    pub fn beginHandler(self: *HoldContext) ?u32 {
         _ = std.c.pthread_mutex_lock(&self.mu);
+        if ((self.owner_users.load(.acquire) & OWNER_CLOSED) != 0) {
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            return null;
+        }
+        self.retain();
         self.inflight_handlers += 1;
         const depth = self.inflight_handlers;
         _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -700,7 +836,6 @@ pub const HoldList = struct {
 extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
 
 var g_diag_atexit_registered: std.atomic.Value(bool) = .init(false);
-var g_diag_dumped: std.atomic.Value(bool) = .init(false);
 var g_diag_dead_bytes_hwm: std.atomic.Value(usize) = .init(0);
 var g_diag_inflight_hwm: std.atomic.Value(u32) = .init(0);
 var g_diag_committed_cbs: std.atomic.Value(u64) = .init(0);
@@ -714,17 +849,20 @@ fn registerDiagAtexit() void {
 }
 
 fn dumpDiagOnceC() callconv(.c) void {
-    dumpMemDiagOnce();
+    dumpMemDiagForRuntime();
 }
 
-/// Print MemPool dead-bytes high-water and in-flight CB depth counters once at runtime teardown or
-/// process exit in non-test builds.
-pub fn dumpMemDiagOnce() void {
+/// Print MemPool dead-bytes high-water and in-flight CB depth counters for the current Runtime
+/// (called once per Runtime after `waitForInflightHandlers()`, and as an `atexit` fallback on
+/// abnormal exit without `mlx_shutdown`). Swaps counters to 0 so a re-initialized Runtime reports
+/// its own counters cleanly.
+pub fn dumpMemDiagForRuntime() void {
     if (comptime builtin.is_test) return;
-    const cbs = g_diag_committed_cbs.load(.monotonic);
-    const dead_hwm = g_diag_dead_bytes_hwm.load(.monotonic);
+    const cbs = g_diag_committed_cbs.swap(0, .monotonic);
+    const dead_hwm = g_diag_dead_bytes_hwm.swap(0, .monotonic);
+    const inflight_hwm = g_diag_inflight_hwm.swap(0, .monotonic);
+    const wait_cap = g_diag_wait_cap_blocks.swap(0, .monotonic);
     if (cbs == 0 and dead_hwm == 0) return;
-    if (g_diag_dumped.swap(true, .acq_rel)) return;
     const dead_mib = @as(f64, @floatFromInt(dead_hwm)) / (1024.0 * 1024.0);
     std.debug.print(
         "[qs-mem-diag] MemPool: dead_pinned_hwm={d:.1} MiB ({d} B) | CBs: committed={d} inflight_hwm={d} wait_cap_blocks={d}\n",
@@ -732,8 +870,8 @@ pub fn dumpMemDiagOnce() void {
             dead_mib,
             dead_hwm,
             cbs,
-            g_diag_inflight_hwm.load(.monotonic),
-            g_diag_wait_cap_blocks.load(.monotonic),
+            inflight_hwm,
+            wait_cap,
         },
     );
 }

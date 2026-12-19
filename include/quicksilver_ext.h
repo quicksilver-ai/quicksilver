@@ -56,12 +56,18 @@ typedef enum QsMathOrder {
 /* Bit (1u << 3) is reserved and forbidden: ops cannot override an existing name. */
 
 // Select active backend before first op (`QS_BACKEND_METAL`, `QS_BACKEND_CUDA`, `QS_BACKEND_HIP`, `QS_BACKEND_RDNA4_HSA`).
+// Existing arrays may be freed after `qs_ext_init_backend` returns (as on main), but an array free
+// must not run concurrently with `qs_ext_init_backend`.
 int qs_ext_init_backend(int backend_kind);
-// Close the global registry first, then shut down the active backend runtime only on success.
+// Close the global registry first, quiesce the active runtime streams and handlers, run plugin
+// `deinit` callbacks, and then destroy the runtime.
 // Concurrency contract: `qs_ext_register_op`, `qs_ext_freeze`, and `qs_ext_shutdown` must not
 // run concurrently with each other or with `qs_ext_invoke_op`; the caller serializes them
 // (normally one thread for setup and teardown). `deinit` runs once per `userdata` under that
-// contract.
+// contract and must not re-enter `qs_ext_shutdown` or `qs_ext_init_backend`.
+// Any caller session invoking plugin ops on a standalone Context must finish before
+// `qs_ext_shutdown`. Arrays may be freed after `qs_ext_shutdown` returns, but an array free must
+// not run concurrently with `qs_ext_shutdown`.
 // Returns 0 on success; -1 while readers are still live (leaving both the frozen registry and the
 // active runtime untouched so the call may be safely retried) or if already shut down.
 // On success, the global registry stays permanently Closed; subsequent registry calls

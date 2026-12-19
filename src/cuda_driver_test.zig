@@ -21,7 +21,7 @@ test "CUDA driver: allocations, copies, and NVRTC compile work; commits refuse c
     std.debug.print("CUDA device: {s}\n", .{dev.info.name()});
     var stream = try dev.createStream();
     defer stream.deinit();
-    const hc = try HoldContext.create();
+    const hc = try HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit);
     defer hc.destroy();
     var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();

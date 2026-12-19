@@ -124,7 +124,12 @@ pub const Context = struct {
         errdefer dev.deinit();
         var stream = try dev.createStream();
         errdefer stream.deinit();
-        const hold_ctx = try HoldContext.create();
+        const hold_ctx = try HoldContext.createForQueue(
+            stream.raw,
+            stream.vt.residencyAdd,
+            stream.vt.residencyRemove,
+            stream.vt.residencyCommit,
+        );
         return .{
             .allocator = allocator,
             .dev = dev,
@@ -136,14 +141,15 @@ pub const Context = struct {
     }
 
     pub fn deinit(self: *Context) void {
-        // Wait for every in-flight completion handler on this Context before freeing
-        // wraps, pipelines, queues, residency set, or device. Close residency under
-        // `residency_mu` strictly before freeing the queue so any foreign-CB slab drop
-        // running after shutdown skips residency eviction instead of touching freed state.
-        if (self.hold_ctx) |hc| hc.waitForInflightHandlers();
+        // Teardown order (S1): close owner gate FIRST (refusing new commits & draining active
+        // `withOwner` sections), wait for all admitted completion handlers, then free wraps,
+        // pipelines, queue, device, and finally drop the Context's HoldContext ref.
+        if (self.hold_ctx) |hc| {
+            hc.closeOwner();
+            hc.waitForInflightHandlers();
+        }
         self.wraps.deinit();
         self.pipelines.deinit();
-        if (self.hold_ctx) |hc| hc.closeResidency();
         self.queue.deinit();
         self.dev.deinit();
         if (self.hold_ctx) |hc| {
@@ -168,6 +174,12 @@ pub const Context = struct {
         return Arena.initWithHoldContext(self.dev, capacity_bytes, self.holdContext());
     }
 
+    /// Create a refcounted heap MemPool (`SlabPool`) bound exclusively to this `Context`'s
+    /// device, queue, and `HoldContext` (Teardown Clause 1a & Clause 2).
+    pub fn createPool(self: *Context, allocator: std.mem.Allocator) Error!*SlabPool {
+        return SlabPool.createForContext(allocator, self);
+    }
+
     pub fn makeBufferResident(self: *Context, buf_raw: *anyopaque) void {
         self.queue.makeBufferResident(buf_raw);
     }
@@ -181,13 +193,7 @@ pub const Context = struct {
     }
 
     pub fn invalidateExternalRange(self: *Context, ptr: *const anyopaque, nbytes: usize) void {
-        if (self.queue.supportsResidency()) {
-            const evict_fn = self.queue.vt.residencyRemove.?;
-            self.wraps.invalidateRangeWithCallback(ptr, nbytes, self.queue.raw, evict_fn);
-            self.queue.commitResidency();
-        } else {
-            self.wraps.invalidateRange(ptr, nbytes);
-        }
+        self.wraps.invalidateRange(ptr, nbytes, self.queue.supportsResidency());
     }
 
     pub fn allocBuffer(self: *Context, length: usize) Error!Buffer {

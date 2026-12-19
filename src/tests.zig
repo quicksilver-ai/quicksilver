@@ -1630,12 +1630,14 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expect(dev.supportsBufferPurge());
     try std.testing.expect(queue.supportsResidency());
 
+    const ctx_hc = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit);
     var ctx: qs.Context = .{
         .allocator = std.testing.allocator,
         .dev = dev,
         .queue = queue,
         .pipelines = qs.PipelineCache.init(std.testing.allocator),
-        .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.vt),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.vt, ctx_hc),
+        .hold_ctx = ctx_hc,
     };
     defer ctx.deinit();
 
@@ -1666,11 +1668,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expectEqual(@as(usize, 2), Rec.res_rem_calls);
     try std.testing.expectEqual(@as(usize, 2), Rec.res_commit_calls);
 
-    // 2. SlabPool warmSpecs, acquire, evictToLimitLocked, freeImmediateLocked, reapCompletedLocked,
-    //    clearCache, and deinit (with both completed cached and in-flight pending_free buffers).
-    const pool_hc = try qs.HoldContext.create();
-    defer pool_hc.destroy();
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, pool_hc);
+    // 2. MemPool (`SlabPool`) warmSpecs, acquire, evictToLimitLocked, clearCache, immediate
+    //    release when cache_limit == 0, and deinit (owner-teardown eviction + purge).
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, ctx.holdContext());
     const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
     const warmed = pool.warmSpecs(&warm_specs, 64 * 1024);
     try std.testing.expectEqual(@as(usize, 2 * 4096), warmed);
@@ -1734,19 +1734,21 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expect(!null_queue.supportsResidency());
     try std.testing.expectEqualStrings("", null_dev.archName(&arch_buf));
 
+    const null_hc = try qs.HoldContext.createForQueue(null_queue.raw, null_queue.vt.residencyAdd, null_queue.vt.residencyRemove, null_queue.vt.residencyCommit);
     var null_ctx: qs.Context = .{
         .allocator = std.testing.allocator,
         .dev = null_dev,
         .queue = null_queue,
         .pipelines = qs.PipelineCache.init(std.testing.allocator),
-        .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.null_vt),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.null_vt, null_hc),
+        .hold_ctx = null_hc,
     };
     defer null_ctx.deinit();
     _ = try null_ctx.wraps.wrapExternal(null_dev, backing.ptr, backing.len);
     null_ctx.invalidateExternalRange(backing.ptr, backing.len);
     try std.testing.expectEqual(@as(usize, 0), null_ctx.wraps.count());
 
-    var null_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, null_dev, null_queue, pool_hc);
+    var null_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, null_dev, null_queue, null_ctx.holdContext());
     const null_pb = try null_pool.acquire(4096);
     null_pool.release(null_pb);
     null_pool.clearCache();
@@ -1783,12 +1785,14 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
         try std.testing.expect(!p_queue.supportsResidency());
 
+        const p_hc = try qs.HoldContext.createForQueue(p_queue.raw, p_queue.vt.residencyAdd, p_queue.vt.residencyRemove, p_queue.vt.residencyCommit);
         var p_ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = p_dev,
             .queue = p_queue,
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, pvt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, pvt, p_hc),
+            .hold_ctx = p_hc,
         };
         defer p_ctx.deinit();
         p_ctx.makeBufferResident(ext_buf);
@@ -1798,7 +1802,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         p_ctx.invalidateExternalRange(backing.ptr, backing.len);
         try std.testing.expectEqual(@as(usize, 0), p_ctx.wraps.count());
 
-        var p_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, p_dev, p_queue, pool_hc);
+        var p_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, p_dev, p_queue, p_ctx.holdContext());
         const p_pb = try p_pool.acquire(4096);
         p_pool.release(p_pb);
         p_pool.clearCache();
@@ -2059,12 +2063,14 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .info = .{ .backend = vt.kind, .has_unified_memory = true },
         };
         const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
+        const hc_rt = try qs.HoldContext.createForQueue(queue.raw, vt.residencyAdd, vt.residencyRemove, vt.residencyCommit);
         const ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = dev,
             .queue = queue,
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, vt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, vt, hc_rt),
+            .hold_ctx = hc_rt,
         };
         const wired_opt = try qs.mlx.slice_a_test.exerciseRuntimeInitResidencyForTest(ctx);
         const wired = wired_opt orelse return error.TestUnexpectedResult;
@@ -4893,12 +4899,15 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             }
         }
         Counting.reset();
+        const step_hc = try qs.HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit);
+        defer step_hc.destroy();
         var ctx = qs.Context{
             .allocator = std.testing.allocator,
             .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
             .queue = stream,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.buffer.WrapCache.initWithVTable(std.testing.allocator, &Counting.vt),
+            .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Counting.vt, step_hc),
+            .hold_ctx = step_hc,
         };
         defer ctx.pipelines.deinit();
         defer ctx.wraps.deinit();
@@ -6384,12 +6393,16 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         };
     };
 
+    const fus_queue: qs.Stream = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) };
+    const fus_hc = try qs.HoldContext.createForQueue(fus_queue.raw, fus_queue.vt.residencyAdd, fus_queue.vt.residencyRemove, fus_queue.vt.residencyCommit);
+    defer fus_hc.destroy();
     var ctx = qs.Context{
         .allocator = std.testing.allocator,
         .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
-        .queue = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) },
+        .queue = fus_queue,
         .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
-        .wraps = qs.buffer.WrapCache.initWithVTable(std.testing.allocator, &Mock.vt_metal),
+        .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fus_hc),
+        .hold_ctx = fus_hc,
     };
     defer ctx.pipelines.deinit();
     defer ctx.wraps.deinit();
@@ -6553,12 +6566,16 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
 
     // 9. Flush-on-error: compile failure during `flushPending` aborts recording cleanly.
     {
+        const fresh_q: qs.Stream = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) };
+        const fresh_hc = try qs.HoldContext.createForQueue(fresh_q.raw, fresh_q.vt.residencyAdd, fresh_q.vt.residencyRemove, fresh_q.vt.residencyCommit);
+        defer fresh_hc.destroy();
         var fresh_ctx = qs.Context{
             .allocator = std.testing.allocator,
             .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
-            .queue = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) },
+            .queue = fresh_q,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.buffer.WrapCache.initWithVTable(std.testing.allocator, &Mock.vt_metal),
+            .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fresh_hc),
+            .hold_ctx = fresh_hc,
         };
         defer fresh_ctx.pipelines.deinit();
         defer fresh_ctx.wraps.deinit();

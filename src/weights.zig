@@ -215,7 +215,7 @@ pub const SafetensorsFile = struct {
     pub fn deinit(self: *SafetensorsFile, wraps: ?*buffer.WrapCache) void {
         if (wraps) |w| {
             if (self.data.len > 0) {
-                w.invalidateRange(@ptrCast(self.data.ptr), self.data.len);
+                w.invalidateRange(@ptrCast(self.data.ptr), self.data.len, w.hold_ctx.hasOwnerResidency());
             }
         }
         self.deinitEntriesOnly();

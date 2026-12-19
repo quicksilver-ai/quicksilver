@@ -808,14 +808,15 @@ test "slice A: S05 busy 128-slot ring records faulted old epoch without dropping
 // ── Test 5 (Residency rev 2.7 D3 Test 3a): 10,000 eager CBs through ring, 0 leaked slots ──
 
 test "slice A (D3 3a): 10,000 eager CBs through ring via completion thread leak zero state slots" {
-    const hc = try qs.HoldContext.create();
-    defer hc.destroy();
     const slots_before = qs.encoder.cmdStatesLiveCountForTest();
 
     var fake: FakeGpuBackend = .{ .auto_complete = true };
     defer fake.deinit();
+    const s = fake.stream();
+    const hc = try qs.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
+    defer hc.destroy();
     var st: sa.EpochStream = undefined;
-    try sa.initInPlaceWithHoldContext(&st, fake.stream(), fake.event(), hc);
+    try sa.initInPlaceWithHoldContext(&st, s, fake.event(), hc);
     defer sa.deinit(&st);
 
     const n_cbs: u64 = 10_000;
@@ -1129,11 +1130,12 @@ test "slice A: 5c teardown under pending handler waits until drained before free
         var fake: FakeGpuBackend = .{ .auto_complete = false };
         defer fake.deinit();
 
-        const hc = try ext.HoldContext.create();
+        const s = fake.stream();
+        const hc = try ext.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
         defer hc.destroy();
 
         const st = try std.heap.c_allocator.create(sa.EpochStream);
-        try sa.initInPlaceWithHoldContext(st, fake.stream(), fake.event(), hc);
+        try sa.initInPlaceWithHoldContext(st, s, fake.event(), hc);
 
         _ = try sa.openEager(st);
         try sa.flushAsync(st);
@@ -1183,11 +1185,12 @@ test "slice A: 5c teardown under pending handler waits until drained before free
         };
         defer fake.deinit();
 
-        const hc = try ext.HoldContext.create();
+        const s = fake.stream();
+        const hc = try ext.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
         defer hc.destroy();
 
         const st = try std.heap.c_allocator.create(sa.EpochStream);
-        try sa.initInPlaceWithHoldContext(st, fake.stream(), fake.event(), hc);
+        try sa.initInPlaceWithHoldContext(st, s, fake.event(), hc);
 
         _ = try sa.openEager(st);
         try sa.flushAsync(st);
@@ -1285,20 +1288,21 @@ test "slice A (D3 3b/3c): NOT_TERMINAL leaks holds & loses context without hangi
     // holds stay elevated, every touched HoldContext is permanently lost, the stream marks
     // epoch 2 handled and failed, and `sync` returns CommandBufferExecutionFailed without hanging.
     {
-        const hc_stream = try qs.HoldContext.create();
+        var fake: FakeGpuBackend = .{
+            .auto_complete = true,
+            .not_terminal_epoch = 2,
+        };
+        defer fake.deinit();
+        const s = fake.stream();
+        const hc_stream = try qs.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
         defer hc_stream.destroy();
         const hc_res = try qs.HoldContext.create();
         defer hc_res.destroy();
 
         var res = Res{ .hold = qs.Hold.init(Res.onDrop, hc_res) };
 
-        var fake: FakeGpuBackend = .{
-            .auto_complete = true,
-            .not_terminal_epoch = 2,
-        };
-        defer fake.deinit();
         var st: sa.EpochStream = undefined;
-        try sa.initInPlaceWithHoldContext(&st, fake.stream(), fake.event(), hc_stream);
+        try sa.initInPlaceWithHoldContext(&st, s, fake.event(), hc_stream);
         defer sa.deinit(&st);
 
         const ep1 = try sa.openEager(&st);
@@ -1333,20 +1337,21 @@ test "slice A (D3 3b/3c): NOT_TERMINAL leaks holds & loses context without hangi
     // Part B (3c): Terminal GPU fault (-1) via completion thread:
     // holds drop normally, contexts stay healthy, and the stream records the fault.
     {
-        const hc_stream = try qs.HoldContext.create();
+        var fake: FakeGpuBackend = .{
+            .auto_complete = true,
+            .fault_epoch = 2,
+        };
+        defer fake.deinit();
+        const s = fake.stream();
+        const hc_stream = try qs.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
         defer hc_stream.destroy();
         const hc_res = try qs.HoldContext.create();
         defer hc_res.destroy();
 
         var res = Res{ .hold = qs.Hold.init(Res.onDrop, hc_res) };
 
-        var fake: FakeGpuBackend = .{
-            .auto_complete = true,
-            .fault_epoch = 2,
-        };
-        defer fake.deinit();
         var st: sa.EpochStream = undefined;
-        try sa.initInPlaceWithHoldContext(&st, fake.stream(), fake.event(), hc_stream);
+        try sa.initInPlaceWithHoldContext(&st, s, fake.event(), hc_stream);
         defer sa.deinit(&st);
 
         _ = try sa.openEager(&st);

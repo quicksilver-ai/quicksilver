@@ -73,12 +73,32 @@ pub const FnRequires = struct {
     forbid_vt_kind_after: bool = true,
 };
 
+/// Forbids listed name tokens anywhere inside the specified dotted declarations (and their
+/// nested declarations), e.g. forbidding `*Runtime` in late-path structs (`OG-2b`) or host
+/// callback names / `g_mu` inside `withOwner` sections (`OG-1b`).
+pub const ForbidNamesInDecls = struct {
+    decls: []const []const u8,
+    names: []const NameMatcher,
+};
+
+/// Enforces Teardown Clause 3 (`OG-4`): inside each listed release function, no statement after
+/// the atomic release RMW (`rmw_method` on `receiver`) may reference `receiver` except inside
+/// the sole-drop branch `if (<drop_guard_var> == 1) { ... }`.
+pub const NoSelfAfterRmw = struct {
+    decls: []const []const u8,
+    rmw_method: []const u8 = "fetchSub",
+    receiver: []const u8 = "self",
+    drop_guard_var: []const u8 = "prev_refs",
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
     names_only_in_owners: NamesOnlyInOwners,
     no_binop_on_field: NoBinopOnField,
     fn_requires: FnRequires,
+    forbid_names_in_decls: ForbidNamesInDecls,
+    no_self_after_rmw: NoSelfAfterRmw,
 };
 
 /// One owner-rule row in `table.zig`.

@@ -2276,3 +2276,116 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         try expectSingleFinding(&r, "MP-2", 1, 28, "rogue");
     }
 }
+
+test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold single-RMW release" {
+    const a = std.testing.allocator;
+    const og1_row = for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "OG-1")) break row;
+    } else unreachable;
+    const og1b_row = for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "OG-1b")) break row;
+    } else unreachable;
+    const og2b_row = for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "OG-2b")) break row;
+    } else unreachable;
+    const og4_row = for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "OG-4")) break row;
+    } else unreachable;
+
+    // 1. OG-1 refuses `withOwner` outside `src/lifecycle/hold.zig`.
+    {
+        const rows = [_]zc.Row{og1_row};
+        var st = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub const ok = 1;\n", &rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/buffer.zig", "fn bad(hc: anytype) void { _ = hc.withOwner({}, f); }\n", &rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &rows, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "OG-1", 1, 35, "bad");
+    }
+
+    // 2. OG-1b refuses host callback / `g_mu` names inside `HoldContext.withOwner` / `evictResident`.
+    {
+        const rows = [_]zc.Row{og1b_row};
+        var st = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        const bad =
+            \\pub const HoldContext = struct {
+            \\    pub fn evictResident(self: *HoldContext) void { _ = self; dtor(); }
+            \\};
+            \\
+        ;
+        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", bad, &rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &rows, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "OG-1b", 2, 63, "HoldContext.evictResident");
+    }
+
+    // 3. OG-2b refuses `*Runtime` inside late-path structs (`Storage`, `GraphResources`, etc.).
+    {
+        const rows = [_]zc.Row{og2b_row};
+        var st = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        const bad =
+            \\const GraphResources = struct {
+            \\    rt: *Runtime,
+            \\};
+            \\
+        ;
+        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bad, &rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &rows, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "OG-2b", 2, 10, "GraphResources");
+    }
+
+    // 4. OG-4 passes clean single-RMW release and catches post-RMW `self` access outside `prev_refs == 1`.
+    {
+        const rows = [_]zc.Row{og4_row};
+        const good =
+            \\pub const Hold = struct {
+            \\    pub fn release(self: *Hold) void {
+            \\        const prev = self.state.fetchSub(1, .acq_rel);
+            \\        const prev_refs: u16 = @truncate(prev);
+            \\        if (prev_refs == 1) {
+            \\            const hc = self.ctx;
+            \\            self.drop_fn(self);
+            \\            hc.unref();
+            \\        }
+            \\    }
+            \\};
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", good, &rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &rows, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+    {
+        const rows = [_]zc.Row{og4_row};
+        const bad =
+            \\pub const Hold = struct {
+            \\    fn releaseGpuWithKind(self: *Hold, is_timeline: bool) bool {
+            \\        const prev = self.state.fetchSub(1, .acq_rel);
+            \\        if (!is_timeline) _ = self.foreign_holds.fetchSub(1, .release);
+            \\        const prev_refs: u16 = @truncate(prev);
+            \\        if (prev_refs == 1) self.drop_fn(self);
+            \\        return true;
+            \\    }
+            \\};
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", bad, &rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &rows, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "OG-4", 4, 31, "Hold.releaseGpuWithKind");
+    }
+}

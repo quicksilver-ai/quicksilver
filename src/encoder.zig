@@ -111,6 +111,19 @@ const PayloadPool = struct {
 
 var g_payload_pool: PayloadPool = .{};
 
+// Test-only hook invoked inside `CommandBuffer.commitAsync` strictly before `hc.beginHandler()`
+// so H6 can deterministically race `Context.deinit` (`closeOwner`) against an in-flight commit.
+pub const TestBeforeBeginHandlerHook = *const fn () void;
+var g_test_before_begin_handler_hook: if (builtin.is_test) std.atomic.Value(?TestBeforeBeginHandlerHook) else void =
+    if (builtin.is_test) .init(null) else {};
+
+pub fn setTestBeforeBeginHandlerHookForTest(hook: ?TestBeforeBeginHandlerHook) void {
+    comptime {
+        if (!builtin.is_test) @compileError("setTestBeforeBeginHandlerHookForTest is test-only");
+    }
+    g_test_before_begin_handler_hook.store(hook, .release);
+}
+
 // Test-only hook invoked inside `CommandBuffer.commitAsync` strictly after `prepareCommitAsyncLocked`
 // promotes open holds to GPU holds and before `vt.cmdCommitAsync` executes (V5 / T3).
 pub const TestAfterPromoteHook = *const fn () void;
@@ -149,7 +162,7 @@ fn runCompletionSequence(
         holds.markAllFaulted(hc);
     } else {
         // 1. Drop all GPU holds FIRST (leaf locks: pool.mu, ring mu, WrapCache.mu, hc.mu; plus
-        //    `residency_mu -> rs->mu` for deferred slab residency eviction; never `ActiveStream.mu`).
+        //    owner-gated `withOwner -> rs->mu` for deferred residency eviction; never `ActiveStream.mu`).
         //    Foreign HoldContexts are notified here; `hc` itself is notified ONCE in `hc.endHandler()`
         //    after `user_fn` with `inflight_handlers` already decremented.
         holds.releaseAllGpuDeferOwnerNotify(hc);
@@ -270,32 +283,54 @@ pub const CommandBuffer = struct {
     raw: ?*anyopaque,
     handle: Handle = Handle.invalid,
 
+    /// Test-only helper for unit/GPU tests that own a bare `device.Stream` without a `Context`.
+    /// Production callers must use `Context.beginCommandBuffer` or `beginWithHoldContext` with the
+    /// stream's owning `HoldContext` (enforced by Clause 1c).
     pub fn begin(stream: device.Stream, unretained: bool) Error!CommandBuffer {
-        return beginWithHoldContextImpl(stream, unretained, null, false);
+        comptime {
+            if (!builtin.is_test) {
+                @compileError("CommandBuffer.begin is test-only; use Context.beginCommandBuffer or beginWithHoldContext");
+            }
+        }
+        const hc = try HoldContext.createForQueue(
+            stream.raw,
+            stream.vt.residencyAdd,
+            stream.vt.residencyRemove,
+            stream.vt.residencyCommit,
+        );
+        defer hc.unref();
+        return beginWithHoldContextImpl(stream, unretained, hc, false);
     }
 
-    pub fn beginWithHoldContext(stream: device.Stream, unretained: bool, hold_ctx: ?*HoldContext) Error!CommandBuffer {
+    pub fn beginWithHoldContext(stream: device.Stream, unretained: bool, hold_ctx: *HoldContext) Error!CommandBuffer {
         return beginWithHoldContextImpl(stream, unretained, hold_ctx, false);
     }
 
     /// Begin a timeline command buffer owned exclusively by `ActiveStream` (enforced by zigcheck
     /// row `MP-2`). Binds on timeline CBs do not raise `Hold.foreign_holds`, enabling same-stream
     /// FIFO MemPool reuse once the CPU drops its `ArrayBox` reference.
-    pub fn beginTimelineWithHoldContext(stream: device.Stream, unretained: bool, hold_ctx: ?*HoldContext) Error!CommandBuffer {
+    pub fn beginTimelineWithHoldContext(stream: device.Stream, unretained: bool, hold_ctx: *HoldContext) Error!CommandBuffer {
         return beginWithHoldContextImpl(stream, unretained, hold_ctx, true);
     }
 
     fn beginWithHoldContextImpl(
         stream: device.Stream,
         unretained: bool,
-        hold_ctx: ?*HoldContext,
+        hold_ctx: *HoldContext,
         is_timeline: bool,
     ) Error!CommandBuffer {
+        // Clause 1c: every CB on a queue MUST carry that queue's owning `HoldContext` so
+        // `HoldContext.closeOwner()` + `waitForInflightHandlers()` covers every CB on the queue.
+        if (!hold_ctx.matchesQueue(stream.raw)) return Error.UnsupportedOperation;
         const raw = try stream.vt.cmdBegin(stream.raw, unretained);
         errdefer stream.vt.cmdRelease(raw);
+        // `CmdState` retains `hold_ctx` across the CB's lifetime (released in `wait()`/`release()`),
+        // keeping `hold_ctx` alive even if `Context.deinit` finishes before `commitAsync`/`release` (P16).
+        hold_ctx.retain();
+        errdefer hold_ctx.unref();
         const handle = g_cmd_states.acquire(std.heap.page_allocator, .{
             .phase = .recording,
-            .hold_ctx = hold_ctx orelse hold_mod.fallbackContext(),
+            .hold_ctx = hold_ctx,
             .holds = .{ .is_timeline = is_timeline },
         }) catch return Error.OutOfMemory;
         return .{ .vt = stream.vt, .raw = raw, .handle = handle };
@@ -498,6 +533,22 @@ pub const CommandBuffer = struct {
         };
     }
 
+    const PeekCommitRes = union(enum) {
+        wrong_phase,
+        unheld_buffer,
+        ok: *HoldContext,
+    };
+
+    fn peekCommitAsyncLocked(st: *CmdState, _: void) PeekCommitRes {
+        if (st.phase != .recording) return .wrong_phase;
+        if (comptime DEBUG_VERIFY_HOLDS) {
+            if (!st.verifyHoldsCovered()) {
+                return .unheld_buffer;
+            }
+        }
+        return .{ .ok = st.hold_ctx };
+    }
+
     const CommitPrepResult = enum {
         wrong_phase,
         unheld_buffer,
@@ -531,6 +582,28 @@ pub const CommandBuffer = struct {
 
     pub fn commitAsync(self: CommandBuffer) Error!void {
         const raw = self.raw orelse return Error.CommandBufferCommitFailed;
+
+        // 1. Validate recording state and read `hc` BEFORE calling `beginHandler` or flipping
+        //    `.committed`. `CmdState` holds a counted ref to `hc` until `wait()`/`release()`.
+        const peek = g_cmd_states.withLocked(self.handle, {}, peekCommitAsyncLocked) orelse
+            return Error.UnsupportedOperation;
+        const hc = switch (peek) {
+            .wrong_phase => return Error.CommandBufferCommitFailed,
+            .unheld_buffer => return Error.UnsupportedOperation,
+            .ok => |ctx| ctx,
+        };
+
+        if (comptime builtin.is_test) {
+            if (g_test_before_begin_handler_hook.load(.acquire)) |hook| hook();
+        }
+
+        // 2. Register the in-flight handler BEFORE flipping `.committed`. If the owner closed
+        //    its gate (`OWNER_CLOSED`), refuse here while the CB stays `.recording` so `release()`
+        //    drops open holds cleanly without touching the dead queue (H3 / H6 / C01).
+        const depth = hc.beginHandler() orelse return Error.CommandBufferCommitFailed;
+        var handler_handed_off = false;
+        errdefer if (!handler_handed_off) hc.endHandler();
+
         const payload = try g_payload_pool.acquire();
         const prep = g_cmd_states.withLocked(self.handle, payload, prepareCommitAsyncLocked) orelse {
             g_payload_pool.release(payload);
@@ -549,20 +622,18 @@ pub const CommandBuffer = struct {
             .ok => {},
         }
 
-        const hc = payload.hold_ctx;
-        payload.ready.store(1, .release);
-        const depth = hc.beginHandler();
         const need_cap_wait = (depth > HoldContext.MAX_INFLIGHT_CBS);
         // Only take an extra `hc` ref if we will call `waitForCapacity()` after `cmdCommitAsync`
         // (otherwise `beginHandler`'s ref keeps `hc` alive until `endHandler()` runs).
         if (need_cap_wait) hc.retain();
         defer if (need_cap_wait) hc.unref();
 
+        payload.ready.store(1, .release);
+
         self.vt.cmdAddCompletedHandler(raw, onCmdBufCompletedTrampoline, payload) catch |e| {
             payload.holds.releaseAllGpu(hc);
             payload.ready.store(0, .monotonic);
             g_payload_pool.release(payload);
-            hc.endHandler();
             return e;
         };
 
@@ -575,9 +646,10 @@ pub const CommandBuffer = struct {
             payload.holds.releaseAllGpu(hc);
             payload.ready.store(0, .monotonic);
             g_payload_pool.release(payload);
-            hc.endHandler();
             return e;
         };
+
+        handler_handed_off = true;
 
         // Bound in-flight command buffers to `HoldContext.MAX_INFLIGHT_CBS` (10) so fast
         // CPU encoders cannot accumulate unbounded intermediate buffers ahead of the GPU.
@@ -594,6 +666,7 @@ pub const CommandBuffer = struct {
             .rejected => return Error.CommandBufferExecutionFailed,
             .retired => |st_val| {
                 var st = st_val;
+                defer st.hold_ctx.unref();
                 self.raw = null;
                 self.handle = Handle.invalid;
                 st.deinitDebug();
@@ -620,6 +693,7 @@ pub const CommandBuffer = struct {
         self.raw = null;
         self.handle = Handle.invalid;
         var st = g_cmd_states.retireTake(h) orelse return;
+        defer st.hold_ctx.unref();
         st.deinitDebug();
         if (st.phase == .encoding and st.active_enc.isValid()) {
             if (g_enc_states.retireTake(st.active_enc)) |es| {
