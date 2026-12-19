@@ -188,9 +188,6 @@ pub const SafetensorsFile = struct {
         errdefer mapped.close();
 
         if (mapped.data.len < 8) return Error.InvalidShape;
-        if (resolveMmapWillneedEnabled()) {
-            mapped.adviseWillNeed();
-        }
 
         return try parseBuffer(allocator, mapped.data, true);
     }
@@ -754,12 +751,6 @@ pub const ShardedSafetensors = struct {
     }
 };
 
-fn resolveMmapWillneedEnabled() bool {
-    const raw = std.c.getenv("QUICKSILVER_MMAP_WILLNEED") orelse return false;
-    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    return std.mem.eql(u8, s, "1");
-}
-
 /// Packed GPU buffer arena for promoting sub-64B/128B-aligned `.safetensors` weights onto
 /// 128-byte-aligned addresses. Apple Silicon NAX (`mpp::tensor_ops::matmul2d`) incurs a
 /// ~100 us/dispatch cache-line split penalty whenever a weight tensor's base address is not
@@ -772,7 +763,6 @@ pub const AlignedWeightArena = struct {
     pub const INITIAL_SLAB_BYTES: usize = 1 * 1024 * 1024;
     pub const MAX_SLAB_BYTES: usize = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_TENSOR_BYTES: usize = 8 * 1024 * 1024;
-    pub const MAX_CONFIGURABLE_MB: usize = 4096;
 
     pub const Slab = struct {
         buf: buffer.Buffer,
@@ -790,27 +780,6 @@ pub const AlignedWeightArena = struct {
 
     pub fn init(allocator: Allocator) AlignedWeightArena {
         return .{ .allocator = allocator };
-    }
-
-    /// Parses `QUICKSILVER_ALIGN_WEIGHTS_MAX_MB` (default 8 MiB; `"0"` disables aligned promotion).
-    pub fn resolveMaxAlignCopyBytes() usize {
-        const raw = std.c.getenv("QUICKSILVER_ALIGN_WEIGHTS_MAX_MB") orelse return DEFAULT_MAX_TENSOR_BYTES;
-        return parseMaxAlignCopyBytes(std.mem.span(raw));
-    }
-
-    pub fn parseMaxAlignCopyBytes(raw: []const u8) usize {
-        const s = std.mem.trim(u8, raw, " \t\r\n");
-        if (s.len == 0) return DEFAULT_MAX_TENSOR_BYTES;
-        var mb: usize = 0;
-        for (s) |ch| {
-            if (ch < '0' or ch > '9') return DEFAULT_MAX_TENSOR_BYTES;
-            const digit: usize = @intCast(ch - '0');
-            if (mb <= MAX_CONFIGURABLE_MB) {
-                mb = mb * 10 + digit;
-            }
-        }
-        if (mb > MAX_CONFIGURABLE_MB) mb = MAX_CONFIGURABLE_MB;
-        return mb << 20;
     }
 
     pub fn needsAlignment(byte_offset: usize, nbytes: usize, max_bytes: usize) bool {
@@ -1265,19 +1234,10 @@ test "weights: ShardedSafetensors.openDir (indexed, model.safetensors, single *.
     try std.testing.expectError(Error.BufferWrapFailed, ShardedSafetensors.openDir(alloc, empty_dir));
 }
 
-test "weights: AlignedWeightArena env parsing, alignment predicate, and mock slab rollover" {
+test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
     const alloc = std.testing.allocator;
 
-    // 1. Env parser & predicate checks.
-    try std.testing.expectEqual(@as(usize, 0), AlignedWeightArena.parseMaxAlignCopyBytes("0"));
-    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes("2"));
-    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes("4"));
-    try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes("8"));
-    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes(" 16 \n"));
-    try std.testing.expectEqual(AlignedWeightArena.DEFAULT_MAX_TENSOR_BYTES, AlignedWeightArena.parseMaxAlignCopyBytes(""));
-    try std.testing.expectEqual(AlignedWeightArena.DEFAULT_MAX_TENSOR_BYTES, AlignedWeightArena.parseMaxAlignCopyBytes("not_a_number"));
-    try std.testing.expectEqual(@as(usize, AlignedWeightArena.MAX_CONFIGURABLE_MB * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes("999999"));
-
+    // 1. Alignment predicate checks.
     try std.testing.expect(!AlignedWeightArena.needsAlignment(0, 1024, 16 * 1024 * 1024));
     try std.testing.expect(!AlignedWeightArena.needsAlignment(128, 1024, 16 * 1024 * 1024));
     try std.testing.expect(AlignedWeightArena.needsAlignment(8, 1024, 16 * 1024 * 1024));

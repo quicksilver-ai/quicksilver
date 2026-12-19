@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Host compile-failure verifier (V7) for the Objective-C environment-read poison header
+//! (`packages/quickdevice/src/c/qs_no_env.h`) and shared `OBJC_FLAGS` constant:
+//! - Positive control: a clean `.m` translation unit importing Foundation and Metal compiles
+//!   under the exact shared `OBJC_FLAGS`.
+//! - Negative fixtures: `.m` translation units referencing `getenv`, `NSProcessInfo`, `environ`,
+//!   `_NSGetEnviron`, or `secure_getenv` MUST fail compilation with clang's `poisoned` error.
+
+const std = @import("std");
+
+fn runFixture(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    zig_exe: []const u8,
+    include_dir: []const u8,
+    objc_flags: []const []const u8,
+    work_dir: []const u8,
+    label: []const u8,
+    src: []const u8,
+    expected_err_needle: ?[]const u8,
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    const m_path = try std.fmt.allocPrint(allocator, "{s}/{s}.m", .{ work_dir, label });
+    defer allocator.free(m_path);
+    const o_path = try std.fmt.allocPrint(allocator, "{s}/{s}.o", .{ work_dir, label });
+    defer allocator.free(o_path);
+    try cwd.writeFile(io, .{ .sub_path = m_path, .data = src });
+
+    const inc_flag = try std.fmt.allocPrint(allocator, "-I{s}", .{include_dir});
+    defer allocator.free(inc_flag);
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ zig_exe, "cc", inc_flag });
+    try argv.appendSlice(allocator, objc_flags);
+    try argv.appendSlice(allocator, &.{ "-c", "-o", o_path, m_path });
+
+    const res = try std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    const exited_zero = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+
+    if (expected_err_needle) |needle| {
+        if (exited_zero) {
+            std.debug.print("[objc-no-env-neg-check] FAIL ({s}): compiled unexpectedly\n", .{label});
+            return error.UnexpectedCompileSuccess;
+        }
+        if (std.mem.indexOf(u8, res.stderr, needle) == null) {
+            std.debug.print(
+                "[objc-no-env-neg-check] FAIL ({s}): stderr missing `{s}`\n--- stderr ---\n{s}\n",
+                .{ label, needle, res.stderr },
+            );
+            return error.MissingExpectedDiagnostic;
+        }
+    } else if (!exited_zero) {
+        std.debug.print(
+            "[objc-no-env-neg-check] FAIL ({s}): positive control failed to compile\n--- stderr ---\n{s}\n",
+            .{ label, res.stderr },
+        );
+        return error.PositiveControlFailed;
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const args = try init.minimal.args.toSlice(allocator);
+    defer allocator.free(args);
+
+    if (args.len < 6 or !std.mem.eql(u8, args[4], "--")) {
+        std.debug.print(
+            "usage: objc-no-env-neg-check <zig_exe> <include_dir> <stamp_out> -- <objc_flags...>\n",
+            .{},
+        );
+        std.process.exit(2);
+    }
+
+    const zig_exe = args[1];
+    const include_dir = args[2];
+    const stamp_out = args[3];
+    const objc_flags = args[5..];
+
+    const work_dir = try std.fmt.allocPrint(allocator, "{s}.work", .{stamp_out});
+    defer allocator.free(work_dir);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(init.io, work_dir);
+
+    // Positive control: clean Objective-C translation unit using Foundation + Metal compiles.
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "ok_objc",
+        \\#import <Foundation/Foundation.h>
+        \\#import <Metal/Metal.h>
+        \\int qs_v7_ok(void) { return 0; }
+        \\
+    ,
+        null,
+    );
+
+    // Negative fixtures (V7): poisoned environment readers must be refused by clang.
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_getenv",
+        \\#include <stdlib.h>
+        \\const char* qs_v7_bad_getenv(void) { return getenv("QUICKSILVER_TEST"); }
+        \\
+    ,
+        "poisoned",
+    );
+
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_nsprocessinfo",
+        \\#import <Foundation/Foundation.h>
+        \\id qs_v7_bad_nsprocessinfo(void) { return [NSProcessInfo processInfo]; }
+        \\
+    ,
+        "poisoned",
+    );
+
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_environ",
+        \\extern char** environ;
+        \\char** qs_v7_bad_environ(void) { return environ; }
+        \\
+    ,
+        "poisoned",
+    );
+
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_nsgetenviron",
+        \\#include <crt_externs.h>
+        \\char*** qs_v7_bad_nsgetenviron(void) { return _NSGetEnviron(); }
+        \\
+    ,
+        "poisoned",
+    );
+
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_secure_getenv",
+        \\extern char* secure_getenv(const char*);
+        \\char* qs_v7_bad_secure_getenv(void) { return secure_getenv("QUICKSILVER_TEST"); }
+        \\
+    ,
+        "poisoned",
+    );
+
+    try cwd.writeFile(init.io, .{ .sub_path = stamp_out, .data = "ok\n" });
+}

@@ -9,12 +9,39 @@
 
 const std = @import("std");
 
+/// Single authoritative Objective-C compile flags shared across all `.m` translation units
+/// (`packages/quickdevice/src/c/qd_metal.m` and root `src/c/qs_metal.m`). Forces inclusion
+/// of `qs_no_env.h` to poison direct environment reads in Objective-C.
+pub const OBJC_BASE_FLAGS = [_][]const u8{
+    "-O2",
+    "-fobjc-arc",
+    "-Wall",
+    "-Wextra",
+};
+
+/// Build the shared Objective-C compile flags with `-include <qs_no_env.h>` resolved against
+/// `header_root` so Zig's C cache scanner and clang find the exact header in root, standalone
+/// package, and external consumer builds.
+pub fn objcFlags(
+    b: *std.Build,
+    header_root: std.Build.Cache.Path,
+    header_rel_path: []const u8,
+    enable_test_probes: bool,
+) []const []const u8 {
+    const hdr_path = header_root.joinString(b.allocator, header_rel_path) catch @panic("OOM");
+    const extra: []const []const u8 = if (enable_test_probes)
+        &.{ "-include", hdr_path, "-DQS_ENABLE_TEST_PROBES=1" }
+    else
+        &.{ "-include", hdr_path };
+    return std.mem.concat(b.allocator, []const u8, &.{ &OBJC_BASE_FLAGS, extra }) catch @panic("OOM");
+}
+
 pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
         mod.addCSourceFile(.{
             .file = b.path("src/c/qd_metal.m"),
-            .flags = &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra" },
+            .flags = objcFlags(b, b.root, "src/c/qs_no_env.h", false),
         });
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});

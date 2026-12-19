@@ -7,7 +7,6 @@
 #import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
-#include <unistd.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -270,16 +269,7 @@ static long resolve_residency_refresh_ms(void) {
         return ov > 86400000L ? 86400000L : ov;
     }
 #endif
-    const char* s = getenv("QUICKSILVER_RESIDENCY_REFRESH_MS");
-    if (s == NULL || s[0] == '\0') {
-        s = getenv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS");
-    }
-    if (s == NULL || s[0] == '\0') return 1000;
-    char* end = NULL;
-    long v = strtol(s, &end, 10);
-    if (end == s) return 1000;
-    if (v <= 0) return 0;
-    return v > 86400000L ? 86400000L : v;
+    return 1000;
 }
 
 QS_HIDDEN void* qs_queue_create(void* dev) {
@@ -302,66 +292,61 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
         }
         st->queue = (void*)CFBridgingRetain(q);
         st->rs = NULL;
-        // Default ON (opt-out via QUICKSILVER_RESIDENCY_SET=0). On macOS 15+/26, IOGPU
-        // expires an MTLResidencySet's standing request after ~2 s of GPU idle, causing
-        // a 330-650 ms kernel re-wire stall on the next 18K prefill. Mirror MLX's 1000 ms
-        // periodic `[rs requestResidency]` renewal so wired weights stay resident across
-        // idle gaps (configurable via QUICKSILVER_RESIDENCY_REFRESH_MS; 0 disables).
-        const char* rset_env = getenv("QUICKSILVER_RESIDENCY_SET");
-        int rset_enabled = (rset_env != NULL && strcmp(rset_env, "0") == 0) ? 0 : 1;
-        if (rset_enabled) {
-            if (@available(macOS 15, *)) {
-                MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
-                rdesc.initialCapacity = 4096;
-                NSError* rerr = nil;
-                id<MTLResidencySet> rset = [d newResidencySetWithDescriptor:rdesc error:&rerr];
-                if (rset != nil) {
-                    QsResidencyState* rs = (QsResidencyState*)calloc(1, sizeof(QsResidencyState));
-                    if (rs != NULL) {
-                        pthread_mutex_init(&rs->mu, NULL);
-                        atomic_init(&rs->dirty, 0);
-                        atomic_init(&rs->stop_refresh, 0);
-                        atomic_init(&rs->refs, 1u);
+        // On macOS 15+/26, IOGPU expires an MTLResidencySet's standing request after ~2 s
+        // of GPU idle, causing a 330-650 ms kernel re-wire stall on the next 18K prefill.
+        // Mirror MLX's 1000 ms periodic `[rs requestResidency]` renewal so wired weights
+        // stay resident across idle gaps.
+        if (@available(macOS 15, *)) {
+            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.initialCapacity = 4096;
+            NSError* rerr = nil;
+            id<MTLResidencySet> rset = [d newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (rset != nil) {
+                QsResidencyState* rs = (QsResidencyState*)calloc(1, sizeof(QsResidencyState));
+                if (rs != NULL) {
+                    pthread_mutex_init(&rs->mu, NULL);
+                    atomic_init(&rs->dirty, 0);
+                    atomic_init(&rs->stop_refresh, 0);
+                    atomic_init(&rs->refs, 1u);
 #ifdef QS_ENABLE_TEST_PROBES
-                        atomic_init(&rs->commit_count, 0ULL);
-                        atomic_init(&rs->timer_fires, 0ULL);
+                    atomic_init(&rs->commit_count, 0ULL);
+                    atomic_init(&rs->timer_fires, 0ULL);
 #endif
-                        [rset requestResidency];
-                        [q addResidencySet:rset];
-                        rs->rset = (void*)CFBridgingRetain(rset);
-                        long refresh_ms = resolve_residency_refresh_ms();
-                        if (refresh_ms > 0) {
-                            dispatch_queue_t rq = dispatch_queue_create("ai.quicksilver.residency_refresh", DISPATCH_QUEUE_SERIAL);
-                            dispatch_source_t timer = (rq != nil) ? dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, rq) : nil;
-                            if (timer != nil) {
-                                uint64_t interval_ns = (uint64_t)refresh_ms * NSEC_PER_MSEC;
-                                uint64_t leeway_ns = interval_ns < (50ULL * NSEC_PER_MSEC) ? (interval_ns / 2ULL) : (50ULL * NSEC_PER_MSEC);
-                                dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval_ns), interval_ns, leeway_ns);
-                                dispatch_source_set_event_handler(timer, ^{
-                                    // Non-blocking trylock: periodic renewal is an idle-gap optimization only.
-                                    // The timer NEVER commits and NEVER clears `dirty`; `qs_residency_commit_if_dirty`
-                                    // is the sole committer of `MTLResidencySet` state.
-                                    if (pthread_mutex_trylock(&rs->mu) != 0) return;
-                                    if (!atomic_load_explicit(&rs->stop_refresh, memory_order_acquire) && rs->rset != NULL) {
-                                        if (@available(macOS 15, *)) {
-                                            @autoreleasepool {
-                                                id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-                                                [r requestResidency];
+                    [rset requestResidency];
+                    [q addResidencySet:rset];
+                    rs->rset = (void*)CFBridgingRetain(rset);
+                    long refresh_ms = resolve_residency_refresh_ms();
+                    if (refresh_ms > 0) {
+                        dispatch_queue_t rq = dispatch_queue_create("ai.quicksilver.residency_refresh", DISPATCH_QUEUE_SERIAL);
+                        dispatch_source_t timer = (rq != nil) ? dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, rq) : nil;
+                        if (timer != nil) {
+                            uint64_t interval_ns = (uint64_t)refresh_ms * NSEC_PER_MSEC;
+                            uint64_t leeway_ns = interval_ns < (50ULL * NSEC_PER_MSEC) ? (interval_ns / 2ULL) : (50ULL * NSEC_PER_MSEC);
+                            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval_ns), interval_ns, leeway_ns);
+                            dispatch_source_set_event_handler(timer, ^{
+                                // Non-blocking trylock: periodic renewal is an idle-gap optimization only.
+                                // The timer NEVER commits and NEVER clears `dirty`; `qs_residency_commit_if_dirty`
+                                // is the sole committer of `MTLResidencySet` state.
+                                if (pthread_mutex_trylock(&rs->mu) != 0) return;
+                                if (!atomic_load_explicit(&rs->stop_refresh, memory_order_acquire) && rs->rset != NULL) {
+                                    if (@available(macOS 15, *)) {
+                                        @autoreleasepool {
+                                            id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+                                            [r requestResidency];
 #ifdef QS_ENABLE_TEST_PROBES
-                                                atomic_fetch_add_explicit(&rs->timer_fires, 1ULL, memory_order_relaxed);
+                                            atomic_fetch_add_explicit(&rs->timer_fires, 1ULL, memory_order_relaxed);
 #endif
-                                            }
                                         }
                                     }
-                                    pthread_mutex_unlock(&rs->mu);
-                                });
-                                rs->refresh_queue = (void*)CFBridgingRetain(rq);
-                                rs->refresh_timer = (void*)CFBridgingRetain(timer);
-                                dispatch_resume(timer);
-                            }
+                                }
+                                pthread_mutex_unlock(&rs->mu);
+                            });
+                            rs->refresh_queue = (void*)CFBridgingRetain(rq);
+                            rs->refresh_timer = (void*)CFBridgingRetain(timer);
+                            dispatch_resume(timer);
                         }
-                        st->rs = rs;
                     }
+                    st->rs = rs;
                 }
             }
         }
@@ -590,61 +575,6 @@ QS_HIDDEN size_t qs_buffer_length(void* buf) {
     return (size_t)[b length];
 }
 
-static NSString* resolve_pso_cache_dir(void) {
-    // Disk MTLBinaryArchive PSO caching is opt-in (QUICKSILVER_PSO_CACHE=1):
-    // AOT precompiled .metallib archives are embedded for static shaders, macOS
-    // already caches compiled PSOs, and runtime MSL front-end (`newLibraryWithSource`)
-    // dominates cold custom-kernel launch (verified neutral on Apple10/M5 Ultra).
-    const char* enable = getenv("QUICKSILVER_PSO_CACHE");
-    if (enable == NULL || strcmp(enable, "1") != 0) return nil;
-    const char* custom = getenv("QUICKSILVER_PSO_CACHE_DIR");
-    if (custom != NULL && custom[0] != '\0') {
-        return [NSString stringWithUTF8String:custom];
-    }
-    const char* home = getenv("HOME");
-    if (home == NULL || home[0] == '\0') return nil;
-    return [NSString stringWithFormat:@"%s/.cache/quicksilver/pso", home];
-}
-
-static NSString* compute_pso_cache_key(
-    id<MTLDevice> d,
-    MTLLanguageVersion lang_ver,
-    int math_mode,
-    uint8_t is_precompiled,
-    const char* fn_name,
-    const char* source,
-    size_t source_len) {
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    const char* dev_nm = d.name ? d.name.UTF8String : "AppleGPU";
-    CC_SHA256_Update(&ctx, dev_nm, (CC_LONG)strlen(dev_nm));
-    uint32_t lv = (uint32_t)lang_ver;
-    int32_t mm = (int32_t)math_mode;
-    CC_SHA256_Update(&ctx, &lv, sizeof(lv));
-    CC_SHA256_Update(&ctx, &mm, sizeof(mm));
-    CC_SHA256_Update(&ctx, &is_precompiled, sizeof(is_precompiled));
-    CC_SHA256_Update(&ctx, fn_name, (CC_LONG)strlen(fn_name));
-    CC_SHA256_Update(&ctx, "\0", 1);
-    const uint8_t* p = (const uint8_t*)source;
-    size_t rem = source_len;
-    while (rem > 0) {
-        CC_LONG chunk = (rem > 0x40000000u) ? 0x40000000u : (CC_LONG)rem;
-        CC_SHA256_Update(&ctx, p, chunk);
-        p += chunk;
-        rem -= (size_t)chunk;
-    }
-    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(digest, &ctx);
-    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
-    static const char kHex[] = "0123456789abcdef";
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
-        hex[i * 2] = kHex[(digest[i] >> 4) & 0xF];
-        hex[i * 2 + 1] = kHex[digest[i] & 0xF];
-    }
-    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
-    return [NSString stringWithUTF8String:hex];
-}
-
 typedef struct QsPrecompiledLibEntry {
     uint8_t sha[CC_SHA256_DIGEST_LENGTH];
     uint32_t lang_ver; // 0 = language-version agnostic (Metal 3.2), else exact MTLLanguageVersion required
@@ -820,13 +750,6 @@ QS_HIDDEN void* qs_pipeline_compile(
         set_err("qs_pipeline_compile: invalid argument");
         return NULL;
     }
-    static dispatch_once_t compile_log_once;
-    static int g_compile_log_on = 0;
-    dispatch_once(&compile_log_once, ^{
-        const char* cl = getenv("QUICKSILVER_COMPILE_LOG");
-        g_compile_log_on = (cl != NULL && cl[0] == '1') ? 1 : 0;
-    });
-    uint64_t t_compile_ns0 = g_compile_log_on ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     @autoreleasepool {
         id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
         MTLLanguageVersion lang_ver = detect_metal_version();
@@ -853,32 +776,28 @@ QS_HIDDEN void* qs_pipeline_compile(
         if (lib == nil) {
             // Fast path: load AOT precompiled .metallib registered for (src_sha, math_mode)
             // BEFORE invoking runtime MSL Clang compilation (zero JIT on static shaders).
-            const char* pre_env = getenv("QUICKSILVER_PRECOMPILED");
-            int allow_precompiled = !(pre_env != NULL && strcmp(pre_env, "0") == 0);
-            if (allow_precompiled) {
-                const void* pre_bytes = NULL;
-                size_t pre_len = 0;
-                pthread_mutex_lock(&g_precompiled_mu);
-                for (int i = 0; i < g_precompiled_lib_count; ++i) {
-                    if ((g_precompiled_libs[i].lang_ver == 0u ||
-                         g_precompiled_libs[i].lang_ver == (uint32_t)lang_ver) &&
-                        g_precompiled_libs[i].math_mode == (int32_t)math_mode &&
-                        memcmp(g_precompiled_libs[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
-                        pre_bytes = g_precompiled_libs[i].bytes;
-                        pre_len = g_precompiled_libs[i].len;
-                        break;
-                    }
+            const void* pre_bytes = NULL;
+            size_t pre_len = 0;
+            pthread_mutex_lock(&g_precompiled_mu);
+            for (int i = 0; i < g_precompiled_lib_count; ++i) {
+                if ((g_precompiled_libs[i].lang_ver == 0u ||
+                     g_precompiled_libs[i].lang_ver == (uint32_t)lang_ver) &&
+                    g_precompiled_libs[i].math_mode == (int32_t)math_mode &&
+                    memcmp(g_precompiled_libs[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
+                    pre_bytes = g_precompiled_libs[i].bytes;
+                    pre_len = g_precompiled_libs[i].len;
+                    break;
                 }
-                pthread_mutex_unlock(&g_precompiled_mu);
-                if (pre_bytes != NULL && pre_len > 0) {
-                    dispatch_data_t ddata = dispatch_data_create(
-                        pre_bytes, pre_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-                    if (ddata != nil) {
-                        NSError* pre_err = nil;
-                        lib = [d newLibraryWithData:ddata error:&pre_err];
-                        if (lib != nil) {
-                            loaded_from_precompiled = 1;
-                        }
+            }
+            pthread_mutex_unlock(&g_precompiled_mu);
+            if (pre_bytes != NULL && pre_len > 0) {
+                dispatch_data_t ddata = dispatch_data_create(
+                    pre_bytes, pre_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+                if (ddata != nil) {
+                    NSError* pre_err = nil;
+                    lib = [d newLibraryWithData:ddata error:&pre_err];
+                    if (lib != nil) {
+                        loaded_from_precompiled = 1;
                     }
                 }
             }
@@ -925,78 +844,23 @@ QS_HIDDEN void* qs_pipeline_compile(
             return NULL;
         }
 
-        id<MTLComputePipelineState> pso = nil;
-        NSString* cache_dir = resolve_pso_cache_dir();
-        NSString* archive_path = nil;
-        if (cache_dir != nil) {
-            NSString* key = compute_pso_cache_key(
-                d, lang_ver, math_mode, (uint8_t)(loaded_from_precompiled ? 1 : 0), fn_name, source, source_len);
-            archive_path = [cache_dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mtlbarchive", key]];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
-                MTLBinaryArchiveDescriptor* bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
-                bdesc.url = [NSURL fileURLWithPath:archive_path];
-                NSError* berr = nil;
-                id<MTLBinaryArchive> bin = [d newBinaryArchiveWithDescriptor:bdesc error:&berr];
-                if (bin != nil) {
-                    MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
-                    pdesc.label = ns_fn;
-                    pdesc.computeFunction = fn;
-                    pdesc.binaryArchives = @[bin];
-                    NSError* hitErr = nil;
-                    pso = [d newComputePipelineStateWithDescriptor:pdesc
-                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
-                                                        reflection:nil
-                                                             error:&hitErr];
-                }
-            }
-        }
-
+        err = nil;
+        MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+        pdesc.label = ns_fn;
+        pdesc.computeFunction = fn;
+        id<MTLComputePipelineState> pso = [d newComputePipelineStateWithDescriptor:pdesc
+                                                                           options:MTLPipelineOptionNone
+                                                                        reflection:nil
+                                                                             error:&err];
         if (pso == nil) {
-            err = nil;
-            MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
-            pdesc.label = ns_fn;
-            pdesc.computeFunction = fn;
-            pso = [d newComputePipelineStateWithDescriptor:pdesc
-                                                   options:MTLPipelineOptionNone
-                                                reflection:nil
-                                                     error:&err];
-            if (pso == nil) {
-                set_err_ns("newComputePipelineStateWithDescriptor failed", err);
-                return NULL;
-            }
-            // Best-effort atomic disk archive write (never fails pipeline creation in read-only sandboxes).
-            if (cache_dir != nil && archive_path != nil) {
-                NSFileManager* fm = [NSFileManager defaultManager];
-                NSError* mkErr = nil;
-                if ([fm createDirectoryAtPath:cache_dir withIntermediateDirectories:YES attributes:nil error:&mkErr]) {
-                    MTLBinaryArchiveDescriptor* wdesc = [[MTLBinaryArchiveDescriptor alloc] init];
-                    NSError* werr = nil;
-                    id<MTLBinaryArchive> wbin = [d newBinaryArchiveWithDescriptor:wdesc error:&werr];
-                    if (wbin != nil && [wbin addComputePipelineFunctionsWithDescriptor:pdesc error:&werr]) {
-                        NSString* tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.%p", archive_path, (int)getpid(), (void*)pso];
-                        NSURL* tmp_url = [NSURL fileURLWithPath:tmp_path];
-                        if ([wbin serializeToURL:tmp_url error:&werr]) {
-                            if (rename(tmp_path.UTF8String, archive_path.UTF8String) != 0) {
-                                unlink(tmp_path.UTF8String);
-                            }
-                        } else {
-                            unlink(tmp_path.UTF8String);
-                        }
-                    }
-                }
-            }
+            set_err_ns("newComputePipelineStateWithDescriptor failed", err);
+            return NULL;
         }
         if (out_max_tg_threads != NULL) {
             *out_max_tg_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
         }
         if (out_simd_width != NULL) {
             *out_simd_width = (uint32_t)pso.threadExecutionWidth;
-        }
-        if (g_compile_log_on) {
-            double ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_compile_ns0) / 1e6;
-            if (ms >= 1.0) {
-                fprintf(stderr, "[qs-compile] fn=%s pre=%d len=%zu ms=%.2f\n", fn_name, loaded_from_precompiled, source_len, ms);
-            }
         }
         return (void*)CFBridgingRetain(pso);
     }
@@ -1722,35 +1586,27 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_
     void* raw_cb = cs->cb;
     QsResidencyState* rs = cs->rs;
     free(cs);
-    static dispatch_once_t spin_once;
-    static int g_spin_on = 1;
-    dispatch_once(&spin_once, ^{
-        const char* sv = getenv("QUICKSILVER_SPIN_WAIT");
-        g_spin_on = (sv != NULL && strcmp(sv, "0") == 0) ? 0 : 1;
-    });
     int rc = 0;
     @autoreleasepool {
         id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(raw_cb);
-        if (g_spin_on) {
-            // Keep the calling P-core awake during synchronous GPU waits so macOS does not
-            // downclock the M5 Ultra memory fabric mid-prefill (~320 ms penalty on 18K prompts)
-            // and avoid ~80-150 us kernel thread-wakeup latency per decode round. Capped at 2 s
-            // before falling through to blocking waitUntilCompleted.
-            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            MTLCommandBufferStatus st = b.status;
-            while (st >= MTLCommandBufferStatusEnqueued && st < MTLCommandBufferStatusCompleted) {
-                for (int i = 0; i < 64; ++i) {
+        // Keep the calling P-core awake during synchronous GPU waits so macOS does not
+        // downclock the memory fabric mid-prefill (~320 ms penalty on 18K prompts)
+        // and avoid ~80-150 us kernel thread-wakeup latency per decode round. Capped at 2 s
+        // before falling through to blocking waitUntilCompleted.
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        MTLCommandBufferStatus st = b.status;
+        while (st >= MTLCommandBufferStatusEnqueued && st < MTLCommandBufferStatusCompleted) {
+            for (int i = 0; i < 64; ++i) {
 #if defined(__aarch64__) || defined(__arm64__)
-                    __asm__ __volatile__("yield");
+                __asm__ __volatile__("yield");
 #else
-                    __asm__ __volatile__("pause");
+                __asm__ __volatile__("pause");
 #endif
-                }
-                if ((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) >= 2000000000ULL) {
-                    break;
-                }
-                st = b.status;
             }
+            if ((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) >= 2000000000ULL) {
+                break;
+            }
+            st = b.status;
         }
         [b waitUntilCompleted];
         if (out_gpu_start_s != NULL) *out_gpu_start_s = b.GPUStartTime;

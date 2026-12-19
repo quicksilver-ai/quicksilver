@@ -10,6 +10,7 @@
 //! - `zig build gpu-test-build`: builds `zig-out/bin/quicksilver-gpu-test` without running it
 
 const std = @import("std");
+const quickdevice_build = @import("quickdevice");
 
 pub const PrecompiledMetalShader = struct {
     path: []const u8,
@@ -196,14 +197,16 @@ pub fn attachMetal(
     enable_test_probes: bool,
 ) void {
     mod.addIncludePath(b.path("src/c"));
+    mod.addIncludePath(b.path("packages/quickdevice/src/c"));
     if (target.result.os.tag == .macos) {
-        const flags: []const []const u8 = if (enable_test_probes)
-            &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra", "-DQS_ENABLE_TEST_PROBES=1" }
-        else
-            &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra" };
         mod.addCSourceFile(.{
             .file = b.path("src/c/qs_metal.m"),
-            .flags = flags,
+            .flags = quickdevice_build.objcFlags(
+                b,
+                b.root,
+                "packages/quickdevice/src/c/qs_no_env.h",
+                enable_test_probes,
+            ),
         });
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
@@ -324,11 +327,17 @@ pub fn createModule(
         .op_contract = op_contract_mod,
     });
     mod.addIncludePath(dep.path("src/c"));
+    mod.addIncludePath(dep.path("packages/quickdevice/src/c"));
     attachMetalHeader(b, mod, dep.path("src/c/qs_metal.h"), target, optimize, false);
     if (target.result.os.tag == .macos) {
         mod.addCSourceFile(.{
             .file = dep.path("src/c/qs_metal.m"),
-            .flags = &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra" },
+            .flags = quickdevice_build.objcFlags(
+                b,
+                dep.builder.root,
+                "packages/quickdevice/src/c/qs_no_env.h",
+                false,
+            ),
         });
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
@@ -563,6 +572,32 @@ pub fn build(b: *std.Build) void {
     op_contract_step.dependOn(&run_op_contract_unit.step);
     op_contract_step.dependOn(&run_op_contract.step);
     op_contract_step.dependOn(&run_op_contract_neg.step);
+
+    const objc_no_env_step = b.step("objc-no-env-neg-check", "Verify Objective-C poison header refuses direct env reads under shared OBJC_FLAGS");
+    if (b.graph.host.result.os.tag == .macos) {
+        const objc_no_env_exe = b.addExecutable(.{
+            .name = "objc-no-env-neg-check",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/c/objc_no_env_neg_check.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+            }),
+        });
+        const run_objc_no_env = b.addRunArtifact(objc_no_env_exe);
+        run_objc_no_env.has_side_effects = true;
+        run_objc_no_env.addArg(b.graph.zig_exe);
+        run_objc_no_env.addDirectoryArg(b.path("packages/quickdevice/src/c"));
+        _ = run_objc_no_env.addOutputFileArg("objc_no_env_neg.ok");
+        run_objc_no_env.addArg("--");
+        run_objc_no_env.addArgs(quickdevice_build.objcFlags(
+            b,
+            b.root,
+            "packages/quickdevice/src/c/qs_no_env.h",
+            false,
+        ));
+        test_step.dependOn(&run_objc_no_env.step);
+        objc_no_env_step.dependOn(&run_objc_no_env.step);
+    }
 
     const zc_step = addZigCheck(b, test_step, optimize);
 
