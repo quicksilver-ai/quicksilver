@@ -8421,7 +8421,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
     try std.testing.expectEqual(@as(usize, 0), total_disc_diff);
 }
 
-test "gpu: quickgroup-formats Metal parity against quickformats CPU reference codecs" {
+test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against quickformats CPU reference" {
     const kg_fmt = @import("quickgroup_formats");
     const qf = @import("quickformats");
     const allocator = std.testing.allocator;
@@ -8431,170 +8431,134 @@ test "gpu: quickgroup-formats Metal parity against quickformats CPU reference co
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    // 1. OCP FP8 E4M3FN -> BF16 & symmetric scaled-INT8
-    {
-        const n: usize = 128;
-        var b_raw = try qs.Buffer.alloc(ctx.dev, n);
-        defer b_raw.deinit();
-        var b_sc = try qs.Buffer.alloc(ctx.dev, 4);
-        defer b_sc.deinit();
-        var b_out = try qs.Buffer.alloc(ctx.dev, n * 2);
-        defer b_out.deinit();
-        var b_qi8 = try qs.Buffer.alloc(ctx.dev, n);
-        defer b_qi8.deinit();
-        var b_qsc = try qs.Buffer.alloc(ctx.dev, 4);
-        defer b_qsc.deinit();
-
-        const raw_h = b_raw.sliceAs(u8, n).?;
-        for (0..n) |i| {
-            const v: u8 = @intCast((i * 2) & 0xFF);
-            raw_h[i] = if ((v & 0x7F) == 0x7F) 0x38 else v; // avoid NaN for scaled-i8 check
-        }
-        b_sc.sliceAs(f32, 1).?[0] = 0.25;
-        const p: kg_fmt.FormatDecodeParams = .{ .num_elems = n, .cols = n, .group_size = 128, .num_experts = 1 };
-
-        const pso_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fmt_decode_fp8_e4m3_bf16", .msl_source = msl, .math_mode = .precise });
-        const pso_i8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fmt_decode_fp8_e4m3_i8", .msl_source = msl, .math_mode = .precise });
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        enc.setPipeline(pso_bf);
-        try enc.setBuffer(b_raw.raw, 0, 0);
-        try enc.setBuffer(b_sc.raw, 0, 1);
-        try enc.setBuffer(b_out.raw, 0, 2);
-        try enc.setValue(kg_fmt.FormatDecodeParams, &p, 3);
-        try enc.dispatchThreadgroups(.{ 4, 1, 1 }, .{ 32, 1, 1 });
-
-        enc.setPipeline(pso_i8);
-        try enc.setBuffer(b_raw.raw, 0, 0);
-        try enc.setBuffer(b_sc.raw, 0, 1);
-        try enc.setBuffer(b_qi8.raw, 0, 2);
-        try enc.setBuffer(b_qsc.raw, 0, 3);
-        try enc.setValue(kg_fmt.FormatDecodeParams, &p, 4);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        const out_h = b_out.sliceAs(u16, n).?;
-        var amax: f32 = 0.0;
-        for (0..n) |i| {
-            const fv = qf.codecs.float_fp8.decodeFp8E4M3(raw_h[i]) * 0.25;
-            try std.testing.expectEqual(qs.f32ToBf16(fv), out_h[i]);
-            amax = @max(amax, @abs(fv));
-        }
-        try std.testing.expectApproxEqAbs(amax / 127.0, b_qsc.sliceAs(f32, 1).?[0], 1e-6);
+    // Served LLM weight matrix shape: 4 rows x 2048 cols = 8192 elements (64 FP8-128 blocks,
+    // 256 GGUF Q4_0/Q8_0 blocks, 32 GGUF Q4_K super-blocks).
+    const rows: usize = 4;
+    const cols: usize = 2048;
+    const n_served: usize = rows * cols;
+    const src_f32 = try allocator.alloc(f32, n_served);
+    defer allocator.free(src_f32);
+    for (0..n_served) |i| {
+        const centered: i32 = @as(i32, @intCast((i * 37 + 11) % 257)) - 128;
+        src_f32[i] = @as(f32, @floatFromInt(centered)) * 0.03125;
     }
 
-    // 2. MLX Affine Q4-G64 -> BF16 (exact parity with quickformats.codecs.mlx_affine.dequantizeFormatBlock)
+    // 1. OCP FP8 E5M2 -> BF16 (served 4x2048 + non-multiple-of-4 tail 515 covering all 256 E5M2 codes)
     {
-        const n: usize = 64;
-        var src: [64]f32 = undefined;
-        for (0..64) |i| src[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 32)) * 0.125;
-        var blk_bytes: [36]u8 = undefined;
-        qf.codecs.mlx_affine.quantizeFormatBlock(.mlx_q4_g64, &src, &blk_bytes);
-        var want_f32: [64]f32 = undefined;
-        qf.codecs.mlx_affine.dequantizeFormatBlock(.mlx_q4_g64, &blk_bytes, &want_f32);
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_fmt_decode_fp8_e5m2_bf16",
+            .msl_source = msl,
+            .math_mode = .precise,
+        });
+        const cases = [_]struct { n: usize, gs: usize }{
+            .{ .n = n_served, .gs = 128 },
+            .{ .n = 515, .gs = 128 },
+        };
+        for (cases) |tc| {
+            const n_groups = (tc.n + tc.gs - 1) / tc.gs;
+            var b_raw = try qs.Buffer.alloc(ctx.dev, tc.n);
+            defer b_raw.deinit();
+            var b_sc = try qs.Buffer.alloc(ctx.dev, n_groups * 4);
+            defer b_sc.deinit();
+            var b_out = try qs.Buffer.alloc(ctx.dev, tc.n * 2);
+            defer b_out.deinit();
 
-        var b_in = try qs.Buffer.alloc(ctx.dev, 36);
+            const raw_h = b_raw.sliceAs(u8, tc.n).?;
+            for (0..tc.n) |i| {
+                const v: u8 = @intCast((i * 5 + 3) & 0xFF);
+                // Keep all finite normals, subnormals, signed zeros; avoid Inf/NaN * scale ambiguity.
+                raw_h[i] = if (((v >> 2) & 0x1F) == 0x1F) (v & 0x80) | 0x7B else v;
+            }
+            const sc_h = b_sc.sliceAs(f32, n_groups).?;
+            for (0..n_groups) |g| sc_h[g] = 0.125 * @as(f32, @floatFromInt((g % 7) + 1));
+
+            const p: kg_fmt.FormatDecodeParams = .{
+                .num_elems = @intCast(tc.n),
+                .cols = @intCast(@min(tc.n, cols)),
+                .group_size = @intCast(tc.gs),
+                .num_experts = 1,
+            };
+            const geo = kg_fmt.launchGeometryFp8E5M2(@intCast(tc.n));
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso);
+            try enc.setBuffer(b_raw.raw, 0, 0);
+            try enc.setBuffer(b_sc.raw, 0, 1);
+            try enc.setBuffer(b_out.raw, 0, 2);
+            try enc.setValue(kg_fmt.FormatDecodeParams, &p, 3);
+            try enc.dispatchThreads(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const out_h = b_out.sliceAs(u16, tc.n).?;
+            for (0..tc.n) |i| {
+                const fv = qf.codecs.float_fp8.decodeFp8E5M2(raw_h[i]) * sc_h[i / tc.gs];
+                try std.testing.expectEqual(qs.f32ToBf16(fv), out_h[i]);
+            }
+        }
+    }
+
+    // 2-4. GGUF Q4_0, Q8_0, Q4_K -> BF16 (bit-exact against quickformats.decode_cpu.WeightPlan.bf16 on 4x2048)
+    const gguf_cases = [_]struct {
+        fmt: qf.QuantFormat,
+        entry: [:0]const u8,
+        gs: u32,
+        geo: kg_fmt.LaunchGeometry,
+    }{
+        .{ .fmt = .gguf_q4_0, .entry = "qs_fmt_decode_gguf_q4_0_bf16", .gs = 32, .geo = kg_fmt.launchGeometryGgufQ4_0(n_served) },
+        .{ .fmt = .gguf_q8_0, .entry = "qs_fmt_decode_gguf_q8_0_bf16", .gs = 32, .geo = kg_fmt.launchGeometryGgufQ8_0(n_served) },
+        .{ .fmt = .gguf_q4_k, .entry = "qs_fmt_decode_gguf_q4_k_bf16", .gs = 256, .geo = kg_fmt.launchGeometryGgufQ4K(n_served) },
+    };
+    const scratch = try allocator.alloc(f32, cols);
+    defer allocator.free(scratch);
+    const ref_row_bf16 = try allocator.alloc(u16, cols);
+    defer allocator.free(ref_row_bf16);
+
+    for (gguf_cases) |gc| {
+        const total_bytes = try qf.codecs.row_codec.serializedBytes(gc.fmt, n_served);
+        const packed_bytes = try allocator.alloc(u8, total_bytes);
+        defer allocator.free(packed_bytes);
+        _ = try qf.codecs.row_codec.quantizeRow(gc.fmt, src_f32, packed_bytes);
+
+        const plan = try qf.decode_cpu.WeightPlan.init(.{ .blocks = gc.fmt }, cols, packed_bytes);
+        try std.testing.expectEqual(rows, plan.rows);
+
+        var b_in = try qs.Buffer.alloc(ctx.dev, total_bytes);
         defer b_in.deinit();
-        var b_out = try qs.Buffer.alloc(ctx.dev, n * 2);
+        var b_out = try qs.Buffer.alloc(ctx.dev, n_served * 2);
         defer b_out.deinit();
-        @memcpy(b_in.sliceAs(u8, 36).?, &blk_bytes);
-        const p: kg_fmt.FormatDecodeParams = .{ .num_elems = n, .cols = n, .group_size = 64, .num_experts = 1 };
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fmt_decode_mlx_q4_g64_bf16", .msl_source = msl, .math_mode = .precise });
+        @memcpy(b_in.sliceAs(u8, total_bytes).?, packed_bytes);
+
+        const p: kg_fmt.FormatDecodeParams = .{
+            .num_elems = n_served,
+            .cols = cols,
+            .group_size = gc.gs,
+            .num_experts = 1,
+        };
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = gc.entry,
+            .msl_source = msl,
+            .math_mode = .precise,
+        });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
         try enc.setBuffer(b_in.raw, 0, 0);
         try enc.setBuffer(b_out.raw, 0, 1);
         try enc.setValue(kg_fmt.FormatDecodeParams, &p, 2);
-        try enc.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 32, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        for (0..64) |i| {
-            try std.testing.expectEqual(qs.f32ToBf16(want_f32[i]), b_out.sliceAs(u16, n).?[i]);
+        switch (gc.geo.kind) {
+            .threads => try enc.dispatchThreads(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
+            .threadgroups => try enc.dispatchThreadgroups(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
         }
-    }
-
-    // 3. GGUF Q4_0 & Q8_0 -> BF16 (exact parity with quickformats.codecs.gguf_codecs)
-    {
-        var src: [32]f32 = undefined;
-        for (0..32) |i| src[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 16)) * 0.25;
-
-        // Q4_0
-        const q4 = qf.codecs.gguf_codecs.quantizeGgufQ4_0(&src);
-        var want_q4: [32]f32 = undefined;
-        qf.codecs.gguf_codecs.dequantizeGgufQ4_0(q4, &want_q4);
-        var b_in = try qs.Buffer.alloc(ctx.dev, 18);
-        defer b_in.deinit();
-        var b_out = try qs.Buffer.alloc(ctx.dev, 32 * 2);
-        defer b_out.deinit();
-        const in_h = b_in.sliceAs(u8, 18).?;
-        std.mem.writeInt(u16, in_h[0..2], q4.d_f16, .little);
-        @memcpy(in_h[2..18], &q4.qs);
-        const p: kg_fmt.FormatDecodeParams = .{ .num_elems = 32, .cols = 32, .group_size = 32, .num_experts = 1 };
-        const pso_q4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fmt_decode_gguf_q4_0_bf16", .msl_source = msl, .math_mode = .precise });
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        enc.setPipeline(pso_q4);
-        try enc.setBuffer(b_in.raw, 0, 0);
-        try enc.setBuffer(b_out.raw, 0, 1);
-        try enc.setValue(kg_fmt.FormatDecodeParams, &p, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        for (0..32) |i| try std.testing.expectEqual(qs.f32ToBf16(want_q4[i]), b_out.sliceAs(u16, 32).?[i]);
-
-        // Q8_0
-        const q8 = qf.codecs.gguf_codecs.quantizeGgufQ8_0(&src);
-        var want_q8: [32]f32 = undefined;
-        qf.codecs.gguf_codecs.dequantizeGgufQ8_0(&q8.qs, @bitCast(q8.d_f16), &want_q8);
-        var b_in8 = try qs.Buffer.alloc(ctx.dev, 34);
-        defer b_in8.deinit();
-        const in8_h = b_in8.sliceAs(u8, 34).?;
-        std.mem.writeInt(u16, in8_h[0..2], q8.d_f16, .little);
-        for (0..32) |i| in8_h[2 + i] = @bitCast(q8.qs[i]);
-        const pso_q8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fmt_decode_gguf_q8_0_bf16", .msl_source = msl, .math_mode = .precise });
-        var cb8 = try ctx.beginCommandBuffer(true);
-        var enc8 = try cb8.beginCompute();
-        enc8.setPipeline(pso_q8);
-        try enc8.setBuffer(b_in8.raw, 0, 0);
-        try enc8.setBuffer(b_out.raw, 0, 1);
-        try enc8.setValue(kg_fmt.FormatDecodeParams, &p, 2);
-        try enc8.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
-        enc8.end();
-        _ = try cb8.commitAndWait();
-        for (0..32) |i| try std.testing.expectEqual(qs.f32ToBf16(want_q8[i]), b_out.sliceAs(u16, 32).?[i]);
-    }
-
-    // 4. HINT8-H256 inverse FWHT-256 -> BF16 & HINT4L-G16 -> scaled-INT8
-    {
-        var b_wq = try qs.Buffer.alloc(ctx.dev, 256);
-        defer b_wq.deinit();
-        var b_ws = try qs.Buffer.alloc(ctx.dev, 4);
-        defer b_ws.deinit();
-        var b_out = try qs.Buffer.alloc(ctx.dev, 256 * 2);
-        defer b_out.deinit();
-        const wq_h = b_wq.sliceAs(i8, 256).?;
-        for (0..256) |i| wq_h[i] = @intCast(@as(i32, @intCast(i % 15)) - 7);
-        b_ws.sliceAs(f32, 1).?[0] = 0.25;
-        const p: kg_fmt.FormatDecodeParams = .{ .num_elems = 256, .cols = 256, .group_size = 256, .num_experts = 1 };
-        const pso_h8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fmt_decode_hint8_h256_bf16", .msl_source = msl, .math_mode = .precise });
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        enc.setPipeline(pso_h8);
-        try enc.setBuffer(b_wq.raw, 0, 0);
-        try enc.setBuffer(b_ws.raw, 0, 1);
-        try enc.setBuffer(b_out.raw, 0, 2);
-        try enc.setValue(kg_fmt.FormatDecodeParams, &p, 3);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        var ref_buf: [256]f32 = undefined;
-        for (0..256) |i| ref_buf[i] = @as(f32, @floatFromInt(wq_h[i])) * 0.25;
-        qf.hadamard.fwht256(&ref_buf);
-        for (0..256) |i| {
-            try std.testing.expectApproxEqAbs(ref_buf[i], qs.bf16ToF32(b_out.sliceAs(u16, 256).?[i]), 2e-2);
+        const out_h = b_out.sliceAs(u16, n_served).?;
+        for (0..rows) |r| {
+            try plan.bf16(r, ref_row_bf16, scratch);
+            for (0..cols) |c| {
+                try std.testing.expectEqual(ref_row_bf16[c], out_h[r * cols + c]);
+            }
         }
     }
 }

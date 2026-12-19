@@ -1512,7 +1512,7 @@ pub fn build(b: *std.Build) void {
     const kg_llm_step = b.step("quickgroup-llm-test", "Run quickgroup-llm portable .qk.hpp ABI and CPU reference tests");
     kg_llm_step.dependOn(&run_kg_llm.step);
     test_step.dependOn(kg_llm_step);
-    // Portable .qk.hpp quickformats decode kernels (FP8, MLX affine, GGUF, HINT).
+    // Portable .qk.hpp quickformats decode kernels (OCP FP8 E5M2, GGUF Q4_0, Q8_0, Q4_K).
     const kg_formats_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/src/root.zig"),
         .target = target,

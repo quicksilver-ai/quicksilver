@@ -4,7 +4,7 @@ package:
   kind: kernel
   license: Apache-2.0
   language: zig
-  description: "Portable C++14 quickformats BF16 and scaled-INT8 decode kernels (FP8, MLX affine, GGUF, HINT)"
+  description: "Portable C++14 quickformats BF16 decode kernels (OCP FP8 E5M2, GGUF Q4_0, GGUF Q8_0, GGUF Q4_K)"
 
 toolchain:
   quicksilver: main
