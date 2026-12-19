@@ -118,15 +118,16 @@ pub fn realPathOfDirFd(
         }
     } else if (builtin.os.tag == .linux) {
         var proc_buf: [64]u8 = undefined;
-        const proc_path = std.fmt.bufPrintZ(&proc_buf, "/proc/self/fd/{d}", .{dir_fd}) catch null;
-        if (proc_path) |pz| {
+        if (std.fmt.bufPrint(proc_buf[0 .. proc_buf.len - 1], "/proc/self/fd/{d}", .{dir_fd})) |s| {
+            proc_buf[s.len] = 0;
+            const pz: [*:0]const u8 = @ptrCast(s.ptr);
             var out_buf: [std.posix.PATH_MAX]u8 = undefined;
-            const n = std.c.readlink(pz.ptr, &out_buf, out_buf.len);
+            const n = std.c.readlink(pz, &out_buf, out_buf.len);
             if (n > 0) {
-                const s = out_buf[0..@intCast(n)];
-                if (s[0] == '/') return try allocator.dupe(u8, s);
+                const resolved = out_buf[0..@intCast(n)];
+                if (resolved[0] == '/') return try allocator.dupe(u8, resolved);
             }
-        }
+        } else |_| {}
     }
     var buf: [std.posix.PATH_MAX]u8 = undefined;
     const n = try std.Io.Dir.cwd().realPathFile(io, fallback_path, &buf);
