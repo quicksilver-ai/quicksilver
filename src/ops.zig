@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
+const kg_ops = @import("quickgroup_ops");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -251,6 +252,22 @@ fn getOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!P
     return cache.getOrCompileBundle(dev, bundle);
 }
 
+fn resolveGroupOpsMathMode(mode: kg_ops.UnitMathMode) types.MathMode {
+    return switch (mode) {
+        .precise => .precise,
+        .mlx_safe => .mlx_safe,
+    };
+}
+
+fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle: KernelBundle = .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_ops.COPY_MSL,
+        .math_mode = resolveGroupOpsMathMode(kg_ops.COPY_MATH_MODE),
+    };
+    return cache.getOrCompileBundle(dev, bundle);
+}
+
 fn getFastOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
@@ -301,7 +318,7 @@ pub fn embedTakeTile(
             {
                 return takeAxisVec16Bf16(dev, cache, enc, table, ids, out);
             }
-            const pso = try getOpPso(dev, cache, "qs_embed_take_bf16");
+            const pso = try getGroupOpsCopyPso(dev, cache, "qs_embed_take_bf16");
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(table, 0);
             try enc.setTensorReadOnly(ids, 1);
@@ -311,7 +328,7 @@ pub fn embedTakeTile(
             try enc.launchThreads(ticket, .{ h_vecs, M, 1 }, .{ @min(h_vecs, 256), 1, 1 });
         },
         .float32 => {
-            const pso = try getOpPso(dev, cache, "qs_embed_take_f32");
+            const pso = try getGroupOpsCopyPso(dev, cache, "qs_embed_take_f32");
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(table, 0);
             try enc.setTensorReadOnly(ids, 1);
@@ -360,7 +377,7 @@ pub fn takeAxisVec16Bf16(
         .V = V,
         .idx_is_u32 = if (ids.dtype == .uint32) 1 else 0,
     };
-    const pso = try getOpPso(dev, cache, "qs_take_axis_vec16_bf16");
+    const pso = try getGroupOpsCopyPso(dev, cache, "qs_take_axis_vec16_bf16");
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(table, 0);
     try enc.setTensorReadOnly(ids, 1);
@@ -1202,7 +1219,7 @@ pub fn stridedSliceCopyBf16(
     const need_dst = std.math.mul(usize, @as(usize, out_rows), @as(usize, H)) catch return Error.InvalidShape;
     if (src.elemCount() < need_src or dst.elemCount() < need_dst) return Error.InvalidShape;
     const params: QsSliceCopyParams = .{ .B = B, .Q = Q, .q_start = q_start, .E_d = E_d, .H = H };
-    const pso = try getOpPso(dev, cache, "qs_strided_slice_copy_bf16");
+    const pso = try getGroupOpsCopyPso(dev, cache, "qs_strided_slice_copy_bf16");
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
@@ -1245,7 +1262,7 @@ pub fn concatAxis2(
     {
         const inner_v: u32 = @intCast(inner_bytes >> 4);
         const params_v: QsConcatParams = .{ .outer = outer, .a_dim = a_dim, .b_dim = b_dim, .inner = inner_v };
-        const pso_v = try getOpPso(dev, cache, "qs_concat2_vec16");
+        const pso_v = try getGroupOpsCopyPso(dev, cache, "qs_concat2_vec16");
         try enc.bindPipeline(ticket, pso_v);
         try enc.setTensorReadOnly(a, 0);
         try enc.setTensorReadOnly(b, 1);
@@ -1264,7 +1281,7 @@ pub fn concatAxis2(
         .float32, .int32, .uint32 => "qs_concat2_u32",
         else => return Error.InvalidDType,
     };
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsCopyPso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
@@ -1538,14 +1555,14 @@ pub fn fillBf16(
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = 0 };
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 8) {
         const n_vec = ceilDiv(count, 8);
-        const pso = try getOpPso(dev, cache, "qs_fill_bf16_vec8");
+        const pso = try getGroupOpsCopyPso(dev, cache, "qs_fill_bf16_vec8");
         try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
         try enc.launchThreads(ticket, .{ n_vec, 1, 1 }, .{ @min(n_vec, 256), 1, 1 });
         return;
     }
-    const pso = try getOpPso(dev, cache, "qs_fill_bf16");
+    const pso = try getGroupOpsCopyPso(dev, cache, "qs_fill_bf16");
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(out, 0);
     try enc.setValue(QsElemParams, &params, 1);
@@ -1567,7 +1584,7 @@ pub fn fillU32(
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = value };
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 64) {
         const n_vec16 = ceilDiv(count, 16);
-        const pso = try getOpPso(dev, cache, "qs_fill_u32_vec16");
+        const pso = try getGroupOpsCopyPso(dev, cache, "qs_fill_u32_vec16");
         try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
@@ -1576,14 +1593,14 @@ pub fn fillU32(
     }
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 4) {
         const n_vec = ceilDiv(count, 4);
-        const pso = try getOpPso(dev, cache, "qs_fill_u32_vec4");
+        const pso = try getGroupOpsCopyPso(dev, cache, "qs_fill_u32_vec4");
         try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
         try enc.launchThreads(ticket, .{ n_vec, 1, 1 }, .{ @min(n_vec, 256), 1, 1 });
         return;
     }
-    const pso = try getOpPso(dev, cache, "qs_fill_u32");
+    const pso = try getGroupOpsCopyPso(dev, cache, "qs_fill_u32");
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(out, 0);
     try enc.setValue(QsElemParams, &params, 1);
@@ -1605,7 +1622,7 @@ pub fn fillF32(
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = @bitCast(value) };
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 64) {
         const n_vec16 = ceilDiv(count, 16);
-        const pso = try getOpPso(dev, cache, "qs_fill_u32_vec16");
+        const pso = try getGroupOpsCopyPso(dev, cache, "qs_fill_u32_vec16");
         try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
@@ -1614,14 +1631,14 @@ pub fn fillF32(
     }
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 4) {
         const n_vec = ceilDiv(count, 4);
-        const pso = try getOpPso(dev, cache, "qs_fill_f32_vec4");
+        const pso = try getGroupOpsCopyPso(dev, cache, "qs_fill_f32_vec4");
         try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
         try enc.launchThreads(ticket, .{ n_vec, 1, 1 }, .{ @min(n_vec, 256), 1, 1 });
         return;
     }
-    const pso = try getOpPso(dev, cache, "qs_fill_f32");
+    const pso = try getGroupOpsCopyPso(dev, cache, "qs_fill_f32");
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(out, 0);
     try enc.setValue(QsElemParams, &params, 1);
@@ -1679,7 +1696,7 @@ pub fn cast(
     else
         return Error.InvalidDType;
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsCopyPso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
@@ -1732,7 +1749,7 @@ pub fn tileBf16(
     const need_src = std.math.mul(usize, @as(usize, outer), @as(usize, inner)) catch return Error.InvalidShape;
     if (src.elemCount() < need_src or dst.elemCount() < total) return Error.InvalidShape;
     const params: QsTileParams = .{ .outer = outer, .inner = inner, .reps = reps };
-    const pso = try getOpPso(dev, cache, "qs_tile_bf16");
+    const pso = try getGroupOpsCopyPso(dev, cache, "qs_tile_bf16");
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
@@ -2049,7 +2066,7 @@ pub fn copyStrided(
         .shape = c_shape,
         .strides = c_strides,
     };
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsCopyPso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
