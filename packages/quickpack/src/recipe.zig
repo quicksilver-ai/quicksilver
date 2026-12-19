@@ -21,7 +21,6 @@ const semver = @import("semver.zig");
 const Allocator = std.mem.Allocator;
 
 pub const recipe_max_bytes: usize = 1 * 1024 * 1024;
-pub const profile_max_bytes: usize = devmatch.yaml.COMPLETE_PROFILE_MAX_BYTES;
 pub const RECIPE_SCHEMA_VERSION: i64 = 1;
 
 pub const OVERRIDE_SECTION_KEYS = manifest.DepKind.SECTION_KEYS;

@@ -746,58 +746,61 @@ assert p.returncode != 0 and 'UnrepresentableScalar' in (p.stdout + p.stderr), (
 assert not os.path.exists(unrep_profile), 'unrepresentable declare must not create output file'
 
 # ── #620: Single complete-profile reader parity (`quickdevice` vs `qpk`) ──────
+import re
 p620_dir = os.path.join(rt_dir, 'p620')
 os.makedirs(p620_dir, exist_ok=True)
+key_re = re.compile(r"\(key '([^']+)'\):\s*([^\n]+)")
 
-# Cross-tool refusal cases: (slug, yaml_text, required_substrings_in_diag)
+# Cross-tool refusal cases: (slug, yaml_text, expected_diag_key, required_msg_tokens)
+# Files are named neutrally (r00.yaml, ...) so paths can never match key or message tokens.
 refusal_cases = [
-    # Group 1 aliases (must name both alias and canonical key)
-    ('alias_id', 'id: apple-m5\nendpoints: [metal]\n', ['id', 'device_id']),
-    ('alias_model', 'model: "Apple M5"\nendpoints: [metal]\n', ['model', 'chip']),
-    ('alias_family', 'family: apple10\nendpoints: [metal]\n', ['family', 'gpu_family']),
-    ('alias_cores', 'cores: 40\nendpoints: [metal]\n', ['cores', 'gpu_cores']),
-    ('alias_memory_gb', 'memory_gb: 64\nendpoints: [metal]\n', ['memory_gb', 'vram_gb']),
-    ('alias_vram_gib', 'vram_gib: 64\nendpoints: [metal]\n', ['vram_gib', 'vram_gb']),
-    ('alias_memory_gib', 'memory_gib: 64\nendpoints: [metal]\n', ['memory_gib', 'vram_gb']),
-    ('alias_total_gb', 'total_gb: 64\nendpoints: [metal]\n', ['total_gb', 'vram_gb']),
-    ('alias_supported_endpoints', 'supported_endpoints: [metal]\n', ['supported_endpoints', 'endpoints']),
-    ('alias_endpoint', 'endpoint: metal\nendpoints: [metal]\n', ['endpoint', 'endpoints']),
-    ('alias_default_endpoint', 'default_endpoint: metal\nendpoints: [metal]\n', ['default_endpoint', 'endpoints']),
+    # Group 1 aliases (must name both alias key and canonical key in message)
+    ('alias_id', 'id: apple-m5\nendpoints: [metal]\n', 'id', ['device_id']),
+    ('alias_model', 'model: "Apple M5"\nendpoints: [metal]\n', 'model', ['chip']),
+    ('alias_family', 'family: apple10\nendpoints: [metal]\n', 'family', ['gpu_family']),
+    ('alias_cores', 'cores: 40\nendpoints: [metal]\n', 'cores', ['gpu_cores']),
+    ('alias_memory_gb', 'memory_gb: 64\nendpoints: [metal]\n', 'memory_gb', ['vram_gb']),
+    ('alias_vram_gib', 'vram_gib: 64\nendpoints: [metal]\n', 'vram_gib', ['vram_gb']),
+    ('alias_memory_gib', 'memory_gib: 64\nendpoints: [metal]\n', 'memory_gib', ['vram_gb']),
+    ('alias_total_gb', 'total_gb: 64\nendpoints: [metal]\n', 'total_gb', ['vram_gb']),
+    ('alias_supported_endpoints', 'supported_endpoints: [metal]\n', 'supported_endpoints', ['endpoints']),
+    ('alias_endpoint', 'endpoint: metal\nendpoints: [metal]\n', 'endpoint', ['endpoints']),
+    ('alias_default_endpoint', 'default_endpoint: metal\nendpoints: [metal]\n', 'default_endpoint', ['endpoints']),
     # Group 2 map forms
-    ('map_endpoints', 'endpoints:\n  metal: true\n', ['endpoints']),
-    ('map_features', 'endpoints: [metal]\nfeatures:\n  nax: true\n', ['features']),
-    ('map_tags', 'endpoints: [metal]\ntags:\n  fast: true\n', ['tags']),
+    ('map_endpoints', 'endpoints:\n  metal: true\n', 'endpoints', ['list']),
+    ('map_features', 'endpoints: [metal]\nfeatures:\n  nax: true\n', 'features', ['list']),
+    ('map_tags', 'endpoints: [metal]\ntags:\n  fast: true\n', 'tags', ['list']),
     # Group 3 nested sections & bad device wrapper
-    ('sec_host', 'host:\n  os: macos\n', ['host']),
-    ('sec_hardware', 'hardware:\n  vram_gb: 64\n', ['hardware']),
-    ('sec_gpu', 'gpu:\n  gpu_cores: 40\n', ['gpu']),
-    ('sec_memory', 'memory:\n  vram_gb: 64\n', ['memory']),
-    ('device_siblings', 'device:\n  vendor: apple\nvendor: apple\n', ['device']),
-    ('device_scalar', 'device: apple-m5\n', ['device', 'device_id']),
+    ('sec_host', 'host:\n  os: macos\n', 'host', ['flat']),
+    ('sec_hardware', 'hardware:\n  vram_gb: 64\n', 'hardware', ['flat']),
+    ('sec_gpu', 'gpu:\n  gpu_cores: 40\n', 'gpu', ['flat']),
+    ('sec_memory', 'memory:\n  vram_gb: 64\n', 'memory', ['flat']),
+    ('device_siblings', 'device:\n  vendor: apple\nvendor: apple\n', 'device', ['sibling']),
+    ('device_scalar', 'device: apple-m5\n', 'device', ['device_id']),
     # Group 4 validation
-    ('bad_vendor', 'vendor: bogus\nendpoints: [metal]\n', ['vendor']),
-    ('bad_arch', 'arch: riscv64\nendpoints: [metal]\n', ['arch']),
-    ('bad_os', 'os: plan9\nendpoints: [metal]\n', ['os']),
-    ('bad_ep_dash', 'endpoints: ["-metal"]\n', ['endpoints']),
-    ('bad_ep_default', 'endpoints: [default]\n', ['endpoints']),
-    ('bad_ep_unknown', 'endpoints: [unknown]\n', ['endpoints']),
-    ('bad_ov_key', 'endpoints: [metal]\noverrides:\n  BAD-KEY: "1"\n', ['BAD-KEY']),
-    ('bad_ov_val_nl', 'endpoints: [metal]\noverrides:\n  GOOD_KEY: "a\\nb"\n', ['GOOD_KEY']),
+    ('bad_vendor', 'vendor: bogus\nendpoints: [metal]\n', 'vendor', ['vendor']),
+    ('bad_arch', 'arch: riscv64\nendpoints: [metal]\n', 'arch', ['arch']),
+    ('bad_os', 'os: plan9\nendpoints: [metal]\n', 'os', ['os']),
+    ('bad_ep_dash', 'endpoints: ["-metal"]\n', 'endpoints', ['endpoint']),
+    ('bad_ep_default', 'endpoints: [default]\n', 'endpoints', ['default']),
+    ('bad_ep_unknown', 'endpoints: [unknown]\n', 'endpoints', ['unknown']),
+    ('bad_ov_key', 'endpoints: [metal]\noverrides:\n  BAD-KEY: "1"\n', 'BAD-KEY', ['C identifier']),
+    ('bad_ov_val_nl', 'endpoints: [metal]\noverrides:\n  GOOD_KEY: "a\\nb"\n', 'GOOD_KEY', ['override']),
     # Group 5 complete-mode rules
-    ('ov_add_ep', 'add_endpoints: [metal]\n', ['add_endpoints']),
-    ('ov_rem_ep', 'remove_endpoints: [metal]\n', ['remove_endpoints']),
-    ('ov_add_feat', 'add_features: [metal4]\n', ['add_features']),
-    ('ov_rem_feat', 'remove_features: [metal4]\n', ['remove_features']),
-    ('ov_add_tags', 'add_tags: [t1]\n', ['add_tags']),
-    ('ov_rem_tags', 'remove_tags: [t1]\n', ['remove_tags']),
-    ('empty_doc', '# only a comment\n', ['empty']),
-    ('quoted_int', 'vram_gb: "64"\nendpoints: [metal]\n', ['vram_gb']),
-    ('bad_schema', 'schema_version: 2\nendpoints: [metal]\n', ['schema_version']),
-    ('capabilities', 'capabilities: [metal4]\nendpoints: [metal]\n', ['capabilities', 'features']),
+    ('ov_add_ep', 'add_endpoints: [metal]\n', 'add_endpoints', ['overlay']),
+    ('ov_rem_ep', 'remove_endpoints: [metal]\n', 'remove_endpoints', ['overlay']),
+    ('ov_add_feat', 'add_features: [metal4]\n', 'add_features', ['overlay']),
+    ('ov_rem_feat', 'remove_features: [metal4]\n', 'remove_features', ['overlay']),
+    ('ov_add_tags', 'add_tags: [t1]\n', 'add_tags', ['overlay']),
+    ('ov_rem_tags', 'remove_tags: [t1]\n', 'remove_tags', ['overlay']),
+    ('empty_doc', '# only a comment\n', '<document>', ['empty']),
+    ('quoted_int', 'vram_gb: "64"\nendpoints: [metal]\n', 'vram_gb', ['integer']),
+    ('bad_schema', 'schema_version: 2\nendpoints: [metal]\n', 'schema_version', ['schema_version']),
+    ('capabilities', 'capabilities: [metal4]\nendpoints: [metal]\n', 'capabilities', ['features']),
 ]
 
-for slug, text, want_tokens in refusal_cases:
-    fpath = os.path.join(p620_dir, f'{slug}.yaml')
+for idx, (slug, text, want_key, want_msg_tokens) in enumerate(refusal_cases):
+    fpath = os.path.join(p620_dir, f'r{idx:02d}.yaml')
     with open(fpath, 'w') as fh:
         fh.write(text)
     p_qd = subprocess.run([qd_bin, 'show', '--file', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
@@ -806,28 +809,52 @@ for slug, text, want_tokens in refusal_cases:
     out_qpk = p_qpk.stdout + p_qpk.stderr
     assert p_qd.returncode != 0, (slug, 'quickdevice accepted', out_qd)
     assert p_qpk.returncode != 0, (slug, 'qpk accepted', out_qpk)
-    for tok in want_tokens:
-        assert tok in out_qd, (slug, 'quickdevice diag missing token', tok, out_qd)
-        assert tok in out_qpk, (slug, 'qpk diag missing token', tok, out_qpk)
+    m_qd = key_re.search(out_qd)
+    m_qpk = key_re.search(out_qpk)
+    assert m_qd is not None, (slug, 'quickdevice missing (key ...)', out_qd)
+    assert m_qpk is not None, (slug, 'qpk missing (key ...)', out_qpk)
+    assert m_qd.group(1) == m_qpk.group(1) == want_key, (slug, m_qd.group(1), m_qpk.group(1), want_key)
+    for tok in want_msg_tokens:
+        assert tok in m_qd.group(2), (slug, 'quickdevice msg missing token', tok, m_qd.group(2))
+        assert tok in m_qpk.group(2), (slug, 'qpk msg missing token', tok, m_qpk.group(2))
 
 # Cross-tool acceptance parity: overrides: null, unknown scalar key, sole device: wrapper.
-for slug, text in [
-    ('overrides_null', 'schema_version: 1\nvendor: apple\nendpoints: [metal]\noverrides: null\n'),
-    ('unknown_scalar', 'schema_version: 1\nvendor: apple\nendpoints: [metal]\nslc_exclusive_bytes: 67108864\n'),
-    ('device_wrapper', 'device:\n  schema_version: 1\n  vendor: apple\n  endpoints: [metal]\n'),
-]:
-    fpath = os.path.join(p620_dir, f'{slug}.yaml')
+# Verify both exit 0 and parsed fields match between `quickdevice show --file --json` and `qpk recipe inspect`.
+match_apple_recipe = os.path.join(p620_dir, 'match-apple.yaml')
+with open(match_apple_recipe, 'w') as fh:
+    fh.write(
+        'schema: 1\n'
+        'recipe:\n'
+        '  name: match-apple\n'
+        '  version: 1\n'
+        'target:\n'
+        '  vendor: apple\n'
+        '  endpoint: metal\n'
+        '  device_id: parity-dev\n'
+        'env:\n'
+        '  PARITY_HIT: "1"\n'
+    )
+for idx, (slug, text) in enumerate([
+    ('overrides_null', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nendpoints: [metal]\noverrides: null\n'),
+    ('unknown_scalar', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nendpoints: [metal]\nslc_exclusive_bytes: 67108864\n'),
+    ('device_wrapper', 'device:\n  schema_version: 1\n  device_id: parity-dev\n  vendor: apple\n  endpoints: [metal]\n'),
+]):
+    fpath = os.path.join(p620_dir, f'a{idx:02d}.yaml')
     with open(fpath, 'w') as fh:
         fh.write(text)
-    p_qd = subprocess.run([qd_bin, 'show', '--file', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
-    p_qpk = subprocess.run([qpk, 'recipe', 'inspect', any_recipe, '--device', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    p_qd = subprocess.run([qd_bin, 'show', '--file', fpath, '--json'], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    p_qpk = subprocess.run([qpk, 'recipe', 'inspect', match_apple_recipe, '--device', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
     assert p_qd.returncode == 0, (slug, 'quickdevice failed', p_qd.stdout, p_qd.stderr)
     assert p_qpk.returncode == 0, (slug, 'qpk failed', p_qpk.stdout, p_qpk.stderr)
+    qd_obj = json.loads(p_qd.stdout)
+    assert qd_obj['device_id'] == 'parity-dev' and qd_obj['vendor'] == 'apple' and qd_obj['endpoints'] == ['metal'], (slug, qd_obj)
+    assert 'endpoint=metal, device=parity-dev, vendor=apple' in (p_qpk.stdout + p_qpk.stderr) and 'Matches current host: YES' in (p_qpk.stdout + p_qpk.stderr), (slug, p_qpk.stdout, p_qpk.stderr)
 
 # #620 Test 5: `quickdevice declare` refuses invalid endpoints/override keys before writing.
 for slug, extra_args in [
-    ('decl_bad_ep_dash', ['--endpoint', '-bad']),
+    ('decl_bad_ep_slash', ['--endpoint', 'bad/ep']),
     ('decl_bad_ep_default', ['--endpoint', 'default']),
+    ('decl_bad_ep_unknown', ['--endpoint', 'unknown']),
     ('decl_bad_ov_key', ['--override', '123BAD=1']),
 ]:
     out_p = os.path.join(p620_dir, f'{slug}.yaml')

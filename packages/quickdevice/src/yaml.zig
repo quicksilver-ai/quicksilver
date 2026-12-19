@@ -263,7 +263,6 @@ fn parseListFieldNode(
 fn overrideValueToStringAlloc(allocator: Allocator, node: *const qsyaml.Node) YamlError![]u8 {
     if (node.* != .scalar) return YamlError.InvalidValue;
     if (node.asString(null, null)) |s| return allocator.dupe(u8, s) else |_| {}
-    if (node.asInt(i64, null, null)) |n| return std.fmt.allocPrint(allocator, "{d}", .{n}) else |_| {}
     if (node.asInt(u64, null, null)) |n| return std.fmt.allocPrint(allocator, "{d}", .{n}) else |_| {}
     if (node.asBool(null, null)) |b| return allocator.dupe(u8, if (b) "true" else "false") else |_| {}
     return YamlError.InvalidValue;

@@ -6392,6 +6392,198 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     try std.testing.expect(resolution.hasEnvTargetOrRecipes(&env));
 }
 
+test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field-by-field" {
+    const alloc = std.testing.allocator;
+    const dm = @import("devmatch");
+
+    const expectOptEq = struct {
+        fn run(want: ?[]const u8, got: ?[]const u8) !void {
+            if (want) |w| {
+                try std.testing.expect(got != null);
+                try std.testing.expectEqualStrings(w, got.?);
+            } else {
+                try std.testing.expect(got == null);
+            }
+        }
+    }.run;
+
+    const knownOrNull = struct {
+        fn run(s: []const u8) ?[]const u8 {
+            if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "unknown")) return null;
+            return s;
+        }
+    }.run;
+
+    const nzU32 = struct {
+        fn run(v: u32) ?u64 {
+            return if (v == 0) null else @as(u64, v);
+        }
+    }.run;
+
+    const nzU64 = struct {
+        fn run(v: u64) ?u64 {
+            return if (v == 0) null else v;
+        }
+    }.run;
+
+    const cases = [_]struct {
+        name: []const u8,
+        yaml: []const u8,
+        want_unified: ?bool,
+        want_device_id: ?[]const u8,
+    }{
+        .{
+            .name = "full_flat",
+            .yaml =
+                \\schema_version: 1
+                \\name: "Apple M5 Ultra"
+                \\device_id: apple-m5-ultra-80c
+                \\chip: "Apple M5 Ultra"
+                \\vendor: apple
+                \\arch: arm64
+                \\os: macos
+                \\gpu_family: apple10
+                \\endpoints: [metal, cpu]
+                \\cpu_cores: 32
+                \\gpu_cores: 80
+                \\vram_gb: 512
+                \\unified_memory: true
+                \\memory_bandwidth_gbs: 800
+                \\shared_mem_kb: 32
+                \\max_threads_per_group: 1024
+                \\os_version: "26.2"
+                \\driver_version: "26.2"
+                \\runtime_abi: "metal4"
+                \\features: [metal4, nax_fp16]
+                \\tags: [lab, fast]
+                \\overrides:
+                \\  TILE_M: "64"
+                \\
+            ,
+            .want_unified = true,
+            .want_device_id = "apple-m5-ultra-80c",
+        },
+        .{
+            .name = "name_only_derived_id",
+            .yaml =
+                \\schema_version: 1
+                \\name: "Lab Box M4"
+                \\vendor: apple
+                \\endpoints: [metal]
+                \\
+            ,
+            .want_unified = null,
+            .want_device_id = "lab-box-m4",
+        },
+        .{
+            .name = "chip_only_derived_id",
+            .yaml =
+                \\schema_version: 1
+                \\chip: "Apple M4 Max"
+                \\vendor: apple
+                \\endpoints: [metal]
+                \\unified_memory: false
+                \\
+            ,
+            .want_unified = false,
+            .want_device_id = "apple-m4-max",
+        },
+        .{
+            .name = "literal_unknown_and_zero_counts",
+            .yaml =
+                \\schema_version: 1
+                \\device_id: unknown
+                \\chip: unknown
+                \\vendor: unknown
+                \\arch: unknown
+                \\os: unknown
+                \\gpu_family: unknown
+                \\driver_version: unknown
+                \\runtime_abi: unknown
+                \\cpu_cores: 0
+                \\gpu_cores: 0
+                \\vram_gb: 0
+                \\memory_bandwidth_gbs: 0
+                \\shared_mem_kb: 0
+                \\max_threads_per_group: 0
+                \\endpoints: [metal]
+                \\overrides: null
+                \\
+            ,
+            .want_unified = null,
+            .want_device_id = null,
+        },
+        .{
+            .name = "device_wrapper_and_unknown_scalar",
+            .yaml =
+                \\device:
+                \\  schema_version: 1
+                \\  device_id: wrapped-m5
+                \\  vendor: apple
+                \\  endpoints: [metal]
+                \\  slc_exclusive_bytes: 67108864
+                \\
+            ,
+            .want_unified = null,
+            .want_device_id = "wrapped-m5",
+        },
+    };
+
+    for (cases) |tc| {
+        var diag: dm.yaml.ProfileDiagnostic = .{};
+        var prof = try dm.yaml.parseCompleteProfile(alloc, tc.yaml, &diag);
+        defer prof.deinit(alloc);
+
+        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
+        defer probe.deinit(alloc);
+        try recipe.parseDeviceProfileYamlAt(alloc, tc.yaml, tc.name, &probe, true);
+
+        // Identity + string fields: qpk maps "unknown"/empty to null, otherwise exact match.
+        try expectOptEq(tc.want_device_id, probe.device_id);
+        try expectOptEq(knownOrNull(prof.name), probe.name);
+        try expectOptEq(knownOrNull(prof.os_version), probe.os_version);
+        try expectOptEq(knownOrNull(prof.device_id), probe.device_id);
+        try expectOptEq(knownOrNull(prof.device_id), probe.device);
+        try expectOptEq(knownOrNull(prof.chip), probe.chip);
+        try expectOptEq(if (prof.vendor == .unknown) null else prof.vendor.asString(), probe.vendor);
+        try expectOptEq(if (prof.arch == .unknown) null else prof.arch.asString(), probe.arch);
+        try expectOptEq(if (prof.os == .unknown) null else prof.os.asString(), probe.os);
+        try expectOptEq(knownOrNull(prof.gpu_family), probe.gpu_family);
+        try expectOptEq(knownOrNull(prof.driver_version), probe.driver_version);
+        try expectOptEq(knownOrNull(prof.runtime_abi), probe.runtime_abi);
+
+        // Counts: qpk maps 0 to null, otherwise exact match.
+        try std.testing.expectEqual(nzU32(prof.cpu_cores), probe.cpu_cores);
+        try std.testing.expectEqual(nzU32(prof.gpu_cores), probe.gpu_cores);
+        try std.testing.expectEqual(nzU64(prof.vram_gb), probe.memory_gib);
+        try std.testing.expectEqual(nzU64(prof.memory_bandwidth_gbs), probe.memory_bandwidth_gbs);
+        try std.testing.expectEqual(nzU32(prof.shared_mem_kb), probe.shared_mem_kb);
+        try std.testing.expectEqual(nzU32(prof.max_threads_per_group), probe.max_threads_per_group);
+
+        // unified_memory provenance: null when omitted, bool when explicitly present.
+        try std.testing.expectEqual(tc.want_unified, probe.unified_memory);
+
+        // Lists + overrides exact parity.
+        try std.testing.expectEqual(prof.endpoints.len, probe.endpoints.items.len);
+        for (prof.endpoints, probe.endpoints.items) |want_ep, got_ep| {
+            try std.testing.expectEqualStrings(want_ep, got_ep);
+        }
+        try std.testing.expectEqual(prof.features.len, probe.features.items.len);
+        for (prof.features, probe.features.items) |want_f, got_f| {
+            try std.testing.expectEqualStrings(want_f, got_f);
+        }
+        try std.testing.expectEqual(prof.tags.len, probe.tags.items.len);
+        for (prof.tags, probe.tags.items) |want_t, got_t| {
+            try std.testing.expectEqualStrings(want_t, got_t);
+        }
+        try std.testing.expectEqual(prof.overrides.len, probe.overrides.count());
+        for (prof.overrides) |kv| {
+            const got_v = probe.overrides.get(kv.key) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(kv.value, got_v);
+        }
+    }
+}
+
 test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env map" {
     const alloc = std.testing.allocator;
     var env = std.process.Environ.Map.init(alloc);
