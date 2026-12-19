@@ -237,21 +237,34 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const precompiled_mod = if (opts.precompile and opts.target.result.os.tag == .macos) blk: {
         const qs_aot_exe = createQsAotExe(b);
         qs_aot_exe_opt = qs_aot_exe;
-        const run_tc_id = b.addRunArtifact(qs_aot_exe);
-        run_tc_id.setName("precompile-toolchain-id");
-        run_tc_id.has_side_effects = true;
-        run_tc_id.addArg("--toolchain-id");
-        const tc_stamp = run_tc_id.addOutputFileArg("toolchain_id.txt");
-        run_tc_id.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
-        run_tc_id.addFileInput(b.path("scripts/ci/pins.tsv"));
 
+        // Step 1: always-run fail-closed toolchain identity (verifies even on cache hits;
+        // writes deterministic base_record.txt using separate (dev,ino,size,ctime) hash cache).
+        const run_id = b.addRunArtifact(qs_aot_exe);
+        run_id.setName("precompile-identity");
+        run_id.has_side_effects = true;
+        run_id.addArg("--identity");
+        const base_record = run_id.addOutputFileArg("base_record.txt");
+        run_id.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
+        run_id.addFileInput(b.path("scripts/ci/pins.tsv"));
+        run_id.addPrefixedDirectoryArg("--hash-cache-dir=", .cache_root);
+
+        // Step 2: compiler flag/std probes, cached on base_record.txt + pins.tsv.
+        const run_probe = b.addRunArtifact(qs_aot_exe);
+        run_probe.setName("precompile-probes");
+        run_probe.addArg("--probe");
+        const probe_record = run_probe.addOutputFileArg("probe_record.txt");
+        run_probe.addFileArg(base_record);
+        run_probe.addFileArg(b.path("scripts/ci/pins.tsv"));
+
+        // Step 3: compile metallibs using ONLY base_record.txt + probe_record.txt (zero xcrun/PATH).
         const run_aot = b.addRunArtifact(qs_aot_exe);
         run_aot.setName("precompile-metallibs");
         const out_dir = run_aot.addOutputDirectoryArg("precompiled_metallibs");
-        run_aot.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
-        run_aot.addFileInput(b.path("scripts/ci/pins.tsv"));
-        run_aot.addArg("--toolchain-id-file");
-        run_aot.addFileArg(tc_stamp);
+        run_aot.addArg("--identity-file");
+        run_aot.addFileArg(base_record);
+        run_aot.addArg("--probe-file");
+        run_aot.addFileArg(probe_record);
         break :blk b.createModule(.{
             .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
             .target = opts.target,

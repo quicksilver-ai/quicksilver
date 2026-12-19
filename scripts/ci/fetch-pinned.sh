@@ -92,6 +92,30 @@ validate_metal_version_list() {
   return 0
 }
 
+validate_probe_rejects_list() {
+  local raw="$1" rest="$1" item seen=","
+  if [ -z "$raw" ] || [[ "$raw" == *, ]] || [[ "$raw" == ,* ]]; then
+    return 1
+  fi
+  while [ -n "$rest" ]; do
+    if [[ "$rest" == *,* ]]; then
+      item="${rest%%,*}"
+      rest="${rest#*,}"
+    else
+      item="$rest"
+      rest=""
+    fi
+    if [[ ! "$item" =~ ^[1-9][0-9]*:(unknown_flag|unsupported_std|min_os_required)$ ]]; then
+      return 1
+    fi
+    case "$seen" in
+      *",${item},"*) return 1 ;;
+    esac
+    seen="${seen}${item},"
+  done
+  return 0
+}
+
 tab=$'\t'
 header_seen=0
 row_count=0
@@ -175,6 +199,16 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
       fi
       if ! validate_metal_version_list "$c5"; then
         echo "fetch-pinned: ${pins_file}:${line_no}: xcode-metal-toolchain pin must be unique comma-separated exact N.M versions (got: '$c5')" >&2
+        exit 2
+      fi
+      ;;
+    metal-probe-rejects)
+      if [[ ! "$c4" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: metal-probe-rejects source must be an exact N.M version (got: '$c4')" >&2
+        exit 2
+      fi
+      if ! validate_probe_rejects_list "$c5"; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: metal-probe-rejects pin must be unique comma-separated rc:class entries (got: '$c5')" >&2
         exit 2
       fi
       ;;
@@ -308,6 +342,41 @@ parse_sibling_llvm_version() {
   return 1
 }
 
+parse_metallib_version() {
+  local output="$1" line rest ver
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      "AIR-LLD "*)
+        if [[ "$line" == *"(metalfe-"* ]]; then
+          rest="${line#*(metalfe-}"
+          ver="${rest%%[\)[:space:]]*}"
+          if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*$ ]]; then
+            printf '%s' "$ver"
+            return 0
+          fi
+        fi
+        rest="${line#"AIR-LLD "}"
+        ver="${rest%%[[:space:]\(]*}"
+        if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*$ ]]; then
+          printf '%s' "$ver"
+          return 0
+        fi
+        ;;
+      "Apple LLVM version "*)
+        rest="${line#"Apple LLVM version "}"
+        ver="${rest%%[[:space:]\(]*}"
+        if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*$ ]]; then
+          printf '%s' "$ver"
+          return 0
+        fi
+        ;;
+    esac
+  done <<< "$output"
+  return 1
+}
+
 # Verify the active Metal toolchain against the admitted version list in pins.tsv.
 # Prints: <metal_bin><TAB><metallib_bin><TAB><admitted_ver><TAB><full_ver><TAB><installed_dir>
 # Returns: 0 = present & admitted, 3 = absent, 1 = present but unadmitted/incomplete/mismatched.
@@ -373,6 +442,20 @@ verify_metal_toolchain() {
     echo "fetch-pinned: missing sibling metallib beside ${metal_bin}: '${metallib_bin}'" >&2
     return 1
   fi
+  local metallib_out="" metallib_ver=""
+  if ! metallib_out="$("$metallib_bin" --version 2>&1)"; then
+    echo "fetch-pinned: sibling '${metallib_bin} --version' failed" >&2
+    return 1
+  fi
+  if ! metallib_ver="$(parse_metallib_version "$metallib_out")"; then
+    echo "fetch-pinned: cannot parse metallib version from '${metallib_bin} --version'" >&2
+    return 1
+  fi
+  if [ "$metallib_ver" != "$metal_ver" ] && [[ "$metallib_ver" != "${metal_ver}."* ]]; then
+    echo "fetch-pinned: sibling metallib version '${metallib_ver}' does not match metal version '${metal_ver}'" >&2
+    return 1
+  fi
+  first_sib_ver="$metallib_ver"
 
   for sib in metal-readobj metal-nm metal-objcopy; do
     sib_path="${tool_dir}/${sib}"
@@ -415,7 +498,20 @@ verify_metal_toolchain() {
     echo "fetch-pinned: InstalledDir contains tab or newline (refused)" >&2
     return 1
   fi
-  printf '%s\t%s\t%s\t%s\t%s\n' "$metal_bin" "$metallib_bin" "$metal_ver" "$full_ver" "$installed_dir"
+
+  local effective_dev_dir="${DEVELOPER_DIR:-}"
+  if [ -z "$effective_dev_dir" ] && command -v xcode-select >/dev/null 2>&1; then
+    effective_dev_dir="$(xcode-select -p 2>/dev/null || true)"
+  fi
+  if [ -z "$effective_dev_dir" ] || [[ "$effective_dev_dir" != /* ]]; then
+    echo "fetch-pinned: cannot resolve absolute DEVELOPER_DIR (got '${effective_dev_dir}')" >&2
+    return 1
+  fi
+  if [[ "$effective_dev_dir" == *$'\t'* ]] || [[ "$effective_dev_dir" == *$'\n'* ]]; then
+    echo "fetch-pinned: DEVELOPER_DIR contains tab or newline (refused)" >&2
+    return 1
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$metal_bin" "$metallib_bin" "$metal_ver" "$full_ver" "$installed_dir" "$effective_dev_dir"
   return 0
 }
 
