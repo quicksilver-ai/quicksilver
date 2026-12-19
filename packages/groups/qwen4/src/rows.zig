@@ -19,6 +19,7 @@ const ctl = @import("controls.zig");
 const cand1b = @import("candidates_pr1b.zig");
 const pr2 = @import("candidates_pr2.zig");
 const pr3a = @import("candidates_pr3a.zig");
+const pr3b = @import("candidates_pr3b.zig");
 
 pub fn Rows(comptime Runner: type) type {
     // Parity tests both `.normal` and `.wide` dynamic ranges (0-ULP bit-exactness, ~8s total).
@@ -693,7 +694,13 @@ pub fn Rows(comptime Runner: type) type {
             const topk: i32 = 8;
             var seed_idx: u64 = 0;
 
-            for ([_]i32{ 1, 8, 16, 32 }) |m| {
+            inline for (.{
+                .{ .m = @as(i32, 1), .mtag = "M1" },
+                .{ .m = @as(i32, 8), .mtag = "M8" },
+                .{ .m = @as(i32, 16), .mtag = "M16" },
+                .{ .m = @as(i32, 32), .mtag = "M32" },
+            }) |ms| {
+                const m = ms.m;
                 for (active_dists) |dist| {
                     seed_idx += 1;
                     var x = try h.makeBf16(qctx.dev, &.{ m, k_dim }, 0x202_0000 +% seed_idx * 17, dist);
@@ -708,7 +715,9 @@ pub fn Rows(comptime Runner: type) type {
                     // Run the 16 bespoke kit `moeRouterTopK` keys (`topk` + `topk_gate`, M in {1,8,16,32}).
                     var logits = try h.makeBf16(qctx.dev, &.{ m, e_cnt }, 0x202_6000 +% seed_idx * 29, dist);
                     defer logits.deinit();
-                    for ([_]bool{ false, true }) |with_gate| {
+                    inline for (.{ false, true }) |with_gate| {
+                        const otag = (if (with_gate) "topk_gate_" else "topk_") ++ ms.mtag;
+                        const owner = comptime pr3b.fus2Pr3bOwner("MOE-02", otag);
                         var ia = try h.allocZeroOut(qctx.dev, &.{ m, topk }, .uint32);
                         defer ia.deinit();
                         var ib = try h.allocZeroOut(qctx.dev, &.{ m, topk }, .uint32);
@@ -740,15 +749,14 @@ pub fn Rows(comptime Runner: type) type {
                                 try ctl.launchMoeRouterTopK(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.gx, p.gw, p.ia.tensor, p.sa.tensor, if (p.with_gate) p.ga.tensor else null, p.m, e_cnt, topk, k_dim);
                             }
                             fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                                try ctl.launchMoeRouterTopK(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.gx, p.gw, p.ib.tensor, p.sb.tensor, if (p.with_gate) p.gb.tensor else null, p.m, e_cnt, topk, k_dim);
+                                if (comptime owner == .fused_dag) {
+                                    try pr3b.launchDagMoe02(with_gate, p.q.dev, &p.q.pipelines, e, p.logits, p.gx, p.gw, p.ib.tensor, p.sb.tensor, if (with_gate) p.gb.tensor else null, @intCast(p.m));
+                                } else {
+                                    try ctl.launchMoeRouterTopK(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.gx, p.gw, p.ib.tensor, p.sb.tensor, if (p.with_gate) p.gb.tensor else null, p.m, e_cnt, topk, k_dim);
+                                }
                             }
                             fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                            fn runB(p: *@This()) anyerror!void {
-                                try h.candidateStubSubmit("MOE-02/topk", p, struct {
-                                    fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                    const P = @TypeOf(p.*);
-                                }.go);
-                            }
+                            fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                             fn check(p: *@This()) h.BitCmp {
                                 var cmp = h.mergeCmp(h.compareTensorsBitExact(p.ia, p.ib), h.compareTensorsBitExact(p.sa, p.sb));
                                 if (p.with_gate) cmp = h.mergeCmp(cmp, h.compareTensorsBitExact(p.ga, p.gb));
@@ -771,7 +779,11 @@ pub fn Rows(comptime Runner: type) type {
                             .m = m,
                         };
                         const tkey = try std.fmt.bufPrint(&kbuf, "MOE-02/{s}_M{d}_E256_{s}", .{ if (with_gate) "topk_gate" else "topk", m, dist.tag() });
-                        try Runner.runPair(tkey, "bf16", &tc, TopkCtx.runA, TopkCtx.runB, TopkCtx.check);
+                        if (comptime owner == .fused_dag) {
+                            try Runner.runCandidatePair(tkey, "bf16", &tc, TopkCtx.runA, TopkCtx.runB, TopkCtx.check);
+                        } else {
+                            try Runner.runPair(tkey, "bf16", &tc, TopkCtx.runA, TopkCtx.runB, TopkCtx.check);
+                        }
                     }
                 }
             }
@@ -1213,7 +1225,12 @@ pub fn Rows(comptime Runner: type) type {
             const tail_cap: i32 = ratio - 1;
             var seed_idx: u64 = 0;
 
-            for ([_]i32{ 8, 24 }) |n_lanes| {
+            inline for (.{
+                .{ .n_lanes = @as(i32, 8), .otag = "K8" },
+                .{ .n_lanes = @as(i32, 24), .otag = "K24" },
+            }) |ls| {
+                const owner = comptime pr3b.fus2Pr3bOwner("ATT-17", ls.otag);
+                const n_lanes = ls.n_lanes;
                 for (active_dists) |dist| {
                     seed_idx += 1;
 
@@ -1289,15 +1306,14 @@ pub fn Rows(comptime Runner: type) type {
                             try ctl.launchQsaTailCommitBatch(p.alloc, p.q.dev, &p.q.pipelines, e, p.raw, p.meta, p.tails, p.fka.tensor, p.nta.tensor, dim, p.max_cat, p.k_cnt, ratio);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchQsaTailCommitBatch(p.alloc, p.q.dev, &p.q.pipelines, e, p.raw, p.meta, p.tails, p.fkb.tensor, p.ntb.tensor, dim, p.max_cat, p.k_cnt, ratio);
+                            if (comptime owner == .fused_dag) {
+                                try pr3b.launchDagAtt17(p.q.dev, &p.q.pipelines, e, p.raw, p.meta, p.tails, p.fkb.tensor, p.ntb.tensor, @intCast(p.max_cat), @intCast(p.k_cnt));
+                            } else {
+                                try ctl.launchQsaTailCommitBatch(p.alloc, p.q.dev, &p.q.pipelines, e, p.raw, p.meta, p.tails, p.fkb.tensor, p.ntb.tensor, dim, p.max_cat, p.k_cnt, ratio);
+                            }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            try h.candidateStubSubmit("ATT-17", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp {
                             // Compare strictly the written prefix [0..new_tail_len) per lane, then merge with full_k.
                             const ba = p.nta.bytes();
@@ -1347,7 +1363,11 @@ pub fn Rows(comptime Runner: type) type {
                     };
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "ATT-17/L{d}_R{d}_D{d}_{s}", .{ n_lanes, ratio, dim, dist.tag() });
-                    try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    if (comptime owner == .fused_dag) {
+                        try Runner.runCandidatePair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    } else {
+                        try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    }
                 }
             }
             try Runner.endRow("ATT-17");
