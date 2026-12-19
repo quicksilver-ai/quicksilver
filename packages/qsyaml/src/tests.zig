@@ -453,3 +453,150 @@ test "qsyaml: Psych ScalarScanner separator-stripped ints, symbols, and timestam
         try testing.expectEqualStrings(tok, try m.getString(tok, null));
     }
 }
+
+fn checkWriteParseRoundTrip(s: []const u8) !bool {
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    qsyaml.writeScalar(&aw.writer, s) catch |err| {
+        try testing.expectEqual(qsyaml.Error.UnrepresentableScalar, err);
+        // Must write zero bytes when refusing an unrepresentable scalar.
+        try testing.expectEqual(@as(usize, 0), aw.written().len);
+        return false;
+    };
+    const scalar_bytes = aw.written();
+
+    // Also verify writeQuotedString accepts the same value and round-trips identically.
+    var qw: std.Io.Writer.Allocating = .init(alloc);
+    defer qw.deinit();
+    try qsyaml.writeQuotedString(&qw.writer, s);
+
+    // 1. As a mapping value: `k: <writeScalar(s)>\n`
+    const val_doc = try std.fmt.allocPrint(alloc, "k: {s}\n", .{scalar_bytes});
+    defer alloc.free(val_doc);
+    var dv = try qsyaml.parse(alloc, val_doc, .{});
+    defer dv.deinit();
+    const mv = try dv.asMap(null);
+    try testing.expectEqualStrings(s, try mv.getString("k", null));
+
+    // 2. As a mapping key: `<writeScalar(s)>: ok\n`
+    {
+        const key_doc = try std.fmt.allocPrint(alloc, "{s}: ok\n", .{scalar_bytes});
+        defer alloc.free(key_doc);
+        var dk = try qsyaml.parse(alloc, key_doc, .{});
+        defer dk.deinit();
+        const mk = try dk.asMap(null);
+        try testing.expectEqualStrings("ok", try mk.getString(s, null));
+    }
+
+    // 3. As a block sequence item: `- <writeScalar(s)>\n`
+    {
+        const seq_doc = try std.fmt.allocPrint(alloc, "- {s}\n", .{scalar_bytes});
+        defer alloc.free(seq_doc);
+        var ds = try qsyaml.parse(alloc, seq_doc, .{});
+        defer ds.deinit();
+        const ls = try ds.root.asList(null, null);
+        try testing.expectEqual(@as(usize, 1), ls.len);
+        try testing.expectEqualStrings(s, try ls[0].asString(null, null));
+    }
+
+    // 4. As a root scalar: `<writeScalar(s)>\n`
+    {
+        const root_doc = try std.fmt.allocPrint(alloc, "{s}\n", .{scalar_bytes});
+        defer alloc.free(root_doc);
+        var dr = try qsyaml.parse(alloc, root_doc, .{});
+        defer dr.deinit();
+        try testing.expectEqualStrings(s, try dr.root.asString(null, null));
+    }
+
+    // 5. Explicit writeQuotedString as value: `k: <writeQuotedString(s)>\n`
+    const q_doc = try std.fmt.allocPrint(alloc, "k: {s}\n", .{qw.written()});
+    defer alloc.free(q_doc);
+    var dq = try qsyaml.parse(alloc, q_doc, .{});
+    defer dq.deinit();
+    const mq = try dq.asMap(null);
+    try testing.expectEqualStrings(s, try mq.getString("k", null));
+
+    return true;
+}
+
+test "qsyaml (#530): writeScalar/writeQuotedString only emit what parse accepts and refuse unrepresentable bytes with zero output" {
+    // 1. Exhaustive single-byte and embedded-byte property check (0x00..0xFF).
+    for (0..256) |bv| {
+        const b: u8 = @intCast(bv);
+        const single = [_]u8{b};
+        const embedded = [_]u8{ 'a', b, 'b' };
+        const expect_ok = (b >= 0x20 and b <= 0x7E) or b == '\t' or b == '\n' or b == '\r' or b == 0x08 or b == 0x0C;
+
+        const single_ok = try checkWriteParseRoundTrip(&single);
+        try testing.expectEqual(expect_ok, single_ok);
+        const emb_ok = try checkWriteParseRoundTrip(&embedded);
+        try testing.expectEqual(expect_ok, emb_ok);
+    }
+
+    // 2. Every C1 control (U+0080..U+009F incl. NEL U+0085), LS (U+2028), PS (U+2029), BOM (U+FEFF).
+    var cp: u21 = 0x80;
+    while (cp <= 0x9F) : (cp += 1) {
+        var utf8_buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, &utf8_buf);
+        const emb = try std.fmt.allocPrint(alloc, "x{s}y", .{utf8_buf[0..n]});
+        defer alloc.free(emb);
+        try testing.expect(!(try checkWriteParseRoundTrip(utf8_buf[0..n])));
+        try testing.expect(!(try checkWriteParseRoundTrip(emb)));
+    }
+    for ([_]u21{ 0x2028, 0x2029, 0xFEFF }) |bad_cp| {
+        var utf8_buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(bad_cp, &utf8_buf);
+        const emb = try std.fmt.allocPrint(alloc, "x{s}y", .{utf8_buf[0..n]});
+        defer alloc.free(emb);
+        try testing.expect(!(try checkWriteParseRoundTrip(utf8_buf[0..n])));
+        try testing.expect(!(try checkWriteParseRoundTrip(emb)));
+    }
+
+    // 3. Invalid UTF-8 sequences (overlong, truncated, encoded surrogate, >U+10FFFF).
+    const bad_utf8 = [_][]const u8{
+        "\xff",
+        "ok\xff",
+        "\xc0\x80",
+        "\xe2\x80",
+        "\xed\xa0\x80", // UTF-8 encoded U+D800 surrogate
+        "\xf4\x90\x80\x80", // > U+10FFFF
+    };
+    for (bad_utf8) |bad| {
+        try testing.expect(!(try checkWriteParseRoundTrip(bad)));
+        var qw: std.Io.Writer.Allocating = .init(alloc);
+        defer qw.deinit();
+        try testing.expectError(qsyaml.Error.UnrepresentableScalar, qsyaml.writeQuotedString(&qw.writer, bad));
+        try testing.expectEqual(@as(usize, 0), qw.written().len);
+    }
+
+    // 4. Valid non-ASCII UTF-8 and document-marker-prefix scalars round-trip identically.
+    const valid_utf8 = [_][]const u8{
+        "",
+        "---",
+        "--- a",
+        "...",
+        "... a",
+        "caf\xc3\xa9",
+        "\xc2\xa0nbsp",
+        "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",
+        "\xf0\x9f\x9a\x80",
+        "\xe2\x80\xa7ok\xe2\x80\xaa",
+        "\xef\xbf\xbd",
+    };
+    for (valid_utf8) |ok| {
+        try testing.expect(try checkWriteParseRoundTrip(ok));
+    }
+
+    // 5. Seeded property test over random strings (representable & unrepresentable).
+    var prng = std.Random.DefaultPrng.init(0x530_5153_5941_4D4C);
+    const rand = prng.random();
+    const pool = "abc0123456789:-?#[]{},\"'\\\t\n\r\x08\x0c\x00\x01\x7f\xff ";
+    var buf: [32]u8 = undefined;
+    for (0..500) |_| {
+        const len = rand.uintLessThan(usize, buf.len);
+        for (buf[0..len]) |*slot| {
+            slot.* = pool[rand.uintLessThan(usize, pool.len)];
+        }
+        _ = try checkWriteParseRoundTrip(buf[0..len]);
+    }
+}

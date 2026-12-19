@@ -95,248 +95,17 @@ pub const ProfileOverlay = struct {
     }
 };
 
-// ── Shared YAML Scalar / Line Helpers (reused by `matcher.zig`) ──────────────
+// ── Profile & Overlay Parsing (single owner: `qsyaml.parse`) ────────────────
 
-pub fn stripBom(input: []const u8) []const u8 {
-    if (input.len >= 3 and input[0] == 0xEF and input[1] == 0xBB and input[2] == 0xBF) {
-        return input[3..];
-    }
-    return input;
+fn mapQsyamlError(err: qsyaml.Error) YamlError {
+    return switch (err) {
+        qsyaml.Error.OutOfMemory => YamlError.OutOfMemory,
+        qsyaml.Error.TabForbidden => YamlError.TabInIndentation,
+        qsyaml.Error.UnterminatedString => YamlError.UnterminatedString,
+        qsyaml.Error.DuplicateKey, qsyaml.Error.TypeMismatch, qsyaml.Error.IntegerOverflow, qsyaml.Error.UnexpectedNull => YamlError.InvalidValue,
+        else => YamlError.InvalidYaml,
+    };
 }
-
-/// Counts leading spaces; rejects tabs in indentation.
-pub fn leadingIndent(line: []const u8) YamlError!usize {
-    var n: usize = 0;
-    while (n < line.len) : (n += 1) {
-        if (line[n] == ' ') continue;
-        if (line[n] == '\t') return YamlError.TabInIndentation;
-        break;
-    }
-    return n;
-}
-
-/// Strips trailing `# ...` comment outside single/double quotes (YAML 1.2 whitespace rule).
-pub fn stripComment(line: []const u8) []const u8 {
-    var in_single = false;
-    var in_double = false;
-    var escaped = false;
-    for (line, 0..) |ch, idx| {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (in_double) {
-            if (ch == '\\') {
-                escaped = true;
-            } else if (ch == '"') {
-                in_double = false;
-            }
-            continue;
-        }
-        if (in_single) {
-            if (ch == '\'') {
-                if (idx + 1 < line.len and line[idx + 1] == '\'') {
-                    escaped = true;
-                } else {
-                    in_single = false;
-                }
-            }
-            continue;
-        }
-        if (ch == '"') {
-            in_double = true;
-        } else if (ch == '\'') {
-            in_single = true;
-        } else if (ch == '#' and (idx == 0 or line[idx - 1] == ' ' or line[idx - 1] == '\t')) {
-            return std.mem.trimEnd(u8, line[0..idx], " \t\r");
-        }
-    }
-    return std.mem.trimEnd(u8, line, " \t\r");
-}
-
-/// Finds the first unquoted `:` that separates a YAML mapping key from its value.
-pub fn findKeyColon(trimmed: []const u8) ?usize {
-    var in_single = false;
-    var in_double = false;
-    var escaped = false;
-    for (trimmed, 0..) |ch, idx| {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (in_double) {
-            if (ch == '\\') {
-                escaped = true;
-            } else if (ch == '"') {
-                in_double = false;
-            }
-            continue;
-        }
-        if (in_single) {
-            if (ch == '\'') in_single = false;
-            continue;
-        }
-        if (ch == '"') {
-            in_double = true;
-        } else if (ch == '\'') {
-            in_single = true;
-        } else if (ch == ':') {
-            if (idx + 1 == trimmed.len or trimmed[idx + 1] == ' ' or trimmed[idx + 1] == '\t') {
-                return idx;
-            }
-        }
-    }
-    return null;
-}
-
-/// Unquotes a YAML scalar (double-quoted, single-quoted, or bare) into a freshly allocated slice.
-pub fn unquoteScalarAlloc(allocator: Allocator, raw: []const u8) YamlError![]u8 {
-    const s = std.mem.trim(u8, raw, " \t\r");
-    if (s.len == 0) return allocator.dupe(u8, "");
-
-    if (s[0] == '"') {
-        if (s.len < 2 or s[s.len - 1] != '"') return YamlError.UnterminatedString;
-        var out: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer out.deinit(allocator);
-        var idx: usize = 1;
-        while (idx + 1 < s.len) : (idx += 1) {
-            const ch = s[idx];
-            if (ch == '\\' and idx + 2 < s.len) {
-                idx += 1;
-                const esc = s[idx];
-                switch (esc) {
-                    'n' => try out.append(allocator, '\n'),
-                    'r' => try out.append(allocator, '\r'),
-                    't' => try out.append(allocator, '\t'),
-                    '\\' => try out.append(allocator, '\\'),
-                    '"' => try out.append(allocator, '"'),
-                    '/' => try out.append(allocator, '/'),
-                    else => {
-                        try out.append(allocator, '\\');
-                        try out.append(allocator, esc);
-                    },
-                }
-            } else {
-                try out.append(allocator, ch);
-            }
-        }
-        return out.toOwnedSlice(allocator);
-    }
-
-    if (s[0] == '\'') {
-        if (s.len < 2 or s[s.len - 1] != '\'') return YamlError.UnterminatedString;
-        var out: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer out.deinit(allocator);
-        var idx: usize = 1;
-        while (idx + 1 < s.len) : (idx += 1) {
-            if (s[idx] == '\'' and idx + 2 < s.len and s[idx + 1] == '\'') {
-                try out.append(allocator, '\'');
-                idx += 1;
-            } else {
-                try out.append(allocator, s[idx]);
-            }
-        }
-        return out.toOwnedSlice(allocator);
-    }
-
-    return allocator.dupe(u8, s);
-}
-
-/// Parses an inline YAML flow list `[a, "b", 'c']` into freshly allocated strings.
-pub fn parseFlowListAlloc(allocator: Allocator, raw: []const u8) YamlError![]const []const u8 {
-    const s = std.mem.trim(u8, raw, " \t\r");
-    if (s.len < 2 or s[0] != '[' or s[s.len - 1] != ']') return YamlError.InvalidYaml;
-    const inner = std.mem.trim(u8, s[1 .. s.len - 1], " \t\r");
-    if (inner.len == 0) return &.{};
-
-    var list: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer {
-        for (list.items) |it| prof.freeStr(allocator, it);
-        list.deinit(allocator);
-    }
-
-    var start: usize = 0;
-    var in_single = false;
-    var in_double = false;
-    var escaped = false;
-    var idx: usize = 0;
-    while (idx <= inner.len) : (idx += 1) {
-        const at_end = (idx == inner.len);
-        const ch: u8 = if (at_end) ',' else inner[idx];
-        if (!at_end) {
-            if (escaped) {
-                escaped = false;
-                continue;
-            }
-            if (in_double) {
-                if (ch == '\\') {
-                    escaped = true;
-                } else if (ch == '"') {
-                    in_double = false;
-                }
-                continue;
-            }
-            if (in_single) {
-                if (ch == '\'') in_single = false;
-                continue;
-            }
-            if (ch == '"') {
-                in_double = true;
-                continue;
-            }
-            if (ch == '\'') {
-                in_single = true;
-                continue;
-            }
-        }
-        if (ch == ',') {
-            const elem_raw = std.mem.trim(u8, inner[start..idx], " \t\r");
-            if (elem_raw.len > 0) {
-                const unq = try unquoteScalarAlloc(allocator, elem_raw);
-                errdefer allocator.free(unq);
-                try list.append(allocator, unq);
-            }
-            start = idx + 1;
-        }
-    }
-    if (in_single or in_double) return YamlError.UnterminatedString;
-    if (list.items.len == 0) {
-        list.deinit(allocator);
-        return &.{};
-    }
-    return list.toOwnedSlice(allocator);
-}
-
-pub fn parseBoolScalar(raw: []const u8) YamlError!bool {
-    const s = std.mem.trim(u8, raw, " \t\r");
-    if (std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "yes") or std.mem.eql(u8, s, "1")) {
-        return true;
-    }
-    if (std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "no") or std.mem.eql(u8, s, "0")) {
-        return false;
-    }
-    return YamlError.InvalidValue;
-}
-
-pub fn parseU32Scalar(raw: []const u8) YamlError!u32 {
-    const s = std.mem.trim(u8, raw, " \t\r");
-    return std.fmt.parseInt(u32, s, 10) catch return YamlError.InvalidValue;
-}
-
-// ── Profile & Overlay Parsing ────────────────────────────────────────────────
-
-const Section = enum {
-    none,
-    endpoints,
-    add_endpoints,
-    remove_endpoints,
-    features,
-    add_features,
-    remove_features,
-    tags,
-    add_tags,
-    overrides,
-};
 
 fn appendToListField(
     allocator: Allocator,
@@ -382,284 +151,164 @@ fn setOptionalStr(allocator: Allocator, slot: *?[]const u8, val: []const u8) !vo
     slot.* = dup;
 }
 
-/// Parses a `quickdevice.yaml` document into a `ProfileOverlay` (preserving explicit-vs-omitted fields).
+fn parseListFieldNode(
+    allocator: Allocator,
+    node: *const qsyaml.Node,
+    field: *[]const []const u8,
+    replace: bool,
+) YamlError!void {
+    if (replace) {
+        prof.freeStrList(allocator, field.*);
+        field.* = &.{};
+    }
+    switch (node.*) {
+        .null_ => {},
+        .scalar => {
+            const s = node.asString(null, null) catch |e| return mapQsyamlError(e);
+            try appendToListField(allocator, field, s);
+        },
+        .list => |*l| {
+            for (l.items.items) |*item| {
+                const s = item.asString(null, null) catch |e| return mapQsyamlError(e);
+                try appendToListField(allocator, field, s);
+            }
+        },
+        .map => return YamlError.InvalidYaml,
+    }
+}
+
+fn overrideValueToStringAlloc(allocator: Allocator, node: *const qsyaml.Node) YamlError![]u8 {
+    if (node.* != .scalar) return YamlError.InvalidValue;
+    if (node.asString(null, null)) |s| return allocator.dupe(u8, s) else |_| {}
+    if (node.asInt(u64, null, null)) |n| return std.fmt.allocPrint(allocator, "{d}", .{n}) else |_| {}
+    if (node.asBool(null, null)) |b| return allocator.dupe(u8, if (b) "true" else "false") else |_| {}
+    return YamlError.InvalidValue;
+}
+
+/// Parses a `quickdevice.yaml` document into a `ProfileOverlay` (preserving explicit-vs-omitted fields)
+/// using the single strict-subset YAML owner (`qsyaml.parse`).
 pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!ProfileOverlay {
     var ov: ProfileOverlay = .{};
     errdefer ov.deinit(allocator);
 
-    const body = stripBom(text);
-    var section: Section = .none;
-    var section_indent: usize = 0;
-    var base_indent: ?usize = null;
-    var inside_device_wrapper = false;
+    var doc = qsyaml.parse(allocator, text, .{}) catch |err| {
+        if (err == qsyaml.Error.EmptyDocument) return ov;
+        return mapQsyamlError(err);
+    };
+    defer doc.deinit();
 
-    var line_it = std.mem.splitScalar(u8, body, '\n');
-    while (line_it.next()) |raw_line| {
-        const clean = stripComment(raw_line);
-        const trimmed = std.mem.trim(u8, clean, " \t\r");
-        if (trimmed.len == 0) continue;
-        if (std.mem.eql(u8, trimmed, "---") or std.mem.eql(u8, trimmed, "...")) continue;
-
-        const indent = try leadingIndent(clean);
-
-        // Optional top-level `device:` wrapper support.
-        if (base_indent == null and !inside_device_wrapper and indent == 0) {
-            if (findKeyColon(trimmed)) |cidx| {
-                const k = std.mem.trim(u8, trimmed[0..cidx], " \t");
-                const v = std.mem.trim(u8, trimmed[cidx + 1 ..], " \t");
-                if (std.mem.eql(u8, k, "device") and v.len == 0) {
-                    inside_device_wrapper = true;
-                    continue;
-                }
+    const root_map = doc.asMap(null) catch |err| return mapQsyamlError(err);
+    const map: *const qsyaml.Map = blk: {
+        if (root_map.get("device")) |dev_node| {
+            // A `device:` wrapper with sibling root keys is refused rather than silently
+            // dropping either the wrapped map or its siblings.
+            if (root_map.entries.count() > 1) return YamlError.InvalidYaml;
+            switch (dev_node.*) {
+                .map => |*m| break :blk m,
+                .null_ => return ov,
+                .list => return YamlError.InvalidYaml,
+                .scalar => break :blk root_map,
             }
         }
+        break :blk root_map;
+    };
 
-        if (base_indent == null) {
-            base_indent = indent;
-        }
-        const root_indent = base_indent.?;
+    var it = map.entries.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        const val = kv.value_ptr;
 
-        // If we dropped back to root_indent (and it isn't a same-indent sequence item), exit section.
-        if (section != .none) {
-            const is_seq_item = std.mem.startsWith(u8, trimmed, "- ") or std.mem.eql(u8, trimmed, "-");
-            if (section == .overrides) {
-                if (indent <= section_indent) section = .none;
-            } else {
-                if (indent < section_indent or (indent == section_indent and !is_seq_item)) {
-                    section = .none;
-                }
-            }
-        }
-
-        if (section != .none) {
-            switch (section) {
-                .endpoints, .add_endpoints, .remove_endpoints, .features, .add_features, .remove_features, .tags, .add_tags => {
-                    if (!std.mem.startsWith(u8, trimmed, "-")) return YamlError.InvalidYaml;
-                    const item_raw = std.mem.trim(u8, trimmed[1..], " \t");
-                    const item = try unquoteScalarAlloc(allocator, item_raw);
-                    defer allocator.free(item);
-                    switch (section) {
-                        .endpoints => try appendToListField(allocator, &ov.endpoints, item),
-                        .add_endpoints => try appendToListField(allocator, &ov.add_endpoints, item),
-                        .remove_endpoints => try appendToListField(allocator, &ov.remove_endpoints, item),
-                        .features => try appendToListField(allocator, &ov.features, item),
-                        .add_features => try appendToListField(allocator, &ov.add_features, item),
-                        .remove_features => try appendToListField(allocator, &ov.remove_features, item),
-                        .tags => try appendToListField(allocator, &ov.tags, item),
-                        .add_tags => try appendToListField(allocator, &ov.add_tags, item),
-                        else => unreachable,
-                    }
-                    continue;
-                },
-                .overrides => {
-                    const cidx = findKeyColon(trimmed) orelse return YamlError.InvalidYaml;
-                    const k_raw = std.mem.trim(u8, trimmed[0..cidx], " \t");
-                    const v_raw = std.mem.trim(u8, trimmed[cidx + 1 ..], " \t");
-                    const k_unq = try unquoteScalarAlloc(allocator, k_raw);
-                    defer allocator.free(k_unq);
-                    const v_unq = try unquoteScalarAlloc(allocator, v_raw);
-                    defer allocator.free(v_unq);
-                    try appendKvField(allocator, &ov.overrides, k_unq, v_unq);
-                    continue;
-                },
-                .none => unreachable,
-            }
-        }
-
-        if (indent != root_indent) return YamlError.InvalidYaml;
-
-        const colon = findKeyColon(trimmed) orelse return YamlError.InvalidYaml;
-        const key_raw = std.mem.trim(u8, trimmed[0..colon], " \t");
-        const val_raw = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
-        const key = try unquoteScalarAlloc(allocator, key_raw);
-        defer allocator.free(key);
-
-        inline for (@typeInfo(prof.Provenance).@"struct".field_names) |field| {
-            if (std.mem.eql(u8, key, field) and @field(ov, field) != null)
-                return YamlError.InvalidValue;
-        }
         if (std.mem.eql(u8, key, "schema_version")) {
-            if (ov.schema_version != null) return YamlError.InvalidValue;
-            ov.schema_version = try parseU32Scalar(val_raw);
-            if (ov.schema_version.? != prof.CURRENT_SCHEMA_VERSION) return YamlError.InvalidValue;
+            const v = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
+            if (v != prof.CURRENT_SCHEMA_VERSION) return YamlError.InvalidValue;
+            ov.schema_version = v;
         } else if (std.mem.eql(u8, key, "name")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            try setOptionalStr(allocator, &ov.name, u);
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            try setOptionalStr(allocator, &ov.name, s);
         } else if (std.mem.eql(u8, key, "device_id")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            try setOptionalStr(allocator, &ov.device_id, u);
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            try setOptionalStr(allocator, &ov.device_id, s);
         } else if (std.mem.eql(u8, key, "chip")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            try setOptionalStr(allocator, &ov.chip, u);
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            try setOptionalStr(allocator, &ov.chip, s);
         } else if (std.mem.eql(u8, key, "vendor")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            ov.vendor = Vendor.parse(u) orelse return YamlError.InvalidValue;
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            ov.vendor = Vendor.parse(s) orelse return YamlError.InvalidValue;
         } else if (std.mem.eql(u8, key, "arch")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            ov.arch = Arch.parse(u) orelse return YamlError.InvalidValue;
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            ov.arch = Arch.parse(s) orelse return YamlError.InvalidValue;
         } else if (std.mem.eql(u8, key, "os")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            ov.os = Os.parse(u) orelse return YamlError.InvalidValue;
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            ov.os = Os.parse(s) orelse return YamlError.InvalidValue;
         } else if (std.mem.eql(u8, key, "gpu_family")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            try setOptionalStr(allocator, &ov.gpu_family, u);
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            try setOptionalStr(allocator, &ov.gpu_family, s);
         } else if (std.mem.eql(u8, key, "gpu_cores")) {
-            ov.gpu_cores = try parseU32Scalar(val_raw);
+            ov.gpu_cores = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
         } else if (std.mem.eql(u8, key, "cpu_cores")) {
-            ov.cpu_cores = try parseU32Scalar(val_raw);
+            ov.cpu_cores = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
         } else if (std.mem.eql(u8, key, "vram_gb")) {
-            ov.vram_gb = try parseU32Scalar(val_raw);
+            ov.vram_gb = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
         } else if (std.mem.eql(u8, key, "unified_memory")) {
-            ov.unified_memory = try parseBoolScalar(val_raw);
+            ov.unified_memory = val.asBool(key, null) catch |e| return mapQsyamlError(e);
         } else if (std.mem.eql(u8, key, "memory_bandwidth_gbs")) {
-            ov.memory_bandwidth_gbs = try parseU32Scalar(val_raw);
+            ov.memory_bandwidth_gbs = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
         } else if (std.mem.eql(u8, key, "shared_mem_kb")) {
-            ov.shared_mem_kb = try parseU32Scalar(val_raw);
+            ov.shared_mem_kb = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
         } else if (std.mem.eql(u8, key, "max_threads_per_group")) {
-            ov.max_threads_per_group = try parseU32Scalar(val_raw);
+            ov.max_threads_per_group = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
         } else if (std.mem.eql(u8, key, "runtime_abi")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            try setOptionalStr(allocator, &ov.runtime_abi, u);
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            try setOptionalStr(allocator, &ov.runtime_abi, s);
         } else if (std.mem.eql(u8, key, "driver_version")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            try setOptionalStr(allocator, &ov.driver_version, u);
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            try setOptionalStr(allocator, &ov.driver_version, s);
         } else if (std.mem.eql(u8, key, "os_version")) {
-            const u = try unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
-            try setOptionalStr(allocator, &ov.os_version, u);
+            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            try setOptionalStr(allocator, &ov.os_version, s);
         } else if (std.mem.eql(u8, key, "endpoints")) {
             ov.endpoints_set = true;
-            prof.freeStrList(allocator, ov.endpoints);
-            ov.endpoints = &.{};
-            if (val_raw.len == 0) {
-                section = .endpoints;
-                section_indent = indent;
-            } else if (val_raw[0] == '[') {
-                ov.endpoints = try parseFlowListAlloc(allocator, val_raw);
-            } else {
-                const u = try unquoteScalarAlloc(allocator, val_raw);
-                defer allocator.free(u);
-                try appendToListField(allocator, &ov.endpoints, u);
-            }
+            try parseListFieldNode(allocator, val, &ov.endpoints, true);
         } else if (std.mem.eql(u8, key, "add_endpoints")) {
-            if (val_raw.len == 0) {
-                section = .add_endpoints;
-                section_indent = indent;
-            } else if (val_raw[0] == '[') {
-                const items = try parseFlowListAlloc(allocator, val_raw);
-                defer prof.freeStrList(allocator, items);
-                for (items) |it| try appendToListField(allocator, &ov.add_endpoints, it);
-            } else {
-                const u = try unquoteScalarAlloc(allocator, val_raw);
-                defer allocator.free(u);
-                try appendToListField(allocator, &ov.add_endpoints, u);
-            }
+            try parseListFieldNode(allocator, val, &ov.add_endpoints, false);
         } else if (std.mem.eql(u8, key, "remove_endpoints")) {
-            if (val_raw.len == 0) {
-                section = .remove_endpoints;
-                section_indent = indent;
-            } else if (val_raw[0] == '[') {
-                const items = try parseFlowListAlloc(allocator, val_raw);
-                defer prof.freeStrList(allocator, items);
-                for (items) |it| try appendToListField(allocator, &ov.remove_endpoints, it);
-            } else {
-                const u = try unquoteScalarAlloc(allocator, val_raw);
-                defer allocator.free(u);
-                try appendToListField(allocator, &ov.remove_endpoints, u);
-            }
-        } else if (std.mem.eql(u8, key, "remove_features")) {
-            if (val_raw.len == 0) {
-                section = .remove_features;
-                section_indent = indent;
-            } else if (val_raw[0] == '[') {
-                const items = try parseFlowListAlloc(allocator, val_raw);
-                defer prof.freeStrList(allocator, items);
-                for (items) |it| try appendToListField(allocator, &ov.remove_features, it);
-            } else {
-                const u = try unquoteScalarAlloc(allocator, val_raw);
-                defer allocator.free(u);
-                try appendToListField(allocator, &ov.remove_features, u);
-            }
+            try parseListFieldNode(allocator, val, &ov.remove_endpoints, false);
         } else if (std.mem.eql(u8, key, "features")) {
             ov.features_set = true;
-            prof.freeStrList(allocator, ov.features);
-            ov.features = &.{};
-            if (val_raw.len == 0) {
-                section = .features;
-                section_indent = indent;
-            } else if (val_raw[0] == '[') {
-                ov.features = try parseFlowListAlloc(allocator, val_raw);
-            } else {
-                const u = try unquoteScalarAlloc(allocator, val_raw);
-                defer allocator.free(u);
-                try appendToListField(allocator, &ov.features, u);
-            }
+            try parseListFieldNode(allocator, val, &ov.features, true);
         } else if (std.mem.eql(u8, key, "add_features")) {
-            if (val_raw.len == 0) {
-                section = .add_features;
-                section_indent = indent;
-            } else if (val_raw[0] == '[') {
-                const items = try parseFlowListAlloc(allocator, val_raw);
-                defer prof.freeStrList(allocator, items);
-                for (items) |it| try appendToListField(allocator, &ov.add_features, it);
-            } else {
-                const u = try unquoteScalarAlloc(allocator, val_raw);
-                defer allocator.free(u);
-                try appendToListField(allocator, &ov.add_features, u);
-            }
+            try parseListFieldNode(allocator, val, &ov.add_features, false);
+        } else if (std.mem.eql(u8, key, "remove_features")) {
+            try parseListFieldNode(allocator, val, &ov.remove_features, false);
         } else if (std.mem.eql(u8, key, "tags")) {
             ov.tags_set = true;
-            prof.freeStrList(allocator, ov.tags);
-            ov.tags = &.{};
-            if (val_raw.len == 0) {
-                section = .tags;
-                section_indent = indent;
-            } else if (val_raw[0] == '[') {
-                ov.tags = try parseFlowListAlloc(allocator, val_raw);
-            } else {
-                const u = try unquoteScalarAlloc(allocator, val_raw);
-                defer allocator.free(u);
-                try appendToListField(allocator, &ov.tags, u);
-            }
+            try parseListFieldNode(allocator, val, &ov.tags, true);
         } else if (std.mem.eql(u8, key, "add_tags")) {
-            if (val_raw.len == 0) {
-                section = .add_tags;
-                section_indent = indent;
-            } else if (val_raw[0] == '[') {
-                const items = try parseFlowListAlloc(allocator, val_raw);
-                defer prof.freeStrList(allocator, items);
-                for (items) |it| try appendToListField(allocator, &ov.add_tags, it);
-            } else {
-                const u = try unquoteScalarAlloc(allocator, val_raw);
-                defer allocator.free(u);
-                try appendToListField(allocator, &ov.add_tags, u);
-            }
+            try parseListFieldNode(allocator, val, &ov.add_tags, false);
         } else if (std.mem.eql(u8, key, "overrides")) {
             ov.overrides_set = true;
-            if (val_raw.len == 0) {
-                section = .overrides;
-                section_indent = indent;
-            } else if (std.mem.eql(u8, val_raw, "{}")) {
-                // Explicit empty map.
-            } else {
-                return YamlError.InvalidYaml;
+            switch (val.*) {
+                .null_ => {},
+                .map => |*om| {
+                    var oit = om.entries.iterator();
+                    while (oit.next()) |okv| {
+                        const v_str = try overrideValueToStringAlloc(allocator, okv.value_ptr);
+                        defer allocator.free(v_str);
+                        try appendKvField(allocator, &ov.overrides, okv.key_ptr.*, v_str);
+                    }
+                },
+                else => return YamlError.InvalidYaml,
             }
         } else if (std.mem.eql(u8, key, "capabilities")) {
             // `capabilities:` is not a profile key: features are declared with `features:`.
-            // Refused here and by `qpk` so both tools accept and refuse the same profile YAML.
+            // Both tools share `qsyaml` syntax here; unifying the remaining device-profile
+            // schema differences between `quickdevice` and `qpk` is tracked in #620.
             return YamlError.InvalidValue;
-        } else {
-            // Forward-compatible: ignore unknown scalar/section keys only if scalar;
-            // reject malformed syntax via colon check above.
+        } else switch (val.*) {
+            // Refuse unread map/list sections (e.g. `gpu:`, `memory:`, `host:`, or non-profile
+            // files) instead of silently dropping their fields (#620 tracks schema unification).
+            .map, .list => return YamlError.InvalidYaml,
+            .scalar, .null_ => {},
         }
     }
 
@@ -1074,10 +723,34 @@ test "serializeYaml: quotes typed scalars, indicator starts, and control bytes v
     try std.testing.expectEqualStrings("26.2", (try ov_map.getOptionalString("-k", null)).?);
     try std.testing.expectEqualStrings("ctrl\x0cval", (try ov_map.getOptionalString("0x10", null)).?);
 
-    // Other C0 control bytes (e.g. 0x01) are also escaped as \uXXXX, never written raw.
-    var p_c0: DeviceProfile = .{ .name = "a\x01b" };
-    const emitted_c0 = try serializeYaml(alloc, &p_c0);
-    defer alloc.free(emitted_c0);
-    try std.testing.expect(std.mem.indexOfScalar(u8, emitted_c0, 0x01) == null);
-    try std.testing.expect(std.mem.indexOf(u8, emitted_c0, "name: \"a\\u0001b\"\n") != null);
+    // #530: forbidden C0 bytes (0x00, 0x01, DEL), C1, U+2028/U+2029, BOM, and invalid UTF-8
+    // are refused by `serializeYaml` with `error.UnrepresentableScalar` instead of emitting unreadable YAML.
+    for ([_][]const u8{ "a\x01b", "a\x00b", "a\x7fb", "a\xffb", "a\xc2\x85b", "a\xe2\x80\xa8b", "a\xef\xbb\xbfb" }) |bad| {
+        var p_bad: DeviceProfile = .{ .name = bad };
+        try std.testing.expectError(error.UnrepresentableScalar, serializeYaml(alloc, &p_bad));
+    }
+
+    // #532: `quickdevice` parses its own `serializeYaml` output through `qsyaml.parse` with zero drift,
+    // including `\b` (0x08), `\f` (0x0C), `\t`, `\n`, `\r`, quotes, backslashes, and `\uXXXX` escapes.
+    var parsed_qd = try parseProfileYaml(alloc, emitted);
+    defer parsed_qd.deinit(alloc);
+    try std.testing.expectEqualStrings("ctrl\x08\x0cname", parsed_qd.name);
+    try std.testing.expectEqualStrings("?q", parsed_qd.device_id);
+    try std.testing.expectEqualStrings("-x", parsed_qd.chip);
+    try std.testing.expectEqualStrings("true", parsed_qd.gpu_family);
+    try std.testing.expectEqualStrings("0x10", parsed_qd.runtime_abi);
+    try std.testing.expectEqualStrings("1e3", parsed_qd.driver_version);
+    try std.testing.expectEqualStrings("26.2", parsed_qd.os_version);
+    try std.testing.expectEqualStrings("ctrl\x08tag", parsed_qd.tags[1]);
+    try std.testing.expectEqualStrings("ctrl\x0cval", parsed_qd.overrides[1].value);
+
+    // Re-serializing the parsed profile produces byte-identical YAML (no `\b` -> `\\b` drift).
+    const emitted2 = try serializeYaml(alloc, &parsed_qd);
+    defer alloc.free(emitted2);
+    try std.testing.expectEqualStrings(emitted, emitted2);
+
+    // `\uXXXX` escape in a profile file decodes identically under `quickdevice` and `qsyaml`.
+    var u_prof = try parseProfileYaml(alloc, "schema_version: 1\nname: \"caf\\u00e9\\b\\f\"\n");
+    defer u_prof.deinit(alloc);
+    try std.testing.expectEqualStrings("caf\xc3\xa9\x08\x0c", u_prof.name);
 }

@@ -221,7 +221,7 @@ fn implToYaml(handle: ?*const QsDeviceHandle, out_len: ?*usize) AbiError![*:0]u8
     const alloc = std.heap.c_allocator;
     const text = yaml.serializeYaml(alloc, &h.profile) catch |err| {
         Err.setFmt("qs_device_to_yaml: {s}", .{@errorName(err)});
-        return error.OutOfMemory;
+        return if (err == error.UnrepresentableScalar) error.InvalidArg else error.OutOfMemory;
     };
     defer alloc.free(text);
     const cstr = allocCStringCopy(text) catch {

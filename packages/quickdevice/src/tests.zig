@@ -3068,3 +3068,246 @@ test "fsopen (Linux sysfs): probe.readSysfsAttr reads /sys/class/net/lo/address 
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     try testing.expectEqualStrings("00:00:00:00:00:00", trimmed);
 }
+
+test "YAML PR 2 (#532): quickdevice and devmatch decode \\b, \\f, and \\uXXXX via qsyaml and stay byte-stable across re-declare" {
+    const a = testing.allocator;
+
+    // 1. parseProfileYaml decodes \b, \f, \uXXXX, \/ across scalar fields, lists, and overrides.
+    const doc =
+        \\schema_version: 1
+        \\name: "a\bb\fc\u00e9\/d"
+        \\chip: "M5\u2603"
+        \\vendor: apple
+        \\arch: arm64
+        \\os: macos
+        \\gpu_family: "apple10\b"
+        \\endpoints: ["metal\f"]
+        \\features: ["feat\u0041\b"]
+        \\tags: ["t\f1"]
+        \\overrides:
+        \\  "K\b1": "v\u00e9\f2"
+        \\
+    ;
+    var p = try qd.parseProfileYaml(a, doc);
+    defer p.deinit(a);
+    try testing.expectEqualStrings("a\x08b\x0cc\xc3\xa9/d", p.name);
+    try testing.expectEqualStrings("M5\xe2\x98\x83", p.chip);
+    try testing.expectEqualStrings("apple10\x08", p.gpu_family);
+    try testing.expectEqualStrings("metal\x0c", p.endpoints[0]);
+    try testing.expectEqualStrings("featA\x08", p.features[0]);
+    try testing.expectEqualStrings("t\x0c1", p.tags[0]);
+    try testing.expectEqualStrings("v\xc3\xa9\x0c2", p.getOverride("K\x081").?);
+
+    // 2. Re-declare stability: serialize -> parse -> mutate unrelated tag -> serialize -> parse
+    //    must never drift `a\bb` into `a\\bb`.
+    const yaml1 = try qd.serializeYaml(a, &p);
+    defer a.free(yaml1);
+    try testing.expect(std.mem.indexOf(u8, yaml1, "name: \"a\\bb\\fc\xc3\xa9/d\"\n") != null);
+
+    var p2 = try qd.parseProfileYaml(a, yaml1);
+    defer p2.deinit(a);
+    try p2.addTag(a, "t9");
+    const yaml2 = try qd.serializeYaml(a, &p2);
+    defer a.free(yaml2);
+    try testing.expect(std.mem.indexOf(u8, yaml2, "name: \"a\\bb\\fc\xc3\xa9/d\"\n") != null);
+
+    var p3 = try qd.parseProfileYaml(a, yaml2);
+    defer p3.deinit(a);
+    try testing.expectEqualStrings(p.name, p3.name);
+    try testing.expectEqualStrings(p.chip, p3.chip);
+    try testing.expectEqualStrings(p.gpu_family, p3.gpu_family);
+    try testing.expectEqualStrings("v\xc3\xa9\x0c2", p3.getOverride("K\x081").?);
+    try testing.expect(p3.hasTag("t9"));
+
+    // 3. Exhaustive single-byte representable round-trip through serializeYaml -> parseProfileYaml.
+    for (0..128) |bv| {
+        const b: u8 = @intCast(bv);
+        const ok = (b >= 0x20 and b <= 0x7E) or b == '\t' or b == '\n' or b == '\r' or b == 0x08 or b == 0x0C;
+        const val = [_]u8{ 'x', b, 'y' };
+        var probe_p: qd.DeviceProfile = .{};
+        defer probe_p.deinit(a);
+        try probe_p.setName(a, &val);
+        if (ok) {
+            const emitted = try qd.serializeYaml(a, &probe_p);
+            defer a.free(emitted);
+            var parsed = try qd.parseProfileYaml(a, emitted);
+            defer parsed.deinit(a);
+            try testing.expectEqualStrings(&val, parsed.name);
+        } else {
+            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &probe_p));
+        }
+    }
+
+    // 4. devmatch.parseTargetYaml uses qsyaml.parse: decodes \b, \f, \uXXXX and refuses forbidden escapes.
+    var pt = try qd.devmatch.parseTargetYaml(a,
+        \\recipe:
+        \\  name: "rec\u0041"
+        \\target:
+        \\  chip: "M5\f\u00e9\b"
+        \\  required_features: ["feat\b1"]
+        \\
+    );
+    defer pt.deinit(a);
+    try testing.expectEqualStrings("recA", pt.name.?);
+    try testing.expectEqualStrings("M5\x0c\xc3\xa9\x08", pt.target.chip.?);
+    try testing.expectEqualStrings("feat\x081", pt.target.features[0]);
+    try testing.expectError(error.InvalidYaml, qd.devmatch.parseTargetYaml(a, "target:\n  chip: \"a\\u0001b\"\n"));
+
+    // 5. C ABI qs_device_load_yaml + qs_device_to_yaml preserve \b, \f, and \uXXXX cleanly.
+    const h = qd.c_abi.qs_device_load_yaml(doc.ptr, doc.len) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free(h);
+    var out_len: usize = 0;
+    const emitted_c = qd.c_abi.qs_device_to_yaml(h, &out_len) orelse return error.TestUnexpectedResult;
+    defer qd.c_abi.qs_device_free_string(emitted_c);
+    try testing.expectEqualStrings(yaml1, emitted_c[0..out_len]);
+}
+
+test "YAML PR 2 (#530): serializeYaml refuses unrepresentable scalars across every field" {
+    const a = testing.allocator;
+    const bad_values = [_][]const u8{
+        "a\x00b",
+        "a\x01b",
+        "a\x0bb",
+        "a\x7fb",
+        "a\xffb",
+        "a\xc2\x85b",
+        "a\xe2\x80\xa8b",
+        "a\xef\xbb\xbfb",
+    };
+    for (bad_values) |bad| {
+        // name
+        {
+            var p: qd.DeviceProfile = .{};
+            defer p.deinit(a);
+            try p.setName(a, bad);
+            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
+        }
+        // feature list element
+        {
+            var p: qd.DeviceProfile = .{};
+            defer p.deinit(a);
+            try p.addFeature(a, bad);
+            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
+        }
+        // override key and override value
+        {
+            var p: qd.DeviceProfile = .{};
+            defer p.deinit(a);
+            try p.setOverride(a, bad, "ok");
+            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
+        }
+        {
+            var p: qd.DeviceProfile = .{};
+            defer p.deinit(a);
+            try p.setOverride(a, "OK_KEY", bad);
+            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
+        }
+    }
+}
+
+test "YAML PR 2 (#377, #424): quickdevice rejects escaped-trailing unterminated quotes, inner quotes, raw controls, and nested overrides blocks via qsyaml" {
+    const a = testing.allocator;
+
+    // #377: unterminated double- and single-quoted scalars ending in an escaped quote.
+    try testing.expectError(
+        error.UnterminatedString,
+        qd.parseProfileYaml(a, "schema_version: 1\nname: \"abc\\\"\ndevice_id: x\n"),
+    );
+    try testing.expectError(
+        error.UnterminatedString,
+        qd.parseProfileYaml(a, "schema_version: 1\nname: 'abc''\ndevice_id: x\n"),
+    );
+
+    // #424: nested map or over-indented line under overrides: must be refused (never flattened).
+    try testing.expectError(
+        error.InvalidValue,
+        qd.parseOverlayYaml(a, "name: x\noverrides:\n  k:\n    nested: v\n"),
+    );
+    try testing.expectError(
+        error.InvalidYaml,
+        qd.parseOverlayYaml(a, "overrides:\n  k: v\n    k2: v2\n"),
+    );
+
+    // #424: inner unescaped quotes and raw forbidden bytes inside quoted scalars refused.
+    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\"b\"\n"));
+    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: 'a'b'\n"));
+    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\x00b\"\n"));
+    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\x01b\"\n"));
+    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\xffb\"\n"));
+}
+
+test "YAML PR 2 (#532): decoded scalar starting with quote and containing backslash is never double-unquoted" {
+    const a = testing.allocator;
+    const expected = [_]u8{ '"', 'q', '\\', 'x', '"' };
+    const profile_yaml =
+        \\schema_version: 1
+        \\name: "\"q\\x\""
+        \\
+    ;
+
+    // 1. parseOverlayYaml
+    var ov = try qd.parseOverlayYaml(a, profile_yaml);
+    defer ov.deinit(a);
+    try testing.expectEqualSlices(u8, &expected, ov.name.?);
+
+    // 2. parseProfileYaml -> serializeYaml -> parseProfileYaml round-trip
+    var p = try qd.parseProfileYaml(a, profile_yaml);
+    defer p.deinit(a);
+    try testing.expectEqualSlices(u8, &expected, p.name);
+
+    const emitted = try qd.serializeYaml(a, &p);
+    defer a.free(emitted);
+    try testing.expect(std.mem.indexOf(u8, emitted, "name: \"\\\"q\\\\x\\\"\"\n") != null);
+
+    var p2 = try qd.parseProfileYaml(a, emitted);
+    defer p2.deinit(a);
+    try testing.expectEqualSlices(u8, &expected, p2.name);
+
+    // 3. devmatch.parseTargetYaml on a string field
+    const target_yaml =
+        \\target:
+        \\  chip: "\"q\\x\""
+        \\
+    ;
+    var pt = try qd.devmatch.parseTargetYaml(a, target_yaml);
+    defer pt.deinit(a);
+    try testing.expectEqualSlices(u8, &expected, pt.target.chip.?);
+}
+
+test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/list sections" {
+    const a = testing.allocator;
+
+    // L1 repro 1: `device:` wrapper combined with sibling root keys must fail closed (InvalidYaml).
+    const p_wrapper_sibling =
+        \\device:
+        \\  name: wrapped
+        \\  chip: M5
+        \\schema_version: 1
+        \\device_id: did
+        \\endpoints: [metal]
+        \\
+    ;
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, p_wrapper_sibling));
+    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, p_wrapper_sibling));
+
+    // L1 repro 2: nested `gpu:`, `memory:`, `host:` sections must fail closed instead of dropping fields.
+    const p_sections =
+        \\schema_version: 1
+        \\name: sec
+        \\gpu:
+        \\  vendor: apple
+        \\  family: apple10
+        \\  cores: 40
+        \\memory:
+        \\  total_gb: 128
+        \\host:
+        \\  chip: HostChip
+        \\
+    ;
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, p_sections));
+    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, p_sections));
+
+    // Unread root list key and nested `device:` inside `device:` must also fail closed.
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
+}

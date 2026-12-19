@@ -23,6 +23,7 @@
 //!   if filtered out); `chain` returns the exact root-to-deepest path regardless of input order.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 pub const profile = @import("profile.zig");
 pub const yaml = @import("yaml.zig");
 
@@ -996,203 +997,166 @@ fn addTokenItem(
     }
 }
 
-fn beginTokenList(
+fn mapQsyamlTargetError(err: qsyaml.Error) ParseError {
+    return switch (err) {
+        qsyaml.Error.OutOfMemory => error.OutOfMemory,
+        qsyaml.Error.TabForbidden => error.TabInIndentation,
+        qsyaml.Error.UnterminatedString => error.UnterminatedString,
+        qsyaml.Error.DuplicateKey => error.DuplicateConstraint,
+        qsyaml.Error.UnexpectedNull => error.EmptyValue,
+        qsyaml.Error.TypeMismatch, qsyaml.Error.IntegerOverflow => error.InvalidValue,
+        else => error.InvalidYaml,
+    };
+}
+
+fn findKeyLine(map: *const qsyaml.Map, key: []const u8) ?usize {
+    const idx = map.entries.getIndex(key) orelse return null;
+    if (idx >= map.key_spans.items.len) return null;
+    return map.key_spans.items[idx].line;
+}
+
+fn parseTokenListNode(
     allocator: Allocator,
     target: *Target,
-    val_raw: []const u8,
-    indent: usize,
+    node: *const qsyaml.Node,
     field: TargetListField,
-    list_field: *TargetListField,
-    list_indent: *usize,
-    pending_count: *usize,
 ) ParseError!void {
-    if (val_raw.len == 0) {
-        list_field.* = field;
-        list_indent.* = indent;
-        pending_count.* = 0;
-        return;
+    switch (node.*) {
+        .null_ => return error.EmptyValue,
+        .scalar => {
+            const s = node.asString(null, null) catch |e| return mapQsyamlTargetError(e);
+            try addTokenItem(allocator, target, field, s);
+        },
+        .list => |*l| {
+            if (l.items.items.len == 0) return error.EmptyValue;
+            for (l.items.items) |*item| {
+                const s = item.asString(null, null) catch |e| return mapQsyamlTargetError(e);
+                try addTokenItem(allocator, target, field, s);
+            }
+        },
+        .map => return error.InvalidYaml,
     }
-    if (val_raw[0] == '[') {
-        const items = try yaml.parseFlowListAlloc(allocator, val_raw);
-        defer profile.freeStrList(allocator, items);
-        if (items.len == 0) return error.EmptyValue;
-        for (items) |it| try addTokenItem(allocator, target, field, it);
-        return;
-    }
-    const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-    defer allocator.free(u);
-    try addTokenItem(allocator, target, field, u);
+}
+
+fn parseExactStringNode(node: *const qsyaml.Node) ParseError![]const u8 {
+    if (node.isNull()) return error.EmptyValue;
+    return node.asString(null, null) catch |e| return mapQsyamlTargetError(e);
+}
+
+fn parsePositiveCountNode(node: *const qsyaml.Node) ParseError!u32 {
+    if (node.isNull()) return error.EmptyValue;
+    const v = node.asInt(u32, null, null) catch |e| return mapQsyamlTargetError(e);
+    if (v == 0) return error.InvalidCount;
+    return v;
 }
 
 /// Parses an exact-match `ParsedTarget` from either:
 /// - a full recipe YAML (extracting `recipe.name`, optional `fallback:`, and `target:`/`match:`), OR
 /// - a standalone target YAML document.
 ///
+/// Uses the single strict-subset YAML owner (`qsyaml.parse`).
 /// Refuses `*`, `?`, any `min_*`/`max_*` range key, `devices`/`devices_any` and plural
 /// disjunction keys, empty values, `0` counts, duplicate keys, unknown keys, and empty targets.
 pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!ParsedTarget {
     var out: ParsedTarget = .{};
     errdefer out.deinit(allocator);
 
-    const body = yaml.stripBom(yaml_text);
+    var doc = qsyaml.parse(allocator, yaml_text, .{}) catch |err| {
+        if (err == qsyaml.Error.EmptyDocument) return error.EmptyTarget;
+        return mapQsyamlTargetError(err);
+    };
+    defer doc.deinit();
 
-    var has_target_section = false;
-    var empty_inline_target = false;
-    var inline_target_map = false;
+    const root_map = doc.asMap(null) catch |err| return mapQsyamlTargetError(err);
+
+    const target_node_opt = root_map.get("target");
+    const match_node_opt = root_map.get("match");
+    if (target_node_opt != null and match_node_opt != null) return error.DuplicateConstraint;
+
+    const target_key: ?[]const u8 = if (target_node_opt != null)
+        "target"
+    else if (match_node_opt != null)
+        "match"
+    else
+        null;
+
+    // Validate top-level `recipe:` if present (must be a block map, never an inline flow map or scalar).
     var has_recipe_section = false;
-    {
-        var scan_it = std.mem.splitScalar(u8, body, '\n');
-        while (scan_it.next()) |raw_line| {
-            const clean = yaml.stripComment(raw_line);
-            const trimmed = std.mem.trim(u8, clean, " \t\r");
-            if (trimmed.len == 0) continue;
-            const ind = try yaml.leadingIndent(clean);
-            if (ind == 0) {
-                if (yaml.findKeyColon(trimmed)) |cidx| {
-                    const k = std.mem.trim(u8, trimmed[0..cidx], " \t");
-                    const v = std.mem.trim(u8, trimmed[cidx + 1 ..], " \t");
-                    if (std.mem.eql(u8, k, "target") or std.mem.eql(u8, k, "match")) {
-                        if (v.len == 0 or std.mem.eql(u8, v, "{}")) {
-                            if (has_target_section) return error.DuplicateConstraint;
-                            has_target_section = true;
-                            if (std.mem.eql(u8, v, "{}")) empty_inline_target = true;
-                        } else {
-                            inline_target_map = true;
-                        }
-                    } else if (std.mem.eql(u8, k, "recipe")) {
-                        // An inline `recipe:` value (flow map or scalar) is refused; only a
-                        // block `recipe:` (optionally followed by a comment) is a recipe body.
-                        if (v.len != 0) return error.InvalidYaml;
-                        has_recipe_section = true;
-                    } else if ((std.mem.eql(u8, k, "env") or
-                        std.mem.eql(u8, k, "settings") or std.mem.eql(u8, k, "overrides")) and v.len == 0)
-                    {
-                        has_recipe_section = true;
-                    }
-                }
+    var recipe_map_opt: ?*const qsyaml.Map = null;
+    if (root_map.get("recipe")) |recipe_node| {
+        const key_line = findKeyLine(root_map, "recipe") orelse 0;
+        switch (recipe_node.*) {
+            .map => |*rm| {
+                // Inline flow map `recipe: {...}` starts on the same line as `recipe:`.
+                if (rm.line == key_line) return error.InvalidYaml;
+                recipe_map_opt = rm;
+                has_recipe_section = true;
+            },
+            .null_ => {
+                has_recipe_section = true;
+            },
+            else => return error.InvalidYaml,
+        }
+    }
+    if (root_map.get("env") != null or root_map.get("settings") != null or root_map.get("overrides") != null) {
+        has_recipe_section = true;
+    }
+
+    var seen: SeenFields = .{};
+    const target_map: *const qsyaml.Map = if (target_key) |tk| blk: {
+        const tn = root_map.get(tk).?;
+        const tkey_line = findKeyLine(root_map, tk) orelse 0;
+        switch (tn.*) {
+            .null_ => return error.EmptyTarget,
+            .map => |*tm| {
+                if (tm.entries.count() == 0) return error.EmptyTarget;
+                // Inline flow map `target: {vendor: apple}` is refused; targets must be block maps.
+                if (tm.line == tkey_line) return error.MissingTarget;
+                break :blk tm;
+            },
+            else => return error.MissingTarget,
+        }
+    } else blk: {
+        if (has_recipe_section) return error.MissingTarget;
+        break :blk root_map;
+    };
+
+    // Extract top-level and direct `recipe:` `name` and `fallback` (only when a `target:`/`match:` wrapper exists).
+    if (target_key != null) {
+        if (root_map.get("name")) |n| {
+            seen.name = true;
+            const s = try parseExactStringNode(n);
+            try validateRecipeName(s);
+            out.name = try profile.dupStr(allocator, s);
+        }
+        if (root_map.get("fallback")) |fb| {
+            seen.fallback = true;
+            const s = try parseExactStringNode(fb);
+            try validateExactValue(s);
+            out.fallback = try profile.dupStr(allocator, s);
+        }
+        if (recipe_map_opt) |rm| {
+            if (rm.get("name")) |n| {
+                if (seen.name) return error.DuplicateConstraint;
+                seen.name = true;
+                const s = try parseExactStringNode(n);
+                try validateRecipeName(s);
+                out.name = try profile.dupStr(allocator, s);
+            }
+            if (rm.get("fallback")) |fb| {
+                if (seen.fallback) return error.DuplicateConstraint;
+                seen.fallback = true;
+                const s = try parseExactStringNode(fb);
+                try validateExactValue(s);
+                out.fallback = try profile.dupStr(allocator, s);
             }
         }
     }
-    if (empty_inline_target) return error.EmptyTarget;
-    // Inline `target: {...}` maps are refused; targets must be block maps.
-    if (inline_target_map) return error.MissingTarget;
-    // A recipe document (`recipe:`/`env:`/`settings:`/`overrides:` at top level) must carry an
-    // explicit `target:`/`match:` section. Target-less recipes are refused by every tool.
-    if (has_recipe_section and !has_target_section) return error.MissingTarget;
 
-    var seen: SeenFields = .{};
-    var in_recipe = false;
-    var recipe_indent: ?usize = null;
-    var in_target = !has_target_section;
-    var target_indent: ?usize = if (has_target_section) null else 0;
-    var list_field: TargetListField = .none;
-    var list_indent: usize = 0;
-    var pending_count: usize = 0;
-
-    var line_it = std.mem.splitScalar(u8, body, '\n');
-    while (line_it.next()) |raw_line| {
-        const clean = yaml.stripComment(raw_line);
-        const trimmed = std.mem.trim(u8, clean, " \t\r");
-        if (trimmed.len == 0) continue;
-        if (std.mem.eql(u8, trimmed, "---") or std.mem.eql(u8, trimmed, "...")) continue;
-
-        const indent = try yaml.leadingIndent(clean);
-
-        if (has_target_section) {
-            if (indent == 0) {
-                if (in_target) {
-                    if (list_field != .none and pending_count == 0) return error.EmptyValue;
-                    list_field = .none;
-                    pending_count = 0;
-                    in_target = false;
-                }
-                in_recipe = false;
-                if (yaml.findKeyColon(trimmed)) |cidx| {
-                    const k = std.mem.trim(u8, trimmed[0..cidx], " \t");
-                    const v = std.mem.trim(u8, trimmed[cidx + 1 ..], " \t");
-                    if ((std.mem.eql(u8, k, "target") or std.mem.eql(u8, k, "match")) and v.len == 0) {
-                        in_target = true;
-                        target_indent = null;
-                    } else if (std.mem.eql(u8, k, "recipe") and v.len == 0) {
-                        in_recipe = true;
-                        recipe_indent = null;
-                    } else if (std.mem.eql(u8, k, "name")) {
-                        if (seen.name) return error.DuplicateConstraint;
-                        seen.name = true;
-                        if (v.len == 0) return error.EmptyValue;
-                        const u = try yaml.unquoteScalarAlloc(allocator, v);
-                        defer allocator.free(u);
-                        try validateRecipeName(u);
-                        out.name = try profile.dupStr(allocator, u);
-                    } else if (std.mem.eql(u8, k, "fallback")) {
-                        if (seen.fallback) return error.DuplicateConstraint;
-                        seen.fallback = true;
-                        if (v.len == 0) return error.EmptyValue;
-                        const u = try yaml.unquoteScalarAlloc(allocator, v);
-                        defer allocator.free(u);
-                        try validateExactValue(u);
-                        out.fallback = try profile.dupStr(allocator, u);
-                    }
-                }
-                continue;
-            }
-            if (in_recipe) {
-                // Only direct children of `recipe:` (indent == recipe_indent) declare its
-                // `name`/`fallback`; deeper nested keys (e.g. `metadata:`) are ignored.
-                if (recipe_indent == null) recipe_indent = indent;
-                if (indent != recipe_indent.?) continue;
-                if (yaml.findKeyColon(trimmed)) |cidx| {
-                    const k = std.mem.trim(u8, trimmed[0..cidx], " \t");
-                    const v = std.mem.trim(u8, trimmed[cidx + 1 ..], " \t");
-                    if (std.mem.eql(u8, k, "name")) {
-                        if (seen.name) return error.DuplicateConstraint;
-                        seen.name = true;
-                        if (v.len == 0) return error.EmptyValue;
-                        const u = try yaml.unquoteScalarAlloc(allocator, v);
-                        defer allocator.free(u);
-                        try validateRecipeName(u);
-                        out.name = try profile.dupStr(allocator, u);
-                    } else if (std.mem.eql(u8, k, "fallback")) {
-                        if (seen.fallback) return error.DuplicateConstraint;
-                        seen.fallback = true;
-                        if (v.len == 0) return error.EmptyValue;
-                        const u = try yaml.unquoteScalarAlloc(allocator, v);
-                        defer allocator.free(u);
-                        try validateExactValue(u);
-                        out.fallback = try profile.dupStr(allocator, u);
-                    }
-                }
-                continue;
-            }
-            if (!in_target) continue;
-            if (target_indent == null) target_indent = indent;
-        }
-
-        const base_indent = target_indent orelse 0;
-
-        if (list_field != .none and indent >= list_indent and std.mem.startsWith(u8, trimmed, "-")) {
-            if (trimmed.len == 1 or (trimmed[1] != ' ' and trimmed[1] != '\t')) {
-                return error.InvalidYaml;
-            }
-            const item_raw = std.mem.trim(u8, trimmed[1..], " \t");
-            const item = try yaml.unquoteScalarAlloc(allocator, item_raw);
-            defer allocator.free(item);
-            try addTokenItem(allocator, &out.target, list_field, item);
-            pending_count += 1;
-            continue;
-        }
-
-        if (list_field != .none) {
-            if (pending_count == 0) return error.EmptyValue;
-            list_field = .none;
-            pending_count = 0;
-        }
-
-        if (indent != base_indent) return error.InvalidYaml;
-
-        const cidx = yaml.findKeyColon(trimmed) orelse return error.InvalidYaml;
-        const key = std.mem.trim(u8, trimmed[0..cidx], " \t");
-        const val_raw = std.mem.trim(u8, trimmed[cidx + 1 ..], " \t");
+    var tit = target_map.entries.iterator();
+    while (tit.next()) |kv| {
+        const key = kv.key_ptr.*;
+        const val = kv.value_ptr;
 
         if (std.mem.startsWith(u8, key, "min_") or std.mem.startsWith(u8, key, "max_")) {
             return error.RangeNotAllowed;
@@ -1204,15 +1168,13 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
         if (std.mem.eql(u8, key, "fallback")) {
             if (seen.fallback) return error.DuplicateConstraint;
             seen.fallback = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateExactValue(u);
             out.fallback = try profile.dupStr(allocator, u);
         } else if (std.mem.eql(u8, key, "vendor")) {
             if (seen.vendor) return error.DuplicateConstraint;
             seen.vendor = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateEnumToken(u);
             const v = Vendor.parse(u) orelse return error.InvalidEnumValue;
             if (v == .unknown) return error.InvalidEnumValue;
@@ -1220,53 +1182,41 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
         } else if (std.mem.eql(u8, key, "device_id")) {
             if (seen.device_id) return error.DuplicateConstraint;
             seen.device_id = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateExactValue(u);
             out.target.device_id = try profile.dupStr(allocator, u);
         } else if (std.mem.eql(u8, key, "chip")) {
             if (seen.chip) return error.DuplicateConstraint;
             seen.chip = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateExactValue(u);
             out.target.chip = try profile.dupStr(allocator, u);
         } else if (std.mem.eql(u8, key, "gpu_family")) {
             if (seen.gpu_family) return error.DuplicateConstraint;
             seen.gpu_family = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateExactValue(u);
             out.target.gpu_family = try profile.dupStr(allocator, u);
         } else if (std.mem.eql(u8, key, "memory_gb") or std.mem.eql(u8, key, "vram_gb")) {
             if (seen.memory_gb) return error.DuplicateConstraint;
             seen.memory_gb = true;
-            const v = try yaml.parseU32Scalar(val_raw);
-            if (v == 0) return error.InvalidCount;
-            out.target.memory_gb = v;
+            out.target.memory_gb = try parsePositiveCountNode(val);
         } else if (std.mem.eql(u8, key, "gpu_cores")) {
             if (seen.gpu_cores) return error.DuplicateConstraint;
             seen.gpu_cores = true;
-            const v = try yaml.parseU32Scalar(val_raw);
-            if (v == 0) return error.InvalidCount;
-            out.target.gpu_cores = v;
+            out.target.gpu_cores = try parsePositiveCountNode(val);
         } else if (std.mem.eql(u8, key, "cpu_cores")) {
             if (seen.cpu_cores) return error.DuplicateConstraint;
             seen.cpu_cores = true;
-            const v = try yaml.parseU32Scalar(val_raw);
-            if (v == 0) return error.InvalidCount;
-            out.target.cpu_cores = v;
+            out.target.cpu_cores = try parsePositiveCountNode(val);
         } else if (std.mem.eql(u8, key, "shared_mem_kb")) {
             if (seen.shared_mem_kb) return error.DuplicateConstraint;
             seen.shared_mem_kb = true;
-            const v = try yaml.parseU32Scalar(val_raw);
-            if (v == 0) return error.InvalidCount;
-            out.target.shared_mem_kb = v;
+            out.target.shared_mem_kb = try parsePositiveCountNode(val);
         } else if (std.mem.eql(u8, key, "os")) {
             if (seen.os) return error.DuplicateConstraint;
             seen.os = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateEnumToken(u);
             const o = Os.parse(u) orelse return error.InvalidEnumValue;
             if (o == .unknown) return error.InvalidEnumValue;
@@ -1274,8 +1224,7 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
         } else if (std.mem.eql(u8, key, "arch")) {
             if (seen.arch) return error.DuplicateConstraint;
             seen.arch = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateEnumToken(u);
             const a = Arch.parse(u) orelse return error.InvalidEnumValue;
             if (a == .unknown) return error.InvalidEnumValue;
@@ -1283,42 +1232,39 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
         } else if (std.mem.eql(u8, key, "endpoint")) {
             if (seen.endpoint) return error.DuplicateConstraint;
             seen.endpoint = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateEndpointValue(u);
             out.target.endpoint = try profile.dupStr(allocator, u);
         } else if (std.mem.eql(u8, key, "runtime_abi")) {
             if (seen.runtime_abi) return error.DuplicateConstraint;
             seen.runtime_abi = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateExactValue(u);
             out.target.runtime_abi = try profile.dupStr(allocator, u);
         } else if (std.mem.eql(u8, key, "driver_version")) {
             if (seen.driver_version) return error.DuplicateConstraint;
             seen.driver_version = true;
-            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
-            defer allocator.free(u);
+            const u = try parseExactStringNode(val);
             try validateExactValue(u);
             out.target.driver_version = try profile.dupStr(allocator, u);
         } else if (std.mem.eql(u8, key, "unified_memory")) {
             if (seen.unified_memory) return error.DuplicateConstraint;
             seen.unified_memory = true;
-            out.target.unified_memory = try yaml.parseBoolScalar(val_raw);
+            if (val.isNull()) return error.EmptyValue;
+            out.target.unified_memory = val.asBool(key, null) catch |e| return mapQsyamlTargetError(e);
         } else if (std.mem.eql(u8, key, "required_features") or std.mem.eql(u8, key, "features")) {
             if (seen.features) return error.DuplicateConstraint;
             seen.features = true;
-            try beginTokenList(allocator, &out.target, val_raw, indent, .features, &list_field, &list_indent, &pending_count);
+            try parseTokenListNode(allocator, &out.target, val, .features);
         } else if (std.mem.eql(u8, key, "required_tags") or std.mem.eql(u8, key, "tags")) {
             if (seen.tags) return error.DuplicateConstraint;
             seen.tags = true;
-            try beginTokenList(allocator, &out.target, val_raw, indent, .tags, &list_field, &list_indent, &pending_count);
+            try parseTokenListNode(allocator, &out.target, val, .tags);
         } else {
             return error.UnknownPredicateKey;
         }
     }
 
-    if (list_field != .none and pending_count == 0) return error.EmptyValue;
     if (out.target.isEmpty()) return error.EmptyTarget;
     try out.target.validate();
     return out;
