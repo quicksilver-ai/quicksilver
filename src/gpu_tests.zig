@@ -7322,6 +7322,75 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             }
             try std.testing.expectEqualSlices(u16, o_ref.hostSlice(u16).?, o_native.hostSlice(u16).?);
         }
+
+        // 2b. Explicit non-(SK - SQ) causal_offset proof (R1):
+        //     SK=128, SQ=32, causal_offset=40 (!= SK - SQ = 96) across D in {64, 128, 256}.
+        //     Keys past offset + SQ = 72 are fully masked, so `flashSdpaPrefillBf16` on SK=128
+        //     with offset=40 must match `fullSdpaMlxNax` on K/V sliced to the first 72 keys bit for bit.
+        for ([_]i32{ 64, 128, 256 }) |d| {
+            arena.reset();
+            const sq: i32 = 32;
+            const sk_full: i32 = 128;
+            const off: u32 = 40;
+            const sk_slice: i32 = @as(i32, @intCast(off)) + sq; // 72
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+
+            const q = try arena.allocTensor(&.{ 1, 16, sq, d }, .bfloat16);
+            const k_full = try arena.allocTensor(&.{ 1, 2, sk_full, d }, .bfloat16);
+            const v_full = try arena.allocTensor(&.{ 1, 2, sk_full, d }, .bfloat16);
+            const k_72 = try arena.allocTensor(&.{ 1, 2, sk_slice, d }, .bfloat16);
+            const v_72 = try arena.allocTensor(&.{ 1, 2, sk_slice, d }, .bfloat16);
+            const o_off40 = try arena.allocTensor(&.{ 1, 16, sq, d }, .bfloat16);
+            const o_ref72 = try arena.allocTensor(&.{ 1, 16, sq, d }, .bfloat16);
+            const o_off96 = try arena.allocTensor(&.{ 1, 16, sq, d }, .bfloat16);
+
+            for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+            for (k_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+            for (v_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+
+            const d_u: usize = @intCast(d);
+            const kf_s = k_full.hostSlice(u16).?;
+            const vf_s = v_full.hostSlice(u16).?;
+            const k72_s = k_72.hostSlice(u16).?;
+            const v72_s = v_72.hostSlice(u16).?;
+            for (0..2) |h| {
+                const src_off = h * @as(usize, @intCast(sk_full)) * d_u;
+                const dst_off = h * @as(usize, @intCast(sk_slice)) * d_u;
+                const len = @as(usize, @intCast(sk_slice)) * d_u;
+                @memcpy(k72_s[dst_off .. dst_off + len], kf_s[src_off .. src_off + len]);
+                @memcpy(v72_s[dst_off .. dst_off + len], vf_s[src_off .. src_off + len]);
+            }
+
+            for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+                qs.types.setMathOrder(ord);
+                {
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q, k_full, v_full, o_off40, scale, true, off);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                {
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q, k_72, v_72, o_ref72, scale, true);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                try std.testing.expectEqualSlices(u16, o_ref72.hostSlice(u16).?, o_off40.hostSlice(u16).?);
+            }
+
+            // Negative sensitivity check: using SK - SQ = 96 must differ from offset = 40.
+            qs.types.setMathOrder(.fast_lossless);
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q, k_full, v_full, o_off96, scale, true, @intCast(sk_full - sq));
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try std.testing.expect(!std.mem.eql(u16, o_off40.hostSlice(u16).?, o_off96.hostSlice(u16).?));
+        }
     }
 
     // 3. Portable fallback for non-{64,128,256} D=96 prefill (SQ=32, SK=32 causal).
