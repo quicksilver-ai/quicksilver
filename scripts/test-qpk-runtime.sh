@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Use real Git, a disposable home and a fixture compiler. No network or external builds.
 set -euo pipefail
-qpk=$1
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
 source "$repo_root/scripts/ci/test-lib.sh"
+qpk=$1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
