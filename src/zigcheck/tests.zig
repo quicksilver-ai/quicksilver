@@ -1234,6 +1234,12 @@ test "live rows FUS-1 and VER-1: kill unauthorized KernelNode traversal and vers
             if (std.mem.eql(u8, row.id, "TL-1")) tl_row = row;
         }
         const tl = tl_row orelse return error.MissingTlRow;
+        try std.testing.expectEqual(@as(usize, 1), tl.owners.len);
+        try std.testing.expectEqualStrings("packages/quickpack/src/tools.zig", tl.owners[0].path);
+        try std.testing.expect(tl.owners[0].decl == null);
+        try std.testing.expectEqual(@as(usize, 2), tl.scope.len);
+        try std.testing.expectEqualStrings("packages/", tl.scope[0]);
+        try std.testing.expectEqualStrings("src/", tl.scope[1]);
         const tl_rows = [_]zc.Row{tl};
 
         const bad_spawns = [_][]const u8{
