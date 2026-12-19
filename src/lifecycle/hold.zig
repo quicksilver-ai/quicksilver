@@ -127,7 +127,7 @@ pub const Hold = struct {
         self.release();
     }
 
-    /// Called by `CommandBuffer.commitAsync` / `commitAndWait` to transfer an open hold into an
+    /// Called by `CommandBuffer.commitAsync` to transfer an open hold into an
     /// in-flight GPU hold (keeps `refs` unchanged).
     pub fn promoteOpenToGpu(self: *Hold) void {
         _ = self.gpu_holds.fetchAdd(1, .acq_rel);
@@ -135,7 +135,7 @@ pub const Hold = struct {
         std.debug.assert(prev > 0);
     }
 
-    /// Called by the completion sequence after a terminal GPU fact (handler or successful wait).
+    /// Called by the completion trampoline after a terminal GPU completion (`status != CMD_STATUS_NOT_TERMINAL`).
     /// Returns `true` if `gpu_holds` reached 0 (caller wakes `self.ctx`).
     /// Note: `self` may be freed by `self.release()` if this was the last reference, so callers
     /// must capture and retain `self.ctx` BEFORE calling `releaseGpu()`.

@@ -286,6 +286,9 @@ pub const VTable = struct {
     cmdAddCompletedHandler: *const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void,
     cmdCommitAsync: *const fn (cmd: *anyopaque) Error!void,
     cmdWait: *const fn (cmd: *anyopaque) Error!Timing,
+    /// Unused by the runtime (`CommandBuffer.commitAndWait` delegates to `commitAsync` + `wait`
+    /// so every committed command buffer completes through the mandatory completion hook).
+    /// Retained for C ABI v2 `QsBackendVTable` layout stability.
     cmdCommitAndWait: *const fn (cmd: *anyopaque) Error!Timing,
     cmdRelease: *const fn (cmd: *anyopaque) void,
 
