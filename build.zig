@@ -933,12 +933,20 @@ pub fn build(b: *std.Build) void {
         "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS; fails closed if pinned Metal toolchain is absent)",
     ) orelse (target.result.os.tag == .macos);
 
+    const host_rev_opt = b.option([]const u8, "host-rev", "Override default git revision for qpk backend:metal shorthand");
     const has_quickpack = hasLocalFile(b, "packages/quickpack/build.zig.zon");
     const qpk_dep_opt = if (has_quickpack)
-        b.lazyDependency("quickpack", .{
-            .target = target,
-            .optimize = optimize,
-        })
+        (if (host_rev_opt) |hr|
+            b.lazyDependency("quickpack", .{
+                .target = target,
+                .optimize = optimize,
+                .@"host-rev" = hr,
+            })
+        else
+            b.lazyDependency("quickpack", .{
+                .target = target,
+                .optimize = optimize,
+            }))
     else
         null;
     if (has_quickpack and qpk_dep_opt == null) return;
@@ -2450,6 +2458,25 @@ pub fn build(b: *std.Build) void {
         qpk_step.dependOn(&missing_qpk.step);
         qpk_patch_probe_step.dependOn(&missing_qpk.step);
     }
+
+    // Headless Metal backend plugin ABI guard (`zig build metal-plugin-abi-guard` -> `zig-out/bin/metal-plugin-abi-guard`).
+    // Loads a built `libquickmetal.dylib` through the HEAD host's `loadBackendPlugin` with zero GPU calls.
+    const metal_plugin_abi_guard_mod = b.createModule(.{
+        .root_source_file = b.path("src/metal_plugin_abi_guard.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+    const metal_plugin_abi_guard_exe = b.addExecutable(.{
+        .name = "metal-plugin-abi-guard",
+        .root_module = metal_plugin_abi_guard_mod,
+    });
+    const metal_plugin_abi_guard_step = b.step(
+        "metal-plugin-abi-guard",
+        "Build headless Metal backend plugin ABI guard CLI (zero GPU calls)",
+    );
+    metal_plugin_abi_guard_step.dependOn(&b.addInstallArtifact(metal_plugin_abi_guard_exe, .{}).step);
 
     // Quickquant (`qquant`) CLI binary (`zig build qquant` -> `zig-out/bin/qquant`).
     const qquant_mod = b.createModule(.{

@@ -12,6 +12,53 @@
 
 const std = @import("std");
 
+/// Creates the `qpk_build_opts` module supplying `host_metal_backend_rev: []const u8` (R5).
+/// - When `-Dhost-rev=<rev>` is supplied, uses that exact revision.
+/// - Otherwise runs `git -C <pkg_dir> rev-parse HEAD` as an uncached (`has_side_effects = true`)
+///   build step so `git commit` / `git rebase` never leave a stale cached revision, falling back
+///   to `"main"` when built from a non-git source archive.
+fn createHostRevModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    if (b.option([]const u8, "host-rev", "Override default git revision for backend:metal shorthand")) |explicit| {
+        const trimmed = std.mem.trim(u8, explicit, " \t\r\n");
+        if (trimmed.len > 0) {
+            const opts = b.addOptions();
+            opts.addOption([]const u8, "host_metal_backend_rev", trimmed);
+            return opts.createModule();
+        }
+    }
+    const root_sub = if (b.root.sub_path.len == 0) "." else b.root.sub_path;
+    const pkg_dir = b.root.root_dir.handle.realPathFileAlloc(b.graph.io, root_sub, b.allocator) catch {
+        const opts = b.addOptions();
+        opts.addOption([]const u8, "host_metal_backend_rev", "main");
+        return opts.createModule();
+    };
+    const gen = b.addSystemCommand(&.{
+        "/bin/sh",
+        "-c",
+        \\rev=$(git -C "$1" rev-parse HEAD 2>/dev/null || true)
+        \\case "$rev" in
+        \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+        \\  *) rev=main ;;
+        \\esac
+        \\printf 'pub const host_metal_backend_rev: []const u8 = "%s";\n' "$rev" > "$2"
+        ,
+        "qpk-host-rev",
+    });
+    gen.setName("qpk-host-rev");
+    gen.has_side_effects = true;
+    gen.addArg(pkg_dir);
+    const out_file = gen.addOutputFileArg("qpk_host_rev.zig");
+    return b.createModule(.{
+        .root_source_file = out_file,
+        .target = target,
+        .optimize = optimize,
+    });
+}
+
 fn createQpkModule(
     b: *std.Build,
     root_source_file: std.Build.LazyPath,
@@ -20,6 +67,7 @@ fn createQpkModule(
     quickdevice_mod: *std.Build.Module,
     qsyaml_mod: *std.Build.Module,
     fsopen_mod: *std.Build.Module,
+    build_opts_mod: *std.Build.Module,
     include_skill: bool,
 ) *std.Build.Module {
     const mod = b.createModule(.{
@@ -31,6 +79,7 @@ fn createQpkModule(
             .{ .name = "quickdevice", .module = quickdevice_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qpk_build_opts", .module = build_opts_mod },
         },
     });
     if (include_skill) {
@@ -62,19 +111,21 @@ pub fn build(b: *std.Build) void {
     const qsyaml_mod = qsyaml_dep.module("qsyaml");
     const fsopen_mod = fsopen_dep.module("fsopen");
 
-    const qpk_mod = createQpkModule(b, b.path("src/main.zig"), target, optimize, quickdevice_mod, qsyaml_mod, fsopen_mod, true);
+    const build_opts_mod = createHostRevModule(b, target, optimize);
+
+    const qpk_mod = createQpkModule(b, b.path("src/main.zig"), target, optimize, quickdevice_mod, qsyaml_mod, fsopen_mod, build_opts_mod, true);
     const qpk_exe = b.addExecutable(.{
         .name = "qpk",
         .root_module = qpk_mod,
     });
 
-    const qpk_patch_probe_mod = createQpkModule(b, b.path("src/patch_probe.zig"), target, optimize, quickdevice_mod, qsyaml_mod, fsopen_mod, false);
+    const qpk_patch_probe_mod = createQpkModule(b, b.path("src/patch_probe.zig"), target, optimize, quickdevice_mod, qsyaml_mod, fsopen_mod, build_opts_mod, false);
     const qpk_patch_probe_exe = b.addExecutable(.{
         .name = "qpk-patch-probe",
         .root_module = qpk_patch_probe_mod,
     });
 
-    const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, qsyaml_mod, fsopen_mod, true);
+    const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, qsyaml_mod, fsopen_mod, build_opts_mod, true);
     const qpk_fault_exe = b.addExecutable(.{
         .name = "qpk-fault-cli",
         .root_module = qpk_fault_mod,
@@ -89,6 +140,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickdevice", .module = quickdevice_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qpk_build_opts", .module = build_opts_mod },
         },
     });
     const qpk_tests = b.addTest(.{
