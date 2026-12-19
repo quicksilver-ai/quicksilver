@@ -56,8 +56,7 @@ pub const Buffer = struct {
     /// which only a process restart recovers. Prefer `Context.allocBuffer` (or
     /// `allocWithHoldContext`) so D4 recovery works by destroying and recreating the `Context`.
     pub fn alloc(dev: device.Device, length: usize) Error!Buffer {
-        const default_domain: MemoryDomain = if (dev.info.has_unified_memory) .unified_shared else .device_local;
-        return allocDomain(dev, length, default_domain);
+        return allocWithHoldContext(dev, length, hold_mod.fallbackContext());
     }
 
     /// Allocate a `Buffer` in `dev`'s default memory domain attached to `hold_ctx` so D4
