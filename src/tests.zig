@@ -667,7 +667,7 @@ test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration"
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.cuda)), cuda_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.rdna4_hsa)), rdna4_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.hip)), hip_c.kind);
-    try std.testing.expectEqualStrings("quickrdna4", std.mem.span(rdna4_c.name));
+    try std.testing.expectEqualStrings("quickrdna4", std.mem.span(rdna4_c.name.?));
 
     // Backend filename discovery accepts quickrdna4 and rejects generic quickrdna.
     try std.testing.expect(reg.isBackendLibFilename("libquickrdna4.dylib", ".dylib"));
@@ -679,9 +679,11 @@ test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration"
     try std.testing.expect(!reg.isBackendLibFilename("libquickrdna.so", ".so"));
     try std.testing.expect(!reg.isBackendLibFilename("libquickstream.dylib", ".dylib"));
 
-    // In-process VTable override & lookup.
-    qs.registerBackendVTable(&qs.backend.rdna4_hsa.vtable);
-    try std.testing.expect(reg.isDynamicallyLoaded(.rdna4_hsa));
+    // PG-V1 / F14: in-process Zig VTable override API is deleted.
+    comptime {
+        if (@hasDecl(qs, "registerBackendVTable")) @compileError("registerBackendVTable must remain deleted (PG-V1 / F14)");
+        if (@hasDecl(reg, "registerVTable")) @compileError("BackendRegistry.registerVTable must remain deleted (PG-V1 / F14)");
+    }
     try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, (try qs.backend.getVTable(.rdna4_hsa)).kind);
 }
 
@@ -690,7 +692,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
     const Mock = struct {
         var last_math_mode: qs.MathMode = .fast;
         var last_domain: qs.MemoryDomain = .unified_shared;
-        fn deviceInitDefault(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+        fn deviceInitDefault(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return @ptrFromInt(0x100);
         }
         fn deviceRelease(_: *anyopaque) void {}
@@ -755,11 +757,16 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .kind = .cuda,
             .deviceInitDefault = deviceInitDefault,
             .deviceRelease = deviceRelease,
+            .deviceArchName = null,
             .streamCreate = streamCreate,
             .streamRelease = streamRelease,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
             .bufferAlloc = bufferAlloc,
             .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
             .bufferRetain = bufferRetain,
+            .bufferPurge = null,
             .bufferRelease = bufferRelease,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -773,14 +780,18 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .cmdWaitEvent = cmdWaitEvent,
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
+            .cmdBeginComputeConcurrent = null,
             .encSetKernel = encSetKernel,
             .encSetBuffer = encSetBuffer,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
             .encSetBytes = encSetBytes,
             .encSetSharedMem = encSetSharedMem,
             .encBarrier = encBarrier,
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -792,21 +803,21 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
     const dev: *anyopaque = @ptrFromInt(0x100);
     var ck: reg.QsBackendCompiledKernel = .{};
     // Unknown math mode value (99) must be rejected, not silently decoded as `.fast`.
-    try std.testing.expectEqual(@as(c_int, -1), mock_c.kernel_compile(dev, @intFromEnum(qs.KernelLanguage.cuda_c), "x".ptr, 1, "fn", 99, &ck));
+    try std.testing.expectEqual(@as(c_int, -1), mock_c.kernel_compile.?(dev, @intFromEnum(qs.KernelLanguage.cuda_c), "x".ptr, 1, "fn", 99, &ck));
     // Known math mode decodes normally.
-    try std.testing.expectEqual(@as(c_int, 0), mock_c.kernel_compile(dev, @intFromEnum(qs.KernelLanguage.cuda_c), "x".ptr, 1, "fn", @intFromEnum(qs.MathMode.precise), &ck));
+    try std.testing.expectEqual(@as(c_int, 0), mock_c.kernel_compile.?(dev, @intFromEnum(qs.KernelLanguage.cuda_c), "x".ptr, 1, "fn", @intFromEnum(qs.MathMode.precise), &ck));
     try std.testing.expectEqual(qs.MathMode.precise, Mock.last_math_mode);
     // Unknown memory domain value (77) must be rejected, not silently decoded as `.unified_shared`.
     var rb: reg.QsBackendRawBuffer = .{};
-    try std.testing.expectEqual(@as(c_int, -1), mock_c.buffer_alloc(dev, 64, 77, &rb));
-    try std.testing.expectEqual(@as(c_int, 0), mock_c.buffer_alloc(dev, 64, @intFromEnum(qs.MemoryDomain.device_local), &rb));
+    try std.testing.expectEqual(@as(c_int, -1), mock_c.buffer_alloc.?(dev, 64, 77, &rb));
+    try std.testing.expectEqual(@as(c_int, 0), mock_c.buffer_alloc.?(dev, 64, @intFromEnum(qs.MemoryDomain.device_local), &rb));
     try std.testing.expectEqual(qs.MemoryDomain.device_local, Mock.last_domain);
 }
 
 test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     const reg = qs.BackendRegistry;
     const Mock = struct {
-        fn deviceInitDefault(out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
+        fn deviceInitDefault(_: qs.backend.BackendConfig, out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
             // A backend that leaves warp size unset (e.g. a HIP plugin on a wave64 GPU).
             // Do not assign `warp_size`: the default must be unknown (0), never 32.
             out_info.* = .{
@@ -884,11 +895,16 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .kind = .hip,
             .deviceInitDefault = deviceInitDefault,
             .deviceRelease = deviceRelease,
+            .deviceArchName = null,
             .streamCreate = streamCreate,
             .streamRelease = streamRelease,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
             .bufferAlloc = bufferAlloc,
             .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
             .bufferRetain = bufferRetain,
+            .bufferPurge = null,
             .bufferRelease = bufferRelease,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -902,14 +918,18 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .cmdWaitEvent = cmdWaitEvent,
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
+            .cmdBeginComputeConcurrent = null,
             .encSetKernel = encSetKernel,
             .encSetBuffer = encSetBuffer,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
             .encSetBytes = encSetBytes,
             .encSetSharedMem = encSetSharedMem,
             .encBarrier = encBarrier,
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -921,14 +941,14 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     reg.registerCBridgeForTest(.hip, &make_c);
     defer reg.registerCBridgeForTest(.hip, null);
     var info: qs.DeviceInfo = .{};
-    const raw = try (try qs.backend.getVTable(.hip)).deviceInitDefault(&info);
+    const raw = try (try qs.backend.getVTable(.hip)).deviceInitDefault(.{}, &info);
     try std.testing.expectEqual(@as(usize, 0x700), @intFromPtr(raw));
     try std.testing.expectEqual(@as(u32, 0), info.warp_size);
 
     // A C plugin that leaves both device-info warp_size and compiled-kernel warp_size
     // untouched must yield unknown (0), never the former 32 default.
     const UnsetC = struct {
-        fn deviceInit(out_c: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+        fn deviceInit(_: ?*const reg.QsBackendConfig, out_c: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
             out_c.backend = @intFromEnum(qs.BackendKind.hip);
             out_dev.* = @ptrFromInt(0x700);
             return 0;
@@ -944,7 +964,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     c_mock.kernel_compile = UnsetC.kernelCompile;
     reg.registerCBridgeForTest(.hip, &c_mock);
     var c_info: qs.DeviceInfo = .{};
-    const c_raw = try (try qs.backend.getVTable(.hip)).deviceInitDefault(&c_info);
+    const c_raw = try (try qs.backend.getVTable(.hip)).deviceInitDefault(.{}, &c_info);
     try std.testing.expectEqual(@as(usize, 0x700), @intFromPtr(c_raw));
     try std.testing.expectEqual(@as(u32, 0), c_info.warp_size);
     const ck = try (try qs.backend.getVTable(.hip)).kernelCompile(c_raw, .msl, "x", "fn", .fast);
@@ -1054,6 +1074,332 @@ test "backend.registry (#427): successful load supersedes earlier per-kind failu
     reg.registerCBridgeForTest(.metal, &c_vt);
     try std.testing.expectEqual(@as(usize, 0), reg.discoveryFailureCount());
     try std.testing.expectEqualStrings("", reg.lastDiscoveryError());
+}
+
+test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config flags, and optionality parity" {
+    const reg = qs.BackendRegistry;
+    const hal = qs.backend;
+
+    // T1: Bijection table covers every hal.VTable slot (derived, no hardcoded count) and zero
+    // deleted `graph_*` fields remain.
+    comptime {
+        if (@hasField(hal.VTable, "graphInstantiate") or
+            @hasField(hal.VTable, "graphLaunch") or
+            @hasField(hal.VTable, "graphRelease"))
+        {
+            @compileError("graph_* slots must remain deleted from hal.VTable (PG-V1 / F9d)");
+        }
+        if (@hasField(reg.QsBackendVTable, "graph_instantiate") or
+            @hasField(reg.QsBackendVTable, "graph_launch") or
+            @hasField(reg.QsBackendVTable, "graph_release"))
+        {
+            @compileError("graph_* slots must remain deleted from QsBackendVTable (PG-V1 / F9d)");
+        }
+        const hal_slots = @typeInfo(hal.VTable).@"struct".field_names.len - 1;
+        if (reg.SLOT_MAP.len != hal_slots) @compileError("SLOT_MAP must match hal.VTable slot count");
+    }
+
+    // Single config-bits validator rejects every unknown bit and decodes EAGER_V2 cleanly.
+    try std.testing.expectEqual(false, try hal.backendConfigEagerV2(.{ .flags = 0 }));
+    try std.testing.expectEqual(true, try hal.backendConfigEagerV2(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 }));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.backendConfigEagerV2(.{ .flags = 1 << 1 }));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.backendConfigEagerV2(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 | (1 << 31) }));
+
+    // T3 + T4: Recording C vtable observes every new slot and config flag through `makeDynamicVTable`,
+    // and round-trips faithfully through `exportZigVTable`.
+    const Rec = struct {
+        var dev_init_flags: u32 = 0xffff_ffff;
+        var dev_init_calls: usize = 0;
+        var arch_calls: usize = 0;
+        var res_add_calls: usize = 0;
+        var res_add_stream: usize = 0;
+        var res_add_buf: usize = 0;
+        var res_rem_calls: usize = 0;
+        var res_rem_stream: usize = 0;
+        var res_rem_buf: usize = 0;
+        var res_commit_calls: usize = 0;
+        var res_commit_stream: usize = 0;
+        var purge_calls: usize = 0;
+        var purge_buf: usize = 0;
+        var conc_calls: usize = 0;
+        var set_bufs_calls: usize = 0;
+        var set_bufs_start: u32 = 0;
+        var set_bufs_count: u32 = 0;
+        var set_bufs_rc: c_int = reg.QS_BACKEND_RC_OK;
+        var replay_calls: usize = 0;
+        var replay_n_cmds: u32 = 0;
+        var replay_n_binds: u32 = 0;
+        var replay_barrier: u8 = 0;
+        var replay_rc: c_int = reg.QS_BACKEND_RC_OK;
+        var completed_calls: usize = 0;
+        var completed_ctx: ?*anyopaque = null;
+        var completed_rc: c_int = 0;
+
+        fn reset() void {
+            dev_init_flags = 0xffff_ffff;
+            dev_init_calls = 0;
+            arch_calls = 0;
+            res_add_calls = 0;
+            res_add_stream = 0;
+            res_add_buf = 0;
+            res_rem_calls = 0;
+            res_rem_stream = 0;
+            res_rem_buf = 0;
+            res_commit_calls = 0;
+            res_commit_stream = 0;
+            purge_calls = 0;
+            purge_buf = 0;
+            conc_calls = 0;
+            set_bufs_calls = 0;
+            set_bufs_start = 0;
+            set_bufs_count = 0;
+            set_bufs_rc = reg.QS_BACKEND_RC_OK;
+            replay_calls = 0;
+            replay_n_cmds = 0;
+            replay_n_binds = 0;
+            replay_barrier = 0;
+            replay_rc = reg.QS_BACKEND_RC_OK;
+            completed_calls = 0;
+            completed_ctx = null;
+            completed_rc = 0;
+        }
+
+        fn devInit(cfg_opt: ?*const reg.QsBackendConfig, out_info: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+            dev_init_calls += 1;
+            const cfg = cfg_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            dev_init_flags = cfg.flags;
+            if ((cfg.flags & ~reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            out_info.backend = @intFromEnum(qs.BackendKind.metal);
+            out_dev.* = @ptrFromInt(0x1010);
+            return reg.QS_BACKEND_INIT_OK;
+        }
+        fn archName(_: *anyopaque, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) c_int {
+            const out_buf = out_buf_opt orelse return -1;
+            arch_calls += 1;
+            const s = "applegpu_g17g";
+            if (cap <= s.len) return -1;
+            @memcpy(out_buf[0..s.len], s);
+            out_buf[s.len] = 0;
+            return @intCast(s.len);
+        }
+        fn resAdd(s: *anyopaque, b: *anyopaque) callconv(.c) void {
+            res_add_calls += 1;
+            res_add_stream = @intFromPtr(s);
+            res_add_buf = @intFromPtr(b);
+        }
+        fn resRem(s: *anyopaque, b: *anyopaque) callconv(.c) void {
+            res_rem_calls += 1;
+            res_rem_stream = @intFromPtr(s);
+            res_rem_buf = @intFromPtr(b);
+        }
+        fn resCommit(s: *anyopaque) callconv(.c) void {
+            res_commit_calls += 1;
+            res_commit_stream = @intFromPtr(s);
+        }
+        fn bufPurge(b: *anyopaque) callconv(.c) void {
+            purge_calls += 1;
+            purge_buf = @intFromPtr(b);
+        }
+        fn beginConc(_: *anyopaque, out_enc: *?*anyopaque) callconv(.c) c_int {
+            conc_calls += 1;
+            out_enc.* = @ptrFromInt(0x6060);
+            return 0;
+        }
+        fn setBufs(_: *anyopaque, _: ?[*]const *anyopaque, _: ?[*]const usize, start_slot: u32, count: u32) callconv(.c) c_int {
+            set_bufs_calls += 1;
+            set_bufs_start = start_slot;
+            set_bufs_count = count;
+            return set_bufs_rc;
+        }
+        fn replayBatch(
+            _: *anyopaque,
+            _: ?[*]const hal.ReplayCmd,
+            n_cmds: u32,
+            _: ?[*]const hal.ReplayBind,
+            n_binds: u32,
+            _: ?[*]const u8,
+            _: usize,
+            _: ?[*]const hal.ReplayPatchTensor,
+            _: u32,
+            barrier_mode: u8,
+        ) callconv(.c) c_int {
+            replay_calls += 1;
+            replay_n_cmds = n_cmds;
+            replay_n_binds = n_binds;
+            replay_barrier = barrier_mode;
+            return replay_rc;
+        }
+        fn addCompleted(_: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+            completed_calls += 1;
+            completed_ctx = ctx;
+            if (completed_rc == 0) fn_ptr(ctx, 0);
+            return completed_rc;
+        }
+    };
+    Rec.reset();
+
+    var rec_c = reg.exportZigVTable(&hal.metal.vtable, "rec_metal_t3", "0.2.0");
+    rec_c.device_init_default = Rec.devInit;
+    rec_c.device_arch_name = Rec.archName;
+    rec_c.residency_add = Rec.resAdd;
+    rec_c.residency_remove = Rec.resRem;
+    rec_c.residency_commit = Rec.resCommit;
+    rec_c.buffer_purge = Rec.bufPurge;
+    rec_c.cmd_begin_compute_concurrent = Rec.beginConc;
+    rec_c.enc_set_buffers = Rec.setBufs;
+    rec_c.enc_replay_batch = Rec.replayBatch;
+    rec_c.cmd_add_completed_handler = Rec.addCompleted;
+
+    // Complete Metal table passes `validatePluginVTable`; null header strings are refused naming field.
+    try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&rec_c, .metal, null));
+    {
+        var null_name = rec_c;
+        null_name.name = null;
+        var diag_buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&null_name, .metal, &diag_buf));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "'name'") != null);
+
+        var null_ver = rec_c;
+        null_ver.version = null;
+        diag_buf = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&null_ver, .metal, &diag_buf));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "'version'") != null);
+    }
+
+    // Exported C wrappers guard NULL buffer/replay pointers and cap == 0 cleanly.
+    if (comptime @import("builtin").os.tag == .macos) {
+        const exp_metal = reg.exportZigVTable(&hal.metal.vtable, "exp_metal_bounds", "0.2.0");
+        const dummy_h: *anyopaque = @ptrFromInt(0x1010);
+        var small_buf: [4]u8 = undefined;
+        try std.testing.expectEqual(@as(c_int, -1), exp_metal.device_arch_name.?(dummy_h, null, 16));
+        try std.testing.expectEqual(@as(c_int, -1), exp_metal.device_arch_name.?(dummy_h, &small_buf, 0));
+        try std.testing.expectEqual(reg.QS_BACKEND_RC_OK, exp_metal.enc_replay_batch.?(dummy_h, null, 0, null, 0, null, 0, null, 0, reg.QS_BACKEND_BARRIER_SCHEDULED));
+        try std.testing.expectEqual(reg.QS_BACKEND_RC_BAD_SHAPE, exp_metal.enc_replay_batch.?(dummy_h, null, 0, null, 0, null, 0, null, 0, 99));
+        try std.testing.expectEqual(reg.QS_BACKEND_RC_BAD_ARG, exp_metal.enc_replay_batch.?(dummy_h, null, 1, null, 0, null, 0, null, 0, reg.QS_BACKEND_BARRIER_SCHEDULED));
+    }
+
+    reg.registerCBridgeForTest(.metal, &rec_c);
+    defer reg.registerCBridgeForTest(.metal, null);
+
+    const vt = try hal.getVTable(.metal);
+
+    // 1. Config flags + unknown bit refusal through C trampoline.
+    var info: qs.DeviceInfo = .{};
+    const dev_raw = try vt.deviceInitDefault(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 }, &info);
+    try std.testing.expectEqual(@as(usize, 0x1010), @intFromPtr(dev_raw));
+    try std.testing.expectEqual(@as(usize, 1), Rec.dev_init_calls);
+    try std.testing.expectEqual(hal.BACKEND_CONFIG_FLAG_EAGER_V2, Rec.dev_init_flags);
+    try std.testing.expectError(qs.Error.InvalidEnvValue, vt.deviceInitDefault(.{ .flags = 1 << 5 }, &info));
+
+    // 2. All 8 new/forwarded slots observed through `makeDynamicVTable`.
+    var arch_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("applegpu_g17g", vt.deviceArchName.?(dev_raw, &arch_buf));
+    try std.testing.expectEqual(@as(usize, 1), Rec.arch_calls);
+
+    const stream_raw: *anyopaque = @ptrFromInt(0x2020);
+    const buf_raw: *anyopaque = @ptrFromInt(0x3030);
+    vt.residencyAdd.?(stream_raw, buf_raw);
+    try std.testing.expectEqual(@as(usize, 1), Rec.res_add_calls);
+    try std.testing.expectEqual(@as(usize, 0x2020), Rec.res_add_stream);
+    try std.testing.expectEqual(@as(usize, 0x3030), Rec.res_add_buf);
+
+    vt.residencyRemove.?(stream_raw, buf_raw);
+    try std.testing.expectEqual(@as(usize, 1), Rec.res_rem_calls);
+    try std.testing.expectEqual(@as(usize, 0x2020), Rec.res_rem_stream);
+    try std.testing.expectEqual(@as(usize, 0x3030), Rec.res_rem_buf);
+
+    vt.residencyCommit.?(stream_raw);
+    try std.testing.expectEqual(@as(usize, 1), Rec.res_commit_calls);
+    try std.testing.expectEqual(@as(usize, 0x2020), Rec.res_commit_stream);
+
+    vt.bufferPurge.?(buf_raw);
+    try std.testing.expectEqual(@as(usize, 1), Rec.purge_calls);
+    try std.testing.expectEqual(@as(usize, 0x3030), Rec.purge_buf);
+
+    const enc_raw = try vt.cmdBeginComputeConcurrent.?(@ptrFromInt(0x5050));
+    try std.testing.expectEqual(@as(usize, 0x6060), @intFromPtr(enc_raw));
+    try std.testing.expectEqual(@as(usize, 1), Rec.conc_calls);
+
+    var bufs = [_]*anyopaque{buf_raw};
+    var offs = [_]usize{64};
+    try vt.encSetBuffers.?(enc_raw, &bufs, &offs, 3, 1);
+    try std.testing.expectEqual(@as(usize, 1), Rec.set_bufs_calls);
+    try std.testing.expectEqual(@as(u32, 3), Rec.set_bufs_start);
+    try std.testing.expectEqual(@as(u32, 1), Rec.set_bufs_count);
+    Rec.set_bufs_rc = reg.QS_BACKEND_RC_SLOT_OVERFLOW;
+    try std.testing.expectError(qs.Error.BufferSlotOverflow, vt.encSetBuffers.?(enc_raw, &bufs, &offs, 31, 1));
+    Rec.set_bufs_rc = reg.QS_BACKEND_RC_OK;
+
+    const dummy_cmd = [_]hal.ReplayCmd{.{
+        .pso = @ptrFromInt(0x4040),
+        .binding_start = 0,
+        .binding_count = 0,
+        .barrier_before = 0,
+        .use_threadgroups = 1,
+        .grid = .{ 1, 1, 1 },
+        .tg = .{ 32, 1, 1 },
+        .tgmem_len = 0,
+        .tgmem_idx = 0,
+    }};
+    const dummy_bind = [_]hal.ReplayBind{.{
+        .mtl_buf = buf_raw,
+        .offset_or_len = 0,
+        .bytes_pool_off = 0,
+        .patch_id = 0,
+        .slot = 0,
+        .kind = 0,
+    }};
+    try vt.encReplayBatch.?(enc_raw, &dummy_cmd, 1, &dummy_bind, 1, null, 0, null, 0, reg.QS_BACKEND_BARRIER_SCHEDULED);
+    try std.testing.expectEqual(@as(usize, 1), Rec.replay_calls);
+    try std.testing.expectEqual(@as(u32, 1), Rec.replay_n_cmds);
+    try std.testing.expectEqual(@as(u32, 1), Rec.replay_n_binds);
+    Rec.replay_rc = reg.QS_BACKEND_RC_BAD_SHAPE;
+    try std.testing.expectError(qs.Error.InvalidShape, vt.encReplayBatch.?(enc_raw, &dummy_cmd, 1, &dummy_bind, 1, null, 0, null, 0, 99));
+    Rec.replay_rc = reg.QS_BACKEND_RC_OK;
+
+    const CbProbe = struct {
+        var fired: usize = 0;
+        fn onDone(_: ?*anyopaque, status: c_int) callconv(.c) void {
+            if (status == 0) fired += 1;
+        }
+    };
+    CbProbe.fired = 0;
+    const cb_ctx: *anyopaque = @ptrFromInt(0x7070);
+    try vt.cmdAddCompletedHandler.?(@ptrFromInt(0x5050), CbProbe.onDone, cb_ctx);
+    try std.testing.expectEqual(@as(usize, 1), Rec.completed_calls);
+    try std.testing.expectEqual(@as(?*anyopaque, cb_ctx), Rec.completed_ctx);
+    try std.testing.expectEqual(@as(usize, 1), CbProbe.fired);
+    Rec.completed_rc = -1;
+    try std.testing.expectError(qs.Error.CommandBufferCommitFailed, vt.cmdAddCompletedHandler.?(@ptrFromInt(0x5050), CbProbe.onDone, cb_ctx));
+    Rec.completed_rc = 0;
+
+    // 3. Round-trip through `exportZigVTable` preserves null vs non-null optional slots and
+    //    rejects NULL `QsBackendConfig*` with `QS_BACKEND_INIT_ERR_CONFIG`.
+    const cuda_c = reg.exportZigVTable(&hal.cuda.vtable, "cuda_opt_check", "0.1.0");
+    try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_c, .cuda, null));
+    try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.residency_add)));
+    try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.cmd_begin_compute_concurrent)));
+    var ci: reg.QsBackendDeviceInfo = .{};
+    var out_d: ?*anyopaque = null;
+    try std.testing.expectEqual(reg.QS_BACKEND_INIT_ERR_CONFIG, cuda_c.device_init_default.?(null, &ci, &out_d));
+    const bad_cfg: reg.QsBackendConfig = .{ .flags = 1 << 9 };
+    try std.testing.expectEqual(reg.QS_BACKEND_INIT_ERR_CONFIG, cuda_c.device_init_default.?(&bad_cfg, &ci, &out_d));
+
+    // When a CUDA plugin leaves optional slots NULL, `getVTable(.cuda)` exposes them as `null`.
+    reg.registerCBridgeForTest(.cuda, &cuda_c);
+    defer reg.registerCBridgeForTest(.cuda, null);
+    const cuda_dyn = try hal.getVTable(.cuda);
+    try std.testing.expect(cuda_dyn.residencyAdd == null);
+    try std.testing.expect(cuda_dyn.cmdBeginComputeConcurrent == null);
+    try std.testing.expect(cuda_dyn.encSetBuffers == null);
+    try std.testing.expect(cuda_dyn.encReplayBatch == null);
+
+    // All 4 built-in backends refuse unknown `BackendConfig.flags` bits with `InvalidEnvValue`.
+    var di: qs.DeviceInfo = .{};
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.metal.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.cuda.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.hip.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
 }
 
 test "backend.registry (#428): long plugin path produces non-empty truncated diagnostic preserving filename" {
@@ -1395,7 +1741,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         var fail_wait: bool = false;
         var event_counter: usize = 0;
 
-        fn deviceInitDefault(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+        fn deviceInitDefault(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return @ptrFromInt(0x3000);
         }
         fn deviceRelease(_: *anyopaque) void {}
@@ -1465,11 +1811,16 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .kind = .metal,
             .deviceInitDefault = deviceInitDefault,
             .deviceRelease = deviceRelease,
+            .deviceArchName = null,
             .streamCreate = streamCreate,
             .streamRelease = streamRelease,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
             .bufferAlloc = bufferAlloc,
             .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
             .bufferRetain = bufferRetain,
+            .bufferPurge = null,
             .bufferRelease = bufferRelease,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -1483,14 +1834,18 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .cmdWaitEvent = cmdWaitEvent,
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
+            .cmdBeginComputeConcurrent = null,
             .encSetKernel = encSetKernel,
             .encSetBuffer = encSetBuffer,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
             .encSetBytes = encSetBytes,
             .encSetSharedMem = encSetSharedMem,
             .encBarrier = encBarrier,
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -2953,7 +3308,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         var compile_calls: usize = 0;
         var last_lang: ?qs.KernelLanguage = null;
 
-        fn devInit(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+        fn devInit(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return qs.Error.UnsupportedOperation;
         }
         fn noopRel(_: *anyopaque) void {}
@@ -3016,11 +3371,16 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .kind = kind,
                 .deviceInitDefault = devInit,
                 .deviceRelease = noopRel,
+                .deviceArchName = null,
                 .streamCreate = streamCreate,
                 .streamRelease = noopRel,
+                .residencyAdd = null,
+                .residencyRemove = null,
+                .residencyCommit = null,
                 .bufferAlloc = bufAlloc,
                 .bufferWrapHostNoCopy = bufWrap,
                 .bufferRetain = bufRetain,
+                .bufferPurge = null,
                 .bufferRelease = noopRel,
                 .copyH2D = copyH2D,
                 .copyD2H = copyD2H,
@@ -3034,14 +3394,18 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .cmdWaitEvent = cmdEv,
                 .cmdSignalEvent = cmdEv,
                 .cmdBeginCompute = encBegin,
+                .cmdBeginComputeConcurrent = null,
                 .encSetKernel = encSetK,
                 .encSetBuffer = encSetB,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
                 .encSetBytes = encSetBy,
                 .encSetSharedMem = encSetS,
                 .encBarrier = noopRel,
                 .encLaunchBlocks = encLaunch,
                 .encLaunchThreads = encLaunch,
                 .encEnd = noopRel,
+                .cmdAddCompletedHandler = null,
                 .cmdCommitAsync = cmdCommit,
                 .cmdWait = cmdWait,
                 .cmdCommitAndWait = cmdWait,
@@ -3186,7 +3550,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             reuse_same_enc_ptr = false;
         }
 
-        fn devInit(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+        fn devInit(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return @ptrFromInt(0x100);
         }
         fn noop1(_: *anyopaque) void {}
@@ -3321,11 +3685,16 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .kind = .metal,
             .deviceInitDefault = devInit,
             .deviceRelease = noop1,
+            .deviceArchName = null,
             .streamCreate = streamCreate,
             .streamRelease = noop1,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = bufWrap,
             .bufferRetain = bufRetain,
+            .bufferPurge = null,
             .bufferRelease = noop1,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -3350,6 +3719,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -3706,7 +4076,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
     const OldApiMock = struct {
         var backend_calls: usize = 0;
 
-        fn devInit(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+        fn devInit(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return @ptrFromInt(0x100);
         }
         fn noop1(_: *anyopaque) void {}
@@ -3783,11 +4153,16 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .kind = .metal,
             .deviceInitDefault = devInit,
             .deviceRelease = noop1,
+            .deviceArchName = null,
             .streamCreate = streamCreate,
             .streamRelease = noop1,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = bufWrap,
             .bufferRetain = bufRetain,
+            .bufferPurge = null,
             .bufferRelease = noop1,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -3804,12 +4179,15 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .cmdBeginComputeConcurrent = cmdBeginCompute,
             .encSetKernel = encSetK,
             .encSetBuffer = encSetB,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
             .encSetBytes = encSetBy,
             .encSetSharedMem = encSetS,
             .encBarrier = encBar,
             .encLaunchBlocks = encLaunch,
             .encLaunchThreads = encLaunch,
             .encEnd = encEnd,
+            .cmdAddCompletedHandler = null,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdWait,

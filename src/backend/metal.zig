@@ -12,7 +12,7 @@ const MathMode = types.MathMode;
 
 const is_macos = builtin.os.tag == .macos;
 
-pub const c = struct {
+const c_impl = struct {
     pub const QsDeviceInfo = extern struct {
         name: [128]u8,
         max_buffer_length: u64,
@@ -153,8 +153,24 @@ pub const c = struct {
     pub extern "c" fn qs_cmdbuf_release(cb: ?*anyopaque) void;
 };
 
+/// Test-only access to raw Metal C symbols (PG-V1 / F8): non-test callers MUST go through
+/// `hal.VTable` so host C never dereferences handles created by a dynamically loaded plugin.
+pub const c = if (builtin.is_test)
+    c_impl
+else
+    @compileError("backend.metal.c is test-only; route Metal calls through hal.VTable");
+
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+
+// ── Temporary PG-V2 / ENV-D1 / #528 Legacy `pub` Allow-List (PG-V1 / F8) ────────────────────────
+// No new `pub` free functions may be added here; new backend operations MUST be `hal.VTable` slots.
+// Each item below is emptied by its named follow-up PR:
+//   - PG-V2a/b: `makeBufferResident`, `evictBufferResident`, `commitResidency`, `purgeBuffer`,
+//               `deviceArchName`, `registerPrecompiledLibraries`, `latchEagerV2` (device.zig caller)
+//   - ENV-D1:   `fenceCreate`, `fenceRelease`, `encoderWaitFence`, `encoderUpdateFence`
+//   - ENV-D1b:  `streamCreateSharingResidency`
+//   - #528:     `notifySharedEvent`
 
 /// Register all build-time AOT precompiled `.metallib` archives with the Metal C runtime.
 /// Zero Metal API calls; safe before `MTLCreateSystemDefaultDevice()`, thread-safe, and idempotent.
@@ -166,7 +182,7 @@ pub fn registerPrecompiledLibraries() void {
     if (g_precompiled_registered.load(.monotonic) != 0) return;
     for (precompiled_metallibs.entries) |entry| {
         if (entry.metallib.len == 0) continue;
-        _ = c.qs_library_register_precompiled(
+        _ = c_impl.qs_library_register_precompiled(
             &entry.source_sha256,
             entry.lang_ver,
             entry.math_mode,
@@ -177,16 +193,11 @@ pub fn registerPrecompiledLibraries() void {
     g_precompiled_registered.store(1, .release);
 }
 
-/// Number of AOT precompiled `.metallib` entries registered in the Metal runtime.
-pub fn precompiledLibraryCount() usize {
-    if (comptime !is_macos) return 0;
-    registerPrecompiledLibraries();
-    const n = c.qs_library_precompiled_count();
-    return if (n > 0) @intCast(n) else 0;
-}
-
-/// Look up raw build-time AOT `.metallib` bytes by shader filename (e.g. `"qs_ops.metal"`).
+/// Test-only lookup of raw build-time AOT `.metallib` bytes by shader filename (e.g. `"qs_ops.metal"`).
 pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
+    comptime {
+        if (!builtin.is_test) @compileError("precompiledMetallibBytes is test-only");
+    }
     if (comptime !is_macos) return null;
     for (precompiled_metallibs.entries) |entry| {
         if (entry.metallib.len > 0 and std.mem.eql(u8, entry.name, name)) {
@@ -196,13 +207,21 @@ pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn deviceInitDefault(out_info: *hal.DeviceInfo) Error!*anyopaque {
+fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+    const eager_v2 = try hal.backendConfigEagerV2(cfg);
+
     registerPrecompiledLibraries();
-    const raw = c.qs_device_default() orelse return Error.NoMetalDevice;
-    var raw_info: c.QsDeviceInfo = undefined;
-    if (c.qs_device_info(raw, &raw_info) != 0) {
-        c.qs_device_release(raw);
+    const raw = c_impl.qs_device_default() orelse return Error.NoMetalDevice;
+    var raw_info: c_impl.QsDeviceInfo = undefined;
+    if (c_impl.qs_device_info(raw, &raw_info) != 0) {
+        c_impl.qs_device_release(raw);
         return Error.DeviceInfoFailed;
+    }
+    // Latch C mirror strictly AFTER device creation and info succeed (F5 / rev 3 invariant 3:
+    // a failing deviceInitDefault never latches).
+    if (!latchEagerV2(eager_v2)) {
+        c_impl.qs_device_release(raw);
+        return Error.InvalidEnvValue;
     }
     out_info.* = .{
         .backend = .metal,
@@ -224,17 +243,17 @@ fn deviceInitDefault(out_info: *hal.DeviceInfo) Error!*anyopaque {
 }
 
 fn deviceRelease(dev: *anyopaque) void {
-    c.qs_device_release(dev);
+    c_impl.qs_device_release(dev);
 }
 
 fn streamCreate(dev: *anyopaque) Error!*anyopaque {
-    return c.qs_queue_create(dev) orelse Error.QueueCreateFailed;
+    return c_impl.qs_queue_create(dev) orelse Error.QueueCreateFailed;
 }
 
 pub fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
     if (out.len == 0) return "";
     if (comptime is_macos) {
-        const n = c.qs_device_arch_name(dev_raw, out.ptr, out.len);
+        const n = c_impl.qs_device_arch_name(dev_raw, out.ptr, out.len);
         if (n <= 0) return "";
         const len: usize = @min(@as(usize, @intCast(n)), out.len - 1);
         return out[0..len];
@@ -244,64 +263,64 @@ pub fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
 
 pub fn streamCreateSharingResidency(dev_raw: *anyopaque, primary_queue_raw: *anyopaque) Error!*anyopaque {
     if (comptime is_macos) {
-        return c.qs_queue_create_sharing_residency(dev_raw, primary_queue_raw) orelse Error.QueueCreateFailed;
+        return c_impl.qs_queue_create_sharing_residency(dev_raw, primary_queue_raw) orelse Error.QueueCreateFailed;
     }
     return Error.UnsupportedOperation;
 }
 
-pub fn notifySharedEvent(ev_raw: *anyopaque, value: u64, fn_ptr: c.QsEventNotifyFn, ctx: ?*anyopaque) bool {
+pub fn notifySharedEvent(ev_raw: *anyopaque, value: u64, fn_ptr: c_impl.QsEventNotifyFn, ctx: ?*anyopaque) bool {
     if (comptime is_macos) {
-        return c.qs_shared_event_notify(ev_raw, value, fn_ptr, ctx) == 0;
+        return c_impl.qs_shared_event_notify(ev_raw, value, fn_ptr, ctx) == 0;
     }
     return false;
 }
 
 pub fn fenceCreate(dev_raw: *anyopaque) ?*anyopaque {
-    if (comptime is_macos) return c.qs_fence_create(dev_raw);
+    if (comptime is_macos) return c_impl.qs_fence_create(dev_raw);
     return null;
 }
 
 pub fn fenceRelease(fence_raw: ?*anyopaque) void {
-    if (comptime is_macos) c.qs_fence_release(fence_raw);
+    if (comptime is_macos) c_impl.qs_fence_release(fence_raw);
 }
 
 pub fn encoderWaitFence(enc_raw: ?*anyopaque, fence_raw: ?*anyopaque) void {
-    if (comptime is_macos) c.qs_encoder_wait_fence(enc_raw, fence_raw);
+    if (comptime is_macos) c_impl.qs_encoder_wait_fence(enc_raw, fence_raw);
 }
 
 pub fn encoderUpdateFence(enc_raw: ?*anyopaque, fence_raw: ?*anyopaque) void {
-    if (comptime is_macos) c.qs_encoder_update_fence(enc_raw, fence_raw);
+    if (comptime is_macos) c_impl.qs_encoder_update_fence(enc_raw, fence_raw);
 }
 
 pub fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
-        c.qs_queue_make_resident(stream_raw, buf_raw);
+        c_impl.qs_queue_make_resident(stream_raw, buf_raw);
     }
 }
 
 pub fn purgeBuffer(buf_raw: *anyopaque) void {
     if (comptime is_macos) {
-        c.qs_buffer_purge(buf_raw);
+        c_impl.qs_buffer_purge(buf_raw);
     }
 }
 
 pub fn evictBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
-        c.qs_queue_evict_resident(stream_raw, buf_raw);
+        c_impl.qs_queue_evict_resident(stream_raw, buf_raw);
     }
 }
 
 pub fn commitResidency(stream_raw: *anyopaque) void {
     if (comptime is_macos) {
-        c.qs_queue_commit_residency(stream_raw);
+        c_impl.qs_queue_commit_residency(stream_raw);
     }
 }
 
-/// Internal-by-convention write-once mirror latch called by `device.latchEagerV2`.
+/// Internal-by-convention write-once mirror latch called by `deviceInitDefault` and `device.latchEagerV2`.
 /// Returns `true` on first latch, matching repeat, or non-macOS; `false` on conflict.
 pub fn latchEagerV2(enabled: bool) bool {
     if (comptime is_macos) {
-        return c.qs_metal_latch_eager_v2(if (enabled) 1 else 0) == 0;
+        return c_impl.qs_metal_latch_eager_v2(if (enabled) 1 else 0) == 0;
     }
     return true;
 }
@@ -317,8 +336,9 @@ pub fn setResidencyRefreshMsOverrideForTest(ms: ?u32) void {
     comptime {
         if (!builtin.is_test) @compileError("setResidencyRefreshMsOverrideForTest is test-only");
     }
-    if (comptime is_macos and c.has_test_probes) {
-        c.test_probes.qs_metal_set_residency_refresh_ms_override(if (ms) |v| @as(c_long, @intCast(v)) else -1);
+    if (hal.registry.isDynamicallyLoaded(.metal)) return;
+    if (comptime is_macos and c_impl.has_test_probes) {
+        c_impl.test_probes.qs_metal_set_residency_refresh_ms_override(if (ms) |v| @as(c_long, @intCast(v)) else -1);
     }
 }
 
@@ -326,12 +346,13 @@ pub fn residencyStatsForTest(stream_raw: *anyopaque) ?ResidencyStats {
     comptime {
         if (!builtin.is_test) @compileError("residencyStatsForTest is test-only");
     }
-    if (comptime is_macos and c.has_test_probes) {
+    if (hal.registry.isDynamicallyLoaded(.metal)) return null;
+    if (comptime is_macos and c_impl.has_test_probes) {
         var refs: u32 = 0;
         var commits: u64 = 0;
         var timer_fires: u64 = 0;
         var dirty: c_int = 0;
-        if (c.test_probes.qs_queue_residency_stats(stream_raw, &refs, &commits, &timer_fires, &dirty) != 0) return null;
+        if (c_impl.test_probes.qs_queue_residency_stats(stream_raw, &refs, &commits, &timer_fires, &dirty) != 0) return null;
         return .{
             .refs = refs,
             .commits = commits,
@@ -346,8 +367,9 @@ pub fn resetEagerImpHitsForTest() void {
     comptime {
         if (!builtin.is_test) @compileError("resetEagerImpHitsForTest is test-only");
     }
-    if (comptime is_macos and c.has_test_probes) {
-        c.test_probes.qs_metal_reset_eager_imp_hits();
+    if (hal.registry.isDynamicallyLoaded(.metal)) return;
+    if (comptime is_macos and c_impl.has_test_probes) {
+        c_impl.test_probes.qs_metal_reset_eager_imp_hits();
     }
 }
 
@@ -355,55 +377,56 @@ pub fn eagerImpHitsForTest() ?u64 {
     comptime {
         if (!builtin.is_test) @compileError("eagerImpHitsForTest is test-only");
     }
-    if (comptime is_macos and c.has_test_probes) {
-        return c.test_probes.qs_metal_eager_imp_hits();
+    if (hal.registry.isDynamicallyLoaded(.metal)) return null;
+    if (comptime is_macos and c_impl.has_test_probes) {
+        return c_impl.test_probes.qs_metal_eager_imp_hits();
     }
     return null;
 }
 
 fn streamRelease(stream: *anyopaque) void {
-    c.qs_queue_release(stream);
+    c_impl.qs_queue_release(stream);
 }
 
 fn bufferAlloc(dev: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
     _ = domain;
     const actual_len = if (len == 0) types.MIN_METAL_BUFFER_LEN else len;
-    const raw = c.qs_buffer_alloc(dev, actual_len) orelse return Error.BufferAllocFailed;
-    const contents = c.qs_buffer_contents(raw) orelse {
-        c.qs_buffer_release(raw);
+    const raw = c_impl.qs_buffer_alloc(dev, actual_len) orelse return Error.BufferAllocFailed;
+    const contents = c_impl.qs_buffer_contents(raw) orelse {
+        c_impl.qs_buffer_release(raw);
         return Error.BufferAllocFailed;
     };
     return .{
         .raw = raw,
         .host_ptr = @ptrCast(contents),
-        .len = c.qs_buffer_length(raw),
+        .len = c_impl.qs_buffer_length(raw),
         .domain = .unified_shared,
     };
 }
 
 fn bufferWrapHostNoCopy(dev: *anyopaque, aligned_ptr: *anyopaque, aligned_len: usize) Error!*anyopaque {
-    return c.qs_buffer_wrap_nocopy(dev, aligned_ptr, aligned_len) orelse Error.BufferWrapFailed;
+    return c_impl.qs_buffer_wrap_nocopy(dev, aligned_ptr, aligned_len) orelse Error.BufferWrapFailed;
 }
 
 fn bufferRetain(buf: *anyopaque) ?*anyopaque {
-    return c.qs_buffer_retain(buf);
+    return c_impl.qs_buffer_retain(buf);
 }
 
 fn bufferRelease(buf: *anyopaque) void {
-    c.qs_buffer_release(buf);
+    c_impl.qs_buffer_release(buf);
 }
 
 fn copyH2D(_: *anyopaque, dst_buf: *anyopaque, dst_off: usize, src: []const u8) Error!void {
-    const contents = c.qs_buffer_contents(dst_buf) orelse return Error.BufferAllocFailed;
-    const total_len = c.qs_buffer_length(dst_buf);
+    const contents = c_impl.qs_buffer_contents(dst_buf) orelse return Error.BufferAllocFailed;
+    const total_len = c_impl.qs_buffer_length(dst_buf);
     if (dst_off > total_len or src.len > total_len - dst_off) return Error.InvalidShape;
     const dst_ptr: [*]u8 = @ptrCast(contents);
     @memcpy(dst_ptr[dst_off .. dst_off + src.len], src);
 }
 
 fn copyD2H(_: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!void {
-    const contents = c.qs_buffer_contents(src_buf) orelse return Error.BufferAllocFailed;
-    const total_len = c.qs_buffer_length(src_buf);
+    const contents = c_impl.qs_buffer_contents(src_buf) orelse return Error.BufferAllocFailed;
+    const total_len = c_impl.qs_buffer_length(src_buf);
     if (src_off > total_len or dst.len > total_len - src_off) return Error.InvalidShape;
     const src_ptr: [*]const u8 = @ptrCast(contents);
     @memcpy(dst, src_ptr[src_off .. src_off + dst.len]);
@@ -421,7 +444,7 @@ fn kernelCompile(
     const pso = switch (lang) {
         .msl => blk: {
             registerPrecompiledLibraries();
-            break :blk c.qs_pipeline_compile(
+            break :blk c_impl.qs_pipeline_compile(
                 dev,
                 source.ptr,
                 source.len,
@@ -433,7 +456,7 @@ fn kernelCompile(
         },
         .metallib => blk: {
             if (math_mode == .precise or math_mode == .mlx_safe) return Error.PipelineCompileFailed;
-            break :blk c.qs_pipeline_compile_metallib(
+            break :blk c_impl.qs_pipeline_compile_metallib(
                 dev,
                 source.ptr,
                 source.len,
@@ -452,51 +475,51 @@ fn kernelCompile(
 }
 
 fn kernelRelease(kernel: *anyopaque) void {
-    c.qs_pipeline_release(kernel);
+    c_impl.qs_pipeline_release(kernel);
 }
 
 fn eventCreate(dev: *anyopaque) Error!*anyopaque {
-    return c.qs_shared_event_create(dev) orelse Error.SharedEventCreateFailed;
+    return c_impl.qs_shared_event_create(dev) orelse Error.SharedEventCreateFailed;
 }
 
 fn eventRelease(ev: *anyopaque) void {
-    c.qs_shared_event_release(ev);
+    c_impl.qs_shared_event_release(ev);
 }
 
 fn eventValue(ev: *anyopaque) u64 {
-    return c.qs_shared_event_value(ev);
+    return c_impl.qs_shared_event_value(ev);
 }
 
 fn eventSignalCpu(ev: *anyopaque, value: u64) void {
-    c.qs_shared_event_signal_cpu(ev, value);
+    c_impl.qs_shared_event_signal_cpu(ev, value);
 }
 
 fn cmdBegin(stream: *anyopaque, unretained: bool) Error!*anyopaque {
-    return c.qs_cmdbuf_begin(stream, if (unretained) 1 else 0) orelse Error.CommandBufferBeginFailed;
+    return c_impl.qs_cmdbuf_begin(stream, if (unretained) 1 else 0) orelse Error.CommandBufferBeginFailed;
 }
 
 fn cmdWaitEvent(cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void {
-    if (c.qs_cmdbuf_wait_shared_event(cmd, ev, value) != 0) return Error.SharedEventOpFailed;
+    if (c_impl.qs_cmdbuf_wait_shared_event(cmd, ev, value) != 0) return Error.SharedEventOpFailed;
 }
 
 fn cmdSignalEvent(cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void {
-    if (c.qs_cmdbuf_signal_shared_event(cmd, ev, value) != 0) return Error.SharedEventOpFailed;
+    if (c_impl.qs_cmdbuf_signal_shared_event(cmd, ev, value) != 0) return Error.SharedEventOpFailed;
 }
 
 fn cmdBeginCompute(cmd: *anyopaque) Error!*anyopaque {
-    return c.qs_cmdbuf_begin_compute(cmd) orelse Error.EncoderBeginFailed;
+    return c_impl.qs_cmdbuf_begin_compute(cmd) orelse Error.EncoderBeginFailed;
 }
 
 fn cmdBeginComputeConcurrent(cmd: *anyopaque) Error!*anyopaque {
-    return c.qs_cmdbuf_begin_compute_concurrent(cmd) orelse Error.EncoderBeginFailed;
+    return c_impl.qs_cmdbuf_begin_compute_concurrent(cmd) orelse Error.EncoderBeginFailed;
 }
 
 fn encSetKernel(enc: *anyopaque, kernel: *anyopaque) void {
-    c.qs_encoder_set_pso(enc, kernel);
+    c_impl.qs_encoder_set_pso(enc, kernel);
 }
 
 fn encSetBuffer(enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void {
-    c.qs_encoder_set_buffer(enc, buf, offset, slot);
+    c_impl.qs_encoder_set_buffer(enc, buf, offset, slot);
 }
 
 pub fn comptimeAssertSameLayout(comptime ZigT: type, comptime CT: type) void {
@@ -531,10 +554,24 @@ pub fn comptimeAssertSameLayout(comptime ZigT: type, comptime CT: type) void {
 
 comptime {
     @setEvalBranchQuota(100_000);
-    comptimeAssertSameLayout(c.QsDeviceInfo, qs_metal_c.QsDeviceInfo);
+    comptimeAssertSameLayout(c_impl.QsDeviceInfo, qs_metal_c.QsDeviceInfo);
     comptimeAssertSameLayout(hal.ReplayCmd, qs_metal_c.QsMetalReplayCmd);
     comptimeAssertSameLayout(hal.ReplayBind, qs_metal_c.QsMetalReplayBind);
     comptimeAssertSameLayout(hal.ReplayPatchTensor, qs_metal_c.QsMetalPatchTensor);
+
+    if (qs_metal_c.QS_METAL_RC_OK != qs_metal_c.QS_BACKEND_RC_OK or
+        qs_metal_c.QS_METAL_RC_BAD_ARG != qs_metal_c.QS_BACKEND_RC_BAD_ARG or
+        qs_metal_c.QS_METAL_RC_SLOT_OVERFLOW != qs_metal_c.QS_BACKEND_RC_SLOT_OVERFLOW or
+        qs_metal_c.QS_METAL_RC_BAD_SHAPE != qs_metal_c.QS_BACKEND_RC_BAD_SHAPE)
+    {
+        @compileError("QsMetalReplayRc mismatch with QsBackendReplayRc");
+    }
+    if (qs_metal_c.QS_METAL_BARRIER_SCHEDULED != qs_metal_c.QS_BACKEND_BARRIER_SCHEDULED or
+        qs_metal_c.QS_METAL_BARRIER_NONE != qs_metal_c.QS_BACKEND_BARRIER_NONE or
+        qs_metal_c.QS_METAL_BARRIER_ALL != qs_metal_c.QS_BACKEND_BARRIER_ALL)
+    {
+        @compileError("QsMetalBarrierMode mismatch with QsBackendBarrierMode");
+    }
 
     for (@typeInfo(qs_metal_c).@"struct".decl_names) |dname| {
         if (std.mem.startsWith(u8, dname, "QS_METAL_RC_")) {
@@ -564,7 +601,7 @@ fn mapMetalReplayRc(rc: c_int) Error!void {
 }
 
 fn encSetBuffers(enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void {
-    return mapMetalReplayRc(c.qs_encoder_set_buffers(enc, bufs, offsets, start_slot, count));
+    return mapMetalReplayRc(c_impl.qs_encoder_set_buffers(enc, bufs, offsets, start_slot, count));
 }
 
 fn encReplayBatch(
@@ -579,7 +616,7 @@ fn encReplayBatch(
     n_patches: u32,
     barrier_mode: u8,
 ) Error!void {
-    const rc = c.qs_encoder_replay_batch(
+    const rc = c_impl.qs_encoder_replay_batch(
         enc,
         cmds,
         n_cmds,
@@ -595,55 +632,55 @@ fn encReplayBatch(
 }
 
 fn encSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void {
-    c.qs_encoder_set_bytes(enc, ptr, len, slot);
+    c_impl.qs_encoder_set_bytes(enc, ptr, len, slot);
 }
 
 fn encSetSharedMem(enc: *anyopaque, len: usize, slot: u32) void {
-    c.qs_encoder_set_tgmem(enc, len, slot);
+    c_impl.qs_encoder_set_tgmem(enc, len, slot);
 }
 
 fn encBarrier(enc: *anyopaque) void {
-    c.qs_encoder_barrier_buffers(enc);
+    c_impl.qs_encoder_barrier_buffers(enc);
 }
 
 fn encLaunchBlocks(enc: *anyopaque, grid: [3]u32, block: [3]u32) void {
-    c.qs_encoder_dispatch_threadgroups(enc, grid[0], grid[1], grid[2], block[0], block[1], block[2]);
+    c_impl.qs_encoder_dispatch_threadgroups(enc, grid[0], grid[1], grid[2], block[0], block[1], block[2]);
 }
 
 fn encLaunchThreads(enc: *anyopaque, grid: [3]u32, block: [3]u32) void {
-    c.qs_encoder_dispatch_threads(enc, grid[0], grid[1], grid[2], block[0], block[1], block[2]);
+    c_impl.qs_encoder_dispatch_threads(enc, grid[0], grid[1], grid[2], block[0], block[1], block[2]);
 }
 
 fn encEnd(enc: *anyopaque) void {
-    c.qs_encoder_end(enc);
+    c_impl.qs_encoder_end(enc);
 }
 
 fn cmdAddCompletedHandler(cmd: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) Error!void {
-    if (c.qs_cmdbuf_add_completed_handler(cmd, fn_ptr, ctx) != 0) return Error.CommandBufferCommitFailed;
+    if (c_impl.qs_cmdbuf_add_completed_handler(cmd, fn_ptr, ctx) != 0) return Error.CommandBufferCommitFailed;
 }
 
 fn cmdCommitAsync(cmd: *anyopaque) Error!void {
-    if (c.qs_cmdbuf_commit(cmd) != 0) return Error.CommandBufferCommitFailed;
+    if (c_impl.qs_cmdbuf_commit(cmd) != 0) return Error.CommandBufferCommitFailed;
 }
 
 fn cmdWait(cmd: *anyopaque) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (c.qs_cmdbuf_wait(cmd, &t.start_s, &t.end_s) != 0) return Error.CommandBufferExecutionFailed;
+    if (c_impl.qs_cmdbuf_wait(cmd, &t.start_s, &t.end_s) != 0) return Error.CommandBufferExecutionFailed;
     return t;
 }
 
 fn cmdCommitAndWait(cmd: *anyopaque) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (c.qs_cmdbuf_commit_and_wait(cmd, &t.start_s, &t.end_s) != 0) return Error.CommandBufferExecutionFailed;
+    if (c_impl.qs_cmdbuf_commit_and_wait(cmd, &t.start_s, &t.end_s) != 0) return Error.CommandBufferExecutionFailed;
     return t;
 }
 
 fn cmdRelease(cmd: *anyopaque) void {
-    c.qs_cmdbuf_release(cmd);
+    c_impl.qs_cmdbuf_release(cmd);
 }
 
 fn lastError() []const u8 {
-    const ptr = c.qs_metal_last_error() orelse return "";
+    const ptr = c_impl.qs_metal_last_error() orelse return "";
     return std.mem.span(ptr);
 }
 
@@ -651,11 +688,16 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .kind = .metal,
     .deviceInitDefault = deviceInitDefault,
     .deviceRelease = deviceRelease,
+    .deviceArchName = deviceArchName,
     .streamCreate = streamCreate,
     .streamRelease = streamRelease,
+    .residencyAdd = makeBufferResident,
+    .residencyRemove = evictBufferResident,
+    .residencyCommit = commitResidency,
     .bufferAlloc = bufferAlloc,
     .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
     .bufferRetain = bufferRetain,
+    .bufferPurge = purgeBuffer,
     .bufferRelease = bufferRelease,
     .copyH2D = copyH2D,
     .copyD2H = copyD2H,
@@ -688,7 +730,8 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .lastError = lastError,
 } else stub_vtable;
 
-fn stubDevice(_: *hal.DeviceInfo) Error!*anyopaque {
+fn stubDevice(cfg: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
+    _ = try hal.backendConfigEagerV2(cfg);
     return Error.UnsupportedOperation;
 }
 fn stubRelease(_: *anyopaque) void {}
@@ -749,11 +792,16 @@ const stub_vtable: hal.VTable = .{
     .kind = .metal,
     .deviceInitDefault = stubDevice,
     .deviceRelease = stubRelease,
+    .deviceArchName = null,
     .streamCreate = stubStream,
     .streamRelease = stubRelease,
+    .residencyAdd = null,
+    .residencyRemove = null,
+    .residencyCommit = null,
     .bufferAlloc = stubBufAlloc,
     .bufferWrapHostNoCopy = stubWrap,
     .bufferRetain = stubRetain,
+    .bufferPurge = null,
     .bufferRelease = stubRelease,
     .copyH2D = stubCopyH2D,
     .copyD2H = stubCopyD2H,
@@ -767,17 +815,89 @@ const stub_vtable: hal.VTable = .{
     .cmdWaitEvent = stubCmdEv,
     .cmdSignalEvent = stubCmdEv,
     .cmdBeginCompute = stubEncBegin,
+    .cmdBeginComputeConcurrent = null,
     .encSetKernel = stubSetKernel,
     .encSetBuffer = stubSetBuf,
+    .encSetBuffers = null,
+    .encReplayBatch = null,
     .encSetBytes = stubSetBytes,
     .encSetSharedMem = stubSetShared,
     .encBarrier = stubBarrier,
     .encLaunchBlocks = stubLaunch,
     .encLaunchThreads = stubLaunch,
     .encEnd = stubRelease,
+    .cmdAddCompletedHandler = null,
     .cmdCommitAsync = stubCommit,
     .cmdWait = stubWait,
     .cmdCommitAndWait = stubWait,
     .cmdRelease = stubRelease,
     .lastError = stubLastError,
 };
+
+// Shrink-only comptime enforcement of the `pub` surface of `backend.metal`.
+// Adding any new `pub` declaration fails compilation immediately; removing a temporary
+// migration function requires shrinking `TEMP_MIGRATION_PUB_DECLS` in the same PR.
+const PERMANENT_PUB_DECLS = [_][]const u8{
+    "vtable",
+    "comptimeAssertSameLayout",
+    "c",
+    "precompiledMetallibBytes",
+    "ResidencyStats",
+    "setResidencyRefreshMsOverrideForTest",
+    "residencyStatsForTest",
+    "resetEagerImpHitsForTest",
+    "eagerImpHitsForTest",
+};
+
+const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{
+    // PG-V2a/b
+    "registerPrecompiledLibraries",
+    "deviceArchName",
+    "makeBufferResident",
+    "purgeBuffer",
+    "evictBufferResident",
+    "commitResidency",
+    "latchEagerV2",
+    // ENV-D1 / ENV-D1b
+    "streamCreateSharingResidency",
+    "fenceCreate",
+    "fenceRelease",
+    "encoderWaitFence",
+    "encoderUpdateFence",
+    // #528
+    "notifySharedEvent",
+};
+
+comptime {
+    @setEvalBranchQuota(10_000);
+    const allowed = PERMANENT_PUB_DECLS ++ TEMP_MIGRATION_PUB_DECLS;
+    const decl_names = @typeInfo(@This()).@"struct".decl_names;
+
+    for (decl_names) |dname| {
+        var found = false;
+        for (allowed) |name| {
+            if (std.mem.eql(u8, dname, name)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            @compileError("unexpected pub decl in backend.metal: '" ++ dname ++ "'; add new backend ops to hal.VTable instead");
+        }
+    }
+    for (allowed) |name| {
+        var found = false;
+        for (decl_names) |dname| {
+            if (std.mem.eql(u8, dname, name)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            @compileError("stale entry in backend.metal pub allow-list: '" ++ name ++ "'; remove it now that the decl is gone");
+        }
+    }
+    if (decl_names.len != allowed.len) {
+        @compileError("backend.metal pub decl count mismatch against shrink-only allow-list");
+    }
+}

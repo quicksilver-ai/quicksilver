@@ -59,7 +59,8 @@ pub fn isSupportedRdna4Isa(isa: []const u8) bool {
     return (c6 >= '0' and c6 <= '9') or (c6 >= 'a' and c6 <= 'f') or c6 == 'x';
 }
 
-fn unimplDevice(_: *hal.DeviceInfo) Error!*anyopaque {
+fn unimplDevice(cfg: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
+    _ = try hal.backendConfigEagerV2(cfg);
     return Error.UnsupportedOperation;
 }
 fn noopRelease(_: *anyopaque) void {}
@@ -120,11 +121,16 @@ pub const vtable: hal.VTable = .{
     .kind = .rdna4_hsa,
     .deviceInitDefault = unimplDevice,
     .deviceRelease = noopRelease,
+    .deviceArchName = null,
     .streamCreate = unimplStream,
     .streamRelease = noopRelease,
+    .residencyAdd = null,
+    .residencyRemove = null,
+    .residencyCommit = null,
     .bufferAlloc = unimplBufAlloc,
     .bufferWrapHostNoCopy = unimplWrap,
     .bufferRetain = nullRetain,
+    .bufferPurge = null,
     .bufferRelease = noopRelease,
     .copyH2D = unimplCopyH2D,
     .copyD2H = unimplCopyD2H,
@@ -138,14 +144,18 @@ pub const vtable: hal.VTable = .{
     .cmdWaitEvent = unimplCmdEv,
     .cmdSignalEvent = unimplCmdEv,
     .cmdBeginCompute = unimplEncBegin,
+    .cmdBeginComputeConcurrent = null,
     .encSetKernel = noopSetKernel,
     .encSetBuffer = noopSetBuf,
+    .encSetBuffers = null,
+    .encReplayBatch = null,
     .encSetBytes = noopSetBytes,
     .encSetSharedMem = noopSetShared,
     .encBarrier = noopBarrier,
     .encLaunchBlocks = noopLaunch,
     .encLaunchThreads = noopLaunch,
     .encEnd = noopRelease,
+    .cmdAddCompletedHandler = null,
     .cmdCommitAsync = unimplCommit,
     .cmdWait = unimplWait,
     .cmdCommitAndWait = unimplWait,

@@ -22,7 +22,7 @@ flowchart TD
     ABI["Compatibility and Extension APIs\nquicksilver.mlx | quicksilver.ext | libquicksilver C ABI"]
     OPS["High-Level Compute Ops\nsrc/ops.zig (36 ops) | src/ext/llm.zig (8 fused LLM ops)"]
     RT["Zero-Overhead Execution Runtime\nContext | SlabPool | Arena | Encoder | ReplayGraph | WrapCache"]
-    HAL["Backend HAL (src/backend/backend.zig)\nQsBackendVTable (QS_BACKEND_ABI_VERSION = 1)"]
+    HAL["Backend HAL (src/backend/backend.zig)\nQsBackendVTable (QS_BACKEND_ABI_VERSION = 2)"]
     B1["quickmetal (live)\nApple Metal 3.2 / 4.x NAX"]
     B2["quickcuda (VTable stub)\nNVIDIA CUDA / NVRTC"]
     B3["quickrdna4 (VTable stub)\nAMD GFX12 HSA-AQL"]

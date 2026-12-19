@@ -88,7 +88,10 @@ pub const Device = struct {
             return Error.InvalidEnvValue;
         }
         var info: DeviceInfo = .{};
-        const raw = try vt.deviceInitDefault(&info);
+        const backend_cfg: hal.BackendConfig = .{
+            .flags = if (eager_v2) hal.BACKEND_CONFIG_FLAG_EAGER_V2 else 0,
+        };
+        const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
         try latchEagerV2(eager_v2);
         if (vt.kind == .metal) {

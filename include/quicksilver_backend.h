@@ -1,4 +1,4 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 1`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 2`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
@@ -8,13 +8,11 @@
 //   int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi_version);
 // Returning 0 registers the backend's VTable into Quicksilver's BackendRegistry.
 //
-// Metal backend plugins are refused with PluginRefused until the versioned
-// backend plugin vtable lands: a library with a Metal plugin filename
-// (libquickmetal.dylib / libquickmetal.so) is refused before it is loaded;
-// any other library that reports QS_BACKEND_METAL is refused after
-// qs_backend_plugin_init returns and is never registered. Use the built-in
-// Metal backend instead. CUDA, HIP, and RDNA4 plugins remain unaffected at
-// ABI version 1.
+// Metal backend plugins remain refused with PluginRefused until host-direct
+// Metal call sites finish migrating onto the versioned vtable:
+// a library with a Metal plugin filename (libquickmetal.dylib / libquickmetal.so)
+// is refused before it is loaded; any other library that reports QS_BACKEND_METAL
+// is refused after qs_backend_plugin_init returns and is never registered.
 
 #ifndef QUICKSILVER_BACKEND_H
 #define QUICKSILVER_BACKEND_H
@@ -26,7 +24,39 @@
 extern "C" {
 #endif
 
-#define QS_BACKEND_ABI_VERSION 1u
+#define QS_BACKEND_ABI_VERSION 2u
+
+// Configuration flags passed to `device_init_default`.
+// Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
+#define QS_BACKEND_CONFIG_FLAG_EAGER_V2 (1u << 0)
+
+typedef struct QsBackendConfig {
+    uint32_t flags;
+} QsBackendConfig;
+
+// Typed return codes for `device_init_default`.
+typedef enum QsBackendInitRc {
+    QS_BACKEND_INIT_OK = 0,
+    QS_BACKEND_INIT_ERR_NO_DEVICE = -1,
+    QS_BACKEND_INIT_ERR_DEVICE_INFO = -2,
+    QS_BACKEND_INIT_ERR_CONFIG = -3,
+    QS_BACKEND_INIT_ERR_UNSUPPORTED = -4,
+} QsBackendInitRc;
+
+// Typed return codes for `enc_set_buffers` and `enc_replay_batch`.
+typedef enum QsBackendReplayRc {
+    QS_BACKEND_RC_OK = 0,
+    QS_BACKEND_RC_BAD_ARG = -1,
+    QS_BACKEND_RC_SLOT_OVERFLOW = -2,
+    QS_BACKEND_RC_BAD_SHAPE = -3,
+} QsBackendReplayRc;
+
+// Barrier modes for `enc_replay_batch`.
+typedef enum QsBackendBarrierMode {
+    QS_BACKEND_BARRIER_SCHEDULED = 0,
+    QS_BACKEND_BARRIER_NONE = 1,
+    QS_BACKEND_BARRIER_ALL = 2,
+} QsBackendBarrierMode;
 
 #ifndef QS_BACKEND_KIND_DEFINED
 #define QS_BACKEND_KIND_DEFINED
@@ -93,22 +123,66 @@ typedef struct QsBackendTiming {
     double end_s;
 } QsBackendTiming;
 
+typedef struct QsBackendReplayCmd {
+    void* pso;
+    uint32_t binding_start;
+    uint8_t binding_count;
+    uint8_t barrier_before;
+    uint8_t use_threadgroups;
+    uint8_t _pad0;
+    uint32_t grid[3];
+    uint32_t tg[3];
+    size_t tgmem_len;
+    uint32_t tgmem_idx;
+    uint32_t _pad1;
+} QsBackendReplayCmd;
+
+typedef struct QsBackendReplayBind {
+    void* mtl_buf;
+    size_t offset_or_len;
+    uint32_t bytes_pool_off;
+    uint16_t patch_id;
+    uint8_t slot;
+    uint8_t kind; // 0=buffer, 1=inline_bytes, 2=patch_tensor
+} QsBackendReplayBind;
+
+typedef struct QsBackendReplayPatchTensor {
+    void* mtl_buf;
+    size_t byte_offset;
+} QsBackendReplayPatchTensor;
+
+// Command-buffer completion callback installed via `cmd_add_completed_handler`.
+// `status == 0` indicates successful GPU completion; non-zero indicates a GPU fault.
+typedef void (*QsBackendCmdCompletedFn)(void* ctx, int status);
+
 typedef struct QsBackendVTable {
     uint32_t struct_size;
     uint8_t kind;          // QsBackendKind
     const char* name;      // e.g. "quickmetal", "quickcuda", "quickrdna4", "quickhip"
     const char* version;   // e.g. "0.1.0"
 
-    // Device & Stream lifecycle (returns 0 on success, non-zero on error)
-    int (*device_init_default)(QsBackendDeviceInfo* out_info, void** out_dev);
+    // Device & Stream lifecycle (returns QsBackendInitRc / 0 on success, non-zero on error).
+    // `device_init_default` validates `cfg->flags` (refusing unknown bits with
+    // `QS_BACKEND_INIT_ERR_CONFIG`), initializes the device, and only after device creation
+    // succeeds latches backend-side config flags (returning `QS_BACKEND_INIT_ERR_CONFIG` on conflict).
+    int (*device_init_default)(const QsBackendConfig* cfg, QsBackendDeviceInfo* out_info, void** out_dev);
     void (*device_release)(void* dev);
+    // Optional (mandatory for QS_BACKEND_METAL): writes NUL-terminated architecture name, returns length or <0.
+    int (*device_arch_name)(void* dev, char* out_buf, size_t cap);
     int (*stream_create)(void* dev, void** out_stream);
     void (*stream_release)(void* stream);
+
+    // Optional stream residency hooks (mandatory for QS_BACKEND_METAL, NULL if unused).
+    void (*residency_add)(void* stream, void* buf);
+    void (*residency_remove)(void* stream, void* buf);
+    void (*residency_commit)(void* stream);
 
     // Buffers & transfers
     int (*buffer_alloc)(void* dev, size_t len, uint8_t domain, QsBackendRawBuffer* out_buf);
     int (*buffer_wrap_host_nocopy)(void* dev, void* aligned_ptr, size_t aligned_len, void** out_buf);
     void* (*buffer_retain)(void* buf);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): mark buffer purgeable/empty.
+    void (*buffer_purge)(void* buf);
     void (*buffer_release)(void* buf);
     int (*copy_h2d)(void* stream, void* dst_buf, size_t dst_off, const uint8_t* src, size_t len);
     int (*copy_d2h)(void* stream, uint8_t* dst, size_t len, void* src_buf, size_t src_off);
@@ -139,23 +213,36 @@ typedef struct QsBackendVTable {
     int (*cmd_wait_event)(void* cmd, void* ev, uint64_t value);
     int (*cmd_signal_event)(void* cmd, void* ev, uint64_t value);
     int (*cmd_begin_compute)(void* cmd, void** out_enc);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused).
+    int (*cmd_begin_compute_concurrent)(void* cmd, void** out_enc);
     void (*enc_set_kernel)(void* enc, void* kernel);
     void (*enc_set_buffer)(void* enc, void* buf, size_t offset, uint32_t slot);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused); returns QsBackendReplayRc.
+    int (*enc_set_buffers)(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_slot, uint32_t count);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused); returns QsBackendReplayRc.
+    int (*enc_replay_batch)(
+        void* enc,
+        const QsBackendReplayCmd* cmds,
+        uint32_t n_cmds,
+        const QsBackendReplayBind* binds,
+        uint32_t n_binds,
+        const uint8_t* bytes_pool,
+        size_t bytes_pool_len,
+        const QsBackendReplayPatchTensor* patches,
+        uint32_t n_patches,
+        uint8_t barrier_mode);
     void (*enc_set_bytes)(void* enc, const void* ptr, size_t len, uint32_t slot);
     void (*enc_set_shared_mem)(void* enc, size_t len, uint32_t slot);
     void (*enc_barrier)(void* enc);
     void (*enc_launch_blocks)(void* enc, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz);
     void (*enc_launch_threads)(void* enc, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz);
     void (*enc_end)(void* enc);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused).
+    int (*cmd_add_completed_handler)(void* cmd, QsBackendCmdCompletedFn fn, void* ctx);
     int (*cmd_commit_async)(void* cmd);
     int (*cmd_wait)(void* cmd, QsBackendTiming* out_timing);
     int (*cmd_commit_and_wait)(void* cmd, QsBackendTiming* out_timing);
     void (*cmd_release)(void* cmd);
-
-    // Optional native graph hooks (NULL if unused)
-    int (*graph_instantiate)(void* dev, const void* replay_graph, void** out_graph);
-    int (*graph_launch)(void* stream, void* native_graph, const void* patch_tensors);
-    void (*graph_release)(void* native_graph);
 
     const char* (*last_error)(void);
 } QsBackendVTable;

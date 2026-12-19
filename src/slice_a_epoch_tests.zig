@@ -184,7 +184,7 @@ const FakeGpuBackend = struct {
         }
     }
 
-    fn deviceInitDefault(_: *hal.DeviceInfo) ext.Error!*anyopaque {
+    fn deviceInitDefault(_: hal.BackendConfig, _: *hal.DeviceInfo) ext.Error!*anyopaque {
         return ext.Error.UnsupportedOperation;
     }
     fn deviceRelease(_: *anyopaque) void {}
@@ -373,11 +373,16 @@ const FakeGpuBackend = struct {
         .kind = .metal,
         .deviceInitDefault = deviceInitDefault,
         .deviceRelease = deviceRelease,
+        .deviceArchName = null,
         .streamCreate = streamCreate,
         .streamRelease = streamRelease,
+        .residencyAdd = null,
+        .residencyRemove = null,
+        .residencyCommit = null,
         .bufferAlloc = bufferAlloc,
         .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
         .bufferRetain = bufferRetain,
+        .bufferPurge = null,
         .bufferRelease = bufferRelease,
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
@@ -394,6 +399,8 @@ const FakeGpuBackend = struct {
         .cmdBeginComputeConcurrent = cmdBeginComputeConcurrent,
         .encSetKernel = encSetKernel,
         .encSetBuffer = encSetBuffer,
+        .encSetBuffers = null,
+        .encReplayBatch = null,
         .encSetBytes = encSetBytes,
         .encSetSharedMem = encSetSharedMem,
         .encBarrier = encBarrier,

@@ -162,6 +162,20 @@ pub const Timing = struct {
 /// `status == 0` indicates successful GPU completion; any non-zero value indicates a GPU fault.
 pub const CmdCompletedFn = *const fn (ctx: ?*anyopaque, status: c_int) callconv(.c) void;
 
+pub const BACKEND_CONFIG_FLAG_EAGER_V2: u32 = 1 << 0;
+
+pub const BackendConfig = extern struct {
+    flags: u32 = 0,
+};
+
+/// Single validator for `BackendConfig.flags` across all built-in backends.
+/// Refuses any unknown/reserved flag bit with `Error.InvalidEnvValue` and returns whether
+/// `BACKEND_CONFIG_FLAG_EAGER_V2` is set.
+pub fn backendConfigEagerV2(cfg: BackendConfig) Error!bool {
+    if ((cfg.flags & ~BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return Error.InvalidEnvValue;
+    return (cfg.flags & BACKEND_CONFIG_FLAG_EAGER_V2) != 0;
+}
+
 /// Flat C-ABI replay descriptors for single-call backend batch encoding (`VTable.encReplayBatch`).
 pub const ReplayCmd = extern struct {
     pso: *anyopaque,
@@ -193,19 +207,27 @@ pub const ReplayPatchTensor = extern struct {
 
 /// Backend VTable: 1-to-1 portable abstraction over Apple Metal, NVIDIA CUDA, and AMD ROCm/HIP.
 /// Every hot-path operation maps directly to a single native GPU API call (zero dynamic allocation).
+/// No field carries a `= null` default so every vtable literal must name every slot explicitly.
 pub const VTable = struct {
     kind: BackendKind,
 
     // Device & Stream lifecycle
-    deviceInitDefault: *const fn (out_info: *DeviceInfo) Error!*anyopaque,
+    deviceInitDefault: *const fn (cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque,
     deviceRelease: *const fn (dev: *anyopaque) void,
+    deviceArchName: ?*const fn (dev: *anyopaque, out: []u8) []const u8,
     streamCreate: *const fn (dev: *anyopaque) Error!*anyopaque,
     streamRelease: *const fn (stream: *anyopaque) void,
+
+    // Optional stream residency hooks (required on Metal; null if unused)
+    residencyAdd: ?*const fn (stream: *anyopaque, buf: *anyopaque) void,
+    residencyRemove: ?*const fn (stream: *anyopaque, buf: *anyopaque) void,
+    residencyCommit: ?*const fn (stream: *anyopaque) void,
 
     // Buffer allocation, zero-copy wrap, and explicit H2D/D2H transfers (0-copy on unified RAM)
     bufferAlloc: *const fn (dev: *anyopaque, len: usize, domain: MemoryDomain) Error!RawBuffer,
     bufferWrapHostNoCopy: *const fn (dev: *anyopaque, aligned_ptr: *anyopaque, aligned_len: usize) Error!*anyopaque,
     bufferRetain: *const fn (buf: *anyopaque) ?*anyopaque,
+    bufferPurge: ?*const fn (buf: *anyopaque) void,
     bufferRelease: *const fn (buf: *anyopaque) void,
     copyH2D: *const fn (stream: *anyopaque, dst_buf: *anyopaque, dst_off: usize, src: []const u8) Error!void,
     copyD2H: *const fn (stream: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!void,
@@ -231,10 +253,10 @@ pub const VTable = struct {
     cmdWaitEvent: *const fn (cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void,
     cmdSignalEvent: *const fn (cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void,
     cmdBeginCompute: *const fn (cmd: *anyopaque) Error!*anyopaque,
-    cmdBeginComputeConcurrent: ?*const fn (cmd: *anyopaque) Error!*anyopaque = null,
+    cmdBeginComputeConcurrent: ?*const fn (cmd: *anyopaque) Error!*anyopaque,
     encSetKernel: *const fn (enc: *anyopaque, kernel: *anyopaque) void,
     encSetBuffer: *const fn (enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void,
-    encSetBuffers: ?*const fn (enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void = null,
+    encSetBuffers: ?*const fn (enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void,
     encReplayBatch: ?*const fn (
         enc: *anyopaque,
         cmds: [*]const ReplayCmd,
@@ -246,27 +268,18 @@ pub const VTable = struct {
         patches: ?[*]const ReplayPatchTensor,
         n_patches: u32,
         barrier_mode: u8,
-    ) Error!void = null,
+    ) Error!void,
     encSetBytes: *const fn (enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void,
     encSetSharedMem: *const fn (enc: *anyopaque, len: usize, slot: u32) void,
     encBarrier: *const fn (enc: *anyopaque) void,
     encLaunchBlocks: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
     encLaunchThreads: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
     encEnd: *const fn (enc: *anyopaque) void,
-    cmdAddCompletedHandler: ?*const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void = null,
+    cmdAddCompletedHandler: ?*const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void,
     cmdCommitAsync: *const fn (cmd: *anyopaque) Error!void,
     cmdWait: *const fn (cmd: *anyopaque) Error!Timing,
     cmdCommitAndWait: *const fn (cmd: *anyopaque) Error!Timing,
     cmdRelease: *const fn (cmd: *anyopaque) void,
-
-    // Optional native hardware graph replay hooks:
-    // - Metal: null (flat CPU loop directly into 1 MTLComputeCommandEncoder is optimal)
-    // - CUDA:  CUgraph / CUgraphExec (`cuGraphLaunch` + `cuGraphExecKernelNodeSetParams`)
-    // - HIP:   hipGraph_t / hipGraphExec_t (`hipGraphLaunch` + `hipGraphExecKernelNodeSetParams`)
-    // - RDNA 4: pre-baked GFX12 AQL `hsa_kernel_dispatch_packet_t` ring + single doorbell write
-    graphInstantiate: ?*const fn (dev: *anyopaque, replay_graph: *const anyopaque) Error!*anyopaque = null,
-    graphLaunch: ?*const fn (stream: *anyopaque, native_graph: *anyopaque, patch_tensors: *const anyopaque) Error!void = null,
-    graphRelease: ?*const fn (native_graph: *anyopaque) void = null,
 
     lastError: *const fn () []const u8,
 };

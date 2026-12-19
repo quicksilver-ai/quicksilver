@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 1`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 2`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -14,15 +14,41 @@ const hal = @import("backend.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
 const BackendKind = hal.BackendKind;
+const BackendConfig = hal.BackendConfig;
 const DeviceInfo = hal.DeviceInfo;
 const RawBuffer = hal.RawBuffer;
 const CompiledKernel = hal.CompiledKernel;
 const MemoryDomain = hal.MemoryDomain;
 const KernelLanguage = hal.KernelLanguage;
 const Timing = hal.Timing;
+const ReplayCmd = hal.ReplayCmd;
+const ReplayBind = hal.ReplayBind;
+const ReplayPatchTensor = hal.ReplayPatchTensor;
+const CmdCompletedFn = hal.CmdCompletedFn;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 1;
+pub const QS_BACKEND_ABI_VERSION: u32 = 2;
+
+pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
+
+pub const QS_BACKEND_INIT_OK: c_int = 0;
+pub const QS_BACKEND_INIT_ERR_NO_DEVICE: c_int = -1;
+pub const QS_BACKEND_INIT_ERR_DEVICE_INFO: c_int = -2;
+pub const QS_BACKEND_INIT_ERR_CONFIG: c_int = -3;
+pub const QS_BACKEND_INIT_ERR_UNSUPPORTED: c_int = -4;
+
+pub const QS_BACKEND_RC_OK: c_int = 0;
+pub const QS_BACKEND_RC_BAD_ARG: c_int = -1;
+pub const QS_BACKEND_RC_SLOT_OVERFLOW: c_int = -2;
+pub const QS_BACKEND_RC_BAD_SHAPE: c_int = -3;
+
+pub const QS_BACKEND_BARRIER_SCHEDULED: u8 = 0;
+pub const QS_BACKEND_BARRIER_NONE: u8 = 1;
+pub const QS_BACKEND_BARRIER_ALL: u8 = 2;
+
+pub const QsBackendConfig = extern struct {
+    flags: u32 = 0,
+};
 
 pub const QsBackendDeviceInfo = extern struct {
     backend: u8 = 0,
@@ -55,55 +81,238 @@ pub const QsBackendTiming = extern struct {
     end_s: f64 = 0.0,
 };
 
+/// Versioned C ABI backend vtable (`QS_BACKEND_ABI_VERSION = 2`).
+/// Every function slot is nullable for safe validation of external C plugins, and NO field
+/// carries a `= null` default so every Zig literal must name every slot explicitly.
 pub const QsBackendVTable = extern struct {
-    struct_size: u32 = @sizeOf(QsBackendVTable),
+    struct_size: u32,
     kind: u8,
-    name: [*:0]const u8,
-    version: [*:0]const u8,
+    name: ?[*:0]const u8,
+    version: ?[*:0]const u8,
 
-    device_init_default: *const fn (*QsBackendDeviceInfo, *?*anyopaque) callconv(.c) c_int,
-    device_release: *const fn (*anyopaque) callconv(.c) void,
-    stream_create: *const fn (*anyopaque, *?*anyopaque) callconv(.c) c_int,
-    stream_release: *const fn (*anyopaque) callconv(.c) void,
+    device_init_default: ?*const fn (?*const QsBackendConfig, *QsBackendDeviceInfo, *?*anyopaque) callconv(.c) c_int,
+    device_release: ?*const fn (*anyopaque) callconv(.c) void,
+    device_arch_name: ?*const fn (*anyopaque, ?[*]u8, usize) callconv(.c) c_int,
+    stream_create: ?*const fn (*anyopaque, *?*anyopaque) callconv(.c) c_int,
+    stream_release: ?*const fn (*anyopaque) callconv(.c) void,
 
-    buffer_alloc: *const fn (*anyopaque, usize, u8, *QsBackendRawBuffer) callconv(.c) c_int,
-    buffer_wrap_host_nocopy: *const fn (*anyopaque, *anyopaque, usize, *?*anyopaque) callconv(.c) c_int,
-    buffer_retain: *const fn (*anyopaque) callconv(.c) ?*anyopaque,
-    buffer_release: *const fn (*anyopaque) callconv(.c) void,
-    copy_h2d: *const fn (*anyopaque, *anyopaque, usize, [*]const u8, usize) callconv(.c) c_int,
-    copy_d2h: *const fn (*anyopaque, [*]u8, usize, *anyopaque, usize) callconv(.c) c_int,
+    residency_add: ?*const fn (*anyopaque, *anyopaque) callconv(.c) void,
+    residency_remove: ?*const fn (*anyopaque, *anyopaque) callconv(.c) void,
+    residency_commit: ?*const fn (*anyopaque) callconv(.c) void,
 
-    kernel_compile: *const fn (*anyopaque, u8, [*]const u8, usize, [*:0]const u8, i32, *QsBackendCompiledKernel) callconv(.c) c_int,
-    kernel_release: *const fn (*anyopaque) callconv(.c) void,
+    buffer_alloc: ?*const fn (*anyopaque, usize, u8, *QsBackendRawBuffer) callconv(.c) c_int,
+    buffer_wrap_host_nocopy: ?*const fn (*anyopaque, *anyopaque, usize, *?*anyopaque) callconv(.c) c_int,
+    buffer_retain: ?*const fn (*anyopaque) callconv(.c) ?*anyopaque,
+    buffer_purge: ?*const fn (*anyopaque) callconv(.c) void,
+    buffer_release: ?*const fn (*anyopaque) callconv(.c) void,
+    copy_h2d: ?*const fn (*anyopaque, *anyopaque, usize, [*]const u8, usize) callconv(.c) c_int,
+    copy_d2h: ?*const fn (*anyopaque, [*]u8, usize, *anyopaque, usize) callconv(.c) c_int,
 
-    event_create: *const fn (*anyopaque, *?*anyopaque) callconv(.c) c_int,
-    event_release: *const fn (*anyopaque) callconv(.c) void,
-    event_value: *const fn (*anyopaque) callconv(.c) u64,
-    event_signal_cpu: *const fn (*anyopaque, u64) callconv(.c) void,
+    kernel_compile: ?*const fn (*anyopaque, u8, [*]const u8, usize, [*:0]const u8, i32, *QsBackendCompiledKernel) callconv(.c) c_int,
+    kernel_release: ?*const fn (*anyopaque) callconv(.c) void,
 
-    cmd_begin: *const fn (*anyopaque, c_int, *?*anyopaque) callconv(.c) c_int,
-    cmd_wait_event: *const fn (*anyopaque, *anyopaque, u64) callconv(.c) c_int,
-    cmd_signal_event: *const fn (*anyopaque, *anyopaque, u64) callconv(.c) c_int,
-    cmd_begin_compute: *const fn (*anyopaque, *?*anyopaque) callconv(.c) c_int,
-    enc_set_kernel: *const fn (*anyopaque, *anyopaque) callconv(.c) void,
-    enc_set_buffer: *const fn (*anyopaque, *anyopaque, usize, u32) callconv(.c) void,
-    enc_set_bytes: *const fn (*anyopaque, *const anyopaque, usize, u32) callconv(.c) void,
-    enc_set_shared_mem: *const fn (*anyopaque, usize, u32) callconv(.c) void,
-    enc_barrier: *const fn (*anyopaque) callconv(.c) void,
-    enc_launch_blocks: *const fn (*anyopaque, u32, u32, u32, u32, u32, u32) callconv(.c) void,
-    enc_launch_threads: *const fn (*anyopaque, u32, u32, u32, u32, u32, u32) callconv(.c) void,
-    enc_end: *const fn (*anyopaque) callconv(.c) void,
-    cmd_commit_async: *const fn (*anyopaque) callconv(.c) c_int,
-    cmd_wait: *const fn (*anyopaque, *QsBackendTiming) callconv(.c) c_int,
-    cmd_commit_and_wait: *const fn (*anyopaque, *QsBackendTiming) callconv(.c) c_int,
-    cmd_release: *const fn (*anyopaque) callconv(.c) void,
+    event_create: ?*const fn (*anyopaque, *?*anyopaque) callconv(.c) c_int,
+    event_release: ?*const fn (*anyopaque) callconv(.c) void,
+    event_value: ?*const fn (*anyopaque) callconv(.c) u64,
+    event_signal_cpu: ?*const fn (*anyopaque, u64) callconv(.c) void,
 
-    graph_instantiate: ?*const fn (*anyopaque, *const anyopaque, *?*anyopaque) callconv(.c) c_int = null,
-    graph_launch: ?*const fn (*anyopaque, *anyopaque, *const anyopaque) callconv(.c) c_int = null,
-    graph_release: ?*const fn (*anyopaque) callconv(.c) void = null,
+    cmd_begin: ?*const fn (*anyopaque, c_int, *?*anyopaque) callconv(.c) c_int,
+    cmd_wait_event: ?*const fn (*anyopaque, *anyopaque, u64) callconv(.c) c_int,
+    cmd_signal_event: ?*const fn (*anyopaque, *anyopaque, u64) callconv(.c) c_int,
+    cmd_begin_compute: ?*const fn (*anyopaque, *?*anyopaque) callconv(.c) c_int,
+    cmd_begin_compute_concurrent: ?*const fn (*anyopaque, *?*anyopaque) callconv(.c) c_int,
+    enc_set_kernel: ?*const fn (*anyopaque, *anyopaque) callconv(.c) void,
+    enc_set_buffer: ?*const fn (*anyopaque, *anyopaque, usize, u32) callconv(.c) void,
+    enc_set_buffers: ?*const fn (*anyopaque, ?[*]const *anyopaque, ?[*]const usize, u32, u32) callconv(.c) c_int,
+    enc_replay_batch: ?*const fn (
+        *anyopaque,
+        ?[*]const ReplayCmd,
+        u32,
+        ?[*]const ReplayBind,
+        u32,
+        ?[*]const u8,
+        usize,
+        ?[*]const ReplayPatchTensor,
+        u32,
+        u8,
+    ) callconv(.c) c_int,
+    enc_set_bytes: ?*const fn (*anyopaque, *const anyopaque, usize, u32) callconv(.c) void,
+    enc_set_shared_mem: ?*const fn (*anyopaque, usize, u32) callconv(.c) void,
+    enc_barrier: ?*const fn (*anyopaque) callconv(.c) void,
+    enc_launch_blocks: ?*const fn (*anyopaque, u32, u32, u32, u32, u32, u32) callconv(.c) void,
+    enc_launch_threads: ?*const fn (*anyopaque, u32, u32, u32, u32, u32, u32) callconv(.c) void,
+    enc_end: ?*const fn (*anyopaque) callconv(.c) void,
+    cmd_add_completed_handler: ?*const fn (*anyopaque, CmdCompletedFn, ?*anyopaque) callconv(.c) c_int,
+    cmd_commit_async: ?*const fn (*anyopaque) callconv(.c) c_int,
+    cmd_wait: ?*const fn (*anyopaque, *QsBackendTiming) callconv(.c) c_int,
+    cmd_commit_and_wait: ?*const fn (*anyopaque, *QsBackendTiming) callconv(.c) c_int,
+    cmd_release: ?*const fn (*anyopaque) callconv(.c) void,
 
-    last_error: *const fn () callconv(.c) [*:0]const u8,
+    last_error: ?*const fn () callconv(.c) [*:0]const u8,
 };
+
+pub const SlotShape = enum {
+    device_init_default,
+    void_1,
+    device_arch_name,
+    create_handle,
+    void_2,
+    buffer_alloc,
+    buffer_wrap,
+    buffer_retain,
+    copy_h2d,
+    copy_d2h,
+    kernel_compile,
+    event_value,
+    event_signal_cpu,
+    cmd_begin,
+    cmd_event_op,
+    enc_set_buffer,
+    enc_set_buffers,
+    enc_replay_batch,
+    enc_set_bytes,
+    enc_set_shared_mem,
+    enc_launch,
+    cmd_add_completed_handler,
+    cmd_commit_async,
+    cmd_timing,
+    last_error,
+};
+
+pub const SlotMapping = struct {
+    hal_name: []const u8,
+    c_name: [:0]const u8,
+    shape: SlotShape,
+    fail_err: ?Error = null,
+};
+
+/// Single authoritative 1-to-1 bijection between `hal.VTable` function fields and
+/// `QsBackendVTable` C ABI slots. Optionality is derived directly from `hal.VTable`'s
+/// field types; every slot in this table is mandatory for `.metal` plugins, and all
+/// forwarding, dynamic binding, presence checks, and parity proofs iterate this table.
+pub const SLOT_MAP = [_]SlotMapping{
+    .{ .hal_name = "deviceInitDefault", .c_name = "device_init_default", .shape = .device_init_default },
+    .{ .hal_name = "deviceRelease", .c_name = "device_release", .shape = .void_1 },
+    .{ .hal_name = "deviceArchName", .c_name = "device_arch_name", .shape = .device_arch_name },
+    .{ .hal_name = "streamCreate", .c_name = "stream_create", .shape = .create_handle, .fail_err = Error.QueueCreateFailed },
+    .{ .hal_name = "streamRelease", .c_name = "stream_release", .shape = .void_1 },
+    .{ .hal_name = "residencyAdd", .c_name = "residency_add", .shape = .void_2 },
+    .{ .hal_name = "residencyRemove", .c_name = "residency_remove", .shape = .void_2 },
+    .{ .hal_name = "residencyCommit", .c_name = "residency_commit", .shape = .void_1 },
+    .{ .hal_name = "bufferAlloc", .c_name = "buffer_alloc", .shape = .buffer_alloc },
+    .{ .hal_name = "bufferWrapHostNoCopy", .c_name = "buffer_wrap_host_nocopy", .shape = .buffer_wrap },
+    .{ .hal_name = "bufferRetain", .c_name = "buffer_retain", .shape = .buffer_retain },
+    .{ .hal_name = "bufferPurge", .c_name = "buffer_purge", .shape = .void_1 },
+    .{ .hal_name = "bufferRelease", .c_name = "buffer_release", .shape = .void_1 },
+    .{ .hal_name = "copyH2D", .c_name = "copy_h2d", .shape = .copy_h2d },
+    .{ .hal_name = "copyD2H", .c_name = "copy_d2h", .shape = .copy_d2h },
+    .{ .hal_name = "kernelCompile", .c_name = "kernel_compile", .shape = .kernel_compile },
+    .{ .hal_name = "kernelRelease", .c_name = "kernel_release", .shape = .void_1 },
+    .{ .hal_name = "eventCreate", .c_name = "event_create", .shape = .create_handle, .fail_err = Error.SharedEventCreateFailed },
+    .{ .hal_name = "eventRelease", .c_name = "event_release", .shape = .void_1 },
+    .{ .hal_name = "eventValue", .c_name = "event_value", .shape = .event_value },
+    .{ .hal_name = "eventSignalCpu", .c_name = "event_signal_cpu", .shape = .event_signal_cpu },
+    .{ .hal_name = "cmdBegin", .c_name = "cmd_begin", .shape = .cmd_begin },
+    .{ .hal_name = "cmdWaitEvent", .c_name = "cmd_wait_event", .shape = .cmd_event_op },
+    .{ .hal_name = "cmdSignalEvent", .c_name = "cmd_signal_event", .shape = .cmd_event_op },
+    .{ .hal_name = "cmdBeginCompute", .c_name = "cmd_begin_compute", .shape = .create_handle, .fail_err = Error.EncoderBeginFailed },
+    .{ .hal_name = "cmdBeginComputeConcurrent", .c_name = "cmd_begin_compute_concurrent", .shape = .create_handle, .fail_err = Error.EncoderBeginFailed },
+    .{ .hal_name = "encSetKernel", .c_name = "enc_set_kernel", .shape = .void_2 },
+    .{ .hal_name = "encSetBuffer", .c_name = "enc_set_buffer", .shape = .enc_set_buffer },
+    .{ .hal_name = "encSetBuffers", .c_name = "enc_set_buffers", .shape = .enc_set_buffers },
+    .{ .hal_name = "encReplayBatch", .c_name = "enc_replay_batch", .shape = .enc_replay_batch },
+    .{ .hal_name = "encSetBytes", .c_name = "enc_set_bytes", .shape = .enc_set_bytes },
+    .{ .hal_name = "encSetSharedMem", .c_name = "enc_set_shared_mem", .shape = .enc_set_shared_mem },
+    .{ .hal_name = "encBarrier", .c_name = "enc_barrier", .shape = .void_1 },
+    .{ .hal_name = "encLaunchBlocks", .c_name = "enc_launch_blocks", .shape = .enc_launch },
+    .{ .hal_name = "encLaunchThreads", .c_name = "enc_launch_threads", .shape = .enc_launch },
+    .{ .hal_name = "encEnd", .c_name = "enc_end", .shape = .void_1 },
+    .{ .hal_name = "cmdAddCompletedHandler", .c_name = "cmd_add_completed_handler", .shape = .cmd_add_completed_handler },
+    .{ .hal_name = "cmdCommitAsync", .c_name = "cmd_commit_async", .shape = .cmd_commit_async },
+    .{ .hal_name = "cmdWait", .c_name = "cmd_wait", .shape = .cmd_timing },
+    .{ .hal_name = "cmdCommitAndWait", .c_name = "cmd_commit_and_wait", .shape = .cmd_timing },
+    .{ .hal_name = "cmdRelease", .c_name = "cmd_release", .shape = .void_1 },
+    .{ .hal_name = "lastError", .c_name = "last_error", .shape = .last_error },
+};
+
+pub fn isOptionalHalSlot(comptime row: SlotMapping) bool {
+    return @typeInfo(@FieldType(VTable, row.hal_name)) == .optional;
+}
+
+/// Returns the first mandatory C field/slot name that is NULL for `kind`, or null if every
+/// mandatory header string and function slot is populated.
+pub fn firstMissingMandatorySlot(c_vt: *const QsBackendVTable, kind: BackendKind) ?[]const u8 {
+    if (c_vt.name == null) return "name";
+    if (c_vt.version == null) return "version";
+    inline for (SLOT_MAP) |row| {
+        const required = (kind == .metal) or comptime !isOptionalHalSlot(row);
+        if (required and @field(c_vt, row.c_name) == null) {
+            return row.c_name;
+        }
+    }
+    return null;
+}
+
+/// Single validator for plugin `QsBackendVTable` layout, kind, and mandatory slots, called
+/// directly by both `loadBackendPlugin` and unit tests. When `expected_kind` is non-null,
+/// also verifies `c_vt.kind` matches it. Returns the validated `BackendKind` on success, or
+/// writes a diagnostic naming the exact mismatch/missing slot into `diag_out` and returns
+/// `Error.PluginAbiMismatch`.
+pub fn validatePluginVTable(
+    c_vt: *const QsBackendVTable,
+    expected_kind: ?BackendKind,
+    diag_out: ?*[MAX_DISCOVERY_DIAG_BYTES]u8,
+) Error!BackendKind {
+    const id = pluginIdentity(c_vt);
+    const host_size: u32 = @sizeOf(QsBackendVTable);
+    if (c_vt.struct_size != host_size) {
+        if (diag_out) |out| {
+            const msg = std.fmt.bufPrint(
+                out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
+                "backend plugin struct_size mismatch (PluginAbiMismatch, plugin={s} version={s} host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it)",
+                .{ id.name, id.version, QS_BACKEND_ABI_VERSION, c_vt.struct_size, host_size },
+            ) catch "backend plugin struct_size mismatch (PluginAbiMismatch)";
+            _ = sanitizeDiagInPlace(out, msg.len);
+        }
+        return Error.PluginAbiMismatch;
+    }
+    const kind = std.enums.fromInt(BackendKind, c_vt.kind) orelse {
+        if (diag_out) |out| {
+            const msg = std.fmt.bufPrint(
+                out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
+                "backend plugin unknown kind {d} (PluginAbiMismatch, plugin={s} version={s}; rebuild plugin or remove it)",
+                .{ c_vt.kind, id.name, id.version },
+            ) catch "backend plugin unknown kind (PluginAbiMismatch)";
+            _ = sanitizeDiagInPlace(out, msg.len);
+        }
+        return Error.PluginAbiMismatch;
+    };
+    if (expected_kind) |exp| {
+        if (kind != exp) {
+            if (diag_out) |out| {
+                const msg = std.fmt.bufPrint(
+                    out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
+                    "backend plugin kind mismatch (PluginAbiMismatch, plugin={s} version={s} reported_kind={d} expected_kind={s})",
+                    .{ id.name, id.version, c_vt.kind, @tagName(exp) },
+                ) catch "backend plugin kind mismatch (PluginAbiMismatch)";
+                _ = sanitizeDiagInPlace(out, msg.len);
+            }
+            return Error.PluginAbiMismatch;
+        }
+    }
+    if (firstMissingMandatorySlot(c_vt, kind)) |missing_slot| {
+        if (diag_out) |out| {
+            const msg = std.fmt.bufPrint(
+                out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
+                "backend plugin missing mandatory slot '{s}' (PluginAbiMismatch, plugin={s} version={s} kind={s} host_abi={d}; rebuild plugin or remove it)",
+                .{ missing_slot, id.name, id.version, @tagName(kind), QS_BACKEND_ABI_VERSION },
+            ) catch "backend plugin missing mandatory slot (PluginAbiMismatch)";
+            _ = sanitizeDiagInPlace(out, msg.len);
+        }
+        return Error.PluginAbiMismatch;
+    }
+    return kind;
+}
 
 pub const QsBackendPluginInitFn = *const fn (*?*const QsBackendVTable, *u32) callconv(.c) c_int;
 
@@ -196,13 +405,13 @@ fn pluginIdentity(c_vt_opt: ?*const QsBackendVTable) struct {
     struct_size: ?u32,
 } {
     const c_vt = c_vt_opt orelse return .{ .name = "<null>", .version = "<unknown>", .struct_size = null };
-    const header_min_size: u32 = @offsetOf(QsBackendVTable, "version") + @sizeOf([*:0]const u8);
-    const name = if (c_vt.struct_size >= header_min_size and @intFromPtr(c_vt.name) != 0)
-        std.mem.span(c_vt.name)
+    const header_min_size: u32 = @offsetOf(QsBackendVTable, "version") + @sizeOf(?[*:0]const u8);
+    const name = if (c_vt.struct_size >= header_min_size)
+        if (c_vt.name) |n| std.mem.span(n) else "<null>"
     else
         "<unknown>";
-    const version = if (c_vt.struct_size >= header_min_size and @intFromPtr(c_vt.version) != 0)
-        std.mem.span(c_vt.version)
+    const version = if (c_vt.struct_size >= header_min_size)
+        if (c_vt.version) |v| std.mem.span(v) else "<null>"
     else
         "<unknown>";
     return .{ .name = name, .version = version, .struct_size = c_vt.struct_size };
@@ -301,12 +510,30 @@ fn clearKindFailureLocked(kind: BackendKind) void {
     }
 }
 
+/// Populate `g_dyn_vtables[idx]` from `g_dyn_vtable_templates[idx]` under `g_mu`, clearing any
+/// optional slot that the loaded C plugin left NULL so callers inspecting `vt.<optionalSlot>`
+/// observe exact backend capability parity (derived from `SLOT_MAP`).
+fn bindDynamicVTableLocked(kind: BackendKind, c_vt: *const QsBackendVTable) *const VTable {
+    const idx = @backingInt(kind);
+    var vt = g_dyn_vtable_templates[idx];
+    inline for (SLOT_MAP) |row| {
+        if (comptime isOptionalHalSlot(row)) {
+            if (@field(c_vt, row.c_name) == null) {
+                @field(vt, row.hal_name) = null;
+            }
+        }
+    }
+    g_dyn_vtables[idx] = vt;
+    return &g_dyn_vtables[idx];
+}
+
 /// Single commit point for registering a loaded backend plugin VTable under `g_mu`.
 /// Supersedes any earlier failure record for `kind` atomically with publishing the VTable.
 fn commitLoadedVTableLocked(kind: BackendKind, c_vt: *const QsBackendVTable, handle: ?*anyopaque) void {
     const idx = @backingInt(kind);
+    const dyn_vt = bindDynamicVTableLocked(kind, c_vt);
     @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
-    g_registered_vtables[idx] = &g_dyn_vtables[idx];
+    g_registered_vtables[idx] = dyn_vt;
     if (handle) |h| g_dl_handles[idx] = h;
     clearKindFailureLocked(kind);
 }
@@ -349,26 +576,68 @@ fn recordLoadFailure(kind: ?BackendKind, path: []const u8, err: Error) void {
     recordLoadFailureWithDiag(kind, diag, err);
 }
 
-/// Comptime-generated Zig `hal.VTable` trampoline forwarding directly into the dynamically
-/// loaded C ABI `QsBackendVTable` for backend slot `kind`.
-fn makeDynamicVTable(comptime kind: BackendKind) VTable {
+fn mapInitRc(rc: c_int) Error {
+    return switch (rc) {
+        QS_BACKEND_INIT_ERR_CONFIG => Error.InvalidEnvValue,
+        QS_BACKEND_INIT_ERR_DEVICE_INFO => Error.DeviceInfoFailed,
+        QS_BACKEND_INIT_ERR_UNSUPPORTED => Error.UnsupportedOperation,
+        else => Error.NoMetalDevice,
+    };
+}
+
+fn mapInitErr(err: Error) c_int {
+    return switch (err) {
+        Error.InvalidEnvValue => QS_BACKEND_INIT_ERR_CONFIG,
+        Error.DeviceInfoFailed => QS_BACKEND_INIT_ERR_DEVICE_INFO,
+        Error.UnsupportedOperation => QS_BACKEND_INIT_ERR_UNSUPPORTED,
+        else => QS_BACKEND_INIT_ERR_NO_DEVICE,
+    };
+}
+
+fn mapReplayRc(rc: c_int) Error!void {
+    return switch (rc) {
+        QS_BACKEND_RC_OK => {},
+        QS_BACKEND_RC_SLOT_OVERFLOW => Error.BufferSlotOverflow,
+        QS_BACKEND_RC_BAD_SHAPE => Error.InvalidShape,
+        QS_BACKEND_RC_BAD_ARG => Error.EncoderBeginFailed,
+        else => Error.EncoderBeginFailed,
+    };
+}
+
+fn mapReplayErr(err: Error) c_int {
+    return switch (err) {
+        Error.BufferSlotOverflow => QS_BACKEND_RC_SLOT_OVERFLOW,
+        Error.InvalidShape => QS_BACKEND_RC_BAD_SHAPE,
+        else => QS_BACKEND_RC_BAD_ARG,
+    };
+}
+
+/// Generates the single Zig `hal.VTable` trampoline function for `row`, bound exclusively
+/// to `QsBackendVTable.<row.c_name>` so cross-wiring same-signature slots is impossible.
+fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldType(VTable, row.hal_name) {
     const idx = @backingInt(kind);
-    const Impl = struct {
+    const missing_err = if (comptime isOptionalHalSlot(row)) Error.UnsupportedOperation else Error.PluginAbiMismatch;
+    const SlotFn = @FieldType(QsBackendVTable, row.c_name);
+    const S = struct {
         inline fn cvt() ?*const QsBackendVTable {
             return @atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire);
         }
-
+        inline fn slotFn(c: *const QsBackendVTable) SlotFn {
+            return @field(c, row.c_name);
+        }
         fn requireC() Error!*const QsBackendVTable {
             if (cvt()) |c| return c;
             if (kindFailureErr(idx)) |e| return e;
             return Error.UnsupportedOperation;
         }
-
-        fn deviceInitDefault(out_info: *DeviceInfo) Error!*anyopaque {
+        fn callDeviceInitDefault(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
             const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
+            const c_cfg: QsBackendConfig = .{ .flags = cfg.flags };
             var ci: QsBackendDeviceInfo = .{};
             var raw: ?*anyopaque = null;
-            if (c.device_init_default(&ci, &raw) != 0) return Error.NoMetalDevice;
+            const rc = f(&c_cfg, &ci, &raw);
+            if (rc != QS_BACKEND_INIT_OK) return mapInitRc(rc);
             out_info.* = .{
                 .backend = kind,
                 .name_buf = ci.name,
@@ -384,22 +653,33 @@ fn makeDynamicVTable(comptime kind: BackendKind) VTable {
             };
             return raw orelse Error.NoMetalDevice;
         }
-        fn deviceRelease(dev: *anyopaque) void {
-            if (cvt()) |c| c.device_release(dev);
+        fn callVoid1(a: *anyopaque) void {
+            if (cvt()) |c| if (slotFn(c)) |f| f(a);
         }
-        fn streamCreate(dev: *anyopaque) Error!*anyopaque {
+        fn callDeviceArchName(dev: *anyopaque, out: []u8) []const u8 {
+            if (out.len == 0) return "";
+            const c = cvt() orelse return "";
+            const f = slotFn(c) orelse return "";
+            const n = f(dev, out.ptr, out.len);
+            if (n <= 0) return "";
+            const len: usize = @min(@as(usize, @intCast(n)), out.len - 1);
+            return out[0..len];
+        }
+        fn callCreateHandle(parent: *anyopaque) Error!*anyopaque {
             const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
             var raw: ?*anyopaque = null;
-            if (c.stream_create(dev, &raw) != 0) return Error.QueueCreateFailed;
-            return raw orelse Error.QueueCreateFailed;
+            if (f(parent, &raw) != 0) return row.fail_err.?;
+            return raw orelse row.fail_err.?;
         }
-        fn streamRelease(s: *anyopaque) void {
-            if (cvt()) |c| c.stream_release(s);
+        fn callVoid2(a: *anyopaque, b: *anyopaque) void {
+            if (cvt()) |c| if (slotFn(c)) |f| f(a, b);
         }
-        fn bufferAlloc(dev: *anyopaque, len: usize, domain: MemoryDomain) Error!RawBuffer {
+        fn callBufferAlloc(dev: *anyopaque, len: usize, domain: MemoryDomain) Error!RawBuffer {
             const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
             var rb: QsBackendRawBuffer = .{};
-            if (c.buffer_alloc(dev, len, @backingInt(domain), &rb) != 0) return Error.BufferAllocFailed;
+            if (f(dev, len, @backingInt(domain), &rb) != 0) return Error.BufferAllocFailed;
             return .{
                 .raw = rb.raw orelse return Error.BufferAllocFailed,
                 .host_ptr = rb.host_ptr,
@@ -407,31 +687,33 @@ fn makeDynamicVTable(comptime kind: BackendKind) VTable {
                 .domain = std.enums.fromInt(MemoryDomain, rb.domain) orelse domain,
             };
         }
-        fn bufferWrapHostNoCopy(dev: *anyopaque, ptr: *anyopaque, len: usize) Error!*anyopaque {
+        fn callBufferWrap(dev: *anyopaque, ptr: *anyopaque, len: usize) Error!*anyopaque {
             const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
             var raw: ?*anyopaque = null;
-            if (c.buffer_wrap_host_nocopy(dev, ptr, len, &raw) != 0) return Error.BufferWrapFailed;
+            if (f(dev, ptr, len, &raw) != 0) return Error.BufferWrapFailed;
             return raw orelse Error.BufferWrapFailed;
         }
-        fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+        fn callBufferRetain(buf: *anyopaque) ?*anyopaque {
             const c = cvt() orelse return null;
-            return c.buffer_retain(buf);
+            const f = slotFn(c) orelse return null;
+            return f(buf);
         }
-        fn bufferRelease(buf: *anyopaque) void {
-            if (cvt()) |c| c.buffer_release(buf);
-        }
-        fn copyH2D(s: *anyopaque, dst_buf: *anyopaque, dst_off: usize, src: []const u8) Error!void {
+        fn callCopyH2D(s: *anyopaque, dst_buf: *anyopaque, dst_off: usize, src: []const u8) Error!void {
             const c = try requireC();
-            if (c.copy_h2d(s, dst_buf, dst_off, src.ptr, src.len) != 0) return Error.CommandBufferExecutionFailed;
+            const f = slotFn(c) orelse return missing_err;
+            if (f(s, dst_buf, dst_off, src.ptr, src.len) != 0) return Error.CommandBufferExecutionFailed;
         }
-        fn copyD2H(s: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!void {
+        fn callCopyD2H(s: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!void {
             const c = try requireC();
-            if (c.copy_d2h(s, dst.ptr, dst.len, src_buf, src_off) != 0) return Error.CommandBufferExecutionFailed;
+            const f = slotFn(c) orelse return missing_err;
+            if (f(s, dst.ptr, dst.len, src_buf, src_off) != 0) return Error.CommandBufferExecutionFailed;
         }
-        fn kernelCompile(dev: *anyopaque, lang: KernelLanguage, src: []const u8, fn_z: [:0]const u8, mm: MathMode) Error!CompiledKernel {
+        fn callKernelCompile(dev: *anyopaque, lang: KernelLanguage, src: []const u8, fn_z: [:0]const u8, mm: MathMode) Error!CompiledKernel {
             const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
             var ck: QsBackendCompiledKernel = .{};
-            if (c.kernel_compile(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), &ck) != 0) {
+            if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), &ck) != 0) {
                 return Error.PipelineCompileFailed;
             }
             return .{
@@ -440,153 +722,159 @@ fn makeDynamicVTable(comptime kind: BackendKind) VTable {
                 .warp_size = ck.warp_size,
             };
         }
-        fn kernelRelease(k: *anyopaque) void {
-            if (cvt()) |c| c.kernel_release(k);
-        }
-        fn eventCreate(dev: *anyopaque) Error!*anyopaque {
-            const c = try requireC();
-            var raw: ?*anyopaque = null;
-            if (c.event_create(dev, &raw) != 0) return Error.SharedEventCreateFailed;
-            return raw orelse Error.SharedEventCreateFailed;
-        }
-        fn eventRelease(ev: *anyopaque) void {
-            if (cvt()) |c| c.event_release(ev);
-        }
-        fn eventValue(ev: *anyopaque) u64 {
+        fn callEventValue(ev: *anyopaque) u64 {
             const c = cvt() orelse return 0;
-            return c.event_value(ev);
+            const f = slotFn(c) orelse return 0;
+            return f(ev);
         }
-        fn eventSignalCpu(ev: *anyopaque, val: u64) void {
-            if (cvt()) |c| c.event_signal_cpu(ev, val);
+        fn callEventSignalCpu(ev: *anyopaque, val: u64) void {
+            if (cvt()) |c| if (slotFn(c)) |f| f(ev, val);
         }
-        fn cmdBegin(s: *anyopaque, unretained: bool) Error!*anyopaque {
+        fn callCmdBegin(s: *anyopaque, unretained: bool) Error!*anyopaque {
             const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
             var raw: ?*anyopaque = null;
-            if (c.cmd_begin(s, if (unretained) 1 else 0, &raw) != 0) return Error.CommandBufferBeginFailed;
+            if (f(s, if (unretained) 1 else 0, &raw) != 0) return Error.CommandBufferBeginFailed;
             return raw orelse Error.CommandBufferBeginFailed;
         }
-        fn cmdWaitEvent(cmd: *anyopaque, ev: *anyopaque, val: u64) Error!void {
+        fn callCmdEventOp(cmd: *anyopaque, ev: *anyopaque, val: u64) Error!void {
             const c = try requireC();
-            if (c.cmd_wait_event(cmd, ev, val) != 0) return Error.SharedEventOpFailed;
+            const f = slotFn(c) orelse return missing_err;
+            if (f(cmd, ev, val) != 0) return Error.SharedEventOpFailed;
         }
-        fn cmdSignalEvent(cmd: *anyopaque, ev: *anyopaque, val: u64) Error!void {
+        fn callEncSetBuffer(enc: *anyopaque, buf: *anyopaque, off: usize, slot: u32) void {
+            if (cvt()) |c| if (slotFn(c)) |f| f(enc, buf, off, slot);
+        }
+        fn callEncSetBuffers(enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void {
             const c = try requireC();
-            if (c.cmd_signal_event(cmd, ev, val) != 0) return Error.SharedEventOpFailed;
+            const f = slotFn(c) orelse return missing_err;
+            return mapReplayRc(f(enc, bufs, offsets, start_slot, count));
         }
-        fn cmdBeginCompute(cmd: *anyopaque) Error!*anyopaque {
+        fn callEncReplayBatch(
+            enc: *anyopaque,
+            cmds: [*]const ReplayCmd,
+            n_cmds: u32,
+            binds: [*]const ReplayBind,
+            n_binds: u32,
+            bytes_pool: ?[*]const u8,
+            bytes_pool_len: usize,
+            patches: ?[*]const ReplayPatchTensor,
+            n_patches: u32,
+            barrier_mode: u8,
+        ) Error!void {
             const c = try requireC();
-            var raw: ?*anyopaque = null;
-            if (c.cmd_begin_compute(cmd, &raw) != 0) return Error.EncoderBeginFailed;
-            return raw orelse Error.EncoderBeginFailed;
+            const f = slotFn(c) orelse return missing_err;
+            return mapReplayRc(f(
+                enc,
+                cmds,
+                n_cmds,
+                binds,
+                n_binds,
+                bytes_pool,
+                bytes_pool_len,
+                patches,
+                n_patches,
+                barrier_mode,
+            ));
         }
-        fn encSetKernel(enc: *anyopaque, k: *anyopaque) void {
-            if (cvt()) |c| c.enc_set_kernel(enc, k);
+        fn callEncSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void {
+            if (cvt()) |c| if (slotFn(c)) |f| f(enc, ptr, len, slot);
         }
-        fn encSetBuffer(enc: *anyopaque, buf: *anyopaque, off: usize, slot: u32) void {
-            if (cvt()) |c| c.enc_set_buffer(enc, buf, off, slot);
+        fn callEncSetSharedMem(enc: *anyopaque, len: usize, slot: u32) void {
+            if (cvt()) |c| if (slotFn(c)) |f| f(enc, len, slot);
         }
-        fn encSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void {
-            if (cvt()) |c| c.enc_set_bytes(enc, ptr, len, slot);
+        fn callEncLaunch(enc: *anyopaque, g: [3]u32, b: [3]u32) void {
+            if (cvt()) |c| if (slotFn(c)) |f| f(enc, g[0], g[1], g[2], b[0], b[1], b[2]);
         }
-        fn encSetSharedMem(enc: *anyopaque, len: usize, slot: u32) void {
-            if (cvt()) |c| c.enc_set_shared_mem(enc, len, slot);
-        }
-        fn encBarrier(enc: *anyopaque) void {
-            if (cvt()) |c| c.enc_barrier(enc);
-        }
-        fn encLaunchBlocks(enc: *anyopaque, g: [3]u32, b: [3]u32) void {
-            if (cvt()) |c| c.enc_launch_blocks(enc, g[0], g[1], g[2], b[0], b[1], b[2]);
-        }
-        fn encLaunchThreads(enc: *anyopaque, g: [3]u32, b: [3]u32) void {
-            if (cvt()) |c| c.enc_launch_threads(enc, g[0], g[1], g[2], b[0], b[1], b[2]);
-        }
-        fn encEnd(enc: *anyopaque) void {
-            if (cvt()) |c| c.enc_end(enc);
-        }
-        fn cmdCommitAsync(cmd: *anyopaque) Error!void {
+        fn callCmdAddCompletedHandler(cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void {
             const c = try requireC();
-            if (c.cmd_commit_async(cmd) != 0) return Error.CommandBufferCommitFailed;
+            const f = slotFn(c) orelse return missing_err;
+            if (f(cmd, fn_ptr, ctx) != 0) return Error.CommandBufferCommitFailed;
         }
-        fn cmdWait(cmd: *anyopaque) Error!Timing {
+        fn callCmdCommitAsync(cmd: *anyopaque) Error!void {
             const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
+            if (f(cmd) != 0) return Error.CommandBufferCommitFailed;
+        }
+        fn callCmdTiming(cmd: *anyopaque) Error!Timing {
+            const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
             var t: QsBackendTiming = .{};
-            if (c.cmd_wait(cmd, &t) != 0) return Error.CommandBufferExecutionFailed;
+            if (f(cmd, &t) != 0) return Error.CommandBufferExecutionFailed;
             return .{ .start_s = t.start_s, .end_s = t.end_s };
         }
-        fn cmdCommitAndWait(cmd: *anyopaque) Error!Timing {
-            const c = try requireC();
-            var t: QsBackendTiming = .{};
-            if (c.cmd_commit_and_wait(cmd, &t) != 0) return Error.CommandBufferExecutionFailed;
-            return .{ .start_s = t.start_s, .end_s = t.end_s };
-        }
-        fn cmdRelease(cmd: *anyopaque) void {
-            if (cvt()) |c| c.cmd_release(cmd);
-        }
-        fn lastError() []const u8 {
-            if (cvt()) |c| return std.mem.span(c.last_error());
+        fn callLastError() []const u8 {
+            if (cvt()) |c| {
+                if (slotFn(c)) |f| return std.mem.span(f());
+            }
             if (kindFailureDiag(idx)) |d| return d;
             return "quicksilver backend extension not loaded";
         }
     };
-
-    return .{
-        .kind = kind,
-        .deviceInitDefault = Impl.deviceInitDefault,
-        .deviceRelease = Impl.deviceRelease,
-        .streamCreate = Impl.streamCreate,
-        .streamRelease = Impl.streamRelease,
-        .bufferAlloc = Impl.bufferAlloc,
-        .bufferWrapHostNoCopy = Impl.bufferWrapHostNoCopy,
-        .bufferRetain = Impl.bufferRetain,
-        .bufferRelease = Impl.bufferRelease,
-        .copyH2D = Impl.copyH2D,
-        .copyD2H = Impl.copyD2H,
-        .kernelCompile = Impl.kernelCompile,
-        .kernelRelease = Impl.kernelRelease,
-        .eventCreate = Impl.eventCreate,
-        .eventRelease = Impl.eventRelease,
-        .eventValue = Impl.eventValue,
-        .eventSignalCpu = Impl.eventSignalCpu,
-        .cmdBegin = Impl.cmdBegin,
-        .cmdWaitEvent = Impl.cmdWaitEvent,
-        .cmdSignalEvent = Impl.cmdSignalEvent,
-        .cmdBeginCompute = Impl.cmdBeginCompute,
-        .encSetKernel = Impl.encSetKernel,
-        .encSetBuffer = Impl.encSetBuffer,
-        .encSetBytes = Impl.encSetBytes,
-        .encSetSharedMem = Impl.encSetSharedMem,
-        .encBarrier = Impl.encBarrier,
-        .encLaunchBlocks = Impl.encLaunchBlocks,
-        .encLaunchThreads = Impl.encLaunchThreads,
-        .encEnd = Impl.encEnd,
-        .cmdCommitAsync = Impl.cmdCommitAsync,
-        .cmdWait = Impl.cmdWait,
-        .cmdCommitAndWait = Impl.cmdCommitAndWait,
-        .cmdRelease = Impl.cmdRelease,
-        .lastError = Impl.lastError,
+    return switch (row.shape) {
+        .device_init_default => S.callDeviceInitDefault,
+        .void_1 => S.callVoid1,
+        .device_arch_name => S.callDeviceArchName,
+        .create_handle => S.callCreateHandle,
+        .void_2 => S.callVoid2,
+        .buffer_alloc => S.callBufferAlloc,
+        .buffer_wrap => S.callBufferWrap,
+        .buffer_retain => S.callBufferRetain,
+        .copy_h2d => S.callCopyH2D,
+        .copy_d2h => S.callCopyD2H,
+        .kernel_compile => S.callKernelCompile,
+        .event_value => S.callEventValue,
+        .event_signal_cpu => S.callEventSignalCpu,
+        .cmd_begin => S.callCmdBegin,
+        .cmd_event_op => S.callCmdEventOp,
+        .enc_set_buffer => S.callEncSetBuffer,
+        .enc_set_buffers => S.callEncSetBuffers,
+        .enc_replay_batch => S.callEncReplayBatch,
+        .enc_set_bytes => S.callEncSetBytes,
+        .enc_set_shared_mem => S.callEncSetSharedMem,
+        .enc_launch => S.callEncLaunch,
+        .cmd_add_completed_handler => S.callCmdAddCompletedHandler,
+        .cmd_commit_async => S.callCmdCommitAsync,
+        .cmd_timing => S.callCmdTiming,
+        .last_error => S.callLastError,
     };
 }
 
-const g_dyn_vtables = [NUM_KINDS]VTable{
+/// Comptime-generated Zig `hal.VTable` trampoline forwarding directly into the dynamically
+/// loaded C ABI `QsBackendVTable` for backend slot `kind`, derived solely from `SLOT_MAP`.
+fn makeDynamicVTable(comptime kind: BackendKind) VTable {
+    var out: VTable = undefined;
+    out.kind = kind;
+    inline for (SLOT_MAP) |row| {
+        @field(out, row.hal_name) = dynSlotAdapter(kind, row);
+    }
+    return out;
+}
+
+const g_dyn_vtable_templates = [NUM_KINDS]VTable{
     makeDynamicVTable(.metal),
     makeDynamicVTable(.cuda),
     makeDynamicVTable(.hip),
     makeDynamicVTable(.rdna4_hsa),
 };
 
-/// Build a C ABI `QsBackendVTable` exporter from any Zig `hal.VTable` (used by all 4
-/// standalone backend extension `.dylib`/`.so` packages: `quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`).
-pub fn exportZigVTable(
-    comptime vt: *const VTable,
-    comptime pkg_name: [:0]const u8,
-    comptime pkg_version: [:0]const u8,
-) QsBackendVTable {
-    const Wrap = struct {
+var g_dyn_vtables: [NUM_KINDS]VTable = g_dyn_vtable_templates;
+
+/// Generates the single C ABI exporter function for `row`, bound exclusively to
+/// `hal.VTable.<row.hal_name>` so cross-wiring same-signature slots is impossible.
+fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldType(QsBackendVTable, row.c_name) {
+    const raw_field = @field(vt, row.hal_name);
+    const hal_fn = if (comptime isOptionalHalSlot(row))
+        raw_field orelse return null
+    else
+        raw_field;
+    const S = struct {
         threadlocal var err_buf: [256]u8 = @splat(0);
 
-        fn devInit(out_info: *QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+        fn callDeviceInitDefault(cfg_opt: ?*const QsBackendConfig, out_info: *QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+            const c_cfg = cfg_opt orelse return QS_BACKEND_INIT_ERR_CONFIG;
             var di: DeviceInfo = .{};
-            const raw = vt.deviceInitDefault(&di) catch return -1;
+            const raw = hal_fn(.{ .flags = c_cfg.flags }, &di) catch |err| return mapInitErr(err);
             out_info.* = .{
                 .backend = @backingInt(vt.kind),
                 .name = di.name_buf,
@@ -600,178 +888,262 @@ pub fn exportZigVTable(
                 .matrix_accel = @backingInt(di.matrix_accel),
             };
             out_dev.* = raw;
+            return QS_BACKEND_INIT_OK;
+        }
+        fn callVoid1(a: *anyopaque) callconv(.c) void {
+            hal_fn(a);
+        }
+        fn callDeviceArchName(d: *anyopaque, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) c_int {
+            const out_buf = out_buf_opt orelse return -1;
+            if (cap == 0) return -1;
+            const s = hal_fn(d, out_buf[0..cap]);
+            if (s.len == 0) {
+                out_buf[0] = 0;
+                return 0;
+            }
+            const n = @min(s.len, cap - 1);
+            if (s.ptr != out_buf) {
+                @memcpy(out_buf[0..n], s[0..n]);
+            }
+            out_buf[n] = 0;
+            return @intCast(@min(n, @as(usize, std.math.maxInt(c_int))));
+        }
+        fn callCreateHandle(parent: *anyopaque, out_h: *?*anyopaque) callconv(.c) c_int {
+            out_h.* = hal_fn(parent) catch return -1;
             return 0;
         }
-        fn devRel(d: *anyopaque) callconv(.c) void {
-            vt.deviceRelease(d);
+        fn callVoid2(a: *anyopaque, b: *anyopaque) callconv(.c) void {
+            hal_fn(a, b);
         }
-        fn stCreate(d: *anyopaque, out_s: *?*anyopaque) callconv(.c) c_int {
-            out_s.* = vt.streamCreate(d) catch return -1;
-            return 0;
-        }
-        fn stRel(s: *anyopaque) callconv(.c) void {
-            vt.streamRelease(s);
-        }
-        fn bufAlloc(d: *anyopaque, len: usize, dom: u8, out_b: *QsBackendRawBuffer) callconv(.c) c_int {
+        fn callBufferAlloc(d: *anyopaque, len: usize, dom: u8, out_b: *QsBackendRawBuffer) callconv(.c) c_int {
             const md = std.enums.fromInt(MemoryDomain, dom) orelse return -1;
-            const rb = vt.bufferAlloc(d, len, md) catch return -1;
+            const rb = hal_fn(d, len, md) catch return -1;
             out_b.* = .{ .raw = rb.raw, .host_ptr = rb.host_ptr, .len = rb.len, .domain = @backingInt(rb.domain) };
             return 0;
         }
-        fn bufWrap(d: *anyopaque, ptr: *anyopaque, len: usize, out_b: *?*anyopaque) callconv(.c) c_int {
-            out_b.* = vt.bufferWrapHostNoCopy(d, ptr, len) catch return -1;
+        fn callBufferWrap(d: *anyopaque, ptr: *anyopaque, len: usize, out_b: *?*anyopaque) callconv(.c) c_int {
+            out_b.* = hal_fn(d, ptr, len) catch return -1;
             return 0;
         }
-        fn bufRet(b: *anyopaque) callconv(.c) ?*anyopaque {
-            return vt.bufferRetain(b);
+        fn callBufferRetain(b: *anyopaque) callconv(.c) ?*anyopaque {
+            return hal_fn(b);
         }
-        fn bufRel(b: *anyopaque) callconv(.c) void {
-            vt.bufferRelease(b);
-        }
-        fn cpH2D(s: *anyopaque, dst: *anyopaque, off: usize, src: [*]const u8, len: usize) callconv(.c) c_int {
-            vt.copyH2D(s, dst, off, src[0..len]) catch return -1;
+        fn callCopyH2D(s: *anyopaque, dst: *anyopaque, off: usize, src: [*]const u8, len: usize) callconv(.c) c_int {
+            hal_fn(s, dst, off, src[0..len]) catch return -1;
             return 0;
         }
-        fn cpD2H(s: *anyopaque, dst: [*]u8, len: usize, src: *anyopaque, off: usize) callconv(.c) c_int {
-            vt.copyD2H(s, dst[0..len], src, off) catch return -1;
+        fn callCopyD2H(s: *anyopaque, dst: [*]u8, len: usize, src: *anyopaque, off: usize) callconv(.c) c_int {
+            hal_fn(s, dst[0..len], src, off) catch return -1;
             return 0;
         }
-        fn kCompile(d: *anyopaque, lang_u: u8, src: [*]const u8, src_len: usize, fn_z: [*:0]const u8, mm_i: i32, out_k: *QsBackendCompiledKernel) callconv(.c) c_int {
+        fn callKernelCompile(d: *anyopaque, lang_u: u8, src: [*]const u8, src_len: usize, fn_z: [*:0]const u8, mm_i: i32, out_k: *QsBackendCompiledKernel) callconv(.c) c_int {
             const lang = std.enums.fromInt(KernelLanguage, lang_u) orelse return -1;
             const mm = std.enums.fromInt(MathMode, mm_i) orelse return -1;
-            const ck = vt.kernelCompile(d, lang, src[0..src_len], std.mem.span(fn_z), mm) catch return -1;
+            const ck = hal_fn(d, lang, src[0..src_len], std.mem.span(fn_z), mm) catch return -1;
             out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
             return 0;
         }
-        fn kRel(k: *anyopaque) callconv(.c) void {
-            vt.kernelRelease(k);
+        fn callEventValue(e: *anyopaque) callconv(.c) u64 {
+            return hal_fn(e);
         }
-        fn evCreate(d: *anyopaque, out_e: *?*anyopaque) callconv(.c) c_int {
-            out_e.* = vt.eventCreate(d) catch return -1;
+        fn callEventSignalCpu(e: *anyopaque, v: u64) callconv(.c) void {
+            hal_fn(e, v);
+        }
+        fn callCmdBegin(s: *anyopaque, unret: c_int, out_c: *?*anyopaque) callconv(.c) c_int {
+            out_c.* = hal_fn(s, unret != 0) catch return -1;
             return 0;
         }
-        fn evRel(e: *anyopaque) callconv(.c) void {
-            vt.eventRelease(e);
-        }
-        fn evVal(e: *anyopaque) callconv(.c) u64 {
-            return vt.eventValue(e);
-        }
-        fn evSig(e: *anyopaque, v: u64) callconv(.c) void {
-            vt.eventSignalCpu(e, v);
-        }
-        fn cBegin(s: *anyopaque, unret: c_int, out_c: *?*anyopaque) callconv(.c) c_int {
-            out_c.* = vt.cmdBegin(s, unret != 0) catch return -1;
+        fn callCmdEventOp(c: *anyopaque, e: *anyopaque, v: u64) callconv(.c) c_int {
+            hal_fn(c, e, v) catch return -1;
             return 0;
         }
-        fn cWaitEv(c: *anyopaque, e: *anyopaque, v: u64) callconv(.c) c_int {
-            vt.cmdWaitEvent(c, e, v) catch return -1;
+        fn callEncSetBuffer(e: *anyopaque, b: *anyopaque, off: usize, slot: u32) callconv(.c) void {
+            hal_fn(e, b, off, slot);
+        }
+        fn callEncSetBuffers(e: *anyopaque, bufs_opt: ?[*]const *anyopaque, offs_opt: ?[*]const usize, start_slot: u32, count: u32) callconv(.c) c_int {
+            if (count == 0) {
+                var empty_bufs: [1]*anyopaque = undefined;
+                var empty_offs: [1]usize = undefined;
+                hal_fn(e, &empty_bufs, &empty_offs, start_slot, 0) catch |err| return mapReplayErr(err);
+                return QS_BACKEND_RC_OK;
+            }
+            const bufs = bufs_opt orelse return QS_BACKEND_RC_BAD_ARG;
+            const offs = offs_opt orelse return QS_BACKEND_RC_BAD_ARG;
+            hal_fn(e, bufs, offs, start_slot, count) catch |err| return mapReplayErr(err);
+            return QS_BACKEND_RC_OK;
+        }
+        fn callEncReplayBatch(
+            e: *anyopaque,
+            cmds_opt: ?[*]const ReplayCmd,
+            n_cmds: u32,
+            binds_opt: ?[*]const ReplayBind,
+            n_binds: u32,
+            bytes_pool: ?[*]const u8,
+            bytes_pool_len: usize,
+            patches: ?[*]const ReplayPatchTensor,
+            n_patches: u32,
+            barrier_mode: u8,
+        ) callconv(.c) c_int {
+            if (barrier_mode > QS_BACKEND_BARRIER_ALL) return QS_BACKEND_RC_BAD_SHAPE;
+            if (n_cmds == 0) return QS_BACKEND_RC_OK;
+            const cmds = cmds_opt orelse return QS_BACKEND_RC_BAD_ARG;
+            var empty_bind: [1]ReplayBind = undefined;
+            const binds: [*]const ReplayBind = if (n_binds == 0)
+                &empty_bind
+            else
+                binds_opt orelse return QS_BACKEND_RC_BAD_ARG;
+            hal_fn(e, cmds, n_cmds, binds, n_binds, bytes_pool, bytes_pool_len, patches, n_patches, barrier_mode) catch |err| return mapReplayErr(err);
+            return QS_BACKEND_RC_OK;
+        }
+        fn callEncSetBytes(e: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) callconv(.c) void {
+            hal_fn(e, ptr, len, slot);
+        }
+        fn callEncSetSharedMem(e: *anyopaque, len: usize, slot: u32) callconv(.c) void {
+            hal_fn(e, len, slot);
+        }
+        fn callEncLaunch(e: *anyopaque, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32) callconv(.c) void {
+            hal_fn(e, .{ gx, gy, gz }, .{ bx, by, bz });
+        }
+        fn callCmdAddCompletedHandler(c: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+            hal_fn(c, fn_ptr, ctx) catch return -1;
             return 0;
         }
-        fn cSigEv(c: *anyopaque, e: *anyopaque, v: u64) callconv(.c) c_int {
-            vt.cmdSignalEvent(c, e, v) catch return -1;
+        fn callCmdCommitAsync(c: *anyopaque) callconv(.c) c_int {
+            hal_fn(c) catch return -1;
             return 0;
         }
-        fn cBeginComp(c: *anyopaque, out_enc: *?*anyopaque) callconv(.c) c_int {
-            out_enc.* = vt.cmdBeginCompute(c) catch return -1;
-            return 0;
-        }
-        fn eSetK(e: *anyopaque, k: *anyopaque) callconv(.c) void {
-            vt.encSetKernel(e, k);
-        }
-        fn eSetB(e: *anyopaque, b: *anyopaque, off: usize, slot: u32) callconv(.c) void {
-            vt.encSetBuffer(e, b, off, slot);
-        }
-        fn eSetBy(e: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) callconv(.c) void {
-            vt.encSetBytes(e, ptr, len, slot);
-        }
-        fn eSetSm(e: *anyopaque, len: usize, slot: u32) callconv(.c) void {
-            vt.encSetSharedMem(e, len, slot);
-        }
-        fn eBar(e: *anyopaque) callconv(.c) void {
-            vt.encBarrier(e);
-        }
-        fn eBlk(e: *anyopaque, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32) callconv(.c) void {
-            vt.encLaunchBlocks(e, .{ gx, gy, gz }, .{ bx, by, bz });
-        }
-        fn eThr(e: *anyopaque, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32) callconv(.c) void {
-            vt.encLaunchThreads(e, .{ gx, gy, gz }, .{ bx, by, bz });
-        }
-        fn eEnd(e: *anyopaque) callconv(.c) void {
-            vt.encEnd(e);
-        }
-        fn cCommit(c: *anyopaque) callconv(.c) c_int {
-            vt.cmdCommitAsync(c) catch return -1;
-            return 0;
-        }
-        fn cWait(c: *anyopaque, out_t: *QsBackendTiming) callconv(.c) c_int {
-            const t = vt.cmdWait(c) catch return -1;
+        fn callCmdTiming(c: *anyopaque, out_t: *QsBackendTiming) callconv(.c) c_int {
+            const t = hal_fn(c) catch return -1;
             out_t.* = .{ .start_s = t.start_s, .end_s = t.end_s };
             return 0;
         }
-        fn cCommitWait(c: *anyopaque, out_t: *QsBackendTiming) callconv(.c) c_int {
-            const t = vt.cmdCommitAndWait(c) catch return -1;
-            out_t.* = .{ .start_s = t.start_s, .end_s = t.end_s };
-            return 0;
-        }
-        fn cRel(c: *anyopaque) callconv(.c) void {
-            vt.cmdRelease(c);
-        }
-        fn lastErr() callconv(.c) [*:0]const u8 {
-            const msg = vt.lastError();
+        fn callLastError() callconv(.c) [*:0]const u8 {
+            const msg = hal_fn();
             const n = @min(msg.len, err_buf.len - 1);
             @memcpy(err_buf[0..n], msg[0..n]);
             err_buf[n] = 0;
             return @ptrCast(&err_buf);
         }
     };
-
-    return .{
-        .struct_size = @sizeOf(QsBackendVTable),
-        .kind = @backingInt(vt.kind),
-        .name = pkg_name.ptr,
-        .version = pkg_version.ptr,
-        .device_init_default = Wrap.devInit,
-        .device_release = Wrap.devRel,
-        .stream_create = Wrap.stCreate,
-        .stream_release = Wrap.stRel,
-        .buffer_alloc = Wrap.bufAlloc,
-        .buffer_wrap_host_nocopy = Wrap.bufWrap,
-        .buffer_retain = Wrap.bufRet,
-        .buffer_release = Wrap.bufRel,
-        .copy_h2d = Wrap.cpH2D,
-        .copy_d2h = Wrap.cpD2H,
-        .kernel_compile = Wrap.kCompile,
-        .kernel_release = Wrap.kRel,
-        .event_create = Wrap.evCreate,
-        .event_release = Wrap.evRel,
-        .event_value = Wrap.evVal,
-        .event_signal_cpu = Wrap.evSig,
-        .cmd_begin = Wrap.cBegin,
-        .cmd_wait_event = Wrap.cWaitEv,
-        .cmd_signal_event = Wrap.cSigEv,
-        .cmd_begin_compute = Wrap.cBeginComp,
-        .enc_set_kernel = Wrap.eSetK,
-        .enc_set_buffer = Wrap.eSetB,
-        .enc_set_bytes = Wrap.eSetBy,
-        .enc_set_shared_mem = Wrap.eSetSm,
-        .enc_barrier = Wrap.eBar,
-        .enc_launch_blocks = Wrap.eBlk,
-        .enc_launch_threads = Wrap.eThr,
-        .enc_end = Wrap.eEnd,
-        .cmd_commit_async = Wrap.cCommit,
-        .cmd_wait = Wrap.cWait,
-        .cmd_commit_and_wait = Wrap.cCommitWait,
-        .cmd_release = Wrap.cRel,
-        .last_error = Wrap.lastErr,
+    return switch (row.shape) {
+        .device_init_default => S.callDeviceInitDefault,
+        .void_1 => S.callVoid1,
+        .device_arch_name => S.callDeviceArchName,
+        .create_handle => S.callCreateHandle,
+        .void_2 => S.callVoid2,
+        .buffer_alloc => S.callBufferAlloc,
+        .buffer_wrap => S.callBufferWrap,
+        .buffer_retain => S.callBufferRetain,
+        .copy_h2d => S.callCopyH2D,
+        .copy_d2h => S.callCopyD2H,
+        .kernel_compile => S.callKernelCompile,
+        .event_value => S.callEventValue,
+        .event_signal_cpu => S.callEventSignalCpu,
+        .cmd_begin => S.callCmdBegin,
+        .cmd_event_op => S.callCmdEventOp,
+        .enc_set_buffer => S.callEncSetBuffer,
+        .enc_set_buffers => S.callEncSetBuffers,
+        .enc_replay_batch => S.callEncReplayBatch,
+        .enc_set_bytes => S.callEncSetBytes,
+        .enc_set_shared_mem => S.callEncSetSharedMem,
+        .enc_launch => S.callEncLaunch,
+        .cmd_add_completed_handler => S.callCmdAddCompletedHandler,
+        .cmd_commit_async => S.callCmdCommitAsync,
+        .cmd_timing => S.callCmdTiming,
+        .last_error => S.callLastError,
     };
 }
 
-/// Register an in-process Zig `VTable` override for `vt.kind`.
-pub fn registerVTable(vt: *const VTable) void {
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    const idx = @backingInt(vt.kind);
-    g_registered_vtables[idx] = vt;
+/// Build a C ABI `QsBackendVTable` exporter from any Zig `hal.VTable` (used by all 4
+/// standalone backend extension `.dylib`/`.so` packages: `quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`).
+/// Derived solely from `SLOT_MAP`.
+pub fn exportZigVTable(
+    comptime vt: *const VTable,
+    comptime pkg_name: [:0]const u8,
+    comptime pkg_version: [:0]const u8,
+) QsBackendVTable {
+    var out: QsBackendVTable = undefined;
+    out.struct_size = @sizeOf(QsBackendVTable);
+    out.kind = @backingInt(vt.kind);
+    out.name = pkg_name.ptr;
+    out.version = pkg_version.ptr;
+    inline for (SLOT_MAP) |row| {
+        @field(out, row.c_name) = expSlotAdapter(vt, row);
+    }
+    return out;
+}
+
+// ── Comptime VTable Parity & Zero-Default Proof (PG-V1 / F9a, F9b) ───────────────────────────────
+comptime {
+    @setEvalBranchQuota(100_000);
+    const hal_info = @typeInfo(VTable).@"struct";
+    const c_info = @typeInfo(QsBackendVTable).@"struct";
+
+    // 1. Zero default values on `hal.VTable` and `QsBackendVTable` so every literal names every slot.
+    for (hal_info.field_names, hal_info.field_attrs) |fname, fattr| {
+        if (fattr.default_value_ptr != null) {
+            @compileError("hal.VTable." ++ fname ++ " must not have a default value");
+        }
+    }
+    for (c_info.field_names, c_info.field_attrs) |fname, fattr| {
+        if (fattr.default_value_ptr != null) {
+            @compileError("QsBackendVTable." ++ fname ++ " must not have a default value");
+        }
+    }
+
+    // 2. Exact bijection: hal.VTable (minus `kind`) <-> SLOT_MAP <-> QsBackendVTable (minus 4 header fields).
+    var hal_fn_count: usize = 0;
+    for (hal_info.field_names) |fname| {
+        if (std.mem.eql(u8, fname, "kind")) continue;
+        hal_fn_count += 1;
+        var matches: usize = 0;
+        for (SLOT_MAP) |m| {
+            if (std.mem.eql(u8, m.hal_name, fname)) matches += 1;
+        }
+        if (matches != 1) {
+            @compileError("hal.VTable." ++ fname ++ " must appear exactly once in SLOT_MAP");
+        }
+    }
+    if (hal_fn_count != SLOT_MAP.len) {
+        @compileError("SLOT_MAP count does not match hal.VTable function slot count");
+    }
+
+    var c_fn_count: usize = 0;
+    for (c_info.field_names) |fname| {
+        if (std.mem.eql(u8, fname, "struct_size") or
+            std.mem.eql(u8, fname, "kind") or
+            std.mem.eql(u8, fname, "name") or
+            std.mem.eql(u8, fname, "version"))
+        {
+            continue;
+        }
+        c_fn_count += 1;
+        var matches: usize = 0;
+        for (SLOT_MAP) |m| {
+            if (std.mem.eql(u8, m.c_name, fname)) matches += 1;
+        }
+        if (matches != 1) {
+            @compileError("QsBackendVTable." ++ fname ++ " must appear exactly once in SLOT_MAP");
+        }
+    }
+    if (c_fn_count != SLOT_MAP.len) {
+        @compileError("SLOT_MAP count does not match QsBackendVTable function slot count");
+    }
+
+    // 3. Both `makeDynamicVTable` and `exportZigVTable` must forward every slot in SLOT_MAP.
+    //    Dropping or nulling any forwarded slot in either trampoline is a compile error (T1).
+    const full_dyn = g_dyn_vtable_templates[@backingInt(BackendKind.metal)];
+    const full_c = exportZigVTable(&g_dyn_vtable_templates[@backingInt(BackendKind.metal)], "comptime-check", "0.0.0");
+    for (SLOT_MAP) |row| {
+        if (isOptionalHalSlot(row)) {
+            if (@field(full_dyn, row.hal_name) == null) {
+                @compileError("makeDynamicVTable dropped slot hal.VTable." ++ row.hal_name);
+            }
+        }
+        if (@field(full_c, row.c_name) == null) {
+            @compileError("exportZigVTable dropped slot QsBackendVTable." ++ row.c_name);
+        }
+    }
 }
 
 /// Infers the backend kind from a library path's basename (`.dylib` / `.so`).
@@ -887,27 +1259,18 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         _ = std.c.dlclose(handle);
         return Error.PluginAbiMismatch;
     };
-    if (c_vt.struct_size != host_size) {
-        var pbuf: [320]u8 = undefined;
-        const prefix = std.fmt.bufPrint(
-            &pbuf,
-            "backend plugin struct_size mismatch (PluginAbiMismatch, plugin={s} version={s} plugin_abi={d} host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it): ",
-            .{ id.name, id.version, abi_ver, QS_BACKEND_ABI_VERSION, c_vt.struct_size, host_size },
-        ) catch "backend plugin struct_size mismatch (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
-        _ = std.c.dlclose(handle);
-        return Error.PluginAbiMismatch;
-    }
-    const kind = std.enums.fromInt(BackendKind, c_vt.kind) orelse {
-        var pbuf: [320]u8 = undefined;
-        const prefix = std.fmt.bufPrint(
-            &pbuf,
-            "backend plugin unknown kind {d} (PluginAbiMismatch, plugin={s} version={s}; rebuild plugin or remove it): ",
-            .{ c_vt.kind, id.name, id.version },
-        ) catch "backend plugin unknown kind (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
-        _ = std.c.dlclose(handle);
-        return Error.PluginAbiMismatch;
+    var vdiag: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+    const kind = validatePluginVTable(c_vt, null, &vdiag) catch |err| {
+        const vmsg = std.mem.sliceTo(&vdiag, 0);
+        var pbuf: [MAX_DISCOVERY_DIAG_BYTES]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&pbuf, "{s}: ", .{vmsg}) catch "backend plugin validation failed (PluginAbiMismatch): ";
+        const diag_kind = if (c_vt.struct_size >= kind_header_min_size)
+            std.enums.fromInt(BackendKind, c_vt.kind) orelse inferred_kind
+        else
+            inferred_kind;
+        _ = setLastLoadDiag(diag_kind, prefix, path_z);
+        // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
+        return err;
     };
 
     _ = std.c.pthread_mutex_lock(&g_mu);
@@ -1158,7 +1521,7 @@ pub fn isDynamicallyLoaded(kind: BackendKind) bool {
 pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
     const idx = @backingInt(kind);
     if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire)) |cvt| {
-        return std.mem.span(cvt.name);
+        if (cvt.name) |n| return std.mem.span(n);
     }
     return null;
 }

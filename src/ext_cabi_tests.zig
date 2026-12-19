@@ -602,12 +602,64 @@ test "ext_cabi: mixed discovery dir loads CUDA plugin and refuses Metal plugin w
 
     const cuda_src =
         \\#include "quicksilver_backend.h"
+        \\static int s_dev_init(const QsBackendConfig* c, QsBackendDeviceInfo* i, void** d) { (void)c; (void)i; (void)d; return QS_BACKEND_INIT_ERR_UNSUPPORTED; }
+        \\static void s_rel(void* p) { (void)p; }
+        \\static int s_out1(void* a, void** b) { (void)a; (void)b; return -1; }
+        \\static int s_buf_alloc(void* d, size_t l, uint8_t dom, QsBackendRawBuffer* o) { (void)d; (void)l; (void)dom; (void)o; return -1; }
+        \\static int s_buf_wrap(void* d, void* p, size_t l, void** o) { (void)d; (void)p; (void)l; (void)o; return -1; }
+        \\static void* s_buf_ret(void* b) { return b; }
+        \\static int s_h2d(void* s, void* b, size_t o, const uint8_t* p, size_t l) { (void)s; (void)b; (void)o; (void)p; (void)l; return -1; }
+        \\static int s_d2h(void* s, uint8_t* p, size_t l, void* b, size_t o) { (void)s; (void)p; (void)l; (void)b; (void)o; return -1; }
+        \\static int s_kcomp(void* d, uint8_t lg, const char* sr, size_t sl, const char* fn, int32_t mm, QsBackendCompiledKernel* o) { (void)d; (void)lg; (void)sr; (void)sl; (void)fn; (void)mm; (void)o; return -1; }
+        \\static uint64_t s_ev_val(void* e) { (void)e; return 0; }
+        \\static void s_ev_sig(void* e, uint64_t v) { (void)e; (void)v; }
+        \\static int s_cmd_begin(void* s, int u, void** o) { (void)s; (void)u; (void)o; return -1; }
+        \\static int s_cmd_ev(void* c, void* e, uint64_t v) { (void)c; (void)e; (void)v; return -1; }
+        \\static void s_enc_k(void* e, void* k) { (void)e; (void)k; }
+        \\static void s_enc_b(void* e, void* b, size_t o, uint32_t sl) { (void)e; (void)b; (void)o; (void)sl; }
+        \\static void s_enc_by(void* e, const void* p, size_t l, uint32_t sl) { (void)e; (void)p; (void)l; (void)sl; }
+        \\static void s_enc_sm(void* e, size_t l, uint32_t sl) { (void)e; (void)l; (void)sl; }
+        \\static void s_enc_l(void* e, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz) { (void)e; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; }
+        \\static int s_cmd_commit(void* c) { (void)c; return -1; }
+        \\static int s_cmd_wait(void* c, QsBackendTiming* t) { (void)c; (void)t; return -1; }
         \\static const char* dummy_err(void) { return ""; }
         \\static const QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
         \\    .kind = QS_BACKEND_CUDA,
         \\    .name = "fake_cuda_mixed",
         \\    .version = "0.1.0",
+        \\    .device_init_default = s_dev_init,
+        \\    .device_release = s_rel,
+        \\    .stream_create = s_out1,
+        \\    .stream_release = s_rel,
+        \\    .buffer_alloc = s_buf_alloc,
+        \\    .buffer_wrap_host_nocopy = s_buf_wrap,
+        \\    .buffer_retain = s_buf_ret,
+        \\    .buffer_release = s_rel,
+        \\    .copy_h2d = s_h2d,
+        \\    .copy_d2h = s_d2h,
+        \\    .kernel_compile = s_kcomp,
+        \\    .kernel_release = s_rel,
+        \\    .event_create = s_out1,
+        \\    .event_release = s_rel,
+        \\    .event_value = s_ev_val,
+        \\    .event_signal_cpu = s_ev_sig,
+        \\    .cmd_begin = s_cmd_begin,
+        \\    .cmd_wait_event = s_cmd_ev,
+        \\    .cmd_signal_event = s_cmd_ev,
+        \\    .cmd_begin_compute = s_out1,
+        \\    .enc_set_kernel = s_enc_k,
+        \\    .enc_set_buffer = s_enc_b,
+        \\    .enc_set_bytes = s_enc_by,
+        \\    .enc_set_shared_mem = s_enc_sm,
+        \\    .enc_barrier = s_rel,
+        \\    .enc_launch_blocks = s_enc_l,
+        \\    .enc_launch_threads = s_enc_l,
+        \\    .enc_end = s_rel,
+        \\    .cmd_commit_async = s_cmd_commit,
+        \\    .cmd_wait = s_cmd_wait,
+        \\    .cmd_commit_and_wait = s_cmd_wait,
+        \\    .cmd_release = s_rel,
         \\    .last_error = dummy_err,
         \\};
         \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
