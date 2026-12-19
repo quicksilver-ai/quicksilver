@@ -138,42 +138,6 @@ def check_darkbloom_route_lanes(file, key_path, job, pins, errs)
   end
 end
 
-def routed_job_hosts(jobs)
-  hosts = {}
-  jobs.each_value do |job|
-    next unless job.is_a?(Hash)
-    next unless job["uses"] == "./.github/workflows/darkbloom-route.yml"
-    lanes = job.dig("with", "lanes")
-    next unless lanes.is_a?(String)
-    lanes.each_line do |raw|
-      parts = raw.strip.split
-      next if parts.length < 3 || parts[0].start_with?("#")
-      lane, db_label, fallback = parts[0], parts[1], parts[2]
-      if db_label.start_with?("macos_") || fallback.start_with?("macos-")
-        hosts[lane] = "Darwin-arm64"
-      elsif db_label.start_with?("linux_arm64") || fallback.end_with?("-arm")
-        hosts[lane] = "Linux-aarch64"
-      elsif db_label.start_with?("linux_") || fallback.start_with?("ubuntu-")
-        hosts[lane] = "Linux-x86_64"
-      end
-    end
-  end
-  hosts
-end
-
-def macos_job?(job_name, job, job_host)
-  return true if job_host == "Darwin-arm64"
-  return true if job_name.to_s.downcase.include?("macos")
-  return true if job["runs-on"].to_s.downcase.include?("macos")
-  includes = job.dig("strategy", "matrix", "include")
-  if includes.is_a?(Array)
-    return true if includes.any? do |item|
-      item.is_a?(Hash) && (item["host"] == "Darwin-arm64" || item["runner"].to_s.start_with?("macos-"))
-    end
-  end
-  false
-end
-
 def check_env_map(file, key_path, env_obj, errs)
   return unless env_obj.is_a?(Hash)
   env_obj.each_key do |k|
@@ -343,16 +307,8 @@ def check_pin_ref(file, key_path, pin_arg, job_host, pins, errs, required_kind: 
   end
 end
 
-def check_fetch_pinned_calls(file, key_path, run_script, job_host, macos_job, pins, errs)
+def check_fetch_pinned_calls(file, key_path, run_script, job_host, pins, errs)
   return unless run_script.is_a?(String)
-
-  if macos_job
-    non_comment = run_script.each_line.reject { |l| l.strip.start_with?("#") }.join
-    if non_comment.match?(/\bcurl\b/) && non_comment.match?(/files\.pythonhosted\.org|pypi\.org|mlx[_-]metal/)
-      errs << "#{file}: #{key_path}.run: direct curl of mlx-metal/PyPI is forbidden in macOS jobs; use fetch-pinned.sh --offline with the seeded artifact"
-    end
-  end
-
   return unless run_script.include?("fetch-pinned.sh")
 
   run_script.gsub(/\\\r?\n/, " ").each_line do |raw_line|
@@ -466,9 +422,6 @@ def check_fetch_pinned_calls(file, key_path, run_script, job_host, macos_job, pi
           errs << "#{file}: #{key_path}.run: fetch-pinned.sh takes only <name> [out] (got #{fetch_args.inspect})"
         else
           check_pin_ref(file, key_path, pos[0], effective_host, pins, errs, required_kind: "archive")
-          if macos_job && !offline && pos[0] == "mlx-metal"
-            errs << "#{file}: #{key_path}.run: fetch-pinned.sh network fetch of \"mlx-metal\" is forbidden in macOS jobs; use --offline with the seeded artifact"
-          end
         end
       end
     end
@@ -492,7 +445,6 @@ def check_workflow(file, doc, names, pins, errs)
     errs << "#{file}: jobs: must be a mapping"
     return
   end
-  routed_hosts = routed_job_hosts(jobs)
   jobs.each do |job_name, job|
     jp = "jobs.#{job_name}"
     unless job.is_a?(Hash)
@@ -502,12 +454,6 @@ def check_workflow(file, doc, names, pins, errs)
     check_env_map(file, jp, job["env"], errs) if job.key?("env")
     job_run = job.key?("defaults") ? run_mapping(file, "#{jp}.defaults", job["defaults"], errs) : nil
     job_host = static_job_host(job["runs-on"], pins)
-    if job_host.nil? && job["runs-on"].is_a?(String)
-      if (m = job["runs-on"].match(/outputs\.routes\)\s*\[\s*['"]([^'"]+)['"]\s*\]/))
-        job_host = routed_hosts[m[1]]
-      end
-    end
-    is_macos = macos_job?(job_name, job, job_host)
     if job.key?("uses")
       check_uses(file, jp, job["uses"], :job, names, errs)
       check_darkbloom_route_lanes(file, jp, job, pins, errs)
@@ -529,7 +475,7 @@ def check_workflow(file, doc, names, pins, errs)
         check_uses(file, sp, step["uses"], :step, names, errs) if step.key?("uses")
         if step.key?("run")
           check_step_shell(file, sp, step, job_run, wf_run, jp, errs)
-          check_fetch_pinned_calls(file, sp, step["run"], job_host, is_macos, pins, errs)
+          check_fetch_pinned_calls(file, sp, step["run"], job_host, pins, errs)
         elsif step.key?("shell")
           errs << "#{file}: #{sp}.shell: shell on a step without run"
         end

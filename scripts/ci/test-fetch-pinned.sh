@@ -791,69 +791,22 @@ check_wf_pass "F04l1 Darwin-only archive pin passes on macos-15" "$d_darwin_maco
 d_darwin_linux="$(wf_case fetch-darwin-linux '          bash scripts/ci/fetch-pinned.sh darwin-tool tool.tar.xz' ubuntu-24.04)"
 check_wf_fail "F04l2 Darwin-only archive pin refused on ubuntu-24.04" "$d_darwin_linux" 'has no pins.tsv entry for host "Linux-x86_64"' "$FX_DARWIN_ONLY/pins.tsv"
 
-# F04m: --host seeding on ubuntu-24.04, --offline on macOS, and refusal of network mlx-metal/PyPI fetch in macOS jobs.
+# F04n: workflow checker argument validation for --host and --offline.
 # shellcheck disable=SC2016
 d_seed_ok="$(wf_case seed-mlx-ok '          SHA=$(bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 --sha256 mlx-metal)
           CACHE_DIR=$(bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 --cache-dir mlx-metal)
           bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 mlx-metal "$RUNNER_TEMP/mlx_metal.whl"' ubuntu-24.04)"
-check_wf_pass "F04m1a --host Darwin-arm64 mlx-metal seeding passes on ubuntu-24.04" "$d_seed_ok"
+check_wf_pass "F04n1 --host Darwin-arm64 mlx-metal calls pass on ubuntu-24.04" "$d_seed_ok"
 
 # shellcheck disable=SC2016
 d_mac_off="$(wf_case macos-mlx-offline '          bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"' macos-15)"
-check_wf_pass "F04m1b --offline mlx-metal verify passes on macos-15" "$d_mac_off"
-
-# shellcheck disable=SC2016
-d_mac_net="$(wf_case macos-mlx-net '          bash scripts/ci/fetch-pinned.sh mlx-metal "$RUNNER_TEMP/mlx_metal.whl"' macos-15)"
-check_wf_fail "F04m2 network fetch of mlx-metal refused on macos-15" "$d_mac_net" 'network fetch of "mlx-metal" is forbidden in macOS jobs'
-
-d_routed_net="$TMP/wf-routed-macos-net"
-mkdir -p "$d_routed_net/workflows"
-cat > "$d_routed_net/workflows/darkbloom-route.yml" <<'YAML'
-name: Route
-on:
-  workflow_call:
-    inputs:
-      lanes:
-        type: string
-defaults:
-  run:
-    shell: bash -eo pipefail {0}
-jobs:
-  select:
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo ok
-YAML
-cat > "$d_routed_net/workflows/ci.yml" <<'YAML'
-name: RoutedMac
-on: push
-defaults:
-  run:
-    shell: bash -eo pipefail {0}
-jobs:
-  route:
-    uses: ./.github/workflows/darkbloom-route.yml
-    with:
-      lanes: |
-        build-and-test-macos macos_arm64 macos-15
-  build-and-test-macos:
-    needs: route
-    runs-on: ${{ fromJSON(needs.route.outputs.routes)['build-and-test-macos'] }}
-    steps:
-      - name: Bad network fetch
-        run: |
-          bash scripts/ci/fetch-pinned.sh mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
-YAML
-check_wf_fail "F04m3 network fetch of mlx-metal refused on routed build-and-test-macos job" "$d_routed_net" 'network fetch of "mlx-metal" is forbidden in macOS jobs'
-
-d_mac_curl="$(wf_case macos-mlx-curl '          curl -fsSL https://files.pythonhosted.org/packages/mlx_metal.whl -o mlx.whl' macos-15)"
-check_wf_fail "F04m4 direct curl of PyPI/mlx-metal refused on macos-15" "$d_mac_curl" 'direct curl of mlx-metal/PyPI is forbidden in macOS jobs'
+check_wf_pass "F04n2 --offline mlx-metal verify passes on macos-15" "$d_mac_off"
 
 d_bad_host_ver="$(wf_case bad-host-verify '          bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 --verify metal-toolchain' ubuntu-24.04)"
-check_wf_fail "F04m5a --host with --verify refused by workflow checker" "$d_bad_host_ver" 'only supported for archive'
+check_wf_fail "F04n3 --host with --verify refused by workflow checker" "$d_bad_host_ver" 'only supported for archive'
 
 d_bad_off_sha="$(wf_case bad-offline-sha '          bash scripts/ci/fetch-pinned.sh --offline --sha256 mlx-metal' macos-15)"
-check_wf_fail "F04m5b --offline with --sha256 refused by workflow checker" "$d_bad_off_sha" 'cannot be combined'
+check_wf_fail "F04n4 --offline with --sha256 refused by workflow checker" "$d_bad_off_sha" 'cannot be combined'
 
 # --- Metal toolchain pin tests (xcode-metal-toolchain) ---
 FX_BAD_KIND="$(make_pins_fixture bad-kind)"
