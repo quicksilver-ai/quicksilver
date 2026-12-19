@@ -6024,6 +6024,276 @@ test "PG-0Q (#587): no shipped consumer quickpack.yaml declares quickmetal backe
     }
 }
 
+test "#496: toml.zig exact depth boundary (32/33) and UTF-8 validation" {
+    const alloc = std.testing.allocator;
+
+    // 1. Exact depth boundary around default max_depth = 32:
+    //    32 nested arrays must succeed; 33 must fail with MaxDepthExceeded (kills `depth > max_depth + 1` and `>=`).
+    {
+        var d32: std.ArrayList(u8) = .empty;
+        defer d32.deinit(alloc);
+        try d32.appendSlice(alloc, "a = ");
+        for (0..32) |_| try d32.append(alloc, '[');
+        for (0..32) |_| try d32.append(alloc, ']');
+        try d32.append(alloc, '\n');
+        var doc32 = try toml.parse(alloc, d32.items, .{});
+        defer doc32.deinit();
+    }
+    {
+        var d33: std.ArrayList(u8) = .empty;
+        defer d33.deinit(alloc);
+        try d33.appendSlice(alloc, "a = ");
+        for (0..33) |_| try d33.append(alloc, '[');
+        for (0..33) |_| try d33.append(alloc, ']');
+        try d33.append(alloc, '\n');
+        try std.testing.expectError(toml.Error.MaxDepthExceeded, toml.parse(alloc, d33.items, .{}));
+    }
+
+    // 2. Invalid UTF-8 in comment and in string must be refused with InvalidToml.
+    try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "# bad \xff comment\na = \"ok\"\n", .{}));
+    try std.testing.expectError(toml.Error.InvalidToml, toml.parse(alloc, "a = \"bad\xffstr\"\n", .{}));
+}
+
+test "#496: adapter.zig Cargo staticlib flag and parseZigZon .name safety and non-struct root" {
+    const alloc = std.testing.allocator;
+
+    // 3. Cargo.toml crate-type "staticlib" exact match sets has_staticlib == true.
+    {
+        var cm = try adapter.parseCargoToml(alloc,
+            \\[package]
+            \\name = "static_crate"
+            \\version = "0.2.0"
+            \\
+            \\[lib]
+            \\crate-type = ["staticlib"]
+            \\
+        );
+        defer cm.deinit(alloc);
+        try std.testing.expect(cm.has_staticlib);
+        try std.testing.expect(!cm.has_cdylib);
+        try std.testing.expect(!cm.has_dylib);
+    }
+    {
+        var cm_rlib = try adapter.parseCargoToml(alloc,
+            \\[package]
+            \\name = "rlib_crate"
+            \\version = "0.2.0"
+            \\
+            \\[lib]
+            \\crate-type = ["rlib"]
+            \\
+        );
+        defer cm_rlib.deinit(alloc);
+        try std.testing.expect(!cm_rlib.has_staticlib);
+    }
+
+    // 4. parseZigZon rejects unsafe `.name` values (with `/` or `..`), leaving `meta.name == null`.
+    for ([_][]const u8{
+        ".{ .name = \"../evil\", .version = \"0.1.0\" }\n",
+        ".{ .name = \"a/b\", .version = \"0.1.0\" }\n",
+    }) |bad_zon| {
+        var zm = try adapter.parseZigZon(alloc, bad_zon);
+        defer zm.deinit(alloc);
+        try std.testing.expect(zm.name == null);
+        try std.testing.expectEqualStrings("0.1.0", zm.version.?);
+    }
+
+    // 5. parseZigZon refuses non-struct root (top-level array or scalar).
+    try std.testing.expectError(error.InvalidAdapter, adapter.parseZigZon(alloc, ".{ 1, 2, 3 }\n"));
+    try std.testing.expectError(error.InvalidAdapter, adapter.parseZigZon(alloc, "\"just-a-string\"\n"));
+}
+
+test "#496: license.zig Cargo license-file/workspace inheritance, Cargo.toml finding path, and non-string package.json license" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    const mit_body =
+        \\MIT License
+        \\Permission is hereby granted, free of charge, to any person obtaining a copy
+        \\of this software and associated documentation files (the "Software"), to deal
+        \\in the Software without restriction, including without limitation the rights
+        \\to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        \\copies of the Software, subject to the following conditions:
+        \\The above copyright notice and this permission notice shall be included in all
+        \\copies or substantial portions of the Software.
+        \\
+    ;
+    const apache_body =
+        \\Apache License
+        \\Version 2.0, January 2004
+        \\http://www.apache.org/licenses/
+        \\TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+        \\
+    ;
+
+    // 6a. Cargo.toml `license-file = "CUSTOM_LIC.txt"` (non-LICENSE name so directory scan cannot mask it).
+    {
+        try tmp.dir.createDirPath(io, "cargo_lf");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "cargo_lf/Cargo.toml",
+            .data = "[package]\nname = \"lf_demo\"\nversion = \"0.1.0\"\nlicense-file = \"CUSTOM_LIC.txt\"\n",
+        });
+        try tmp.dir.writeFile(io, .{ .sub_path = "cargo_lf/CUSTOM_LIC.txt", .data = mit_body });
+        const dpath = try std.fmt.allocPrint(alloc, "{s}/cargo_lf", .{root});
+        defer alloc.free(dpath);
+        var dh = try store_mod.Dir.openPath(alloc, dpath);
+        defer dh.close();
+        var rep = try license.checkPackageLicense(alloc, io, &dh, true, null);
+        defer rep.deinit();
+        try std.testing.expect(!rep.blocked);
+        try std.testing.expectEqualStrings("MIT", rep.primary_license.?);
+    }
+
+    // 6b. Cargo.toml `license-file.workspace = true` inheriting `[workspace.package] license-file`.
+    {
+        try tmp.dir.createDirPath(io, "cargo_ws_lf");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "cargo_ws_lf/Cargo.toml",
+            .data =
+                \\[workspace.package]
+                \\license-file = "WS_NOTICE.txt"
+                \\
+                \\[package]
+                \\name = "ws_lf_demo"
+                \\version = "0.1.0"
+                \\license-file.workspace = true
+                \\
+            ,
+        });
+        try tmp.dir.writeFile(io, .{ .sub_path = "cargo_ws_lf/WS_NOTICE.txt", .data = apache_body });
+        const dpath = try std.fmt.allocPrint(alloc, "{s}/cargo_ws_lf", .{root});
+        defer alloc.free(dpath);
+        var dh = try store_mod.Dir.openPath(alloc, dpath);
+        defer dh.close();
+        var rep = try license.checkPackageLicense(alloc, io, &dh, true, null);
+        defer rep.deinit();
+        try std.testing.expect(!rep.blocked);
+        try std.testing.expectEqualStrings("Apache-2.0", rep.primary_license.?);
+    }
+
+    // 6c (minor): Cargo string license finding records the `Cargo.toml` path (not the package dir path).
+    {
+        try tmp.dir.createDirPath(io, "cargo_str_path");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "cargo_str_path/Cargo.toml",
+            .data = "[package]\nname = \"p_demo\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n",
+        });
+        const dpath = try std.fmt.allocPrint(alloc, "{s}/cargo_str_path", .{root});
+        defer alloc.free(dpath);
+        var dh = try store_mod.Dir.openPath(alloc, dpath);
+        defer dh.close();
+        var rep = try license.checkPackageLicense(alloc, io, &dh, true, null);
+        defer rep.deinit();
+        try std.testing.expect(!rep.blocked);
+        try std.testing.expect(rep.findings.items.len >= 1);
+        try std.testing.expect(std.mem.endsWith(u8, rep.findings.items[0].path, "/Cargo.toml"));
+    }
+
+    // 7. `package.json` with non-string `license` (array or object) fails closed even if an MIT LICENSE file exists.
+    for ([_][]const u8{
+        "{\"name\":\"arr_pkg\",\"license\":[\"MIT\"]}\n",
+        "{\"name\":\"obj_pkg\",\"license\":{\"type\":\"MIT\"}}\n",
+    }, 0..) |pkg_json, idx| {
+        const sub = try std.fmt.allocPrint(alloc, "npm_non_str_{d}", .{idx});
+        defer alloc.free(sub);
+        try tmp.dir.createDirPath(io, sub);
+        const pj_rel = try std.fmt.allocPrint(alloc, "{s}/package.json", .{sub});
+        defer alloc.free(pj_rel);
+        const lic_rel = try std.fmt.allocPrint(alloc, "{s}/LICENSE", .{sub});
+        defer alloc.free(lic_rel);
+        try tmp.dir.writeFile(io, .{ .sub_path = pj_rel, .data = pkg_json });
+        try tmp.dir.writeFile(io, .{ .sub_path = lic_rel, .data = mit_body });
+        const dpath = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, sub });
+        defer alloc.free(dpath);
+        var dh = try store_mod.Dir.openPath(alloc, dpath);
+        defer dh.close();
+        var rep = try license.checkPackageLicense(alloc, io, &dh, true, null);
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+        try std.testing.expect(rep.block_reason != null and
+            std.mem.indexOf(u8, rep.block_reason.?, "not a string") != null);
+    }
+}
+
+test "#496: patcher.zig R9 rule id on TooLarge and CR before tab in parseHeaderPath" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // 8. `mapDiagErr` sets rule id `R9` when a patch target exceeds `MAX_TARGET_BYTES` (32 MiB).
+    {
+        try tmp.dir.createDirPath(io, "pkg_big");
+        const big_path = try std.fmt.allocPrintSentinel(alloc, "{s}/pkg_big/big.txt", .{root}, 0);
+        defer alloc.free(big_path);
+        const fd = try std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            big_path,
+            .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+            0o644,
+        );
+        defer _ = std.c.close(fd);
+        const c_trunc = struct {
+            extern "c" fn ftruncate(fildes: std.posix.fd_t, length: std.c.off_t) c_int;
+        };
+        try std.testing.expectEqual(@as(c_int, 0), c_trunc.ftruncate(fd, 32 * 1024 * 1024 + 1));
+
+        const pkg_big_dir = try std.fmt.allocPrint(alloc, "{s}/pkg_big", .{root});
+        defer alloc.free(pkg_big_dir);
+        const diff_big =
+            \\--- a/big.txt
+            \\+++ b/big.txt
+            \\@@ -1,1 +1,1 @@
+            \\-old
+            \\+new
+            \\
+        ;
+        var diag: patcher.Diagnostic = .{};
+        try std.testing.expectError(
+            patcher.PatchError.TooLarge,
+            patcher.applyUnifiedDiffTextDiag(alloc, io, pkg_big_dir, diff_big, &diag),
+        );
+        try std.testing.expectEqualStrings("R9", diag.ruleId());
+    }
+
+    // 9. `parseHeaderPath` strips a `\r` immediately before the `\t<timestamp>` separator.
+    {
+        try tmp.dir.createDirPath(io, "pkg_crtab");
+        try tmp.dir.writeFile(io, .{ .sub_path = "pkg_crtab/f.txt", .data = "old\n" });
+        const pkg_cr_dir = try std.fmt.allocPrint(alloc, "{s}/pkg_crtab", .{root});
+        defer alloc.free(pkg_cr_dir);
+        const diff_cr_tab =
+            "--- a/f.txt\r\t2026-01-01 00:00:00\n" ++
+            "+++ b/f.txt\r\t2026-01-01 00:00:01\n" ++
+            "@@ -1,1 +1,1 @@\n" ++
+            "-old\n" ++
+            "+new\n";
+        var diag: patcher.Diagnostic = .{};
+        try patcher.applyUnifiedDiffTextDiag(alloc, io, pkg_cr_dir, diff_cr_tab, &diag);
+        const got = try tmp.dir.readFileAlloc(io, "pkg_crtab/f.txt", alloc, .limited(64));
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("new\n", got);
+    }
+}
+
+test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env map" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("QPK_DEVICE", "my-gpu");
+
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, &env);
+    defer probe.deinit(alloc);
+    try std.testing.expectEqualStrings("my-gpu", probe.device.?);
+    try std.testing.expectEqualStrings("my-gpu", probe.device_id.?);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
