@@ -348,6 +348,10 @@ pub const Args = struct {
     script_env: ?*const std.process.Environ.Map = null,
     /// Test-only deadline override (ignored in non-test builds).
     test_deadline_ms: ?u64 = null,
+    /// Test-only: arm `test_deadline_ms` after the child writes its first stdout byte
+    /// (ignored in non-test builds). Lets timeout tests wait on a child readiness handshake
+    /// before the deadline clock begins, eliminating spawn-latency races.
+    test_deadline_after_stdout: bool = false,
 };
 
 pub const UrlProto = enum {
@@ -859,6 +863,7 @@ fn spawnAndRun(
     stdout_mode: StdoutMode,
     max_entries: usize,
     deadline_ms: ?u64,
+    defer_deadline_until_stdout: bool,
     out_status: ?*Status,
 ) Error!RunResult {
     const child_cwd: std.process.Child.Cwd = switch (cwd) {
@@ -887,8 +892,11 @@ fn spawnAndRun(
     if (child.stderr) |f| setNonBlocking(f.handle);
 
     const start_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
-    const deadline_ns: ?i96 = if (deadline_ms) |ms|
-        start_ns + @as(i96, ms) * std.time.ns_per_ms
+    var waiting_for_stdout_ready = builtin.is_test and defer_deadline_until_stdout and deadline_ms != null;
+    // Bounded safety cap while awaiting the child's readiness byte so a wedged test child cannot hang.
+    const ready_handshake_cap_ms: u64 = 10_000;
+    var deadline_ns: ?i96 = if (deadline_ms) |ms|
+        start_ns + @as(i96, if (waiting_for_stdout_ready) @max(ms, ready_handshake_cap_ms) else ms) * std.time.ns_per_ms
     else
         null;
 
@@ -989,6 +997,11 @@ fn spawnAndRun(
                 while (true) {
                     const n_rc = std.c.read(child.stdout.?.handle, &scratch, scratch.len);
                     if (n_rc > 0) {
+                        if (builtin.is_test and waiting_for_stdout_ready) {
+                            waiting_for_stdout_ready = false;
+                            deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds +
+                                @as(i96, deadline_ms.?) * std.time.ns_per_ms;
+                        }
                         const chunk = scratch[0..@intCast(n_rc)];
                         switch (stdout_mode) {
                             .discard => {},
@@ -1373,6 +1386,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         effective_stdout_mode,
         effective_max_entries,
         deadline_ms,
+        builtin.is_test and args.test_deadline_after_stdout and args.test_deadline_ms != null,
         args.out_status,
     );
 }
