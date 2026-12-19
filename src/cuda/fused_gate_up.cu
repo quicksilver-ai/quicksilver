@@ -18,7 +18,7 @@ extern "C" __global__ void qs_llm_fused_gate_up_bf16(
         const float sigmoid = (g < 0 ? e : 1.0f) / (1.0f + e);
         activation = g < -80.0f ? 0.0f : g * sigmoid;
     } else {
-        // Match the bounded tanh approximation in qs_llm.metal.
+        // Match the bounded tanh approximation in packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp.
         const float x = fminf(20.0f, fmaxf(-20.0f, g));
         const float c = 0.7978845608f * (x + 0.044715f * x * x * x);
         activation = 0.5f * g * (1.0f + tanhf(fminf(15.0f, fmaxf(-15.0f, c))));

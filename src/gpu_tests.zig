@@ -8200,8 +8200,16 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
 
         try std.testing.expectEqualSlices(u16, ref_out, out.hostSlice(u16).?);
     }
+}
 
-    // 4. fusedSwiglu & fusedGeglu (M=5, I=300 non-multiple of 256): parity vs qs.llm_ref + repeat determinism.
+test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, moeRouteTopK)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 16 * 1024 * 1024);
+    defer arena.deinit();
+    var rng: u64 = 0x5152_0002;
+
+    // 1. fusedSwiglu & fusedGeglu (M=5, I=300 non-multiple of 256): parity vs qs.llm_ref + repeat determinism.
     {
         const M: usize = 5;
         const I: usize = 300;
@@ -8251,7 +8259,7 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         try std.testing.expectEqualSlices(u16, first_ge, out_ge.hostSlice(u16).?);
     }
 
-    // 6. moeRouteTopK (softmax f32, sigmoid+bias f32, softmax bf16_out): exact IDs, weight parity, repeat determinism.
+    // 2. moeRouteTopK (softmax f32, sigmoid+bias f32, softmax bf16_out): exact IDs, weight parity, repeat determinism.
     {
         const M: usize = 4;
         const E: usize = 128;
@@ -8318,21 +8326,29 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
             try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 2e-2);
         }
 
-        // Repeat determinism across all 3 MoE router dispatches.
+        // Repeat determinism across all 3 MoE router dispatches (softmax f32, sigmoid+bias f32, softmax bf16).
         const first_w_sm = try std.testing.allocator.alloc(u32, M * K);
         defer std.testing.allocator.free(first_w_sm);
         for (w_f32.hostSlice(f32).?, first_w_sm) |v, *dst| dst.* = @bitCast(v);
+        const first_w_sig = try std.testing.allocator.alloc(u32, M * K);
+        defer std.testing.allocator.free(first_w_sig);
+        for (w_sig.hostSlice(f32).?, first_w_sig) |v, *dst| dst.* = @bitCast(v);
         const first_w_bf = try std.testing.allocator.dupe(u16, w_bf16.hostSlice(u16).?);
         defer std.testing.allocator.free(first_w_bf);
         @memset(w_f32.hostSlice(f32).?, 0);
+        @memset(w_sig.hostSlice(f32).?, 0);
         @memset(w_bf16.hostSlice(u16).?, 0);
         var cb2 = try ctx.beginCommandBuffer(true);
         var enc2 = try cb2.beginCompute();
         try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc2, logits, null, ids_f32, w_f32, cfg_sm);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc2, logits, bias, ids_sig, w_sig, cfg_sig);
         try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc2, logits, null, ids_bf16, w_bf16, cfg_sm);
         enc2.end();
         _ = try cb2.commitAndWait();
         for (w_f32.hostSlice(f32).?, first_w_sm) |v, exp_bits| {
+            try std.testing.expectEqual(exp_bits, @as(u32, @bitCast(v)));
+        }
+        for (w_sig.hostSlice(f32).?, first_w_sig) |v, exp_bits| {
             try std.testing.expectEqual(exp_bits, @as(u32, @bitCast(v)));
         }
         try std.testing.expectEqualSlices(u16, first_w_bf, w_bf16.hostSlice(u16).?);

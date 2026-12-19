@@ -103,21 +103,11 @@ typedef long               qs_i64;
 // Exact-attribute Metal parameter macros for verbatim-AIR portable kernels (empty on CUDA/HIP).
 #define QS_METAL_GRID2_ATTRS \
     , uint2 qs_gid2 [[thread_position_in_grid]]
-#define QS_METAL_GRID3_ATTRS \
-    , uint3 qs_gid3 [[thread_position_in_grid]]
 #define QS_METAL_TG1_TID_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
     , uint qs_tflat [[thread_index_in_threadgroup]]
 #define QS_METAL_TG1_LANE_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
-    , uint qs_lane [[thread_index_in_simdgroup]]
-#define QS_METAL_TG1_TID_LANE_SG_ATTRS \
-    , uint qs_tg1 [[threadgroup_position_in_grid]] \
-    , uint qs_tflat [[thread_index_in_threadgroup]] \
-    , uint qs_lane [[thread_index_in_simdgroup]] \
-    , uint qs_sgi [[simdgroup_index_in_threadgroup]]
-#define QS_METAL_TG2_LANE_ATTRS \
-    , uint2 qs_tg2 [[threadgroup_position_in_grid]] \
     , uint qs_lane [[thread_index_in_simdgroup]]
 #define QS_METAL_TG3_LANE_ATTRS \
     , uint3 qs_tg3 [[threadgroup_position_in_grid]] \
@@ -129,26 +119,17 @@ typedef long               qs_i64;
 #define QS_BLOCK_IDX_Z()      (qs_tgid3.z)
 #define QS_THREAD_IDX_X()     (qs_tid3.x)
 #define QS_THREAD_IDX_Y()     (qs_tid3.y)
-#define QS_THREAD_IDX_Z()     (qs_tid3.z)
 #define QS_THREAD_IDX_FLAT()  (qs_tflat)
 #define QS_BLOCK_DIM_X()      (qs_lsize3.x)
 #define QS_BLOCK_DIM_Y()      (qs_lsize3.y)
-#define QS_BLOCK_DIM_Z()      (qs_lsize3.z)
 #define QS_HW_LANE_ID()       (qs_lane)
 #define QS_HW_WARP_ID()       (qs_sgi)
 #define QS_GRID2_X()          (qs_gid2.x)
 #define QS_GRID2_Y()          (qs_gid2.y)
-#define QS_GRID3_X()          (qs_gid3.x)
-#define QS_GRID3_Y()          (qs_gid3.y)
-#define QS_GRID3_Z()          (qs_gid3.z)
 #define QS_TG1_IDX()          (qs_tg1)
-#define QS_TG2_X()            (qs_tg2.x)
-#define QS_TG2_Y()            (qs_tg2.y)
 #define QS_TG3_X()            (qs_tg3.x)
 #define QS_TG3_Y()            (qs_tg3.y)
 #define QS_TG3_Z()            (qs_tg3.z)
-#define QS_HW_SUBGROUP_LANE() (qs_lane)
-#define QS_HW_SUBGROUP_ID()   (qs_sgi)
 
 // Explicit memory fence & barrier scopes (true device-scope fence + workgroup barrier everywhere).
 #define QS_FENCE_TG()    atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup)
@@ -179,7 +160,8 @@ QS_FUNC QS_FORCEINLINE float  qs_fma(float a, float b, float c) { return metal::
 QS_FUNC QS_FORCEINLINE float  qs_rsqrt_precise(float x) { return 1.0f / metal::precise::sqrt(x); }
 // Hardware precise reciprocal sqrt: metal::precise::rsqrt(x) on Metal (may differ by <=1 ULP from 1/sqrt(x)); falls back to 1.0f / sqrt(x) elsewhere.
 QS_FUNC QS_FORCEINLINE float  qs_hw_precise_rsqrt_f32(float x) { return metal::precise::rsqrt(x); }
-// Fast hardware transcendentals on Metal (metal::{rsqrt,exp,cos,sin}); precise equivalents on non-Metal.
+// Metal transcendentals: `metal::{rsqrt,exp,tanh,cos,sin}` follow compile math mode (precise under Safe);
+// `metal::fast::exp` is explicitly fast. Non-Metal freestanding deletes transcendentals.
 QS_FUNC QS_FORCEINLINE float  qs_rsqrt_f32(float x) { return metal::rsqrt(x); }
 QS_FUNC QS_FORCEINLINE float  qs_exp_f32(float x) { return metal::exp(x); }
 QS_FUNC QS_FORCEINLINE float  qs_fast_exp_f32(float x) { return metal::fast::exp(x); }
@@ -225,25 +207,15 @@ typedef long long          qs_i64;
 #define QS_METAL_MIN_ATTRS
 #define QS_METAL_MIN_PASS_ATTRS
 #define QS_METAL_GRID2_ATTRS
-#define QS_METAL_GRID3_ATTRS
 #define QS_METAL_TG1_TID_ATTRS
 #define QS_METAL_TG1_LANE_ATTRS
-#define QS_METAL_TG1_TID_LANE_SG_ATTRS
-#define QS_METAL_TG2_LANE_ATTRS
 #define QS_METAL_TG3_LANE_ATTRS
 #define QS_GRID2_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_GRID2_Y()          (QS_BLOCK_IDX_Y() * QS_BLOCK_DIM_Y() + QS_THREAD_IDX_Y())
-#define QS_GRID3_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
-#define QS_GRID3_Y()          (QS_BLOCK_IDX_Y() * QS_BLOCK_DIM_Y() + QS_THREAD_IDX_Y())
-#define QS_GRID3_Z()          (QS_BLOCK_IDX_Z() * QS_BLOCK_DIM_Z() + QS_THREAD_IDX_Z())
 #define QS_TG1_IDX()          (QS_BLOCK_IDX_X())
-#define QS_TG2_X()            (QS_BLOCK_IDX_X())
-#define QS_TG2_Y()            (QS_BLOCK_IDX_Y())
 #define QS_TG3_X()            (QS_BLOCK_IDX_X())
 #define QS_TG3_Y()            (QS_BLOCK_IDX_Y())
 #define QS_TG3_Z()            (QS_BLOCK_IDX_Z())
-#define QS_HW_SUBGROUP_LANE() (QS_LANE_ID())
-#define QS_HW_SUBGROUP_ID()   (QS_WARP_ID())
 #define QS_GLOBAL_PTR(T)       T*
 #define QS_GLOBAL_CONST_PTR(T) const T*
 #define QS_CONST_PTR(T)        const T*
@@ -269,10 +241,8 @@ typedef long long          qs_i64;
 #define QS_BLOCK_IDX_Z()      ((qs_u32)blockIdx.z)
 #define QS_THREAD_IDX_X()     ((qs_u32)threadIdx.x)
 #define QS_THREAD_IDX_Y()     ((qs_u32)threadIdx.y)
-#define QS_THREAD_IDX_Z()     ((qs_u32)threadIdx.z)
 #define QS_BLOCK_DIM_X()      ((qs_u32)blockDim.x)
 #define QS_BLOCK_DIM_Y()      ((qs_u32)blockDim.y)
-#define QS_BLOCK_DIM_Z()      ((qs_u32)blockDim.z)
 #define QS_THREAD_IDX_FLAT()  (QS_THREAD_IDX_Y() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_HW_LANE_ID()       (QS_THREAD_IDX_FLAT() & 31u)
 #define QS_HW_WARP_ID()       (QS_THREAD_IDX_FLAT() >> 5u)
@@ -315,10 +285,8 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 #define QS_BLOCK_IDX_Z()      ((qs_u32)__nvvm_read_ptx_sreg_ctaid_z())
 #define QS_THREAD_IDX_X()     ((qs_u32)__nvvm_read_ptx_sreg_tid_x())
 #define QS_THREAD_IDX_Y()     ((qs_u32)__nvvm_read_ptx_sreg_tid_y())
-#define QS_THREAD_IDX_Z()     ((qs_u32)__nvvm_read_ptx_sreg_tid_z())
 #define QS_BLOCK_DIM_X()      ((qs_u32)__nvvm_read_ptx_sreg_ntid_x())
 #define QS_BLOCK_DIM_Y()      ((qs_u32)__nvvm_read_ptx_sreg_ntid_y())
-#define QS_BLOCK_DIM_Z()      ((qs_u32)__nvvm_read_ptx_sreg_ntid_z())
 #define QS_THREAD_IDX_FLAT()  (QS_THREAD_IDX_Y() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_HW_LANE_ID()       (QS_THREAD_IDX_FLAT() & 31u)
 #define QS_HW_WARP_ID()       (QS_THREAD_IDX_FLAT() >> 5u)
@@ -391,10 +359,8 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 #define QS_BLOCK_IDX_Z()      ((qs_u32)__builtin_amdgcn_workgroup_id_z())
 #define QS_THREAD_IDX_X()     ((qs_u32)__builtin_amdgcn_workitem_id_x())
 #define QS_THREAD_IDX_Y()     ((qs_u32)__builtin_amdgcn_workitem_id_y())
-#define QS_THREAD_IDX_Z()     ((qs_u32)__builtin_amdgcn_workitem_id_z())
 #define QS_BLOCK_DIM_X()      ((qs_u32)__builtin_amdgcn_workgroup_size_x())
 #define QS_BLOCK_DIM_Y()      ((qs_u32)__builtin_amdgcn_workgroup_size_y())
-#define QS_BLOCK_DIM_Z()      ((qs_u32)__builtin_amdgcn_workgroup_size_z())
 #define QS_THREAD_IDX_FLAT()  (QS_THREAD_IDX_Y() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_HW_LANE_ID()       (QS_THREAD_IDX_FLAT() & (QS_HW_WARP_SIZE - 1u))
 #define QS_HW_WARP_ID()       (QS_THREAD_IDX_FLAT() / QS_HW_WARP_SIZE)
@@ -482,10 +448,8 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 #define QS_BLOCK_IDX_Z()      0u
 #define QS_THREAD_IDX_X()     0u
 #define QS_THREAD_IDX_Y()     0u
-#define QS_THREAD_IDX_Z()     0u
 #define QS_BLOCK_DIM_X()      1u
 #define QS_BLOCK_DIM_Y()      1u
-#define QS_BLOCK_DIM_Z()      1u
 #define QS_THREAD_IDX_FLAT()  0u
 #define QS_HW_LANE_ID()       0u
 #define QS_HW_WARP_ID()       0u
@@ -548,7 +512,8 @@ QS_FUNC QS_FORCEINLINE float qs_rsqrt_precise(float x) {
 }
 // Hardware precise reciprocal sqrt: metal::precise::rsqrt on Metal, 1.0f / sqrt(x) on non-Metal.
 QS_FUNC QS_FORCEINLINE float qs_hw_precise_rsqrt_f32(float x) { return qs_rsqrt_precise(x); }
-// Fast hardware transcendentals on Metal (metal::{rsqrt,exp,cos,sin}); precise equivalents on non-Metal.
+// Metal transcendentals: `metal::{rsqrt,exp,tanh,cos,sin}` follow compile math mode (precise under Safe);
+// `metal::fast::exp` is explicitly fast. Non-Metal freestanding deletes transcendentals.
 QS_FUNC QS_FORCEINLINE float qs_rsqrt_f32(float x) { return qs_rsqrt_precise(x); }
 #if defined(__has_builtin)
 #  if __has_builtin(__builtin_amdgcn_cosf)
@@ -556,7 +521,7 @@ QS_FUNC QS_FORCEINLINE float qs_rsqrt_f32(float x) { return qs_rsqrt_precise(x);
 #  endif
 #endif
 QS_FUNC QS_FORCEINLINE float qs_clamp_f32(float x, float lo, float hi) {
-    return (x < lo) ? lo : ((x > hi) ? hi : x);
+    return (x < lo) ? lo : ((x > hi) ? hi : ((x == x) ? x : lo));
 }
 QS_FUNC QS_FORCEINLINE float qs_max_f32(float a, float b) {
     return qs_fmax(a, b);
@@ -564,7 +529,6 @@ QS_FUNC QS_FORCEINLINE float qs_max_f32(float a, float b) {
 QS_FUNC QS_FORCEINLINE qs_u32 qs_min_u32(qs_u32 a, qs_u32 b) {
     return (a < b) ? a : b;
 }
-#define QS_SIMD_BARRIER_TG() QS_BARRIER_TG()
 #if (defined(__CUDA_ARCH__) && !defined(__CUDACC_RTC__)) || (defined(__NVPTX__) && !defined(__CUDACC_RTC__)) || (defined(__HIP__) && defined(__AMDGCN__) && defined(QS_AMDGCN_REAL_DEVICE))
 // Option (c): Freestanding NVPTX (--nocudalib) and AMDGCN (-nogpulib) have no libdevice/ocml
 // math library. Refuse transcendental calls at compile time rather than silently lowering

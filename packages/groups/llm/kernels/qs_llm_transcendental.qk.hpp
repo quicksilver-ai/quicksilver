@@ -91,7 +91,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16(
     QS_PARAM(QsMoeRouteParams, p, 4)
     QS_METAL_TG1_LANE_ATTRS) {
     const qs_u32 tgid = QS_TG1_IDX();
-    const qs_u32 lane = QS_HW_SUBGROUP_LANE();
+    const qs_u32 lane = QS_HW_LANE_ID();
     if (tgid >= p.M) return;
     const qs_u32 E = p.E;
     QS_GLOBAL_CONST_PTR(qs_native_bf16) row = logits + (qs_u64)tgid * (qs_u64)E;
@@ -194,7 +194,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16_out_bf16(
     QS_PARAM(QsMoeRouteParams, p, 4)
     QS_METAL_TG1_LANE_ATTRS) {
     const qs_u32 tgid = QS_TG1_IDX();
-    const qs_u32 lane = QS_HW_SUBGROUP_LANE();
+    const qs_u32 lane = QS_HW_LANE_ID();
     if (tgid >= p.M) return;
     const qs_u32 E = p.E;
     QS_GLOBAL_CONST_PTR(qs_native_bf16) row = logits + (qs_u64)tgid * (qs_u64)E;

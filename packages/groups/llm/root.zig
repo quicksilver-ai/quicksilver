@@ -39,12 +39,6 @@ pub const GdnStepParams = extern struct {
     DV: u32,
 };
 
-pub const CombineParams = extern struct {
-    tokens: u32,
-    routes: u32,
-    width: u32,
-};
-
 pub const GateUpParams = extern struct {
     M: u32,
     I: u32,
@@ -73,11 +67,6 @@ comptime {
     if (@offsetOf(GdnStepParams, "H") != 4) @compileError("GdnStepParams.H offset mismatch");
     if (@offsetOf(GdnStepParams, "DK") != 8) @compileError("GdnStepParams.DK offset mismatch");
     if (@offsetOf(GdnStepParams, "DV") != 12) @compileError("GdnStepParams.DV offset mismatch");
-
-    if (@sizeOf(CombineParams) != 12) @compileError("CombineParams ABI size mismatch");
-    if (@offsetOf(CombineParams, "tokens") != 0) @compileError("CombineParams.tokens offset mismatch");
-    if (@offsetOf(CombineParams, "routes") != 4) @compileError("CombineParams.routes offset mismatch");
-    if (@offsetOf(CombineParams, "width") != 8) @compileError("CombineParams.width offset mismatch");
 
     if (@sizeOf(GateUpParams) != 16) @compileError("GateUpParams ABI size mismatch");
     if (@offsetOf(GateUpParams, "M") != 0) @compileError("GateUpParams.M offset mismatch");

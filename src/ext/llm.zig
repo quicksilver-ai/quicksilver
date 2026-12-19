@@ -1797,21 +1797,15 @@ fn dispatchCombineMetal(
     v: op_contract.Validated(MetalOnlyRoute, CombineDims),
 ) Error!void {
     if (v.dims.tokens == 0 or v.dims.width == 0) return;
-    const params: kg_llm.CombineParams = .{
-        .tokens = v.dims.tokens,
-        .routes = v.dims.routes,
-        .width = v.dims.width,
-    };
+    const dims = [_]u32{ v.dims.tokens, v.dims.routes, v.dims.width };
     const pso = try getGroupLlmPso(dev, cache, combine_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
-    const tg_x: u32 = @min(256, v.dims.width);
-    const grid_x: u32 = (v.dims.width + tg_x - 1) / tg_x;
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weights, 1);
     try enc.setTensor(out, 2);
-    try enc.setValue(kg_llm.CombineParams, &params, 3);
-    try enc.launchThreadgroups(ticket, .{ grid_x, v.dims.tokens, 1 }, .{ tg_x, 1, 1 });
+    try enc.setValue([3]u32, &dims, 3);
+    try enc.launchThreads(ticket, .{ dims[2], dims[0], 1 }, .{ @min(256, dims[2]), 1, 1 });
 }
 
 pub fn dispatchCombine(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, weights: Tensor, out: Tensor) Error!void {
