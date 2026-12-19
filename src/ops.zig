@@ -279,6 +279,15 @@ fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     return cache.getOrCompileBundle(dev, bundle);
 }
 
+fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle: KernelBundle = .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_ops.MATMUL_MLX_MSL,
+        .math_mode = .precise,
+    };
+    return cache.getOrCompileBundle(dev, bundle);
+}
+
 fn getFastOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
@@ -493,7 +502,7 @@ pub fn bf16DotProductMlx(
     if (a.dtype != .bfloat16 or b.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
     if (K == 0 or K > std.math.maxInt(i32)) return Error.InvalidShape;
     if (a.elemCount() < K or b.elemCount() < K or out.elemCount() < 1) return Error.InvalidShape;
-    const pso = try getOpPso(dev, cache, "qs_bf16_mlx_dot_product_bf16");
+    const pso = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_dot_product_bf16");
     const params: QsMlxDotParams = .{ .K = @intCast(K) };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -571,7 +580,7 @@ pub fn bf16GemvWideBatchedMlx(
         else => "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
     };
 
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name);
     const params: QsMlxGemvWideParams = .{
         .M = @intCast(M),
         .N = @intCast(N),
@@ -695,7 +704,7 @@ pub fn bf16GemvMlx(
         n_out_per_tgp = bm * sm * tm;
     }
 
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name);
     const params: QsMlxGemvParams = .{
         .in_vec_size = @intCast(in_vec_size),
         .out_vec_size = @intCast(out_vec_size),
@@ -757,7 +766,7 @@ pub fn bf16GemmNt(
         {
             return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_nk, y, null, true);
         }
-        const pso_mlx_m1 = try getOpPso(dev, cache, "qs_bf16_mlx_gemv_nt_m1_bf16");
+        const pso_mlx_m1 = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nt_m1_bf16");
         try enc.bindPipeline(ticket, pso_mlx_m1);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_nk, 1);
@@ -865,7 +874,7 @@ pub fn bf16GemmNn(
         {
             return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_kn, y, null, false);
         }
-        const pso_mlx_nn = try getOpPso(dev, cache, "qs_bf16_mlx_gemv_nn_bf16");
+        const pso_mlx_nn = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nn_bf16");
         try enc.bindPipeline(ticket, pso_mlx_nn);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_kn, 1);
