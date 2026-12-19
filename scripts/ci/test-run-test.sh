@@ -447,6 +447,23 @@ else
   fail "T5h leftover temp dirs" "pass=$left_pass fail=$left_fail sig=$left_sig"
 fi
 
+cat > "$TMP/t5i_sigpipe.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+set +e
+yes | head -n 1 >/dev/null
+ps0="\${PIPESTATUS[0]}"
+set -e
+echo "PIPE_RC=\$ps0"
+SH
+rc_5i=0; out_5i="$(/bin/bash "$RUN_TEST" "$TMP/t5i_sigpipe.sh" 2>&1)" || rc_5i=$?
+if [ "$rc_5i" -eq 0 ] && [ "$out_5i" = "PIPE_RC=141" ]; then
+  pass "T5i SIGPIPE stays default (yes | head -n 1 reports 141) with zero spurious job output"
+else
+  fail "T5i SIGPIPE preserved" "rc=$rc_5i out=$out_5i"
+fi
+
 # T6: live [[ ]] fixes (G12 check-mlx-abi.sh:7-8, G14 package-qpk.sh:15) fail closed on /bin/bash.
 MLX_FAKE="$TMP/mlx-c-fake"
 mkdir -p "$MLX_FAKE/mlx/c"

@@ -43,6 +43,7 @@ cleanup() {
 forward_signal() {
   local sig_rc="$1"
   if [ -n "$child_pid" ]; then
+    kill -TERM -- "-$child_pid" 2>/dev/null || true
     pkill -TERM -P "$child_pid" 2>/dev/null || true
     kill -TERM "$child_pid" 2>/dev/null || true
     wait "$child_pid" 2>/dev/null || true
@@ -64,12 +65,12 @@ runner_cmd='set -euo pipefail; qs_run_test_shell=1; qs_body=$(cat -- "$0"); eval
 builtin printf "done\n" > '"$(printf %q "$done_file")"
 
 set +e
-# Backgrounded jobs inherit SIG_IGN for SIGINT in non-interactive shells, which
-# bash cannot reset with `trap - INT`. Reset SIGINT to SIG_DFL before exec'ing
-# /bin/bash so the eval body receives and can trap SIGINT normally.
-python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv("/bin/bash", ["/bin/bash"] + sys.argv[1:])' \
-  -c "$runner_cmd" "$script_real" "$@" <&0 &
+# Monitor mode (`set -m`) keeps SIGINT at SIG_DFL for the backgrounded child
+# without leaving SIGPIPE ignored or invoking any PATH interpreter.
+set -m
+/bin/bash -c "$runner_cmd" "$script_real" "$@" <&0 &
 child_pid=$!
+set +m
 wait "$child_pid"
 rc=$?
 child_pid=""

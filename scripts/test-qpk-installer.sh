@@ -37,6 +37,13 @@ sign_release() (
 install_staged() {
   scripts/install-qpk.sh --release-dir "$release" --version "$version" "$@"
 }
+check_tool_versions() {
+  local dir="$1" qpk_out dev_out
+  qpk_out="$("$dir/qpk" --version 2>&1)"
+  dev_out="$("$dir/quickdevice" --version 2>&1)"
+  grep -Fq "qpk $version" <<< "$qpk_out"
+  grep -Fq "quickdevice $device" <<< "$dev_out"
+}
 expect_failure() {
   if install_staged "$@"; then echo "unexpected success: $case_name" >&2; exit 1; fi
   for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
@@ -161,8 +168,7 @@ QPK_INSTALL_DIR="$legacy_dir" QPK_INSTALL_FAULT=between_tool_renames run_expect_
 for tool in qpk quickdevice; do cmp "$work/$tool" "$legacy_dir/$tool"; done
 QPK_INSTALL_DIR="$legacy_dir" install_staged
 test ! -e "$legacy_dir/.qpk-generations/journal.json"
-grep -Fq "qpk $version" <<< "$("$legacy_dir/qpk" --version 2>&1)"
-grep -Fq "quickdevice $device" <<< "$("$legacy_dir/quickdevice" --version 2>&1)"
+check_tool_versions "$legacy_dir"
 
 # 2. Steady-state crash before and after the atomic current-generation swap.
 gen_before=$(readlink "$legacy_dir/.qpk-generations/current")
@@ -184,8 +190,7 @@ QPK_INSTALL_DIR="$legacy_dir" scripts/install-qpk.sh --recover
 test ! -e "$legacy_dir/.qpk-generations/journal.json"
 test "$(readlink "$legacy_dir/.qpk-generations/current")" = "$gen_after"
 test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
-grep -Fq "qpk $version" <<< "$("$legacy_dir/qpk" --version 2>&1)"
-grep -Fq "quickdevice $device" <<< "$("$legacy_dir/quickdevice" --version 2>&1)"
+check_tool_versions "$legacy_dir"
 
 # 3. Crash between tool links on a fresh install directory leaves no runnable partial pair.
 fresh_dir="$work/fresh bin with spaces"
@@ -199,8 +204,7 @@ test ! -L "$fresh_dir/qpk"
 test ! -L "$fresh_dir/quickdevice"
 test ! -e "$fresh_dir/.qpk-generations/journal.json"
 QPK_INSTALL_DIR="$fresh_dir" install_staged
-grep -Fq "qpk $version" <<< "$("$fresh_dir/qpk" --version 2>&1)"
-grep -Fq "quickdevice $device" <<< "$("$fresh_dir/quickdevice" --version 2>&1)"
+check_tool_versions "$fresh_dir"
 
 # 4. Concurrent writers serialize under .qpk-install.lock and leave one complete generation.
 lock_ready="$work/lock-ready"
@@ -238,5 +242,4 @@ wait "$w1"
 wait "$w2"
 test ! -e "$legacy_dir/.qpk-generations/journal.json"
 test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
-grep -Fq "qpk $version" <<< "$("$legacy_dir/qpk" --version 2>&1)"
-grep -Fq "quickdevice $device" <<< "$("$legacy_dir/quickdevice" --version 2>&1)"
+check_tool_versions "$legacy_dir"
