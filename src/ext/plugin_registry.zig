@@ -277,12 +277,13 @@ const KernelState = struct {
 
         if (self.findGroupIndex(desc.op_id, desc.contract_version.major, desc.backend)) |gi| {
             const grp = &self.groups.items[gi];
-            var owned = OwnedKernelEntry.cloneFrom(allocator, desc) catch return Error.OutOfMemory;
-            errdefer owned.deinit(allocator);
-            grp.entries.append(allocator, owned) catch return Error.OutOfMemory;
+            grp.entries.ensureUnusedCapacity(allocator, 1) catch return Error.OutOfMemory;
+            const owned = OwnedKernelEntry.cloneFrom(allocator, desc) catch return Error.OutOfMemory;
+            grp.entries.appendAssumeCapacity(owned);
             return;
         }
 
+        self.groups.ensureUnusedCapacity(allocator, 1) catch return Error.OutOfMemory;
         const owned_op = allocator.dupe(u8, desc.op_id) catch return Error.OutOfMemory;
         var grp: KernelGroup = .{
             .op_id = owned_op,
@@ -291,11 +292,10 @@ const KernelState = struct {
         };
         errdefer grp.deinit(allocator);
 
-        var owned = OwnedKernelEntry.cloneFrom(allocator, desc) catch return Error.OutOfMemory;
-        errdefer owned.deinit(allocator);
-        grp.entries.append(allocator, owned) catch return Error.OutOfMemory;
-
-        self.groups.append(allocator, grp) catch return Error.OutOfMemory;
+        grp.entries.ensureUnusedCapacity(allocator, 1) catch return Error.OutOfMemory;
+        const owned = OwnedKernelEntry.cloneFrom(allocator, desc) catch return Error.OutOfMemory;
+        grp.entries.appendAssumeCapacity(owned);
+        self.groups.appendAssumeCapacity(grp);
     }
 
     fn sealAll(

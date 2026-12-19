@@ -2042,3 +2042,103 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
     try std.testing.expect(shared.resolved_ok.load(.acquire) >= threads.len);
     try std.testing.expect(shared.saw_closed.load(.acquire) >= 1);
 }
+
+test "kernel groups: checkAllAllocationFailures across registerKernel, freeze, and resolveDispatchTable" {
+    const kg = qs.kernel_groups;
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const reg = try qs.ext.Registry.create(alloc);
+            defer {
+                reg.shutdown() catch {};
+                reg.deinit();
+            }
+
+            // 1. Create first group (`op_a`) with baseline entry.
+            try reg.registerKernel(.{
+                .op_id = "oom.op_a",
+                .contract_version = .{ .major = 1, .minor = 0 },
+                .backend = .metal,
+                .group_name = "oom_group",
+                .entry = .{
+                    .name = "base_a",
+                    .fallback = null,
+                    .target = .{ .endpoint = "metal" },
+                },
+                .bundle = .{
+                    .fn_name_z = "oom_op_a_base",
+                    .msl_source = "kernel void oom_op_a_base() {}",
+                    .math_mode = .precise,
+                },
+            });
+
+            // 2. Append specialized entry into existing group (`op_a`) with fallback.
+            try reg.registerKernel(.{
+                .op_id = "oom.op_a",
+                .contract_version = .{ .major = 1, .minor = 1 },
+                .backend = .metal,
+                .group_name = "oom_group",
+                .entry = .{
+                    .name = "fast_a",
+                    .fallback = "base_a",
+                    .target = .{ .vendor = .apple, .endpoint = "metal" },
+                },
+                .bundle = .{
+                    .fn_name_z = "oom_op_a_fast",
+                    .msl_source = "kernel void oom_op_a_fast() {}",
+                    .math_mode = .fast,
+                },
+            });
+
+            // 3. Create second group (`op_b`) to exercise multi-group growth and sealing.
+            try reg.registerKernel(.{
+                .op_id = "oom.op_b",
+                .contract_version = .{ .major = 1, .minor = 0 },
+                .backend = .metal,
+                .group_name = "oom_group",
+                .entry = .{
+                    .name = "base_b",
+                    .fallback = null,
+                    .target = .{ .endpoint = "metal" },
+                },
+                .bundle = .{
+                    .fn_name_z = "oom_op_b_base",
+                    .msl_source = "kernel void oom_op_b_base() {}",
+                    .math_mode = .precise,
+                },
+            });
+
+            // 4. Freeze (seals all groups via devmatch.seal).
+            try reg.freeze();
+
+            // 5. Resolve DispatchTable and format startup log.
+            const prof: kg.devmatch.MatchProfile = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            };
+            const reqs = [_]kg.OpRequirement{
+                .{ .op_id = "oom.op_a", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+                .{ .op_id = "oom.op_b", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+            };
+            const table = try reg.resolveDispatchTable(alloc, .{
+                .device = &prof,
+                .explicit_endpoint = null,
+                .requirements = &reqs,
+                .recipe_pins = &.{},
+            });
+            defer table.deinit();
+
+            const k0 = try table.get(0);
+            try std.testing.expectEqualStrings("fast_a", k0.entry_name);
+            const k1 = try table.get(1);
+            try std.testing.expectEqualStrings("base_b", k1.entry_name);
+
+            const log_str = try table.formatStartupLog(alloc);
+            defer alloc.free(log_str);
+            try std.testing.expect(std.mem.indexOf(u8, log_str, "oom.op_a") != null);
+
+            try table.release();
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+}
