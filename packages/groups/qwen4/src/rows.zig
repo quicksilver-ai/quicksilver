@@ -18,6 +18,7 @@ const h = @import("harness.zig");
 const ctl = @import("controls.zig");
 const cand1b = @import("candidates_pr1b.zig");
 const pr2 = @import("candidates_pr2.zig");
+const pr3a = @import("candidates_pr3a.zig");
 
 pub fn Rows(comptime Runner: type) type {
     // Parity tests both `.normal` and `.wide` dynamic ranges (0-ULP bit-exactness, ~8s total).
@@ -115,75 +116,105 @@ pub fn Rows(comptime Runner: type) type {
         }
 
         // ── 2. LIN-01: rotateH8X + gemvH8PreRotated (served FAST=4) ──────────
+        pub const Lin01Part = enum { all, rotate, gemv };
+
         pub fn runLin01(allocator: std.mem.Allocator) !void {
-            try Runner.beginRow("LIN-01");
+            try runLin01Part(allocator, .all);
+        }
+
+        pub fn runLin01Part(allocator: std.mem.Allocator, comptime part: Lin01Part) !void {
+            if (comptime part == .all) {
+                try Runner.beginRow("LIN-01");
+            } else if (comptime part == .rotate) {
+                try Runner.beginRowSlice("LIN-01-rot", "LIN-01", "LIN-01/rotate_");
+            } else {
+                try Runner.beginRowSlice("LIN-01-gemv", "LIN-01", "LIN-01/gemv_");
+            }
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
 
             var seed_idx: u64 = 0;
 
             // Part A: rotateH8X at served K in {1024, 2048, 4096}, M in {1, 8, 16}
-            for ([_]i32{ 1024, 2048, 4096 }) |k_dim| {
-                for ([_]i32{ 1, 8, 16 }) |m_rows| {
-                    for (active_dists) |dist| {
-                        seed_idx += 1;
-                        var x = try h.makeBf16(qctx.dev, &.{ m_rows, k_dim }, 0x101_0000 +% seed_idx * 17, dist);
-                        defer x.deinit();
-                        var oa = try h.allocZeroOut(qctx.dev, &.{ m_rows, k_dim }, .bfloat16);
-                        defer oa.deinit();
-                        var ob = try h.allocZeroOut(qctx.dev, &.{ m_rows, k_dim }, .bfloat16);
-                        defer ob.deinit();
+            if (comptime part != .gemv) {
+                inline for (.{
+                .{ .k = @as(i32, 1024), .m = @as(i32, 1), .otag = "rotate_M1_K1024" },
+                .{ .k = @as(i32, 1024), .m = @as(i32, 8), .otag = "rotate_M8_K1024" },
+                .{ .k = @as(i32, 1024), .m = @as(i32, 16), .otag = "rotate_M16_K1024" },
+                .{ .k = @as(i32, 2048), .m = @as(i32, 1), .otag = "rotate_M1_K2048" },
+                .{ .k = @as(i32, 2048), .m = @as(i32, 8), .otag = "rotate_M8_K2048" },
+                .{ .k = @as(i32, 2048), .m = @as(i32, 16), .otag = "rotate_M16_K2048" },
+                .{ .k = @as(i32, 4096), .m = @as(i32, 1), .otag = "rotate_M1_K4096" },
+                .{ .k = @as(i32, 4096), .m = @as(i32, 8), .otag = "rotate_M8_K4096" },
+                .{ .k = @as(i32, 4096), .m = @as(i32, 16), .otag = "rotate_M16_K4096" },
+            }) |rs| {
+                const owner = comptime pr3a.fus2Pr3aOwner("LIN-01", rs.otag);
+                const k_dim = rs.k;
+                const m_rows = rs.m;
+                for (active_dists) |dist| {
+                    seed_idx += 1;
+                    var x = try h.makeBf16(qctx.dev, &.{ m_rows, k_dim }, 0x101_0000 +% seed_idx * 17, dist);
+                    defer x.deinit();
+                    var oa = try h.allocZeroOut(qctx.dev, &.{ m_rows, k_dim }, .bfloat16);
+                    defer oa.deinit();
+                    var ob = try h.allocZeroOut(qctx.dev, &.{ m_rows, k_dim }, .bfloat16);
+                    defer ob.deinit();
 
-                        const Ctx = struct {
-                            alloc: std.mem.Allocator,
-                            q: *qs.Context,
-                            x: qs.Tensor,
-                            oa: h.OwnedTensor,
-                            ob: h.OwnedTensor,
-                            m: i32,
-                            k: i32,
-                            fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
-                                try ctl.launchRotateH8X(p.alloc, p.q.dev, &p.q.pipelines, e, p.x, p.oa.tensor, p.m, p.k);
-                            }
-                            fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
+                    const Ctx = struct {
+                        alloc: std.mem.Allocator,
+                        q: *qs.Context,
+                        x: qs.Tensor,
+                        oa: h.OwnedTensor,
+                        ob: h.OwnedTensor,
+                        m: i32,
+                        k: i32,
+                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
+                            try ctl.launchRotateH8X(p.alloc, p.q.dev, &p.q.pipelines, e, p.x, p.oa.tensor, p.m, p.k);
+                        }
+                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
+                            if (comptime owner == .fused_dag) {
+                                try pr3a.launchDagLin01Rotate(@intCast(k_dim), p.q.dev, &p.q.pipelines, e, p.x, p.ob.tensor, @intCast(p.m));
+                            } else {
                                 try ctl.launchRotateH8X(p.alloc, p.q.dev, &p.q.pipelines, e, p.x, p.ob.tensor, p.m, p.k);
                             }
-                            fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                            fn runB(p: *@This()) anyerror!void {
-                                try h.candidateStubSubmit("LIN-01/rot", p, struct {
-                                    fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                    const P = @TypeOf(p.*);
-                                }.go);
-                            }
-                            fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
-                        };
-                        var c: Ctx = .{ .alloc = allocator, .q = &qctx, .x = x.tensor, .oa = oa, .ob = ob, .m = m_rows, .k = k_dim };
-                        var kbuf: [96]u8 = undefined;
-                        const key = try std.fmt.bufPrint(&kbuf, "LIN-01/rotate_M{d}_K{d}_{s}", .{ m_rows, k_dim, dist.tag() });
+                        }
+                        fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
+                        fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
+                    };
+                    var c: Ctx = .{ .alloc = allocator, .q = &qctx, .x = x.tensor, .oa = oa, .ob = ob, .m = m_rows, .k = k_dim };
+                    var kbuf: [96]u8 = undefined;
+                    const key = try std.fmt.bufPrint(&kbuf, "LIN-01/rotate_M{d}_K{d}_{s}", .{ m_rows, k_dim, dist.tag() });
+                    if (comptime owner == .fused_dag) {
+                        try Runner.runCandidatePair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    } else {
                         try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
                     }
                 }
             }
+            }
 
             // Part B: gemvH8PreRotated at all served Qwen4 shapes under FAST=4
-            for ([_]struct { tag: []const u8, m: i32, n: i32, k: i32, row_scale: bool }{
-                .{ .tag = "qkvi_b256f", .m = 1, .n = 9856, .k = 2048, .row_scale = false },
-                .{ .tag = "qkvi_b256f", .m = 8, .n = 9856, .k = 2048, .row_scale = false },
-                .{ .tag = "qkvi_b256f", .m = 16, .n = 9856, .k = 2048, .row_scale = false },
-                .{ .tag = "qkvz_b256f", .m = 1, .n = 12288, .k = 2048, .row_scale = false },
-                .{ .tag = "qkvz_b256f", .m = 8, .n = 12288, .k = 2048, .row_scale = false },
-                .{ .tag = "qkvz_b256f", .m = 16, .n = 12288, .k = 2048, .row_scale = false },
-                .{ .tag = "oproj_b256f", .m = 1, .n = 2048, .k = 4096, .row_scale = false },
-                .{ .tag = "oproj_b256f", .m = 8, .n = 2048, .k = 4096, .row_scale = false },
-                .{ .tag = "oproj_b256f", .m = 16, .n = 2048, .k = 4096, .row_scale = false },
-                .{ .tag = "oproj_rf", .m = 1, .n = 2048, .k = 4096, .row_scale = true },
-                .{ .tag = "oproj_rf", .m = 8, .n = 2048, .k = 4096, .row_scale = true },
-                .{ .tag = "ple_kv_b256f", .m = 1, .n = 10240, .k = 1024, .row_scale = false },
-                .{ .tag = "ple_kv_b256f", .m = 8, .n = 10240, .k = 1024, .row_scale = false },
-                .{ .tag = "ple_kv_b256f", .m = 16, .n = 10240, .k = 1024, .row_scale = false },
-                .{ .tag = "mtp_fc_b256f", .m = 1, .n = 2048, .k = 2048, .row_scale = false },
-                .{ .tag = "mtp_fc_b256f", .m = 2, .n = 2048, .k = 2048, .row_scale = false },
+            if (comptime part != .rotate) {
+                inline for (.{
+                .{ .tag = "qkvi_b256f", .otag = "qkvi_b256f_M1", .m = @as(i32, 1), .n = @as(i32, 9856), .k = @as(i32, 2048), .row_scale = false },
+                .{ .tag = "qkvi_b256f", .otag = "qkvi_b256f_M8", .m = @as(i32, 8), .n = @as(i32, 9856), .k = @as(i32, 2048), .row_scale = false },
+                .{ .tag = "qkvi_b256f", .otag = "qkvi_b256f_M16", .m = @as(i32, 16), .n = @as(i32, 9856), .k = @as(i32, 2048), .row_scale = false },
+                .{ .tag = "qkvz_b256f", .otag = "qkvz_b256f_M1", .m = @as(i32, 1), .n = @as(i32, 12288), .k = @as(i32, 2048), .row_scale = false },
+                .{ .tag = "qkvz_b256f", .otag = "qkvz_b256f_M8", .m = @as(i32, 8), .n = @as(i32, 12288), .k = @as(i32, 2048), .row_scale = false },
+                .{ .tag = "qkvz_b256f", .otag = "qkvz_b256f_M16", .m = @as(i32, 16), .n = @as(i32, 12288), .k = @as(i32, 2048), .row_scale = false },
+                .{ .tag = "oproj_b256f", .otag = "oproj_b256f_M1", .m = @as(i32, 1), .n = @as(i32, 2048), .k = @as(i32, 4096), .row_scale = false },
+                .{ .tag = "oproj_b256f", .otag = "oproj_b256f_M8", .m = @as(i32, 8), .n = @as(i32, 2048), .k = @as(i32, 4096), .row_scale = false },
+                .{ .tag = "oproj_b256f", .otag = "oproj_b256f_M16", .m = @as(i32, 16), .n = @as(i32, 2048), .k = @as(i32, 4096), .row_scale = false },
+                .{ .tag = "oproj_rf", .otag = "oproj_rf_M1", .m = @as(i32, 1), .n = @as(i32, 2048), .k = @as(i32, 4096), .row_scale = true },
+                .{ .tag = "oproj_rf", .otag = "oproj_rf_M8", .m = @as(i32, 8), .n = @as(i32, 2048), .k = @as(i32, 4096), .row_scale = true },
+                .{ .tag = "ple_kv_b256f", .otag = "ple_kv_b256f_M1", .m = @as(i32, 1), .n = @as(i32, 10240), .k = @as(i32, 1024), .row_scale = false },
+                .{ .tag = "ple_kv_b256f", .otag = "ple_kv_b256f_M8", .m = @as(i32, 8), .n = @as(i32, 10240), .k = @as(i32, 1024), .row_scale = false },
+                .{ .tag = "ple_kv_b256f", .otag = "ple_kv_b256f_M16", .m = @as(i32, 16), .n = @as(i32, 10240), .k = @as(i32, 1024), .row_scale = false },
+                .{ .tag = "mtp_fc_b256f", .otag = "mtp_fc_b256f_M1", .m = @as(i32, 1), .n = @as(i32, 2048), .k = @as(i32, 2048), .row_scale = false },
+                .{ .tag = "mtp_fc_b256f", .otag = "mtp_fc_b256f_M2", .m = @as(i32, 2), .n = @as(i32, 2048), .k = @as(i32, 2048), .row_scale = false },
             }) |gs| {
+                const owner = comptime pr3a.fus2Pr3aOwner("LIN-01", gs.otag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
                     var xr = try h.makeBf16(qctx.dev, &.{ gs.m, gs.k }, 0x101_5000 +% seed_idx * 19, dist);
@@ -218,24 +249,34 @@ pub fn Rows(comptime Runner: type) type {
                             try ctl.launchGemvH8PreRotatedServed(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.wq, p.ws, p.oa.tensor, p.m, p.n, p.k, p.nsg, p.row_scale);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchGemvH8PreRotatedServed(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.wq, p.ws, p.ob.tensor, p.m, p.n, p.k, p.nsg, p.row_scale);
+                            if (comptime owner == .fused_dag) {
+                                try pr3a.launchDagLin01Gemv(@intCast(gs.m), @intCast(gs.n), @intCast(gs.k), gs.row_scale, p.q.dev, &p.q.pipelines, e, p.xr, p.wq, p.ws, p.ob.tensor);
+                            } else {
+                                try ctl.launchGemvH8PreRotatedServed(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.wq, p.ws, p.ob.tensor, p.m, p.n, p.k, p.nsg, p.row_scale);
+                            }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            try h.candidateStubSubmit("LIN-01/gemv", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
                     };
                     var c: Ctx = .{ .alloc = allocator, .q = &qctx, .xr = xr.tensor, .wq = wq.tensor, .ws = ws.tensor, .oa = oa, .ob = ob, .m = gs.m, .n = gs.n, .k = gs.k, .nsg = nsg, .row_scale = gs.row_scale };
                     var kbuf: [112]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "LIN-01/gemv_{s}_M{d}_N{d}_K{d}_fast4_{s}", .{ gs.tag, gs.m, gs.n, gs.k, dist.tag() });
-                    try Runner.runPair(key, if (gs.row_scale) "hint8_rf" else "hint8_b256f", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    if (comptime owner == .fused_dag) {
+                        try Runner.runCandidatePair(key, if (gs.row_scale) "hint8_rf" else "hint8_b256f", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    } else {
+                        try Runner.runPair(key, if (gs.row_scale) "hint8_rf" else "hint8_b256f", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    }
                 }
             }
-            try Runner.endRow("LIN-01");
+            }
+            if (comptime part == .all) {
+                try Runner.endRow("LIN-01");
+            } else if (comptime part == .rotate) {
+                try Runner.endRowSlice("LIN-01", "LIN-01/rotate_");
+            } else {
+                try Runner.endRowSlice("LIN-01", "LIN-01/gemv_");
+            }
         }
 
         // ── 3. LIN-03: gemvW8a16B256PreRotated (NAX MPP) ─────────────────────
@@ -756,7 +797,14 @@ pub fn Rows(comptime Runner: type) type {
                 var ws_gu = try h.makePositiveScaleF32(qctx.dev, &.{ e_cnt, n_out, @divExact(k_dim, 256) }, 0x606_2222 +% @as(u64, @intFromEnum(dist)), dist);
                 defer ws_gu.deinit();
 
-                for ([_]i32{ 1, 8, 16, 32 }) |m_rows| {
+                inline for (.{
+                    .{ .m = @as(i32, 1), .otag = "M1" },
+                    .{ .m = @as(i32, 8), .otag = "M8" },
+                    .{ .m = @as(i32, 16), .otag = "M16" },
+                    .{ .m = @as(i32, 32), .otag = "M32" },
+                }) |ms| {
+                    const owner = comptime pr3a.fus2Pr3aOwner("MOE-06", ms.otag);
+                    const m_rows = ms.m;
                     seed_idx += 1;
                     var xr = try h.makeBf16(qctx.dev, &.{ m_rows, k_dim }, 0x606_5000 +% seed_idx * 17, dist);
                     defer xr.deinit();
@@ -781,21 +829,24 @@ pub fn Rows(comptime Runner: type) type {
                             try ctl.launchMoeGemvStage1B256(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.w, p.ws, p.inds, p.oa.tensor, p.m, k_dim, n_out, topk);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchMoeGemvStage1B256(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.w, p.ws, p.inds, p.ob.tensor, p.m, k_dim, n_out, topk);
+                            if (comptime owner == .fused_dag) {
+                                try pr3a.launchDagMoe06(p.q.dev, &p.q.pipelines, e, p.xr, p.w, p.ws, p.inds, p.ob.tensor, @intCast(p.m * topk));
+                            } else {
+                                try ctl.launchMoeGemvStage1B256(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.w, p.ws, p.inds, p.ob.tensor, p.m, k_dim, n_out, topk);
+                            }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            try h.candidateStubSubmit("MOE-06", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
                     };
                     var c: Ctx = .{ .alloc = allocator, .q = &qctx, .xr = xr.tensor, .w = w_gu.tensor, .ws = ws_gu.tensor, .inds = inds.tensor, .oa = oa, .ob = ob, .m = m_rows };
                     var kbuf: [112]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "MOE-06/M{d}_E{d}_N{d}_K{d}_nsg8_rsg1_{s}", .{ m_rows, e_cnt, n_out, k_dim, dist.tag() });
-                    try Runner.runPair(key, "hint8_b256f", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    if (comptime owner == .fused_dag) {
+                        try Runner.runCandidatePair(key, "hint8_b256f", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    } else {
+                        try Runner.runPair(key, "hint8_b256f", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    }
                 }
             }
             try Runner.endRow("MOE-06");
@@ -812,7 +863,7 @@ pub fn Rows(comptime Runner: type) type {
             var seed_idx: u64 = 0;
 
             const Stage = struct { tag: []const u8, n: i32, k: i32, is_s1: bool };
-            for ([_]Stage{
+            inline for ([_]Stage{
                 .{ .tag = "s1", .n = 1024, .k = 2048, .is_s1 = true },
                 .{ .tag = "s2", .n = 2048, .k = 512, .is_s1 = false },
             }) |st| {
@@ -825,7 +876,12 @@ pub fn Rows(comptime Runner: type) type {
                     var ws = try h.makePositiveScaleF32(qctx.dev, &.{ e_cnt, st.n, @divExact(st.k, 256) }, 0xF15_3000 +% @as(u64, @intFromEnum(dist)), dist);
                     defer ws.deinit();
 
-                    for ([_]i32{ 4, 16 }) |m_rows| {
+                    inline for (.{
+                        .{ .m = @as(i32, 4), .otag = st.tag ++ "_M4" },
+                        .{ .m = @as(i32, 16), .otag = st.tag ++ "_M16" },
+                    }) |ms_row| {
+                        const owner = comptime pr3a.fus2Pr3aOwner("MOE-15", ms_row.otag);
+                        const m_rows = ms_row.m;
                         seed_idx += 1;
                         const total_pairs = m_rows * topk;
                         const max_u = @min(e_cnt, total_pairs);
@@ -899,15 +955,14 @@ pub fn Rows(comptime Runner: type) type {
                                 try ctl.launchMoeGroupedGemvHint4lB256Served(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.w, p.ms, p.ws, p.ae, p.eo, p.na, p.sp, p.sc, p.oa.tensor, p.n, p.k, topk, p.total_pairs, p.max_u, p.is_s1, !p.is_s1);
                             }
                             fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                                try ctl.launchMoeGroupedGemvHint4lB256Served(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.w, p.ms, p.ws, p.ae, p.eo, p.na, p.sp, p.sc, p.ob.tensor, p.n, p.k, topk, p.total_pairs, p.max_u, p.is_s1, !p.is_s1);
+                                if (comptime owner == .fused_dag) {
+                                    try pr3a.launchDagMoe15(st.is_s1, p.q.dev, &p.q.pipelines, e, p.xr, p.w, p.ms, p.ws, p.ae, p.eo, p.na, p.sp, p.sc, p.ob.tensor, @intCast(p.max_u));
+                                } else {
+                                    try ctl.launchMoeGroupedGemvHint4lB256Served(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.w, p.ms, p.ws, p.ae, p.eo, p.na, p.sp, p.sc, p.ob.tensor, p.n, p.k, topk, p.total_pairs, p.max_u, p.is_s1, !p.is_s1);
+                                }
                             }
                             fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                            fn runB(p: *@This()) anyerror!void {
-                                try h.candidateStubSubmit("MOE-15", p, struct {
-                                    fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                    const P = @TypeOf(p.*);
-                                }.go);
-                            }
+                            fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                             fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
                         };
                         var c: Ctx = .{
@@ -932,7 +987,11 @@ pub fn Rows(comptime Runner: type) type {
                         };
                         var kbuf: [112]u8 = undefined;
                         const key = try std.fmt.bufPrint(&kbuf, "MOE-15/{s}_M{d}_N{d}_K{d}_gf1_r2_i2_{s}", .{ st.tag, m_rows, st.n, st.k, dist.tag() });
-                        try Runner.runPair(key, "hint4l_g16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                        if (comptime owner == .fused_dag) {
+                            try Runner.runCandidatePair(key, "hint4l_g16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                        } else {
+                            try Runner.runPair(key, "hint4l_g16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                        }
                     }
                 }
             }

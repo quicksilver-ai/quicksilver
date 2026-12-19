@@ -139,17 +139,26 @@ pub const RowKeyTracker = struct {
     pub const MAX_KEY_LEN = 96;
 
     active_row: ?[]const u8 = null,
+    active_prefix: ?[]const u8 = null,
     count: usize = 0,
     bufs: [MAX_KEYS][MAX_KEY_LEN]u8 = undefined,
     lens: [MAX_KEYS]u8 = @splat(0),
 
     pub fn begin(self: *RowKeyTracker, id: []const u8) void {
         self.active_row = id;
+        self.active_prefix = null;
+        self.count = 0;
+    }
+
+    pub fn beginSlice(self: *RowKeyTracker, id: []const u8, key_prefix: []const u8) void {
+        self.active_row = id;
+        self.active_prefix = key_prefix;
         self.count = 0;
     }
 
     pub fn reset(self: *RowKeyTracker) void {
         self.active_row = null;
+        self.active_prefix = null;
         self.count = 0;
     }
 
@@ -178,12 +187,34 @@ pub const RowKeyTracker = struct {
     fn verifyAndFinishMode(self: *RowKeyTracker, id: []const u8, norm_only: bool, log_errors: bool) !usize {
         defer self.reset();
         const active = self.active_row orelse return error.RowNotStarted;
+        if (self.active_prefix != null) return error.RowIdMismatch;
         if (!std.mem.eql(u8, active, id)) return error.RowIdMismatch;
         var slices: [MAX_KEYS][]const u8 = undefined;
         for (0..self.count) |i| {
             slices[i] = self.bufs[i][0..self.lens[i]];
         }
         try verifyRowKeysWithLog(id, slices[0..self.count], norm_only, log_errors);
+        return self.count;
+    }
+
+    pub fn verifyAndFinishSlice(self: *RowKeyTracker, id: []const u8, key_prefix: []const u8, log_errors: bool) !usize {
+        return self.verifyAndFinishSliceMode(id, key_prefix, false, log_errors);
+    }
+
+    pub fn verifyAndFinishBenchSlice(self: *RowKeyTracker, id: []const u8, key_prefix: []const u8, log_errors: bool) !usize {
+        return self.verifyAndFinishSliceMode(id, key_prefix, true, log_errors);
+    }
+
+    fn verifyAndFinishSliceMode(self: *RowKeyTracker, id: []const u8, key_prefix: []const u8, norm_only: bool, log_errors: bool) !usize {
+        defer self.reset();
+        const active = self.active_row orelse return error.RowNotStarted;
+        const active_pfx = self.active_prefix orelse return error.RowIdMismatch;
+        if (!std.mem.eql(u8, active, id) or !std.mem.eql(u8, active_pfx, key_prefix)) return error.RowIdMismatch;
+        var slices: [MAX_KEYS][]const u8 = undefined;
+        for (0..self.count) |i| {
+            slices[i] = self.bufs[i][0..self.lens[i]];
+        }
+        try verifyRowKeysSliceWithLog(id, key_prefix, slices[0..self.count], norm_only, log_errors);
         return self.count;
     }
 };
@@ -193,17 +224,30 @@ pub fn verifyRowKeys(id: []const u8, ran_keys: []const []const u8) !void {
 }
 
 fn verifyRowKeysWithLog(id: []const u8, ran_keys: []const []const u8, norm_only: bool, log_errors: bool) !void {
-    const expected = expected_keys.expectedKeysForRow(id) orelse return error.UnknownRowId;
-    var seen: [RowKeyTracker.MAX_KEYS]bool = @splat(false);
-    if (expected.len > seen.len) return error.TooManyRowKeys;
+    return verifyRowKeysSliceWithLog(id, "", ran_keys, norm_only, log_errors);
+}
 
+fn verifyRowKeysSliceWithLog(id: []const u8, key_prefix: []const u8, ran_keys: []const []const u8, norm_only: bool, log_errors: bool) !void {
+    const all_expected = expected_keys.expectedKeysForRow(id) orelse return error.UnknownRowId;
+    var expected: [RowKeyTracker.MAX_KEYS][]const u8 = undefined;
+    var expected_len: usize = 0;
+    for (all_expected) |ek| {
+        if (key_prefix.len == 0 or std.mem.startsWith(u8, ek, key_prefix)) {
+            if (expected_len >= expected.len) return error.TooManyRowKeys;
+            expected[expected_len] = ek;
+            expected_len += 1;
+        }
+    }
+    if (expected_len == 0) return error.UnknownRowId;
+
+    var seen: [RowKeyTracker.MAX_KEYS]bool = @splat(false);
     for (ran_keys) |rk| {
         if (norm_only and !std.mem.endsWith(u8, rk, "_norm")) {
-            if (log_errors) std.debug.print("ROW_KEY_UNEXPECTED row={s} key={s}\n", .{ id, rk });
+            if (log_errors) std.debug.print("ROW_KEY_UNEXPECTED row={s} prefix={s} key={s}\n", .{ id, key_prefix, rk });
             return error.UnexpectedRowKey;
         }
         var found: ?usize = null;
-        for (expected, 0..) |ek, idx| {
+        for (expected[0..expected_len], 0..) |ek, idx| {
             if (norm_only and !std.mem.endsWith(u8, ek, "_norm")) continue;
             if (std.mem.eql(u8, ek, rk)) {
                 found = idx;
@@ -211,20 +255,20 @@ fn verifyRowKeysWithLog(id: []const u8, ran_keys: []const []const u8, norm_only:
             }
         }
         const ei = found orelse {
-            if (log_errors) std.debug.print("ROW_KEY_UNEXPECTED row={s} key={s}\n", .{ id, rk });
+            if (log_errors) std.debug.print("ROW_KEY_UNEXPECTED row={s} prefix={s} key={s}\n", .{ id, key_prefix, rk });
             return error.UnexpectedRowKey;
         };
         if (seen[ei]) {
-            if (log_errors) std.debug.print("ROW_KEY_DUPLICATE row={s} key={s}\n", .{ id, rk });
+            if (log_errors) std.debug.print("ROW_KEY_DUPLICATE row={s} prefix={s} key={s}\n", .{ id, key_prefix, rk });
             return error.DuplicateRowKey;
         }
         seen[ei] = true;
     }
 
-    for (expected, 0..) |ek, idx| {
+    for (expected[0..expected_len], 0..) |ek, idx| {
         if (norm_only and !std.mem.endsWith(u8, ek, "_norm")) continue;
         if (!seen[idx]) {
-            if (log_errors) std.debug.print("ROW_KEY_MISSING row={s} key={s}\n", .{ id, ek });
+            if (log_errors) std.debug.print("ROW_KEY_MISSING row={s} prefix={s} key={s}\n", .{ id, key_prefix, ek });
             return error.MissingRowKey;
         }
     }
@@ -234,6 +278,10 @@ var global_row_keys: RowKeyTracker = .{};
 
 pub fn beginRowKeys(id: []const u8) void {
     global_row_keys.begin(id);
+}
+
+pub fn beginRowSliceKeys(id: []const u8, key_prefix: []const u8) void {
+    global_row_keys.beginSlice(id, key_prefix);
 }
 
 pub fn recordRowKey(key: []const u8) !void {
@@ -248,6 +296,14 @@ pub fn endRowKeys(id: []const u8) !void {
 pub fn endBenchRowKeys(id: []const u8) !void {
     const verified_count = try global_row_keys.verifyAndFinishBench(id, true);
     try recordRanId(id, verified_count);
+}
+
+pub fn endRowSliceKeys(id: []const u8, key_prefix: []const u8) !usize {
+    return try global_row_keys.verifyAndFinishSlice(id, key_prefix, true);
+}
+
+pub fn endBenchRowSliceKeys(id: []const u8, key_prefix: []const u8) !usize {
+    return try global_row_keys.verifyAndFinishBenchSlice(id, key_prefix, true);
 }
 
 // ── Per-GPU-family control-fidelity golden verifier (CTRL_FIDELITY.tsv) ──────
@@ -1278,4 +1334,52 @@ test "qwen4_fus_unit: CTRL_FIDELITY.tsv golden table validates 260 keys and per-
     try std.testing.expect(!fg.unverified_logged);
     try fg.check(mini_tsv, "OtherGPU;macos=26", "EPI-01/M1_H16_S9856_norm", bad_cmp, false);
     try std.testing.expect(fg.unverified_logged);
+}
+
+test "qwen4_fus_unit: RowKeyTracker slice tracking fails closed on missing, unexpected, or unstarted keys" {
+    const lin01_keys = expected_keys.expectedKeysForRow("LIN-01") orelse return error.UnknownRowId;
+
+    // 1. Recording without begin/beginSlice fails closed with RowNotStarted.
+    var unstarted: RowKeyTracker = .{};
+    try std.testing.expectError(error.RowNotStarted, unstarted.record("LIN-01/rotate_M1_K1024_norm"));
+
+    // 2. Complete LIN-01/rotate_ slice passes and reports exact 18 keys.
+    var ok_rot: RowKeyTracker = .{};
+    ok_rot.beginSlice("LIN-01", "LIN-01/rotate_");
+    for (lin01_keys) |k| {
+        if (std.mem.startsWith(u8, k, "LIN-01/rotate_")) try ok_rot.record(k);
+    }
+    try std.testing.expectEqual(@as(usize, 18), try ok_rot.verifyAndFinishSlice("LIN-01", "LIN-01/rotate_", false));
+
+    // 3. Slice missing one expected key fails closed with MissingRowKey.
+    var missing_rot: RowKeyTracker = .{};
+    missing_rot.beginSlice("LIN-01", "LIN-01/rotate_");
+    var skipped_one = false;
+    for (lin01_keys) |k| {
+        if (std.mem.startsWith(u8, k, "LIN-01/rotate_")) {
+            if (!skipped_one) {
+                skipped_one = true;
+                continue;
+            }
+            try missing_rot.record(k);
+        }
+    }
+    try std.testing.expectError(error.MissingRowKey, missing_rot.verifyAndFinishSlice("LIN-01", "LIN-01/rotate_", false));
+
+    // 4. Slice receiving a key outside its prefix fails closed with UnexpectedRowKey.
+    var wrong_pfx: RowKeyTracker = .{};
+    wrong_pfx.beginSlice("LIN-01", "LIN-01/rotate_");
+    for (lin01_keys) |k| {
+        if (std.mem.startsWith(u8, k, "LIN-01/rotate_")) try wrong_pfx.record(k);
+    }
+    try wrong_pfx.record("LIN-01/gemv_qkvi_b256f_M1_N9856_K2048_fast4_norm");
+    try std.testing.expectError(error.UnexpectedRowKey, wrong_pfx.verifyAndFinishSlice("LIN-01", "LIN-01/rotate_", false));
+
+    // 5. Complete LIN-01/gemv_ slice passes and reports exact 32 keys.
+    var ok_gemv: RowKeyTracker = .{};
+    ok_gemv.beginSlice("LIN-01", "LIN-01/gemv_");
+    for (lin01_keys) |k| {
+        if (std.mem.startsWith(u8, k, "LIN-01/gemv_")) try ok_gemv.record(k);
+    }
+    try std.testing.expectEqual(@as(usize, 32), try ok_gemv.verifyAndFinishSlice("LIN-01", "LIN-01/gemv_", false));
 }

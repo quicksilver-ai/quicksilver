@@ -30,6 +30,21 @@ const BenchRunner = struct {
         try mb.done();
     }
 
+    pub fn beginRowSlice(label: []const u8, row_id: []const u8, key_prefix: []const u8) !void {
+        try ctl.ensureProvenanceVerifiedOnce();
+        ctl.clearDispatchCache();
+        if (!mb.init()) return error.SkipZigTest;
+        h.printPinsOnce("bench");
+        h.beginRowSliceKeys(row_id, key_prefix);
+        std.debug.print("qwen4_fus_bench {s}: start ({s})\n", .{ label, mb.method });
+    }
+
+    pub fn endRowSlice(row_id: []const u8, key_prefix: []const u8) !void {
+        ctl.clearDispatchCache();
+        _ = try h.endBenchRowSliceKeys(row_id, key_prefix);
+        try mb.done();
+    }
+
     pub fn runPair(
         key: []const u8,
         dtype: []const u8,
@@ -133,6 +148,14 @@ test "qwen4_fus: EPI-01 attnGateMulRot" {
 
 test "qwen4_fus: LIN-01 rotateH8X+gemvH8PreRotated" {
     try R.runLin01(std.testing.allocator);
+}
+
+test "qwen4_fus: LIN-01-rot rotateH8X" {
+    try R.runLin01Part(std.testing.allocator, .rotate);
+}
+
+test "qwen4_fus: LIN-01-gemv gemvH8PreRotated" {
+    try R.runLin01Part(std.testing.allocator, .gemv);
 }
 
 test "qwen4_fus: LIN-02 gemmI8NarrowB256F" {
