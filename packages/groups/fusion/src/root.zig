@@ -1250,7 +1250,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
-    try std.testing.expectEqual(@as(usize, 2), dev_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 5), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
 
     var aot_qwen4: usize = 0;
@@ -1273,7 +1273,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
-    try std.testing.expectEqual(@as(usize, 2), aot_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 5), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
 }
 

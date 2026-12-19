@@ -6,6 +6,7 @@ const qs = @import("quicksilver");
 const common = @import("common.zig");
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
 const requireNax = common.requireNax;
+const lcgNext = common.lcgNext;
 const randUniform = common.randUniform;
 
 fn fusionBufSlot(comptime root: anytype, comptime name: []const u8) u32 {
@@ -1747,6 +1748,287 @@ test "nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_na
             enc.end();
             _ = try cb.commitAndWait();
             for (out_h) |v| try std.testing.expectEqual(sentinel, v);
+        }
+    }
+}
+
+test "nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 reference and qs_q4_g64_gemm_nax_bf16" {
+    const nax_bf16 = @import("quickgroup_nax_bf16");
+    const fusion_gen = @import("qs_fusion_generated");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!try checkOptionalNaxSection(ctx.dev.info, "nax_bf16 MLX affine parity")) return;
+
+    const pso_q4 = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_math_mode,
+    }) catch |err| {
+        std.debug.print("[quicksilver] nax_bf16 Q4_G64 compile error: {s}\n", .{qs.lastError()});
+        return err;
+    };
+    const pso_q8 = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_bf16_gemm_q8_g64_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_bf16_gemm_q8_g64_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_bf16_gemm_q8_g64_bf16_metal_math_mode,
+    }) catch |err| {
+        std.debug.print("[quicksilver] nax_bf16 Q8_G64 compile error: {s}\n", .{qs.lastError()});
+        return err;
+    };
+    const pso_q2 = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_bf16_gemm_q2_g64_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_bf16_gemm_q2_g64_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_bf16_gemm_q2_g64_bf16_metal_math_mode,
+    }) catch |err| {
+        std.debug.print("[quicksilver] nax_bf16 Q2_G64 compile error: {s}\n", .{qs.lastError()});
+        return err;
+    };
+    const pso_prod_q4 = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_q4_g64_gemm_nax_bf16",
+        .msl_source = qs.ops.NAX_OPS_MSL,
+        .math_mode = .fast,
+    }) catch |err| {
+        std.debug.print("[quicksilver] qs_q4_g64_gemm_nax_bf16 compile error: {s}\n", .{qs.lastError()});
+        return err;
+    };
+
+    inline for (.{ pso_q4, pso_q8, pso_q2 }) |pso| {
+        try std.testing.expectEqual(@as(u32, 32), pso.simd_width);
+        try std.testing.expect(pso.max_tg_threads >= 128);
+    }
+
+    const ProdGemmParams = extern struct {
+        M: u32,
+        N: u32,
+        K: u32,
+        swizzle_log: u32,
+    };
+
+    const Shape = struct { m: u32, n: u32, k: u32 };
+    const shapes = [_]Shape{
+        .{ .m = 64, .n = 128, .k = 256 },
+        .{ .m = 129, .n = 71, .k = 256 }, // multi-tile M > 64 (m0 > 0) + N tail + multi-group K
+        .{ .m = 37, .n = 71, .k = 192 },  // M/N tails + odd 3-group K
+        .{ .m = 65, .n = 129, .k = 64 },  // multi-tile M & N + single-group K = 64 boundary
+        .{ .m = 1, .n = 128, .k = 256 },  // decode M = 1
+    };
+
+    const tt = qs.op_contract.mintTestTicket();
+    var st: u64 = 0xAF1E_005A_C3C3;
+
+    const Case = struct {
+        label: []const u8,
+        bits: u5,
+        graph: @TypeOf(nax_bf16.graph_gemm_q4_g64_bf16),
+    };
+    const cases = [_]Case{
+        .{ .label = "q4_g64", .bits = 4, .graph = nax_bf16.graph_gemm_q4_g64_bf16 },
+        .{ .label = "q8_g64", .bits = 8, .graph = nax_bf16.graph_gemm_q8_g64_bf16 },
+        .{ .label = "q2_g64", .bits = 2, .graph = nax_bf16.graph_gemm_q2_g64_bf16 },
+    };
+    const psos = [_]qs.Pipeline{ pso_q4, pso_q8, pso_q2 };
+
+    inline for (cases, 0..) |cs, ci| {
+        const pso = psos[ci];
+        const pack: usize = @as(usize, 32) / @as(usize, cs.bits);
+        const q_mask: u32 = (@as(u32, 1) << cs.bits) - 1;
+        const scale_hi: f32 = if (cs.bits == 8) 0.012 else if (cs.bits == 4) 0.16 else 0.55;
+
+        for (shapes) |sh| {
+            const M: usize = sh.m;
+            const N: usize = sh.n;
+            const K: usize = sh.k;
+            const words_per_row: usize = K / pack;
+            const ng64: usize = K / 64;
+
+            var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+            defer bx.deinit();
+            var bw_q = try qs.Buffer.alloc(ctx.dev, N * words_per_row * 4);
+            defer bw_q.deinit();
+            var bw_s = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+            defer bw_s.deinit();
+            var bw_b = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+            defer bw_b.deinit();
+
+            var by_fus = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+            defer by_fus.deinit();
+            var by_fus_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+            defer by_fus_det.deinit();
+            var by_prod = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+            defer by_prod.deinit();
+
+            const x_h = bx.sliceAs(u16, M * K).?;
+            const wq_h = bw_q.sliceAs(u32, N * words_per_row).?;
+            const ws_h = bw_s.sliceAs(u16, N * ng64).?;
+            const wb_h = bw_b.sliceAs(u16, N * ng64).?;
+
+            for (x_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -1.0, 1.0));
+            for (wq_h) |*w| {
+                w.* = lcgNext(&st);
+            }
+            for (ws_h) |*s| s.* = qs.f32ToBf16(randUniform(&st, 0.004, scale_hi));
+            for (wb_h) |*b| b.* = qs.f32ToBf16(randUniform(&st, -0.45, 0.45));
+
+            const tx = try bx.asTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
+            const tw_q = try bw_q.asTensor(&.{ @intCast(N), @intCast(words_per_row) }, .uint32);
+            const tw_s = try bw_s.asTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
+            const tw_b = try bw_b.asTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
+            const ty_fus = try by_fus.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+            const ty_fus_det = try by_fus_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+            const ty_prod = try by_prod.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+
+            const fus_params: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
+            const geom = nax_bf16.launchGeometry(cs.graph.single.matmul.tile_config, sh.m, sh.n);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+
+            inline for (.{ ty_fus, ty_fus_det }) |dst| {
+                try enc.bindPipeline(tt, pso);
+                try enc.setTensorReadOnly(tx, fusionBufSlot(cs.graph.single, "x_in"));
+                try enc.setTensorReadOnly(tw_q, fusionBufSlot(cs.graph.single, "w_q"));
+                try enc.setTensorReadOnly(tw_s, fusionBufSlot(cs.graph.single, "w_scales"));
+                try enc.setTensorReadOnly(tw_b, fusionBufSlot(cs.graph.single, "w_biases"));
+                try enc.setTensor(dst, fusionBufSlot(cs.graph.single, "y_out"));
+                try enc.setValue(nax_bf16.NaxBf16GemmParams, &fus_params, fusionParamsSlot(cs.graph.single));
+                try enc.launchThreadgroups(tt, .{ geom.grid_x, geom.grid_y, geom.grid_z }, .{ geom.tg_x, geom.tg_y, geom.tg_z });
+            }
+
+            if (cs.bits == 4) {
+                const prod_params: ProdGemmParams = .{ .M = sh.m, .N = sh.n, .K = sh.k, .swizzle_log = 0 };
+                const prod_tm = (sh.m + 63) / 64;
+                const prod_tn = (sh.n + 63) / 64;
+                try enc.bindPipeline(tt, pso_prod_q4);
+                try enc.setTensorReadOnly(tx, 0);
+                try enc.setTensorReadOnly(tw_q, 1);
+                try enc.setTensorReadOnly(tw_s, 2);
+                try enc.setTensorReadOnly(tw_b, 3);
+                try enc.setTensor(ty_prod, 4);
+                try enc.setValue(ProdGemmParams, &prod_params, 5);
+                try enc.launchThreadgroups(tt, .{ prod_tm, prod_tn, 1 }, .{ 128, 1, 1 });
+            }
+
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const got_fus = by_fus.sliceAs(u16, M * N).?;
+            const got_det = by_fus_det.sliceAs(u16, M * N).?;
+            const got_prod = by_prod.sliceAs(u16, M * N).?;
+
+            var max_err_f64: f64 = 0.0;
+            var max_err_bf16w: f64 = 0.0;
+            var max_err_prod: f64 = 0.0;
+            var prod_bit_diffs: usize = 0;
+
+            for (0..M) |m_idx| {
+                for (0..N) |n_idx| {
+                    const idx = m_idx * N + n_idx;
+                    try std.testing.expectEqual(got_fus[idx], got_det[idx]);
+
+                    var ref_f64: f64 = 0.0;
+                    var ref_bf16w: f64 = 0.0;
+                    var abs_dot: f64 = 0.0;
+                    for (0..K) |k_idx| {
+                        const xv: f64 = @floatCast(qs.bf16ToF32(x_h[m_idx * K + k_idx]));
+                        const g_idx = k_idx >> 6;
+                        const word = wq_h[n_idx * words_per_row + (k_idx / pack)];
+                        const shift: u5 = @intCast((k_idx % pack) * @as(usize, cs.bits));
+                        const q_u: u32 = (word >> shift) & q_mask;
+                        const sf: f32 = qs.bf16ToF32(ws_h[n_idx * ng64 + g_idx]);
+                        const bf: f32 = qs.bf16ToF32(wb_h[n_idx * ng64 + g_idx]);
+                        const w_f32: f32 = @mulAdd(f32, @as(f32, @floatFromInt(q_u)), sf, bf);
+                        const w_bf16: f64 = @floatCast(qs.bf16ToF32(qs.f32ToBf16(w_f32)));
+                        const w_exact: f64 = @as(f64, @floatFromInt(q_u)) * @as(f64, @floatCast(sf)) + @as(f64, @floatCast(bf));
+                        ref_f64 += xv * w_exact;
+                        ref_bf16w += xv * w_bf16;
+                        abs_dot += @abs(xv) * @abs(w_exact);
+                    }
+
+                    const got_f: f64 = @floatCast(qs.bf16ToF32(got_fus[idx]));
+                    const err_f64 = @abs(got_f - ref_f64);
+                    const err_bf16w = @abs(got_f - ref_bf16w);
+                    if (err_f64 > max_err_f64) max_err_f64 = err_f64;
+                    if (err_bf16w > max_err_bf16w) max_err_bf16w = err_bf16w;
+
+                    // Tight BF16 tolerance vs staged-BF16-weight f64 reference (<= 1.5 BF16 ULP)
+                    // and analytical BF16-rounding bound vs unrounded f64 dequant reference.
+                    const tol_bf16w = 0.012 * @abs(ref_bf16w) + 1.5e-3;
+                    const tol_f64 = 0.012 * @abs(ref_f64) + 0.004 * abs_dot + 2.0e-3;
+                    try std.testing.expect(err_bf16w <= tol_bf16w);
+                    try std.testing.expect(err_f64 <= tol_f64);
+
+                    if (cs.bits == 4) {
+                        const prod_f: f64 = @floatCast(qs.bf16ToF32(got_prod[idx]));
+                        const err_prod = @abs(got_f - prod_f);
+                        if (err_prod > max_err_prod) max_err_prod = err_prod;
+                        if (got_fus[idx] != got_prod[idx]) prod_bit_diffs += 1;
+                        const tol_prod = 0.012 * @abs(prod_f) + 2.0e-3;
+                        try std.testing.expect(err_prod <= tol_prod);
+                    }
+                }
+            }
+
+            if (cs.bits == 4) {
+                std.debug.print(
+                    "[nax_bf16/{s}] shape=({d},{d},{d}) max_f64_err={e:.3} max_bf16w_err={e:.3} max_vs_prod={e:.3} prod_bit_diffs={d}\n",
+                    .{ cs.label, M, N, K, max_err_f64, max_err_bf16w, max_err_prod, prod_bit_diffs },
+                );
+                try std.testing.expectEqual(@as(usize, 0), prod_bit_diffs);
+            } else {
+                std.debug.print(
+                    "[nax_bf16/{s}] shape=({d},{d},{d}) max_f64_err={e:.3} max_bf16w_err={e:.3}\n",
+                    .{ cs.label, M, N, K, max_err_f64, max_err_bf16w },
+                );
+            }
+        }
+    }
+
+    // Empty-shape & non-multiple-of-64 K safety: early-return without touching output buffer.
+    {
+        var bx = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        defer bx.deinit();
+        var bw_q = try qs.Buffer.alloc(ctx.dev, 64 * 4);
+        defer bw_q.deinit();
+        var bw_s = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        defer bw_s.deinit();
+        var bw_b = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        defer bw_b.deinit();
+        var by = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        defer by.deinit();
+
+        const tx = try bx.asTensor(&.{ 1, 64 }, .bfloat16);
+        const tw_q = try bw_q.asTensor(&.{ 1, 64 }, .uint32);
+        const tw_s = try bw_s.asTensor(&.{ 1, 64 }, .bfloat16);
+        const tw_b = try bw_b.asTensor(&.{ 1, 64 }, .bfloat16);
+        const ty = try by.asTensor(&.{ 4, 4 }, .bfloat16);
+        const out_h = by.sliceAs(u16, 16).?;
+        const sentinel: u16 = qs.f32ToBf16(-37.5);
+
+        inline for (cases, 0..) |cs, ci| {
+            const pso = psos[ci];
+            for ([_]nax_bf16.NaxBf16GemmParams{
+                .{ .m_dim = 0, .n_dim = 4, .k_dim = 64 },
+                .{ .m_dim = 4, .n_dim = 0, .k_dim = 64 },
+                .{ .m_dim = 4, .n_dim = 4, .k_dim = 0 },
+                .{ .m_dim = 4, .n_dim = 4, .k_dim = 32 },
+                .{ .m_dim = 4, .n_dim = 4, .k_dim = 96 },
+            }) |empty_p| {
+                @memset(out_h, sentinel);
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(tt, pso);
+                try enc.setTensorReadOnly(tx, fusionBufSlot(cs.graph.single, "x_in"));
+                try enc.setTensorReadOnly(tw_q, fusionBufSlot(cs.graph.single, "w_q"));
+                try enc.setTensorReadOnly(tw_s, fusionBufSlot(cs.graph.single, "w_scales"));
+                try enc.setTensorReadOnly(tw_b, fusionBufSlot(cs.graph.single, "w_biases"));
+                try enc.setTensor(ty, fusionBufSlot(cs.graph.single, "y_out"));
+                try enc.setValue(nax_bf16.NaxBf16GemmParams, &empty_p, fusionParamsSlot(cs.graph.single));
+                try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 128, 1, 1 });
+                enc.end();
+                _ = try cb.commitAndWait();
+                for (out_h) |v| try std.testing.expectEqual(sentinel, v);
+            }
         }
     }
 }

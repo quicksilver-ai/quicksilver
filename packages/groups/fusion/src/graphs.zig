@@ -3928,6 +3928,9 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_nax_bf16_gemm_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_nn_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q8_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q2_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -4044,6 +4047,9 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     // Composable NAX BF16 MatmulCore (quickgroup-nax-bf16, Metal 4.0 only)
     .{ .graph = graph_nax_bf16_gemm_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_nn_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q8_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q2_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -5710,7 +5716,12 @@ pub const NAX_BF16_MATMUL_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
     .weight = .{
         .accepted_granularity = .tile_2d,
         .accepted_tiles = &TILE_NAX_BF16,
-        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .accepted_type_pairs = &.{
+            .{ .in = VT_BF16, .out = VT_BF16 },
+            .{ .in = .{ .quant = .mlx_q4_g64 }, .out = VT_BF16 },
+            .{ .in = .{ .quant = .mlx_q8_g64 }, .out = VT_BF16 },
+            .{ .in = .{ .quant = .mlx_q2_g64 }, .out = VT_BF16 },
+        },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
         .available_context = .{ .row_idx = false, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = false, .head_idx = false },
@@ -5846,3 +5857,147 @@ pub const graph_nax_bf16_gemm_nn_bf16: tree.Graph = .{
         ),
     },
 };
+
+fn refMlxAffineQ4G64WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("mlx_affine_q4_g64_weight_loader");
+}
+
+fn refMlxAffineQ8G64WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("mlx_affine_q8_g64_weight_loader");
+}
+
+fn refMlxAffineQ2G64WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("mlx_affine_q2_g64_weight_loader");
+}
+
+fn makeMlxAffineG64WeightLoaderNode(
+    comptime id: []const u8,
+    comptime quant: c.QuantFormat,
+    comptime cpp_symbol: []const u8,
+    comptime cpu_ref: tree.CpuRefFn,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = &TILE_NAX_BF16,
+            .type_pairs = &.{.{ .in = .{ .quant = quant }, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "w_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "w_biases", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            },
+            .needs_context = .{
+                .row_idx = false,
+                .col_idx = true,
+                .k_idx = true,
+                .batch_idx = false,
+                .group_idx = true,
+                .lane_idx = false,
+                .warp_idx = false,
+                .row_len = false,
+                .head_idx = false,
+            },
+            .load_schedule = .default,
+            .block_m = 16,
+            .block_k = 32,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "nax_bf16/nax_bf16_mlx_affine_loaders.qkh.hpp",
+        },
+        cpu_ref,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_mlx_affine_q4_g64_weight_loader: tree.KernelNode = makeMlxAffineG64WeightLoaderNode(
+    "mlx_affine_q4_g64_weight_loader",
+    .mlx_q4_g64,
+    "MlxAffineQ4G64WeightLoader",
+    refMlxAffineQ4G64WeightLoader,
+);
+
+pub const node_mlx_affine_q8_g64_weight_loader: tree.KernelNode = makeMlxAffineG64WeightLoaderNode(
+    "mlx_affine_q8_g64_weight_loader",
+    .mlx_q8_g64,
+    "MlxAffineQ8G64WeightLoader",
+    refMlxAffineQ8G64WeightLoader,
+);
+
+pub const node_mlx_affine_q2_g64_weight_loader: tree.KernelNode = makeMlxAffineG64WeightLoaderNode(
+    "mlx_affine_q2_g64_weight_loader",
+    .mlx_q2_g64,
+    "MlxAffineQ2G64WeightLoader",
+    refMlxAffineQ2G64WeightLoader,
+);
+
+fn makeNaxBf16QuantGraph(
+    comptime id: []const u8,
+    comptime weight_loader: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .matmul = tree.MatmulCore.init(
+                id,
+                NAX_BF16_MATMUL_CORE_CONTRACT,
+                ROOT_OPERAND_CONSTRAINTS,
+                .{
+                    .bm = 64,
+                    .bn = 64,
+                    .fg = 32,
+                    .nsg = 4,
+                    .sg_b = 1,
+                    .mode2_pipe = false,
+                    .paired_n = false,
+                    .split_k = 1,
+                    .swz = 0,
+                    .comptime_n = 0,
+                    .comptime_k = 0,
+                    .bf16_layout = .{
+                        .transpose_b = true,
+                        .align_m = false,
+                        .align_n = false,
+                        .align_k = false,
+                        .wm = 2,
+                        .wn = 2,
+                    },
+                },
+                null,
+                refNaxBf16MatmulCore,
+                METAL_ONLY_BACKEND,
+                .{
+                    .act_prepass = null,
+                    .act = &node_nax_bf16_act_loader,
+                    .weight = weight_loader,
+                    .k_fold = null,
+                    .store = &node_nax_bf16_store_bf16,
+                },
+                NAX_BF16_MATMUL_SLOT_CONTRACTS,
+            ),
+        },
+    };
+}
+
+/// Composable Metal 4.0 NAX BF16 GEMM with swappable MLX affine Q4_G64 weight loader.
+pub const graph_nax_bf16_gemm_q4_g64_bf16: tree.Graph = makeNaxBf16QuantGraph(
+    "nax_bf16_gemm_q4_g64_bf16",
+    &node_mlx_affine_q4_g64_weight_loader,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with swappable MLX affine Q8_G64 weight loader.
+pub const graph_nax_bf16_gemm_q8_g64_bf16: tree.Graph = makeNaxBf16QuantGraph(
+    "nax_bf16_gemm_q8_g64_bf16",
+    &node_mlx_affine_q8_g64_weight_loader,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with swappable MLX affine Q2_G64 weight loader.
+pub const graph_nax_bf16_gemm_q2_g64_bf16: tree.Graph = makeNaxBf16QuantGraph(
+    "nax_bf16_gemm_q2_g64_bf16",
+    &node_mlx_affine_q2_g64_weight_loader,
+);
