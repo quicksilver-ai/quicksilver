@@ -41,6 +41,9 @@ const ALL_DOMAINS: c.IndexDomainSet = .{
     .tile = true,
     .flat_param = true,
     .indexed_list = false,
+    .mask = false,
+    .stencil_state = false,
+    .ring_segment = false,
 };
 
 const ALL_DOMAINS_WITH_INDEXED: c.IndexDomainSet = .{
@@ -52,6 +55,23 @@ const ALL_DOMAINS_WITH_INDEXED: c.IndexDomainSet = .{
     .tile = true,
     .flat_param = true,
     .indexed_list = true,
+    .mask = false,
+    .stencil_state = false,
+    .ring_segment = false,
+};
+
+const ALL_DOMAINS_EXT: c.IndexDomainSet = .{
+    .element = true,
+    .row = true,
+    .col = true,
+    .block = true,
+    .group = true,
+    .tile = true,
+    .flat_param = true,
+    .indexed_list = true,
+    .mask = true,
+    .stencil_state = true,
+    .ring_segment = true,
 };
 
 const TILE_16x16x16 = [_]c.TileShape{.{ .m = 16, .n = 16, .k = 16 }};
@@ -3797,6 +3817,15 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x8_route_sort, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x9_fixed_point_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x11_tree_window_mask, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x12_causal_conv_stencil, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x13_dual_stream_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x15_radix_topk_bounded, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x17_ring_kv_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -3900,6 +3929,25 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
     .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    // Class-B Fusion Extensions X8, X9, X11-X17 — portable across Metal, CUDA, HIP, RDNA4
+    .{ .graph = graph_x8_route_sort, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x8_route_sort, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x9_fixed_point_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x9_fixed_point_scatter, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x11_tree_window_mask, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x11_tree_window_mask, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x12_causal_conv_stencil, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x12_causal_conv_stencil, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x13_dual_stream_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x13_dual_stream_loader, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x15_radix_topk_bounded, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x15_radix_topk_bounded, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x17_ring_kv_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x17_ring_kv_loader, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -4032,6 +4080,15 @@ pub fn x3HorizontalSiblingGridX(total_elems: u32, bdx: u32) u32 {
 }
 pub const X4IndexedGatherScatterParams = params.HostParamsType(graph_x4_indexed_gather_scatter.single);
 pub const X5GroupedCombineParams = params.HostParamsType(graph_x5_grouped_combine.single);
+pub const X8RouteSortParams = params.HostParamsType(graph_x8_route_sort.single);
+pub const X9FixedPointScatterParams = params.HostParamsType(graph_x9_fixed_point_scatter.single);
+pub const X11TreeWindowMaskParams = params.HostParamsType(graph_x11_tree_window_mask.single);
+pub const X12CausalConvStencilParams = params.HostParamsType(graph_x12_causal_conv_stencil.single);
+pub const X13DualStreamLoaderParams = params.HostParamsType(graph_x13_dual_stream_loader.single);
+pub const X14RowArgmaxParams = params.HostParamsType(graph_x14_row_argmax.single);
+pub const X15RadixTopKBoundedParams = params.HostParamsType(graph_x15_radix_topk_bounded.single);
+pub const X16Int8PerChannelParams = params.HostParamsType(graph_x16_int8_per_channel.single);
+pub const X17RingKvLoaderParams = params.HostParamsType(graph_x17_ring_kv_loader.single);
 
 // ── Class-B Fusion Extensions X1-X5 Nodes & Graphs ───────────────
 
@@ -4849,6 +4906,572 @@ pub const graph_x5_grouped_combine: tree.Graph = .{
                     .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
                     .supports_load_before_prologue = false,
                 },
+            },
+        ),
+    },
+};
+
+// ── Class-B Fusion Extensions X8, X9, X11-X17 Nodes & Graphs ─────
+
+fn refX8RouteSort(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x8_route_sort_count");
+}
+
+fn refX9FixedPointScatter(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x9_fixed_point_scatter_u32");
+}
+
+fn refX11TreeWindowMask(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x11_tree_window_mask");
+}
+
+fn refX12CausalConvStencil(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x12_causal_conv_stencil");
+}
+
+fn refX13DualStreamLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x13_dual_stream_loader");
+}
+
+fn refX14RowArgmax(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x14_row_argmax");
+}
+
+fn refX15RadixTopK(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x15_radix_topk_bounded");
+}
+
+fn refX16Int8Dequant(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x16_int8_per_channel_dequant");
+}
+
+fn refX17RingKvLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x17_ring_kv_segment_loader");
+}
+
+const EXT_SLOT_CTX: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = true,
+    .lane_idx = true,
+    .warp_idx = true,
+    .row_len = true,
+    .head_idx = false,
+};
+
+const EXT_SLOT_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS_EXT,
+    .max_buffers = 6,
+};
+
+// X8: Route-sort schedule stage for grouped linear.
+pub const node_x8_route_sort_loader: tree.KernelNode = tree.KernelNode.init(
+    "x8_route_sort_count_loader",
+    .{
+        .role = .route_sort,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "route_ids", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "num_routes", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "RouteSortCountLoader",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX8RouteSort,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const node_x8_route_sort_store: tree.KernelNode = tree.KernelNode.init(
+    "x8_route_sort_count_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "expert_counts", .spec = .{ .buffer_rw = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "RouteSortCountStore",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX8RouteSort,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const graph_x8_route_sort: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "x8_route_sort",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{.{ .name = "total_elems", .spec = .scalar_u32, .required = true }},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "IntMapCore",
+                .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            refMapCore,
+            ALL_BACKENDS,
+            .{ .in = &node_x8_route_sort_loader, .store = &node_x8_route_sort_store },
+            .{
+                .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+                .store = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+            },
+        ),
+    },
+};
+
+// X9: Deterministic fixed-point atomic scatter epilogue.
+pub const node_x9_fixed_point_scatter: tree.KernelNode = tree.KernelNode.init(
+    "x9_fixed_point_scatter_u32",
+    .{
+        .role = .fixed_point_scatter,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "scatter_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "dst_fp_acc", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "dst_table_len", .spec = .scalar_u32, .required = true },
+            .{ .name = "fp_scale", .spec = .scalar_f32, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "FixedPointScatterU32",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX9FixedPointScatter,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const graph_x9_fixed_point_scatter: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x9_fixed_point_scatter",
+            graph_smoke_map_identity.single.map.contract,
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{ .in = &node_bf16_elem_loader, .store = &node_x9_fixed_point_scatter },
+            .{
+                .in = SMOKE_MAP_SLOT_CONTRACTS.in,
+                .store = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_U32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+            },
+        ),
+    },
+};
+
+// X11: Tree-ancestor / sliding-window / block-causal mask operand.
+pub const node_x11_tree_window_mask: tree.KernelNode = tree.KernelNode.init(
+    "x11_tree_window_mask",
+    .{
+        .role = .mask_hook,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "attn_mask", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .mask } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = true, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TreeWindowMaskHook",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX11TreeWindowMask,
+    ALL_BACKENDS,
+    &node_bf16_elem_loader,
+    null,
+);
+
+pub const graph_x11_tree_window_mask: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x11_tree_window_mask",
+            graph_smoke_map_identity.single.map.contract,
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{ .in = &node_x11_tree_window_mask, .store = &node_store_bf16_elem },
+            .{
+                .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{ .{ .in = VT_BF16, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } }, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+                .store = SMOKE_MAP_SLOT_CONTRACTS.store,
+            },
+        ),
+    },
+};
+
+// X12: Causal-conv stencil operand (k=4) with persistent FP32 state carry.
+pub const node_x12_causal_conv_stencil: tree.KernelNode = tree.KernelNode.init(
+    "x12_causal_conv_stencil",
+    .{
+        .role = .stencil_conv,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "conv_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "conv_state", .spec = .{ .buffer_rw = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .stencil_state } }, .required = true },
+            .{ .name = "conv_channels", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "CausalConvStencilLoader",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX12CausalConvStencil,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const graph_x12_causal_conv_stencil: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x12_causal_conv_stencil",
+            graph_smoke_map_identity.single.map.contract,
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{ .in = &node_x12_causal_conv_stencil, .store = &node_store_bf16_elem },
+            .{
+                .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+                .store = SMOKE_MAP_SLOT_CONTRACTS.store,
+            },
+        ),
+    },
+};
+
+// X13: Two loaders in one grouped launch.
+pub const node_x13_dual_stream_loader: tree.KernelNode = tree.KernelNode.init(
+    "x13_dual_stream_loader",
+    .{
+        .role = .dual_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "stream_a", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "stream_b", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "alpha", .spec = .scalar_f32, .required = true },
+            .{ .name = "beta", .spec = .scalar_f32, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "DualStreamLoaderBf16",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX13DualStreamLoader,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const graph_x13_dual_stream_loader: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x13_dual_stream_loader",
+            graph_smoke_map_identity.single.map.contract,
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{ .in = &node_x13_dual_stream_loader, .store = &node_store_bf16_elem },
+            .{
+                .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+                .store = SMOKE_MAP_SLOT_CONTRACTS.store,
+            },
+        ),
+    },
+};
+
+const ROW_ARGMAX_CORE_CONTRACT: c.NodeContract = .{
+    .role = .core_map,
+    .in_arity = 1,
+    .out_arity = 1,
+    .granularity = .row_segment,
+    .supported_tiles = &TILE_1x64x16,
+    .type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "num_rows", .spec = .scalar_u32, .required = true },
+        .{ .name = "row_width", .spec = .scalar_u32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 1,
+    .block_k = 16,
+    .cpp_symbol = "RowArgmaxMapCore",
+    .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+};
+
+const ROW_TOPK_CORE_CONTRACT: c.NodeContract = .{
+    .role = .core_map,
+    .in_arity = 1,
+    .out_arity = 1,
+    .granularity = .row_segment,
+    .supported_tiles = &TILE_1x64x16,
+    .type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "num_rows", .spec = .scalar_u32, .required = true },
+        .{ .name = "row_width", .spec = .scalar_u32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 1,
+    .block_k = 16,
+    .cpp_symbol = "RowTopKMapCore",
+    .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+};
+
+// X14: Deterministic lowest-index-wins Argmax epilogue across N (consumes reduced index from RowArgmaxMapCore).
+pub const node_x14_row_argmax: tree.KernelNode = tree.KernelNode.init(
+    "x14_row_argmax_store",
+    .{
+        .role = .row_select_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "argmax_ids", .spec = .{ .buffer_rw = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = true, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "RowArgmaxStore",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX14RowArgmax,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const graph_x14_row_argmax: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "x14_row_argmax",
+            ROW_ARGMAX_CORE_CONTRACT,
+            ROOT_OPERAND_CONSTRAINTS,
+            64,
+            refMapCore,
+            ALL_BACKENDS,
+            .{ .in = &node_x2_rms_row_loader, .store = &node_x14_row_argmax },
+            .{
+                .in = .{ .accepted_granularity = .row_segment, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+                .store = .{ .accepted_granularity = .row_segment, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+            },
+        ),
+    },
+};
+
+// X15: Large-k radix/bounded top-k with per-row bound (consumes selected index per slot from RowTopKMapCore).
+pub const node_x15_radix_topk: tree.KernelNode = tree.KernelNode.init(
+    "x15_radix_topk_bounded_store",
+    .{
+        .role = .radix_topk,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "row_k_bounds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "topk_ids", .spec = .{ .buffer_rw = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "max_k", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = true, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = true, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "RadixTopKBoundedStore",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX15RadixTopK,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const graph_x15_radix_topk_bounded: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "x15_radix_topk_bounded",
+            ROW_TOPK_CORE_CONTRACT,
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            refMapCore,
+            ALL_BACKENDS,
+            .{ .in = &node_x2_rms_row_loader, .store = &node_x15_radix_topk },
+            .{
+                .in = .{ .accepted_granularity = .row_segment, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false }, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+                .store = .{ .accepted_granularity = .row_segment, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false }, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+            },
+        ),
+    },
+};
+
+// X16: int8 attention operand with per-channel statistics.
+pub const node_x16_int8_dequant: tree.KernelNode = tree.KernelNode.init(
+    "x16_int8_per_channel_dequant",
+    .{
+        .role = .int8_attn_quant,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_i8", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ch_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+            .{ .name = "head_dim", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Int8PerChannelDequantLoader",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX16Int8Dequant,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const graph_x16_int8_per_channel: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x16_int8_per_channel",
+            graph_smoke_map_identity.single.map.contract,
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{ .in = &node_x16_int8_dequant, .store = &node_store_bf16_elem },
+            .{
+                .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+                .store = SMOKE_MAP_SLOT_CONTRACTS.store,
+            },
+        ),
+    },
+};
+
+// X17: Ring / multi-segment KV loader with wraparound lane pointers.
+pub const node_x17_ring_kv_loader: tree.KernelNode = tree.KernelNode.init(
+    "x17_ring_kv_segment_loader",
+    .{
+        .role = .ring_kv_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "kv_ring", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .ring_segment } }, .required = true },
+            .{ .name = "ring_capacity", .spec = .scalar_u32, .required = true },
+            .{ .name = "ring_head", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "RingKvSegmentLoaderBf16",
+        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
+    },
+    refX17RingKvLoader,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const graph_x17_ring_kv_loader: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x17_ring_kv_loader",
+            graph_smoke_map_identity.single.map.contract,
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{ .in = &node_x17_ring_kv_loader, .store = &node_store_bf16_elem },
+            .{
+                .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+                .store = SMOKE_MAP_SLOT_CONTRACTS.store,
             },
         ),
     },

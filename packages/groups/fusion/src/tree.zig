@@ -658,28 +658,53 @@ fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
         .weight, .map_in => (role == .source_loader and in_arity == 0) or
             (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
-            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)),
+            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)) or
+            (role == .route_sort and in_arity == 0) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .stencil_conv and (in_arity == 0 or in_arity == 1)) or
+            (role == .dual_loader and in_arity == 0) or
+            (role == .int8_attn_quant and (in_arity == 0 or in_arity == 1)) or
+            (role == .ring_kv_loader and in_arity == 0),
         .act => (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
-            (role == .indexed_gather and in_arity == 1),
-        .act_prepass => role == .prepass_reduce and in_arity == 1,
+            (role == .indexed_gather and in_arity == 1) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .stencil_conv and in_arity == 1) or
+            (role == .int8_attn_quant and in_arity == 1),
+        .act_prepass => (role == .prepass_reduce and in_arity == 1) or
+            (role == .route_sort and in_arity == 1),
         .k_fold => role == .k_fold and in_arity == 1,
         .store, .rope_epilogue => (role == .hook_epilogue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
             (role == .prepass_reduce and in_arity == 1) or
             (role == .tee_store and in_arity == 1) or
             (role == .indexed_scatter and in_arity == 1) or
-            (role == .grouped_reduce and in_arity == 1),
+            (role == .grouped_reduce and in_arity == 1) or
+            (role == .fixed_point_scatter and in_arity == 1) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .row_select_epilogue and in_arity == 1) or
+            (role == .radix_topk and in_arity == 1) or
+            (role == .int8_attn_quant and in_arity == 1),
         .prologue_chain => (role == .source_loader and in_arity == 0) or
             (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
-            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)),
+            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .stencil_conv and (in_arity == 0 or in_arity == 1)) or
+            (role == .dual_loader and in_arity == 0) or
+            (role == .int8_attn_quant and (in_arity == 0 or in_arity == 1)) or
+            (role == .ring_kv_loader and in_arity == 0),
         .epilogue_chain => (role == .hook_epilogue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
             (role == .prepass_reduce and in_arity == 1) or
             (role == .tee_store and in_arity == 1) or
             (role == .indexed_scatter and in_arity == 1) or
-            (role == .grouped_reduce and in_arity == 1),
+            (role == .grouped_reduce and in_arity == 1) or
+            (role == .fixed_point_scatter and in_arity == 1) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .row_select_epilogue and in_arity == 1) or
+            (role == .radix_topk and in_arity == 1) or
+            (role == .int8_attn_quant and in_arity == 1),
         .root_core => false,
     };
 }
@@ -987,6 +1012,128 @@ fn checkNodeSelf(
         }
         if (!has_group_weights) {
             return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "grouped_reduce (X5) requires a read-only buffer operand with index_domain == .group" };
+        }
+    }
+    if (nc.role == .route_sort) {
+        var has_routes = false;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .indexed_list and
+                op.spec.buffer_ro.value_type.eql(.{ .dtype = .int32 }))
+            {
+                has_routes = true;
+                break;
+            }
+        }
+        if (!has_routes) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "route_sort (X8) requires a read-only i32 buffer with index_domain == .indexed_list" };
+        }
+    }
+    if (nc.role == .fixed_point_scatter) {
+        var has_idx = false;
+        var has_u32_acc = false;
+        var has_scale = false;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .indexed_list and
+                op.spec.buffer_ro.value_type.eql(.{ .dtype = .int32 })) has_idx = true;
+            if (op.spec.role().isWritten()) {
+                const buf = op.spec.buffer() orelse unreachable;
+                if (buf.value_type.eql(.{ .dtype = .uint32 })) has_u32_acc = true;
+            }
+            if (op.spec == .scalar_f32) has_scale = true;
+        }
+        if (!has_idx or !has_u32_acc or !has_scale) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "fixed_point_scatter (X9) requires i32 indexed_list, writable u32 accumulator, and scalar_f32 scale" };
+        }
+    }
+    if (nc.role == .mask_hook) {
+        if (!nc.needs_context.row_idx or !nc.needs_context.col_idx) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule4_context_availability, .reason = "mask_hook (X11) must require row_idx and col_idx" };
+        }
+        var has_mask = false;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .mask) {
+                has_mask = true;
+                break;
+            }
+        }
+        if (!has_mask) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "mask_hook (X11) requires a read-only mask buffer with index_domain == .mask" };
+        }
+    }
+    if (nc.role == .stencil_conv) {
+        var has_state = false;
+        for (nc.operands) |op| {
+            if (op.spec.role().isWritten()) {
+                const buf = op.spec.buffer() orelse unreachable;
+                if (buf.index_domain == .stencil_state) {
+                    has_state = true;
+                    break;
+                }
+            }
+        }
+        if (!has_state) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "stencil_conv (X12) requires a writable state-carry buffer with index_domain == .stencil_state" };
+        }
+    }
+    if (nc.role == .dual_loader) {
+        var ro_bufs: u8 = 0;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro) ro_bufs += 1;
+        }
+        if (ro_bufs < 2) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "dual_loader (X13) requires at least 2 read-only buffer operands" };
+        }
+    }
+    if (nc.role == .row_select_epilogue) {
+        if (!nc.needs_context.row_len) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule4_context_availability, .reason = "row_select_epilogue (X14) must require needs_context.row_len" };
+        }
+        var has_out = false;
+        for (nc.operands) |op| {
+            if (op.spec.role().isWritten()) has_out = true;
+        }
+        if (!has_out) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "row_select_epilogue (X14) requires a writable output buffer" };
+        }
+    }
+    if (nc.role == .radix_topk) {
+        if (!nc.needs_context.row_len) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule4_context_availability, .reason = "radix_topk (X15) must require needs_context.row_len" };
+        }
+        var has_bound = false;
+        var has_ids_out = false;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .row) has_bound = true;
+            if (op.spec.role().isWritten()) {
+                const buf = op.spec.buffer() orelse unreachable;
+                if (buf.value_type.eql(.{ .dtype = .int32 })) has_ids_out = true;
+            }
+        }
+        if (!has_bound or !has_ids_out) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "radix_topk (X15) requires a per-row bound buffer (.row) and writable i32 ids buffer" };
+        }
+    }
+    if (nc.role == .int8_attn_quant) {
+        var has_i8 = false;
+        var has_scale = false;
+        for (nc.operands) |op| {
+            const buf = op.spec.buffer() orelse continue;
+            if (buf.value_type.eql(.{ .dtype = .int8 })) has_i8 = true;
+            if (buf.value_type.eql(.{ .dtype = .float32 }) and (buf.index_domain == .col or buf.index_domain == .row)) has_scale = true;
+        }
+        if (!has_i8 or !has_scale) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "int8_attn_quant (X16) requires an int8 operand and a per-channel/row f32 scale buffer" };
+        }
+    }
+    if (nc.role == .ring_kv_loader) {
+        var has_ring = false;
+        var u32_scalars: u8 = 0;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .ring_segment) has_ring = true;
+            if (op.spec == .scalar_u32) u32_scalars += 1;
+        }
+        if (!has_ring or u32_scalars < 2) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "ring_kv_loader (X17) requires a ring_segment buffer and ring_capacity/ring_head scalar_u32 operands" };
         }
     }
     if (nc.supported_tiles.len == 0) {
