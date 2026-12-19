@@ -63,8 +63,10 @@ int qs_ext_init_backend(int backend_kind);
 // `deinit` callbacks, and then destroy the runtime.
 // Concurrency contract: `qs_ext_register_op`, `qs_ext_freeze`, and `qs_ext_shutdown` must not
 // run concurrently with each other or with `qs_ext_invoke_op`; the caller serializes them
-// (normally one thread for setup and teardown). `deinit` runs once per `userdata` under that
-// contract and must not re-enter `qs_ext_shutdown` or `qs_ext_init_backend`.
+// (normally one thread for setup and teardown). `deinit` runs once per `userdata` under the
+// runtime teardown lock (with the runtime already quiesced): `deinit` may only free host memory
+// and existing `mlx_array` handles, and must not call `qs_ext_shutdown`, `qs_ext_init_backend`,
+// or any `mlx_*` op that re-enters runtime initialization.
 // Any caller session invoking plugin ops on a standalone Context must finish before
 // `qs_ext_shutdown`. Arrays may be freed after `qs_ext_shutdown` returns, but an array free must
 // not run concurrently with `qs_ext_shutdown`.

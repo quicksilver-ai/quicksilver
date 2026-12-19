@@ -2500,4 +2500,45 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
         try st.finalize(a, &rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "ZC-SCOPE", 1, 1, "Hold.releaseGpuWithKind");
     }
+    // 5. OG-4 tightened checks: pre-RMW `defer self...`, pre-RMW `const h = self`, and post-`drop_fn` `self`.
+    {
+        const rows = [_]zc.Row{og4_row};
+        const bad_defer =
+            \\pub const Hold = struct {
+            \\    pub fn release(self: *Hold) void {
+            \\        defer _ = self.state.load(.acquire);
+            \\        const prev = self.state.fetchSub(1, .acq_rel);
+            \\        const prev_refs: u32 = @truncate(prev);
+            \\        if (prev_refs == 1) self.drop_fn(self);
+            \\    }
+            \\    fn releaseOpenWithKind(self: *Hold) void {
+            \\        const h = self;
+            \\        _ = h;
+            \\        const prev = self.state.fetchSub(1, .acq_rel);
+            \\        const prev_refs: u32 = @truncate(prev);
+            \\        if (prev_refs == 1) self.drop_fn(self);
+            \\    }
+            \\    fn releaseGpuWithKind(self: *Hold) bool {
+            \\        const prev = self.state.fetchSub(1, .acq_rel);
+            \\        const prev_refs: u32 = @truncate(prev);
+            \\        if (prev_refs == 1) {
+            \\            self.drop_fn(self);
+            \\            self.ctx.unref();
+            \\        }
+            \\        return true;
+            \\    }
+            \\};
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", bad_defer, &rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &rows, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 3), r.findings.items.len);
+        try std.testing.expectEqualStrings("OG-4", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("OG-4", r.findings.items[1].row_id);
+        try std.testing.expectEqualStrings("OG-4", r.findings.items[2].row_id);
+    }
 }

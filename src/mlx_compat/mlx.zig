@@ -2104,6 +2104,7 @@ const Runtime = struct {
 
 var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_rt: ?*Runtime = null;
+threadlocal var tls_in_plugin_deinit: u32 = 0;
 var g_gpu_stream_token: u8 = 1;
 var g_cpu_stream_token: u8 = 2;
 var g_gpu_device_token: u8 = 1;
@@ -2215,6 +2216,9 @@ pub fn arrayWriteEpoch(arr: mlx_array) u64 {
 }
 
 fn getRuntime() ext.Error!*Runtime {
+    if (comptime @import("builtin").mode == .debug) {
+        std.debug.assert(tls_in_plugin_deinit == 0);
+    }
     if (g_rt) |r| return r;
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
@@ -2234,6 +2238,9 @@ pub fn getContext() ext.Error!*root.Context {
 }
 
 pub fn initBackend(kind: ext.BackendKind) ext.Error!void {
+    if (comptime @import("builtin").mode == .debug) {
+        std.debug.assert(tls_in_plugin_deinit == 0);
+    }
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     const next = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
@@ -2249,6 +2256,9 @@ pub fn initBackend(kind: ext.BackendKind) ext.Error!void {
 }
 
 pub fn shutdown() void {
+    if (comptime @import("builtin").mode == .debug) {
+        std.debug.assert(tls_in_plugin_deinit == 0);
+    }
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (g_rt) |old| {
@@ -2264,6 +2274,9 @@ pub fn shutdown() void {
 /// 3. Global registry content teardown (`deinit_fn(userdata)` runs strictly after all Runtime CBs).
 /// 4. Runtime resource destruction.
 pub fn shutdownWithGlobalRegistry() ext.Error!void {
+    if (comptime @import("builtin").mode == .debug) {
+        std.debug.assert(tls_in_plugin_deinit == 0);
+    }
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     try ext.beginShutdownGlobalRegistry();
@@ -2272,6 +2285,12 @@ pub fn shutdownWithGlobalRegistry() ext.Error!void {
     if (old_opt) |old| {
         old.quiesceForTeardown();
     }
+    if (comptime @import("builtin").mode == .debug) {
+        tls_in_plugin_deinit += 1;
+    }
+    defer if (comptime @import("builtin").mode == .debug) {
+        tls_in_plugin_deinit -= 1;
+    };
     ext.finishShutdownGlobalRegistry();
     if (old_opt) |old| {
         old.finishDestroyAfterQuiesce();
@@ -2415,7 +2434,7 @@ pub const ArrayBox = struct {
             .managed_payload => |m| {
                 if (m.wrapped_raw) |raw| {
                     if (self.resident.load(.acquire)) {
-                        self.hold.ctx.evictResident(raw);
+                        _ = self.hold.ctx.evictResident(raw);
                     }
                     m.vt.bufferRelease(raw);
                 }
@@ -3053,11 +3072,11 @@ const GraphResources = struct {
         for (self.retained_boxes.items) |rb| rb.release();
         self.retained_boxes.deinit(std.heap.c_allocator);
         if (self.exec_arena) |*ea| {
-            self.hold.ctx.evictResident(ea.buf.raw);
+            _ = self.hold.ctx.evictResident(ea.buf.raw);
             ea.deinit();
         }
         if (self.const_arena) |*ca| {
-            self.hold.ctx.evictResident(ca.buf.raw);
+            _ = self.hold.ctx.evictResident(ca.buf.raw);
             ca.deinit();
         }
         std.heap.c_allocator.destroy(self);
@@ -3271,7 +3290,7 @@ pub const NativeGraph = struct {
         cs.allocs.deinit(std.heap.c_allocator);
         if (cs.const_arena) |*ca| {
             if (ca.buf.ownerHold()) |h| {
-                h.ctx.evictResident(ca.buf.raw);
+                _ = h.ctx.evictResident(ca.buf.raw);
             }
             ca.deinit();
             cs.const_arena = null;
@@ -3307,7 +3326,7 @@ pub const NativeGraph = struct {
             cs.allocs.deinit(std.heap.c_allocator);
             if (cs.const_arena) |*ca| {
                 if (ca.buf.ownerHold()) |h| {
-                    h.ctx.evictResident(ca.buf.raw);
+                    _ = h.ctx.evictResident(ca.buf.raw);
                 }
                 ca.deinit();
                 cs.const_arena = null;

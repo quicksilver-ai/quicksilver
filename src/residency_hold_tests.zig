@@ -41,7 +41,12 @@ const FakeBackend = struct {
     var g_fail_hook: std.atomic.Value(bool) = .init(false);
     var g_fail_commit: std.atomic.Value(bool) = .init(false);
     var g_fail_wait: std.atomic.Value(bool) = .init(false);
+    var g_fail_alloc: std.atomic.Value(bool) = .init(false);
     var g_virtual_alloc: std.atomic.Value(bool) = .init(false);
+    var g_residency_order_seq: std.atomic.Value(u32) = .init(0);
+    var g_last_evict_seq: std.atomic.Value(u32) = .init(0);
+    var g_last_commit_seq: std.atomic.Value(u32) = .init(0);
+    var g_last_purge_seq: std.atomic.Value(u32) = .init(0);
     var g_wait_delay_us: std.atomic.Value(u32) = .init(0);
     var g_handler_status: std.atomic.Value(c_int) = .init(0);
     var g_hook_calls: std.atomic.Value(u32) = .init(0);
@@ -71,7 +76,12 @@ const FakeBackend = struct {
         g_fail_hook.store(false, .release);
         g_fail_commit.store(false, .release);
         g_fail_wait.store(false, .release);
+        g_fail_alloc.store(false, .release);
         g_virtual_alloc.store(false, .release);
+        g_residency_order_seq.store(0, .release);
+        g_last_evict_seq.store(0, .release);
+        g_last_commit_seq.store(0, .release);
+        g_last_purge_seq.store(0, .release);
         g_wait_delay_us.store(0, .release);
         g_handler_status.store(0, .release);
         g_hook_calls.store(0, .release);
@@ -200,6 +210,7 @@ const FakeBackend = struct {
             }
         }
         _ = g_residency_removes.fetchAdd(1, .acq_rel);
+        g_last_evict_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
     }
     fn residencyCommit(stream_raw: *anyopaque) void {
         if (g_tracked_queue.load(.acquire)) |fq| {
@@ -210,8 +221,10 @@ const FakeBackend = struct {
             }
         }
         _ = g_residency_commits.fetchAdd(1, .acq_rel);
+        g_last_commit_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
     }
     fn bufferAlloc(_: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
+        if (g_fail_alloc.load(.acquire)) return Error.OutOfMemory;
         const is_virt = g_virtual_alloc.load(.acquire);
         const alloc_len: usize = if (is_virt) 64 else @max(len, 16);
         const mem = std.heap.c_allocator.alloc(u8, alloc_len) catch return Error.OutOfMemory;
@@ -229,6 +242,7 @@ const FakeBackend = struct {
     }
     fn bufferPurge(_: *anyopaque) void {
         _ = g_buf_purges.fetchAdd(1, .acq_rel);
+        g_last_purge_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
     }
     fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {}
     fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {}
@@ -4406,4 +4420,112 @@ test "teardown r3.1: Hold.state 32/10/12/10 lanes support 70,000+ refs, lane iso
     try std.testing.expect(box.hold.isSoleIdle());
     box.hold.release();
     try std.testing.expect(box.dropped.load(.acquire));
+}
+
+// ── Test 51 (Kills a4, a5, a6 + Item 5 skip-purge-on-closed-gate) ──
+
+test "teardown r3 review: failed alloc balances checked_out (a4), teardown evicts+commits before purge (a5), CmdState unrefs hc (a6), and closed gate skips purge" {
+    // 1. Kills mutant a4 (`SlabPool.acquireImpl` errdefer leaks `checked_out` on failed fresh alloc).
+    {
+        FakeBackend.reset();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        defer hc.destroy();
+
+        const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+        FakeBackend.g_fail_alloc.store(true, .release);
+        try std.testing.expectError(Error.OutOfMemory, pool.acquireForGpu(4096));
+        FakeBackend.g_fail_alloc.store(false, .release);
+
+        // `checked_out` MUST have rolled back to 0, so `closeAndRelease()` immediately destroys & poisons core!
+        pool.closeAndRelease();
+        try std.testing.expect(pool.isPoisonedForTest());
+    }
+
+    // 2. Kills mutant a5 (`SlabPool.closeAndRelease` / `deinitBucketSlabLocked` skips evict+commit before purge).
+    {
+        FakeBackend.reset();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        defer hc.destroy();
+
+        const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+        const pb = try pool.acquireForGpu(4096);
+        try std.testing.expect(pb.buf.isResident());
+        pool.release(pb); // sits resident and sole-idle in bucket
+
+        // Close owner gate first (exact Runtime.deinitInPlace order) and reset order counters.
+        hc.closeOwner();
+        FakeBackend.g_residency_removes.store(0, .release);
+        FakeBackend.g_residency_commits.store(0, .release);
+        FakeBackend.g_buf_purges.store(0, .release);
+        FakeBackend.g_residency_order_seq.store(0, .release);
+        FakeBackend.g_last_evict_seq.store(0, .release);
+        FakeBackend.g_last_commit_seq.store(0, .release);
+        FakeBackend.g_last_purge_seq.store(0, .release);
+
+        pool.closeAndRelease();
+        try std.testing.expect(pool.isPoisonedForTest());
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_removes.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_commits.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_purges.load(.acquire));
+        const ev_seq = FakeBackend.g_last_evict_seq.load(.acquire);
+        const cm_seq = FakeBackend.g_last_commit_seq.load(.acquire);
+        const pg_seq = FakeBackend.g_last_purge_seq.load(.acquire);
+        try std.testing.expect(ev_seq > 0 and cm_seq > ev_seq and pg_seq > cm_seq);
+    }
+
+    // 3. Kills mutant a6 (`CmdState` release/wait drops its `hc.unref()`).
+    {
+        FakeBackend.reset();
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        defer hc.destroy();
+
+        const base_refs = hc.refCountForTest();
+        // (a) Uncommitted `release()` returns `hc.refs` to baseline.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+            try std.testing.expectEqual(base_refs + 1, hc.refCountForTest());
+            cb.release();
+            try std.testing.expectEqual(base_refs, hc.refCountForTest());
+        }
+        // (b) Committed `commitAsync()` + completion + `wait()` returns `hc.refs` to baseline.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+            try std.testing.expectEqual(base_refs + 1, hc.refCountForTest());
+            try cb.commitAsync();
+            try std.testing.expectEqual(base_refs + 2, hc.refCountForTest()); // CmdState + beginHandler
+            FakeBackend.fireCb(raw_cb, 0);
+            try std.testing.expectEqual(base_refs + 1, hc.refCountForTest()); // CmdState only
+            _ = try cb.wait();
+            try std.testing.expectEqual(base_refs, hc.refCountForTest());
+        }
+    }
+
+    // 4. Item 5: when `closeOwner()` has already refused eviction (`evictResident() == false`),
+    //    `Buffer.deinitSoleIdlePurge()` skips `bufferPurge` while still releasing the buffer.
+    {
+        FakeBackend.reset();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        defer hc.destroy();
+
+        var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
+        buf.markResident();
+        hc.closeOwner();
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
+        buf.deinitSoleIdlePurge();
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+    }
 }

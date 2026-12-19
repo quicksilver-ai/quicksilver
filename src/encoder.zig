@@ -533,26 +533,14 @@ pub const CommandBuffer = struct {
         };
     }
 
-    const PeekCommitRes = union(enum) {
+    const CommitPrepResult = union(enum) {
         wrong_phase,
         unheld_buffer,
-        ok: *HoldContext,
-    };
-
-    fn peekCommitAsyncLocked(st: *CmdState, _: void) PeekCommitRes {
-        if (st.phase != .recording) return .wrong_phase;
-        if (comptime DEBUG_VERIFY_HOLDS) {
-            if (!st.verifyHoldsCovered()) {
-                return .unheld_buffer;
-            }
-        }
-        return .{ .ok = st.hold_ctx };
-    }
-
-    const CommitPrepResult = enum {
-        wrong_phase,
-        unheld_buffer,
-        ok,
+        owner_closed,
+        ok: struct {
+            hc: *HoldContext,
+            depth: u32,
+        },
     };
 
     fn prepareCommitAsyncLocked(st: *CmdState, dst: *HandlerPayload) CommitPrepResult {
@@ -562,6 +550,11 @@ pub const CommandBuffer = struct {
                 return .unheld_buffer;
             }
         }
+        // Admit the in-flight handler BEFORE flipping `.committed` (single `g_cmd_states` lock
+        // per commit; `hc.mu` is a strict leaf lock so `SlotTable.lock -> hc.mu` is acyclic).
+        // On `OWNER_CLOSED`, refuse cleanly while leaving the CB `.recording` and holds open (H3/H6).
+        const depth = st.hold_ctx.beginHandler() orelse return .owner_closed;
+
         st.phase = .committed;
         st.deinitDebug();
 
@@ -577,32 +570,15 @@ pub const CommandBuffer = struct {
         dst.user_fn = user_fn;
         dst.user_ctx = user_ctx;
         st.holds.moveInto(&dst.holds);
-        return .ok;
+        return .{ .ok = .{ .hc = st.hold_ctx, .depth = depth } };
     }
 
     pub fn commitAsync(self: CommandBuffer) Error!void {
         const raw = self.raw orelse return Error.CommandBufferCommitFailed;
 
-        // 1. Validate recording state and read `hc` BEFORE calling `beginHandler` or flipping
-        //    `.committed`. `CmdState` holds a counted ref to `hc` until `wait()`/`release()`.
-        const peek = g_cmd_states.withLocked(self.handle, {}, peekCommitAsyncLocked) orelse
-            return Error.UnsupportedOperation;
-        const hc = switch (peek) {
-            .wrong_phase => return Error.CommandBufferCommitFailed,
-            .unheld_buffer => return Error.UnsupportedOperation,
-            .ok => |ctx| ctx,
-        };
-
         if (comptime builtin.is_test) {
             if (g_test_before_begin_handler_hook.load(.acquire)) |hook| hook();
         }
-
-        // 2. Register the in-flight handler BEFORE flipping `.committed`. If the owner closed
-        //    its gate (`OWNER_CLOSED`), refuse here while the CB stays `.recording` so `release()`
-        //    drops open holds cleanly without touching the dead queue (H3 / H6 / C01).
-        const depth = hc.beginHandler() orelse return Error.CommandBufferCommitFailed;
-        var handler_handed_off = false;
-        errdefer if (!handler_handed_off) hc.endHandler();
 
         const payload = try g_payload_pool.acquire();
         const prep = g_cmd_states.withLocked(self.handle, payload, prepareCommitAsyncLocked) orelse {
@@ -610,8 +586,8 @@ pub const CommandBuffer = struct {
             return Error.UnsupportedOperation;
         };
 
-        switch (prep) {
-            .wrong_phase => {
+        const admitted = switch (prep) {
+            .wrong_phase, .owner_closed => {
                 g_payload_pool.release(payload);
                 return Error.CommandBufferCommitFailed;
             },
@@ -619,8 +595,13 @@ pub const CommandBuffer = struct {
                 g_payload_pool.release(payload);
                 return Error.UnsupportedOperation;
             },
-            .ok => {},
-        }
+            .ok => |a| a,
+        };
+
+        const hc = admitted.hc;
+        const depth = admitted.depth;
+        var handler_handed_off = false;
+        errdefer if (!handler_handed_off) hc.endHandler();
 
         const need_cap_wait = (depth > HoldContext.MAX_INFLIGHT_CBS);
         // Only take an extra `hc` ref if we will call `waitForCapacity()` after `cmdCommitAsync`

@@ -227,6 +227,8 @@ pub const SlabPool = struct {
 
     /// Production constructor (Teardown Clause 1a & Clause 2): creates a refcounted heap MemPool
     /// core bound to a single `*Context` (`dev`, `queue`, and `holdContext()` cannot diverge).
+    /// Standalone pools created directly from a `Context` must call `closeAndRelease()` before
+    /// `Context.deinit()`.
     pub fn createForContext(
         allocator: std.mem.Allocator,
         ctx: *root.Context,

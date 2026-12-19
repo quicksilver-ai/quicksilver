@@ -30,11 +30,13 @@ pub const BufferHold = struct {
 
     /// Single owner of late buffer residency eviction (routed through `HoldContext.evictResident`
     /// inside `withOwner`). Idempotent: clears `resident` so a buffer is evicted at most once.
-    fn evictResidencyOnce(self: *BufferHold) void {
+    /// Returns `true` iff no eviction was needed or eviction ran while the owner gate was open.
+    fn evictResidencyOnce(self: *BufferHold) bool {
         if (self.resident) {
             self.resident = false;
-            self.hold.ctx.evictResident(self.raw);
+            return self.hold.ctx.evictResident(self.raw);
         }
+        return true;
     }
 
     fn drop(h: *Hold) void {
@@ -42,7 +44,7 @@ pub const BufferHold = struct {
         if (self.hold.counted.load(.acquire)) {
             self.hold.ctx.subInflightDeadBytes(self.len);
         }
-        self.evictResidencyOnce();
+        _ = self.evictResidencyOnce();
         self.vt.bufferRelease(self.raw);
         std.heap.c_allocator.destroy(self);
     }
@@ -140,15 +142,20 @@ pub const Buffer = struct {
     }
 
     /// Synchronously evict residency (via the single `BufferHold.evictResidencyOnce` owner),
-    /// purge backing pages if supported (strictly after residency commit), and drop the sole ref.
+    /// purge backing pages if supported (strictly after residency commit; skipped if `evictResident`
+    /// was refused by a closed owner gate so a buffer still in a live residency set is never purged),
+    /// and drop the sole ref.
     /// Caller MUST have verified sole-idle ownership (`refCount() == 1 and isIdle()`).
     pub fn deinitSoleIdlePurge(self: *Buffer) void {
+        var can_purge = true;
         if (self.hold) |bh| {
             std.debug.assert(bh.hold.refCount() == 1 and bh.hold.isIdle());
-            bh.evictResidencyOnce();
+            can_purge = bh.evictResidencyOnce();
         }
-        if (self.vt.bufferPurge) |purge| {
-            purge(self.raw);
+        if (can_purge) {
+            if (self.vt.bufferPurge) |purge| {
+                purge(self.raw);
+            }
         }
         self.deinit();
     }
@@ -235,7 +242,7 @@ pub const WrapEntry = struct {
     fn drop(h: *Hold) void {
         const self: *WrapEntry = @fieldParentPtr("hold", h);
         if (self.resident) {
-            self.hold.ctx.evictResident(self.raw);
+            _ = self.hold.ctx.evictResident(self.raw);
         }
         self.vt.bufferRelease(self.raw);
         std.heap.c_allocator.destroy(self);

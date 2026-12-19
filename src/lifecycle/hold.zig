@@ -453,7 +453,18 @@ pub const HoldContext = struct {
     }
 
     pub fn isOwnerClosed(self: *const HoldContext) bool {
+        comptime {
+            if (!builtin.is_test) @compileError("isOwnerClosed is test-only");
+        }
         return (self.owner_users.load(.acquire) & OWNER_CLOSED) != 0;
+    }
+
+    /// Test-only helper exposing the HoldContext's own reference count (kills mutant a6).
+    pub fn refCountForTest(self: *const HoldContext) u32 {
+        comptime {
+            if (!builtin.is_test) @compileError("refCountForTest is test-only");
+        }
+        return self.refs.load(.acquire);
     }
 
     /// Late residency add gated by `withOwner` (Teardown Clause 1a/1b).
@@ -483,10 +494,13 @@ pub const HoldContext = struct {
     }
 
     /// Late residency remove + commit gated by `withOwner` (Teardown Clause 1a/1b).
-    pub fn evictResident(self: *HoldContext, buf_raw: *anyopaque) void {
-        if (!self.hasOwnerResidency()) return;
+    /// Returns `true` if no residency eviction was needed or eviction ran while the owner gate was
+    /// open; returns `false` if the owner gate was already `OWNER_CLOSED` (so callers like
+    /// `Buffer.deinitSoleIdlePurge` skip `bufferPurge` rather than purging a still-resident buffer).
+    pub fn evictResident(self: *HoldContext, buf_raw: *anyopaque) bool {
+        if (!self.hasOwnerResidency()) return true;
         const EvictArgs = struct { hc: *HoldContext, buf: *anyopaque };
-        _ = self.withOwner(EvictArgs{ .hc = self, .buf = buf_raw }, struct {
+        return self.withOwner(EvictArgs{ .hc = self, .buf = buf_raw }, struct {
             fn run(a: EvictArgs) void {
                 const q = a.hc.owner_queue_raw.?;
                 a.hc.owner_residency_remove.?(q, a.buf);

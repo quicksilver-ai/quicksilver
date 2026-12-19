@@ -801,7 +801,7 @@ const Walker = struct {
                         break;
                     }
                 }
-                const start_after = (rmw_idx orelse {
+                const rmw_si = rmw_idx orelse {
                     const msg = try std.fmt.allocPrint(
                         self.allocator,
                         "release function '{s}' missing atomic RMW '{s}'",
@@ -810,13 +810,47 @@ const Walker = struct {
                     defer self.allocator.free(msg);
                     try self.emitRowHitAtDecl(ri, f.name_tok, f.decl_path, spec.rmw_method, msg);
                     continue;
-                }) + 1;
+                };
+
+                // Pre-RMW tightening: forbid `defer`/`errdefer` capturing `self` (which would run
+                // after the RMW!) and forbid aliasing `self` (`const h = self`).
+                for (stmts[0..rmw_si]) |pre_stmt| {
+                    const tag = self.tree.nodeTag(pre_stmt);
+                    if (tag == .@"defer" or tag == .@"errdefer") {
+                        if (findFirstIdentInSubtree(self.tree, pre_stmt, spec.receiver)) |bad_tok| {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "forbidden defer/errdefer referencing '{s}' before release RMW",
+                                .{spec.receiver},
+                            );
+                            defer self.allocator.free(msg);
+                            try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                        }
+                    } else if (self.tree.fullVarDecl(pre_stmt)) |vd| {
+                        if (vd.ast.init_node.unwrap()) |init_n| {
+                            if (self.tree.nodeTag(init_n) == .identifier and
+                                std.mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(init_n)), spec.receiver))
+                            {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "forbidden alias of '{s}' before release RMW",
+                                    .{spec.receiver},
+                                );
+                                defer self.allocator.free(msg);
+                                try self.emitRowHitAtDecl(ri, self.tree.nodeMainToken(init_n), f.decl_path, spec.receiver, msg);
+                            }
+                        }
+                    }
+                }
+
+                const start_after = rmw_si + 1;
 
                 for (stmts[start_after..]) |stmt| {
                     if (self.tree.fullIf(stmt)) |full_if| {
                         if (isDropGuardCondition(self.tree, full_if.ast.cond_expr, spec.drop_guard_var)) {
-                            // Sole-drop branch (`if (prev_refs == 1) { ... }`): allow `then_expr`,
-                            // but still forbid `self` in `cond_expr` or any `else_expr`.
+                            // Sole-drop branch (`if (prev_refs == 1) { ... }`): allow `then_expr`
+                            // ONLY up to the `drop_fn` call (nothing may touch `self` after `drop_fn`
+                            // frees the Hold!), and still forbid `self` in `cond_expr` / `else_expr`.
                             if (findFirstIdentInSubtree(self.tree, full_if.ast.cond_expr, spec.receiver)) |bad_tok| {
                                 const msg = try std.fmt.allocPrint(
                                     self.allocator,
@@ -825,6 +859,25 @@ const Walker = struct {
                                 );
                                 defer self.allocator.free(msg);
                                 try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                            }
+                            var drop_sbuf: [2]Ast.Node.Index = undefined;
+                            if (self.tree.blockStatements(&drop_sbuf, full_if.ast.then_expr)) |then_stmts| {
+                                var saw_drop = false;
+                                for (then_stmts) |ts| {
+                                    if (saw_drop) {
+                                        if (findFirstIdentInSubtree(self.tree, ts, spec.receiver)) |bad_tok| {
+                                            const msg = try std.fmt.allocPrint(
+                                                self.allocator,
+                                                "forbidden '{s}' access after drop_fn inside sole-drop branch",
+                                                .{spec.receiver},
+                                            );
+                                            defer self.allocator.free(msg);
+                                            try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                                        }
+                                    } else if (subtreeContainsMethodAccess(self.tree, ts, "drop_fn")) {
+                                        saw_drop = true;
+                                    }
+                                }
                             }
                             if (full_if.ast.else_expr.unwrap()) |else_node| {
                                 if (findFirstIdentInSubtree(self.tree, else_node, spec.receiver)) |bad_tok| {
