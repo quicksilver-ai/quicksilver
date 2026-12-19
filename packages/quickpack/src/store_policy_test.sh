@@ -147,7 +147,7 @@ fi
 rm .quickpack
 cp -Rp "$work/outside/quickpack" .quickpack
 "$qpk" verify --endpoint cpu --device dev-a
-"$qpk" run hello >log 2>&1
+"$qpk" run --endpoint cpu --device dev-a hello >log 2>&1
 grep -Fq "RAN-HELLO" log
 
 # Publish symlink refusals in a git worktree: `.quickpack/libs`, `.quickpack/libs/fixture`,
@@ -218,7 +218,7 @@ check_pub_symlink_case "$work/pub_sym_root"
 # Missing package folder table: verify, publish, patch edit, path, licenses,
 # notices, licenses --write-notices, scan, install --frozen/--offline.
 rm -rf .quickpack/libs/fixture
-"$qpk" run hello >log 2>&1
+"$qpk" run --endpoint cpu --device dev-a hello >log 2>&1
 grep -Fq "RAN-HELLO" log
 reject "$qpk" verify --endpoint cpu --device dev-a
 grep -Fq "qpk verify: FAIL fixture: package folder is not installed" log

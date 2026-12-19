@@ -34,7 +34,7 @@ const USAGE =
     \\  qpk patch add <dep> <diff>               Register a project-relative unified diff
     \\  qpk patch list <dep>                     Show patches in application order
     \\  qpk patch remove <dep> <path>            Unregister patch, keep file. Reinstall to apply changes
-    \\  qpk init [name]                          Create quickpack.yaml + .quickpack/
+    \\  qpk init [name] [--force]                Create quickpack.yaml + .quickpack/
     \\  qpk add <spec> [--name <n>] [--kind <k>] [--subdir <p>] [--version <range>] [--sha256 <hex>] [--build <cmd>] [--endpoint <ep>] [--no-install]
     \\                                           Add backend/weight/kernel/model/lib/asset & install
     \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
@@ -172,7 +172,7 @@ fn collectAndApplyRecipes(
     defer paths.deinit(allocator);
 
     // 1. Environment variable `QPK_RECIPES` (colon or comma separated).
-    if (env_map.get("QPK_RECIPES")) |env_val| {
+    if (env_map.get(recipe.RECIPES_ENV_VAR)) |env_val| {
         var it = std.mem.tokenizeAny(u8, env_val, ":,");
         while (it.next()) |raw| {
             const p = std.mem.trim(u8, raw, " \t\r\n");
@@ -242,7 +242,34 @@ fn writeManifest(allocator: std.mem.Allocator, io: std.Io, m: *const manifest.Ma
 }
 
 fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    const pkg_name = if (args.len > 0) args[0] else "quicksilver-app";
+    var pkg_name_opt: ?[]const u8 = null;
+    var force = false;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "-f")) {
+            force = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            std.debug.print("qpk init: unknown option '{s}'\n", .{arg});
+            return error.InvalidArgs;
+        } else if (pkg_name_opt == null) {
+            pkg_name_opt = arg;
+        } else {
+            std.debug.print("qpk init: unexpected extra argument '{s}'\n", .{arg});
+            return error.InvalidArgs;
+        }
+    }
+    if (!force) {
+        if (fsopen.statNoFollow(allocator, fsopen.CWD, manifest.MANIFEST_FILE)) |_| {
+            std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{manifest.MANIFEST_FILE});
+            return error.AlreadyExists;
+        } else |err| switch (err) {
+            fsopen.Error.NotFound => {},
+            else => {
+                std.debug.print("qpk init: failed to inspect '{s}': {s}\n", .{ manifest.MANIFEST_FILE, @errorName(err) });
+                return err;
+            },
+        }
+    }
+    const pkg_name = pkg_name_opt orelse "quicksilver-app";
     var m = try manifest.Manifest.initDefault(allocator, pkg_name);
     defer m.deinit();
     {
@@ -259,7 +286,10 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     defer allocator.free(base_yaml);
     const full_yaml = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_ENTRYPOINTS_COMMENT });
     defer allocator.free(full_yaml);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = full_yaml });
+    try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    });
     try std.Io.Dir.cwd().createDirPath(io, manifest.STORE_DIR ++ "/backends");
     try std.Io.Dir.cwd().createDirPath(io, manifest.STORE_DIR ++ "/plugins");
     try std.Io.Dir.cwd().createDirPath(io, manifest.STORE_DIR ++ "/bin");
@@ -598,24 +628,24 @@ fn cmdInstallWithMode(
             return error.UnsupportedEndpoint;
         }
     }
-    const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
+    const env_recipes = env_map.get(recipe.RECIPES_ENV_VAR) orelse "";
+    var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var sort_lists = true;
     if (locked_mode) {
-        // Locks written before endpoints:/files: were canonicalized carry a
-        // fingerprint computed in declaration order. Replay those with the
-        // legacy order so an unchanged manifest does not report drift.
-        var expected = try lf.fingerprint(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs);
-        if (lf.resolution) |locked| {
-            if (!std.mem.eql(u8, &locked, &expected)) {
-                const legacy = try lf.fingerprintOrder(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs, false);
-                if (std.mem.eql(u8, &locked, &legacy)) {
-                    expected = legacy;
-                    sort_lists = false;
-                }
-            }
-        }
-        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, expected, offline)) {
+        const fm = try resolution.checkFingerprint(
+            &lf,
+            &m,
+            rc.probe.endpoint,
+            rc.probe.device,
+            allow_builds,
+            env_recipes,
+            cli_recipes.items,
+            "qpk",
+        );
+        inputs = fm.inputs;
+        sort_lists = fm.sort_lists;
+        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline)) {
             .warm => {
                 try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
@@ -623,9 +653,11 @@ fn cmdInstallWithMode(
             },
             .stage => {
                 if (offline) return error.StoreMiss;
-                expected_fingerprint = expected;
+                expected_fingerprint = fm.expected;
             },
         }
+    } else {
+        inputs = try resolution.prepare(&m, env_recipes, cli_recipes.items);
     }
 
     if (reader_lease) |*rl| {
@@ -994,34 +1026,21 @@ fn cmdVerify(
         return error.EmptyLockfile;
     }
 
-    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0) {
+    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0 or resolution.hasEnvTargetOrRecipes(env_map)) {
         var m = try readManifest(allocator, io);
         defer m.deinit();
         var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
-        const locked = lf.resolution orelse {
-            std.debug.print("qpk verify: FAIL '{s}' has no resolution fingerprint to verify target/recipes against\n", .{manifest.LOCK_FILE});
-            return error.LegacyLockfile;
-        };
-        var matched = false;
-        for ([_]bool{ false, true }) |builds| {
-            for ([_]bool{ true, false }) |sort_lists| {
-                const candidate = try lf.fingerprintOrder(&m, rc.probe.endpoint, rc.probe.device, builds, inputs, sort_lists);
-                if (std.mem.eql(u8, &locked, &candidate)) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (matched) break;
-        }
-        if (!matched) {
-            std.debug.print("qpk verify: FAIL resolution drift for endpoint={s}, device={s}\n", .{
-                rc.probe.endpoint,
-                rc.probe.device orelse "<none>",
-            });
-            return error.ResolutionDrift;
-        }
+        _ = try resolution.checkFingerprint(
+            &lf,
+            &m,
+            rc.probe.endpoint,
+            rc.probe.device,
+            null,
+            env_map.get(recipe.RECIPES_ENV_VAR) orelse "",
+            cli_recipes.items,
+            "qpk verify",
+        );
     }
 
     // A symlinked store always fails PathEscape. A missing store is fine only
@@ -2788,7 +2807,7 @@ pub fn main(init: std.process.Init) !void {
         defer m.deinit();
         var rc = try collectAndApplyRecipes(gpa, io, init.environ_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(gpa);
-        const exit_code = try runner.runScriptWithOverrides(
+        const exit_code = try runner.runScriptWithRecipes(
             gpa,
             io,
             init.environ_map,
@@ -2797,6 +2816,7 @@ pub fn main(init: std.process.Init) !void {
             extra_args.items,
             explicit_ep,
             explicit_dev,
+            cli_recipes.items,
             if (rc.applied.env.count() > 0) &rc.applied.env else null,
             if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
         );
@@ -2845,7 +2865,7 @@ pub fn main(init: std.process.Init) !void {
             }
             var rc = try collectAndApplyRecipes(gpa, io, init.environ_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
             defer rc.deinit(gpa);
-            const exit_code = try runner.runScriptWithOverrides(
+            const exit_code = try runner.runScriptWithRecipes(
                 gpa,
                 io,
                 init.environ_map,
@@ -2854,6 +2874,7 @@ pub fn main(init: std.process.Init) !void {
                 extra_args.items,
                 explicit_ep,
                 explicit_dev,
+                cli_recipes.items,
                 if (rc.applied.env.count() > 0) &rc.applied.env else null,
                 if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
             );

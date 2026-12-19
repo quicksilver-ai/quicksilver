@@ -15,7 +15,7 @@
         "source_sha256": "sha256-tree-v2:cddd574d3dcbc92139e783a03550b2320373cb7f9b5a4fca4b1cbfa30539ee86"
       },
       "mirror_commit": "14846b21becaf154bab48c21287d1cdab4dac0c5",
-      "notices_sha256": "3ea5e1b483da4397b25022d615f9ab8890950bfd480b0b9ea713e149d7f9bdd7",
+      "notices_sha256": "cc322e0d09a8fe851942a2930528c19a4e224b8872a8ef64782b205da0b3a9dd",
       "package": "mlx_serve_primitives",
       "preview_sha256": "15367c9e57f0aff6e92c5027fb53d5887a5eeb653c4d307413964b9dc6a1884b"
     },
@@ -38,7 +38,7 @@
         "sha256": "sha256-tree-v2:a7fb79ab46df5b8df94149200e416eadb0d815a538ba1f319355ebbd414fdc02",
         "source_sha256": "sha256-tree-v2:6bcff2a8fe27f099f014482bf6adfad5390f7d4b413d01bbff22b372ec70334f"
       },
-      "notices_sha256": "6655eac645ca8e674eb09093674ce720cdc7b29ff479fd89550d3e2c7e489f72",
+      "notices_sha256": "7dad1d9b313beee3c6751782f099af8469e4fcad57d5ba25622971cc54fdea5b",
       "package": "mlx_serve_primitives",
       "preview_sha256": "15367c9e57f0aff6e92c5027fb53d5887a5eeb653c4d307413964b9dc6a1884b"
     }
