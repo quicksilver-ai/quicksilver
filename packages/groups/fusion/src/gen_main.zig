@@ -105,6 +105,7 @@ const KernelModuleEntry = struct {
     be_name: []const u8,
     flat_fname: []const u8,
     math_order: c.MathOrder,
+    group: c.KernelGroup,
 };
 
 fn emitFusionKernelsModule(
@@ -121,6 +122,8 @@ fn emitFusionKernelsModule(
         try zw.print("pub const {s}_{s}_msl: []const u8 = @embedFile(\"{s}\");\n", .{ entry.rid, entry.be_name, entry.flat_fname });
         try zw.print("pub const {s}_{s}_fn: [:0]const u8 = \"qs_fus__{s}\";\n", .{ entry.rid, entry.be_name, entry.rid });
         try zw.print("pub const {s}_{s}_math_order: fusion.contract.MathOrder = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.math_order) });
+        try zw.print("pub const {s}_{s}_group: fusion.contract.KernelGroup = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.group) });
+        try zw.print("pub const {s}_{s}_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.{s}, .{s});\n", .{ entry.rid, entry.be_name, @tagName(entry.math_order), @tagName(entry.group) });
     }
     return allocator.dupe(u8, zig_mod.written());
 }
@@ -235,6 +238,7 @@ fn emitDeviceMslBundle(
             .be_name = be_name,
             .flat_fname = flat_fname,
             .math_order = entry.math_order,
+            .group = entry.group,
         });
     }
 
@@ -322,7 +326,7 @@ pub fn main(init: std.process.Init) !void {
     try cwd.writeFile(init.io, .{ .sub_path = out_path, .data = header });
 }
 
-test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .fast_lossless)" {
+test "gen_main: emitFusionKernelsModule preserves per-row MathOrder, KernelGroup, and pipelineMathMode" {
     const a = std.testing.allocator;
     const entries = [_]KernelModuleEntry{
         .{
@@ -330,12 +334,21 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .be_name = "metal",
             .flat_fname = "synthetic_mlx_metal.metal",
             .math_order = .mlx,
+            .group = .smoke,
         },
         .{
             .rid = "synthetic_fast",
             .be_name = "metal",
             .flat_fname = "synthetic_fast_metal.metal",
             .math_order = .fast_lossless,
+            .group = .smoke,
+        },
+        .{
+            .rid = "synthetic_qwen4",
+            .be_name = "metal",
+            .flat_fname = "synthetic_qwen4_metal.metal",
+            .math_order = .fast_lossless,
+            .group = .qwen4,
         },
     };
     const emitted = try emitFusionKernelsModule(a, &entries);
@@ -344,12 +357,23 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
     try std.testing.expect(std.mem.indexOf(
         u8,
         emitted,
-        "pub const synthetic_mlx_metal_math_order: fusion.contract.MathOrder = .mlx;\n",
+        "pub const synthetic_mlx_metal_math_order: fusion.contract.MathOrder = .mlx;\n" ++
+            "pub const synthetic_mlx_metal_group: fusion.contract.KernelGroup = .smoke;\n" ++
+            "pub const synthetic_mlx_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.mlx, .smoke);\n",
     ) != null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         emitted,
-        "pub const synthetic_fast_metal_math_order: fusion.contract.MathOrder = .fast_lossless;\n",
+        "pub const synthetic_fast_metal_math_order: fusion.contract.MathOrder = .fast_lossless;\n" ++
+            "pub const synthetic_fast_metal_group: fusion.contract.KernelGroup = .smoke;\n" ++
+            "pub const synthetic_fast_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.fast_lossless, .smoke);\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_qwen4_metal_math_order: fusion.contract.MathOrder = .fast_lossless;\n" ++
+            "pub const synthetic_qwen4_metal_group: fusion.contract.KernelGroup = .qwen4;\n" ++
+            "pub const synthetic_qwen4_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.fast_lossless, .qwen4);\n",
     ) != null);
 }
 

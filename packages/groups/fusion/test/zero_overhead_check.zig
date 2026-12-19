@@ -20,6 +20,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fusion = @import("quickgroup_fusion");
+const kg_common = @import("quickgroup_common");
 
 fn runCmd(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const res = try std.process.run(allocator, io, .{ .argv = argv });
@@ -240,10 +241,10 @@ fn checkPairAndMutant(
     });
 }
 
-fn mathOrderForGraphId(graph_id: []const u8) !fusion.contract.MathOrder {
+fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {
     inline for (fusion.graphs.DEVICE_SMOKE_GRAPHS) |entry| {
         if (std.mem.eql(u8, entry.graph.single.id(), graph_id)) {
-            return entry.math_order;
+            return fusion.contract.pipelineMathMode(entry.math_order, entry.group);
         }
     }
     return error.UnknownDeviceSmokeGraph;
@@ -302,20 +303,20 @@ fn compileNvptxIr(
     src_path: []const u8,
     out_ll_path: []const u8,
 ) !void {
-    if (math_mode == .fast) {
-        try runCmd(allocator, io, &.{
+    switch (math_mode) {
+        .fast => try runCmd(allocator, io, &.{
             zig_exe, "c++", "-target", "nvptx64-cuda", "-x", "c++", "-std=c++14",
             "-O2", "-ffreestanding", "-fno-exceptions", "-fno-rtti",
             "-ffast-math", "-DQS_FAST_MATH=1",
             "-S", "-emit-llvm", src_path, "-o", out_ll_path,
-        });
-    } else {
-        try runCmd(allocator, io, &.{
+        }),
+        .precise, .relaxed => try runCmd(allocator, io, &.{
             zig_exe, "c++", "-target", "nvptx64-cuda", "-x", "c++", "-std=c++14",
             "-O2", "-ffreestanding", "-fno-exceptions", "-fno-rtti",
             "-DQS_REQUIRE_PRECISE=1",
             "-S", "-emit-llvm", src_path, "-o", out_ll_path,
-        });
+        }),
+        .mlx_safe => return error.UnsupportedOperation,
     }
 }
 
@@ -328,19 +329,103 @@ fn compileMetalAir(
     src_path: []const u8,
     out_path: []const u8,
 ) !void {
-    const mode_flag = if (math_mode == .fast) "-fmetal-math-mode=fast" else "-fmetal-math-mode=safe";
-    const def_flag = if (math_mode == .fast) "-DQS_FAST_MATH=1" else "-DQS_REQUIRE_PRECISE=1";
-    if (emit_text_ir) {
-        try runCmd(allocator, io, &.{
-            metal_bin, "-std=metal3.2", "-O2", mode_flag, def_flag,
-            "-S", "-emit-llvm", src_path, "-o", out_path,
-        });
-    } else {
-        try runCmd(allocator, io, &.{
-            metal_bin, "-std=metal3.2", "-O2", mode_flag, def_flag,
-            "-c", src_path, "-o", out_path,
-        });
+    const mode_flag = switch (math_mode) {
+        .fast => "-fmetal-math-mode=fast",
+        .relaxed => "-fmetal-math-mode=relaxed",
+        .precise, .mlx_safe => "-fmetal-math-mode=safe",
+    };
+    const emit_flags: []const []const u8 = if (emit_text_ir) &.{ "-S", "-emit-llvm" } else &.{"-c"};
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ metal_bin, "-std=metal3.2", "-O2", mode_flag });
+    switch (math_mode) {
+        .fast => try argv.append(allocator, "-DQS_FAST_MATH=1"),
+        .relaxed => {},
+        .precise => try argv.append(allocator, "-DQS_REQUIRE_PRECISE=1"),
+        .mlx_safe => try argv.appendSlice(allocator, &.{ "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" }),
     }
+    try argv.appendSlice(allocator, emit_flags);
+    try argv.appendSlice(allocator, &.{ src_path, "-o", out_path });
+    try runCmd(allocator, io, argv.items);
+}
+
+fn checkMetalFpContractPolicy(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    work_dir: []const u8,
+    metal_bin: []const u8,
+) !void {
+    const probe_body =
+        \\QS_KERNEL qs_zo_fp_contract_probe(
+        \\    QS_BUF_IN(float, a, 0),
+        \\    QS_BUF_IN(float, b, 1),
+        \\    QS_BUF_IN(float, c, 2),
+        \\    QS_BUF_OUT(float, out_fma, 3),
+        \\    QS_BUF_OUT(float, out_div, 4)
+        \\    QS_METAL_ATTRS
+        \\) {
+        \\    const qs_u32 i = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X();
+        \\    out_fma[i] = a[i] * b[i] + c[i];
+        \\    out_div[i] = a[i] / b[i];
+        \\}
+        \\
+    ;
+
+    const mlx_safe_mode = fusion.contract.pipelineMathMode(.fast_lossless, .qwen4);
+    if (mlx_safe_mode != .mlx_safe) return error.UnexpectedQwen4MathMode;
+    const strict_mode = fusion.contract.pipelineMathMode(.mlx, .smoke);
+    if (strict_mode != .precise) return error.UnexpectedStrictMathMode;
+
+    // Compile the EXACT SAME portable source (`qs_kernel.h` + probe) under `.mlx_safe` vs `.precise`
+    // to prove `MathMode.mlx_safe` vs `MathMode.precise` alone governs FP contraction + strict division.
+    const src_probe = try kg_common.assemblePortableUnits(allocator, &.{
+        .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER },
+        .{ .name = "fp_contract_probe.qk.hpp", .source = probe_body },
+    });
+    defer allocator.free(src_probe);
+
+    const p_probe = try std.fs.path.join(allocator, &.{ work_dir, "zo_fp_contract_probe.metal" });
+    defer allocator.free(p_probe);
+    const ll_mlx_safe = try std.fs.path.join(allocator, &.{ work_dir, "zo_fp_mlx_safe_air.ll" });
+    defer allocator.free(ll_mlx_safe);
+    const ll_precise = try std.fs.path.join(allocator, &.{ work_dir, "zo_fp_precise_air.ll" });
+    defer allocator.free(ll_precise);
+
+    try cwd.writeFile(io, .{ .sub_path = p_probe, .data = src_probe });
+
+    try compileMetalAir(allocator, io, metal_bin, mlx_safe_mode, true, p_probe, ll_mlx_safe);
+    try compileMetalAir(allocator, io, metal_bin, strict_mode, true, p_probe, ll_precise);
+
+    const ir_safe_full = try cwd.readFileAlloc(io, ll_mlx_safe, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(ir_safe_full);
+    const ir_strict_full = try cwd.readFileAlloc(io, ll_precise, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(ir_strict_full);
+
+    const ir_safe = try extractNormalizedFnAndAttrsIr(allocator, ir_safe_full, "qs_zo_fp_contract_probe");
+    defer allocator.free(ir_safe);
+    const ir_strict = try extractNormalizedFnAndAttrsIr(allocator, ir_strict_full, "qs_zo_fp_contract_probe");
+    defer allocator.free(ir_strict);
+
+    // mlx_safe (Qwen4 D4): MTLMathModeSafe + QS_FP_CONTRACT_ON -> emits FMA and strict IEEE fdiv (no fast-math fdiv).
+    if (std.mem.indexOf(u8, ir_safe, "@air.fma.f32(") == null and std.mem.indexOf(u8, ir_safe, "@llvm.fmuladd.f32(") == null) {
+        std.debug.print("[zero-overhead] FAIL (metal-air-mlx-safe): mlx_safe did not contract a*b+c to FMA:\n{s}\n", .{ir_safe});
+        return error.MlxSafeMissingFma;
+    }
+    if (std.mem.indexOf(u8, ir_safe, "fdiv float ") == null or std.mem.indexOf(u8, ir_safe, "fdiv fast ") != null) {
+        std.debug.print("[zero-overhead] FAIL (metal-air-mlx-safe): mlx_safe did not keep strict IEEE fdiv:\n{s}\n", .{ir_safe});
+        return error.MlxSafeLostStrictDiv;
+    }
+    // precise: MTLMathModeSafe + #pragma STDC FP_CONTRACT OFF -> no FMA contraction, separate fmul + fadd.
+    if (std.mem.indexOf(u8, ir_strict, "@air.fma.f32(") != null or std.mem.indexOf(u8, ir_strict, "@llvm.fmuladd.f32(") != null) {
+        std.debug.print("[zero-overhead] FAIL (metal-air-mlx-safe): precise unexpectedly contracted a*b+c to FMA:\n{s}\n", .{ir_strict});
+        return error.PreciseUnexpectedFma;
+    }
+    if (std.mem.indexOf(u8, ir_strict, "fmul float ") == null or std.mem.indexOf(u8, ir_strict, "fadd float ") == null) {
+        std.debug.print("[zero-overhead] FAIL (metal-air-mlx-safe): precise missing separate fmul+fadd:\n{s}\n", .{ir_strict});
+        return error.PreciseMissingSeparateOps;
+    }
+    std.debug.print("[zero-overhead] PASS (metal-air-mlx-safe): mlx_safe emits FMA + strict fdiv; precise keeps separate fmul+fadd\n", .{});
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -368,9 +453,9 @@ pub fn main(init: std.process.Init) !void {
     const work_dir = std.fs.path.dirname(out_ok_path) orelse ".";
     try cwd.createDirPath(io, work_dir);
 
-    const map_id_mode = fusion.contract.pipelineMathMode(try mathOrderForGraphId("smoke_map_identity"));
-    const map_sc_mode = fusion.contract.pipelineMathMode(try mathOrderForGraphId("smoke_map_scaled"));
-    const rope_empty_mode = fusion.contract.pipelineMathMode(try mathOrderForGraphId("smoke_rope_empty"));
+    const map_id_mode = try mathModeForGraphId("smoke_map_identity");
+    const map_sc_mode = try mathModeForGraphId("smoke_map_scaled");
+    const rope_empty_mode = try mathModeForGraphId("smoke_rope_empty");
 
     const map_id_src = try cwd.readFileAlloc(io, map_id_path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(map_id_src);
@@ -542,6 +627,9 @@ pub fn main(init: std.process.Init) !void {
                     defer allocator.free(nm);
                     try checkPairAndMutant("metal-air-rope-empty-slot", ng, nd, nm);
                 }
+
+                // Compiled Metal AIR proof for `.mlx_safe` (FMA + strict IEEE fdiv) vs `.precise` (separate fmul+fadd).
+                try checkMetalFpContractPolicy(allocator, io, cwd, work_dir, metal_bin);
             },
             .absent => |info| {
                 defer allocator.free(info.stderr);

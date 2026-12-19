@@ -47,6 +47,7 @@ enum {
     QS_MATH_FAST = 0,
     QS_MATH_PRECISE = 1,
     QS_MATH_RELAXED = 2,
+    QS_MATH_MLX_SAFE = 3,
 };
 
 QS_HIDDEN const char* qs_metal_last_error(void);

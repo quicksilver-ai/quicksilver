@@ -787,6 +787,9 @@ static id<MTLLibrary> compile_library_from_source(
         if (math_mode == QS_MATH_PRECISE) {
             opts.mathMode = MTLMathModeSafe;
             opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
+        } else if (math_mode == QS_MATH_MLX_SAFE) {
+            opts.mathMode = MTLMathModeSafe;
+            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1, @"QS_FP_CONTRACT_ON": @1 };
         } else if (math_mode == QS_MATH_RELAXED) {
             opts.mathMode = MTLMathModeRelaxed;
         } else {
@@ -800,6 +803,8 @@ static id<MTLLibrary> compile_library_from_source(
 #pragma clang diagnostic pop
         if (math_mode == QS_MATH_PRECISE) {
             opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
+        } else if (math_mode == QS_MATH_MLX_SAFE) {
+            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1, @"QS_FP_CONTRACT_ON": @1 };
         } else if (math_mode == QS_MATH_FAST) {
             opts.preprocessorMacros = @{ @"QS_FAST_MATH": @1 };
         }

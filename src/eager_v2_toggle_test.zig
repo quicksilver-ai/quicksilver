@@ -124,8 +124,8 @@ test "T-TOGGLE-1 latch-off" {
     // 5. Encoder baseline path: locked `verifyLive`, NO PSO dedup, always-on sticky tgmem reset + K05 + tgmem OOB.
     var pso_a_raw: u8 = 0;
     var pso_b_raw: u8 = 0;
-    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32 };
-    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32 };
+    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
+    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
     var stream = try dev1.createStream();
     defer stream.deinit();
 
@@ -174,8 +174,8 @@ test "T-TOGGLE-1 latch-on" {
     // 4. Encoder eager path: lock-free `verifyLive`, PSO dedup, sticky tgmem reset, fresh cache on enc2.
     var pso_a_raw: u8 = 0;
     var pso_b_raw: u8 = 0;
-    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32 };
-    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32 };
+    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
+    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
     var stream = try dev1.createStream();
     defer stream.deinit();
 

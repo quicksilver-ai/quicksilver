@@ -5844,22 +5844,25 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    // Math mode comes directly from each matrix row's `math_order` (never hard-coded).
+    // Math mode comes directly from each generated matrix entry (`pipelineMathMode(math_order, group)`).
     const pso_id = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = fusion_gen.smoke_map_identity_metal_fn,
         .msl_source = fusion_gen.smoke_map_identity_metal_msl,
-        .math_mode = kg_fusion.contract.pipelineMathMode(fusion_gen.smoke_map_identity_metal_math_order),
+        .math_mode = fusion_gen.smoke_map_identity_metal_math_mode,
     });
     const pso_sc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = fusion_gen.smoke_map_scaled_metal_fn,
         .msl_source = fusion_gen.smoke_map_scaled_metal_msl,
-        .math_mode = kg_fusion.contract.pipelineMathMode(fusion_gen.smoke_map_scaled_metal_math_order),
+        .math_mode = fusion_gen.smoke_map_scaled_metal_math_mode,
     });
     const pso_rope = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = fusion_gen.smoke_rope_empty_metal_fn,
         .msl_source = fusion_gen.smoke_rope_empty_metal_msl,
-        .math_mode = kg_fusion.contract.pipelineMathMode(fusion_gen.smoke_rope_empty_metal_math_order),
+        .math_mode = fusion_gen.smoke_rope_empty_metal_math_mode,
     });
+    try std.testing.expectEqual(qs.types.MathMode.fast, pso_id.math_mode);
+    try std.testing.expectEqual(qs.types.MathMode.fast, pso_sc.math_mode);
+    try std.testing.expectEqual(qs.types.MathMode.fast, pso_rope.math_mode);
 
     // Non-multiple-of-64 count exercises threadgroup tail predication (`idx >= total_elems`).
     const n: usize = 1000;
@@ -5942,6 +5945,93 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
             try std.testing.expectEqual(expected, got_sc[i]);
         }
     }
+}
+
+test "gpu: MathMode.mlx_safe compiles with MTLMathModeSafe + FMA contraction ON and strict IEEE fdiv" {
+    const kg_common = @import("quickgroup_common");
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const probe_body =
+        \\QS_KERNEL qs_gpu_mlx_safe_probe(
+        \\    QS_BUF_IN(float, in_vals, 0),
+        \\    QS_BUF_OUT(float, out_vals, 1)
+        \\    QS_METAL_ATTRS
+        \\) {
+        \\    if (QS_THREAD_IDX_X() == 0u) {
+        \\        const float a = in_vals[0];
+        \\        const float b = in_vals[1];
+        \\        const float c = in_vals[2];
+        \\        const float num = in_vals[3];
+        \\        const float den = in_vals[4];
+        \\        out_vals[0] = a * b + c;
+        \\        out_vals[1] = num / den;
+        \\    }
+        \\}
+        \\
+    ;
+    const src = try kg_common.assemblePortableUnits(std.testing.allocator, &.{
+        .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER },
+        .{ .name = "mlx_safe_probe.qk.hpp", .source = probe_body },
+    });
+    defer std.testing.allocator.free(src);
+
+    const pso_safe = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_gpu_mlx_safe_probe",
+        .msl_source = src,
+        .math_mode = .mlx_safe,
+    });
+    const pso_prec = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_gpu_mlx_safe_probe",
+        .msl_source = src,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pso_safe.math_mode);
+    try std.testing.expectEqual(qs.types.MathMode.precise, pso_prec.math_mode);
+    try std.testing.expect(pso_safe.raw != pso_prec.raw);
+
+    var bin = try qs.Buffer.alloc(ctx.dev, 5 * @sizeOf(f32));
+    defer bin.deinit();
+    var bout_safe = try qs.Buffer.alloc(ctx.dev, 2 * @sizeOf(f32));
+    defer bout_safe.deinit();
+    var bout_prec = try qs.Buffer.alloc(ctx.dev, 2 * @sizeOf(f32));
+    defer bout_prec.deinit();
+
+    // a = 1 + 2^-23, b = 1 + 2^-23, c = -(1 + 2^-22):
+    //   - FMA (mlx_safe): fma(a, b, c) == 2^-46 (0x28800000)
+    //   - Non-FMA (precise): round(a * b) + c == 0.0 (0x00000000)
+    // num = den = 1.0e38f (normal whose reciprocal 1.0e-38f is subnormal):
+    //   - IEEE safe fdiv (both mlx_safe and precise): num / den == 1.0f (0x3F800000)
+    const in_s = bin.sliceAs(u32, 5).?;
+    in_s[0] = 0x3F800001; // 1 + 2^-23
+    in_s[1] = 0x3F800001; // 1 + 2^-23
+    in_s[2] = 0xBF800002; // -(1 + 2^-22)
+    in_s[3] = @bitCast(@as(f32, 1.0e38));
+    in_s[4] = @bitCast(@as(f32, 1.0e38));
+
+    const tin = try bin.asTensor(&.{5}, .float32);
+    const tsafe = try bout_safe.asTensor(&.{2}, .float32);
+    const tprec = try bout_prec.asTensor(&.{2}, .float32);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    enc.setPipeline(pso_safe);
+    try enc.setTensorReadOnly(tin, 0);
+    try enc.setTensor(tsafe, 1);
+    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.setPipeline(pso_prec);
+    try enc.setTensorReadOnly(tin, 0);
+    try enc.setTensor(tprec, 1);
+    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const got_safe = bout_safe.sliceAs(u32, 2).?;
+    const got_prec = bout_prec.sliceAs(u32, 2).?;
+    try std.testing.expectEqual(@as(u32, 0x28800000), got_safe[0]); // 2^-46 (FMA contracted)
+    try std.testing.expectEqual(@as(u32, 0x3F800000), got_safe[1]); // 1.0f (strict IEEE fdiv)
+    try std.testing.expectEqual(@as(u32, 0x00000000), got_prec[0]); // 0.0f (FP_CONTRACT OFF)
+    try std.testing.expectEqual(@as(u32, 0x3F800000), got_prec[1]); // 1.0f (strict IEEE fdiv)
 }
 
 test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dispatches and encoders" {
