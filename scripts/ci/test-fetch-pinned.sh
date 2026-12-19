@@ -428,14 +428,28 @@ ln -s "$TMP/cache-outside.txt" "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin"
 rc_sym=0
 RUNNER_TOOL_CACHE="$CACHE_SYM_ROOT" PATH="$NO_CURL_BIN:$PATH" \
   bash "$TEST_FETCH" good "$OUT_DIR/sym-cache.bin" >"$TMP/t6e.log" 2>&1 || rc_sym=$?
+
+CACHE_SYM_GOOD_ROOT="$TMP/cache-sym-good"
+mkdir -p "$CACHE_SYM_GOOD_ROOT/qs-pinned/$GOOD_SHA"
+cp "$PAYLOAD" "$TMP/cache-outside-good.bin"
+ln -s "$TMP/cache-outside-good.bin" "$CACHE_SYM_GOOD_ROOT/qs-pinned/$GOOD_SHA/good.bin"
+rc_sym_good=0
+RUNNER_TOOL_CACHE="$CACHE_SYM_GOOD_ROOT" PATH="$NO_CURL_BIN:$PATH" \
+  bash "$TEST_FETCH" good "$OUT_DIR/sym-good-cache.bin" >"$TMP/t6e-good.log" 2>&1 || rc_sym_good=$?
+
 if [ "$rc_sym" -ne 0 ] \
-   && grep -Fq "corrupt cache entry" "$TMP/t6e.log" \
+   && grep -Fq "symlink, directory, or non-regular file" "$TMP/t6e.log" \
    && [ ! -e "$OUT_DIR/sym-cache.bin" ] \
-   && [ ! -e "$NO_CURL_SENTINEL" ] \
-   && [ "$(cat "$TMP/cache-outside.txt")" = "OUTSIDE-KEEP" ]; then
-  pass "F06e symlink cache entry fails closed without touching target or downloading"
+   && [ "$(cat "$TMP/cache-outside.txt")" = "OUTSIDE-KEEP" ] \
+   && [ "$rc_sym_good" -ne 0 ] \
+   && grep -Fq "symlink, directory, or non-regular file" "$TMP/t6e-good.log" \
+   && [ ! -e "$OUT_DIR/sym-good-cache.bin" ] \
+   && cmp -s "$PAYLOAD" "$TMP/cache-outside-good.bin" \
+   && [ ! -e "$NO_CURL_SENTINEL" ]; then
+  pass "F06e symlink cache entry (wrong-hash and correct-hash) fails closed with symlink message without touching target or downloading"
 else
-  fail "F06e symlink cache entry fails closed without touching target or downloading" "rc=$rc_sym log=$(cat "$TMP/t6e.log" 2>/dev/null)"
+  fail "F06e symlink cache entry fails closed without touching target or downloading" \
+       "rc=$rc_sym rc_good=$rc_sym_good log=$(cat "$TMP/t6e.log" 2>/dev/null) log_good=$(cat "$TMP/t6e-good.log" 2>/dev/null)"
 fi
 
 # F06g: --cache-dir and fail-closed refusal of a corrupted cached stock MLX wheel (mlx-metal).
@@ -506,7 +520,7 @@ if [ "$rc_oc" -ne 0 ] \
    && grep -Fq "gh cache delete qs-pinned-good-${GOOD_SHA}" "$TMP/t6h2a.log" \
    && [ ! -e "$OUT_DIR/offline-corrupt.bin" ] \
    && [ "$rc_os" -ne 0 ] \
-   && grep -Fq "corrupt cache entry" "$TMP/t6h2b.log" \
+   && grep -Fq "symlink, directory, or non-regular file" "$TMP/t6h2b.log" \
    && [ ! -e "$OUT_DIR/offline-sym.bin" ] \
    && [ ! -e "$NO_CURL_SENTINEL" ]; then
   pass "F06h2 --offline on corrupt or symlink cache entry fails closed with recovery hint and zero curl"
