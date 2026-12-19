@@ -88,8 +88,9 @@ uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 // While a thread holds an open `NativeDirectSession` or `NativeGraph` replay on stream 0,
 // other threads' `mlx_*` opens on stream 0 wait until the holder commits or aborts (no timeout).
 // A session holder must not wait on another thread's `mlx_*` call while holding stream 0.
-// Failed/aborted epochs remain sticky per epoch: `mlx_array_eval`, `mlx_synchronize`, and scalar
-// item reads return non-zero, and `mlx_array_data_*` returns NULL for arrays written in that epoch.
+// Failed/aborted epochs remain refused per epoch for arrays written in that epoch
+// (`mlx_array_eval` and scalar item reads return non-zero, and `mlx_array_data_*` returns NULL);
+// `mlx_synchronize` returns non-zero the first time it covers a failed/aborted epoch on the stream.
 
 // Static bump-pointer scratch Arena (256-byte aligned, zero per-step malloc).
 void* qs_ext_arena_create(size_t capacity_bytes);
