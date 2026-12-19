@@ -35,23 +35,24 @@ else
   NATIVE_TARGET=""
 fi
 
-if [ "$MODE" = "native" ]; then
-  if [ -n "$NATIVE_TARGET" ]; then
-    VERSION="$(awk '/^  version: / {print $2; exit}' "$ROOT/packages/quickpack/quickpack.yaml")"
-    native_archive="$ROOT/zig-out/packages/qpk-${VERSION}-${NATIVE_TARGET}.tar.gz"
-    rm -f "$native_archive" "${native_archive}.sha256"
-    rc=0
-    out="$(bash "$ROOT/scripts/package-qpk.sh" "$NATIVE_TARGET" 2>&1)" || rc=$?
-    printf '%s\n' "$out"
-    if [ "$rc" -eq 0 ] \
-       && [ -f "$native_archive" ] \
-       && [ -f "${native_archive}.sha256" ] \
-       && grep -Eq "^[0-9a-f]{64}  qpk-${VERSION}-${NATIVE_TARGET}\.tar\.gz$" "${native_archive}.sha256" \
-       && grep -Fq "qpk ${VERSION} " <<< "$out"; then
-      pass "N1 native package-qpk.sh ($NATIVE_TARGET) built archive, .sha256, and verified qpk $VERSION"
-    else
-      fail "N1 native package-qpk.sh ($NATIVE_TARGET)" "rc=$rc archive=$(test -f "$native_archive" && echo yes || echo no) sha=$(test -f "${native_archive}.sha256" && echo yes || echo no)"
-    fi
+if [ -z "$NATIVE_TARGET" ]; then
+  : # unsupported host already recorded FAIL above
+elif [ "$MODE" = "native" ]; then
+  VERSION="$(awk '/^  version: / {print $2; exit}' "$ROOT/packages/quickpack/quickpack.yaml")"
+  ver_re="${VERSION//./\\.}"
+  native_archive="$ROOT/zig-out/packages/qpk-${VERSION}-${NATIVE_TARGET}.tar.gz"
+  rm -f "$native_archive" "${native_archive}.sha256"
+  rc=0
+  out="$(bash "$ROOT/scripts/package-qpk.sh" "$NATIVE_TARGET" 2>&1)" || rc=$?
+  printf '%s\n' "$out"
+  if [ "$rc" -eq 0 ] \
+     && [ -f "$native_archive" ] \
+     && [ -f "${native_archive}.sha256" ] \
+     && grep -Eq "^[0-9a-f]{64}  qpk-${ver_re}-${NATIVE_TARGET}\.tar\.gz$" "${native_archive}.sha256" \
+     && grep -Eq "^qpk ${ver_re} " <<< "$out"; then
+    pass "N1 native package-qpk.sh ($NATIVE_TARGET) built archive, .sha256, and verified qpk $VERSION"
+  else
+    fail "N1 native package-qpk.sh ($NATIVE_TARGET)" "rc=$rc archive=$(test -f "$native_archive" && echo yes || echo no) sha=$(test -f "${native_archive}.sha256" && echo yes || echo no)"
   fi
 else
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-qpk.XXXXXX")"
