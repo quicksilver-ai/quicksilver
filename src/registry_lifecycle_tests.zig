@@ -1895,10 +1895,17 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
             .name = "apple-metal",
             .target = .{ .vendor = .apple, .endpoint = "metal" },
         },
+        .kind = .dispatchable,
         .bundle = .{
             .fn_name_z = "tsan_op_k",
             .msl_source = "kernel void tsan_op_k() {}",
             .math_mode = .fast,
+        },
+        .capabilities = .{
+            .dtypes = qs.op_contract.DTypeSet.any,
+            .math_orders_mask = 0xFF,
+            .weight_formats_mask = 0,
+            .state_modes_mask = 0xFF,
         },
     });
     try reg.freeze();
@@ -2064,10 +2071,17 @@ test "kernel groups: checkAllAllocationFailures across registerKernel, freeze, a
                     .fallback = null,
                     .target = .{ .endpoint = "metal" },
                 },
+                .kind = .dispatchable,
                 .bundle = .{
                     .fn_name_z = "oom_op_a_base",
                     .msl_source = "kernel void oom_op_a_base() {}",
                     .math_mode = .precise,
+                },
+                .capabilities = .{
+                    .dtypes = qs.op_contract.DTypeSet.any,
+                    .math_orders_mask = 0xFF,
+                    .weight_formats_mask = 0,
+                    .state_modes_mask = 0xFF,
                 },
             });
 
@@ -2082,10 +2096,17 @@ test "kernel groups: checkAllAllocationFailures across registerKernel, freeze, a
                     .fallback = "base_a",
                     .target = .{ .vendor = .apple, .endpoint = "metal" },
                 },
+                .kind = .dispatchable,
                 .bundle = .{
                     .fn_name_z = "oom_op_a_fast",
                     .msl_source = "kernel void oom_op_a_fast() {}",
                     .math_mode = .fast,
+                },
+                .capabilities = .{
+                    .dtypes = qs.op_contract.DTypeSet.any,
+                    .math_orders_mask = 0xFF,
+                    .weight_formats_mask = 0,
+                    .state_modes_mask = 0xFF,
                 },
             });
 
@@ -2100,10 +2121,17 @@ test "kernel groups: checkAllAllocationFailures across registerKernel, freeze, a
                     .fallback = null,
                     .target = .{ .endpoint = "metal" },
                 },
+                .kind = .dispatchable,
                 .bundle = .{
                     .fn_name_z = "oom_op_b_base",
                     .msl_source = "kernel void oom_op_b_base() {}",
                     .math_mode = .precise,
+                },
+                .capabilities = .{
+                    .dtypes = qs.op_contract.DTypeSet.any,
+                    .math_orders_mask = 0xFF,
+                    .weight_formats_mask = 0,
+                    .state_modes_mask = 0xFF,
                 },
             });
 

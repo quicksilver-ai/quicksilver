@@ -21,6 +21,7 @@
 
 const std = @import("std");
 pub const devmatch = @import("devmatch");
+pub const op_contract = @import("op_contract");
 const types = @import("../types.zig");
 const backend_mod = @import("../backend/backend.zig");
 
@@ -42,24 +43,24 @@ pub const ContractVersion = struct {
     }
 };
 
-/// Pure-value capability bitmasks attached to a registered kernel implementation (zero defaults).
-/// Use `KernelCapabilities.UNCONSTRAINED` for kernels that impose no activation/math-order restriction:
-/// - `dtypes_mask == 0`: accepts any activation `DType`
-/// - `math_orders_mask == 0`: accepts any `MathOrder`
-/// - `weight_formats_mask == 0`: accepts no weight format (`weight_format == null` only)
-/// - `state_modes_mask == 0`: accepts only state mode 0 (`.none`)
+/// Distinguishes executable kernels from declarative capability-only preflight records.
+/// `resolve()` only admits `.dispatchable` entries and refuses `.capability_only` entries.
+pub const EntryKind = enum {
+    dispatchable,
+    capability_only,
+};
+
+/// Pure-value capability bitsets attached to a registered kernel entry (zero defaults).
+/// Every field fails closed on empty/zero:
+/// - `dtypes`: `op_contract.DTypeSet` (empty rejects every dtype; `DTypeSet.any` accepts all)
+/// - `math_orders_mask`: bitmask over `MathOrder` (0 rejects every math order)
+/// - `weight_formats_mask`: bitmask over `QuantFormat` (0 accepts `weight_format == null` only)
+/// - `state_modes_mask`: bitmask over `llm.StateMode` (0 rejects every state mode)
 pub const KernelCapabilities = struct {
-    dtypes_mask: u32,
+    dtypes: op_contract.DTypeSet,
     math_orders_mask: u8,
     weight_formats_mask: u16,
     state_modes_mask: u8,
-
-    pub const UNCONSTRAINED: KernelCapabilities = .{
-        .dtypes_mask = 0,
-        .math_orders_mask = 0,
-        .weight_formats_mask = 0,
-        .state_modes_mask = 0,
-    };
 };
 
 /// Value-only result returned by zero-allocation `ext.Registry.probeKernel`.
@@ -71,14 +72,16 @@ pub const ProbeResult = struct {
 
 /// Borrowed descriptor passed to `ext.Registry.registerKernel` while `.building`.
 /// All strings, targets, and `KernelBundle` byte slices are deep-copied on registration.
+/// Zero default values: callers must explicitly declare `kind` and `capabilities`.
 pub const KernelDescriptor = struct {
     op_id: []const u8,
     contract_version: ContractVersion,
     backend: BackendKind,
     group_name: []const u8,
     entry: devmatch.Entry,
+    kind: EntryKind,
     bundle: KernelBundle,
-    capabilities: KernelCapabilities = KernelCapabilities.UNCONSTRAINED,
+    capabilities: KernelCapabilities,
 };
 
 /// Single op requested during load-time `DispatchTable` resolution.
@@ -159,6 +162,18 @@ pub fn checkDescriptor(desc: KernelDescriptor, comptime ErrSlot: type) Error!voi
             ErrSlot.setFmt("registerKernel '{s}': invalid fallback name '{s}'", .{ desc.op_id, fb });
             return Error.InvalidShape;
         };
+    }
+    if (desc.kind == .capability_only) {
+        if (desc.bundle.msl_source != null or
+            desc.bundle.metallib_binary != null or
+            desc.bundle.cuda_source != null or
+            desc.bundle.ptx_source != null or
+            desc.bundle.hip_source != null or
+            desc.bundle.hsaco_binary != null)
+        {
+            ErrSlot.setFmt("registerKernel '{s}': capability_only entry must not carry kernel source or binary", .{desc.op_id});
+            return Error.InvalidShape;
+        }
     }
     desc.entry.target.validate() catch |err| {
         ErrSlot.setFmt(

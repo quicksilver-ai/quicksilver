@@ -3,9 +3,10 @@
 //!
 //! Replaces hardcoded backend switches in `llm.preflight()` with frozen `ext.Registry`
 //! kernel-group capability lookups matched against `devmatch.MatchProfile` / `DeviceProfile`.
-//! Built-in Metal and CUDA LLM kernels are declared in one static table and registered into
-//! `ext.Registry` via `registerBuiltinKernels`, so custom/plugin backends (e.g. RDNA4 or
-//! specialized CUDA/Metal variants) participate identically without branching on backend kind.
+//! Built-in Metal and CUDA LLM capability records are declared in one static table and
+//! registered into `ext.Registry` via `registerBuiltinKernels` with `.kind = .capability_only`,
+//! so `resolveDispatchTable()` never picks them as dispatchable kernels and custom/plugin
+//! backends (e.g. RDNA4 or specialized CUDA/Metal variants) participate identically.
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -16,6 +17,18 @@ const devmatch = kg.devmatch;
 const Error = qs.Error;
 
 pub const LLM_CONTRACT_VERSION: kg.ContractVersion = .{ .major = 1, .minor = 0 };
+
+comptime {
+    if (std.enums.values(qs.MathOrder).len > 8) {
+        @compileError("MathOrder exceeds u8 capability bitmask width");
+    }
+    if (std.enums.values(qs.ext.llm.QuantFormat).len > 16) {
+        @compileError("QuantFormat exceeds u16 capability bitmask width");
+    }
+    if (std.enums.values(llm.StateMode).len > 8) {
+        @compileError("StateMode exceeds u8 capability bitmask width");
+    }
+}
 
 /// Canonical kernel-group `op_id` for each `llm.Op`.
 pub fn opId(op: llm.Op) []const u8 {
@@ -36,10 +49,6 @@ pub fn opId(op: llm.Op) []const u8 {
     };
 }
 
-pub fn dtypeBit(dt: qs.DType) u32 {
-    return @as(u32, 1) << @intCast(@intFromEnum(dt));
-}
-
 pub fn mathOrderBit(order: qs.MathOrder) u8 {
     return @as(u8, 1) << @intCast(@intFromEnum(order));
 }
@@ -52,8 +61,8 @@ pub fn stateModeBit(sm: llm.StateMode) u8 {
     return @as(u8, 1) << @intCast(@intFromEnum(sm));
 }
 
-const DT_BF16: u32 = dtypeBit(.bfloat16);
-const DT_BF16_F32: u32 = dtypeBit(.bfloat16) | dtypeBit(.float32);
+const DT_BF16: op_contract.DTypeSet = op_contract.DTypeSet.only(.bfloat16);
+const DT_BF16_F32: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
 const MO_ALL: u8 = mathOrderBit(.fast_lossless) | mathOrderBit(.mlx);
 const MO_FAST: u8 = mathOrderBit(.fast_lossless);
 const WF_NONE: u16 = 0;
@@ -62,146 +71,135 @@ const SM_NONE: u8 = stateModeBit(.none);
 const SM_KV: u8 = stateModeBit(.none) | stateModeBit(.contiguous_kv) | stateModeBit(.paged_kv);
 const SM_RECURRENT: u8 = stateModeBit(.none) | stateModeBit(.recurrent);
 
-const BuiltinKernelSpec = struct {
+const BuiltinCapabilitySpec = struct {
     op: llm.Op,
     backend: qs.BackendKind,
     group_name: []const u8,
-    entry_name: []const u8,
-    fn_name_z: [:0]const u8,
+    entry_name: [:0]const u8,
     capabilities: kg.KernelCapabilities,
 };
 
-fn metalSpec(op: llm.Op, entry_name: []const u8, fn_name_z: [:0]const u8, caps: kg.KernelCapabilities) BuiltinKernelSpec {
+fn metalSpec(op: llm.Op, entry_name: [:0]const u8, caps: kg.KernelCapabilities) BuiltinCapabilitySpec {
     return .{
         .op = op,
         .backend = .metal,
         .group_name = "builtin.llm.metal",
         .entry_name = entry_name,
-        .fn_name_z = fn_name_z,
         .capabilities = caps,
     };
 }
 
-fn cudaSpec(op: llm.Op, entry_name: []const u8, fn_name_z: [:0]const u8, caps: kg.KernelCapabilities) BuiltinKernelSpec {
+fn cudaSpec(op: llm.Op, entry_name: [:0]const u8, caps: kg.KernelCapabilities) BuiltinCapabilitySpec {
     return .{
         .op = op,
         .backend = .cuda,
         .group_name = "builtin.llm.cuda",
         .entry_name = entry_name,
-        .fn_name_z = fn_name_z,
         .capabilities = caps,
     };
 }
 
-/// Single-source declarative capability table for built-in LLM kernels.
-pub const BUILTIN_LLM_KERNELS = [_]BuiltinKernelSpec{
+/// Single-source declarative capability table for built-in LLM operations.
+/// Registered as `.capability_only` entries (never dispatchable through `DispatchTable`).
+pub const BUILTIN_LLM_KERNELS = [_]BuiltinCapabilitySpec{
     // Built-in Metal LLM operations (13 ops)
-    metalSpec(.gather, "metal.llm.gather", "qs_embed_take", .{
-        .dtypes_mask = DT_BF16_F32,
+    metalSpec(.gather, "metal.llm.gather", .{
+        .dtypes = DT_BF16_F32,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
-    metalSpec(.rms_norm, "metal.llm.rms_norm", "qs_rms_norm", .{
-        .dtypes_mask = DT_BF16_F32,
+    metalSpec(.rms_norm, "metal.llm.rms_norm", .{
+        .dtypes = DT_BF16_F32,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
-    metalSpec(.linear, "metal.llm.linear", "qs_quant_linear", .{
-        .dtypes_mask = DT_BF16,
+    metalSpec(.linear, "metal.llm.linear", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_METAL_LINEAR,
         .state_modes_mask = SM_NONE,
     }),
-    metalSpec(.gated, "metal.llm.gated", "qs_fused_gate_up", .{
-        .dtypes_mask = DT_BF16,
+    metalSpec(.gated, "metal.llm.gated", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
-    metalSpec(.add, "metal.llm.add", "qs_elemwise_add", .{
-        .dtypes_mask = DT_BF16,
+    metalSpec(.add, "metal.llm.add", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
-    metalSpec(.rope, "metal.llm.rope", "qs_rope", .{
-        .dtypes_mask = DT_BF16_F32,
+    metalSpec(.rope, "metal.llm.rope", .{
+        .dtypes = DT_BF16_F32,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
-    metalSpec(.attention, "metal.llm.attention", "qs_sdpa", .{
-        .dtypes_mask = DT_BF16,
+    metalSpec(.attention, "metal.llm.attention", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_KV,
     }),
-    metalSpec(.append_kv, "metal.llm.append_kv", "qs_kv_append_pair", .{
-        .dtypes_mask = DT_BF16,
+    metalSpec(.append_kv, "metal.llm.append_kv", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_KV,
     }),
-    metalSpec(.top_k, "metal.llm.top_k", "qs_moe_route_topk", .{
-        .dtypes_mask = DT_BF16,
+    metalSpec(.top_k, "metal.llm.top_k", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
-    metalSpec(.grouped_linear, "metal.llm.grouped_linear", "qs_grouped_linear", .{
-        .dtypes_mask = DT_BF16,
+    metalSpec(.grouped_linear, "metal.llm.grouped_linear", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_METAL_LINEAR,
         .state_modes_mask = SM_NONE,
     }),
-    metalSpec(.combine, "metal.llm.combine", "qs_moe_combine", .{
-        .dtypes_mask = DT_BF16,
+    metalSpec(.combine, "metal.llm.combine", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
-    metalSpec(.recurrent, "metal.llm.recurrent", "qs_gdn_step", .{
-        .dtypes_mask = DT_BF16,
+    metalSpec(.recurrent, "metal.llm.recurrent", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_RECURRENT,
     }),
-    metalSpec(.cast, "metal.llm.cast", "qs_cast", .{
-        .dtypes_mask = DT_BF16_F32,
+    metalSpec(.cast, "metal.llm.cast", .{
+        .dtypes = DT_BF16_F32,
         .math_orders_mask = MO_ALL,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
 
     // Built-in CUDA LLM operations (2 ops)
-    cudaSpec(.rms_norm, "cuda.llm.rms_norm", "qs_cuda_rms_norm", .{
-        .dtypes_mask = DT_BF16_F32,
+    cudaSpec(.rms_norm, "cuda.llm.rms_norm", .{
+        .dtypes = DT_BF16_F32,
         .math_orders_mask = MO_FAST,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
-    cudaSpec(.gated, "cuda.llm.gated", "qs_cuda_fused_gate_up", .{
-        .dtypes_mask = DT_BF16,
+    cudaSpec(.gated, "cuda.llm.gated", .{
+        .dtypes = DT_BF16,
         .math_orders_mask = MO_FAST,
         .weight_formats_mask = WF_NONE,
         .state_modes_mask = SM_NONE,
     }),
 };
 
-fn builtinBundle(spec: BuiltinKernelSpec) qs.KernelBundle {
-    return .{
-        .fn_name_z = spec.fn_name_z,
-        .msl_source = if (spec.backend == .metal) "builtin:metal" else null,
-        .cuda_source = if (spec.backend == .cuda) "builtin:cuda" else null,
-        .hip_source = if (spec.backend == .hip) "builtin:hip" else null,
-        .hsaco_binary = if (spec.backend == .rdna4_hsa) "builtin:rdna4" else null,
-        .math_mode = .fast,
-    };
-}
-
-/// Registers all built-in LLM kernel descriptors into a `.building` `ext.Registry`.
+/// Registers all built-in LLM capability records into a `.building` `ext.Registry`.
+/// Every entry is `.capability_only` with no kernel source/binary so `resolveDispatchTable()`
+/// refuses them and real `.dispatchable` plugins are never shadowed.
 pub fn registerBuiltinKernels(reg: *qs.ext.Registry) Error!void {
     for (BUILTIN_LLM_KERNELS) |spec| {
         try reg.registerKernel(.{
@@ -213,7 +211,11 @@ pub fn registerBuiltinKernels(reg: *qs.ext.Registry) Error!void {
                 .name = spec.entry_name,
                 .target = .{ .endpoint = spec.backend.endpointName() },
             },
-            .bundle = builtinBundle(spec),
+            .kind = .capability_only,
+            .bundle = .{
+                .fn_name_z = spec.entry_name,
+                .math_mode = .fast,
+            },
             .capabilities = spec.capabilities,
         });
     }
@@ -250,6 +252,7 @@ fn validateMaxShape(backend: qs.BackendKind, r: llm.Requirement) ?llm.PreflightE
 /// Validate model requirements against a frozen `ext.Registry` and `devmatch.MatchProfile`.
 /// Zero allocations, zero hardcoded backend switches: all backend, op, math-order, dtype,
 /// weight-format, and state-mode decisions come from `devmatch`-resolved registry entries.
+/// Every capability field fails closed on empty/zero.
 /// Returns `Error.NotFrozen` if `reg` is not frozen or `Error.Closed` if `reg` was shut down.
 pub fn preflightWithRegistry(
     reg: *qs.ext.Registry,
@@ -287,10 +290,10 @@ pub fn preflightWithRegistry(
         };
 
         const caps = probe.capabilities;
-        if (caps.math_orders_mask != 0 and (caps.math_orders_mask & order_bit) == 0) {
+        if ((caps.math_orders_mask & order_bit) == 0) {
             return fail(r, backend, .unsupported_math_order, "resolved kernel does not support the requested math order");
         }
-        if (caps.dtypes_mask != 0 and (caps.dtypes_mask & dtypeBit(r.dtype)) == 0) {
+        if (!caps.dtypes.contains(r.dtype)) {
             return fail(r, backend, .unsupported_dtype, "resolved kernel does not support the requested activation dtype");
         }
         if (r.weight_format) |wf| {
@@ -298,8 +301,7 @@ pub fn preflightWithRegistry(
                 return fail(r, backend, .unsupported_weight_format, "resolved kernel does not support the requested weight format");
             }
         }
-        const effective_state_mask: u8 = if (caps.state_modes_mask == 0) SM_NONE else caps.state_modes_mask;
-        if ((effective_state_mask & stateModeBit(r.state_mode)) == 0) {
+        if ((caps.state_modes_mask & stateModeBit(r.state_mode)) == 0) {
             return fail(r, backend, .unsupported_state_mode, "resolved kernel does not support the requested state mode");
         }
         if (validateMaxShape(backend, r)) |shape_err| return shape_err;
@@ -340,6 +342,21 @@ fn builtinRegistry() Error!*qs.ext.Registry {
     return reg;
 }
 
+/// Checked built-in preflight that propagates registry initialization errors (e.g. `OutOfMemory`)
+/// instead of folding them into a `PreflightError`.
+pub fn preflightBuiltinChecked(
+    backend: qs.BackendKind,
+    order: qs.MathOrder,
+    required: []const llm.Requirement,
+) Error!?llm.PreflightError {
+    if (required.len == 0) return null;
+    const reg = try builtinRegistry();
+    const profile: devmatch.MatchProfile = .{
+        .endpoint = backend.endpointName(),
+    };
+    return preflightWithRegistry(reg, &profile, backend, order, required);
+}
+
 /// Drives `llm.preflight(backend, order, required)` from the frozen built-in registry
 /// and a canonical `MatchProfile` for `backend.endpointName()`.
 pub fn preflightBuiltin(
@@ -348,13 +365,7 @@ pub fn preflightBuiltin(
     required: []const llm.Requirement,
 ) ?llm.PreflightError {
     if (required.len == 0) return null;
-    const reg = builtinRegistry() catch {
-        return fail(required[0], backend, .unsupported_backend, "builtin kernel registry unavailable");
-    };
-    const profile: devmatch.MatchProfile = .{
-        .endpoint = backend.endpointName(),
-    };
-    return preflightWithRegistry(reg, &profile, backend, order, required) catch {
-        return fail(required[0], backend, .unsupported_backend, "builtin kernel registry unavailable");
+    return preflightBuiltinChecked(backend, order, required) catch {
+        return fail(required[0], backend, .unsupported_backend, "builtin kernel registry initialization failed");
     };
 }

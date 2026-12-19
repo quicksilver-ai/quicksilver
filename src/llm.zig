@@ -18,13 +18,13 @@ pub const MapOp = fusion.MapOp;
 pub const preflight_mod = @import("llm_preflight.zig");
 pub const LLM_CONTRACT_VERSION = preflight_mod.LLM_CONTRACT_VERSION;
 pub const opId = preflight_mod.opId;
-pub const dtypeBit = preflight_mod.dtypeBit;
 pub const mathOrderBit = preflight_mod.mathOrderBit;
 pub const weightFormatBit = preflight_mod.weightFormatBit;
 pub const stateModeBit = preflight_mod.stateModeBit;
 pub const registerBuiltinKernels = preflight_mod.registerBuiltinKernels;
 pub const preflightWithRegistry = preflight_mod.preflightWithRegistry;
 pub const preflightWithDeviceProfile = preflight_mod.preflightWithDeviceProfile;
+pub const preflightBuiltinChecked = preflight_mod.preflightBuiltinChecked;
 
 pub const Weight = fused.QuantWeight;
 pub const RopeLayout = fused.RopeLayoutKind;
