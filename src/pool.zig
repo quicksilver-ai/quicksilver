@@ -175,16 +175,6 @@ fn touchBufferPages(buf: buffer.Buffer) void {
     last.* = 0;
 }
 
-var g_pool_miss_log: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on, 2=off
-
-inline fn poolMissLogEnabled() bool {
-    const v = g_pool_miss_log.load(.monotonic);
-    if (v != 0) return v == 1;
-    const on = if (std.c.getenv("QUICKSILVER_POOL_MISS_LOG")) |p| p[0] == '1' else false;
-    g_pool_miss_log.store(if (on) 1 else 2, .monotonic);
-    return on;
-}
-
 pub const SlabPool = struct {
     pub const WarmSpec = WarmSpecImpl;
 
@@ -628,27 +618,6 @@ pub const SlabPool = struct {
             try buffer.Buffer.allocDomain(self.dev, alloc_size, .unified_shared)
         else
             try buffer.Buffer.alloc(self.dev, alloc_size);
-        if (poolMissLogEnabled() and alloc_size >= (1024 * 1024)) {
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            const lp_mb = @as(f64, @floatFromInt(self.live_pooled_bytes)) / (1024.0 * 1024.0);
-            const pf_mb = @as(f64, @floatFromInt(self.pending_free_bytes)) / (1024.0 * 1024.0);
-            const pf_n = self.pending_free.items.len;
-            const bpw = self.backpressure_wait_count;
-            const sub0 = if (self.stream_submitted_epochs[0]) |p| p.load(.acquire) else 0;
-            const comp0 = self.cached_completed[0];
-            _ = std.c.pthread_mutex_unlock(&self.mu);
-            std.debug.print("[qs-pool-miss] class={d} cap_mb={d:.2} req_mb={d:.2} pool_mb={d:.1} pend_mb={d:.1} pend_n={d} bpw={d} sub0={d} comp0={d}\n", .{
-                class_opt orelse UNPOOLED_CLASS,
-                @as(f64, @floatFromInt(alloc_size)) / (1024.0 * 1024.0),
-                @as(f64, @floatFromInt(min_bytes)) / (1024.0 * 1024.0),
-                lp_mb,
-                pf_mb,
-                pf_n,
-                bpw,
-                sub0,
-                comp0,
-            });
-        }
         if (self.shouldRegisterResidency(buf.len)) {
             // Mark residency dirty only — ActiveStream.flushAsyncLocked commits the
             // MTLResidencySet once per command buffer instead of issuing an IOGPU ioctl per alloc!

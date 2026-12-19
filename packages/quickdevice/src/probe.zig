@@ -26,7 +26,7 @@ const Os = prof.Os;
 
 pub const ProbeOptions = struct {
     /// On macOS, whether to invoke `MTLCreateSystemDefaultDevice()` via `qd_metal_probe`.
-    /// Headless unit tests set this to `false` (or set `QUICKDEVICE_NO_METAL=1`).
+    /// Headless unit tests set this to `false`.
     query_metal: bool = true,
     /// Whether to apply declared overlays (`~/.quickdevice/device.yaml`, `./quickdevice.yaml`, `QUICKDEVICE_FILE`).
     load_overlays: bool = true,
@@ -704,12 +704,6 @@ fn sysctlU32(name: [*:0]const u8) ?u32 {
     return val;
 }
 
-fn envFlagEnabled(key: [:0]const u8) bool {
-    const raw = std.c.getenv(key.ptr) orelse return false;
-    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "yes");
-}
-
 /// Applies a completed Metal probe result to `profile` (stamping `.metal` origins).
 pub fn applyMetalProbe(allocator: Allocator, profile: *DeviceProfile, minfo: QdMetalInfo) !void {
     profile.source = .metal;
@@ -786,8 +780,8 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
         profile.provenance.unified_memory = .derived;
     }
 
-    // Optional live Metal GPU probe (skipped in headless unit tests or when QUICKDEVICE_NO_METAL=1).
-    if (options.query_metal and !envFlagEnabled("QUICKDEVICE_NO_METAL")) {
+    // Optional live Metal GPU probe (skipped when `options.query_metal == false`).
+    if (options.query_metal) {
         var minfo: QdMetalInfo = std.mem.zeroes(QdMetalInfo);
         if (macos_ffi.qd_metal_probe(&minfo) == 0) {
             try applyMetalProbe(allocator, profile, minfo);

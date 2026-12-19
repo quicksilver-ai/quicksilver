@@ -209,7 +209,7 @@ Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
 
 - Supported architectures (Phase 4 target): Dense and GQA Transformers (Llama, Qwen, Gemma, Mistral), Mixture-of-Experts (Qwen4, DeepSeek, Mixtral), Hybrid Linear Attention / State Space Models (GDN, Mamba, KDA), and Speculative Decoding (DFlash2, Multi-Token Prediction / MTP, Eagle) with Rotary Position Embedding (RoPE) and SwiGLU activations.
 - FP16 and INT8 kernel variants in `qs_ops.metal`: add `half` instantiations alongside `bfloat16_t` (Issue 8).
-- Per-dispatch GPU profiling: add optional `MTLCounterSampleBuffer` timestamp capture gated behind `QUICKSILVER_PROFILE=1` (Issue 10).
+- Per-dispatch GPU profiling: add optional `MTLCounterSampleBuffer` timestamp capture (Issue 10).
 - `PipelineCache` memory cap: add an LRU eviction bound and `clear()` hook on model unload (Issue 10).
 - Zero-copy `safetensors` loader: add `src/weights.zig` to map 16 KB page-aligned weight files straight into `WrapCache` (Issue 7).
 

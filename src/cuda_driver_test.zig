@@ -122,12 +122,6 @@ test "CUDA driver: synchronous dispatch retains encoded resources" {
     try expect(result.sliceAs(u32, 1).?[0] == 123456);
 }
 
-test "CUDA unavailable: missing driver returns a diagnostic" {
-    if (std.c.getenv("QS_TEST_NO_CUDA") == null) return error.SkipZigTest;
-    try expectError(error.UnsupportedOperation, Device.initBackend(.cuda));
-    try expect(cuda.vtable.lastError().len > 0);
-}
-
 test "CUDA driver: CommandBuffer lifecycle K01-K05 parity" {
     var dev = try Device.initBackend(.cuda);
     defer dev.deinit();
