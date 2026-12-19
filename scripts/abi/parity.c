@@ -169,7 +169,8 @@ static void table_checks(void) {
         OK(mlx_array_eval(a));
         const unsigned char *raw=array_bytes(a);
         char hex[80]={0};
-        for(size_t i=0;i<mlx_array_nbytes(a) && 2*i+2<sizeof hex;i++) snprintf(hex+2*i,3,"%02x",raw[i]);
+        if(2*mlx_array_nbytes(a)>=sizeof hex) { fprintf(stderr,"table_op check %zu: too many bytes\n",g); exit(6); }
+        for(size_t i=0;i<mlx_array_nbytes(a);i++) snprintf(hex+2*i,3,"%02x",raw[i]);
         if(strcmp(hex,grid[g].bytes) || strcmp(last_input,grid[g].line)) {
             fprintf(stderr,"table_op check %zu: built %s \"%s\", want %s \"%s\"\n",g,hex,last_input,grid[g].bytes,grid[g].line);
             exit(6);
