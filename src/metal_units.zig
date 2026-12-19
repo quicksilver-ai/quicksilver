@@ -6,8 +6,9 @@
 //! and compiler macros cannot drift apart.
 
 const std = @import("std");
-const common_header = @import("quickgroup_common_header");
 const kg_llm = @import("quickgroup_llm");
+const kg_formats_msl = @import("quickgroup_formats_msl");
+const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
 
 /// Metal language standard declared per unit.
 pub const MetalStd = enum {
@@ -55,7 +56,19 @@ pub const AotPolicy = enum {
     jit_only,
 };
 
-/// Single owner of Metal AOT and JIT compile options (math mode + preprocessor macros + std).
+pub const JitMathMode = enum(u32) {
+    fast = 0,
+    safe = 1,
+    relaxed = 2,
+};
+
+pub const MACRO_REQUIRE_PRECISE: u32 = 1 << 0;
+pub const MACRO_FP_CONTRACT_ON: u32 = 1 << 1;
+pub const MACRO_FAST_MATH: u32 = 1 << 2;
+
+/// Single authoritative owner of Metal AOT and JIT compile options (math mode +
+/// preprocessor macros + declared std). Both `scripts/qs_aot.zig` (AOT) and
+/// `src/backend/metal.zig` -> `src/c/qs_metal.m` (JIT) consume this function directly.
 pub const CompileOptions = struct {
     std_flag: []const u8,
     min_os_flag: []const u8,
@@ -63,6 +76,8 @@ pub const CompileOptions = struct {
     legacy_math_mode_flag: []const u8,
     fallback_fast_math_flag: []const u8,
     macros: []const []const u8,
+    jit_math_mode: JitMathMode,
+    macro_mask: u32,
     lang_ver: u32,
 };
 
@@ -75,6 +90,8 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
             .legacy_math_mode_flag = "-fmath-mode=safe",
             .fallback_fast_math_flag = "-fno-fast-math",
             .macros = &.{"-DQS_REQUIRE_PRECISE=1"},
+            .jit_math_mode = .safe,
+            .macro_mask = MACRO_REQUIRE_PRECISE,
             .lang_ver = metal_std.langVer(),
         },
         .mlx_safe => .{
@@ -84,6 +101,8 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
             .legacy_math_mode_flag = "-fmath-mode=safe",
             .fallback_fast_math_flag = "-fno-fast-math",
             .macros = &.{ "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" },
+            .jit_math_mode = .safe,
+            .macro_mask = MACRO_REQUIRE_PRECISE | MACRO_FP_CONTRACT_ON,
             .lang_ver = metal_std.langVer(),
         },
         .fast => .{
@@ -93,6 +112,8 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
             .legacy_math_mode_flag = "-fmath-mode=fast",
             .fallback_fast_math_flag = "-ffast-math",
             .macros = &.{"-DQS_FAST_MATH=1"},
+            .jit_math_mode = .fast,
+            .macro_mask = MACRO_FAST_MATH,
             .lang_ver = metal_std.langVer(),
         },
         .relaxed => .{
@@ -102,6 +123,8 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
             .legacy_math_mode_flag = "-fmath-mode=relaxed",
             .fallback_fast_math_flag = "-fno-fast-math",
             .macros = &.{},
+            .jit_math_mode = .relaxed,
+            .macro_mask = 0,
             .lang_ver = metal_std.langVer(),
         },
     };
@@ -137,16 +160,6 @@ fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
         .mlx_safe => .mlx_safe,
     };
 }
-
-const kg_formats_decode_msl = common_header.assembleStaticMsl(
-    common_header.QS_KERNEL_HEADER,
-    @embedFile("qs_formats_decode.qk.hpp"),
-);
-
-const kg_common_smoke_msl = common_header.assembleStaticMsl(
-    common_header.QS_KERNEL_HEADER,
-    @embedFile("qs_smoke_kernel.qk.hpp"),
-);
 
 /// Single authoritative table of all static Metal compilation units.
 /// Slice 2 adds `.fast` precompilation for all 5 dual-mode units (16 entries total)
@@ -218,14 +231,14 @@ pub const units = [_]Unit{
     .{
         .id = .kg_formats_decode,
         .name = "qs_formats_decode.qk.hpp",
-        .source = kg_formats_decode_msl,
+        .source = kg_formats_msl.FORMATS_MSL,
         .modes = &.{.precise},
         .metal_std = .metal3_2,
     },
     .{
         .id = .kg_common_smoke,
         .name = "qs_smoke_kernel.qk.hpp",
-        .source = kg_common_smoke_msl,
+        .source = kg_common_smoke_msl.SMOKE_MSL,
         .modes = &.{.precise},
         .metal_std = .metal3_2,
     },

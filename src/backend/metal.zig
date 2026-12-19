@@ -84,6 +84,8 @@ const c_impl = struct {
         source_len: usize,
         fn_name: [*:0]const u8,
         math_mode: c_int,
+        jit_math_mode: u32,
+        macro_mask: u32,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
     ) ?*anyopaque;
@@ -439,12 +441,21 @@ fn kernelCompile(
     const pso = switch (lang) {
         .msl => blk: {
             registerPrecompiledLibraries();
+            const mu_mode: metal_units.MathMode = switch (math_mode) {
+                .fast => .fast,
+                .precise => .precise,
+                .relaxed => .relaxed,
+                .mlx_safe => .mlx_safe,
+            };
+            const co = metal_units.compileOptions(mu_mode, .metal3_2);
             const compiled = c_impl.qs_pipeline_compile(
                 dev,
                 source.ptr,
                 source.len,
                 fn_name_z.ptr,
                 @intFromEnum(math_mode),
+                @intFromEnum(co.jit_math_mode),
+                co.macro_mask,
                 &max_tg,
                 &simd_w,
             );

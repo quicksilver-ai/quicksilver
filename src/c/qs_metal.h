@@ -95,6 +95,7 @@ QS_HIDDEN int qs_library_register_precompiled(
     const void* metallib_bytes,
     size_t metallib_len);
 QS_HIDDEN int qs_library_precompiled_count(void);
+/* Read-only cache lookup used by precompile GPU tests and Release loud-miss telemetry (Slice 2). */
 QS_HIDDEN int qs_library_is_precompiled(
     void* dev,
     const char* source,
@@ -104,12 +105,26 @@ QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t 
 QS_HIDDEN uint64_t qs_library_record_precompiled_miss(void);
 QS_HIDDEN uint64_t qs_library_precompiled_miss_count(void);
 
+enum {
+    QS_JIT_MATH_FAST = 0,
+    QS_JIT_MATH_SAFE = 1,
+    QS_JIT_MATH_RELAXED = 2,
+};
+
+enum {
+    QS_MACRO_REQUIRE_PRECISE = 1u << 0,
+    QS_MACRO_FP_CONTRACT_ON = 1u << 1,
+    QS_MACRO_FAST_MATH = 1u << 2,
+};
+
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,
     const char* source,
     size_t source_len,
     const char* fn_name,
     int math_mode,
+    uint32_t jit_math_mode,
+    uint32_t macro_mask,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width);
 QS_HIDDEN void* qs_pipeline_compile_metallib(

@@ -487,7 +487,7 @@ pub fn compileSmokeMetallibForTest(
         if (!builtin.is_test) @compileError("compileSmokeMetallibForTest is test-only");
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "qs_kernel.h", .data = @import("quickgroup_common_header").QS_KERNEL_HEADER });
-    try tmp.dir.writeFile(io, .{ .sub_path = "qs_smoke_kernel.qk.hpp", .data = @embedFile("qs_smoke_kernel.qk.hpp") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "qs_smoke_kernel.qk.hpp", .data = @import("quickgroup_common_smoke_msl").QS_SMOKE_KERNEL_SRC });
     const tmp_dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(tmp_dir_path);
     const src_path = try std.fmt.allocPrint(allocator, "{s}/qs_smoke_kernel.qk.hpp", .{tmp_dir_path});

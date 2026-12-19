@@ -668,7 +668,8 @@ static int g_lib_cache_count = 0;
 static id<MTLLibrary> compile_library_from_source(
     id<MTLDevice> d,
     MTLLanguageVersion lang_ver,
-    int math_mode,
+    uint32_t jit_math_mode,
+    uint32_t macro_mask,
     const char* source,
     size_t source_len,
     NSError** out_err) {
@@ -680,30 +681,25 @@ static id<MTLLibrary> compile_library_from_source(
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
     opts.languageVersion = lang_ver;
     if (@available(macOS 15, *)) {
-        if (math_mode == QS_MATH_PRECISE) {
+        if (jit_math_mode == QS_JIT_MATH_SAFE) {
             opts.mathMode = MTLMathModeSafe;
-            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
-        } else if (math_mode == QS_MATH_MLX_SAFE) {
-            opts.mathMode = MTLMathModeSafe;
-            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1, @"QS_FP_CONTRACT_ON": @1 };
-        } else if (math_mode == QS_MATH_RELAXED) {
+        } else if (jit_math_mode == QS_JIT_MATH_RELAXED) {
             opts.mathMode = MTLMathModeRelaxed;
         } else {
             opts.mathMode = MTLMathModeFast;
-            opts.preprocessorMacros = @{ @"QS_FAST_MATH": @1 };
         }
     } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = (math_mode == QS_MATH_FAST) ? YES : NO;
+        opts.fastMathEnabled = (jit_math_mode == QS_JIT_MATH_FAST) ? YES : NO;
 #pragma clang diagnostic pop
-        if (math_mode == QS_MATH_PRECISE) {
-            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
-        } else if (math_mode == QS_MATH_MLX_SAFE) {
-            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1, @"QS_FP_CONTRACT_ON": @1 };
-        } else if (math_mode == QS_MATH_FAST) {
-            opts.preprocessorMacros = @{ @"QS_FAST_MATH": @1 };
-        }
+    }
+    if (macro_mask != 0u) {
+        NSMutableDictionary<NSString*, NSObject*>* macros = [NSMutableDictionary dictionaryWithCapacity:3];
+        if ((macro_mask & QS_MACRO_REQUIRE_PRECISE) != 0u) macros[@"QS_REQUIRE_PRECISE"] = @1;
+        if ((macro_mask & QS_MACRO_FP_CONTRACT_ON) != 0u) macros[@"QS_FP_CONTRACT_ON"] = @1;
+        if ((macro_mask & QS_MACRO_FAST_MATH) != 0u) macros[@"QS_FAST_MATH"] = @1;
+        opts.preprocessorMacros = macros;
     }
     return [d newLibraryWithSource:src options:opts error:out_err];
 }
@@ -788,6 +784,8 @@ QS_HIDDEN void* qs_pipeline_compile(
     size_t source_len,
     const char* fn_name,
     int math_mode,
+    uint32_t jit_math_mode,
+    uint32_t macro_mask,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width) {
     if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL) {
@@ -847,7 +845,7 @@ QS_HIDDEN void* qs_pipeline_compile(
 
             if (lib == nil) {
                 set_err(NULL);
-                lib = compile_library_from_source(d, lang_ver, math_mode, source, source_len, &err);
+                lib = compile_library_from_source(d, lang_ver, jit_math_mode, macro_mask, source, source_len, &err);
                 if (lib == nil) {
                     if (g_qs_err[0] == '\0' || err != nil) {
                         set_err_ns("MSL compile failed", err);
@@ -869,7 +867,7 @@ QS_HIDDEN void* qs_pipeline_compile(
             // Metal version: recompile from source and replace the cache entry.
             err = nil;
             set_err(NULL);
-            id<MTLLibrary> src_lib = compile_library_from_source(d, lang_ver, math_mode, source, source_len, &err);
+            id<MTLLibrary> src_lib = compile_library_from_source(d, lang_ver, jit_math_mode, macro_mask, source, source_len, &err);
             if (src_lib != nil) {
                 lib = src_lib;
                 loaded_from_precompiled = 0;

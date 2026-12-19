@@ -27,9 +27,6 @@ const Toolchain = struct {
     metal32_needs_min_os: bool,
     has_metal4: bool,
     metal4_needs_min_os: bool,
-    metal4_std_flag: []const u8,
-    metal4_min_os_flag: []const u8,
-    metal4_lang_ver: u32,
 };
 
 const Job = struct {
@@ -88,7 +85,7 @@ fn verifyToolchain(
     const res = try runProcess(
         allocator,
         io,
-        &.{ "/bin/bash", fetch_pinned_path, "--verify", "metal-toolchain" },
+        &.{ "/bin/bash", fetch_pinned_path, "--verify-only", "metal-toolchain" },
         env_map,
     );
     defer allocator.free(res.stdout);
@@ -105,7 +102,10 @@ fn verifyToolchain(
                 return error.ToolchainAbsent;
             }
             if (code != 0) {
-                std.debug.print("[qs-aot] ERROR: Metal toolchain verification failed (rc={d})\n", .{code});
+                std.debug.print(
+                    "[qs-aot] ERROR: Metal toolchain verification failed (rc={d}; pass -Dprecompile-metal=false to build without AOT precompilation)\n",
+                    .{code},
+                );
                 if (res.stderr.len > 0) std.debug.print("{s}", .{res.stderr});
                 return error.ToolchainVerificationFailed;
             }
@@ -215,12 +215,9 @@ fn probeToolchain(
     else
         .legacy_fast_math;
 
-    // Probe Metal 4.0 (preferred for declared metal4_0 units) with metal4.1 fallback only if 4.0 unsupported.
+    // Probe ONLY the declared metal4.0 std (no silent 4.1 override; runtime matches entry_lang_ver <= runtime_lang_ver).
     var has_metal4 = false;
     var metal4_needs_min_os = false;
-    var metal4_std_flag: []const u8 = "-std=metal4.0";
-    var metal4_min_os_flag: []const u8 = "-mmacosx-version-min=26.0";
-    var metal4_lang_ver: u32 = 0x00040000;
 
     if (need_metal4) {
         {
@@ -245,29 +242,11 @@ fn probeToolchain(
         if (try tryCompileProbe(allocator, io, env_map, metal_bin, metallib_bin, p40_src, p40_air, p40_lib, &.{"-std=metal4.0"})) {
             has_metal4 = true;
             metal4_needs_min_os = false;
-            metal4_std_flag = "-std=metal4.0";
-            metal4_min_os_flag = "-mmacosx-version-min=26.0";
-            metal4_lang_ver = 0x00040000;
         } else if (try tryCompileProbe(allocator, io, env_map, metal_bin, metallib_bin, p40_src, p40_air, p40_lib, &.{ "-std=metal4.0", "-mmacosx-version-min=26.0" })) {
             has_metal4 = true;
             metal4_needs_min_os = true;
-            metal4_std_flag = "-std=metal4.0";
-            metal4_min_os_flag = "-mmacosx-version-min=26.0";
-            metal4_lang_ver = 0x00040000;
-        } else if (try tryCompileProbe(allocator, io, env_map, metal_bin, metallib_bin, p40_src, p40_air, p40_lib, &.{"-std=metal4.1"})) {
-            has_metal4 = true;
-            metal4_needs_min_os = false;
-            metal4_std_flag = "-std=metal4.1";
-            metal4_min_os_flag = "-mmacosx-version-min=27.0";
-            metal4_lang_ver = 0x00040001;
-        } else if (try tryCompileProbe(allocator, io, env_map, metal_bin, metallib_bin, p40_src, p40_air, p40_lib, &.{ "-std=metal4.1", "-mmacosx-version-min=27.0" })) {
-            has_metal4 = true;
-            metal4_needs_min_os = true;
-            metal4_std_flag = "-std=metal4.1";
-            metal4_min_os_flag = "-mmacosx-version-min=27.0";
-            metal4_lang_ver = 0x00040001;
         } else {
-            std.debug.print("[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but Metal 4 probe failed (refusing silent Metal 3.2 fallback)\n", .{});
+            std.debug.print("[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but Metal 4.0 probe failed (refusing silent Metal 3.2 fallback)\n", .{});
             return error.Metal4SdkUnavailable;
         }
     }
@@ -281,9 +260,6 @@ fn probeToolchain(
         .metal32_needs_min_os = metal32_needs_min_os,
         .has_metal4 = has_metal4,
         .metal4_needs_min_os = metal4_needs_min_os,
-        .metal4_std_flag = metal4_std_flag,
-        .metal4_min_os_flag = metal4_min_os_flag,
-        .metal4_lang_ver = metal4_lang_ver,
     };
 }
 
@@ -302,10 +278,7 @@ const WorkerCtx = struct {
 fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
     const job = &ctx.jobs[idx];
     const opts = metal_units.compileOptions(job.mode, job.metal_std);
-    job.lang_ver = switch (job.metal_std) {
-        .metal3_2 => opts.lang_ver,
-        .metal4_0 => ctx.tc.metal4_lang_ver,
-    };
+    job.lang_ver = opts.lang_ver;
 
     const src_rel = std.fmt.allocPrint(ctx.allocator, "job_{d}.metal", .{idx}) catch {
         job.err_msg = "oom";
@@ -348,17 +321,16 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         job.err_msg = "oom";
         return;
     };
+    argv.append(ctx.allocator, opts.std_flag) catch return;
     switch (job.metal_std) {
         .metal3_2 => {
-            argv.append(ctx.allocator, opts.std_flag) catch return;
             if (ctx.tc.metal32_needs_min_os) {
                 argv.append(ctx.allocator, opts.min_os_flag) catch return;
             }
         },
         .metal4_0 => {
-            argv.append(ctx.allocator, ctx.tc.metal4_std_flag) catch return;
             if (ctx.tc.metal4_needs_min_os) {
-                argv.append(ctx.allocator, ctx.tc.metal4_min_os_flag) catch return;
+                argv.append(ctx.allocator, opts.min_os_flag) catch return;
             }
         },
     }
@@ -427,6 +399,14 @@ fn cleanupPartialOut(io: std.Io, out_dir: std.Io.Dir, jobs: []const Job) void {
 }
 
 pub fn main(init: std.process.Init) !void {
+    runMain(init) catch |err| switch (err) {
+        error.ReportedFailure => std.process.exit(1),
+        error.UsageFailure => std.process.exit(2),
+        else => return err,
+    };
+}
+
+fn runMain(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
@@ -437,8 +417,8 @@ pub fn main(init: std.process.Init) !void {
     while (it.next()) |a| try args.append(gpa, a);
 
     if (args.items.len < 3) {
-        std.debug.print("usage: qs-aot <out_dir> <fetch_pinned_sh> [--test-unit <name>:<mode>:<std>:<file>]...\n", .{});
-        std.process.exit(2);
+        std.debug.print("usage: qs-aot <out_dir> <fetch_pinned_sh> [--toolchain-env <id>] [--test-unit <name>:<mode>:<std>:<file>]...\n", .{});
+        return error.UsageFailure;
     }
 
     const out_dir_path = args.items[1];
@@ -458,10 +438,13 @@ pub fn main(init: std.process.Init) !void {
 
     var ai: usize = 3;
     while (ai < args.items.len) : (ai += 1) {
-        if (std.mem.eql(u8, args.items[ai], "--test-unit")) {
+        if (std.mem.eql(u8, args.items[ai], "--toolchain-env")) {
+            if (ai + 1 >= args.items.len) return error.UsageFailure;
+            ai += 1;
+        } else if (std.mem.eql(u8, args.items[ai], "--test-unit")) {
             if (ai + 1 >= args.items.len) {
                 std.debug.print("[qs-aot] ERROR: --test-unit requires <name>:<mode>:<std>:<file>\n", .{});
-                std.process.exit(2);
+                return error.UsageFailure;
             }
             ai += 1;
             const raw = args.items[ai];
@@ -480,7 +463,7 @@ pub fn main(init: std.process.Init) !void {
             });
         } else {
             std.debug.print("[qs-aot] ERROR: unknown argument '{s}'\n", .{args.items[ai]});
-            std.process.exit(2);
+            return error.UsageFailure;
         }
     }
 
@@ -553,7 +536,7 @@ pub fn main(init: std.process.Init) !void {
 
     const verified = verifyToolchain(gpa, io, fetch_pinned_path, &env_map) catch {
         cleanupPartialOut(io, out_dir, jobs.items);
-        std.process.exit(1);
+        return error.ReportedFailure;
     };
     defer gpa.free(verified.metal);
     defer gpa.free(verified.metallib);
@@ -583,7 +566,7 @@ pub fn main(init: std.process.Init) !void {
         need_metal4,
     ) catch {
         cleanupPartialOut(io, out_dir, jobs.items);
-        std.process.exit(1);
+        return error.ReportedFailure;
     };
 
     var wctx: WorkerCtx = .{
@@ -627,7 +610,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (failed_count > 0) {
         cleanupPartialOut(io, out_dir, jobs.items);
-        std.process.exit(1);
+        return error.ReportedFailure;
     }
 
     // Generate precompiled_metallibs.zig atomically.

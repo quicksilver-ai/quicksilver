@@ -35,8 +35,11 @@ const CoreModules = struct {
     quickdevice: *std.Build.Module,
     quickdevice_dep: *std.Build.Dependency,
     quickgroup_common_header: *std.Build.Module,
+    quickgroup_common_smoke_msl: *std.Build.Module,
+    quickgroup_formats_msl: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
     metal_units: *std.Build.Module,
+    qs_aot_exe: ?*std.Build.Step.Compile,
     qs_metal_c: *std.Build.Module,
     precompiled_metallibs: *std.Build.Module,
 };
@@ -45,8 +48,9 @@ fn createMetalUnitsModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    kg_common_hdr_mod: *std.Build.Module,
     kg_llm_mod: *std.Build.Module,
+    kg_common_smoke_msl: *std.Build.Module,
+    kg_formats_msl: *std.Build.Module,
     export_module: bool,
 ) *std.Build.Module {
     const create_opts: std.Build.Module.CreateOptions = .{
@@ -54,21 +58,15 @@ fn createMetalUnitsModule(
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl },
+            .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl },
         },
     };
-    const mod = if (export_module)
+    return if (export_module)
         b.addModule("metal_units", create_opts)
     else
         b.createModule(create_opts);
-    mod.addAnonymousImport("qs_formats_decode.qk.hpp", .{
-        .root_source_file = b.path("packages/groups/formats/kernels/qs_formats_decode.qk.hpp"),
-    });
-    mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{
-        .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"),
-    });
-    return mod;
 }
 
 fn createQsAotExe(b: *std.Build) *std.Build.Step.Compile {
@@ -78,13 +76,25 @@ fn createQsAotExe(b: *std.Build) *std.Build.Step.Compile {
         .target = host,
         .optimize = .ReleaseFast,
     });
+    const kg_smoke_host = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/smoke_msl.zig"),
+        .target = host,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+    });
+    const kg_formats_host = b.createModule(.{
+        .root_source_file = b.path("packages/groups/formats/msl.zig"),
+        .target = host,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+    });
     const kg_llm_host = b.createModule(.{
         .root_source_file = b.path("packages/groups/llm/root.zig"),
         .target = host,
         .optimize = .ReleaseFast,
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
     });
-    const metal_units_host = createMetalUnitsModule(b, host, .ReleaseFast, kg_hdr_host, kg_llm_host, false);
+    const metal_units_host = createMetalUnitsModule(b, host, .ReleaseFast, kg_llm_host, kg_smoke_host, kg_formats_host, false);
     const aot_mod = b.createModule(.{
         .root_source_file = b.path("scripts/qs_aot.zig"),
         .target = host,
@@ -160,6 +170,18 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .target = opts.target,
         .optimize = opts.optimize,
     });
+    const kg_common_smoke_msl_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/smoke_msl.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+    });
+    const kg_formats_msl_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/formats/msl.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+    });
 
     const kg_llm_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/groups/llm/root.zig"),
@@ -176,8 +198,9 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         b,
         opts.target,
         opts.optimize,
-        kg_common_hdr_mod,
         kg_llm_mod,
+        kg_common_smoke_msl_mod,
+        kg_formats_msl_mod,
         opts.export_modules,
     );
 
@@ -191,13 +214,19 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     }
     const qs_metal_c_mod = tc.createModule();
 
+    var qs_aot_exe_opt: ?*std.Build.Step.Compile = null;
     const precompiled_mod = if (opts.precompile and opts.target.result.os.tag == .macos) blk: {
         const qs_aot_exe = createQsAotExe(b);
+        qs_aot_exe_opt = qs_aot_exe;
         const run_aot = b.addRunArtifact(qs_aot_exe);
         run_aot.setName("precompile-metallibs");
         const out_dir = run_aot.addOutputDirectoryArg("precompiled_metallibs");
         run_aot.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
         run_aot.addFileInput(b.path("scripts/ci/pins.tsv"));
+        const dev_dir = b.graph.environ_map.get("DEVELOPER_DIR") orelse "";
+        const toolchains = b.graph.environ_map.get("TOOLCHAINS") orelse "";
+        run_aot.addArg("--toolchain-env");
+        run_aot.addArg(b.fmt("{s}|{s}", .{ dev_dir, toolchains }));
         break :blk b.createModule(.{
             .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
             .target = opts.target,
@@ -277,8 +306,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickdevice = qdev_mod,
         .quickdevice_dep = qdev_dep,
         .quickgroup_common_header = kg_common_hdr_mod,
+        .quickgroup_common_smoke_msl = kg_common_smoke_msl_mod,
+        .quickgroup_formats_msl = kg_formats_msl_mod,
         .quickgroup_llm = kg_llm_mod,
         .metal_units = metal_units_mod,
+        .qs_aot_exe = qs_aot_exe_opt,
         .qs_metal_c = qs_metal_c_mod,
         .precompiled_metallibs = precompiled_mod,
     };
@@ -1404,9 +1436,11 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/groups/common/src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common_smoke_msl", .module = core.quickgroup_common_smoke_msl },
+        },
     });
-    kg_common_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
     kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
     kg_common_mod.addOptions("kg_val_opts", kg_val_opts);
     const kg_cli_test_opts = b.addOptions();
@@ -1480,9 +1514,11 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/groups/common/src/root.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod },
+            .{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl },
+        },
     });
-    kg_common_host_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
     kg_common_host_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
 
     const kg_fusion_gen_mod = b.createModule(.{
@@ -1730,11 +1766,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_formats_msl", .module = core.quickgroup_formats_msl },
             .{ .name = "quickformats", .module = qf_mod },
         },
-    });
-    kg_formats_mod.addAnonymousImport("qs_formats_decode.qk.hpp", .{
-        .root_source_file = b.path("packages/groups/formats/kernels/qs_formats_decode.qk.hpp"),
     });
     const kg_formats_tests = b.addTest(.{
         .filters = filters,
@@ -1747,7 +1781,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_formats_step);
 
     // Host AOT Metal precompiler CLI (`zig-out/bin/qs-aot`), also exercised by scripts/test-vl-d-c-gates.sh.
-    const qs_aot_install = b.addInstallArtifact(createQsAotExe(b), .{});
+    const qs_aot_exe_shared = core.qs_aot_exe orelse createQsAotExe(b);
+    const qs_aot_install = b.addInstallArtifact(qs_aot_exe_shared, .{});
     b.step("qs-aot-build", "Build the host AOT Metal precompiler CLI (qs-aot)").dependOn(&qs_aot_install.step);
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
