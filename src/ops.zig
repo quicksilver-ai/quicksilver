@@ -16,10 +16,11 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
-pub const OPS_MSL = @embedFile("metal/qs_ops.metal");
-pub const NAX_OPS_MSL = @embedFile("metal/qs_nax_ops.metal");
+pub const OPS_MSL = metal_units.get(.qs_ops).source;
+pub const NAX_OPS_MSL = metal_units.get(.qs_nax_ops).source;
 
 const QsEmbedParams = extern struct {
     M: u32,

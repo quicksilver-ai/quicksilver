@@ -22,10 +22,11 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
 const COMMON_RAW = @embedFile("metal/qs_mlx_nax_gemm.metal");
 pub const SOURCE: []const u8 = COMMON_RAW;
-pub const THIN_SOURCE: []const u8 = @embedFile("metal/qs_mlx_nax_gemm_thin.metal");
+pub const THIN_SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_thin).source;
 const SPLITK_BODY = @embedFile("metal/qs_mlx_nax_gemm_splitk.metal");
 const FUSED_BODY = @embedFile("metal/qs_mlx_nax_gemm_fused.metal");
 

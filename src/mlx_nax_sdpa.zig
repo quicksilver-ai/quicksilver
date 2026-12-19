@@ -17,8 +17,9 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
-pub const SOURCE: []const u8 = @embedFile("metal/qs_mlx_nax_sdpa.metal");
+pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_sdpa).source;
 
 pub const SplitNaxBlocks = struct {
     blocks: u32,

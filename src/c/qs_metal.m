@@ -577,16 +577,29 @@ QS_HIDDEN size_t qs_buffer_length(void* buf) {
 
 typedef struct QsPrecompiledLibEntry {
     uint8_t sha[CC_SHA256_DIGEST_LENGTH];
-    uint32_t lang_ver; // 0 = language-version agnostic (Metal 3.2), else exact MTLLanguageVersion required
+    uint32_t lang_ver; // 0 = language-version agnostic (Metal 3.2), else minimum MTLLanguageVersion (e.g. 0x00040000)
     int32_t math_mode;
     const void* bytes;
     size_t len;
 } QsPrecompiledLibEntry;
 
-#define QS_PRECOMPILED_LIB_CAP 128
 static pthread_mutex_t g_precompiled_mu = PTHREAD_MUTEX_INITIALIZER;
-static QsPrecompiledLibEntry g_precompiled_libs[QS_PRECOMPILED_LIB_CAP];
+static QsPrecompiledLibEntry* g_precompiled_libs = NULL;
 static int g_precompiled_lib_count = 0;
+static int g_precompiled_lib_cap = 0;
+static _Atomic uint64_t g_precompiled_miss_count = 0;
+
+QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver) {
+    return (entry_lang_ver == 0u || entry_lang_ver <= runtime_lang_ver) ? 1 : 0;
+}
+
+QS_HIDDEN uint64_t qs_library_record_precompiled_miss(void) {
+    return atomic_fetch_add_explicit(&g_precompiled_miss_count, 1ULL, memory_order_relaxed) + 1ULL;
+}
+
+QS_HIDDEN uint64_t qs_library_precompiled_miss_count(void) {
+    return atomic_load_explicit(&g_precompiled_miss_count, memory_order_relaxed);
+}
 
 QS_HIDDEN int qs_library_register_precompiled(
     const uint8_t source_sha256[32],
@@ -609,10 +622,17 @@ QS_HIDDEN int qs_library_register_precompiled(
             return 0;
         }
     }
-    if (g_precompiled_lib_count >= QS_PRECOMPILED_LIB_CAP) {
-        pthread_mutex_unlock(&g_precompiled_mu);
-        set_err("qs_library_register_precompiled: registry full");
-        return -1;
+    if (g_precompiled_lib_count >= g_precompiled_lib_cap) {
+        int new_cap = (g_precompiled_lib_cap == 0) ? 64 : (g_precompiled_lib_cap * 2);
+        QsPrecompiledLibEntry* grown = (QsPrecompiledLibEntry*)realloc(
+            g_precompiled_libs, (size_t)new_cap * sizeof(QsPrecompiledLibEntry));
+        if (grown == NULL) {
+            pthread_mutex_unlock(&g_precompiled_mu);
+            set_err("qs_library_register_precompiled: out of memory");
+            return -1;
+        }
+        g_precompiled_libs = grown;
+        g_precompiled_lib_cap = new_cap;
     }
     QsPrecompiledLibEntry* e = &g_precompiled_libs[g_precompiled_lib_count++];
     memcpy(e->sha, source_sha256, CC_SHA256_DIGEST_LENGTH);
@@ -804,8 +824,7 @@ QS_HIDDEN void* qs_pipeline_compile(
             size_t pre_len = 0;
             pthread_mutex_lock(&g_precompiled_mu);
             for (int i = 0; i < g_precompiled_lib_count; ++i) {
-                if ((g_precompiled_libs[i].lang_ver == 0u ||
-                     g_precompiled_libs[i].lang_ver == (uint32_t)lang_ver) &&
+                if (qs_precompiled_lang_ver_matches(g_precompiled_libs[i].lang_ver, (uint32_t)lang_ver) &&
                     g_precompiled_libs[i].math_mode == (int32_t)math_mode &&
                     memcmp(g_precompiled_libs[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
                     pre_bytes = g_precompiled_libs[i].bytes;

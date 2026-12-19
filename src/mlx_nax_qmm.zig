@@ -24,9 +24,10 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
-pub const SOURCE: []const u8 = @embedFile("metal/qs_mlx_nax_qmm.metal");
-const NAX_OPS_SOURCE: []const u8 = @embedFile("metal/qs_nax_ops.metal");
+pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_qmm).source;
+const NAX_OPS_SOURCE: []const u8 = metal_units.get(.qs_nax_ops).source;
 
 pub const DeviceClass = enum {
     ultra,

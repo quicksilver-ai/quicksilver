@@ -7,6 +7,7 @@ const qs_metal_c = @import("qs_metal_c");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const precompiled_metallibs = @import("precompiled_metallibs");
+const metal_units = @import("metal_units");
 const Error = types.Error;
 const MathMode = types.MathMode;
 
@@ -73,6 +74,9 @@ const c_impl = struct {
         source_len: usize,
         math_mode: c_int,
     ) c_int;
+    pub extern "c" fn qs_precompiled_lang_ver_matches(entry_lang_ver: u32, runtime_lang_ver: u32) c_int;
+    pub extern "c" fn qs_library_record_precompiled_miss() u64;
+    pub extern "c" fn qs_library_precompiled_miss_count() u64;
 
     pub extern "c" fn qs_pipeline_compile(
         dev: ?*anyopaque,
@@ -163,6 +167,7 @@ else
 
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_precompiled_miss_logged: std.atomic.Value(u8) = .init(0);
 
 // ── Temporary PG-V2b / #528 Legacy `pub` Allow-List (PG-V2a) ─────────────────────────────────────
 // No new `pub` free functions may be added here; new backend operations MUST be `hal.VTable` slots.
@@ -183,13 +188,19 @@ fn registerPrecompiledLibraries() void {
     if (g_precompiled_registered.load(.monotonic) != 0) return;
     for (precompiled_metallibs.entries) |entry| {
         if (entry.metallib.len == 0) continue;
-        _ = c_impl.qs_library_register_precompiled(
+        const rc = c_impl.qs_library_register_precompiled(
             &entry.source_sha256,
             entry.lang_ver,
             entry.math_mode,
             entry.metallib.ptr,
             entry.metallib.len,
         );
+        if (rc != 0) {
+            if (comptime builtin.mode == .debug) {
+                @panic("qs_library_register_precompiled failed");
+            }
+            std.log.err("[quicksilver] failed to register precompiled metallib '{s}' (rc={d})", .{ entry.name, rc });
+        }
     }
     g_precompiled_registered.store(1, .release);
 }
@@ -428,7 +439,7 @@ fn kernelCompile(
     const pso = switch (lang) {
         .msl => blk: {
             registerPrecompiledLibraries();
-            break :blk c_impl.qs_pipeline_compile(
+            const compiled = c_impl.qs_pipeline_compile(
                 dev,
                 source.ptr,
                 source.len,
@@ -437,6 +448,24 @@ fn kernelCompile(
                 &max_tg,
                 &simd_w,
             );
+            if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
+                if (metal_units.expectsPrecompiled(source)) {
+                    const hit = c_impl.qs_library_is_precompiled(dev, source.ptr, source.len, @intFromEnum(math_mode));
+                    if (hit != 1) {
+                        const misses = c_impl.qs_library_record_precompiled_miss();
+                        if (comptime builtin.mode == .debug) {
+                            @panic("precompiled Metal unit missed AOT registry and fell back to JIT");
+                        }
+                        if (g_precompiled_miss_logged.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) {
+                            std.log.err(
+                                "[quicksilver] precompiled Metal unit missed AOT registry and fell back to JIT (fn={s}, mode={s}, misses={d}); serving continues",
+                                .{ fn_name_z, @tagName(math_mode), misses },
+                            );
+                        }
+                    }
+                }
+            }
+            break :blk compiled;
         },
         .metallib => blk: {
             if (math_mode == .precise or math_mode == .mlx_safe) return Error.PipelineCompileFailed;

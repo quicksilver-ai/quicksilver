@@ -7266,6 +7266,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
 
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") != null) {
+        try std.testing.expectEqual(@as(usize, 16), mu.expectedPrecompiledEntryCount());
         for (mu.units) |u| {
             if (u.aot != .precompiled) continue;
             const bytes = qs.backend.metal.precompiledMetallibBytes(u.name) orelse {
@@ -7274,5 +7275,34 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
             };
             try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
         }
+    }
+
+    // expectsPrecompiled recognizes static .rodata slices and rejects uncataloged inline MSL.
+    try std.testing.expect(mu.expectsPrecompiled(qs.ops.OPS_MSL));
+    try std.testing.expect(mu.expectsPrecompiled(qs.mlx.ELEM_OPS_MSL));
+    try std.testing.expect(mu.expectsPrecompiled(qs.ext.llm.LLM_MSL));
+    try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}"));
+
+    // B-T6 (X04): Metal 4 lang_ver matching accepts >= declared std (4.0 hits on 4.0 and 4.1, refuses 3.2).
+    if (comptime @import("builtin").os.tag == .macos) {
+        const mc = qs.backend.metal.c;
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
+
+        // B-T7 (X05): dynamic registry grows cleanly beyond the old 128-entry cap.
+        const dummy_lib = "MTLBdummy";
+        var i: u32 = 0;
+        while (i < 140) : (i += 1) {
+            var sha: [32]u8 = @splat(0xEE);
+            std.mem.writeInt(u32, sha[0..4], i, .little);
+            const rc = mc.qs_library_register_precompiled(&sha, 0, 1, dummy_lib.ptr, dummy_lib.len);
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+        }
+        try std.testing.expect(mc.qs_library_precompiled_count() >= 140);
     }
 }

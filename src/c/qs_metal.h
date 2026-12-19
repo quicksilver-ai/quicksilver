@@ -100,6 +100,9 @@ QS_HIDDEN int qs_library_is_precompiled(
     const char* source,
     size_t source_len,
     int math_mode);
+QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver);
+QS_HIDDEN uint64_t qs_library_record_precompiled_miss(void);
+QS_HIDDEN uint64_t qs_library_precompiled_miss_count(void);
 
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,

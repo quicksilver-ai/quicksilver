@@ -25,8 +25,9 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
-pub const LLM_MSL = @embedFile("../metal/qs_llm.metal");
+pub const LLM_MSL = metal_units.get(.qs_llm).source;
 
 const gate_up_entry = "qs_llm_fused_gate_up_bf16";
 
@@ -1670,7 +1671,7 @@ fn dispatchGroupedMetal(
         .rhs_is_u32 = 0,
     };
     const pipe = try cache.getOrCompileBundle(dev, .{
-        .msl_source = @embedFile("../metal/qs_elem_ops.metal"),
+        .msl_source = metal_units.get(.qs_elem_ops).source,
         .fn_name_z = grouped_contract.kernels.get(v.route)[0],
         .math_mode = .precise,
     });

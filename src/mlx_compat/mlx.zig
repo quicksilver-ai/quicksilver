@@ -22,8 +22,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
+const metal_units = @import("metal_units");
 
-pub const ELEM_OPS_MSL = @embedFile("../metal/qs_elem_ops.metal");
+pub const ELEM_OPS_MSL = metal_units.get(.qs_elem_ops).source;
 
 // ── Exact `mlx-c` ABI Types (matching `include/mlx/c/*.h`) ───────────────────
 

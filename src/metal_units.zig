@@ -149,13 +149,14 @@ const kg_common_smoke_msl = common_header.assembleStaticMsl(
 );
 
 /// Single authoritative table of all static Metal compilation units.
-/// Slice 1 covers today's 11 entries (7 legacy `src/metal` units + 4 kernel-group `.qk.hpp` units).
+/// Slice 2 adds `.fast` precompilation for all 5 dual-mode units (16 entries total)
+/// and routes all production call sites through this table.
 pub const units = [_]Unit{
     .{
         .id = .qs_ops,
         .name = "qs_ops.metal",
         .source = @embedFile("metal/qs_ops.metal"),
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal3_2,
     },
     .{
@@ -176,28 +177,28 @@ pub const units = [_]Unit{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",
         .source = @embedFile("metal/qs_nax_ops.metal"),
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_qmm,
         .name = "qs_mlx_nax_qmm.metal",
         .source = @embedFile("metal/qs_mlx_nax_qmm.metal"),
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_sdpa,
         .name = "qs_mlx_nax_sdpa.metal",
         .source = @embedFile("metal/qs_mlx_nax_sdpa.metal"),
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_gemm_thin,
         .name = "qs_mlx_nax_gemm_thin.metal",
         .source = @embedFile("metal/qs_mlx_nax_gemm_thin.metal"),
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },
     .{
@@ -251,4 +252,28 @@ pub fn sourceSha256(src: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(src, &digest, .{});
     return digest;
+}
+
+/// Returns true iff `source` matches a `.precompiled` static unit in `units`.
+/// Checks pointer+length fast path first (covers all `.rodata` slices), then exact byte match
+/// (covers runtime-assembled copies such as `assembleFormatsMsl` / `assembleSmokeMsl`).
+pub fn expectsPrecompiled(source: []const u8) bool {
+    for (units) |u| {
+        if (u.aot != .precompiled) continue;
+        if (source.len == u.source.len) {
+            if (source.ptr == u.source.ptr or std.mem.eql(u8, source, u.source)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Returns true iff `mode` is declared in `unit.modes` for `id`.
+pub fn supportsMode(id: UnitId, mode: MathMode) bool {
+    const u = get(id);
+    for (u.modes) |m| {
+        if (m == mode) return true;
+    }
+    return false;
 }
