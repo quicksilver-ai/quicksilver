@@ -1115,12 +1115,15 @@ test "tools (TL-2): deadline timeout kills child process group including backgro
     const pid_txt = try tmp.dir.readFileAlloc(io, "gc.pid", alloc, .limited(64));
     defer alloc.free(pid_txt);
     const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_txt, " \t\r\n"), 10);
+    const c_probe = struct {
+        extern "c" fn kill(pid: std.posix.pid_t, sig: c_int) c_int;
+    };
     // Give the kernel a brief slice to finalize SIGKILL delivery to the grandchild.
     var alive = true;
     var tries: usize = 0;
     while (tries < 20) : (tries += 1) {
-        const rc = std.posix.system.kill(gc_pid, @enumFromInt(0));
-        if (rc != 0 and std.posix.errno(rc) == .SRCH) {
+        const rc = c_probe.kill(gc_pid, 0);
+        if (rc != 0 and std.c.errno(rc) == .SRCH) {
             alive = false;
             break;
         }
