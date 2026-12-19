@@ -8,9 +8,10 @@
 //!   `OpContract`, `Rank`, `DTypeSet`): omitting any field is a compile error.
 //! - Comptime declaration validation refuses invalid contracts (including
 //!   `in_place_with != null` on any role other than `.buffer_rw`).
-//! - `Validated(Route, Dims)` is returned by `validate` / `validateInputs` to carry
-//!   the checked route and dimensions to the dispatch helper; `zigcheck` row `OA-V1-W`
-//!   refuses constructing `Validated` literals outside `src/op_contract/root.zig`.
+//! - `Validated(Route, Dims)` is returned by `validate` to carry the checked route,
+//!   dimensions, and route kernel IDs to the dispatch helper via `v.ticket()`.
+//!   `zigcheck` rows `OA-V1-W` and `OA-V1-T*` confine `Validated` witness fields,
+//!   `DispatchTicket`, and exemption mints to their declared owners.
 //! - `OperandRole.buffer_wo` is a declaration claim (store-only; never loaded).
 //!   Consumers must not act on `buffer_wo` until verified against compiled AIR;
 //!   until then `.buffer_rw` is the conservative declaration.
@@ -27,9 +28,58 @@ pub const Error = error{
     InvalidDType,
 };
 
+pub const DispatchError = error{
+    UnvalidatedDispatch,
+};
+
 pub const ParseError = error{
     UnknownEnumValue,
 };
+
+const KERNEL_ID_SEED: u64 = 0x5153_4b49_4431_0001; // "QSKID1\0\x01"
+
+/// Deterministic non-zero `u64` identifier for a kernel entry-point name.
+/// Returns `0` only for an empty name so default-initialized synthetic pipelines (`kernel_id = 0`)
+/// never collide with any valid kernel entry point.
+pub fn kernelId(name: []const u8) u64 {
+    if (name.len == 0) return 0;
+    const h = std.hash.Wyhash.hash(KERNEL_ID_SEED, name);
+    return if (h == 0) 1 else h;
+}
+
+/// Computes a sorted, duplicate-free comptime slice of `u64` kernel IDs for one route.
+/// Fails compilation on an empty list, an empty kernel name, or duplicate/colliding IDs.
+pub fn comptimeKernelIds(comptime names: []const [:0]const u8) []const u64 {
+    comptime {
+        if (names.len == 0) {
+            @compileError("OpContract route kernel list must be non-empty");
+        }
+        var ids: [names.len]u64 = undefined;
+        for (names, 0..) |name, i| {
+            if (name.len == 0) {
+                @compileError("OpContract kernel name must be non-empty");
+            }
+            ids[i] = kernelId(name);
+        }
+        // Insertion sort for comptime binary-search lookup.
+        var i: usize = 1;
+        while (i < ids.len) : (i += 1) {
+            const key = ids[i];
+            var j = i;
+            while (j > 0 and ids[j - 1] > key) : (j -= 1) {
+                ids[j] = ids[j - 1];
+            }
+            ids[j] = key;
+        }
+        for (1..ids.len) |k| {
+            if (ids[k] == ids[k - 1]) {
+                @compileError("OpContract duplicate or colliding kernel id in route kernel list");
+            }
+        }
+        const final_ids = ids;
+        return &final_ids;
+    }
+}
 
 /// Canonical tensor element data types across core runtime, ops, and kernel groups.
 pub const DType = enum(u8) {
@@ -274,23 +324,82 @@ pub fn OpContract(comptime Arg: type, comptime Route: type, comptime Scalars: ty
         pub const DimsType = Dims;
 
         args: std.enums.EnumArray(Arg, ArgContract(Route)),
+        kernels: std.enums.EnumArray(Route, []const [:0]const u8),
         dims: *const fn (f: *const Facts(Arg), s: Scalars) Error!Need(Arg, Dims),
     };
 }
 
 const ValidateWitness = struct {
-    _: void = {},
+    _route_kernels: []const u64,
 };
 
-/// Result returned by `validate` / `validateInputs`, carrying the checked route and dims.
-/// `_witness` marks validated results; Zig has no private struct fields, so `zigcheck`
-/// row `OA-V1-W` refuses constructing `Validated` literals outside `src/op_contract/root.zig`.
+/// Type-level dispatch authorization token passed to `Encoder.bindPipeline`,
+/// `Encoder.launchThreadgroups`, and `Encoder.launchThreads`.
+///
+/// The single required field has no default value so `.{}` literals fail to compile.
+/// `zigcheck` confines the field name (`OA-V1-W`), the type name (`OA-V1-T`), and
+/// exemption mints (`OA-V1-TM`, `OA-V1-TR`, `OA-V1-W`) to their declared owners.
+pub const DispatchTicket = struct {
+    dispatch_ticket_kernels: ?[]const u64,
+};
+
+/// Result returned by `validate`, carrying the checked route, dims, and route kernel IDs.
+/// `_witness` marks validated results; `zigcheck` row `OA-V1-W` confines witness names to
+/// `src/op_contract/root.zig`.
 pub fn Validated(comptime Route: type, comptime Dims: type) type {
     return struct {
         route: Route,
         dims: Dims,
         _witness: ValidateWitness,
+
+        /// Mints a `DispatchTicket` authorized exclusively for the validated route's kernel list.
+        pub fn ticket(self: @This()) DispatchTicket {
+            return .{ .dispatch_ticket_kernels = self._witness._route_kernels };
+        }
     };
+}
+
+/// Verifies `kernel_id` against `ticket`'s authorized sorted kernel-ID slice.
+/// Exempt tickets (`null`) pass; validated tickets fail closed with `UnvalidatedDispatch`
+/// on `kernel_id == 0` or any kernel outside the validated route's list.
+pub fn checkBind(t: DispatchTicket, kernel_id: u64) DispatchError!void {
+    const allowed = t.dispatch_ticket_kernels orelse return;
+    if (kernel_id == 0) return DispatchError.UnvalidatedDispatch;
+    var lo: usize = 0;
+    var hi: usize = allowed.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const v = allowed[mid];
+        if (v == kernel_id) return;
+        if (v < kernel_id) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return DispatchError.UnvalidatedDispatch;
+}
+
+/// Exempt dispatch ticket for `src/mlx_compat/mlx.zig` (confined by `zigcheck` row `OA-V1-TM`).
+pub fn mintMlxCompatTicket() DispatchTicket {
+    return .{ .dispatch_ticket_kernels = null };
+}
+
+/// Exempt dispatch ticket for `src/replay.zig` (replays commands recorded under tickets;
+/// confined by `zigcheck` row `OA-V1-TR`).
+pub fn mintReplayTicket() DispatchTicket {
+    return .{ .dispatch_ticket_kernels = null };
+}
+
+/// Exempt dispatch ticket for unit and integration tests only (compile error outside `zig test`;
+/// confined by `zigcheck` row `OA-V1-W` in non-test code).
+pub fn mintTestTicket() DispatchTicket {
+    comptime {
+        if (!@import("builtin").is_test) {
+            @compileError("op_contract.mintTestTicket is test-only");
+        }
+    }
+    return .{ .dispatch_ticket_kernels = null };
 }
 
 /// Checked element count and half-open byte interval `[byte_lo, byte_hi)` touched by a strided view.
@@ -439,10 +548,17 @@ pub fn isExactSameView(a: ArgFacts, b: ArgFacts) bool {
 pub fn assertValidDecl(comptime contract_ptr: anytype) void {
     const Contract = @typeInfo(@TypeOf(contract_ptr)).pointer.child;
     const Arg = Contract.ArgType;
+    const Route = Contract.RouteType;
     const arg_vals = std.enums.values(Arg);
+    const route_vals = std.enums.values(Route);
     const contract = contract_ptr.*;
 
     if (arg_vals.len > 255) @compileError("OpContract supports at most 255 arguments");
+    if (route_vals.len == 0) @compileError("OpContract Route enum must have at least one route");
+
+    inline for (route_vals) |r| {
+        _ = comptimeKernelIds(contract.kernels.get(r));
+    }
 
     inline for (arg_vals, 0..) |arg, i| {
         if (@backingInt(arg) != i) {
@@ -483,16 +599,12 @@ pub fn assertValidDecl(comptime contract_ptr: anytype) void {
     }
 }
 
-const ValidateOptions = struct {
-    allow_absent_outputs: bool,
-};
-
-fn validateImpl(
+/// Validates all arguments against `contract_ptr` for `route`, returning `Validated(Route, Dims)`.
+pub fn validate(
     comptime contract_ptr: anytype,
     route: @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
     facts: *const Facts(@typeInfo(@TypeOf(contract_ptr)).pointer.child.ArgType),
     scalars: @typeInfo(@TypeOf(contract_ptr)).pointer.child.ScalarsType,
-    comptime opts: ValidateOptions,
 ) Error!Validated(
     @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
     @typeInfo(@TypeOf(contract_ptr)).pointer.child.DimsType,
@@ -501,18 +613,25 @@ fn validateImpl(
 
     const Contract = @typeInfo(@TypeOf(contract_ptr)).pointer.child;
     const Arg = Contract.ArgType;
+    const Route = Contract.RouteType;
     const arg_vals = std.enums.values(Arg);
     const n_args = arg_vals.len;
     const contract = contract_ptr.*;
+
+    const route_kernel_ids: std.enums.EnumArray(Route, []const u64) = comptime blk: {
+        var arr: std.enums.EnumArray(Route, []const u64) = undefined;
+        for (std.enums.values(Route)) |r| {
+            arr.set(r, comptimeKernelIds(contract.kernels.get(r)));
+        }
+        break :blk arr;
+    };
 
     // Step 1: Arity and presence.
     inline for (arg_vals) |arg| {
         const spec = contract.args.get(arg);
         const maybe_f = facts.get(arg);
         if (maybe_f == null and spec.required) {
-            if (!(opts.allow_absent_outputs and spec.role.isWritten())) {
-                return Error.InvalidShape;
-            }
+            return Error.InvalidShape;
         }
     }
 
@@ -599,35 +718,8 @@ fn validateImpl(
     return .{
         .route = route,
         .dims = need.dims,
-        ._witness = .{},
+        ._witness = .{ ._route_kernels = route_kernel_ids.get(route) },
     };
-}
-
-/// Validates all arguments against `contract_ptr` for `route`, returning `Validated(Route, Dims)`.
-pub fn validate(
-    comptime contract_ptr: anytype,
-    route: @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
-    facts: *const Facts(@typeInfo(@TypeOf(contract_ptr)).pointer.child.ArgType),
-    scalars: @typeInfo(@TypeOf(contract_ptr)).pointer.child.ScalarsType,
-) Error!Validated(
-    @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
-    @typeInfo(@TypeOf(contract_ptr)).pointer.child.DimsType,
-) {
-    return validateImpl(contract_ptr, route, facts, scalars, .{ .allow_absent_outputs = false });
-}
-
-/// Inputs-only validation (for callers like `llm.Step` that validate before allocating outputs).
-/// Absent `buffer_rw`/`buffer_wo` arguments are skipped; all present arguments run the full check.
-pub fn validateInputs(
-    comptime contract_ptr: anytype,
-    route: @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
-    facts: *const Facts(@typeInfo(@TypeOf(contract_ptr)).pointer.child.ArgType),
-    scalars: @typeInfo(@TypeOf(contract_ptr)).pointer.child.ScalarsType,
-) Error!Validated(
-    @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
-    @typeInfo(@TypeOf(contract_ptr)).pointer.child.DimsType,
-) {
-    return validateImpl(contract_ptr, route, facts, scalars, .{ .allow_absent_outputs = true });
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
@@ -874,6 +966,10 @@ test "op_contract: validate checks all 7 steps in exact order, per-route LayoutC
                 .in_place_with = null,
             },
         }),
+        .kernels = .init(.{
+            .contig_only = &.{"k_contig"},
+            .stride_ok = &.{ "k_stride_a", "k_stride_b", "k_stride_c" },
+        }),
         .dims = dimsFn,
     };
 
@@ -884,24 +980,24 @@ test "op_contract: validate checks all 7 steps in exact order, per-route LayoutC
         .wo = makeFacts(.bfloat16, &.{ 2, 4 }, null, 0x4000, 0),
     });
 
-    // Happy path returns checked route and dims.
+    // Happy path returns checked route, dims, and a ticket authorizing only that route's kernels.
     const ok = try validate(&contract, .contig_only, &base, {});
     try testing.expectEqual(Route.contig_only, ok.route);
     try testing.expectEqual(@as(u32, 4), ok.dims.n);
+    try checkBind(ok.ticket(), kernelId("k_contig"));
+    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(ok.ticket(), kernelId("k_stride_a")));
+    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(ok.ticket(), 0));
 
-    // Step 1: missing required arg fails; missing optional w succeeds;
-    // validateInputs allows absent outputs but still refuses absent required inputs.
+    // Step 1: missing required arg fails; missing optional w succeeds.
     {
         var f = base;
         f.set(.wo, null);
         try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
-        _ = try validateInputs(&contract, .contig_only, &f, {});
     }
     {
         var f = base;
         f.set(.x, null);
         try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
-        try testing.expectError(Error.InvalidShape, validateInputs(&contract, .contig_only, &f, {}));
     }
     {
         var f = base;
@@ -1025,6 +1121,11 @@ test "op_contract: Rank max bound and 3x3 LayoutCap matrix (row_contiguous, inne
                 .in_place_with = null,
             },
         }),
+        .kernels = .init(.{
+            .rc = &.{"k_rc"},
+            .iu = &.{"k_iu"},
+            .st = &.{"k_st"},
+        }),
         .dims = dimsFn,
     };
 
@@ -1050,4 +1151,39 @@ test "op_contract: Rank max bound and 3x3 LayoutCap matrix (row_contiguous, inne
     try testing.expectError(Error.InvalidShape, validate(&contract, .rc, &f_st, {}));
     try testing.expectError(Error.InvalidShape, validate(&contract, .iu, &f_st, {}));
     _ = try validate(&contract, .st, &f_st, {});
+}
+
+test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search, and mints" {
+    try testing.expectEqual(@as(u64, 0), kernelId(""));
+    try testing.expect(kernelId("k_alpha") != 0);
+    try testing.expect(kernelId("k_alpha") != kernelId("k_beta"));
+
+    // Multi-kernel route (simulating GEMM 10-variant list): sorted ascending and every member passes.
+    const names = [_][:0]const u8{
+        "gemm_v7", "gemm_v0", "gemm_v3", "gemm_v9", "gemm_v1",
+        "gemm_v5", "gemm_v2", "gemm_v8", "gemm_v4", "gemm_v6",
+    };
+    const ids = comptime comptimeKernelIds(&names);
+    try testing.expectEqual(names.len, ids.len);
+    for (1..ids.len) |i| {
+        try testing.expect(ids[i - 1] < ids[i]);
+    }
+    const t: DispatchTicket = .{ .dispatch_ticket_kernels = ids };
+    for (names) |name| {
+        try checkBind(t, kernelId(name));
+    }
+    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, 0));
+    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, kernelId("gemm_unlisted")));
+    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, ids[0] - 1));
+    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, ids[ids.len - 1] + 1));
+
+    // Empty slice in ticket fails closed.
+    const empty_t: DispatchTicket = .{ .dispatch_ticket_kernels = &.{} };
+    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(empty_t, kernelId("gemm_v0")));
+
+    // Exempt mints accept any kernel ID (including 0 for synthetic pipelines).
+    try checkBind(mintTestTicket(), kernelId("any_kernel"));
+    try checkBind(mintTestTicket(), 0);
+    try checkBind(mintMlxCompatTicket(), kernelId("mlx_k"));
+    try checkBind(mintReplayTicket(), kernelId("replay_k"));
 }

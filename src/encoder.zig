@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const hal = @import("backend/backend.zig");
@@ -315,6 +316,7 @@ pub const Encoder = struct {
     dispatch_count: u32 = 0,
     // Per-encoder caches (always fresh on `beginCompute*`; never carried across encoders).
     last_pso_raw: ?*anyopaque = null,
+    bound_kernel_id: u64 = 0,
     bound_tgmem_mask: u32 = 0,
     dispatch_tgmem_mask: u32 = 0,
 
@@ -402,10 +404,12 @@ pub const Encoder = struct {
             self.resetStaleTgmem(raw);
         }
         self.last_pso_raw = null;
+        self.bound_kernel_id = 0;
     }
 
     pub fn invalidateCachedState(self: *Encoder) void {
         self.last_pso_raw = null;
+        self.bound_kernel_id = 0;
         self.bound_tgmem_mask = 0;
         self.dispatch_tgmem_mask = 0;
     }
@@ -416,6 +420,13 @@ pub const Encoder = struct {
         self.staged_barrier = false;
         self.staged_tgmem_len = 0;
         self.staged_slots = @splat(.{});
+    }
+
+    /// Binds `pso` after verifying its comptime-hashed `kernel_id` against `ticket`.
+    /// Fails closed with `Error.UnvalidatedDispatch` before touching the backend vtable.
+    pub fn bindPipeline(self: *Encoder, ticket: op_contract.DispatchTicket, pso: Pipeline) Error!void {
+        op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
+        self.setPipeline(pso);
     }
 
     pub fn setPipeline(self: *Encoder, pso: Pipeline) void {
@@ -444,6 +455,7 @@ pub const Encoder = struct {
             return;
         }
         self.current_max_tg = pso.max_tg_threads;
+        self.bound_kernel_id = pso.kernel_id;
         if (self.recorder != null) {
             self.staged_pso = pso;
         }
@@ -614,6 +626,18 @@ pub const Encoder = struct {
         self.staged_slots = @splat(.{});
     }
 
+    /// Dispatches threadgroups authorized by `ticket`, verifying the currently bound kernel ID
+    /// before any backend vtable call.
+    pub fn launchThreadgroups(
+        self: *Encoder,
+        ticket: op_contract.DispatchTicket,
+        grid_tg: [3]u32,
+        tg_threads: [3]u32,
+    ) Error!void {
+        op_contract.checkBind(ticket, self.bound_kernel_id) catch return Error.UnvalidatedDispatch;
+        return self.dispatchThreadgroups(grid_tg, tg_threads);
+    }
+
     pub fn dispatchThreadgroups(
         self: *Encoder,
         grid_tg: [3]u32,
@@ -629,6 +653,18 @@ pub const Encoder = struct {
         }
         try self.flushRecordedCmd(grid_tg, tg_threads, true);
         self.dispatch_count += 1;
+    }
+
+    /// Dispatches threads authorized by `ticket`, verifying the currently bound kernel ID
+    /// before any backend vtable call.
+    pub fn launchThreads(
+        self: *Encoder,
+        ticket: op_contract.DispatchTicket,
+        grid_threads: [3]u32,
+        tg_threads: [3]u32,
+    ) Error!void {
+        op_contract.checkBind(ticket, self.bound_kernel_id) catch return Error.UnvalidatedDispatch;
+        return self.dispatchThreads(grid_threads, tg_threads);
     }
 
     pub fn dispatchThreads(
@@ -661,6 +697,7 @@ pub const Encoder = struct {
     }
 
     pub fn end(self: *Encoder) void {
+        self.bound_kernel_id = 0;
         const raw = self.raw orelse {
             self.handle = Handle.invalid;
             self.enc_handle = Handle.invalid;

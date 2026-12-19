@@ -393,6 +393,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
                     .in_place_with = null,
                 },
             }),
+            .kernels = .init(.{ .metal = &.{"s4_kernel"} }),
             .dims = s4Dims,
         };
         const runS4 = struct {
@@ -487,6 +488,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
                     .in_place_with = null,
                 },
             }),
+            .kernels = .init(.{ .metal = &.{"pair_kernel"} }),
             .dims = pairDims,
         };
         CountingMock.resetCounts();
@@ -568,7 +570,7 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
 
         const bound = CountingMock.boundPipelines();
         try testing.expectEqual(@as(usize, 1), bound.len);
-        const allowed = qs.ext.llm.rms_norm_residual_route_kernels.get(route);
+        const allowed = qs.ext.llm.rms_norm_residual_contract.kernels.get(route);
         var matched = false;
         for (allowed) |kname| {
             if (std.mem.eql(u8, bound[0], kname)) {
@@ -578,6 +580,154 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
         }
         try testing.expect(matched);
     }
+}
+
+test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with zero vtable calls on refusal" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    const Arg = enum(u8) { x = 0 };
+    const RouteA = enum(u8) { fast = 0, fallback = 1 };
+    const RouteB = enum(u8) { metal = 0 };
+    const dimsFn = struct {
+        fn call(f: *const op_contract.Facts(Arg), _: void) op_contract.Error!op_contract.Need(Arg, void) {
+            const xf = f.get(.x) orelse return error.InvalidShape;
+            return .{ .dims = {}, .elems = .init(.{ .x = try op_contract.checkedElemCount(xf) }) };
+        }
+    }.call;
+
+    const contract_a: op_contract.OpContract(Arg, RouteA, void, void) = comptime .{
+        .args = .init(.{
+            .x = .{
+                .role = .buffer_ro,
+                .required = true,
+                .rank = op_contract.Rank.at_least_1,
+                .dtypes = op_contract.DTypeSet.only(.bfloat16),
+                .dtype_as = null,
+                .layout = .init(.{ .fast = .row_contiguous, .fallback = .strided }),
+                .extent = .exact,
+                .in_place_with = null,
+            },
+        }),
+        .kernels = .init(.{
+            .fast = &.{ "op_a_fast_v0", "op_a_fast_v1" },
+            .fallback = &.{"op_a_fallback"},
+        }),
+        .dims = dimsFn,
+    };
+
+    const contract_b: op_contract.OpContract(Arg, RouteB, void, void) = comptime .{
+        .args = .init(.{
+            .x = .{
+                .role = .buffer_ro,
+                .required = true,
+                .rank = op_contract.Rank.at_least_1,
+                .dtypes = op_contract.DTypeSet.only(.bfloat16),
+                .dtype_as = null,
+                .layout = .init(.{ .metal = .row_contiguous }),
+                .extent = .exact,
+                .in_place_with = null,
+            },
+        }),
+        .kernels = .init(.{ .metal = &.{"op_b_kernel"} }),
+        .dims = dimsFn,
+    };
+
+    const pso_a_fast_0 = try dev.compileKernel(.msl, "", "op_a_fast_v0", .precise);
+    const pso_a_fast_1 = try dev.compileKernel(.msl, "", "op_a_fast_v1", .precise);
+    const pso_a_fallback = try dev.compileKernel(.msl, "", "op_a_fallback", .precise);
+    const pso_b = try dev.compileKernel(.msl, "", "op_b_kernel", .precise);
+    const pso_unlisted = try dev.compileKernel(.msl, "", "unlisted_kernel", .precise);
+    const pso_zero_id: qs.Pipeline = .{
+        .vt = &vt,
+        .raw = @ptrFromInt(0x109999),
+        .max_tg_threads = 1024,
+        .simd_width = 32,
+        .math_mode = .precise,
+    };
+
+    const x = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16);
+    const facts: op_contract.Facts(Arg) = .init(.{ .x = x.facts() });
+
+    const va_fast = try op_contract.validate(&contract_a, .fast, &facts, {});
+    const va_fallback = try op_contract.validate(&contract_a, .fallback, &facts, {});
+    const vb = try op_contract.validate(&contract_b, .metal, &facts, {});
+
+    // 0. Launch with no bind since `beginCompute` must fail closed with 0 vtable calls.
+    CountingMock.resetCounts();
+    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(va_fast.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
+    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(va_fast.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
+    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // 1. Validated route refuses an unlisted kernel, another route's kernel, another op's kernel,
+    //    and a default-initialized kernel_id=0 pipeline — with 0 encSetKernel and 0 dispatch calls.
+    for ([_]qs.Pipeline{ pso_unlisted, pso_a_fallback, pso_b, pso_zero_id }) |bad_pso| {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(va_fast.ticket(), bad_pso));
+        try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // 1b. Unticketed `setPipeline` followed by a ticketed launch with another route's validated
+    //     ticket fails closed with 0 dispatch calls.
+    CountingMock.resetCounts();
+    enc.setPipeline(pso_b);
+    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(va_fast.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
+    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(va_fast.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // 1c. Previous ticketed bind followed by a different op's launch without re-binding fails closed
+    //     with 0 dispatch calls.
+    CountingMock.resetCounts();
+    try enc.bindPipeline(va_fast.ticket(), pso_a_fast_0);
+    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(vb.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
+    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(vb.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // 2. Ticket from Op B cannot bind Op A's kernel.
+    CountingMock.resetCounts();
+    try testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(vb.ticket(), pso_a_fast_0));
+    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // 3. Ticket from `.fallback` refuses `.fast` kernels and accepts `.fallback`.
+    CountingMock.resetCounts();
+    try testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(va_fallback.ticket(), pso_a_fast_0));
+    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try enc.bindPipeline(va_fallback.ticket(), pso_a_fallback);
+    try enc.launchThreadgroups(va_fallback.ticket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    // 4. Multi-kernel route accepts every listed variant and launches via ticketed methods.
+    CountingMock.resetCounts();
+    try enc.bindPipeline(va_fast.ticket(), pso_a_fast_0);
+    try enc.launchThreads(va_fast.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 });
+    try enc.bindPipeline(va_fast.ticket(), pso_a_fast_1);
+    try enc.launchThreadgroups(va_fast.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 });
+    try testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+
+    // 5. Test mint succeeds in test builds for any pipeline (including synthetic kernel_id=0).
+    CountingMock.resetCounts();
+    const tt = op_contract.mintTestTicket();
+    try enc.bindPipeline(tt, pso_unlisted);
+    try enc.launchThreads(tt, .{ 8, 1, 1 }, .{ 8, 1, 1 });
+    try enc.bindPipeline(tt, pso_zero_id);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 8, 1, 1 });
+    try testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
 }
 
 test "op_contract: Tensor.facts() and llm.preflightOne index_limit integration" {
