@@ -274,13 +274,15 @@ pub const SafetensorsFile = struct {
         if (abs_end <= chunk_end) {
             const chunk_ptr: *const anyopaque = @ptrCast(self.data.ptr + chunk_start);
             const view = try wraps.wrapExternal(dev, chunk_ptr, chunk_end - chunk_start);
-            return Tensor.initContiguous(
+            var t = try Tensor.initContiguous(
                 view.mtl_buf,
                 view.byte_offset + (abs_start - chunk_start),
                 @ptrCast(@constCast(raw_bytes.ptr)),
                 m.shape[0..m.ndim],
                 dt,
             );
+            t.owner = view.owner;
+            return t;
         }
 
         // Fallback for a tensor straddling a `max_buffer_bytes` chunk boundary.
@@ -847,6 +849,7 @@ pub const AlignedWeightArena = struct {
         out.mtl_buf = slab.buf.raw;
         out.byte_offset = target_off;
         out.host_ptr = @ptrCast(dst_ptr);
+        out.owner = slab.buf.ownerHold();
         return out;
     }
 

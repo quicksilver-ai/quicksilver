@@ -113,13 +113,10 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
     uint32_t* out_simd_width);
 QS_HIDDEN void qs_pipeline_release(void* pso);
 
-typedef void (*QsEventNotifyFn)(void* ctx);
-
 QS_HIDDEN void* qs_shared_event_create(void* dev);
 QS_HIDDEN void qs_shared_event_release(void* ev);
 QS_HIDDEN uint64_t qs_shared_event_value(void* ev);
 QS_HIDDEN void qs_shared_event_signal_cpu(void* ev, uint64_t value);
-QS_HIDDEN int qs_shared_event_notify(void* ev, uint64_t value, QsEventNotifyFn fn, void* ctx);
 
 QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained);
 QS_HIDDEN int qs_cmdbuf_wait_shared_event(void* cb, void* shared_event, uint64_t value);

@@ -4,6 +4,8 @@ const std = @import("std");
 const qs_metal_c = @import("qs_metal_c");
 const qf = @import("quickformats");
 const op_contract = @import("op_contract");
+const hold_mod = @import("lifecycle/hold.zig");
+pub const Hold = hold_mod.Hold;
 
 pub const MAX_DIMS: usize = op_contract.MAX_DIMS;
 pub const MAX_METAL_BUFFERS: u32 = @intCast(qs_metal_c.QS_METAL_MAX_BUFFERS);
@@ -132,6 +134,8 @@ pub const Tensor = struct {
     inline_ptr: ?*const anyopaque = null,
     /// Optional host CPU pointer corresponding to `mtl_buf + byte_offset` (for shared unified memory).
     host_ptr: ?[*]u8 = null,
+    /// Optional owning GPU resource `Hold` taken automatically by `Encoder.setTensor*` at bind time.
+    owner: ?*Hold = null,
 
     dtype: DType = .bfloat16,
     ndim: u8 = 0,
@@ -232,6 +236,7 @@ pub const Tensor = struct {
         if (new_dims.len > MAX_DIMS) return Error.InvalidShape;
         var next = try initContiguous(self.mtl_buf, self.byte_offset, self.host_ptr, new_dims, self.dtype);
         next.inline_ptr = self.inline_ptr;
+        next.owner = self.owner;
         next.patch_id = self.patch_id;
         next.patch_rel_offset = self.patch_rel_offset;
         if (next.elemCount() != self.elemCount()) return Error.InvalidShape;
@@ -256,6 +261,7 @@ pub const Tensor = struct {
         if (self.isRowContiguous() or new_total == 0) {
             var next = initContiguous(self.mtl_buf, self.byte_offset, self.host_ptr, new_dims, self.dtype) catch return null;
             next.inline_ptr = self.inline_ptr;
+            next.owner = self.owner;
             next.patch_id = self.patch_id;
             next.patch_rel_offset = self.patch_rel_offset;
             return next;

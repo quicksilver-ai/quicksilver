@@ -87,13 +87,10 @@ const c_impl = struct {
     ) ?*anyopaque;
     pub extern "c" fn qs_pipeline_release(pso: ?*anyopaque) void;
 
-    pub const QsEventNotifyFn = *const fn (?*anyopaque) callconv(.c) void;
-
     pub extern "c" fn qs_shared_event_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_shared_event_release(ev: ?*anyopaque) void;
     pub extern "c" fn qs_shared_event_value(ev: ?*anyopaque) u64;
     pub extern "c" fn qs_shared_event_signal_cpu(ev: ?*anyopaque, value: u64) void;
-    pub extern "c" fn qs_shared_event_notify(ev: ?*anyopaque, value: u64, fn_ptr: QsEventNotifyFn, ctx: ?*anyopaque) c_int;
 
     pub extern "c" fn qs_cmdbuf_begin(queue: ?*anyopaque, unretained: c_int) ?*anyopaque;
     pub extern "c" fn qs_cmdbuf_wait_shared_event(cb: ?*anyopaque, shared_event: ?*anyopaque, value: u64) c_int;
@@ -163,9 +160,9 @@ var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZE
 // PG-V2a emptied `purgeBuffer`, `deviceArchName`, `registerPrecompiledLibraries`, and `latchEagerV2`.
 // ENV-D1 emptied `fenceCreate`, `fenceRelease`, `encoderWaitFence`, and `encoderUpdateFence`.
 // ENV-D1b emptied `streamCreateSharingResidency`.
+// #528 emptied `notifySharedEvent`.
 // Remaining items are emptied by their named follow-up PRs:
 //   - PG-V2b:   `makeBufferResident`, `evictBufferResident`, `commitResidency` (6 mlx.zig sites)
-//   - #528:     `notifySharedEvent`
 
 /// Register all build-time AOT precompiled `.metallib` archives with the Metal C runtime.
 /// Zero Metal API calls; safe before `MTLCreateSystemDefaultDevice()`, thread-safe, and idempotent.
@@ -253,13 +250,6 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
         return out[0..len];
     }
     return "";
-}
-
-pub fn notifySharedEvent(ev_raw: *anyopaque, value: u64, fn_ptr: c_impl.QsEventNotifyFn, ctx: ?*anyopaque) bool {
-    if (comptime is_macos) {
-        return c_impl.qs_shared_event_notify(ev_raw, value, fn_ptr, ctx) == 0;
-    }
-    return false;
 }
 
 pub fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
@@ -762,6 +752,9 @@ fn stubCommit(_: *anyopaque) Error!void {
 fn stubWait(_: *anyopaque) Error!hal.Timing {
     return Error.UnsupportedOperation;
 }
+fn stubAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
+    return Error.UnsupportedOperation;
+}
 fn stubLastError() []const u8 {
     return "Apple Metal backend is only available on macOS";
 }
@@ -804,7 +797,7 @@ const stub_vtable: hal.VTable = .{
     .encLaunchBlocks = stubLaunch,
     .encLaunchThreads = stubLaunch,
     .encEnd = stubRelease,
-    .cmdAddCompletedHandler = null,
+    .cmdAddCompletedHandler = stubAddCompletedHandler,
     .cmdCommitAsync = stubCommit,
     .cmdWait = stubWait,
     .cmdCommitAndWait = stubWait,
@@ -833,8 +826,6 @@ const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{
     "makeBufferResident",
     "evictBufferResident",
     "commitResidency",
-    // #528
-    "notifySharedEvent",
 };
 
 comptime {

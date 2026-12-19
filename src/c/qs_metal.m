@@ -405,11 +405,6 @@ QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf) {
 
 // Lock-free fast path when clean (`dirty == 0`). When dirty, commits synchronously under
 // `rs->mu` so every committed CB sees all resident buffers regardless of timer trylock skips.
-static inline void qs_residency_retain(QsResidencyState* rs) {
-    if (rs == NULL) return;
-    atomic_fetch_add_explicit(&rs->refs, 1u, memory_order_acq_rel);
-}
-
 static void qs_residency_commit_if_dirty(QsResidencyState* rs) {
     if (rs == NULL || rs->rset == NULL) return;
     if (atomic_load_explicit(&rs->dirty, memory_order_acquire) == 0) return;
@@ -463,7 +458,7 @@ QS_HIDDEN int qs_queue_residency_stats(
 
 typedef struct {
     void* cb;              // CFBridgingRetain(id<MTLCommandBuffer>)
-    QsResidencyState* rs;  // retained reference; released only after GPU drain
+    QsResidencyState* rs;  // non-owning pointer to the queue's residency set; used only in qs_cmdbuf_commit
 } QsCmdBufState;
 
 QS_HIDDEN void qs_queue_release(void* queue) {
@@ -471,18 +466,10 @@ QS_HIDDEN void qs_queue_release(void* queue) {
     QsQueueState* st = (QsQueueState*)queue;
     QsResidencyState* rs = st->rs;
     st->rs = NULL;
+    // The residency set lives with the Context/queue and is never detached while queues exist;
+    // releasing the command queue drops Metal's attachment once all CBs on it have completed.
     @autoreleasepool {
         id<MTLCommandQueue> q = (id<MTLCommandQueue>)CFBridgingRelease(st->queue);
-        if (rs != NULL && rs->rset != NULL) {
-            if (@available(macOS 15, *)) {
-                pthread_mutex_lock(&rs->mu);
-                if (rs->rset != NULL) {
-                    id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-                    [q removeResidencySet:r];
-                }
-                pthread_mutex_unlock(&rs->mu);
-            }
-        }
         (void)q;
     }
     qs_residency_release(rs);
@@ -967,45 +954,6 @@ QS_HIDDEN void qs_shared_event_signal_cpu(void* ev, uint64_t value) {
     e.signaledValue = value;
 }
 
-static dispatch_queue_t g_event_notify_queue = nil;
-static MTLSharedEventListener* g_event_notify_listener = nil;
-
-static MTLSharedEventListener* get_event_notify_listener(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        g_event_notify_queue = dispatch_queue_create("ai.quicksilver.event_notify", DISPATCH_QUEUE_SERIAL);
-        if (g_event_notify_queue != nil) {
-            g_event_notify_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:g_event_notify_queue];
-        }
-    });
-    return g_event_notify_listener;
-}
-
-QS_HIDDEN int qs_shared_event_notify(void* ev, uint64_t value, QsEventNotifyFn fn, void* ctx) {
-    if (ev == NULL || fn == NULL) {
-        set_err("qs_shared_event_notify: null argument");
-        return -1;
-    }
-    @autoreleasepool {
-        MTLSharedEventListener* listener = get_event_notify_listener();
-        if (listener == nil) {
-            set_err("qs_shared_event_notify: listener init failed");
-            return -1;
-        }
-        id<MTLSharedEvent> e = (__bridge id<MTLSharedEvent>)ev;
-        [e notifyListener:listener
-                  atValue:value
-                    block:^(id<MTLSharedEvent> _Nonnull sharedEvent, uint64_t signaledValue) {
-                        (void)sharedEvent;
-                        (void)signaledValue;
-                        @autoreleasepool {
-                            fn(ctx);
-                        }
-                    }];
-        return 0;
-    }
-}
-
 QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained) {
     if (queue == NULL) {
         set_err("qs_cmdbuf_begin: null queue");
@@ -1027,7 +975,6 @@ QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained) {
         }
         cs->cb = (void*)CFBridgingRetain(cb);
         cs->rs = st->rs;
-        qs_residency_retain(cs->rs);
         return (void*)cs;
     }
 }
@@ -1584,7 +1531,6 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_
     }
     QsCmdBufState* cs = (QsCmdBufState*)cb;
     void* raw_cb = cs->cb;
-    QsResidencyState* rs = cs->rs;
     free(cs);
     int rc = 0;
     @autoreleasepool {
@@ -1616,8 +1562,6 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_
             rc = -1;
         }
     }
-    // Drop our residency ref strictly AFTER GPU completion drain.
-    qs_residency_release(rs);
     return rc;
 }
 
@@ -1633,18 +1577,9 @@ QS_HIDDEN void qs_cmdbuf_release(void* cb) {
     if (cb == NULL) return;
     QsCmdBufState* cs = (QsCmdBufState*)cb;
     void* raw_cb = cs->cb;
-    QsResidencyState* rs = cs->rs;
     free(cs);
     @autoreleasepool {
         id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(raw_cb);
-        // Any committed, unfinished CB drains before dropping its residency ref so tearing
-        // down the queue and another completed CB can never free `rs` while this CB runs.
-        if (rs != NULL &&
-            b.status >= MTLCommandBufferStatusCommitted &&
-            b.status < MTLCommandBufferStatusCompleted) {
-            [b waitUntilCompleted];
-        }
         (void)b;
     }
-    qs_residency_release(rs);
 }
