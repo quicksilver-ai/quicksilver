@@ -13,26 +13,6 @@ if grep -Fq 'quickmetal' "$root/quickpack.yaml" || grep -Fq 'backend:metal' "$ro
   exit 1
 fi
 
-# PG-0Q / #587: no shipped consumer quickpack.yaml anywhere in the repo may declare
-# quickmetal or backend:metal (only packages/backends/quickmetal/quickpack.yaml owns itself).
-checked=0
-while IFS= read -r manifest_path; do
-  case "$manifest_path" in
-    "$root/packages/backends/quickmetal/quickpack.yaml") continue ;;
-  esac
-  if grep -Fq 'quickmetal' "$manifest_path" || grep -Fq 'backend:metal' "$manifest_path"; then
-    echo "consumer manifest still declares quickmetal / backend:metal: $manifest_path" >&2
-    exit 1
-  fi
-  checked=$((checked + 1))
-done < <(find "$root/packages" \
-  \( -name .git -o -name .zig-cache -o -name zig-out -o -name .quickpack -o -name node_modules \) -prune -o \
-  -name quickpack.yaml -type f -print | sort)
-if [ "$checked" -lt 10 ]; then
-  echo "expected >=10 consumer package manifests, checked $checked" >&2
-  exit 1
-fi
-
 mkdir "$tmp/consumer"
 cd "$tmp/consumer"
 "$qpk" init consumer

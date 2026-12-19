@@ -5897,35 +5897,45 @@ fn containsCaseInsensitive(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn checkConsumerManifestNoQuickmetal(alloc: std.mem.Allocator, io: std.Io, rel_path: []const u8) !void {
-    const txt = try std.Io.Dir.cwd().readFileAlloc(io, rel_path, alloc, .limited(manifest.manifest_max_bytes));
-    defer alloc.free(txt);
-    var m = try manifest.Manifest.parseFromYaml(alloc, txt);
-    defer m.deinit();
+fn checkManifestNoQuickmetal(m: *const manifest.Manifest, label: []const u8) !void {
     for (m.deps.items) |dep| {
         if (std.ascii.eqlIgnoreCase(dep.name, "quickmetal")) {
-            std.debug.print("PG-0Q (#587): consumer manifest {s} declares quickmetal dependency\n", .{rel_path});
+            std.debug.print("PG-0Q (#587): consumer manifest {s} declares quickmetal dependency\n", .{label});
             return error.UnexpectedQuickmetalDep;
+        }
+        if (dep.repo) |r| {
+            if (containsCaseInsensitive(r, "quickmetal")) {
+                std.debug.print("PG-0Q (#587): consumer manifest {s} declares repo targeting quickmetal: {s}\n", .{ label, r });
+                return error.UnexpectedQuickmetalDep;
+            }
         }
         if (dep.subdir) |sub| {
             if (containsCaseInsensitive(sub, "quickmetal")) {
-                std.debug.print("PG-0Q (#587): consumer manifest {s} declares subdir targeting quickmetal: {s}\n", .{ rel_path, sub });
+                std.debug.print("PG-0Q (#587): consumer manifest {s} declares subdir targeting quickmetal: {s}\n", .{ label, sub });
                 return error.UnexpectedQuickmetalDep;
             }
         }
         if (dep.path) |p| {
             if (containsCaseInsensitive(p, "quickmetal")) {
-                std.debug.print("PG-0Q (#587): consumer manifest {s} declares path targeting quickmetal: {s}\n", .{ rel_path, p });
+                std.debug.print("PG-0Q (#587): consumer manifest {s} declares path targeting quickmetal: {s}\n", .{ label, p });
                 return error.UnexpectedQuickmetalDep;
             }
         }
         if (dep.url) |u| {
             if (containsCaseInsensitive(u, "quickmetal")) {
-                std.debug.print("PG-0Q (#587): consumer manifest {s} declares url targeting quickmetal: {s}\n", .{ rel_path, u });
+                std.debug.print("PG-0Q (#587): consumer manifest {s} declares url targeting quickmetal: {s}\n", .{ label, u });
                 return error.UnexpectedQuickmetalDep;
             }
         }
     }
+}
+
+fn checkConsumerManifestNoQuickmetal(alloc: std.mem.Allocator, io: std.Io, rel_path: []const u8) !void {
+    const txt = try std.Io.Dir.cwd().readFileAlloc(io, rel_path, alloc, .limited(manifest.manifest_max_bytes));
+    defer alloc.free(txt);
+    var m = try manifest.Manifest.parseFromYaml(alloc, txt);
+    defer m.deinit();
+    try checkManifestNoQuickmetal(&m, rel_path);
 }
 
 fn walkPackagesQuickpackManifests(
@@ -5980,6 +5990,38 @@ test "PG-0Q (#587): no shipped consumer quickpack.yaml declares quickmetal backe
     try walkPackagesQuickpackManifests(alloc, io, root_prefix, "packages", &checked);
     // Guard against vacuous pass if directory layout changes.
     try std.testing.expect(checked >= 10);
+
+    // Refuses a repo-only reference (`repo: quicksilver-ai/quickmetal-plugin`) even when name/subdir/path/url don't match.
+    {
+        var m_repo = try manifest.Manifest.parseFromYaml(
+            alloc,
+            \\package:
+            \\  name: consumer_repo_only
+            \\  version: 0.1.0
+            \\backends:
+            \\  metal_plugin:
+            \\    source: github
+            \\    repo: quicksilver-ai/quickmetal-plugin
+            \\    version: "^0.1.0"
+            \\
+        );
+        defer m_repo.deinit();
+        try std.testing.expectError(error.UnexpectedQuickmetalDep, checkManifestNoQuickmetal(&m_repo, "<inline-repo>"));
+    }
+
+    // Comment-only mention of quickmetal is not a dependency (field-scoped check).
+    {
+        var m_comment = try manifest.Manifest.parseFromYaml(
+            alloc,
+            \\# Note: quickmetal backend plugins are refused until PG-V3 (#531).
+            \\package:
+            \\  name: consumer_comment_only
+            \\  version: 0.1.0
+            \\
+        );
+        defer m_comment.deinit();
+        try checkManifestNoQuickmetal(&m_comment, "<inline-comment>");
+    }
 }
 
 test {
