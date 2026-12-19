@@ -117,6 +117,48 @@ fn containsIdentifier(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// Write the deterministic mangled kernel variant name for `(kernel_name, inputs, outputs, template_args)`.
+/// Single source of truth shared by `generateSource` and callers keying compiled PSO caches so
+/// variant rules (`ndim == 0` scalar `"s"`, `isConstantInput(in_t)` `constant` `"c"`,
+/// input/output dtypes, and template arg bindings) cannot drift from generated MSL.
+pub fn writeVariantName(
+    writer: *std.Io.Writer,
+    kernel_name: []const u8,
+    inputs: []const Tensor,
+    outputs: []const Tensor,
+    template_args: []const TemplateBinding,
+) std.Io.Writer.Error!void {
+    try writer.print("{s}{s}", .{ op_contract.CUSTOM_KERNEL_PREFIX, kernel_name });
+    for (template_args) |ta| {
+        switch (ta.value) {
+            .int => |v| {
+                if (v < 0) {
+                    try writer.print("_m{d}", .{@as(i64, -@as(i64, v))});
+                } else {
+                    try writer.print("_{d}", .{v});
+                }
+            },
+            .bool_ => |b| {
+                try writer.writeAll(if (b) "_t" else "_f");
+            },
+            .dtype => |dt| {
+                try writer.print("_{s}", .{dt.mslName()});
+            },
+        }
+    }
+    for (inputs) |in_t| {
+        try writer.print("_{s}", .{in_t.dtype.mslName()});
+        if (in_t.ndim == 0) {
+            try writer.writeAll("s");
+        } else if (isConstantInput(in_t)) {
+            try writer.writeAll("c");
+        }
+    }
+    for (outputs) |out_t| {
+        try writer.print("_{s}", .{out_t.dtype.mslName()});
+    }
+}
+
 /// Generate standalone MSL source & mangled entry point for a `KernelDesc`.
 pub fn generateSource(
     allocator: std.mem.Allocator,
@@ -136,36 +178,7 @@ pub fn generateSource(
     // Build deterministic mangled kernel name using Zig 0.17.1 `std.Io.Writer.Allocating`.
     var name_aw: std.Io.Writer.Allocating = .init(allocator);
     defer name_aw.deinit();
-    const nw = &name_aw.writer;
-    nw.print("{s}{s}", .{ op_contract.CUSTOM_KERNEL_PREFIX, desc.name }) catch return Error.OutOfMemory;
-    for (template_args) |ta| {
-        switch (ta.value) {
-            .int => |v| {
-                if (v < 0) {
-                    nw.print("_m{d}", .{@as(i64, -@as(i64, v))}) catch return Error.OutOfMemory;
-                } else {
-                    nw.print("_{d}", .{v}) catch return Error.OutOfMemory;
-                }
-            },
-            .bool_ => |b| {
-                nw.writeAll(if (b) "_t" else "_f") catch return Error.OutOfMemory;
-            },
-            .dtype => |dt| {
-                nw.print("_{s}", .{dt.mslName()}) catch return Error.OutOfMemory;
-            },
-        }
-    }
-    for (inputs) |in_t| {
-        nw.print("_{s}", .{in_t.dtype.mslName()}) catch return Error.OutOfMemory;
-        if (in_t.ndim == 0) {
-            nw.writeAll("s") catch return Error.OutOfMemory;
-        } else if (isConstantInput(in_t)) {
-            nw.writeAll("c") catch return Error.OutOfMemory;
-        }
-    }
-    for (outputs) |out_t| {
-        nw.print("_{s}", .{out_t.dtype.mslName()}) catch return Error.OutOfMemory;
-    }
+    writeVariantName(&name_aw.writer, desc.name, inputs, outputs, template_args) catch return Error.OutOfMemory;
 
     // Build full MSL source.
     var src_aw: std.Io.Writer.Allocating = .init(allocator);

@@ -127,10 +127,45 @@ pub fn clearDispatchCache() void {
     dispatch_cache_len = 0;
 }
 
+const WyhashWriter = struct {
+    hasher: *std.hash.Wyhash,
+    writer: std.Io.Writer,
+
+    fn init(hasher: *std.hash.Wyhash) WyhashWriter {
+        return .{
+            .hasher = hasher,
+            .writer = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = &.{},
+            },
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *WyhashWriter = @fieldParentPtr("writer", w);
+        var total: usize = 0;
+        if (w.end > 0) {
+            self.hasher.update(w.buffer[0..w.end]);
+            w.end = 0;
+        }
+        if (data.len == 0) return 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            self.hasher.update(slice);
+            total += slice.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            self.hasher.update(last);
+            total += last.len;
+        }
+        return total;
+    }
+};
+
 fn hashDispatchKey(
     seed: u64,
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
+    dev_raw: usize,
+    cache_ptr: usize,
     desc: ck.KernelDesc,
     inputs: []const qs.Tensor,
     outputs: []const qs.Tensor,
@@ -138,8 +173,8 @@ fn hashDispatchKey(
 ) u64 {
     var h = std.hash.Wyhash.init(seed);
     const meta = [_]usize{
-        @intFromPtr(dev.raw),
-        @intFromPtr(cache),
+        dev_raw,
+        cache_ptr,
         @intFromPtr(desc.source.ptr),
         desc.source.len,
         @intFromPtr(desc.header.ptr),
@@ -153,7 +188,13 @@ fn hashDispatchKey(
         template_args.len,
     };
     h.update(std.mem.asBytes(&meta));
-    h.update(desc.name);
+    // Single source of truth: stream `custom_kernel.writeVariantName` into the hash so every
+    // variant rule (kernel name, template args, input/output dtypes, ndim==0 scalar "s", and
+    // elemCount() < MAX_CONSTANT_ARRAY_SIZE constant "c") matches `ck.generateSource`.
+    var hw = WyhashWriter.init(&h);
+    ck.writeVariantName(&hw.writer, desc.name, inputs, outputs, template_args) catch unreachable;
+    hw.writer.flush() catch unreachable;
+    h.update(&.{0x1C});
     for (desc.input_names) |n| {
         h.update(&.{0x1F});
         h.update(n);
@@ -163,33 +204,28 @@ fn hashDispatchKey(
         h.update(n);
     }
     for (inputs) |t| {
-        const tm = [2]u32{ @intFromEnum(t.dtype), t.ndim };
-        h.update(std.mem.asBytes(&tm));
+        h.update(&.{t.ndim});
     }
     for (outputs) |t| {
-        const tm = [2]u32{ @intFromEnum(t.dtype), t.ndim };
-        h.update(std.mem.asBytes(&tm));
+        h.update(&.{t.ndim});
     }
     for (template_args) |ta| {
         h.update(&.{0x1D});
         h.update(ta.name);
-        switch (ta.value) {
-            .int => |v| {
-                h.update(&.{1});
-                h.update(std.mem.asBytes(&v));
-            },
-            .bool_ => |b| {
-                h.update(&.{2});
-                h.update(&.{@intFromBool(b)});
-            },
-            .dtype => |dt| {
-                h.update(&.{3});
-                const d: u32 = @intFromEnum(dt);
-                h.update(std.mem.asBytes(&d));
-            },
-        }
     }
     return h.final();
+}
+
+pub fn dispatchKeyPairForTest(
+    desc: ck.KernelDesc,
+    inputs: []const qs.Tensor,
+    outputs: []const qs.Tensor,
+    template_args: []const ck.TemplateBinding,
+) [2]u64 {
+    return .{
+        hashDispatchKey(0x5153_4354_4C31, 0x1000, 0x2000, desc, inputs, outputs, template_args),
+        hashDispatchKey(0x9E37_79B9_7F4A, 0x1000, 0x2000, desc, inputs, outputs, template_args),
+    };
 }
 
 fn dispatchCached(
@@ -204,9 +240,10 @@ fn dispatchCached(
     grid_threads: [3]u32,
     tg_threads: [3]u32,
 ) qs.Error!void {
-    const h1 = hashDispatchKey(0x5153_4354_4C31, dev, cache, desc, inputs, outputs, template_args);
-    const h2 = hashDispatchKey(0x9E37_79B9_7F4A, dev, cache, desc, inputs, outputs, template_args);
+    const dev_raw = @intFromPtr(dev.raw);
     const cache_ptr = @intFromPtr(cache);
+    const h1 = hashDispatchKey(0x5153_4354_4C31, dev_raw, cache_ptr, desc, inputs, outputs, template_args);
+    const h2 = hashDispatchKey(0x9E37_79B9_7F4A, dev_raw, cache_ptr, desc, inputs, outputs, template_args);
     for (dispatch_cache[0..dispatch_cache_len]) |*entry| {
         if (entry.h1 == h1 and entry.h2 == h2 and entry.dev_raw == dev.raw and entry.cache_ptr == cache_ptr and entry.shape_infos_len == inputs.len) {
             return ck.dispatchPsoRw(
@@ -2308,4 +2345,55 @@ pub fn launchDagMoe11(
         try enc.setValue(g.NaxGemmI8SwigluFwhtQuantParams, &params, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single));
         try enc.dispatchThreadgroups(.{ ((m + 31) / 32) * (inter / 256), 1, 1 }, .{ 256, 1, 1 });
     }
+}
+
+test "qwen4_fus_unit: dispatchCached key distinguishes constant (<8) vs device (>=8) input variants" {
+    const desc: ck.KernelDesc = .{
+        .name = "probe_pos_variant",
+        .input_names = &.{"pos"},
+        .output_names = &.{"out"},
+        .source = "out[0] = pos[0];",
+    };
+    const out = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .bfloat16);
+    const in_scalar = try qs.Tensor.initContiguous(null, 0, null, &.{}, .int32);
+    const in_1 = try qs.Tensor.initContiguous(null, 0, null, &.{1}, .int32);
+    const in_7 = try qs.Tensor.initContiguous(null, 0, null, &.{7}, .int32);
+    const in_8 = try qs.Tensor.initContiguous(null, 0, null, &.{8}, .int32);
+    const in_16 = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .int32);
+
+    // 1. Verify single-owner `ck.writeVariantName` matches `ck.generateSource` and emits `"s"`, `"c"`, and `""` suffixes cleanly.
+    var aw_s: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw_s.deinit();
+    try ck.writeVariantName(&aw_s.writer, desc.name, &.{in_scalar}, &.{out}, &.{});
+    try std.testing.expectEqualStrings("qs_ck_probe_pos_variant_int32_ts_bfloat16_t", aw_s.written());
+
+    var aw_1: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw_1.deinit();
+    try ck.writeVariantName(&aw_1.writer, desc.name, &.{in_1}, &.{out}, &.{});
+    try std.testing.expectEqualStrings("qs_ck_probe_pos_variant_int32_tc_bfloat16_t", aw_1.written());
+
+    var aw_8: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw_8.deinit();
+    try ck.writeVariantName(&aw_8.writer, desc.name, &.{in_8}, &.{out}, &.{});
+    try std.testing.expectEqualStrings("qs_ck_probe_pos_variant_int32_t_bfloat16_t", aw_8.written());
+
+    var gen_1 = try ck.generateSource(std.testing.allocator, desc, &.{in_1}, &.{out}, &.{});
+    defer gen_1.deinit(std.testing.allocator);
+    var gen_8 = try ck.generateSource(std.testing.allocator, desc, &.{in_8}, &.{out}, &.{});
+    defer gen_8.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(aw_1.written(), gen_1.fn_name_z);
+    try std.testing.expectEqualStrings(aw_8.written(), gen_8.fn_name_z);
+
+    // 2. Two calls differing only in 1 element (< 8, constant) vs 8 elements (>= 8, device) MUST get different keys.
+    const k_scalar = dispatchKeyPairForTest(desc, &.{in_scalar}, &.{out}, &.{});
+    const k_1 = dispatchKeyPairForTest(desc, &.{in_1}, &.{out}, &.{});
+    const k_7 = dispatchKeyPairForTest(desc, &.{in_7}, &.{out}, &.{});
+    const k_8 = dispatchKeyPairForTest(desc, &.{in_8}, &.{out}, &.{});
+    const k_16 = dispatchKeyPairForTest(desc, &.{in_16}, &.{out}, &.{});
+
+    try std.testing.expect(!std.meta.eql(k_1, k_8));
+    try std.testing.expect(!std.meta.eql(k_7, k_8));
+    try std.testing.expect(!std.meta.eql(k_scalar, k_1));
+    try std.testing.expectEqual(k_1, k_7);
+    try std.testing.expectEqual(k_8, k_16);
 }
