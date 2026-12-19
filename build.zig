@@ -325,10 +325,16 @@ pub fn createModule(
         .target = target,
         .optimize = optimize,
     });
+    const qsyaml_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/qsyaml/src/qsyaml.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const devmatch_mod = b.createModule(.{
         .root_source_file = dep.path("packages/quickdevice/src/devmatch.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "qsyaml", .module = qsyaml_mod }},
     });
     const kg_hdr_mod = b.createModule(.{
         .root_source_file = dep.path("packages/groups/common/header.zig"),
