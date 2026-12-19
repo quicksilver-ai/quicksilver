@@ -7546,3 +7546,68 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
     try std.testing.expectError(qs.Error.Closed, reg.probeKernel(&metal_profile, null, req_rms_v10));
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
 }
+
+test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor, and shouldFlush" {
+    const FP = qs.FlushPolicy;
+    const d = FP.defaults;
+    try d.validate();
+    try std.testing.expectEqual(@as(u32, 48), d.decode_dispatches);
+    try std.testing.expectEqual(@as(u32, 2048), d.graph_dispatches);
+    try std.testing.expectEqual(@as(u32, 64), d.prefill_early_kick_dispatches);
+    try std.testing.expectEqual(@as(u32, 4096), d.prefill_dispatches);
+    try std.testing.expectEqual(@as(u32, 64), d.direct_early_kick_dispatches);
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), qs.flush_policy.HEAVY_OP_ELEM_THRESHOLD);
+    try std.testing.expect(!qs.flush_policy.isHeavyOp(4 * 1024 * 1024 - 1));
+    try std.testing.expect(qs.flush_policy.isHeavyOp(4 * 1024 * 1024));
+
+    // Validation boundary refusals.
+    var bad = d;
+    bad.decode_dispatches = 0;
+    try std.testing.expectError(qs.Error.InvalidShape, bad.validate());
+    bad = d;
+    bad.decode_dispatches = FP.MAX_DECODE_DISPATCHES + 1;
+    try std.testing.expectError(qs.Error.InvalidShape, bad.validate());
+    bad = d;
+    bad.graph_dispatches = 0;
+    try std.testing.expectError(qs.Error.InvalidShape, bad.validate());
+    bad = d;
+    bad.prefill_dispatches = 0;
+    try std.testing.expectError(qs.Error.InvalidShape, bad.validate());
+    bad = d;
+    bad.prefill_early_kick_dispatches = d.prefill_dispatches + 1;
+    try std.testing.expectError(qs.Error.InvalidShape, bad.validate());
+    bad = d;
+    bad.direct_early_kick_dispatches = FP.MAX_DIRECT_EARLY_KICK + 1;
+    try std.testing.expectError(qs.Error.InvalidShape, bad.validate());
+
+    // withDecodeOverride clamps non-zero into [1, 8192], restores 48 on 0, preserves all other fields.
+    const ov1 = try d.withDecodeOverride(8);
+    try std.testing.expectEqual(@as(u32, 8), ov1.decode_dispatches);
+    try std.testing.expectEqual(d.graph_dispatches, ov1.graph_dispatches);
+    const ov_hi = try ov1.withDecodeOverride(99_999);
+    try std.testing.expectEqual(FP.MAX_DECODE_DISPATCHES, ov_hi.decode_dispatches);
+    const ov_reset = try ov_hi.withDecodeOverride(0);
+    try std.testing.expectEqual(@as(u32, 48), ov_reset.decode_dispatches);
+
+    // limitFor + shouldFlush dispatch decisions.
+    try std.testing.expectEqual(@as(u32, 48), d.limitFor(false, false, false));
+    try std.testing.expectEqual(@as(u32, 2048), d.limitFor(false, false, true));
+    try std.testing.expectEqual(@as(u32, 64), d.limitFor(true, false, false));
+    try std.testing.expectEqual(@as(u32, 4096), d.limitFor(true, true, false));
+    try std.testing.expect(!d.shouldFlush(47, false, false, false));
+    try std.testing.expect(d.shouldFlush(48, false, false, false));
+    try std.testing.expect(!d.shouldFlush(63, true, false, false));
+    try std.testing.expect(d.shouldFlush(64, true, false, false));
+    try std.testing.expect(!d.shouldFlush(2047, false, false, true));
+    try std.testing.expect(d.shouldFlush(2048, false, false, true));
+    try std.testing.expect(!d.shouldFlush(4095, true, true, false));
+    try std.testing.expect(d.shouldFlush(4096, true, true, false));
+}
+
+test "mlx_compat: qs_mlx_set_stream_cb_dispatches pre-init returns default 48 without persisting" {
+    // Headless unit test binary has not initialized `g_rt`.
+    const prev1 = qs.mlx.qs_mlx_set_stream_cb_dispatches(128);
+    const prev2 = qs.mlx.qs_mlx_set_stream_cb_dispatches(256);
+    try std.testing.expectEqual(@as(u32, 48), prev1);
+    try std.testing.expectEqual(@as(u32, 48), prev2);
+}
