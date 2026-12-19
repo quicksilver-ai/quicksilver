@@ -12242,5 +12242,63 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
             }
         };
     }
+
+    // gather_mm on the non-bf16 path with a.dtype != out dtype, a permuting lhs and a 2-D rhs.
+    // Each a row is a permutation of 1..4 and each b entry is 1 + c*eps with c < 4, so every
+    // output is 10 + t*eps with t < 32: exact in f32, and rounds to 10 in bf16.
+    {
+        const B = 4;
+        var a2_host: [B * K]u16 = @splat(qs.f32ToBf16(0));
+        var a2_64: [B * K]f64 = @splat(0);
+        for (0..B) |i| for (0..4) |k| {
+            a2_64[i * K + k] = @floatFromInt((i + k) % 4 + 1);
+            a2_host[i * K + k] = qs.f32ToBf16(@floatCast(a2_64[i * K + k]));
+        };
+        var b2_host: [E * K * N]f32 = @splat(0);
+        for (0..E) |e| for (0..4) |k| for (0..N) |n| {
+            b2_host[(e * K + k) * N + n] = @floatCast(1 + @as(f64, @floatFromInt((e * 7 + k * 3 + n) % 4)) * eps);
+        };
+        const lhs2_host = [_]i32{ 2, 0, 3, 1 };
+        const rhs2_host = [_]i32{ 1, 2, 0, 1, 2, 2, -1, 0 };
+        const a2_sh = [_]c_int{ B, 1, K };
+        const lhs2_sh = [_]c_int{ B, 1 };
+        const rhs2_sh = [_]c_int{ B, 2 };
+        const a2 = m.mlx_array_new_data(@ptrCast(&a2_host), &a2_sh, 3, .bfloat16);
+        defer _ = m.mlx_array_free(a2);
+        const b2 = m.mlx_array_new_data(@ptrCast(&b2_host), &b_sh, 3, .float32);
+        defer _ = m.mlx_array_free(b2);
+        const lhs2 = m.mlx_array_new_data(@ptrCast(&lhs2_host), &lhs2_sh, 2, .int32);
+        defer _ = m.mlx_array_free(lhs2);
+        const rhs2 = m.mlx_array_new_data(@ptrCast(&rhs2_host), &rhs2_sh, 2, .int32);
+        defer _ = m.mlx_array_free(rhs2);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const name = "gather_mm bf16 x f32, lhs [4,1] permuted, rhs [4,2]";
+        const want_shape = [_]c_int{ B, 2, 1, N };
+        const rc = m.mlx_gather_mm(&out, a2, b2, lhs2, rhs2, false, s);
+        if (rc != 0) {
+            std.debug.print("[quicksilver] '{s}': rc={d}\n", .{ name, rc });
+            failed += 1;
+        } else if (m.mlx_array_dtype(out) != .float32) {
+            std.debug.print("[quicksilver] '{s}': dtype {t}, want float32\n", .{ name, m.mlx_array_dtype(out) });
+            failed += 1;
+        } else if (!std.mem.eql(c_int, &want_shape, m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)])) {
+            std.debug.print("[quicksilver] '{s}': shape {any}, want {any}\n", .{ name, m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)], want_shape });
+            failed += 1;
+        } else {
+            const got = m.mlx_array_data_float32(out).?;
+            check: for (0..B) |i| for (0..2) |j| for (0..N) |n| {
+                const row: usize = @intCast(lhs2_host[i]);
+                const e: usize = @intCast(@mod(rhs2_host[i * 2 + j], E));
+                var want: f64 = 0;
+                for (0..K) |k| want += a2_64[row * K + k] * b2_host[(e * K + k) * N + n];
+                if (got[(i * 2 + j) * N + n] != want) {
+                    std.debug.print("[quicksilver] '{s}': [{d},{d},0,{d}] got {d}, want {d}\n", .{ name, i, j, n, got[(i * 2 + j) * N + n], want });
+                    failed += 1;
+                    break :check;
+                }
+            };
+        }
+    }
     try std.testing.expectEqual(@as(usize, 0), failed);
 }
