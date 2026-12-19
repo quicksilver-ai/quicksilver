@@ -460,9 +460,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 11) {
+    if (args.len != 12) {
         std.debug.print(
-            "usage: zero_overhead_check <zig_exe> <fetch_pinned_sh> <smoke_map_identity.metal> <smoke_map_scaled.metal> <smoke_rope_empty.metal> <nax_gemm_i8_b256f_bf16.metal> <nax_bf16_gemm_nt_bf16.metal> <nax_bf16_gemm_q4_g64_bf16.metal> <nax_int8_gemm_hint4l_g16_bf16.metal> <out_ok_path>\n",
+            "usage: zero_overhead_check <zig_exe> <fetch_pinned_sh> <smoke_map_identity.metal> <smoke_map_scaled.metal> <smoke_rope_empty.metal> <nax_gemm_i8_b256f_bf16.metal> <nax_bf16_gemm_nt_bf16.metal> <nax_bf16_gemm_q4_g64_bf16.metal> <nax_int8_gemm_hint4l_g16_bf16.metal> <nax_bf16_gemm_q4_g64_residual_bf16.metal> <out_ok_path>\n",
             .{},
         );
         std.process.exit(2);
@@ -477,7 +477,8 @@ pub fn main(init: std.process.Init) !void {
     const nax_bf16_path = args[7];
     const nax_bf16_q4_path = args[8];
     const nax_hint4l_path = args[9];
-    const out_ok_path = args[10];
+    const nax_bf16_q4_res_path = args[10];
+    const out_ok_path = args[11];
 
     const cwd = std.Io.Dir.cwd();
     const work_dir = std.fs.path.dirname(out_ok_path) orelse ".";
@@ -490,6 +491,7 @@ pub fn main(init: std.process.Init) !void {
     const nax_bf16_mode = try mathModeForGraphId("nax_bf16_gemm_nt_bf16");
     const nax_bf16_q4_mode = try mathModeForGraphId("nax_bf16_gemm_q4_g64_bf16");
     const nax_hint4l_mode = try mathModeForGraphId("nax_int8_gemm_hint4l_g16_bf16");
+    const nax_bf16_q4_res_mode = try mathModeForGraphId("nax_bf16_gemm_q4_g64_residual_bf16");
 
     const map_id_src = try cwd.readFileAlloc(io, map_id_path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(map_id_src);
@@ -854,6 +856,46 @@ pub fn main(init: std.process.Init) !void {
                         .ll_gen = "zo_nax_h4_gen_air.ll",
                         .ll_dir = "zo_nax_h4_dir_air.ll",
                         .ll_mut = "zo_nax_h4_mut_air.ll",
+                    },
+                    .{
+                        .label = "metal4-air-nax-bf16-q4-g64-residual",
+                        .src_path = nax_bf16_q4_res_path,
+                        .mode = nax_bf16_q4_res_mode,
+                        .k_marker = "QS_KERNEL qs_fus__nax_bf16_gemm_q4_g64_residual_bf16(",
+                        .gen_fn = "qs_fus__nax_bf16_gemm_q4_g64_residual_bf16",
+                        .dir_fn = "qs_direct__nax_bf16_gemm_q4_g64_residual_bf16",
+                        .direct_tail =
+                        \\struct QsDirectNaxBf16Q4ResidualBinding {
+                        \\    typedef ::qs_gen__nax_bf16_gemm_q4_g64_residual_bf16__metal::Binding::Tile Tile;
+                        \\    typedef ::qs_hooks::NaxBf16ActLoader act_t;
+                        \\    typedef ::qs_hooks::MlxAffineQ4G64WeightLoader weight_t;
+                        \\    typedef ::QsIdentityHook k_fold_t;
+                        \\    typedef ::qs_hooks::NaxBf16ResidualAddStore store_t;
+                        \\};
+                        \\QS_KERNEL qs_direct__nax_bf16_gemm_q4_g64_residual_bf16(
+                        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
+                        \\    QS_BUF_IN(qs_u32, qs__op_w_q, 1),
+                        \\    QS_BUF_IN(qs_bf16, qs__op_w_scales, 2),
+                        \\    QS_BUF_IN(qs_bf16, qs__op_w_biases, 3),
+                        \\    QS_BUF_IN(qs_bf16, qs__op_residual, 4),
+                        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 5),
+                        \\    QS_PARAM(::qs_gen__nax_bf16_gemm_q4_g64_residual_bf16__metal::Params, qs__params, 6)
+                        \\    QS_METAL_MIN_ATTRS
+                        \\) {
+                        \\    ::qs_gen__nax_bf16_gemm_q4_g64_residual_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_scales, qs__op_w_biases, qs__op_residual, qs__op_y_out };
+                        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxBf16MatmulCore::template smem_bytes<QsDirectNaxBf16Q4ResidualBinding>()) __attribute__((aligned(16)));
+                        \\    ::qs_cores::NaxBf16MatmulCore::template run<QsDirectNaxBf16Q4ResidualBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+                        \\}
+                        \\
+                        ,
+                        .mut_needle = "dT[i] = bfloat(cT[i] + float(dT[i]));",
+                        .mut_replacement = "dT[i] = bfloat(cT[i] + float(dT[i]) + 1.0f);",
+                        .file_gen = "zo_nax_bf16_q4_res_gen.metal",
+                        .file_dir = "zo_nax_bf16_q4_res_dir.metal",
+                        .file_mut = "zo_nax_bf16_q4_res_mut.metal",
+                        .ll_gen = "zo_nax_bf16_q4_res_gen_air.ll",
+                        .ll_dir = "zo_nax_bf16_q4_res_dir_air.ll",
+                        .ll_mut = "zo_nax_bf16_q4_res_mut_air.ll",
                     },
                 };
 
