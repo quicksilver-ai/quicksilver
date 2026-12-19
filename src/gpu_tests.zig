@@ -7949,6 +7949,57 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
                 }
             }
         }
+
+        // KvRingStore OOB guard regression: negative ring_head and ring_head + row_idx >= 2 * ring_cap
+        // must skip out-of-range writes and leave trailing guard sentinels untouched.
+        {
+            const guard_elems: usize = 512;
+            const ring_elems: usize = 2 * hkv * ring_cap * d_dim;
+            var b_kvr_g = try qs.Buffer.alloc(ctx.dev, (ring_elems + guard_elems) * 2);
+            defer b_kvr_g.deinit();
+            const g_slice = b_kvr_g.sliceAs(u16, ring_elems + guard_elems).?;
+
+            // Case A: negative ring_head (-1) -> must skip every write.
+            @memset(g_slice, 0xBEEF);
+            const rmeta_g = b_rmeta.sliceAs(i32, 3).?;
+            rmeta_g[0] = -1;
+            rmeta_g[1] = @intCast(seq_len);
+            rmeta_g[2] = @intCast(ring_cap);
+            var cb_neg = try ctx.beginCommandBuffer(true);
+            var enc_neg = try cb_neg.beginCompute();
+            enc_neg.setPipeline(pso_kv_r);
+            try enc_neg.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
+            try enc_neg.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
+            try enc_neg.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
+            try enc_neg.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
+            try enc_neg.setTensorReadOnly(try b_rmeta.asTensor(&.{3}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
+            try enc_neg.setTensor(try b_kvr_g.asTensor(&.{@intCast(ring_elems + guard_elems)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
+            try enc_neg.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
+            try enc_neg.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+            enc_neg.end();
+            _ = try cb_neg.commitAndWait();
+            for (g_slice) |v| try std.testing.expectEqual(@as(u16, 0xBEEF), v);
+
+            // Case B: ring_head + row_idx >= 2 * ring_cap -> trailing guard region must stay untouched.
+            @memset(g_slice, 0xBEEF);
+            rmeta_g[0] = @intCast(2 * ring_cap - 1);
+            rmeta_g[1] = @intCast(seq_len);
+            rmeta_g[2] = @intCast(ring_cap);
+            var cb_ov = try ctx.beginCommandBuffer(true);
+            var enc_ov = try cb_ov.beginCompute();
+            enc_ov.setPipeline(pso_kv_r);
+            try enc_ov.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
+            try enc_ov.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
+            try enc_ov.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
+            try enc_ov.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
+            try enc_ov.setTensorReadOnly(try b_rmeta.asTensor(&.{3}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
+            try enc_ov.setTensor(try b_kvr_g.asTensor(&.{@intCast(ring_elems + guard_elems)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
+            try enc_ov.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
+            try enc_ov.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+            enc_ov.end();
+            _ = try cb_ov.commitAndWait();
+            for (g_slice[ring_elems..]) |v| try std.testing.expectEqual(@as(u16, 0xBEEF), v);
+        }
     }
 
     // ── 7. DRF-07: RingCopyCore (ring_write_batch + dep sync + pool_export_row zero-fill) ──
@@ -8842,9 +8893,10 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    // 1. X1: Declared SplitMix64 sign + single-owner FWHT-256 + served absmax scale (`inv = 1/sv`, qNaN on non-finite) + RNE int8 store.
+    // 1. X1: Declared SplitMix64 sign (column-within-row `% row_stride`) + single-owner FWHT-256 + served absmax scale (`inv = 1/sv`, qNaN on non-finite) + RNE int8 store.
     {
-        const n_blocks: usize = 3; // blocks 0-1 finite; block 2 has +Inf to prove served non-finite qNaN scale policy.
+        const row_stride: usize = 512; // 2 blocks per row; 2 identical rows (blocks 0..1 == blocks 2..3) + 1 non-finite block 4.
+        const n_blocks: usize = 5;
         const n: usize = n_blocks * 256;
         const floor_s: f32 = 1e-6;
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -8860,15 +8912,20 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         defer bo.deinit();
 
         const x_h = bx.sliceAs(u16, n).?;
-        var ref_f32: [2 * 256]f32 = undefined;
-        for (0..2 * 256) |i| {
-            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.25;
-            x_h[i] = qs.f32ToBf16(v);
-            ref_f32[i] = qs.bf16ToF32(x_h[i]);
+        var ref_f32: [4 * 256]f32 = undefined;
+        for (0..row_stride) |c_idx| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(c_idx % 29)) - 14)) * 0.25;
+            const bf = qs.f32ToBf16(v);
+            // Row 0 and Row 1 carry identical input values; with column-within-row sign indexing
+            // (`col_idx % row_stride`), both rows must produce 0-ULP bit-identical output codes & scales.
+            x_h[c_idx] = bf;
+            x_h[row_stride + c_idx] = bf;
+            ref_f32[c_idx] = qs.bf16ToF32(bf);
+            ref_f32[row_stride + c_idx] = qs.bf16ToF32(bf);
         }
-        // Block 2: finite elements except one +Inf (bf16 0x7F80) -> served policy must emit qNaN scale.
-        for (2 * 256..n) |i| x_h[i] = qs.f32ToBf16(1.0);
-        x_h[2 * 256 + 137] = 0x7F80;
+        // Block 4: finite elements except one +Inf (bf16 0x7F80) -> served policy must emit qNaN scale.
+        for (4 * 256..n) |i| x_h[i] = qs.f32ToBf16(1.0);
+        x_h[4 * 256 + 137] = 0x7F80;
 
         var ref_ctx: kg_fusion.tree.CpuRefContext = .{
             .trace = null,
@@ -8877,7 +8934,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             .aux = &.{},
             .weights = &.{},
             .rows = 2,
-            .cols = 256,
+            .cols = row_stride,
             .math_order = .fast_lossless,
         };
         try kg_fusion.tree.runComposedCpuRef(g.graph_x1_fwht256_quant_i8, &ref_ctx);
@@ -8886,7 +8943,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         const s_h = bs.sliceAs(f32, n_blocks).?;
         for (s_h) |*sv_slot| sv_slot.* = 0.0;
 
-        const p: g.X1Fwht256QuantI8Params = .{ .total_elems = n, .floor_s = floor_s };
+        const p: g.X1Fwht256QuantI8Params = .{ .total_elems = n, .floor_s = floor_s, .row_stride = row_stride };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
@@ -8900,7 +8957,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
 
         // Check BOTH GPU-computed `out_scales` and served `inv = 1/sv`, `clamp(rint(v * inv), -127, 127)` bit-for-bit.
         const o_h = bo.sliceAs(i8, n).?;
-        for (0..2) |b| {
+        for (0..4) |b| {
             var amax: f32 = 0.0;
             for (0..256) |j| amax = @max(amax, @abs(ref_f32[b * 256 + j]));
             const want_s: f32 = @max(amax / 127.0, floor_s);
@@ -8916,8 +8973,12 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
                 try std.testing.expectEqual(want_q, o_h[b * 256 + j]);
             }
         }
-        // Block 2 non-finite row must produce qNaN scale (`0x7fc00000`).
-        try std.testing.expect(std.math.isNan(s_h[2]));
+        // Row 1 (blocks 2..3) must be 0-ULP bit-identical to Row 0 (blocks 0..1) — catches flat-index sign regression.
+        try std.testing.expectEqualSlices(i8, o_h[0..row_stride], o_h[row_stride .. 2 * row_stride]);
+        try std.testing.expectEqual(@as(u32, @bitCast(s_h[0])), @as(u32, @bitCast(s_h[2])));
+        try std.testing.expectEqual(@as(u32, @bitCast(s_h[1])), @as(u32, @bitCast(s_h[3])));
+        // Block 4 non-finite row must produce qNaN scale (`0x7fc00000`).
+        try std.testing.expect(std.math.isNan(s_h[4]));
     }
 
     // 2. X2: O(row_len) 256-thread (8x32) warp-tree RMSNorm prepass on wide rows (4 rows x 2048 cols).

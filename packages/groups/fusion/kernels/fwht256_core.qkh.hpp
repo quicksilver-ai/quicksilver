@@ -142,7 +142,10 @@ struct SplitmixSignHook {
 struct SplitmixBlockSignHook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float x, QS_CONST_REF(CtxT) ctx) {
-        return x * qs_fwht::splitmix64_sign((qs_u64)ctx.col_idx);
+        const qs_u64 k_col = (ctx.qs__op_row_stride != 0u)
+            ? ((qs_u64)ctx.col_idx % (qs_u64)ctx.qs__op_row_stride)
+            : (qs_u64)ctx.col_idx;
+        return x * qs_fwht::splitmix64_sign(k_col);
     }
 };
 
