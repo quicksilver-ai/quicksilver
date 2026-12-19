@@ -1556,6 +1556,9 @@ test "residency #528: WrapCache.wrapExternal releases HoldContext ref on map.put
 
         try std.testing.expectError(Error.CommandBufferExecutionFailed, step.finish());
         try std.testing.expect(step.mark != null);
+        // Best-effort teardown on a lost context: `Step.deinit()` must swallow
+        // `CommandBufferExecutionFailed` without panicking even in safety builds.
+        step.deinit();
     }
 }
 

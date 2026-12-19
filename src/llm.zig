@@ -1,7 +1,6 @@
 //! Composable model operations. All views borrow their backing storage.
 //! Keep the context, inputs and exclusive scratch arena alive through completion.
 const std = @import("std");
-const builtin = @import("builtin");
 const qs = @import("root.zig");
 const ops = qs.ops;
 const fused = qs.ext.llm;
@@ -265,13 +264,18 @@ pub const Step = struct {
     }
 
     /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
-    /// Fails loudly in safety builds if restoring `scratch` fails (e.g. `Busy` or
-    /// `CommandBufferExecutionFailed`; call `finish()` when explicit error recovery is needed).
+    /// Panics in safety builds only on `Error.Busy` (caller bug: restoring while an uncommitted
+    /// command buffer still holds `scratch`). Swallows `Error.CommandBufferExecutionFailed`
+    /// because teardown of a lost context is best-effort (call `finish()` when explicit error
+    /// reporting is needed).
     pub fn deinit(self: *Step) void {
-        self.finish() catch |err| {
-            if (std.debug.runtime_safety and !builtin.is_test) {
-                std.debug.panic("llm.Step.deinit: scratch Arena restore failed ({s})", .{@errorName(err)});
-            }
+        self.finish() catch |err| switch (err) {
+            error.Busy => {
+                if (std.debug.runtime_safety) {
+                    std.debug.panic("llm.Step.deinit: scratch Arena restore failed (Busy)", .{});
+                }
+            },
+            else => {},
         };
     }
 
