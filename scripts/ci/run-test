@@ -66,9 +66,15 @@ builtin printf "done\n" > '"$(printf %q "$done_file")"
 
 set +e
 # Monitor mode (`set -m`) keeps SIGINT at SIG_DFL for the backgrounded child
-# without leaving SIGPIPE ignored or invoking any PATH interpreter.
+# without leaving SIGPIPE ignored or invoking any PATH interpreter. Detach TTY
+# stdin so a background process group reading stdin gets EOF instead of stopping
+# on SIGTTIN; piped and redirected stdin remain connected.
 set -m
-/bin/bash -c "$runner_cmd" "$script_real" "$@" <&0 &
+if [ -t 0 ]; then
+  /bin/bash -c "$runner_cmd" "$script_real" "$@" </dev/null &
+else
+  /bin/bash -c "$runner_cmd" "$script_real" "$@" <&0 &
+fi
 child_pid=$!
 set +m
 wait "$child_pid"
