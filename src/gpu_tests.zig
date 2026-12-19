@@ -8964,10 +8964,10 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         try std.testing.expectEqualSlices(u16, norm_al.hostSlice(u16).?, norm_mis.hostSlice(u16).?);
     }
 
-    // 13. pagedGqaAttention at served head dim D=128 with multi-block block_table + OOB page_idx guard.
+    // 13. pagedGqaAttention at served head dim D=128 with multi-batch distinct block_tables + OOB page_idx guard.
     {
         arena.reset();
-        const B: usize = 2;
+        const B: usize = 3;
         const SQ: usize = 2;
         const HQ: usize = 4;
         const HKV: usize = 2;
@@ -8985,11 +8985,20 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
 
         for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
         for (kc.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-        for (vc.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        // Give each physical page a distinct V offset so reading another batch's block table is immediately caught.
+        const vc_s = vc.hostSlice(u16).?;
+        const page_elems = page_size * HKV * D;
+        for (0..num_pages) |pg| {
+            const bias: f32 = (@as(f32, @floatFromInt(pg)) - 2.0) * 1.5;
+            for (0..page_elems) |k| {
+                vc_s[pg * page_elems + k] = qs.f32ToBf16(bias + randUniform(&rng, -0.3, 0.3));
+            }
+        }
         // Batch 0: valid non-monotonic pages {4, 1, 3} with seq_len=10 (spans 3 pages).
-        // Batch 1: invalid/OOB mid-sequence page entry {2, -1, 99} with seq_len=9 -> kernel must skip OOB pages safely.
-        @memcpy(bt.hostSlice(i32).?, &[_]i32{ 4, 1, 3, 2, -1, 99 });
-        @memcpy(sl.hostSlice(i32).?, &[_]i32{ 10, 9 });
+        // Batch 1: valid distinct pages {0, 2, 1} with seq_len=7 (spans 2 pages) -> pins block_tables batch axis.
+        // Batch 2: invalid/OOB mid-sequence page entry {2, -1, 99} with seq_len=9 -> kernel must skip OOB pages safely.
+        @memcpy(bt.hostSlice(i32).?, &[_]i32{ 4, 1, 3, 0, 2, 1, 2, -1, 99 });
+        @memcpy(sl.hostSlice(i32).?, &[_]i32{ 10, 7, 9 });
 
         const ref_out = try std.testing.allocator.alloc(u16, B * SQ * HQ * D);
         defer std.testing.allocator.free(ref_out);
@@ -9023,12 +9032,12 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         enc.end();
         _ = try cb.commitAndWait();
 
-        const b0_elems = SQ * HQ * D;
-        for (ref_out[0..b0_elems], out.hostSlice(u16).?[0..b0_elems]) |e, g| {
+        const b01_elems = 2 * SQ * HQ * D;
+        for (ref_out[0..b01_elems], out.hostSlice(u16).?[0..b01_elems]) |e, g| {
             try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
         }
-        // Batch 1 (with mid-sequence invalid pages) must produce finite outputs without faulting.
-        for (out.hostSlice(u16).?[b0_elems..]) |g| {
+        // Batch 2 (with mid-sequence invalid pages) must produce finite outputs without faulting.
+        for (out.hostSlice(u16).?[b01_elems..]) |g| {
             try std.testing.expect(std.math.isFinite(qs.bf16ToF32(g)));
         }
     }
