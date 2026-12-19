@@ -67,6 +67,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .manifest_rel = "packages/groups/fusion/quickpack.yaml",
         .source = .{ .exempt = "kernel group graph/codegen package; no Zig/C package semver constant" },
     },
+    .{
+        .manifest_rel = "packages/groups/llm/quickpack.yaml",
+        .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
+    },
     .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
     .{
         .manifest_rel = "packages/quickdevice/quickpack.yaml",

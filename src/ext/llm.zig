@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
+const kg_llm = @import("quickgroup_llm");
 const types = @import("../types.zig");
 const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
@@ -34,6 +35,15 @@ fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!
         .fn_name_z = fn_name_z,
         .msl_source = LLM_MSL,
         .cuda_source = if (std.mem.eql(u8, fn_name_z, gate_up_entry)) @embedFile("../cuda/fused_gate_up.cu") else null,
+        .math_mode = .precise,
+    };
+    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle: KernelBundle = .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_llm.CORE_MSL,
         .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
@@ -92,18 +102,6 @@ const QsMoeRouteParams = extern struct {
     renorm: u32,
     route_scale: f32,
     _pad: u32 = 0,
-};
-
-const QsArgmaxParams = extern struct {
-    B: u32,
-    V: u32,
-};
-
-const QsGdnStepParams = extern struct {
-    B: u32,
-    H: u32,
-    DK: u32,
-    DV: u32,
 };
 
 pub const RmsNormResidualArg = enum(u8) {
@@ -1187,14 +1185,14 @@ fn dispatchGreedyArgmaxMetal(
     v: op_contract.Validated(GreedyArgmaxRoute, GreedyArgmaxDims),
 ) Error!void {
     if (v.dims.B == 0) return;
-    const params: QsArgmaxParams = .{ .B = v.dims.B, .V = v.dims.V };
-    const pso = try getLlmPso(dev, cache, greedy_argmax_contract.kernels.get(v.route)[0]);
+    const params: kg_llm.ArgmaxParams = .{ .B = v.dims.B, .V = v.dims.V };
+    const pso = try getGroupLlmPso(dev, cache, greedy_argmax_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(logits, 0);
     try enc.setTensor(out_ids, 1);
     try enc.setTensor(out_vals, 2);
-    try enc.setValue(QsArgmaxParams, &params, 3);
+    try enc.setValue(kg_llm.ArgmaxParams, &params, 3);
     try enc.launchThreadgroups(ticket, .{ v.dims.B, 1, 1 }, .{ 256, 1, 1 });
 }
 
@@ -1375,8 +1373,8 @@ fn dispatchGdnStepMetal(
     v: op_contract.Validated(MetalOnlyRoute, GdnStepDims),
 ) Error!void {
     if (v.dims.B == 0 or v.dims.H == 0 or v.dims.DK == 0 or v.dims.DV == 0) return;
-    const params: QsGdnStepParams = .{ .B = v.dims.B, .H = v.dims.H, .DK = v.dims.DK, .DV = v.dims.DV };
-    const pso = try getLlmPso(dev, cache, gdn_step_contract.kernels.get(v.route)[0]);
+    const params: kg_llm.GdnStepParams = .{ .B = v.dims.B, .H = v.dims.H, .DK = v.dims.DK, .DV = v.dims.DV };
+    const pso = try getGroupLlmPso(dev, cache, gdn_step_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(q, 0);
@@ -1386,7 +1384,7 @@ fn dispatchGdnStepMetal(
     try enc.setTensor(beta, 4);
     try enc.setTensor(state, 5);
     try enc.setTensor(out, 6);
-    try enc.setValue(QsGdnStepParams, &params, 7);
+    try enc.setValue(kg_llm.GdnStepParams, &params, 7);
     try enc.launchThreadgroups(ticket, .{ v.dims.DV, v.dims.H, v.dims.B }, .{ 32, 1, 1 });
 }
 
@@ -1807,15 +1805,21 @@ fn dispatchCombineMetal(
     v: op_contract.Validated(MetalOnlyRoute, CombineDims),
 ) Error!void {
     if (v.dims.tokens == 0 or v.dims.width == 0) return;
-    const dims = [_]u32{ v.dims.tokens, v.dims.routes, v.dims.width };
-    const pso = try getLlmPso(dev, cache, combine_contract.kernels.get(v.route)[0]);
+    const params: kg_llm.CombineParams = .{
+        .tokens = v.dims.tokens,
+        .routes = v.dims.routes,
+        .width = v.dims.width,
+    };
+    const pso = try getGroupLlmPso(dev, cache, combine_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
+    const tg_x: u32 = @min(256, v.dims.width);
+    const grid_x: u32 = (v.dims.width + tg_x - 1) / tg_x;
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weights, 1);
     try enc.setTensor(out, 2);
-    try enc.setValue([3]u32, &dims, 3);
-    try enc.launchThreads(ticket, .{ dims[2], dims[0], 1 }, .{ @min(256, dims[2]), 1, 1 });
+    try enc.setValue(kg_llm.CombineParams, &params, 3);
+    try enc.launchThreadgroups(ticket, .{ grid_x, v.dims.tokens, 1 }, .{ tg_x, 1, 1 });
 }
 
 pub fn dispatchCombine(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, weights: Tensor, out: Tensor) Error!void {

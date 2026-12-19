@@ -119,14 +119,19 @@ fn runWithCore(
         "precompiled_metallibs",
     });
     var has_fsopen = false;
+    var has_kg_hdr = false;
     for (core_deps) |d| {
         if (std.mem.eql(u8, d.name, "fsopen")) has_fsopen = true;
+        if (std.mem.eql(u8, d.name, "quickgroup_common_header")) has_kg_hdr = true;
         try argv.appendSlice(allocator, &.{ "--dep", d.name });
     }
     try argv.appendSlice(allocator, &.{ m_qs, m_metal_c, m_precomp });
     for (core_deps) |d| {
         if (has_fsopen and std.mem.eql(u8, d.name, "quickformats")) {
             try argv.appendSlice(allocator, &.{ "--dep", "fsopen" });
+        }
+        if (has_kg_hdr and std.mem.eql(u8, d.name, "quickgroup_llm")) {
+            try argv.appendSlice(allocator, &.{ "--dep", "quickgroup_common_header" });
         }
         const m_flag = try std.fmt.allocPrint(allocator, "-M{s}={s}", .{ d.name, d.path });
         try owned_flags.append(allocator, m_flag);

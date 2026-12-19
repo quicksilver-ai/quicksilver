@@ -220,6 +220,8 @@ const CoreSharedId = enum {
     cabi_error,
     op_contract,
     devmatch,
+    quickgroup_common_header,
+    quickgroup_llm,
 };
 
 const CoreSharedSpec = struct {
@@ -238,6 +240,8 @@ const CORE_SHARED_SPECS = [_]CoreSharedSpec{
     .{ .id = .cabi_error, .name = "cabi_error", .path = "packages/quickdevice/src/cabi_error.zig" },
     .{ .id = .op_contract, .name = "op_contract", .path = "src/op_contract/root.zig" },
     .{ .id = .devmatch, .name = "devmatch", .path = "packages/quickdevice/src/devmatch.zig" },
+    .{ .id = .quickgroup_common_header, .name = "quickgroup_common_header", .path = "packages/groups/common/header.zig" },
+    .{ .id = .quickgroup_llm, .name = "quickgroup_llm", .path = "packages/groups/llm/root.zig" },
 };
 
 const CoreSharedModules = struct {
@@ -247,6 +251,8 @@ const CoreSharedModules = struct {
     cabi_error: *std.Build.Module,
     op_contract: *std.Build.Module,
     devmatch: *std.Build.Module,
+    quickgroup_common_header: *std.Build.Module,
+    quickgroup_llm: *std.Build.Module,
 
     fn get(self: CoreSharedModules, id: CoreSharedId) *std.Build.Module {
         return switch (id) {
@@ -256,6 +262,8 @@ const CoreSharedModules = struct {
             .cabi_error => self.cabi_error,
             .op_contract => self.op_contract,
             .devmatch => self.devmatch,
+            .quickgroup_common_header => self.quickgroup_common_header,
+            .quickgroup_llm => self.quickgroup_llm,
         };
     }
 };
@@ -322,6 +330,17 @@ pub fn createModule(
         .target = target,
         .optimize = optimize,
     });
+    const kg_hdr_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/groups/common/header.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const kg_llm_dep_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/groups/llm/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_mod }},
+    });
     const mod = b.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = target,
@@ -335,6 +354,8 @@ pub fn createModule(
         .cabi_error = cabi_error_mod,
         .op_contract = op_contract_mod,
         .devmatch = devmatch_mod,
+        .quickgroup_common_header = kg_hdr_mod,
+        .quickgroup_llm = kg_llm_dep_mod,
     });
     mod.addIncludePath(dep.path("src/c"));
     mod.addIncludePath(dep.path("packages/quickdevice/src/c"));
@@ -436,6 +457,17 @@ pub fn build(b: *std.Build) void {
 
     // Pure-Zig (std-only, zero libc/Metal) unified device matcher module owned by `quickdevice`.
     const devmatch_mod = qdev_dep.module("devmatch");
+    const kg_common_hdr_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/header.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const kg_llm_mod = b.addModule("quickgroup_llm", .{
+        .root_source_file = b.path("packages/groups/llm/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+    });
 
     const qs_mod = b.addModule("quicksilver", .{
         .root_source_file = b.path("src/root.zig"),
@@ -450,6 +482,8 @@ pub fn build(b: *std.Build) void {
         .cabi_error = cabi_error_mod,
         .op_contract = op_contract_mod,
         .devmatch = devmatch_mod,
+        .quickgroup_common_header = kg_common_hdr_mod,
+        .quickgroup_llm = kg_llm_mod,
     });
     const enable_test_probes = (optimize == .debug);
     attachMetalHeader(b, qs_mod, b.path("src/c/qs_metal.h"), target, optimize, enable_test_probes);
@@ -745,6 +779,19 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{.{ .name = "fsopen", .module = fsopen_tsan_mod }},
     });
+    const kg_hdr_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/header.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
+    const kg_llm_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/llm/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_tsan_mod }},
+    });
     const qs_tsan_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -759,6 +806,8 @@ pub fn build(b: *std.Build) void {
         .cabi_error = cabi_error_tsan_mod,
         .op_contract = op_contract_tsan_mod,
         .devmatch = devmatch_tsan_mod,
+        .quickgroup_common_header = kg_hdr_tsan_mod,
+        .quickgroup_llm = kg_llm_tsan_mod,
     });
     attachMetalHeader(b, qs_tsan_mod, b.path("src/c/qs_metal.h"), target, optimize, enable_test_probes);
     attachMetal(b, qs_tsan_mod, target, enable_test_probes);
@@ -1252,6 +1301,17 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    const kg_hdr_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/header.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const kg_llm_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/llm/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod }},
+    });
     const qs_host_types_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = b.graph.host,
@@ -1267,6 +1327,8 @@ pub fn build(b: *std.Build) void {
         .cabi_error = cabi_error_host_mod,
         .op_contract = op_contract_host_mod,
         .devmatch = devmatch_host_mod,
+        .quickgroup_common_header = kg_hdr_host_mod,
+        .quickgroup_llm = kg_llm_host_mod,
     });
     const kg_common_host_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/common/src/root.zig"),
@@ -1430,6 +1492,27 @@ pub fn build(b: *std.Build) void {
     kg_fusion_step.dependOn(&run_kg_fusion_zo.step);
     test_step.dependOn(kg_fusion_step);
 
+    // Portable .qk.hpp qs.llm kernel group host conformance tests (uses single-owner `qs.llm_ref`).
+    const kg_llm_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/llm/test/conformance_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+        },
+    });
+    const kg_llm_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-llm-test",
+        .root_module = kg_llm_test_mod,
+    });
+    const run_kg_llm = b.addRunArtifact(kg_llm_tests);
+    const kg_llm_step = b.step("quickgroup-llm-test", "Run quickgroup-llm portable .qk.hpp ABI and CPU reference tests");
+    kg_llm_step.dependOn(&run_kg_llm.step);
+    test_step.dependOn(kg_llm_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
@@ -1440,6 +1523,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_mod },
         },
     });

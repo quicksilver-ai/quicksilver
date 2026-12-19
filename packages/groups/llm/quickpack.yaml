@@ -1,0 +1,27 @@
+package:
+  name: quickgroup-llm
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Portable C++14 qs.llm kernel group (single-owner kernels and ABI)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+  - cuda
+  - rdna4
+  - hip
+
+scripts:
+  test: zig build quickgroup-llm-test
+
+dependencies:
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/common
+    version: "^0.1.0"
