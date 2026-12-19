@@ -11,6 +11,13 @@ const sa = qs.mlx.slice_a_test;
 
 const c_time = struct {
     extern "c" fn usleep(usec: u32) c_int;
+    extern "c" fn pthread_create(
+        thread: *std.c.pthread_t,
+        attr: ?*const anyopaque,
+        start_routine: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+        arg: ?*anyopaque,
+    ) c_int;
+    extern "c" fn pthread_join(thread: std.c.pthread_t, retval: ?*?*anyopaque) c_int;
 };
 
 fn sleepMs(ms: u32) void {
@@ -26,6 +33,7 @@ const FakeCmdBuf = struct {
     committed: bool = false,
     done: bool = false,
     faulted: bool = false,
+    not_terminal: bool = false,
     released: bool = false,
     inject_wait_fail: bool = false,
 };
@@ -37,8 +45,8 @@ const FakeGpuBackend = struct {
     auto_complete: bool = true,
     fail_next_cmd_begin: bool = false,
     fault_epoch: u64 = 0,
+    not_terminal_epoch: u64 = 0,
     inject_wait_fail_epoch: u64 = 0,
-    use_handler_vtable: bool = true,
     delay_signal_cpu_ms: u32 = 0,
     signal_cpu_entered: std.atomic.Value(bool) = .init(false),
     signal_cpu_done: std.atomic.Value(bool) = .init(false),
@@ -59,13 +67,76 @@ const FakeGpuBackend = struct {
 
     const CommitEvent = enum { residency_commit, cmd_commit_async };
 
+    // Completion worker thread for `auto_complete` mode (Residency rev 2.7 D3 rule 5):
+    // completions never run inline on the committing thread under `ActiveStream.mu`.
+    worker_thread: ?std.c.pthread_t = null,
+    worker_stop: bool = false,
+    worker_queue: [256]*FakeCmdBuf = undefined,
+    worker_head: usize = 0,
+    worker_tail: usize = 0,
+
+    fn workerEntry(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+        const self: *FakeGpuBackend = @ptrCast(@alignCast(arg.?));
+        self.workerMain();
+        return null;
+    }
+
+    fn workerMain(self: *FakeGpuBackend) void {
+        while (true) {
+            var hfn: ?hal.CmdCompletedFn = null;
+            var hctx: ?*anyopaque = null;
+            var status: c_int = 0;
+            {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                defer _ = std.c.pthread_mutex_unlock(&self.mu);
+                while (self.worker_head == self.worker_tail and !self.worker_stop) {
+                    _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+                }
+                if (self.worker_head < self.worker_tail) {
+                    const cb = self.worker_queue[self.worker_head % self.worker_queue.len];
+                    self.worker_head += 1;
+                    cb.done = true;
+                    status = if (cb.not_terminal)
+                        hal.CMD_STATUS_NOT_TERMINAL
+                    else if (cb.faulted)
+                        -1
+                    else
+                        0;
+                    if (status == 0 and cb.signal_epoch > 0) {
+                        _ = self.event_value.fetchMax(cb.signal_epoch, .acq_rel);
+                    }
+                    hfn = cb.handler_fn;
+                    hctx = cb.handler_ctx;
+                    cb.handler_fn = null;
+                    _ = std.c.pthread_cond_broadcast(&self.cv);
+                } else if (self.worker_stop) {
+                    return;
+                }
+            }
+            if (hfn) |f| {
+                f(hctx, status);
+            }
+        }
+    }
+
     fn deinit(self: *FakeGpuBackend) void {
+        var th: ?std.c.pthread_t = null;
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.worker_stop = true;
+            th = self.worker_thread;
+            self.worker_thread = null;
+            _ = std.c.pthread_cond_broadcast(&self.cv);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+        }
+        if (th) |t| _ = c_time.pthread_join(t, null);
         _ = std.c.pthread_cond_destroy(&self.cv);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
     fn vtable(self: *const FakeGpuBackend) *const hal.VTable {
-        return if (self.use_handler_vtable) &VTABLE_WITH_HANDLER else &VTABLE_NO_HANDLER;
+        _ = self;
+        return &VTABLE_WITH_HANDLER;
     }
 
     fn stream(self: *FakeGpuBackend) ext.Stream {
@@ -274,6 +345,7 @@ const FakeGpuBackend = struct {
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         cb.signal_epoch = value;
         cb.faulted = (self.fault_epoch != 0 and self.fault_epoch == value);
+        cb.not_terminal = (self.not_terminal_epoch != 0 and self.not_terminal_epoch == value);
         cb.inject_wait_fail = (self.inject_wait_fail_epoch != 0 and self.inject_wait_fail_epoch == value);
     }
 
@@ -304,37 +376,32 @@ const FakeGpuBackend = struct {
     fn cmdCommitAsync(cmd: *anyopaque) ext.Error!void {
         const cb: *FakeCmdBuf = @ptrCast(@alignCast(cmd));
         const self = cb.backend;
-        var run_now_fn: ?hal.CmdCompletedFn = null;
-        var run_now_ctx: ?*anyopaque = null;
-        var run_now_ok: bool = true;
-        {
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            defer _ = std.c.pthread_mutex_unlock(&self.mu);
-            cb.committed = true;
-            if (self.committed_len < self.committed_epochs.len) {
-                self.committed_epochs[self.committed_len] = cb.signal_epoch;
-                self.committed_len += 1;
-            }
-            if (self.commit_events_len < self.commit_events.len) {
-                self.commit_events[self.commit_events_len] = .cmd_commit_async;
-                self.commit_events_len += 1;
-            }
-            if (self.auto_complete) {
-                cb.done = true;
-                if (!cb.faulted and cb.signal_epoch > 0) {
-                    _ = self.event_value.fetchMax(cb.signal_epoch, .acq_rel);
-                }
-                if (cb.handler_fn) |f| {
-                    run_now_fn = f;
-                    run_now_ctx = cb.handler_ctx;
-                    run_now_ok = !cb.faulted;
-                    cb.handler_fn = null;
-                }
-                _ = std.c.pthread_cond_broadcast(&self.cv);
-            }
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        cb.committed = true;
+        if (self.committed_len < self.committed_epochs.len) {
+            self.committed_epochs[self.committed_len] = cb.signal_epoch;
+            self.committed_len += 1;
         }
-        if (run_now_fn) |f| {
-            f(run_now_ctx, if (run_now_ok) 0 else -1);
+        if (self.commit_events_len < self.commit_events.len) {
+            self.commit_events[self.commit_events_len] = .cmd_commit_async;
+            self.commit_events_len += 1;
+        }
+        if (self.auto_complete) {
+            if (self.worker_thread == null) {
+                self.worker_stop = false;
+                var th: std.c.pthread_t = undefined;
+                if (c_time.pthread_create(&th, null, workerEntry, @ptrCast(self)) != 0) {
+                    return ext.Error.CommandBufferCommitFailed;
+                }
+                self.worker_thread = th;
+            }
+            while (self.worker_tail - self.worker_head >= self.worker_queue.len) {
+                _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+            }
+            self.worker_queue[self.worker_tail % self.worker_queue.len] = cb;
+            self.worker_tail += 1;
+            _ = std.c.pthread_cond_broadcast(&self.cv);
         }
     }
 
@@ -349,16 +416,9 @@ const FakeGpuBackend = struct {
             return ext.Error.CommandBufferExecutionFailed;
         }
         while (!cb.done) {
-            if (self.auto_complete) {
-                cb.done = true;
-                if (!cb.faulted and cb.signal_epoch > 0) {
-                    _ = self.event_value.fetchMax(cb.signal_epoch, .acq_rel);
-                }
-                break;
-            }
             _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
         }
-        if (cb.faulted) return ext.Error.CommandBufferExecutionFailed;
+        if (cb.faulted or cb.not_terminal) return ext.Error.CommandBufferExecutionFailed;
         return .{};
     }
 
@@ -438,13 +498,6 @@ const FakeGpuBackend = struct {
         .cmdRelease = cmdRelease,
         .lastError = lastError,
     };
-
-    const VTABLE_NO_HANDLER: hal.VTable = blk: {
-        var vt = VTABLE_WITH_HANDLER;
-        vt.cmdAddCompletedHandler = null;
-        break :blk vt;
-    };
-
     const VTABLE_RESIDENCY_CUDA: hal.VTable = blk: {
         var vt = VTABLE_WITH_HANDLER;
         vt.kind = .cuda;
@@ -555,6 +608,7 @@ test "slice A: open-slot state table covers every (state, event) transition and 
     const rep6 = try sa.openExternal(&st, .replay, 0);
     try std.testing.expectEqual(@as(u64, 6), rep6.epoch);
     try sa.abortExternal(&st, rep6.token);
+    sa.waitForEpochTerminal(&st, 6);
     try std.testing.expectEqual(.none, sa.openTag(&st));
     try std.testing.expect(sa.isFailed(&st, 6));
     try std.testing.expect(sa.isTerminal(&st, 6));
@@ -712,12 +766,18 @@ test "slice A: S05 busy 128-slot ring records faulted old epoch without dropping
     defer sa.deinit(&st);
     defer fake.finishAllPending();
 
-    // Fill all 128 ring slots (epochs 1..128) while nothing has completed yet.
+    // Fill all 128 ring slots (epochs 1..128) while keeping epoch 1 uncompleted so slot 1
+    // (`1 & 127`) stays busy when epoch 129 wraps around. Complete epochs 2..128 as they are
+    // submitted so `inflight_handlers` stays <= 2 (within `HoldContext.MAX_INFLIGHT_CBS = 10`)
+    // while `handled_through` remains pinned at 0 behind uncompleted epoch 1.
     var ep: u64 = 1;
     while (ep <= sa.RING_LEN) : (ep += 1) {
         const opened = try sa.openEager(&st);
         try std.testing.expectEqual(ep, opened);
         try sa.flushAsync(&st);
+        if (ep >= 2) {
+            fake.finishEpoch(ep, true);
+        }
     }
 
     // Complete ep 1 with FAULT right before ep 129 reuses slot 1 (129 & 127 == 1).
@@ -739,43 +799,37 @@ test "slice A: S05 busy 128-slot ring records faulted old epoch without dropping
     try std.testing.expect(sa.isFailed(&st, 1));
     try std.testing.expectEqual(@as(u64, sa.RING_LEN + 1), sa.submittedEpoch(&st));
 
-    // Complete remaining epochs 2..129 cleanly.
-    ep = 2;
-    while (ep <= sa.RING_LEN + 1) : (ep += 1) {
-        fake.finishEpoch(ep, true);
-    }
+    // Complete ep 129 cleanly and verify ep 1 remains permanently failed.
+    fake.finishEpoch(sa.RING_LEN + 1, true);
     try sa.waitForEpoch(&st, sa.RING_LEN + 1);
     try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 1));
 }
 
-// ── Test 5: Non-handler fallback (null cmdAddCompletedHandler) ──────────────
+// ── Test 5 (Residency rev 2.7 D3 Test 3a): 10,000 eager CBs through ring, 0 leaked slots ──
 
-test "slice A: non-handler fallback learns outcomes on wait and reap without dropping failures" {
-    var fake: FakeGpuBackend = .{
-        .auto_complete = true,
-        .fault_epoch = 2,
-        .use_handler_vtable = false,
-    };
+test "slice A (D3 3a): 10,000 eager CBs through ring via completion thread leak zero state slots" {
+    const hc = try qs.HoldContext.create();
+    defer hc.destroy();
+    const slots_before = qs.encoder.cmdStatesLiveCountForTest();
+
+    var fake: FakeGpuBackend = .{ .auto_complete = true };
     defer fake.deinit();
     var st: sa.EpochStream = undefined;
-    try sa.initInPlace(&st, fake.stream(), fake.event());
+    try sa.initInPlaceWithHoldContext(&st, fake.stream(), fake.event(), hc);
     defer sa.deinit(&st);
-    defer fake.finishAllPending();
 
-    // Commit 1 (ok), 2 (fault), 3 (ok).
-    _ = try sa.openEager(&st);
-    try sa.flushAsync(&st);
-    _ = try sa.openEager(&st);
-    try sa.flushAsync(&st);
-    _ = try sa.openEager(&st);
-    try sa.flushAsync(&st);
+    const n_cbs: u64 = 10_000;
+    for (0..n_cbs) |_| {
+        _ = try sa.openEager(&st);
+        try sa.flushAsync(&st);
+    }
+    try sa.sync(&st);
+    hc.waitForInflightHandlers();
 
-    try sa.waitForEpoch(&st, 1);
-    try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 2));
-    try std.testing.expect(sa.isFailed(&st, 2));
-    try std.testing.expect(sa.isTerminal(&st, 2));
-    try sa.waitForEpoch(&st, 3);
-    try std.testing.expectEqual(@as(u64, 3), sa.handledThrough(&st));
+    try std.testing.expectEqual(n_cbs, sa.submittedEpoch(&st));
+    try std.testing.expectEqual(n_cbs, sa.handledThrough(&st));
+    try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+    try std.testing.expectEqual(slots_before, qs.encoder.cmdStatesLiveCountForTest());
 }
 
 // ── Test 6: Cross-thread release holds memory until holder commits & completes
@@ -1070,17 +1124,20 @@ test "slice A: 5b out-of-order handlers advance handled_through only over contig
 
 test "slice A: 5c teardown under pending handler waits until drained before freeing stream (R2-3)" {
     // Part A: delayed handler completion (both ok=true and ok=false) — deinit must drain
-    // `pending_handlers` to 0 and `handled_through` to 1 BEFORE returning and freeing `st`.
+    // `HoldContext.inflightHandlers()` to 0 and `handled_through` to 1 BEFORE returning and freeing `st`.
     for ([_]bool{ true, false }) |handler_ok| {
         var fake: FakeGpuBackend = .{ .auto_complete = false };
         defer fake.deinit();
 
+        const hc = try ext.HoldContext.create();
+        defer hc.destroy();
+
         const st = try std.heap.c_allocator.create(sa.EpochStream);
-        try sa.initInPlace(st, fake.stream(), fake.event());
+        try sa.initInPlaceWithHoldContext(st, fake.stream(), fake.event(), hc);
 
         _ = try sa.openEager(st);
         try sa.flushAsync(st);
-        try std.testing.expectEqual(@as(u32, 1), sa.pendingHandlers(st));
+        try std.testing.expectEqual(@as(u32, 1), hc.inflightHandlers());
 
         const DelayedHandlerCtx = struct {
             fake: *FakeGpuBackend,
@@ -1104,8 +1161,8 @@ test "slice A: 5c teardown under pending handler waits until drained before free
         sa.deinit(st);
 
         // Assert BEFORE destroy and BEFORE t_h.join(): deinit MUST have waited until the
-        // handler completed its last stream/event action and decremented `pending_handlers`.
-        const pending_after_deinit = sa.pendingHandlers(st);
+        // handler completed its last stream/event action and decremented `inflight_handlers`.
+        const pending_after_deinit = hc.inflightHandlers();
         const handled_after_deinit = sa.handledThrough(st);
         std.heap.c_allocator.destroy(st);
         try std.testing.expectEqual(@as(u32, 0), pending_after_deinit);
@@ -1116,9 +1173,9 @@ test "slice A: 5c teardown under pending handler waits until drained before free
     }
 
     // Part B: handler has ALREADY advanced `handled_through == 1` and `event_value == 1`, so
-    // `syncTerminalLocked()` returns on the fast path while `pending_handlers == 1` and
-    // `signalEventCpuOwner` is still executing. Only `waitForAllHandlersDrained()` blocks
-    // `deinit()` until the handler finishes and decrements `pending_handlers` to 0.
+    // `syncTerminalLocked()` returns on the fast path while `inflight_handlers == 1` and
+    // `signalEventCpuOwner` is still executing. Only `hc.waitForInflightHandlers()` blocks
+    // `deinit()` until the handler finishes and decrements `inflight_handlers` to 0.
     {
         var fake: FakeGpuBackend = .{
             .auto_complete = false,
@@ -1126,12 +1183,15 @@ test "slice A: 5c teardown under pending handler waits until drained before free
         };
         defer fake.deinit();
 
+        const hc = try ext.HoldContext.create();
+        defer hc.destroy();
+
         const st = try std.heap.c_allocator.create(sa.EpochStream);
-        try sa.initInPlace(st, fake.stream(), fake.event());
+        try sa.initInPlaceWithHoldContext(st, fake.stream(), fake.event(), hc);
 
         _ = try sa.openEager(st);
         try sa.flushAsync(st);
-        try std.testing.expectEqual(@as(u32, 1), sa.pendingHandlers(st));
+        try std.testing.expectEqual(@as(u32, 1), hc.inflightHandlers());
 
         const SlowSignalCtx = struct {
             fake: *FakeGpuBackend,
@@ -1144,18 +1204,18 @@ test "slice A: 5c teardown under pending handler waits until drained before free
         errdefer if (!joined) t_h.join();
 
         // Wait until `completeEpoch` has set `handled_through = 1` and `event_value = 1`
-        // and entered `eventSignalCpu` (where it sleeps 40ms before `pending_handlers` hits 0).
+        // and entered `eventSignalCpu` (where it sleeps 40ms before `inflight_handlers` hits 0).
         while (!fake.signal_cpu_entered.load(.acquire)) {
             sleepMs(1);
         }
         try std.testing.expectEqual(@as(u64, 1), sa.handledThrough(st));
         try std.testing.expect(sa.isTerminal(st, 1));
-        try std.testing.expectEqual(@as(u32, 1), sa.pendingHandlers(st));
+        try std.testing.expectEqual(@as(u32, 1), hc.inflightHandlers());
 
         sa.deinit(st);
 
         // Assert immediately after `sa.deinit(st)` returns, BEFORE destroy and BEFORE join!
-        const pending_after_deinit = sa.pendingHandlers(st);
+        const pending_after_deinit = hc.inflightHandlers();
         const signal_done_after_deinit = fake.signal_cpu_done.load(.acquire);
         std.heap.c_allocator.destroy(st);
         try std.testing.expectEqual(@as(u32, 0), pending_after_deinit);
@@ -1209,23 +1269,37 @@ test "slice A: injected cmdWait failures never return waitForEpochTerminal befor
     }
 }
 
-// ── Test 13: Non-handler backend fault after earlier epoch finished without wait ─
+// ── Test 13 (Residency rev 2.7 D3 Tests 3b & 3c): NOT_TERMINAL vs fault on completion thread ─
 
-test "slice A: non-handler backend fault after unwaited terminal epoch 1 does not hang" {
-    // Part A: commit epochs 1 and 2 on a backend with NO completion handler (`cmdAddCompletedHandler == null`).
-    // Epoch 1 finishes on hardware without any host wait (`isTerminal(1) == true`, `handledThrough() == 0`),
-    // then epoch 2 faults. `waitForEpoch(2)` MUST make epoch 1 terminal+handled, CPU-signal epoch 2 (R2-1),
-    // and return `CommandBufferExecutionFailed` without hanging on `handler_cv`.
+test "slice A (D3 3b/3c): NOT_TERMINAL leaks holds & loses context without hanging; terminal fault drops holds & keeps context healthy" {
+    const Res = struct {
+        hold: qs.Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *qs.Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+
+    // Part A (3b): NOT_TERMINAL completion via completion thread:
+    // holds stay elevated, every touched HoldContext is permanently lost, the stream marks
+    // epoch 2 handled and failed, and `sync` returns CommandBufferExecutionFailed without hanging.
     {
+        const hc_stream = try qs.HoldContext.create();
+        defer hc_stream.destroy();
+        const hc_res = try qs.HoldContext.create();
+        defer hc_res.destroy();
+
+        var res = Res{ .hold = qs.Hold.init(Res.onDrop, hc_res) };
+
         var fake: FakeGpuBackend = .{
-            .auto_complete = false,
-            .use_handler_vtable = false,
+            .auto_complete = true,
+            .not_terminal_epoch = 2,
         };
         defer fake.deinit();
         var st: sa.EpochStream = undefined;
-        try sa.initInPlace(&st, fake.stream(), fake.event());
+        try sa.initInPlaceWithHoldContext(&st, fake.stream(), fake.event(), hc_stream);
         defer sa.deinit(&st);
-        defer fake.finishAllPending();
 
         const ep1 = try sa.openEager(&st);
         try std.testing.expectEqual(@as(u64, 1), ep1);
@@ -1233,50 +1307,82 @@ test "slice A: non-handler backend fault after unwaited terminal epoch 1 does no
 
         const ep2 = try sa.openEager(&st);
         try std.testing.expectEqual(@as(u64, 2), ep2);
+        try sa.addHoldInOpenEager(&st, &res.hold);
         try sa.flushAsync(&st);
 
-        // Epoch 1 finishes on hardware without any host wait; epoch 2 faults.
-        fake.finishEpoch(1, true);
-        try std.testing.expect(sa.isTerminal(&st, 1));
-        try std.testing.expectEqual(@as(u64, 0), sa.handledThrough(&st));
+        try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.sync(&st));
+        hc_stream.waitForInflightHandlers();
 
-        fake.finishEpoch(2, false);
-        try std.testing.expect(!sa.isTerminal(&st, 2));
-
-        // Must NOT hang; returns CommandBufferExecutionFailed with both epochs handled.
-        try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 2));
         try std.testing.expectEqual(@as(u64, 2), sa.handledThrough(&st));
         try std.testing.expect(sa.isTerminal(&st, 1));
         try std.testing.expect(sa.isSucceeded(&st, 1));
-        try std.testing.expect(!sa.isFailed(&st, 1));
         try std.testing.expect(sa.isTerminal(&st, 2));
         try std.testing.expect(!sa.isSucceeded(&st, 2));
         try std.testing.expect(sa.isFailed(&st, 2));
         try std.testing.expectEqual(@as(u64, 2), fake.event_value.load(.acquire));
+
+        // Holds stayed elevated and both touched contexts are permanently lost.
+        try std.testing.expectEqual(@as(u32, 1), res.hold.gpuCount());
+        try std.testing.expect(hc_stream.isFaulted());
+        try std.testing.expect(hc_res.isFaulted());
+        try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, res.hold.waitForReuse());
+        res.hold.release();
+        try std.testing.expect(!res.dropped.load(.acquire));
     }
 
-    // Part B: same setup, except epoch 2 aborts with signal-only CB creation failure (CPU-signal fallback).
+    // Part B (3c): Terminal GPU fault (-1) via completion thread:
+    // holds drop normally, contexts stay healthy, and the stream records the fault.
     {
+        const hc_stream = try qs.HoldContext.create();
+        defer hc_stream.destroy();
+        const hc_res = try qs.HoldContext.create();
+        defer hc_res.destroy();
+
+        var res = Res{ .hold = qs.Hold.init(Res.onDrop, hc_res) };
+
         var fake: FakeGpuBackend = .{
-            .auto_complete = false,
-            .use_handler_vtable = false,
+            .auto_complete = true,
+            .fault_epoch = 2,
         };
+        defer fake.deinit();
+        var st: sa.EpochStream = undefined;
+        try sa.initInPlaceWithHoldContext(&st, fake.stream(), fake.event(), hc_stream);
+        defer sa.deinit(&st);
+
+        _ = try sa.openEager(&st);
+        try sa.flushAsync(&st);
+
+        _ = try sa.openEager(&st);
+        try sa.addHoldInOpenEager(&st, &res.hold);
+        try sa.flushAsync(&st);
+
+        try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.sync(&st));
+        hc_stream.waitForInflightHandlers();
+
+        try std.testing.expectEqual(@as(u64, 2), sa.handledThrough(&st));
+        try std.testing.expect(sa.isSucceeded(&st, 1));
+        try std.testing.expect(sa.isFailed(&st, 2));
+        try std.testing.expectEqual(@as(u32, 0), res.hold.gpuCount());
+        try std.testing.expect(!hc_stream.isFaulted());
+        try std.testing.expect(!hc_res.isFaulted());
+        try res.hold.waitForReuse();
+        res.hold.release();
+        try std.testing.expect(res.dropped.load(.acquire));
+    }
+
+    // Part C: abortExternal with signal-only CB creation failure (CPU-signal fallback).
+    {
+        var fake: FakeGpuBackend = .{ .auto_complete = true };
         defer fake.deinit();
         var st: sa.EpochStream = undefined;
         try sa.initInPlace(&st, fake.stream(), fake.event());
         defer sa.deinit(&st);
-        defer fake.finishAllPending();
 
         _ = try sa.openEager(&st);
         try sa.flushAsync(&st);
 
         const ext2 = try sa.openExternal(&st, .session, 0);
         try std.testing.expectEqual(@as(u64, 2), ext2.epoch);
-
-        // Epoch 1 finishes on hardware without host wait.
-        fake.finishEpoch(1, true);
-        try std.testing.expect(sa.isTerminal(&st, 1));
-        try std.testing.expectEqual(@as(u64, 0), sa.handledThrough(&st));
 
         // Inject cmdBegin failure so abortExternal takes the CPU-signal fallback path.
         fake.fail_next_cmd_begin = true;
@@ -1313,7 +1419,7 @@ test "slice A: wrapping vtable handler reporting positive error status records s
         }
     };
 
-    var fake: FakeGpuBackend = .{ .auto_complete = true, .use_handler_vtable = true };
+    var fake: FakeGpuBackend = .{ .auto_complete = true };
     defer fake.deinit();
 
     WrapErrVTable.inner_fn = null;
@@ -1332,11 +1438,11 @@ test "slice A: wrapping vtable handler reporting positive error status records s
     try std.testing.expectEqual(@as(u64, 1), ep1);
     try sa.flushAsync(&st);
 
+    try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 1));
     try std.testing.expectEqual(@as(u64, 1), sa.handledThrough(&st));
     try std.testing.expect(sa.isTerminal(&st, 1));
     try std.testing.expect(sa.isFailed(&st, 1));
     try std.testing.expect(!sa.isSucceeded(&st, 1));
-    try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 1));
     try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.sync(&st));
 }
 

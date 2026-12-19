@@ -1457,6 +1457,23 @@ pub const Registry = struct {
         params: ?[]const u8,
     ) Error!void {
         if (inputs.len > 31 or outputs.len > 16) return Error.InvalidShape;
+        // Take holds on all input/output tensors and the arena BEFORE handing off to the plugin op
+        // so the command buffer retains every resource until GPU completion.
+        if (enc) |e| {
+            for (inputs) |t| {
+                if (t.owner) |own| {
+                    if (t.mtl_buf) |b| try e.addHoldForBuf(own, b) else try e.addHold(own);
+                }
+            }
+            for (outputs) |t| {
+                if (t.owner) |own| {
+                    if (t.mtl_buf) |b| try e.addHoldForBuf(own, b) else try e.addHold(own);
+                }
+            }
+            if (arena) |a| {
+                if (a.ownerHold()) |ah| try e.addHoldForBuf(ah, a.buf.raw);
+            }
+        }
         var in_views: [31]QsTensorView = undefined;
         for (inputs, 0..) |t, i| in_views[i] = QsTensorView.fromTensor(t);
         var out_views: [16]QsTensorView = undefined;
@@ -1480,9 +1497,12 @@ pub const Registry = struct {
         for (0..outputs.len) |i| {
             const prev_pid = outputs[i].patch_id;
             const prev_rel = outputs[i].patch_rel_offset;
+            const prev_buf = outputs[i].mtl_buf;
+            const prev_owner = outputs[i].owner;
             var nt = try out_views[i].toTensor();
             nt.patch_id = prev_pid;
             nt.patch_rel_offset = prev_rel;
+            if (nt.mtl_buf == prev_buf) nt.owner = prev_owner;
             outputs[i] = nt;
         }
     }

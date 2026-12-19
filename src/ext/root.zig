@@ -13,6 +13,9 @@
 
 pub const backend = @import("../backend/backend.zig");
 pub const types = @import("../types.zig");
+pub const hold = @import("../lifecycle/hold.zig");
+pub const Hold = hold.Hold;
+pub const HoldContext = hold.HoldContext;
 pub const device = @import("../device.zig");
 pub const buffer = @import("../buffer.zig");
 pub const arena = @import("../arena.zig");
