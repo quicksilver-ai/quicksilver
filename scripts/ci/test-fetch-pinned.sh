@@ -364,20 +364,18 @@ CACHE_CORRUPT_ROOT="$TMP/cache-corrupt"
 mkdir -p "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA"
 printf 'corrupt-cached-bytes\n' > "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA/good.bin"
 before_corrupt="$(python3 -c "import json; print(json.load(open('$COUNT_FILE'))['/good.bin'])")"
-if RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
-   bash "$TEST_FETCH" good "$OUT_DIR/repaired.bin" >"$TMP/t6c1.log" 2>&1 \
+rc_corrupt=0
+RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
+  bash "$TEST_FETCH" good "$OUT_DIR/corrupt-refused.bin" >"$TMP/t6c1.log" 2>&1 || rc_corrupt=$?
+if [ "$rc_corrupt" -ne 0 ] \
    && grep -Fq "corrupt cache entry" "$TMP/t6c1.log" \
-   && cmp -s "$PAYLOAD" "$OUT_DIR/repaired.bin" \
-   && cmp -s "$PAYLOAD" "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
-   && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_corrupt + 1" \
-   && RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" PATH="$NO_CURL_BIN:$PATH" \
-      bash "$TEST_FETCH" good "$OUT_DIR/repaired-hit.bin" >"$TMP/t6c2.log" 2>&1 \
-   && cmp -s "$PAYLOAD" "$OUT_DIR/repaired-hit.bin" \
-   && [ ! -e "$NO_CURL_SENTINEL" ]; then
-  pass "F06c corrupt cache entry is deleted, never used, re-downloaded, and replaced"
+   && grep -Fq "refusing to use cached file" "$TMP/t6c1.log" \
+   && [ ! -e "$OUT_DIR/corrupt-refused.bin" ] \
+   && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_corrupt"; then
+  pass "F06c corrupt cache entry fails closed without downloading or writing OUT"
 else
-  fail "F06c corrupt cache entry is deleted, never used, re-downloaded, and replaced" \
-       "log1=$(cat "$TMP/t6c1.log" 2>/dev/null) log2=$(cat "$TMP/t6c2.log" 2>/dev/null)"
+  fail "F06c corrupt cache entry fails closed without downloading or writing OUT" \
+       "rc=$rc_corrupt log=$(cat "$TMP/t6c1.log" 2>/dev/null)"
 fi
 
 PARTIAL_CURL_BIN="$TMP/partial-curl-bin"
@@ -425,15 +423,57 @@ CACHE_SYM_ROOT="$TMP/cache-sym"
 mkdir -p "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA"
 printf 'OUTSIDE-KEEP' > "$TMP/cache-outside.txt"
 ln -s "$TMP/cache-outside.txt" "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin"
-if RUNNER_TOOL_CACHE="$CACHE_SYM_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
-   bash "$TEST_FETCH" good "$OUT_DIR/sym-cache.bin" >"$TMP/t6e.log" 2>&1 \
-   && [ ! -L "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin" ] \
-   && cmp -s "$PAYLOAD" "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
-   && cmp -s "$PAYLOAD" "$OUT_DIR/sym-cache.bin" \
+rc_sym=0
+RUNNER_TOOL_CACHE="$CACHE_SYM_ROOT" PATH="$NO_CURL_BIN:$PATH" \
+  bash "$TEST_FETCH" good "$OUT_DIR/sym-cache.bin" >"$TMP/t6e.log" 2>&1 || rc_sym=$?
+if [ "$rc_sym" -ne 0 ] \
+   && grep -Fq "corrupt cache entry" "$TMP/t6e.log" \
+   && [ ! -e "$OUT_DIR/sym-cache.bin" ] \
+   && [ ! -e "$NO_CURL_SENTINEL" ] \
    && [ "$(cat "$TMP/cache-outside.txt")" = "OUTSIDE-KEEP" ]; then
-  pass "F06e symlink cache entry is removed without touching target and replaced"
+  pass "F06e symlink cache entry fails closed without touching target or downloading"
 else
-  fail "F06e symlink cache entry is removed without touching target and replaced" "log=$(cat "$TMP/t6e.log" 2>/dev/null)"
+  fail "F06e symlink cache entry fails closed without touching target or downloading" "rc=$rc_sym log=$(cat "$TMP/t6e.log" 2>/dev/null)"
+fi
+
+# F06g: --cache-dir and fail-closed refusal of a corrupted cached stock MLX wheel (mlx-metal).
+rc_cd_unset=0
+env -u RUNNER_TOOL_CACHE bash "$TEST_FETCH" --cache-dir good >"$TMP/t6g-unset.log" 2>&1 || rc_cd_unset=$?
+rc_cd_rel=0
+RUNNER_TOOL_CACHE="rel/path" bash "$TEST_FETCH" --cache-dir good >"$TMP/t6g-rel.log" 2>&1 || rc_cd_rel=$?
+rc_cd_root=0
+RUNNER_TOOL_CACHE="/" bash "$TEST_FETCH" --cache-dir good >"$TMP/t6g-root.log" 2>&1 || rc_cd_root=$?
+cd_good="$(RUNNER_TOOL_CACHE="$TMP/cd-root///" bash "$TEST_FETCH" --cache-dir good)"
+if [ "$rc_cd_unset" -ne 0 ] && [ "$rc_cd_rel" -ne 0 ] && [ "$rc_cd_root" -ne 0 ] \
+   && [ "$cd_good" = "$TMP/cd-root/qs-pinned/$GOOD_SHA" ]; then
+  pass "F06g1 --cache-dir returns canonical qs-pinned/<sha256> and refuses unset/relative/root RUNNER_TOOL_CACHE"
+else
+  fail "F06g1 --cache-dir validation" "unset=$rc_cd_unset rel=$rc_cd_rel root=$rc_cd_root got=$cd_good"
+fi
+
+if [ "$HOST_KEY" = "Darwin-arm64" ]; then
+  mlx_sha="$(bash "$FETCH" --sha256 mlx-metal)"
+  MLX_CACHE_ROOT="$TMP/mlx-wheel-cache"
+  mlx_cache_dir="$(RUNNER_TOOL_CACHE="$MLX_CACHE_ROOT" bash "$FETCH" --cache-dir mlx-metal)"
+  mlx_whl_name="mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl"
+  mkdir -p "$mlx_cache_dir"
+  printf 'corrupted-mlx-wheel-bytes\n' > "$mlx_cache_dir/$mlx_whl_name"
+  rc_mlx_bad=0
+  RUNNER_TOOL_CACHE="$MLX_CACHE_ROOT" PATH="$NO_CURL_BIN:$PATH" \
+    bash "$FETCH" mlx-metal "$OUT_DIR/corrupt-mlx.whl" >"$TMP/t6g-mlx.log" 2>&1 || rc_mlx_bad=$?
+  rc_cd_metal=0
+  RUNNER_TOOL_CACHE="$MLX_CACHE_ROOT" bash "$FETCH" --cache-dir metal-toolchain >"$TMP/t6g-mt.log" 2>&1 || rc_cd_metal=$?
+  if [ "$mlx_cache_dir" = "$MLX_CACHE_ROOT/qs-pinned/$mlx_sha" ] \
+     && [ "$rc_mlx_bad" -ne 0 ] \
+     && grep -Fq "corrupt cache entry for mlx-metal" "$TMP/t6g-mlx.log" \
+     && grep -Fq "$mlx_sha" "$TMP/t6g-mlx.log" \
+     && [ ! -e "$OUT_DIR/corrupt-mlx.whl" ] \
+     && [ ! -e "$NO_CURL_SENTINEL" ] \
+     && [ "$rc_cd_metal" -ne 0 ]; then
+    pass "F06g2 corrupted cached mlx-metal wheel fails closed without network and --cache-dir rejects toolchain pins"
+  else
+    fail "F06g2 corrupted cached mlx-metal wheel" "dir=$mlx_cache_dir rc_bad=$rc_mlx_bad rc_mt=$rc_cd_metal log=$(cat "$TMP/t6g-mlx.log" 2>/dev/null)"
+  fi
 fi
 
 CWD_UNSET="$TMP/cwd-unset"
@@ -553,8 +593,12 @@ check_wf_pass "F04a fetch-pinned.sh with Linux pin on ubuntu-24.04 passes" "$d_g
 
 # shellcheck disable=SC2016
 d_good_macos="$(wf_case fetch-ok-macos '          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
-          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)' macos-15)"
-check_wf_pass "F04b fetch-pinned.sh with macOS pin on macos-15 passes" "$d_good_macos"
+          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          CACHE_DIR=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)' macos-15)"
+check_wf_pass "F04b fetch-pinned.sh with macOS pin and --cache-dir on macos-15 passes" "$d_good_macos"
+
+d_bad_cd="$(wf_case fetch-bad-cache-dir '          bash scripts/ci/fetch-pinned.sh --cache-dir metal-toolchain' macos-15)"
+check_wf_fail "F04b2 fetch-pinned.sh --cache-dir on xcode-metal-toolchain refused" "$d_bad_cd" 'expected "archive"'
 
 FX_DARWIN_ONLY="$(make_pins_fixture darwin-only-archive)"
 printf 'name\thost\tkind\tsource\tpin\ndarwin-tool\tDarwin-arm64\tarchive\thttps://example.com/darwin-tool.tar.xz\t%s\n' "$GOOD_SHA" > "$FX_DARWIN_ONLY/pins.tsv"

@@ -11,7 +11,7 @@ require "yaml"
 
 ALLOWED_SHELL = "bash -eo pipefail {0}".freeze
 RUNNER_DEFAULT = "bash -e {0}".freeze
-ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact)@[0-9a-f]{40}\z/
+ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact|cache)@[0-9a-f]{40}\z/
 ALLOWED_DEFAULTS_KEYS = ["run"].freeze
 ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
@@ -328,14 +328,14 @@ def check_fetch_pinned_calls(file, key_path, run_script, job_host, pins, errs)
 
       fetch_args = tokens[(script_idx + 1)..] || []
       if fetch_args.empty? || fetch_args.any?(&:empty?)
-        errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires <name> [out], --sha256 <name>, or --verify <name> (got #{fetch_args.inspect})"
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires <name> [out], --sha256 <name>, --cache-dir <name>, or --verify <name> (got #{fetch_args.inspect})"
       elsif fetch_args.any? { |a| a.include?("://") }
         errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline URL (got #{fetch_args.inspect})"
       elsif fetch_args.any? { |a| a.match?(/\A[0-9a-fA-F]{64}\z/) }
         errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline SHA256 (got #{fetch_args.inspect})"
-      elsif fetch_args[0] == "--sha256"
+      elsif fetch_args[0] == "--sha256" || fetch_args[0] == "--cache-dir"
         if fetch_args.length != 2
-          errs << "#{file}: #{key_path}.run: fetch-pinned.sh --sha256 requires exactly <name> (got #{fetch_args.inspect})"
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh #{fetch_args[0]} requires exactly <name> (got #{fetch_args.inspect})"
         else
           check_pin_ref(file, key_path, fetch_args[1], job_host, pins, errs, required_kind: "archive")
         end

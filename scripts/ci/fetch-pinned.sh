@@ -3,6 +3,7 @@
 # Usage:
 #   scripts/ci/fetch-pinned.sh <name> [out-path]
 #   scripts/ci/fetch-pinned.sh --sha256 <name>
+#   scripts/ci/fetch-pinned.sh --cache-dir <name>
 #   scripts/ci/fetch-pinned.sh --verify <name>
 #   scripts/ci/fetch-pinned.sh --verify-only <name>
 #   scripts/ci/fetch-pinned.sh --probe-rejects <name>
@@ -18,6 +19,7 @@ mode="fetch"
 if [ "$#" -ge 1 ]; then
   case "$1" in
     --sha256) mode="sha256"; shift ;;
+    --cache-dir) mode="cache-dir"; shift ;;
     --verify) mode="verify"; shift ;;
     --verify-only) mode="verify-only"; shift ;;
     --probe-rejects) mode="probe-rejects"; shift ;;
@@ -41,7 +43,7 @@ case "$mode" in
     fi
     pin_name="$1"
     ;;
-  verify|verify-only|probe-rejects)
+  cache-dir|verify|verify-only|probe-rejects)
     if [ "$#" -ne 1 ]; then
       echo "usage: $0 --${mode} <name>" >&2
       exit 2
@@ -747,6 +749,37 @@ if [ "$mode" = "sha256" ]; then
   exit 0
 fi
 
+resolve_cache_dir() {
+  local sha="$1" raw="${RUNNER_TOOL_CACHE:-}" root
+  if [ -z "$raw" ]; then
+    return 1
+  fi
+  root="$raw"
+  while [ "$root" != "/" ] && [[ "$root" == */ ]]; do
+    root="${root%/}"
+  done
+  if [[ "$root" == /* ]] && [ "$root" != "/" ]; then
+    printf '%s/qs-pinned/%s\n' "$root" "$sha"
+    return 0
+  fi
+  return 2
+}
+
+if [ "$mode" = "cache-dir" ]; then
+  if [ "$kind" != "archive" ]; then
+    echo "fetch-pinned: --cache-dir only supports kind 'archive' (pin '${pin_name}' has kind '${kind}')" >&2
+    exit 2
+  fi
+  rc_cd=0
+  resolved_cd="$(resolve_cache_dir "$pin_val")" || rc_cd=$?
+  if [ "$rc_cd" -ne 0 ]; then
+    echo "fetch-pinned: --cache-dir requires RUNNER_TOOL_CACHE to be an absolute non-root path (got '${RUNNER_TOOL_CACHE:-}')" >&2
+    exit 2
+  fi
+  printf '%s\n' "$resolved_cd"
+  exit 0
+fi
+
 if [ "$kind" = "xcode-metal-toolchain" ]; then
   echo "fetch-pinned: xcode-metal-toolchain pin '${pin_name}' requires --verify" >&2
   exit 2
@@ -836,18 +869,15 @@ compute_sha256() {
 cache_dir=""
 cache_file=""
 if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
-  cache_root="$RUNNER_TOOL_CACHE"
-  while [ "$cache_root" != "/" ] && [[ "$cache_root" == */ ]]; do
-    cache_root="${cache_root%/}"
-  done
-  if [[ "$cache_root" == /* ]] && [ "$cache_root" != "/" ]; then
-    cache_dir="${cache_root}/qs-pinned/${sha256}"
+  rc_cd=0
+  resolved_cd="$(resolve_cache_dir "$sha256")" || rc_cd=$?
+  if [ "$rc_cd" -eq 0 ]; then
+    cache_dir="$resolved_cd"
     mkdir -p "$cache_dir"
     cache_file="${cache_dir}/${archive_name}"
-    if [ -L "$cache_file" ] || [ -d "$cache_file" ]; then
-      rm -rf -- "$cache_file"
-    elif [ -e "$cache_file" ] && [ ! -f "$cache_file" ]; then
-      rm -f -- "$cache_file"
+    if [ -L "$cache_file" ] || [ -d "$cache_file" ] || { [ -e "$cache_file" ] && [ ! -f "$cache_file" ]; }; then
+      echo "fetch-pinned: corrupt cache entry (symlink, directory, or non-regular file) for $pin_name: '$cache_file'; refusing to use cached file" >&2
+      exit 1
     elif [ -f "$cache_file" ]; then
       cached_sha="$(compute_sha256 "$cache_file")"
       if [ "$cached_sha" = "$sha256" ]; then
@@ -860,8 +890,8 @@ if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
         tmp=""
         exit 0
       fi
-      echo "fetch-pinned: corrupt cache entry for $pin_name ($cache_file: expected $sha256, got $cached_sha); deleting and re-downloading" >&2
-      rm -f -- "$cache_file"
+      echo "fetch-pinned: corrupt cache entry for $pin_name ($cache_file: expected $sha256, got $cached_sha); refusing to use cached file" >&2
+      exit 1
     fi
   else
     echo "fetch-pinned: ignoring invalid RUNNER_TOOL_CACHE (must be an absolute non-root path): '$RUNNER_TOOL_CACHE'" >&2

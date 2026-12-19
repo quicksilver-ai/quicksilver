@@ -53,6 +53,26 @@ jobs:
           scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
           scripts/ci/run-test scripts/ci/test-run-test.sh
 
+      - name: Resolve pinned stock MLX wheel cache key
+        id: mlx-wheel-pin
+        run: |
+          sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
+          cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned stock MLX wheel
+        id: mlx-wheel-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
+          key: mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
+
+      - name: Verify or populate pinned stock MLX wheel
+        run: |
+          bash scripts/ci/fetch-pinned.sh mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
+          rm -f "$RUNNER_TEMP/mlx_metal.whl"
+
       - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
         run: |
           zig build test
