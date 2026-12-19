@@ -177,32 +177,37 @@ comptime {
     for (modes) |mm| {
         if (mm != .mlx_safe) @compileError("PR 3a generated candidate must resolve to MathMode.mlx_safe");
     }
-    const has_params_flags = [_]bool{
-        fusion_gen.qwen4_lin01_rotate_k1024_metal_has_params,
-        fusion_gen.qwen4_lin01_rotate_k2048_metal_has_params,
-        fusion_gen.qwen4_lin01_rotate_k4096_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_qkvi_m1_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_qkvi_m8_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_qkvi_m16_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_qkvz_m1_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_qkvz_m8_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_qkvz_m16_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_oproj_m1_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_oproj_m8_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_oproj_m16_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_oproj_rf_m1_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_oproj_rf_m8_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_ple_kv_m1_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_ple_kv_m8_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_ple_kv_m16_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_mtp_fc_m1_metal_has_params,
-        fusion_gen.qwen4_lin01_gemv_mtp_fc_m2_metal_has_params,
-        fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_has_params,
-        fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_has_params,
-        fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_has_params,
+    const g = kg_fusion.graphs;
+    const params_checks = [_]struct { root: kg_fusion.tree.Root, emitted: bool }{
+        .{ .root = g.graph_qwen4_lin01_rotate_k1024.single, .emitted = fusion_gen.qwen4_lin01_rotate_k1024_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_rotate_k2048.single, .emitted = fusion_gen.qwen4_lin01_rotate_k2048_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_rotate_k4096.single, .emitted = fusion_gen.qwen4_lin01_rotate_k4096_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_qkvi_m1.single, .emitted = fusion_gen.qwen4_lin01_gemv_qkvi_m1_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_qkvi_m8.single, .emitted = fusion_gen.qwen4_lin01_gemv_qkvi_m8_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_qkvi_m16.single, .emitted = fusion_gen.qwen4_lin01_gemv_qkvi_m16_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_qkvz_m1.single, .emitted = fusion_gen.qwen4_lin01_gemv_qkvz_m1_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_qkvz_m8.single, .emitted = fusion_gen.qwen4_lin01_gemv_qkvz_m8_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_qkvz_m16.single, .emitted = fusion_gen.qwen4_lin01_gemv_qkvz_m16_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_oproj_m1.single, .emitted = fusion_gen.qwen4_lin01_gemv_oproj_m1_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_oproj_m8.single, .emitted = fusion_gen.qwen4_lin01_gemv_oproj_m8_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_oproj_m16.single, .emitted = fusion_gen.qwen4_lin01_gemv_oproj_m16_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_oproj_rf_m1.single, .emitted = fusion_gen.qwen4_lin01_gemv_oproj_rf_m1_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_oproj_rf_m8.single, .emitted = fusion_gen.qwen4_lin01_gemv_oproj_rf_m8_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_ple_kv_m1.single, .emitted = fusion_gen.qwen4_lin01_gemv_ple_kv_m1_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_ple_kv_m8.single, .emitted = fusion_gen.qwen4_lin01_gemv_ple_kv_m8_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_ple_kv_m16.single, .emitted = fusion_gen.qwen4_lin01_gemv_ple_kv_m16_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_mtp_fc_m1.single, .emitted = fusion_gen.qwen4_lin01_gemv_mtp_fc_m1_metal_has_params },
+        .{ .root = g.graph_qwen4_lin01_gemv_mtp_fc_m2.single, .emitted = fusion_gen.qwen4_lin01_gemv_mtp_fc_m2_metal_has_params },
+        .{ .root = g.graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8.single, .emitted = fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_has_params },
+        .{ .root = g.graph_qwen4_moe15_h4l_s1_n1024_k2048.single, .emitted = fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_has_params },
+        .{ .root = g.graph_qwen4_moe15_h4l_s2_n2048_k512_r2.single, .emitted = fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_has_params },
     };
-    for (has_params_flags) |hp| {
-        if (hp) @compileError("PR 3a served-shape candidate must elide Params (zero scalars)");
+    for (params_checks) |chk| {
+        const expected = kg_fusion.params.deriveRootAbiLayout(chk.root, .metal).hasParamsBinding();
+        if (chk.emitted != expected) {
+            @compileError("PR 3a generated _metal_has_params disagrees with deriveRootAbiLayout().hasParamsBinding()");
+        }
+        if (chk.emitted) @compileError("PR 3a served-shape candidate must elide Params (zero scalars)");
     }
 }
 
@@ -518,13 +523,42 @@ pub fn launchDagMoe15(
 }
 
 test "qwen4_fus_unit: FUS2_PR3A_OWNERSHIP partitions all 33 served shapes cleanly" {
+    const expected_bespoke = [_]struct { row: []const u8, shape_tag: []const u8 }{
+        .{ .row = "LIN-01", .shape_tag = "rotate_M1_K1024" },
+        .{ .row = "LIN-01", .shape_tag = "rotate_M8_K1024" },
+        .{ .row = "LIN-01", .shape_tag = "rotate_M16_K1024" },
+        .{ .row = "LIN-01", .shape_tag = "rotate_M1_K2048" },
+        .{ .row = "LIN-01", .shape_tag = "rotate_M8_K2048" },
+        .{ .row = "LIN-01", .shape_tag = "rotate_M16_K2048" },
+        .{ .row = "LIN-01", .shape_tag = "rotate_M1_K4096" },
+        .{ .row = "LIN-01", .shape_tag = "rotate_M8_K4096" },
+        .{ .row = "LIN-01", .shape_tag = "rotate_M16_K4096" },
+        .{ .row = "LIN-01", .shape_tag = "ple_kv_b256f_M8" },
+        .{ .row = "MOE-06", .shape_tag = "M16" },
+        .{ .row = "MOE-15", .shape_tag = "s2_M4" },
+        .{ .row = "MOE-15", .shape_tag = "s2_M16" },
+    };
     var fused: usize = 0;
     var bespoke: usize = 0;
     for (FUS2_PR3A_OWNERSHIP) |e| {
+        var in_expected_bespoke = false;
+        for (expected_bespoke) |eb| {
+            if (std.mem.eql(u8, e.row, eb.row) and std.mem.eql(u8, e.shape_tag, eb.shape_tag)) {
+                in_expected_bespoke = true;
+                break;
+            }
+        }
         switch (e.owner) {
-            .fused_dag => fused += 1,
-            .bespoke => bespoke += 1,
+            .fused_dag => {
+                try std.testing.expect(!in_expected_bespoke);
+                fused += 1;
+            },
+            .bespoke => {
+                try std.testing.expect(in_expected_bespoke);
+                bespoke += 1;
+            },
         }
     }
-    try std.testing.expectEqual(@as(usize, 33), fused + bespoke);
+    try std.testing.expectEqual(@as(usize, 20), fused);
+    try std.testing.expectEqual(@as(usize, 13), bespoke);
 }

@@ -32,6 +32,7 @@ const BenchRunner = struct {
 
     pub fn beginRowSlice(label: []const u8, row_id: []const u8, key_prefix: []const u8) !void {
         try ctl.ensureProvenanceVerifiedOnce();
+        ctl.clearDispatchCache();
         if (!mb.init()) return error.SkipZigTest;
         h.printPinsOnce("bench");
         h.beginRowSliceKeys(row_id, key_prefix);
@@ -39,7 +40,8 @@ const BenchRunner = struct {
     }
 
     pub fn endRowSlice(row_id: []const u8, key_prefix: []const u8) !void {
-        _ = try h.endRowSliceKeys(row_id, key_prefix);
+        ctl.clearDispatchCache();
+        _ = try h.endBenchRowSliceKeys(row_id, key_prefix);
         try mb.done();
     }
 
