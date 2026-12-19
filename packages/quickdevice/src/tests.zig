@@ -3235,3 +3235,41 @@ test "YAML PR 2 (#377, #424): quickdevice rejects escaped-trailing unterminated 
     try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\x01b\"\n"));
     try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\xffb\"\n"));
 }
+
+test "YAML PR 2 (#532): decoded scalar starting with quote and containing backslash is never double-unquoted" {
+    const a = testing.allocator;
+    const expected = [_]u8{ '"', 'q', '\\', 'x', '"' };
+    const profile_yaml =
+        \\schema_version: 1
+        \\name: "\"q\\x\""
+        \\
+    ;
+
+    // 1. parseOverlayYaml
+    var ov = try qd.parseOverlayYaml(a, profile_yaml);
+    defer ov.deinit(a);
+    try testing.expectEqualSlices(u8, &expected, ov.name.?);
+
+    // 2. parseProfileYaml -> serializeYaml -> parseProfileYaml round-trip
+    var p = try qd.parseProfileYaml(a, profile_yaml);
+    defer p.deinit(a);
+    try testing.expectEqualSlices(u8, &expected, p.name);
+
+    const emitted = try qd.serializeYaml(a, &p);
+    defer a.free(emitted);
+    try testing.expect(std.mem.indexOf(u8, emitted, "name: \"\\\"q\\\\x\\\"\"\n") != null);
+
+    var p2 = try qd.parseProfileYaml(a, emitted);
+    defer p2.deinit(a);
+    try testing.expectEqualSlices(u8, &expected, p2.name);
+
+    // 3. devmatch.parseTargetYaml on a string field
+    const target_yaml =
+        \\target:
+        \\  chip: "\"q\\x\""
+        \\
+    ;
+    var pt = try qd.devmatch.parseTargetYaml(a, target_yaml);
+    defer pt.deinit(a);
+    try testing.expectEqualSlices(u8, &expected, pt.target.chip.?);
+}
