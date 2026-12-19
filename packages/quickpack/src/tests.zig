@@ -6332,6 +6332,233 @@ test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env ma
     try std.testing.expectEqualStrings("my-gpu", probe.device_id.?);
 }
 
+test "qpk-base-inputs-v1: invariance, sensitivity, default omission, and tag round-trip" {
+    const alloc = std.testing.allocator;
+
+    // 1. Invariant to version, rev, endpoints, and list/map order.
+    var m_a = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: app
+        \\  version: 0.1.0
+        \\libs:
+        \\  pkg:
+        \\    source: github
+        \\    repo: org/pkg
+        \\    subdir: packages/core
+        \\    version: "^1.0.0"
+        \\    endpoints: [metal, cuda]
+        \\    files: [src/b.zig, src/a.zig]
+        \\    entrypoints:
+        \\      metal:
+        \\        library: lib/m.dylib
+        \\        symbol: init_m
+        \\      cuda:
+        \\        library: lib/c.so
+        \\        symbol: init_c
+        \\    adapter:
+        \\      kind: cmake
+        \\      env:
+        \\        Z_FLAG: "2"
+        \\        A_FLAG: "1"
+        \\      extra_deps:
+        \\        z_dep:
+        \\          source: github
+        \\          repo: org/z
+        \\          version: "^1.0.0"
+        \\        a_dep:
+        \\          source: github
+        \\          repo: org/a
+        \\          version: "^1.0.0"
+        \\
+    );
+    defer m_a.deinit();
+
+    var m_b = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: app
+        \\  version: 0.1.0
+        \\libs:
+        \\  pkg:
+        \\    source: github
+        \\    repo: org/pkg
+        \\    subdir: packages/core
+        \\    rev: 0123456789abcdef0123456789abcdef01234567
+        \\    endpoints: [cpu]
+        \\    files: [src/a.zig, src/b.zig]
+        \\    entrypoints:
+        \\      cuda:
+        \\        library: lib/c.so
+        \\        symbol: init_c
+        \\      metal:
+        \\        library: lib/m.dylib
+        \\        symbol: init_m
+        \\    adapter:
+        \\      kind: cmake
+        \\      env:
+        \\        A_FLAG: "1"
+        \\        Z_FLAG: "2"
+        \\      extra_deps:
+        \\        a_dep:
+        \\          source: github
+        \\          repo: org/a
+        \\          version: "^1.0.0"
+        \\        z_dep:
+        \\          source: github
+        \\          repo: org/z
+        \\          version: "^1.0.0"
+        \\
+    );
+    defer m_b.deinit();
+
+    const h_a = try fetcher.baseIdentitySha256(alloc, m_a.findDepConst("pkg").?);
+    defer alloc.free(h_a);
+    const h_b = try fetcher.baseIdentitySha256(alloc, m_b.findDepConst("pkg").?);
+    defer alloc.free(h_b);
+    try std.testing.expectEqualStrings(h_a, h_b);
+    try std.testing.expect(std.mem.startsWith(u8, h_a, manifest.BASE_INPUTS_PREFIX));
+
+    // Tag round-trip and unknown/malformed tag handling.
+    const parsed = try manifest.parseBaseIdentity(h_a);
+    try std.testing.expectEqualStrings(manifest.BASE_INPUTS_TAG, parsed.tag);
+    try std.testing.expectEqual(@as(usize, 64), parsed.hex.len);
+    const raw_digest = try manifest.baseIdentityDigest(alloc, m_a.findDepConst("pkg").?);
+    const formatted = try manifest.formatBaseIdentity(alloc, &raw_digest);
+    defer alloc.free(formatted);
+    try std.testing.expectEqualStrings(h_a, formatted);
+
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        manifest.parseBaseIdentity("qpk-base-inputs-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    );
+    try std.testing.expectError(error.InvalidLockfile, manifest.parseBaseIdentity("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    try std.testing.expectError(error.InvalidLockfile, manifest.parseBaseIdentity("qpk-base-inputs-v1:not-hex"));
+    try std.testing.expectError(error.InvalidLockfile, manifest.parseBaseIdentity(":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+
+    // 2. Empty/default optional fields hash identically to unset.
+    var d_plain: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "x"),
+        .kind = .lib,
+        .source = .git,
+        .url = try alloc.dupe(u8, "https://example.invalid/org/x.git"),
+    };
+    defer d_plain.deinit(alloc);
+
+    var d_defaults: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "x"),
+        .kind = .lib,
+        .source = .git,
+        .url = try alloc.dupe(u8, "https://example.invalid/org/x.git/"),
+        .version = try alloc.dupe(u8, "^1.0.0"),
+        .rev = try alloc.dupe(u8, "main"),
+        .ref_from_default = true,
+        .archive_limits = .{},
+        .adapter_overlay = .{},
+    };
+    defer d_defaults.deinit(alloc);
+
+    const h_plain = try manifest.baseIdentitySha256(alloc, &d_plain);
+    defer alloc.free(h_plain);
+    const h_defaults = try manifest.baseIdentitySha256(alloc, &d_defaults);
+    defer alloc.free(h_defaults);
+    try std.testing.expectEqualStrings(h_plain, h_defaults);
+
+    // 3. Sensitive to every install-affecting input: source, url, subdir, sha256, patches, adapter, kind, build.
+    const variants = [_][]const u8{
+        "libs:\n  x:\n    source: github\n    repo: org/x\n",
+        "kernels:\n  x:\n    source: github\n    repo: org/x\n",
+        "libs:\n  x:\n    source: git\n    url: https://github.com/org/x.git\n",
+        "libs:\n  x:\n    source: git\n    url: https://github.com/org/other.git\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    subdir: sub/a\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    build: zig build\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    patches:\n      - patches/a.patch\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    adapter: adapters/x.yaml\n",
+    };
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
+        seen.deinit(alloc);
+    }
+    for (variants) |yaml| {
+        var mv = try manifest.Manifest.parseFromYaml(alloc, yaml);
+        defer mv.deinit();
+        const hv = try manifest.baseIdentitySha256(alloc, mv.findDepConst("x").?);
+        const gop = try seen.getOrPut(alloc, hv);
+        if (gop.found_existing) {
+            alloc.free(hv);
+            return error.TestExpectedEqual;
+        }
+    }
+    try std.testing.expectEqual(variants.len, seen.count());
+}
+
+test "listing cache and selectSharedTag ignore HEAD and refs/heads/* lines" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. selectSharedTag ignores HEAD and refs/heads/* (even a branch named v9.9.9)
+    //    and returns the peeled commit SHA for annotated tags.
+    const full_listing =
+        "9999999999999999999999999999999999999999\tHEAD\n" ++
+        "8888888888888888888888888888888888888888\trefs/heads/main\n" ++
+        "7777777777777777777777777777777777777777\trefs/heads/v9.9.9\n" ++
+        "1111111111111111111111111111111111111111\trefs/tags/v1.0.0\n" ++
+        "2222222222222222222222222222222222222222\trefs/tags/v1.3.0\n" ++
+        "3333333333333333333333333333333333333333\trefs/tags/v1.3.0^{}\n";
+
+    var match = (try semver.selectSharedTag(alloc, full_listing, &.{"^1.0.0"}, &.{"pkg"}, &.{})).?;
+    defer match.deinit(alloc);
+    try std.testing.expectEqualStrings("v1.3.0", match.tag);
+    try std.testing.expectEqualStrings("1.3.0", match.version);
+    try std.testing.expectEqualStrings("3333333333333333333333333333333333333333", match.commit_sha);
+
+    // A range that would only match the v9.9.9 branch must NOT match.
+    const no_branch_match = try semver.selectSharedTag(alloc, full_listing, &.{"^9.0.0"}, &.{"pkg"}, &.{});
+    try std.testing.expect(no_branch_match == null);
+
+    // 2. GitListingCache normalizes trailing slash and caches per-URL listing in memory.
+    try std.testing.expectEqualStrings(
+        "https://example.invalid/org/repo.git",
+        fetcher.GitListingCache.normalizeUrlKey("https://example.invalid/org/repo.git/"),
+    );
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
+    defer alloc.free(repo_dir);
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/file.txt", .data = "ok\n" });
+
+    const tools_mod = @import("tools.zig");
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", repo_dir }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init" },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "tag", "-a", "v1.2.0", "-m", "rel" },
+        .ceiling_dir = ".",
+    });
+
+    var cache: fetcher.GitListingCache = .{};
+    defer cache.deinit(alloc);
+
+    const out1 = try cache.getOrFetch(alloc, io, repo_dir, .{});
+    try std.testing.expectEqual(@as(usize, 1), cache.count());
+    try std.testing.expect(std.mem.indexOf(u8, out1, "\tHEAD\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out1, "\trefs/tags/v1.2.0^{}\n") != null);
+
+    const repo_slash = try std.fmt.allocPrint(alloc, "{s}/", .{repo_dir});
+    defer alloc.free(repo_slash);
+    const out2 = try cache.getOrFetch(alloc, io, repo_slash, .{});
+    try std.testing.expectEqual(@as(usize, 1), cache.count());
+    try std.testing.expectEqualStrings(out1, out2);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);

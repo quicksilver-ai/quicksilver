@@ -416,3 +416,171 @@ test ! -e "$tmp/fakebin/invoked"
 test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
 grep -Fq "build quickcuda -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
 "$qpk" verify
+
+# M13 + per-run ls-remote listing cache:
+# (a) A tag moved between ls-remote and fetch must fail closed with TagMoved, leaving quickpack.lock unchanged.
+# (b) Two SemVer deps on the same git URL invoke ls-remote at most once during `qpk lock` and 0 times during `qpk install --frozen`.
+cd "$tmp"
+mkdir -p m13-repo
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > m13-repo/LICENSE
+echo v1 > m13-repo/data.txt
+git init -q m13-repo
+git -C m13-repo symbolic-ref HEAD refs/heads/main
+git -C m13-repo add .
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qm v1
+git -C m13-repo tag v1.0.0
+echo v1.3 > m13-repo/data.txt
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qam v1.3
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture tag -a v1.3.0 -m "release v1.3.0"
+m13_v130_sha=$(git -C m13-repo rev-parse 'v1.3.0^{commit}')
+echo moved-payload > m13-repo/data.txt
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qam moved
+m13_moved_sha=$(git -C m13-repo rev-parse HEAD)
+
+export GIT_CONFIG_COUNT=5
+export GIT_CONFIG_KEY_4="url.file://$tmp/m13-repo.insteadOf"
+export GIT_CONFIG_VALUE_4=https://github.com/fixture/m13.git
+
+mkdir -p "$tmp/m13-bin"
+cat > "$tmp/m13-bin/git" <<EOF
+#!/bin/sh
+set -eu
+is_ls_remote=0
+for arg in "\$@"; do
+  if [ "\$arg" = "ls-remote" ]; then
+    is_ls_remote=1
+    break
+  fi
+done
+if [ "\$is_ls_remote" -eq 1 ]; then
+  printf 'ls-remote\n' >> "$tmp/m13-ls.count"
+  rc=0
+  "$real_git" "\$@" || rc=\$?
+  if [ -f "$tmp/m13-arm" ]; then
+    rm -f "$tmp/m13-arm"
+    "$real_git" -C "$tmp/m13-repo" tag -f v1.3.0 "$m13_moved_sha"
+  fi
+  exit "\$rc"
+fi
+exec "$real_git" "\$@"
+EOF
+chmod +x "$tmp/m13-bin/git"
+
+# (a) Move v1.3.0 right after ls-remote: must fail closed with TagMoved and leave quickpack.lock & store untouched.
+mkdir "$tmp/m13-proj"
+cd "$tmp/m13-proj"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: m13-consumer
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    version: "=1.0.0"
+YAML
+"$qpk" lock
+cp quickpack.lock lock.before
+test "$(cat .quickpack/libs/m13/data.txt)" = v1
+
+cat > quickpack.yaml <<'YAML'
+package:
+  name: m13-consumer
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    version: "^1.3.0"
+YAML
+: > "$tmp/m13-ls.count"
+touch "$tmp/m13-arm"
+if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > m13.log 2>&1; then
+  echo "M13: qpk lock silently installed a tag moved after ls-remote" >&2
+  exit 1
+fi
+grep -Fq "TagMoved" m13.log
+cmp lock.before quickpack.lock
+test "$(cat .quickpack/libs/m13/data.txt)" = v1
+
+# Also verify checkoutSelection (`files:` path) fails closed with TagMoved.
+git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+mkdir "$tmp/m13-files"
+cd "$tmp/m13-files"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: m13-files-consumer
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    version: "=1.0.0"
+    files: [data.txt]
+YAML
+"$qpk" lock
+cp quickpack.lock lock.before
+cat > quickpack.yaml <<'YAML'
+package:
+  name: m13-files-consumer
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    version: "^1.3.0"
+    files: [data.txt]
+YAML
+touch "$tmp/m13-arm"
+if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > m13-files.log 2>&1; then
+  echo "M13 (files): qpk lock silently installed a tag moved after ls-remote" >&2
+  exit 1
+fi
+grep -Fq "TagMoved" m13-files.log
+cmp lock.before quickpack.lock
+test "$(cat .quickpack/libs/m13/data.txt)" = v1
+
+# (b) Two SemVer deps referencing the same git URL invoke ls-remote at most once on lock, and 0 times on frozen install.
+mkdir "$tmp/ls-cache-proj"
+cd "$tmp/ls-cache-proj"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: ls-cache-consumer
+  version: 0.1.0
+libs:
+  lib:
+    source: github
+    repo: fixture/scoped
+    version: "^1.0.0"
+  other:
+    source: github
+    repo: fixture/scoped
+    version: "^1.0.0"
+YAML
+: > "$tmp/m13-ls.count"
+PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+ls_lock_count=$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')
+if [ "$ls_lock_count" -ne 1 ]; then
+  echo "expected 1 ls-remote call for two deps on same URL during qpk lock, got $ls_lock_count" >&2
+  exit 1
+fi
+grep -Fxq scoped-1-2-0 .quickpack/libs/lib/lib.txt
+grep -Fxq other-1-5-0 .quickpack/libs/other/lib.txt
+
+: > "$tmp/m13-ls.count"
+PATH="$tmp/m13-bin:$PATH" "$qpk" install --frozen
+ls_warm_count=$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')
+if [ "$ls_warm_count" -ne 0 ]; then
+  echo "expected 0 ls-remote calls during warm qpk install --frozen, got $ls_warm_count" >&2
+  exit 1
+fi
+
+rm -rf .quickpack
+: > "$tmp/m13-ls.count"
+PATH="$tmp/m13-bin:$PATH" "$qpk" install --frozen
+ls_cold_count=$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')
+if [ "$ls_cold_count" -ne 0 ]; then
+  echo "expected 0 ls-remote calls during cold qpk install --frozen, got $ls_cold_count" >&2
+  exit 1
+fi
+"$qpk" verify
