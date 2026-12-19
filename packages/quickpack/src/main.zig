@@ -1858,14 +1858,7 @@ fn runPublishRefTransaction(
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
 
-    const expected_end = switch (mode) {
-        .check_abort => "abort: ok",
-        .apply_commit => "commit: ok",
-    };
-    if (!gitRunSucceeded(res) or
-        std.mem.indexOf(u8, res.stdout, "prepare: ok") == null or
-        std.mem.indexOf(u8, res.stdout, expected_end) == null)
-    {
+    if (!gitRunSucceeded(res)) {
         const err_msg = std.mem.trim(u8, res.stderr, " \t\r\n");
         var matched: ?RefTxEntry = null;
         for (entries) |entry| {
