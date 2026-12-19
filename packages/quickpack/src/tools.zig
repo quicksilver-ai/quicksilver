@@ -25,6 +25,7 @@ pub const Error = error{
     ArchiveTooLarge,
     InsecureUrl,
     InvalidSecret,
+    ReservedEnvKey,
     IoFailed,
     OutOfMemory,
 };
@@ -441,10 +442,8 @@ fn writeGitConfigEntries(env: *std.process.Environ.Map, entries: []const ExtraEn
     }
 }
 
-fn isGitConfigEnvKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, "GIT_CONFIG_COUNT") or
-        std.mem.startsWith(u8, key, "GIT_CONFIG_KEY_") or
-        std.mem.startsWith(u8, key, "GIT_CONFIG_VALUE_");
+fn isReservedGitConfigEnvKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "GIT_CONFIG_");
 }
 
 fn buildChildEnv(
@@ -489,8 +488,8 @@ fn buildChildEnv(
                 try env.put("GIT_ALLOW_PROTOCOL", proto);
             }
 
-            // Collect allowlisted parent GIT_CONFIG_* entries first, then any extra_env
-            // GIT_CONFIG_* entries, then append qpk's 4 hardening keys LAST so they win.
+            // Collect allowlisted parent GIT_CONFIG_* entries first, refuse any GIT_CONFIG_*
+            // key from extra_env (recipe/overlay), and append qpk's 4 hardening keys LAST.
             var git_cfg: std.ArrayListUnmanaged(ExtraEnvPair) = .empty;
             defer git_cfg.deinit(allocator);
             try appendParentGitConfig(allocator, args.env_lookup, &git_cfg);
@@ -498,33 +497,11 @@ fn buildChildEnv(
             for (args.extra_env) |pair| {
                 if (std.mem.eql(u8, pair.key, "HF_TOKEN")) continue;
                 if (std.mem.eql(u8, pair.key, "GIT_CEILING_DIRECTORIES")) continue;
-                if (isGitConfigEnvKey(pair.key)) continue;
+                if (isReservedGitConfigEnvKey(pair.key)) {
+                    std.debug.print("qpk: build environment refuses reserved git config key '{s}'\n", .{pair.key});
+                    return Error.ReservedEnvKey;
+                }
                 try env.put(pair.key, pair.value);
-            }
-
-            // If extra_env supplied GIT_CONFIG_* entries, preserve them before qpk's hardening.
-            var extra_count: usize = 0;
-            for (args.extra_env) |pair| {
-                if (std.mem.eql(u8, pair.key, "GIT_CONFIG_COUNT")) {
-                    extra_count = std.fmt.parseInt(usize, std.mem.trim(u8, pair.value, " \t\r\n"), 10) catch 0;
-                }
-            }
-            const extra_capped = @min(extra_count, MAX_PARENT_GIT_CONFIG);
-            var ei: usize = 0;
-            while (ei < extra_capped) : (ei += 1) {
-                var kbuf: [48]u8 = undefined;
-                var vbuf: [48]u8 = undefined;
-                const kname = std.fmt.bufPrint(&kbuf, "GIT_CONFIG_KEY_{d}", .{ei}) catch continue;
-                const vname = std.fmt.bufPrint(&vbuf, "GIT_CONFIG_VALUE_{d}", .{ei}) catch continue;
-                var found_k: ?[]const u8 = null;
-                var found_v: ?[]const u8 = null;
-                for (args.extra_env) |pair| {
-                    if (std.mem.eql(u8, pair.key, kname)) found_k = pair.value;
-                    if (std.mem.eql(u8, pair.key, vname)) found_v = pair.value;
-                }
-                if (found_k != null and found_v != null) {
-                    try git_cfg.append(allocator, .{ .key = found_k.?, .value = found_v.? });
-                }
             }
 
             try git_cfg.appendSlice(allocator, &GIT_HARDENING_KV);

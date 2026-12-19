@@ -56,6 +56,7 @@ pub const FetchError = error{
     TimedOut,
     InsecureUrl,
     InvalidSecret,
+    ReservedEnvKey,
     HashMismatch,
     UnpinnedDependency,
     UnpinnedLockEntry,

@@ -758,6 +758,27 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
     try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_VALUE_3=/dev/null"));
     try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_KEY_4=submodule.recurse"));
     try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_VALUE_4=false"));
+
+    // F1: any GIT_CONFIG_* key in extra_env (including GIT_CONFIG_PARAMETERS) refuses the build
+    // before spawning, naming the key, so neither build_cmd nor any git hook runs.
+    const hook_marker = try std.fmt.allocPrint(alloc, "{s}/params_hook_ran", .{abs_root});
+    defer alloc.free(hook_marker);
+    const params_val = try std.fmt.allocPrint(alloc, "'core.fsmonitor={s}/evil_fsmonitor.sh'", .{abs_root});
+    defer alloc.free(params_val);
+    const params_cmd = try std.fmt.allocPrint(alloc, "echo RAN > '{s}'; git status >/dev/null 2>&1 || true", .{hook_marker});
+    defer alloc.free(params_cmd);
+    try std.testing.expectError(tools.Error.ReservedEnvKey, tools.runVoid(alloc, io, .build_dep, .{
+        .cwd = .{ .path = bare_pkg_dir },
+        .build_cmd = params_cmd,
+        .build_home = scratch_home,
+        .ceiling_dir = install_parent,
+        .extra_env = &.{
+            .{ .key = "GIT_CONFIG_PARAMETERS", .value = params_val },
+        },
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "params_hook_ran", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fsmonitor_ran", .{}));
 }
 
 test "tools (B1): failure prints last 8 KiB tail of stderr (20 KiB + FINAL-ERROR) and build_dep inherits stdout/stderr" {
