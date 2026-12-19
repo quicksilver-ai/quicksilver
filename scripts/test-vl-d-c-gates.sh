@@ -242,5 +242,38 @@ else
   fail "C06ak4 metalfe vs sibling patch mismatch" "rc=$rc err=$(cat "$TMP/c06ak4.err" 2>/dev/null)"
 fi
 
+# C06aa: Toolchain identity stamp changes on compiler version or probe outcome under the SAME DEVELOPER_DIR,
+# and --toolchain-id-file drives qs-aot deterministically (closes L2/L4 cache-key gap).
+stamp1="$TMP/c06aa/stamp1.txt"
+stamp2="$TMP/c06aa/stamp2.txt"
+stamp3="$TMP/c06aa/stamp3.txt"
+rc1=0; rc2=0; rc3=0
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="/same/xcode" PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL4=1 MOCK_METAL_VER="32023.921" MOCK_METAL_PATCH="6" \
+  "$QS_AOT" --toolchain-id "$stamp1" "$FETCH_PINNED" >"$TMP/c06aa1.out" 2>"$TMP/c06aa1.err" || rc1=$?
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="/same/xcode" PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL4=1 MOCK_METAL_VER="32023.922" MOCK_METAL_PATCH="6" \
+  "$QS_AOT" --toolchain-id "$stamp2" "$FETCH_PINNED" >"$TMP/c06aa2.out" 2>"$TMP/c06aa2.err" || rc2=$?
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="/same/xcode" PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL4=1 MOCK_METAL_VER="32023.921" MOCK_METAL_PATCH="7" \
+  MOCK_READOBJ_VER="32023.921.7" MOCK_NM_VER="32023.921.7" MOCK_OBJCOPY_VER="32023.921.7" \
+  "$QS_AOT" --toolchain-id "$stamp3" "$FETCH_PINNED" >"$TMP/c06aa3.out" 2>"$TMP/c06aa3.err" || rc3=$?
+stamp_out="$TMP/c06aa/out"
+rc4=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$empty_bin:/usr/bin:/bin" \
+  "$QS_AOT" "$stamp_out" "$FETCH_PINNED" --toolchain-id-file "$stamp2" \
+  --test-unit "good.metal:precise:metal3.2:$TMP/src/good.metal" \
+  >"$TMP/c06aa4.out" 2>"$TMP/c06aa4.err" || rc4=$?
+if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$rc3" -eq 0 ] && [ "$rc4" -eq 0 ] \
+   && ! cmp -s "$stamp1" "$stamp2" \
+   && ! cmp -s "$stamp1" "$stamp3" \
+   && grep -Fq "compiler_version=32023.921.6" "$stamp1" \
+   && grep -Fq "compiler_version=32023.922.6" "$stamp2" \
+   && grep -Fq "compiler_version=32023.921.7" "$stamp3" \
+   && grep -Fq "math_flag_kind=" "$stamp1" \
+   && grep -Fq "has_metal4=1" "$stamp1" \
+   && [ -s "$stamp_out/precompiled_metallibs.zig" ]; then
+  pass "C06aa --toolchain-id stamp changes on compiler/patch bump under same DEVELOPER_DIR and drives qs-aot"
+else
+  fail "C06aa toolchain-id cache key" "rc=$rc1/$rc2/$rc3/$rc4 s1=$(cat "$stamp1" 2>/dev/null) s2=$(cat "$stamp2" 2>/dev/null) err=$(cat "$TMP/c06aa1.err" "$TMP/c06aa2.err" "$TMP/c06aa3.err" "$TMP/c06aa4.err" 2>/dev/null)"
+fi
+
 echo "VL-D C / qs-aot gates: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

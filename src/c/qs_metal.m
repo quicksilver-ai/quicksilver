@@ -742,6 +742,7 @@ static void compute_source_sha256(const char* source, size_t source_len, uint8_t
     CC_SHA256_Final(out_digest, &ctx);
 }
 
+#ifdef QS_ENABLE_TEST_PROBES
 QS_HIDDEN int qs_library_is_precompiled(
     void* dev,
     const char* source,
@@ -765,6 +766,7 @@ QS_HIDDEN int qs_library_is_precompiled(
     pthread_mutex_unlock(&g_lib_cache_mu);
     return res;
 }
+#endif
 
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,

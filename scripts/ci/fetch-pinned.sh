@@ -227,7 +227,7 @@ if [ -z "$kind" ] && [ -n "$any_kind" ]; then
 fi
 
 if [ -z "$kind" ]; then
-  if [ "$mode" = "verify" ] && [ "$seen_metal_name" -eq 1 ]; then
+  if { [ "$mode" = "verify" ] || [ "$mode" = "verify-only" ]; } && [ "$seen_metal_name" -eq 1 ]; then
     echo "fetch-pinned: no xcode-metal-toolchain pin for name='${pin_name}' host='${host}' (absent on this host)" >&2
     exit 3
   fi

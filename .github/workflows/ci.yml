@@ -123,7 +123,9 @@ jobs:
         run: scripts/ci/run-test scripts/test-vl-d-c-gates.sh
 
       - name: External consumer createModule & build.zig.zon .paths smoke (`scripts/test-createmodule-consumer.sh`)
-        run: scripts/ci/run-test scripts/test-createmodule-consumer.sh
+        run: |
+          scripts/ci/run-test scripts/test-createmodule-consumer.sh
+          (cd packages/groups/common && zig build test)
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         run: zig build gpu-test-build -Doptimize=ReleaseFast

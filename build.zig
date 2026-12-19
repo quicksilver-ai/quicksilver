@@ -218,15 +218,21 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const precompiled_mod = if (opts.precompile and opts.target.result.os.tag == .macos) blk: {
         const qs_aot_exe = createQsAotExe(b);
         qs_aot_exe_opt = qs_aot_exe;
+        const run_tc_id = b.addRunArtifact(qs_aot_exe);
+        run_tc_id.setName("precompile-toolchain-id");
+        run_tc_id.has_side_effects = true;
+        run_tc_id.addArg("--toolchain-id");
+        const tc_stamp = run_tc_id.addOutputFileArg("toolchain_id.txt");
+        run_tc_id.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
+        run_tc_id.addFileInput(b.path("scripts/ci/pins.tsv"));
+
         const run_aot = b.addRunArtifact(qs_aot_exe);
         run_aot.setName("precompile-metallibs");
         const out_dir = run_aot.addOutputDirectoryArg("precompiled_metallibs");
         run_aot.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
         run_aot.addFileInput(b.path("scripts/ci/pins.tsv"));
-        const dev_dir = b.graph.environ_map.get("DEVELOPER_DIR") orelse "";
-        const toolchains = b.graph.environ_map.get("TOOLCHAINS") orelse "";
-        run_aot.addArg("--toolchain-env");
-        run_aot.addArg(b.fmt("{s}|{s}", .{ dev_dir, toolchains }));
+        run_aot.addArg("--toolchain-id-file");
+        run_aot.addFileArg(tc_stamp);
         break :blk b.createModule(.{
             .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
             .target = opts.target,
@@ -242,6 +248,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             \\    math_mode: c_int,
             \\    metallib: []const u8,
             \\};
+            \\pub const precompile_enabled: bool = false;
             \\pub const entries: []const Entry = &.{};
             \\
         );
@@ -761,7 +768,7 @@ pub fn build(b: *std.Build) void {
     const precompile_metal = b.option(
         bool,
         "precompile-metal",
-        "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS when xcrun metal is available)",
+        "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS; fails closed if pinned Metal toolchain is absent)",
     ) orelse (target.result.os.tag == .macos);
 
     const enable_test_probes = (optimize == .debug);
@@ -1798,6 +1805,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_mod },
+            .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
         },
     });
     const gpu_tests = b.addTest(.{
