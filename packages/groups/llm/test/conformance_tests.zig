@@ -328,7 +328,7 @@ test "quickgroup-llm: host CPU reference ropePagedKvAppend (partial RoPE, QK-nor
     try std.testing.expectEqual(qs.f32ToBf16(9.0), v_cache[3 * D]);
 }
 
-test "quickgroup-llm: host CPU reference pagedGqaAttention and dense attention (causal, sliding window, softcap)" {
+test "quickgroup-llm: host CPU reference pagedGqaAttention sanity (seq_len=0 zeroing and value range)" {
     const B: usize = 2;
     const SQ: usize = 2;
     const HQ: usize = 2;

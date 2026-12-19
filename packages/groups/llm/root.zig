@@ -74,7 +74,6 @@ pub const CORE_ENTRIES = [_][:0]const u8{
     "qs_llm_greedy_argmax_f32",
     "qs_llm_gdn_step_bf16",
     "qs_llm_combine_bf16",
-    "qs_llm_rmsnorm_residual_bf16",
 };
 
 pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
@@ -84,6 +83,7 @@ pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
     "qs_llm_rope_paged_kv_bf16",
     "qs_llm_rope_positions_bf16",
     "qs_llm_rope_positions_f32",
+    "qs_llm_rmsnorm_residual_bf16",
     "qs_llm_paged_gqa_attn_bf16",
     "qs_llm_dense_gqa_attn_bf16",
 };

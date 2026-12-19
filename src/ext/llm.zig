@@ -196,7 +196,7 @@ fn dispatchRmsNormResidualMetal(
         .eps = eps,
         .has_weight = if (weight != null) 1 else 0,
     };
-    const pso = try getGroupLlmPso(dev, cache, rms_norm_residual_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, rms_norm_residual_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
