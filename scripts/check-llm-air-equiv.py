@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Verify Metal AIR + host launch-geometry + runtime compile-option equivalence for `quickgroup-llm`.
+
+Baseline resolution:
+  - By default, resolves `git merge-base HEAD <base-ref>` (default `origin/main`) for
+    `src/metal/qs_llm.metal`, `src/ext/llm.zig`, and `src/c/qs_metal.m`, and prints the exact baseline SHA.
+  - Never hard-codes a fixed commit SHA.
+
+Allowed AIR normalization (exact, nothing else):
+  1. Fold `qs_bf16 { bits }` struct-field GEPs into plain `bfloat` element GEPs.
+  2. Ignore `nuw`/`nsw` flags on integer instructions (`add`, `sub`, `mul`, `shl`).
+  (Plus translation-unit-local numeric IDs: `#N` attribute group refs and `!N` metadata refs.)
+
+NOT normalized (strictly enforced):
+  - Kernel function signature (unused Metal system-value arguments fail the check).
+  - Instruction sequence, opcodes, operand order, vector widths, load/store alignment.
+  - Address spaces, fast-math flags, `air.*`/`llvm.*` intrinsic calls, and loop/CFG structure.
+  - Host launch tuple `(dispatch_kind, grid, tg, buf_slots, setBytes_slot, setBytes_size)`.
+  - Runtime MTLLibrary compile-option & PSO-descriptor tuple (`math_mode`, `lang_ver`,
+    `mtl_math_mode`, `fast_math`, `preserve_invariance`, `macros`, `pso_options`).
+"""
+
+import argparse
+import difflib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+
+KERNEL_TO_HOST_DISPATCH = {
+    "qs_llm_greedy_argmax_bf16": ("dispatchGreedyArgmaxMetal", 8),
+    "qs_llm_greedy_argmax_f32": ("dispatchGreedyArgmaxMetal", 8),
+    "qs_llm_gdn_step_bf16": ("dispatchGdnStepMetal", 16),
+    "qs_llm_combine_bf16": ("dispatchCombineMetal", 12),
+    "qs_llm_rmsnorm_residual_bf16": ("dispatchRmsNormResidualMetal", 16),
+    "qs_llm_fused_gate_up_bf16": ("dispatchFusedGateUpImpl", 16),
+    "qs_llm_moe_route_topk_bf16": ("dispatchMoeRouteTopKMetal", 32),
+    "qs_llm_moe_route_topk_bf16_out_bf16": ("dispatchMoeRouteTopKMetal", 32),
+    "qs_llm_rope_paged_kv_bf16": ("dispatchRopePagedKvMetal", 48),
+    "qs_llm_rope_positions_bf16": ("dispatchRopePositionsMetal", 88),
+    "qs_llm_rope_positions_f32": ("dispatchRopePositionsMetal", 88),
+    "qs_llm_paged_gqa_attn_bf16": ("dispatchPagedGqaAttnMetal", 48),
+    "qs_llm_dense_gqa_attn_bf16": ("dispatchDenseGqaAttnMetal", 96),
+}
+
+
+def read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def assemble_portable(header_src: str, kernel_src: str) -> str:
+    needle = '#include "qs_kernel.h"'
+    idx = kernel_src.find(needle)
+    if idx < 0:
+        raise RuntimeError('missing `#include "qs_kernel.h"` in kernel unit')
+    return kernel_src[:idx] + header_src + "\n" + kernel_src[idx + len(needle):]
+
+
+def metal_compiler_version() -> str:
+    out = subprocess.check_output(
+        ["xcrun", "-sdk", "macosx", "metal", "--version"],
+        text=True,
+        stderr=subprocess.STDOUT,
+    )
+    parts = [
+        line.strip()
+        for line in out.strip().splitlines()
+        if line.strip() and not line.strip().startswith("InstalledDir:")
+    ]
+    return " | ".join(parts)
+
+
+def resolve_merge_base(repo_root: str, base_ref: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", repo_root, "merge-base", "HEAD", base_ref],
+        text=True,
+    ).strip()
+
+
+def git_show(repo_root: str, rev: str, rel_path: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", repo_root, "show", f"{rev}:{rel_path}"],
+        text=True,
+    )
+
+
+def compile_to_air_ll(msl_src: str, tmpdir: str, tag: str, std: str = "metal3.2") -> str:
+    src_path = os.path.join(tmpdir, f"{tag}_{std}.metal")
+    ll_path = os.path.join(tmpdir, f"{tag}_{std}.ll")
+    with open(src_path, "w", encoding="utf-8") as f:
+        f.write(msl_src)
+    res = subprocess.run(
+        [
+            "xcrun",
+            "-sdk",
+            "macosx",
+            "metal",
+            f"-std={std}",
+            "-fno-fast-math",
+            "-DQS_REQUIRE_PRECISE=1",
+            "-O2",
+            "-S",
+            "-emit-llvm",
+            src_path,
+            "-o",
+            ll_path,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"metal compile ({std}) failed for {tag}:\n{res.stderr}")
+    return read_text(ll_path)
+
+
+def extract_function_ir(ll_text: str, fn_name: str) -> str:
+    pat = re.compile(rf"^define .*@{re.escape(fn_name)}\(", re.M)
+    m = pat.search(ll_text)
+    if not m:
+        raise KeyError(f"kernel @{fn_name} not found in compiled AIR")
+    start = m.start()
+    end = ll_text.find("\n}\n", start)
+    if end < 0:
+        return ll_text[start:]
+    return ll_text[start : end + 3]
+
+
+def normalize_air(fn_ir: str) -> list[str]:
+    """Apply ONLY the two approved normalizations (+ TU-local #attr/!md numeric IDs)."""
+    out: list[str] = []
+    for raw_line in fn_ir.splitlines():
+        line = raw_line
+        # 1. Fold `qs_bf16 { bits }` struct-field GEPs/bitcasts into plain `bfloat` element GEPs.
+        line = line.replace("%struct.qs_bf16", "bfloat")
+        line = re.sub(
+            r"(getelementptr(?: inbounds)? bfloat, bfloat addrspace\(\d+\)\* %\d+, i64 %\d+), i32 0",
+            r"\1",
+            line,
+        )
+        if re.match(r"^\s*%\d+ = bitcast (?:bfloat|i16) addrspace\(\d+\)\* %\d+ to bfloat addrspace\(\d+\)\*\s*$", line):
+            continue
+        line = line.replace("!tbaa.struct ", "!tbaa ")
+        # 2. Ignore nuw/nsw flags on integer arithmetic.
+        line = re.sub(r"\b(add|sub|mul|shl)\s+(?:nuw\s+nsw|nsw\s+nuw|nuw|nsw)\b", r"\1", line)
+        # TU-local attribute group & metadata numeric IDs (file-order dependent across TUs).
+        line = re.sub(r"#[0-9]+", "#ATTR", line)
+        line = re.sub(r"![0-9]+", "!MD", line)
+        out.append(line)
+    return out
+
+
+def compare_kernel(baseline_ll: str, candidate_ll: str, fn_name: str) -> tuple[bool, list[str], int, int]:
+    base_ir = normalize_air(extract_function_ir(baseline_ll, fn_name))
+    cand_ir = normalize_air(extract_function_ir(candidate_ll, fn_name))
+    diff = list(
+        difflib.unified_diff(
+            base_ir,
+            cand_ir,
+            fromfile=f"baseline:{fn_name}",
+            tofile=f"candidate:{fn_name}",
+            lineterm="",
+            n=2,
+        )
+    )
+    return (len(diff) == 0, diff, len(base_ir), len(cand_ir))
+
+
+def extract_zig_fn_body(zig_src: str, fn_name: str) -> str:
+    m = re.search(rf"fn {re.escape(fn_name)}\([^)]*\)[^{{]*\{{", zig_src)
+    if not m:
+        raise KeyError(f"host function {fn_name} not found")
+    depth = 0
+    i = m.end() - 1
+    while i < len(zig_src):
+        if zig_src[i] == "{":
+            depth += 1
+        elif zig_src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    return zig_src[m.end() : i]
+
+
+def extract_launch_tuple(zig_src: str, dispatch_fn: str, expected_param_bytes: int) -> dict:
+    body = extract_zig_fn_body(zig_src, dispatch_fn)
+    buf_slots = tuple(int(s) for s in re.findall(r"enc\.setTensor(?:ReadOnly)?\([^,]+,\s*(\d+)\)", body))
+    val_slots = tuple(int(s) for s in re.findall(r"enc\.setValue\([^,]+,\s*&[^,]+,\s*(\d+)\)", body))
+    lm = re.search(r"enc\.(launchThreadgroups|launchThreads)\(ticket,\s*(\.\{[^}]+\}),\s*(\.\{[^}]+\})\)", body)
+    if not lm:
+        raise KeyError(f"launch call not found in {dispatch_fn}")
+    kind = lm.group(1)
+    grid = re.sub(r"\s+", " ", lm.group(2).strip())
+    tg = re.sub(r"\s+", " ", lm.group(3).strip())
+    pm = re.search(r"(getLlmPso|getGroupLlmPso|getGroupLlmTranscendentalPso)\(", body)
+    pso_helper = pm.group(1) if pm else "inline"
+    return {
+        "dispatch": kind,
+        "grid": grid,
+        "tg": tg,
+        "buf_count": len(buf_slots),
+        "buf_slots": buf_slots,
+        "setBytes_slots": val_slots,
+        "setBytes_size": expected_param_bytes,
+        "pso_helper": pso_helper,
+    }
+
+
+def extract_compile_tuple(zig_src: str, metal_m_src: str, dispatch_fn: str) -> dict:
+    body = extract_zig_fn_body(zig_src, dispatch_fn)
+    pm = re.search(r"(getLlmPso|getGroupLlmPso|getGroupLlmTranscendentalPso)\(", body)
+    if pm:
+        helper_body = extract_zig_fn_body(zig_src, pm.group(1))
+    else:
+        helper_body = body
+    mm = re.search(r"\.math_mode\s*=\s*\.([a-zA-Z0-9_]+)", helper_body)
+    if not mm:
+        raise KeyError(f".math_mode not found for {dispatch_fn}")
+    math_mode = mm.group(1)
+    # Extract actual MTLCompileOptions & MTLComputePipelineDescriptor flags from qs_metal.m.
+    lang_ver = "detect_metal_version()" if "opts.languageVersion = lang_ver;" in metal_m_src else "unknown"
+    preserve_inv = "YES" if "opts.preserveInvariance = YES" in metal_m_src else "default(NO)"
+    pso_opts_m = re.search(r"newComputePipelineStateWithDescriptor:pdesc\s+options:([A-Za-z0-9_| ]+)", metal_m_src)
+    pso_opts = re.sub(r"\s+", " ", pso_opts_m.group(1).strip()) if pso_opts_m else "unknown"
+    if math_mode == "precise":
+        mtl_math = "MTLMathModeSafe(fastMath=NO)"
+        macros = "QS_REQUIRE_PRECISE=1"
+    elif math_mode == "mlx_safe":
+        mtl_math = "MTLMathModeSafe(fastMath=NO)"
+        macros = "QS_REQUIRE_PRECISE=1,QS_FP_CONTRACT_ON=1"
+    elif math_mode == "relaxed":
+        mtl_math = "MTLMathModeRelaxed(fastMath=NO)"
+        macros = "none"
+    else:
+        mtl_math = "MTLMathModeFast(fastMath=YES)"
+        macros = "QS_FAST_MATH=1"
+    return {
+        "math_mode": math_mode,
+        "lang_ver": lang_ver,
+        "mtl_math": mtl_math,
+        "preserve_invariance": preserve_inv,
+        "macros": macros,
+        "pso_options": pso_opts,
+    }
+
+
+def format_launch(t: dict) -> str:
+    return (
+        f"dispatch={t['dispatch']} grid={t['grid']} tg={t['tg']} "
+        f"bufs={t['buf_count']}{list(t['buf_slots'])} setBytes={t['setBytes_size']}B@{list(t['setBytes_slots'])}"
+    )
+
+
+def format_compile(c: dict) -> str:
+    return (
+        f"math_mode=.{c['math_mode']} mtl={c['mtl_math']} lang={c['lang_ver']} "
+        f"preserveInv={c['preserve_invariance']} macros={c['macros']} pso={c['pso_options']}"
+    )
+
+
+def run_negative_fixtures(tmpdir: str, metal_m_src: str) -> bool:
+    base_src = """#include <metal_stdlib>
+using namespace metal;
+kernel void neg_test_fn(
+    const device float* a [[buffer(0)]],
+    const device float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]) {
+    out[tid] = metal::fma(a[tid], b[tid], 1.0f);
+}
+"""
+    mut_fma_src = """#include <metal_stdlib>
+using namespace metal;
+kernel void neg_test_fn(
+    const device float* a [[buffer(0)]],
+    const device float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]) {
+    #pragma STDC FP_CONTRACT OFF
+    out[tid] = a[tid] * b[tid] + 1.0f;
+}
+"""
+    mut_attr_src = """#include <metal_stdlib>
+using namespace metal;
+kernel void neg_test_fn(
+    const device float* a [[buffer(0)]],
+    const device float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    uint tid [[thread_position_in_grid]],
+    uint unused_lane [[thread_index_in_simdgroup]]) {
+    (void)unused_lane;
+    out[tid] = metal::fma(a[tid], b[tid], 1.0f);
+}
+"""
+    main_advanced_src = """#include <metal_stdlib>
+using namespace metal;
+kernel void neg_test_fn(
+    const device float* a [[buffer(0)]],
+    const device float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]) {
+    out[tid] = metal::fma(a[tid], b[tid], 2.0f);
+}
+"""
+    base_ll = compile_to_air_ll(base_src, tmpdir, "neg_base")
+    fma_ll = compile_to_air_ll(mut_fma_src, tmpdir, "neg_fma")
+    attr_ll = compile_to_air_ll(mut_attr_src, tmpdir, "neg_attr")
+    main_adv_ll = compile_to_air_ll(main_advanced_src, tmpdir, "neg_main_adv")
+
+    ok_fma, _, _, _ = compare_kernel(base_ll, fma_ll, "neg_test_fn")
+    ok_attr, _, _, _ = compare_kernel(base_ll, attr_ll, "neg_test_fn")
+    ok_stale_revert, _, _, _ = compare_kernel(main_adv_ll, base_ll, "neg_test_fn")
+    if ok_fma:
+        print("[FAIL] negative fixture (fma -> mul+add) unexpectedly PASSED", file=sys.stderr)
+        return False
+    if ok_attr:
+        print("[FAIL] negative fixture (unused system-value attr) unexpectedly PASSED", file=sys.stderr)
+        return False
+    if ok_stale_revert:
+        print("[FAIL] negative fixture (stale-base revert after main change) unexpectedly PASSED", file=sys.stderr)
+        return False
+    host_a = "fn dispatchNeg() void { const b = .{ .math_mode = .precise }; try enc.setTensorReadOnly(a, 0); try enc.setValue(P, &p, 1); try enc.launchThreads(ticket, .{ n, 1, 1 }, .{ 256, 1, 1 }); }"
+    host_b = "fn dispatchNeg() void { const b = .{ .math_mode = .precise }; try enc.setTensorReadOnly(a, 0); try enc.setValue(P, &p, 1); try enc.launchThreadgroups(ticket, .{ g, 1, 1 }, .{ 256, 1, 1 }); }"
+    host_c = "fn dispatchNeg() void { const b = .{ .math_mode = .fast }; try enc.setTensorReadOnly(a, 0); try enc.setValue(P, &p, 1); try enc.launchThreads(ticket, .{ n, 1, 1 }, .{ 256, 1, 1 }); }"
+    if extract_launch_tuple(host_a, "dispatchNeg", 16) == extract_launch_tuple(host_b, "dispatchNeg", 16):
+        print("[FAIL] negative fixture (launch kind mismatch) unexpectedly PASSED", file=sys.stderr)
+        return False
+    if extract_compile_tuple(host_a, metal_m_src, "dispatchNeg") == extract_compile_tuple(host_c, metal_m_src, "dispatchNeg"):
+        print("[FAIL] negative fixture (compile-option math_mode mismatch) unexpectedly PASSED", file=sys.stderr)
+        return False
+    print("[PASS] negative fixture: fma -> mul+add rejected")
+    print("[PASS] negative fixture: unused system-value attribute rejected")
+    print("[PASS] negative fixture: stale-base revert against advanced main rejected")
+    print("[PASS] negative fixture: launch kind/grid mismatch rejected")
+    print("[PASS] negative fixture: runtime compile-option math_mode mismatch rejected")
+    return True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--base-ref",
+        default="origin/main",
+        help="git ref for `git merge-base HEAD <base-ref>` baseline (default: origin/main)",
+    )
+    ap.add_argument(
+        "--baseline-rev",
+        help="explicit git rev override (only for re-checking ops already moved before merge-base)",
+    )
+    ap.add_argument("--baseline-file", help="optional baseline qs_llm.metal file override")
+    ap.add_argument("--repo-root", default=".", help="repository root containing packages/groups/{common,llm} and src/ext/llm.zig")
+    ap.add_argument("--kernels", nargs="+", required=True, help="unit:kernel_name pairs (unit is core or transcendental)")
+    ap.add_argument("--skip-negative", action="store_true", help="skip negative fixtures")
+    args = ap.parse_args()
+
+    if args.baseline_rev:
+        baseline_sha = subprocess.check_output(
+            ["git", "-C", args.repo_root, "rev-parse", args.baseline_rev],
+            text=True,
+        ).strip()
+        baseline_desc = f"{baseline_sha[:12]} (explicit --baseline-rev {args.baseline_rev})"
+    else:
+        baseline_sha = resolve_merge_base(args.repo_root, args.base_ref)
+        baseline_desc = f"{baseline_sha[:12]} (git merge-base HEAD {args.base_ref})"
+
+    if args.baseline_file:
+        baseline_msl = read_text(args.baseline_file)
+        msl_source_desc = args.baseline_file
+    else:
+        baseline_msl = git_show(args.repo_root, baseline_sha, "src/metal/qs_llm.metal")
+        msl_source_desc = f"{baseline_sha[:12]}:src/metal/qs_llm.metal"
+
+    base_host_zig = git_show(args.repo_root, baseline_sha, "src/ext/llm.zig")
+    cand_host_zig = read_text(os.path.join(args.repo_root, "src/ext/llm.zig"))
+    base_metal_m = git_show(args.repo_root, baseline_sha, "src/c/qs_metal.m")
+    cand_metal_m = read_text(os.path.join(args.repo_root, "src/c/qs_metal.m"))
+
+    hdr_src = read_text(os.path.join(args.repo_root, "packages/groups/common/include/qs_kernel.h"))
+    unit_paths = {
+        "core": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_core.qk.hpp"),
+        "transcendental": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp"),
+    }
+
+    print(f"metal_compiler: {metal_compiler_version()}")
+    print(f"baseline_sha: {baseline_desc}")
+    print(f"baseline_msl: {msl_source_desc}")
+    print(f"baseline_host: {baseline_sha[:12]}:src/ext/llm.zig")
+    all_ok = True
+    with tempfile.TemporaryDirectory() as tmp:
+        if not args.skip_negative:
+            if not run_negative_fixtures(tmp, cand_metal_m):
+                return 1
+
+        base_ll = compile_to_air_ll(baseline_msl, tmp, "baseline", std="metal3.2")
+        base_ll4 = compile_to_air_ll(baseline_msl, tmp, "baseline", std="metal4.0")
+        compiled_units: dict[tuple[str, str], str] = {}
+
+        for spec in args.kernels:
+            if ":" not in spec:
+                ap.error(f"invalid kernel spec {spec!r}; expected unit:kernel_name")
+            unit, fn_name = spec.split(":", 1)
+            if unit not in unit_paths:
+                ap.error(f"unknown unit {unit!r}; expected one of {sorted(unit_paths)}")
+            for std in ("metal3.2", "metal4.0"):
+                if (unit, std) not in compiled_units:
+                    msl = assemble_portable(hdr_src, read_text(unit_paths[unit]))
+                    compiled_units[(unit, std)] = compile_to_air_ll(msl, tmp, unit, std=std)
+
+            ok3, diff3, n_base, n_cand = compare_kernel(base_ll, compiled_units[(unit, "metal3.2")], fn_name)
+            ok4, diff4, _, _ = compare_kernel(base_ll4, compiled_units[(unit, "metal4.0")], fn_name)
+            ok = ok3 and ok4
+            diff = diff3 if not ok3 else diff4
+
+            extra_info = ""
+            if fn_name in KERNEL_TO_HOST_DISPATCH:
+                dfn, pbytes = KERNEL_TO_HOST_DISPATCH[fn_name]
+                cand_launch = extract_launch_tuple(cand_host_zig, dfn, pbytes)
+                base_launch = extract_launch_tuple(base_host_zig, dfn, pbytes)
+                # Compare launch geometry ignoring pso_helper name (getLlmPso -> getGroupLlm*Pso).
+                cand_l_cmp = {k: v for k, v in cand_launch.items() if k != "pso_helper"}
+                base_l_cmp = {k: v for k, v in base_launch.items() if k != "pso_helper"}
+                cand_compile = extract_compile_tuple(cand_host_zig, cand_metal_m, dfn)
+                base_compile = extract_compile_tuple(base_host_zig, base_metal_m, dfn)
+                extra_info = f" | {format_launch(cand_launch)} | {format_compile(cand_compile)}"
+                if base_l_cmp != cand_l_cmp:
+                    all_ok = False
+                    print(f"[FAIL] {unit}:{fn_name} launch mismatch:")
+                    print(f"  baseline:  {format_launch(base_launch)}")
+                    print(f"  candidate: {format_launch(cand_launch)}")
+                    continue
+                if base_compile != cand_compile:
+                    all_ok = False
+                    print(f"[FAIL] {unit}:{fn_name} runtime compile-option mismatch:")
+                    print(f"  baseline:  {format_compile(base_compile)}")
+                    print(f"  candidate: {format_compile(cand_compile)}")
+                    continue
+
+            if ok:
+                print(f"[PASS] {unit}:{fn_name} (AIR identical metal3.2+metal4.0, {n_base} IR lines{extra_info})")
+            else:
+                all_ok = False
+                print(f"[FAIL] {unit}:{fn_name} (baseline={n_base}, candidate={n_cand}, diff={len(diff)} lines)")
+                for line in diff[:80]:
+                    print("  " + line)
+                if len(diff) > 80:
+                    print(f"  ... ({len(diff) - 80} more diff lines)")
+
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

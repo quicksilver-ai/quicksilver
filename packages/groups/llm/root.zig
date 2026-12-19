@@ -4,9 +4,13 @@
 const common_header = @import("quickgroup_common_header");
 
 pub const CORE_SOURCE: []const u8 = @embedFile("kernels/qs_llm_core.qk.hpp");
+pub const TRANSCENDENTAL_SOURCE: []const u8 = @embedFile("kernels/qs_llm_transcendental.qk.hpp");
+pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
+pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
-/// Static compile-time assembled MSL translation unit for `PipelineCache.getOrCompileBundle`.
+/// Static compile-time assembled MSL translation units for `PipelineCache.getOrCompileBundle`.
 pub const CORE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, CORE_SOURCE);
+pub const TRANSCENDENTAL_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, TRANSCENDENTAL_SOURCE);
 
 pub const CORE_ENTRIES = [_][:0]const u8{
     "qs_llm_greedy_argmax_bf16",
@@ -15,7 +19,13 @@ pub const CORE_ENTRIES = [_][:0]const u8{
     "qs_llm_combine_bf16",
 };
 
-// ── Single-source ABI param structs matching `qs_llm_core.qk.hpp` (zero defaults) ──
+pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
+    "qs_llm_fused_gate_up_bf16",
+    "qs_llm_moe_route_topk_bf16",
+    "qs_llm_moe_route_topk_bf16_out_bf16",
+};
+
+// ── Single-source ABI param structs matching `.qk.hpp` kernels (zero defaults) ──
 
 pub const ArgmaxParams = extern struct {
     B: u32,
@@ -35,6 +45,24 @@ pub const CombineParams = extern struct {
     width: u32,
 };
 
+pub const GateUpParams = extern struct {
+    M: u32,
+    I: u32,
+    mode: u32,
+    _pad: u32,
+};
+
+pub const MoeRouteParams = extern struct {
+    M: u32,
+    E: u32,
+    K: u32,
+    use_sigmoid: u32,
+    has_bias: u32,
+    renorm: u32,
+    route_scale: f32,
+    _pad: u32,
+};
+
 comptime {
     if (@sizeOf(ArgmaxParams) != 8) @compileError("ArgmaxParams ABI size mismatch");
     if (@offsetOf(ArgmaxParams, "B") != 0) @compileError("ArgmaxParams.B offset mismatch");
@@ -50,4 +78,20 @@ comptime {
     if (@offsetOf(CombineParams, "tokens") != 0) @compileError("CombineParams.tokens offset mismatch");
     if (@offsetOf(CombineParams, "routes") != 4) @compileError("CombineParams.routes offset mismatch");
     if (@offsetOf(CombineParams, "width") != 8) @compileError("CombineParams.width offset mismatch");
+
+    if (@sizeOf(GateUpParams) != 16) @compileError("GateUpParams ABI size mismatch");
+    if (@offsetOf(GateUpParams, "M") != 0) @compileError("GateUpParams.M offset mismatch");
+    if (@offsetOf(GateUpParams, "I") != 4) @compileError("GateUpParams.I offset mismatch");
+    if (@offsetOf(GateUpParams, "mode") != 8) @compileError("GateUpParams.mode offset mismatch");
+    if (@offsetOf(GateUpParams, "_pad") != 12) @compileError("GateUpParams._pad offset mismatch");
+
+    if (@sizeOf(MoeRouteParams) != 32) @compileError("MoeRouteParams ABI size mismatch");
+    if (@offsetOf(MoeRouteParams, "M") != 0) @compileError("MoeRouteParams.M offset mismatch");
+    if (@offsetOf(MoeRouteParams, "E") != 4) @compileError("MoeRouteParams.E offset mismatch");
+    if (@offsetOf(MoeRouteParams, "K") != 8) @compileError("MoeRouteParams.K offset mismatch");
+    if (@offsetOf(MoeRouteParams, "use_sigmoid") != 12) @compileError("MoeRouteParams.use_sigmoid offset mismatch");
+    if (@offsetOf(MoeRouteParams, "has_bias") != 16) @compileError("MoeRouteParams.has_bias offset mismatch");
+    if (@offsetOf(MoeRouteParams, "renorm") != 20) @compileError("MoeRouteParams.renorm offset mismatch");
+    if (@offsetOf(MoeRouteParams, "route_scale") != 24) @compileError("MoeRouteParams.route_scale offset mismatch");
+    if (@offsetOf(MoeRouteParams, "_pad") != 28) @compileError("MoeRouteParams._pad offset mismatch");
 }
