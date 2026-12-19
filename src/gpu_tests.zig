@@ -8477,7 +8477,7 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
                 .num_elems = @intCast(tc.n),
                 .group_size = @intCast(tc.gs),
             };
-            const geo = try kg_fmt.launchGeometryFp8E5M2(@intCast(tc.n), @intCast(tc.gs));
+            const geo = kg_fmt.launchGeometryFp8E5M2(@intCast(tc.n));
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
@@ -8503,9 +8503,9 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         entry: [:0]const u8,
         geo: kg_fmt.LaunchGeometry,
     }{
-        .{ .fmt = .gguf_q4_0, .entry = "qs_fmt_decode_gguf_q4_0_bf16", .geo = try kg_fmt.launchGeometryGgufQ4_0(n_served) },
-        .{ .fmt = .gguf_q8_0, .entry = "qs_fmt_decode_gguf_q8_0_bf16", .geo = try kg_fmt.launchGeometryGgufQ8_0(n_served) },
-        .{ .fmt = .gguf_q4_k, .entry = "qs_fmt_decode_gguf_q4_k_bf16", .geo = try kg_fmt.launchGeometryGgufQ4K(n_served) },
+        .{ .fmt = .gguf_q4_0, .entry = "qs_fmt_decode_gguf_q4_0_bf16", .geo = kg_fmt.launchGeometryGgufQ4_0(n_served) },
+        .{ .fmt = .gguf_q8_0, .entry = "qs_fmt_decode_gguf_q8_0_bf16", .geo = kg_fmt.launchGeometryGgufQ8_0(n_served) },
+        .{ .fmt = .gguf_q4_k, .entry = "qs_fmt_decode_gguf_q4_k_bf16", .geo = kg_fmt.launchGeometryGgufQ4K(n_served) },
     };
     const scratch = try allocator.alloc(f32, cols);
     defer allocator.free(scratch);
