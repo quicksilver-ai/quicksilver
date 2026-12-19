@@ -7081,34 +7081,101 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         },
         .capabilities = disp_caps,
     });
+    // Also register an op with ONLY a capability_only entry (no dispatchable entries at all).
+    try reg.registerKernel(.{
+        .group_name = "builtin-add-cap",
+        .op_id = "llm.add",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .entry = .{
+            .name = "add_cap_only",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            },
+        },
+        .kind = .capability_only,
+        .bundle = .{
+            .fn_name_z = "qs_add_bf16",
+            .math_mode = .precise,
+        },
+        .capabilities = cap_only_caps,
+    });
     try reg.freeze();
 
     // 1. When min_contract v1.0 admits both, probeKernel MUST pick the dispatchable entry
-    //    despite capability_only having higher target tier, higher priority, and higher minor version.
-    const res_disp = (try reg.probeKernel(&metal_profile, null, .{
+    //    and report the exact same contract_version + capabilities as resolveDispatchTable.
+    const req_rms_v10: kg_reg.OpRequirement = .{
         .op_id = "llm.rms_norm",
         .min_contract = .{ .major = 1, .minor = 0 },
         .backend = .metal,
-    })) orelse return error.ExpectedDispatchableProbeHit;
+    };
+    const res_disp = (try reg.probeKernel(&metal_profile, null, req_rms_v10)) orelse
+        return error.ExpectedDispatchableProbeHit;
+    const tbl_rms = try reg.resolveDispatchTable(allocator, .{
+        .device = &metal_profile,
+        .explicit_endpoint = null,
+        .requirements = &.{req_rms_v10},
+        .recipe_pins = &.{},
+    });
+    defer tbl_rms.deinit();
+    const resolved_rms = try tbl_rms.get(0);
+    try std.testing.expectEqualStrings("llm.rms_norm", resolved_rms.op_id);
+    try std.testing.expectEqual(resolved_rms.contract_version, res_disp.contract_version);
+    try std.testing.expectEqual(resolved_rms.capabilities, res_disp.capabilities);
     try std.testing.expectEqual(@as(u16, 0), res_disp.contract_version.minor);
     try std.testing.expectEqual(disp_caps.dtypes.mask, res_disp.capabilities.dtypes.mask);
 
     // 2. When min_contract v1.2 excludes the dispatchable entry (v1.0 < v1.2),
-    //    probeKernel MUST fall back to the admissible capability_only entry.
-    const res_cap = (try reg.probeKernel(&metal_profile, null, .{
+    //    resolveDispatchTable rejects (no admissible dispatchable kernel) and probeKernel
+    //    falls back to the admissible capability_only entry.
+    const req_rms_v12: kg_reg.OpRequirement = .{
         .op_id = "llm.rms_norm",
         .min_contract = .{ .major = 1, .minor = 2 },
         .backend = .metal,
-    })) orelse return error.ExpectedCapabilityFallbackHit;
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(allocator, .{
+        .device = &metal_profile,
+        .explicit_endpoint = null,
+        .requirements = &.{req_rms_v12},
+        .recipe_pins = &.{},
+    }));
+    const res_cap = (try reg.probeKernel(&metal_profile, null, req_rms_v12)) orelse
+        return error.ExpectedCapabilityFallbackHit;
     try std.testing.expectEqual(@as(u16, 2), res_cap.contract_version.minor);
     try std.testing.expectEqual(cap_only_caps.dtypes.mask, res_cap.capabilities.dtypes.mask);
 
-    // 3. When the dispatchable entry fails preflight for Metal, probeKernel MUST fall back
-    //    to the admissible capability_only entry.
-    const res_preflight_fb = (try reg.probeKernel(&metal_profile, null, .{
+    // 3. When the dispatchable entry fails preflight for Metal, resolveDispatchTable rejects
+    //    with the preflight error and probeKernel falls back to the admissible capability_only entry.
+    const req_cast: kg_reg.OpRequirement = .{
         .op_id = "llm.cast",
         .min_contract = .{ .major = 1, .minor = 0 },
         .backend = .metal,
-    })) orelse return error.ExpectedPreflightFallbackHit;
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(allocator, .{
+        .device = &metal_profile,
+        .explicit_endpoint = null,
+        .requirements = &.{req_cast},
+        .recipe_pins = &.{},
+    }));
+    const res_preflight_fb = (try reg.probeKernel(&metal_profile, null, req_cast)) orelse
+        return error.ExpectedPreflightFallbackHit;
     try std.testing.expectEqual(cap_only_caps.dtypes.mask, res_preflight_fb.capabilities.dtypes.mask);
+
+    // 4. When only capability_only exists, resolveDispatchTable returns FunctionNotFound
+    //    and probeKernel returns the capability_only entry.
+    const req_add: kg_reg.OpRequirement = .{
+        .op_id = "llm.add",
+        .min_contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+    };
+    try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(allocator, .{
+        .device = &metal_profile,
+        .explicit_endpoint = null,
+        .requirements = &.{req_add},
+        .recipe_pins = &.{},
+    }));
+    const res_add = (try reg.probeKernel(&metal_profile, null, req_add)) orelse
+        return error.ExpectedCapOnlyProbeHit;
+    try std.testing.expectEqual(cap_only_caps, res_add.capabilities);
 }

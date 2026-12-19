@@ -609,46 +609,44 @@ const KernelState = struct {
         const grp_idx = self.findGroupIndex(req.op_id, req.min_contract.major, req.backend) orelse return null;
         const grp = &self.groups.items[grp_idx];
         const sealed_set: dm.SealedSet = .{ .entries = grp.sealed_entries };
-        const FilterCtx = struct {
+        const DispatchableFilterCtx = struct {
+            entries: []const OwnedKernelEntry,
+            req: kg_registry.OpRequirement,
+
+            fn allowed(ctx: *@This(), idx: usize) bool {
+                return checkCandidateAdmissible(&ctx.entries[idx], ctx.req) == .ok;
+            }
+        };
+        const CapabilityFilterCtx = struct {
             entries: []const OwnedKernelEntry,
             min_contract: kg_registry.ContractVersion,
-            bk: backend.BackendKind,
-            want_kind: kg_registry.EntryKind,
 
             fn allowed(ctx: *@This(), idx: usize) bool {
                 const cand = &ctx.entries[idx];
-                if (cand.kind != ctx.want_kind) return false;
-                if (!cand.contract_version.isCompatibleWith(ctx.min_contract)) return false;
-                if (cand.kind == .dispatchable) {
-                    cand.bundle.asBundle().preflight(ctx.bk) catch return false;
-                }
-                return true;
+                return cand.kind == .capability_only and
+                    cand.contract_version.isCompatibleWith(ctx.min_contract);
             }
         };
-        var fctx_disp: FilterCtx = .{
+        var fctx_disp: DispatchableFilterCtx = .{
             .entries = grp.entries.items,
-            .min_contract = req.min_contract,
-            .bk = req.backend,
-            .want_kind = .dispatchable,
+            .req = req,
         };
-        var fctx_cap: FilterCtx = .{
+        var fctx_cap: CapabilityFilterCtx = .{
             .entries = grp.entries.items,
             .min_contract = req.min_contract,
-            .bk = req.backend,
-            .want_kind = .capability_only,
         };
         const chosen_idx = dm.selectFiltered(
             sealed_set,
             dev_profile,
             explicit_endpoint,
             &fctx_disp,
-            FilterCtx.allowed,
+            DispatchableFilterCtx.allowed,
         ) orelse dm.selectFiltered(
             sealed_set,
             dev_profile,
             explicit_endpoint,
             &fctx_cap,
-            FilterCtx.allowed,
+            CapabilityFilterCtx.allowed,
         ) orelse return null;
         const chosen = &grp.entries.items[chosen_idx];
         return .{
