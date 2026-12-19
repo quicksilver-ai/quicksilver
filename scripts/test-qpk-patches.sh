@@ -283,13 +283,15 @@ reject_fast "$qpk" verify
 grep -Fq "does not match quickpack.lock" unexpected.log
 grep -Fq "pass the recipe that declares this patch" unexpected.log
 
-# Wrong recipe directory refuses: with --recipe (resolution drift) and on a v1 lock with
-# QPK_RECIPES pointing at a different recipe dir (patchsrc lexical recipe-dir check).
+# Wrong recipe directory refuses: with --recipe or QPK_RECIPES (resolution drift on v2 lock,
+# and LegacyLockfile on a v1 lock via #412 checkFingerprint).
 reject_fast "$qpk" verify --endpoint metal --recipe "$root/other-recipes/other.yaml"
+reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify
+grep -Fq "FAIL resolution drift" unexpected.log || { cat unexpected.log >&2; exit 1; }
 cp quickpack.lock abs-orig.lock
 sed 's/^version: 2$/version: 1/; /^resolution:/d' abs-orig.lock > quickpack.lock
 reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify
-grep -Fq "pass the recipe that declares this patch" unexpected.log || { cat unexpected.log >&2; exit 1; }
+grep -Fq "run qpk lock to migrate the v1 lock" unexpected.log || { cat unexpected.log >&2; exit 1; }
 mv abs-orig.lock quickpack.lock
 
 # Leaf symlink under the recipe directory is refused by verify and install.
