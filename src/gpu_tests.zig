@@ -6450,3 +6450,172 @@ test "gpu: T-P0-MLX-STREAM2 (#481 T-TOGGLE-4) MLX stream sid=2 uses single-owner
         }
     }
 }
+
+test "gpu: #392 slice A S02 nested NativeDirectSession on same thread is refused" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const a = m.mlx_array_new_float(1.0);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_float(1.0);
+    defer _ = m.mlx_array_free(b);
+
+    var outer = m.NativeDirectSession.init();
+    defer outer.deinit();
+    try outer.begin(null);
+
+    // S02: second NativeDirectSession on the same thread must be refused with UnsupportedOperation.
+    var inner = m.NativeDirectSession.init();
+    defer inner.deinit();
+    try std.testing.expectError(qs.ext.Error.UnsupportedOperation, inner.begin(null));
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, s));
+    _ = try outer.commitAndWait();
+
+    var got: f32 = 0.0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got, out));
+    try std.testing.expectEqual(@as(f32, 2.0), got);
+}
+
+test "gpu: #392 slice A S07 aborted NativeDirectSession fails eval, data, item, waitForEpoch, and sync" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const a = m.mlx_array_new_float(3.0);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_float(4.0);
+    defer _ = m.mlx_array_free(b);
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+
+    var aborted_ep: u64 = 0;
+    {
+        var ds = m.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+        aborted_ep = m.slice_a_test.sessionEpoch(&ds);
+        try std.testing.expect(aborted_ep > 0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, s));
+        // Scope exits without commit -> ds.deinit() aborts the session (S07).
+    }
+
+    // S07 & D2: every host read and wait on the aborted epoch MUST fail.
+    try std.testing.expectError(qs.ext.Error.CommandBufferExecutionFailed, m.waitForEpoch(aborted_ep));
+    try std.testing.expect(m.mlx_array_eval(out) != 0);
+    try std.testing.expect(m.mlx_array_data_float32(out) == null);
+    var bad_val: f32 = 0.0;
+    try std.testing.expect(m.mlx_array_item_float32(&bad_val, out) != 0);
+    try std.testing.expect(m.mlx_synchronize(s) != 0);
+
+    // Subsequent healthy GPU work succeeds cleanly while the aborted array stays permanently unreadable.
+    var ok_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ok_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&ok_out, a, b, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    var ok_val: f32 = 0.0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&ok_val, ok_out));
+    try std.testing.expectEqual(@as(f32, 7.0), ok_val);
+
+    try std.testing.expectError(qs.ext.Error.CommandBufferExecutionFailed, m.waitForEpoch(aborted_ep));
+    try std.testing.expect(m.mlx_array_eval(out) != 0);
+    try std.testing.expect(m.mlx_array_data_float32(out) == null);
+}
+
+test "gpu: #392 slice A S09 NativeGraph capture on top of NativeDirectSession refuses out-of-order commit" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const a = m.mlx_array_new_float(1.5);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_float(2.5);
+    defer _ = m.mlx_array_free(b);
+
+    var ds = m.NativeDirectSession.init();
+    defer ds.deinit();
+    try ds.begin(null);
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, s));
+
+    var ng = m.NativeGraph.init(std.testing.allocator);
+    defer ng.deinit();
+    try ng.beginCaptureDefault();
+
+    // S09: while capture sits on top of the session stack, committing ds MUST be refused.
+    try std.testing.expectError(qs.ext.Error.UnsupportedOperation, ds.commitAsync());
+    try std.testing.expectError(qs.ext.Error.UnsupportedOperation, ds.commitAndWait());
+
+    // After capture ends, ds is back on top and commits cleanly.
+    ng.abortCapture();
+    _ = try ds.commitAndWait();
+
+    var got: f32 = 0.0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got, out));
+    try std.testing.expectEqual(@as(f32, 4.0), got);
+}
+
+test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler path" {
+    const mc = qs.backend.metal.c;
+    // Verify qs_metal_map_cmdbuf_status mapping used by qs_cmdbuf_add_completed_handler:
+    // MTLCommandBufferStatusCompleted (4) -> 0; Error (5) -> 5; NotEnqueued (0) -> -1.
+    try std.testing.expectEqual(@as(c_int, 0), mc.qs_metal_map_cmdbuf_status(4));
+    try std.testing.expectEqual(@as(c_int, 5), mc.qs_metal_map_cmdbuf_status(5));
+    try std.testing.expectEqual(@as(c_int, -1), mc.qs_metal_map_cmdbuf_status(0));
+
+    // Drive ActiveStream's real Metal handler path through a wrapping hal.VTable over
+    // `&qs.backend.metal.vtable` that maps a simulated MTLCommandBufferStatusError (5).
+    const sa = qs.mlx.slice_a_test;
+    const hal = qs.backend;
+    const MetalWrap = struct {
+        var real_fn: ?hal.CmdCompletedFn = null;
+        var real_ctx: ?*anyopaque = null;
+        var vt: hal.VTable = undefined;
+
+        fn wrapAddHandler(cmd: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) qs.ext.Error!void {
+            real_fn = fn_ptr;
+            real_ctx = ctx;
+            const real_hook = hal.metal.vtable.cmdAddCompletedHandler.?;
+            return real_hook(cmd, onRealMetalDone, null);
+        }
+
+        fn onRealMetalDone(_: ?*anyopaque, _: c_int) callconv(.c) void {
+            if (real_fn) |f| {
+                f(real_ctx, mc.qs_metal_map_cmdbuf_status(5));
+            }
+        }
+    };
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    MetalWrap.real_fn = null;
+    MetalWrap.real_ctx = null;
+    MetalWrap.vt = hal.metal.vtable;
+    MetalWrap.vt.cmdAddCompletedHandler = MetalWrap.wrapAddHandler;
+
+    var raw_ev = try ctx.dev.createEvent();
+    defer raw_ev.deinit();
+    const wrapped_stream: qs.ext.Stream = .{ .raw = ctx.queue.raw, .vt = &MetalWrap.vt };
+    const wrapped_event: qs.ext.Event = .{ .raw = raw_ev.raw, .vt = &MetalWrap.vt, .owned = false };
+
+    var st: sa.EpochStream = undefined;
+    try sa.initInPlace(&st, wrapped_stream, wrapped_event);
+    defer sa.deinit(&st);
+
+    const ep = try sa.openEager(&st);
+    try std.testing.expectEqual(@as(u64, 1), ep);
+    try sa.flushAsync(&st);
+
+    try std.testing.expectError(qs.ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, ep));
+    try std.testing.expect(sa.isTerminal(&st, ep));
+    try std.testing.expect(sa.isFailed(&st, ep));
+    try std.testing.expect(!sa.isSucceeded(&st, ep));
+    try std.testing.expectEqual(ep, sa.handledThrough(&st));
+}

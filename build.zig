@@ -566,12 +566,29 @@ pub fn build(b: *std.Build) void {
 
     const zc_step = addZigCheck(b, test_step, optimize);
 
+    const slice_a_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/slice_a_epoch_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+    const slice_a_tests = b.addTest(.{
+        .name = "slice-a-epoch-test",
+        .filters = filters,
+        .root_module = slice_a_test_mod,
+    });
+    const run_slice_a = b.addRunArtifact(slice_a_tests);
+    test_step.dependOn(&run_slice_a.step);
+    b.step("slice-a-epoch-test", "Run Area 4 Slice A open-slot, wait-table, and completion-handler unit tests").dependOn(&run_slice_a.step);
+
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
     qs_test_step.dependOn(&run_cpu.step);
     qs_test_step.dependOn(&run_lifecycle_handle.step);
     qs_test_step.dependOn(&run_op_contract_unit.step);
     qs_test_step.dependOn(&run_op_contract.step);
     qs_test_step.dependOn(&run_op_contract_neg.step);
+    qs_test_step.dependOn(&run_slice_a.step);
     qs_test_step.dependOn(zc_step);
 
     const registry_test_mod = b.createModule(.{
@@ -696,6 +713,21 @@ pub fn build(b: *std.Build) void {
     const run_registry_tsan = b.addRunArtifact(registry_tsan_tests);
     run_registry_tsan.has_side_effects = true;
     b.step("registry-tsan-test", "Run Registry lifecycle tests under ThreadSanitizer").dependOn(&run_registry_tsan.step);
+
+    const slice_a_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("src/slice_a_epoch_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_tsan_mod }},
+    });
+    const slice_a_tsan_tests = b.addTest(.{
+        .name = "slice-a-epoch-tsan-test",
+        .filters = filters,
+        .root_module = slice_a_tsan_mod,
+    });
+    b.step("slice-a-tsan-test", "Run Area 4 Slice A epoch & teardown-under-handler tests under ThreadSanitizer").dependOn(&b.addRunArtifact(slice_a_tsan_tests).step);
 
     const qd_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/tests.zig"),

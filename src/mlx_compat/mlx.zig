@@ -288,6 +288,15 @@ const BARRIER_TRACK_CAP: usize = 512;
 const INFLIGHT_RING_LEN: usize = 128;
 const INFLIGHT_RING_MASK: usize = INFLIGHT_RING_LEN - 1;
 
+/// Named epoch sentinels (F13): `0` = no GPU epoch / host-ready; `maxInt(u64)` = unbounded force-drain.
+pub const EPOCH_NONE: u64 = 0;
+pub const EPOCH_UNBOUNDED: u64 = std.math.maxInt(u64);
+
+/// Single owner for whether concurrent/untracked RAW/WAW/WAR barrier tracking is enabled (F07).
+inline fn barrierTrackingEnabled(use_concurrent: bool, has_fence: bool) bool {
+    return use_concurrent or has_fence;
+}
+
 const TINY_CONST_MAX_BYTES: usize = 256;
 const TINY_CONST_SLOT_BYTES: usize = 256;
 const TINY_CONST_RING_BYTES: usize = 4 * 1024 * 1024; // 4 MiB pre-registered shared ring
@@ -417,8 +426,9 @@ const TinyConstRing = ConstRing(TINY_CONST_SLOT_BYTES, TINY_CONST_NUM_SLOTS);
 const MedConstRing = ConstRing(MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
 
 const InflightCb = struct {
-    epoch: u64 = 0,
+    epoch: u64 = EPOCH_NONE,
     cb: ?ext.CommandBuffer = null,
+    has_handler: bool = false,
 };
 
 fn resolveCbDispatchThreshold() u32 {
@@ -589,10 +599,10 @@ pub fn isConcurrentEncoderEnabled() bool {
 
 /// Returns true iff input slot `idx` is writable under `write_in_mask`.
 /// Critically, when `write_in_mask == 0` (strictly read-only inputs, e.g. 128-way concat),
-/// slots `idx >= 31` are read-only rather than spuriously treated as writable.
+/// slots `idx >= ext.types.MAX_METAL_BUFFERS` are read-only rather than spuriously treated as writable.
 inline fn isWriteInputSlot(write_in_mask: u32, idx: usize) bool {
     if (write_in_mask == 0) return false;
-    if (idx >= 31) return write_in_mask == 0xFFFF_FFFF;
+    if (idx >= ext.types.MAX_METAL_BUFFERS) return write_in_mask == 0xFFFF_FFFF;
     return ((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0;
 }
 
@@ -949,8 +959,48 @@ pub const ConcurrentBarrierTracker = struct {
     }
 };
 
+pub const ExternalKind = enum(u8) {
+    session,
+    replay,
+};
+
+const OpenHolder = struct {
+    cb: ext.CommandBuffer,
+    enc: ext.Encoder,
+    epoch: u64,
+    use_concurrent: bool,
+};
+
+const OpenSlot = union(enum) {
+    none,
+    eager: OpenHolder,
+    external: struct {
+        h: OpenHolder,
+        thread: std.Thread.Id,
+        kind: ExternalKind,
+        token: u64,
+    },
+};
+
+const HandlerCtx = struct {
+    stream: ?*ActiveStream = null,
+    epoch: u64 = EPOCH_NONE,
+};
+
+/// Test-only pause hook fired between flushing an existing eager CB and allocating a new external
+/// epoch while `ActiveStream.mu` is held (proves S01 ordering under concurrency). Compiled only
+/// under `builtin.is_test`.
+pub const TestAfterFlushHook = *const fn (stream_id: u8) void;
+var g_test_after_flush_hook: ?TestAfterFlushHook = null;
+
+pub fn setTestAfterFlushHookForTest(hook: ?TestAfterFlushHook) void {
+    if (comptime !@import("builtin").is_test) @compileError("test-only hook");
+    g_test_after_flush_hook = hook;
+}
+
 const ActiveStream = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    open_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
     stream_id: u8 = 0,
     queue: ext.Stream = undefined,
     owns_queue: bool = false,
@@ -960,10 +1010,10 @@ const ActiveStream = struct {
     is_metal: bool = false,
     fence: ?*anyopaque = null,
     has_prev_fence: bool = false,
-    next_epoch_counter: std.atomic.Value(u64) = .init(0),
-    open_cb: ?ext.CommandBuffer = null,
-    open_enc: ?ext.Encoder = null,
-    open_epoch: u64 = 0,
+    next_epoch_counter: std.atomic.Value(u64) = .init(EPOCH_NONE),
+    open: OpenSlot = .none,
+    open_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
+    next_hold_token: u64 = 0,
     pending_dispatches: u32 = 0,
     cb_has_heavy_op: bool = false,
     cb_has_graph_replay: bool = false,
@@ -976,11 +1026,27 @@ const ActiveStream = struct {
     waited_epochs: EpochVec = ZERO_EPOCHS,
     barrier_tracker: ConcurrentBarrierTracker = .{},
     inflight: [INFLIGHT_RING_LEN]InflightCb = @splat(.{}),
-    completed_epoch: std.atomic.Value(u64) = .init(0),
-    submitted_epoch: std.atomic.Value(u64) = .init(0),
-    reaped_epoch: u64 = 0,
-    open_epoch_atomic: std.atomic.Value(u64) = .init(0),
-    has_open_cb: std.atomic.Value(bool) = .init(false),
+    completed_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
+    submitted_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
+    reaped_epoch: u64 = EPOCH_NONE,
+    synced_through: u64 = EPOCH_NONE,
+
+    // Completion handler state (leaf lock `handler_mu`; NEVER acquires `mu`).
+    handler_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    handler_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    handled_through: std.atomic.Value(u64) = .init(EPOCH_NONE),
+    handled_slots: [INFLIGHT_RING_LEN]u64 = @splat(EPOCH_NONE),
+    faulted_slots: [INFLIGHT_RING_LEN]u64 = @splat(EPOCH_NONE),
+    handler_ctxs: [INFLIGHT_RING_LEN]HandlerCtx = @splat(.{}),
+    failed_epochs: std.ArrayListUnmanaged(u64) = .empty,
+    failed_count: std.atomic.Value(usize) = .init(0),
+    pending_handlers: std.atomic.Value(u32) = .init(0),
+
+    // Direct-session metadata owned by `ActiveStream` while `open == .external` (`.session`).
+    session_early_kick_dispatches: u32 = 0,
+    session_early_kicked: bool = false,
+    session_total_dispatches: u32 = 0,
+    external_session: ActiveSession = undefined,
 
     fn initInPlace(
         self: *ActiveStream,
@@ -988,7 +1054,7 @@ const ActiveStream = struct {
         dev_raw: *anyopaque,
         queue: ext.Stream,
         owns_queue: bool,
-        residency_queue_raw: *anyopaque,
+        residency_queue_raw: ?*anyopaque,
         event: ext.Event,
         owns_event: bool,
         is_metal: bool,
@@ -998,6 +1064,7 @@ const ActiveStream = struct {
             created_fence = root.backend.metal.fenceCreate(dev_raw) orelse return ext.Error.SharedEventCreateFailed;
         }
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+        self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
         self.stream_id = stream_id;
         self.queue = queue;
         self.owns_queue = owns_queue;
@@ -1007,10 +1074,10 @@ const ActiveStream = struct {
         self.is_metal = is_metal;
         self.fence = created_fence;
         self.has_prev_fence = false;
-        self.next_epoch_counter = .init(0);
-        self.open_cb = null;
-        self.open_enc = null;
-        self.open_epoch = 0;
+        self.next_epoch_counter = .init(EPOCH_NONE);
+        self.open = .none;
+        self.open_epoch = .init(EPOCH_NONE);
+        self.next_hold_token = 0;
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
@@ -1027,17 +1094,34 @@ const ActiveStream = struct {
         self.barrier_tracker.reads_len = 0;
         self.barrier_tracker.barrier_count = 0;
         @memset(&self.inflight, .{});
-        self.completed_epoch = .init(0);
-        self.submitted_epoch = .init(0);
-        self.reaped_epoch = 0;
-        self.open_epoch_atomic = .init(0);
-        self.has_open_cb = .init(false);
+        self.completed_epoch = .init(EPOCH_NONE);
+        self.submitted_epoch = .init(EPOCH_NONE);
+        self.reaped_epoch = EPOCH_NONE;
+        self.synced_through = EPOCH_NONE;
+        self.handler_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+        self.handler_cv = std.c.PTHREAD_COND_INITIALIZER;
+        self.handled_through = .init(EPOCH_NONE);
+        @memset(&self.handled_slots, EPOCH_NONE);
+        @memset(&self.faulted_slots, EPOCH_NONE);
+        @memset(&self.handler_ctxs, .{});
+        self.failed_epochs = .empty;
+        self.failed_count = .init(0);
+        self.pending_handlers = .init(0);
+        self.session_early_kick_dispatches = 0;
+        self.session_early_kicked = false;
+        self.session_total_dispatches = 0;
     }
 
     fn deinit(self: *ActiveStream) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
-        self.syncLocked() catch {};
+        self.syncTerminalLocked();
         _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        // R2-3: wait until every installed completion handler has finished its last action
+        // and `handled_through` has reached the last committed epoch before destroying event/stream.
+        self.waitForAllHandlersDrained();
+
+        self.failed_epochs.deinit(std.heap.c_allocator);
         if (self.fence) |f| {
             root.backend.metal.fenceRelease(f);
             self.fence = null;
@@ -1051,39 +1135,345 @@ const ActiveStream = struct {
             self.queue.deinit();
             self.owns_queue = false;
         }
+        _ = std.c.pthread_cond_destroy(&self.handler_cv);
+        _ = std.c.pthread_mutex_destroy(&self.handler_mu);
+        _ = std.c.pthread_cond_destroy(&self.open_cv);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
+    // ── Single-owner primitive writers (guarded by zigcheck row A4A-7) ───────
+
+    /// Only called under `self.mu` by `openEagerLocked`, `openExternalLocked`, and `replaceExternalLocked`.
     fn nextEpoch(self: *ActiveStream) u64 {
         return self.next_epoch_counter.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn setOpenSlotLocked(self: *ActiveStream, slot: OpenSlot) void {
+        self.open = slot;
+        const ep: u64 = switch (slot) {
+            .none => EPOCH_NONE,
+            .eager => |h| h.epoch,
+            .external => |e| e.h.epoch,
+        };
+        self.open_epoch.store(ep, .release);
+    }
+
+    fn clearOpenSlotLocked(self: *ActiveStream) void {
+        self.open = .none;
+        self.open_epoch.store(EPOCH_NONE, .release);
+    }
+
+    fn currentOpenEpochFast(self: *const ActiveStream) u64 {
+        return self.open_epoch.load(.acquire);
+    }
+
+    fn openEpochLocked(self: *const ActiveStream) u64 {
+        return switch (self.open) {
+            .none => EPOCH_NONE,
+            .eager => |h| h.epoch,
+            .external => |e| e.h.epoch,
+        };
+    }
+
+    fn activeEncoderLocked(self: *ActiveStream) *ext.Encoder {
+        return switch (self.open) {
+            .eager => |*h| &h.enc,
+            .external => |*e| &e.h.enc,
+            .none => unreachable,
+        };
+    }
+
+    fn isOpenLocked(self: *const ActiveStream) bool {
+        return self.open != .none;
+    }
+
+    fn isEagerOpenLocked(self: *const ActiveStream) bool {
+        return self.open == .eager;
+    }
+
+    fn bindExternalSessionLocked(
+        self: *ActiveStream,
+        ctx: *root.Context,
+        arena: ?*ext.Arena,
+        token: u64,
+    ) *ActiveSession {
+        const ext_slot = &self.open.external;
+        self.external_session = .{
+            .ctx = ctx,
+            .arena = arena,
+            .enc = &ext_slot.h.enc,
+            .record_only = false,
+            .non_recordable = false,
+            .barrier_tracker = &self.barrier_tracker,
+            .direct_stream = self,
+            .direct_token = token,
+        };
+        return &self.external_session;
+    }
+
+    fn externalDispatchCount(self: *ActiveStream, token: u64, fallback: u32) u32 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return switch (self.open) {
+            .external => |e| if (e.token == token) self.session_total_dispatches + e.h.enc.dispatch_count else fallback,
+            .none, .eager => fallback,
+        };
+    }
+
+    fn externalBarrierCount(self: *ActiveStream, token: u64, fallback: u32) u32 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return switch (self.open) {
+            .external => |e| if (e.token == token) self.barrier_tracker.barrier_count else fallback,
+            .none, .eager => fallback,
+        };
+    }
+
+    fn advanceCompletedEpoch(self: *ActiveStream, ep: u64) void {
+        if (ep > EPOCH_NONE) {
+            _ = self.completed_epoch.fetchMax(ep, .acq_rel);
+        }
+    }
+
+    fn completedEpochFast(self: *const ActiveStream) u64 {
+        return self.completed_epoch.load(.acquire);
     }
 
     fn effectiveCompletedEpoch(self: *const ActiveStream) u64 {
         return @max(self.completed_epoch.load(.acquire), self.event.signaledValue());
     }
 
-    fn isEpochCompleted(self: *ActiveStream, target_epoch: u64) bool {
-        if (target_epoch == 0) return true;
-        if (target_epoch <= self.completed_epoch.load(.acquire)) return true;
-        // Fast-return false for arrays written in the still-open (unsubmitted) CB without
-        // paying an Obj-C `[MTLSharedEvent signaledValue]` call (e.g. `round_writes.put`).
-        const open_ep = self.open_epoch_atomic.load(.acquire);
-        if (open_ep != 0 and target_epoch >= open_ep) return false;
-        const hw = self.event.signaledValue();
-        if (hw > 0) self.advanceCompletedEpoch(hw);
-        return target_epoch <= hw;
-    }
-
-    fn advanceCompletedEpoch(self: *ActiveStream, ep: u64) void {
-        if (ep > 0) {
-            _ = self.completed_epoch.fetchMax(ep, .acq_rel);
+    /// Single owner for CPU-signalling `self.event` (R2-1: only called once every epoch < `ep` is terminal).
+    fn signalEventCpuOwner(self: *ActiveStream, ep: u64) void {
+        if (ep > EPOCH_NONE) {
+            self.event.signalCpu(ep);
+            self.advanceCompletedEpoch(ep);
         }
     }
 
+    /// Single owner for encoding a GPU shared-event signal onto a command buffer.
+    fn encodeSignalEventOwner(self: *ActiveStream, cb: ext.CommandBuffer, ep: u64) ext.Error!void {
+        try cb.signalSharedEvent(self.event, ep);
+    }
+
+    /// Hook points for Area 1 PR 2 session ref acquire/release (single plug-in site).
+    inline fn onExternalSessionAcquired(_: *ActiveStream) ext.Error!void {}
+    inline fn onExternalSessionReleased(_: *ActiveStream) void {}
+
+    // ── Completion handler & two facts: "terminal through E" and "E succeeded" ─
+
+    fn onCmdBufCompleted(ctx_raw: ?*anyopaque, status: c_int) callconv(.c) void {
+        const hctx: *HandlerCtx = @ptrCast(@alignCast(ctx_raw orelse return));
+        const st = hctx.stream orelse return;
+        const ep = hctx.epoch;
+        st.completeEpoch(ep, status == 0, true);
+    }
+
+    /// Insert `ep` into the sorted ascending `failed_epochs` list under `handler_mu`.
+    fn recordFailedEpochLocked(self: *ActiveStream, ep: u64) void {
+        if (ep == EPOCH_NONE) return;
+        const items = self.failed_epochs.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid] < ep) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < items.len and items[lo] == ep) return;
+        self.failed_epochs.insert(std.heap.c_allocator, lo, ep) catch {
+            // Even on OOM, bump failed_count so readers never falsely report success.
+            _ = self.failed_count.fetchAdd(1, .release);
+            return;
+        };
+        _ = self.failed_count.fetchAdd(1, .release);
+    }
+
+    fn recordFailedEpoch(self: *ActiveStream, ep: u64) void {
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        self.recordFailedEpochLocked(ep);
+    }
+
+    /// Lock-free fast path (D2): returns `false` without locking when `failed_count == 0`.
+    fn isEpochFailed(self: *ActiveStream, ep: u64) bool {
+        if (ep == EPOCH_NONE) return false;
+        if (self.failed_count.load(.acquire) == 0) return false;
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        const items = self.failed_epochs.items;
+        if (items.len == 0) {
+            // OOM fallback: failed_count > 0 but list could not record exact epoch -> fail closed.
+            return true;
+        }
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid] < ep) {
+                lo = mid + 1;
+            } else if (items[mid] > ep) {
+                hi = mid;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// True iff any epoch in `(lo_exclusive, hi_inclusive]` failed.
+    fn hasFailedInRange(self: *ActiveStream, lo_exclusive: u64, hi_inclusive: u64) bool {
+        if (hi_inclusive <= lo_exclusive) return false;
+        if (self.failed_count.load(.acquire) == 0) return false;
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        const items = self.failed_epochs.items;
+        if (items.len == 0) return true;
+        // Binary search for first element > lo_exclusive.
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid] <= lo_exclusive) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo < items.len and items[lo] <= hi_inclusive;
+    }
+
+    /// Records completion of epoch `ep` (`ok == true` for success, `false` for GPU fault/abort),
+    /// advances `handled_through` over the contiguous prefix (R2-2), and CPU-signals any faulted
+    /// epoch in that prefix strictly AFTER every earlier epoch is terminal/handled (R2-1, G015).
+    /// Takes ONLY the leaf lock `handler_mu` (never `self.mu`).
+    fn completeEpoch(self: *ActiveStream, ep: u64, ok: bool, from_handler: bool) void {
+        var to_cpu_signal: u64 = EPOCH_NONE;
+        {
+            _ = std.c.pthread_mutex_lock(&self.handler_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+
+            const cur_ht = self.handled_through.load(.acquire);
+            const slot_idx: usize = @intCast(ep & INFLIGHT_RING_MASK);
+            const already_handled = (ep == EPOCH_NONE or ep <= cur_ht or self.handled_slots[slot_idx] == ep);
+            if (!already_handled) {
+                if (!ok) {
+                    self.recordFailedEpochLocked(ep);
+                    self.faulted_slots[slot_idx] = ep;
+                }
+                self.handled_slots[slot_idx] = ep;
+
+                var next_ht = cur_ht;
+                while (true) {
+                    const cand = next_ht + 1;
+                    const cidx: usize = @intCast(cand & INFLIGHT_RING_MASK);
+                    if (self.handled_slots[cidx] != cand) break;
+                    self.handled_slots[cidx] = EPOCH_NONE;
+                    if (self.faulted_slots[cidx] == cand) {
+                        self.faulted_slots[cidx] = EPOCH_NONE;
+                        to_cpu_signal = cand;
+                    }
+                    next_ht = cand;
+                }
+                if (next_ht > cur_ht) {
+                    self.handled_through.store(next_ht, .release);
+                }
+            } else if (!ok and ep != EPOCH_NONE) {
+                self.recordFailedEpochLocked(ep);
+            }
+            if (!from_handler) {
+                _ = std.c.pthread_cond_broadcast(&self.handler_cv);
+            }
+        }
+
+        // Perform CPU-signal BEFORE decrementing `pending_handlers` so `deinit()` waiting on
+        // `pending_handlers == 0` never destroys `self.event` while this handler touches it.
+        if (to_cpu_signal > EPOCH_NONE) {
+            self.signalEventCpuOwner(to_cpu_signal);
+        }
+
+        if (from_handler) {
+            _ = std.c.pthread_mutex_lock(&self.handler_mu);
+            _ = self.pending_handlers.fetchSub(1, .acq_rel);
+            _ = std.c.pthread_cond_broadcast(&self.handler_cv);
+            _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        }
+    }
+
+    fn waitUntilHandled(self: *ActiveStream, target_epoch: u64) void {
+        if (target_epoch == EPOCH_NONE) return;
+        if (self.handled_through.load(.acquire) >= target_epoch) return;
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        while (self.handled_through.load(.acquire) < target_epoch) {
+            _ = std.c.pthread_cond_wait(&self.handler_cv, &self.handler_mu);
+        }
+    }
+
+    fn waitForAllHandlersDrained(self: *ActiveStream) void {
+        const last_sub = self.submitted_epoch.load(.acquire);
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        while (self.pending_handlers.load(.acquire) > 0 or self.handled_through.load(.acquire) < last_sub) {
+            _ = std.c.pthread_cond_wait(&self.handler_cv, &self.handler_mu);
+        }
+    }
+
+    /// Fact 1 ("terminal through E"): event value >= E. Dense by E1/E2 and never ahead of a
+    /// running epoch by R2-1. Used by pool, const rings, deferred frees, and release paths.
+    fn isEpochTerminal(self: *ActiveStream, target_epoch: u64) bool {
+        if (target_epoch == EPOCH_NONE) return true;
+        if (target_epoch <= self.completedEpochFast()) return true;
+        const open_ep = self.currentOpenEpochFast();
+        if (open_ep != EPOCH_NONE and target_epoch >= open_ep) return false;
+        const hw = self.event.signaledValue();
+        if (hw > EPOCH_NONE) self.advanceCompletedEpoch(hw);
+        return target_epoch <= hw;
+    }
+
+    /// Alias kept for existing terminal-fact readers (pool, const rings, cross-stream waits).
+    fn isEpochCompleted(self: *ActiveStream, target_epoch: u64) bool {
+        return self.isEpochTerminal(target_epoch);
+    }
+
+    /// Fact 2 ("E succeeded"): `handled_through >= E` and `E` is not in `failed_epochs`.
+    /// Used by host reads (`ensureHostReadable`, `mlx_array_eval`, `mlx_synchronize`, scalar reads).
+    fn isEpochSucceeded(self: *ActiveStream, target_epoch: u64) bool {
+        if (target_epoch == EPOCH_NONE) return true;
+        if (self.handled_through.load(.acquire) < target_epoch) return false;
+        return !self.isEpochFailed(target_epoch);
+    }
+
     fn reapCompletedSlotsLocked(self: *ActiveStream, completed_ep: u64) void {
+        const ht = self.handled_through.load(.acquire);
+        // For non-handler backends (CUDA / old plugins), reap completed slots in strict ascending
+        // epoch order so `handled_through` advances contiguously and R2-1 order is preserved.
+        if (completed_ep > ht) {
+            var ep = ht + 1;
+            while (ep <= completed_ep) : (ep += 1) {
+                const slot_idx: usize = @intCast(ep & INFLIGHT_RING_MASK);
+                const slot = &self.inflight[slot_idx];
+                if (slot.cb) |cb_val| {
+                    if (!slot.has_handler and slot.epoch == ep) {
+                        var wait_cb = cb_val;
+                        slot.* = .{};
+                        if (wait_cb.wait()) |_| {
+                            self.completeEpoch(ep, true, false);
+                        } else |_| {
+                            self.completeEpoch(ep, false, false);
+                        }
+                    }
+                }
+            }
+        }
+        const cur_ht = self.handled_through.load(.acquire);
         for (&self.inflight) |*slot| {
             if (slot.cb) |cb_val| {
-                if (slot.epoch <= completed_ep) {
+                // Only reap handler-backed slots once BOTH terminal and handled (handler done with HandlerCtx).
+                if (slot.has_handler and slot.epoch <= completed_ep and slot.epoch <= cur_ht) {
                     var rel_cb = cb_val;
                     slot.* = .{};
                     rel_cb.release();
@@ -1106,67 +1496,68 @@ const ActiveStream = struct {
         }
     }
 
-    fn waitPrevFence(self: *ActiveStream, enc: *const ext.Encoder) void {
-        if (self.fence == null) return;
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        self.waitPrevFenceLocked(enc);
+    /// D1 exclusive hold wait under `self.mu`: blocks another thread while `self.open` is `.external`.
+    fn waitWhileOtherThreadHoldsExternalLocked(self: *ActiveStream) void {
+        const me = std.Thread.getCurrentId();
+        while (true) {
+            switch (self.open) {
+                .external => |e| {
+                    if (e.thread == me) return;
+                    _ = std.c.pthread_cond_wait(&self.open_cv, &self.mu);
+                },
+                .none, .eager => return,
+            }
+        }
     }
 
-    fn ensureOpenLocked(self: *ActiveStream) ext.Error!void {
-        if (self.open_cb != null) return;
-        var cb = try ext.CommandBuffer.begin(self.queue, isUnretainedCbEnabled());
-        errdefer cb.release();
-        const use_concurrent = isConcurrentEncoderEnabled();
-        const enc = if (use_concurrent)
-            try cb.beginComputeConcurrent()
-        else
-            try cb.beginCompute();
-        self.waitPrevFenceLocked(&enc);
-        self.open_cb = cb;
-        self.open_enc = enc;
-        self.open_epoch = self.nextEpoch();
-        self.open_epoch_atomic.store(self.open_epoch, .release);
-        self.pending_dispatches = 0;
-        self.cb_has_heavy_op = false;
-        self.cb_has_graph_replay = false;
-        self.barrier_tracker.enabled = use_concurrent or (self.fence != null);
-        self.barrier_tracker.reset();
-        self.has_open_cb.store(true, .release);
-    }
+    /// Unified `openEager` (replaces both `ensureOpenLocked` and `ensureOpenWithWaitsLocked`).
+    /// Open-slot table:
+    /// - `none` -> `eager(n+1)`
+    /// - `eager(e)` -> same (or flushes `e` first if cross-stream `waits` need new GPU waits)
+    /// - `external(e, t)` by `t` -> same (encodes into the caller's active external session)
+    /// - `external(e, t)` by another thread -> waits on `open_cv` until `none` (D1)
+    fn openEagerLocked(self: *ActiveStream, rt_opt: ?*Runtime, waits: EpochVec) ext.Error!void {
+        self.waitWhileOtherThreadHoldsExternalLocked();
 
-    /// Opens (or keeps) the active CB on this stream, inserting GPU-side `encodeWaitForEvent`
-    /// for any uncompleted cross-stream dependencies in `waits` that exceed `self.waited_epochs`.
-    /// When new cross-stream waits are required and a CB is already open, flushes the open CB
-    /// first so pre-wait dispatches launch immediately and wait events always precede the encoder.
-    fn ensureOpenWithWaitsLocked(self: *ActiveStream, rt: *Runtime, waits: EpochVec) ext.Error!void {
+        if (self.open == .external) {
+            // Same thread holds `external`: encode directly into the open session encoder.
+            return;
+        }
+
         var eff_waits: EpochVec = ZERO_EPOCHS;
         var need_any = false;
-        inline for (0..MAX_GPU_STREAMS) |k| {
-            if (k != self.stream_id and waits[k] > self.waited_epochs[k]) {
-                if (k == 0 or rt.stream_ready[k].load(.acquire)) {
-                    if (!rt.streams[k].isEpochCompleted(waits[k])) {
-                        eff_waits[k] = waits[k];
-                        need_any = true;
+        if (rt_opt) |rt| {
+            inline for (0..MAX_GPU_STREAMS) |k| {
+                if (k != self.stream_id and waits[k] > self.waited_epochs[k]) {
+                    if (k == 0 or rt.stream_ready[k].load(.acquire)) {
+                        if (!rt.streams[k].isEpochTerminal(waits[k])) {
+                            eff_waits[k] = waits[k];
+                            need_any = true;
+                        }
                     }
                 }
             }
         }
-        if (!need_any) {
-            return self.ensureOpenLocked();
+
+        if (!need_any and self.open == .eager) return;
+
+        if (need_any and self.open == .eager) {
+            try self.flushEagerLocked();
         }
-        if (self.open_cb != null) {
-            try self.flushAsyncLocked();
-        }
+
         var cb = try ext.CommandBuffer.begin(self.queue, isUnretainedCbEnabled());
         errdefer cb.release();
+
         var next_waited = self.waited_epochs;
-        inline for (0..MAX_GPU_STREAMS) |k| {
-            if (eff_waits[k] > 0) {
-                try cb.waitSharedEvent(rt.streams[k].event, eff_waits[k]);
-                next_waited[k] = eff_waits[k];
+        if (rt_opt) |rt| {
+            inline for (0..MAX_GPU_STREAMS) |k| {
+                if (eff_waits[k] > EPOCH_NONE) {
+                    try cb.waitSharedEvent(rt.streams[k].event, eff_waits[k]);
+                    next_waited[k] = eff_waits[k];
+                }
             }
         }
+
         const use_concurrent = isConcurrentEncoderEnabled();
         const enc = if (use_concurrent)
             try cb.beginComputeConcurrent()
@@ -1174,16 +1565,273 @@ const ActiveStream = struct {
             try cb.beginCompute();
         self.waitPrevFenceLocked(&enc);
         self.waited_epochs = next_waited;
-        self.open_cb = cb;
-        self.open_enc = enc;
-        self.open_epoch = self.nextEpoch();
-        self.open_epoch_atomic.store(self.open_epoch, .release);
+        const ep = self.nextEpoch();
+        self.setOpenSlotLocked(.{ .eager = .{
+            .cb = cb,
+            .enc = enc,
+            .epoch = ep,
+            .use_concurrent = use_concurrent,
+        } });
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
-        self.barrier_tracker.enabled = use_concurrent or (self.fence != null);
+        self.barrier_tracker.enabled = barrierTrackingEnabled(use_concurrent, self.fence != null);
         self.barrier_tracker.reset();
-        self.has_open_cb.store(true, .release);
+    }
+
+    /// Open-slot event `openExternal(kind)`:
+    /// - `none` -> `external(n+1, me, kind, token)`
+    /// - `eager(e)` -> flush `e`, then `external(e+1, me, kind, token)`
+    /// - `external(e, me)` -> refused `UnsupportedOperation` (S02)
+    /// - `external(e, other)` -> waits on `open_cv` until `none` (D1)
+    fn openExternal(
+        self: *ActiveStream,
+        kind: ExternalKind,
+        use_concurrent: bool,
+        early_kick_dispatches: u32,
+    ) ext.Error!u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.openExternalLocked(kind, use_concurrent, early_kick_dispatches);
+    }
+
+    fn openExternalLocked(
+        self: *ActiveStream,
+        kind: ExternalKind,
+        use_concurrent: bool,
+        early_kick_dispatches: u32,
+    ) ext.Error!u64 {
+        const me = std.Thread.getCurrentId();
+        while (true) {
+            switch (self.open) {
+                .none => break,
+                .eager => {
+                    try self.flushEagerLocked();
+                    if (comptime @import("builtin").is_test) {
+                        if (g_test_after_flush_hook) |hook| hook(self.stream_id);
+                    }
+                },
+                .external => |e| {
+                    if (e.thread == me) return ext.Error.UnsupportedOperation; // S02
+                    _ = std.c.pthread_cond_wait(&self.open_cv, &self.mu); // D1
+                },
+            }
+        }
+
+        try self.onExternalSessionAcquired();
+        errdefer self.onExternalSessionReleased();
+
+        var cb = try ext.CommandBuffer.begin(self.queue, isUnretainedCbEnabled());
+        errdefer cb.release();
+        const enc = if (use_concurrent)
+            try cb.beginComputeConcurrent()
+        else
+            try cb.beginCompute();
+        self.waitPrevFenceLocked(&enc);
+
+        const ep = self.nextEpoch();
+        self.next_hold_token += 1;
+        if (self.next_hold_token == 0) self.next_hold_token = 1;
+        const token = self.next_hold_token;
+
+        self.setOpenSlotLocked(.{ .external = .{
+            .h = .{
+                .cb = cb,
+                .enc = enc,
+                .epoch = ep,
+                .use_concurrent = use_concurrent,
+            },
+            .thread = me,
+            .kind = kind,
+            .token = token,
+        } });
+        self.session_early_kick_dispatches = early_kick_dispatches;
+        self.session_early_kicked = false;
+        self.session_total_dispatches = 0;
+        self.barrier_tracker.enabled = barrierTrackingEnabled(use_concurrent, self.fence != null);
+        self.barrier_tracker.reset();
+        self.barrier_tracker.barrier_count = 0;
+        return token;
+    }
+
+    fn verifyExternalTokenLocked(self: *const ActiveStream, token: u64) ext.Error!void {
+        if (token == 0) return ext.Error.UnsupportedOperation;
+        switch (self.open) {
+            .external => |e| {
+                if (e.token != token or e.thread != std.Thread.getCurrentId()) {
+                    return ext.Error.UnsupportedOperation;
+                }
+            },
+            .none, .eager => return ext.Error.UnsupportedOperation,
+        }
+    }
+
+    /// Commits current external epoch `e` (optionally waiting for completion) and immediately
+    /// opens replacement external epoch `e+1` under the same hold `token` (`earlyKick` / `flushInSession`).
+    fn replaceExternalLocked(self: *ActiveStream, token: u64, wait_completed: bool) ext.Error!void {
+        try self.verifyExternalTokenLocked(token);
+        const ext_slot = &self.open.external;
+        const kind = ext_slot.kind;
+        const use_concurrent = ext_slot.h.use_concurrent;
+        const me = ext_slot.thread;
+
+        self.session_total_dispatches += ext_slot.h.enc.dispatch_count;
+        self.updateFenceOnEncoder(&ext_slot.h.enc);
+        ext_slot.h.enc.end();
+        var cur_cb = ext_slot.h.cb.take();
+        const cur_ep = ext_slot.h.epoch;
+
+        // Commit `cur_ep` before allocating `cur_ep + 1`.
+        self.commitAndTrackLocked(&cur_cb, cur_ep) catch |e| {
+            // Current CB could not be committed (already failed+handled inside commitAndTrackLocked).
+            self.clearOpenSlotLocked();
+            self.onExternalSessionReleased();
+            _ = std.c.pthread_cond_broadcast(&self.open_cv);
+            return e;
+        };
+
+        if (wait_completed) {
+            _ = self.makeCommittedEpochTerminalAndHandledLocked(cur_ep, false);
+            self.prefill_early_kicked = false;
+            if (self.isEpochFailed(cur_ep)) {
+                self.clearOpenSlotLocked();
+                self.onExternalSessionReleased();
+                _ = std.c.pthread_cond_broadcast(&self.open_cv);
+                return ext.Error.CommandBufferExecutionFailed;
+            }
+        }
+
+        // Open replacement CB at `cur_ep + 1`.
+        var next_cb = ext.CommandBuffer.begin(self.queue, isUnretainedCbEnabled()) catch |e| {
+            self.clearOpenSlotLocked();
+            self.onExternalSessionReleased();
+            _ = std.c.pthread_cond_broadcast(&self.open_cv);
+            return e;
+        };
+        const next_enc = (if (use_concurrent)
+            next_cb.beginComputeConcurrent()
+        else
+            next_cb.beginCompute()) catch |e| {
+            next_cb.release();
+            self.clearOpenSlotLocked();
+            self.onExternalSessionReleased();
+            _ = std.c.pthread_cond_broadcast(&self.open_cv);
+            return e;
+        };
+        self.waitPrevFenceLocked(&next_enc);
+        const next_ep = self.nextEpoch();
+        self.setOpenSlotLocked(.{ .external = .{
+            .h = .{
+                .cb = next_cb,
+                .enc = next_enc,
+                .epoch = next_ep,
+                .use_concurrent = use_concurrent,
+            },
+            .thread = me,
+            .kind = kind,
+            .token = token,
+        } });
+        self.barrier_tracker.reset();
+        if (kind == .session) {
+            self.external_session.enc = &self.open.external.h.enc;
+        }
+    }
+
+    fn maybeEarlyKickExternal(self: *ActiveStream, token: u64) ext.Error!void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.session_early_kicked or self.session_early_kick_dispatches == 0) return;
+        switch (self.open) {
+            .external => |e| {
+                if (e.token != token) return;
+                if (e.h.enc.dispatch_count < self.session_early_kick_dispatches) return;
+            },
+            .none, .eager => return,
+        }
+        self.session_early_kicked = true;
+        try self.replaceExternalLocked(token, false);
+    }
+
+    fn flushInSessionExternal(self: *ActiveStream, token: u64) ext.Error!void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        try self.replaceExternalLocked(token, true);
+    }
+
+    /// Commits the open `.external` slot (validating `token`) and transitions `open -> .none`.
+    fn commitExternal(self: *ActiveStream, token: u64, wait_completed: bool) ext.Error!struct { committed_epoch: u64, timing: ext.GpuTiming } {
+        var ep: u64 = EPOCH_NONE;
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            try self.verifyExternalTokenLocked(token);
+            const ext_slot = &self.open.external;
+            self.session_total_dispatches += ext_slot.h.enc.dispatch_count;
+            self.updateFenceOnEncoder(&ext_slot.h.enc);
+            ext_slot.h.enc.end();
+            var cb = ext_slot.h.cb.take();
+            ep = ext_slot.h.epoch;
+
+            // Commit BEFORE releasing the open slot so E1 queue order is strict against D1 waiters.
+            self.commitAndTrackLocked(&cb, ep) catch |e| {
+                self.clearOpenSlotLocked();
+                self.onExternalSessionReleased();
+                _ = std.c.pthread_cond_broadcast(&self.open_cv);
+                return e;
+            };
+            self.clearOpenSlotLocked();
+            self.onExternalSessionReleased();
+            _ = std.c.pthread_cond_broadcast(&self.open_cv);
+        }
+
+        if (wait_completed) {
+            const timing = try self.waitForEpochSucceededWithTiming(ep);
+            return .{ .committed_epoch = ep, .timing = timing };
+        }
+        return .{ .committed_epoch = ep, .timing = .{} };
+    }
+
+    /// Commits a queue-ordered, signal-only command buffer for an aborted epoch `ep` so the GPU
+    /// signals `ep` strictly after `ep - 1` completes (R2-1, S07). Returns `true` if committed.
+    fn commitSignalOnlyAbortLocked(self: *ActiveStream, ep: u64) bool {
+        var sig_cb = ext.CommandBuffer.begin(self.queue, true) catch return false;
+        self.commitAndTrackLocked(&sig_cb, ep) catch {
+            // `commitAndTrackLocked` already released `sig_cb` and recorded failure on error.
+            return true;
+        };
+        return true;
+    }
+
+    /// Aborts the open `.external` slot (validating `token`): releases the aborted CB without
+    /// committing its work, records `failed(e)`, preserves R2-1 queue order with a signal-only
+    /// buffer (or waits for `e-1` terminal + handled before CPU-signalling `e`), and transitions
+    /// `open -> .none`.
+    fn abortExternal(self: *ActiveStream, token: u64) ext.Error!void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        try self.verifyExternalTokenLocked(token);
+        const ext_slot = &self.open.external;
+        ext_slot.h.enc.end();
+        var aborted_cb = ext_slot.h.cb.take();
+        const ep = ext_slot.h.epoch;
+        aborted_cb.release();
+
+        // Record failure immediately so any reader observing `ep` sees `failed(ep)` (S07, D2).
+        self.recordFailedEpoch(ep);
+
+        // Preserve R2-1: signal `ep` strictly after `ep - 1` via a queue-ordered signal-only CB;
+        // if that CB cannot be created, make `ep - 1` terminal + handled, then CPU-signal `ep`.
+        if (!self.commitSignalOnlyAbortLocked(ep)) {
+            if (ep > 1) {
+                _ = self.makeCommittedEpochTerminalAndHandledLocked(ep - 1, false);
+            }
+            self.completeEpoch(ep, false, false);
+            _ = self.submitted_epoch.fetchMax(ep, .release);
+        }
+
+        self.clearOpenSlotLocked();
+        self.onExternalSessionReleased();
+        _ = std.c.pthread_cond_broadcast(&self.open_cv);
     }
 
     inline fn currentCbLimit(self: *const ActiveStream) u32 {
@@ -1199,50 +1847,82 @@ const ActiveStream = struct {
         return self.max_dispatches_per_cb;
     }
 
-    fn commitAndTrackLocked(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!void {
-        var cb = cb_ptr.*;
-        cb_ptr.raw = null;
+    /// Wait for an occupied ring slot `old_ep` to become BOTH terminal and handled before reusing
+    /// `slot_idx`. On S05 (faulted old buffer in busy slot), records `failed(old_ep)` and NEVER
+    /// drops the new command buffer.
+    fn drainBusyRingSlotLocked(self: *ActiveStream, slot_idx: usize) void {
+        if (self.inflight[slot_idx].cb != null) {
+            const old_ep = self.inflight[slot_idx].epoch;
+            _ = self.makeCommittedEpochTerminalAndHandledLocked(old_ep, false);
+        }
+    }
 
-        cb.signalSharedEvent(self.event, ep) catch |e| {
+    /// The owner's ONLY commit path (§3):
+    /// 1. Drain busy ring slot `slot_idx` (S05: never drop the new CB).
+    /// 2. Install the completed handler (`qs_cmdbuf_add_completed_handler` on Metal; null fallback on plugins/CUDA).
+    /// 3. Encode `signal(ep)` + commit residency.
+    /// 4. Commit async + place in inflight ring.
+    fn commitAndTrackLocked(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!void {
+        var cb = cb_ptr.take();
+        const slot_idx: usize = @intCast(ep & INFLIGHT_RING_MASK);
+
+        // 1. Drain any earlier occupant of `slot_idx` so `handler_ctxs[slot_idx]` is 100% idle.
+        self.drainBusyRingSlotLocked(slot_idx);
+
+        // 2. Install completed handler BEFORE commit (while CB is still `.recording`).
+        self.handler_ctxs[slot_idx] = .{ .stream = self, .epoch = ep };
+        const has_handler = cb.addCompletedHandler(onCmdBufCompleted, &self.handler_ctxs[slot_idx]) catch |e| {
             cb.release();
+            if (ep > 1) {
+                _ = self.makeCommittedEpochTerminalAndHandledLocked(ep - 1, false);
+            }
+            self.completeEpoch(ep, false, false);
+            _ = self.submitted_epoch.fetchMax(ep, .release);
             return e;
         };
-        // Commit any batched residency additions once per command buffer (2-ns no-op when clean).
+
+        // 3. Encode GPU `signal(ep)` + commit residency.
+        self.encodeSignalEventOwner(cb, ep) catch |e| {
+            cb.release();
+            if (ep > 1) {
+                _ = self.makeCommittedEpochTerminalAndHandledLocked(ep - 1, false);
+            }
+            self.completeEpoch(ep, false, false);
+            _ = self.submitted_epoch.fetchMax(ep, .release);
+            return e;
+        };
         if (self.is_metal) {
             if (self.residency_queue_raw) |rq| {
                 root.backend.metal.commitResidency(rq);
             }
         }
 
-        const slot_idx: usize = @intCast(ep & INFLIGHT_RING_MASK);
-        if (self.inflight[slot_idx].cb) |old_cb_val| {
-            var old_cb = old_cb_val;
-            const old_ep = self.inflight[slot_idx].epoch;
-            self.inflight[slot_idx] = .{};
-            if (!self.isEpochCompleted(old_ep)) {
-                _ = old_cb.wait() catch |e| {
-                    cb.release();
-                    return e;
-                };
-                self.advanceCompletedEpoch(old_ep);
-            } else {
-                old_cb.release();
-            }
+        // 4. Commit async and record in inflight ring.
+        if (has_handler) {
+            _ = self.pending_handlers.fetchAdd(1, .acq_rel);
         }
-
         cb.commitAsync() catch |e| {
+            if (has_handler) {
+                _ = std.c.pthread_mutex_lock(&self.handler_mu);
+                _ = self.pending_handlers.fetchSub(1, .acq_rel);
+                _ = std.c.pthread_cond_broadcast(&self.handler_cv);
+                _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+            }
             cb.release();
+            if (ep > 1) {
+                _ = self.makeCommittedEpochTerminalAndHandledLocked(ep - 1, false);
+            }
+            self.completeEpoch(ep, false, false);
+            _ = self.submitted_epoch.fetchMax(ep, .release);
             return e;
         };
+
         if (self.fence != null) {
             self.has_prev_fence = true;
         }
-        self.inflight[slot_idx] = .{ .epoch = ep, .cb = cb };
+        self.inflight[slot_idx] = .{ .epoch = ep, .cb = cb, .has_handler = has_handler };
         _ = self.submitted_epoch.fetchMax(ep, .release);
-        // Reap any already-completed MTLCommandBuffers immediately on commit: retained CBs hold
-        // strong references to every MTLBuffer they touched until `[cb release]`, so leaving
-        // completed CBs unreaped across the 128-slot ring zombie-retains tens of GB of evicted
-        // KV-growth and QSA slabs during 512K/1M async prefill.
+
         const hw_done = self.event.signaledValue();
         if (hw_done > self.reaped_epoch) {
             self.advanceCompletedEpoch(hw_done);
@@ -1251,125 +1931,88 @@ const ActiveStream = struct {
         }
     }
 
-    fn flushAsyncLocked(self: *ActiveStream) ext.Error!void {
-        if (self.open_cb == null) return;
-        if (self.open_enc) |*enc| {
-            self.updateFenceOnEncoder(enc);
-            enc.end();
-            self.open_enc = null;
-        }
-        var cb = self.open_cb.?;
-        self.open_cb = null;
-        self.open_epoch_atomic.store(0, .release);
-        self.has_open_cb.store(false, .release);
-        const ep = self.open_epoch;
-        const was_heavy = self.cb_has_heavy_op;
-        self.pending_dispatches = 0;
-        self.cb_has_heavy_op = false;
-        self.cb_has_graph_replay = false;
-        if (was_heavy) {
-            self.prefill_early_kicked = true;
-        }
-        self.barrier_tracker.reset();
-        self.barrier_tracker.barrier_count = 0;
-        try self.commitAndTrackLocked(&cb, ep);
-    }
-
-    fn submitExternalAsync(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        try self.commitAndTrackLocked(cb_ptr, ep);
-    }
-
-    fn submitExternalAndWait(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!ext.GpuTiming {
-        var cb = cb_ptr.*;
-        cb_ptr.raw = null;
-        {
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            defer _ = std.c.pthread_mutex_unlock(&self.mu);
-            cb.signalSharedEvent(self.event, ep) catch |e| {
-                cb.release();
-                return e;
-            };
-            if (self.is_metal) {
-                if (self.residency_queue_raw) |rq| {
-                    root.backend.metal.commitResidency(rq);
+    /// Flushes ONLY an `.eager` open slot (`none` and `.external` are no-ops per open-slot table).
+    fn flushEagerLocked(self: *ActiveStream) ext.Error!void {
+        switch (self.open) {
+            .none, .external => return,
+            .eager => |*h| {
+                self.updateFenceOnEncoder(&h.enc);
+                h.enc.end();
+                var cb = h.cb.take();
+                const ep = h.epoch;
+                self.clearOpenSlotLocked();
+                const was_heavy = self.cb_has_heavy_op;
+                self.pending_dispatches = 0;
+                self.cb_has_heavy_op = false;
+                self.cb_has_graph_replay = false;
+                if (was_heavy) {
+                    self.prefill_early_kicked = true;
                 }
-            }
-            cb.commitAsync() catch |e| {
-                cb.release();
-                return e;
-            };
-            _ = self.submitted_epoch.fetchMax(ep, .release);
-            if (self.fence != null) {
-                self.has_prev_fence = true;
-            }
+                self.barrier_tracker.reset();
+                self.barrier_tracker.barrier_count = 0;
+                try self.commitAndTrackLocked(&cb, ep);
+            },
         }
-        const timing = try cb.wait();
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    fn drainAllInflightTerminalLocked(self: *ActiveStream) void {
+        const last_sub = self.submitted_epoch.load(.acquire);
+        if (last_sub > EPOCH_NONE) {
+            _ = self.makeCommittedEpochTerminalAndHandledLocked(last_sub, false);
+        }
+    }
+
+    /// Drains eager + inflight CBs to terminal + handled without swallowing wait failures.
+    fn syncTerminalLocked(self: *ActiveStream) void {
+        self.flushEagerLocked() catch |e| {
+            recordError(@errorName(e));
+        };
         self.prefill_early_kicked = false;
-        self.advanceCompletedEpoch(ep);
-        self.reapCompletedSlotsLocked(ep);
-        if (ep > self.reaped_epoch) self.reaped_epoch = ep;
-        return timing;
-    }
-
-    fn drainAllInflightLocked(self: *ActiveStream) ext.Error!void {
-        var first_err: ?ext.Error = null;
-        while (true) {
-            var min_idx: ?usize = null;
-            var min_ep: u64 = std.math.maxInt(u64);
-            for (&self.inflight, 0..) |*slot, idx| {
-                if (slot.cb != null and slot.epoch < min_ep) {
-                    min_ep = slot.epoch;
-                    min_idx = idx;
-                }
-            }
-            const idx = min_idx orelse break;
-            var wait_cb = self.inflight[idx].cb.?;
-            const ep = self.inflight[idx].epoch;
-            self.inflight[idx] = .{};
-            _ = wait_cb.wait() catch |e| {
-                if (first_err == null) first_err = e;
-                continue;
-            };
-            self.advanceCompletedEpoch(ep);
-        }
-        if (first_err) |e| return e;
+        self.drainAllInflightTerminalLocked();
     }
 
     fn syncLocked(self: *ActiveStream) ext.Error!void {
-        try self.flushAsyncLocked();
+        const prev_synced = self.synced_through;
+        try self.flushEagerLocked();
         self.prefill_early_kicked = false;
-        try self.drainAllInflightLocked();
+        self.drainAllInflightTerminalLocked();
+        const target_ep = self.submitted_epoch.load(.acquire);
+        self.synced_through = target_ep;
+        if (self.hasFailedInRange(prev_synced, target_ep)) {
+            return ext.Error.CommandBufferExecutionFailed;
+        }
     }
 
     fn flushAsync(self: *ActiveStream) ext.Error!void {
-        if (!self.has_open_cb.load(.acquire)) return;
+        if (self.currentOpenEpochFast() == EPOCH_NONE) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        try self.flushAsyncLocked();
+        try self.flushEagerLocked();
     }
 
     fn flushAsyncIfEpoch(self: *ActiveStream, target_epoch: u64) ext.Error!void {
-        if (target_epoch == 0) return;
-        if (!self.has_open_cb.load(.acquire)) return;
-        if (self.isEpochCompleted(target_epoch)) return;
+        if (target_epoch == EPOCH_NONE) return;
+        if (self.currentOpenEpochFast() == EPOCH_NONE) return;
+        if (self.isEpochTerminal(target_epoch)) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (self.open_cb != null and target_epoch >= self.open_epoch) {
-            try self.flushAsyncLocked();
+        switch (self.open) {
+            .eager => |h| {
+                if (target_epoch >= h.epoch) {
+                    try self.flushEagerLocked();
+                }
+            },
+            .none, .external => {},
         }
     }
 
     fn flushAsyncIfAtLeast(self: *ActiveStream, min_dispatches: u32) ext.Error!void {
-        if (!self.has_open_cb.load(.acquire)) return;
+        if (self.currentOpenEpochFast() == EPOCH_NONE) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (self.open_cb == null) return;
+        if (self.open != .eager) return;
         if (self.pending_dispatches >= min_dispatches) {
-            try self.flushAsyncLocked();
+            try self.flushEagerLocked();
         }
     }
 
@@ -1379,116 +2022,189 @@ const ActiveStream = struct {
         try self.syncLocked();
     }
 
+    fn syncTerminal(self: *ActiveStream) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.syncTerminalLocked();
+    }
+
     fn syncAll(self: *ActiveStream) ext.Error!void {
         return self.sync();
     }
 
-    fn waitForEpoch(self: *ActiveStream, target_epoch: u64) ext.Error!void {
-        if (target_epoch == 0) return;
-        if (self.isEpochCompleted(target_epoch)) return;
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (self.isEpochCompleted(target_epoch)) return;
-        // Always flush any open CB before blocking on an earlier epoch: otherwise the CPU holds
-        // `self.open_cb` open and unsubmitted across `wait_cb.wait()` (e.g. waiting on overlapped
-        // DFlash2 draft while `commitRound` sits unsubmitted), leaving a ~0.45 ms dead GPU bubble.
-        if (self.open_cb != null) {
-            try self.flushAsyncLocked();
-        }
-        if (self.isEpochCompleted(target_epoch)) {
-            const done = self.completed_epoch.load(.acquire);
-            self.reapCompletedSlotsLocked(done);
-            if (done > self.reaped_epoch) self.reaped_epoch = done;
-            return;
-        }
-        const slot_idx: usize = @intCast(target_epoch & INFLIGHT_RING_MASK);
-        if (self.inflight[slot_idx].cb != null and self.inflight[slot_idx].epoch == target_epoch) {
-            var wait_cb = self.inflight[slot_idx].cb.?;
-            self.inflight[slot_idx] = .{};
-            _ = try wait_cb.wait();
-            self.prefill_early_kicked = false;
-            self.advanceCompletedEpoch(target_epoch);
-            self.reapCompletedSlotsLocked(target_epoch);
-            if (target_epoch > self.reaped_epoch) self.reaped_epoch = target_epoch;
-            return;
-        }
-        // Defensive fallback: wait only on the earliest inflight CB covering `target_epoch`
-        // (never blocking on future CBs queued after it).
-        var best_idx: ?usize = null;
-        var best_ep: u64 = std.math.maxInt(u64);
-        for (&self.inflight, 0..) |*slot, idx| {
-            if (slot.cb != null and slot.epoch >= target_epoch and slot.epoch < best_ep) {
-                best_ep = slot.epoch;
-                best_idx = idx;
+    /// Single owner for making every committed epoch up through `target_epoch` (`<= submitted_epoch`)
+    /// BOTH terminal (Fact 1) AND handled (`handled_through >= target_epoch`) under `self.mu`.
+    ///
+    /// Walks strictly in ascending epoch order (`handled_through + 1 .. target_epoch`) so:
+    /// - On backends without a completion handler (`has_handler == false`), observing an epoch
+    ///   terminal (whether via `cb.wait()` or via the shared event already reaching it) ALWAYS
+    ///   calls `completeEpoch`, so `handled_through` never stalls behind an unhandled epoch.
+    /// - R2-1 is preserved on every fault path: every epoch `< ep` is already both terminal and
+    ///   handled before `completeEpoch(ep, false, false)` CPU-signals `ep`.
+    fn makeCommittedEpochTerminalAndHandledLocked(
+        self: *ActiveStream,
+        target_epoch: u64,
+        want_timing: bool,
+    ) ext.GpuTiming {
+        var timing: ext.GpuTiming = .{};
+        if (target_epoch == EPOCH_NONE) return timing;
+
+        while (true) {
+            const ht = self.handled_through.load(.acquire);
+            if (ht >= target_epoch and self.isEpochTerminal(target_epoch)) {
+                if (want_timing) {
+                    const tidx: usize = @intCast(target_epoch & INFLIGHT_RING_MASK);
+                    if (self.inflight[tidx].cb != null and self.inflight[tidx].epoch == target_epoch) {
+                        var tcb = self.inflight[tidx].cb.?;
+                        self.inflight[tidx] = .{};
+                        timing = tcb.wait() catch .{};
+                    }
+                }
+                const done = self.completedEpochFast();
+                self.reapCompletedSlotsLocked(done);
+                if (done > self.reaped_epoch) self.reaped_epoch = done;
+                return timing;
             }
-        }
-        if (best_idx) |idx| {
-            var wait_cb = self.inflight[idx].cb.?;
-            self.inflight[idx] = .{};
-            _ = try wait_cb.wait();
-            self.prefill_early_kicked = false;
-            self.advanceCompletedEpoch(best_ep);
-            self.reapCompletedSlotsLocked(best_ep);
-            if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
+
+            const ep = if (ht < target_epoch) ht + 1 else target_epoch;
+            const slot_idx: usize = @intCast(ep & INFLIGHT_RING_MASK);
+            if (self.inflight[slot_idx].cb != null and self.inflight[slot_idx].epoch == ep) {
+                var wait_cb = self.inflight[slot_idx].cb.?;
+                const has_handler = self.inflight[slot_idx].has_handler;
+                self.inflight[slot_idx] = .{};
+                if (!has_handler) {
+                    if (wait_cb.wait()) |t| {
+                        if (want_timing and ep == target_epoch) timing = t;
+                        self.completeEpoch(ep, true, false);
+                        self.advanceCompletedEpoch(ep);
+                    } else |e| {
+                        recordError(@errorName(e));
+                        // Ascending walk guarantees every epoch `< ep` is already terminal & handled (R2-1).
+                        self.completeEpoch(ep, false, false);
+                    }
+                } else {
+                    const need_wait = !self.isEpochTerminal(ep) or (want_timing and ep == target_epoch);
+                    if (need_wait) {
+                        if (wait_cb.wait()) |t| {
+                            if (want_timing and ep == target_epoch) timing = t;
+                        } else |e| {
+                            recordError(@errorName(e));
+                            // Installed handler records fault + R2-1 CPU-signal; waitUntilHandled guarantees terminal.
+                        }
+                    } else {
+                        wait_cb.release();
+                    }
+                    self.waitUntilHandled(ep);
+                    self.advanceCompletedEpoch(ep);
+                }
+                self.prefill_early_kicked = false;
+            } else if (self.isEpochTerminal(ep)) {
+                // Slot already removed (or never had an inflight CB). Wait for any pending handler;
+                // on a non-handler backend (no pending handlers), mark `ep` handled directly.
+                if (self.pending_handlers.load(.acquire) > 0) {
+                    self.waitUntilHandled(ep);
+                } else {
+                    self.completeEpoch(ep, !self.isEpochFailed(ep), false);
+                }
+                self.advanceCompletedEpoch(ep);
+            } else {
+                // Not in `inflight` and not yet terminal: installed handler is in flight.
+                self.waitUntilHandled(ep);
+                self.advanceCompletedEpoch(ep);
+            }
         }
     }
 
+    /// Wait table (§3) — blocking wait until `target_epoch` is terminal (Fact 1).
+    /// Handles every target state:
+    /// - terminal -> return
+    /// - committed -> wait via `makeCommittedEpochTerminalAndHandledLocked`
+    /// - `eager(e)` open -> flush, then wait
+    /// - `external(e, t)` by `t` -> `flushInSession`, then wait
+    /// - `external(e, t)` by another thread -> wait on `open_cv` until closed/committed, then wait
+    /// Guaranteed to return ONLY once `target_epoch` is terminal (safe for release paths; no `catch {}`).
+    fn waitForEpochTerminal(self: *ActiveStream, target_epoch: u64) void {
+        if (target_epoch == EPOCH_NONE) return;
+        if (self.isEpochTerminal(target_epoch)) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        _ = self.waitForEpochTerminalLocked(target_epoch, false);
+    }
+
+    fn waitForEpochTerminalLocked(self: *ActiveStream, target_epoch: u64, want_timing: bool) ext.GpuTiming {
+        const me = std.Thread.getCurrentId();
+        while (true) {
+            if (!want_timing and self.isEpochTerminal(target_epoch) and self.handled_through.load(.acquire) >= target_epoch) {
+                const done = self.completedEpochFast();
+                self.reapCompletedSlotsLocked(done);
+                if (done > self.reaped_epoch) self.reaped_epoch = done;
+                return .{};
+            }
+            switch (self.open) {
+                .none => {},
+                .eager => {
+                    // Always flush any open eager CB before blocking so the GPU stays busy and
+                    // `target_epoch` is committed if it belongs to this CB.
+                    self.flushEagerLocked() catch |e| {
+                        recordError(@errorName(e));
+                    };
+                },
+                .external => |e| {
+                    if (target_epoch >= e.h.epoch) {
+                        if (e.thread == me) {
+                            // Holder waiting on its own open external epoch: flush in session.
+                            self.replaceExternalLocked(e.token, true) catch |err| {
+                                recordError(@errorName(err));
+                            };
+                            continue;
+                        } else {
+                            // Another thread waiting on an open external epoch: wait on `open_cv`.
+                            _ = std.c.pthread_cond_wait(&self.open_cv, &self.mu);
+                            continue;
+                        }
+                    }
+                },
+            }
+            if (target_epoch <= self.submitted_epoch.load(.acquire)) {
+                return self.makeCommittedEpochTerminalAndHandledLocked(target_epoch, want_timing);
+            }
+            // Wait if `target_epoch` is still being opened/submitted by another thread.
+            _ = std.c.pthread_cond_wait(&self.open_cv, &self.mu);
+        }
+    }
+
+    fn waitForEpochSucceededWithTiming(self: *ActiveStream, target_epoch: u64) ext.Error!ext.GpuTiming {
+        if (target_epoch == EPOCH_NONE) return .{};
+        var timing: ext.GpuTiming = .{};
+        if (!self.isEpochSucceeded(target_epoch)) {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            timing = self.waitForEpochTerminalLocked(target_epoch, true);
+        }
+        if (self.isEpochFailed(target_epoch)) {
+            recordError("CommandBufferExecutionFailed");
+            return ext.Error.CommandBufferExecutionFailed;
+        }
+        return timing;
+    }
+
+    /// Blocking wait for Fact 2 ("E succeeded"): waits until `target_epoch` is terminal AND
+    /// handled, returning `CommandBufferExecutionFailed` if `target_epoch` failed or was aborted.
+    fn waitForEpoch(self: *ActiveStream, target_epoch: u64) ext.Error!void {
+        _ = try self.waitForEpochSucceededWithTiming(target_epoch);
+    }
+
     /// Wait ONLY on an already-committed GPU epoch (`target_epoch <= submitted_epoch`), without
-    /// ever flushing `self.open_cb`. Used by `SlabPool` memory backpressure so dead KV-growth and
-    /// long-context transient buffers are reclaimed while newer chunks continue running on the GPU.
+    /// ever flushing an open CB. Used by `SlabPool` memory backpressure.
     fn waitForCommittedEpoch(self: *ActiveStream, target_epoch: u64) void {
-        if (target_epoch == 0) return;
-        if (self.isEpochCompleted(target_epoch)) return;
+        if (target_epoch == EPOCH_NONE) return;
+        if (self.isEpochTerminal(target_epoch)) return;
         if (target_epoch > self.submitted_epoch.load(.acquire)) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (self.isEpochCompleted(target_epoch)) return;
+        if (self.isEpochTerminal(target_epoch) and self.handled_through.load(.acquire) >= target_epoch) return;
         if (target_epoch > self.submitted_epoch.load(.acquire)) return;
-
-        const slot_idx: usize = @intCast(target_epoch & INFLIGHT_RING_MASK);
-        if (self.inflight[slot_idx].cb != null and self.inflight[slot_idx].epoch == target_epoch) {
-            var wait_cb = self.inflight[slot_idx].cb.?;
-            self.inflight[slot_idx] = .{};
-            if (wait_cb.wait()) |_| {
-                self.advanceCompletedEpoch(target_epoch);
-                self.reapCompletedSlotsLocked(target_epoch);
-                if (target_epoch > self.reaped_epoch) self.reaped_epoch = target_epoch;
-            } else |e| {
-                recordError(@errorName(e));
-                const hw = self.event.signaledValue();
-                if (hw > 0) {
-                    self.advanceCompletedEpoch(hw);
-                    self.reapCompletedSlotsLocked(hw);
-                    if (hw > self.reaped_epoch) self.reaped_epoch = hw;
-                }
-            }
-            return;
-        }
-        var best_idx: ?usize = null;
-        var best_ep: u64 = std.math.maxInt(u64);
-        for (&self.inflight, 0..) |*slot, idx| {
-            if (slot.cb != null and slot.epoch >= target_epoch and slot.epoch < best_ep) {
-                best_ep = slot.epoch;
-                best_idx = idx;
-            }
-        }
-        if (best_idx) |idx| {
-            var wait_cb = self.inflight[idx].cb.?;
-            self.inflight[idx] = .{};
-            if (wait_cb.wait()) |_| {
-                self.advanceCompletedEpoch(best_ep);
-                self.reapCompletedSlotsLocked(best_ep);
-                if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
-            } else |e| {
-                recordError(@errorName(e));
-                const hw = self.event.signaledValue();
-                if (hw > 0) {
-                    self.advanceCompletedEpoch(hw);
-                    self.reapCompletedSlotsLocked(hw);
-                    if (hw > self.reaped_epoch) self.reaped_epoch = hw;
-                }
-            }
-        }
+        _ = self.makeCommittedEpochTerminalAndHandledLocked(target_epoch, false);
     }
 };
 
@@ -1603,7 +2319,7 @@ const Runtime = struct {
             self.shutting_down.store(true, .release);
             _ = std.c.pthread_mutex_unlock(&self.deferred_mu);
         }
-        self.syncAllStreams() catch {};
+        self.syncAllStreamsTerminal();
         // 2. If any pending MTLSharedEventListener callbacks remain (e.g. after a failed CB
         //    commit that never reached an armed value), advance those events on CPU now that
         //    all GPU work is drained so every listener is guaranteed to fire without hanging.
@@ -1614,7 +2330,7 @@ const Runtime = struct {
             inline for (0..MAX_GPU_STREAMS) |k| {
                 if (max_armed[k] > 0 and (k == 0 or self.stream_ready[k].load(.acquire))) {
                     if (self.streams[k].event.signaledValue() < max_armed[k]) {
-                        self.streams[k].event.signalCpu(max_armed[k]);
+                        self.streams[k].signalEventCpuOwner(max_armed[k]);
                     }
                 }
             }
@@ -1631,7 +2347,7 @@ const Runtime = struct {
         // 4. Tear down secondary queues BEFORE primary queue & shared MTLResidencySet.
         inline for (1..MAX_GPU_STREAMS) |k| {
             if (self.stream_ready[k].load(.acquire)) {
-                self.streams[k].sync() catch {};
+                self.streams[k].syncTerminal();
                 self.pool.unregisterStreamEvent(@intCast(k));
                 self.streams[k].deinit();
                 self.stream_ready[k].store(false, .release);
@@ -1695,7 +2411,7 @@ const Runtime = struct {
                     if (self.deferred_frees.items.len == 0) return;
 
                     const completed: EpochVec = if (force_all)
-                        @splat(std.math.maxInt(u64))
+                        @splat(EPOCH_UNBOUNDED)
                     else
                         self.completedEpochs(true);
 
@@ -1893,6 +2609,17 @@ const Runtime = struct {
         return &self.streams[sid];
     }
 
+    fn syncAllStreamsTerminal(self: *Runtime) void {
+        self.streams[0].syncTerminal();
+        if (self.any_secondary_active.load(.acquire)) {
+            inline for (1..MAX_GPU_STREAMS) |k| {
+                if (self.stream_ready[k].load(.acquire)) {
+                    self.streams[k].syncTerminal();
+                }
+            }
+        }
+    }
+
     fn syncAllStreams(self: *Runtime) ext.Error!void {
         var first_err: ?ext.Error = null;
         self.streams[0].sync() catch |e| {
@@ -1919,13 +2646,26 @@ const Runtime = struct {
         }
     }
 
+    fn waitForEpochsTerminal(self: *Runtime, eps: EpochVec) void {
+        if (eps[0] > EPOCH_NONE) {
+            self.streams[0].waitForEpochTerminal(eps[0]);
+        }
+        if (self.any_secondary_active.load(.acquire)) {
+            inline for (1..MAX_GPU_STREAMS) |k| {
+                if (eps[k] > EPOCH_NONE and self.stream_ready[k].load(.acquire)) {
+                    self.streams[k].waitForEpochTerminal(eps[k]);
+                }
+            }
+        }
+    }
+
     fn waitForEpochs(self: *Runtime, eps: EpochVec) ext.Error!void {
-        if (eps[0] > 0) {
+        if (eps[0] > EPOCH_NONE) {
             try self.streams[0].waitForEpoch(eps[0]);
         }
         if (self.any_secondary_active.load(.acquire)) {
             inline for (1..MAX_GPU_STREAMS) |k| {
-                if (eps[k] > 0 and self.stream_ready[k].load(.acquire)) {
+                if (eps[k] > EPOCH_NONE and self.stream_ready[k].load(.acquire)) {
                     try self.streams[k].waitForEpoch(eps[k]);
                 }
             }
@@ -1933,12 +2673,12 @@ const Runtime = struct {
     }
 
     fn flushEpochs(self: *Runtime, eps: EpochVec) ext.Error!void {
-        if (eps[0] > 0) {
+        if (eps[0] > EPOCH_NONE) {
             try self.streams[0].flushAsyncIfEpoch(eps[0]);
         }
         if (self.any_secondary_active.load(.acquire)) {
             inline for (1..MAX_GPU_STREAMS) |k| {
-                if (eps[k] > 0 and self.stream_ready[k].load(.acquire)) {
+                if (eps[k] > EPOCH_NONE and self.stream_ready[k].load(.acquire)) {
                     try self.streams[k].flushAsyncIfEpoch(eps[k]);
                 }
             }
@@ -1950,14 +2690,14 @@ const Runtime = struct {
         res[0] = if (refresh_hw)
             self.streams[0].effectiveCompletedEpoch()
         else
-            self.streams[0].completed_epoch.load(.acquire);
+            self.streams[0].completedEpochFast();
         if (self.any_secondary_active.load(.acquire)) {
             inline for (1..MAX_GPU_STREAMS) |k| {
                 if (self.stream_ready[k].load(.acquire)) {
                     res[k] = if (refresh_hw)
                         self.streams[k].effectiveCompletedEpoch()
                     else
-                        self.streams[k].completed_epoch.load(.acquire);
+                        self.streams[k].completedEpochFast();
                 }
             }
         }
@@ -2013,27 +2753,69 @@ pub const ActiveSession = struct {
     arena: ?*ext.Arena = null,
     const_arena: ?*ext.Arena = null,
     enc: *ext.Encoder,
-    epoch: u64 = 0,
     record_only: bool = false,
     non_recordable: bool = false,
     barrier_tracker: ?*ConcurrentBarrierTracker = null,
-    direct_session: ?*NativeDirectSession = null,
+    direct_stream: ?*ActiveStream = null,
+    direct_token: u64 = 0,
+    prev: ?*ActiveSession = null,
     capture_allocs: ?*std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = null,
     capture_retained: ?*std.ArrayListUnmanaged(*ArrayBox) = null,
     capture_saw_managed_read: bool = false,
     capture_saw_managed_write: bool = false,
     capture_allocator: std.mem.Allocator = std.heap.c_allocator,
+
+    /// Reads the active session's epoch directly from its owning `ActiveStream` (no cached copy).
+    fn currentEpoch(self: *const ActiveSession) u64 {
+        if (self.record_only) return EPOCH_NONE;
+        const dst = self.direct_stream orelse return EPOCH_NONE;
+        return dst.currentOpenEpochFast();
+    }
 };
 
 threadlocal var tls_session: ?*ActiveSession = null;
 
+/// Pushes `sess` onto the thread's LIFO session stack (`S09`).
+fn pushSession(sess: *ActiveSession) void {
+    sess.prev = tls_session;
+    tls_session = sess;
+}
+
+/// Pops `sess` from the thread's LIFO session stack; refuses with `UnsupportedOperation` if
+/// `sess` is not currently on top (e.g. a `NativeGraph` capture sits on top of a direct session).
+fn popSession(sess: *ActiveSession) ext.Error!void {
+    if (tls_session != sess) return ext.Error.UnsupportedOperation;
+    tls_session = sess.prev;
+    sess.prev = null;
+}
+
+/// Unwinds `sess` from the session stack during abort/deinit even if an inner frame was leaked.
+fn unwindSession(sess: *ActiveSession) void {
+    if (tls_session == sess) {
+        tls_session = sess.prev;
+        sess.prev = null;
+        return;
+    }
+    var cur = tls_session;
+    while (cur) |node| {
+        if (node.prev == sess) {
+            node.prev = sess.prev;
+            sess.prev = null;
+            return;
+        }
+        cur = node.prev;
+    }
+}
+
 pub fn beginSession(sess: *ActiveSession) ?*ActiveSession {
     const prev = tls_session;
+    sess.prev = prev;
     tls_session = sess;
     return prev;
 }
 
 pub fn endSession(prev: ?*ActiveSession) void {
+    if (tls_session) |cur| cur.prev = null;
     tls_session = prev;
 }
 
@@ -2279,13 +3061,6 @@ pub const ArrayBox = struct {
                     if (self.hasAnyUseEpoch()) {
                         if (live_rt) |rt| {
                             if (!rt.areEpochsCompleted(eps)) {
-                                if (tls_session) |sess| {
-                                    if (sess.direct_session) |ds| {
-                                        if (eps[0] >= ds.epoch and ds.epoch > 0) {
-                                            ds.flushAndWaitInSession() catch {};
-                                        }
-                                    }
-                                }
                                 if (tls_session == null and rt.deferFreeAsync(.{
                                     .eps = eps,
                                     .kind = .owned_buf,
@@ -2295,7 +3070,7 @@ pub const ArrayBox = struct {
                                     std.heap.c_allocator.destroy(self);
                                     return;
                                 }
-                                rt.waitForEpochs(eps) catch {};
+                                rt.waitForEpochsTerminal(eps);
                             }
                         }
                     }
@@ -2312,13 +3087,6 @@ pub const ArrayBox = struct {
                     if (self.hasAnyUseEpoch()) {
                         if (m.rt) |rt| {
                             if (g_rt != null and g_rt.? == rt and !rt.areEpochsCompleted(eps)) {
-                                if (tls_session) |sess| {
-                                    if (sess.direct_session) |ds| {
-                                        if (eps[0] >= ds.epoch and ds.epoch > 0) {
-                                            ds.flushAndWaitInSession() catch {};
-                                        }
-                                    }
-                                }
                                 if (tls_session == null and rt.deferFreeAsync(.{
                                     .eps = eps,
                                     .kind = .managed_payload,
@@ -2331,7 +3099,7 @@ pub const ArrayBox = struct {
                                     std.heap.c_allocator.destroy(self);
                                     return;
                                 }
-                                rt.waitForEpochs(eps) catch {};
+                                rt.waitForEpochsTerminal(eps);
                             }
                         }
                     }
@@ -2359,7 +3127,7 @@ fn arrFromBox(box: *ArrayBox) mlx_array {
     return .{ .ctx = @ptrCast(box) };
 }
 
-fn ensureHostReadable(box: *ArrayBox) void {
+fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
     const rb = box.rootBox();
     if (tls_session) |sess| {
         if (sess.record_only) {
@@ -2370,16 +3138,10 @@ fn ensureHostReadable(box: *ArrayBox) void {
             return;
         }
         const wes = rb.snapshotWriteEpochs();
-        if (sess.direct_session) |ds| {
-            if (wes[0] >= ds.epoch and ds.epoch > 0) {
-                ds.flushAndWaitInSession() catch |e| {
-                    recordError(@errorName(e));
-                };
-            }
-        }
         if (g_rt) |rt| {
             rt.waitForEpochs(wes) catch |e| {
                 recordError(@errorName(e));
+                return e;
             };
         }
         return;
@@ -2388,6 +3150,7 @@ fn ensureHostReadable(box: *ArrayBox) void {
     if (g_rt) |rt| {
         rt.waitForEpochs(wes) catch |e| {
             recordError(@errorName(e));
+            return e;
         };
     }
 }
@@ -2456,7 +3219,7 @@ fn allocFreshPooledBoxOnStream(rt: *Runtime, dims: []const i32, dt: ext.DType, g
         break :blk try rt.pool.acquireForGpuOnStream(need_bytes, 0, &.{}, &.{});
     } else blk: {
         const st = try rt.getOrInitStream(sid);
-        if (st.has_open_cb.load(.acquire)) {
+        if (st.currentOpenEpochFast() != EPOCH_NONE) {
             // Snapshot the open concurrent encoder's hazard pointers under `st.mu` and unlock
             // BEFORE locking `rt.pool.mu` inside `acquireForGpuOnStream` — strictly zero nested locks.
             var avoid_dirty: [BARRIER_TRACK_CAP]*anyopaque = undefined;
@@ -2466,7 +3229,7 @@ fn allocFreshPooledBoxOnStream(rt: *Runtime, dims: []const i32, dt: ext.DType, g
             {
                 _ = std.c.pthread_mutex_lock(&st.mu);
                 defer _ = std.c.pthread_mutex_unlock(&st.mu);
-                if (st.open_cb != null and st.barrier_tracker.enabled) {
+                if (st.isOpenLocked() and st.barrier_tracker.enabled) {
                     n_dirty = st.barrier_tracker.dirty_len;
                     n_reads = st.barrier_tracker.reads_len;
                     if (n_dirty > 0) @memcpy(avoid_dirty[0..n_dirty], st.barrier_tracker.dirty_writes[0..n_dirty]);
@@ -2668,14 +3431,15 @@ fn encodeOpImpl(
         } else if (sess.barrier_tracker) |bt| {
             bt.prepareOp(sess.enc, inputs, outputs, 0);
         }
-        if (sess.epoch != 0) {
-            for (inputs) |ib| ib.markUsedOn(0, sess.epoch);
-            for (outputs) |ob| ob.markWrittenOn(0, sess.epoch);
+        const sess_ep = sess.currentEpoch();
+        if (sess_ep != EPOCH_NONE) {
+            for (inputs) |ib| ib.markUsedOn(0, sess_ep);
+            for (outputs) |ob| ob.markWrittenOn(0, sess_ep);
         }
         try @call(.auto, body, .{ sess.ctx, sess.enc } ++ args);
         if (!sess.record_only) {
-            if (sess.direct_session) |ds| {
-                try ds.maybeEarlyKick();
+            if (sess.direct_stream) |dst| {
+                try dst.maybeEarlyKickExternal(sess.direct_token);
             }
         }
         return;
@@ -2686,8 +3450,8 @@ fn encodeOpImpl(
     const waits = try collectAndFlushCrossStreamWaits(rt, sid, inputs, outputs, 0);
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
-    try st.ensureOpenWithWaitsLocked(rt, waits);
-    const ep = st.open_epoch;
+    try st.openEagerLocked(rt, waits);
+    const ep = st.openEpochLocked();
     for (inputs) |ib| ib.markUsedOn(sid, ep);
     for (outputs) |ob| {
         ob.markWrittenOn(sid, ep);
@@ -2700,15 +3464,17 @@ fn encodeOpImpl(
             st.cb_has_heavy_op = true;
         }
     }
-    const enc = &st.open_enc.?;
+    const enc = st.activeEncoderLocked();
     st.barrier_tracker.prepareOp(enc, inputs, outputs, 0);
     const before = enc.dispatch_count;
     try @call(.auto, body, .{ &rt.ctx, enc } ++ args);
     const added = enc.dispatch_count -| before;
-    st.pending_dispatches += @max(added, 1);
-    const limit = st.currentCbLimit();
-    if (st.pending_dispatches >= limit) {
-        try st.flushAsyncLocked();
+    if (st.isEagerOpenLocked()) {
+        st.pending_dispatches += @max(added, 1);
+        const limit = st.currentCbLimit();
+        if (st.pending_dispatches >= limit) {
+            try st.flushEagerLocked();
+        }
     }
 }
 
@@ -2728,22 +3494,23 @@ fn encodeCustomOp(
         } else if (sess.barrier_tracker) |bt| {
             bt.prepareOp(sess.enc, inputs, outputs, write_in_mask);
         }
-        if (sess.epoch != 0) {
+        const sess_ep = sess.currentEpoch();
+        if (sess_ep != EPOCH_NONE) {
             for (inputs, 0..) |ib, idx| {
                 const is_in_write = isWriteInputSlot(write_in_mask, idx);
                 const rb = ib.rootBox();
                 if (is_in_write and rb.storage != .managed_payload) {
-                    ib.markWrittenOn(0, sess.epoch);
+                    ib.markWrittenOn(0, sess_ep);
                 } else {
-                    ib.markUsedOn(0, sess.epoch);
+                    ib.markUsedOn(0, sess_ep);
                 }
             }
-            for (outputs) |ob| ob.markWrittenOn(0, sess.epoch);
+            for (outputs) |ob| ob.markWrittenOn(0, sess_ep);
         }
         try @call(.auto, body, .{ sess.ctx, sess.enc } ++ args);
         if (!sess.record_only) {
-            if (sess.direct_session) |ds| {
-                try ds.maybeEarlyKick();
+            if (sess.direct_stream) |dst| {
+                try dst.maybeEarlyKickExternal(sess.direct_token);
             }
         }
         return;
@@ -2754,8 +3521,8 @@ fn encodeCustomOp(
     const waits = try collectAndFlushCrossStreamWaits(rt, sid, inputs, outputs, write_in_mask);
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
-    try st.ensureOpenWithWaitsLocked(rt, waits);
-    const ep = st.open_epoch;
+    try st.openEagerLocked(rt, waits);
+    const ep = st.openEpochLocked();
     for (inputs, 0..) |ib, idx| {
         const is_in_write = isWriteInputSlot(write_in_mask, idx);
         const rb = ib.rootBox();
@@ -2771,15 +3538,17 @@ fn encodeCustomOp(
             st.cb_has_heavy_op = true;
         }
     }
-    const enc = &st.open_enc.?;
+    const enc = st.activeEncoderLocked();
     st.barrier_tracker.prepareOp(enc, inputs, outputs, write_in_mask);
     const before = enc.dispatch_count;
     try @call(.auto, body, .{ &rt.ctx, enc } ++ args);
     const added = enc.dispatch_count -| before;
-    st.pending_dispatches += @max(added, 1);
-    const limit = st.currentCbLimit();
-    if (st.pending_dispatches >= limit) {
-        try st.flushAsyncLocked();
+    if (st.isEagerOpenLocked()) {
+        st.pending_dispatches += @max(added, 1);
+        const limit = st.currentCbLimit();
+        if (st.pending_dispatches >= limit) {
+            try st.flushEagerLocked();
+        }
     }
 }
 
@@ -2788,182 +3557,99 @@ fn encodeCustomOp(
 pub const DEFAULT_GRAPH_CAPTURE_ARENA_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_GRAPH_CONST_ARENA_BYTES: usize = 256 * 1024;
 
-/// Concurrent single-queue direct execution session on `ActiveStream`'s queue.
-/// Keeps all `mlx_*` and `mlx_fast_metal_kernel_apply` ops encoding directly into a
-/// `MTLDispatchTypeConcurrent` encoder with O(1) RAW/WAW/WAR barrier tracking and optional
-/// early GPU kick (`QS_DIRECT_EARLY_KICK`, default 64 dispatches) so the GPU starts Layer 0
-/// while CPU encodes remaining layers.
+/// Lightweight handle to an exclusive `ActiveStream` external session on stream 0.
+/// All open-slot state (`cb`, `enc`, `epoch`, `token`) lives inside `ActiveStream.open`;
+/// ownership is determined solely by matching `token` against `ActiveStream.open.external.token`.
+///
+/// Holder contract (D1): while a thread holds a `NativeDirectSession`, other threads' eager or
+/// external opens on stream 0 wait until the holder commits or aborts. A session holder must not
+/// wait for another thread's `mlx_*` call while holding the session.
 pub const NativeDirectSession = struct {
-    rt: ?*Runtime = null,
-    cb: ?ext.CommandBuffer = null,
-    enc: ?ext.Encoder = null,
-    epoch: u64 = 0,
-    early_kick_dispatches: u32 = 0,
-    early_kicked: bool = false,
-    use_concurrent: bool = true,
-    total_dispatches: u32 = 0,
-    barrier_tracker: ConcurrentBarrierTracker = .{},
-    session: ActiveSession = undefined,
-    prev_session: ?*ActiveSession = null,
-    active: bool = false,
+    stream: ?*ActiveStream = null,
+    token: u64 = 0,
+    last_dispatches: u32 = 0,
+    last_barriers: u32 = 0,
 
     pub fn init() NativeDirectSession {
         return .{};
     }
 
-    /// Open a concurrent CommandBuffer + Compute Encoder on the runtime's single queue and activate
-    /// it on the current thread. Pass `arena = null` to allocate refcounted `SlabPool` outputs
-    /// (safe to outlive the session), or pass a scratch `*ext.Arena` for zero-pool-alloc mode.
+    /// Acquire stream 0's exclusive external open slot and push the session onto the thread's
+    /// LIFO session stack. Refuses nested same-thread sessions with `UnsupportedOperation` (S02).
     pub fn begin(self: *NativeDirectSession, arena: ?*ext.Arena) ext.Error!void {
-        if (self.active) return ext.Error.UnsupportedOperation;
+        if (self.token != 0) return ext.Error.UnsupportedOperation;
         const rt = try getRuntime();
         try rt.syncSecondaryStreams();
-        try rt.streams[0].flushAsync();
-        const ep = rt.streams[0].nextEpoch();
-        var cb = try rt.ctx.beginCommandBuffer(isUnretainedCbEnabled());
-        errdefer cb.release();
+        const st = &rt.streams[0];
         const use_concurrent = isConcurrentEncoderEnabled();
-        const enc = if (use_concurrent)
-            try cb.beginComputeConcurrent()
-        else
-            try cb.beginCompute();
-        rt.streams[0].waitPrevFence(&enc);
+        const token = try st.openExternal(.session, use_concurrent, resolveDirectEarlyKick());
 
-        self.rt = rt;
-        self.cb = cb;
-        self.enc = enc;
-        self.epoch = ep;
-        self.early_kick_dispatches = resolveDirectEarlyKick();
-        self.early_kicked = false;
-        self.use_concurrent = use_concurrent;
-        self.total_dispatches = 0;
-        self.barrier_tracker = .{ .enabled = use_concurrent or (rt.streams[0].fence != null) };
-        const enc_ptr: *ext.Encoder = if (self.enc) |*enc_ref| enc_ref else unreachable;
-        self.session = .{
-            .ctx = &rt.ctx,
-            .arena = arena,
-            .enc = enc_ptr,
-            .epoch = ep,
-            .record_only = false,
-            .non_recordable = false,
-            .barrier_tracker = &self.barrier_tracker,
-            .direct_session = self,
+        // Populate `st.external_session` via the owner and push onto TLS stack.
+        const ext_sess = blk: {
+            _ = std.c.pthread_mutex_lock(&st.mu);
+            defer _ = std.c.pthread_mutex_unlock(&st.mu);
+            break :blk st.bindExternalSessionLocked(&rt.ctx, arena, token);
         };
-        self.prev_session = beginSession(&self.session);
-        self.active = true;
-    }
-
-    fn openReplacementCb(self: *NativeDirectSession) ext.Error!void {
-        const rt = self.rt orelse return ext.Error.CommandBufferBeginFailed;
-        const next_ep = rt.streams[0].nextEpoch();
-        var next_cb = try rt.ctx.beginCommandBuffer(isUnretainedCbEnabled());
-        errdefer next_cb.release();
-        const next_enc = if (self.use_concurrent)
-            try next_cb.beginComputeConcurrent()
-        else
-            try next_cb.beginCompute();
-        rt.streams[0].waitPrevFence(&next_enc);
-        self.cb = next_cb;
-        self.enc = next_enc;
-        self.epoch = next_ep;
-        self.barrier_tracker.reset();
-        self.session.epoch = next_ep;
-        self.session.enc = if (self.enc) |*enc_ref| enc_ref else unreachable;
-    }
-
-    fn maybeEarlyKick(self: *NativeDirectSession) ext.Error!void {
-        if (self.early_kicked or self.early_kick_dispatches == 0) return;
-        const cur_enc = self.enc orelse return;
-        if (cur_enc.dispatch_count < self.early_kick_dispatches) return;
-        self.early_kicked = true;
-        if (self.enc) |*enc_ref| {
-            self.total_dispatches += enc_ref.dispatch_count;
-            self.rt.?.streams[0].updateFenceOnEncoder(enc_ref);
-            enc_ref.end();
-            self.enc = null;
-        }
-        var cur_cb = self.cb orelse return ext.Error.CommandBufferCommitFailed;
-        self.cb = null;
-        try self.rt.?.streams[0].submitExternalAsync(&cur_cb, self.epoch);
-        try self.openReplacementCb();
-    }
-
-    fn flushAndWaitInSession(self: *NativeDirectSession) ext.Error!void {
-        if (!self.active) return;
-        if (self.enc) |*enc_ref| {
-            self.total_dispatches += enc_ref.dispatch_count;
-            self.rt.?.streams[0].updateFenceOnEncoder(enc_ref);
-            enc_ref.end();
-            self.enc = null;
-        }
-        if (self.cb) |*cb_ref| {
-            var cur_cb = cb_ref.*;
-            self.cb = null;
-            _ = try self.rt.?.streams[0].submitExternalAndWait(&cur_cb, self.epoch);
-        }
-        try self.openReplacementCb();
+        pushSession(ext_sess);
+        self.stream = st;
+        self.token = token;
+        self.last_dispatches = 0;
+        self.last_barriers = 0;
     }
 
     pub fn dispatchCount(self: *const NativeDirectSession) u32 {
-        return self.total_dispatches + (if (self.enc) |enc| enc.dispatch_count else 0);
+        if (self.token == 0) return self.last_dispatches;
+        const st = self.stream orelse return self.last_dispatches;
+        return st.externalDispatchCount(self.token, self.last_dispatches);
     }
 
     pub fn barrierCount(self: *const NativeDirectSession) u32 {
-        return self.barrier_tracker.barrier_count;
+        if (self.token == 0) return self.last_barriers;
+        const st = self.stream orelse return self.last_barriers;
+        return st.externalBarrierCount(self.token, self.last_barriers);
     }
 
     /// End encoding, signal the timeline event, commit residency, submit asynchronously into
     /// `ActiveStream`'s inflight ring (ZERO host wait), and return the submitted epoch.
+    /// Refuses if a nested capture sits on top of the session stack (S09) or token mismatches.
     pub fn commitAsync(self: *NativeDirectSession) ext.Error!u64 {
-        if (!self.active) return ext.Error.CommandBufferCommitFailed;
-        endSession(self.prev_session);
-        self.prev_session = null;
-        self.active = false;
-        if (self.enc) |*enc| {
-            self.total_dispatches += enc.dispatch_count;
-            self.rt.?.streams[0].updateFenceOnEncoder(enc);
-            enc.end();
-            self.enc = null;
-        }
-        var cb = self.cb orelse return ext.Error.CommandBufferCommitFailed;
-        self.cb = null;
-        const ep = self.epoch;
-        try self.rt.?.streams[0].submitExternalAsync(&cb, ep);
-        return ep;
+        const st = self.stream orelse return ext.Error.CommandBufferCommitFailed;
+        if (self.token == 0) return ext.Error.CommandBufferCommitFailed;
+        // S09: refuse committing if another session (e.g. NativeGraph capture) is on top of stack.
+        try popSession(&st.external_session);
+        const tok = self.token;
+        self.last_dispatches = self.dispatchCount();
+        self.last_barriers = self.barrierCount();
+        self.token = 0;
+        self.stream = null;
+        const res = try st.commitExternal(tok, false);
+        return res.committed_epoch;
     }
 
     /// End encoding, signal the timeline event, commit residency, submit, and wait for completion.
     pub fn commitAndWait(self: *NativeDirectSession) ext.Error!ext.GpuTiming {
-        if (!self.active) return ext.Error.CommandBufferCommitFailed;
-        endSession(self.prev_session);
-        self.prev_session = null;
-        self.active = false;
-        if (self.enc) |*enc| {
-            self.total_dispatches += enc.dispatch_count;
-            self.rt.?.streams[0].updateFenceOnEncoder(enc);
-            enc.end();
-            self.enc = null;
-        }
-        var cb = self.cb orelse return ext.Error.CommandBufferCommitFailed;
-        self.cb = null;
-        return self.rt.?.streams[0].submitExternalAndWait(&cb, self.epoch);
+        const st = self.stream orelse return ext.Error.CommandBufferCommitFailed;
+        if (self.token == 0) return ext.Error.CommandBufferCommitFailed;
+        try popSession(&st.external_session);
+        const tok = self.token;
+        self.last_dispatches = self.dispatchCount();
+        self.last_barriers = self.barrierCount();
+        self.token = 0;
+        self.stream = null;
+        const res = try st.commitExternal(tok, true);
+        return res.timing;
     }
 
-    /// Abort/cleanup if returning early before commit (restores prior session and releases CB).
+    /// Abort/cleanup if returning early before commit: unwinds the session stack, records `failed(e)`,
+    /// preserves R2-1 queue order with a signal-only buffer, and releases the open slot (S07).
     pub fn deinit(self: *NativeDirectSession) void {
-        if (self.active) {
-            endSession(self.prev_session);
-            self.prev_session = null;
-            self.active = false;
-        }
-        if (self.enc) |*enc| {
-            enc.end();
-            self.enc = null;
-        }
-        if (self.cb) |*cb| {
-            cb.release();
-            self.cb = null;
-        }
+        const st = self.stream orelse return;
+        const tok = self.token;
+        if (tok == 0) return;
+        self.token = 0;
+        self.stream = null;
+        unwindSession(&st.external_session);
+        st.abortExternal(tok) catch {};
     }
 };
 
@@ -3053,11 +3739,11 @@ pub const NativeGraph = struct {
     pub fn deinit(self: *NativeGraph) void {
         self.abortCapture();
         const last_ep = self.last_replay_epoch.load(.acquire);
-        if (last_ep > 0) {
+        if (last_ep > EPOCH_NONE) {
             if (self.rt) |rt| {
-                rt.streams[0].waitForEpoch(last_ep) catch {};
+                rt.streams[0].waitForEpochTerminal(last_ep);
             }
-            self.last_replay_epoch.store(0, .release);
+            self.last_replay_epoch.store(EPOCH_NONE, .release);
         }
         self.releaseRetainedBoxes(last_ep);
         self.retained_boxes.deinit(self.allocator);
@@ -3165,14 +3851,13 @@ pub const NativeGraph = struct {
             .arena = &cs.cap_arena,
             .const_arena = const_ar_ptr,
             .enc = &cs.rec_enc,
-            .epoch = 0,
             .record_only = true,
             .non_recordable = false,
             .capture_allocs = &cs.allocs,
             .capture_retained = &cs.retained,
             .capture_allocator = self.allocator,
         };
-        cs.prev_session = beginSession(&cs.session);
+        pushSession(&cs.session);
         self.cap_state = cs;
     }
 
@@ -3214,7 +3899,7 @@ pub const NativeGraph = struct {
     pub fn abortCapture(self: *NativeGraph) void {
         const cs = self.cap_state orelse return;
         self.cap_state = null;
-        endSession(cs.prev_session);
+        unwindSession(&cs.session);
         for (cs.retained.items) |rb| rb.release();
         cs.retained.deinit(self.allocator);
         cs.in_bufs.deinit(self.allocator);
@@ -3249,8 +3934,8 @@ pub const NativeGraph = struct {
     /// non-recordable so callers cleanly fall back to `NativeDirectSession`.
     pub fn finalizeCapture(self: *NativeGraph, outputs: []const mlx_array) ext.Error!void {
         const cs = self.cap_state orelse return ext.Error.UnsupportedOperation;
+        try popSession(&cs.session);
         self.cap_state = null;
-        endSession(cs.prev_session);
         defer {
             for (cs.retained.items) |rb| rb.release();
             cs.retained.deinit(self.allocator);
@@ -3652,7 +4337,9 @@ pub const NativeGraph = struct {
         out_arrays: []mlx_array,
     ) ext.Error!u64 {
         if (!self.finalized) return ext.Error.UnsupportedOperation;
-        if (tls_session != null) return ext.Error.UnsupportedOperation;
+        if (tls_session) |sess| {
+            if (sess.record_only or sess.direct_stream == null) return ext.Error.UnsupportedOperation;
+        }
         const n_outs = self.out_specs.items.len;
         if (out_arrays.len != n_outs) return ext.Error.InvalidShape;
         const rt = self.rt orelse return ext.Error.UnsupportedOperation;
@@ -3696,10 +4383,10 @@ pub const NativeGraph = struct {
         var n_dirty: usize = 0;
         var n_reads: usize = 0;
         const st0_snap = &rt.streams[0];
-        if (st0_snap.has_open_cb.load(.acquire)) {
+        if (st0_snap.currentOpenEpochFast() != EPOCH_NONE) {
             _ = std.c.pthread_mutex_lock(&st0_snap.mu);
             defer _ = std.c.pthread_mutex_unlock(&st0_snap.mu);
-            if (st0_snap.open_cb != null and st0_snap.barrier_tracker.enabled) {
+            if (st0_snap.isOpenLocked() and st0_snap.barrier_tracker.enabled) {
                 n_dirty = st0_snap.barrier_tracker.dirty_len;
                 n_reads = st0_snap.barrier_tracker.reads_len;
                 if (n_dirty > 0) @memcpy(avoid_dirty[0..n_dirty], st0_snap.barrier_tracker.dirty_writes[0..n_dirty]);
@@ -3771,8 +4458,8 @@ pub const NativeGraph = struct {
             _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
             defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
 
-            try rt.streams[0].ensureOpenWithWaitsLocked(rt, waits);
-            ep = rt.streams[0].open_epoch;
+            try rt.streams[0].openEagerLocked(rt, waits);
+            ep = rt.streams[0].openEpochLocked();
 
             for (in_boxes, 0..) |ib, i| {
                 if (self.input_is_write.items[i]) {
@@ -3797,7 +4484,7 @@ pub const NativeGraph = struct {
                 }
             }
 
-            const enc = &rt.streams[0].open_enc.?;
+            const enc = rt.streams[0].activeEncoderLocked();
             const exec_raw: ?*anyopaque = if (self.exec_arena) |ea| ea.buf.raw else null;
             const bt_enabled = rt.streams[0].barrier_tracker.enabled;
 
@@ -3871,11 +4558,13 @@ pub const NativeGraph = struct {
             _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
 
             const added = enc.dispatch_count -| before;
-            rt.streams[0].pending_dispatches += @max(added, 1);
-            rt.streams[0].cb_has_graph_replay = true;
-            const limit = rt.streams[0].currentCbLimit();
-            if (rt.streams[0].pending_dispatches >= limit) {
-                try rt.streams[0].flushAsyncLocked();
+            if (rt.streams[0].isEagerOpenLocked()) {
+                rt.streams[0].pending_dispatches += @max(added, 1);
+                rt.streams[0].cb_has_graph_replay = true;
+                const limit = rt.streams[0].currentCbLimit();
+                if (rt.streams[0].pending_dispatches >= limit) {
+                    try rt.streams[0].flushEagerLocked();
+                }
             }
         }
 
@@ -3928,14 +4617,13 @@ pub const NativeGraph = struct {
         comptime wait: bool,
     ) ext.Error!(if (wait) ext.GpuTiming else u64) {
         if (!self.finalized) return ext.Error.UnsupportedOperation;
-        // Reject standalone CB submission while a NativeDirectSession owns an open CB
-        // so graph work can never overtake unsubmitted session dispatches.
-        if (tls_session != null) return ext.Error.UnsupportedOperation;
+        if (tls_session) |sess| {
+            if (sess.record_only) return ext.Error.UnsupportedOperation;
+        }
         const n_outs = self.out_specs.items.len;
         if (out_arrays.len != n_outs) return ext.Error.InvalidShape;
         const rt = self.rt orelse return ext.Error.UnsupportedOperation;
         try rt.syncSecondaryStreams();
-        try rt.streams[0].flushAsync();
 
         var stack_pts: [128]ext.Tensor = undefined;
         var heap_pts: ?[]ext.Tensor = null;
@@ -3991,53 +4679,48 @@ pub const NativeGraph = struct {
 
         const use_concurrent = self.enable_concurrent and isConcurrentEncoderEnabled();
         const untracked_active = (rt.streams[0].fence != null);
-        const ep = rt.streams[0].nextEpoch();
-        var cb = try rt.ctx.beginCommandBuffer(isUnretainedCbEnabled());
-        errdefer cb.release();
-        var enc = if (use_concurrent)
-            try cb.beginComputeConcurrent()
-        else
-            try cb.beginCompute();
-        rt.streams[0].waitPrevFence(&enc);
-        const barrier_mode: ext.ReplayGraph.BarrierMode = if (use_concurrent)
-            .scheduled
-        else if (untracked_active)
-            .every_cmd
-        else
-            .none;
-        self.graph.replayWithMode(&enc, pts, barrier_mode) catch |e| {
-            enc.end();
-            return e;
+        // Owner refuses nested same-thread external open (S02) and serializes cross-thread opens (D1).
+        const token = try rt.streams[0].openExternal(.replay, use_concurrent, 0);
+        var committed = false;
+        errdefer if (!committed) {
+            rt.streams[0].abortExternal(token) catch {};
         };
-        if (any_copy_out) {
-            // Single barrier after final graph wave so all output copies run concurrently in 1 wave.
-            if (use_concurrent or untracked_active) enc.memoryBarrierBuffers();
-            for (self.out_specs.items, 0..) |os, i| {
-                if (self.out_direct_patch_ids.items[i] == null) {
-                    if (fresh_outs[i]) |fb| {
-                        if (os.elemCount() > 0) {
-                            encodeTensorCopy(&rt.ctx, &enc, os, fb.tensor) catch |e| {
-                                enc.end();
-                                return e;
-                            };
+
+        var ep: u64 = EPOCH_NONE;
+        {
+            _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+            defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+            ep = rt.streams[0].openEpochLocked();
+            const enc = rt.streams[0].activeEncoderLocked();
+            const barrier_mode: ext.ReplayGraph.BarrierMode = if (use_concurrent)
+                .scheduled
+            else if (untracked_active)
+                .every_cmd
+            else
+                .none;
+            try self.graph.replayWithMode(enc, pts, barrier_mode);
+            if (any_copy_out) {
+                // Single barrier after final graph wave so all output copies run concurrently in 1 wave.
+                if (barrierTrackingEnabled(use_concurrent, untracked_active)) enc.memoryBarrierBuffers();
+                for (self.out_specs.items, 0..) |os, i| {
+                    if (self.out_direct_patch_ids.items[i] == null) {
+                        if (fresh_outs[i]) |fb| {
+                            if (os.elemCount() > 0) {
+                                try encodeTensorCopy(&rt.ctx, enc, os, fb.tensor);
+                            }
                         }
                     }
                 }
             }
         }
-        rt.streams[0].updateFenceOnEncoder(&enc);
-        enc.end();
 
         // Ensure first-touch dynamic inputs are registered in MTLResidencySet BEFORE
-        // submitExternal* calls commitResidency() and commits the command buffer.
+        // `commitExternal` calls `commitResidency()` and commits the command buffer.
         for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
 
-        const submit_res = if (wait)
-            try rt.streams[0].submitExternalAndWait(&cb, ep)
-        else blk: {
-            try rt.streams[0].submitExternalAsync(&cb, ep);
-            break :blk ep;
-        };
+        committed = true;
+        const commit_res = try rt.streams[0].commitExternal(token, wait);
+        const submit_res = if (wait) commit_res.timing else commit_res.committed_epoch;
 
         for (in_boxes, 0..) |ib, i| {
             if (self.input_is_write.items[i]) {
@@ -4385,17 +5068,20 @@ pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
 }
 
 pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
-    if (tls_session != null) return 0;
+    if (tls_session) |sess| {
+        if (sess.record_only) return 0;
+    }
     const rt = g_rt orelse return 0;
     const box = boxFromArr(arr) orelse return 0;
     if (box.storage == .empty) return 0;
     const wes = box.rootBox().snapshotWriteEpochs();
     var any = false;
     inline for (0..MAX_GPU_STREAMS) |k| {
-        if (wes[k] > 0) any = true;
+        if (wes[k] > EPOCH_NONE) any = true;
     }
     if (!any) return 0;
-    rt.flushEpochs(wes) catch |e| {
+    // Fact 2 ("E succeeded"): flush if needed, wait until handled, and refuse failed/aborted epochs (S07, D2).
+    rt.waitForEpochs(wes) catch |e| {
         recordError(@errorName(e));
         return -1;
     };
@@ -4684,7 +5370,7 @@ pub fn mlx_array_new_data(
 
     // Fast path for host-created metadata arrays (tier 0 <= 256 B, tier 1 <= 4 KiB for B=64/128 QSA/DFlash2):
     // sub-allocate from pre-registered shared Metal `ConstRing`s (ZERO newBuffer/residency ioctls!).
-    const allow_tiny_ring = if (tls_session) |sess| (!sess.record_only and sess.arena == null and sess.epoch > 0) else true;
+    const allow_tiny_ring = if (tls_session) |sess| (!sess.record_only and sess.arena == null and sess.currentEpoch() > EPOCH_NONE) else true;
     if (allow_tiny_ring and nb <= MED_CONST_MAX_BYTES) {
         if (getRuntime()) |rt| {
             const use_med = (nb > TINY_CONST_MAX_BYTES);
@@ -4880,7 +5566,7 @@ pub fn arrayStridesIfAvailable(arr: mlx_array) ?[*]const usize {
 pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
-    ensureHostReadable(box);
+    ensureHostReadable(box) catch return null;
     return box.tensor.host_ptr;
 }
 
@@ -4948,7 +5634,7 @@ pub fn mlx_array_data_uint64(arr: mlx_array) callconv(.c) ?[*]const u64 {
 
 fn readScalarF64(box: *ArrayBox) ext.Error!f64 {
     if (box.storage == .empty or box.tensor.elemCount() != 1) return ext.Error.InvalidShape;
-    ensureHostReadable(box);
+    try ensureHostReadable(box);
     const p = box.tensor.host_ptr orelse return ext.Error.InvalidShape;
     return switch (box.tensor.dtype) {
         .bool_ => if (p[0] != 0) 1.0 else 0.0,
@@ -4985,7 +5671,7 @@ fn safeFloatToInt(comptime T: type, v: f64) T {
 pub fn mlx_array_item_int32(res: *i32, arr: mlx_array) callconv(.c) c_int {
     const box = boxFromArr(arr) orelse return -1;
     if (box.storage == .empty or box.tensor.elemCount() != 1) return -1;
-    ensureHostReadable(box);
+    ensureHostReadable(box) catch return -1;
     const p = box.tensor.host_ptr orelse return -1;
     res.* = switch (box.tensor.dtype) {
         .int32 => std.mem.readInt(i32, p[0..4], .little),
@@ -7071,7 +7757,7 @@ fn isDynamicInRecordOnlySession(vb: *ArrayBox, sess: *const ActiveSession) bool 
 /// spurious `non_recordable` aborts inside `NativeGraph`).
 fn readScalarBitsAsDType(vb: *ArrayBox, target_dt: ext.DType) ext.Error!u64 {
     if (vb.storage == .empty or vb.tensor.elemCount() != 1) return ext.Error.InvalidShape;
-    ensureHostReadable(vb);
+    try ensureHostReadable(vb);
     const p = vb.tensor.host_ptr orelse return ext.Error.InvalidShape;
     const src_dt = vb.tensor.dtype;
     if (src_dt == target_dt) {
@@ -7283,7 +7969,7 @@ pub fn mlx_pad(
             } else {
                 const pv_cast = castBox(pvb, src.tensor.dtype) catch return -1;
                 defer pv_cast.release();
-                ensureHostReadable(pv_cast);
+                ensureHostReadable(pv_cast) catch return -1;
                 if (pv_cast.tensor.host_ptr) |pp| {
                     for (0..src.tensor.dtype.byteSize()) |i| pad_bits |= @as(u64, pp[i]) << @intCast(i * 8);
                 }
@@ -8990,8 +9676,8 @@ fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
     }
 
     // Large vocab (n > 65536, e.g. 248,320 sampling logits): fast deterministic host sort/partition
-    ensureHostReadable(src);
-    ensureHostReadable(out);
+    try ensureHostReadable(src);
+    try ensureHostReadable(out);
     const sp = src.tensor.host_ptr orelse return ext.Error.InvalidShape;
     const op_ptr = out.tensor.host_ptr orelse return ext.Error.InvalidShape;
     const out_u32: [*]u32 = @ptrCast(@alignCast(op_ptr));
@@ -11093,7 +11779,7 @@ pub fn mlx_random_key(res: *mlx_array, seed: u64) callconv(.c) c_int {
 pub fn mlx_random_split(res_0: *mlx_array, res_1: *mlx_array, key: mlx_array, _: mlx_stream) callconv(.c) c_int {
     const kb = resolveRandomKey(key) catch return -1;
     defer kb.release();
-    ensureHostReadable(kb);
+    ensureHostReadable(kb) catch return -1;
     const p = kb.tensor.host_ptr orelse return -1;
     const k0 = std.mem.readInt(u32, p[0..4], .little);
     const k1 = std.mem.readInt(u32, p[4..8], .little);
@@ -11382,7 +12068,7 @@ const KernelBox = struct {
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
     write_in_mask: u32 = 0xFFFF_FFFF,
-    shape_infos: [31]ext.custom_kernel.ShapeInfo = @splat(.{}),
+    shape_infos: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.ShapeInfo = @splat(.{}),
     pso_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     pso_cache: std.AutoHashMapUnmanaged(u64, *const KernelPsoEntry) = .empty,
     fast_pso: std.atomic.Value(?*const KernelPsoEntry) = .init(null),
@@ -11486,7 +12172,7 @@ pub fn mlx_fast_metal_kernel_new(
         .ensure_row_contiguous = ensure_row_contiguous,
         .atomic_outputs = atomic_outputs,
     };
-    var in_const: [31][]const u8 = undefined;
+    var in_const: [ext.types.MAX_METAL_BUFFERS][]const u8 = undefined;
     const n_in_info = @min(in_names.len, in_const.len);
     for (in_names[0..n_in_info], 0..) |s, i| in_const[i] = s;
     ext.custom_kernel.computeShapeInfosWithHeader(hdr, src, in_const[0..n_in_info], kb.shape_infos[0..n_in_info]);
@@ -11629,8 +12315,8 @@ pub fn mlx_fast_metal_kernel_apply(
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
     const iv: *VecArrayBox = @ptrCast(@alignCast(inputs.ctx orelse return -1));
 
-    var in_tensors: [31]ext.Tensor = undefined;
-    var in_boxes: [31]*ArrayBox = undefined;
+    var in_tensors: [ext.types.MAX_METAL_BUFFERS]ext.Tensor = undefined;
+    var in_boxes: [ext.types.MAX_METAL_BUFFERS]*ArrayBox = undefined;
     var out_tensors: [16]ext.Tensor = undefined;
     var out_boxes: [16]*ArrayBox = undefined;
     if (iv.items.items.len != kb.input_names.len or cfg.outputs.items.len != kb.output_names.len or
@@ -11662,7 +12348,7 @@ pub fn mlx_fast_metal_kernel_apply(
         out_tensors[i] = out_boxes[i].tensor;
     }
 
-    var in_name_slices: [31][]const u8 = undefined;
+    var in_name_slices: [ext.types.MAX_METAL_BUFFERS][]const u8 = undefined;
     var out_name_slices: [16][]const u8 = undefined;
     for (kb.input_names, 0..) |nm, i| in_name_slices[i] = nm;
     for (kb.output_names, 0..) |nm, i| out_name_slices[i] = nm;
@@ -12436,3 +13122,158 @@ pub fn mlx_qqmm(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_array, 
 pub fn mlx_gather_qqmm(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_array, li: mlx_array, ri: mlx_array, group: mlx_optional_int, bits: mlx_optional_int, mode: ?[*:0]const u8, gx: mlx_array, gw: mlx_array, _: bool, s: mlx_stream) callconv(.c) c_int {
     return qqProduct(out, a, b, scales, li, ri, group, bits, mode, gx, gw, true, s);
 }
+
+/// Test-only harness exposing `ActiveStream`'s open-slot, wait-table, and completion-handler
+/// state machine for unit and TSan tests in `src/slice_a_epoch_tests.zig`.
+pub const slice_a_test = struct {
+    pub const EpochStream = ActiveStream;
+    pub const Kind = ExternalKind;
+    pub const EPOCH_NONE_VAL: u64 = EPOCH_NONE;
+    pub const EPOCH_UNBOUNDED_VAL: u64 = EPOCH_UNBOUNDED;
+    pub const RING_LEN: usize = INFLIGHT_RING_LEN;
+
+    pub fn initInPlace(self: *EpochStream, queue: ext.Stream, event: ext.Event) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        var dummy_dev: u8 = 0;
+        try self.initInPlace(0, @ptrCast(&dummy_dev), queue, false, null, event, false, false);
+    }
+
+    pub fn deinit(self: *EpochStream) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        self.deinit();
+    }
+
+    pub fn openEager(self: *EpochStream) ext.Error!u64 {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        try self.openEagerLocked(null, ZERO_EPOCHS);
+        return self.currentOpenEpochFast();
+    }
+
+    pub fn openExternal(self: *EpochStream, kind: Kind, early_kick_dispatches: u32) ext.Error!struct { token: u64, epoch: u64 } {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const token = try self.openExternal(kind, false, early_kick_dispatches);
+        return .{ .token = token, .epoch = self.currentOpenEpochFast() };
+    }
+
+    pub fn recordSessionDispatch(self: *EpochStream, count: u32) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        switch (self.open) {
+            .external => |*e| e.h.enc.dispatch_count += count,
+            .eager => |*h| {
+                h.enc.dispatch_count += count;
+                self.pending_dispatches += count;
+            },
+            .none => {},
+        }
+    }
+
+    pub fn maybeEarlyKick(self: *EpochStream, token: u64) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        try self.maybeEarlyKickExternal(token);
+    }
+
+    pub fn flushInSession(self: *EpochStream, token: u64) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        try self.flushInSessionExternal(token);
+    }
+
+    pub fn commitExternal(self: *EpochStream, token: u64, wait_completed: bool) ext.Error!u64 {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const r = try self.commitExternal(token, wait_completed);
+        return r.committed_epoch;
+    }
+
+    pub fn abortExternal(self: *EpochStream, token: u64) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        try self.abortExternal(token);
+    }
+
+    pub fn flushAsync(self: *EpochStream) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        try self.flushAsync();
+    }
+
+    pub fn sync(self: *EpochStream) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        try self.sync();
+    }
+
+    pub fn syncTerminal(self: *EpochStream) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        self.syncTerminal();
+    }
+
+    pub fn waitForEpoch(self: *EpochStream, ep: u64) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        try self.waitForEpoch(ep);
+    }
+
+    pub fn waitForEpochTerminal(self: *EpochStream, ep: u64) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        self.waitForEpochTerminal(ep);
+    }
+
+    pub fn waitForCommittedEpoch(self: *EpochStream, ep: u64) void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        self.waitForCommittedEpoch(ep);
+    }
+
+    pub fn isTerminal(self: *EpochStream, ep: u64) bool {
+        return self.isEpochTerminal(ep);
+    }
+
+    pub fn isSucceeded(self: *EpochStream, ep: u64) bool {
+        return self.isEpochSucceeded(ep);
+    }
+
+    pub fn isFailed(self: *EpochStream, ep: u64) bool {
+        return self.isEpochFailed(ep);
+    }
+
+    pub fn currentOpenEpoch(self: *const EpochStream) u64 {
+        return self.currentOpenEpochFast();
+    }
+
+    pub fn completedEpoch(self: *const EpochStream) u64 {
+        return self.completedEpochFast();
+    }
+
+    pub fn submittedEpoch(self: *const EpochStream) u64 {
+        return self.submitted_epoch.load(.acquire);
+    }
+
+    pub fn handledThrough(self: *const EpochStream) u64 {
+        return self.handled_through.load(.acquire);
+    }
+
+    pub fn pendingHandlers(self: *const EpochStream) u32 {
+        return self.pending_handlers.load(.acquire);
+    }
+
+    pub fn openTag(self: *EpochStream) enum { none, eager, external } {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return switch (self.open) {
+            .none => .none,
+            .eager => .eager,
+            .external => .external,
+        };
+    }
+
+    pub fn barrierTracking(use_concurrent: bool, has_fence: bool) bool {
+        return barrierTrackingEnabled(use_concurrent, has_fence);
+    }
+
+    pub fn setAfterFlushHook(hook: ?TestAfterFlushHook) void {
+        setTestAfterFlushHookForTest(hook);
+    }
+
+    pub fn sessionEpoch(ds: *const NativeDirectSession) u64 {
+        const st = ds.stream orelse return EPOCH_NONE;
+        return st.currentOpenEpochFast();
+    }
+};
