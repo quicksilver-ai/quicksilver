@@ -1214,69 +1214,9 @@ struct QsQuantParams {
     uint bits;
 };
 
-kernel void qs_quantize_affine_bf16(
-    const device bfloat16_t* w [[buffer(0)]],
-    device uint* w_q           [[buffer(1)]],
-    device bfloat16_t* scales  [[buffer(2)]],
-    device bfloat16_t* biases  [[buffer(3)]],
-    constant QsQuantParams& p  [[buffer(4)]],
-    uint2 gid                  [[thread_position_in_grid]]) {
-    const uint ng = p.K / p.group_size;
-    const uint g = gid.x;
-    const uint r = gid.y;
-    if (r >= p.rows || g >= ng) return;
-
-    const size_t w_base = size_t(r) * size_t(p.K) + size_t(g) * size_t(p.group_size);
-    float w_min = INFINITY;
-    float w_max = -INFINITY;
-    for (uint i = 0u; i < p.group_size; ++i) {
-        const float v = float(w[w_base + i]);
-        w_min = metal::fmin(w_min, v);
-        w_max = metal::fmax(w_max, v);
-    }
-
-    const float n_bins = float((1u << p.bits) - 1u);
-    constexpr float eps = 1e-7f;
-    float scale;
-    float bias;
-    if (p.bits == 1u) {
-        scale = metal::max(w_max - w_min, eps);
-        bias = w_min;
-    } else {
-        // Match Stock MLX affine_quantize (quantized.h): snap 0.0f onto the
-        // integer grid, anchor at the dominant outlier edge, and quantize with
-        // FP32 scale/bias using round-half-away-from-zero before storing BF16.
-        scale = metal::max((w_max - w_min) / n_bins, eps);
-        const bool side = metal::abs(w_min) > metal::abs(w_max);
-        scale = side ? scale : -scale;
-        const float edge = side ? w_min : w_max;
-        const float q0 = metal::round(edge / scale);
-        const bool at_zero = (q0 == 0.0f);
-        scale = at_zero ? scale : (edge / q0);
-        bias = at_zero ? 0.0f : edge;
-    }
-
-    const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
-    scales[sb_off] = bfloat16_t(scale);
-    biases[sb_off] = bfloat16_t(bias);
-
-    const uint pack = 32u / p.bits;
-    const uint words_per_group = p.group_size / pack;
-    const uint words_per_row = p.K / pack;
-    const uint mask = (1u << p.bits) - 1u;
-    const size_t q_base = size_t(r) * size_t(words_per_row) + size_t(g) * size_t(words_per_group);
-
-    for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
-        uint packed = 0u;
-        for (uint j = 0u; j < pack; ++j) {
-            const float v = float(w[w_base + w_i * pack + j]);
-            const float qf = metal::clamp(metal::round((v - bias) / scale), 0.0f, n_bins);
-            packed |= (uint(qf) & mask) << (j * p.bits);
-        }
-        w_q[q_base + w_i] = packed;
-    }
-}
-
+// Stock MLX affine_quantize (quantized.h): computes in f32, snaps 0.0f onto the integer grid,
+// anchors at the dominant outlier edge and rounds half away from zero. The caller casts scales and
+// biases to w's dtype afterwards, as stock stores them.
 kernel void qs_quantize_affine_f32(
     const device float* w     [[buffer(0)]],
     device uint* w_q          [[buffer(1)]],
