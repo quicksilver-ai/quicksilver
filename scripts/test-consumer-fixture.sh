@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# G-fixture gate: proves Quicksilver's root module (`dep.module("quicksilver")`) compiles
+# cleanly for external consumers both via path dependency (Run 1) and via a `.paths`-filtered
+# hash archive created with `git archive HEAD` + `zig fetch` with macOS precompile ON (Run 2).
+# All cache, global-cache, and output directories live strictly outside the repository so
+# `zigcheck` never walks fetched copies of core.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "$ROOT/scripts/ci/test-lib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-consumer-fixture.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+CONSUMER="$ROOT/tests/consumer"
+for stray in .zig-cache zig-out zig-pkg; do
+  if [ -e "$CONSUMER/$stray" ]; then
+    echo "FAIL: stray $CONSUMER/$stray exists before run (would pollute zigcheck)" >&2
+    exit 1
+  fi
+done
+
+# Run 1: local path dependency (`.quicksilver = .{ .path = "../.." }`), zero network.
+mkdir -p "$TMP/gc-path" "$TMP/cache-path" "$TMP/out-path"
+(
+  cd "$CONSUMER"
+  ZIG_GLOBAL_CACHE_DIR="$TMP/gc-path" \
+    zig build \
+      --cache-dir "$TMP/cache-path" \
+      --prefix "$TMP/out-path" \
+      -Dprecompile-metal=false
+)
+echo "PASS G-fixture Run 1: path dependency compiles broad consumer surface"
+
+# Run 2: `git archive HEAD` + `zig fetch` (applies build.zig.zon `.paths`), default precompile
+# (enabled on macOS, gating core's precompile script in dependency mode).
+mkdir -p "$TMP/gc-hash" "$TMP/cache-hash" "$TMP/out-hash" "$TMP/hash-consumer"
+git -C "$ROOT" archive --format=tar.gz -o "$TMP/quicksilver.tar.gz" HEAD
+qs_hash="$(ZIG_GLOBAL_CACHE_DIR="$TMP/gc-hash" zig fetch "$TMP/quicksilver.tar.gz")"
+if [ -z "$qs_hash" ]; then
+  echo "FAIL: zig fetch returned empty hash" >&2
+  exit 1
+fi
+cp "$CONSUMER/build.zig" "$CONSUMER/main.zig" "$TMP/hash-consumer/"
+awk -v hash="$qs_hash" '
+  /\.path = "\.\.\/\.\.",/ {
+    print "            .url = \"https://example.invalid/quicksilver.tar.gz\","
+    print "            .hash = \"" hash "\","
+    next
+  }
+  { print }
+' "$CONSUMER/build.zig.zon" > "$TMP/hash-consumer/build.zig.zon"
+
+(
+  cd "$TMP/hash-consumer"
+  ZIG_GLOBAL_CACHE_DIR="$TMP/gc-hash" \
+    zig build \
+      --cache-dir "$TMP/cache-hash" \
+      --prefix "$TMP/out-hash"
+)
+echo "PASS G-fixture Run 2: .paths-filtered archive dependency compiles with default precompile"
+
+# Assert repository working tree stayed spotless (no cache/pkg artifacts under tests/consumer/).
+for stray in .zig-cache zig-out zig-pkg; do
+  if [ -e "$CONSUMER/$stray" ]; then
+    echo "FAIL: G-fixture left stray $CONSUMER/$stray inside repo" >&2
+    exit 1
+  fi
+done
+echo "PASS G-fixture: repository tree clean (zero stray cache/pkg artifacts)"

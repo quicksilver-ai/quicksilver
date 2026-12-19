@@ -2407,3 +2407,240 @@ test "live rows QPK-2 and QPK-3: forbid probeHost in quickpack and confine obser
         }
     }
 }
+
+// ── Test 16: `strings_only_in_owners` rule kind and MG-1 owner-pin tests ──
+
+test "MG-1: strings_only_in_owners derives forbidden literals from owner, catches multiline/traversal/alias roots, allows non-graph roots" {
+    const a = std.testing.allocator;
+
+    // 1. Pin MG-1 row invariants in table.zig (kills owner-widening or scope-narrowing mutants).
+    var mg1_opt: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "MG-1")) {
+            mg1_opt = row;
+            break;
+        }
+    }
+    try std.testing.expect(mg1_opt != null);
+    const mg1 = mg1_opt.?;
+    try std.testing.expectEqual(@as(usize, 1), mg1.owners.len);
+    try std.testing.expectEqualStrings("build.zig", mg1.owners[0].path);
+    try std.testing.expect(mg1.owners[0].decl != null);
+    try std.testing.expectEqualStrings("quicksilverModules", mg1.owners[0].decl.?);
+    try std.testing.expectEqual(@as(usize, 2), mg1.scope.len);
+    try std.testing.expectEqualStrings("build.zig", mg1.scope[0]);
+    try std.testing.expectEqualStrings("packages/", mg1.scope[1]);
+    try std.testing.expectEqual(@as(usize, 0), mg1.allow.len);
+    try std.testing.expect(mg1.rule == .strings_only_in_owners);
+    const mg1_spec = mg1.rule.strings_only_in_owners;
+    try std.testing.expect(mg1_spec.forbid_alias_roots_from != null);
+    try std.testing.expectEqualStrings("src/root.zig", mg1_spec.forbid_alias_roots_from.?);
+    try std.testing.expectEqual(@as(usize, 3), mg1_spec.derive_suffixes.len);
+
+    const test_row = [_]zc.Row{.{
+        .id = "MG-1",
+        .added_by = "plugin-modgraph",
+        .scope = &.{ "build.zig", "packages/" },
+        .owners = &.{.{ .path = "build.zig", .decl = "quicksilverModules" }},
+        .include_tests = false,
+        .rule = .{
+            .strings_only_in_owners = .{
+                .derive_suffixes = &.{ ".zig", ".m", ".h" },
+                .extra = &.{"extra/forbidden.txt"},
+                .forbid_alias_roots_from = "src/root.zig",
+            },
+        },
+    }};
+
+    const core_root_src =
+        \\pub const types = @import("types.zig");
+        \\pub const backend = @import("backend/metal.zig");
+        \\
+    ;
+    const owner_build =
+        \\fn quicksilverModules() void {
+        \\    _ = "src/root.zig";
+        \\    _ = "src/op_contract/root.zig";
+        \\    _ = "packages/quickformats/src/root.zig";
+        \\    _ = "packages/groups/llm/root.zig";
+        \\    _ = "src/c/qs_metal.m";
+        \\    _ = "src/c/qs_metal.h";
+        \\    _ = "non_derived.txt";
+        \\}
+        \\pub fn build() void {
+        \\    _ = "packages/quickdraft/src/root.zig";
+        \\    _ = "packages/quickbatch/src/root.zig";
+        \\    _ = "packages/qsenv/src/tests.zig";
+        \\    _ = "src/gpu_tests.zig";
+        \\    _ = "non_derived.txt";
+        \\}
+        \\
+    ;
+
+    // 2. Clean graph + legitimate non-graph roots + subpackage local `src/root.zig` pass cleanly.
+    {
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", owner_build, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/rms_reference.zig", "pub const ref = 1;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/gpu_tests.zig", "const ref = @import(\"rms_reference.zig\");\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/sub/src/root.zig", "pub const x = 1;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/sub/build.zig", "pub fn build() void { _ = \"src/root.zig\"; }\n", &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 3. Derived literal (`src/root.zig`, `src/c/qs_metal.m`, `packages/groups/llm/root.zig`, multiline) outside owner fails.
+    {
+        const bad_build =
+            \\fn quicksilverModules() void {
+            \\    _ = "src/root.zig";
+            \\    _ = "src/c/qs_metal.m";
+            \\    _ = "packages/groups/llm/root.zig";
+            \\}
+            \\pub fn rogueGraph() void {
+            \\    _ = "src/root.zig";
+            \\    _ = "src/c/qs_metal.m";
+            \\    _ = "packages/groups/llm/root.zig";
+            \\    _ =
+            \\        \\src/root.zig
+            \\    ;
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", bad_build, &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 4), r.findings.items.len);
+        for (r.findings.items) |f| {
+            try std.testing.expectEqualStrings("MG-1", f.row_id);
+            try std.testing.expectEqualStrings("rogueGraph", f.decl);
+        }
+    }
+
+    // 4. Relative traversal `../../src/root.zig` from subpackage fails.
+    {
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", owner_build, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/sub/build.zig", "pub fn build() void { _ = \"../../src/root.zig\"; }\n", &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MG-1", 1, 27, "build");
+    }
+
+    // 5. Alias root (`src/cuda_ops_test.zig` relatively importing `types.zig`) wired in build.zig fails.
+    {
+        const alias_build =
+            \\fn quicksilverModules() void {
+            \\    _ = "src/root.zig";
+            \\}
+            \\pub fn build() void {
+            \\    _ = "src/cuda_ops_test.zig";
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", alias_build, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/cuda_ops_test.zig", "const types = @import(\"types.zig\");\n", &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "src/cuda_ops_test.zig") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "src/types.zig") != null);
+    }
+
+    // 6. Owner with zero matching literals fails closed with ZC-SCOPE.
+    {
+        const empty_owner_build =
+            \\fn quicksilverModules() void {}
+            \\pub fn build() void {}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", empty_owner_build, &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
+    }
+
+    // 7. Stale allow entry in `strings_only_in_owners` fails closed with ZC-STALE.
+    {
+        const allow_arr = [_]zc.Allow{.{
+            .site = .{ .path = "build.zig", .decl = "build" },
+            .name = "src/c/qs_metal.h",
+            .count = 1,
+            .reason = "test allow",
+            .remover = "PR X",
+        }};
+        var row_with_allow = test_row[0];
+        row_with_allow.allow = &allow_arr;
+        const single = [_]zc.Row{row_with_allow};
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", owner_build, &single, NO_ALLOW, &st, &r);
+        try st.finalize(a, &single, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);
+    }
+
+    // 8. Explicit `extra` literal outside owner fails with MG-1.
+    {
+        const extra_build =
+            \\fn quicksilverModules() void {
+            \\    _ = "src/root.zig";
+            \\}
+            \\pub fn build() void {
+            \\    _ = "extra/forbidden.txt";
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", extra_build, &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
+    }
+
+    // 9. Transitive alias root (`src/alias_trans.zig` -> `src/mid.zig` -> `src/types.zig`) fails.
+    {
+        const trans_build =
+            \\fn quicksilverModules() void {
+            \\    _ = "src/root.zig";
+            \\}
+            \\pub fn build() void {
+            \\    _ = "src/alias_trans.zig";
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", trans_build, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/mid.zig", "pub const types = @import(\"types.zig\");\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/alias_trans.zig", "const mid = @import(\"mid.zig\");\n", &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
+    }
+}

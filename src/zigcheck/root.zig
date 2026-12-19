@@ -89,6 +89,18 @@ pub const UntrustedGitSubcommands = struct {
     excluded_sites: []const Site = &.{},
 };
 
+/// Derives a forbidden string-literal set from string literals inside `owners` whose decoded
+/// values end with any suffix in `derive_suffixes` (via `ast.decodeStringNode`), plus optional
+/// `extra` literals. Any occurrence of a derived string outside `owners` within `scope` fails.
+/// When `forbid_alias_roots_from` is set (e.g. `"src/root.zig"`), any `.zig` path literal
+/// outside `owners` whose target file relatively `@import`s a file in the root's transitive
+/// relative-import closure also fails (catches hand-built alias roots).
+pub const StringsOnlyInOwners = struct {
+    derive_suffixes: []const []const u8,
+    extra: []const []const u8 = &.{},
+    forbid_alias_roots_from: ?[]const u8 = null,
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
@@ -96,6 +108,7 @@ pub const Rule = union(enum) {
     no_binop_on_field: NoBinopOnField,
     fn_requires: FnRequires,
     untrusted_git_subcommands: UntrustedGitSubcommands,
+    strings_only_in_owners: StringsOnlyInOwners,
 };
 
 /// One owner-rule row in `table.zig`.

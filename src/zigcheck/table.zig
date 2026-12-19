@@ -1702,6 +1702,22 @@ pub const rows = [_]Row{
         } },
     },
     .{
+        .id = "MG-1",
+        .added_by = "plugin-modgraph",
+        .scope = &.{ "build.zig", "packages/" },
+        .owners = &.{
+            .{ .path = "build.zig", .decl = "quicksilverModules" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_only_in_owners = .{
+                .derive_suffixes = &.{ ".zig", ".m", ".h" },
+                .forbid_alias_roots_from = "src/root.zig",
+            },
+        },
+    },
+    .{
         .id = "OA-V1",
         .added_by = "op-args-1b",
         .scope = &op_args_scope,
