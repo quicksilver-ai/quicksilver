@@ -42,19 +42,20 @@ test "CUDA driver: deferred launches, argument snapshots and managed readback" {
     try local.copyFromHost(stream, 4, std.mem.asBytes(&input));
     var cmd = try Command.begin(stream, false);
     defer cmd.release();
+    const tt = qs.op_contract.mintTestTicket();
     var enc = try cmd.beginCompute();
-    enc.setPipeline(pipeline);
+    try enc.bindPipeline(tt, pipeline);
     try enc.setBuffer(local.raw, 4, 0);
     try enc.setBuffer(shared.raw, 0, 1);
     var scale: f32 = 2;
     try enc.setValue(f32, &scale, 2);
     try enc.setValue(u32, &n, 3);
-    try enc.dispatchThreads(.{ n, 1, 1 }, .{ 128, 1, 1 });
+    try enc.launchThreads(tt, .{ n, 1, 1 }, .{ 128, 1, 1 });
     scale = -3;
     try enc.setBuffer(shared.raw, 0, 0);
     try enc.setBuffer(local.raw, 4, 1);
     try enc.setValue(f32, &scale, 2);
-    try enc.dispatchThreadgroups(.{ 3, 1, 1 }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(tt, .{ 3, 1, 1 }, .{ 128, 1, 1 });
     enc.end();
     try expect(host[0] == -1);
     try cmd.signalSharedEvent(pool.event, epoch);
@@ -81,8 +82,8 @@ test "CUDA driver: deferred launches, argument snapshots and managed readback" {
     defer bad.release();
     try bad.waitSharedEvent(pool.event, epoch);
     var incomplete = try bad.beginCompute();
-    incomplete.setPipeline(pipeline);
-    try incomplete.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+    try incomplete.bindPipeline(tt, pipeline);
+    try incomplete.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
     incomplete.end();
     try bad.signalSharedEvent(pool.event, epoch + 1);
     try expectError(error.InvalidShape, bad.commitAndWait());
@@ -109,11 +110,12 @@ test "CUDA driver: synchronous dispatch retains encoded resources" {
         defer input.deinit();
         const value: u32 = 123456;
         try input.copyFromHost(stream, 0, std.mem.asBytes(&value));
+        const tt = qs.op_contract.mintTestTicket();
         var enc = try cmd.beginCompute();
-        enc.setPipeline(pipeline);
+        try enc.bindPipeline(tt, pipeline);
         try enc.setBuffer(result.raw, 0, 0);
         try enc.setBuffer(input.raw, 0, 1);
-        try enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc.end();
     }
     _ = try cmd.commitAndWait();
@@ -165,11 +167,12 @@ test "CUDA driver: CommandBuffer lifecycle K01-K05 parity" {
     }
     // K05: dispatch with no pipeline set
     {
+        const tt = qs.op_contract.mintTestTicket();
         var cb = try Command.begin(stream, false);
         defer cb.release();
         var enc = try cb.beginCompute();
         defer enc.end();
-        try expectError(error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
-        try expectError(error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try expectError(error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try expectError(error.FunctionNotFound, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
     }
 }

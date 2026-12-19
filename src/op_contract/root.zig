@@ -38,6 +38,13 @@ pub const ParseError = error{
 
 const KERNEL_ID_SEED: u64 = 0x5153_4b49_4431_0001; // "QSKID1\0\x01"
 
+/// Entry-point prefix reserved for runtime-generated `custom_kernel` MSL functions.
+pub const CUSTOM_KERNEL_PREFIX: []const u8 = "qs_ck_";
+
+/// Family-level kernel identifier authorized by `custom_kernel_contract`.
+/// Every pipeline compiled from a `"qs_ck_<name>..."` entry point carries `kernelId(CUSTOM_KERNEL_FAMILY_NAME)`.
+pub const CUSTOM_KERNEL_FAMILY_NAME: [:0]const u8 = CUSTOM_KERNEL_PREFIX ++ "*";
+
 /// Deterministic non-zero `u64` identifier for a kernel entry-point name.
 /// Returns `0` only for an empty name so default-initialized synthetic pipelines (`kernel_id = 0`)
 /// never collide with any valid kernel entry point.
@@ -47,8 +54,19 @@ pub fn kernelId(name: []const u8) u64 {
     return if (h == 0) 1 else h;
 }
 
+/// Returns the `Pipeline.kernel_id` assigned when compiling entry point `name`.
+/// Runtime-generated `custom_kernel` entry points (`"qs_ck_..."`) carry the family ID
+/// `kernelId(CUSTOM_KERNEL_FAMILY_NAME)`; all static kernels carry `kernelId(name)`.
+pub fn pipelineKernelId(name: []const u8) u64 {
+    if (name.len > CUSTOM_KERNEL_PREFIX.len and std.mem.startsWith(u8, name, CUSTOM_KERNEL_PREFIX)) {
+        return kernelId(CUSTOM_KERNEL_FAMILY_NAME);
+    }
+    return kernelId(name);
+}
+
 /// Computes a sorted, duplicate-free comptime slice of `u64` kernel IDs for one route.
-/// Fails compilation on an empty list, an empty kernel name, or duplicate/colliding IDs.
+/// Fails compilation on an empty list, an empty kernel name, a non-family `"qs_ck_..."` name,
+/// or duplicate/colliding IDs.
 pub fn comptimeKernelIds(comptime names: []const [:0]const u8) []const u64 {
     comptime {
         if (names.len == 0) {
@@ -58,6 +76,9 @@ pub fn comptimeKernelIds(comptime names: []const [:0]const u8) []const u64 {
         for (names, 0..) |name, i| {
             if (name.len == 0) {
                 @compileError("OpContract kernel name must be non-empty");
+            }
+            if (std.mem.startsWith(u8, name, CUSTOM_KERNEL_PREFIX) and !std.mem.eql(u8, name, CUSTOM_KERNEL_FAMILY_NAME)) {
+                @compileError("OpContract custom_kernel routes must authorize CUSTOM_KERNEL_FAMILY_NAME");
             }
             ids[i] = kernelId(name);
         }
@@ -430,6 +451,12 @@ pub fn checkedAddU64(a: u64, b: u64) Error!u64 {
 pub fn dimU32(f: ArgFacts, axis: usize) Error!u32 {
     if (f.ndim > MAX_DIMS or axis >= f.ndim) return Error.InvalidShape;
     return checkedDimU32(f.shape[axis]);
+}
+
+/// True iff `f.byte_offset` is a multiple of `alignment` (`alignment > 0`).
+pub fn isByteOffsetAligned(f: ArgFacts, alignment: usize) bool {
+    if (alignment == 0) return false;
+    return (f.byte_offset % alignment) == 0;
 }
 
 /// Checked element count (`<= index_limit`), failing closed on negative dims or overflow.
@@ -1186,4 +1213,20 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     try checkBind(mintTestTicket(), 0);
     try checkBind(mintMlxCompatTicket(), kernelId("mlx_k"));
     try checkBind(mintReplayTicket(), kernelId("replay_k"));
+
+    // Family-level pipelineKernelId maps runtime-generated `qs_ck_*` names to CUSTOM_KERNEL_FAMILY_NAME,
+    // leaving static names, bare `qs_ck_`, and empty names distinct.
+    const ck_family = kernelId(CUSTOM_KERNEL_FAMILY_NAME);
+    try testing.expect(ck_family != 0);
+    try testing.expectEqual(ck_family, pipelineKernelId("qs_ck_demo_float_float"));
+    try testing.expectEqual(ck_family, pipelineKernelId("qs_ck_a"));
+    try testing.expect(pipelineKernelId("qs_ck_") != ck_family);
+    try testing.expectEqual(kernelId("qs_llm_rmsnorm_residual_bf16"), pipelineKernelId("qs_llm_rmsnorm_residual_bf16"));
+    try testing.expectEqual(@as(u64, 0), pipelineKernelId(""));
+
+    // isByteOffsetAligned checks byte_offset divisibility without caller binops on byte_offset.
+    try testing.expect(isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 0), 2));
+    try testing.expect(isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 6), 2));
+    try testing.expect(!isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 3), 2));
+    try testing.expect(!isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 0), 0));
 }

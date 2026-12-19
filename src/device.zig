@@ -147,7 +147,7 @@ pub const Device = struct {
             .max_tg_threads = ck.max_threads_per_block,
             .simd_width = ck.warp_size,
             .math_mode = math_mode,
-            .kernel_id = op_contract.kernelId(fn_name_z),
+            .kernel_id = op_contract.pipelineKernelId(fn_name_z),
         };
     }
 

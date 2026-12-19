@@ -374,6 +374,31 @@ pub fn main(init: std.process.Init) !void {
         zig_exe,
         op_contract_root,
         work_dir,
+        "bad_custom_kernel_non_family",
+        \\const oc = @import("op_contract");
+        \\const Arg = enum(u8) { x = 0 };
+        \\const Route = enum(u8) { metal = 0 };
+        \\fn dims(_: *const oc.Facts(Arg), _: void) oc.Error!oc.Need(Arg, void) {
+        \\    return .{ .dims = {}, .elems = .init(.{ .x = 1 }) };
+        \\}
+        \\const bad: oc.OpContract(Arg, Route, void, void) = .{
+        \\    .args = .init(.{
+        \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        \\    }),
+        \\    .kernels = .init(.{ .metal = &.{"qs_ck_specific_kernel"} }),
+        \\    .dims = dims,
+        \\};
+        \\comptime { oc.assertValidDecl(&bad); }
+    ,
+        "OpContract custom_kernel routes must authorize CUSTOM_KERNEL_FAMILY_NAME",
+    );
+
+    try runExpectCompileFail(
+        allocator,
+        init.io,
+        zig_exe,
+        op_contract_root,
+        work_dir,
         "bad_empty_ticket_literal",
         \\const oc = @import("op_contract");
         \\pub export fn trigger() void {

@@ -4343,20 +4343,21 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         try std.testing.expectError(qs.Error.CommandBufferCommitFailed, cb.commitAndWait());
         try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, cb.wait());
         // K05: dispatch before setPipeline -> FunctionNotFound with 0 backend calls.
-        try std.testing.expectError(qs.Error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
-        try std.testing.expectError(qs.Error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        const tt = qs.op_contract.mintTestTicket();
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
         try std.testing.expectEqual(before, Counting.calls);
 
         // Valid encoder ops succeed.
-        enc.setPipeline(pso);
+        try enc.bindPipeline(tt, pso);
         try enc.setBuffer(dummy_buf, 0, 0);
         try enc.setBytes(@ptrCast(&scalar), @sizeOf(u32), 1);
         try enc.setTensor(dummy_tensor, 2);
         try enc.setTensorReadOnly(dummy_tensor, 3);
         try enc.setThreadgroupMemory(256, 0);
         enc.memoryBarrierBuffers();
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
-        try enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         try std.testing.expectEqual(@as(usize, 1), Counting.launch_blocks_calls);
         try std.testing.expectEqual(@as(usize, 1), Counting.launch_threads_calls);
 
@@ -4368,8 +4369,8 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         // Stale encoder handle after cb.release() is refused with UnsupportedOperation (0 backend calls).
         const after_rel = Counting.calls;
         try std.testing.expectError(qs.Error.UnsupportedOperation, enc.setBuffer(dummy_buf, 0, 0));
-        try std.testing.expectError(qs.Error.UnsupportedOperation, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
-        enc.setPipeline(pso);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try enc.bindPipeline(tt, pso);
         try std.testing.expectError(qs.Error.UnsupportedOperation, enc.setThreadgroupMemory(64, 0));
         enc.memoryBarrierBuffers();
         enc.end();
@@ -4379,6 +4380,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
     // 3. COMMITTED state: K02 (second commit), events/encoder/commitAndWait refused; wait -> done.
     {
         Counting.reset();
+        const tt = qs.op_contract.mintTestTicket();
         var cb = try qs.CommandBuffer.begin(stream, false);
         var enc = try cb.beginComputeConcurrent();
         var enc_copy = enc; // kept before enc.end()
@@ -4388,8 +4390,8 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         // Encoder copy used after end() in recording state -> EncoderBeginFailed (0 backend calls).
         const before_rec = Counting.calls;
         try std.testing.expectError(qs.Error.EncoderBeginFailed, enc_copy.setBuffer(dummy_buf, 0, 0));
-        try std.testing.expectError(qs.Error.EncoderBeginFailed, enc_copy.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
-        enc_copy.setPipeline(pso);
+        try std.testing.expectError(qs.Error.EncoderBeginFailed, enc_copy.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try enc_copy.bindPipeline(tt, pso);
         enc_copy.end();
         try std.testing.expectEqual(before_rec, Counting.calls);
 
@@ -4428,22 +4430,23 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
 
         // Same-CB encoder Handle check (mirrors CUDA where enc_raw == cmd_raw) + pipe_keep killer:
         // setPipeline on enc1 -> end() MUST clear pipeline_set so enc2 without setPipeline returns FunctionNotFound.
+        const tt = qs.op_contract.mintTestTicket();
         var cb_seq = try qs.CommandBuffer.begin(stream, false);
         var enc1 = try cb_seq.beginCompute();
         var stale_enc1 = enc1;
-        enc1.setPipeline(pso);
-        try enc1.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc1.bindPipeline(tt, pso);
+        try enc1.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc1.end();
         var enc2 = try cb_seq.beginCompute();
         try std.testing.expect(!stale_enc1.enc_handle.eql(enc2.enc_handle));
         const before_seq = Counting.calls;
         try std.testing.expectError(qs.Error.EncoderBeginFailed, stale_enc1.setBuffer(dummy_buf, 0, 0));
-        try std.testing.expectError(qs.Error.EncoderBeginFailed, stale_enc1.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
-        stale_enc1.setPipeline(pso);
+        try std.testing.expectError(qs.Error.EncoderBeginFailed, stale_enc1.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try stale_enc1.bindPipeline(tt, pso);
         stale_enc1.end();
         // Kills mutant `pipe_keep`: end() cleared pipeline_set, so enc2 without setPipeline MUST fail K05 with 0 calls.
-        try std.testing.expectError(qs.Error.FunctionNotFound, enc2.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
-        try std.testing.expectError(qs.Error.FunctionNotFound, enc2.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc2.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc2.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
         try std.testing.expectEqual(before_seq, Counting.calls);
         enc2.end();
         cb_seq.release();
@@ -4471,14 +4474,14 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         try std.testing.expectError(qs.Error.UnsupportedOperation, cb_old_mut.wait());
         try std.testing.expectError(qs.Error.UnsupportedOperation, cb_old_mut.beginCompute());
         try std.testing.expectError(qs.Error.UnsupportedOperation, enc_old_mut.setBuffer(dummy_buf, 0, 0));
-        try std.testing.expectError(qs.Error.UnsupportedOperation, enc_old_mut.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
-        enc_old_mut.setPipeline(pso);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, enc_old_mut.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try enc_old_mut.bindPipeline(tt, pso);
         enc_old_mut.end();
         cb_old_mut.release();
         try std.testing.expectEqual(before_stale, Counting.calls);
         // cb_new is completely unaffected (still encoding, pipeline_set still false).
         try std.testing.expectEqual(qs.encoder.Phase.encoding, cb_new.phase().?);
-        try std.testing.expectError(qs.Error.FunctionNotFound, enc_new.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc_new.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
     }
 
     // 5. Moved-from copy (R2-5): take() and legacy raw=null move both make errdefer release() a no-op.
@@ -4553,11 +4556,12 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         Counting.reset();
         var graph = qs.ReplayGraph.init(std.testing.allocator);
         defer graph.deinit();
+        const tt = qs.op_contract.mintTestTicket();
         var rec_enc: qs.Encoder = .{ .vt = &Counting.vt, .raw = null };
         rec_enc.attachRecorder(&graph);
-        rec_enc.setPipeline(pso);
+        try rec_enc.bindPipeline(tt, pso);
         try rec_enc.setBuffer(dummy_buf, 0, 0);
-        try rec_enc.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 32, 1, 1 });
+        try rec_enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 32, 1, 1 });
         rec_enc.end();
         try std.testing.expectEqual(@as(usize, 0), Counting.calls);
         try std.testing.expectEqual(@as(usize, 1), graph.cmds.items.len);
@@ -4810,8 +4814,9 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
         var enc = try cb.beginCompute();
         defer enc.end();
         const after_enc = OldApiMock.backend_calls;
-        try std.testing.expectError(qs.Error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
-        try std.testing.expectError(qs.Error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        const tt = qs.op_contract.mintTestTicket();
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
         try std.testing.expectEqual(after_enc, OldApiMock.backend_calls);
     }
     // K06: llm.Step.phase is deleted (runtime expectation so this compiles and fails on main).
@@ -5014,28 +5019,29 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     qs.encoder.resetVerifyLiveStatsForTest();
     var cb = try qs.CommandBuffer.begin(stream, false);
     defer cb.release();
+    const tt = qs.op_contract.mintTestTicket();
     {
         var enc = try cb.beginCompute();
         defer enc.end();
         try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
-        try std.testing.expectError(qs.Error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
         try std.testing.expectError(qs.Error.BufferSlotOverflow, enc.setThreadgroupMemory(256, qs.types.MAX_METAL_BUFFERS));
 
-        enc.setPipeline(pso_a);
-        enc.setPipeline(pso_a); // deduped when eager_v2=1, re-emitted when eager_v2=0
+        try enc.bindPipeline(tt, pso_a);
+        try enc.bindPipeline(tt, pso_a); // deduped when eager_v2=1, re-emitted when eager_v2=0
         try std.testing.expectEqual(@as(usize, if (eager_v2) 1 else 2), Hooks.pso_calls);
 
         // Dispatch 1 binds 16 KiB dynamic tgmem at index 0.
         try enc.setThreadgroupMemory(16384, 0);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         try std.testing.expectEqual(@as(usize, 0), Hooks.tgmem_zeros);
 
         // Dispatch 2 (same PSO, NO setThreadgroupMemory) preserves slot 0 for same-PSO loops.
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         try std.testing.expectEqual(@as(usize, 0), Hooks.tgmem_zeros);
 
         // Switching to pso_b always resets stale slot 0 back to 0.
-        enc.setPipeline(pso_b);
+        try enc.bindPipeline(tt, pso_b);
         try std.testing.expectEqual(@as(usize, if (eager_v2) 2 else 3), Hooks.pso_calls);
         try std.testing.expectEqual(@as(usize, 1), Hooks.tgmem_zeros);
         try std.testing.expectEqual(@as(usize, 0), Hooks.last_tgmem_len);
@@ -5044,9 +5050,9 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
         // Dispatch 3 binds 8 KiB at index 1 on pso_b, then binds 4 KiB at index 2 BEFORE
         // switching back to pso_a: only stale index 1 resets to 0; freshly-set index 2 stays.
         try enc.setThreadgroupMemory(8192, 1);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         try enc.setThreadgroupMemory(4096, 2);
-        enc.setPipeline(pso_a);
+        try enc.bindPipeline(tt, pso_a);
         try std.testing.expectEqual(@as(usize, if (eager_v2) 3 else 4), Hooks.pso_calls);
         try std.testing.expectEqual(@as(usize, 2), Hooks.tgmem_zeros);
         try std.testing.expectEqual(@as(u32, 1), Hooks.last_tgmem_idx);
@@ -5056,9 +5062,9 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     {
         var enc2 = try cb.beginCompute();
         defer enc2.end();
-        enc2.setPipeline(pso_a);
+        try enc2.bindPipeline(tt, pso_a);
         try std.testing.expectEqual(@as(usize, if (eager_v2) 4 else 5), Hooks.pso_calls);
-        try enc2.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc2.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
     }
 
     const vstats = qs.encoder.verifyLiveStatsForTest();
