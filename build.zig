@@ -12,22 +12,6 @@
 const std = @import("std");
 const quickdevice_build = @import("quickdevice");
 
-pub const PrecompiledMetalShader = struct {
-    path: []const u8,
-    modes: []const u8,
-    std: []const u8,
-};
-
-pub const precompiled_metal_shaders = [_]PrecompiledMetalShader{
-    .{ .path = "src/metal/qs_ops.metal", .modes = "precise", .std = "metal3.2" },
-    .{ .path = "src/metal/qs_elem_ops.metal", .modes = "precise", .std = "metal3.2" },
-    .{ .path = "src/metal/qs_llm.metal", .modes = "precise", .std = "metal3.2" },
-    .{ .path = "src/metal/qs_nax_ops.metal", .modes = "precise", .std = "metal4" },
-    .{ .path = "src/metal/qs_mlx_nax_qmm.metal", .modes = "precise", .std = "metal4" },
-    .{ .path = "src/metal/qs_mlx_nax_sdpa.metal", .modes = "precise", .std = "metal4" },
-    .{ .path = "src/metal/qs_mlx_nax_gemm_thin.metal", .modes = "precise", .std = "metal4" },
-};
-
 const CoreModulesOpts = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
@@ -35,7 +19,7 @@ const CoreModulesOpts = struct {
     test_probes: bool = false,
     precompile: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
-    /// `quickformats`, `quickgroup_llm`) via `b.addModule` for R0 and dependency consumers.
+    /// `quickformats`, `quickgroup_llm`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
     export_modules: bool = false,
 };
 
@@ -52,9 +36,66 @@ const CoreModules = struct {
     quickdevice_dep: *std.Build.Dependency,
     quickgroup_common_header: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
+    metal_units: *std.Build.Module,
     qs_metal_c: *std.Build.Module,
     precompiled_metallibs: *std.Build.Module,
 };
+
+fn createMetalUnitsModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    kg_common_hdr_mod: *std.Build.Module,
+    kg_llm_mod: *std.Build.Module,
+    export_module: bool,
+) *std.Build.Module {
+    const create_opts: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("src/metal_units.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+        },
+    };
+    const mod = if (export_module)
+        b.addModule("metal_units", create_opts)
+    else
+        b.createModule(create_opts);
+    mod.addAnonymousImport("qs_formats_decode.qk.hpp", .{
+        .root_source_file = b.path("packages/groups/formats/kernels/qs_formats_decode.qk.hpp"),
+    });
+    mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{
+        .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"),
+    });
+    return mod;
+}
+
+fn createQsAotExe(b: *std.Build) *std.Build.Step.Compile {
+    const host = b.graph.host;
+    const kg_hdr_host = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/header.zig"),
+        .target = host,
+        .optimize = .ReleaseFast,
+    });
+    const kg_llm_host = b.createModule(.{
+        .root_source_file = b.path("packages/groups/llm/root.zig"),
+        .target = host,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+    });
+    const metal_units_host = createMetalUnitsModule(b, host, .ReleaseFast, kg_hdr_host, kg_llm_host, false);
+    const aot_mod = b.createModule(.{
+        .root_source_file = b.path("scripts/qs_aot.zig"),
+        .target = host,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "metal_units", .module = metal_units_host }},
+    });
+    return b.addExecutable(.{
+        .name = "qs-aot",
+        .root_module = aot_mod,
+    });
+}
 
 /// Single authoritative owner of the Quicksilver module graph.
 /// Every core target (R0, TSan, host fusion, negative compile checks) and every external
@@ -131,6 +172,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(kg_llm_create);
 
+    const metal_units_mod = createMetalUnitsModule(
+        b,
+        opts.target,
+        opts.optimize,
+        kg_common_hdr_mod,
+        kg_llm_mod,
+        opts.export_modules,
+    );
+
     const tc = b.addTranslateC(.{
         .root_source_file = b.path("src/c/qs_metal.h"),
         .target = opts.target,
@@ -142,17 +192,12 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const qs_metal_c_mod = tc.createModule();
 
     const precompiled_mod = if (opts.precompile and opts.target.result.os.tag == .macos) blk: {
-        const cmd = b.addSystemCommand(&.{"bash"});
-        cmd.setName("precompile-metallibs");
-        cmd.setEnvironmentVariable("ZIG", b.graph.zig_exe);
-        cmd.addFileArg(b.path("scripts/precompile_metallibs.sh"));
-        const out_dir = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
-        for (precompiled_metal_shaders) |shader| {
-            cmd.addArg("--shader");
-            cmd.addFileArg2(b.path(shader.path), .{
-                .suffix = b.fmt(":{s}:{s}", .{ shader.modes, shader.std }),
-            });
-        }
+        const qs_aot_exe = createQsAotExe(b);
+        const run_aot = b.addRunArtifact(qs_aot_exe);
+        run_aot.setName("precompile-metallibs");
+        const out_dir = run_aot.addOutputDirectoryArg("precompiled_metallibs");
+        run_aot.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
+        run_aot.addFileInput(b.path("scripts/ci/pins.tsv"));
         break :blk b.createModule(.{
             .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
             .target = opts.target,
@@ -161,6 +206,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     } else blk: {
         const wf = b.addWriteFiles();
         const stub = wf.add("precompiled_metallibs.zig",
+            \\pub const precompile_enabled: bool = false;
             \\pub const Entry = struct {
             \\    name: []const u8,
             \\    source_sha256: [32]u8,
@@ -193,6 +239,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "devmatch", .module = devmatch_mod },
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
             .{ .name = "precompiled_metallibs", .module = precompiled_mod },
         },
@@ -231,6 +278,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickdevice_dep = qdev_dep,
         .quickgroup_common_header = kg_common_hdr_mod,
         .quickgroup_llm = kg_llm_mod,
+        .metal_units = metal_units_mod,
         .qs_metal_c = qs_metal_c_mod,
         .precompiled_metallibs = precompiled_mod,
     };
@@ -1697,6 +1745,10 @@ pub fn build(b: *std.Build) void {
     const kg_formats_step = b.step("quickgroup-formats-test", "Run quickgroup-formats portable .qk.hpp ABI and support-matrix tests");
     kg_formats_step.dependOn(&run_kg_formats.step);
     test_step.dependOn(kg_formats_step);
+
+    // Host AOT Metal precompiler CLI (`zig-out/bin/qs-aot`), also exercised by scripts/test-vl-d-c-gates.sh.
+    const qs_aot_install = b.addInstallArtifact(createQsAotExe(b), .{});
+    b.step("qs-aot-build", "Build the host AOT Metal precompiler CLI (qs-aot)").dependOn(&qs_aot_install.step);
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{

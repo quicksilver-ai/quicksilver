@@ -738,6 +738,30 @@ static void compute_source_sha256(const char* source, size_t source_len, uint8_t
     CC_SHA256_Final(out_digest, &ctx);
 }
 
+QS_HIDDEN int qs_library_is_precompiled(
+    void* dev,
+    const char* source,
+    size_t source_len,
+    int math_mode) {
+    if (dev == NULL || source == NULL || source_len == 0) return -1;
+    MTLLanguageVersion lang_ver = detect_metal_version();
+    uint8_t src_sha[CC_SHA256_DIGEST_LENGTH];
+    compute_source_sha256(source, source_len, src_sha);
+    int res = -1;
+    pthread_mutex_lock(&g_lib_cache_mu);
+    for (int i = 0; i < g_lib_cache_count; ++i) {
+        if (g_lib_cache[i].dev == dev &&
+            g_lib_cache[i].lang_ver == (uint32_t)lang_ver &&
+            g_lib_cache[i].math_mode == (int32_t)math_mode &&
+            memcmp(g_lib_cache[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
+            res = g_lib_cache[i].is_precompiled ? 1 : 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lib_cache_mu);
+    return res;
+}
+
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,
     const char* source,

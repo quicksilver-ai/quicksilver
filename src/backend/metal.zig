@@ -67,6 +67,12 @@ const c_impl = struct {
         metallib_len: usize,
     ) c_int;
     pub extern "c" fn qs_library_precompiled_count() c_int;
+    pub extern "c" fn qs_library_is_precompiled(
+        dev: ?*anyopaque,
+        source: [*]const u8,
+        source_len: usize,
+        math_mode: c_int,
+    ) c_int;
 
     pub extern "c" fn qs_pipeline_compile(
         dev: ?*anyopaque,

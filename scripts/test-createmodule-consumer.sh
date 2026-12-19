@@ -95,8 +95,19 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    const step = b.step("check", "Compile dep.module consumer target");
+    const consumer_tests = b.addTest(.{
+        .name = "consumer-precompile-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "quicksilver", .module = via_export }},
+        }),
+    });
+
+    const step = b.step("check", "Compile and test dep.module consumer target");
     step.dependOn(&exe_export.step);
+    step.dependOn(&b.addRunArtifact(consumer_tests).step);
     b.default_step = step;
 }
 EOF
@@ -117,6 +128,18 @@ pub fn main() void {
     // Reach backend registry + qs_metal_c + include/quicksilver_backend.h.
     const discover_fn = &qs.backend.registry.discoverBackends;
     std.mem.doNotOptimizeAway(discover_fn);
+}
+
+test "B-T4 consumer dep.module embeds all precompiled metal_units entries on macOS" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos) return;
+    const expected = qs.metal_units.expectedPrecompiledEntryCount();
+    try std.testing.expect(expected >= 11);
+    for (qs.metal_units.units) |u| {
+        if (u.aot != .precompiled) continue;
+        const bytes = qs.backend.metal.precompiledMetallibBytes(u.name) orelse return error.MissingConsumerPrecompiledMetallib;
+        try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
+    }
 }
 EOF
 

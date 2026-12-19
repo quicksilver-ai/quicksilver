@@ -9521,3 +9521,122 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         }
     }
 }
+
+test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-group units (G01-G04)" {
+    const allocator = std.testing.allocator;
+    const kg_common = @import("quickgroup_common");
+    const kg_formats = @import("quickgroup_formats");
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    // Skip only when built explicitly with -Dprecompile-metal=false.
+    if (qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") == null) return;
+
+    // 1. Legacy Metal 3.2 units (L01, L05, L07)
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_rms_norm_bf16",
+        .msl_source = qs.ops.OPS_MSL,
+        .math_mode = .precise,
+    });
+    const reg_count = qs.backend.metal.c.qs_library_precompiled_count();
+    try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        qs.ops.OPS_MSL.ptr,
+        qs.ops.OPS_MSL.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_unary_bf16",
+        .msl_source = qs.mlx.ELEM_OPS_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        qs.mlx.ELEM_OPS_MSL.ptr,
+        qs.mlx.ELEM_OPS_MSL.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_llm_rmsnorm_residual_bf16",
+        .msl_source = qs.ext.llm.LLM_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        qs.ext.llm.LLM_MSL.ptr,
+        qs.ext.llm.LLM_MSL.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+
+    // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe).
+    const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        core_b.msl_source.?.ptr,
+        core_b.msl_source.?.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+
+    const tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, tr_b);
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        tr_b.msl_source.?.ptr,
+        tr_b.msl_source.?.len,
+        @intFromEnum(qs.metal_units.MathMode.mlx_safe),
+    ));
+
+    // 3. Kernel-group formats (G03) and common smoke (G04) via runtime assemble* helpers.
+    const fmt_msl = try kg_formats.assembleFormatsMsl(allocator);
+    defer allocator.free(fmt_msl);
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fmt_decode_fp8_e5m2_bf16",
+        .msl_source = fmt_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fmt_msl.ptr,
+        fmt_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+
+    const smoke_msl = try kg_common.assembleSmokeMsl(allocator);
+    defer allocator.free(smoke_msl);
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_common_smoke_bf16",
+        .msl_source = smoke_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        smoke_msl.ptr,
+        smoke_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+
+    // 4. Negative control: uncataloged inline MSL must report JIT (0), not precompiled (1).
+    const inline_msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_precompile_neg_ctrl_noop(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+        \\    if (i == 0) x[0] = x[0];
+        \\}
+    ;
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_precompile_neg_ctrl_noop",
+        .msl_source = inline_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        inline_msl.ptr,
+        inline_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+}

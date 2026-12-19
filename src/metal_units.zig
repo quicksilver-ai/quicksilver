@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single authoritative comptime table of static Metal kernel units and compile options.
+//!
+//! Both the host AOT precompiler (`scripts/qs_aot.zig`) and the runtime (`quicksilver`)
+//! read this exact table so unit membership, exact source bytes, math modes, Metal std,
+//! and compiler macros cannot drift apart.
+
+const std = @import("std");
+const common_header = @import("quickgroup_common_header");
+const kg_llm = @import("quickgroup_llm");
+
+/// Metal language standard declared per unit.
+pub const MetalStd = enum {
+    metal3_2,
+    metal4_0,
+
+    pub fn stdFlag(self: MetalStd) []const u8 {
+        return switch (self) {
+            .metal3_2 => "-std=metal3.2",
+            .metal4_0 => "-std=metal4.0",
+        };
+    }
+
+    pub fn minOsFlag(self: MetalStd) []const u8 {
+        return switch (self) {
+            .metal3_2 => "-mmacosx-version-min=15.0",
+            .metal4_0 => "-mmacosx-version-min=26.0",
+        };
+    }
+
+    /// `MTLLanguageVersion` tag registered in the precompiled library table.
+    /// `0` means language-version agnostic (Metal 3.2 AIR loads on all supported macOS runtimes).
+    pub fn langVer(self: MetalStd) u32 {
+        return switch (self) {
+            .metal3_2 => 0,
+            .metal4_0 => 0x00040000,
+        };
+    }
+};
+
+/// Integer encoding shared with `src/c/qs_metal.h` (`QS_MATH_*`) and `src/types.zig` (`MathMode`).
+pub const MathMode = enum(c_int) {
+    fast = 0,
+    precise = 1,
+    relaxed = 2,
+    mlx_safe = 3,
+
+    pub fn name(self: MathMode) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const AotPolicy = enum {
+    precompiled,
+    jit_only,
+};
+
+/// Single owner of Metal AOT and JIT compile options (math mode + preprocessor macros + std).
+pub const CompileOptions = struct {
+    std_flag: []const u8,
+    min_os_flag: []const u8,
+    metal_math_mode_flag: []const u8,
+    legacy_math_mode_flag: []const u8,
+    fallback_fast_math_flag: []const u8,
+    macros: []const []const u8,
+    lang_ver: u32,
+};
+
+pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
+    return switch (mode) {
+        .precise => .{
+            .std_flag = metal_std.stdFlag(),
+            .min_os_flag = metal_std.minOsFlag(),
+            .metal_math_mode_flag = "-fmetal-math-mode=safe",
+            .legacy_math_mode_flag = "-fmath-mode=safe",
+            .fallback_fast_math_flag = "-fno-fast-math",
+            .macros = &.{"-DQS_REQUIRE_PRECISE=1"},
+            .lang_ver = metal_std.langVer(),
+        },
+        .mlx_safe => .{
+            .std_flag = metal_std.stdFlag(),
+            .min_os_flag = metal_std.minOsFlag(),
+            .metal_math_mode_flag = "-fmetal-math-mode=safe",
+            .legacy_math_mode_flag = "-fmath-mode=safe",
+            .fallback_fast_math_flag = "-fno-fast-math",
+            .macros = &.{ "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" },
+            .lang_ver = metal_std.langVer(),
+        },
+        .fast => .{
+            .std_flag = metal_std.stdFlag(),
+            .min_os_flag = metal_std.minOsFlag(),
+            .metal_math_mode_flag = "-fmetal-math-mode=fast",
+            .legacy_math_mode_flag = "-fmath-mode=fast",
+            .fallback_fast_math_flag = "-ffast-math",
+            .macros = &.{"-DQS_FAST_MATH=1"},
+            .lang_ver = metal_std.langVer(),
+        },
+        .relaxed => .{
+            .std_flag = metal_std.stdFlag(),
+            .min_os_flag = metal_std.minOsFlag(),
+            .metal_math_mode_flag = "-fmetal-math-mode=relaxed",
+            .legacy_math_mode_flag = "-fmath-mode=relaxed",
+            .fallback_fast_math_flag = "-fno-fast-math",
+            .macros = &.{},
+            .lang_ver = metal_std.langVer(),
+        },
+    };
+}
+
+pub const UnitId = enum {
+    qs_ops,
+    qs_elem_ops,
+    qs_llm,
+    qs_nax_ops,
+    qs_mlx_nax_qmm,
+    qs_mlx_nax_sdpa,
+    qs_mlx_nax_gemm_thin,
+    kg_llm_core,
+    kg_llm_transcendental,
+    kg_formats_decode,
+    kg_common_smoke,
+};
+
+pub const Unit = struct {
+    id: UnitId,
+    name: []const u8,
+    source: []const u8,
+    modes: []const MathMode,
+    metal_std: MetalStd,
+    aot: AotPolicy = .precompiled,
+    jit_reason: ?[]const u8 = null,
+};
+
+fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
+    return switch (m) {
+        .precise => .precise,
+        .mlx_safe => .mlx_safe,
+    };
+}
+
+const kg_formats_decode_msl = common_header.assembleStaticMsl(
+    common_header.QS_KERNEL_HEADER,
+    @embedFile("qs_formats_decode.qk.hpp"),
+);
+
+const kg_common_smoke_msl = common_header.assembleStaticMsl(
+    common_header.QS_KERNEL_HEADER,
+    @embedFile("qs_smoke_kernel.qk.hpp"),
+);
+
+/// Single authoritative table of all static Metal compilation units.
+/// Slice 1 covers today's 11 entries (7 legacy `src/metal` units + 4 kernel-group `.qk.hpp` units).
+pub const units = [_]Unit{
+    .{
+        .id = .qs_ops,
+        .name = "qs_ops.metal",
+        .source = @embedFile("metal/qs_ops.metal"),
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .qs_elem_ops,
+        .name = "qs_elem_ops.metal",
+        .source = @embedFile("metal/qs_elem_ops.metal"),
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .qs_llm,
+        .name = "qs_llm.metal",
+        .source = @embedFile("metal/qs_llm.metal"),
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .qs_nax_ops,
+        .name = "qs_nax_ops.metal",
+        .source = @embedFile("metal/qs_nax_ops.metal"),
+        .modes = &.{.precise},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .qs_mlx_nax_qmm,
+        .name = "qs_mlx_nax_qmm.metal",
+        .source = @embedFile("metal/qs_mlx_nax_qmm.metal"),
+        .modes = &.{.precise},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .qs_mlx_nax_sdpa,
+        .name = "qs_mlx_nax_sdpa.metal",
+        .source = @embedFile("metal/qs_mlx_nax_sdpa.metal"),
+        .modes = &.{.precise},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .qs_mlx_nax_gemm_thin,
+        .name = "qs_mlx_nax_gemm_thin.metal",
+        .source = @embedFile("metal/qs_mlx_nax_gemm_thin.metal"),
+        .modes = &.{.precise},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_llm_core,
+        .name = "qs_llm_core.qk.hpp",
+        .source = kg_llm.CORE_MSL,
+        .modes = &.{kgLlmMathMode(kg_llm.CORE_MATH_MODE)},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_llm_transcendental,
+        .name = "qs_llm_transcendental.qk.hpp",
+        .source = kg_llm.TRANSCENDENTAL_MSL,
+        .modes = &.{kgLlmMathMode(kg_llm.TRANSCENDENTAL_MATH_MODE)},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_formats_decode,
+        .name = "qs_formats_decode.qk.hpp",
+        .source = kg_formats_decode_msl,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_common_smoke,
+        .name = "qs_smoke_kernel.qk.hpp",
+        .source = kg_common_smoke_msl,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+};
+
+pub fn get(id: UnitId) Unit {
+    for (units) |u| {
+        if (u.id == id) return u;
+    }
+    unreachable;
+}
+
+pub fn expectedPrecompiledEntryCount() usize {
+    var total: usize = 0;
+    for (units) |u| {
+        if (u.aot == .precompiled) {
+            total += u.modes.len;
+        }
+    }
+    return total;
+}
+
+pub fn sourceSha256(src: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(src, &digest, .{});
+    return digest;
+}

@@ -30,6 +30,7 @@ pub const kernel_groups = struct {
     pub const DispatchTable = kg_impl.DispatchTable;
 };
 pub const mlx = @import("mlx_compat/mlx.zig");
+pub const metal_units = @import("metal_units");
 pub const op_contract = @import("op_contract");
 pub const types = @import("types.zig");
 pub const device = @import("device.zig");
