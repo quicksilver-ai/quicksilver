@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Single owner for pinned CI archive downloads and toolchains.
 # Usage:
-#   scripts/ci/fetch-pinned.sh <name> [out-path]
-#   scripts/ci/fetch-pinned.sh --sha256 <name>
-#   scripts/ci/fetch-pinned.sh --cache-dir <name>
+#   scripts/ci/fetch-pinned.sh [--host <host>] [--offline] <name> [out-path]
+#   scripts/ci/fetch-pinned.sh [--host <host>] --sha256 <name>
+#   scripts/ci/fetch-pinned.sh [--host <host>] --cache-dir <name>
 #   scripts/ci/fetch-pinned.sh --verify <name>
 #   scripts/ci/fetch-pinned.sh --verify-only <name>
 #   scripts/ci/fetch-pinned.sh --probe-rejects <name>
@@ -14,17 +14,71 @@ set -euo pipefail
 script_dir="$(cd "$(dirname -- "$0")" && pwd)"
 pins_file="${script_dir}/pins.tsv"
 host="$(uname -s)-$(uname -m)"
+host_set=0
+offline=0
 
 mode="fetch"
-if [ "$#" -ge 1 ]; then
+mode_set=0
+while [ "$#" -gt 0 ]; do
   case "$1" in
-    --sha256) mode="sha256"; shift ;;
-    --cache-dir) mode="cache-dir"; shift ;;
-    --verify) mode="verify"; shift ;;
-    --verify-only) mode="verify-only"; shift ;;
-    --probe-rejects) mode="probe-rejects"; shift ;;
-    --list) mode="list"; shift ;;
+    --sha256|--cache-dir|--verify|--verify-only|--probe-rejects|--list)
+      if [ "$mode_set" -ne 0 ]; then
+        echo "fetch-pinned: cannot combine multiple mode flags" >&2
+        exit 2
+      fi
+      mode="${1#--}"
+      mode_set=1
+      shift
+      ;;
+    --offline)
+      if [ "$offline" -ne 0 ]; then
+        echo "fetch-pinned: duplicate --offline flag" >&2
+        exit 2
+      fi
+      offline=1
+      shift
+      ;;
+    --host)
+      if [ "$host_set" -ne 0 ]; then
+        echo "fetch-pinned: duplicate --host flag" >&2
+        exit 2
+      fi
+      if [ "$#" -lt 2 ]; then
+        echo "fetch-pinned: --host requires a host value" >&2
+        exit 2
+      fi
+      host="$2"
+      host_set=1
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "fetch-pinned: unknown option: '$1'" >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
   esac
+done
+
+if [ "$host_set" -ne 0 ]; then
+  if [ -z "$host" ] || [[ "$host" == *$'\n'* ]] || [[ ! "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [ "$host" = "any" ]; then
+    echo "fetch-pinned: invalid --host value: '$host'" >&2
+    exit 2
+  fi
+  if [ "$mode" = "verify" ] || [ "$mode" = "verify-only" ] || [ "$mode" = "probe-rejects" ] || [ "$mode" = "list" ]; then
+    echo "fetch-pinned: --host is only supported for archive operations (got --${mode})" >&2
+    exit 2
+  fi
+fi
+
+if [ "$offline" -ne 0 ] && [ "$mode" != "fetch" ]; then
+  echo "fetch-pinned: --offline cannot be combined with --${mode}" >&2
+  exit 2
 fi
 
 pin_name=""
@@ -866,18 +920,58 @@ compute_sha256() {
   fi
 }
 
+fail_corrupt_cache() {
+  local reason="$1"
+  local cache_key="qs-pinned-${pin_name}-${sha256}"
+  echo "fetch-pinned: corrupt cache entry for ${pin_name} (${reason}: '${cache_file}'); refusing to use cached file. Recovery: remove '${cache_dir}' or delete the Actions cache key '${cache_key}' (gh cache delete ${cache_key})" >&2
+  exit 1
+}
+
 cache_dir=""
 cache_file=""
-if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
+if [ "$offline" -eq 1 ]; then
+  rc_cd=0
+  resolved_cd="$(resolve_cache_dir "$sha256")" || rc_cd=$?
+  if [ "$rc_cd" -ne 0 ]; then
+    echo "fetch-pinned: --offline requires RUNNER_TOOL_CACHE to be an absolute non-root path (got '${RUNNER_TOOL_CACHE:-}')" >&2
+    exit 1
+  fi
+  cache_dir="$resolved_cd"
+  cache_file="${cache_dir}/${archive_name}"
+  if [ -L "$cache_dir" ] || { [ -e "$cache_dir" ] && [ ! -d "$cache_dir" ]; }; then
+    fail_corrupt_cache "cache directory is a symlink or non-directory"
+  fi
+  if [ -L "$cache_file" ] || [ -d "$cache_file" ] || { [ -e "$cache_file" ] && [ ! -f "$cache_file" ]; }; then
+    fail_corrupt_cache "symlink, directory, or non-regular file"
+  fi
+  if [ ! -e "$cache_file" ]; then
+    echo "fetch-pinned: offline cache miss for ${pin_name}: expected verified file at '${cache_file}' (network download disabled by --offline)" >&2
+    exit 1
+  fi
+  cached_sha="$(compute_sha256 "$cache_file")"
+  if [ "$cached_sha" = "$sha256" ]; then
+    cp -f -- "$cache_file" "$tmp"
+    if reject_invalid_out "$out"; then
+      echo "fetch-pinned: output path changed to symlink, directory, or non-regular file: '$out'" >&2
+      exit 1
+    fi
+    mv -f -- "$tmp" "$out"
+    tmp=""
+    exit 0
+  fi
+  fail_corrupt_cache "expected ${sha256}, got ${cached_sha}"
+elif [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
   rc_cd=0
   resolved_cd="$(resolve_cache_dir "$sha256")" || rc_cd=$?
   if [ "$rc_cd" -eq 0 ]; then
     cache_dir="$resolved_cd"
-    mkdir -p "$cache_dir"
     cache_file="${cache_dir}/${archive_name}"
+    if [ -L "$cache_dir" ] || { [ -e "$cache_dir" ] && [ ! -d "$cache_dir" ]; }; then
+      fail_corrupt_cache "cache directory is a symlink or non-directory"
+    fi
+    mkdir -p "$cache_dir"
     if [ -L "$cache_file" ] || [ -d "$cache_file" ] || { [ -e "$cache_file" ] && [ ! -f "$cache_file" ]; }; then
-      echo "fetch-pinned: corrupt cache entry (symlink, directory, or non-regular file) for $pin_name: '$cache_file'; refusing to use cached file" >&2
-      exit 1
+      fail_corrupt_cache "symlink, directory, or non-regular file"
     elif [ -f "$cache_file" ]; then
       cached_sha="$(compute_sha256 "$cache_file")"
       if [ "$cached_sha" = "$sha256" ]; then
@@ -890,12 +984,16 @@ if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
         tmp=""
         exit 0
       fi
-      echo "fetch-pinned: corrupt cache entry for $pin_name ($cache_file: expected $sha256, got $cached_sha); refusing to use cached file" >&2
-      exit 1
+      fail_corrupt_cache "expected ${sha256}, got ${cached_sha}"
     fi
   else
     echo "fetch-pinned: ignoring invalid RUNNER_TOOL_CACHE (must be an absolute non-root path): '$RUNNER_TOOL_CACHE'" >&2
   fi
+fi
+
+if [ "$offline" -eq 1 ]; then
+  echo "fetch-pinned: internal error: --offline cannot download" >&2
+  exit 1
 fi
 
 dl_target="$tmp"
