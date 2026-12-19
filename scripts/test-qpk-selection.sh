@@ -326,6 +326,139 @@ grep -Fq "git+https://github.com/fixture/scoped.git@$other_150" quickpack.lock
 if grep -Fq "$root_120" quickpack.lock; then echo "root tag selected over scoped tag" >&2; exit 1; fi
 "$qpk" verify
 
+# #418: root pinning rev: + transitive dep requesting compatible SemVer range for the same package
+# must share a single slot (no duplicate __qpk_<digest> copy, qpk path succeeds without AmbiguousDependency).
+mkdir -p "$tmp/mono-418/packages/quickbatch" "$tmp/mono-418/packages/quickengine"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$tmp/mono-418/LICENSE"
+cat > "$tmp/mono-418/packages/quickbatch/quickpack.yaml" <<'YAML'
+package:
+  name: quickbatch
+  version: 0.1.0
+  license: MIT
+YAML
+echo qb-010 > "$tmp/mono-418/packages/quickbatch/lib.txt"
+cat > "$tmp/mono-418/packages/quickengine/quickpack.yaml" <<'YAML'
+package:
+  name: quickengine
+  version: 0.1.0
+  license: MIT
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    version: "^0.1.0"
+YAML
+echo qe-010 > "$tmp/mono-418/packages/quickengine/lib.txt"
+git init -q "$tmp/mono-418"
+git -C "$tmp/mono-418" symbolic-ref HEAD refs/heads/main
+git -C "$tmp/mono-418" config uploadpack.allowfilter true
+git -C "$tmp/mono-418" add .
+git -C "$tmp/mono-418" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qm "v0.1.0"
+git -C "$tmp/mono-418" tag v0.1.0
+git -C "$tmp/mono-418" tag quickbatch@0.1.0
+# Add a second commit + tag v0.2.0 to verify negative control (two different rev: pins cannot collapse).
+echo qb-020 > "$tmp/mono-418/packages/quickbatch/lib.txt"
+git -C "$tmp/mono-418" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qam "v0.2.0"
+git -C "$tmp/mono-418" tag v0.2.0
+
+export GIT_CONFIG_COUNT=5
+export GIT_CONFIG_KEY_4="url.file://$tmp/mono-418.insteadOf"
+export GIT_CONFIG_VALUE_4=https://github.com/fixture/mono418.git
+
+mkdir "$tmp/dedup-418"
+cd "$tmp/dedup-418"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: dedup418
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.1.0
+  quickengine:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickengine
+    rev: v0.1.0
+YAML
+"$qpk" lock
+"$qpk" install --no-build
+if grep -q 'quickbatch__qpk_' quickpack.lock; then
+  echo "duplicate __qpk_ slot created for identical rev+semver dependency" >&2
+  cat quickpack.lock >&2
+  exit 1
+fi
+test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 1
+qb_path=$("$qpk" path quickbatch)
+test -d "$qb_path"
+"$qpk" verify
+
+# Reverse visit order: transitive SemVer edge (alpha_engine) visited BEFORE root rev: <sha> pin.
+qb_010_sha=$(git -C "$tmp/mono-418" rev-parse 'v0.1.0^{commit}')
+mkdir "$tmp/dedup-418-rev"
+cd "$tmp/dedup-418-rev"
+cat > quickpack.yaml <<YAML
+package:
+  name: dedup418rev
+libs:
+  alpha_engine:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickengine
+    rev: v0.1.0
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: $qb_010_sha
+YAML
+"$qpk" lock
+if grep -q 'quickbatch__qpk_' quickpack.lock; then
+  echo "duplicate __qpk_ slot created in reverse visit order" >&2
+  cat quickpack.lock >&2
+  exit 1
+fi
+test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 1
+test -d "$("$qpk" path quickbatch)"
+"$qpk" verify
+
+# Negative control: transitive dep pinning a DIFFERENT rev: must NOT silently share the root's rev: slot.
+mkdir -p "$tmp/mono-418-conflict/packages/other"
+cat > "$tmp/mono-418-conflict/packages/other/quickpack.yaml" <<'YAML'
+package:
+  name: other
+  version: 0.1.0
+  license: MIT
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.2.0
+YAML
+mkdir "$tmp/conflict-418"
+cd "$tmp/conflict-418"
+cat > quickpack.yaml <<YAML
+package:
+  name: conflict418
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.1.0
+  other:
+    source: path
+    path: $tmp/mono-418-conflict/packages/other
+YAML
+if "$qpk" lock >conflict418.log 2>&1; then
+  echo "conflicting rev: pins were silently merged" >&2
+  exit 1
+fi
+grep -q "DependencyVersionConflict" conflict418.log
+
 # PG-0Q (#531): root quickpack.yaml must not declare quickmetal / backend:metal;
 # `qpk add backend:metal` and manifests using `backend:metal` must be refused with
 # UnsupportedBackendMetal leaving no files; `backend:cuda` remains unaffected.

@@ -2107,8 +2107,17 @@ fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u
 }
 
 fn installIdentity(a: Allocator, dep: *const manifest.DepSpec, sort_lists: bool) FetchError![32]u8 {
+    return installIdentityMode(a, dep, sort_lists, true);
+}
+
+fn installBaseIdentity(a: Allocator, dep: *const manifest.DepSpec, sort_lists: bool) FetchError![32]u8 {
+    return installIdentityMode(a, dep, sort_lists, false);
+}
+
+fn installIdentityMode(a: Allocator, dep: *const manifest.DepSpec, sort_lists: bool, include_rev: bool) FetchError![32]u8 {
     var input = dep.*;
     input.version = null;
+    if (!include_rev) input.rev = null;
     input.endpoints = .empty;
     var buf: [1]manifest.DepSpec = undefined; var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf); deps.appendAssumeCapacity(input);
     const view: manifest.Manifest = .{
@@ -2134,6 +2143,7 @@ const DepRequirement = struct {
 
 const ResolvedNode = struct {
     identity: [32]u8,
+    base_identity: [32]u8,
     name: []u8,
     kind: manifest.DepKind,
     source: manifest.SourceKind,
@@ -2322,7 +2332,7 @@ const GraphResolver = struct {
             _ = std.fmt.hexToBytes(&identity, &digest) catch return FetchError.HashMismatch;
             const name = try a.dupe(u8, e.name);
             var node: ResolvedNode = .{
-                .name = name, .identity = identity, .kind = e.kind, .source = e.source,
+                .name = name, .identity = identity, .base_identity = identity, .kind = e.kind, .source = e.source,
             };
             errdefer node.deinit(a);
             if (e.version) |v| node.resolved_version = try a.dupe(u8, v);
@@ -2331,24 +2341,40 @@ const GraphResolver = struct {
         }
     }
 
-    fn slot(self: *GraphResolver, dep: *const manifest.DepSpec, identity: [32]u8, requester: []const u8, transitive: bool, buf: *[128]u8) FetchError![]const u8 {
+    fn slot(self: *GraphResolver, dep: *const manifest.DepSpec, identity: [32]u8, base_identity: [32]u8, requester: []const u8, transitive: bool, buf: *[128]u8) FetchError![]const u8 {
         const marker = "__qpk_";
         if (std.mem.indexOf(u8, dep.name, marker) != null) return FetchError.MissingSourceField;
+        const range = dep.version;
+        const can_share_rev_pin = dep.rev == null and range != null;
         // After removing a major version the only compatible slot can be
         // a suffixed one. Direct roots always own their unsuffixed name.
-        if (transitive and dep.version != null) {
+        if (transitive and range != null) {
             var it = self.resolved_nodes.iterator();
             while (it.next()) |item| {
                 const n = item.value_ptr;
-                if (!std.mem.eql(u8, &identity, &n.identity)) continue;
+                const id_match = std.mem.eql(u8, &identity, &n.identity) or
+                    (can_share_rev_pin and std.mem.eql(u8, &base_identity, &n.base_identity));
+                if (!id_match) continue;
                 const version = n.resolved_version orelse continue;
-                if (semver.satisfies(self.allocator, version, dep.version.?) catch return FetchError.InvalidVersion)
+                if (semver.satisfies(self.allocator, version, range.?) catch return FetchError.InvalidVersion)
                     return item.key_ptr.*;
             }
         }
         const first = self.resolved_nodes.getPtr(dep.name) orelse return dep.name;
-        const same = std.mem.eql(u8, &identity, &first.identity);
-        const range = dep.version;
+        const same_rev_target = if (dep.rev) |want_rev| blk_r: {
+            if (!std.mem.eql(u8, &base_identity, &first.base_identity)) break :blk_r false;
+            const locked = self.lockfile.findEntry(dep.name) orelse break :blk_r false;
+            if (locked.commit) |c| {
+                if (std.ascii.eqlIgnoreCase(c, want_rev)) break :blk_r true;
+            }
+            if (locked.git_ref) |gr| {
+                if (std.mem.eql(u8, gr, want_rev)) break :blk_r true;
+            }
+            break :blk_r false;
+        } else false;
+        const same = std.mem.eql(u8, &identity, &first.identity) or
+            same_rev_target or
+            (can_share_rev_pin and std.mem.eql(u8, &base_identity, &first.base_identity));
         if (same and (range == null or (first.resolved_version != null and
             (semver.satisfies(self.allocator, first.resolved_version.?, range.?) catch return FetchError.InvalidVersion)))) return dep.name;
 
@@ -2390,8 +2416,9 @@ const GraphResolver = struct {
         }
 
         const identity = try installIdentity(self.allocator, dep, self.options.sort_lists);
+        const base_identity = try installBaseIdentity(self.allocator, dep, self.options.sort_lists);
         var buf: [128]u8 = undefined;
-        const key = try self.slot(dep, identity, requester_name, is_transitive, &buf);
+        const key = try self.slot(dep, identity, base_identity, requester_name, is_transitive, &buf);
         if (self.resolved_nodes.getPtr(key)) |existing| {
             try existing.appendRequirement(self.allocator, requester_name, dep.version);
             const locked = self.lockfile.findEntryMut(key) orelse return FetchError.IoFailed;
@@ -2486,6 +2513,7 @@ const GraphResolver = struct {
             const node_resolved_ver = if (lock_ent.version) |lv| try self.allocator.dupe(u8, lv) else null;
             break :blk_node .{
                 .identity = identity,
+                .base_identity = base_identity,
                 .name = node_name,
                 .kind = dep.kind,
                 .source = dep.source,
