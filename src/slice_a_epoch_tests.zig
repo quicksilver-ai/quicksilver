@@ -49,6 +49,8 @@ const FakeGpuBackend = struct {
     cpu_signals_len: usize = 0,
     wait_calls: u32 = 0,
     begin_calls: u32 = 0,
+    residency_commit_calls: u32 = 0,
+    last_residency_commit_stream: ?*anyopaque = null,
 
     pool: [512]FakeCmdBuf = @splat(.{}),
     next_pool: usize = 0,
@@ -369,6 +371,16 @@ const FakeGpuBackend = struct {
         return "fake gpu error";
     }
 
+    fn resAdd(_: *anyopaque, _: *anyopaque) void {}
+    fn resRemove(_: *anyopaque, _: *anyopaque) void {}
+    fn resCommit(stream_raw: *anyopaque) void {
+        const self: *FakeGpuBackend = @ptrCast(@alignCast(stream_raw));
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.residency_commit_calls += 1;
+        self.last_residency_commit_stream = stream_raw;
+    }
+
     const VTABLE_WITH_HANDLER: hal.VTable = .{
         .kind = .metal,
         .deviceInitDefault = deviceInitDefault,
@@ -418,6 +430,27 @@ const FakeGpuBackend = struct {
     const VTABLE_NO_HANDLER: hal.VTable = blk: {
         var vt = VTABLE_WITH_HANDLER;
         vt.cmdAddCompletedHandler = null;
+        break :blk vt;
+    };
+
+    const VTABLE_RESIDENCY_CUDA: hal.VTable = blk: {
+        var vt = VTABLE_WITH_HANDLER;
+        vt.kind = .cuda;
+        vt.residencyAdd = resAdd;
+        vt.residencyRemove = resRemove;
+        vt.residencyCommit = resCommit;
+        break :blk vt;
+    };
+
+    const VTABLE_RESIDENCY_METAL: hal.VTable = blk: {
+        var vt = VTABLE_RESIDENCY_CUDA;
+        vt.kind = .metal;
+        break :blk vt;
+    };
+
+    const VTABLE_PARTIAL_RESIDENCY: hal.VTable = blk: {
+        var vt = VTABLE_RESIDENCY_CUDA;
+        vt.residencyRemove = null;
         break :blk vt;
     };
 };
@@ -1293,4 +1326,48 @@ test "slice A: wrapping vtable handler reporting positive error status records s
     try std.testing.expect(!sa.isSucceeded(&st, 1));
     try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 1));
     try std.testing.expectError(ext.Error.CommandBufferExecutionFailed, sa.sync(&st));
+}
+
+test "PG-V2b (#531): ActiveStream.commitAndTrackLocked routes commitResidency through residency_stream vtable" {
+    // 1. `.cuda` backend with residency slots populated: proves commitResidency follows
+    //    `residency_stream.supportsResidency()` / `vt.residencyCommit` rather than `.metal` kind.
+    //    (Fails red before PG-V2b: 0 calls recorded.)
+    for ([_]*const hal.VTable{ &FakeGpuBackend.VTABLE_RESIDENCY_CUDA, &FakeGpuBackend.VTABLE_RESIDENCY_METAL }) |vt| {
+        var fake: FakeGpuBackend = .{ .auto_complete = true, .use_handler_vtable = true };
+        defer fake.deinit();
+
+        const stream: ext.Stream = .{ .raw = @ptrCast(&fake), .vt = vt };
+        const event: ext.Event = .{ .raw = @ptrCast(&fake), .vt = vt, .owned = false };
+
+        var st: sa.EpochStream = undefined;
+        try sa.initInPlaceWithResidency(&st, stream, stream, event);
+        defer sa.deinit(&st);
+
+        const ep1 = try sa.openEager(&st);
+        try std.testing.expectEqual(@as(u64, 1), ep1);
+        try sa.flushAsync(&st);
+        try sa.sync(&st);
+
+        try std.testing.expectEqual(@as(u32, 1), fake.residency_commit_calls);
+        try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&fake)), fake.last_residency_commit_stream.?);
+    }
+
+    // 2. Partial residency vtable or null residency slots: zero residencyCommit calls, zero crash.
+    for ([_]*const hal.VTable{ &FakeGpuBackend.VTABLE_WITH_HANDLER, &FakeGpuBackend.VTABLE_PARTIAL_RESIDENCY }) |vt| {
+        var fake: FakeGpuBackend = .{ .auto_complete = true, .use_handler_vtable = true };
+        defer fake.deinit();
+
+        const stream: ext.Stream = .{ .raw = @ptrCast(&fake), .vt = vt };
+        const event: ext.Event = .{ .raw = @ptrCast(&fake), .vt = vt, .owned = false };
+
+        var st: sa.EpochStream = undefined;
+        try sa.initInPlaceWithResidency(&st, stream, stream, event);
+        defer sa.deinit(&st);
+
+        _ = try sa.openEager(&st);
+        try sa.flushAsync(&st);
+        try sa.sync(&st);
+
+        try std.testing.expectEqual(@as(u32, 0), fake.residency_commit_calls);
+    }
 }

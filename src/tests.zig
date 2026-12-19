@@ -1820,6 +1820,230 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     }
 }
 
+test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.queue vtable" {
+    const hal = qs.backend;
+    const DEV_RAW: *anyopaque = @ptrFromInt(0x1100);
+    const STREAM_RAW: *anyopaque = @ptrFromInt(0x2200);
+    const BUF_RAW: *anyopaque = @ptrFromInt(0x3300);
+
+    const Rec = struct {
+        var backing: [2048]u8 align(16) = @splat(0);
+        var add_calls: usize = 0;
+        var rem_calls: usize = 0;
+        var commit_calls: usize = 0;
+        var last_stream: ?*anyopaque = null;
+        var last_add_buf: ?*anyopaque = null;
+        var last_rem_buf: ?*anyopaque = null;
+
+        fn reset() void {
+            add_calls = 0;
+            rem_calls = 0;
+            commit_calls = 0;
+            last_stream = null;
+            last_add_buf = null;
+            last_rem_buf = null;
+        }
+        fn devInit(_: hal.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return DEV_RAW;
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn create1(_: *anyopaque) qs.Error!*anyopaque {
+            return STREAM_RAW;
+        }
+        fn resAdd(s: *anyopaque, b: *anyopaque) void {
+            add_calls += 1;
+            last_stream = s;
+            last_add_buf = b;
+        }
+        fn resRem(s: *anyopaque, b: *anyopaque) void {
+            rem_calls += 1;
+            last_stream = s;
+            last_rem_buf = b;
+        }
+        fn resCommit(s: *anyopaque) void {
+            commit_calls += 1;
+            last_stream = s;
+        }
+        fn bufAlloc(_: *anyopaque, bytes: usize, domain: qs.MemoryDomain) qs.Error!hal.RawBuffer {
+            return .{ .raw = BUF_RAW, .host_ptr = @ptrCast(&backing[0]), .len = bytes, .domain = domain };
+        }
+        fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufRetain(b: *anyopaque) *anyopaque {
+            return b;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn kCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn evVal(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evSig(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginComp(_: *anyopaque) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn encSetK(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetB(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBy(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSm(_: *anyopaque, _: usize, _: u32) void {}
+        fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdCommit(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+            return .{};
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+
+        const cuda_res_vt: hal.VTable = .{
+            .kind = .cuda,
+            .deviceInitDefault = devInit,
+            .deviceRelease = noop1,
+            .deviceArchName = null,
+            .streamCreate = create1,
+            .streamRelease = noop1,
+            .residencyAdd = resAdd,
+            .residencyRemove = resRem,
+            .residencyCommit = resCommit,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = bufWrap,
+            .bufferRetain = bufRetain,
+            .bufferPurge = null,
+            .bufferRelease = noop1,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kCompile,
+            .kernelRelease = noop1,
+            .eventCreate = create1,
+            .eventRelease = noop1,
+            .eventValue = evVal,
+            .eventSignalCpu = evSig,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdEv,
+            .cmdSignalEvent = cmdEv,
+            .cmdBeginCompute = cmdBeginComp,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = encSetK,
+            .encSetBuffer = encSetB,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = encSetBy,
+            .encSetSharedMem = encSetSm,
+            .encBarrier = noop1,
+            .encLaunchBlocks = encLaunch,
+            .encLaunchThreads = encLaunch,
+            .encEnd = noop1,
+            .cmdAddCompletedHandler = null,
+            .cmdCommitAsync = cmdCommit,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdWait,
+            .cmdRelease = noop1,
+            .lastError = lastErr,
+        };
+
+        const metal_res_vt: hal.VTable = blk: {
+            var v = cuda_res_vt;
+            v.kind = .metal;
+            break :blk v;
+        };
+
+        const metal_null_vt: hal.VTable = blk: {
+            var v = metal_res_vt;
+            v.residencyAdd = null;
+            v.residencyRemove = null;
+            v.residencyCommit = null;
+            break :blk v;
+        };
+
+        const partial_vt: hal.VTable = blk: {
+            var v = cuda_res_vt;
+            v.residencyRemove = null;
+            break :blk v;
+        };
+    };
+
+    // 1. `.cuda` backend with all 3 residency slots populated: proves gate follows vtable slots,
+    //    NOT `info.backend == .metal`. (Fails red before PG-V2b: 0 calls recorded.)
+    Rec.reset();
+    {
+        const dev: qs.Device = .{
+            .vt = &Rec.cuda_res_vt,
+            .raw = DEV_RAW,
+            .info = .{ .backend = .cuda, .has_unified_memory = true },
+        };
+        const queue: qs.Stream = .{ .vt = &Rec.cuda_res_vt, .raw = STREAM_RAW };
+        var ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = queue,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.cuda_res_vt),
+        };
+        defer ctx.deinit();
+        try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
+        try std.testing.expectEqual(@as(usize, 1), Rec.add_calls);
+        try std.testing.expectEqual(@as(usize, 1), Rec.rem_calls);
+        try std.testing.expectEqual(@as(usize, 2), Rec.commit_calls);
+        try std.testing.expectEqual(STREAM_RAW, Rec.last_stream.?);
+        try std.testing.expectEqual(BUF_RAW, Rec.last_add_buf.?);
+        try std.testing.expectEqual(BUF_RAW, Rec.last_rem_buf.?);
+    }
+
+    // 2. `.metal` backend with recording vtable and synthetic handles: proves `ConstRing` calls
+    //    the vtable rather than host `metal.*` C functions (which would crash on synthetic handles).
+    Rec.reset();
+    {
+        const dev: qs.Device = .{
+            .vt = &Rec.metal_res_vt,
+            .raw = DEV_RAW,
+            .info = .{ .backend = .metal, .has_unified_memory = true },
+        };
+        const queue: qs.Stream = .{ .vt = &Rec.metal_res_vt, .raw = STREAM_RAW };
+        var ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = queue,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.metal_res_vt),
+        };
+        defer ctx.deinit();
+        try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
+        try std.testing.expectEqual(@as(usize, 1), Rec.add_calls);
+        try std.testing.expectEqual(@as(usize, 1), Rec.rem_calls);
+        try std.testing.expectEqual(@as(usize, 2), Rec.commit_calls);
+    }
+
+    // 3. `.metal` null-residency and partial-residency vtables: zero residency calls, zero crash.
+    for ([_]*const hal.VTable{ &Rec.metal_null_vt, &Rec.partial_vt }) |vt| {
+        Rec.reset();
+        const dev: qs.Device = .{
+            .vt = vt,
+            .raw = DEV_RAW,
+            .info = .{ .backend = vt.kind, .has_unified_memory = true },
+        };
+        const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
+        var ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = queue,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, vt),
+        };
+        defer ctx.deinit();
+        try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
+        try std.testing.expectEqual(@as(usize, 0), Rec.add_calls);
+        try std.testing.expectEqual(@as(usize, 0), Rec.rem_calls);
+        try std.testing.expectEqual(@as(usize, 0), Rec.commit_calls);
+    }
+}
+
 test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot when NULL per kind" {
     const reg = qs.BackendRegistry;
     const hal = qs.backend;
