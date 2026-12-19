@@ -3,5 +3,7 @@
 
 test {
     _ = @import("src/harness.zig");
+    _ = @import("src/controls.zig");
+    _ = @import("src/candidates_pr1b.zig");
     _ = @import("src/tests_parity.zig");
 }

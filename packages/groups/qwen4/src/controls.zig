@@ -97,6 +97,204 @@ pub fn ensureProvenanceVerifiedOnce() !void {
     try harness.ensureGlobalProvenanceVerifiedOnce(&REF_BLOBS, PROVENANCE_TSV);
 }
 
+// ── Per-row prepared custom-kernel dispatch cache ────────────────────────────
+// `ck.dispatch` runs `generateSource` + `computeShapeInfosWithHeader` + `computeWriteInMaskDesc`
+// over the full MSL source (up to 1.43 MB for `qsa.metal`) on every call. Under microbench's
+// warm-up loop (up to 5,000 submits per pair on fast ~4 us kernels), re-parsing 1.43 MB per
+// submit burns tens of seconds of CPU per pair. Caching `(pso, shape_infos, write_in_mask)`
+// keyed by `(dev, cache, desc metadata, input/output dtypes+ndims, template_args)` and clearing
+// on row boundaries (`beginRow`/`endRow`) keeps the exact same compiled PSO and GPU work with
+// zero per-submit heap allocation or source scanning.
+
+const MAX_CACHED_DISPATCHES: usize = 64;
+const MAX_CACHED_INPUTS: usize = 32;
+
+const CachedDispatch = struct {
+    h1: u64,
+    h2: u64,
+    dev_raw: *anyopaque,
+    cache_ptr: usize,
+    pso: qs.Pipeline,
+    write_in_mask: u32,
+    shape_infos_len: usize,
+    shape_infos: [MAX_CACHED_INPUTS]ck.ShapeInfo,
+};
+
+var dispatch_cache: [MAX_CACHED_DISPATCHES]CachedDispatch = undefined;
+var dispatch_cache_len: usize = 0;
+
+pub fn clearDispatchCache() void {
+    dispatch_cache_len = 0;
+}
+
+const WyhashWriter = struct {
+    hasher: *std.hash.Wyhash,
+    writer: std.Io.Writer,
+
+    fn init(hasher: *std.hash.Wyhash) WyhashWriter {
+        return .{
+            .hasher = hasher,
+            .writer = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = &.{},
+            },
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *WyhashWriter = @fieldParentPtr("writer", w);
+        var total: usize = 0;
+        if (w.end > 0) {
+            self.hasher.update(w.buffer[0..w.end]);
+            w.end = 0;
+        }
+        if (data.len == 0) return 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            self.hasher.update(slice);
+            total += slice.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            self.hasher.update(last);
+            total += last.len;
+        }
+        return total;
+    }
+};
+
+fn hashDispatchKey(
+    seed: u64,
+    dev_raw: usize,
+    cache_ptr: usize,
+    desc: ck.KernelDesc,
+    inputs: []const qs.Tensor,
+    outputs: []const qs.Tensor,
+    template_args: []const ck.TemplateBinding,
+) u64 {
+    var h = std.hash.Wyhash.init(seed);
+    const meta = [_]usize{
+        dev_raw,
+        cache_ptr,
+        @intFromPtr(desc.source.ptr),
+        desc.source.len,
+        @intFromPtr(desc.header.ptr),
+        desc.header.len,
+        @intCast(@intFromEnum(desc.math_mode)),
+        @intFromBool(desc.atomic_outputs),
+        desc.input_names.len,
+        desc.output_names.len,
+        inputs.len,
+        outputs.len,
+        template_args.len,
+    };
+    h.update(std.mem.asBytes(&meta));
+    // Single source of truth: stream `custom_kernel.writeVariantName` into the hash so every
+    // variant rule (kernel name, template args, input/output dtypes, ndim==0 scalar "s", and
+    // elemCount() < MAX_CONSTANT_ARRAY_SIZE constant "c") matches `ck.generateSource`.
+    var hw = WyhashWriter.init(&h);
+    ck.writeVariantName(&hw.writer, desc.name, inputs, outputs, template_args) catch unreachable;
+    hw.writer.flush() catch unreachable;
+    h.update(&.{0x1C});
+    for (desc.input_names) |n| {
+        h.update(&.{0x1F});
+        h.update(n);
+    }
+    for (desc.output_names) |n| {
+        h.update(&.{0x1E});
+        h.update(n);
+    }
+    for (inputs) |t| {
+        h.update(&.{t.ndim});
+    }
+    for (outputs) |t| {
+        h.update(&.{t.ndim});
+    }
+    for (template_args) |ta| {
+        h.update(&.{0x1D});
+        h.update(ta.name);
+    }
+    return h.final();
+}
+
+pub fn dispatchKeyPairForTest(
+    desc: ck.KernelDesc,
+    inputs: []const qs.Tensor,
+    outputs: []const qs.Tensor,
+    template_args: []const ck.TemplateBinding,
+) [2]u64 {
+    return .{
+        hashDispatchKey(0x5153_4354_4C31, 0x1000, 0x2000, desc, inputs, outputs, template_args),
+        hashDispatchKey(0x9E37_79B9_7F4A, 0x1000, 0x2000, desc, inputs, outputs, template_args),
+    };
+}
+
+fn dispatchCached(
+    allocator: std.mem.Allocator,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    desc: ck.KernelDesc,
+    inputs: []const qs.Tensor,
+    outputs: []const qs.Tensor,
+    template_args: []const ck.TemplateBinding,
+    grid_threads: [3]u32,
+    tg_threads: [3]u32,
+) qs.Error!void {
+    const dev_raw = @intFromPtr(dev.raw);
+    const cache_ptr = @intFromPtr(cache);
+    const h1 = hashDispatchKey(0x5153_4354_4C31, dev_raw, cache_ptr, desc, inputs, outputs, template_args);
+    const h2 = hashDispatchKey(0x9E37_79B9_7F4A, dev_raw, cache_ptr, desc, inputs, outputs, template_args);
+    for (dispatch_cache[0..dispatch_cache_len]) |*entry| {
+        if (entry.h1 == h1 and entry.h2 == h2 and entry.dev_raw == dev.raw and entry.cache_ptr == cache_ptr and entry.shape_infos_len == inputs.len) {
+            return ck.dispatchPsoRw(
+                dev,
+                cache,
+                enc,
+                entry.pso,
+                entry.shape_infos[0..entry.shape_infos_len],
+                inputs,
+                outputs,
+                grid_threads,
+                tg_threads,
+                null,
+                entry.write_in_mask,
+            );
+        }
+    }
+
+    var gen = try ck.generateSource(allocator, desc, inputs, outputs, template_args);
+    defer gen.deinit(allocator);
+    const pso: qs.Pipeline = try cache.getOrCompile(dev, gen.source, gen.fn_name_z, desc.math_mode);
+    const write_in_mask = ck.computeWriteInMaskDesc(desc);
+
+    if (dispatch_cache_len < MAX_CACHED_DISPATCHES and gen.shape_infos.len <= MAX_CACHED_INPUTS) {
+        var entry = &dispatch_cache[dispatch_cache_len];
+        entry.h1 = h1;
+        entry.h2 = h2;
+        entry.dev_raw = dev.raw;
+        entry.cache_ptr = cache_ptr;
+        entry.pso = pso;
+        entry.write_in_mask = write_in_mask;
+        entry.shape_infos_len = gen.shape_infos.len;
+        @memcpy(entry.shape_infos[0..gen.shape_infos.len], gen.shape_infos);
+        dispatch_cache_len += 1;
+    }
+
+    return ck.dispatchPsoRw(
+        dev,
+        cache,
+        enc,
+        pso,
+        gen.shape_infos,
+        inputs,
+        outputs,
+        grid_threads,
+        tg_threads,
+        null,
+        write_in_mask,
+    );
+}
+
 const LUT_HEADER = sign_lut.SIGN_LUT_HEADER ++ "\n" ++ SRC_TNX_LUT;
 
 // ── 1. EPI-01: attnGateMulRot ────────────────────────────────────────────────
@@ -129,7 +327,7 @@ pub fn launchAttnGateMulRot(
         .{ .name = "H_COUNT", .value = .{ .int = h_count } },
         .{ .name = "Q_STRIDE", .value = .{ .int = q_stride } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -173,7 +371,7 @@ pub fn launchRotateH8X(
         .{ .name = "INVB", .value = .{ .int = INV_SQRT_256_BITS } },
         .{ .name = "OT", .value = .{ .dtype = x_rot.dtype } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -257,7 +455,7 @@ pub fn launchGemvH8PreRotatedServed(
         .{ .name = "XT", .value = .{ .dtype = x_rot.dtype } },
         .{ .name = "TY", .value = .{ .dtype = y.dtype } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -316,7 +514,7 @@ pub fn launchGemvW8a16B256PreRotated(
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = y.dtype } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -398,7 +596,7 @@ pub fn launchMoeRouterTopK(
             .{ .name = "TG", .value = .{ .int = tg } },
             .{ .name = "NORM", .value = .{ .int = 1 } },
         };
-        try ck.dispatch(
+        try dispatchCached(
             allocator,
             dev,
             cache,
@@ -424,7 +622,7 @@ pub fn launchMoeRouterTopK(
             .{ .name = "TG", .value = .{ .int = tg } },
             .{ .name = "NORM", .value = .{ .int = 1 } },
         };
-        try ck.dispatch(
+        try dispatchCached(
             allocator,
             dev,
             cache,
@@ -484,7 +682,7 @@ pub fn launchMoeGemvStage1B256(
         .{ .name = "NSG", .value = .{ .int = nsg } },
         .{ .name = "ROWS_SG", .value = .{ .int = rows_sg } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -527,7 +725,7 @@ pub fn launchMoeGroupSmallM(
     const targs = [_]ck.TemplateBinding{
         .{ .name = "E", .value = .{ .int = e_cnt } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -597,7 +795,7 @@ pub fn launchMoeGroupedGemvHint4lB256Served(
         .{ .name = "APPLY_SCORE", .value = .{ .int = @intFromBool(apply_score) } },
         .{ .name = "S2_ITERS", .value = .{ .int = s2_iters } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -646,7 +844,7 @@ pub fn launchUnpackHint4lMoeToI8Served(
         .{ .name = "TOTAL_ROWS", .value = .{ .int = total_rows } },
         .{ .name = "ROW_OFF", .value = .{ .int = 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -686,7 +884,7 @@ pub fn launchQsaPrepIdxQ(
     const targs = [_]ck.TemplateBinding{
         .{ .name = "QNORM_T", .value = .{ .dtype = q_norm.dtype } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -732,7 +930,7 @@ pub fn launchQsaQuantPooledK(
         .{ .name = "DIVIDE", .value = .{ .bool_ = true } },
         .{ .name = "CONTIG", .value = .{ .bool_ = true } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -791,7 +989,7 @@ pub fn launchQsaTailCommitBatch(
         .{ .name = "RATIO", .value = .{ .int = ratio } },
         .{ .name = "D", .value = .{ .int = dim } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -830,7 +1028,7 @@ pub fn launchQuantizeHint8ToQ2G64(
         .output_names = &.{ "wq_q2", "ws_q2", "wb_q2" },
         .source = "#define HINT8_STEP 14\n#define IS_ROW_MODE 0\n" ++ SRC_TNX_HINT8_DECODE,
     };
-    try ck.dispatch(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q2, ws_q2, wb_q2 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
+    try dispatchCached(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q2, ws_q2, wb_q2 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
 }
 
 pub fn launchQuantizeHint8ToQ4G64(
@@ -853,7 +1051,7 @@ pub fn launchQuantizeHint8ToQ4G64(
         .output_names = &.{ "wq_q4", "ws_q4" },
         .source = "#define HINT8_STEP 9\n#define IS_ROW_MODE 0\n" ++ SRC_TNX_HINT8_DECODE,
     };
-    try ck.dispatch(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q4, ws_q4 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
+    try dispatchCached(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q4, ws_q4 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
 }
 
 // ── 12. KIT-02: cacheOpsAppend ───────────────────────────────────────────────
@@ -903,7 +1101,7 @@ pub fn launchKvAppend4D(
         .{ .name = "D", .value = .{ .int = d } },
         .{ .name = "OFF", .value = .{ .int = offset } },
     };
-    try ck.dispatch(allocator, dev, cache, enc, desc, &.{src}, &.{dst}, &targs, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
+    try dispatchCached(allocator, dev, cache, enc, desc, &.{src}, &.{dst}, &targs, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
 }
 
 // ── 13-15. SMP-05 / SMP-06 / SMP-07: sampling tree kernels (plugins) ─────────
@@ -941,7 +1139,7 @@ pub fn launchSampleTopkShard(
         .{ .name = "MASK", .value = .{ .int = if (use_mask) 1 else 0 } },
         .{ .name = "K_CAP", .value = .{ .int = k_cap } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -984,7 +1182,7 @@ pub fn launchSampleTopkMerge(
         .{ .name = "K_CAP", .value = .{ .int = k_cap } },
         .{ .name = "HAS_DRAFT", .value = .{ .int = has_draft } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1027,7 +1225,7 @@ pub fn launchSampleMass(
         .{ .name = "W", .value = .{ .int = rows } },
         .{ .name = "MASK", .value = .{ .int = if (use_mask) 1 else 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1065,7 +1263,7 @@ pub fn launchDflash2Swiglu(
         .{ .name = "T", .value = .{ .dtype = gu.dtype } },
         .{ .name = "I", .value = .{ .int = inter } },
     };
-    try ck.dispatch(allocator, dev, cache, enc, desc, &.{gu}, &.{act}, &targs, .{ @intCast(b_len * inter), 1, 1 }, .{ 256, 1, 1 });
+    try dispatchCached(allocator, dev, cache, enc, desc, &.{gu}, &.{act}, &targs, .{ @intCast(b_len * inter), 1, 1 }, .{ 256, 1, 1 });
 }
 
 pub fn launchDflash2QkvNormRope(
@@ -1103,7 +1301,7 @@ pub fn launchDflash2QkvNormRope(
         .{ .name = "D", .value = .{ .int = hd } },
         .{ .name = "TRAD", .value = .{ .int = 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1147,7 +1345,7 @@ pub fn launchDflash2KvNormRope(
         .{ .name = "D", .value = .{ .int = hd } },
         .{ .name = "TRAD", .value = .{ .int = 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1189,7 +1387,7 @@ pub fn launchDflash2KvNormRopePosArrUnified(
         .{ .name = "D", .value = .{ .int = hd } },
         .{ .name = "TRAD", .value = .{ .int = 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1229,7 +1427,7 @@ pub fn launchDflash2RingWriteInplace(
         .{ .name = "HKV", .value = .{ .int = hkv } },
         .{ .name = "D", .value = .{ .int = hd } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1271,7 +1469,7 @@ pub fn launchDflash2RingWriteBatch(
         .{ .name = "D", .value = .{ .int = hd } },
         .{ .name = "RING_CAP", .value = .{ .int = ring_cap } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1311,7 +1509,7 @@ pub fn launchDflash2PoolImportRow(
         .{ .name = "HKV", .value = .{ .int = hkv } },
         .{ .name = "D", .value = .{ .int = hd } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1350,7 +1548,7 @@ pub fn launchDflash2PoolExportRow(
         .{ .name = "HKV", .value = .{ .int = hkv } },
         .{ .name = "D", .value = .{ .int = hd } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -2147,4 +2345,55 @@ pub fn launchDagMoe11(
         try enc.setValue(g.NaxGemmI8SwigluFwhtQuantParams, &params, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single));
         try enc.dispatchThreadgroups(.{ ((m + 31) / 32) * (inter / 256), 1, 1 }, .{ 256, 1, 1 });
     }
+}
+
+test "qwen4_fus_unit: dispatchCached key distinguishes constant (<8) vs device (>=8) input variants" {
+    const desc: ck.KernelDesc = .{
+        .name = "probe_pos_variant",
+        .input_names = &.{"pos"},
+        .output_names = &.{"out"},
+        .source = "out[0] = pos[0];",
+    };
+    const out = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .bfloat16);
+    const in_scalar = try qs.Tensor.initContiguous(null, 0, null, &.{}, .int32);
+    const in_1 = try qs.Tensor.initContiguous(null, 0, null, &.{1}, .int32);
+    const in_7 = try qs.Tensor.initContiguous(null, 0, null, &.{7}, .int32);
+    const in_8 = try qs.Tensor.initContiguous(null, 0, null, &.{8}, .int32);
+    const in_16 = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .int32);
+
+    // 1. Verify single-owner `ck.writeVariantName` matches `ck.generateSource` and emits `"s"`, `"c"`, and `""` suffixes cleanly.
+    var aw_s: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw_s.deinit();
+    try ck.writeVariantName(&aw_s.writer, desc.name, &.{in_scalar}, &.{out}, &.{});
+    try std.testing.expectEqualStrings("qs_ck_probe_pos_variant_int32_ts_bfloat16_t", aw_s.written());
+
+    var aw_1: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw_1.deinit();
+    try ck.writeVariantName(&aw_1.writer, desc.name, &.{in_1}, &.{out}, &.{});
+    try std.testing.expectEqualStrings("qs_ck_probe_pos_variant_int32_tc_bfloat16_t", aw_1.written());
+
+    var aw_8: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw_8.deinit();
+    try ck.writeVariantName(&aw_8.writer, desc.name, &.{in_8}, &.{out}, &.{});
+    try std.testing.expectEqualStrings("qs_ck_probe_pos_variant_int32_t_bfloat16_t", aw_8.written());
+
+    var gen_1 = try ck.generateSource(std.testing.allocator, desc, &.{in_1}, &.{out}, &.{});
+    defer gen_1.deinit(std.testing.allocator);
+    var gen_8 = try ck.generateSource(std.testing.allocator, desc, &.{in_8}, &.{out}, &.{});
+    defer gen_8.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(aw_1.written(), gen_1.fn_name_z);
+    try std.testing.expectEqualStrings(aw_8.written(), gen_8.fn_name_z);
+
+    // 2. Two calls differing only in 1 element (< 8, constant) vs 8 elements (>= 8, device) MUST get different keys.
+    const k_scalar = dispatchKeyPairForTest(desc, &.{in_scalar}, &.{out}, &.{});
+    const k_1 = dispatchKeyPairForTest(desc, &.{in_1}, &.{out}, &.{});
+    const k_7 = dispatchKeyPairForTest(desc, &.{in_7}, &.{out}, &.{});
+    const k_8 = dispatchKeyPairForTest(desc, &.{in_8}, &.{out}, &.{});
+    const k_16 = dispatchKeyPairForTest(desc, &.{in_16}, &.{out}, &.{});
+
+    try std.testing.expect(!std.meta.eql(k_1, k_8));
+    try std.testing.expect(!std.meta.eql(k_7, k_8));
+    try std.testing.expect(!std.meta.eql(k_scalar, k_1));
+    try std.testing.expectEqual(k_1, k_7);
+    try std.testing.expectEqual(k_8, k_16);
 }

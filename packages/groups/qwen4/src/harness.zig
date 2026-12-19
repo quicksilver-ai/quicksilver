@@ -168,6 +168,14 @@ pub const RowKeyTracker = struct {
     }
 
     pub fn verifyAndFinish(self: *RowKeyTracker, id: []const u8, log_errors: bool) !usize {
+        return self.verifyAndFinishMode(id, false, log_errors);
+    }
+
+    pub fn verifyAndFinishBench(self: *RowKeyTracker, id: []const u8, log_errors: bool) !usize {
+        return self.verifyAndFinishMode(id, true, log_errors);
+    }
+
+    fn verifyAndFinishMode(self: *RowKeyTracker, id: []const u8, norm_only: bool, log_errors: bool) !usize {
         defer self.reset();
         const active = self.active_row orelse return error.RowNotStarted;
         if (!std.mem.eql(u8, active, id)) return error.RowIdMismatch;
@@ -175,23 +183,28 @@ pub const RowKeyTracker = struct {
         for (0..self.count) |i| {
             slices[i] = self.bufs[i][0..self.lens[i]];
         }
-        try verifyRowKeysWithLog(id, slices[0..self.count], log_errors);
+        try verifyRowKeysWithLog(id, slices[0..self.count], norm_only, log_errors);
         return self.count;
     }
 };
 
 pub fn verifyRowKeys(id: []const u8, ran_keys: []const []const u8) !void {
-    return verifyRowKeysWithLog(id, ran_keys, true);
+    return verifyRowKeysWithLog(id, ran_keys, false, true);
 }
 
-fn verifyRowKeysWithLog(id: []const u8, ran_keys: []const []const u8, log_errors: bool) !void {
+fn verifyRowKeysWithLog(id: []const u8, ran_keys: []const []const u8, norm_only: bool, log_errors: bool) !void {
     const expected = expected_keys.expectedKeysForRow(id) orelse return error.UnknownRowId;
     var seen: [RowKeyTracker.MAX_KEYS]bool = @splat(false);
     if (expected.len > seen.len) return error.TooManyRowKeys;
 
     for (ran_keys) |rk| {
+        if (norm_only and !std.mem.endsWith(u8, rk, "_norm")) {
+            if (log_errors) std.debug.print("ROW_KEY_UNEXPECTED row={s} key={s}\n", .{ id, rk });
+            return error.UnexpectedRowKey;
+        }
         var found: ?usize = null;
         for (expected, 0..) |ek, idx| {
+            if (norm_only and !std.mem.endsWith(u8, ek, "_norm")) continue;
             if (std.mem.eql(u8, ek, rk)) {
                 found = idx;
                 break;
@@ -209,6 +222,7 @@ fn verifyRowKeysWithLog(id: []const u8, ran_keys: []const []const u8, log_errors
     }
 
     for (expected, 0..) |ek, idx| {
+        if (norm_only and !std.mem.endsWith(u8, ek, "_norm")) continue;
         if (!seen[idx]) {
             if (log_errors) std.debug.print("ROW_KEY_MISSING row={s} key={s}\n", .{ id, ek });
             return error.MissingRowKey;
@@ -228,6 +242,11 @@ pub fn recordRowKey(key: []const u8) !void {
 
 pub fn endRowKeys(id: []const u8) !void {
     const verified_count = try global_row_keys.verifyAndFinish(id, true);
+    try recordRanId(id, verified_count);
+}
+
+pub fn endBenchRowKeys(id: []const u8) !void {
+    const verified_count = try global_row_keys.verifyAndFinishBench(id, true);
     try recordRanId(id, verified_count);
 }
 
@@ -915,7 +934,9 @@ pub const ParityRunner = struct {
     pub const is_bench = false;
 
     pub fn beginRow(id: []const u8) !void {
-        try @import("controls.zig").ensureProvenanceVerifiedOnce();
+        const ctl = @import("controls.zig");
+        try ctl.ensureProvenanceVerifiedOnce();
+        ctl.clearDispatchCache();
         _ = try detectHostGpuFamilyOnce();
         installRanAtexit();
         printPinsOnce("parity");
@@ -924,6 +945,7 @@ pub const ParityRunner = struct {
     }
 
     pub fn endRow(id: []const u8) !void {
+        @import("controls.zig").clearDispatchCache();
         try endRowKeys(id);
     }
 
@@ -1139,7 +1161,20 @@ test "qwen4_fus_unit: RowKeyTracker enforces exact per-row normal+wide key sets"
     tr.reset();
 
     // Unknown row fails closed.
-    try std.testing.expectError(error.UnknownRowId, verifyRowKeysWithLog("NO-SUCH-ROW", &.{}, false));
+    try std.testing.expectError(error.UnknownRowId, verifyRowKeysWithLog("NO-SUCH-ROW", &.{}, false, false));
+
+    // Bench mode enforces exact bijection over `_norm` keys only (1 input set per served shape).
+    tr.begin("DRF-04");
+    for (drf04) |k| {
+        if (std.mem.endsWith(u8, k, "_norm")) try tr.record(k);
+    }
+    try std.testing.expectEqual(drf04.len / 2, try tr.verifyAndFinishBench("DRF-04", false));
+    tr.begin("DRF-04");
+    try tr.record(drf04[0]); // missing remaining _norm key
+    try std.testing.expectError(error.MissingRowKey, tr.verifyAndFinishBench("DRF-04", false));
+    tr.begin("DRF-04");
+    for (drf04) |k| try tr.record(k); // includes _wide -> rejected in bench mode
+    try std.testing.expectError(error.UnexpectedRowKey, tr.verifyAndFinishBench("DRF-04", false));
 }
 
 test "qwen4_fus_unit: ParityRunner.runPair and verifyBitExactOrFail reject differing candidate" {

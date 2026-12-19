@@ -2066,6 +2066,898 @@ pub const AotMatrixEntry = struct {
     group: c.KernelGroup,
 };
 
+// ── FUS-2 PR 1b: First 7 Non-Quantized `.fast_lossless` Class-A Rows ──
+// Rows: DRF-04, DRF-05, DRF-06 (split/unified/ring), DRF-07 (ring_copy_sync/ring_export),
+//       ATT-02, ATT-04, EPI-01.
+
+const FULL_CONTEXT: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = true,
+    .batch_idx = true,
+    .group_idx = true,
+    .lane_idx = true,
+    .warp_idx = true,
+    .row_len = true,
+    .head_idx = true,
+};
+
+const PR1B_IN_SLOT_BF16: c.SlotContract = .{
+    .accepted_granularity = .element,
+    .accepted_tiles = &TILE_1x64x16,
+    .accepted_type_pairs = &.{ .{ .in = VT_BF16, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
+    .accepted_width_ratio = RATIO_1_1,
+    .accepted_transforms = c.TransformSet.only_none,
+    .available_context = FULL_CONTEXT,
+    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+    .supports_load_before_prologue = false,
+};
+
+const PR1B_STORE_SLOT_BF16: c.SlotContract = .{
+    .accepted_granularity = .element,
+    .accepted_tiles = &TILE_1x64x16,
+    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+    .accepted_width_ratio = RATIO_1_1,
+    .accepted_transforms = c.TransformSet.only_none,
+    .available_context = FULL_CONTEXT,
+    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+    .supports_load_before_prologue = false,
+};
+
+// DRF-04: MapCore + SplitGateUpSwigluLoader + StoreBf16HwElem
+pub const node_split_gate_up_swiglu: tree.KernelNode = .{
+    .id = "split_gate_up_swiglu",
+    .contract = .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "gu", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "inter", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "SplitGateUpSwigluLoader",
+        .cpp_header = "fusion/drf04_hooks.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = METAL_ONLY_BACKEND,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_store_bf16_hw_elem: tree.KernelNode = .{
+    .id = "store_bf16_hw_elem",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "act", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "StoreBf16HwElem",
+        .cpp_header = "fusion/drf04_hooks.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const graph_drf04_swiglu: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf04_swiglu",
+            .contract = graph_smoke_map_identity.single.map.contract,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .slots = .{
+                .in = &node_split_gate_up_swiglu,
+                .store = &node_store_bf16_hw_elem,
+            },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+// EPI-01: Fwht256Core + (TransposedAttnGateLoader -> SplitmixSignHook) + StoreBf16RowElem
+pub const node_transposed_attn_gate_loader: tree.KernelNode = .{
+    .id = "transposed_attn_gate_loader",
+    .contract = .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "attn_out", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "q_proj", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "q_stride", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TransposedAttnGateLoader",
+        .cpp_header = "fusion/fwht256_core.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_splitmix_sign_hook: tree.KernelNode = .{
+    .id = "splitmix_sign_hook",
+    .contract = .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "SplitmixSignHook",
+        .cpp_header = "fusion/fwht256_core.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = &node_transposed_attn_gate_loader,
+    .epilogue = null,
+};
+
+pub const node_store_bf16_row_elem: tree.KernelNode = .{
+    .id = "store_bf16_row_elem",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = true, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "StoreBf16RowElem",
+        .cpp_header = "fusion/fwht256_core.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const graph_epi01_attn_gate_mul_rot: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "epi01_attn_gate_mul_rot",
+            .contract = .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "h_count", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Fwht256Core",
+                .cpp_header = "fusion/fwht256_core.qkh.hpp",
+            },
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .slots = .{
+                .in = &node_splitmix_sign_hook,
+                .store = &node_store_bf16_row_elem,
+            },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+// ATT-04: RowQuantCore (out=f32, owns scales: f32) + PooledKLoader + StoreQuantI8 (out=i8, owns q_out: i8)
+pub const node_pooled_k_loader: tree.KernelNode = .{
+    .id = "pooled_k_loader",
+    .contract = .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PooledKLoader",
+        .cpp_header = "fusion/row_quant_core.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_store_quant_i8: tree.KernelNode = .{
+    .id = "store_quant_i8",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_out", .spec = .{ .buffer_rw = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "StoreQuantI8",
+        .cpp_header = "fusion/row_quant_core.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const graph_att04_row_quant_i8: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "att04_row_quant_i8",
+            .contract = .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "scales", .spec = .{ .buffer_rw = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                    .{ .name = "num_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "use_divide", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps", .spec = .scalar_f32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "RowQuantCore",
+                .cpp_header = "fusion/row_quant_core.qkh.hpp",
+            },
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = ALL_BACKENDS,
+            .slots = .{
+                .in = &node_pooled_k_loader,
+                .store = &node_store_quant_i8,
+            },
+            .slot_contracts = .{
+                .in = PR1B_IN_SLOT_BF16,
+                .store = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = FULL_CONTEXT,
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+            },
+        },
+    },
+};
+
+// DRF-05 & DRF-06: HeadNormRopeCore + PackedHeadLoader + {QkvSplitStore, KvSplitStore, KvUnifiedStore, KvRingStore}
+const HEAD_NORM_ROPE_CONTRACT: c.NodeContract = .{
+    .role = .core_map,
+    .in_arity = 1,
+    .out_arity = 1,
+    .granularity = .element,
+    .supported_tiles = &TILE_1x64x16,
+    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "q_norm", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        .{ .name = "k_norm", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        .{ .name = "pos_arr", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        .{ .name = "hq", .spec = .scalar_u32, .required = true },
+        .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+        .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+        .{ .name = "head_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "pos_is_array", .spec = .scalar_u32, .required = true },
+        .{ .name = "trad", .spec = .scalar_u32, .required = true },
+        .{ .name = "eps", .spec = .scalar_f32, .required = true },
+        .{ .name = "log_theta", .spec = .scalar_f32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 1,
+    .block_k = 1,
+    .cpp_symbol = "HeadNormRopeCore",
+    .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+};
+
+pub const node_packed_head_loader: tree.KernelNode = .{
+    .id = "packed_head_loader",
+    .contract = .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "packed_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = true, .group_idx = true, .lane_idx = false, .warp_idx = true, .row_len = true, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PackedHeadLoader",
+        .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_qkv_split_store: tree.KernelNode = .{
+    .id = "qkv_split_store",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "k_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "v_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = true, .group_idx = true, .lane_idx = false, .warp_idx = true, .row_len = true, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "QkvSplitStore",
+        .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_kv_split_store: tree.KernelNode = .{
+    .id = "kv_split_store",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "k_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "v_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = true, .row_len = true, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "KvSplitStore",
+        .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_kv_unified_store: tree.KernelNode = .{
+    .id = "kv_unified_store",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "kv_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = true, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "KvUnifiedStore",
+        .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_kv_ring_store: tree.KernelNode = .{
+    .id = "kv_ring_store",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "ring_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "kv_ring", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = true, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "KvRingStore",
+        .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const graph_drf05_qkv_norm_rope: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf05_qkv_norm_rope",
+            .contract = HEAD_NORM_ROPE_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .slots = .{ .in = &node_packed_head_loader, .store = &node_qkv_split_store },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+pub const graph_drf06_kv_norm_rope_split: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf06_kv_norm_rope_split",
+            .contract = HEAD_NORM_ROPE_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_split_store },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+pub const graph_drf06_kv_norm_rope_unified: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf06_kv_norm_rope_unified",
+            .contract = HEAD_NORM_ROPE_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_unified_store },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+pub const graph_drf06_kv_norm_rope_ring: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf06_kv_norm_rope_ring",
+            .contract = HEAD_NORM_ROPE_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_ring_store },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+// ATT-02: IdxQNormRopeCore + IdxQHeadLoader + TransposedHeadStore
+pub const node_idx_q_head_loader: tree.KernelNode = .{
+    .id = "idx_q_head_loader",
+    .contract = .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "qk_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "qk_stride", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "IdxQHeadLoader",
+        .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_transposed_head_store: tree.KernelNode = .{
+    .id = "transposed_head_store",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "idx_q_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TransposedHeadStore",
+        .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const graph_att02_idx_q_norm_rope: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "att02_idx_q_norm_rope",
+            .contract = .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "q_norm", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+                    .{ .name = "pos_arr", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                    .{ .name = "n_q", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rope_dims", .spec = .scalar_u32, .required = true },
+                    .{ .name = "use_offset", .spec = .scalar_u32, .required = true },
+                    .{ .name = "offset", .spec = .scalar_i32, .required = true },
+                    .{ .name = "rope_theta", .spec = .scalar_f32, .required = true },
+                    .{ .name = "eps", .spec = .scalar_f32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "IdxQNormRopeCore",
+                .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+            },
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .slots = .{ .in = &node_idx_q_head_loader, .store = &node_transposed_head_store },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+// DRF-07 / DRF-06 ring copy: RingCopyCore + single-mode raw-BF16 loaders + RingKvStore (-> optional DepSyncEpilogue out=i32)
+const RING_COPY_CONTRACT: c.NodeContract = .{
+    .role = .core_map,
+    .in_arity = 1,
+    .out_arity = 1,
+    .granularity = .element,
+    .supported_tiles = &TILE_1x64x16,
+    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "ring_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        .{ .name = "d_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+        .{ .name = "m_limit", .spec = .scalar_u32, .required = true },
+        .{ .name = "ring_cap", .spec = .scalar_u32, .required = true },
+        .{ .name = "mode", .spec = .scalar_u32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 1,
+    .block_k = 1,
+    .cpp_symbol = "RingCopyCore",
+    .cpp_header = "fusion/drf07_hooks.qkh.hpp",
+};
+
+const RING_COPY_IN_SLOT: c.SlotContract = .{
+    .accepted_granularity = .element,
+    .accepted_tiles = &TILE_1x64x16,
+    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    .accepted_width_ratio = RATIO_1_1,
+    .accepted_transforms = c.TransformSet.only_none,
+    .available_context = FULL_CONTEXT,
+    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+    .supports_load_before_prologue = true,
+};
+
+const RING_COPY_STORE_SLOT: c.SlotContract = .{
+    .accepted_granularity = .element,
+    .accepted_tiles = &TILE_1x64x16,
+    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    .accepted_width_ratio = RATIO_1_1,
+    .accepted_transforms = c.TransformSet.only_none,
+    .available_context = FULL_CONTEXT,
+    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+    .supports_load_before_prologue = false,
+};
+
+const RING_COPY_STORE_SYNC_SLOT: c.SlotContract = .{
+    .accepted_granularity = .element,
+    .accepted_tiles = &TILE_1x64x16,
+    .accepted_type_pairs = &.{ .{ .in = VT_BF16, .out = VT_BF16 }, .{ .in = VT_BF16, .out = VT_I32 } },
+    .accepted_width_ratio = RATIO_1_1,
+    .accepted_transforms = c.TransformSet.only_none,
+    .available_context = FULL_CONTEXT,
+    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+    .supports_load_before_prologue = false,
+};
+
+fn ringLoaderContract(comptime sym: []const u8) c.NodeContract {
+    return .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "src_kv", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = false, .warp_idx = false, .row_len = true, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = sym,
+        .cpp_header = "fusion/drf07_hooks.qkh.hpp",
+    };
+}
+
+pub const node_ring_kv_loader: tree.KernelNode = .{
+    .id = "ring_kv_loader",
+    .contract = ringLoaderContract("RingKvLoader"),
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_ring_import_loader: tree.KernelNode = .{
+    .id = "ring_import_loader",
+    .contract = ringLoaderContract("RingPoolImportLoader"),
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_ring_export_loader: tree.KernelNode = .{
+    .id = "ring_export_loader",
+    .contract = ringLoaderContract("RingPoolExportLoader"),
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_ring_inplace_loader: tree.KernelNode = .{
+    .id = "ring_inplace_loader",
+    .contract = ringLoaderContract("RingWriteInplaceLoader"),
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_dep_sync_epilogue: tree.KernelNode = .{
+    .id = "dep_sync_epilogue",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "dep", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "sync_out", .spec = .{ .buffer_rw = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "DepSyncEpilogue",
+        .cpp_header = "fusion/drf07_hooks.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_ring_kv_store: tree.KernelNode = .{
+    .id = "ring_kv_store",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "dst_kv", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = true, .group_idx = false, .lane_idx = true, .warp_idx = false, .row_len = true, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "RingKvStore",
+        .cpp_header = "fusion/drf07_hooks.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_ring_kv_store_with_sync: tree.KernelNode = .{
+    .id = "ring_kv_store_sync",
+    .contract = node_ring_kv_store.contract,
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = &node_dep_sync_epilogue,
+};
+
+pub const graph_drf07_ring_copy_sync: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf07_ring_copy_sync",
+            .contract = RING_COPY_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = ALL_BACKENDS,
+            .slots = .{ .in = &node_ring_kv_loader, .store = &node_ring_kv_store_with_sync },
+            .slot_contracts = .{ .in = RING_COPY_IN_SLOT, .store = RING_COPY_STORE_SYNC_SLOT },
+        },
+    },
+};
+
+pub const graph_drf07_pool_import: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf07_pool_import",
+            .contract = RING_COPY_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = ALL_BACKENDS,
+            .slots = .{ .in = &node_ring_import_loader, .store = &node_ring_kv_store_with_sync },
+            .slot_contracts = .{ .in = RING_COPY_IN_SLOT, .store = RING_COPY_STORE_SYNC_SLOT },
+        },
+    },
+};
+
+pub const graph_drf07_ring_export: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf07_ring_export",
+            .contract = RING_COPY_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = ALL_BACKENDS,
+            .slots = .{ .in = &node_ring_export_loader, .store = &node_ring_kv_store },
+            .slot_contracts = .{ .in = RING_COPY_IN_SLOT, .store = RING_COPY_STORE_SLOT },
+        },
+    },
+};
+
+pub const graph_drf06_ring_write_inplace: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf06_ring_write_inplace",
+            .contract = RING_COPY_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .cpu_ref = refMapCore,
+            .impls = ALL_BACKENDS,
+            .slots = .{ .in = &node_ring_inplace_loader, .store = &node_ring_kv_store_with_sync },
+            .slot_contracts = .{ .in = RING_COPY_IN_SLOT, .store = RING_COPY_STORE_SYNC_SLOT },
+        },
+    },
+};
+
 /// Graphs with complete portable device core + hook `.qkh.hpp` implementations emitted by
 /// `qs-fusion-gen --device-msl` into the build-time generated `qs_fusion_generated` module.
 pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
@@ -2088,6 +2980,18 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_nax_w8a16_b256f_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_nax_w8a16_b256f_bn32_ks4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf04_swiglu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_epi01_attn_gate_mul_rot, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_att04_row_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf05_qkv_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf06_kv_norm_rope_split, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf06_kv_norm_rope_unified, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf06_kv_norm_rope_ring, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_att02_idx_q_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf07_ring_copy_sync, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf07_pool_import, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf07_ring_export, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf06_ring_write_inplace, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -2128,6 +3032,18 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_nax_w8a16_b256f_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_nax_w8a16_b256f_bn32_ks4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf04_swiglu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_epi01_attn_gate_mul_rot, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_att04_row_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf05_qkv_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf06_kv_norm_rope_split, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf06_kv_norm_rope_unified, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf06_kv_norm_rope_ring, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_att02_idx_q_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf07_ring_copy_sync, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf07_pool_import, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf07_ring_export, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_drf06_ring_write_inplace, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -2140,6 +3056,7 @@ pub fn graphRootId(graph: tree.Graph) []const u8 {
 /// Comptime lookup of a device graph's `KernelGroup` by graph root ID (single source of truth).
 pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
     return comptime blk: {
+        @setEvalBranchQuota(20_000);
         for (DEVICE_SMOKE_GRAPHS) |entry| {
             if (std.mem.eql(u8, graphRootId(entry.graph), root_id)) {
                 break :blk entry.group;
@@ -2198,3 +3115,15 @@ pub const NaxGemmI8NarrowM16Bn64XsbmBf16Params = params.HostParamsType(graph_nax
 pub const NaxGemmI8NarrowM16Bn32XsbmBf16Params = params.HostParamsType(graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single);
 pub const NaxW8a16B256fBf16Params = params.HostParamsType(graph_nax_w8a16_b256f_bf16.single);
 pub const NaxW8a16B256fBn32Ks4Bf16Params = params.HostParamsType(graph_nax_w8a16_b256f_bn32_ks4_bf16.single);
+pub const Drf04SwigluParams = params.HostParamsType(graph_drf04_swiglu.single);
+pub const Drf05QkvNormRopeParams = params.HostParamsType(graph_drf05_qkv_norm_rope.single);
+pub const Drf06KvNormRopeSplitParams = params.HostParamsType(graph_drf06_kv_norm_rope_split.single);
+pub const Drf06KvNormRopeUnifiedParams = params.HostParamsType(graph_drf06_kv_norm_rope_unified.single);
+pub const Drf06KvNormRopeRingParams = params.HostParamsType(graph_drf06_kv_norm_rope_ring.single);
+pub const Drf07RingCopySyncParams = params.HostParamsType(graph_drf07_ring_copy_sync.single);
+pub const Drf07PoolImportParams = params.HostParamsType(graph_drf07_pool_import.single);
+pub const Drf07RingExportParams = params.HostParamsType(graph_drf07_ring_export.single);
+pub const Drf06RingWriteInplaceParams = params.HostParamsType(graph_drf06_ring_write_inplace.single);
+pub const Att02IdxQNormRopeParams = params.HostParamsType(graph_att02_idx_q_norm_rope.single);
+pub const Att04RowQuantI8Params = params.HostParamsType(graph_att04_row_quant_i8.single);
+pub const Epi01AttnGateMulRotParams = params.HostParamsType(graph_epi01_attn_gate_mul_rot.single);

@@ -491,7 +491,7 @@ pub fn build(b: *std.Build) void {
     });
     cpu_test_mod.addAnonymousImport("quicksilver_backend.h", .{ .root_source_file = b.path("include/quicksilver_backend.h") });
     cpu_test_mod.addAnonymousImport("quicksilver_ext.h", .{ .root_source_file = b.path("include/quicksilver_ext.h") });
-    const filters: []const []const u8 = if (b.option([]const u8, "qs-filter", "Filter Quicksilver CPU or GPU tests")) |pattern| &.{pattern} else &.{};
+    const filters: []const []const u8 = b.option([]const []const u8, "qs-filter", "Filter Quicksilver CPU or GPU tests (repeatable)") orelse &.{};
     const cpu_tests = b.addTest(.{
         .filters = filters,
         .name = "quicksilver-test",
@@ -1244,6 +1244,11 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_k_fold_hooks.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_gemm_epilogues.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_matmul_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf04_hooks.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/fwht256_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/row_quant_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf07_hooks.qkh.hpp"));
 
     const kg_fusion_generated_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
@@ -1470,6 +1475,8 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "quickgroup_fusion", .module = kg_fusion_mod },
+                    .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_mod },
                     .{ .name = "microbench_core", .module = mb_core_mod },
                     .{ .name = "quickgroup_fusion", .module = kg_fusion_mod },
                     .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_mod },
