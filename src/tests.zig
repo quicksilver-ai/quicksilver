@@ -8430,3 +8430,7 @@ test "lifecycle.hold: non-test process exit emits zero stderr diagnostic noise" 
     try std.testing.expect(res.term == .exited and res.term.exited == 0);
     try std.testing.expectEqualStrings("", res.stderr);
 }
+
+comptime {
+    _ = qs.kv.recurrent_slot;
+}
