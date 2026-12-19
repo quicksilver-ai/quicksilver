@@ -153,6 +153,29 @@ pub const MapCore = struct {
             .slot_contracts = map_slot_contracts,
         };
     }
+
+    pub fn initMinimalMetal(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        smem_bytes: u32,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        map_slots: MapSlots,
+        map_slot_contracts: MapSlotContracts,
+    ) MapCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .smem_bytes = smem_bytes,
+            .minimal_metal_attrs = true,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .slots = map_slots,
+            .slot_contracts = map_slot_contracts,
+        };
+    }
 };
 
 /// Named slots on a RoPE core (e.g. `RoPE(.epilogue = AppendKV)`).
@@ -643,6 +666,7 @@ fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
         .k_fold => role == .k_fold and in_arity == 1,
         .store, .rope_epilogue => (role == .hook_epilogue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
+            (role == .prepass_reduce and in_arity == 1) or
             (role == .tee_store and in_arity == 1) or
             (role == .indexed_scatter and in_arity == 1) or
             (role == .grouped_reduce and in_arity == 1),
@@ -652,6 +676,7 @@ fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
             (role == .indexed_gather and (in_arity == 0 or in_arity == 1)),
         .epilogue_chain => (role == .hook_epilogue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
+            (role == .prepass_reduce and in_arity == 1) or
             (role == .tee_store and in_arity == 1) or
             (role == .indexed_scatter and in_arity == 1) or
             (role == .grouped_reduce and in_arity == 1),

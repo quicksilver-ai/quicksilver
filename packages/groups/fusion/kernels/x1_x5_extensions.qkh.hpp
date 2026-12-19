@@ -1,54 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable C++14 Class-B Fusion Extensions X1-X5 (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
-// - X1: Block256MapCore + Fwht256BlockEncoder + QuantI8Block256Store (H256 FWHT + int8 block quantize)
-// - X2: RmsInvRowPrepass (full-row RMSNorm inverse scale prepass over arbitrary row_len)
-// - X3: Bf16TeeStore (multi-output tee store) + Horizontal sibling dispatch (with MapCore::runPartitioned)
-// - X4: IndexedGatherBf16 + IndexedScatterBf16 (index-list gather/scatter operands)
-// - X5: GroupedReduceMapCore + GroupedWeightedCombineBf16 (grouped-output weighted reduction epilogue)
+// Portable C++14 Class-B Fusion Extensions X2-X5 (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
+// - X2: RowPrepassMapCore + RmsWeightScalePrepass (O(row_len) 256-thread warp-tree RMSNorm prepass)
+// - X3: Bf16TeeStore (multi-output tee store) + Horizontal sibling dispatch
+// - X4: IndexedGatherBf16 + IndexedScatterBf16 (bounds-checked index-list gather/scatter)
+// - X5: GroupedReduceMapCore + GroupedBf16RouteLoader + GroupedWeightedCombineBf16 (production FMA route combine)
+// Note: X1 (`Block256MapCore`, `Fwht256BlockEncoder`, `SplitmixBlockSignHook`, `QuantI8Block256Store`)
+// shares the single-owner FWHT-256 + SplitMix64 helpers in `fwht256_core.qkh.hpp`.
+// All new cores in this header use minimal Metal system attributes (`QS_METAL_MIN_ATTRS`).
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
 namespace qs_hooks {
 
-// ── X1: 256-element FWHT block encoder & symmetric int8 block quantizer ──
+// ── X2: Row-prepass weight-scaled RMSNorm element hook (paired with O(row_len) RowPrepassMapCore) ──
 
-struct Fwht256BlockEncoder {
-    // Elementwise hook entry (used inside Block256MapCore after TG-wide 8-stage H256 butterfly).
+struct RmsRowElemLoader {
     template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float x, QS_CONST_REF(CtxT) ctx) {
-        return x * ctx.qs__op_fwht_scale;
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return qs_bf16_to_f32(ctx.qs__op_row_x[(qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx]);
     }
 };
 
-struct QuantI8Block256Store {
+struct RmsWeightScalePrepass {
     template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 blk = ctx.col_idx >> 8u;
-        const float scale = ctx.qs__op_block_scales[blk];
-        const float inv_s = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-        float qf = v * inv_s;
-        if (qf > 127.0f) qf = 127.0f;
-        if (qf < -127.0f) qf = -127.0f;
-        const qs_i32 qi = (qf >= 0.0f) ? (qs_i32)(qf + 0.5f) : (qs_i32)(qf - 0.5f);
-        const qs_i8 q8 = (qs_i8)qi;
-        ctx.qs__op_out_i8[ctx.col_idx] = q8;
-        return q8;
+    static QS_DEVICE QS_FORCEINLINE float apply(float x_normed, QS_CONST_REF(CtxT) ctx) {
+        return x_normed * qs_bf16_to_f32(ctx.qs__op_rms_weight[ctx.col_idx]);
     }
 };
 
-// ── X2: Full-row reduction prepass (RMSNorm inv_rms over arbitrary row_len) ──
-
-struct RmsInvRowPrepass {
+struct RmsRowStoreBf16 {
     template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(qs_bf16 x, QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 base = ctx.row_idx * ctx.row_len;
-        float sum_sq = 0.0f;
-        for (qs_u32 j = 0u; j < ctx.row_len; ++j) {
-            const float xv = qs_bf16_to_f32(ctx.qs__op_row_x[base + j]);
-            sum_sq += xv * xv;
-        }
-        const float mean_sq = sum_sq / (float)ctx.row_len;
-        const float inv_rms = qs_rsqrt_precise(mean_sq + ctx.qs__op_rms_eps);
-        return qs_bf16_to_f32(x) * inv_rms;
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        ctx.qs__op_out_buf[(qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx] = out;
+        return out;
     }
 };
 
@@ -64,46 +48,50 @@ struct Bf16TeeStore {
     }
 };
 
-// ── X4: Indexed gather loader & indexed scatter epilogue ──
+// ── X4: Bounds-checked indexed gather loader & indexed scatter epilogue ──
+// Out-of-range contract (zero silent aliasing of index 0):
+//   - Gather: `raw_idx < 0 || raw_idx >= src_table_len` returns `0.0f`.
+//   - Scatter: `raw_idx < 0 || raw_idx >= dst_table_len` skips the store (no-op).
+//   - Non-atomic scatter requires injective live indices (duplicate live writers use X9 fixed-point scatter).
 
 struct IndexedGatherBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         const qs_i32 raw_idx = ctx.qs__op_gather_idx[ctx.col_idx];
-        const qs_u32 src_idx = (raw_idx >= 0) ? (qs_u32)raw_idx : 0u;
-        return qs_bf16_to_f32(ctx.qs__op_src_table[src_idx]);
+        if (raw_idx < 0 || (qs_u32)raw_idx >= ctx.qs__op_src_table_len) {
+            return 0.0f;
+        }
+        return qs_bf16_to_f32(ctx.qs__op_src_table[(qs_u32)raw_idx]);
     }
 };
 
 struct IndexedScatterBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_i32 raw_idx = ctx.qs__op_scatter_idx[ctx.col_idx];
-        const qs_u32 dst_idx = (raw_idx >= 0) ? (qs_u32)raw_idx : 0u;
         const qs_bf16 out = qs_f32_to_bf16_rne(v);
-        ctx.qs__op_dst_table[dst_idx] = out;
+        const qs_i32 raw_idx = ctx.qs__op_scatter_idx[ctx.col_idx];
+        if (raw_idx >= 0 && (qs_u32)raw_idx < ctx.qs__op_dst_table_len) {
+            ctx.qs__op_dst_table[(qs_u32)raw_idx] = out;
+        }
         return out;
     }
 };
 
-// ── X5: Grouped-output weighted reduction epilogue (MoE combine / 4-stream HC mean) ──
+// ── X5: Grouped-output route loader & FMA combine store (matches production `qs_llm_combine_bf16`) ──
+
+struct GroupedBf16RouteLoader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u64 route = (qs_u64)ctx.row_idx * (qs_u64)ctx.qs__op_num_groups + (qs_u64)ctx.group_idx;
+        return qs_f32_from_bf16_hw(ctx.qs__op_grouped_in[route * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx]);
+    }
+};
 
 struct GroupedWeightedCombineBf16 {
     template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        (void)v;
-        const qs_u32 stride = ctx.qs__op_hidden_dim;
-        const qs_u32 k = ctx.qs__op_num_groups;
-        const qs_u32 row = ctx.row_idx;
-        const qs_u32 col = ctx.col_idx;
-        float acc = 0.0f;
-        for (qs_u32 g = 0u; g < k; ++g) {
-            const float w = ctx.qs__op_group_weights[row * k + g];
-            const float x_g = qs_bf16_to_f32(ctx.qs__op_grouped_in[(row * k + g) * stride + col]);
-            acc += w * x_g;
-        }
-        const qs_bf16 out = qs_f32_to_bf16_rne(acc);
-        ctx.qs__op_out_combined[row * stride + col] = out;
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float reduced_sum, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_bf16_from_f32_hw(reduced_sum);
+        ctx.qs__op_out_combined[(qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx] = out;
         return out;
     }
 };
@@ -112,100 +100,110 @@ struct GroupedWeightedCombineBf16 {
 
 namespace qs_cores {
 
-// ── X1 Block256MapCore: Register-resident 1-warp (32 lanes x 8 elems) H256 FWHT + hook store ──
-// Launch with threadgroup size 32 (1 warp per 256-element block); zero shared memory, zero barriers.
-struct Block256MapCore {
+// ── X2 RowPrepassMapCore: O(row_len) 256-thread (8x32) warp-tree RMSNorm prepass + element store ──
+// Launch with grid_x = num_rows, tg_x = 256 (8 logical 32-lane sub-groups). Minimal Metal attrs.
+struct RowPrepassMapCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
+        QS_METAL_MIN_ATTRS
     ) {
-        const qs_u32 blk = QS_BLOCK_IDX_X();
-        const qs_u32 lane = QS_THREAD_IDX_X();
-        if (lane >= 32u) return;
-        const qs_u32 blk_base = blk * 256u;
-        if (blk_base >= p.qs__op_total_elems) return;
+        const qs_u32 row = QS_BLOCK_IDX_X();
+        if (row >= p.qs__op_num_rows) return;
+        const qs_u32 row_len = p.qs__op_row_len;
+        if (row_len == 0u) return;
+
+        const qs_u32 tid = QS_HW_WARP_ID() * QS_HW_WARP_SIZE + QS_HW_LANE_ID();
+        if (tid >= 256u) return;
+        const qs_u32 sg32 = tid >> 5u;
+        const qs_u32 lane32 = tid & 31u;
 
         typename Binding::Coord coord;
-        coord.row_idx = blk;
+        coord.row_idx = row;
+        coord.k_idx = 0u;
         coord.batch_idx = 0u;
-        coord.group_idx = blk;
-        coord.lane_idx = QS_LANE_ID();
-        coord.warp_idx = QS_WARP_ID();
-        coord.row_len = 256u;
+        coord.group_idx = 0u;
+        coord.lane_idx = lane32;
+        coord.warp_idx = sg32;
+        coord.row_len = row_len;
         coord.head_idx = 0u;
 
-        // 1. Load 8 contiguous elements per lane into registers (`i = blk_base + lane*8 + r`).
-        float v[8];
-        for (qs_u32 r = 0u; r < 8u; ++r) {
-            const qs_u32 idx = blk_base + lane * 8u + r;
-            coord.col_idx = idx;
-            coord.k_idx = lane * 8u + r;
-            v[r] = (idx < p.qs__op_total_elems) ? Binding::eval_in(b, p, coord) : 0.0f;
+        // Pass 1 (O(row_len / 256)): accumulate sum-of-squares across the full row.
+        float local_ss = 0.0f;
+        for (qs_u32 col = tid; col < row_len; col += 256u) {
+            coord.col_idx = col;
+            const float xv = Binding::eval_in(b, p, coord);
+            local_ss += xv * xv;
         }
+        const float warp_ss = qs_simd32_sum_precise(local_ss);
 
-        // 2. Stages 0..2 (strides 1, 2, 4): intra-lane register butterflies.
-        for (qs_u32 i = 0u; i < 8u; i += 2u) {
-            const float a = v[i], c = v[i + 1u];
-            v[i] = a + c; v[i + 1u] = a - c;
+        QS_SHARED_PTR(float) sm_warp = reinterpret_cast<QS_SHARED_PTR(float)>(smem);
+        if (lane32 == 0u) {
+            sm_warp[sg32] = warp_ss;
         }
-        for (qs_u32 i = 0u; i < 8u; i += 4u) {
-            const float a0 = v[i], c0 = v[i + 2u];
-            const float a1 = v[i + 1u], c1 = v[i + 3u];
-            v[i] = a0 + c0; v[i + 2u] = a0 - c0;
-            v[i + 1u] = a1 + c1; v[i + 3u] = a1 - c1;
-        }
-        for (qs_u32 i = 0u; i < 4u; ++i) {
-            const float a = v[i], c = v[i + 4u];
-            v[i] = a + c; v[i + 4u] = a - c;
-        }
+        QS_BARRIER_TG();
 
-        // 3. Stages 3..7 (strides 8, 16, 32, 64, 128): 32-lane warp shuffle butterflies.
-        for (qs_u32 mask = 1u; mask < 32u; mask <<= 1u) {
-            const bool hi = ((lane & mask) != 0u);
-            for (qs_u32 r = 0u; r < 8u; ++r) {
-                const float cur = v[r];
-                const float partner = QS_SHFL_XOR_F32(cur, mask);
-                v[r] = hi ? (partner - cur) : (cur + partner);
+        // Fixed 8-lane binary tree reduction matching production `qs_llm_rmsnorm_residual_bf16`.
+        if (sg32 == 0u) {
+            const float v = (lane32 < 8u) ? sm_warp[lane32] : 0.0f;
+            const float total_ss = qs_simd32_sum_precise(v);
+            if (lane32 == 0u) {
+                sm_warp[0] = qs_rsqrt_precise(total_ss / (float)row_len + p.qs__op_rms_eps);
             }
         }
+        QS_BARRIER_TG();
+        const float inv_rms = sm_warp[0];
 
-        // 4. Evaluate store epilogue (e.g. FWHT 1/16 scale + block-256 symmetric int8 quantize).
-        for (qs_u32 r = 0u; r < 8u; ++r) {
-            const qs_u32 idx = blk_base + lane * 8u + r;
-            if (idx < p.qs__op_total_elems) {
-                coord.col_idx = idx;
-                coord.k_idx = lane * 8u + r;
-                (void)Binding::eval_store(v[r], b, p, coord);
-            }
+        // Pass 2 (O(row_len / 256)): apply prepass scale + declared store chain.
+        for (qs_u32 col = tid; col < row_len; col += 256u) {
+            coord.col_idx = col;
+            const float xv = Binding::eval_in(b, p, coord);
+            (void)Binding::eval_store(xv * inv_rms, b, p, coord);
         }
     }
 };
 
-// ── X5 GroupedReduceMapCore: 2D (row, col) dispatch for grouped-output combine epilogues ──
+// ── X5 GroupedReduceMapCore: Production-matching FMA route combine with minimal Metal attrs ──
+// Launch with tg_x = 256, grid_x = ceil(total_elems / 256).
+// Accumulates experts in route order via `qs_fma(x_g, group_weights[route], sum)` and passes `sum`
+// directly to `Binding::eval_store(sum, ...)` (0-ULP bit-exact vs `qs_llm_combine_bf16`).
 struct GroupedReduceMapCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_MIN_ATTRS
     ) {
-        const qs_u32 idx = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X();
+        const qs_u32 tid = QS_HW_WARP_ID() * QS_HW_WARP_SIZE + QS_HW_LANE_ID();
+        const qs_u32 idx = QS_BLOCK_IDX_X() * 256u + tid;
         if (idx >= p.qs__op_total_elems) return;
         const qs_u32 stride = p.qs__op_hidden_dim;
+        const qs_u32 k = p.qs__op_num_groups;
+        const qs_u32 row = idx / stride;
+        const qs_u32 col = idx % stride;
+
         typename Binding::Coord coord;
-        coord.row_idx = idx / stride;
-        coord.col_idx = idx % stride;
+        coord.row_idx = row;
+        coord.col_idx = col;
         coord.k_idx = 0u;
         coord.batch_idx = 0u;
         coord.group_idx = 0u;
-        coord.lane_idx = QS_LANE_ID();
-        coord.warp_idx = QS_WARP_ID();
+        coord.lane_idx = tid & 31u;
+        coord.warp_idx = tid >> 5u;
         coord.row_len = stride;
         coord.head_idx = 0u;
-        const float v = Binding::eval_in(b, p, coord);
-        (void)Binding::eval_store(v, b, p, coord);
+
+        float sum = 0.0f;
+        for (qs_u32 g = 0u; g < k; ++g) {
+            coord.group_idx = g;
+            const qs_u64 route = (qs_u64)row * (qs_u64)k + (qs_u64)g;
+            const float x_g = Binding::eval_in(b, p, coord);
+            sum = qs_fma(x_g, b.qs__op_group_weights[route], sum);
+        }
+        coord.group_idx = 0u;
+        (void)Binding::eval_store(sum, b, p, coord);
     }
 };
 

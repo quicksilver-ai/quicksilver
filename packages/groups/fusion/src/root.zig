@@ -1234,7 +1234,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
-    try std.testing.expectEqual(@as(usize, 8), dev_smoke);
+    try std.testing.expectEqual(@as(usize, 9), dev_smoke);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
@@ -1266,7 +1266,7 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
     // X2: prepass_reduce requires needs_context.row_len == true.
     var bad_x2 = graphs.node_x2_rms_inv_prepass;
     bad_x2.contract.needs_context.row_len = false;
-    const x2_err = tree.validateEdge("x2_test", .act_prepass, graphs.GEMV_SLOT_CONTRACTS.act_prepass, &bad_x2, .fast_lossless) orelse
+    const x2_err = tree.validateEdge("x2_test", .store, graphs.graph_x2_row_prepass_rmsnorm.single.map.slot_contracts.store, &bad_x2, .fast_lossless) orelse
         return error.ExpectedX2MissingRowLenRefusal;
     try std.testing.expectEqual(tree.RuleId.rule4_context_availability, x2_err.rule);
 
@@ -1337,10 +1337,14 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
     try std.testing.expectEqual(@as(usize, 4), h_abi.buffers.len);
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(graphs.X3HorizontalSiblingParams));
 
-    // X1 FWHT256 CPU reference is involutive (applying twice recovers original vector within FP32 tolerance).
+    // X1 SplitMix64 sign + FWHT256 CPU reference: applying FWHT256 twice on signed inputs recovers signed input.
     var fwht_vals: [256]f32 = undefined;
-    for (0..256) |i| fwht_vals[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 128)) * 0.125;
-    const fwht_orig = fwht_vals;
+    var fwht_signed: [256]f32 = undefined;
+    for (0..256) |i| {
+        const v = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 128)) * 0.125;
+        fwht_vals[i] = v;
+        fwht_signed[i] = v * graphs.splitmix64Sign(@intCast(i));
+    }
     var ctx: tree.CpuRefContext = .{
         .trace = null,
         .allocator = null,
@@ -1352,9 +1356,37 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
         .math_order = .fast_lossless,
     };
     try tree.runComposedCpuRef(graphs.graph_x1_fwht256_quant_i8, &ctx);
-    try tree.runComposedCpuRef(graphs.graph_x1_fwht256_quant_i8, &ctx);
+    // Applying FWHT-256 again (without re-signing) recovers `fwht_signed`.
+    var stride: usize = 1;
+    while (stride < 256) : (stride <<= 1) {
+        var i: usize = 0;
+        while (i < 256) : (i += stride * 2) {
+            for (0..stride) |j| {
+                const a = fwht_vals[i + j];
+                const b = fwht_vals[i + j + stride];
+                fwht_vals[i + j] = a + b;
+                fwht_vals[i + j + stride] = a - b;
+            }
+        }
+    }
     for (0..256) |i| {
-        try std.testing.expectApproxEqAbs(fwht_orig[i], fwht_vals[i], 1e-4);
+        try std.testing.expectApproxEqAbs(fwht_signed[i], fwht_vals[i] * 0.0625, 1e-4);
+    }
+
+    // Verify all new X1/X2/X5 cores emit minimal Metal attributes (zero 6-arg QS_METAL_ATTRS).
+    try std.testing.expect(graphs.graph_x1_fwht256_quant_i8.single.map.minimal_metal_attrs);
+    try std.testing.expect(graphs.graph_x2_row_prepass_rmsnorm.single.map.minimal_metal_attrs);
+    try std.testing.expect(graphs.graph_x5_grouped_combine.single.map.minimal_metal_attrs);
+    inline for (.{
+        graphs.graph_x1_fwht256_quant_i8.single,
+        graphs.graph_x2_row_prepass_rmsnorm.single,
+        graphs.graph_x5_grouped_combine.single,
+    }) |min_root| {
+        const min_abi = comptime params.deriveRootAbiLayout(min_root, .metal);
+        const min_body = try codegen.emitDeviceKernelBody(std.testing.allocator, min_root, min_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(min_body);
+        try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_MIN_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_ATTRS") == null);
     }
 }
 

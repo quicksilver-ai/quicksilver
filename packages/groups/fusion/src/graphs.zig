@@ -2436,7 +2436,7 @@ pub const node_transposed_attn_gate_loader: tree.KernelNode = .{
         .block_m = 1,
         .block_k = 1,
         .cpp_symbol = "TransposedAttnGateLoader",
-        .cpp_header = "fusion/fwht256_core.qkh.hpp",
+        .cpp_header = "fusion/drf04_hooks.qkh.hpp",
     },
     .cpu_ref = refMapCore,
     .impls = ALL_BACKENDS,
@@ -3792,6 +3792,7 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_att17_qsa_tail_commit_batch_d128_r4, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
@@ -3889,8 +3890,8 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     // Class-B Fusion Extensions X1-X5 — portable across Metal, CUDA, HIP, RDNA4
     .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x2_gemv_row_prepass, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x2_gemv_row_prepass, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
     .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
     .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
@@ -4023,7 +4024,7 @@ pub const Qwen4Moe02RouterTopKParams = params.HostParamsType(graph_qwen4_moe02_r
 pub const Qwen4Moe02RouterTopKGateParams = params.HostParamsType(graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048.single);
 pub const Qwen4Att17QsaTailCommitBatchParams = params.HostParamsType(graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single);
 pub const X1Fwht256QuantI8Params = params.HostParamsType(graph_x1_fwht256_quant_i8.single);
-pub const X2GemvRowPrepassParams = params.HostParamsType(graph_x2_gemv_row_prepass.single);
+pub const X2RowPrepassRmsNormParams = params.HostParamsType(graph_x2_row_prepass_rmsnorm.single);
 pub const X3TeeStoreParams = params.HostParamsType(graph_x3_tee_store.single);
 pub const X3HorizontalSiblingParams = params.HorizontalHostParamsType(graph_x3_horizontal_sibling.horizontal);
 pub const X4IndexedGatherScatterParams = params.HostParamsType(graph_x4_indexed_gather_scatter.single);
@@ -4032,6 +4033,21 @@ pub const X5GroupedCombineParams = params.HostParamsType(graph_x5_grouped_combin
 // ── Class-B Fusion Extensions X1-X5 Nodes & Graphs ───────────────
 
 const TILE_1x256x256 = [_]c.TileShape{.{ .m = 1, .n = 256, .k = 256 }};
+
+pub fn splitmix64Sign(k_global: u64) f32 {
+    var z: u64 = k_global +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    z = z ^ (z >> 31);
+    return if ((z & 1) == 0) 1.0 else -1.0;
+}
+
+fn refX1SplitmixSign(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x1_splitmix_block_sign");
+    for (ctx.values, 0..) |*v, i| {
+        v.* *= splitmix64Sign(@intCast(i));
+    }
+}
 
 fn refX1Fwht256Block(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("x1_fwht256_block_encoder");
@@ -4060,8 +4076,16 @@ fn refX1QuantI8Store(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("x1_quant_i8_block256_store");
 }
 
+fn refX2RmsRowLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x2_rms_row_elem_loader");
+}
+
 fn refX2RmsInvPrepass(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("x2_rms_inv_row_prepass");
+}
+
+fn refX2RmsRowStore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x2_rms_row_store_bf16");
 }
 
 fn refX3TeeStore(ctx: *tree.CpuRefContext) anyerror!void {
@@ -4074,6 +4098,10 @@ fn refX4IndexedGather(ctx: *tree.CpuRefContext) anyerror!void {
 
 fn refX4IndexedScatter(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("x4_indexed_scatter_bf16");
+}
+
+fn refX5GroupedRouteLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x5_grouped_bf16_route_loader");
 }
 
 fn refX5GroupedCombine(ctx: *tree.CpuRefContext) anyerror!void {
@@ -4117,6 +4145,42 @@ pub const node_x1_bf16_block_loader: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+/// Declared SplitMix64 sign prologue option for X1 block-256 streams (shared helper in `fwht256_core.qkh.hpp`).
+pub const node_x1_splitmix_sign: tree.KernelNode = tree.KernelNode.init(
+    "x1_splitmix_block_sign",
+    .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .block_1d,
+        .supported_tiles = &TILE_1x256x256,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "SplitmixBlockSignHook",
+        .cpp_header = "fusion/fwht256_core.qkh.hpp",
+    },
+    refX1SplitmixSign,
+    ALL_BACKENDS,
+    &node_x1_bf16_block_loader,
+    null,
+);
+
 pub const node_x1_quant_i8_store: tree.KernelNode = tree.KernelNode.init(
     "x1_quant_i8_block256_store",
     .{
@@ -4129,7 +4193,6 @@ pub const node_x1_quant_i8_store: tree.KernelNode = tree.KernelNode.init(
         .width_ratio = RATIO_1_1,
         .output_transform = .none,
         .operands = &.{
-            .{ .name = "block_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
             .{ .name = "out_i8", .spec = .{ .buffer_rw = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .block } }, .required = true },
         },
         .needs_context = .{
@@ -4147,7 +4210,7 @@ pub const node_x1_quant_i8_store: tree.KernelNode = tree.KernelNode.init(
         .block_m = 1,
         .block_k = 256,
         .cpp_symbol = "QuantI8Block256Store",
-        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+        .cpp_header = "fusion/fwht256_core.qkh.hpp",
     },
     refX1QuantI8Store,
     ALL_BACKENDS,
@@ -4166,15 +4229,13 @@ pub const node_x1_fwht_scale: tree.KernelNode = tree.KernelNode.init(
         .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
         .width_ratio = RATIO_1_1,
         .output_transform = .none,
-        .operands = &.{
-            .{ .name = "fwht_scale", .spec = .scalar_f32, .required = true },
-        },
+        .operands = &.{},
         .needs_context = c.ContextMask.empty,
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 256,
         .cpp_symbol = "Fwht256BlockEncoder",
-        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+        .cpp_header = "fusion/fwht256_core.qkh.hpp",
     },
     refX1Fwht256Block,
     ALL_BACKENDS,
@@ -4182,10 +4243,10 @@ pub const node_x1_fwht_scale: tree.KernelNode = tree.KernelNode.init(
     &node_x1_quant_i8_store,
 );
 
-/// X1: 256-element H256 FWHT block encoder + symmetric per-256-block int8 quantize store.
+/// X1: Single-owner SplitMix64 sign + orthonormal H256 FWHT + in-block absmax (`out_scales`) + RNE int8 store.
 pub const graph_x1_fwht256_quant_i8: tree.Graph = .{
     .single = .{
-        .map = tree.MapCore.init(
+        .map = tree.MapCore.initMinimalMetal(
             "x1_fwht256_quant_i8",
             .{
                 .role = .core_map,
@@ -4197,30 +4258,33 @@ pub const graph_x1_fwht256_quant_i8: tree.Graph = .{
                 .width_ratio = RATIO_1_1,
                 .output_transform = .none,
                 .operands = &.{
+                    .{ .name = "out_scales", .spec = .{ .buffer_rw = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
                     .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                    .{ .name = "floor_s", .spec = .scalar_f32, .required = true },
                 },
                 .needs_context = c.ContextMask.empty,
                 .load_schedule = .default,
                 .block_m = 1,
                 .block_k = 256,
                 .cpp_symbol = "Block256MapCore",
-                .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+                .cpp_header = "fusion/fwht256_core.qkh.hpp",
             },
             ROOT_OPERAND_CONSTRAINTS,
+            0,
             refMapCore,
             ALL_BACKENDS,
             .{
-                .in = &node_x1_bf16_block_loader,
+                .in = &node_x1_splitmix_sign,
                 .store = &node_x1_fwht_scale,
             },
             .{
                 .in = .{
                     .accepted_granularity = .block_1d,
                     .accepted_tiles = &TILE_1x256x256,
-                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_type_pairs = &.{ .{ .in = VT_BF16, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
                     .accepted_width_ratio = RATIO_1_1,
                     .accepted_transforms = c.TransformSet.only_none,
-                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = true },
                     .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
                     .supports_load_before_prologue = false,
                 },
@@ -4230,7 +4294,7 @@ pub const graph_x1_fwht256_quant_i8: tree.Graph = .{
                     .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_I8 } },
                     .accepted_width_ratio = RATIO_1_1,
                     .accepted_transforms = c.TransformSet.only_none,
-                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = true },
                     .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
                     .supports_load_before_prologue = false,
                 },
@@ -4238,6 +4302,80 @@ pub const graph_x1_fwht256_quant_i8: tree.Graph = .{
         ),
     },
 };
+
+pub const node_x2_rms_row_loader: tree.KernelNode = tree.KernelNode.init(
+    "x2_rms_row_elem_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "row_x", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = true,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "RmsRowElemLoader",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX2RmsRowLoader,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const node_x2_rms_row_store: tree.KernelNode = tree.KernelNode.init(
+    "x2_rms_row_store_bf16",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_buf", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = true,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "RmsRowStoreBf16",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX2RmsRowStore,
+    ALL_BACKENDS,
+    null,
+    null,
+);
 
 pub const node_x2_rms_inv_prepass: tree.KernelNode = tree.KernelNode.init(
     "x2_rms_inv_row_prepass",
@@ -4247,16 +4385,15 @@ pub const node_x2_rms_inv_prepass: tree.KernelNode = tree.KernelNode.init(
         .out_arity = 1,
         .granularity = .row_segment,
         .supported_tiles = &TILE_1x64x16,
-        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
         .width_ratio = RATIO_1_1,
         .output_transform = .none,
         .operands = &.{
-            .{ .name = "row_x", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
-            .{ .name = "rms_eps", .spec = .scalar_f32, .required = true },
+            .{ .name = "rms_weight", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
         },
         .needs_context = .{
             .row_idx = true,
-            .col_idx = false,
+            .col_idx = true,
             .k_idx = false,
             .batch_idx = false,
             .group_idx = false,
@@ -4268,32 +4405,71 @@ pub const node_x2_rms_inv_prepass: tree.KernelNode = tree.KernelNode.init(
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 16,
-        .cpp_symbol = "RmsInvRowPrepass",
+        .cpp_symbol = "RmsWeightScalePrepass",
         .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
     },
     refX2RmsInvPrepass,
     ALL_BACKENDS,
     null,
-    null,
+    &node_x2_rms_row_store,
 );
 
-/// X2: GEMV with full-row `.act_prepass` RMSNorm inverse reduction slot.
-pub const graph_x2_gemv_row_prepass: tree.Graph = .{
+/// X2: O(row_len) 256-thread (8x32) warp-tree RMSNorm row prepass + weight scale + BF16 store.
+pub const graph_x2_row_prepass_rmsnorm: tree.Graph = .{
     .single = .{
-        .gemv = tree.GemvCore.init(
-            "x2_gemv_row_prepass",
-            GEMV_CORE_CONTRACT,
+        .map = tree.MapCore.initMinimalMetal(
+            "x2_row_prepass_rmsnorm",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "num_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "row_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rms_eps", .spec = .scalar_f32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 16,
+                .cpp_symbol = "RowPrepassMapCore",
+                .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+            },
             ROOT_OPERAND_CONSTRAINTS,
-            refGemv,
+            32,
+            refMapCore,
             ALL_BACKENDS,
             .{
-                .act_prepass = &node_x2_rms_inv_prepass,
-                .act = &node_rms_scale_prologue,
-                .weight = &node_bf16_weight_loader,
-                .k_fold = null,
-                .store = &node_store_bf16_elem,
+                .in = &node_x2_rms_row_loader,
+                .store = &node_x2_rms_inv_prepass,
             },
-            GEMV_SLOT_CONTRACTS,
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_BF16 } },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+                    .supports_load_before_prologue = false,
+                },
+            },
         ),
     },
 };
@@ -4437,6 +4613,7 @@ pub const node_x4_indexed_gather: tree.KernelNode = tree.KernelNode.init(
         .operands = &.{
             .{ .name = "src_table", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
             .{ .name = "gather_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "src_table_len", .spec = .scalar_u32, .required = true },
         },
         .needs_context = .{
             .row_idx = false,
@@ -4475,6 +4652,7 @@ pub const node_x4_indexed_scatter: tree.KernelNode = tree.KernelNode.init(
         .operands = &.{
             .{ .name = "scatter_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
             .{ .name = "dst_table", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "dst_table_len", .spec = .scalar_u32, .required = true },
         },
         .needs_context = .{
             .row_idx = false,
@@ -4499,7 +4677,7 @@ pub const node_x4_indexed_scatter: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-/// X4: Indirect index-list gather loader + index-list scatter epilogue.
+/// X4: Bounds-checked indirect index-list gather loader + index-list scatter epilogue.
 pub const graph_x4_indexed_gather_scatter: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -4538,6 +4716,44 @@ pub const graph_x4_indexed_gather_scatter: tree.Graph = .{
     },
 };
 
+pub const node_x5_grouped_route_loader: tree.KernelNode = tree.KernelNode.init(
+    "x5_grouped_bf16_route_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "grouped_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "num_groups", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = true,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = true,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GroupedBf16RouteLoader",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX5GroupedRouteLoader,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
 pub const node_x5_grouped_combine: tree.KernelNode = tree.KernelNode.init(
     "x5_grouped_weighted_combine_bf16",
     .{
@@ -4550,11 +4766,8 @@ pub const node_x5_grouped_combine: tree.KernelNode = tree.KernelNode.init(
         .width_ratio = RATIO_1_1,
         .output_transform = .none,
         .operands = &.{
-            .{ .name = "grouped_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
             .{ .name = "group_weights", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
             .{ .name = "out_combined", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-            .{ .name = "num_groups", .spec = .scalar_u32, .required = true },
-            .{ .name = "hidden_dim", .spec = .scalar_u32, .required = true },
         },
         .needs_context = .{
             .row_idx = true,
@@ -4579,10 +4792,10 @@ pub const node_x5_grouped_combine: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-/// X5: Grouped-output weighted reduction epilogue (MoE top-k combine / 4-stream HC mean).
+/// X5: Grouped-output FMA weighted reduction (bit-exact with production `qs_llm_combine_bf16`).
 pub const graph_x5_grouped_combine: tree.Graph = .{
     .single = .{
-        .map = tree.MapCore.init(
+        .map = tree.MapCore.initMinimalMetal(
             "x5_grouped_combine",
             .{
                 .role = .core_map,
@@ -4595,6 +4808,7 @@ pub const graph_x5_grouped_combine: tree.Graph = .{
                 .output_transform = .none,
                 .operands = &.{
                     .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                    .{ .name = "hidden_dim", .spec = .scalar_u32, .required = true },
                 },
                 .needs_context = c.ContextMask.empty,
                 .load_schedule = .default,
@@ -4604,14 +4818,24 @@ pub const graph_x5_grouped_combine: tree.Graph = .{
                 .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
             },
             ROOT_OPERAND_CONSTRAINTS,
+            0,
             refMapCore,
             ALL_BACKENDS,
             .{
-                .in = &node_bf16_elem_loader,
+                .in = &node_x5_grouped_route_loader,
                 .store = &node_x5_grouped_combine,
             },
             .{
-                .in = SMOKE_MAP_SLOT_CONTRACTS.in,
+                .in = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
                 .store = .{
                     .accepted_granularity = .element,
                     .accepted_tiles = &TILE_1x64x16,

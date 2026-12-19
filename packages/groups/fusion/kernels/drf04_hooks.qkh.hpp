@@ -28,4 +28,17 @@ struct StoreBf16HwElem {
     }
 };
 
+struct TransposedAttnGateLoader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        // ctx.k_idx = m_rows, ctx.head_idx = h, ctx.row_idx = m, ctx.col_idx = k_local + r.
+        const qs_u64 a_off = ((qs_u64)ctx.head_idx * (qs_u64)ctx.k_idx + (qs_u64)ctx.row_idx) * 256ull + (qs_u64)ctx.col_idx;
+        const qs_u64 q_off = (qs_u64)ctx.row_idx * (qs_u64)ctx.qs__op_q_stride + (qs_u64)ctx.head_idx * 512ull + 256ull + (qs_u64)ctx.col_idx;
+        const float a = qs_f32_from_bf16_hw(ctx.qs__op_attn_out[a_off]);
+        const float g = qs_f32_from_bf16_hw(ctx.qs__op_q_proj[q_off]);
+        const float sig = 1.0f / (1.0f + qs_exp_f32(-g));
+        return a * sig;
+    }
+};
+
 } // namespace qs_hooks
