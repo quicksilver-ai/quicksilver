@@ -87,6 +87,7 @@ pub const MapCore = struct {
     id: []const u8,
     contract: c.NodeContract,
     operand_constraints: c.OperandConstraints,
+    smem_bytes: u32,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     slots: MapSlots,
@@ -1102,6 +1103,19 @@ const ValidateVisitor = struct {
         if (checkOperandConstraints(root.id(), root.id(), .root_core, core_contract.operands, root.operandConstraints())) |fail| {
             self.failure = fail;
             return;
+        }
+        if (root == .map) {
+            const sb = root.map.smem_bytes;
+            if (sb > 32768 or (sb % 16) != 0) {
+                self.failure = .{
+                    .parent = root.id(),
+                    .child = root.id(),
+                    .slot = .root_core,
+                    .rule = .rule2_granularity_and_tile,
+                    .reason = "MapCore smem_bytes must be <= 32768 and 16-byte aligned",
+                };
+                return;
+            }
         }
         if (self.recordOperandsAndSymbol(root.id(), root.id(), .root_core, core_contract)) |fail| {
             self.failure = fail;

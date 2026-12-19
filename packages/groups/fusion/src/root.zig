@@ -1231,7 +1231,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .smoke => dev_smoke += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 28), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 41), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 3), dev_smoke);
 
     var aot_qwen4: usize = 0;
@@ -1248,6 +1248,21 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .smoke => aot_smoke += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 28), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 41), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 18), aot_smoke);
+}
+
+test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {
+    var bad_align = graphs.graph_smoke_map_identity;
+    bad_align.single.map.smem_bytes = 10;
+    switch (tree.validateGraph(bad_align, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedUnalignedSmemRefusal,
+    }
+    var bad_size = graphs.graph_smoke_map_identity;
+    bad_size.single.map.smem_bytes = 32784;
+    switch (tree.validateGraph(bad_size, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedOversizedSmemRefusal,
+    }
 }

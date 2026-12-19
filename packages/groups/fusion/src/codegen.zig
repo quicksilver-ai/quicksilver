@@ -855,6 +855,12 @@ pub fn emitDeviceKernelBody(
                 "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params, qs__tg_smem {s});\n",
             .{ core_sym, rid, be_name, core_sym, rid, be_name, metal_pass_attrs },
         );
+    } else if (root == .map and root.map.smem_bytes > 0) {
+        try w.print(
+            "    QS_SHARED(qs_u8, qs__tg_smem, {d}u) __attribute__((aligned(16)));\n" ++
+                "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params, qs__tg_smem {s});\n",
+            .{ root.map.smem_bytes, core_sym, rid, be_name, metal_pass_attrs },
+        );
     } else {
         try w.print(
             "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params {s});\n",
