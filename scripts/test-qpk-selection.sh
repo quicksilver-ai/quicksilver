@@ -357,10 +357,13 @@ git -C "$tmp/mono-418" add .
 git -C "$tmp/mono-418" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qm "v0.1.0"
 git -C "$tmp/mono-418" tag v0.1.0
 git -C "$tmp/mono-418" tag quickbatch@0.1.0
-# Add a second commit + tag v0.2.0 to verify negative control (two different rev: pins cannot collapse).
+# Add a second commit + tag v0.2.0 (manifest still declares 0.1.0) and an untagged commit on main
+# to verify fail-closed slot separation when a rev: pin does not match the range's resolved commit.
 echo qb-020 > "$tmp/mono-418/packages/quickbatch/lib.txt"
 git -C "$tmp/mono-418" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qam "v0.2.0"
 git -C "$tmp/mono-418" tag v0.2.0
+echo qb-untagged > "$tmp/mono-418/packages/quickbatch/lib.txt"
+git -C "$tmp/mono-418" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qam "untagged main"
 
 export GIT_CONFIG_COUNT=5
 export GIT_CONFIG_KEY_4="url.file://$tmp/mono-418.insteadOf"
@@ -395,40 +398,114 @@ qb_path=$("$qpk" path quickbatch)
 test -d "$qb_path"
 "$qpk" verify
 
-# Reverse visit order: transitive SemVer edge (alpha_engine) visited BEFORE root rev: <sha> pin.
-qb_010_sha=$(git -C "$tmp/mono-418" rev-parse 'v0.1.0^{commit}')
-mkdir "$tmp/dedup-418-rev"
-cd "$tmp/dedup-418-rev"
-cat > quickpack.yaml <<YAML
+# Finding 2: partial install of a requester (`qpk install quickengine`) on a deduplicated lock
+# must keep the shared rev-pinned slot instead of failing with UnpinnedDependency.
+"$qpk" install quickengine --no-build
+if grep -q 'quickbatch__qpk_' quickpack.lock; then
+  echo "partial install split deduplicated slot" >&2
+  cat quickpack.lock >&2
+  exit 1
+fi
+test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 1
+"$qpk" verify
+
+# Finding 1a: rev: v0.2.0 (manifest still declares 0.1.0, but commit != quickbatch@0.1.0)
+# must NOT capture sibling's `^0.1.0` range; the range must get its own suffixed slot at 0.1.0.
+mkdir "$tmp/separate-v020-418"
+cd "$tmp/separate-v020-418"
+cat > quickpack.yaml <<'YAML'
 package:
-  name: dedup418rev
+  name: sepv020
 libs:
-  alpha_engine:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.2.0
+  quickengine:
     source: github
     repo: fixture/mono418
     subdir: packages/quickengine
     rev: v0.1.0
+YAML
+"$qpk" lock
+grep -q 'quickbatch__qpk_' quickpack.lock
+grep -Fxq qb-020 .quickpack/libs/quickbatch/lib.txt
+qb_suffixed=$(find .quickpack/libs -maxdepth 1 -name 'quickbatch__qpk_*' -type d | head -n 1)
+test -n "$qb_suffixed"
+grep -Fxq qb-010 "$qb_suffixed/lib.txt"
+"$qpk" verify
+
+# Finding 1b: rev: main (untagged commit whose manifest says 0.1.0) must NOT capture `^0.1.0`.
+mkdir "$tmp/separate-main-418"
+cd "$tmp/separate-main-418"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: sepmain
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: main
+  quickengine:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickengine
+    rev: v0.1.0
+YAML
+"$qpk" lock
+grep -q 'quickbatch__qpk_' quickpack.lock
+grep -Fxq qb-untagged .quickpack/libs/quickbatch/lib.txt
+qb_suffixed_m=$(find .quickpack/libs -maxdepth 1 -name 'quickbatch__qpk_*' -type d | head -n 1)
+test -n "$qb_suffixed_m"
+grep -Fxq qb-010 "$qb_suffixed_m/lib.txt"
+"$qpk" verify
+
+# Real reverse visit order: two local roots where `parent_a` pulls `quickbatch ^0.1.0` FIRST
+# (creating the range-resolved slot), and `parent_b` pulls `quickbatch rev: v0.1.0` (and in
+# a second project `rev: <full sha>`) SECOND — actually exercising the reverse `same_rev_target` path.
+qb_010_sha=$(git -C "$tmp/mono-418" rev-parse 'v0.1.0^{commit}')
+mkdir -p "$tmp/rev-parents/parent_range" "$tmp/rev-parents/parent_rev_tag" "$tmp/rev-parents/parent_rev_sha" "$tmp/rev-parents/parent_rev_v020"
+cat > "$tmp/rev-parents/parent_range/quickpack.yaml" <<'YAML'
+package:
+  name: parent_range
+  version: 0.1.0
+  license: MIT
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    version: "^0.1.0"
+YAML
+cat > "$tmp/rev-parents/parent_rev_tag/quickpack.yaml" <<'YAML'
+package:
+  name: parent_rev_tag
+  version: 0.1.0
+  license: MIT
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.1.0
+YAML
+cat > "$tmp/rev-parents/parent_rev_sha/quickpack.yaml" <<YAML
+package:
+  name: parent_rev_sha
+  version: 0.1.0
+  license: MIT
+libs:
   quickbatch:
     source: github
     repo: fixture/mono418
     subdir: packages/quickbatch
     rev: $qb_010_sha
 YAML
-"$qpk" lock
-if grep -q 'quickbatch__qpk_' quickpack.lock; then
-  echo "duplicate __qpk_ slot created in reverse visit order" >&2
-  cat quickpack.lock >&2
-  exit 1
-fi
-test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 1
-test -d "$("$qpk" path quickbatch)"
-"$qpk" verify
-
-# Negative control: transitive dep pinning a DIFFERENT rev: must NOT silently share the root's rev: slot.
-mkdir -p "$tmp/mono-418-conflict/packages/other"
-cat > "$tmp/mono-418-conflict/packages/other/quickpack.yaml" <<'YAML'
+cat > "$tmp/rev-parents/parent_rev_v020/quickpack.yaml" <<'YAML'
 package:
-  name: other
+  name: parent_rev_v020
   version: 0.1.0
   license: MIT
 libs:
@@ -438,26 +515,112 @@ libs:
     subdir: packages/quickbatch
     rev: v0.2.0
 YAML
-mkdir "$tmp/conflict-418"
-cd "$tmp/conflict-418"
+
+# Reverse with rev: v0.1.0 (tag form from #418).
+mkdir "$tmp/dedup-418-rev-tag"
+cd "$tmp/dedup-418-rev-tag"
 cat > quickpack.yaml <<YAML
 package:
-  name: conflict418
+  name: dedup418revtag
 libs:
-  quickbatch:
-    source: github
-    repo: fixture/mono418
-    subdir: packages/quickbatch
-    rev: v0.1.0
-  other:
+  parent_range:
     source: path
-    path: $tmp/mono-418-conflict/packages/other
+    path: $tmp/rev-parents/parent_range
+  parent_rev_tag:
+    source: path
+    path: $tmp/rev-parents/parent_rev_tag
 YAML
-if "$qpk" lock >conflict418.log 2>&1; then
-  echo "conflicting rev: pins were silently merged" >&2
+"$qpk" lock
+if grep -q 'quickbatch__qpk_' quickpack.lock; then
+  echo "duplicate __qpk_ slot created in reverse visit order (tag form)" >&2
+  cat quickpack.lock >&2
   exit 1
 fi
-grep -q "DependencyVersionConflict" conflict418.log
+test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 1
+test -d "$("$qpk" path quickbatch)"
+"$qpk" verify
+
+# Reverse with rev: <full sha>.
+mkdir "$tmp/dedup-418-rev-sha"
+cd "$tmp/dedup-418-rev-sha"
+cat > quickpack.yaml <<YAML
+package:
+  name: dedup418revsha
+libs:
+  parent_range:
+    source: path
+    path: $tmp/rev-parents/parent_range
+  parent_rev_sha:
+    source: path
+    path: $tmp/rev-parents/parent_rev_sha
+YAML
+"$qpk" lock
+if grep -q 'quickbatch__qpk_' quickpack.lock; then
+  echo "duplicate __qpk_ slot created in reverse visit order (sha form)" >&2
+  cat quickpack.lock >&2
+  exit 1
+fi
+test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 1
+test -d "$("$qpk" path quickbatch)"
+"$qpk" verify
+
+# Reverse negative control: range `^0.1.0` visited first, then `rev: v0.2.0` -> must conflict.
+mkdir "$tmp/conflict-418-rev"
+cd "$tmp/conflict-418-rev"
+cat > quickpack.yaml <<YAML
+package:
+  name: conflict418rev
+libs:
+  parent_range:
+    source: path
+    path: $tmp/rev-parents/parent_range
+  parent_rev_v020:
+    source: path
+    path: $tmp/rev-parents/parent_rev_v020
+YAML
+if "$qpk" lock >conflict418rev.log 2>&1; then
+  echo "reverse-order conflicting rev: v0.2.0 was silently merged into ^0.1.0 slot" >&2
+  exit 1
+fi
+grep -q "DependencyVersionConflict" conflict418rev.log
+
+# Finding 3: non-git source (`path`) with mismatched rev/version still gets a suffix slot instead
+# of DependencyVersionConflict when base identity matches (not collapsed as git rev-pin sharing).
+mkdir -p "$tmp/nongit-418/dep" "$tmp/nongit-418/mid"
+cat > "$tmp/nongit-418/dep/quickpack.yaml" <<'YAML'
+package:
+  name: localdep
+  version: 1.0.0
+  license: MIT
+YAML
+cat > "$tmp/nongit-418/mid/quickpack.yaml" <<YAML
+package:
+  name: mid
+  version: 0.1.0
+  license: MIT
+libs:
+  localdep:
+    source: path
+    path: $tmp/nongit-418/dep
+    version: "^1.0.0"
+YAML
+mkdir "$tmp/nongit-418-proj"
+cd "$tmp/nongit-418-proj"
+cat > quickpack.yaml <<YAML
+package:
+  name: nongit418
+libs:
+  localdep:
+    source: path
+    path: $tmp/nongit-418/dep
+    rev: pin-a
+  mid:
+    source: path
+    path: $tmp/nongit-418/mid
+YAML
+"$qpk" lock
+grep -q 'localdep__qpk_' quickpack.lock
+"$qpk" verify
 
 # PG-0Q (#531): root quickpack.yaml must not declare quickmetal / backend:metal;
 # `qpk add backend:metal` and manifests using `backend:metal` must be refused with

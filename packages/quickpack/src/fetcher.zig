@@ -2148,13 +2148,23 @@ const ResolvedNode = struct {
     kind: manifest.DepKind,
     source: manifest.SourceKind,
     resolved_version: ?[]u8 = null,
+    pre_detach_requesters: std.ArrayListUnmanaged([]u8) = .empty,
     requirements: std.ArrayListUnmanaged(DepRequirement) = .empty,
 
     fn deinit(self: *ResolvedNode, a: Allocator) void {
         a.free(self.name);
         if (self.resolved_version) |rv| a.free(rv);
+        for (self.pre_detach_requesters.items) |p| a.free(p);
+        self.pre_detach_requesters.deinit(a);
         for (self.requirements.items) |*r| r.deinit(a);
         self.requirements.deinit(a);
+    }
+
+    fn hadPreDetachRequester(self: *const ResolvedNode, requester: []const u8) bool {
+        for (self.pre_detach_requesters.items) |p| {
+            if (std.mem.eql(u8, p, requester)) return true;
+        }
+        return false;
     }
 
     fn appendRequirement(self: *ResolvedNode, a: Allocator, requester: []const u8, version_range: ?[]const u8) Allocator.Error!void {
@@ -2313,13 +2323,67 @@ const GraphResolver = struct {
         std.debug.print("  - '{s}' requires '{s}'\n", .{ new_requester, new_range });
     }
 
+    fn recoverBaseIdentity(
+        self: *GraphResolver,
+        root_manifest: *const manifest.Manifest,
+        entry: *const manifest.LockEntry,
+        fallback: [32]u8,
+    ) FetchError![32]u8 {
+        if (root_manifest.findDepConst(entry.name)) |root_dep| {
+            if (root_dep.kind == entry.kind and root_dep.source == entry.source) {
+                return installBaseIdentity(self.allocator, root_dep, self.options.sort_lists);
+            }
+        }
+        var stage_store = store.Store.openRoot(self.allocator, self.options.store_root) catch return fallback;
+        defer stage_store.close();
+        for (entry.required_by.items) |parent_name| {
+            if (std.mem.eql(u8, parent_name, root_manifest.name)) continue;
+            const parent_entry = self.lockfile.findEntry(parent_name) orelse continue;
+            var pkg_dir = stage_store.openPackage(parent_entry.kind, parent_entry.name) catch continue;
+            defer pkg_dir.close();
+            var pm_opt = dep_manifest.loadDepManifest(self.allocator, self.io, &pkg_dir) catch continue;
+            defer if (pm_opt) |*pm| pm.deinit();
+            if (pm_opt) |*pm| {
+                if (pm.findDepConst(entry.name)) |child_dep| {
+                    if (child_dep.kind == entry.kind and child_dep.source == entry.source) {
+                        return installBaseIdentity(self.allocator, child_dep, self.options.sort_lists);
+                    }
+                }
+            }
+        }
+        return fallback;
+    }
+
     // Never replace a materialized node when a later branch needs a different
     // version. Its outgoing edges describe the version already on disk.
     // Reserve every slot still reachable from an untouched root. Discard
     // stale requester edges but keep unreachable entries as Git pin candidates.
-    fn retainOthers(self: *GraphResolver, project: []const u8, filter: []const []const u8) FetchError!void {
+    fn retainOthers(self: *GraphResolver, root_manifest: *const manifest.Manifest, filter: []const []const u8) FetchError!void {
         const a = self.allocator;
-        try detachRoots(a, self.lockfile, project, filter);
+        var saved_reqs: std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]u8)) = .empty;
+        defer {
+            for (saved_reqs.keys()) |k| a.free(k);
+            for (saved_reqs.values()) |*list| {
+                for (list.items) |p| a.free(p);
+                list.deinit(a);
+            }
+            saved_reqs.deinit(a);
+        }
+        for (self.lockfile.entries.items) |*e| {
+            var list: std.ArrayListUnmanaged([]u8) = .empty;
+            errdefer {
+                for (list.items) |p| a.free(p);
+                list.deinit(a);
+            }
+            for (e.required_by.items) |parent| {
+                try list.append(a, try a.dupe(u8, parent));
+            }
+            const k = try a.dupe(u8, e.name);
+            errdefer a.free(k);
+            try saved_reqs.put(a, k, list);
+        }
+
+        try detachRoots(a, self.lockfile, root_manifest.name, filter);
         for (self.lockfile.entries.items) |*e| {
             if (e.required_by.items.len == 0) continue;
             const digest = e.identity_sha256 orelse {
@@ -2330,57 +2394,158 @@ const GraphResolver = struct {
             errdefer a.free(key);
             var identity: [32]u8 = undefined;
             _ = std.fmt.hexToBytes(&identity, &digest) catch return FetchError.HashMismatch;
+            const base_id = try self.recoverBaseIdentity(root_manifest, e, identity);
             const name = try a.dupe(u8, e.name);
             var node: ResolvedNode = .{
-                .name = name, .identity = identity, .base_identity = identity, .kind = e.kind, .source = e.source,
+                .name = name,
+                .identity = identity,
+                .base_identity = base_id,
+                .kind = e.kind,
+                .source = e.source,
             };
             errdefer node.deinit(a);
             if (e.version) |v| node.resolved_version = try a.dupe(u8, v);
+            if (saved_reqs.getPtr(e.name)) |prev_list| {
+                for (prev_list.items) |p| {
+                    try node.pre_detach_requesters.append(a, try a.dupe(u8, p));
+                }
+            }
             for (e.required_by.items) |parent| try node.appendRequirement(a, parent, null);
             try self.resolved_nodes.put(a, key, node);
         }
+    }
+
+    fn tagCommitFromLsRemote(ls_out: []const u8, tag: []const u8) ?[]const u8 {
+        var direct: ?[]const u8 = null;
+        var it = std.mem.splitScalar(u8, ls_out, '\n');
+        while (it.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+            const sha = line[0..tab];
+            const ref = line[tab + 1 ..];
+            if (!manifest.isFullCommitSha(sha)) continue;
+            const prefix = "refs/tags/";
+            if (!std.mem.startsWith(u8, ref, prefix)) continue;
+            const rest = ref[prefix.len..];
+            if (std.mem.endsWith(u8, rest, "^{}")) {
+                if (std.mem.eql(u8, rest[0 .. rest.len - 3], tag)) return sha;
+            } else if (std.mem.eql(u8, rest, tag)) {
+                direct = sha;
+            }
+        }
+        return direct;
+    }
+
+    fn gitRangeResolvesToCommit(self: *GraphResolver, dep: *const manifest.DepSpec, range: []const u8, expected_commit: []const u8) FetchError!bool {
+        if (dep.source != .git and dep.source != .github) return false;
+        const git_url = try depCloneUrlAlloc(self.allocator, dep);
+        defer self.allocator.free(git_url);
+        var scope_buf: [2][]const u8 = undefined;
+        var scope_len: usize = 0;
+        scope_buf[scope_len] = dep.name;
+        scope_len += 1;
+        if (dep.subdir) |sd| {
+            const sub_base = if (std.mem.lastIndexOfScalar(u8, sd, '/')) |idx| sd[idx + 1 ..] else sd;
+            if (sub_base.len > 0 and !std.mem.eql(u8, sub_base, dep.name)) {
+                scope_buf[scope_len] = sub_base;
+                scope_len += 1;
+            }
+        }
+        var ls_res = tools.run(self.allocator, self.io, .git_untrusted_meta, .{
+            .git_args = &.{ "ls-remote", "--tags", "--", git_url },
+            .ceiling_dir = ".",
+            .env_lookup = self.options.tool_env,
+        }) catch return false;
+        defer ls_res.deinit(self.allocator);
+        var match_opt = semver.selectSharedTag(
+            self.allocator,
+            ls_res.stdout,
+            &.{range},
+            scope_buf[0..scope_len],
+            &.{},
+        ) catch return false;
+        if (match_opt) |*m_tag| {
+            defer m_tag.deinit(self.allocator);
+            const tag_sha = tagCommitFromLsRemote(ls_res.stdout, m_tag.tag) orelse return false;
+            return std.ascii.eqlIgnoreCase(tag_sha, expected_commit);
+        }
+        return false;
+    }
+
+    fn gitRevResolvesToCommit(self: *GraphResolver, dep: *const manifest.DepSpec, want_rev: []const u8, expected_commit: []const u8) FetchError!bool {
+        if (std.ascii.eqlIgnoreCase(expected_commit, want_rev)) return true;
+        if (dep.source != .git and dep.source != .github) return false;
+        const git_url = try depCloneUrlAlloc(self.allocator, dep);
+        defer self.allocator.free(git_url);
+        var ls_res = tools.run(self.allocator, self.io, .git_untrusted_meta, .{
+            .git_args = &.{ "ls-remote", "--tags", "--", git_url },
+            .ceiling_dir = ".",
+            .env_lookup = self.options.tool_env,
+        }) catch return false;
+        defer ls_res.deinit(self.allocator);
+        const tag_sha = tagCommitFromLsRemote(ls_res.stdout, want_rev) orelse return false;
+        return std.ascii.eqlIgnoreCase(tag_sha, expected_commit);
+    }
+
+    fn canShareRevPinnedSlot(
+        self: *GraphResolver,
+        dep: *const manifest.DepSpec,
+        slot_key: []const u8,
+        node: *const ResolvedNode,
+        base_identity: [32]u8,
+        requester: []const u8,
+    ) FetchError!bool {
+        if (dep.source != .git and dep.source != .github) return false;
+        if (dep.rev != null or dep.version == null) return false;
+        if (!std.mem.eql(u8, &base_identity, &node.base_identity)) return false;
+        const version = node.resolved_version orelse return false;
+        if (!(semver.satisfies(self.allocator, version, dep.version.?) catch return FetchError.InvalidVersion)) return false;
+        if (node.hadPreDetachRequester(requester)) return true;
+        const locked = self.lockfile.findEntry(slot_key) orelse return false;
+        const commit = locked.commit orelse return false;
+        return self.gitRangeResolvesToCommit(dep, dep.version.?, commit);
     }
 
     fn slot(self: *GraphResolver, dep: *const manifest.DepSpec, identity: [32]u8, base_identity: [32]u8, requester: []const u8, transitive: bool, buf: *[128]u8) FetchError![]const u8 {
         const marker = "__qpk_";
         if (std.mem.indexOf(u8, dep.name, marker) != null) return FetchError.MissingSourceField;
         const range = dep.version;
-        const can_share_rev_pin = dep.rev == null and range != null;
         // After removing a major version the only compatible slot can be
         // a suffixed one. Direct roots always own their unsuffixed name.
         if (transitive and range != null) {
             var it = self.resolved_nodes.iterator();
             while (it.next()) |item| {
                 const n = item.value_ptr;
-                const id_match = std.mem.eql(u8, &identity, &n.identity) or
-                    (can_share_rev_pin and std.mem.eql(u8, &base_identity, &n.base_identity));
-                if (!id_match) continue;
-                const version = n.resolved_version orelse continue;
-                if (semver.satisfies(self.allocator, version, range.?) catch return FetchError.InvalidVersion)
+                if (std.mem.eql(u8, &identity, &n.identity)) {
+                    const version = n.resolved_version orelse continue;
+                    if (semver.satisfies(self.allocator, version, range.?) catch return FetchError.InvalidVersion)
+                        return item.key_ptr.*;
+                } else if (try self.canShareRevPinnedSlot(dep, item.key_ptr.*, n, base_identity, requester)) {
                     return item.key_ptr.*;
+                }
             }
         }
         const first = self.resolved_nodes.getPtr(dep.name) orelse return dep.name;
+        const exact_same = std.mem.eql(u8, &identity, &first.identity);
         const same_rev_target = if (dep.rev) |want_rev| blk_r: {
             if (!std.mem.eql(u8, &base_identity, &first.base_identity)) break :blk_r false;
             const locked = self.lockfile.findEntry(dep.name) orelse break :blk_r false;
-            if (locked.commit) |c| {
-                if (std.ascii.eqlIgnoreCase(c, want_rev)) break :blk_r true;
-            }
             if (locked.git_ref) |gr| {
                 if (std.mem.eql(u8, gr, want_rev)) break :blk_r true;
             }
+            if (locked.commit) |c| {
+                if (try self.gitRevResolvesToCommit(dep, want_rev, c)) break :blk_r true;
+            }
             break :blk_r false;
         } else false;
-        const same = std.mem.eql(u8, &identity, &first.identity) or
-            same_rev_target or
-            (can_share_rev_pin and std.mem.eql(u8, &base_identity, &first.base_identity));
-        if (same and (range == null or (first.resolved_version != null and
-            (semver.satisfies(self.allocator, first.resolved_version.?, range.?) catch return FetchError.InvalidVersion)))) return dep.name;
+        const range_satisfied = range == null or (first.resolved_version != null and
+            (semver.satisfies(self.allocator, first.resolved_version.?, range.?) catch return FetchError.InvalidVersion));
+        if ((exact_same or same_rev_target) and range_satisfied) return dep.name;
+        if (try self.canShareRevPinnedSlot(dep, dep.name, first, base_identity, requester)) return dep.name;
 
         if (range != null and first.kind == dep.kind and first.source == dep.source and
             (dep.kind == .lib or dep.kind == .asset or dep.kind == .model or dep.kind == .weight) and
-            (dep.source == .git or dep.source == .github or !same))
+            (dep.source == .git or dep.source == .github or !exact_same))
         {
             var h = std.crypto.hash.sha2.Sha256.init(.{});
             h.update(&identity);
@@ -2606,7 +2771,7 @@ pub fn installManifestDeps(
     };
     defer resolver.deinit();
 
-    if (filter_names.len > 0) try resolver.retainOthers(root_manifest.name, filter_names);
+    if (filter_names.len > 0) try resolver.retainOthers(root_manifest, filter_names);
     var root_matched: usize = 0;
     for (root_manifest.deps.items) |*d| {
         if (filter_names.len > 0 and !selected(filter_names, d.name)) continue;
