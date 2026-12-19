@@ -544,12 +544,16 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.E
     if (lock.findEntry(dep_name) != null) {
         var rc = try collectAndApplyRecipes(allocator, io, env, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests);
+        const env_recipes = env.get(recipe.RECIPES_ENV_VAR) orelse "";
+        const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+        defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+        const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
             .remove_root = dep_name,
             .device = rc.probe.device,
             .expected_epoch = observed_epoch,
             .recipe_digest = inputs,
+            .recipe_dirs = recipe_dirs,
         });
     }
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
@@ -719,6 +723,7 @@ fn cmdInstallWithMode(
             rc.probe.device,
             allow_builds,
             rc.recipe_digests,
+            recipe_dirs,
             "qpk",
         );
         inputs = fm.inputs;
@@ -735,7 +740,7 @@ fn cmdInstallWithMode(
             },
         }
     } else {
-        inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests);
+        inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
     }
 
     if (reader_lease) |*rl| {
@@ -1112,6 +1117,10 @@ fn cmdVerify(
         return error.EmptyLockfile;
     }
 
+    const env_recipes = env_map.get(recipe.RECIPES_ENV_VAR) orelse "";
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+
     if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0 or resolution.hasEnvTargetOrRecipes(env_map)) {
         var m = try readManifest(allocator, io);
         defer m.deinit();
@@ -1124,17 +1133,10 @@ fn cmdVerify(
             rc.probe.device,
             null,
             rc.recipe_digests,
+            recipe_dirs,
             "qpk verify",
         );
     }
-
-    const recipe_dirs = try patchsrc.collectRecipeDirs(
-        allocator,
-        io,
-        env_map.get("QPK_RECIPES") orelse "",
-        cli_recipes.items,
-    );
-    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
 
     // A symlinked store always fails PathEscape. A missing store is fine only
     // when the lock has no packages (checked before the loop); with entries it
@@ -1179,28 +1181,20 @@ fn cmdVerify(
         // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
         // unified L1 diagnostic without leaking on-disk hashes or existence.
         for (e.patches.items) |lp| {
-            var matched = false;
-            var need_recipe = false;
-            if (patchsrc.read(allocator, fsopen.CWD, lp.path, recipe_dirs)) |res_val| {
-                var src = res_val;
-                defer src.deinit(allocator);
-                matched = std.ascii.eqlIgnoreCase(lp.sha256, &src.sha256);
-            } else |err| switch (err) {
-                patchsrc.Error.OutOfMemory => return error.OutOfMemory,
-                patchsrc.Error.InvalidPatchPath => {
+            const outcome = try patchsrc.verifyLockedPatch(allocator, fsopen.CWD, lp.path, lp.sha256, recipe_dirs);
+            switch (outcome) {
+                .ok => {},
+                .invalid_path => {
                     std.debug.print("qpk verify: FAIL {s}: unsafe locked patch path '{s}'\n", .{ e.name, lp.path });
                     return error.InvalidPath;
                 },
-                patchsrc.Error.RecipeRequired => need_recipe = true,
-                else => {},
-            }
-            if (!matched) {
-                if (need_recipe) {
-                    std.debug.print("qpk verify: FAIL {s}: patch source '{s}' does not match quickpack.lock (pass the recipe that declares this patch)\n", .{ e.name, lp.path });
-                } else {
-                    std.debug.print("qpk verify: FAIL {s}: patch source '{s}' does not match quickpack.lock\n", .{ e.name, lp.path });
-                }
-                return error.HashMismatch;
+                .mismatch, .recipe_required => {
+                    const prefix = try std.fmt.allocPrint(allocator, "qpk verify: FAIL {s}: ", .{e.name});
+                    defer allocator.free(prefix);
+                    patchsrc.printMismatch(prefix, lp.path, outcome == .recipe_required);
+                    std.debug.print("\n", .{});
+                    return error.HashMismatch;
+                },
             }
         }
         std.debug.print("qpk verify: OK   {s}{s} ({s}", .{
@@ -3180,6 +3174,7 @@ pub fn main(init: std.process.Init) !void {
             explicit_ep,
             explicit_dev,
             rc.recipe_digests,
+            cli_recipes.items,
             if (rc.applied.env.count() > 0) &rc.applied.env else null,
             if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
         );
@@ -3238,6 +3233,7 @@ pub fn main(init: std.process.Init) !void {
                 explicit_ep,
                 explicit_dev,
                 rc.recipe_digests,
+                cli_recipes.items,
                 if (rc.applied.env.count() > 0) &rc.applied.env else null,
                 if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
             );

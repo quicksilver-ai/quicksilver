@@ -16,6 +16,7 @@ const devmatch = quickdevice.devmatch;
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const adapter = @import("adapter.zig");
+const patchsrc = @import("patchsrc.zig");
 const semver = @import("semver.zig");
 
 const Allocator = std.mem.Allocator;
@@ -569,30 +570,9 @@ fn valueToStringAlloc(a: Allocator, v: *const qsyaml.Node) ![]u8 {
     return error.InvalidRecipe;
 }
 
-fn resolveRelativeToRecipe(allocator: Allocator, io: ?std.Io, recipe_path: ?[]const u8, raw_rel: []const u8) ![]u8 {
-    if (!manifest.isSafeRelPath(raw_rel)) return error.InvalidPatch;
-    if (io) |io_val| {
-        if (recipe_path) |rp| {
-            if (std.mem.lastIndexOfScalar(u8, rp, '/')) |slash| {
-                const dir = rp[0..slash];
-                if (dir.len > 0) {
-                    const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, raw_rel });
-                    if (std.Io.Dir.cwd().statFile(io_val, candidate, .{})) |_| {
-                        return candidate;
-                    } else |_| {
-                        allocator.free(candidate);
-                    }
-                }
-            }
-        }
-    }
-    return allocator.dupe(u8, raw_rel);
-}
-
 fn parseDepOverride(
     a: Allocator,
-    io_opt: ?std.Io,
-    recipe_path: ?[]const u8,
+    recipe_dir_opt: ?patchsrc.RecipeDir,
     name: []const u8,
     kind: manifest.DepKind,
     tbl: *const qsyaml.Map,
@@ -694,8 +674,18 @@ fn parseDepOverride(
         switch (av.*) {
             .scalar => {
                 const rec = av.asString("adapter", null) catch return error.InvalidAdapter;
-                if (!manifest.isSafeRelPath(rec)) return error.InvalidAdapter;
-                try setOptDup(a, &ov.adapter_recipe, rec);
+                if (recipe_dir_opt) |rdir| {
+                    const resolved_a = patchsrc.resolveRecipeRelative(a, rdir, rec, adapter.adapter_max_bytes) catch |err| switch (err) {
+                        patchsrc.Error.OutOfMemory => return error.OutOfMemory,
+                        patchsrc.Error.PathEscape => return error.PathEscape,
+                        else => return error.InvalidAdapter,
+                    };
+                    defer a.free(resolved_a);
+                    try setOptDup(a, &ov.adapter_recipe, resolved_a);
+                } else {
+                    if (!manifest.isSafeRelPath(rec)) return error.InvalidAdapter;
+                    try setOptDup(a, &ov.adapter_recipe, rec);
+                }
             },
             .map => |*amap| {
                 ov.adapter_overlay = try adapter.AdapterOverlay.parseFromMap(a, amap);
@@ -712,7 +702,16 @@ fn parseDepOverride(
         }
         try manifest.parsePatchList(a, arr, &raw_patches);
         for (raw_patches.items) |*rp| {
-            const resolved_p = try resolveRelativeToRecipe(a, io_opt, recipe_path, rp.path);
+            const resolved_p = if (recipe_dir_opt) |rdir|
+                patchsrc.resolveRecipeRelative(a, rdir, rp.path, patchsrc.MAX_PATCH_BYTES) catch |err| switch (err) {
+                    patchsrc.Error.OutOfMemory => return error.OutOfMemory,
+                    patchsrc.Error.PathEscape => return error.PathEscape,
+                    else => return error.InvalidPatch,
+                }
+            else blk_rel: {
+                if (!manifest.isSafeRelPath(rp.path)) return error.InvalidPatch;
+                break :blk_rel try a.dupe(u8, rp.path);
+            };
             errdefer a.free(resolved_p);
             const rep_d = if (rp.replace) |r| try a.dupe(u8, r) else null;
             errdefer if (rep_d) |r| a.free(r);
@@ -761,12 +760,12 @@ pub const Recipe = struct {
     }
 
     pub fn parseFromYaml(allocator: Allocator, text: []const u8, source_path_opt: ?[]const u8) !Recipe {
-        return parseFromYamlWithIo(allocator, null, text, source_path_opt);
+        return parseFromYamlWithDir(allocator, null, text, source_path_opt);
     }
 
-    pub fn parseFromYamlWithIo(
+    pub fn parseFromYamlWithDir(
         allocator: Allocator,
-        io_opt: ?std.Io,
+        recipe_dir_opt: ?patchsrc.RecipeDir,
         text: []const u8,
         source_path_opt: ?[]const u8,
     ) !Recipe {
@@ -870,7 +869,7 @@ pub const Recipe = struct {
                 while (eit.next()) |ekv| {
                     switch (ekv.value_ptr.*) {
                         .map => |*dmap| {
-                            var dov = try parseDepOverride(allocator, io_opt, source_path_opt, ekv.key_ptr.*, kind, dmap);
+                            var dov = try parseDepOverride(allocator, recipe_dir_opt, ekv.key_ptr.*, kind, dmap);
                             errdefer dov.deinit(allocator);
                             try r.overrides.append(allocator, dov);
                         },
@@ -908,19 +907,22 @@ pub const Recipe = struct {
         sha256: [64]u8,
     };
 
-    /// Opens and reads `file_path` once through `fsopen`, computing the SHA-256 of the
-    /// exact parsed bytes so callers never reopen the recipe file for fingerprinting (#348).
+    /// Opens and reads `file_path` once through `patchsrc.openRecipeFileWithMax` (`fsopen`),
+    /// computing the SHA-256 of the exact parsed bytes so callers never reopen the recipe
+    /// file for fingerprinting (#348) while resolving recipe-relative `patches:` and
+    /// `adapter:` entries through the opened recipe directory fd (#336 #346 #416).
     pub fn loadFromFileWithDigest(allocator: Allocator, io: std.Io, file_path: []const u8) !LoadedRecipe {
-        const text = fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{
-            .source = .typed,
-            .max_bytes = recipe_max_bytes,
-        }) catch |err| switch (err) {
-            fsopen.Error.NotFound => return error.RecipeNotFound,
-            else => return err,
+        var opened = patchsrc.openRecipeFileWithMax(allocator, io, file_path, recipe_max_bytes) catch |err| switch (err) {
+            patchsrc.Error.NotFound => return error.RecipeNotFound,
+            patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
+            patchsrc.Error.TooLarge => return fsopen.Error.TooLarge,
+            patchsrc.Error.PathEscape => return fsopen.Error.PathEscape,
+            patchsrc.Error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRecipe,
         };
-        defer allocator.free(text);
-        const sha = fsopen.sha256BytesHex(text);
-        const r = try parseFromYamlWithIo(allocator, io, text, file_path);
+        defer opened.deinit(allocator);
+        const sha = fsopen.sha256BytesHex(opened.bytes);
+        const r = try parseFromYamlWithDir(allocator, opened.dirContext(), opened.bytes, file_path);
         return .{ .recipe = r, .sha256 = sha };
     }
 
