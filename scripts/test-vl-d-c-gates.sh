@@ -275,5 +275,21 @@ else
   fail "C06aa toolchain-id cache key" "rc=$rc1/$rc2/$rc3/$rc4 s1=$(cat "$stamp1" 2>/dev/null) s2=$(cat "$stamp2" 2>/dev/null) err=$(cat "$TMP/c06aa1.err" "$TMP/c06aa2.err" "$TMP/c06aa3.err" "$TMP/c06aa4.err" 2>/dev/null)"
 fi
 
+# C06ab: relaxed mode under legacy_fast_math fallback fails closed (no mislabelled math_mode=2 entry).
+legacy_stamp="$TMP/c06ab/legacy.txt"
+mkdir -p "$TMP/c06ab"
+sed 's/^math_flag_kind=.*/math_flag_kind=legacy_fast_math/' "$stamp1" > "$legacy_stamp"
+rc_rel=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$empty_bin:/usr/bin:/bin" \
+  "$QS_AOT" "$TMP/c06ab/out" "$FETCH_PINNED" --toolchain-id-file "$legacy_stamp" \
+  --test-unit "rel.metal:relaxed:metal3.2:$TMP/src/good.metal" \
+  >"$TMP/c06ab.out" 2>"$TMP/c06ab.err" || rc_rel=$?
+if [ "$rc_rel" -ne 0 ] && grep -Fq "refusing mislabelled entry" "$TMP/c06ab.err" \
+   && [ ! -e "$TMP/c06ab/out/precompiled_metallibs.zig" ]; then
+  pass "C06ab relaxed mode under legacy_fast_math fallback fails closed"
+else
+  fail "C06ab relaxed under legacy_fast_math" "rc=$rc_rel err=$(cat "$TMP/c06ab.err" 2>/dev/null)"
+fi
+
 echo "VL-D C / qs-aot gates: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

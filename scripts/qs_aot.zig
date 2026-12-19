@@ -513,6 +513,10 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         },
     }
     argv.append(ctx.allocator, "-O2") catch return;
+    if (ctx.tc.math_flag_kind == .legacy_fast_math and job.mode == .relaxed) {
+        job.err_msg = "failed to compile relaxed math mode under legacy -fno-fast-math fallback (refusing mislabelled entry)";
+        return;
+    }
     const math_flag = switch (ctx.tc.math_flag_kind) {
         .fmetal_math_mode => opts.metal_math_mode_flag,
         .fmath_mode => opts.legacy_math_mode_flag,
