@@ -6,6 +6,7 @@
 //! All pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`).
 
 const std = @import("std");
+const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -181,24 +182,19 @@ fn validateBf16AttnTensors(q: Tensor, k: Tensor, v: Tensor, o: Tensor) Error!Val
     };
 }
 
-/// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64).
-/// Supports arbitrary strided Q/K/V/O with `stride[3] == 1` (including contiguous `[B, H, qL, D]`
-/// output and strided KV cache views). Compiles with `.precise` (`MTLMathModeSafe`).
-pub fn fullSdpaMlxNax(
+fn fullSdpaMlxNaxImpl(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
+    dims: ValidatedAttnDims,
     q: Tensor,
     k: Tensor,
     v: Tensor,
     o: Tensor,
     scale: f32,
     is_causal: bool,
+    ql_off: i32,
 ) Error!void {
-    if (!dev.info.supportsNax()) return Error.UnsupportedOperation;
-    const dims = try validateBf16AttnTensors(q, k, v, o);
-    if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
-
     const bq: u32 = 64;
     const bk: u32 = 32;
     const nq: u32 = ceilDiv(dims.SQ, bq);
@@ -210,7 +206,6 @@ pub fn fullSdpaMlxNax(
 
     const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
-    const ql_off: i32 = sk_i32 - sq_i32;
 
     const params: QsMlxAttnParams = .{
         .B = std.math.cast(i32, dims.B) orelse return Error.InvalidShape,
@@ -254,6 +249,203 @@ pub fn fullSdpaMlxNax(
     try enc.setTensor(o, 3);
     try enc.setValue(QsMlxAttnParams, &params, 4);
     try enc.dispatchThreadgroups(.{ nq, dims.HQ, dims.B }, .{ 32, wm, wn });
+}
+
+pub const FullSdpaNaxArg = enum(u8) {
+    q = 0,
+    k = 1,
+    v = 2,
+    o = 3,
+};
+
+pub const FullSdpaNaxRoute = enum {
+    metal_nax,
+};
+
+pub const FullSdpaNaxDims = struct {
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    ql_off: i32,
+};
+
+fn fullSdpaNaxDims(
+    facts: *const op_contract.Facts(FullSdpaNaxArg),
+    causal_offset: u32,
+) op_contract.Error!op_contract.Need(FullSdpaNaxArg, FullSdpaNaxDims) {
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    const of = facts.get(.o) orelse return error.InvalidShape;
+
+    const B = try op_contract.dimU32(qf, 0);
+    const HQ = try op_contract.dimU32(qf, 1);
+    const SQ = try op_contract.dimU32(qf, 2);
+    const D = try op_contract.dimU32(qf, 3);
+    const HKV = try op_contract.dimU32(kf, 1);
+    const SK = try op_contract.dimU32(kf, 2);
+
+    if (HKV == 0 or (HQ % HKV) != 0) return error.InvalidShape;
+    if (kf.shape[0] != qf.shape[0] or kf.shape[3] != qf.shape[3]) return error.InvalidShape;
+    if (vf.shape[0] != kf.shape[0] or vf.shape[1] != kf.shape[1] or vf.shape[2] != kf.shape[2] or vf.shape[3] != kf.shape[3]) {
+        return error.InvalidShape;
+    }
+    if (of.shape[0] != qf.shape[0] or of.shape[1] != qf.shape[1] or of.shape[2] != qf.shape[2] or of.shape[3] != qf.shape[3]) {
+        return error.InvalidShape;
+    }
+
+    const ql_off = std.math.cast(i32, causal_offset) orelse return error.InvalidShape;
+    const q_elems = try op_contract.checkedElemCount(qf);
+    const k_elems = try op_contract.checkedElemCount(kf);
+
+    return .{
+        .dims = .{
+            .B = B,
+            .HQ = HQ,
+            .HKV = HKV,
+            .SQ = SQ,
+            .SK = SK,
+            .D = D,
+            .ql_off = ql_off,
+        },
+        .elems = .init(.{
+            .q = q_elems,
+            .k = k_elems,
+            .v = k_elems,
+            .o = q_elems,
+        }),
+    };
+}
+
+/// Argument contract for `fullSdpaMlxNaxWithOffset` (`src/metal/qs_mlx_nax_sdpa.metal`):
+/// all four 4D BF16 tensors require `inner_unit` (`stride[3] == 1`, non-negative strides),
+/// `o` is `buffer_wo` (store-only; aliasing `o` with `q`/`k`/`v` is refused).
+pub const full_sdpa_nax_contract: op_contract.OpContract(
+    FullSdpaNaxArg,
+    FullSdpaNaxRoute,
+    u32,
+    FullSdpaNaxDims,
+) = .{
+    .args = .init(.{
+        .q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_nax = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .k = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(FullSdpaNaxArg.q),
+            .layout = .init(.{ .metal_nax = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .v = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(FullSdpaNaxArg.q),
+            .layout = .init(.{ .metal_nax = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .o = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(FullSdpaNaxArg.q),
+            .layout = .init(.{ .metal_nax = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .dims = fullSdpaNaxDims,
+};
+
+fn dispatchFullSdpaNaxMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    val: op_contract.Validated(FullSdpaNaxRoute, FullSdpaNaxDims),
+) Error!void {
+    if (!dev.info.supportsNax() or !supportsFullNax(val.dims.D)) return Error.UnsupportedOperation;
+    if (val.dims.B == 0 or val.dims.HQ == 0 or val.dims.SQ == 0 or val.dims.SK == 0) return;
+    const dims: ValidatedAttnDims = .{
+        .B = val.dims.B,
+        .HQ = val.dims.HQ,
+        .HKV = val.dims.HKV,
+        .SQ = val.dims.SQ,
+        .SK = val.dims.SK,
+        .D = val.dims.D,
+    };
+    return fullSdpaMlxNaxImpl(dev, cache, enc, dims, q, k, v, o, scale, is_causal, val.dims.ql_off);
+}
+
+/// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
+/// with explicit `causal_offset` (`qL_off`, allowing key `k <= causal_offset + q`).
+/// Single owner shared by `ops.flashSdpaPrefillBf16` (native `fast_lossless`) and `fullSdpaMlxNax`.
+pub fn fullSdpaMlxNaxWithOffset(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    causal_offset: u32,
+) Error!void {
+    const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
+        .q = q.facts(),
+        .k = k.facts(),
+        .v = v.facts(),
+        .o = o.facts(),
+    });
+    const val = try op_contract.validate(&full_sdpa_nax_contract, .metal_nax, &facts, causal_offset);
+    switch (val.route) {
+        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val),
+    }
+}
+
+/// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64).
+/// Supports arbitrary strided Q/K/V/O with `stride[3] == 1` (including contiguous `[B, H, qL, D]`
+/// output and strided KV cache views), using right-aligned causal offset `SK - SQ`.
+pub fn fullSdpaMlxNax(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+) Error!void {
+    if (!dev.info.supportsNax()) return Error.UnsupportedOperation;
+    const dims = try validateBf16AttnTensors(q, k, v, o);
+    if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
+    const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
+    const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
+    return fullSdpaMlxNaxImpl(dev, cache, enc, dims, q, k, v, o, scale, is_causal, sk_i32 - sq_i32);
 }
 
 /// Split-KV NAX Attention (`attention_split_nax` + `sdpa_split_reduce` for D=64, D=128, D=256).

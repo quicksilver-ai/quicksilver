@@ -2735,6 +2735,9 @@ pub fn Rows(comptime Runner: type) type {
                 }
 
                 // 4. denseSdpaBf16 (SQ=8, SK=64, HQ=16, HKV=2, D=256)
+                // Re-pinned in CTRL_FIDELITY.tsv under #568: native `denseSdpaBf16` now dispatches
+                // `qs_dense_sdpa_mlx_bf16` (BN=32 `k += 32` MLX reduction order), shifting 5/32768
+                // (`_norm`) and 2/32768 (`_wide`) elements by max 1 bf16 ULP vs the removed serial kernel.
                 {
                     const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
                     var qt = try h.makeBf16(qctx.dev, &.{ 1, 16, 8, 256 }, 0x902_4000 +% seed_idx * 17, dist);
