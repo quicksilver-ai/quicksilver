@@ -506,6 +506,57 @@ else
   fail "T5i SIGPIPE preserved" "two-way SIGPIPE preservation probe failed"
 fi
 
+cat > "$TMP/t5j_pty_read.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+rc=0
+IFS= read -r line || rc=\$?
+echo "READ_RC=\$rc LINE=\${line:-}"
+SH
+if python3 - "$RUN_TEST" "$TMP/t5j_pty_read.sh" <<'PY'
+import fcntl, os, pty, signal, subprocess, sys, termios
+
+run_test, script = sys.argv[1:3]
+master, slave = pty.openpty()
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(
+    ["/bin/bash", run_test, script],
+    stdin=slave,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    preexec_fn=attach_ctty,
+    close_fds=True,
+    text=True,
+)
+os.close(slave)
+try:
+    try:
+        out, err = p.communicate(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.kill(p.pid, signal.SIGTERM)
+            p.wait(timeout=2.0)
+        except Exception:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait(timeout=2.0)
+        raise SystemExit("run-test hung on TTY stdin read (SIGTTIN)")
+finally:
+    os.close(master)
+if p.returncode != 0 or out != "READ_RC=1 LINE=\n" or err != "":
+    raise SystemExit(f"unexpected PTY read result: rc={p.returncode} out={out!r} err={err!r}")
+PY
+then
+  pass "T5j TTY stdin is detached to /dev/null so body read gets EOF instead of hanging on SIGTTIN"
+else
+  fail "T5j PTY stdin read" "PTY stdin probe failed or hung"
+fi
+
 # T6: live [[ ]] fixes (G12 check-mlx-abi.sh:7-8, G14 package-qpk.sh:15) fail closed on /bin/bash.
 MLX_FAKE="$TMP/mlx-c-fake"
 mkdir -p "$MLX_FAKE/mlx/c"
