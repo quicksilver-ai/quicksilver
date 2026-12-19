@@ -56,7 +56,7 @@ const CountingMock = struct {
         return bound_names[0..bound_count];
     }
 
-    fn deviceInitDefault(_: *hal.DeviceInfo) Error!*anyopaque {
+    fn deviceInitDefault(_: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
         return @ptrFromInt(0x1000);
     }
     fn deviceRelease(_: *anyopaque) void {}
@@ -159,11 +159,16 @@ const CountingMock = struct {
             .kind = kind,
             .deviceInitDefault = deviceInitDefault,
             .deviceRelease = deviceRelease,
+            .deviceArchName = null,
             .streamCreate = streamCreate,
             .streamRelease = streamRelease,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
             .bufferAlloc = bufferAlloc,
             .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
             .bufferRetain = bufferRetain,
+            .bufferPurge = null,
             .bufferRelease = bufferRelease,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -177,8 +182,11 @@ const CountingMock = struct {
             .cmdWaitEvent = cmdWaitEvent,
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
+            .cmdBeginComputeConcurrent = null,
             .encSetKernel = encSetKernel,
             .encSetBuffer = encSetBuffer,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
             .encSetBytes = encSetBytes,
             .encSetSharedMem = encSetSharedMem,
             .encBarrier = encBarrier,

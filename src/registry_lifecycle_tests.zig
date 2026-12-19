@@ -110,6 +110,68 @@ fn compileSharedC(
     return compileSharedCWithFilename(allocator, tmp, root, src_rel, out_rel, c_src);
 }
 
+const FAKE_CORE_C_DEFS =
+    \\static int s_dev_init(const QsBackendConfig* c, QsBackendDeviceInfo* i, void** d) { (void)c; (void)i; (void)d; return QS_BACKEND_INIT_ERR_UNSUPPORTED; }
+    \\static void s_rel(void* p) { (void)p; }
+    \\static int s_out1(void* a, void** b) { (void)a; (void)b; return -1; }
+    \\static int s_buf_alloc(void* d, size_t l, uint8_t dom, QsBackendRawBuffer* o) { (void)d; (void)l; (void)dom; (void)o; return -1; }
+    \\static int s_buf_wrap(void* d, void* p, size_t l, void** o) { (void)d; (void)p; (void)l; (void)o; return -1; }
+    \\static void* s_buf_ret(void* b) { return b; }
+    \\static int s_h2d(void* s, void* b, size_t o, const uint8_t* p, size_t l) { (void)s; (void)b; (void)o; (void)p; (void)l; return -1; }
+    \\static int s_d2h(void* s, uint8_t* p, size_t l, void* b, size_t o) { (void)s; (void)p; (void)l; (void)b; (void)o; return -1; }
+    \\static int s_kcomp(void* d, uint8_t lg, const char* sr, size_t sl, const char* fn, int32_t mm, QsBackendCompiledKernel* o) { (void)d; (void)lg; (void)sr; (void)sl; (void)fn; (void)mm; (void)o; return -1; }
+    \\static uint64_t s_ev_val(void* e) { (void)e; return 0; }
+    \\static void s_ev_sig(void* e, uint64_t v) { (void)e; (void)v; }
+    \\static int s_cmd_begin(void* s, int u, void** o) { (void)s; (void)u; (void)o; return -1; }
+    \\static int s_cmd_ev(void* c, void* e, uint64_t v) { (void)c; (void)e; (void)v; return -1; }
+    \\static void s_enc_k(void* e, void* k) { (void)e; (void)k; }
+    \\static void s_enc_b(void* e, void* b, size_t o, uint32_t sl) { (void)e; (void)b; (void)o; (void)sl; }
+    \\static void s_enc_by(void* e, const void* p, size_t l, uint32_t sl) { (void)e; (void)p; (void)l; (void)sl; }
+    \\static void s_enc_sm(void* e, size_t l, uint32_t sl) { (void)e; (void)l; (void)sl; }
+    \\static void s_enc_l(void* e, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz) { (void)e; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; }
+    \\static int s_cmd_commit(void* c) { (void)c; return -1; }
+    \\static int s_cmd_wait(void* c, QsBackendTiming* t) { (void)c; (void)t; return -1; }
+    \\static const char* dummy_err(void) { return ""; }
+    \\
+;
+
+const FAKE_CORE_C_FIELDS =
+    \\    .device_init_default = s_dev_init,
+    \\    .device_release = s_rel,
+    \\    .stream_create = s_out1,
+    \\    .stream_release = s_rel,
+    \\    .buffer_alloc = s_buf_alloc,
+    \\    .buffer_wrap_host_nocopy = s_buf_wrap,
+    \\    .buffer_retain = s_buf_ret,
+    \\    .buffer_release = s_rel,
+    \\    .copy_h2d = s_h2d,
+    \\    .copy_d2h = s_d2h,
+    \\    .kernel_compile = s_kcomp,
+    \\    .kernel_release = s_rel,
+    \\    .event_create = s_out1,
+    \\    .event_release = s_rel,
+    \\    .event_value = s_ev_val,
+    \\    .event_signal_cpu = s_ev_sig,
+    \\    .cmd_begin = s_cmd_begin,
+    \\    .cmd_wait_event = s_cmd_ev,
+    \\    .cmd_signal_event = s_cmd_ev,
+    \\    .cmd_begin_compute = s_out1,
+    \\    .enc_set_kernel = s_enc_k,
+    \\    .enc_set_buffer = s_enc_b,
+    \\    .enc_set_bytes = s_enc_by,
+    \\    .enc_set_shared_mem = s_enc_sm,
+    \\    .enc_barrier = s_rel,
+    \\    .enc_launch_blocks = s_enc_l,
+    \\    .enc_launch_threads = s_enc_l,
+    \\    .enc_end = s_rel,
+    \\    .cmd_commit_async = s_cmd_commit,
+    \\    .cmd_wait = s_cmd_wait,
+    \\    .cmd_commit_and_wait = s_cmd_wait,
+    \\    .cmd_release = s_rel,
+    \\    .last_error = dummy_err,
+    \\
+;
+
 test "registry_lifecycle: deinit panics with expected message before shutdown or on globalRegistry" {
     // Run before any multithreaded test spawns threads so fork() is safe even under TSan.
     // 1. Calling deinit() on a heap Registry without a prior successful shutdown() must panic.
@@ -790,13 +852,15 @@ test "registry_lifecycle: P38 write-once backend plugin slot returns AlreadyLoad
     const backend_a_src =
         \\#include <stddef.h>
         \\#include "quicksilver_backend.h"
-        \\static const char* dummy_err(void) { return ""; }
+        \\
+    ++ FAKE_CORE_C_DEFS ++
         \\static QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
         \\    .kind = QS_BACKEND_HIP,
         \\    .name = "fake_hip_first",
         \\    .version = "0.1.0",
-        \\    .last_error = dummy_err,
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
         \\};
         \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
         \\    *out_vt = &g_vt;
@@ -808,13 +872,15 @@ test "registry_lifecycle: P38 write-once backend plugin slot returns AlreadyLoad
     const backend_b_src =
         \\#include <stddef.h>
         \\#include "quicksilver_backend.h"
-        \\static const char* dummy_err(void) { return ""; }
+        \\
+    ++ FAKE_CORE_C_DEFS ++
         \\static QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
         \\    .kind = QS_BACKEND_HIP,
         \\    .name = "fake_hip_second",
         \\    .version = "0.2.0",
-        \\    .last_error = dummy_err,
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
         \\};
         \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
         \\    *out_vt = &g_vt;
@@ -852,13 +918,15 @@ test "registry_lifecycle: scanBackendDir loads backend extensions in lexicograph
     const second_src =
         \\#include <stddef.h>
         \\#include "quicksilver_backend.h"
-        \\static const char* dummy_err(void) { return ""; }
+        \\
+    ++ FAKE_CORE_C_DEFS ++
         \\static QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
         \\    .kind = QS_BACKEND_RDNA4_HSA,
         \\    .name = "fake_rdna4_second",
         \\    .version = "0.2.0",
-        \\    .last_error = dummy_err,
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
         \\};
         \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
         \\    *out_vt = &g_vt;
@@ -869,13 +937,15 @@ test "registry_lifecycle: scanBackendDir loads backend extensions in lexicograph
     const first_src =
         \\#include <stddef.h>
         \\#include "quicksilver_backend.h"
-        \\static const char* dummy_err(void) { return ""; }
+        \\
+    ++ FAKE_CORE_C_DEFS ++
         \\static QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
         \\    .kind = QS_BACKEND_RDNA4_HSA,
         \\    .name = "fake_rdna4_first",
         \\    .version = "0.1.0",
-        \\    .last_error = dummy_err,
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
         \\};
         \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
         \\    *out_vt = &g_vt;
@@ -924,13 +994,15 @@ test "registry_lifecycle (#427): real dlopen loadBackendPluginRecorded supersede
 
     const cuda_src =
         \\#include "quicksilver_backend.h"
-        \\static const char* dummy_err(void) { return ""; }
+        \\
+    ++ FAKE_CORE_C_DEFS ++
         \\static const QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
         \\    .kind = QS_BACKEND_CUDA,
         \\    .name = "fake_cuda_427",
         \\    .version = "0.1.0",
-        \\    .last_error = dummy_err,
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
         \\};
         \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
         \\    *out_vt = &g_vt;
@@ -1459,7 +1531,7 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         try std.testing.expect(std.mem.indexOf(u8, diag, "wrong_abi_plugin") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "1.2.3") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_abi=99") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=2") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "pg0_bad_abi") != null);
@@ -1494,7 +1566,7 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         reg.clearDiscoveryFailuresForTest();
     }
 
-    // T0e: ABI-1 CUDA plugin is unaffected by PG-0 (loads cleanly if slot free, or AlreadyLoaded if
+    // T0e: ABI-2 CUDA plugin with all mandatory core slots loads cleanly (or AlreadyLoaded if
     // an earlier test in this process already loaded a CUDA plugin — never PluginAbiMismatch).
     {
         try tmp.dir.createDirPath(std.testing.io, "pg0_cuda_dir");
@@ -1502,13 +1574,15 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         defer allocator.free(cuda_dir);
         const cuda_src =
             \\#include "quicksilver_backend.h"
-            \\static const char* dummy_err(void) { return ""; }
+            \\
+        ++ FAKE_CORE_C_DEFS ++
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = sizeof(QsBackendVTable),
             \\    .kind = QS_BACKEND_CUDA,
             \\    .name = "fake_cuda_pg0",
             \\    .version = "0.1.0",
-            \\    .last_error = dummy_err,
+            \\
+        ++ FAKE_CORE_C_FIELDS ++
             \\};
             \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
             \\    *out_vt = &g_vt;
@@ -1529,6 +1603,95 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         }
         try std.testing.expect(!reg.hasLoadFailure(.cuda));
     }
+}
+
+test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch naming exact slot" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // T2a: Metal-kind vtable missing `residency_add` (or any of the 8 Metal-required slots)
+    // is refused by `validatePluginVTable` with `PluginAbiMismatch` naming the exact slot.
+    if (comptime builtin.os.tag == .macos) {
+        var metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "quickmetal_t2", "0.2.0");
+        try reg.validatePluginVTable(&metal_c, .metal, null);
+
+        metal_c.residency_add = null;
+        var diag_buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&metal_c, .metal, &diag_buf));
+        const diag = std.mem.sliceTo(&diag_buf, 0);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "residency_add") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "quickmetal_t2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "0.2.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "metal") != null);
+    }
+
+    // T2b: Real compiled C CUDA plugin at ABI 2 with one mandatory core slot (`cmd_begin`)
+    // left NULL is refused by `loadBackendPlugin` with `PluginAbiMismatch` naming `cmd_begin`.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+
+    const missing_slot_src =
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "cuda_missing_cmd_begin",
+        \\    .version = "0.3.0",
+        \\    .device_init_default = s_dev_init,
+        \\    .device_release = s_rel,
+        \\    .stream_create = s_out1,
+        \\    .stream_release = s_rel,
+        \\    .buffer_alloc = s_buf_alloc,
+        \\    .buffer_wrap_host_nocopy = s_buf_wrap,
+        \\    .buffer_retain = s_buf_ret,
+        \\    .buffer_release = s_rel,
+        \\    .copy_h2d = s_h2d,
+        \\    .copy_d2h = s_d2h,
+        \\    .kernel_compile = s_kcomp,
+        \\    .kernel_release = s_rel,
+        \\    .event_create = s_out1,
+        \\    .event_release = s_rel,
+        \\    .event_value = s_ev_val,
+        \\    .event_signal_cpu = s_ev_sig,
+        \\    .cmd_begin = NULL,
+        \\    .cmd_wait_event = s_cmd_ev,
+        \\    .cmd_signal_event = s_cmd_ev,
+        \\    .cmd_begin_compute = s_out1,
+        \\    .enc_set_kernel = s_enc_k,
+        \\    .enc_set_buffer = s_enc_b,
+        \\    .enc_set_bytes = s_enc_by,
+        \\    .enc_set_shared_mem = s_enc_sm,
+        \\    .enc_barrier = s_rel,
+        \\    .enc_launch_blocks = s_enc_l,
+        \\    .enc_launch_threads = s_enc_l,
+        \\    .enc_end = s_rel,
+        \\    .cmd_commit_async = s_cmd_commit,
+        \\    .cmd_wait = s_cmd_wait,
+        \\    .cmd_commit_and_wait = s_cmd_wait,
+        \\    .cmd_release = s_rel,
+        \\    .last_error = dummy_err,
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const missing_path = try compileSharedC(allocator, &tmp, root, "pgv1_t2_missing_slot", missing_slot_src);
+    defer allocator.free(missing_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(missing_path));
+    const ldiag = reg.lastLoadError();
+    try std.testing.expect(std.mem.indexOf(u8, ldiag, "cmd_begin") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ldiag, "cuda_missing_cmd_begin") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ldiag, "0.3.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ldiag, "pgv1_t2_missing_slot") != null);
 }
 
 test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while sibling thread encodes lock-free" {

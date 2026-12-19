@@ -318,3 +318,56 @@ test "KernelLanguage matches translated include/quicksilver_backend.h QsKernelLa
     }
     try testing.expectEqual(zig_names.len, c_lang_count);
 }
+
+test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated include/quicksilver_backend.h" {
+    const reg = qs.BackendRegistry;
+    const hal = qs.backend;
+    const assertSameLayout = qs.backend.metal.comptimeAssertSameLayout;
+
+    comptime {
+        @setEvalBranchQuota(100_000);
+        // Struct layout parity against translated `include/quicksilver_backend.h`.
+        assertSameLayout(reg.QsBackendConfig, c_backend.QsBackendConfig);
+        assertSameLayout(reg.QsBackendDeviceInfo, c_backend.QsBackendDeviceInfo);
+        assertSameLayout(reg.QsBackendRawBuffer, c_backend.QsBackendRawBuffer);
+        assertSameLayout(reg.QsBackendCompiledKernel, c_backend.QsBackendCompiledKernel);
+        assertSameLayout(reg.QsBackendTiming, c_backend.QsBackendTiming);
+        assertSameLayout(hal.ReplayCmd, c_backend.QsBackendReplayCmd);
+        assertSameLayout(hal.ReplayBind, c_backend.QsBackendReplayBind);
+        assertSameLayout(hal.ReplayPatchTensor, c_backend.QsBackendReplayPatchTensor);
+        assertSameLayout(reg.QsBackendVTable, c_backend.QsBackendVTable);
+
+        // ABI version, config flag, init return codes, replay return codes, and barrier modes.
+        if (reg.QS_BACKEND_ABI_VERSION != c_backend.QS_BACKEND_ABI_VERSION) {
+            @compileError("QS_BACKEND_ABI_VERSION mismatch between registry.zig and quicksilver_backend.h");
+        }
+        if (reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2 != c_backend.QS_BACKEND_CONFIG_FLAG_EAGER_V2) {
+            @compileError("QS_BACKEND_CONFIG_FLAG_EAGER_V2 mismatch");
+        }
+        if (reg.QS_BACKEND_INIT_OK != c_backend.QS_BACKEND_INIT_OK or
+            reg.QS_BACKEND_INIT_ERR_NO_DEVICE != c_backend.QS_BACKEND_INIT_ERR_NO_DEVICE or
+            reg.QS_BACKEND_INIT_ERR_DEVICE_INFO != c_backend.QS_BACKEND_INIT_ERR_DEVICE_INFO or
+            reg.QS_BACKEND_INIT_ERR_CONFIG != c_backend.QS_BACKEND_INIT_ERR_CONFIG or
+            reg.QS_BACKEND_INIT_ERR_UNSUPPORTED != c_backend.QS_BACKEND_INIT_ERR_UNSUPPORTED)
+        {
+            @compileError("QsBackendInitRc mismatch between registry.zig and quicksilver_backend.h");
+        }
+        if (reg.QS_BACKEND_RC_OK != c_backend.QS_BACKEND_RC_OK or
+            reg.QS_BACKEND_RC_BAD_ARG != c_backend.QS_BACKEND_RC_BAD_ARG or
+            reg.QS_BACKEND_RC_SLOT_OVERFLOW != c_backend.QS_BACKEND_RC_SLOT_OVERFLOW or
+            reg.QS_BACKEND_RC_BAD_SHAPE != c_backend.QS_BACKEND_RC_BAD_SHAPE)
+        {
+            @compileError("QsBackendReplayRc mismatch between registry.zig and quicksilver_backend.h");
+        }
+        if (reg.QS_BACKEND_BARRIER_SCHEDULED != c_backend.QS_BACKEND_BARRIER_SCHEDULED or
+            reg.QS_BACKEND_BARRIER_NONE != c_backend.QS_BACKEND_BARRIER_NONE or
+            reg.QS_BACKEND_BARRIER_ALL != c_backend.QS_BACKEND_BARRIER_ALL)
+        {
+            @compileError("QsBackendBarrierMode mismatch between registry.zig and quicksilver_backend.h");
+        }
+    }
+
+    try testing.expectEqual(@as(u32, 2), reg.QS_BACKEND_ABI_VERSION);
+    try testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
+    try testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, @sizeOf(u32)));
+}

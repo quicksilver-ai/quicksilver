@@ -52,7 +52,8 @@ fn attribute(cu: *const api.Driver, ordinal: c_int, id: c_int) Error!u32 {
     try check(cu.cuDeviceGetAttribute(&value,id,ordinal),"cuDeviceGetAttribute",error.DeviceInfoFailed);
     return @intCast(value);
 }
-fn init(info: *hal.DeviceInfo) Error!H {
+fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
+    if ((cfg.flags & ~hal.BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return error.InvalidEnvValue;
     const lib = try api.open(&.{"libcuda.so.1"});
     errdefer api.close(lib);
     const cu = try api.bind(api.Driver,lib);
@@ -481,15 +482,17 @@ fn noop(_: H) void {}
 
 pub const vtable: hal.VTable = .{
     .kind=.cuda,
-    .deviceInitDefault=init,.deviceRelease=deviceRelease,
+    .deviceInitDefault=init,.deviceRelease=deviceRelease,.deviceArchName=null,
     .streamCreate=streamCreate,.streamRelease=streamRelease,
+    .residencyAdd=null,.residencyRemove=null,.residencyCommit=null,
     .bufferAlloc=bufferAlloc,.bufferWrapHostNoCopy=unsupportedWrap,
-    .bufferRetain=bufferRetain,.bufferRelease=bufferRelease,
+    .bufferRetain=bufferRetain,.bufferPurge=null,.bufferRelease=bufferRelease,
     .copyH2D=copyH2D,.copyD2H=copyD2H,
     .kernelCompile=compile,.kernelRelease=kernelRelease,
     .eventCreate=eventCreate,.eventRelease=eventRelease,.eventValue=eventValue,.eventSignalCpu=signalCpu,
     .cmdBegin=cmdBegin,.cmdWaitEvent=waitEvent,.cmdSignalEvent=signalEvent,.cmdBeginCompute=beginCompute,
-    .encSetKernel=setKernel,.encSetBuffer=setBuffer,.encSetBytes=setBytes,.encSetSharedMem=setShared,
+    .cmdBeginComputeConcurrent=null,
+    .encSetKernel=setKernel,.encSetBuffer=setBuffer,.encSetBuffers=null,.encReplayBatch=null,.encSetBytes=setBytes,.encSetSharedMem=setShared,
     .encBarrier=noop, // CUDA stream order serializes these launches.
     .encLaunchBlocks=launch,.encLaunchThreads=launchThreads,.encEnd=end,
     .cmdCommitAsync=commit,.cmdWait=wait,.cmdCommitAndWait=commitWait,.cmdRelease=cmdRelease,

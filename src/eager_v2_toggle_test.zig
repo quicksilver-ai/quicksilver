@@ -18,6 +18,7 @@ const MockHooks = struct {
     var last_tgmem_idx: u32 = 999;
     var fail_dev_init: bool = false;
     var fail_stream_create: bool = false;
+    var last_cfg_flags: u32 = 0xffff_ffff;
 
     fn reset() void {
         dev_init_calls = 0;
@@ -27,10 +28,13 @@ const MockHooks = struct {
         last_tgmem_idx = 999;
         fail_dev_init = false;
         fail_stream_create = false;
+        last_cfg_flags = 0xffff_ffff;
     }
 
-    fn devInit(_: *qs.DeviceInfo) qs.Error!*anyopaque {
+    fn devInit(cfg: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
         dev_init_calls += 1;
+        last_cfg_flags = cfg.flags;
+        if ((cfg.flags & ~qs.backend.BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return qs.Error.InvalidEnvValue;
         if (fail_dev_init) return qs.Error.NoMetalDevice;
         return @ptrCast(&fake_dev);
     }
@@ -102,6 +106,7 @@ test "T-TOGGLE-1 latch-off" {
     var dev1 = try qs.Device.initWithVTable(&vt);
     defer dev1.deinit();
     try std.testing.expectEqual(@as(usize, 1), MockHooks.dev_init_calls);
+    try std.testing.expectEqual(@as(u32, 0), MockHooks.last_cfg_flags);
     try std.testing.expect(!qs.device.isEagerV2Enabled());
 
     // 2. Matching repeat succeeds (idempotent).
@@ -159,6 +164,7 @@ test "T-TOGGLE-1 latch-on" {
     var dev1 = try qs.Device.initWithVTable(&vt);
     defer dev1.deinit();
     try std.testing.expectEqual(@as(usize, 1), MockHooks.dev_init_calls);
+    try std.testing.expectEqual(qs.backend.BACKEND_CONFIG_FLAG_EAGER_V2, MockHooks.last_cfg_flags);
     try std.testing.expect(qs.device.isEagerV2Enabled());
 
     // 2. Matching repeat succeeds.
@@ -239,6 +245,7 @@ test "T-TOGGLE-1 failed-init-no-latch" {
     MockHooks.fail_dev_init = true;
     try std.testing.expectError(qs.Error.NoMetalDevice, qs.Device.initWithVTable(&vt));
     try std.testing.expectEqual(@as(usize, 1), MockHooks.dev_init_calls);
+    try std.testing.expectEqual(qs.backend.BACKEND_CONFIG_FLAG_EAGER_V2, MockHooks.last_cfg_flags);
     try std.testing.expect(!qs.device.isEagerV2Enabled());
 
     // Because failed init did not latch, latching the opposite value (`false`) succeeds.
@@ -282,4 +289,66 @@ test "T-TOGGLE-2 c-latch-on" {
     // Matching `true` still succeeds cleanly and brings Zig into lockstep with C.
     try qs.device.latchEagerV2(true);
     try std.testing.expect(qs.device.isEagerV2Enabled());
+}
+
+test "PG-V1 T4: host latches eager_v2 ON and fake C plugin receives bit 0 through QsBackendConfig" {
+    const reg = qs.BackendRegistry;
+    const FakeC = struct {
+        var seen_calls: usize = 0;
+        var seen_flags: u32 = 0xffff_ffff;
+        var fake_dev: u8 = 0;
+        fn devInit(cfg: ?*const reg.QsBackendConfig, out_info: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+            seen_calls += 1;
+            const c = cfg orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            seen_flags = c.flags;
+            if ((c.flags & ~reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            out_info.backend = @backingInt(qs.BackendKind.cuda);
+            out_dev.* = @ptrCast(&fake_dev);
+            return reg.QS_BACKEND_INIT_OK;
+        }
+        fn devRel(_: *anyopaque) callconv(.c) void {}
+    };
+    var c_vt = reg.exportZigVTable(&qs.backend.cuda.vtable, "t4_cuda_on", "0.1.0");
+    c_vt.device_init_default = FakeC.devInit;
+    c_vt.device_release = FakeC.devRel;
+    reg.registerCBridgeForTest(.cuda, &c_vt);
+    defer reg.registerCBridgeForTest(.cuda, null);
+
+    var dev = try qs.Device.initBackend(.cuda);
+    defer dev.deinit();
+    try std.testing.expectEqual(@as(usize, 1), FakeC.seen_calls);
+    try std.testing.expectEqual(reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2, FakeC.seen_flags);
+    try std.testing.expect(qs.device.isEagerV2Enabled());
+
+    // Unknown config bit is refused with `Error.InvalidEnvValue` via `QS_BACKEND_INIT_ERR_CONFIG`.
+    var bad_info: qs.DeviceInfo = .{};
+    const vt = try qs.backend.getVTable(.cuda);
+    try std.testing.expectError(qs.Error.InvalidEnvValue, vt.deviceInitDefault(.{ .flags = 1 << 7 }, &bad_info));
+}
+
+test "PG-V1 T4: fake C plugin config conflict returns InvalidEnvValue without latching host" {
+    const reg = qs.BackendRegistry;
+    const ConflictC = struct {
+        var seen_calls: usize = 0;
+        var seen_flags: u32 = 0xffff_ffff;
+        fn devInit(cfg: ?*const reg.QsBackendConfig, _: *reg.QsBackendDeviceInfo, _: *?*anyopaque) callconv(.c) c_int {
+            seen_calls += 1;
+            const c = cfg orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            seen_flags = c.flags;
+            return reg.QS_BACKEND_INIT_ERR_CONFIG;
+        }
+    };
+    var c_vt = reg.exportZigVTable(&qs.backend.cuda.vtable, "t4_cuda_conflict", "0.1.0");
+    c_vt.device_init_default = ConflictC.devInit;
+    reg.registerCBridgeForTest(.cuda, &c_vt);
+    defer reg.registerCBridgeForTest(.cuda, null);
+
+    // Host has QS_EAGER_V2=1, plugin refuses with QS_BACKEND_INIT_ERR_CONFIG -> InvalidEnvValue.
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initBackend(.cuda));
+    try std.testing.expectEqual(@as(usize, 1), ConflictC.seen_calls);
+    try std.testing.expectEqual(reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2, ConflictC.seen_flags);
+    // Host MUST remain unlatched (so latching `false` afterwards succeeds cleanly).
+    try std.testing.expect(!qs.device.isEagerV2Enabled());
+    try qs.device.latchEagerV2(false);
+    try std.testing.expect(!qs.device.isEagerV2Enabled());
 }

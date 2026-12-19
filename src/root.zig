@@ -46,7 +46,6 @@ pub const discoverBackends = backend.registry.discoverBackends;
 pub const discoverBackendsChecked = backend.registry.discoverBackendsChecked;
 pub const discoveryFailureCount = backend.registry.discoveryFailureCount;
 pub const lastDiscoveryError = backend.registry.lastDiscoveryError;
-pub const registerBackendVTable = backend.registry.registerVTable;
 pub const MatrixAccel = backend.MatrixAccel;
 pub const MemoryDomain = backend.MemoryDomain;
 pub const KernelLanguage = backend.KernelLanguage;
