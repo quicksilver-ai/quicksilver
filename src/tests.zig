@@ -5140,6 +5140,15 @@ fn testMslBundle(fn_name_z: [:0]const u8, src: []const u8) qs.KernelBundle {
     };
 }
 
+fn testAnyCapabilities() qs.kernel_groups.KernelCapabilities {
+    return .{
+        .dtypes = qs.op_contract.DTypeSet.any,
+        .math_orders_mask = 0xFF,
+        .weight_formats_mask = 0,
+        .state_modes_mask = 0xFF,
+    };
+}
+
 test "kernel_groups: Registry phase guards (NotFrozen, Frozen, Closed)" {
     const alloc = std.testing.allocator;
     const kg = qs.kernel_groups;
@@ -5160,7 +5169,9 @@ test "kernel_groups: Registry phase guards (NotFrozen, Frozen, Closed)" {
             .name = "apple-metal-base",
             .target = .{ .vendor = .apple, .endpoint = "metal" },
         },
+        .kind = .dispatchable,
         .bundle = testMslBundle("rmsnorm_base", "kernel void rmsnorm_base() {}"),
+        .capabilities = testAnyCapabilities(),
     });
     try std.testing.expectEqual(@as(usize, 1), try reg.kernelCount());
 
@@ -5188,7 +5199,9 @@ test "kernel_groups: Registry phase guards (NotFrozen, Frozen, Closed)" {
             .fallback = "apple-metal-base",
             .target = .{ .vendor = .apple, .endpoint = "metal", .gpu_family = "apple10" },
         },
+        .kind = .dispatchable,
         .bundle = testMslBundle("rmsnorm_late", "kernel void rmsnorm_late() {}"),
+        .capabilities = testAnyCapabilities(),
     }));
 
     // After shutdown(), both registerKernel and resolveDispatchTable return Closed.
@@ -5202,7 +5215,9 @@ test "kernel_groups: Registry phase guards (NotFrozen, Frozen, Closed)" {
             .name = "apple-closed",
             .target = .{ .vendor = .apple, .endpoint = "metal" },
         },
+        .kind = .dispatchable,
         .bundle = testMslBundle("rmsnorm_closed", "kernel void rmsnorm_closed() {}"),
+        .capabilities = testAnyCapabilities(),
     }));
     try std.testing.expectError(qs.Error.Closed, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
@@ -5227,7 +5242,9 @@ test "kernel_groups: DispatchTable reader lease (Busy, AlreadyReleased, zero lea
             .name = "apple-metal-base",
             .target = .{ .vendor = .apple, .endpoint = "metal" },
         },
+        .kind = .dispatchable,
         .bundle = testMslBundle("silu_mul_k", "kernel void silu_mul_k() {}"),
+        .capabilities = testAnyCapabilities(),
     });
     try reg.freeze();
 
@@ -5298,7 +5315,9 @@ test "kernel_groups: deep copies isolate Registry and DispatchTable from caller 
                 .gpu_family = fam_buf[0..7],
             },
         },
+        .kind = .dispatchable,
         .bundle = testMslBundle(fn_buf[0..11 :0], src_buf[0..28]),
+        .capabilities = testAnyCapabilities(),
     });
 
     // Clobber every caller stack buffer immediately after registerKernel.
@@ -5424,7 +5443,9 @@ test "kernel_groups: devmatch.seal failures at freeze() keep registry .building"
                 .backend = .metal,
                 .group_name = "qwen4",
                 .entry = ent,
+                .kind = .dispatchable,
                 .bundle = testMslBundle("gemv_k", "kernel void gemv_k() {}"),
+                .capabilities = testAnyCapabilities(),
             });
         }
 
@@ -5450,7 +5471,9 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
             .name = "apple-metal",
             .target = .{ .vendor = .apple, .endpoint = "metal" },
         },
+        .kind = .dispatchable,
         .bundle = testMslBundle("moe_base", "kernel void moe_base() {}"),
+        .capabilities = testAnyCapabilities(),
     };
     const m5_desc: kg.KernelDescriptor = .{
         .op_id = "qwen4.moe_gate",
@@ -5467,7 +5490,9 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
                 .features = &.{"nax"},
             },
         },
+        .kind = .dispatchable,
         .bundle = testMslBundle("moe_m5_nax", "kernel void moe_m5_nax() {}"),
+        .capabilities = testAnyCapabilities(),
     };
     const cuda_desc: kg.KernelDescriptor = .{
         .op_id = "qwen4.moe_gate",
@@ -5478,7 +5503,9 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
             .name = "nvidia-only",
             .target = .{ .vendor = .nvidia, .endpoint = "metal" },
         },
+        .kind = .dispatchable,
         .bundle = testMslBundle("moe_nv", "kernel void moe_nv() {}"),
+        .capabilities = testAnyCapabilities(),
     };
 
     // Registration-order invariance across all 6/6 permutations of 3 descriptors.
@@ -5667,7 +5694,9 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
             .backend = .metal,
             .group_name = "qwen4",
             .entry = .{ .name = "apple-empty", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+            .kind = .dispatchable,
             .bundle = testMslBundle("empty_k", ""),
+            .capabilities = testAnyCapabilities(),
         });
         try reg.freeze();
         const reqs = [_]kg.OpRequirement{
@@ -5693,7 +5722,9 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
             .backend = .metal,
             .group_name = "qwen4",
             .entry = .{ .name = "apple-no-msl", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+            .kind = .dispatchable,
             .bundle = .{ .fn_name_z = "cuda_only_k", .cuda_source = "__global__ void cuda_only_k() {}" },
+            .capabilities = testAnyCapabilities(),
         });
         try reg.freeze();
         const reqs = [_]kg.OpRequirement{
@@ -5727,7 +5758,9 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
             .backend = .metal,
             .group_name = "qwen4",
             .entry = .{ .name = "apple-base", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+            .kind = .dispatchable,
             .bundle = testMslBundle("norm_base", "kernel void norm_base() {}"),
+            .capabilities = testAnyCapabilities(),
         });
         try reg.registerKernel(.{
             .op_id = "qwen4.norm",
@@ -5739,11 +5772,13 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
                 .fallback = "apple-base",
                 .target = .{ .vendor = .apple, .endpoint = "metal", .gpu_family = "apple10" },
             },
+            .kind = .dispatchable,
             .bundle = .{
                 .fn_name_z = "norm_m5",
                 .metallib_binary = "MTLB-fake",
                 .math_mode = .precise,
             },
+            .capabilities = testAnyCapabilities(),
         });
         try reg.freeze();
         const reqs = [_]kg.OpRequirement{
@@ -5781,7 +5816,9 @@ test "kernel_groups: resolveDispatchTable OOM partway leaks zero memory and zero
         .backend = .metal,
         .group_name = "qwen4",
         .entry = .{ .name = "apple-metal", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+        .kind = .dispatchable,
         .bundle = testMslBundle("oom0_k", "kernel void oom0_k() {}"),
+        .capabilities = testAnyCapabilities(),
     });
     try reg.registerKernel(.{
         .op_id = "qwen4.oom1",
@@ -5789,7 +5826,9 @@ test "kernel_groups: resolveDispatchTable OOM partway leaks zero memory and zero
         .backend = .metal,
         .group_name = "qwen4",
         .entry = .{ .name = "apple-metal", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+        .kind = .dispatchable,
         .bundle = testMslBundle("oom1_k", "kernel void oom1_k() {}"),
+        .capabilities = testAnyCapabilities(),
     });
     try reg.freeze();
 
@@ -5832,7 +5871,9 @@ test "kernel_groups: O(1) DispatchTable.get, out-of-bounds refusal, and 1-stage 
         .backend = .metal,
         .group_name = "qwen4",
         .entry = .{ .name = "apple-m5", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+        .kind = .dispatchable,
         .bundle = testMslBundle("fn_op0", "kernel void fn_op0() {}"),
+        .capabilities = testAnyCapabilities(),
     });
     try reg.registerKernel(.{
         .op_id = "qwen4.op1",
@@ -5840,7 +5881,9 @@ test "kernel_groups: O(1) DispatchTable.get, out-of-bounds refusal, and 1-stage 
         .backend = .metal,
         .group_name = "qwen4-fus",
         .entry = .{ .name = "apple-m5", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+        .kind = .dispatchable,
         .bundle = testMslBundle("fn_op1", "kernel void fn_op1() {}"),
+        .capabilities = testAnyCapabilities(),
     });
     try reg.freeze();
 
@@ -6236,4 +6279,696 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         try std.testing.expectEqual(@as(usize, 1), Mock.dispatched_len);
         try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
     }
+}
+
+test "llm preflight: frozen KernelRegistry and DeviceProfile drive Metal, CUDA, and RDNA4" {
+    const alloc = std.testing.allocator;
+    const llm = qs.llm;
+    const kg = qs.kernel_groups;
+    const devmatch = kg.devmatch;
+
+    const metal_endpoints = [_][]const u8{"metal"};
+    const metal_features = [_][]const u8{"nax"};
+    const metal_profile: devmatch.DeviceProfile = .{
+        .vendor = .apple,
+        .arch = .arm64,
+        .os = .macos,
+        .chip = "Apple M5 Max",
+        .gpu_family = "apple10",
+        .endpoints = &metal_endpoints,
+        .features = &metal_features,
+        .vram_gb = 128,
+        .unified_memory = true,
+    };
+
+    const cuda_endpoints = [_][]const u8{"cuda"};
+    const cuda_profile: devmatch.DeviceProfile = .{
+        .vendor = .nvidia,
+        .arch = .arm64,
+        .os = .linux,
+        .chip = "NVIDIA GB10",
+        .gpu_family = "sm_121",
+        .endpoints = &cuda_endpoints,
+        .vram_gb = 128,
+        .unified_memory = true,
+    };
+
+    const rdna_endpoints = [_][]const u8{"rdna4"};
+    const rdna_gfx1201: devmatch.DeviceProfile = .{
+        .vendor = .amd,
+        .arch = .x86_64,
+        .os = .linux,
+        .chip = "AMD Radeon RX 9070 XT",
+        .gpu_family = "gfx1201",
+        .endpoints = &rdna_endpoints,
+        .vram_gb = 16,
+    };
+    const rdna_gfx1200: devmatch.DeviceProfile = .{
+        .vendor = .amd,
+        .arch = .x86_64,
+        .os = .linux,
+        .chip = "AMD Radeon RX 9070",
+        .gpu_family = "gfx1200",
+        .endpoints = &rdna_endpoints,
+        .vram_gb = 16,
+    };
+
+    // 1. Built-in registry lifecycle: NotFrozen before freeze, Closed after shutdown.
+    const reg = try qs.ext.Registry.create(alloc);
+    defer reg.deinit();
+    try llm.registerBuiltinKernels(reg);
+    try std.testing.expectError(
+        qs.Error.NotFrozen,
+        llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{}),
+    );
+    try reg.freeze();
+
+    // 2. Metal fake profile: all built-in ops + capabilities match.
+    const ok_shape = try llm.Shape.from(&.{ 4, 64 });
+    try std.testing.expectEqual(
+        @as(?llm.PreflightError, null),
+        try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .mlx, &.{
+            .{ .layer = 0, .op = .gather, .dtype = .float32 },
+            .{ .layer = 0, .op = .rms_norm, .dtype = .bfloat16 },
+            .{ .layer = 1, .op = .linear, .weight_format = .q4_g64_affine, .max_shape = ok_shape },
+            .{ .layer = 1, .op = .attention, .state_mode = .paged_kv },
+            .{ .layer = 2, .op = .recurrent, .state_mode = .recurrent },
+            .{ .layer = 2, .op = .grouped_linear, .weight_format = .bf16_nt },
+        }),
+    );
+    const metal_dt = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 4, .op = .linear, .dtype = .float16 },
+    })).?;
+    try std.testing.expectEqual(@as(u32, 4), metal_dt.layer);
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, metal_dt.reason);
+
+    const metal_wf = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 5, .op = .add, .weight_format = .q4_g64_affine },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_weight_format, metal_wf.reason);
+
+    const metal_sm = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 6, .op = .linear, .state_mode = .recurrent },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, metal_sm.reason);
+
+    const too_big = try llm.Shape.from(&.{ 65536, 65536 });
+    const metal_sh = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 7, .op = .linear, .max_shape = too_big },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.shape_exceeds_limit, metal_sh.reason);
+
+    // 3. CUDA fake profile: rms_norm + gated pass on fast_lossless; missing ops/orders/dtypes fail accurately.
+    try std.testing.expectEqual(
+        @as(?llm.PreflightError, null),
+        try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+            .{ .layer = 0, .op = .rms_norm, .dtype = .float32 },
+            .{ .layer = 0, .op = .gated, .dtype = .bfloat16 },
+        }),
+    );
+    const cuda_op = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+        .{ .layer = 3, .op = .linear, .weight_format = .bf16_nt },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_op, cuda_op.reason);
+    try std.testing.expectEqual(qs.BackendKind.cuda, cuda_op.backend);
+
+    const cuda_mo = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .mlx, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, cuda_mo.reason);
+
+    const cuda_dt = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+        .{ .layer = 1, .op = .gated, .dtype = .float32 },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, cuda_dt.reason);
+
+    const cuda_wf = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+        .{ .layer = 1, .op = .rms_norm, .weight_format = .bf16_nt },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_weight_format, cuda_wf.reason);
+
+    const cuda_sm = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+        .{ .layer = 1, .op = .rms_norm, .state_mode = .recurrent },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, cuda_sm.reason);
+
+    // 4. RDNA4 fake profile against built-in registry: no RDNA4 kernels registered -> unsupported_backend.
+    const rdna_none = (try llm.preflightWithDeviceProfile(reg, &rdna_gfx1201, .rdna4_hsa, .fast_lossless, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_backend, rdna_none.reason);
+    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, rdna_none.backend);
+
+    // Cross-profile mismatch: CUDA profile queried for Metal returns unsupported_backend via devmatch.
+    const wrong_ep = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_backend, wrong_ep.reason);
+
+    try reg.shutdown();
+    try std.testing.expectError(
+        qs.Error.Closed,
+        llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{}),
+    );
+
+    // 5. Dynamic registry proof: registering an RDNA4 gfx1201 kernel unlocks preflight with zero hardcoded switches.
+    const custom_reg = try qs.ext.Registry.create(alloc);
+    defer custom_reg.deinit();
+    try llm.registerBuiltinKernels(custom_reg);
+    try custom_reg.registerKernel(.{
+        .op_id = llm.opId(.rms_norm),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .rdna4_hsa,
+        .group_name = "rdna4-experimental",
+        .entry = .{
+            .name = "rdna4-gfx1201-rmsnorm",
+            .target = .{
+                .vendor = .amd,
+                .gpu_family = "gfx1201",
+                .endpoint = "rdna4",
+            },
+        },
+        .kind = .dispatchable,
+        .bundle = .{
+            .fn_name_z = "qs_rdna4_rms_norm",
+            .hsaco_binary = "HSACO_STUB",
+            .math_mode = .fast,
+        },
+        .capabilities = .{
+            .dtypes = qs.op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .math_orders_mask = llm.mathOrderBit(.fast_lossless),
+            .weight_formats_mask = 0,
+            .state_modes_mask = llm.stateModeBit(.none),
+        },
+    });
+    // Also add a device-specialized Metal linear variant requiring chip + feature ("nax") with fallback.
+    const nax_feats = [_][]const u8{"nax"};
+    try custom_reg.registerKernel(.{
+        .op_id = llm.opId(.linear),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .metal,
+        .group_name = "metal-nax",
+        .entry = .{
+            .name = "metal.llm.linear.m5nax",
+            .fallback = "metal.llm.linear",
+            .target = .{
+                .vendor = .apple,
+                .chip = "Apple M5 Max",
+                .endpoint = "metal",
+                .features = &nax_feats,
+            },
+        },
+        .kind = .dispatchable,
+        .bundle = .{
+            .fn_name_z = "qs_metal_nax_linear",
+            .msl_source = "kernel void qs_metal_nax_linear() {}",
+            .math_mode = .fast,
+        },
+        .capabilities = .{
+            .dtypes = qs.op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16 }),
+            .math_orders_mask = llm.mathOrderBit(.fast_lossless) | llm.mathOrderBit(.mlx),
+            .weight_formats_mask = llm.weightFormatBit(.q4_g64_affine),
+            .state_modes_mask = llm.stateModeBit(.none),
+        },
+    });
+    try custom_reg.freeze();
+
+    // gfx1201 matches the registered RDNA4 kernel -> rms_norm passes, linear reports unsupported_op (not unsupported_backend!).
+    try std.testing.expectEqual(
+        @as(?llm.PreflightError, null),
+        try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1201, .rdna4_hsa, .fast_lossless, &.{
+            .{ .layer = 0, .op = .rms_norm, .dtype = .bfloat16 },
+            .{ .layer = 1, .op = .rms_norm, .dtype = .float32 },
+        }),
+    );
+    const rdna_unimpl = (try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1201, .rdna4_hsa, .fast_lossless, &.{
+        .{ .layer = 2, .op = .linear },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_op, rdna_unimpl.reason);
+
+    const rdna_mo = (try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1201, .rdna4_hsa, .mlx, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, rdna_mo.reason);
+
+    const rdna_dt = (try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1201, .rdna4_hsa, .fast_lossless, &.{
+        .{ .layer = 0, .op = .rms_norm, .dtype = .float16 },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, rdna_dt.reason);
+
+    // Non-matching gfx1200 profile does NOT match the gfx1201-only entry -> unsupported_backend.
+    const rdna_mismatch = (try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1200, .rdna4_hsa, .fast_lossless, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_backend, rdna_mismatch.reason);
+
+    // Specialized Metal M5 Max NAX variant unlocks float16 on M5 Max profile, while generic M4 profile falls back to bf16-only.
+    try std.testing.expectEqual(
+        @as(?llm.PreflightError, null),
+        try llm.preflightWithDeviceProfile(custom_reg, &metal_profile, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .dtype = .float16, .weight_format = .q4_g64_affine },
+        }),
+    );
+    const m4_profile: devmatch.DeviceProfile = .{
+        .vendor = .apple,
+        .arch = .arm64,
+        .os = .macos,
+        .chip = "Apple M4 Max",
+        .gpu_family = "apple9",
+        .endpoints = &metal_endpoints,
+    };
+    const m4_dt = (try llm.preflightWithDeviceProfile(custom_reg, &m4_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .linear, .dtype = .float16, .weight_format = .q4_g64_affine },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, m4_dt.reason);
+
+    try custom_reg.shutdown();
+}
+
+test "llm preflight: capability_only built-ins never resolve as dispatchable kernels, fail-closed zero caps, and lastRegistryError preservation" {
+    const alloc = std.testing.allocator;
+    const llm = qs.llm;
+    const kg = qs.kernel_groups;
+    const devmatch = kg.devmatch;
+
+    const metal_prof: devmatch.MatchProfile = .{ .endpoint = "metal" };
+
+    // 1. Registry with ONLY built-ins: resolveDispatchTable refuses (FunctionNotFound) and pinning refuses (UnsupportedOperation).
+    const reg_builtins = try qs.ext.Registry.create(alloc);
+    defer reg_builtins.deinit();
+    try llm.registerBuiltinKernels(reg_builtins);
+    // capability_only with fake source must fail closed at registration.
+    try std.testing.expectError(qs.Error.InvalidShape, reg_builtins.registerKernel(.{
+        .op_id = "llm.rms_norm",
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .metal,
+        .group_name = "bad-cap-only",
+        .entry = .{ .name = "bad.cap.only", .target = .{ .endpoint = "metal" } },
+        .kind = .capability_only,
+        .bundle = .{ .fn_name_z = "bad_cap_only", .msl_source = "fake", .math_mode = .fast },
+        .capabilities = testAnyCapabilities(),
+    }));
+    try reg_builtins.freeze();
+
+    const reqs = [_]kg.OpRequirement{
+        .{ .op_id = llm.opId(.rms_norm), .min_contract = llm.LLM_CONTRACT_VERSION, .backend = .metal },
+    };
+    try std.testing.expectError(qs.Error.FunctionNotFound, reg_builtins.resolveDispatchTable(alloc, .{
+        .device = &metal_prof,
+        .explicit_endpoint = null,
+        .requirements = &reqs,
+        .recipe_pins = &.{},
+    }));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg_builtins.resolveDispatchTable(alloc, .{
+        .device = &metal_prof,
+        .explicit_endpoint = null,
+        .requirements = &reqs,
+        .recipe_pins = &.{.{ .op_id = llm.opId(.rms_norm), .entry_name = "metal.llm.rms_norm" }},
+    }));
+    // lastRegistryError was populated by the failed resolve; read-only preflight queries must preserve it.
+    const saved_err_len = qs.ext.lastRegistryError().len;
+    try std.testing.expect(saved_err_len > 0);
+    try std.testing.expect(try reg_builtins.hasMatchingBackend(&metal_prof, null, .metal));
+    try std.testing.expect((try reg_builtins.probeKernel(&metal_prof, null, reqs[0])) != null);
+    try std.testing.expectEqual(saved_err_len, qs.ext.lastRegistryError().len);
+    try reg_builtins.shutdown();
+
+    // 2. Real .dispatchable plugin registered alongside built-in .capability_only is selected by resolveDispatchTable.
+    const reg_mixed = try qs.ext.Registry.create(alloc);
+    defer reg_mixed.deinit();
+    try llm.registerBuiltinKernels(reg_mixed);
+    try reg_mixed.registerKernel(.{
+        .op_id = llm.opId(.rms_norm),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .metal,
+        .group_name = "plugin.metal",
+        .entry = .{
+            .name = "plugin.metal.rms_norm",
+            .fallback = "metal.llm.rms_norm",
+            .target = .{ .vendor = .apple, .endpoint = "metal" },
+        },
+        .kind = .dispatchable,
+        .bundle = testMslBundle("qs_plugin_rms_norm", "kernel void qs_plugin_rms_norm() {}"),
+        .capabilities = .{
+            .dtypes = qs.op_contract.DTypeSet.only(.bfloat16),
+            .math_orders_mask = llm.mathOrderBit(.fast_lossless),
+            .weight_formats_mask = 0,
+            .state_modes_mask = llm.stateModeBit(.none),
+        },
+    });
+    try reg_mixed.freeze();
+
+    const apple_prof: devmatch.MatchProfile = .{ .vendor = .apple, .endpoint = "metal" };
+    const table = try reg_mixed.resolveDispatchTable(alloc, .{
+        .device = &apple_prof,
+        .explicit_endpoint = null,
+        .requirements = &reqs,
+        .recipe_pins = &.{},
+    });
+    defer table.deinit();
+    try std.testing.expectEqualStrings("plugin.metal.rms_norm", (try table.get(0)).entry_name);
+    try table.release();
+    try reg_mixed.shutdown();
+
+    // 3. Fail-closed zero capabilities: empty math_orders, empty DTypeSet, and empty state_modes_mask each refuse on their own.
+    const reg_zero = try qs.ext.Registry.create(alloc);
+    defer reg_zero.deinit();
+    try reg_zero.registerKernel(.{
+        .op_id = llm.opId(.add),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .metal,
+        .group_name = "zero-caps",
+        .entry = .{ .name = "zero.caps.add", .target = .{ .endpoint = "metal" } },
+        .kind = .capability_only,
+        .bundle = .{ .fn_name_z = "zero.caps.add", .math_mode = .fast },
+        .capabilities = .{
+            .dtypes = .{ .mask = 0 },
+            .math_orders_mask = 0,
+            .weight_formats_mask = 0,
+            .state_modes_mask = 0,
+        },
+    });
+    try reg_zero.registerKernel(.{
+        .op_id = llm.opId(.cast),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .metal,
+        .group_name = "zero-caps",
+        .entry = .{ .name = "zero.caps.cast.empty_dtypes", .target = .{ .endpoint = "metal" } },
+        .kind = .capability_only,
+        .bundle = .{ .fn_name_z = "zero.caps.cast.empty_dtypes", .math_mode = .fast },
+        .capabilities = .{
+            .dtypes = .{ .mask = 0 },
+            .math_orders_mask = llm.mathOrderBit(.fast_lossless),
+            .weight_formats_mask = llm.weightFormatBit(.bf16_nt),
+            .state_modes_mask = llm.stateModeBit(.none),
+        },
+    });
+    try reg_zero.registerKernel(.{
+        .op_id = llm.opId(.combine),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .metal,
+        .group_name = "zero-caps",
+        .entry = .{ .name = "zero.caps.combine.empty_state", .target = .{ .endpoint = "metal" } },
+        .kind = .capability_only,
+        .bundle = .{ .fn_name_z = "zero.caps.combine.empty_state", .math_mode = .fast },
+        .capabilities = .{
+            .dtypes = qs.op_contract.DTypeSet.only(.bfloat16),
+            .math_orders_mask = llm.mathOrderBit(.fast_lossless),
+            .weight_formats_mask = llm.weightFormatBit(.bf16_nt),
+            .state_modes_mask = 0,
+        },
+    });
+    try reg_zero.freeze();
+    const zero_mo_err = (try llm.preflightWithRegistry(reg_zero, &metal_prof, .metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .add, .dtype = .bfloat16 },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, zero_mo_err.reason);
+    const zero_dt_err = (try llm.preflightWithRegistry(reg_zero, &metal_prof, .metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .cast, .dtype = .bfloat16, .weight_format = .bf16_nt, .state_mode = .none },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, zero_dt_err.reason);
+    const zero_sm_err = (try llm.preflightWithRegistry(reg_zero, &metal_prof, .metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .combine, .dtype = .bfloat16, .weight_format = .bf16_nt, .state_mode = .none },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, zero_sm_err.reason);
+    try reg_zero.shutdown();
+}
+
+test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflightOne locks exact diff set" {
+    const llm = qs.llm;
+
+    // Frozen migration oracle mirroring the pre-registry backend switch; keep frozen as a regression baseline.
+    const LegacyRef = struct {
+        fn check(backend: qs.BackendKind, order: qs.MathOrder, r: llm.Requirement) ?llm.PreflightReason {
+            switch (backend) {
+                .hip, .rdna4_hsa => return .unsupported_backend,
+                .cuda => {
+                    if (order != .fast_lossless) return .unsupported_math_order;
+                    if (r.op != .rms_norm and r.op != .gated) return .unsupported_op;
+                    if (r.op == .rms_norm and r.dtype != .float32 and r.dtype != .bfloat16) return .unsupported_dtype;
+                    if (r.op == .gated and r.dtype != .bfloat16) return .unsupported_dtype;
+                    if (r.weight_format != null) return .unsupported_weight_format;
+                    if (r.state_mode == .recurrent) return .unsupported_state_mode;
+                },
+                .metal => {
+                    const dtype_ok = switch (r.op) {
+                        .gather, .rms_norm, .cast, .rope => r.dtype == .bfloat16 or r.dtype == .float32,
+                        else => r.dtype == .bfloat16,
+                    };
+                    if (!dtype_ok) return .unsupported_dtype;
+                    if (r.weight_format) |wf| {
+                        if (r.op != .linear and r.op != .grouped_linear) return .unsupported_weight_format;
+                        if (wf != .bf16_nt and wf != .bf16_nn and wf != .q4_g64_affine) return .unsupported_weight_format;
+                    }
+                    const state_ok = switch (r.op) {
+                        .attention, .append_kv => r.state_mode == .none or r.state_mode == .contiguous_kv or r.state_mode == .paged_kv,
+                        .recurrent => r.state_mode == .none or r.state_mode == .recurrent,
+                        else => r.state_mode == .none,
+                    };
+                    if (!state_ok) return .unsupported_state_mode;
+                },
+            }
+            return null;
+        }
+    };
+
+    const backends = std.enums.values(qs.BackendKind);
+    const orders = std.enums.values(qs.MathOrder);
+    const ops = std.enums.values(llm.Op);
+    const dtypes = std.enums.values(qs.DType);
+    const wfs = [_]?qs.ext.llm.QuantFormat{ null, .bf16_nt, .bf16_nn, .q4_g64_affine };
+    const sms = std.enums.values(llm.StateMode);
+
+    var total: usize = 0;
+    var diff_a_count: usize = 0;
+    var diff_b_count: usize = 0;
+    var newly_accepted: usize = 0;
+    var unexpected_diff: usize = 0;
+
+    for (backends) |be| {
+        for (orders) |ord| {
+            for (ops) |op| {
+                for (dtypes) |dt| {
+                    for (wfs) |wf| {
+                        for (sms) |sm| {
+                            total += 1;
+                            const req: llm.Requirement = .{
+                                .layer = 0,
+                                .op = op,
+                                .dtype = dt,
+                                .weight_format = wf,
+                                .state_mode = sm,
+                            };
+                            const old_r = LegacyRef.check(be, ord, req);
+                            const new_err = llm.preflight(be, ord, &.{req});
+                            const new_r: ?llm.PreflightReason = if (new_err) |e| e.reason else null;
+
+                            if (old_r == new_r) continue;
+
+                            if (old_r != null and new_r == null) {
+                                newly_accepted += 1;
+                                continue;
+                            }
+
+                            // Diff (a): CUDA rms_norm/gated with KV state_mode was over-accepted on main;
+                            // registry refuses with .unsupported_state_mode (SM_NONE).
+                            const is_diff_a = be == .cuda and
+                                ord == .fast_lossless and
+                                ((op == .rms_norm and (dt == .bfloat16 or dt == .float32)) or (op == .gated and dt == .bfloat16)) and
+                                wf == null and
+                                (sm == .contiguous_kv or sm == .paged_kv) and
+                                old_r == null and
+                                new_r == .unsupported_state_mode;
+                            if (is_diff_a) {
+                                diff_a_count += 1;
+                                continue;
+                            }
+
+                            // Diff (b): CUDA with .mlx and an op CUDA lacks: main checked order before op
+                            // (.unsupported_math_order); registry probes op before order (.unsupported_op).
+                            const is_diff_b = be == .cuda and
+                                ord == .mlx and
+                                op != .rms_norm and op != .gated and
+                                old_r == .unsupported_math_order and
+                                new_r == .unsupported_op;
+                            if (is_diff_b) {
+                                diff_b_count += 1;
+                                continue;
+                            }
+
+                            unexpected_diff += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 19968), total);
+    try std.testing.expectEqual(@as(usize, 0), newly_accepted);
+    try std.testing.expectEqual(@as(usize, 0), unexpected_diff);
+    // Diff (a): (rms_norm: 2 dtypes + gated: 1 dtype) * 2 KV state modes = 6 tuples.
+    try std.testing.expectEqual(@as(usize, 6), diff_a_count);
+    // Diff (b): 11 unimplemented CUDA ops * 12 dtypes * 4 weight_formats * 4 state_modes = 2112 tuples.
+    try std.testing.expectEqual(@as(usize, 2112), diff_b_count);
+}
+
+test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
+    const llm = qs.llm;
+    const ext_llm = qs.ext.llm;
+    const DTypeSet = qs.op_contract.DTypeSet;
+
+    const Check = struct {
+        fn expectSubset(actual: DTypeSet, contract_allowed: DTypeSet) !void {
+            if ((actual.mask & ~contract_allowed.mask) != 0) return error.CapabilitiesExceedOpContract;
+        }
+
+        fn verifySpec(spec: @TypeOf(llm.preflight_mod.BUILTIN_LLM_KERNELS[0])) !void {
+            const caps = spec.capabilities;
+            switch (spec.backend) {
+                .metal => switch (spec.op) {
+                    .gather => {
+                        // Named unmigrated launcher exception: Step.gather dispatches `ops.embedTake`
+                        // (unmigrated in src/ops.zig; supports bfloat16 and float32).
+                        try expectSubset(caps.dtypes, DTypeSet.fromSlice(&.{ .bfloat16, .float32 }));
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .rms_norm => {
+                        // Two launchers on Metal:
+                        // 1. Migrated fused launcher `ext.llm.rmsNormResidual` (`rms_norm_residual_contract`: bfloat16).
+                        // 2. Named unmigrated launcher exception: `ops.rmsNorm` (unmigrated in src/ops.zig: bfloat16 + float32).
+                        const fused_dt = ext_llm.rms_norm_residual_contract.args.get(.x).dtypes;
+                        try expectSubset(fused_dt, caps.dtypes);
+                        try std.testing.expect(ext_llm.rms_norm_residual_contract.kernels.get(.metal).len > 0);
+                        const unmigrated_ops_rms_norm_dt = DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
+                        try expectSubset(caps.dtypes, .{ .mask = fused_dt.mask | unmigrated_ops_rms_norm_dt.mask });
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .linear => {
+                        // Named unmigrated launcher exception: Step.linear -> `ext.llm.quantLinear` ->
+                        // `ops.bf16GemmNt` / `ops.bf16GemmNn` / `ops.q4G64Gemm` (unmigrated in src/ops.zig; bfloat16 activations).
+                        try expectSubset(caps.dtypes, DTypeSet.only(.bfloat16));
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .gated => {
+                        // Migrated launcher: Step.gated -> `ext.llm.fusedGateUp` (`fused_gate_up_contract`, Metal route).
+                        try std.testing.expect(ext_llm.fused_gate_up_contract.kernels.get(.metal).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.fused_gate_up_contract.args.get(.gate_up).dtypes);
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .add => {
+                        // Named unmigrated launcher exception: Step.add / Step.elemwiseBinary -> `ops.elemwiseBf16`
+                        // (unmigrated in src/ops.zig; bfloat16 only).
+                        try expectSubset(caps.dtypes, DTypeSet.only(.bfloat16));
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .rope => {
+                        // Two launchers on Metal:
+                        // 1. Migrated launcher `ext.llm.ropePositions` (`rope_positions_contract`: bfloat16 + float32).
+                        // 2. Named unmigrated launcher exception: `ops.rope` (unmigrated in src/ops.zig: bfloat16 + float32).
+                        try std.testing.expect(ext_llm.rope_positions_contract.kernels.get(.metal_bf16).len > 0);
+                        try std.testing.expect(ext_llm.rope_positions_contract.kernels.get(.metal_f32).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.rope_positions_contract.args.get(.x).dtypes);
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .attention => {
+                        // Three launchers on Metal:
+                        // 1. Migrated dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
+                        // 2. Migrated paged GQA launcher `ext.llm.pagedGqaAttention` (`paged_gqa_attn_contract`).
+                        // 3. Named unmigrated launcher exception: `ops.sdpa` (unmigrated in src/ops.zig; bfloat16).
+                        try std.testing.expect(ext_llm.dense_gqa_attn_contract.kernels.get(.metal).len > 0);
+                        try std.testing.expect(ext_llm.paged_gqa_attn_contract.kernels.get(.metal).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.dense_gqa_attn_contract.args.get(.q).dtypes);
+                        try expectSubset(caps.dtypes, ext_llm.paged_gqa_attn_contract.args.get(.q).dtypes);
+                        // State modes: dense + paged KV backed by the two contracts; recurrent is forbidden.
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
+                        try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
+                    },
+                    .append_kv => {
+                        // Two launchers on Metal:
+                        // 1. Migrated paged KV launcher `ext.llm.ropePagedKv` (`rope_paged_kv_contract`).
+                        // 2. Named unmigrated launcher exception: `ops.kvAppendPairBf16` (unmigrated in src/ops.zig; bfloat16).
+                        try std.testing.expect(ext_llm.rope_paged_kv_contract.kernels.get(.metal).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.rope_paged_kv_contract.args.get(.qkv).dtypes);
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
+                        try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
+                    },
+                    .top_k => {
+                        // Migrated launcher: Step.topK -> `ext.llm.moeRouteTopK` (`moe_route_topk_contract`).
+                        try std.testing.expect(ext_llm.moe_route_topk_contract.kernels.get(.metal_f32).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.moe_route_topk_contract.args.get(.logits).dtypes);
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .grouped_linear => {
+                        // Migrated launcher: Step.groupedLinear -> `ext.llm.dispatchGrouped` (`grouped_contract`).
+                        try std.testing.expect(ext_llm.grouped_contract.kernels.get(.metal_bf16).len > 0);
+                        try std.testing.expect(ext_llm.grouped_contract.kernels.get(.metal_q4).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.grouped_contract.args.get(.x).dtypes);
+                        const w_dtypes = ext_llm.grouped_contract.args.get(.weight).dtypes;
+                        if ((caps.weight_formats_mask & (llm.weightFormatBit(.bf16_nt) | llm.weightFormatBit(.bf16_nn))) != 0) {
+                            try std.testing.expect(w_dtypes.contains(.bfloat16));
+                        }
+                        if ((caps.weight_formats_mask & llm.weightFormatBit(.q4_g64_affine)) != 0) {
+                            try std.testing.expect(w_dtypes.contains(.uint32));
+                        }
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .combine => {
+                        // Migrated launcher: Step.combine -> `ext.llm.dispatchCombine` (`combine_contract`).
+                        try std.testing.expect(ext_llm.combine_contract.kernels.get(.metal).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.combine_contract.args.get(.x).dtypes);
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .recurrent => {
+                        // Migrated launcher: Step.recurrent -> `ext.llm.gdnStep` (`gdn_step_contract`).
+                        try std.testing.expect(ext_llm.gdn_step_contract.kernels.get(.metal).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.gdn_step_contract.args.get(.q).dtypes);
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.recurrent);
+                        try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
+                    },
+                    .cast => {
+                        // Named unmigrated launcher exception: Step.cast -> `ops.cast`
+                        // (unmigrated in src/ops.zig; bfloat16 and float32).
+                        try expectSubset(caps.dtypes, DTypeSet.fromSlice(&.{ .bfloat16, .float32 }));
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                },
+                .cuda => switch (spec.op) {
+                    .rms_norm => {
+                        // Named unmigrated launcher exception: Step.rmsNorm -> `ops.rmsNorm` CUDA route
+                        // (unmigrated in src/ops.zig; bfloat16 and float32).
+                        try expectSubset(caps.dtypes, DTypeSet.fromSlice(&.{ .bfloat16, .float32 }));
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    .gated => {
+                        // Migrated launcher: Step.gated -> `ext.llm.fusedGateUp` (`fused_gate_up_contract`, CUDA route).
+                        try std.testing.expect(ext_llm.fused_gate_up_contract.kernels.get(.cuda).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.fused_gate_up_contract.args.get(.gate_up).dtypes);
+                        try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
+                    },
+                    else => return error.UnexpectedCudaBuiltinSpec,
+                },
+                .hip, .rdna4_hsa => return error.UnexpectedBuiltinBackendSpec,
+            }
+        }
+    };
+
+    var checked: usize = 0;
+    for (llm.preflight_mod.BUILTIN_LLM_KERNELS) |spec| {
+        try Check.verifySpec(spec);
+        checked += 1;
+    }
+    try std.testing.expectEqual(llm.preflight_mod.BUILTIN_LLM_KERNELS.len, checked);
+
+    // Mutant check: widening a capability_only built-in's dtypes beyond its launcher OpContract must fail.
+    var widened = llm.preflight_mod.BUILTIN_LLM_KERNELS[0];
+    for (llm.preflight_mod.BUILTIN_LLM_KERNELS) |spec| {
+        if (spec.backend == .metal and spec.op == .gated) {
+            widened = spec;
+            break;
+        }
+    }
+    try std.testing.expectEqual(llm.Op.gated, widened.op);
+    widened.capabilities.dtypes.mask |= DTypeSet.only(.float16).mask;
+    try std.testing.expectError(error.CapabilitiesExceedOpContract, Check.verifySpec(widened));
 }

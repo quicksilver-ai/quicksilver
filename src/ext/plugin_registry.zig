@@ -150,7 +150,9 @@ const OwnedKernelEntry = struct {
     entry_name: []u8,
     fallback: ?[]u8 = null,
     target: kg_registry.devmatch.Target,
+    kind: kg_registry.EntryKind,
     bundle: kg_registry.OwnedKernelBundle,
+    capabilities: kg_registry.KernelCapabilities,
 
     fn cloneFrom(allocator: Allocator, desc: kg_registry.KernelDescriptor) Allocator.Error!OwnedKernelEntry {
         const group_name = try allocator.dupe(u8, desc.group_name);
@@ -174,7 +176,9 @@ const OwnedKernelEntry = struct {
             .entry_name = entry_name,
             .fallback = fallback,
             .target = target,
+            .kind = desc.kind,
             .bundle = bundle,
+            .capabilities = desc.capabilities,
         };
     }
 
@@ -227,11 +231,15 @@ const KernelGroup = struct {
 
 const AdmissibilityResult = union(enum) {
     ok,
+    not_dispatchable,
     contract_mismatch,
     preflight_failed: Error,
 };
 
 fn checkCandidateAdmissible(cand: *const OwnedKernelEntry, req: kg_registry.OpRequirement) AdmissibilityResult {
+    if (cand.kind != .dispatchable) {
+        return .not_dispatchable;
+    }
     if (!cand.contract_version.isCompatibleWith(req.min_contract)) {
         return .contract_mismatch;
     }
@@ -445,6 +453,13 @@ const KernelState = struct {
                 }
                 switch (checkCandidateAdmissible(cand, req)) {
                     .ok => break :blk idx,
+                    .not_dispatchable => {
+                        ErrSlot.setFmt(
+                            "resolveDispatchTable: recipe pin '{s}' for op '{s}' is capability_only and not dispatchable",
+                            .{ wanted, req.op_id },
+                        );
+                        return Error.UnsupportedOperation;
+                    },
                     .contract_mismatch => {
                         ErrSlot.setFmt(
                             "resolveDispatchTable: recipe pin '{s}' for op '{s}' contract v{d}.{d} < required v{d}.{d}",
@@ -478,6 +493,7 @@ const KernelState = struct {
                     fn allowed(ctx: *@This(), idx: usize) bool {
                         return switch (checkCandidateAdmissible(&ctx.entries[idx], ctx.req)) {
                             .ok => true,
+                            .not_dispatchable => false,
                             .contract_mismatch => {
                                 ctx.saw_contract_mismatch = true;
                                 return false;
@@ -534,6 +550,7 @@ const KernelState = struct {
                 chosen.entry_name,
                 chosen.contract_version,
                 chosen.bundle.asBundle(),
+                chosen.capabilities,
                 pin_name != null,
                 preflight_vetoes,
             ) catch return Error.OutOfMemory;
@@ -550,6 +567,79 @@ const KernelState = struct {
             .owner_thread = if (comptime std.debug.runtime_safety) std.Thread.getCurrentId() else {},
         };
         return table;
+    }
+
+    fn hasMatchingBackend(
+        self: *const KernelState,
+        dev_profile: *const kg_registry.devmatch.MatchProfile,
+        explicit_endpoint: ?[]const u8,
+        bk: backend.BackendKind,
+    ) Error!bool {
+        const dm = kg_registry.devmatch;
+        for (self.groups.items) |*grp| {
+            if (grp.backend != bk) continue;
+            const sealed_set: dm.SealedSet = .{ .entries = grp.sealed_entries };
+            const FilterCtx = struct {
+                entries: []const OwnedKernelEntry,
+                bk: backend.BackendKind,
+                fn allowed(ctx: *@This(), idx: usize) bool {
+                    const cand = &ctx.entries[idx];
+                    if (cand.kind == .dispatchable) {
+                        cand.bundle.asBundle().preflight(ctx.bk) catch return false;
+                    }
+                    return true;
+                }
+            };
+            var fctx: FilterCtx = .{ .entries = grp.entries.items, .bk = bk };
+            if (dm.selectFiltered(sealed_set, dev_profile, explicit_endpoint, &fctx, FilterCtx.allowed) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn probeKernel(
+        self: *const KernelState,
+        dev_profile: *const kg_registry.devmatch.MatchProfile,
+        explicit_endpoint: ?[]const u8,
+        req: kg_registry.OpRequirement,
+    ) Error!?kg_registry.ProbeResult {
+        const dm = kg_registry.devmatch;
+        kg_registry.checkOpId(req.op_id) catch return Error.InvalidShape;
+        const grp_idx = self.findGroupIndex(req.op_id, req.min_contract.major, req.backend) orelse return null;
+        const grp = &self.groups.items[grp_idx];
+        const sealed_set: dm.SealedSet = .{ .entries = grp.sealed_entries };
+        const FilterCtx = struct {
+            entries: []const OwnedKernelEntry,
+            min_contract: kg_registry.ContractVersion,
+            bk: backend.BackendKind,
+
+            fn allowed(ctx: *@This(), idx: usize) bool {
+                const cand = &ctx.entries[idx];
+                if (!cand.contract_version.isCompatibleWith(ctx.min_contract)) return false;
+                if (cand.kind == .dispatchable) {
+                    cand.bundle.asBundle().preflight(ctx.bk) catch return false;
+                }
+                return true;
+            }
+        };
+        var fctx: FilterCtx = .{
+            .entries = grp.entries.items,
+            .min_contract = req.min_contract,
+            .bk = req.backend,
+        };
+        const chosen_idx = dm.selectFiltered(
+            sealed_set,
+            dev_profile,
+            explicit_endpoint,
+            &fctx,
+            FilterCtx.allowed,
+        ) orelse return null;
+        const chosen = &grp.entries.items[chosen_idx];
+        return .{
+            .contract_version = chosen.contract_version,
+            .capabilities = chosen.capabilities,
+        };
     }
 };
 
@@ -1199,6 +1289,36 @@ pub const Registry = struct {
             releaseDispatchTableLease,
             Err,
         );
+    }
+
+    /// Zero-allocation frozen query returning true iff at least one kernel entry registered for
+    /// `backend` matches `(profile, explicit_endpoint)` (and passes `KernelBundle.preflight` when
+    /// `.dispatchable`). Preserves thread-local `lastRegistryError()`.
+    /// Returns `Error.NotFrozen` while `.building`, `Error.Closed` after `shutdown()`.
+    pub fn hasMatchingBackend(
+        self: *Registry,
+        profile: *const kg_registry.devmatch.MatchProfile,
+        explicit_endpoint: ?[]const u8,
+        backend_kind: backend.BackendKind,
+    ) Error!bool {
+        try self.enterFrozenReader("hasMatchingBackend");
+        defer self.leaveReader();
+        return self.kernel_state.hasMatchingBackend(profile, explicit_endpoint, backend_kind);
+    }
+
+    /// Zero-allocation frozen query resolving a single entry's contract and capabilities
+    /// against `profile` without allocating a `DispatchTable`. Preserves thread-local
+    /// `lastRegistryError()`.
+    /// Returns `Error.NotFrozen` while `.building`, `Error.Closed` after `shutdown()`.
+    pub fn probeKernel(
+        self: *Registry,
+        profile: *const kg_registry.devmatch.MatchProfile,
+        explicit_endpoint: ?[]const u8,
+        req: kg_registry.OpRequirement,
+    ) Error!?kg_registry.ProbeResult {
+        try self.enterFrozenReader("probeKernel");
+        defer self.leaveReader();
+        return self.kernel_state.probeKernel(profile, explicit_endpoint, req);
     }
 
     pub fn hasOp(self: *Registry, name: []const u8) Error!bool {

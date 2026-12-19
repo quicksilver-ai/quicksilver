@@ -1,7 +1,6 @@
 //! Composable model operations. All views borrow their backing storage.
 //! Keep the context, inputs and exclusive scratch arena alive through completion.
 const std = @import("std");
-const op_contract = @import("op_contract");
 const qs = @import("root.zig");
 const ops = qs.ops;
 const fused = qs.ext.llm;
@@ -15,6 +14,17 @@ pub const FusionRefusalReason = fusion.FusionRefusalReason;
 pub const FusionDiagnostic = fusion.FusionDiagnostic;
 pub const FusionStats = fusion.FusionStats;
 pub const MapOp = fusion.MapOp;
+
+pub const preflight_mod = @import("llm_preflight.zig");
+pub const LLM_CONTRACT_VERSION = preflight_mod.LLM_CONTRACT_VERSION;
+pub const opId = preflight_mod.opId;
+pub const mathOrderBit = preflight_mod.mathOrderBit;
+pub const weightFormatBit = preflight_mod.weightFormatBit;
+pub const stateModeBit = preflight_mod.stateModeBit;
+pub const registerBuiltinKernels = preflight_mod.registerBuiltinKernels;
+pub const preflightWithRegistry = preflight_mod.preflightWithRegistry;
+pub const preflightWithDeviceProfile = preflight_mod.preflightWithDeviceProfile;
+pub const preflightBuiltinChecked = preflight_mod.preflightBuiltinChecked;
 
 pub const Weight = fused.QuantWeight;
 pub const RopeLayout = fused.RopeLayoutKind;
@@ -74,71 +84,17 @@ pub const Requirement = struct {
     max_shape: Shape = .{},
 };
 
-fn preflightOne(backend: qs.BackendKind, order: qs.MathOrder, r: Requirement) ?PreflightError {
-    const fail = struct {
-        fn f(req: Requirement, be: qs.BackendKind, reason: PreflightReason, detail: []const u8) ?PreflightError {
-            return .{ .layer = req.layer, .op = req.op, .reason = reason, .backend = be, .detail = detail };
-        }
-    }.f;
-
-    switch (backend) {
-        .hip, .rdna4_hsa => return fail(r, backend, .unsupported_backend, "no native LLM operations are implemented on this backend"),
-        .cuda => {
-            if (order != .fast_lossless) return fail(r, backend, .unsupported_math_order, "CUDA LLM operations require fast_lossless math order");
-            if (r.op != .rms_norm and r.op != .gated) return fail(r, backend, .unsupported_op, "operation is not implemented on CUDA");
-            if (r.op == .rms_norm and r.dtype != .float32 and r.dtype != .bfloat16) return fail(r, backend, .unsupported_dtype, "CUDA rms_norm supports only float32 and bfloat16");
-            if (r.op == .gated and r.dtype != .bfloat16) return fail(r, backend, .unsupported_dtype, "CUDA gated supports only bfloat16");
-            if (r.weight_format != null) return fail(r, backend, .unsupported_weight_format, "weight formats are not implemented on CUDA");
-            if (r.state_mode == .recurrent) return fail(r, backend, .unsupported_state_mode, "recurrent state is not implemented on CUDA");
-        },
-        .metal => {
-            const dtype_ok = switch (r.op) {
-                .gather, .rms_norm, .cast, .rope => r.dtype == .bfloat16 or r.dtype == .float32,
-                else => r.dtype == .bfloat16,
-            };
-            if (!dtype_ok) return fail(r, backend, .unsupported_dtype, "activation dtype is not supported for this operation on Metal");
-            if (r.weight_format) |wf| {
-                if (r.op != .linear and r.op != .grouped_linear) {
-                    return fail(r, backend, .unsupported_weight_format, "operation does not consume a weight format");
-                }
-                if (wf != .bf16_nt and wf != .bf16_nn and wf != .q4_g64_affine) {
-                    return fail(r, backend, .unsupported_weight_format, "weight format is not supported on Metal");
-                }
-            }
-            const state_ok = switch (r.op) {
-                .attention, .append_kv => r.state_mode == .none or r.state_mode == .contiguous_kv or r.state_mode == .paged_kv,
-                .recurrent => r.state_mode == .none or r.state_mode == .recurrent,
-                else => r.state_mode == .none,
-            };
-            if (!state_ok) return fail(r, backend, .unsupported_state_mode, "state mode is not supported for this operation on Metal");
-        },
-    }
-
-    if (r.max_shape.ndim > 0) {
-        if (r.max_shape.ndim > qs.types.MAX_DIMS) return fail(r, backend, .shape_exceeds_limit, "shape rank exceeds the maximum dimension count");
-        var elems: u64 = 1;
-        for (r.max_shape.slice()) |d| {
-            if (d <= 0) return fail(r, backend, .shape_exceeds_limit, "shape dimensions must be positive");
-            elems = std.math.mul(u64, elems, @intCast(d)) catch return fail(r, backend, .shape_exceeds_limit, "shape element count overflows");
-            if (elems > op_contract.index_limit) return fail(r, backend, .shape_exceeds_limit, "shape element count exceeds the 32-bit kernel index limit");
-        }
-    }
-    return null;
-}
-
-/// Validate every model requirement against a backend and math order, returning the first
-/// unsupported `(layer, op, reason, backend, detail)` without touching a device or allocating.
+/// Validate every model requirement against the frozen built-in kernel registry for `backend`
+/// and `order`, returning the first unsupported `(layer, op, reason, backend, detail)` without
+/// touching a GPU device.
 pub fn preflight(backend: qs.BackendKind, order: qs.MathOrder, required: []const Requirement) ?PreflightError {
-    for (required) |r| {
-        if (preflightOne(backend, order, r)) |err| return err;
-    }
-    return null;
+    return preflight_mod.preflightBuiltin(backend, order, required);
 }
 
 /// Compatibility wrapper: index of the first unsupported requirement, or `null` when all pass.
 pub fn firstUnsupported(backend: qs.BackendKind, order: qs.MathOrder, required: []const Requirement) ?usize {
     for (required, 0..) |r, i| {
-        if (preflightOne(backend, order, r) != null) return i;
+        if (preflight_mod.preflightBuiltin(backend, order, &.{r}) != null) return i;
     }
     return null;
 }

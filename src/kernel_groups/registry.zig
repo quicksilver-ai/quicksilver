@@ -21,6 +21,7 @@
 
 const std = @import("std");
 pub const devmatch = @import("devmatch");
+pub const op_contract = @import("op_contract");
 const types = @import("../types.zig");
 const backend_mod = @import("../backend/backend.zig");
 
@@ -42,15 +43,45 @@ pub const ContractVersion = struct {
     }
 };
 
+/// Distinguishes executable kernels from declarative capability-only preflight records.
+/// `resolve()` only admits `.dispatchable` entries and refuses `.capability_only` entries.
+pub const EntryKind = enum {
+    dispatchable,
+    capability_only,
+};
+
+/// Pure-value capability bitsets attached to a registered kernel entry (zero defaults).
+/// Every field fails closed on empty/zero:
+/// - `dtypes`: `op_contract.DTypeSet` (empty rejects every dtype; `DTypeSet.any` accepts all)
+/// - `math_orders_mask`: bitmask over `MathOrder` (0 rejects every math order)
+/// - `weight_formats_mask`: bitmask over `QuantFormat` (0 accepts `weight_format == null` only)
+/// - `state_modes_mask`: bitmask over `llm.StateMode` (0 rejects every state mode)
+pub const KernelCapabilities = struct {
+    dtypes: op_contract.DTypeSet,
+    math_orders_mask: u8,
+    weight_formats_mask: u16,
+    state_modes_mask: u8,
+};
+
+/// Value-only result returned by zero-allocation `ext.Registry.probeKernel`.
+/// Holds no pointers into registry storage and is safe to inspect after dropping the reader lease.
+pub const ProbeResult = struct {
+    contract_version: ContractVersion,
+    capabilities: KernelCapabilities,
+};
+
 /// Borrowed descriptor passed to `ext.Registry.registerKernel` while `.building`.
 /// All strings, targets, and `KernelBundle` byte slices are deep-copied on registration.
+/// Zero default values: callers must explicitly declare `kind` and `capabilities`.
 pub const KernelDescriptor = struct {
     op_id: []const u8,
     contract_version: ContractVersion,
     backend: BackendKind,
     group_name: []const u8,
     entry: devmatch.Entry,
+    kind: EntryKind,
     bundle: KernelBundle,
+    capabilities: KernelCapabilities,
 };
 
 /// Single op requested during load-time `DispatchTable` resolution.
@@ -88,6 +119,7 @@ pub const ResolvedKernel = struct {
     contract_version: ContractVersion,
     backend: BackendKind,
     bundle: KernelBundle,
+    capabilities: KernelCapabilities,
     pinned: bool,
     preflight_vetoes: u32,
 };
@@ -102,6 +134,10 @@ pub fn validateIdent(raw: []const u8) Error!void {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len != raw.len) return Error.InvalidShape;
     if (std.mem.indexOfScalar(u8, raw, 0) != null) return Error.InvalidShape;
+}
+
+pub fn checkOpId(raw: []const u8) Error!void {
+    return validateIdent(raw);
 }
 
 pub fn checkDescriptor(desc: KernelDescriptor, comptime ErrSlot: type) Error!void {
@@ -126,6 +162,18 @@ pub fn checkDescriptor(desc: KernelDescriptor, comptime ErrSlot: type) Error!voi
             ErrSlot.setFmt("registerKernel '{s}': invalid fallback name '{s}'", .{ desc.op_id, fb });
             return Error.InvalidShape;
         };
+    }
+    if (desc.kind == .capability_only) {
+        if (desc.bundle.msl_source != null or
+            desc.bundle.metallib_binary != null or
+            desc.bundle.cuda_source != null or
+            desc.bundle.ptx_source != null or
+            desc.bundle.hip_source != null or
+            desc.bundle.hsaco_binary != null)
+        {
+            ErrSlot.setFmt("registerKernel '{s}': capability_only entry must not carry kernel source or binary", .{desc.op_id});
+            return Error.InvalidShape;
+        }
     }
     desc.entry.target.validate() catch |err| {
         ErrSlot.setFmt(
@@ -254,6 +302,7 @@ pub const OwnedResolvedKernel = struct {
         entry_name: []const u8,
         contract_version: ContractVersion,
         bundle: KernelBundle,
+        capabilities: KernelCapabilities,
         pinned: bool,
         preflight_vetoes: u32,
     ) Allocator.Error!OwnedResolvedKernel {
@@ -281,6 +330,7 @@ pub const OwnedResolvedKernel = struct {
                 .contract_version = contract_version,
                 .backend = backend,
                 .bundle = owned_bundle.asBundle(),
+                .capabilities = capabilities,
                 .pinned = pinned,
                 .preflight_vetoes = preflight_vetoes,
             },
