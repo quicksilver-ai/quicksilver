@@ -7099,6 +7099,49 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
     }
 }
 
+test "#348: loadFromFileWithDigest hashes exact parsed bytes and prepareWithRecipeDigests never reopens recipe" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const resolution = @import("resolution.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text =
+        \\recipe:
+        \\  name: single-open
+        \\target:
+        \\  endpoint: cpu
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.yaml", .data = text });
+    const r_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/r.yaml", .{&tmp.sub_path});
+    defer alloc.free(r_path);
+
+    var loaded = try recipe.Recipe.loadFromFileWithDigest(alloc, io, r_path);
+    defer loaded.recipe.deinit();
+    const expected_hex = fsopen.sha256BytesHex(text);
+    try std.testing.expectEqualSlices(u8, &expected_hex, &loaded.sha256);
+
+    // Delete the recipe file on disk; resolution.prepareWithRecipeDigests must still succeed
+    // using the exact parsed bytes' digest with zero second open (#348).
+    try tmp.dir.deleteFile(io, "r.yaml");
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: single-open-app
+        \\  version: 0.1.0
+        \\
+    );
+    defer m.deinit();
+
+    const got = try resolution.prepareWithRecipeDigests(&m, &.{loaded.sha256});
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(&expected_hex);
+    var expected_digest: [32]u8 = undefined;
+    h.final(&expected_digest);
+    try std.testing.expectEqualSlices(u8, &expected_digest, &got);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);

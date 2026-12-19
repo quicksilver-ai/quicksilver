@@ -709,13 +709,13 @@ fn valueToStringAlloc(a: Allocator, v: *const qsyaml.Node) ![]u8 {
 
 fn resolveRelativeToRecipe(allocator: Allocator, io: ?std.Io, recipe_path: ?[]const u8, raw_rel: []const u8) ![]u8 {
     if (!manifest.isSafeRelPath(raw_rel)) return error.InvalidPatch;
-    if (io != null) {
+    if (io) |io_val| {
         if (recipe_path) |rp| {
             if (std.mem.lastIndexOfScalar(u8, rp, '/')) |slash| {
                 const dir = rp[0..slash];
                 if (dir.len > 0) {
                     const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, raw_rel });
-                    if (fsopen.statFollow(allocator, fsopen.CWD, candidate)) |_| {
+                    if (std.Io.Dir.cwd().statFile(io_val, candidate, .{})) |_| {
                         return candidate;
                     } else |_| {
                         allocator.free(candidate);
