@@ -791,6 +791,18 @@ SH
     fail "F07j CI=true --verify installs and verifies" "out=$out7j expected=$expected7j env=$(cat "$GH_ENV_FILE") err=$(cat "$TMP/t7j.err" 2>/dev/null)"
   fi
 
+  # CI=true --verify-only must NEVER download MetalToolchain or mutate GITHUB_ENV when toolchain is absent (rc=3).
+  rm -f "$DL_STATE"
+  GH_ENV_VO="$TMP/github-env-vo"
+  : > "$GH_ENV_VO"
+  rc7j2=0
+  out7j2="$(CI=true GITHUB_ENV="$GH_ENV_VO" PATH="$DL_BIN:/usr/bin:/bin" bash "$FX_PRESENT_XCODE/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/t7j2.err")" || rc7j2=$?
+  if [ "$rc7j2" -eq 3 ] && [ ! -f "$DL_STATE" ] && [ ! -s "$GH_ENV_VO" ] && [ -z "$out7j2" ]; then
+    pass "F07j2 CI=true --verify-only fails closed (rc=3) without downloading or mutating GITHUB_ENV"
+  else
+    fail "F07j2 CI=true --verify-only must not download or mutate GITHUB_ENV" "rc=$rc7j2 dl=$( [ -f "$DL_STATE" ] && echo yes || echo no ) env=$(cat "$GH_ENV_VO") out=$out7j2 err=$(cat "$TMP/t7j2.err" 2>/dev/null)"
+  fi
+
   # Host with no xcode-metal-toolchain row must return exit 3 (absent), not exit 2.
   FX_OTHER_HOST="$(make_pins_fixture other-metal-host)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\tOtherOS-other\txcode-metal-toolchain\t/Applications/Xcode_27.2.app/Contents/Developer\t32023.921,32023.922\n' \
@@ -801,6 +813,13 @@ SH
     pass "F07l --verify metal-toolchain on host without Metal row returns exit 3 (absent)"
   else
     fail "F07l host without Metal row must return rc=3" "rc=$rc7l out=$out7l"
+  fi
+  rc7l2=0
+  out7l2="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" bash "$FX_OTHER_HOST/fetch-pinned.sh" --verify-only metal-toolchain 2>&1)" || rc7l2=$?
+  if [ "$rc7l2" -eq 3 ]; then
+    pass "F07l2 --verify-only metal-toolchain on host without Metal row returns exit 3 (absent)"
+  else
+    fail "F07l2 --verify-only host without Metal row must return rc=3" "rc=$rc7l2 out=$out7l2"
   fi
 
   # Tool path containing a tab or newline must be refused (rc 1) before printing tab-separated fields.

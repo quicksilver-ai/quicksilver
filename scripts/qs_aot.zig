@@ -18,6 +18,184 @@ const MathFlagKind = enum {
     legacy_fast_math,
 };
 
+fn parseMathFlagKind(s: []const u8) !MathFlagKind {
+    if (std.mem.eql(u8, s, "fmetal_math_mode")) return .fmetal_math_mode;
+    if (std.mem.eql(u8, s, "fmath_mode")) return .fmath_mode;
+    if (std.mem.eql(u8, s, "legacy_fast_math")) return .legacy_fast_math;
+    return error.InvalidToolchainStamp;
+}
+
+fn parseBool01(s: []const u8) !bool {
+    if (std.mem.eql(u8, s, "1")) return true;
+    if (std.mem.eql(u8, s, "0")) return false;
+    return error.InvalidToolchainStamp;
+}
+
+fn serializeToolchainStamp(allocator: std.mem.Allocator, tc: Toolchain) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "metal_bin={s}\nmetallib_bin={s}\nadmitted_version={s}\ncompiler_version={s}\nmath_flag_kind={s}\nmetal32_needs_min_os={d}\nhas_metal4={d}\nmetal4_needs_min_os={d}\n",
+        .{
+            tc.metal_bin,
+            tc.metallib_bin,
+            tc.admitted_version,
+            tc.compiler_version,
+            @tagName(tc.math_flag_kind),
+            @intFromBool(tc.metal32_needs_min_os),
+            @intFromBool(tc.has_metal4),
+            @intFromBool(tc.metal4_needs_min_os),
+        },
+    );
+}
+
+fn parseToolchainStamp(allocator: std.mem.Allocator, content: []const u8) !Toolchain {
+    var metal_bin: ?[]const u8 = null;
+    var metallib_bin: ?[]const u8 = null;
+    var admitted_version: ?[]const u8 = null;
+    var compiler_version: ?[]const u8 = null;
+    var math_flag_kind: ?MathFlagKind = null;
+    var metal32_needs_min_os: ?bool = null;
+    var has_metal4: ?bool = null;
+    var metal4_needs_min_os: ?bool = null;
+
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return error.InvalidToolchainStamp;
+        const key = line[0..eq];
+        const val = line[eq + 1 ..];
+        if (std.mem.eql(u8, key, "metal_bin")) {
+            metal_bin = val;
+        } else if (std.mem.eql(u8, key, "metallib_bin")) {
+            metallib_bin = val;
+        } else if (std.mem.eql(u8, key, "admitted_version")) {
+            admitted_version = val;
+        } else if (std.mem.eql(u8, key, "compiler_version")) {
+            compiler_version = val;
+        } else if (std.mem.eql(u8, key, "math_flag_kind")) {
+            math_flag_kind = try parseMathFlagKind(val);
+        } else if (std.mem.eql(u8, key, "metal32_needs_min_os")) {
+            metal32_needs_min_os = try parseBool01(val);
+        } else if (std.mem.eql(u8, key, "has_metal4")) {
+            has_metal4 = try parseBool01(val);
+        } else if (std.mem.eql(u8, key, "metal4_needs_min_os")) {
+            metal4_needs_min_os = try parseBool01(val);
+        } else {
+            return error.InvalidToolchainStamp;
+        }
+    }
+
+    const mb = metal_bin orelse return error.InvalidToolchainStamp;
+    const mlb = metallib_bin orelse return error.InvalidToolchainStamp;
+    const av = admitted_version orelse return error.InvalidToolchainStamp;
+    const cv = compiler_version orelse return error.InvalidToolchainStamp;
+    if (mb.len == 0 or mlb.len == 0 or av.len == 0 or cv.len == 0) return error.InvalidToolchainStamp;
+
+    const mb_dup = try allocator.dupe(u8, mb);
+    errdefer allocator.free(mb_dup);
+    const mlb_dup = try allocator.dupe(u8, mlb);
+    errdefer allocator.free(mlb_dup);
+    const av_dup = try allocator.dupe(u8, av);
+    errdefer allocator.free(av_dup);
+    const cv_dup = try allocator.dupe(u8, cv);
+
+    return .{
+        .metal_bin = mb_dup,
+        .metallib_bin = mlb_dup,
+        .admitted_version = av_dup,
+        .compiler_version = cv_dup,
+        .math_flag_kind = math_flag_kind orelse return error.InvalidToolchainStamp,
+        .metal32_needs_min_os = metal32_needs_min_os orelse return error.InvalidToolchainStamp,
+        .has_metal4 = has_metal4 orelse return error.InvalidToolchainStamp,
+        .metal4_needs_min_os = metal4_needs_min_os orelse return error.InvalidToolchainStamp,
+    };
+}
+
+fn freeToolchain(allocator: std.mem.Allocator, tc: Toolchain) void {
+    allocator.free(tc.metal_bin);
+    allocator.free(tc.metallib_bin);
+    allocator.free(tc.admitted_version);
+    allocator.free(tc.compiler_version);
+}
+
+fn tableNeedsMetal4() bool {
+    for (metal_units.units) |u| {
+        if (u.aot == .precompiled and u.metal_std == .metal4_0) return true;
+    }
+    return false;
+}
+
+fn runToolchainIdMode(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    init: std.process.Init,
+    stamp_path: []const u8,
+    fetch_pinned_path: []const u8,
+) !void {
+    const parent_path = std.fs.path.dirname(stamp_path) orelse ".";
+    try std.Io.Dir.cwd().createDirPath(io, parent_path);
+    var parent_dir = try std.Io.Dir.cwd().openDir(io, parent_path, .{});
+    defer parent_dir.close(io);
+
+    const stamp_base = std.fs.path.basename(stamp_path);
+
+    var env_map = try init.environ_map.clone(gpa);
+    defer env_map.deinit();
+    _ = env_map.swapRemove("MACOSX_DEPLOYMENT_TARGET");
+
+    const verified = verifyToolchain(gpa, io, fetch_pinned_path, &env_map) catch {
+        parent_dir.deleteFile(io, stamp_base) catch {};
+        return error.ReportedFailure;
+    };
+    defer gpa.free(verified.metal);
+    defer gpa.free(verified.metallib);
+    defer gpa.free(verified.admitted);
+    defer gpa.free(verified.compiler);
+
+    const tmp_rel = ".qs_aot_tc_probe";
+    parent_dir.deleteTree(io, tmp_rel) catch {};
+    try parent_dir.createDir(io, tmp_rel, .default_dir);
+    defer parent_dir.deleteTree(io, tmp_rel) catch {};
+    var tmp_dir = try parent_dir.openDir(io, tmp_rel, .{});
+    defer tmp_dir.close(io);
+    const tmp_dir_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ parent_path, tmp_rel });
+    defer gpa.free(tmp_dir_path);
+
+    const tc = probeToolchain(
+        gpa,
+        io,
+        &env_map,
+        tmp_dir,
+        tmp_dir_path,
+        verified.metal,
+        verified.metallib,
+        verified.admitted,
+        verified.compiler,
+        tableNeedsMetal4(),
+    ) catch {
+        parent_dir.deleteFile(io, stamp_base) catch {};
+        return error.ReportedFailure;
+    };
+
+    const stamp_bytes = try serializeToolchainStamp(gpa, tc);
+    defer gpa.free(stamp_bytes);
+
+    // Keep existing file untouched when byte-identical so Zig's downstream Run cache hits cleanly.
+    if (parent_dir.readFileAlloc(io, stamp_base, gpa, .limited(64 * 1024))) |existing| {
+        defer gpa.free(existing);
+        if (std.mem.eql(u8, existing, stamp_bytes)) return;
+    } else |_| {}
+
+    const tmp_stamp_name = ".toolchain_id.txt.tmp";
+    {
+        var f = try parent_dir.createFile(io, tmp_stamp_name, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, stamp_bytes);
+    }
+    try parent_dir.rename(tmp_stamp_name, parent_dir, stamp_base, io);
+}
+
 const Toolchain = struct {
     metal_bin: []const u8,
     metallib_bin: []const u8,
@@ -416,8 +594,16 @@ fn runMain(init: std.process.Init) !void {
     defer it.deinit();
     while (it.next()) |a| try args.append(gpa, a);
 
+    if (args.items.len >= 2 and std.mem.eql(u8, args.items[1], "--toolchain-id")) {
+        if (args.items.len != 4) {
+            std.debug.print("usage: qs-aot --toolchain-id <stamp_file> <fetch_pinned_sh>\n", .{});
+            return error.UsageFailure;
+        }
+        return runToolchainIdMode(gpa, io, init, args.items[2], args.items[3]);
+    }
+
     if (args.items.len < 3) {
-        std.debug.print("usage: qs-aot <out_dir> <fetch_pinned_sh> [--toolchain-env <id>] [--test-unit <name>:<mode>:<std>:<file>]...\n", .{});
+        std.debug.print("usage: qs-aot <out_dir> <fetch_pinned_sh> [--toolchain-id-file <stamp_file>] [--test-unit <name>:<mode>:<std>:<file>]...\n", .{});
         return error.UsageFailure;
     }
 
@@ -436,11 +622,13 @@ fn runMain(init: std.process.Init) !void {
         test_specs.deinit(gpa);
     }
 
+    var tc_stamp_path: ?[]const u8 = null;
     var ai: usize = 3;
     while (ai < args.items.len) : (ai += 1) {
-        if (std.mem.eql(u8, args.items[ai], "--toolchain-env")) {
+        if (std.mem.eql(u8, args.items[ai], "--toolchain-id-file")) {
             if (ai + 1 >= args.items.len) return error.UsageFailure;
             ai += 1;
+            tc_stamp_path = args.items[ai];
         } else if (std.mem.eql(u8, args.items[ai], "--test-unit")) {
             if (ai + 1 >= args.items.len) {
                 std.debug.print("[qs-aot] ERROR: --test-unit requires <name>:<mode>:<std>:<file>\n", .{});
@@ -534,15 +722,6 @@ fn runMain(init: std.process.Init) !void {
     defer env_map.deinit();
     _ = env_map.swapRemove("MACOSX_DEPLOYMENT_TARGET");
 
-    const verified = verifyToolchain(gpa, io, fetch_pinned_path, &env_map) catch {
-        cleanupPartialOut(io, out_dir, jobs.items);
-        return error.ReportedFailure;
-    };
-    defer gpa.free(verified.metal);
-    defer gpa.free(verified.metallib);
-    defer gpa.free(verified.admitted);
-    defer gpa.free(verified.compiler);
-
     // Create scratch subdir inside out_dir for .metal/.air intermediates; always remove on exit.
     const tmp_rel = ".qs_aot_tmp";
     out_dir.deleteTree(io, tmp_rel) catch {};
@@ -553,21 +732,52 @@ fn runMain(init: std.process.Init) !void {
     const tmp_dir_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ out_dir_path, tmp_rel });
     defer gpa.free(tmp_dir_path);
 
-    const tc = probeToolchain(
-        gpa,
-        io,
-        &env_map,
-        tmp_dir,
-        tmp_dir_path,
-        verified.metal,
-        verified.metallib,
-        verified.admitted,
-        verified.compiler,
-        need_metal4,
-    ) catch {
-        cleanupPartialOut(io, out_dir, jobs.items);
-        return error.ReportedFailure;
+    const tc: Toolchain = if (tc_stamp_path) |sp| blk: {
+        const stamp_bytes = std.Io.Dir.cwd().readFileAlloc(io, sp, gpa, .limited(64 * 1024)) catch {
+            std.debug.print("[qs-aot] ERROR: failed to read toolchain stamp '{s}'\n", .{sp});
+            cleanupPartialOut(io, out_dir, jobs.items);
+            return error.ReportedFailure;
+        };
+        defer gpa.free(stamp_bytes);
+        const parsed = parseToolchainStamp(gpa, stamp_bytes) catch {
+            std.debug.print("[qs-aot] ERROR: malformed toolchain stamp '{s}'\n", .{sp});
+            cleanupPartialOut(io, out_dir, jobs.items);
+            return error.ReportedFailure;
+        };
+        if (need_metal4 and !parsed.has_metal4) {
+            std.debug.print("[qs-aot] ERROR: toolchain stamp '{s}' reports no Metal 4 SDK (refusing silent Metal 3.2 fallback)\n", .{sp});
+            freeToolchain(gpa, parsed);
+            cleanupPartialOut(io, out_dir, jobs.items);
+            return error.ReportedFailure;
+        }
+        break :blk parsed;
+    } else blk: {
+        const verified = verifyToolchain(gpa, io, fetch_pinned_path, &env_map) catch {
+            cleanupPartialOut(io, out_dir, jobs.items);
+            return error.ReportedFailure;
+        };
+        const probed = probeToolchain(
+            gpa,
+            io,
+            &env_map,
+            tmp_dir,
+            tmp_dir_path,
+            verified.metal,
+            verified.metallib,
+            verified.admitted,
+            verified.compiler,
+            need_metal4,
+        ) catch {
+            gpa.free(verified.metal);
+            gpa.free(verified.metallib);
+            gpa.free(verified.admitted);
+            gpa.free(verified.compiler);
+            cleanupPartialOut(io, out_dir, jobs.items);
+            return error.ReportedFailure;
+        };
+        break :blk probed;
     };
+    defer freeToolchain(gpa, tc);
 
     var wctx: WorkerCtx = .{
         .allocator = gpa,
@@ -626,6 +836,7 @@ fn runMain(init: std.process.Init) !void {
         \\    math_mode: c_int,
         \\    metallib: []const u8,
         \\};
+        \\pub const precompile_enabled: bool = true;
         \\pub const entries = [_]Entry{
         \\
     );

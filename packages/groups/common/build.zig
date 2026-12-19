@@ -59,11 +59,20 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const smoke_msl_mod = b.addModule("quickgroup_common_smoke_msl", .{
+        .root_source_file = b.path("smoke_msl.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = hdr_mod }},
+    });
     const mod = b.addModule("quickgroup_common", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = hdr_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = hdr_mod },
+            .{ .name = "quickgroup_common_smoke_msl", .module = smoke_msl_mod },
+        },
     });
     mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("include/qs_smoke_kernel.qk.hpp") });
     mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = ptx_out });

@@ -9526,12 +9526,19 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
     const kg_formats = @import("quickgroup_formats");
+    const precompiled_metallibs = @import("precompiled_metallibs");
+
+    // Skip explicitly ONLY when built with -Dprecompile-metal=false; never silently pass on missing metallibs.
+    if (!precompiled_metallibs.precompile_enabled) return error.SkipZigTest;
 
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    // Skip only when built explicitly with -Dprecompile-metal=false.
-    if (qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") == null) return;
+    // Every declared unit must have non-null embedded metallib bytes (including all Metal 4 NAX units).
+    for (qs.metal_units.units) |u| {
+        if (u.aot != .precompiled) continue;
+        try std.testing.expect(qs.backend.metal.precompiledMetallibBytes(u.name) != null);
+    }
 
     const mc = qs.backend.metal.c;
     const misses_before = mc.qs_library_precompiled_miss_count();
