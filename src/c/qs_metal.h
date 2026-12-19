@@ -122,11 +122,6 @@ QS_HIDDEN uint64_t qs_shared_event_value(void* ev);
 QS_HIDDEN void qs_shared_event_signal_cpu(void* ev, uint64_t value);
 QS_HIDDEN int qs_shared_event_notify(void* ev, uint64_t value, QsEventNotifyFn fn, void* ctx);
 
-QS_HIDDEN void* qs_fence_create(void* dev);
-QS_HIDDEN void qs_fence_release(void* fence);
-QS_HIDDEN void qs_encoder_wait_fence(void* enc, void* fence);
-QS_HIDDEN void qs_encoder_update_fence(void* enc, void* fence);
-
 QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained);
 QS_HIDDEN int qs_cmdbuf_wait_shared_event(void* cb, void* shared_event, uint64_t value);
 QS_HIDDEN int qs_cmdbuf_signal_shared_event(void* cb, void* shared_event, uint64_t value);

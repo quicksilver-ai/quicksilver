@@ -1374,7 +1374,6 @@ test "gpu: mlx_async_eval coalescing preserves exact host readback flush semanti
 
 test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx_full/mlx_pad + ensureHostReadable 0-ULP vs serial" {
     const m = qs.mlx;
-    defer m.setConcurrentEncoderOverride(null);
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1429,11 +1428,10 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             st: m.mlx_stream,
         ) !RunResult {
             try m.syncAll();
-            m.setConcurrentEncoderOverride(concurrent_mode);
 
             var ds = m.NativeDirectSession.init();
             defer ds.deinit();
-            try ds.begin(null);
+            try ds.beginWithOptions(null, concurrent_mode);
 
             // 1. Four independent parallel dispatches (zero barriers between them in concurrent mode!).
             var br1 = m.mlx_array_new();
@@ -1568,7 +1566,6 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
 
 test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" {
     const m = qs.mlx;
-    defer m.setConcurrentEncoderOverride(null);
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1680,11 +1677,10 @@ test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP
     defer _ = m.mlx_array_free(ref_state);
     _ = m.mlx_array_set(&ref_state, s0_arr);
 
-    m.setConcurrentEncoderOverride(false);
     for (0..3) |round| {
         var ds = m.NativeDirectSession.init();
         defer ds.deinit();
-        try ds.begin(null);
+        try ds.beginWithOptions(null, false);
 
         var nx = m.mlx_array_new();
         defer _ = m.mlx_array_free(nx);
@@ -2824,7 +2820,7 @@ test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
     }
 }
 
-test "gpu: NAX int8->int32 Q4-G64 accumulator boundary & L2 swizzle 0-ULP invariance" {
+test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!ctx.dev.info.supportsNax()) return;
@@ -2833,7 +2829,7 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary & L2 swizzle 0-ULP invari
     defer arena.deinit();
 
     // Large enough to trigger `qmm_int_nax` (M >= 32, 2*tiles >= 3*cores on M5 Ultra: M=520 -> tiles_m=9,
-    // N=1024 -> tiles_n=16, 144 tiles; non-divisible tiles_m=9 also exercises the swz=2 padded-tile guard).
+    // N=1024 -> tiles_n=16, 144 tiles).
     const M: u32 = 520;
     const N: u32 = 1024;
     const K: u32 = 512;
@@ -2844,8 +2840,7 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary & L2 swizzle 0-ULP invari
     const w_q = try arena.allocTensor(&.{ @intCast(N), @intCast(k_words) }, .uint32);
     const scales = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
     const biases = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
-    const y_swz0 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-    const y_swz2 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+    const y = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
     const scratch_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset);
     const scratch = try arena.allocTensor(&.{@intCast(@max(scratch_bytes, 4096))}, .uint8);
 
@@ -2872,20 +2867,14 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary & L2 swizzle 0-ULP invari
         }
     }
 
-    defer qs.mlx_nax_qmm.setQmmSwizzleOverrideForTest(null);
-    inline for (.{ .{ @as(u32, 0), y_swz0 }, .{ @as(u32, 2), y_swz2 } }) |pair| {
-        qs.mlx_nax_qmm.setQmmSwizzleOverrideForTest(pair[0]);
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, pair[1], M, N, K, scratch);
-        enc.end();
-        _ = try cb.commitAndWait();
-    }
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y, M, N, K, scratch, .auto);
+    enc.end();
+    _ = try cb.commitAndWait();
 
-    // 1) L2 tile swizzle must be 100% 0-ULP bit-for-bit identical to unswizzled.
-    try std.testing.expectEqualSlices(u16, y_swz0.hostSlice(u16).?, y_swz2.hostSlice(u16).?);
-    // 2) Boundary check: row 0 x col 0 = 512 * (127 * 15) = 975,360 (exact, zero INT32 saturation/truncation).
-    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y_swz0.hostSlice(u16).?[0]);
+    // Boundary check: row 0 x col 0 = 512 * (127 * 15) = 975,360 (exact, zero INT32 saturation/truncation).
+    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y.hostSlice(u16).?[0]);
 }
 
 test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 0-ULP exact" {
@@ -3417,7 +3406,6 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
         for (scales.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.01, 0.25));
         for (biases.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
 
-        defer qs.mlx_nax_qmm.setQmmBm128OverrideForTest(null);
         for ([_]u32{ 256, 133, 193 }) |M| {
             const x = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
             const y64 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
@@ -3428,19 +3416,17 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
             const sb = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset);
             const scratch = try arena.allocTensor(&.{@intCast(@max(sb, 4096))}, .uint8);
 
-            qs.mlx_nax_qmm.setQmmBm128OverrideForTest(false);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y64, M, N, K, scratch);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y64, M, N, K, scratch, .bm64);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            qs.mlx_nax_qmm.setQmmBm128OverrideForTest(true);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y128, M, N, K, scratch);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y128, M, N, K, scratch, .bm128);
                 enc.end();
                 _ = try cb.commitAndWait();
             }

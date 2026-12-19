@@ -62,58 +62,11 @@ const QsMlxQmmParams = extern struct {
     tiles_n: i32 = 0,
 };
 
-var g_qmm_swizzle_override: std.atomic.Value(i8) = .init(-1);
-var g_qmm_swizzle_env: std.atomic.Value(i8) = .init(-1);
-var g_qmm_bm128_override: std.atomic.Value(i8) = .init(-1);
-var g_qmm_bm128_env: std.atomic.Value(i8) = .init(-1);
-
-fn qmmBm128EnvEnabled() bool {
-    var v = g_qmm_bm128_env.load(.acquire);
-    if (v < 0) {
-        // Default ON for M>=128, tiles_n>=128 (N>=8192): A/B-verified 0-ULP on M5 Ultra
-        // (+79 tok/s at B=64 W=4 on wide DFlash2 gate_up N=12288; 3/3 exact SHA on p01/p14/p21).
-        v = 1;
-        if (std.c.getenv("QUICKSILVER_QMM_BM128")) |p| {
-            const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-            if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) v = 0;
-        }
-        g_qmm_bm128_env.store(v, .release);
-    }
-    return v != 0;
-}
-
-pub fn setQmmSwizzleOverrideForTest(val: ?u32) void {
-    g_qmm_swizzle_override.store(if (val) |v| @intCast(@min(v, 3)) else -1, .release);
-}
-
-pub fn setQmmBm128OverrideForTest(val: ?bool) void {
-    g_qmm_bm128_override.store(if (val) |v| (if (v) 1 else 0) else -1, .release);
-}
-
-fn resolveQmmSwizzleLog(tiles_m: u32, tiles_n: u32) u32 {
-    if (tiles_m <= 1 or tiles_n <= 1) return 0;
-    const ovr = g_qmm_swizzle_override.load(.acquire);
-    const raw_log: u32 = if (ovr >= 0) @intCast(ovr) else blk: {
-        var env_v = g_qmm_swizzle_env.load(.acquire);
-        if (env_v < 0) {
-            env_v = 0;
-            if (std.c.getenv("QUICKSILVER_QMM_SWIZZLE")) |p| {
-                const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-                if (std.fmt.parseInt(u32, s, 10)) |v| {
-                    env_v = @intCast(@min(v, 3));
-                } else |_| {}
-            }
-            g_qmm_swizzle_env.store(env_v, .release);
-        }
-        break :blk @intCast(env_v);
-    };
-    if (raw_log == 0) return 0;
-    var s: u32 = raw_log;
-    while (s > 0 and (@as(u32, 1) << @intCast(s)) > tiles_m) {
-        s -= 1;
-    }
-    return s;
-}
+pub const QmmTileMode = enum {
+    auto,
+    bm64,
+    bm128,
+};
 
 const QsMlxQmmSplitKAccumParams = extern struct {
     k_partitions: i32,
@@ -171,24 +124,7 @@ pub fn gpuCoreCountForClass(dev_class: DeviceClass) u32 {
 }
 
 pub fn gpuCoreCount(dev: Device) u32 {
-    if (std.c.getenv("QS_GPU_CORES")) |raw| {
-        const s = std.mem.sliceTo(raw, 0);
-        if (std.fmt.parseInt(u32, s, 10)) |parsed| {
-            if (parsed > 0) return parsed;
-        } else |_| {}
-    }
     return gpuCoreCountForClass(detectDeviceClass(dev));
-}
-
-/// Matches MLX `config::get("MLX_ENABLE_INT8_QMM", 1)` (default enabled).
-pub fn int8QmmEnabled() bool {
-    if (std.c.getenv("MLX_ENABLE_INT8_QMM")) |raw| {
-        const s = std.mem.sliceTo(raw, 0);
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "FALSE")) {
-            return false;
-        }
-    }
-    return true;
 }
 
 /// Exact port of MLX `get_qmv_batch_limit(D=K, O=N, d)` (`quantized.cpp:89-147`).
@@ -438,7 +374,7 @@ pub fn scratchBytesNeeded(
     return scratchBytesNeededFor(
         detectDeviceClass(dev),
         dev.info.supportsNax(),
-        int8QmmEnabled(),
+        true,
         gpuCoreCount(dev),
         M,
         N,
@@ -741,15 +677,11 @@ fn dispatchQmmNaxStaged(
     const pso = try getPso(dev, cache, fn_name);
     const tiles_n: u32 = N / 64;
     const tiles_m: u32 = ceilDiv(M, 64);
-    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
-    const tile: u32 = @as(u32, 1) << @intCast(swz);
-    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
-    const grid_y = ceilDiv(tiles_m, tile);
     const params: QsMlxQmmParams = .{
         .K = @intCast(K),
         .N = @intCast(N),
         .M = @intCast(M),
-        .swizzle_log = @intCast(swz),
+        .swizzle_log = 0,
         .tiles_n = @intCast(tiles_n),
     };
     enc.setPipeline(pso);
@@ -759,7 +691,7 @@ fn dispatchQmmNaxStaged(
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
+    try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, 1 }, .{ 128, 1, 1 });
 }
 
 fn dispatchQmmNaxSplitK(
@@ -791,17 +723,13 @@ fn dispatchQmmNaxSplitK(
     const pso = try getPso(dev, cache, fn_name);
     const tiles_n: u32 = N / 64;
     const tiles_m: u32 = ceilDiv(M, 64);
-    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
-    const tile: u32 = @as(u32, 1) << @intCast(swz);
-    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
-    const grid_y = ceilDiv(tiles_m, tile);
     const params: QsMlxQmmParams = .{
         .K = @intCast(K),
         .N = @intCast(N),
         .M = @intCast(M),
         .k_partition_size = @intCast(K / split_k),
         .split_k_partition_stride = @as(i64, M) * @as(i64, N),
-        .swizzle_log = @intCast(swz),
+        .swizzle_log = 0,
         .tiles_n = @intCast(tiles_n),
     };
     enc.setPipeline(pso);
@@ -811,7 +739,7 @@ fn dispatchQmmNaxSplitK(
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensor(inter_view, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ grid_x, grid_y, split_k }, .{ 128, 1, 1 });
+    try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, split_k }, .{ 128, 1, 1 });
 
     // During ReplayGraph capture (`enc.recorder != null`), `replay.zig` tracks RAW dependency
     // on `inter_view` (written here, read-only in `dispatchSplitKAccum`) without a global fence.
@@ -846,15 +774,11 @@ fn dispatchQmmNaxTgp(
     const pso = try getPso(dev, cache, fn_name);
     const tiles_n: u32 = ceilDiv(N, 64);
     const tiles_m: u32 = ceilDiv(M, bm);
-    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
-    const tile: u32 = @as(u32, 1) << @intCast(swz);
-    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
-    const grid_y = ceilDiv(tiles_m, tile);
     const params: QsMlxQmmParams = .{
         .K = @intCast(K),
         .N = @intCast(N),
         .M = @intCast(M),
-        .swizzle_log = @intCast(swz),
+        .swizzle_log = 0,
         .tiles_n = @intCast(tiles_n),
     };
     enc.setPipeline(pso);
@@ -864,7 +788,7 @@ fn dispatchQmmNaxTgp(
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 32, 2, 2 });
+    try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, 1 }, .{ 32, 2, 2 });
 }
 
 fn dispatchQ4IntNax(
@@ -881,6 +805,7 @@ fn dispatchQ4IntNax(
     N: u32,
     K: u32,
     split_k: u32,
+    tile_mode: QmmTileMode,
 ) Error!void {
     const rows: usize = std.math.mul(usize, @as(usize, ceilDiv(M, 64)), 64) catch return Error.InvalidShape;
     const xq_raw = std.math.mul(usize, rows, @as(usize, K)) catch return Error.InvalidShape;
@@ -920,22 +845,18 @@ fn dispatchQ4IntNax(
         // 4.8-9.6 full waves on 80-core Ultra; keep BM=64 on narrow N=2048/2560 where 128-thread TGs
         // maintain 2x wave count and avoid tail-wave stalls (strictly 0-ULP bit-identical).
         const tiles_m128: u32 = ceilDiv(M, 128);
-        const bm128_ovr = g_qmm_bm128_override.load(.acquire);
-        const use_bm128 = if (bm128_ovr >= 0)
-            (bm128_ovr != 0)
-        else
-            qmmBm128EnvEnabled() and (M >= 128) and (tiles_n >= 128);
+        const use_bm128 = switch (tile_mode) {
+            .auto => (M >= 128) and (tiles_n >= 128),
+            .bm64 => false,
+            .bm128 => true,
+        };
         const tiles_m: u32 = if (use_bm128) tiles_m128 else ceilDiv(M, 64);
-        const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
-        const tile: u32 = @as(u32, 1) << @intCast(swz);
-        const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
-        const grid_y = ceilDiv(tiles_m, tile);
         const pso = try getPso(dev, cache, if (use_bm128) "qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16" else "qs_q4_g64_mlx_qmm_t_int_nax_bf16");
         const params: QsMlxQmmParams = .{
             .K = @intCast(K),
             .N = @intCast(N),
             .M = @intCast(M),
-            .swizzle_log = @intCast(swz),
+            .swizzle_log = 0,
             .tiles_n = @intCast(tiles_n),
         };
         enc.setPipeline(pso);
@@ -946,15 +867,11 @@ fn dispatchQ4IntNax(
         try enc.setTensorReadOnly(xs_view, 4);
         try enc.setTensor(y, 5);
         try enc.setValue(QsMlxQmmParams, &params, 6);
-        try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ if (use_bm128) 256 else 128, 1, 1 });
+        try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, 1 }, .{ if (use_bm128) 256 else 128, 1, 1 });
         return;
     }
 
     const tiles_m: u32 = ceilDiv(M, 64);
-    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
-    const tile: u32 = @as(u32, 1) << @intCast(swz);
-    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
-    const grid_y = ceilDiv(tiles_m, tile);
 
     const inter_view = try sliceScratchView(scratch, off_inter, inter_raw);
     const pso = try getPso(dev, cache, "qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16");
@@ -964,7 +881,7 @@ fn dispatchQ4IntNax(
         .M = @intCast(M),
         .k_partition_size = @intCast(K / split_k),
         .split_k_partition_stride = @as(i64, M) * @as(i64, N),
-        .swizzle_log = @intCast(swz),
+        .swizzle_log = 0,
         .tiles_n = @intCast(tiles_n),
     };
     enc.setPipeline(pso);
@@ -975,7 +892,7 @@ fn dispatchQ4IntNax(
     try enc.setTensorReadOnly(xs_view, 4);
     try enc.setTensor(inter_view, 5);
     try enc.setValue(QsMlxQmmParams, &params, 6);
-    try enc.dispatchThreadgroups(.{ grid_x, grid_y, split_k }, .{ 128, 1, 1 });
+    try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, split_k }, .{ 128, 1, 1 });
 
     if (enc.recorder == null) enc.memoryBarrierBuffers();
     try dispatchSplitKAccum(dev, cache, enc, inter_view, y, M, N, split_k);
@@ -1025,6 +942,7 @@ fn dispatchMlxQmmCommon(
     N: u32,
     K: u32,
     scratch_opt: ?Tensor,
+    tile_mode: QmmTileMode,
     comptime bits: u32,
 ) Error!void {
     try validateQmmInputs(x, w_q, scales, biases, y, M, N, K, bits);
@@ -1035,7 +953,7 @@ fn dispatchMlxQmmCommon(
     const details = selectDispatchPlanDetails(
         dev_class,
         dev.info.supportsNax(),
-        bits == 4 and int8QmmEnabled(),
+        bits == 4,
         cores,
         x.byte_offset,
         w_q.byte_offset,
@@ -1049,7 +967,7 @@ fn dispatchMlxQmmCommon(
     const needed = scratchBytesNeededFor(
         dev_class,
         dev.info.supportsNax(),
-        bits == 4 and int8QmmEnabled(),
+        bits == 4,
         cores,
         M,
         N,
@@ -1093,7 +1011,7 @@ fn dispatchMlxQmmCommon(
         .qmm_int_nax => {
             if (bits == 4) {
                 const scratch = scratch_opt orelse return Error.InvalidShape;
-                return dispatchQ4IntNax(dev, cache, enc, x, w_q, scales, biases, y, scratch, M, N, K, details.split_k);
+                return dispatchQ4IntNax(dev, cache, enc, x, w_q, scales, biases, y, scratch, M, N, K, details.split_k, tile_mode);
             }
             return dispatchQmmNaxStaged(dev, cache, enc, eff_x, w_q, scales, biases, y, M, N, K, bits);
         },
@@ -1122,8 +1040,9 @@ pub fn q4G64Mlx(
     N: u32,
     K: u32,
     scratch_opt: ?Tensor,
+    tile_mode: QmmTileMode,
 ) Error!void {
-    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, 4);
+    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, tile_mode, 4);
 }
 
 /// Exact `MathOrder.mlx` Q2-G64 dispatcher for ALL `M >= 1` (`qmv_quad`, `qmv_general`,
@@ -1143,7 +1062,7 @@ pub fn q2G64Mlx(
     K: u32,
     scratch_opt: ?Tensor,
 ) Error!void {
-    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, 2);
+    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, .auto, 2);
 }
 
 test "selectDispatchPlan matches MLX quantized.cpp on 80-core M5 Ultra" {
@@ -1175,7 +1094,7 @@ test "selectDispatchPlan matches MLX quantized.cpp on 80-core M5 Ultra" {
     try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 256, 2048, 10240, 4));
     try std.testing.expectEqual(@as(u32, 2), qmmIntNaxKPartitionsFor(80, 256, 2048, 10240));
 
-    // Q4-G64 with MLX_ENABLE_INT8_QMM=0 on M=2048 -> qmm_nax_staged!
+    // Q4-G64 with int8_enabled=false on M=2048 -> qmm_nax_staged!
     try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, false, 80, 0, 0, 0, 2048, 2048, 10240, 4));
 
     // Q2-G64 oracle shapes:
