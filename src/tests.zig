@@ -299,7 +299,11 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     const ks_safe = qs.PipelineCache.hashStaticKey(.metal, .msl, "src", "fn", .mlx_safe);
     try std.testing.expect(ks_safe != ks_fast and ks_safe != ks_prec and ks_prec != ks_fast);
 
-    // `ext.llm` transcendental bundle selects Metal-only `.mlx_safe` on Metal and `.precise` on CUDA.
+    // `ext.llm` bundles derive their Metal math mode directly from `backends.tsv` via `quickgroup_llm`,
+    // and fall back to `.precise` on non-Metal backends where `.mlx_safe` is refused.
+    const core_metal = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_combine_bf16");
+    try std.testing.expectEqual(qs.types.MathMode.precise, core_metal.math_mode);
+    try core_metal.preflight(.metal);
     const trans_metal = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
     try std.testing.expectEqual(qs.types.MathMode.mlx_safe, trans_metal.math_mode);
     try trans_metal.preflight(.metal);

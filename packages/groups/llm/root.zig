@@ -1,12 +1,69 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `quickgroup-llm` — Portable `.qk.hpp` `qs.llm` kernel group (single-owner source and ABI).
 
+const std = @import("std");
 const common_header = @import("quickgroup_common_header");
 
 pub const CORE_SOURCE: []const u8 = @embedFile("kernels/qs_llm_core.qk.hpp");
 pub const TRANSCENDENTAL_SOURCE: []const u8 = @embedFile("kernels/qs_llm_transcendental.qk.hpp");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
+
+/// Per-unit Metal math mode declared by `backends.tsv` (single owner for AOT and runtime).
+pub const UnitMathMode = enum {
+    precise,
+    mlx_safe,
+};
+
+pub const ManifestError = error{
+    MalformedManifest,
+    UnknownMathMode,
+    NonMetalMlxSafe,
+    DuplicateManifestEntry,
+    MissingManifestEntry,
+};
+
+/// Parses a `backends.tsv` manifest (`<rel_path>\t<backends>\t<math_mode>`) and returns the
+/// declared `UnitMathMode` for `target_rel_path`. Fails closed on malformed rows, duplicate
+/// entries, unknown modes, or `mlx_safe` paired with any non-Metal backend.
+pub fn lookupManifestMathMode(manifest: []const u8, target_rel_path: []const u8) ManifestError!UnitMathMode {
+    var found: ?UnitMathMode = null;
+    var lines = std.mem.splitScalar(u8, manifest, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const tab1 = std.mem.indexOfScalar(u8, line, '\t') orelse return error.MalformedManifest;
+        const rel = line[0..tab1];
+        const rest = line[tab1 + 1 ..];
+        const tab2 = std.mem.indexOfScalar(u8, rest, '\t') orelse return error.MalformedManifest;
+        const bes = rest[0..tab2];
+        const mm_str = rest[tab2 + 1 ..];
+        if (rel.len == 0 or bes.len == 0 or mm_str.len == 0) return error.MalformedManifest;
+        if (std.mem.indexOfScalar(u8, mm_str, '\t') != null) return error.MalformedManifest;
+        const mode: UnitMathMode = if (std.mem.eql(u8, mm_str, "precise"))
+            .precise
+        else if (std.mem.eql(u8, mm_str, "mlx_safe"))
+            .mlx_safe
+        else
+            return error.UnknownMathMode;
+        if (mode == .mlx_safe and !std.mem.eql(u8, bes, "metal")) return error.NonMetalMlxSafe;
+        if (std.mem.eql(u8, rel, target_rel_path)) {
+            if (found != null) return error.DuplicateManifestEntry;
+            found = mode;
+        }
+    }
+    return found orelse error.MissingManifestEntry;
+}
+
+pub const CORE_MATH_MODE: UnitMathMode = lookupManifestMathMode(
+    BACKENDS_MANIFEST,
+    "kernels/qs_llm_core.qk.hpp",
+) catch |err| @compileError("backends.tsv core math_mode error: " ++ @errorName(err));
+
+pub const TRANSCENDENTAL_MATH_MODE: UnitMathMode = lookupManifestMathMode(
+    BACKENDS_MANIFEST,
+    "kernels/qs_llm_transcendental.qk.hpp",
+) catch |err| @compileError("backends.tsv transcendental math_mode error: " ++ @errorName(err));
 
 /// Static compile-time assembled MSL translation units for `PipelineCache.getOrCompileBundle`.
 pub const CORE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, CORE_SOURCE);

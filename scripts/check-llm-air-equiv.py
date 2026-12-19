@@ -289,28 +289,62 @@ def extract_launch_tuple(zig_src: str, dispatch_fn: str, expected_param_bytes: i
     }
 
 
-def extract_compile_tuple(zig_src: str, metal_m_src: str, dispatch_fn: str) -> dict:
+def load_manifest_math_modes(repo_root: str) -> dict[str, str]:
+    """Read single-owner `backends.tsv` math modes keyed by `quickgroup_llm` constant names."""
+    path = os.path.join(repo_root, "packages/groups/llm/backends.tsv")
+    rel_to_const = {
+        "kernels/qs_llm_core.qk.hpp": "CORE_MATH_MODE",
+        "kernels/qs_llm_transcendental.qk.hpp": "TRANSCENDENTAL_MATH_MODE",
+    }
+    modes: dict[str, str] = {}
+    if not os.path.isfile(path):
+        return modes
+    for raw in read_text(path).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) >= 3 and cols[0] in rel_to_const:
+            modes[rel_to_const[cols[0]]] = cols[2]
+    return modes
+
+
+def extract_compile_tuple(
+    zig_src: str,
+    metal_m_src: str,
+    dispatch_fn: str,
+    manifest_modes: dict[str, str] | None = None,
+) -> dict:
     body = extract_zig_fn_body(zig_src, dispatch_fn)
     pm = re.search(r"(getLlmPso|getGroupLlmPso|getGroupLlmTranscendentalPso)\(", body)
     if pm:
         helper_body = extract_zig_fn_body(zig_src, pm.group(1))
     else:
         helper_body = body
-    mm = re.search(
-        r"\.math_mode\s*=\s*(?:if\s*\([^)]*==\s*\.metal\)\s*)?\.([a-zA-Z0-9_]+)",
-        helper_body,
-    )
-    if not mm:
+
+    def parse_mode(src: str) -> str | None:
+        m = re.search(
+            r"\.math_mode\s*=\s*(?:if\s*\([^)]*==\s*\.metal\)\s*)?\.([a-zA-Z0-9_]+)",
+            src,
+        )
+        if m:
+            return m.group(1)
+        rm = re.search(r"\.math_mode\s*=\s*resolveGroupMathMode\([^,]+,\s*kg_llm\.([A-Z0-9_]+)\)", src)
+        if rm:
+            cname = rm.group(1)
+            if not manifest_modes or cname not in manifest_modes:
+                raise KeyError(f"manifest math mode {cname} not found in backends.tsv")
+            return manifest_modes[cname]
+        return None
+
+    math_mode = parse_mode(helper_body)
+    if not math_mode:
         bm = re.search(r"(groupLlm[A-Za-z0-9_]*Bundle)\(", helper_body)
         if bm:
             helper_body = extract_zig_fn_body(zig_src, bm.group(1))
-            mm = re.search(
-                r"\.math_mode\s*=\s*(?:if\s*\([^)]*==\s*\.metal\)\s*)?\.([a-zA-Z0-9_]+)",
-                helper_body,
-            )
-    if not mm:
+            math_mode = parse_mode(helper_body)
+    if not math_mode:
         raise KeyError(f".math_mode not found for {dispatch_fn}")
-    math_mode = mm.group(1)
     # Extract actual MTLCompileOptions & MTLComputePipelineDescriptor flags from qs_metal.m.
     lang_ver = "detect_metal_version()" if "opts.languageVersion = lang_ver;" in metal_m_src else "unknown"
     preserve_inv = "YES" if "opts.preserveInvariance = YES" in metal_m_src else "default(NO)"
@@ -510,6 +544,7 @@ def main() -> int:
     cand_host_zig = read_text(os.path.join(args.repo_root, "src/ext/llm.zig"))
     base_metal_m = git_show(args.repo_root, baseline_sha, "src/c/qs_metal.m")
     cand_metal_m = read_text(os.path.join(args.repo_root, "src/c/qs_metal.m"))
+    cand_manifest_modes = load_manifest_math_modes(args.repo_root)
 
     hdr_src = read_text(os.path.join(args.repo_root, "packages/groups/common/include/qs_kernel.h"))
     unit_paths = {
@@ -540,7 +575,7 @@ def main() -> int:
             cand_defines: list[str] = []
             if fn_name in KERNEL_TO_HOST_DISPATCH:
                 dfn_pre, _ = KERNEL_TO_HOST_DISPATCH[fn_name]
-                if extract_compile_tuple(cand_host_zig, cand_metal_m, dfn_pre)["math_mode"] == "mlx_safe":
+                if extract_compile_tuple(cand_host_zig, cand_metal_m, dfn_pre, cand_manifest_modes)["math_mode"] == "mlx_safe":
                     cand_defines = ["-DQS_FP_CONTRACT_ON=1"]
             unit_key = (unit, tuple(cand_defines))
             for std in ("metal3.2", "metal4.0"):
@@ -563,7 +598,7 @@ def main() -> int:
                 # Compare launch geometry ignoring pso_helper name (getLlmPso -> getGroupLlm*Pso).
                 cand_l_cmp = {k: v for k, v in cand_launch.items() if k != "pso_helper"}
                 base_l_cmp = {k: v for k, v in base_launch.items() if k != "pso_helper"}
-                cand_compile = extract_compile_tuple(cand_host_zig, cand_metal_m, dfn)
+                cand_compile = extract_compile_tuple(cand_host_zig, cand_metal_m, dfn, cand_manifest_modes)
                 base_compile = extract_compile_tuple(base_host_zig, base_metal_m, dfn)
                 extra_info = f" | {format_launch(cand_launch)} | {format_compile(cand_compile)}"
                 if base_l_cmp != cand_l_cmp:

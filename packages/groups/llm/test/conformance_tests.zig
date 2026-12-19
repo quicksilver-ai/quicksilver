@@ -74,10 +74,23 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
     }
     try std.testing.expect(seen_core);
     try std.testing.expect(seen_trans);
+    try std.testing.expectEqual(kg_llm.UnitMathMode.precise, kg_llm.CORE_MATH_MODE);
+    try std.testing.expectEqual(kg_llm.UnitMathMode.mlx_safe, kg_llm.TRANSCENDENTAL_MATH_MODE);
     try std.testing.expectEqual(u_metal, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - metal\n") != null);
     try std.testing.expectEqual(u_cuda, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - cuda\n") != null);
     try std.testing.expectEqual(u_hip, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - hip\n") != null);
     try std.testing.expectEqual(u_rdna4, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - rdna4\n") != null);
+
+    // Negative manifest checks: parser fails closed on malformed, unknown, duplicate, missing, or non-Metal mlx_safe rows.
+    try std.testing.expectError(error.MalformedManifest, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\n", "kernels/a.qk.hpp"));
+    try std.testing.expectError(error.MalformedManifest, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tprecise\textra\n", "kernels/a.qk.hpp"));
+    try std.testing.expectError(error.UnknownMathMode, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tfast\n", "kernels/a.qk.hpp"));
+    try std.testing.expectError(error.NonMetalMlxSafe, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal,cuda\tmlx_safe\n", "kernels/a.qk.hpp"));
+    try std.testing.expectError(
+        error.DuplicateManifestEntry,
+        kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tprecise\nkernels/a.qk.hpp\tmetal\tprecise\n", "kernels/a.qk.hpp"),
+    );
+    try std.testing.expectError(error.MissingManifestEntry, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tprecise\n", "kernels/b.qk.hpp"));
 }
 
 test "quickgroup-llm: host CPU reference greedyArgmax (bf16 & f32, tie-breaking, negatives, multi-batch)" {

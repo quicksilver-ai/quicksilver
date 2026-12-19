@@ -99,6 +99,34 @@ validate_backends_list() {
     return 0
 }
 
+validate_backends_tsv_row() {
+    local btsv="$1"
+    local rel_path="$2"
+    local backends="$3"
+    local math_mode="$4"
+    local extra="$5"
+    if [ -n "${extra:-}" ] || [ -z "${backends:-}" ] || [ -z "${math_mode:-}" ]; then
+        echo "ERROR: malformed backends.tsv row in ${btsv} (expected 3 tab-separated columns <rel_path><TAB><backends><TAB><math_mode>): ${rel_path}" >&2
+        return 1
+    fi
+    if ! validate_backends_list "$backends"; then
+        echo "ERROR: invalid backend token in ${btsv} for ${rel_path}: '${backends}'" >&2
+        return 1
+    fi
+    case "$math_mode" in
+        precise|mlx_safe) ;;
+        *)
+            echo "ERROR: invalid math_mode in ${btsv} for ${rel_path}: '${math_mode}' (expected precise|mlx_safe)" >&2
+            return 1
+            ;;
+    esac
+    if [ "$math_mode" = "mlx_safe" ] && [ "$backends" != "metal" ]; then
+        echo "ERROR: math_mode=mlx_safe in ${btsv} for ${rel_path} is Metal-only (got backends='${backends}')" >&2
+        return 1
+    fi
+    return 0
+}
+
 # Single-owner per-group `.qk.hpp` backend & math-mode declarations (`packages/groups/<group>/backends.tsv`).
 # Fail closed: any `.qk.hpp` with no declaration compiles on ALL backends in `precise` mode.
 DECL_QK_PATHS=()
@@ -111,26 +139,10 @@ while IFS= read -r btsv; do
         case "$rel_path" in
             ""|\#*) continue ;;
         esac
-        if [ -n "${extra:-}" ] || [ -z "$backends" ]; then
-            echo "ERROR: malformed backends.tsv row in ${btsv}: ${rel_path}" >&2
+        if ! validate_backends_tsv_row "$btsv" "$rel_path" "${backends:-}" "${math_mode:-}" "${extra:-}"; then
             exit 1
         fi
-        if ! validate_backends_list "$backends"; then
-            echo "ERROR: invalid backend token in ${btsv} for ${rel_path}: '${backends}'" >&2
-            exit 1
-        fi
-        mm="${math_mode:-precise}"
-        case "$mm" in
-            precise|mlx_safe) ;;
-            *)
-                echo "ERROR: invalid math_mode in ${btsv} for ${rel_path}: '${mm}' (expected precise|mlx_safe)" >&2
-                exit 1
-                ;;
-        esac
-        if [ "$mm" = "mlx_safe" ] && [ "$backends" != "metal" ]; then
-            echo "ERROR: math_mode=mlx_safe in ${btsv} for ${rel_path} is Metal-only (got backends='${backends}')" >&2
-            exit 1
-        fi
+        mm="$math_mode"
         full_qk="${bdir}/${rel_path}"
         if [ ! -f "$full_qk" ]; then
             echo "ERROR: ${btsv} declares missing .qk.hpp file: ${full_qk}" >&2
@@ -446,6 +458,28 @@ if check_no_source_fp_contract_define "$BAD_FP_CONTRACT_DEFINE" 2>/dev/null; the
 fi
 echo "[kg-aot] negative fixture PASS: forbidden #define QS_FP_CONTRACT_ON in kernel source rejected"
 
+if validate_backends_tsv_row "fixture.tsv" "kernels/a.qk.hpp" "metal" "" "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (2-column backends.tsv row) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_backends_tsv_row "fixture.tsv" "kernels/a.qk.hpp" "metal" "fast" "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (invalid math_mode token) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_backends_tsv_row "fixture.tsv" "kernels/a.qk.hpp" "metal,cuda" "mlx_safe" "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (non-Metal mlx_safe) unexpectedly passed!" >&2
+    exit 1
+fi
+echo "[kg-aot] negative fixture PASS: malformed 2-column / invalid math_mode / non-Metal mlx_safe backends.tsv rows rejected"
+
+metal_mm_flags_for_mode() {
+    local mode="$1"
+    METAL_MM_FLAGS=(-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1)
+    if [ "$mode" = "mlx_safe" ]; then
+        METAL_MM_FLAGS+=(-DQS_FP_CONTRACT_ON=1)
+    fi
+}
+
 if [ "$MODE" = "metal" ]; then
     FETCH_PINNED="${ROOT_DIR}/scripts/ci/fetch-pinned.sh"
     VERIFY_OUT="$(bash "$FETCH_PINNED" --verify metal-toolchain)"
@@ -455,6 +489,27 @@ if [ "$MODE" = "metal" ]; then
         exit 1
     fi
     echo "[kg-aot] Metal toolchain verified: ${METAL_FULL_VER} (${METAL_BIN})"
+    PROBE_MM_SAFE="${TMP_DIR}/probe_mm_mlx_safe.metal"
+    cat > "$PROBE_MM_SAFE" <<'EOF'
+#include "qs_kernel.h"
+#if !defined(QS_FP_CONTRACT_ON)
+#error "mlx_safe AOT compile must pass -DQS_FP_CONTRACT_ON=1"
+#endif
+QS_KERNEL probe_mm_mlx_safe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+    PROBE_MM_PREC="${TMP_DIR}/probe_mm_precise.metal"
+    cat > "$PROBE_MM_PREC" <<'EOF'
+#include "qs_kernel.h"
+#if defined(QS_FP_CONTRACT_ON)
+#error "precise AOT compile must not define QS_FP_CONTRACT_ON"
+#endif
+QS_KERNEL probe_mm_precise(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+    metal_mm_flags_for_mode "mlx_safe"
+    "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -c "$PROBE_MM_SAFE" -o "${TMP_DIR}/probe_mm_mlx_safe.air"
+    metal_mm_flags_for_mode "precise"
+    "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -c "$PROBE_MM_PREC" -o "${TMP_DIR}/probe_mm_precise.air"
+    echo "[kg-aot] math_mode probe PASS: mlx_safe defines QS_FP_CONTRACT_ON and precise omits it"
     METAL_QK_COUNT=0
     for i in "${!KERNEL_SRCS[@]}"; do
         KSRC="${KERNEL_SRCS[$i]}"
@@ -470,10 +525,7 @@ if [ "$MODE" = "metal" ]; then
         AIR_FILE="${TMP_DIR}/${KTAG}.air"
         LIB_FILE="${TMP_DIR}/${KTAG}.metallib"
         cp "$KSRC" "$MSL_FILE"
-        METAL_MM_FLAGS=(-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1)
-        if [ "$KMM" = "mlx_safe" ]; then
-            METAL_MM_FLAGS+=(-DQS_FP_CONTRACT_ON=1)
-        fi
+        metal_mm_flags_for_mode "$KMM"
         "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
             -I"$INC_DIR" -I"$KDIR" -c "$MSL_FILE" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
