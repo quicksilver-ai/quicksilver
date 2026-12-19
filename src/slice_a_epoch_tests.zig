@@ -51,9 +51,13 @@ const FakeGpuBackend = struct {
     begin_calls: u32 = 0,
     residency_commit_calls: u32 = 0,
     last_residency_commit_stream: ?*anyopaque = null,
+    commit_events: [32]CommitEvent = undefined,
+    commit_events_len: usize = 0,
 
     pool: [512]FakeCmdBuf = @splat(.{}),
     next_pool: usize = 0,
+
+    const CommitEvent = enum { residency_commit, cmd_commit_async };
 
     fn deinit(self: *FakeGpuBackend) void {
         _ = std.c.pthread_cond_destroy(&self.cv);
@@ -311,6 +315,10 @@ const FakeGpuBackend = struct {
                 self.committed_epochs[self.committed_len] = cb.signal_epoch;
                 self.committed_len += 1;
             }
+            if (self.commit_events_len < self.commit_events.len) {
+                self.commit_events[self.commit_events_len] = .cmd_commit_async;
+                self.commit_events_len += 1;
+            }
             if (self.auto_complete) {
                 cb.done = true;
                 if (!cb.faulted and cb.signal_epoch > 0) {
@@ -379,6 +387,10 @@ const FakeGpuBackend = struct {
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.residency_commit_calls += 1;
         self.last_residency_commit_stream = stream_raw;
+        if (self.commit_events_len < self.commit_events.len) {
+            self.commit_events[self.commit_events_len] = .residency_commit;
+            self.commit_events_len += 1;
+        }
     }
 
     const VTABLE_WITH_HANDLER: hal.VTable = .{
@@ -1350,6 +1362,11 @@ test "PG-V2b (#531): ActiveStream.commitAndTrackLocked routes commitResidency th
 
         try std.testing.expectEqual(@as(u32, 1), fake.residency_commit_calls);
         try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&fake)), fake.last_residency_commit_stream.?);
+        try std.testing.expectEqualSlices(
+            FakeGpuBackend.CommitEvent,
+            &.{ .residency_commit, .cmd_commit_async },
+            fake.commit_events[0..fake.commit_events_len],
+        );
     }
 
     // 2. Partial residency vtable or null residency slots: zero residencyCommit calls, zero crash.

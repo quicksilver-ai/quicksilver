@@ -12567,6 +12567,15 @@ pub const slice_a_test = struct {
         return allocated;
     }
 
+    pub fn exerciseRuntimeInitResidencyForTest(ctx_val: root.Context) ext.Error!?ext.Stream {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        const rt = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
+        defer std.heap.c_allocator.destroy(rt);
+        try rt.initInPlace(ctx_val);
+        defer rt.deinitInPlace();
+        return rt.streams[0].residency_stream;
+    }
+
     pub fn deinit(self: *EpochStream) void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         self.deinit();

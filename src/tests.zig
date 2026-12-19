@@ -1827,10 +1827,13 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
     const BUF_RAW: *anyopaque = @ptrFromInt(0x3300);
 
     const Rec = struct {
+        const Event = enum { add, remove, commit };
         var backing: [2048]u8 align(16) = @splat(0);
         var add_calls: usize = 0;
         var rem_calls: usize = 0;
         var commit_calls: usize = 0;
+        var events: [4096]Event = undefined;
+        var event_len: usize = 0;
         var last_stream: ?*anyopaque = null;
         var last_add_buf: ?*anyopaque = null;
         var last_rem_buf: ?*anyopaque = null;
@@ -1839,9 +1842,15 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             add_calls = 0;
             rem_calls = 0;
             commit_calls = 0;
+            event_len = 0;
             last_stream = null;
             last_add_buf = null;
             last_rem_buf = null;
+        }
+        fn pushEvent(ev: Event) void {
+            if (event_len >= events.len) @panic("PG-V2b Rec event buffer overflow");
+            events[event_len] = ev;
+            event_len += 1;
         }
         fn devInit(_: hal.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return DEV_RAW;
@@ -1852,19 +1861,23 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         }
         fn resAdd(s: *anyopaque, b: *anyopaque) void {
             add_calls += 1;
+            pushEvent(.add);
             last_stream = s;
             last_add_buf = b;
         }
         fn resRem(s: *anyopaque, b: *anyopaque) void {
             rem_calls += 1;
+            pushEvent(.remove);
             last_stream = s;
             last_rem_buf = b;
         }
         fn resCommit(s: *anyopaque) void {
             commit_calls += 1;
+            pushEvent(.commit);
             last_stream = s;
         }
         fn bufAlloc(_: *anyopaque, bytes: usize, domain: qs.MemoryDomain) qs.Error!hal.RawBuffer {
+            if (bytes > backing.len) return qs.Error.OutOfMemory;
             return .{ .raw = BUF_RAW, .host_ptr = @ptrCast(&backing[0]), .len = bytes, .domain = domain };
         }
         fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
@@ -1991,6 +2004,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         try std.testing.expectEqual(@as(usize, 1), Rec.add_calls);
         try std.testing.expectEqual(@as(usize, 1), Rec.rem_calls);
         try std.testing.expectEqual(@as(usize, 2), Rec.commit_calls);
+        try std.testing.expectEqualSlices(Rec.Event, &.{ .add, .commit, .remove, .commit }, Rec.events[0..Rec.event_len]);
         try std.testing.expectEqual(STREAM_RAW, Rec.last_stream.?);
         try std.testing.expectEqual(BUF_RAW, Rec.last_add_buf.?);
         try std.testing.expectEqual(BUF_RAW, Rec.last_rem_buf.?);
@@ -2018,6 +2032,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         try std.testing.expectEqual(@as(usize, 1), Rec.add_calls);
         try std.testing.expectEqual(@as(usize, 1), Rec.rem_calls);
         try std.testing.expectEqual(@as(usize, 2), Rec.commit_calls);
+        try std.testing.expectEqualSlices(Rec.Event, &.{ .add, .commit, .remove, .commit }, Rec.events[0..Rec.event_len]);
     }
 
     // 3. `.metal` null-residency and partial-residency vtables: zero residency calls, zero crash.
@@ -2041,6 +2056,29 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         try std.testing.expectEqual(@as(usize, 0), Rec.add_calls);
         try std.testing.expectEqual(@as(usize, 0), Rec.rem_calls);
         try std.testing.expectEqual(@as(usize, 0), Rec.commit_calls);
+    }
+
+    // 4. `Runtime.initInPlace` wires `self.ctx.queue` as `streams[0].residency_stream` for any
+    //    backend kind (kills null-residency-stream and `.metal`-kind-gate mutants at mlx.zig:2032-2036).
+    for ([_]*const hal.VTable{ &Rec.cuda_res_vt, &Rec.metal_res_vt }) |vt| {
+        Rec.reset();
+        const dev: qs.Device = .{
+            .vt = vt,
+            .raw = DEV_RAW,
+            .info = .{ .backend = vt.kind, .has_unified_memory = true },
+        };
+        const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
+        const ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = queue,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, vt),
+        };
+        const wired_opt = try qs.mlx.slice_a_test.exerciseRuntimeInitResidencyForTest(ctx);
+        const wired = wired_opt orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(vt, wired.vt);
+        try std.testing.expectEqual(STREAM_RAW, wired.raw);
     }
 }
 
