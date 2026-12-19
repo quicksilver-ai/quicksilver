@@ -325,6 +325,7 @@ const op_args_scope = [_][]const u8{
     "src/ops.zig",
     "src/ext/llm.zig",
     "src/llm.zig",
+    "src/llm_fusion.zig",
     "src/mlx_nax_gemm.zig",
     "src/mlx_nax_qmm.zig",
     "src/mlx_nax_sdpa.zig",

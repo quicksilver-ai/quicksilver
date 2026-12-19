@@ -8202,143 +8202,143 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
     }
 }
 
-test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bit-exact + launch reduction" {
+test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bit-exact vs unfused add+rmsNorm" {
     defer qs.types.setMathOrder(null);
     qs.types.setMathOrder(.fast_lossless);
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena_in = try ctx.createArena(16 * 1024 * 1024);
+    var arena_in = try ctx.createArena(32 * 1024 * 1024);
     defer arena_in.deinit();
-    var arena_a = try ctx.createArena(16 * 1024 * 1024);
-    defer arena_a.deinit();
-    var arena_b = try ctx.createArena(16 * 1024 * 1024);
-    defer arena_b.deinit();
+    var arena_unfused = try ctx.createArena(32 * 1024 * 1024);
+    defer arena_unfused.deinit();
+    var arena_fused = try ctx.createArena(32 * 1024 * 1024);
+    defer arena_fused.deinit();
+    var arena_map = try ctx.createArena(32 * 1024 * 1024);
+    defer arena_map.deinit();
 
-    var rng: u64 = 0x0223_F053_CAFE_BABE;
-    const x = try arena_in.allocTensor(&.{ 8, 2048 }, .bfloat16);
-    const r = try arena_in.allocTensor(&.{ 8, 2048 }, .bfloat16);
-    const w = try arena_in.allocTensor(&.{2048}, .bfloat16);
-    const lin_w_t = try arena_in.allocTensor(&.{ 512, 2048 }, .bfloat16);
-    const post_r = try arena_in.allocTensor(&.{ 8, 512 }, .bfloat16);
-    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (r.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
-    for (lin_w_t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
-    for (post_r.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    var rng: u64 = 0x51A7_C0DE_1234_5678;
 
-    // 1. Layer 2 automatic peephole fusion: `add(x, r) -> rmsNorm(sum, w, 1e-6)`
-    //    reduces 2 launches -> 1 launch and saves x.nbytes() global read traffic while keeping
-    //    `sum` 0-ULP bit-exact and `normed` bit-exact with `rmsNormResidual`.
-    {
-        var ref_sum: [8 * 2048]u16 = undefined;
-        var ref_norm: [8 * 2048]u16 = undefined;
-        {
-            var step_a = try qs.llm.Step.begin(&ctx, &arena_a);
-            defer step_a.deinit();
-            const out_a = try step_a.rmsNormResidual(x, r, w, 1e-6);
-            try step_a.submit();
-            _ = try step_a.wait();
-            @memcpy(&ref_sum, out_a.sum.hostSlice(u16).?);
-            @memcpy(&ref_norm, out_a.normed.hostSlice(u16).?);
-            try std.testing.expectEqual(@as(u32, 1), step_a.fusionStats().fusions_applied);
-            try std.testing.expectEqual(@as(u32, 2), step_a.fusionStats().launches_before);
-            try std.testing.expectEqual(@as(u32, 1), step_a.fusionStats().launches_after);
+    // 1. Compare Layer 2 `beginFused` (`add -> rmsNorm`), Layer 1 `rmsNormResidual`, and Layer 1 `map`
+    //    directly against UNFUSED `Step.begin` (`add` + `rmsNorm`) — 0-ULP bit-for-bit across
+    //    H in {2048, 4096, 4095, 8}, both 16-byte aligned and 2-byte unaligned, weighted and unweighted.
+    const hidden_sizes = [_]i32{ 2048, 4096, 4095, 8 };
+    const m_rows: i32 = 4;
+    for (hidden_sizes) |h_dim| {
+        const elems: usize = @intCast(m_rows * h_dim);
+        const h_u: usize = @intCast(h_dim);
+        // Allocate with +8 bf16 padding so we can test both byte_offset aligned (0) and unaligned (+2 bytes).
+        const x_backing = try arena_in.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const r_backing = try arena_in.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const w_backing = try arena_in.allocTensor(&.{@intCast(h_u + 8)}, .bfloat16);
+        for (x_backing.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (r_backing.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (w_backing.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+
+        const ref_sum = try std.testing.allocator.alloc(u16, elems);
+        defer std.testing.allocator.free(ref_sum);
+        const ref_norm = try std.testing.allocator.alloc(u16, elems);
+        defer std.testing.allocator.free(ref_norm);
+
+        for ([_]usize{ 0, 2 }) |byte_off| {
+            const x = try qs.Tensor.initContiguous(
+                x_backing.mtl_buf,
+                x_backing.byte_offset + byte_off,
+                if (x_backing.host_ptr) |hp| hp + byte_off else null,
+                &.{ m_rows, h_dim },
+                .bfloat16,
+            );
+            const r = try qs.Tensor.initContiguous(
+                r_backing.mtl_buf,
+                r_backing.byte_offset + byte_off,
+                if (r_backing.host_ptr) |hp| hp + byte_off else null,
+                &.{ m_rows, h_dim },
+                .bfloat16,
+            );
+            const w = try qs.Tensor.initContiguous(
+                w_backing.mtl_buf,
+                w_backing.byte_offset + byte_off,
+                if (w_backing.host_ptr) |hp| hp + byte_off else null,
+                &.{h_dim},
+                .bfloat16,
+            );
+
+            for ([_]?qs.Tensor{ w, null }) |maybe_w| {
+                // Ground truth: UNFUSED `Step.begin` (`add`, then `rmsNorm`).
+                {
+                    var sa = try qs.llm.Step.begin(&ctx, &arena_unfused);
+                    defer sa.deinit();
+                    const s = try sa.add(x, r);
+                    const n = try sa.rmsNorm(s, maybe_w, 1e-6);
+                    try sa.submit();
+                    _ = try sa.wait();
+                    @memcpy(ref_sum, s.hostSlice(u16).?);
+                    @memcpy(ref_norm, n.hostSlice(u16).?);
+                    try std.testing.expectEqual(@as(u32, 0), sa.fusionStats().fusions_applied);
+                    try std.testing.expectEqual(@as(u32, 2), sa.fusionStats().launches_after);
+                }
+
+                // Layer 2 `beginFused` (`add -> rmsNorm` auto-fused): MUST match unfused 0-ULP bit-for-bit.
+                {
+                    var sb = try qs.llm.Step.beginFused(&ctx, &arena_fused);
+                    defer sb.deinit();
+                    const s = try sb.add(x, r);
+                    const n = try sb.rmsNorm(s, maybe_w, 1e-6);
+                    try sb.submit();
+                    _ = try sb.wait();
+                    const st = sb.fusionStats();
+                    try std.testing.expectEqual(@as(u32, 1), st.fusions_applied);
+                    try std.testing.expectEqual(@as(u32, 2), st.launches_before);
+                    try std.testing.expectEqual(@as(u32, 1), st.launches_after);
+                    try std.testing.expectEqualSlices(u16, ref_sum, s.hostSlice(u16).?);
+                    try std.testing.expectEqualSlices(u16, ref_norm, n.hostSlice(u16).?);
+                }
+
+                // Layer 1 explicit `Step.map([add, rms_norm])`: MUST match unfused 0-ULP bit-for-bit.
+                {
+                    var sm = try qs.llm.Step.begin(&ctx, &arena_map);
+                    defer sm.deinit();
+                    const n = try sm.map(x, &.{ .{ .add = r }, .{ .rms_norm = .{ .weight = maybe_w, .eps = 1e-6 } } });
+                    try sm.submit();
+                    _ = try sm.wait();
+                    try std.testing.expectEqual(@as(u32, 1), sm.fusionStats().fusions_applied);
+                    try std.testing.expectEqual(@as(u32, 1), sm.fusionStats().launches_after);
+                    try std.testing.expectEqualSlices(u16, ref_norm, n.hostSlice(u16).?);
+                }
+            }
         }
-
-        var step_b = try qs.llm.Step.beginFused(&ctx, &arena_b);
-        defer step_b.deinit();
-        const sum_b = try step_b.add(x, r);
-        const norm_b = try step_b.rmsNorm(sum_b, w, 1e-6);
-        try step_b.submit();
-        _ = try step_b.wait();
-
-        const st = step_b.fusionStats();
-        try std.testing.expectEqual(@as(u32, 1), st.fusions_applied);
-        try std.testing.expectEqual(@as(u32, 2), st.launches_before);
-        try std.testing.expectEqual(@as(u32, 1), st.launches_after);
-        try std.testing.expectEqual(x.nbytes(), st.global_bytes_saved);
-        try std.testing.expectEqualSlices(u16, &ref_sum, sum_b.hostSlice(u16).?);
-        try std.testing.expectEqualSlices(u16, &ref_norm, norm_b.hostSlice(u16).?);
     }
 
-    // 2. Layer 2 soundness when pending `add` is NOT followed by a matching `rmsNorm`:
-    //    `flushPending()` emits exact unfused `add` on `submit()` with 0-ULP bit-exact output.
-    {
-        var unfused_sum: [8 * 2048]u16 = undefined;
-        {
-            var sa = try qs.llm.Step.begin(&ctx, &arena_a);
-            defer sa.deinit();
-            const s = try sa.add(x, r);
-            try sa.submit();
-            _ = try sa.wait();
-            @memcpy(&unfused_sum, s.hostSlice(u16).?);
-        }
-        var sb = try qs.llm.Step.beginFused(&ctx, &arena_b);
-        defer sb.deinit();
-        const s = try sb.add(x, r);
-        try sb.submit();
-        _ = try sb.wait();
-        try std.testing.expectEqual(@as(u32, 0), sb.fusionStats().fusions_applied);
-        try std.testing.expectEqual(@as(u32, 1), sb.fusionStats().launches_after);
-        try std.testing.expectEqualSlices(u16, &unfused_sum, s.hostSlice(u16).?);
-    }
+    // 2. Also verify unaligned output buffers (`xo` and `no` offset by +2 bytes) directly on
+    //    `qs.ext.llm.rmsNormResidual` vs unfused `ops.elemwiseBf16(.add)` + `ops.rmsNorm` at H=2048 & H=4096.
+    for ([_]i32{ 2048, 4096 }) |h_dim| {
+        const elems: usize = @intCast(m_rows * h_dim);
+        const x = try arena_in.allocTensor(&.{ m_rows, h_dim }, .bfloat16);
+        const r = try arena_in.allocTensor(&.{ m_rows, h_dim }, .bfloat16);
+        const w = try arena_in.allocTensor(&.{h_dim}, .bfloat16);
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (r.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
 
-    // 3. Layer 1 explicit `Step.map` chain (`add` + `rms_norm`) under `.require_fused`:
-    //    executes in 1 launch and matches `Step.rmsNormResidual` bit-for-bit.
-    {
-        var ref_norm: [8 * 2048]u16 = undefined;
-        {
-            var sa = try qs.llm.Step.begin(&ctx, &arena_a);
-            defer sa.deinit();
-            const out_a = try sa.rmsNormResidual(x, r, w, 1e-6);
-            try sa.submit();
-            _ = try sa.wait();
-            @memcpy(&ref_norm, out_a.normed.hostSlice(u16).?);
-        }
-        var sb = try qs.llm.Step.begin(&ctx, &arena_b);
-        defer sb.deinit();
-        const y = try sb.map(x, &.{ .{ .add = r }, .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } } }, .require_fused);
-        try sb.submit();
-        _ = try sb.wait();
-        try std.testing.expectEqual(@as(u32, 1), sb.fusionStats().fusions_applied);
-        try std.testing.expectEqual(@as(u32, 1), sb.fusionStats().launches_after);
-        try std.testing.expectEqualSlices(u16, &ref_norm, y.hostSlice(u16).?);
-    }
+        const s_un_b = try arena_unfused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const n_un_b = try arena_unfused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const s_fu_b = try arena_fused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const n_fu_b = try arena_fused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const s_un = try qs.Tensor.initContiguous(s_un_b.mtl_buf, s_un_b.byte_offset + 2, s_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        const n_un = try qs.Tensor.initContiguous(n_un_b.mtl_buf, n_un_b.byte_offset + 2, n_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        const s_fu = try qs.Tensor.initContiguous(s_fu_b.mtl_buf, s_fu_b.byte_offset + 2, s_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        const n_fu = try qs.Tensor.initContiguous(n_fu_b.mtl_buf, n_fu_b.byte_offset + 2, n_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
 
-    // 4. Layer 1 `Step.linearFused`: `.require_fused` fails closed with slot diagnostic;
-    //    `.allow_unfused_fallback` records the refusal and matches unfused `Step` bit-for-bit.
-    {
-        const lin_w: qs.llm.Weight = .{ .format = .bf16_nt, .weight = lin_w_t };
-        var ref_out: [8 * 512]u16 = undefined;
-        {
-            var sa = try qs.llm.Step.begin(&ctx, &arena_a);
-            defer sa.deinit();
-            const n = try sa.rmsNorm(x, w, 1e-6);
-            const l = try sa.linear(n, lin_w);
-            const y = try sa.add(l, post_r);
-            try sa.submit();
-            _ = try sa.wait();
-            @memcpy(&ref_out, y.hostSlice(u16).?);
-        }
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, r, s_un, .add);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w, n_un, 1e-6);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, r, w, s_fu, n_fu, 1e-6);
+        enc.end();
+        _ = try cb.commitAndWait();
 
-        var sb = try qs.llm.Step.begin(&ctx, &arena_b);
-        defer sb.deinit();
-        try std.testing.expectError(error.UnsupportedOperation, sb.linearFused(x, lin_w, .{
-            .pre_op = .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } },
-            .post_op = .{ .residual_add = post_r },
-            .policy = .require_fused,
-        }));
-        try std.testing.expectEqual(qs.llm.fusion.FusionSlot.input_hook, sb.fusionStats().last_refusal.?.slot);
-
-        const y = try sb.linearFused(x, lin_w, .{
-            .pre_op = .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } },
-            .post_op = .{ .residual_add = post_r },
-            .policy = .allow_unfused_fallback,
-        });
-        try sb.submit();
-        _ = try sb.wait();
-        try std.testing.expectEqual(@as(u32, 2), sb.fusionStats().fusions_refused);
-        try std.testing.expectEqualSlices(u16, &ref_out, y.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, s_un.hostSlice(u16).?, s_fu.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, n_un.hostSlice(u16).?, n_fu.hostSlice(u16).?);
     }
 }

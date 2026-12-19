@@ -13,6 +13,9 @@ typedef half float16_t;
 // 1. Fused Add-Residual + RMSNorm (`qs_llm_rmsnorm_residual_bf16`)
 //    Computes: x_out = x + residual; normed = rms_norm(x_out, weight, eps)
 //    In-place safe when x_out == x. 1 TG (256 threads) per row m.
+//    Uses the exact same `vec8` predicate and per-H reduction tree as
+//    `qs_rms_norm_bf16` (`src/metal/qs_ops.metal`) so fused output is
+//    0-ULP bit-identical to unfused `add` + `rmsNorm` across all H and alignments.
 // ---------------------------------------------------------------------------
 struct QsRmsResParams {
     uint M;
@@ -20,6 +23,42 @@ struct QsRmsResParams {
     float eps;
     uint has_weight;
 };
+
+inline void qs_load_add_bf16x8(
+    const device bfloat16_t* xr,
+    const device bfloat16_t* rr,
+    uint v,
+    bool inputs_aligned16,
+    thread float4& x0,
+    thread float4& x1,
+    thread uint4& sum_packed) {
+    if (inputs_aligned16) {
+        const uint4 au = reinterpret_cast<const device uint4*>(xr)[v];
+        const uint4 bu = reinterpret_cast<const device uint4*>(rr)[v];
+        const bfloat4 s0 = bfloat4(float4(as_type<vec<bfloat16_t, 4>>(au.xy)) +
+                                   float4(as_type<vec<bfloat16_t, 4>>(bu.xy)));
+        const bfloat4 s1 = bfloat4(float4(as_type<vec<bfloat16_t, 4>>(au.zw)) +
+                                   float4(as_type<vec<bfloat16_t, 4>>(bu.zw)));
+        x0 = float4(s0);
+        x1 = float4(s1);
+        const uint2 lo = as_type<uint2>(s0);
+        const uint2 hi = as_type<uint2>(s1);
+        sum_packed = uint4(lo.x, lo.y, hi.x, hi.y);
+    } else {
+        const uint base = v << 3;
+        bfloat4 s0, s1;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            s0[i] = bfloat16_t(float(xr[base + i]) + float(rr[base + i]));
+            s1[i] = bfloat16_t(float(xr[base + 4u + i]) + float(rr[base + 4u + i]));
+        }
+        x0 = float4(s0);
+        x1 = float4(s1);
+        const uint2 lo = as_type<uint2>(s0);
+        const uint2 hi = as_type<uint2>(s1);
+        sum_packed = uint4(lo.x, lo.y, hi.x, hi.y);
+    }
+}
 
 kernel void qs_llm_rmsnorm_residual_bf16(
     const device bfloat16_t* x        [[buffer(0)]],
@@ -40,6 +79,110 @@ kernel void qs_llm_rmsnorm_residual_bf16(
     device bfloat16_t* no = normed + row_off;
 
     threadgroup float sg_sums[8];
+    // Match `qs_rms_norm_bf16(x_out, w, normed, p)` predicate verbatim so the
+    // reduction tree is selected identically for every H and row alignment.
+    const bool vec8 = ((p.H & 7u) == 0u) &&
+                      ((reinterpret_cast<ulong>(xo) & 15ul) == 0ul) &&
+                      ((reinterpret_cast<ulong>(no) & 15ul) == 0ul) &&
+                      ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 15ul) == 0ul));
+
+    if (vec8) {
+        const uint h_v8 = p.H >> 3;
+        const bool inputs_aligned16 = ((reinterpret_cast<ulong>(xr) & 15ul) == 0ul) &&
+                                      ((reinterpret_cast<ulong>(rr) & 15ul) == 0ul);
+        const device uint4* wv = reinterpret_cast<const device uint4*>(w);
+        device uint4* xov = reinterpret_cast<device uint4*>(xo);
+        device uint4* nov = reinterpret_cast<device uint4*>(no);
+
+        if (h_v8 <= 256u) {
+            float4 x0 = float4(0.0f);
+            float4 x1 = float4(0.0f);
+            float sum_sq = 0.0f;
+            if (tid < h_v8) {
+                uint4 sum_packed;
+                qs_load_add_bf16x8(xr, rr, tid, inputs_aligned16, x0, x1, sum_packed);
+                xov[tid] = sum_packed;
+                float4 sq = x0 * x0;
+                sq = metal::fma(x1, x1, sq);
+                sum_sq = (sq.x + sq.y) + (sq.z + sq.w);
+            }
+            const float sg = simd_sum(sum_sq);
+            if (lane == 0u) sg_sums[sgi] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                float total = 0.0f;
+                for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
+                sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float inv_rms = sg_sums[0];
+
+            if (tid < h_v8) {
+                if (p.has_weight != 0u) {
+                    const uint4 wu = wv[tid];
+                    const float4 w0 = float4(as_type<vec<bfloat16_t, 4>>(wu.xy));
+                    const float4 w1 = float4(as_type<vec<bfloat16_t, 4>>(wu.zw));
+                    const uint2 lo = as_type<uint2>(bfloat4(x0 * inv_rms * w0));
+                    const uint2 hi = as_type<uint2>(bfloat4(x1 * inv_rms * w1));
+                    nov[tid] = uint4(lo.x, lo.y, hi.x, hi.y);
+                } else {
+                    const uint2 lo = as_type<uint2>(bfloat4(x0 * inv_rms));
+                    const uint2 hi = as_type<uint2>(bfloat4(x1 * inv_rms));
+                    nov[tid] = uint4(lo.x, lo.y, hi.x, hi.y);
+                }
+            }
+            return;
+        }
+
+        // Vectorized uint4 path for H > 2048.
+        float4 sq_acc = float4(0.0f);
+        for (uint v = tid; v < h_v8; v += 256u) {
+            float4 x0, x1;
+            uint4 sum_packed;
+            qs_load_add_bf16x8(xr, rr, v, inputs_aligned16, x0, x1, sum_packed);
+            xov[v] = sum_packed;
+            sq_acc = metal::fma(x0, x0, sq_acc);
+            sq_acc = metal::fma(x1, x1, sq_acc);
+        }
+        const float sum_sq = (sq_acc.x + sq_acc.y) + (sq_acc.z + sq_acc.w);
+        const float sg = simd_sum(sum_sq);
+        if (lane == 0u) sg_sums[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
+            sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = sg_sums[0];
+
+        if (p.has_weight != 0u) {
+            for (uint v = tid; v < h_v8; v += 256u) {
+                const uint4 xu = xov[v];
+                const uint4 wu = wv[v];
+                const float4 x0 = float4(as_type<vec<bfloat16_t, 4>>(xu.xy));
+                const float4 x1 = float4(as_type<vec<bfloat16_t, 4>>(xu.zw));
+                const float4 w0 = float4(as_type<vec<bfloat16_t, 4>>(wu.xy));
+                const float4 w1 = float4(as_type<vec<bfloat16_t, 4>>(wu.zw));
+                const uint2 lo = as_type<uint2>(bfloat4(x0 * inv_rms * w0));
+                const uint2 hi = as_type<uint2>(bfloat4(x1 * inv_rms * w1));
+                nov[v] = uint4(lo.x, lo.y, hi.x, hi.y);
+            }
+        } else {
+            for (uint v = tid; v < h_v8; v += 256u) {
+                const uint4 xu = xov[v];
+                const float4 x0 = float4(as_type<vec<bfloat16_t, 4>>(xu.xy));
+                const float4 x1 = float4(as_type<vec<bfloat16_t, 4>>(xu.zw));
+                const uint2 lo = as_type<uint2>(bfloat4(x0 * inv_rms));
+                const uint2 hi = as_type<uint2>(bfloat4(x1 * inv_rms));
+                nov[v] = uint4(lo.x, lo.y, hi.x, hi.y);
+            }
+        }
+        return;
+    }
+
     float sum_sq = 0.0f;
     for (uint h = tid; h < p.H; h += 256u) {
         const float sum_v = float(xr[h]) + float(rr[h]);

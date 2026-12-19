@@ -1,31 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Layer 1 explicit fusion contracts & Layer 2 step-recording fusion matcher for `qs.llm`.
+//! Single-owner fusion contract matcher and accounting for `qs.llm.Step`.
 //!
 //! Design invariants:
-//! - Zero heap allocations on the step-recording path.
-//! - Zero compilation on the token path: every fused dispatch targets prebuilt / cached pipelines
-//!   through `qs.PipelineCache`.
-//! - Fail-closed matching: illegal hook/slot combinations produce an explicit `FusionDiagnostic`
-//!   naming the rule, slot, and mismatch reason rather than silently dispatching wrong math.
-//! - Exact accounting: `FusionStats` tracks `launches_before`, `launches_after`,
-//!   `global_bytes_saved`, `fusions_applied`, and `fusions_refused`.
+//! - Zero heap allocations and zero shader compilation on the step-recording path.
+//! - Single fusability owner: all tensor rank, dtype, layout, extent, and overlap checks
+//!   delegate to `op_contract.validate(&qs.ext.llm.rms_norm_residual_contract, ...)`.
+//! - Fail-closed matching: unmatched multi-op chains return an explicit `FusionDiagnostic`
+//!   with zero silent runtime fallback.
+//! - Exact launch accounting: `FusionStats` records `launches_before`, `launches_after`,
+//!   `fusions_applied`, `fusions_refused`, and `last_refusal`.
 
 const std = @import("std");
 const qs = @import("root.zig");
 const llm = @import("llm.zig");
+const op_contract = qs.op_contract;
+const fused = qs.ext.llm;
 const Tensor = qs.Tensor;
 
 pub const FusionRuleId = enum {
     add_rms_norm_residual,
-    linear_rms_pre_op,
-    linear_residual_post_op,
-    linear_gated_post_op,
     map_elemwise_chain,
 };
 
 pub const FusionSlot = enum {
-    input_hook,
-    output_hook,
     map_chain,
     step_peephole,
 };
@@ -34,16 +31,14 @@ pub const FusionRefusalReason = enum {
     unsupported_backend,
     unsupported_math_order,
     unsupported_dtype,
-    unsupported_weight_format,
     unsupported_shape,
-    missing_weight,
     aliasing_tensors,
     invalid_parameter,
     empty_chain,
     no_prebuilt_kernel,
 };
 
-/// Explicit diagnostic returned when a fusion request does not match a prebuilt kernel contract.
+/// Explicit diagnostic recorded when a fusion candidate does not match a prebuilt kernel contract.
 pub const FusionDiagnostic = struct {
     rule: FusionRuleId,
     slot: FusionSlot,
@@ -51,29 +46,10 @@ pub const FusionDiagnostic = struct {
     detail: []const u8,
 };
 
-/// Caller policy when a requested Layer 1 fusion does not match a prebuilt kernel contract.
-pub const FusionPolicy = enum {
-    /// Fail closed with `error.UnsupportedOperation` and record `last_refusal`.
-    require_fused,
-    /// Record `last_refusal` and execute the exact unfused sequence instead.
-    allow_unfused_fallback,
-};
-
-pub const FusionMatch = union(enum) {
-    matched: struct {
-        rule: FusionRuleId,
-        kernel_id: []const u8,
-        launches_before: u32,
-        launches_after: u32,
-        global_bytes_saved: u64,
-    },
-    refused: FusionDiagnostic,
-};
-
+/// Observational launch and fusion accounting for a `qs.llm.Step`.
 pub const FusionStats = struct {
     launches_before: u32,
     launches_after: u32,
-    global_bytes_saved: u64,
     fusions_applied: u32,
     fusions_refused: u32,
     last_refusal: ?FusionDiagnostic,
@@ -81,7 +57,6 @@ pub const FusionStats = struct {
     pub const empty: FusionStats = .{
         .launches_before = 0,
         .launches_after = 0,
-        .global_bytes_saved = 0,
         .fusions_applied = 0,
         .fusions_refused = 0,
         .last_refusal = null,
@@ -92,10 +67,9 @@ pub const FusionStats = struct {
         self.launches_after += launches;
     }
 
-    pub fn recordFused(self: *FusionStats, launches_before: u32, launches_after: u32, bytes_saved: u64) void {
+    pub fn recordFused(self: *FusionStats, launches_before: u32, launches_after: u32) void {
         self.launches_before += launches_before;
         self.launches_after += launches_after;
-        self.global_bytes_saved += bytes_saved;
         self.fusions_applied += 1;
     }
 
@@ -105,60 +79,69 @@ pub const FusionStats = struct {
     }
 };
 
-pub const LinearPreOp = union(enum) {
-    none,
-    rms_norm: struct {
-        weight: ?Tensor,
-        eps: f32,
-    },
-};
-
-pub const LinearPostOp = union(enum) {
-    none,
-    residual_add: Tensor,
-    gated: llm.Activation,
-};
-
-pub const LinearFusionOpts = struct {
-    pre_op: LinearPreOp,
-    post_op: LinearPostOp,
-    policy: FusionPolicy,
-};
-
 pub const MapOp = union(enum) {
     add: Tensor,
     mul: Tensor,
     silu_mul: Tensor,
     rms_norm: struct {
-        weight: Tensor,
+        weight: ?Tensor,
         eps: f32,
     },
     gated: llm.Activation,
 };
 
-pub fn tensorIdenticalView(a: Tensor, b: Tensor) bool {
-    if (a.mtl_buf == null or a.mtl_buf != b.mtl_buf) return false;
-    if (a.byte_offset != b.byte_offset) return false;
-    if (a.dtype != b.dtype or a.ndim != b.ndim) return false;
-    return std.mem.eql(i32, a.shapeSlice(), b.shapeSlice());
+pub const FusionMatch = union(enum) {
+    matched: struct {
+        rule: FusionRuleId,
+        kernel_id: []const u8,
+        launches_before: u32,
+        launches_after: u32,
+    },
+    refused: FusionDiagnostic,
+};
+
+pub const MapPlan = union(enum) {
+    single: MapOp,
+    fused_add_rms_norm: struct {
+        residual: Tensor,
+        weight: ?Tensor,
+        eps: f32,
+    },
+    refused: FusionDiagnostic,
+};
+
+/// Single owner for deciding whether `Step.add` may defer encoding into the peephole slot.
+/// Checks only the backend, math order, and BF16 dtype preconditions; full contract validation
+/// happens through `matchAddRmsNormResidual` if a matching `rmsNorm` immediately follows.
+pub fn canDeferAdd(
+    backend: qs.BackendKind,
+    order: qs.MathOrder,
+    a: Tensor,
+    b: Tensor,
+) bool {
+    if (backend != .metal) return false;
+    if (order == .mlx) return false;
+    return a.dtype == .bfloat16 and b.dtype == .bfloat16;
 }
 
-pub fn rangesOverlap(a: Tensor, b: Tensor) bool {
-    if (a.mtl_buf == null or a.mtl_buf != b.mtl_buf) return false;
-    return a.byte_offset < b.byte_offset +| b.nbytes() and b.byte_offset < a.byte_offset +| a.nbytes();
+/// True iff `a` and `b` denote the exact same backing buffer, offset, dtype, rank, shape, and strides.
+pub fn isSameView(a: Tensor, b: Tensor) bool {
+    return op_contract.isExactSameView(a.facts(), b.facts());
 }
 
-/// Pure, zero-device contract check for `add(x, residual)` + `rmsNorm(sum, weight, eps)`
-/// -> single-launch `qs_llm_rmsnorm_residual_bf16`.
+/// Single owner for deciding whether `add(x, residual)` + `rmsNorm(x_out, weight, eps)` can
+/// dispatch the prebuilt `qs_llm_rmsnorm_residual_bf16` kernel with 0-ULP bit-exact parity.
 ///
-/// Exact memory traffic saved: eliminates one full global read of the intermediate `[M, H]`
-/// residual-sum buffer (`x.nbytes()`) and one kernel launch.
+/// Delegates all tensor layout, dtype, rank, extent, and overlap checks to
+/// `op_contract.validate(&qs.ext.llm.rms_norm_residual_contract, ...)`.
 pub fn matchAddRmsNormResidual(
     backend: qs.BackendKind,
     order: qs.MathOrder,
     x: Tensor,
     residual: Tensor,
     weight: ?Tensor,
+    x_out: Tensor,
+    normed: Tensor,
     eps: f32,
     slot: FusionSlot,
 ) FusionMatch {
@@ -186,148 +169,93 @@ pub fn matchAddRmsNormResidual(
             .detail = "eps must be finite and non-negative",
         } };
     }
-    if (x.dtype != .bfloat16 or residual.dtype != .bfloat16) {
-        return .{ .refused = .{
-            .rule = .add_rms_norm_residual,
-            .slot = slot,
-            .reason = .unsupported_dtype,
-            .detail = "fused rmsnorm_residual requires bfloat16 activations",
-        } };
-    }
-    if (x.ndim != 2 or residual.ndim != 2 or
-        x.shape[0] <= 0 or x.shape[1] <= 0 or
-        !std.mem.eql(i32, x.shapeSlice(), residual.shapeSlice()))
-    {
+    if (x.ndim != residual.ndim or !std.mem.eql(i32, x.shapeSlice(), residual.shapeSlice())) {
         return .{ .refused = .{
             .rule = .add_rms_norm_residual,
             .slot = slot,
             .reason = .unsupported_shape,
-            .detail = "fused rmsnorm_residual requires matching 2D [M, H] tensors",
+            .detail = "fused rmsnorm_residual requires matching x and residual shapes",
         } };
     }
-    const w = weight orelse {
+    if (weight) |w| {
+        if (w.ndim != 1 or x.ndim == 0 or w.shape[0] != x.shape[x.ndim - 1]) {
+            return .{ .refused = .{
+                .rule = .add_rms_norm_residual,
+                .slot = slot,
+                .reason = .unsupported_shape,
+                .detail = "fused rmsnorm_residual weight shape must be [H]",
+            } };
+        }
+    }
+
+    const facts: op_contract.Facts(fused.RmsNormResidualArg) = .init(.{
+        .x = x.facts(),
+        .residual = residual.facts(),
+        .weight = if (weight) |w| w.facts() else null,
+        .x_out = x_out.facts(),
+        .normed = normed.facts(),
+    });
+    _ = op_contract.validate(&fused.rms_norm_residual_contract, .metal, &facts, {}) catch |err| {
+        const reason: FusionRefusalReason = switch (err) {
+            error.InvalidDType => .unsupported_dtype,
+            error.InvalidShape => classifyContractShapeOrAlias(x, residual, weight, x_out, normed),
+        };
         return .{ .refused = .{
             .rule = .add_rms_norm_residual,
             .slot = slot,
-            .reason = .missing_weight,
-            .detail = "fused rmsnorm_residual requires a 1D [H] bfloat16 weight tensor",
+            .reason = reason,
+            .detail = switch (reason) {
+                .aliasing_tensors => "fused rmsnorm_residual operands have disallowed buffer overlap",
+                .unsupported_dtype => "fused rmsnorm_residual requires bfloat16 operands",
+                else => "fused rmsnorm_residual contract shape or layout mismatch",
+            },
         } };
     };
-    if (w.dtype != .bfloat16) {
-        return .{ .refused = .{
-            .rule = .add_rms_norm_residual,
-            .slot = slot,
-            .reason = .unsupported_dtype,
-            .detail = "fused rmsnorm_residual weight must be bfloat16",
-        } };
-    }
-    if (w.ndim != 1 or w.shape[0] != x.shape[1]) {
-        return .{ .refused = .{
-            .rule = .add_rms_norm_residual,
-            .slot = slot,
-            .reason = .unsupported_shape,
-            .detail = "fused rmsnorm_residual weight shape must be [H]",
-        } };
-    }
-    if (!x.isRowContiguous() or !residual.isRowContiguous() or !w.isRowContiguous()) {
-        return .{ .refused = .{
-            .rule = .add_rms_norm_residual,
-            .slot = slot,
-            .reason = .unsupported_shape,
-            .detail = "fused rmsnorm_residual requires contiguous tensors",
-        } };
-    }
-    if (rangesOverlap(x, w) or rangesOverlap(residual, w)) {
-        return .{ .refused = .{
-            .rule = .add_rms_norm_residual,
-            .slot = slot,
-            .reason = .aliasing_tensors,
-            .detail = "weight tensor must not alias input activations",
-        } };
-    }
+
     return .{ .matched = .{
         .rule = .add_rms_norm_residual,
-        .kernel_id = "qs_llm_rmsnorm_residual_bf16",
+        .kernel_id = fused.rms_norm_residual_contract.kernels.get(.metal)[0],
         .launches_before = 2,
         .launches_after = 1,
-        .global_bytes_saved = x.nbytes(),
     } };
 }
 
-/// Pure, zero-device contract check for Layer 1 `Step.linearFused(x, w, opts)`.
-/// Fails closed when no prebuilt fused kernel matches the requested `(backend, order, weight, pre_op, post_op)`.
-pub fn matchLinearFusion(
-    backend: qs.BackendKind,
-    order: qs.MathOrder,
+fn classifyContractShapeOrAlias(
     x: Tensor,
-    w: llm.Weight,
-    opts: LinearFusionOpts,
-) FusionMatch {
-    if (opts.pre_op == .none and opts.post_op == .none) {
-        return .{ .matched = .{
-            .rule = .linear_rms_pre_op,
-            .kernel_id = "qs_quant_linear",
-            .launches_before = 1,
-            .launches_after = 1,
-            .global_bytes_saved = 0,
-        } };
+    residual: Tensor,
+    weight: ?Tensor,
+    x_out: Tensor,
+    normed: Tensor,
+) FusionRefusalReason {
+    const xf = x.facts();
+    const rf = residual.facts();
+    const xof = x_out.facts();
+    const nf = normed.facts();
+    if ((op_contract.overlaps(rf, xof) catch false) or
+        (op_contract.overlaps(xf, nf) catch false) or
+        (op_contract.overlaps(rf, nf) catch false) or
+        (op_contract.overlaps(xof, nf) catch false))
+    {
+        return .aliasing_tensors;
     }
-    if (backend != .metal) {
-        return .{ .refused = .{
-            .rule = if (opts.pre_op != .none) .linear_rms_pre_op else .linear_residual_post_op,
-            .slot = if (opts.pre_op != .none) .input_hook else .output_hook,
-            .reason = .unsupported_backend,
-            .detail = "fused linear hooks require Metal backend",
-        } };
+    if (weight) |w| {
+        const wf = w.facts();
+        if ((op_contract.overlaps(wf, xof) catch false) or
+            (op_contract.overlaps(wf, nf) catch false))
+        {
+            return .aliasing_tensors;
+        }
     }
-    if (order == .mlx) {
-        return .{ .refused = .{
-            .rule = if (opts.pre_op != .none) .linear_rms_pre_op else .linear_residual_post_op,
-            .slot = if (opts.pre_op != .none) .input_hook else .output_hook,
-            .reason = .unsupported_math_order,
-            .detail = "fused linear hooks require fast_lossless math order until MLX-order G-AIR proof lands",
-        } };
+    if ((op_contract.overlaps(xf, xof) catch false) and !op_contract.isExactSameView(xf, xof)) {
+        return .aliasing_tensors;
     }
-    if (x.dtype != .bfloat16) {
-        return .{ .refused = .{
-            .rule = if (opts.pre_op != .none) .linear_rms_pre_op else .linear_residual_post_op,
-            .slot = if (opts.pre_op != .none) .input_hook else .output_hook,
-            .reason = .unsupported_dtype,
-            .detail = "fused linear requires bfloat16 activations",
-        } };
-    }
-    _ = w;
-    // Prebuilt qs.llm Metal linear fusions for arbitrary bf16/q4 weights are currently served
-    // by unfused Step dispatch (or Qwen4 HINT8 MatmulCore AOT graphs in packages/groups/qwen4/).
-    // Fail closed with an explicit slot diagnostic so `.require_fused` refuses and
-    // `.allow_unfused_fallback` runs the exact unfused sequence.
-    if (opts.pre_op != .none) {
-        return .{ .refused = .{
-            .rule = .linear_rms_pre_op,
-            .slot = .input_hook,
-            .reason = .no_prebuilt_kernel,
-            .detail = "no prebuilt fused rms_norm+linear kernel registered for this Weight format; use unfused fallback or Qwen4 HINT8 MatmulCore",
-        } };
-    }
-    return .{ .refused = .{
-        .rule = switch (opts.post_op) {
-            .residual_add => .linear_residual_post_op,
-            .gated => .linear_gated_post_op,
-            .none => unreachable,
-        },
-        .slot = .output_hook,
-        .reason = .no_prebuilt_kernel,
-        .detail = "no prebuilt fused linear+post_op kernel registered for this Weight format; use unfused fallback or Qwen4 HINT8 MatmulCore",
-    } };
+    return .unsupported_shape;
 }
 
-/// Pure, zero-device contract check for Layer 1 `Step.map(x, chain, policy)`.
-pub fn matchMapChain(
-    backend: qs.BackendKind,
-    order: qs.MathOrder,
-    x: Tensor,
-    chain: []const MapOp,
-) FusionMatch {
+/// Single owner for planning `Step.map(x, chain)`.
+/// Never returns a mixed refuse+fuse plan: every multi-op chain either maps to one
+/// prebuilt fused kernel or fails closed with a diagnostic.
+pub fn planMapChain(chain: []const MapOp) MapPlan {
     if (chain.len == 0) {
         return .{ .refused = .{
             .rule = .map_elemwise_chain,
@@ -336,30 +264,14 @@ pub fn matchMapChain(
             .detail = "map chain must contain at least one operation",
         } };
     }
-    if (chain.len == 2 and chain[0] == .add and chain[1] == .rms_norm) {
-        return matchAddRmsNormResidual(
-            backend,
-            order,
-            x,
-            chain[0].add,
-            chain[1].rms_norm.weight,
-            chain[1].rms_norm.eps,
-            .map_chain,
-        );
-    }
     if (chain.len == 1) {
-        return .{ .matched = .{
-            .rule = .map_elemwise_chain,
-            .kernel_id = switch (chain[0]) {
-                .add => "qs_elemwise_bf16_v8_add",
-                .mul => "qs_elemwise_bf16_v8_mul",
-                .silu_mul => "qs_elemwise_bf16_v8_silu_mul",
-                .rms_norm => "qs_rms_norm_bf16",
-                .gated => "qs_llm_fused_gate_up_bf16",
-            },
-            .launches_before = 1,
-            .launches_after = 1,
-            .global_bytes_saved = 0,
+        return .{ .single = chain[0] };
+    }
+    if (chain.len == 2 and chain[0] == .add and chain[1] == .rms_norm) {
+        return .{ .fused_add_rms_norm = .{
+            .residual = chain[0].add,
+            .weight = chain[1].rms_norm.weight,
+            .eps = chain[1].rms_norm.eps,
         } };
     }
     return .{ .refused = .{

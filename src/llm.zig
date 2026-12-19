@@ -8,7 +8,13 @@ const fused = qs.ext.llm;
 const Tensor = qs.Tensor;
 const Error = qs.Error;
 
-pub const fusion = @import("llm_fusion.zig");
+const fusion = @import("llm_fusion.zig");
+pub const FusionRuleId = fusion.FusionRuleId;
+pub const FusionSlot = fusion.FusionSlot;
+pub const FusionRefusalReason = fusion.FusionRefusalReason;
+pub const FusionDiagnostic = fusion.FusionDiagnostic;
+pub const FusionStats = fusion.FusionStats;
+pub const MapOp = fusion.MapOp;
 
 pub const Weight = fused.QuantWeight;
 pub const RopeLayout = fused.RopeLayoutKind;
@@ -221,15 +227,24 @@ pub const Step = struct {
     mark: ?qs.ArenaMark,
     cmd: qs.CommandBuffer,
     enc: qs.Encoder,
-    fusion_enabled: bool = false,
-    pending: PendingOp = .none,
-    stats: fusion.FusionStats = fusion.FusionStats.empty,
+    fusion_enabled: bool,
+    pending: PendingOp,
+    stats: FusionStats,
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
         var cmd = try ctx.beginCommandBuffer(false);
         errdefer cmd.release();
-        return .{ .ctx = ctx, .scratch = scratch, .mark = scratch.mark(), .cmd = cmd, .enc = try cmd.beginCompute() };
+        return .{
+            .ctx = ctx,
+            .scratch = scratch,
+            .mark = scratch.mark(),
+            .cmd = cmd,
+            .enc = try cmd.beginCompute(),
+            .fusion_enabled = false,
+            .pending = .none,
+            .stats = FusionStats.empty,
+        };
     }
 
     /// Begin a step with Layer 2 automatic peephole fusion enabled at step recording.
@@ -240,7 +255,7 @@ pub const Step = struct {
         return s;
     }
 
-    pub fn fusionStats(self: *const Step) fusion.FusionStats {
+    pub fn fusionStats(self: *const Step) FusionStats {
         return self.stats;
     }
 
@@ -314,22 +329,26 @@ pub const Step = struct {
     }
 
     /// Layer 1 explicit single-launch Add-Residual + RMSNorm returning both updated residual (`sum`)
-    /// and normalized output (`normed`).
-    pub fn rmsNormResidual(self: *Step, x: Tensor, residual: Tensor, weight: Tensor, eps: f32) Error!RmsNormResidualOut {
+    /// and normalized output (`normed`). Fails closed when the contract does not match.
+    pub fn rmsNormResidual(self: *Step, x: Tensor, residual: Tensor, weight: ?Tensor, eps: f32) Error!RmsNormResidualOut {
         try self.flushPending();
         try self.check(.rms_norm, x);
-        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), x, residual, weight, eps, .map_chain)) {
+        const sum_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
+        const normed_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
+        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
             .matched => |m| {
-                const sum_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
-                const normed_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
                 errdefer self.abortRecording();
                 try fused.rmsNormResidual(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, residual, weight, sum_out, normed_out, eps);
-                self.stats.recordFused(m.launches_before, m.launches_after, m.global_bytes_saved);
+                self.stats.recordFused(m.launches_before, m.launches_after);
                 return .{ .sum = sum_out, .normed = normed_out };
             },
             .refused => |diag| {
                 self.stats.recordRefusal(diag);
-                return error.UnsupportedOperation;
+                return switch (diag.reason) {
+                    .unsupported_dtype => error.InvalidDType,
+                    .unsupported_shape, .aliasing_tensors, .invalid_parameter => error.InvalidShape,
+                    else => error.UnsupportedOperation,
+                };
             },
         }
     }
@@ -342,36 +361,29 @@ pub const Step = struct {
             if (w.ndim != 1 or w.shape[0] != x.shape[x.ndim - 1]) return error.InvalidShape;
             if (w.dtype != x.dtype) return error.InvalidDType;
         }
+        // Allocate output BEFORE inspecting/clearing `self.pending` so an arena OOM never drops
+        // a deferred `add` silently.
+        const y = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
+
         // Layer 2 peephole: `add(a, b) -> rmsNorm(sum, w, eps)` fuses into one
-        // `rmsNormResidual(a, b, w, sum, y, eps)` launch writing BOTH `sum` and `y`.
-        if (self.fusion_enabled and self.pending == .add and fusion.tensorIdenticalView(self.pending.add.out, x)) {
+        // `rmsNormResidual(a, b, w, sum, y, eps)` launch writing BOTH `sum` and `y`,
+        // bit-exact with unfused `add` + `rmsNorm`.
+        if (self.fusion_enabled and self.pending == .add and fusion.isSameView(self.pending.add.out, x)) {
             const p = self.pending.add;
-            const out_aliases_w = if (weight) |w| fusion.rangesOverlap(p.out, w) else false;
-            if (!out_aliases_w) {
-                switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), p.a, p.b, weight, eps, .step_peephole)) {
-                    .matched => |m| {
-                        self.pending = .none;
-                        const y = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
-                        errdefer self.abortRecording();
-                        try fused.rmsNormResidual(self.ctx.dev, &self.ctx.pipelines, &self.enc, p.a, p.b, weight.?, p.out, y, eps);
-                        self.stats.recordFused(m.launches_before, m.launches_after, m.global_bytes_saved);
-                        return y;
-                    },
-                    .refused => |diag| {
-                        self.stats.recordRefusal(diag);
-                    },
-                }
-            } else {
-                self.stats.recordRefusal(.{
-                    .rule = .add_rms_norm_residual,
-                    .slot = .step_peephole,
-                    .reason = .aliasing_tensors,
-                    .detail = "weight tensor must not alias pending residual output",
-                });
+            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
+                .matched => |m| {
+                    self.pending = .none;
+                    errdefer self.abortRecording();
+                    try fused.rmsNormResidual(self.ctx.dev, &self.ctx.pipelines, &self.enc, p.a, p.b, weight, p.out, y, eps);
+                    self.stats.recordFused(m.launches_before, m.launches_after);
+                    return y;
+                },
+                .refused => |diag| {
+                    self.stats.recordRefusal(diag);
+                },
             }
         }
         try self.flushPending();
-        const y = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         errdefer self.abortRecording();
         try ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weight, y, eps);
         self.stats.recordUnfused(1);
@@ -390,85 +402,44 @@ pub const Step = struct {
         return y;
     }
 
-    /// Layer 1 explicit fusion API for linear projections with optional pre-op / post-op hooks.
-    /// Fails closed under `.require_fused` when no prebuilt fused kernel matches the contract;
-    /// runs the exact unfused sequence under `.allow_unfused_fallback` while recording the diagnostic.
-    pub fn linearFused(self: *Step, x: Tensor, w: Weight, opts: fusion.LinearFusionOpts) Error!Tensor {
+    /// Layer 1 explicit single-pass elementwise `map` chain.
+    /// Executes either a single op or a prebuilt fused pair (`add` + `rms_norm`) in one launch;
+    /// fails closed on empty or unmatched multi-op chains with zero runtime fallback.
+    pub fn map(self: *Step, x: Tensor, chain: []const MapOp) Error!Tensor {
         try self.flushPending();
-        switch (fusion.matchLinearFusion(self.ctx.dev.vt.kind, qs.getMathOrder(), x, w, opts)) {
-            .matched => return self.linear(x, w),
+        switch (fusion.planMapChain(chain)) {
             .refused => |diag| {
                 self.stats.recordRefusal(diag);
-                if (opts.policy == .require_fused) return error.UnsupportedOperation;
+                return if (diag.reason == .empty_chain) error.InvalidShape else error.UnsupportedOperation;
+            },
+            .fused_add_rms_norm => |pair| {
+                const out = try self.rmsNormResidual(x, pair.residual, pair.weight, pair.eps);
+                return out.normed;
+            },
+            .single => |op| return switch (op) {
+                .add => |b| try self.add(x, b),
+                .mul => |b| try self.elemwiseBinary(x, b, .mul),
+                .silu_mul => |b| try self.elemwiseBinary(x, b, .silu_mul),
+                .rms_norm => |rn| try self.rmsNorm(x, rn.weight, rn.eps),
+                .gated => |act| try self.gated(x, act),
             },
         }
-        const cur_in = switch (opts.pre_op) {
-            .none => x,
-            .rms_norm => |rn| try self.rmsNorm(x, rn.weight, rn.eps),
-        };
-        const lin_out = try self.linear(cur_in, w);
-        return switch (opts.post_op) {
-            .none => lin_out,
-            .residual_add => |r| try self.add(lin_out, r),
-            .gated => |act| try self.gated(lin_out, act),
-        };
     }
 
-    /// Layer 1 explicit elementwise `map` chain executing fusible pairs in one pass.
-    pub fn map(self: *Step, x: Tensor, chain: []const fusion.MapOp, policy: fusion.FusionPolicy) Error!Tensor {
+    fn elemwiseBinary(self: *Step, a: Tensor, b: Tensor, op: enum { mul, silu_mul }) Error!Tensor {
         try self.flushPending();
-        if (chain.len == 0) {
-            self.stats.recordRefusal(.{
-                .rule = .map_elemwise_chain,
-                .slot = .map_chain,
-                .reason = .empty_chain,
-                .detail = "map chain must contain at least one operation",
-            });
-            return error.InvalidShape;
-        }
-        const match = fusion.matchMapChain(self.ctx.dev.vt.kind, qs.getMathOrder(), x, chain);
-        if (match == .refused) {
-            self.stats.recordRefusal(match.refused);
-            if (policy == .require_fused) return error.UnsupportedOperation;
-        }
-        var cur = x;
-        var i: usize = 0;
-        while (i < chain.len) {
-            if (i + 1 < chain.len and chain[i] == .add and chain[i + 1] == .rms_norm) {
-                const rn = chain[i + 1].rms_norm;
-                if (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), cur, chain[i].add, rn.weight, rn.eps, .map_chain) == .matched) {
-                    const out = try self.rmsNormResidual(cur, chain[i].add, rn.weight, rn.eps);
-                    cur = out.normed;
-                    i += 2;
-                    continue;
-                }
-            }
-            cur = switch (chain[i]) {
-                .add => |b| try self.add(cur, b),
-                .mul => |b| blk: {
-                    try self.flushPending();
-                    try self.check(.add, cur);
-                    const y = try self.scratch.allocTensor(cur.shapeSlice(), cur.dtype);
-                    errdefer self.abortRecording();
-                    try ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, cur, b, y, .mul);
-                    self.stats.recordUnfused(1);
-                    break :blk y;
-                },
-                .silu_mul => |b| blk: {
-                    try self.flushPending();
-                    try self.check(.add, cur);
-                    const y = try self.scratch.allocTensor(cur.shapeSlice(), cur.dtype);
-                    errdefer self.abortRecording();
-                    try ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, cur, b, y, .silu_mul);
-                    self.stats.recordUnfused(1);
-                    break :blk y;
-                },
-                .rms_norm => |rn| try self.rmsNorm(cur, rn.weight, rn.eps),
-                .gated => |act| try self.gated(cur, act),
-            };
-            i += 1;
-        }
-        return cur;
+        try self.check(.add, a);
+        if (a.dtype != b.dtype) return error.InvalidDType;
+        try self.check(.add, b);
+        if (a.ndim != b.ndim or !std.mem.eql(i32, a.shapeSlice(), b.shapeSlice())) return error.InvalidShape;
+        const y = try self.scratch.allocTensor(a.shapeSlice(), a.dtype);
+        errdefer self.abortRecording();
+        try ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, a, b, y, switch (op) {
+            .mul => .mul,
+            .silu_mul => .silu_mul,
+        });
+        self.stats.recordUnfused(1);
+        return y;
     }
 
     pub fn gated(self: *Step, pair: Tensor, activation: Activation) Error!Tensor {
@@ -488,7 +459,7 @@ pub const Step = struct {
         try self.check(.add, a);
         try same(a, b);
         const y = try self.scratch.allocTensor(a.shapeSlice(), a.dtype);
-        if (self.fusion_enabled and self.ctx.dev.vt.kind == .metal and qs.getMathOrder() != .mlx and a.dtype == .bfloat16 and a.ndim == 2) {
+        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, qs.getMathOrder(), a, b)) {
             self.pending = .{ .add = .{ .a = a, .b = b, .out = y } };
             return y;
         }

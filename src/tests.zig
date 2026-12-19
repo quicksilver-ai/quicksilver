@@ -5873,114 +5873,367 @@ test "kernel_groups: O(1) DispatchTable.get, out-of-bounds refusal, and 1-stage 
     try reg.shutdown();
 }
 
-test "llm_fusion: contract matcher accepts valid Metal fast_lossless chains and refuses mismatches fail-closed" {
-    const lf = qs.llm.fusion;
-    var dummy_a: u64 = 1;
-    var dummy_b: u64 = 2;
-    var dummy_w: u64 = 3;
+test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, and negative cases" {
+    defer qs.types.setMathOrder(null);
+    qs.types.setMathOrder(.fast_lossless);
 
-    const x = try qs.Tensor.initContiguous(&dummy_a, 0, null, &.{ 8, 2048 }, .bfloat16);
-    const r = try qs.Tensor.initContiguous(&dummy_b, 0, null, &.{ 8, 2048 }, .bfloat16);
-    const w = try qs.Tensor.initContiguous(&dummy_w, 0, null, &.{2048}, .bfloat16);
-    const x_f32 = try qs.Tensor.initContiguous(&dummy_a, 0, null, &.{ 8, 2048 }, .float32);
-    const x_3d = try qs.Tensor.initContiguous(&dummy_a, 0, null, &.{ 1, 8, 2048 }, .bfloat16);
-    const w_bad = try qs.Tensor.initContiguous(&dummy_w, 0, null, &.{1024}, .bfloat16);
-    const w_alias = try qs.Tensor.initContiguous(&dummy_a, 0, null, &.{2048}, .bfloat16);
+    const Mock = struct {
+        var next_buf_id: usize = 0x1000;
+        var next_cmd_id: usize = 0x10000;
+        var next_enc_id: usize = 0x20000;
+        var compiled_names: [64][]const u8 = undefined;
+        var compiled_len: usize = 0;
+        var current_kernel: []const u8 = "";
+        var dispatched: [64][]const u8 = undefined;
+        var dispatched_len: usize = 0;
+        var fail_next_compile: bool = false;
 
-    // 1. Valid Add + RMSNorm -> 1-launch rmsnorm_residual, exact bytes saved = x.nbytes().
-    switch (lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w, 1e-6, .step_peephole)) {
-        .matched => |m| {
-            try std.testing.expectEqual(lf.FusionRuleId.add_rms_norm_residual, m.rule);
-            try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", m.kernel_id);
-            try std.testing.expectEqual(@as(u32, 2), m.launches_before);
-            try std.testing.expectEqual(@as(u32, 1), m.launches_after);
-            try std.testing.expectEqual(x.nbytes(), m.global_bytes_saved);
-        },
-        .refused => return error.TestUnexpectedResult,
+        fn reset() void {
+            current_kernel = "";
+            dispatched_len = 0;
+            fail_next_compile = false;
+        }
+
+        fn devInit(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrFromInt(0x100);
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x200);
+        }
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            next_buf_id += 0x100;
+            return .{ .raw = @ptrFromInt(next_buf_id), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufRetain(raw: *anyopaque) ?*anyopaque {
+            return raw;
+        }
+        fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, fn_name_z: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            if (fail_next_compile) {
+                fail_next_compile = false;
+                return qs.Error.PipelineCompileFailed;
+            }
+            const name = fn_name_z[0..fn_name_z.len];
+            for (compiled_names[0..compiled_len], 0..) |existing, i| {
+                if (std.mem.eql(u8, existing, name)) {
+                    return .{ .raw = @ptrFromInt(0x400 + i * 0x10), .max_threads_per_block = 1024, .warp_size = 32 };
+                }
+            }
+            const idx = compiled_len;
+            compiled_names[idx] = name;
+            compiled_len += 1;
+            return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 1024, .warp_size = 32 };
+        }
+        fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x500);
+        }
+        fn evVal(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evSig(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            next_cmd_id += 0x10;
+            return @ptrFromInt(next_cmd_id);
+        }
+        fn cmdWaitEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdSigEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            next_enc_id += 0x10;
+            return @ptrFromInt(next_enc_id);
+        }
+        fn encSetKernel(_: *anyopaque, kern: *anyopaque) void {
+            const idx = (@intFromPtr(kern) - 0x400) / 0x10;
+            current_kernel = if (idx < compiled_len) compiled_names[idx] else "unknown";
+        }
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {}
+        fn encReplayBatch(_: *anyopaque, _: [*]const qs.backend.ReplayCmd, _: u32, _: [*]const qs.backend.ReplayBind, _: u32, _: ?[*]const u8, _: usize, _: ?[*]const qs.backend.ReplayPatchTensor, _: u32, _: u8) qs.Error!void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetShared(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {}
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            dispatched[dispatched_len] = current_kernel;
+            dispatched_len += 1;
+        }
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            dispatched[dispatched_len] = current_kernel;
+            dispatched_len += 1;
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+            return .{};
+        }
+        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+            return .{};
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+
+        const vt_metal: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = devInit,
+            .deviceRelease = noop1,
+            .deviceArchName = null,
+            .streamCreate = streamCreate,
+            .streamRelease = noop1,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = bufWrap,
+            .bufferRetain = bufRetain,
+            .bufferPurge = null,
+            .bufferRelease = noop1,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernCompile,
+            .kernelRelease = noop1,
+            .eventCreate = evCreate,
+            .eventRelease = noop1,
+            .eventValue = evVal,
+            .eventSignalCpu = evSig,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdWaitEv,
+            .cmdSignalEvent = cmdSigEv,
+            .cmdBeginCompute = cmdBeginCompute,
+            .cmdBeginComputeConcurrent = cmdBeginCompute,
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBuffers = encSetBuffers,
+            .encReplayBatch = encReplayBatch,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetShared,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = noop1,
+            .cmdAddCompletedHandler = null,
+            .cmdCommitAsync = cmdCommitAsync,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdCommitAndWait,
+            .cmdRelease = noop1,
+            .lastError = lastErr,
+        };
+    };
+
+    var ctx = qs.Context{
+        .allocator = std.testing.allocator,
+        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
+        .queue = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) },
+        .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.buffer.WrapCache.initWithVTable(std.testing.allocator, &Mock.vt_metal),
+    };
+    defer ctx.pipelines.deinit();
+    defer ctx.wraps.deinit();
+
+    var inputs = try qs.Arena.init(ctx.dev, 1024 * 1024);
+    defer inputs.deinit();
+    const x = try inputs.allocTensor(&.{ 8, 256 }, .bfloat16);
+    const r = try inputs.allocTensor(&.{ 8, 256 }, .bfloat16);
+    const w = try inputs.allocTensor(&.{256}, .bfloat16);
+    const x_3d = try inputs.allocTensor(&.{ 2, 4, 256 }, .bfloat16);
+    const r_3d = try inputs.allocTensor(&.{ 2, 4, 256 }, .bfloat16);
+    const x_t = try inputs.allocTensor(&.{ 256, 8 }, .bfloat16);
+    const x_f32 = try inputs.allocTensor(&.{ 8, 256 }, .float32);
+
+    var scratch = try qs.Arena.init(ctx.dev, 1024 * 1024);
+    defer scratch.deinit();
+
+    // 1. beginFused fuses `add -> rmsNorm` (weighted AND unweighted) into 1 launch of qs_llm_rmsnorm_residual_bf16.
+    inline for (.{ w, null }) |maybe_w| {
+        Mock.reset();
+        var step = try qs.llm.Step.beginFused(&ctx, &scratch);
+        defer step.deinit();
+        const s = try step.add(x, r);
+        try std.testing.expectEqual(@as(usize, 0), Mock.dispatched_len);
+        _ = try step.rmsNorm(s, maybe_w, 1e-6);
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 1), Mock.dispatched_len);
+        try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
+        const st = step.fusionStats();
+        try std.testing.expectEqual(@as(u32, 1), st.fusions_applied);
+        try std.testing.expectEqual(@as(u32, 2), st.launches_before);
+        try std.testing.expectEqual(@as(u32, 1), st.launches_after);
     }
 
-    // 2. Fail-closed refusals with exact slot & reason diagnostics.
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.unsupported_backend,
-        lf.matchAddRmsNormResidual(.cuda, .fast_lossless, x, r, w, 1e-6, .step_peephole).refused.reason,
-    );
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.unsupported_math_order,
-        lf.matchAddRmsNormResidual(.metal, .mlx, x, r, w, 1e-6, .step_peephole).refused.reason,
-    );
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.missing_weight,
-        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, null, 1e-6, .step_peephole).refused.reason,
-    );
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.unsupported_dtype,
-        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x_f32, r, w, 1e-6, .step_peephole).refused.reason,
-    );
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.unsupported_shape,
-        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x_3d, r, w, 1e-6, .step_peephole).refused.reason,
-    );
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.unsupported_shape,
-        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w_bad, 1e-6, .step_peephole).refused.reason,
-    );
-    var x_strided = x;
-    x_strided.strides[0] = 4096;
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.unsupported_shape,
-        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x_strided, r, w, 1e-6, .step_peephole).refused.reason,
-    );
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.aliasing_tensors,
-        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w_alias, 1e-6, .step_peephole).refused.reason,
-    );
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.invalid_parameter,
-        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w, -1.0, .step_peephole).refused.reason,
-    );
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.invalid_parameter,
-        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w, std.math.nan(f32), .step_peephole).refused.reason,
-    );
-    try std.testing.expectEqual(
-        lf.FusionRefusalReason.invalid_parameter,
-        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w, std.math.inf(f32), .step_peephole).refused.reason,
-    );
+    // 2. 3D [2, 4, 256] also fuses through the single op_contract owner.
+    {
+        Mock.reset();
+        var step = try qs.llm.Step.beginFused(&ctx, &scratch);
+        defer step.deinit();
+        const s = try step.add(x_3d, r_3d);
+        _ = try step.rmsNorm(s, w, 1e-6);
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 1), Mock.dispatched_len);
+        try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
+    }
 
-    // 3. Layer 1 map chain matcher.
-    const chain = [_]lf.MapOp{ .{ .add = r }, .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } } };
-    try std.testing.expectEqual(@as(u32, 1), lf.matchMapChain(.metal, .fast_lossless, x, &chain).matched.launches_after);
-    try std.testing.expectEqual(lf.FusionRefusalReason.empty_chain, lf.matchMapChain(.metal, .fast_lossless, x, &.{}).refused.reason);
-    const chain3 = [_]lf.MapOp{ .{ .add = r }, .{ .mul = r }, .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } } };
-    try std.testing.expectEqual(lf.FusionRefusalReason.no_prebuilt_kernel, lf.matchMapChain(.metal, .fast_lossless, x, &chain3).refused.reason);
+    // 3. Unfused `Step.begin` records 2 separate dispatches (`add`, then `rmsNorm`).
+    {
+        Mock.reset();
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        const s = try step.add(x, r);
+        _ = try step.rmsNorm(s, w, 1e-6);
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 2), Mock.dispatched_len);
+        try std.testing.expectEqualStrings("qs_elemwise_bf16_v8", Mock.dispatched[0]);
+        try std.testing.expectEqualStrings("qs_rms_norm_bf16", Mock.dispatched[1]);
+        try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
+    }
 
-    // 4. Layer 1 linearFused fail-closed diagnostic names the hook slot.
-    const lin_w: qs.llm.Weight = .{ .format = .bf16_nt, .weight = x };
-    const pre_ref = lf.matchLinearFusion(.metal, .fast_lossless, x, lin_w, .{
-        .pre_op = .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } },
-        .post_op = .none,
-        .policy = .require_fused,
-    }).refused;
-    try std.testing.expectEqual(lf.FusionSlot.input_hook, pre_ref.slot);
-    try std.testing.expectEqual(lf.FusionRefusalReason.no_prebuilt_kernel, pre_ref.reason);
+    // 4. Negative: intervening op between `add` and `rmsNorm` flushes in exact program order (no fusion).
+    {
+        Mock.reset();
+        var step = try qs.llm.Step.beginFused(&ctx, &scratch);
+        defer step.deinit();
+        const s = try step.add(x, r);
+        _ = try step.cast(x, .float32);
+        _ = try step.rmsNorm(s, w, 1e-6);
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 3), Mock.dispatched_len);
+        try std.testing.expectEqualStrings("qs_elemwise_bf16_v8", Mock.dispatched[0]);
+        try std.testing.expectEqualStrings("qs_rms_norm_bf16", Mock.dispatched[2]);
+        try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
+    }
 
-    const post_ref = lf.matchLinearFusion(.metal, .fast_lossless, x, lin_w, .{
-        .pre_op = .none,
-        .post_op = .{ .residual_add = r },
-        .policy = .require_fused,
-    }).refused;
-    try std.testing.expectEqual(lf.FusionSlot.output_hook, post_ref.slot);
-    try std.testing.expectEqual(lf.FusionRefusalReason.no_prebuilt_kernel, post_ref.reason);
+    // 5. Negative: `view` or `slice` of pending `add` output flushes first and does NOT fuse.
+    {
+        Mock.reset();
+        var step = try qs.llm.Step.beginFused(&ctx, &scratch);
+        defer step.deinit();
+        const s = try step.add(x, r);
+        const sv = try step.view(s, &.{ 1, 8, 256 });
+        _ = try step.rmsNorm(sv, w, 1e-6);
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 2), Mock.dispatched_len);
+        try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
+    }
+    {
+        Mock.reset();
+        var step = try qs.llm.Step.beginFused(&ctx, &scratch);
+        defer step.deinit();
+        const s = try step.add(x, r);
+        const sl = try step.slice(s, 0, 4);
+        _ = try step.rmsNorm(sl, w, 1e-6);
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 2), Mock.dispatched_len);
+        try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
+    }
 
-    // 5. FusionStats accounting.
-    var st = lf.FusionStats.empty;
-    st.recordUnfused(1);
-    st.recordFused(2, 1, x.nbytes());
-    st.recordRefusal(pre_ref);
-    try std.testing.expectEqual(@as(u32, 3), st.launches_before);
-    try std.testing.expectEqual(@as(u32, 2), st.launches_after);
-    try std.testing.expectEqual(x.nbytes(), st.global_bytes_saved);
-    try std.testing.expectEqual(@as(u32, 1), st.fusions_applied);
-    try std.testing.expectEqual(@as(u32, 1), st.fusions_refused);
-    try std.testing.expectEqual(lf.FusionSlot.input_hook, st.last_refusal.?.slot);
+    // 6. Negative: `weight` aliasing pending `add` output is refused by op_contract and runs unfused.
+    {
+        Mock.reset();
+        var step = try qs.llm.Step.beginFused(&ctx, &scratch);
+        defer step.deinit();
+        const s = try step.add(x, r);
+        var w_alias = try qs.Tensor.initContiguous(s.mtl_buf, s.byte_offset, null, &.{256}, .bfloat16);
+        w_alias.strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
+        _ = try step.rmsNorm(s, w_alias, 1e-6);
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 2), Mock.dispatched_len);
+        try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
+        try std.testing.expectEqual(qs.llm.FusionRefusalReason.aliasing_tensors, step.fusionStats().last_refusal.?.reason);
+    }
+
+    // 7. Negative: MathOrder.mlx never defers or fuses; rmsNormResidual fails closed with unsupported_math_order.
+    {
+        defer qs.types.setMathOrder(.fast_lossless);
+        qs.types.setMathOrder(.mlx);
+        Mock.reset();
+        var step = try qs.llm.Step.beginFused(&ctx, &scratch);
+        defer step.deinit();
+        const s = try step.add(x, r);
+        try std.testing.expectEqual(@as(usize, 1), Mock.dispatched_len);
+        _ = try step.rmsNorm(s, w, 1e-6);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step.rmsNormResidual(x, r, w, 1e-6));
+        try std.testing.expectEqual(qs.llm.FusionRefusalReason.unsupported_math_order, step.fusionStats().last_refusal.?.reason);
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 2), Mock.dispatched_len);
+        try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
+    }
+
+    // 8. R4 OOM safety: arena runs out at `rmsNorm` after deferred `add`; pending `add` MUST NOT be dropped.
+    {
+        const row_bytes = x.nbytes();
+        var tiny = try qs.Arena.init(ctx.dev, row_bytes * 4);
+        defer tiny.deinit();
+        // Fill arena so exactly one `row_bytes` allocation remains (enough for `add`, OOM on `rmsNorm`).
+        while (tiny.capacity() - tiny.used() >= row_bytes * 2) {
+            _ = try tiny.allocTensor(&.{ 8, 256 }, .bfloat16);
+        }
+        Mock.reset();
+        var step = try qs.llm.Step.beginFused(&ctx, &tiny);
+        defer step.deinit();
+        const s = try step.add(x, r);
+        try std.testing.expectEqual(@as(usize, 0), Mock.dispatched_len);
+        try std.testing.expectError(qs.Error.ArenaOutOfMemory, step.rmsNorm(s, w, 1e-6));
+        // Pending add was NOT dropped: submit() flushes it cleanly.
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 1), Mock.dispatched_len);
+        try std.testing.expectEqualStrings("qs_elemwise_bf16_v8", Mock.dispatched[0]);
+    }
+
+    // 9. Flush-on-error: compile failure during `flushPending` aborts recording cleanly.
+    {
+        var fresh_ctx = qs.Context{
+            .allocator = std.testing.allocator,
+            .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
+            .queue = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) },
+            .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.buffer.WrapCache.initWithVTable(std.testing.allocator, &Mock.vt_metal),
+        };
+        defer fresh_ctx.pipelines.deinit();
+        defer fresh_ctx.wraps.deinit();
+        Mock.reset();
+        var step = try qs.llm.Step.beginFused(&fresh_ctx, &scratch);
+        defer step.deinit();
+        _ = try step.add(x, r);
+        Mock.fail_next_compile = true;
+        try std.testing.expectError(qs.Error.PipelineCompileFailed, step.flushPending());
+        try std.testing.expect(step.cmd.phase() == null);
+    }
+
+    // 10. Layer 1 `Step.map`: single-owner fail-closed semantics + R6 shape validation on `.mul`/`.silu_mul`.
+    {
+        Mock.reset();
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        try std.testing.expectError(qs.Error.InvalidShape, step.map(x, &.{}));
+        try std.testing.expectEqual(qs.llm.FusionRefusalReason.empty_chain, step.fusionStats().last_refusal.?.reason);
+        // Unmatched 3-op chain fails closed with zero dispatches (never mixed refuse+fuse).
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step.map(x, &.{
+            .{ .add = r },
+            .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } },
+            .{ .mul = r },
+        }));
+        try std.testing.expectEqual(@as(usize, 0), Mock.dispatched_len);
+        try std.testing.expectEqual(qs.llm.FusionRefusalReason.no_prebuilt_kernel, step.fusionStats().last_refusal.?.reason);
+        // R6: [8, 256] * [256, 8] MUST fail with InvalidShape (same elemCount, different shape).
+        try std.testing.expectError(qs.Error.InvalidShape, step.map(x, &.{.{ .mul = x_t }}));
+        try std.testing.expectError(qs.Error.InvalidShape, step.map(x, &.{.{ .silu_mul = x_t }}));
+        try std.testing.expectError(qs.Error.InvalidDType, step.map(x, &.{.{ .mul = x_f32 }}));
+        try std.testing.expectEqual(@as(usize, 0), Mock.dispatched_len);
+        // Valid 2-op chain fuses cleanly into 1 launch.
+        _ = try step.map(x, &.{ .{ .add = r }, .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } } });
+        try step.submit();
+        _ = try step.wait();
+        try std.testing.expectEqual(@as(usize, 1), Mock.dispatched_len);
+        try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
+    }
 }
