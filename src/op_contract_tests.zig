@@ -29,6 +29,10 @@ const CountingMock = struct {
     var bound_names: [MAX_BOUND][]const u8 = @splat("");
     var bound_count: usize = 0;
 
+    var last_bound_name: []const u8 = "";
+    var dispatched_names: [MAX_BOUND][]const u8 = @splat("");
+    var dispatched_count: usize = 0;
+
     const MAX_SLOTS = 16;
     var bound_bufs: [MAX_SLOTS]?*anyopaque = @splat(null);
     var bound_buf_offsets: [MAX_SLOTS]usize = @splat(0);
@@ -39,6 +43,8 @@ const CountingMock = struct {
         dispatch_calls = 0;
         kernel_count = 0;
         bound_count = 0;
+        last_bound_name = "";
+        dispatched_count = 0;
         bound_bufs = @splat(null);
         bound_buf_offsets = @splat(0);
     }
@@ -48,12 +54,17 @@ const CountingMock = struct {
         set_kernel_calls = 0;
         dispatch_calls = 0;
         bound_count = 0;
+        dispatched_count = 0;
         bound_bufs = @splat(null);
         bound_buf_offsets = @splat(0);
     }
 
     fn boundPipelines() []const []const u8 {
         return bound_names[0..bound_count];
+    }
+
+    fn dispatchedPipelines() []const []const u8 {
+        return dispatched_names[0..dispatched_count];
     }
 
     fn deviceInitDefault(_: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
@@ -119,9 +130,12 @@ const CountingMock = struct {
         const addr = @intFromPtr(kernel);
         if (addr >= KERNEL_TAG_BASE) {
             const idx = addr - KERNEL_TAG_BASE;
-            if (idx < kernel_count and bound_count < MAX_BOUND) {
-                bound_names[bound_count] = kernel_names[idx];
-                bound_count += 1;
+            if (idx < kernel_count) {
+                last_bound_name = kernel_names[idx];
+                if (bound_count < MAX_BOUND) {
+                    bound_names[bound_count] = kernel_names[idx];
+                    bound_count += 1;
+                }
             }
         }
     }
@@ -136,9 +150,17 @@ const CountingMock = struct {
     fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
     fn encBarrier(_: *anyopaque) void {}
     fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+        if (dispatched_count < MAX_BOUND) {
+            dispatched_names[dispatched_count] = last_bound_name;
+            dispatched_count += 1;
+        }
         dispatch_calls += 1;
     }
     fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+        if (dispatched_count < MAX_BOUND) {
+            dispatched_names[dispatched_count] = last_bound_name;
+            dispatched_count += 1;
+        }
         dispatch_calls += 1;
     }
     fn encEnd(_: *anyopaque) void {}
@@ -1096,9 +1118,22 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, cfg);
         try qs.ext.llm.ropePositions(dev, &cache, &enc, x_f32, pos, out_f32, cfg);
         try testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.boundPipelines()[0]);
-        try testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.boundPipelines()[1]);
-        try testing.expectEqualStrings("qs_llm_rope_positions_f32", CountingMock.boundPipelines()[2]);
+        try testing.expectEqual(@as(usize, 3), CountingMock.dispatchedPipelines().len);
+        try testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[0]);
+        try testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[1]);
+        try testing.expectEqualStrings("qs_llm_rope_positions_f32", CountingMock.dispatchedPipelines()[2]);
+        // Under QS_EAGER_V2=1, the consecutive identical BF16 PSO bind is deduplicated.
+        const rope_binds = CountingMock.boundPipelines();
+        if (qs.device.isEagerV2Enabled()) {
+            try testing.expectEqual(@as(usize, 2), rope_binds.len);
+            try testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
+            try testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[1]);
+        } else {
+            try testing.expectEqual(@as(usize, 3), rope_binds.len);
+            try testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
+            try testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[1]);
+            try testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[2]);
+        }
     }
 
     // 10. denseGqaAttention
@@ -1126,8 +1161,18 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, cfg);
         try qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q_sq1, k, v, out_sq1, .{ .scale = 0.25, .is_causal = false, .window_size = 2 });
         try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.boundPipelines()[0]);
-        try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.boundPipelines()[1]);
+        try testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[0]);
+        try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[1]);
+        const dense_binds = CountingMock.boundPipelines();
+        if (qs.device.isEagerV2Enabled()) {
+            try testing.expectEqual(@as(usize, 1), dense_binds.len);
+            try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
+        } else {
+            try testing.expectEqual(@as(usize, 2), dense_binds.len);
+            try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
+            try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[1]);
+        }
     }
 }
 
