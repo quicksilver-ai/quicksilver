@@ -8280,8 +8280,12 @@ test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, 
                 logits.hostSlice(u16).?[m * E + e] = qs.f32ToBf16(v);
             }
         }
+        // Row 0: cross-lane exact tie (lane 5 slot 0 vs lane 6 slot 2).
         logits.hostSlice(u16).?[5] = qs.f32ToBf16(10.0);
         logits.hostSlice(u16).?[70] = qs.f32ToBf16(10.0);
+        // Row 1: same-lane exact tie (lane 3 slot 0 = id 3 vs lane 3 slot 1 = id 35).
+        logits.hostSlice(u16).?[1 * E + 3] = qs.f32ToBf16(10.0);
+        logits.hostSlice(u16).?[1 * E + 35] = qs.f32ToBf16(10.0);
         for (bias.hostSlice(f32).?, 0..) |*b, e| b.* = @as(f32, @floatFromInt(@as(i32, @intCast(e % 11)) - 5)) * 0.05;
 
         const cfg_sm: qs.ext.llm.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
@@ -8312,6 +8316,8 @@ test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, 
         try std.testing.expectEqualSlices(i32, &ref_ids_sm, ids_f32.hostSlice(i32).?);
         try std.testing.expectEqual(@as(i32, 5), ids_f32.hostSlice(i32).?[0]);
         try std.testing.expectEqual(@as(i32, 70), ids_f32.hostSlice(i32).?[1]);
+        try std.testing.expectEqual(@as(i32, 3), ids_f32.hostSlice(i32).?[1 * K + 0]);
+        try std.testing.expectEqual(@as(i32, 35), ids_f32.hostSlice(i32).?[1 * K + 1]);
         for (ref_w_sm, w_f32.hostSlice(f32).?) |e, g| {
             try std.testing.expect(@abs(e - g) <= 1e-4);
         }
@@ -8322,9 +8328,9 @@ test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, 
         }
 
         try std.testing.expectEqualSlices(i32, &ref_ids_bf, ids_bf16.hostSlice(i32).?);
-        for (ref_w_bf, w_bf16.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 2e-2);
-        }
+        try std.testing.expectEqual(@as(i32, 3), ids_bf16.hostSlice(i32).?[1 * K + 0]);
+        try std.testing.expectEqual(@as(i32, 35), ids_bf16.hostSlice(i32).?[1 * K + 1]);
+        try std.testing.expectEqualSlices(u16, &ref_w_bf, w_bf16.hostSlice(u16).?);
 
         // Repeat determinism across all 3 MoE router dispatches (softmax f32, sigmoid+bias f32, softmax bf16).
         const first_w_sm = try std.testing.allocator.alloc(u32, M * K);
