@@ -54,8 +54,11 @@ jobs:
         env:
           CLANG_BIN: /usr/lib/llvm-19/bin/clang++
         run: |
-          zig build quickgroup-common-test
-          scripts/ci/run-test scripts/check-kernel-groups-aot.sh
+          zig build quickgroup-common-test qs-fusion-gen
+          FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
+          rm -rf "${FUSION_OUT}"
+          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/fusion/kernels/*.qkh.hpp
+          scripts/ci/run-test scripts/check-kernel-groups-aot.sh --fusion-dir "${FUSION_OUT}"
 
   route:
     uses: ./.github/workflows/darkbloom-route.yml
@@ -82,7 +85,10 @@ jobs:
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
-      - name: Compile all .qk.hpp kernels to Metal 3.2 metallibs
+      - name: Compile all .qk.hpp, .qkh.hpp, and generated fusion kernels to Metal metallibs
         run: |
-          zig build quickgroup-common-test
-          scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal
+          zig build quickgroup-common-test qs-fusion-gen
+          FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
+          rm -rf "${FUSION_OUT}"
+          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/fusion/kernels/*.qkh.hpp
+          scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"
