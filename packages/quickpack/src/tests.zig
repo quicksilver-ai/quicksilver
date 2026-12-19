@@ -6582,6 +6582,8 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
             try std.testing.expectEqualStrings(kv.value, got_v);
         }
     }
+}
+
 test "#437: license SPDX scan fails closed when directory nesting exceeds depth 32" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -6648,6 +6650,33 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     var ok_rep = try license.checkPackageLicense(alloc, io, &ok_dir, true, null);
     defer ok_rep.deinit();
     try std.testing.expect(!ok_rep.blocked);
+
+    // Unreadable (mode 000) source file must also fail closed rather than silently skipping SPDX scan.
+    if (std.c.geteuid() != 0) {
+        try tmp.dir.createDirPath(io, "unreadable_pkg");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "unreadable_pkg/LICENSE",
+            .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "unreadable_pkg/secret.c",
+            .data = "// SPDX-License-Identifier: GPL-3.0-only\nint s(void) { return 0; }\n",
+        });
+        const secret_z = try std.fmt.allocPrintSentinel(alloc, "{s}/unreadable_pkg/secret.c", .{root}, 0);
+        defer alloc.free(secret_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(secret_z.ptr, 0));
+        defer _ = std.c.chmod(secret_z.ptr, 0o644);
+
+        const ur_dir_path = try std.fmt.allocPrint(alloc, "{s}/unreadable_pkg", .{root});
+        defer alloc.free(ur_dir_path);
+        var ur_dir = try store_mod.Dir.openPath(alloc, ur_dir_path);
+        defer ur_dir.close();
+        var ur_rep = try license.checkPackageLicense(alloc, io, &ur_dir, true, null);
+        defer ur_rep.deinit();
+        try std.testing.expect(ur_rep.blocked);
+        try std.testing.expect(ur_rep.block_reason != null);
+        try std.testing.expect(std.mem.indexOf(u8, ur_rep.block_reason.?, "could not be read") != null);
+    }
 }
 
 test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env map" {

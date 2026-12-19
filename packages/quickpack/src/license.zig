@@ -893,6 +893,15 @@ fn scanSourceSpdxHeadersRec(
                 if (extractSpdxFromHeader(hdr)) |spdx| {
                     try report.addFinding(child_path, spdx, true);
                 }
+            } else {
+                try recordManifestError(
+                    allocator,
+                    report,
+                    err_path,
+                    err_reason,
+                    child_path,
+                    "source file could not be read for SPDX header verification (fail-closed)",
+                );
             }
         }
     }
