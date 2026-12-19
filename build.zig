@@ -1619,6 +1619,27 @@ pub fn build(b: *std.Build) void {
     const microbench_dir = b.option([]const u8, "microbench", "Path to pinned llm-test-infra checkout providing microbench/core.zig");
     const qwen4_bench_step = b.step("qwen4-fus-bench", "Run Qwen4 26-row interleaved A/B timing + PIPEINFO suite (requires -Dmicrobench)");
     const qwen4_bench_build_step = b.step("qwen4-fus-bench-build", "Build the qwen4-fus-bench test binary (requires -Dmicrobench)");
+    const llm_bench_step = b.step("qs-llm-bench", "Run quickgroup-llm Slices 2-4 interleaved A/B timing + PIPEINFO suite (requires -Dmicrobench)");
+    const llm_bench_build_step = b.step("qs-llm-bench-build", "Build the qs-llm-bench test binary (requires -Dmicrobench)");
+
+    const llm_parity_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/llm/test/s234_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+        },
+    });
+    const llm_parity_tests = b.addTest(.{
+        .filters = filters,
+        .name = "qs-llm-s234-parity",
+        .root_module = llm_parity_mod,
+    });
+    const run_llm_parity = b.addRunArtifact(llm_parity_tests);
+    run_llm_parity.has_side_effects = true;
+    b.step("qs-llm-s234-parity", "Run zero-timing 0-ULP bit-exact parity of Slices 2-4 vs origin/main qs_llm.metal").dependOn(&run_llm_parity.step);
     if (microbench_dir) |mb_dir| {
         // Never reuse a cached configure graph when `-Dmicrobench` is set: always re-read and
         // re-hash the full 3-file import closure on disk, then compile only from the verified
@@ -1686,11 +1707,40 @@ pub fn build(b: *std.Build) void {
             run_qwen4_bench.has_side_effects = true;
             qwen4_bench_step.dependOn(&run_qwen4_bench.step);
             qwen4_bench_build_step.dependOn(&b.addInstallArtifact(qwen4_bench_tests, .{}).step);
+
+            const llm_bench_mod = b.createModule(.{
+                .root_source_file = b.path("packages/groups/llm/test/s234_bench.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+                    .{ .name = "microbench_core", .module = mb_core_mod },
+                },
+            });
+            if (target.result.os.tag == .macos) {
+                for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |fw| {
+                    llm_bench_mod.linkFramework(fw, .{});
+                }
+                llm_bench_mod.linkSystemLibrary("objc", .{});
+            }
+            const llm_bench_tests = b.addTest(.{
+                .filters = filters,
+                .name = "qs-llm-bench",
+                .root_module = llm_bench_mod,
+            });
+            const run_llm_bench = b.addRunArtifact(llm_bench_tests);
+            run_llm_bench.has_side_effects = true;
+            llm_bench_step.dependOn(&run_llm_bench.step);
+            llm_bench_build_step.dependOn(&b.addInstallArtifact(llm_bench_tests, .{}).step);
         }
     } else {
         const missing_mb = b.addFail("qwen4-fus-bench requires -Dmicrobench=<path to pinned llm-test-infra checkout>");
         qwen4_bench_step.dependOn(&missing_mb.step);
         qwen4_bench_build_step.dependOn(&missing_mb.step);
+        llm_bench_step.dependOn(&missing_mb.step);
+        llm_bench_build_step.dependOn(&missing_mb.step);
     }
 
     // Self-test verifying both `qwen4-fus-bench-build` and `qwen4-fus-bench` fail closed with
