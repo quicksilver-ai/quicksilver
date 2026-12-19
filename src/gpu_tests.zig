@@ -5402,6 +5402,71 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
     }
 }
 
+test "gpu: kernel-group units load from build-time precompiled metallibs (zero JIT)" {
+    const kg_llm = @import("quickgroup_llm");
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    // 1. Moved `quickgroup-llm` precise unit (with `#include "qs_kernel.h"` inlined) must hit precompiled metallib.
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_llm_greedy_argmax_bf16",
+        .msl_source = kg_llm.CORE_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(
+        @as(c_int, 1),
+        qs.backend.metal.c.qs_library_is_precompiled(
+            ctx.dev.raw,
+            kg_llm.CORE_MSL.ptr,
+            kg_llm.CORE_MSL.len,
+            @intFromEnum(qs.MathMode.precise),
+        ),
+    );
+
+    // 2. Moved `quickgroup-llm` mlx_safe unit (`QS_FP_CONTRACT_ON=1`) must also hit precompiled metallib.
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_llm_fused_gate_up_bf16",
+        .msl_source = kg_llm.TRANSCENDENTAL_MSL,
+        .math_mode = .mlx_safe,
+    });
+    try std.testing.expectEqual(
+        @as(c_int, 1),
+        qs.backend.metal.c.qs_library_is_precompiled(
+            ctx.dev.raw,
+            kg_llm.TRANSCENDENTAL_MSL.ptr,
+            kg_llm.TRANSCENDENTAL_MSL.len,
+            @intFromEnum(qs.MathMode.mlx_safe),
+        ),
+    );
+
+    // 3. Undeclared `.qk.hpp` unit (`quickgroup-formats`) fails closed to Metal + precise precompile.
+    const fmt_lib = qs.backend.metal.precompiledMetallibBytes("qs_formats_decode.qk.hpp") orelse
+        return error.MissingPrecompiledMetallib;
+    try std.testing.expect(std.mem.startsWith(u8, fmt_lib, "MTLB"));
+
+    // 4. Negative control: an ad-hoc inline MSL source has no precompiled entry and reports 0 (JIT).
+    const adhoc_msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_precompiled_probe_jit_only(device float* o [[buffer(0)]]) { o[0] = 1.0f; }
+    ;
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_precompiled_probe_jit_only",
+        .msl_source = adhoc_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        qs.backend.metal.c.qs_library_is_precompiled(
+            ctx.dev.raw,
+            adhoc_msl.ptr,
+            adhoc_msl.len,
+            @intFromEnum(qs.MathMode.precise),
+        ),
+    );
+}
+
 test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max/BF16 NaN parity on Metal" {
     const kg = @import("quickgroup_common");
     const allocator = std.testing.allocator;

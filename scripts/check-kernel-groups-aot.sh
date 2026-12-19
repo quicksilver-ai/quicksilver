@@ -103,9 +103,10 @@ validate_backends_tsv_row() {
     local rel_path="$1"
     local backends="$2"
     local math_mode="$3"
-    local extra="$4"
+    local metal_std="${4:-}"
+    local extra="${5:-}"
     if [ -n "${extra:-}" ] || [ -z "${backends:-}" ] || [ -z "${math_mode:-}" ]; then
-        echo "ERROR: malformed backends.tsv row (expected 3 tab-separated columns <rel_path><TAB><backends><TAB><math_mode>): ${rel_path}" >&2
+        echo "ERROR: malformed backends.tsv row (expected 3 or 4 tab-separated columns <rel_path><TAB><backends><TAB><math_mode>[<TAB><metal_std>]): ${rel_path}" >&2
         return 1
     fi
     if ! validate_backends_list "$backends"; then
@@ -123,6 +124,15 @@ validate_backends_tsv_row() {
         echo "ERROR: math_mode=mlx_safe for ${rel_path} is Metal-only (got backends='${backends}')" >&2
         return 1
     fi
+    if [ -n "$metal_std" ]; then
+        case "$metal_std" in
+            metal3.2|metal4) ;;
+            *)
+                echo "ERROR: invalid metal_std for ${rel_path}: '${metal_std}' (expected metal3.2|metal4)" >&2
+                return 1
+                ;;
+        esac
+    fi
     return 0
 }
 
@@ -131,18 +141,20 @@ validate_backends_tsv_row() {
 DECL_QK_PATHS=()
 DECL_QK_BACKENDS=()
 DECL_QK_MATH_MODES=()
+DECL_QK_METAL_STDS=()
 while IFS= read -r btsv; do
     [ -n "$btsv" ] || continue
     bdir="$(dirname "$btsv")"
-    while IFS=$'\t' read -r rel_path backends math_mode extra; do
+    while IFS=$'\t' read -r rel_path backends math_mode metal_std extra; do
         case "$rel_path" in
             ""|\#*) continue ;;
         esac
-        if ! validate_backends_tsv_row "$rel_path" "${backends:-}" "${math_mode:-}" "${extra:-}"; then
+        if ! validate_backends_tsv_row "$rel_path" "${backends:-}" "${math_mode:-}" "${metal_std:-}" "${extra:-}"; then
             echo "ERROR: failed to parse ${btsv}" >&2
             exit 1
         fi
         mm="$math_mode"
+        mstd="${metal_std:-metal3.2}"
         full_qk="${bdir}/${rel_path}"
         if [ ! -f "$full_qk" ]; then
             echo "ERROR: ${btsv} declares missing .qk.hpp file: ${full_qk}" >&2
@@ -157,6 +169,7 @@ while IFS= read -r btsv; do
         DECL_QK_PATHS+=("$full_qk")
         DECL_QK_BACKENDS+=("$backends")
         DECL_QK_MATH_MODES+=("$mm")
+        DECL_QK_METAL_STDS+=("$mstd")
     done < "$btsv"
 done < <(find "${ROOT_DIR}/packages/groups" -type f -name 'backends.tsv' | sort)
 
@@ -186,11 +199,25 @@ lookup_qk_math_mode() {
     printf '%s\n' "precise"
 }
 
+lookup_qk_metal_std() {
+    local target="$1"
+    local i
+    for i in "${!DECL_QK_PATHS[@]}"; do
+        if [ "${DECL_QK_PATHS[$i]}" = "$target" ]; then
+            printf '%s\n' "${DECL_QK_METAL_STDS[$i]}"
+            return 0
+        fi
+    done
+    printf '%s\n' "metal3.2"
+}
+
 KERNEL_BACKENDS=()
 KERNEL_MATH_MODES=()
+KERNEL_METAL_STDS=()
 for KSRC in "${KERNEL_SRCS[@]}"; do
     KERNEL_BACKENDS+=("$(lookup_qk_backends "$KSRC")")
     KERNEL_MATH_MODES+=("$(lookup_qk_math_mode "$KSRC")")
+    KERNEL_METAL_STDS+=("$(lookup_qk_metal_std "$KSRC")")
 done
 
 # Single-owner FP contraction policy: `KernelBundle.math_mode` and `backends.tsv` own
@@ -494,18 +521,23 @@ if [ "$MODE" = "metal" ]; then
         KSRC="${KERNEL_SRCS[$i]}"
         KBE="${KERNEL_BACKENDS[$i]}"
         KMM="${KERNEL_MATH_MODES[$i]}"
+        KSTD="${KERNEL_METAL_STDS[$i]}"
         KDIR="$(dirname "$KSRC")"
         KTAG="k$((i + 1))_$(basename "$KSRC" .qk.hpp)"
         if ! backends_has "$KBE" metal; then
             echo "[kg-aot] manifest backends=${KBE} kernel=${KTAG} (no metal target)"
             continue
         fi
+        AOT_STD="metal3.2"
+        if [ "$KSTD" = "metal4" ]; then
+            AOT_STD="metal4.0"
+        fi
         MSL_FILE="${TMP_DIR}/${KTAG}.metal"
         AIR_FILE="${TMP_DIR}/${KTAG}.air"
         LIB_FILE="${TMP_DIR}/${KTAG}.metallib"
         cp "$KSRC" "$MSL_FILE"
         metal_mm_flags_for_mode "$KMM"
-        "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
+        "$METAL_BIN" -std="$AOT_STD" -O2 "${METAL_MM_FLAGS[@]}" \
             -I"$INC_DIR" -I"$KDIR" -c "$MSL_FILE" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
         test -s "$LIB_FILE"
@@ -529,10 +561,10 @@ EOF
 QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
 EOF
         fi
-        "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
+        "$METAL_BIN" -std="$AOT_STD" -O2 "${METAL_MM_FLAGS[@]}" \
             -I"$INC_DIR" -I"$KDIR" -c "$MM_PROBE_FILE" -o "${TMP_DIR}/${KTAG}_mm_probe.air"
         METAL_QK_COUNT=$((METAL_QK_COUNT + 1))
-        echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
+        echo "[kg-aot] compiled target=metal std=${AOT_STD} kernel=${KTAG} math_mode=${KMM} (verified)"
     done
 
     METAL_QKH_COUNT=0

@@ -645,6 +645,32 @@ static pthread_mutex_t g_lib_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static QsLibCacheEntry g_lib_cache[QS_LIB_CACHE_CAP];
 static int g_lib_cache_count = 0;
 
+static void compute_source_sha256(const char* source, size_t source_len, uint8_t out_digest[CC_SHA256_DIGEST_LENGTH]);
+
+QS_HIDDEN int qs_library_is_precompiled(
+    void* dev,
+    const char* source,
+    size_t source_len,
+    int math_mode) {
+    if (dev == NULL || source == NULL || source_len == 0) return -1;
+    MTLLanguageVersion lang_ver = detect_metal_version();
+    uint8_t src_sha[CC_SHA256_DIGEST_LENGTH];
+    compute_source_sha256(source, source_len, src_sha);
+    int found = -1;
+    pthread_mutex_lock(&g_lib_cache_mu);
+    for (int i = 0; i < g_lib_cache_count; ++i) {
+        if (g_lib_cache[i].dev == dev &&
+            g_lib_cache[i].lang_ver == (uint32_t)lang_ver &&
+            g_lib_cache[i].math_mode == (int32_t)math_mode &&
+            memcmp(g_lib_cache[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
+            found = g_lib_cache[i].is_precompiled ? 1 : 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lib_cache_mu);
+    return found;
+}
+
 static id<MTLLibrary> compile_library_from_source(
     id<MTLDevice> d,
     MTLLanguageVersion lang_ver,

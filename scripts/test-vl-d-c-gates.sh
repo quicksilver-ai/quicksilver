@@ -1200,6 +1200,108 @@ else
   fail "C06ak4 metalfe vs sibling patch mismatch" "rc=$rc_ak4 err=$(cat "$TMP/c06ak4.err" 2>/dev/null)"
 fi
 
+# C06al: --groups-dir kernel-group precompile (portable inlined qs_kernel.h, mlx_safe, verbatim Metal elem, undeclared fail-closed, non-Metal skip, fail-closed malformed backends.tsv)
+kg_root="$TMP/c06al-groups"
+mkdir -p "$kg_root/common/include" "$kg_root/llm/kernels" "$kg_root/elem/kernels" "$kg_root/cuda_only/kernels" "$kg_root/undecl/kernels"
+printf '// qs_kernel.h v1\n' > "$kg_root/common/include/qs_kernel.h"
+printf '// core\n#include "qs_kernel.h"\nkernel void k_core() {}\n' > "$kg_root/llm/kernels/k_core.qk.hpp"
+printf '// trans\n#include "qs_kernel.h"\nkernel void k_trans() {}\n' > "$kg_root/llm/kernels/k_trans.qk.hpp"
+printf 'kernels/k_core.qk.hpp\tmetal,cuda\tprecise\nkernels/k_trans.qk.hpp\tmetal\tmlx_safe\n' > "$kg_root/llm/backends.tsv"
+printf '#include <metal_stdlib>\nkernel void k_elem() {}\n' > "$kg_root/elem/kernels/k_elem_verbatim.qk.hpp"
+printf 'kernels/k_elem_verbatim.qk.hpp\tmetal\tprecise\n' > "$kg_root/elem/backends.tsv"
+printf 'kernel void k_cuda_only() {}\n' > "$kg_root/cuda_only/kernels/k_cuda_only.qk.hpp"
+printf 'kernels/k_cuda_only.qk.hpp\tcuda\tprecise\n' > "$kg_root/cuda_only/backends.tsv"
+printf '#include <metal_stdlib>\nkernel void k_undecl() {}\n' > "$kg_root/undecl/kernels/k_undecl.qk.hpp"
+
+rc_al1=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$TMP/c06al1/out" --depfile "$TMP/c06al1/deps.d" --groups-dir "$kg_root" \
+  >"$TMP/c06al1.out" 2>"$TMP/c06al1.err" || rc_al1=$?
+if [ "$rc_al1" -eq 0 ] && python3 - "$TMP/c06al1/out" "$TMP/c06al1/deps.d" "$kg_root" <<'PY'
+import hashlib, json, os, re, sys
+out_dir, dep_path, gdir = sys.argv[1:4]
+zig_txt = open(os.path.join(out_dir, "precompiled_metallibs.zig")).read()
+dep_txt = open(dep_path).read()
+rcpt = json.load(open(os.path.join(out_dir, "precompiled_metallibs.receipt.json")))
+
+hdr = open(os.path.join(gdir, "common/include/qs_kernel.h"), "rb").read()
+def assemble(p):
+    s = open(p, "rb").read()
+    m = b'#include "qs_kernel.h"'
+    i = s.find(m)
+    assert i >= 0
+    return s[:i] + hdr + b"\n" + s[i+len(m):]
+
+by_name = {os.path.basename(e["source_path"]): e for e in rcpt["evidence"]}
+assert set(by_name.keys()) == {"k_core.qk.hpp", "k_trans.qk.hpp", "k_elem_verbatim.qk.hpp", "k_undecl.qk.hpp"}, by_name.keys()
+assert "k_cuda_only.qk.hpp" not in zig_txt
+
+assert by_name["k_core.qk.hpp"]["source_sha256"] == hashlib.sha256(assemble(os.path.join(gdir, "llm/kernels/k_core.qk.hpp"))).hexdigest()
+assert by_name["k_core.qk.hpp"]["mode"] == "precise"
+assert "-DQS_REQUIRE_PRECISE=1" in by_name["k_core.qk.hpp"]["flags"]
+assert "-DQS_FP_CONTRACT_ON=1" not in by_name["k_core.qk.hpp"]["flags"]
+
+assert by_name["k_trans.qk.hpp"]["source_sha256"] == hashlib.sha256(assemble(os.path.join(gdir, "llm/kernels/k_trans.qk.hpp"))).hexdigest()
+assert by_name["k_trans.qk.hpp"]["mode"] == "mlx_safe"
+assert "-DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1" in by_name["k_trans.qk.hpp"]["flags"]
+
+raw_elem = open(os.path.join(gdir, "elem/kernels/k_elem_verbatim.qk.hpp"), "rb").read()
+assert by_name["k_elem_verbatim.qk.hpp"]["source_sha256"] == hashlib.sha256(raw_elem).hexdigest()
+assert "-x metal " in by_name["k_elem_verbatim.qk.hpp"]["flags"]
+assert "-DQS_REQUIRE_PRECISE=1" in by_name["k_elem_verbatim.qk.hpp"]["flags"]
+
+assert by_name["k_undecl.qk.hpp"]["mode"] == "precise"
+
+# Verify math_mode integers in generated Zig (precise=1, mlx_safe=3)
+assert re.search(r'\.name = "k_core\.qk\.hpp",.*?\.math_mode = 1,', zig_txt, re.S)
+assert re.search(r'\.name = "k_trans\.qk\.hpp",.*?\.math_mode = 3,', zig_txt, re.S)
+assert re.search(r'\.name = "k_elem_verbatim\.qk\.hpp",.*?\.math_mode = 1,', zig_txt, re.S)
+
+# Depfile contains backends.tsv + qs_kernel.h + .qk.hpp, and zero temp staged paths
+assert "qs_precompile." not in dep_txt, dep_txt
+assert "qs_kernel.h" in dep_txt and "backends.tsv" in dep_txt and "k_elem_verbatim.qk.hpp" in dep_txt
+PY
+then
+  pass "C06al1 --groups-dir precompiles portable inlined (precise + mlx_safe), verbatim Metal, and undeclared units; skips non-Metal"
+else
+  fail "C06al1 --groups-dir precompiles portable inlined (precise + mlx_safe), verbatim Metal, and undeclared units; skips non-Metal" \
+       "rc=$rc_al1 err=$(cat "$TMP/c06al1.err" 2>/dev/null)"
+fi
+
+printf '// qs_kernel.h v2\n' > "$kg_root/common/include/qs_kernel.h"
+rc_al2=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$TMP/c06al2/out" --depfile "$TMP/c06al2/deps.d" --groups-dir "$kg_root" \
+  >"$TMP/c06al2.out" 2>"$TMP/c06al2.err" || rc_al2=$?
+if [ "$rc_al2" -eq 0 ] && python3 - "$TMP/c06al1/out" "$TMP/c06al2/out" <<'PY'
+import json, os, sys
+r1 = {os.path.basename(e["source_path"]): e for e in json.load(open(os.path.join(sys.argv[1], "precompiled_metallibs.receipt.json")))["evidence"]}
+r2 = {os.path.basename(e["source_path"]): e for e in json.load(open(os.path.join(sys.argv[2], "precompiled_metallibs.receipt.json")))["evidence"]}
+assert r1["k_core.qk.hpp"]["source_sha256"] != r2["k_core.qk.hpp"]["source_sha256"]
+assert r1["k_core.qk.hpp"]["content_sha256"] != r2["k_core.qk.hpp"]["content_sha256"]
+assert r1["k_elem_verbatim.qk.hpp"]["source_sha256"] == r2["k_elem_verbatim.qk.hpp"]["source_sha256"]
+PY
+then
+  pass "C06al2 editing qs_kernel.h updates inlined unit source_sha256/content_sha256 without perturbing verbatim Metal unit"
+else
+  fail "C06al2 editing qs_kernel.h updates inlined unit source_sha256/content_sha256 without perturbing verbatim Metal unit" \
+       "rc=$rc_al2 err=$(cat "$TMP/c06al2.err" 2>/dev/null)"
+fi
+
+kg_bad="$TMP/c06al3-bad"
+mkdir -p "$kg_bad/bad/kernels"
+printf 'kernel void k() {}\n' > "$kg_bad/bad/kernels/k.qk.hpp"
+printf 'kernels/k.qk.hpp\tmetal,cuda\tmlx_safe\n' > "$kg_bad/bad/backends.tsv"
+rc_al3=0
+env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
+  /bin/bash "$PRECOMPILE" "$TMP/c06al3/out" --groups-dir "$kg_bad" \
+  >"$TMP/c06al3.out" 2>"$TMP/c06al3.err" || rc_al3=$?
+if [ "$rc_al3" -ne 0 ] && grep -Fq 'Metal-only' "$TMP/c06al3.err" && [ ! -f "$TMP/c06al3/out/precompiled_metallibs.zig" ]; then
+  pass "C06al3 non-Metal mlx_safe backends.tsv fails closed with no partial output"
+else
+  fail "C06al3 non-Metal mlx_safe backends.tsv fails closed with no partial output" "rc=$rc_al3 err=$(cat "$TMP/c06al3.err" 2>/dev/null)"
+fi
+
 c18_tools="$TMP/c18-tools"
 mkdir -p "$c18_tools"
 

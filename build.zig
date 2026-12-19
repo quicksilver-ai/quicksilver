@@ -28,6 +28,68 @@ pub const precompiled_metal_shaders = [_]PrecompiledMetalShader{
     .{ .path = "src/metal/qs_mlx_nax_gemm_thin.metal", .modes = "precise", .std = "metal4" },
 };
 
+fn lessThanOwnedStrings(_: void, a: []u8, b: []u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+fn collectKernelGroupPrecompileInputs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    rel_prefix: []const u8,
+    out: *std.ArrayList([]u8),
+) void {
+    var it = dir.iterate();
+    while (it.next(io) catch @panic("failed to walk packages/groups for metallib precompile")) |entry| {
+        if (std.mem.eql(u8, entry.name, ".git") or
+            std.mem.eql(u8, entry.name, ".zig-cache") or
+            std.mem.eql(u8, entry.name, "zig-out"))
+        {
+            continue;
+        }
+        const kind = if (entry.kind != .unknown)
+            entry.kind
+        else
+            (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind;
+        switch (kind) {
+            .directory => {
+                var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+                defer sub.close(io);
+                const next_prefix = std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name }) catch @panic("OOM");
+                defer allocator.free(next_prefix);
+                collectKernelGroupPrecompileInputs(allocator, io, sub, next_prefix, out);
+            },
+            .file => {
+                if (std.mem.eql(u8, entry.name, "backends.tsv") or
+                    std.mem.endsWith(u8, entry.name, ".qk.hpp") or
+                    std.mem.eql(u8, entry.name, "qs_kernel.h"))
+                {
+                    const rel = std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name }) catch @panic("OOM");
+                    out.append(allocator, rel) catch @panic("OOM");
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn openLazyDir(io: std.Io, allocator: std.mem.Allocator, lp: std.Build.LazyPath) ?std.Io.Dir {
+    const base_root, const sub_path = switch (lp) {
+        .src_path => |sp| .{ sp.owner.root, sp.sub_path },
+        .dependency => |dp| .{ dp.dependency.builder.root, dp.sub_path },
+        else => return null,
+    };
+    const joined = base_root.sub_path.len != 0 and sub_path.len != 0;
+    const rel = if (joined)
+        std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_root.sub_path, sub_path }) catch return null
+    else if (base_root.sub_path.len != 0)
+        base_root.sub_path
+    else
+        sub_path;
+    defer if (joined) allocator.free(rel);
+    return base_root.root_dir.handle.openDir(io, rel, .{ .iterate = true }) catch null;
+}
+
 pub fn attachPrecompiledMetallibs(
     b: *std.Build,
     mod: *std.Build.Module,
@@ -42,6 +104,25 @@ pub fn attachPrecompiledMetallibs(
         cmd.setEnvironmentVariable("ZIG", b.graph.zig_exe);
         cmd.addFileArg(qs_root.path(b, "scripts/precompile_metallibs.sh"));
         const out_dir = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
+        cmd.addArg("--depfile");
+        _ = cmd.addDepFileOutputArg("precompiled_metallibs.d");
+        cmd.addArg("--groups-dir");
+        const groups_lazy = qs_root.path(b, "packages/groups");
+        cmd.addDirectoryArg(groups_lazy);
+        if (openLazyDir(b.graph.io, b.allocator, groups_lazy)) |groups_dir_val| {
+            var groups_dir = groups_dir_val;
+            defer groups_dir.close(b.graph.io);
+            var group_inputs: std.ArrayList([]u8) = .empty;
+            defer {
+                for (group_inputs.items) |p| b.allocator.free(p);
+                group_inputs.deinit(b.allocator);
+            }
+            collectKernelGroupPrecompileInputs(b.allocator, b.graph.io, groups_dir, "packages/groups", &group_inputs);
+            std.mem.sort([]u8, group_inputs.items, {}, lessThanOwnedStrings);
+            for (group_inputs.items) |rel| {
+                cmd.addFileInput(qs_root.path(b, rel));
+            }
+        }
         for (precompiled_metal_shaders) |shader| {
             cmd.addArg("--shader");
             cmd.addFileArg2(qs_root.path(b, shader.path), .{

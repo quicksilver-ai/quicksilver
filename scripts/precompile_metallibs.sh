@@ -209,7 +209,7 @@ hex_to_zig_bytes() {
 
 valid_modes() {
     case "$1" in
-        fast|precise) return 0 ;;
+        fast|precise|mlx_safe) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -221,13 +221,69 @@ valid_std() {
     esac
 }
 
+valid_group_backends_list() {
+    local list="$1"
+    if [ -z "$list" ]; then
+        return 1
+    fi
+    case "$list" in
+        ,*|*,|*,,*) return 1 ;;
+    esac
+    local old_ifs="$IFS" tok
+    IFS=','
+    set -f
+    for tok in $list; do
+        case "$tok" in
+            metal|cuda|hip|rdna4_hsa) ;;
+            *)
+                set +f
+                IFS="$old_ifs"
+                return 1
+                ;;
+        esac
+    done
+    set +f
+    IFS="$old_ifs"
+    return 0
+}
+
+group_backends_has() {
+    local list="$1" needle="$2"
+    case ",${list}," in
+        *",${needle},"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+assemble_qk_with_header() {
+    local hdr="$1" src="$2" out="$3"
+    /usr/bin/perl -0777 -e '
+        open my $hf, "<:raw", $ARGV[0] or die $!;
+        local $/; my $h = <$hf>; close $hf;
+        open my $sf, "<:raw", $ARGV[1] or die $!;
+        my $s = <$sf>; close $sf;
+        my $m = "#include \"qs_kernel.h\"";
+        my $i = index($s, $m);
+        if ($i >= 0) {
+            substr($s, $i, length($m), $h . "\n");
+        }
+        open my $of, ">:raw", $ARGV[2] or die $!;
+        print $of $s; close $of;
+    ' "$hdr" "$src" "$out"
+}
+
 S_PATHS=()
+S_COMPILE_PATHS=()
 S_DISPLAY=()
 S_NAMES=()
 S_SHA=()
 S_CANON=()
 S_REQUIRES4=()
 S_MODE_LISTS=()
+S_IS_QK=()
+S_INLINE_HDR=()
+S_EXTRA_INC_DIR=()
+EXTRA_DEPS=()
 
 JOB_SHADER=()
 JOB_NAMES=()
@@ -372,6 +428,22 @@ EOF
         fi
         k=$((k + 1))
     done
+    if [ "${#EXTRA_DEPS[@]}" -gt 0 ]; then
+        for src in "${EXTRA_DEPS[@]}"; do
+            already=0
+            if [ "${#seen_deps[@]}" -gt 0 ]; then
+                for d in "${seen_deps[@]}"; do
+                    [ "$d" = "$src" ] && { already=1; break; }
+                done
+            fi
+            [ "$already" -eq 1 ] && continue
+            seen_deps+=("$src")
+            if ! item_esc="$(depfile_escape_prereq "$src")"; then
+                exit 1
+            fi
+            esc="${esc} ${item_esc}"
+        done
+    fi
     make_atomic_temp "$DEPFILE"
     DEP_TMP="$LAST_TEMP"
     printf '%s:%s\n' "$target_esc" "$esc" > "$DEP_TMP"
@@ -451,7 +523,18 @@ fi
 S_ARG_PATHS=()
 S_ARG_MODES=()
 S_ARG_STDS=()
+S_ARG_IS_QK=()
+S_ARG_GROUPS_DIRS=()
 while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--groups-dir" ]; then
+        if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+            echo "[quicksilver] ERROR: --groups-dir requires a directory path" >&2
+            exit 1
+        fi
+        S_ARG_GROUPS_DIRS+=("$2")
+        shift 2
+        continue
+    fi
     if [ "$1" != "--shader" ]; then
         echo "[quicksilver] ERROR: precompile arguments must be --shader <path>:<modes>:<std> groups; got: $1" >&2
         exit 1
@@ -475,13 +558,122 @@ while [ "$#" -gt 0 ]; do
     S_ARG_PATHS+=("$path_spec")
     S_ARG_MODES+=("$modes_spec")
     S_ARG_STDS+=("$std_spec")
+    S_ARG_IS_QK+=("0")
     shift 2
 done
+
+# Discover kernel-group `.qk.hpp` units from each `--groups-dir`, deriving backend,
+# math_mode, and optional Metal std (`metal3.2`|`metal4`) from each group's `backends.tsv`.
+# Undeclared `.qk.hpp` files fail closed to `metal,cuda,hip,rdna4_hsa`, `precise`, `metal3.2`.
+DECL_QK_PATHS=()
+DECL_QK_BACKENDS=()
+DECL_QK_MATH_MODES=()
+DECL_QK_STDS=()
+GROUP_COMMON_INC_DIR=""
+GROUP_QS_KERNEL_H=""
+
+if [ "${#S_ARG_GROUPS_DIRS[@]}" -gt 0 ]; then
+    for gdir in "${S_ARG_GROUPS_DIRS[@]}"; do
+        if [ ! -d "$gdir" ]; then
+            echo "[quicksilver] ERROR: --groups-dir does not exist: $gdir" >&2
+            exit 1
+        fi
+        if [ -z "$GROUP_COMMON_INC_DIR" ] && [ -f "${gdir}/common/include/qs_kernel.h" ]; then
+            GROUP_COMMON_INC_DIR="$(canonical_path "${gdir}/common/include")"
+            GROUP_QS_KERNEL_H="${GROUP_COMMON_INC_DIR}/qs_kernel.h"
+        fi
+        while IFS= read -r btsv; do
+            [ -n "$btsv" ] || continue
+            btsv_canon="$(canonical_path "$btsv")"
+            EXTRA_DEPS+=("$btsv_canon")
+            bdir="$(dirname "$btsv_canon")"
+            while IFS=$'\t' read -r rel_path backends math_mode metal_std extra; do
+                case "$rel_path" in
+                    ""|\#*) continue ;;
+                esac
+                if [ -n "${extra:-}" ] || [ -z "${backends:-}" ] || [ -z "${math_mode:-}" ]; then
+                    echo "[quicksilver] ERROR: malformed backends.tsv row in ${btsv}: ${rel_path}" >&2
+                    exit 1
+                fi
+                if ! valid_group_backends_list "$backends"; then
+                    echo "[quicksilver] ERROR: invalid backend token in ${btsv} for ${rel_path}: '${backends}'" >&2
+                    exit 1
+                fi
+                case "$math_mode" in
+                    precise|mlx_safe) ;;
+                    *)
+                        echo "[quicksilver] ERROR: invalid math_mode in ${btsv} for ${rel_path}: '${math_mode}'" >&2
+                        exit 1
+                        ;;
+                esac
+                if [ "$math_mode" = "mlx_safe" ] && [ "$backends" != "metal" ]; then
+                    echo "[quicksilver] ERROR: math_mode=mlx_safe in ${btsv} for ${rel_path} is Metal-only (got '${backends}')" >&2
+                    exit 1
+                fi
+                if [ -z "${metal_std:-}" ]; then
+                    metal_std="metal3.2"
+                elif ! valid_std "$metal_std"; then
+                    echo "[quicksilver] ERROR: invalid metal_std in ${btsv} for ${rel_path}: '${metal_std}' (expected metal3.2|metal4)" >&2
+                    exit 1
+                fi
+                full_qk="${bdir}/${rel_path}"
+                if [ ! -f "$full_qk" ]; then
+                    echo "[quicksilver] ERROR: ${btsv} declares missing .qk.hpp file: ${full_qk}" >&2
+                    exit 1
+                fi
+                full_qk_canon="$(canonical_path "$full_qk")"
+                for prev in "${DECL_QK_PATHS[@]+"${DECL_QK_PATHS[@]}"}"; do
+                    if [ "$prev" = "$full_qk_canon" ]; then
+                        echo "[quicksilver] ERROR: duplicate backends.tsv declaration: ${full_qk_canon}" >&2
+                        exit 1
+                    fi
+                done
+                DECL_QK_PATHS+=("$full_qk_canon")
+                DECL_QK_BACKENDS+=("$backends")
+                DECL_QK_MATH_MODES+=("$math_mode")
+                DECL_QK_STDS+=("$metal_std")
+            done < "$btsv"
+        done < <(find "$gdir" -type f -name 'backends.tsv' | LC_ALL=C sort)
+
+        while IFS= read -r qk_file; do
+            [ -n "$qk_file" ] || continue
+            qk_canon="$(canonical_path "$qk_file")"
+            qk_be="metal,cuda,hip,rdna4_hsa"
+            qk_mm="precise"
+            qk_std="metal3.2"
+            di=0
+            while [ "$di" -lt "${#DECL_QK_PATHS[@]}" ]; do
+                if [ "${DECL_QK_PATHS[$di]}" = "$qk_canon" ]; then
+                    qk_be="${DECL_QK_BACKENDS[$di]}"
+                    qk_mm="${DECL_QK_MATH_MODES[$di]}"
+                    qk_std="${DECL_QK_STDS[$di]}"
+                    break
+                fi
+                di=$((di + 1))
+            done
+            if ! group_backends_has "$qk_be" metal; then
+                continue
+            fi
+            S_ARG_PATHS+=("$qk_canon")
+            S_ARG_MODES+=("$qk_mm")
+            S_ARG_STDS+=("$qk_std")
+            S_ARG_IS_QK+=("1")
+        done < <(find "$gdir" -type f -name '*.qk.hpp' | LC_ALL=C sort)
+    done
+fi
+
+if [ "${#S_ARG_PATHS[@]}" -eq 0 ]; then
+    echo "[quicksilver] ERROR: precompile_metallibs.sh requires at least one shader input" >&2
+    exit 1
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qs_precompile.XXXXXX")"
 
 for idx in "${!S_ARG_PATHS[@]}"; do
     src="${S_ARG_PATHS[$idx]}"
     modes_csv="${S_ARG_MODES[$idx]}"
     std_spec="${S_ARG_STDS[$idx]}"
+    is_qk="${S_ARG_IS_QK[$idx]}"
     if [ -z "$src" ] || [ ! -f "$src" ]; then
         echo "[quicksilver] ERROR: precompile input not found: $src" >&2
         exit 1
@@ -508,7 +700,7 @@ for idx in "${!S_ARG_PATHS[@]}"; do
         if ! valid_modes "$m"; then
             set +f
             IFS="$old_ifs"
-            echo "[quicksilver] ERROR: unknown shader mode '$m' for $src (allowed: fast, precise)" >&2
+            echo "[quicksilver] ERROR: unknown shader mode '$m' for $src (allowed: fast, precise, mlx_safe)" >&2
             exit 1
         fi
         case " $modes_norm " in
@@ -523,13 +715,34 @@ for idx in "${!S_ARG_PATHS[@]}"; do
     if [ "$std_spec" = "metal4" ]; then
         requires4=1
     fi
+    compile_src="$src"
+    inline_hdr=0
+    extra_inc=""
+    if [ "$is_qk" -eq 1 ] && grep -Fq '#include "qs_kernel.h"' "$src"; then
+        if [ -z "$GROUP_QS_KERNEL_H" ] || [ ! -f "$GROUP_QS_KERNEL_H" ]; then
+            echo "[quicksilver] ERROR: $src includes qs_kernel.h but common/include/qs_kernel.h was not found" >&2
+            exit 1
+        fi
+        inline_hdr=1
+        extra_inc="$GROUP_COMMON_INC_DIR"
+        compile_src="${TMP_DIR}/staged_${idx}.metal"
+        assemble_qk_with_header "$GROUP_QS_KERNEL_H" "$src" "$compile_src"
+        EXTRA_DEPS+=("$GROUP_QS_KERNEL_H")
+        sha_hex="$(compute_sha256_hex "$compile_src")"
+    else
+        sha_hex="$(compute_sha256_hex "$src")"
+    fi
     S_PATHS+=("$src")
+    S_COMPILE_PATHS+=("$compile_src")
     S_DISPLAY+=("$(display_shader_path "$src")")
     S_NAMES+=("$base")
-    S_SHA+=("$(compute_sha256_hex "$src")")
+    S_SHA+=("$sha_hex")
     S_CANON+=("$(canonical_path "$src")")
     S_REQUIRES4+=("$requires4")
     S_MODE_LISTS+=("$modes_norm")
+    S_IS_QK+=("$is_qk")
+    S_INLINE_HDR+=("$inline_hdr")
+    S_EXTRA_INC_DIR+=("$extra_inc")
 done
 
 s_count="${#S_PATHS[@]}"
@@ -561,6 +774,8 @@ while [ "$si" -lt "$s_count" ]; do
         mode_int=1
         if [ "$mode" = "fast" ]; then
             mode_int=0
+        elif [ "$mode" = "mlx_safe" ]; then
+            mode_int=3
         fi
         JOB_SHADER+=("$si")
         JOB_NAMES+=("$base")
@@ -603,8 +818,6 @@ fi
 if [ "$TOOLCHAIN_STATE" = "ok" ]; then
     # Prevent inherited MACOSX_DEPLOYMENT_TARGET (e.g. 14.0/15.0) from blocking Metal 4.0 compilation.
     unset MACOSX_DEPLOYMENT_TARGET
-
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qs_precompile.XXXXXX")"
 
     cat > "${TMP_DIR}/probe32.metal" <<'EOF'
 #include <metal_stdlib>
@@ -761,8 +974,15 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
         fi
         if [ "${JOB_MODES[$j]}" = "fast" ]; then
             JOB_FLAGS[j]="${JOB_STD_FLAGS[$j]} $FAST_FLAG"
+        elif [ "${JOB_MODES[$j]}" = "mlx_safe" ]; then
+            JOB_FLAGS[j]="${JOB_STD_FLAGS[$j]} $PRECISE_FLAG -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1"
+        elif [ "${S_IS_QK[$sidx]}" -eq 1 ]; then
+            JOB_FLAGS[j]="${JOB_STD_FLAGS[$j]} $PRECISE_FLAG -DQS_REQUIRE_PRECISE=1"
         else
             JOB_FLAGS[j]="${JOB_STD_FLAGS[$j]} $PRECISE_FLAG"
+        fi
+        if [ "${S_IS_QK[$sidx]}" -eq 1 ] && [ "${S_INLINE_HDR[$sidx]}" -eq 0 ]; then
+            JOB_FLAGS[j]="-x metal ${JOB_FLAGS[$j]}"
         fi
     fi
     j=$((j + 1))
@@ -773,7 +993,9 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
     if [ "${JOB_STATE[$j]}" = "pending" ]; then
         sidx="${JOB_SHADER[$j]}"
         src="${S_PATHS[$sidx]}"
+        compile_src="${S_COMPILE_PATHS[$sidx]}"
         inc_dir="$(dirname "$src")"
+        extra_inc="${S_EXTRA_INC_DIR[$sidx]}"
         air_path="${TMP_DIR}/job_${j}.air"
         tmp_lib="${TMP_DIR}/job_${j}.metallib"
         err_path="${TMP_DIR}/job_${j}.err"
@@ -781,8 +1003,12 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
         dep_path="${TMP_DIR}/job_${j}.d"
         rm -f "$air_path" "$tmp_lib" "$err_path" "$ok_path" "$dep_path"
         (
+            inc_args=(-I "$inc_dir")
+            if [ -n "$extra_inc" ]; then
+                inc_args+=(-I "$extra_inc")
+            fi
             # shellcheck disable=SC2086
-            if "$METAL_BIN" ${JOB_FLAGS[$j]} -I "$inc_dir" -MMD -MF "$dep_path" -c "$src" -o "$air_path" >"$err_path" 2>&1 \
+            if "$METAL_BIN" ${JOB_FLAGS[$j]} "${inc_args[@]}" -MMD -MF "$dep_path" -c "$compile_src" -o "$air_path" >"$err_path" 2>&1 \
                && [ -s "$dep_path" ] \
                && "$METALLIB_BIN" "$air_path" -o "$tmp_lib" >>"$err_path" 2>&1 \
                && [ -s "$tmp_lib" ]; then
@@ -808,15 +1034,18 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
         dep_path="${TMP_DIR}/job_${j}.d"
         if [ -f "$ok_path" ] && [ -s "$tmp_lib" ] && [ -s "$dep_path" ]; then
             if [ "${#EXCLUDE_ROOT_ARGS[@]}" -gt 0 ]; then
-                md_incs="$("$READ_DEPFILE_BIN" "$dep_path" "${S_PATHS[$sidx]}" "${EXCLUDE_ROOT_ARGS[@]}")" && rd_ok=1 || rd_ok=0
+                md_incs="$("$READ_DEPFILE_BIN" "$dep_path" "${S_COMPILE_PATHS[$sidx]}" "${EXCLUDE_ROOT_ARGS[@]}")" && rd_ok=1 || rd_ok=0
             else
-                md_incs="$("$READ_DEPFILE_BIN" "$dep_path" "${S_PATHS[$sidx]}")" && rd_ok=1 || rd_ok=0
+                md_incs="$("$READ_DEPFILE_BIN" "$dep_path" "${S_COMPILE_PATHS[$sidx]}")" && rd_ok=1 || rd_ok=0
             fi
             if [ "$rd_ok" -ne 1 ]; then
                 NUM_FAILED=$((NUM_FAILED + 1))
                 FAILED_SHADERS="${FAILED_SHADERS} ${JOB_NAMES[$j]}(${JOB_MODES[$j]})"
                 rm -f "$tmp_lib"
             else
+                if [ "${S_INLINE_HDR[$sidx]}" -eq 1 ]; then
+                    md_incs="$(printf '%s\n%s\n' "$md_incs" "$GROUP_QS_KERNEL_H" | sed '/^$/d' | LC_ALL=C sort -u)"
+                fi
                 JOB_INCLUDES[j]="$md_incs"
                 JOB_CONTENT_SHA[j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
                 key="${JOB_CONTENT_SHA[$j]}_${JOB_MODES[$j]}"
