@@ -1471,7 +1471,7 @@ pub fn installDepWithOptions(
             };
             const source_real = try realpathAlloc(allocator, src_p);
             defer allocator.free(source_real);
-            if (manifest.isGitMetadataSegment(std.fs.path.basename(source_real))) {
+            if (manifest.hasGitMetadataSegment(source_real)) {
                 std.debug.print("qpk: refusing path dependency '{s}' ('{s}'): resolved target is git metadata\n", .{ dep.name, src_p });
                 return FetchError.GitMetadataPath;
             }

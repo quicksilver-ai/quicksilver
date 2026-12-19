@@ -369,9 +369,12 @@ test "git-meta #5: path dependency targeting .git segment or realpath basename i
     const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
     defer alloc.free(abs_root);
 
-    try tmp.dir.createDirPath(io, "proj/.git");
+    try tmp.dir.createDirPath(io, "proj/.git/objects/sub");
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/.git/LICENSE", .data = MIT_LICENSE });
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/.git/config", .data = "[core]\n\tbare = false\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.git/objects/LICENSE", .data = MIT_LICENSE });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.git/objects/sub/LICENSE", .data = MIT_LICENSE });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.git/objects/sub/blob.txt", .data = "gitdir payload\n" });
 
     const git_path = try std.fmt.allocPrint(alloc, "{s}/proj/.git", .{abs_root});
     defer alloc.free(git_path);
@@ -380,6 +383,12 @@ test "git-meta #5: path dependency targeting .git segment or realpath basename i
     const git_path_z = try alloc.dupeSentinel(u8, git_path, 0);
     defer alloc.free(git_path_z);
     try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(git_path_z.ptr, alias_link.ptr));
+
+    const git_objects_z = try std.fmt.allocPrintSentinel(alloc, "{s}/proj/.git/objects", .{abs_root}, 0);
+    defer alloc.free(git_objects_z);
+    const gitdir_link = try std.fmt.allocPrintSentinel(alloc, "{s}/link_into_gitdir", .{abs_root}, 0);
+    defer alloc.free(gitdir_link);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(git_objects_z.ptr, gitdir_link.ptr));
 
     const store_root = try std.fmt.allocPrint(alloc, "{s}/store", .{abs_root});
     defer alloc.free(store_root);
@@ -411,6 +420,36 @@ test "git-meta #5: path dependency targeting .git segment or realpath basename i
         try std.testing.expectError(
             fetcher.FetchError.GitMetadataPath,
             fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{ .store_root = store_root }),
+        );
+    }
+
+    // Symlink pointing inside a gitdir (`link -> proj/.git/objects`) refused with `subdir:` and with `files:`.
+    {
+        var dep_sub: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "bad_gitdir_sub"),
+            .kind = .lib,
+            .source = .path,
+            .path = try alloc.dupe(u8, gitdir_link),
+            .subdir = try alloc.dupe(u8, "sub"),
+        };
+        defer dep_sub.deinit(alloc);
+        try std.testing.expectError(
+            fetcher.FetchError.GitMetadataPath,
+            fetcher.installDepWithOptions(alloc, io, &dep_sub, "cpu", .{ .store_root = store_root }),
+        );
+    }
+    {
+        var dep_files: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "bad_gitdir_files"),
+            .kind = .lib,
+            .source = .path,
+            .path = try alloc.dupe(u8, gitdir_link),
+        };
+        defer dep_files.deinit(alloc);
+        try dep_files.files.append(alloc, try alloc.dupe(u8, "sub"));
+        try std.testing.expectError(
+            fetcher.FetchError.GitMetadataPath,
+            fetcher.installDepWithOptions(alloc, io, &dep_files, "cpu", .{ .store_root = store_root }),
         );
     }
 }
