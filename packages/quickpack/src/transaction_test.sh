@@ -187,3 +187,19 @@ if "$qpk" install --endpoint cpu --allow-builds >log 2>&1; then exit 1; fi
 grep RuntimeLibraryConflict log
 cmp native.lock quickpack.lock
 cmp "$original" "$wired"
+
+# qpk rollback in a fresh project (no .quickpack/.qpk-previous or no .quickpack/)
+# must return NoPreviousInstallation, not raw FileNotFound (#417).
+for rb_case in initialized empty; do
+    rb_dir="$work/rollback-$rb_case"
+    mkdir -p "$rb_dir"
+    (
+        cd "$rb_dir"
+        if [ "$rb_case" = initialized ]; then
+            "$qpk" init fresh
+        fi
+        if "$qpk" rollback >rb.log 2>&1; then exit 1; fi
+        grep -q '^error: NoPreviousInstallation$' rb.log
+        if grep -q '^error: FileNotFound$' rb.log; then exit 1; fi
+    )
+done
