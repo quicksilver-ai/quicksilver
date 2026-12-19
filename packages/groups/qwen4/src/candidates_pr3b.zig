@@ -91,13 +91,18 @@ comptime {
     for (modes) |mm| {
         if (mm != .mlx_safe) @compileError("PR 3b generated candidate must resolve to MathMode.mlx_safe");
     }
-    const has_params_flags = [_]bool{
-        fusion_gen.qwen4_moe02_router_topk_e256_k8_metal_has_params,
-        fusion_gen.qwen4_moe02_router_topk_gate_e256_k8_gk2048_metal_has_params,
-        fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_has_params,
+    const g = kg_fusion.graphs;
+    const params_checks = [_]struct { root: kg_fusion.tree.Root, emitted: bool }{
+        .{ .root = g.graph_qwen4_moe02_router_topk_e256_k8.single, .emitted = fusion_gen.qwen4_moe02_router_topk_e256_k8_metal_has_params },
+        .{ .root = g.graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048.single, .emitted = fusion_gen.qwen4_moe02_router_topk_gate_e256_k8_gk2048_metal_has_params },
+        .{ .root = g.graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single, .emitted = fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_has_params },
     };
-    for (has_params_flags) |hp| {
-        if (hp) @compileError("PR 3b served-shape candidate must elide Params (zero scalars)");
+    for (params_checks) |chk| {
+        const expected = kg_fusion.params.deriveRootAbiLayout(chk.root, .metal).hasParamsBinding();
+        if (chk.emitted != expected) {
+            @compileError("PR 3b generated _metal_has_params disagrees with deriveRootAbiLayout().hasParamsBinding()");
+        }
+        if (chk.emitted) @compileError("PR 3b served-shape candidate must elide Params (zero scalars)");
     }
 }
 
@@ -213,13 +218,32 @@ pub fn launchDagAtt17(
 }
 
 test "qwen4_fus_unit: FUS2_PR3B_OWNERSHIP partitions all 10 served shapes cleanly" {
+    const expected_bespoke = [_]struct { row: []const u8, shape_tag: []const u8 }{
+        .{ .row = "MOE-02", .shape_tag = "topk_M1" },
+        .{ .row = "MOE-02", .shape_tag = "topk_M8" },
+        .{ .row = "MOE-02", .shape_tag = "topk_M32" },
+    };
     var fused: usize = 0;
     var bespoke: usize = 0;
     for (FUS2_PR3B_OWNERSHIP) |e| {
+        var in_expected_bespoke = false;
+        for (expected_bespoke) |eb| {
+            if (std.mem.eql(u8, e.row, eb.row) and std.mem.eql(u8, e.shape_tag, eb.shape_tag)) {
+                in_expected_bespoke = true;
+                break;
+            }
+        }
         switch (e.owner) {
-            .fused_dag => fused += 1,
-            .bespoke => bespoke += 1,
+            .fused_dag => {
+                try std.testing.expect(!in_expected_bespoke);
+                fused += 1;
+            },
+            .bespoke => {
+                try std.testing.expect(in_expected_bespoke);
+                bespoke += 1;
+            },
         }
     }
-    try std.testing.expectEqual(@as(usize, 10), fused + bespoke);
+    try std.testing.expectEqual(@as(usize, 7), fused);
+    try std.testing.expectEqual(@as(usize, 3), bespoke);
 }
