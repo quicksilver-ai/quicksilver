@@ -252,18 +252,11 @@ fn getOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!P
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-fn resolveGroupOpsMathMode(mode: kg_ops.UnitMathMode) types.MathMode {
-    return switch (mode) {
-        .precise => .precise,
-        .mlx_safe => .mlx_safe,
-    };
-}
-
 fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.COPY_MSL,
-        .math_mode = resolveGroupOpsMathMode(kg_ops.COPY_MATH_MODE),
+        .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
