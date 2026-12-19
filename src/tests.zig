@@ -5464,7 +5464,12 @@ test "kernel_groups: devmatch.seal failures at freeze() keep registry .building"
         // freeze() must fail closed via devmatch.seal and leave registry .building.
         try std.testing.expectError(qs.Error.InvalidShape, reg.freeze());
         try std.testing.expectEqual(qs.ext.RegistryPhase.building, reg.phase());
-        try std.testing.expect(qs.ext.lastRegistryError().len > 0);
+        const err_msg = qs.ext.lastRegistryError();
+        try std.testing.expect(err_msg.len > 0);
+        if (std.mem.eql(u8, tc.label, "missing_fallback")) {
+            try std.testing.expect(std.mem.indexOf(u8, err_msg, "'m5-child' requires fallback 'nonexistent-parent', which is missing from the recipe set") != null);
+            try std.testing.expect(std.mem.indexOf(u8, err_msg, "between") == null);
+        }
         try reg.shutdown();
     }
 }
