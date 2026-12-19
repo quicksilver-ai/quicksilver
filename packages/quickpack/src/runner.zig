@@ -16,6 +16,7 @@ const runtime_mod = @import("runtime.zig");
 const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
+const resolution = @import("resolution.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
@@ -70,6 +71,41 @@ pub fn runScript(
     return runScriptWithOverrides(allocator, io, base_env, m, script_name, extra_args, null, null, null, null);
 }
 
+const LockCheck = struct {
+    manifest: *manifest.Manifest,
+    cli_recipes: []const []const u8,
+};
+
+/// Runs `script_name` with recipe overrides and enforces `quickpack.lock`'s resolution
+/// fingerprint (when a lockfile is present) before executing any hook or script.
+pub fn runScriptWithRecipes(
+    allocator: Allocator,
+    io: std.Io,
+    base_env: *const std.process.Environ.Map,
+    m: *manifest.Manifest,
+    script_name: []const u8,
+    extra_args: []const []const u8,
+    explicit_endpoint: ?[]const u8,
+    explicit_device: ?[]const u8,
+    cli_recipes: []const []const u8,
+    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
+    recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
+) !u8 {
+    return runScriptImpl(
+        allocator,
+        io,
+        base_env,
+        m,
+        script_name,
+        extra_args,
+        explicit_endpoint,
+        explicit_device,
+        recipe_env,
+        recipe_settings,
+        .{ .manifest = m, .cli_recipes = cli_recipes },
+    );
+}
+
 /// Runs `script_name` with optional external device recipe `env:` and `settings:` (`QPK_SETTING_<KEY>`)
 /// plus optional explicit endpoint/device overrides injected into the child process environment.
 pub fn runScriptWithOverrides(
@@ -83,6 +119,34 @@ pub fn runScriptWithOverrides(
     explicit_device: ?[]const u8,
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
     recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
+) !u8 {
+    return runScriptImpl(
+        allocator,
+        io,
+        base_env,
+        m,
+        script_name,
+        extra_args,
+        explicit_endpoint,
+        explicit_device,
+        recipe_env,
+        recipe_settings,
+        null,
+    );
+}
+
+fn runScriptImpl(
+    allocator: Allocator,
+    io: std.Io,
+    base_env: *const std.process.Environ.Map,
+    m: *const manifest.Manifest,
+    script_name: []const u8,
+    extra_args: []const []const u8,
+    explicit_endpoint: ?[]const u8,
+    explicit_device: ?[]const u8,
+    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
+    recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
+    lock_check: ?LockCheck,
 ) !u8 {
     const main_cmd = m.findScript(script_name) orelse return error.ScriptNotFound;
 
@@ -198,6 +262,23 @@ pub fn runScriptWithOverrides(
                 defer allocator.free(sym_key);
                 try env.put(sym_key, sym);
             }
+        }
+    }
+
+    if (lock_check) |lc| {
+        var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk run", true, "");
+        defer lf.deinit();
+        if (lf.entries.items.len > 0 or lf.resolution != null) {
+            _ = try resolution.checkFingerprint(
+                &lf,
+                lc.manifest,
+                active_endpoint,
+                probe.device,
+                null,
+                base_env.get("QPK_RECIPES") orelse "",
+                lc.cli_recipes,
+                "qpk run",
+            );
         }
     }
 
