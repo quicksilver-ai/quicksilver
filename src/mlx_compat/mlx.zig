@@ -9780,6 +9780,32 @@ pub fn mlx_topk(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) callconv
 
 // ── Quantize, Dequantize, Matmul, AddMM, QMM, GatherMM, GatherQMM, Conv1D ────
 
+const QuantParams = struct { group_size: u32, bits: u32, pack: u32 };
+
+/// The one admission rule for affine quantization arguments (quantize, dequantize,
+/// quantized_matmul, gather_qmm). Every kernel unpacks 32 / bits weights per u32 word,
+/// which is exact only for 2, 4 and 8 bits, so 3-, 5- and 6-bit weights are refused.
+fn quantParams(group_size: mlx_optional_int, bits: mlx_optional_int, mode: ?[*:0]const u8) ?QuantParams {
+    if (mode) |m| {
+        if (!std.mem.eql(u8, std.mem.span(m), "affine")) {
+            recordError("affine quantization: only mode \"affine\" is supported");
+            return null;
+        }
+    }
+    const gs: c_int = if (group_size.has_value) group_size.value else 64;
+    const b: c_int = if (bits.has_value) bits.value else 4;
+    if (b != 2 and b != 4 and b != 8) {
+        recordError("affine quantization: bits must be 2, 4 or 8");
+        return null;
+    }
+    if (gs <= 0) {
+        recordError("affine quantization: group_size must be positive");
+        return null;
+    }
+    const bits_u: u32 = @intCast(b);
+    return .{ .group_size = @intCast(gs), .bits = bits_u, .pack = 32 / bits_u };
+}
+
 pub fn mlx_quantize(
     res: *mlx_vector_array,
     w: mlx_array,
@@ -9792,12 +9818,10 @@ pub fn mlx_quantize(
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_quantize: global_scale is unsupported");
     }
-    if (mode) |m| {
-        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
-    }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if ((b != 2 and b != 4 and b != 8) or gs == 0 or (gs % (32 / b)) != 0) return -1;
+    const qp = quantParams(group_size, bits, mode) orelse return -1;
+    const gs = qp.group_size;
+    const b = qp.bits;
+    if ((gs % qp.pack) != 0) return -1;
 
     const wb_raw = boxFromArr(w) orelse return -1;
     if (wb_raw.storage == .empty or wb_raw.tensor.ndim == 0) return -1;
@@ -9811,11 +9835,10 @@ pub fn mlx_quantize(
     const K: u32 = @intCast(wb.tensor.shape[nd - 1]);
     if (K == 0 or (K % gs) != 0) return -1;
     const rows: u32 = @intCast(wb.tensor.elemCount() / K);
-    const pack: u32 = 32 / b;
     const ng: u32 = K / gs;
 
     var q_dims = wb.tensor.shape;
-    q_dims[nd - 1] = @intCast(K / pack);
+    q_dims[nd - 1] = @intCast(K / qp.pack);
     var sb_dims = wb.tensor.shape;
     sb_dims[nd - 1] = @intCast(ng);
 
@@ -9868,12 +9891,9 @@ pub fn mlx_dequantize(
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_dequantize: global_scale is unsupported");
     }
-    if (mode) |m| {
-        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
-    }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if ((b != 2 and b != 4 and b != 8) or gs == 0) return -1;
+    const qp = quantParams(group_size, bits, mode) orelse return -1;
+    const gs = qp.group_size;
+    const b = qp.bits;
 
     const wb_raw = boxFromArr(w) orelse return -1;
     const sb_raw = boxFromArr(scales) orelse return -1;
@@ -9895,8 +9915,7 @@ pub fn mlx_dequantize(
 
     const nd = wb.tensor.ndim;
     if (nd == 0) return -1;
-    const pack: u32 = 32 / b;
-    const K: u32 = @as(u32, @intCast(wb.tensor.shape[nd - 1])) * pack;
+    const K: u32 = @as(u32, @intCast(wb.tensor.shape[nd - 1])) * qp.pack;
     const rows: u32 = @intCast(wb.tensor.elemCount() / @max(@as(u32, @intCast(wb.tensor.shape[nd - 1])), 1));
     var out_dims = wb.tensor.shape;
     out_dims[nd - 1] = @intCast(K);
@@ -9944,11 +9963,7 @@ pub fn mlx_quantized_matmul(
 ) callconv(.c) c_int {
     const scope = ScopedOpStream.enter(s);
     defer scope.exit();
-    if (mode) |m_str| {
-        if (!std.mem.eql(u8, std.mem.span(m_str), "affine")) return -1;
-    }
-    const gs: c_int = if (group_size.has_value) group_size.value else 64;
-    const b: c_int = if (bits.has_value) bits.value else 4;
+    const qp = quantParams(group_size, bits, mode) orelse return -1;
     if (!transpose) {
         var wd = mlx_array_new();
         defer _ = mlx_array_free(wd);
@@ -9962,6 +9977,10 @@ pub fn mlx_quantized_matmul(
     const bb_raw = boxFromArr(biases) orelse return -1;
     if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
     if (xb_raw.tensor.ndim < 2 or wb_raw.tensor.ndim != 2) return -1;
+    const K: u32 = @as(u32, @intCast(wb_raw.tensor.shape[1])) * qp.pack;
+    if (K == 0 or xb_raw.tensor.shape[xb_raw.tensor.ndim - 1] != @as(i32, @intCast(K))) {
+        return failErr("mlx_quantized_matmul: x.shape[-1] must equal w.shape[-1] * 32 / bits and be nonzero");
+    }
 
     // Avoid silent precision-loss downcast of f32/f16 inputs to bf16: only use BF16 QMM fast paths
     // when x, scales, and biases are all BF16; otherwise dequantize in x's dtype and matmul.
@@ -9998,19 +10017,16 @@ pub fn mlx_quantized_matmul(
     const out = allocOutputBox(out_dims[0..x_bf.tensor.ndim], .bfloat16) catch return -1;
     defer out.release();
 
-    if (gs == 64 and (b == 4 or b == 2)) {
-        const bits_u: u32 = @intCast(b);
-        const pack_u: u32 = 32 / bits_u;
-        const N_u: u32 = @intCast(wb.tensor.shape[0]);
-        const K_u: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack_u;
-        const M_u: u32 = if (K_u > 0) @intCast(x_bf.tensor.elemCount() / K_u) else 0;
+    const N: u32 = @intCast(wb.tensor.shape[0]);
+    const M: u32 = @intCast(x_bf.tensor.elemCount() / K);
+    if (qp.group_size == 64 and (qp.bits == 4 or qp.bits == 2)) {
         const ctx_q = getContext() catch return -1;
         const scratch_bytes = root.mlx_nax_qmm.scratchBytesNeeded(
             ctx_q.dev,
-            M_u,
-            N_u,
-            K_u,
-            bits_u,
+            M,
+            N,
+            K,
+            qp.bits,
             x_bf.tensor.byte_offset,
             wb.tensor.byte_offset,
             s_bf.tensor.byte_offset,
@@ -10022,7 +10038,7 @@ pub fn mlx_quantized_matmul(
             scratch_box = allocOutputBox(&.{s_len}, .uint8) catch return -1;
         }
         const scratch_opt: ?ext.Tensor = if (scratch_box) |sb_box| sb_box.tensor else null;
-        if (b == 4) {
+        if (qp.bits == 4) {
             const Runner = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, ot: ext.Tensor, sc: ?ext.Tensor) ext.Error!void {
                     return ext.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, sc);
@@ -10046,10 +10062,6 @@ pub fn mlx_quantized_matmul(
             }
         }
     } else {
-        const pack: u32 = 32 / @as(u32, @intCast(b));
-        const N: u32 = @intCast(wb.tensor.shape[0]);
-        const K: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack;
-        const M: u32 = @intCast(x_bf.tensor.elemCount() / K);
         if (M > 0 and N > 0) {
             const params: QsGatherMmParams = .{
                 .M = M,
@@ -10060,8 +10072,8 @@ pub fn mlx_quantized_matmul(
                 .has_lhs_idx = 0,
                 .has_rhs_idx = 0,
                 .transpose_w = 1,
-                .group_size = @intCast(gs),
-                .bits = @intCast(b),
+                .group_size = qp.group_size,
+                .bits = qp.bits,
                 .lhs_is_u32 = 0,
                 .rhs_is_u32 = 0,
             };
@@ -10804,12 +10816,7 @@ pub fn mlx_gather_qmm(
     }
     _ = sorted_indices;
     if (!transpose_w) return -1;
-    if (mode) |m| {
-        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
-    }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if (b != 2 and b != 4 and b != 8) return -1;
+    const qp = quantParams(group_size, bits, mode) orelse return -1;
 
     const xb_raw = boxFromArr(x) orelse return -1;
     const wb_raw = boxFromArr(w) orelse return -1;
@@ -10833,10 +10840,9 @@ pub fn mlx_gather_qmm(
     const bb = castBox(bb_c, .bfloat16) catch return -1;
     defer bb.release();
 
-    const pack: u32 = 32 / b;
     const E: u32 = @intCast(wb.tensor.shape[0]);
     const N: u32 = @intCast(wb.tensor.shape[1]);
-    const K: u32 = @as(u32, @intCast(wb.tensor.shape[2])) * pack;
+    const K: u32 = @as(u32, @intCast(wb.tensor.shape[2])) * qp.pack;
     if (K == 0 or E == 0 or xb.tensor.ndim < 2 or xb.tensor.shape[xb.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
     const lhs_rows: u32 = @intCast(xb.tensor.elemCount() / K);
 
@@ -10885,8 +10891,8 @@ pub fn mlx_gather_qmm(
             .has_lhs_idx = if (has_lhs) 1 else 0,
             .has_rhs_idx = if (has_rhs) 1 else 0,
             .transpose_w = 1,
-            .group_size = gs,
-            .bits = b,
+            .group_size = qp.group_size,
+            .bits = qp.bits,
             .lhs_is_u32 = if (lhs_c != null and lhs_c.?.tensor.dtype == .uint32) 1 else 0,
             .rhs_is_u32 = if (rhs_c != null and rhs_c.?.tensor.dtype == .uint32) 1 else 0,
         };
