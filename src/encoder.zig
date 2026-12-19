@@ -316,6 +316,7 @@ pub const Encoder = struct {
     dispatch_count: u32 = 0,
     // Per-encoder caches (always fresh on `beginCompute*`; never carried across encoders).
     last_pso_raw: ?*anyopaque = null,
+    bound_kernel_id: u64 = 0,
     bound_tgmem_mask: u32 = 0,
     dispatch_tgmem_mask: u32 = 0,
 
@@ -403,10 +404,12 @@ pub const Encoder = struct {
             self.resetStaleTgmem(raw);
         }
         self.last_pso_raw = null;
+        self.bound_kernel_id = 0;
     }
 
     pub fn invalidateCachedState(self: *Encoder) void {
         self.last_pso_raw = null;
+        self.bound_kernel_id = 0;
         self.bound_tgmem_mask = 0;
         self.dispatch_tgmem_mask = 0;
     }
@@ -452,6 +455,7 @@ pub const Encoder = struct {
             return;
         }
         self.current_max_tg = pso.max_tg_threads;
+        self.bound_kernel_id = pso.kernel_id;
         if (self.recorder != null) {
             self.staged_pso = pso;
         }
@@ -622,14 +626,15 @@ pub const Encoder = struct {
         self.staged_slots = @splat(.{});
     }
 
-    /// Dispatches threadgroups authorized by `ticket`.
+    /// Dispatches threadgroups authorized by `ticket`, verifying the currently bound kernel ID
+    /// before any backend vtable call.
     pub fn launchThreadgroups(
         self: *Encoder,
         ticket: op_contract.DispatchTicket,
         grid_tg: [3]u32,
         tg_threads: [3]u32,
     ) Error!void {
-        _ = ticket;
+        op_contract.checkBind(ticket, self.bound_kernel_id) catch return Error.UnvalidatedDispatch;
         return self.dispatchThreadgroups(grid_tg, tg_threads);
     }
 
@@ -650,14 +655,15 @@ pub const Encoder = struct {
         self.dispatch_count += 1;
     }
 
-    /// Dispatches threads authorized by `ticket`.
+    /// Dispatches threads authorized by `ticket`, verifying the currently bound kernel ID
+    /// before any backend vtable call.
     pub fn launchThreads(
         self: *Encoder,
         ticket: op_contract.DispatchTicket,
         grid_threads: [3]u32,
         tg_threads: [3]u32,
     ) Error!void {
-        _ = ticket;
+        op_contract.checkBind(ticket, self.bound_kernel_id) catch return Error.UnvalidatedDispatch;
         return self.dispatchThreads(grid_threads, tg_threads);
     }
 
@@ -691,6 +697,7 @@ pub const Encoder = struct {
     }
 
     pub fn end(self: *Encoder) void {
+        self.bound_kernel_id = 0;
         const raw = self.raw orelse {
             self.handle = Handle.invalid;
             self.enc_handle = Handle.invalid;

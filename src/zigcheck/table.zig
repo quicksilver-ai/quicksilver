@@ -1891,7 +1891,6 @@ pub const rows = [_]Row{
                     .{ .exact = "_witness" },
                     .{ .exact = "ValidateWitness" },
                     .{ .exact = "dispatch_ticket_kernels" },
-                    .{ .exact = "mintLegacyTicket" },
                     .{ .exact = "mintTestTicket" },
                 },
             },

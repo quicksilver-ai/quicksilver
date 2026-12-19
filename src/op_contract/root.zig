@@ -391,12 +391,6 @@ pub fn mintReplayTicket() DispatchTicket {
     return .{ .dispatch_ticket_kernels = null };
 }
 
-/// Transitional dispatch ticket for unmigrated ops (confined by `zigcheck` row `OA-V1-W`
-/// with shrink-only per-decl allow entries; removed once all ops migrate to `validate`).
-pub fn mintLegacyTicket() DispatchTicket {
-    return .{ .dispatch_ticket_kernels = null };
-}
-
 /// Exempt dispatch ticket for unit and integration tests only (compile error outside `zig test`;
 /// confined by `zigcheck` row `OA-V1-W` in non-test code).
 pub fn mintTestTicket() DispatchTicket {
@@ -1192,5 +1186,4 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     try checkBind(mintTestTicket(), 0);
     try checkBind(mintMlxCompatTicket(), kernelId("mlx_k"));
     try checkBind(mintReplayTicket(), kernelId("replay_k"));
-    try checkBind(mintLegacyTicket(), kernelId("legacy_k"));
 }

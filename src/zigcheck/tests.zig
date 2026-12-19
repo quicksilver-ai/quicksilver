@@ -1883,7 +1883,6 @@ test "OA-V1, OA-V1-W, OA-V2: validate* camel_prefix semantics and witness constr
         const bad_w_cases = [_]struct { src: []const u8, col: u32 }{
             .{ .src = "pub fn f() T { return .{ .dispatch_ticket_kernels = null }; }\n", .col = 27 },
             .{ .src = "pub fn f(v: anytype) void { _ = v._route_kernels; }\n", .col = 35 },
-            .{ .src = "pub fn f() void { _ = oc.mintLegacyTicket(); }\n", .col = 26 },
             .{ .src = "pub fn f() void { _ = oc.mintTestTicket(); }\n", .col = 26 },
         };
         for (bad_w_cases) |c| {
