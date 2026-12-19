@@ -903,15 +903,48 @@ fi
 expect_fail "T6c package-qpk.sh fails closed on invalid SemVer version under /bin/bash" "invalid version 'not-a-semver'" \
   /bin/bash "$TMP/pkg-repo/scripts/package-qpk.sh" "$target_arg"
 
-# T6d: native package smoke with an injected early exit 0 fails under run-test.
-mkdir -p "$TMP/pkg-smoke-repo/scripts/ci"
-cp "$TEST_LIB" "$TMP/pkg-smoke-repo/scripts/ci/test-lib.sh"
+# T6d: native package smoke runs package-qpk.sh and fails under run-test if an early exit 0 is injected after package-qpk.sh.
+PKG_SMOKE_REPO="$TMP/pkg-smoke-repo"
+PKG_SMOKE_CALLED="$TMP/pkg-smoke-called"
+mkdir -p "$PKG_SMOKE_REPO/scripts/ci" "$PKG_SMOKE_REPO/packages/quickpack"
+cp "$TEST_LIB" "$PKG_SMOKE_REPO/scripts/ci/test-lib.sh"
+cp "$ROOT/packages/quickpack/quickpack.yaml" "$PKG_SMOKE_REPO/packages/quickpack/quickpack.yaml"
+PKG_SMOKE_VER="$(awk '/^  version: / {print $2; exit}' "$PKG_SMOKE_REPO/packages/quickpack/quickpack.yaml")"
+cat > "$PKG_SMOKE_REPO/scripts/package-qpk.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+touch "$PKG_SMOKE_CALLED"
+target="\$1"
+out="$PKG_SMOKE_REPO/zig-out/packages"
+mkdir -p "\$out"
+archive="qpk-${PKG_SMOKE_VER}-\${target}.tar.gz"
+printf 'stub-archive\n' > "\$out/\$archive"
+printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "\$archive" > "\$out/\${archive}.sha256"
+echo "qpk ${PKG_SMOKE_VER} (stub)"
+SH
+chmod 755 "$PKG_SMOKE_REPO/scripts/package-qpk.sh"
+cp "$ROOT/scripts/test-package-qpk.sh" "$PKG_SMOKE_REPO/scripts/test-package-qpk.sh"
+rm -f "$PKG_SMOKE_CALLED"
+t6d_ok_rc=0
+t6d_ok_out="$(/bin/bash "$RUN_TEST" "$PKG_SMOKE_REPO/scripts/test-package-qpk.sh" --native 2>&1)" || t6d_ok_rc=$?
 awk '
-  /^source / { print; print "exit 0"; next }
   { print }
-' "$ROOT/scripts/test-package-qpk.sh" > "$TMP/pkg-smoke-repo/scripts/test-package-qpk.sh"
-expect_fail "T6d test-package-qpk.sh --native with early exit 0 fails under run-test" "exited 0 without reaching end of script" \
-  /bin/bash "$RUN_TEST" "$TMP/pkg-smoke-repo/scripts/test-package-qpk.sh" --native
+  /package-qpk\.sh" "\$NATIVE_TARGET"/ { print "  exit 0"; injected = 1 }
+  END { if (!injected) exit 9 }
+' "$ROOT/scripts/test-package-qpk.sh" > "$PKG_SMOKE_REPO/scripts/test-package-qpk.sh"
+rm -f "$PKG_SMOKE_CALLED"
+t6d_inj_rc=0
+t6d_inj_out="$(/bin/bash "$RUN_TEST" "$PKG_SMOKE_REPO/scripts/test-package-qpk.sh" --native 2>&1)" || t6d_inj_rc=$?
+if [ "$t6d_ok_rc" -eq 0 ] \
+   && grep -Fq "PASS N1 native package-qpk.sh" <<< "$t6d_ok_out" \
+   && [ "$t6d_inj_rc" -ne 0 ] \
+   && [ -f "$PKG_SMOKE_CALLED" ] \
+   && grep -Fq "exited 0 without reaching end of script" <<< "$t6d_inj_out"; then
+  pass "T6d test-package-qpk.sh --native runs package-qpk.sh and fails under run-test on early exit 0 after package-qpk.sh"
+else
+  fail "T6d test-package-qpk.sh --native early exit 0" \
+       "ok_rc=$t6d_ok_rc inj_rc=$t6d_inj_rc called=$(test -f "$PKG_SMOKE_CALLED" && echo yes || echo no) ok_out=$t6d_ok_out inj_out=$t6d_inj_out"
+fi
 
 # T7: callee-owned file-level gate (T7 root-cause design rev 2, bash/awk, no Python).
 # Every tracked test-*/check-*/*_test .sh file (except scripts/ci/test-lib.sh) must contain
@@ -983,7 +1016,7 @@ check_test_lib_gate() {
           if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*="\$\(cd "\$\(dirname "\$0"\)\/(\.\.\/)*\.\." && pwd\)"$/ \
               || $0 ~ /^[A-Za-z_][A-Za-z0-9_]*=\$\(cd "\$\(dirname "\$0"\)\/(\.\.\/)*\.\." && pwd\)$/) {
             lhs = substr($0, 1, index($0, "=") - 1)
-            if (lhs != "PWD") assigned[lhs] = 1
+            assigned[lhs] = 1
             next
           }
           if ($0 ~ /^cd "\$\(dirname "\$0"\)\/(\.\.\/)*\.\."$/) { seen_cd = 1; next }
@@ -1092,8 +1125,12 @@ t7_fx_expect_fail "T7a9b gate refuses unmatched source var (different from assig
   $'#!/usr/bin/env bash\nset -euo pipefail\nDIR="$(cd "$(dirname "$0")/.." && pwd)"\nsource "$ROOT/scripts/ci/test-lib.sh"\nexit 0\n'
 
 t7_fx_expect_fail "T7a10 gate refuses \$PWD source without allowlisted cd root line" \
-  "$TMP/t7-pwd-no-cd" "scripts/test-pwd-no-cd.sh" "\$PWD without allowlisted cd" \
+  "$TMP/t7-pwd-no-cd" "scripts/test-pwd-no-cd.sh" "source uses \$PWD without allowlisted cd root line" \
   $'#!/usr/bin/env bash\nset -euo pipefail\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\nsource "$PWD/scripts/ci/test-lib.sh"\nexit 0\n'
+
+t7_fx_expect_fail "T7a10b gate refuses PWD= root line followed by \$PWD source without cd" \
+  "$TMP/t7-pwd-assign" "scripts/test-pwd-assign.sh" "source uses \$PWD without allowlisted cd root line" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nPWD=$(cd "$(dirname "$0")/.." && pwd)\nsource "$PWD/scripts/ci/test-lib.sh"\nexit 0\n'
 
 t7_fx_expect_fail "T7a11a gate refuses unbalanced opening quote in root line" \
   "$TMP/t7-unbal-open" "scripts/test-unbal-open.sh" "disallowed line before test-lib.sh source" \
