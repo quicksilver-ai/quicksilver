@@ -11,6 +11,7 @@ const types = @import("types.zig");
 const device = @import("device.zig");
 const hal = @import("backend/backend.zig");
 const hold_mod = @import("lifecycle/hold.zig");
+const mem_diag = @import("mem_diag.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const DType = types.DType;
@@ -24,19 +25,22 @@ pub const BufferHold = struct {
     hold: Hold,
     vt: *const hal.VTable,
     raw: *anyopaque,
+    len: usize = 0,
 
     fn drop(h: *Hold) void {
         const self: *BufferHold = @fieldParentPtr("hold", h);
+        mem_diag.noteBufferFree(self.len);
         self.vt.bufferRelease(self.raw);
         std.heap.c_allocator.destroy(self);
     }
 
-    pub fn create(vt: *const hal.VTable, raw: *anyopaque, hold_ctx: *HoldContext) Error!*BufferHold {
+    pub fn create(vt: *const hal.VTable, raw: *anyopaque, len: usize, hold_ctx: *HoldContext) Error!*BufferHold {
         const bh = std.heap.c_allocator.create(BufferHold) catch return Error.OutOfMemory;
         bh.* = .{
             .hold = Hold.init(drop, hold_ctx),
             .vt = vt,
             .raw = raw,
+            .len = len,
         };
         return bh;
     }
@@ -76,7 +80,8 @@ pub const Buffer = struct {
     pub fn allocDomainWithHoldContext(dev: device.Device, length: usize, domain: MemoryDomain, hold_ctx: *HoldContext) Error!Buffer {
         const rb = try dev.vt.bufferAlloc(dev.raw, length, domain);
         errdefer dev.vt.bufferRelease(rb.raw);
-        const bh = try BufferHold.create(dev.vt, rb.raw, hold_ctx);
+        const bh = try BufferHold.create(dev.vt, rb.raw, rb.len, hold_ctx);
+        mem_diag.noteBufferAlloc(rb.len);
         return .{
             .vt = dev.vt,
             .raw = rb.raw,
@@ -179,11 +184,13 @@ pub const WrapEntry = struct {
     hold: Hold,
     vt: *const hal.VTable,
     raw: *anyopaque,
+    len: usize = 0,
     evict_ctx: ?*anyopaque = null,
     evict_fn: ?*const fn (*anyopaque, *anyopaque) void = null,
 
     fn drop(h: *Hold) void {
         const self: *WrapEntry = @fieldParentPtr("hold", h);
+        mem_diag.noteWrapRemove(self.len);
         if (self.evict_fn) |ef| {
             if (self.evict_ctx) |ec| ef(ec, self.raw);
         }
@@ -277,12 +284,14 @@ pub const WrapCache = struct {
             .hold = Hold.init(WrapEntry.drop, self.hold_ctx),
             .vt = dev.vt,
             .raw = wrapped,
+            .len = bounds.len,
         };
         self.map.put(self.allocator, key, ent) catch {
             ent.hold.ctx.unref();
             std.heap.c_allocator.destroy(ent);
             return Error.OutOfMemory;
         };
+        mem_diag.noteWrapInsert(bounds.len);
         return .{ .mtl_buf = ent.raw, .byte_offset = bounds.off, .owner = &ent.hold };
     }
 

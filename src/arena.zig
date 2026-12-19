@@ -6,6 +6,7 @@ const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
 const hold_mod = @import("lifecycle/hold.zig");
+const mem_diag = @import("mem_diag.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const DType = types.DType;
@@ -30,6 +31,7 @@ pub const ArenaCore = struct {
 
     fn drop(h: *Hold) void {
         const self: *ArenaCore = @fieldParentPtr("hold", h);
+        mem_diag.noteArenaFree(self.buf.len);
         self.buf.deinit();
         std.heap.c_allocator.destroy(self);
     }
@@ -54,6 +56,7 @@ pub const Arena = struct {
             .hold = Hold.init(ArenaCore.drop, hold_ctx),
             .buf = buf,
         };
+        mem_diag.noteArenaInit(buf.len);
         return .{ .buf = buf, .core = core };
     }
 
@@ -91,7 +94,11 @@ pub const Arena = struct {
     /// Returns `Error.CommandBufferExecutionFailed` if the owning `HoldContext` was permanently
     /// lost while `gpu_holds > 0`; recreate the `Context` to recover.
     pub fn restore(self: *Arena, m: ArenaMark) Error!void {
-        if (self.core) |c| try c.hold.waitForReuse();
+        if (self.core) |c| {
+            const waited = c.hold.gpuCount() > 0;
+            try c.hold.waitForReuse();
+            mem_diag.noteArenaReset(waited);
+        }
         std.debug.assert(m.offset <= self.offset);
         self.offset = m.offset;
     }
@@ -100,7 +107,11 @@ pub const Arena = struct {
     /// Returns `Error.CommandBufferExecutionFailed` if the owning `HoldContext` was permanently
     /// lost while `gpu_holds > 0`; recreate the `Context` to recover.
     pub fn reset(self: *Arena) Error!void {
-        if (self.core) |c| try c.hold.waitForReuse();
+        if (self.core) |c| {
+            const waited = c.hold.gpuCount() > 0;
+            try c.hold.waitForReuse();
+            mem_diag.noteArenaReset(waited);
+        }
         self.offset = 0;
     }
 

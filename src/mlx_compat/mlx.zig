@@ -389,6 +389,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
                 const idx = (start + probe) & (num_slots - 1);
                 if (!self.slot_in_use[idx]) {
                     self.slot_in_use[idx] = true;
+                    root.mem_diag.noteConstRingAlloc(slot_bytes == MED_CONST_SLOT_BYTES);
                     self.cursor = (idx + 1) & (num_slots - 1);
                     const off = idx * slot_bytes;
                     return .{
@@ -402,6 +403,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
             // Advance cursor past a contiguous pinned/in-flight block so immediate retry and
             // subsequent allocations scan free regions instead of re-probing the same 64 busy slots.
             self.cursor = (start + TINY_CONST_PROBE_LIMIT) & (num_slots - 1);
+            root.mem_diag.noteConstRingFallback(slot_bytes == MED_CONST_SLOT_BYTES);
             return null;
         }
 
@@ -410,7 +412,10 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             const idx: usize = slot_idx;
             if (idx < num_slots) {
-                self.slot_in_use[idx] = false;
+                if (self.slot_in_use[idx]) {
+                    self.slot_in_use[idx] = false;
+                    root.mem_diag.noteConstRingFree(slot_bytes == MED_CONST_SLOT_BYTES);
+                }
             }
         }
     };
@@ -1686,6 +1691,17 @@ const ActiveStream = struct {
                 const ep = h.epoch;
                 self.clearOpenSlotLocked();
                 const was_heavy = self.cb_has_heavy_op;
+                const fl_bytes = self.pending_bytes;
+                const fl_disp = self.pending_dispatches;
+                const fl_lim = self.currentCbLimit();
+                const fl_max_b = self.max_bytes_per_cb;
+                if (fl_max_b > 0 and fl_bytes >= fl_max_b) {
+                    root.mem_diag.noteCbFlush(fl_bytes, .bytes);
+                } else if (fl_disp >= fl_lim) {
+                    root.mem_diag.noteCbFlush(fl_bytes, .dispatches);
+                } else {
+                    root.mem_diag.noteCbFlush(fl_bytes, .other);
+                }
                 self.pending_dispatches = 0;
                 self.pending_bytes = 0;
                 self.cb_has_heavy_op = false;
@@ -1980,6 +1996,7 @@ const Runtime = struct {
     }
 
     fn deinitInPlace(self: *Runtime) void {
+        root.mem_diag.dumpOnce();
         self.pool.setBackpressure(null, null, null, null, null);
         // 1. Stop new commits.
         self.shutting_down.store(true, .release);
@@ -2177,6 +2194,7 @@ pub fn shutdown() void {
 fn noteAllocBytes(n: usize) void {
     const cur = g_active_bytes.fetchAdd(n, .monotonic) + n;
     _ = g_peak_bytes.fetchMax(cur, .monotonic);
+    root.mem_diag.noteMlxPeakBytes(cur);
 }
 
 fn noteFreeBytes(n: usize) void {
@@ -2213,6 +2231,8 @@ const Storage = union(enum) {
 
 pub const ArrayBox = struct {
     hold: ext.Hold = ext.Hold.initFallback(ArrayBox.dropHold),
+    diag_cpu_refs: std.atomic.Value(u32) = .init(1),
+    diag_dead_bytes: usize = 0,
     use_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
     write_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
     resident_rt: std.atomic.Value(?*Runtime) = .init(null),
@@ -2295,10 +2315,22 @@ pub const ArrayBox = struct {
     }
 
     fn retain(self: *ArrayBox) void {
+        _ = self.diag_cpu_refs.fetchAdd(1, .monotonic);
         self.hold.retain();
     }
 
     fn release(self: *ArrayBox) void {
+        const prev_cpu = self.diag_cpu_refs.fetchSub(1, .acq_rel);
+        if (prev_cpu == 1 and self.hold.refCount() > 1) {
+            const cap: usize = switch (self.storage) {
+                .pooled_buf => |p| p.pb.capacity,
+                else => 0,
+            };
+            if (cap > 0) {
+                self.diag_dead_bytes = cap;
+                root.mem_diag.noteDeadPinnedAdd(cap);
+            }
+        }
         self.hold.release();
     }
 
@@ -2307,6 +2339,9 @@ pub const ArrayBox = struct {
     /// ring `mu`, `rs->mu`), never reads `g_rt`, and never waits on the GPU.
     fn dropHold(h: *ext.Hold) void {
         const self: *ArrayBox = @fieldParentPtr("hold", h);
+        if (self.diag_dead_bytes > 0) {
+            root.mem_diag.noteDeadPinnedSub(self.diag_dead_bytes);
+        }
         switch (self.storage) {
             .empty, .arena_ref => {},
             .view_of => |parent| parent.release(),

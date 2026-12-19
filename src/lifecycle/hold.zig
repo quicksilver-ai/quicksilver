@@ -35,6 +35,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../types.zig");
+const mem_diag = @import("../mem_diag.zig");
 const Error = types.Error;
 
 pub const DropFn = *const fn (*Hold) void;
@@ -236,6 +237,7 @@ pub const HoldContext = struct {
             }
         } else {
             while (self.inflight_handlers > MAX_INFLIGHT_CBS) {
+                mem_diag.noteWaitForCapacityBlock();
                 _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
             }
         }
@@ -257,6 +259,7 @@ pub const HoldContext = struct {
         self.retain();
         _ = std.c.pthread_mutex_lock(&self.mu);
         self.inflight_handlers += 1;
+        mem_diag.noteCbCommitted(self.inflight_handlers);
         _ = std.c.pthread_mutex_unlock(&self.mu);
     }
 
