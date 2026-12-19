@@ -502,6 +502,13 @@ test "residency #528: hook-install and commitAsync failures drop holds cleanly a
         }
     };
 
+    const onUser = struct {
+        fn cb(raw_ctx: ?*anyopaque, _: c_int) callconv(.c) void {
+            const calls: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw_ctx.?));
+            _ = calls.fetchAdd(1, .acq_rel);
+        }
+    }.cb;
+
     inline for (.{ true, false }) |fail_hook| {
         FakeBackend.reset();
         if (fail_hook) {
@@ -512,6 +519,7 @@ test "residency #528: hook-install and commitAsync failures drop holds cleanly a
         var res = Res{ .hold = Hold.init(Res.onDrop, hc) };
         var t = try qs.Tensor.initContiguous(@ptrFromInt(0x9200), 0, null, &.{4}, .float32);
         t.owner = &res.hold;
+        var user_cb_calls: std.atomic.Value(u32) = .init(0);
 
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
         var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
@@ -522,14 +530,18 @@ test "residency #528: hook-install and commitAsync failures drop holds cleanly a
         try enc.setTensor(t, 0);
         enc.end();
 
+        try cb.addCompletedHandler(onUser, &user_cb_calls);
+
         const want_err: Error = if (fail_hook) Error.UnsupportedOperation else Error.CommandBufferCommitFailed;
         try std.testing.expectError(want_err, cb.commitAsync());
+        try std.testing.expectEqual(@as(u32, 0), user_cb_calls.load(.acquire));
         try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
         try std.testing.expectEqual(@as(u32, 0), res.hold.gpuCount());
         try std.testing.expectEqual(@as(u32, 0), res.hold.openCount());
         try std.testing.expectEqual(@as(u32, 1), res.hold.refCount());
 
         cb.release();
+        try std.testing.expectEqual(@as(u32, 0), user_cb_calls.load(.acquire));
         try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_waits.load(.acquire));
         try std.testing.expect(!res.dropped.load(.acquire));
         res.hold.release();
@@ -1269,6 +1281,7 @@ test "residency #528: duplicate addCompletedHandler is refused and commitAndWait
 
     const SeqState = struct {
         hold_dropped: std.atomic.Value(bool) = .init(false),
+        cb_calls: std.atomic.Value(u32) = .init(0),
         cb_ran: std.atomic.Value(bool) = .init(false),
         cb_saw_drop: std.atomic.Value(bool) = .init(false),
     };
@@ -1282,14 +1295,16 @@ test "residency #528: duplicate addCompletedHandler is refused and commitAndWait
     };
     const onCb = struct {
         fn call(raw: ?*anyopaque, status: c_int) callconv(.c) void {
-            std.debug.assert(status == 0);
             const st: *SeqState = @ptrCast(@alignCast(raw.?));
+            _ = st.cb_calls.fetchAdd(1, .acq_rel);
             st.cb_saw_drop.store(st.hold_dropped.load(.acquire), .release);
             st.cb_ran.store(true, .release);
+            std.debug.assert(status == 0);
         }
     }.call;
 
-    // 1. Duplicate addCompletedHandler on the same CB is refused with UnsupportedOperation.
+    // 1. Duplicate addCompletedHandler on the same CB is refused with UnsupportedOperation,
+    //    and releasing an uncommitted CB never invokes the registered user callback.
     {
         FakeBackend.reset();
         const hc = try HoldContext.create();
@@ -1301,6 +1316,9 @@ test "residency #528: duplicate addCompletedHandler is refused and commitAndWait
         try cb.addCompletedHandler(onCb, &st);
         try std.testing.expectError(Error.UnsupportedOperation, cb.addCompletedHandler(onCb, &st));
         cb.release();
+        try std.testing.expectEqual(@as(u32, 0), st.cb_calls.load(.acquire));
+        try std.testing.expect(!st.cb_ran.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_hook_calls.load(.acquire));
     }
 
     // 2. Both commitAndWait and commitAsync run the single completion sequence via the hook:
@@ -2267,4 +2285,64 @@ test "residency #528 (D4): Context.allocBuffer binds to Context hold_ctx so recr
     const rel_before = FakeBackend.g_buf_releases.load(.acquire);
     buf_b.deinit();
     try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+}
+
+// ── Test 24 (D4 markAllFaulted >8 contexts overflow): every distinct HoldContext is marked lost ──
+
+test "residency #528 (D4): NOT_TERMINAL marks every distinct HoldContext faulted even past the 8-context stack table" {
+    FakeBackend.reset();
+    const hc_cb = try HoldContext.create();
+    defer hc_cb.destroy();
+
+    const Res = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+
+    // 1 CB HoldContext + 10 distinct resource HoldContexts = 11 total (> 8 `seen` stack slots,
+    // and > 8 `inline_items` hold slots so both inline and overflow hold loops hit the `else` path).
+    const N = 10;
+    var res_hcs: [N]*HoldContext = undefined;
+    var resources: [N]Res = undefined;
+    for (0..N) |i| {
+        res_hcs[i] = try HoldContext.create();
+        resources[i] = .{ .hold = Hold.init(Res.onDrop, res_hcs[i]) };
+    }
+    defer {
+        for (0..N) |i| {
+            res_hcs[i].destroy();
+        }
+    }
+
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc_cb);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+
+    {
+        var enc = try cb.beginCompute();
+        for (0..N) |i| {
+            var t = try qs.Tensor.initContiguous(@ptrFromInt(0x9B00 + i * 0x10), 0, null, &.{4}, .float32);
+            t.owner = &resources[i].hold;
+            try enc.setTensor(t, @intCast(i));
+        }
+        enc.end();
+    }
+
+    try cb.commitAsync();
+    FakeBackend.fireCb(raw_cb, hal.CMD_STATUS_NOT_TERMINAL);
+
+    try std.testing.expect(hc_cb.isFaulted());
+    for (0..N) |i| {
+        try std.testing.expect(res_hcs[i].isFaulted());
+        try std.testing.expectEqual(@as(u32, 1), resources[i].hold.gpuCount());
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, resources[i].hold.waitForReuse());
+        resources[i].hold.release();
+        try std.testing.expect(!resources[i].dropped.load(.acquire));
+    }
+    cb.release();
 }
