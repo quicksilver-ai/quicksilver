@@ -169,9 +169,9 @@ QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap) {
 }
 
 // Single-owner refcounted residency-set wrapper (#392 R01, #481).
-// Primary and secondary queues sharing one MTLResidencySet hold a ref to the exact
-// same QsResidencyState (one mutex, one _Atomic dirty flag, one timer).
-// Teardown runs only when the final queue and all in-flight CBs release their refs.
+// The command queue and its in-flight CBs hold refs to one QsResidencyState
+// (one mutex, one _Atomic dirty flag, one timer).
+// Teardown runs only when the queue and all in-flight CBs release their refs.
 typedef struct QsResidencyState {
     void* rset;               // retained id<MTLResidencySet> (macOS 15+)
     void* refresh_queue;      // retained dispatch_queue_t

@@ -852,12 +852,9 @@ pub fn setTestAfterFlushHookForTest(hook: ?TestAfterFlushHook) void {
 const ActiveStream = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     open_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
-    stream_id: u8 = 0,
     queue: ext.Stream = undefined,
-    owns_queue: bool = false,
     residency_queue_raw: ?*anyopaque = null,
     event: ext.Event = undefined,
-    owns_event: bool = false,
     is_metal: bool = false,
     next_epoch_counter: std.atomic.Value(u64) = .init(EPOCH_NONE),
     open: OpenSlot = .none,
@@ -898,22 +895,16 @@ const ActiveStream = struct {
 
     fn initInPlace(
         self: *ActiveStream,
-        stream_id: u8,
         queue: ext.Stream,
-        owns_queue: bool,
         residency_queue_raw: ?*anyopaque,
         event: ext.Event,
-        owns_event: bool,
         is_metal: bool,
     ) void {
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
-        self.stream_id = stream_id;
         self.queue = queue;
-        self.owns_queue = owns_queue;
         self.residency_queue_raw = residency_queue_raw;
         self.event = event;
-        self.owns_event = owns_event;
         self.is_metal = is_metal;
         self.next_epoch_counter = .init(EPOCH_NONE);
         self.open = .none;
@@ -923,7 +914,7 @@ const ActiveStream = struct {
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
         self.prefill_early_kicked = false;
-        const cb_ovr = if (stream_id == 0) g_cb_dispatch_override.load(.acquire) else 0;
+        const cb_ovr = g_cb_dispatch_override.load(.acquire);
         self.max_dispatches_per_cb = if (cb_ovr != 0) cb_ovr else DEFAULT_CB_DISPATCHES;
         self.graph_dispatches_per_cb = DEFAULT_GRAPH_CB_DISPATCHES;
         self.prefill_dispatches_per_cb = DEFAULT_PREFILL_CB_DISPATCHES;
@@ -962,14 +953,6 @@ const ActiveStream = struct {
         self.waitForAllHandlersDrained();
 
         self.failed_epochs.deinit(std.heap.c_allocator);
-        if (self.owns_event) {
-            self.event.deinit();
-            self.owns_event = false;
-        }
-        if (self.owns_queue) {
-            self.queue.deinit();
-            self.owns_queue = false;
-        }
         _ = std.c.pthread_cond_destroy(&self.handler_cv);
         _ = std.c.pthread_mutex_destroy(&self.handler_mu);
         _ = std.c.pthread_cond_destroy(&self.open_cv);
@@ -1278,7 +1261,7 @@ const ActiveStream = struct {
         return target_epoch <= hw;
     }
 
-    /// Alias kept for existing terminal-fact readers (pool, const rings, cross-stream waits).
+    /// Alias kept for existing terminal-fact readers (pool, const rings, deferred frees).
     fn isEpochCompleted(self: *ActiveStream, target_epoch: u64) bool {
         return self.isEpochTerminal(target_epoch);
     }
@@ -1401,7 +1384,7 @@ const ActiveStream = struct {
                 .eager => {
                     try self.flushEagerLocked();
                     if (comptime @import("builtin").is_test) {
-                        if (g_test_after_flush_hook) |hook| hook(self.stream_id);
+                        if (g_test_after_flush_hook) |hook| hook(0);
                     }
                 },
                 .external => |e| {
@@ -2057,12 +2040,9 @@ const Runtime = struct {
         // QUICKSILVER_POOL_MAX_MB still overrides it.
         if (root.pool.maxPoolBytesOverride() == null) _ = self.pool.setCacheLimit(memory_default);
         self.streams[0].initInPlace(
-            0,
             self.ctx.queue,
-            false,
             self.ctx.queue.raw,
             self.pool.event,
-            false,
             self.ctx.dev.info.backend == .metal,
         );
         self.pool.registerStreamSubmittedEpoch(0, &self.streams[0].submitted_epoch);
@@ -2610,29 +2590,19 @@ pub const ArrayBox = struct {
         }
     }
 
-    fn markUsedOn(self: *ArrayBox, stream_id: u8, ep: u64) void {
-        if (ep == 0) return;
-        const sid: usize = if (stream_id < MAX_GPU_STREAMS) stream_id else 0;
-        const rb = self.rootBox();
-        rb.ensureGpuResident();
-        _ = rb.use_epochs[sid].fetchMax(ep, .acq_rel);
-    }
-
-    fn markWrittenOn(self: *ArrayBox, stream_id: u8, ep: u64) void {
-        if (ep == 0) return;
-        const sid: usize = if (stream_id < MAX_GPU_STREAMS) stream_id else 0;
-        const rb = self.rootBox();
-        rb.ensureGpuResident();
-        _ = rb.use_epochs[sid].fetchMax(ep, .acq_rel);
-        _ = rb.write_epochs[sid].fetchMax(ep, .acq_rel);
-    }
-
     fn markUsed(self: *ArrayBox, ep: u64) void {
-        self.markUsedOn(0, ep);
+        if (ep == 0) return;
+        const rb = self.rootBox();
+        rb.ensureGpuResident();
+        _ = rb.use_epochs[0].fetchMax(ep, .acq_rel);
     }
 
     fn markWritten(self: *ArrayBox, ep: u64) void {
-        self.markWrittenOn(0, ep);
+        if (ep == 0) return;
+        const rb = self.rootBox();
+        rb.ensureGpuResident();
+        _ = rb.use_epochs[0].fetchMax(ep, .acq_rel);
+        _ = rb.write_epochs[0].fetchMax(ep, .acq_rel);
     }
 
     fn syncStridesU(self: *ArrayBox) void {
@@ -2766,15 +2736,10 @@ fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
     }
 }
 
-fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Error!*ArrayBox {
-    return allocFreshPooledBoxOnStream(rt, dims, dt, gpu_only, 0);
-}
-
 fn allocFreshPooledBoxWithAvoid(
     rt: *Runtime,
     dims: []const i32,
     dt: ext.DType,
-    target_sid: u8,
     avoid_dirty: []const *anyopaque,
     avoid_reads: []const *anyopaque,
 ) ext.Error!*ArrayBox {
@@ -2782,8 +2747,7 @@ fn allocFreshPooledBoxWithAvoid(
     errdefer std.heap.c_allocator.destroy(box);
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
     const need_bytes = @max(tmp_t.nbytes(), 16);
-    const sid: u8 = if (target_sid < MAX_GPU_STREAMS) target_sid else 0;
-    const pb = try rt.pool.acquireForGpuOnStream(need_bytes, sid, avoid_dirty, avoid_reads);
+    const pb = try rt.pool.acquireForGpuAvoiding(need_bytes, avoid_dirty, avoid_reads);
     errdefer rt.pool.releaseMulti(pb, pb.retired_epochs);
     const t = try pb.buf.asTensor(dims, dt);
     noteAllocBytes(pb.capacity);
@@ -2800,33 +2764,31 @@ fn allocFreshPooledBoxWithAvoid(
     return box;
 }
 
-fn allocFreshPooledBoxOnStream(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool, target_sid: u8) ext.Error!*ArrayBox {
+fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Error!*ArrayBox {
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
     errdefer std.heap.c_allocator.destroy(box);
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
     const need_bytes = @max(tmp_t.nbytes(), 16);
-    const sid: u8 = if (target_sid < MAX_GPU_STREAMS) target_sid else 0;
     const pb: root.pool.PooledBuf = if (!gpu_only)
         try rt.pool.acquire(need_bytes)
     else if (tls_session) |sess| blk: {
         if (!sess.record_only) {
             if (sess.barrier_tracker) |bt| {
                 if (bt.enabled and (bt.dirty_len > 0 or bt.reads_len > 0)) {
-                    break :blk try rt.pool.acquireForGpuOnStream(
+                    break :blk try rt.pool.acquireForGpuAvoiding(
                         need_bytes,
-                        0,
                         bt.dirty_writes[0..bt.dirty_len],
                         bt.recent_reads[0..bt.reads_len],
                     );
                 }
             }
         }
-        break :blk try rt.pool.acquireForGpuOnStream(need_bytes, 0, &.{}, &.{});
+        break :blk try rt.pool.acquireForGpu(need_bytes);
     } else blk: {
         const st = &rt.streams[0];
         if (st.currentOpenEpochFast() != EPOCH_NONE) {
             // Snapshot the open concurrent encoder's hazard pointers under `st.mu` and unlock
-            // BEFORE locking `rt.pool.mu` inside `acquireForGpuOnStream` — strictly zero nested locks.
+            // BEFORE locking `rt.pool.mu` inside `acquireForGpuAvoiding` — strictly zero nested locks.
             var avoid_dirty: [BARRIER_TRACK_CAP]*anyopaque = undefined;
             var avoid_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined;
             var n_dirty: usize = 0;
@@ -2841,14 +2803,13 @@ fn allocFreshPooledBoxOnStream(rt: *Runtime, dims: []const i32, dt: ext.DType, g
                     if (n_reads > 0) @memcpy(avoid_reads[0..n_reads], st.barrier_tracker.recent_reads[0..n_reads]);
                 }
             }
-            break :blk try rt.pool.acquireForGpuOnStream(
+            break :blk try rt.pool.acquireForGpuAvoiding(
                 need_bytes,
-                sid,
                 avoid_dirty[0..n_dirty],
                 avoid_reads[0..n_reads],
             );
         }
-        break :blk try rt.pool.acquireForGpuOnStream(need_bytes, sid, &.{}, &.{});
+        break :blk try rt.pool.acquireForGpu(need_bytes);
     };
     errdefer rt.pool.releaseMulti(pb, pb.retired_epochs);
     const t = try pb.buf.asTensor(dims, dt);
@@ -2857,8 +2818,7 @@ fn allocFreshPooledBoxOnStream(rt: *Runtime, dims: []const i32, dt: ext.DType, g
         .tensor = t,
         .storage = .{ .pooled_buf = .{ .pb = pb, .rt = rt } },
     };
-    // Preserve any cross-stream retirement fence carried by a reused slab so `encodeOp*`
-    // emits an exact GPU `encodeWaitForEvent` before writing to this buffer.
+    // Preserve any uncompleted stream 0 retirement epoch carried by a reused slab.
     inline for (0..MAX_GPU_STREAMS) |k| {
         if (pb.retired_epochs[k] > 0) {
             box.use_epochs[k].store(pb.retired_epochs[k], .release);
@@ -2955,10 +2915,6 @@ fn assignRetained(res: *mlx_array, out_box: *ArrayBox) void {
     res.* = arrFromBox(out_box);
 }
 
-/// Scans `inputs` and `outputs` for cross-stream RAW/WAW/WAR dependencies relative to
-/// `target_sid` and asynchronously flushes any producer stream whose open CB contains the
-/// required epoch — strictly BEFORE `rt.streams[target_sid].mu` is locked (zero nested locks,
-/// zero GPU deadlock). Single atomic load no-op when no secondary stream has been initialized.
 /// Encodes an op onto the active `ActiveSession` encoder or onto the primary `ActiveStream`
 /// (adaptive CB cadence and asynchronous CB commits with ZERO host waits).
 fn encodeOp(
@@ -2986,8 +2942,8 @@ fn encodeOpImpl(
         }
         const sess_ep = sess.currentEpoch();
         if (sess_ep != EPOCH_NONE) {
-            for (inputs) |ib| ib.markUsedOn(0, sess_ep);
-            for (outputs) |ob| ob.markWrittenOn(0, sess_ep);
+            for (inputs) |ib| ib.markUsed(sess_ep);
+            for (outputs) |ob| ob.markWritten(sess_ep);
         }
         try @call(.auto, body, .{ sess.ctx, sess.enc } ++ args);
         if (!sess.record_only) {
@@ -3003,9 +2959,9 @@ fn encodeOpImpl(
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
-    for (inputs) |ib| ib.markUsedOn(0, ep);
+    for (inputs) |ib| ib.markUsed(ep);
     for (outputs) |ob| {
-        ob.markWrittenOn(0, ep);
+        ob.markWritten(ep);
         if (work_elems_override == null and ob.tensor.elemCount() >= HEAVY_OP_ELEM_THRESHOLD) {
             st.cb_has_heavy_op = true;
         }
@@ -3051,12 +3007,12 @@ fn encodeCustomOp(
                 const is_in_write = isWriteInputSlot(write_in_mask, idx);
                 const rb = ib.rootBox();
                 if (is_in_write and rb.storage != .managed_payload) {
-                    ib.markWrittenOn(0, sess_ep);
+                    ib.markWritten(sess_ep);
                 } else {
-                    ib.markUsedOn(0, sess_ep);
+                    ib.markUsed(sess_ep);
                 }
             }
-            for (outputs) |ob| ob.markWrittenOn(0, sess_ep);
+            for (outputs) |ob| ob.markWritten(sess_ep);
         }
         try @call(.auto, body, .{ sess.ctx, sess.enc } ++ args);
         if (!sess.record_only) {
@@ -3076,13 +3032,13 @@ fn encodeCustomOp(
         const is_in_write = isWriteInputSlot(write_in_mask, idx);
         const rb = ib.rootBox();
         if (is_in_write and rb.storage != .managed_payload) {
-            ib.markWrittenOn(0, ep);
+            ib.markWritten(ep);
         } else {
-            ib.markUsedOn(0, ep);
+            ib.markUsed(ep);
         }
     }
     for (outputs) |ob| {
-        ob.markWrittenOn(0, ep);
+        ob.markWritten(ep);
         if (ob.tensor.elemCount() >= HEAVY_OP_ELEM_THRESHOLD) {
             st.cb_has_heavy_op = true;
         }
@@ -3955,7 +3911,6 @@ pub const NativeGraph = struct {
                     rt,
                     os.shapeSlice(),
                     os.dtype,
-                    0,
                     avoid_dirty[0..n_dirty],
                     avoid_reads[0..n_reads],
                 );
@@ -3978,21 +3933,21 @@ pub const NativeGraph = struct {
 
             for (in_boxes, 0..) |ib, i| {
                 if (self.input_is_write.items[i]) {
-                    ib.markWrittenOn(0, ep);
+                    ib.markWritten(ep);
                 } else {
-                    ib.markUsedOn(0, ep);
+                    ib.markUsed(ep);
                 }
             }
             for (self.retained_boxes.items, 0..) |rb, i| {
                 if (i < self.retained_is_write.items.len and self.retained_is_write.items[i]) {
-                    rb.markWrittenOn(0, ep);
+                    rb.markWritten(ep);
                 } else {
-                    rb.markUsedOn(0, ep);
+                    rb.markUsed(ep);
                 }
             }
             for (fresh_outs) |opt_fb| {
                 if (opt_fb) |fb| {
-                    fb.markWrittenOn(0, ep);
+                    fb.markWritten(ep);
                     if (fb.tensor.elemCount() >= HEAVY_OP_ELEM_THRESHOLD) {
                         rt.streams[0].cb_has_heavy_op = true;
                     }
@@ -4178,7 +4133,6 @@ pub const NativeGraph = struct {
                     rt,
                     os.shapeSlice(),
                     os.dtype,
-                    0,
                     &.{},
                     &.{},
                 );
@@ -4595,8 +4549,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     return 0;
 }
 
-/// GPU synchronization: flushes open CB and waits for committed CBs on the target stream
-/// (or all active GPU streams when `s.ctx == null`).
+/// GPU synchronization: flushes open CB and waits for committed CBs on the GPU stream.
 pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
     _ = s;
     if (tls_session != null) return 0;
@@ -12603,7 +12556,7 @@ pub const slice_a_test = struct {
 
     pub fn initInPlace(self: *EpochStream, queue: ext.Stream, event: ext.Event) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        self.initInPlace(0, queue, false, null, event, false, false);
+        self.initInPlace(queue, null, event, false);
     }
 
     pub fn deinit(self: *EpochStream) void {

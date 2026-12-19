@@ -107,8 +107,7 @@ pub const PooledBuf = struct {
     class_idx: u8,
     capacity: usize,
     from_pool: bool,
-    /// Non-zero entries indicate cross-stream GPU epochs that MUST be waited on
-    /// (`encodeWaitForEvent`) before the acquiring stream writes to `buf`.
+    /// Non-zero entry indicates the stream 0 GPU epoch on which `buf` was last used.
     retired_epochs: EpochVec = ZERO_EPOCHS,
 };
 
@@ -193,7 +192,6 @@ pub const SlabPool = struct {
     dev: device.Device,
     queue: device.Stream,
     event: device.Event,
-    stream_events: [MAX_STREAMS]?device.Event = @splat(null),
     stream_submitted_epochs: [MAX_STREAMS]?*const std.atomic.Value(u64) = @splat(null),
     backpressure_wait_fn: ?BackpressureWaitFn = null,
     backpressure_wait_ctx: ?*anyopaque = null,
@@ -216,15 +214,11 @@ pub const SlabPool = struct {
         var pending: std.ArrayListUnmanaged(PendingFree) = .empty;
         pending.ensureTotalCapacity(allocator, 64) catch return types.Error.OutOfMemory;
 
-        var stream_evs: [MAX_STREAMS]?device.Event = @splat(null);
-        stream_evs[0] = ev;
-
         return .{
             .allocator = allocator,
             .dev = dev,
             .queue = queue,
             .event = ev,
-            .stream_events = stream_evs,
             .max_pool_bytes = resolveDefaultMaxPoolBytes(),
             .pending_free = pending,
         };
@@ -308,14 +302,14 @@ pub const SlabPool = struct {
         return self.event.signaledValue();
     }
 
-    /// Acquire a GPU buffer for CPU host writes (strictly waits for all streams' `retired_epochs <= completed`).
+    /// Acquire a GPU buffer for CPU host writes (strictly waits for `retired_epochs <= completed`).
     pub fn acquire(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, false, 0, &.{}, &.{});
+        return self.acquireImpl(min_bytes, false, &.{}, &.{});
     }
 
     /// Acquire a GPU buffer strictly for GPU-written dispatches on stream 0.
     pub fn acquireForGpu(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, true, 0, &.{}, &.{});
+        return self.acquireImpl(min_bytes, true, &.{}, &.{});
     }
 
     /// Barrier-aware FIFO GPU acquire on stream 0 for `MTLDispatchTypeConcurrent` encoders.
@@ -325,22 +319,7 @@ pub const SlabPool = struct {
         avoid_a: []const *anyopaque,
         avoid_b: []const *anyopaque,
     ) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, true, 0, avoid_a, avoid_b);
-    }
-
-    /// Multi-stream barrier-aware FIFO GPU acquire on `stream_id` (`0..MAX_STREAMS-1`).
-    /// Prefers slabs completed on all other streams; for huge slabs (> 64 MiB) or when at
-    /// bucket/pool cap, returns the slab with its exact `retired_epochs` fence so the caller
-    /// encodes a GPU-side `encodeWaitForEvent` before writing.
-    pub fn acquireForGpuOnStream(
-        self: *SlabPool,
-        min_bytes: usize,
-        stream_id: u8,
-        avoid_a: []const *anyopaque,
-        avoid_b: []const *anyopaque,
-    ) types.Error!PooledBuf {
-        const sid: u8 = if (stream_id < MAX_STREAMS) stream_id else 0;
-        return self.acquireImpl(min_bytes, true, sid, avoid_a, avoid_b);
+        return self.acquireImpl(min_bytes, true, avoid_a, avoid_b);
     }
 
     inline fn isAvoided(raw: *anyopaque, avoid_a: []const *anyopaque, avoid_b: []const *anyopaque) bool {
@@ -403,7 +382,6 @@ pub const SlabPool = struct {
         self: *SlabPool,
         min_bytes: usize,
         same_serial_gpu_only: bool,
-        stream_id: u8,
         avoid_a: []const *anyopaque,
         avoid_b: []const *anyopaque,
     ) types.Error!PooledBuf {
@@ -419,7 +397,6 @@ pub const SlabPool = struct {
             if (class_opt) |cidx| {
                 const bucket = &self.buckets[cidx];
                 if (same_serial_gpu_only) {
-                    _ = stream_id;
                     // Barrier-aware FIFO reuse for GPU-only dispatches on the primary stream.
                     if (bucket.items.len > 0) {
                         const has_avoid = (avoid_a.len > 0 or avoid_b.len > 0);
@@ -692,7 +669,7 @@ pub const SlabPool = struct {
         self.releaseMulti(pb, eps);
     }
 
-    /// Return a previously acquired buffer to the pool fenced on all streams' `retired_epochs`.
+    /// Return a previously acquired buffer to the pool fenced on `retired_epochs`.
     pub fn releaseMulti(self: *SlabPool, pb: PooledBuf, retired_epochs: EpochVec) void {
         var local_pb = pb;
 

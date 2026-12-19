@@ -6192,6 +6192,8 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     defer dev.deinit();
 
     var q_primary = try dev.createStream();
+    var q_primary_released = false;
+    defer if (!q_primary_released) q_primary.deinit();
 
     var b1 = try qs.Buffer.alloc(dev, 4096);
     defer b1.deinit();
@@ -6264,6 +6266,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
 
     // Drop the queue handle while `cb` is in flight: `QsResidencyState` stays alive
     // until `cb.wait()` drains the GPU!
+    q_primary_released = true;
     q_primary.deinit();
 
     _ = try cb.wait();
