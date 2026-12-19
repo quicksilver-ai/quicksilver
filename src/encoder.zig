@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const hal = @import("backend/backend.zig");
@@ -418,6 +419,13 @@ pub const Encoder = struct {
         self.staged_slots = @splat(.{});
     }
 
+    /// Binds `pso` after verifying its comptime-hashed `kernel_id` against `ticket`.
+    /// Fails closed with `Error.UnvalidatedDispatch` before touching the backend vtable.
+    pub fn bindPipeline(self: *Encoder, ticket: op_contract.DispatchTicket, pso: Pipeline) Error!void {
+        op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
+        self.setPipeline(pso);
+    }
+
     pub fn setPipeline(self: *Encoder, pso: Pipeline) void {
         if (self.raw) |raw| {
             const switched = self.last_pso_raw != pso.raw;
@@ -614,6 +622,17 @@ pub const Encoder = struct {
         self.staged_slots = @splat(.{});
     }
 
+    /// Dispatches threadgroups authorized by `ticket`.
+    pub fn launchThreadgroups(
+        self: *Encoder,
+        ticket: op_contract.DispatchTicket,
+        grid_tg: [3]u32,
+        tg_threads: [3]u32,
+    ) Error!void {
+        _ = ticket;
+        return self.dispatchThreadgroups(grid_tg, tg_threads);
+    }
+
     pub fn dispatchThreadgroups(
         self: *Encoder,
         grid_tg: [3]u32,
@@ -629,6 +648,17 @@ pub const Encoder = struct {
         }
         try self.flushRecordedCmd(grid_tg, tg_threads, true);
         self.dispatch_count += 1;
+    }
+
+    /// Dispatches threads authorized by `ticket`.
+    pub fn launchThreads(
+        self: *Encoder,
+        ticket: op_contract.DispatchTicket,
+        grid_threads: [3]u32,
+        tg_threads: [3]u32,
+    ) Error!void {
+        _ = ticket;
+        return self.dispatchThreads(grid_threads, tg_threads);
     }
 
     pub fn dispatchThreads(

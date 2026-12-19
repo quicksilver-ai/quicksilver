@@ -544,6 +544,12 @@ pub fn build(b: *std.Build) void {
     run_op_contract.has_side_effects = true;
     test_step.dependOn(&run_op_contract.step);
 
+    const qs_host_metal_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/c/qs_metal.h"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+
     const op_contract_neg_exe = b.addExecutable(.{
         .name = "op-contract-neg-check",
         .root_module = b.createModule(.{
@@ -556,7 +562,10 @@ pub fn build(b: *std.Build) void {
     run_op_contract_neg.has_side_effects = true;
     run_op_contract_neg.addArg(b.graph.zig_exe);
     run_op_contract_neg.addFileArg(b.path("src/op_contract/root.zig"));
+    run_op_contract_neg.addFileArg(b.path("src/root.zig"));
+    run_op_contract_neg.addFileArg(qs_host_metal_c.getOutput());
     _ = run_op_contract_neg.addOutputFileArg("op_contract_neg.ok");
+    addCoreSharedDepArgs(b, run_op_contract_neg);
     test_step.dependOn(&run_op_contract_neg.step);
 
     const op_contract_step = b.step("op-contract-test", "Run op_contract unit tests, comptime-refusal checks, and counting-mock op contract table tests");
@@ -1170,11 +1179,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_kg_fusion = b.addRunArtifact(kg_fusion_tests);
 
-    const qs_host_metal_c = b.addTranslateC(.{
-        .root_source_file = b.path("src/c/qs_metal.h"),
-        .target = b.graph.host,
-        .optimize = optimize,
-    });
     const fsopen_host_mod = b.createModule(.{
         .root_source_file = b.path("packages/fsopen/src/fsopen.zig"),
         .target = b.graph.host,

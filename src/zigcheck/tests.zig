@@ -1855,25 +1855,124 @@ test "OA-V1, OA-V1-W, OA-V2: validate* camel_prefix semantics and witness constr
         }
     }
 
-    // 2. OA-V1-W refuses forging `._witness = .{}` outside `src/op_contract/root.zig`.
+    // 2. OA-V1-W refuses witness/ticket-field/mint construction outside `src/op_contract/root.zig`,
+    //    and OA-V1-T / OA-V1-TM / OA-V1-TR confine DispatchTicket and exemption mints to their owners.
     {
         var oa_w: ?zc.Row = null;
+        var oa_t: ?zc.Row = null;
+        var oa_tm: ?zc.Row = null;
+        var oa_tr: ?zc.Row = null;
         for (zc.table.rows) |row| {
-            if (std.mem.eql(u8, row.id, "OA-V1-W")) {
-                oa_w = row;
-                break;
-            }
+            if (std.mem.eql(u8, row.id, "OA-V1-W")) oa_w = row;
+            if (std.mem.eql(u8, row.id, "OA-V1-T")) oa_t = row;
+            if (std.mem.eql(u8, row.id, "OA-V1-TM")) oa_tm = row;
+            if (std.mem.eql(u8, row.id, "OA-V1-TR")) oa_tr = row;
         }
-        const single = [_]zc.Row{oa_w.?};
+        const single_w = [_]zc.Row{oa_w.?};
         const forge = "pub fn forge() V { return .{ .route = .metal, .dims = .{}, ._witness = .{} }; }\n";
-        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        var st = try zc.rules.RunState.init(a, &single_w, NO_ALLOW);
         defer st.deinit(a);
         var rep: zc.Report = .{};
         defer rep.deinit(a);
-        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "const ValidateWitness = struct {};\n", &single, NO_ALLOW, &st, &rep);
-        try zc.rules.checkBytes(a, "src/ext/llm.zig", forge, &single, NO_ALLOW, &st, &rep);
-        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "const ValidateWitness = struct { _route_kernels: []const u64 };\n", &single_w, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/ext/llm.zig", forge, &single_w, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single_w, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "OA-V1-W", 1, 61, "forge");
+
+        // Each restricted ticket field / mint name in OA-V1-W is caught outside `src/op_contract/root.zig`.
+        const bad_w_cases = [_]struct { src: []const u8, col: u32 }{
+            .{ .src = "pub fn f() T { return .{ .dispatch_ticket_kernels = null }; }\n", .col = 27 },
+            .{ .src = "pub fn f(v: anytype) void { _ = v._route_kernels; }\n", .col = 35 },
+            .{ .src = "pub fn f() void { _ = oc.mintLegacyTicket(); }\n", .col = 26 },
+            .{ .src = "pub fn f() void { _ = oc.mintTestTicket(); }\n", .col = 26 },
+        };
+        for (bad_w_cases) |c| {
+            var st_w = try zc.rules.RunState.init(a, &single_w, NO_ALLOW);
+            defer st_w.deinit(a);
+            var r_w: zc.Report = .{};
+            defer r_w.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_w, NO_ALLOW, &st_w, &r_w);
+            try zc.rules.checkBytes(a, "src/ops.zig", c.src, &single_w, NO_ALLOW, &st_w, &r_w);
+            try st_w.finalize(a, &single_w, NO_ALLOW, &r_w);
+            try expectSingleFinding(&r_w, "OA-V1-W", 1, c.col, "f");
+        }
+
+        // OA-V1-T allows DispatchTicket in all 4 owners and refuses it in op files.
+        const single_t = [_]zc.Row{oa_t.?};
+        const dt_src = "pub fn f(t: op_contract.DispatchTicket) void { _ = t; }\n";
+        {
+            var st_t = try zc.rules.RunState.init(a, &single_t, NO_ALLOW);
+            defer st_t.deinit(a);
+            var r_t: zc.Report = .{};
+            defer r_t.deinit(a);
+            for ([_][]const u8{ "src/encoder.zig", "src/mlx_compat/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
+                try zc.rules.checkBytes(a, owner_p, dt_src, &single_t, NO_ALLOW, &st_t, &r_t);
+            }
+            try st_t.finalize(a, &single_t, NO_ALLOW, &r_t);
+            try std.testing.expectEqual(@as(usize, 0), r_t.findings.items.len);
+        }
+        {
+            var st_t = try zc.rules.RunState.init(a, &single_t, NO_ALLOW);
+            defer st_t.deinit(a);
+            var r_bad_t: zc.Report = .{};
+            defer r_bad_t.deinit(a);
+            for ([_][]const u8{ "src/encoder.zig", "src/mlx_compat/mlx.zig", "src/op_contract/root.zig", "src/replay.zig" }) |owner_p| {
+                try zc.rules.checkBytes(a, owner_p, "pub const ok = 1;\n", &single_t, NO_ALLOW, &st_t, &r_bad_t);
+            }
+            try zc.rules.checkBytes(a, "src/ops.zig", dt_src, &single_t, NO_ALLOW, &st_t, &r_bad_t);
+            try st_t.finalize(a, &single_t, NO_ALLOW, &r_bad_t);
+            try expectSingleFinding(&r_bad_t, "OA-V1-T", 1, 25, "f");
+        }
+
+        // OA-V1-TM confines mintMlxCompatTicket to mlx.zig & op_contract (refused in replay.zig).
+        const single_tm = [_]zc.Row{oa_tm.?};
+        const tm_src = "pub fn f() void { _ = oc.mintMlxCompatTicket(); }\n";
+        {
+            var st_tm = try zc.rules.RunState.init(a, &single_tm, NO_ALLOW);
+            defer st_tm.deinit(a);
+            var r_tm: zc.Report = .{};
+            defer r_tm.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm);
+            try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", tm_src, &single_tm, NO_ALLOW, &st_tm, &r_tm);
+            try st_tm.finalize(a, &single_tm, NO_ALLOW, &r_tm);
+            try std.testing.expectEqual(@as(usize, 0), r_tm.findings.items.len);
+        }
+        {
+            var st_tm = try zc.rules.RunState.init(a, &single_tm, NO_ALLOW);
+            defer st_tm.deinit(a);
+            var r_tm_bad: zc.Report = .{};
+            defer r_tm_bad.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
+            try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", "pub const ok = 1;\n", &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
+            try zc.rules.checkBytes(a, "src/replay.zig", tm_src, &single_tm, NO_ALLOW, &st_tm, &r_tm_bad);
+            try st_tm.finalize(a, &single_tm, NO_ALLOW, &r_tm_bad);
+            try expectSingleFinding(&r_tm_bad, "OA-V1-TM", 1, 26, "f");
+        }
+
+        // OA-V1-TR confines mintReplayTicket to replay.zig & op_contract (refused in mlx.zig).
+        const single_tr = [_]zc.Row{oa_tr.?};
+        const tr_src = "pub fn f() void { _ = oc.mintReplayTicket(); }\n";
+        {
+            var st_tr = try zc.rules.RunState.init(a, &single_tr, NO_ALLOW);
+            defer st_tr.deinit(a);
+            var r_tr: zc.Report = .{};
+            defer r_tr.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr);
+            try zc.rules.checkBytes(a, "src/replay.zig", tr_src, &single_tr, NO_ALLOW, &st_tr, &r_tr);
+            try st_tr.finalize(a, &single_tr, NO_ALLOW, &r_tr);
+            try std.testing.expectEqual(@as(usize, 0), r_tr.findings.items.len);
+        }
+        {
+            var st_tr = try zc.rules.RunState.init(a, &single_tr, NO_ALLOW);
+            defer st_tr.deinit(a);
+            var r_tr_bad: zc.Report = .{};
+            defer r_tr_bad.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
+            try zc.rules.checkBytes(a, "src/replay.zig", "pub const ok = 1;\n", &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
+            try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", tr_src, &single_tr, NO_ALLOW, &st_tr, &r_tr_bad);
+            try st_tr.finalize(a, &single_tr, NO_ALLOW, &r_tr_bad);
+            try expectSingleFinding(&r_tr_bad, "OA-V1-TR", 1, 26, "f");
+        }
     }
 
     // 3. Live OA-V2 row accepts a valid E01-shaped op in `src/ops.zig` and refuses a missing-validate op.

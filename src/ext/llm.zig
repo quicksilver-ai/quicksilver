@@ -123,11 +123,6 @@ pub const RmsNormResidualDims = struct {
     H: u32,
 };
 
-/// Kernel entry points dispatched by each `RmsNormResidualRoute` (verified by the route-to-kernel table test).
-pub const rms_norm_residual_route_kernels = std.enums.EnumArray(RmsNormResidualRoute, []const [:0]const u8).init(.{
-    .metal = &.{"qs_llm_rmsnorm_residual_bf16"},
-});
-
 fn rmsNormResidualDims(
     facts: *const op_contract.Facts(RmsNormResidualArg),
     _: void,
@@ -212,6 +207,9 @@ pub const rms_norm_residual_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .kernels = .init(.{
+        .metal = &.{"qs_llm_rmsnorm_residual_bf16"},
+    }),
     .dims = rmsNormResidualDims,
 };
 
@@ -241,15 +239,16 @@ fn dispatchRmsNormResidualMetal(
         .eps = eps,
         .has_weight = if (weight != null) 1 else 0,
     };
-    const pso = try getLlmPso(dev, cache, rms_norm_residual_route_kernels.get(v.route)[0]);
-    enc.setPipeline(pso);
+    const pso = try getLlmPso(dev, cache, rms_norm_residual_contract.kernels.get(v.route)[0]);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(residual, 1);
     try enc.setTensorReadOnly(weight orelse x, 2);
     try enc.setTensor(x_out, 3);
     try enc.setTensor(normed, 4);
     try enc.setValue(QsRmsResParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ v.dims.M, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ 256, 1, 1 });
 }
 
 /// Fused residual add + RMSNorm: `x_out = x + residual; normed = rms_norm(x_out, weight, eps)`.

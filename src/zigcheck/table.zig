@@ -1824,6 +1824,59 @@ pub const rows = [_]Row{
         },
     },
     .{
+        .id = "OA-V1-T",
+        .added_by = "op-args-t0",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "src/encoder.zig" },
+            .{ .path = "src/mlx_compat/mlx.zig" },
+            .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "src/replay.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "DispatchTicket" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "OA-V1-TM",
+        .added_by = "op-args-t0",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "src/mlx_compat/mlx.zig" },
+            .{ .path = "src/op_contract/root.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "mintMlxCompatTicket" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "OA-V1-TR",
+        .added_by = "op-args-t0",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "src/op_contract/root.zig" },
+            .{ .path = "src/replay.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "mintReplayTicket" },
+                },
+            },
+        },
+    },
+    .{
         .id = "OA-V1-W",
         .added_by = "op-args-1b",
         .scope = &.{""},
@@ -1834,8 +1887,12 @@ pub const rows = [_]Row{
         .rule = .{
             .names_only_in_owners = .{
                 .names = &.{
+                    .{ .exact = "_route_kernels" },
                     .{ .exact = "_witness" },
                     .{ .exact = "ValidateWitness" },
+                    .{ .exact = "dispatch_ticket_kernels" },
+                    .{ .exact = "mintLegacyTicket" },
+                    .{ .exact = "mintTestTicket" },
                 },
             },
         },

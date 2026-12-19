@@ -2,6 +2,7 @@
 //! Routes 100% of GPU calls through `backend.VTable` (Apple Metal today; pluggable CUDA & ROCm/HIP).
 
 const std = @import("std");
+const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const config = @import("config.zig");
 const hal = @import("backend/backend.zig");
@@ -146,6 +147,7 @@ pub const Device = struct {
             .max_tg_threads = ck.max_threads_per_block,
             .simd_width = ck.warp_size,
             .math_mode = math_mode,
+            .kernel_id = op_contract.kernelId(fn_name_z),
         };
     }
 
@@ -241,6 +243,7 @@ pub const Pipeline = struct {
     max_tg_threads: u32,
     simd_width: u32,
     math_mode: MathMode,
+    kernel_id: u64 = 0,
 
     pub fn deinit(self: *Pipeline) void {
         self.vt.kernelRelease(self.raw);

@@ -33,6 +33,7 @@ pub const Error = error{
     InvalidEnvValue,
     UnsupportedDType,
     UnsupportedOperation,
+    UnvalidatedDispatch,
     BackendUnavailable,
     FunctionNotFound,
     PluginLoadFailed,
