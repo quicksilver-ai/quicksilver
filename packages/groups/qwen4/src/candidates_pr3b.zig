@@ -25,16 +25,17 @@ pub const Fus2Pr3bOwnershipEntry = struct {
 
 // Comptime single-owner table for all 10 served shapes (20 parity pairs) across MOE-02 and ATT-17.
 pub const FUS2_PR3B_OWNERSHIP = [_]Fus2Pr3bOwnershipEntry{
-    // MOE-02: moeRouterTopK (8 shapes: M in {1, 8, 16, 32} x {topk, topk_gate})
-    .{ .row = "MOE-02", .shape_tag = "topk_M1", .owner = .fused_dag },
+    // MOE-02: moeRouterTopK (8 shapes: 5 .fused_dag [all 4 topk_gate 1.000-1.028x + topk_M16 1.017x];
+    // 3 plain topk [M1, M8, M32] .bespoke single-owner, tracked in #603)
+    .{ .row = "MOE-02", .shape_tag = "topk_M1", .owner = .bespoke },
     .{ .row = "MOE-02", .shape_tag = "topk_gate_M1", .owner = .fused_dag },
-    .{ .row = "MOE-02", .shape_tag = "topk_M8", .owner = .fused_dag },
+    .{ .row = "MOE-02", .shape_tag = "topk_M8", .owner = .bespoke },
     .{ .row = "MOE-02", .shape_tag = "topk_gate_M8", .owner = .fused_dag },
     .{ .row = "MOE-02", .shape_tag = "topk_M16", .owner = .fused_dag },
     .{ .row = "MOE-02", .shape_tag = "topk_gate_M16", .owner = .fused_dag },
-    .{ .row = "MOE-02", .shape_tag = "topk_M32", .owner = .fused_dag },
+    .{ .row = "MOE-02", .shape_tag = "topk_M32", .owner = .bespoke },
     .{ .row = "MOE-02", .shape_tag = "topk_gate_M32", .owner = .fused_dag },
-    // ATT-17: qsaTailCommitBatch (2 shapes: K in {8, 24})
+    // ATT-17: qsaTailCommitBatch (2 shapes: K in {8, 24} — pending Block 2 after #537 merges)
     .{ .row = "ATT-17", .shape_tag = "K8", .owner = .fused_dag },
     .{ .row = "ATT-17", .shape_tag = "K24", .owner = .fused_dag },
 };
