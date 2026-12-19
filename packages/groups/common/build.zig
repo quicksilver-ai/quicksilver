@@ -54,12 +54,17 @@ pub fn build(b: *std.Build) void {
 
     const val_opts = addValidatorOptions(b, fetch_pinned_opt);
 
+    const hdr_mod = b.addModule("quickgroup_common_header", .{
+        .root_source_file = b.path("header.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const mod = b.addModule("quickgroup_common", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = hdr_mod }},
     });
-    mod.addAnonymousImport("qs_kernel.h", .{ .root_source_file = b.path("include/qs_kernel.h") });
     mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("include/qs_smoke_kernel.qk.hpp") });
     mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = ptx_out });
     mod.addOptions("kg_val_opts", val_opts);

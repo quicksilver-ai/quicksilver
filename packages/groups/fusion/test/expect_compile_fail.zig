@@ -158,6 +158,7 @@ pub fn main(init: std.process.Init) !void {
     var core_deps: std.ArrayListUnmanaged(CoreDep) = .empty;
     defer core_deps.deinit(allocator);
     var has_fsopen = false;
+    var has_kg_hdr = false;
     var arg_i: usize = 11;
     while (arg_i < args.len) : (arg_i += 3) {
         if (!std.mem.eql(u8, args[arg_i], "--core-dep")) {
@@ -166,6 +167,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const dep_name = args[arg_i + 1];
         if (std.mem.eql(u8, dep_name, "fsopen")) has_fsopen = true;
+        if (std.mem.eql(u8, dep_name, "quickgroup_common_header")) has_kg_hdr = true;
         try core_deps.append(allocator, .{ .name = dep_name, .path = args[arg_i + 2] });
     }
 
@@ -218,6 +220,9 @@ pub fn main(init: std.process.Init) !void {
     for (core_deps.items) |d| {
         if (has_fsopen and std.mem.eql(u8, d.name, "quickformats")) {
             try zig_argv.appendSlice(allocator, &.{ "--dep", "fsopen" });
+        }
+        if (has_kg_hdr and std.mem.eql(u8, d.name, "quickgroup_llm")) {
+            try zig_argv.appendSlice(allocator, &.{ "--dep", "quickgroup_common_header" });
         }
         const m_flag = try std.fmt.allocPrint(allocator, "-M{s}={s}", .{ d.name, d.path });
         try owned_flags.append(allocator, m_flag);

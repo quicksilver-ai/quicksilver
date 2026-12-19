@@ -8040,3 +8040,164 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
         }
     }
 }
+
+test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gdnStep, combine)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    var rng: u64 = 0x51A7_1111_2222_3333;
+
+    // 1. greedyArgmax BF16 + F32 (B=3, V=1025 non-multiple of 256, with explicit ties & all-negative row).
+    {
+        const B: usize = 3;
+        const V: usize = 1025;
+        const logits_bf = try arena.allocTensor(&.{ @intCast(B), @intCast(V) }, .bfloat16);
+        const logits_f32 = try arena.allocTensor(&.{ @intCast(B), @intCast(V) }, .float32);
+        const ids_bf = try arena.allocTensor(&.{@intCast(B)}, .int32);
+        const vals_bf = try arena.allocTensor(&.{@intCast(B)}, .float32);
+        const ids_f32 = try arena.allocTensor(&.{@intCast(B)}, .int32);
+        const vals_f32 = try arena.allocTensor(&.{@intCast(B)}, .float32);
+
+        const bf_s = logits_bf.hostSlice(u16).?;
+        const f32_s = logits_f32.hostSlice(f32).?;
+        for (0..B) |b| {
+            for (0..V) |v| {
+                const val = if (b == 2) randUniform(&rng, -8.0, -0.5) else randUniform(&rng, -4.0, 4.0);
+                bf_s[b * V + v] = qs.f32ToBf16(val);
+                f32_s[b * V + v] = val;
+            }
+        }
+        // Inject exact ties in row 0 (indices 77 and 900) and row 1 (indices 511 and 1024).
+        bf_s[77] = qs.f32ToBf16(7.5);
+        bf_s[900] = qs.f32ToBf16(7.5);
+        f32_s[77] = 7.5;
+        f32_s[900] = 7.5;
+        bf_s[V + 511] = qs.f32ToBf16(6.25);
+        bf_s[V + 1024] = qs.f32ToBf16(6.25);
+        f32_s[V + 511] = 6.25;
+        f32_s[V + 1024] = 6.25;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_bf, ids_bf, vals_bf);
+        try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_f32, ids_f32, vals_f32);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        var ref_ids: [B]i32 = undefined;
+        var ref_vals: [B]f32 = undefined;
+        try qs.llm_ref.greedyArgmax(u16, bf_s, &ref_ids, &ref_vals, B, V);
+        try std.testing.expectEqualSlices(i32, &ref_ids, ids_bf.hostSlice(i32).?);
+        try std.testing.expectEqualSlices(f32, &ref_vals, vals_bf.hostSlice(f32).?);
+
+        try qs.llm_ref.greedyArgmax(f32, f32_s, &ref_ids, &ref_vals, B, V);
+        try std.testing.expectEqualSlices(i32, &ref_ids, ids_f32.hostSlice(i32).?);
+        try std.testing.expectEqualSlices(f32, &ref_vals, vals_f32.hostSlice(f32).?);
+    }
+
+    // 2. gdnStep (B=2, H=4, DK=128, DV=64): verify against qs.llm_ref and repeat determinism.
+    {
+        const B: usize = 2;
+        const H: usize = 4;
+        const DK: usize = 128;
+        const DV: usize = 64;
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DK) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DK) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DV) }, .bfloat16);
+        const decay = try arena.allocTensor(&.{ @intCast(B), @intCast(H) }, .float32);
+        const beta = try arena.allocTensor(&.{ @intCast(B), @intCast(H) }, .float32);
+        const state = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DV), @intCast(DK) }, .float32);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DV) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        for (decay.hostSlice(f32).?) |*x| x.* = randUniform(&rng, 0.25, 0.95);
+        for (beta.hostSlice(f32).?) |*x| x.* = randUniform(&rng, 0.1, 0.9);
+        for (state.hostSlice(f32).?) |*x| x.* = randUniform(&rng, -0.25, 0.25);
+
+        const init_state = try std.testing.allocator.dupe(f32, state.hostSlice(f32).?);
+        defer std.testing.allocator.free(init_state);
+        const ref_state = try std.testing.allocator.dupe(f32, init_state);
+        defer std.testing.allocator.free(ref_state);
+        const ref_out = try std.testing.allocator.alloc(u16, B * H * DV);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.gdnStep(
+            q.hostSlice(u16).?,
+            k.hostSlice(u16).?,
+            v.hostSlice(u16).?,
+            decay.hostSlice(f32).?,
+            beta.hostSlice(f32).?,
+            ref_state,
+            ref_out,
+            B,
+            H,
+            DK,
+            DV,
+        );
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q, k, v, decay, beta, state, out);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const first_state_bits = try std.testing.allocator.alloc(u32, init_state.len);
+        defer std.testing.allocator.free(first_state_bits);
+        for (state.hostSlice(f32).?, first_state_bits) |v_f32, *dst| dst.* = @bitCast(v_f32);
+        const first_out = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_out);
+
+        var max_state_err: f32 = 0.0;
+        for (ref_state, state.hostSlice(f32).?) |e, g| {
+            max_state_err = @max(max_state_err, @abs(e - g));
+        }
+        try std.testing.expect(max_state_err <= 1e-4);
+
+        var max_out_err: f32 = 0.0;
+        for (ref_out, out.hostSlice(u16).?) |e, g| {
+            max_out_err = @max(max_out_err, @abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)));
+        }
+        try std.testing.expect(max_out_err <= 2e-2);
+
+        // Repeat from identical initial state and confirm bit-exact determinism.
+        @memcpy(state.hostSlice(f32).?, init_state);
+        @memset(out.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc2, q, k, v, decay, beta, state, out);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        for (state.hostSlice(f32).?, first_state_bits) |v_f32, expected_bits| {
+            try std.testing.expectEqual(expected_bits, @as(u32, @bitCast(v_f32)));
+        }
+        try std.testing.expectEqualSlices(u16, first_out, out.hostSlice(u16).?);
+    }
+
+    // 3. dispatchCombine (tokens=4, routes=8, width=300 non-multiple of 256): 0-ULP bit-exact vs qs.llm_ref.
+    {
+        const tokens: usize = 4;
+        const routes: usize = 8;
+        const width: usize = 300;
+        const x = try arena.allocTensor(&.{ @intCast(tokens), @intCast(routes), @intCast(width) }, .bfloat16);
+        const w = try arena.allocTensor(&.{ @intCast(tokens), @intCast(routes) }, .float32);
+        const out = try arena.allocTensor(&.{ @intCast(tokens), @intCast(width) }, .bfloat16);
+
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+        for (w.hostSlice(f32).?) |*v| v.* = randUniform(&rng, 0.05, 0.5);
+
+        const ref_out = try std.testing.allocator.alloc(u16, tokens * width);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.combine(x.hostSlice(u16).?, w.hostSlice(f32).?, ref_out, tokens, routes, width);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, x, w, out);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, ref_out, out.hostSlice(u16).?);
+    }
+}
