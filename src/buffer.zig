@@ -19,24 +19,38 @@ const Hold = hold_mod.Hold;
 const HoldContext = hold_mod.HoldContext;
 
 /// Heap-allocated refcounted owner for a `Buffer`'s backend handle so GPU completed handlers
-/// can retain the buffer past `Buffer.deinit()`.
+/// can retain the buffer past `Buffer.deinit()` and defer residency eviction + buffer release
+/// to the last hold drop (`residency_mu -> rs->mu`, never holding `hc.mu`).
 pub const BufferHold = struct {
     hold: Hold,
     vt: *const hal.VTable,
     raw: *anyopaque,
+    len: usize = 0,
+    residency_queue_raw: ?*anyopaque = null,
 
     fn drop(h: *Hold) void {
         const self: *BufferHold = @fieldParentPtr("hold", h);
+        if (self.hold.counted.load(.acquire)) {
+            self.hold.ctx.subInflightDeadBytes(self.len);
+        }
+        if (self.residency_queue_raw) |qraw| {
+            if (self.vt.residencyRemove) |rm| {
+                if (self.vt.residencyCommit) |cm| {
+                    self.hold.ctx.evictResidencyIfOpen(qraw, self.raw, rm, cm);
+                }
+            }
+        }
         self.vt.bufferRelease(self.raw);
         std.heap.c_allocator.destroy(self);
     }
 
-    pub fn create(vt: *const hal.VTable, raw: *anyopaque, hold_ctx: *HoldContext) Error!*BufferHold {
+    pub fn create(vt: *const hal.VTable, raw: *anyopaque, len: usize, hold_ctx: *HoldContext) Error!*BufferHold {
         const bh = std.heap.c_allocator.create(BufferHold) catch return Error.OutOfMemory;
         bh.* = .{
             .hold = Hold.init(drop, hold_ctx),
             .vt = vt,
             .raw = raw,
+            .len = len,
         };
         return bh;
     }
@@ -76,7 +90,7 @@ pub const Buffer = struct {
     pub fn allocDomainWithHoldContext(dev: device.Device, length: usize, domain: MemoryDomain, hold_ctx: *HoldContext) Error!Buffer {
         const rb = try dev.vt.bufferAlloc(dev.raw, length, domain);
         errdefer dev.vt.bufferRelease(rb.raw);
-        const bh = try BufferHold.create(dev.vt, rb.raw, hold_ctx);
+        const bh = try BufferHold.create(dev.vt, rb.raw, rb.len, hold_ctx);
         return .{
             .vt = dev.vt,
             .raw = rb.raw,
@@ -89,6 +103,14 @@ pub const Buffer = struct {
 
     pub fn ownerHold(self: *const Buffer) ?*Hold {
         return if (self.hold) |h| &h.hold else null;
+    }
+
+    /// Record (or clear with `null`) the owning queue handle whose residency set tracks this
+    /// buffer so `BufferHold.drop` evicts residency under `HoldContext.residency_mu` on last drop.
+    pub fn setResidencyQueue(self: *Buffer, queue_raw: ?*anyopaque) void {
+        if (self.hold) |bh| {
+            bh.residency_queue_raw = queue_raw;
+        }
     }
 
     pub fn deinit(self: *Buffer) void {

@@ -1702,6 +1702,43 @@ pub const rows = [_]Row{
         } },
     },
     .{
+        .id = "MP-1",
+        .added_by = "residency-rev3.0",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "src/pool.zig" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "encodeOpImpl" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "encodeCustomOp" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "NativeGraph.replayIntoOpenStream" },
+        },
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{
+            .names = &.{
+                .{ .exact = "acquireForGpuTimeline" },
+                .{ .exact = "acquireForGpuAvoidingTimeline" },
+                .{ .exact = "timeline" },
+            },
+        } },
+    },
+    .{
+        .id = "MP-2",
+        .added_by = "residency-rev3.0",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "src/lifecycle/hold.zig" },
+            .{ .path = "src/encoder.zig", .decl = "CommandBuffer.beginTimelineWithHoldContext" },
+            .{ .path = "src/encoder.zig", .decl = "CommandBuffer.beginWithHoldContextImpl" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "ActiveStream.openEagerLocked" },
+        },
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{
+            .names = &.{
+                .{ .exact = "beginTimelineWithHoldContext" },
+                .{ .exact = "is_timeline" },
+            },
+        } },
+    },
+    .{
         .id = "OA-V1",
         .added_by = "op-args-1b",
         .scope = &op_args_scope,

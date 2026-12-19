@@ -58,6 +58,19 @@ const HandlerPayload = struct {
     holds: HoldList,
 };
 
+// Test-only hook invoked inside `CommandBuffer.commitAsync` strictly after `prepareCommitAsyncLocked`
+// promotes open holds to GPU holds and before `vt.cmdCommitAsync` executes (V5 / T3).
+pub const TestAfterPromoteHook = *const fn () void;
+var g_test_after_promote_hook: if (builtin.is_test) std.atomic.Value(?TestAfterPromoteHook) else void =
+    if (builtin.is_test) .init(null) else {};
+
+pub fn setTestAfterPromoteHookForTest(hook: ?TestAfterPromoteHook) void {
+    comptime {
+        if (!builtin.is_test) @compileError("setTestAfterPromoteHookForTest is test-only");
+    }
+    g_test_after_promote_hook.store(hook, .release);
+}
+
 /// Single owner of the post-completion sequence, invoked EXCLUSIVELY from the mandatory backend
 /// completion trampoline (`onCmdBufCompletedTrampoline`).
 ///
@@ -75,7 +88,8 @@ fn runCompletionSequence(
     if (status == hal.CMD_STATUS_NOT_TERMINAL) {
         holds.markAllFaulted(hc);
     } else {
-        // 1. Drop all GPU holds FIRST (leaf locks only: pool.mu, ring mu, rs->mu, WrapCache.mu, hc.mu).
+        // 1. Drop all GPU holds FIRST (leaf locks: pool.mu, ring mu, WrapCache.mu, hc.mu; plus
+        //    `residency_mu -> rs->mu` for deferred slab residency eviction; never `ActiveStream.mu`).
         //    Running drops BEFORE `user_fn` guarantees that once `ActiveStream.sync()` observes
         //    `handled_through` advanced by `user_fn`, all freed slabs/bytes are already reclaimed.
         holds.releaseAllGpu(hc);
@@ -195,15 +209,32 @@ pub const CommandBuffer = struct {
     handle: Handle = Handle.invalid,
 
     pub fn begin(stream: device.Stream, unretained: bool) Error!CommandBuffer {
-        return beginWithHoldContext(stream, unretained, null);
+        return beginWithHoldContextImpl(stream, unretained, null, false);
     }
 
     pub fn beginWithHoldContext(stream: device.Stream, unretained: bool, hold_ctx: ?*HoldContext) Error!CommandBuffer {
+        return beginWithHoldContextImpl(stream, unretained, hold_ctx, false);
+    }
+
+    /// Begin a timeline command buffer owned exclusively by `ActiveStream` (enforced by zigcheck
+    /// row `MP-2`). Binds on timeline CBs do not raise `Hold.foreign_holds`, enabling same-stream
+    /// FIFO MemPool reuse once the CPU drops its `ArrayBox` reference.
+    pub fn beginTimelineWithHoldContext(stream: device.Stream, unretained: bool, hold_ctx: ?*HoldContext) Error!CommandBuffer {
+        return beginWithHoldContextImpl(stream, unretained, hold_ctx, true);
+    }
+
+    fn beginWithHoldContextImpl(
+        stream: device.Stream,
+        unretained: bool,
+        hold_ctx: ?*HoldContext,
+        is_timeline: bool,
+    ) Error!CommandBuffer {
         const raw = try stream.vt.cmdBegin(stream.raw, unretained);
         errdefer stream.vt.cmdRelease(raw);
         const handle = g_cmd_states.acquire(std.heap.page_allocator, .{
             .phase = .recording,
             .hold_ctx = hold_ctx orelse hold_mod.fallbackContext(),
+            .holds = .{ .is_timeline = is_timeline },
         }) catch return Error.OutOfMemory;
         return .{ .vt = stream.vt, .raw = raw, .handle = handle };
     }
@@ -467,6 +498,10 @@ pub const CommandBuffer = struct {
             hc.endHandler();
             return e;
         };
+
+        if (comptime builtin.is_test) {
+            if (g_test_after_promote_hook.load(.acquire)) |hook| hook();
+        }
 
         self.vt.cmdCommitAsync(raw) catch |e| {
             // Backend refused commit; handler will never execute. Drop holds & end handler cleanly.

@@ -65,8 +65,6 @@ const FakeGpuBackend = struct {
     pool: [512]FakeCmdBuf = @splat(.{}),
     next_pool: usize = 0,
 
-    const CommitEvent = enum { residency_commit, cmd_commit_async };
-
     // Completion worker thread for `auto_complete` mode (Residency rev 2.7 D3 rule 5):
     // completions never run inline on the committing thread under `ActiveStream.mu`.
     worker_thread: ?std.c.pthread_t = null,
@@ -74,6 +72,8 @@ const FakeGpuBackend = struct {
     worker_queue: [256]*FakeCmdBuf = undefined,
     worker_head: usize = 0,
     worker_tail: usize = 0,
+
+    const CommitEvent = enum { residency_commit, cmd_commit_async };
 
     fn workerEntry(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         const self: *FakeGpuBackend = @ptrCast(@alignCast(arg.?));
@@ -1451,7 +1451,7 @@ test "PG-V2b (#531): ActiveStream.commitAndTrackLocked routes commitResidency th
     //    `residency_stream.supportsResidency()` / `vt.residencyCommit` rather than `.metal` kind.
     //    (Fails red before PG-V2b: 0 calls recorded.)
     for ([_]*const hal.VTable{ &FakeGpuBackend.VTABLE_RESIDENCY_CUDA, &FakeGpuBackend.VTABLE_RESIDENCY_METAL }) |vt| {
-        var fake: FakeGpuBackend = .{ .auto_complete = true, .use_handler_vtable = true };
+        var fake: FakeGpuBackend = .{ .auto_complete = true };
         defer fake.deinit();
 
         const stream: ext.Stream = .{ .raw = @ptrCast(&fake), .vt = vt };
@@ -1477,7 +1477,7 @@ test "PG-V2b (#531): ActiveStream.commitAndTrackLocked routes commitResidency th
 
     // 2. Partial residency vtable or null residency slots: zero residencyCommit calls, zero crash.
     for ([_]*const hal.VTable{ &FakeGpuBackend.VTABLE_WITH_HANDLER, &FakeGpuBackend.VTABLE_PARTIAL_RESIDENCY }) |vt| {
-        var fake: FakeGpuBackend = .{ .auto_complete = true, .use_handler_vtable = true };
+        var fake: FakeGpuBackend = .{ .auto_complete = true };
         defer fake.deinit();
 
         const stream: ext.Stream = .{ .raw = @ptrCast(&fake), .vt = vt };

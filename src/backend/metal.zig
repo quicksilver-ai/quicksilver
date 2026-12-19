@@ -38,6 +38,12 @@ const c_impl = struct {
             out_timer_fires: ?*u64,
             out_dirty: ?*c_int,
         ) c_int;
+        pub extern "c" fn qs_queue_residency_contains(queue: ?*anyopaque, buf: ?*anyopaque) c_int;
+        pub extern "c" fn qs_buffer_tracking_info(
+            buf: ?*anyopaque,
+            out_is_untracked: ?*c_int,
+            out_has_heap: ?*c_int,
+        ) c_int;
     } else struct {};
 
     pub extern "c" fn qs_device_default() ?*anyopaque;
@@ -326,6 +332,36 @@ pub fn residencyStatsForTest(stream_raw: *anyopaque) ?ResidencyStats {
             .commits = commits,
             .timer_fires = timer_fires,
             .dirty = dirty != 0,
+        };
+    }
+    return null;
+}
+
+pub fn residencyContainsForTest(stream_raw: *anyopaque, buf_raw: *anyopaque) ?bool {
+    comptime {
+        if (!builtin.is_test) @compileError("residencyContainsForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return null;
+    if (comptime is_macos and c_impl.has_test_probes) {
+        const rc = c_impl.test_probes.qs_queue_residency_contains(stream_raw, buf_raw);
+        if (rc < 0) return null;
+        return rc != 0;
+    }
+    return null;
+}
+
+pub fn bufferTrackingInfoForTest(buf_raw: *anyopaque) ?struct { is_untracked: bool, has_heap: bool } {
+    comptime {
+        if (!builtin.is_test) @compileError("bufferTrackingInfoForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return null;
+    if (comptime is_macos and c_impl.has_test_probes) {
+        var untracked: c_int = 0;
+        var has_heap: c_int = 0;
+        if (c_impl.test_probes.qs_buffer_tracking_info(buf_raw, &untracked, &has_heap) != 0) return null;
+        return .{
+            .is_untracked = untracked != 0,
+            .has_heap = has_heap != 0,
         };
     }
     return null;
@@ -817,6 +853,8 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
     "residencyStatsForTest",
+    "residencyContainsForTest",
+    "bufferTrackingInfoForTest",
     "resetEagerImpHitsForTest",
     "eagerImpHitsForTest",
 };

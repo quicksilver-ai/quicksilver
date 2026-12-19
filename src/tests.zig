@@ -1895,6 +1895,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         fn encSetBy(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
         fn encSetSm(_: *anyopaque, _: usize, _: u32) void {}
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdAddCompleted(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
         fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
             return .{};
@@ -1941,7 +1942,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .encLaunchBlocks = encLaunch,
             .encLaunchThreads = encLaunch,
             .encEnd = noop1,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompleted,
             .cmdCommitAsync = cmdCommit,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdWait,

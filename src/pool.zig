@@ -1,17 +1,23 @@
-//! Hold-Gated Size-Class `MTLBuffer` Slab Pool (`SlabPool`).
+//! Hold-Gated Size-Class `MTLBuffer` Memory Pool (`SlabPool` / MemPool, Residency rev 3.0).
 //!
-//! Thread-safe slab allocator backed directly by Quicksilver `Buffer`.
+//! Thread-safe GPU buffer pool backed directly by Quicksilver `Buffer` (each owning a `BufferHold`).
 //!
 //! - Size classes: power-of-2 + half-step (`1.0x`, `1.5x`) from 4 KiB up to 1 GiB (37 classes).
-//! - Buffers `> 1 GiB` bypass pooling and are freed directly once dropped.
-//! - Every slab returned via `release` has already had all GPU command-buffer holds dropped
-//!   by the completion handler (or after synchronous wait on backends without completion hooks),
-//!   so every pooled slab is guaranteed GPU-idle across all streams.
+//! - Buffers `> 1 GiB` bypass pooling and defer release to their `BufferHold`.
+//! - Memory lifetime is owned by each slab's `BufferHold`. Reuse is owned by `SlabPool.acquire*`
+//!   through a single predicate (`isSlabReusable(buf, mode, is_faulted)`):
+//!   - `.timeline`: queue-order FIFO reuse for timeline GPU ops encoding into `ActiveStream`'s
+//!     open CB in the same call, allowed iff `foreign_holds == 0` and context is not faulted.
+//!   - `.idle`: every other acquirer (CPU host writes, `mlx_empty`, sessions, `NativeGraph.replay`,
+//!     `llm.Step`, scheduler, or faulted context), requiring `open_holds == 0 and gpu_holds == 0`.
+//! - Every eviction, trim, `clearCache`, `deinit`, OOM, and `> 1 GiB` unpooled release drops
+//!   MemPool's reference without purging busy slabs; `BufferHold.drop` frees the backend buffer
+//!   and evicts residency under `HoldContext.residency_mu` on the final hold drop.
 //! - Newly allocated Metal buffers `<= 768 MiB` are registered with the queue's `MTLResidencySet`
 //!   and evicted prior to release so zero-overhead residency tracking never leaks allocations.
-//! - GPU acquires use barrier-aware FIFO selection (`acquireForGpuAvoiding`) to avoid handing
-//!   out slabs still referenced in an open `MTLDispatchTypeConcurrent` encoder's `dirty_writes`
-//!   or `recent_reads` sets.
+//! - Timeline GPU acquires use barrier-aware FIFO selection (`acquireForGpuAvoidingTimeline`) to
+//!   avoid handing out slabs still referenced in an open `MTLDispatchTypeConcurrent` encoder's
+//!   `dirty_writes` or `recent_reads` sets.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -60,8 +66,24 @@ const DEFAULT_WARM_SPECS = [_]WarmSpecImpl{
     .{ .bytes = 64 * 1024 * 1024, .count = 2 },
 };
 pub const MAX_STREAMS: usize = 1;
+comptime {
+    // Residency rev 3.0 Rule 9 (V12 / T12): same-stream FIFO reuse relies on a single GPU stream.
+    // If multi-stream support returns, cross-stream acquires must use `.idle` or an event wait on
+    // a committed producer (never an open one).
+    std.debug.assert(MAX_STREAMS == 1);
+}
 pub const EpochVec = [MAX_STREAMS]u64;
 pub const ZERO_EPOCHS: EpochVec = @splat(0);
+
+/// Single acquire-side reuse classifier (Residency rev 3.0 §3):
+/// - `.timeline`: caller encodes the returned box into `ActiveStream`'s open CB in the same call
+///   (enforced by zigcheck row `MP-1`); allows FIFO reuse iff `foreign_holds == 0` and healthy.
+/// - `.idle`: every other acquirer (CPU writes, `mlx_empty`, sessions, `NativeGraph.replay`,
+///   `llm.Step`, scheduler, or faulted context); requires `open_holds == 0 and gpu_holds == 0`.
+pub const AcquireMode = enum {
+    timeline,
+    idle,
+};
 
 /// 19 powers of two (4 KiB .. 1 GiB) + 18 half-steps (6 KiB .. 768 MiB) = 37 classes.
 /// Low-fragmentation half-step ladder maximizes FIFO GPU-timeline reuse across async prefill chunks.
@@ -176,6 +198,9 @@ pub const SlabPool = struct {
     dev: device.Device,
     queue: device.Stream,
     event: device.Event,
+    /// Owning `HoldContext` for all slabs allocated by this MemPool (Rule 6 / V3: never the
+    /// static fallback when constructed by a `Runtime`/`Context`).
+    alloc_hold_ctx: *hold.HoldContext = hold.fallbackContext(),
     hold_ctx: ?*hold.HoldContext = null,
     active_bytes_ptr: ?*const std.atomic.Value(usize) = null,
     memory_limit_ptr: ?*const std.atomic.Value(usize) = null,
@@ -195,14 +220,33 @@ pub const SlabPool = struct {
             .dev = dev,
             .queue = queue,
             .event = ev,
+            .alloc_hold_ctx = hold.fallbackContext(),
+            .max_pool_bytes = resolveDefaultMaxPoolBytes(),
+        };
+    }
+
+    pub fn initWithHoldContext(
+        allocator: std.mem.Allocator,
+        dev: device.Device,
+        queue: device.Stream,
+        alloc_hc: *hold.HoldContext,
+    ) types.Error!SlabPool {
+        const ev = try dev.createEvent();
+        return .{
+            .allocator = allocator,
+            .dev = dev,
+            .queue = queue,
+            .event = ev,
+            .alloc_hold_ctx = alloc_hc,
             .max_pool_bytes = resolveDefaultMaxPoolBytes(),
         };
     }
 
     /// Configure hold-based GPU memory backpressure for large cache misses.
-    /// When `active_bytes + miss_bytes > memory_limit` and command buffers are in flight (or
-    /// flushed via `flush_fn`), `acquire*` waits on `hold_ctx.waitForDropAfter` for a completion
-    /// handler to drop its holds and return slabs to the pool before allocating fresh memory.
+    /// When `active_bytes + inflight_dead_bytes + miss_bytes > memory_limit` (or
+    /// `live_pooled_bytes + inflight_dead_bytes > target`) and command buffers are in flight
+    /// (or flushed via `flush_fn`), `acquire*` waits on `hold_ctx.waitForDropAfter` for a
+    /// completion handler to drop its holds before allocating fresh memory.
     pub fn setBackpressure(
         self: *SlabPool,
         hold_ctx: ?*hold.HoldContext,
@@ -214,10 +258,17 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.hold_ctx = hold_ctx;
+        if (hold_ctx) |hc| {
+            self.alloc_hold_ctx = hc;
+        }
         self.active_bytes_ptr = active_bytes_ptr;
         self.memory_limit_ptr = memory_limit_ptr;
         self.flush_ctx = flush_ctx;
         self.flush_fn = flush_fn;
+    }
+
+    pub fn inflightDeadBytes(self: *const SlabPool) usize {
+        return self.alloc_hold_ctx.inflightDeadBytes();
     }
 
     pub fn deinit(self: *SlabPool) void {
@@ -232,17 +283,7 @@ pub const SlabPool = struct {
 
         for (&self.buckets) |*bucket| {
             for (bucket.items) |*ent| {
-                if (self.shouldRegisterResidency(ent.buf.len)) {
-                    self.queue.evictBufferResident(ent.buf.raw);
-                    evicted_residency = true;
-                }
-                batch[batch_len] = ent.buf;
-                purge_ok[batch_len] = self.dev.supportsBufferPurge();
-                batch_len += 1;
-                if (batch_len == batch.len) {
-                    self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
-                    batch_len = 0;
-                }
+                self.releaseOrDeferSlabLocked(&ent.buf, &batch, &purge_ok, &batch_len, &evicted_residency);
             }
             bucket.deinit(self.allocator);
         }
@@ -255,24 +296,54 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
-    /// Acquire a GPU-idle buffer for CPU host writes (LIFO reuse).
+    /// Acquire a GPU-idle buffer for CPU host writes (LIFO idle scan, condition (b)).
     pub fn acquire(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, false, &.{}, &.{});
+        return self.acquireImpl(min_bytes, .idle, &.{}, &.{});
     }
 
-    /// Acquire a GPU-idle buffer for GPU-written dispatches (FIFO reuse).
+    /// Acquire a GPU-idle buffer for non-timeline callers (sessions, `mlx_empty`, `NativeGraph.replay`,
+    /// `llm.Step`, scheduler — condition (b)).
     pub fn acquireForGpu(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, true, &.{}, &.{});
+        return self.acquireImpl(min_bytes, .idle, &.{}, &.{});
     }
 
-    /// Barrier-aware FIFO GPU acquire for `MTLDispatchTypeConcurrent` encoders.
+    /// Barrier-aware idle GPU acquire for non-timeline callers (condition (b)).
     pub fn acquireForGpuAvoiding(
         self: *SlabPool,
         min_bytes: usize,
         avoid_a: []const *anyopaque,
         avoid_b: []const *anyopaque,
     ) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, true, avoid_a, avoid_b);
+        return self.acquireImpl(min_bytes, .idle, avoid_a, avoid_b);
+    }
+
+    /// Queue-order FIFO GPU acquire for timeline ops encoding into `ActiveStream`'s open CB in the
+    /// same call (condition (a), enforced by zigcheck row `MP-1`).
+    pub fn acquireForGpuTimeline(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
+        return self.acquireImpl(min_bytes, .timeline, &.{}, &.{});
+    }
+
+    /// Barrier-aware FIFO GPU acquire for timeline ops encoding into `ActiveStream`'s open
+    /// concurrent CB in the same call (condition (a), enforced by zigcheck row `MP-1`).
+    pub fn acquireForGpuAvoidingTimeline(
+        self: *SlabPool,
+        min_bytes: usize,
+        avoid_a: []const *anyopaque,
+        avoid_b: []const *anyopaque,
+    ) types.Error!PooledBuf {
+        return self.acquireImpl(min_bytes, .timeline, avoid_a, avoid_b);
+    }
+
+    /// Single owner predicate deciding whether a bucketed slab may be handed out now
+    /// (Residency rev 3.0 §3):
+    /// - Condition (a): `.timeline` and context healthy -> `foreign_holds == 0`.
+    /// - Condition (b): `.idle` or lost context -> `open_holds == 0 and gpu_holds == 0`.
+    inline fn isSlabReusable(buf: *const buffer.Buffer, mode: AcquireMode, is_faulted: bool) bool {
+        const h = buf.ownerHold() orelse return true;
+        if (mode == .timeline and !is_faulted) {
+            return h.foreignCount() == 0;
+        }
+        return h.isIdle();
     }
 
     inline fn isAvoided(raw: *anyopaque, avoid_a: []const *anyopaque, avoid_b: []const *anyopaque) bool {
@@ -288,37 +359,56 @@ pub const SlabPool = struct {
     fn tryPopFromBucketLocked(
         self: *SlabPool,
         cidx: u8,
-        same_serial_gpu_only: bool,
+        mode: AcquireMode,
+        is_faulted: bool,
         avoid_a: []const *anyopaque,
         avoid_b: []const *anyopaque,
     ) ?PooledBuf {
         const bucket = &self.buckets[cidx];
         if (bucket.items.len == 0) return null;
 
-        if (!same_serial_gpu_only) {
-            const ent = bucket.pop().?;
-            self.live_pooled_bytes -= ent.capacity;
-            return .{
-                .buf = ent.buf,
-                .class_idx = cidx,
-                .capacity = ent.capacity,
-                .from_pool = true,
-            };
+        if (mode == .idle) {
+            // Condition (b): LIFO scan for an idle slab (`open_holds == 0 and gpu_holds == 0`).
+            var i: usize = bucket.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (isSlabReusable(&bucket.items[i].buf, .idle, is_faulted)) {
+                    const ent = bucket.swapRemove(i);
+                    self.live_pooled_bytes -= ent.capacity;
+                    return .{
+                        .buf = ent.buf,
+                        .class_idx = cidx,
+                        .capacity = ent.capacity,
+                        .from_pool = true,
+                    };
+                }
+            }
+            return null;
         }
 
+        // Condition (a): timeline FIFO reuse (`isSlabReusable` enforces `foreign_holds == 0` when
+        // healthy and falls back to `isIdle()` when `is_faulted`).
         const has_avoid = (avoid_a.len > 0 or avoid_b.len > 0);
         if (!has_avoid) {
-            const ent = bucket.orderedRemove(0);
-            self.live_pooled_bytes -= ent.capacity;
-            return .{
-                .buf = ent.buf,
-                .class_idx = cidx,
-                .capacity = ent.capacity,
-                .from_pool = true,
-            };
+            for (bucket.items, 0..) |ent, idx| {
+                if (!isSlabReusable(&ent.buf, mode, is_faulted)) continue;
+                const picked = bucket.orderedRemove(idx);
+                self.live_pooled_bytes -= picked.capacity;
+                return .{
+                    .buf = picked.buf,
+                    .class_idx = cidx,
+                    .capacity = picked.capacity,
+                    .from_pool = true,
+                };
+            }
+            return null;
         }
 
+        // Pass 1: oldest (FIFO) non-avoided timeline-reusable entry.
+        var first_reusable_idx: ?usize = null;
         for (bucket.items, 0..) |ent, idx| {
+            if (!isSlabReusable(&ent.buf, mode, is_faulted)) continue;
+            if (first_reusable_idx == null) first_reusable_idx = idx;
             if (!isAvoided(ent.buf.raw, avoid_a, avoid_b)) {
                 const picked = bucket.orderedRemove(idx);
                 self.live_pooled_bytes -= picked.capacity;
@@ -331,6 +421,7 @@ pub const SlabPool = struct {
             }
         }
 
+        const fallback_idx = first_reusable_idx orelse return null;
         const class_bytes = CLASS_SIZES[cidx];
         const has_headroom = self.live_pooled_bytes <= self.max_pool_bytes and
             (self.max_pool_bytes - self.live_pooled_bytes) >= class_bytes;
@@ -338,7 +429,7 @@ pub const SlabPool = struct {
             bucket.items.len < HAZARD_FRESH_MAX_BUCKET_LEN and
             has_headroom;
         if (!alloc_fresh) {
-            const fallback = bucket.orderedRemove(0);
+            const fallback = bucket.orderedRemove(fallback_idx);
             self.live_pooled_bytes -= fallback.capacity;
             return .{
                 .buf = fallback.buf,
@@ -355,47 +446,56 @@ pub const SlabPool = struct {
         const ml = self.memory_limit_ptr orelse return false;
         const limit = ml.load(.acquire);
         if (limit == 0) return false;
-        return (ab.load(.monotonic) +| miss_bytes) > limit;
+        const dead = self.alloc_hold_ctx.inflightDeadBytes();
+        return (ab.load(.monotonic) +| dead +| miss_bytes) > limit;
     }
 
     fn acquireImpl(
         self: *SlabPool,
         min_bytes: usize,
-        same_serial_gpu_only: bool,
+        mode: AcquireMode,
         avoid_a: []const *anyopaque,
         avoid_b: []const *anyopaque,
     ) types.Error!PooledBuf {
         const class_opt = sizeClassFor(min_bytes);
+        var alloc_hc: *hold.HoldContext = hold.fallbackContext();
 
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
+            alloc_hc = self.alloc_hold_ctx;
+            const is_faulted = alloc_hc.isFaulted();
+
             if (class_opt) |cidx| {
-                if (self.tryPopFromBucketLocked(cidx, same_serial_gpu_only, avoid_a, avoid_b)) |hit| {
+                if (self.tryPopFromBucketLocked(cidx, mode, is_faulted, avoid_a, avoid_b)) |hit| {
                     return hit;
                 }
             }
 
-            // Cache miss: trim idle entries if adding this class would exceed max_pool_bytes,
-            // or for huge unpooled (>1 GiB) allocations trim idle slabs above the 4 GiB hot floor.
+            // Cache miss: trim pooled entries if adding this class (+ in-flight dead bytes) would
+            // exceed `max_pool_bytes`, or for huge unpooled (>1 GiB) allocations trim above 4 GiB.
             var target: usize = if (class_opt) |cidx|
                 self.max_pool_bytes -| CLASS_SIZES[cidx]
             else
                 @min(self.max_pool_bytes, UNPOOLED_TRIM_FLOOR_BYTES);
 
-            if (self.live_pooled_bytes > target) {
-                self.evictToLimitLocked(target);
+            const evict_target0 = target -| alloc_hc.inflightDeadBytes();
+            if (self.live_pooled_bytes > evict_target0) {
+                self.evictToLimitLocked(evict_target0);
             }
 
-            // Deadlock-free GPU backpressure for large (>=16 MiB) misses when active GPU bytes
-            // exceed the memory limit: flush any open eager CB once if nothing is in flight yet,
-            // then wait for a completion handler to drop holds and return slabs to the pool.
+            // Deadlock-free GPU backpressure for large (>=16 MiB) misses when active + dead GPU
+            // bytes exceed `memory_limit` OR `live_pooled + inflight_dead` exceeds `target`:
+            // wait ONLY while handlers are in flight (never on open uncommitted binds — V9 / T10).
             const miss_bytes = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
             if (miss_bytes >= BACKPRESSURE_MIN_ALLOC_BYTES and self.hold_ctx != null) {
                 var flushed_once = false;
                 var waits: usize = 0;
-                while (waits < MAX_BACKPRESSURE_WAITS and self.overMemoryPressureLocked(miss_bytes)) {
+                while (waits < MAX_BACKPRESSURE_WAITS and
+                    (self.overMemoryPressureLocked(miss_bytes) or
+                        (self.live_pooled_bytes +| alloc_hc.inflightDeadBytes()) > target))
+                {
                     const hc = self.hold_ctx orelse break;
                     if (hc.inflightHandlers() == 0) {
                         if (!flushed_once) {
@@ -406,7 +506,7 @@ pub const SlabPool = struct {
                                     ffn(fctx);
                                     _ = std.c.pthread_mutex_lock(&self.mu);
                                     if (class_opt) |cidx| {
-                                        if (self.tryPopFromBucketLocked(cidx, same_serial_gpu_only, avoid_a, avoid_b)) |hit| {
+                                        if (self.tryPopFromBucketLocked(cidx, mode, hc.isFaulted(), avoid_a, avoid_b)) |hit| {
                                             return hit;
                                         }
                                     }
@@ -418,8 +518,10 @@ pub const SlabPool = struct {
                     }
 
                     const seen = hc.dropEpoch();
+                    hc.retain();
                     _ = std.c.pthread_mutex_unlock(&self.mu);
                     const dropped = hc.waitForDropAfter(seen);
+                    hc.unref();
                     _ = std.c.pthread_mutex_lock(&self.mu);
 
                     waits += 1;
@@ -433,12 +535,13 @@ pub const SlabPool = struct {
                         @min(self.max_pool_bytes, UNPOOLED_TRIM_FLOOR_BYTES);
 
                     if (class_opt) |cidx| {
-                        if (self.tryPopFromBucketLocked(cidx, same_serial_gpu_only, avoid_a, avoid_b)) |hit| {
+                        if (self.tryPopFromBucketLocked(cidx, mode, alloc_hc.isFaulted(), avoid_a, avoid_b)) |hit| {
                             return hit;
                         }
                     }
-                    if (self.live_pooled_bytes > target) {
-                        self.evictToLimitLocked(target);
+                    const et = target -| alloc_hc.inflightDeadBytes();
+                    if (self.live_pooled_bytes > et) {
+                        self.evictToLimitLocked(et);
                     }
                     if (!dropped) break;
                 }
@@ -447,15 +550,17 @@ pub const SlabPool = struct {
 
         const alloc_size = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
         // MLX array_data exposes a stable pointer after synchronization.
-        // Keep ordinary discrete buffers device-local outside the slab pool.
-        const buf = if (self.dev.info.backend == .cuda)
-            try buffer.Buffer.allocDomain(self.dev, alloc_size, .unified_shared)
+        // Keep ordinary discrete buffers device-local outside MemPool.
+        // Rule 6 (V3): slabs belong to the Runtime/Context's `HoldContext`, never the fallback.
+        var buf = if (self.dev.info.backend == .cuda)
+            try buffer.Buffer.allocDomainWithHoldContext(self.dev, alloc_size, .unified_shared, alloc_hc)
         else
-            try buffer.Buffer.alloc(self.dev, alloc_size);
+            try buffer.Buffer.allocWithHoldContext(self.dev, alloc_size, alloc_hc);
         if (self.shouldRegisterResidency(buf.len)) {
             // Mark residency dirty only — qs_cmdbuf_commit commits the MTLResidencySet
             // once per command buffer instead of issuing an IOGPU ioctl per alloc.
             self.queue.makeBufferResident(buf.raw);
+            buf.setResidencyQueue(self.queue.raw);
         }
         return .{
             .buf = buf,
@@ -465,9 +570,9 @@ pub const SlabPool = struct {
         };
     }
 
-    /// Return a GPU-idle buffer to the pool (or free immediately if unpoolable / over budget).
-    /// Callers must only invoke `release` after all GPU command buffers referencing `pb`
-    /// have dropped their holds.
+    /// Return a buffer to MemPool at CPU refcount 0 (or drop MemPool's reference if unpoolable /
+    /// over budget / OOM, deferring backend buffer free + residency eviction to `BufferHold.drop`
+    /// while any CB still holds the slab).
     pub fn release(self: *SlabPool, pb: PooledBuf) void {
         var local_pb = pb;
 
@@ -479,7 +584,7 @@ pub const SlabPool = struct {
             local_pb.capacity <= self.max_pool_bytes;
 
         if (!is_poolable) {
-            self.freeImmediateLocked(&local_pb.buf);
+            self.freeOrDeferSingleLocked(&local_pb.buf);
             return;
         }
 
@@ -489,7 +594,7 @@ pub const SlabPool = struct {
         }
 
         if (self.live_pooled_bytes > target) {
-            self.freeImmediateLocked(&local_pb.buf);
+            self.freeOrDeferSingleLocked(&local_pb.buf);
             return;
         }
 
@@ -500,13 +605,14 @@ pub const SlabPool = struct {
             .lru_seq = self.lru_counter,
         };
         self.buckets[local_pb.class_idx].append(self.allocator, entry) catch {
-            self.freeImmediateLocked(&local_pb.buf);
+            self.freeOrDeferSingleLocked(&local_pb.buf);
             return;
         };
         self.live_pooled_bytes += local_pb.capacity;
     }
 
-    /// Evict and free all idle buffers across every size-class bucket.
+    /// Evict all pooled buffers across every size-class bucket (busy slabs defer backend free and
+    /// residency eviction to their last `BufferHold` drop and are never purged while held).
     pub fn clearCache(self: *SlabPool) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -516,19 +622,10 @@ pub const SlabPool = struct {
         var batch_len: usize = 0;
         var evicted_residency = false;
         for (&self.buckets) |*bucket| {
-            while (bucket.pop()) |ent| {
+            while (bucket.pop()) |ent_val| {
+                var ent = ent_val;
                 self.live_pooled_bytes -= ent.capacity;
-                if (self.shouldRegisterResidency(ent.buf.len)) {
-                    self.queue.evictBufferResident(ent.buf.raw);
-                    evicted_residency = true;
-                }
-                batch[batch_len] = ent.buf;
-                purge_ok[batch_len] = self.dev.supportsBufferPurge();
-                batch_len += 1;
-                if (batch_len == batch.len) {
-                    self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
-                    batch_len = 0;
-                }
+                self.releaseOrDeferSlabLocked(&ent.buf, &batch, &purge_ok, &batch_len, &evicted_residency);
             }
         }
         if (batch_len > 0 or evicted_residency) {
@@ -630,7 +727,7 @@ pub const SlabPool = struct {
 
                 self.buckets[cidx].ensureUnusedCapacity(self.allocator, 1) catch break :outer;
 
-                var buf = buffer.Buffer.alloc(self.dev, slab_bytes) catch break :outer;
+                var buf = buffer.Buffer.allocWithHoldContext(self.dev, slab_bytes, self.alloc_hold_ctx) catch break :outer;
                 const actual_bytes = buf.len;
                 if (actual_bytes > cap - warmed or
                     actual_bytes > self.max_pool_bytes - self.live_pooled_bytes)
@@ -643,6 +740,7 @@ pub const SlabPool = struct {
 
                 if (self.shouldRegisterResidency(buf.len)) {
                     self.queue.makeBufferResident(buf.raw);
+                    buf.setResidencyQueue(self.queue.raw);
                     residency_dirty = true;
                 }
 
@@ -672,13 +770,63 @@ pub const SlabPool = struct {
         return self.queue.supportsResidency() and byte_len <= RESIDENCY_MAX_BYTES;
     }
 
-    fn freeImmediateLocked(self: *SlabPool, buf: *buffer.Buffer) void {
-        if (self.shouldRegisterResidency(buf.len)) {
-            self.queue.evictBufferResident(buf.raw);
-            self.queue.commitResidency();
+    /// Release MemPool's reference on a single slab (unpooled >1 GiB, over-budget, or OOM).
+    /// Idle slabs with sole reference are evicted, purged, and freed immediately; busy slabs
+    /// are NEVER purged, count into `HoldContext.inflight_dead_bytes` (with `Hold.counted` set
+    /// before releasing — zero race), and defer residency eviction + free to `BufferHold.drop`.
+    fn freeOrDeferSingleLocked(self: *SlabPool, buf: *buffer.Buffer) void {
+        const is_sole_idle = if (buf.ownerHold()) |h| (h.refCount() == 1 and h.isIdle()) else true;
+        if (is_sole_idle) {
+            buf.setResidencyQueue(null);
+            if (self.shouldRegisterResidency(buf.len)) {
+                self.queue.evictBufferResident(buf.raw);
+                self.queue.commitResidency();
+            }
+            if (self.dev.supportsBufferPurge()) {
+                self.dev.purgeBuffer(buf.raw);
+            }
+            buf.deinit();
+        } else {
+            if (buf.ownerHold()) |h| {
+                h.counted.store(true, .release);
+                h.ctx.addInflightDeadBytes(buf.len);
+            }
+            buf.deinit();
         }
-        self.dev.purgeBuffer(buf.raw);
-        buf.deinit();
+    }
+
+    /// Batched variant of `freeOrDeferSingleLocked` for `evictToLimitLocked`, `clearCache`, and
+    /// `deinit`: batches residency removal + purge + release for sole-idle slabs while busy slabs
+    /// defer to `BufferHold.drop` without ever purging.
+    fn releaseOrDeferSlabLocked(
+        self: *SlabPool,
+        buf: *buffer.Buffer,
+        batch: *[64]buffer.Buffer,
+        purge_ok: *[64]bool,
+        batch_len: *usize,
+        evicted_residency: *bool,
+    ) void {
+        const is_sole_idle = if (buf.ownerHold()) |h| (h.refCount() == 1 and h.isIdle()) else true;
+        if (is_sole_idle) {
+            buf.setResidencyQueue(null);
+            if (self.shouldRegisterResidency(buf.len)) {
+                self.queue.evictBufferResident(buf.raw);
+                evicted_residency.* = true;
+            }
+            batch[batch_len.*] = buf.*;
+            purge_ok[batch_len.*] = self.dev.supportsBufferPurge();
+            batch_len.* += 1;
+            if (batch_len.* == batch.len) {
+                self.flushReleaseBatchLocked(batch[0..batch_len.*], purge_ok[0..batch_len.*], evicted_residency);
+                batch_len.* = 0;
+            }
+        } else {
+            if (buf.ownerHold()) |h| {
+                h.counted.store(true, .release);
+                h.ctx.addInflightDeadBytes(buf.len);
+            }
+            buf.deinit();
+        }
     }
 
     /// Commit any staged residency removals STRICTLY BEFORE calling `dev.purgeBuffer`
@@ -706,6 +854,8 @@ pub const SlabPool = struct {
     /// Two-pass policy: evict huge slabs (`>= 64 MiB`, e.g. transient prefill or KV-cache
     /// growth slabs) in oldest-LRU order FIRST so boot-prewarmed / hot small decode slabs
     /// (`4 KiB .. 16 MiB`) are never purged while dead huge slabs occupy the pool budget.
+    /// Busy slabs drop MemPool's ref and defer residency eviction + free to `BufferHold.drop`
+    /// without purging.
     fn evictToLimitLocked(self: *SlabPool, target_bytes: usize) void {
         const HUGE_EVICT_MIN_BYTES: usize = 64 * 1024 * 1024;
         var batch: [64]buffer.Buffer = undefined;
@@ -742,19 +892,9 @@ pub const SlabPool = struct {
 
             const cidx = best_huge_class orelse (best_any_class orelse break);
             const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
-            const ent = self.buckets[cidx].swapRemove(victim_idx);
+            var ent = self.buckets[cidx].swapRemove(victim_idx);
             self.live_pooled_bytes -= ent.capacity;
-            if (self.shouldRegisterResidency(ent.buf.len)) {
-                self.queue.evictBufferResident(ent.buf.raw);
-                evicted_residency = true;
-            }
-            batch[batch_len] = ent.buf;
-            purge_ok[batch_len] = self.dev.supportsBufferPurge();
-            batch_len += 1;
-            if (batch_len == batch.len) {
-                self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
-                batch_len = 0;
-            }
+            self.releaseOrDeferSlabLocked(&ent.buf, &batch, &purge_ok, &batch_len, &evicted_residency);
         }
         if (batch_len > 0 or evicted_residency) {
             self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);

@@ -105,7 +105,8 @@ uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 // - A caller that binds Quicksilver buffers or arenas to its own foreign command buffer (for
 //   example via `qs_ext_invoke_op` with a caller-owned `encoder_raw`) must keep those buffers
 //   and arenas alive—and must not call `qs_ext_arena_reset` or `qs_ext_arena_destroy`—until
-//   that command buffer completes.
+//   that command buffer completes. A command buffer not begun by the active stream pins any
+//   pooled slabs it binds until that command buffer completes.
 void* qs_ext_arena_create(size_t capacity_bytes);
 void qs_ext_arena_destroy(void* arena);
 void qs_ext_arena_reset(void* arena);

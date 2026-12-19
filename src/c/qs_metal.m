@@ -454,6 +454,40 @@ QS_HIDDEN int qs_queue_residency_stats(
     if (out_dirty != NULL) *out_dirty = atomic_load_explicit(&rs->dirty, memory_order_acquire);
     return 0;
 }
+
+QS_HIDDEN int qs_queue_residency_contains(void* queue, void* buf) {
+    if (queue == NULL || buf == NULL) return -1;
+    QsQueueState* st = (QsQueueState*)queue;
+    QsResidencyState* rs = st->rs;
+    if (rs == NULL || rs->rset == NULL) return -1;
+    int present = -1;
+    if (@available(macOS 15, *)) {
+        pthread_mutex_lock(&rs->mu);
+        if (rs->rset != NULL) {
+            @autoreleasepool {
+                id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
+                id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+                present = [r containsAllocation:b] ? 1 : 0;
+            }
+        }
+        pthread_mutex_unlock(&rs->mu);
+    }
+    return present;
+}
+
+QS_HIDDEN int qs_buffer_tracking_info(void* buf, int* out_is_untracked, int* out_has_heap) {
+    if (buf == NULL) return -1;
+    @autoreleasepool {
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+        if (out_is_untracked != NULL) {
+            *out_is_untracked = (b.hazardTrackingMode == MTLHazardTrackingModeUntracked) ? 1 : 0;
+        }
+        if (out_has_heap != NULL) {
+            *out_has_heap = (b.heap != nil) ? 1 : 0;
+        }
+    }
+    return 0;
+}
 #endif
 
 typedef struct {

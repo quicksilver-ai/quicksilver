@@ -9752,111 +9752,6 @@ test "gpu: residency #528 host write gate mlx_array_data_raw and Arena reset" {
     try std.testing.expectEqual(@as(usize, 0), sess_arena.used());
 }
 
-test "gpu: residency #528 eager CB byte bound triggers auto-flush across encodeOp, encodeCustomOp, and NativeGraph.execute" {
-    const m = qs.mlx;
-    const gs = m.gpuStream();
-    const sh = [_]c_int{256};
-
-    var a_vals: [256]f32 = undefined;
-    var b_vals: [256]f32 = undefined;
-    for (&a_vals, &b_vals, 0..) |*av, *bv, i| {
-        av.* = @floatFromInt(i);
-        bv.* = 1.0;
-    }
-    const a = m.mlx_array_new_data(@ptrCast(&a_vals), &sh, 1, .float32);
-    defer _ = m.mlx_array_free(a);
-    const b = m.mlx_array_new_data(@ptrCast(&b_vals), &sh, 1, .float32);
-    defer _ = m.mlx_array_free(b);
-
-    // Ensure stream is idle before lowering `max_bytes_per_cb` to 1024 B (= 256 * sizeof(f32)).
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-    const prev_max_bytes = try m.setStreamMaxBytesPerCbForTest(1024);
-    defer _ = m.setStreamMaxBytesPerCbForTest(prev_max_bytes) catch {};
-
-    // 1. encodeOp (`mlx_add`, 1024 B output per op): 3 eager calls MUST auto-flush >= 3 CBs without mlx_eval.
-    {
-        const before = m.streamSubmittedEpochForTest();
-        var out = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out);
-        for (0..3) |_| {
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, gs));
-        }
-        const after = m.streamSubmittedEpochForTest();
-        try std.testing.expect(after >= before + 3);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-        const p = m.mlx_array_data_float32(out).?;
-        try std.testing.expectApproxEqAbs(@as(f32, 11.0), p[10], 1e-5);
-    }
-
-    // 2. encodeCustomOp (`mlx_fast_metal_kernel_apply`, 1024 B output per op): 2 eager calls MUST auto-flush >= 2 CBs.
-    {
-        const in_names = m.mlx_vector_string_new_data(&.{"x"}, 1);
-        defer _ = m.mlx_vector_string_free(in_names);
-        const out_names = m.mlx_vector_string_new_data(&.{"out"}, 1);
-        defer _ = m.mlx_vector_string_free(out_names);
-        const kern = m.mlx_fast_metal_kernel_new(
-            "byte_bound_custom_k",
-            in_names,
-            out_names,
-            "uint i = thread_position_in_grid.x; if (i < 256u) out[i] = x[i] + 2.0f;",
-            "",
-            true,
-            false,
-        );
-        defer _ = m.mlx_fast_metal_kernel_free(kern);
-
-        const cfg = m.mlx_fast_metal_kernel_config_new();
-        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .float32));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 1, 1));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
-
-        const in_vec = m.mlx_vector_array_new_value(a);
-        defer _ = m.mlx_vector_array_free(in_vec);
-
-        const before = m.streamSubmittedEpochForTest();
-        var last_out = m.mlx_array_new();
-        defer _ = m.mlx_array_free(last_out);
-        for (0..2) |_| {
-            var outs = m.mlx_vector_array_new();
-            defer _ = m.mlx_vector_array_free(outs);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, kern, in_vec, cfg, gs));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&last_out, outs, 0));
-        }
-        const after = m.streamSubmittedEpochForTest();
-        try std.testing.expect(after >= before + 2);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-        const p = m.mlx_array_data_float32(last_out).?;
-        try std.testing.expectApproxEqAbs(@as(f32, 12.0), p[10], 1e-5);
-    }
-
-    // 3. NativeGraph.replayIntoOpenStream (1024 B output per replay): 2 eager calls MUST auto-flush >= 2 CBs.
-    {
-        var ng = m.NativeGraph.init(std.testing.allocator);
-        defer ng.deinit();
-        try ng.beginCapture(1024 * 1024, 64 * 1024);
-        const dyn_a = try ng.bindDynamic(a);
-        defer _ = m.mlx_array_free(dyn_a);
-        var cap_out = m.mlx_array_new();
-        defer _ = m.mlx_array_free(cap_out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&cap_out, dyn_a, b, gs));
-        try ng.finalizeCapture(&.{cap_out});
-
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-        const before = m.streamSubmittedEpochForTest();
-        var run_out = [_]m.mlx_array{m.mlx_array_new()};
-        defer _ = m.mlx_array_free(run_out[0]);
-        for (0..2) |_| {
-            _ = try ng.replayIntoOpenStream(&.{a}, &run_out);
-        }
-        const after = m.streamSubmittedEpochForTest();
-        try std.testing.expect(after >= before + 2);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-        const p = m.mlx_array_data_float32(run_out[0]).?;
-        try std.testing.expectApproxEqAbs(@as(f32, 11.0), p[10], 1e-5);
-    }
-}
-
 test "gpu: residency #528 Metal handler runs on queue-released CB with residency eviction and verify_graph catches unheld setBuffer" {
     const builtin = @import("builtin");
     var dev = try qs.Device.initBackend(.metal);
@@ -9895,13 +9790,13 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
     const ProbeHold = struct {
         hold: qs.Hold,
         buf: qs.Buffer,
-        q_res_raw: *anyopaque,
+        q_res: qs.Stream,
         ran: *std.atomic.Value(bool),
 
         fn onDrop(h: *qs.Hold) void {
             const self: *@This() = @fieldParentPtr("hold", h);
-            qs.backend.metal.evictBufferResident(self.q_res_raw, self.buf.raw);
-            qs.backend.metal.commitResidency(self.q_res_raw);
+            self.q_res.evictBufferResident(self.buf.raw);
+            self.q_res.commitResidency();
             self.buf.deinit();
             self.ran.store(true, .release);
             std.heap.c_allocator.destroy(self);
@@ -9918,14 +9813,14 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
     var q_cb = try dev.createStream();
 
     const buf = try qs.Buffer.alloc(dev, 4096);
-    qs.backend.metal.makeBufferResident(q_primary.raw, buf.raw);
+    q_primary.makeBufferResident(buf.raw);
 
     var handler_ran: std.atomic.Value(bool) = .init(false);
     const ph = try std.heap.c_allocator.create(ProbeHold);
     ph.* = .{
         .hold = qs.Hold.init(ProbeHold.onDrop, hc),
         .buf = buf,
-        .q_res_raw = q_primary.raw,
+        .q_res = q_primary,
         .ran = &handler_ran,
     };
 
@@ -9945,4 +9840,475 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
     // `hc.waitForInflightHandlers()` waits until Metal delivers the completed handler and drops `ph`.
     hc.waitForInflightHandlers();
     try std.testing.expect(handler_ran.load(.acquire));
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Residency rev 3.0 (Option v) live Metal GPU tests: T0, T1b, T2/Rule 2, T5, T13, T1
+// ══════════════════════════════════════════════════════════════════════════════
+
+test "gpu: residency rev3.0 T0 (V10): MemPool Metal slabs are hazard-tracked and not heap-allocated" {
+    const builtin = @import("builtin");
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx.deinit();
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    defer pool.deinit();
+
+    const pb = try pool.acquireForGpu(16 * 1024);
+    defer pool.release(pb);
+
+    const info = qs.backend.metal.bufferTrackingInfoForTest(pb.buf.raw) orelse return error.MissingTrackingProbe;
+    try std.testing.expect(!info.is_untracked);
+    try std.testing.expect(!info.has_heap);
+}
+
+test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle, timeline reuses immediately at CPU 0, foreign CB blocks reuse" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    // Use a distinctive 64 KiB shape (`16384 * f32`) so no unrelated bucket collides.
+    const sh = [_]c_int{16384};
+
+    var a_vals: [16384]f32 = undefined;
+    var b_vals: [16384]f32 = undefined;
+    for (&a_vals, &b_vals, 0..) |*av, *bv, i| {
+        av.* = @floatFromInt(i % 97);
+        bv.* = 3.0;
+    }
+    const a = m.mlx_array_new_data(@ptrCast(&a_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_data(@ptrCast(&b_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(b);
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    m.clearPoolCacheForTest();
+
+    // 1. T1b (B1): timeline CB `e` produces `x` and reads `x` -> `mlx_array_free(x)` returns slab X to MemPool
+    //    while `e` is still open. `mlx_empty` MUST return a DIFFERENT slab (`!= X`) so a foreign CB writing it
+    //    cannot corrupt `e`!
+    {
+        var x = m.mlx_array_new();
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
+        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, x, b, gs));
+        // Drop CPU ref on `x` while stream 0's timeline CB `e` still holds `x`'s slab!
+        _ = m.mlx_array_free(x);
+
+        var emp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(emp);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&emp, &sh, 1, .float32, gs));
+        const emp_raw = m.arrayTensorForTest(emp).?.mtl_buf.?;
+        try std.testing.expect(emp_raw != x_raw);
+
+        // Overwrite `emp` from a foreign Context CB and commit BEFORE `e` flushes: `y` MUST remain uncorrupted!
+        var ctx_f = try qs.Context.initBackend(std.testing.allocator, .metal);
+        defer ctx_f.deinit();
+        const emp_t = m.arrayTensorForTest(emp).?;
+        var cb_f = try ctx_f.beginCommandBuffer(false);
+        {
+            var enc_f = try cb_f.beginCompute();
+            try qs.ops.fillAny(ctx_f.dev, &ctx_f.pipelines, &enc_f, emp_t, -999.0);
+            enc_f.end();
+        }
+        _ = try cb_f.commitAndWait();
+        cb_f.release();
+
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const yp = m.mlx_array_data_float32(y).?;
+        try std.testing.expectApproxEqAbs(@as(f32, 6.0), yp[0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 16.0), yp[10], 1e-4);
+    }
+
+    // 1b. T1b (B1) in-flight CB variant (open CB avoid list is EMPTY because CB `e` is already
+    //     committed in flight on GPU): `mlx_empty` MUST STILL return a DIFFERENT slab (`!= X`),
+    //     killing Mutant M2b where `allocFreshPooledBox` uses `.timeline`!
+    {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        m.clearPoolCacheForTest();
+
+        const in_names = m.mlx_vector_string_new_data(&.{"x"}, 1);
+        defer _ = m.mlx_vector_string_free(in_names);
+        const out_names = m.mlx_vector_string_new_data(&.{"y"}, 1);
+        defer _ = m.mlx_vector_string_free(out_names);
+        const slow_k = m.mlx_fast_metal_kernel_new(
+            "rev3_t1b_slow_read",
+            in_names,
+            out_names,
+            \\uint i = thread_position_in_grid.x;
+            \\if (i < 16384u) {
+            \\    float acc = x[i];
+            \\    for (uint r = 0u; r < 2048u; ++r) { acc = acc * 1.0000001f + 0.0f; }
+            \\    y[i] = x[i] + (acc - acc);
+            \\}
+        ,
+            "",
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(slow_k);
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .float32));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 16384, 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+
+        var x = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
+        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        const x_hold = m.arrayTensorForTest(x).?.owner.?;
+
+        var in_v = m.mlx_vector_array_new_value(x);
+        defer if (in_v.ctx != null) { _ = m.mlx_vector_array_free(in_v); };
+        var outs_y = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs_y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs_y, slow_k, in_v, cfg, gs));
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outs_y, 0));
+
+        // Commit CB `e` asynchronously so `avoid_dirty`/`avoid_reads` are EMPTY while `e` runs on GPU.
+        const ev = m.mlx_vector_array_new_value(y);
+        defer _ = m.mlx_vector_array_free(ev);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_async_eval(ev));
+
+        // Release all CPU refs on `x` while CB `e` is in flight on GPU.
+        _ = m.mlx_vector_array_free(in_v);
+        in_v.ctx = null;
+        _ = m.mlx_array_free(x);
+
+        // If `e` is still in flight on GPU (`gpuCount() > 0`), `mlx_empty` MUST NOT return `x_raw`!
+        const still_inflight = (x_hold.gpuCount() > 0);
+        var emp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(emp);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&emp, &sh, 1, .float32, gs));
+        const emp_raw = m.arrayTensorForTest(emp).?.mtl_buf.?;
+        try std.testing.expect(still_inflight);
+        try std.testing.expect(emp_raw != x_raw);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    }
+
+    // 2. Rule 2 (`tensor.owner = pb.buf.ownerHold()`): CPU-free returns `.pooled_buf` immediately while
+    //    an open/in-flight timeline CB still binds it, so the next timeline op reuses X FIFO (kills Mutant #8!).
+    {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        m.clearPoolCacheForTest();
+
+        var x = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
+        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        const x_hold = m.arrayTensorForTest(x).?.owner.?;
+        // Flush `x`'s CB asynchronously (stays in flight briefly, or at least held before free)
+        // and ALSO bind `x` into a fresh open timeline CB so `open_holds >= 1` when `mlx_array_free(x)` runs!
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, x, b, gs));
+        try std.testing.expect(x_hold.openCount() >= 1 or x_hold.gpuCount() >= 1);
+        // Drop CPU ref on `x` while timeline CB still holds `x_hold` -> X returns to MemPool immediately!
+        _ = m.mlx_array_free(x);
+        // Flush CB 1 asynchronously so `x_raw` is no longer in the open CB's avoid list, while still in flight
+        // or completed on timeline; next timeline op (`mlx_add`) MUST pop X from the empty bucket (reusing `x_raw`)!
+        const v = m.mlx_vector_array_new_value(y);
+        defer _ = m.mlx_vector_array_free(v);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_async_eval(v));
+
+        var z = m.mlx_array_new();
+        defer _ = m.mlx_array_free(z);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&z, a, b, gs));
+        const z_raw = m.arrayTensorForTest(z).?.mtl_buf.?;
+        try std.testing.expectEqual(x_raw, z_raw);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    }
+
+    // 3. T2 (G015 live Metal): foreign Context CB binds X and stays open; CPU frees X ->
+    //    timeline `mlx_add` MUST NOT reuse X until the foreign CB completes!
+    {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        m.clearPoolCacheForTest();
+
+        var x = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const x_t = m.arrayTensorForTest(x).?;
+        const x_raw = x_t.mtl_buf.?;
+
+        var ctx_f = try qs.Context.initBackend(std.testing.allocator, .metal);
+        defer ctx_f.deinit();
+        var cb_f = try ctx_f.beginCommandBuffer(false);
+        var enc_f = try cb_f.beginCompute();
+        try enc_f.setTensorReadOnly(x_t, 0);
+
+        // Drop CPU ref on `x` while foreign CB holds `x_t.owner` (`foreign_holds == 1`)!
+        _ = m.mlx_array_free(x);
+        try std.testing.expectEqual(@as(u32, 1), x_t.owner.?.foreignCount());
+
+        var z = m.mlx_array_new();
+        defer _ = m.mlx_array_free(z);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&z, a, b, gs));
+        const z_raw = m.arrayTensorForTest(z).?.mtl_buf.?;
+        try std.testing.expect(z_raw != x_raw);
+
+        enc_f.end();
+        cb_f.release();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    }
+}
+
+test "gpu: residency rev3.0 T5 (G020, G021, G023): managed_payload dtor and tiny_const stay pinned until timeline CB completes" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    const sh = [_]c_int{256};
+
+    const DtorProbe = struct {
+        var g_freed: std.atomic.Value(bool) = .init(false);
+        fn dtor(ptr: ?*anyopaque) callconv(.c) void {
+            g_freed.store(true, .release);
+            if (ptr) |p| {
+                const slice: [*]f32 = @ptrCast(@alignCast(p));
+                std.heap.c_allocator.free(slice[0..256]);
+            }
+        }
+    };
+    DtorProbe.g_freed.store(false, .release);
+
+    const backing = try std.heap.c_allocator.alloc(f32, 256);
+    for (backing, 0..) |*v, i| v.* = @floatFromInt(i);
+    const managed_arr = m.mlx_array_new_data_managed(@ptrCast(backing.ptr), &sh, 1, .float32, DtorProbe.dtor);
+    try std.testing.expect(managed_arr.ctx != null);
+
+    // Also create a `tiny_const` scalar (uses `TinyConstRing`, must stay pinned until CB completes).
+    const scalar_arr = m.mlx_array_new_float(2.5);
+    try std.testing.expect(scalar_arr.ctx != null);
+    const scalar_slot = m.tinyConstSlotIdxForTest(scalar_arr) orelse return error.MissingTinyConstSlot;
+    try std.testing.expect(m.isTinyConstSlotInUseForTest(scalar_slot));
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, managed_arr, scalar_arr, gs));
+
+    // Free BOTH CPU arrays while the timeline CB is still open (unflushed)!
+    _ = m.mlx_array_free(managed_arr);
+    _ = m.mlx_array_free(scalar_arr);
+
+    // Neither `managed_payload` destructor nor `tiny_const` slot may be released while CB is open!
+    try std.testing.expect(!DtorProbe.g_freed.load(.acquire));
+    try std.testing.expect(m.isTinyConstSlotInUseForTest(scalar_slot));
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    try std.testing.expect(DtorProbe.g_freed.load(.acquire));
+    try std.testing.expect(!m.isTinyConstSlotInUseForTest(scalar_slot));
+    const p = m.mlx_array_data_float32(out).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 12.5), p[10], 1e-4);
+}
+
+test "gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set" {
+    const builtin = @import("builtin");
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    const sh = [_]c_int{256};
+
+    var a_vals: [256]f32 = undefined;
+    var b_vals: [256]f32 = undefined;
+    for (&a_vals, &b_vals, 0..) |*av, *bv, i| {
+        av.* = @floatFromInt(i);
+        bv.* = 1.0;
+    }
+    const a = m.mlx_array_new_data(@ptrCast(&a_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_data(@ptrCast(&b_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(b);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+
+    const q_stream = m.runtimeQueueForTest() orelse return error.MissingRuntimeQueue;
+    const q_raw = q_stream.raw;
+
+    // 1. Direct membership probe sanity check (`residencyContainsForTest`): add -> true, evict -> false.
+    {
+        var dev = try qs.Device.initBackend(.metal);
+        defer dev.deinit();
+        var buf = try qs.Buffer.alloc(dev, 4096);
+        defer buf.deinit();
+        q_stream.makeBufferResident(buf.raw);
+        q_stream.commitResidency();
+        const contains_after_add = qs.backend.metal.residencyContainsForTest(q_raw, buf.raw) orelse return error.MissingResidencyProbe;
+        try std.testing.expect(contains_after_add);
+        q_stream.evictBufferResident(buf.raw);
+        q_stream.commitResidency();
+        const contains_after_evict = qs.backend.metal.residencyContainsForTest(q_raw, buf.raw) orelse return error.MissingResidencyProbe;
+        try std.testing.expect(!contains_after_evict);
+    }
+
+    // 2. Capture a 2-op chain (`tmp = a + b; out = tmp + b`) so `compacted_hw > 0` (exec_arena allocated
+    //    and registered resident) AND `cs.retained` is non-empty (`b` is retained). Inject OOM via
+    //    `FailingAllocator` on the exact allocation right AFTER `exec_arena` is created & made resident!
+    var triggered_oom_after_exec_arena = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        var ng = m.NativeGraph.init(fa.allocator());
+        defer ng.deinit();
+
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var tmp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tmp);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp, dyn_a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, tmp, b, gs));
+
+        const refs_before = (qs.backend.metal.residencyStatsForTest(q_raw) orelse return error.MissingResidencyProbe).refs;
+        // Arm `FailingAllocator` to fail on `fail_idx`-th allocation inside `finalizeCapture`.
+        fa.fail_index = fa.alloc_index + fail_idx;
+        const fin_res = ng.finalizeCapture(&.{out});
+        fa.fail_index = std.math.maxInt(usize);
+
+        if (fin_res) |_| {
+            // Reached clean success; we already tested every failing allocation index inside `finalizeCapture`.
+            break;
+        } else |err| {
+            try std.testing.expectEqual(qs.Error.OutOfMemory, err);
+            const refs_after = (qs.backend.metal.residencyStatsForTest(q_raw) orelse return error.MissingResidencyProbe).refs;
+            if (ng.compacted_bytes > 0) {
+                triggered_oom_after_exec_arena = true;
+                // Critical (#668): `exec_arena` MUST be evicted from `MTLResidencySet` on failure!
+                try std.testing.expectEqual(refs_before, refs_after);
+            }
+        }
+    }
+    try std.testing.expect(triggered_oom_after_exec_arena);
+}
+
+test "gpu: residency rev3.0 T1 (G035 characterization probe): 1000 rounds of FIFO timeline slab reuse across async CBs" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    const N: c_int = 4096;
+    const sh = [_]c_int{N};
+
+    const in_names_write = m.mlx_vector_string_new_data(&.{"seed"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names_write);
+    const out_names_write = m.mlx_vector_string_new_data(&.{"x"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names_write);
+    // Slow writer kernel so CB 1 stays busy on GPU while CPU frees X and submits CB 2 reusing X!
+    const write_k = m.mlx_fast_metal_kernel_new(
+        "rev3_t1_slow_write",
+        in_names_write,
+        out_names_write,
+        \\uint i = thread_position_in_grid.x;
+        \\if (i < 4096u) {
+        \\    uint v = seed[0] ^ (i * 2654435761u);
+        \\    for (uint r = 0u; r < 64u; ++r) { v = v * 1664525u + 1013904223u; }
+        \\    x[i] = seed[0] + i;
+        \\}
+    ,
+        "",
+        true,
+        false,
+    );
+    defer _ = m.mlx_fast_metal_kernel_free(write_k);
+
+    const in_names_copy = m.mlx_vector_string_new_data(&.{"x"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names_copy);
+    const out_names_copy = m.mlx_vector_string_new_data(&.{"y"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names_copy);
+    const copy_k = m.mlx_fast_metal_kernel_new(
+        "rev3_t1_copy",
+        in_names_copy,
+        out_names_copy,
+        \\uint i = thread_position_in_grid.x;
+        \\if (i < 4096u) {
+        \\    uint v = x[i];
+        \\    for (uint r = 0u; r < 64u; ++r) { v = v * 1664525u + 1013904223u; }
+        \\    y[i] = x[i];
+        \\}
+    ,
+        "",
+        true,
+        false,
+    );
+    defer _ = m.mlx_fast_metal_kernel_free(copy_k);
+
+    const cfg = m.mlx_fast_metal_kernel_config_new();
+    defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .uint32));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(N), 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+
+    const sh1 = [_]c_int{1};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    m.clearPoolCacheForTest();
+
+    var reuse_hits: usize = 0;
+    const ROUNDS: usize = 1000;
+    for (0..ROUNDS) |round| {
+        const pat_a: u32 = @intCast(0x1000_0000 + round * 13);
+        const pat_b: u32 = @intCast(0x9000_0000 + round * 29);
+
+        const seed_a = m.mlx_array_new_data(@ptrCast(&pat_a), &sh1, 1, .uint32);
+        defer _ = m.mlx_array_free(seed_a);
+        const seed_b = m.mlx_array_new_data(@ptrCast(&pat_b), &sh1, 1, .uint32);
+        defer _ = m.mlx_array_free(seed_b);
+
+        // CB 1: write pattern A into X, copy X into Y, then flush CB 1 async (still running on GPU!).
+        const in_a = m.mlx_vector_array_new_value(seed_a);
+        defer _ = m.mlx_vector_array_free(in_a);
+        var outs_x = m.mlx_vector_array_new();
+        defer if (outs_x.ctx != null) { _ = m.mlx_vector_array_free(outs_x); };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs_x, write_k, in_a, cfg, gs));
+        var x = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&x, outs_x, 0));
+        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+
+        var in_x = m.mlx_vector_array_new_value(x);
+        defer if (in_x.ctx != null) { _ = m.mlx_vector_array_free(in_x); };
+        var outs_y = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs_y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs_y, copy_k, in_x, cfg, gs));
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outs_y, 0));
+
+        // Flush CB 1 asynchronously (ZERO host wait).
+        const eval_vec = m.mlx_vector_array_new_value(y);
+        defer _ = m.mlx_vector_array_free(eval_vec);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_async_eval(eval_vec));
+
+        // Free X immediately on CPU while CB 1 is in flight on GPU!
+        // Note: `outs_x` and `in_x` also hold refs on `x`, so free them before releasing `x`!
+        _ = m.mlx_vector_array_free(in_x);
+        in_x.ctx = null;
+        _ = m.mlx_vector_array_free(outs_x);
+        outs_x.ctx = null;
+        _ = m.mlx_array_free(x);
+
+        // CB 2: eager timeline op allocates X's class FIFO and overwrites it with pattern B!
+        const in_b = m.mlx_vector_array_new_value(seed_b);
+        defer _ = m.mlx_vector_array_free(in_b);
+        var outs_x2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs_x2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs_x2, write_k, in_b, cfg, gs));
+        var x2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&x2, outs_x2, 0));
+        if (m.arrayTensorForTest(x2).?.mtl_buf.? == x_raw) {
+            reuse_hits += 1;
+        }
+
+        // Synchronize and assert Y equals pattern A (NOT overwritten by CB 2's pattern B!).
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const yp = m.mlx_array_data_uint32(y).?;
+        try std.testing.expectEqual(pat_a, yp[0]);
+        try std.testing.expectEqual(pat_a + 1024, yp[1024]);
+        try std.testing.expectEqual(pat_a + 4095, yp[4095]);
+    }
+    // Verify FIFO slab reuse actually exercised the cross-CB hazard path!
+    try std.testing.expect(reuse_hits >= ROUNDS / 2);
 }

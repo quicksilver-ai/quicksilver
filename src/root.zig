@@ -137,10 +137,13 @@ pub const Context = struct {
 
     pub fn deinit(self: *Context) void {
         // Wait for every in-flight completion handler on this Context before freeing
-        // wraps, pipelines, queues, residency set, or device.
+        // wraps, pipelines, queues, residency set, or device. Close residency under
+        // `residency_mu` strictly before freeing the queue so any foreign-CB slab drop
+        // running after shutdown skips residency eviction instead of touching freed state.
         if (self.hold_ctx) |hc| hc.waitForInflightHandlers();
         self.wraps.deinit();
         self.pipelines.deinit();
+        if (self.hold_ctx) |hc| hc.closeResidency();
         self.queue.deinit();
         self.dev.deinit();
         if (self.hold_ctx) |hc| {

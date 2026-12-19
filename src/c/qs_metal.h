@@ -78,6 +78,8 @@ QS_HIDDEN int qs_queue_residency_stats(
     uint64_t* out_commits,
     uint64_t* out_timer_fires,
     int* out_dirty);
+QS_HIDDEN int qs_queue_residency_contains(void* queue, void* buf);
+QS_HIDDEN int qs_buffer_tracking_info(void* buf, int* out_is_untracked, int* out_has_heap);
 #endif
 
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length);
