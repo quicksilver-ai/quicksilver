@@ -1906,6 +1906,8 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
     const Shared = struct {
         reg: *ext.Registry,
         stop: std.atomic.Value(bool) = .init(false),
+        ready_leases: std.atomic.Value(u32) = .init(0),
+        release_initial: std.atomic.Value(bool) = .init(false),
         resolved_ok: std.atomic.Value(u64) = .init(0),
         saw_closed: std.atomic.Value(u64) = .init(0),
     };
@@ -1920,11 +1922,33 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
             const reqs = [_]kg.OpRequirement{
                 .{ .op_id = "qwen4.tsan_op", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
             };
+            // Hold one initial live lease until the main thread has observed Busy on shutdown().
+            const init_table = s.reg.resolveDispatchTable(std.heap.c_allocator, .{
+                .device = &prof,
+                .explicit_endpoint = null,
+                .requirements = &reqs,
+                .recipe_pins = &.{},
+            }) catch @panic("initial resolveDispatchTable failed before shutdown");
+            _ = s.ready_leases.fetchAdd(1, .acq_rel);
+            while (!s.release_initial.load(.acquire)) {
+                std.Thread.yield() catch {};
+            }
+            const k0 = init_table.get(0) catch @panic("unexpected get failure on initial lease");
+            if (!std.mem.eql(u8, k0.bundle.fn_name_z, "tsan_op_k")) {
+                @panic("corrupted fn_name_z on initial lease");
+            }
+            init_table.release() catch @panic("unexpected release failure on initial lease");
+            init_table.deinit();
+            _ = s.resolved_ok.fetchAdd(1, .acq_rel);
+
+            // Continue racing resolveDispatchTable/get/release against shutdown() until Closed.
             var iter: usize = 0;
-            while (iter < 200 and !s.stop.load(.acquire)) : (iter += 1) {
+            while (iter < 2000 and !s.stop.load(.acquire)) : (iter += 1) {
                 const table = s.reg.resolveDispatchTable(std.heap.c_allocator, .{
                     .device = &prof,
+                    .explicit_endpoint = null,
                     .requirements = &reqs,
+                    .recipe_pins = &.{},
                 }) catch |err| {
                     if (err == qs.Error.Closed) {
                         _ = s.saw_closed.fetchAdd(1, .acq_rel);
@@ -1948,11 +1972,21 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
         t.* = try std.Thread.spawn(.{}, Worker.run, .{&shared});
     }
 
+    // Wait until all 4 workers hold live DispatchTable leases so Busy is guaranteed exercised.
+    while (shared.ready_leases.load(.acquire) < threads.len) {
+        std.Thread.yield() catch {};
+    }
+    var busy_hits: u64 = 0;
+    try std.testing.expectError(qs.Error.Busy, reg.shutdown());
+    busy_hits += 1;
+    shared.release_initial.store(true, .release);
+
     var shut_down = false;
     var attempts: usize = 0;
-    while (!shut_down and attempts < 2000) : (attempts += 1) {
+    while (!shut_down and attempts < 4000) : (attempts += 1) {
         reg.shutdown() catch |err| switch (err) {
             qs.Error.Busy => {
+                busy_hits += 1;
                 std.Thread.yield() catch {};
                 continue;
             },
@@ -1969,5 +2003,9 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
     }
 
     try std.testing.expect(reg.isClosedForTest());
-    try std.testing.expect(shared.resolved_ok.load(.acquire) > 0 or shared.saw_closed.load(.acquire) > 0);
+    try std.testing.expect(busy_hits >= 1);
+    try std.testing.expect(shared.resolved_ok.load(.acquire) >= threads.len);
+    if (shut_down) {
+        try std.testing.expect(shared.saw_closed.load(.acquire) >= 1);
+    }
 }

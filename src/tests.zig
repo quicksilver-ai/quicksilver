@@ -5115,7 +5115,7 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"1\"") != null);
 }
 
-// ── Kernel Groups Core Registry & DispatchTable Tests (#231) ─────────────────
+// ── Kernel Groups Core Registry & DispatchTable Tests ────────────────────────
 
 fn testM5Profile() qs.kernel_groups.devmatch.MatchProfile {
     return .{
@@ -5140,7 +5140,7 @@ fn testMslBundle(fn_name_z: [:0]const u8, src: []const u8) qs.KernelBundle {
     };
 }
 
-test "kernel_groups T1: Registry phase guards (NotFrozen, Frozen, Closed)" {
+test "kernel_groups: Registry phase guards (NotFrozen, Frozen, Closed)" {
     const alloc = std.testing.allocator;
     const kg = qs.kernel_groups;
     const reg = try qs.ext.Registry.create(alloc);
@@ -5167,7 +5167,9 @@ test "kernel_groups T1: Registry phase guards (NotFrozen, Frozen, Closed)" {
     // Resolve before freeze() must fail with NotFrozen and not leak a reader lease.
     try std.testing.expectError(qs.Error.NotFrozen, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &reqs,
+        .recipe_pins = &.{},
     }));
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
 
@@ -5175,7 +5177,7 @@ test "kernel_groups T1: Registry phase guards (NotFrozen, Frozen, Closed)" {
     try reg.freeze();
     try reg.freeze();
 
-    // Post-freeze registerKernel must fail with Frozen (kills M1).
+    // Post-freeze registerKernel must fail with Frozen.
     try std.testing.expectError(qs.Error.Frozen, reg.registerKernel(.{
         .op_id = "qwen4.rmsnorm",
         .contract_version = .{ .major = 1, .minor = 0 },
@@ -5204,11 +5206,13 @@ test "kernel_groups T1: Registry phase guards (NotFrozen, Frozen, Closed)" {
     }));
     try std.testing.expectError(qs.Error.Closed, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &reqs,
+        .recipe_pins = &.{},
     }));
 }
 
-test "kernel_groups T2: DispatchTable reader lease (Busy, AlreadyReleased, zero leaks)" {
+test "kernel_groups: DispatchTable reader lease (Busy, AlreadyReleased, zero leaks)" {
     const alloc = std.testing.allocator;
     const kg = qs.kernel_groups;
     const reg = try qs.ext.Registry.create(alloc);
@@ -5234,11 +5238,13 @@ test "kernel_groups T2: DispatchTable reader lease (Busy, AlreadyReleased, zero 
 
     const table = try reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &reqs,
+        .recipe_pins = &.{},
     });
     defer table.deinit();
 
-    // Live table pins an active reader lease -> shutdown() returns Busy (kills M2).
+    // Live table pins an active reader lease -> shutdown() returns Busy.
     try std.testing.expectEqual(@as(u64, 1), reg.activeReaderCount());
     try std.testing.expectError(qs.Error.Busy, reg.shutdown());
     try std.testing.expect(!table.isReleased());
@@ -5248,18 +5254,17 @@ test "kernel_groups T2: DispatchTable reader lease (Busy, AlreadyReleased, zero 
     try std.testing.expect(table.isReleased());
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
 
-    // Second release and post-release access return AlreadyReleased without UAF (kills M3).
+    // Second release and post-release access return AlreadyReleased without UAF.
     try std.testing.expectError(qs.Error.AlreadyReleased, table.release());
     try std.testing.expectError(qs.Error.AlreadyReleased, table.get(0));
     try std.testing.expectError(qs.Error.AlreadyReleased, table.len());
-    try std.testing.expectError(qs.Error.AlreadyReleased, table.mathOrder());
     try std.testing.expectError(qs.Error.AlreadyReleased, table.formatStartupLog(alloc));
 
     // Now shutdown() succeeds cleanly.
     try reg.shutdown();
 }
 
-test "kernel_groups T3: deep copies isolate Registry and DispatchTable from caller stack buffers" {
+test "kernel_groups: deep copies isolate Registry and DispatchTable from caller stack buffers" {
     const alloc = std.testing.allocator;
     const kg = qs.kernel_groups;
     const reg = try qs.ext.Registry.create(alloc);
@@ -5296,7 +5301,7 @@ test "kernel_groups T3: deep copies isolate Registry and DispatchTable from call
         .bundle = testMslBundle(fn_buf[0..11 :0], src_buf[0..28]),
     });
 
-    // Clobber every caller stack buffer immediately after registerKernel (kills M12).
+    // Clobber every caller stack buffer immediately after registerKernel.
     @memset(&op_buf, 'X');
     @memset(&grp_buf, 'Y');
     @memset(&ent_buf, 'Z');
@@ -5314,7 +5319,9 @@ test "kernel_groups T3: deep copies isolate Registry and DispatchTable from call
     };
     const table = try reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &reqs,
+        .recipe_pins = &.{},
     });
     defer table.deinit();
 
@@ -5332,13 +5339,26 @@ test "kernel_groups T3: deep copies isolate Registry and DispatchTable from call
     try reg.shutdown();
 }
 
-test "kernel_groups T4: devmatch.seal failures at freeze() keep registry .building" {
+test "kernel_groups: devmatch.seal failures at freeze() keep registry .building" {
     const alloc = std.testing.allocator;
     const Case = struct {
         label: []const u8,
         entries: []const qs.kernel_groups.devmatch.Entry,
     };
     const cases = [_]Case{
+        .{
+            .label = "duplicate_entry_name",
+            .entries = &.{
+                .{
+                    .name = "apple-dup",
+                    .target = .{ .vendor = .apple, .endpoint = "metal" },
+                },
+                .{
+                    .name = "apple-dup",
+                    .target = .{ .vendor = .apple, .endpoint = "metal" },
+                },
+            },
+        },
         .{
             .label = "missing_fallback",
             .entries = &.{
@@ -5408,7 +5428,7 @@ test "kernel_groups T4: devmatch.seal failures at freeze() keep registry .buildi
             });
         }
 
-        // freeze() must fail closed via devmatch.seal and leave registry .building (kills M4).
+        // freeze() must fail closed via devmatch.seal and leave registry .building.
         try std.testing.expectError(qs.Error.InvalidShape, reg.freeze());
         try std.testing.expectEqual(qs.ext.RegistryPhase.building, reg.phase());
         try std.testing.expect(qs.ext.lastRegistryError().len > 0);
@@ -5416,7 +5436,7 @@ test "kernel_groups T4: devmatch.seal failures at freeze() keep registry .buildi
     }
 }
 
-test "kernel_groups T5: devmatch.selectFiltered deepest match, permutation invariance, fallback veto, and recipe pins" {
+test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation invariance, fallback veto, and recipe pins" {
     const alloc = std.testing.allocator;
     const kg = qs.kernel_groups;
     const prof = testM5Profile();
@@ -5461,9 +5481,13 @@ test "kernel_groups T5: devmatch.selectFiltered deepest match, permutation invar
         .bundle = testMslBundle("moe_nv", "kernel void moe_nv() {}"),
     };
 
-    // Registration-order invariance: both [base, m5, cuda] and [cuda, m5, base] pick apple-m5-nax.
+    // Registration-order invariance across all 6/6 permutations of 3 descriptors.
     const perms = [_][3]kg.KernelDescriptor{
         .{ base_desc, m5_desc, cuda_desc },
+        .{ base_desc, cuda_desc, m5_desc },
+        .{ m5_desc, base_desc, cuda_desc },
+        .{ m5_desc, cuda_desc, base_desc },
+        .{ cuda_desc, base_desc, m5_desc },
         .{ cuda_desc, m5_desc, base_desc },
     };
     const reqs = [_]kg.OpRequirement{
@@ -5478,7 +5502,9 @@ test "kernel_groups T5: devmatch.selectFiltered deepest match, permutation invar
 
         const table = try reg.resolveDispatchTable(alloc, .{
             .device = &prof,
+            .explicit_endpoint = null,
             .requirements = &reqs,
+            .recipe_pins = &.{},
         });
         defer table.deinit();
 
@@ -5510,7 +5536,9 @@ test "kernel_groups T5: devmatch.selectFiltered deepest match, permutation invar
     };
     const fb_table = try reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &req_v12,
+        .recipe_pins = &.{},
     });
     defer fb_table.deinit();
     try std.testing.expectEqualStrings("apple-metal", (try fb_table.get(0)).entry_name);
@@ -5522,6 +5550,7 @@ test "kernel_groups T5: devmatch.selectFiltered deepest match, permutation invar
     };
     const pin_ok = try reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &req_v10,
         .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-metal" }},
     });
@@ -5534,31 +5563,101 @@ test "kernel_groups T5: devmatch.selectFiltered deepest match, permutation invar
     // Unknown recipe pin fails closed (FunctionNotFound) and leaks zero reader leases.
     try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &req_v10,
         .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "does-not-exist" }},
     }));
     // Non-matching device recipe pin fails closed (UnsupportedOperation).
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &req_v10,
         .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "nvidia-only" }},
+    }));
+    // Pin with incompatible contract (child is v1.0, req asks v1.2) fails closed (UnsupportedOperation).
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .explicit_endpoint = null,
+        .requirements = &req_v12,
+        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-m5-nax" }},
     }));
     // Pin targeting unrequested op fails closed (FunctionNotFound).
     try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &req_v10,
         .recipe_pins = &.{.{ .op_id = "qwen4.other", .entry_name = "apple-metal" }},
     }));
+    // Duplicate recipe pin fails closed (InvalidShape).
+    try std.testing.expectError(qs.Error.InvalidShape, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .explicit_endpoint = null,
+        .requirements = &req_v10,
+        .recipe_pins = &.{
+            .{ .op_id = "qwen4.moe_gate", .entry_name = "apple-metal" },
+            .{ .op_id = "qwen4.moe_gate", .entry_name = "apple-m5-nax" },
+        },
+    }));
+    // Invalid recipe pin entry name fails closed (InvalidShape).
+    try std.testing.expectError(qs.Error.InvalidShape, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .explicit_endpoint = null,
+        .requirements = &req_v10,
+        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "bad pin name!" }},
+    }));
+    // Duplicate requirement op_id fails closed (InvalidShape).
+    const dup_reqs = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.moe_gate", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+        .{ .op_id = "qwen4.moe_gate", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+    };
+    try std.testing.expectError(qs.Error.InvalidShape, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .explicit_endpoint = null,
+        .requirements = &dup_reqs,
+        .recipe_pins = &.{},
+    }));
+    // Contract mismatch with no candidate left (v1.9 > max v1.2) fails closed (UnsupportedOperation).
+    const req_v19 = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.moe_gate", .min_contract = .{ .major = 1, .minor = 9 }, .backend = .metal },
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .explicit_endpoint = null,
+        .requirements = &req_v19,
+        .recipe_pins = &.{},
+    }));
+    // No group registered for op/major/backend fails closed (FunctionNotFound).
+    const req_missing = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.never_registered", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+    };
+    try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .explicit_endpoint = null,
+        .requirements = &req_missing,
+        .recipe_pins = &.{},
+    }));
+    // No device match (AMD profile against Apple + NVIDIA entries) fails closed (FunctionNotFound).
+    const amd_prof: kg.devmatch.MatchProfile = .{
+        .vendor = .amd,
+        .endpoint = "metal",
+    };
+    try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(alloc, .{
+        .device = &amd_prof,
+        .explicit_endpoint = null,
+        .requirements = &req_v10,
+        .recipe_pins = &.{},
+    }));
+
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
     try reg.shutdown();
 }
 
-test "kernel_groups T10: KernelBundle.preflight vetoes empty/missing/invalid-prebuilt artifacts" {
+test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuilt artifacts and pinned preflight refusal" {
     const alloc = std.testing.allocator;
     const kg = qs.kernel_groups;
     const prof = testM5Profile();
 
-    // 1. Only candidate has empty msl_source -> fails closed with PipelineCompileFailed (kills M11).
+    // 1. Only candidate has empty msl_source -> fails closed with PipelineCompileFailed.
     {
         const reg = try qs.ext.Registry.create(alloc);
         defer reg.deinit();
@@ -5576,7 +5675,9 @@ test "kernel_groups T10: KernelBundle.preflight vetoes empty/missing/invalid-pre
         };
         try std.testing.expectError(qs.Error.PipelineCompileFailed, reg.resolveDispatchTable(alloc, .{
             .device = &prof,
+            .explicit_endpoint = null,
             .requirements = &reqs,
+            .recipe_pins = &.{},
         }));
         try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
         try reg.shutdown();
@@ -5600,12 +5701,23 @@ test "kernel_groups T10: KernelBundle.preflight vetoes empty/missing/invalid-pre
         };
         try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
             .device = &prof,
+            .explicit_endpoint = null,
             .requirements = &reqs,
+            .recipe_pins = &.{},
         }));
+        // Explicit pin to preflight-failing candidate also fails closed with the preflight error.
+        try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
+            .device = &prof,
+            .explicit_endpoint = null,
+            .requirements = &reqs,
+            .recipe_pins = &.{.{ .op_id = "qwen4.missing_msl", .entry_name = "apple-no-msl" }},
+        }));
+        try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
         try reg.shutdown();
     }
 
-    // 3. Deeper child fails preflight (prebuilt metallib + .precise) -> selectFiltered falls back to valid parent.
+    // 3. Deeper child fails preflight (prebuilt metallib + .precise) -> selectFiltered falls back to valid parent
+    //    and records `preflight_vetoes=1` in both ResolvedKernel and formatStartupLog.
     {
         const reg = try qs.ext.Registry.create(alloc);
         defer reg.deinit();
@@ -5639,16 +5751,76 @@ test "kernel_groups T10: KernelBundle.preflight vetoes empty/missing/invalid-pre
         };
         const table = try reg.resolveDispatchTable(alloc, .{
             .device = &prof,
+            .explicit_endpoint = null,
             .requirements = &reqs,
+            .recipe_pins = &.{},
         });
         defer table.deinit();
-        try std.testing.expectEqualStrings("apple-base", (try table.get(0)).entry_name);
+        const k = try table.get(0);
+        try std.testing.expectEqualStrings("apple-base", k.entry_name);
+        try std.testing.expectEqual(@as(u32, 1), k.preflight_vetoes);
+
+        const log = try table.formatStartupLog(alloc);
+        defer alloc.free(log);
+        try std.testing.expect(std.mem.indexOf(u8, log, "preflight_vetoes=1") != null);
+
         try table.release();
         try reg.shutdown();
     }
 }
 
-test "kernel_groups T13: O(1) DispatchTable.get, out-of-bounds refusal, and 1-stage formatStartupLog" {
+test "kernel_groups: resolveDispatchTable OOM partway leaks zero memory and zero reader leases" {
+    const alloc = std.testing.allocator;
+    const kg = qs.kernel_groups;
+    const reg = try qs.ext.Registry.create(alloc);
+    defer reg.deinit();
+
+    try reg.registerKernel(.{
+        .op_id = "qwen4.oom0",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .group_name = "qwen4",
+        .entry = .{ .name = "apple-metal", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+        .bundle = testMslBundle("oom0_k", "kernel void oom0_k() {}"),
+    });
+    try reg.registerKernel(.{
+        .op_id = "qwen4.oom1",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .group_name = "qwen4",
+        .entry = .{ .name = "apple-metal", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+        .bundle = testMslBundle("oom1_k", "kernel void oom1_k() {}"),
+    });
+    try reg.freeze();
+
+    const prof = testM5Profile();
+    const reqs = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.oom0", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+        .{ .op_id = "qwen4.oom1", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+    };
+
+    var fail_idx: usize = 0;
+    while (fail_idx < 16) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_idx });
+        const res = reg.resolveDispatchTable(fa.allocator(), .{
+            .device = &prof,
+            .explicit_endpoint = null,
+            .requirements = &reqs,
+            .recipe_pins = &.{},
+        });
+        if (res) |table| {
+            table.deinit();
+            break;
+        } else |err| {
+            try std.testing.expectEqual(qs.Error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+        }
+    }
+    try std.testing.expect(fail_idx > 0);
+    try reg.shutdown();
+}
+
+test "kernel_groups: O(1) DispatchTable.get, out-of-bounds refusal, and 1-stage formatStartupLog" {
     const alloc = std.testing.allocator;
     const kg = qs.kernel_groups;
     const reg = try qs.ext.Registry.create(alloc);
@@ -5679,13 +5851,13 @@ test "kernel_groups T13: O(1) DispatchTable.get, out-of-bounds refusal, and 1-st
     };
     const table = try reg.resolveDispatchTable(alloc, .{
         .device = &prof,
+        .explicit_endpoint = null,
         .requirements = &reqs,
-        .math_order = .mlx,
+        .recipe_pins = &.{},
     });
     defer table.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), try table.len());
-    try std.testing.expectEqual(qs.MathOrder.mlx, try table.mathOrder());
     try std.testing.expectEqualStrings("fn_op0", (try table.get(0)).bundle.fn_name_z);
     try std.testing.expectEqualStrings("fn_op1", (try table.get(1)).bundle.fn_name_z);
     try std.testing.expectError(qs.Error.InvalidShape, table.get(2));
@@ -5693,12 +5865,9 @@ test "kernel_groups T13: O(1) DispatchTable.get, out-of-bounds refusal, and 1-st
 
     const log = try table.formatStartupLog(alloc);
     defer alloc.free(log);
-    try std.testing.expect(std.mem.indexOf(u8, log, "[kernel-groups] math_order=mlx ops=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "[kernel-groups] ops=2") != null);
     try std.testing.expect(std.mem.indexOf(u8, log, "[0] op=qwen4.op0 group=qwen4 entry=apple-m5 contract=1.0 backend=metal fn=fn_op0 lang=msl pinned=false") != null);
     try std.testing.expect(std.mem.indexOf(u8, log, "[1] op=qwen4.op1 group=qwen4-fus entry=apple-m5 contract=2.3 backend=metal fn=fn_op1 lang=msl pinned=false") != null);
-    // Zero cut/declared diagnostic markers in startup log.
-    try std.testing.expect(std.mem.indexOf(u8, log, "math_mode=unknown") == null);
-    try std.testing.expect(std.mem.indexOf(u8, log, "rounding=declared") == null);
 
     try table.release();
     try reg.shutdown();

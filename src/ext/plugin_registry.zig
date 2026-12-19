@@ -141,8 +141,8 @@ pub const Phase = enum(u8) {
     frozen = 1,
 };
 
-/// Kernel-group state owned by `Registry` (torn down exclusively in `Registry.shutdown()`).
-pub const KernelState = kg_registry.KernelState;
+/// Kernel-group state owned privately by `Registry` (torn down exclusively in `Registry.shutdown()`).
+const KernelState = kg_registry.KernelState;
 
 const OpEntry = struct {
     name_z: [:0]u8,

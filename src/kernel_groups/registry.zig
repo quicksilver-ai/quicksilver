@@ -28,7 +28,6 @@ const Allocator = std.mem.Allocator;
 const Error = types.Error;
 const BackendKind = backend_mod.BackendKind;
 const KernelBundle = backend_mod.KernelBundle;
-const MathOrder = types.MathOrder;
 
 /// Maximum length in bytes of identifiers (`op_id`, `group_name`, `fn_name_z`).
 pub const MAX_IDENT_LEN: usize = 256;
@@ -69,18 +68,19 @@ pub const RecipePin = struct {
 };
 
 /// Load-time resolution request against a frozen `ext.Registry`.
+/// Zero defaults: callers pass `explicit_endpoint` and `recipe_pins` explicitly.
 pub const ResolveRequest = struct {
     device: *const devmatch.MatchProfile,
-    explicit_endpoint: ?[]const u8 = null,
+    explicit_endpoint: ?[]const u8,
     requirements: []const OpRequirement,
-    recipe_pins: []const RecipePin = &.{},
-    math_order: MathOrder = .fast_lossless,
+    recipe_pins: []const RecipePin,
 };
 
 /// Integer handle indexing `DispatchTable` in O(1) on the hot path.
 pub const OpHandle = u32;
 
 /// Immutable resolved kernel descriptor stored inside a live `DispatchTable`.
+/// All returned slices and pointers live only until `DispatchTable.release()`.
 pub const ResolvedKernel = struct {
     op_id: []const u8,
     group_name: []const u8,
@@ -89,6 +89,7 @@ pub const ResolvedKernel = struct {
     backend: BackendKind,
     bundle: KernelBundle,
     pinned: bool,
+    preflight_vetoes: u32,
 };
 
 /// Callback supplied by `ext.Registry` to drop the reader lease held by a `DispatchTable`.
@@ -228,6 +229,7 @@ const OwnedResolvedKernel = struct {
         backend: BackendKind,
         src: *const OwnedKernelEntry,
         pinned: bool,
+        preflight_vetoes: u32,
     ) Allocator.Error!OwnedResolvedKernel {
         const owned_op = try allocator.dupe(u8, op_id);
         errdefer allocator.free(owned_op);
@@ -254,6 +256,7 @@ const OwnedResolvedKernel = struct {
                 .backend = backend,
                 .bundle = owned_bundle.asBundle(),
                 .pinned = pinned,
+                .preflight_vetoes = preflight_vetoes,
             },
         };
     }
@@ -272,20 +275,30 @@ const OwnedResolvedKernel = struct {
 /// Immutable load-time dispatch table holding an active reader lease on its owning
 /// `ext.Registry`.
 ///
-/// Lifecycle:
-/// - `get(handle)` performs a single O(1) slice lookup with zero locks or allocations.
+/// Ownership & threading contract:
+/// - Owned by one thread; `release()` and `deinit()` are NOT thread-safe across threads.
+///   Safe builds assert that `get()` and `release()` run on the thread that created the table.
+/// - Callers must ensure every consumer of `get(handle)` has stopped before calling `release()`;
+///   every `*const ResolvedKernel` pointer and embedded slice becomes invalid at `release()`.
+/// - `get(handle)` performs a single O(1) bounds-checked slice lookup with zero locks or allocations.
 /// - `release()` frees all resolved entries, drops the `Registry` reader lease (allowing
-///   `Registry.shutdown()` to succeed), and marks `released = true`. A second `release()`
-///   or any post-release `get()` / `len()` / `mathOrder()` / `formatStartupLog()` returns
-///   `Error.AlreadyReleased` without use-after-free.
+///   `Registry.shutdown()` to succeed), and sets `released = true`. A second `release()` or any
+///   post-release `get()` / `len()` / `formatStartupLog()` returns `Error.AlreadyReleased`
+///   without use-after-free.
 /// - `deinit()` frees the heap-allocated `DispatchTable` struct (releasing first if still live).
 pub const DispatchTable = struct {
     allocator: Allocator,
     lease_ctx: *anyopaque,
     lease_release: LeaseReleaseFn,
     entries: []OwnedResolvedKernel,
-    math_order: MathOrder,
-    released: bool = false,
+    released: bool,
+    owner_thread: if (std.debug.runtime_safety) std.Thread.Id else void,
+
+    fn assertOwnerThread(self: *const DispatchTable) void {
+        if (comptime std.debug.runtime_safety) {
+            std.debug.assert(std.Thread.getCurrentId() == self.owner_thread);
+        }
+    }
 
     pub fn isReleased(self: *const DispatchTable) bool {
         return self.released;
@@ -296,13 +309,10 @@ pub const DispatchTable = struct {
         return self.entries.len;
     }
 
-    pub fn mathOrder(self: *const DispatchTable) Error!MathOrder {
-        if (self.released) return Error.AlreadyReleased;
-        return self.math_order;
-    }
-
     /// O(1) hot-path dispatch lookup by integer `OpHandle`.
+    /// Returned pointer and its slices are valid only until `release()`.
     pub fn get(self: *const DispatchTable, handle: OpHandle) Error!*const ResolvedKernel {
+        self.assertOwnerThread();
         if (self.released) return Error.AlreadyReleased;
         if (handle >= self.entries.len) return Error.InvalidShape;
         return &self.entries[handle].view;
@@ -314,38 +324,59 @@ pub const DispatchTable = struct {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(allocator);
 
-        out.print(allocator, "[kernel-groups] math_order={s} ops={d}\n", .{
-            @tagName(self.math_order),
+        out.print(allocator, "[kernel-groups] ops={d}\n", .{
             self.entries.len,
         }) catch return Error.OutOfMemory;
 
         for (self.entries, 0..) |*slot, idx| {
             const k = &slot.view;
             const src_info = k.bundle.sourceFor(k.backend) orelse return Error.UnsupportedOperation;
-            out.print(
-                allocator,
-                "  [{d}] op={s} group={s} entry={s} contract={d}.{d} backend={s} fn={s} lang={s} pinned={s}\n",
-                .{
-                    idx,
-                    k.op_id,
-                    k.group_name,
-                    k.entry_name,
-                    k.contract_version.major,
-                    k.contract_version.minor,
-                    k.backend.endpointName(),
-                    k.bundle.fn_name_z,
-                    @tagName(src_info.lang),
-                    if (k.pinned) "true" else "false",
-                },
-            ) catch return Error.OutOfMemory;
+            if (k.preflight_vetoes > 0) {
+                out.print(
+                    allocator,
+                    "  [{d}] op={s} group={s} entry={s} contract={d}.{d} backend={s} fn={s} lang={s} pinned={s} preflight_vetoes={d}\n",
+                    .{
+                        idx,
+                        k.op_id,
+                        k.group_name,
+                        k.entry_name,
+                        k.contract_version.major,
+                        k.contract_version.minor,
+                        k.backend.endpointName(),
+                        k.bundle.fn_name_z,
+                        @tagName(src_info.lang),
+                        if (k.pinned) "true" else "false",
+                        k.preflight_vetoes,
+                    },
+                ) catch return Error.OutOfMemory;
+            } else {
+                out.print(
+                    allocator,
+                    "  [{d}] op={s} group={s} entry={s} contract={d}.{d} backend={s} fn={s} lang={s} pinned={s}\n",
+                    .{
+                        idx,
+                        k.op_id,
+                        k.group_name,
+                        k.entry_name,
+                        k.contract_version.major,
+                        k.contract_version.minor,
+                        k.backend.endpointName(),
+                        k.bundle.fn_name_z,
+                        @tagName(src_info.lang),
+                        if (k.pinned) "true" else "false",
+                    },
+                ) catch return Error.OutOfMemory;
+            }
         }
         return out.toOwnedSlice(allocator) catch return Error.OutOfMemory;
     }
 
     /// Frees resolved entries and releases the `Registry` reader lease.
+    /// Single-owner (not thread-safe across threads); all `get()` pointers die here.
     /// Keeps the `DispatchTable` shell intact so a second `release()` or post-release
     /// `get()` returns `Error.AlreadyReleased`. Call `deinit()` to free the shell.
     pub fn release(self: *DispatchTable) Error!void {
+        self.assertOwnerThread();
         if (self.released) return Error.AlreadyReleased;
         self.released = true;
         for (self.entries) |*ent| {
@@ -359,6 +390,7 @@ pub const DispatchTable = struct {
     }
 
     /// Frees the heap-allocated `DispatchTable` struct (dropping the lease first if active).
+    /// Single-owner (not thread-safe across threads).
     pub fn deinit(self: *DispatchTable) void {
         if (!self.released) {
             self.release() catch {};
@@ -375,12 +407,14 @@ const KernelGroup = struct {
     backend: BackendKind,
     entries: std.ArrayListUnmanaged(OwnedKernelEntry) = .empty,
     sealed_entries: []devmatch.Entry = &.{},
+    sealed_set: devmatch.SealedSet = .{ .entries = &.{} },
 
     fn deinit(self: *KernelGroup, allocator: Allocator) void {
         if (self.sealed_entries.len > 0) {
             allocator.free(self.sealed_entries);
             self.sealed_entries = &.{};
         }
+        self.sealed_set = .{ .entries = &.{} };
         for (self.entries.items) |*e| {
             e.deinit(allocator);
         }
@@ -396,11 +430,27 @@ const KernelGroup = struct {
     }
 };
 
-/// Kernel-group state embedded inside `quicksilver.ext.Registry` (`kernel_state`).
-/// Holds zero locks and zero atomics; all synchronization belongs to `ext.Registry`.
+const AdmissibilityResult = union(enum) {
+    ok,
+    contract_mismatch,
+    preflight_failed: Error,
+};
+
+/// Single-owner candidate admissibility check shared by both pinned lookup and `devmatch.selectFiltered`.
+fn checkCandidateAdmissible(cand: *const OwnedKernelEntry, req: OpRequirement) AdmissibilityResult {
+    if (!cand.contract_version.isCompatibleWith(req.min_contract)) {
+        return .contract_mismatch;
+    }
+    cand.bundle.asBundle().preflight(req.backend) catch |err| {
+        return .{ .preflight_failed = err };
+    };
+    return .ok;
+}
+
+/// Kernel-group state embedded privately inside `quicksilver.ext.Registry` (`kernel_state`).
+/// Holds zero locks, zero atomics, and zero standalone phase flag (`Registry.phase_state` owns phase).
 pub const KernelState = struct {
     groups: std.ArrayListUnmanaged(KernelGroup) = .empty,
-    sealed: bool = false,
 
     pub fn deinit(self: *KernelState, allocator: Allocator) void {
         for (self.groups.items) |*g| {
@@ -418,22 +468,16 @@ pub const KernelState = struct {
         return total;
     }
 
-    fn findGroup(self: *KernelState, op_id: []const u8, contract_major: u16, backend: BackendKind) ?*KernelGroup {
-        for (self.groups.items) |*g| {
-            if (g.matchesKey(op_id, contract_major, backend)) return g;
-        }
-        return null;
-    }
-
-    fn findGroupConst(self: *const KernelState, op_id: []const u8, contract_major: u16, backend: BackendKind) ?*const KernelGroup {
-        for (self.groups.items) |*g| {
-            if (g.matchesKey(op_id, contract_major, backend)) return g;
+    fn findGroupIndex(self: *const KernelState, op_id: []const u8, contract_major: u16, backend: BackendKind) ?usize {
+        for (self.groups.items, 0..) |*g, idx| {
+            if (g.matchesKey(op_id, contract_major, backend)) return idx;
         }
         return null;
     }
 
     /// Registers a deep-copied `KernelDescriptor` into its `(op_id, contract_major, backend)` group.
     /// Caller (`ext.Registry.registerKernel`) holds `build_mu` and verified `phase == .building`.
+    /// Entry-name uniqueness and fallback-graph invariants are owned by `devmatch.seal` at `freeze()`.
     pub fn register(
         self: *KernelState,
         allocator: Allocator,
@@ -470,16 +514,8 @@ pub const KernelState = struct {
             return Error.InvalidShape;
         };
 
-        if (self.findGroup(desc.op_id, desc.contract_version.major, desc.backend)) |grp| {
-            for (grp.entries.items) |*existing| {
-                if (std.mem.eql(u8, existing.entry_name, desc.entry.name)) {
-                    ErrSlot.setFmt(
-                        "registerKernel '{s}': duplicate entry '{s}' for backend '{s}' contract v{d}",
-                        .{ desc.op_id, desc.entry.name, desc.backend.endpointName(), desc.contract_version.major },
-                    );
-                    return Error.UnsupportedOperation;
-                }
-            }
+        if (self.findGroupIndex(desc.op_id, desc.contract_version.major, desc.backend)) |gi| {
+            const grp = &self.groups.items[gi];
             var owned = OwnedKernelEntry.cloneFrom(allocator, desc) catch return Error.OutOfMemory;
             errdefer owned.deinit(allocator);
             grp.entries.append(allocator, owned) catch return Error.OutOfMemory;
@@ -509,25 +545,25 @@ pub const KernelState = struct {
         allocator: Allocator,
         comptime ErrSlot: type,
     ) Error!void {
-        if (self.sealed) return;
         const n_groups = self.groups.items.len;
-        if (n_groups == 0) {
-            self.sealed = true;
-            return;
-        }
+        if (n_groups == 0) return;
 
-        const pending = allocator.alloc([]devmatch.Entry, n_groups) catch return Error.OutOfMemory;
+        const PendingSeal = struct {
+            entries: []devmatch.Entry,
+            set: devmatch.SealedSet,
+        };
+        const pending = allocator.alloc(PendingSeal, n_groups) catch return Error.OutOfMemory;
         var built_count: usize = 0;
         errdefer {
-            for (pending[0..built_count]) |slice| {
-                if (slice.len > 0) allocator.free(slice);
+            for (pending[0..built_count]) |item| {
+                if (item.entries.len > 0) allocator.free(item.entries);
             }
             allocator.free(pending);
         }
 
         for (self.groups.items, 0..) |*grp, gi| {
             const slice = allocator.alloc(devmatch.Entry, grp.entries.items.len) catch return Error.OutOfMemory;
-            pending[gi] = slice;
+            pending[gi] = .{ .entries = slice, .set = .{ .entries = &.{} } };
             built_count = gi + 1;
 
             for (grp.entries.items, 0..) |*ent, ei| {
@@ -535,7 +571,7 @@ pub const KernelState = struct {
             }
 
             var conflict: devmatch.SealConflict = undefined;
-            _ = devmatch.seal(slice, &conflict) catch |err| {
+            const sealed_set = devmatch.seal(slice, &conflict) catch |err| {
                 const field_str: []const u8 = conflict.field orelse "";
                 if (conflict.second_name.len > 0 and field_str.len > 0) {
                     ErrSlot.setFmt(
@@ -576,20 +612,21 @@ pub const KernelState = struct {
                 }
                 return Error.InvalidShape;
             };
+            pending[gi].set = sealed_set;
         }
 
         // All groups sealed cleanly; commit atomically before freeing scratch array.
         for (self.groups.items, 0..) |*grp, gi| {
             if (grp.sealed_entries.len > 0) allocator.free(grp.sealed_entries);
-            grp.sealed_entries = pending[gi];
+            grp.sealed_entries = pending[gi].entries;
+            grp.sealed_set = pending[gi].set;
         }
         allocator.free(pending);
-        self.sealed = true;
     }
 
     /// Resolves all `request.requirements` into a heap-allocated `DispatchTable` using
-    /// `devmatch.selectFiltered` + contract-minor check + `KernelBundle.preflight(backend)`.
-    /// Caller (`ext.Registry.resolveDispatchTable`) has already acquired the frozen reader lease.
+    /// `devmatch.selectFiltered` + shared `checkCandidateAdmissible`.
+    /// Caller (`ext.Registry.resolveDispatchTable`) verified `.frozen` and acquired the reader lease.
     pub fn resolve(
         self: *const KernelState,
         allocator: Allocator,
@@ -598,12 +635,21 @@ pub const KernelState = struct {
         lease_release: LeaseReleaseFn,
         comptime ErrSlot: type,
     ) Error!*DispatchTable {
-        if (!self.sealed) {
-            ErrSlot.setFmt("resolveDispatchTable: kernel state is not sealed", .{});
-            return Error.NotFrozen;
+        // Validate requirements: valid identifiers, no duplicate op_id.
+        for (request.requirements, 0..) |req, ri| {
+            validateIdent(req.op_id) catch {
+                ErrSlot.setFmt("resolveDispatchTable: invalid requirement op_id", .{});
+                return Error.InvalidShape;
+            };
+            for (request.requirements[ri + 1 ..]) |other| {
+                if (std.mem.eql(u8, req.op_id, other.op_id)) {
+                    ErrSlot.setFmt("resolveDispatchTable: duplicate requirement for op '{s}'", .{req.op_id});
+                    return Error.InvalidShape;
+                }
+            }
         }
 
-        // Validate recipe pins: non-empty, no duplicate op_id, and every pin must target a requirement.
+        // Validate recipe pins: valid names, no duplicate op_id, and every pin targets a requirement.
         for (request.recipe_pins, 0..) |pin, pi| {
             validateIdent(pin.op_id) catch {
                 ErrSlot.setFmt("resolveDispatchTable: invalid recipe pin op_id", .{});
@@ -646,20 +692,15 @@ pub const KernelState = struct {
         }
 
         for (request.requirements, 0..) |req, ri| {
-            validateIdent(req.op_id) catch {
-                ErrSlot.setFmt("resolveDispatchTable: invalid requirement op_id", .{});
-                return Error.InvalidShape;
-            };
-
-            const grp = self.findGroupConst(req.op_id, req.min_contract.major, req.backend) orelse {
+            const gi = self.findGroupIndex(req.op_id, req.min_contract.major, req.backend) orelse {
                 ErrSlot.setFmt(
                     "resolveDispatchTable: no kernels registered for op '{s}' ({s} v{d})",
                     .{ req.op_id, req.backend.endpointName(), req.min_contract.major },
                 );
                 return Error.FunctionNotFound;
             };
-
-            const sealed_set: devmatch.SealedSet = .{ .entries = grp.sealed_entries };
+            const grp = &self.groups.items[gi];
+            const sealed_set = grp.sealed_set;
 
             var pin_name: ?[]const u8 = null;
             for (request.recipe_pins) |pin| {
@@ -669,6 +710,7 @@ pub const KernelState = struct {
                 }
             }
 
+            var preflight_vetoes: u32 = 0;
             const chosen_idx: usize = if (pin_name) |wanted| blk: {
                 const idx = sealed_set.findByName(wanted) orelse {
                     ErrSlot.setFmt(
@@ -686,53 +728,56 @@ pub const KernelState = struct {
                     );
                     return Error.UnsupportedOperation;
                 }
-                if (!cand.contract_version.isCompatibleWith(req.min_contract)) {
-                    ErrSlot.setFmt(
-                        "resolveDispatchTable: recipe pin '{s}' for op '{s}' contract v{d}.{d} < required v{d}.{d}",
-                        .{
-                            wanted,
-                            req.op_id,
-                            cand.contract_version.major,
-                            cand.contract_version.minor,
-                            req.min_contract.major,
-                            req.min_contract.minor,
-                        },
-                    );
-                    return Error.UnsupportedOperation;
+                switch (checkCandidateAdmissible(cand, req)) {
+                    .ok => break :blk idx,
+                    .contract_mismatch => {
+                        ErrSlot.setFmt(
+                            "resolveDispatchTable: recipe pin '{s}' for op '{s}' contract v{d}.{d} < required v{d}.{d}",
+                            .{
+                                wanted,
+                                req.op_id,
+                                cand.contract_version.major,
+                                cand.contract_version.minor,
+                                req.min_contract.major,
+                                req.min_contract.minor,
+                            },
+                        );
+                        return Error.UnsupportedOperation;
+                    },
+                    .preflight_failed => |err| {
+                        ErrSlot.setFmt(
+                            "resolveDispatchTable: recipe pin '{s}' for op '{s}' failed preflight ({s})",
+                            .{ wanted, req.op_id, @errorName(err) },
+                        );
+                        return err;
+                    },
                 }
-                cand.bundle.asBundle().preflight(req.backend) catch |err| {
-                    ErrSlot.setFmt(
-                        "resolveDispatchTable: recipe pin '{s}' for op '{s}' failed preflight ({s})",
-                        .{ wanted, req.op_id, @errorName(err) },
-                    );
-                    return err;
-                };
-                break :blk idx;
             } else blk: {
                 const FilterCtx = struct {
                     entries: []const OwnedKernelEntry,
-                    min_contract: ContractVersion,
-                    backend: BackendKind,
+                    req: OpRequirement,
                     saw_contract_mismatch: bool = false,
+                    preflight_vetoes: u32 = 0,
                     last_preflight_err: ?Error = null,
 
                     fn allowed(ctx: *@This(), idx: usize) bool {
-                        const cand = &ctx.entries[idx];
-                        if (!cand.contract_version.isCompatibleWith(ctx.min_contract)) {
-                            ctx.saw_contract_mismatch = true;
-                            return false;
-                        }
-                        cand.bundle.asBundle().preflight(ctx.backend) catch |err| {
-                            if (ctx.last_preflight_err == null) ctx.last_preflight_err = err;
-                            return false;
+                        return switch (checkCandidateAdmissible(&ctx.entries[idx], ctx.req)) {
+                            .ok => true,
+                            .contract_mismatch => {
+                                ctx.saw_contract_mismatch = true;
+                                return false;
+                            },
+                            .preflight_failed => |err| {
+                                ctx.preflight_vetoes += 1;
+                                if (ctx.last_preflight_err == null) ctx.last_preflight_err = err;
+                                return false;
+                            },
                         };
-                        return true;
                     }
                 };
                 var fctx: FilterCtx = .{
                     .entries = grp.entries.items,
-                    .min_contract = req.min_contract,
-                    .backend = req.backend,
+                    .req = req,
                 };
                 const idx = devmatch.selectFiltered(
                     sealed_set,
@@ -761,6 +806,7 @@ pub const KernelState = struct {
                     );
                     return Error.FunctionNotFound;
                 };
+                preflight_vetoes = fctx.preflight_vetoes;
                 break :blk idx;
             };
 
@@ -770,6 +816,7 @@ pub const KernelState = struct {
                 req.backend,
                 &grp.entries.items[chosen_idx],
                 pin_name != null,
+                preflight_vetoes,
             ) catch return Error.OutOfMemory;
             init_count = ri + 1;
         }
@@ -780,8 +827,8 @@ pub const KernelState = struct {
             .lease_ctx = lease_ctx,
             .lease_release = lease_release,
             .entries = resolved,
-            .math_order = request.math_order,
             .released = false,
+            .owner_thread = if (comptime std.debug.runtime_safety) std.Thread.getCurrentId() else {},
         };
         return table;
     }
