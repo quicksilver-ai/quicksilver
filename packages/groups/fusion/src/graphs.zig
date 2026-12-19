@@ -18,7 +18,7 @@ const ALL_BACKENDS: c.BackendImpls = .{
     .rdna4_hsa = .{ .entry_symbol = "qs_fusion_rdna4", .source_file = "fusion_rdna4.qk.hpp" },
 };
 
-const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .uint32, .int32 };
+const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .uint32, .int32, .uint64 };
 const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16, .hint8_h256, .mlx_q4_g64 };
 
 const ALL_VT: c.ValueTypeSet = .{
@@ -49,6 +49,9 @@ const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_U8: c.ValueType = .{ .dtype = .uint8 };
+const VT_U32: c.ValueType = .{ .dtype = .uint32 };
+const VT_U64: c.ValueType = .{ .dtype = .uint64 };
 const VT_I32: c.ValueType = .{ .dtype = .int32 };
 const VT_HINT8: c.ValueType = .{ .quant = .hint8_h256 };
 
@@ -2061,6 +2064,214 @@ pub const graph_nax_w8a16_b256f_bn32_ks4_bf16: tree.Graph = .{
     },
 };
 
+// ── FUS-2 PR 3a: LIN-01 (rotateH8X + gemvH8PreRotated), MOE-06, MOE-15 ───────
+
+const PR3A_OP_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 16,
+};
+
+const PR3A_CTX: c.ContextMask = .{
+    .row_idx = false,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+
+fn pr3aHookNode(
+    comptime id: []const u8,
+    comptime role: c.NodeRole,
+    comptime in_arity: u8,
+    comptime tp: c.TypePair,
+    comptime ops: []const c.OperandDecl,
+    comptime cpp_symbol: []const u8,
+    comptime header_path: []const u8,
+) tree.KernelNode {
+    return .{
+        .id = id,
+        .contract = .{
+            .role = role,
+            .in_arity = in_arity,
+            .out_arity = 1,
+            .granularity = .element,
+            .supported_tiles = &TILE_1x64x16,
+            .type_pairs = &.{tp},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = ops,
+            .needs_context = PR3A_CTX,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = header_path,
+        },
+        .cpu_ref = refMapCore,
+        .impls = METAL_ONLY_BACKEND,
+        .prologue = null,
+        .epilogue = null,
+    };
+}
+
+fn pr3aSlotContract(comptime pairs: []const c.TypePair, comptime max_bufs: u8) c.SlotContract {
+    return .{
+        .accepted_granularity = .element,
+        .accepted_tiles = &TILE_1x64x16,
+        .accepted_type_pairs = pairs,
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = max_bufs },
+        .supports_load_before_prologue = false,
+    };
+}
+
+fn makePr3aMapGraph(
+    comptime id: []const u8,
+    comptime core_sym: []const u8,
+    comptime core_hdr: []const u8,
+    comptime core_ops: []const c.OperandDecl,
+    comptime loader: *const tree.KernelNode,
+    comptime store: *const tree.KernelNode,
+    comptime in_max_ops: u8,
+    comptime store_max_ops: u8,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = .{
+                .id = id,
+                .contract = .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .element,
+                    .supported_tiles = &TILE_1x64x16,
+                    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = core_ops,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 1,
+                    .cpp_symbol = core_sym,
+                    .cpp_header = core_hdr,
+                },
+                .operand_constraints = PR3A_OP_CONSTRAINTS,
+                .smem_bytes = 0,
+                .cpu_ref = refMapCore,
+                .impls = METAL_ONLY_BACKEND,
+                .slots = .{ .in = loader, .store = store },
+                .slot_contracts = .{
+                    .in = pr3aSlotContract(&.{.{ .in = VT_BF16, .out = VT_BF16 }}, in_max_ops),
+                    .store = pr3aSlotContract(&.{.{ .in = VT_BF16, .out = VT_BF16 }}, store_max_ops),
+                },
+            },
+        },
+    };
+}
+
+const PR3A_NO_SCALARS = [_]c.OperandDecl{};
+const PR3A_NK_SCALARS = [_]c.OperandDecl{
+    .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+};
+
+// LIN-01 Part A: rotateH8X (K in {1024, 2048, 4096})
+const LIN01_ROT_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "x", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+};
+const LIN01_ROT_OUT_OPS = [_]c.OperandDecl{
+    .{ .name = "x_rot", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+};
+const node_lin01_rot_k1024_loader = pr3aHookNode("lin01_rot_k1024_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_ROT_IN_OPS, "Hint8RotateK1024Loader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_rot_k2048_loader = pr3aHookNode("lin01_rot_k2048_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_ROT_IN_OPS, "Hint8RotateK2048Loader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_rot_k4096_loader = pr3aHookNode("lin01_rot_k4096_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_ROT_IN_OPS, "Hint8RotateK4096Loader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_rot_store = pr3aHookNode("lin01_rot_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_ROT_OUT_OPS, "Hint8RotateStore", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+
+pub const graph_qwen4_lin01_rotate_k1024 = makePr3aMapGraph("qwen4_lin01_rotate_k1024", "Hint8RotateCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NO_SCALARS, &node_lin01_rot_k1024_loader, &node_lin01_rot_store, 2, 2);
+pub const graph_qwen4_lin01_rotate_k2048 = makePr3aMapGraph("qwen4_lin01_rotate_k2048", "Hint8RotateCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NO_SCALARS, &node_lin01_rot_k2048_loader, &node_lin01_rot_store, 2, 2);
+pub const graph_qwen4_lin01_rotate_k4096 = makePr3aMapGraph("qwen4_lin01_rotate_k4096", "Hint8RotateCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NO_SCALARS, &node_lin01_rot_k4096_loader, &node_lin01_rot_store, 2, 2);
+
+// LIN-01 Part B: gemvH8PreRotated served FAST=4 variants
+const LIN01_GEMV_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "wq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+};
+const LIN01_GEMV_OUT_OPS = [_]c.OperandDecl{
+    .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+};
+const node_lin01_b256f_m1_pair_loader = pr3aHookNode("lin01_b256f_m1_pair_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM1PairLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_b256f_m1_base_loader = pr3aHookNode("lin01_b256f_m1_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM1BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_b256f_m2_base_loader = pr3aHookNode("lin01_b256f_m2_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM2BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_b256f_m8_base_loader = pr3aHookNode("lin01_b256f_m8_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM8BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_b256f_m16_base_loader = pr3aHookNode("lin01_b256f_m16_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM16BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_rf_m1_pair_loader = pr3aHookNode("lin01_rf_m1_pair_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvRfM1PairLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_rf_m8_b128_base_loader = pr3aHookNode("lin01_rf_m8_b128_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvRfM8B128BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+const node_lin01_gemv_store = pr3aHookNode("lin01_gemv_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_OUT_OPS, "Hint8GemvStore", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+
+pub const graph_qwen4_lin01_gemv_b256f_m1_pair = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m1_pair", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m1_pair_loader, &node_lin01_gemv_store, 4, 2);
+pub const graph_qwen4_lin01_gemv_b256f_m1_base = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m1_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m1_base_loader, &node_lin01_gemv_store, 4, 2);
+pub const graph_qwen4_lin01_gemv_b256f_m2_base = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m2_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m2_base_loader, &node_lin01_gemv_store, 4, 2);
+pub const graph_qwen4_lin01_gemv_b256f_m8_base = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m8_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m8_base_loader, &node_lin01_gemv_store, 4, 2);
+pub const graph_qwen4_lin01_gemv_b256f_m16_base = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m16_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m16_base_loader, &node_lin01_gemv_store, 4, 2);
+pub const graph_qwen4_lin01_gemv_rf_m1_pair = makePr3aMapGraph("qwen4_lin01_gemv_rf_m1_pair", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_rf_m1_pair_loader, &node_lin01_gemv_store, 4, 2);
+pub const graph_qwen4_lin01_gemv_rf_m8_b128_base = makePr3aMapGraph("qwen4_lin01_gemv_rf_m8_b128_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_rf_m8_b128_base_loader, &node_lin01_gemv_store, 4, 2);
+
+// MOE-06: moeGemvStage1B256 (NSG=8, ROWS_SG=1, N=1024, K=2048, TOPK=8)
+const MOE06_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "w_gu", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "ws_gu", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+    .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const MOE06_OUT_OPS = [_]c.OperandDecl{
+    .{ .name = "y1", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+};
+const node_moe06_loader = pr3aHookNode("moe06_stage1_n1024_k2048_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &MOE06_IN_OPS, "MoeStage1N1024K2048Tk8Loader", "fusion/pr3a_moe_stage1_core.qkh.hpp");
+const node_moe06_store = pr3aHookNode("moe06_stage1_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &MOE06_OUT_OPS, "MoeStage1B256Store", "fusion/pr3a_moe_stage1_core.qkh.hpp");
+pub const graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8 = makePr3aMapGraph("qwen4_moe06_stage1_b256_n1024_k2048_tk8", "MoeStage1B256Core", "fusion/pr3a_moe_stage1_core.qkh.hpp", &PR3A_NO_SCALARS, &node_moe06_loader, &node_moe06_store, 6, 2);
+
+// MOE-15: moeGroupedGemvHint4lB256 (Stage-1 N=1024 K=2048; Stage-2 N=2048 K=512 REUSE=2)
+const MOE15_S1_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+    .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+    .{ .name = "active_exp", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+    .{ .name = "exp_off", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+    .{ .name = "num_active", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const MOE15_S2_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+    .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+    .{ .name = "active_exp", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+    .{ .name = "exp_off", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+    .{ .name = "num_active", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+    .{ .name = "scores", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const MOE15_OUT_OPS = [_]c.OperandDecl{
+    .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+};
+const node_moe15_s1_loader = pr3aHookNode("moe15_h4l_s1_n1024_k2048_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &MOE15_S1_IN_OPS, "Hint4lMoeS1N1024K2048Loader", "fusion/pr3a_hint4l_moe_core.qkh.hpp");
+const node_moe15_s2_loader = pr3aHookNode("moe15_h4l_s2_n2048_k512_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &MOE15_S2_IN_OPS, "Hint4lMoeS2N2048K512I2Loader", "fusion/pr3a_hint4l_moe_core.qkh.hpp");
+const node_moe15_store = pr3aHookNode("moe15_h4l_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &MOE15_OUT_OPS, "Hint4lMoeStore", "fusion/pr3a_hint4l_moe_core.qkh.hpp");
+
+pub const graph_qwen4_moe15_h4l_s1_n1024_k2048 = makePr3aMapGraph("qwen4_moe15_h4l_s1_n1024_k2048", "Hint4lMoeS1Core", "fusion/pr3a_hint4l_moe_core.qkh.hpp", &PR3A_NO_SCALARS, &node_moe15_s1_loader, &node_moe15_store, 10, 2);
+pub const graph_qwen4_moe15_h4l_s2_n2048_k512_r2 = makePr3aMapGraph("qwen4_moe15_h4l_s2_n2048_k512_r2", "Hint4lMoeS2Reuse2Core", "fusion/pr3a_hint4l_moe_core.qkh.hpp", &PR3A_NO_SCALARS, &node_moe15_s2_loader, &node_moe15_store, 12, 2);
+
 pub const AotMatrixEntry = struct {
     graph: tree.Graph,
     math_order: c.MathOrder,
@@ -2995,8 +3206,6 @@ const PR2_CTX: c.ContextMask = .{
     .row_len = false,
     .head_idx = false,
 };
-const VT_U8: c.ValueType = .{ .dtype = .uint8 };
-const VT_U64: c.ValueType = .{ .dtype = .uint64 };
 const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_BOOL: c.ValueType = .{ .dtype = .bool_ };
 
@@ -3396,6 +3605,19 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_smp07_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_smp07_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_smp07_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_rotate_k1024, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_rotate_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_rotate_k4096, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m1_pair, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m1_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m2_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m8_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m16_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_rf_m1_pair, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_rf_m8_b128_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe15_h4l_s1_n1024_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -3461,6 +3683,19 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_smp07_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_smp07_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_smp07_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_rotate_k1024, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_rotate_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_rotate_k4096, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m1_pair, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m1_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m2_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m8_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_b256f_m16_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_rf_m1_pair, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_rf_m8_b128_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe15_h4l_s1_n1024_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -3472,6 +3707,7 @@ pub fn graphRootId(graph: tree.Graph) []const u8 {
 
 /// Comptime lookup of a device graph's `KernelGroup` by graph root ID (single source of truth).
 pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
+    @setEvalBranchQuota(20_000);
     return comptime blk: {
         @setEvalBranchQuota(20_000);
         for (DEVICE_SMOKE_GRAPHS) |entry| {
@@ -3557,3 +3793,16 @@ pub const Qwen4Smp06W8D1Params = params.HostParamsType(graph_qwen4_smp06_w8_d1.s
 pub const Qwen4Smp07Bf16W1M0Params = params.HostParamsType(graph_qwen4_smp07_bf16_w1_m0.single);
 pub const Qwen4Smp07Bf16W8M1Params = params.HostParamsType(graph_qwen4_smp07_bf16_w8_m1.single);
 pub const Qwen4Smp07F32W8M1Params = params.HostParamsType(graph_qwen4_smp07_f32_w8_m1.single);
+pub const Qwen4Lin01RotateK1024Params = params.HostParamsType(graph_qwen4_lin01_rotate_k1024.single);
+pub const Qwen4Lin01RotateK2048Params = params.HostParamsType(graph_qwen4_lin01_rotate_k2048.single);
+pub const Qwen4Lin01RotateK4096Params = params.HostParamsType(graph_qwen4_lin01_rotate_k4096.single);
+pub const Qwen4Lin01GemvB256fM1PairParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m1_pair.single);
+pub const Qwen4Lin01GemvB256fM1BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m1_base.single);
+pub const Qwen4Lin01GemvB256fM2BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m2_base.single);
+pub const Qwen4Lin01GemvB256fM8BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m8_base.single);
+pub const Qwen4Lin01GemvB256fM16BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m16_base.single);
+pub const Qwen4Lin01GemvRfM1PairParams = params.HostParamsType(graph_qwen4_lin01_gemv_rf_m1_pair.single);
+pub const Qwen4Lin01GemvRfM8B128BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_rf_m8_b128_base.single);
+pub const Qwen4Moe06Stage1B256Params = params.HostParamsType(graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8.single);
+pub const Qwen4Moe15H4lS1Params = params.HostParamsType(graph_qwen4_moe15_h4l_s1_n1024_k2048.single);
+pub const Qwen4Moe15H4lS2Params = params.HostParamsType(graph_qwen4_moe15_h4l_s2_n2048_k512_r2.single);

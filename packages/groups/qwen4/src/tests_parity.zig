@@ -14,10 +14,12 @@ const qs = @import("quicksilver");
 const h = @import("harness.zig");
 const ctl = @import("controls.zig");
 const pr2 = @import("candidates_pr2.zig");
+const pr3a = @import("candidates_pr3a.zig");
 const R = @import("rows.zig").Rows(h.ParityRunner);
 
 comptime {
     std.testing.refAllDecls(pr2);
+    std.testing.refAllDecls(pr3a);
 }
 
 test "qwen4_fus: PROVENANCE.tsv SHA-256 matches every copied reference blob" {

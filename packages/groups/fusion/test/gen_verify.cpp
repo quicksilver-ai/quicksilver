@@ -87,6 +87,9 @@ struct AppendKvEpilogue {
 #include "../kernels/pr2_hint4l_unpack_core.qkh.hpp"
 #include "../kernels/pr2_block_quant_core.qkh.hpp"
 #include "../kernels/pr2_sampling_cores.qkh.hpp"
+#include "../kernels/pr3a_hint8_gemv_core.qkh.hpp"
+#include "../kernels/pr3a_moe_stage1_core.qkh.hpp"
+#include "../kernels/pr3a_hint4l_moe_core.qkh.hpp"
 
 static const bool kAllMatrixRowsOk = QS_FUSION_VERIFY_ALL_MATRIX_ROWS();
 
