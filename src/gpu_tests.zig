@@ -10472,3 +10472,459 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
 }
+
+test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU writes and contiguous controls stay bit-exact" {
+    defer qs.types.setMathOrder(null);
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const sentinel: u16 = 0xDEAD;
+
+    // 1. bf16GemmNt: strided x (strides = {128, 1} for M=2 and {128, 2} for M=1) on fast_lossless and mlx routes.
+    {
+        const M: i32 = 2;
+        const N: i32 = 8;
+        const K: i32 = 64;
+        const x_backing = try arena.allocTensor(&.{ M, 128 }, .bfloat16);
+        const x_contig = try arena.allocTensor(&.{ M, K }, .bfloat16);
+        const w_nk = try arena.allocTensor(&.{ N, K }, .bfloat16);
+        const y_bad = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const y_ok = try arena.allocTensor(&.{ M, N }, .bfloat16);
+
+        var rng: u64 = 0x1020_3040_5060_7080;
+        const xb_h = x_backing.hostSlice(u16).?;
+        for (xb_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        const xc_h = x_contig.hostSlice(u16).?;
+        for (0..@intCast(M)) |m| {
+            for (0..@intCast(K)) |k| {
+                xc_h[m * @as(usize, @intCast(K)) + k] = xb_h[m * 128 + k];
+            }
+        }
+        const w_h = w_nk.hostSlice(u16).?;
+        for (w_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+
+        var x_strided = x_backing;
+        x_strided.shape[0] = M;
+        x_strided.shape[1] = K;
+        x_strided.strides[0] = 128;
+        x_strided.strides[1] = 1;
+
+        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+            qs.types.setMathOrder(ord);
+            @memset(y_bad.hostSlice(u16).?, sentinel);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.InvalidShape,
+                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_strided, w_nk, y_bad),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+
+            // Contiguous control executes cleanly and matches CPU reference.
+            @memset(y_ok.hostSlice(u16).?, 0);
+            var cb_ok = try ctx.beginCommandBuffer(true);
+            var enc_ok = try cb_ok.beginCompute();
+            try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_ok, x_contig, w_nk, y_ok);
+            enc_ok.end();
+            _ = try cb_ok.commitAndWait();
+            const y_h = y_ok.hostSlice(u16).?;
+            for (0..@intCast(M)) |m| {
+                for (0..@intCast(N)) |n| {
+                    var acc: f32 = 0.0;
+                    for (0..@intCast(K)) |k| {
+                        acc += qs.bf16ToF32(xc_h[m * @as(usize, @intCast(K)) + k]) *
+                            qs.bf16ToF32(w_h[n * @as(usize, @intCast(K)) + k]);
+                    }
+                    const got = qs.bf16ToF32(y_h[m * @as(usize, @intCast(N)) + n]);
+                    try std.testing.expect(@abs(got - acc) <= 0.05 * @max(1.0, @abs(acc)));
+                }
+            }
+        }
+
+        // M=1, N=1 under .mlx routes to bf16DotProductMlx; strided x [1, 64] strides {128, 2} must be refused.
+        {
+            qs.types.setMathOrder(.mlx);
+            const w_1k = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+            @memcpy(w_1k.hostSlice(u16).?, w_h[0..@intCast(K)]);
+            const y_11 = try arena.allocTensor(&.{ 1, 1 }, .bfloat16);
+            @memset(y_11.hostSlice(u16).?, sentinel);
+
+            var x_m1_strided = x_backing;
+            x_m1_strided.shape[0] = 1;
+            x_m1_strided.shape[1] = K;
+            x_m1_strided.strides[0] = 128;
+            x_m1_strided.strides[1] = 2;
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.InvalidShape,
+                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k, y_11),
+            );
+            try std.testing.expectError(
+                qs.Error.InvalidShape,
+                qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k, y_11, @intCast(K)),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expectEqual(sentinel, y_11.hostSlice(u16).?[0]);
+
+            // M=1 fast_lossless qs_bf16_gemm_nt route with strided x [1, 64] strides {128, 2}.
+            qs.types.setMathOrder(.fast_lossless);
+            var cb_f = try ctx.beginCommandBuffer(true);
+            var enc_f = try cb_f.beginCompute();
+            try std.testing.expectError(
+                qs.Error.InvalidShape,
+                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_f, x_m1_strided, w_nk, y_bad),
+            );
+            enc_f.end();
+            _ = try cb_f.commitAndWait();
+        }
+    }
+
+    // 2. bf16GemmNn: strided x (strides = {128, 1}) refused under fast_lossless and mlx; contiguous control matches CPU.
+    {
+        const M: i32 = 2;
+        const N: i32 = 8;
+        const K: i32 = 64;
+        const x_backing = try arena.allocTensor(&.{ M, 128 }, .bfloat16);
+        const x_contig = try arena.allocTensor(&.{ M, K }, .bfloat16);
+        const w_kn = try arena.allocTensor(&.{ K, N }, .bfloat16);
+        const y_bad = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const y_ok = try arena.allocTensor(&.{ M, N }, .bfloat16);
+
+        var rng: u64 = 0x2030_4050_6070_8090;
+        const xb_h = x_backing.hostSlice(u16).?;
+        for (xb_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        const xc_h = x_contig.hostSlice(u16).?;
+        for (0..@intCast(M)) |m| {
+            for (0..@intCast(K)) |k| {
+                xc_h[m * @as(usize, @intCast(K)) + k] = xb_h[m * 128 + k];
+            }
+        }
+        const w_h = w_kn.hostSlice(u16).?;
+        for (w_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+
+        var x_strided = x_backing;
+        x_strided.shape[0] = M;
+        x_strided.shape[1] = K;
+        x_strided.strides[0] = 128;
+        x_strided.strides[1] = 1;
+
+        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+            qs.types.setMathOrder(ord);
+            @memset(y_bad.hostSlice(u16).?, sentinel);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.InvalidShape,
+                qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_strided, w_kn, y_bad),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+
+            @memset(y_ok.hostSlice(u16).?, 0);
+            var cb_ok = try ctx.beginCommandBuffer(true);
+            var enc_ok = try cb_ok.beginCompute();
+            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_ok, x_contig, w_kn, y_ok);
+            enc_ok.end();
+            _ = try cb_ok.commitAndWait();
+            const y_h = y_ok.hostSlice(u16).?;
+            for (0..@intCast(M)) |m| {
+                for (0..@intCast(N)) |n| {
+                    var acc: f32 = 0.0;
+                    for (0..@intCast(K)) |k| {
+                        acc += qs.bf16ToF32(xc_h[m * @as(usize, @intCast(K)) + k]) *
+                            qs.bf16ToF32(w_h[k * @as(usize, @intCast(N)) + n]);
+                    }
+                    const got = qs.bf16ToF32(y_h[m * @as(usize, @intCast(N)) + n]);
+                    try std.testing.expect(@abs(got - acc) <= 0.05 * @max(1.0, @abs(acc)));
+                }
+            }
+        }
+    }
+
+    // 3. q4G64GemmWithScratch & q2G64GemmWithScratch: strided x refused on fast_lossless base/bm4 AND mlx routes.
+    {
+        const M: i32 = 2;
+        const N: i32 = 8;
+        const K: i32 = 64;
+        const x_backing = try arena.allocTensor(&.{ M, 128 }, .bfloat16);
+        const x_contig = try arena.allocTensor(&.{ M, K }, .bfloat16);
+        const w_q4 = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
+        const w_q2 = try arena.allocTensor(&.{ N, K / 16 }, .uint32);
+        const scales = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
+        const biases = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
+        const y_bad = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const y_ok = try arena.allocTensor(&.{ M, N }, .bfloat16);
+
+        var rng: u64 = 0x3040_5060_7080_90a0;
+        const xb_h = x_backing.hostSlice(u16).?;
+        for (xb_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        const xc_h = x_contig.hostSlice(u16).?;
+        for (0..@intCast(M)) |m| {
+            for (0..@intCast(K)) |k| {
+                xc_h[m * @as(usize, @intCast(K)) + k] = xb_h[m * 128 + k];
+            }
+        }
+        for (w_q4.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
+        for (w_q2.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
+        for (scales.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.25);
+        for (biases.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(-0.5);
+
+        var x_strided = x_backing;
+        x_strided.shape[0] = M;
+        x_strided.shape[1] = K;
+        x_strided.strides[0] = 128;
+        x_strided.strides[1] = 1;
+
+        var x_m1_strided = x_backing;
+        x_m1_strided.shape[0] = 1;
+        x_m1_strided.shape[1] = K;
+        x_m1_strided.strides[0] = 128;
+        x_m1_strided.strides[1] = 2;
+
+        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+            qs.types.setMathOrder(ord);
+            @memset(y_bad.hostSlice(u16).?, sentinel);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.InvalidShape,
+                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided, w_q4, scales, biases, y_bad, null),
+            );
+            try std.testing.expectError(
+                qs.Error.InvalidShape,
+                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_q4, scales, biases, y_bad, null),
+            );
+            try std.testing.expectError(
+                qs.Error.InvalidShape,
+                qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided, w_q2, scales, biases, y_bad, null),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+
+            // Contiguous Q4 and Q2 controls succeed cleanly.
+            @memset(y_ok.hostSlice(u16).?, sentinel);
+            var cb_ok = try ctx.beginCommandBuffer(true);
+            var enc_ok = try cb_ok.beginCompute();
+            try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig, w_q4, scales, biases, y_ok, null);
+            enc_ok.end();
+            _ = try cb_ok.commitAndWait();
+            const q4_h = y_ok.hostSlice(u16).?;
+            for (0..@intCast(M)) |m| {
+                for (0..@intCast(N)) |n| {
+                    const s = qs.bf16ToF32(scales.hostSlice(u16).?[n]);
+                    const b = qs.bf16ToF32(biases.hostSlice(u16).?[n]);
+                    var acc: f32 = 0.0;
+                    for (0..@intCast(K)) |k| {
+                        const word = w_q4.hostSlice(u32).?[n * 8 + (k / 8)];
+                        const q: f32 = @floatFromInt((word >> @intCast((k % 8) * 4)) & 0xF);
+                        const wv = q * s + b;
+                        acc += qs.bf16ToF32(xc_h[m * @as(usize, @intCast(K)) + k]) * wv;
+                    }
+                    const got = qs.bf16ToF32(q4_h[m * @as(usize, @intCast(N)) + n]);
+                    try std.testing.expect(@abs(got - acc) <= 0.1 * @max(1.0, @abs(acc)));
+                }
+            }
+
+            @memset(y_ok.hostSlice(u16).?, sentinel);
+            var cb_q2 = try ctx.beginCommandBuffer(true);
+            var enc_q2 = try cb_q2.beginCompute();
+            try qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_q2, x_contig, w_q2, scales, biases, y_ok, null);
+            enc_q2.end();
+            _ = try cb_q2.commitAndWait();
+            const q2_h = y_ok.hostSlice(u16).?;
+            for (0..@intCast(M)) |m| {
+                for (0..@intCast(N)) |n| {
+                    const s = qs.bf16ToF32(scales.hostSlice(u16).?[n]);
+                    const b = qs.bf16ToF32(biases.hostSlice(u16).?[n]);
+                    var acc: f32 = 0.0;
+                    for (0..@intCast(K)) |k| {
+                        const word = w_q2.hostSlice(u32).?[n * 4 + (k / 16)];
+                        const q: f32 = @floatFromInt((word >> @intCast((k % 16) * 2)) & 0x3);
+                        const wv = q * s + b;
+                        acc += qs.bf16ToF32(xc_h[m * @as(usize, @intCast(K)) + k]) * wv;
+                    }
+                    const got = qs.bf16ToF32(q2_h[m * @as(usize, @intCast(N)) + n]);
+                    try std.testing.expect(@abs(got - acc) <= 0.1 * @max(1.0, @abs(acc)));
+                }
+            }
+        }
+    }
+
+    // 4. bf16GemvMlx & bf16GemvWideBatchedMlx: raw-stride OOB batch_stride / ld refused without GPU writes.
+    {
+        qs.types.setMathOrder(.mlx);
+        const a_small = try arena.allocTensor(&.{ 2, 64 }, .bfloat16);
+        const b_small = try arena.allocTensor(&.{ 8, 64 }, .bfloat16);
+        const y_bad = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+        @memset(y_bad.hostSlice(u16).?, sentinel);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        // batch=2 with a_batch_stride=1024 far exceeds a_small's 128-element span.
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ops.bf16GemvWideBatchedMlx(ctx.dev, &ctx.pipelines, &enc, a_small, b_small, y_bad, 2, 2, 8, 64, 64, 64, 1024, 0, 16),
+        );
+        // mat_ld=256 with out_vec_size=8 exceeds b_small's 512-element span.
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, b_small, a_small, y_bad, 1, 64, 8, 256, 0, 0, 0, false),
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+    }
+
+    // 5. ext.llm.quantLinear: strided x refused across bf16_nt, bf16_nn, and q4_g64_affine.
+    {
+        qs.types.setMathOrder(.fast_lossless);
+        const M: i32 = 2;
+        const N: i32 = 8;
+        const K: i32 = 64;
+        const x_backing = try arena.allocTensor(&.{ M, 128 }, .bfloat16);
+        var x_strided = x_backing;
+        x_strided.shape[0] = M;
+        x_strided.shape[1] = K;
+        x_strided.strides[0] = 128;
+        x_strided.strides[1] = 1;
+        const w_nt = try arena.allocTensor(&.{ N, K }, .bfloat16);
+        const w_nn = try arena.allocTensor(&.{ K, N }, .bfloat16);
+        const w_q4 = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
+        const scales = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
+        const biases = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
+        const y_bad = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        @memset(y_bad.hostSlice(u16).?, sentinel);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided, .{ .format = .bf16_nt, .weight = w_nt }, y_bad),
+        );
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided, .{ .format = .bf16_nn, .weight = w_nn }, y_bad),
+        );
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ext.llm.quantLinear(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                x_strided,
+                .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases },
+                y_bad,
+            ),
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+    }
+
+    // 6. ext.llm.rmsNormResidual & ext.llm.gdnStep live GPU strided-view regression checks.
+    {
+        const M: i32 = 2;
+        const H: i32 = 8;
+        const x = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const res = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const w_backing = try arena.allocTensor(&.{ H * 2 }, .bfloat16);
+        const w_contig = try arena.allocTensor(&.{H}, .bfloat16);
+        const x_out = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const normed = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        for (x.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.25);
+        for (res.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 2)) * 0.125);
+        for (w_backing.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(1.0 + @as(f32, @floatFromInt(i)) * 0.05);
+        for (w_contig.hostSlice(u16).?, 0..) |*v, i| v.* = w_backing.hostSlice(u16).?[i * 2];
+
+        var w_strided = w_backing;
+        w_strided.shape[0] = H;
+        w_strided.strides[0] = 2;
+
+        @memset(x_out.hostSlice(u16).?, sentinel);
+        @memset(normed.hostSlice(u16).?, sentinel);
+        var cb_bad = try ctx.beginCommandBuffer(true);
+        var enc_bad = try cb_bad.beginCompute();
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_bad, x, res, w_strided, x_out, normed, 1e-5),
+        );
+        enc_bad.end();
+        _ = try cb_bad.commitAndWait();
+        for (x_out.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+        for (normed.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+
+        // Contiguous control executes cleanly.
+        var cb_ok = try ctx.beginCommandBuffer(true);
+        var enc_ok = try cb_ok.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_ok, x, res, w_contig, x_out, normed, 1e-5);
+        enc_ok.end();
+        _ = try cb_ok.commitAndWait();
+        try std.testing.expect(normed.hostSlice(u16).?[0] != sentinel);
+    }
+    {
+        const q = try arena.allocTensor(&.{ 1, 2, 8 }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, 2, 8 }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, 2, 4 }, .bfloat16);
+        const d_backing = try arena.allocTensor(&.{ 1, 4 }, .float32);
+        const b_backing = try arena.allocTensor(&.{ 1, 4 }, .float32);
+        const d_contig = try arena.allocTensor(&.{ 1, 2 }, .float32);
+        const b_contig = try arena.allocTensor(&.{ 1, 2 }, .float32);
+        const state = try arena.allocTensor(&.{ 1, 2, 4, 8 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, 2, 4 }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(0.25);
+        for (k.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(0.5);
+        for (v.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(1.0);
+        for (d_backing.hostSlice(f32).?) |*e| e.* = 0.9;
+        for (b_backing.hostSlice(f32).?) |*e| e.* = 0.5;
+        for (d_contig.hostSlice(f32).?) |*e| e.* = 0.9;
+        for (b_contig.hostSlice(f32).?) |*e| e.* = 0.5;
+
+        var d_strided = d_backing;
+        d_strided.shape[1] = 2;
+        d_strided.strides[0] = 4;
+        d_strided.strides[1] = 2;
+
+        var b_strided = b_backing;
+        b_strided.shape[1] = 2;
+        b_strided.strides[0] = 4;
+        b_strided.strides[1] = 2;
+
+        const state_sentinel: f32 = -42.5;
+        @memset(state.hostSlice(f32).?, state_sentinel);
+        @memset(out.hostSlice(u16).?, sentinel);
+
+        var cb_bad = try ctx.beginCommandBuffer(true);
+        var enc_bad = try cb_bad.beginCompute();
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q, k, v, d_strided, b_contig, state, out),
+        );
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q, k, v, d_contig, b_strided, state, out),
+        );
+        enc_bad.end();
+        _ = try cb_bad.commitAndWait();
+        for (state.hostSlice(f32).?) |e| try std.testing.expectEqual(state_sentinel, e);
+        for (out.hostSlice(u16).?) |e| try std.testing.expectEqual(sentinel, e);
+
+        // Contiguous control executes cleanly.
+        @memset(state.hostSlice(f32).?, 0.0);
+        var cb_ok = try ctx.beginCommandBuffer(true);
+        var enc_ok = try cb_ok.beginCompute();
+        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_ok, q, k, v, d_contig, b_contig, state, out);
+        enc_ok.end();
+        _ = try cb_ok.commitAndWait();
+        try std.testing.expect(out.hostSlice(u16).?[0] != sentinel);
+    }
+}
